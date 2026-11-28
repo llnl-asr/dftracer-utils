@@ -5,7 +5,6 @@ Plugins config at load time and read in the body as ``self.config.<field>``."""
 
 import gzip
 import json
-import shutil
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,9 +15,9 @@ import pytest
 from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 
+from .jit_common import requires_cxx
+
 pa = pytest.importorskip("pyarrow")
-_HAS_CXX = bool(shutil.which("c++") or shutil.which("clang++") or shutil.which("g++"))
-_needs_cxx = pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler for the jit backend")
 
 
 def _write(path, rows):
@@ -57,7 +56,7 @@ def _sum(plugins, path):
     )
 
 
-@_needs_cxx
+@requires_cxx
 class TestFieldTypes:
     def test_int_field_drives_behavior(self, tmp_path):
         @dataclass(frozen=True)
@@ -180,7 +179,7 @@ class TestFieldTypes:
         assert _count(Plugins([OptDefault], config={"OptDefault": {"cap": 55}}), path) == 2
 
 
-@_needs_cxx
+@requires_cxx
 class TestDefaultsAndOverrides:
     def _plugin(self):
         @dataclass(frozen=True)
@@ -215,7 +214,7 @@ class TestDefaultsAndOverrides:
         assert _sum(plugins, _trace(tmp_path, _DURS)) == 540.0  # 180 * 3
 
 
-@_needs_cxx
+@requires_cxx
 class TestValidation:
     def _plugin(self):
         @dataclass(frozen=True)
@@ -389,7 +388,7 @@ class TestCompileErrors:
         assert "config" not in jit.__all__
 
 
-@_needs_cxx
+@requires_cxx
 def test_config_typo_in_load_config_fails_before_the_run():
     @dataclass(frozen=True)
     class Cfg:
@@ -411,7 +410,7 @@ def test_config_typo_in_load_config_fails_before_the_run():
     Plugins([Threshed], config={"Threshed": {"threshold": 45}})
 
 
-@_needs_cxx
+@requires_cxx
 def test_jit_plugin_without_config_is_not_validated():
     @jit.plugin
     class NoConfig:
@@ -425,7 +424,7 @@ def test_jit_plugin_without_config_is_not_validated():
     Plugins([NoConfig], config={"NoConfig": {"anything": 1}})
 
 
-@_needs_cxx
+@requires_cxx
 class TestInstances:
     """The config belongs to one loaded instance, not to the shared library."""
 
@@ -490,7 +489,7 @@ class TestInstances:
         assert got == [3, 7] * 4
 
 
-@_needs_cxx
+@requires_cxx
 class TestOptionalNone:
     def test_explicit_none_overrides_a_non_none_default(self, tmp_path):
         @dataclass(frozen=True)
@@ -513,7 +512,7 @@ class TestOptionalNone:
         assert _count(Plugins([OptNone], config={"OptNone": {"cap": None}}), path) == 7
 
 
-@_needs_cxx
+@requires_cxx
 class TestStringEscapes:
     NAME = 'a\nb\t"q"\\\u00e9'
 
@@ -562,7 +561,7 @@ class TestStringEscapes:
         assert _count(plugins, path) == 1
 
 
-@_needs_cxx
+@requires_cxx
 class TestPrecompiledLibrary:
     """A library loaded by path skips Python's config check, so the plugin
     checks the type of an optional key itself."""

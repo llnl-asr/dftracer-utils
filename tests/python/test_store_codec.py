@@ -13,7 +13,6 @@ import sys
 import pytest
 
 from dftracer.utils.store import Store
-from dftracer.utils.store import _codec as store_codec
 from dftracer.utils.store._codec import (
     MAX_DEPTH,
     decode,
@@ -23,19 +22,12 @@ from dftracer.utils.store._codec import (
     register_type,
 )
 
+from .store_common import restore_codec_registry
+
 
 @pytest.fixture(autouse=True)
 def clean_registry():
-    by_class = dict(store_codec._by_class)
-    by_id = dict(store_codec._by_id)
-    unaware = set(store_codec._unaware)
-    yield
-    store_codec._by_class.clear()
-    store_codec._by_class.update(by_class)
-    store_codec._by_id.clear()
-    store_codec._by_id.update(by_id)
-    store_codec._unaware.clear()
-    store_codec._unaware.update(unaware)
+    yield from restore_codec_registry()
 
 
 class Point:

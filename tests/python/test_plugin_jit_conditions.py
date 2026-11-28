@@ -7,7 +7,6 @@ compares the result with the same logic in plain Python."""
 import gzip
 import os
 import re
-import shutil
 from dataclasses import dataclass
 from typing import Optional
 
@@ -17,12 +16,11 @@ from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 from dftracer.utils.runtime import Runtime
 
+from .jit_common import requires_cxx
+
 pa = pytest.importorskip("pyarrow")
 
-pytestmark = pytest.mark.skipif(
-    not (shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")),
-    reason="no C++ compiler available for the jit backend",
-)
+pytestmark = requires_cxx
 
 _FILES = 4
 _PER_FILE = 60
@@ -297,9 +295,7 @@ def test_truthiness_of_a_number(trace, threads):
     assert _counts(_run(Truthy, trace, threads), want) == want
 
 
-def test_a_guarded_operand_is_not_hoisted_above_its_guard():
-    # The same division sits in two guards. It is only valid once the left side
-    # of the `and` held, so the compiler must not compute it up front.
+def _guarded_plugin():
     @jit.plugin
     class Guarded:
         up: int = 0
@@ -311,6 +307,14 @@ def test_a_guarded_operand_is_not_hoisted_above_its_guard():
                 self.up += 1
             if e.arg_i64("v") > 0 and e.dur / e.arg_i64("v") > 5:
                 self.down += 1
+
+    return Guarded
+
+
+def test_a_guarded_operand_is_not_hoisted_above_its_guard():
+    # The same division sits in two guards. It is only valid once the left side
+    # of the `and` held, so the compiler must not compute it up front.
+    Guarded = _guarded_plugin()
 
     source = Guarded._jit_plugin.source
     assert "/" in source
@@ -319,17 +323,7 @@ def test_a_guarded_operand_is_not_hoisted_above_its_guard():
 
 @pytest.mark.parametrize("threads", THREADS)
 def test_guarded_division_matches_python(trace, threads):
-    @jit.plugin
-    class Guarded:
-        up: int = 0
-        down: int = 0
-
-        @jit.each_event
-        def step(self, e):
-            if e.arg_i64("v") > 0 and e.dur / e.arg_i64("v") > 3:
-                self.up += 1
-            if e.arg_i64("v") > 0 and e.dur / e.arg_i64("v") > 5:
-                self.down += 1
+    Guarded = _guarded_plugin()
 
     ev = _events()
     want = {

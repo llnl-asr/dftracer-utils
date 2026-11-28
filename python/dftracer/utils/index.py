@@ -24,13 +24,15 @@ from ._dataframe import DataFrame as _DataFrame
 from ._enums import coerce_bytes as _coerce_bytes
 from ._enums import coerce_duration as _coerce_duration
 from ._public import set_home as _set_home
-from .dftracer_utils_ext import CheckpointIndexer as CheckpointIndexer
+from .dftracer_utils_ext import (
+    CheckpointIndexer,
+    _hash_value,
+    consolidate_shard_set,
+    write_shard_set,
+)
 from .dftracer_utils_ext import CheckpointIndexer as _NativeCheckpointIndexer
 from .dftracer_utils_ext import Index as _NativeIndex
 from .dftracer_utils_ext import Indexer as _NativeIndexer
-from .dftracer_utils_ext import _hash_value
-from .dftracer_utils_ext import consolidate_shard_set as consolidate_shard_set
-from .dftracer_utils_ext import write_shard_set as write_shard_set
 from .runtime import Runtime as _Runtime
 from .runtime import TaskHandle as _TaskHandle
 from .schemas import RecordSchema as _RecordSchema

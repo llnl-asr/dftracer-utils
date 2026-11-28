@@ -9,88 +9,50 @@ silently loosen them.
 """
 
 import re
-import shutil
-import subprocess
-import sys
-from pathlib import Path
-
-import pytest
 
 from dftracer.utils import jit
 
-_ROOT = Path(__file__).resolve().parents[2]
-_TYPING_DIR = Path(__file__).parent / "typing"
-_SAMPLE = _TYPING_DIR / "jit_typed_sample.py"
-_WRONG = _TYPING_DIR / "jit_typed_wrong.py"
+from . import typing_common as tc
+
+_SAMPLE = tc.TYPING_DIR / "jit_typed_sample.py"
+_WRONG = tc.TYPING_DIR / "jit_typed_wrong.py"
 _JIT_SOURCES = [
-    _ROOT / "python" / "dftracer" / "utils" / "jit" / "__init__.py",
-    _ROOT / "python" / "dftracer" / "utils" / "jit" / "ops.py",
-    _ROOT / "python" / "dftracer" / "utils" / "jit" / "_batch.py",
-    _ROOT / "python" / "dftracer" / "utils" / "jit" / "_flow.py",
-    _ROOT / "python" / "dftracer" / "utils" / "jit" / "_channels.py",
+    tc.ROOT / "python" / "dftracer" / "utils" / "jit" / "__init__.py",
+    tc.ROOT / "python" / "dftracer" / "utils" / "jit" / "ops.py",
+    tc.ROOT / "python" / "dftracer" / "utils" / "jit" / "_batch.py",
+    tc.ROOT / "python" / "dftracer" / "utils" / "jit" / "_flow.py",
+    tc.ROOT / "python" / "dftracer" / "utils" / "jit" / "_channels.py",
 ]
 
-pytestmark = pytest.mark.skipif(
-    shutil.which("uvx") is None, reason="uvx not available to run the type checkers"
-)
-
-
-def _ty(path: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["uvx", "ty", "check", str(path)],
-        capture_output=True,
-        text=True,
-    )
+pytestmark = tc.requires_uvx
 
 
 def test_typed_sample_checks_clean():
-    r = _ty(_SAMPLE)
-    assert r.returncode == 0, f"expected clean, got:\n{r.stdout}\n{r.stderr}"
+    tc.assert_clean(tc.run_ty(_SAMPLE))
 
 
 def test_wrong_fixture_is_flagged():
-    r = _ty(_WRONG)
-    assert r.returncode != 0, "type checker accepted code with known errors"
-    out = r.stdout + r.stderr
-    for rule in (
-        "unsupported-operator",
-        "missing-argument",
-        "missing-attribute",
-        "invalid-argument-type",
-    ):
-        assert rule in out, f"expected {rule} diagnostic, got:\n{out}"
-
-
-def _mypy(tmp_path: Path, *paths: Path) -> subprocess.CompletedProcess:
-    # Settings live in [tool.mypy] in pyproject.toml, read from the repo root.
-    return subprocess.run(
-        [
-            "uvx",
-            "--python",
-            sys.executable,
-            "mypy",
-            "--strict",
-            "--cache-dir",
-            str(tmp_path / "mypy_cache"),
-            *map(str, paths),
-        ],
-        capture_output=True,
-        text=True,
-        cwd=_ROOT,
+    out = tc.rejected_output(tc.run_ty(_WRONG), "type checker")
+    tc.assert_diagnostics(
+        out,
+        (
+            "unsupported-operator",
+            "missing-argument",
+            "missing-attribute",
+            "invalid-argument-type",
+        ),
     )
 
 
 def test_mypy_sample_and_jit_modules_check_clean(tmp_path):
-    r = _mypy(tmp_path, _SAMPLE, *_JIT_SOURCES)
-    assert r.returncode == 0, f"expected clean, got:\n{r.stdout}\n{r.stderr}"
+    tc.assert_clean(tc.run_mypy(tmp_path, _SAMPLE, *_JIT_SOURCES))
 
 
 def test_mypy_flags_the_wrong_fixture(tmp_path):
-    r = _mypy(tmp_path, _WRONG)
-    assert r.returncode != 0, "mypy accepted code with known errors"
-    out = r.stdout + r.stderr
-    for code in ("arg-type", "call-arg", "attr-defined", "call-overload", "operator", "misc"):
-        assert f"[{code}]" in out, f"expected [{code}] diagnostic, got:\n{out}"
+    out = tc.rejected_output(tc.run_mypy(tmp_path, _WRONG), "mypy")
+    tc.assert_diagnostics(
+        out, ("arg-type", "call-arg", "attr-defined", "call-overload", "operator", "misc"), "[{}]"
+    )
     wrong_lines = len(re.findall(r"jit_typed_wrong\.py:\d+: error:", out))
     assert wrong_lines >= 20, f"expected one diagnostic per wrong use, got {wrong_lines}:\n{out}"
 

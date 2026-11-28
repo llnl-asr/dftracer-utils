@@ -16,6 +16,8 @@ import math
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import pytest
+
 from dftracer.utils import DataFrame, LazyFrame, Series
 from dftracer.utils._enums import DType
 
@@ -373,3 +375,21 @@ def load_findings(name: str, pandas_version: str = "") -> Dict[str, str]:
         assert key not in out, f"{name}: {key} is listed twice"
         out[key] = f"{tag}: {reason}"
     return out
+
+
+def build_params(groups, findings):
+    params = []
+    count: Dict[str, int] = {}
+    for kind, cases in groups:
+        for method, letters, args, kwargs in cases:
+            key = f"{kind}.{method}"
+            count[key] = count.get(key, 0) + 1
+            for letter in letters:
+                name = f"{key}#{count[key]}[{letter}]"
+                marks = []
+                if name in findings:
+                    marks.append(pytest.mark.xfail(reason=findings[name], strict=True))
+                params.append(
+                    pytest.param(kind, method, letter, args, kwargs, marks=marks, id=name)
+                )
+    return params

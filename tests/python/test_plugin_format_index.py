@@ -10,25 +10,12 @@ one ``id`` column. It appends each chunk it scans to the file named by
 
 from pathlib import Path
 
-import pytest
-
 import dftracer.utils as dft
-from dftracer.utils import dftracer_utils_ext as _ext
 from dftracer.utils.plugins import Plugins
 
-from .common import newest_test_plugin
+from .common import sdk_plugin, sdk_rows_and_index
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-_PLUGIN = newest_test_plugin("sdk_chunked_format_plugin", _REPO_ROOT)
-
-pytestmark = [
-    pytest.mark.skipif(
-        not hasattr(_ext, "LazyFrame"), reason="extension built without Arrow support"
-    ),
-    pytest.mark.skipif(not _PLUGIN, reason="no built sdk_chunked_format_plugin"),
-]
+_PLUGIN, pytestmark = sdk_plugin("sdk_chunked_format_plugin")
 
 
 def _scanned(log: Path):
@@ -36,12 +23,7 @@ def _scanned(log: Path):
 
 
 def test_scan_file_with_an_index_dir_skips_chunks(tmp_path, monkeypatch):
-    data = tmp_path / "data"
-    data.mkdir()
-    rows = data / "rows.sdk"
-    rows.write_text("SDKC\n" + "".join(f"{i}\n" for i in range(1, 17)))
-    index_dir = tmp_path / "index"
-    index_dir.mkdir()
+    rows, index_dir = sdk_rows_and_index(tmp_path, "sdk", "SDKC", 16)
     log = tmp_path / "scanned.log"
     monkeypatch.setenv("SDK_CHUNKED_LOG", str(log))
 

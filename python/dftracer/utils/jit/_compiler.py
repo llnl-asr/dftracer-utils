@@ -11,9 +11,11 @@ from typing import (
     Callable,
     Iterator,
     List,
+    Mapping,
     NamedTuple,
     NoReturn,
     Optional,
+    TypeVar,
     cast,
 )
 
@@ -33,6 +35,8 @@ from ._types import KIND_DTYPES, int_literal, is_float_dft, key_type, kind_type
 if TYPE_CHECKING:
     pass
 
+_M = TypeVar("_M")
+
 
 # Python 3.8 wraps a subscript's slice in ast.Index; 3.9+ stores the value
 # directly, and 3.14 may drop the class entirely, so resolve it defensively.
@@ -45,6 +49,23 @@ def unwrap_index(node: ast.AST) -> ast.expr:
     if _AST_INDEX is not None and isinstance(node, _AST_INDEX):
         node = getattr(node, "value", node)
     return cast(ast.expr, node)
+
+
+def _self_member_call(
+    node: ast.expr, self_name: str, members: Mapping[str, _M]
+) -> tuple[_M, str] | None:
+    """``(member, method)`` for ``self.<member>.<method>(...)`` when ``<member>``
+    is a key of ``members``, else None."""
+    if not (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Attribute)
+        and isinstance(node.func.value.value, ast.Name)
+        and node.func.value.value.id == self_name
+        and node.func.value.attr in members
+    ):
+        return None
+    return members[node.func.value.attr], node.func.attr
 
 
 # per-field default (0 / DFTU_STR_NONE), matching dftu_jit_resolve/accessors.
@@ -1855,16 +1876,7 @@ class Compiler:
         return lines
 
     def _store_method(self, node: ast.expr) -> tuple[StoreField, str] | None:
-        if not (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Attribute)
-            and isinstance(node.func.value.value, ast.Name)
-            and node.func.value.value.id == self.self_name
-            and node.func.value.attr in self.stores
-        ):
-            return None
-        return self.stores[node.func.value.attr], node.func.attr
+        return _self_member_call(node, self.self_name, self.stores)
 
     def _store_key_args(self, field: StoreField, node: ast.expr) -> list[str]:
         keys = self._keys(node)
@@ -1946,16 +1958,11 @@ class Compiler:
     def _chan_call(self, node: ast.expr) -> tuple[_PortDecl, str, ast.Call] | None:
         """``(port, method, call)`` for ``self.<port>.<method>(...)``, else None."""
         node = unwrap_index(node)
-        if not (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Attribute)
-            and isinstance(node.func.value.value, ast.Name)
-            and node.func.value.value.id == self.self_name
-            and node.func.value.attr in self.chans
-        ):
+        found = _self_member_call(node, self.self_name, self.chans)
+        if found is None:
             return None
-        return self.chans[node.func.value.attr], node.func.attr, node
+        assert isinstance(node, ast.Call)
+        return found[0], found[1], node
 
     def _port_where(self) -> str:
         if not self.flow:

@@ -8,8 +8,6 @@ calls on a port lower to the ports service."""
 import faulthandler
 import gzip
 import os
-import shutil
-import tempfile
 import time
 
 import pytest
@@ -18,12 +16,16 @@ from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 from dftracer.utils.runtime import Runtime
 
-from .jit_common import assert_located, load_module, plugin_stats
-
-pytestmark = pytest.mark.skipif(
-    not (shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")),
-    reason="no C++ compiler available for the jit backend",
+from .jit_common import (
+    BAD_PLUGIN_BASE,
+    assert_located,
+    load_module,
+    plugin_stats,
+    requires_cxx,
+    source_error,
 )
+
+pytestmark = requires_cxx
 
 THREADS = [1, 4]
 _N = 40
@@ -989,20 +991,10 @@ def test_two_plugins_of_one_name_that_both_declare_ports_fail_the_plan(trace):
 
 
 def _err(source):
-    with tempfile.TemporaryDirectory() as tmp:
-        with pytest.raises(jit.JitError) as info:
-            load_module(tmp, "bad_port", source)
-    assert_located(info.value)
-    return info.value
+    return source_error("bad_port", source)
 
 
-_HEAD = """
-from dftracer.utils import jit
-
-@jit.plugin
-class Bad:
-    n: int = 0
-"""
+_HEAD = BAD_PLUGIN_BASE
 
 _EVENT = """
     @jit.each_event

@@ -136,6 +136,20 @@ def sets_equal_nan(a, b):
             assert x == y
 
 
+def assert_matrix_equal(exact, df):
+    keep = [c for c in df.columns if c not in ("sets", "lists")]
+    pd.testing.assert_frame_equal(exact[keep], df[keep], **EQUAL)
+    sets_equal_nan(exact["sets"].tolist(), df["sets"].tolist())
+    sets_equal_nan(exact["lists"].tolist(), df["lists"].tolist())
+
+
+def multi_index_frame(values):
+    return pd.DataFrame(
+        {"v": values},
+        index=pd.MultiIndex.from_arrays([[0, 1, 2], ["a", "b", "c"]], names=[None, "lvl"]),
+    )
+
+
 def assert_round_trip(df, tmp_path, name="t.pfw.gz", **kwargs):
     path = str(tmp_path / name)
     save_table(df, path, name="t", **kwargs)
@@ -174,18 +188,12 @@ def test_a_table_read_returns_our_frame_that_restores_pandas_exactly(tmp_path):
     assert frame["sets"].to_list()[0] in ("[1,2]", "[2,1]")
     assert frame["lists"].to_list()[3] == '["a","b","a"]'
     exact = frame.to_pandas()
-    keep = [c for c in df.columns if c not in ("sets", "lists")]
-    pd.testing.assert_frame_equal(exact[keep], df[keep], **EQUAL)
-    sets_equal_nan(exact["sets"].tolist(), df["sets"].tolist())
-    sets_equal_nan(exact["lists"].tolist(), df["lists"].tolist())
+    assert_matrix_equal(exact, df)
     assert list(frame.to_pandas().dtypes.astype(str)) == list(df.dtypes.astype(str))
 
 
 def test_index_names_and_the_native_row_index(tmp_path):
-    df = pd.DataFrame(
-        {"v": [1.5, 2.5, 3.5]},
-        index=pd.MultiIndex.from_arrays([[0, 1, 2], ["a", "b", "c"]], names=[None, "lvl"]),
-    )
+    df = multi_index_frame([1.5, 2.5, 3.5])
     path = str(tmp_path / "t.pfw.gz")
     save_table(df, path, name="t")
     frame = load_table(path)

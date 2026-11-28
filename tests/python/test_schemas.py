@@ -164,11 +164,15 @@ def test_a_json_field_reads_canonical_text(tmp_path):
             blob: Json = field(path="args.blob")
 
 
-def test_a_field_of_mixed_types_is_a_json_column(tmp_path):
+def _mixed_retry_viewer(tmp_path):
     path = tmp_path / "mixed.ndjson.gz"
     lines = [json.dumps({"k": i, "retry": [0, 1, 2.5, "3", 3][i % 5]}) for i in range(10)]
     path.write_bytes(gzip.compress(("\n".join(lines) + "\n").encode()))
-    tv = dftu.trace.TraceViewer(str(path))
+    return dftu.trace.TraceViewer(str(path))
+
+
+def test_a_field_of_mixed_types_is_a_json_column(tmp_path):
+    tv = _mixed_retry_viewer(tmp_path)
     retry = tv.duql("sort k | take 5 | select retry").collect()["retry"]
     assert retry.is_json
     assert retry.to_list() == [0, 1, 2.5, "3", 3]
@@ -177,10 +181,7 @@ def test_a_field_of_mixed_types_is_a_json_column(tmp_path):
 
 def test_a_json_column_round_trips_through_arrow(tmp_path):
     pa = pytest.importorskip("pyarrow")
-    path = tmp_path / "mixed.ndjson.gz"
-    lines = [json.dumps({"k": i, "retry": [0, 1, 2.5, "3", 3][i % 5]}) for i in range(10)]
-    path.write_bytes(gzip.compress(("\n".join(lines) + "\n").encode()))
-    tv = dftu.trace.TraceViewer(str(path))
+    tv = _mixed_retry_viewer(tmp_path)
     retry = tv.duql("sort k | take 5 | select retry").collect()["retry"]
     arrow = retry.to_arrow()
     assert arrow.to_pylist() == ["0", "1", "2.5", '"3"', "3"]

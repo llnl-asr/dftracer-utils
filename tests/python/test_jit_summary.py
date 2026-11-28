@@ -51,41 +51,47 @@ def write_trace(path) -> str:
     return str(target)
 
 
-@jit.summary(name="acme.size_range", paths=["args.size"])
-class SizeRange:
-    n: int = 0
-    lo: float = 0.0
-    hi: float = 0.0
+def _range_summary(name, path):
+    @jit.summary(name=name, paths=[path])
+    class Range:
+        n: int = 0
+        lo: float = 0.0
+        hi: float = 0.0
 
-    def add(self, value):
-        if self.n == 0 or value < self.lo:
-            self.lo = value
-        if self.n == 0 or value > self.hi:
-            self.hi = value
-        self.n += 1
+        def add(self, value):
+            if self.n == 0 or value < self.lo:
+                self.lo = value
+            if self.n == 0 or value > self.hi:
+                self.hi = value
+            self.n += 1
 
-    def merge(self, other):
-        if other.n > 0:
-            if self.n == 0 or other.lo < self.lo:
-                self.lo = other.lo
-            if self.n == 0 or other.hi > self.hi:
-                self.hi = other.hi
-            self.n += other.n
+        def merge(self, other):
+            if other.n > 0:
+                if self.n == 0 or other.lo < self.lo:
+                    self.lo = other.lo
+                if self.n == 0 or other.hi > self.hi:
+                    self.hi = other.hi
+                self.n += other.n
 
-    def may_contain(self, cond):
-        if self.n == 0:
-            return False
-        if cond.op == jit.EQ:
-            return self.lo <= cond.value and cond.value <= self.hi
-        if cond.op == jit.LT:
-            return self.lo < cond.value
-        if cond.op == jit.LE:
-            return self.lo <= cond.value
-        if cond.op == jit.GT:
-            return self.hi > cond.value
-        if cond.op == jit.GE:
-            return self.hi >= cond.value
-        return True
+        def may_contain(self, cond):
+            if self.n == 0:
+                return False
+            if cond.op == jit.EQ:
+                return self.lo <= cond.value and cond.value <= self.hi
+            if cond.op == jit.LT:
+                return self.lo < cond.value
+            if cond.op == jit.LE:
+                return self.lo <= cond.value
+            if cond.op == jit.GT:
+                return self.hi > cond.value
+            if cond.op == jit.GE:
+                return self.hi >= cond.value
+            return True
+
+    return Range
+
+
+SizeRange = _range_summary("acme.size_range", "args.size")
 
 
 @pytest.fixture()
@@ -303,41 +309,7 @@ def write_wide_trace(path) -> str:
     return str(target)
 
 
-@jit.summary(name="acme.wide_range", paths=["args.x"])
-class WideRange:
-    n: int = 0
-    lo: float = 0.0
-    hi: float = 0.0
-
-    def add(self, value):
-        if self.n == 0 or value < self.lo:
-            self.lo = value
-        if self.n == 0 or value > self.hi:
-            self.hi = value
-        self.n += 1
-
-    def merge(self, other):
-        if other.n > 0:
-            if self.n == 0 or other.lo < self.lo:
-                self.lo = other.lo
-            if self.n == 0 or other.hi > self.hi:
-                self.hi = other.hi
-            self.n += other.n
-
-    def may_contain(self, cond):
-        if self.n == 0:
-            return False
-        if cond.op == jit.EQ:
-            return self.lo <= cond.value and cond.value <= self.hi
-        if cond.op == jit.LT:
-            return self.lo < cond.value
-        if cond.op == jit.LE:
-            return self.lo <= cond.value
-        if cond.op == jit.GT:
-            return self.hi > cond.value
-        if cond.op == jit.GE:
-            return self.hi >= cond.value
-        return True
+WideRange = _range_summary("acme.wide_range", "args.x")
 
 
 @pytest.mark.parametrize(

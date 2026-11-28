@@ -74,6 +74,21 @@ class TestDaskWorkerPlugin:
         assert default.threads == 2
 
 
+def _make_count_events():
+    def count_events(path):
+        import os
+
+        import dftracer.utils as dft
+
+        idx = os.path.dirname(path)
+        with dft.index.Indexer(files=[path], index_dir=idx) as ix:
+            ix.ensure()
+        tv = dft.trace.TraceViewer(path, index_dir=idx)
+        return tv.statistics()["duration_count"]
+
+    return count_events
+
+
 @pytest.mark.skipif(not DASK_DISTRIBUTED_AVAILABLE, reason="dask.distributed not available")
 class TestDaskWorkerPluginIntegration:
     """Integration tests with a real LocalCluster.
@@ -97,16 +112,7 @@ class TestDaskWorkerPluginIntegration:
             try:
                 client.register_plugin(DFTracerUtilsDaskWorkerPlugin(threads=2))
 
-                def count_events(path):
-                    import os
-
-                    import dftracer.utils as dft
-
-                    idx = os.path.dirname(path)
-                    with dft.index.Indexer(files=[path], index_dir=idx) as ix:
-                        ix.ensure()
-                    tv = dft.trace.TraceViewer(path, index_dir=idx)
-                    return tv.statistics()["duration_count"]
+                count_events = _make_count_events()
 
                 future = client.submit(count_events, gz_file)
                 result = future.result()
@@ -130,16 +136,7 @@ class TestDaskWorkerPluginIntegration:
             try:
                 client.register_plugin(DFTracerUtilsDaskWorkerPlugin(threads=2))
 
-                def count_events(path):
-                    import os
-
-                    import dftracer.utils as dft
-
-                    idx = os.path.dirname(path)
-                    with dft.index.Indexer(files=[path], index_dir=idx) as ix:
-                        ix.ensure()
-                    tv = dft.trace.TraceViewer(path, index_dir=idx)
-                    return tv.statistics()["duration_count"]
+                count_events = _make_count_events()
 
                 futures = client.map(count_events, files)
                 results = client.gather(futures)

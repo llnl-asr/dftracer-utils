@@ -7,7 +7,6 @@ later run reads them back, and Python reads the same namespace as a
 
 import gzip
 import os
-import shutil
 from pathlib import Path
 from typing import Tuple
 
@@ -19,12 +18,11 @@ from dftracer.utils.plugins import Plugins
 from dftracer.utils.runtime import Runtime
 from dftracer.utils.store import Store as PyStore
 
+from .jit_common import requires_cxx
+
 pa = pytest.importorskip("pyarrow")
 
-pytestmark = pytest.mark.skipif(
-    not (shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")),
-    reason="no C++ compiler available for the jit backend",
-)
+pytestmark = requires_cxx
 
 _N = 12
 

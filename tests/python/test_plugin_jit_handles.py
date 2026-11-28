@@ -10,16 +10,15 @@ generated C without a compiler and the end-to-end cross-worker reduction with on
 """
 
 import gzip
-import shutil
 
 import pytest
 
 from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 
-pa = pytest.importorskip("pyarrow")
+from .jit_common import requires_cxx
 
-_HAS_CXX = bool(shutil.which("c++") or shutil.which("clang++") or shutil.which("g++"))
+pa = pytest.importorskip("pyarrow")
 
 
 def _write_trace(path: str, durs) -> None:
@@ -42,20 +41,7 @@ def _scalar(results, name):
 
 
 def test_jit_scalar_accumulator_emits_keyless_agg():
-    @jit.plugin
-    class Stats:
-        per_pid = jit.map(key=(jit.i64,), value=jit.count())
-        total_dur = jit.map(key=(), value=jit.sum())
-        n_events = jit.map(key=(), value=jit.count())
-        max_dur = jit.map(key=(), value=jit.max())
-
-        @jit.each_event
-        def step(self, e):
-            self.per_pid[(e.pid,)] += 1
-            self.total_dur[()] += e.dur
-            self.n_events[()] += 1
-            self.max_dur[()].observe(e.dur)
-
+    Stats = _stats_plugin()
     src = Stats._jit_plugin.source
     rn = Stats._jit_plugin.result_names
     wire = {attr: wid for wid, attr in rn.items()}
@@ -117,7 +103,7 @@ def _stats_plugin():
     return Stats
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_scalar_accumulators_merge_across_scan(tmp_path):
     durs = [10 + i for i in range(200)]
     _write_trace(str(tmp_path / "trace.pfw.gz"), durs)
@@ -137,7 +123,7 @@ def test_jit_scalar_accumulators_merge_across_scan(tmp_path):
     assert _scalar(results, "min_dur") == min(durs)
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_scalar_only_plugin(tmp_path):
     # A plugin that declares only a scalar accumulator (no keyed result) still
     # emits its merged value.
@@ -174,7 +160,7 @@ def _shared_total_plugin():
     return Shared
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_same_named_accumulator_in_two_plugins_fails_the_build(tmp_path):
     # One accumulator wire id is one result name, so two plugins claiming it
     # is a collision the host refuses at load rather than resolving

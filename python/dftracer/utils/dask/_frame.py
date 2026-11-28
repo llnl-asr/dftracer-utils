@@ -84,16 +84,18 @@ _AGG_OP = {
 
 # Aggregates that need a whole group in one partition: exact only after a shuffle by the keys.
 _HOLISTIC = ("median", "quantile", "nunique", "set_union")
+
+
+def _direct(name: str) -> Callable[[str], Agg]:
+    def build(column: str) -> Agg:
+        return cast("Agg", getattr(col(column), name)())
+
+    return build
+
+
 # The combining aggregates computed straight on a whole group (the exact=True path).
 _DIRECT: dict[str, Callable[[str], Agg]] = {
-    "count": lambda c: col(c).count(),
-    "sum": lambda c: col(c).sum(),
-    "min": lambda c: col(c).min(),
-    "max": lambda c: col(c).max(),
-    "sumsq": lambda c: col(c).sumsq(),
-    "mean": lambda c: col(c).mean(),
-    "var": lambda c: col(c).var(),
-    "std": lambda c: col(c).std(),
+    name: _direct(name) for name in ("count", "sum", "min", "max", "sumsq", "mean", "var", "std")
 }
 # Shuffle by hash into pieces: above this many splits (inputs * outputs) use two stages.
 _TREE_THRESHOLD = 1024

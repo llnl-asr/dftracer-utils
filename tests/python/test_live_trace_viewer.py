@@ -104,27 +104,26 @@ def test_growth_between_reads(tmp_path, members):
     assert _count(first.snapshot()) == MEMBERS * ROWS
 
 
-def test_old_snapshot_keeps_its_rows_after_the_file_grows(tmp_path, members):
+def _snapshots_around_growth(tmp_path, members, measure=None):
     p = tmp_path / "a.pfw.gz"
     p.write_bytes(b"".join(members[:3]))
     live = LiveTraceViewer(str(p))
     old = live.snapshot()
-    assert _count(old) == 3 * ROWS
+    before = measure(old) if measure else None
     with open(p, "ab") as f:
         f.write(b"".join(members[3:]))
-    new = live.snapshot()
+    return old, live.snapshot(), before
+
+
+def test_old_snapshot_keeps_its_rows_after_the_file_grows(tmp_path, members):
+    old, new, before = _snapshots_around_growth(tmp_path, members, _count)
+    assert before == 3 * ROWS
     assert _count(old) == 3 * ROWS
     assert _count(new) == MEMBERS * ROWS
 
 
 def test_aggregation_on_an_old_snapshot_gives_the_old_count(tmp_path, members):
-    p = tmp_path / "a.pfw.gz"
-    p.write_bytes(b"".join(members[:3]))
-    live = LiveTraceViewer(str(p))
-    old = live.snapshot()
-    with open(p, "ab") as f:
-        f.write(b"".join(members[3:]))
-    new = live.snapshot()
+    old, new, _ = _snapshots_around_growth(tmp_path, members)
     assert _agg_total(old) == 3 * ROWS
     assert _agg_total(new) == MEMBERS * ROWS
 
@@ -142,28 +141,6 @@ def test_traceviewer_unchanged_on_finished_file(tmp_path, members):
     p = tmp_path / "a.pfw.gz"
     p.write_bytes(b"".join(members))
     assert _count(TraceViewer(str(p))) == MEMBERS * ROWS
-
-
-def _named(i, name):
-    row = {
-        "id": i,
-        "name": name,
-        "cat": "POSIX",
-        "pid": 1,
-        "tid": 1,
-        "ts": 1000 + i,
-        "dur": 5,
-        "ph": 1,
-        "args": {},
-    }
-    return gzip.compress((json.dumps(row) + "\n").encode())
-
-
-def _names(viewer):
-    out = []
-    for df in viewer.stream(batch_size=64):
-        out.extend(df["name"].to_list() if hasattr(df["name"], "to_list") else list(df["name"]))
-    return sorted(out)
 
 
 def _named(i, name):

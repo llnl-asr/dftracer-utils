@@ -23,6 +23,13 @@ def _indexer(files, index_dir):
     return dftu.index.Indexer(files, index_dir=index_dir)
 
 
+def _two_folders(env):
+    a = env.create_dft_trace_file_with_pid("A/a.pfw.gz", 1, num_events=5)
+    b = env.create_dft_trace_file_with_pid("B/b.pfw.gz", 2, num_events=5)
+    shared = os.path.join(env.temp_dir, "shared_index")
+    return a, b, shared, [os.path.dirname(a), os.path.dirname(b)]
+
+
 def _rows(files, index_dir):
     return _viewer(files, index_dir).lazy().collect().num_rows
 
@@ -325,10 +332,7 @@ class TestHardLinksAndStagingNames:
 class TestTwoFoldersOneIndexRoot:
     def test_two_folders_in_one_list_share_an_index_root(self):
         with Environment() as env:
-            a = env.create_dft_trace_file_with_pid("A/a.pfw.gz", 1, num_events=5)
-            b = env.create_dft_trace_file_with_pid("B/b.pfw.gz", 2, num_events=5)
-            shared = os.path.join(env.temp_dir, "shared_index")
-            folders = [os.path.dirname(a), os.path.dirname(b)]
+            a, b, shared, folders = _two_folders(env)
             both = _indexer(folders, shared)
             assert both.status().needs_work == [a, b]
             assert both.ensure().needs_work == []
@@ -337,10 +341,7 @@ class TestTwoFoldersOneIndexRoot:
 
     def test_a_rebuild_of_one_folder_keeps_the_data_of_the_other(self):
         with Environment() as env:
-            a = env.create_dft_trace_file_with_pid("A/a.pfw.gz", 1, num_events=5)
-            b = env.create_dft_trace_file_with_pid("B/b.pfw.gz", 2, num_events=5)
-            shared = os.path.join(env.temp_dir, "shared_index")
-            folders = [os.path.dirname(a), os.path.dirname(b)]
+            a, b, shared, folders = _two_folders(env)
             assert _indexer(folders, shared).ensure().needs_work == []
             before = _counts(folders, shared)
 
@@ -353,10 +354,7 @@ class TestTwoFoldersOneIndexRoot:
 
     def test_a_changed_file_in_one_folder_rebuilds_only_that_folder(self):
         with Environment() as env:
-            a = env.create_dft_trace_file_with_pid("A/a.pfw.gz", 1, num_events=5)
-            b = env.create_dft_trace_file_with_pid("B/b.pfw.gz", 2, num_events=5)
-            shared = os.path.join(env.temp_dir, "shared_index")
-            folders = [os.path.dirname(a), os.path.dirname(b)]
+            a, b, shared, folders = _two_folders(env)
             assert _indexer(folders, shared).ensure().needs_work == []
             env.create_dft_trace_file_with_pid("A/a.pfw.gz", 1, num_events=9)
             assert _indexer(folders, shared).status().needs_work == [a]

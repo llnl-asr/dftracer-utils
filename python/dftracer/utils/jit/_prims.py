@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import (
     TYPE_CHECKING,
     Callable,
+    NoReturn,
 )
 
 from .._jit_errors import JitError
@@ -22,8 +23,8 @@ if TYPE_CHECKING:
 # value cannot be read at Python runtime.
 
 
-def _prim(name: str) -> Callable[..., int]:
-    def marker(*args: int) -> int:
+def _marker(name: str) -> Callable[..., NoReturn]:
+    def marker(*args: float) -> NoReturn:
         raise JitError(
             f"jit.{name} is a plugin primitive; use it inside a @jit.each_event "
             f"body, where it lowers to dftu_{name}_* in C."
@@ -31,6 +32,10 @@ def _prim(name: str) -> Callable[..., int]:
 
     marker.__name__ = name
     return marker
+
+
+def _prim(name: str) -> Callable[..., int]:
+    return _marker(name)
 
 
 ilog2 = _prim("ilog2")
@@ -98,14 +103,7 @@ fastrange = _prim("fastrange")
 
 
 def _primf(name: str) -> Callable[..., float]:
-    def marker(*args: float) -> float:
-        raise JitError(
-            f"jit.{name} is a plugin primitive; use it inside a @jit.each_event "
-            f"body, where it lowers to dftu_{name}_* in C."
-        )
-
-    marker.__name__ = name
-    return marker
+    return _marker(name)
 
 
 fmin = _primf("fmin")

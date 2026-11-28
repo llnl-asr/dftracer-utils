@@ -14,19 +14,11 @@ pa = pytest.importorskip("pyarrow")
 
 import dftracer.utils as dft  # noqa: E402
 from dftracer.utils import DataFrame, col  # noqa: E402
-from dftracer.utils import dftracer_utils_ext as _ext  # noqa: E402
 from dftracer.utils.plugins import Plugins  # noqa: E402
 
-from .common import find_installed_example_plugin  # noqa: E402
+from .common import installed_plugin  # noqa: E402
 
-_PLUGIN = find_installed_example_plugin("stats_udafs")
-
-pytestmark = [
-    pytest.mark.skipif(
-        not hasattr(_ext, "LazyFrame"), reason="extension built without Arrow support"
-    ),
-    pytest.mark.skipif(not _PLUGIN, reason="no stats_udafs plugin installed next to the extension"),
-]
+_PLUGIN, pytestmark = installed_plugin("stats_udafs")
 
 _KEYS = [1, 1, 1, 2, 2, 3, 3, 3, 3, 1, 2, 3]
 _VALS = [4.0, 1.0, 9.0, 2.0, None, 8.0, 3.0, None, 5.0, 7.0, 6.0, 1.5]

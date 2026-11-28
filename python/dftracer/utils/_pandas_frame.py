@@ -1299,17 +1299,18 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         to_json = cast("Callable[..., str | None]", self._frame().to_pandas().to_json)
         return to_json(path, **kwargs)
 
+    def _pandas_text(self, name: str, index: bool | None, kwargs: dict[str, object]) -> str:
+        render = cast("Callable[..., str]", getattr(self._frame().to_pandas(), name))
+        return render(index=self._writes_index(index), **kwargs)
+
     def to_string(self, index: bool | None = None, **kwargs: object) -> str:
-        to_string = cast("Callable[..., str]", self._frame().to_pandas().to_string)
-        return to_string(index=self._writes_index(index), **kwargs)
+        return self._pandas_text("to_string", index, kwargs)
 
     def to_markdown(self, index: bool | None = None, **kwargs: object) -> str:
-        to_markdown = cast("Callable[..., str]", self._frame().to_pandas().to_markdown)
-        return to_markdown(index=self._writes_index(index), **kwargs)
+        return self._pandas_text("to_markdown", index, kwargs)
 
     def to_html(self, index: bool | None = None, **kwargs: object) -> str:
-        to_html = cast("Callable[..., str]", self._frame().to_pandas().to_html)
-        return to_html(index=self._writes_index(index), **kwargs)
+        return self._pandas_text("to_html", index, kwargs)
 
     def to_records(self) -> list[tuple[Scalar, ...]]:
         return list(self.itertuples(index=False, name=None))

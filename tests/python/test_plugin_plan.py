@@ -7,41 +7,16 @@ line ``SDKP`` and then one integer per line, in the column ``id``. Its plan hook
 reads the filters as one duql text, and its explain hook prints that text.
 """
 
-from pathlib import Path
-
-import pytest
-
 import dftracer.utils as dft
-from dftracer.utils import dftracer_utils_ext as _ext
 from dftracer.utils.plugins import Plugins
 
-from .common import newest_test_plugin
+from .common import sdk_plugin, sdk_rows_and_index
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-_PLUGIN = newest_test_plugin("sdk_plan_plugin", _REPO_ROOT)
-
-pytestmark = [
-    pytest.mark.skipif(
-        not hasattr(_ext, "LazyFrame"), reason="extension built without Arrow support"
-    ),
-    pytest.mark.skipif(not _PLUGIN, reason="no built sdk_plan_plugin"),
-]
-
-
-def _rows(tmp_path: Path) -> Path:
-    data = tmp_path / "data"
-    data.mkdir()
-    rows = data / "rows.sdkp"
-    rows.write_text("SDKP\n" + "".join(f"{i}\n" for i in range(1, 6)))
-    return rows
+_PLUGIN, pytestmark = sdk_plugin("sdk_plan_plugin")
 
 
 def test_explain_shows_the_plan_and_the_duql_the_plugin_got(tmp_path):
-    rows = _rows(tmp_path)
-    index_dir = tmp_path / "index"
-    index_dir.mkdir()
+    rows, index_dir = sdk_rows_and_index(tmp_path, "sdkp", "SDKP", 5)
     plugins = Plugins([_PLUGIN])
     try:
         plan = dft.scan_file(str(rows), str(index_dir)).filter(dft.col("id") > 2).explain()
@@ -52,9 +27,7 @@ def test_explain_shows_the_plan_and_the_duql_the_plugin_got(tmp_path):
 
 
 def test_explain_analyze_hands_the_token_to_the_scan(tmp_path):
-    rows = _rows(tmp_path)
-    index_dir = tmp_path / "index"
-    index_dir.mkdir()
+    rows, index_dir = sdk_rows_and_index(tmp_path, "sdkp", "SDKP", 5)
     plugins = Plugins([_PLUGIN])
     try:
         lf = dft.scan_file(str(rows), str(index_dir)).filter(dft.col("id") > 2)

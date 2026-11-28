@@ -21,7 +21,14 @@ pd = pytest.importorskip("pandas")
 from dftracer.utils import DataFrame, Series  # noqa: E402
 
 from .common import skip_below_pandas3  # noqa: E402
-from .parity_common import R, compare, load_findings, norm_pandas, resolve  # noqa: E402
+from .parity_common import (  # noqa: E402
+    R,
+    build_params,
+    compare,
+    load_findings,
+    norm_pandas,
+    resolve,
+)
 
 # pandas 2 warns about behaviours it deprecates (argsort over NA, apply over
 # the grouping columns); the cases run the documented call either way.
@@ -563,30 +570,15 @@ STR_CASES = [
 FINDINGS = load_findings("parity_findings_pandas.txt", pd.__version__)
 
 
-def _build_params():
-    params = []
-    count = {}
-    for kind, cases in (
+PARAMS = build_params(
+    (
         ("series", SERIES_CASES),
         ("frame", FRAME_CASES),
         ("groupby", GROUPBY_CASES),
         ("str", STR_CASES),
-    ):
-        for method, letters, args, kwargs in cases:
-            key = f"{kind}.{method}"
-            count[key] = count.get(key, 0) + 1
-            for letter in letters:
-                name = f"{key}#{count[key]}[{letter}]"
-                marks = []
-                if name in FINDINGS:
-                    marks.append(pytest.mark.xfail(reason=FINDINGS[name], strict=True))
-                params.append(
-                    pytest.param(kind, method, letter, args, kwargs, marks=marks, id=name)
-                )
-    return params
-
-
-PARAMS = _build_params()
+    ),
+    FINDINGS,
+)
 
 
 def _receiver(kind, letter, side):

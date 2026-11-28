@@ -40,6 +40,56 @@ def _make_trace(env, name, rows):
     return path
 
 
+def _meta_row(name, label, value):
+    return {
+        "ph": 4,
+        "name": name,
+        "pid": 1,
+        "tid": 1,
+        "ts": 0,
+        "args": {"name": label, "value": value},
+    }
+
+
+def _nested_rows(spans, pid=1, cat="posix"):
+    return [
+        {"ph": 1, "name": n, "cat": cat, "pid": pid, "tid": 1, "ts": t, "dur": d}
+        for n, t, d in spans
+    ]
+
+
+def _write_ranked_trace(gz, tmp_path, second_line):
+    """Two PR lines, three POSIX reads on pid 100, two lines of `second_line`."""
+    pr = (
+        '{"ph":4,"name":"PR","cat":"dftracer","pid":%d,"tid":0,'
+        '"args":{"name":"rank","value":"%d"}}\n'
+    )
+    with gzip.open(gz, "wt") as f:
+        f.write(pr % (100, 0))
+        f.write(pr % (200, 1))
+        for i in range(3):
+            f.write(
+                '{"ph":1,"name":"read","cat":"POSIX","pid":100,"tid":1,'
+                '"ts":%d,"dur":5,"args":{}}\n' % (1000 + i)
+            )
+        for i in range(2):
+            f.write(second_line % (2000 + i))
+    with dftu_utils.index.Indexer(files=[gz], index_dir=str(tmp_path)) as ix:
+        ix.ensure()
+
+
+def _write_read_sizes(gz, tmp_path, arg_name, scale):
+    with gzip.open(gz, "wt") as f:
+        for i in range(100):
+            f.write(
+                '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,'
+                '"ts":%d,"dur":%d,"args":{"%s":%d}}\n'
+                % (1000 + i, 10 + i, arg_name, scale * (i + 1))
+            )
+    with dftu_utils.index.Indexer(files=[gz], index_dir=str(tmp_path)) as ix:
+        ix.ensure()
+
+
 class TestTraceViewer:
     def test_collect_group_by_agg_returns_arrow(self):
         with Environment(lines=200) as env:
@@ -287,30 +337,9 @@ class TestTraceViewer:
         # per-event column and as a group key.
         with Environment(lines=1) as env:
             rows = [
-                {
-                    "ph": 4,
-                    "name": "FH",
-                    "pid": 1,
-                    "tid": 1,
-                    "ts": 0,
-                    "args": {"name": "/data/f.dat", "value": "fa"},
-                },
-                {
-                    "ph": 4,
-                    "name": "HH",
-                    "pid": 1,
-                    "tid": 1,
-                    "ts": 0,
-                    "args": {"name": "node01", "value": "h1"},
-                },
-                {
-                    "ph": 4,
-                    "name": "SH",
-                    "pid": 1,
-                    "tid": 1,
-                    "ts": 0,
-                    "args": {"name": "/opt/laghos", "value": "e1"},
-                },
+                _meta_row("FH", "/data/f.dat", "fa"),
+                _meta_row("HH", "node01", "h1"),
+                _meta_row("SH", "/opt/laghos", "e1"),
                 {
                     "ph": 1,
                     "name": "start",
@@ -467,10 +496,7 @@ class TestTraceViewer:
     def test_call_tree_and_flamegraph(self):
         # One (pid,tid) lane, nested: A[0,100) > B[10,40) > C[15,25).
         with Environment(lines=1) as env:
-            rows = [
-                {"ph": 1, "name": n, "cat": "posix", "pid": 1, "tid": 1, "ts": t, "dur": d}
-                for n, t, d in [("A", 0, 100), ("B", 10, 30), ("C", 15, 10)]
-            ]
+            rows = _nested_rows([("A", 0, 100), ("B", 10, 30), ("C", 15, 10)])
             gz = _make_trace(env, "tree.pfw.gz", rows)
 
             ct = TraceViewer(gz).call_tree().collect().to_dict()
@@ -499,10 +525,7 @@ class TestTraceViewer:
 
     def test_containment_single_fold_both_outputs(self):
         with Environment(lines=1) as env:
-            rows = [
-                {"ph": 1, "name": n, "cat": "posix", "pid": 1, "tid": 1, "ts": t, "dur": d}
-                for n, t, d in [("A", 0, 100), ("B", 10, 30), ("C", 15, 10)]
-            ]
+            rows = _nested_rows([("A", 0, 100), ("B", 10, 30), ("C", 15, 10)])
             gz = _make_trace(env, "both.pfw.gz", rows)
 
             # Standalone: one scan, both frames.
@@ -555,10 +578,7 @@ class TestTraceViewer:
     def test_session_fuses_flamegraph_with_agg(self):
         # One scan feeds a group_by agg AND a flamegraph branch.
         with Environment(lines=1) as env:
-            rows = [
-                {"ph": 1, "name": n, "cat": "posix", "pid": 1, "tid": 1, "ts": t, "dur": d}
-                for n, t, d in [("A", 0, 100), ("B", 10, 30), ("C", 15, 10)]
-            ]
+            rows = _nested_rows([("A", 0, 100), ("B", 10, 30), ("C", 15, 10)])
             gz = _make_trace(env, "sess_tree.pfw.gz", rows)
             tv = TraceViewer(gz)
             with tv.session() as s:
@@ -907,27 +927,11 @@ class TestTraceViewer:
         """A session runs several aggregation branches over one scan; each branch
         matches its standalone collect(), and per-branch filters/rank work."""
         gz = str(tmp_path / "sess.pfw.gz")
-        with gzip.open(gz, "wt") as f:
-            f.write(
-                '{"ph":4,"name":"PR","cat":"dftracer","pid":100,"tid":0,'
-                '"args":{"name":"rank","value":"0"}}\n'
-            )
-            f.write(
-                '{"ph":4,"name":"PR","cat":"dftracer","pid":200,"tid":0,'
-                '"args":{"name":"rank","value":"1"}}\n'
-            )
-            for i in range(3):
-                f.write(
-                    '{"ph":1,"name":"read","cat":"POSIX","pid":100,"tid":1,'
-                    '"ts":%d,"dur":5,"args":{}}\n' % (1000 + i)
-                )
-            for i in range(2):
-                f.write(
-                    '{"ph":1,"name":"write","cat":"STDIO","pid":200,"tid":1,'
-                    '"ts":%d,"dur":7,"args":{}}\n' % (2000 + i)
-                )
-        with dftu_utils.index.Indexer(files=[gz], index_dir=str(tmp_path)) as ix:
-            ix.ensure()
+        _write_ranked_trace(
+            gz,
+            tmp_path,
+            '{"ph":1,"name":"write","cat":"STDIO","pid":200,"tid":1,"ts":%d,"dur":7,"args":{}}\n',
+        )
         out = str(tmp_path / "posix.pfw.gz")
         tv = dftu_utils.trace.TraceViewer(gz, index_dir=str(tmp_path))
         with tv.session() as s:
@@ -1032,27 +1036,11 @@ class TestTraceViewer:
     def test_group_by_rank_resolves_pid_via_pr_metadata(self, tmp_path):
         """group_by("rank") harvests pid -> rank from PR metadata at query time."""
         gz = str(tmp_path / "rank.pfw.gz")
-        with gzip.open(gz, "wt") as f:
-            f.write(
-                '{"ph":4,"name":"PR","cat":"dftracer","pid":100,"tid":0,'
-                '"args":{"name":"rank","value":"0"}}\n'
-            )
-            f.write(
-                '{"ph":4,"name":"PR","cat":"dftracer","pid":200,"tid":0,'
-                '"args":{"name":"rank","value":"1"}}\n'
-            )
-            for i in range(3):
-                f.write(
-                    '{"ph":1,"name":"read","cat":"POSIX","pid":100,"tid":1,'
-                    '"ts":%d,"dur":5,"args":{}}\n' % (1000 + i)
-                )
-            for i in range(2):
-                f.write(
-                    '{"ph":1,"name":"read","cat":"POSIX","pid":200,"tid":1,'
-                    '"ts":%d,"dur":5,"args":{}}\n' % (2000 + i)
-                )
-        with dftu_utils.index.Indexer(files=[gz], index_dir=str(tmp_path)) as ix:
-            ix.ensure()
+        _write_ranked_trace(
+            gz,
+            tmp_path,
+            '{"ph":1,"name":"read","cat":"POSIX","pid":200,"tid":1,"ts":%d,"dur":5,"args":{}}\n',
+        )
         df = (
             (
                 dftu_utils.trace.TraceViewer(gz, index_dir=str(tmp_path))
@@ -1069,14 +1057,7 @@ class TestTraceViewer:
     def test_size_derived_from_ret_for_io(self, tmp_path):
         """For POSIX read/write, ret is the byte count, so size == sum(ret)."""
         gz = str(tmp_path / "io.pfw.gz")
-        with gzip.open(gz, "wt") as f:
-            for i in range(100):
-                f.write(
-                    '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,'
-                    '"ts":%d,"dur":%d,"args":{"ret":%d}}\n' % (1000 + i, 10 + i, 10 * (i + 1))
-                )
-        with dftu_utils.index.Indexer(files=[gz], index_dir=str(tmp_path)) as ix:
-            ix.ensure()
+        _write_read_sizes(gz, tmp_path, "ret", 10)
         tbl = (
             dftu_utils.trace.TraceViewer(gz, index_dir=str(tmp_path))
             .group_by("cat")
@@ -1087,14 +1068,7 @@ class TestTraceViewer:
 
     def test_auto_numeric_args_surfaces_size(self, tmp_path):
         gz = str(tmp_path / "sz.pfw.gz")
-        with gzip.open(gz, "wt") as f:
-            for i in range(100):
-                f.write(
-                    '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,'
-                    '"ts":%d,"dur":%d,"args":{"size":%d}}\n' % (1000 + i, 10 + i, 100 * (i + 1))
-                )
-        with dftu_utils.index.Indexer(files=[gz], index_dir=str(tmp_path)) as ix:
-            ix.ensure()
+        _write_read_sizes(gz, tmp_path, "size", 100)
         tbl = (
             dftu_utils.trace.TraceViewer(gz, index_dir=str(tmp_path))
             .group_by("cat")

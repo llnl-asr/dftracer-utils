@@ -71,6 +71,15 @@ def test_lookup_over_the_caps_equals_a_dictionary(tmp_path, monkeypatch, budget)
     assert any(t in want for t in calls) and any(t not in want for t in calls)
 
 
+def _assert_phase_counts_per_call(events, got):
+    per_pid = {}
+    for e in events:
+        if e["name"] == "phase":
+            per_pid[e["pid"]] = per_pid.get(e["pid"], 0) + 1
+    want = {e["tid"]: per_pid.get(e["pid"], 0) for e in events if e["name"] == "call"}
+    assert dict(zip(got["tid"], got["n"])) == want
+
+
 def test_lookup_into_over_the_caps_counts_matches(tmp_path, monkeypatch):
     monkeypatch.setenv("DUQL_LOOKUP_MAX_ROWS", "10")
     events = _events(4, 2000, 900)
@@ -84,12 +93,7 @@ def test_lookup_into_over_the_caps_counts_matches(tmp_path, monkeypatch):
         .collect()
         .to_dict()
     )
-    per_pid = {}
-    for e in events:
-        if e["name"] == "phase":
-            per_pid[e["pid"]] = per_pid.get(e["pid"], 0) + 1
-    want = {e["tid"]: per_pid.get(e["pid"], 0) for e in events if e["name"] == "call"}
-    assert dict(zip(got["tid"], got["n"])) == want
+    _assert_phase_counts_per_call(events, got)
 
 
 @pytest.mark.parametrize("budget", [1024, 0])
@@ -120,12 +124,7 @@ def test_sub_queries_over_the_caps_equal_a_reference(tmp_path, monkeypatch, budg
         .collect()
         .to_dict()
     )
-    per_pid = {}
-    for e in events:
-        if e["name"] == "phase":
-            per_pid[e["pid"]] = per_pid.get(e["pid"], 0) + 1
-    want = {e["tid"]: per_pid.get(e["pid"], 0) for e in events if e["name"] == "call"}
-    assert dict(zip(got["tid"], got["n"])) == want
+    _assert_phase_counts_per_call(events, got)
 
 
 def test_a_top_level_in_reads_distinct_rows_over_the_caps(tmp_path, monkeypatch):

@@ -7,7 +7,6 @@ and compares the result with the same update logic run in plain Python."""
 
 import gzip
 import os
-import shutil
 from collections import defaultdict
 from typing import DefaultDict, Dict, List, Set, Tuple
 
@@ -17,12 +16,11 @@ from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 from dftracer.utils.runtime import Runtime
 
+from .jit_common import requires_cxx
+
 pa = pytest.importorskip("pyarrow")
 
-pytestmark = pytest.mark.skipif(
-    not (shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")),
-    reason="no C++ compiler available for the jit backend",
-)
+pytestmark = requires_cxx
 
 _FILES = 6
 _PER_FILE = 40

@@ -697,6 +697,13 @@ class TestCollectTypedRawFallback:
             assert 0 < one < all_rows
 
 
+def _occ_event(name="a", pid=1, tid=1, ts=0, dur=500000):
+    return (
+        '{"name":"%s","cat":"c","pid":%d,"tid":%d,"ts":%d,"dur":%d,'
+        '"ph":1,"args":{"hhash":"aa"}}' % (name, pid, tid, ts, dur)
+    )
+
+
 class TestOccupancyMetrics:
     """busy/concurrency/utilization via the time-window reduction: each bucket is
     a 64-sub-slot coverage mask, an event ORs the sub-slots it covers, and busy
@@ -704,19 +711,24 @@ class TestOccupancyMetrics:
     resolution). Bounded by bucket count and OR-mergeable, so it streams over big
     traces and across shards."""
 
-    def _index(self, env, lines, interval_ms=1000):
-        import gzip
+    @staticmethod
+    def _check_busy(t, busy, concurrency):
+        assert t["sum_dur"][0].as_py() == 1_000_000
+        assert t["busy"][0].as_py() == busy
+        assert abs(t["concurrency"][0].as_py() - concurrency) < 1e-9
 
-        from dftracer.utils.index import AggregationConfig, Indexer
-
-        p = os.path.join(env.temp_dir, "occ.pfw.gz")
-        with gzip.open(p, "wt") as f:
-            f.write("\n".join(lines) + "\n")
-        Indexer(
-            files=[p],
-            aggregation_config=AggregationConfig(time_interval_ms=interval_ms),
-        ).build(force=True)
-        return p
+    def _occ(self, per_file, begin, end, *aggs, flt=None):
+        pa = pytest.importorskip("pyarrow")
+        with Environment() as env:
+            paths = self._index_files(env, per_file)
+            tv = dftu_utils.trace.TraceViewer(paths, index_dir=env.temp_dir)
+            return pa.table(
+                tv.time_range(begin, end)
+                .filter(flt or f'cat == "c" and ts < {end}')
+                .group_by("cat")
+                .agg(*aggs)
+                .collect()
+            )
 
     def _index_files(self, env, per_file, interval_ms=1000):
         import gzip
@@ -739,122 +751,45 @@ class TestOccupancyMetrics:
         # Two events fully overlapping [0, 500000) on two threads: sum(dur) is
         # 1000000, but only 500000 of wall-clock passed, so busy caps at the
         # window and concurrency = sum / busy = 2.
-        pa = pytest.importorskip("pyarrow")
-        lines = [
-            '{"name":"a","cat":"c","pid":1,"tid":1,"ts":0,"dur":500000,'
-            '"ph":1,"args":{"hhash":"aa"}}',
-            '{"name":"a","cat":"c","pid":1,"tid":2,"ts":0,"dur":500000,'
-            '"ph":1,"args":{"hhash":"aa"}}',
-        ]
-        with Environment() as env:
-            p = self._index(env, lines)
-            tv = dftu_utils.trace.TraceViewer([p], index_dir=env.temp_dir)
-            t = pa.table(
-                tv.time_range(0, 500_000)
-                .filter('cat == "c" and ts < 500000')
-                .group_by("cat")
-                .agg("busy", "concurrency", "sum:dur")
-                .collect()
-            )
-            assert t["sum_dur"][0].as_py() == 1_000_000
-            assert t["busy"][0].as_py() == 500_000  # capped at the window
-            assert abs(t["concurrency"][0].as_py() - 2.0) < 1e-9
+        lines = [_occ_event(dur=500000), _occ_event(tid=2, dur=500000)]
+        t = self._occ([lines], 0, 500_000, "busy", "concurrency", "sum:dur")
+        # capped at the window
+        self._check_busy(t, 500_000, 2.0)
 
     def test_serial_fills_window(self):
         # Two back-to-back events covering the whole window: no overlap, so busy
         # equals the window and concurrency = 1.
-        pa = pytest.importorskip("pyarrow")
-        lines = [
-            '{"name":"a","cat":"c","pid":1,"tid":1,"ts":0,"dur":500000,'
-            '"ph":1,"args":{"hhash":"aa"}}',
-            '{"name":"a","cat":"c","pid":1,"tid":1,"ts":500000,"dur":500000,'
-            '"ph":1,"args":{"hhash":"aa"}}',
-        ]
-        with Environment() as env:
-            p = self._index(env, lines)
-            tv = dftu_utils.trace.TraceViewer([p], index_dir=env.temp_dir)
-            t = pa.table(
-                tv.time_range(0, 1_000_000)
-                .filter('cat == "c" and ts < 1000000')
-                .group_by("cat")
-                .agg("busy", "concurrency", "sum:dur")
-                .collect()
-            )
-            assert t["sum_dur"][0].as_py() == 1_000_000
-            assert t["busy"][0].as_py() == 1_000_000
-            assert abs(t["concurrency"][0].as_py() - 1.0) < 1e-9
+        lines = [_occ_event(dur=500000), _occ_event(ts=500000, dur=500000)]
+        t = self._occ([lines], 0, 1_000_000, "busy", "concurrency", "sum:dur")
+        self._check_busy(t, 1_000_000, 1.0)
 
     def test_windowed_and_filtered(self):
-        pa = pytest.importorskip("pyarrow")
-        lines = [
-            '{"name":"a","cat":"c","pid":1,"tid":1,"ts":0,"dur":500000,'
-            '"ph":1,"args":{"hhash":"aa"}}',
-            '{"name":"b","cat":"c","pid":1,"tid":2,"ts":250000,"dur":500000,'
-            '"ph":1,"args":{"hhash":"aa"}}',
-        ]
-        with Environment() as env:
-            p = self._index(env, lines)
-            tv = dftu_utils.trace.TraceViewer([p], index_dir=env.temp_dir)
-            # Window excludes A (ts=0) and keeps only B [250000, 750000): busy is
-            # B's duration, uncapped since it fits the window.
-            win = pa.table(
-                tv.time_range(100_000, 900_000)
-                .filter('cat == "c" and ts >= 100000')
-                .group_by("cat")
-                .agg("busy", "count")
-                .collect()
-            )
-            assert win["count"][0].as_py() == 1
-            assert win["busy"][0].as_py() == 500_000
+        lines = [_occ_event(dur=500000), _occ_event(name="b", tid=2, ts=250000, dur=500000)]
+        # Window excludes A (ts=0) and keeps only B [250000, 750000): busy is
+        # B's duration, uncapped since it fits the window.
+        win = self._occ(
+            [lines], 100_000, 900_000, "busy", "count", flt='cat == "c" and ts >= 100000'
+        )
+        assert win["count"][0].as_py() == 1
+        assert win["busy"][0].as_py() == 500_000
 
     def test_merges_across_files(self):
         # Two events overlapping the same window but in SEPARATE files: occupancy
         # must OR-merge across sources to the union (500000), not sum to 1000000.
         # This is the same merge_accum path shards/MPI ranks combine through, so
         # it guards the distributed merge, not just a single scan.
-        pa = pytest.importorskip("pyarrow")
-        f0 = [
-            '{"name":"a","cat":"c","pid":1,"tid":1,"ts":0,"dur":500000,'
-            '"ph":1,"args":{"hhash":"aa"}}'
-        ]
-        f1 = [
-            '{"name":"a","cat":"c","pid":2,"tid":1,"ts":0,"dur":500000,'
-            '"ph":1,"args":{"hhash":"aa"}}'
-        ]
-        with Environment() as env:
-            paths = self._index_files(env, [f0, f1])
-            tv = dftu_utils.trace.TraceViewer(paths, index_dir=env.temp_dir)
-            t = pa.table(
-                tv.time_range(0, 500_000)
-                .filter('cat == "c" and ts < 500000')
-                .group_by("cat")
-                .agg("busy", "concurrency", "sum:dur")
-                .collect()
-            )
-            assert t["sum_dur"][0].as_py() == 1_000_000
-            assert t["busy"][0].as_py() == 500_000  # union across files, OR-merged
-            assert abs(t["concurrency"][0].as_py() - 2.0) < 1e-9
+        f0 = [_occ_event(dur=500000)]
+        f1 = [_occ_event(pid=2, dur=500000)]
+        t = self._occ([f0, f1], 0, 500_000, "busy", "concurrency", "sum:dur")
+        # union across files, OR-merged
+        self._check_busy(t, 500_000, 2.0)
 
     def test_active_peak_concurrency(self):
         # 3 events overlapping the window -> peak concurrent headcount 3.
-        pa = pytest.importorskip("pyarrow")
-        lines = [
-            '{"name":"a","cat":"c","pid":1,"tid":%d,"ts":0,"dur":100000,'
-            '"ph":1,"args":{"hhash":"aa"}}' % tid
-            for tid in (1, 2, 3)
-        ]
-        with Environment() as env:
-            p = self._index(env, lines)
-            tv = dftu_utils.trace.TraceViewer([p], index_dir=env.temp_dir)
-            t = pa.table(
-                tv.time_range(0, 100_000)
-                .filter('cat == "c" and ts < 100000')
-                .group_by("cat")
-                .agg("active", "count")
-                .collect()
-            )
-            assert t["count"][0].as_py() == 3
-            assert t["active"][0].as_py() == 3  # peak concurrent
+        lines = [_occ_event(tid=tid, dur=100000) for tid in (1, 2, 3)]
+        t = self._occ([lines], 0, 100_000, "active", "count")
+        assert t["count"][0].as_py() == 3
+        assert t["active"][0].as_py() == 3  # peak concurrent
 
     def test_partial_transport_round_trip(self):
         # The distributed wire: each "rank" viewer serializes a partial via
@@ -863,14 +798,8 @@ class TestOccupancyMetrics:
         # and OR-merge to the union - if the partial dropped the masks, busy
         # would come back 0.
         pa = pytest.importorskip("pyarrow")
-        f0 = [
-            '{"name":"a","cat":"c","pid":1,"tid":1,"ts":0,"dur":500000,'
-            '"ph":1,"args":{"hhash":"aa"}}'
-        ]
-        f1 = [
-            '{"name":"a","cat":"c","pid":2,"tid":1,"ts":0,"dur":500000,'
-            '"ph":1,"args":{"hhash":"aa"}}'
-        ]
+        f0 = [_occ_event(dur=500000)]
+        f1 = [_occ_event(pid=2, dur=500000)]
         with Environment() as env:
             p0, p1 = self._index_files(env, [f0, f1])
 

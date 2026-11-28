@@ -309,19 +309,7 @@ def test_a_dataframe_alias_gives_what_pandas_gives_for_the_pandas_keywords(alias
 
 
 LAZY_CASES: Dict[str, Tuple[Callable, Callable]] = {
-    "sort_values": (
-        lambda f: f.sort_values("a", ascending=False),
-        lambda f: f.sort_values("a", ascending=False),
-    ),
-    "drop_duplicates": (
-        lambda f: f.drop_duplicates(subset=["k"]),
-        lambda f: f.drop_duplicates(subset=["k"]),
-    ),
-    "take": (lambda f: f.take([4, 0]), lambda f: f.take([4, 0])),
-    "aggregate": (
-        lambda f: f.select("a", "b").aggregate("sum"),
-        lambda f: f[["a", "b"]].aggregate("sum").to_frame().T,
-    ),
+    k: FRAME_CASES[k] for k in ("sort_values", "drop_duplicates", "take", "aggregate")
 }
 
 

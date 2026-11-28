@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/span.h>
@@ -32,15 +33,9 @@ dstd::String input_dir(dftu_utils_test::TestEnvironment& env) {
     return dir;
 }
 
-dstd::String create_pfw_gz(dftu_utils_test::TestEnvironment& env,
-                           int event_count, int id) {
-    auto trace_gz = env.create_dft_test_gzip_file(event_count);
-    if (trace_gz.empty()) return "";
-
-    dstd::String pfw_path =
-        input_dir(env) + "/trace_" + dstd::to_string(id) + ".pfw.gz";
-    REQUIRE(dstd::fs::rename(trace_gz, pfw_path).has_value());
-    return pfw_path;
+dstd::String create_input_trace(dftu_utils_test::TestEnvironment& env,
+                                int event_count, int id) {
+    return dftu_utils_test::create_pfw_gz(env, event_count, id, input_dir(env));
 }
 
 dstd::String find_split_binary() {
@@ -48,21 +43,26 @@ dstd::String find_split_binary() {
                                                 "dftracer_split");
 }
 
-int run_split(dstd::String binary, dstd::Vector<dstd::String> args) {
-    return dftu_utils_test::run_process(binary, args);
+// Calls `fn` with the path of each .pfw.gz file in `dir`, until it returns
+// false. Returns whether it never did.
+template <class F>
+bool for_each_pfw_gz(dstd::StringView dir, F fn) {
+    for (const auto& entry : dftu_utils_test::list_dir(dir)) {
+        if (!(entry.kind == dstd::fs::FileKind::File)) continue;
+        const dstd::String p(entry.path.str());
+        if (!p.ends_with(".pfw.gz")) continue;
+        if (!fn(p)) return false;
+    }
+    return true;
 }
 
 // Count non-empty lines across all .pfw.gz files in a directory by
 // decompressing each with zlib.
 int count_gz_lines_in_dir(dstd::StringView dir) {
     int total = 0;
-    for (const auto& entry : dftu_utils_test::list_dir(dir)) {
-        if (!(entry.kind == dstd::fs::FileKind::File)) continue;
-        const dstd::String p(entry.path.str());
-        if (p.size() < 7 || !p.ends_with(".pfw.gz")) continue;
-
+    for_each_pfw_gz(dir, [&](dstd::CStringView p) {
         gzFile gz = gzopen(p.c_str(), "rb");
-        if (!gz) continue;
+        if (!gz) return true;
 
         char buf[4096];
         while (gzgets(gz, buf, sizeof(buf)) != nullptr) {
@@ -75,18 +75,18 @@ int count_gz_lines_in_dir(dstd::StringView dir) {
             if (!line.empty()) ++total;
         }
         gzclose(gz);
-    }
+        return true;
+    });
     return total;
 }
 
 // Count .pfw.gz files in a directory.
 int count_gz_files(dstd::StringView dir) {
     int n = 0;
-    for (const auto& entry : dftu_utils_test::list_dir(dir)) {
-        if (!(entry.kind == dstd::fs::FileKind::File)) continue;
-        const dstd::String p(entry.path.str());
-        if (p.size() >= 7 && p.ends_with(".pfw.gz")) ++n;
-    }
+    for_each_pfw_gz(dir, [&](dstd::CStringView) {
+        ++n;
+        return true;
+    });
     return n;
 }
 
@@ -94,35 +94,29 @@ int count_gz_files(dstd::StringView dir) {
 // the RFC 1952 magic 1F 8B 08).
 int count_gzip_members(dstd::StringView dir) {
     int members = 0;
-    for (const auto& entry : dftu_utils_test::list_dir(dir)) {
-        if (!(entry.kind == dstd::fs::FileKind::File)) continue;
-        const dstd::String p(entry.path.str());
-        if (p.size() < 7 || !p.ends_with(".pfw.gz")) continue;
-        const dstd::String buf = dftu_utils_test::read_text(p);
+    for_each_pfw_gz(dir, [&](dstd::CStringView p) {
+        const dstd::String buf =
+            dftu_utils_test::read_text(dstd::PathView(p.c_str()));
         for (std::size_t i = 0; i + 2 < buf.size(); ++i)
             if (static_cast<unsigned char>(buf[i]) == 0x1f &&
                 static_cast<unsigned char>(buf[i + 1]) == 0x8b &&
                 static_cast<unsigned char>(buf[i + 2]) == 0x08)
                 ++members;
-    }
+        return true;
+    });
     return members;
 }
 
 // True when the first line of every .pfw.gz file in the directory is an event.
 bool all_files_start_with_event(dstd::StringView dir) {
-    for (const auto& entry : dftu_utils_test::list_dir(dir)) {
-        if (!(entry.kind == dstd::fs::FileKind::File)) continue;
-        const dstd::String p(entry.path.str());
-        if (p.size() < 7 || !p.ends_with(".pfw.gz")) continue;
-
+    return for_each_pfw_gz(dir, [](dstd::CStringView p) {
         gzFile gz = gzopen(p.c_str(), "rb");
         if (!gz) return false;
         char buf[16] = {0};
         const bool got = gzgets(gz, buf, sizeof(buf)) != nullptr;
         gzclose(gz);
-        if (!got || buf[0] != '{') return false;
-    }
-    return true;
+        return got && buf[0] == '{';
+    });
 }
 
 }  // namespace
@@ -145,19 +139,16 @@ TEST_SUITE("DFTracerSplit") {
 
     TEST_CASE("basic split produces output files") {
         auto binary = find_split_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_split binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_split");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        auto f = create_pfw_gz(env, 100, 0);
+        auto f = create_input_trace(env, 100, 0);
         REQUIRE(!f.empty());
 
         dstd::String out_dir = env.dir() + "/split_out";
-        int rc = run_split(
+        int rc = dftu_utils_test::run_tool(
             binary, {input_dir(env), "-o", out_dir, "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(out_dir).value());
@@ -167,31 +158,29 @@ TEST_SUITE("DFTracerSplit") {
 
     TEST_CASE("checkpoint-size controls multi-member output") {
         auto binary = find_split_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_split binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_split");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
         // Large enough to exceed a 1 MB uncompressed member.
-        auto f = create_pfw_gz(env, 40000, 0);
+        auto f = create_input_trace(env, 40000, 0);
         REQUIRE(!f.empty());
 
         // Small checkpoint (member) size over several MB of events -> many
         // members. checkpoint-size is the gzip member size.
         dstd::String mm = env.dir() + "/split_mm";
-        int rc =
-            run_split(binary, {input_dir(env), "-o", mm, "--checkpoint-size",
-                               "1048576", "--disable-watchdog"});
+        int rc = dftu_utils_test::run_tool(
+            binary, {input_dir(env), "-o", mm, "--checkpoint-size", "1048576",
+                     "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(mm).value());
         CHECK(count_gzip_members(mm) >= 2);
 
         // A checkpoint larger than the data -> one member per output file.
         dstd::String sm = env.dir() + "/split_sm";
-        rc = run_split(binary, {input_dir(env), "-o", sm, "--checkpoint-size",
-                                "1073741824", "--disable-watchdog"});
+        rc = dftu_utils_test::run_tool(
+            binary, {input_dir(env), "-o", sm, "--checkpoint-size",
+                     "1073741824", "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(sm).value());
         CHECK(count_gzip_members(sm) == count_gz_files(sm));
@@ -199,27 +188,24 @@ TEST_SUITE("DFTracerSplit") {
 
     TEST_CASE("a small chunk size rolls the output over to more files") {
         auto binary = find_split_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_split binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_split");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
-        REQUIRE(!create_pfw_gz(env, 40000, 0).empty());
+        REQUIRE(!create_input_trace(env, 40000, 0).empty());
 
         dstd::String one = env.dir() + "/split_one";
-        int rc = run_split(binary,
-                           {input_dir(env), "-o", one, "--disable-watchdog"});
+        int rc = dftu_utils_test::run_tool(
+            binary, {input_dir(env), "-o", one, "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(one).value());
 
         // 64 KB of gzip is a few MB of events; a chunk ends at a member end
         // past that, so 256 KB members give several chunk files.
         dstd::String many = env.dir() + "/split_many";
-        rc = run_split(binary,
-                       {input_dir(env), "-o", many, "--chunk-size", "64KB",
-                        "--checkpoint-size", "262144", "--disable-watchdog"});
+        rc = dftu_utils_test::run_tool(
+            binary, {input_dir(env), "-o", many, "--chunk-size", "64KB",
+                     "--checkpoint-size", "262144", "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(many).value());
 
@@ -229,14 +215,11 @@ TEST_SUITE("DFTracerSplit") {
 
     TEST_CASE("a chunk size without a unit is refused") {
         auto binary = find_split_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_split binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_split");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
-        REQUIRE(!create_pfw_gz(env, 1000, 0).empty());
+        REQUIRE(!create_input_trace(env, 1000, 0).empty());
 
         dftu_utils_test::set_test_library_path(binary);
         const dstd::String out = env.dir() + "/split_bare";
@@ -256,25 +239,23 @@ TEST_SUITE("DFTracerSplit") {
 
     TEST_CASE("a tiny memory budget gives the same output") {
         auto binary = find_split_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_split binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_split");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
         for (int id = 0; id < 4; ++id) {
-            REQUIRE(!create_pfw_gz(env, 5000, id).empty());
+            REQUIRE(!create_input_trace(env, 5000, id).empty());
         }
 
         dstd::String open_dir = env.dir() + "/split_open";
-        int rc = run_split(binary, {input_dir(env), "-o", open_dir, "--verify",
-                                    "--disable-watchdog"});
+        int rc = dftu_utils_test::run_tool(
+            binary,
+            {input_dir(env), "-o", open_dir, "--verify", "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(open_dir).value());
 
         dstd::String tight_dir = env.dir() + "/split_tight";
-        rc = run_split(
+        rc = dftu_utils_test::run_tool(
             binary, {input_dir(env), "-o", tight_dir, "--memory-budget", "1MB",
                      "--verify", "--disable-watchdog"});
         CHECK(rc == 0);
@@ -287,39 +268,34 @@ TEST_SUITE("DFTracerSplit") {
 
     TEST_CASE("split with verify flag") {
         auto binary = find_split_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_split binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_split");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        REQUIRE(!create_pfw_gz(env, 50, 0).empty());
-        REQUIRE(!create_pfw_gz(env, 50, 1).empty());
+        REQUIRE(!create_input_trace(env, 50, 0).empty());
+        REQUIRE(!create_input_trace(env, 50, 1).empty());
 
         dstd::String out_dir = env.dir() + "/split_verify";
-        int rc = run_split(binary, {input_dir(env), "-o", out_dir, "--verify",
-                                    "--disable-watchdog"});
+        int rc = dftu_utils_test::run_tool(
+            binary,
+            {input_dir(env), "-o", out_dir, "--verify", "--disable-watchdog"});
         CHECK(rc == 0);
     }
 
     TEST_CASE("split preserves event lines") {
         auto binary = find_split_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_split binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_split");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
         const int event_count = 80;
-        auto f = create_pfw_gz(env, event_count, 0);
+        auto f = create_input_trace(env, event_count, 0);
         REQUIRE(!f.empty());
 
         dstd::String out_dir = env.dir() + "/split_lines";
-        int rc = run_split(
+        int rc = dftu_utils_test::run_tool(
             binary, {input_dir(env), "-o", out_dir, "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(out_dir).value());
@@ -332,19 +308,16 @@ TEST_SUITE("DFTracerSplit") {
 
     TEST_CASE("split multiple input files") {
         auto binary = find_split_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_split binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_split");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        REQUIRE(!create_pfw_gz(env, 30, 0).empty());
-        REQUIRE(!create_pfw_gz(env, 30, 1).empty());
+        REQUIRE(!create_input_trace(env, 30, 0).empty());
+        REQUIRE(!create_input_trace(env, 30, 1).empty());
 
         dstd::String out_dir = env.dir() + "/split_multi";
-        int rc = run_split(
+        int rc = dftu_utils_test::run_tool(
             binary, {input_dir(env), "-o", out_dir, "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(out_dir).value());
@@ -353,51 +326,42 @@ TEST_SUITE("DFTracerSplit") {
 
     TEST_CASE("a rerun does not read its own output back") {
         auto binary = find_split_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_split binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_split");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
-        REQUIRE(!create_pfw_gz(env, 2000, 0).empty());
+        REQUIRE(!create_input_trace(env, 2000, 0).empty());
 
         const dstd::String out = input_dir(env) + "/chunks";
-        REQUIRE(run_split(binary, {input_dir(env), "-o", out,
-                                   "--disable-watchdog"}) == 0);
+        REQUIRE(dftu_utils_test::run_tool(binary, {input_dir(env), "-o", out,
+                                                   "--disable-watchdog"}) == 0);
         const auto first = count_gz_lines_in_dir(out);
         REQUIRE(first > 0);
         dstd::fs::remove_all(out).discard();
-        REQUIRE(run_split(binary, {input_dir(env), "-o", out,
-                                   "--disable-watchdog"}) == 0);
+        REQUIRE(dftu_utils_test::run_tool(binary, {input_dir(env), "-o", out,
+                                                   "--disable-watchdog"}) == 0);
         REQUIRE(dstd::fs::create_directories(out + "/stale").has_value());
-        REQUIRE(run_split(binary, {input_dir(env), "-o", out,
-                                   "--disable-watchdog"}) == 0);
+        REQUIRE(dftu_utils_test::run_tool(binary, {input_dir(env), "-o", out,
+                                                   "--disable-watchdog"}) == 0);
         CHECK(count_gz_lines_in_dir(out) == first);
     }
 
     TEST_CASE("empty directory returns non-zero") {
         auto binary = find_split_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_split binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_split");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
         dstd::String out_dir = env.dir() + "/split_empty";
-        int rc = run_split(
+        int rc = dftu_utils_test::run_tool(
             binary, {input_dir(env), "-o", out_dir, "--disable-watchdog"});
         CHECK(rc != 0);
     }
 
     TEST_CASE("a plain trace is not split and returns non-zero") {
         auto binary = find_split_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_split binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_split");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
@@ -408,7 +372,7 @@ TEST_SUITE("DFTracerSplit") {
         }
 
         dstd::String out_dir = env.dir() + "/split_plain";
-        int rc = run_split(
+        int rc = dftu_utils_test::run_tool(
             binary, {input_dir(env), "-o", out_dir, "--disable-watchdog"});
         CHECK(rc != 0);
         CHECK(count_gz_files(out_dir) == 0);
@@ -416,10 +380,7 @@ TEST_SUITE("DFTracerSplit") {
 
     TEST_CASE("a plain trace is not listed and the run reports no files") {
         auto binary = find_split_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_split binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_split");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());

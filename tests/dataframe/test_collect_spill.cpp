@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
@@ -87,15 +88,13 @@ DataFrame make_frame() {
         offs.push_back(static_cast<std::int32_t>(inner.size()));
     }
     dstd::Vector<dstd::StringView> tv(text.begin(), text.end());
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"i", "f", "b", "s", "j", "l"});
-    df.columns.push_back(Series::flat_i64(i64.data(), N, valid.data()));
-    df.columns.push_back(Series::flat_f64(f64.data(), N));
-    df.columns.push_back(
-        Series::flat(TypeId::Bool, bits.data(), N, valid.data()));
-    df.columns.push_back(Series::strings(tv, sv.data()));
-    df.columns.push_back(Series::strings(json).as_json());
-    df.columns.push_back(Series::list(offs, Series::flat_i64(inner.data(), N)));
+    DataFrame df = test_types::frame(
+        {"i", "f", "b", "s", "j", "l"},
+        Series::flat_i64(i64.data(), N, valid.data()),
+        Series::flat_f64(f64.data(), N),
+        Series::flat(TypeId::Bool, bits.data(), N, valid.data()),
+        Series::strings(tv, sv.data()), Series::strings(json).as_json(),
+        Series::list(offs, Series::flat_i64(inner.data(), N)));
     return df;
 }
 

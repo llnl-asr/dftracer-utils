@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/fileio/binary_file_reader_utility.h>
+#include <dftracer/utils/fileio/file_utility_error.h>
 #include <dftracer/utils/fileio/gzip_line_writer.h>
 
 #include <cstdint>
@@ -127,12 +128,10 @@ class FileCompressorUtility {
      */
     coro::CoroTask<dstd::Result<FileCompressionUtilityOutput>> operator()(
         const FileCompressionUtilityInput& input) const {
-        const auto found = dstd::fs::exists(dstd::PathView(input.input_path));
-        if (!found.has_value()) co_return failed(input, found.error());
-        if (!*found) {
-            co_return common::make_error<"Input file does not exist: {}">(
-                common::ErrorCode::NotFound, input.input_path);
-        }
+        if (auto missing =
+                detail::missing_input_error<"Compression failed: {}">(
+                    input.input_path, input.output_path))
+            co_return dstd::Unexpected(std::move(*missing));
 
         const auto original =
             dstd::fs::file_size(dstd::PathView(input.input_path));
@@ -154,12 +153,10 @@ class FileCompressorUtility {
     }
 
    private:
-    /// Removes the partial output and reports the cause as a Compression error.
     static dstd::Unexpected<dstd::Error> failed(
         const FileCompressionUtilityInput& input, const dstd::Error& cause) {
-        dstd::fs::remove(dstd::PathView(input.output_path)).discard();
-        return common::make_error<"Compression failed: {}">(
-            common::ErrorCode::Compression, cause.message());
+        return detail::fail_and_remove<"Compression failed: {}">(
+            input.output_path, cause);
     }
 
     static coro::CoroTask<dstd::Result<void>> write_gzip(

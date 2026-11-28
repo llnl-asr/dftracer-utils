@@ -18,6 +18,7 @@
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/utf8.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/pattern_engine.h>
 #include <dftracer/utils/duql/substr_simd.h>
@@ -313,28 +314,24 @@ Series str_pattern(const Series& v, const duql::CompiledPattern& p) {
 
 namespace {
 
-template <class Off>
-dftu_series* regex_replace_w(const dftu_series* v,
-                             const duql::CompiledPattern& re,
-                             const duql::Substitution& sub) {
+// A narrow String column of `v`'s rows: `fn(row, data)` appends the result of
+// one non-null row to `data` and returns false to make the row null. A null
+// input row stays null; nullptr when the bytes outgrow int32 offsets.
+template <class Fn>
+dftu_series* build_string_rows(const dftu_series* v, Fn&& fn) {
     RowReader r(v);
     if (!r.ok()) return nullptr;
     const std::size_t n = static_cast<std::size_t>(v->length);
     dftracer::utils::dstd::Vector<std::int32_t> offsets(n + 1, 0);
     dftracer::utils::dstd::String data;
-    dftracer::utils::dstd::String buf;
     dftracer::utils::dstd::Vector<std::uint8_t> valid((n + 7) / 8, 0);
     bool any_null = false;
     for (std::size_t i = 0; i < n; ++i) {
         bool hit = false;
         dftracer::utils::dstd::StringView s;
-        if (r.at(static_cast<std::int64_t>(i), s)) {
-            if (duql::regex_replace(re, sub, s, buf) !=
-                duql::MatchResult::Limit) {
-                data.append(buf);
-                hit = true;
-                if (!fits_int32_offsets(data.size())) return nullptr;
-            }
+        if (r.at(static_cast<std::int64_t>(i), s) && fn(s, data)) {
+            hit = true;
+            if (!fits_int32_offsets(data.size())) return nullptr;
         }
         if (hit)
             valid[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
@@ -350,9 +347,14 @@ dftu_series* regex_replace_w(const dftu_series* v,
 dftu_series* regex_replace_flat(const dftu_series* v,
                                 const duql::CompiledPattern& re,
                                 const duql::Substitution& sub) {
-    return is_wide_offset_type(v->type)
-               ? regex_replace_w<std::int64_t>(v, re, sub)
-               : regex_replace_w<std::int32_t>(v, re, sub);
+    dftracer::utils::dstd::String buf;
+    return build_string_rows(v, [&](dftracer::utils::dstd::StringView s,
+                                    dftracer::utils::dstd::String& data) {
+        if (duql::regex_replace(re, sub, s, buf) == duql::MatchResult::Limit)
+            return false;
+        data.append(buf);
+        return true;
+    });
 }
 
 }  // namespace
@@ -419,36 +421,17 @@ namespace {
 
 // The capture `group` of the first `re` match in each row, null where the row
 // is null or does not match: a String column with its own validity.
-template <class Off>
-dftu_series* str_extract_w(const dftu_series* v,
-                           const duql::CompiledPattern& re, std::size_t group) {
-    RowReader r(v);
-    if (!r.ok()) return nullptr;
-    const std::size_t n = static_cast<std::size_t>(v->length);
-    dftracer::utils::dstd::Vector<std::int32_t> offsets(n + 1, 0);
-    dftracer::utils::dstd::String data;
-    dftracer::utils::dstd::Vector<std::uint8_t> valid((n + 7) / 8, 0);
-    bool any_null = false;
-    for (std::size_t i = 0; i < n; ++i) {
-        bool hit = false;
-        dftracer::utils::dstd::StringView s;
-        if (r.at(static_cast<std::int64_t>(i), s)) {
-            dftracer::utils::dstd::StringView m;
-            if (duql::extract(re, s, group, m) == duql::MatchResult::Yes) {
-                data.append(m);
-                hit = true;
-                if (!fits_int32_offsets(data.size())) return nullptr;
-            }
-        }
-        if (hit)
-            valid[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-        else
-            any_null = true;
-        offsets[i + 1] = static_cast<std::int32_t>(data.size());
-    }
-    return dftu_series_new_string(DFTU_TYPE_STRING, offsets.data(), data.data(),
-                                  static_cast<std::int64_t>(n),
-                                  any_null ? valid.data() : nullptr);
+dftu_series* str_extract_flat(const dftu_series* v,
+                              const duql::CompiledPattern& re,
+                              std::size_t group) {
+    return build_string_rows(v, [&](dftracer::utils::dstd::StringView s,
+                                    dftracer::utils::dstd::String& data) {
+        dftracer::utils::dstd::StringView m;
+        if (duql::extract(re, s, group, m) != duql::MatchResult::Yes)
+            return false;
+        data.append(m);
+        return true;
+    });
 }
 
 }  // namespace
@@ -469,9 +452,7 @@ dftu_series* dftu_series_str_extract(const dftu_series* v, const char* pattern,
     if (!re) return nullptr;
     const auto g = static_cast<std::size_t>(group);
     if (g > duql::capture_count(*re)) return nullptr;
-    return is_wide_offset_type(v->type)
-               ? str_extract_w<std::int64_t>(v, *re, g)
-               : str_extract_w<std::int32_t>(v, *re, g);
+    return str_extract_flat(v, *re, g);
 }
 
 dftu_series* dftu_series_str_regex_replace(const dftu_series* v,
@@ -706,6 +687,20 @@ dftu_series* dftu_series_str_rstrip(const dftu_series* v) {
     });
 }
 
+namespace {
+
+dftu_series* replace_literal_rows(const dftu_series* v,
+                                  dftracer::utils::dstd::StringView pat,
+                                  dftracer::utils::dstd::StringView repl,
+                                  bool all) {
+    return string_transform(
+        v, [pat, repl, all](dftracer::utils::dstd::StringView s) {
+            return replace_literal(s, pat, repl, all);
+        });
+}
+
+}  // namespace
+
 dftu_series* dftu_series_str_replace(const dftu_series* v, const char* pat,
                                      std::int32_t pat_size, const char* repl,
                                      std::int32_t repl_size) {
@@ -715,13 +710,12 @@ dftu_series* dftu_series_str_replace(const dftu_series* v, const char* pat,
         v, flat_v,
         dftu_series_str_replace(flat_v, pat, pat_size, repl, repl_size));
 
-    dftracer::utils::dstd::StringView p(pat,
-                                        static_cast<std::size_t>(pat_size));
-    dftracer::utils::dstd::StringView r(repl,
-                                        static_cast<std::size_t>(repl_size));
-    return string_transform(v, [p, r](dftracer::utils::dstd::StringView s) {
-        return replace_literal(s, p, r, false);
-    });
+    return replace_literal_rows(v,
+                                dftracer::utils::dstd::StringView(
+                                    pat, static_cast<std::size_t>(pat_size)),
+                                dftracer::utils::dstd::StringView(
+                                    repl, static_cast<std::size_t>(repl_size)),
+                                false);
 }
 dftu_series* dftu_series_str_replace_all(const dftu_series* v, const char* pat,
                                          std::int32_t pat_size,
@@ -733,13 +727,12 @@ dftu_series* dftu_series_str_replace_all(const dftu_series* v, const char* pat,
         v, flat_v,
         dftu_series_str_replace_all(flat_v, pat, pat_size, repl, repl_size));
 
-    dftracer::utils::dstd::StringView p(pat,
-                                        static_cast<std::size_t>(pat_size));
-    dftracer::utils::dstd::StringView r(repl,
-                                        static_cast<std::size_t>(repl_size));
-    return string_transform(v, [p, r](dftracer::utils::dstd::StringView s) {
-        return replace_literal(s, p, r, true);
-    });
+    return replace_literal_rows(v,
+                                dftracer::utils::dstd::StringView(
+                                    pat, static_cast<std::size_t>(pat_size)),
+                                dftracer::utils::dstd::StringView(
+                                    repl, static_cast<std::size_t>(repl_size)),
+                                true);
 }
 
 namespace {
@@ -1408,6 +1401,44 @@ dftu_series* join_impl(const dftu_series* v, const dftu_series& child,
     return out;
 }
 
+// Pass 1 of a string-to-list split over the rows of `f`: `row(i, s, e, parts,
+// bytes)` adds the parts and bytes of non-null row i, whose bytes are
+// [s, e) of the column. `list_off` gets the part count up to each row. False
+// when the parts or bytes outgrow int32 offsets.
+template <class F, class Row>
+bool list_pass1(const F& f, std::int64_t lo,
+                dftracer::utils::dstd::Vector<std::int32_t>& list_off,
+                std::int64_t& parts, std::int64_t& bytes, Row&& row) {
+    for (std::int64_t i = 0; i < f.n; ++i) {
+        if (!f.is_null(i)) {
+            const std::size_t s = static_cast<std::size_t>(f.off[i] - lo);
+            const std::size_t e = static_cast<std::size_t>(f.off[i + 1] - lo);
+            row(i, s, e, parts, bytes);
+            if (parts > std::numeric_limits<std::int32_t>::max()) return false;
+        }
+        list_off[static_cast<std::size_t>(i + 1)] =
+            static_cast<std::int32_t>(parts);
+    }
+    return bytes <= std::numeric_limits<std::int32_t>::max();
+}
+
+// The part offsets (starting at 0) and the part bytes that pass 2 writes.
+struct ListBuffers {
+    BufferView coff;
+    BufferView cdata;
+    std::int32_t* co;
+    std::uint8_t* cd;
+
+    ListBuffers(std::int64_t parts, std::int64_t bytes)
+        : coff(new_buffer(static_cast<std::size_t>(parts + 1) *
+                          sizeof(std::int32_t))),
+          cdata(new_buffer(static_cast<std::size_t>(bytes))),
+          co(reinterpret_cast<std::int32_t*>(writable(coff))),
+          cd(writable(cdata)) {
+        co[0] = 0;
+    }
+};
+
 template <class F>
 dftu_series* split_impl(const dftu_series* v, const F& f,
                         dftracer::utils::dstd::StringView sep) {
@@ -1427,40 +1458,31 @@ dftu_series* split_impl(const dftu_series* v, const F& f,
     dftracer::utils::dstd::Vector<std::int32_t> list_off(
         static_cast<std::size_t>(n + 1), 0);
     std::int64_t parts = 0, bytes = 0;
-    for (std::int64_t i = 0; i < n; ++i) {
-        if (!f.is_null(i)) {
-            const std::size_t s = static_cast<std::size_t>(f.off[i] - lo);
-            const std::size_t e = static_cast<std::size_t>(f.off[i + 1] - lo);
-            const std::size_t before = hits.size();
-            std::size_t pos = s;
-            while (sl != 0 && pos < e) {
-                const std::size_t q =
-                    find_sep(cand.bad.data(), p, pos, e, sep, false);
-                if (q == dataframe::strsimd::NPOS) break;
-                hits.push_back(q);
-                pos = q + sl;
-            }
-            const std::int64_t h =
-                static_cast<std::int64_t>(hits.size() - before);
-            parts += h + 1;
-            bytes += static_cast<std::int64_t>(e - s) -
-                     h * static_cast<std::int64_t>(sl);
-            if (parts > std::numeric_limits<std::int32_t>::max())
-                return nullptr;
-        }
-        list_off[static_cast<std::size_t>(i + 1)] =
-            static_cast<std::int32_t>(parts);
-    }
-    if (bytes > std::numeric_limits<std::int32_t>::max()) return nullptr;
+    if (!list_pass1(f, lo, list_off, parts, bytes,
+                    [&](std::int64_t, std::size_t s, std::size_t e,
+                        std::int64_t& n_parts, std::int64_t& n_bytes) {
+                        const std::size_t before = hits.size();
+                        std::size_t pos = s;
+                        while (sl != 0 && pos < e) {
+                            const std::size_t q = find_sep(cand.bad.data(), p,
+                                                           pos, e, sep, false);
+                            if (q == dataframe::strsimd::NPOS) break;
+                            hits.push_back(q);
+                            pos = q + sl;
+                        }
+                        const std::int64_t h =
+                            static_cast<std::int64_t>(hits.size() - before);
+                        n_parts += h + 1;
+                        n_bytes += static_cast<std::int64_t>(e - s) -
+                                   h * static_cast<std::int64_t>(sl);
+                    }))
+        return nullptr;
 
     // Pass 2: copy the parts.
-    auto coff =
-        new_buffer(static_cast<std::size_t>(parts + 1) * sizeof(std::int32_t));
-    auto cdata = new_buffer(static_cast<std::size_t>(bytes));
-    auto* co = reinterpret_cast<std::int32_t*>(writable(coff));
-    std::uint8_t* cd = writable(cdata);
+    ListBuffers out(parts, bytes);
+    std::int32_t* const co = out.co;
+    std::uint8_t* const cd = out.cd;
     std::int64_t at = 0, k = 0;
-    co[0] = 0;
     std::size_t h = 0;
     for (std::int64_t i = 0; i < n; ++i) {
         if (f.is_null(i)) continue;
@@ -1478,7 +1500,8 @@ dftu_series* split_impl(const dftu_series* v, const F& f,
         }
         emit(start, e);
     }
-    return make_str_list(v, list_off, parts, std::move(coff), std::move(cdata));
+    return make_str_list(v, list_off, parts, std::move(out.coff),
+                         std::move(out.cdata));
 }
 
 template <class F>
@@ -1496,28 +1519,19 @@ dftu_series* partition_impl(const dftu_series* v, const F& f,
     dftracer::utils::dstd::Vector<std::int32_t> list_off(
         static_cast<std::size_t>(n + 1), 0);
     std::int64_t parts = 0, bytes = 0;
-    for (std::int64_t i = 0; i < n; ++i) {
-        if (!f.is_null(i)) {
-            const std::size_t s = static_cast<std::size_t>(f.off[i] - lo);
-            const std::size_t e = static_cast<std::size_t>(f.off[i + 1] - lo);
-            at[static_cast<std::size_t>(i)] =
-                find_sep(cand.bad.data(), p, s, e, sep, right);
-            parts += 3;
-            bytes += static_cast<std::int64_t>(e - s);
-            if (parts > std::numeric_limits<std::int32_t>::max())
-                return nullptr;
-        }
-        list_off[static_cast<std::size_t>(i + 1)] =
-            static_cast<std::int32_t>(parts);
-    }
-    if (bytes > std::numeric_limits<std::int32_t>::max()) return nullptr;
-    auto coff =
-        new_buffer(static_cast<std::size_t>(parts + 1) * sizeof(std::int32_t));
-    auto cdata = new_buffer(static_cast<std::size_t>(bytes));
-    auto* co = reinterpret_cast<std::int32_t*>(writable(coff));
-    std::uint8_t* cd = writable(cdata);
+    if (!list_pass1(f, lo, list_off, parts, bytes,
+                    [&](std::int64_t i, std::size_t s, std::size_t e,
+                        std::int64_t& n_parts, std::int64_t& n_bytes) {
+                        at[static_cast<std::size_t>(i)] =
+                            find_sep(cand.bad.data(), p, s, e, sep, right);
+                        n_parts += 3;
+                        n_bytes += static_cast<std::int64_t>(e - s);
+                    }))
+        return nullptr;
+    ListBuffers out(parts, bytes);
+    std::int32_t* const co = out.co;
+    std::uint8_t* const cd = out.cd;
     std::int64_t w = 0, k = 0;
-    co[0] = 0;
     auto put = [&](const std::uint8_t* src, std::int64_t len) {
         copy_bytes(cd + w, src, len);
         w += len;
@@ -1546,7 +1560,8 @@ dftu_series* partition_impl(const dftu_series* v, const F& f,
         put(p + q, static_cast<std::int64_t>(sl));
         put(p + q + sl, static_cast<std::int64_t>(e - q - sl));
     }
-    return make_str_list(v, list_off, parts, std::move(coff), std::move(cdata));
+    return make_str_list(v, list_off, parts, std::move(out.coff),
+                         std::move(out.cdata));
 }
 
 template <class F>
@@ -1831,36 +1846,14 @@ namespace {
 // codepoint in `cp`.
 std::size_t utf8_next(const std::uint8_t* p, const std::uint8_t* end,
                       std::uint32_t& cp) {
-    std::uint32_t c = *p;
-    if (c < 0x80) {
-        cp = c;
+    if (*p < 0x80) {
+        cp = *p;
         return 1;
     }
-    std::size_t extra;
-    std::uint32_t least;
-    if (c >= 0xC2 && c <= 0xDF) {
-        extra = 1;
-        least = 0x80;
-        c &= 0x1F;
-    } else if ((c & 0xF0) == 0xE0) {
-        extra = 2;
-        least = 0x800;
-        c &= 0x0F;
-    } else if (c >= 0xF0 && c <= 0xF4) {
-        extra = 3;
-        least = 0x10000;
-        c &= 0x07;
-    } else {
-        return 0;
-    }
-    if (static_cast<std::size_t>(end - p) <= extra) return 0;
-    for (std::size_t k = 1; k <= extra; ++k) {
-        if ((p[k] & 0xC0) != 0x80) return 0;
-        c = (c << 6) | (p[k] & 0x3F);
-    }
-    if (c < least || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) return 0;
-    cp = c;
-    return extra + 1;
+    const std::size_t size = dftracer::utils::dstd::utf8_sequence_size(
+        p, static_cast<std::size_t>(end - p));
+    if (size != 0) cp = dftracer::utils::dstd::utf8_code_point(p, size);
+    return size;
 }
 
 bool decode_utf8(dftracer::utils::dstd::StringView s,
@@ -1879,21 +1872,7 @@ bool decode_utf8(dftracer::utils::dstd::StringView s,
 }
 
 void encode_utf8(std::uint32_t c, dftracer::utils::dstd::String& out) {
-    if (c < 0x80) {
-        out.push_back(static_cast<char>(c));
-    } else if (c < 0x800) {
-        out.push_back(static_cast<char>(0xC0 | (c >> 6)));
-        out.push_back(static_cast<char>(0x80 | (c & 0x3F)));
-    } else if (c < 0x10000) {
-        out.push_back(static_cast<char>(0xE0 | (c >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (c & 0x3F)));
-    } else {
-        out.push_back(static_cast<char>(0xF0 | (c >> 18)));
-        out.push_back(static_cast<char>(0x80 | ((c >> 12) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (c & 0x3F)));
-    }
+    dftracer::utils::dstd::utf8_encode(c, [&](char b) { out.push_back(b); });
 }
 
 bool is_ascii_row(dftracer::utils::dstd::StringView s) {
@@ -1904,39 +1883,15 @@ bool is_ascii_row(dftracer::utils::dstd::StringView s) {
 
 // A narrow String column whose row i is what `fn(row, buf)` leaves in `buf`;
 // `fn` returns false to make the row null. A null input row stays null.
-template <class Off, class Fn>
-dftu_series* transform_rows_w(const dftu_series* v, Fn& fn) {
-    RowReader r(v);
-    if (!r.ok()) return nullptr;
-    const std::size_t n = static_cast<std::size_t>(v->length);
-    dftracer::utils::dstd::Vector<std::int32_t> offsets(n + 1, 0);
-    dftracer::utils::dstd::String data;
-    dftracer::utils::dstd::String buf;
-    dftracer::utils::dstd::Vector<std::uint8_t> valid((n + 7) / 8, 0);
-    bool any_null = false;
-    for (std::size_t i = 0; i < n; ++i) {
-        bool hit = false;
-        dftracer::utils::dstd::StringView sv;
-        if (r.at(static_cast<std::int64_t>(i), sv) && fn(sv, buf)) {
-            data.append(buf);
-            hit = true;
-            if (!fits_int32_offsets(data.size())) return nullptr;
-        }
-        if (hit)
-            valid[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-        else
-            any_null = true;
-        offsets[i + 1] = static_cast<std::int32_t>(data.size());
-    }
-    return dftu_series_new_string(DFTU_TYPE_STRING, offsets.data(), data.data(),
-                                  static_cast<std::int64_t>(n),
-                                  any_null ? valid.data() : nullptr);
-}
-
 template <class Fn>
 dftu_series* transform_rows(const dftu_series* v, Fn fn) {
-    return is_wide_offset_type(v->type) ? transform_rows_w<std::int64_t>(v, fn)
-                                        : transform_rows_w<std::int32_t>(v, fn);
+    dftracer::utils::dstd::String buf;
+    return build_string_rows(v, [&](dftracer::utils::dstd::StringView s,
+                                    dftracer::utils::dstd::String& data) {
+        if (!fn(s, buf)) return false;
+        data.append(buf);
+        return true;
+    });
 }
 
 bool is_utf8_string(const dftu_series* v) {

@@ -30,11 +30,15 @@ struct Cgroup {
     char dir[PATH_BYTES];
 };
 
-bool readable(std::string_view dir, std::string_view file) noexcept {
+FILE* open_in(std::string_view dir, std::string_view file) noexcept {
     char path[PATH_BYTES + 64];
     std::snprintf(path, sizeof(path), "%.*s/%.*s", static_cast<int>(dir.size()),
                   dir.data(), static_cast<int>(file.size()), file.data());
-    FILE* f = std::fopen(path, "r");
+    return std::fopen(path, "r");
+}
+
+bool readable(std::string_view dir, std::string_view file) noexcept {
+    FILE* f = open_in(dir, file);
     if (f == nullptr) return false;
     std::fclose(f);
     return true;
@@ -154,10 +158,7 @@ std::size_t memory_from_status() noexcept {
 
 std::uint64_t read_number(std::string_view dir,
                           std::string_view file) noexcept {
-    char path[PATH_BYTES + 64];
-    std::snprintf(path, sizeof(path), "%.*s/%.*s", static_cast<int>(dir.size()),
-                  dir.data(), static_cast<int>(file.size()), file.data());
-    FILE* f = std::fopen(path, "r");
+    FILE* f = open_in(dir, file);
     if (f == nullptr) return 0;
     char text[64] = {};
     std::size_t n = std::fread(text, 1, sizeof(text) - 1, f);

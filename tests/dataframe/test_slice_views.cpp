@@ -6,7 +6,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
 #include <dataframe/expr_ok.h>
+#include <dataframe/frame_values.h>
 #include <dataframe/selection_over.h>
+#include <dataframe/series_reprs.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
@@ -164,29 +166,6 @@ dstd::Vector<Case> cases() {
         out.push_back({dstd::fmt<"selection int64{}">(suffix),
                        selection_over(int64_of(nulls), scatter())});
     }
-    return out;
-}
-
-dstd::String repr(const Series& in, std::int64_t i) {
-    if (in.is_null(i)) return "<null>";
-    switch (in.type()) {
-        case TypeId::Int64:
-            return dstd::to_string(in.data<std::int64_t>()[i]);
-        case TypeId::Float64:
-            return dstd::to_string(in.data<double>()[i]);
-        case TypeId::Bool:
-            return ((in.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1) ? "T"
-                                                                      : "F";
-        default:
-            return dstd::String(in.string_at(i));
-    }
-}
-
-dstd::Vector<dstd::String> reprs(const Series& in) {
-    Series flat = in.is_flat() ? in.share() : in.materialize();
-    dstd::Vector<dstd::String> out;
-    for (std::int64_t i = 0; i < flat.length(); ++i)
-        out.push_back(repr(flat, i));
     return out;
 }
 
@@ -370,12 +349,9 @@ TEST_SUITE("slice views") {
 
     TEST_CASE("lazy filter and with_column over string layouts match eager") {
         const Rows rows = rows_for(true);
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"i", "flat", "view", "dict"});
-        df.columns.push_back(int64_of(false));
-        df.columns.push_back(strings_of(rows, TypeId::String));
-        df.columns.push_back(view_of(rows));
-        df.columns.push_back(
+        DataFrame df = test_types::frame(
+            {"i", "flat", "view", "dict"}, int64_of(false),
+            strings_of(rows, TypeId::String), view_of(rows),
             strings_of(rows, TypeId::String).dictionary_encode());
 
         DataFrame lazy = dftu_utils_test::ok(

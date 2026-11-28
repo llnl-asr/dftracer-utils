@@ -130,37 +130,28 @@ void accumulate_event_metrics(const Acc& acc, const AggregationConfig& cfg,
                                           : 1;
         sink.add_count(ev_count);
 
-        const bool has_dur_sum = args.has(MetricArg::DurSum);
-        if (has_dur_sum || args.has(MetricArg::Dur)) {
-            const std::uint64_t sum =
-                args.get(has_dur_sum ? MetricArg::DurSum : MetricArg::Dur);
-            FieldStat tmp;
+        auto summed_stat = [&](MetricArg sum_arg, MetricArg plain_arg,
+                               MetricArg min_arg, MetricArg max_arg,
+                               FieldStat& tmp) {
+            const bool has_sum = args.has(sum_arg);
+            if (!has_sum && !args.has(plain_arg)) return false;
+            const std::uint64_t sum = args.get(has_sum ? sum_arg : plain_arg);
             tmp.n = ev_count;
             tmp.sum = static_cast<double>(sum);
-            tmp.min = static_cast<double>(args.has(MetricArg::DurMin)
-                                              ? args.get(MetricArg::DurMin)
-                                              : sum);
-            tmp.max = static_cast<double>(args.has(MetricArg::DurMax)
-                                              ? args.get(MetricArg::DurMax)
-                                              : sum);
-            sink.merge_duration(tmp);
-        }
-
-        const bool has_ret_sum = args.has(MetricArg::RetSum);
-        if (has_ret_sum || args.has(MetricArg::Ret)) {
-            const std::uint64_t sum =
-                args.get(has_ret_sum ? MetricArg::RetSum : MetricArg::Ret);
-            FieldStat tmp;
-            tmp.n = ev_count;
-            tmp.sum = static_cast<double>(sum);
-            tmp.min = static_cast<double>(args.has(MetricArg::RetMin)
-                                              ? args.get(MetricArg::RetMin)
-                                              : sum);
-            tmp.max = static_cast<double>(args.has(MetricArg::RetMax)
-                                              ? args.get(MetricArg::RetMax)
-                                              : sum);
-            sink.merge_size(tmp);
-        }
+            tmp.min = static_cast<double>(args.has(min_arg) ? args.get(min_arg)
+                                                            : sum);
+            tmp.max = static_cast<double>(args.has(max_arg) ? args.get(max_arg)
+                                                            : sum);
+            return true;
+        };
+        FieldStat dur_stat;
+        if (summed_stat(MetricArg::DurSum, MetricArg::Dur, MetricArg::DurMin,
+                        MetricArg::DurMax, dur_stat))
+            sink.merge_duration(dur_stat);
+        FieldStat ret_stat;
+        if (summed_stat(MetricArg::RetSum, MetricArg::Ret, MetricArg::RetMin,
+                        MetricArg::RetMax, ret_stat))
+            sink.merge_size(ret_stat);
 
         const bool off_sum = args.has(MetricArg::OffsetSum);
         const bool off_plain = args.has(MetricArg::Offset);

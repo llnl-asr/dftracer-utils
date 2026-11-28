@@ -66,6 +66,32 @@ static ChunkVerificationUtilityOutput run_verifier(
     return output;
 }
 
+using TestVerifier =
+    dstd::SharedPtr<ChunkVerifierUtility<TestChunk, TestMetadata, TestEvent>>;
+
+static TestVerifier fixed_hash_verifier(std::uint64_t input_hash,
+                                        std::uint64_t output_hash) {
+    return dstd::make_shared<
+        ChunkVerifierUtility<TestChunk, TestMetadata, TestEvent>>(
+        [input_hash](dstd::Span<const TestMetadata>) -> std::uint64_t {
+            return input_hash;
+        },
+        [](coro::Scope&, const TestChunk& chunk) -> dstd::Vector<TestEvent> {
+            return chunk.data;
+        },
+        [output_hash](dstd::Span<const TestEvent>) -> std::uint64_t {
+            return output_hash;
+        });
+}
+
+static ChunkVerificationUtilityOutput verify(
+    const TestVerifier& verifier, dstd::Vector<TestChunk> chunks,
+    dstd::Vector<TestMetadata> metadata, std::size_t threads) {
+    ChunkVerificationUtilityInput<TestChunk, TestMetadata> input(chunks,
+                                                                 metadata);
+    return run_verifier(verifier, input, threads);
+}
+
 TEST_SUITE("ChunkVerifier") {
     TEST_CASE("ChunkVerifier - Basic Verification") {
         SUBCASE("Verify matching chunks") {
@@ -105,15 +131,12 @@ TEST_SUITE("ChunkVerifier") {
                 ChunkVerifierUtility<TestChunk, TestMetadata, TestEvent>>(
                 input_hasher, event_collector, event_hasher);
 
-            dstd::Vector<TestChunk> chunks = {TestChunk(1, {1, 2, 3}),
-                                              TestChunk(2, {4, 5, 6}),
-                                              TestChunk(3, {7, 8, 9})};
-            dstd::Vector<TestMetadata> metadata = {TestMetadata("test", 9)};
-            ChunkVerificationUtilityInput<TestChunk, TestMetadata> input(
-                chunks, metadata);
-
             printf("Running verifier...\n");
-            auto result = run_verifier(verifier, input, 4);
+            auto result =
+                verify(verifier,
+                       {TestChunk(1, {1, 2, 3}), TestChunk(2, {4, 5, 6}),
+                        TestChunk(3, {7, 8, 9})},
+                       {TestMetadata("test", 9)}, 4);
 
             printf("Checking results...\n");
             CHECK(result.passed == true);
@@ -123,29 +146,10 @@ TEST_SUITE("ChunkVerifier") {
         }
 
         SUBCASE("Detect mismatched chunks") {
-            auto input_hasher =
-                [](dstd::Span<const TestMetadata>) -> std::uint64_t {
-                return 12345;
-            };
+            auto verifier = fixed_hash_verifier(12345, 67890);
 
-            auto event_collector = [](coro::Scope&, const TestChunk& chunk)
-                -> dstd::Vector<TestEvent> { return chunk.data; };
-
-            auto event_hasher =
-                [](dstd::Span<const TestEvent>) -> std::uint64_t {
-                return 67890;
-            };
-
-            auto verifier = dstd::make_shared<
-                ChunkVerifierUtility<TestChunk, TestMetadata, TestEvent>>(
-                input_hasher, event_collector, event_hasher);
-
-            dstd::Vector<TestChunk> chunks = {TestChunk(1, {1, 2, 3})};
-            dstd::Vector<TestMetadata> metadata = {TestMetadata("test", 3)};
-            ChunkVerificationUtilityInput<TestChunk, TestMetadata> input(
-                chunks, metadata);
-
-            auto result = run_verifier(verifier, input, 4);
+            auto result = verify(verifier, {TestChunk(1, {1, 2, 3})},
+                                 {TestMetadata("test", 3)}, 4);
 
             CHECK(result.passed == false);
             CHECK(result.input_hash != result.output_hash);
@@ -189,12 +193,9 @@ TEST_SUITE("ChunkVerifier") {
                 all_events.insert(all_events.end(), data.begin(), data.end());
             }
 
-            dstd::Vector<TestMetadata> metadata = {
-                TestMetadata("parallel_test", all_events.size())};
-            ChunkVerificationUtilityInput<TestChunk, TestMetadata> input(
-                chunks, metadata);
-
-            auto result = run_verifier(verifier, input, 4);
+            auto result =
+                verify(verifier, chunks,
+                       {TestMetadata("parallel_test", all_events.size())}, 4);
 
             CHECK(result.passed == true);
             CHECK(result.input_hash == 435);
@@ -205,29 +206,9 @@ TEST_SUITE("ChunkVerifier") {
 
     TEST_CASE("ChunkVerifier - Empty and Edge Cases") {
         SUBCASE("Empty chunks") {
-            auto input_hasher =
-                [](dstd::Span<const TestMetadata>) -> std::uint64_t {
-                return 0;
-            };
+            auto verifier = fixed_hash_verifier(0, 0);
 
-            auto event_collector =
-                [](coro::Scope&, const TestChunk&) -> dstd::Vector<TestEvent> {
-                return {};
-            };
-
-            auto event_hasher =
-                [](dstd::Span<const TestEvent>) -> std::uint64_t { return 0; };
-
-            auto verifier = dstd::make_shared<
-                ChunkVerifierUtility<TestChunk, TestMetadata, TestEvent>>(
-                input_hasher, event_collector, event_hasher);
-
-            dstd::Vector<TestChunk> chunks;
-            dstd::Vector<TestMetadata> metadata;
-            ChunkVerificationUtilityInput<TestChunk, TestMetadata> input(
-                chunks, metadata);
-
-            auto result = run_verifier(verifier, input, 2);
+            auto result = verify(verifier, {}, {}, 2);
 
             CHECK(result.passed == true);
             CHECK(result.input_hash == 0);
@@ -264,13 +245,9 @@ TEST_SUITE("ChunkVerifier") {
                 ChunkVerifierUtility<TestChunk, TestMetadata, TestEvent>>(
                 input_hasher, event_collector, event_hasher);
 
-            dstd::Vector<TestChunk> chunks = {TestChunk(1, {10, 20, 30})};
-            dstd::Vector<TestMetadata> metadata = {TestMetadata("single", 3)};
-            ChunkVerificationUtilityInput<TestChunk, TestMetadata> input(
-                chunks, metadata);
-
             printf("Running verifier\n");
-            auto result = run_verifier(verifier, input, 2);
+            auto result = verify(verifier, {TestChunk(1, {10, 20, 30})},
+                                 {TestMetadata("single", 3)}, 2);
 
             printf("Checking result\n");
             CHECK(result.passed == true);
@@ -283,22 +260,7 @@ TEST_SUITE("ChunkVerifier") {
 
     TEST_CASE("ChunkVerifier - Builder Pattern") {
         SUBCASE("Using from_chunks builder") {
-            auto input_hasher =
-                [](dstd::Span<const TestMetadata>) -> std::uint64_t {
-                return 100;
-            };
-
-            auto event_collector = [](coro::Scope&, const TestChunk& chunk)
-                -> dstd::Vector<TestEvent> { return chunk.data; };
-
-            auto event_hasher =
-                [](dstd::Span<const TestEvent>) -> std::uint64_t {
-                return 100;  // Match input hash
-            };
-
-            auto verifier = dstd::make_shared<
-                ChunkVerifierUtility<TestChunk, TestMetadata, TestEvent>>(
-                input_hasher, event_collector, event_hasher);
+            auto verifier = fixed_hash_verifier(100, 100);
 
             dstd::Vector<TestChunk> chunks = {TestChunk(1, {1, 2}),
                                               TestChunk(2, {3, 4})};

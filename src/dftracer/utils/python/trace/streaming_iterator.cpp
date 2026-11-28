@@ -43,23 +43,24 @@ static PyObject* ArrowStreamingIterator_iter(PyObject* self) {
     return self;
 }
 
+// The end of a stream: null with the stream's error set, or null alone for
+// StopIteration.
+static PyObject* stream_end(ArrowStreamingIteratorObject* self) {
+    if (self->cpp_state->get_error) {
+        if (auto error = self->cpp_state->get_error()) {
+            core::set_py_error(*error);
+        }
+    }
+    return NULL;
+}
+
 // The next Arrow batch of a pull_next producer, wrapped in a capsule.
 static PyObject* next_batch(ArrowStreamingIteratorObject* self) {
     dstd::Optional<Batch> result;
     if (!run_blocking_r([&] { return self->cpp_state->pull_next(); }, result))
         return NULL;
 
-    if (!result.has_value()) {
-        // Check for error
-        if (self->cpp_state->get_error) {
-            if (auto error = self->cpp_state->get_error()) {
-                core::set_py_error(*error);
-                return NULL;
-            }
-        }
-        // Normal completion
-        return NULL;  // StopIteration
-    }
+    if (!result.has_value()) return stream_end(self);
 
     // Wrap the Batch in an ArrowBatchCapsule
     ArrowBatchCapsuleObject* obj =
@@ -84,15 +85,7 @@ static PyObject* ArrowStreamingIterator_next(
     dstd::Optional<dftracer::utils::dataframe::DataFrame> df;
     if (!run_blocking_r([&] { return self->cpp_state->pull_df(); }, df))
         return NULL;
-    if (!df.has_value()) {
-        if (self->cpp_state->get_error) {
-            if (auto error = self->cpp_state->get_error()) {
-                core::set_py_error(*error);
-                return NULL;
-            }
-        }
-        return NULL;  // StopIteration
-    }
+    if (!df.has_value()) return stream_end(self);
     return frame::wrap_dataframe(std::move(*df));
 }
 
@@ -105,8 +98,8 @@ static PyObject* ArrowStreamingIterator_cancel(
 }
 
 static PyMethodDef ArrowStreamingIterator_methods[] = {
-    {"cancel", DFTU_PYCFUNCTION(ArrowStreamingIterator_cancel), METH_NOARGS,
-     "Cancel the streaming iterator."},
+    {"cancel", DFTRACER_UTILS_PYCFUNCTION(ArrowStreamingIterator_cancel),
+     METH_NOARGS, "Cancel the streaming iterator."},
     {NULL, NULL, 0, NULL}};
 
 PyTypeObject ArrowStreamingIteratorType = {

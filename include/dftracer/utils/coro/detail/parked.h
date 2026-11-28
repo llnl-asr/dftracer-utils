@@ -209,6 +209,66 @@ struct ParkNode : dstd::HeapObject {
     ParkNode* next_;
 };
 
+/// Cancel callback for a waiter that has a `cancel_parked()` member.
+template <typename Waiter>
+void cancel_parked_thunk(void* self) noexcept {
+    static_cast<Waiter*>(self)->cancel_parked();
+}
+
+/// A first-in first-out list threaded through the `Next` member of its nodes.
+/// The caller holds the lock that guards `head` and `tail`.
+template <auto Next, typename Node>
+void fifo_push(Node*& head, Node*& tail, Node* node) noexcept {
+    node->*Next = nullptr;
+    if (tail) {
+        tail->*Next = node;
+    } else {
+        head = node;
+    }
+    tail = node;
+}
+
+/// Unlinks `node`. False when it is not in the list.
+template <auto Next, typename Node>
+bool fifo_remove(Node*& head, Node*& tail, Node* node) noexcept {
+    Node* prev = nullptr;
+    for (Node* curr = head; curr; prev = curr, curr = curr->*Next) {
+        if (curr != node) continue;
+        if (prev) {
+            prev->*Next = curr->*Next;
+        } else {
+            head = curr->*Next;
+        }
+        if (tail == curr) tail = prev;
+        node->*Next = nullptr;
+        return true;
+    }
+    return false;
+}
+
+/// Unlinks and returns the first node, or null.
+template <auto Next, typename Node>
+Node* fifo_pop(Node*& head, Node*& tail) noexcept {
+    Node* node = head;
+    if (!node) return nullptr;
+    head = node->*Next;
+    if (!head) tail = nullptr;
+    node->*Next = nullptr;
+    return node;
+}
+
+/// For the await_resume of a wait that parked: leaves the registry, and ends
+/// the process when the wait was cancelled in a frame that cannot stop.
+template <typename Exec>
+void end_parked_wait(Exec* executor, ParkNode*& park, dstd::StringView what) {
+    if (park) [[unlikely]] {
+        const bool cancelled = park->cancelled;
+        executor->unpark(park);
+        park = nullptr;
+        if (cancelled) cancelled_unstoppable(what);
+    }
+}
+
 /// The waiters of one executor. Thread-safe.
 class ParkRegistry {
    public:

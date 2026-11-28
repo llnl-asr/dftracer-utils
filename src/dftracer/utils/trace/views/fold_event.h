@@ -666,10 +666,7 @@ inline bool args_leaves_in_walk(bool needs_args, bool has_args,
            args.get_object().get(obj) == simdjson::SUCCESS && obj.size() > 0;
 }
 
-/// Decode a record of no known trace format into `ev` (reset first), as an
-/// owned data event (by_path): every
-/// scalar leaf, by exact path ("op", "io.off", "hosts.1"), in `args`, and,
-/// with `capture_schema`, every leaf in `schema_leaves`. With `paths` (sorted,
+/// What @ref decode_record_into reads of a record. With `paths` (sorted,
 /// borrowed), only those leaves. With `record_schema`, a declared field's
 /// value is converted to its type (null when it does not convert) and role
 /// fields set ts, dur, pid, tid and name; otherwise the fixed fields are
@@ -680,15 +677,24 @@ inline bool args_leaves_in_walk(bool needs_args, bool has_args,
 /// not shared between threads. With `capture_schema` and `skip_never_indexed`,
 /// a scalar at a `never_index` path of `record_schema` is listed in
 /// `schema_leaves` and its value is not decoded.
-void decode_record_into(
-    FoldEvent& ev, simdjson::dom::element root,
-    dftracer::utils::dstd::StringIntern& intern, bool capture_schema = true,
-    const dstd::Vector<dstd::String>* paths = nullptr,
-    const dftracer::utils::trace::index::RecordSchema* record_schema = nullptr,
+struct DecodeOptions {
+    bool capture_schema = true;
+    const dstd::Vector<dstd::String>* paths = nullptr;
+    const dftracer::utils::trace::index::RecordSchema* record_schema = nullptr;
     const dstd::Vector<const dftracer::utils::trace::index::FieldSpec*>*
-        path_fields = nullptr,
-    std::size_t max_children = 0, DecodeHints* hints = nullptr,
-    bool skip_never_indexed = false);
+        path_fields = nullptr;
+    std::size_t max_children = 0;
+    DecodeHints* hints = nullptr;
+    bool skip_never_indexed = false;
+};
+
+/// Decode a record of no known trace format into `ev` (reset first), as an
+/// owned data event (by_path): every scalar leaf, by exact path ("op",
+/// "io.off", "hosts.1"), in `args`, and, with `capture_schema`, every leaf in
+/// `schema_leaves`, as `options` says.
+void decode_record_into(FoldEvent& ev, simdjson::dom::element root,
+                        dftracer::utils::dstd::StringIntern& intern,
+                        const DecodeOptions& options = {});
 
 /// Decode the record `record`, an object or array, into `ev` (reset first) as
 /// the DOM overload does, in one forward read of its text: no DOM tree is
@@ -702,16 +708,10 @@ void decode_record_into(
 /// no consumer keeps; a part the read does not reach is not checked. With
 /// `cache`, bound to `intern`, a string the cache has seen is not looked up in
 /// `intern` again.
-void decode_record_into(
-    FoldEvent& ev, json::Value& record,
-    dftracer::utils::dstd::StringIntern& intern, bool capture_schema = true,
-    const dstd::Vector<dstd::String>* paths = nullptr,
-    const dftracer::utils::trace::index::RecordSchema* record_schema = nullptr,
-    const dstd::Vector<const dftracer::utils::trace::index::FieldSpec*>*
-        path_fields = nullptr,
-    std::size_t max_children = 0, DecodeHints* hints = nullptr,
-    bool skip_never_indexed = false,
-    dftracer::utils::dstd::InternCache* cache = nullptr);
+void decode_record_into(FoldEvent& ev, json::Value& record,
+                        dftracer::utils::dstd::StringIntern& intern,
+                        const DecodeOptions& options = {},
+                        dftracer::utils::dstd::InternCache* cache = nullptr);
 
 /// The max_children an index build decodes with, so a record of huge arrays
 /// or maps adds a bounded number of catalog paths and zone keys.

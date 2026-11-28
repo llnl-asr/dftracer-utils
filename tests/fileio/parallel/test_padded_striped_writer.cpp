@@ -16,6 +16,8 @@
 #include <dftracer/utils/fileio/parallel/parallel_writer.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <fileio/gunzip.h>
+#include <fileio/parallel/writer_support.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <zlib.h>
@@ -28,16 +30,27 @@
 #include <thread>
 
 using namespace dftracer::utils;
+using dftu_fileio_test::gunzip_all;
 using namespace dftracer::utils::coro;
 using namespace dftracer::utils::fileio::parallel;
+using writer_test::chunk;
+using writer_test::footer;
+using writer_test::header;
+using writer_test::run_writes;
+using writer_test::tmp_path;
+using writer_test::Write;
 
 namespace {
 
 constexpr std::size_t STRIPE = 1 * 1024 * 1024;  // 1 MB stripe for the test
 
-dstd::String tmp_path(dstd::StringView name) {
-    return dstd::String(
-        dftu_utils_test::make_unique_test_path(dstd::String(name)).str());
+/// Runs @p writes in the scope of the run, on a padded striped writer of
+/// @p workers workers.
+int run_padded(dstd::StringView path, std::size_t workers,
+               dstd::Span<const Write> writes, dstd::StringView name) {
+    return run_writes([] { return make_padded_striped_writer(STRIPE); }, path,
+                      {.workers = workers, .gzip = true, .scoped = true},
+                      writes, name);
 }
 
 // Compress `data` into a standalone gzip member with zlib.
@@ -62,18 +75,13 @@ dstd::ByteView as_bv(dstd::Span<const std::uint8_t> v) {
                           v.size());
 }
 
-// Decompress the whole file via gzread (spans concatenated members natively).
-dstd::String gunzip_all(dstd::CStringView path) {
-    gzFile g = gzopen(path.c_str(), "rb");
-    REQUIRE(g != nullptr);
-    dstd::String out;
-    char buf[4096];
-    int n;
-    while ((n = gzread(g, buf, sizeof(buf))) > 0) {
-        out.append(buf, n);
-    }
-    gzclose(g);
-    return out;
+/// Waits for @p payload to reach the file at @p path, and checks it did.
+void check_lands(dstd::CStringView path, dstd::StringView payload) {
+    const auto deadline = dstd::steady_now() + std::chrono::seconds(30);
+    while (gunzip_all(path).find(payload) == dstd::String::npos &&
+           dstd::steady_now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(gunzip_all(path).find(payload) != dstd::String::npos);
 }
 
 }  // namespace
@@ -97,57 +105,10 @@ TEST_CASE("PaddedStripedWriter - gzip -t passes and payload round-trips") {
     auto w2_mem = gzip_member(w2_payload);
     auto ftr_mem = gzip_member(ftr_payload);
 
-    Runtime runtime(2);
-    int result = -1;
-    dftu_utils_test::ok(
-        runtime
-            .submit(coro::with_scope([&](coro::Scope& s) -> CoroTask<void> {
-                        auto w = make_padded_striped_writer(STRIPE);
-                        auto open_result =
-                            co_await w->open(dstd::String(path), 3, true, &s);
-                        if (open_result != 0) {
-                            result = 1;
-                            co_return;
-                        }
-                        auto write_header_result =
-                            co_await w->write_header(as_bv(hdr_mem));
-                        if (write_header_result != 0) {
-                            result = 2;
-                            co_return;
-                        }
-                        auto write_chunk_result =
-                            co_await w->write_chunk(0, as_bv(w0_mem));
-                        if (write_chunk_result != 0) {
-                            result = 3;
-                            co_return;
-                        }
-                        auto write_chunk_result2 =
-                            co_await w->write_chunk(1, as_bv(w1_mem));
-                        if (write_chunk_result2 != 0) {
-                            result = 4;
-                            co_return;
-                        }
-                        auto write_chunk_result3 =
-                            co_await w->write_chunk(2, as_bv(w2_mem));
-                        if (write_chunk_result3 != 0) {
-                            result = 5;
-                            co_return;
-                        }
-                        auto write_footer_result =
-                            co_await w->write_footer(as_bv(ftr_mem));
-                        if (write_footer_result != 0) {
-                            result = 6;
-                            co_return;
-                        }
-                        auto close_result = co_await w->close();
-                        if (close_result != 0) {
-                            result = 7;
-                            co_return;
-                        }
-                        result = 0;
-                    }),
-                    "padded_basic")
-            .get());
+    const Write writes[] = {header(as_bv(hdr_mem)), chunk(0, as_bv(w0_mem)),
+                            chunk(1, as_bv(w1_mem)), chunk(2, as_bv(w2_mem)),
+                            footer(as_bv(ftr_mem))};
+    const int result = run_padded(path, 3, writes, "padded_basic");
     CHECK(result == 0);
 
     // With coalescing, the three tiny worker members pack into a single
@@ -245,46 +206,9 @@ TEST_CASE(
     const auto m1 = gzip_member(small1);
     const auto ftr = gzip_member(ftr_payload);
 
-    Runtime runtime(2);
-    int result = -1;
-    dftu_utils_test::ok(
-        runtime
-            .submit(coro::with_scope([&](coro::Scope& s) -> CoroTask<void> {
-                        auto w = make_padded_striped_writer(STRIPE);
-                        auto open_result =
-                            co_await w->open(dstd::String(path), 1, true, &s);
-                        if (open_result != 0) {
-                            result = 1;
-                            co_return;
-                        }
-                        auto write_chunk_result =
-                            co_await w->write_chunk(0, as_bv(m0));
-                        if (write_chunk_result != 0) {
-                            result = 2;
-                            co_return;
-                        }
-                        auto write_chunk_result2 =
-                            co_await w->write_chunk(0, as_bv(big));
-                        if (write_chunk_result2 != 0) {
-                            result = 3;
-                            co_return;
-                        }
-                        auto write_chunk_result3 =
-                            co_await w->write_chunk(0, as_bv(m1));
-                        if (write_chunk_result3 != 0) {
-                            result = 4;
-                            co_return;
-                        }
-                        auto write_footer_result =
-                            co_await w->write_footer(as_bv(ftr));
-                        if (write_footer_result != 0) {
-                            result = 5;
-                            co_return;
-                        }
-                        result = co_await w->close() == 0 ? 0 : 6;
-                    }),
-                    "padded_oversize")
-            .get());
+    const Write writes[] = {chunk(0, as_bv(m0)), chunk(0, as_bv(big)),
+                            chunk(0, as_bv(m1)), footer(as_bv(ftr))};
+    const int result = run_padded(path, 1, writes, "padded_oversize");
     REQUIRE(result == 0);
 
     // [header][m0][big: three stripes][m1][footer].
@@ -308,41 +232,10 @@ TEST_CASE(
     auto mem = gzip_member(big);
     REQUIRE(mem.size() + 25 < STRIPE);  // fits in one stripe with padding
 
-    Runtime runtime(2);
-    int result = -1;
-    dftu_utils_test::ok(
-        runtime
-            .submit(coro::with_scope([&](coro::Scope& s) -> CoroTask<void> {
-                        auto w = make_padded_striped_writer(STRIPE);
-                        auto open_result =
-                            co_await w->open(dstd::String(path), 1, true, &s);
-                        if (open_result != 0) {
-                            result = 1;
-                            co_return;
-                        }
-                        // Two chunks of the same payload; packer coalesces both
-                        // into a single stripe since they fit together.
-                        auto write_chunk_result =
-                            co_await w->write_chunk(0, as_bv(mem));
-                        if (write_chunk_result != 0) {
-                            result = 2;
-                            co_return;
-                        }
-                        auto write_chunk_result2 =
-                            co_await w->write_chunk(0, as_bv(mem));
-                        if (write_chunk_result2 != 0) {
-                            result = 3;
-                            co_return;
-                        }
-                        auto close_result = co_await w->close();
-                        if (close_result != 0) {
-                            result = 4;
-                            co_return;
-                        }
-                        result = 0;
-                    }),
-                    "padded_integrity")
-            .get());
+    // Two chunks of the same payload; packer coalesces both into a single
+    // stripe since they fit together.
+    const Write writes[] = {chunk(0, as_bv(mem)), chunk(0, as_bv(mem))};
+    const int result = run_padded(path, 1, writes, "padded_integrity");
     CHECK(result == 0);
 
     // Two payloads totaling 2*mem.size() + 25 (pad overhead). Whether they
@@ -430,11 +323,7 @@ TEST_CASE("PaddedStripedWriter - a drop without close on an executor joins") {
                     "padded_dropped")
             .get());
     REQUIRE(result == 0);
-    const auto deadline = dstd::steady_now() + std::chrono::seconds(30);
-    while (gunzip_all(path).find(payload) == dstd::String::npos &&
-           dstd::steady_now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(gunzip_all(path).find(payload) != dstd::String::npos);
+    check_lands(path, payload);
     CHECK(on_executor.load());
     runtime.shutdown();
     dstd::fs::remove(path).discard();
@@ -453,30 +342,9 @@ TEST_CASE("PaddedStripedWriter - every stripe ends in whole gzip members") {
                                        STRIPE - PAD_MAX - k, payloads[k]));
     dstd::String path = tmp_path("test_padded_whole_members.json.gz");
     std::remove(path.c_str());
-    Runtime runtime(2);
-    int result = -1;
-    dftu_utils_test::ok(
-        runtime
-            .submit(coro::with_scope([&](coro::Scope& s) -> CoroTask<void> {
-                        auto w = make_padded_striped_writer(STRIPE);
-                        auto open_result =
-                            co_await w->open(dstd::String(path), 1, true, &s);
-                        if (open_result != 0) {
-                            result = 1;
-                            co_return;
-                        }
-                        for (const auto& m : members) {
-                            auto write_chunk_result =
-                                co_await w->write_chunk(0, as_bv(m));
-                            if (write_chunk_result != 0) {
-                                result = 2;
-                                co_return;
-                            }
-                        }
-                        result = co_await w->close() == 0 ? 0 : 3;
-                    }),
-                    "padded_whole_members")
-            .get());
+    dstd::Vector<Write> writes;
+    for (const auto& m : members) writes.push_back(chunk(0, as_bv(m)));
+    const int result = run_padded(path, 1, writes, "padded_whole_members");
     REQUIRE(result == 0);
     CHECK(dstd::fs::file_size(path).value() == (members.size() + 1) * STRIPE);
     dstd::String want;
@@ -523,11 +391,7 @@ TEST_CASE(
     CHECK(stopped);
     // The dropped writer drains its packer in the background and the chunk
     // reaches the file.
-    const auto deadline = dstd::steady_now() + std::chrono::seconds(30);
-    while (gunzip_all(path).find(payload) == dstd::String::npos &&
-           dstd::steady_now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(gunzip_all(path).find(payload) != dstd::String::npos);
+    check_lands(path, payload);
     runtime.shutdown();
     dstd::fs::remove(path).discard();
 }

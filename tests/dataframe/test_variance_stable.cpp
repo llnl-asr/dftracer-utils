@@ -3,6 +3,7 @@
 // and any partitioning of a column merges to the one-pass value.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/compensated_sum.h>
 #include <dftracer/utils/dataframe/agg_expr.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/field_stat.h>
@@ -26,18 +27,6 @@ namespace {
 struct Ref {
     double var, sd, skew, kurt;
 };
-
-// Neumaier-compensated sum: the reference must not lose digits to the very
-// cancellation under test (on some targets `long double` is a plain double).
-double compensated_sum(dstd::Vector<double> v) {
-    double sum = 0.0, c = 0.0;
-    for (double x : v) {
-        const double t = sum + x;
-        c += std::fabs(sum) >= std::fabs(x) ? (sum - t) + x : (x - t) + sum;
-        sum = t;
-    }
-    return sum + c;
-}
 
 // The corrected two-pass value: deviations from the compensated mean, with the
 // (sum d)^2 / n term removing the rounding error of the mean itself.

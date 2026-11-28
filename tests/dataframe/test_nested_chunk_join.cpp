@@ -6,6 +6,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
@@ -337,9 +338,8 @@ TEST_SUITE("nested chunk joins") {
     }
 
     TEST_CASE("a diagonal concat fills an all-null part next to a list") {
-        DataFrame nulls;
-        nulls.names = dstd::make_shared_strings({"x"});
-        nulls.columns.push_back(Series::nulls(TypeId::Int64, 2));
+        DataFrame nulls =
+            test_types::frame({"x"}, Series::nulls(TypeId::Int64, 2));
         DataFrame lists;
         lists.names = dstd::make_shared_strings({"x"});
         const dstd::Vector<std::int32_t> off{0, 1, 2};
@@ -361,12 +361,10 @@ TEST_SUITE("nested chunk joins") {
     }
 
     TEST_CASE("a diagonal concat fills an all-null part next to a struct") {
-        DataFrame nulls;
-        nulls.names = dstd::make_shared_strings({"x"});
-        nulls.columns.push_back(Series::nulls(TypeId::Int64, 2));
-        DataFrame structs;
-        structs.names = dstd::make_shared_strings({"x"});
-        structs.columns.push_back(struct_of("a", ints({7, 8})));
+        DataFrame nulls =
+            test_types::frame({"x"}, Series::nulls(TypeId::Int64, 2));
+        DataFrame structs =
+            test_types::frame({"x"}, struct_of("a", ints({7, 8})));
         const DataFrame* parts[2] = {&nulls, &structs};
         DataFrame out = dftu_utils_test::ok(concat(
             dstd::Span<const DataFrame* const>(parts, 2), ConcatHow::Diagonal));
@@ -378,9 +376,7 @@ TEST_SUITE("nested chunk joins") {
 
     TEST_CASE("a diagonal concat of a nested type and a scalar is an error") {
         const dstd::Vector<std::int64_t> off{0, 1, 2};
-        DataFrame scalar;
-        scalar.names = dstd::make_shared_strings({"x"});
-        scalar.columns.push_back(ints({1, 2}));
+        DataFrame scalar = test_types::frame({"x"}, ints({1, 2}));
         dstd::Vector<Series> nested;
         nested.push_back(make_large_list(off, ints({1, 2})));
         nested.push_back(make_fixed_size_list_i64(

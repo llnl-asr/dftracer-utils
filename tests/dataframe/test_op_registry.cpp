@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/c_abi_columns.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/op.h>
@@ -19,24 +20,40 @@ using namespace dftracer::utils::dataframe;
 
 namespace {
 
-dftu_series* i64_col(const std::int64_t* v, std::int64_t n) {
-    return dftu_series_new_flat(DFTU_TYPE_INT64, v, n, nullptr);
-}
-
-const std::int64_t* i64_of(const dftu_series* c) {
-    return static_cast<const std::int64_t*>(dftu_series_data(c));
-}
-
 bool bit_of(const dftu_series* c, std::int64_t i) {
     const auto* d = static_cast<const std::uint8_t*>(dftu_series_data(c));
     return ((d[i >> 3] >> (i & 7)) & 1u) != 0;
 }
 
-dftu_scalar i64_scalar(std::int64_t v) {
-    dftu_scalar s;
-    s.kind = DFTU_SCALAR_TAG_I64;
-    s.value.i = v;
-    return s;
+// The series that an op gave and the series of the direct call agree in
+// length and in every value. Both are freed.
+void check_same_series(dftu_series* via_op, dftu_series* direct) {
+    REQUIRE(via_op != nullptr);
+    REQUIRE(direct != nullptr);
+    REQUIRE(dftu_series_length(via_op) == dftu_series_length(direct));
+    for (std::int64_t i = 0; i < dftu_series_length(via_op); ++i)
+        CHECK(i64_of(via_op)[i] == i64_of(direct)[i]);
+    dftu_series_free(via_op);
+    dftu_series_free(direct);
+}
+
+// The Bool series that an op gave and the one of the direct call have the
+// same bits. Both are freed.
+void check_same_bits(dftu_series* via_op, dftu_series* direct) {
+    REQUIRE(via_op != nullptr);
+    REQUIRE(direct != nullptr);
+    for (std::int64_t i = 0; i < dftu_series_length(via_op); ++i)
+        CHECK(bit_of(via_op, i) == bit_of(direct, i));
+    dftu_series_free(via_op);
+    dftu_series_free(direct);
+}
+
+// `name` is a registered op that takes no series operand and gives a series.
+void check_nullary_series_op(dstd::CStringView name) {
+    auto op = find_op(name.c_str());
+    REQUIRE(op.has_value());
+    CHECK(op->sig().kind() == OpKind::Series);
+    CHECK(op->sig().arity() == 0);
 }
 
 }  // namespace
@@ -318,26 +335,13 @@ TEST_SUITE("op_registry") {
         dftu_series* sliced =
             dftu_op_run(dftu_op_find("dftu.series.slice"), in1, 1, slice_arg);
         dftu_series* sliced_direct = dftu_series_slice(c, 1, 3);
-        REQUIRE(sliced != nullptr);
-        REQUIRE(sliced_direct != nullptr);
-        REQUIRE(dftu_series_length(sliced) ==
-                dftu_series_length(sliced_direct));
-        for (std::int64_t i = 0; i < dftu_series_length(sliced); ++i)
-            CHECK(i64_of(sliced)[i] == i64_of(sliced_direct)[i]);
-        dftu_series_free(sliced);
-        dftu_series_free(sliced_direct);
+        check_same_series(sliced, sliced_direct);
 
         // dftu.series.materialize
         dftu_series* mat = dftu_op_run(dftu_op_find("dftu.series.materialize"),
                                        in1, 1, nullptr);
         dftu_series* mat_direct = dftu_series_materialize(c);
-        REQUIRE(mat != nullptr);
-        REQUIRE(mat_direct != nullptr);
-        REQUIRE(dftu_series_length(mat) == dftu_series_length(mat_direct));
-        for (std::int64_t i = 0; i < dftu_series_length(mat); ++i)
-            CHECK(i64_of(mat)[i] == i64_of(mat_direct)[i]);
-        dftu_series_free(mat);
-        dftu_series_free(mat_direct);
+        check_same_series(mat, mat_direct);
 
         // dftu.series.take
         std::int64_t idx[3] = {3, 0, 4};
@@ -346,13 +350,7 @@ TEST_SUITE("op_registry") {
         dftu_series* taken =
             dftu_op_run(dftu_op_find("dftu.series.take"), in1, 1, take_arg);
         dftu_series* taken_direct = dftu_series_take(c, idx, 3);
-        REQUIRE(taken != nullptr);
-        REQUIRE(taken_direct != nullptr);
-        REQUIRE(dftu_series_length(taken) == dftu_series_length(taken_direct));
-        for (std::int64_t i = 0; i < dftu_series_length(taken); ++i)
-            CHECK(i64_of(taken)[i] == i64_of(taken_direct)[i]);
-        dftu_series_free(taken);
-        dftu_series_free(taken_direct);
+        check_same_series(taken, taken_direct);
 
         // dftu.series.sample: deterministic (mix64 hash), so a fixed seed
         // matches the direct call bit-for-bit.
@@ -361,14 +359,7 @@ TEST_SUITE("op_registry") {
         dftu_series* sampled =
             dftu_op_run(dftu_op_find("dftu.series.sample"), in1, 1, sample_arg);
         dftu_series* sampled_direct = dftu_series_sample(c, 2, 42);
-        REQUIRE(sampled != nullptr);
-        REQUIRE(sampled_direct != nullptr);
-        REQUIRE(dftu_series_length(sampled) ==
-                dftu_series_length(sampled_direct));
-        for (std::int64_t i = 0; i < dftu_series_length(sampled); ++i)
-            CHECK(i64_of(sampled)[i] == i64_of(sampled_direct)[i]);
-        dftu_series_free(sampled);
-        dftu_series_free(sampled_direct);
+        check_same_series(sampled, sampled_direct);
 
         dftu_series_free(c);
     }
@@ -515,42 +506,23 @@ TEST_SUITE("op_registry") {
         dftu_dataframe* df = dftu_dataframe_new(names, cols, 1);
         REQUIRE(df != nullptr);
 
-        auto is_dup = find_op("dftu.frame.is_duplicated");
-        REQUIRE(is_dup.has_value());
-        CHECK(is_dup->sig().kind() == OpKind::Series);
-        CHECK(is_dup->sig().arity() == 0);
+        check_nullary_series_op("dftu.frame.is_duplicated");
         OpArgs dup_arg;
         dup_arg.frame(0, df);
         dftu_series* dup = dftu_op_run(dftu_op_find("dftu.frame.is_duplicated"),
                                        nullptr, 0, dup_arg);
         dftu_series* dup_direct = dftu_dataframe_is_duplicated(df);
-        REQUIRE(dup != nullptr);
-        REQUIRE(dup_direct != nullptr);
-        for (std::int64_t i = 0; i < dftu_series_length(dup); ++i)
-            CHECK(bit_of(dup, i) == bit_of(dup_direct, i));
-        dftu_series_free(dup);
-        dftu_series_free(dup_direct);
+        check_same_bits(dup, dup_direct);
 
-        auto is_uniq = find_op("dftu.frame.is_unique");
-        REQUIRE(is_uniq.has_value());
-        CHECK(is_uniq->sig().kind() == OpKind::Series);
-        CHECK(is_uniq->sig().arity() == 0);
+        check_nullary_series_op("dftu.frame.is_unique");
         OpArgs uniq_arg;
         uniq_arg.frame(0, df);
         dftu_series* uniq = dftu_op_run(dftu_op_find("dftu.frame.is_unique"),
                                         nullptr, 0, uniq_arg);
         dftu_series* uniq_direct = dftu_dataframe_is_unique(df);
-        REQUIRE(uniq != nullptr);
-        REQUIRE(uniq_direct != nullptr);
-        for (std::int64_t i = 0; i < dftu_series_length(uniq); ++i)
-            CHECK(bit_of(uniq, i) == bit_of(uniq_direct, i));
-        dftu_series_free(uniq);
-        dftu_series_free(uniq_direct);
+        check_same_bits(uniq, uniq_direct);
 
-        auto mask = find_op("dftu.frame.mask");
-        REQUIRE(mask.has_value());
-        CHECK(mask->sig().kind() == OpKind::Series);
-        CHECK(mask->sig().arity() == 0);
+        check_nullary_series_op("dftu.frame.mask");
         dftu_duql* q = dftu_duql_parse("a > 1");
         REQUIRE(q != nullptr);
         OpArgs mask_arg;
@@ -558,12 +530,7 @@ TEST_SUITE("op_registry") {
         dftu_series* m =
             dftu_op_run(dftu_op_find("dftu.frame.mask"), nullptr, 0, mask_arg);
         dftu_series* m_direct = dftu_dataframe_mask_frame(df, q);
-        REQUIRE(m != nullptr);
-        REQUIRE(m_direct != nullptr);
-        for (std::int64_t i = 0; i < dftu_series_length(m); ++i)
-            CHECK(bit_of(m, i) == bit_of(m_direct, i));
-        dftu_series_free(m);
-        dftu_series_free(m_direct);
+        check_same_bits(m, m_direct);
         dftu_duql_free(q);
 
         dftu_dataframe_free(df);

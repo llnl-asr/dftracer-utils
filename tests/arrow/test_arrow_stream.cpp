@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <arrow/arrow_helpers.h>
 #include <dftracer/utils/arrow/arrow.h>
 #include <dftracer/utils/arrow/schema_reconcile.h>
 #include <dftracer/utils/arrow/stream.h>
@@ -37,20 +38,7 @@ DataFrame run(coro::CoroTask<dstd::Result<DataFrame>> t) {
     return dftu_utils_test::ok(default_runtime().submit(std::move(t)).get());
 }
 
-DataFrame numbers(std::int64_t rows) {
-    dstd::Vector<std::int64_t> a;
-    dstd::Vector<double> b;
-    for (std::int64_t i = 0; i < rows; ++i) {
-        a.push_back(i);
-        b.push_back(static_cast<double>(i) * 0.5);
-    }
-    DataFrame frame;
-    frame.names.push_back(dstd::SharedString{"a"});
-    frame.names.push_back(dstd::SharedString{"b"});
-    frame.columns.push_back(Series::flat_i64(a.data(), rows));
-    frame.columns.push_back(Series::flat_f64(b.data(), rows));
-    return frame;
-}
+using test_types::sample_frame;
 
 dstd::SharedPtr<const Source> src(DataFrame frame) {
     return dstd::make_shared<const InMemorySource>(std::move(frame));
@@ -353,7 +341,7 @@ TEST_CASE("arrow stream: a chunked Series round trips as two arrays") {
 
 TEST_CASE(
     "arrow stream: a DataFrame round trips, and an empty frame does too") {
-    DataFrame frame = numbers(4);
+    DataFrame frame = sample_frame(4);
     StreamGuard out;
     REQUIRE(to_arrow_stream(frame, &out.stream).has_value());
     auto back = dataframe_from_arrow_stream(&out.stream);
@@ -363,7 +351,7 @@ TEST_CASE(
     CHECK(i64_values(back->columns[0].materialize()) ==
           dstd::Vector<std::int64_t>{0, 1, 2, 3});
 
-    DataFrame empty = numbers(0);
+    DataFrame empty = sample_frame(0);
     StreamGuard empty_out;
     REQUIRE(to_arrow_stream(empty, &empty_out.stream).has_value());
     auto empty_back = dataframe_from_arrow_stream(&empty_out.stream);
@@ -412,7 +400,7 @@ TEST_CASE("arrow stream: a frame over two chunks gives one batch per chunk") {
 }
 
 TEST_CASE("arrow stream: a filtered LazyFrame streams the rows collect gives") {
-    LazyFrame plan = LazyFrame::scan(src(numbers(100000)))
+    LazyFrame plan = LazyFrame::scan(src(sample_frame(100000)))
                          .filter(col(0) > std::int64_t{99990});
     DataFrame collected = run(plan.collect());
     REQUIRE(collected.num_rows() == 9);
@@ -465,9 +453,9 @@ TEST_CASE("arrow stream: a failing batch is an error that sticks") {
     schema.fields.push_back(Field{dstd::String{"a"}, scalar(TypeId::Int64)});
     schema.fields.push_back(Field{dstd::String{"b"}, scalar(TypeId::Float64)});
     dstd::Vector<DataFrame> frames;
-    frames.push_back(numbers(2));
-    frames.push_back(numbers(3));
-    frames.push_back(numbers(4));
+    frames.push_back(sample_frame(2));
+    frames.push_back(sample_frame(3));
+    frames.push_back(sample_frame(4));
     LazyFrame plan = LazyFrame::scan(
         dstd::make_shared<const ScriptedSource>(schema, std::move(frames), 3));
 
@@ -659,7 +647,7 @@ TEST_CASE("arrow stream: an import that fails releases its stream once") {
     for (int which = 0; which < 2; ++which) {
         CAPTURE(which);
         ArrowArrayStream inner{};
-        REQUIRE(to_arrow_stream(numbers(3), &inner).has_value());
+        REQUIRE(to_arrow_stream(sample_frame(3), &inner).has_value());
         CountingStream counting;
         counting.fail_at = 1;
         ArrowArrayStream wrapper{};
@@ -698,8 +686,8 @@ TEST_CASE("arrow stream: a Series with flat and dictionary chunks streams") {
 }
 
 TEST_CASE("arrow stream: a declared plan with no rows keeps its columns") {
-    LazyFrame plan =
-        LazyFrame::scan(src(numbers(10))).filter(col(0) > std::int64_t{100});
+    LazyFrame plan = LazyFrame::scan(src(sample_frame(10)))
+                         .filter(col(0) > std::int64_t{100});
     StreamGuard out;
     REQUIRE(to_arrow_stream(std::move(plan), default_runtime(), &out.stream)
                 .has_value());
@@ -713,7 +701,7 @@ TEST_CASE("arrow stream: a declared plan with no rows keeps its columns") {
 }
 
 TEST_CASE("arrow stream: importing a LazyFrame pulls only on collect") {
-    DataFrame frame = numbers(3);
+    DataFrame frame = sample_frame(3);
     ArrowArrayStream inner{};
     REQUIRE(to_arrow_stream(frame, &inner).has_value());
     CountingStream counting;

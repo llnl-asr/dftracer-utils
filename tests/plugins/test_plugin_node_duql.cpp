@@ -18,6 +18,8 @@
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
+#include <plugins/duql_trace.h>
+#include <plugins/plugin_load.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
@@ -34,44 +36,13 @@ using namespace dftracer::utils::trace::views;
 
 namespace {
 
+using plugin_test::try_load;
+
 constexpr int EVENTS = 3;
 
-dstd::String event(int i) {
-    return R"({"ph":1,"name":"op)" + dstd::to_string(i % 3) +
-           R"(","cat":"POSIX","pid":1,"tid":1,"ts":)" +
-           dstd::to_string(1000 + 100 * i) + R"(,"dur":)" +
-           dstd::to_string(10 + i) + R"(,"args":{}})";
-}
-
+// A trace file of `rows` events, indexed, ready for a View.
 ViewFile file_of(dftu_utils_test::TestEnvironment& env, int rows) {
-    const dstd::String dir = env.dir() + "/f";
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw = dir + "/trace.pfw";
-    {
-        dftu_utils_test::FileOut o(pfw);
-        for (int i = 0; i < rows; ++i) o << event(i) << "\n";
-    }
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(
-            trace::index::Indexer::open({dstd::String(dstd::StringView(gz))}))
-            .build());
-    ViewFile f;
-    f.file_path = gz;
-    f.index_path = trace::internal::determine_index_path(gz, "");
-    return f;
-}
-
-dstd::Optional<plugins::host::Plugins> load(dstd::StringView path) {
-    auto loaded =
-        plugins::host::Plugins::Builder().add(dstd::String(path)).build();
-    if (!loaded) {
-        MESSAGE("cannot load ", path, ": ", loaded.error().c_str());
-        return dstd::nullopt;
-    }
-    return dstd::Optional<plugins::host::Plugins>(std::move(*loaded));
+    return plugin_test::op_trace(env.dir() + "/f", 0, rows, 3);
 }
 
 // "toy_node.dup" is also a node; a `call` naming it must reach this op.
@@ -140,18 +111,60 @@ bool says(dstd::StringView message, dstd::StringView text) {
     return dstd::StringView(message).find(text) != dstd::StringView::npos;
 }
 
+// The toy trace of EVENTS rows, as a View over a fresh environment.
+struct Scan {
+    dftu_utils_test::TestEnvironment env{0};
+    View view;
+
+    Scan() : view(make_view(env)) {}
+
+    static View make_view(dftu_utils_test::TestEnvironment& env) {
+        REQUIRE(env.is_valid());
+        return View::from_files({file_of(env, EVENTS)});
+    }
+};
+
+// A pass-through after selects: the columns are name and dur, rows untouched.
+void check_selected(const Ran& ran) {
+    INFO(ran.message.c_str());
+    REQUIRE(ran.frame.has_value());
+    CHECK(joined_names(*ran.frame) == "name,dur");
+    CHECK(ints(*ran.frame, "dur") == "10,11,12");
+}
+
+void check_refused(const Ran& ran, dstd::StringView first,
+                   dstd::StringView second) {
+    CHECK_FALSE(ran.frame.has_value());
+    CHECK(says(ran.message, first));
+    CHECK(says(ran.message, second));
+}
+
+// A `call` after the given selects pass-through the node with name and dur.
+void check_selected_after(dstd::StringView query) {
+    auto plugins = try_load(TOY_NODE_PLUGIN_PATH);
+    if (!plugins) return;
+    const Scan scan;
+    check_selected(run(scan.view.duql(query)));
+}
+
+void check_call_refused(dstd::StringView query, dstd::StringView first,
+                        dstd::StringView second) {
+    auto plugins = try_load(TOY_NODE_PLUGIN_PATH);
+    if (!plugins) return;
+    const Scan scan;
+    check_refused(run(scan.view.duql(query)), first, second);
+}
+
 }  // namespace
 
 TEST_SUITE("View duql plugin node") {
     TEST_CASE("a call names a node right after the scan") {
-        auto plugins = load(TOY_NODE_PLUGIN_PATH);
+        auto plugins = try_load(TOY_NODE_PLUGIN_PATH);
         if (!plugins) return;
 
-        dftu_utils_test::TestEnvironment env(0);
-        REQUIRE(env.is_valid());
-        const View v = View::from_files({file_of(env, EVENTS)});
+        const Scan scan;
 
-        Ran ran = run(v.duql("call toy_node.pass()"));
+        Ran ran = run(scan.view.duql("call toy_node.pass()"));
         REQUIRE(ran.frame.has_value());
         // The node's input is the columns the plan carries: the scan's own,
         // not a projection a stage narrowed to.
@@ -161,80 +174,39 @@ TEST_SUITE("View duql plugin node") {
     }
 
     TEST_CASE("a call names a node after one select") {
-        auto plugins = load(TOY_NODE_PLUGIN_PATH);
-        if (!plugins) return;
-
-        dftu_utils_test::TestEnvironment env(0);
-        REQUIRE(env.is_valid());
-        const View v = View::from_files({file_of(env, EVENTS)});
-
-        Ran ran = run(v.duql("select name, dur | call toy_node.pass()"));
-        REQUIRE(ran.frame.has_value());
-        CHECK(joined_names(*ran.frame) == "name,dur");
-        CHECK(ints(*ran.frame, "dur") == "10,11,12");
+        check_selected_after("select name, dur | call toy_node.pass()");
     }
 
     TEST_CASE("a call names a node after two selects") {
-        auto plugins = load(TOY_NODE_PLUGIN_PATH);
-        if (!plugins) return;
-
-        dftu_utils_test::TestEnvironment env(0);
-        REQUIRE(env.is_valid());
-        const View v = View::from_files({file_of(env, EVENTS)});
-
-        Ran ran = run(v.duql(
-            "select name, dur | select name, dur | call toy_node.pass()"));
-        INFO(ran.message.c_str());
-        REQUIRE(ran.frame.has_value());
-        CHECK(joined_names(*ran.frame) == "name,dur");
-        CHECK(ints(*ran.frame, "dur") == "10,11,12");
+        check_selected_after(
+            "select name, dur | select name, dur | call toy_node.pass()");
     }
 
     TEST_CASE("a call with an argument is refused: a node has no signature") {
-        auto plugins = load(TOY_NODE_PLUGIN_PATH);
-        if (!plugins) return;
-
-        dftu_utils_test::TestEnvironment env(0);
-        REQUIRE(env.is_valid());
-        const View v = View::from_files({file_of(env, EVENTS)});
-
-        const Ran ran = run(v.duql("select name, dur | call toy_node.pass(1)"));
-        CHECK_FALSE(ran.frame.has_value());
-        CHECK(says(ran.message, "takes no arguments"));
-        CHECK(says(ran.message, "toy_node.pass"));
+        check_call_refused("select name, dur | call toy_node.pass(1)",
+                           "takes no arguments", "toy_node.pass");
     }
 
     TEST_CASE("a call naming no node and no op is refused") {
-        auto plugins = load(TOY_NODE_PLUGIN_PATH);
-        if (!plugins) return;
-
-        dftu_utils_test::TestEnvironment env(0);
-        REQUIRE(env.is_valid());
-        const View v = View::from_files({file_of(env, EVENTS)});
-
-        const Ran ran = run(v.duql("call toy_node.nope()"));
-        CHECK_FALSE(ran.frame.has_value());
-        CHECK(says(ran.message, "toy_node.nope"));
-        CHECK(says(ran.message, "Unknown function"));
+        check_call_refused("call toy_node.nope()", "toy_node.nope",
+                           "Unknown function");
     }
 
     TEST_CASE("an op of the same name wins over the node") {
-        auto plugins = load(TOY_NODE_PLUGIN_PATH);
+        auto plugins = try_load(TOY_NODE_PLUGIN_PATH);
         if (!plugins) return;
         DupOp dup;
 
-        dftu_utils_test::TestEnvironment env(0);
-        REQUIRE(env.is_valid());
-        const View v = View::from_files({file_of(env, EVENTS)});
+        const Scan scan;
 
-        Ran ran = run(v.duql("call toy_node.dup(1)"));
+        Ran ran = run(scan.view.duql("call toy_node.dup(1)"));
         INFO(ran.message.c_str());
         REQUIRE(ran.frame.has_value());
         CHECK(ran.frame->num_rows() == 1);
 
         // The op's own signature is what an argument-less call meets, not the
         // node's "takes no arguments".
-        const Ran bare = run(v.duql("call toy_node.dup()"));
+        const Ran bare = run(scan.view.duql("call toy_node.dup()"));
         CHECK_FALSE(bare.frame.has_value());
         CHECK(says(bare.message, "too few arguments"));
         CHECK_FALSE(says(bare.message, "takes no arguments"));

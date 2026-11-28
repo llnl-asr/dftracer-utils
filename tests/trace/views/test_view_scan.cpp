@@ -603,9 +603,7 @@ TEST_SUITE("View") {
                    R"("ts":1100,"dur":10,"args":{"name":"inner_write"}})"
                 << "\n";
         }
-        dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
-        dstd::fs::remove(pfw).discard();
+        dstd::String gz = test_view_common::gzip_pfw(pfw);
         dstd::String idx = dstd::String(determine_index_path(gz, ""));
 
         // Empty select: every column, including both "name" and "args.name".
@@ -615,9 +613,8 @@ TEST_SUITE("View") {
                 .get());
         REQUIRE(bhas(all, "name"));
         REQUIRE(bhas(all, "args.name"));
-        dstd::Map<dstd::String, dstd::String> top_by_arg;
-        for (std::int64_t i = 0; i < all.num_rows(); ++i)
-            top_by_arg[bstr(all, i, "name")] = bstr(all, i, "args.name");
+        dstd::Map<dstd::String, dstd::String> top_by_arg =
+            test_view_common::text_by_key(all, "name", "args.name");
         CHECK(top_by_arg["read"] == "inner_read");
         CHECK(top_by_arg["write"] == "inner_write");
 
@@ -662,18 +659,8 @@ TEST_SUITE("View") {
                    R"("ts":2000,"dur":7,"args":{"run":1}})"
                 << "\n";
         }
-        dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
-        dstd::fs::remove(pfw).discard();
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
-        {
-            StringSink index_build;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
-                    .sink_json(index_build)
-                    .get());
-        }
-        View v = View::from_file(dstd::String(gz), dstd::String(idx));
+        dstd::String gz = test_view_common::gzip_pfw(pfw);
+        View v = test_view_common::indexed_view(gz);
 
         dataframe::DataFrame all = dftu_utils_test::ok(v.collect().get());
         REQUIRE(all.num_rows() == 3);
@@ -765,18 +752,8 @@ TEST_SUITE("View") {
                    "{\"v\":\"C\"},\"s\":\"p\xff"
                    "q\"}}\n";
         }
-        dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
-        dstd::fs::remove(pfw).discard();
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
-        {
-            StringSink index_build;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
-                    .sink_json(index_build)
-                    .get());
-        }
-        View v = View::from_file(dstd::String(gz), dstd::String(idx));
+        dstd::String gz = test_view_common::gzip_pfw(pfw);
+        View v = test_view_common::indexed_view(gz);
         const auto [tree, flame] = test_view_common::run(dataframe::collect_all(
             v.call_tree({"pid", "tid"}, "ts", "dur", "label.v"),
             v.flamegraph({"pid", "tid"}, "ts", "dur", "label.v")));
@@ -874,9 +851,7 @@ TEST_SUITE("View") {
                     << "\n";
             }
         }
-        dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
-        dstd::fs::remove(pfw).discard();
+        dstd::String gz = test_view_common::gzip_pfw(pfw);
         dstd::String idx = dstd::String(determine_index_path(gz, ""));
 
         // Non-deterministic corruption: repeat so an uninitialized/garbage read
@@ -1009,9 +984,8 @@ TEST_SUITE("View") {
                                              .collect()
                                              .get());
 
-        dstd::Map<dstd::String, double> counts;
-        for (std::int64_t i = 0; i < table.num_rows(); ++i)
-            counts[bstr(table, i, "cat")] = bnum(table, i, "count");
+        dstd::Map<dstd::String, double> counts =
+            test_view_common::number_by_key(table, "cat", "count");
         CHECK(counts["aaa"] == doctest::Approx(10.0));  // cat is lowercased
         CHECK(counts["bbb"] == doctest::Approx(20.0));
         CHECK(counts["ccc"] == doctest::Approx(5.0));
@@ -1038,16 +1012,8 @@ View dict_trace(TestEnvironment& env) {
             o << "}}\n";
         }
     }
-    const dstd::String gz = pfw + ".gz";
-    REQUIRE(dftu_utils_test::compress_file_to_gzip(pfw, gz));
-    dstd::fs::remove(pfw).has_value();
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}))
-            .build());
-    return View::from_file(
-        dstd::String(gz),
-        dstd::String(dstd::String(determine_index_path(gz, ""))));
+    const dstd::String gz = test_view_common::gzip_pfw_and_index(pfw);
+    return view_of(gz);
 }
 
 dstd::String cell(const dataframe::Series& s, std::int64_t r) {

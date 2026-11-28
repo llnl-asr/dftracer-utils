@@ -23,6 +23,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <doctest/doctest.h>
+#include <domains/server/viz_serve.h>
 #include <refused_lines.h>
 #include <simdjson.h>
 #include <task_result.h>
@@ -30,58 +31,9 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::domains::server;
+using namespace dftracer::utils::domains::server::viz_test;
 
 namespace {
-
-void write_gz(const dstd::Path& path, dstd::StringView content) {
-    fileio::compress::GzipMemberCompressor comp;
-    auto member = comp.compress_member(content.data(), content.size());
-    REQUIRE(member.has_value());
-    dftu_utils_test::FileOut ofs(path);
-    ofs.write(reinterpret_cast<const char*>(member->data()),
-              static_cast<std::streamsize>(member->size()));
-}
-
-struct Served {
-    explicit Served(dstd::StringView name) : dir(dstd::String(name)) {}
-    dftu_utils_test::ScopedTestDir dir;
-    dstd::UniquePtr<TraceIndex> index;
-    Router router;
-};
-
-dstd::UniquePtr<Served> serve(dstd::StringView name, dstd::String content) {
-    auto s = dstd::make_unique<Served>(name);
-    write_gz(s->dir.path() / "trace.pfw.gz", content);
-    s->index = dstd::make_unique<TraceIndex>(dstd::String(s->dir.str()),
-                                             dstd::String(s->dir.file("idx")));
-    Runtime rt(4);
-    auto task = coro::with_scope(
-        [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
-            co_return co_await s->index->initialize();
-        });
-    dftu_utils_test::ok(rt.submit(std::move(task), "setup").wait());
-    rt.shutdown();
-    REQUIRE(s->index->file_count() == 1);
-    register_viz_api(s->router, *s->index);
-    return s;
-}
-
-dstd::String get(Served& s, dstd::StringView target) {
-    HttpRequest req;
-    req.method = "GET";
-    req.path = target;
-    dstd::String body;
-    Runtime rt(4);
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        HttpResponse resp = co_await s.router.handle(req);
-        CHECK_MESSAGE(resp.status_code == 200, target, ": ", resp.body);
-        body = resp.body;
-        co_return;
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), "get").wait());
-    rt.shutdown();
-    return body;
-}
 
 struct Parsed {
     simdjson::dom::parser parser;
@@ -154,6 +106,17 @@ dstd::Map<dstd::String, Row> stat_rows(dstd::StringView body) {
     return out;
 }
 
+// Each refused line is one row of its own, with the duration it was written
+// with.
+void check_odd_rows(const dstd::Map<dstd::String, Row>& rows) {
+    for (int i = 0; i < ODD_COUNT; ++i) {
+        const auto it = rows.find(dstd::to_string(ODD_FIRST_PID + i));
+        REQUIRE(it != rows.end());
+        CHECK(it->second.count == 1);
+        CHECK(it->second.total == ODD_DUR + i);
+    }
+}
+
 }  // namespace
 
 TEST_SUITE("viz_refused") {
@@ -164,12 +127,7 @@ TEST_SUITE("viz_refused") {
                         "&ts_normalize=0&summary=1&group=pid");
         const auto rows = stat_rows(live);
         REQUIRE(rows.size() == ODD_COUNT);
-        for (int i = 0; i < ODD_COUNT; ++i) {
-            const auto it = rows.find(dstd::to_string(ODD_FIRST_PID + i));
-            REQUIRE(it != rows.end());
-            CHECK(it->second.count == 1);
-            CHECK(it->second.total == ODD_DUR + i);
-        }
+        check_odd_rows(rows);
     }
 
     TEST_CASE("the summary and the stats of a whole trace keep every line") {
@@ -179,12 +137,7 @@ TEST_SUITE("viz_refused") {
         REQUIRE(rows.size() == 1 + ODD_COUNT);
         CHECK(rows.at("1").count == 6);
         CHECK(rows.at("1").total == 600);
-        for (int i = 0; i < ODD_COUNT; ++i) {
-            const auto it = rows.find(dstd::to_string(ODD_FIRST_PID + i));
-            REQUIRE(it != rows.end());
-            CHECK(it->second.count == 1);
-            CHECK(it->second.total == ODD_DUR + i);
-        }
+        check_odd_rows(rows);
     }
 
     TEST_CASE("the counters and the process tree keep every line") {

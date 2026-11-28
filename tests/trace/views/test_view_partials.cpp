@@ -4,6 +4,7 @@
 // every result still equals the raw scan taken before.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/domains/analysis/statistics/stats_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/span.h>
@@ -19,6 +20,7 @@
 #include <index_test_helpers.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/views/indexed_files_helpers.h>
 #include <trace/views/test_view_common.h>
 
 #include <cmath>
@@ -30,9 +32,13 @@ using namespace dftracer::utils::trace::views;
 using namespace dftu_utils_test;
 using namespace test_view_common;
 
+using dftracer::utils::domains::analysis::statistics::StatsView;
+
 using namespace dftracer::utils::trace;
 
 namespace {
+
+using test_view_common::full_scan_frame;
 
 constexpr int FILES = 3;
 constexpr int READS = 40;
@@ -53,10 +59,8 @@ std::uint64_t write_dur(int j) { return 20 + j % 9; }
 // Three files, one process and one host each, whose events all start inside one
 // second. They share one index built with percentiles and with a column budget
 // that keeps every arg column.
-struct Fixture {
+struct Fixture : indexed_files_helpers::IndexedFiles {
     TestEnvironment env{200};
-    dstd::Vector<dstd::String> gz;
-    dstd::String index_path;
     trace::index::schemas::dft::agg::AggregationConfig aggregation;
 
     // `extras` keeps the string args epoch and step as extra group keys and
@@ -65,14 +69,10 @@ struct Fixture {
     explicit Fixture(bool extras = false, bool mixed = false) {
         REQUIRE(env.is_valid());
         for (int i = 0; i < FILES; ++i) {
-            const dstd::String dir = env.dir() + "/f" + dstd::to_string(i);
-            REQUIRE(dstd::fs::create_directories(dir).has_value());
-            const dstd::String plain = dir + "/t.pfw";
             const dstd::String pid = dstd::to_string(100 + i);
             const dstd::String host =
                 dstd::String(R"("hhash":")") + HOSTS[i] + R"(")";
-            {
-                dftu_utils_test::FileOut o(plain);
+            auto write = [&](dftu_utils_test::FileOut& o) {
                 auto extra_args = [&](int epoch, int step) {
                     return extras
                                ? dstd::String(R"(,"epoch":")") +
@@ -103,12 +103,9 @@ struct Fixture {
                           << pid << R"(,"tid":1,"ts":)"
                           << (BASE_TS + 30000 + e * 100) << R"(,"args":{)"
                           << host << R"(,"dur":7}})" << "\n";
-            }
-            const dstd::String out = plain + ".gz";
-            REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(
-                plain, out, MEMBER_BYTES));
-            dstd::fs::remove(plain).has_value();
-            gz.push_back(out);
+            };
+            gz.push_back(indexed_files_helpers::write_gz_file(
+                env, i, MEMBER_BYTES, write));
         }
         aggregation.compute_percentiles = true;
         if (extras) aggregation.extra_group_keys = {"epoch", "step"};
@@ -116,25 +113,7 @@ struct Fixture {
         o.index_dir = env.dir() + "/idx";
         o.checkpoint_size = MEMBER_BYTES;
         o.aggregation = aggregation;
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                trace::index::Indexer::open(dftu_utils_test::dstd_paths(gz), o))
-                .build());
-        index_path =
-            dstd::String(determine_index_path(gz.front(), o.index_dir));
-    }
-
-    dstd::Vector<ViewFile> files() const {
-        dstd::Vector<ViewFile> out;
-        for (const auto& g : gz)
-            out.push_back({dstd::String(g), dstd::String(index_path)});
-        return out;
-    }
-
-    View view() const { return View::from_files(files()); }
-
-    void delete_traces() const {
-        for (const auto& g : gz) dstd::fs::remove(g).has_value();
+        index_path = indexed_files_helpers::index_files(gz, o);
     }
 };
 
@@ -142,22 +121,6 @@ dstd::Vector<AggSpec> specs() {
     return {{AggOp::Count, "", "n"},     {AggOp::Sum, "dur", "total"},
             {AggOp::Mean, "dur", "avg"}, {AggOp::Min, "dur", "lo"},
             {AggOp::Max, "dur", "hi"},   {AggOp::Pct, "dur", "p50", "", 0.5}};
-}
-
-// The aggregation of `p` by a full scan of the traces, the partials bypassed.
-dataframe::DataFrame scan_only(const views::detail::scan::ScanPlan& p) {
-    Runtime rt;
-    dataframe::DataFrame out;
-    dftu_utils_test::ok(rt.block_on(
-        coro::named("scan-only",
-                    coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-                        auto st = dftu_utils_test::ok(
-                            co_await views::detail::build_engine_agg_state(*p));
-                        out = dftu_utils_test::ok(
-                            views::detail::finalize_engine_result(*st, *p));
-                    }))));
-    return dftu_utils_test::ok(
-        views::detail::apply_agg_post_ops(std::move(out), *p));
 }
 
 using Rows = dstd::Map<dstd::String, dstd::Map<dstd::String, double>>;
@@ -201,6 +164,29 @@ void same_rows(const dataframe::DataFrame& got,
     }
 }
 
+// An agg query over the fixture's files, one source per file.
+trace::AggQuery query_over(const Fixture& fx) {
+    trace::AggQuery q;
+    for (int i = 0; i < FILES; ++i) {
+        trace::AggQuerySource src;
+        src.index_path =
+            dstd::String(fx.index_path.data(), fx.index_path.size());
+        src.params_hash = fx.aggregation.params_hash();
+        src.files.emplace_back(fx.gz[i].data(), fx.gz[i].size());
+        q.sources.push_back(std::move(src));
+    }
+    q.config.compute_percentiles = true;
+    return q;
+}
+
+trace::AggQueryResult run_query(const trace::AggQuery& q) {
+    auto r = dftracer::utils::default_runtime()
+                 .submit(trace::run_agg_query(q))
+                 .get();
+    REQUIRE_MESSAGE(r.has_value(), (r ? dstd::String() : r.error().format()));
+    return std::move(*r);
+}
+
 // The raw scan of the events of the traces (profiles left out), grouped.
 dataframe::DataFrame scan_events(const Fixture& fx, dstd::Vector<GroupKey> keys,
                                  std::uint64_t window_us = 0) {
@@ -209,7 +195,7 @@ dataframe::DataFrame scan_events(const Fixture& fx, dstd::Vector<GroupKey> keys,
         p, Query::from_string(R"(cat in ["POSIX", "STDIO"])").value());
     p = views::detail::scan::group_by(p, std::move(keys));
     if (window_us != 0) p = views::detail::scan::time_bucket(p, window_us);
-    return scan_only(views::detail::scan::agg(p, specs()));
+    return full_scan_frame(views::detail::scan::agg(p, specs()));
 }
 
 }  // namespace
@@ -246,11 +232,7 @@ TEST_SUITE("ViewPartials") {
     TEST_CASE(
         "the stats rollup answers from the partials with the traces deleted") {
         // The aggregates dftracer_stats groups by category, pid and tid.
-        const dstd::Vector<AggSpec> stats_specs{
-            {AggOp::Count, "", "n"},       {AggOp::Sum, "dur", "dsum"},
-            {AggOp::Min, "dur", "dmin"},   {AggOp::Max, "dur", "dmax"},
-            {AggOp::Mean, "dur", "dmean"}, {AggOp::Var, "dur", "dvar"},
-            {AggOp::Min, "ts", "tmin"},    {AggOp::Max, "ts", "tmax"}};
+        const dstd::Vector<AggSpec> stats = StatsView::cat_specs();
         const dstd::Vector<GroupKey> keys{GroupKey::cat(), GroupKey::pid(),
                                           GroupKey::tid()};
         Fixture fx;
@@ -259,7 +241,7 @@ TEST_SUITE("ViewPartials") {
             p, Query::from_string(R"(cat in ["POSIX", "STDIO"])").value());
         p = views::detail::scan::group_by(p, keys);
         const dataframe::DataFrame expected =
-            scan_only(views::detail::scan::agg(p, stats_specs));
+            full_scan_frame(views::detail::scan::agg(p, stats));
 
         fx.delete_traces();
         const dataframe::DataFrame got = dftu_utils_test::ok(
@@ -267,7 +249,7 @@ TEST_SUITE("ViewPartials") {
                 .filter(
                     Query::from_string(R"(cat in ["POSIX", "STDIO"])").value())
                 .group_by(keys)
-                .agg(stats_specs)
+                .agg(stats)
                 .collect()
                 .get());
         same_rows(got, expected, {"cat", "pid", "tid"});
@@ -275,11 +257,7 @@ TEST_SUITE("ViewPartials") {
 
     TEST_CASE(
         "a rollup materializes from the partials with the traces deleted") {
-        const dstd::Vector<AggSpec> stats_specs{
-            {AggOp::Count, "", "n"},       {AggOp::Sum, "dur", "dsum"},
-            {AggOp::Min, "dur", "dmin"},   {AggOp::Max, "dur", "dmax"},
-            {AggOp::Mean, "dur", "dmean"}, {AggOp::Var, "dur", "dvar"},
-            {AggOp::Min, "ts", "tmin"},    {AggOp::Max, "ts", "tmax"}};
+        const dstd::Vector<AggSpec> stats = StatsView::cat_specs();
         const dstd::Vector<GroupKey> keys{GroupKey::cat(), GroupKey::pid(),
                                           GroupKey::tid()};
         // A rollup is stored beside one index, so the files share one.
@@ -288,11 +266,10 @@ TEST_SUITE("ViewPartials") {
         auto p = views::detail::scan::from_files(one);
         p = views::detail::scan::group_by(p, keys);
         const dataframe::DataFrame expected =
-            scan_only(views::detail::scan::agg(p, stats_specs));
+            full_scan_frame(views::detail::scan::agg(p, stats));
 
         fx.delete_traces();
-        const View rollup =
-            View::from_files(one).group_by(keys).agg(stats_specs);
+        const View rollup = View::from_files(one).group_by(keys).agg(stats);
         Runtime rt;
         dftu_utils_test::ok(rt.block_on(coro::named(
             "materialize",
@@ -399,7 +376,8 @@ TEST_SUITE("ViewPartials") {
                 p, Query::from_string(R"(cat in ["POSIX", "STDIO"])").value());
             p = views::detail::scan::group_by(
                 p, {GroupKey::name(), GroupKey::pid()});
-            expected.push_back(scan_only(views::detail::scan::agg(p, specs())));
+            expected.push_back(
+                full_scan_frame(views::detail::scan::agg(p, specs())));
         }
 
         fx.delete_traces();
@@ -447,7 +425,7 @@ TEST_SUITE("ViewPartials") {
         p = views::detail::scan::group_by(p,
                                           {GroupKey::name(), GroupKey::pid()});
         const dataframe::DataFrame expected =
-            scan_only(views::detail::scan::agg(p, specs()));
+            full_scan_frame(views::detail::scan::agg(p, specs()));
 
         fx.delete_traces();
         const IndexRecords records = dftu_utils_test::ok(
@@ -541,25 +519,11 @@ TEST_SUITE("ViewPartials") {
         Fixture fx;
         fx.delete_traces();
         auto ask = [&](bool by_host, dstd::Vector<const char*> hosts) {
-            trace::AggQuery q;
-            for (int i = 0; i < FILES; ++i) {
-                trace::AggQuerySource src;
-                src.index_path =
-                    dstd::String(fx.index_path.data(), fx.index_path.size());
-                src.params_hash = fx.aggregation.params_hash();
-                src.files.emplace_back(fx.gz[i].data(), fx.gz[i].size());
-                q.sources.push_back(std::move(src));
-            }
-            q.config.compute_percentiles = true;
+            trace::AggQuery q = query_over(fx);
             q.by_host = by_host;
             q.names.emplace_back("read");
             for (const char* h : hosts) q.hosts.emplace_back(h);
-            auto r = dftracer::utils::default_runtime()
-                         .submit(trace::run_agg_query(q))
-                         .get();
-            REQUIRE_MESSAGE(r.has_value(),
-                            (r ? dstd::String() : r.error().format()));
-            return std::move(*r);
+            return run_query(q);
         };
 
         const auto by_host = ask(true, {});
@@ -588,26 +552,13 @@ TEST_SUITE("ViewPartials") {
 
     TEST_CASE("a query that may not read chunks counts what it left out") {
         Fixture fx;
-        trace::AggQuery q;
-        for (int i = 0; i < FILES; ++i) {
-            trace::AggQuerySource src;
-            src.index_path =
-                dstd::String(fx.index_path.data(), fx.index_path.size());
-            src.params_hash = fx.aggregation.params_hash();
-            src.files.emplace_back(fx.gz[i].data(), fx.gz[i].size());
-            q.sources.push_back(std::move(src));
-        }
-        q.config.compute_percentiles = true;
+        trace::AggQuery q = query_over(fx);
         q.reread = false;
         q.by_file = true;  // the partials hold no file
-        auto r = dftracer::utils::default_runtime()
-                     .submit(trace::run_agg_query(q))
-                     .get();
-        REQUIRE_MESSAGE(r.has_value(),
-                        (r ? dstd::String() : r.error().format()));
-        CHECK(r->stats.chunks_reread == 0);
-        CHECK(r->stats.unanswered > 0);
-        CHECK(r->rows.empty());
+        const auto r = run_query(q);
+        CHECK(r.stats.chunks_reread == 0);
+        CHECK(r.stats.unanswered > 0);
+        CHECK(r.rows.empty());
     }
 
     TEST_CASE("profiles and aggregates group by extra keys without reads") {
@@ -642,7 +593,8 @@ TEST_SUITE("ViewPartials") {
                 p, Query::from_string(R"(cat in ["POSIX", "STDIO"])").value());
             p = views::detail::scan::group_by(
                 p, {GroupKey::name(), GroupKey::of_arg(dstd::String(arg))});
-            expected.push_back(scan_only(views::detail::scan::agg(p, specs())));
+            expected.push_back(
+                full_scan_frame(views::detail::scan::agg(p, specs())));
         }
 
         fx.delete_traces();
@@ -672,26 +624,13 @@ TEST_SUITE("ViewPartials") {
         Fixture fx(/*extras=*/false, /*mixed=*/true);
         fx.delete_traces();
 
-        trace::AggQuery q;
-        for (int i = 0; i < FILES; ++i) {
-            trace::AggQuerySource src;
-            src.index_path =
-                dstd::String(fx.index_path.data(), fx.index_path.size());
-            src.params_hash = fx.aggregation.params_hash();
-            src.files.emplace_back(fx.gz[i].data(), fx.gz[i].size());
-            q.sources.push_back(std::move(src));
-        }
-        q.config.compute_percentiles = true;
+        trace::AggQuery q = query_over(fx);
         q.by_kind = true;
         q.names.emplace_back("read");
-        auto r = dftracer::utils::default_runtime()
-                     .submit(trace::run_agg_query(q))
-                     .get();
-        REQUIRE_MESSAGE(r.has_value(),
-                        (r ? dstd::String() : r.error().format()));
-        CHECK(r->stats.chunks_reread == 0);
+        const auto r = run_query(q);
+        CHECK(r.stats.chunks_reread == 0);
         dstd::Map<int, std::uint64_t> counts;
-        for (const auto& [k, p] : r->rows)
+        for (const auto& [k, p] : r.rows)
             counts[static_cast<int>(k.kind)] += p.count;
         CHECK(counts ==
               dstd::Map<int, std::uint64_t>{

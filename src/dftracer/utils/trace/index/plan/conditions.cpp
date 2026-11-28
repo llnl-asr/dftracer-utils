@@ -90,6 +90,28 @@ void to_value(const duql::LiteralNode& lit,
         lit.value);
 }
 
+// Combines the answers of `leaf` for the leaves of `node`: and and or
+// combine their sides, and a not is a leaf.
+template <class Leaf>
+bool combine_leaves(const duql::detail::QueryNode& node, const Leaf& leaf) {
+    if (const auto* a = std::get_if<duql::detail::AndNode>(&node.data))
+        return combine_leaves(*a->left, leaf) &&
+               combine_leaves(*a->right, leaf);
+    if (const auto* o = std::get_if<duql::detail::OrNode>(&node.data))
+        return combine_leaves(*o->left, leaf) ||
+               combine_leaves(*o->right, leaf);
+    return leaf(node);
+}
+
+// The path an equality or `in` leaf names; none for any other leaf.
+dstd::Optional<dstd::StringView> equality_path(
+    const duql::detail::QueryNode& leaf) {
+    const auto* cmp = std::get_if<duql::detail::CompareNode>(&leaf.data);
+    const auto* in = std::get_if<duql::detail::InNode>(&leaf.data);
+    if (cmp ? cmp->op != duql::CompareOp::Eq : !in) return dstd::nullopt;
+    return dstd::StringView(cmp ? cmp->field.path : in->field.path);
+}
+
 trace::index::extensions::ExtensionOp compare_op(duql::CompareOp op) {
     using trace::index::extensions::ExtensionOp;
     switch (op) {
@@ -535,12 +557,11 @@ class CatalogPresence final : public Condition {
 
    private:
     bool may_match_file(const duql::detail::QueryNode& node) {
-        if (const auto* a = std::get_if<duql::detail::AndNode>(&node.data))
-            return may_match_file(*a->left) && may_match_file(*a->right);
-        if (const auto* o = std::get_if<duql::detail::OrNode>(&node.data))
-            return may_match_file(*o->left) || may_match_file(*o->right);
-        const auto path = exists_path(node);
-        return !path || may_exist(*path);
+        return combine_leaves(node,
+                              [this](const duql::detail::QueryNode& leaf) {
+                                  const auto path = exists_path(leaf);
+                                  return !path || may_exist(*path);
+                              });
     }
 
     bool may_exist(dstd::StringView path) {
@@ -563,10 +584,12 @@ class Postings final : public Condition {
     bool exact() const override { return true; }
     dstd::Optional<ChunkSet> may_match(const duql::detail::QueryNode& leaf,
                                        const ChunkSet&) override {
-        const auto* cmp = std::get_if<duql::detail::CompareNode>(&leaf.data);
-        const auto* in = std::get_if<duql::detail::InNode>(&leaf.data);
-        if (cmp ? cmp->op != duql::CompareOp::Eq : !in) return dstd::nullopt;
-        const dstd::String path(cmp ? cmp->field.path : in->field.path);
+        const bool cmp =
+            std::holds_alternative<duql::detail::CompareNode>(leaf.data);
+        const bool in = std::holds_alternative<duql::detail::InNode>(leaf.data);
+        const auto equality = equality_path(leaf);
+        if (!equality) return dstd::nullopt;
+        const dstd::String path(*equality);
         LeafHolder h;
         if (!h.assign(leaf)) return dstd::nullopt;
         const auto q = PostingsSummary(0).compile_postings(
@@ -774,10 +797,9 @@ class ChunkBloom final : public Condition {
     IndexExtension extension() const override { return IndexExtension::Bloom; }
     dstd::Optional<ChunkSet> may_match(const duql::detail::QueryNode& leaf,
                                        const ChunkSet& candidates) override {
-        const auto* cmp = std::get_if<duql::detail::CompareNode>(&leaf.data);
-        const auto* in = std::get_if<duql::detail::InNode>(&leaf.data);
-        if (cmp ? cmp->op != duql::CompareOp::Eq : !in) return dstd::nullopt;
-        const dstd::String path(cmp ? cmp->field.path : in->field.path);
+        const auto equality = equality_path(leaf);
+        if (!equality) return dstd::nullopt;
+        const dstd::String path(*equality);
         LeafHolder h;
         if (!h.assign(leaf)) return dstd::nullopt;
         const auto q = BloomSummary({}, 0).compile_bloom(
@@ -933,15 +955,14 @@ class PluginCondition final : public Condition {
 
    private:
     bool may_match_file(const duql::detail::QueryNode& node) {
-        if (const auto* a = std::get_if<duql::detail::AndNode>(&node.data))
-            return may_match_file(*a->left) && may_match_file(*a->right);
-        if (const auto* o = std::get_if<duql::detail::OrNode>(&node.data))
-            return may_match_file(*o->left) || may_match_file(*o->right);
-        if (std::holds_alternative<duql::detail::NotNode>(node.data))
-            return true;
-        const auto* q = compile(node);
-        return !q || q->file_may_match(
-                         dstd::StringView(file_->data(), file_->size()));
+        return combine_leaves(
+            node, [this](const duql::detail::QueryNode& leaf) {
+                if (std::holds_alternative<duql::detail::NotNode>(leaf.data))
+                    return true;
+                const auto* q = compile(leaf);
+                return !q || q->file_may_match(dstd::StringView(file_->data(),
+                                                                file_->size()));
+            });
     }
 
     // NULL when the leaf cannot be passed or the extension has no evidence.

@@ -497,6 +497,50 @@ inline void write_plan(const PlanResult& plan, const dftu_scan_request& req,
     out->token = plan.token;
 }
 
+/// Writes the votes of a finished scan to the host's `out_pushed`; fails when
+/// the scan made no cursor.
+template <class Scanned>
+dftu_status write_scan_votes(dftu_ctx* ctx, const Scanned& scanned,
+                             const dftu_scan_request& req,
+                             std::int32_t* out_pushed) {
+    if (!scanned.cursor)
+        return dftu_fail(ctx, DFTU_E_INTERNAL, "scan returned no cursor");
+    const std::size_t n = std::min<std::size_t>(
+        scanned.filters.size(), static_cast<std::size_t>(req.n_filters));
+    for (std::size_t i = 0; i < n; ++i)
+        out_pushed[i] = static_cast<std::int32_t>(scanned.filters[i]);
+    return DFTU_OK;
+}
+
+/// Runs `planner->plan` for a host plan call and writes its answer to `out`.
+template <class Planner>
+dftu_status plan_for(dftu_ctx* ctx, Planner* planner,
+                     const dftu_scan_request* req, dftu_plan_result* out) {
+    return to_status(ctx, [&]() -> dftu_status {
+        auto planned = planner->plan(scan_view_of(*req));
+        if (!planned.has_value()) return report(ctx, planned.error());
+        write_plan(*planned, *req, out);
+        return DFTU_OK;
+    });
+}
+
+/// @ref plan_for for `planner->plan_duql`, which reads the filters of `q` as
+/// one duql text.
+template <class Planner>
+dftu_status plan_duql_for(dftu_ctx* ctx, Planner* planner,
+                          const dftu_scan_request* req, const dftu_plan_duql* q,
+                          dftu_plan_result* out) {
+    return to_status(ctx, [&]() -> dftu_status {
+        auto planned = planner->plan_duql(
+            scan_view_of(*req), dstd::StringView(q->text, q->text_len),
+            dstd::Span<const std::int32_t>(q->filter_index,
+                                           abi_count(q->n_filters)));
+        if (!planned.has_value()) return report(ctx, planned.error());
+        write_plan(*planned, *req, out);
+        return DFTU_OK;
+    });
+}
+
 /// A source that says what its scan will do before it opens a cursor:
 ///   dstd::Result<PlanResult> plan(const ScanView&) const;
 /// The host then sets dftu_source_vt::plan and uses the votes (see
@@ -551,13 +595,7 @@ struct SourceVt {
                             dftu_plan_result* out) noexcept
         requires HasPlan<S>
     {
-        auto* box = static_cast<Box*>(self);
-        return to_status(ctx, [&]() -> dftu_status {
-            auto planned = box->source->plan(scan_view_of(*req));
-            if (!planned.has_value()) return report(ctx, planned.error());
-            write_plan(*planned, *req, out);
-            return DFTU_OK;
-        });
+        return plan_for(ctx, static_cast<Box*>(self)->source.get(), req, out);
     }
 
     static dftu_status plan_duql(dftu_ctx* ctx, void* self,
@@ -566,16 +604,8 @@ struct SourceVt {
                                  dftu_plan_result* out) noexcept
         requires HasPlanDuql<S>
     {
-        auto* box = static_cast<Box*>(self);
-        return to_status(ctx, [&]() -> dftu_status {
-            auto planned = box->source->plan_duql(
-                scan_view_of(*req), dstd::StringView(q->text, q->text_len),
-                dstd::Span<const std::int32_t>(q->filter_index,
-                                               abi_count(q->n_filters)));
-            if (!planned.has_value()) return report(ctx, planned.error());
-            write_plan(*planned, *req, out);
-            return DFTU_OK;
-        });
+        return plan_duql_for(ctx, static_cast<Box*>(self)->source.get(), req, q,
+                             out);
     }
 
     static dftu_status schema(dftu_ctx* ctx, void* self,
@@ -609,14 +639,10 @@ struct SourceVt {
             if (!scanned.has_value()) return report(ctx, scanned.error());
             auto& result = *scanned;
             using C = typename decltype(result.cursor)::element_type;
-            if (!result.cursor)
-                return dftu_fail(ctx, DFTU_E_INTERNAL,
-                                 "scan returned no cursor");
-            const std::size_t n =
-                std::min<std::size_t>(result.filters.size(),
-                                      static_cast<std::size_t>(req->n_filters));
-            for (std::size_t i = 0; i < n; ++i)
-                out_pushed[i] = static_cast<std::int32_t>(result.filters[i]);
+            if (const dftu_status st =
+                    write_scan_votes(ctx, result, *req, out_pushed);
+                st < 0)
+                return st;
             auto* cbox = new CursorBox<C>{std::move(result.cursor), host};
             *out_cursor_self = cbox;
             *out_vt = CursorVt<C>::vt();

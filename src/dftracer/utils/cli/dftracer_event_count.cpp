@@ -148,8 +148,9 @@ class StreamCounter {
                 // The path decoder keeps a record the index build reads whole.
                 if (path_decoder_)
                     trace::views::detail::decode_record_into(
-                        ev_, *parsed, intern_, true, nullptr, nullptr, nullptr,
-                        trace::views::detail::INDEX_MAX_CHILDREN);
+                        ev_, *parsed, intern_,
+                        {.max_children =
+                             trace::views::detail::INDEX_MAX_CHILDREN});
                 const bool counted =
                     path_decoder_
                         ? true

@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/internal/node_registry.h>
 #include <dftracer/utils/dataframe/internal/sink_plan.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/mask.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -18,6 +19,7 @@
 #include <dftracer/utils/duql/fields.h>
 #include <dftracer/utils/duql/pipeline.h>
 #include <dftracer/utils/trace/internal/utils.h>
+#include <dftracer/utils/trace/views/plain_cell_text.h>
 #include <dftracer/utils/trace/views/view_duql_internal.h>
 #include <dftracer/utils/trace/writer/sink_plan.h>
 
@@ -28,17 +30,9 @@
 namespace dftracer::utils::trace::views::duql_detail {
 
 dftu_scalar Applier::plugin_scalar(const duql::LiteralValue& v) {
+    if (const auto number = dataframe::number_scalar(v)) return *number;
     dftu_scalar s{};
-    if (const auto* i = std::get_if<std::int64_t>(&v)) {
-        s.kind = DFTU_SCALAR_TAG_I64;
-        s.value.i = *i;
-    } else if (const auto* u = std::get_if<std::uint64_t>(&v)) {
-        s.kind = DFTU_SCALAR_TAG_U64;
-        s.value.u = *u;
-    } else if (const auto* d = std::get_if<double>(&v)) {
-        s.kind = DFTU_SCALAR_TAG_F64;
-        s.value.d = *d;
-    } else if (const auto* b = std::get_if<bool>(&v)) {
+    if (const auto* b = std::get_if<bool>(&v)) {
         s.kind = DFTU_SCALAR_TAG_I64;
         s.value.i = *b ? 1 : 0;
     }
@@ -252,13 +246,8 @@ Status Applier::stage(const duql::PipelineSession& ss) {
     row_index(pos);
     dstd::Vector<dstd::String> part;
     dstd::String keys_text;
-    for (std::size_t k = 0; k < ss.keys.size(); ++k) {
-        auto column = source(ss.keys[k], dstd::fmt<"__duql_part_{}">(k));
-        if (!column) return column.error();
-        part.push_back(std::move(*column));
-        if (!keys_text.empty()) keys_text += ", ";
-        keys_text += ss.keys[k].text;
-    }
+    if (auto keyed = key_parts(ss.keys, part, keys_text); !keyed)
+        return keyed.error();
     const dstd::String time = "__duql_time";
     const dstd::String end = "__duql_end";
     auto time_expr = compile(ss.time, dstd::String(duql::term_text(*ss.time)));
@@ -520,13 +509,8 @@ dstd::Result<dataframe::DataFrame> Applier::spread(
     bool open, std::uint64_t limit) {
     const std::int64_t n = f.num_rows();
     auto text = [](const dataframe::Series& s, std::int64_t r) -> dstd::String {
-        if (s.is_null(r)) return "null";
-        if (s.type() == dataframe::TypeId::String)
-            return dstd::String(s.string_at(r));
-        if (s.type() == dataframe::TypeId::Bool)
-            return s.cast(dataframe::TypeId::Int64).data<std::int64_t>()[r]
-                       ? "true"
-                       : "false";
+        if (auto plain = detail::plain_cell_text(s, r))
+            return std::move(*plain);
         if (s.type() == dataframe::TypeId::Uint64)
             return dstd::to_string(s.materialize().data<std::uint64_t>()[r]);
         if (is_integer(s.type()))

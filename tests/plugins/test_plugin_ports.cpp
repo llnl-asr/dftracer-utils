@@ -15,6 +15,7 @@
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <dftracer/utils/trace/views/view_scan.h>
 #include <doctest/doctest.h>
+#include <plugins/fold_harness.h>
 #include <task_result.h>
 
 #include <cstdint>
@@ -22,6 +23,8 @@
 using namespace dftracer::utils;
 
 namespace {
+
+using plugin_test::PortHolder;
 
 constexpr const char* PORT_CAP = "com.example.perbatch";
 
@@ -58,22 +61,6 @@ struct ConsumerSlice {
     void finalize(dftracer::utils::plugins::Host) {}
 };
 
-// Owns a plugin plus a PluginFold bound to `bus`, torn down in the right order.
-struct FoldHolder {
-    dftu_plugin* plugin;
-    dstd::UniquePtr<plugins::host::PluginFold> fold;
-    FoldHolder(dftu_plugin* p, dstd::StringIntern& intern,
-               trace::views::detail::FoldPortBus* bus)
-        : plugin(p),
-          fold(dstd::make_unique<plugins::host::PluginFold>(p, intern)) {
-        fold->bind_port_bus(bus);
-    }
-    ~FoldHolder() {
-        fold.reset();
-        if (plugin && plugin->destroy) plugin->destroy(plugin->self);
-    }
-};
-
 dstd::Vector<trace::views::detail::FoldEvent> make_events(
     std::uint64_t with_dur, std::uint64_t total) {
     dstd::Vector<trace::views::detail::FoldEvent> evs(total);
@@ -88,6 +75,25 @@ dstd::Vector<trace::views::detail::FoldEvent> make_events(
     }
     return evs;
 }
+
+// A producer and a consumer fold on one bus, and one batch of `total` events of
+// which `with_dur` have a duration.
+struct Handoff {
+    dstd::StringIntern intern;
+    trace::views::detail::FoldPortBus bus;
+    PortHolder prod{
+        dftracer::utils::plugins::make_plugin<ProducerSlice>(nullptr), intern,
+        &bus};
+    PortHolder cons{
+        dftracer::utils::plugins::make_plugin<ConsumerSlice>(nullptr), intern,
+        &bus};
+    dstd::Vector<trace::views::detail::FoldEvent> evs;
+    trace::views::detail::ScanUnit unit;
+    trace::views::detail::FoldBatch fb{
+        dstd::Span<const trace::views::detail::FoldEvent>(evs), unit};
+    Handoff(std::uint64_t with_dur, std::uint64_t total)
+        : evs(make_events(with_dur, total)) {}
+};
 
 }  // namespace
 
@@ -124,78 +130,42 @@ TEST_SUITE("FoldPortBus") {
 
 TEST_SUITE("PluginPorts") {
     TEST_CASE("producer before consumer delivers the value for the batch") {
-        dstd::StringIntern intern;
-        trace::views::detail::FoldPortBus bus;
-        FoldHolder prod(
-            dftracer::utils::plugins::make_plugin<ProducerSlice>(nullptr),
-            intern, &bus);
-        FoldHolder cons(
-            dftracer::utils::plugins::make_plugin<ConsumerSlice>(nullptr),
-            intern, &bus);
-
-        auto evs = make_events(/*with_dur=*/3, /*total=*/5);
-        trace::views::detail::ScanUnit unit;
-        trace::views::detail::FoldBatch fb{
-            dstd::Span<const trace::views::detail::FoldEvent>(evs), unit};
+        Handoff h(/*with_dur=*/3, /*total=*/5);
 
         g_present = false;
         g_consumed = 0;
-        bus.clear();
-        dftu_utils_test::ok(prod.fold->step(fb));
-        dftu_utils_test::ok(cons.fold->step(fb));
+        h.bus.clear();
+        dftu_utils_test::ok(h.prod.fold->step(h.fb));
+        dftu_utils_test::ok(h.cons.fold->step(h.fb));
         CHECK(g_present);
         CHECK(g_consumed == 3);
     }
 
     TEST_CASE("consumer before producer reads NULL (the ordering rule)") {
-        dstd::StringIntern intern;
-        trace::views::detail::FoldPortBus bus;
-        FoldHolder prod(
-            dftracer::utils::plugins::make_plugin<ProducerSlice>(nullptr),
-            intern, &bus);
-        FoldHolder cons(
-            dftracer::utils::plugins::make_plugin<ConsumerSlice>(nullptr),
-            intern, &bus);
-
-        auto evs = make_events(3, 5);
-        trace::views::detail::ScanUnit unit;
-        trace::views::detail::FoldBatch fb{
-            dstd::Span<const trace::views::detail::FoldEvent>(evs), unit};
+        Handoff h(3, 5);
 
         g_present = true;
         g_consumed = 123;
-        bus.clear();
+        h.bus.clear();
         dftu_utils_test::ok(
-            cons.fold->step(fb));  // producer has not published yet
-        dftu_utils_test::ok(prod.fold->step(fb));
+            h.cons.fold->step(h.fb));  // producer has not published yet
+        dftu_utils_test::ok(h.prod.fold->step(h.fb));
         CHECK_FALSE(g_present);
         CHECK(g_consumed == 0);
     }
 
     TEST_CASE("a value published in one batch is gone in the next") {
-        dstd::StringIntern intern;
-        trace::views::detail::FoldPortBus bus;
-        FoldHolder prod(
-            dftracer::utils::plugins::make_plugin<ProducerSlice>(nullptr),
-            intern, &bus);
-        FoldHolder cons(
-            dftracer::utils::plugins::make_plugin<ConsumerSlice>(nullptr),
-            intern, &bus);
+        Handoff h(2, 4);
 
-        auto evs = make_events(2, 4);
-        trace::views::detail::ScanUnit unit;
-        trace::views::detail::FoldBatch fb{
-            dstd::Span<const trace::views::detail::FoldEvent>(evs), unit};
-
-        bus.clear();
-        dftu_utils_test::ok(prod.fold->step(fb));
-        dftu_utils_test::ok(cons.fold->step(fb));
+        h.bus.clear();
+        dftu_utils_test::ok(h.prod.fold->step(h.fb));
+        dftu_utils_test::ok(h.cons.fold->step(h.fb));
         REQUIRE(g_present);
         REQUIRE(g_consumed == 2);
 
         // Next batch: the driver clears the bus and the producer stays silent.
-        bus.clear();
-        dftu_utils_test::ok(cons.fold->step(fb));
+        h.bus.clear();
+        dftu_utils_test::ok(h.cons.fold->step(h.fb));
         CHECK_FALSE(g_present);
         CHECK(g_consumed == 0);
     }

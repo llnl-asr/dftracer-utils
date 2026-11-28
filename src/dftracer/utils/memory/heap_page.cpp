@@ -461,18 +461,27 @@ std::uint64_t tag_of(std::uint64_t packed) noexcept {
     return packed >> HEAP_TAG_SHIFT;
 }
 
-Heap* pop_free_heap() noexcept {
-    std::uint64_t old = g_free_heaps.load(std::memory_order_acquire);
+// Pops the head of a lock-free stack whose head packs a node and an ABA tag.
+template <typename Node, typename From, typename Pack, typename NextOf>
+Node* tagged_pop(std::atomic<std::uint64_t>& head, From from, Pack pack,
+                 NextOf next_of) noexcept {
+    std::uint64_t old = head.load(std::memory_order_acquire);
     while (true) {
-        Heap* h = heap_of(old);
-        if (h == nullptr) return nullptr;
-        Heap* next = h->stack_next.load(std::memory_order_relaxed);
-        if (g_free_heaps.compare_exchange_weak(
-                old, pack_heap(next, tag_of(old) + 1),
-                std::memory_order_acquire, std::memory_order_acquire)) {
-            return h;
+        Node* n = from(old);
+        if (n == nullptr) return nullptr;
+        Node* next = next_of(n);
+        if (head.compare_exchange_weak(old, pack(next, tag_of(old) + 1),
+                                       std::memory_order_acquire,
+                                       std::memory_order_acquire)) {
+            return n;
         }
     }
+}
+
+Heap* pop_free_heap() noexcept {
+    return tagged_pop<Heap>(g_free_heaps, heap_of, pack_heap, [](Heap* h) {
+        return h->stack_next.load(std::memory_order_relaxed);
+    });
 }
 
 void push_free_heap(Heap* h) noexcept {
@@ -738,17 +747,10 @@ SpanHeader* span_from(std::uint64_t packed) noexcept {
 }
 
 SpanHeader* stack_pop(std::atomic<std::uint64_t>& head) noexcept {
-    std::uint64_t old = head.load(std::memory_order_acquire);
-    while (true) {
-        SpanHeader* s = span_from(old);
-        if (s == nullptr) return nullptr;
-        SpanHeader* next = s->cache_next.load(std::memory_order_relaxed);
-        if (head.compare_exchange_weak(old, pack_span(next, tag_of(old) + 1),
-                                       std::memory_order_acquire,
-                                       std::memory_order_acquire)) {
-            return s;
-        }
-    }
+    return tagged_pop<SpanHeader>(
+        head, span_from, pack_span, [](SpanHeader* s) {
+            return s->cache_next.load(std::memory_order_relaxed);
+        });
 }
 
 void stack_push(std::atomic<std::uint64_t>& head, SpanHeader* s) noexcept {

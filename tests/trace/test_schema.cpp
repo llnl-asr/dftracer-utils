@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/json/json_value.h>
 #include <dftracer/utils/trace/event.h>
@@ -24,23 +25,29 @@ DFTracerEvent parse_line(simdjson::dom::parser& p, dstd::StringView line) {
     return ev;
 }
 
+template <class Fn, class Row, std::size_t N>
+void check_each(Fn fn, const Row (&rows)[N]) {
+    for (const auto& [key, expected] : rows) {
+        CAPTURE(key);
+        CHECK(fn(key) == expected);
+    }
+}
+
 }  // namespace
 
 TEST_SUITE("schema") {
     TEST_CASE("phase codec maps integers and legacy letters both ways") {
-        CHECK(phase_from_int(1) == RecordPhase::Complete);
-        CHECK(phase_from_int(2) == RecordPhase::Counter);
-        CHECK(phase_from_int(3) == RecordPhase::Aggregated);
-        CHECK(phase_from_int(4) == RecordPhase::Metadata);
-        CHECK(phase_from_int(0) == RecordPhase::Unknown);
-        CHECK(phase_from_int(99) == RecordPhase::Unknown);
+        const dstd::Pair<int, RecordPhase> from_int[] = {
+            {1, RecordPhase::Complete},   {2, RecordPhase::Counter},
+            {3, RecordPhase::Aggregated}, {4, RecordPhase::Metadata},
+            {0, RecordPhase::Unknown},    {99, RecordPhase::Unknown}};
+        check_each(phase_from_int, from_int);
 
-        CHECK(phase_from_letter("X") == RecordPhase::Complete);
-        CHECK(phase_from_letter("C") == RecordPhase::Counter);
-        CHECK(phase_from_letter("A") == RecordPhase::Aggregated);
-        CHECK(phase_from_letter("M") == RecordPhase::Metadata);
-        CHECK(phase_from_letter("Z") == RecordPhase::Unknown);
-        CHECK(phase_from_letter("") == RecordPhase::Unknown);
+        const dstd::Pair<const char*, RecordPhase> from_letter[] = {
+            {"X", RecordPhase::Complete},   {"C", RecordPhase::Counter},
+            {"A", RecordPhase::Aggregated}, {"M", RecordPhase::Metadata},
+            {"Z", RecordPhase::Unknown},    {"", RecordPhase::Unknown}};
+        check_each(phase_from_letter, from_letter);
 
         CHECK(phase_to_int(RecordPhase::Aggregated) == 3);
         CHECK(phase_to_letter(RecordPhase::Complete) == 'X');
@@ -48,17 +55,21 @@ TEST_SUITE("schema") {
     }
 
     TEST_CASE("event type codec: integers, cat inference, unknown fallback") {
-        CHECK(event_type_from_int(1) == EventType::Dftracer);
-        CHECK(event_type_from_int(3) == EventType::LibcIo);
-        CHECK(event_type_from_int(10) == EventType::Mpi);
-        CHECK(event_type_from_int(0) == EventType::Unknown);
-        CHECK(event_type_from_int(42) == EventType::Unknown);
+        const dstd::Pair<int, EventType> from_int[] = {
+            {1, EventType::Dftracer},
+            {3, EventType::LibcIo},
+            {10, EventType::Mpi},
+            {0, EventType::Unknown},
+            {42, EventType::Unknown}};
+        check_each(event_type_from_int, from_int);
 
-        CHECK(event_type_from_cat("POSIX") == EventType::LibcIo);
-        CHECK(event_type_from_cat("STDIO") == EventType::LibcIo);
-        CHECK(event_type_from_cat("sys") == EventType::Psutil);
-        CHECK(event_type_from_cat("MPI") == EventType::Mpi);
-        CHECK(event_type_from_cat("whatever") == EventType::Unknown);
+        const dstd::Pair<const char*, EventType> from_cat[] = {
+            {"POSIX", EventType::LibcIo},
+            {"STDIO", EventType::LibcIo},
+            {"sys", EventType::Psutil},
+            {"MPI", EventType::Mpi},
+            {"whatever", EventType::Unknown}};
+        check_each(event_type_from_cat, from_cat);
 
         CHECK(event_type_to_int(EventType::Psutil) == 7);
     }

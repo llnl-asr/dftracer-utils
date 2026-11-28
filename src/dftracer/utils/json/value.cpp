@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_arena.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/utf8.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 #include <simdjson.h>
@@ -127,25 +128,6 @@ bool read_hex4(dstd::StringView text, unsigned& out) {
     return true;
 }
 
-char* put_utf8(char* out, unsigned cp) {
-    if (cp < 0x80) {
-        *out++ = static_cast<char>(cp);
-    } else if (cp < 0x800) {
-        *out++ = static_cast<char>(0xC0 | (cp >> 6));
-        *out++ = static_cast<char>(0x80 | (cp & 0x3F));
-    } else if (cp < 0x10000) {
-        *out++ = static_cast<char>(0xE0 | (cp >> 12));
-        *out++ = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        *out++ = static_cast<char>(0x80 | (cp & 0x3F));
-    } else {
-        *out++ = static_cast<char>(0xF0 | (cp >> 18));
-        *out++ = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-        *out++ = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        *out++ = static_cast<char>(0x80 | (cp & 0x3F));
-    }
-    return out;
-}
-
 // The decoded text is never longer than the escaped text, so `dst` needs
 // text.size() bytes.
 bool unescape(dstd::StringView text, char* dst, std::size_t& length) {
@@ -198,7 +180,7 @@ bool unescape(dstd::StringView text, char* dst, std::size_t& length) {
                 } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
                     return false;
                 }
-                out = put_utf8(out, cp);
+                dstd::utf8_encode(cp, [&](char b) { *out++ = b; });
                 break;
             }
             default:
@@ -354,35 +336,6 @@ dstd::StringView raw_key(simdjson::ondemand::raw_json_string key) {
     return dstd::StringView(begin, static_cast<std::size_t>(q - begin));
 }
 
-namespace {
-
-// The length of the valid UTF-8 sequence that starts at `p`, or 0.
-std::size_t utf8_size(const unsigned char* p, std::size_t left) {
-    const unsigned char c = p[0];
-    std::size_t need;
-    unsigned char low = 0x80;
-    unsigned char high = 0xBF;
-    if (c >= 0xC2 && c <= 0xDF) {
-        need = 2;
-    } else if (c >= 0xE0 && c <= 0xEF) {
-        need = 3;
-        if (c == 0xE0) low = 0xA0;
-        if (c == 0xED) high = 0x9F;
-    } else if (c >= 0xF0 && c <= 0xF4) {
-        need = 4;
-        if (c == 0xF0) low = 0x90;
-        if (c == 0xF4) high = 0x8F;
-    } else {
-        return 0;
-    }
-    if (left < need || p[1] < low || p[1] > high) return 0;
-    for (std::size_t i = 2; i < need; ++i)
-        if (p[i] < 0x80 || p[i] > 0xBF) return 0;
-    return need;
-}
-
-}  // namespace
-
 void repair_line(char* data, std::size_t size) {
     bool in_string = false;
     bool escaped = false;
@@ -408,7 +361,7 @@ void repair_line(char* data, std::size_t size) {
             data[i] = '?';
             if (after_backslash) data[i - 1] = '?';
         } else if (c >= 0x80) {
-            const std::size_t length = utf8_size(
+            const std::size_t length = dstd::utf8_sequence_size(
                 reinterpret_cast<const unsigned char*>(data) + i, size - i);
             if (length == 0) {
                 data[i] = '?';

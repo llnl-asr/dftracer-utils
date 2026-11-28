@@ -311,10 +311,81 @@ static void print_file_info(const MetadataCollectorUtilityOutput& info,
     std::printf("\n");
 }
 
+using IndexedGroups = dstd::HashMap<dstd::String, dstd::Vector<ResolvedFile>>;
+
+struct ResolvedInputs {
+    dstd::Vector<dstd::String> files;
+    dstd::Vector<FileWorkItem> needs_index;
+    dstd::String index_path;
+    dstd::Vector<ResolvedFile> cached;
+};
+
+static coro::CoroTask<dstd::Result<ResolvedInputs>> resolve_inputs(
+    dstd::String directory, dstd::Vector<dstd::String> files,
+    dstd::String index_dir) {
+    ResolverInput input;
+    input.directory = std::move(directory);
+    input.files = std::move(files);
+    input.index_dir = std::move(index_dir);
+    Resolver resolver;
+    auto resolving = resolver(input);
+    auto resolved = co_await resolving;
+    if (!resolved) co_return resolved.error();
+    auto& result = *resolved;
+    co_return ResolvedInputs{
+        std::move(result.all_files), std::move(result.needs_checkpoint),
+        std::move(result.index_path), std::move(result.cached)};
+}
+
+static void keep_resolved(ResolvedInputs resolved,
+                          dstd::Vector<dstd::String>& files,
+                          dstd::Vector<FileWorkItem>& files_needing_index,
+                          IndexedGroups& indexed_groups) {
+    files = std::move(resolved.files);
+    if (!resolved.cached.empty())
+        indexed_groups[resolved.index_path] = std::move(resolved.cached);
+    files_needing_index = std::move(resolved.needs_index);
+}
+
+static coro::CoroTask<
+    dstd::Result<dstd::Vector<MetadataCollectorUtilityOutput>>>
+read_index_groups(IndexedGroups indexed_groups) {
+    dstd::Vector<MetadataCollectorUtilityOutput> all_results;
+    std::mutex results_mutex;
+    dstd::Optional<dstd::Error> group_error;
+    auto scoped =
+        coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
+            for (auto& [ip, group] : indexed_groups) {
+                auto idx_path_ptr = dstd::make_shared<dstd::String>(ip);
+                auto entries_ptr =
+                    dstd::make_shared<dstd::Vector<ResolvedFile>>(
+                        std::move(group));
+                scope.spawn([idx_path_ptr, entries_ptr, &all_results,
+                             &results_mutex,
+                             &group_error]() mutable -> coro::CoroTask<void> {
+                    auto reading = process_index_group_info(
+                        std::move(idx_path_ptr), std::move(entries_ptr));
+                    auto infos = co_await reading;
+                    std::lock_guard<std::mutex> lock(results_mutex);
+                    if (!infos) {
+                        if (!group_error) group_error = infos.error();
+                        co_return;
+                    }
+                    for (auto& info : *infos)
+                        all_results.push_back(std::move(info));
+                });
+            }
+            co_return;
+        });
+    co_await scoped;
+    if (group_error) co_return *group_error;
+    co_return std::move(all_results);
+}
+
 static coro::CoroTask<dstd::Result<void>> auto_index_and_resolve(
     dstd::Vector<FileWorkItem>& files_needing_index, dstd::String index_dir,
     std::size_t checkpoint_size, std::size_t executor_threads,
-    dstd::HashMap<dstd::String, dstd::Vector<ResolvedFile>>& indexed_groups) {
+    IndexedGroups& indexed_groups) {
     auto index_path = internal::determine_index_path(
         files_needing_index.front().file_path, index_dir);
     dftracer::utils::trace::index::release_root(index_path);
@@ -382,7 +453,7 @@ static coro::CoroTask<int> run_info(const InfoArgParse* cli) {
     dstd::Vector<dstd::String> cli_files;
     for (const auto file : cli->inputs.files) cli_files.emplace_back(file);
     dstd::Vector<FileWorkItem> files_needing_index;
-    dstd::HashMap<dstd::String, dstd::Vector<ResolvedFile>> indexed_groups;
+    IndexedGroups indexed_groups;
 
     {
         common::ScopedTimer _t(stages, "collect_and_classify");
@@ -462,37 +533,22 @@ static coro::CoroTask<int> run_info(const InfoArgParse* cli) {
                 }
             } else {
                 common::ScopedTimer ds(stages, "scan_and_resolve");
-                Resolver resolver;
-                auto input = dstd::make_unique<ResolverInput>();
-                input->directory = directory;
-                input->index_dir = index_dir;
-                auto resolved = co_await resolver(*input);
+                auto resolving = resolve_inputs(directory, {}, index_dir);
+                auto resolved = co_await resolving;
                 if (!resolved) co_return cli::report_error(resolved.error());
-                auto& result = *resolved;
-                files = std::move(result.all_files);
-                if (!result.cached.empty()) {
-                    indexed_groups[result.index_path] =
-                        std::move(result.cached);
-                }
-                files_needing_index = std::move(result.needs_checkpoint);
+                keep_resolved(std::move(*resolved), files, files_needing_index,
+                              indexed_groups);
             }
         } else {
             common::ScopedTimer rs(stages, "resolve_index_state");
             auto fresh = co_await ensure_indexes_fresh("", cli_files, index_dir,
                                                        force_rebuild);
             if (!fresh) co_return cli::report_error(fresh.error());
-            Resolver resolver;
-            auto input = dstd::make_unique<ResolverInput>();
-            input->files = cli_files;
-            input->index_dir = index_dir;
-            auto resolved = co_await resolver(*input);
+            auto resolving = resolve_inputs("", cli_files, index_dir);
+            auto resolved = co_await resolving;
             if (!resolved) co_return cli::report_error(resolved.error());
-            auto& result = *resolved;
-            files = std::move(result.all_files);
-            if (!result.cached.empty()) {
-                indexed_groups[result.index_path] = std::move(result.cached);
-            }
-            files_needing_index = std::move(result.needs_checkpoint);
+            keep_resolved(std::move(*resolved), files, files_needing_index,
+                          indexed_groups);
         }
     }
 
@@ -502,39 +558,14 @@ static coro::CoroTask<int> run_info(const InfoArgParse* cli) {
     }
 
     dstd::Vector<MetadataCollectorUtilityOutput> all_results;
-    std::mutex results_mutex;
-    dstd::Optional<dstd::Error> group_error;
 
     if (!indexed_groups.empty()) {
         common::ScopedTimer _t(stages, "index_batch_read");
-        co_await coro::with_scope(
-            [&](coro::Scope& scope) -> coro::CoroTask<void> {
-                auto* all_results_ptr = &all_results;
-                auto* mutex_ptr = &results_mutex;
-                auto* error_ptr = &group_error;
-                for (auto& [ip, group] : indexed_groups) {
-                    auto idx_path_ptr = dstd::make_shared<dstd::String>(ip);
-                    auto entries_ptr =
-                        dstd::make_shared<dstd::Vector<ResolvedFile>>(
-                            std::move(group));
-                    scope.spawn([idx_path_ptr, entries_ptr, all_results_ptr,
-                                 mutex_ptr,
-                                 error_ptr]() mutable -> coro::CoroTask<void> {
-                        auto infos = co_await process_index_group_info(
-                            std::move(idx_path_ptr), std::move(entries_ptr));
-                        std::lock_guard<std::mutex> lock(*mutex_ptr);
-                        if (!infos) {
-                            if (!*error_ptr) *error_ptr = infos.error();
-                            co_return;
-                        }
-                        for (auto& info : *infos) {
-                            all_results_ptr->push_back(std::move(info));
-                        }
-                    });
-                }
-                co_return;
-            });
-        if (group_error) co_return cli::report_error(*group_error);
+        auto reading = read_index_groups(std::move(indexed_groups));
+        indexed_groups.clear();
+        auto read = co_await reading;
+        if (!read) co_return cli::report_error(read.error());
+        all_results = std::move(*read);
     }
 
     if (!files_needing_index.empty()) {
@@ -546,34 +577,11 @@ static coro::CoroTask<int> run_info(const InfoArgParse* cli) {
 
         if (!indexed_groups.empty()) {
             common::ScopedTimer t2(stages, "newly_indexed_batch_read");
-            co_await coro::with_scope([&](coro::Scope& scope)
-                                          -> coro::CoroTask<void> {
-                auto* all_results_ptr = &all_results;
-                auto* mutex_ptr = &results_mutex;
-                auto* error_ptr = &group_error;
-                for (auto& [ip, group] : indexed_groups) {
-                    auto idx_path_ptr = dstd::make_shared<dstd::String>(ip);
-                    auto entries_ptr =
-                        dstd::make_shared<dstd::Vector<ResolvedFile>>(
-                            std::move(group));
-                    scope.spawn([idx_path_ptr, entries_ptr, all_results_ptr,
-                                 mutex_ptr,
-                                 error_ptr]() mutable -> coro::CoroTask<void> {
-                        auto infos = co_await process_index_group_info(
-                            std::move(idx_path_ptr), std::move(entries_ptr));
-                        std::lock_guard<std::mutex> lock(*mutex_ptr);
-                        if (!infos) {
-                            if (!*error_ptr) *error_ptr = infos.error();
-                            co_return;
-                        }
-                        for (auto& info : *infos) {
-                            all_results_ptr->push_back(std::move(info));
-                        }
-                    });
-                }
-                co_return;
-            });
-            if (group_error) co_return cli::report_error(*group_error);
+            auto reading = read_index_groups(std::move(indexed_groups));
+            indexed_groups.clear();
+            auto read = co_await reading;
+            if (!read) co_return cli::report_error(read.error());
+            for (auto& r : *read) all_results.push_back(std::move(r));
         }
     }
 

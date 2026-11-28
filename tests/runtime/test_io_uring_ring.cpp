@@ -3,6 +3,7 @@
 // https://github.com/axboe/liburing (MIT), Copyright 2020 Jens Axboe.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
+#include <runtime/kernel_version.h>
 
 #ifdef DFTRACER_UTILS_HAVE_IO_URING
 
@@ -29,7 +30,6 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -44,6 +44,7 @@
 #include <ctime>
 
 using namespace dftracer::utils;
+using dftu_runtime_test::kernel_at_least;
 using namespace dftracer::utils::runtime::io::uring;
 
 namespace {
@@ -95,17 +96,6 @@ struct io_uring_sqe* next_sqe(Ring& ring) {
     struct io_uring_sqe* sqe = ring.get_sqe();
     REQUIRE(sqe != nullptr);
     return sqe;
-}
-
-bool kernel_at_least(int major, int minor) {
-    struct utsname name;
-    if (::uname(&name) != 0) return true;
-    int have_major = 0;
-    int have_minor = 0;
-    if (std::sscanf(name.release, "%d.%d", &have_major, &have_minor) != 2) {
-        return true;
-    }
-    return have_major > major || (have_major == major && have_minor >= minor);
 }
 
 // The errors a kernel gives for an opcode or a flag that it does not know.
@@ -322,6 +312,46 @@ bool wait_readable(int fd, int limit_ms) {
     entry.events = POLLIN;
     entry.revents = 0;
     return ::poll(&entry, 1, limit_ms) == 1 && (entry.revents & POLLIN) != 0;
+}
+
+void fill_buf_ring(BufRing& buf_ring, char (&pool)[4][64]) {
+    std::memset(pool, 0, sizeof(pool));
+    for (unsigned i = 0; i < 4; ++i) buf_ring.add(pool[i], 64, i, i);
+    buf_ring.advance(4);
+}
+
+// Sends `text` over the pair and receives it into a buffer of `group` that the
+// pool holds, then checks the bytes.
+void check_provided_recv(Ring& ring, SocketPair& sockets, unsigned group,
+                         char (&pool)[4][64], dstd::StringView text) {
+    REQUIRE(::write(sockets.second(), text.data(), text.size()) ==
+            static_cast<ssize_t>(text.size()));
+    struct io_uring_sqe* sqe = next_sqe(ring);
+    prep_recv(sqe, sockets.first(), nullptr, 64, 0);
+    sqe->flags |= IOSQE_BUFFER_SELECT;
+    set_buf_group(sqe, group);
+    sqe->user_data = 2;
+    Dones received;
+    REQUIRE(reap(ring, 1, received));
+    REQUIRE(received[0].res == static_cast<std::int32_t>(text.size()));
+    REQUIRE((received[0].flags & IORING_CQE_F_BUFFER) != 0);
+    const unsigned bid = done_buffer_id(received[0]);
+    REQUIRE(bid < 4);
+    CHECK(std::memcmp(pool[bid], text.data(), text.size()) == 0);
+}
+
+// The server side of `tcp` reads all of `out` and gets the same bytes.
+template <std::size_t Size>
+void check_tcp_received(TcpPair& tcp, const char (&out)[Size]) {
+    char in[Size];
+    std::size_t got = 0;
+    while (got < sizeof(in) && wait_readable(tcp.server(), 2000)) {
+        const ssize_t n = ::recv(tcp.server(), in + got, sizeof(in) - got, 0);
+        if (n <= 0) break;
+        got += static_cast<std::size_t>(n);
+    }
+    REQUIRE(got == sizeof(in));
+    CHECK(std::memcmp(in, out, sizeof(in)) == 0);
 }
 
 #define OPEN_TCP_OR_SKIP(pair)                                     \
@@ -616,19 +646,7 @@ TEST_CASE(
     REQUIRE(reap(ring, 1, provided));
     REQUIRE(provided[0].res >= 0);
 
-    REQUIRE(::write(sockets.second(), "hello", 5) == 5);
-    sqe = next_sqe(ring);
-    prep_recv(sqe, sockets.first(), nullptr, 64, 0);
-    sqe->flags |= IOSQE_BUFFER_SELECT;
-    set_buf_group(sqe, GROUP);
-    sqe->user_data = 2;
-    Dones received;
-    REQUIRE(reap(ring, 1, received));
-    REQUIRE(received[0].res == 5);
-    REQUIRE((received[0].flags & IORING_CQE_F_BUFFER) != 0);
-    const unsigned bid = done_buffer_id(received[0]);
-    REQUIRE(bid < 4);
-    CHECK(std::memcmp(pool[bid], "hello", 5) == 0);
+    check_provided_recv(ring, sockets, GROUP, pool, "hello");
 
     sqe = next_sqe(ring);
     prep_remove_buffers(sqe, 4, GROUP);
@@ -653,23 +671,9 @@ TEST_CASE(
     REQUIRE(setup == 0);
 
     char pool[4][64];
-    std::memset(pool, 0, sizeof(pool));
-    for (unsigned i = 0; i < 4; ++i) buf_ring.add(pool[i], 64, i, i);
-    buf_ring.advance(4);
+    fill_buf_ring(buf_ring, pool);
 
-    REQUIRE(::write(sockets.second(), "world", 5) == 5);
-    struct io_uring_sqe* sqe = next_sqe(ring);
-    prep_recv(sqe, sockets.first(), nullptr, 64, 0);
-    sqe->flags |= IOSQE_BUFFER_SELECT;
-    set_buf_group(sqe, GROUP);
-    sqe->user_data = 2;
-    Dones received;
-    REQUIRE(reap(ring, 1, received));
-    REQUIRE(received[0].res == 5);
-    REQUIRE((received[0].flags & IORING_CQE_F_BUFFER) != 0);
-    const unsigned bid = done_buffer_id(received[0]);
-    REQUIRE(bid < 4);
-    CHECK(std::memcmp(pool[bid], "world", 5) == 0);
+    check_provided_recv(ring, sockets, GROUP, pool, "world");
 
     unsigned head = 0;
     const int status = pbuf_status(ring, GROUP, head);
@@ -756,15 +760,7 @@ TEST_CASE(
     CHECK((all[1].flags & IORING_CQE_F_NOTIF) != 0);
     CHECK((all[1].flags & IORING_CQE_F_MORE) == 0);
 
-    char in[1000];
-    std::size_t got = 0;
-    while (got < sizeof(in) && wait_readable(tcp.server(), 2000)) {
-        const ssize_t n = ::recv(tcp.server(), in + got, sizeof(in) - got, 0);
-        if (n <= 0) break;
-        got += static_cast<std::size_t>(n);
-    }
-    REQUIRE(got == sizeof(in));
-    CHECK(std::memcmp(in, out, sizeof(in)) == 0);
+    check_tcp_received(tcp, out);
 }
 
 TEST_CASE(
@@ -793,15 +789,7 @@ TEST_CASE(
     CHECK((all[0].flags & IORING_CQE_F_MORE) != 0);
     CHECK((all[1].flags & IORING_CQE_F_NOTIF) != 0);
 
-    char in[1000];
-    std::size_t got = 0;
-    while (got < sizeof(in) && wait_readable(tcp.server(), 2000)) {
-        const ssize_t n = ::recv(tcp.server(), in + got, sizeof(in) - got, 0);
-        if (n <= 0) break;
-        got += static_cast<std::size_t>(n);
-    }
-    REQUIRE(got == sizeof(in));
-    CHECK(std::memcmp(in, out, sizeof(in)) == 0);
+    check_tcp_received(tcp, out);
 }
 
 TEST_CASE("uring ops: a linked timeout cancels a read of an empty pipe") {
@@ -1565,23 +1553,9 @@ TEST_CASE("uring register: a kernel allocated buffer ring serves a recv") {
     REQUIRE(setup == 0);
 
     char pool[4][64];
-    std::memset(pool, 0, sizeof(pool));
-    for (unsigned i = 0; i < 4; ++i) buf_ring.add(pool[i], 64, i, i);
-    buf_ring.advance(4);
+    fill_buf_ring(buf_ring, pool);
 
-    REQUIRE(::write(sockets.second(), "mapped", 6) == 6);
-    struct io_uring_sqe* sqe = next_sqe(ring);
-    prep_recv(sqe, sockets.first(), nullptr, 64, 0);
-    sqe->flags |= IOSQE_BUFFER_SELECT;
-    set_buf_group(sqe, GROUP);
-    sqe->user_data = 2;
-    Dones received;
-    REQUIRE(reap(ring, 1, received));
-    REQUIRE(received[0].res == 6);
-    REQUIRE((received[0].flags & IORING_CQE_F_BUFFER) != 0);
-    const unsigned bid = done_buffer_id(received[0]);
-    REQUIRE(bid < 4);
-    CHECK(std::memcmp(pool[bid], "mapped", 6) == 0);
+    check_provided_recv(ring, sockets, GROUP, pool, "mapped");
 }
 
 TEST_CASE("uring register: a kernel allocated buffer ring needs the ring fd") {

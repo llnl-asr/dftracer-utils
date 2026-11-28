@@ -13,6 +13,7 @@
 #include <dftracer/utils/duql/syntax/tree.h>
 #include <doctest/doctest.h>
 #include <duql/eval_json.h>
+#include <duql/json_doc.h>
 #include <simdjson.h>
 
 #include <cstring>
@@ -24,23 +25,6 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::duql;
 
 namespace {
-
-struct JsonDoc {
-    simdjson::dom::parser parser;
-    simdjson::dom::element elem;
-    bool valid = false;
-
-    explicit JsonDoc(dstd::StringView json) {
-        auto result = parser.parse(json.data(), json.size());
-        if (!result.error()) {
-            elem = result.value_unsafe();
-            valid = true;
-        }
-    }
-    json::JsonValue root() {
-        return valid ? json::JsonValue(elem) : json::JsonValue();
-    }
-};
 
 // Owns a dftu_duql and its serialized string across the assertions.
 struct AbiDuql {

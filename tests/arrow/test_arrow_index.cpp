@@ -3,6 +3,7 @@
 // Data Interface, the IPC buffer and the C Stream Interface, and the pandas
 // schema metadata maps to it on import.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/arrow/arrow.h>
 #include <dftracer/utils/arrow/batch.h>
 #include <dftracer/utils/arrow/ipc.h>
@@ -31,11 +32,9 @@ DataFrame make_frame(dstd::Span<const dstd::StringView> index) {
     const std::int64_t k1[] = {1, 1, 2, 2};
     const std::int64_t k2[] = {10, 20, 10, 20};
     const double v[] = {0.5, 1.5, 2.5, 3.5};
-    DataFrame frame;
-    frame.names = dstd::make_shared_strings({"k1", "k \"2\"", "v"});
-    frame.columns.push_back(Series::flat_i64(k1, 4));
-    frame.columns.push_back(Series::flat_i64(k2, 4));
-    frame.columns.push_back(Series::flat_f64(v, 4));
+    DataFrame frame =
+        test_types::frame({"k1", "k \"2\"", "v"}, Series::flat_i64(k1, 4),
+                          Series::flat_i64(k2, 4), Series::flat_f64(v, 4));
     if (index.empty()) return frame;
     return ok(frame.with_index(index));
 }

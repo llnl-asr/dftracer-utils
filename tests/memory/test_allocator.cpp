@@ -6,8 +6,7 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/heap_page.h>
 #include <doctest/doctest.h>
-#include <fcntl.h>
-#include <no_core_dump.h>
+#include <memory/child.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -23,6 +22,7 @@
 
 using namespace dftracer::utils::memory;
 using namespace dftracer::utils::memory::detail;
+using memory_test::run_in_child;
 
 namespace {
 
@@ -60,23 +60,6 @@ bool holds(const void* p, std::size_t size) {
     bool ok = true;
     for_each_probe(size, [&](std::size_t i) { ok &= bytes[i] == pattern(i); });
     return ok;
-}
-
-// The child leaves with _exit, so the exit check does not run there.
-int run_in_child(void (*body)()) {
-    pid_t pid = ::fork();
-    if (pid == 0) {
-        no_core_dump::disable();
-        int null = ::open("/dev/null", O_WRONLY);
-        ::dup2(null, STDERR_FILENO);
-        ::dup2(null, STDOUT_FILENO);
-        ::signal(SIGABRT, SIG_DFL);
-        body();
-        ::_exit(0);
-    }
-    int status = 0;
-    ::waitpid(pid, &status, 0);
-    return status;
 }
 
 struct alignas(64) Line {

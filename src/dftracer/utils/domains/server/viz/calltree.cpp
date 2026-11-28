@@ -1,43 +1,8 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/error.h>
-#include <dftracer/utils/common/field_ref.h>
-#include <dftracer/utils/common/logging.h>
-#include <dftracer/utils/coro/channel.h>
-#include <dftracer/utils/domains/server/http_request.h>
-#include <dftracer/utils/domains/server/http_response.h>
-#include <dftracer/utils/domains/server/json_builder.h>
 #include <dftracer/utils/domains/server/router.h>
-#include <dftracer/utils/domains/server/signal_handler.h>
-#include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/domains/server/viz/calltree.h>
-#include <dftracer/utils/domains/server/viz/density.h>
 #include <dftracer/utils/domains/server/viz/handlers.h>
 #include <dftracer/utils/domains/server/viz/internal.h>
-#include <dftracer/utils/domains/server/viz/record_event.h>
-#include <dftracer/utils/domains/server/viz/scan.h>
-#include <dftracer/utils/domains/server/viz/summary_build.h>
-#include <dftracer/utils/domains/server/viz_api.h>
-#include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/to_chars.h>
-#include <dftracer/utils/dstd/transparent_string_hash.h>
-#include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/duql/query.h>
-#include <dftracer/utils/json/json_doc_guard.h>
-#include <dftracer/utils/json/json_value.h>
-#include <dftracer/utils/trace/views/view.h>
-#include <dftracer/utils/trace/views/view_aggregate.h>
-#include <dftracer/utils/trace/views/view_definition.h>
-#include <dftracer/utils/trace/views/view_planner_utility.h>
-#include <dftracer/utils/trace/views/view_scanner_utility.h>
-#include <simdjson.h>
-
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
-#include <cstdlib>
-#include <limits>
-#include <numeric>
 
 namespace dftracer::utils::domains::server {
 
@@ -106,26 +71,19 @@ static dstd::String calltree_json_from_arena(dstd::String blob, double dur_us,
 coro::CoroTask<HttpResponse> handle_viz_calltree(const HttpRequest& req,
                                                  const QueryParams& params,
                                                  TraceIndex& index) {
-    if (!params.has("begin") || !params.has("end"))
-        co_return HttpResponse::bad_request(
-            "Missing required parameters: begin, end");
-
-    auto win = parse_viz_window(params, index, req.path);
+    auto win = require_viz_window(params, index, req.path);
     if (!win) co_return std::move(win.error());
     double begin = win->begin;
     double end = win->end;
 
     const TraceFields fields(index.record_schema());
-    ViewDefinition view = build_viz_view(params, begin, end, 0, fields);
     // The flame tree keys on ts/dur containment and ignores ph=4 metadata, so
     // drop it at the reader to engage the no-metadata fast path.
-    int limit = params.get_int("limit", 0);
-    if (limit < 0) limit = 0;
+    int limit = viz_limit(params);
 
     dstd::Vector<const TraceIndex::FileInfo*> target_files =
         select_viz_target_files(index, params, begin, end);
 
-    bool single_file = !params.get("file").empty();
     // Root the flame tree by an arbitrary group key over the raw events:
     // ?group=pid, ?group=cat, ?group=host,pid, ... (empty folds every lane
     // together). Any field works, not just pid.
@@ -148,11 +106,7 @@ coro::CoroTask<HttpResponse> handle_viz_calltree(const HttpRequest& req,
     // per-group rooting, and cancellation - no hand-rolled worker here.
     CancelToken cancel = req.cancel_token;
     views::View v =
-        views::View::from_files(to_view_files(target_files))
-            .phase(views::Phase::Events)
-            .cancel_when([&req]() { return req.cancel_token.cancelled(); });
-    if (view.query) v = v.filter(*view.query);
-    if (!single_file || fields.by_path) v = v.time_range(begin, end);
+        viz_window_view(req, params, fields, target_files, begin, end);
     if (limit > 0) v = v.head(static_cast<std::int64_t>(cap));
 
     // Hoist the fold arguments to named locals: as co_await full-expression

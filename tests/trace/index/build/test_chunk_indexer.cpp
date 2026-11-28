@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/value_hash.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/build/chunk_indexer.h>
 #include <dftracer/utils/trace/index/build/corrupt_index.h>
@@ -15,6 +16,61 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::trace::index::build;
+
+static dstd::Pair<dstd::String, std::size_t> gzip_plain_trace(
+    dstd::String plain_path) {
+    std::size_t uncompressed_size = dstd::fs::file_size(plain_path).value();
+    dstd::String gz_path = plain_path + ".gz";
+    dftu_utils_test::compress_file_to_gzip(dstd::String(plain_path),
+                                           dstd::String(gz_path));
+    dstd::fs::remove(plain_path).discard();
+    return {gz_path, uncompressed_size};
+}
+
+static ChunkIndexerInput make_input(dstd::StringView path,
+                                    std::size_t uncompressed_size,
+                                    const ChunkIndexerConfig& config) {
+    ChunkIndexerInput input;
+    input.with_file_path(path)
+        .with_index_path("")
+        .with_checkpoint_size(uncompressed_size)
+        .with_checkpoint_idx(0)
+        .with_byte_range(0, uncompressed_size)
+        .with_config(config)
+        .with_batch_size(4 * 1024 * 1024);
+    return input;
+}
+
+static void check_bloom_has(const ChunkIndexerOutput& output,
+                            dstd::StringView dim,
+                            dstd::Span<const dstd::StringView> values) {
+    const auto& bloom = output.bloom_filters.at(dstd::String(dim));
+    for (const auto value : values) {
+        CAPTURE(dim);
+        CAPTURE(value);
+        CHECK(bloom.possibly_contains(value));
+    }
+}
+
+static void check_bloom_has_ints(const ChunkIndexerOutput& output,
+                                 dstd::StringView dim,
+                                 dstd::Span<const std::int64_t> values) {
+    const auto& bloom = output.bloom_filters.at(dstd::String(dim));
+    for (const auto value : values) {
+        CAPTURE(dim);
+        CAPTURE(value);
+        CHECK(bloom.possibly_contains_hashed(
+            dftracer::utils::dstd::hash::value_hash_int64(value)));
+    }
+}
+
+static void check_bloom_present(const ChunkIndexerOutput& output,
+                                dstd::Span<const dstd::StringView> dims) {
+    for (const auto dim : dims) {
+        CAPTURE(dim);
+        CHECK(output.bloom_filters.count(dstd::String(dim)) == 1);
+    }
+}
 
 // Helper to create a test trace file (plain text), then compress to gzip.
 // Returns the .gz path and the uncompressed size.
@@ -52,13 +108,7 @@ static dstd::Pair<dstd::String, std::size_t> create_test_trace_gz(
         ofs.close();
     }
 
-    std::size_t uncompressed_size = dstd::fs::file_size(plain_path).value();
-    dstd::String gz_path = plain_path + ".gz";
-    dftu_utils_test::compress_file_to_gzip(dstd::String(plain_path),
-                                           dstd::String(gz_path));
-    dstd::fs::remove(plain_path).discard();
-
-    return {gz_path, uncompressed_size};
+    return gzip_plain_trace(plain_path);
 }
 
 TEST_SUITE("ChunkIndexer") {
@@ -74,14 +124,7 @@ TEST_SUITE("ChunkIndexer") {
         config.expected_entries_per_chunk = 100;
         config.false_positive_rate = 0.01;
 
-        ChunkIndexerInput input;
-        input.with_file_path(trace_file)
-            .with_index_path("")
-            .with_checkpoint_size(uncompressed_size)
-            .with_checkpoint_idx(0)
-            .with_byte_range(0, uncompressed_size)
-            .with_config(config)
-            .with_batch_size(4 * 1024 * 1024);
+        const auto input = make_input(trace_file, uncompressed_size, config);
 
         ChunkIndexer indexer;
         auto output = dftu_utils_test::ok(indexer(input).get());
@@ -90,24 +133,21 @@ TEST_SUITE("ChunkIndexer") {
         CHECK(output.checkpoint_idx == 0);
 
         // Verify bloom filters exist for default dimensions
-        CHECK(output.bloom_filters.count("name") == 1);
-        CHECK(output.bloom_filters.count("cat") == 1);
-        CHECK(output.bloom_filters.count("pid") == 1);
-        CHECK(output.bloom_filters.count("tid") == 1);
-        CHECK(output.bloom_filters.count("hhash") == 1);
-        CHECK(output.bloom_filters.count("fhash") == 1);
+        const dstd::StringView dims[] = {"name", "cat",   "pid",
+                                         "tid",  "hhash", "fhash"};
+        check_bloom_present(output, dims);
 
         // Verify bloom filter contents
-        CHECK(output.bloom_filters.at("name").possibly_contains("read"));
-        CHECK(output.bloom_filters.at("name").possibly_contains("write"));
-        CHECK(output.bloom_filters.at("name").possibly_contains("open"));
-        CHECK(output.bloom_filters.at("name").possibly_contains("close"));
-        CHECK(output.bloom_filters.at("cat").possibly_contains("POSIX"));
-        CHECK(output.bloom_filters.at("cat").possibly_contains("storage"));
+        const dstd::StringView names[] = {"read", "write", "open", "close"};
+        check_bloom_has(output, "name", names);
+        const dstd::StringView cats[] = {"POSIX", "storage"};
+        check_bloom_has(output, "cat", cats);
 
         // Verify hash bloom contains hash values
-        CHECK(output.bloom_filters.at("hhash").possibly_contains("abc123"));
-        CHECK(output.bloom_filters.at("fhash").possibly_contains("def456"));
+        const dstd::StringView hhash[] = {"abc123"};
+        check_bloom_has(output, "hhash", hhash);
+        const dstd::StringView fhash[] = {"def456"};
+        check_bloom_has(output, "fhash", fhash);
 
         // Verify statistics
         CHECK(output.statistics.total_events == 50);
@@ -134,14 +174,7 @@ TEST_SUITE("ChunkIndexer") {
         // Test arbitrary nested key access
         config.extra_dimensions = {"level", "io.size"};
 
-        ChunkIndexerInput input;
-        input.with_file_path(trace_file)
-            .with_index_path("")
-            .with_checkpoint_size(uncompressed_size)
-            .with_checkpoint_idx(0)
-            .with_byte_range(0, uncompressed_size)
-            .with_config(config)
-            .with_batch_size(4 * 1024 * 1024);
+        const auto input = make_input(trace_file, uncompressed_size, config);
 
         ChunkIndexer indexer;
         auto output = dftu_utils_test::ok(indexer(input).get());
@@ -149,22 +182,16 @@ TEST_SUITE("ChunkIndexer") {
         CHECK(output.events_processed == 20);
 
         // Extra dimensions should have bloom filters
-        CHECK(output.bloom_filters.count("level") == 1);
-        CHECK(output.bloom_filters.count("io.size") == 1);
+        const dstd::StringView extra[] = {"level", "io.size"};
+        check_bloom_present(output, extra);
 
         // Level values are 0-4
-        CHECK(output.bloom_filters.at("level").possibly_contains_hashed(
-            dftracer::utils::dstd::hash::value_hash_int64(0)));
-        CHECK(output.bloom_filters.at("level").possibly_contains_hashed(
-            dftracer::utils::dstd::hash::value_hash_int64(1)));
-        CHECK(output.bloom_filters.at("level").possibly_contains_hashed(
-            dftracer::utils::dstd::hash::value_hash_int64(4)));
+        const std::int64_t levels[] = {0, 1, 4};
+        check_bloom_has_ints(output, "level", levels);
 
         // io.size values: 1024, 2048, ...
-        CHECK(output.bloom_filters.at("io.size").possibly_contains_hashed(
-            dftracer::utils::dstd::hash::value_hash_int64(1024)));
-        CHECK(output.bloom_filters.at("io.size").possibly_contains_hashed(
-            dftracer::utils::dstd::hash::value_hash_int64(2048)));
+        const std::int64_t sizes[] = {1024, 2048};
+        check_bloom_has_ints(output, "io.size", sizes);
 
         dstd::fs::remove_all(test_dir).discard();
     }
@@ -187,23 +214,12 @@ TEST_SUITE("ChunkIndexer") {
             ofs.close();
         }
 
-        std::size_t uncompressed_size = dstd::fs::file_size(plain_path).value();
-        dstd::String gz_path = plain_path + ".gz";
-        dftu_utils_test::compress_file_to_gzip(dstd::String(plain_path),
-                                               dstd::String(gz_path));
-        dstd::fs::remove(plain_path).discard();
+        auto [gz_path, uncompressed_size] = gzip_plain_trace(plain_path);
 
         ChunkIndexerConfig config;
         config.expected_entries_per_chunk = 100;
 
-        ChunkIndexerInput input;
-        input.with_file_path(gz_path)
-            .with_index_path("")
-            .with_checkpoint_size(uncompressed_size)
-            .with_checkpoint_idx(0)
-            .with_byte_range(0, uncompressed_size)
-            .with_config(config)
-            .with_batch_size(4 * 1024 * 1024);
+        const auto input = make_input(gz_path, uncompressed_size, config);
 
         ChunkIndexer indexer;
         auto output = dftu_utils_test::ok(indexer(input).get());

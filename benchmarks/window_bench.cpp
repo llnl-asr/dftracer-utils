@@ -6,7 +6,9 @@
 //
 //   window_bench [rows] [reps]
 
+#include <bench_columns.h>
 #include <bench_ok.h>
+#include <bench_stats.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
@@ -18,7 +20,6 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 
-#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +35,9 @@ using dataframe::WindowFrameMode;
 using dataframe::WindowFunc;
 
 namespace {
+
+using dftu::bench::add_column;
+using dftu::bench::median;
 
 constexpr std::int64_t PARTITIONS = 100;
 constexpr std::int64_t DISTINCT_STRINGS = 1000;
@@ -70,14 +74,11 @@ DataFrame make_frame(std::int64_t n) {
         s[i] = dstd::fmt<"str{}">(rng() % DISTINCT_STRINGS);
     }
     DataFrame d;
-    d.names = {dstd::SharedString("key"), dstd::SharedString("ts"),
-               dstd::SharedString("v"), dstd::SharedString("by"),
-               dstd::SharedString("s")};
-    d.columns.push_back(Series::flat_i64(key.data(), n));
-    d.columns.push_back(Series::flat_i64(ts.data(), n));
-    d.columns.push_back(Series::flat_f64(v.data(), n));
-    d.columns.push_back(Series::flat_i64(by.data(), n));
-    d.columns.push_back(Series::strings(s));
+    add_column(d, "key", Series::flat_i64(key.data(), n));
+    add_column(d, "ts", Series::flat_i64(ts.data(), n));
+    add_column(d, "v", Series::flat_f64(v.data(), n));
+    add_column(d, "by", Series::flat_i64(by.data(), n));
+    add_column(d, "s", Series::strings(s));
     return d;
 }
 
@@ -131,8 +132,7 @@ int main(int argc, char** argv) {
                         std::chrono::duration<double, std::milli>(t1 - t0)
                             .count());
                 }
-                std::sort(ms.begin(), ms.end());
-                const double med = ms[ms.size() / 2];
+                const double med = median(ms);
                 std::printf("%-22s %-5s width=%-6lld %10.2f ms %10.1f ns/row\n",
                             c.name, mode_name, static_cast<long long>(width),
                             med, med * 1e6 / static_cast<double>(n));

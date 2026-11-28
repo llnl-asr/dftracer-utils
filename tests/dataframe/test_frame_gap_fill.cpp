@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
 #include <dftracer/utils/dstd/algorithm.h>
@@ -22,23 +23,18 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using test_types::f64_col;
+using test_types::I;
+using test_types::NI;
+using test_types::S;
+using test_types::str_col;
+using test_types::validity_of;
 
 namespace {
 
-using I = dstd::Optional<std::int64_t>;
 using D = dstd::Optional<double>;
-using S = dstd::Optional<dstd::String>;
 using Range = dstd::Optional<dstd::Pair<std::int64_t, std::int64_t>>;
-const I NI = dstd::nullopt;
 const D ND = dstd::nullopt;
-
-template <class T>
-dstd::Vector<std::uint8_t> validity_of(dstd::Vector<dstd::Optional<T>> v) {
-    dstd::Vector<std::uint8_t> bits((v.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < v.size(); ++i)
-        if (v[i]) bits[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
-    return bits;
-}
 
 template <class T, class U>
 Series flat_of(TypeId type, dstd::Vector<dstd::Optional<U>> v) {
@@ -83,35 +79,6 @@ dstd::Vector<I> int_col(const DataFrame& df, dstd::StringView name) {
     return out;
 }
 
-dstd::Vector<D> f64_col(const DataFrame& df, dstd::StringView name) {
-    Series c = df.column(name);
-    REQUIRE(c.valid());
-    c = c.materialize();
-    REQUIRE(c.type() == TypeId::Float64);
-    dstd::Vector<D> out;
-    for (std::int64_t i = 0; i < c.length(); ++i) {
-        if (c.is_null(i))
-            out.emplace_back(dstd::nullopt);
-        else
-            out.emplace_back(c.data<double>()[i]);
-    }
-    return out;
-}
-
-dstd::Vector<S> str_col(const DataFrame& df, dstd::StringView name) {
-    Series c = df.column(name);
-    REQUIRE(c.valid());
-    c = c.materialize();
-    dstd::Vector<S> out;
-    for (std::int64_t i = 0; i < c.length(); ++i) {
-        if (c.is_null(i))
-            out.emplace_back(dstd::nullopt);
-        else
-            out.emplace_back(dstd::String(c.string_at(i)));
-    }
-    return out;
-}
-
 void check_doubles(dstd::Vector<D> got, dstd::Vector<D> want) {
     REQUIRE(got.size() == want.size());
     for (std::size_t i = 0; i < got.size(); ++i) {
@@ -127,21 +94,16 @@ DataFrame make_tvx(dstd::Vector<std::int64_t> t, dstd::Vector<I> v) {
     dstd::Vector<I> x;
     for (std::size_t i = 0; i < t.size(); ++i)
         x.emplace_back(900 + static_cast<std::int64_t>(i));
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"t", "v", "x"});
-    df.columns.push_back(i64s(tt));
-    df.columns.push_back(i64s(v));
-    df.columns.push_back(i64s(x));
+    DataFrame df =
+        test_types::frame({"t", "v", "x"}, i64s(tt), i64s(v), i64s(x));
     return df;
 }
 
 // {t:Int64, v:Float64}.
 DataFrame make_tvd(dstd::Vector<std::int64_t> t, dstd::Vector<double> v) {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"t", "v"});
-    df.columns.push_back(
-        Series::flat_i64(t.data(), static_cast<std::int64_t>(t.size())));
-    df.columns.push_back(
+    DataFrame df = test_types::frame(
+        {"t", "v"},
+        Series::flat_i64(t.data(), static_cast<std::int64_t>(t.size())),
         Series::flat_f64(v.data(), static_cast<std::int64_t>(v.size())));
     return df;
 }
@@ -149,13 +111,10 @@ DataFrame make_tvd(dstd::Vector<std::int64_t> t, dstd::Vector<double> v) {
 // {p:Int64, t:Int64, v:Int64}.
 DataFrame make_ptv(dstd::Vector<std::int64_t> p, dstd::Vector<std::int64_t> t,
                    dstd::Vector<std::int64_t> v) {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"p", "t", "v"});
-    df.columns.push_back(
-        Series::flat_i64(p.data(), static_cast<std::int64_t>(p.size())));
-    df.columns.push_back(
-        Series::flat_i64(t.data(), static_cast<std::int64_t>(t.size())));
-    df.columns.push_back(
+    DataFrame df = test_types::frame(
+        {"p", "t", "v"},
+        Series::flat_i64(p.data(), static_cast<std::int64_t>(p.size())),
+        Series::flat_i64(t.data(), static_cast<std::int64_t>(t.size())),
         Series::flat_i64(v.data(), static_cast<std::int64_t>(v.size())));
     return df;
 }
@@ -489,14 +448,9 @@ TEST_CASE("gap_fill - randomized frames match a naive reference") {
             w.push_back(r.w);
             x.push_back(r.x);
         }
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"p", "s", "t", "v", "w", "x"});
-        df.columns.push_back(i64s(p));
-        df.columns.push_back(Series::strings(s));
-        df.columns.push_back(time_series(time_type, t));
-        df.columns.push_back(i64s(v));
-        df.columns.push_back(f64s(w));
-        df.columns.push_back(i64s(x));
+        DataFrame df = test_types::frame(
+            {"p", "s", "t", "v", "w", "x"}, i64s(p), Series::strings(s),
+            time_series(time_type, t), i64s(v), f64s(w), i64s(x));
 
         for (const GapFillMode mode : MODES) {
             for (int ranged = 0; ranged < 2; ++ranged) {

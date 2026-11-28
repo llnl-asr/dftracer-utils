@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/host/config.h>
@@ -156,25 +157,27 @@ class RunArgParse : public cli::ArgParse {
     }
 };
 
+static dstd::Result<void> merge_layer(
+    ConfigTree& tree, dstd::StringView pconfig,
+    dstd::Span<const dstd::Pair<dstd::StringView, dstd::StringView>> pargs) {
+    if (!pconfig.empty()) {
+        auto file = ConfigTree::from_json_file(dstd::String(pconfig));
+        if (!file) return file.error();
+        tree.merge_from(*file);
+    }
+    for (const auto& [k, v] : pargs) tree.set(dstd::String(k), dstd::String(v));
+    return {};
+}
+
 // Layer config low to high: shared pconfig, shared pargs, block pconfig, block
 // pargs.
 static dstd::Result<ConfigTree> build_config(const SharedConfig& shared,
                                              const PluginBlock& block) {
     ConfigTree tree;
-    if (!shared.pconfig.empty()) {
-        auto file = ConfigTree::from_json_file(dstd::String(shared.pconfig));
-        if (!file) return file.error();
-        tree.merge_from(*file);
-    }
-    for (const auto& [k, v] : shared.pargs)
-        tree.set(dstd::String(k), dstd::String(v));
-    if (!block.pconfig.empty()) {
-        auto file = ConfigTree::from_json_file(dstd::String(block.pconfig));
-        if (!file) return file.error();
-        tree.merge_from(*file);
-    }
-    for (const auto& [k, v] : block.pargs)
-        tree.set(dstd::String(k), dstd::String(v));
+    if (auto merged = merge_layer(tree, shared.pconfig, shared.pargs); !merged)
+        return merged.error();
+    if (auto merged = merge_layer(tree, block.pconfig, block.pargs); !merged)
+        return merged.error();
     return tree;
 }
 

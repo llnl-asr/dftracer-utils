@@ -563,31 +563,15 @@ Status Applier::frame_group(
     for (std::size_t i = 0; i < g.aggs.size(); ++i) {
         const auto& a = g.aggs[i];
         const dstd::String out = "__duql_agg_" + dstd::to_string(i);
-        dstd::String in;
         if (a.by) {
             auto column = source({"", a.by, duql::term_text(*a.by)},
                                  dstd::fmt<"__duql_by_{}">(i));
             if (!column) return column.error();
             by[i] = std::move(*column);
         }
-        if (a.fn == duql::AggFn::CountIf) {
-            in = dstd::fmt<"__duql_in_{}">(i);
-            auto condition = compile(a.arg, dstd::String(a.text), true);
-            if (!condition) return condition.error();
-            if (auto done = with_column(
-                    in,
-                    dataframe::expr_select(
-                        *condition, dataframe::expr_lit(std::int64_t{1}),
-                        dataframe::expr_lit_null(dataframe::TypeId::Int64)),
-                    dstd::String(a.text));
-                !done)
-                return done;
-        } else if (a.arg) {
-            auto column =
-                source({"", a.arg, a.text}, dstd::fmt<"__duql_in_{}">(i));
-            if (!column) return column.error();
-            in = std::move(*column);
-        }
+        auto input = call_input(a.fn == duql::AggFn::CountIf, a.arg, a.text, i);
+        if (!input) return input.error();
+        const dstd::String in = std::move(*input);
         dstd::Vector<dstd::String> udaf_args;
         for (std::size_t k = 0; k < a.rest.size(); ++k) {
             auto column = source({"", a.rest[k], duql::term_text(*a.rest[k])},

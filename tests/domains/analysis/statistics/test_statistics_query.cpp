@@ -27,16 +27,19 @@ static TraceStatistics make_test_stats() {
     return ts;
 }
 
+// Runs `type` over the test stats, with `top_n` kept for the top-N queries.
+static auto run_query(StatisticsQueryType type, std::size_t top_n = 0) {
+    StatisticsQueryInput input;
+    input.stats = make_test_stats();
+    input.query_type = type;
+    if (top_n > 0) input.top_n = top_n;
+    StatisticsQueryUtility query;
+    return dftu_utils_test::ok(query(input).get());
+}
+
 TEST_SUITE("StatisticsQueryUtility") {
     TEST_CASE("Query - SUMMARY populates all fields") {
-        auto stats = make_test_stats();
-
-        StatisticsQueryInput input;
-        input.stats = stats;
-        input.query_type = StatisticsQueryType::Summary;
-
-        StatisticsQueryUtility query;
-        auto output = dftu_utils_test::ok(query(input).get());
+        auto output = run_query(StatisticsQueryType::Summary);
 
         CHECK(output.total_events == 5);
         CHECK(output.query_type_name == "summary");
@@ -47,14 +50,7 @@ TEST_SUITE("StatisticsQueryUtility") {
     }
 
     TEST_CASE("Query - CATEGORIES returns sorted desc") {
-        auto stats = make_test_stats();
-
-        StatisticsQueryInput input;
-        input.stats = stats;
-        input.query_type = StatisticsQueryType::Categories;
-
-        StatisticsQueryUtility query;
-        auto output = dftu_utils_test::ok(query(input).get());
+        auto output = run_query(StatisticsQueryType::Categories);
 
         CHECK(output.results.size() == 2);
         // POSIX has 3 events, storage has 2
@@ -65,14 +61,7 @@ TEST_SUITE("StatisticsQueryUtility") {
     }
 
     TEST_CASE("Query - NAMES returns sorted desc") {
-        auto stats = make_test_stats();
-
-        StatisticsQueryInput input;
-        input.stats = stats;
-        input.query_type = StatisticsQueryType::Names;
-
-        StatisticsQueryUtility query;
-        auto output = dftu_utils_test::ok(query(input).get());
+        auto output = run_query(StatisticsQueryType::Names);
 
         CHECK(output.results.size() == 4);
         // read=2, write=1, open=1, close=1
@@ -81,14 +70,7 @@ TEST_SUITE("StatisticsQueryUtility") {
     }
 
     TEST_CASE("Query - PID_TIDS") {
-        auto stats = make_test_stats();
-
-        StatisticsQueryInput input;
-        input.stats = stats;
-        input.query_type = StatisticsQueryType::PidTids;
-
-        StatisticsQueryUtility query;
-        auto output = dftu_utils_test::ok(query(input).get());
+        auto output = run_query(StatisticsQueryType::PidTids);
 
         CHECK(!output.results.empty());
         // 1:1=2, 1:2=1, 2:1=2
@@ -103,14 +85,7 @@ TEST_SUITE("StatisticsQueryUtility") {
     }
 
     TEST_CASE("Query - TIME_RANGE") {
-        auto stats = make_test_stats();
-
-        StatisticsQueryInput input;
-        input.stats = stats;
-        input.query_type = StatisticsQueryType::TimeRange;
-
-        StatisticsQueryUtility query;
-        auto output = dftu_utils_test::ok(query(input).get());
+        auto output = run_query(StatisticsQueryType::TimeRange);
 
         CHECK(output.min_timestamp_us == 1000);
         CHECK(output.max_timestamp_us == 5010);  // 5000 + 10
@@ -118,14 +93,7 @@ TEST_SUITE("StatisticsQueryUtility") {
     }
 
     TEST_CASE("Query - DURATION_STATS") {
-        auto stats = make_test_stats();
-
-        StatisticsQueryInput input;
-        input.stats = stats;
-        input.query_type = StatisticsQueryType::DurationStats;
-
-        StatisticsQueryUtility query;
-        auto output = dftu_utils_test::ok(query(input).get());
+        auto output = run_query(StatisticsQueryType::DurationStats);
 
         CHECK(output.duration_count == 5);
         CHECK(output.duration_mean_us == doctest::Approx(132.0));
@@ -135,15 +103,7 @@ TEST_SUITE("StatisticsQueryUtility") {
     }
 
     TEST_CASE("Query - TOP_N_NAMES") {
-        auto stats = make_test_stats();
-
-        StatisticsQueryInput input;
-        input.stats = stats;
-        input.query_type = StatisticsQueryType::TopNNames;
-        input.top_n = 2;
-
-        StatisticsQueryUtility query;
-        auto output = dftu_utils_test::ok(query(input).get());
+        auto output = run_query(StatisticsQueryType::TopNNames, 2);
 
         CHECK(output.results.size() == 2);
         // Top 2: read=2, then one of write/open/close=1
@@ -153,15 +113,7 @@ TEST_SUITE("StatisticsQueryUtility") {
     }
 
     TEST_CASE("Query - TOP_N_CATEGORIES") {
-        auto stats = make_test_stats();
-
-        StatisticsQueryInput input;
-        input.stats = stats;
-        input.query_type = StatisticsQueryType::TopNCategories;
-        input.top_n = 1;
-
-        StatisticsQueryUtility query;
-        auto output = dftu_utils_test::ok(query(input).get());
+        auto output = run_query(StatisticsQueryType::TopNCategories, 1);
 
         CHECK(output.results.size() == 1);
         CHECK(output.results[0].first == "POSIX");

@@ -64,9 +64,7 @@ std::uint64_t rollup_bytes(dstd::CStringView gz) {
 }
 
 View by_cat(dstd::CStringView gz, dstd::StringView query) {
-    return View::from_file(
-               dstd::String(gz),
-               dstd::String(dstd::String(determine_index_path(gz, ""))))
+    return view_of(gz)
         .duql(query)
         .group_by({GroupKey::cat()})
         .agg({{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "total"}});

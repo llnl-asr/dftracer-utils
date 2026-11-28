@@ -56,6 +56,12 @@ dftracer::utils::dstd::Optional<dftu_utils_test::IndexRecord> find_record(
 
 }  // namespace
 
+template <class Result>
+void check_parse_error(const Result& result) {
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error().is_code(common::ErrorCode::Parse));
+}
+
 TEST_SUITE("index layout") {
     TEST_CASE("integers read big-endian") {
         using namespace std::string_view_literals;
@@ -82,35 +88,23 @@ TEST_SUITE("index layout") {
 
     TEST_CASE("a truncated payload is a Parse error") {
         const dstd::String two_entries("\0\0\0\2\0\0\0\1k", 9);
-        const auto counts =
+        check_parse_error(
             trace::index::store::internal::decoding::decode_count_map_value(
-                two_entries);
-        REQUIRE_FALSE(counts.has_value());
-        CHECK(counts.error().is_code(common::ErrorCode::Parse));
-        const auto meta =
+                two_entries));
+        check_parse_error(
             trace::index::store::internal::decoding::decode_metadata_record(
-                "short");
-        REQUIRE_FALSE(meta.has_value());
-        CHECK(meta.error().is_code(common::ErrorCode::Parse));
-        const auto stats = trace::index::store::internal::decoding::
-            decode_chunk_statistics_value("short");
-        REQUIRE_FALSE(stats.has_value());
-        CHECK(stats.error().is_code(common::ErrorCode::Parse));
-        const auto scalar =
+                "short"));
+        check_parse_error(trace::index::store::internal::decoding::
+                              decode_chunk_statistics_value("short"));
+        check_parse_error(
             trace::index::store::internal::decode_file_scalar_stats_value(
-                "short");
-        REQUIRE_FALSE(scalar.has_value());
-        CHECK(scalar.error().is_code(common::ErrorCode::Parse));
+                "short"));
         const dstd::String sixteen_zeros(16, '\0');
-        const auto scalar_cut =
+        check_parse_error(
             trace::index::store::internal::decode_file_scalar_stats_value(
-                sixteen_zeros);
-        REQUIRE_FALSE(scalar_cut.has_value());
-        CHECK(scalar_cut.error().is_code(common::ErrorCode::Parse));
-        const auto member =
-            trace::index::store::internal::decoding::decode_gzip_member(0, "");
-        REQUIRE_FALSE(member.has_value());
-        CHECK(member.error().is_code(common::ErrorCode::Parse));
+                sixteen_zeros));
+        check_parse_error(
+            trace::index::store::internal::decoding::decode_gzip_member(0, ""));
     }
 
     TEST_CASE("a stored key is its kind byte then its big-endian tail") {

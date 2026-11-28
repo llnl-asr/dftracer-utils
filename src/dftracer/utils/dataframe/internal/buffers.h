@@ -3,11 +3,13 @@
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_BUFFERS_H
 
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/block.h>
 
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <utility>
 
@@ -29,6 +31,28 @@ inline std::uint8_t* writable(BufferView& view) noexcept {
     assert(view.block() && view.block().kind() == memory::Block::Kind::Owned &&
            view.block().unique());
     return const_cast<std::uint8_t*>(view.data());
+}
+
+/// A new owned block holding a copy of the `bytes` bytes at `data`.
+inline BufferView copy_buffer(const void* data, std::size_t bytes) {
+    BufferView out = new_buffer(bytes);
+    if (bytes != 0) std::memcpy(writable(out), data, bytes);
+    return out;
+}
+
+/// A new owned bitmap block holding a copy of the validity bits of `n` rows.
+inline BufferView copy_bitmap(const std::uint8_t* bits, std::int64_t n) {
+    return copy_buffer(bits, static_cast<std::size_t>((n + 7) / 8));
+}
+
+/// The Arrow bitmap of `flags`, a sized and indexed sequence: bit i, least
+/// significant first, is set when `flags[i]` is true.
+template <class Flags>
+dstd::Vector<std::uint8_t> bitmap_of(const Flags& flags) {
+    dstd::Vector<std::uint8_t> bits((flags.size() + 7) / 8, 0);
+    for (std::size_t i = 0; i < flags.size(); ++i)
+        if (flags[i]) bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+    return bits;
 }
 
 /// `bytes` foreign bytes at `data`, kept alive by a copy of `owner` that is

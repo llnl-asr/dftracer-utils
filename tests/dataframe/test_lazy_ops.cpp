@@ -5,6 +5,7 @@
 // the runner's argument marshalling agree.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/c_abi_columns.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/op.h>
@@ -20,31 +21,6 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
 
 namespace {
-
-dftu_series* i64_col(const std::int64_t* v, std::int64_t n) {
-    return dftu_series_new_flat(DFTU_TYPE_INT64, v, n, nullptr);
-}
-
-const std::int64_t* i64_of(const dftu_series* c) {
-    return static_cast<const std::int64_t*>(dftu_series_data(c));
-}
-
-dftu_scalar i64_scalar(std::int64_t v) {
-    dftu_scalar s;
-    s.kind = DFTU_SCALAR_TAG_I64;
-    s.value.i = v;
-    return s;
-}
-
-// A two-column frame: "k" keys, "v" values.
-dftu_dataframe* make_frame(std::initializer_list<std::int64_t> k,
-                           std::initializer_list<std::int64_t> v) {
-    dftu_series* cols[2] = {
-        i64_col(k.begin(), static_cast<std::int64_t>(k.size())),
-        i64_col(v.begin(), static_cast<std::int64_t>(v.size()))};
-    const char* names[2] = {"k", "v"};
-    return dftu_dataframe_new(names, cols, 2);
-}
 
 // Row/column-count and, for every INT64 column present in both, elementwise
 // equality. Sufficient to prove the registry path reached the same function
@@ -97,6 +73,41 @@ dftu_dataframe* run_registry(dstd::CStringView name, const dftu_lazyframe* lf,
     return collected;
 }
 
+// `name` run through the registry on a lazy plan over `df`, and `direct` run on
+// a second plan over it; both collected. The frames, plans and results are
+// freed with the object.
+class Compared {
+   public:
+    template <class Direct>
+    Compared(dstd::CStringView name, dftu_dataframe* df,
+             const dftu_op_arg* args, Direct direct)
+        : lf1(dftu_dataframe_lazy(df)), lf2(dftu_dataframe_lazy(df)) {
+        check_kind_and_arity(name, 1);
+        via_registry = run_registry(name, lf1, args);
+        direct_lf = direct(lf2);
+        REQUIRE(direct_lf != nullptr);
+        via_direct = dftu_lazyframe_collect(direct_lf, 0);
+    }
+    Compared(const Compared&) = delete;
+    Compared& operator=(const Compared&) = delete;
+    ~Compared() {
+        dftu_dataframe_free(via_registry);
+        dftu_dataframe_free(via_direct);
+        dftu_lazyframe_free(direct_lf);
+        dftu_lazyframe_free(lf1);
+        dftu_lazyframe_free(lf2);
+    }
+
+    // The two collected frames agree.
+    void check() const { check_same(via_registry, via_direct); }
+
+    dftu_lazyframe* lf1;
+    dftu_lazyframe* lf2;
+    dftu_lazyframe* direct_lf = nullptr;
+    dftu_dataframe* via_registry = nullptr;
+    dftu_dataframe* via_direct = nullptr;
+};
+
 }  // namespace
 
 TEST_SUITE("lazy_ops") {
@@ -118,24 +129,12 @@ TEST_SUITE("lazy_ops") {
         };
         for (const Case& c : cases) {
             INFO(c.name);
-            check_kind_and_arity(c.name, 1);
             dftu_dataframe* df = make_frame({1, 1, 2}, {5, 5, 9});
             REQUIRE(df != nullptr);
-            dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-            dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
-
-            dftu_dataframe* via_registry = run_registry(c.name, lf1, nullptr);
-            dftu_lazyframe* direct = c.fn(lf2);
-            REQUIRE(direct != nullptr);
-            dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-
-            check_same(via_registry, via_direct);
-
-            dftu_dataframe_free(via_registry);
-            dftu_dataframe_free(via_direct);
-            dftu_lazyframe_free(direct);
-            dftu_lazyframe_free(lf1);
-            dftu_lazyframe_free(lf2);
+            {
+                const Compared run(c.name, df, nullptr, c.fn);
+                run.check();
+            }
             dftu_dataframe_free(df);
         }
     }
@@ -145,40 +144,23 @@ TEST_SUITE("lazy_ops") {
         REQUIRE(df != nullptr);
 
         {
-            check_kind_and_arity("dftu.lazy.with_row_index", 1);
-            dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-            dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
             OpArgs a;
             a.str(1, "idx");
-            dftu_dataframe* via_registry =
-                run_registry("dftu.lazy.with_row_index", lf1, a);
-            dftu_lazyframe* direct = dftu_lazyframe_with_row_index(lf2, "idx");
-            REQUIRE(direct != nullptr);
-            dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-            check_same(via_registry, via_direct);
-            dftu_dataframe_free(via_registry);
-            dftu_dataframe_free(via_direct);
-            dftu_lazyframe_free(direct);
-            dftu_lazyframe_free(lf1);
-            dftu_lazyframe_free(lf2);
+            const Compared run("dftu.lazy.with_row_index", df, a,
+                               [](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_with_row_index(lf,
+                                                                        "idx");
+                               });
+            run.check();
         }
         {
-            check_kind_and_arity("dftu.lazy.to_dummies", 1);
-            dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-            dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
             OpArgs a;
             a.str(1, "k");
-            dftu_dataframe* via_registry =
-                run_registry("dftu.lazy.to_dummies", lf1, a);
-            dftu_lazyframe* direct = dftu_lazyframe_to_dummies(lf2, "k");
-            REQUIRE(direct != nullptr);
-            dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-            check_same(via_registry, via_direct);
-            dftu_dataframe_free(via_registry);
-            dftu_dataframe_free(via_direct);
-            dftu_lazyframe_free(direct);
-            dftu_lazyframe_free(lf1);
-            dftu_lazyframe_free(lf2);
+            const Compared run("dftu.lazy.to_dummies", df, a,
+                               [](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_to_dummies(lf, "k");
+                               });
+            run.check();
         }
 
         dftu_dataframe_free(df);
@@ -195,24 +177,16 @@ TEST_SUITE("lazy_ops") {
         dftu_dataframe* df = dftu_dataframe_new(names, cols, 1);
         REQUIRE(df != nullptr);
 
-        check_kind_and_arity("dftu.lazy.explode", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
-        OpArgs a;
-        a.str(1, "xs");
-        dftu_dataframe* via_registry =
-            run_registry("dftu.lazy.explode", lf1, a);
-        dftu_lazyframe* direct = dftu_lazyframe_explode(lf2, "xs");
-        REQUIRE(direct != nullptr);
-        dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-        check_same(via_registry, via_direct);
-        CHECK(dftu_dataframe_num_rows(via_registry) == 4);
-
-        dftu_dataframe_free(via_registry);
-        dftu_dataframe_free(via_direct);
-        dftu_lazyframe_free(direct);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
+        {
+            OpArgs a;
+            a.str(1, "xs");
+            const Compared run("dftu.lazy.explode", df, a,
+                               [](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_explode(lf, "xs");
+                               });
+            run.check();
+            CHECK(dftu_dataframe_num_rows(run.via_registry) == 4);
+        }
         dftu_dataframe_free(df);
     }
 
@@ -229,23 +203,15 @@ TEST_SUITE("lazy_ops") {
         dftu_dataframe* df = dftu_dataframe_new(names, cols, 2);
         REQUIRE(df != nullptr);
 
-        check_kind_and_arity("dftu.lazy.fill_null", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
-        OpArgs a;
-        a.scalar(1, i64_scalar(-1));
-        dftu_dataframe* via_registry =
-            run_registry("dftu.lazy.fill_null", lf1, a);
-        dftu_lazyframe* direct = dftu_lazyframe_fill_null(lf2, i64_scalar(-1));
-        REQUIRE(direct != nullptr);
-        dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-        check_same(via_registry, via_direct);
-
-        dftu_dataframe_free(via_registry);
-        dftu_dataframe_free(via_direct);
-        dftu_lazyframe_free(direct);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
+        {
+            OpArgs a;
+            a.scalar(1, i64_scalar(-1));
+            const Compared run(
+                "dftu.lazy.fill_null", df, a, [](const dftu_lazyframe* lf) {
+                    return dftu_lazyframe_fill_null(lf, i64_scalar(-1));
+                });
+            run.check();
+        }
         dftu_dataframe_free(df);
     }
 
@@ -257,23 +223,16 @@ TEST_SUITE("lazy_ops") {
         dftu_expr_free(col1);  // a child is shared, the handle is the caller's
         REQUIRE(pred != nullptr);
 
-        check_kind_and_arity("dftu.lazy.filter", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
-        OpArgs a;
-        a.expr(1, pred);
-        dftu_dataframe* via_registry = run_registry("dftu.lazy.filter", lf1, a);
-        dftu_lazyframe* direct = dftu_lazyframe_filter(lf2, pred);
-        REQUIRE(direct != nullptr);
-        dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-        check_same(via_registry, via_direct);
-        CHECK(dftu_dataframe_num_rows(via_registry) == 2);
-
-        dftu_dataframe_free(via_registry);
-        dftu_dataframe_free(via_direct);
-        dftu_lazyframe_free(direct);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
+        {
+            OpArgs a;
+            a.expr(1, pred);
+            const Compared run("dftu.lazy.filter", df, a,
+                               [&](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_filter(lf, pred);
+                               });
+            run.check();
+            CHECK(dftu_dataframe_num_rows(run.via_registry) == 2);
+        }
         dftu_expr_free(pred);
         dftu_dataframe_free(df);
     }
@@ -288,30 +247,22 @@ TEST_SUITE("lazy_ops") {
         dftu_expr_free(one);
         REQUIRE(expr != nullptr);
 
-        check_kind_and_arity("dftu.lazy.with_column", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
-        OpArgs a;
-        a.str(1, "v_plus_1");
-        a.expr(2, expr);
-        dftu_dataframe* via_registry =
-            run_registry("dftu.lazy.with_column", lf1, a);
-        dftu_lazyframe* direct =
-            dftu_lazyframe_with_column(lf2, "v_plus_1", expr);
-        REQUIRE(direct != nullptr);
-        dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-        check_same(via_registry, via_direct);
+        {
+            OpArgs a;
+            a.str(1, "v_plus_1");
+            a.expr(2, expr);
+            const Compared run(
+                "dftu.lazy.with_column", df, a, [&](const dftu_lazyframe* lf) {
+                    return dftu_lazyframe_with_column(lf, "v_plus_1", expr);
+                });
+            run.check();
 
-        dftu_series* added = dftu_dataframe_column(via_registry, "v_plus_1");
-        REQUIRE(added != nullptr);
-        CHECK(i64_of(added)[0] == 11);
-        dftu_series_free(added);
-
-        dftu_dataframe_free(via_registry);
-        dftu_dataframe_free(via_direct);
-        dftu_lazyframe_free(direct);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
+            dftu_series* added =
+                dftu_dataframe_column(run.via_registry, "v_plus_1");
+            REQUIRE(added != nullptr);
+            CHECK(i64_of(added)[0] == 11);
+            dftu_series_free(added);
+        }
         dftu_expr_free(expr);
         dftu_dataframe_free(df);
     }
@@ -321,42 +272,24 @@ TEST_SUITE("lazy_ops") {
         REQUIRE(df != nullptr);
 
         {
-            check_kind_and_arity("dftu.lazy.head", 1);
-            dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-            dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
             OpArgs a;
             a.i64(1, 2);
-            dftu_dataframe* via_registry =
-                run_registry("dftu.lazy.head", lf1, a);
-            dftu_lazyframe* direct = dftu_lazyframe_head(lf2, 2);
-            REQUIRE(direct != nullptr);
-            dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-            check_same(via_registry, via_direct);
-            CHECK(dftu_dataframe_num_rows(via_registry) == 2);
-            dftu_dataframe_free(via_registry);
-            dftu_dataframe_free(via_direct);
-            dftu_lazyframe_free(direct);
-            dftu_lazyframe_free(lf1);
-            dftu_lazyframe_free(lf2);
+            const Compared run("dftu.lazy.head", df, a,
+                               [](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_head(lf, 2);
+                               });
+            run.check();
+            CHECK(dftu_dataframe_num_rows(run.via_registry) == 2);
         }
         {
-            check_kind_and_arity("dftu.lazy.tail", 1);
-            dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-            dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
             OpArgs a;
             a.i64(1, 2);
-            dftu_dataframe* via_registry =
-                run_registry("dftu.lazy.tail", lf1, a);
-            dftu_lazyframe* direct = dftu_lazyframe_tail(lf2, 2);
-            REQUIRE(direct != nullptr);
-            dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-            check_same(via_registry, via_direct);
-            CHECK(dftu_dataframe_num_rows(via_registry) == 2);
-            dftu_dataframe_free(via_registry);
-            dftu_dataframe_free(via_direct);
-            dftu_lazyframe_free(direct);
-            dftu_lazyframe_free(lf1);
-            dftu_lazyframe_free(lf2);
+            const Compared run("dftu.lazy.tail", df, a,
+                               [](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_tail(lf, 2);
+                               });
+            run.check();
+            CHECK(dftu_dataframe_num_rows(run.via_registry) == 2);
         }
 
         dftu_dataframe_free(df);
@@ -366,23 +299,15 @@ TEST_SUITE("lazy_ops") {
         dftu_dataframe* df = make_frame({1, 2, 3}, {10, 20, 30});
         REQUIRE(df != nullptr);
 
-        check_kind_and_arity("dftu.lazy.memory_budget", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
-        OpArgs a;
-        a.i64(1, 1024);
-        dftu_dataframe* via_registry =
-            run_registry("dftu.lazy.memory_budget", lf1, a);
-        dftu_lazyframe* direct = dftu_lazyframe_memory_budget(lf2, 1024);
-        REQUIRE(direct != nullptr);
-        dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-        check_same(via_registry, via_direct);
-
-        dftu_dataframe_free(via_registry);
-        dftu_dataframe_free(via_direct);
-        dftu_lazyframe_free(direct);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
+        {
+            OpArgs a;
+            a.i64(1, 1024);
+            const Compared run(
+                "dftu.lazy.memory_budget", df, a, [](const dftu_lazyframe* lf) {
+                    return dftu_lazyframe_memory_budget(lf, 1024);
+                });
+            run.check();
+        }
         dftu_dataframe_free(df);
     }
 
@@ -390,23 +315,16 @@ TEST_SUITE("lazy_ops") {
         dftu_dataframe* df = make_frame({1, 2, 3, 4}, {10, 20, 30, 40});
         REQUIRE(df != nullptr);
 
-        check_kind_and_arity("dftu.lazy.slice", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
-        OpArgs a;
-        a.i64(1, 1).i64(2, 2);
-        dftu_dataframe* via_registry = run_registry("dftu.lazy.slice", lf1, a);
-        dftu_lazyframe* direct = dftu_lazyframe_slice(lf2, 1, 2);
-        REQUIRE(direct != nullptr);
-        dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-        check_same(via_registry, via_direct);
-        CHECK(dftu_dataframe_num_rows(via_registry) == 2);
-
-        dftu_dataframe_free(via_registry);
-        dftu_dataframe_free(via_direct);
-        dftu_lazyframe_free(direct);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
+        {
+            OpArgs a;
+            a.i64(1, 1).i64(2, 2);
+            const Compared run("dftu.lazy.slice", df, a,
+                               [](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_slice(lf, 1, 2);
+                               });
+            run.check();
+            CHECK(dftu_dataframe_num_rows(run.via_registry) == 2);
+        }
         dftu_dataframe_free(df);
     }
 
@@ -415,23 +333,16 @@ TEST_SUITE("lazy_ops") {
         dftu_dataframe* df = make_frame({1, 2, 3, 4, 5}, {1, 2, 3, 4, 5});
         REQUIRE(df != nullptr);
 
-        check_kind_and_arity("dftu.lazy.sample", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
-        OpArgs a;
-        a.i64(1, 2).i64(2, 42);
-        dftu_dataframe* via_registry = run_registry("dftu.lazy.sample", lf1, a);
-        dftu_lazyframe* direct = dftu_lazyframe_sample(lf2, 2, 42);
-        REQUIRE(direct != nullptr);
-        dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-        check_same(via_registry, via_direct);
-        CHECK(dftu_dataframe_num_rows(via_registry) == 2);
-
-        dftu_dataframe_free(via_registry);
-        dftu_dataframe_free(via_direct);
-        dftu_lazyframe_free(direct);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
+        {
+            OpArgs a;
+            a.i64(1, 2).i64(2, 42);
+            const Compared run("dftu.lazy.sample", df, a,
+                               [](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_sample(lf, 2, 42);
+                               });
+            run.check();
+            CHECK(dftu_dataframe_num_rows(run.via_registry) == 2);
+        }
         dftu_dataframe_free(df);
     }
 
@@ -440,45 +351,27 @@ TEST_SUITE("lazy_ops") {
         REQUIRE(df != nullptr);
 
         {
-            check_kind_and_arity("dftu.lazy.select", 1);
-            dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-            dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
             const char* names[1] = {"v"};
             OpArgs a;
             a.strlist(1, {names, 1});
-            dftu_dataframe* via_registry =
-                run_registry("dftu.lazy.select", lf1, a);
-            dftu_lazyframe* direct = dftu_lazyframe_select(lf2, names, 1);
-            REQUIRE(direct != nullptr);
-            dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-            check_same(via_registry, via_direct);
-            CHECK(dftu_dataframe_num_columns(via_registry) == 1);
-            dftu_dataframe_free(via_registry);
-            dftu_dataframe_free(via_direct);
-            dftu_lazyframe_free(direct);
-            dftu_lazyframe_free(lf1);
-            dftu_lazyframe_free(lf2);
+            const Compared run("dftu.lazy.select", df, a,
+                               [&](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_select(lf, names, 1);
+                               });
+            run.check();
+            CHECK(dftu_dataframe_num_columns(run.via_registry) == 1);
         }
         {
-            check_kind_and_arity("dftu.lazy.rename", 1);
-            dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-            dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
             const char* names[2] = {"key", "val"};
             OpArgs a;
             a.strlist(1, {names, 2});
-            dftu_dataframe* via_registry =
-                run_registry("dftu.lazy.rename", lf1, a);
-            dftu_lazyframe* direct = dftu_lazyframe_rename(lf2, names, 2);
-            REQUIRE(direct != nullptr);
-            dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-            check_same(via_registry, via_direct);
-            CHECK(dftu_dataframe_column_name(via_registry, 0) ==
+            const Compared run("dftu.lazy.rename", df, a,
+                               [&](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_rename(lf, names, 2);
+                               });
+            run.check();
+            CHECK(dftu_dataframe_column_name(run.via_registry, 0) ==
                   dstd::String("key"));
-            dftu_dataframe_free(via_registry);
-            dftu_dataframe_free(via_direct);
-            dftu_lazyframe_free(direct);
-            dftu_lazyframe_free(lf1);
-            dftu_lazyframe_free(lf2);
         }
 
         dftu_dataframe_free(df);
@@ -492,25 +385,16 @@ TEST_SUITE("lazy_ops") {
 
         for (const char* name : {"dftu.lazy.unpivot", "dftu.lazy.melt"}) {
             INFO(name);
-            check_kind_and_arity(name, 1);
-            dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-            dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
             OpArgs a;
             a.strlist(1, {id_vars, 1});
             a.strlist(2, {value_vars, 1});
-            dftu_dataframe* via_registry = run_registry(name, lf1, a);
-            dftu_lazyframe* direct =
-                dstd::String(name) == "dftu.lazy.unpivot"
-                    ? dftu_lazyframe_unpivot(lf2, id_vars, 1, value_vars, 1)
-                    : dftu_lazyframe_melt(lf2, id_vars, 1, value_vars, 1);
-            REQUIRE(direct != nullptr);
-            dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-            check_same(via_registry, via_direct);
-            dftu_dataframe_free(via_registry);
-            dftu_dataframe_free(via_direct);
-            dftu_lazyframe_free(direct);
-            dftu_lazyframe_free(lf1);
-            dftu_lazyframe_free(lf2);
+            const Compared run(name, df, a, [&](const dftu_lazyframe* lf) {
+                return dstd::String(name) == "dftu.lazy.unpivot"
+                           ? dftu_lazyframe_unpivot(lf, id_vars, 1, value_vars,
+                                                    1)
+                           : dftu_lazyframe_melt(lf, id_vars, 1, value_vars, 1);
+            });
+            run.check();
         }
 
         dftu_dataframe_free(df);
@@ -522,24 +406,18 @@ TEST_SUITE("lazy_ops") {
         const char* keys[1] = {"k"};
         dftu_group_agg aggs[1] = {{"sum", "v", "v_sum"}};
 
-        check_kind_and_arity("dftu.lazy.group_by", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
         OpArgs a;
         a.strlist(1, {keys, 1});
         a.agglist(2, {aggs, 1});
-        dftu_dataframe* grouped_registry =
-            run_registry("dftu.lazy.group_by", lf1, a);
-        dftu_lazyframe* grouped_direct_lf =
-            dftu_lazyframe_group_by(lf2, keys, 1, aggs, 1);
-        REQUIRE(grouped_direct_lf != nullptr);
-        dftu_dataframe* grouped_direct =
-            dftu_lazyframe_collect(grouped_direct_lf, 0);
+        const Compared run(
+            "dftu.lazy.group_by", df, a, [&](const dftu_lazyframe* lf) {
+                return dftu_lazyframe_group_by(lf, keys, 1, aggs, 1);
+            });
 
         // group_by's output row order is not guaranteed, so sort both sides by
         // "k" before comparing.
-        dftu_lazyframe* sr = dftu_dataframe_lazy(grouped_registry);
-        dftu_lazyframe* sd = dftu_dataframe_lazy(grouped_direct);
+        dftu_lazyframe* sr = dftu_dataframe_lazy(run.via_registry);
+        dftu_lazyframe* sd = dftu_dataframe_lazy(run.via_direct);
         dftu_lazyframe* sr_sorted = dftu_lazyframe_sort_by(sr, "k", 0);
         dftu_lazyframe* sd_sorted = dftu_lazyframe_sort_by(sd, "k", 0);
         dftu_dataframe* out_r = dftu_lazyframe_collect(sr_sorted, 0);
@@ -553,11 +431,6 @@ TEST_SUITE("lazy_ops") {
         dftu_lazyframe_free(sd_sorted);
         dftu_lazyframe_free(sr);
         dftu_lazyframe_free(sd);
-        dftu_dataframe_free(grouped_registry);
-        dftu_dataframe_free(grouped_direct);
-        dftu_lazyframe_free(grouped_direct_lf);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
         dftu_dataframe_free(df);
     }
 
@@ -565,27 +438,19 @@ TEST_SUITE("lazy_ops") {
         dftu_dataframe* df = make_frame({3, 1, 2}, {30, 10, 20});
         REQUIRE(df != nullptr);
 
-        check_kind_and_arity("dftu.lazy.sort_by", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
-        OpArgs a;
-        a.str(1, "k").i32(2, 0).i32(3, 1);
-        dftu_dataframe* via_registry =
-            run_registry("dftu.lazy.sort_by", lf1, a);
-        dftu_lazyframe* direct = dftu_lazyframe_sort_by(lf2, "k", 0);
-        REQUIRE(direct != nullptr);
-        dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-        check_same(via_registry, via_direct);
-        dftu_series* kc = dftu_dataframe_column(via_registry, "k");
-        REQUIRE(kc != nullptr);
-        CHECK(i64_of(kc)[0] == 1);
-        dftu_series_free(kc);
-
-        dftu_dataframe_free(via_registry);
-        dftu_dataframe_free(via_direct);
-        dftu_lazyframe_free(direct);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
+        {
+            OpArgs a;
+            a.str(1, "k").i32(2, 0).i32(3, 1);
+            const Compared run("dftu.lazy.sort_by", df, a,
+                               [](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_sort_by(lf, "k", 0);
+                               });
+            run.check();
+            dftu_series* kc = dftu_dataframe_column(run.via_registry, "k");
+            REQUIRE(kc != nullptr);
+            CHECK(i64_of(kc)[0] == 1);
+            dftu_series_free(kc);
+        }
         dftu_dataframe_free(df);
     }
 
@@ -593,23 +458,16 @@ TEST_SUITE("lazy_ops") {
         dftu_dataframe* df = make_frame({1, 2, 3, 4}, {40, 10, 30, 20});
         REQUIRE(df != nullptr);
 
-        check_kind_and_arity("dftu.lazy.topk", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
-        OpArgs a;
-        a.str(1, "v").i64(2, 2).i32(3, 1);
-        dftu_dataframe* via_registry = run_registry("dftu.lazy.topk", lf1, a);
-        dftu_lazyframe* direct = dftu_lazyframe_topk(lf2, "v", 2, 1);
-        REQUIRE(direct != nullptr);
-        dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-        check_same(via_registry, via_direct);
-        CHECK(dftu_dataframe_num_rows(via_registry) == 2);
-
-        dftu_dataframe_free(via_registry);
-        dftu_dataframe_free(via_direct);
-        dftu_lazyframe_free(direct);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
+        {
+            OpArgs a;
+            a.str(1, "v").i64(2, 2).i32(3, 1);
+            const Compared run("dftu.lazy.topk", df, a,
+                               [](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_topk(lf, "v", 2, 1);
+                               });
+            run.check();
+            CHECK(dftu_dataframe_num_rows(run.via_registry) == 2);
+        }
         dftu_dataframe_free(df);
     }
 
@@ -617,23 +475,15 @@ TEST_SUITE("lazy_ops") {
         dftu_dataframe* df = make_frame({1, 2}, {10, 20});
         REQUIRE(df != nullptr);
 
-        check_kind_and_arity("dftu.lazy.pivot", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
-        OpArgs a;
-        a.str(1, "k").str(2, "k").str(3, "v").str(4, "sum");
-        dftu_dataframe* via_registry = run_registry("dftu.lazy.pivot", lf1, a);
-        dftu_lazyframe* direct =
-            dftu_lazyframe_pivot(lf2, "k", "k", "v", "sum");
-        REQUIRE(direct != nullptr);
-        dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-        check_same(via_registry, via_direct);
-
-        dftu_dataframe_free(via_registry);
-        dftu_dataframe_free(via_direct);
-        dftu_lazyframe_free(direct);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
+        {
+            OpArgs a;
+            a.str(1, "k").str(2, "k").str(3, "v").str(4, "sum");
+            const Compared run(
+                "dftu.lazy.pivot", df, a, [](const dftu_lazyframe* lf) {
+                    return dftu_lazyframe_pivot(lf, "k", "k", "v", "sum");
+                });
+            run.check();
+        }
         dftu_dataframe_free(df);
     }
 
@@ -641,29 +491,21 @@ TEST_SUITE("lazy_ops") {
         dftu_dataframe* df = make_frame({1, 2, 3}, {10, 20, 30});
         REQUIRE(df != nullptr);
 
-        check_kind_and_arity("dftu.lazy.filter_mask", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
         const std::uint8_t mask_bits = 0b101;  // rows 0 and 2 set.
         dftu_series* mask =
             dftu_series_new_flat(DFTU_TYPE_BOOL, &mask_bits, 3, nullptr);
         REQUIRE(mask != nullptr);
-        OpArgs a;
-        a.series(1, mask);
-        dftu_dataframe* via_registry =
-            run_registry("dftu.lazy.filter_mask", lf1, a);
-        dftu_lazyframe* direct = dftu_lazyframe_filter_mask(lf2, mask);
-        REQUIRE(direct != nullptr);
-        dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-        check_same(via_registry, via_direct);
-        CHECK(dftu_dataframe_num_rows(via_registry) == 2);
-
+        {
+            OpArgs a;
+            a.series(1, mask);
+            const Compared run("dftu.lazy.filter_mask", df, a,
+                               [&](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_filter_mask(lf, mask);
+                               });
+            run.check();
+            CHECK(dftu_dataframe_num_rows(run.via_registry) == 2);
+        }
         dftu_series_free(mask);
-        dftu_dataframe_free(via_registry);
-        dftu_dataframe_free(via_direct);
-        dftu_lazyframe_free(direct);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
         dftu_dataframe_free(df);
     }
 
@@ -671,32 +513,25 @@ TEST_SUITE("lazy_ops") {
         dftu_dataframe* df = make_frame({2, 1, 1}, {20, 30, 10});
         REQUIRE(df != nullptr);
 
-        check_kind_and_arity("dftu.lazy.sort_by_multi", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
-        const char* by[2] = {"k", "v"};
-        OpArgs a;
-        a.strlist(1, {by, 2}).i32(2, 0).i32(3, 1);
-        dftu_dataframe* via_registry =
-            run_registry("dftu.lazy.sort_by_multi", lf1, a);
-        dftu_lazyframe* direct = dftu_lazyframe_sort_by_multi(lf2, by, 2, 0);
-        REQUIRE(direct != nullptr);
-        dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-        check_same(via_registry, via_direct);
-        dftu_series* kc = dftu_dataframe_column(via_registry, "k");
-        dftu_series* vc = dftu_dataframe_column(via_registry, "v");
-        REQUIRE(kc != nullptr);
-        REQUIRE(vc != nullptr);
-        CHECK(i64_of(kc)[0] == 1);
-        CHECK(i64_of(vc)[0] == 10);
-        dftu_series_free(kc);
-        dftu_series_free(vc);
-
-        dftu_dataframe_free(via_registry);
-        dftu_dataframe_free(via_direct);
-        dftu_lazyframe_free(direct);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
+        {
+            const char* by[2] = {"k", "v"};
+            OpArgs a;
+            a.strlist(1, {by, 2}).i32(2, 0).i32(3, 1);
+            const Compared run("dftu.lazy.sort_by_multi", df, a,
+                               [&](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_sort_by_multi(lf, by,
+                                                                       2, 0);
+                               });
+            run.check();
+            dftu_series* kc = dftu_dataframe_column(run.via_registry, "k");
+            dftu_series* vc = dftu_dataframe_column(run.via_registry, "v");
+            REQUIRE(kc != nullptr);
+            REQUIRE(vc != nullptr);
+            CHECK(i64_of(kc)[0] == 1);
+            CHECK(i64_of(vc)[0] == 10);
+            dftu_series_free(kc);
+            dftu_series_free(vc);
+        }
         dftu_dataframe_free(df);
     }
 
@@ -704,30 +539,23 @@ TEST_SUITE("lazy_ops") {
         dftu_dataframe* df = make_frame({1, 2, 3, 4}, {10, 20, 30, 40});
         REQUIRE(df != nullptr);
 
-        check_kind_and_arity("dftu.lazy.take", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
-        const std::int64_t idx[3] = {2, 0, 0};
-        OpArgs a;
-        a.i64list(1, idx);
-        dftu_dataframe* via_registry = run_registry("dftu.lazy.take", lf1, a);
-        dftu_lazyframe* direct = dftu_lazyframe_take(lf2, idx, 3);
-        REQUIRE(direct != nullptr);
-        dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-        check_same(via_registry, via_direct);
-        CHECK(dftu_dataframe_num_rows(via_registry) == 3);
-        dftu_series* kc = dftu_dataframe_column(via_registry, "k");
-        REQUIRE(kc != nullptr);
-        CHECK(i64_of(kc)[0] == 3);
-        CHECK(i64_of(kc)[1] == 1);
-        CHECK(i64_of(kc)[2] == 1);
-        dftu_series_free(kc);
-
-        dftu_dataframe_free(via_registry);
-        dftu_dataframe_free(via_direct);
-        dftu_lazyframe_free(direct);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
+        {
+            const std::int64_t idx[3] = {2, 0, 0};
+            OpArgs a;
+            a.i64list(1, idx);
+            const Compared run("dftu.lazy.take", df, a,
+                               [&](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_take(lf, idx, 3);
+                               });
+            run.check();
+            CHECK(dftu_dataframe_num_rows(run.via_registry) == 3);
+            dftu_series* kc = dftu_dataframe_column(run.via_registry, "k");
+            REQUIRE(kc != nullptr);
+            CHECK(i64_of(kc)[0] == 3);
+            CHECK(i64_of(kc)[1] == 1);
+            CHECK(i64_of(kc)[2] == 1);
+            dftu_series_free(kc);
+        }
         dftu_dataframe_free(df);
     }
 
@@ -736,31 +564,23 @@ TEST_SUITE("lazy_ops") {
         dftu_dataframe* df = make_frame({0, 1, 2, 10, 11}, {1, 2, 3, 4, 5});
         REQUIRE(df != nullptr);
 
-        check_kind_and_arity("dftu.lazy.group_by_dynamic", 1);
-        dftu_lazyframe* lf1 = dftu_dataframe_lazy(df);
-        dftu_lazyframe* lf2 = dftu_dataframe_lazy(df);
-        dftu_group_agg aggs[1] = {{"sum", "v", "v_sum"}};
-        OpArgs a;
-        a.str(1, "k")
-            .i64(2, 10)
-            .i64(3, 10)
-            .agglist(4, {aggs, 1})
-            .i64(5, 0)
-            .i32(6, 0);
-        dftu_dataframe* via_registry =
-            run_registry("dftu.lazy.group_by_dynamic", lf1, a);
-        dftu_lazyframe* direct =
-            dftu_lazyframe_group_by_dynamic(lf2, "k", 10, 10, aggs, 1, 0, 0);
-        REQUIRE(direct != nullptr);
-        dftu_dataframe* via_direct = dftu_lazyframe_collect(direct, 0);
-        check_same(via_registry, via_direct);
-        CHECK(dftu_dataframe_num_rows(via_registry) == 2);
-
-        dftu_dataframe_free(via_registry);
-        dftu_dataframe_free(via_direct);
-        dftu_lazyframe_free(direct);
-        dftu_lazyframe_free(lf1);
-        dftu_lazyframe_free(lf2);
+        {
+            dftu_group_agg aggs[1] = {{"sum", "v", "v_sum"}};
+            OpArgs a;
+            a.str(1, "k")
+                .i64(2, 10)
+                .i64(3, 10)
+                .agglist(4, {aggs, 1})
+                .i64(5, 0)
+                .i32(6, 0);
+            const Compared run("dftu.lazy.group_by_dynamic", df, a,
+                               [&](const dftu_lazyframe* lf) {
+                                   return dftu_lazyframe_group_by_dynamic(
+                                       lf, "k", 10, 10, aggs, 1, 0, 0);
+                               });
+            run.check();
+            CHECK(dftu_dataframe_num_rows(run.via_registry) == 2);
+        }
         dftu_dataframe_free(df);
     }
 

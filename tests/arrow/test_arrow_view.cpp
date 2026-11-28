@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/string_view_put.h>
 #include <dftracer/utils/arrow/ipc.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -18,34 +19,12 @@ namespace {
 
 /// A VIEW column over two blobs: row 0 is inline, rows 1 and 2 out of line.
 /// The IPC writer must write the values, not the 16-byte views.
-struct ViewFixture {
-    dstd::String blob_a = "a value longer than twelve";
-    dstd::String blob_b = "zz another long value here";
-    std::uint8_t views[3 * 16] = {};
+struct ViewFixture : ViewBlobs {
     std::uint8_t validity = 0b0000'0111;
-    const void* bufs[2] = {blob_a.data(), blob_b.data()};
-    std::int64_t sizes[2] = {static_cast<std::int64_t>(blob_a.size()),
-                             static_cast<std::int64_t>(blob_b.size())};
 
-    static void put(std::uint8_t* v, dstd::StringView s, std::int32_t index,
-                    std::int32_t offset) {
-        const auto size = static_cast<std::int32_t>(s.size());
-        std::memset(v, 0, 16);
-        std::memcpy(v, &size, 4);
-        if (size <= 12) {
-            std::memcpy(v + 4, s.data(), s.size());
-        } else {
-            std::memcpy(v + 4, s.data(), 4);
-            std::memcpy(v + 8, &index, 4);
-            std::memcpy(v + 12, &offset, 4);
-        }
-    }
-
-    ViewFixture() {
-        put(views, "short", 0, 0);
-        put(views + 16, blob_a, 0, 0);
-        put(views + 32, blob_b, 1, 0);
-    }
+    ViewFixture()
+        : ViewBlobs("a value longer than twelve",
+                    "zz another long value here") {}
 
     Series make() const {
         return Series{dftu_series_new_string_view(DFTU_TYPE_STRING, views, 3,

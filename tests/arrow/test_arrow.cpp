@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <arrow/arrow_helpers.h>
+#include <dataframe/frame_values.h>
+#include <dataframe/string_view_put.h>
 #include <dftracer/utils/arrow/arrow.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -23,41 +25,16 @@ namespace {
 constexpr const char* VIEW_LONG_A = "a string longer than twelve bytes";
 constexpr const char* VIEW_LONG_B = "another quite long string value";
 
-struct ViewFixture {
-    std::uint8_t views[4 * 16] = {};
+struct ViewFixture : ViewBlobs {
     std::uint8_t validity = 0b0111;
-    dstd::String blob_a = VIEW_LONG_A;
-    dstd::String blob_b = VIEW_LONG_B;
-    const void* bufs[2] = {blob_a.data(), blob_b.data()};
-    std::int64_t sizes[2] = {static_cast<std::int64_t>(blob_a.size()),
-                             static_cast<std::int64_t>(blob_b.size())};
     int released = 0;
 
     static void release(void* ctx) {
         ++static_cast<ViewFixture*>(ctx)->released;
     }
 
-    void put(int row, dstd::StringView s, std::int32_t index,
-             std::int32_t offset) {
-        std::uint8_t* v = views + row * 16;
-        const auto size = static_cast<std::int32_t>(s.size());
-        std::memset(v, 0, 16);
-        std::memcpy(v, &size, 4);
-        if (size <= 12) {
-            std::memcpy(v + 4, s.data(), s.size());
-        } else {
-            std::memcpy(v + 4, s.data(), 4);
-            std::memcpy(v + 8, &index, 4);
-            std::memcpy(v + 12, &offset, 4);
-        }
-    }
-
     // rows: "short", VIEW_LONG_A, VIEW_LONG_B, null
-    ViewFixture() {
-        put(0, "short", 0, 0);
-        put(1, blob_a, 0, 0);
-        put(2, blob_b, 1, 0);
-    }
+    ViewFixture() : ViewBlobs(VIEW_LONG_A, VIEW_LONG_B) {}
 
     Series make(TypeId type = TypeId::String) {
         return Series{dftu_series_new_string_view(static_cast<dftu_dtype>(type),
@@ -212,12 +189,12 @@ TEST_SUITE("dataframe_arrow_public") {
         dstd::Vector<std::int64_t> ints = {1, 2, 3};
         dstd::Vector<double> reals = {1.5, 2.5, 3.5};
 
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"id", "value"});
-        df.columns.push_back(Series::flat_i64(
-            ints.data(), static_cast<std::int64_t>(ints.size())));
-        df.columns.push_back(Series::flat_f64(
-            reals.data(), static_cast<std::int64_t>(reals.size())));
+        DataFrame df = test_types::frame(
+            {"id", "value"},
+            Series::flat_i64(ints.data(),
+                             static_cast<std::int64_t>(ints.size())),
+            Series::flat_f64(reals.data(),
+                             static_cast<std::int64_t>(reals.size())));
 
         arrow::Batch a = test_types::exported(df);
         CHECK(a.is_valid());
@@ -384,24 +361,21 @@ TEST_SUITE("dataframe_arrow_public") {
     }
 
     TEST_CASE("the IPC writer takes a dictionary column") {
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"s"});
-        df.columns.push_back(
-            Series::strings(dftu_utils_test::span_of<dstd::StringView>(
-                                {"a", "b", "a", "a"}))
-                .dictionary_encode());
+        DataFrame df = test_types::frame(
+            {"s"}, Series::strings(dftu_utils_test::span_of<dstd::StringView>(
+                                       {"a", "b", "a", "a"}))
+                       .dictionary_encode());
         auto bytes = test_types::export_ipc(df);
         CHECK_FALSE(bytes.empty());
     }
 
     TEST_CASE("an IPC stream round-trips a frame") {
         const std::uint64_t ts[3] = {500, 501, 502};
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"cat", "ts"});
-        df.columns.push_back(
+        DataFrame df = test_types::frame(
+            {"cat", "ts"},
             Series::strings(dftu_utils_test::span_of<dstd::StringView>(
-                {"STDIO", "STDIO", "STDIO"})));
-        df.columns.push_back(Series::flat(TypeId::Uint64, ts, 3));
+                {"STDIO", "STDIO", "STDIO"})),
+            Series::flat(TypeId::Uint64, ts, 3));
         auto bytes = test_types::export_ipc(df);
         DataFrame back = test_types::import_ipc(bytes);
         REQUIRE(back.columns.size() == 2);

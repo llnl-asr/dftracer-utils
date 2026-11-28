@@ -1655,9 +1655,7 @@ Status Reservation::grow(std::size_t bytes) noexcept {
     }
     Reservation extra = pool_->reserve(bytes);
     if (!extra) return extra.status();
-    bytes_ += extra.bytes_;
-    extra.pool_ = nullptr;
-    extra.bytes_ = 0;
+    take_from(extra, extra.bytes_);
     return Status::Ok;
 }
 
@@ -1667,9 +1665,7 @@ Status Reservation::try_grow(std::size_t bytes) noexcept {
     }
     Reservation extra = pool_->try_reserve(bytes);
     if (!extra) return extra.status();
-    bytes_ += extra.bytes_;
-    extra.pool_ = nullptr;
-    extra.bytes_ = 0;
+    take_from(extra, extra.bytes_);
     return Status::Ok;
 }
 

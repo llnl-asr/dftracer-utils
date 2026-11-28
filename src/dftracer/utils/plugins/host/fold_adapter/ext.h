@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg_spill.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -12,6 +13,7 @@
 #include <dftracer/utils/plugins/host/host_status.h>
 #include <dftracer/utils/plugins/host/plugin_library.h>
 #include <dftracer/utils/plugins/host/plugin_memory.h>
+#include <dftracer/utils/plugins/host/reserved_names.h>
 
 #include <cstdint>
 #include <string>
@@ -44,6 +46,47 @@ inline dstd::StringView resolve_id(dftracer::utils::dstd::StringIntern& intern,
         id >= dftracer::utils::dstd::StringIntern::FAST_CAPACITY)
         return {};
     return intern.resolve(id);
+}
+
+/// The failure of a register call a plugin makes at scan time, which the host
+/// refuses for every kind of entry: it must register in its factory.
+inline dftu_status refuse_scan_time_register(::dftu_ctx* ctx,
+                                             dstd::StringView kind,
+                                             dstd::StringView name) {
+    return host_fail(
+        ctx, DFTU_E_UNSUPPORTED,
+        dstd::fmt<"{} '{}' refused: register from the plugin factory, which "
+                  "runs before the scan; the scan-time host does not register "
+                  "{}s">(kind, name.data() ? name : dstd::StringView("(null)"),
+                         kind));
+}
+
+/// The failure of a registry that refused `name`.
+inline dftu_status refuse_registration(::dftu_ctx* ctx, dstd::StringView kind,
+                                       dstd::StringView name,
+                                       const dstd::Error& error) {
+    return host_fail(
+        ctx, common::to_status(error.condition()),
+        dstd::fmt<"{} '{}' refused: {}">(kind, name, error.message()));
+}
+
+/// Calls `add()` when `name` is in the namespace of `plugin`, and gives the
+/// failure of either step to the plugin.
+template <class Add>
+dftu_status register_in_plugin_namespace(::dftu_ctx* ctx, dstd::StringView kind,
+                                         dstd::StringView plugin,
+                                         dstd::StringView name, Add add) {
+    if (!name_in_plugin_namespace(name, plugin)) {
+        return host_fail(
+            ctx, DFTU_E_INVALID,
+            dstd::fmt<"{} '{}' refused: a {} name must be '{}' or "
+                      "'{}.<name>'; the bare and 'dftu.' namespaces belong to "
+                      "the host">(kind, name, kind, plugin, plugin));
+    }
+    auto registered = add();
+    if (!registered)
+        return refuse_registration(ctx, kind, name, registered.error());
+    return DFTU_OK;
 }
 
 namespace detail {

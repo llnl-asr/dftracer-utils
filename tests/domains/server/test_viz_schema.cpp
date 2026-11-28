@@ -20,6 +20,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <doctest/doctest.h>
+#include <domains/server/viz_serve.h>
 #include <simdjson.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -31,6 +32,7 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::domains::server;
+using namespace dftracer::utils::domains::server::viz_test;
 
 namespace {
 
@@ -70,59 +72,6 @@ void register_schemas() {
     for (const char* spec : {WEBLOG_SCHEMA, OTEL_SCHEMA, TWIN_SCHEMA})
         dftu_utils_test::ok_ref(
             trace::index::register_schema(spec, "test_viz_schema"));
-}
-
-void write_gz(const dstd::Path& path, dstd::StringView content) {
-    fileio::compress::GzipMemberCompressor comp;
-    auto member = comp.compress_member(content.data(), content.size());
-    REQUIRE(member.has_value());
-    dftu_utils_test::FileOut ofs(path);
-    ofs.write(reinterpret_cast<const char*>(member->data()),
-              static_cast<std::streamsize>(member->size()));
-}
-
-struct Served {
-    explicit Served(dstd::StringView name) : dir(dstd::String(name)) {}
-    dftu_utils_test::ScopedTestDir dir;
-    dstd::UniquePtr<TraceIndex> index;
-    Router router;
-};
-
-// A server over `content`, written as the one trace file of a fresh
-// directory. Discovery lists .pfw.gz files only.
-dstd::UniquePtr<Served> serve(dstd::StringView name, dstd::StringView content) {
-    auto s = dstd::make_unique<Served>(name);
-    write_gz(s->dir.path() / "trace.pfw.gz", content);
-    s->index = dstd::make_unique<TraceIndex>(dstd::String(s->dir.str()),
-                                             dstd::String(s->dir.file("idx")));
-    Runtime rt(4);
-    auto task = coro::with_scope(
-        [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
-            co_return co_await s->index->initialize();
-        });
-    dftu_utils_test::ok(rt.submit(std::move(task), "setup").wait());
-    rt.shutdown();
-    REQUIRE(s->index->file_count() == 1);
-    domains::server::register_trace_api(s->router, *s->index);
-    domains::server::register_viz_api(s->router, *s->index);
-    return s;
-}
-
-dstd::String get(Served& s, dstd::StringView target) {
-    HttpRequest req;
-    req.method = "GET";
-    req.path = target;
-    dstd::String body;
-    Runtime rt(4);
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        HttpResponse resp = co_await s.router.handle(req);
-        CHECK_MESSAGE(resp.status_code == 200, target, ": ", resp.body);
-        body = resp.body;
-        co_return;
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), "get").wait());
-    rt.shutdown();
-    return body;
 }
 
 dstd::String file_of(Served& s) {
@@ -251,7 +200,7 @@ dstd::Map<dstd::String, dstd::Pair<std::uint64_t, double>> stat_rows(
 TEST_SUITE("viz_schema") {
     TEST_CASE("a web log serves through its record schema") {
         register_schemas();
-        auto s = serve("viz_schema_web", weblog());
+        auto s = serve("viz_schema_web", weblog(), true);
         CHECK(s->index->record_schema().id == "srv_weblog");
 
         simdjson::dom::parser p;
@@ -353,7 +302,7 @@ TEST_SUITE("viz_schema") {
 
     TEST_CASE("nested nanosecond spans serve through their record schema") {
         register_schemas();
-        auto s = serve("viz_schema_otel", otel());
+        auto s = serve("viz_schema_otel", otel(), true);
         CHECK(s->index->record_schema().id == "srv_otel");
 
         simdjson::dom::parser p;
@@ -390,7 +339,7 @@ TEST_SUITE("viz_schema") {
     TEST_CASE("nested nanosecond spans nest into a call tree" *
               doctest::may_fail()) {
         register_schemas();
-        auto s = serve("viz_schema_otel_tree", otel());
+        auto s = serve("viz_schema_otel_tree", otel(), true);
         simdjson::dom::parser p;
         auto tree = p.parse(simdjson::padded_string(get(
                                 *s, "/api/viz/calltree?begin=0&end=10000000")))
@@ -416,43 +365,23 @@ TEST_SUITE("viz_schema") {
     TEST_CASE("the columns endpoint refuses files of two record schemas") {
         register_schemas();
         auto s = dstd::make_unique<Served>("viz_schema_mixed");
-        write_gz(s->dir.path() / "a.pfw.gz", twin_dftracer());
-        write_gz(s->dir.path() / "b.pfw.gz", twin_generic());
-        s->index = dstd::make_unique<TraceIndex>(
-            dstd::String(s->dir.str()), dstd::String(s->dir.file("idx")));
-        Runtime rt(4);
-        auto task = coro::with_scope(
-            [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
-                co_return co_await s->index->initialize();
-            });
-        dftu_utils_test::ok(rt.submit(std::move(task), "setup").wait());
-        rt.shutdown();
+        gzip_member_helpers::write_single_member(s->dir.path() / "a.pfw.gz",
+                                                 twin_dftracer());
+        gzip_member_helpers::write_single_member(s->dir.path() / "b.pfw.gz",
+                                                 twin_generic());
+        s->index = index_over(s->dir.path());
         REQUIRE(s->index->file_count() == 2);
-        domains::server::register_viz_api(s->router, *s->index);
+        register_viz_api(s->router, *s->index);
 
-        HttpRequest req;
-        req.method = "GET";
-        req.path = "/api/viz/columns";
-        Runtime rt2(4);
-        int status = 0;
-        dstd::String body;
-        auto get_task =
-            coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-                HttpResponse resp = co_await s->router.handle(req);
-                status = resp.status_code;
-                body = resp.body;
-                co_return;
-            });
-        dftu_utils_test::ok(rt2.submit(std::move(get_task), "get").wait());
-        rt2.shutdown();
-        CHECK(status == 400);
-        CHECK(body.find("one record schema") != dstd::String::npos);
+        const HttpResponse resp = respond(s->router, "/api/viz/columns");
+        CHECK(resp.status_code == 400);
+        CHECK(resp.body.find("one record schema") != dstd::String::npos);
     }
 
     TEST_CASE("a trace served as dftracer and as generic records agree") {
         register_schemas();
-        auto dft = serve("viz_schema_dft", twin_dftracer());
-        auto gen = serve("viz_schema_gen", twin_generic());
+        auto dft = serve("viz_schema_dft", twin_dftracer(), true);
+        auto gen = serve("viz_schema_gen", twin_generic(), true);
         CHECK(dft->index->record_schema().id == "dftracer");
         CHECK(gen->index->record_schema().id == "srv_twin");
         CHECK(dft->index->global_min_timestamp_us() ==

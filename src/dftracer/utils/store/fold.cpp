@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/little_endian.h>
+#include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/store/fold.h>
 
 #include <cstddef>
@@ -8,14 +9,10 @@
 namespace dftracer::utils::store::engine {
 namespace {
 
-const std::uint8_t* byte_data(dstd::ByteView bytes) {
-    return reinterpret_cast<const std::uint8_t*>(bytes.data());
-}
-
 void copy_value(dstd::ByteView value, dstd::Vector<std::uint8_t>& out) {
     out.clear();
     if (value.empty()) return;
-    const auto* begin = byte_data(value);
+    const auto* begin = data_of(value);
     out.insert(out.end(), begin, begin + value.size());
 }
 
@@ -24,7 +21,7 @@ bool numeric(dstd::ByteView accumulated, dstd::ByteView value) {
 }
 
 std::uint64_t bits_of(dstd::ByteView value) {
-    return dftracer::utils::dstd::read_u64_le(byte_data(value));
+    return dftracer::utils::dstd::read_u64_le(data_of(value));
 }
 
 void store_bits(std::uint64_t bits, dstd::Vector<std::uint8_t>& out) {
@@ -41,69 +38,64 @@ double double_of(dstd::ByteView value) {
     return dftracer::utils::dstd::bits_double(bits_of(value));
 }
 
-void fold_sum_i64(dstd::ByteView accumulated, dstd::ByteView value,
-                  dstd::Vector<std::uint8_t>& out) {
+template <typename Combine>
+void fold_numeric(dstd::ByteView accumulated, dstd::ByteView value,
+                  dstd::Vector<std::uint8_t>& out, Combine combine) {
     if (!numeric(accumulated, value)) {
         copy_value(accumulated, out);
         return;
     }
+    store_bits(combine(accumulated, value), out);
+}
+
+void fold_sum_i64(dstd::ByteView accumulated, dstd::ByteView value,
+                  dstd::Vector<std::uint8_t>& out) {
     // Wrapping, so a sum that overflows is still a defined 8-byte number.
-    store_bits(bits_of(accumulated) + bits_of(value), out);
+    fold_numeric(accumulated, value, out,
+                 [](dstd::ByteView a, dstd::ByteView v) {
+                     return bits_of(a) + bits_of(v);
+                 });
 }
 
 void fold_sum_f64(dstd::ByteView accumulated, dstd::ByteView value,
                   dstd::Vector<std::uint8_t>& out) {
-    if (!numeric(accumulated, value)) {
-        copy_value(accumulated, out);
-        return;
-    }
-    store_bits(dftracer::utils::dstd::double_bits(double_of(accumulated) +
-                                                  double_of(value)),
-               out);
+    fold_numeric(accumulated, value, out,
+                 [](dstd::ByteView a, dstd::ByteView v) {
+                     return dftracer::utils::dstd::double_bits(double_of(a) +
+                                                               double_of(v));
+                 });
 }
 
 void fold_min_i64(dstd::ByteView accumulated, dstd::ByteView value,
                   dstd::Vector<std::uint8_t>& out) {
-    if (!numeric(accumulated, value)) {
-        copy_value(accumulated, out);
-        return;
-    }
-    store_bits(signed_of(value) < signed_of(accumulated) ? bits_of(value)
-                                                         : bits_of(accumulated),
-               out);
+    fold_numeric(
+        accumulated, value, out, [](dstd::ByteView a, dstd::ByteView v) {
+            return signed_of(v) < signed_of(a) ? bits_of(v) : bits_of(a);
+        });
 }
 
 void fold_max_i64(dstd::ByteView accumulated, dstd::ByteView value,
                   dstd::Vector<std::uint8_t>& out) {
-    if (!numeric(accumulated, value)) {
-        copy_value(accumulated, out);
-        return;
-    }
-    store_bits(signed_of(value) > signed_of(accumulated) ? bits_of(value)
-                                                         : bits_of(accumulated),
-               out);
+    fold_numeric(
+        accumulated, value, out, [](dstd::ByteView a, dstd::ByteView v) {
+            return signed_of(v) > signed_of(a) ? bits_of(v) : bits_of(a);
+        });
 }
 
 void fold_min_f64(dstd::ByteView accumulated, dstd::ByteView value,
                   dstd::Vector<std::uint8_t>& out) {
-    if (!numeric(accumulated, value)) {
-        copy_value(accumulated, out);
-        return;
-    }
-    store_bits(double_of(value) < double_of(accumulated) ? bits_of(value)
-                                                         : bits_of(accumulated),
-               out);
+    fold_numeric(
+        accumulated, value, out, [](dstd::ByteView a, dstd::ByteView v) {
+            return double_of(v) < double_of(a) ? bits_of(v) : bits_of(a);
+        });
 }
 
 void fold_max_f64(dstd::ByteView accumulated, dstd::ByteView value,
                   dstd::Vector<std::uint8_t>& out) {
-    if (!numeric(accumulated, value)) {
-        copy_value(accumulated, out);
-        return;
-    }
-    store_bits(double_of(value) > double_of(accumulated) ? bits_of(value)
-                                                         : bits_of(accumulated),
-               out);
+    fold_numeric(
+        accumulated, value, out, [](dstd::ByteView a, dstd::ByteView v) {
+            return double_of(v) > double_of(a) ? bits_of(v) : bits_of(a);
+        });
 }
 
 void fold_last(dstd::ByteView /*accumulated*/, dstd::ByteView value,
@@ -116,7 +108,7 @@ void fold_concat(dstd::ByteView accumulated, dstd::ByteView value,
     out.clear();
     for (const dstd::ByteView part : {accumulated, value}) {
         if (part.empty()) continue;
-        const auto* begin = byte_data(part);
+        const auto* begin = data_of(part);
         out.insert(out.end(), begin, begin + part.size());
     }
 }

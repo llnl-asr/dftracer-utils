@@ -25,15 +25,16 @@ coro::CoroTask<void> fail_void(dstd::SharedPtr<int> token) {
     (void)token;
 }
 
-}  // namespace
-
-TEST_CASE("a failed typed task frees its frame once the caller drops it") {
+/// Submits the failing task that @p make gives, and checks that its frame,
+/// which holds the token, is gone after the handle drops and the runtime ends.
+template <class Make>
+void check_failed_task_frees(Make make) {
     Runtime rt;
     dstd::WeakPtr<int> watch;
     {
         auto token = dstd::make_shared<int>(1);
         watch = token;
-        auto handle = rt.submit(fail_int(std::move(token)));
+        auto handle = rt.submit(make(std::move(token)));
         const auto result = handle.get();
         REQUIRE_FALSE(result.has_value());
         CHECK(dstd::String(result.error().message()) == "task failed");
@@ -42,17 +43,12 @@ TEST_CASE("a failed typed task frees its frame once the caller drops it") {
     CHECK(watch.expired());
 }
 
+}  // namespace
+
+TEST_CASE("a failed typed task frees its frame once the caller drops it") {
+    check_failed_task_frees(fail_int);
+}
+
 TEST_CASE("a failed untyped task frees its frame at shutdown") {
-    Runtime rt;
-    dstd::WeakPtr<int> watch;
-    {
-        auto token = dstd::make_shared<int>(1);
-        watch = token;
-        auto handle = rt.submit(fail_void(std::move(token)));
-        const auto result = handle.get();
-        REQUIRE_FALSE(result.has_value());
-        CHECK(dstd::String(result.error().message()) == "task failed");
-    }
-    rt.shutdown();
-    CHECK(watch.expired());
+    check_failed_task_frees(fail_void);
 }

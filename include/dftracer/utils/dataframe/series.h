@@ -199,19 +199,7 @@ class Series {
     /// contiguous Arrow buffer, without the intermediate std::string vector the
     /// overload above builds.
     static Series strings(dstd::Span<const dstd::StringView> values) {
-        dstd::Vector<std::int32_t> offsets(values.size() + 1, 0);
-        std::size_t total = 0;
-        for (const auto& v : values) total += v.size();
-        check_string_bytes(total);
-        dstd::String data;
-        data.reserve(total);
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            data.append(values[i].data(), values[i].size());
-            offsets[i + 1] = static_cast<std::int32_t>(data.size());
-        }
-        return Series{dftu_series_new_string(
-            static_cast<dftu_dtype>(TypeId::String), offsets.data(),
-            data.data(), static_cast<std::int64_t>(values.size()), nullptr)};
+        return strings(values, nullptr);
     }
 
     /// Build a FLAT String column with a validity bitmap (Arrow layout, 1 =

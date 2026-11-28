@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/list_helpers.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/runtime_mixin.h>
 #include <dftracer/utils/python/core/seq_helpers.h>
@@ -70,12 +71,8 @@ static PyObject *tables_among_traces_fn(PyObject * /*self*/, PyObject *arg) {
         })) {
         return NULL;
     }
-    PyObject *out = PyList_New(static_cast<Py_ssize_t>(skip.size()));
-    if (!out) return NULL;
-    for (std::size_t i = 0; i < skip.size(); ++i)
-        PyList_SET_ITEM(out, static_cast<Py_ssize_t>(i),
-                        PyBool_FromLong(skip[i]));
-    return out;
+    return list_from(skip,
+                     [](std::uint8_t flag) { return PyBool_FromLong(flag); });
 }
 
 static PyObject *scan_files_fn(PyObject * /*self*/, PyObject *args,
@@ -148,18 +145,10 @@ static PyObject *scan_files_fn(PyObject * /*self*/, PyObject *args,
         return NULL;
     }
 
-    PyObject *out = PyList_New(static_cast<Py_ssize_t>(entries.size()));
-    if (!out) return NULL;
-    for (std::size_t i = 0; i < entries.size(); ++i) {
-        PyObject *t = Py_BuildValue("(sn)", entries[i].path.c_str(),
-                                    (Py_ssize_t)entries[i].size);
-        if (!t) {
-            Py_DECREF(out);
-            return NULL;
-        }
-        PyList_SET_ITEM(out, i, t);
-    }
-    return out;
+    return list_from(entries, [](const auto &entry) {
+        return Py_BuildValue("(sn)", entry.path.c_str(),
+                             static_cast<Py_ssize_t>(entry.size));
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -471,43 +460,46 @@ static PyObject *enable_aggregation_deterministic_ids_fn(PyObject * /*self*/,
 // ---------------------------------------------------------------------------
 
 static PyMethodDef DistributionMethods[] = {
-    {"build_index_batch", DFTU_PYCFUNCTION(build_index_batch_fn),
+    {"build_index_batch", DFTRACER_UTILS_PYCFUNCTION(build_index_batch_fn),
      METH_VARARGS | METH_KEYWORDS,
      "build_index_batch(files, index_dir, ...) -> None\n"
      "Run the indexer pipeline on `files` into the index at `index_dir`, "
      "which this worker writes directly and numbers its own files in. "
      "Its aggregation folds are always created; `aggregation_config` "
      "customizes them and defaults to the standard config."},
-    {"plan_lpt_partition", DFTU_PYCFUNCTION(plan_lpt_partition_fn),
+    {"plan_lpt_partition", DFTRACER_UTILS_PYCFUNCTION(plan_lpt_partition_fn),
      METH_VARARGS,
      "plan_lpt_partition(entries, num_workers) -> list[list[(path, size)]]\n"
      "Greedy Longest-Processing-Time-first bin-packing of (path, size) "
      "tuples across num_workers buckets. Minimises the maximum per-worker "
      "total size."},
-    {"tables_among_traces", DFTU_PYCFUNCTION(tables_among_traces_fn), METH_O,
+    {"tables_among_traces", DFTRACER_UTILS_PYCFUNCTION(tables_among_traces_fn),
+     METH_O,
      "tables_among_traces(paths) -> list[bool]\n"
      "True for each dftu.table file of `paths` when `paths` also holds a "
      "file that is not a table, else all False."},
-    {"scan_files", DFTU_PYCFUNCTION(scan_files_fn),
+    {"scan_files", DFTRACER_UTILS_PYCFUNCTION(scan_files_fn),
      METH_VARARGS | METH_KEYWORDS,
      "scan_files(directory, patterns=None, recursive=False, runtime=None) "
      "-> list[(path, size)]\n"
      "Parallel directory scan returning (path, size) tuples for regular "
      "files matching the patterns."},
     {"enable_aggregation_deterministic_ids",
-     DFTU_PYCFUNCTION(enable_aggregation_deterministic_ids_fn), METH_NOARGS,
+     DFTRACER_UTILS_PYCFUNCTION(enable_aggregation_deterministic_ids_fn),
+     METH_NOARGS,
      "enable_aggregation_deterministic_ids() -> None\n"
      "Flip the global aggregation dftracer::utils::dstd::StringIntern into "
      "deterministic-id "
      "mode "
      "so the same string maps to the same 32-bit id in every worker "
      "process. Call once at worker startup BEFORE any aggregation work."},
-    {"write_shard_set", DFTU_PYCFUNCTION(write_shard_set_fn), METH_VARARGS,
+    {"write_shard_set", DFTRACER_UTILS_PYCFUNCTION(write_shard_set_fn),
+     METH_VARARGS,
      "write_shard_set(index_dir, shard_dirs) -> None\n"
      "Catalog `shard_dirs` as the shards of the index root, in the root's "
      "shards.json. A shard under the root is stored relative to it."},
-    {"consolidate_shard_set", DFTU_PYCFUNCTION(consolidate_shard_set_fn),
-     METH_VARARGS,
+    {"consolidate_shard_set",
+     DFTRACER_UTILS_PYCFUNCTION(consolidate_shard_set_fn), METH_VARARGS,
      "consolidate_shard_set(index_dir) -> int\n"
      "Merge the shards the root's shards.json names into the root's own "
      "store by moving their data files, then remove the manifest and the "

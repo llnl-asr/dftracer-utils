@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <arrow/arrow_helpers.h>
+#include <dataframe/builders_types.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/kernels/comparison.h>
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
@@ -119,16 +120,8 @@ TEST_SUITE("vec_arrow") {
     }
 
     TEST_CASE("list<struct> exports as a nested Arrow array") {
-        dstd::Vector<double> lo{0.0, 1.0, 5.0};
-        dstd::Vector<double> hi{1.0, 2.0, 6.0};
-        dstd::Vector<std::int64_t> cnt{10, 20, 30};
-        dstd::Vector<Series> fields;
-        fields.push_back(Series::flat_f64(lo.data(), 3));
-        fields.push_back(Series::flat_f64(hi.data(), 3));
-        fields.push_back(Series::flat_i64(cnt.data(), 3));
-        Series hist = Series::list(
-            dstd::Vector<std::int32_t>{0, 2, 3},
-            Series::structs({"lo", "hi", "count"}, std::move(fields)));
+        Series hist = Series::list(dstd::Vector<std::int32_t>{0, 2, 3},
+                                   test_types::histogram_bins());
 
         ArrowSchema schema;
         ArrowArray array;

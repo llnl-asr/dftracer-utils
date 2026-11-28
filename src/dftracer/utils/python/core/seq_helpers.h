@@ -92,6 +92,20 @@ inline bool parse_string_seq(
     return true;
 }
 
+// Append the one str, or the strs of the sequence, `obj` is to `out`. `msg` is
+// the TypeError text of a sequence that is not one.
+inline bool parse_str_or_seq(
+    PyObject* obj, const char* msg,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String>& out) {
+    if (PyUnicode_Check(obj)) {
+        const char* s = PyUnicode_AsUTF8(obj);
+        if (!s) return false;
+        out.emplace_back(s);
+        return true;
+    }
+    return parse_string_seq(obj, msg, out);
+}
+
 // Append one path of the `files` argument to `paths` unless it is there
 // already; `known` holds the paths added so far. `item` is a str or an
 // os.PathLike that gives a str; bytes and any other type set a TypeError.

@@ -124,64 +124,59 @@ TEST_CASE("Path converts to CStringView") {
 }
 
 TEST_CASE("replace_extension") {
-    dstd::Path path("a/b.tar.gz");
-    path.replace_extension(".x");
-    CHECK(path.str() == "a/b.tar.x");
-
-    dstd::Path no_extension("a/b");
-    no_extension.replace_extension("x");
-    CHECK(no_extension.str() == "a/b.x");
-
-    dstd::Path dropped("a/b.tar.gz");
-    dropped.replace_extension("");
-    CHECK(dropped.str() == "a/b.tar");
-
-    dstd::Path dotfile(".bashrc");
-    dotfile.replace_extension(".x");
-    CHECK(dotfile.str() == ".bashrc.x");
-
-    dstd::Path empty;
-    empty.replace_extension(".x");
-    CHECK(empty.str() == ".x");
-
-    dstd::Path rooted("/a/b");
-    rooted.replace_extension(".x");
-    CHECK(rooted.str() == "/a/b.x");
-
-    dstd::Path trailing("a/b/");
-    trailing.replace_extension(".x");
-    CHECK(trailing.str() == "a/b.x");
+    struct Case {
+        dstd::StringView path;
+        dstd::StringView extension;
+        dstd::StringView want;
+    };
+    const Case cases[] = {{"a/b.tar.gz", ".x", "a/b.tar.x"},
+                          {"a/b", "x", "a/b.x"},
+                          {"a/b.tar.gz", "", "a/b.tar"},
+                          {".bashrc", ".x", ".bashrc.x"},
+                          {"", ".x", ".x"},
+                          {"/a/b", ".x", "/a/b.x"},
+                          {"a/b/", ".x", "a/b.x"}};
+    for (const Case& one : cases) {
+        CAPTURE(one.path);
+        CAPTURE(one.extension);
+        dstd::Path path(one.path);
+        path.replace_extension(one.extension);
+        CHECK(path.str() == one.want);
+    }
 }
 
 TEST_CASE("normalize resolves dots and keeps what has nothing to cancel") {
-    CHECK(dstd::normalize(dstd::PathView("a/./b/../c")).str() == "a/c");
-    CHECK(dstd::normalize(dstd::PathView("../a")).str() == "../a");
-    CHECK(dstd::normalize(dstd::PathView("/..")).str() == "/");
-    CHECK(dstd::normalize(dstd::PathView("/a/../..")).str() == "/");
-    CHECK(dstd::normalize(dstd::PathView("a/../../b")).str() == "../b");
-    CHECK(dstd::normalize(dstd::PathView(".")).str() == ".");
-    CHECK(dstd::normalize(dstd::PathView("a/..")).str() == ".");
-    CHECK(dstd::normalize(dstd::PathView("/")).str() == "/");
-    CHECK(dstd::normalize(dstd::PathView("//a")).str() == "/a");
-    CHECK(dstd::normalize(dstd::PathView("")).str() == "");
-    CHECK(dstd::normalize(dstd::PathView("a//b//c")).str() == "a/b/c");
+    struct Case {
+        dstd::StringView path;
+        dstd::StringView want;
+    };
+    const Case cases[] = {{"a/./b/../c", "a/c"}, {"../a", "../a"},
+                          {"/..", "/"},          {"/a/../..", "/"},
+                          {"a/../../b", "../b"}, {".", "."},
+                          {"a/..", "."},         {"/", "/"},
+                          {"//a", "/a"},         {"", ""},
+                          {"a//b//c", "a/b/c"}};
+    for (const Case& one : cases) {
+        CAPTURE(one.path);
+        CHECK(dstd::normalize(dstd::PathView(one.path)).str() == one.want);
+    }
 }
 
 TEST_CASE("relative is lexical") {
-    CHECK(
-        dstd::relative(dstd::PathView("/a/b/c"), dstd::PathView("/a")).str() ==
-        "b/c");
-    CHECK(
-        dstd::relative(dstd::PathView("/a/b"), dstd::PathView("/a/b")).str() ==
-        ".");
-    CHECK(dstd::relative(dstd::PathView("/a"), dstd::PathView("/a/b")).str() ==
-          "..");
-    CHECK(dstd::relative(dstd::PathView("a/b"), dstd::PathView("c")).str() ==
-          "../a/b");
-    CHECK(dstd::relative(dstd::PathView("a/b"), dstd::PathView("a")).str() ==
-          "b");
-    CHECK(dstd::relative(dstd::PathView("/a/b"), dstd::PathView("a/b")).str() ==
-          "");
+    struct Case {
+        dstd::StringView path;
+        dstd::StringView base;
+        dstd::StringView want;
+    };
+    const Case cases[] = {{"/a/b/c", "/a", "b/c"}, {"/a/b", "/a/b", "."},
+                          {"/a", "/a/b", ".."},    {"a/b", "c", "../a/b"},
+                          {"a/b", "a", "b"},       {"/a/b", "a/b", ""}};
+    for (const Case& one : cases) {
+        CAPTURE(one.path);
+        CAPTURE(one.base);
+        CHECK(dstd::relative(dstd::PathView(one.path), dstd::PathView(one.base))
+                  .str() == one.want);
+    }
 }
 
 TEST_CASE("the Windows style rules run on any platform") {

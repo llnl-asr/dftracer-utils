@@ -133,19 +133,19 @@ dstd::Result<dataframe::DataFrame> join_batches(
         out.columns.push_back(dataframe::Series::strings(
             dstd::Span<const dstd::StringView>(vals), vbits.data()));
     }
-    for (std::size_t j = static_cast<std::size_t>(n_key);
-         j < left.columns.size(); ++j) {
-        out.names.emplace_back(
-            dstd::fmt<"l_{}">(dstd::StringView{left.names[j]}));
-        out.columns.push_back(dataframe::take(left.columns[j], li));
-    }
-    if (!left_only)
+    const auto append_side = [&](const dataframe::DataFrame& side,
+                                 dstd::StringView prefix,
+                                 dstd::Span<const std::int64_t> rows_of) {
         for (std::size_t j = static_cast<std::size_t>(n_key);
-             j < right.columns.size(); ++j) {
-            out.names.emplace_back(
-                dstd::fmt<"r_{}">(dstd::StringView{right.names[j]}));
-            out.columns.push_back(dataframe::take(right.columns[j], ri));
+             j < side.columns.size(); ++j) {
+            dstd::String name(prefix);
+            name += side.names[j];
+            out.names.emplace_back(std::move(name));
+            out.columns.push_back(dataframe::take(side.columns[j], rows_of));
         }
+    };
+    append_side(left, "l_", li);
+    if (!left_only) append_side(right, "r_", ri);
     return out;
 }
 

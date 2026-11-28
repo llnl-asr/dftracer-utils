@@ -20,6 +20,7 @@
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <doctest/doctest.h>
+#include <plugins/fold_harness.h>
 #include <plugins/test_abi_ctx.h>
 #include <task_result.h>
 
@@ -29,6 +30,17 @@
 using namespace dftracer::utils;
 
 namespace {
+
+using plugin_test::accumulate_raw;
+using plugin_test::feed_agg;
+using plugin_test::finalize_now;
+using plugin_test::list_at;
+using plugin_test::make_event;
+using plugin_test::num_at;
+using plugin_test::result_frame;
+using plugin_test::run_slices;
+using plugin_test::stateless_plugin;
+using plugin_test::str_at;
 
 constexpr const char* ACC_NAME = "by_name";
 // Above the drain's per-chunk group bound, so the flat case also
@@ -51,9 +63,7 @@ dftu_status spill_columns(dftu_ctx* ctx, void*, const dftu_dataframe* df,
                plugins::agg::mean("dur", "mean_dur"),
                plugins::agg::pct("dur", "p50_dur", 0.5),
                plugins::agg::argmax("cat", "cat_at_max", "dur")});
-    if (!acc.has_value()) return plugins::status_of(acc.error());
-    return test_plugin_common::as_status(
-        acc->accumulate(dataframe::FrameView{df}));
+    return feed_agg(acc, df);
 }
 
 // A nested-output op (list<string>) alongside a flat one: drain cannot
@@ -61,54 +71,17 @@ dftu_status spill_columns(dftu_ctx* ctx, void*, const dftu_dataframe* df,
 // through the same spilled runs.
 dftu_status spill_nested_columns(dftu_ctx* ctx, void*, const dftu_dataframe* df,
                                  const dftu_plugin_host* host) {
-    const auto* ext = static_cast<const dftu_svc_agg*>(
-        host->get_service(host->h, DFTU_SVC_AGG));
-    if (!ext) return DFTU_OK;
     const dftu_agg_col specs[] = {
         {DFTU_AGG_SUM, "dur", "sum_dur", 0.0, nullptr},
         {DFTU_AGG_TOPK, "cat", "top_cat", 2.0, "dur"},
     };
-    const char* keys[] = {"name"};
-    dftu_agg* a = nullptr;
-    const dftu_status st =
-        ext->agg_new(ctx, host->h, ACC_NAME, keys, 1, specs, 2, &a);
-    if (st < 0) return st;
-    return ext->agg_accumulate(ctx, host->h, a, df);
-}
-
-dftu_plugin make_plugin(dftu_status (*on_columns)(dftu_ctx*, void*,
-                                                  const dftu_dataframe*,
-                                                  const dftu_plugin_host*)) {
-    dftu_plugin p{};
-    p.struct_size = sizeof(p);
-    p.plan_duql = [](void*) -> const char* { return nullptr; };
-    p.make_slice = [](dftu_ctx*, void*, void** out) -> dftu_status {
-        static int sentinel;
-        *out = &sentinel;
-        return DFTU_OK;
-    };
-    p.merge = [](dftu_ctx*, void*, void*) -> dftu_status { return DFTU_OK; };
-    p.on_finalize = [](dftu_ctx*, void*, const dftu_plugin_host*,
-                       dftu_task**) -> dftu_status { return DFTU_OK; };
-    p.destroy_slice = [](void*) {};
-    p.destroy = [](void*) {};
-    p.on_batch = on_columns;
-    return p;
+    return accumulate_raw(ctx, host, ACC_NAME, "name", specs, df);
 }
 
 trace::views::detail::FoldEvent evt(dstd::StringIntern& intern,
                                     dstd::StringView cat, dstd::StringView name,
                                     std::uint64_t dur) {
-    trace::views::detail::FoldEvent fe;
-    fe.cat_id = intern.get_or_insert(cat);
-    fe.name_id = intern.get_or_insert(name);
-    fe.phase = trace::RecordPhase::Complete;
-    fe.pid = 1;
-    fe.tid = 1;
-    fe.ts = dur;
-    fe.dur = dur;
-    fe.has_dur = true;
-    return fe;
+    return make_event(intern, cat, name, 1, 1, dur, dur);
 }
 
 // GROUPS distinct keys, each seen twice (in two different slices) so every
@@ -128,64 +101,6 @@ dstd::Vector<dstd::Vector<trace::views::detail::FoldEvent>> wide_slices(
     return {std::move(a), std::move(b)};
 }
 
-void finalize_now(plugins::host::PluginFold& f) {
-    Runtime rt(1);
-    dftu_utils_test::ok(
-        rt.submit(coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-                      const trace::views::detail::CoverageSet covered{};
-                      auto finalized = co_await f.finalize(covered);
-                      CHECK(finalized.has_value());
-                  }),
-                  "fin")
-            .wait());
-    rt.shutdown();
-}
-
-double num_at(const dftu_series* col, std::int64_t r) {
-    dftu_series* flat = dftu_series_materialize(col);
-    const void* d = dftu_series_data(flat);
-    double out = 0.0;
-    switch (dftu_series_type(flat)) {
-        case DFTU_TYPE_INT64:
-            out = static_cast<double>(static_cast<const std::int64_t*>(d)[r]);
-            break;
-        case DFTU_TYPE_UINT64:
-            out = static_cast<double>(static_cast<const std::uint64_t*>(d)[r]);
-            break;
-        case DFTU_TYPE_FLOAT64:
-            out = static_cast<const double*>(d)[r];
-            break;
-        default:
-            break;
-    }
-    dftu_series_free(flat);
-    return out;
-}
-
-dstd::String str_at(const dftu_series* col, std::int64_t r) {
-    dftu_series* flat = dftu_series_materialize(col);
-    const std::int32_t* off = dftu_series_offsets(flat);
-    const char* data = static_cast<const char*>(dftu_series_data(flat));
-    dstd::String out(data + off[r],
-                     static_cast<std::size_t>(off[r + 1] - off[r]));
-    dftu_series_free(flat);
-    return out;
-}
-
-dstd::Vector<dstd::String> list_at(const dftu_series* col, std::int64_t r) {
-    dstd::Vector<dstd::String> out;
-    const std::int32_t* lo = dftu_series_offsets(col);
-    dftu_series* vals = dftu_series_child(col, 0);
-    if (!lo || !vals) {
-        if (vals) dftu_series_free(vals);
-        return out;
-    }
-    for (std::int32_t i = lo[r]; i < lo[r + 1]; ++i)
-        out.push_back(str_at(vals, i));
-    dftu_series_free(vals);
-    return out;
-}
-
 // One row of the finalized accumulator, keyed by the group so the two runs
 // compare regardless of row order (spill emits key-sorted rows, the in-memory
 // path emits accumulate-order rows).
@@ -198,14 +113,6 @@ struct Row {
     dstd::Vector<dstd::String> top_cat;
 };
 
-dftu_dataframe* result_frame(plugins::NamedResultRegistry& named) {
-    auto it = named.results().find(ACC_NAME);
-    if (it == named.results().end()) return nullptr;
-    if (!std::holds_alternative<plugins::OwnedDataFrame>(it->second))
-        return nullptr;
-    return std::get<plugins::OwnedDataFrame>(it->second).get();
-}
-
 // Run the plugin over `wide_slices` with `budget`, returning the finalized
 // rows by key and, through `runs`, the number of spill runs the master's
 // accumulator wrote.
@@ -216,26 +123,12 @@ dstd::Map<dstd::String, Row> run_with_budget(dftu_plugin& p,
     plugins::NamedResultRegistry named;
     plugins::host::PluginFold master(&p, intern, nullptr, &named, "spill_test",
                                      budget);
-    for (const dstd::Vector<trace::views::detail::FoldEvent>& evs :
-         wide_slices(intern)) {
-        auto slice = master.slice();
-        auto* pf = static_cast<plugins::host::PluginFold*>(slice.get());
-        trace::views::detail::ScanUnit unit{};
-        for (std::size_t at = 0; at < evs.size(); at += BATCH) {
-            const std::size_t n = std::min<std::size_t>(BATCH, evs.size() - at);
-            dftu_utils_test::ok(pf->step(trace::views::detail::FoldBatch{
-                dstd::Span<const trace::views::detail::FoldEvent>(
-                    evs.data() + at, n),
-                unit,
-                {}}));
-        }
-        dftu_utils_test::ok(master.merge(*pf));
-    }
+    run_slices(master, wide_slices(intern), BATCH);
     *runs = master.agg_spill_runs(ACC_NAME);
     finalize_now(master);
 
     dstd::Map<dstd::String, Row> out;
-    dftu_dataframe* frame = result_frame(named);
+    dftu_dataframe* frame = result_frame(named, ACC_NAME);
     REQUIRE(frame != nullptr);
     dftu_series* key = dftu_dataframe_column(frame, "name");
     REQUIRE(key != nullptr);
@@ -273,55 +166,59 @@ dstd::Map<dstd::String, Row> run_with_budget(dftu_plugin& p,
     return out;
 }
 
+struct SpillRuns {
+    dstd::Map<dstd::String, Row> want;
+    dstd::Map<dstd::String, Row> got;
+};
+
+// The plugin's result without a budget and with a tiny one. The spill run
+// count shows the mechanism: a budget that is silently ignored would still
+// produce the right numbers.
+SpillRuns run_unbounded_and_spilled(dftu_plugin& p, bool nested) {
+    SpillRuns r;
+    std::size_t unbounded_runs = 0;
+    r.want = run_with_budget(p, dftracer::utils::memory::NO_SPILL_BUDGET,
+                             &unbounded_runs, nested);
+    CHECK(unbounded_runs == 0);
+
+    std::size_t spill_runs = 0;
+    r.got = run_with_budget(p, TINY_BUDGET, &spill_runs, nested);
+    CHECK(spill_runs > 0);
+    REQUIRE(r.got.size() == r.want.size());
+    return r;
+}
+
+const Row& row_for(const dstd::Map<dstd::String, Row>& rows,
+                   dstd::StringView key) {
+    auto it = rows.find(dstd::String(key));
+    REQUIRE_MESSAGE(it != rows.end(), key);
+    return it->second;
+}
+
 }  // namespace
 
 TEST_CASE("plugin accumulator spills past the memory budget, same result") {
-    dftu_plugin p = make_plugin(spill_columns);
+    dftu_plugin p = stateless_plugin(spill_columns);
 
-    std::size_t unbounded_runs = 0;
-    const dstd::Map<dstd::String, Row> want = run_with_budget(
-        p, dftracer::utils::memory::NO_SPILL_BUDGET, &unbounded_runs, false);
-    CHECK(unbounded_runs == 0);
-    REQUIRE(want.size() == static_cast<std::size_t>(GROUPS));
-
-    std::size_t spill_runs = 0;
-    const dstd::Map<dstd::String, Row> got =
-        run_with_budget(p, TINY_BUDGET, &spill_runs, false);
-
-    // The mechanism, not just the answer: a budget that is silently ignored
-    // would still produce the right numbers.
-    CHECK(spill_runs > 0);
-
-    REQUIRE(got.size() == want.size());
-    for (const auto& [key, exp] : want) {
-        auto it = got.find(key);
-        REQUIRE_MESSAGE(it != got.end(), key);
-        CHECK(it->second.n == doctest::Approx(exp.n));
-        CHECK(it->second.sum == doctest::Approx(exp.sum));
-        CHECK(it->second.mean == doctest::Approx(exp.mean));
-        CHECK(it->second.p50 == doctest::Approx(exp.p50));
-        CHECK(it->second.cat_at_max == exp.cat_at_max);
+    const SpillRuns runs = run_unbounded_and_spilled(p, false);
+    REQUIRE(runs.want.size() == static_cast<std::size_t>(GROUPS));
+    for (const auto& [key, exp] : runs.want) {
+        const Row& got = row_for(runs.got, key);
+        CHECK(got.n == doctest::Approx(exp.n));
+        CHECK(got.sum == doctest::Approx(exp.sum));
+        CHECK(got.mean == doctest::Approx(exp.mean));
+        CHECK(got.p50 == doctest::Approx(exp.p50));
+        CHECK(got.cat_at_max == exp.cat_at_max);
     }
 }
 
 TEST_CASE("plugin accumulator spill keeps a nested (list) output column") {
-    dftu_plugin p = make_plugin(spill_nested_columns);
+    dftu_plugin p = stateless_plugin(spill_nested_columns);
 
-    std::size_t unbounded_runs = 0;
-    const dstd::Map<dstd::String, Row> want = run_with_budget(
-        p, dftracer::utils::memory::NO_SPILL_BUDGET, &unbounded_runs, true);
-    CHECK(unbounded_runs == 0);
-
-    std::size_t spill_runs = 0;
-    const dstd::Map<dstd::String, Row> got =
-        run_with_budget(p, TINY_BUDGET, &spill_runs, true);
-    CHECK(spill_runs > 0);
-
-    REQUIRE(got.size() == want.size());
-    for (const auto& [key, exp] : want) {
-        auto it = got.find(key);
-        REQUIRE_MESSAGE(it != got.end(), key);
-        CHECK(it->second.sum == doctest::Approx(exp.sum));
-        CHECK(it->second.top_cat == exp.top_cat);
+    const SpillRuns runs = run_unbounded_and_spilled(p, true);
+    for (const auto& [key, exp] : runs.want) {
+        const Row& got = row_for(runs.got, key);
+        CHECK(got.sum == doctest::Approx(exp.sum));
+        CHECK(got.top_cat == exp.top_cat);
     }
 }

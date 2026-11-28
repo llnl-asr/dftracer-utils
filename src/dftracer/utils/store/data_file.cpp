@@ -19,6 +19,7 @@
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/store/crc.h>
 #include <dftracer/utils/store/data_file.h>
+#include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/store/extent_codec.h>
 #include <dftracer/utils/store/io_fault.h>
 #include <dftracer/utils/store/scope_directory.h>
@@ -58,19 +59,6 @@ struct HeaderInfo {
     std::uint32_t tail_kind = 0;
     std::uint32_t tail_crc = 0;
 };
-
-dstd::Unexpected<dstd::Error> parse_error() {
-    return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Parse));
-}
-
-dstd::Unexpected<dstd::Error> invalid_error() {
-    return dstd::Unexpected<dstd::Error>(
-        dstd::Error(dstd::Condition::InvalidArgument));
-}
-
-dstd::Unexpected<dstd::Error> io_error() {
-    return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Io));
-}
 
 constexpr std::uint32_t DIRECT_UNPROBED =
     std::numeric_limits<std::uint32_t>::max();
@@ -167,14 +155,6 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> pread_all(
     return out;
 }
 
-dstd::ByteView bytes_of(dstd::Span<const std::uint8_t> bytes) {
-    return {reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()};
-}
-
-dstd::ByteView bytes_of(const dstd::RawBuffer<std::uint8_t>& bytes) {
-    return {reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()};
-}
-
 std::uint64_t random_writer_id() {
     const auto now = dstd::steady_now_ns();
     std::uint64_t seed = static_cast<std::uint64_t>(now) ^
@@ -256,14 +236,9 @@ dstd::Expected<std::uint64_t, dstd::Error> read_record_size(
     }
     auto head = pread_all(file, offset, RECORD_HEADER_BYTES);
     if (!head) return dstd::Unexpected<dstd::Error>(head.error());
-    const auto* data = reinterpret_cast<const std::uint8_t*>(head->data());
-    if (std::memcmp(data, RECORD_MAGIC.data(), RECORD_MAGIC.size()) != 0) {
-        return parse_error();
-    }
-    const std::uint32_t kind = dstd::read_u32_le(data + 8);
-    if (kind < 1 || kind > 3) return parse_error();
-    const std::uint32_t body_size = dstd::read_u32_le(data + 12);
-    const std::uint64_t crc_end = RECORD_HEADER_BYTES + body_size + 4;
+    const auto size = record_body_size(bytes_of(*head));
+    if (!size) return dstd::Unexpected<dstd::Error>(size.error());
+    const std::uint64_t crc_end = RECORD_HEADER_BYTES + *size + 4;
     const std::uint64_t padded_size =
         dstd::bits::align_up(crc_end, FILE_HEADER_BYTES);
     if (padded_size < crc_end || padded_size > file_size - offset) {
@@ -374,6 +349,19 @@ dstd::Expected<dstd::Vector<Record>, dstd::Error> recover_from_scan(
         }
     }
     return parse_error();
+}
+
+/// The chain that a scan of the whole file recovers; nothing when no record
+/// is found.
+dstd::Expected<dstd::Optional<dstd::Vector<Record>>, dstd::Error> scan_chain(
+    const dstd::File& file, std::uint64_t file_size,
+    std::size_t& records_read) {
+    auto found = scan_records(file, file_size, records_read);
+    if (!found) return dstd::Unexpected<dstd::Error>(found.error());
+    if (found->empty()) return dstd::Optional<dstd::Vector<Record>>{};
+    auto recovered = recover_from_scan(file, file_size, *found, records_read);
+    if (!recovered) return dstd::Unexpected<dstd::Error>(recovered.error());
+    return dstd::Optional<dstd::Vector<Record>>(std::move(*recovered));
 }
 
 void apply_record(FileIndex& index, const Record& record) {
@@ -714,6 +702,13 @@ void DataFileWriter::latch(const dstd::Error& error) {
     latched_.store(true, std::memory_order_release);
 }
 
+dstd::Expected<void, dstd::Error> DataFileWriter::pwrite_latched(
+    const std::uint8_t* data, std::size_t size, std::uint64_t offset) {
+    auto written = pwrite_all(fd_, data, size, offset);
+    if (!written) latch(written.error());
+    return written;
+}
+
 dstd::Error DataFileWriter::latched_result() const {
     std::lock_guard<std::mutex> lock(error_mutex_);
     return latched_error_;
@@ -743,12 +738,10 @@ dstd::Expected<void, dstd::Error> DataFileWriter::write_header() {
 
     const std::uint32_t crc = crc32(0, header.data(), header.size());
     dstd::write_u32_le(header.data() + 12, crc);
-    auto written = pwrite_all(fd_, header.data(), header.size(), 0);
+    auto written = pwrite_latched(header.data(), header.size(), 0);
     if (written) {
         io_fault::on_write(fd_.native_handle(), io_fault::WriteKind::Header, 0,
                            header.data(), header.size());
-    } else {
-        latch(written.error());
     }
     return written;
 }
@@ -769,11 +762,8 @@ dstd::Expected<ExtentRef, dstd::Error> DataFileWriter::append_extent(
         stored->size(), EXTENT_ALIGN_BYTES, io_fault::WriteKind::Extent);
     ExtentRef ref{offset, static_cast<std::uint32_t>(stored->size()), 0};
     ref.crc = crc32(0, stored->data(), stored->size());
-    auto written = pwrite_all(fd_, stored->data(), stored->size(), offset);
-    if (!written) {
-        latch(written.error());
-        return dstd::Unexpected<dstd::Error>(written.error());
-    }
+    auto written = pwrite_latched(stored->data(), stored->size(), offset);
+    if (!written) return dstd::Unexpected<dstd::Error>(written.error());
     return ref;
 }
 
@@ -791,11 +781,8 @@ dstd::Expected<DictRef, dstd::Error> DataFileWriter::append_dict(
                                io_fault::WriteKind::Extent);
     ref.length = static_cast<std::uint32_t>(bytes.size());
     ref.crc = crc32(0, padded.data(), bytes.size());
-    auto written = pwrite_all(fd_, padded.data(), padded.size(), ref.offset);
-    if (!written) {
-        latch(written.error());
-        return dstd::Unexpected<dstd::Error>(written.error());
-    }
+    auto written = pwrite_latched(padded.data(), padded.size(), ref.offset);
+    if (!written) return dstd::Unexpected<dstd::Error>(written.error());
     return ref;
 }
 
@@ -816,13 +803,11 @@ dstd::Expected<ExtentRef, dstd::Error> DataFileWriter::append_big(
     ExtentRef ref{offset, static_cast<std::uint32_t>(length), 0};
     const auto write = [this](const std::uint8_t* data, std::size_t size,
                               std::uint64_t at) {
-        auto written = pwrite_all(fd_, data, size, at);
-        if (!written) {
-            latch(written.error());
-            return written;
+        auto written = pwrite_latched(data, size, at);
+        if (written) {
+            io_fault::on_write(fd_.native_handle(), io_fault::WriteKind::Big,
+                               at, data, size);
         }
-        io_fault::on_write(fd_.native_handle(), io_fault::WriteKind::Big, at,
-                           data, size);
         return written;
     };
     if (compressed) {
@@ -1196,11 +1181,8 @@ dstd::Expected<void, dstd::Error> DataFileWriter::write_record(
     dstd::Vector<std::uint8_t> encoded = std::move(*probe);
     if (offset != FILE_HEADER_BYTES) set_record_offset(encoded, offset);
 
-    auto written = pwrite_all(fd_, encoded.data(), encoded.size(), offset);
-    if (!written) {
-        latch(written.error());
-        return written;
-    }
+    auto written = pwrite_latched(encoded.data(), encoded.size(), offset);
+    if (!written) return written;
     io_fault::on_write(fd_.native_handle(), fault_kind_of(actual_kind), offset,
                        encoded.data(), encoded.size());
 
@@ -1258,11 +1240,8 @@ dstd::Expected<void, dstd::Error> DataFileWriter::close() {
         }
     }
     if (!blocks.empty()) {
-        auto written = pwrite_all(fd_, blocks.data(), blocks.size(), base);
-        if (!written) {
-            latch(written.error());
-            return written;
-        }
+        auto written = pwrite_latched(blocks.data(), blocks.size(), base);
+        if (!written) return written;
         io_fault::on_write(fd_.native_handle(), io_fault::WriteKind::Footer,
                            base, blocks.data(), blocks.size());
     }
@@ -1294,11 +1273,8 @@ dstd::Expected<void, dstd::Error> DataFileWriter::close() {
     const std::uint32_t trailer_crc = crc32(0, trailer.data(), 20);
     dstd::write_u32_le(trailer.data() + 20, trailer_crc);
     auto written =
-        pwrite_all(fd_, trailer.data(), trailer.size(), trailer_offset);
-    if (!written) {
-        latch(written.error());
-        return written;
-    }
+        pwrite_latched(trailer.data(), trailer.size(), trailer_offset);
+    if (!written) return written;
     io_fault::on_write(fd_.native_handle(), io_fault::WriteKind::Trailer,
                        trailer_offset, trailer.data(), trailer.size());
 
@@ -1375,13 +1351,9 @@ dstd::Expected<DataFileReader, dstd::Error> DataFileReader::open(
     if (header.header_crc_ok) fill_header_fields(reader.index_, header);
 
     if (header.header_crc_ok && header.tail_kind == 0) {
-        auto found = scan_records(file, file_size, reader.records_read_);
-        if (!found) return dstd::Unexpected<dstd::Error>(found.error());
-        if (found->empty()) return finish();
-        auto recovered =
-            recover_from_scan(file, file_size, *found, reader.records_read_);
+        auto recovered = scan_chain(file, file_size, reader.records_read_);
         if (!recovered) return dstd::Unexpected<dstd::Error>(recovered.error());
-        apply_chain(reader.index_, *recovered);
+        if (*recovered) apply_chain(reader.index_, **recovered);
         return finish();
     }
 
@@ -1411,13 +1383,10 @@ dstd::Expected<DataFileReader, dstd::Error> DataFileReader::open(
     }
 
     if (!have_chain) {
-        auto found = scan_records(file, file_size, reader.records_read_);
-        if (!found) return dstd::Unexpected<dstd::Error>(found.error());
-        if (found->empty()) return parse_error();
-        auto recovered =
-            recover_from_scan(file, file_size, *found, reader.records_read_);
+        auto recovered = scan_chain(file, file_size, reader.records_read_);
         if (!recovered) return dstd::Unexpected<dstd::Error>(recovered.error());
-        chain = std::move(*recovered);
+        if (!*recovered) return parse_error();
+        chain = std::move(**recovered);
     }
 
     apply_chain(reader.index_, chain);

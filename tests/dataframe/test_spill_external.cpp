@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/hooked_source.h>
 #include <dftracer/utils/common/filesystem_info.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -61,66 +62,17 @@ std::int64_t mix(std::uint64_t x) {
     return static_cast<std::int64_t>(dstd::hash::splitmix64(x));
 }
 
+std::int64_t cell_of(std::int64_t column, std::int64_t row) {
+    return column == 0 ? mix(static_cast<std::uint64_t>(row))
+                       : mix(~static_cast<std::uint64_t>(row));
+}
+
 // `morsels` morsels of `rows` rows of two columns of mixed bits. `hook` runs
 // before morsel i is made.
-class Hooked : public Source {
+class Hooked : public test_types::HookedSource {
    public:
-    using Hook = dstd::Function<void(std::int64_t)>;
-
     Hooked(std::int64_t morsels, std::int64_t rows, Hook hook)
-        : morsels_(morsels),
-          rows_(rows),
-          hook_(dstd::make_shared<Hook>(std::move(hook))) {}
-
-    Schema schema() const override {
-        const std::int64_t zero = 0;
-        const DataType i = Series::flat_i64(&zero, 1).data_type();
-        Schema out;
-        out.fields = {Field{"k", i, true}, Field{"v", i, true}};
-        return out;
-    }
-
-    dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
-        ScanResult r;
-        r.cursor = dstd::make_unique<Rows>(morsels_, rows_, hook_);
-        r.filters.assign(req.filters.size(), Pushed::No);
-        return r;
-    }
-
-   private:
-    class Rows : public Cursor {
-       public:
-        Rows(std::int64_t morsels, std::int64_t rows,
-             dstd::SharedPtr<Hook> hook)
-            : morsels_(morsels), rows_(rows), hook_(std::move(hook)) {}
-        coro::CoroTask<MorselResult> next(std::int64_t) override {
-            if (at_ >= morsels_) co_return MorselResult(dstd::nullopt);
-            if (*hook_) (*hook_)(at_);
-            dstd::Vector<std::int64_t> k(static_cast<std::size_t>(rows_)),
-                v(static_cast<std::size_t>(rows_));
-            for (std::int64_t i = 0; i < rows_; ++i) {
-                const std::int64_t row = at_ * rows_ + i;
-                k[static_cast<std::size_t>(i)] =
-                    mix(static_cast<std::uint64_t>(row));
-                v[static_cast<std::size_t>(i)] =
-                    mix(~static_cast<std::uint64_t>(row));
-            }
-            ++at_;
-            Morsel m;
-            m.rows = rows_;
-            m.columns.push_back(Series::flat_i64(k.data(), rows_));
-            m.columns.push_back(Series::flat_i64(v.data(), rows_));
-            co_return MorselResult(std::move(m));
-        }
-
-       private:
-        std::int64_t morsels_, rows_;
-        dstd::SharedPtr<Hook> hook_;
-        std::int64_t at_ = 0;
-    };
-
-    std::int64_t morsels_, rows_;
-    dstd::SharedPtr<Hook> hook_;
+        : HookedSource(morsels, rows, {"k", "v"}, cell_of, std::move(hook)) {}
 };
 
 struct Budget {

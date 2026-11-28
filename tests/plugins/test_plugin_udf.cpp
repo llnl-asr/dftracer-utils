@@ -32,6 +32,9 @@
 #include <dftracer/utils/trace/views/view.h>
 #include <dlfcn.h>
 #include <doctest/doctest.h>
+#include <plugins/duql_trace.h>
+#include <plugins/failure_check.h>
+#include <plugins/plugin_load.h>
 #include <span_list.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -51,6 +54,15 @@ using namespace dftracer::utils::trace::views;
 #endif
 
 namespace {
+
+using plugin_test::cells;
+using plugin_test::check_has_all;
+using plugin_test::check_refused;
+using plugin_test::collect;
+using plugin_test::failure;
+using plugin_test::has;
+using plugin_test::read_counter;
+using plugin_test::require_load;
 
 constexpr int ROWS = 12;
 
@@ -76,60 +88,9 @@ View view_of_lines(dftu_utils_test::TestEnvironment& env,
                    dstd::Span<const dstd::String> lines,
                    dstd::CStringView name) {
     const dstd::String pfw = env.dir() + "/" + name.c_str() + ".pfw";
-    {
-        dftu_utils_test::FileOut o(pfw);
-        for (const auto& l : lines) o << l << "\n";
-    }
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(
-            trace::index::Indexer::open({dstd::String(dstd::StringView(gz))}))
-            .build());
-    return View::from_file(dstd::String(gz),
-                           dstd::String(dstd::String(
-                               trace::internal::determine_index_path(gz, ""))));
-}
-
-dstd::Result<dataframe::DataFrame> collect(const View& v) {
-    return default_runtime().submit(v.collect()).get();
-}
-
-// The text of each cell of column `name`: a number, or `null`.
-dstd::Vector<dstd::String> cells(const dataframe::DataFrame& f,
-                                 dstd::CStringView name) {
-    std::size_t c = 0;
-    while (c < f.names.size() && f.names[c] != name) ++c;
-    REQUIRE(c < f.names.size());
-    const dataframe::Series col = f.columns[c].materialize();
-    dstd::Vector<dstd::String> out;
-    for (std::int64_t r = 0; r < f.num_rows(); ++r) {
-        if (col.is_null(r)) {
-            out.emplace_back("null");
-            continue;
-        }
-        switch (col.type()) {
-            case dataframe::TypeId::Int64:
-                out.push_back(dstd::to_string(col.data<std::int64_t>()[r]));
-                break;
-            case dataframe::TypeId::Uint64:
-                out.push_back(dstd::to_string(col.data<std::uint64_t>()[r]));
-                break;
-            case dataframe::TypeId::Float64:
-                out.push_back(dstd::to_string(col.data<double>()[r]));
-                break;
-            case dataframe::TypeId::Bool:
-                out.emplace_back((col.data<std::uint8_t>()[r >> 3] >> (r & 7)) &
-                                         1
-                                     ? "true"
-                                     : "false");
-                break;
-            default:
-                out.emplace_back(col.string_at(r));
-        }
-    }
-    return out;
+    const ViewFile f = plugin_test::indexed_trace(pfw, lines);
+    return View::from_file(dstd::String(f.file_path),
+                           dstd::String(f.index_path));
 }
 
 dstd::Vector<dstd::String> run(const View& v, dstd::CStringView name,
@@ -143,44 +104,10 @@ dstd::Vector<dstd::String> run(const View& v, dstd::CStringView name,
     return cells(*got, name);
 }
 
-// The failure message of the query, from building the view or running it.
-dstd::String failure(const View& v, dstd::StringView query) {
-    const View q = v.duql(query);
-    if (const auto kept = q.status(); !kept.has_value())
-        return kept.error().c_str();
-    const auto got = collect(q);
-    if (!got.has_value()) return got.error().c_str();
-    return {};
-}
-
-bool has(dstd::StringView text, dstd::StringView word) {
-    return text.find(word) != dstd::String::npos;
-}
-
-dstd::Optional<plugins::host::Plugins> load(dstd::StringView path) {
-    auto built =
-        plugins::host::Plugins::builder().add(dstd::String(path)).build();
-    INFO((built.has_value() ? dstd::String{}
-                            : dstd::String(built.error().message())));
-    REQUIRE(built.has_value());
-    return std::move(*built);
-}
-
-bool library_mapped() {
-    void* h = dlopen(UDF_PLUGIN_PATH, RTLD_NOW | RTLD_NOLOAD);
-    if (!h) return false;
-    dlclose(h);
-    return true;
-}
+bool library_mapped() { return plugin_test::library_mapped(UDF_PLUGIN_PATH); }
 
 std::int64_t counter(dstd::CStringView symbol) {
-    void* h = dlopen(UDF_PLUGIN_PATH, RTLD_NOW | RTLD_NOLOAD);
-    REQUIRE(h != nullptr);
-    auto* fn = reinterpret_cast<std::int64_t (*)()>(dlsym(h, symbol.c_str()));
-    REQUIRE(fn != nullptr);
-    const std::int64_t value = fn();
-    dlclose(h);
-    return value;
+    return read_counter(UDF_PLUGIN_PATH, symbol);
 }
 
 dstd::Vector<dstd::String> expected(
@@ -247,7 +174,7 @@ TEST_CASE("a numeric UDF over two columns equals the built-in expression") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of_lines(env, lines_of(ROWS), "add");
-    auto set = load(UDF_PLUGIN_PATH);
+    auto set = require_load(UDF_PLUGIN_PATH);
 
     CHECK(run(v, "s", "derive s = uadd(dur, ts) | select s") ==
           run(v, "s", "derive s = dur + ts | select s"));
@@ -261,7 +188,7 @@ TEST_CASE("bind picks the result type from the argument types") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of_lines(env, lines_of(ROWS), "types");
-    auto set = load(UDF_PLUGIN_PATH);
+    auto set = require_load(UDF_PLUGIN_PATH);
 
     auto ints = collect(v.duql("derive s = uadd(dur, 1) | select s"));
     REQUIRE(ints.has_value());
@@ -276,7 +203,7 @@ TEST_CASE("a Bool UDF is a filter and a derived column") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of_lines(env, lines_of(ROWS), "pred");
-    auto set = load(UDF_PLUGIN_PATH);
+    auto set = require_load(UDF_PLUGIN_PATH);
 
     // As the first stage and after another stage.
     CHECK(run(v, "dur", "where uover(dur, 15) | select dur") ==
@@ -297,11 +224,10 @@ TEST_CASE("bind sees constant arguments and refuses one that is a column") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of_lines(env, lines_of(ROWS), "consts");
-    auto set = load(UDF_PLUGIN_PATH);
+    auto set = require_load(UDF_PLUGIN_PATH);
 
-    const dstd::String why = failure(v, "where uover(dur, ts) | select dur");
-    CHECK(has(why, "constant"));
-    CHECK(has(why, "uover"));
+    check_has_all(failure(v, "where uover(dur, ts) | select dur"), "constant",
+                  "uover");
     CHECK(failure(v, "where uover(dur, 15) | select dur").empty());
 }
 
@@ -309,7 +235,7 @@ TEST_CASE("the host masks null rows unless the UDF is null aware") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of_lines(env, lines_of(ROWS), "nulls");
-    auto set = load(UDF_PLUGIN_PATH);
+    auto set = require_load(UDF_PLUGIN_PATH);
 
     CHECK(run(v, "y", "derive y = uplus1(x) | select y") ==
           expected(ROWS, [](int i) {
@@ -330,15 +256,11 @@ TEST_CASE("the host masks null rows unless the UDF is null aware") {
 TEST_CASE("a name that a built-in or another UDF holds fails the load") {
     auto clash =
         plugins::host::Plugins::builder().add(UDF_CLASH_PLUGIN_PATH).build();
-    REQUIRE_FALSE(clash.has_value());
-    CHECK(has(dstd::String(clash.error().message()), "abs"));
-    CHECK(has(dstd::String(clash.error().message()), "built-in"));
+    check_refused(clash, "abs", "built-in");
 
-    auto first = load(UDF_PLUGIN_PATH);
+    auto first = require_load(UDF_PLUGIN_PATH);
     auto again = plugins::host::Plugins::builder().add(UDF_PLUGIN_PATH).build();
-    REQUIRE_FALSE(again.has_value());
-    CHECK(has(dstd::String(again.error().message()), "uadd"));
-    CHECK(has(dstd::String(again.error().message()), "already"));
+    check_refused(again, "uadd", "already");
     // The refused load removed nothing of the first.
     CHECK(dataframe::find_udf("uadd") != nullptr);
 }
@@ -347,33 +269,29 @@ TEST_CASE("an argument count outside min and max fails with a message") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of_lines(env, lines_of(ROWS), "arity");
-    auto set = load(UDF_PLUGIN_PATH);
+    auto set = require_load(UDF_PLUGIN_PATH);
 
-    const dstd::String few = failure(v, "derive s = uadd(dur) | select s");
-    CHECK(has(few, "uadd"));
-    CHECK(has(few, "argument"));
-    const dstd::String many =
-        failure(v, "derive s = uadd(dur, ts, 1) | select s");
-    CHECK(has(many, "uadd"));
-    CHECK(has(many, "argument"));
+    check_has_all(failure(v, "derive s = uadd(dur) | select s"), "uadd",
+                  "argument");
+    check_has_all(failure(v, "derive s = uadd(dur, ts, 1) | select s"), "uadd",
+                  "argument");
 }
 
 TEST_CASE("an exec failure reaches the caller with its message") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of_lines(env, lines_of(ROWS), "fail");
-    auto set = load(UDF_PLUGIN_PATH);
+    auto set = require_load(UDF_PLUGIN_PATH);
 
-    const dstd::String why = failure(v, "derive y = ufail(dur) | select y");
-    CHECK(has(why, "ufail"));
-    CHECK(has(why, "refused on purpose"));
+    check_has_all(failure(v, "derive y = ufail(dur) | select y"), "ufail",
+                  "refused on purpose");
 }
 
 TEST_CASE("a slow UDF stops within one step after a deadline") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of_lines(env, lines_of(400), "slow");
-    auto set = load(UDF_PLUGIN_PATH);
+    auto set = require_load(UDF_PLUGIN_PATH);
 
     // 400 rows in steps of 4 rows at 10 ms each take a second.
     const std::int64_t before = counter("udf_plugin_slow_steps");
@@ -401,7 +319,7 @@ TEST_CASE("unloading the plugin removes the UDF and a plan keeps the library") {
     const View v = view_of_lines(env, lines_of(ROWS), "lifetime");
 
     {
-        auto set = load(UDF_PLUGIN_PATH);
+        auto set = require_load(UDF_PLUGIN_PATH);
         REQUIRE(dataframe::find_udf("uplus1") != nullptr);
         REQUIRE(library_mapped());
     }
@@ -409,7 +327,7 @@ TEST_CASE("unloading the plugin removes the UDF and a plan keeps the library") {
     CHECK_FALSE(library_mapped());
     CHECK(has(failure(v, "derive y = uplus1(dur) | select y"), "uplus1"));
 
-    dstd::Optional<plugins::host::Plugins> set = load(UDF_PLUGIN_PATH);
+    dstd::Optional<plugins::host::Plugins> set = require_load(UDF_PLUGIN_PATH);
     dstd::Optional<View> plan = v.duql("derive y = uplus1(dur) | select y");
     REQUIRE(plan->status().has_value());
     set.reset();
@@ -445,7 +363,7 @@ TEST_CASE("a UDF is a join key function and a Bool UDF a join key") {
                         dstd::String(big ? "true" : "false") + R"(,"label":")" +
                         (big ? "large" : "small") + R"("})");
     const View v = view_of_lines(env, lines, "join");
-    auto set = load(UDF_PLUGIN_PATH);
+    auto set = require_load(UDF_PLUGIN_PATH);
 
     const dstd::String runs =
         "let runs = where type == \"run\" | select rid, app; ";
@@ -474,21 +392,19 @@ TEST_CASE("an exec that returns the wrong row count or type is an error") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of_lines(env, lines_of(ROWS), "wrong");
-    auto set = load(UDF_PLUGIN_PATH);
+    auto set = require_load(UDF_PLUGIN_PATH);
 
-    const dstd::String rows = failure(v, "derive y = ubadrows(dur) | select y");
-    CHECK(has(rows, "ubadrows"));
-    CHECK(has(rows, "rows"));
-    const dstd::String type = failure(v, "derive y = ubadtype(dur) | select y");
-    CHECK(has(type, "ubadtype"));
-    CHECK(has(type, "rows of"));
+    check_has_all(failure(v, "derive y = ubadrows(dur) | select y"), "ubadrows",
+                  "rows");
+    check_has_all(failure(v, "derive y = ubadtype(dur) | select y"), "ubadtype",
+                  "rows of");
 }
 
 TEST_CASE("free_bound runs once for every successful bind") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of_lines(env, lines_of(ROWS), "frees");
-    auto set = load(UDF_PLUGIN_PATH);
+    auto set = require_load(UDF_PLUGIN_PATH);
     const std::int64_t binds = counter("udf_plugin_binds");
     const std::int64_t frees = counter("udf_plugin_frees");
     {
@@ -506,7 +422,7 @@ TEST_CASE("a String UDF takes and gives strings") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of_lines(env, lines_of(ROWS), "strings");
-    auto set = load(UDF_PLUGIN_PATH);
+    auto set = require_load(UDF_PLUGIN_PATH);
 
     CHECK(run(v, "s", "derive s = ustr(name) | select s") ==
           expected(ROWS, [](int) { return dstd::String("op!"); }));
@@ -517,7 +433,7 @@ TEST_CASE("unregistering while a plan runs lets the plan finish") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of_lines(env, lines_of(60), "running");
-    dstd::Optional<plugins::host::Plugins> set = load(UDF_PLUGIN_PATH);
+    dstd::Optional<plugins::host::Plugins> set = require_load(UDF_PLUGIN_PATH);
     const std::int64_t before = counter("udf_plugin_slow_steps");
 
     auto task = default_runtime().submit(
@@ -568,7 +484,7 @@ TEST_CASE("a cancel reaches a UDF running in the parallel windows of eval") {
         ~SerialAfter() { dataframe::set_parallel_backend(nullptr, nullptr); }
     } serial_after;
     dataframe::install_runtime_parallel_backend();
-    auto set = load(UDF_PLUGIN_PATH);
+    auto set = require_load(UDF_PLUGIN_PATH);
     dstd::Vector<std::int64_t> xs(70000, 3);
     const auto series = dataframe::Series::flat_i64(xs.data(), 70000);
     auto call = dataframe::udf("uslow");
@@ -595,7 +511,7 @@ TEST_CASE("the duration_udfs example registers two UDFs through the SDK") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of_lines(env, lines_of(ROWS), "example");
-    auto set = load(DURATION_UDFS_PLUGIN_PATH);
+    auto set = require_load(DURATION_UDFS_PLUGIN_PATH);
 
     CHECK(run(v, "ms", "derive ms = to_ms(dur) | select ms") ==
           expected(ROWS,
@@ -720,7 +636,7 @@ TEST_CASE("make_udf<T> refuses a clash and a moved handle keeps one name") {
 
 TEST_CASE("a plugin UDF is found through the op registry and unloads with it") {
     {
-        auto set = load(UDF_PLUGIN_PATH);
+        auto set = require_load(UDF_PLUGIN_PATH);
         CHECK(dftu_op_find("uplus1") != nullptr);
         auto call = dataframe::udf("uplus1");
         CHECK(call.has_value());

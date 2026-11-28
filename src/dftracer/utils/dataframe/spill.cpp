@@ -371,6 +371,14 @@ namespace {
 
 dstd::Result<Series> get_series_data(In& in);
 
+// Gives `col` a copy of the validity bits read for it, when there are nulls.
+void set_validity(dftu_series* col, const std::uint8_t* validity,
+                  std::int64_t n, std::int64_t nulls) {
+    if (validity == nullptr) return;
+    col->validity = copy_bitmap(validity, n);
+    col->null_count = nulls;
+}
+
 dstd::Result<Series> get_series_in(In& in) {
     auto data = get_series_data(in);
     if (!data) return data;
@@ -429,12 +437,7 @@ dstd::Result<Series> get_series_data(In& in) {
         col->length = n;
         col->set_fixed_size(width);
         col->set_child(adopt_series(child->release()));
-        if (validity != nullptr) {
-            const std::size_t vbytes = static_cast<std::size_t>((n + 7) / 8);
-            col->validity = new_buffer(vbytes);
-            std::memcpy(writable(col->validity), validity, vbytes);
-            col->null_count = nulls;
-        }
+        set_validity(col, validity, n, nulls);
         return Series{col};
     }
     if (type == TypeId::List || type == TypeId::LargeList ||
@@ -455,12 +458,7 @@ dstd::Result<Series> get_series_data(In& in) {
         if (off_bytes != 0) std::memcpy(writable(buffer), offs, off_bytes);
         col->offsets = std::move(buffer);
         col->set_child(adopt_series(child->release()));
-        if (validity != nullptr) {
-            const std::size_t vbytes = static_cast<std::size_t>((n + 7) / 8);
-            col->validity = new_buffer(vbytes);
-            std::memcpy(writable(col->validity), validity, vbytes);
-            col->null_count = nulls;
-        }
+        set_validity(col, validity, n, nulls);
         return Series{col};
     }
     if (type == TypeId::Struct) {
@@ -482,12 +480,7 @@ dstd::Result<Series> get_series_data(In& in) {
             col->nested.push_back(
                 {adopt_series(child->release()), std::move(field)});
         }
-        if (validity != nullptr) {
-            const std::size_t vbytes = static_cast<std::size_t>((n + 7) / 8);
-            col->validity = new_buffer(vbytes);
-            std::memcpy(writable(col->validity), validity, vbytes);
-            col->null_count = nulls;
-        }
+        set_validity(col, validity, n, nulls);
         return owner;
     }
     if (type == TypeId::Decimal128 || type == TypeId::Decimal256) {
@@ -501,14 +494,8 @@ dstd::Result<Series> get_series_data(In& in) {
         col->encoding = Encoding::Flat;
         col->length = n;
         col->set_decimal(precision, scale);
-        col->data = new_buffer(bytes);
-        if (bytes != 0) std::memcpy(writable(col->data), data, bytes);
-        if (validity != nullptr) {
-            const std::size_t vbytes = static_cast<std::size_t>((n + 7) / 8);
-            col->validity = new_buffer(vbytes);
-            std::memcpy(writable(col->validity), validity, vbytes);
-            col->null_count = nulls;
-        }
+        col->data = copy_buffer(data, bytes);
+        set_validity(col, validity, n, nulls);
         return Series{col};
     }
     if (type == TypeId::FixedSizeBinary) {
@@ -522,14 +509,8 @@ dstd::Result<Series> get_series_data(In& in) {
         col->encoding = Encoding::Flat;
         col->length = n;
         col->set_fixed_size(width);
-        col->data = new_buffer(bytes);
-        if (bytes != 0) std::memcpy(writable(col->data), data, bytes);
-        if (validity != nullptr) {
-            const std::size_t vbytes = static_cast<std::size_t>((n + 7) / 8);
-            col->validity = new_buffer(vbytes);
-            std::memcpy(writable(col->validity), validity, vbytes);
-            col->null_count = nulls;
-        }
+        col->data = copy_buffer(data, bytes);
+        set_validity(col, validity, n, nulls);
         return Series{col};
     }
     if (is_wide_offset_type(type) || !byte_width(type)) {
@@ -548,18 +529,9 @@ dstd::Result<Series> get_series_data(In& in) {
         col->type = type;
         col->encoding = Encoding::Flat;
         col->length = n;
-        col->offsets = new_buffer(off_bytes);
-        std::memcpy(writable(col->offsets), offs, off_bytes);
-        col->data = new_buffer(static_cast<std::size_t>(nbytes));
-        if (nbytes != 0)
-            std::memcpy(writable(col->data), data,
-                        static_cast<std::size_t>(nbytes));
-        if (validity != nullptr) {
-            const std::size_t vbytes = static_cast<std::size_t>((n + 7) / 8);
-            col->validity = new_buffer(vbytes);
-            std::memcpy(writable(col->validity), validity, vbytes);
-            col->null_count = nulls;
-        }
+        col->offsets = copy_buffer(offs, off_bytes);
+        col->data = copy_buffer(data, static_cast<std::size_t>(nbytes));
+        set_validity(col, validity, n, nulls);
         return Series{col};
     }
     const std::size_t bytes = buffer_bytes(type, n);

@@ -25,6 +25,8 @@
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <dftracer/utils/trace/views/view_scan.h>
 #include <doctest/doctest.h>
+#include <plugins/fold_harness.h>
+#include <plugins/series_cols.h>
 #include <plugins/test_abi_ctx.h>
 #include <task_result.h>
 
@@ -36,6 +38,15 @@
 using namespace dftracer::utils;
 
 namespace {
+
+using plugin_test::finalize_now;
+using plugin_test::num_at;
+using plugin_test::PortHolder;
+using plugin_test::result_frame;
+using plugin_test::run_slices;
+using plugin_test::SeriesCols;
+using plugin_test::stateless_plugin;
+using plugin_test::str_at;
 
 trace::views::detail::FoldEvent evt(dstd::StringIntern& intern,
                                     std::uint64_t pid, std::uint64_t dur,
@@ -84,24 +95,12 @@ dftu_status wrappers_columns(dftu_ctx* ctx, void*, const dftu_dataframe* df,
 }
 
 dftu_plugin make_wrappers_plugin() {
-    dftu_plugin p{};
-    p.struct_size = sizeof(p);
-    p.plan_duql = [](void*) -> const char* { return nullptr; };
-    p.make_slice = [](dftu_ctx*, void*, void** out) -> dftu_status {
-        static int sentinel;
-        *out = &sentinel;
-        return DFTU_OK;
-    };
-    p.merge = [](dftu_ctx*, void*, void*) -> dftu_status { return DFTU_OK; };
-    p.on_finalize = [](dftu_ctx*, void*, const dftu_plugin_host*,
-                       dftu_task** pending) -> dftu_status {
-        *pending = nullptr;
-        return DFTU_OK;
-    };
-    p.destroy_slice = [](void*) {};
-    p.destroy = [](void*) {};
-    p.on_batch = wrappers_columns;
-    return p;
+    return stateless_plugin(wrappers_columns,
+                            [](dftu_ctx*, void*, const dftu_plugin_host*,
+                               dftu_task** pending) -> dftu_status {
+                                *pending = nullptr;
+                                return DFTU_OK;
+                            });
 }
 
 // Two worker slices merged into a master. pid 1: durs {10, 20, 5}, names
@@ -113,64 +112,8 @@ void run_wrappers(dstd::StringIntern& intern,
     const dstd::Vector<dstd::Vector<trace::views::detail::FoldEvent>> slices = {
         {evt(intern, 1, 10, "read"), evt(intern, 1, 20, "read")},
         {evt(intern, 1, 5, "write"), evt(intern, 2, 7, "write")}};
-    for (const auto& evs : slices) {
-        auto slice = master.slice();
-        auto* pf = static_cast<plugins::host::PluginFold*>(slice.get());
-        trace::views::detail::ScanUnit unit;
-        dftu_utils_test::ok(pf->step(trace::views::detail::FoldBatch{
-            dstd::Span<const trace::views::detail::FoldEvent>(evs), unit, {}}));
-        dftu_utils_test::ok(master.merge(*pf));
-    }
-    Runtime rt(1);
-    dftu_utils_test::ok(
-        rt.submit(coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-                      const trace::views::detail::CoverageSet covered{};
-                      auto finalized = co_await master.finalize(covered);
-                      CHECK(finalized.has_value());
-                  }),
-                  "fin")
-            .wait());
-    rt.shutdown();
-}
-
-dftu_dataframe* result_frame(plugins::NamedResultRegistry& named,
-                             dstd::StringView name) {
-    auto it = named.results().find(name);
-    if (it == named.results().end()) return nullptr;
-    if (!std::holds_alternative<plugins::OwnedDataFrame>(it->second))
-        return nullptr;
-    return std::get<plugins::OwnedDataFrame>(it->second).get();
-}
-
-double num_at(const dftu_series* col, std::int64_t r) {
-    dftu_series* flat = dftu_series_materialize(col);
-    const void* d = dftu_series_data(flat);
-    double out = 0.0;
-    switch (dftu_series_type(flat)) {
-        case DFTU_TYPE_INT64:
-            out = static_cast<double>(static_cast<const std::int64_t*>(d)[r]);
-            break;
-        case DFTU_TYPE_UINT64:
-            out = static_cast<double>(static_cast<const std::uint64_t*>(d)[r]);
-            break;
-        case DFTU_TYPE_FLOAT64:
-            out = static_cast<const double*>(d)[r];
-            break;
-        default:
-            break;
-    }
-    dftu_series_free(flat);
-    return out;
-}
-
-dstd::String str_at(const dftu_series* col, std::int64_t r) {
-    dftu_series* flat = dftu_series_materialize(col);
-    const std::int32_t* off = dftu_series_offsets(flat);
-    const char* data = static_cast<const char*>(dftu_series_data(flat));
-    dstd::String out(data + off[r],
-                     static_cast<std::size_t>(off[r + 1] - off[r]));
-    dftu_series_free(flat);
-    return out;
+    run_slices(master, slices);
+    finalize_now(master);
 }
 
 }  // namespace
@@ -185,14 +128,10 @@ TEST_SUITE("PluginCxxWrappers") {
         REQUIRE(out != nullptr);
         REQUIRE(dftu_dataframe_num_rows(out) == 1);
 
-        dftu_series* n = dftu_dataframe_column(out, "n");
-        dftu_series* sum = dftu_dataframe_column(out, "sum_dur");
-        REQUIRE(n);
-        REQUIRE(sum);
-        CHECK(num_at(n, 0) == doctest::Approx(4.0));
-        CHECK(num_at(sum, 0) == doctest::Approx(42.0));
-        dftu_series_free(n);
-        dftu_series_free(sum);
+        SeriesCols cols(out, {"n", "sum_dur"});
+
+        CHECK(num_at(cols["n"], 0) == doctest::Approx(4.0));
+        CHECK(num_at(cols["sum_dur"], 0) == doctest::Approx(42.0));
     }
 
     TEST_CASE("a keyed Agg merges several reductions per key") {
@@ -204,36 +143,25 @@ TEST_SUITE("PluginCxxWrappers") {
         REQUIRE(out != nullptr);
         REQUIRE(dftu_dataframe_num_rows(out) == 2);
 
-        dftu_series* pid = dftu_dataframe_column(out, "pid");
-        dftu_series* hits = dftu_dataframe_column(out, "hits");
-        dftu_series* sum = dftu_dataframe_column(out, "sum_dur");
-        dftu_series* mean = dftu_dataframe_column(out, "mean_dur");
-        REQUIRE(pid);
-        REQUIRE(hits);
-        REQUIRE(sum);
-        REQUIRE(mean);
+        SeriesCols cols(out, {"pid", "hits", "sum_dur", "mean_dur"});
 
         bool saw1 = false, saw2 = false;
         for (std::int64_t r = 0; r < dftu_dataframe_num_rows(out); ++r) {
-            if (num_at(pid, r) == doctest::Approx(1.0)) {
-                CHECK(num_at(hits, r) == doctest::Approx(3.0));
-                CHECK(num_at(sum, r) == doctest::Approx(35.0));
-                CHECK(num_at(mean, r) == doctest::Approx(35.0 / 3.0));
+            if (num_at(cols["pid"], r) == doctest::Approx(1.0)) {
+                CHECK(num_at(cols["hits"], r) == doctest::Approx(3.0));
+                CHECK(num_at(cols["sum_dur"], r) == doctest::Approx(35.0));
+                CHECK(num_at(cols["mean_dur"], r) ==
+                      doctest::Approx(35.0 / 3.0));
                 saw1 = true;
-            } else if (num_at(pid, r) == doctest::Approx(2.0)) {
-                CHECK(num_at(hits, r) == doctest::Approx(1.0));
-                CHECK(num_at(sum, r) == doctest::Approx(7.0));
-                CHECK(num_at(mean, r) == doctest::Approx(7.0));
+            } else if (num_at(cols["pid"], r) == doctest::Approx(2.0)) {
+                CHECK(num_at(cols["hits"], r) == doctest::Approx(1.0));
+                CHECK(num_at(cols["sum_dur"], r) == doctest::Approx(7.0));
+                CHECK(num_at(cols["mean_dur"], r) == doctest::Approx(7.0));
                 saw2 = true;
             }
         }
         CHECK(saw1);
         CHECK(saw2);
-
-        dftu_series_free(pid);
-        dftu_series_free(hits);
-        dftu_series_free(sum);
-        dftu_series_free(mean);
     }
 
     TEST_CASE("a String key column materializes as text, not a raw id") {
@@ -245,26 +173,17 @@ TEST_SUITE("PluginCxxWrappers") {
         REQUIRE(out != nullptr);
         REQUIRE(dftu_dataframe_num_rows(out) == 3);
 
-        dftu_series* pid = dftu_dataframe_column(out, "pid");
-        dftu_series* name = dftu_dataframe_column(out, "name");
-        dftu_series* n = dftu_dataframe_column(out, "n");
-        REQUIRE(pid);
-        REQUIRE(name);
-        REQUIRE(n);
+        SeriesCols cols(out, {"pid", "name", "n"});
 
         // Each key column keeps its own type: pid stays numeric, name resolves
         // to the interned bytes.
         dstd::Map<dstd::String, double> counts;
         for (std::int64_t r = 0; r < dftu_dataframe_num_rows(out); ++r)
-            counts[dstd::to_string(static_cast<int>(num_at(pid, r))) + "/" +
-                   str_at(name, r)] = num_at(n, r);
+            counts[dstd::to_string(static_cast<int>(num_at(cols["pid"], r))) +
+                   "/" + str_at(cols["name"], r)] = num_at(cols["n"], r);
         CHECK(counts["1/read"] == doctest::Approx(2.0));
         CHECK(counts["1/write"] == doctest::Approx(1.0));
         CHECK(counts["2/write"] == doctest::Approx(1.0));
-
-        dftu_series_free(pid);
-        dftu_series_free(name);
-        dftu_series_free(n);
     }
 
     TEST_CASE("set_union collapses each key's distinct values") {
@@ -276,14 +195,11 @@ TEST_SUITE("PluginCxxWrappers") {
         REQUIRE(out != nullptr);
         REQUIRE(dftu_dataframe_num_rows(out) == 2);
 
-        dftu_series* pid = dftu_dataframe_column(out, "pid");
-        dftu_series* names = dftu_dataframe_column(out, "names");
-        REQUIRE(pid);
-        REQUIRE(names);
+        SeriesCols cols(out, {"pid", "names"});
 
         for (std::int64_t r = 0; r < dftu_dataframe_num_rows(out); ++r) {
-            const dstd::String v = str_at(names, r);
-            if (num_at(pid, r) == doctest::Approx(1.0)) {
+            const dstd::String v = str_at(cols["names"], r);
+            if (num_at(cols["pid"], r) == doctest::Approx(1.0)) {
                 CHECK(v.find("read") != dstd::String::npos);
                 CHECK(v.find("write") != dstd::String::npos);
             } else {
@@ -291,9 +207,6 @@ TEST_SUITE("PluginCxxWrappers") {
                 CHECK(v.find("read") == dstd::String::npos);
             }
         }
-
-        dftu_series_free(pid);
-        dftu_series_free(names);
     }
 
     TEST_CASE("Host::agg_result yields an empty frame for an unknown name") {
@@ -411,21 +324,6 @@ struct PortConsumer {
     }
     void merge(PortConsumer&) {}
     void finalize(dftracer::utils::plugins::Host) {}
-};
-
-struct PortHolder {
-    dftu_plugin* plugin;
-    dstd::UniquePtr<plugins::host::PluginFold> fold;
-    PortHolder(dftu_plugin* p, dstd::StringIntern& intern,
-               trace::views::detail::FoldPortBus* bus)
-        : plugin(p),
-          fold(dstd::make_unique<plugins::host::PluginFold>(p, intern)) {
-        fold->bind_port_bus(bus);
-    }
-    ~PortHolder() {
-        fold.reset();
-        if (plugin && plugin->destroy) plugin->destroy(plugin->self);
-    }
 };
 
 }  // namespace

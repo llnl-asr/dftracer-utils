@@ -375,7 +375,7 @@ add_test(
   NAME one_json_escape
   COMMAND
     sh -c
-    "bad=$(grep -rnF '\\u00' \"$0/include\" \"$0/src\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v -e 'dftracer/utils/dstd/vendor/' -e 'dftracer/utils/json/json_escape.h' -e 'dftracer/utils/arrow/index_metadata.cpp' -e 'dftracer/utils/duql/detail/string_literal.h' -e 'dftracer/utils/yaml/escape.h' -e 'dftracer/utils/trace/index/store/shard_manifest.cpp' -e 'dftracer/utils/plugins/host/fold_adapter.cpp'); if [ -n \"$bad\" ]; then echo \"JSON control-byte escapes belong in src/dftracer/utils/json/json_escape.h; allow behavior-specific escapers:\"; echo \"$bad\"; exit 1; fi"
+    "bad=$(grep -rnF '\\u00' \"$0/include\" \"$0/src\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v -e 'dftracer/utils/dstd/vendor/' -e 'dftracer/utils/json/json_escape.h' -e 'dftracer/utils/arrow/index_metadata.cpp' -e 'dftracer/utils/duql/detail/string_literal.h' -e 'dftracer/utils/yaml/escape.h'); if [ -n \"$bad\" ]; then echo \"JSON control-byte escapes belong in src/dftracer/utils/json/json_escape.h; allow behavior-specific escapers:\"; echo \"$bad\"; exit 1; fi"
     ${CMAKE_SOURCE_DIR})
 add_test(
   NAME one_hex_table
@@ -1102,6 +1102,7 @@ set(TEST_BINARY_SOURCES
 if(DFTRACER_UTILS_BUILD_SHARED)
   add_library(dftu_fake_comm_backend MODULE comm/fake_backend/c_api.cpp)
   target_link_libraries(dftu_fake_comm_backend PRIVATE dftracer_utils)
+  target_include_directories(dftu_fake_comm_backend PRIVATE ${CMAKE_SOURCE_DIR}/tests)
   set_target_properties(
     dftu_fake_comm_backend
     PROPERTIES PREFIX "lib"
@@ -1111,6 +1112,7 @@ if(DFTRACER_UTILS_BUILD_SHARED)
   # The same library with this build's stamp and another API version.
   add_library(dftu_fake_comm_api_backend MODULE comm/fake_backend/api/c_api.cpp)
   target_link_libraries(dftu_fake_comm_api_backend PRIVATE dftracer_utils)
+  target_include_directories(dftu_fake_comm_api_backend PRIVATE ${CMAKE_SOURCE_DIR}/tests)
   target_compile_definitions(
     dftu_fake_comm_api_backend
     PRIVATE DFTU_FAKE_STAMP="${DFTU_COMM_BUILD_STAMP}")

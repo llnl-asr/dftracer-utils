@@ -25,6 +25,17 @@ dftu_status denied(::dftu_ctx* ctx, BuildHost& host, dstd::StringView what) {
                      "registration only");
 }
 
+// Runs `register_it(host, name)`; a name it registered is kept for the loader
+// to undo.
+template <class Register>
+dftu_status record_registration(void* h, Registry kind, dstd::StringView name,
+                                Register register_it) {
+    BuildHost& bh = self_of(h);
+    const dftu_status status = register_it(bh, name);
+    if (status >= 0) bh.registered(kind).emplace_back(name);
+    return status;
+}
+
 dftu_status build_ops_run(::dftu_ctx* ctx, void* h, const char*,
                           const ::dftu_series* const*, std::uint32_t,
                           const ::dftu_op_arg*, ::dftu_series**) {
@@ -51,10 +62,11 @@ const ::dftu_op_desc* build_ops_find(void*, const char* name) {
 
 dftu_status build_ops_register(::dftu_ctx* ctx, void* h,
                                const ::dftu_op_desc* desc) {
-    const dftu_status status =
-        detail::register_plugin_op(ctx, desc, self_of(h).library());
-    if (status >= 0) self_of(h).registered_ops().emplace_back(desc->name);
-    return status;
+    return record_registration(
+        h, Registry::Op, view_of(desc ? desc->name : nullptr),
+        [&](BuildHost& bh, dstd::StringView) {
+            return detail::register_plugin_op(ctx, desc, bh.library());
+        });
 }
 
 dftu_status build_ops_run_lazy(::dftu_ctx* ctx, void* h, const char*,
@@ -65,18 +77,20 @@ dftu_status build_ops_run_lazy(::dftu_ctx* ctx, void* h, const char*,
 
 dftu_status build_ops_register_udf(::dftu_ctx* ctx, void* h,
                                    const ::dftu_udf_desc* desc, void* self) {
-    const dftu_status status =
-        detail::register_plugin_udf(ctx, desc, self, self_of(h).library());
-    if (status >= 0) self_of(h).registered_udfs().emplace_back(desc->name);
-    return status;
+    return record_registration(
+        h, Registry::Udf, view_of(desc ? desc->name : nullptr),
+        [&](BuildHost& bh, dstd::StringView) {
+            return detail::register_plugin_udf(ctx, desc, self, bh.library());
+        });
 }
 
 dftu_status build_ops_register_udaf(::dftu_ctx* ctx, void* h,
                                     const ::dftu_udaf_desc* desc, void* self) {
-    const dftu_status status =
-        detail::register_plugin_udaf(ctx, desc, self, self_of(h).library());
-    if (status >= 0) self_of(h).registered_udafs().emplace_back(desc->name);
-    return status;
+    return record_registration(
+        h, Registry::Udaf, view_of(desc ? desc->name : nullptr),
+        [&](BuildHost& bh, dstd::StringView) {
+            return detail::register_plugin_udaf(ctx, desc, self, bh.library());
+        });
 }
 
 const ::dftu_svc_ops g_build_ops = {
@@ -146,15 +160,7 @@ dftu_status build_channel_open(::dftu_ctx* ctx, void* h,
         return host_fail(ctx, DFTU_E_INVALID,
                          "channel_open: NULL descriptor or out");
     }
-    if (!plugin_struct_size_ok(
-            PluginStruct::ChannelDesc, desc->struct_size,
-            static_cast<std::uint32_t>(sizeof(::dftu_channel_desc)))) {
-        return host_fail(
-            ctx, DFTU_E_INVALID,
-            dstd::fmt<"channel_open: struct_size {} is not {}">(
-                desc->struct_size,
-                static_cast<std::uint32_t>(sizeof(::dftu_channel_desc))));
-    }
+    if (const dftu_status st = check_channel_desc(ctx, desc); st < 0) return st;
     bool is_own = false;
     auto full = qualify_port_name(bh.declared_name(),
                                   desc->name ? desc->name : "", &is_own);
@@ -236,6 +242,23 @@ dftu_status build_latest_get(::dftu_ctx* ctx, void* h, const char*, void*,
     return denied(ctx, self_of(h), DFTU_SVC_PORTS "::latest_get");
 }
 
+// The qualified name of a phase result this plugin owns, or the failure.
+dftu_status own_phase_name(::dftu_ctx* ctx, BuildHost& bh,
+                           dstd::StringView name, dstd::StringView verb,
+                           dstd::String* full) {
+    bool is_own = false;
+    auto qualified = qualify_port_name(bh.declared_name(), name, &is_own);
+    if (!qualified) return host_fail(ctx, qualified.error());
+    if (!is_own) {
+        return host_fail(
+            ctx, DFTU_E_INVALID,
+            dstd::fmt<"phase result '{}' belongs to another plugin; only its "
+                      "owner {} generations">(*qualified, verb));
+    }
+    *full = std::move(*qualified);
+    return DFTU_OK;
+}
+
 dftu_status build_phase_declare(::dftu_ctx* ctx, void* h, const char* name,
                                 ::dftu_merge_op op, ::dftu_type type,
                                 std::uint64_t generation,
@@ -245,30 +268,26 @@ dftu_status build_phase_declare(::dftu_ctx* ctx, void* h, const char* name,
         return host_fail(ctx, DFTU_E_INVALID,
                          "phase_declare: NULL name or out_generation");
     }
-    bool is_own = false;
-    auto full = qualify_port_name(bh.declared_name(), name, &is_own);
-    if (!full) return host_fail(ctx, full.error());
-    if (!is_own) {
-        return host_fail(
-            ctx, DFTU_E_INVALID,
-            dstd::fmt<"phase result '{}' belongs to another plugin; only its "
-                      "owner declares generations">(*full));
-    }
+    dstd::String full;
+    if (const dftu_status st =
+            own_phase_name(ctx, bh, view_of(name), "declares", &full);
+        st < 0)
+        return st;
     if (!phase_merge_accepts(op, type)) {
         return host_fail(
             ctx, DFTU_E_INVALID,
             dstd::fmt<"phase result '{}': merge {} does not take value type "
-                      "{}">(*full, op, type));
+                      "{}">(full, op, type));
     }
     std::uint64_t next = 1;
     for (const PhaseDecl& seen : bh.ports().phases) {
-        if (seen.name != *full) continue;
+        if (seen.name != full) continue;
         next = seen.generation + 1;
         if (seen.op != op || seen.type != type) {
             return host_fail(
                 ctx, DFTU_E_INVALID,
                 dstd::fmt<"phase result '{}': every generation keeps one "
-                          "merge and one value type">(*full));
+                          "merge and one value type">(full));
         }
     }
     if (generation != 0 && generation != next) {
@@ -276,9 +295,9 @@ dftu_status build_phase_declare(::dftu_ctx* ctx, void* h, const char* name,
             ctx, DFTU_E_INVALID,
             dstd::fmt<"phase result '{}': generation {} would skip {}; the "
                       "host assigns generations in order from 1 and the next "
-                      "is {}">(*full, generation, next, next));
+                      "is {}">(full, generation, next, next));
     }
-    bh.ports().phases.push_back({std::move(*full), next, op, type});
+    bh.ports().phases.push_back({std::move(full), next, op, type});
     *out_generation = next;
     return DFTU_OK;
 }
@@ -307,25 +326,21 @@ dftu_status build_phase_seed(::dftu_ctx* ctx, void* h, const char* name,
     if (name == nullptr) {
         return host_fail(ctx, DFTU_E_INVALID, "phase_seed: NULL name");
     }
-    bool is_own = false;
-    auto full = qualify_port_name(bh.declared_name(), name, &is_own);
-    if (!full) return host_fail(ctx, full.error());
-    if (!is_own) {
-        return host_fail(
-            ctx, DFTU_E_INVALID,
-            dstd::fmt<"phase result '{}' belongs to another plugin; only its "
-                      "owner seeds generations">(*full));
-    }
+    dstd::String full;
+    if (const dftu_status st =
+            own_phase_name(ctx, bh, view_of(name), "seeds", &full);
+        st < 0)
+        return st;
     const std::int32_t merge = phase_seed_merge(seed);
     if (merge < 0) {
-        return host_fail(ctx, DFTU_E_INVALID,
-                         dstd::fmt<"phase result '{}': {} is not a phase seed">(
-                             *full, seed));
+        return host_fail(
+            ctx, DFTU_E_INVALID,
+            dstd::fmt<"phase result '{}': {} is not a phase seed">(full, seed));
     }
     PhaseDecl* decl = nullptr;
     const PhaseDecl* before = nullptr;
     for (PhaseDecl& seen : bh.ports().phases) {
-        if (seen.name != *full) continue;
+        if (seen.name != full) continue;
         if (seen.generation == generation) decl = &seen;
         if (seen.generation + 1 == generation) before = &seen;
     }
@@ -334,14 +349,14 @@ dftu_status build_phase_seed(::dftu_ctx* ctx, void* h, const char* name,
             ctx, DFTU_E_NOT_FOUND,
             dstd::fmt<"phase result '{}' generation {} was not declared; "
                       "declare it with phase_declare before seeding it">(
-                *full, generation));
+                full, generation));
     }
     if (decl->op != merge || decl->type != DFTU_T_U64) {
         return host_fail(
             ctx, DFTU_E_INVALID,
             dstd::fmt<"phase result '{}' generation {}: seed {} takes merge {} "
                       "and value type U64, but it was declared with merge {} "
-                      "and value type {}">(*full, generation,
+                      "and value type {}">(full, generation,
                                            phase_seed_name(seed), merge,
                                            decl->op, decl->type));
     }
@@ -349,14 +364,14 @@ dftu_status build_phase_seed(::dftu_ctx* ctx, void* h, const char* name,
         return host_fail(
             ctx, DFTU_E_INVALID,
             dstd::fmt<"phase result '{}' generation {} is already seeded">(
-                *full, generation));
+                full, generation));
     }
     if (generation > 1 && (before == nullptr || before->seed == 0)) {
         return host_fail(
             ctx, DFTU_E_INVALID,
             dstd::fmt<"phase result '{}' generation {}: a seed needs every "
                       "earlier generation seeded too, since generations seal "
-                      "in order">(*full, generation));
+                      "in order">(full, generation));
     }
     decl->seed = seed;
     return DFTU_OK;
@@ -373,13 +388,12 @@ const ::dftu_svc_ports g_build_ports = {
 
 dftu_status build_register_provider(::dftu_ctx* ctx, void* h, const char* name,
                                     const ::dftu_source_vt* vt, void* self) {
-    BuildHost& bh = self_of(h);
-    const dstd::StringView view =
-        name ? dstd::StringView(name) : dstd::StringView();
-    const dftu_status status = detail::register_plugin_provider(
-        ctx, bh.declared_name(), view, vt, self, bh.library(), bh.memory());
-    if (status >= 0) bh.registered_providers().emplace_back(view);
-    return status;
+    return record_registration(h, Registry::Provider, view_of(name),
+                               [&](BuildHost& bh, dstd::StringView view) {
+                                   return detail::register_plugin_provider(
+                                       ctx, bh.declared_name(), view, vt, self,
+                                       bh.library(), bh.memory());
+                               });
 }
 
 const ::dftu_svc_providers g_build_providers = {sizeof(::dftu_svc_providers),
@@ -387,24 +401,22 @@ const ::dftu_svc_providers g_build_providers = {sizeof(::dftu_svc_providers),
 
 dftu_status build_register_format(::dftu_ctx* ctx, void* h, const char* name,
                                   const ::dftu_file_format_vt* vt, void* self) {
-    BuildHost& bh = self_of(h);
-    const dstd::StringView view =
-        name ? dstd::StringView(name) : dstd::StringView();
-    const dftu_status status = detail::register_plugin_file_format(
-        ctx, bh.declared_name(), view, vt, self, bh.library(), bh.memory());
-    if (status >= 0) bh.registered_file_formats().emplace_back(view);
-    return status;
+    return record_registration(h, Registry::FileFormat, view_of(name),
+                               [&](BuildHost& bh, dstd::StringView view) {
+                                   return detail::register_plugin_file_format(
+                                       ctx, bh.declared_name(), view, vt, self,
+                                       bh.library(), bh.memory());
+                               });
 }
 
 dftu_status build_register_sink(::dftu_ctx* ctx, void* h, const char* name,
                                 const ::dftu_sink_vt* vt, void* self) {
-    BuildHost& bh = self_of(h);
-    const dstd::StringView view =
-        name ? dstd::StringView(name) : dstd::StringView();
-    const dftu_status status = detail::register_plugin_sink(
-        ctx, bh.declared_name(), view, vt, self, bh.library());
-    if (status >= 0) bh.registered_sinks().emplace_back(view);
-    return status;
+    return record_registration(h, Registry::Sink, view_of(name),
+                               [&](BuildHost& bh, dstd::StringView view) {
+                                   return detail::register_plugin_sink(
+                                       ctx, bh.declared_name(), view, vt, self,
+                                       bh.library());
+                               });
 }
 
 const ::dftu_svc_file_formats g_build_file_formats = {
@@ -413,13 +425,12 @@ const ::dftu_svc_file_formats g_build_file_formats = {
 
 dftu_status build_register_node(::dftu_ctx* ctx, void* h, const char* name,
                                 const ::dftu_node_vt* vt, void* self) {
-    BuildHost& bh = self_of(h);
-    const dstd::StringView view =
-        name ? dstd::StringView(name) : dstd::StringView();
-    const dftu_status status = detail::register_plugin_node(
-        ctx, view, vt, self, bh.library(), bh.memory());
-    if (status >= 0) bh.registered_nodes().emplace_back(view);
-    return status;
+    return record_registration(h, Registry::Node, view_of(name),
+                               [&](BuildHost& bh, dstd::StringView view) {
+                                   return detail::register_plugin_node(
+                                       ctx, view, vt, self, bh.library(),
+                                       bh.memory());
+                               });
 }
 
 const ::dftu_svc_nodes g_build_nodes = {sizeof(::dftu_svc_nodes),
@@ -427,13 +438,12 @@ const ::dftu_svc_nodes g_build_nodes = {sizeof(::dftu_svc_nodes),
 
 dftu_status build_register_index(::dftu_ctx* ctx, void* h, const char* name,
                                  const ::dftu_index_extension* vt, void* self) {
-    BuildHost& bh = self_of(h);
-    const dstd::StringView view =
-        name ? dstd::StringView(name) : dstd::StringView();
-    const dftu_status status = detail::register_plugin_index_extension(
-        ctx, view, vt, self, bh.library());
-    if (status >= 0) bh.registered_index_extensions().emplace_back(view);
-    return status;
+    return record_registration(
+        h, Registry::IndexExtension, view_of(name),
+        [&](BuildHost& bh, dstd::StringView view) {
+            return detail::register_plugin_index_extension(ctx, view, vt, self,
+                                                           bh.library());
+        });
 }
 
 const ::dftu_svc_index g_build_index = {

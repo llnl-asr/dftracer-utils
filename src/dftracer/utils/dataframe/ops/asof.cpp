@@ -13,16 +13,6 @@
 
 namespace dftracer::utils::dataframe {
 
-namespace {
-
-struct RightPartition {
-    std::int64_t rep;
-    std::int64_t start;
-    std::int64_t time_end;  // the first null-time row, which sorts last
-};
-
-}  // namespace
-
 static dstd::Result<DataFrame> asof_raw(const DataFrame& left,
                                         const DataFrame& right,
                                         dstd::StringView on,
@@ -38,66 +28,27 @@ static dstd::Result<DataFrame> asof_raw(const DataFrame& left,
     if (left.columns[lt_at].type() != right.columns[rt_at].type())
         return invalid_argument<"asof: ts column types differ">();
     dstd::Vector<std::size_t> skip{rt_at};
-    for (const dstd::String& n : by) {
-        const dstd::Result<std::size_t> lc = ops::column_named(left, n, "asof");
-        if (!lc) return lc.error();
-        const dstd::Result<std::size_t> rc =
-            ops::column_named(right, n, "asof");
-        if (!rc) return rc.error();
-        if (left.columns[*lc].type() != right.columns[*rc].type())
-            return invalid_argument<"asof: equi column types differ">();
-        skip.push_back(*rc);
-    }
+    if (auto added = ops::add_equi_columns(left, right, by, "asof", skip);
+        !added)
+        return added.error();
     if (!ColumnReader::supports(left.columns[lt_at].type()))
         return invalid_argument<"asof: ts column must be numeric">();
 
-    dstd::Result<dstd::Vector<ColumnReader>> lviews =
-        ops::views_of(left, by, "asof");
-    if (!lviews) return lviews.error();
-    dstd::Result<dstd::Vector<ColumnReader>> rviews =
-        ops::views_of(right, by, "asof");
-    if (!rviews) return rviews.error();
-    dstd::Vector<ColumnReader> lequi = std::move(*lviews);
-    dstd::Vector<ColumnReader> requi = std::move(*rviews);
-    dstd::Vector<ColumnReader> lkeys = lequi;
-    dstd::Vector<ColumnReader> rkeys = requi;
-    lkeys.emplace_back(left.columns[lt_at]);
-    rkeys.emplace_back(right.columns[rt_at]);
+    dstd::Result<ops::EquiPlan> plan =
+        ops::equi_plan(left, right, by, lt_at, rt_at, "asof");
+    if (!plan) return plan.error();
+    const auto& [lequi, requi, lkeys, rkeys, lorder, rorder, rparts] = *plan;
     const ColumnReader& lts = lkeys.back();
     const ColumnReader& rts = rkeys.back();
     if (lts.is_bytes())
         return invalid_argument<"asof: ts column must be numeric">();
-
     const std::int64_t L = left.num_rows();
-    const std::int64_t R = right.num_rows();
-    const dstd::Vector<std::int64_t> lorder = order_rows(lkeys, L);
-    const dstd::Vector<std::int64_t> rorder = order_rows(rkeys, R);
-
-    dstd::Vector<RightPartition> rparts;
-    for (std::int64_t i = 0; i < R;) {
-        const std::int64_t j = run_end(requi, rorder, i);
-        std::int64_t te = i;
-        while (te < j && !rts.is_missing(rorder[static_cast<std::size_t>(te)]))
-            ++te;
-        rparts.push_back({rorder[static_cast<std::size_t>(i)], i, te});
-        i = j;
-    }
 
     dstd::Vector<std::int64_t> match(static_cast<std::size_t>(L), -1);
     const bool has_tol = tolerance.has_value();
-    std::size_t rp = 0;
-    for (std::int64_t li = 0; li < L;) {
-        const std::int64_t lrep = lorder[static_cast<std::size_t>(li)];
-        const std::int64_t lj = run_end(lequi, lorder, li);
-        while (rp < rparts.size() &&
-               ops::compare_keys(lequi, lrep, requi, rparts[rp].rep) > 0)
-            ++rp;
-        const bool matched =
-            rp < rparts.size() &&
-            ops::compare_keys(lequi, lrep, requi, rparts[rp].rep) == 0;
-        const std::int64_t rstart = matched ? rparts[rp].start : 0;
-        const std::int64_t rend = matched ? rparts[rp].time_end : 0;
-
+    ops::for_each_left_group(*plan, [&](std::int64_t li, std::int64_t lj,
+                                        bool matched, std::int64_t rstart,
+                                        std::int64_t rend) {
         // Left rows are time-ascending within the partition, so the cursors
         // only move forward. `cur` chases the Backward/Forward boundary, and
         // `ge` and `gt` are the first right time >= and > the left time.
@@ -137,8 +88,7 @@ static dstd::Result<DataFrame> asof_raw(const DataFrame& left,
             if (!has_tol || ops::within(lts, lr, rts, rr, *tolerance))
                 match[static_cast<std::size_t>(lr)] = rr;
         }
-        li = lj;
-    }
+    });
 
     dstd::Vector<std::int64_t> right_rows(static_cast<std::size_t>(L));
     for (std::size_t i = 0; i < right_rows.size(); ++i)

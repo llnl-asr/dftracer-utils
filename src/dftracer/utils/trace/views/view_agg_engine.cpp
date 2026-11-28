@@ -22,6 +22,7 @@
 #include <dftracer/utils/trace/views/batch_bridge.h>
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/native_row_fold.h>
+#include <dftracer/utils/trace/views/stream_rows.h>
 #include <dftracer/utils/trace/views/view_agg_engine.h>
 #include <dftracer/utils/trace/views/view_agg_partials.h>
 #include <dftracer/utils/trace/views/view_aggregate.h>
@@ -295,6 +296,29 @@ bool key_is_nullable(const GroupKey& gk) {
     return gk.kind == GroupKey::Kind::Arg || gk.kind == GroupKey::Kind::Field;
 }
 
+// A String column of `cell(r)` for each row of `src`; a nullable key keeps its
+// null cells null.
+template <class Cell>
+dataframe::Series group_key_column(const dataframe::Series& src,
+                                   bool nullable_key, Cell&& cell) {
+    const std::int64_t n = src.length();
+    const bool nullable = nullable_key && src.null_count() > 0;
+    dstd::Vector<dstd::String> vals(static_cast<std::size_t>(n));
+    dstd::Vector<std::uint8_t> vbits(
+        nullable ? (static_cast<std::size_t>(n) + 7) / 8 : 0, 0);
+    for (std::int64_t r = 0; r < n; ++r) {
+        if (nullable) {
+            if (src.is_null(r)) continue;
+            vbits[static_cast<std::size_t>(r) >> 3] |=
+                static_cast<std::uint8_t>(1u << (r & 7));
+        }
+        vals[static_cast<std::size_t>(r)] = cell(r);
+    }
+    dstd::Vector<dstd::StringView> views(vals.begin(), vals.end());
+    return dataframe::Series::strings(dstd::Span<const dstd::StringView>(views),
+                                      nullable ? vbits.data() : nullptr);
+}
+
 // Resolve one already-stringified hash group-key column to its resolved name,
 // matching resolve_group_keys/resolve_group_value exactly (same GroupResolver,
 // same FileName-from-FilePath basename derivation).
@@ -302,26 +326,10 @@ dataframe::Series resolve_key_column(
     const dataframe::Series& hashes,
     const dftracer::utils::trace::index::plan::GroupResolver& resolver,
     const GroupKey& gk) {
-    const std::int64_t n = hashes.length();
-    const bool nullable = key_is_nullable(gk) && hashes.null_count() > 0;
-    dstd::Vector<dstd::String> vals(static_cast<std::size_t>(n));
-    dstd::Vector<std::uint8_t> vbits(
-        nullable ? (static_cast<std::size_t>(n) + 7) / 8 : 0, 0);
-    for (std::int64_t i = 0; i < n; ++i) {
-        if (nullable) {
-            if (hashes.is_null(i)) continue;
-            vbits[static_cast<std::size_t>(i) >> 3] |=
-                static_cast<std::uint8_t>(1u << (i & 7));
-        }
-        vals[static_cast<std::size_t>(i)] = resolve_group_value(
-            resolver, gk, dstd::String(hashes.string_at(i)));
-    }
-    dstd::Vector<dstd::StringView> views(vals.begin(), vals.end());
-    if (!nullable)
-        return dataframe::Series::strings(
-            dstd::Span<const dstd::StringView>(views));
-    return dataframe::Series::strings(dstd::Span<const dstd::StringView>(views),
-                                      vbits.data());
+    return group_key_column(hashes, key_is_nullable(gk), [&](std::int64_t i) {
+        return resolve_group_value(resolver, gk,
+                                   dstd::String(hashes.string_at(i)));
+    });
 }
 
 // One raw group-key column cell rendered as the engine agg path builds its
@@ -899,29 +907,16 @@ static void append_transform_columns(
     dataframe::DataFrame& frame,
     dstd::Span<const AggInputSpec::Transform> transforms,
     const dftracer::utils::trace::index::plan::GroupResolver* resolver) {
-    const std::int64_t n = frame.num_rows();
     for (const AggInputSpec::Transform& t : transforms) {
         const dataframe::Series& src = frame.columns[static_cast<std::size_t>(
             frame.column_index(t.src_col))];
-        const bool nullable = key_is_nullable(t.gk) && src.null_count() > 0;
-        dstd::Vector<dstd::String> vals(static_cast<std::size_t>(n));
-        dstd::Vector<std::uint8_t> vbits(
-            nullable ? (static_cast<std::size_t>(n) + 7) / 8 : 0, 0);
-        for (std::int64_t r = 0; r < n; ++r) {
-            if (nullable) {
-                if (src.is_null(r)) continue;
-                vbits[static_cast<std::size_t>(r) >> 3] |=
-                    static_cast<std::uint8_t>(1u << (r & 7));
-            }
-            vals[static_cast<std::size_t>(r)] = apply_group_transform(
-                t.gk,
-                transform_key_base(t.gk, cell_to_key_string(src, r), resolver));
-        }
         frame.names.emplace_back(t.out_col);
-        dstd::Vector<dstd::StringView> views(vals.begin(), vals.end());
-        frame.columns.push_back(dataframe::Series::strings(
-            dstd::Span<const dstd::StringView>(views),
-            nullable ? vbits.data() : nullptr));
+        frame.columns.push_back(
+            group_key_column(src, key_is_nullable(t.gk), [&](std::int64_t r) {
+                return apply_group_transform(
+                    t.gk, transform_key_base(t.gk, cell_to_key_string(src, r),
+                                             resolver));
+            }));
     }
 }
 
@@ -951,64 +946,36 @@ class TransformSource final : public dataframe::Source {
 
     dstd::Result<dataframe::ScanResult> scan(
         const dataframe::ScanRequest& req) const override {
-        dataframe::ScanResult r;
-        r.cursor = dstd::make_unique<Rows>(*this, req.projection);
-        r.filters.assign(req.filters.size(), dataframe::Pushed::No);
-        return r;
+        return detail::scan_rows<Rows>(*this, req);
     }
 
    private:
-    class Rows final : public dataframe::Cursor {
+    class Rows final : public detail::StreamedRows<Rows> {
        public:
         Rows(const TransformSource& src, dstd::Vector<dstd::String> projection)
-            : batches_(src.inner_.stream()),
+            : StreamedRows(src.inner_.stream(), std::move(projection)),
               tfs_(src.tfs_),
-              resolver_(src.resolver_),
-              projection_(std::move(projection)) {}
+              resolver_(src.resolver_) {}
 
-        coro::CoroTask<dataframe::MorselResult> next(
-            std::int64_t max_rows) override {
-            for (;;) {
-                if (rows_) {
-                    auto next_task = rows_->next(max_rows);
-                    auto m = co_await std::move(next_task);
-                    if (!m) co_return m.error();
-                    if (*m) {
-                        (*m)->dyn_state().name_ids = ids_;
-                        (*m)->dyn->intern = intern_;
-                        co_return m;
-                    }
-                }
-                auto batch = co_await batches_.next();
-                if (!batch) co_return dataframe::MorselResult(dstd::nullopt);
-                if (!*batch) co_return batch->error();
-                dataframe::DataFrame f = std::move(**batch);
-                append_transform_columns(f, tfs_, resolver_.get());
-                if (!projection_.empty()) {
-                    auto selected = f.select(projection_);
-                    if (!selected) co_return selected.error();
-                    f = std::move(*selected);
-                }
-                ids_.clear();
-                for (const auto& n : f.names)
-                    ids_.push_back(intern_->get_or_insert(n));
-                auto scanned = dataframe::InMemorySource(std::move(f)).scan({});
-                if (!scanned) co_return scanned.error();
-                rows_ = std::move(scanned->cursor);
-            }
+        dstd::Result<dataframe::DataFrame> transform(dataframe::DataFrame f,
+                                                     coro::CancelView) {
+            append_transform_columns(f, tfs_, resolver_.get());
+            return f;
+        }
+
+        void ids_of(const dataframe::DataFrame& f,
+                    dftracer::utils::dstd::StringIntern& intern,
+                    dstd::Vector<std::uint32_t>& ids) {
+            ids.clear();
+            for (const auto& n : f.names)
+                ids.push_back(intern.get_or_insert(n));
         }
 
        private:
-        dstd::SharedPtr<dftracer::utils::dstd::StringIntern> intern_ =
-            dstd::make_shared<dftracer::utils::dstd::StringIntern>();
-        dstd::Vector<std::uint32_t> ids_;
-        coro::AsyncGenerator<dstd::Result<dataframe::DataFrame>> batches_;
         dstd::Vector<AggInputSpec::Transform> tfs_;
         dstd::SharedPtr<
             const dftracer::utils::trace::index::plan::GroupResolver>
             resolver_;
-        dstd::Vector<dstd::String> projection_;
-        dstd::UniquePtr<dataframe::Cursor> rows_;
     };
 
     dataframe::LazyFrame inner_;

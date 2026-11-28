@@ -3,6 +3,8 @@
 // import reads the buffers in place.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
+#include <dataframe/native_sample.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
@@ -23,53 +25,15 @@
 using namespace dftracer::utils;
 
 using namespace dftracer::utils::dataframe;
+using test_types::native_sample;
+using test_types::strings;
 
 namespace {
 
-Series strings(dstd::Vector<dstd::String> v) { return Series::strings(v); }
-
 DataFrame sample() {
-    DataFrame f;
-    const std::int64_t ints[] = {1, 2, 3, 4};
-    const std::uint8_t valid[] = {0b1011};
-    const double doubles[] = {1.5, -2.25, 0, 1e300};
-    const std::uint8_t bools[] = {0b0101};
-    f.names = dstd::make_shared_strings({"i", "d", "s", "b", "j", "ts", "dec",
-                                         "tags", "st", "nest", "m", "fl"});
-    f.columns.push_back(Series::flat_i64(ints, 4, valid));
-    f.columns.push_back(Series::flat_f64(doubles, 4));
-    f.columns.push_back(strings({"", "alpha", "b\"eta", "\xc3\xa9"}));
-    f.columns.push_back(Series::flat(TypeId::Bool, bools, 4));
-    f.columns.push_back(strings({"1", "\"x\"", "true", "[1,2]"}).as_json());
-
-    Series ts = Series::flat_i64(ints, 4);
-    ts.handle()->type = TypeId::Timestamp;
-    ts.handle()->set_time_unit(TimeUnit::Milli);
-    ts.handle()->set_timezone("Europe/Paris");
-    f.columns.push_back(std::move(ts));
-
-    const std::uint8_t dec[64] = {
-        7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    Series d = Series::flat(TypeId::Decimal128, dec, 4);
-    d.handle()->set_decimal(20, 3);
-    f.columns.push_back(std::move(d));
-
-    f.columns.push_back(
-        Series::list(dftu_utils_test::span_of<std::int32_t>({0, 2, 2, 3, 6}),
-                     strings({"a", "b", "c", "d", "e", "f"})));
-
-    dstd::Vector<Series> fields;
-    fields.push_back(Series::flat_i64(ints, 4));
-    fields.push_back(strings({"w", "x", "y", "z"}));
-    f.columns.push_back(Series::structs({"n", "name"}, std::move(fields)));
-
-    dstd::Vector<Series> inner;
-    inner.push_back(Series::flat_i64(ints, 4));
-    f.columns.push_back(
-        Series::list(dftu_utils_test::span_of<std::int32_t>({0, 1, 3, 3, 4}),
-                     Series::structs({"n"}, std::move(inner))));
+    DataFrame f = native_sample();
+    f.names.push_back(dstd::SharedString{"m"});
+    f.names.push_back(dstd::SharedString{"fl"});
 
     Series m =
         Series::list(dftu_utils_test::span_of<std::int32_t>({0, 1, 1, 2, 2}),
@@ -169,10 +133,8 @@ TEST_SUITE("frame buffers") {
 
     TEST_CASE("the receiver reads the buffers in place and releases each") {
         const std::int64_t ints[] = {1, 2, 3, 4};
-        DataFrame f;
-        f.names = dstd::make_shared_strings({"i", "s"});
-        f.columns.push_back(Series::flat_i64(ints, 4));
-        f.columns.push_back(strings({"a", "bb", "", "ccc"}));
+        DataFrame f = test_types::frame({"i", "s"}, Series::flat_i64(ints, 4),
+                                        strings({"a", "bb", "", "ccc"}));
         const FrameBuffers out = dftu_utils_test::ok(frame_to_buffers(f));
         CHECK(out.buffers[0].data() ==
               static_cast<const std::uint8_t*>(
@@ -237,9 +199,7 @@ TEST_SUITE("frame buffers") {
 
     TEST_CASE("a buffer that is not aligned is copied") {
         const std::int64_t ints[] = {5, 6, 7};
-        DataFrame f;
-        f.names = dstd::make_shared_strings({"i"});
-        f.columns.push_back(Series::flat_i64(ints, 3));
+        DataFrame f = test_types::frame({"i"}, Series::flat_i64(ints, 3));
         const FrameBuffers out = dftu_utils_test::ok(frame_to_buffers(f));
         alignas(8) std::uint8_t raw[sizeof ints + 1];
         std::memcpy(raw + 1, out.buffers[0].data(), sizeof ints);
@@ -255,9 +215,7 @@ TEST_SUITE("frame buffers") {
     TEST_CASE("empty frames and row labels round-trip") {
         DataFrame none;
         CHECK(round_trip(none).columns.empty());
-        DataFrame empty;
-        empty.names = dstd::make_shared_strings({"x"});
-        empty.columns.push_back(strings({}));
+        DataFrame empty = test_types::frame({"x"}, strings({}));
         CHECK(round_trip(empty).num_rows() == 0);
         const dstd::StringView index[] = {"s", "i"};
         const DataFrame f = dftu_utils_test::ok(sample().with_index(index));
@@ -291,9 +249,7 @@ TEST_SUITE("frame buffers") {
 
     TEST_CASE("a null buffer that claims bytes gives no frame") {
         const std::int64_t ints[] = {1, 2};
-        DataFrame f;
-        f.names = dstd::make_shared_strings({"i"});
-        f.columns.push_back(Series::flat_i64(ints, 2));
+        DataFrame f = test_types::frame({"i"}, Series::flat_i64(ints, 2));
         const FrameBuffers out = dftu_utils_test::ok(frame_to_buffers(f));
         dstd::Vector<ReceivedBuffer> got;
         got.push_back({nullptr, sizeof ints, true, nullptr});
@@ -301,9 +257,7 @@ TEST_SUITE("frame buffers") {
     }
 
     TEST_CASE("string offsets that leave their data give no frame") {
-        DataFrame f;
-        f.names = dstd::make_shared_strings({"s"});
-        f.columns.push_back(strings({"ab", "c"}));
+        DataFrame f = test_types::frame({"s"}, strings({"ab", "c"}));
         const FrameBuffers out = dftu_utils_test::ok(frame_to_buffers(f));
         Released r;
         auto got = receive(out, r);
@@ -336,10 +290,9 @@ TEST_SUITE("frame buffers") {
     TEST_CASE("offsets and validity of a buffer that can change are copied") {
         const std::int64_t ints[] = {1, 2, 3};
         const std::uint8_t valid[] = {0b101};
-        DataFrame f;
-        f.names = dstd::make_shared_strings({"i", "s"});
-        f.columns.push_back(Series::flat_i64(ints, 3, valid));
-        f.columns.push_back(strings({"ab", "c", "def"}));
+        DataFrame f =
+            test_types::frame({"i", "s"}, Series::flat_i64(ints, 3, valid),
+                              strings({"ab", "c", "def"}));
         const FrameBuffers out = dftu_utils_test::ok(frame_to_buffers(f));
         Released r;
         const auto got = receive(out, &r, false);
@@ -360,9 +313,7 @@ TEST_SUITE("frame buffers") {
     }
 
     TEST_CASE("an empty string slice at a later row round-trips") {
-        DataFrame f;
-        f.names = dstd::make_shared_strings({"s"});
-        f.columns.push_back(strings({"a", "b"}).slice(1, 0));
+        DataFrame f = test_types::frame({"s"}, strings({"a", "b"}).slice(1, 0));
         REQUIRE(f.columns[0].valid());
         const DataFrame back = round_trip(f);
         CHECK(back.num_rows() == 0);

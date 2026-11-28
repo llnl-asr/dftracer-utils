@@ -253,28 +253,28 @@ void IndexAccess::erase(FileBuild& build,
     }
 }
 
-void IndexAccess::finish(FileBuild& build,
+void IndexAccess::settle(FileBuild& build,
                          const dftracer::utils::store::NamespaceSpec& spec,
-                         std::uint64_t params_hash) {
+                         std::uint64_t params_hash, bool failed) {
     FileBuild::Impl& impl = *build.impl_;
     if (impl.error) return;
     FileBuild::Impl::Copy* copy = impl.copy_of(spec);
     if (copy == nullptr) return;
     copy->params_hash = params_hash;
-    copy->finished = true;
-    copy->failed = false;
+    copy->failed = failed;
+    copy->finished = !failed;
+}
+
+void IndexAccess::finish(FileBuild& build,
+                         const dftracer::utils::store::NamespaceSpec& spec,
+                         std::uint64_t params_hash) {
+    settle(build, spec, params_hash, false);
 }
 
 void IndexAccess::fail(FileBuild& build,
                        const dftracer::utils::store::NamespaceSpec& spec,
                        std::uint64_t params_hash) {
-    FileBuild::Impl& impl = *build.impl_;
-    if (impl.error) return;
-    FileBuild::Impl::Copy* copy = impl.copy_of(spec);
-    if (copy == nullptr) return;
-    copy->params_hash = params_hash;
-    copy->failed = true;
-    copy->finished = false;
+    settle(build, spec, params_hash, true);
 }
 
 void IndexAccess::clear(FileBuild& build,

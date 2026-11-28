@@ -26,6 +26,7 @@
 #include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
+#include <dftracer/utils/trace/internal/push_leaf.h>
 #include <dftracer/utils/trace/reader/file_process_types.h>
 #include <dftracer/utils/trace/reader/indexed_file_reader_utility.h>
 #include <dftracer/utils/trace/reader/internal/stream_config.h>
@@ -324,47 +325,11 @@ dstd::Optional<duql::Expr> as_leaf(const dataframe::Expr& e,
             !columns[static_cast<std::size_t>(ci)].usable)
             return dstd::nullopt;
         const dstd::String& field = columns[static_cast<std::size_t>(ci)].name;
-        duql::CompareOp qop;
-        switch (op) {
-            case dataframe::CmpOp::Gt:
-                qop = duql::CompareOp::Gt;
-                break;
-            case dataframe::CmpOp::Ge:
-                qop = duql::CompareOp::Ge;
-                break;
-            case dataframe::CmpOp::Lt:
-                qop = duql::CompareOp::Lt;
-                break;
-            case dataframe::CmpOp::Le:
-                qop = duql::CompareOp::Le;
-                break;
-            case dataframe::CmpOp::Eq:
-                qop = duql::CompareOp::Eq;
-                break;
-            default:
-                // A null or NaN cell decides what != means, so it never
-                // prunes.
-                return dstd::nullopt;
-        }
-        duql::LiteralNode lit;
-        switch (rhs.tag()) {
-            case DFTU_SCALAR_TAG_I64:
-                lit = duql::LiteralNode{rhs.i64()};
-                break;
-            case DFTU_SCALAR_TAG_U64:
-                lit = duql::LiteralNode{rhs.u64()};
-                break;
-            case DFTU_SCALAR_TAG_STR:
-                lit = duql::LiteralNode{dstd::String(rhs.str())};
-                break;
-            case DFTU_SCALAR_TAG_F64:
-                if (!std::isfinite(rhs.f64())) return dstd::nullopt;
-                lit = duql::LiteralNode{rhs.f64()};
-                break;
-            default:
-                return dstd::nullopt;
-        }
-        return duql::field_cmp(field, qop, std::move(lit));
+        if (op == dataframe::CmpOp::Ne) return dstd::nullopt;
+        const duql::CompareOp qop = trace::internal::compare_of(op);
+        auto lit = trace::internal::literal_of(rhs, true);
+        if (!lit) return dstd::nullopt;
+        return duql::field_cmp(field, qop, std::move(*lit));
     }
     dataframe::Series values;
     if (dataframe::expr_as_col_is_in(e, &ci, &values)) {
@@ -1108,26 +1073,37 @@ void reset_read_counters() {
     g_bytes_decoded = 0;
 }
 
-dstd::Result<dstd::Vector<std::uint8_t>> table_flags(
-    dstd::Span<const dstd::StringView> paths) {
-    const std::size_t n = paths.size();
-    dstd::Vector<std::uint8_t> table(n, 0);
+// Probes `n` files in parallel. `store(i, outcome)` keeps the outcome of file
+// `i`, and the first error in file order fails the call.
+template <class PathOf, class Store>
+dstd::Result<void> probe_all(std::size_t n, PathOf path_of, Store store) {
     dstd::Vector<dstd::Optional<dstd::Error>> errors(n);
     auto ran = default_runtime().parallel_for(
         static_cast<std::int64_t>(n), 1,
         [&](std::int64_t first, std::int64_t last) {
             for (std::int64_t k = first; k < last; ++k) {
                 const auto i = static_cast<std::size_t>(k);
-                auto one = probe_file(paths[i]);
+                auto one = probe_file(path_of(i));
                 if (!one)
                     errors[i] = one.error();
                 else
-                    table[i] = one->has_value() ? 1 : 0;
+                    store(i, *one);
             }
         });
     if (!ran) return ran.error();
     for (const auto& e : errors)
         if (e) return *e;
+    return {};
+}
+
+dstd::Result<dstd::Vector<std::uint8_t>> table_flags(
+    dstd::Span<const dstd::StringView> paths) {
+    dstd::Vector<std::uint8_t> table(paths.size(), 0);
+    auto probed = probe_all(
+        paths.size(),
+        [&](std::size_t i) -> dstd::StringView { return paths[i]; },
+        [&](std::size_t i, const auto& one) { table[i] = one.has_value(); });
+    if (!probed) return probed.error();
     return table;
 }
 
@@ -1148,22 +1124,10 @@ open_table_inputs(dstd::Span<const TableInput> inputs) {
     const std::size_t n = inputs.size();
     if (n == 0) return Out{};
     dstd::Vector<dstd::Optional<Probed>> probed(n);
-    dstd::Vector<dstd::Optional<dstd::Error>> errors(n);
-    auto ran = default_runtime().parallel_for(
-        static_cast<std::int64_t>(n), 1,
-        [&](std::int64_t first, std::int64_t last) {
-            for (std::int64_t k = first; k < last; ++k) {
-                const auto i = static_cast<std::size_t>(k);
-                auto one = probe_file(inputs[i].path);
-                if (!one)
-                    errors[i] = one.error();
-                else
-                    probed[i] = std::move(*one);
-            }
-        });
+    auto ran = probe_all(
+        n, [&](std::size_t i) -> dstd::StringView { return inputs[i].path; },
+        [&](std::size_t i, auto& one) { probed[i] = std::move(one); });
     if (!ran) return ran.error();
-    for (const auto& e : errors)
-        if (e) return *e;
 
     std::size_t tables = 0;
     for (const auto& p : probed)

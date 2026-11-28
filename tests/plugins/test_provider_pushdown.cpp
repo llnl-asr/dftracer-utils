@@ -19,6 +19,7 @@
 #include <dftracer/utils/plugins/host/provider_source.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <plugins/fixture_cursor.h>
 #include <task_result.h>
 
 #include <cstdint>
@@ -28,6 +29,9 @@
 using namespace dftracer::utils;
 
 namespace {
+
+using plugin_test::CursorState;
+using plugin_test::FIXTURE_CURSOR_VT;
 
 dataframe::DataFrame run(coro::CoroTask<dstd::Result<dataframe::DataFrame>> t) {
     return dftu_utils_test::ok(
@@ -73,35 +77,6 @@ dftu_status fixture_schema(dftu_ctx*, void*, const char* const** out_names,
     *out_count = 2;
     return DFTU_OK;
 }
-
-struct CursorState {
-    dftu_dataframe* frame;
-    bool done = false;
-};
-
-dftu_status fixture_cursor_next(dftu_ctx*, void* self, std::int64_t,
-                                dftu_dataframe** out, dftu_task** pending) {
-    auto* cs = static_cast<CursorState*>(self);
-    *pending = nullptr;
-    if (cs->done) {
-        *out = nullptr;
-        return DFTU_END;
-    }
-    *out = cs->frame;
-    cs->frame = nullptr;
-    cs->done = true;
-    return DFTU_OK;
-}
-
-void fixture_cursor_destroy(void* self) {
-    auto* cs = static_cast<CursorState*>(self);
-    if (cs->frame) dftu_dataframe_free(cs->frame);
-    delete cs;
-}
-
-const dftu_cursor_vt FIXTURE_CURSOR_VT = {sizeof(dftu_cursor_vt),
-                                          fixture_cursor_next,
-                                          fixture_cursor_destroy, nullptr};
 
 dftu_dataframe* make_base_frame() {
     std::int64_t ids[10];
@@ -245,6 +220,25 @@ dstd::SharedPtr<dataframe::Source> make_scan_source(
     return plugins::host::make_provider_source(vt, &cfg);
 }
 
+// Pushes `col0 > 5` to the source, which must vote No on it.
+dataframe::ScanResult scan_one_filter(dataframe::Source& source) {
+    dataframe::ScanRequest req;
+    req.filters.push_back(dataframe::col(0) > std::int64_t{5});
+    dataframe::ScanResult r = dftu_utils_test::ok(source.scan(req));
+    REQUIRE(r.filters.size() == 1);
+    CHECK(r.filters[0] == dataframe::Pushed::No);
+    return r;
+}
+
+// The engine applies `col0 > 5` itself, so four rows of the source remain.
+void check_engine_filters(const dstd::SharedPtr<dataframe::Source>& source) {
+    dataframe::DataFrame result =
+        run(dataframe::LazyFrame::scan(source)
+                .filter(dataframe::col(0) > std::int64_t{5})
+                .collect());
+    CHECK(result.num_rows() == 4);
+}
+
 }  // namespace
 
 TEST_SUITE("provider pushdown") {
@@ -318,38 +312,18 @@ TEST_SUITE("provider pushdown") {
         FixtureConfig cfg;
         cfg.filter_behavior = FilterBehavior::Ignore;
         auto source = make_fixture_source(cfg);
-
-        dataframe::ScanRequest req;
-        req.filters.push_back(dataframe::col(0) > std::int64_t{5});
-        dataframe::ScanResult r = dftu_utils_test::ok(source->scan(req));
-        REQUIRE(r.filters.size() == 1);
-        CHECK(r.filters[0] == dataframe::Pushed::No);
+        dataframe::ScanResult r = scan_one_filter(*source);
         dataframe::DataFrame raw = run_frame(drain_cursor(std::move(r.cursor)));
         CHECK(raw.num_rows() == 10);  // unfiltered; the engine would re-apply
-
-        dataframe::DataFrame result =
-            run(dataframe::LazyFrame::scan(source)
-                    .filter(dataframe::col(0) > std::int64_t{5})
-                    .collect());
-        CHECK(result.num_rows() == 4);
+        check_engine_filters(source);
     }
 
     TEST_CASE("an out-of-range pushed value is treated as No, not trusted") {
         FixtureConfig cfg;
         cfg.filter_behavior = FilterBehavior::OutOfRange;
         auto source = make_fixture_source(cfg);
-
-        dataframe::ScanRequest req;
-        req.filters.push_back(dataframe::col(0) > std::int64_t{5});
-        dataframe::ScanResult r = dftu_utils_test::ok(source->scan(req));
-        REQUIRE(r.filters.size() == 1);
-        CHECK(r.filters[0] == dataframe::Pushed::No);
-
-        dataframe::DataFrame result =
-            run(dataframe::LazyFrame::scan(source)
-                    .filter(dataframe::col(0) > std::int64_t{5})
-                    .collect());
-        CHECK(result.num_rows() == 4);
+        dataframe::ScanResult r = scan_one_filter(*source);
+        check_engine_filters(source);
     }
 
     TEST_CASE(

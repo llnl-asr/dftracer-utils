@@ -2,6 +2,7 @@
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/utf8.h>
 #include <dftracer/utils/yaml/line_scalar.h>
 
 #include <cstring>
@@ -16,30 +17,43 @@ char* grow(LineIndex& ix, std::size_t n) {
     return ix.arena.data() + old;
 }
 
-char* append_utf8(char* w, std::uint32_t cp) {
-    if (cp < 0x80) {
-        *w++ = static_cast<char>(cp);
-    } else if (cp < 0x800) {
-        *w++ = static_cast<char>(0xC0 | (cp >> 6));
-        *w++ = static_cast<char>(0x80 | (cp & 0x3F));
-    } else if (cp < 0x10000) {
-        *w++ = static_cast<char>(0xE0 | (cp >> 12));
-        *w++ = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        *w++ = static_cast<char>(0x80 | (cp & 0x3F));
-    } else {
-        *w++ = static_cast<char>(0xF0 | (cp >> 18));
-        *w++ = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-        *w++ = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        *w++ = static_cast<char>(0x80 | (cp & 0x3F));
-    }
-    return w;
-}
-
 int hex_value(char c) {
     if (dstd::is_ascii_digit(c)) return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
+}
+
+// The byte that the one-letter escape `c` stands for, or -1.
+int simple_escape(char c) {
+    switch (c) {
+        case '\\':
+        case '"':
+        case '/':
+        case ' ':
+        case '\t':
+            return c;
+        case 'n':
+            return '\n';
+        case 't':
+            return '\t';
+        case 'r':
+            return '\r';
+        case 'b':
+            return '\b';
+        case 'f':
+            return '\f';
+        case 'a':
+            return '\a';
+        case 'e':
+            return '\x1B';
+        case 'v':
+            return '\v';
+        case '0':
+            return '\0';
+        default:
+            return -1;
+    }
 }
 
 // Decodes `[s, e)` of a double quoted scalar into `w`. `barrier` ends up after
@@ -59,55 +73,13 @@ Decoded decode_double(dstd::StringView t, std::uint32_t s, std::uint32_t e,
             escaped_break = true;
             return Decoded::Ok;
         }
+        if (const int byte = simple_escape(t[i]); byte >= 0) {
+            *w++ = static_cast<char>(byte);
+            barrier = w;
+            continue;
+        }
         std::uint32_t cp = 0;
         switch (t[i]) {
-            case '\\':
-            case '"':
-            case '/':
-                *w++ = t[i];
-                barrier = w;
-                continue;
-            case 'n':
-                *w++ = '\n';
-                barrier = w;
-                continue;
-            case 't':
-                *w++ = '\t';
-                barrier = w;
-                continue;
-            case 'r':
-                *w++ = '\r';
-                barrier = w;
-                continue;
-            case 'b':
-                *w++ = '\b';
-                barrier = w;
-                continue;
-            case 'f':
-                *w++ = '\f';
-                barrier = w;
-                continue;
-            case 'a':
-                *w++ = '\a';
-                barrier = w;
-                continue;
-            case 'e':
-                *w++ = '\x1B';
-                barrier = w;
-                continue;
-            case 'v':
-                *w++ = '\v';
-                barrier = w;
-                continue;
-            case '0':
-                *w++ = '\0';
-                barrier = w;
-                continue;
-            case ' ':
-            case '\t':
-                *w++ = t[i];
-                barrier = w;
-                continue;
             case '_':
                 cp = 0xA0;
                 break;
@@ -173,7 +145,7 @@ Decoded decode_double(dstd::StringView t, std::uint32_t s, std::uint32_t e,
                 problem.ch = t[i];
                 return Decoded::Invalid;
         }
-        w = append_utf8(w, cp);
+        dstd::utf8_encode(cp, [&](char b) { *w++ = b; });
         barrier = w;
     }
     return Decoded::Ok;

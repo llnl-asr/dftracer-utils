@@ -58,15 +58,21 @@ void feed(Records& records, dstd::StringView text, std::size_t& at,
     at += size;
 }
 
+// A reader of text given in blocks, with chunks of `chunk` bytes in batches of
+// `batch` chunks.
+Records block_records(std::size_t chunk, std::size_t batch) {
+    RecordsOptions options;
+    options.chunk_bytes = chunk;
+    options.batch_chunks = batch;
+    return Records::from_blocks("r.yaml", options);
+}
+
 // As records_of, with the text given in blocks of `block` bytes.
 dstd::Vector<dstd::String> records_in_blocks(dstd::StringView text,
                                              std::size_t chunk,
                                              std::size_t block,
                                              std::size_t batch = 1) {
-    RecordsOptions options;
-    options.chunk_bytes = chunk;
-    options.batch_chunks = batch;
-    Records records = Records::from_blocks("r.yaml", options);
+    Records records = block_records(chunk, batch);
     dstd::Vector<dstd::String> out;
     std::size_t at = 0;
     for (;;) {
@@ -92,10 +98,7 @@ dstd::Vector<dstd::String> records_in_batches(
     dstd::StringView text, std::size_t chunk, std::size_t block,
     std::size_t batch, bool on_threads, dstd::String* error = nullptr,
     std::size_t skipped = 0) {
-    RecordsOptions options;
-    options.chunk_bytes = chunk;
-    options.batch_chunks = batch;
-    Records records = Records::from_blocks("r.yaml", options);
+    Records records = block_records(chunk, batch);
     dstd::Vector<dstd::String> out;
     std::size_t at = 0;
     for (;;) {

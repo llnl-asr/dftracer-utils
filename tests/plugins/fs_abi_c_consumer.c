@@ -3,37 +3,10 @@
  * harness runs each task; the scenario starts an op, has the harness run it and
  * checks the status, the message and the result. */
 #include <dftracer/utils/plugins/abi.h>
-#include <plugins/abi_c_consumers.h>
+#include <plugins/c_api_scenario.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-
-#define MSG_CAP 256
-
-typedef struct {
-    dftu_ctx* ctx;
-    const dftu_plugin_host* host;
-    const dftu_svc_fs* fs;
-    const dftu_test_harness* hn;
-    char msg[MSG_CAP];
-} scn;
-
-/* Takes the task by address: C leaves the order of argument evaluation open,
- * so a plain `t` could be read before the op call sets it. */
-static dftu_status finish(scn* s, dftu_status st, dftu_task** t) {
-    s->msg[0] = 0;
-    if (st < 0) return st;
-    return s->hn->run(*t, s->msg, MSG_CAP);
-}
-
-/* Checks the status and, for a failure, that the message names the op. */
-static int expect_status(scn* s, const char* what, dftu_status got,
-                         dftu_status want, const char* in_message) {
-    s->hn->expect(what, got == want);
-    if (in_message && got == want && got != DFTU_OK)
-        s->hn->expect(what, strstr(s->msg, in_message) != NULL);
-    return got == want;
-}
 
 /* Checks that the op failed, with any error status. */
 static void expect_failed(scn* s, const char* what, dftu_status got,
@@ -59,10 +32,10 @@ static int has_name(const dftu_svc_fs* fs, const dftu_path_list* list,
 
 void dftu_test_fs_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
                       const dftu_test_harness* hn, const char* dir) {
-    scn sc = {
-        ctx, h, (const dftu_svc_fs*)h->get_service(h->h, DFTU_SVC_FS), hn, {0}};
+    scn sc = {ctx, h, hn, {0}};
     scn* s = &sc;
-    const dftu_svc_fs* fs = s->fs;
+    const dftu_svc_fs* fs =
+        (const dftu_svc_fs*)h->get_service(h->h, DFTU_SVC_FS);
     dftu_task* t = NULL;
     char root[512], sub[512], a[512], b[512], missing[512], through[512],
         in_missing_dir[512];
@@ -246,7 +219,7 @@ void dftu_test_fs_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
         s, "stat_batch with a count the heap cannot hold",
         fs->stat_batch(ctx, h->h, paths, UINT64_MAX / 2, stats, statuses, &t),
         DFTU_E_NO_MEMORY, NULL);
-    hn->ctx_message(ctx, s->msg, MSG_CAP);
+    hn->ctx_message(ctx, s->msg, DFTRACER_UTILS_TEST_MSG_CAP);
     hn->expect("the refused stat_batch names the allocation",
                strstr(s->msg, "cannot allocate") != NULL);
 
@@ -264,9 +237,9 @@ void dftu_test_fs_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
     expect_status(s, "remove with a NULL path",
                   fs->remove(ctx, h->h, NULL, &flag, &t), DFTU_E_INVALID, NULL);
     fs->remove(ctx, h->h, sub, &flag, &t);
-    hn->run(t, sc.msg, MSG_CAP);
+    hn->run(t, sc.msg, DFTRACER_UTILS_TEST_MSG_CAP);
     fs->remove(ctx, h->h, a, &flag, &t);
-    hn->run(t, sc.msg, MSG_CAP);
+    hn->run(t, sc.msg, DFTRACER_UTILS_TEST_MSG_CAP);
     fs->remove(ctx, h->h, root, &flag, &t);
-    hn->run(t, sc.msg, MSG_CAP);
+    hn->run(t, sc.msg, DFTRACER_UTILS_TEST_MSG_CAP);
 }

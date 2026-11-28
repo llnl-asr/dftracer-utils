@@ -4,49 +4,16 @@
 // plan over a provider by name.
 
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/internal/cached_state.h>
 #include <dftracer/utils/dataframe/internal/lazyframe_handle.h>
 #include <dftracer/utils/dataframe/internal/provider_registry.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
-#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
-#include <dftracer/utils/dstd/optional.h>
-#include <dftracer/utils/dstd/shutdown.h>
-#include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/dstd/string.h>
 
-#include <mutex>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
-namespace {
-
-struct Providers {
-    std::mutex mutex;
-    dstd::Optional<
-        dstd::HashMap<dstd::String, dstd::SharedPtr<ProviderFactory>>>
-        by_name;
-};
-
-Providers& registry() {
-    Providers& held = dstd::Singleton<Providers>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            Providers& dropped = dstd::Singleton<Providers>::get();
-            const std::lock_guard<std::mutex> lock(dropped.mutex);
-            dropped.by_name.reset();
-        });
-        return true;
-    }();
-    return held;
-}
-
-dstd::HashMap<dstd::String, dstd::SharedPtr<ProviderFactory>>& providers() {
-    Providers& p = registry();
-    if (!p.by_name) p.by_name.emplace();
-    return *p.by_name;
-}
-
-}  // namespace
 
 dstd::Result<void> register_provider(dstd::StringView name,
                                      dstd::SharedPtr<ProviderFactory> factory) {
@@ -55,35 +22,19 @@ dstd::Result<void> register_provider(dstd::StringView name,
             "provider register: the name and the provider must be set">(
             dstd::Condition::InvalidArgument);
     }
-    std::lock_guard<std::mutex> lock(registry().mutex);
-    auto& reg = providers();
-    if (reg.find(name) != reg.end()) {
+    if (!NameRegistry<ProviderFactory>::add(name, std::move(factory))) {
         return dstd::Error::from_format<"provider '{}' is already registered">(
             dstd::Condition::InvalidArgument, name);
     }
-    reg.emplace(dstd::String(name), std::move(factory));
     return {};
 }
 
 bool unregister_provider(dstd::StringView name) {
-    dstd::SharedPtr<ProviderFactory> removed;
-    {
-        std::lock_guard<std::mutex> lock(registry().mutex);
-        auto& reg = providers();
-        auto it = reg.find(name);
-        if (it == reg.end()) return false;
-        removed = std::move(it->second);
-        reg.erase(it);
-    }
-    // Released outside the lock: the provider's destructor may be plugin code.
-    return true;
+    return NameRegistry<ProviderFactory>::remove(name);
 }
 
 dstd::SharedPtr<ProviderFactory> find_provider(dstd::StringView name) {
-    std::lock_guard<std::mutex> lock(registry().mutex);
-    auto it = providers().find(name);
-    if (it == providers().end()) return nullptr;
-    return it->second;
+    return NameRegistry<ProviderFactory>::find(name);
 }
 
 }  // namespace dftracer::utils::dataframe

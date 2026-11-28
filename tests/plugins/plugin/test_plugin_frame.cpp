@@ -27,6 +27,15 @@ std::size_t live_bytes() {
     return memory::detail::Manager::get().root().live();
 }
 
+/// Builds a one-column frame, and fails the test when the build is refused.
+OwnedDataFrame build_one(dstd::StringView name, Column column) {
+    FrameBuilder builder;
+    builder.add(name, std::move(column));
+    auto built = builder.build();
+    REQUIRE(built.has_value());
+    return std::move(*built);
+}
+
 }  // namespace
 
 TEST_CASE("a column borrows the plugin buffer with no copy") {
@@ -173,11 +182,7 @@ TEST_CASE("a static column copies nothing and frees nothing") {
     static const std::int64_t TABLE[] = {100, 200, 300};
     const std::size_t before = live_bytes();
     {
-        FrameBuilder builder;
-        builder.add("v", Column::from_static_int64(TABLE));
-        auto built = builder.build();
-        REQUIRE(built.has_value());
-        OwnedDataFrame frame = std::move(*built);
+        OwnedDataFrame frame = build_one("v", Column::from_static_int64(TABLE));
         dftu_series* column = dftu_dataframe_column(frame.get(), "v");
         REQUIRE(column != nullptr);
         CHECK(dftu_series_data(column) == TABLE);
@@ -243,11 +248,8 @@ TEST_CASE("every static column takes a span and borrows its bytes") {
 
     // A Bool column takes its rows as well, because its bits are packed.
     {
-        FrameBuilder builder;
-        builder.add("b", Column::from_static_bool(BITS, 2));
-        auto built = builder.build();
-        REQUIRE(built.has_value());
-        OwnedDataFrame frame = std::move(*built);
+        OwnedDataFrame frame =
+            build_one("b", Column::from_static_bool(BITS, 2));
         dftu_series* bits = dftu_dataframe_column(frame.get(), "b");
         REQUIRE(bits != nullptr);
         CHECK(dftu_series_type(bits) == DFTU_TYPE_BOOL);
@@ -261,13 +263,10 @@ TEST_CASE("every static column takes a span and borrows its bytes") {
     // A String column takes its offsets and its bytes, and the rows are the
     // offsets minus one.
     {
-        FrameBuilder builder;
-        builder.add("s", Column::from_static_strings(
-                             dstd::Span<const std::int32_t>(OFFSETS32),
-                             dstd::StringView(BYTES, 7)));
-        auto built = builder.build();
-        REQUIRE(built.has_value());
-        OwnedDataFrame frame = std::move(*built);
+        OwnedDataFrame frame =
+            build_one("s", Column::from_static_strings(
+                               dstd::Span<const std::int32_t>(OFFSETS32),
+                               dstd::StringView(BYTES, 7)));
         dftu_series* text = dftu_dataframe_column(frame.get(), "s");
         REQUIRE(text != nullptr);
         CHECK(dftu_series_type(text) == DFTU_TYPE_STRING);
@@ -283,13 +282,10 @@ TEST_CASE("every static column takes a span and borrows its bytes") {
 
     // int64 offsets make a LargeString column.
     {
-        FrameBuilder builder;
-        builder.add("s", Column::from_static_strings(
-                             dstd::Span<const std::int64_t>(OFFSETS64),
-                             dstd::StringView(BYTES, 7)));
-        auto built = builder.build();
-        REQUIRE(built.has_value());
-        OwnedDataFrame frame = std::move(*built);
+        OwnedDataFrame frame =
+            build_one("s", Column::from_static_strings(
+                               dstd::Span<const std::int64_t>(OFFSETS64),
+                               dstd::StringView(BYTES, 7)));
         dftu_series* text = dftu_dataframe_column(frame.get(), "s");
         REQUIRE(text != nullptr);
         CHECK(dftu_series_type(text) == DFTU_TYPE_LARGE_STRING);

@@ -8,6 +8,7 @@
 #include <memory/fresh_process.h>
 #include <sys/wait.h>
 #include <testing_utilities.h>
+#include <trace/exit_check_helpers.h>
 
 #include <cstdlib>
 
@@ -52,18 +53,6 @@ TEST_CASE("index: writes an index and a cache then returns" * doctest::skip()) {
 }
 
 TEST_CASE("index: a process that wrote an index and a cache exits clean") {
-    dftu_utils_test::ScopedTestDir dir("exit_shutdown");
-    ::setenv(TEST_DIR_ENV, dir.str().c_str(), 1);
-    ::setenv("DFTRACER_UTILS_MEMORY_EXIT_CHECK", "1", 1);
-
-    const auto result = fresh_process::run(CHILD_CASE);
-
-    ::unsetenv("DFTRACER_UTILS_MEMORY_EXIT_CHECK");
-    ::unsetenv(TEST_DIR_ENV);
-
-    REQUIRE(result.announced);
-    CHECK(result.output.find("exit check failed") == dstd::String::npos);
-    int status = result.status;
-    CHECK(WIFEXITED(status));
-    CHECK(WEXITSTATUS(status) == 0);
+    exit_check_helpers::expect_clean_exit(TEST_DIR_ENV, "exit_shutdown",
+                                          CHILD_CASE);
 }

@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/utf8.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/syntax/lexer.h>
 #include <dftracer/utils/duql/syntax/parser.h>
@@ -191,23 +192,6 @@ class Parser {
             }
             return v;
         };
-        auto put_utf8 = [&](unsigned long cp) {
-            if (cp < 0x80) {
-                out += static_cast<char>(cp);
-            } else if (cp < 0x800) {
-                out += static_cast<char>(0xC0 | (cp >> 6));
-                out += static_cast<char>(0x80 | (cp & 0x3F));
-            } else if (cp < 0x10000) {
-                out += static_cast<char>(0xE0 | (cp >> 12));
-                out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-                out += static_cast<char>(0x80 | (cp & 0x3F));
-            } else {
-                out += static_cast<char>(0xF0 | (cp >> 18));
-                out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-                out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-                out += static_cast<char>(0x80 | (cp & 0x3F));
-            }
-        };
         for (std::size_t i = 0; i < s.size(); ++i) {
             if (s[i] != '\\' || i + 1 >= s.size()) {
                 out += s[i];
@@ -248,7 +232,8 @@ class Parser {
                         return fail(
                             t, "a '\\u' low surrogate needs a high one first");
                     }
-                    put_utf8(static_cast<unsigned long>(cp));
+                    dstd::utf8_encode(static_cast<std::uint32_t>(cp),
+                                      [&](char b) { out += b; });
                     break;
                 }
                 default:
@@ -332,9 +317,8 @@ class Parser {
 
     Res<Def> definition() {
         Def def;
-        auto n = name("a macro name");
-        if (!n) return dstd::Unexpected(n.error());
-        def.name = std::move(*n);
+        if (const auto ok = name_into(def.name, "a macro name"); !ok)
+            return dstd::Unexpected(ok.error());
         if (accept(Tok::Lparen)) {
             if (!at(Tok::Rparen)) {
                 do {
@@ -386,9 +370,10 @@ class Parser {
                 s.defs.push_back(std::move(*def));
             } else {
                 RowSet r;
-                auto n = name("a row set name or 'def'");
-                if (!n) return dstd::Unexpected(n.error());
-                r.name = std::move(*n);
+                if (const auto ok =
+                        name_into(r.name, "a row set name or 'def'");
+                    !ok)
+                    return dstd::Unexpected(ok.error());
                 auto eq = expect(Tok::Assign, "'=' after a row set name");
                 if (!eq) return dstd::Unexpected(eq.error());
                 auto body = pipeline();
@@ -499,9 +484,8 @@ class Parser {
                 }
                 const Token& first = cur();
                 Assign a;
-                auto e = expr();
-                if (!e) return dstd::Unexpected(e.error());
-                a.value = std::move(*e);
+                if (const auto ok = expr_into(a.value); !ok)
+                    return dstd::Unexpected(ok.error());
                 a.name = implicit_name(to_text(*a.value));
                 if (a.name.empty())
                     return fail(first, "Name this entry: 'name = ...'");
@@ -533,36 +517,28 @@ class Parser {
 
     Res<Assign> assign() {
         Assign a;
-        auto n = name("a field name");
-        if (!n) return dstd::Unexpected(n.error());
-        a.name = std::move(*n);
+        if (const auto ok = name_into(a.name, "a field name"); !ok)
+            return dstd::Unexpected(ok.error());
         auto eq = expect(Tok::Assign, "'='");
         if (!eq) return dstd::Unexpected(eq.error());
-        auto v = expr();
-        if (!v) return dstd::Unexpected(v.error());
-        a.value = std::move(*v);
+        if (const auto ok = expr_into(a.value); !ok)
+            return dstd::Unexpected(ok.error());
         return a;
     }
 
     Res<Item> item() {
         Item it;
         if (at(Tok::Name) && peek(1).kind == Tok::Assign) {
-            auto n = name("a field name");
-            if (!n) return dstd::Unexpected(n.error());
-            it.name = std::move(*n);
+            if (const auto ok = name_into(it.name, "a field name"); !ok)
+                return dstd::Unexpected(ok.error());
             advance();
-            auto v = expr();
-            if (!v) return dstd::Unexpected(v.error());
-            it.value = std::move(*v);
+            if (const auto ok = expr_into(it.value); !ok)
+                return dstd::Unexpected(ok.error());
         } else {
-            auto v = expr();
-            if (!v) return dstd::Unexpected(v.error());
-            it.value = std::move(*v);
-            if (accept_word("as")) {
-                auto n = name("a field name");
-                if (!n) return dstd::Unexpected(n.error());
-                it.name = std::move(*n);
-            }
+            if (const auto ok = expr_into(it.value); !ok)
+                return dstd::Unexpected(ok.error());
+            if (const auto ok = as_into(it.name); !ok)
+                return dstd::Unexpected(ok.error());
         }
         return it;
     }
@@ -572,9 +548,8 @@ class Parser {
         do {
             SortKey k;
             if (accept(Tok::Minus)) k.descending = true;
-            auto v = expr();
-            if (!v) return dstd::Unexpected(v.error());
-            k.value = std::move(*v);
+            if (const auto ok = expr_into(k.value); !ok)
+                return dstd::Unexpected(ok.error());
             if (accept_word("nulls")) {
                 if (accept_word("first"))
                     k.nulls = NullsOrder::First;
@@ -673,12 +648,8 @@ class Parser {
             s.node = std::move(sel);
         } else if (kw == "drop") {
             Drop d;
-            do {
-                wild_start_ = &cur();
-                auto pa = path();
-                if (!pa) return dstd::Unexpected(pa.error());
-                d.paths.push_back(std::move(*pa));
-            } while (accept(Tok::Comma));
+            if (const auto ok = paths_into(d.paths); !ok)
+                return dstd::Unexpected(ok.error());
             s.node = std::move(d);
         } else if (kw == "rename") {
             Rename r;
@@ -768,22 +739,16 @@ class Parser {
             s.node = std::move(p);
         } else if (kw == "unpivot") {
             Unpivot u;
-            do {
-                wild_start_ = &cur();
-                auto pa = path();
-                if (!pa) return dstd::Unexpected(pa.error());
-                u.paths.push_back(std::move(*pa));
-            } while (accept(Tok::Comma));
+            if (const auto ok = paths_into(u.paths); !ok)
+                return dstd::Unexpected(ok.error());
             auto as = expect_word("as");
             if (!as) return dstd::Unexpected(as.error());
-            auto key = name("a field name");
-            if (!key) return dstd::Unexpected(key.error());
-            u.key_name = std::move(*key);
+            if (const auto ok = name_into(u.key_name, "a field name"); !ok)
+                return dstd::Unexpected(ok.error());
             auto comma = expect(Tok::Comma, "','");
             if (!comma) return dstd::Unexpected(comma.error());
-            auto value = name("a field name");
-            if (!value) return dstd::Unexpected(value.error());
-            u.value_name = std::move(*value);
+            if (const auto ok = name_into(u.value_name, "a field name"); !ok)
+                return dstd::Unexpected(ok.error());
             s.node = std::move(u);
         } else if (kw == "sort") {
             auto keys = sort_keys();
@@ -841,15 +806,12 @@ class Parser {
             auto pa = path();
             if (!pa) return dstd::Unexpected(pa.error());
             e.path = std::move(*pa);
-            if (accept_word("as")) {
-                auto n = name("a field name");
-                if (!n) return dstd::Unexpected(n.error());
-                e.as = std::move(*n);
-            }
+            if (const auto ok = as_into(e.as); !ok)
+                return dstd::Unexpected(ok.error());
             if (accept_word("with_index")) {
-                auto n = name("a field name");
-                if (!n) return dstd::Unexpected(n.error());
-                e.with_index = std::move(*n);
+                if (const auto ok = name_into(e.with_index, "a field name");
+                    !ok)
+                    return dstd::Unexpected(ok.error());
             }
             e.keep_empty = accept_word("keep_empty");
             s.node = std::move(e);
@@ -860,9 +822,8 @@ class Parser {
                 if (!side) return dstd::Unexpected(side.error());
                 l.side = std::move(*side);
             } else {
-                auto n = name("a row set");
-                if (!n) return dstd::Unexpected(n.error());
-                l.rowset = std::move(*n);
+                if (const auto ok = name_into(l.rowset, "a row set"); !ok)
+                    return dstd::Unexpected(ok.error());
             }
             auto on = expect_word("on");
             if (!on) return dstd::Unexpected(on.error());
@@ -888,9 +849,8 @@ class Parser {
                 o.side = std::move(l.side);
                 o.keys = std::move(l.keys);
                 if (accept_word("into")) {
-                    auto n = name("a field name");
-                    if (!n) return dstd::Unexpected(n.error());
-                    o.into = std::move(*n);
+                    if (const auto ok = name_into(o.into, "a field name"); !ok)
+                        return dstd::Unexpected(ok.error());
                 }
                 s.node = std::move(o);
             } else if (accept_word("asof")) {
@@ -917,9 +877,8 @@ class Parser {
                 s.node = std::move(a);
             } else {
                 if (accept_word("into")) {
-                    auto n = name("a field name");
-                    if (!n) return dstd::Unexpected(n.error());
-                    l.into = std::move(*n);
+                    if (const auto ok = name_into(l.into, "a field name"); !ok)
+                        return dstd::Unexpected(ok.error());
                 }
                 s.node = std::move(l);
             }
@@ -962,16 +921,14 @@ class Parser {
         } else if (kw == "time_range") {
             TimeRange t;
             if (!at(Tok::Dotdot)) {
-                auto low = expr();
-                if (!low) return dstd::Unexpected(low.error());
-                t.low = std::move(*low);
+                if (const auto ok = expr_into(t.low); !ok)
+                    return dstd::Unexpected(ok.error());
             }
             auto dots = expect(Tok::Dotdot, "'..'");
             if (!dots) return dstd::Unexpected(dots.error());
             if (!at(Tok::Pipe) && !at(Tok::End) && !word("overlap")) {
-                auto high = expr();
-                if (!high) return dstd::Unexpected(high.error());
-                t.high = std::move(*high);
+                if (const auto ok = expr_into(t.high); !ok)
+                    return dstd::Unexpected(ok.error());
             }
             if (!t.low && !t.high)
                 return fail(cur(), "'time_range' needs a low or a high bound");
@@ -981,19 +938,12 @@ class Parser {
             s.node = CallTree{};
         } else if (kw == "bucket") {
             Bucket b;
-            auto width = expr();
-            if (!width) return dstd::Unexpected(width.error());
-            b.width = std::move(*width);
-            if (accept_word("every")) {
-                auto every = expr();
-                if (!every) return dstd::Unexpected(every.error());
-                b.every = std::move(*every);
-            }
-            if (accept_word("at")) {
-                auto when = expr();
-                if (!when) return dstd::Unexpected(when.error());
-                b.at = std::move(*when);
-            }
+            if (const auto ok = expr_into(b.width); !ok)
+                return dstd::Unexpected(ok.error());
+            if (const auto ok = expr_after("every", b.every); !ok)
+                return dstd::Unexpected(ok.error());
+            if (const auto ok = expr_after("at", b.at); !ok)
+                return dstd::Unexpected(ok.error());
             b.fill = accept_word("fill");
             if (b.fill) {
                 if (accept_word("forward"))
@@ -1005,20 +955,15 @@ class Parser {
                 if (!b.fill)
                     return fail(cur(), "'from .. to' sets the range of 'fill'");
                 advance();
-                auto low = expr();
-                if (!low) return dstd::Unexpected(low.error());
-                b.low = std::move(*low);
+                if (const auto ok = expr_into(b.low); !ok)
+                    return dstd::Unexpected(ok.error());
                 auto to = expect_word("to");
                 if (!to) return dstd::Unexpected(to.error());
-                auto high = expr();
-                if (!high) return dstd::Unexpected(high.error());
-                b.high = std::move(*high);
+                if (const auto ok = expr_into(b.high); !ok)
+                    return dstd::Unexpected(ok.error());
             }
-            if (accept_word("as")) {
-                auto n = name("a field name");
-                if (!n) return dstd::Unexpected(n.error());
-                b.as = std::move(*n);
-            }
+            if (const auto ok = as_into(b.as); !ok)
+                return dstd::Unexpected(ok.error());
             s.node = std::move(b);
         } else if (kw == "session") {
             Session ss;
@@ -1031,19 +976,12 @@ class Parser {
             }
             auto gap_word = expect_word("gap");
             if (!gap_word) return dstd::Unexpected(gap_word.error());
-            auto gap = expr();
-            if (!gap) return dstd::Unexpected(gap.error());
-            ss.gap = std::move(*gap);
-            if (accept_word("max")) {
-                auto max = expr();
-                if (!max) return dstd::Unexpected(max.error());
-                ss.max = std::move(*max);
-            }
-            if (accept_word("as")) {
-                auto n = name("a field name");
-                if (!n) return dstd::Unexpected(n.error());
-                ss.as = std::move(*n);
-            }
+            if (const auto ok = expr_into(ss.gap); !ok)
+                return dstd::Unexpected(ok.error());
+            if (const auto ok = expr_after("max", ss.max); !ok)
+                return dstd::Unexpected(ok.error());
+            if (const auto ok = as_into(ss.as); !ok)
+                return dstd::Unexpected(ok.error());
             s.node = std::move(ss);
         } else if (kw == "sink") {
             Sink k;
@@ -1082,6 +1020,40 @@ class Parser {
     }
 
     Res<ExprPtr> expr() { return level(OrLevel); }
+
+    Res<void> expr_into(ExprPtr& out) {
+        auto v = expr();
+        if (!v) return dstd::Unexpected(v.error());
+        out = std::move(*v);
+        return {};
+    }
+
+    Res<void> expr_after(dstd::StringView word_text, ExprPtr& out) {
+        if (!accept_word(word_text)) return {};
+        return expr_into(out);
+    }
+
+    Res<void> as_into(dstd::String& out) {
+        if (!accept_word("as")) return {};
+        return name_into(out, "a field name");
+    }
+
+    Res<void> paths_into(dstd::Vector<Path>& out) {
+        do {
+            wild_start_ = &cur();
+            auto pa = path();
+            if (!pa) return dstd::Unexpected(pa.error());
+            out.push_back(std::move(*pa));
+        } while (accept(Tok::Comma));
+        return {};
+    }
+
+    Res<void> name_into(dstd::String& out, dstd::StringView what) {
+        auto v = name(what);
+        if (!v) return dstd::Unexpected(v.error());
+        out = std::move(*v);
+        return {};
+    }
 
     Res<ExprPtr> level(int lv) {
         switch (lv) {
@@ -1364,9 +1336,10 @@ class Parser {
         while (accept(Tok::Arrow)) {
             Arrow a;
             a.key = std::move(e);
-            auto rowset = name("a row set name after '->'");
-            if (!rowset) return dstd::Unexpected(rowset.error());
-            a.rowset = std::move(*rowset);
+            if (const auto ok =
+                    name_into(a.rowset, "a row set name after '->'");
+                !ok)
+                return dstd::Unexpected(ok.error());
             if (at(Tok::Lparen) && cur().adjacent) {
                 advance();
                 auto target = path();
@@ -1527,14 +1500,13 @@ class Parser {
             do {
                 Arg a;
                 if (at(Tok::Name) && peek(1).kind == Tok::Assign) {
-                    auto n2 = name("an argument name");
-                    if (!n2) return dstd::Unexpected(n2.error());
-                    a.name = std::move(*n2);
+                    if (const auto ok = name_into(a.name, "an argument name");
+                        !ok)
+                        return dstd::Unexpected(ok.error());
                     advance();
                 }
-                auto v = expr();
-                if (!v) return dstd::Unexpected(v.error());
-                a.value = std::move(*v);
+                if (const auto ok = expr_into(a.value); !ok)
+                    return dstd::Unexpected(ok.error());
                 c.args.push_back(std::move(a));
             } while (accept(Tok::Comma));
         }

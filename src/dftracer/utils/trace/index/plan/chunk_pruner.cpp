@@ -158,6 +158,17 @@ dstd::Result<dstd::Optional<Query>> expand_any(const Snapshot& snapshot,
         duql::detail::QueryAccess::from_node(std::move(root)));
 }
 
+// Points `ctx` at `file` and reads whether its fields are indexed by path.
+dstd::Result<void> bind_file(FileIndexData& ctx, const Snapshot& snapshot,
+                             const FileRef& file) {
+    ctx.snapshot = &snapshot;
+    ctx.file = &file;
+    const auto by_path = indexed_by_path(snapshot, file);
+    if (!by_path.has_value()) return by_path.error();
+    ctx.by_path = *by_path;
+    return {};
+}
+
 dstd::Result<ChunkPrunerOutput> prune_file_chunks(const Snapshot& snapshot,
                                                   dstd::StringView file_path,
                                                   const Query& query_in) {
@@ -172,11 +183,8 @@ dstd::Result<ChunkPrunerOutput> prune_file_chunks(const Snapshot& snapshot,
     const Query& query = *expanded ? **expanded : query_in;
 
     FileIndexData ctx;
-    ctx.snapshot = &snapshot;
-    ctx.file = &*file;
-    const auto by_path = indexed_by_path(snapshot, *file);
-    if (!by_path.has_value()) return by_path.error();
-    ctx.by_path = *by_path;
+    if (auto bound = bind_file(ctx, snapshot, *file); !bound)
+        return bound.error();
     auto conds = make_query_conditions(ctx);
     if (!file_may_match(duql::detail::QueryAccess::root(query), conds)) {
         if (ctx.error) return std::move(*ctx.error);
@@ -233,11 +241,8 @@ dstd::Result<ChunkExplanation> explain_file_chunks(const Snapshot& snapshot,
     const Query& query = *expanded ? **expanded : query_in;
 
     FileIndexData ctx;
-    ctx.snapshot = &snapshot;
-    ctx.file = &*file;
-    const auto by_path = indexed_by_path(snapshot, *file);
-    if (!by_path.has_value()) return by_path.error();
-    ctx.by_path = *by_path;
+    if (auto bound = bind_file(ctx, snapshot, *file); !bound)
+        return bound.error();
     auto conds = make_query_conditions(ctx);
     if (auto loaded = load_chunks(ctx); !loaded) return loaded.error();
     out.total_chunks = ctx.total_chunks;

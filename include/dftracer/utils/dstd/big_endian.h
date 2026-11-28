@@ -19,23 +19,17 @@ namespace dftracer::utils::dstd {
 
 template <typename T>
 inline T read_be(const std::uint8_t* p) {
-    T v;
-    std::memcpy(&v, p, sizeof v);
-    if constexpr (std::endian::native == std::endian::little) v = byte_swap(v);
-    return v;
+    return detail::read_ordered<std::endian::big, T>(p);
 }
 
 template <typename T>
 inline void write_be(std::uint8_t* p, T v) {
-    if constexpr (std::endian::native == std::endian::little) v = byte_swap(v);
-    std::memcpy(p, &v, sizeof v);
+    detail::write_ordered<std::endian::big>(p, v);
 }
 
 template <typename T, typename Buf>
 inline void append_be(Buf& out, T v) {
-    const std::size_t at = out.size();
-    out.resize(at + sizeof v);
-    write_be<T>(reinterpret_cast<std::uint8_t*>(out.data()) + at, v);
+    detail::append_ordered<std::endian::big, T>(out, v);
 }
 
 inline std::uint16_t read_u16_be(const std::uint8_t* p) {
@@ -94,54 +88,22 @@ inline void append_f64_be(Buf& out, double v) {
     append_be<std::uint64_t>(out, double_bits(v));
 }
 
-/// Bounds-checked cursor over a byte range. A read that does not fit returns
-/// false, writes nothing and leaves the cursor where it was.
-class BeReader {
+/// Bounds-checked cursor over big-endian bytes. A read that does not fit
+/// returns false, writes nothing and leaves the cursor where it was.
+class BeReader : public detail::ByteCursor<std::endian::big> {
    public:
-    BeReader(const std::uint8_t* data, std::size_t size)
-        : p_(data), end_(data + size) {}
+    using ByteCursor::ByteCursor;
 
-    std::size_t remaining() const {
-        return static_cast<std::size_t>(end_ - p_);
-    }
-    const std::uint8_t* position() const { return p_; }
+    std::size_t remaining() const { return ByteCursor::remaining(); }
+    const std::uint8_t* position() const { return ByteCursor::position(); }
+    bool u8(std::uint8_t& out) { return ByteCursor::u8(out); }
+    bool u16(std::uint16_t& out) { return ByteCursor::u16(out); }
+    bool u32(std::uint32_t& out) { return ByteCursor::u32(out); }
+    bool u64(std::uint64_t& out) { return ByteCursor::u64(out); }
+    bool f64(double& out) { return ByteCursor::f64(out); }
+    const std::uint8_t* take(std::size_t n) { return ByteCursor::take(n); }
 
-    bool u8(std::uint8_t& out) {
-        if (remaining() < 1) return false;
-        out = *p_++;
-        return true;
-    }
-    bool u16(std::uint16_t& out) { return read(out); }
-    bool u32(std::uint32_t& out) { return read(out); }
-    bool u64(std::uint64_t& out) { return read(out); }
-    bool f64(double& out) {
-        std::uint64_t bits;
-        if (!read(bits)) return false;
-        out = bits_double(bits);
-        return true;
-    }
     bool varint(std::uint64_t& out) { return read_varint(p_, end_, out); }
-
-    /// Returns the next n bytes and moves past them, or nullptr if fewer
-    /// remain.
-    const std::uint8_t* take(std::size_t n) {
-        if (remaining() < n) return nullptr;
-        const std::uint8_t* at = p_;
-        p_ += n;
-        return at;
-    }
-
-   private:
-    template <typename T>
-    bool read(T& out) {
-        if (remaining() < sizeof(T)) return false;
-        out = read_be<T>(p_);
-        p_ += sizeof(T);
-        return true;
-    }
-
-    const std::uint8_t* p_;
-    const std::uint8_t* end_;
 };
 
 }  // namespace dftracer::utils::dstd

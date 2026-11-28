@@ -286,19 +286,25 @@ PyObject *do_parse(PyObject *, PyObject *args, PyObject *kwds) {
 }
 
 template <class F>
-PyObject *do_loads(PyObject *self, PyObject *args, PyObject *kwds) {
-    PyObject *text = nullptr;
-    if (!core::parse_kw_for<"O!">(F::LOADS, args, kwds, {"text"},
-                                  &PyUnicode_Type, &text))
-        return nullptr;
-    PyObject *tuple = PyTuple_Pack(1, text);
+PyObject *data_of_root(PyObject *(*open)(PyObject *, PyObject *, PyObject *),
+                       PyObject *self, PyObject *arg) {
+    PyObject *tuple = PyTuple_Pack(1, arg);
     if (!tuple) return nullptr;
-    PyObject *root = do_parse<F>(self, tuple, nullptr);
+    PyObject *root = open(self, tuple, nullptr);
     Py_DECREF(tuple);
     if (!root) return nullptr;
     PyObject *data = to_python<F>(*value_of<F>(root), 0);
     Py_DECREF(root);
     return data;
+}
+
+template <class F>
+PyObject *do_loads(PyObject *self, PyObject *args, PyObject *kwds) {
+    PyObject *text = nullptr;
+    if (!core::parse_kw_for<"O!">(F::LOADS, args, kwds, {"text"},
+                                  &PyUnicode_Type, &text))
+        return nullptr;
+    return data_of_root<F>(do_parse<F>, self, text);
 }
 
 template <class F>
@@ -327,14 +333,7 @@ PyObject *do_load(PyObject *self, PyObject *args, PyObject *kwds) {
     PyObject *path_arg = nullptr;
     if (!core::parse_kw_for<"O">(F::LOAD, args, kwds, {"path"}, &path_arg))
         return nullptr;
-    PyObject *tuple = PyTuple_Pack(1, path_arg);
-    if (!tuple) return nullptr;
-    PyObject *root = do_read<F>(self, tuple, nullptr);
-    Py_DECREF(tuple);
-    if (!root) return nullptr;
-    PyObject *data = to_python<F>(*value_of<F>(root), 0);
-    Py_DECREF(root);
-    return data;
+    return data_of_root<F>(do_read<F>, self, path_arg);
 }
 
 bool is_blank(dstd::StringView line) {
@@ -737,7 +736,7 @@ PyObject *Iterator_close(PyObject *self, PyObject *) {
 
 template <class F>
 PyMethodDef g_iterator_methods[] = {
-    {"close", DFTU_PYCFUNCTION(Iterator_close<F>), METH_NOARGS,
+    {"close", DFTRACER_UTILS_PYCFUNCTION(Iterator_close<F>), METH_NOARGS,
      "close() -> None\n\nStop reading; the iterator then gives nothing."},
     {nullptr, nullptr, 0, nullptr}};
 
@@ -775,15 +774,19 @@ PyObject *do_read_records(PyObject *, PyObject *args, PyObject *kwds) {
 
 template <class F>
 PyMethodDef g_function_defs[] = {
-    {F::PARSE, DFTU_PYCFUNCTION(do_parse<F>), METH_VARARGS | METH_KEYWORDS,
+    {F::PARSE, DFTRACER_UTILS_PYCFUNCTION(do_parse<F>),
+     METH_VARARGS | METH_KEYWORDS,
      "parse(text: str) -> Value\n\nParse one whole text."},
-    {F::LOADS, DFTU_PYCFUNCTION(do_loads<F>), METH_VARARGS | METH_KEYWORDS,
+    {F::LOADS, DFTRACER_UTILS_PYCFUNCTION(do_loads<F>),
+     METH_VARARGS | METH_KEYWORDS,
      "loads(text: str) -> Data\n\nParse one whole text to plain data."},
-    {F::READ, DFTU_PYCFUNCTION(do_read<F>), METH_VARARGS | METH_KEYWORDS,
+    {F::READ, DFTRACER_UTILS_PYCFUNCTION(do_read<F>),
+     METH_VARARGS | METH_KEYWORDS,
      "read(path) -> Value\n\nParse one whole file, plain or gzip."},
-    {F::LOAD, DFTU_PYCFUNCTION(do_load<F>), METH_VARARGS | METH_KEYWORDS,
+    {F::LOAD, DFTRACER_UTILS_PYCFUNCTION(do_load<F>),
+     METH_VARARGS | METH_KEYWORDS,
      "load(path) -> Data\n\nParse one whole file to plain data."},
-    {F::READ_RECORDS, DFTU_PYCFUNCTION(do_read_records<F>),
+    {F::READ_RECORDS, DFTRACER_UTILS_PYCFUNCTION(do_read_records<F>),
      METH_VARARGS | METH_KEYWORDS,
      "read_records(path, *, batch_bytes=67108864) -> Iterator[RecordBatch]\n\n"
      "Stream the records of a file, a batch at a time."},

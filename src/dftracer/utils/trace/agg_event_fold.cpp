@@ -62,41 +62,31 @@ AggEventRules::AggEventRules(const AggQuery& query,
     read_cfg.compute_percentiles = q.quantiles;
 }
 
-std::uint32_t AggEventFolder::read_cat(std::uint32_t id) {
-    return build_cat_.get(id, [&](std::uint32_t i) {
-        const dstd::StringView raw = i == dstd::StringIntern::NO_ID
-                                         ? dstd::StringView{}
-                                         : r_.read.resolve(i);
+std::uint32_t AggEventFolder::read_allowed(
+    AggIdCache& cache, const dstd::HashSet<dstd::String>& allow,
+    std::uint32_t id, bool lower) {
+    return cache.get(id, [&](std::uint32_t i) {
+        dstd::StringView text = i == dstd::StringIntern::NO_ID
+                                    ? dstd::StringView{}
+                                    : r_.read.resolve(i);
         dstd::String storage;
-        const dstd::StringView lower =
-            trace::internal::to_lower_ascii(raw, storage);
-        if (!r_.categories.empty() &&
-            r_.categories.find(lower) == r_.categories.end())
+        if (lower) text = trace::internal::to_lower_ascii(text, storage);
+        if (!allow.empty() && allow.find(text) == allow.end())
             return AGG_REJECT;
-        return r_.strings.get_or_insert(lower);
+        return r_.strings.get_or_insert(text);
     });
+}
+
+std::uint32_t AggEventFolder::read_cat(std::uint32_t id) {
+    return read_allowed(build_cat_, r_.categories, id, true);
 }
 
 std::uint32_t AggEventFolder::read_name(std::uint32_t id) {
-    return build_name_.get(id, [&](std::uint32_t i) {
-        const dstd::StringView raw = i == dstd::StringIntern::NO_ID
-                                         ? dstd::StringView{}
-                                         : r_.read.resolve(i);
-        if (!r_.names.empty() && r_.names.find(raw) == r_.names.end())
-            return AGG_REJECT;
-        return r_.strings.get_or_insert(raw);
-    });
+    return read_allowed(build_name_, r_.names, id, false);
 }
 
 std::uint32_t AggEventFolder::read_host(std::uint32_t id) {
-    return build_host_.get(id, [&](std::uint32_t i) {
-        const dstd::StringView raw = i == dstd::StringIntern::NO_ID
-                                         ? dstd::StringView{}
-                                         : r_.read.resolve(i);
-        if (!r_.hosts.empty() && r_.hosts.find(raw) == r_.hosts.end())
-            return AGG_REJECT;
-        return r_.strings.get_or_insert(raw);
-    });
+    return read_allowed(build_host_, r_.hosts, id, false);
 }
 
 template <class Acc>

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
+#include <dataframe/group_key_cases.h>
+#include <dataframe/series_bit.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
@@ -27,6 +29,165 @@
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
 using namespace dftracer::utils::dataframe::test_types;
+
+namespace {
+
+void check_float16_group_counts(const std::int64_t* n,
+                                const std::uint16_t* bits) {
+    int seen_one = 0, seen_zero = 0, seen_nan = 0;
+    for (std::int64_t r = 0; r < 3; ++r) {
+        const float f = dataframe::half_to_float(bits[r]);
+        if (std::isnan(f)) {
+            ++seen_nan;
+            CHECK(n[r] == 1);
+        } else if (f == 0.0f) {
+            ++seen_zero;
+            CHECK(n[r] == 3);
+        } else if (f == 1.0f) {
+            ++seen_one;
+            CHECK(n[r] == 2);
+        } else {
+            FAIL("unexpected Float16 group key bits: " << bits[r]);
+        }
+    }
+    CHECK(seen_one == 1);
+    CHECK(seen_zero == 1);
+    CHECK(seen_nan == 1);
+}
+
+Series decimal128_cell(std::int64_t raw, std::int32_t precision,
+                       std::int32_t scale) {
+    return make_decimal128(dftu_utils_test::span_of<std::int64_t>({raw}),
+                           precision, scale);
+}
+
+Series decimal256_cell(std::int64_t raw, std::int32_t precision,
+                       std::int32_t scale) {
+    return make_decimal256(dftu_utils_test::span_of<std::int64_t>({raw}),
+                           precision, scale);
+}
+
+std::int64_t low_word(const Series& s) {
+    std::int64_t v;
+    std::memcpy(&v, s.data<std::uint8_t>(), 8);
+    return v;
+}
+
+void check_decimal_cell(const Series& r, TypeId type, std::int32_t scale,
+                        std::int64_t raw) {
+    REQUIRE(r.valid());
+    CHECK(r.type() == type);
+    CHECK(r.data_type().decimal_scale() == scale);
+    CHECK(low_word(r) == raw);
+}
+
+void check_time_result(const Series& r, TypeId type, TimeUnit unit,
+                       std::int64_t first) {
+    REQUIRE(r.valid());
+    CHECK(r.type() == type);
+    CHECK(r.data_type().time_unit() == unit);
+    CHECK(r.data<std::int64_t>()[0] == first);
+}
+
+struct DecimalOp {
+    std::int64_t a_raw;
+    std::int32_t a_scale;
+    std::int64_t b_raw;
+    std::int32_t b_scale;
+    std::int32_t precision;
+    std::int32_t result_scale;
+    std::int64_t result_raw;
+};
+
+enum class Arith { Add, Sub, Mul, Div };
+
+Series arith(Arith op, const Series& a, const Series& b) {
+    switch (op) {
+        case Arith::Add:
+            return a.add(b);
+        case Arith::Sub:
+            return a.sub(b);
+        case Arith::Mul:
+            return a.mul(b);
+        case Arith::Div:
+            return a.div(b);
+    }
+    return Series{};
+}
+
+void check_decimal_refused(Arith op, std::int64_t a_raw, std::int32_t a_scale,
+                           std::int64_t b_raw, std::int32_t b_scale,
+                           std::int32_t precision) {
+    const Series a = decimal128_cell(a_raw, precision, a_scale);
+    const Series b = decimal128_cell(b_raw, precision, b_scale);
+    CHECK_FALSE(arith(op, a, b).valid());
+}
+
+void check_decimal_op(TypeId type, Arith op, const DecimalOp& c) {
+    const auto cell = [&](std::int64_t raw, std::int32_t scale) {
+        return type == TypeId::Decimal128
+                   ? decimal128_cell(raw, c.precision, scale)
+                   : decimal256_cell(raw, c.precision, scale);
+    };
+    const Series a = cell(c.a_raw, c.a_scale);
+    const Series b = cell(c.b_raw, c.b_scale);
+    REQUIRE(a.valid());
+    REQUIRE(b.valid());
+    check_decimal_cell(arith(op, a, b), type, c.result_scale, c.result_raw);
+}
+
+Series decimal_keys(TypeId type, dstd::Span<const std::int64_t> raw,
+                    std::int32_t precision, std::int32_t scale) {
+    return type == TypeId::Decimal128 ? make_decimal128(raw, precision, scale)
+                                      : make_decimal256(raw, precision, scale);
+}
+
+void check_decimal_group_by(TypeId type, dstd::StringView what,
+                            std::int64_t width, std::int32_t precision,
+                            std::int32_t scale) {
+    Series keys = decimal_keys(
+        type,
+        dftu_utils_test::span_of<std::int64_t>({100, 300, 100, 500, 300, 100}),
+        precision, scale);
+    DataFrame grouped = count_by_key_of_type(keys, 3, type);
+    check_decimal_group_counts(grouped, what, width, precision, scale,
+                               {{100, 3}, {300, 2}, {500, 1}});
+}
+
+void check_decimal_merge(TypeId type, dstd::StringView what, std::int64_t width,
+                         std::int32_t precision, std::int32_t scale) {
+    Series k1 = decimal_keys(
+        type, dftu_utils_test::span_of<std::int64_t>({100, 300, 100}),
+        precision, scale);
+    Series k2 = decimal_keys(
+        type, dftu_utils_test::span_of<std::int64_t>({500, 300, 100}),
+        precision, scale);
+    DataFrame out = merged_spilled_counts(k1, k2, 3, type);
+    check_decimal_group_counts(out, what, width, precision, scale,
+                               {{100, 3}, {300, 2}, {500, 1}});
+}
+
+Series binary_keys(TypeId type, Cells values) {
+    return type == TypeId::Binary ? make_binary(values)
+                                  : make_large_binary(values);
+}
+
+void check_binary_group_by(TypeId type, dstd::StringView what) {
+    Series keys =
+        binary_keys(type, {"aaaa", "bbbb", "aaaa", "cccc", "bbbb", "aaaa"});
+    DataFrame grouped = count_by_key_of_type(keys, 3, type);
+    check_text_group_counts(grouped, what,
+                            {{"aaaa", 3}, {"bbbb", 2}, {"cccc", 1}});
+}
+
+void check_binary_merge(TypeId type, dstd::StringView what) {
+    Series k1 = binary_keys(type, {"aaaa", "bbbb", "aaaa"});
+    Series k2 = binary_keys(type, {"cccc", "bbbb", "aaaa"});
+    DataFrame out = merged_spilled_counts(k1, k2, 3, type);
+    check_text_group_counts(out, what, {{"aaaa", 3}, {"bbbb", 2}, {"cccc", 1}});
+}
+
+}  // namespace
 
 TEST_SUITE("dataframe_types_compute") {
     TEST_CASE("Float16 arithmetic promotes to Float32 and computes exactly") {
@@ -84,14 +245,10 @@ TEST_SUITE("dataframe_types_compute") {
         REQUIRE(mask.valid());
         REQUIRE(mask.length() == 3);
         CHECK(mask.is_null(0) == false);
-        const std::uint8_t* bits = mask.data<std::uint8_t>();
-        REQUIRE(bits != nullptr);
-        auto bit = [&](std::int64_t i) {
-            return ((bits[i >> 3] >> (i & 7)) & 1) != 0;
-        };
-        CHECK(bit(0) == false);
-        CHECK(bit(1) == true);
-        CHECK(bit(2) == false);
+        REQUIRE(mask.data<void>() != nullptr);
+        CHECK(bit(mask, 0) == false);
+        CHECK(bit(mask, 1) == true);
+        CHECK(bit(mask, 2) == false);
     }
 
     TEST_CASE("FixedSizeBinary groups by exact byte equality") {
@@ -99,28 +256,7 @@ TEST_SUITE("dataframe_types_compute") {
             dftu_utils_test::span_of<dstd::String>(
                 {"aaaa", "bbbb", "aaaa", "cccc", "bbbb", "aaaa"}),
             4);
-        dstd::Vector<std::int64_t> ones = {1, 1, 1, 1, 1, 1};
-        Series values = Series::flat_i64(ones.data(), 6);
-        REQUIRE(keys.valid());
-        REQUIRE(values.valid());
-
-        dftu_series* out_keys = nullptr;
-        dftu_series* out_values[5] = {};
-        std::int32_t n =
-            dftu_series_group_by(keys.handle(), values.handle(),
-                                 DFTU_REDUCE_COUNT, &out_keys, out_values, 5);
-        REQUIRE(n == 1);
-        REQUIRE(out_keys != nullptr);
-        CHECK(dftu_series_length(out_keys) == 3);  // aaaa, bbbb, cccc
-        Series counts{out_values[0]};
-        REQUIRE(counts.valid());
-        REQUIRE(counts.length() == 3);
-        const std::int64_t* c = counts.data<std::int64_t>();
-        REQUIRE(c != nullptr);
-        CHECK(c[0] == 3);  // aaaa first-seen
-        CHECK(c[1] == 2);  // bbbb
-        CHECK(c[2] == 1);  // cccc
-        dftu_series_free(out_keys);
+        check_abi_group_counts(keys, {3, 2, 1});
     }
 
     TEST_CASE("Decimal128 sorts by exact numeric order, not byte order") {
@@ -146,23 +282,7 @@ TEST_SUITE("dataframe_types_compute") {
     TEST_CASE("Decimal128 groups by exact value") {
         Series keys = make_decimal128(
             dftu_utils_test::span_of<std::int64_t>({100, 300, 100}));
-        dstd::Vector<std::int64_t> ones = {1, 1, 1};
-        Series values = Series::flat_i64(ones.data(), 3);
-        REQUIRE(keys.valid());
-
-        dftu_series* out_keys = nullptr;
-        dftu_series* out_values[5] = {};
-        std::int32_t n =
-            dftu_series_group_by(keys.handle(), values.handle(),
-                                 DFTU_REDUCE_COUNT, &out_keys, out_values, 5);
-        REQUIRE(n == 1);
-        REQUIRE(dftu_series_length(out_keys) == 2);
-        Series counts{out_values[0]};
-        REQUIRE(counts.length() == 2);
-        const std::int64_t* c = counts.data<std::int64_t>();
-        CHECK(c[0] == 2);  // 100 first-seen
-        CHECK(c[1] == 1);  // 300
-        dftu_series_free(out_keys);
+        check_abi_group_counts(keys, {2, 1});
     }
 
     TEST_CASE("Decimal128 + Decimal128 same scale is exact, not Float64") {
@@ -205,64 +325,28 @@ TEST_SUITE("dataframe_types_compute") {
     TEST_CASE("Decimal128 add rescales the lower-scale operand exactly") {
         // 1.50 (scale 2) + 1.5 (scale 1) = 3.00 (scale 2): the scale-1
         // operand's 15 must become 150, not just be added as 15.
-        Series a = make_decimal128(
-            dftu_utils_test::span_of<std::int64_t>({150}), 10, 2);
-        Series b = make_decimal128(dftu_utils_test::span_of<std::int64_t>({15}),
-                                   10, 1);
-        REQUIRE(a.valid());
-        REQUIRE(b.valid());
-        Series sum = a.add(b);
-        REQUIRE(sum.valid());
-        CHECK(sum.type() == TypeId::Decimal128);
-        CHECK(sum.data_type().decimal_scale() == 2);
-        std::int64_t v0;
-        std::memcpy(&v0, sum.data<std::uint8_t>(), 8);
-        CHECK(v0 == 300);  // 3.00
+        check_decimal_op(TypeId::Decimal128, Arith::Add,
+                         {150, 2, 15, 1, 10, 2, 300});  // 3.00
     }
 
     TEST_CASE("Decimal128 subtract rescales and computes exactly") {
         // 5.00 (scale 2) - 1.5 (scale 1) = 3.50 (scale 2).
-        Series a = make_decimal128(
-            dftu_utils_test::span_of<std::int64_t>({500}), 10, 2);
-        Series b = make_decimal128(dftu_utils_test::span_of<std::int64_t>({15}),
-                                   10, 1);
-        Series diff = a.sub(b);
-        REQUIRE(diff.valid());
-        CHECK(diff.data_type().decimal_scale() == 2);
-        std::int64_t v0;
-        std::memcpy(&v0, diff.data<std::uint8_t>(), 8);
-        CHECK(v0 == 350);  // 3.50
+        check_decimal_op(TypeId::Decimal128, Arith::Sub,
+                         {500, 2, 15, 1, 10, 2, 350});  // 3.50
     }
 
     TEST_CASE("Decimal128 multiply adds the scales exactly") {
         // 1.25 (scale 2) * 2.0 (scale 1) = 2.500 (scale 3).
-        Series a = make_decimal128(
-            dftu_utils_test::span_of<std::int64_t>({125}), 10, 2);
-        Series b = make_decimal128(dftu_utils_test::span_of<std::int64_t>({20}),
-                                   10, 1);
-        Series prod = a.mul(b);
-        REQUIRE(prod.valid());
-        CHECK(prod.type() == TypeId::Decimal128);
-        CHECK(prod.data_type().decimal_scale() == 3);
-        std::int64_t v0;
-        std::memcpy(&v0, prod.data<std::uint8_t>(), 8);
-        CHECK(v0 == 2500);  // 2.500
+        check_decimal_op(TypeId::Decimal128, Arith::Mul,
+                         {125, 2, 20, 1, 10, 3, 2500});  // 2.500
     }
 
     TEST_CASE("Decimal128 divide truncates at the fixed scale increment") {
         // 10.00 (scale 2) / 3.0 (scale 1), 4-digit scale increment:
         // result scale = 2 + 4 = 6; 10 / 3 = 3.333333... truncated to
         // 3.333333 -> raw 3333333.
-        Series a = make_decimal128(
-            dftu_utils_test::span_of<std::int64_t>({1000}), 20, 2);
-        Series b = make_decimal128(dftu_utils_test::span_of<std::int64_t>({30}),
-                                   20, 1);
-        Series quot = a.div(b);
-        REQUIRE(quot.valid());
-        CHECK(quot.data_type().decimal_scale() == 6);
-        std::int64_t v0;
-        std::memcpy(&v0, quot.data<std::uint8_t>(), 8);
-        CHECK(v0 == 3333333);
+        check_decimal_op(TypeId::Decimal128, Arith::Div,
+                         {1000, 2, 30, 1, 20, 6, 3333333});
     }
 
     TEST_CASE(
@@ -270,36 +354,21 @@ TEST_SUITE("dataframe_types_compute") {
         "loudly, not a wrapped value") {
         // A raw value already far past what "precision 3" can hold (the
         // engine trusts the caller's declared precision, same as Arrow).
-        Series a = make_decimal128(
-            dftu_utils_test::span_of<std::int64_t>({999999999999LL}), 3, 0);
-        Series b = make_decimal128(
-            dftu_utils_test::span_of<std::int64_t>({999999999999LL}), 3, 0);
-        Series sum = a.add(b);
-        CHECK_FALSE(sum.valid());
+        check_decimal_refused(Arith::Add, 999999999999LL, 0, 999999999999LL, 0,
+                              3);
     }
 
     TEST_CASE(
         "Decimal128 multiply overflowing its declared precision "
         "refuses loudly") {
-        Series a = make_decimal128(
-            dftu_utils_test::span_of<std::int64_t>({999999999LL}), 4, 0);
-        Series b = make_decimal128(
-            dftu_utils_test::span_of<std::int64_t>({999999999LL}), 4, 0);
-        Series prod = a.mul(b);
-        CHECK_FALSE(prod.valid());
+        check_decimal_refused(Arith::Mul, 999999999LL, 0, 999999999LL, 0, 4);
     }
 
     TEST_CASE(
         "Decimal128 add refuses loudly when the scale mismatch "
         "overflows the 128-bit container itself") {
-        Series a = make_decimal128(
-            dftu_utils_test::span_of<std::int64_t>({999999999999999999LL}), 38,
-            0);
-        Series b = make_decimal128(
-            dftu_utils_test::span_of<std::int64_t>({999999999999999999LL}), 38,
-            30);
-        Series sum = a.add(b);
-        CHECK_FALSE(sum.valid());
+        check_decimal_refused(Arith::Add, 999999999999999999LL, 0,
+                              999999999999999999LL, 30, 38);
     }
 
     TEST_CASE("Decimal256 + Decimal256 same scale is exact") {
@@ -320,16 +389,8 @@ TEST_SUITE("dataframe_types_compute") {
     }
 
     TEST_CASE("Decimal256 subtract rescales exactly") {
-        Series a = make_decimal256(
-            dftu_utils_test::span_of<std::int64_t>({500}), 40, 2);
-        Series b = make_decimal256(dftu_utils_test::span_of<std::int64_t>({15}),
-                                   40, 1);
-        Series diff = a.sub(b);
-        REQUIRE(diff.valid());
-        CHECK(diff.data_type().decimal_scale() == 2);
-        std::int64_t v0;
-        std::memcpy(&v0, diff.data<std::uint8_t>(), 8);
-        CHECK(v0 == 350);  // 3.50
+        check_decimal_op(TypeId::Decimal256, Arith::Sub,
+                         {500, 2, 15, 1, 40, 2, 350});  // 3.50
     }
 
     TEST_CASE(
@@ -410,42 +471,23 @@ TEST_SUITE("dataframe_types_compute") {
         Series mask = s.is_in(needles);
         REQUIRE(mask.valid());
         REQUIRE(mask.length() == 3);
-        const std::uint8_t* bits = mask.data<std::uint8_t>();
-        REQUIRE(bits != nullptr);
-        auto bit = [&](std::int64_t i) {
-            return ((bits[i >> 3] >> (i & 7)) & 1) != 0;
-        };
-        CHECK(bit(0) == false);
-        CHECK(bit(1) == false);
-        CHECK(bit(2) == true);
+        REQUIRE(mask.data<void>() != nullptr);
+        CHECK(bit(mask, 0) == false);
+        CHECK(bit(mask, 1) == false);
+        CHECK(bit(mask, 2) == true);
     }
 
     TEST_CASE("Timestamp groups on the exact value, via both group_by paths") {
         Series keys = make_timestamp(
             dftu_utils_test::span_of<std::int64_t>({100, 300, 100}));
-        dstd::Vector<std::int64_t> ones = {1, 1, 1};
-        Series values = Series::flat_i64(ones.data(), 3);
-        REQUIRE(keys.valid());
-
         // Low-level ABI primitive (kernels/group_by.cpp).
-        dftu_series* out_keys = nullptr;
-        dftu_series* out_values[5] = {};
-        std::int32_t n =
-            dftu_series_group_by(keys.handle(), values.handle(),
-                                 DFTU_REDUCE_COUNT, &out_keys, out_values, 5);
-        REQUIRE(n == 1);
-        REQUIRE(dftu_series_length(out_keys) == 2);
-        Series counts{out_values[0]};
-        const std::int64_t* c = counts.data<std::int64_t>();
-        CHECK(c[0] == 2);  // 100 first-seen
-        CHECK(c[1] == 1);  // 300
-        dftu_series_free(out_keys);
+        check_abi_group_counts(keys, {2, 1});
 
         // DataFrame::group_by (AggState/group_agg engine).
         DataFrame df;
         df.names = dstd::make_shared_strings({"ts", "v"});
         df.columns.push_back(keys.share());
-        df.columns.push_back(values.share());
+        df.columns.push_back(ones_column(3));
         DataFrame grouped = dftu_utils_test::ok(df.group_by(
             "ts",
             dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
@@ -570,11 +612,7 @@ TEST_SUITE("dataframe_types_compute") {
         Series b = make_duration(dftu_utils_test::span_of<std::int64_t>({500}),
                                  TimeUnit::Milli);
         Series sum = a.add(b);
-        REQUIRE(sum.valid());
-        CHECK(sum.type() == TypeId::Duration);
-        CHECK(sum.data_type().time_unit() ==
-              dftracer::utils::dataframe::TimeUnit::Milli);
-        CHECK(sum.data<std::int64_t>()[0] == 2500);
+        check_time_result(sum, TypeId::Duration, TimeUnit::Milli, 2500);
 
         Series diff = a.sub(b);
         REQUIRE(diff.valid());
@@ -660,11 +698,8 @@ TEST_SUITE("dataframe_types_compute") {
         Series dur = make_duration(
             dftu_utils_test::span_of<std::int64_t>({2000}), TimeUnit::Nano);
         Series sum = t.add(dur);
-        REQUIRE(sum.valid());
-        CHECK(sum.type() == TypeId::Time64);
-        CHECK(sum.data_type().time_unit() ==
-              dftracer::utils::dataframe::TimeUnit::Nano);
-        CHECK(sum.data<std::int64_t>()[0] == 5002000);  // 5000us + 2000ns
+        check_time_result(sum, TypeId::Time64, TimeUnit::Nano,
+                          5002000);  // 5000us + 2000ns
     }
 
     TEST_CASE(
@@ -675,11 +710,8 @@ TEST_SUITE("dataframe_types_compute") {
         Series dur = make_duration(dftu_utils_test::span_of<std::int64_t>({1}),
                                    TimeUnit::Second);
         Series sum = t.add(dur);
-        REQUIRE(sum.valid());
-        CHECK(sum.type() == TypeId::Time64);
-        CHECK(sum.data_type().time_unit() ==
-              dftracer::utils::dataframe::TimeUnit::Micro);
-        CHECK(sum.data<std::int64_t>()[0] == 1005000);  // 5000us + 1,000,000us
+        check_time_result(sum, TypeId::Time64, TimeUnit::Micro,
+                          1005000);  // 5000us + 1,000,000us
     }
 
     TEST_CASE(
@@ -702,34 +734,19 @@ TEST_SUITE("dataframe_types_compute") {
             dftu_utils_test::span_of<dstd::String>(
                 {"aaaa", "bbbb", "aaaa", "cccc", "bbbb", "aaaa"}),
             4);
-        dstd::Vector<std::int64_t> ones(6, 1);
-        Series values = Series::flat_i64(ones.data(), 6);
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"k", "v"});
-        df.columns.push_back(keys.share());
-        df.columns.push_back(values.share());
-        DataFrame grouped = dftu_utils_test::ok(df.group_by(
-            "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
-                     {GroupAgg{Agg::Count, "v", "n"}})));
-        REQUIRE(grouped.num_rows() == 3);
+        DataFrame grouped = count_by_key(keys, 3);
         Series gk = grouped.column("k");
         REQUIRE(gk.type() == TypeId::FixedSizeBinary);
         CHECK(gk.data_type().fixed_size() == 4);
-        const std::int64_t* n = grouped.column("n").data<std::int64_t>();
-        REQUIRE(n != nullptr);
         const char* d = gk.data<char>();
         REQUIRE(d != nullptr);
-        for (std::int64_t r = 0; r < 3; ++r) {
-            const dstd::String key(d + r * 4, 4);
-            if (key == "aaaa")
-                CHECK(n[r] == 3);
-            else if (key == "bbbb")
-                CHECK(n[r] == 2);
-            else if (key == "cccc")
-                CHECK(n[r] == 1);
-            else
-                FAIL("unexpected FixedSizeBinary group key: " << key);
-        }
+        check_group_counts<dstd::String>(
+            grouped, "FixedSizeBinary",
+            [&](std::int64_t r) {
+                const dstd::String key(d + r * 4, 4);
+                return key;
+            },
+            {{"aaaa", 3}, {"bbbb", 2}, {"cccc", 1}});
     }
 
     TEST_CASE(
@@ -741,39 +758,14 @@ TEST_SUITE("dataframe_types_compute") {
         Series k2 = make_fixed_size_binary(
             dftu_utils_test::span_of<dstd::String>({"cccc", "bbbb", "aaaa"}),
             4);
-        dstd::Vector<std::int64_t> ones3(3, 1);
-        Series v1 = Series::flat_i64(ones3.data(), 3);
-        Series v2 = Series::flat_i64(ones3.data(), 3);
-
-        AggStatePtr st1 = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}});
-        dftu_utils_test::ok(
-            dataframe::agg_accumulate(*st1, dstd::Vector<const Series*>{&k1},
-                                      dstd::Vector<const Series*>{&v1}));
-        AggStatePtr st2 = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}});
-        dftu_utils_test::ok(
-            dataframe::agg_accumulate(*st2, dstd::Vector<const Series*>{&k2},
-                                      dstd::Vector<const Series*>{&v2}));
-        dataframe::agg_merge(*st1, *st2);
-        REQUIRE(dataframe::agg_group_count(*st1) == 3);
+        AggStatePtr st1 = merged_count_state(k1, k2, 3);
 
         DataFrame out = dataframe::agg_finalize(*st1, "k");
         REQUIRE(out.num_rows() == 3);
         CHECK(out.column("k").type() == TypeId::FixedSizeBinary);
         CHECK(out.column("k").data_type().fixed_size() == 4);
-        const std::int64_t* n = out.column("n").data<std::int64_t>();
-        for (std::int64_t g = 0; g < dataframe::agg_group_count(*st1); ++g) {
-            const dstd::Vector<dstd::String> key =
-                dataframe::agg_group_key(*st1, g);
-            REQUIRE(key.size() == 1);
-            if (key[0] == "aaaa")
-                CHECK(n[g] == 3);
-            else if (key[0] == "bbbb")
-                CHECK(n[g] == 2);
-            else if (key[0] == "cccc")
-                CHECK(n[g] == 1);
-            else
-                FAIL("unexpected FixedSizeBinary group key: " << key[0]);
-        }
+        check_state_key_counts(out, *st1, "FixedSizeBinary",
+                               {{"aaaa", 3}, {"bbbb", 2}, {"cccc", 1}});
     }
 
     TEST_CASE(
@@ -799,346 +791,61 @@ TEST_SUITE("dataframe_types_compute") {
         REQUIRE(out.num_rows() == 3);
         CHECK(out.column("k").type() == TypeId::FixedSizeBinary);
         CHECK(out.column("k").data_type().fixed_size() == 4);
-        const std::int64_t* n = out.column("n").data<std::int64_t>();
         const char* d = out.column("k").data<char>();
-        for (std::int64_t r = 0; r < 3; ++r) {
-            const dstd::String key(d + r * 4, 4);
-            if (key == "aaaa")
-                CHECK(n[r] == 3);
-            else if (key == "bbbb")
-                CHECK(n[r] == 2);
-            else if (key == "cccc")
-                CHECK(n[r] == 1);
-            else
-                FAIL("unexpected FixedSizeBinary group key: " << key);
-        }
+        check_group_counts<dstd::String>(
+            out, "FixedSizeBinary",
+            [&](std::int64_t r) {
+                const dstd::String key(d + r * 4, 4);
+                return key;
+            },
+            {{"aaaa", 3}, {"bbbb", 2}, {"cccc", 1}});
     }
 
     TEST_CASE(
         "DataFrame::group_by groups a Decimal128(38, 9) key by exact "
         "value, keeping precision and scale") {
-        Series keys = make_decimal128(dftu_utils_test::span_of<std::int64_t>(
-                                          {100, 300, 100, 500, 300, 100}),
-                                      38, 9);
-        dstd::Vector<std::int64_t> ones(6, 1);
-        Series values = Series::flat_i64(ones.data(), 6);
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"k", "v"});
-        df.columns.push_back(keys.share());
-        df.columns.push_back(values.share());
-        DataFrame grouped = dftu_utils_test::ok(df.group_by(
-            "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
-                     {GroupAgg{Agg::Count, "v", "n"}})));
-        REQUIRE(grouped.num_rows() == 3);
-        Series gk = grouped.column("k");
-        REQUIRE(gk.type() == TypeId::Decimal128);
-        const DataType dt = gk.data_type();
-        CHECK(dt.decimal_precision() == 38);
-        CHECK(dt.decimal_scale() == 9);
-        const std::int64_t* n = grouped.column("n").data<std::int64_t>();
-        REQUIRE(n != nullptr);
-        const std::uint8_t* d = gk.data<std::uint8_t>();
-        REQUIRE(d != nullptr);
-        for (std::int64_t r = 0; r < 3; ++r) {
-            std::int64_t v;
-            std::memcpy(&v, d + r * 16, 8);
-            if (v == 100)
-                CHECK(n[r] == 3);
-            else if (v == 300)
-                CHECK(n[r] == 2);
-            else if (v == 500)
-                CHECK(n[r] == 1);
-            else
-                FAIL("unexpected Decimal128 group key: " << v);
-        }
+        check_decimal_group_by(TypeId::Decimal128, "Decimal128", 16, 38, 9);
     }
 
     TEST_CASE(
         "Decimal128 group keys merge correctly across two partial "
         "AggStates and survive a spill round trip") {
-        Series k1 = make_decimal128(
-            dftu_utils_test::span_of<std::int64_t>({100, 300, 100}), 38, 9);
-        Series k2 = make_decimal128(
-            dftu_utils_test::span_of<std::int64_t>({500, 300, 100}), 38, 9);
-        dstd::Vector<std::int64_t> ones3(3, 1);
-        Series v1 = Series::flat_i64(ones3.data(), 3);
-        Series v2 = Series::flat_i64(ones3.data(), 3);
-
-        AggStatePtr st1 = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}});
-        dftu_utils_test::ok(
-            dataframe::agg_accumulate(*st1, dstd::Vector<const Series*>{&k1},
-                                      dstd::Vector<const Series*>{&v1}));
-        AggStatePtr st2 = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}});
-        dftu_utils_test::ok(
-            dataframe::agg_accumulate(*st2, dstd::Vector<const Series*>{&k2},
-                                      dstd::Vector<const Series*>{&v2}));
-        dataframe::agg_merge(*st1, *st2);
-        REQUIRE(dataframe::agg_group_count(*st1) == 3);
-
-        // Round-trip the merged partial through the spill blob before
-        // finalizing, exercising the same path agg/serialize.cpp writes.
-        const dstd::String blob = dataframe::agg_serialize(*st1);
-        AggStatePtr back =
-            dftu_utils_test::ok(dataframe::agg_deserialize(blob));
-        REQUIRE(dataframe::agg_group_count(*back) == 3);
-
-        DataFrame out = dataframe::agg_finalize(*back, "k");
-        REQUIRE(out.num_rows() == 3);
-        CHECK(out.column("k").type() == TypeId::Decimal128);
-        const DataType dt = out.column("k").data_type();
-        CHECK(dt.decimal_precision() == 38);
-        CHECK(dt.decimal_scale() == 9);
-        const std::int64_t* n = out.column("n").data<std::int64_t>();
-        const std::uint8_t* d = out.column("k").data<std::uint8_t>();
-        for (std::int64_t r = 0; r < 3; ++r) {
-            std::int64_t v;
-            std::memcpy(&v, d + r * 16, 8);
-            if (v == 100)
-                CHECK(n[r] == 3);
-            else if (v == 300)
-                CHECK(n[r] == 2);
-            else if (v == 500)
-                CHECK(n[r] == 1);
-            else
-                FAIL("unexpected Decimal128 group key: " << v);
-        }
+        check_decimal_merge(TypeId::Decimal128, "Decimal128", 16, 38, 9);
     }
 
     TEST_CASE(
         "DataFrame::group_by groups a Decimal256 key by exact value, "
         "keeping precision and scale") {
-        Series keys = make_decimal256(dftu_utils_test::span_of<std::int64_t>(
-                                          {100, 300, 100, 500, 300, 100}),
-                                      50, 20);
-        dstd::Vector<std::int64_t> ones(6, 1);
-        Series values = Series::flat_i64(ones.data(), 6);
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"k", "v"});
-        df.columns.push_back(keys.share());
-        df.columns.push_back(values.share());
-        DataFrame grouped = dftu_utils_test::ok(df.group_by(
-            "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
-                     {GroupAgg{Agg::Count, "v", "n"}})));
-        REQUIRE(grouped.num_rows() == 3);
-        Series gk = grouped.column("k");
-        REQUIRE(gk.type() == TypeId::Decimal256);
-        const DataType dt = gk.data_type();
-        CHECK(dt.decimal_precision() == 50);
-        CHECK(dt.decimal_scale() == 20);
-        const std::int64_t* n = grouped.column("n").data<std::int64_t>();
-        REQUIRE(n != nullptr);
-        const std::uint8_t* d = gk.data<std::uint8_t>();
-        REQUIRE(d != nullptr);
-        for (std::int64_t r = 0; r < 3; ++r) {
-            std::int64_t v;
-            std::memcpy(&v, d + r * 32, 8);
-            if (v == 100)
-                CHECK(n[r] == 3);
-            else if (v == 300)
-                CHECK(n[r] == 2);
-            else if (v == 500)
-                CHECK(n[r] == 1);
-            else
-                FAIL("unexpected Decimal256 group key: " << v);
-        }
+        check_decimal_group_by(TypeId::Decimal256, "Decimal256", 32, 50, 20);
     }
 
     TEST_CASE(
         "Decimal256 group keys merge correctly across two partial "
         "AggStates and survive a spill round trip") {
-        Series k1 = make_decimal256(
-            dftu_utils_test::span_of<std::int64_t>({100, 300, 100}), 50, 20);
-        Series k2 = make_decimal256(
-            dftu_utils_test::span_of<std::int64_t>({500, 300, 100}), 50, 20);
-        dstd::Vector<std::int64_t> ones3(3, 1);
-        Series v1 = Series::flat_i64(ones3.data(), 3);
-        Series v2 = Series::flat_i64(ones3.data(), 3);
-
-        AggStatePtr st1 = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}});
-        dftu_utils_test::ok(
-            dataframe::agg_accumulate(*st1, dstd::Vector<const Series*>{&k1},
-                                      dstd::Vector<const Series*>{&v1}));
-        AggStatePtr st2 = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}});
-        dftu_utils_test::ok(
-            dataframe::agg_accumulate(*st2, dstd::Vector<const Series*>{&k2},
-                                      dstd::Vector<const Series*>{&v2}));
-        dataframe::agg_merge(*st1, *st2);
-        REQUIRE(dataframe::agg_group_count(*st1) == 3);
-
-        const dstd::String blob = dataframe::agg_serialize(*st1);
-        AggStatePtr back =
-            dftu_utils_test::ok(dataframe::agg_deserialize(blob));
-        REQUIRE(dataframe::agg_group_count(*back) == 3);
-
-        DataFrame out = dataframe::agg_finalize(*back, "k");
-        REQUIRE(out.num_rows() == 3);
-        CHECK(out.column("k").type() == TypeId::Decimal256);
-        const DataType dt = out.column("k").data_type();
-        CHECK(dt.decimal_precision() == 50);
-        CHECK(dt.decimal_scale() == 20);
-        const std::int64_t* n = out.column("n").data<std::int64_t>();
-        const std::uint8_t* d = out.column("k").data<std::uint8_t>();
-        for (std::int64_t r = 0; r < 3; ++r) {
-            std::int64_t v;
-            std::memcpy(&v, d + r * 32, 8);
-            if (v == 100)
-                CHECK(n[r] == 3);
-            else if (v == 300)
-                CHECK(n[r] == 2);
-            else if (v == 500)
-                CHECK(n[r] == 1);
-            else
-                FAIL("unexpected Decimal256 group key: " << v);
-        }
+        check_decimal_merge(TypeId::Decimal256, "Decimal256", 32, 50, 20);
     }
 
     TEST_CASE(
         "DataFrame::group_by groups a Binary key by exact byte equality") {
-        Series keys =
-            make_binary({"aaaa", "bbbb", "aaaa", "cccc", "bbbb", "aaaa"});
-        dstd::Vector<std::int64_t> ones(6, 1);
-        Series values = Series::flat_i64(ones.data(), 6);
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"k", "v"});
-        df.columns.push_back(keys.share());
-        df.columns.push_back(values.share());
-        DataFrame grouped = dftu_utils_test::ok(df.group_by(
-            "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
-                     {GroupAgg{Agg::Count, "v", "n"}})));
-        REQUIRE(grouped.num_rows() == 3);
-        Series gk = grouped.column("k");
-        REQUIRE(gk.type() == TypeId::Binary);
-        const std::int64_t* n = grouped.column("n").data<std::int64_t>();
-        REQUIRE(n != nullptr);
-        for (std::int64_t r = 0; r < 3; ++r) {
-            const dstd::String key(gk.string_at(r));
-            if (key == "aaaa")
-                CHECK(n[r] == 3);
-            else if (key == "bbbb")
-                CHECK(n[r] == 2);
-            else if (key == "cccc")
-                CHECK(n[r] == 1);
-            else
-                FAIL("unexpected Binary group key: " << key);
-        }
+        check_binary_group_by(TypeId::Binary, "Binary");
     }
 
     TEST_CASE(
         "Binary group keys merge correctly across two partial AggStates and "
         "survive a spill round trip") {
-        Series k1 = make_binary({"aaaa", "bbbb", "aaaa"});
-        Series k2 = make_binary({"cccc", "bbbb", "aaaa"});
-        dstd::Vector<std::int64_t> ones3(3, 1);
-        Series v1 = Series::flat_i64(ones3.data(), 3);
-        Series v2 = Series::flat_i64(ones3.data(), 3);
-
-        AggStatePtr st1 = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}});
-        dftu_utils_test::ok(
-            dataframe::agg_accumulate(*st1, dstd::Vector<const Series*>{&k1},
-                                      dstd::Vector<const Series*>{&v1}));
-        AggStatePtr st2 = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}});
-        dftu_utils_test::ok(
-            dataframe::agg_accumulate(*st2, dstd::Vector<const Series*>{&k2},
-                                      dstd::Vector<const Series*>{&v2}));
-        dataframe::agg_merge(*st1, *st2);
-        REQUIRE(dataframe::agg_group_count(*st1) == 3);
-
-        const dstd::String blob = dataframe::agg_serialize(*st1);
-        AggStatePtr back =
-            dftu_utils_test::ok(dataframe::agg_deserialize(blob));
-        REQUIRE(dataframe::agg_group_count(*back) == 3);
-
-        DataFrame out = dataframe::agg_finalize(*back, "k");
-        REQUIRE(out.num_rows() == 3);
-        CHECK(out.column("k").type() == TypeId::Binary);
-        const std::int64_t* n = out.column("n").data<std::int64_t>();
-        Series gk = out.column("k");
-        for (std::int64_t r = 0; r < 3; ++r) {
-            const dstd::String key(gk.string_at(r));
-            if (key == "aaaa")
-                CHECK(n[r] == 3);
-            else if (key == "bbbb")
-                CHECK(n[r] == 2);
-            else if (key == "cccc")
-                CHECK(n[r] == 1);
-            else
-                FAIL("unexpected Binary group key: " << key);
-        }
+        check_binary_merge(TypeId::Binary, "Binary");
     }
 
     TEST_CASE(
         "DataFrame::group_by groups a LargeBinary key by exact byte "
         "equality") {
-        Series keys =
-            make_large_binary({"aaaa", "bbbb", "aaaa", "cccc", "bbbb", "aaaa"});
-        dstd::Vector<std::int64_t> ones(6, 1);
-        Series values = Series::flat_i64(ones.data(), 6);
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"k", "v"});
-        df.columns.push_back(keys.share());
-        df.columns.push_back(values.share());
-        DataFrame grouped = dftu_utils_test::ok(df.group_by(
-            "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
-                     {GroupAgg{Agg::Count, "v", "n"}})));
-        REQUIRE(grouped.num_rows() == 3);
-        Series gk = grouped.column("k");
-        REQUIRE(gk.type() == TypeId::LargeBinary);
-        const std::int64_t* n = grouped.column("n").data<std::int64_t>();
-        REQUIRE(n != nullptr);
-        for (std::int64_t r = 0; r < 3; ++r) {
-            const dstd::String key(gk.string_at(r));
-            if (key == "aaaa")
-                CHECK(n[r] == 3);
-            else if (key == "bbbb")
-                CHECK(n[r] == 2);
-            else if (key == "cccc")
-                CHECK(n[r] == 1);
-            else
-                FAIL("unexpected LargeBinary group key: " << key);
-        }
+        check_binary_group_by(TypeId::LargeBinary, "LargeBinary");
     }
 
     TEST_CASE(
         "LargeBinary group keys merge correctly across two partial "
         "AggStates and survive a spill round trip") {
-        Series k1 = make_large_binary({"aaaa", "bbbb", "aaaa"});
-        Series k2 = make_large_binary({"cccc", "bbbb", "aaaa"});
-        dstd::Vector<std::int64_t> ones3(3, 1);
-        Series v1 = Series::flat_i64(ones3.data(), 3);
-        Series v2 = Series::flat_i64(ones3.data(), 3);
-
-        AggStatePtr st1 = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}});
-        dftu_utils_test::ok(
-            dataframe::agg_accumulate(*st1, dstd::Vector<const Series*>{&k1},
-                                      dstd::Vector<const Series*>{&v1}));
-        AggStatePtr st2 = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}});
-        dftu_utils_test::ok(
-            dataframe::agg_accumulate(*st2, dstd::Vector<const Series*>{&k2},
-                                      dstd::Vector<const Series*>{&v2}));
-        dataframe::agg_merge(*st1, *st2);
-        REQUIRE(dataframe::agg_group_count(*st1) == 3);
-
-        const dstd::String blob = dataframe::agg_serialize(*st1);
-        AggStatePtr back =
-            dftu_utils_test::ok(dataframe::agg_deserialize(blob));
-        REQUIRE(dataframe::agg_group_count(*back) == 3);
-
-        DataFrame out = dataframe::agg_finalize(*back, "k");
-        REQUIRE(out.num_rows() == 3);
-        CHECK(out.column("k").type() == TypeId::LargeBinary);
-        const std::int64_t* n = out.column("n").data<std::int64_t>();
-        Series gk = out.column("k");
-        for (std::int64_t r = 0; r < 3; ++r) {
-            const dstd::String key(gk.string_at(r));
-            if (key == "aaaa")
-                CHECK(n[r] == 3);
-            else if (key == "bbbb")
-                CHECK(n[r] == 2);
-            else if (key == "cccc")
-                CHECK(n[r] == 1);
-            else
-                FAIL("unexpected LargeBinary group key: " << key);
-        }
+        check_binary_merge(TypeId::LargeBinary, "LargeBinary");
     }
 
     TEST_CASE(
@@ -1148,41 +855,14 @@ TEST_SUITE("dataframe_types_compute") {
         // {0.0}x3, {NaN}x1, as pandas and Polars key a float.
         Series keys = make_float16(dftu_utils_test::span_of<float>(
             {1.0f, -0.0f, 1.0f, 0.0f, std::nanf(""), -0.0f}));
-        dstd::Vector<std::int64_t> ones(6, 1);
-        Series values = Series::flat_i64(ones.data(), 6);
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"k", "v"});
-        df.columns.push_back(keys.share());
-        df.columns.push_back(values.share());
-        DataFrame grouped = dftu_utils_test::ok(df.group_by(
-            "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
-                     {GroupAgg{Agg::Count, "v", "n"}})));
-        REQUIRE(grouped.num_rows() == 3);
+        DataFrame grouped = count_by_key(keys, 3);
         Series gk = grouped.column("k");
         REQUIRE(gk.type() == TypeId::Float16);
         const std::uint16_t* bits = gk.data<std::uint16_t>();
         REQUIRE(bits != nullptr);
         const std::int64_t* n = grouped.column("n").data<std::int64_t>();
         REQUIRE(n != nullptr);
-        int seen_one = 0, seen_zero = 0, seen_nan = 0;
-        for (std::int64_t r = 0; r < 3; ++r) {
-            const float f = dataframe::half_to_float(bits[r]);
-            if (std::isnan(f)) {
-                ++seen_nan;
-                CHECK(n[r] == 1);
-            } else if (f == 0.0f) {
-                ++seen_zero;
-                CHECK(n[r] == 3);
-            } else if (f == 1.0f) {
-                ++seen_one;
-                CHECK(n[r] == 2);
-            } else {
-                FAIL("unexpected Float16 group key bits: " << bits[r]);
-            }
-        }
-        CHECK(seen_one == 1);
-        CHECK(seen_zero == 1);
-        CHECK(seen_nan == 1);
+        check_float16_group_counts(n, bits);
     }
 
     TEST_CASE(
@@ -1192,51 +872,15 @@ TEST_SUITE("dataframe_types_compute") {
             dftu_utils_test::span_of<float>({1.0f, -0.0f, std::nanf("")}));
         Series k2 =
             make_float16(dftu_utils_test::span_of<float>({0.0f, -0.0f, 1.0f}));
-        dstd::Vector<std::int64_t> ones3(3, 1);
-        Series v1 = Series::flat_i64(ones3.data(), 3);
-        Series v2 = Series::flat_i64(ones3.data(), 3);
-
-        AggStatePtr st1 = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}});
-        dftu_utils_test::ok(
-            dataframe::agg_accumulate(*st1, dstd::Vector<const Series*>{&k1},
-                                      dstd::Vector<const Series*>{&v1}));
-        AggStatePtr st2 = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}});
-        dftu_utils_test::ok(
-            dataframe::agg_accumulate(*st2, dstd::Vector<const Series*>{&k2},
-                                      dstd::Vector<const Series*>{&v2}));
-        dataframe::agg_merge(*st1, *st2);
+        AggStatePtr st1 = merged_count_state(k1, k2, 3);
         // {1.0}x2, {0.0}x3, {NaN}x1
-        REQUIRE(dataframe::agg_group_count(*st1) == 3);
 
-        const dstd::String blob = dataframe::agg_serialize(*st1);
-        AggStatePtr back =
-            dftu_utils_test::ok(dataframe::agg_deserialize(blob));
-        REQUIRE(dataframe::agg_group_count(*back) == 3);
-
-        DataFrame out = dataframe::agg_finalize(*back, "k");
-        REQUIRE(out.num_rows() == 3);
+        AggStatePtr back = spill_round_trip(*st1, 3);
+        DataFrame out = finalized_counts(*back, 3);
         CHECK(out.column("k").type() == TypeId::Float16);
         const std::uint16_t* bits = out.column("k").data<std::uint16_t>();
         REQUIRE(bits != nullptr);
         const std::int64_t* n = out.column("n").data<std::int64_t>();
-        int seen_one = 0, seen_zero = 0, seen_nan = 0;
-        for (std::int64_t r = 0; r < 3; ++r) {
-            const float f = dataframe::half_to_float(bits[r]);
-            if (std::isnan(f)) {
-                ++seen_nan;
-                CHECK(n[r] == 1);
-            } else if (f == 0.0f) {
-                ++seen_zero;
-                CHECK(n[r] == 3);
-            } else if (f == 1.0f) {
-                ++seen_one;
-                CHECK(n[r] == 2);
-            } else {
-                FAIL("unexpected Float16 group key bits: " << bits[r]);
-            }
-        }
-        CHECK(seen_one == 1);
-        CHECK(seen_zero == 1);
-        CHECK(seen_nan == 1);
+        check_float16_group_counts(n, bits);
     }
 }

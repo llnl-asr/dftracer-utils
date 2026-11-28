@@ -104,6 +104,9 @@ inline dstd::Error store_service_missing() noexcept {
                       "host lacks dftu.svc.store");
 }
 
+template <class T, void (*dftu_svc_store::*Free)(T*)>
+using StoreHandle = OwnedHandle<dftu_svc_store, T, Free>;
+
 }  // namespace detail
 
 /// One namespace of the store, in the plugin's own names: the host registers
@@ -111,39 +114,17 @@ inline dstd::Error store_service_missing() noexcept {
 class StoreNamespace {
    public:
     StoreNamespace() = default;
-    StoreNamespace(StoreNamespace&& other) noexcept
-        : e_(other.e_), ns_(other.ns_) {
-        other.ns_ = nullptr;
-    }
-    StoreNamespace& operator=(StoreNamespace&& other) noexcept {
-        if (this != &other) {
-            reset();
-            e_ = other.e_;
-            ns_ = other.ns_;
-            other.ns_ = nullptr;
-        }
-        return *this;
-    }
-    StoreNamespace(const StoreNamespace&) = delete;
-    StoreNamespace& operator=(const StoreNamespace&) = delete;
-    ~StoreNamespace() { reset(); }
 
-    explicit operator bool() const noexcept { return ns_ != nullptr; }
+    explicit operator bool() const noexcept { return static_cast<bool>(ns_); }
 
    private:
     friend class Store;
     friend class StoreSnapshot;
 
     StoreNamespace(const dftu_svc_store* e, dftu_store_ns_t* ns) noexcept
-        : e_(e), ns_(ns) {}
+        : ns_(e, ns) {}
 
-    void reset() {
-        if (ns_ != nullptr && e_ != nullptr) e_->ns_free(ns_);
-        ns_ = nullptr;
-    }
-
-    const dftu_svc_store* e_ = nullptr;
-    dftu_store_ns_t* ns_ = nullptr;
+    detail::StoreHandle<dftu_store_ns_t, &dftu_svc_store::ns_free> ns_;
 };
 
 /// A batch of puts, folds and erases for one scope. Move only; frees the
@@ -151,47 +132,29 @@ class StoreNamespace {
 class StoreBatch {
    public:
     StoreBatch() = default;
-    StoreBatch(StoreBatch&& other) noexcept
-        : e_(other.e_), ctx_(other.ctx_), h_(other.h_), b_(other.b_) {
-        other.b_ = nullptr;
-    }
-    StoreBatch& operator=(StoreBatch&& other) noexcept {
-        if (this != &other) {
-            reset();
-            e_ = other.e_;
-            ctx_ = other.ctx_;
-            h_ = other.h_;
-            b_ = other.b_;
-            other.b_ = nullptr;
-        }
-        return *this;
-    }
-    StoreBatch(const StoreBatch&) = delete;
-    StoreBatch& operator=(const StoreBatch&) = delete;
-    ~StoreBatch() { reset(); }
 
-    explicit operator bool() const noexcept { return b_ != nullptr; }
+    explicit operator bool() const noexcept { return static_cast<bool>(b_); }
 
     /// Add a key and value; the bytes are copied.
     dstd::Result<void> put(dstd::ByteView key, dstd::ByteView value) const {
-        return detail::reported(e_->put(ctx_, b_, bytes(key), size(key),
-                                        bytes(value), size(value)));
+        return call(&dftu_svc_store::put, bytes(key), size(key), bytes(value),
+                    size(value));
     }
     /// Add an input to `key` of a fold namespace; a numeric fold needs 8
     /// bytes.
     dstd::Result<void> fold(dstd::ByteView key, dstd::ByteView value) const {
-        return detail::reported(e_->fold(ctx_, b_, bytes(key), size(key),
-                                         bytes(value), size(value)));
+        return call(&dftu_svc_store::fold, bytes(key), size(key), bytes(value),
+                    size(value));
     }
     /// Hide `key` in the copy of this batch's scope.
     dstd::Result<void> erase(dstd::ByteView key) const {
-        return detail::reported(e_->erase(ctx_, b_, bytes(key), size(key)));
+        return call(&dftu_svc_store::erase, bytes(key), size(key));
     }
     /// Hide every key in [begin, end); an empty `end` means to the last key.
     dstd::Result<void> erase_range(dstd::ByteView begin,
                                    dstd::ByteView end) const {
-        return detail::reported(e_->erase_range(
-            ctx_, b_, bytes(begin), size(begin), bytes(end), size(end)));
+        return call(&dftu_svc_store::erase_range, bytes(begin), size(begin),
+                    bytes(end), size(end));
     }
     /// Commit and consume the batch, whether the commit succeeds or the host
     /// refuses it. This process reads it from its next snapshot, and another
@@ -200,22 +163,21 @@ class StoreBatch {
     /// to disk. A snapshot can be up to a second old, so read a value back in a
     /// later fold.
     dstd::Result<void> commit() {
-        if (b_ == nullptr)
+        if (!b_)
             return make_error(dstd::Condition::InvalidArgument,
                               "the batch holds nothing to commit");
-        dftu_store_batch_t* const b = b_;
-        b_ = nullptr;
-        return detail::reported(e_->commit(ctx_, h_, b));
+        const dftu_svc_store* const e = b_.service();
+        return detail::reported(e->commit(ctx_, h_, b_.release()));
     }
     /// Discard without writing.
-    void discard() { reset(); }
+    void discard() { b_ = {}; }
 
    private:
     friend class Store;
 
     StoreBatch(const dftu_svc_store* e, dftu_ctx* ctx, void* h,
                dftu_store_batch_t* b) noexcept
-        : e_(e), ctx_(ctx), h_(h), b_(b) {}
+        : ctx_(ctx), h_(h), b_(e, b) {}
 
     static const std::uint8_t* bytes(dstd::ByteView v) noexcept {
         return reinterpret_cast<const std::uint8_t*>(v.data());
@@ -223,39 +185,23 @@ class StoreBatch {
     static std::uint64_t size(dstd::ByteView v) noexcept {
         return static_cast<std::uint64_t>(v.size());
     }
-    void reset() {
-        if (b_ != nullptr && e_ != nullptr) e_->batch_free(b_);
-        b_ = nullptr;
+    template <class Slot, class... Args>
+    dstd::Result<void> call(Slot slot, Args... args) const {
+        return detail::reported((b_.service()->*slot)(ctx_, b_.get(), args...));
     }
 
-    const dftu_svc_store* e_ = nullptr;
     dftu_ctx* ctx_ = nullptr;
     void* h_ = nullptr;
-    dftu_store_batch_t* b_ = nullptr;
+    detail::StoreHandle<dftu_store_batch_t, &dftu_svc_store::batch_free> b_;
 };
 
 /// The bytes of one stored value, valid until the value is freed. Move only.
 class StoreValue {
    public:
     StoreValue() = default;
-    StoreValue(StoreValue&& other) noexcept : e_(other.e_), v_(other.v_) {
-        other.v_ = nullptr;
-    }
-    StoreValue& operator=(StoreValue&& other) noexcept {
-        if (this != &other) {
-            reset();
-            e_ = other.e_;
-            v_ = other.v_;
-            other.v_ = nullptr;
-        }
-        return *this;
-    }
-    StoreValue(const StoreValue&) = delete;
-    StoreValue& operator=(const StoreValue&) = delete;
-    ~StoreValue() { reset(); }
 
     dstd::ByteView bytes() const noexcept {
-        const dftu_store_bytes raw = e_->value_bytes(v_);
+        const dftu_store_bytes raw = v_.service()->value_bytes(v_.get());
         return dstd::ByteView{reinterpret_cast<const char*>(raw.data),
                               static_cast<std::size_t>(raw.size)};
     }
@@ -264,14 +210,9 @@ class StoreValue {
     friend class StoreSnapshot;
 
     StoreValue(const dftu_svc_store* e, dftu_store_value_t* v) noexcept
-        : e_(e), v_(v) {}
-    void reset() {
-        if (v_ != nullptr && e_ != nullptr) e_->value_free(v_);
-        v_ = nullptr;
-    }
+        : v_(e, v) {}
 
-    const dftu_svc_store* e_ = nullptr;
-    dftu_store_value_t* v_ = nullptr;
+    detail::StoreHandle<dftu_store_value_t, &dftu_svc_store::value_free> v_;
 };
 
 /// One result per key of a multi_get, in key order; a missing key has no
@@ -279,31 +220,17 @@ class StoreValue {
 class StoreValues {
    public:
     StoreValues() = default;
-    StoreValues(StoreValues&& other) noexcept : e_(other.e_), v_(other.v_) {
-        other.v_ = nullptr;
-    }
-    StoreValues& operator=(StoreValues&& other) noexcept {
-        if (this != &other) {
-            reset();
-            e_ = other.e_;
-            v_ = other.v_;
-            other.v_ = nullptr;
-        }
-        return *this;
-    }
-    StoreValues(const StoreValues&) = delete;
-    StoreValues& operator=(const StoreValues&) = delete;
-    ~StoreValues() { reset(); }
 
     std::size_t size() const noexcept {
-        return static_cast<std::size_t>(e_->value_list_count(v_));
+        return static_cast<std::size_t>(
+            v_.service()->value_list_count(v_.get()));
     }
 
     /// The value at `i`, or nothing when that key was missing.
     dstd::Result<dstd::Optional<dstd::ByteView>> at(std::size_t i) const {
         dftu_store_bytes raw{};
-        const std::int32_t found =
-            e_->value_list_at(v_, static_cast<std::uint64_t>(i), &raw);
+        const std::int32_t found = v_.service()->value_list_at(
+            v_.get(), static_cast<std::uint64_t>(i), &raw);
         if (found < 0)
             return make_error(dstd::Condition::InvalidArgument,
                               "the value index is past the count");
@@ -317,14 +244,11 @@ class StoreValues {
     friend class StoreSnapshot;
 
     StoreValues(const dftu_svc_store* e, dftu_store_value_list_t* v) noexcept
-        : e_(e), v_(v) {}
-    void reset() {
-        if (v_ != nullptr && e_ != nullptr) e_->value_list_free(v_);
-        v_ = nullptr;
-    }
+        : v_(e, v) {}
 
-    const dftu_svc_store* e_ = nullptr;
-    dftu_store_value_list_t* v_ = nullptr;
+    detail::StoreHandle<dftu_store_value_list_t,
+                        &dftu_svc_store::value_list_free>
+        v_;
 };
 
 /// A scan over the keys of a copy, in key order. It starts before the first
@@ -332,27 +256,10 @@ class StoreValues {
 class StoreCursor {
    public:
     StoreCursor() = default;
-    StoreCursor(StoreCursor&& other) noexcept
-        : e_(other.e_), ctx_(other.ctx_), c_(other.c_) {
-        other.c_ = nullptr;
-    }
-    StoreCursor& operator=(StoreCursor&& other) noexcept {
-        if (this != &other) {
-            reset();
-            e_ = other.e_;
-            ctx_ = other.ctx_;
-            c_ = other.c_;
-            other.c_ = nullptr;
-        }
-        return *this;
-    }
-    StoreCursor(const StoreCursor&) = delete;
-    StoreCursor& operator=(const StoreCursor&) = delete;
-    ~StoreCursor() { reset(); }
 
     /// Move to the next entry; false at a clean end.
     dstd::Result<bool> next() const {
-        const dftu_status status = e_->cursor_next(ctx_, c_);
+        const dftu_status status = c_.service()->cursor_next(ctx_, c_.get());
         if (status == DFTU_END) return false;
         DFTRACER_UTILS_TRY_VOID(detail::reported(status));
         return true;
@@ -360,7 +267,7 @@ class StoreCursor {
 
     /// The key of the current entry, valid until the next @ref next.
     dstd::ByteView key() const noexcept {
-        const dftu_store_bytes raw = e_->cursor_key(c_);
+        const dftu_store_bytes raw = c_.service()->cursor_key(c_.get());
         return dstd::ByteView{reinterpret_cast<const char*>(raw.data),
                               static_cast<std::size_t>(raw.size)};
     }
@@ -369,7 +276,7 @@ class StoreCursor {
     dstd::Result<dstd::ByteView> value() const {
         dftu_store_bytes raw{};
         DFTRACER_UTILS_TRY_VOID(
-            detail::reported(e_->cursor_value(ctx_, c_, &raw)));
+            detail::reported(c_.service()->cursor_value(ctx_, c_.get(), &raw)));
         return dstd::ByteView{reinterpret_cast<const char*>(raw.data),
                               static_cast<std::size_t>(raw.size)};
     }
@@ -379,15 +286,10 @@ class StoreCursor {
 
     StoreCursor(const dftu_svc_store* e, dftu_ctx* ctx,
                 dftu_store_cursor_t* c) noexcept
-        : e_(e), ctx_(ctx), c_(c) {}
-    void reset() {
-        if (c_ != nullptr && e_ != nullptr) e_->cursor_free(c_);
-        c_ = nullptr;
-    }
+        : ctx_(ctx), c_(e, c) {}
 
-    const dftu_svc_store* e_ = nullptr;
     dftu_ctx* ctx_ = nullptr;
-    dftu_store_cursor_t* c_ = nullptr;
+    detail::StoreHandle<dftu_store_cursor_t, &dftu_svc_store::cursor_free> c_;
 };
 
 /// A point-in-time view of the store, for reads. Move only; values and
@@ -396,23 +298,6 @@ class StoreCursor {
 class StoreSnapshot {
    public:
     StoreSnapshot() = default;
-    StoreSnapshot(StoreSnapshot&& other) noexcept
-        : e_(other.e_), ctx_(other.ctx_), s_(other.s_) {
-        other.s_ = nullptr;
-    }
-    StoreSnapshot& operator=(StoreSnapshot&& other) noexcept {
-        if (this != &other) {
-            reset();
-            e_ = other.e_;
-            ctx_ = other.ctx_;
-            s_ = other.s_;
-            other.s_ = nullptr;
-        }
-        return *this;
-    }
-    StoreSnapshot(const StoreSnapshot&) = delete;
-    StoreSnapshot& operator=(const StoreSnapshot&) = delete;
-    ~StoreSnapshot() { reset(); }
 
     /// The value of `key`, or nothing when it has none.
     dstd::Result<dstd::Optional<StoreValue>> get(const StoreNamespace& ns,
@@ -421,10 +306,10 @@ class StoreSnapshot {
         const dftu_store_scope raw_scope = scope.raw();
         dftu_store_value_t* v = nullptr;
         DFTRACER_UTILS_TRY_VOID(detail::reported(
-            e_->get(ctx_, s_, ns.ns_, &raw_scope, cast(key),
-                    static_cast<std::uint64_t>(key.size()), &v)));
+            service()->get(ctx_, s_.get(), ns.ns_.get(), &raw_scope, cast(key),
+                           static_cast<std::uint64_t>(key.size()), &v)));
         if (v == nullptr) return dstd::Optional<StoreValue>{};
-        return dstd::Optional<StoreValue>{StoreValue{e_, v}};
+        return dstd::Optional<StoreValue>{StoreValue{service(), v}};
     }
 
     /// One result per key, in order.
@@ -439,10 +324,10 @@ class StoreSnapshot {
         }
         const dftu_store_scope raw_scope = scope.raw();
         dftu_store_value_list_t* v = nullptr;
-        DFTRACER_UTILS_TRY_VOID(detail::reported(
-            e_->multi_get(ctx_, s_, ns.ns_, &raw_scope, raw_keys.data(),
-                          static_cast<std::uint64_t>(raw_keys.size()), &v)));
-        return StoreValues{e_, v};
+        DFTRACER_UTILS_TRY_VOID(detail::reported(service()->multi_get(
+            ctx_, s_.get(), ns.ns_.get(), &raw_scope, raw_keys.data(),
+            static_cast<std::uint64_t>(raw_keys.size()), &v)));
+        return StoreValues{service(), v};
     }
 
     /// A scan of the keys that start with `prefix`, in key order.
@@ -451,10 +336,10 @@ class StoreSnapshot {
                                           dstd::ByteView prefix) const {
         const dftu_store_scope raw_scope = scope.raw();
         dftu_store_cursor_t* c = nullptr;
-        DFTRACER_UTILS_TRY_VOID(detail::reported(
-            e_->scan_prefix(ctx_, s_, ns.ns_, &raw_scope, cast(prefix),
-                            static_cast<std::uint64_t>(prefix.size()), &c)));
-        return StoreCursor{e_, ctx_, c};
+        DFTRACER_UTILS_TRY_VOID(detail::reported(service()->scan_prefix(
+            ctx_, s_.get(), ns.ns_.get(), &raw_scope, cast(prefix),
+            static_cast<std::uint64_t>(prefix.size()), &c)));
+        return StoreCursor{service(), ctx_, c};
     }
 
     /// A scan of the keys in [begin, end); an empty `end` means to the last
@@ -465,11 +350,11 @@ class StoreSnapshot {
                                          dstd::ByteView end) const {
         const dftu_store_scope raw_scope = scope.raw();
         dftu_store_cursor_t* c = nullptr;
-        DFTRACER_UTILS_TRY_VOID(detail::reported(
-            e_->scan_range(ctx_, s_, ns.ns_, &raw_scope, cast(begin),
-                           static_cast<std::uint64_t>(begin.size()), cast(end),
-                           static_cast<std::uint64_t>(end.size()), &c)));
-        return StoreCursor{e_, ctx_, c};
+        DFTRACER_UTILS_TRY_VOID(detail::reported(service()->scan_range(
+            ctx_, s_.get(), ns.ns_.get(), &raw_scope, cast(begin),
+            static_cast<std::uint64_t>(begin.size()), cast(end),
+            static_cast<std::uint64_t>(end.size()), &c)));
+        return StoreCursor{service(), ctx_, c};
     }
 
    private:
@@ -477,18 +362,15 @@ class StoreSnapshot {
 
     StoreSnapshot(const dftu_svc_store* e, dftu_ctx* ctx,
                   dftu_store_snapshot_t* s) noexcept
-        : e_(e), ctx_(ctx), s_(s) {}
+        : ctx_(ctx), s_(e, s) {}
     static const std::uint8_t* cast(dstd::ByteView v) noexcept {
         return reinterpret_cast<const std::uint8_t*>(v.data());
     }
-    void reset() {
-        if (s_ != nullptr && e_ != nullptr) e_->snapshot_free(s_);
-        s_ = nullptr;
-    }
+    const dftu_svc_store* service() const noexcept { return s_.service(); }
 
-    const dftu_svc_store* e_ = nullptr;
     dftu_ctx* ctx_ = nullptr;
-    dftu_store_snapshot_t* s_ = nullptr;
+    detail::StoreHandle<dftu_store_snapshot_t, &dftu_svc_store::snapshot_free>
+        s_;
 };
 
 /// The store of the index root the scan reads, in the plugin's own
@@ -532,9 +414,10 @@ class Store {
         }
         const dftu_store_scope raw_scope = scope.raw();
         dftu_store_batch_t* out = nullptr;
-        DFTRACER_UTILS_TRY_VOID(detail::reported(e_->batch(
-            ctx_, h_->h, ns.ns_, &raw_scope, params_hash, raw_sources.data(),
-            static_cast<std::uint64_t>(raw_sources.size()), &out)));
+        DFTRACER_UTILS_TRY_VOID(detail::reported(
+            e_->batch(ctx_, h_->h, ns.ns_.get(), &raw_scope, params_hash,
+                      raw_sources.data(),
+                      static_cast<std::uint64_t>(raw_sources.size()), &out)));
         return StoreBatch{e_, ctx_, h_->h, out};
     }
 

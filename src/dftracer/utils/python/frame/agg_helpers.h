@@ -151,13 +151,7 @@ inline bool aggs_from_seq(
 inline bool strings_from_str_or_seq(
     PyObject* obj,
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String>& out) {
-    if (PyUnicode_Check(obj)) {
-        const char* s = PyUnicode_AsUTF8(obj);
-        if (!s) return false;
-        out.emplace_back(s);
-        return true;
-    }
-    return core::parse_string_seq(obj, "key must be a str or a sequence of str",
+    return core::parse_str_or_seq(obj, "key must be a str or a sequence of str",
                                   out);
 }
 

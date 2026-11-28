@@ -233,16 +233,28 @@ bool grows_in_place(dstd::CStringView gz) {
     return !result.stale_detected && result.needs_checkpoint.size() == 1;
 }
 
+// A trace of one member, "first", with its tier built.
+struct BuiltTrace {
+    TestEnvironment env{10};
+    dstd::String dir;
+    dstd::String gz;
+
+    BuiltTrace() {
+        REQUIRE(env.is_valid());
+        dir = env.dir();
+        gz = dir + "/t.pfw.gz";
+        start_trace(dir, gz, MEMBER_EVENTS, "A", "first");
+        run(build_tier(gz));
+    }
+};
+
 }  // namespace
 
 TEST_SUITE("ViewIndexGrow") {
     TEST_CASE("each grown step gives what one fresh build of the bytes gives") {
-        TestEnvironment env(10);
-        REQUIRE(env.is_valid());
-        const dstd::String dir = env.dir();
-        const dstd::String gz = dir + "/t.pfw.gz";
-        start_trace(dir, gz, MEMBER_EVENTS, "A", "first");
-        run(build_tier(gz));
+        const BuiltTrace built;
+        const dstd::String& dir = built.dir;
+        const dstd::String& gz = built.gz;
 
         int next = MEMBER_EVENTS;
         for (const char* cat : {"B", "A", "C"}) {
@@ -266,12 +278,9 @@ TEST_SUITE("ViewIndexGrow") {
     }
 
     TEST_CASE("a query prunes the old members after a grow") {
-        TestEnvironment env(10);
-        REQUIRE(env.is_valid());
-        const dstd::String dir = env.dir();
-        const dstd::String gz = dir + "/t.pfw.gz";
-        start_trace(dir, gz, MEMBER_EVENTS, "A", "first");
-        run(build_tier(gz));
+        const BuiltTrace built;
+        const dstd::String& dir = built.dir;
+        const dstd::String& gz = built.gz;
         append_bytes(gz, member(dir, events(MEMBER_EVENTS, MEMBER_EVENTS, "A",
                                             "second")));
         REQUIRE(grows_in_place(gz));
@@ -287,12 +296,9 @@ TEST_SUITE("ViewIndexGrow") {
     }
 
     TEST_CASE("a build that read past its scan leaves the file current") {
-        TestEnvironment env(10);
-        REQUIRE(env.is_valid());
-        const dstd::String dir = env.dir();
-        const dstd::String gz = dir + "/t.pfw.gz";
-        start_trace(dir, gz, MEMBER_EVENTS, "A", "first");
-        run(build_tier(gz));
+        const BuiltTrace built;
+        const dstd::String& dir = built.dir;
+        const dstd::String& gz = built.gz;
         const dstd::String first_bytes = read_bytes(gz);
         common::InputFileStat scanned;
         REQUIRE(common::stat_input(gz, scanned));
@@ -320,12 +326,9 @@ TEST_SUITE("ViewIndexGrow") {
     }
 
     TEST_CASE("a member still being written waits for the next refresh") {
-        TestEnvironment env(10);
-        REQUIRE(env.is_valid());
-        const dstd::String dir = env.dir();
-        const dstd::String gz = dir + "/t.pfw.gz";
-        start_trace(dir, gz, MEMBER_EVENTS, "A", "first");
-        run(build_tier(gz));
+        const BuiltTrace built;
+        const dstd::String& dir = built.dir;
+        const dstd::String& gz = built.gz;
 
         const dstd::String whole =
             member(dir, events(MEMBER_EVENTS, MEMBER_EVENTS, "B", "second"));
@@ -342,12 +345,9 @@ TEST_SUITE("ViewIndexGrow") {
     }
 
     TEST_CASE("a hole stops at the verified end and fills later") {
-        TestEnvironment env(10);
-        REQUIRE(env.is_valid());
-        const dstd::String dir = env.dir();
-        const dstd::String gz = dir + "/t.pfw.gz";
-        start_trace(dir, gz, MEMBER_EVENTS, "A", "first");
-        run(build_tier(gz));
+        const BuiltTrace built;
+        const dstd::String& dir = built.dir;
+        const dstd::String& gz = built.gz;
         const std::size_t old_size = read_bytes(gz).size();
 
         const dstd::String second =
@@ -369,12 +369,9 @@ TEST_SUITE("ViewIndexGrow") {
     }
 
     TEST_CASE("a member with false header bytes in it keeps every event") {
-        TestEnvironment env(10);
-        REQUIRE(env.is_valid());
-        const dstd::String dir = env.dir();
-        const dstd::String gz = dir + "/t.pfw.gz";
-        start_trace(dir, gz, MEMBER_EVENTS, "A", "first");
-        run(build_tier(gz));
+        const BuiltTrace built;
+        const dstd::String& dir = built.dir;
+        const dstd::String& gz = built.gz;
 
         dstd::String text;
         text += R"({"id":9000,"name":"false)";
@@ -426,12 +423,9 @@ TEST_SUITE("ViewIndexGrow") {
     }
 
     TEST_CASE("changed old bytes in a larger file force a full rebuild") {
-        TestEnvironment env(10);
-        REQUIRE(env.is_valid());
-        const dstd::String dir = env.dir();
-        const dstd::String gz = dir + "/t.pfw.gz";
-        start_trace(dir, gz, MEMBER_EVENTS, "A", "first");
-        run(build_tier(gz));
+        const BuiltTrace built;
+        const dstd::String& dir = built.dir;
+        const dstd::String& gz = built.gz;
 
         dstd::fs::remove(gz).discard();
         start_trace(dir, gz, 2 * MEMBER_EVENTS, "B", "other");
@@ -443,12 +437,8 @@ TEST_SUITE("ViewIndexGrow") {
     }
 
     TEST_CASE("a refresh with no new bytes leaves the index as it is") {
-        TestEnvironment env(10);
-        REQUIRE(env.is_valid());
-        const dstd::String dir = env.dir();
-        const dstd::String gz = dir + "/t.pfw.gz";
-        start_trace(dir, gz, MEMBER_EVENTS, "A", "first");
-        run(build_tier(gz));
+        const BuiltTrace built;
+        const dstd::String& gz = built.gz;
         const auto result = run(resolve_file(gz));
         CHECK(result.needs_checkpoint.empty());
         CHECK_FALSE(result.stale_detected);

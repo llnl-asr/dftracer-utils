@@ -7,8 +7,7 @@
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
-#include <dftracer/utils/dstd/shutdown.h>
-#include <dftracer/utils/dstd/singleton.h>
+#include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/memory/budget.h>
 #include <pwd.h>
 #include <unistd.h>
@@ -161,19 +160,15 @@ struct Roots {
     dstd::Path local_spill;
 };
 
+void drop_roots(Roots& dropped) {
+    // Swapped out so the old buffers are destroyed, since assigning an empty
+    // value keeps the heap buffer in libstdc++.
+    (void)std::exchange(dropped.scratch, dstd::Path());
+    (void)std::exchange(dropped.local_spill, dstd::Path());
+}
+
 Roots& roots() {
-    Roots& held = dstd::Singleton<Roots>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            Roots& dropped = dstd::Singleton<Roots>::get();
-            // Swapped out so the old buffers are destroyed, since assigning
-            // an empty value keeps the heap buffer in libstdc++.
-            (void)std::exchange(dropped.scratch, dstd::Path());
-            (void)std::exchange(dropped.local_spill, dstd::Path());
-        });
-        return true;
-    }();
-    return held;
+    return dstd::singleton_cleared_at_shutdown<Roots, &drop_roots>();
 }
 
 }  // namespace

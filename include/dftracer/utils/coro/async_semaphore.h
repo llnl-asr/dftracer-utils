@@ -64,23 +64,14 @@ class AsyncSemaphore {
             handle_ = h;
             sem_.waiters_.push_back(Waiter{need_, h, executor_, this});
             if (executor_) {
-                park_ = executor_->park(this, &AcquireOperation::cancel_thunk);
+                park_ = executor_->park(
+                    this, &detail::cancel_parked_thunk<AcquireOperation>);
             }
             return true;
         }
 
         void await_resume() {
-            if (park_) [[unlikely]] {
-                const bool cancelled = park_->cancelled;
-                executor_->unpark(park_);
-                park_ = nullptr;
-                if (cancelled)
-                    detail::cancelled_unstoppable("semaphore acquire");
-            }
-        }
-
-        static void cancel_thunk(void* self) noexcept {
-            static_cast<AcquireOperation*>(self)->cancel_parked();
+            detail::end_parked_wait(executor_, park_, "semaphore acquire");
         }
 
         void cancel_parked() noexcept {

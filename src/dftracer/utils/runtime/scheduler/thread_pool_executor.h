@@ -222,6 +222,8 @@ class ThreadPoolExecutor final : public TaskExecutor {
     dstd::Deque<common::TaskIndex> finished_;
     std::size_t task_history_;
     void retire_locked(common::TaskIndex id);
+    void finish_task(common::TaskIndex id, TaskState state,
+                     dstd::StringView message);
 
     // Completion hooks of tracked coros, one per live tracked id, erased when
     // the task completes. A Map keeps an element's address stable across

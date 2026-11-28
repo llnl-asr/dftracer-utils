@@ -21,6 +21,7 @@
 #include <memory>
 
 using dftracer::utils::dataframe::BufferView;
+using dftracer::utils::dataframe::copy_buffer;
 using dftracer::utils::dataframe::decode_view;
 using dftracer::utils::dataframe::Encoding;
 using dftracer::utils::dataframe::is_wide_offset_type;
@@ -203,8 +204,6 @@ BufferView flat_mask_to_indices(const dftu_series& mask, std::int64_t& count) {
     return mask_to_indices(bits.data(), mask.length, count);
 }
 
-}  // namespace
-
 BufferView layered_mask_to_indices(const dftu_series& mask,
                                    std::int64_t& count) {
     const std::int64_t n = mask.length;
@@ -212,6 +211,8 @@ BufferView layered_mask_to_indices(const dftu_series& mask,
     dftracer::utils::dataframe::mask_row_bits(mask, 0, n, bits.data());
     return mask_to_indices(bits.data(), n, count);
 }
+
+}  // namespace
 
 BufferView mask_to_indices(const dftu_series& mask, std::int64_t& count) {
     using dftracer::utils::dataframe::MaskBits;
@@ -260,26 +261,26 @@ BufferView mask_to_indices(const dftu_series& mask, std::int64_t& count) {
             // Pieces end on a multiple of CAP in the chunk, so every piece
             // after the first starts on a byte boundary.
             for (std::int64_t from = lo; from < hi;) {
-                const std::int64_t count =
+                const std::int64_t piece =
                     std::min(hi, (from / CAP + 1) * CAP) - from;
                 const std::uint8_t* in = buf;
                 if (own != nullptr && (from & 7) == 0)
                     in = own + (from >> 3);
                 else
-                    block.gather(from, count, buf, valid);
-                const std::int64_t bytes = (count + 7) / 8;
+                    block.gather(from, piece, buf, valid);
+                const std::int64_t bytes = (piece + 7) / 8;
                 const std::int64_t p = starts[i] + from;
                 const unsigned shift = static_cast<unsigned>(p & 7);
                 std::uint8_t* out = bits.data() + (p >> 3);
                 std::int64_t t = 0;
                 if (shift == 0) {
-                    const std::int64_t whole = count >> 3;
+                    const std::int64_t whole = piece >> 3;
                     for (; t < whole; ++t) out[t] |= in[t];
                 }
                 for (; t < bytes; ++t) {
                     std::uint8_t v = in[t];
-                    if (t == bytes - 1 && (count & 7) != 0)
-                        v &= static_cast<std::uint8_t>((1u << (count & 7)) - 1);
+                    if (t == bytes - 1 && (piece & 7) != 0)
+                        v &= static_cast<std::uint8_t>((1u << (piece & 7)) - 1);
                     out[t] |= static_cast<std::uint8_t>(v << shift);
                     // Only a set bit moves into the next byte, and it is a row
                     // of this task, so the byte is this task's too.
@@ -287,7 +288,7 @@ BufferView mask_to_indices(const dftu_series& mask, std::int64_t& count) {
                         static_cast<std::uint8_t>(v >> (8 - shift));
                     if (shift != 0 && carry != 0) out[t + 1] |= carry;
                 }
-                from += count;
+                from += piece;
             }
         }
     });
@@ -331,6 +332,22 @@ struct IdxInfo {
     bool sorted_known = false;
 };
 
+// Folds every index of `idx` into an `Acc`: `step(acc, v)` adds one index and
+// `merge` joins two chunk results in order.
+template <class Acc, class Idx, class Step, class Merge>
+static Acc reduce_indices(const Idx* idx, std::int64_t n, Step step,
+                          Merge merge) {
+    return dftracer::utils::dataframe::parallel_reduce<Acc>(
+        n, std::int64_t{1} << 16, Acc{},
+        [&](std::int64_t b, std::int64_t e) {
+            Acc a;
+            for (std::int64_t i = b; i < e; ++i)
+                step(a, static_cast<std::int64_t>(idx[i]));
+            return a;
+        },
+        merge);
+}
+
 template <class Idx>
 static bool indices_sorted(const Idx* idx, std::int64_t n) {
     struct Acc {
@@ -338,18 +355,13 @@ static bool indices_sorted(const Idx* idx, std::int64_t n) {
         std::int64_t last = -1;
         bool sorted = true;
     };
-    const Acc acc = dftracer::utils::dataframe::parallel_reduce<Acc>(
-        n, std::int64_t{1} << 16, Acc{},
-        [&](std::int64_t b, std::int64_t e) {
-            Acc a;
-            for (std::int64_t i = b; i < e; ++i) {
-                const auto v = static_cast<std::int64_t>(idx[i]);
-                if (v < 0) continue;
-                if (a.first < 0) a.first = v;
-                a.sorted &= v >= a.last;
-                a.last = v;
-            }
-            return a;
+    const Acc acc = reduce_indices<Acc>(
+        idx, n,
+        [](Acc& a, std::int64_t v) {
+            if (v < 0) return;
+            if (a.first < 0) a.first = v;
+            a.sorted &= v >= a.last;
+            a.last = v;
         },
         [](Acc a, Acc b) {
             if (a.first < 0) return b;
@@ -366,16 +378,11 @@ static IdxInfo scan_indices(const Idx* idx, std::int64_t n) {
         std::int64_t top = -1;
         std::int64_t neg = 0;
     };
-    const Acc acc = dftracer::utils::dataframe::parallel_reduce<Acc>(
-        n, std::int64_t{1} << 16, Acc{},
-        [&](std::int64_t b, std::int64_t e) {
-            Acc a;
-            for (std::int64_t i = b; i < e; ++i) {
-                const auto v = static_cast<std::int64_t>(idx[i]);
-                a.top = std::max(a.top, v);
-                a.neg |= v < 0;
-            }
-            return a;
+    const Acc acc = reduce_indices<Acc>(
+        idx, n,
+        [](Acc& a, std::int64_t v) {
+            a.top = std::max(a.top, v);
+            a.neg |= v < 0;
         },
         [](Acc a, Acc b) {
             return Acc{std::max(a.top, b.top), a.neg | b.neg};
@@ -1441,13 +1448,34 @@ dftu_series* where_varwidth(const dftu_series& m, const dftu_series& a,
                                            : TypeId::LargeBinary;
     r->encoding = Encoding::Flat;
     r->length = n;
-    const std::size_t off_bytes = offsets.size() * sizeof(Off);
-    offsets_of<Off>(*r) = new_buffer(off_bytes);
-    std::memcpy(writable(offsets_of<Off>(*r)), offsets.data(), off_bytes);
-    r->data = new_buffer(out.size());
-    if (!out.empty()) std::memcpy(writable(r->data), out.data(), out.size());
+    offsets_of<Off>(*r) =
+        copy_buffer(offsets.data(), offsets.size() * sizeof(Off));
+    r->data = copy_buffer(out.data(), out.size());
     r->validity = where_validity(m, a, b, n, r->null_count);
     return r;
+}
+
+}  // namespace
+
+namespace {
+
+// A flat column of `n` rows typed like `a`, its buffers still to fill.
+dftu_series* new_where_flat(const dftu_series& a, std::int64_t n) {
+    auto* out = new dftu_series();
+    dftracer::utils::dataframe::adopt_type_from(*out, a);
+    out->encoding = Encoding::Flat;
+    out->length = n;
+    return out;
+}
+
+// Calls `copy(src, i)` for each row, with the buffer of `fa` where the mask is
+// set and of `fb` where it is not.
+template <class Copy>
+void select_rows(const dftu_series& mask, const dftu_series& fa,
+                 const dftu_series& fb, std::int64_t n, Copy&& copy) {
+    const std::uint8_t* ad = fa.data.data();
+    const std::uint8_t* bd = fb.data.data();
+    for (std::int64_t i = 0; i < n; ++i) copy(mask_bit(mask, i) ? ad : bd, i);
 }
 
 }  // namespace
@@ -1483,38 +1511,28 @@ dftu_series* dftu_series_where(const dftu_series* mask, const dftu_series* a,
                                                                  *fb, n);
         }
     } else if (fa->type == TypeId::Bool) {
-        out = new dftu_series();
-        dftracer::utils::dataframe::adopt_type_from(*out, *fa);
-        out->encoding = Encoding::Flat;
-        out->length = n;
+        out = new_where_flat(*fa, n);
         out->data = new_buffer(buffer_bytes(TypeId::Bool, n));
         std::memset(writable(out->data), 0, out->data.size());
         std::uint8_t* dst = writable(out->data);
-        const std::uint8_t* ad = fa->data.data();
-        const std::uint8_t* bd = fb->data.data();
-        for (std::int64_t i = 0; i < n; ++i) {
-            const std::uint8_t* src = mask_bit(*mask, i) ? ad : bd;
-            if (src[i >> 3] & (1u << (i & 7)))
-                dst[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-        }
+        select_rows(
+            *mask, *fa, *fb, n, [&](const std::uint8_t* src, std::int64_t i) {
+                if (src[i >> 3] & (1u << (i & 7)))
+                    dst[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+            });
         out->validity = where_validity(*mask, *fa, *fb, n, out->null_count);
     } else if (const std::size_t width =
                    byte_width(fa->type, fa->fixed_size()).value_or(0);
                width != 0 && fa->type != TypeId::Struct &&
                kind != TypeId::List) {
-        out = new dftu_series();
-        dftracer::utils::dataframe::adopt_type_from(*out, *fa);
-        out->encoding = Encoding::Flat;
-        out->length = n;
+        out = new_where_flat(*fa, n);
         out->data = new_buffer(static_cast<std::size_t>(n) * width);
         std::uint8_t* dst = writable(out->data);
-        const std::uint8_t* ad = fa->data.data();
-        const std::uint8_t* bd = fb->data.data();
-        for (std::int64_t i = 0; i < n; ++i) {
-            const std::uint8_t* src = mask_bit(*mask, i) ? ad : bd;
-            std::memcpy(dst + static_cast<std::size_t>(i) * width,
-                        src + static_cast<std::size_t>(i) * width, width);
-        }
+        select_rows(
+            *mask, *fa, *fb, n, [&](const std::uint8_t* src, std::int64_t i) {
+                std::memcpy(dst + static_cast<std::size_t>(i) * width,
+                            src + static_cast<std::size_t>(i) * width, width);
+            });
         out->validity = where_validity(*mask, *fa, *fb, n, out->null_count);
     } else if (is_nested(fa->type)) {
         out = where_nested(*mask, *fa, *fb, n);

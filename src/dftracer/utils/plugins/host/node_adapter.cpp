@@ -187,14 +187,10 @@ class PluginNodeCursor final : public dataframe::Cursor {
           node_(std::move(node)),
           host_(std::move(host)),
           out_self_(out_self),
-          out_vt_(),
+          out_vt_(copy_plugin_record(PluginStruct::CursorVt, out_vt)),
           // Once per cursor: building it per frame would cost every scan the
           // check is off for.
-          label_(dstd::fmt<"node '{}' next">(node_->name)) {
-        common::copy_struct(&out_vt_, sizeof(out_vt_), out_vt,
-                            out_vt->struct_size,
-                            plugin_struct_min_size(PluginStruct::CursorVt));
-    }
+          label_(dstd::fmt<"node '{}' next">(node_->name)) {}
 
     ~PluginNodeCursor() override {
         if (out_vt_.destroy) out_vt_.destroy(out_self_);
@@ -245,29 +241,13 @@ class PluginNodeCursor final : public dataframe::Cursor {
     }
 
     coro::CoroTask<bool> narrow(const dataframe::Expr& predicate) override {
-        if (!out_vt_.narrow) co_return false;
-        std::int32_t applied = 0;
-        AbiHandle<::dftu_expr, ::dftu_expr_free> h(
-            dataframe::expr_handle_wrap(predicate));
-        const coro::CancelView cancel = co_await coro::this_coro::cancel_view;
-        plugins::AbiContext ctx(cancel, node_->name, counters_.get());
-        ::dftu_task* t = nullptr;
-        const dftu_status status =
-            out_vt_.narrow(ctx.get(), out_self_, h.get(), &applied, &t);
-        bool awaited_ok = status >= 0;
-        if (status < 0) {
-            if (t) plugins::free_abi_task(t);
-            DFTRACER_UTILS_LOG_WARN(
-                "{}", plugin_error(ctx, status, "plugin node narrow").format());
-        } else if (t) {
-            auto awaiting = await_plugin_task(t);
-            auto awaited = co_await std::move(awaiting);
-            awaited_ok = awaited.has_value();
-            if (!awaited_ok)
-                DFTRACER_UTILS_LOG_WARN("plugin node narrow failed: {}",
-                                        awaited.error().c_str());
-        }
-        co_return awaited_ok&& applied != 0;
+        return narrow_plugin(predicate, node_->name, "plugin node narrow",
+                             counters_.get(), out_vt_.narrow != nullptr,
+                             [this](::dftu_ctx* ctx, ::dftu_expr* expr,
+                                    std::int32_t* applied, ::dftu_task** task) {
+                                 return out_vt_.narrow(ctx, out_self_, expr,
+                                                       applied, task);
+                             });
     }
 
    private:
@@ -326,10 +306,7 @@ class VtableNode final : public dataframe::NodeImpl {
         if (status < 0)
             return plugin_error(ctx, status,
                                 dstd::fmt<"lazy op '{}' open">(handle_->name));
-        if (!out_vt ||
-            !plugin_struct_size_ok(
-                PluginStruct::CursorVt, out_vt->struct_size,
-                static_cast<std::uint32_t>(sizeof(::dftu_cursor_vt))) ||
+        if (!out_vt || !plugin_struct_fits(PluginStruct::CursorVt, out_vt) ||
             !out_vt->next)
             return common::make_error<
                 "lazy op '{}': open() gave no valid cursor vtable">(
@@ -374,18 +351,10 @@ dstd::Result<void> register_node_vtable(dstd::StringView name,
             "node register: the name, output_schema and open must be set">(
             dstd::Condition::InvalidArgument);
     }
-    if (!plugin_struct_size_ok(
-            PluginStruct::NodeVt, vt->struct_size,
-            static_cast<std::uint32_t>(sizeof(::dftu_node_vt)))) {
-        return dstd::Error::from_format<
-            "node '{}': struct_size {} is outside [{}, {}]">(
-            dstd::Condition::InvalidArgument, name, vt->struct_size,
-            plugin_struct_min_size(PluginStruct::NodeVt),
-            static_cast<std::uint32_t>(sizeof(::dftu_node_vt)));
-    }
-    ::dftu_node_vt vt_copy{};
-    common::copy_struct(&vt_copy, sizeof(vt_copy), vt, vt->struct_size,
-                        plugin_struct_min_size(PluginStruct::NodeVt));
+    if (auto fits = check_vtable_size(PluginStruct::NodeVt, "node", name, vt);
+        !fits)
+        return fits.error();
+    const auto vt_copy = copy_plugin_record(PluginStruct::NodeVt, vt);
     // Not owned until registered, so a refused registration leaves `self` to
     // the caller.
     auto handle = dstd::make_shared<NodeHandle>(

@@ -4,6 +4,7 @@
 // keys, the refusals, the lazy and the spilled join, and the C ABI.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -25,33 +26,15 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using namespace dftracer::utils::dataframe::test_types;
 
 namespace {
-
-DataFrame run(coro::CoroTask<dstd::Result<DataFrame>> t) {
-    return dftu_utils_test::ok(
-        dftracer::utils::default_runtime().submit(std::move(t)).get());
-}
-
-Series i64s(dstd::Vector<std::int64_t> v,
-            dstd::Vector<std::uint8_t> validity = {}) {
-    return Series::flat_i64(v.data(), static_cast<std::int64_t>(v.size()),
-                            validity.empty() ? nullptr : validity.data());
-}
 
 // A string column with nulls where `validity` bit i is 0.
 Series strs(dstd::Vector<dstd::String> v, dstd::Vector<std::uint8_t> validity) {
     dstd::Vector<dstd::StringView> views(v.begin(), v.end());
     return Series::strings(dstd::Span<const dstd::StringView>(views),
                            validity.data());
-}
-
-template <class... S>
-DataFrame frame(dstd::Vector<dstd::String> names, S... cols) {
-    DataFrame df;
-    df.names = dstd::make_shared_strings(names);
-    (df.columns.push_back(std::move(cols)), ...);
-    return df;
 }
 
 dstd::String cell(const Series& c, std::int64_t i) {

@@ -28,6 +28,16 @@ using namespace dftracer::utils::trace;
 
 namespace {
 
+views::detail::scan::ScanPlan metadata_matching(dstd::CStringView gz,
+                                                dstd::CStringView idx,
+                                                dstd::StringView query) {
+    return views::detail::scan::filter(
+        views::detail::scan::phase(
+            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx)),
+            Phase::Metadata),
+        dftu_utils_test::ok(duql::Query::from_string(query)));
+}
+
 // A trace with one CM metadata record (args.name=time_metric, args.value=NS)
 // plus a few normal complete events. `numeric_ph` writes the current integer
 // "ph" form (4 = metadata, 1 = complete); otherwise the legacy letter form
@@ -50,9 +60,7 @@ dstd::String create_metadata_trace(TestEnvironment& env, bool numeric_ph) {
             << R"(,"pid":1,"tid":1,"ts":)" << (1000 + i * 100) << R"(,"dur":)"
             << (10 + i) << R"(,"args":{}})" << "\n";
     ofs.close();
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
+    const dstd::String gz = test_view_common::gzip_pfw(pfw);
     return gz;
 }
 
@@ -89,9 +97,7 @@ dstd::String create_all_phases_trace(TestEnvironment& env, bool numeric_ph) {
                     << R"(,"pid":1,"tid":1,"ts":)" << (1000 + p * 10 + i)
                     << R"(,"dur":3,"args":{}})" << "\n";
     }
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
+    const dstd::String gz = test_view_common::gzip_pfw(pfw);
     return gz;
 }
 
@@ -132,12 +138,8 @@ void check_metadata_variant(bool numeric_ph) {
     CHECK(found);
 
     // The query filter applies to metadata rows (both collect paths).
-    views::detail::scan::ScanPlan filtered = views::detail::scan::filter(
-        views::detail::scan::phase(
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx)),
-            Phase::Metadata),
-        dftu_utils_test::ok(
-            duql::Query::from_string("args.name == \"time_metric\"")));
+    views::detail::scan::ScanPlan filtered =
+        metadata_matching(gz, idx, "args.name == \"time_metric\"");
     dataframe::LazyFrame filtered_lazy = views::detail::scan::collect(filtered);
     dataframe::DataFrame f_lazy = run(filtered_lazy.collect());
     dataframe::DataFrame f_eager =
@@ -147,11 +149,8 @@ void check_metadata_variant(bool numeric_ph) {
     CHECK(bstr(f_lazy, 0, "args.value") == "NS");
 
     // A non-matching metadata filter returns nothing (the filter really runs).
-    views::detail::scan::ScanPlan no_match = views::detail::scan::filter(
-        views::detail::scan::phase(
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx)),
-            Phase::Metadata),
-        dftu_utils_test::ok(duql::Query::from_string("args.name == \"nope\"")));
+    views::detail::scan::ScanPlan no_match =
+        metadata_matching(gz, idx, "args.name == \"nope\"");
     dataframe::LazyFrame no_match_lazy = views::detail::scan::collect(no_match);
     CHECK(run(no_match_lazy.collect()).num_rows() == 0);
     CHECK(run(views::detail::scan::collect_frame(no_match)).num_rows() == 0);
@@ -237,6 +236,12 @@ dstd::String create_threaded_trace(TestEnvironment& env) {
     return gz;
 }
 
+std::int64_t thread_name_rows(dstd::CStringView gz, dstd::CStringView idx) {
+    views::detail::scan::ScanPlan all =
+        metadata_matching(gz, idx, R"(name == "thread_name")");
+    return run(views::detail::scan::collect_frame(all)).num_rows();
+}
+
 }  // namespace
 
 TEST_SUITE("View - metadata under pruning") {
@@ -288,20 +293,10 @@ TEST_SUITE("View - metadata under pruning") {
         TestEnvironment env(200);
         const dstd::String gz = create_threaded_trace(env);
         const dstd::String idx = dstd::String(determine_index_path(gz, ""));
-        views::detail::scan::ScanPlan q = views::detail::scan::filter(
-            views::detail::scan::phase(views::detail::scan::from_file(
-                                           dstd::String(gz), dstd::String(idx)),
-                                       Phase::Metadata),
-            dftu_utils_test::ok(
-                duql::Query::from_string(R"(args.name == "t37")")));
+        views::detail::scan::ScanPlan q =
+            metadata_matching(gz, idx, R"(args.name == "t37")");
         CHECK(run(views::detail::scan::collect_frame(q)).num_rows() == 1);
-        views::detail::scan::ScanPlan all = views::detail::scan::filter(
-            views::detail::scan::phase(views::detail::scan::from_file(
-                                           dstd::String(gz), dstd::String(idx)),
-                                       Phase::Metadata),
-            dftu_utils_test::ok(
-                duql::Query::from_string(R"(name == "thread_name")")));
-        CHECK(run(views::detail::scan::collect_frame(all)).num_rows() == 40);
+        CHECK(thread_name_rows(gz, idx) == 40);
     }
 
     TEST_CASE("a metadata query reads no chunk of a file without metadata") {
@@ -323,11 +318,7 @@ TEST_SUITE("View - metadata under pruning") {
                 .build());
         StringSink sink;
         const auto stats =
-            run(View::from_file(
-                    dstd::String(gz),
-                    dstd::String(dstd::String(determine_index_path(gz, ""))))
-                    .phase(Phase::Metadata)
-                    .sink_json(sink));
+            run(view_of(gz).phase(Phase::Metadata).sink_json(sink));
         CHECK(stats.chunks_scanned == 0);
         CHECK(sink.lines().empty());
     }
@@ -348,13 +339,7 @@ TEST_SUITE("View - metadata under pruning") {
                                               snapshot, gz)))
                             .has_value());
         }
-        views::detail::scan::ScanPlan all = views::detail::scan::filter(
-            views::detail::scan::phase(views::detail::scan::from_file(
-                                           dstd::String(gz), dstd::String(idx)),
-                                       Phase::Metadata),
-            dftu_utils_test::ok(
-                duql::Query::from_string(R"(name == "thread_name")")));
-        CHECK(run(views::detail::scan::collect_frame(all)).num_rows() == 40);
+        CHECK(thread_name_rows(gz, idx) == 40);
         StringSink pruned;
         dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
                                 .phase(Phase::Any)

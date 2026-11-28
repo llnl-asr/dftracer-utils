@@ -257,6 +257,26 @@ dstd::Unexpected<dstd::Error> failed(dstd::StringView what,
                                         error.message());
 }
 
+/// The logical paths of some traces, and views of them.
+class LogicalPaths {
+   public:
+    explicit LogicalPaths(dstd::Span<const dstd::String* const> traces) {
+        paths_.reserve(traces.size());
+        for (const auto* p : traces)
+            paths_.push_back(fileio::get_logical_path(*p));
+        views_.reserve(paths_.size());
+        for (const auto& path : paths_) views_.emplace_back(path);
+    }
+
+    dstd::Span<const dstd::StringView> views() const {
+        return dstd::Span<const dstd::StringView>(views_.data(), views_.size());
+    }
+
+   private:
+    dstd::Vector<dstd::String> paths_;
+    dstd::Vector<dstd::StringView> views_;
+};
+
 /// Clears plugin extension `name` of every file in `traces`.
 coro::CoroTask<dstd::Result<void>> drop_plugin_extension(
     dstd::String index_path, dstd::String name,
@@ -264,16 +284,10 @@ coro::CoroTask<dstd::Result<void>> drop_plugin_extension(
     auto opened = Index::open(normalize_index_root(index_path));
     if (!opened)
         co_return failed(dstd::fmt<"drop extension {}">(name), opened.error());
-    dstd::Vector<dstd::String> logical;
-    logical.reserve(traces.size());
-    for (const auto* p : traces)
-        logical.push_back(fileio::get_logical_path(*p));
-    dstd::Vector<dstd::StringView> views;
-    views.reserve(logical.size());
-    for (const auto& path : logical) views.emplace_back(path);
-    auto dropped = co_await remove_plugin(
-        *opened, dstd::StringView(name),
-        dstd::Span<const dstd::StringView>(views.data(), views.size()));
+    const LogicalPaths logical(traces);
+    auto removing =
+        remove_plugin(*opened, dstd::StringView(name), logical.views());
+    auto dropped = co_await removing;
     if (!dropped)
         co_return failed(dstd::fmt<"drop extension {}">(name), dropped.error());
     co_return dstd::Result<void>{};
@@ -298,10 +312,31 @@ dstd::Result<T> block_on(Runtime& rt, dstd::StringView name, Fn fn) {
         name, coro::with_scope([&](coro::Scope& scope) { return fn(scope); })));
 }
 
+/// Builds the trace files of `in`, failing when any of them failed.
+coro::CoroTask<dstd::Result<void>> build_traces(
+    build::ResolveAndBuildInput in) {
+    auto building = build::resolve_and_build_index(std::move(in));
+    auto built = co_await building;
+    if (!built) co_return built.error();
+    co_return check_failures(*built);
+}
+
 coro::CoroTask<dstd::Result<bool>> has_store(dstd::String index_path) {
     const dstd::String store_path = store_of(index_path);
     auto checking = runtime::fs::exists(dstd::PathView(store_path));
     co_return co_await std::move(checking);
+}
+
+/// The snapshot of the index at `index_path`; nullopt when it has no store.
+coro::CoroTask<dstd::Result<dstd::Optional<Snapshot>>> present_snapshot(
+    dstd::String index_path) {
+    auto checking = has_store(index_path);
+    const auto store_present = co_await std::move(checking);
+    if (!store_present.has_value()) co_return store_present.error();
+    if (!*store_present) co_return dstd::Optional<Snapshot>{};
+    auto opened = plan::open_snapshot(index_path);
+    if (!opened) co_return opened.error();
+    co_return dstd::Optional<Snapshot>(std::move(*opened));
 }
 
 /// The size and mtime the index records for the file at `path`; nullopt when
@@ -381,6 +416,24 @@ coro::CoroTask<dstd::Result<void>> build_format_files(
                 common::ErrorCode::Io, path, built.error().message());
     }
     co_return dstd::Result<void>{};
+}
+
+/// Indexes the format files, then reports `status()` with `indexed` files
+/// counted as indexed.
+template <class Status>
+coro::CoroTask<dstd::Result<IndexStatus>> build_formats_then(
+    dstd::Vector<FormatEntry> formats, IndexerOptions options,
+    FormatIndexSettings settings, bool force, std::size_t indexed,
+    Status status) {
+    auto forming = build_format_files(std::move(formats), std::move(options),
+                                      std::move(settings), force);
+    const auto formed = co_await std::move(forming);
+    if (!formed) co_return formed.error();
+    auto counting = status();
+    auto after = co_await std::move(counting);
+    if (!after) co_return after.error();
+    after->indexed = indexed;
+    co_return after;
 }
 
 }  // namespace
@@ -556,7 +609,9 @@ dstd::Result<Indexer> detail::open_scanned(
 
 coro::CoroTask<dstd::Result<IndexStatus>> Indexer::status(
     coro::Scope& scope) const {
-    co_return co_await status_of(scope, impl_->take_entries());
+    auto taken = impl_->take_entries();
+    auto reading = status_of(scope, std::move(taken));
+    co_return co_await reading;
 }
 
 coro::CoroTask<dstd::Result<IndexStatus>> Indexer::status_of(
@@ -566,8 +621,9 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::status_of(
     build::ResolverResult result;
     if (!readers->trace.empty()) {
         build::Resolver resolver;
-        auto resolved = co_await resolver(
-            scope, impl_->resolver_input(std::move(readers->trace)));
+        auto input = impl_->resolver_input(std::move(readers->trace));
+        auto resolving = resolver(scope, std::move(input));
+        auto resolved = co_await resolving;
         if (!resolved) co_return resolved.error();
         result = std::move(*resolved);
     }
@@ -613,7 +669,9 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::status_of(
 
 coro::CoroTask<dstd::Result<IndexStatus>> Indexer::build(coro::Scope& scope) {
     auto entries = impl_->take_entries();
-    auto before = co_await status_of(scope, entries);
+    auto counting_entries = entries;
+    auto counting = status_of(scope, std::move(counting_entries));
+    auto before = co_await counting;
     if (!before) co_return before.error();
     if (before->needs_work.empty() && !before->aggregation_needs_rebuild)
         co_return before;
@@ -623,21 +681,15 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::build(coro::Scope& scope) {
     auto readers = impl_->split_readers(entries);
     if (!readers) co_return readers.error();
     if (!readers->trace.empty()) {
-        auto built = co_await build::resolve_and_build_index(
-            impl_->build_input(false, std::move(readers->trace)));
+        auto building =
+            build_traces(impl_->build_input(false, std::move(readers->trace)));
+        auto built = co_await building;
         if (!built) co_return built.error();
-        const auto checked = check_failures(*built);
-        if (!checked) co_return checked.error();
     }
-    auto forming =
-        build_format_files(std::move(readers->formats), impl_->options,
-                           impl_->format_settings(), false);
-    const auto formed = co_await std::move(forming);
-    if (!formed) co_return formed.error();
-    auto after = co_await status_of(scope, std::move(entries));
-    if (!after) co_return after.error();
-    after->indexed = indexed;
-    co_return after;
+    auto finishing = build_formats_then(
+        std::move(readers->formats), impl_->options, impl_->format_settings(),
+        false, indexed, [&] { return status_of(scope, std::move(entries)); });
+    co_return co_await std::move(finishing);
 }
 
 coro::CoroTask<dstd::Result<IndexStatus>> Indexer::rebuild(coro::Scope& scope) {
@@ -645,34 +697,27 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::rebuild(coro::Scope& scope) {
     auto readers = impl_->split_readers(entries);
     if (!readers) co_return readers.error();
     if (!readers->trace.empty()) {
-        auto built = co_await build::resolve_and_build_index(
-            impl_->build_input(true, std::move(readers->trace)));
+        auto building =
+            build_traces(impl_->build_input(true, std::move(readers->trace)));
+        auto built = co_await building;
         if (!built) co_return built.error();
-        const auto checked = check_failures(*built);
-        if (!checked) co_return checked.error();
     }
-    auto forming =
-        build_format_files(std::move(readers->formats), impl_->options,
-                           impl_->format_settings(), true);
-    const auto formed = co_await std::move(forming);
-    if (!formed) co_return formed.error();
-    auto after = co_await status_of(scope, std::move(entries));
-    if (!after) co_return after.error();
-    after->indexed = impl_->paths.size();
-    co_return after;
+    auto finishing = build_formats_then(
+        std::move(readers->formats), impl_->options, impl_->format_settings(),
+        true, impl_->paths.size(),
+        [&] { return status_of(scope, std::move(entries)); });
+    co_return co_await std::move(finishing);
 }
 
 coro::CoroTask<dstd::Result<dstd::Vector<IndexedFile>>> Indexer::files(
     coro::Scope&) const {
     dstd::Vector<IndexedFile> out;
     for (const auto& [index_path, traces] : impl_->by_index()) {
-        auto checking = has_store(index_path);
-        const auto store_present = co_await std::move(checking);
-        if (!store_present.has_value()) co_return store_present.error();
-        if (!*store_present) continue;
-        const auto opened = plan::open_snapshot(index_path);
-        if (!opened) co_return opened.error();
-        const auto& snapshot = *opened;
+        auto presenting = present_snapshot(index_path);
+        auto present = co_await presenting;
+        if (!present) co_return present.error();
+        if (!*present) continue;
+        const auto& snapshot = **present;
         for (const auto* p : traces) {
             const auto logical = fileio::get_logical_path(*p);
             const auto file = snapshot.file(logical);
@@ -700,13 +745,11 @@ coro::CoroTask<dstd::Result<dstd::Vector<FileManifest>>> Indexer::manifest(
     const auto config = impl_->bloom_config();
     dstd::Vector<FileManifest> out;
     for (const auto& [index_path, traces] : impl_->by_index()) {
-        auto checking = has_store(index_path);
-        const auto store_present = co_await std::move(checking);
-        if (!store_present.has_value()) co_return store_present.error();
-        if (!*store_present) continue;
-        const auto opened = plan::open_snapshot(index_path);
-        if (!opened) co_return opened.error();
-        const auto& snapshot = *opened;
+        auto presenting = present_snapshot(index_path);
+        auto present = co_await presenting;
+        if (!present) co_return present.error();
+        if (!*present) continue;
+        const auto& snapshot = **present;
         const auto serving = schemas::dft::agg::tier::serving_config(
             snapshot, impl_->options.aggregation);
         if (!serving) co_return serving.error();
@@ -846,24 +889,20 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::rebuild_extension(
         in.bloom_config = impl_->bloom_config();
         in.bloom_config.extensions.add(ext);
         in.rebuild_extensions.add(ext);
-        auto built = co_await build::resolve_and_build_index(std::move(in));
+        auto building = build_traces(std::move(in));
+        auto built = co_await building;
         if (!built) co_return built.error();
-        const auto checked = check_failures(*built);
-        if (!checked) co_return checked.error();
     }
     // A plugin-format file has one build for all its summaries, so it is
     // indexed again whole, with `ext` among them.
     auto settings = impl_->format_settings();
     if (impl_->options.bloom && store::PRUNING_EXTENSIONS.has(ext))
         settings.config.extensions.add(ext);
-    auto forming = build_format_files(std::move(readers->formats),
-                                      impl_->options, settings, true);
-    const auto formed = co_await std::move(forming);
-    if (!formed) co_return formed.error();
-    auto after = co_await status_of(scope, std::move(entries));
-    if (!after) co_return after.error();
-    after->indexed = impl_->paths.size();
-    co_return after;
+    auto finishing = build_formats_then(
+        std::move(readers->formats), impl_->options, settings, true,
+        impl_->paths.size(),
+        [&] { return status_of(scope, std::move(entries)); });
+    co_return co_await std::move(finishing);
 }
 
 coro::CoroTask<dstd::Result<IndexStatus>> Indexer::drop_extension(
@@ -887,16 +926,9 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::drop_extension(
         if (!opened)
             co_return failed(dstd::fmt<"drop extension {}">(extension),
                              opened.error());
-        dstd::Vector<dstd::String> logical;
-        logical.reserve(traces.size());
-        for (const auto* p : traces)
-            logical.push_back(fileio::get_logical_path(*p));
-        dstd::Vector<dstd::StringView> views;
-        views.reserve(logical.size());
-        for (const auto& path : logical) views.emplace_back(path);
-        auto dropped = co_await remove_extension(
-            *opened, ext,
-            dstd::Span<const dstd::StringView>(views.data(), views.size()));
+        const LogicalPaths logical(traces);
+        auto removing = remove_extension(*opened, ext, logical.views());
+        auto dropped = co_await removing;
         if (!dropped)
             co_return failed(dstd::fmt<"drop extension {}">(extension),
                              dropped.error());
@@ -985,21 +1017,29 @@ void append_chunks(dstd::String& out, dstd::Span<const std::uint64_t> v) {
 
 const char* json_bool(bool b) { return b ? "true" : "false"; }
 
+template <class Items, class Write>
+void append_array(dstd::String& out, const Items& items, Write&& write) {
+    out.push_back('[');
+    bool first = true;
+    for (const auto& item : items) {
+        if (!first) out.push_back(',');
+        first = false;
+        write(item);
+    }
+    out.push_back(']');
+}
+
 }  // namespace
 
 dstd::String to_json(dstd::Span<const FileManifest> manifest) {
-    dstd::String out = "[";
-    for (std::size_t i = 0; i < manifest.size(); ++i) {
-        const auto& m = manifest[i];
-        if (i) out.push_back(',');
+    dstd::String out;
+    append_array(out, manifest, [&](const FileManifest& m) {
         out.append("{\"path\":");
         append_string(out, m.path);
         out.append(",\"index_dir\":");
         append_string(out, m.index_path);
-        out.append(",\"extensions\":[");
-        for (std::size_t j = 0; j < m.extensions.size(); ++j) {
-            const auto& e = m.extensions[j];
-            if (j) out.push_back(',');
+        out.append(",\"extensions\":");
+        append_array(out, m.extensions, [&](const auto& e) {
             out.append("{\"name\":");
             append_string(out, e.name);
             out.append(",\"version\":" + dstd::to_string(e.version));
@@ -1010,18 +1050,15 @@ dstd::String to_json(dstd::Span<const FileManifest> manifest) {
             out.append(",\"ready\":").append(json_bool(e.ready));
             out.append(",\"current\":").append(json_bool(e.current));
             out.push_back('}');
-        }
-        out.append("]}");
-    }
-    out.push_back(']');
-    return dstd::String(out);
+        });
+        out.push_back('}');
+    });
+    return out;
 }
 
 dstd::String to_json(dstd::Span<const FileExplain> explain) {
-    dstd::String out = "[";
-    for (std::size_t i = 0; i < explain.size(); ++i) {
-        const auto& f = explain[i];
-        if (i) out.push_back(',');
+    dstd::String out;
+    append_array(out, explain, [&](const FileExplain& f) {
         out.append("{\"path\":");
         append_string(out, f.path);
         out.append(",\"indexed\":").append(json_bool(f.indexed));
@@ -1029,10 +1066,8 @@ dstd::String to_json(dstd::Span<const FileExplain> explain) {
         out.append(",\"chunks\":" + dstd::to_string(f.chunks));
         out.append(",\"read\":");
         append_chunks(out, f.read);
-        out.append(",\"extensions\":[");
-        for (std::size_t j = 0; j < f.extensions.size(); ++j) {
-            const auto& e = f.extensions[j];
-            if (j) out.push_back(',');
+        out.append(",\"extensions\":");
+        append_array(out, f.extensions, [&](const auto& e) {
             out.append("{\"name\":");
             append_string(out, e.name);
             out.append(",\"file_ruled_out\":")
@@ -1040,22 +1075,19 @@ dstd::String to_json(dstd::Span<const FileExplain> explain) {
             out.append(",\"removed\":");
             append_chunks(out, e.removed);
             out.push_back('}');
-        }
-        out.append("],\"summaries\":[");
-        for (std::size_t j = 0; j < f.summaries.size(); ++j) {
-            const auto& e = f.summaries[j];
-            if (j) out.push_back(',');
+        });
+        out.append(",\"summaries\":");
+        append_array(out, f.summaries, [&](const auto& e) {
             out.append("{\"path\":");
             append_string(out, e.path);
             out.append(",\"summary\":");
             append_string(out, e.summary);
             out.append(",\"skipped\":" + dstd::to_string(e.skipped));
             out.append(",\"chunks\":" + dstd::to_string(e.chunks) + "}");
-        }
-        out.append("]}");
-    }
-    out.push_back(']');
-    return dstd::String(out);
+        });
+        out.push_back('}');
+    });
+    return out;
 }
 
 dstd::String to_text(dstd::Span<const FileExplain> explain) {

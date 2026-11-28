@@ -17,6 +17,9 @@
 #define HWY_TARGET_INCLUDE "dftracer/utils/dataframe/kernels/stats_simd.cpp"
 #include <hwy/foreach_target.h>  // must precede highway.h
 #include <hwy/highway.h>
+// clang-format off
+#include <dftracer/utils/dataframe/internal/simd_loops-inl.h>
+// clang-format on
 
 HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
@@ -28,26 +31,14 @@ namespace HWY_NAMESPACE {
 template <class T>
 void between_bits(const T* p, std::int64_t n, T lo, T hi, std::uint8_t* out) {
     const hwy::HWY_NAMESPACE::ScalableTag<T> d;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
     const auto vlo = hwy::HWY_NAMESPACE::Set(d, lo);
     const auto vhi = hwy::HWY_NAMESPACE::Set(d, hi);
-    const std::uint64_t lane_mask =
-        lanes >= 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << lanes) - 1);
-    std::int64_t i = 0;
-    for (; i + 64 <= n; i += 64) {
-        std::uint64_t bits = 0;
-        for (std::size_t c = 0; c < 64; c += lanes) {
-            const auto v = hwy::HWY_NAMESPACE::LoadU(
-                d, p + i + static_cast<std::int64_t>(c));
-            const auto m = hwy::HWY_NAMESPACE::And(
-                hwy::HWY_NAMESPACE::Ge(v, vlo), hwy::HWY_NAMESPACE::Le(v, vhi));
-            std::uint64_t cb = 0;
-            hwy::HWY_NAMESPACE::StoreMaskBits(
-                d, m, reinterpret_cast<std::uint8_t*>(&cb));
-            bits |= (cb & lane_mask) << c;
-        }
-        std::memcpy(out + (i >> 3), &bits, 8);
-    }
+    std::int64_t i =
+        pack_mask_blocks(d, n, out, [&](std::int64_t row) HWY_ATTR {
+            const auto v = hwy::HWY_NAMESPACE::LoadU(d, p + row);
+            return hwy::HWY_NAMESPACE::And(hwy::HWY_NAMESPACE::Ge(v, vlo),
+                                           hwy::HWY_NAMESPACE::Le(v, vhi));
+        });
     for (; i < n; ++i)
         if (p[i] >= lo && p[i] <= hi)
             out[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
@@ -116,25 +107,12 @@ void BetweenU8(const void* p, std::int64_t n, dftu_scalar lo, dftu_scalar hi,
 // scalar dot loop; the horizontal ReduceSum folds them at the end.
 double dot_f64(const double* a, const double* b, std::int64_t n) {
     const hwy::HWY_NAMESPACE::ScalableTag<double> d;
-    const std::int64_t lanes =
-        static_cast<std::int64_t>(hwy::HWY_NAMESPACE::Lanes(d));
-    auto acc0 = hwy::HWY_NAMESPACE::Zero(d);
-    auto acc1 = hwy::HWY_NAMESPACE::Zero(d);
     std::int64_t i = 0;
-    for (; i + 2 * lanes <= n; i += 2 * lanes) {
-        acc0 = hwy::HWY_NAMESPACE::MulAdd(hwy::HWY_NAMESPACE::LoadU(d, a + i),
-                                          hwy::HWY_NAMESPACE::LoadU(d, b + i),
-                                          acc0);
-        acc1 = hwy::HWY_NAMESPACE::MulAdd(
-            hwy::HWY_NAMESPACE::LoadU(d, a + i + lanes),
-            hwy::HWY_NAMESPACE::LoadU(d, b + i + lanes), acc1);
-    }
-    for (; i + lanes <= n; i += lanes)
-        acc0 = hwy::HWY_NAMESPACE::MulAdd(hwy::HWY_NAMESPACE::LoadU(d, a + i),
-                                          hwy::HWY_NAMESPACE::LoadU(d, b + i),
-                                          acc0);
-    double s =
-        hwy::HWY_NAMESPACE::ReduceSum(d, hwy::HWY_NAMESPACE::Add(acc0, acc1));
+    double s = sum_vectors(d, n, i, [&](auto acc, std::int64_t row) HWY_ATTR {
+        return hwy::HWY_NAMESPACE::MulAdd(hwy::HWY_NAMESPACE::LoadU(d, a + row),
+                                          hwy::HWY_NAMESPACE::LoadU(d, b + row),
+                                          acc);
+    });
     for (; i < n; ++i) s += a[i] * b[i];
     return s;
 }
@@ -178,15 +156,9 @@ dftu_series* dftu_series_is_between(const dftu_series* v, dftu_scalar lo,
 
     if (!v || v->encoding != Encoding::Flat || !between_numeric(v->type))
         return nullptr;
-    auto* out = new dftu_series();
-    out->type = TypeId::Bool;
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
+    auto* out = new_bool_series(v->length);
     out->null_count = v->null_count;
     out->validity = v->validity;  // shared: nulls propagate
-    std::size_t bytes = buffer_bytes(TypeId::Bool, v->length);
-    out->data = new_buffer(bytes == 0 ? 1 : bytes);
-    std::memset(writable(out->data), 0, out->data.size());
     const void* p = v->data.data();
     std::uint8_t* bits = writable(out->data);
     const std::int64_t n = v->length;

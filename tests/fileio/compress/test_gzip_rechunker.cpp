@@ -13,6 +13,7 @@
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <fileio/file_utility.h>
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -92,22 +93,18 @@ bool needs_rechunk(dstd::StringView path, std::size_t cap) {
 
 TEST_SUITE("gzip_rechunker") {
     TEST_CASE("needs_rechunk flags a member over the cap only") {
-        auto dir = dftu_utils_test::make_unique_test_path("rechunk_probe");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String gz = dstd::String((dir / "one.pfw.gz").str());
+        const fileio_test::ScratchDir dir("rechunk_probe");
+        const dstd::String gz = dir.file("one.pfw.gz");
         const auto payload = make_lines(2000);  // ~90 KB uncompressed
         write_single_member_gz(gz, payload);
 
         CHECK(needs_rechunk(gz, 1024));         // member > 1 KB -> yes
         CHECK_FALSE(needs_rechunk(gz, 10 * 1024 * 1024));  // under cap -> no
-
-        dstd::fs::remove_all(dir).has_value();
     }
 
     TEST_CASE("first_member samples past a tiny first member") {
-        auto dir = dftu_utils_test::make_unique_test_path("rechunk_sample");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String gz = dstd::String((dir / "wrapped.pfw.gz").str());
+        const fileio_test::ScratchDir dir("rechunk_sample");
+        const dstd::String gz = dir.file("wrapped.pfw.gz");
         const auto payload = make_lines(5000);
         {
             fileio::compress::GzipMemberCompressor comp;
@@ -144,15 +141,12 @@ TEST_SUITE("gzip_rechunker") {
         CHECK(sampled.uncompressed == 2 + payload.size());
         CHECK(sampled.compressed == size);
         CHECK_FALSE(sampled.exceeds_cap);
-
-        dstd::fs::remove_all(dir).discard();
     }
 
     TEST_CASE("rechunk preserves bytes and produces multiple members") {
-        auto dir = dftu_utils_test::make_unique_test_path("rechunk_split");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String in = dstd::String((dir / "big.pfw.gz").str());
-        const dstd::String out = dstd::String((dir / "out.pfw.gz").str());
+        const fileio_test::ScratchDir dir("rechunk_split");
+        const dstd::String in = dir.file("big.pfw.gz");
+        const dstd::String out = dir.file("out.pfw.gz");
         const auto payload = make_lines(5000);
         write_single_member_gz(in, payload);
 
@@ -171,29 +165,23 @@ TEST_SUITE("gzip_rechunker") {
         for (std::size_t i = 0; i + 1 < last_bytes.size(); ++i) {
             CHECK(last_bytes[i] == '\n');
         }
-
-        dstd::fs::remove_all(dir).discard();
     }
 
     TEST_CASE("rechunk of a missing input is an Io error") {
-        auto dir = dftu_utils_test::make_unique_test_path("rechunk_missing");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String in = dstd::String((dir / "absent.pfw.gz").str());
-        const dstd::String out = dstd::String((dir / "out.pfw.gz").str());
+        const fileio_test::ScratchDir dir("rechunk_missing");
+        const dstd::String in = dir.file("absent.pfw.gz");
+        const dstd::String out = dir.file("out.pfw.gz");
 
         dftu_utils_test::expect_error(
             fileio::compress::gzip_rechunk_to_members(in, out, 4 * 1024, 6)
                 .get(),
             common::ErrorCode::Io);
-
-        dstd::fs::remove_all(dir).discard();
     }
 
     TEST_CASE("rechunk handles a payload with no trailing newline") {
-        auto dir = dftu_utils_test::make_unique_test_path("rechunk_nonl");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String in = dstd::String((dir / "in.pfw.gz").str());
-        const dstd::String out = dstd::String((dir / "out.pfw.gz").str());
+        const fileio_test::ScratchDir dir("rechunk_nonl");
+        const dstd::String in = dir.file("in.pfw.gz");
+        const dstd::String out = dir.file("out.pfw.gz");
         dstd::String payload = make_lines(1000);
         payload += "{\"id\":99999,\"trailing\":true}";  // no final '\n'
         write_single_member_gz(in, payload);
@@ -202,7 +190,5 @@ TEST_SUITE("gzip_rechunker") {
             fileio::compress::gzip_rechunk_to_members(in, out, 4 * 1024, 6)
                 .get());
         CHECK(decode_all(out).first == payload);
-
-        dstd::fs::remove_all(dir).discard();
     }
 }

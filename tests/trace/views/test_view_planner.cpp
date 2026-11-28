@@ -93,26 +93,41 @@ static void populate_test_idx(dstd::CStringView index_path,
     dftu_utils_test::commit_test_build(writer);
 }
 
+struct PlannerIndex {
+    dstd::String dir;
+    dstd::String index_path;
+    dstd::String file_path;
+};
+
+static PlannerIndex make_planner_index(dstd::StringView name, bool populate) {
+    PlannerIndex pi;
+    pi.dir = dstd::String(dftu_utils_test::make_unique_test_path(name).str());
+    REQUIRE(dstd::fs::create_directories(pi.dir).has_value());
+    pi.index_path = pi.dir + "/test.pfw.gz.idx";
+    pi.file_path = "/fake/test.pfw.gz";
+    if (populate) populate_test_idx(pi.index_path, pi.file_path);
+    return pi;
+}
+
+static auto run_planner(const ViewDefinition& view, const PlannerIndex& pi,
+                        std::size_t uncompressed_size,
+                        std::size_t checkpoint_count) {
+    ViewPlannerInput input;
+    input.with_view(view)
+        .with_file_path(dstd::String(pi.file_path))
+        .with_index_path(dstd::String(pi.index_path))
+        .with_uncompressed_size(uncompressed_size)
+        .with_checkpoint_count(checkpoint_count);
+    ViewPlannerUtility builder;
+    return builder(input).get();
+}
+
 TEST_SUITE("ViewPlannerUtility") {
     TEST_CASE("ViewPlanner - IO view filters to POSIX chunks") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_view_builder_io")
-                .str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
+        const PlannerIndex pi =
+            make_planner_index("test_view_builder_io", true);
 
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
-
-        ViewPlannerInput input;
-        input.with_view(ViewDefinition::io_view())
-            .with_file_path(dstd::String(file_path))
-            .with_index_path(dstd::String(index_path))
-            .with_uncompressed_size(40000)
-            .with_checkpoint_count(4);
-
-        ViewPlannerUtility builder;
-        auto output = builder(input).get();
+        auto output = run_planner(ViewDefinition::io_view(), pi, 40000, 4);
 
         CHECK(output);
         CHECK(output->file_may_match);
@@ -127,28 +142,14 @@ TEST_SUITE("ViewPlannerUtility") {
             CHECK(c.end_byte > c.start_byte);
         }
 
-        dstd::fs::remove_all(test_dir).discard();
+        dstd::fs::remove_all(pi.dir).discard();
     }
 
     TEST_CASE("ViewPlanner - Compute view filters to compute chunks") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_view_builder_compute")
-                .str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
+        const PlannerIndex pi =
+            make_planner_index("test_view_builder_compute", true);
 
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
-
-        ViewPlannerInput input;
-        input.with_view(ViewDefinition::compute_view())
-            .with_file_path(dstd::String(file_path))
-            .with_index_path(dstd::String(index_path))
-            .with_uncompressed_size(40000)
-            .with_checkpoint_count(4);
-
-        ViewPlannerUtility builder;
-        auto output = builder(input).get();
+        auto output = run_planner(ViewDefinition::compute_view(), pi, 40000, 4);
 
         CHECK(output);
         CHECK(output->file_may_match);
@@ -157,69 +158,41 @@ TEST_SUITE("ViewPlannerUtility") {
         CHECK(output->candidates.size() >= 2);
         CHECK(output->skipped_checkpoints >= 2);
 
-        dstd::fs::remove_all(test_dir).discard();
+        dstd::fs::remove_all(pi.dir).discard();
     }
 
     TEST_CASE("ViewPlanner - File-level skip for absent values") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_view_builder_skip")
-                .str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
+        const PlannerIndex pi =
+            make_planner_index("test_view_builder_skip", true);
 
         ViewDefinition view;
         view.with_name("nonexistent").with_query(R"(cat == "NONEXISTENT")");
 
-        ViewPlannerInput input;
-        input.with_view(view)
-            .with_file_path(dstd::String(file_path))
-            .with_index_path(dstd::String(index_path))
-            .with_uncompressed_size(40000)
-            .with_checkpoint_count(4);
-
-        ViewPlannerUtility builder;
-        auto output = builder(input).get();
+        auto output = run_planner(view, pi, 40000, 4);
 
         CHECK(output);
         CHECK_FALSE(output->file_may_match);
         CHECK(output->candidates.empty());
         CHECK(output->skipped_checkpoints == 4);
 
-        dstd::fs::remove_all(test_dir).discard();
+        dstd::fs::remove_all(pi.dir).discard();
     }
 
     TEST_CASE("ViewPlanner - No bloom predicates returns all chunks") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_view_builder_nobl")
-                .str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
+        const PlannerIndex pi =
+            make_planner_index("test_view_builder_nobl", true);
 
         ViewDefinition view;
         view.with_name("time_only").with_query(R"(ts >= 0 and ts <= 100000)");
 
-        ViewPlannerInput input;
-        input.with_view(view)
-            .with_file_path(dstd::String(file_path))
-            .with_index_path(dstd::String(index_path))
-            .with_uncompressed_size(40000)
-            .with_checkpoint_count(4);
-
-        ViewPlannerUtility builder;
-        auto output = builder(input).get();
+        auto output = run_planner(view, pi, 40000, 4);
 
         CHECK(output);
         CHECK(output->file_may_match);
         CHECK(output->candidates.size() == 4);
         CHECK(output->skipped_checkpoints == 0);
 
-        dstd::fs::remove_all(test_dir).discard();
+        dstd::fs::remove_all(pi.dir).discard();
     }
 
     TEST_CASE("ViewPlanner - No index reads the file as one unit") {
@@ -266,18 +239,13 @@ TEST_SUITE("ViewPlannerUtility") {
     }
 
     TEST_CASE("ViewPlanner - Dimension alias resolution") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_view_builder_alias")
-                .str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
+        const PlannerIndex pi =
+            make_planner_index("test_view_builder_alias", false);
 
         {
-            auto index = dftu_utils_test::open_test_index(index_path);
+            auto index = dftu_utils_test::open_test_index(pi.index_path);
             auto writer = dftu_utils_test::register_test_file(
-                index, dftu_utils_test::index_key(file_path), 10000);
+                index, dftu_utils_test::index_key(pi.file_path), 10000);
 
             ScalableBloomFilter fhash_bloom(100, 0.01);
             fhash_bloom.add("hash123");
@@ -297,56 +265,35 @@ TEST_SUITE("ViewPlannerUtility") {
         ViewDefinition view;
         view.with_name("alias_test");
 
-        ViewPlannerInput input;
-        input.with_view(view)
-            .with_file_path(dstd::String(file_path))
-            .with_index_path(dstd::String(index_path))
-            .with_uncompressed_size(10000)
-            .with_checkpoint_count(1);
-
-        ViewPlannerUtility builder;
-        auto output = builder(input).get();
+        auto output = run_planner(view, pi, 10000, 1);
 
         CHECK(output);
         CHECK(output->file_may_match);
         CHECK(output->candidates.size() == 1);
 
-        dstd::fs::remove_all(test_dir).discard();
+        dstd::fs::remove_all(pi.dir).discard();
     }
 
     TEST_CASE("ViewPlanner - several chunks without a chunk table fail") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_view_builder_no_table")
-                .str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
+        const PlannerIndex pi =
+            make_planner_index("test_view_builder_no_table", false);
 
         {
-            auto index = dftu_utils_test::open_test_index(index_path);
+            auto index = dftu_utils_test::open_test_index(pi.index_path);
             auto writer = dftu_utils_test::register_test_file(
-                index, dftu_utils_test::index_key(file_path), 10000);
+                index, dftu_utils_test::index_key(pi.file_path), 10000);
             dftu_utils_test::commit_test_build(writer);
         }
 
         ViewDefinition view;
         view.with_name("no_table");
 
-        ViewPlannerInput input;
-        input.with_view(view)
-            .with_file_path(dstd::String(file_path))
-            .with_index_path(dstd::String(index_path))
-            .with_uncompressed_size(10000)
-            .with_checkpoint_count(3);
-
-        ViewPlannerUtility builder;
-        auto output = builder(input).get();
+        auto output = run_planner(view, pi, 10000, 3);
 
         REQUIRE_FALSE(output);
         CHECK(dstd::String(output.error().message()).find("chunk table") !=
               dstd::String::npos);
 
-        dstd::fs::remove_all(test_dir).discard();
+        dstd::fs::remove_all(pi.dir).discard();
     }
 }

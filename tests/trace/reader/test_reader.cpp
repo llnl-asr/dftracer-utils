@@ -17,6 +17,9 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/reader/built_indexer.h>
+#include <trace/reader/gzip_fixture.h>
+#include <trace/reader/stream_helpers.h>
 
 #include <fstream>
 #include <random>
@@ -26,25 +29,31 @@ using namespace dftracer::utils::trace::index::gzip;
 using namespace dftracer::utils::trace::reader::internal;
 using namespace dftu_utils_test;
 
+namespace {
+
+dstd::String read_counted_lines(Reader& reader, std::size_t first,
+                                std::size_t last) {
+    dstd::String result = dftu_utils_test::ok(reader.read_lines(first, last));
+    CHECK(!result.empty());
+    CHECK(stream_helpers::newline_count(result) == last - first + 1);
+    return result;
+}
+
+}  // namespace
+
 TEST_CASE("C++ Indexer - Basic functionality") {
-    TestEnvironment env(valgrind_scale(1000, 10));
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
+    reader_fixture::GzipFixture fx(valgrind_scale(1000, 10));
 
     SUBCASE("Build index") {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(1.0));
+        auto indexer = dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file,
+                                                       mb_to_b(1.0));
         REQUIRE(indexer != nullptr);
         CHECK_NOTHROW(dftu_utils_test::build_indexer(*indexer));
     }
 
     SUBCASE("Check rebuild needed") {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(1.0));
+        auto indexer = dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file,
+                                                       mb_to_b(1.0));
         REQUIRE(indexer != nullptr);
         CHECK(indexer->need_rebuild());  // Should need rebuild initially
 
@@ -56,12 +65,12 @@ TEST_CASE("C++ Indexer - Basic functionality") {
     SUBCASE("Getter methods") {
         std::size_t ckpt_size = mb_to_b(1.5);
         auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, ckpt_size);
+            dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file, ckpt_size);
         REQUIRE(indexer != nullptr);
 
         // Test getter methods
-        CHECK(dstd::StringView(indexer->archive_path()) == gz_file);
-        CHECK(dstd::StringView(indexer->index_path()) == idx_file);
+        CHECK(dstd::StringView(indexer->archive_path()) == fx.gz_file);
+        CHECK(dstd::StringView(indexer->index_path()) == fx.idx_file);
 
         // Build index first before accessing metadata
         dftu_utils_test::build_indexer(*indexer);
@@ -71,7 +80,8 @@ TEST_CASE("C++ Indexer - Basic functionality") {
     }
 
     SUBCASE("Move semantics") {
-        auto indexer1 = dftu_utils_test::create_indexer(gz_file, idx_file, 1.0);
+        auto indexer1 =
+            dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file, 1.0);
         REQUIRE(indexer1 != nullptr);
 
         // Move constructor
@@ -84,61 +94,40 @@ TEST_CASE("C++ Indexer - Basic functionality") {
 }
 
 TEST_CASE("C++ Reader - Basic functionality") {
-    TestEnvironment env;
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
+    reader_fixture::GzipFixture fx;
 
     // Build index first
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-    }
+    fx.build_index(0.5);
 
     SUBCASE("Constructor and destructor") {
         // Test automatic destruction
         {
-            auto reader =
-                dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-            REQUIRE(reader != nullptr);
+            auto reader = fx.open_reader();
             CHECK(reader->is_valid());
-            CHECK(dstd::StringView(reader->archive_path()) == gz_file);
+            CHECK(dstd::StringView(reader->archive_path()) == fx.gz_file);
         }
 
         // Should be able to create another one
-        auto reader2 =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader2 != nullptr);
+        auto reader2 = fx.open_reader();
         CHECK(reader2->is_valid());
     }
 
     SUBCASE("Get max bytes") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
         std::size_t max_bytes = reader->max_bytes();
         CHECK(max_bytes > 0);
     }
 
     SUBCASE("Getter methods") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
         // Test getter methods
-        CHECK(dstd::StringView(reader->archive_path()) == gz_file);
-        CHECK(dstd::StringView(reader->index_path()) == idx_file);
+        CHECK(dstd::StringView(reader->archive_path()) == fx.gz_file);
+        CHECK(dstd::StringView(reader->index_path()) == fx.idx_file);
     }
 
     SUBCASE("Read byte range using streaming API") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
         // Read using streaming API
         const std::size_t buffer_size = 1024;
@@ -158,9 +147,7 @@ TEST_CASE("C++ Reader - Basic functionality") {
     }
 
     SUBCASE("Move semantics") {
-        auto reader1 =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader1 != nullptr);
+        auto reader1 = fx.open_reader();
         CHECK(reader1->is_valid());
 
         // Move constructor
@@ -169,8 +156,7 @@ TEST_CASE("C++ Reader - Basic functionality") {
         CHECK(reader2->is_valid());
 
         // Move assignment
-        auto reader3 =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
+        auto reader3 = fx.open_reader();
         CHECK(reader3 != nullptr);
         reader3 = std::move(reader2);
         CHECK(reader2 == nullptr);
@@ -196,25 +182,13 @@ TEST_CASE("C++ API - Error handling") {
 }
 
 TEST_CASE("C++ API - Data range reading") {
-    TestEnvironment env;
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
+    reader_fixture::GzipFixture fx;
 
     // Build index first
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-    }
+    fx.build_index(0.5);
 
     // Create reader
-    auto reader = dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-    REQUIRE(reader != nullptr);
+    auto reader = fx.open_reader();
 
     SUBCASE("Read valid byte range") {
         // read first 50 bytes using streaming API
@@ -234,35 +208,16 @@ TEST_CASE("C++ API - Data range reading") {
 }
 
 TEST_CASE("C++ API - Edge cases") {
-    TestEnvironment env;
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
+    reader_fixture::GzipFixture fx;
 
     // Build index first
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-    }
+    fx.build_index(0.5);
 
     // Create reader
 
     SUBCASE("Invalid byte range (start >= end) should throw") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
-        char buffer[1024];
-        dftu_utils_test::expect_error(
-            reader->read(100, 50, buffer, sizeof(buffer)),
-            dftracer::utils::common::ErrorCode::Reader);
-        dftu_utils_test::expect_error(
-            reader->read(50, 50, buffer, sizeof(buffer)),
-            dftracer::utils::common::ErrorCode::Reader);  // Equal start and end
+        auto reader = fx.open_reader();
+        reader_fixture::check_invalid_byte_ranges(*reader);
     }
 
     SUBCASE("Non-existent file should throw") {
@@ -277,55 +232,33 @@ TEST_CASE("C++ API - Edge cases") {
 }
 
 TEST_CASE("C++ API - Integration test") {
-    TestEnvironment env(valgrind_scale(1000, 10));
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
+    reader_fixture::GzipFixture fx(valgrind_scale(1000, 10));
 
     // Complete workflow using C++ API
     {
         // Build index
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
+        auto indexer = built_indexer_helpers::built_indexer(
+            fx.gz_file, fx.idx_file, mb_to_b(0.5));
 
         // Read data
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
         std::size_t max_bytes = reader->max_bytes();
         CHECK(max_bytes > 0);
 
         // Read multiple ranges using streaming API
-        char buffer[1024];
 
         // Read first range [0, 100)
-        dstd::String content1;
-        std::size_t bytes_read;
         std::size_t offset1 = 0;
         std::size_t end1 = 100;
-        while (offset1 < end1 &&
-               (bytes_read = dftu_utils_test::ok(
-                    reader->read(offset1, end1, buffer, sizeof(buffer)))) > 0) {
-            content1.append(buffer, bytes_read);
-            offset1 += bytes_read;
-        }
+        dstd::String content1 =
+            reader_fixture::read_range(*reader, offset1, end1, 1024);
         CHECK(content1.size() <= 100);
 
         // Read second range [100, 200)
-        dstd::String content2;
         std::size_t offset2 = 100;
         std::size_t end2 = 200;
-        while (offset2 < end2 &&
-               (bytes_read = dftu_utils_test::ok(
-                    reader->read(offset2, end2, buffer, sizeof(buffer)))) > 0) {
-            content2.append(buffer, bytes_read);
-            offset2 += bytes_read;
-        }
+        dstd::String content2 =
+            reader_fixture::read_range(*reader, offset2, end2, 1024);
         CHECK(content2.size() <= 100);
 
         // Verify data content
@@ -338,25 +271,13 @@ TEST_CASE("C++ API - Integration test") {
 }
 
 TEST_CASE("C++ API - Memory safety stress test" * doctest::test_suite("vg")) {
-    TestEnvironment env(valgrind_scale(100000, 100));
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
+    reader_fixture::GzipFixture fx(valgrind_scale(100000, 100));
 
     // Build index
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-    }
+    fx.build_index(0.5);
 
     // Multiple reads with streaming API
-    auto reader = dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-    REQUIRE(reader != nullptr);
+    auto reader = fx.open_reader();
     for (int i = 0; i < 3; ++i) {  // Reduced from 100 to 3 for easier debugging
         char buffer[1024];
         std::size_t total_bytes = 0;
@@ -378,17 +299,11 @@ TEST_CASE("C++ API - Memory safety stress test" * doctest::test_suite("vg")) {
 }
 
 TEST_CASE("C++ API - Exception handling comprehensive tests") {
-    TestEnvironment env;
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
+    reader_fixture::GzipFixture fx;
 
     SUBCASE("Indexer with invalid chunk size should throw in constructor") {
         auto created = trace::index::gzip::CheckpointIndexerFactory::try_create(
-            gz_file, idx_file, mb_to_b(0.0));
+            fx.gz_file, fx.idx_file, mb_to_b(0.0));
         REQUIRE_FALSE(created.has_value());
         CHECK(created.error().is_code(common::ErrorCode::Indexer));
     }
@@ -402,16 +317,9 @@ TEST_CASE("C++ API - Exception handling comprehensive tests") {
 
     SUBCASE("Reader operations on invalid reader should throw") {
         // Build a valid index first
-        {
-            auto indexer = dftu_utils_test::create_indexer(gz_file, idx_file,
-                                                           mb_to_b(0.5));
-            REQUIRE(indexer != nullptr);
-            dftu_utils_test::build_indexer(*indexer);
-        }
+        fx.build_index(0.5);
 
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
         CHECK(reader->is_valid());
 
         // Make reader invalid by moving from it
@@ -428,42 +336,23 @@ TEST_CASE("C++ API - Exception handling comprehensive tests") {
 
     SUBCASE("Invalid read parameters should throw") {
         // Build a valid index first
-        {
-            auto indexer = dftu_utils_test::create_indexer(gz_file, idx_file,
-                                                           mb_to_b(0.5));
-            REQUIRE(indexer != nullptr);
-            dftu_utils_test::build_indexer(*indexer);
-        }
+        fx.build_index(0.5);
 
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
         // Invalid ranges should throw
-        char buffer[1024];
-        dftu_utils_test::expect_error(
-            reader->read(100, 50, buffer, sizeof(buffer)),
-            dftracer::utils::common::ErrorCode::Reader);  // start > end
-        dftu_utils_test::expect_error(
-            reader->read(50, 50, buffer, sizeof(buffer)),
-            dftracer::utils::common::ErrorCode::Reader);  // start == end
+        reader_fixture::check_invalid_byte_ranges(*reader);
     }
 }
 
 TEST_CASE("C++ API - Advanced indexer functionality") {
-    TestEnvironment env;
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
+    reader_fixture::GzipFixture fx;
 
     SUBCASE("Multiple indexer instances for same file") {
-        auto indexer1 =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(1.0));
-        auto indexer2 =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(1.0));
+        auto indexer1 = dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file,
+                                                        mb_to_b(1.0));
+        auto indexer2 = dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file,
+                                                        mb_to_b(1.0));
 
         // Both should work independently
         CHECK_NOTHROW(dftu_utils_test::build_indexer(*indexer1));
@@ -476,23 +365,23 @@ TEST_CASE("C++ API - Advanced indexer functionality") {
 
     SUBCASE("Different checkpoint sizes") {
         auto indexer_small = dftu_utils_test::create_indexer(
-            gz_file, idx_file + "_small", mb_to_b(0.1));
+            fx.gz_file, fx.idx_file + "_small", mb_to_b(0.1));
         auto indexer_large = dftu_utils_test::create_indexer(
-            gz_file, idx_file + "_large", mb_to_b(10.0));
+            fx.gz_file, fx.idx_file + "_large", mb_to_b(10.0));
 
         CHECK_NOTHROW(dftu_utils_test::build_indexer(*indexer_small));
         CHECK_NOTHROW(dftu_utils_test::build_indexer(*indexer_large));
 
         // Both should create valid indices
         CHECK_NOTHROW(dftu_utils_test::ok(
-            ReaderFactory::create(gz_file, idx_file + "_small")));
+            ReaderFactory::create(fx.gz_file, fx.idx_file + "_small")));
         CHECK_NOTHROW(dftu_utils_test::ok(
-            ReaderFactory::create(gz_file, idx_file + "_large")));
+            ReaderFactory::create(fx.gz_file, fx.idx_file + "_large")));
     }
 
     SUBCASE("Indexer state after operations") {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(1.0));
+        auto indexer = dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file,
+                                                       mb_to_b(1.0));
         REQUIRE(indexer != nullptr);
 
         CHECK(indexer->need_rebuild());
@@ -507,58 +396,32 @@ TEST_CASE("C++ API - Advanced indexer functionality") {
 
 TEST_CASE("C++ API - Advanced reader functionality" *
           doctest::test_suite("vg")) {
-    TestEnvironment env;
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
+    reader_fixture::GzipFixture fx;
 
     // Build index first
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-    }
+    fx.build_index(0.5);
 
     SUBCASE("Multiple readers for same file") {
-        auto reader1 =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader1 != nullptr);
-        auto reader2 =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader2 != nullptr);
+        auto reader1 = fx.open_reader();
+        auto reader2 = fx.open_reader();
 
         CHECK(reader1->is_valid());
         CHECK(reader2->is_valid());
 
         // Both should work independently
-        char buffer1[1024], buffer2[1024];
         dstd::String result1, result2;
 
         // Read from first reader [0, 100)
-        std::size_t bytes_read1;
         std::size_t offset1 = 0;
         std::size_t end1 = 100;
-        while (offset1 < end1 &&
-               (bytes_read1 = dftu_utils_test::ok(reader1->read(
-                    offset1, end1, buffer1, sizeof(buffer1)))) > 0) {
-            result1.append(buffer1, bytes_read1);
-            offset1 += bytes_read1;
-        }
+        result1.append(
+            reader_fixture::read_range(*reader1, offset1, end1, 1024));
 
         // Read from second reader [0, 100)
-        std::size_t bytes_read2;
         std::size_t offset2 = 0;
         std::size_t end2 = 100;
-        while (offset2 < end2 &&
-               (bytes_read2 = dftu_utils_test::ok(reader2->read(
-                    offset2, end2, buffer2, sizeof(buffer2)))) > 0) {
-            result2.append(buffer2, bytes_read2);
-            offset2 += bytes_read2;
-        }
+        result2.append(
+            reader_fixture::read_range(*reader2, offset2, end2, 1024));
 
         CHECK(!result1.empty());
         CHECK(!result2.empty());
@@ -569,42 +432,32 @@ TEST_CASE("C++ API - Advanced reader functionality" *
     }
 
     SUBCASE("Reader state consistency") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
         CHECK(reader->is_valid());
-        CHECK(dstd::StringView(reader->archive_path()) == gz_file);
+        CHECK(dstd::StringView(reader->archive_path()) == fx.gz_file);
 
         std::size_t max_bytes = reader->max_bytes();
         CHECK(max_bytes > 0);
 
         // Multiple calls should return same value
         CHECK(reader->max_bytes() == max_bytes);
-        CHECK(dstd::StringView(reader->archive_path()) == gz_file);
+        CHECK(dstd::StringView(reader->archive_path()) == fx.gz_file);
         CHECK(reader->is_valid());
     }
 
     SUBCASE("Various read patterns") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
         std::size_t max_bytes = reader->max_bytes();
 
-        char buffer[2048];
         dstd::String result;
 
         // Small reads [0, 10)
         result.clear();
-        std::size_t bytes_read;
         std::size_t offset = 0;
         std::size_t end = 10;
-        while (offset < end &&
-               (bytes_read = dftu_utils_test::ok(reader->read_line_bytes(
-                    offset, end, buffer, sizeof(buffer)))) > 0) {
-            result.append(buffer, bytes_read);
-            offset += bytes_read;
-        }
+        result.append(
+            reader_fixture::read_line_bytes_range(*reader, offset, end, 2048));
         // Small reads should return no data
         CHECK(result.size() == 0);
 
@@ -613,12 +466,8 @@ TEST_CASE("C++ API - Advanced reader functionality" *
             result.clear();
             offset = 100;
             end = 1000;
-            while (offset < end &&
-                   (bytes_read = dftu_utils_test::ok(reader->read_line_bytes(
-                        offset, end, buffer, sizeof(buffer)))) > 0) {
-                result.append(buffer, bytes_read);
-                offset += bytes_read;
-            }
+            result.append(reader_fixture::read_line_bytes_range(*reader, offset,
+                                                                end, 2048));
             CHECK(result.size() <= 900);
         }
 
@@ -627,49 +476,34 @@ TEST_CASE("C++ API - Advanced reader functionality" *
             result.clear();
             offset = 1000;
             end = 10000;
-            while (offset < end &&
-                   (bytes_read = dftu_utils_test::ok(reader->read_line_bytes(
-                        offset, end, buffer, sizeof(buffer)))) > 0) {
-                result.append(buffer, bytes_read);
-                offset += bytes_read;
-            }
+            result.append(reader_fixture::read_line_bytes_range(*reader, offset,
+                                                                end, 2048));
             CHECK(result.size() >= 9000);
         }
     }
 
     SUBCASE("Boundary conditions") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
         std::size_t max_bytes = reader->max_bytes();
 
         char buffer[1024];
         dstd::String result;
-        std::size_t bytes_read;
 
         if (max_bytes > 100) {
             // Read near the end of file [max_bytes - 50, max_bytes)
             result.clear();
             std::size_t offset = max_bytes - 50;
             std::size_t end = max_bytes;
-            while (offset < end &&
-                   (bytes_read = dftu_utils_test::ok(reader->read(
-                        offset, end, buffer, sizeof(buffer)))) > 0) {
-                result.append(buffer, bytes_read);
-                offset += bytes_read;
-            }
+            result.append(
+                reader_fixture::read_range(*reader, offset, end, 1024));
             CHECK(result.size() > 0);
 
             // Read at exact boundaries [0, 1)
             result.clear();
             offset = 0;
             end = 1;
-            while (offset < end &&
-                   (bytes_read = dftu_utils_test::ok(reader->read(
-                        offset, end, buffer, sizeof(buffer)))) > 0) {
-                result.append(buffer, bytes_read);
-                offset += bytes_read;
-            }
+            result.append(
+                reader_fixture::read_range(*reader, offset, end, 1024));
             CHECK(result.size() <= 1);
         }
 
@@ -682,41 +516,22 @@ TEST_CASE("C++ API - Advanced reader functionality" *
 }
 
 TEST_CASE("C++ API - JSON boundary detection") {
-    TestEnvironment env(valgrind_scale(1000, 10));
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
+    reader_fixture::GzipFixture fx(valgrind_scale(1000, 10));
 
     // Build index first
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-    }
+    fx.build_index(0.5);
 
     // Create reader
-    auto reader = dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-    REQUIRE(reader != nullptr);
+    auto reader = fx.open_reader();
 
     SUBCASE("Small range should provide minimum requested bytes") {
         // Request 100 bytes - should get AT LEAST 100 bytes due to boundary
         // extension
-        char buffer[2048];
-        dstd::String content;
-        std::size_t bytes_read;
         std::size_t offset = 0;
         std::size_t end = 100;
 
-        while (offset < end &&
-               (bytes_read = dftu_utils_test::ok(reader->read_line_bytes(
-                    offset, end, buffer, sizeof(buffer)))) > 0) {
-            content.append(buffer, bytes_read);
-            offset += bytes_read;
-        }
+        dstd::String content =
+            reader_fixture::read_line_bytes_range(*reader, offset, end, 2048);
 
         CHECK(content.size() <= 100);  // Should get at least what was requested
 
@@ -734,18 +549,11 @@ TEST_CASE("C++ API - JSON boundary detection") {
 
     SUBCASE("Output should not cut off in middle of JSON") {
         // Request 500 bytes - this should not cut off mid-JSON
-        char buffer[2048];
-        dstd::String content;
-        std::size_t bytes_read;
         std::size_t offset = 0;
         std::size_t end = 500;
 
-        while (offset < end &&
-               (bytes_read = dftu_utils_test::ok(reader->read_line_bytes(
-                    offset, end, buffer, sizeof(buffer)))) > 0) {
-            content.append(buffer, bytes_read);
-            offset += bytes_read;
-        }
+        dstd::String content =
+            reader_fixture::read_line_bytes_range(*reader, offset, end, 2048);
 
         CHECK(content.size() <= 500);
 
@@ -770,18 +578,11 @@ TEST_CASE("C++ API - JSON boundary detection") {
         std::size_t segment_size = 200;
 
         for (int i = 0; i < 5; ++i) {
-            char buffer[2048];
-            dstd::String content;
-            std::size_t bytes_read;
             std::size_t offset = current_pos;
             std::size_t end = current_pos + segment_size;
 
-            while (offset < end &&
-                   (bytes_read = dftu_utils_test::ok(reader->read_line_bytes(
-                        offset, end, buffer, sizeof(buffer)))) > 0) {
-                content.append(buffer, bytes_read);
-                offset += bytes_read;
-            }
+            dstd::String content = reader_fixture::read_line_bytes_range(
+                *reader, offset, end, 2048);
 
             segments.push_back(content);
 
@@ -791,10 +592,7 @@ TEST_CASE("C++ API - JSON boundary detection") {
 
             // Verify all lines in segment are complete (no partial lines in
             // middle)
-            std::size_t newline_count = 0;
-            for (char c : content) {
-                if (c == '\n') newline_count++;
-            }
+            std::size_t newline_count = stream_helpers::newline_count(content);
             CHECK(newline_count > 0);  // Should have at least one complete line
 
             current_pos += segment_size;
@@ -816,43 +614,27 @@ TEST_CASE("C++ API - JSON boundary detection") {
 
 TEST_CASE("C++ API - Regression and stress tests") {
     SUBCASE("Large file handling") {
-        TestEnvironment env(valgrind_scale(10000, 5));
-        REQUIRE(env.is_valid());
-
-        dstd::String gz_file = env.create_test_gzip_file();
-        REQUIRE(!gz_file.empty());
-
-        dstd::String idx_file = env.get_index_path(gz_file);
+        reader_fixture::GzipFixture fx(valgrind_scale(10000, 5));
 
         // Build index
         {
-            auto indexer = dftu_utils_test::create_indexer(gz_file, idx_file,
-                                                           mb_to_b(1.0));
+            auto indexer = dftu_utils_test::create_indexer(
+                fx.gz_file, fx.idx_file, mb_to_b(1.0));
             REQUIRE(indexer != nullptr);
             CHECK_NOTHROW(dftu_utils_test::build_indexer(*indexer));
         }
 
         // Test large reads
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
         std::size_t max_bytes = reader->max_bytes();
         CHECK(max_bytes > 10000);  // Should be a large file
 
         // Read large chunks [1000, 50000)
         if (max_bytes > 50000) {
-            char buffer[4096];
-            dstd::String content;
-
-            std::size_t bytes_read;
             std::size_t offset = 1000;
             std::size_t end = 50000;
-            while (offset < end &&
-                   (bytes_read = dftu_utils_test::ok(reader->read_line_bytes(
-                        offset, end, buffer, sizeof(buffer)))) > 0) {
-                content.append(buffer, bytes_read);
-                offset += bytes_read;
-            }
+            dstd::String content = reader_fixture::read_line_bytes_range(
+                *reader, offset, end, 4096);
 
             // Check data integrity instead of strict size limits
             CHECK(!content.empty());
@@ -865,10 +647,7 @@ TEST_CASE("C++ API - Regression and stress tests") {
                   60000);  // But not excessive (prevents major overlaps)
 
             // Count complete lines
-            std::size_t line_count = 0;
-            for (char c : content) {
-                if (c == '\n') line_count++;
-            }
+            std::size_t line_count = stream_helpers::newline_count(content);
             CHECK(line_count > 0);
         }
     }
@@ -911,23 +690,13 @@ TEST_CASE("C++ API - Regression and stress tests") {
         }
 
         // Create reader
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = reader_fixture::open_reader(gz_file, idx_file);
 
         SUBCASE("Original failing case: 0 to 10000 bytes") {
-            char buffer[4096];
-            dstd::String content;
-
-            std::size_t bytes_read;
             std::size_t offset = 0;
             std::size_t end = 10000;
-            while (offset < end &&
-                   (bytes_read = dftu_utils_test::ok(reader->read_line_bytes(
-                        offset, end, buffer, sizeof(buffer)))) > 0) {
-                content.append(buffer, bytes_read);
-                offset += bytes_read;
-            }
+            dstd::String content = reader_fixture::read_line_bytes_range(
+                *reader, offset, end, 4096);
 
             CHECK(content.size() <= 10000);
 
@@ -946,18 +715,11 @@ TEST_CASE("C++ API - Regression and stress tests") {
 
         SUBCASE("Small range minimum bytes check") {
             // This was returning only 44 bytes instead of at least 100
-            char buffer[2048];
-            dstd::String content;
 
-            std::size_t bytes_read;
             std::size_t offset = 0;
             std::size_t end = 100;
-            while (offset < end &&
-                   (bytes_read = dftu_utils_test::ok(reader->read_line_bytes(
-                        offset, end, buffer, sizeof(buffer)))) > 0) {
-                content.append(buffer, bytes_read);
-                offset += bytes_read;
-            }
+            dstd::String content = reader_fixture::read_line_bytes_range(
+                *reader, offset, end, 2048);
 
             CHECK(content.size() <=
                   100);  // This was the main bug - was only 44 bytes
@@ -974,41 +736,22 @@ TEST_CASE("C++ API - Regression and stress tests") {
 }
 
 TEST_CASE("C++ Reader - Raw reading functionality") {
-    TestEnvironment env;
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
+    reader_fixture::GzipFixture fx;
 
     // Build index first
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-    }
+    fx.build_index(0.5);
 
     SUBCASE("Basic raw read functionality") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
         // Read using raw API
         const std::size_t buffer_size = 1024;
-        char buffer[1024];
-        dstd::String raw_result;
 
         // Stream raw data until no more available [0, 50)
-        std::size_t bytes_read;
         std::size_t offset = 0;
         std::size_t end = 50;
-        while (offset < end && (bytes_read = dftu_utils_test::ok(reader->read(
-                                    offset, end, buffer, buffer_size))) > 0) {
-            raw_result.append(buffer, bytes_read);
-            offset += bytes_read;
-        }
+        dstd::String raw_result =
+            reader_fixture::read_range(*reader, offset, end, buffer_size);
 
         CHECK(raw_result.size() >= 50);
         CHECK(!raw_result.empty());
@@ -1020,38 +763,23 @@ TEST_CASE("C++ Reader - Raw reading functionality") {
     }
 
     SUBCASE("Compare raw vs regular read") {
-        auto reader1 =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader1 != nullptr);
-        auto reader2 =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader2 != nullptr);
+        auto reader1 = fx.open_reader();
+        auto reader2 = fx.open_reader();
 
         const std::size_t buffer_size = 1024;
-        char buffer1[1024], buffer2[1024];
         dstd::String raw_result, regular_result;
 
         // Raw read (new default behavior) [0, 100)
-        std::size_t bytes_read1;
         std::size_t offset1 = 0;
         std::size_t end1 = 100;
-        while (offset1 < end1 &&
-               (bytes_read1 = dftu_utils_test::ok(
-                    reader1->read(offset1, end1, buffer1, buffer_size))) > 0) {
-            raw_result.append(buffer1, bytes_read1);
-            offset1 += bytes_read1;
-        }
+        raw_result.append(
+            reader_fixture::read_range(*reader1, offset1, end1, buffer_size));
 
         // Line bytes read (old read behavior) [0, 100)
-        std::size_t bytes_read2;
         std::size_t offset2 = 0;
         std::size_t end2 = 100;
-        while (offset2 < end2 &&
-               (bytes_read2 = dftu_utils_test::ok(reader2->read_line_bytes(
-                    offset2, end2, buffer2, buffer_size))) > 0) {
-            regular_result.append(buffer2, bytes_read2);
-            offset2 += bytes_read2;
-        }
+        regular_result.append(reader_fixture::read_line_bytes_range(
+            *reader2, offset2, end2, buffer_size));
 
         // Raw read should be closer to requested size (100 bytes)
         CHECK(raw_result.size() == 100);
@@ -1074,37 +802,24 @@ TEST_CASE("C++ Reader - Raw reading functionality") {
     }
 
     SUBCASE("Raw read with different overloads") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
         const std::size_t buffer_size = 512;
-        char buffer1[512], buffer2[512];
         dstd::String result1, result2;
 
         // Test explicit gz_path overload [0, 75)
-        std::size_t bytes_read1;
         std::size_t offset1 = 0;
         std::size_t end1 = 75;
-        while (offset1 < end1 &&
-               (bytes_read1 = dftu_utils_test::ok(
-                    reader->read(offset1, end1, buffer1, buffer_size))) > 0) {
-            result1.append(buffer1, bytes_read1);
-            offset1 += bytes_read1;
-        }
+        result1.append(
+            reader_fixture::read_range(*reader, offset1, end1, buffer_size));
 
         reader->reset();
 
         // Test stored gz_path overload [0, 75)
-        std::size_t bytes_read2;
         std::size_t offset2 = 0;
         std::size_t end2 = 75;
-        while (offset2 < end2 &&
-               (bytes_read2 = dftu_utils_test::ok(
-                    reader->read(offset2, end2, buffer2, buffer_size))) > 0) {
-            result2.append(buffer2, bytes_read2);
-            offset2 += bytes_read2;
-        }
+        result2.append(
+            reader_fixture::read_range(*reader, offset2, end2, buffer_size));
 
         // Both should return identical results
         CHECK(result1.size() == 75);
@@ -1113,9 +828,7 @@ TEST_CASE("C++ Reader - Raw reading functionality") {
     }
 
     SUBCASE("Raw read edge cases") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
         std::size_t max_bytes = reader->max_bytes();
 
         char buffer[1024];
@@ -1123,15 +836,9 @@ TEST_CASE("C++ Reader - Raw reading functionality") {
 
         // Single byte read [0, 1)
         result.clear();
-        std::size_t bytes_read;
         std::size_t offset = 0;
         std::size_t end = 1;
-        while (offset < end &&
-               (bytes_read = dftu_utils_test::ok(
-                    reader->read(offset, end, buffer, sizeof(buffer)))) > 0) {
-            result.append(buffer, bytes_read);
-            offset += bytes_read;
-        }
+        result.append(reader_fixture::read_range(*reader, offset, end, 1024));
         CHECK(result.size() == 1);
 
         // Read near end of file [max_bytes - 10, max_bytes - 1)
@@ -1139,12 +846,8 @@ TEST_CASE("C++ Reader - Raw reading functionality") {
             result.clear();
             offset = max_bytes - 10;
             end = max_bytes - 1;
-            while (offset < end &&
-                   (bytes_read = dftu_utils_test::ok(reader->read(
-                        offset, end, buffer, sizeof(buffer)))) > 0) {
-                result.append(buffer, bytes_read);
-                offset += bytes_read;
-            }
+            result.append(
+                reader_fixture::read_range(*reader, offset, end, 1024));
             CHECK(result.size() == 9);
         }
 
@@ -1158,9 +861,7 @@ TEST_CASE("C++ Reader - Raw reading functionality") {
     }
 
     SUBCASE("Raw read with small buffer") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
         // Use very small buffer to test streaming behavior
         const std::size_t small_buffer_size = 16;
@@ -1187,12 +888,8 @@ TEST_CASE("C++ Reader - Raw reading functionality") {
     }
 
     SUBCASE("Raw read multiple ranges") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
         std::size_t max_bytes = reader->max_bytes();
-
-        char buffer[1024];
 
         // Read multiple non-overlapping ranges
         dstd::Vector<dstd::String> segments;
@@ -1201,16 +898,10 @@ TEST_CASE("C++ Reader - Raw reading functionality") {
 
         for (const auto& range : ranges) {
             if (range.second <= max_bytes) {
-                dstd::String segment;
-                std::size_t bytes_read;
                 std::size_t offset = range.first;
                 std::size_t end = range.second;
-                while (offset < end &&
-                       (bytes_read = dftu_utils_test::ok(reader->read(
-                            offset, end, buffer, sizeof(buffer)))) > 0) {
-                    segment.append(buffer, bytes_read);
-                    offset += bytes_read;
-                }
+                dstd::String segment =
+                    reader_fixture::read_range(*reader, offset, end, 1024);
 
                 CHECK(segment.size() >= (range.second - range.first));
                 segments.push_back(segment);
@@ -1224,37 +915,18 @@ TEST_CASE("C++ Reader - Raw reading functionality") {
     }
 
     SUBCASE("Full file read comparison: raw vs JSON-boundary aware") {
-        auto reader1 =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader1 != nullptr);
-        auto reader2 =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader2 != nullptr);
+        auto reader1 = fx.open_reader();
+        auto reader2 = fx.open_reader();
 
         std::size_t max_bytes = reader1->max_bytes();
-        char buffer[4096];
 
         // Read entire file with raw API [0, max_bytes)
-        dstd::String raw_content;
-        std::size_t bytes_read1;
-        std::size_t offset1 = 0;
-        while (offset1 < max_bytes &&
-               (bytes_read1 = dftu_utils_test::ok(reader1->read(
-                    offset1, max_bytes, buffer, sizeof(buffer)))) > 0) {
-            raw_content.append(buffer, bytes_read1);
-            offset1 += bytes_read1;
-        }
+        dstd::String raw_content =
+            reader_fixture::read_range(*reader1, 0, max_bytes, 4096);
 
         // Read entire file with line-boundary aware API [0, max_bytes)
-        dstd::String json_content;
-        std::size_t bytes_read2;
-        std::size_t offset2 = 0;
-        while (offset2 < max_bytes &&
-               (bytes_read2 = dftu_utils_test::ok(reader2->read_line_bytes(
-                    offset2, max_bytes, buffer, sizeof(buffer)))) > 0) {
-            json_content.append(buffer, bytes_read2);
-            offset2 += bytes_read2;
-        }
+        dstd::String json_content =
+            reader_fixture::read_line_bytes_range(*reader2, 0, max_bytes, 4096);
 
         // Both should read the entire file
         CHECK(raw_content.size() == max_bytes);
@@ -1299,18 +971,12 @@ TEST_CASE("C++ Reader - Raw reading functionality") {
 
 TEST_CASE("C++ Reader - Line reading functionality" *
           doctest::test_suite("vg")) {
-    TestEnvironment env(valgrind_scale(10000, 10));
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
+    reader_fixture::GzipFixture fx(valgrind_scale(10000, 10));
 
     // Build index first with smaller chunk size to force checkpoint creation
     {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.1));
+        auto indexer = dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file,
+                                                       mb_to_b(0.1));
         dftu_utils_test::build_indexer(*indexer);
 
         // Verify the indexer has line counts and members
@@ -1331,29 +997,16 @@ TEST_CASE("C++ Reader - Line reading functionality" *
     }
 
     SUBCASE("Basic line reading functionality") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
-        // Read first 5 lines
-        dstd::String result = dftu_utils_test::ok(reader->read_lines(1, 5));
-        CHECK(!result.empty());
-
-        // Count newlines to verify we got the right number of lines
-        std::size_t line_count = 0;
-        for (char c : result) {
-            if (c == '\n') line_count++;
-        }
-        CHECK(line_count == 5);  // Should have exactly 5 lines
+        dstd::String result = read_counted_lines(*reader, 1, 5);
 
         // Verify it starts with expected pattern (actual test data format)
         CHECK(result.find("\"id\": 1") != dstd::String::npos);
     }
 
     SUBCASE("Line reading accuracy - specific line numbers") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
         // Test specific line numbers that should contain predictable content
         for (std::size_t line_num :
@@ -1368,30 +1021,15 @@ TEST_CASE("C++ Reader - Line reading functionality" *
             CHECK(result.find(expected_pattern) != dstd::String::npos);
 
             // Should have exactly one line
-            std::size_t line_count = 0;
-            for (char c : result) {
-                if (c == '\n') line_count++;
-            }
+            std::size_t line_count = stream_helpers::newline_count(result);
             CHECK(line_count == 1);
         }
     }
 
     SUBCASE("Line range reading") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
-        // Read line range 10-15 (6 lines total)
-        dstd::String result = dftu_utils_test::ok(reader->read_lines(10, 15));
-        CHECK(!result.empty());
-
-        // Count lines
-        std::size_t line_count = 0;
-        for (char c : result) {
-            if (c == '\n') line_count++;
-        }
-        CHECK(line_count ==
-              6);  // Should have exactly 6 lines (10, 11, 12, 13, 14, 15)
+        dstd::String result = read_counted_lines(*reader, 10, 15);
 
         // Should start with line 10 and end with line 15
         CHECK(result.find("\"id\": 10") != dstd::String::npos);
@@ -1403,9 +1041,7 @@ TEST_CASE("C++ Reader - Line reading functionality" *
     }
 
     SUBCASE("Line reading consistency with sed behavior") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
         // Test that our line numbering matches sed's 1-based numbering
         // Line 1 should contain id: 1, line 2 should contain id: 2, etc.
@@ -1417,9 +1053,7 @@ TEST_CASE("C++ Reader - Line reading functionality" *
     }
 
     SUBCASE("Error handling for invalid line numbers") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
         // 0-based line numbers should throw (we use 1-based)
         dftu_utils_test::expect_error(
@@ -1436,27 +1070,15 @@ TEST_CASE("C++ Reader - Line reading functionality" *
     }
 
     SUBCASE("Large line ranges") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
         // Get number of lines from indexer
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.1));
+        auto indexer = dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file,
+                                                       mb_to_b(0.1));
         std::size_t total_line_count = indexer->line_count();
 
         if (total_line_count > 100) {
-            // Read a large range
-            dstd::String result =
-                dftu_utils_test::ok(reader->read_lines(1, 100));
-            CHECK(!result.empty());
-
-            // Count lines
-            std::size_t line_count = 0;
-            for (char c : result) {
-                if (c == '\n') line_count++;
-            }
-            CHECK(line_count == 100);
+            dstd::String result = read_counted_lines(*reader, 1, 100);
 
             // Should start with line 1 and end with line 100
             CHECK(result.find("\"id\": 1") != dstd::String::npos);
@@ -1465,13 +1087,11 @@ TEST_CASE("C++ Reader - Line reading functionality" *
     }
 
     SUBCASE("Line reading near file boundaries") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
         // Get number of lines from indexer
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.1));
+        auto indexer = dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file,
+                                                       mb_to_b(0.1));
         std::size_t total_lines = indexer->line_count();
 
         if (total_lines > 10) {
@@ -1483,22 +1103,17 @@ TEST_CASE("C++ Reader - Line reading functionality" *
 
             // Should have exactly 6 lines (start_line through total_lines
             // inclusive)
-            std::size_t line_count = 0;
-            for (char c : result) {
-                if (c == '\n') line_count++;
-            }
+            std::size_t line_count = stream_helpers::newline_count(result);
             CHECK(line_count == 6);
         }
     }
 
     SUBCASE("Single line reads at various positions") {
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
 
         // Get number of lines from indexer
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.1));
+        auto indexer = dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file,
+                                                       mb_to_b(0.1));
         std::size_t total_lines = indexer->line_count();
 
         // Test single line reads at different positions
@@ -1512,10 +1127,7 @@ TEST_CASE("C++ Reader - Line reading functionality" *
                 CHECK(!result.empty());
 
                 // Should have exactly one line
-                std::size_t line_count = 0;
-                for (char c : result) {
-                    if (c == '\n') line_count++;
-                }
+                std::size_t line_count = stream_helpers::newline_count(result);
                 CHECK(line_count == 1);
 
                 // Should contain the expected id pattern
@@ -1528,22 +1140,17 @@ TEST_CASE("C++ Reader - Line reading functionality" *
 }
 
 TEST_CASE("C++ Advanced Functions - Error Paths and Edge Cases") {
-    TestEnvironment env(valgrind_scale(1000, 10));
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
+    reader_fixture::GzipFixture fx(valgrind_scale(1000, 10));
 
     SUBCASE("Indexer with various checkpoint sizes") {
         for (double ckpt_size_mb : {0.1, 0.5, 1.0, 2.0, 5.0}) {
             std::size_t ckpt_size = mb_to_b(ckpt_size_mb);
             auto indexer = dftu_utils_test::create_indexer(
-                gz_file, idx_file + dstd::to_string(ckpt_size_mb), ckpt_size);
+                fx.gz_file, fx.idx_file + dstd::to_string(ckpt_size_mb),
+                ckpt_size);
             CHECK_NOTHROW(dftu_utils_test::build_indexer(*indexer));
             CHECK(indexer->checkpoint_size() <= ckpt_size);
-            dstd::fs::remove(idx_file + dstd::to_string(ckpt_size_mb))
+            dstd::fs::remove(fx.idx_file + dstd::to_string(ckpt_size_mb))
                 .discard();
         }
     }
@@ -1551,14 +1158,12 @@ TEST_CASE("C++ Advanced Functions - Error Paths and Edge Cases") {
     SUBCASE("Reader with different range sizes to trigger various code paths") {
         // Build index first
         {
-            auto indexer = dftu_utils_test::create_indexer(gz_file, idx_file,
-                                                           mb_to_b(0.1));
+            auto indexer = dftu_utils_test::create_indexer(
+                fx.gz_file, fx.idx_file, mb_to_b(0.1));
             dftu_utils_test::build_indexer(*indexer);
         }
 
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
         std::size_t max_bytes = reader->max_bytes();
 
         // Test various range sizes to trigger different internal paths
@@ -1575,17 +1180,8 @@ TEST_CASE("C++ Advanced Functions - Error Paths and Edge Cases") {
             std::size_t start = range.first;
             std::size_t end = range.second;
             if (end <= max_bytes) {
-                char buffer[2048];
-                dstd::String result;
-
-                std::size_t bytes_read;
-                std::size_t offset = start;
-                while (offset < end &&
-                       (bytes_read = dftu_utils_test::ok(reader->read(
-                            offset, end, buffer, sizeof(buffer)))) > 0) {
-                    result.append(buffer, bytes_read);
-                    offset += bytes_read;
-                }
+                dstd::String result =
+                    reader_fixture::read_range(*reader, start, end, 2048);
 
                 CHECK(result.size() <= (end - start));
             }
@@ -1594,13 +1190,13 @@ TEST_CASE("C++ Advanced Functions - Error Paths and Edge Cases") {
 
     SUBCASE("Force rebuild scenarios") {
         // Test force rebuild functionality
-        auto indexer1 = dftu_utils_test::create_indexer(gz_file, idx_file,
+        auto indexer1 = dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file,
                                                         mb_to_b(1.0), false);
         dftu_utils_test::build_indexer(*indexer1);
         CHECK_FALSE(indexer1->need_rebuild());
 
         // Force rebuild should rebuild even if not needed
-        auto indexer2 = dftu_utils_test::create_indexer(gz_file, idx_file,
+        auto indexer2 = dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file,
                                                         mb_to_b(1.0), true);
         // Force rebuild affects behavior during construction/build
         CHECK_NOTHROW(dftu_utils_test::build_indexer(
@@ -1613,35 +1209,22 @@ TEST_CASE("C++ Advanced Functions - Error Paths and Edge Cases") {
 
     SUBCASE("Multiple readers on same index") {
         // Build index once
-        {
-            auto indexer = dftu_utils_test::create_indexer(gz_file, idx_file,
-                                                           mb_to_b(1.0));
-            REQUIRE(indexer != nullptr);
-            dftu_utils_test::build_indexer(*indexer);
-        }
+        fx.build_index(1.0);
 
         // Create multiple readers
         dstd::Vector<dstd::SharedPtr<Reader>> readers;
         for (int i = 0; i < 5; ++i) {
-            readers.push_back(
-                dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file)));
+            readers.push_back(dftu_utils_test::ok(
+                ReaderFactory::create(fx.gz_file, fx.idx_file)));
             CHECK(readers.back()->is_valid());
         }
 
         // All should be able to read simultaneously [0, 50)
         for (auto& reader : readers) {
-            char buffer[1024];
-            dstd::String result;
-
-            std::size_t bytes_read;
             std::size_t offset = 0;
             std::size_t end = 50;
-            while (offset < end &&
-                   (bytes_read = dftu_utils_test::ok(reader->read(
-                        offset, end, buffer, sizeof(buffer)))) > 0) {
-                result.append(buffer, bytes_read);
-                offset += bytes_read;
-            }
+            dstd::String result =
+                reader_fixture::read_range(*reader, offset, end, 1024);
 
             CHECK(result.size() <= 50);
         }
@@ -1649,33 +1232,20 @@ TEST_CASE("C++ Advanced Functions - Error Paths and Edge Cases") {
 
     SUBCASE("Edge case: Reading near file boundaries") {
         // Build index
-        {
-            auto indexer = dftu_utils_test::create_indexer(gz_file, idx_file,
-                                                           mb_to_b(0.5));
-            REQUIRE(indexer != nullptr);
-            dftu_utils_test::build_indexer(*indexer);
-        }
+        fx.build_index(0.5);
 
-        auto reader =
-            dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
         std::size_t max_bytes = reader->max_bytes();
 
         if (max_bytes > 10) {
-            char buffer[1024];
             dstd::String result;
-            std::size_t bytes_read;
 
             // Read from near the end [max_bytes - 100, max_bytes - 1)
             result.clear();
             std::size_t offset = max_bytes - 100;
             std::size_t end = max_bytes - 1;
-            while (offset < end &&
-                   (bytes_read = dftu_utils_test::ok(reader->read(
-                        offset, end, buffer, sizeof(buffer)))) > 0) {
-                result.append(buffer, bytes_read);
-                offset += bytes_read;
-            }
+            result.append(
+                reader_fixture::read_range(*reader, offset, end, 1024));
             CHECK(result.size() <= 100);
 
             // Read the very last byte [max_bytes - 1, max_bytes)
@@ -1683,12 +1253,8 @@ TEST_CASE("C++ Advanced Functions - Error Paths and Edge Cases") {
                 result.clear();
                 offset = max_bytes - 1;
                 end = max_bytes;
-                while (offset < end &&
-                       (bytes_read = dftu_utils_test::ok(reader->read(
-                            offset, end, buffer, sizeof(buffer)))) > 0) {
-                    result.append(buffer, bytes_read);
-                    offset += bytes_read;
-                }
+                result.append(
+                    reader_fixture::read_range(*reader, offset, end, 1024));
                 CHECK(result.size() <= 1);
             }
         }
@@ -1713,32 +1279,22 @@ TEST_CASE("C++ Advanced Functions - Error Paths and Edge Cases") {
 
         // Read various large ranges
         if (max_bytes > 1000) {
-            char buffer[2048];
             dstd::String result;
-            std::size_t bytes_read;
 
             // First range [0, 1000)
             result.clear();
             std::size_t offset = 0;
             std::size_t end = 1000;
-            while (offset < end &&
-                   (bytes_read = dftu_utils_test::ok(reader->read(
-                        offset, end, buffer, sizeof(buffer)))) > 0) {
-                result.append(buffer, bytes_read);
-                offset += bytes_read;
-            }
+            result.append(
+                reader_fixture::read_range(*reader, offset, end, 2048));
             CHECK(result.size() <= 1000);
 
             // Second range [500, 1500)
             result.clear();
             offset = 500;
             end = 1500;
-            while (offset < end &&
-                   (bytes_read = dftu_utils_test::ok(reader->read(
-                        offset, end, buffer, sizeof(buffer)))) > 0) {
-                result.append(buffer, bytes_read);
-                offset += bytes_read;
-            }
+            result.append(
+                reader_fixture::read_range(*reader, offset, end, 2048));
             CHECK(result.size() <= 1000);
         }
     }

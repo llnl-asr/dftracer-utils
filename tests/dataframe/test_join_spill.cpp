@@ -3,6 +3,7 @@
 // and gives the rows of the in-memory join, checked against a nested loop.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/grace_join.h>
@@ -67,12 +68,12 @@ DataFrame frame_of(const Table& t, dstd::StringView key,
         k.push_back(t.key[i].value_or(0));
         if (t.key[i]) bits[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
     }
-    DataFrame f;
-    f.names = dstd::make_shared_strings({key, value});
-    f.columns.push_back(Series::flat_i64(
-        k.data(), static_cast<std::int64_t>(k.size()), bits.data()));
-    f.columns.push_back(Series::flat_i64(
-        t.value.data(), static_cast<std::int64_t>(t.value.size())));
+    DataFrame f = test_types::frame(
+        {dstd::String(key), dstd::String(value)},
+        Series::flat_i64(k.data(), static_cast<std::int64_t>(k.size()),
+                         bits.data()),
+        Series::flat_i64(t.value.data(),
+                         static_cast<std::int64_t>(t.value.size())));
     return f;
 }
 
@@ -185,21 +186,27 @@ constexpr int LARGEST_BUDGET = 4096;
 constexpr int RIGHT_ROWS = 3 * LARGEST_BUDGET / 16;
 constexpr int LEFT_ROWS = RIGHT_ROWS / 4;
 
-// Left rows over null keys, key 3 and a few others; right rows in which the
-// value is a function of the key (a lookup needs that), key 3 holding most.
-void block_tables(Table& l, Table& r) {
+// Left rows over null keys, key 3 and a few others, and right keys of the same
+// kind with key 3 holding most. The right values are left to the caller.
+void block_keys(Table& l, Table& r) {
     for (int i = 0; i < LEFT_ROWS; ++i) {
         l.key.push_back(i % 7 == 0   ? Cell()
                         : i % 3 == 0 ? Cell(i % 11)
                                      : Cell(3));
         l.value.push_back(i);
     }
-    for (int i = 0; i < RIGHT_ROWS; ++i) {
+    for (int i = 0; i < RIGHT_ROWS; ++i)
         r.key.push_back(i % 13 == 0  ? Cell()
                         : i % 9 == 0 ? Cell(i % 17)
                                      : Cell(3));
-        r.value.push_back(r.key.back() ? *r.key.back() * 10 : i);
-    }
+}
+
+// As block_keys, with right values that are a function of the key (a lookup
+// needs that).
+void block_tables(Table& l, Table& r) {
+    block_keys(l, r);
+    for (int i = 0; i < RIGHT_ROWS; ++i)
+        r.value.push_back(r.key[i] ? *r.key[i] * 10 : i);
 }
 
 dstd::String error_of(const DataFrame& l, const DataFrame& r, JoinHow how,
@@ -251,18 +258,8 @@ TEST_SUITE("join spill") {
     TEST_CASE(
         "one key that most rows of both sides hold joins block by block") {
         Table l, r;
-        for (int i = 0; i < LEFT_ROWS; ++i) {
-            l.key.push_back(i % 7 == 0   ? Cell()
-                            : i % 3 == 0 ? Cell(i % 11)
-                                         : Cell(3));
-            l.value.push_back(i);
-        }
-        for (int i = 0; i < RIGHT_ROWS; ++i) {
-            r.key.push_back(i % 13 == 0  ? Cell()
-                            : i % 9 == 0 ? Cell(i % 17)
-                                         : Cell(3));
-            r.value.push_back(i * 10);
-        }
+        block_keys(l, r);
+        for (int i = 0; i < RIGHT_ROWS; ++i) r.value.push_back(i * 10);
         const DataFrame lf = frame_of(l, "lk", "lv");
         const DataFrame rf = frame_of(r, "rk", "rv");
         for (const JoinHow how : HOWS)
@@ -388,13 +385,11 @@ TEST_SUITE("join spill") {
             rk.push_back(static_cast<double>(j));
             rv.push_back(j * 7);
         }
-        DataFrame l;
-        l.names = dstd::make_shared_strings({"lk"});
-        l.columns.push_back(Series::flat_i64(lk.data(), 600));
-        DataFrame r;
-        r.names = dstd::make_shared_strings({"rk", "rv"});
-        r.columns.push_back(Series::flat_f64(rk.data(), 400));
-        r.columns.push_back(Series::flat_i64(rv.data(), 400));
+        DataFrame l =
+            test_types::frame({"lk"}, Series::flat_i64(lk.data(), 600));
+        DataFrame r =
+            test_types::frame({"rk", "rv"}, Series::flat_f64(rk.data(), 400),
+                              Series::flat_i64(rv.data(), 400));
         const auto plain = [&](std::uint64_t budget) {
             return rows_of(join(l, r, JoinHow::Lookup, budget));
         };
@@ -412,13 +407,10 @@ TEST_SUITE("join spill") {
             rk.push_back(j);
             rv.push_back(dstd::fmt<"v{}">(j));
         }
-        DataFrame l;
-        l.names = dstd::make_shared_strings({"lk"});
-        l.columns.push_back(Series::flat_i64(lk.data(), 1000));
-        DataFrame r;
-        r.names = dstd::make_shared_strings({"rk", "rv"});
-        r.columns.push_back(Series::flat_i64(rk.data(), 40));
-        r.columns.push_back(Series::strings(rv));
+        DataFrame l =
+            test_types::frame({"lk"}, Series::flat_i64(lk.data(), 1000));
+        DataFrame r = test_types::frame(
+            {"rk", "rv"}, Series::flat_i64(rk.data(), 40), Series::strings(rv));
         const DataFrame out = join(l, r, JoinHow::Lookup, 64);
         REQUIRE(out.num_rows() == 1000);
         const Series k = out.column("lk").materialize();

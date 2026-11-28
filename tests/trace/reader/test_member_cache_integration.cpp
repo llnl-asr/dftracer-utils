@@ -19,62 +19,27 @@
 #include <generator_ok.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
+#include <trace/gzip_member_helpers.h>
+#include <trace/reader/member_cache_helpers.h>
 
 #include <cstdint>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::trace::index::build;
+using gzip_member_helpers::make_rechunk_case;
+using member_cache_helpers::make_trace;
+using member_cache_helpers::read_line_count;
 
-namespace {
-
-dstd::String make_trace(int n) {
-    dstd::String s = "[\n";
-    for (int i = 0; i < n; ++i) {
-        s += "{\"id\":" + dstd::to_string(i) +
-             ",\"name\":\"op\",\"cat\":\"POSIX\",\"ts\":" +
-             dstd::to_string(1000 + i) + ",\"dur\":10,\"ph\":1}\n";
-    }
-    return s;
-}
-
-void write_single_member(dstd::CStringView path, dstd::StringView content) {
-    fileio::compress::GzipMemberCompressor comp;
-    auto m = comp.compress_member(content.data(), content.size());
-    REQUIRE(m.has_value());
-    dstd::String ofs;
-    ofs.append(reinterpret_cast<const char*>(m->data()), m->size());
-    dstd::fs::write_file(dstd::PathView(path), ofs).discard();
-}
-
-std::int64_t read_line_count(dstd::CStringView gz, dstd::CStringView idx) {
-    std::int64_t count = 0;
-    dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
-        trace::reader::TraceReader reader(trace::reader::TraceReaderConfig{
-            dstd::String(gz), dstd::String(idx)});
-        auto gen = dftu_utils_test::ok_items(
-            reader.read_lines(trace::reader::ReadConfig{}));
-        while (true) {
-            auto has_next = co_await gen.next();
-            if (!has_next) break;
-            ++count;
-        }
-        co_return;
-    });
-    return count;
-}
-
-}  // namespace
+namespace {}  // namespace
 
 TEST_SUITE("member_cache_integration") {
     TEST_CASE("cached reads match uncached, and coalesce decodes") {
         const int n = 4000;
-        auto dir = dftu_utils_test::make_unique_test_path("mcache");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String src = dstd::String((dir / "src.pfw.gz").str());
-        const dstd::String gz = dstd::String((dir / "trace.pfw.gz").str());
-        const dstd::String index_dir = dstd::String((dir / "idx").str());
-
-        write_single_member(src, make_trace(n));
+        const auto at =
+            make_rechunk_case("mcache", "src.pfw.gz", make_trace(n));
+        const dstd::String& src = at.src;
+        const dstd::String& gz = at.gz;
+        const dstd::String& index_dir = at.index_dir;
         dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
             dftu_utils_test::ok(
                 co_await fileio::compress::gzip_rechunk_to_members(
@@ -149,6 +114,6 @@ TEST_SUITE("member_cache_integration") {
         CHECK(decs < reqs);
         CHECK(decs * 2 < reqs);
 
-        dstd::fs::remove_all(dir).discard();
+        dstd::fs::remove_all(at.dir).discard();
     }
 }

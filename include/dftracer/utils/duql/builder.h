@@ -155,40 +155,41 @@ DFTRACER_UTILS_DUQL_DEFINE_CMP(field_le, CompareOp::Le)
 
 #undef DFTRACER_UTILS_DUQL_DEFINE_CMP
 
+namespace detail {
+
+inline LiteralNode element_literal(std::int64_t v) { return literal(v); }
+inline LiteralNode element_literal(dstd::StringView v) {
+    return LiteralNode{dstd::String(v)};
+}
+
+template <class Node, class T>
+Expr in_expr(dstd::StringView name, List<T> values) {
+    ArrayNode arr;
+    arr.elements.reserve(values.size());
+    for (const auto& v : values) arr.elements.push_back(element_literal(v));
+    return QueryAccess::expr(make_node(Node{field_node(name), std::move(arr)}));
+}
+
+}  // namespace detail
+
 /// field in [values].
 inline Expr field_in(dstd::StringView name, detail::List<std::int64_t> values) {
-    detail::ArrayNode arr;
-    arr.elements.reserve(values.size());
-    for (std::int64_t v : values) arr.elements.push_back(detail::literal(v));
-    return detail::QueryAccess::expr(detail::make_node(
-        detail::InNode{detail::field_node(name), std::move(arr)}));
+    return detail::in_expr<detail::InNode, std::int64_t>(name, values);
 }
 
 inline Expr field_in(dstd::StringView name, detail::List<dstd::String> values) {
-    detail::ArrayNode arr;
-    arr.elements.reserve(values.size());
-    for (const auto& v : values) arr.elements.push_back(LiteralNode{v});
-    return detail::QueryAccess::expr(detail::make_node(
-        detail::InNode{detail::field_node(name), std::move(arr)}));
+    return detail::in_expr<detail::InNode, dstd::String>(name, values);
 }
 
 /// field not in [values].
 inline Expr field_not_in(dstd::StringView name,
                          detail::List<std::int64_t> values) {
-    detail::ArrayNode arr;
-    arr.elements.reserve(values.size());
-    for (std::int64_t v : values) arr.elements.push_back(detail::literal(v));
-    return detail::QueryAccess::expr(detail::make_node(
-        detail::NotInNode{detail::field_node(name), std::move(arr)}));
+    return detail::in_expr<detail::NotInNode, std::int64_t>(name, values);
 }
 
 inline Expr field_not_in(dstd::StringView name,
                          detail::List<dstd::String> values) {
-    detail::ArrayNode arr;
-    arr.elements.reserve(values.size());
-    for (const auto& v : values) arr.elements.push_back(LiteralNode{v});
-    return detail::QueryAccess::expr(detail::make_node(
-        detail::NotInNode{detail::field_node(name), std::move(arr)}));
+    return detail::in_expr<detail::NotInNode, dstd::String>(name, values);
 }
 
 /// field like/ilike/~/~*/icontains pattern. The compiled matcher is filled in

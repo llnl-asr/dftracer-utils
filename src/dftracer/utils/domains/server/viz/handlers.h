@@ -20,42 +20,13 @@ static constexpr int DEFAULT_VIEWPORT_WIDTH = 1920;
 static constexpr int MIN_VIEWPORT_WIDTH = 320;
 static constexpr int MAX_VIEWPORT_WIDTH = 8192;
 
-coro::CoroTask<HttpResponse> handle_viz_events(const HttpRequest& req,
-                                               const QueryParams& params,
-                                               TraceIndex& index);
-coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
-                                              const QueryParams& params,
-                                              TraceIndex& index);
-coro::CoroTask<HttpResponse> handle_viz_calltree(const HttpRequest& req,
-                                                 const QueryParams& params,
-                                                 TraceIndex& index);
-coro::CoroTask<HttpResponse> handle_viz_histogram(const HttpRequest& req,
-                                                  const QueryParams& params,
-                                                  TraceIndex& index);
-coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
-                                                const QueryParams& params,
-                                                TraceIndex& index);
-coro::CoroTask<HttpResponse> handle_viz_counters(const HttpRequest& req,
-                                                 const QueryParams& params,
-                                                 TraceIndex& index);
-coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
-                                                 const QueryParams& params,
-                                                 TraceIndex& index);
-coro::CoroTask<HttpResponse> handle_viz_layers(const HttpRequest& req,
-                                               const QueryParams& params,
-                                               TraceIndex& index);
-coro::CoroTask<HttpResponse> handle_viz_columns(const HttpRequest& req,
-                                                const QueryParams& params,
-                                                TraceIndex& index);
-coro::CoroTask<HttpResponse> handle_prov_graph(const HttpRequest& req,
-                                               const QueryParams& params,
-                                               TraceIndex& index);
-coro::CoroTask<HttpResponse> handle_viz_breaks(const HttpRequest& req,
-                                               const QueryParams& params,
-                                               TraceIndex& index);
-coro::CoroTask<HttpResponse> handle_viz_untimed(const HttpRequest& req,
-                                                const QueryParams& params,
-                                                TraceIndex& index);
+using VizHandler = coro::CoroTask<HttpResponse>(const HttpRequest&,
+                                                const QueryParams&,
+                                                TraceIndex&);
+VizHandler handle_viz_events, handle_viz_stats, handle_viz_calltree,
+    handle_viz_histogram, handle_viz_density, handle_viz_counters,
+    handle_viz_proctree, handle_viz_layers, handle_viz_columns,
+    handle_prov_graph, handle_viz_breaks, handle_viz_untimed;
 
 // Shared across the events and density endpoints: the summary is unfiltered, so
 // any server-side predicate forces a live scan (pid/tid select whole lanes and

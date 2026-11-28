@@ -622,6 +622,21 @@ dstd::Vector<dstd::String> take_members(dstd::String& buf, std::size_t size) {
 }
 }  // namespace
 
+namespace {
+
+// The result of an append that needs no work: nothing to add, or lines that
+// do not end in a newline.
+dstd::Optional<dstd::Result<void>> settle_lines(dstd::StringView lines) {
+    if (lines.empty()) return dstd::Result<void>{};
+    if (lines.back() != '\n')
+        return dstd::Result<void>(
+            common::make_error(common::ErrorCode::InvalidArgument,
+                               "appended lines must end with a newline"));
+    return dstd::nullopt;
+}
+
+}  // namespace
+
 coro::CoroTask<dstd::Result<void>> GzipLineWriter::append(
     dstd::StringView lines) {
     Impl& s = *impl_;
@@ -629,10 +644,7 @@ coro::CoroTask<dstd::Result<void>> GzipLineWriter::append(
         dstd::Error err = co_await s.fail();
         co_return dstd::Unexpected(std::move(err));
     }
-    if (lines.empty()) co_return dstd::Result<void>{};
-    if (lines.back() != '\n')
-        co_return common::make_error(common::ErrorCode::InvalidArgument,
-                                     "appended lines must end with a newline");
+    if (auto done = settle_lines(lines)) co_return std::move(*done);
     dstd::Vector<dstd::String> members;
     {
         std::lock_guard<std::mutex> lk(s.buf_mu);
@@ -760,10 +772,7 @@ coro::CoroTask<dstd::Result<void>> GzipLineWriter::Producer::append(
         dstd::Error err = co_await s.fail();
         co_return dstd::Unexpected(std::move(err));
     }
-    if (lines.empty()) co_return dstd::Result<void>{};
-    if (lines.back() != '\n')
-        co_return common::make_error(common::ErrorCode::InvalidArgument,
-                                     "appended lines must end with a newline");
+    if (auto done = settle_lines(lines)) co_return std::move(*done);
     co_await reserve_for(lines.size());
     buf_.append(lines);
     co_return co_await submit_full();

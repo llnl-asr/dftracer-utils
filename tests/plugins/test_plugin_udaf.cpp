@@ -23,6 +23,8 @@
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <dlfcn.h>
 #include <doctest/doctest.h>
+#include <plugins/nullable_ints.h>
+#include <plugins/plugin_load.h>
 
 #include <cstdint>
 #include <cstring>
@@ -41,48 +43,17 @@ using dataframe::UdafStates;
 
 namespace {
 
+using plugin_test::has;
+using plugin_test::nullable_ints;
+using plugin_test::read_counter;
+using plugin_test::require_load;
+
 using Ints = dstd::Vector<std::int64_t>;
 
-bool has(dstd::StringView text, dstd::StringView word) {
-    return text.find(word) != dstd::StringView::npos;
-}
-
-dstd::Optional<plugins::host::Plugins> load(dstd::StringView path) {
-    auto built =
-        plugins::host::Plugins::builder().add(dstd::String(path)).build();
-    INFO((built.has_value() ? dstd::String{}
-                            : dstd::String(built.error().message())));
-    REQUIRE(built.has_value());
-    return std::move(*built);
-}
-
-bool library_mapped() {
-    void* h = dlopen(UDAF_PLUGIN_PATH, RTLD_NOW | RTLD_NOLOAD);
-    if (!h) return false;
-    dlclose(h);
-    return true;
-}
+bool library_mapped() { return plugin_test::library_mapped(UDAF_PLUGIN_PATH); }
 
 std::int64_t counter(dstd::CStringView symbol) {
-    void* h = dlopen(UDAF_PLUGIN_PATH, RTLD_NOW | RTLD_NOLOAD);
-    REQUIRE(h != nullptr);
-    auto* fn = reinterpret_cast<std::int64_t (*)()>(dlsym(h, symbol.c_str()));
-    REQUIRE(fn != nullptr);
-    const std::int64_t value = fn();
-    dlclose(h);
-    return value;
-}
-
-// Row i is null when `null_every` divides i + 1; zero means no nulls.
-Series ints(const Ints& values, std::int64_t null_every = 0) {
-    dstd::Vector<std::uint8_t> valid((values.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < values.size(); ++i)
-        if (null_every == 0 ||
-            (static_cast<std::int64_t>(i) + 1) % null_every != 0)
-            valid[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-    return Series::flat_i64(values.data(),
-                            static_cast<std::int64_t>(values.size()),
-                            null_every == 0 ? nullptr : valid.data());
+    return read_counter(UDAF_PLUGIN_PATH, symbol);
 }
 
 dstd::Result<UdafStates> table_of(dstd::StringView name, TypeId arg) {
@@ -108,6 +79,31 @@ dstd::Result<void> feed(UdafStates& t, const Ints& gids, const Series& col) {
     return t.update(gids, args);
 }
 
+// Calls add(state, value) for each Int64 argument of the batch with a state.
+template <class State, class Add>
+dstd::Result<void> add_rows(dataframe::UdafStateSet<State>& states,
+                            const dataframe::UdfBatch& batch, Add add) {
+    const dstd::Span<const std::int64_t> in =
+        batch.arg(0).values<std::int64_t>();
+    for (std::uint64_t i = 0; i < states.size(); ++i)
+        if (State* s = states[i]) add(*s, in[static_cast<std::size_t>(i)]);
+    return {};
+}
+
+// Two tables of `name` over Int64, grown to `a_groups` and `b_groups`.
+struct Tables {
+    dstd::Result<UdafStates> a;
+    dstd::Result<UdafStates> b;
+    Tables(dstd::StringView name, std::uint64_t a_groups,
+           std::uint64_t b_groups)
+        : a(table_of(name, TypeId::Int64)), b(table_of(name, TypeId::Int64)) {
+        REQUIRE(a.has_value());
+        REQUIRE(b.has_value());
+        REQUIRE(a->grow(a_groups).has_value());
+        REQUIRE(b->grow(b_groups).has_value());
+    }
+};
+
 // In-process aggregates: a POD sum, and a count of distinct values whose state
 // owns heap memory and counts its own destruction.
 struct SumAgg {
@@ -126,12 +122,8 @@ struct SumAgg {
     }
     dstd::Result<void> update(dataframe::UdafStateSet<State>& states,
                               const dataframe::UdfBatch& batch) const {
-        const dstd::Span<const std::int64_t> in =
-            batch.arg(0).values<std::int64_t>();
-        for (std::uint64_t i = 0; i < states.size(); ++i)
-            if (State* s = states[i])
-                s->total += in[static_cast<std::size_t>(i)];
-        return {};
+        return add_rows(states, batch,
+                        [](State& s, std::int64_t x) { s.total += x; });
     }
     dstd::Result<void> combine(State& into, const State& from) const {
         into.total += from.total;
@@ -203,11 +195,8 @@ struct ListAgg {
     }
     dstd::Result<void> update(dataframe::UdafStateSet<State>& states,
                               const dataframe::UdfBatch& batch) const {
-        const dstd::Span<const std::int64_t> in =
-            batch.arg(0).values<std::int64_t>();
-        for (std::uint64_t i = 0; i < states.size(); ++i)
-            if (State* s = states[i]) s->add(in[static_cast<std::size_t>(i)]);
-        return {};
+        return add_rows(states, batch,
+                        [](State& s, std::int64_t x) { s.add(x); });
     }
     dstd::Result<void> combine(State& into, const State& from) const {
         for (const std::int64_t x : from.seen) into.add(x);
@@ -241,7 +230,7 @@ struct ListAgg {
 
 TEST_CASE("a plugin UDAF is registered while the plugin is loaded") {
     {
-        auto set = load(UDAF_PLUGIN_PATH);
+        auto set = require_load(UDAF_PLUGIN_PATH);
         for (const char* name :
              {"usum", "udistinct", "ucountall", "ufail", "ubadrows", "ualign32",
               "ualign16", "ufailcombine"})
@@ -265,7 +254,7 @@ TEST_CASE("a refused UDAF fails the load with a message") {
     CHECK(has(bad.error().message(), "serialize"));
     CHECK(dataframe::find_udaf("ubad") == nullptr);
 
-    auto first = load(UDAF_PLUGIN_PATH);
+    auto first = require_load(UDAF_PLUGIN_PATH);
     auto again =
         plugins::host::Plugins::builder().add(UDAF_PLUGIN_PATH).build();
     REQUIRE_FALSE(again.has_value());
@@ -275,7 +264,7 @@ TEST_CASE("a refused UDAF fails the load with a message") {
 }
 
 TEST_CASE("a descriptor that does not fit is refused with the reason") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     const dataframe::UdafRecord& good = *dataframe::find_udaf("usum");
     dftu_udaf_desc d = good.desc();
 
@@ -324,7 +313,7 @@ TEST_CASE("a descriptor that does not fit is refused with the reason") {
 }
 
 TEST_CASE("update adds rows to their groups and skips null rows") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     auto t = table_of("usum", TypeId::Int64);
     REQUIRE(t.has_value());
     CHECK(t->result_type().id == TypeId::Int64);
@@ -332,33 +321,33 @@ TEST_CASE("update adds rows to their groups and skips null rows") {
     CHECK(t->group_count() == 3);
 
     // Every third row is null: 30 and 60 are skipped.
-    const Series col = ints({10, 20, 30, 40, 50, 60}, 3);
+    const Series col = nullable_ints({10, 20, 30, 40, 50, 60}, 3);
     REQUIRE(feed(*t, {0, 1, 2, 0, 1, 2}, col).has_value());
     auto out = t->finalize();
     REQUIRE(out.has_value());
     CHECK(column(*out) == Ints{50, 70, 0});
 
     // A negative id skips the row.
-    REQUIRE(
-        feed(*t, {-1, 0, -1, 0, -1, 0}, ints({5, 6, 7, 8, 9, 10})).has_value());
+    REQUIRE(feed(*t, {-1, 0, -1, 0, -1, 0}, nullable_ints({5, 6, 7, 8, 9, 10}))
+                .has_value());
     out = t->finalize();
     REQUIRE(out.has_value());
     CHECK(column(*out) == Ints{50 + 6 + 8 + 10, 70, 0});
 
-    auto beyond = feed(*t, {3}, ints({1}));
+    auto beyond = feed(*t, {3}, nullable_ints({1}));
     REQUIRE_FALSE(beyond.has_value());
     CHECK(has(beyond.error().message(), "grow"));
 }
 
 TEST_CASE("a null aware UDAF sees every row") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     auto all = table_of("ucountall", TypeId::Int64);
     auto sum = table_of("usum", TypeId::Int64);
     REQUIRE(all.has_value());
     REQUIRE(sum.has_value());
     REQUIRE(all->grow(1).has_value());
     REQUIRE(sum->grow(1).has_value());
-    const Series col = ints({1, 2, 3, 4, 5, 6, 7, 8}, 2);
+    const Series col = nullable_ints({1, 2, 3, 4, 5, 6, 7, 8}, 2);
     REQUIRE(feed(*all, Ints(8, 0), col).has_value());
     REQUIRE(feed(*sum, Ints(8, 0), col).has_value());
     CHECK(column(*all->finalize()) == Ints{8});
@@ -366,12 +355,12 @@ TEST_CASE("a null aware UDAF sees every row") {
 }
 
 TEST_CASE("states keep their value while the table grows past one block") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     auto t = table_of("usum", TypeId::Int64);
     REQUIRE(t.has_value());
     const std::int64_t first = 5000;
     REQUIRE(t->grow(10).has_value());
-    REQUIRE(feed(*t, {0, 9}, ints({7, 9})).has_value());
+    REQUIRE(feed(*t, {0, 9}, nullable_ints({7, 9})).has_value());
     const std::size_t small = t->approx_bytes();
 
     REQUIRE(t->grow(first).has_value());
@@ -384,7 +373,7 @@ TEST_CASE("states keep their value while the table grows past one block") {
         gids.push_back(g);
         values.push_back(g);
     }
-    REQUIRE(feed(*t, gids, ints(values)).has_value());
+    REQUIRE(feed(*t, gids, nullable_ints(values)).has_value());
     auto out = t->finalize();
     REQUIRE(out.has_value());
     REQUIRE(out->length() == first);
@@ -394,7 +383,7 @@ TEST_CASE("states keep their value while the table grows past one block") {
 }
 
 TEST_CASE("a table of one group does not hold a whole block") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     auto t = table_of("usum", TypeId::Int64);
     REQUIRE(t.has_value());
     REQUIRE(t->grow(1).has_value());
@@ -405,7 +394,7 @@ TEST_CASE("a table of one group does not hold a whole block") {
     constexpr std::int64_t GROUPS = 3000;
     for (std::int64_t g = 1; g <= GROUPS; ++g) {
         REQUIRE(t->grow(g).has_value());
-        REQUIRE(feed(*t, {g - 1}, ints({g})).has_value());
+        REQUIRE(feed(*t, {g - 1}, nullable_ints({g})).has_value());
     }
     auto out = t->finalize();
     REQUIRE(out.has_value());
@@ -415,15 +404,10 @@ TEST_CASE("a table of one group does not hold a whole block") {
 }
 
 TEST_CASE("combine_from merges by a group mapping and empties the source") {
-    auto set = load(UDAF_PLUGIN_PATH);
-    auto a = table_of("udistinct", TypeId::Int64);
-    auto b = table_of("udistinct", TypeId::Int64);
-    REQUIRE(a.has_value());
-    REQUIRE(b.has_value());
-    REQUIRE(a->grow(3).has_value());
-    REQUIRE(b->grow(2).has_value());
-    REQUIRE(feed(*a, {0, 0, 1, 2}, ints({1, 2, 3, 4})).has_value());
-    REQUIRE(feed(*b, {0, 0, 1}, ints({2, 5, 4})).has_value());
+    auto set = require_load(UDAF_PLUGIN_PATH);
+    auto [a, b] = Tables("udistinct", 3, 2);
+    REQUIRE(feed(*a, {0, 0, 1, 2}, nullable_ints({1, 2, 3, 4})).has_value());
+    REQUIRE(feed(*b, {0, 0, 1}, nullable_ints({2, 5, 4})).has_value());
 
     const std::int64_t before = counter("udaf_plugin_destroys");
     // b0 = {2, 5} into a2 = {4}; b1 = {4} into a0 = {1, 2}.
@@ -440,17 +424,12 @@ TEST_CASE("combine_from merges by a group mapping and empties the source") {
 }
 
 TEST_CASE("serialize and deserialize move the states to a fresh table") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     for (const char* name : {"usum", "udistinct"}) {
         INFO(name);
-        auto from = table_of(name, TypeId::Int64);
-        auto to = table_of(name, TypeId::Int64);
-        REQUIRE(from.has_value());
-        REQUIRE(to.has_value());
-        REQUIRE(from->grow(3).has_value());
-        REQUIRE(to->grow(3).has_value());
-        REQUIRE(
-            feed(*from, {0, 0, 2, 2, 2}, ints({4, 4, 7, 8, 7})).has_value());
+        auto [from, to] = Tables(name, 3, 3);
+        REQUIRE(feed(*from, {0, 0, 2, 2, 2}, nullable_ints({4, 4, 7, 8, 7}))
+                    .has_value());
 
         for (std::int64_t g = 0; g < 3; ++g) {
             dstd::String bytes;
@@ -469,19 +448,14 @@ TEST_CASE("serialize and deserialize move the states to a fresh table") {
 }
 
 TEST_CASE("every state init made is destroyed and the bound is freed") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     const std::int64_t inits = counter("udaf_plugin_inits");
     const std::int64_t destroys = counter("udaf_plugin_destroys");
     const std::int64_t binds = counter("udaf_plugin_binds");
     const std::int64_t frees = counter("udaf_plugin_frees");
     {
-        auto a = table_of("udistinct", TypeId::Int64);
-        auto b = table_of("udistinct", TypeId::Int64);
-        REQUIRE(a.has_value());
-        REQUIRE(b.has_value());
-        REQUIRE(a->grow(40).has_value());
-        REQUIRE(b->grow(1500).has_value());
-        REQUIRE(feed(*a, {3, 3}, ints({1, 2})).has_value());
+        auto [a, b] = Tables("udistinct", 40, 1500);
+        REQUIRE(feed(*a, {3, 3}, nullable_ints({1, 2})).has_value());
         CHECK(counter("udaf_plugin_inits") - inits == 1540);
         // The table that moves keeps the states, and the moved-from one has
         // none.
@@ -495,11 +469,11 @@ TEST_CASE("every state init made is destroyed and the bound is freed") {
 }
 
 TEST_CASE("a failing callback reports its message") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     auto fail = table_of("ufail", TypeId::Int64);
     REQUIRE(fail.has_value());
     REQUIRE(fail->grow(1).has_value());
-    auto updated = feed(*fail, {0}, ints({1}));
+    auto updated = feed(*fail, {0}, nullable_ints({1}));
     REQUIRE_FALSE(updated.has_value());
     CHECK(has(updated.error().message(), "ufail"));
     CHECK(has(updated.error().message(), "refused on purpose"));
@@ -529,7 +503,7 @@ TEST_CASE("a failing callback reports its message") {
 TEST_CASE("a state table keeps the plugin library loaded") {
     dstd::Optional<UdafStates> t;
     {
-        auto set = load(UDAF_PLUGIN_PATH);
+        auto set = require_load(UDAF_PLUGIN_PATH);
         auto made = table_of("usum", TypeId::Int64);
         REQUIRE(made.has_value());
         t.emplace(std::move(*made));
@@ -537,7 +511,7 @@ TEST_CASE("a state table keeps the plugin library loaded") {
     }
     CHECK(dataframe::find_udaf("usum") == nullptr);
     CHECK(library_mapped());
-    REQUIRE(feed(*t, {1}, ints({3})).has_value());
+    REQUIRE(feed(*t, {1}, nullable_ints({3})).has_value());
     CHECK(column(*t->finalize()) == Ints{0, 3});
     t.reset();
     CHECK_FALSE(library_mapped());
@@ -565,7 +539,7 @@ TEST_CASE("make_udaf<T> registers an in-process UDAF for the handle's life") {
         REQUIRE(made.has_value());
         t.emplace(std::move(*made));
         REQUIRE(t->grow(2).has_value());
-        REQUIRE(feed(*t, {0, 1, 0}, ints({1, 2, 3}, 3)).has_value());
+        REQUIRE(feed(*t, {0, 1, 0}, nullable_ints({1, 2, 3}, 3)).has_value());
         dataframe::Udaf moved(std::move(*reg));
         CHECK(reg->name().empty());
         CHECK(dataframe::find_udaf("cxx_sum") != nullptr);
@@ -589,8 +563,8 @@ TEST_CASE("an in-process UDAF with a heap state is destroyed and round trips") {
         REQUIRE(a->grow(2).has_value());
         REQUIRE(b->grow(2).has_value());
         CHECK(g_list_alive == 4);
-        REQUIRE(feed(*a, {0, 0, 1}, ints({1, 1, 2})).has_value());
-        REQUIRE(feed(*b, {0, 1, 1}, ints({1, 3, 4})).has_value());
+        REQUIRE(feed(*a, {0, 0, 1}, nullable_ints({1, 1, 2})).has_value());
+        REQUIRE(feed(*b, {0, 1, 1}, nullable_ints({1, 3, 4})).has_value());
 
         dstd::String bytes;
         REQUIRE(a->serialize(0, bytes).has_value());
@@ -629,14 +603,14 @@ TEST_CASE("a UDF and a UDAF cannot share a name, in either order") {
 
 #ifdef STATS_UDAFS_PLUGIN_PATH
 TEST_CASE("the SDK plugin registers UDAFs through PluginBuilder::udaf") {
-    auto set = load(STATS_UDAFS_PLUGIN_PATH);
+    auto set = require_load(STATS_UDAFS_PLUGIN_PATH);
     REQUIRE(dataframe::find_udaf("geomean") != nullptr);
     REQUIRE(dataframe::find_udaf("p50") != nullptr);
     CHECK(dataframe::find_udaf("geomean")->is_pod());
     CHECK_FALSE(dataframe::find_udaf("p50")->is_pod());
     CHECK(dataframe::find_udaf("p50")->is_parallel_safe());
 
-    const Series col = ints({1, 100, 3, 4, 7, 9, 50, 2}, 8);
+    const Series col = nullable_ints({1, 100, 3, 4, 7, 9, 50, 2}, 8);
     auto p50 = table_of("p50", TypeId::Int64);
     auto geo = table_of("geomean", TypeId::Int64);
     REQUIRE(p50.has_value());
@@ -648,7 +622,8 @@ TEST_CASE("the SDK plugin registers UDAFs through PluginBuilder::udaf") {
     // skipped.
     const Ints gids{0, 1, 0, 1, 0, 1, 0, 1};
     REQUIRE(feed(*p50, gids, col).has_value());
-    REQUIRE(feed(*geo, gids, ints({2, 8, 8, 2, 4, 4, 1, 1})).has_value());
+    REQUIRE(
+        feed(*geo, gids, nullable_ints({2, 8, 8, 2, 4, 4, 1, 1})).has_value());
 
     auto med = p50->finalize();
     REQUIRE(med.has_value());
@@ -680,7 +655,7 @@ TEST_CASE("an op cannot take the name of a registered UDAF") {
 }
 
 TEST_CASE("states are aligned although the size is no multiple of the align") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     const std::int64_t before = counter("udaf_plugin_misaligned");
     for (const char* name : {"ualign32", "ualign16"}) {
         INFO(name);
@@ -694,7 +669,7 @@ TEST_CASE("states are aligned although the size is no multiple of the align") {
             gids.push_back(g);
             values.push_back(g);
         }
-        REQUIRE(feed(*t, gids, ints(values)).has_value());
+        REQUIRE(feed(*t, gids, nullable_ints(values)).has_value());
         auto out = t->finalize();
         REQUIRE(out.has_value());
         CHECK(column(*out) == Ints(3000, 1));
@@ -704,14 +679,9 @@ TEST_CASE("states are aligned although the size is no multiple of the align") {
 
 TEST_CASE(
     "a failing combine reports its message and leaves the source intact") {
-    auto set = load(UDAF_PLUGIN_PATH);
-    auto a = table_of("ufailcombine", TypeId::Int64);
-    auto b = table_of("ufailcombine", TypeId::Int64);
-    REQUIRE(a.has_value());
-    REQUIRE(b.has_value());
-    REQUIRE(a->grow(2).has_value());
-    REQUIRE(b->grow(2).has_value());
-    REQUIRE(feed(*b, {0, 1, 1}, ints({1, 2, 3})).has_value());
+    auto set = require_load(UDAF_PLUGIN_PATH);
+    auto [a, b] = Tables("ufailcombine", 2, 2);
+    REQUIRE(feed(*b, {0, 1, 1}, nullable_ints({1, 2, 3})).has_value());
 
     auto merged = a->combine_from(*b, Ints{0, 1});
     REQUIRE_FALSE(merged.has_value());
@@ -724,7 +694,7 @@ TEST_CASE(
 }
 
 TEST_CASE("a failing deserialize reports its message and leaks nothing") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     const std::int64_t inits = counter("udaf_plugin_inits");
     const std::int64_t destroys = counter("udaf_plugin_destroys");
     {
@@ -736,7 +706,7 @@ TEST_CASE("a failing deserialize reports its message and leaks nothing") {
         CHECK(has(bad.error().message(), "udistinct"));
         CHECK(has(bad.error().message(), "bad state bytes"));
         CHECK(has(bad.error().message(), "deserialize"));
-        REQUIRE(feed(*t, {1}, ints({5})).has_value());
+        REQUIRE(feed(*t, {1}, nullable_ints({5})).has_value());
         CHECK(column(*t->finalize()) == Ints{0, 1});
     }
     CHECK(counter("udaf_plugin_inits") - inits == 2);

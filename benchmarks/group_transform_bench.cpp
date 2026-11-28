@@ -10,7 +10,9 @@
 // With `op` (cumsum, cummax, cumcount, shift(1), diff, ffill) only that op
 // runs.
 
+#include <bench_columns.h>
 #include <bench_ok.h>
+#include <bench_stats.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/native_transform.h>
@@ -21,7 +23,6 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
 
-#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -37,17 +38,16 @@ using dataframe::Series;
 
 namespace {
 
+using dftu::bench::add_column;
+using dftu::bench::column_values;
+using dftu::bench::median;
+
 constexpr std::int64_t BATCH_SIZE = 65536;
 
 DataFrame collect(LazyFrame plan) {
     return dftu::bench::ok(dftracer::utils::default_runtime()
                                .submit(plan.collect(BATCH_SIZE))
                                .get());
-}
-
-double median_ms(dftracer::utils::dstd::Vector<double> ms) {
-    std::sort(ms.begin(), ms.end());
-    return ms[ms.size() / 2];
 }
 
 }  // namespace
@@ -63,21 +63,16 @@ int main(int argc, char** argv) {
     const dftracer::utils::dstd::String only =
         !smoke && argc > 4 ? argv[4] : "";
 
-    dftracer::utils::dstd::Vector<std::int64_t> k(static_cast<std::size_t>(n));
-    dftracer::utils::dstd::Vector<std::int64_t> v(static_cast<std::size_t>(n));
-    dftracer::utils::dstd::Vector<double> f(static_cast<std::size_t>(n));
-    for (std::int64_t i = 0; i < n; ++i) {
-        const auto z = static_cast<std::size_t>(i);
-        k[z] = (i * 7919) % groups;
-        v[z] = i % 1000;
-        f[z] = static_cast<double>(i % 977) * 0.5;
-    }
+    const auto k = column_values<std::int64_t>(
+        n, [&](std::int64_t i) { return (i * 7919) % groups; });
+    const auto v =
+        column_values<std::int64_t>(n, [](std::int64_t i) { return i % 1000; });
+    const auto f = column_values<double>(
+        n, [](std::int64_t i) { return static_cast<double>(i % 977) * 0.5; });
     DataFrame frame;
-    frame.names = {dstd::SharedString("k"), dstd::SharedString("v"),
-                   dstd::SharedString("f")};
-    frame.columns.push_back(Series::flat_i64(k.data(), n));
-    frame.columns.push_back(Series::flat_i64(v.data(), n));
-    frame.columns.push_back(Series::flat_f64(f.data(), n));
+    add_column(frame, "k", Series::flat_i64(k.data(), n));
+    add_column(frame, "v", Series::flat_i64(v.data(), n));
+    add_column(frame, "f", Series::flat_f64(f.data(), n));
     const dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> keys = {
         "k"};
 
@@ -113,8 +108,8 @@ int main(int argc, char** argv) {
             composed.push_back(
                 std::chrono::duration<double, std::milli>(t2 - t1).count());
         }
-        const double a = median_ms(native);
-        const double b = median_ms(composed);
+        const double a = median(native);
+        const double b = median(composed);
         std::printf("%-10s %12.1f %12.1f %7.2fx\n", c.name, a, b, b / a);
     }
     return 0;

@@ -263,18 +263,23 @@ Expected<bool, Error> exists(PathView path) {
     return Unexpected(errno_error(error, path.str()));
 }
 
-Expected<bool, Error> is_directory(PathView path) {
+namespace {
+
+Expected<bool, Error> is_kind(PathView path, FileKind kind) {
     const Expected<FileStat, Error> found = stat(path);
-    if (found) return found->kind == FileKind::Directory;
+    if (found) return found->kind == kind;
     if (found.error().is(Condition::NotFound)) return false;
     return Unexpected(found.error());
 }
 
+}  // namespace
+
+Expected<bool, Error> is_directory(PathView path) {
+    return is_kind(path, FileKind::Directory);
+}
+
 Expected<bool, Error> is_regular_file(PathView path) {
-    const Expected<FileStat, Error> found = stat(path);
-    if (found) return found->kind == FileKind::File;
-    if (found.error().is(Condition::NotFound)) return false;
-    return Unexpected(found.error());
+    return is_kind(path, FileKind::File);
 }
 
 Expected<bool, Error> create_directory(PathView path) {

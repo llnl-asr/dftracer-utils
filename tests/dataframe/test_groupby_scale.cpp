@@ -243,6 +243,19 @@ void expect_equal(const DataFrame& a, const DataFrame& b,
     }
 }
 
+// group_agg over `keys` equals the one-thread fold, but for the quantile
+// sketch (see expect_equal). Returns the grouped frame.
+DataFrame group_equals_fold(const Input& in,
+                            dstd::Span<const Series* const> keys,
+                            dstd::Vector<dstd::String> key_names,
+                            dstd::Vector<AggSpec> with = specs()) {
+    DataFrame got = dftu_utils_test::ok(
+        dataframe::group_agg(keys, in.values(), with, key_names));
+    expect_equal(got, reference(keys, in, key_names, with),
+                 dftu_utils_test::span_of<dstd::String>({"p50_x"}));
+    return got;
+}
+
 // Bits, not tolerances: every output column of two frames identical, the float
 // sums and the sketch included.
 bool bit_equal(const DataFrame& a, const DataFrame& b, dstd::String* why) {
@@ -327,43 +340,22 @@ struct Backend {
 TEST_CASE("many groups on a long string key equal the one-thread fold") {
     const Input& in = input();
     const dstd::Vector<const Series*> keys{&in.skey, &in.tkey};
-    DataFrame got = dftu_utils_test::ok(dataframe::group_agg(
-        keys, in.values(), specs(),
-        dftu_utils_test::span_of<dstd::String>({"proc", "t"})));
+    DataFrame got = group_equals_fold(in, keys, {"proc", "t"});
     REQUIRE(dataframe::parallel_backend_installed());
     CHECK(got.num_rows() > in.groups * 2 / 3);
-    expect_equal(
-        got,
-        reference(keys, in,
-                  dftu_utils_test::span_of<dstd::String>({"proc", "t"})),
-        dftu_utils_test::span_of<dstd::String>({"p50_x"}));
 }
 
 TEST_CASE("many groups on an integer key equal the one-thread fold") {
     const Input& in = input();
     const dstd::Vector<const Series*> keys{&in.bkey, &in.tkey};
-    DataFrame got = dftu_utils_test::ok(dataframe::group_agg(
-        keys, in.values(), specs(),
-        dftu_utils_test::span_of<dstd::String>({"big", "t"})));
+    DataFrame got = group_equals_fold(in, keys, {"big", "t"});
     CHECK(got.num_rows() > in.groups * 2 / 3);
-    expect_equal(
-        got,
-        reference(keys, in,
-                  dftu_utils_test::span_of<dstd::String>({"big", "t"})),
-        dftu_utils_test::span_of<dstd::String>({"p50_x"}));
 }
 
 TEST_CASE("null keys form one group and equal the one-thread fold") {
     const Input& in = input();
     const dstd::Vector<const Series*> keys{&in.nkey, &in.tkey};
-    DataFrame got = dftu_utils_test::ok(dataframe::group_agg(
-        keys, in.values(), specs(),
-        dftu_utils_test::span_of<dstd::String>({"proc", "t"})));
-    expect_equal(
-        got,
-        reference(keys, in,
-                  dftu_utils_test::span_of<dstd::String>({"proc", "t"})),
-        dftu_utils_test::span_of<dstd::String>({"p50_x"}));
+    DataFrame got = group_equals_fold(in, keys, {"proc", "t"});
     // the null string key is one group per time bucket, not one per partition
     std::int64_t nulls = 0;
     for (std::int64_t i = 0; i < got.columns[0].length(); ++i)
@@ -378,30 +370,17 @@ TEST_CASE("a float key keeps the existing path and still equals the fold") {
         fk[i] = static_cast<double>(i % (in.groups / 3)) * 0.25;
     Series fkey = Series::flat_f64(fk.data(), in.rows);
     const dstd::Vector<const Series*> keys{&fkey};
-    DataFrame got = dftu_utils_test::ok(
-        dataframe::group_agg(keys, in.values(), specs(),
-                             dftu_utils_test::span_of<dstd::String>({"f"})));
+    DataFrame got = group_equals_fold(in, keys, {"f"});
     // The quantile sketch is left out: its 128 collapsing bins make a merge of
     // per-thread partial sketches differ from one sketch run to run (a
     // separate, existing limitation).
-    expect_equal(
-        got, reference(keys, in, dftu_utils_test::span_of<dstd::String>({"f"})),
-        dftu_utils_test::span_of<dstd::String>({"p50_x"}));
 }
 
 TEST_CASE("arg_max over many groups equals the fold, the first row on a tie") {
     const Input& in = input();
     const dstd::Vector<const Series*> keys{&in.skey, &in.tkey};
-    DataFrame got = dftu_utils_test::ok(dataframe::group_agg(
-        keys, in.values(), specs_with_arg_max(),
-        dftu_utils_test::span_of<dstd::String>({"proc", "t"})));
     // The sketch quantile is left out for the reason given above.
-    expect_equal(
-        got,
-        reference(keys, in,
-                  dftu_utils_test::span_of<dstd::String>({"proc", "t"}),
-                  specs_with_arg_max()),
-        dftu_utils_test::span_of<dstd::String>({"p50_x"}));
+    group_equals_fold(in, keys, {"proc", "t"}, specs_with_arg_max());
 }
 
 TEST_CASE("many groups give the same bits on every run and thread count") {

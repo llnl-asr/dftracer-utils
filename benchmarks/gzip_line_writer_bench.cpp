@@ -8,6 +8,7 @@
 //
 //   gzip_line_writer_bench <input.pfw> [workdir]
 
+#include <bench_ok.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -35,19 +36,7 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-/// Prints the error and exits with 1 when a setup call failed.
-template <class T>
-void require_ok(const dftracer::utils::dstd::Expected<
-                    T, dftracer::utils::dstd::Error>& result,
-                dftracer::utils::dstd::CStringView what) {
-    if (result.has_value()) return;
-    const auto& error = result.error();
-    std::fprintf(stderr, "%s failed: %.*s %.*s\n", what.c_str(),
-                 static_cast<int>(error.name().size()), error.name().data(),
-                 static_cast<int>(error.message().size()),
-                 error.message().data());
-    std::exit(1);
-}
+using dftu::bench::require_ok;
 
 constexpr std::size_t MIB = 1024 * 1024;
 constexpr int ROUNDS = 3;

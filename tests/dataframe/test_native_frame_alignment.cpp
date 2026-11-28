@@ -4,6 +4,7 @@
 // it start at any byte, and the decoder may not read them in place.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/frame_native.h>
@@ -28,23 +29,9 @@ const std::int32_t INT32S[] = {-7, 0, 2147483647, 42};
 const std::int64_t INT64S[] = {-9000000000LL, 0, 1, 9000000000LL};
 const double DOUBLES[] = {1.5, -2.25, 0.0, 1e300};
 
-Series large_strings(dstd::Vector<dstd::String> values) {
-    auto* col = new dftu_series();
-    col->type = TypeId::LargeString;
-    col->encoding = Encoding::Flat;
-    col->length = static_cast<std::int64_t>(values.size());
-    dstd::Vector<std::int64_t> offsets(values.size() + 1, 0);
-    dstd::String data;
-    for (std::size_t i = 0; i < values.size(); ++i) {
-        data += values[i];
-        offsets[i + 1] = static_cast<std::int64_t>(data.size());
-    }
-    col->offsets = new_buffer(offsets.size() * sizeof(std::int64_t));
-    std::memcpy(writable(col->offsets), offsets.data(),
-                offsets.size() * sizeof(std::int64_t));
-    col->data = new_buffer(data.size());
-    std::memcpy(writable(col->data), data.data(), data.size());
-    return Series{col};
+Series large_strings(dstd::Span<const dstd::String> values) {
+    return test_types::make_large_utf8(
+        test_types::Cells(values.begin(), values.end()));
 }
 
 Series binaries(dstd::Vector<dstd::String> values) {

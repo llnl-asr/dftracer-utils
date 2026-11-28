@@ -4,6 +4,8 @@
 // output leaves in several morsels cut by the budget, which a collect of both
 // sides followed by the eager op never does.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
+#include <dataframe/morsel_stream.h>
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -29,18 +31,14 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using test_types::bits_of;
+using test_types::frame;
+using test_types::morsels;
 
 namespace {
 
 using I = dstd::Optional<std::int64_t>;
 using S = dstd::Optional<dstd::String>;
-
-dstd::Vector<std::uint8_t> bits_of(dstd::Vector<bool> valid) {
-    dstd::Vector<std::uint8_t> bits((valid.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < valid.size(); ++i)
-        if (valid[i]) bits[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
-    return bits;
-}
 
 Series i64s(dstd::Vector<I> v) {
     dstd::Vector<std::int64_t> d(v.size());
@@ -79,33 +77,6 @@ Series strs(dstd::Vector<S> v) {
     const auto bits = bits_of(valid);
     return Series::strings(dstd::Span<const dstd::StringView>(views),
                            bits.data());
-}
-
-template <class... Cols>
-DataFrame frame(dstd::Vector<dstd::String> names, Cols&&... cols) {
-    DataFrame out;
-    out.names = dstd::make_shared_strings(names);
-    (out.columns.push_back(std::move(cols)), ...);
-    return out;
-}
-
-coro::CoroTask<dstd::Vector<DataFrame>> stream_all(LazyFrame lf,
-                                                   std::int64_t max_rows) {
-    dstd::Vector<DataFrame> out;
-    auto g = lf.stream(max_rows);
-    while (true) {
-        auto df = co_await g.next();
-        if (!df) break;
-        out.push_back(dftu_utils_test::ok(std::move(*df)));
-    }
-    co_return out;
-}
-
-dstd::Vector<DataFrame> morsels(const LazyFrame& lf,
-                                std::int64_t max_rows = 1'000'000) {
-    return dftu_utils_test::ok(dftracer::utils::default_runtime()
-                                   .submit(stream_all(lf, max_rows))
-                                   .get());
 }
 
 dstd::Vector<dstd::String> row_keys(const DataFrame& d) {

@@ -179,31 +179,38 @@ coro::CoroTask<int> cheap_producer() {
     co_return 1;
 }
 
-double bench_mutex_wake(Runtime& rt, int rounds, int waiters) {
+struct WakeEntry {
+    coro::AsyncMutex mutex;
+    bool ready = false;
+    int value = 0;
+};
+
+coro::CoroTask<int> mutex_waiter(dstd::SharedPtr<WakeEntry> entry) {
+    co_await entry->mutex.lock();
+    coro::AsyncMutexGuard g(entry->mutex);
+    if (!entry->ready) {
+        entry->value = co_await cheap_producer();
+        entry->ready = true;
+    }
+    co_return entry->value;
+}
+
+coro::CoroTask<int> once_waiter(dstd::SharedPtr<coro::AsyncOnce<int>> once) {
+    co_return co_await once->get(cheap_producer);
+}
+
+// Rounds in which `waiters` tasks pile onto one fresh primitive.
+// `make_round()` makes it and returns a callable that starts one waiter on it.
+template <class MakeRound>
+double bench_wake(Runtime& rt, int rounds, int waiters, MakeRound make_round) {
     auto t0 = dstd::steady_now();
     auto task = coro::with_scope(
-        [rounds, waiters](coro::Scope&) -> coro::CoroTask<void> {
+        [rounds, waiters, make_round](coro::Scope&) -> coro::CoroTask<void> {
             for (int r = 0; r < rounds; ++r) {
-                struct Entry {
-                    coro::AsyncMutex mutex;
-                    bool ready = false;
-                    int value = 0;
-                };
-                auto e = dstd::make_shared<Entry>();
+                auto waiter = make_round();
                 dstd::Vector<coro::CoroTask<int>> tasks;
                 tasks.reserve(waiters);
-                for (int w = 0; w < waiters; ++w) {
-                    tasks.push_back(
-                        [](dstd::SharedPtr<Entry> ent) -> coro::CoroTask<int> {
-                            co_await ent->mutex.lock();
-                            coro::AsyncMutexGuard g(ent->mutex);
-                            if (!ent->ready) {
-                                ent->value = co_await cheap_producer();
-                                ent->ready = true;
-                            }
-                            co_return ent->value;
-                        }(e));
-                }
+                for (int w = 0; w < waiters; ++w) tasks.push_back(waiter());
                 co_await coro::when_all(std::move(tasks));
             }
             co_return;
@@ -213,27 +220,20 @@ double bench_mutex_wake(Runtime& rt, int rounds, int waiters) {
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
+double bench_mutex_wake(Runtime& rt, int rounds, int waiters) {
+    return bench_wake(rt, rounds, waiters, [] {
+        return [entry = dstd::make_shared<WakeEntry>()] {
+            return mutex_waiter(entry);
+        };
+    });
+}
+
 double bench_once_wake(Runtime& rt, int rounds, int waiters) {
-    auto t0 = dstd::steady_now();
-    auto task = coro::with_scope(
-        [rounds, waiters](coro::Scope&) -> coro::CoroTask<void> {
-            for (int r = 0; r < rounds; ++r) {
-                auto once = dstd::make_shared<coro::AsyncOnce<int>>();
-                dstd::Vector<coro::CoroTask<int>> tasks;
-                tasks.reserve(waiters);
-                for (int w = 0; w < waiters; ++w) {
-                    tasks.push_back([](dstd::SharedPtr<coro::AsyncOnce<int>> o)
-                                        -> coro::CoroTask<int> {
-                        co_return co_await o->get(cheap_producer);
-                    }(once));
-                }
-                co_await coro::when_all(std::move(tasks));
-            }
-            co_return;
-        });
-    require_ok(rt.submit(std::move(task), "bench").wait(), "task");
-    auto t1 = dstd::steady_now();
-    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return bench_wake(rt, rounds, waiters, [] {
+        return [once = dstd::make_shared<coro::AsyncOnce<int>>()] {
+            return once_waiter(once);
+        };
+    });
 }
 
 }  // namespace

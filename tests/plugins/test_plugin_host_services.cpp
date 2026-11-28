@@ -22,10 +22,12 @@
 #include <dirent.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <fileio/gunzip.h>
+#include <plugins/c_test_frame.h>
+#include <plugins/host_fixture.h>
 #include <plugins/test_abi_ctx.h>
 #include <sys/stat.h>
 #include <testing_utilities.h>
-#include <zlib.h>
 
 #include <algorithm>
 #include <chrono>
@@ -36,33 +38,7 @@ using namespace dftracer::utils;
 
 namespace {
 
-struct TrivialSlice {
-    explicit TrivialSlice(const dftracer::utils::plugins::Config&) {}
-    void step(dataframe::FrameView, dftracer::utils::plugins::Host) {}
-    void merge(TrivialSlice&) {}
-    void finalize(dftracer::utils::plugins::Host) {}
-};
-
-// Owns a PluginFold plus its trivial backing plugin, exposing the wired host.
-// The fold references the plugin, so it must be destroyed before the plugin.
-struct HostFixture {
-    dstd::StringIntern intern;
-    dftu_plugin* plugin =
-        dftracer::utils::plugins::make_plugin<TrivialSlice>(nullptr);
-    dstd::UniquePtr<plugins::host::PluginFold> fold =
-        dstd::make_unique<plugins::host::PluginFold>(plugin, intern);
-    dftu_plugin_host& host() { return fold->host(); }
-    dftu_ctx* ctx() { return ctx_.get(); }
-    test_plugin_common::Ctx ctx_;
-    dftu_str intern_str(dstd::CStringView s) {
-        return host().intern(host().h, s.c_str(),
-                             static_cast<std::uint32_t>(s.size()));
-    }
-    ~HostFixture() {
-        fold.reset();
-        if (plugin && plugin->destroy) plugin->destroy(plugin->self);
-    }
-};
+using plugin_test::HostFixture;
 
 std::uint64_t file_size(dstd::CStringView path) {
     struct stat st{};
@@ -127,41 +103,11 @@ TEST_CASE("plugin host: trace write then read round-trips events") {
     REQUIRE(w != nullptr);
 
     const std::uint32_t N = 50;
-    dstd::Vector<dstd::String> cats(N, "POSIX"), names(N, "write");
-    dstd::Vector<std::uint64_t> pid(N, 7), tid(N, 9), ts(N), dur(N, 3);
-    dstd::Vector<std::int64_t> ph(N, DFTU_PH_COMPLETE);
-    for (std::uint32_t i = 0; i < N; ++i) ts[i] = 1000000 + i * 100;
-
-    auto string_col = [](dstd::Span<const dstd::String> vals) -> dftu_series* {
-        dstd::Vector<std::int32_t> offsets(vals.size() + 1, 0);
-        dstd::String data;
-        for (std::size_t i = 0; i < vals.size(); ++i) {
-            data += vals[i];
-            offsets[i + 1] = static_cast<std::int32_t>(data.size());
-        }
-        return dftu_series_new_string(
-            DFTU_TYPE_STRING, offsets.data(), data.data(),
-            static_cast<std::int64_t>(vals.size()), nullptr);
-    };
-    const char* col_names[7] = {"cat", "name", "ph", "pid", "tid", "ts", "dur"};
-    dftu_series* cols[7] = {
-        string_col(cats),
-        string_col(names),
-        dftu_series_new_flat(DFTU_TYPE_INT64, ph.data(),
-                             static_cast<std::int64_t>(N), nullptr),
-        dftu_series_new_flat(DFTU_TYPE_UINT64, pid.data(),
-                             static_cast<std::int64_t>(N), nullptr),
-        dftu_series_new_flat(DFTU_TYPE_UINT64, tid.data(),
-                             static_cast<std::int64_t>(N), nullptr),
-        dftu_series_new_flat(DFTU_TYPE_UINT64, ts.data(),
-                             static_cast<std::int64_t>(N), nullptr),
-        dftu_series_new_flat(DFTU_TYPE_UINT64, dur.data(),
-                             static_cast<std::int64_t>(N), nullptr)};
-    dftu_dataframe* df = dftu_dataframe_new(col_names, cols, 7);
-    REQUIRE(df != nullptr);
-
-    CHECK(tr->trace_write(fx.ctx(), host.h, w, df) == DFTU_OK);
-    dftu_dataframe_free(df);
+    {
+        plugin_test::TestFrame frame = plugin_test::trace_test_frame(N);
+        REQUIRE(frame.df != nullptr);
+        CHECK(tr->trace_write(fx.ctx(), host.h, w, frame.df) == DFTU_OK);
+    }
     CHECK(tr->trace_close(fx.ctx(), host.h, w) == DFTU_OK);
     REQUIRE(file_size(trace) > 0);
 
@@ -283,28 +229,8 @@ TEST_CASE("plugin host: trace close writes line-ended members and the tail") {
     reinterpret_cast<plugins::host::PluginTraceWriter*>(w)->buffer = expected;
     REQUIRE(tr->trace_close(fx.ctx(), host.h, w) == DFTU_OK);
 
-    dstd::String decoded, last;
-    {
-        dstd::String gz =
-            dstd::fs::read_file(dstd::PathView(trace)).value_or(dstd::String());
-        z_stream zs{};
-        REQUIRE(inflateInit2(&zs, 15 + 16) == Z_OK);
-        zs.next_in = reinterpret_cast<Bytef*>(gz.data());
-        zs.avail_in = static_cast<uInt>(gz.size());
-        dstd::Vector<char> buf(1 << 16);
-        while (zs.avail_in > 0) {
-            zs.next_out = reinterpret_cast<Bytef*>(buf.data());
-            zs.avail_out = static_cast<uInt>(buf.size());
-            const int rc = inflate(&zs, Z_NO_FLUSH);
-            REQUIRE((rc == Z_OK || rc == Z_STREAM_END));
-            decoded.append(buf.data(), buf.size() - zs.avail_out);
-            if (rc == Z_STREAM_END) {
-                last.push_back(decoded.back());
-                REQUIRE(inflateReset(&zs) == Z_OK);
-            }
-        }
-        inflateEnd(&zs);
-    }
+    dstd::String last;
+    const dstd::String decoded = dftu_fileio_test::inflate_members(trace, last);
     CHECK(decoded == expected);
     CHECK(last.size() > 1);
     for (std::size_t i = 0; i + 1 < last.size(); ++i) CHECK(last[i] == '\n');

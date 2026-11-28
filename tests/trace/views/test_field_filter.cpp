@@ -14,6 +14,28 @@ using namespace dftracer::utils::trace::views;
 using namespace dftu_utils_test;
 using namespace test_view_common;
 
+namespace {
+
+std::int64_t count_rows_in_phase(dstd::CStringView gz, Phase ph,
+                                 dstd::StringView q) {
+    return run(view_of(gz).phase(ph).duql(q).collect()).num_rows();
+}
+
+struct QueryRows {
+    dstd::StringView query;
+    std::int64_t rows;
+};
+
+template <std::size_t N>
+void check_event_rows(dstd::CStringView gz, const QueryRows (&expected)[N]) {
+    for (const auto& row : expected) {
+        CAPTURE(row.query);
+        CHECK(count_rows_in_phase(gz, Phase::Events, row.query) == row.rows);
+    }
+}
+
+}  // namespace
+
 TEST_SUITE("View unified F filter") {
     TEST_CASE("F predicate pushes down like the query DSL") {
         const auto& s = shared_trace();
@@ -62,21 +84,9 @@ TEST_SUITE("View unified F filter") {
                     << 1000 + i * 100 << R"(,"ph":3,"args":{"dur":)" << i % 100
                     << R"(,"dft_cnt":2}})" << "\n";
         }
-        const dstd::String gz = plain + ".gz";
-        REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
-                                                                   16 * 1024));
-        dstd::fs::remove(plain).discard();
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}))
-                .build());
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const dstd::String gz = gzip_and_index(plain, 16 * 1024);
         auto count = [&](Phase ph, dstd::StringView q) {
-            return run(View::from_file(dstd::String(gz), dstd::String(idx))
-                           .phase(ph)
-                           .duql(q)
-                           .collect())
-                .num_rows();
+            return count_rows_in_phase(gz, ph, q);
         };
         CHECK(count(Phase::Events, "dur >= 4500") == 500);
         CHECK(count(Phase::Events, "tid == 7") == 4000);
@@ -104,37 +114,25 @@ TEST_SUITE("View unified F filter") {
             for (int i = 6000; i < 9000; ++i)
                 rec(i, i % 2 == 0 ? "\"5\"" : "\"7\"");
         }
-        const dstd::String gz = plain + ".gz";
-        REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
-                                                                   16 * 1024));
-        dstd::fs::remove(plain).discard();
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}))
-                .build());
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
-        auto count = [&](dstd::StringView q) {
-            return run(View::from_file(dstd::String(gz), dstd::String(idx))
-                           .phase(Phase::Events)
-                           .duql(q)
-                           .collect())
-                .num_rows();
+        const dstd::String gz = gzip_and_index(plain, 16 * 1024);
+        const QueryRows expected[] = {
+            {"args.size == 5", 3000},
+            {"args.size == 5.0", 3000},
+            {"args.size == 5.5", 1500},
+            {"args.size == 7", 1500},
+            {"args.size == 7.0", 1500},
+            {"args.size == 5.25", 0},
+            {R"(args.size == "5")", 1500},
+            {R"(args.size == "7")", 1500},
+            {R"(args.size == "5.5")", 0},
+            {"args.size in [5, 7]", 4500},
+            {"pid == 1", 9000},
+            {"pid == 1.0", 9000},
+            {R"(pid == "1")", 0},
+            {"tid == 7", 9000},
+            {"tid == 8", 0},
         };
-        CHECK(count("args.size == 5") == 3000);
-        CHECK(count("args.size == 5.0") == 3000);
-        CHECK(count("args.size == 5.5") == 1500);
-        CHECK(count("args.size == 7") == 1500);
-        CHECK(count("args.size == 7.0") == 1500);
-        CHECK(count("args.size == 5.25") == 0);
-        CHECK(count(R"(args.size == "5")") == 1500);
-        CHECK(count(R"(args.size == "7")") == 1500);
-        CHECK(count(R"(args.size == "5.5")") == 0);
-        CHECK(count("args.size in [5, 7]") == 4500);
-        CHECK(count("pid == 1") == 9000);
-        CHECK(count("pid == 1.0") == 9000);
-        CHECK(count(R"(pid == "1")") == 0);
-        CHECK(count("tid == 7") == 9000);
-        CHECK(count("tid == 8") == 0);
+        check_event_rows(gz, expected);
     }
 
     TEST_CASE("a zone keeps the real value of a small double") {
@@ -153,27 +151,13 @@ TEST_SUITE("View unified F filter") {
             for (int i = 3000; i < 6000; ++i)
                 rec(i, i % 2 == 0 ? "5.0" : "6.5");
         }
-        const dstd::String gz = plain + ".gz";
-        REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
-                                                                   16 * 1024));
-        dstd::fs::remove(plain).discard();
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}))
-                .build());
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
-        auto count = [&](dstd::StringView q) {
-            return run(View::from_file(dstd::String(gz), dstd::String(idx))
-                           .phase(Phase::Events)
-                           .duql(q)
-                           .collect())
-                .num_rows();
+        const dstd::String gz = gzip_and_index(plain, 16 * 1024);
+        const QueryRows expected[] = {
+            {"args.lat > 1.5e-7", 5000}, {"args.lat >= 3e-7", 4000},
+            {"args.lat < 1.5e-7", 1000}, {"args.lat < 1e-7", 0},
+            {"args.lat == 2e-7", 1000},
         };
-        CHECK(count("args.lat > 1.5e-7") == 5000);
-        CHECK(count("args.lat >= 3e-7") == 4000);
-        CHECK(count("args.lat < 1.5e-7") == 1000);
-        CHECK(count("args.lat < 1e-7") == 0);
-        CHECK(count("args.lat == 2e-7") == 1000);
+        check_event_rows(gz, expected);
     }
 
     TEST_CASE("a zone over ints and doubles prunes by exact numbers") {
@@ -191,29 +175,14 @@ TEST_SUITE("View unified F filter") {
             for (int i = 0; i < 3000; ++i) rec(i, ints[i % 3]);
             for (int i = 3000; i < 6000; ++i) rec(i, i % 2 == 0 ? "2.5" : "7");
         }
-        const dstd::String gz = plain + ".gz";
-        REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
-                                                                   16 * 1024));
-        dstd::fs::remove(plain).discard();
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}))
-                .build());
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
-        auto count = [&](dstd::StringView q) {
-            return run(View::from_file(dstd::String(gz), dstd::String(idx))
-                           .phase(Phase::Events)
-                           .duql(q)
-                           .collect())
-                .num_rows();
+        const dstd::String gz = gzip_and_index(plain, 16 * 1024);
+        const QueryRows expected[] = {
+            {"args.v > 3.5", 1500},  {"args.v < 2.5", 2000},
+            {"args.v >= 3", 2500},   {"args.v == 2.5", 1500},
+            {"args.v == 7.0", 1500}, {"args.v == 4", 0},
+            {"args.v > 7", 0},
         };
-        CHECK(count("args.v > 3.5") == 1500);
-        CHECK(count("args.v < 2.5") == 2000);
-        CHECK(count("args.v >= 3") == 2500);
-        CHECK(count("args.v == 2.5") == 1500);
-        CHECK(count("args.v == 7.0") == 1500);
-        CHECK(count("args.v == 4") == 0);
-        CHECK(count("args.v > 7") == 0);
+        check_event_rows(gz, expected);
     }
 
     TEST_CASE("a negated predicate keeps the events its positive form drops") {

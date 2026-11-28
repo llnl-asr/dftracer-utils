@@ -336,16 +336,9 @@ dftu_series* dftu_series_compare(const dftu_series* v, dftu_cmp_op op,
     dftracer::utils::dataframe::exact_rhs(phys, exact_op, rhs);
     op = static_cast<dftu_cmp_op>(exact_op);
 
-    auto* out = new dftu_series();
-    out->type = TypeId::Bool;
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
+    auto* out = dftracer::utils::dataframe::new_bool_series(v->length);
     out->null_count = v->null_count;
     out->validity = v->validity;  // shared: nulls propagate
-
-    std::size_t bytes = buffer_bytes(TypeId::Bool, v->length);
-    out->data = new_buffer(bytes);
-    std::memset(writable(out->data), 0, bytes);
     std::uint8_t* bits = writable(out->data);
     const void* data = v->data.data();
     std::int64_t n = v->length;
@@ -432,58 +425,36 @@ dftu_series* dftu_series_compare_series(const dftu_series* a,
         (!is_numeric_dispatchable(ta) || !is_numeric_dispatchable(tb)))
         return nullptr;
 
-    auto* out = new dftu_series();
-    out->type = TypeId::Bool;
-    out->encoding = Encoding::Flat;
-    out->length = n;
-    const std::size_t bytes = buffer_bytes(TypeId::Bool, n);
-    out->data = new_buffer(bytes);
-    std::memset(writable(out->data), 0, bytes);
+    auto* out = dftracer::utils::dataframe::new_bool_series(n);
     std::uint8_t* bits = writable(out->data);
-
-    // Null where either side is null: the AND of the two bitmaps.
-    if (a->validity.block() || b->validity.block()) {
-        out->validity = new_buffer(bytes);
-        std::uint8_t* v = writable(out->validity);
-        const std::uint8_t* va =
-            a->validity.block() ? a->validity.data() : nullptr;
-        const std::uint8_t* vb =
-            b->validity.block() ? b->validity.data() : nullptr;
-        std::int64_t nulls = 0;
-        for (std::size_t i = 0; i < bytes; ++i)
-            v[i] = static_cast<std::uint8_t>((va ? va[i] : 0xFF) &
-                                             (vb ? vb[i] : 0xFF));
-        for (std::int64_t i = 0; i < n; ++i)
-            if (!((v[i >> 3] >> (i & 7)) & 1)) ++nulls;
-        out->null_count = nulls;
-    }
+    dftracer::utils::dataframe::and_validity(a, b, out);
 
     constexpr std::int64_t GRAIN = std::int64_t{1} << 16;
     dftracer::utils::dataframe::parallel_for(
         n, GRAIN, [&](std::int64_t lo, std::int64_t hi) {
-            if (bytes_a) {
+            const auto compare_rows = [&](auto read) {
                 Series sa{const_cast<dftu_series*>(a)};
                 Series sb{const_cast<dftu_series*>(b)};
                 for (std::int64_t i = lo; i < hi; ++i)
-                    if (cmp_values(op, read_bytes(sa, i), read_bytes(sb, i)))
+                    if (cmp_values(op, read(sa, i), read(sb, i)))
                         bits[i >> 3] |=
                             static_cast<std::uint8_t>(1u << (i & 7));
                 sa.release();
                 sb.release();
+            };
+            if (bytes_a) {
+                compare_rows([](const Series& s, std::int64_t i) {
+                    return read_bytes(s, i);
+                });
             } else if (ta == tb) {
                 const void* pa = a->data.data();
                 const void* pb = b->data.data();
                 DFTRACER_UTILS_NUMERIC_DISPATCH(ta, compare_series_impl, pa, pb,
                                                 lo, hi, op, bits)
             } else {
-                Series sa{const_cast<dftu_series*>(a)};
-                Series sb{const_cast<dftu_series*>(b)};
-                for (std::int64_t i = lo; i < hi; ++i)
-                    if (cmp_values(op, read_f64(sa, i), read_f64(sb, i)))
-                        bits[i >> 3] |=
-                            static_cast<std::uint8_t>(1u << (i & 7));
-                sa.release();
-                sb.release();
+                compare_rows([](const Series& s, std::int64_t i) {
+                    return read_f64(s, i);
+                });
             }
         });
     return out;

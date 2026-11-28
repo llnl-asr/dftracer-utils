@@ -13,6 +13,7 @@
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <testing_runtime.h>
+#include <trace/gzip_member_helpers.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -21,47 +22,14 @@
 #include <random>
 
 using namespace dftracer::utils;
+using gzip_member_helpers::gzip_member;
+using gzip_member_helpers::hex_lines;
+using gzip_member_helpers::TempFile;
 
 namespace {
 
 // The readers read 1 MiB of compressed bytes at a time.
 constexpr std::size_t READ_BYTES = 1u << 20;
-
-// Random hex compresses about 2:1.
-dstd::String hex_lines(std::size_t bytes, std::uint32_t seed) {
-    std::mt19937 rng(seed);
-    static const char HEX[] = "0123456789abcdef";
-    dstd::String s;
-    s.reserve(bytes + 128);
-    while (s.size() < bytes) {
-        s += "{\"id\":\"";
-        for (int i = 0; i < 64; ++i) s += HEX[rng() & 15];
-        s += "\"}\n";
-    }
-    return s;
-}
-
-dstd::Vector<std::uint8_t> gzip(dstd::StringView text) {
-    fileio::compress::GzipMemberCompressor c;
-    dstd::Vector<std::uint8_t> out(c.bound(text.size()));
-    auto n = c.compress(text.data(), text.size(), out.data(), out.size());
-    REQUIRE(n.has_value());
-    out.resize(*n);
-    return out;
-}
-
-struct TempFile {
-    dstd::String path;
-    explicit TempFile(dstd::Span<const std::uint8_t> bytes) {
-        char tmpl[] = "/tmp/dftu_inflater_XXXXXX";
-        const int fd = ::mkstemp(tmpl);
-        REQUIRE(fd >= 0);
-        path = tmpl;
-        REQUIRE(::write(fd, bytes.data(), bytes.size()) ==
-                static_cast<ssize_t>(bytes.size()));
-    }
-    ~TempFile() { std::remove(path.c_str()); }
-};
 
 dstd::String read_all(dstd::CStringView path) {
     auto fd_file = dstd::File::open(path, {});
@@ -71,19 +39,11 @@ dstd::String read_all(dstd::CStringView path) {
     bool ok = false;
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
         trace::reader::internal::ReaderInflater inf;
-        off_t offset = 0;
-        auto initialize_result = co_await inf.initialize(fd, offset);
-        if (!initialize_result) co_return;
-        dstd::Vector<unsigned char> buf(1 << 20);
-        while (true) {
-            std::size_t n = 0;
-            auto read_result =
-                co_await inf.read(fd, offset, buf.data(), buf.size(), n);
-            if (!read_result) co_return;
-            if (n == 0) break;
-            out.append(reinterpret_cast<const char*>(buf.data()), n);
-        }
-        ok = true;
+        auto append = [&out](const unsigned char* data, std::size_t n) {
+            out.append(reinterpret_cast<const char*>(data), n);
+        };
+        auto task = gzip_member_helpers::inflate_into(inf, fd, append);
+        ok = co_await task;
     });
     REQUIRE(ok);
     return out;
@@ -107,12 +67,27 @@ dstd::String read_members(dstd::CStringView path) {
     return out;
 }
 
+// A member of `text` cut to `percent` of its bytes, still larger than a read.
+dstd::Vector<std::uint8_t> cut_member(dstd::StringView text, int percent) {
+    auto comp = gzip_member(text);
+    comp.resize(comp.size() * static_cast<std::size_t>(percent) / 100);
+    REQUIRE(comp.size() > READ_BYTES);
+    return comp;
+}
+
+// The text a cut file gave ends on a line and is a prefix of `text`.
+void check_complete_lines(dstd::StringView got, dstd::StringView text) {
+    REQUIRE(!got.empty());
+    CHECK(got.back() == '\n');
+    CHECK(got == text.substr(0, got.size()));
+}
+
 }  // namespace
 
 TEST_SUITE("ReaderInflater") {
     TEST_CASE("one member larger than one read decodes whole") {
         const auto text = hex_lines(3u << 20, 1);
-        const auto comp = gzip(text);
+        const auto comp = gzip_member(text);
         REQUIRE(comp.size() > READ_BYTES);
         TempFile f(comp);
         CHECK(read_all(f.path) == text);
@@ -124,30 +99,25 @@ TEST_SUITE("ReaderInflater") {
         const auto c = hex_lines(1u << 20, 4);
         dstd::Vector<std::uint8_t> comp;
         for (const auto* t : {&a, &b, &c}) {
-            const auto m = gzip(*t);
+            const auto m = gzip_member(*t);
             comp.insert(comp.end(), m.begin(), m.end());
         }
-        REQUIRE(gzip(a).size() > READ_BYTES);
+        REQUIRE(gzip_member(a).size() > READ_BYTES);
         TempFile f(comp);
         CHECK(read_all(f.path) == a + b + c);
     }
 
     TEST_CASE("a large cut member keeps the complete lines") {
         const auto text = hex_lines(5u << 20, 5);
-        auto comp = gzip(text);
-        comp.resize(comp.size() * 7 / 10);
-        REQUIRE(comp.size() > READ_BYTES);
-        TempFile f(comp);
+        TempFile f(cut_member(text, 70));
         const auto got = read_all(f.path);
-        REQUIRE(!got.empty());
-        CHECK(got.back() == '\n');
         CHECK(got.size() > text.size() / 2);
-        CHECK(got == text.substr(0, got.size()));
+        check_complete_lines(got, text);
     }
 
     TEST_CASE("the member line reader decodes one large member") {
         const auto text = hex_lines(3u << 20, 6);
-        TempFile f(gzip(text));
+        TempFile f(gzip_member(text));
         CHECK(read_members(f.path) == text);
     }
 
@@ -165,7 +135,7 @@ TEST_SUITE("ReaderInflater") {
             const auto& last = big_first ? small : big;
             dstd::Vector<std::uint8_t> comp;
             for (const auto* t : {&first, &small, &last}) {
-                const auto m = gzip(*t);
+                const auto m = gzip_member(*t);
                 comp.insert(comp.end(), m.begin(), m.end());
             }
             TempFile f(comp);
@@ -175,19 +145,13 @@ TEST_SUITE("ReaderInflater") {
 
     TEST_CASE("the member line reader keeps the lines of a cut file") {
         const auto text = hex_lines(5u << 20, 10);
-        auto comp = gzip(text);
-        comp.resize(comp.size() * 6 / 10);
-        REQUIRE(comp.size() > READ_BYTES);
-        TempFile f(comp);
-        const auto got = read_members(f.path);
-        REQUIRE(!got.empty());
-        CHECK(got.back() == '\n');
-        CHECK(got == text.substr(0, got.size()));
+        TempFile f(cut_member(text, 60));
+        check_complete_lines(read_members(f.path), text);
     }
 
     TEST_CASE("the index build counts one large member") {
         const auto text = hex_lines(3u << 20, 7);
-        TempFile f(gzip(text));
+        TempFile f(gzip_member(text));
         dstd::Optional<trace::index::gzip::GzipBuildArtifacts> arts;
         dftu_utils_test::run_coro(
             [&](coro::Scope& scope) -> coro::CoroTask<void> {

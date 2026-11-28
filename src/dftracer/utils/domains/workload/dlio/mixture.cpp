@@ -62,6 +62,19 @@ double sample_variance(dstd::Span<const double> data, double mean) {
     return sq / static_cast<double>(data.size());
 }
 
+// log(weight_k * pdf_k(x)) of every component, -inf where the pdf is not a
+// positive finite number.
+void component_log_densities(const FittedMixture& m, double x,
+                             dstd::Vector<double>& log_comp) {
+    for (std::size_t k = 0; k < log_comp.size(); ++k) {
+        const double p =
+            normal_pdf(x, m.components[k].mean, m.components[k].stddev);
+        log_comp[k] = (p > 0.0 && std::isfinite(p))
+                          ? std::log(m.weights[k]) + std::log(p)
+                          : -std::numeric_limits<double>::infinity();
+    }
+}
+
 }  // namespace
 
 FittedMixture fit_gaussian_mixture(dstd::Span<const double> data, int K,
@@ -97,13 +110,7 @@ FittedMixture fit_gaussian_mixture(dstd::Span<const double> data, int K,
         double ll = 0.0;
         for (std::size_t i = 0; i < N; ++i) {
             const double x = data[i];
-            for (int k = 0; k < K; ++k) {
-                const double p =
-                    normal_pdf(x, m.components[k].mean, m.components[k].stddev);
-                log_comp[k] = (p > 0.0 && std::isfinite(p))
-                                  ? std::log(m.weights[k]) + std::log(p)
-                                  : -std::numeric_limits<double>::infinity();
-            }
+            component_log_densities(m, x, log_comp);
             const double lse = log_sum_exp(log_comp);
             ll += lse;
             for (int k = 0; k < K; ++k) {
@@ -153,13 +160,7 @@ FittedMixture fit_gaussian_mixture(dstd::Span<const double> data, int K,
     // Final log-likelihood pass (uses the converged parameters).
     double ll = 0.0;
     for (double x : data) {
-        for (int k = 0; k < K; ++k) {
-            const double p =
-                normal_pdf(x, m.components[k].mean, m.components[k].stddev);
-            log_comp[k] = (p > 0.0 && std::isfinite(p))
-                              ? std::log(m.weights[k]) + std::log(p)
-                              : -std::numeric_limits<double>::infinity();
-        }
+        component_log_densities(m, x, log_comp);
         ll += log_sum_exp(log_comp);
     }
     m.log_likelihood = ll;

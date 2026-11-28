@@ -31,6 +31,32 @@ namespace dftracer::utils::coro {
 
 namespace detail {
 
+/// Collects items into lists of @p size.
+template <typename T>
+class ChunkBuilder {
+   public:
+    explicit ChunkBuilder(std::size_t size) : size_(size) {
+        chunk_.reserve(size);
+    }
+
+    /// True when the list is full.
+    bool add(T&& item) {
+        chunk_.push_back(std::move(item));
+        return chunk_.size() == size_;
+    }
+
+    bool empty() const { return chunk_.empty(); }
+
+    /// Hands out the list. Call restart() before the next add.
+    dstd::Vector<T> take() { return std::exchange(chunk_, dstd::Vector<T>{}); }
+
+    void restart() { chunk_.reserve(size_); }
+
+   private:
+    std::size_t size_;
+    dstd::Vector<T> chunk_;
+};
+
 template <typename T>
 struct StreamMessage {
     dstd::Optional<T> value;
@@ -430,19 +456,16 @@ template <typename T>
 AsyncGenerator<dstd::Vector<T>> chunks(AsyncGenerator<T> source,
                                        std::size_t size) {
     if (size == 0) dstd::fatal("coro: chunks needs a size above 0");
-    dstd::Vector<T> chunk;
-    chunk.reserve(size);
+    detail::ChunkBuilder<T> chunk(size);
     for (;;) {
         auto value = co_await source.next();
         if (!value) break;
-        chunk.push_back(std::move(*value));
-        if (chunk.size() == size) {
-            co_yield std::move(chunk);
-            chunk = dstd::Vector<T>{};
-            chunk.reserve(size);
+        if (chunk.add(std::move(*value))) {
+            co_yield chunk.take();
+            chunk.restart();
         }
     }
-    if (!chunk.empty()) co_yield std::move(chunk);
+    if (!chunk.empty()) co_yield chunk.take();
 }
 
 /// Yields pairs and ends with the shorter source. An item already read from the
@@ -733,19 +756,16 @@ Generator<T> concat(Generator<T> first, F factory) {
 template <typename T>
 Generator<dstd::Vector<T>> chunks(Generator<T> source, std::size_t size) {
     if (size == 0) dstd::fatal("coro: chunks needs a size above 0");
-    dstd::Vector<T> chunk;
-    chunk.reserve(size);
+    detail::ChunkBuilder<T> chunk(size);
     for (;;) {
         auto value = source.next();
         if (!value) break;
-        chunk.push_back(std::move(*value));
-        if (chunk.size() == size) {
-            co_yield std::move(chunk);
-            chunk = dstd::Vector<T>{};
-            chunk.reserve(size);
+        if (chunk.add(std::move(*value))) {
+            co_yield chunk.take();
+            chunk.restart();
         }
     }
-    if (!chunk.empty()) co_yield std::move(chunk);
+    if (!chunk.empty()) co_yield chunk.take();
 }
 
 /// @ref zip on a sync @ref Generator.

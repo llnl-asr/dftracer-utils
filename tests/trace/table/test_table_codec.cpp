@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -17,6 +18,7 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/table/table_helpers.h>
 
 #include <bit>
 #include <cmath>
@@ -38,10 +40,7 @@ constexpr std::int64_t I64_MAX = std::numeric_limits<std::int64_t>::max();
 constexpr std::uint64_t U64_MAX = std::numeric_limits<std::uint64_t>::max();
 
 dstd::Vector<std::uint8_t> bitmap(dstd::Span<const bool> valid) {
-    dstd::Vector<std::uint8_t> bits((valid.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < valid.size(); ++i)
-        if (valid[i]) bits[i / 8] |= static_cast<std::uint8_t>(1u << (i % 8));
-    return bits;
+    return dataframe::bitmap_of(valid);
 }
 
 dstd::String field_json(dstd::StringView name, dstd::StringView dtype,
@@ -198,22 +197,23 @@ void write_text(dstd::StringView path, dstd::StringView text) {
     REQUIRE(dstd::fs::write_file(path, text));
 }
 
-dstd::String gzip_members(dstd::StringView text, std::size_t member_bytes) {
-    fileio::compress::GzipMemberCompressor comp(6);
-    dstd::String all;
-    for (std::size_t at = 0; at < text.size(); at += member_bytes) {
-        const auto piece = text.substr(at, member_bytes);
-        auto member = comp.compress_member(piece.data(), piece.size());
-        REQUIRE(member.has_value());
-        all.append(reinterpret_cast<const char*>(member->data()),
-                   member->size());
-    }
-    return all;
+auto write_list_table(dstd::StringView path, dstd::StringView name, Series list,
+                      int header_rows) {
+    DataFrame frame;
+    frame.names.push_back(dstd::SharedString(name));
+    frame.columns.push_back(std::move(list));
+    const dstd::String fields[] = {
+        field_json(name, "object", "\"elem\":\"list\"")};
+    const dstd::StringView raw[] = {name};
+    WriteOptions options;
+    options.raw_columns = raw;
+    options.compress = false;
+    return write_table(frame, path, header_json(header_rows, fields), options);
 }
 
 void write_gzip_members(dstd::StringView path, dstd::StringView text,
                         std::size_t member_bytes) {
-    write_text(path, gzip_members(text, member_bytes));
+    write_text(path, table_helpers::gzip_members(text, member_bytes));
 }
 
 dstd::StringView first_line(dstd::StringView text) {
@@ -238,10 +238,7 @@ using Item = dstd::Optional<std::int32_t>;
 using Row = dstd::Optional<dstd::Vector<Item>>;
 
 dstd::Vector<std::uint8_t> pack(dstd::Span<const std::uint8_t> flags) {
-    dstd::Vector<std::uint8_t> bits((flags.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < flags.size(); ++i)
-        if (flags[i]) bits[i / 8] |= static_cast<std::uint8_t>(1u << (i % 8));
-    return bits;
+    return dataframe::bitmap_of(flags);
 }
 
 // A List<Int32> column from rows, a null Row being a null list.
@@ -412,7 +409,7 @@ TEST_SUITE("trace::table codec") {
             write_table(sample.frame, plain, sample.header, plain_options()));
         const dstd::String text = read_text(plain);
         auto want = dftu_utils_test::ok(read_table(plain));
-        const dstd::String one = gzip_members(text, text.size());
+        const dstd::String one = table_helpers::gzip_members(text, text.size());
         // An extra field holding a whole gzip header puts a false member start
         // in the file.
         dstd::String forged = one.substr(0, 3);
@@ -433,7 +430,8 @@ TEST_SUITE("trace::table codec") {
         const dstd::String plain = env.dir() + "/p.pfw";
         REQUIRE(
             write_table(sample.frame, plain, sample.header, plain_options()));
-        const dstd::String good = gzip_members(read_text(plain), 1 << 20);
+        const dstd::String good =
+            table_helpers::gzip_members(read_text(plain), 1 << 20);
         const dstd::String path = env.dir() + "/bad.pfw.gz";
 
         dstd::String crc = good;
@@ -458,7 +456,8 @@ TEST_SUITE("trace::table codec") {
         const dstd::String plain = env.dir() + "/p.pfw";
         REQUIRE(
             write_table(sample.frame, plain, sample.header, plain_options()));
-        dstd::String forged = gzip_members(read_text(plain), 1 << 20);
+        dstd::String forged =
+            table_helpers::gzip_members(read_text(plain), 1 << 20);
         for (std::size_t i = 1; i <= 4; ++i) forged[forged.size() - i] = '\xff';
         const dstd::String path = env.dir() + "/isize.pfw.gz";
         write_text(path, forged);
@@ -742,18 +741,8 @@ TEST_SUITE("trace::table codec") {
         Series child = Series::strings(items, item_valid);
         const std::int32_t offsets[] = {0, 2, 2, 4};
         Series list = Series::list(offsets, std::move(child));
-        DataFrame frame;
-        frame.names.push_back(dstd::SharedString("tags"));
-        frame.columns.push_back(std::move(list));
-        const dstd::String fields[] = {
-            field_json("tags", "object", "\"elem\":\"list\"")};
-        const dstd::StringView raw[] = {"tags"};
-        WriteOptions options;
-        options.raw_columns = raw;
-        options.compress = false;
         const dstd::String path = env.dir() + "/list.pfw";
-        dftu_utils_test::ok(
-            write_table(frame, path, header_json(3, fields), options));
+        dftu_utils_test::ok(write_list_table(path, "tags", std::move(list), 3));
         auto t = dftu_utils_test::ok(read_table(path));
         const Series& back = t.frame.columns[0];
         CHECK(back.string_at(0) == "[\"a\",\"b\"]");
@@ -767,18 +756,8 @@ TEST_SUITE("trace::table codec") {
         Series child = Series::flat_f64(items, 2);
         const std::int32_t offsets[] = {0, 2};
         Series list = Series::list(offsets, std::move(child));
-        DataFrame frame;
-        frame.names.push_back(dstd::SharedString("xs"));
-        frame.columns.push_back(std::move(list));
-        const dstd::String fields[] = {
-            field_json("xs", "object", "\"elem\":\"list\"")};
-        const dstd::StringView raw[] = {"xs"};
-        WriteOptions options;
-        options.raw_columns = raw;
-        options.compress = false;
         const dstd::String path = env.dir() + "/nan_list.pfw";
-        auto written =
-            write_table(frame, path, header_json(1, fields), options);
+        auto written = write_list_table(path, "xs", std::move(list), 1);
         REQUIRE_FALSE(written.has_value());
         CHECK(code_of(written.error()) == common::ErrorCode::InvalidArgument);
     }
@@ -791,18 +770,8 @@ TEST_SUITE("trace::table codec") {
         REQUIRE(child.encoding() == dataframe::Encoding::Dictionary);
         const std::int32_t offsets[] = {0, 2, 3};
         Series list = Series::list(offsets, std::move(child));
-        DataFrame frame;
-        frame.names.push_back(dstd::SharedString("tags"));
-        frame.columns.push_back(std::move(list));
-        const dstd::String fields[] = {
-            field_json("tags", "object", "\"elem\":\"list\"")};
-        const dstd::StringView raw[] = {"tags"};
-        WriteOptions options;
-        options.raw_columns = raw;
-        options.compress = false;
         const dstd::String path = env.dir() + "/dict_list.pfw";
-        dftu_utils_test::ok(
-            write_table(frame, path, header_json(2, fields), options));
+        dftu_utils_test::ok(write_list_table(path, "tags", std::move(list), 2));
         auto t = dftu_utils_test::ok(read_table(path));
         const Series& back = t.frame.columns[0];
         CHECK(back.string_at(0) == "[\"x\",\"y\"]");

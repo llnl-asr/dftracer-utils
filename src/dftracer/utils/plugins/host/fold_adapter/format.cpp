@@ -58,29 +58,10 @@ class TreeBuilder {
     bool build_json(const json::DomValue& v, dftu_value& out, int depth) {
         if (depth > MAX_DEPTH) return fail("nested too deep");
         switch (v.type()) {
-            case json::DomValue::Type::Object: {
-                dstd::Vector<dftu_member> members;
-                v.for_each_member(
-                    [&](dstd::StringView key, json::DomValue child) {
-                        if (!failure_.empty()) return;
-                        dftu_value& slot = doc_.values.emplace_back();
-                        if (build_json(child, slot, depth + 1))
-                            add_member(members, key, slot);
-                    });
-                if (!failure_.empty()) return false;
-                return finish_members(members, out);
-            }
-            case json::DomValue::Type::Array: {
-                dstd::Vector<dftu_value> items;
-                v.for_each_element([&](json::DomValue child) {
-                    if (!failure_.empty()) return;
-                    dftu_value item{};
-                    if (build_json(child, item, depth + 1))
-                        items.push_back(item);
-                });
-                if (!failure_.empty()) return false;
-                return finish_items(items, out);
-            }
+            case json::DomValue::Type::Object:
+                return build_object(v, out, depth);
+            case json::DomValue::Type::Array:
+                return build_array(v, out, depth);
             case json::DomValue::Type::String:
                 return set_string(v.as_string(), out);
             case json::DomValue::Type::Int:
@@ -108,27 +89,8 @@ class TreeBuilder {
 
     bool build_yaml(const yaml::Value& v, dftu_value& out, int depth) {
         if (depth > MAX_DEPTH) return fail("nested too deep");
-        if (v.is_object()) {
-            dstd::Vector<dftu_member> members;
-            v.for_each_member([&](dstd::StringView key, yaml::Value child) {
-                if (!failure_.empty()) return;
-                dftu_value& slot = doc_.values.emplace_back();
-                if (build_yaml(child, slot, depth + 1))
-                    add_member(members, key, slot);
-            });
-            if (!failure_.empty()) return false;
-            return finish_members(members, out);
-        }
-        if (v.is_array()) {
-            dstd::Vector<dftu_value> items;
-            v.for_each_element([&](yaml::Value child) {
-                if (!failure_.empty()) return;
-                dftu_value item{};
-                if (build_yaml(child, item, depth + 1)) items.push_back(item);
-            });
-            if (!failure_.empty()) return false;
-            return finish_items(items, out);
-        }
+        if (v.is_object()) return build_object(v, out, depth);
+        if (v.is_array()) return build_array(v, out, depth);
         if (v.is_null()) {
             out.kind = DFTU_VAL_NULL;
             return true;
@@ -137,6 +99,38 @@ class TreeBuilder {
     }
 
    private:
+    bool build(const json::DomValue& v, dftu_value& out, int depth) {
+        return build_json(v, out, depth);
+    }
+
+    bool build(const yaml::Value& v, dftu_value& out, int depth) {
+        return build_yaml(v, out, depth);
+    }
+
+    template <class V>
+    bool build_object(const V& v, dftu_value& out, int depth) {
+        dstd::Vector<dftu_member> members;
+        v.for_each_member([&](dstd::StringView key, auto child) {
+            if (!failure_.empty()) return;
+            dftu_value& slot = doc_.values.emplace_back();
+            if (build(child, slot, depth + 1)) add_member(members, key, slot);
+        });
+        if (!failure_.empty()) return false;
+        return finish_members(members, out);
+    }
+
+    template <class V>
+    bool build_array(const V& v, dftu_value& out, int depth) {
+        dstd::Vector<dftu_value> items;
+        v.for_each_element([&](auto child) {
+            if (!failure_.empty()) return;
+            dftu_value item{};
+            if (build(child, item, depth + 1)) items.push_back(item);
+        });
+        if (!failure_.empty()) return false;
+        return finish_items(items, out);
+    }
+
     bool fail(dstd::StringView reason) {
         if (failure_.empty()) failure_ = reason;
         return false;
@@ -167,23 +161,35 @@ class TreeBuilder {
             {copy.data(), static_cast<std::uint32_t>(key.size()), &slot});
     }
 
+    // Moves `entries` into the document, which owns them, and sets the count
+    // of `out`; fails when there are too many to count in a dftu_value.
+    template <class T>
+    bool keep_entries(dstd::Vector<T>& entries,
+                      dstd::Deque<dstd::Vector<T>>& store,
+                      dstd::StringView too_many, dftu_value& out, T*& data) {
+        if (entries.size() > std::numeric_limits<std::uint32_t>::max())
+            return fail(too_many);
+        out.count = static_cast<std::uint32_t>(entries.size());
+        store.push_back(std::move(entries));
+        data = store.back().data();
+        return true;
+    }
+
     bool finish_members(dstd::Vector<dftu_member>& members, dftu_value& out) {
-        if (members.size() > std::numeric_limits<std::uint32_t>::max())
-            return fail("too many members");
+        dftu_member* data = nullptr;
+        if (!keep_entries(members, doc_.members, "too many members", out, data))
+            return false;
         out.kind = DFTU_VAL_OBJECT;
-        out.count = static_cast<std::uint32_t>(members.size());
-        doc_.members.push_back(std::move(members));
-        out.as.members = doc_.members.back().data();
+        out.as.members = data;
         return true;
     }
 
     bool finish_items(dstd::Vector<dftu_value>& items, dftu_value& out) {
-        if (items.size() > std::numeric_limits<std::uint32_t>::max())
-            return fail("too many elements");
+        dftu_value* data = nullptr;
+        if (!keep_entries(items, doc_.items, "too many elements", out, data))
+            return false;
         out.kind = DFTU_VAL_ARRAY;
-        out.count = static_cast<std::uint32_t>(items.size());
-        doc_.items.push_back(std::move(items));
-        out.as.items = doc_.items.back().data();
+        out.as.items = data;
         return true;
     }
 
@@ -270,23 +276,32 @@ struct FormatWriter {
     FormatWriter(const FormatWriter&) = delete;
     FormatWriter& operator=(const FormatWriter&) = delete;
 
-    void null() {
+    template <class Fn>
+    void visit(Fn&& fn) {
         if (yaml_writer)
-            yaml_writer->null();
+            fn(*yaml_writer);
         else
-            json_writer->null();
+            fn(*json_writer);
+    }
+
+    void null() {
+        visit([](auto& writer) { writer.null(); });
+    }
+    void begin(bool is_array) {
+        visit([is_array](auto& writer) {
+            if (is_array)
+                writer.begin_array();
+            else
+                writer.begin_object();
+        });
     }
     void end(bool is_array) {
-        if (yaml_writer) {
+        visit([is_array](auto& writer) {
             if (is_array)
-                yaml_writer->end_array();
+                writer.end_array();
             else
-                yaml_writer->end_object();
-        } else if (is_array) {
-            json_writer->end_array();
-        } else {
-            json_writer->end_object();
-        }
+                writer.end_object();
+        });
     }
 
     dstd::String out;
@@ -324,10 +339,15 @@ dftu_status yaml_writer_new(::dftu_ctx* ctx, void*,
     return writer_new(ctx, true, out);
 }
 
-// Checks that a value may start here.
-dftu_status begin_value(::dftu_ctx* ctx, dstd::StringView op, FormatWriter* w) {
+dftu_status check_open(::dftu_ctx* ctx, dstd::StringView op, FormatWriter* w) {
     if (w == nullptr) return invalid(ctx, op, "the writer is NULL");
     if (w->finished) return invalid(ctx, op, "the writer is finished");
+    return DFTU_OK;
+}
+
+// Checks that a value may start here.
+dftu_status begin_value(::dftu_ctx* ctx, dstd::StringView op, FormatWriter* w) {
+    if (dftu_status st = check_open(ctx, op, w); st < 0) return st;
     if (w->frames.empty()) {
         if (w->root_done) return invalid(ctx, op, "a second root");
     } else if (!w->frames.back().is_array && !w->frames.back().key_pending) {
@@ -348,16 +368,7 @@ dftu_status begin_container(::dftu_ctx* ctx, ::dftu_format_writer* handle,
     const char* op = is_array ? "begin_array" : "begin_object";
     FormatWriter* w = writer_of(handle);
     if (dftu_status st = begin_value(ctx, op, w); st < 0) return st;
-    if (w->yaml_writer) {
-        if (is_array)
-            w->yaml_writer->begin_array();
-        else
-            w->yaml_writer->begin_object();
-    } else if (is_array) {
-        w->json_writer->begin_array();
-    } else {
-        w->json_writer->begin_object();
-    }
+    w->begin(is_array);
     w->frames.push_back({is_array, false});
     return DFTU_OK;
 }
@@ -366,8 +377,7 @@ dftu_status end_container(::dftu_ctx* ctx, ::dftu_format_writer* handle,
                           bool is_array) {
     const char* op = is_array ? "end_array" : "end_object";
     FormatWriter* w = writer_of(handle);
-    if (w == nullptr) return invalid(ctx, op, "the writer is NULL");
-    if (w->finished) return invalid(ctx, op, "the writer is finished");
+    if (dftu_status st = check_open(ctx, op, w); st < 0) return st;
     if (w->frames.empty()) return invalid(ctx, op, "nothing is open");
     if (w->frames.back().is_array != is_array)
         return invalid(ctx, op, "the open container is the other kind");
@@ -401,8 +411,7 @@ dftu_status check_text_arg(::dftu_ctx* ctx, dstd::StringView op,
 dftu_status format_key(::dftu_ctx* ctx, ::dftu_format_writer* handle,
                        const char* k, std::uint64_t len) {
     FormatWriter* w = writer_of(handle);
-    if (w == nullptr) return invalid(ctx, "key", "the writer is NULL");
-    if (w->finished) return invalid(ctx, "key", "the writer is finished");
+    if (dftu_status st = check_open(ctx, "key", w); st < 0) return st;
     if (dftu_status st = check_text_arg(ctx, "key", k == nullptr && len != 0);
         st < 0)
         return st;
@@ -428,10 +437,7 @@ dftu_status write_scalar(::dftu_ctx* ctx, dstd::StringView op,
                          ::dftu_format_writer* handle, Write&& write) {
     FormatWriter* w = writer_of(handle);
     if (dftu_status st = begin_value(ctx, op, w); st < 0) return st;
-    if (w->yaml_writer)
-        write(*w->yaml_writer);
-    else
-        write(*w->json_writer);
+    w->visit(write);
     end_value(w);
     return DFTU_OK;
 }

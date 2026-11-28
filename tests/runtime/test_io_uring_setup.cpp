@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
+#include <runtime/kernel_version.h>
 
 #ifdef DFTRACER_UTILS_HAVE_IO_URING
 
@@ -9,7 +10,6 @@
 #include <dftracer/utils/runtime/io/io_uring_register.h>
 #include <dftracer/utils/runtime/io/io_uring_wrapper.h>
 #include <sched.h>
-#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -18,6 +18,7 @@
 #include <cstring>
 
 using namespace dftracer::utils;
+using dftu_runtime_test::kernel_at_least;
 using runtime::io::uring::Ring;
 using runtime::io::uring::RingOptions;
 
@@ -25,17 +26,6 @@ namespace {
 
 constexpr unsigned RING_ENTRIES = 8;
 constexpr int WAIT_LIMIT_MS = 5000;
-
-bool kernel_at_least(int major, int minor) {
-    struct utsname name;
-    if (::uname(&name) != 0) return true;
-    int have_major = 0;
-    int have_minor = 0;
-    if (std::sscanf(name.release, "%d.%d", &have_major, &have_minor) != 2) {
-        return true;
-    }
-    return have_major > major || (have_major == major && have_minor >= minor);
-}
 
 // Opens `ring` with `options`. A refusal skips only on a kernel older than
 // the one that has the flag; on a newer one it fails, and so does a ring that

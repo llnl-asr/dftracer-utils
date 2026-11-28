@@ -20,6 +20,7 @@
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <doctest/doctest.h>
+#include <plugins/fold_harness.h>
 #include <task_result.h>
 
 #include <cstdint>
@@ -28,6 +29,8 @@
 using namespace dftracer::utils;
 
 namespace {
+
+using plugin_test::finalize_now;
 
 // Counts events per slice, merges the counts, and emits "count=<total>" as a
 // named opaque blob at finalize via the plugin.h Host wrapper.
@@ -69,19 +72,6 @@ dstd::Vector<trace::views::detail::FoldEvent> make_events(std::uint64_t count) {
         evs[i].phase = dftracer::utils::trace::RecordPhase::Complete;
     }
     return evs;
-}
-
-void finalize_now(plugins::host::PluginFold& f) {
-    Runtime rt(1);
-    dftu_utils_test::ok(
-        rt.submit(coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-                      const trace::views::detail::CoverageSet covered{};
-                      auto finalized = co_await f.finalize(covered);
-                      CHECK(finalized.has_value());
-                  }),
-                  "fin")
-            .wait());
-    rt.shutdown();
 }
 
 }  // namespace

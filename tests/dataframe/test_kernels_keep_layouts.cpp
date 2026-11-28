@@ -5,11 +5,14 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/frame_values.h>
+#include <dataframe/native_sample.h>
 #include <dataframe/selection_over.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/field_stat.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
@@ -46,6 +49,8 @@
 using namespace dftracer::utils;
 
 using namespace dftracer::utils::dataframe;
+using dftracer::utils::dataframe::test_types::bool_column;
+using dftracer::utils::dataframe::test_types::sample_decimal128;
 
 namespace {
 
@@ -69,16 +74,12 @@ Rows pool_rows(std::size_t n) {
 
 Series flat_of(const Rows& rows) {
     dstd::Vector<dstd::StringView> v;
-    dstd::Vector<std::uint8_t> valid((rows.size() + 7) / 8, 0);
     bool any_null = false;
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        v.emplace_back(rows[i] ? dstd::StringView(*rows[i])
-                               : dstd::StringView());
-        if (rows[i])
-            valid[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-        else
-            any_null = true;
+    for (const auto& row : rows) {
+        v.emplace_back(row ? dstd::StringView(*row) : dstd::StringView());
+        if (!row) any_null = true;
     }
+    const auto valid = bitmap_of(rows);
     return Series::strings(v, any_null ? valid.data() : nullptr);
 }
 
@@ -116,14 +117,6 @@ Rows pick(const Rows& rows, const Idx& idx) {
     for (std::int64_t k : idx)
         r.push_back(k < 0 ? Row() : rows[static_cast<std::size_t>(k)]);
     return r;
-}
-
-Series mask_of(dstd::Span<const std::uint8_t> v) {
-    dstd::Vector<std::uint8_t> bits((v.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < v.size(); ++i)
-        if (v[i]) bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-    return Series::flat(TypeId::Bool, bits.data(),
-                        static_cast<std::int64_t>(v.size()));
 }
 
 enum class Kind { Flat, View, DictFlat, DictView, SelFlat, SelView, SelDict };
@@ -271,6 +264,17 @@ dstd::String in_truth(const Series& col, dstd::StringView query) {
         evaluate_mask(duql::detail::QueryAccess::root(*q), f)));
 }
 
+void check_rowwise_null_layout(const Series& s, std::int64_t null_count,
+                               std::int64_t null_row, std::int64_t valid_row,
+                               std::int64_t valid_count) {
+    CHECK(s.handle()->null_count == 0);
+    CHECK(s.handle()->rowwise_nulls());
+    CHECK(s.null_count() == null_count);
+    CHECK(s.is_null(null_row));
+    CHECK_FALSE(s.is_null(valid_row));
+    CHECK(dftu_series_count(s.handle()) == valid_count);
+}
+
 }  // namespace
 
 TEST_SUITE("kernels keep layouts") {
@@ -289,12 +293,11 @@ TEST_SUITE("kernels keep layouts") {
         df.names = dstd::make_shared_strings({"cat", "id"});
         df.columns.push_back(flat.dictionary_encode());
         df.columns.push_back(Series::flat_i64(ids.data(), 1000));
-        DataFrame flat_df;
-        flat_df.names = dstd::make_shared_strings({"cat", "id"});
-        flat_df.columns.push_back(Series::strings(cats));
-        flat_df.columns.push_back(Series::flat_i64(ids.data(), 1000));
+        DataFrame flat_df =
+            test_types::frame({"cat", "id"}, Series::strings(cats),
+                              Series::flat_i64(ids.data(), 1000));
 
-        Series mask = mask_of(keep);
+        Series mask = bool_column(keep);
         DataFrame got = df.filter(mask);
         DataFrame want = flat_df.filter(mask);
         REQUIRE(got.num_rows() == 100);
@@ -331,7 +334,7 @@ TEST_SUITE("kernels keep layouts") {
                 keep.push_back(i % 4 == 1);
                 if (i % 4 == 1) kept.push_back(i);
             }
-            Series f = c.col.filter(mask_of(keep));
+            Series f = c.col.filter(bool_column(keep));
             CHECK(rows_of(f) == pick(c.rows, kept));
             if (c.kind == Kind::DictFlat || c.kind == Kind::DictView)
                 check_layout(c, f);
@@ -419,7 +422,7 @@ TEST_SUITE("kernels keep layouts") {
                 CHECK(rows_of(got.columns[0]) == rows_of(want.columns[0]));
                 check_layout(c, got.columns[0]);
             };
-            same(df.filter(mask_of(keep)), flat.filter(mask_of(keep)));
+            same(df.filter(bool_column(keep)), flat.filter(bool_column(keep)));
             same(df.head(10), flat.head(10));
             same(df.tail(10), flat.tail(10));
             same(df.slice(20, 30), flat.slice(20, 30));
@@ -949,16 +952,28 @@ dstd::String column_text(const Series& s) {
     return out;
 }
 
-void check_elementwise(const ElementwiseOp& op, const Series& dict,
-                       bool bool_result = false) {
+struct Applied {
+    Series want;
+    Series got;
+};
+
+Applied apply_to_both(const ElementwiseOp& op, const Series& dict) {
     CAPTURE(op.name);
     const Series flat_in = dict.materialize();
     REQUIRE(flat_in.valid());
-    const Series want{op.fn(flat_in.handle())};
-    const Series got{op.fn(dict.handle())};
-    REQUIRE(want.valid());
-    REQUIRE(got.valid());
-    CHECK(got.type() == want.type());
+    Applied out{Series{op.fn(flat_in.handle())}, Series{op.fn(dict.handle())}};
+    REQUIRE(out.want.valid());
+    REQUIRE(out.got.valid());
+    CHECK(out.got.type() == out.want.type());
+    return out;
+}
+
+void check_elementwise(const ElementwiseOp& op, const Series& dict,
+                       bool bool_result = false) {
+    CAPTURE(op.name);
+    const Applied applied = apply_to_both(op, dict);
+    const Series& want = applied.want;
+    const Series& got = applied.got;
     CHECK(static_cast<int>(got.handle()->time_unit()) ==
           static_cast<int>(want.handle()->time_unit()));
     CHECK(got.handle()->timezone() == want.handle()->timezone());
@@ -1224,12 +1239,7 @@ TEST_SUITE("dictionary fast path for elementwise ops") {
             nullptr);
         const Series got{dftu_series_str_extract(dict.handle(), "[0-9]", 5, 0)};
         REQUIRE(got.encoding() == Encoding::Dictionary);
-        CHECK(got.handle()->null_count == 0);
-        CHECK(got.handle()->rowwise_nulls());
-        CHECK(got.null_count() == 2);
-        CHECK(got.is_null(1));
-        CHECK_FALSE(got.is_null(2));
-        CHECK(dftu_series_count(got.handle()) == 3);
+        check_rowwise_null_layout(got, 2, 1, 2, 3);
         CHECK(truth_of(Series{dftu_series_null_mask(got.handle())}) == "FTFTF");
         CHECK(Series{dftu_series_drop_nulls(got.handle())}.length() == 3);
     }
@@ -1313,13 +1323,9 @@ const ElementwiseOp DIVISION_OPS[] = {
 
 void check_same_values(const ElementwiseOp& op, const Series& dict) {
     CAPTURE(op.name);
-    const Series flat_in = dict.materialize();
-    REQUIRE(flat_in.valid());
-    const Series want{op.fn(flat_in.handle())};
-    const Series got{op.fn(dict.handle())};
-    REQUIRE(want.valid());
-    REQUIRE(got.valid());
-    CHECK(got.type() == want.type());
+    const Applied applied = apply_to_both(op, dict);
+    const Series& want = applied.want;
+    const Series& got = applied.got;
     CHECK(column_text(got) == column_text(want));
     CHECK(got.null_count() == want.null_count());
 }
@@ -1500,12 +1506,7 @@ TEST_SUITE("dictionary nulls, ranges and layouts") {
             nullptr);
         const Series outer =
             dictionary_over(outer_codes, inner.share(), nullptr);
-        CHECK(outer.handle()->null_count == 0);
-        CHECK(outer.handle()->rowwise_nulls());
-        CHECK(outer.null_count() == 2);
-        CHECK(outer.is_null(1));
-        CHECK_FALSE(outer.is_null(0));
-        CHECK(dftu_series_count(outer.handle()) == 3);
+        check_rowwise_null_layout(outer, 2, 1, 0, 3);
         CHECK(column_text(outer) == "x,N,x,N,x,");
 
         const Idx sel = {0, -1, 1};
@@ -1585,12 +1586,7 @@ TEST_SUITE("dictionary nulls, ranges and layouts") {
         CHECK(checked_ops(dictionary_over(codes, std::move(dur), own.data())) >
               0);
 
-        const std::uint8_t dec[64] = {
-            7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-        Series d = Series::flat(TypeId::Decimal128, dec, 4, &entry_valid);
-        d.handle()->set_decimal(20, 3);
+        Series d = sample_decimal128(&entry_valid);
         CHECK(checked_ops(dictionary_over(codes, std::move(d), own.data())) >
               0);
     }
@@ -1817,7 +1813,7 @@ dstd::Vector<Layout> number_layouts(TypeId type, std::int64_t n) {
             keep.push_back(i % 5 != 3);
             if (keep.back()) cells.push_back(base[i]);
         }
-        Series filtered = numbers(type, base).filter(mask_of(keep));
+        Series filtered = numbers(type, base).filter(bool_column(keep));
         REQUIRE(filtered.encoding() == Encoding::Selection);
         out.push_back({"filtered", std::move(filtered), std::move(cells)});
     }
@@ -2805,9 +2801,8 @@ TEST_SUITE("kernels read every layout in place") {
         const std::int64_t n = 40;
         dstd::Vector<std::int64_t> ids;
         for (std::int64_t i = 0; i < n; ++i) ids.push_back(i);
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"a"});
-        df.columns.push_back(Series::flat_i64(ids.data(), n));
+        DataFrame df =
+            test_types::frame({"a"}, Series::flat_i64(ids.data(), n));
         dstd::Vector<dstd::Optional<bool>> rows;
         dstd::Vector<std::uint8_t> plain(static_cast<std::size_t>(n), 0);
         for (std::int64_t i = 0; i < n; ++i) {
@@ -2817,7 +2812,7 @@ TEST_SUITE("kernels read every layout in place") {
             plain[static_cast<std::size_t>(i)] = chosen && i % 7 != 3 ? 1 : 0;
         }
         // A null mask row selects nothing, so 27 of the 40 rows pass.
-        const DataFrame reference = df.filter(mask_of(plain));
+        const DataFrame reference = df.filter(bool_column(plain));
         REQUIRE(reference.num_rows() == 27);
         const dstd::String want_rows = dstd::fmt<"{}">(reference.num_rows());
         for (const Layout& c : bool_layouts(rows)) {
@@ -2862,16 +2857,15 @@ TEST_SUITE("kernels read every layout in place") {
                 on && !null && i % 13 != 0 ? 1 : 0;
             wide_ids.push_back(i);
         }
-        DataFrame big;
-        big.names = dstd::make_shared_strings({"a"});
-        big.columns.push_back(Series::flat_i64(wide_ids.data(), wide));
-        const DataFrame flat_want = big.filter(mask_of(wide_plain));
+        DataFrame big =
+            test_types::frame({"a"}, Series::flat_i64(wide_ids.data(), wide));
+        const DataFrame flat_want = big.filter(bool_column(wide_plain));
         Idx holes;
         for (std::int64_t i = 0; i < wide; ++i)
             holes.push_back(i % 13 == 0 ? -1 : i);
         dstd::Vector<Layout> wide_layouts = bool_layouts(wide_rows);
         wide_layouts.push_back({"selection with -1",
-                                selection_over(mask_of(wide_plain), holes),
+                                selection_over(bool_column(wide_plain), holes),
                                 Cells()});
         for (const Layout& c : wide_layouts) {
             CAPTURE(c.name);

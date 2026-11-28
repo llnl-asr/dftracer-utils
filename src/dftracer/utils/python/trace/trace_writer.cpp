@@ -347,6 +347,16 @@ bool drain_if_needed(WriterState &impl) {
     });
 }
 
+// The open writer, with `args_obj` read into its scratch. The drain releases
+// the GIL, so it comes before read_args takes views into the caller's strings;
+// nothing releases it from there to the write.
+WriterState *open_for_args(TraceWriterObject *self, PyObject *args_obj) {
+    WriterState *impl = open_impl(self);
+    if (!impl || !drain_if_needed(*impl) || !read_args(args_obj, impl->scratch))
+        return nullptr;
+    return impl;
+}
+
 PyObject *TraceWriter_write_event(TraceWriterObject *self, PyObject *args,
                                   PyObject *kwds) {
     PyObject *name_obj = nullptr, *cat_obj = nullptr;
@@ -363,11 +373,8 @@ PyObject *TraceWriter_write_event(TraceWriterObject *self, PyObject *args,
         !read_u64(ts_obj, ts) || !read_u64(dur_obj, dur) ||
         !read_u64(pid_obj, pid) || !read_u64(tid_obj, tid))
         return nullptr;
-    WriterState *impl = open_impl(self);
-    // The drain releases the GIL, so it comes before read_args takes views
-    // into the caller's strings; nothing releases it from there to the write.
-    if (!impl || !drain_if_needed(*impl) || !read_args(args_obj, impl->scratch))
-        return nullptr;
+    WriterState *impl = open_for_args(self, args_obj);
+    if (!impl) return nullptr;
     return guard([&]() -> PyObject * {
         py_unwrap(impl->writer->write_event(name, cat, ts, dur, pid, tid,
                                             impl->scratch.args));
@@ -392,10 +399,8 @@ PyObject *write_series(TraceWriterObject *self, PyObject *args,
         !read_u64(ts_obj, ts) || !read_u64(pid_obj, pid) ||
         !read_u64(tid_obj, tid))
         return nullptr;
-    WriterState *impl = open_impl(self);
-    // Drain before read_args: see write_event.
-    if (!impl || !drain_if_needed(*impl) || !read_args(args_obj, impl->scratch))
-        return nullptr;
+    WriterState *impl = open_for_args(self, args_obj);
+    if (!impl) return nullptr;
     return guard([&]() -> PyObject * {
         if constexpr (Aggregated)
             py_unwrap(impl->writer->write_aggregated(name, cat, ts, pid, tid,
@@ -430,10 +435,8 @@ PyObject *TraceWriter_write_metadata(TraceWriterObject *self, PyObject *args,
     if (!read_str(name_obj, "name", name) || !read_u64(pid_obj, pid) ||
         !read_u64(tid_obj, tid))
         return nullptr;
-    WriterState *impl = open_impl(self);
-    // Drain before read_args: see write_event.
-    if (!impl || !drain_if_needed(*impl) || !read_args(args_obj, impl->scratch))
-        return nullptr;
+    WriterState *impl = open_for_args(self, args_obj);
+    if (!impl) return nullptr;
     return guard([&]() -> PyObject * {
         py_unwrap(
             impl->writer->write_metadata(name, pid, tid, impl->scratch.args));
@@ -504,42 +507,43 @@ PyObject *TraceWriter_exit(TraceWriterObject *self, PyObject *args) {
 }
 
 PyMethodDef TraceWriter_methods[] = {
-    {"write_event", DFTU_PYCFUNCTION(TraceWriter_write_event),
+    {"write_event", DFTRACER_UTILS_PYCFUNCTION(TraceWriter_write_event),
      METH_VARARGS | METH_KEYWORDS,
      "write_event(name, cat, ts, dur, pid=0, tid=0, args=None) -> None\n"
      "\n"
      "Write one complete event (ph 1)."},
-    {"write_counter", DFTU_PYCFUNCTION(TraceWriter_write_counter),
+    {"write_counter", DFTRACER_UTILS_PYCFUNCTION(TraceWriter_write_counter),
      METH_VARARGS | METH_KEYWORDS,
      "write_counter(name, cat, ts, args=None, pid=0, tid=0) -> None\n"
      "\n"
      "Write one counter (ph 2)."},
-    {"write_aggregated", DFTU_PYCFUNCTION(TraceWriter_write_aggregated),
+    {"write_aggregated",
+     DFTRACER_UTILS_PYCFUNCTION(TraceWriter_write_aggregated),
      METH_VARARGS | METH_KEYWORDS,
      "write_aggregated(name, cat, ts, args=None, pid=0, tid=0) -> None\n"
      "\n"
      "Write one aggregated row (ph 3)."},
-    {"write_metadata", DFTU_PYCFUNCTION(TraceWriter_write_metadata),
+    {"write_metadata", DFTRACER_UTILS_PYCFUNCTION(TraceWriter_write_metadata),
      METH_VARARGS | METH_KEYWORDS,
      "write_metadata(name, args=None, pid=0, tid=0) -> None\n"
      "\n"
      "Write one metadata record (ph 4, ts 0)."},
-    {"write_raw", DFTU_PYCFUNCTION(TraceWriter_write_raw), METH_O,
+    {"write_raw", DFTRACER_UTILS_PYCFUNCTION(TraceWriter_write_raw), METH_O,
      "write_raw(data) -> None\n"
      "\n"
      "Append whole lines as they are. `data` is bytes, bytearray,\n"
      "memoryview or str and must end with a newline."},
-    {"close", DFTU_PYCFUNCTION(TraceWriter_close), METH_NOARGS,
+    {"close", DFTRACER_UTILS_PYCFUNCTION(TraceWriter_close), METH_NOARGS,
      "close() -> None\n"
      "\n"
      "Finish the file. Raises the first write error. Safe to call twice."},
-    {"discard", DFTU_PYCFUNCTION(TraceWriter_discard), METH_NOARGS,
+    {"discard", DFTRACER_UTILS_PYCFUNCTION(TraceWriter_discard), METH_NOARGS,
      "discard() -> None\n"
      "\n"
      "Close the writer and remove its output."},
-    {"__enter__", DFTU_PYCFUNCTION(TraceWriter_enter), METH_NOARGS,
+    {"__enter__", DFTRACER_UTILS_PYCFUNCTION(TraceWriter_enter), METH_NOARGS,
      "Enter the context manager."},
-    {"__exit__", DFTU_PYCFUNCTION(TraceWriter_exit), METH_VARARGS,
+    {"__exit__", DFTRACER_UTILS_PYCFUNCTION(TraceWriter_exit), METH_VARARGS,
      "Close on success; discard the output when the block raised."},
     {nullptr, nullptr, 0, nullptr}};
 

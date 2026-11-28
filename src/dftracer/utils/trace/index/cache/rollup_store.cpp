@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/serialization/binary_codec.h>
 #include <dftracer/utils/trace/index/cache/cache_store.h>
+#include <dftracer/utils/trace/index/cache/plan_inputs.h>
 #include <dftracer/utils/trace/index/cache/rollup_store.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
@@ -106,12 +107,7 @@ void add_rest_fields(dstd::String& sig,
         dstd::fatal(
             "rollup signature: the plan's record schema is not resolved");
     add(dstd::to_string(plan.record_schema->params_hash()));
-    dstd::Vector<const trace::views::ViewFile*> files;
-    files.reserve(plan.files.size());
-    for (const auto& f : plan.files) files.push_back(&f);
-    std::sort(files.begin(), files.end(),
-              [](auto* a, auto* b) { return a->file_path < b->file_path; });
-    for (auto* f : files) {
+    for (auto* f : files_by_path(plan)) {
         add(f->file_path);
         dftracer::utils::common::InputFileStat st;
         const bool ok = dftracer::utils::common::stat_input(f->file_path, st);

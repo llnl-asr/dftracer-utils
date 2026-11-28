@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
+#include <dataframe/quantile_reference.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -23,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -31,6 +34,8 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using dftracer::utils::dataframe::test_types::bits_of;
+using dftracer::utils::dataframe::test_types::str_list;
 using dftu_utils_test::span_of;
 
 namespace {
@@ -40,13 +45,6 @@ using Col = dstd::Vector<Opt>;
 using SCol = dstd::Vector<dstd::Optional<dstd::String>>;
 using Val = dstd::Optional<double>;
 using Vals = dstd::Vector<Val>;
-
-dstd::Vector<std::uint8_t> bits_of(dstd::Span<const std::uint8_t> ok) {
-    dstd::Vector<std::uint8_t> bits((ok.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < ok.size(); ++i)
-        if (ok[i]) bits[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
-    return bits;
-}
 
 Series i64s(dstd::Span<const std::int64_t> data,
             dstd::Span<const std::uint8_t> ok) {
@@ -78,23 +76,18 @@ Series plain(dstd::Span<const std::int64_t> v) {
 
 DataFrame make3(dstd::Span<const std::int64_t> p,
                 dstd::Span<const std::int64_t> o, const Col& v) {
-    DataFrame d;
-    d.names = dstd::make_shared_strings({"p", "o", "v"});
-    d.columns.push_back(plain(p));
-    d.columns.push_back(plain(o));
-    d.columns.push_back(i64s(v));
+    DataFrame d =
+        test_types::frame({"p", "o", "v"}, plain(p), plain(o), i64s(v));
     return d;
 }
 
 DataFrame make3u(dstd::Span<const std::int64_t> p,
                  dstd::Span<const std::int64_t> o,
                  dstd::Span<const std::uint64_t> v) {
-    DataFrame d;
-    d.names = dstd::make_shared_strings({"p", "o", "v"});
-    d.columns.push_back(plain(p));
-    d.columns.push_back(plain(o));
-    d.columns.push_back(Series::flat(TypeId::Uint64, v.data(),
-                                     static_cast<std::int64_t>(v.size())));
+    DataFrame d =
+        test_types::frame({"p", "o", "v"}, plain(p), plain(o),
+                          Series::flat(TypeId::Uint64, v.data(),
+                                       static_cast<std::int64_t>(v.size())));
     return d;
 }
 
@@ -108,6 +101,34 @@ DataFrame win(const DataFrame& in, dstd::Span<const dstd::String> part,
               dstd::Span<const dstd::String> order,
               dstd::Span<const WindowColumn> specs) {
     return dftu_utils_test::ok(dataframe::window(in, part, order, specs));
+}
+
+DataFrame win_po(const DataFrame& in, dstd::Span<const WindowColumn> specs) {
+    return win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
+               specs);
+}
+
+DataFrame win_po(const DataFrame& in,
+                 std::initializer_list<WindowColumn> specs) {
+    return win_po(in,
+                  dstd::Span<const WindowColumn>(specs.begin(), specs.size()));
+}
+
+DataFrame tags_frame() {
+    DataFrame in = test_types::frame(
+        {"p", "o", "tags"}, plain(span_of<std::int64_t>({1, 1})),
+        plain(span_of<std::int64_t>({20, 10})), tag_lists());
+    return in;
+}
+
+void expect_win_po_error(const DataFrame& in,
+                         std::initializer_list<WindowColumn> specs,
+                         common::ErrorCode code) {
+    dftu_utils_test::expect_error(
+        dataframe::window(
+            in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
+            dstd::Span<const WindowColumn>(specs.begin(), specs.size())),
+        code);
 }
 
 WindowColumn spec(WindowFunc func, dstd::Optional<dstd::String> value,
@@ -203,19 +224,6 @@ SCol strs(const DataFrame& d, dstd::StringView name) {
     return out;
 }
 
-dstd::Vector<dstd::String> str_list(const DataFrame& d, dstd::StringView name,
-                                    std::int64_t row) {
-    const Series c = column_of(d, name);
-    REQUIRE(c.type() == TypeId::List);
-    const std::int32_t* off = c.offsets();
-    REQUIRE(off != nullptr);
-    const Series elems = c.child(0).materialize();
-    dstd::Vector<dstd::String> out;
-    for (std::int32_t at = off[row]; at < off[row + 1]; ++at)
-        out.emplace_back(elems.string_at(at));
-    return out;
-}
-
 void check_dbls(const Vals& got, dstd::Span<const double> want) {
     REQUIRE(got.size() == want.size());
     for (std::size_t i = 0; i < want.size(); ++i) {
@@ -232,9 +240,7 @@ TEST_CASE("window - row_number resets per partition") {
                                span_of<std::int64_t>({10, 20, 30, 10, 20}),
                                {{}, {}, {}, {}, {}});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {spec(WindowFunc::RowNumber, dstd::nullopt, "rn")}));
+        win_po(in, {spec(WindowFunc::RowNumber, dstd::nullopt, "rn")});
     REQUIRE(out.num_columns() == 4);
     CHECK(out.names[3] == "rn");
     REQUIRE(out.num_rows() == 5);
@@ -246,10 +252,8 @@ TEST_CASE("window - rank vs dense_rank on ties") {
         make3(span_of<std::int64_t>({1, 1, 1}),
               span_of<std::int64_t>({10, 10, 20}), {{}, {}, {}});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {spec(WindowFunc::Rank, dstd::nullopt, "rk"),
-                 spec(WindowFunc::DenseRank, dstd::nullopt, "dr")}));
+        win_po(in, {spec(WindowFunc::Rank, dstd::nullopt, "rk"),
+                    spec(WindowFunc::DenseRank, dstd::nullopt, "dr")});
     REQUIRE(out.num_rows() == 3);
     CHECK(ints(out, "rk") == Col{1, 1, 3});
     CHECK(ints(out, "dr") == Col{1, 1, 2});
@@ -258,10 +262,9 @@ TEST_CASE("window - rank vs dense_rank on ties") {
 TEST_CASE("window - lag/lead boundary null and interior shift") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 1, 1}),
                                span_of<std::int64_t>({1, 2, 3}), {10, 20, 30});
-    const DataFrame out = win(
-        in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-        span_of<WindowColumn>({offset_spec(WindowFunc::Lag, "v", "lag", 1),
-                               offset_spec(WindowFunc::Lead, "v", "lead", 1)}));
+    const DataFrame out =
+        win_po(in, {offset_spec(WindowFunc::Lag, "v", "lag", 1),
+                    offset_spec(WindowFunc::Lead, "v", "lead", 1)});
     REQUIRE(out.num_rows() == 3);
     CHECK(ints(out, "lag") == Col{dstd::nullopt, 10, 20});
     CHECK(ints(out, "lead") == Col{20, 30, dstd::nullopt});
@@ -270,9 +273,7 @@ TEST_CASE("window - lag/lead boundary null and interior shift") {
 TEST_CASE("window - running sum resets per partition") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 1, 2}),
                                span_of<std::int64_t>({1, 2, 1}), {10, 20, 100});
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({spec(WindowFunc::RunningSum, "v", "rs")}));
+    const DataFrame out = win_po(in, {spec(WindowFunc::RunningSum, "v", "rs")});
     REQUIRE(out.num_rows() == 3);
     CHECK(ints(out, "rs") == Col{10, 30, 100});
 }
@@ -281,11 +282,9 @@ TEST_CASE("window - running min/max/count") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 1, 1}),
                                span_of<std::int64_t>({1, 2, 3}), {30, 10, 20});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {spec(WindowFunc::RunningMin, "v", "mn"),
-                 spec(WindowFunc::RunningMax, "v", "mx"),
-                 spec(WindowFunc::RunningCount, dstd::nullopt, "cnt")}));
+        win_po(in, {spec(WindowFunc::RunningMin, "v", "mn"),
+                    spec(WindowFunc::RunningMax, "v", "mx"),
+                    spec(WindowFunc::RunningCount, dstd::nullopt, "cnt")});
     REQUIRE(out.num_rows() == 3);
     CHECK(ints(out, "mn") == Col{30, 10, 10});
     CHECK(ints(out, "mx") == Col{30, 30, 30});
@@ -296,10 +295,8 @@ TEST_CASE("window - running sum skips null cell, count is count(*)") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 1, 1}),
                                span_of<std::int64_t>({1, 2, 3}), {10, {}, 20});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {spec(WindowFunc::RunningSum, "v", "rs"),
-                 spec(WindowFunc::RunningCount, dstd::nullopt, "cnt")}));
+        win_po(in, {spec(WindowFunc::RunningSum, "v", "rs"),
+                    spec(WindowFunc::RunningCount, dstd::nullopt, "cnt")});
     REQUIRE(out.num_rows() == 3);
     CHECK(ints(out, "rs") == Col{10, 10, 30});
     CHECK(ints(out, "cnt") == Col{1, 2, 3});
@@ -309,10 +306,8 @@ TEST_CASE("window - partition values do not leak across boundaries") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 2, 2}),
                                span_of<std::int64_t>({1, 1, 2}), {999, 5, 7});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {spec(WindowFunc::RunningMax, "v", "mx"),
-                 spec(WindowFunc::RowNumber, dstd::nullopt, "rn")}));
+        win_po(in, {spec(WindowFunc::RunningMax, "v", "mx"),
+                    spec(WindowFunc::RowNumber, dstd::nullopt, "rn")});
     REQUIRE(out.num_rows() == 3);
     CHECK(ints(out, "mx") == Col{999, 5, 7});
     CHECK(ints(out, "rn") == Col{1, 1, 2});
@@ -325,10 +320,8 @@ TEST_CASE("window - determinism across input order") {
                               span_of<std::int64_t>({5, 20, 10}), {3, 2, 1});
     const dstd::Vector<WindowColumn> specs = {
         spec(WindowFunc::RowNumber, dstd::nullopt, "rn")};
-    const DataFrame oa = win(a, span_of<dstd::String>({"p"}),
-                             span_of<dstd::String>({"o"}), specs);
-    const DataFrame ob = win(b, span_of<dstd::String>({"p"}),
-                             span_of<dstd::String>({"o"}), specs);
+    const DataFrame oa = win_po(a, specs);
+    const DataFrame ob = win_po(b, specs);
     REQUIRE(oa.num_rows() == 3);
     REQUIRE(ob.num_rows() == 3);
     for (const char* name : {"p", "o", "v", "rn"})
@@ -338,11 +331,10 @@ TEST_CASE("window - determinism across input order") {
 TEST_CASE("window - multiple specs appended in order") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 1, 1}),
                                span_of<std::int64_t>({1, 2, 3}), {10, 20, 30});
-    const DataFrame out = win(
-        in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-        span_of<WindowColumn>({spec(WindowFunc::RowNumber, dstd::nullopt, "rn"),
-                               spec(WindowFunc::RunningSum, "v", "rs"),
-                               offset_spec(WindowFunc::Lag, "v", "lag", 1)}));
+    const DataFrame out =
+        win_po(in, {spec(WindowFunc::RowNumber, dstd::nullopt, "rn"),
+                    spec(WindowFunc::RunningSum, "v", "rs"),
+                    offset_spec(WindowFunc::Lag, "v", "lag", 1)});
     REQUIRE(out.num_columns() == 6);
     CHECK(out.names[3] == "rn");
     CHECK(out.names[4] == "rs");
@@ -354,15 +346,9 @@ TEST_CASE("window - multiple specs appended in order") {
 }
 
 TEST_CASE("window - list<utf8> carry-through survives") {
-    DataFrame in;
-    in.names = dstd::make_shared_strings({"p", "o", "tags"});
-    in.columns.push_back(plain(span_of<std::int64_t>({1, 1})));
-    in.columns.push_back(plain(span_of<std::int64_t>({20, 10})));
-    in.columns.push_back(tag_lists());
+    const DataFrame in = tags_frame();
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {spec(WindowFunc::RowNumber, dstd::nullopt, "rn")}));
+        win_po(in, {spec(WindowFunc::RowNumber, dstd::nullopt, "rn")});
     REQUIRE(out.num_rows() == 2);
     CHECK(str_list(out, "tags", 0) == dstd::Vector<dstd::String>{"p", "q"});
     CHECK(str_list(out, "tags", 1) == dstd::Vector<dstd::String>{"r"});
@@ -371,10 +357,9 @@ TEST_CASE("window - list<utf8> carry-through survives") {
 
 TEST_CASE("window - running sum over double column yields double") {
     const dstd::Vector<double> v = {1.5, 2.25};
-    DataFrame in;
-    in.names = dstd::make_shared_strings({"o", "v"});
-    in.columns.push_back(plain(span_of<std::int64_t>({1, 2})));
-    in.columns.push_back(Series::flat_f64(v.data(), 2));
+    DataFrame in =
+        test_types::frame({"o", "v"}, plain(span_of<std::int64_t>({1, 2})),
+                          Series::flat_f64(v.data(), 2));
     const DataFrame out =
         win(in, {}, span_of<dstd::String>({"o"}),
             span_of<WindowColumn>({spec(WindowFunc::RunningSum, "v", "rs")}));
@@ -385,9 +370,7 @@ TEST_CASE("window - running sum over double column yields double") {
 TEST_CASE("window - delta discrete difference, first row null") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 1, 1}),
                                span_of<std::int64_t>({1, 2, 3}), {10, 15, 13});
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({spec(WindowFunc::Delta, "v", "d")}));
+    const DataFrame out = win_po(in, {spec(WindowFunc::Delta, "v", "d")});
     REQUIRE(out.num_columns() == 4);
     CHECK(out.names[3] == "d");
     REQUIRE(out.num_rows() == 3);
@@ -398,9 +381,7 @@ TEST_CASE("window - delta on unsigned column yields signed negative") {
     const DataFrame in = make3u(span_of<std::int64_t>({1, 1, 1}),
                                 span_of<std::int64_t>({1, 2, 3}),
                                 span_of<std::uint64_t>({100, 30, 45}));
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({spec(WindowFunc::Delta, "v", "d")}));
+    const DataFrame out = win_po(in, {spec(WindowFunc::Delta, "v", "d")});
     REQUIRE(out.num_columns() == 4);
     CHECK(out.columns[3].type() == TypeId::Int64);
     REQUIRE(out.num_rows() == 3);
@@ -411,9 +392,7 @@ TEST_CASE("window - rate on a decreasing unsigned column is correct") {
     const DataFrame in =
         make3u(span_of<std::int64_t>({1, 1}), span_of<std::int64_t>({0, 10}),
                span_of<std::uint64_t>({100, 30}));
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({rate_spec("v", "o", "rate", false)}));
+    const DataFrame out = win_po(in, {rate_spec("v", "o", "rate", false)});
     REQUIRE(out.num_rows() == 2);
     const Vals r = dbls(out, "rate");
     CHECK_FALSE(r[0].has_value());
@@ -425,9 +404,7 @@ TEST_CASE("window - delta resets per partition and nulls on null endpoint") {
     const DataFrame in =
         make3(span_of<std::int64_t>({1, 1, 1, 2, 2}),
               span_of<std::int64_t>({1, 2, 3, 1, 2}), {10, {}, 20, 5, 7});
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({spec(WindowFunc::Delta, "v", "d")}));
+    const DataFrame out = win_po(in, {spec(WindowFunc::Delta, "v", "d")});
     REQUIRE(out.num_rows() == 5);
     CHECK(ints(out, "d") ==
           Col{dstd::nullopt, dstd::nullopt, dstd::nullopt, dstd::nullopt, 2});
@@ -437,9 +414,7 @@ TEST_CASE("window - rate over time, zero dt yields null") {
     const DataFrame in =
         make3(span_of<std::int64_t>({1, 1, 1}),
               span_of<std::int64_t>({0, 10, 10}), {100, 150, 150});
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({rate_spec("v", "o", "rate", false)}));
+    const DataFrame out = win_po(in, {rate_spec("v", "o", "rate", false)});
     REQUIRE(out.num_columns() == 4);
     REQUIRE(out.num_rows() == 3);
     const Vals r = dbls(out, "rate");
@@ -453,9 +428,7 @@ TEST_CASE("window - rate counter reset uses raw value, resets per partition") {
     const DataFrame in =
         make3(span_of<std::int64_t>({1, 1, 2, 2}),
               span_of<std::int64_t>({0, 10, 0, 10}), {100, 30, 5, 5});
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({rate_spec("v", "o", "rate", true)}));
+    const DataFrame out = win_po(in, {rate_spec("v", "o", "rate", true)});
     REQUIRE(out.num_rows() == 4);
     const Vals r = dbls(out, "rate");
     CHECK_FALSE(r[0].has_value());
@@ -470,9 +443,7 @@ TEST_CASE("window - sessionize splits on gap strictly greater than threshold") {
     const DataFrame in =
         make3(span_of<std::int64_t>({1, 1, 1, 1}),
               span_of<std::int64_t>({0, 5, 100, 105}), {0, 0, 0, 0});
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({session_spec("o", "sid", 50.0)}));
+    const DataFrame out = win_po(in, {session_spec("o", "sid", 50.0)});
     REQUIRE(out.num_columns() == 4);
     REQUIRE(out.num_rows() == 4);
     CHECK(ints(out, "sid") == Col{1, 1, 2, 2});
@@ -482,9 +453,7 @@ TEST_CASE("window - sessionize gap equal to threshold does not split") {
     const DataFrame in =
         make3(span_of<std::int64_t>({1, 1, 2, 2}),
               span_of<std::int64_t>({0, 50, 0, 200}), {0, 0, 0, 0});
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({session_spec("o", "sid", 50.0)}));
+    const DataFrame out = win_po(in, {session_spec("o", "sid", 50.0)});
     REQUIRE(out.num_rows() == 4);
     CHECK(ints(out, "sid") == Col{1, 1, 1, 2});
 }
@@ -493,21 +462,16 @@ TEST_CASE("window - sessionize measures the gap from the latest end") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 1}),
                                span_of<std::int64_t>({0, 150}), {120, 155});
     const DataFrame ends =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({session_spec("o", "sid", 50.0, 0.0, "v")}));
+        win_po(in, {session_spec("o", "sid", 50.0, 0.0, "v")});
     CHECK(ints(ends, "sid") == Col{1, 1});
-    const DataFrame starts =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({session_spec("o", "sid", 50.0)}));
+    const DataFrame starts = win_po(in, {session_spec("o", "sid", 50.0)});
     CHECK(ints(starts, "sid") == Col{1, 2});
 }
 
 TEST_CASE("window - sessionize gap between starts without an end column") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 1, 1}),
                                span_of<std::int64_t>({0, 10, 25}), {0, 0, 0});
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({session_spec("o", "sid", 15.0)}));
+    const DataFrame out = win_po(in, {session_spec("o", "sid", 15.0)});
     CHECK(ints(out, "sid") == Col{1, 1, 1});
 }
 
@@ -515,9 +479,7 @@ TEST_CASE("window - sessionize splits a session longer than the span") {
     const DataFrame in =
         make3(span_of<std::int64_t>({1, 1, 1, 1}),
               span_of<std::int64_t>({0, 50, 100, 150}), {0, 0, 0, 0});
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({session_spec("o", "sid", 60.0, 120.0)}));
+    const DataFrame out = win_po(in, {session_spec("o", "sid", 60.0, 120.0)});
     CHECK(ints(out, "sid") == Col{1, 1, 1, 2});
 }
 
@@ -525,38 +487,23 @@ TEST_CASE("window - sessionize gives a null time a null session") {
     const DataFrame in =
         make3(span_of<std::int64_t>({1, 1, 1}),
               span_of<std::int64_t>({0, 1, 2}), {0, dstd::nullopt, 300});
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({session_spec("v", "sid", 100.0)}));
+    const DataFrame out = win_po(in, {session_spec("v", "sid", 100.0)});
     CHECK(ints(out, "sid") == Col{1, dstd::nullopt, 2});
 }
 
 TEST_CASE("window - sessionize rejects a negative gap and a text end") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 1}),
                                span_of<std::int64_t>({0, 10}), {0, 0});
-    dftu_utils_test::expect_error(
-        dataframe::window(in, span_of<dstd::String>({"p"}),
-                          span_of<dstd::String>({"o"}),
-                          span_of<dftracer::utils::dataframe::WindowColumn>(
-                              {session_spec("o", "sid", -1.0)})),
-        dftracer::utils::common::ErrorCode::InvalidArgument);
-    dftu_utils_test::expect_error(
-        dataframe::window(in, span_of<dstd::String>({"p"}),
-                          span_of<dstd::String>({"o"}),
-                          span_of<dftracer::utils::dataframe::WindowColumn>(
-                              {session_spec("o", "sid", 1.0, -2.0)})),
-        dftracer::utils::common::ErrorCode::InvalidArgument);
-    DataFrame text;
-    text.names = dstd::make_shared_strings({"p", "o", "e"});
-    text.columns.push_back(plain(span_of<std::int64_t>({1})));
-    text.columns.push_back(plain(span_of<std::int64_t>({0})));
-    text.columns.push_back(Series::strings(dstd::Vector<dstd::String>{"x"}));
-    dftu_utils_test::expect_error(
-        dataframe::window(text, span_of<dstd::String>({"p"}),
-                          span_of<dstd::String>({"o"}),
-                          span_of<dftracer::utils::dataframe::WindowColumn>(
-                              {session_spec("o", "sid", 1.0, 0.0, "e")})),
-        dftracer::utils::common::ErrorCode::InvalidArgument);
+    expect_win_po_error(in, {session_spec("o", "sid", -1.0)},
+                        dftracer::utils::common::ErrorCode::InvalidArgument);
+    expect_win_po_error(in, {session_spec("o", "sid", 1.0, -2.0)},
+                        dftracer::utils::common::ErrorCode::InvalidArgument);
+    DataFrame text =
+        test_types::frame({"p", "o", "e"}, plain(span_of<std::int64_t>({1})),
+                          plain(span_of<std::int64_t>({0})),
+                          Series::strings(dstd::Vector<dstd::String>{"x"}));
+    expect_win_po_error(text, {session_spec("o", "sid", 1.0, 0.0, "e")},
+                        dftracer::utils::common::ErrorCode::InvalidArgument);
 }
 
 TEST_CASE("window - delta determinism across input order") {
@@ -566,25 +513,19 @@ TEST_CASE("window - delta determinism across input order") {
                               span_of<std::int64_t>({1, 1, 2}), {100, 10, 15});
     const dstd::Vector<WindowColumn> specs = {
         spec(WindowFunc::Delta, "v", "d")};
-    const DataFrame oa = win(a, span_of<dstd::String>({"p"}),
-                             span_of<dstd::String>({"o"}), specs);
-    const DataFrame ob = win(b, span_of<dstd::String>({"p"}),
-                             span_of<dstd::String>({"o"}), specs);
+    const DataFrame oa = win_po(a, specs);
+    const DataFrame ob = win_po(b, specs);
     REQUIRE(oa.num_rows() == 3);
     REQUIRE(ob.num_rows() == 3);
     CHECK(ints(oa, "d") == ints(ob, "d"));
 }
 
 TEST_CASE("window - delta carries a list<utf8> column through") {
-    DataFrame in;
-    in.names = dstd::make_shared_strings({"p", "o", "v", "tags"});
-    in.columns.push_back(plain(span_of<std::int64_t>({1, 1})));
-    in.columns.push_back(plain(span_of<std::int64_t>({20, 10})));
-    in.columns.push_back(plain(span_of<std::int64_t>({15, 10})));
-    in.columns.push_back(tag_lists());
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({spec(WindowFunc::Delta, "v", "d")}));
+    DataFrame in = test_types::frame(
+        {"p", "o", "v", "tags"}, plain(span_of<std::int64_t>({1, 1})),
+        plain(span_of<std::int64_t>({20, 10})),
+        plain(span_of<std::int64_t>({15, 10})), tag_lists());
+    const DataFrame out = win_po(in, {spec(WindowFunc::Delta, "v", "d")});
     REQUIRE(out.num_rows() == 2);
     CHECK(str_list(out, "tags", 0) == dstd::Vector<dstd::String>{"p", "q"});
     CHECK(str_list(out, "tags", 1) == dstd::Vector<dstd::String>{"r"});
@@ -596,9 +537,7 @@ TEST_CASE("window - frame_sum rows between 1 preceding and 1 following") {
         make3(span_of<std::int64_t>({1, 1, 1, 1}),
               span_of<std::int64_t>({1, 2, 3, 4}), {1, 2, 3, 4});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 1)}));
+        win_po(in, {frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 1)});
     REQUIRE(out.num_columns() == 4);
     REQUIRE(out.num_rows() == 4);
     CHECK(ints(out, "fs") == Col{3, 6, 9, 7});
@@ -609,11 +548,9 @@ TEST_CASE("window - frame_min/max/mean over 1 preceding and 1 following") {
         make3(span_of<std::int64_t>({1, 1, 1, 1}),
               span_of<std::int64_t>({1, 2, 3, 4}), {1, 2, 3, 4});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {frame_spec(WindowFunc::FrameMin, "v", "mn", 1, 1),
-                 frame_spec(WindowFunc::FrameMax, "v", "mx", 1, 1),
-                 frame_spec(WindowFunc::FrameMean, "v", "me", 1, 1)}));
+        win_po(in, {frame_spec(WindowFunc::FrameMin, "v", "mn", 1, 1),
+                    frame_spec(WindowFunc::FrameMax, "v", "mx", 1, 1),
+                    frame_spec(WindowFunc::FrameMean, "v", "me", 1, 1)});
     REQUIRE(out.num_rows() == 4);
     CHECK(ints(out, "mn") == Col{1, 1, 2, 3});
     CHECK(ints(out, "mx") == Col{2, 3, 4, 4});
@@ -625,10 +562,8 @@ TEST_CASE("window - frame_count skips null and frame_sum skips null in frame") {
         make3(span_of<std::int64_t>({1, 1, 1, 1}),
               span_of<std::int64_t>({1, 2, 3, 4}), {1, {}, 3, 4});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {frame_spec(WindowFunc::FrameCount, "v", "fc", 1, 1),
-                 frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 1)}));
+        win_po(in, {frame_spec(WindowFunc::FrameCount, "v", "fc", 1, 1),
+                    frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 1)});
     REQUIRE(out.num_rows() == 4);
     CHECK(ints(out, "fc") == Col{1, 2, 2, 2});
     CHECK(ints(out, "fs") == Col{1, 4, 7, 7});
@@ -638,9 +573,7 @@ TEST_CASE("window - frame_sum all-null frame yields null") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 1, 1}),
                                span_of<std::int64_t>({1, 2, 3}), {{}, {}, {}});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 1)}));
+        win_po(in, {frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 1)});
     REQUIRE(out.num_rows() == 3);
     CHECK(ints(out, "fs") == Col{dstd::nullopt, dstd::nullopt, dstd::nullopt});
 }
@@ -650,9 +583,7 @@ TEST_CASE("window - frame_sum resets per partition") {
         make3(span_of<std::int64_t>({1, 1, 2, 2}),
               span_of<std::int64_t>({1, 2, 1, 2}), {1, 2, 10, 20});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 1)}));
+        win_po(in, {frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 1)});
     REQUIRE(out.num_rows() == 4);
     CHECK(ints(out, "fs") == Col{3, 3, 30, 30});
 }
@@ -661,11 +592,9 @@ TEST_CASE("window - unbounded preceding frame_sum equals running_sum") {
     const DataFrame in =
         make3(span_of<std::int64_t>({1, 1, 1, 2}),
               span_of<std::int64_t>({1, 2, 3, 1}), {10, 20, 30, 100});
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({spec(WindowFunc::RunningSum, "v", "rs"),
-                                   frame_spec(WindowFunc::FrameSum, "v", "fs",
-                                              WINDOW_UNBOUNDED, 0)}));
+    const DataFrame out = win_po(
+        in, {spec(WindowFunc::RunningSum, "v", "rs"),
+             frame_spec(WindowFunc::FrameSum, "v", "fs", WINDOW_UNBOUNDED, 0)});
     REQUIRE(out.num_rows() == 4);
     CHECK(ints(out, "rs") == ints(out, "fs"));
     CHECK(ints(out, "fs") == Col{10, 30, 60, 100});
@@ -676,9 +605,7 @@ TEST_CASE("window - ntile splits partition larger buckets first") {
         make3(span_of<std::int64_t>({1, 1, 1, 1}),
               span_of<std::int64_t>({1, 2, 3, 4}), {0, 0, 0, 0});
     const DataFrame oa =
-        win(a, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {offset_spec(WindowFunc::Ntile, dstd::nullopt, "nt", 2)}));
+        win_po(a, {offset_spec(WindowFunc::Ntile, dstd::nullopt, "nt", 2)});
     REQUIRE(oa.num_rows() == 4);
     CHECK(ints(oa, "nt") == Col{1, 1, 2, 2});
 
@@ -686,9 +613,7 @@ TEST_CASE("window - ntile splits partition larger buckets first") {
         make3(span_of<std::int64_t>({1, 1, 1, 1, 1}),
               span_of<std::int64_t>({1, 2, 3, 4, 5}), {0, 0, 0, 0, 0});
     const DataFrame ob =
-        win(b, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {offset_spec(WindowFunc::Ntile, dstd::nullopt, "nt", 3)}));
+        win_po(b, {offset_spec(WindowFunc::Ntile, dstd::nullopt, "nt", 3)});
     REQUIRE(ob.num_rows() == 5);
     CHECK(ints(ob, "nt") == Col{1, 1, 2, 2, 3});
 }
@@ -698,11 +623,9 @@ TEST_CASE("window - first/last/nth value over partition") {
         make3(span_of<std::int64_t>({1, 1, 1, 2, 2}),
               span_of<std::int64_t>({1, 2, 3, 1, 2}), {10, 20, 30, 40, 50});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {spec(WindowFunc::FirstValue, "v", "fv"),
-                 spec(WindowFunc::LastValue, "v", "lv"),
-                 offset_spec(WindowFunc::NthValue, "v", "nth", 2)}));
+        win_po(in, {spec(WindowFunc::FirstValue, "v", "fv"),
+                    spec(WindowFunc::LastValue, "v", "lv"),
+                    offset_spec(WindowFunc::NthValue, "v", "nth", 2)});
     REQUIRE(out.num_rows() == 5);
     CHECK(ints(out, "fv") == Col{10, 10, 10, 40, 40});
     CHECK(ints(out, "lv") == Col{30, 30, 30, 50, 50});
@@ -713,26 +636,18 @@ TEST_CASE("window - nth_value out of range yields null") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 1}),
                                span_of<std::int64_t>({1, 2}), {10, 20});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {offset_spec(WindowFunc::NthValue, "v", "nth", 3)}));
+        win_po(in, {offset_spec(WindowFunc::NthValue, "v", "nth", 3)});
     REQUIRE(out.num_rows() == 2);
     CHECK(out.names[3] == "nth");
     CHECK(ints(out, "nth") == Col{dstd::nullopt, dstd::nullopt});
 }
 
 TEST_CASE("window - first/last/nth carry a list<utf8> column") {
-    DataFrame in;
-    in.names = dstd::make_shared_strings({"p", "o", "tags"});
-    in.columns.push_back(plain(span_of<std::int64_t>({1, 1})));
-    in.columns.push_back(plain(span_of<std::int64_t>({20, 10})));
-    in.columns.push_back(tag_lists());
+    const DataFrame in = tags_frame();
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {spec(WindowFunc::FirstValue, "tags", "fv"),
-                 spec(WindowFunc::LastValue, "tags", "lv"),
-                 offset_spec(WindowFunc::NthValue, "tags", "nth", 2)}));
+        win_po(in, {spec(WindowFunc::FirstValue, "tags", "fv"),
+                    spec(WindowFunc::LastValue, "tags", "lv"),
+                    offset_spec(WindowFunc::NthValue, "tags", "nth", 2)});
     REQUIRE(out.num_rows() == 2);
     CHECK(str_list(out, "fv", 0) == dstd::Vector<dstd::String>{"p", "q"});
     CHECK(str_list(out, "lv", 0) == dstd::Vector<dstd::String>{"r"});
@@ -744,20 +659,17 @@ TEST_CASE(
     const dstd::Vector<dstd::StringView> names = {"b", "", "a", "c"};
     const dstd::Vector<std::uint8_t> valid =
         bits_of(span_of<std::uint8_t>({1, 0, 1, 1}));
-    DataFrame in;
-    in.names = dstd::make_shared_strings({"p", "o", "s"});
-    in.columns.push_back(plain(span_of<std::int64_t>({1, 1, 1, 1})));
-    in.columns.push_back(plain(span_of<std::int64_t>({4, 3, 2, 1})));
-    in.columns.push_back(Series::strings(
-        dstd::Span<const dstd::StringView>(names), valid.data()));
+    DataFrame in = test_types::frame(
+        {"p", "o", "s"}, plain(span_of<std::int64_t>({1, 1, 1, 1})),
+        plain(span_of<std::int64_t>({4, 3, 2, 1})),
+        Series::strings(dstd::Span<const dstd::StringView>(names),
+                        valid.data()));
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {offset_spec(WindowFunc::Lag, "s", "lag", 1),
-                 spec(WindowFunc::FirstValue, "s", "fv"),
-                 spec(WindowFunc::FillForward, "s", "ff"),
-                 spec(WindowFunc::RunningMin, "s", "rmin"),
-                 frame_spec(WindowFunc::FrameMax, "s", "fmax", 1, 1)}));
+        win_po(in, {offset_spec(WindowFunc::Lag, "s", "lag", 1),
+                    spec(WindowFunc::FirstValue, "s", "fv"),
+                    spec(WindowFunc::FillForward, "s", "ff"),
+                    spec(WindowFunc::RunningMin, "s", "rmin"),
+                    frame_spec(WindowFunc::FrameMax, "s", "fmax", 1, 1)});
     REQUIRE(out.num_rows() == 4);
     CHECK(strs(out, "s") == SCol{"c", "a", dstd::nullopt, "b"});
     CHECK(strs(out, "lag") == SCol{dstd::nullopt, "c", "a", dstd::nullopt});
@@ -765,18 +677,10 @@ TEST_CASE(
     CHECK(strs(out, "ff") == SCol{"c", "a", "a", "b"});
     CHECK(strs(out, "rmin") == SCol{"c", "a", "a", "a"});
     CHECK(strs(out, "fmax") == SCol{"c", "c", "b", "b"});
-    dftu_utils_test::expect_error(
-        dataframe::window(
-            in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<dftracer::utils::dataframe::WindowColumn>(
-                {frame_spec(WindowFunc::FrameSum, "s", "x", 1, 1)})),
-        dftracer::utils::common::ErrorCode::InvalidArgument);
-    dftu_utils_test::expect_error(
-        dataframe::window(in, span_of<dstd::String>({"p"}),
-                          span_of<dstd::String>({"o"}),
-                          span_of<dftracer::utils::dataframe::WindowColumn>(
-                              {spec(WindowFunc::RunningSum, "missing", "x")})),
-        dftracer::utils::common::ErrorCode::NotFound);
+    expect_win_po_error(in, {frame_spec(WindowFunc::FrameSum, "s", "x", 1, 1)},
+                        dftracer::utils::common::ErrorCode::InvalidArgument);
+    expect_win_po_error(in, {spec(WindowFunc::RunningSum, "missing", "x")},
+                        dftracer::utils::common::ErrorCode::NotFound);
 }
 
 TEST_CASE("window - frame determinism across input order") {
@@ -788,10 +692,8 @@ TEST_CASE("window - frame determinism across input order") {
               span_of<std::int64_t>({1, 3, 1, 2}), {9, 3, 1, 2});
     const dstd::Vector<WindowColumn> specs = {
         frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 1)};
-    const DataFrame oa = win(a, span_of<dstd::String>({"p"}),
-                             span_of<dstd::String>({"o"}), specs);
-    const DataFrame ob = win(b, span_of<dstd::String>({"p"}),
-                             span_of<dstd::String>({"o"}), specs);
+    const DataFrame oa = win_po(a, specs);
+    const DataFrame ob = win_po(b, specs);
     REQUIRE(oa.num_rows() == 4);
     REQUIRE(ob.num_rows() == 4);
     CHECK(ints(oa, "fs") == ints(ob, "fs"));
@@ -802,13 +704,11 @@ TEST_CASE("window - wide frame 3 preceding 2 following exercises deque") {
                                span_of<std::int64_t>({1, 2, 3, 4, 5, 6, 7, 8}),
                                {5, 5, 3, 1, 2, 2, 4, 6});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {frame_spec(WindowFunc::FrameSum, "v", "fs", 3, 2),
-                 frame_spec(WindowFunc::FrameMin, "v", "mn", 3, 2),
-                 frame_spec(WindowFunc::FrameMax, "v", "mx", 3, 2),
-                 frame_spec(WindowFunc::FrameCount, "v", "fc", 3, 2),
-                 frame_spec(WindowFunc::FrameMean, "v", "me", 3, 2)}));
+        win_po(in, {frame_spec(WindowFunc::FrameSum, "v", "fs", 3, 2),
+                    frame_spec(WindowFunc::FrameMin, "v", "mn", 3, 2),
+                    frame_spec(WindowFunc::FrameMax, "v", "mx", 3, 2),
+                    frame_spec(WindowFunc::FrameCount, "v", "fc", 3, 2),
+                    frame_spec(WindowFunc::FrameMean, "v", "me", 3, 2)});
     REQUIRE(out.num_rows() == 8);
     const dstd::Vector<std::int64_t> fs = {13, 14, 16, 18, 17, 18, 15, 14};
     const dstd::Vector<std::int64_t> fc = {3, 4, 5, 6, 6, 6, 5, 4};
@@ -827,13 +727,11 @@ TEST_CASE("window - frame slides across a null cell") {
         make3(span_of<std::int64_t>({1, 1, 1, 1}),
               span_of<std::int64_t>({1, 2, 3, 4}), {10, {}, 20, 30});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 1),
-                 frame_spec(WindowFunc::FrameMin, "v", "mn", 1, 1),
-                 frame_spec(WindowFunc::FrameMax, "v", "mx", 1, 1),
-                 frame_spec(WindowFunc::FrameCount, "v", "fc", 1, 1),
-                 frame_spec(WindowFunc::FrameMean, "v", "me", 1, 1)}));
+        win_po(in, {frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 1),
+                    frame_spec(WindowFunc::FrameMin, "v", "mn", 1, 1),
+                    frame_spec(WindowFunc::FrameMax, "v", "mx", 1, 1),
+                    frame_spec(WindowFunc::FrameCount, "v", "fc", 1, 1),
+                    frame_spec(WindowFunc::FrameMean, "v", "me", 1, 1)});
     REQUIRE(out.num_rows() == 4);
     CHECK(ints(out, "fs") == Col{10, 30, 50, 50});
     CHECK(ints(out, "mn") == Col{10, 10, 20, 20});
@@ -847,10 +745,8 @@ TEST_CASE("window - frame min/max reset per partition (no deque leak)") {
         make3(span_of<std::int64_t>({1, 1, 2, 2}),
               span_of<std::int64_t>({1, 2, 1, 2}), {9, 1, 5, 3});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {frame_spec(WindowFunc::FrameMin, "v", "mn", 1, 1),
-                 frame_spec(WindowFunc::FrameMax, "v", "mx", 1, 1)}));
+        win_po(in, {frame_spec(WindowFunc::FrameMin, "v", "mn", 1, 1),
+                    frame_spec(WindowFunc::FrameMax, "v", "mx", 1, 1)});
     REQUIRE(out.num_rows() == 4);
     CHECK(ints(out, "mn") == Col{1, 1, 3, 3});
     CHECK(ints(out, "mx") == Col{9, 9, 5, 5});
@@ -860,12 +756,10 @@ TEST_CASE("window - frame all-null yields null for min/max/mean/count-zero") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 1, 1}),
                                span_of<std::int64_t>({1, 2, 3}), {{}, {}, {}});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {frame_spec(WindowFunc::FrameMin, "v", "mn", 1, 1),
-                 frame_spec(WindowFunc::FrameMax, "v", "mx", 1, 1),
-                 frame_spec(WindowFunc::FrameMean, "v", "me", 1, 1),
-                 frame_spec(WindowFunc::FrameCount, "v", "fc", 1, 1)}));
+        win_po(in, {frame_spec(WindowFunc::FrameMin, "v", "mn", 1, 1),
+                    frame_spec(WindowFunc::FrameMax, "v", "mx", 1, 1),
+                    frame_spec(WindowFunc::FrameMean, "v", "me", 1, 1),
+                    frame_spec(WindowFunc::FrameCount, "v", "fc", 1, 1)});
     REQUIRE(out.num_rows() == 3);
     const Col none = {dstd::nullopt, dstd::nullopt, dstd::nullopt};
     CHECK(ints(out, "mn") == none);
@@ -887,11 +781,9 @@ TEST_CASE("window - large-n wide frame stays correct") {
     }
     const DataFrame in = make3(p, o, v);
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {frame_spec(WindowFunc::FrameSum, "v", "fs", prec, foll),
-                 frame_spec(WindowFunc::FrameMin, "v", "mn", prec, foll),
-                 frame_spec(WindowFunc::FrameMax, "v", "mx", prec, foll)}));
+        win_po(in, {frame_spec(WindowFunc::FrameSum, "v", "fs", prec, foll),
+                    frame_spec(WindowFunc::FrameMin, "v", "mn", prec, foll),
+                    frame_spec(WindowFunc::FrameMax, "v", "mx", prec, foll)});
     REQUIRE(out.num_rows() == n);
     const Col fs = ints(out, "fs");
     const Col mn = ints(out, "mn");
@@ -918,10 +810,8 @@ TEST_CASE("window - frame_min/max determinism across input order") {
     const dstd::Vector<WindowColumn> specs = {
         frame_spec(WindowFunc::FrameMin, "v", "mn", 1, 1),
         frame_spec(WindowFunc::FrameMax, "v", "mx", 1, 1)};
-    const DataFrame oa = win(a, span_of<dstd::String>({"p"}),
-                             span_of<dstd::String>({"o"}), specs);
-    const DataFrame ob = win(b, span_of<dstd::String>({"p"}),
-                             span_of<dstd::String>({"o"}), specs);
+    const DataFrame oa = win_po(a, specs);
+    const DataFrame ob = win_po(b, specs);
     REQUIRE(oa.num_rows() == 4);
     REQUIRE(ob.num_rows() == 4);
     CHECK(ints(oa, "mn") == ints(ob, "mn"));
@@ -933,9 +823,7 @@ TEST_CASE("window - percent_rank over ties and single-row partition") {
         make3(span_of<std::int64_t>({1, 1, 1, 1}),
               span_of<std::int64_t>({10, 20, 20, 40}), {0, 0, 0, 0});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {spec(WindowFunc::PercentRank, dstd::nullopt, "pr")}));
+        win_po(in, {spec(WindowFunc::PercentRank, dstd::nullopt, "pr")});
     REQUIRE(out.num_columns() == 4);
     REQUIRE(out.num_rows() == 4);
     check_dbls(dbls(out, "pr"),
@@ -944,9 +832,7 @@ TEST_CASE("window - percent_rank over ties and single-row partition") {
     const DataFrame in2 =
         make3(span_of<std::int64_t>({7}), span_of<std::int64_t>({5}), {0});
     const DataFrame out2 =
-        win(in2, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {spec(WindowFunc::PercentRank, dstd::nullopt, "pr")}));
+        win_po(in2, {spec(WindowFunc::PercentRank, dstd::nullopt, "pr")});
     REQUIRE(out2.num_rows() == 1);
     check_dbls(dbls(out2, "pr"), span_of<double>({0.0}));
 }
@@ -956,9 +842,7 @@ TEST_CASE("window - cume_dist shares among peers and resets per partition") {
                                span_of<std::int64_t>({10, 20, 20, 40, 5, 5}),
                                {0, 0, 0, 0, 0, 0});
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {spec(WindowFunc::CumeDist, dstd::nullopt, "cd")}));
+        win_po(in, {spec(WindowFunc::CumeDist, dstd::nullopt, "cd")});
     REQUIRE(out.num_rows() == 6);
     check_dbls(dbls(out, "cd"),
                span_of<double>({0.25, 0.75, 0.75, 1.0, 1.0, 1.0}));
@@ -968,10 +852,9 @@ TEST_CASE("window - range frame sum by value delta on the order column") {
     const DataFrame in =
         make3(span_of<std::int64_t>({1, 1, 1, 1}),
               span_of<std::int64_t>({10, 12, 20, 21}), {1, 2, 3, 4});
-    const DataFrame out = win(
-        in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-        span_of<WindowColumn>({frame_spec(WindowFunc::FrameSum, "v", "fs", 5, 5,
-                                          0, WindowFrameMode::Range)}));
+    const DataFrame out =
+        win_po(in, {frame_spec(WindowFunc::FrameSum, "v", "fs", 5, 5, 0,
+                               WindowFrameMode::Range)});
     REQUIRE(out.num_rows() == 4);
     CHECK(ints(out, "fs") == Col{3, 3, 7, 7});
 }
@@ -979,12 +862,10 @@ TEST_CASE("window - range frame sum by value delta on the order column") {
 TEST_CASE("window - range unbounded-preceding includes peers, rows does not") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 1, 1}),
                                span_of<std::int64_t>({10, 10, 20}), {1, 2, 3});
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {spec(WindowFunc::RunningSum, "v", "rows"),
-                 frame_spec(WindowFunc::FrameSum, "v", "rng", WINDOW_UNBOUNDED,
-                            0, 0, WindowFrameMode::Range)}));
+    const DataFrame out = win_po(
+        in, {spec(WindowFunc::RunningSum, "v", "rows"),
+             frame_spec(WindowFunc::FrameSum, "v", "rng", WINDOW_UNBOUNDED, 0,
+                        0, WindowFrameMode::Range)});
     REQUIRE(out.num_rows() == 3);
     const Col rows = ints(out, "rows");
     const Col rng = ints(out, "rng");
@@ -995,15 +876,13 @@ TEST_CASE("window - range unbounded-preceding includes peers, rows does not") {
 
 TEST_CASE("window - range frame over a double order column resets per part") {
     const dstd::Vector<double> o = {10.0, 12.0, 100.0, 101.0};
-    DataFrame in;
-    in.names = dstd::make_shared_strings({"p", "o", "v"});
-    in.columns.push_back(plain(span_of<std::int64_t>({1, 1, 2, 2})));
-    in.columns.push_back(Series::flat_f64(o.data(), 4));
-    in.columns.push_back(plain(span_of<std::int64_t>({1, 2, 10, 20})));
-    const DataFrame out = win(
-        in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-        span_of<WindowColumn>({frame_spec(WindowFunc::FrameSum, "v", "fs", 5, 5,
-                                          0, WindowFrameMode::Range)}));
+    DataFrame in = test_types::frame(
+        {"p", "o", "v"}, plain(span_of<std::int64_t>({1, 1, 2, 2})),
+        Series::flat_f64(o.data(), 4),
+        plain(span_of<std::int64_t>({1, 2, 10, 20})));
+    const DataFrame out =
+        win_po(in, {frame_spec(WindowFunc::FrameSum, "v", "fs", 5, 5, 0,
+                               WindowFrameMode::Range)});
     REQUIRE(out.num_rows() == 4);
     CHECK(ints(out, "fs") == Col{3, 3, 30, 30});
 }
@@ -1011,18 +890,15 @@ TEST_CASE("window - range frame over a double order column resets per part") {
 TEST_CASE(
     "window - range frames treat null order values as peers of each other") {
     const DataFrame in = [] {
-        DataFrame d;
-        d.names = dstd::make_shared_strings({"p", "o", "v"});
-        d.columns.push_back(plain(span_of<std::int64_t>({1, 1, 1, 1, 1})));
-        d.columns.push_back(
-            i64s(Col{10, 12, dstd::nullopt, dstd::nullopt, 11}));
-        d.columns.push_back(plain(span_of<std::int64_t>({1, 2, 100, 200, 4})));
+        DataFrame d = test_types::frame(
+            {"p", "o", "v"}, plain(span_of<std::int64_t>({1, 1, 1, 1, 1})),
+            i64s(Col{10, 12, dstd::nullopt, dstd::nullopt, 11}),
+            plain(span_of<std::int64_t>({1, 2, 100, 200, 4})));
         return d;
     }();
-    const DataFrame out = win(
-        in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-        span_of<WindowColumn>({frame_spec(WindowFunc::FrameSum, "v", "fs", 5, 5,
-                                          0, WindowFrameMode::Range)}));
+    const DataFrame out =
+        win_po(in, {frame_spec(WindowFunc::FrameSum, "v", "fs", 5, 5, 0,
+                               WindowFrameMode::Range)});
     REQUIRE(out.num_rows() == 5);
     CHECK(ints(out, "fs") == Col{7, 7, 7, 300, 300});
 }
@@ -1030,24 +906,15 @@ TEST_CASE(
 TEST_CASE("window - negative frame bounds are refused") {
     const DataFrame in = make3(span_of<std::int64_t>({1, 1}),
                                span_of<std::int64_t>({1, 2}), {1, 2});
-    dftu_utils_test::expect_error(
-        dataframe::window(
-            in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<dftracer::utils::dataframe::WindowColumn>(
-                {frame_spec(WindowFunc::FrameSum, "v", "fs", -3, 1)})),
-        dftracer::utils::common::ErrorCode::InvalidArgument);
-    dftu_utils_test::expect_error(
-        dataframe::window(
-            in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<dftracer::utils::dataframe::WindowColumn>(
-                {frame_spec(WindowFunc::FrameSum, "v", "fs", 1, -1)})),
-        dftracer::utils::common::ErrorCode::InvalidArgument);
-    dftu_utils_test::expect_error(
-        dataframe::window(
-            in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<dftracer::utils::dataframe::WindowColumn>(
-                {frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 1, -1)})),
-        dftracer::utils::common::ErrorCode::InvalidArgument);
+    expect_win_po_error(in,
+                        {frame_spec(WindowFunc::FrameSum, "v", "fs", -3, 1)},
+                        dftracer::utils::common::ErrorCode::InvalidArgument);
+    expect_win_po_error(in,
+                        {frame_spec(WindowFunc::FrameSum, "v", "fs", 1, -1)},
+                        dftracer::utils::common::ErrorCode::InvalidArgument);
+    expect_win_po_error(in,
+                        {frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 1, -1)},
+                        dftracer::utils::common::ErrorCode::InvalidArgument);
 }
 
 TEST_CASE("window - percent_rank/cume_dist/range determinism across order") {
@@ -1062,10 +929,8 @@ TEST_CASE("window - percent_rank/cume_dist/range determinism across order") {
         spec(WindowFunc::CumeDist, dstd::nullopt, "cd"),
         frame_spec(WindowFunc::FrameSum, "v", "rng", 10, 10, 0,
                    WindowFrameMode::Range)};
-    const DataFrame oa = win(a, span_of<dstd::String>({"p"}),
-                             span_of<dstd::String>({"o"}), specs);
-    const DataFrame ob = win(b, span_of<dstd::String>({"p"}),
-                             span_of<dstd::String>({"o"}), specs);
+    const DataFrame oa = win_po(a, specs);
+    const DataFrame ob = win_po(b, specs);
     REQUIRE(oa.num_rows() == 4);
     REQUIRE(ob.num_rows() == 4);
     CHECK(dbls(oa, "pr") == dbls(ob, "pr"));
@@ -1102,12 +967,9 @@ RandomFrame random_frame(std::uint64_t seed, std::size_t n, bool order_nulls) {
 }
 
 DataFrame to_frame(const RandomFrame& f) {
-    DataFrame d;
-    d.names = dstd::make_shared_strings({"p", "o", "vi", "vf"});
-    d.columns.push_back(i64s(f.p, f.p_ok));
-    d.columns.push_back(i64s(f.o, f.o_ok));
-    d.columns.push_back(i64s(f.vi, f.vi_ok));
-    d.columns.push_back(f64s(f.vf, f.vf_ok));
+    DataFrame d = test_types::frame({"p", "o", "vi", "vf"}, i64s(f.p, f.p_ok),
+                                    i64s(f.o, f.o_ok), i64s(f.vi, f.vi_ok),
+                                    f64s(f.vf, f.vf_ok));
     return d;
 }
 
@@ -1346,6 +1208,17 @@ void check_passthrough(const DataFrame& out, const Sorted& s,
                           gather(s, to_vals(f.vi, f.vi_ok)), false});
     check_col(out, Expect{"vf", TypeId::Float64,
                           gather(s, to_vals(f.vf, f.vf_ok)), false});
+}
+
+void check_window_against(const RandomFrame& f, const Sorted& s,
+                          dstd::Span<const WindowColumn> specs,
+                          dstd::Span<const Expect> want) {
+    const DataFrame in = to_frame(f);
+    const DataFrame out = win_po(in, specs);
+    REQUIRE(out.num_rows() == static_cast<std::int64_t>(f.p.size()));
+    REQUIRE(out.num_columns() == 4 + specs.size());
+    check_passthrough(out, s, f);
+    for (const Expect& e : want) check_col(out, e);
 }
 
 }  // namespace
@@ -1600,13 +1473,7 @@ TEST_CASE("window - randomized frames match a naive per-row reference") {
             }
         }
 
-        const DataFrame in = to_frame(f);
-        const DataFrame out = win(in, span_of<dstd::String>({"p"}),
-                                  span_of<dstd::String>({"o"}), specs);
-        REQUIRE(out.num_rows() == static_cast<std::int64_t>(f.p.size()));
-        REQUIRE(out.num_columns() == 4 + specs.size());
-        check_passthrough(out, s, f);
-        for (const Expect& e : want) check_col(out, e);
+        check_window_against(f, s, specs, want);
     }
 }
 
@@ -1634,13 +1501,7 @@ TEST_CASE("window - randomized range frames match a naive per-row reference") {
                 }
             }
         }
-        const DataFrame in = to_frame(f);
-        const DataFrame out = win(in, span_of<dstd::String>({"p"}),
-                                  span_of<dstd::String>({"o"}), specs);
-        REQUIRE(out.num_rows() == static_cast<std::int64_t>(f.p.size()));
-        REQUIRE(out.num_columns() == 4 + specs.size());
-        check_passthrough(out, s, f);
-        for (const Expect& e : want) check_col(out, e);
+        check_window_against(f, s, specs, want);
     }
 }
 
@@ -1674,9 +1535,7 @@ TEST_CASE("window - running_sum of uint64 values past 2^63 is exact") {
     const DataFrame in = make3u(span_of<std::int64_t>({1, 1, 1}),
                                 span_of<std::int64_t>({1, 2, 3}),
                                 span_of<std::uint64_t>({BIG, 1, 2}));
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({spec(WindowFunc::RunningSum, "v", "s")}));
+    const DataFrame out = win_po(in, {spec(WindowFunc::RunningSum, "v", "s")});
     CHECK(uints(out, "s") == UCol{BIG, BIG + 1, BIG + 3});
 }
 
@@ -1712,9 +1571,7 @@ TEST_CASE("window - frame_sum of uint64 values past 2^63 slides exactly") {
                                 span_of<std::int64_t>({1, 2, 3, 4}),
                                 span_of<std::uint64_t>({BIG, 5, 6, 7}));
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 0)}));
+        win_po(in, {frame_spec(WindowFunc::FrameSum, "v", "fs", 1, 0)});
     CHECK(uints(out, "fs") == UCol{BIG, BIG + 5, 11, 13});
 }
 
@@ -1722,10 +1579,8 @@ TEST_CASE("window - delta is exact int64 or an error") {
     const DataFrame near =
         make3u(span_of<std::int64_t>({1, 1}), span_of<std::int64_t>({1, 2}),
                span_of<std::uint64_t>({BIG + 5, BIG}));
-    CHECK(ints(win(near, span_of<dstd::String>({"p"}),
-                   span_of<dstd::String>({"o"}),
-                   span_of<WindowColumn>({spec(WindowFunc::Delta, "v", "d")})),
-               "d") == Col{dstd::nullopt, -5});
+    CHECK(ints(win_po(near, {spec(WindowFunc::Delta, "v", "d")}), "d") ==
+          Col{dstd::nullopt, -5});
     for (const auto& values : {dstd::Vector<std::uint64_t>{0, UINT64_MAX},
                                dstd::Vector<std::uint64_t>{0, BIG}}) {
         const DataFrame in = make3u(span_of<std::int64_t>({1, 1}),
@@ -1767,9 +1622,7 @@ TEST_CASE("window - sliding integer sums equal a 128-bit reference") {
             return c;
         }());
         const DataFrame out =
-            win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-                span_of<WindowColumn>(
-                    {frame_spec(WindowFunc::FrameSum, "v", "fs", 2, 1)}));
+            win_po(in, {frame_spec(WindowFunc::FrameSum, "v", "fs", 2, 1)});
         __extension__ typedef __int128 Wide;
         for (int i = 0; i < 400; ++i) {
             Wide sum = 0;
@@ -1807,24 +1660,17 @@ TEST_CASE("window - ABI range frames equal the C++ range results") {
             abi.param.frame = {fc.min_count, fc.preceding,
                                fc.following, DFTU_WINDOW_FRAME_RANGE,
                                0.0,          nullptr};
-            const DataFrame via_abi = win(
-                in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-                span_of<WindowColumn>({dataframe::window_column(abi)}));
-            const DataFrame want = win(
-                in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-                span_of<WindowColumn>(
-                    {frame_spec(func, "v", "r", fc.preceding, fc.following,
-                                fc.min_count, WindowFrameMode::Range)}));
+            const DataFrame via_abi =
+                win_po(in, {dataframe::window_column(abi)});
+            const DataFrame want = win_po(
+                in, {frame_spec(func, "v", "r", fc.preceding, fc.following,
+                                fc.min_count, WindowFrameMode::Range)});
             CHECK(same(via_abi, want, func));
             abi.param.frame.mode = DFTU_WINDOW_FRAME_ROWS;
-            const DataFrame rows = win(
-                in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-                span_of<WindowColumn>({dataframe::window_column(abi)}));
-            const DataFrame rows_want = win(
-                in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-                span_of<WindowColumn>(
-                    {frame_spec(func, "v", "r", fc.preceding, fc.following,
-                                fc.min_count)}));
+            const DataFrame rows = win_po(in, {dataframe::window_column(abi)});
+            const DataFrame rows_want =
+                win_po(in, {frame_spec(func, "v", "r", fc.preceding,
+                                       fc.following, fc.min_count)});
             CHECK(same(rows, rows_want, func));
         }
     }
@@ -1999,18 +1845,6 @@ Val variance_ref(const Vals& cells, bool root, std::int64_t min_count) {
     return static_cast<double>(root ? std::sqrt(var) : var);
 }
 
-double quantile_ref(dstd::Vector<double> x, double q) {
-    std::sort(x.begin(), x.end());
-    const std::size_t n = x.size();
-    if (q <= 0.0) return x.front();
-    if (q >= 1.0) return x.back();
-    const double pos = q * static_cast<double>(n - 1);
-    const auto lo = static_cast<std::size_t>(pos);
-    const double frac = pos - static_cast<double>(lo);
-    if (lo + 1 >= n) return x[lo];
-    return x[lo] * (1.0 - frac) + x[lo + 1] * frac;
-}
-
 double max_rel_error = 0.0;
 
 void check_close(const DataFrame& d, dstd::StringView name, const Vals& want,
@@ -2115,7 +1949,7 @@ void run_stat_frames(std::uint64_t seed, bool order_nulls, WindowFrameMode mode,
                         if (c) x.push_back(*c);
                     if (!x.empty() &&
                         static_cast<std::int64_t>(x.size()) >= fc.min_count)
-                        want[k] = quantile_ref(std::move(x), q);
+                        want[k] = quantile_reference::exact_rule(x, q);
                 }
                 // Linear interpolation may compile to fused multiply-adds
                 // (GCC on ARM), so it differs from the reference by a few ulp
@@ -2198,8 +2032,7 @@ void run_stat_frames(std::uint64_t seed, bool order_nulls, WindowFrameMode mode,
             }
         }
     }
-    const DataFrame out = win(in, span_of<dstd::String>({"p"}),
-                              span_of<dstd::String>({"o"}), specs);
+    const DataFrame out = win_po(in, specs);
     REQUIRE(out.num_rows() == static_cast<std::int64_t>(n));
     for (const auto& check : checks) check(out);
 }
@@ -2246,10 +2079,8 @@ DataFrame names_dur(dstd::Span<const dstd::String> names, const Col& dur) {
 TEST_CASE("window - count_distinct over 3 rows of a, b, a, c") {
     const DataFrame in =
         names_dur(span_of<dstd::String>({"a", "b", "a", "c"}), {1, 2, 3, 4});
-    const DataFrame out = win(
-        in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-        span_of<WindowColumn>(
-            {frame_spec(WindowFunc::FrameCountDistinct, "name", "cd", 2, 0)}));
+    const DataFrame out = win_po(
+        in, {frame_spec(WindowFunc::FrameCountDistinct, "name", "cd", 2, 0)});
     CHECK(ints(out, "cd") == Col{1, 2, 2, 3});
 }
 
@@ -2260,9 +2091,7 @@ TEST_CASE("window - arg_max over 2 rows takes the earliest row on a tie") {
     mx.set_by("dur");
     WindowColumn mn = frame_spec(WindowFunc::FrameArgMin, "name", "mn", 1, 0);
     mn.set_by("dur");
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({mx, mn}));
+    const DataFrame out = win_po(in, {mx, mn});
     CHECK(strs(out, "mx") == SCol{"n0", "n1", "n1", "n2"});
     CHECK(strs(out, "mn") == SCol{"n0", "n0", "n1", "n3"});
 }
@@ -2273,22 +2102,17 @@ TEST_CASE("window - arg_max skips a null by and may return a null value") {
     WindowColumn mx =
         frame_spec(WindowFunc::FrameArgMax, "name", "mx", WINDOW_UNBOUNDED, 0);
     mx.set_by("dur");
-    CHECK(strs(win(in, span_of<dstd::String>({"p"}),
-                   span_of<dstd::String>({"o"}), span_of<WindowColumn>({mx})),
-               "mx") == SCol{"x", "x", "z", "z"});
+    CHECK(strs(win_po(in, {mx}), "mx") == SCol{"x", "x", "z", "z"});
 
-    DataFrame nullval;
-    nullval.names = dstd::make_shared_strings({"p", "o", "v", "b"});
-    nullval.columns.push_back(plain(span_of<std::int64_t>({1, 1})));
-    nullval.columns.push_back(plain(span_of<std::int64_t>({1, 2})));
-    nullval.columns.push_back(i64s(Col{dstd::nullopt, 7}));
-    nullval.columns.push_back(plain(span_of<std::int64_t>({9, 1})));
+    DataFrame nullval = test_types::frame(
+        {"p", "o", "v", "b"}, plain(span_of<std::int64_t>({1, 1})),
+        plain(span_of<std::int64_t>({1, 2})), i64s(Col{dstd::nullopt, 7}),
+        plain(span_of<std::int64_t>({9, 1})));
     WindowColumn pick =
         frame_spec(WindowFunc::FrameArgMax, "v", "r", WINDOW_UNBOUNDED, 0);
     pick.set_by("b");
-    CHECK(ints(win(nullval, span_of<dstd::String>({"p"}),
-                   span_of<dstd::String>({"o"}), span_of<WindowColumn>({pick})),
-               "r") == Col{dstd::nullopt, dstd::nullopt});
+    CHECK(ints(win_po(nullval, {pick}), "r") ==
+          Col{dstd::nullopt, dstd::nullopt});
 }
 
 TEST_CASE("window - quantile over 3 rows is exact with interpolation") {
@@ -2298,10 +2122,7 @@ TEST_CASE("window - quantile over 3 rows is exact with interpolation") {
         WindowColumn w =
             frame_spec(WindowFunc::FrameQuantile, "dur", "q", pre, 0);
         w.params.frame.q = level;
-        return dbls(
-            win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-                span_of<WindowColumn>({w})),
-            "q");
+        return dbls(win_po(in, {w}), "q");
     };
     const Vals half = q(0.5, 2);
     const dstd::Vector<double> want = {4.0, 2.5, 3.0, 3.0, 3.0};
@@ -2315,12 +2136,10 @@ TEST_CASE("window - collect lists present values in frame order") {
     DataFrame in = names_dur(span_of<dstd::String>({"x", "y", "z"}), {1, 2, 3});
     in.columns[2] = text_series(span_of<dstd::String>({"x", "", "z"}),
                                 span_of<std::uint8_t>({1, 0, 1}));
-    const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>(
-                {frame_spec(WindowFunc::FrameCollect, "name", "c",
-                            WINDOW_UNBOUNDED, 0),
-                 frame_spec(WindowFunc::FrameCollect, "name", "e", 0, 0)}));
+    const DataFrame out = win_po(
+        in,
+        {frame_spec(WindowFunc::FrameCollect, "name", "c", WINDOW_UNBOUNDED, 0),
+         frame_spec(WindowFunc::FrameCollect, "name", "e", 0, 0)});
     CHECK(keys_of(out.column("c")) == Keys{"x", "x", "x|z"});
     CHECK(keys_of(out.column("e")) == Keys{"x", "", "z"});
 }
@@ -2329,11 +2148,8 @@ TEST_CASE("window - collect past 2^27 values in all fails naming the frame") {
     const std::int64_t n = 12000;
     dstd::Vector<std::int64_t> p(static_cast<std::size_t>(n), 1), o(p.size());
     std::iota(o.begin(), o.end(), std::int64_t{0});
-    DataFrame in;
-    in.names = dstd::make_shared_strings({"p", "o", "v"});
-    in.columns.push_back(plain(p));
-    in.columns.push_back(plain(o));
-    in.columns.push_back(plain(o));
+    DataFrame in =
+        test_types::frame({"p", "o", "v"}, plain(p), plain(o), plain(o));
     const auto run = [&](std::int64_t rows) {
         DataFrame part;
         part.names = in.names;
@@ -2371,42 +2187,26 @@ TEST_CASE("window - new frame functions refuse bad parameters") {
     dftu_utils_test::ok(quantile(0.0));
     dftu_utils_test::ok(quantile(1.0));
 
-    dftu_utils_test::expect_error(
-        dataframe::window(
-            in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<dftracer::utils::dataframe::WindowColumn>(
-                {frame_spec(WindowFunc::FrameArgMax, "name", "r", 1, 0)})),
+    expect_win_po_error(
+        in, {frame_spec(WindowFunc::FrameArgMax, "name", "r", 1, 0)},
         dftracer::utils::common::ErrorCode::InvalidArgument);
     WindowColumn unknown =
         frame_spec(WindowFunc::FrameArgMax, "name", "r", 1, 0);
     unknown.set_by("nope");
-    dftu_utils_test::expect_error(
-        dataframe::window(
-            in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<dftracer::utils::dataframe::WindowColumn>({unknown})),
-        dftracer::utils::common::ErrorCode::NotFound);
+    expect_win_po_error(in, {unknown},
+                        dftracer::utils::common::ErrorCode::NotFound);
     WindowColumn listed = frame_spec(WindowFunc::FrameArgMin, "dur", "r", 1, 0);
     listed.set_by("tags");
     DataFrame with_tags = names_dur(span_of<dstd::String>({"a", "b"}), {1, 2});
     with_tags.names.push_back(dstd::SharedString{"tags"});
     with_tags.columns.push_back(tag_lists());
-    dftu_utils_test::expect_error(
-        dataframe::window(
-            with_tags, span_of<dstd::String>({"p"}),
-            span_of<dstd::String>({"o"}),
-            span_of<dftracer::utils::dataframe::WindowColumn>({listed})),
-        dftracer::utils::common::ErrorCode::InvalidArgument);
-    dftu_utils_test::expect_error(
-        dataframe::window(
-            in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<dftracer::utils::dataframe::WindowColumn>(
-                {frame_spec(WindowFunc::FrameVar, "name", "r", 1, 0)})),
-        dftracer::utils::common::ErrorCode::InvalidArgument);
-    dftu_utils_test::expect_error(
-        dataframe::window(
-            in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<dftracer::utils::dataframe::WindowColumn>(
-                {frame_spec(WindowFunc::FrameQuantile, "name", "r", 1, 0)})),
+    expect_win_po_error(with_tags, {listed},
+                        dftracer::utils::common::ErrorCode::InvalidArgument);
+    expect_win_po_error(in,
+                        {frame_spec(WindowFunc::FrameVar, "name", "r", 1, 0)},
+                        dftracer::utils::common::ErrorCode::InvalidArgument);
+    expect_win_po_error(
+        in, {frame_spec(WindowFunc::FrameQuantile, "name", "r", 1, 0)},
         dftracer::utils::common::ErrorCode::InvalidArgument);
 }
 
@@ -2423,11 +2223,8 @@ TEST_CASE("window - frame variance near 1e9 matches a two-pass reference") {
         v.push_back(1.0e9 + noise(rng));
         ok.push_back(i % 17 != 3);
     }
-    DataFrame in;
-    in.names = dstd::make_shared_strings({"p", "o", "v"});
-    in.columns.push_back(plain(p));
-    in.columns.push_back(plain(o));
-    in.columns.push_back(f64s(v, ok));
+    DataFrame in =
+        test_types::frame({"p", "o", "v"}, plain(p), plain(o), f64s(v, ok));
     const dstd::Vector<dstd::Pair<FrameCase, WindowFrameMode>> cases = {
         {{7, 3, 0}, WindowFrameMode::Rows},
         {{WINDOW_UNBOUNDED, 0, 0}, WindowFrameMode::Rows},
@@ -2443,8 +2240,7 @@ TEST_CASE("window - frame variance near 1e9 matches a two-pass reference") {
         dstd::Vector<WindowColumn> specs;
         specs.push_back(stat_spec(WindowFunc::FrameVar, "v", "var", fc, mode));
         specs.push_back(stat_spec(WindowFunc::FrameStd, "v", "std", fc, mode));
-        const DataFrame out = win(in, span_of<dstd::String>({"p"}),
-                                  span_of<dstd::String>({"o"}), specs);
+        const DataFrame out = win_po(in, specs);
         Vals want_var(p.size()), want_std(p.size());
         for (std::size_t i = 0; i < p.size(); ++i) {
             Vals cells;
@@ -2519,9 +2315,7 @@ TEST_CASE("window - ABI new frame functions equal the C++ results") {
             REQUIRE(got);
             const Series col(dftu_dataframe_column(got, "r"));
             REQUIRE(col.valid());
-            const DataFrame want = win(
-                in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-                span_of<WindowColumn>({dataframe::window_column(abi)}));
+            const DataFrame want = win_po(in, {dataframe::window_column(abi)});
             CHECK(keys_of(col) == keys_of(want.column("r")));
             CHECK(col.type() == want.column("r").type());
             dftu_dataframe_free(got);
@@ -2555,11 +2349,8 @@ TEST_CASE("window - frame variance and std are exactly 0 on constant frames") {
             v.push_back(run ? base + 0.5 : base + noise(rng));
             ok.push_back(!(run && i % 7 == 0));
         }
-        DataFrame in;
-        in.names = dstd::make_shared_strings({"p", "o", "v"});
-        in.columns.push_back(plain(p));
-        in.columns.push_back(plain(o));
-        in.columns.push_back(f64s(v, ok));
+        DataFrame in =
+            test_types::frame({"p", "o", "v"}, plain(p), plain(o), f64s(v, ok));
         const Vals all = to_vals(v, ok);
         for (const auto& [fc, mode] :
              dstd::Vector<dstd::Pair<FrameCase, WindowFrameMode>>{
@@ -2567,11 +2358,9 @@ TEST_CASE("window - frame variance and std are exactly 0 on constant frames") {
                  {{4, 2, 0}, WindowFrameMode::Rows},
                  {{WINDOW_UNBOUNDED, 0, 0}, WindowFrameMode::Rows},
                  {{3, 3, 0}, WindowFrameMode::Range}}) {
-            const DataFrame out = win(
-                in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-                span_of<WindowColumn>(
-                    {stat_spec(WindowFunc::FrameVar, "v", "var", fc, mode),
-                     stat_spec(WindowFunc::FrameStd, "v", "std", fc, mode)}));
+            const DataFrame out = win_po(
+                in, {stat_spec(WindowFunc::FrameVar, "v", "var", fc, mode),
+                     stat_spec(WindowFunc::FrameStd, "v", "std", fc, mode)});
             Vals want_var(90), want_std(90);
             bool saw_constant = false;
             for (int i = 0; i < 90; ++i) {
@@ -2610,16 +2399,12 @@ TEST_CASE("window - frame variance of values drifting past 1e9 stays close") {
         v.push_back(1.0e9 + 1000.0 * i + noise(rng));
         ok.push_back(true);
     }
-    DataFrame in;
-    in.names = dstd::make_shared_strings({"p", "o", "v"});
-    in.columns.push_back(plain(p));
-    in.columns.push_back(plain(o));
-    in.columns.push_back(f64s(v, ok));
+    DataFrame in =
+        test_types::frame({"p", "o", "v"}, plain(p), plain(o), f64s(v, ok));
     const FrameCase fc{10, 0, 0};
     const DataFrame out =
-        win(in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<WindowColumn>({stat_spec(WindowFunc::FrameVar, "v", "var",
-                                             fc, WindowFrameMode::Rows)}));
+        win_po(in, {stat_spec(WindowFunc::FrameVar, "v", "var", fc,
+                              WindowFrameMode::Rows)});
     const Vals all = to_vals(v, ok);
     Vals want(2000);
     for (int i = 0; i < 2000; ++i) {
@@ -2640,11 +2425,9 @@ TEST_CASE("lag and lead read the row `offset` back or ahead in the partition") {
     const dstd::Vector<std::int64_t> k = {1, 1, 1, 1, 2, 2, 2};
     const dstd::Vector<std::int64_t> ord = {0, 1, 2, 3, 0, 1, 2};
     const dstd::Vector<std::int64_t> v = {10, 11, 12, 13, 20, 21, 22};
-    DataFrame frame;
-    frame.names = dstd::make_shared_strings({"k", "ord", "v"});
-    frame.columns.push_back(Series::flat_i64(k.data(), 7));
-    frame.columns.push_back(Series::flat_i64(ord.data(), 7));
-    frame.columns.push_back(Series::flat_i64(v.data(), 7));
+    DataFrame frame = test_types::frame(
+        {"k", "ord", "v"}, Series::flat_i64(k.data(), 7),
+        Series::flat_i64(ord.data(), 7), Series::flat_i64(v.data(), 7));
     const dstd::Vector<std::int64_t> offsets = {0, 1, 3, 4, 100, -2};
     dstd::Vector<WindowColumn> specs;
     for (std::int64_t n : offsets) {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
@@ -61,6 +62,18 @@ bool contains(dstd::StringView hay, dstd::StringView needle) {
     return hay.find(needle) != dstd::String::npos;
 }
 
+// Runs the tool over `args`, which must exit with `code` and print `text`.
+// Returns what it printed.
+dstd::String expect_validate(dstd::StringView binary,
+                             dstd::Vector<dstd::String> args, int code,
+                             dstd::StringView text) {
+    int rc = -1;
+    dstd::String out = run_validate_capture(dstd::String(binary), args, &rc);
+    CHECK(rc == code);
+    CHECK(contains(out, text));
+    return out;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -70,67 +83,45 @@ bool contains(dstd::StringView hay, dstd::StringView needle) {
 TEST_SUITE("dftracer_validate") {
     TEST_CASE("binary exists") {
         auto binary = find_validate_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_validate binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");
         CHECK(!binary.empty());
     }
 
     TEST_CASE("valid files pass") {
         auto binary = find_validate_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_validate binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
         dstd::Path work = dstd::Path(env.dir()) / "valid";
         REQUIRE(!make_valid_pfw(env, work, 30, 0).empty());
         REQUIRE(!make_valid_pfw(env, work, 20, 1).empty());
 
-        int rc = -1;
-        auto out =
-            run_validate_capture(binary, {dstd::String(work.str())}, &rc);
-        CHECK(rc == 0);
-        CHECK(contains(out, "2 passed"));
+        const dstd::String out =
+            expect_validate(binary, {dstd::String(work.str())}, 0, "2 passed");
         CHECK(contains(out, "0 failed"));
     }
 
     TEST_CASE("recursive parallel scan finds nested files") {
         auto binary = find_validate_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_validate binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
         dstd::Path root = dstd::Path(env.dir()) / "nested";
         REQUIRE(!make_valid_pfw(env, root / "a", 10, 0).empty());
         REQUIRE(!make_valid_pfw(env, root / "b" / "c", 10, 1).empty());
 
-        int rc = -1;
-        auto out =
-            run_validate_capture(binary, {dstd::String(root.str())}, &rc);
-        CHECK(rc == 0);
-        CHECK(contains(out, "2 passed"));
+        expect_validate(binary, {dstd::String(root.str())}, 0, "2 passed");
     }
 
     TEST_CASE("malformed file fails") {
         auto binary = find_validate_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_validate binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");
         dftu_utils_test::TestEnvironment env(1);
         REQUIRE(env.is_valid());
         auto bad = make_bad_pfw(dstd::Path(env.dir()) / "bad", 0);
         REQUIRE(!bad.empty());
 
-        int rc = -1;
-        auto out = run_validate_capture(binary, {bad}, &rc);
-        CHECK(rc == 1);
-        CHECK(contains(out, "1 failed"));
+        expect_validate(binary, {bad}, 1, "1 failed");
     }
 
     TEST_CASE("a plain file named on the command line is reported") {
@@ -143,19 +134,12 @@ TEST_SUITE("dftracer_validate") {
             REQUIRE(static_cast<bool>(ofs));
             ofs << "[\n";
         }
-        int rc = -1;
-        auto out =
-            run_validate_capture(binary, {dstd::String(plain.str())}, &rc);
-        CHECK(rc == 1);
-        CHECK(contains(out, "1 failed"));
+        expect_validate(binary, {dstd::String(plain.str())}, 1, "1 failed");
     }
 
     TEST_CASE("no files is an error") {
         auto binary = find_validate_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_validate binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");
         dftu_utils_test::TestEnvironment env(1);
         REQUIRE(env.is_valid());
         dstd::Path empty = dstd::Path(env.dir()) / "empty";
@@ -168,27 +152,18 @@ TEST_SUITE("dftracer_validate") {
 
     TEST_CASE("a file path validates a single file") {
         auto binary = find_validate_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_validate binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
         auto f = make_valid_pfw(env, dstd::Path(env.dir()) / "single", 25, 0);
         REQUIRE(!f.empty());
 
-        int rc = -1;
-        auto out = run_validate_capture(binary, {f}, &rc);
-        CHECK(rc == 0);
-        CHECK(contains(out, "1 passed"));
+        expect_validate(binary, {f}, 0, "1 passed");
     }
 
     TEST_CASE("--log-level flag accepted") {
         auto binary = find_validate_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_validate binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
         auto f = make_valid_pfw(env, dstd::Path(env.dir()) / "loglvl", 10, 0);
@@ -201,28 +176,19 @@ TEST_SUITE("dftracer_validate") {
 
     TEST_CASE("a path that holds a space reaches the tool whole") {
         auto binary = find_validate_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_validate binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
         auto f =
             make_valid_pfw(env, dstd::Path(env.dir()) / "with space", 10, 0);
         REQUIRE(!f.empty());
 
-        int rc = -1;
-        auto out = run_validate_capture(binary, {f}, &rc);
-        CHECK(rc == 0);
-        CHECK(contains(out, "1 passed"));
+        expect_validate(binary, {f}, 0, "1 passed");
     }
 
     TEST_CASE("an unknown flag exits with 1") {
         auto binary = find_validate_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_validate binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");
         int rc = -1;
         run_validate_capture(binary, {"--no-such-flag"}, &rc);
         CHECK(rc == 1);
@@ -230,10 +196,7 @@ TEST_SUITE("dftracer_validate") {
 
     TEST_CASE("a bad number exits with 1") {
         auto binary = find_validate_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_validate binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");
         int rc = -1;
         run_validate_capture(binary, {"--executor-threads", "many", "."}, &rc);
         CHECK(rc == 1);
@@ -241,10 +204,7 @@ TEST_SUITE("dftracer_validate") {
 
     TEST_CASE("--help and -v print and exit with 0") {
         auto binary = find_validate_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_validate binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");
         int rc = -1;
         auto help = run_validate_capture(binary, {"--help"}, &rc);
         CHECK(rc == 0);

@@ -126,66 +126,53 @@ dataframe::TypeId FileIndexData::path_type(dstd::StringView path) {
     return TypeId::Unknown;
 }
 
-const FileIndexData::Zones& FileIndexData::zones(dstd::StringView path) {
-    auto it = zones_.find(path);
-    if (it != zones_.end()) return it->second;
-    auto& out = zones_[path];
+template <class Cache, class Fill>
+const auto& FileIndexData::evidence(Cache& cache, dstd::StringView path,
+                                    IndexExtension ext, Fill fill) {
+    auto it = cache.find(path);
+    if (it != cache.end()) return it->second;
+    auto& out = cache[path];
     const auto& name = evidence_name(path);
-    if (name && current(IndexExtension::Zonemap)) {
-        auto listed = trace::index::granules(*snapshot, *file,
-                                             IndexExtension::Zonemap, *name);
+    if (name && current(ext)) {
+        auto listed = trace::index::granules(*snapshot, *file, ext, *name);
         if (!listed) {
             fail(std::move(listed).error());
             return out;
         }
-        for (auto& [granule, bytes] : *listed)
-            if (auto zone = trace::index::extensions::kinds::decode_zone(bytes))
-                out.emplace(granule, std::move(*zone));
+        for (auto& [granule, bytes] : *listed) fill(out, granule, bytes);
     }
     return out;
+}
+
+const FileIndexData::Zones& FileIndexData::zones(dstd::StringView path) {
+    return evidence(
+        zones_, path, IndexExtension::Zonemap,
+        [](Zones& out, std::uint64_t granule, const auto& bytes) {
+            if (auto zone = trace::index::extensions::kinds::decode_zone(bytes))
+                out.emplace(granule, std::move(*zone));
+        });
 }
 
 const FileIndexData::Counts& FileIndexData::counts(dstd::StringView path) {
-    auto it = counts_.find(path);
-    if (it != counts_.end()) return it->second;
-    auto& out = counts_[path];
-    const auto& name = evidence_name(path);
-    if (name && current(IndexExtension::Counts)) {
-        auto listed = trace::index::granules(*snapshot, *file,
-                                             IndexExtension::Counts, *name);
-        if (!listed) {
-            fail(std::move(listed).error());
-            return out;
-        }
-        for (auto& [granule, bytes] : *listed) {
+    return evidence(
+        counts_, path, IndexExtension::Counts,
+        [](Counts& out, std::uint64_t granule, const auto& bytes) {
             auto counts = trace::index::extensions::kinds::decode_counts(bytes);
-            if (!counts || !counts->compressed) continue;
+            if (!counts || !counts->compressed) return;
             auto& g = out[granule];
             g.observed = counts->observed;
             g.compressed = std::move(*counts->compressed);
-        }
-    }
-    return out;
+        });
 }
 
 const FileIndexData::Blooms& FileIndexData::blooms(dstd::StringView path) {
-    auto it = blooms_.find(path);
-    if (it != blooms_.end()) return it->second;
-    auto& out = blooms_[path];
-    const auto& name = evidence_name(path);
-    if (name && current(IndexExtension::Bloom)) {
-        auto listed = trace::index::granules(*snapshot, *file,
-                                             IndexExtension::Bloom, *name);
-        if (!listed) {
-            fail(std::move(listed).error());
-            return out;
-        }
-        for (auto& [granule, bytes] : *listed)
+    return evidence(
+        blooms_, path, IndexExtension::Bloom,
+        [](Blooms& out, std::uint64_t granule, const auto& bytes) {
             if (auto bloom =
                     trace::index::extensions::kinds::decode_bloom(bytes))
                 out.emplace(granule, std::move(*bloom));
-    }
-    return out;
+        });
 }
 
 const trace::index::extensions::ScalableBloomFilter* FileIndexData::file_bloom(

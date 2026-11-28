@@ -3,8 +3,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
-#include <dftracer/utils/dstd/shutdown.h>
-#include <dftracer/utils/dstd/singleton.h>
+#include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/internal/index_root.h>
 
@@ -27,19 +26,17 @@ RootMap& held(dstd::Optional<RootMap>& slot) {
     return *slot;
 }
 
+void clear_index_roots(IndexRoots& roots) {
+    const std::lock_guard<std::mutex> lock(roots.guard);
+    roots.roots.reset();
+    roots.by_spelling.reset();
+}
+
 }  // namespace
 
 dstd::SharedPtr<IndexRoot> index_root(dstd::StringView index_path) {
-    IndexRoots& known = dstd::Singleton<IndexRoots>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            IndexRoots& roots = dstd::Singleton<IndexRoots>::get();
-            const std::lock_guard<std::mutex> lock(roots.guard);
-            roots.roots.reset();
-            roots.by_spelling.reset();
-        });
-        return true;
-    }();
+    IndexRoots& known =
+        dstd::singleton_cleared_at_shutdown<IndexRoots, clear_index_roots>();
     {
         const std::lock_guard<std::mutex> lock(known.guard);
         RootMap& spellings = held(known.by_spelling);

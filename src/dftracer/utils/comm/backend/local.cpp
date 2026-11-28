@@ -756,34 +756,33 @@ class LocalMessaging : public Messaging {
         }
     }
 
-    bool cancel_send(dstd::Deque<Sent>& sends, OpId op, const Error& why,
-                     Deliveries& out) {
-        for (auto at = sends.begin(); at != sends.end(); ++at) {
+    template <typename Item>
+    static bool cancel_queued(dstd::Deque<Item>& queue, OpId op,
+                              const Error& why, Deliveries& out,
+                              Delivery::What what, Item Delivery::* held) {
+        for (auto at = queue.begin(); at != queue.end(); ++at) {
             if (at->op.value != op.value) continue;
             Delivery delivery;
-            delivery.what = Delivery::What::SendFailed;
-            delivery.message = std::move(*at);
+            delivery.what = what;
+            delivery.*held = std::move(*at);
             delivery.why = dstd::make_shared<const Error>(why);
-            sends.erase(at);
+            queue.erase(at);
             out.push_back(std::move(delivery));
             return true;
         }
         return false;
     }
 
+    bool cancel_send(dstd::Deque<Sent>& sends, OpId op, const Error& why,
+                     Deliveries& out) {
+        return cancel_queued(sends, op, why, out, Delivery::What::SendFailed,
+                             &Delivery::message);
+    }
+
     bool cancel_recv(dstd::Deque<Recv>& recvs, OpId op, const Error& why,
                      Deliveries& out) {
-        for (auto at = recvs.begin(); at != recvs.end(); ++at) {
-            if (at->op.value != op.value) continue;
-            Delivery delivery;
-            delivery.what = Delivery::What::RecvFailed;
-            delivery.recv = std::move(*at);
-            delivery.why = dstd::make_shared<const Error>(why);
-            recvs.erase(at);
-            out.push_back(std::move(delivery));
-            return true;
-        }
-        return false;
+        return cancel_queued(recvs, op, why, out, Delivery::What::RecvFailed,
+                             &Delivery::recv);
     }
 
     /// Drops @p key when nothing of it is left and its sender did not close it.

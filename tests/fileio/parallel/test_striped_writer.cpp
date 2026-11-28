@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <dftracer/utils/coro/task.h>
-#include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/path.h>
-#include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/fileio/parallel/parallel_writer.h>
-#include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
-#include <task_result.h>
-#include <testing_utilities.h>
+#include <fileio/parallel/writer_support.h>
 
 #include <cstdio>
 
@@ -19,52 +12,25 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::coro;
 using namespace dftracer::utils::fileio::parallel;
 
-namespace {
-
-dstd::String tmp_path(dstd::StringView name) {
-    return dstd::String(
-        dftu_utils_test::make_unique_test_path(dstd::String(name)).str());
-}
-
-dstd::String read_all(dstd::StringView path) {
-    return dstd::fs::read_file(dstd::PathView(path)).value_or(dstd::String());
-}
-
-dstd::ByteView sv(dstd::StringView s) {
-    return dstd::ByteView(s.data(), s.size());
-}
-
-}  // namespace
+using writer_test::chunk;
+using writer_test::footer;
+using writer_test::header;
+using writer_test::run_writes;
+using writer_test::sv;
+using writer_test::tmp_path;
+using writer_test::Write;
 
 TEST_CASE("StripedWriter - header, chunks, footer land in single file") {
     dstd::String path = tmp_path("test_striped_basic.txt");
     std::remove(path.c_str());
 
-    Runtime runtime(2);
-    auto task = [&]() -> CoroTask<int> {
-        auto w = make_striped_writer();
-        auto open_result =
-            co_await w->open(dstd::String(path), 4, false, nullptr);
-        if (open_result != 0) co_return 1;
-        auto write_header_result = co_await w->write_header(sv("HDR\n"));
-        if (write_header_result != 0) co_return 2;
-        auto write_chunk_result = co_await w->write_chunk(0, sv("worker0\n"));
-        if (write_chunk_result != 0) co_return 3;
-        auto write_chunk_result2 = co_await w->write_chunk(1, sv("worker1\n"));
-        if (write_chunk_result2 != 0) co_return 4;
-        auto write_chunk_result3 = co_await w->write_chunk(2, sv("worker2\n"));
-        if (write_chunk_result3 != 0) co_return 5;
-        auto write_footer_result = co_await w->write_footer(sv("END\n"));
-        if (write_footer_result != 0) co_return 6;
-        auto close_result = co_await w->close();
-        if (close_result != 0) co_return 7;
-        co_return 0;
-    };
+    const Write writes[] = {header(sv("HDR\n")), chunk(0, sv("worker0\n")),
+                            chunk(1, sv("worker1\n")),
+                            chunk(2, sv("worker2\n")), footer(sv("END\n"))};
+    CHECK(run_writes(make_striped_writer, path, {.workers = 4}, writes,
+                     "striped_basic") == 0);
 
-    CHECK(dftu_utils_test::ok(runtime.submit(task(), "striped_basic").get()) ==
-          0);
-
-    auto content = read_all(path);
+    auto content = dftu_utils_test::read_text(path);
     // All bytes must be present regardless of interleave order.
     CHECK(content.size() ==
           dstd::String("HDR\nworker0\nworker1\nworker2\nEND\n").size());
@@ -90,22 +56,10 @@ TEST_CASE("StripedWriter - empty chunks are no-ops") {
     dstd::String path = tmp_path("test_striped_empty.txt");
     std::remove(path.c_str());
 
-    Runtime runtime(2);
-    auto task = [&]() -> CoroTask<int> {
-        auto w = make_striped_writer();
-        auto open_result =
-            co_await w->open(dstd::String(path), 2, false, nullptr);
-        if (open_result != 0) co_return 1;
-        auto write_chunk_result = co_await w->write_chunk(0, dstd::ByteView());
-        if (write_chunk_result != 0) co_return 2;
-        auto write_chunk_result2 = co_await w->write_chunk(1, dstd::ByteView());
-        if (write_chunk_result2 != 0) co_return 3;
-        auto close_result = co_await w->close();
-        if (close_result != 0) co_return 4;
-        co_return 0;
-    };
-    CHECK(dftu_utils_test::ok(runtime.submit(task(), "striped_empty").get()) ==
-          0);
+    const Write writes[] = {chunk(0, dstd::ByteView()),
+                            chunk(1, dstd::ByteView())};
+    CHECK(run_writes(make_striped_writer, path, {.workers = 2}, writes,
+                     "striped_empty") == 0);
     CHECK(dstd::fs::exists(path).value());
     CHECK(dstd::fs::file_size(path).value() == 0);
     dstd::fs::remove(path).discard();

@@ -72,6 +72,196 @@ void run_together(Runtime& rt, dstd::Vector<coro::CoroTask<void>> tasks) {
         })));
 }
 
+/// Sends `first`, `first + 1`, ... `first + count - 1` on `channel`, adds each
+/// to `sum`, and releases `producer` at the end.
+template <typename ProducerT>
+coro::CoroTask<void> send_range(Channel<int>& channel, ProducerT producer,
+                                int first, int count, std::atomic<int>& sum) {
+    auto guard = producer.guard();
+    for (int i = first; i < first + count; ++i) {
+        CHECK(co_await channel.send(i));
+        sum.fetch_add(i);
+    }
+    co_return;
+}
+
+/// Receives until `channel` is closed and adds every item to `sum`.
+coro::CoroTask<void> receive_all(Channel<int>& channel, std::atomic<int>& sum) {
+    while (true) {
+        auto item_opt = co_await channel.receive();
+        if (!item_opt) break;
+        sum.fetch_add(*item_opt);
+    }
+    co_return;
+}
+
+void check_one_producer_one_receiver(std::size_t capacity, int count) {
+    Channel<int> channel(capacity);
+
+    std::atomic<int> producer_sum{0};
+    std::atomic<int> consumer_sum{0};
+
+    auto producer = [&]() {
+        return send_range(channel, channel.producer(), 0, count, producer_sum);
+    };
+
+    auto consumer = [&]() { return receive_all(channel, consumer_sum); };
+
+    Runtime rt(2);
+    dstd::Vector<coro::CoroTask<void>> tasks;
+    tasks.push_back(producer());
+    tasks.push_back(consumer());
+    run_together(rt, std::move(tasks));
+
+    CHECK(producer_sum.load() == consumer_sum.load());
+    CHECK(consumer_sum.load() == (count - 1) * count / 2);
+}
+
+struct TransformChain {
+    Channel<int> input{50};
+    Channel<int> output{50};
+    dstd::Vector<int> produced;
+    dstd::Vector<int> transformed;
+    dstd::Vector<int> consumed;
+
+    coro::CoroTask<void> produce(int count) {
+        return record_sends(input.producer(), count);
+    }
+
+    void run(coro::CoroTask<void> produce_task,
+             coro::CoroTask<void> transform_task,
+             coro::CoroTask<void> consume_task) {
+        auto in_order = [&]() -> coro::CoroTask<void> {
+            co_await produce_task;
+            co_await transform_task;
+            co_await consume_task;
+        };
+        Runtime rt(3);
+        dftu_utils_test::ok(rt.block_on(in_order()));
+    }
+
+    template <typename Expected>
+    void check(std::size_t count, Expected expected) {
+        CHECK(produced.size() == count);
+        CHECK(transformed.size() == count);
+        CHECK(consumed.size() == count);
+        for (std::size_t i = 0; i < produced.size(); ++i) {
+            CHECK(transformed[i] == expected(produced[i]));
+            CHECK(consumed[i] == expected(produced[i]));
+        }
+    }
+
+   private:
+    template <typename ProducerT>
+    coro::CoroTask<void> record_sends(ProducerT producer, int count) {
+        auto guard = producer.guard();
+        for (int i = 1; i <= count; ++i) {
+            CHECK(co_await input.send(i));
+            produced.push_back(i);
+        }
+        co_return;
+    }
+};
+
+/// Receives with the blocking calls until `channel` is closed and adds every
+/// item to `sum`.
+coro::CoroTask<void> consume_blocking(Channel<int>& channel,
+                                      std::atomic<int>& sum) {
+    int value;
+    while (blocking_receive(channel, value)) {
+        sum.fetch_add(value);
+    }
+    co_return;
+}
+
+void check_producer_guard_counts() {
+    Channel<int> channel(10);
+
+    CHECK(channel.producer_count() == 0);
+
+    {
+        auto p1 = channel.producer();
+        auto guard1 = p1.guard();
+        CHECK(channel.producer_count() == 1);
+
+        {
+            auto p2 = channel.producer();
+            auto guard2 = p2.guard();
+            CHECK(channel.producer_count() == 2);
+        }
+
+        CHECK(channel.producer_count() == 1);
+    }
+
+    CHECK(channel.producer_count() == 0);
+    CHECK(channel.is_closed() == true);
+}
+
+void check_threaded_producers_one_consumer() {
+    Channel<int> channel(100);
+
+    constexpr int NUM_PRODUCERS = 4;
+    constexpr int ITEMS_PER_PRODUCER = 250;
+    std::atomic<int> total_produced{0};
+    std::atomic<int> total_consumed{0};
+
+    dstd::Vector<dstd::Thread> producers;
+    for (int p = 0; p < NUM_PRODUCERS; ++p) {
+        producers.emplace_back([&, p, prod = channel.producer()]() mutable {
+            auto guard = prod.guard();
+            for (int i = 0; i < ITEMS_PER_PRODUCER; ++i) {
+                int value = p * 1000 + i;
+                CHECK(blocking_send(channel, value));
+                total_produced.fetch_add(value);
+            }
+        });
+    }
+
+    dstd::Thread consumer([&]() {
+        int value;
+        while (blocking_receive(channel, value)) {
+            total_consumed.fetch_add(value);
+        }
+    });
+
+    for (auto& t : producers) t.join();
+    consumer.join();
+
+    CHECK(total_produced.load() == total_consumed.load());
+}
+
+template <class Consume>
+void check_many_producers_many_consumers(Consume consume) {
+    Channel<int> channel(200);
+
+    constexpr int NUM_PRODUCERS = 3;
+    constexpr int NUM_CONSUMERS = 4;
+    constexpr int ITEMS_PER_PRODUCER = 100;
+
+    std::atomic<int> total_produced{0};
+    std::atomic<int> total_consumed{0};
+
+    Runtime rt(NUM_PRODUCERS + NUM_CONSUMERS);
+    dstd::Vector<coro::CoroTask<void>> tasks;
+    for (int p = 0; p < NUM_PRODUCERS; ++p) {
+        tasks.push_back(send_range(channel, channel.producer(), p * 1000,
+                                   ITEMS_PER_PRODUCER, total_produced));
+    }
+    for (int c = 0; c < NUM_CONSUMERS; ++c) {
+        tasks.push_back(consume(channel, total_consumed));
+    }
+    run_together(rt, std::move(tasks));
+
+    CHECK(total_produced.load() == total_consumed.load());
+    int expected_sum = 0;
+    for (int p = 0; p < NUM_PRODUCERS; ++p) {
+        for (int i = 0; i < ITEMS_PER_PRODUCER; ++i) {
+            expected_sum += p * 1000 + i;
+        }
+    }
+    CHECK(total_produced.load() == expected_sum);
+}
+
 }  // namespace
 
 // ============================================================================
@@ -144,28 +334,7 @@ TEST_CASE("Channel - Close channel") {
     CHECK(channel.try_send(100) == false);
 }
 
-TEST_CASE("Channel - Producer guard") {
-    Channel<int> channel(10);
-
-    CHECK(channel.producer_count() == 0);
-
-    {
-        auto p1 = channel.producer();
-        auto guard1 = p1.guard();
-        CHECK(channel.producer_count() == 1);
-
-        {
-            auto p2 = channel.producer();
-            auto guard2 = p2.guard();
-            CHECK(channel.producer_count() == 2);
-        }
-
-        CHECK(channel.producer_count() == 1);
-    }
-
-    CHECK(channel.producer_count() == 0);
-    CHECK(channel.is_closed() == true);
-}
+TEST_CASE("Channel - Producer guard") { check_producer_guard_counts(); }
 
 // ============================================================================
 // Threaded Producer-Consumer Tests
@@ -251,40 +420,7 @@ TEST_CASE("Channel - receive waits before first producer registration") {
 
 TEST_CASE("Channel - Multiple producers, single consumer" *
           doctest::test_suite("vg")) {
-    Channel<int> channel(100);
-
-    constexpr int NUM_PRODUCERS = 4;
-    constexpr int ITEMS_PER_PRODUCER = 250;
-    std::atomic<int> total_produced{0};
-    std::atomic<int> total_consumed{0};
-
-    // Producer threads
-    dstd::Vector<dstd::Thread> producers;
-    for (int p = 0; p < NUM_PRODUCERS; ++p) {
-        producers.emplace_back([&, p, prod = channel.producer()]() mutable {
-            auto guard = prod.guard();
-            for (int i = 0; i < ITEMS_PER_PRODUCER; ++i) {
-                int value = p * 1000 + i;
-                CHECK(blocking_send(channel, value));
-                total_produced.fetch_add(value);
-            }
-        });
-    }
-
-    // Consumer thread
-    dstd::Thread consumer([&]() {
-        int value;
-        while (blocking_receive(channel, value)) {
-            total_consumed.fetch_add(value);
-        }
-    });
-
-    for (auto& t : producers) {
-        t.join();
-    }
-    consumer.join();
-
-    CHECK(total_produced.load() == total_consumed.load());
+    check_threaded_producers_one_consumer();
 }
 
 TEST_CASE("Channel - Single producer, multiple consumers" *
@@ -423,64 +559,33 @@ TEST_CASE("Channel - Tasks run in order") {
 }
 
 TEST_CASE("Channel - Chained transform tasks") {
-    Channel<int> input_channel(50);
-    Channel<int> output_channel(50);
-
-    dstd::Vector<int> produced_values;
-    dstd::Vector<int> transformed_values;
-    dstd::Vector<int> consumed_values;
-
-    auto producer =
-        [&, p = input_channel.producer()]() mutable -> coro::CoroTask<void> {
-        auto guard = p.guard();
-
-        for (int i = 1; i <= 10; ++i) {
-            CHECK(co_await input_channel.send(i));
-            produced_values.push_back(i);
-        }
-        co_return;
-    };
+    TransformChain chain;
 
     // Transform task (multiply by 2)
     auto transform =
-        [&, op = output_channel.producer()]() mutable -> coro::CoroTask<void> {
+        [&, op = chain.output.producer()]() mutable -> coro::CoroTask<void> {
         auto out_guard = op.guard();
 
         int value;
-        while (blocking_receive(input_channel, value)) {
+        while (blocking_receive(chain.input, value)) {
             int transformed = value * 2;
-            CHECK(co_await output_channel.send(transformed));
-            transformed_values.push_back(transformed);
+            CHECK(co_await chain.output.send(transformed));
+            chain.transformed.push_back(transformed);
         }
         co_return;
     };
 
     auto consumer = [&]() -> coro::CoroTask<void> {
         int value;
-        while (blocking_receive(output_channel, value)) {
-            consumed_values.push_back(value);
+        while (blocking_receive(chain.output, value)) {
+            chain.consumed.push_back(value);
         }
         co_return;
     };
 
-    auto in_order = [&]() -> coro::CoroTask<void> {
-        co_await producer();
-        co_await transform();
-        co_await consumer();
-    };
+    chain.run(chain.produce(10), transform(), consumer());
 
-    Runtime rt(3);
-    dftu_utils_test::ok(rt.block_on(in_order()));
-
-    CHECK(produced_values.size() == 10);
-    CHECK(transformed_values.size() == 10);
-    CHECK(consumed_values.size() == 10);
-
-    // Verify transformation
-    for (std::size_t i = 0; i < produced_values.size(); ++i) {
-        CHECK(transformed_values[i] == produced_values[i] * 2);
-        CHECK(consumed_values[i] == produced_values[i] * 2);
-    }
+    chain.check(10, [](int value) { return value * 2; });
 }
 
 TEST_CASE("Channel - Fan-out pattern (one producer, multiple consumers)") {
@@ -490,15 +595,8 @@ TEST_CASE("Channel - Fan-out pattern (one producer, multiple consumers)") {
     std::atomic<int> sum_consumer1{0};
     std::atomic<int> sum_consumer2{0};
 
-    auto producer = [&,
-                     p = channel.producer()]() mutable -> coro::CoroTask<void> {
-        auto guard = p.guard();
-
-        for (int i = 0; i < 100; ++i) {
-            CHECK(co_await channel.send(i));
-            sum_produced.fetch_add(i);
-        }
-        co_return;
+    auto producer = [&]() {
+        return send_range(channel, channel.producer(), 0, 100, sum_produced);
     };
 
     auto consumer1 = [&]() -> coro::CoroTask<void> {
@@ -781,39 +879,7 @@ TEST_CASE("Channel - async bounded handoff on single compute thread") {
 // ============================================================================
 
 TEST_CASE("Channel - receive_async()") {
-    Channel<int> channel(100);
-
-    std::atomic<int> producer_sum{0};
-    std::atomic<int> consumer_sum{0};
-
-    auto producer = [&,
-                     p = channel.producer()]() mutable -> coro::CoroTask<void> {
-        auto guard = p.guard();
-
-        for (int i = 0; i < 50; ++i) {
-            CHECK(co_await channel.send(i));
-            producer_sum.fetch_add(i);
-        }
-        co_return;
-    };
-
-    auto consumer = [&]() -> coro::CoroTask<void> {
-        while (true) {
-            auto item_opt = co_await channel.receive();
-            if (!item_opt) break;
-            consumer_sum.fetch_add(*item_opt);
-        }
-        co_return;
-    };
-
-    Runtime rt(2);
-    dstd::Vector<coro::CoroTask<void>> tasks;
-    tasks.push_back(producer());
-    tasks.push_back(consumer());
-    run_together(rt, std::move(tasks));
-
-    CHECK(producer_sum.load() == consumer_sum.load());
-    CHECK(consumer_sum.load() == (49 * 50 / 2));  // sum of 0..49
+    check_one_producer_one_receiver(100, 50);
 }
 
 TEST_CASE("Channel - receive_async() with multiple consumers") {
@@ -823,34 +889,13 @@ TEST_CASE("Channel - receive_async() with multiple consumers") {
     std::atomic<int> consumer1_sum{0};
     std::atomic<int> consumer2_sum{0};
 
-    auto producer = [&,
-                     p = channel.producer()]() mutable -> coro::CoroTask<void> {
-        auto guard = p.guard();
-
-        for (int i = 0; i < 100; ++i) {
-            CHECK(co_await channel.send(i));
-            producer_sum.fetch_add(i);
-        }
-        co_return;
+    auto producer = [&]() {
+        return send_range(channel, channel.producer(), 0, 100, producer_sum);
     };
 
-    auto consumer1 = [&]() -> coro::CoroTask<void> {
-        while (true) {
-            auto item_opt = co_await channel.receive();
-            if (!item_opt) break;
-            consumer1_sum.fetch_add(*item_opt);
-        }
-        co_return;
-    };
+    auto consumer1 = [&]() { return receive_all(channel, consumer1_sum); };
 
-    auto consumer2 = [&]() -> coro::CoroTask<void> {
-        while (true) {
-            auto item_opt = co_await channel.receive();
-            if (!item_opt) break;
-            consumer2_sum.fetch_add(*item_opt);
-        }
-        co_return;
-    };
+    auto consumer2 = [&]() { return receive_all(channel, consumer2_sum); };
 
     Runtime rt(3);
     dstd::Vector<coro::CoroTask<void>> tasks;
@@ -865,102 +910,39 @@ TEST_CASE("Channel - receive_async() with multiple consumers") {
 }
 
 TEST_CASE("Channel - receive_async() with transform chain") {
-    Channel<int> input_channel(50);
-    Channel<int> output_channel(50);
-
-    dstd::Vector<int> produced_values;
-    dstd::Vector<int> transformed_values;
-    dstd::Vector<int> consumed_values;
-
-    auto producer =
-        [&, p = input_channel.producer()]() mutable -> coro::CoroTask<void> {
-        auto guard = p.guard();
-
-        for (int i = 1; i <= 20; ++i) {
-            CHECK(co_await input_channel.send(i));
-            produced_values.push_back(i);
-        }
-        co_return;
-    };
+    TransformChain chain;
 
     // Transform using receive_async() (square the values)
     auto transform =
-        [&, op = output_channel.producer()]() mutable -> coro::CoroTask<void> {
+        [&, op = chain.output.producer()]() mutable -> coro::CoroTask<void> {
         auto out_guard = op.guard();
 
         while (true) {
-            auto item_opt = co_await input_channel.receive();
+            auto item_opt = co_await chain.input.receive();
             if (!item_opt) break;
             int transformed = (*item_opt) * (*item_opt);  // Square
-            CHECK(co_await output_channel.send(transformed));
-            transformed_values.push_back(transformed);
+            CHECK(co_await chain.output.send(transformed));
+            chain.transformed.push_back(transformed);
         }
         co_return;
     };
 
     auto consumer = [&]() -> coro::CoroTask<void> {
         while (true) {
-            auto item_opt = co_await output_channel.receive();
+            auto item_opt = co_await chain.output.receive();
             if (!item_opt) break;
-            consumed_values.push_back(*item_opt);
+            chain.consumed.push_back(*item_opt);
         }
         co_return;
     };
 
-    auto in_order = [&]() -> coro::CoroTask<void> {
-        co_await producer();
-        co_await transform();
-        co_await consumer();
-    };
+    chain.run(chain.produce(20), transform(), consumer());
 
-    Runtime rt(3);
-    dftu_utils_test::ok(rt.block_on(in_order()));
-
-    CHECK(produced_values.size() == 20);
-    CHECK(transformed_values.size() == 20);
-    CHECK(consumed_values.size() == 20);
-
-    // Verify transformation (squares)
-    for (std::size_t i = 0; i < produced_values.size(); ++i) {
-        CHECK(transformed_values[i] == produced_values[i] * produced_values[i]);
-        CHECK(consumed_values[i] == produced_values[i] * produced_values[i]);
-    }
+    chain.check(20, [](int value) { return value * value; });
 }
 
 TEST_CASE("Channel - receive_async() fallback") {
-    Channel<int> channel(50);
-
-    std::atomic<int> producer_sum{0};
-    std::atomic<int> consumer_sum{0};
-
-    auto producer = [&,
-                     p = channel.producer()]() mutable -> coro::CoroTask<void> {
-        auto guard = p.guard();
-
-        for (int i = 0; i < 30; ++i) {
-            CHECK(co_await channel.send(i));
-            producer_sum.fetch_add(i);
-        }
-        co_return;
-    };
-
-    auto consumer = [&]() -> coro::CoroTask<void> {
-        while (true) {
-            auto item_opt = co_await channel.receive();
-            if (!item_opt) break;
-            consumer_sum.fetch_add(*item_opt);
-        }
-        co_return;
-    };
-
-    Runtime rt(2);
-    dstd::Vector<coro::CoroTask<void>> tasks;
-    tasks.push_back(producer());
-    tasks.push_back(consumer());
-    run_together(rt, std::move(tasks));
-
-    CHECK(producer_sum.load() == consumer_sum.load());
-    CHECK(consumer_sum.load() == (29 * 30 / 2));  // sum of 0..29
+    check_one_producer_one_receiver(50, 30);
 }
 
 TEST_CASE("Channel - receive_async() stress test") {
@@ -1002,132 +984,19 @@ TEST_CASE("Channel - receive_async() stress test") {
 }
 
 TEST_CASE("Channel - Multiple producers, multiple consumers (blocking)") {
-    Channel<int> channel(200);
-
-    constexpr int NUM_PRODUCERS = 3;
-    constexpr int NUM_CONSUMERS = 4;
-    constexpr int ITEMS_PER_PRODUCER = 100;
-
-    std::atomic<int> total_produced{0};
-    std::atomic<int> total_consumed{0};
-
-    auto make_producer = [&](int p, auto prod) -> coro::CoroTask<void> {
-        auto guard = prod.guard();
-
-        for (int i = 0; i < ITEMS_PER_PRODUCER; ++i) {
-            int value = p * 1000 + i;
-            CHECK(co_await channel.send(value));
-            total_produced.fetch_add(value);
-        }
-    };
-
-    auto consume = [&]() -> coro::CoroTask<void> {
-        int value;
-
-        while (blocking_receive(channel, value)) {
-            total_consumed.fetch_add(value);
-        }
-        co_return;
-    };
-
-    Runtime rt(NUM_PRODUCERS + NUM_CONSUMERS);
-    dstd::Vector<coro::CoroTask<void>> tasks;
-    for (int p = 0; p < NUM_PRODUCERS; ++p) {
-        tasks.push_back(make_producer(p, channel.producer()));
-    }
-    for (int c = 0; c < NUM_CONSUMERS; ++c) {
-        tasks.push_back(consume());
-    }
-    run_together(rt, std::move(tasks));
-
-    // Verify all items were produced and consumed
-    CHECK(total_produced.load() == total_consumed.load());
-    int expected_sum = 0;
-    for (int p = 0; p < NUM_PRODUCERS; ++p) {
-        for (int i = 0; i < ITEMS_PER_PRODUCER; ++i) {
-            expected_sum += p * 1000 + i;
-        }
-    }
-    CHECK(total_produced.load() == expected_sum);
+    check_many_producers_many_consumers(consume_blocking);
 }
 
 TEST_CASE(
     "Channel - Multiple producers, multiple consumers with receive_async()") {
-    Channel<int> channel(200);
-
-    constexpr int NUM_PRODUCERS = 3;
-    constexpr int NUM_CONSUMERS = 4;
-    constexpr int ITEMS_PER_PRODUCER = 100;
-
-    std::atomic<int> total_produced{0};
-    std::atomic<int> total_consumed{0};
-
-    auto make_producer = [&](int p, auto prod) -> coro::CoroTask<void> {
-        auto guard = prod.guard();
-
-        for (int i = 0; i < ITEMS_PER_PRODUCER; ++i) {
-            int value = p * 1000 + i;
-            CHECK(co_await channel.send(value));
-            total_produced.fetch_add(value);
-        }
-    };
-
-    auto consume = [&]() -> coro::CoroTask<void> {
-        while (true) {
-            auto item_opt = co_await channel.receive();
-            if (!item_opt) break;
-            total_consumed.fetch_add(*item_opt);
-        }
-        co_return;
-    };
-
-    Runtime rt(NUM_PRODUCERS + NUM_CONSUMERS);
-    dstd::Vector<coro::CoroTask<void>> tasks;
-    for (int p = 0; p < NUM_PRODUCERS; ++p) {
-        tasks.push_back(make_producer(p, channel.producer()));
-    }
-    for (int c = 0; c < NUM_CONSUMERS; ++c) {
-        tasks.push_back(consume());
-    }
-    run_together(rt, std::move(tasks));
-
-    // Verify all items were produced and consumed
-    CHECK(total_produced.load() == total_consumed.load());
-    int expected_sum = 0;
-    for (int p = 0; p < NUM_PRODUCERS; ++p) {
-        for (int i = 0; i < ITEMS_PER_PRODUCER; ++i) {
-            expected_sum += p * 1000 + i;
-        }
-    }
-    CHECK(total_produced.load() == expected_sum);
+    check_many_producers_many_consumers(receive_all);
 }
 
 // ============================================================================
 // producer() and ProducerGuard Tests
 // ============================================================================
 
-TEST_CASE("Channel - producer() basic") {
-    Channel<int> channel(10);
-
-    CHECK(channel.producer_count() == 0);
-
-    {
-        auto p1 = channel.producer();
-        auto guard1 = p1.guard();
-        CHECK(channel.producer_count() == 1);
-
-        {
-            auto p2 = channel.producer();
-            auto guard2 = p2.guard();
-            CHECK(channel.producer_count() == 2);
-        }
-
-        CHECK(channel.producer_count() == 1);
-    }
-    // guard destroyed -> released
-    CHECK(channel.producer_count() == 0);
-    CHECK(channel.is_closed() == true);
-}
+TEST_CASE("Channel - producer() basic") { check_producer_guard_counts(); }
 
 TEST_CASE("Channel - producer() bulk") {
     Channel<int> channel(10);
@@ -1184,38 +1053,7 @@ TEST_CASE("Channel - producer() guard extends shared_ptr lifetime") {
 }
 
 TEST_CASE("Channel - producer() with threads") {
-    Channel<int> channel(100);
-
-    constexpr int NUM_PRODUCERS = 4;
-    constexpr int ITEMS_PER_PRODUCER = 250;
-    std::atomic<int> total_produced{0};
-    std::atomic<int> total_consumed{0};
-
-    // Producer threads use producer()
-    dstd::Vector<dstd::Thread> producers;
-    for (int p = 0; p < NUM_PRODUCERS; ++p) {
-        producers.emplace_back([&, p, prod = channel.producer()]() mutable {
-            auto guard = prod.guard();  // RAII release
-            for (int i = 0; i < ITEMS_PER_PRODUCER; ++i) {
-                int value = p * 1000 + i;
-                CHECK(blocking_send(channel, value));
-                total_produced.fetch_add(value);
-            }
-        });
-    }
-
-    // Consumer thread
-    dstd::Thread consumer([&]() {
-        int value;
-        while (blocking_receive(channel, value)) {
-            total_consumed.fetch_add(value);
-        }
-    });
-
-    for (auto& t : producers) t.join();
-    consumer.join();
-
-    CHECK(total_produced.load() == total_consumed.load());
+    check_threaded_producers_one_consumer();
 }
 
 TEST_CASE("Channel - producer() with scope.spawn() pattern") {

@@ -29,6 +29,51 @@ dstd::Vector<dstd::String> split_csv(dstd::StringView s) {
     return result;
 }
 
+bool is_number(simdjson::dom::element v) {
+    return v.is_double() || v.is_int64() || v.is_uint64();
+}
+
+bool member_string(simdjson::dom::element obj, dstd::StringView key,
+                   dstd::String& out) {
+    auto r = obj[key];
+    if (r.error() || !r.value_unsafe().is_string()) return false;
+    out = dstd::String(r.value_unsafe().get_string().value_unsafe());
+    return true;
+}
+
+bool member_number(simdjson::dom::element obj, dstd::StringView key,
+                   double& out) {
+    auto r = obj[key];
+    if (r.error() || !is_number(r.value_unsafe())) return false;
+    out = r.value_unsafe().get_double().value_unsafe();
+    return true;
+}
+
+bool member_array(simdjson::dom::element obj, dstd::StringView key,
+                  simdjson::dom::array& out) {
+    auto r = obj[key];
+    if (r.error() || !r.value_unsafe().is_array()) return false;
+    out = r.value_unsafe().get_array().value_unsafe();
+    return true;
+}
+
+dstd::Vector<dstd::String> strings_of(simdjson::dom::array items) {
+    dstd::Vector<dstd::String> out;
+    for (auto elem : items) {
+        if (elem.is_string())
+            out.push_back(dstd::String(elem.get_string().value_unsafe()));
+    }
+    return out;
+}
+
+dstd::Vector<double> numbers_of(simdjson::dom::array items) {
+    dstd::Vector<double> out;
+    for (auto elem : items) {
+        if (is_number(elem)) out.push_back(elem.get_double().value_unsafe());
+    }
+    return out;
+}
+
 }  // namespace
 
 // static
@@ -39,24 +84,15 @@ bool ComparisonConfig::parse_node(simdjson::dom::element val,
         return false;
     }
 
-    auto name_result = val["name"];
-    if (name_result.error() || !name_result.value_unsafe().is_string()) {
+    if (!member_string(val, "name", node.name)) {
         error = "node missing required string field 'name'";
         return false;
     }
-    node.name =
-        dstd::String(name_result.value_unsafe().get_string().value_unsafe());
 
-    auto query_result = val["duql"];
-    if (!query_result.error() && query_result.value_unsafe().is_string()) {
-        node.query = dstd::String(
-            query_result.value_unsafe().get_string().value_unsafe());
-    }
+    member_string(val, "duql", node.query);
 
-    auto gb_result = val["group_by"];
-    if (!gb_result.error() && gb_result.value_unsafe().is_array()) {
-        simdjson::dom::array items =
-            gb_result.value_unsafe().get_array().value_unsafe();
+    simdjson::dom::array items;
+    if (member_array(val, "group_by", items)) {
         for (auto elem : items) {
             if (elem.is_string()) {
                 node.group_by.push_back(
@@ -65,51 +101,19 @@ bool ComparisonConfig::parse_node(simdjson::dom::element val,
         }
     }
 
-    auto metrics_result = val["metrics"];
-    if (!metrics_result.error() && metrics_result.value_unsafe().is_array()) {
-        dstd::Vector<dstd::String> metrics;
-        simdjson::dom::array items =
-            metrics_result.value_unsafe().get_array().value_unsafe();
-        for (auto elem : items) {
-            if (elem.is_string()) {
-                metrics.push_back(
-                    dstd::String(elem.get_string().value_unsafe()));
-            }
-        }
-        node.metrics = std::move(metrics);
-    }
+    if (member_array(val, "metrics", items)) node.metrics = strings_of(items);
+    if (member_array(val, "percentiles", items))
+        node.percentiles = numbers_of(items);
 
-    auto pct_result = val["percentiles"];
-    if (!pct_result.error() && pct_result.value_unsafe().is_array()) {
-        dstd::Vector<double> percentiles;
-        simdjson::dom::array items =
-            pct_result.value_unsafe().get_array().value_unsafe();
-        for (auto elem : items) {
-            if (elem.is_double() || elem.is_int64() || elem.is_uint64()) {
-                percentiles.push_back(elem.get_double().value_unsafe());
-            }
-        }
-        node.percentiles = std::move(percentiles);
-    }
+    double threshold = 0;
+    if (member_number(val, "threshold_pct", threshold))
+        node.threshold_pct = threshold;
 
-    auto thr_result = val["threshold_pct"];
-    if (!thr_result.error()) {
-        auto thr_val = thr_result.value_unsafe();
-        if (thr_val.is_double() || thr_val.is_int64() || thr_val.is_uint64()) {
-            node.threshold_pct = thr_val.get_double().value_unsafe();
-        }
-    }
+    dstd::String sort_by;
+    if (member_string(val, "sort_by", sort_by))
+        node.sort_by = std::move(sort_by);
 
-    auto sort_result = val["sort_by"];
-    if (!sort_result.error() && sort_result.value_unsafe().is_string()) {
-        node.sort_by = dstd::String(
-            sort_result.value_unsafe().get_string().value_unsafe());
-    }
-
-    auto children_result = val["children"];
-    if (!children_result.error() && children_result.value_unsafe().is_array()) {
-        simdjson::dom::array items =
-            children_result.value_unsafe().get_array().value_unsafe();
+    if (member_array(val, "children", items)) {
         for (auto child_elem : items) {
             ComparisonNode child;
             if (!parse_node(child_elem, child, error)) return false;
@@ -145,83 +149,36 @@ dstd::Optional<ComparisonConfig> ComparisonConfig::from_json_file(
 
     ComparisonConfig cfg;
 
-    auto baseline_result = root["baseline"];
-    if (baseline_result.error() ||
-        !baseline_result.value_unsafe().is_string()) {
+    if (!member_string(root, "baseline", cfg.baseline)) {
         error = "missing required string field 'baseline'";
         return dstd::nullopt;
     }
-    cfg.baseline = dstd::String(
-        baseline_result.value_unsafe().get_string().value_unsafe());
 
-    auto variant_result = root["variant"];
-    if (variant_result.error() || !variant_result.value_unsafe().is_string()) {
+    if (!member_string(root, "variant", cfg.variant)) {
         error = "missing required string field 'variant'";
         return dstd::nullopt;
     }
-    cfg.variant =
-        dstd::String(variant_result.value_unsafe().get_string().value_unsafe());
 
     auto defaults_result = root["defaults"];
     if (!defaults_result.error() &&
         defaults_result.value_unsafe().is_object()) {
         auto defaults_val = defaults_result.value_unsafe();
 
-        auto dm_result = defaults_val["metrics"];
-        if (!dm_result.error() && dm_result.value_unsafe().is_array()) {
-            cfg.defaults.metrics.clear();
-            simdjson::dom::array items =
-                dm_result.value_unsafe().get_array().value_unsafe();
-            for (auto elem : items) {
-                if (elem.is_string()) {
-                    cfg.defaults.metrics.push_back(
-                        dstd::String(elem.get_string().value_unsafe()));
-                }
-            }
-        }
-
-        auto dp_result = defaults_val["percentiles"];
-        if (!dp_result.error() && dp_result.value_unsafe().is_array()) {
-            cfg.defaults.percentiles.clear();
-            simdjson::dom::array items =
-                dp_result.value_unsafe().get_array().value_unsafe();
-            for (auto elem : items) {
-                if (elem.is_double() || elem.is_int64() || elem.is_uint64()) {
-                    cfg.defaults.percentiles.push_back(
-                        elem.get_double().value_unsafe());
-                }
-            }
-        }
-
-        auto dt_result = defaults_val["threshold_pct"];
-        if (!dt_result.error()) {
-            auto dt_val = dt_result.value_unsafe();
-            if (dt_val.is_double() || dt_val.is_int64() || dt_val.is_uint64()) {
-                cfg.defaults.threshold_pct = dt_val.get_double().value_unsafe();
-            }
-        }
-
-        auto ti_result = defaults_val["time_interval_ms"];
-        if (!ti_result.error()) {
-            auto ti_val = ti_result.value_unsafe();
-            if (ti_val.is_double() || ti_val.is_int64() || ti_val.is_uint64()) {
-                cfg.defaults.time_interval_ms =
-                    ti_val.get_double().value_unsafe();
-            }
-        }
-
-        auto ds_result = defaults_val["sort_by"];
-        if (!ds_result.error() && ds_result.value_unsafe().is_string()) {
-            cfg.defaults.sort_by = dstd::String(
-                ds_result.value_unsafe().get_string().value_unsafe());
-        }
+        simdjson::dom::array items;
+        if (member_array(defaults_val, "metrics", items))
+            cfg.defaults.metrics = strings_of(items);
+        if (member_array(defaults_val, "percentiles", items))
+            cfg.defaults.percentiles = numbers_of(items);
+        member_number(defaults_val, "threshold_pct",
+                      cfg.defaults.threshold_pct);
+        member_number(defaults_val, "time_interval_ms",
+                      cfg.defaults.time_interval_ms);
+        member_string(defaults_val, "sort_by", cfg.defaults.sort_by);
     }
 
-    auto nodes_result = root["nodes"];
-    if (!nodes_result.error() && nodes_result.value_unsafe().is_array()) {
-        simdjson::dom::array items =
-            nodes_result.value_unsafe().get_array().value_unsafe();
-        for (auto node_elem : items) {
+    simdjson::dom::array nodes;
+    if (member_array(root, "nodes", nodes)) {
+        for (auto node_elem : nodes) {
             ComparisonNode node;
             if (!parse_node(node_elem, node, error)) {
                 return dstd::nullopt;

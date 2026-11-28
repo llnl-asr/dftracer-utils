@@ -7,6 +7,7 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/files_with_extension.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -180,17 +181,11 @@ static int run_pgzip(const PgzipArgParse& cli) {
 
     dstd::Vector<dstd::String> input_files;
     if (!cli.inputs.directory.empty()) {
-        auto dir = dstd::fs::Dir::open(dstd::PathView(input_dir));
-        if (!dir) return cli::report_error(dir.error());
-        auto listing = dir->entries();
-        if (!listing) return cli::report_error(listing.error());
-        for (const dstd::fs::DirEntry& entry : *listing) {
-            if (dstd::PathView(entry.name).extension() != ".pfw") continue;
-            const auto st = dir->stat(entry.name);
-            if (!st || st->kind != dstd::fs::FileKind::File) continue;
-            input_files.emplace_back(
-                (dstd::PathView(input_dir) / entry.name).str());
-        }
+        auto found =
+            dstd::fs::files_with_extension(dstd::PathView(input_dir), ".pfw");
+        if (!found) return cli::report_error(found.error());
+        for (const dstd::Path& file : *found)
+            input_files.emplace_back(file.str());
     }
     for (const auto file : cli.inputs.files) {
         if (dstd::PathView(file).extension() != ".pfw") continue;

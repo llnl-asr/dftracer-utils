@@ -28,6 +28,16 @@ using namespace dftracer::utils::trace::internal;
 using namespace dftracer::utils::trace::views;
 using namespace dftu_utils_test;
 
+static ViewScannerInput whole_file_input(dstd::CStringView gz,
+                                         std::size_t checkpoint_size) {
+    ViewScannerInput input;
+    input.with_file_path(dstd::String(gz))
+        .with_index_path(dstd::String(determine_index_path(gz, "")))
+        .with_checkpoint_size(checkpoint_size)
+        .with_byte_range(0, std::numeric_limits<std::size_t>::max());
+    return input;
+}
+
 static dstd::String create_pfw_gz(TestEnvironment& env, int n) {
     dstd::String pfw = env.dir() + "/trace.pfw";
     dftu_utils_test::FileOut ofs(pfw);
@@ -103,6 +113,21 @@ static CollectedViewOutput collect_view_output(ViewScannerUtility& reader,
                                                ViewScannerInput input) {
     return dftu_utils_test::ok(
         collect_view_coro(&reader, std::move(input)).get());
+}
+
+// A whole-file scan of a fresh `n` event trace under `query`, which is all
+// events when empty.
+static CollectedViewOutput scan_pfw_gz(TestEnvironment& env, int n,
+                                       dstd::StringView query) {
+    const dstd::String gz = create_pfw_gz(env, n);
+    ViewScannerInput input = whole_file_input(gz, 1024);
+    if (!query.empty()) {
+        auto q = duql::Query::from_string(query);
+        REQUIRE(q.has_value());
+        input.query = std::move(*q);
+    }
+    ViewScannerUtility reader;
+    return collect_view_output(reader, input);
 }
 
 static dstd::String create_refused_gz(TestEnvironment& env) {
@@ -211,11 +236,7 @@ TEST_SUITE("ViewScanner") {
         compress_file_to_gzip(pfw, gz);
         dstd::fs::remove(pfw).discard();
 
-        ViewScannerInput input;
-        input.with_file_path(dstd::String(gz))
-            .with_index_path(dstd::String(determine_index_path(gz, "")))
-            .with_checkpoint_size(1024 * 1024)
-            .with_byte_range(0, std::numeric_limits<std::size_t>::max());
+        ViewScannerInput input = whole_file_input(gz, 1024 * 1024);
         ViewScannerUtility reader;
         const auto output = collect_view_output(reader, input);
         REQUIRE(output.events.size() == lines.size());
@@ -228,17 +249,7 @@ TEST_SUITE("ViewScanner") {
     TEST_CASE("ViewScanner - No query matches all events") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_pfw_gz(env, 50);
-        dstd::String db_root = dstd::String(determine_index_path(gz, ""));
-
-        ViewScannerInput input;
-        input.with_file_path(dstd::String(gz))
-            .with_index_path(dstd::String(db_root))
-            .with_checkpoint_size(1024)
-            .with_byte_range(0, std::numeric_limits<std::size_t>::max());
-
-        ViewScannerUtility reader;
-        auto output = collect_view_output(reader, input);
+        auto output = scan_pfw_gz(env, 50, "");
 
         CHECK(output.events_scanned > 0);
         CHECK(output.events_matched > 0);
@@ -248,21 +259,7 @@ TEST_SUITE("ViewScanner") {
     TEST_CASE("ViewScanner - Query filters events") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_pfw_gz(env, 50);
-        dstd::String db_root = dstd::String(determine_index_path(gz, ""));
-
-        ViewScannerInput input;
-        input.with_file_path(dstd::String(gz))
-            .with_index_path(dstd::String(db_root))
-            .with_checkpoint_size(1024)
-            .with_byte_range(0, std::numeric_limits<std::size_t>::max());
-
-        auto q = duql::Query::from_string(R"(cat == "POSIX")");
-        REQUIRE(q.has_value());
-        input.query = std::move(*q);
-
-        ViewScannerUtility reader;
-        auto output = collect_view_output(reader, input);
+        auto output = scan_pfw_gz(env, 50, R"(cat == "POSIX")");
 
         CHECK(output.events_scanned > 0);
         CHECK(output.events_matched > 0);
@@ -271,21 +268,7 @@ TEST_SUITE("ViewScanner") {
     TEST_CASE("ViewScanner - Non-matching query returns empty") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_pfw_gz(env, 50);
-        dstd::String db_root = dstd::String(determine_index_path(gz, ""));
-
-        ViewScannerInput input;
-        input.with_file_path(dstd::String(gz))
-            .with_index_path(dstd::String(db_root))
-            .with_checkpoint_size(1024)
-            .with_byte_range(0, std::numeric_limits<std::size_t>::max());
-
-        auto q = duql::Query::from_string(R"(cat == "NONEXISTENT")");
-        REQUIRE(q.has_value());
-        input.query = std::move(*q);
-
-        ViewScannerUtility reader;
-        auto output = collect_view_output(reader, input);
+        auto output = scan_pfw_gz(env, 50, R"(cat == "NONEXISTENT")");
 
         CHECK(output.events_matched == 0);
     }
@@ -314,11 +297,7 @@ TEST_SUITE("ViewScanner") {
         compress_file_to_gzip(pfw, gz);
         dstd::fs::remove(pfw).discard();
 
-        ViewScannerInput input;
-        input.with_file_path(dstd::String(gz))
-            .with_index_path(dstd::String(determine_index_path(gz, "")))
-            .with_checkpoint_size(1024)
-            .with_byte_range(0, std::numeric_limits<std::size_t>::max());
+        ViewScannerInput input = whole_file_input(gz, 1024);
         ViewScannerUtility reader;
         const auto output = collect_view_output(reader, input);
         REQUIRE(output.events.size() == 2);
@@ -332,13 +311,8 @@ TEST_SUITE("ViewScanner") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         dstd::String gz = create_metadata_pfw_gz(env);
-        dstd::String db_root = dstd::String(determine_index_path(gz, ""));
 
-        ViewScannerInput input;
-        input.with_file_path(dstd::String(gz))
-            .with_index_path(dstd::String(db_root))
-            .with_checkpoint_size(1024)
-            .with_byte_range(0, std::numeric_limits<std::size_t>::max());
+        ViewScannerInput input = whole_file_input(gz, 1024);
         input.view.include_metadata = true;
 
         auto q = duql::Query::from_string(R"(name == "start")");
@@ -366,11 +340,7 @@ TEST_SUITE("ViewScanner") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         const dstd::String gz = create_refused_gz(env);
-        ViewScannerInput input;
-        input.with_file_path(dstd::String(gz))
-            .with_index_path(dstd::String(determine_index_path(gz, "")))
-            .with_checkpoint_size(1024)
-            .with_byte_range(0, std::numeric_limits<std::size_t>::max());
+        ViewScannerInput input = whole_file_input(gz, 1024);
         auto q = duql::Query::from_string("pid == 1");
         REQUIRE(q.has_value());
         input.query = std::move(*q);
@@ -389,11 +359,7 @@ TEST_SUITE("ViewScanner") {
         const dstd::String gz = create_refused_gz(env);
         dftracer::utils::dstd::StringIntern intern;
         detail::FoldEventBuffer buffer;
-        ViewScannerInput input;
-        input.with_file_path(dstd::String(gz))
-            .with_index_path(dstd::String(determine_index_path(gz, "")))
-            .with_checkpoint_size(1024)
-            .with_byte_range(0, std::numeric_limits<std::size_t>::max());
+        ViewScannerInput input = whole_file_input(gz, 1024);
         input.fold_intern = &intern;
         input.fold_buffer = &buffer;
         input.fold_needs_args = true;
@@ -412,11 +378,7 @@ TEST_SUITE("ViewScanner") {
         const dstd::String gz = create_refused_gz(env);
         dftracer::utils::dstd::StringIntern intern;
         detail::FoldEventBuffer buffer;
-        ViewScannerInput input;
-        input.with_file_path(dstd::String(gz))
-            .with_index_path(dstd::String(determine_index_path(gz, "")))
-            .with_checkpoint_size(1024)
-            .with_byte_range(0, std::numeric_limits<std::size_t>::max());
+        ViewScannerInput input = whole_file_input(gz, 1024);
         input.fold_intern = &intern;
         input.fold_buffer = &buffer;
         input.fold_needs_args = true;

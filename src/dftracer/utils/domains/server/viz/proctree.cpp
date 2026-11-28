@@ -1,46 +1,8 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/field_ref.h>
-#include <dftracer/utils/common/logging.h>
-#include <dftracer/utils/coro/channel.h>
-#include <dftracer/utils/domains/server/http_request.h>
-#include <dftracer/utils/domains/server/http_response.h>
-#include <dftracer/utils/domains/server/json_builder.h>
 #include <dftracer/utils/domains/server/router.h>
-#include <dftracer/utils/domains/server/signal_handler.h>
-#include <dftracer/utils/domains/server/trace_index.h>
-#include <dftracer/utils/domains/server/viz/calltree.h>
-#include <dftracer/utils/domains/server/viz/density.h>
 #include <dftracer/utils/domains/server/viz/handlers.h>
 #include <dftracer/utils/domains/server/viz/internal.h>
-#include <dftracer/utils/domains/server/viz/record_event.h>
-#include <dftracer/utils/domains/server/viz/scan.h>
 #include <dftracer/utils/domains/server/viz/summary_build.h>
-#include <dftracer/utils/domains/server/viz_api.h>
-#include <dftracer/utils/dstd/hash_map.h>
-#include <dftracer/utils/dstd/pair.h>
-#include <dftracer/utils/dstd/span.h>
-#include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/to_chars.h>
-#include <dftracer/utils/dstd/transparent_string_hash.h>
-#include <dftracer/utils/dstd/tuple.h>
-#include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/duql/query.h>
-#include <dftracer/utils/json/json_doc_guard.h>
-#include <dftracer/utils/json/json_value.h>
-#include <dftracer/utils/json/record_parser.h>
-#include <dftracer/utils/trace/views/view.h>
-#include <dftracer/utils/trace/views/view_aggregate.h>
-#include <dftracer/utils/trace/views/view_definition.h>
-#include <dftracer/utils/trace/views/view_planner_utility.h>
-#include <dftracer/utils/trace/views/view_scanner_utility.h>
-#include <simdjson.h>
-
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
-#include <cstdlib>
-#include <limits>
-#include <numeric>
 
 namespace dftracer::utils::domains::server {
 
@@ -72,21 +34,9 @@ struct ProcNode {
 template <typename BuilderType>
 void tag_invoke(simdjson::serialize_tag, BuilderType& b, const ProcNode& n) {
     b.start_object();
-    b.append_key_value("pid", n.pid);
-    b.append_comma();
-    b.append_key_value("parent", n.parent);
-    b.append_comma();
-    b.append_key_value("spawn_ts", n.spawn_ts);
-    b.append_comma();
-    b.append_key_value("first_ts", n.first_ts);
-    b.append_comma();
-    b.append_key_value("host", n.host);
-    b.append_comma();
-    b.append_key_value("bytes", n.bytes);
-    b.append_comma();
-    b.append_key_value("io_ops", n.io_ops);
-    b.append_comma();
-    b.append_key_value("io_busy", n.io_busy);
+    append_members(b, "pid", n.pid, "parent", n.parent, "spawn_ts", n.spawn_ts,
+                   "first_ts", n.first_ts, "host", n.host, "bytes", n.bytes,
+                   "io_ops", n.io_ops, "io_busy", n.io_busy);
     if (n.rank) {
         b.append_comma();
         b.append_key_value("rank", *n.rank);

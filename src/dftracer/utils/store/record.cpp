@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/store/crc.h>
+#include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/store/extent_codec.h>
 #include <dftracer/utils/store/record.h>
 #include <dftracer/utils/store/varint.h>
@@ -22,31 +23,9 @@ constexpr std::size_t MIN_SCOPE_PATH_BYTES = 1;
 constexpr std::size_t MIN_EXTENT_SEGMENT_BYTES = 30;
 constexpr std::size_t MIN_COMMIT_COPY_BYTES = 6;
 
-dstd::Unexpected<dstd::Error> parse_error() {
-    return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Parse));
-}
-
-dstd::Unexpected<dstd::Error> invalid_error() {
-    return dstd::Unexpected<dstd::Error>(
-        dstd::Error(dstd::Condition::InvalidArgument));
-}
-
 void append_magic(dstd::Vector<std::uint8_t>& out, dstd::StringView magic) {
     const auto* begin = reinterpret_cast<const std::uint8_t*>(magic.data());
     out.insert(out.end(), begin, begin + magic.size());
-}
-
-void append_byte_string(dstd::Vector<std::uint8_t>& out,
-                        dstd::StringView value) {
-    encode_varint(out, value.size());
-    const auto* begin = reinterpret_cast<const std::uint8_t*>(value.data());
-    out.insert(out.end(), begin, begin + value.size());
-}
-
-void append_byte_vector(dstd::Vector<std::uint8_t>& out,
-                        dstd::Span<const std::uint8_t> value) {
-    encode_varint(out, value.size());
-    out.insert(out.end(), value.begin(), value.end());
 }
 
 void append_item(dstd::Vector<std::uint8_t>& out, std::uint64_t tag,
@@ -56,64 +35,19 @@ void append_item(dstd::Vector<std::uint8_t>& out, std::uint64_t tag,
     out.insert(out.end(), payload.begin(), payload.end());
 }
 
-bool read_u8(dstd::ByteView bytes, std::size_t& at, std::uint8_t& out) {
-    if (bytes.size() - at < 1) return false;
-    out = static_cast<std::uint8_t>(
-        reinterpret_cast<const std::uint8_t*>(bytes.data())[at]);
-    ++at;
-    return true;
-}
-
-bool read_u32(dstd::ByteView bytes, std::size_t& at, std::uint32_t& out) {
-    if (bytes.size() - at < 4) return false;
-    out = dstd::read_u32_le(
-        reinterpret_cast<const std::uint8_t*>(bytes.data()) + at);
-    at += 4;
-    return true;
-}
-
-bool read_u64(dstd::ByteView bytes, std::size_t& at, std::uint64_t& out) {
-    if (bytes.size() - at < 8) return false;
-    out = dstd::read_u64_le(
-        reinterpret_cast<const std::uint8_t*>(bytes.data()) + at);
-    at += 8;
-    return true;
-}
-
 bool count_fits(std::size_t remaining, std::uint64_t count,
                 std::size_t min_entry_bytes) {
     return count <= remaining / min_entry_bytes;
 }
 
-bool read_bytes(dstd::ByteView bytes, std::size_t& at,
-                dstd::Vector<std::uint8_t>& out) {
-    auto length = decode_varint(bytes, at);
-    if (!length) return false;
-    if (*length > bytes.size() - at) return false;
-    const auto* begin =
-        reinterpret_cast<const std::uint8_t*>(bytes.data()) + at;
-    out.assign(begin, begin + *length);
-    at += static_cast<std::size_t>(*length);
-    return true;
-}
-
-bool read_string(dstd::ByteView bytes, std::size_t& at, dstd::String& out) {
-    dstd::Vector<std::uint8_t> raw;
-    if (!read_bytes(bytes, at, raw)) return false;
-    out.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
-    return true;
-}
-
 dstd::Expected<NamespaceItem, dstd::Error> decode_namespace(
     dstd::ByteView bytes) {
     NamespaceItem item;
-    std::size_t at = 0;
-    if (!read_u32(bytes, at, item.local_id) ||
-        !read_string(bytes, at, item.name) ||
-        !read_u32(bytes, at, item.format_version) ||
-        !read_u8(bytes, at, item.fold_kind) ||
-        !read_u8(bytes, at, item.codec) || !read_u8(bytes, at, item.durable) ||
-        !read_u8(bytes, at, item.shared) || at != bytes.size()) {
+    ByteCursor cursor(bytes);
+    if (!cursor.u32(item.local_id) || !cursor.string_into(item.name) ||
+        !cursor.u32(item.format_version) || !cursor.u8(item.fold_kind) ||
+        !cursor.u8(item.codec) || !cursor.u8(item.durable) ||
+        !cursor.u8(item.shared) || !cursor.done()) {
         return parse_error();
     }
     return item;
@@ -123,22 +57,22 @@ dstd::Expected<ScopeItem, dstd::Error> decode_scope(dstd::ByteView bytes) {
     ScopeItem item;
     std::uint32_t path_count = 0;
     std::uint8_t kind = 0;
-    std::size_t at = 0;
-    if (!read_u32(bytes, at, item.local_id) || !read_u8(bytes, at, kind) ||
-        !read_u32(bytes, at, path_count) || kind > 2) {
+    ByteCursor cursor(bytes);
+    if (!cursor.u32(item.local_id) || !cursor.u8(kind) ||
+        !cursor.u32(path_count) || kind > 2) {
         return parse_error();
     }
     item.kind = static_cast<ScopeKind>(kind);
-    if (!count_fits(bytes.size() - at, path_count, MIN_SCOPE_PATH_BYTES)) {
+    if (!count_fits(cursor.remaining(), path_count, MIN_SCOPE_PATH_BYTES)) {
         return parse_error();
     }
     item.paths.reserve(path_count);
     for (std::uint32_t i = 0; i < path_count; ++i) {
         dstd::String path;
-        if (!read_string(bytes, at, path)) return parse_error();
+        if (!cursor.string_into(path)) return parse_error();
         item.paths.push_back(std::move(path));
     }
-    if (at != bytes.size()) return parse_error();
+    if (!cursor.done()) return parse_error();
     return item;
 }
 
@@ -146,42 +80,37 @@ dstd::Expected<CopyItem, dstd::Error> decode_copy(dstd::ByteView bytes) {
     CopyItem item;
     std::uint8_t state = 0;
     std::uint32_t source_count = 0;
-    std::size_t at = 0;
-    if (!read_u32(bytes, at, item.local_id) ||
-        !read_u32(bytes, at, item.namespace_id) ||
-        !read_u32(bytes, at, item.scope_id) ||
-        !read_u64(bytes, at, item.params_hash) ||
-        !read_u64(bytes, at, item.generation) || !read_u8(bytes, at, state) ||
+    ByteCursor cursor(bytes);
+    if (!cursor.u32(item.local_id) || !cursor.u32(item.namespace_id) ||
+        !cursor.u32(item.scope_id) || !cursor.u64(item.params_hash) ||
+        !cursor.u64(item.generation) || !cursor.u8(state) ||
         state > static_cast<std::uint8_t>(CopyState::Building) ||
-        !read_u32(bytes, at, source_count)) {
+        !cursor.u32(source_count)) {
         return parse_error();
     }
     item.state = static_cast<CopyState>(state);
-    if (!count_fits(bytes.size() - at, source_count, SOURCE_STAT_BYTES)) {
+    if (!count_fits(cursor.remaining(), source_count, SOURCE_STAT_BYTES)) {
         return parse_error();
     }
     item.sources.reserve(source_count);
     for (std::uint32_t i = 0; i < source_count; ++i) {
         SourceStat source;
-        if (!read_u64(bytes, at, source.mtime) ||
-            !read_u64(bytes, at, source.size) ||
-            !read_u64(bytes, at, source.hash)) {
+        if (!cursor.u64(source.mtime) || !cursor.u64(source.size) ||
+            !cursor.u64(source.hash)) {
             return parse_error();
         }
         item.sources.push_back(source);
     }
-    if (at != bytes.size()) return parse_error();
+    if (!cursor.done()) return parse_error();
     return item;
 }
 
 dstd::Expected<DropItem, dstd::Error> decode_drop(dstd::ByteView bytes) {
     DropItem item;
-    std::size_t at = 0;
-    if (!read_u32(bytes, at, item.namespace_id) ||
-        !read_u32(bytes, at, item.scope_id) ||
-        !read_u64(bytes, at, item.generation) ||
-        !read_bytes(bytes, at, item.begin_key) ||
-        !read_bytes(bytes, at, item.end_key) || at != bytes.size()) {
+    ByteCursor cursor(bytes);
+    if (!cursor.u32(item.namespace_id) || !cursor.u32(item.scope_id) ||
+        !cursor.u64(item.generation) || !cursor.bytes_into(item.begin_key) ||
+        !cursor.bytes_into(item.end_key) || !cursor.done()) {
         return parse_error();
     }
     return item;
@@ -189,11 +118,10 @@ dstd::Expected<DropItem, dstd::Error> decode_drop(dstd::ByteView bytes) {
 
 dstd::Expected<EraseItem, dstd::Error> decode_erase(dstd::ByteView bytes) {
     EraseItem item;
-    std::size_t at = 0;
-    if (!read_u32(bytes, at, item.copy_id) ||
-        !read_u64(bytes, at, item.ordinal) ||
-        !read_bytes(bytes, at, item.begin_key) ||
-        !read_bytes(bytes, at, item.end_key) || at != bytes.size()) {
+    ByteCursor cursor(bytes);
+    if (!cursor.u32(item.copy_id) || !cursor.u64(item.ordinal) ||
+        !cursor.bytes_into(item.begin_key) ||
+        !cursor.bytes_into(item.end_key) || !cursor.done()) {
         return parse_error();
     }
     if (item.copy_id == 0 || item.ordinal == 0) return parse_error();
@@ -204,34 +132,31 @@ dstd::Expected<ExtentRefItem, dstd::Error> decode_extent_ref(
     dstd::ByteView bytes) {
     ExtentRefItem item;
     std::uint32_t segment_count = 0;
-    std::size_t at = 0;
-    if (!read_u64(bytes, at, item.offset) ||
-        !read_u32(bytes, at, item.length) || !read_u32(bytes, at, item.crc) ||
-        !read_u64(bytes, at, item.sequence) ||
-        !read_u8(bytes, at, item.synced) ||
-        !read_u32(bytes, at, segment_count)) {
+    ByteCursor cursor(bytes);
+    if (!cursor.u64(item.offset) || !cursor.u32(item.length) ||
+        !cursor.u32(item.crc) || !cursor.u64(item.sequence) ||
+        !cursor.u8(item.synced) || !cursor.u32(segment_count)) {
         return parse_error();
     }
     if (item.sequence == 0 || item.synced > 1) return parse_error();
-    if (!count_fits(bytes.size() - at, segment_count,
+    if (!count_fits(cursor.remaining(), segment_count,
                     MIN_EXTENT_SEGMENT_BYTES)) {
         return parse_error();
     }
     item.segments.reserve(segment_count);
     for (std::uint32_t i = 0; i < segment_count; ++i) {
         ExtentSegment segment;
-        if (!read_u32(bytes, at, segment.copy_id) ||
-            !read_u32(bytes, at, segment.offset_in_extent) ||
-            !read_u32(bytes, at, segment.length) ||
-            !read_u64(bytes, at, segment.entry_count) ||
-            !read_u64(bytes, at, segment.ordinal) ||
-            !read_bytes(bytes, at, segment.first_key) ||
-            !read_bytes(bytes, at, segment.last_key)) {
+        if (!cursor.u32(segment.copy_id) ||
+            !cursor.u32(segment.offset_in_extent) ||
+            !cursor.u32(segment.length) || !cursor.u64(segment.entry_count) ||
+            !cursor.u64(segment.ordinal) ||
+            !cursor.bytes_into(segment.first_key) ||
+            !cursor.bytes_into(segment.last_key)) {
             return parse_error();
         }
         item.segments.push_back(std::move(segment));
     }
-    if (at != bytes.size()) return parse_error();
+    if (!cursor.done()) return parse_error();
     return item;
 }
 
@@ -239,11 +164,10 @@ dstd::Expected<CommitRefItem, dstd::Error> decode_commit_ref(
     dstd::ByteView bytes) {
     CommitRefItem item;
     std::uint32_t copy_count = 0;
-    std::size_t at = 0;
-    if (!read_u64(bytes, at, item.sequence) ||
-        !read_u64(bytes, at, item.record_offset) ||
-        !read_u32(bytes, at, item.record_crc) ||
-        !read_u8(bytes, at, item.synced) || !read_u32(bytes, at, copy_count)) {
+    ByteCursor cursor(bytes);
+    if (!cursor.u64(item.sequence) || !cursor.u64(item.record_offset) ||
+        !cursor.u32(item.record_crc) || !cursor.u8(item.synced) ||
+        !cursor.u32(copy_count)) {
         return parse_error();
     }
     if (item.sequence == 0 || item.synced > 1 ||
@@ -251,20 +175,19 @@ dstd::Expected<CommitRefItem, dstd::Error> decode_commit_ref(
         item.record_offset % RECORD_BYTES != 0) {
         return parse_error();
     }
-    if (!count_fits(bytes.size() - at, copy_count, MIN_COMMIT_COPY_BYTES)) {
+    if (!count_fits(cursor.remaining(), copy_count, MIN_COMMIT_COPY_BYTES)) {
         return parse_error();
     }
     item.copies.reserve(copy_count);
     for (std::uint32_t i = 0; i < copy_count; ++i) {
         CommitCopy copy;
-        if (!read_u32(bytes, at, copy.copy_id) ||
-            !read_bytes(bytes, at, copy.first_key) ||
-            !read_bytes(bytes, at, copy.last_key)) {
+        if (!cursor.u32(copy.copy_id) || !cursor.bytes_into(copy.first_key) ||
+            !cursor.bytes_into(copy.last_key)) {
             return parse_error();
         }
         item.copies.push_back(std::move(copy));
     }
-    if (at != bytes.size()) return parse_error();
+    if (!cursor.done()) return parse_error();
     return item;
 }
 
@@ -372,18 +295,15 @@ void encode_file_tail(dstd::Vector<std::uint8_t>& payload,
 
 dstd::Expected<FileTail, dstd::Error> decode_file_tail(dstd::ByteView bytes) {
     FileTail item;
-    std::size_t at = 0;
-    if (!read_u32(bytes, at, item.format_version) ||
-        !read_u32(bytes, at, item.extent_size) ||
-        !read_u64(bytes, at, item.writer_random) ||
-        !read_u32(bytes, at, item.pid) || !read_string(bytes, at, item.host) ||
-        !read_string(bytes, at, item.label) ||
-        !read_u64(bytes, at, item.creation_time) ||
-        !read_block_handle(bytes, at, item.items) ||
-        !read_u32(bytes, at, item.extent_count) ||
-        !read_u32(bytes, at, item.directory_levels) ||
-        !read_bytes(bytes, at, item.top_table) ||
-        !read_bytes(bytes, at, item.scope_filter) || at != bytes.size()) {
+    ByteCursor cursor(bytes);
+    if (!cursor.u32(item.format_version) || !cursor.u32(item.extent_size) ||
+        !cursor.u64(item.writer_random) || !cursor.u32(item.pid) ||
+        !cursor.string_into(item.host) || !cursor.string_into(item.label) ||
+        !cursor.u64(item.creation_time) ||
+        !read_block_handle(bytes, cursor.position(), item.items) ||
+        !cursor.u32(item.extent_count) || !cursor.u32(item.directory_levels) ||
+        !cursor.bytes_into(item.top_table) ||
+        !cursor.bytes_into(item.scope_filter) || !cursor.done()) {
         return parse_error();
     }
     // One level at least, so the top table names leaves or middle blocks.
@@ -405,8 +325,13 @@ void append_block_handle(dstd::Vector<std::uint8_t>& out,
 
 bool read_block_handle(dstd::ByteView bytes, std::size_t& at,
                        BlockHandle& out) {
-    return read_u64(bytes, at, out.offset) && read_u32(bytes, at, out.length) &&
-           read_u32(bytes, at, out.crc);
+    ByteCursor cursor(bytes);
+    cursor.position() = at;
+    if (!cursor.u64(out.offset) || !cursor.u32(out.length) ||
+        !cursor.u32(out.crc))
+        return false;
+    at = cursor.position();
+    return true;
 }
 
 namespace {
@@ -590,16 +515,24 @@ void set_record_offset(dstd::Vector<std::uint8_t>& encoded,
     dstd::write_u32_le(data + body_end, crc32(0, data, body_end));
 }
 
-dstd::Expected<Record, dstd::Error> decode_record(dstd::ByteView bytes) {
-    if (bytes.size() < RECORD_HEADER_BYTES + 4) return parse_error();
-    const auto* data = reinterpret_cast<const std::uint8_t*>(bytes.data());
+dstd::Expected<std::uint32_t, dstd::Error> record_body_size(
+    dstd::ByteView header) {
+    const auto* data = reinterpret_cast<const std::uint8_t*>(header.data());
     if (std::memcmp(data, RECORD_MAGIC.data(), RECORD_MAGIC.size()) != 0) {
         return parse_error();
     }
+    const std::uint32_t kind = dstd::read_u32_le(data + 8);
+    if (kind < 1 || kind > 3) return parse_error();
+    return dstd::read_u32_le(data + 12);
+}
 
+dstd::Expected<Record, dstd::Error> decode_record(dstd::ByteView bytes) {
+    if (bytes.size() < RECORD_HEADER_BYTES + 4) return parse_error();
+    const auto* data = reinterpret_cast<const std::uint8_t*>(bytes.data());
+    const auto size = record_body_size(bytes);
+    if (!size) return dstd::Unexpected<dstd::Error>(size.error());
     const std::uint32_t kind_raw = dstd::read_u32_le(data + 8);
-    if (kind_raw < 1 || kind_raw > 3) return parse_error();
-    const std::uint32_t body_size = dstd::read_u32_le(data + 12);
+    const std::uint32_t body_size = *size;
     const std::uint64_t sequence = dstd::read_u64_le(data + 16);
     if (sequence == 0) return parse_error();
     const std::uint64_t prev_offset = dstd::read_u64_le(data + 24);

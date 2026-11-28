@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/columns_match.h>
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/channel.h>
 #include <dftracer/utils/coro/task.h>
@@ -104,20 +105,7 @@ void check_equal(const Built& got, const dataframe::DataFrame& want) {
         REQUIRE(g.type() == w.type());
         CHECK(g.encoding() == w.encoding());
         REQUIRE(g.length() == w.length());
-        for (std::int64_t i = 0; i < w.length(); ++i) {
-            REQUIRE(g.is_null(i) == w.is_null(i));
-            if (w.is_null(i)) continue;
-            if (w.type() == dataframe::TypeId::Int64)
-                CHECK(g.values<std::int64_t>()[i] ==
-                      w.values<std::int64_t>()[i]);
-            else if (w.type() == dataframe::TypeId::Uint64)
-                CHECK(g.values<std::uint64_t>()[i] ==
-                      w.values<std::uint64_t>()[i]);
-            else if (w.type() == dataframe::TypeId::Float64)
-                CHECK(g.values<double>()[i] == w.values<double>()[i]);
-            else
-                CHECK(g.string_at(i) == w.string_at(i));
-        }
+        dataframe::test_types::check_same_cells(g, w);
     }
 }
 

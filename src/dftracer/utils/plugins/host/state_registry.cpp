@@ -18,9 +18,7 @@ dftu_status register_state_into(StateRegistry& out, ::dftu_ctx* ctx,
                          "register_state needs a named desc");
     }
     const dstd::StringView name = desc->name;
-    if (!plugin_struct_size_ok(
-            PluginStruct::StateDesc, desc->struct_size,
-            static_cast<std::uint32_t>(sizeof(dftu_state_desc)))) {
+    if (!plugin_struct_fits(PluginStruct::StateDesc, desc)) {
         return host_fail(
             ctx, DFTU_E_INVALID,
             dstd::fmt<"state '{}' refused: struct_size {} is outside [{}, "

@@ -2,6 +2,7 @@
 #include <dftracer/utils/comm/backend/local.h>
 #include <dftracer/utils/comm/backend/messaging.h>
 #include <dftracer/utils/comm/error.h>
+#include <dftracer/utils/comm/mpi/detacher.h>
 #include <dftracer/utils/comm/mpi/mpi_backend.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/env.h>
@@ -73,6 +74,18 @@ struct Outgoing {
     std::uint32_t to = 0;
 };
 
+dstd::SharedPtr<Outgoing> make_outgoing(std::uint32_t to, Kind kind,
+                                        const MessageKey& key) {
+    auto out = dstd::make_shared<Outgoing>();
+    out->to = to;
+    out->wire.kind = static_cast<std::uint32_t>(kind);
+    out->wire.source = key.source;
+    out->wire.destination = key.destination;
+    out->wire.group = key.group;
+    out->wire.tag = key.tag;
+    return out;
+}
+
 dstd::Error make_peer_error(const Wire& wire, dstd::StringView text) {
     if (wire.code >= 0)
         return dstd::Error(static_cast<ChannelError>(wire.code), text);
@@ -141,13 +154,7 @@ class Impl : public backend::Messaging,
             id = ++next_op_;
             pending_[id] = PendingSend{key, std::move(done), {}};
         }
-        auto out = dstd::make_shared<Outgoing>();
-        out->to = to;
-        out->wire.kind = static_cast<std::uint32_t>(Kind::Data);
-        out->wire.source = key.source;
-        out->wire.destination = key.destination;
-        out->wire.group = key.group;
-        out->wire.tag = key.tag;
+        auto out = make_outgoing(to, Kind::Data, key);
         out->wire.depth = opts.depth;
         out->wire.overflow = static_cast<std::uint32_t>(opts.overflow);
         out->wire.op = id;
@@ -180,13 +187,7 @@ class Impl : public backend::Messaging,
             if (at == pending_.end()) return false;
             at->second.cancel_reason = std::move(why);
         }
-        auto out = dstd::make_shared<Outgoing>();
-        out->to = to;
-        out->wire.kind = static_cast<std::uint32_t>(Kind::Cancel);
-        out->wire.source = key.source;
-        out->wire.destination = key.destination;
-        out->wire.group = key.group;
-        out->wire.tag = key.tag;
+        auto out = make_outgoing(to, Kind::Cancel, key);
         out->wire.op = op.value;
         transmit(std::move(out));
         return true;
@@ -198,14 +199,7 @@ class Impl : public backend::Messaging,
             engine_->close(key);
             return;
         }
-        auto out = dstd::make_shared<Outgoing>();
-        out->to = to;
-        out->wire.kind = static_cast<std::uint32_t>(Kind::Close);
-        out->wire.source = key.source;
-        out->wire.destination = key.destination;
-        out->wire.group = key.group;
-        out->wire.tag = key.tag;
-        transmit(std::move(out));
+        transmit(make_outgoing(to, Kind::Close, key));
     }
 
     void abort(std::uint64_t group, dstd::Error why) override {
@@ -567,16 +561,6 @@ class Impl : public backend::Messaging,
     dstd::SharedPtr<PeerAbort> peer_abort_;
 };
 
-/// What stops a messaging from taking messages when its last handle goes. The
-/// state itself lives on while queued jobs hold it.
-struct Detacher {
-    explicit Detacher(dstd::SharedPtr<Impl> held) : impl(std::move(held)) {}
-    Detacher(const Detacher&) = delete;
-    Detacher& operator=(const Detacher&) = delete;
-    ~Detacher() { impl->detach(); }
-    dstd::SharedPtr<Impl> impl;
-};
-
 }  // namespace
 
 dstd::SharedPtr<backend::Messaging> make_messaging(
@@ -590,7 +574,7 @@ dstd::SharedPtr<backend::Messaging> make_messaging(
     auto impl = dstd::make_shared<Impl>(std::move(context),
                                         static_cast<std::size_t>(chunk));
     impl->attach();
-    auto detacher = dstd::make_shared<Detacher>(impl);
+    auto detacher = dstd::make_shared<Detacher<Impl>>(impl);
     return dstd::SharedPtr<backend::Messaging>(detacher, impl.get());
 }
 

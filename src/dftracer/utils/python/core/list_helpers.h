@@ -36,22 +36,34 @@ inline bool parse_str_list(
     return true;
 }
 
-// New Python list from a vector of strings. NULL with the error set on
-// failure. Each element reference is stolen into the list, so nothing leaks.
-inline PyObject *str_list_from(
-    dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> v) {
-    PyObject *list = PyList_New(static_cast<Py_ssize_t>(v.size()));
+// New Python list of make(item) for each of `items`, which must have size()
+// and operator[]. `make` returns a new reference, or null with the error set;
+// the list steals each one. NULL with the error set on failure, so nothing
+// leaks.
+template <class Items, class Make>
+inline PyObject *list_from(Items &&items, Make make) {
+    PyObject *list = PyList_New(static_cast<Py_ssize_t>(items.size()));
     if (!list) return nullptr;
-    for (std::size_t i = 0; i < v.size(); ++i) {
-        PyObject *s = PyUnicode_FromStringAndSize(
-            v[i].data(), static_cast<Py_ssize_t>(v[i].size()));
-        if (!s) {
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        PyObject *item = make(items[i]);
+        if (!item) {
             Py_DECREF(list);
             return nullptr;
         }
-        PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), s);  // steals s
+        PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);  // steals
     }
     return list;
+}
+
+// New Python list of the strings of `items`, whose elements convert to a
+// StringView. NULL with the error set on failure.
+template <class Items>
+inline PyObject *str_list_from(const Items &items) {
+    return list_from(items, [](const auto &text) {
+        const dftracer::utils::dstd::StringView view(text);
+        return PyUnicode_FromStringAndSize(
+            view.data(), static_cast<Py_ssize_t>(view.size()));
+    });
 }
 
 #endif  // DFTRACER_UTILS_PYTHON_CORE_LIST_HELPERS_H

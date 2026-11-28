@@ -255,17 +255,18 @@ PyObject *Index_summaries(IndexObject *self, PyObject *args, PyObject *kwds) {
 }
 
 PyMethodDef Index_methods[] = {
-    {"summaries", DFTU_PYCFUNCTION(Index_summaries),
+    {"summaries", DFTRACER_UTILS_PYCFUNCTION(Index_summaries),
      METH_VARARGS | METH_KEYWORDS,
      "summaries(file) -> DataFrame\n"
      "One row per stored summary per chunk of the indexed trace `file`:\n"
      "path, chunk, summary, bytes and hash_version."},
-    {"find_stale_files", DFTU_PYCFUNCTION(Index_find_stale_files),
+    {"find_stale_files", DFTRACER_UTILS_PYCFUNCTION(Index_find_stale_files),
      METH_VARARGS | METH_KEYWORDS,
      "find_stale_files(paths) -> dict\n"
      "Stat-only (mtime + size) staleness check of the given trace paths "
      "against the index. Returns {changed, added, removed, stale}."},
-    {"write_agg_config", DFTU_PYCFUNCTION(Index_write_agg_config), METH_VARARGS,
+    {"write_agg_config", DFTRACER_UTILS_PYCFUNCTION(Index_write_agg_config),
+     METH_VARARGS,
      "write_agg_config(aggregation_config) -> None\n"
      "Record the aggregation config a distributed build aggregated its "
      "files with. Each file's dftracer.agg entry comes with its data."},

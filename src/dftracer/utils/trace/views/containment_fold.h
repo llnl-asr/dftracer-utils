@@ -111,7 +111,7 @@ dataframe::DataFrame merge_flamegraph_partials(
 // (call_tree / flamegraph) over one buffer. With `path_schema`, the fields
 // pid, tid, ts, dur and name (and the role paths) read its entity, lane,
 // time, duration and name roles.
-class ContainmentFold : public Fold {
+class ContainmentFold : public UnitlessFold {
    public:
     ContainmentFold(
         dftracer::utils::dstd::StringIntern& intern,
@@ -129,8 +129,6 @@ class ContainmentFold : public Fold {
 
     dstd::UniquePtr<Fold> slice() const override;
     dstd::Result<void> step(const FoldBatch& batch) override;
-    void seal_unit(const ScanUnit&) override {}
-    void drop_unit(const ScanUnit&) override {}
     dstd::Result<void> merge(Fold& other) override;
     coro::CoroTask<dstd::Result<bool>> finalize(const CoverageSet&) override {
         co_return true;

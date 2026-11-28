@@ -102,16 +102,11 @@ inline void node_to_string(dstd::String& os, const QueryNode& node) {
                         string_to_string(os, dstd::String(1, *n.escape));
                     }
                 }
-            } else if constexpr (std::is_same_v<T, AndNode>) {
+            } else if constexpr (std::is_same_v<T, AndNode> ||
+                                 std::is_same_v<T, OrNode>) {
                 os += '(';
                 node_to_string(os, *n.left);
-                os += " and ";
-                node_to_string(os, *n.right);
-                os += ')';
-            } else if constexpr (std::is_same_v<T, OrNode>) {
-                os += '(';
-                node_to_string(os, *n.left);
-                os += " or ";
+                os += std::is_same_v<T, AndNode> ? " and " : " or ";
                 node_to_string(os, *n.right);
                 os += ')';
             } else if constexpr (std::is_same_v<T, NotNode>) {

@@ -13,6 +13,7 @@
 #include <dftracer/utils/python/core/error_exception.h>
 #include <dftracer/utils/python/core/runtime_mixin.h>
 #include <dftracer/utils/python/core/seq_helpers.h>
+#include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/frame/lazyframe.h>
 #include <dftracer/utils/python/trace/table_codec.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -225,13 +226,7 @@ PyMethodDef SINK_DEF = {
 
 int dftracer::utils::python::trace::init_table_codec(PyObject *m) {
     PyMethodDef *defs[] = {&SINK_DEF, &COUNTERS_DEF};
-    for (PyMethodDef *def : defs) {
-        PyObject *fn = PyCFunction_NewEx(def, nullptr, nullptr);
-        if (!fn) return -1;
-        if (PyModule_AddObject(m, def->ml_name, fn) < 0) {
-            Py_DECREF(fn);
-            return -1;
-        }
-    }
+    for (PyMethodDef *def : defs)
+        if (add_function(m, *def) < 0) return -1;
     return 0;
 }

@@ -6,6 +6,7 @@
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/views/agg_parity_common.h>
+#include <trace/views/test_view_common.h>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::trace::internal;
@@ -35,58 +36,13 @@ TEST_SUITE("View") {
                 ts += 50;
             }
         }
-        dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
-        dstd::fs::remove(pfw).discard();
+        dstd::String gz = test_view_common::gzip_pfw(pfw);
         dstd::String idx = dstd::String(determine_index_path(gz, ""));
-
-        auto collect_engine = [](const views::detail::scan::ScanPlan& v) {
-            static dftracer::utils::Runtime rt;
-            dataframe::DataFrame result;
-            dftu_utils_test::ok(rt.block_on(coro::named(
-                "occ-engine",
-                coro::with_scope(
-                    [&](coro::Scope&) -> dftracer::utils::coro::CoroTask<void> {
-                        result = dftu_utils_test::ok(
-                            co_await views::detail::run_collect_via_engine(*v));
-                    }))));
-            return dftu_utils_test::ok(
-                views::detail::apply_agg_post_ops(std::move(result), *v));
-        };
-        auto collect_groupmap = [](const views::detail::scan::ScanPlan& v) {
-            return gmoracle::groupmap_oracle(v);
-        };
-        auto check_match = [](const dataframe::DataFrame& a0,
-                              const dataframe::DataFrame& b0,
-                              dstd::StringView key) {
-            dataframe::DataFrame a =
-                dftu_utils_test::ok(a0.sort_by(dstd::String(key), false));
-            dataframe::DataFrame b =
-                dftu_utils_test::ok(b0.sort_by(dstd::String(key), false));
-            REQUIRE(a.names.size() == b.names.size());
-            for (std::size_t i = 0; i < a.names.size(); ++i) {
-                CHECK(a.names[i] == b.names[i]);
-                CHECK(a.columns[i].type() == b.columns[i].type());
-            }
-            REQUIRE(a.num_rows() == b.num_rows());
-            for (std::int64_t r = 0; r < a.num_rows(); ++r)
-                for (const auto& name : a.names) {
-                    const auto c = static_cast<std::size_t>(bcol(a, name));
-                    if (a.columns[c].type() == dataframe::TypeId::String)
-                        CHECK(bstr(a, r, name) == bstr(b, r, name));
-                    else
-                        CHECK(bnum(a, r, name) ==
-                              doctest::Approx(bnum(b, r, name)));
-                }
-        };
 
         auto run_both = [&](std::uint64_t occ_cell, std::uint64_t mem_budget) {
             auto build = [&] {
                 views::detail::scan::ScanPlan v =
-                    views::detail::scan::from_file(dstd::String(gz),
-                                                   dstd::String(idx));
-                if (mem_budget)
-                    v = views::detail::scan::memory_budget(v, mem_budget);
+                    aggparity::budgeted_plan(gz, idx, mem_budget);
                 if (occ_cell) v = views::detail::scan::occ_cell(v, occ_cell);
                 return views::detail::scan::agg(
                     views::detail::scan::group_by(v, {GroupKey::name()}),
@@ -99,8 +55,8 @@ TEST_SUITE("View") {
                     });
             };
             REQUIRE(!views::detail::scan::is_row_query(build()));
-            dataframe::DataFrame legacy = collect_groupmap(build());
-            dataframe::DataFrame engine = collect_engine(build());
+            dataframe::DataFrame legacy = collect_groupmap_plan(build());
+            dataframe::DataFrame engine = collect_engine_plan(build());
             check_match(legacy, engine, "name");
             // Overlap invariants on the exact-union engine result: busy is
             // strictly below sum(dur) and the peak overlap depth is 2.
@@ -127,10 +83,7 @@ TEST_SUITE("View") {
         auto run_both_scaled = [&](std::uint64_t mem_budget) {
             auto build = [&] {
                 views::detail::scan::ScanPlan v =
-                    views::detail::scan::from_file(dstd::String(gz),
-                                                   dstd::String(idx));
-                if (mem_budget)
-                    v = views::detail::scan::memory_budget(v, mem_budget);
+                    aggparity::budgeted_plan(gz, idx, mem_budget);
                 return views::detail::scan::agg(
                     views::detail::scan::group_by(
                         views::detail::scan::time_scale(v, 0.001),
@@ -143,8 +96,8 @@ TEST_SUITE("View") {
                     });
             };
             REQUIRE(!views::detail::scan::is_row_query(build()));
-            check_match(collect_groupmap(build()), collect_engine(build()),
-                        "name");
+            check_match(collect_groupmap_plan(build()),
+                        collect_engine_plan(build()), "name");
         };
         SUBCASE("occupancy + scaled value agg under time_scale") {
             run_both_scaled(0);
@@ -171,28 +124,14 @@ TEST_SUITE("View") {
                 ts += 100;
             }
         }
-        dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
-        dstd::fs::remove(pfw).discard();
+        dstd::String gz = test_view_common::gzip_pfw(pfw);
         dstd::String idx = dstd::String(determine_index_path(gz, ""));
 
         auto build = [&](std::uint64_t mem) {
             views::detail::scan::ScanPlan v = views::detail::scan::from_file(
                 dstd::String(gz), dstd::String(idx));
             if (mem) v = views::detail::scan::memory_budget(v, mem);
-            return views::detail::scan::agg(
-                v, {
-                       {AggOp::Count, "", "n"},
-                       {AggOp::Sum, "dur", "sum_dur"},
-                       {AggOp::Mean, "dur", "mean_dur"},
-                       {AggOp::Min, "dur", "min_dur"},
-                       {AggOp::Max, "dur", "max_dur"},
-                       {AggOp::Var, "dur", "var_dur"},
-                       {AggOp::Std, "dur", "std_dur"},
-                       {AggOp::Pct, "dur", "p90_dur", "", 0.9},
-                       {AggOp::ArgMax, "name", "top_name", "dur"},
-                       {AggOp::SetUnion, "cat", "cats"},
-                   });
+            return views::detail::scan::agg(v, standard_agg_specs());
         };
         // A global result is a single keyless row, so pair the one row
         // directly.
@@ -204,21 +143,16 @@ TEST_SUITE("View") {
             for (std::size_t i = 0; i < a.names.size(); ++i) {
                 CHECK(a.names[i] == b.names[i]);
                 CHECK(a.columns[i].type() == b.columns[i].type());
-                const auto& name = a.names[i];
-                if (a.columns[i].type() == dataframe::TypeId::String)
-                    CHECK(bstr(a, 0, name) == bstr(b, 0, name));
-                else
-                    CHECK(bnum(a, 0, name) ==
-                          doctest::Approx(bnum(b, 0, name)));
+                check_same_cell(a, 0, b, 0, a.names[i].view());
             }
         };
         SUBCASE("in-memory") {
             cmp_one(gmoracle::groupmap_oracle(build(0)),
-                    engine_collect(build(0)));
+                    collect_engine_plan(build(0)));
         }
         SUBCASE("forced spill") {
             cmp_one(gmoracle::groupmap_oracle(build(128)),
-                    engine_collect(build(128)));
+                    collect_engine_plan(build(128)));
         }
         // A bare .agg() with no explicit specs is a global count.
         SUBCASE("bare count") {
@@ -228,7 +162,7 @@ TEST_SUITE("View") {
                                                    dstd::String(idx)),
                     dstd::Vector<AggSpec>{});
             };
-            cmp_one(gmoracle::groupmap_oracle(q()), engine_collect(q()));
+            cmp_one(gmoracle::groupmap_oracle(q()), collect_engine_plan(q()));
         }
         SUBCASE("global histogram") {
             auto q = [&] {
@@ -238,17 +172,10 @@ TEST_SUITE("View") {
                     {{AggOp::Hist, "dur", "h"}});
             };
             dataframe::DataFrame a = gmoracle::groupmap_oracle(q());
-            dataframe::DataFrame b = engine_collect(q());
+            dataframe::DataFrame b = collect_engine_plan(q());
             REQUIRE(a.num_rows() == 1);
             REQUIRE(b.num_rows() == 1);
-            auto ha = hist_bins(a, 0, "h");
-            auto hb = hist_bins(b, 0, "h");
-            REQUIRE(ha.size() == hb.size());
-            for (std::size_t i = 0; i < ha.size(); ++i) {
-                CHECK(ha[i].lower == doctest::Approx(hb[i].lower));
-                CHECK(ha[i].upper == doctest::Approx(hb[i].upper));
-                CHECK(ha[i].count == hb[i].count);
-            }
+            check_hist_cell(a, 0, b, 0, "h");
         }
         // auto_numeric_metrics discovers "bytes" (and the io-cat "size")
         // through the name-collecting fold; the engine must emit the same dyn
@@ -259,8 +186,8 @@ TEST_SUITE("View") {
                     views::detail::scan::from_file(dstd::String(gz),
                                                    dstd::String(idx)));
             };
-            frames_equal(gmoracle::groupmap_oracle(q()), engine_collect(q()),
-                         {});
+            frames_equal(gmoracle::groupmap_oracle(q()),
+                         collect_engine_plan(q()), {});
         }
     }
 
@@ -283,7 +210,7 @@ TEST_SUITE("View") {
                 .agg(specs);
         };
         const dataframe::DataFrame fresh =
-            engine_collect(views::detail::scan::agg(
+            collect_engine_plan(views::detail::scan::agg(
                 views::detail::scan::group_by(
                     views::detail::scan::from_file(dstd::String(gz),
                                                    dstd::String(idx)),
@@ -308,7 +235,7 @@ TEST_SUITE("View") {
             dftu_utils_test::ok(run.execute().get());
             frames_equal(*d, fresh, {"cat", "name"});
             frames_equal(*d2,
-                         engine_collect(views::detail::scan::agg(
+                         collect_engine_plan(views::detail::scan::agg(
                              views::detail::scan::group_by(
                                  views::detail::scan::from_file(
                                      dstd::String(gz), dstd::String(idx)),
@@ -336,9 +263,7 @@ TEST_SUITE("View") {
                 ts += 100;
             }
         }
-        dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
-        dstd::fs::remove(pfw).discard();
+        dstd::String gz = test_view_common::gzip_pfw(pfw);
         dstd::String idx = dstd::String(determine_index_path(gz, ""));
 
         auto q = [&] {
@@ -349,7 +274,7 @@ TEST_SUITE("View") {
                     {GroupKey::rank()}),
                 {{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "sum_dur"}});
         };
-        frames_equal(gmoracle::groupmap_oracle(q()), engine_collect(q()),
+        frames_equal(gmoracle::groupmap_oracle(q()), collect_engine_plan(q()),
                      {"rank"});
     }
 }

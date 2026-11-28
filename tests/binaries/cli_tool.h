@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: MIT
+#ifndef DFTRACER_UTILS_TESTS_BINARIES_CLI_TOOL_H
+#define DFTRACER_UTILS_TESTS_BINARIES_CLI_TOOL_H
+
+#include <binaries/process_result.h>
+#include <binaries/temp_dir.h>
+#include <dftracer/utils/common/env.h>
+#include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/vector.h>
+#include <doctest/doctest.h>
+#include <testing_utilities.h>
+
+#include <cstdlib>
+
+/// Ends a test case with a note when the tool under test is not built.
+#define DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, tool_name) \
+    if ((binary).empty()) {                                   \
+        MESSAGE(tool_name " binary not found, skipping.");    \
+        return;                                               \
+    }                                                         \
+    static_assert(true)
+
+namespace dftu_utils_test {
+
+/// The body of a "binary exists" case: notes when the tool is not built.
+inline void check_binary_exists(dftracer::utils::dstd::StringView binary,
+                                dftracer::utils::dstd::StringView tool,
+                                dftracer::utils::dstd::StringView path_env) {
+    if (binary.empty()) {
+        MESSAGE(tool, " binary not found, skipping. Set ", path_env,
+                " env to specify location.");
+        return;
+    }
+    CHECK(!binary.empty());
+}
+
+/// Moves `produced`, a trace the env just made, to `<dir>/trace_<id><ext>`,
+/// `dir` being the env folder when empty. Returns the new path, or "" when
+/// the env made no trace.
+inline dftracer::utils::dstd::String place_trace(
+    TestEnvironment& env, dftracer::utils::dstd::String produced, int id,
+    dftracer::utils::dstd::StringView ext,
+    dftracer::utils::dstd::StringView dir = {}) {
+    if (produced.empty()) return "";
+
+    dftracer::utils::dstd::String path(dir.empty() ? env.dir() : dir);
+    path += "/trace_" + dftracer::utils::dstd::to_string(id);
+    path += ext;
+    REQUIRE(dftracer::utils::dstd::fs::rename(produced, path).has_value());
+    return path;
+}
+
+/// A fresh dftracer trace of `event_count` events as `<dir>/trace_<id>.pfw.gz`.
+inline dftracer::utils::dstd::String create_pfw_gz(
+    TestEnvironment& env, int event_count, int id,
+    dftracer::utils::dstd::StringView dir = {}) {
+    return place_trace(env, env.create_dft_test_gzip_file(event_count), id,
+                       ".pfw.gz", dir);
+}
+
+/// A fresh uncompressed dftracer trace as `<env dir>/trace_<id>.pfw`.
+inline dftracer::utils::dstd::String create_plain_pfw(TestEnvironment& env,
+                                                      int event_count, int id) {
+    return place_trace(env, env.create_dft_test_file(event_count), id, ".pfw");
+}
+
+/// The path of a built file: the one `var` names when it can be reached with
+/// `mode` (an access() mode), else `name` in the working folder or one or two
+/// folders up. "" when there is none.
+inline dftracer::utils::dstd::String env_or_probe(
+    dftracer::utils::dstd::CStringView var, dftracer::utils::dstd::String name,
+    int mode) {
+    if (const auto p = dftracer::utils::common::Env::get(var)) {
+        const dftracer::utils::dstd::String path(*p);
+        if (::access(path.c_str(), mode) == 0) return path;
+    }
+    for (const dftracer::utils::dstd::String& c :
+         {"./" + name, "../" + name, "../../" + name}) {
+        if (::access(c.c_str(), mode) == 0) return c;
+    }
+    return "";
+}
+
+/// A fresh environment holding one trace of `events` events, as `trace`. A
+/// `plain` trace is not compressed.
+struct OneTrace {
+    TestEnvironment env{100};
+    dftracer::utils::dstd::String trace;
+
+    explicit OneTrace(int events, bool plain = false) {
+        REQUIRE(env.is_valid());
+        trace = plain ? create_plain_pfw(env, events, 0)
+                      : create_pfw_gz(env, events, 0);
+        REQUIRE(!trace.empty());
+    }
+};
+
+/// Runs a CLI tool and returns its exit code, with the library path set.
+inline int run_tool(
+    dftracer::utils::dstd::CStringView binary,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> args) {
+    set_test_library_path(binary.c_str());
+    return run_process(binary, args);
+}
+
+/// Runs a CLI tool and returns its exit code, signal and captured output.
+inline ProcessResult run_tool_result(
+    dftracer::utils::dstd::CStringView binary,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> args,
+    Capture capture = Capture::StdoutAndStderr) {
+    set_test_library_path(binary.c_str());
+    return run_process_result(binary, args, capture);
+}
+
+/// Runs a CLI tool and returns what it wrote to stdout and stderr. The exit
+/// code goes to `exit_code` when it is not null.
+inline dftracer::utils::dstd::String run_tool_capture(
+    dftracer::utils::dstd::CStringView binary,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> args,
+    int* exit_code = nullptr) {
+    set_test_library_path(binary.c_str());
+    return run_process_capture(binary, args, true, exit_code);
+}
+
+/// The tool must read a fresh index once its trace is rewritten with more
+/// events: the number after `key` in its output over the env folder grows.
+/// `extra` goes after the folder.
+inline void check_stale_index_rebuild(
+    dftracer::utils::dstd::CStringView binary,
+    dftracer::utils::dstd::StringView key,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> extra = {}) {
+    auto number_after = [&](dftracer::utils::dstd::StringView out) -> long {
+        auto p = out.find(key);
+        if (p == dftracer::utils::dstd::String::npos) return -1;
+        p = out.find_first_of("0123456789", p);
+        return p == dftracer::utils::dstd::String::npos
+                   ? -1
+                   : std::atol(out.data() + p);
+    };
+
+    OneTrace one(100);
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> args = {
+        one.env.dir()};
+    args.insert(args.end(), extra.begin(), extra.end());
+
+    int rc = 0;
+    long n1 = number_after(run_tool_capture(binary, args, &rc));
+    CHECK(rc == 0);
+    CHECK(n1 > 0);
+
+    // Rewrite the same file with more events; the index is now stale.
+    auto raw = one.env.create_dft_test_gzip_file(300);
+    REQUIRE(!raw.empty());
+    dftracer::utils::dstd::fs::remove(one.trace).discard();
+    REQUIRE(dftracer::utils::dstd::fs::rename(raw, one.trace).has_value());
+
+    long n2 = number_after(run_tool_capture(binary, args, &rc));
+    CHECK(rc == 0);
+    CHECK(n2 > n1);
+}
+
+}  // namespace dftu_utils_test
+
+#endif  // DFTRACER_UTILS_TESTS_BINARIES_CLI_TOOL_H

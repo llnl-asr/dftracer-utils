@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/internal/dataframe_handle.h>
 #include <dftracer/utils/dataframe/udf_registry.h>
 #include <dftracer/utils/dstd/string_intern.h>
+#include <dftracer/utils/trace/views/stream_rows.h>
 #include <dftracer/utils/trace/views/view_duql_internal.h>
 
 #include <algorithm>
@@ -19,20 +20,20 @@ namespace {
 // hands out: its own when it has every declared column, else the declared
 // ones by position, as the ops above read it, then its own. Columns past the
 // declared ones are those its input returned beyond its schema.
-dstd::Vector<std::uint32_t> frame_ids(
-    const dataframe::DataFrame& f, dstd::Span<const dstd::String> declared,
-    dftracer::utils::dstd::StringIntern& intern) {
+void frame_ids(const dataframe::DataFrame& f,
+               dstd::Span<const dstd::String> declared,
+               dftracer::utils::dstd::StringIntern& intern,
+               dstd::Vector<std::uint32_t>& ids) {
     const bool by_name =
         std::all_of(declared.begin(), declared.end(), [&](const auto& n) {
             return std::find(f.names.begin(), f.names.end(), n) !=
                    f.names.end();
         });
-    dstd::Vector<std::uint32_t> ids;
+    ids.clear();
     for (std::size_t i = 0; i < f.names.size(); ++i)
         ids.push_back(intern.get_or_insert(!by_name && i < declared.size()
                                                ? dstd::StringView{declared[i]}
                                                : f.names[i].view()));
-    return ids;
 }
 
 dstd::Vector<dstd::String> field_names(const dataframe::Schema& s) {
@@ -41,17 +42,15 @@ dstd::Vector<dstd::String> field_names(const dataframe::Schema& s) {
     return out;
 }
 
-// Rows of `inner`, collected, then passed through `finish` before any op
-// above reads them.
-class FinishSource final : public dataframe::Source {
+// A source over `inner` whose rows `Rows` reads and passes through `fn`.
+template <class Rows>
+class InnerSource final : public dataframe::Source {
    public:
-    using Finish = FrameFn;
-
-    FinishSource(dataframe::LazyFrame inner, dataframe::Schema schema,
-                 Finish finish)
+    InnerSource(dataframe::LazyFrame inner, dataframe::Schema schema,
+                FrameFn fn)
         : inner_(std::move(inner)),
           schema_(std::move(schema)),
-          finish_(dstd::make_shared<Finish>(std::move(finish))) {}
+          fn_(dstd::make_shared<FrameFn>(std::move(fn))) {}
 
     dataframe::Schema schema() const override { return schema_; }
     // The rows carry the columns the inner scan returned beyond its schema.
@@ -61,73 +60,76 @@ class FinishSource final : public dataframe::Source {
         const dataframe::ScanRequest& req) const override {
         dataframe::ScanResult r;
         r.cursor = dstd::make_unique<Rows>(
-            inner_, finish_, req.projection,
+            inner_, fn_, req.projection,
             req.projection.empty() ? field_names(schema_) : req.projection);
         r.filters.assign(req.filters.size(), dataframe::Pushed::No);
         return r;
     }
 
    private:
-    class Rows final : public dataframe::Cursor {
-       public:
-        Rows(dataframe::LazyFrame inner, dstd::SharedPtr<Finish> finish,
-             // types
-             dstd::Vector<dstd::String> projection,
-             // types
-             dstd::Vector<dstd::String> declared)
-            : inner_(std::move(inner)),
-              finish_(std::move(finish)),
-              projection_(std::move(projection)),
-              declared_(std::move(declared)) {}
-
-        coro::CoroTask<dataframe::MorselResult> next(
-            std::int64_t max_rows) override {
-            if (!rows_) {
-                // GCC 12 destroys a temporary built inside co_await twice.
-                auto collecting = inner_.collect();
-                auto collected = co_await std::move(collecting);
-                if (!collected) co_return collected.error();
-                auto joining = dataframe::join_chunks(std::move(*collected));
-                auto joined = co_await std::move(joining);
-                if (!joined) co_return joined.error();
-                auto finished = (*finish_)(std::move(*joined));
-                if (!finished) co_return finished.error();
-                dataframe::DataFrame f = std::move(*finished);
-                if (!projection_.empty()) {
-                    auto selected = f.select(projection_);
-                    if (!selected) co_return selected.error();
-                    f = std::move(*selected);
-                }
-                intern_ =
-                    dstd::make_shared<dftracer::utils::dstd::StringIntern>();
-                ids_ = frame_ids(f, declared_, *intern_);
-                auto scanned = dataframe::InMemorySource(std::move(f)).scan({});
-                if (!scanned) co_return scanned.error();
-                rows_ = std::move(scanned->cursor);
-            }
-            auto next_task = rows_->next(max_rows);
-            auto m = co_await std::move(next_task);
-            if (m && *m) {
-                (*m)->dyn_state().name_ids = ids_;
-                (*m)->dyn->intern = intern_;
-            }
-            co_return m;
-        }
-
-       private:
-        dataframe::LazyFrame inner_;
-        dstd::SharedPtr<Finish> finish_;
-        dstd::Vector<dstd::String> projection_;
-        dstd::Vector<dstd::String> declared_;
-        dstd::UniquePtr<dataframe::Cursor> rows_;
-        dstd::SharedPtr<dftracer::utils::dstd::StringIntern> intern_;
-        dstd::Vector<std::uint32_t> ids_;
-    };
-
     dataframe::LazyFrame inner_;
     dataframe::Schema schema_;
-    dstd::SharedPtr<Finish> finish_;
+    dstd::SharedPtr<FrameFn> fn_;
 };
+
+// Rows of `inner`, collected, then passed through `finish` before any op
+// above reads them.
+class FinishRows final : public dataframe::Cursor {
+   public:
+    FinishRows(dataframe::LazyFrame inner, dstd::SharedPtr<FrameFn> finish,
+               // types
+               dstd::Vector<dstd::String> projection,
+               // types
+               dstd::Vector<dstd::String> declared)
+        : inner_(std::move(inner)),
+          finish_(std::move(finish)),
+          projection_(std::move(projection)),
+          declared_(std::move(declared)) {}
+
+    coro::CoroTask<dataframe::MorselResult> next(
+        std::int64_t max_rows) override {
+        if (!rows_) {
+            // GCC 12 destroys a temporary built inside co_await twice.
+            auto collecting = inner_.collect();
+            auto collected = co_await std::move(collecting);
+            if (!collected) co_return collected.error();
+            auto joining = dataframe::join_chunks(std::move(*collected));
+            auto joined = co_await std::move(joining);
+            if (!joined) co_return joined.error();
+            auto finished = (*finish_)(std::move(*joined));
+            if (!finished) co_return finished.error();
+            dataframe::DataFrame f = std::move(*finished);
+            if (!projection_.empty()) {
+                auto selected = f.select(projection_);
+                if (!selected) co_return selected.error();
+                f = std::move(*selected);
+            }
+            intern_ = dstd::make_shared<dftracer::utils::dstd::StringIntern>();
+            frame_ids(f, declared_, *intern_, ids_);
+            auto scanned = dataframe::InMemorySource(std::move(f)).scan({});
+            if (!scanned) co_return scanned.error();
+            rows_ = std::move(scanned->cursor);
+        }
+        auto next_task = rows_->next(max_rows);
+        auto m = co_await std::move(next_task);
+        if (m && *m) {
+            (*m)->dyn_state().name_ids = ids_;
+            (*m)->dyn->intern = intern_;
+        }
+        co_return m;
+    }
+
+   private:
+    dataframe::LazyFrame inner_;
+    dstd::SharedPtr<FrameFn> finish_;
+    dstd::Vector<dstd::String> projection_;
+    dstd::Vector<dstd::String> declared_;
+    dstd::UniquePtr<dataframe::Cursor> rows_;
+    dstd::SharedPtr<dftracer::utils::dstd::StringIntern> intern_;
+    dstd::Vector<std::uint32_t> ids_;
+};
+
+using FinishSource = InnerSource<FinishRows>;
 
 // `map` over `f`, with a UDF in it polling the cancel of the task that reads.
 dstd::Result<dataframe::DataFrame> map_batch(const FrameFn& map,
@@ -138,95 +140,32 @@ dstd::Result<dataframe::DataFrame> map_batch(const FrameFn& map,
 }
 
 // Rows of `inner`, each batch passed through `map` as it streams.
-class MapSource final : public dataframe::Source {
+class MapRows final : public detail::StreamedRows<MapRows> {
    public:
-    using Map = FrameFn;
+    MapRows(const dataframe::LazyFrame& inner, dstd::SharedPtr<FrameFn> map,
+            dstd::Vector<dstd::String> projection,
+            dstd::Vector<dstd::String> declared)
+        : StreamedRows(inner.stream(), std::move(projection)),
+          map_(std::move(map)),
+          declared_(std::move(declared)) {}
 
-    MapSource(dataframe::LazyFrame inner, dataframe::Schema schema, Map map)
-        : inner_(std::move(inner)),
-          schema_(std::move(schema)),
-          map_(dstd::make_shared<Map>(std::move(map))) {}
+    dstd::Result<dataframe::DataFrame> transform(dataframe::DataFrame f,
+                                                 coro::CancelView cancel) {
+        return map_batch(*map_, std::move(f), cancel);
+    }
 
-    dataframe::Schema schema() const override { return schema_; }
-    // The rows carry the columns the inner scan returned beyond its schema.
-    bool undeclared_columns() const override { return true; }
-
-    dstd::Result<dataframe::ScanResult> scan(
-        const dataframe::ScanRequest& req) const override {
-        dataframe::ScanResult r;
-        r.cursor = dstd::make_unique<Rows>(
-            inner_, map_, req.projection,
-            req.projection.empty() ? field_names(schema_) : req.projection);
-        r.filters.assign(req.filters.size(), dataframe::Pushed::No);
-        return r;
+    void ids_of(const dataframe::DataFrame& f,
+                dftracer::utils::dstd::StringIntern& intern,
+                dstd::Vector<std::uint32_t>& ids) {
+        frame_ids(f, declared_, intern, ids);
     }
 
    private:
-    class Rows final : public dataframe::Cursor {
-       public:
-        Rows(const dataframe::LazyFrame& inner, dstd::SharedPtr<Map> map,
-             // types
-             dstd::Vector<dstd::String> projection,
-             // types
-             dstd::Vector<dstd::String> declared)
-            : batches_(inner.stream()),
-              map_(std::move(map)),
-              projection_(std::move(projection)),
-              declared_(std::move(declared)) {}
-
-        coro::CoroTask<dataframe::MorselResult> next(
-            std::int64_t max_rows) override {
-            const coro::CancelView cancel =
-                co_await coro::this_coro::cancel_view;
-            for (;;) {
-                if (rows_) {
-                    auto next_task = rows_->next(max_rows);
-                    auto m = co_await std::move(next_task);
-                    if (!m) co_return m.error();
-                    if (*m) {
-                        (*m)->dyn_state().name_ids = ids_;
-                        (*m)->dyn->intern = intern_;
-                        co_return m;
-                    }
-                }
-                auto batch = co_await batches_.next();
-                if (!batch) co_return dataframe::MorselResult(dstd::nullopt);
-                if (!*batch) co_return batch->error();
-                auto mapped = map_batch(*map_, std::move(**batch), cancel);
-                if (!mapped) {
-                    if (mapped.error().condition() ==
-                        dstd::Condition::Cancelled)
-                        co_await coro::stop_here();
-                    co_return mapped.error();
-                }
-                dataframe::DataFrame f = std::move(*mapped);
-                if (!projection_.empty()) {
-                    auto selected = f.select(projection_);
-                    if (!selected) co_return selected.error();
-                    f = std::move(*selected);
-                }
-                ids_ = frame_ids(f, declared_, *intern_);
-                auto scanned = dataframe::InMemorySource(std::move(f)).scan({});
-                if (!scanned) co_return scanned.error();
-                rows_ = std::move(scanned->cursor);
-            }
-        }
-
-       private:
-        dstd::SharedPtr<dftracer::utils::dstd::StringIntern> intern_ =
-            dstd::make_shared<dftracer::utils::dstd::StringIntern>();
-        dstd::Vector<std::uint32_t> ids_;
-        coro::AsyncGenerator<dstd::Result<dataframe::DataFrame>> batches_;
-        dstd::SharedPtr<Map> map_;
-        dstd::Vector<dstd::String> projection_;
-        dstd::Vector<dstd::String> declared_;
-        dstd::UniquePtr<dataframe::Cursor> rows_;
-    };
-
-    dataframe::LazyFrame inner_;
-    dataframe::Schema schema_;
-    dstd::SharedPtr<Map> map_;
+    dstd::SharedPtr<FrameFn> map_;
+    dstd::Vector<dstd::String> declared_;
 };
+
+using MapSource = InnerSource<MapRows>;
 
 }  // namespace
 
@@ -285,10 +224,7 @@ class FoldSource final : public dataframe::Source {
 
     dstd::Result<dataframe::ScanResult> scan(
         const dataframe::ScanRequest& req) const override {
-        dataframe::ScanResult r;
-        r.cursor = dstd::make_unique<Rows>(*this, req.projection);
-        r.filters.assign(req.filters.size(), dataframe::Pushed::No);
-        return r;
+        return detail::scan_rows<Rows>(*this, req);
     }
 
    private:
@@ -315,14 +251,10 @@ class FoldSource final : public dataframe::Source {
                 auto finished = fold_.finish(std::move(names_));
                 if (!finished) co_return finished.error();
                 dataframe::DataFrame f = std::move(*finished);
-                if (!projection_.empty()) {
-                    auto selected = f.select(projection_);
-                    if (!selected) co_return selected.error();
-                    f = std::move(*selected);
-                }
-                auto scanned = dataframe::InMemorySource(std::move(f)).scan({});
+                auto scanned =
+                    detail::scan_projected(std::move(f), projection_);
                 if (!scanned) co_return scanned.error();
-                rows_ = std::move(scanned->cursor);
+                rows_ = std::move(*scanned);
             }
             auto next_task = rows_->next(max_rows);
             co_return co_await std::move(next_task);

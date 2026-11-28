@@ -3,6 +3,7 @@
 // op that keeps rows keeps them, equal to a plan that declares them.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -298,10 +299,8 @@ void check_same(const DataFrame& got, const DataFrame& want) {
 using Op = LazyFrame (*)(const LazyFrame&);
 
 LazyFrame lookup_side() {
-    DataFrame side;
-    side.names = dstd::make_shared_strings({"a", "w"});
-    side.columns.push_back(ints({1, 5, 6}));
-    side.columns.push_back(ints({7, 8, 9}));
+    DataFrame side =
+        test_types::frame({"a", "w"}, ints({1, 5, 6}), ints({7, 8, 9}));
     return LazyFrame::scan(
         dstd::make_shared<dataframe::InMemorySource>(std::move(side)));
 }
@@ -453,10 +452,7 @@ TEST_SUITE("rest column") {
     }
 
     TEST_CASE("an undeclared column with the name of a plan column fails") {
-        DataFrame side;
-        side.names = dstd::make_shared_strings({"a", "x"});
-        side.columns.push_back(ints({1}));
-        side.columns.push_back(ints({5}));
+        DataFrame side = test_types::frame({"a", "x"}, ints({1}), ints({5}));
         const LazyFrame joined = rest_scan().join(
             LazyFrame::scan(
                 dstd::make_shared<dataframe::InMemorySource>(std::move(side))),
@@ -470,10 +466,8 @@ TEST_SUITE("rest column") {
     }
 
     TEST_CASE("a concat keeps the undeclared columns of either side") {
-        DataFrame left;
-        left.names = dstd::make_shared_strings({"a", "b"});
-        left.columns.push_back(ints({7, 8}));
-        left.columns.push_back(ints({70, 80}));
+        DataFrame left =
+            test_types::frame({"a", "b"}, ints({7, 8}), ints({70, 80}));
         const LazyFrame lf =
             LazyFrame::scan(
                 dstd::make_shared<dataframe::InMemorySource>(std::move(left)))
@@ -524,10 +518,8 @@ TEST_SUITE("rest column") {
     }
 
     TEST_CASE("a declared-only left suffixes a right extra only on a clash") {
-        DataFrame left;
-        left.names = dstd::make_shared_strings({"a", "b"});
-        left.columns.push_back(ints({1, 6}));
-        left.columns.push_back(ints({10, 60}));
+        DataFrame left =
+            test_types::frame({"a", "b"}, ints({1, 6}), ints({10, 60}));
         DataFrame out =
             run(LazyFrame::scan(dstd::make_shared<dataframe::InMemorySource>(
                                     std::move(left)))
@@ -538,10 +530,7 @@ TEST_SUITE("rest column") {
         CHECK(column(out, "x") == dstd::Vector<dstd::String>{"11", "13"});
         CHECK(column(out, "z") == dstd::Vector<dstd::String>{"21", "23"});
 
-        DataFrame with_x;
-        with_x.names = dstd::make_shared_strings({"a", "x"});
-        with_x.columns.push_back(ints({5}));
-        with_x.columns.push_back(ints({-1}));
+        DataFrame with_x = test_types::frame({"a", "x"}, ints({5}), ints({-1}));
         DataFrame clash =
             run(LazyFrame::scan(dstd::make_shared<dataframe::InMemorySource>(
                                     std::move(with_x)))

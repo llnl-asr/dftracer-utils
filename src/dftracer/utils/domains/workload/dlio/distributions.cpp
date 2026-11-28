@@ -335,69 +335,39 @@ dstd::Optional<FittedDistribution> best_fit_by_ks(
     return dstd::nullopt;
 }
 
-double pdf(const FittedDistribution& fit, double x) {
+namespace {
+template <class F>
+double visit_distribution(const FittedDistribution& fit, F&& f) {
     switch (fit.kind) {
         case DistributionKind::Normal:
-            return boost::math::pdf(
-                boost::math::normal(fit.params[0], fit.params[1]), x);
+            return f(boost::math::normal(fit.params[0], fit.params[1]));
         case DistributionKind::Lognormal:
-            return boost::math::pdf(
-                boost::math::lognormal(fit.params[0], fit.params[1]), x);
+            return f(boost::math::lognormal(fit.params[0], fit.params[1]));
         case DistributionKind::Gamma:
-            return boost::math::pdf(boost::math::gamma_distribution<double>(
-                                        fit.params[0], fit.params[1]),
-                                    x);
+            return f(boost::math::gamma_distribution<double>(fit.params[0],
+                                                             fit.params[1]));
         case DistributionKind::Exponential:
-            return boost::math::pdf(boost::math::exponential(fit.params[0]), x);
+            return f(boost::math::exponential(fit.params[0]));
         case DistributionKind::Weibull:
-            return boost::math::pdf(
-                boost::math::weibull(fit.params[0], fit.params[1]), x);
+            return f(boost::math::weibull(fit.params[0], fit.params[1]));
     }
     return 0.0;
+}
+}  // namespace
+
+double pdf(const FittedDistribution& fit, double x) {
+    return visit_distribution(
+        fit, [x](const auto& d) { return boost::math::pdf(d, x); });
 }
 
 double cdf(const FittedDistribution& fit, double x) {
-    switch (fit.kind) {
-        case DistributionKind::Normal:
-            return boost::math::cdf(
-                boost::math::normal(fit.params[0], fit.params[1]), x);
-        case DistributionKind::Lognormal:
-            return boost::math::cdf(
-                boost::math::lognormal(fit.params[0], fit.params[1]), x);
-        case DistributionKind::Gamma:
-            return boost::math::cdf(boost::math::gamma_distribution<double>(
-                                        fit.params[0], fit.params[1]),
-                                    x);
-        case DistributionKind::Exponential:
-            return boost::math::cdf(boost::math::exponential(fit.params[0]), x);
-        case DistributionKind::Weibull:
-            return boost::math::cdf(
-                boost::math::weibull(fit.params[0], fit.params[1]), x);
-    }
-    return 0.0;
+    return visit_distribution(
+        fit, [x](const auto& d) { return boost::math::cdf(d, x); });
 }
 
 double quantile(const FittedDistribution& fit, double p) {
-    switch (fit.kind) {
-        case DistributionKind::Normal:
-            return boost::math::quantile(
-                boost::math::normal(fit.params[0], fit.params[1]), p);
-        case DistributionKind::Lognormal:
-            return boost::math::quantile(
-                boost::math::lognormal(fit.params[0], fit.params[1]), p);
-        case DistributionKind::Gamma:
-            return boost::math::quantile(
-                boost::math::gamma_distribution<double>(fit.params[0],
-                                                        fit.params[1]),
-                p);
-        case DistributionKind::Exponential:
-            return boost::math::quantile(
-                boost::math::exponential(fit.params[0]), p);
-        case DistributionKind::Weibull:
-            return boost::math::quantile(
-                boost::math::weibull(fit.params[0], fit.params[1]), p);
-    }
-    return 0.0;
+    return visit_distribution(
+        fit, [p](const auto& d) { return boost::math::quantile(d, p); });
 }
 
 Sampler make_sampler(const FittedDistribution& fit,

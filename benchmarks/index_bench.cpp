@@ -24,6 +24,9 @@
 // reads one file's own columns.
 
 #include <bench_ok.h>
+#include <bench_run.h>
+#include <bench_stats.h>
+#include <bench_trace.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/clock.h>
@@ -38,7 +41,6 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/query.h>
-#include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/fileio/lines/sources/async_streaming_gz_line_generator.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -65,19 +67,10 @@ using namespace dftracer::utils::trace::views;
 
 namespace {
 
-/// Prints the error and exits with 1 when a setup call failed.
-template <class T>
-void require_ok(const dftracer::utils::dstd::Expected<
-                    T, dftracer::utils::dstd::Error>& result,
-                dftracer::utils::dstd::CStringView what) {
-    if (result.has_value()) return;
-    const auto& error = result.error();
-    std::fprintf(stderr, "%s failed: %.*s %.*s\n", what.c_str(),
-                 static_cast<int>(error.name().size()), error.name().data(),
-                 static_cast<int>(error.message().size()),
-                 error.message().data());
-    std::exit(1);
-}
+using dftu::bench::median;
+using dftu::bench::require_ok;
+using dftu::bench::run;
+using dftu::bench::seconds;
 
 constexpr double MAX_SLOWDOWN = 0.05;
 
@@ -94,31 +87,10 @@ struct Options {
     dstd::Vector<dstd::String> inputs;
 };
 
-template <class T>
-T run(coro::CoroTask<T> t) {
-    return dftu::bench::ok(default_runtime().submit(std::move(t)).get());
-}
-
-template <class T>
-T run(coro::CoroTask<dstd::Result<T>> t) {
-    return dftu::bench::ok(default_runtime().submit(std::move(t)).get());
-}
-
 template <class Fn>
 void run_scoped(Fn fn) {
     dftu::bench::ok(
         default_runtime().submit(coro::with_scope(std::move(fn))).wait());
-}
-
-double seconds(dstd::FunctionRef<void()> f) {
-    const auto t0 = dstd::steady_now();
-    f();
-    return std::chrono::duration<double>(dstd::steady_now() - t0).count();
-}
-
-double median(dstd::Vector<double> v) {
-    std::sort(v.begin(), v.end());
-    return v[v.size() / 2];
 }
 
 dstd::Vector<double> timed(dstd::FunctionRef<void()> f, int warmups, int runs) {
@@ -201,25 +173,32 @@ bool is_metadata(simdjson::dom::object o) {
     return ph.get(n) == simdjson::SUCCESS && n == 4;
 }
 
-coro::CoroTask<QuerySet> sample_queries(dstd::String file) {
-    dstd::Map<dstd::String, int> names, cats, args;
-    dstd::Vector<std::int64_t> stamps;
-    simdjson::dom::parser parser;
+// Calls `line(text)` for each line of a gzip file until it returns false.
+template <class Line>
+coro::CoroTask<void> for_each_gz_line(dstd::String file, Line line) {
     auto gen =
         fileio::lines::sources::async_streaming_gz_lines(std::move(file));
-    int seen = 0;
     while (true) {
         auto next = co_await gen.next();
         if (!next) break;
         if (!*next) dftu::bench::fail(next->error());
-        dstd::StringView l = (*next)->content;
+        if (!line(dstd::StringView((*next)->content))) break;
+    }
+}
+
+coro::CoroTask<QuerySet> sample_queries(dstd::String file) {
+    dstd::Map<dstd::String, int> names, cats, args;
+    dstd::Vector<std::int64_t> stamps;
+    simdjson::dom::parser parser;
+    int seen = 0;
+    auto lines = for_each_gz_line(std::move(file), [&](dstd::StringView l) {
         while (!l.empty() && (l.back() == ',' || l.back() == ' '))
             l.remove_suffix(1);
-        if (l.empty() || l.front() != '{') continue;
+        if (l.empty() || l.front() != '{') return true;
         simdjson::dom::object o;
         if (parser.parse(l.data(), l.size()).get(o) != simdjson::SUCCESS ||
             is_metadata(o))
-            continue;
+            return true;
         std::int64_t ts = 0;
         if (o["ts"].get(ts) == simdjson::SUCCESS && ts > 0)
             stamps.push_back(ts);
@@ -241,8 +220,9 @@ coro::CoroTask<QuerySet> sample_queries(dstd::String file) {
                            dstd::to_string(x.get_uint64().value_unsafe())];
             }
         }
-        if (++seen == 2000) break;
-    }
+        return ++seen != 2000;
+    });
+    co_await std::move(lines);
     auto top = [](const dstd::Map<dstd::String, int>& m) {
         dstd::String best;
         int n = -1;
@@ -288,18 +268,12 @@ coro::CoroTask<dstd::Map<dstd::String, dstd::String>> sample_genesis(
     dstd::Map<dstd::String, dstd::Vector<double>> metrics;
     int shape = 0;  // 1 long, 2 wide
     simdjson::dom::parser parser;
-    auto gen =
-        fileio::lines::sources::async_streaming_gz_lines(std::move(file));
     int seen = 0;
-    while (true) {
-        auto next = co_await gen.next();
-        if (!next) break;
-        if (!*next) dftu::bench::fail(next->error());
-        dstd::StringView l = (*next)->content;
+    auto lines = for_each_gz_line(std::move(file), [&](dstd::StringView l) {
         simdjson::dom::object o;
         if (l.empty() || l.front() != '{' ||
             parser.parse(l.data(), l.size()).get(o) != simdjson::SUCCESS)
-            continue;
+            return true;
         dstd::StringView v;
         double d = 0;
         if (shape == 0) {
@@ -309,10 +283,10 @@ coro::CoroTask<dstd::Map<dstd::String, dstd::String>> sample_genesis(
             else if (o["name"].get(v) == simdjson::SUCCESS && v == "RUN")
                 shape = 2;
             else
-                co_return out;
+                return false;
         }
         if (shape == 1) {
-            if (o["gtype"].get(v) != simdjson::SUCCESS) continue;
+            if (o["gtype"].get(v) != simdjson::SUCCESS) return true;
             const dstd::String type(v);
             if (type == "run" && app.empty()) {
                 if (o["app"].get(v) == simdjson::SUCCESS) app = dstd::String(v);
@@ -329,7 +303,7 @@ coro::CoroTask<dstd::Map<dstd::String, dstd::String>> sample_genesis(
             }
         } else {
             simdjson::dom::object a;
-            if (o["args"].get(a) != simdjson::SUCCESS) continue;
+            if (o["args"].get(a) != simdjson::SUCCESS) return true;
             if (run_id.empty() && a["run"].get(v) == simdjson::SUCCESS)
                 run_id = dstd::String(v);
             if (a["dur"]["p50"].get(d) == simdjson::SUCCESS) durs.push_back(d);
@@ -339,8 +313,9 @@ coro::CoroTask<dstd::Map<dstd::String, dstd::String>> sample_genesis(
                     if (x["p50"].get(d) == simdjson::SUCCESS)
                         metrics[dstd::String(k)].push_back(d);
         }
-        if (++seen == 20000) break;
-    }
+        return ++seen != 20000;
+    });
+    co_await std::move(lines);
     if (shape == 0) co_return out;
     const bool lng = shape == 1;
     if (!run_id.empty())
@@ -591,22 +566,18 @@ void put_map(simdjson::builder::string_builder& sb, dstd::StringView key,
 dstd::String to_json(const Result& r) {
     simdjson::builder::string_builder sb;
     sb.start_object();
-    sb.append_key_value("files", r.files);
-    sb.append_comma();
-    sb.append_key_value("compressed_bytes", r.compressed_bytes);
-    sb.append_comma();
-    sb.append_key_value("events", r.events);
-    sb.append_comma();
-    sb.append_key_value("lines", r.lines);
-    sb.append_comma();
-    sb.append_key_value("distinct_paths", r.distinct_paths);
-    sb.append_comma();
-    sb.append_key_value("index_bytes", r.index_bytes);
-    sb.append_comma();
-    sb.append_key_value("peak_rss_bytes", r.peak_rss);
-    sb.append_comma();
-    sb.append_key_value("build_peak_rss_bytes", r.build_peak_rss);
-    sb.append_comma();
+    const auto count = [&](auto key, std::uint64_t value) {
+        sb.append_key_value(key, value);
+        sb.append_comma();
+    };
+    count("files", r.files);
+    count("compressed_bytes", r.compressed_bytes);
+    count("events", r.events);
+    count("lines", r.lines);
+    count("distinct_paths", r.distinct_paths);
+    count("index_bytes", r.index_bytes);
+    count("peak_rss_bytes", r.peak_rss);
+    count("build_peak_rss_bytes", r.build_peak_rss);
     sb.escape_and_append_with_quotes("build_s");
     sb.append_colon();
     put_samples(sb, r.build_s);
@@ -718,29 +689,9 @@ bool compare(simdjson::dom::object base, simdjson::dom::object cur) {
 dstd::String write_smoke_trace(dstd::StringView dir) {
     require_ok(dstd::fs::create_directories(dir), "create_directories");
     const dstd::String gz = dstd::String(dir) + "/smoke.pfw.gz";
-    dstd::String lines;
-    const char* names[] = {"read", "write", "open", "close"};
-    for (int i = 0; i < 2000; ++i) {
-        lines += R"({"ph":1,"name":")";
-        lines += names[i % 4];
-        lines += R"(","cat":"POSIX","pid":)" + dstd::to_string(i % 4);
-        lines += R"(,"tid":1,"ts":)" + dstd::to_string(1000 + i * 10);
-        lines += R"(,"dur":)" + dstd::to_string(1 + i % 50);
-        lines +=
-            R"(,"args":{"fname":"/data/f)" + dstd::to_string(i % 8) + "\"}}\n";
-    }
-    dftracer::utils::fileio::compress::GzipMemberCompressor comp(6);
-    auto member = comp.compress_member(
-        reinterpret_cast<const std::uint8_t*>(lines.data()), lines.size());
-    if (!member) {
-        std::fprintf(stderr, "compress failed\n");
-        std::exit(1);
-    }
-    require_ok(
-        dstd::fs::write_file(
-            gz, dstd::StringView(reinterpret_cast<const char*>(member->data()),
-                                 member->size())),
-        "write_file");
+    dftu::bench::GzMembers out(gz);
+    out.chunk() = dftu::bench::smoke_trace_text(2000);
+    out.flush();
     return gz;
 }
 

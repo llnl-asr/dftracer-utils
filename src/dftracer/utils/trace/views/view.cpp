@@ -144,69 +144,80 @@ std::int64_t ViewSession::key_count_of(const void* out) const {
     return -1;
 }
 
+namespace {
+
+struct Combine {
+    dstd::SharedPtr<dataframe::DataFrame> out;
+    dstd::Function<dstd::Result<void>()> run;
+};
+
+// The step that fills `out` from two collected frames once the session has
+// run. A negative `n_key` takes `inferred`, the key count of the left frame.
+template <class Fn>
+dstd::Result<Combine> make_combine(dstd::StringView op, bool handles_ok,
+                                   dstd::SharedPtr<dataframe::DataFrame> left,
+                                   dstd::SharedPtr<dataframe::DataFrame> right,
+                                   std::int64_t n_key, std::int64_t inferred,
+                                   Fn fn) {
+    if (!handles_ok)
+        return dstd::Error::from_format<
+            "ViewSession::{}: both handles must be collect() results of this "
+            "session">(common::ErrorCode::InvalidArgument, op);
+    if (n_key < 0) n_key = inferred;
+    if (n_key < 0)
+        return dstd::Error::from_format<
+            "ViewSession::{}: cannot infer n_key; pass it explicitly">(
+            common::ErrorCode::InvalidArgument, op);
+    auto out = dstd::make_shared<dataframe::DataFrame>();
+    return Combine{out,
+                   [out, l = std::move(left), r = std::move(right), n_key,
+                    fn]() -> dstd::Result<void> {
+                       auto done = fn(*l, *r, n_key);
+                       if (!done) return done.error();
+                       *out = std::move(*done);
+                       return {};
+                   }};
+}
+
+}  // namespace
+
 Deferred<dataframe::DataFrame> ViewSession::join(
     Deferred<dataframe::DataFrame> left, Deferred<dataframe::DataFrame> right,
     JoinType how, std::int64_t n_key) {
-    if (!left.value_ || !right.value_ || left.executed_ != executed_ ||
-        right.executed_ != executed_) {
-        detail::keep_session_error(
-            *state_,
-            dstd::Error::from_format<
-                "ViewSession::join: both handles must be collect() results of "
-                "this session">(common::ErrorCode::InvalidArgument));
+    auto made = make_combine(
+        "join",
+        left.value_ && right.value_ && left.executed_ == executed_ &&
+            right.executed_ == executed_,
+        left.value_, right.value_, n_key, key_count_of(left.value_.get()),
+        [how](const dataframe::DataFrame& l, const dataframe::DataFrame& r,
+              std::int64_t keys) { return join_batches(l, r, keys, how); });
+    if (!made) {
+        detail::keep_session_error(*state_, made.error());
         return {};
     }
-    if (n_key < 0) n_key = key_count_of(left.value_.get());
-    if (n_key < 0) {
-        detail::keep_session_error(
-            *state_,
-            dstd::Error::from_format<
-                "ViewSession::join: cannot infer n_key; pass it explicitly">(
-                common::ErrorCode::InvalidArgument));
-        return {};
-    }
-    auto out = dstd::make_shared<dataframe::DataFrame>();
-    combines_.emplace_back([out, l = left.value_, r = right.value_, n_key,
-                            how]() -> dstd::Result<void> {
-        auto joined = join_batches(*l, *r, n_key, how);
-        if (!joined) return joined.error();
-        *out = std::move(*joined);
-        return {};
-    });
-    return {out, executed_};
+    combines_.emplace_back(std::move(made->run));
+    return {made->out, executed_};
 }
 
 Deferred<dataframe::DataFrame> ViewSession::compare(
     Deferred<dataframe::DataFrame> baseline,
     Deferred<dataframe::DataFrame> variant, std::int64_t n_key) {
-    if (!baseline.value_ || !variant.value_ ||
-        baseline.executed_ != executed_ || variant.executed_ != executed_) {
-        detail::keep_session_error(
-            *state_,
-            dstd::Error::from_format<
-                "ViewSession::compare: both handles must be collect() results "
-                "of this session">(common::ErrorCode::InvalidArgument));
+    auto made = make_combine(
+        "compare",
+        baseline.value_ && variant.value_ && baseline.executed_ == executed_ &&
+            variant.executed_ == executed_,
+        baseline.value_, variant.value_, n_key,
+        key_count_of(baseline.value_.get()),
+        [](const dataframe::DataFrame& b, const dataframe::DataFrame& v,
+           std::int64_t keys) {
+            return trace::views::CompareView::compare_batches(b, v, keys);
+        });
+    if (!made) {
+        detail::keep_session_error(*state_, made.error());
         return {};
     }
-    if (n_key < 0) n_key = key_count_of(baseline.value_.get());
-    if (n_key < 0) {
-        detail::keep_session_error(
-            *state_,
-            dstd::Error::from_format<
-                "ViewSession::compare: cannot infer n_key; pass it explicitly">(
-                common::ErrorCode::InvalidArgument));
-        return {};
-    }
-    auto out = dstd::make_shared<dataframe::DataFrame>();
-    combines_.emplace_back([out, b = baseline.value_, v = variant.value_,
-                            n_key]() -> dstd::Result<void> {
-        auto compared =
-            trace::views::CompareView::compare_batches(*b, *v, n_key);
-        if (!compared) return compared.error();
-        *out = std::move(*compared);
-        return {};
-    });
-    return {out, executed_};
+    combines_.emplace_back(std::move(made->run));
+    return {made->out, executed_};
 }
 
 Deferred<dstd::String> ViewSession::aggregate_partial(
@@ -281,10 +292,10 @@ Deferred<dataframe::DataFrame> ViewSession::collect_events(
                                                              dstd::StringView) {
             detail::FoldEvent& fe = slot->events->append();
             if (by_path)
-                detail::decode_record_into(fe, jv, *slot->intern,
-                                           /*capture_schema=*/false, nullptr,
-                                           record_schema, nullptr, 0, nullptr,
-                                           false, slot->cache.get());
+                detail::decode_record_into(
+                    fe, jv, *slot->intern,
+                    {.capture_schema = false, .record_schema = record_schema},
+                    slot->cache.get());
             else
                 detail::extract_fold_event_into(fe, jv, *slot->intern,
                                                 /*needs_args=*/true,
@@ -380,10 +391,10 @@ bool ViewSession::add_containment_branch(
                    json::Value& jv, dstd::StringView) {
             detail::FoldEvent& fe = *scratch;
             if (by_path)
-                detail::decode_record_into(fe, jv, *intern,
-                                           /*capture_schema=*/false, nullptr,
-                                           record_schema, nullptr, 0, nullptr,
-                                           false, cache.get());
+                detail::decode_record_into(
+                    fe, jv, *intern,
+                    {.capture_schema = false, .record_schema = record_schema},
+                    cache.get());
             else
                 detail::extract_fold_event_into(fe, jv, *intern,
                                                 spec->needs_args, cache.get(),

@@ -277,24 +277,8 @@ dstd::Result<Series> UdafStates::finalize() {
     const dftu_status status =
         u.desc().finalize(ctx.get(), binding_->bound(), scratch_.data(),
                           scratch_.size(), &produced);
-    Series out(produced);
-    if (status < 0)
-        return dstd::Unexpected(
-            call_error("udaf", u.name(), "finalize", status, ctx));
-    if (!out.valid()) return fail(u, "finalize returned no column");
-    if (out.length() != count_ || out.type() != result_type().id)
-        return dstd::Unexpected(dstd::Error::from_format<
-                                "udaf '{}' finalize returned {} rows of {}, "
-                                "not {} rows of {}">(
-            dstd::Condition::Internal, u.name(), out.length(),
-            type_name(out.type()), count_, type_name(result_type().id)));
-    if (auto checked = validate_if_checking(out); !checked)
-        return dstd::Unexpected(
-            dstd::Error::from_format<"udaf '{}' finalize returned a broken "
-                                     "column: {}">(dstd::Condition::Internal,
-                                                   u.name(),
-                                                   checked.error().message()));
-    return out;
+    return checked_result("udaf", u.name(), "finalize", status, ctx, produced,
+                          count_, result_type().id);
 }
 
 dstd::Result<void> UdafStates::serialize(std::int64_t group,

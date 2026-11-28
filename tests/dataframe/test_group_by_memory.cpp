@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/dataframe/agg_expr.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -8,6 +9,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/int128.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -141,6 +143,69 @@ double bytes_per_group_per_agg(bool is_float, bool narrow_key) {
     REQUIRE(many.held > one.held);
     return static_cast<double>(many.held - one.held) /
            static_cast<double>(one.groups) / static_cast<double>(MANY - 1);
+}
+
+// A value of up to 62 bits, of either sign.
+std::int64_t wide_value(std::mt19937_64& rng) {
+    const auto m = static_cast<std::int64_t>(rng() % (std::uint64_t{1} << 62));
+    return (rng() & 1) ? m : -m;
+}
+
+// `n` rows with a key in [0, keys) and a validity bit that is clear in one row
+// in twenty. `fill(rng, i)` draws the rest of row i, between the key and the
+// validity bit.
+struct KeyedRows {
+    dstd::Vector<std::int64_t> key;
+    dstd::Vector<std::uint8_t> valid;
+};
+
+template <class Fill>
+KeyedRows make_keyed_rows(std::uint64_t seed, std::int64_t n, std::int64_t keys,
+                          Fill fill) {
+    std::mt19937_64 rng(seed);
+    KeyedRows out{
+        dstd::Vector<std::int64_t>(static_cast<std::size_t>(n)),
+        dstd::Vector<std::uint8_t>(static_cast<std::size_t>((n + 7) / 8), 0)};
+    for (std::int64_t i = 0; i < n; ++i) {
+        out.key[i] =
+            static_cast<std::int64_t>(rng() % static_cast<std::uint64_t>(keys));
+        fill(rng, i);
+        if (rng() % 20)
+            out.valid[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
+    }
+    return out;
+}
+
+// Folds each row's group into `expect` and records the keys in the order the
+// rows first show them, which is the order the groups come out in.
+template <class Expect, class Fold>
+void tally_groups(const KeyedRows& rows,
+                  dstd::HashMap<std::int64_t, Expect>& expect,
+                  dstd::Vector<std::int64_t>& first_seen, Fold fold) {
+    for (std::size_t i = 0; i < rows.key.size(); ++i) {
+        const auto [it, fresh] = expect.try_emplace(rows.key[i]);
+        if (fresh) first_seen.push_back(rows.key[i]);
+        fold(it->second, static_cast<std::int64_t>(i));
+    }
+}
+
+// Runs `check(e, g, fits)` on group g of `out` against its expectation, and
+// counts the groups whose check fails or whose key is out of order (`bad`) and
+// those whose exact sum does not fit an Int64 (`wrapped`).
+template <class Expect, class Check>
+void check_groups(const DataFrame& out,
+                  dstd::HashMap<std::int64_t, Expect>& expect,
+                  dstd::Span<const std::int64_t> first_seen, Check check,
+                  std::int64_t& wrapped, std::int64_t& bad) {
+    for (std::int64_t g = 0; g < out.num_rows(); ++g) {
+        const std::int64_t key = first_seen[static_cast<std::size_t>(g)];
+        const Expect& e = expect[key];
+        const bool fits = e.si >= INT64_MIN && e.si <= INT64_MAX;
+        wrapped += !fits;
+        const bool ok =
+            out.column("g").data<std::int64_t>()[g] == key && check(e, g, fits);
+        bad += !ok;
+    }
 }
 
 }  // namespace
@@ -290,11 +355,9 @@ TEST_CASE("group_by merges integer sums that wrap and unwrap across lanes") {
         const std::int64_t chunk = i / MORSEL;
         val[i] = chunk == 2 || chunk == 3 ? -STEP : STEP;
     }
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"g", "v", "w"});
-    df.columns.push_back(Series::flat_i64(key.data(), N));
-    df.columns.push_back(Series::flat_i64(val.data(), N));
-    df.columns.push_back(Series::flat_i64(up.data(), N));
+    DataFrame df = test_types::frame(
+        {"g", "v", "w"}, Series::flat_i64(key.data(), N),
+        Series::flat_i64(val.data(), N), Series::flat_i64(up.data(), N));
     const dstd::Vector<GroupAgg> aggs{
         GroupAgg{Agg::Sum, "v", "sum"}, GroupAgg{Agg::Min, "v", "lo"},
         GroupAgg{Agg::Max, "v", "hi"}, GroupAgg{Agg::Mean, "v", "mean"},
@@ -321,24 +384,19 @@ TEST_CASE("group_by keeps every value through the lane merge and the reorder") {
     // compared to 1e-9 relative and integers exactly.
     constexpr std::int64_t N = 262144;
     constexpr std::int64_t KEYS = 112656;
-    std::mt19937_64 rng(3);
-    dstd::Vector<std::int64_t> key(N), iv(N);
+    dstd::Vector<std::int64_t> iv(N);
     dstd::Vector<double> fv(N);
-    dstd::Vector<std::uint8_t> valid((N + 7) / 8, 0);
-    for (std::int64_t i = 0; i < N; ++i) {
-        key[i] = static_cast<std::int64_t>(rng() % KEYS);
-        const auto m =
-            static_cast<std::int64_t>(rng() % (std::uint64_t{1} << 62));
-        iv[i] = (rng() & 1) ? m : -m;
-        fv[i] = static_cast<double>(rng() % 100000) / 7.0;
-        if (rng() % 20)
-            valid[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
-    }
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"g", "i", "f"});
-    df.columns.push_back(Series::flat_i64(key.data(), N));
-    df.columns.push_back(Series::flat_i64(iv.data(), N));
-    df.columns.push_back(Series::flat_f64(fv.data(), N, valid.data()));
+    const KeyedRows rows =
+        make_keyed_rows(3, N, KEYS, [&](std::mt19937_64& rng, std::int64_t i) {
+            iv[i] = wide_value(rng);
+            fv[i] = static_cast<double>(rng() % 100000) / 7.0;
+        });
+    const auto& key = rows.key;
+    const auto& valid = rows.valid;
+    DataFrame df =
+        test_types::frame({"g", "i", "f"}, Series::flat_i64(key.data(), N),
+                          Series::flat_i64(iv.data(), N),
+                          Series::flat_f64(fv.data(), N, valid.data()));
     const dstd::Vector<GroupAgg> aggs{
         GroupAgg{Agg::Sum, "i", "si"}, GroupAgg{Agg::Mean, "i", "mi"},
         GroupAgg{Agg::Min, "i", "lo"}, GroupAgg{Agg::Max, "i", "hi"},
@@ -355,62 +413,58 @@ TEST_CASE("group_by keeps every value through the lane merge and the reorder") {
     };
     dstd::HashMap<std::int64_t, Expect> expect;
     dstd::Vector<std::int64_t> first_seen;
-    for (std::int64_t i = 0; i < N; ++i) {
-        const auto [it, fresh] = expect.try_emplace(key[i]);
-        if (fresh) first_seen.push_back(key[i]);
-        Expect& e = it->second;
+    tally_groups(rows, expect, first_seen, [&](Expect& e, std::int64_t i) {
         e.si += iv[i];
         ++e.rows;
         e.lo = std::min(e.lo, iv[i]);
         e.hi = std::max(e.hi, iv[i]);
-        if (!((valid[i >> 3] >> (i & 7)) & 1)) continue;
+        if (!((valid[i >> 3] >> (i & 7)) & 1)) return;
         if (e.n++ == 0) e.lf = e.hf = fv[i];
         e.sf += fv[i];
         e.lf = std::min(e.lf, fv[i]);
         e.hf = std::max(e.hf, fv[i]);
         e.xs.push_back(fv[i]);
-    }
+    });
     REQUIRE(out.num_rows() == static_cast<std::int64_t>(first_seen.size()));
     auto close = [](double a, double b) {
         return std::fabs(a - b) <= 1e-9 * (1.0 + std::fabs(b));
     };
     std::int64_t wrapped = 0, bad = 0;
-    for (std::int64_t g = 0; g < out.num_rows(); ++g) {
-        const Expect& e = expect[first_seen[static_cast<std::size_t>(g)]];
-        bool ok = out.column("g").data<std::int64_t>()[g] ==
-                  first_seen[static_cast<std::size_t>(g)];
-        const bool fits = e.si >= INT64_MIN && e.si <= INT64_MAX;
-        wrapped += !fits;
-        ok = ok && out.column("si").is_null(g) == !fits;
-        if (fits)
-            ok = ok && out.column("si").data<std::int64_t>()[g] ==
-                           static_cast<std::int64_t>(e.si);
-        ok = ok && out.column("lo").data<std::int64_t>()[g] == e.lo &&
-             out.column("hi").data<std::int64_t>()[g] == e.hi &&
-             close(out.column("mi").data<double>()[g],
-                   static_cast<double>(e.si) / static_cast<double>(e.rows));
-        if (e.n > 0) {
-            const double mean = e.sf / static_cast<double>(e.n);
-            ok = ok && close(out.column("sf").data<double>()[g], e.sf) &&
-                 close(out.column("mf").data<double>()[g], mean) &&
-                 out.column("lf").data<double>()[g] == e.lf &&
-                 out.column("hf").data<double>()[g] == e.hf;
-            if (e.n > 1) {
-                double ss = 0;
-                for (const double x : e.xs) ss += (x - mean) * (x - mean);
-                const double var = ss / static_cast<double>(e.n - 1);
-                ok = ok && close(out.column("vf").data<double>()[g], var) &&
-                     close(out.column("sdf").data<double>()[g], std::sqrt(var));
+    check_groups(
+        out, expect, first_seen,
+        [&](const Expect& e, std::int64_t g, bool fits) {
+            bool ok = out.column("si").is_null(g) == !fits;
+            if (fits)
+                ok = ok && out.column("si").data<std::int64_t>()[g] ==
+                               static_cast<std::int64_t>(e.si);
+            ok = ok && out.column("lo").data<std::int64_t>()[g] == e.lo &&
+                 out.column("hi").data<std::int64_t>()[g] == e.hi &&
+                 close(out.column("mi").data<double>()[g],
+                       static_cast<double>(e.si) / static_cast<double>(e.rows));
+            if (e.n > 0) {
+                const double mean = e.sf / static_cast<double>(e.n);
+                ok = ok && close(out.column("sf").data<double>()[g], e.sf) &&
+                     close(out.column("mf").data<double>()[g], mean) &&
+                     out.column("lf").data<double>()[g] == e.lf &&
+                     out.column("hf").data<double>()[g] == e.hf;
+                if (e.n > 1) {
+                    double ss = 0;
+                    for (const double x : e.xs) ss += (x - mean) * (x - mean);
+                    const double var = ss / static_cast<double>(e.n - 1);
+                    ok = ok && close(out.column("vf").data<double>()[g], var) &&
+                         close(out.column("sdf").data<double>()[g],
+                               std::sqrt(var));
+                }
+            } else {
+                // No value: the sum is 0, the mean and the extremes are null.
+                ok = ok && !out.column("sf").is_null(g) &&
+                     out.column("sf").data<double>()[g] == 0.0 &&
+                     out.column("mf").is_null(g) &&
+                     out.column("lf").is_null(g) && out.column("hf").is_null(g);
             }
-        } else {
-            // No value: the sum is 0, the mean and the extremes are null.
-            ok = ok && !out.column("sf").is_null(g) &&
-                 out.column("sf").data<double>()[g] == 0.0 &&
-                 out.column("mf").is_null(g) && out.column("lf").is_null(g) &&
-                 out.column("hf").is_null(g);
-        }
-        bad += !ok;
-    }
+            return ok;
+        },
+        wrapped, bad);
     CHECK(bad == 0);
     CHECK(wrapped > 1000);
 }
@@ -421,21 +475,15 @@ TEST_CASE("group_by folds integer aggregates over many groups exactly") {
     // which are null, and the groups come out in the order the rows show them.
     constexpr std::int64_t N = 262144;
     constexpr std::int64_t KEYS = 112656;
-    std::mt19937_64 rng(5);
-    dstd::Vector<std::int64_t> key(N), iv(N);
-    dstd::Vector<std::uint8_t> valid((N + 7) / 8, 0);
-    for (std::int64_t i = 0; i < N; ++i) {
-        key[i] = static_cast<std::int64_t>(rng() % KEYS);
-        const auto m =
-            static_cast<std::int64_t>(rng() % (std::uint64_t{1} << 62));
-        iv[i] = (rng() & 1) ? m : -m;
-        if (rng() % 20)
-            valid[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
-    }
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"g", "i"});
-    df.columns.push_back(Series::flat_i64(key.data(), N));
-    df.columns.push_back(Series::flat_i64(iv.data(), N, valid.data()));
+    dstd::Vector<std::int64_t> iv(N);
+    const KeyedRows rows = make_keyed_rows(
+        5, N, KEYS,
+        [&](std::mt19937_64& rng, std::int64_t i) { iv[i] = wide_value(rng); });
+    const auto& key = rows.key;
+    const auto& valid = rows.valid;
+    DataFrame df =
+        test_types::frame({"g", "i"}, Series::flat_i64(key.data(), N),
+                          Series::flat_i64(iv.data(), N, valid.data()));
     const dstd::Vector<GroupAgg> aggs{
         GroupAgg{Agg::Sum, "i", "si"}, GroupAgg{Agg::Min, "i", "lo"},
         GroupAgg{Agg::Max, "i", "hi"}, GroupAgg{Agg::Count, "i", "n"}};
@@ -447,39 +495,34 @@ TEST_CASE("group_by folds integer aggregates over many groups exactly") {
     };
     dstd::HashMap<std::int64_t, Expect> expect;
     dstd::Vector<std::int64_t> first_seen;
-    for (std::int64_t i = 0; i < N; ++i) {
-        const auto [it, fresh] = expect.try_emplace(key[i]);
-        if (fresh) first_seen.push_back(key[i]);
-        Expect& e = it->second;
+    tally_groups(rows, expect, first_seen, [&](Expect& e, std::int64_t i) {
         ++e.rows;
-        if (!((valid[i >> 3] >> (i & 7)) & 1)) continue;
+        if (!((valid[i >> 3] >> (i & 7)) & 1)) return;
         e.si += iv[i];
         ++e.n;
         e.lo = std::min(e.lo, iv[i]);
         e.hi = std::max(e.hi, iv[i]);
-    }
+    });
     REQUIRE(out.num_rows() == static_cast<std::int64_t>(first_seen.size()));
     std::int64_t wrapped = 0, bad = 0;
-    for (std::int64_t g = 0; g < out.num_rows(); ++g) {
-        const Expect& e = expect[first_seen[static_cast<std::size_t>(g)]];
-        bool ok = out.column("g").data<std::int64_t>()[g] ==
-                  first_seen[static_cast<std::size_t>(g)];
-        const bool fits = e.si >= INT64_MIN && e.si <= INT64_MAX;
-        wrapped += !fits;
-        ok = ok && out.column("n").data<std::int64_t>()[g] == e.rows;
-        if (e.n == 0) {
-            ok = ok && out.column("lo").is_null(g) &&
-                 out.column("hi").is_null(g);
-        } else {
-            ok = ok && out.column("si").is_null(g) == !fits &&
-                 out.column("lo").data<std::int64_t>()[g] == e.lo &&
-                 out.column("hi").data<std::int64_t>()[g] == e.hi;
-            if (fits)
-                ok = ok && out.column("si").data<std::int64_t>()[g] ==
-                               static_cast<std::int64_t>(e.si);
-        }
-        bad += !ok;
-    }
+    check_groups(
+        out, expect, first_seen,
+        [&](const Expect& e, std::int64_t g, bool fits) {
+            bool ok = out.column("n").data<std::int64_t>()[g] == e.rows;
+            if (e.n == 0) {
+                ok = ok && out.column("lo").is_null(g) &&
+                     out.column("hi").is_null(g);
+            } else {
+                ok = ok && out.column("si").is_null(g) == !fits &&
+                     out.column("lo").data<std::int64_t>()[g] == e.lo &&
+                     out.column("hi").data<std::int64_t>()[g] == e.hi;
+                if (fits)
+                    ok = ok && out.column("si").data<std::int64_t>()[g] ==
+                                   static_cast<std::int64_t>(e.si);
+            }
+            return ok;
+        },
+        wrapped, bad);
     CHECK(bad == 0);
     CHECK(wrapped > 100);
 }
@@ -491,20 +534,16 @@ namespace {
 // to a tolerance where the lanes do, which associate differently.
 void check_float_sums(std::int64_t keys, bool exact) {
     constexpr std::int64_t N = 200000;
-    std::mt19937_64 rng(11);
-    dstd::Vector<std::int64_t> key(N);
     dstd::Vector<double> fv(N);
-    dstd::Vector<std::uint8_t> valid((N + 7) / 8, 0);
-    for (std::int64_t i = 0; i < N; ++i) {
-        key[i] = static_cast<std::int64_t>(rng() % keys);
-        fv[i] = static_cast<double>(rng() % 1000003) / 7.0 + 1e9;
-        if (rng() % 20)
-            valid[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
-    }
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"g", "f"});
-    df.columns.push_back(Series::flat_i64(key.data(), N));
-    df.columns.push_back(Series::flat_f64(fv.data(), N, valid.data()));
+    const KeyedRows rows =
+        make_keyed_rows(11, N, keys, [&](std::mt19937_64& rng, std::int64_t i) {
+            fv[i] = static_cast<double>(rng() % 1000003) / 7.0 + 1e9;
+        });
+    const auto& key = rows.key;
+    const auto& valid = rows.valid;
+    DataFrame df =
+        test_types::frame({"g", "f"}, Series::flat_i64(key.data(), N),
+                          Series::flat_f64(fv.data(), N, valid.data()));
     const dstd::Vector<GroupAgg> aggs{GroupAgg{Agg::Sum, "f", "sf"},
                                       GroupAgg{Agg::Count, "f", "n"}};
     DataFrame out = dftu_utils_test::ok(df.group_by("g", aggs));

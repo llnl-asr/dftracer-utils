@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/c_api_error.h>
+#include <dftracer/utils/dataframe/function_registry.h>
 #include <dftracer/utils/dataframe/internal/validate.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dataframe/udaf_registry.h>
@@ -8,34 +9,16 @@
 #include <dftracer/utils/dataframe/udf_support.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/error.h>
-#include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/lower.h>
 
 #include <cstdint>
-#include <mutex>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
 namespace {
 
 thread_local coro::CancelView t_cancel;
-
-struct Registry {
-    std::mutex mutex;
-    dstd::Vector<dstd::SharedPtr<const UdfRecord>> udfs;
-};
-
-Registry& registry() { return dstd::Singleton<Registry>::get(); }
-
-// The singleton lives to process exit, so an empty list gives back its
-// storage, or the exit check sees it as a leak.
-void erase_locked(Registry& reg,
-                  dstd::Vector<dstd::SharedPtr<const UdfRecord>>::iterator it) {
-    reg.udfs.erase(it);
-    if (reg.udfs.empty())
-        reg.udfs = dstd::Vector<dstd::SharedPtr<const UdfRecord>>();
-}
 
 bool is_name_part(dstd::StringView part) {
     if (part.empty() || dstd::is_ascii_digit(part.front())) return false;
@@ -133,80 +116,109 @@ dstd::Error call_error(dstd::StringView kind, dstd::StringView name,
                                                          step);
 }
 
-UdfRecord::UdfRecord(const dftu_udf_desc& desc, void* self,
-                     dstd::SharedPtr<const void> keep_alive)
-    : desc_(desc),
-      name_(desc.name),
-      self_(self),
-      keep_alive_(std::move(keep_alive)) {
-    desc_.name = name_.c_str();
+dstd::Result<Series> checked_result(dstd::StringView kind,
+                                    dstd::StringView name,
+                                    dstd::StringView step, dftu_status status,
+                                    const CallContext& ctx,
+                                    dftu_series* produced, std::int64_t rows,
+                                    TypeId result) {
+    Series out(produced);
+    if (status < 0)
+        return dstd::Unexpected(call_error(kind, name, step, status, ctx));
+    if (!out.valid())
+        return dstd::Unexpected(
+            dstd::Error::from_format<"{} '{}' {} returned no column">(
+                dstd::Condition::Internal, kind, name, step));
+    if (out.length() != rows || out.type() != result)
+        return dstd::Unexpected(dstd::Error::from_format<
+                                "{} '{}' {} returned {} rows of {}, not {} "
+                                "rows of {}">(
+            dstd::Condition::Internal, kind, name, step, out.length(),
+            type_name(out.type()), rows, type_name(result)));
+    if (auto checked = validate_if_checking(out); !checked)
+        return dstd::Unexpected(
+            dstd::Error::from_format<"{} '{}' {} returned a broken column: "
+                                     "{}">(dstd::Condition::Internal, kind,
+                                           name, step,
+                                           checked.error().message()));
+    return out;
 }
 
-UdfBinding::UdfBinding(UdfBinding&& other) noexcept
-    : udf_(std::move(other.udf_)),
-      bound_(other.bound_),
-      result_(std::move(other.result_)),
-      arg_count_(other.arg_count_) {
-    other.bound_ = nullptr;
-}
-
-UdfBinding::~UdfBinding() {
-    if (udf_ && bound_ != nullptr && udf_->desc_.free_bound != nullptr)
-        udf_->desc_.free_bound(bound_);
+dstd::Result<BoundCall> call_bind(
+    dstd::StringView kind, dstd::StringView name, std::int32_t min_args,
+    std::int32_t max_args, void* self, decltype(dftu_udf_desc::bind) bind,
+    decltype(dftu_udf_desc::free_bound) free_bound,
+    dstd::Span<const DataType> args,
+    dstd::Span<const dftu_scalar* const> consts, bool pad_consts) {
+    const auto n = static_cast<std::int64_t>(args.size());
+    if (n < min_args || n > max_args)
+        return dstd::Unexpected(
+            dstd::Error::from_format<"'{}' takes {} to {} arguments, got {}">(
+                dstd::Condition::InvalidArgument, name, min_args, max_args, n));
+    dstd::Vector<dftu_type_info> types;
+    dstd::Vector<const dftu_scalar*> no_consts;
+    types.reserve(args.size());
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (!takes_type(args[i].id))
+            return dstd::Unexpected(
+                dstd::Error::from_format<
+                    "'{}' argument {} is {}, which a {} does not take">(
+                    dstd::Condition::InvalidArgument, name, i + 1,
+                    type_name(args[i].id), kind));
+        types.push_back(
+            {sizeof(dftu_type_info), static_cast<dftu_dtype>(args[i].id)});
+    }
+    if (pad_consts) {
+        if (consts.empty())
+            no_consts.resize(args.size(), nullptr);
+        else if (consts.size() != args.size())
+            return dstd::Unexpected(dstd::Error::from_format<
+                                    "{} '{}' bound with {} constants for {} "
+                                    "arguments">(dstd::Condition::Internal,
+                                                 kind, name, consts.size(),
+                                                 args.size()));
+    }
+    CallContext ctx;
+    dftu_type_info out{sizeof(dftu_type_info), DFTU_TYPE_UNKNOWN};
+    void* bound = nullptr;
+    const dftu_status status = bind(
+        ctx.get(), self, types.data(), static_cast<std::uint32_t>(types.size()),
+        consts.empty() && pad_consts ? no_consts.data() : consts.data(), &out,
+        &bound);
+    if (status < 0)
+        return dstd::Unexpected(call_error(kind, name, "bind", status, ctx));
+    const auto result_id = static_cast<TypeId>(out.id);
+    if (!takes_type(result_id)) {
+        if (bound != nullptr && free_bound != nullptr) free_bound(bound);
+        return dstd::Unexpected(
+            dstd::Error::from_format<
+                "{} '{}' bind chose result type {}, which a {} does not give">(
+                dstd::Condition::InvalidArgument, kind, name,
+                static_cast<std::int32_t>(out.id), kind));
+    }
+    return BoundCall{bound, scalar(result_id),
+                     static_cast<std::uint32_t>(types.size())};
 }
 
 dstd::Result<UdfBinding> bind_udf(dstd::SharedPtr<const UdfRecord> udf,
                                   dstd::Span<const DataType> args,
                                   dstd::Span<const dftu_scalar* const> consts) {
     const UdfRecord& u = *udf;
-    const auto n = static_cast<std::int64_t>(args.size());
-    if (n < u.min_args() || n > u.max_args())
-        return dstd::Unexpected(
-            dstd::Error::from_format<"'{}' takes {} to {} arguments, got {}">(
-                dstd::Condition::InvalidArgument, u.name(), u.min_args(),
-                u.max_args(), n));
-    dstd::Vector<dftu_type_info> types;
-    types.reserve(args.size());
-    for (std::size_t i = 0; i < args.size(); ++i) {
-        if (!takes_type(args[i].id))
-            return dstd::Unexpected(
-                dstd::Error::from_format<
-                    "'{}' argument {} is {}, which a udf does "
-                    "not take">(dstd::Condition::InvalidArgument, u.name(),
-                                i + 1, type_name(args[i].id)));
-        types.push_back(
-            {sizeof(dftu_type_info), static_cast<dftu_dtype>(args[i].id)});
-    }
-    CallContext ctx;
-    dftu_type_info out{sizeof(dftu_type_info), DFTU_TYPE_UNKNOWN};
-    void* bound = nullptr;
-    const dftu_status status = u.desc_.bind(
-        ctx.get(), u.self_, types.data(),
-        static_cast<std::uint32_t>(types.size()), consts.data(), &out, &bound);
-    if (status < 0)
-        return dstd::Unexpected(
-            call_error("udf", u.name(), "bind", status, ctx));
-    const auto result_id = static_cast<TypeId>(out.id);
-    if (!takes_type(result_id)) {
-        if (bound != nullptr && u.desc_.free_bound != nullptr)
-            u.desc_.free_bound(bound);
-        return dstd::Unexpected(
-            dstd::Error::from_format<
-                "udf '{}' bind chose result type {}, which a "
-                "udf does not give">(dstd::Condition::InvalidArgument, u.name(),
-                                     static_cast<std::int32_t>(out.id)));
-    }
-    return UdfBinding(std::move(udf), bound, scalar(result_id),
-                      static_cast<std::uint32_t>(types.size()));
+    auto called =
+        call_bind("udf", u.name(), u.min_args(), u.max_args(), u.self(),
+                  u.desc().bind, u.desc().free_bound, args, consts, false);
+    if (!called) return dstd::Unexpected(std::move(called.error()));
+    return UdfBinding(std::move(udf), called->bound, std::move(called->result),
+                      called->arg_count);
 }
 
 dstd::Result<Series> UdfBinding::run(dstd::Span<const Series* const> args,
                                      std::int64_t rows) const {
-    const UdfRecord& u = *udf_;
-    if (args.size() != arg_count_)
+    const UdfRecord& u = udf();
+    if (args.size() != arg_count())
         return dstd::Unexpected(
             dstd::Error::from_format<"udf '{}' bound for {} arguments got {}">(
-                dstd::Condition::Internal, u.name(), arg_count_, args.size()));
+                dstd::Condition::Internal, u.name(), arg_count(), args.size()));
     if (t_cancel.requested())
         return dstd::Unexpected(dstd::Error::from_format<"udf '{}' cancelled">(
             dstd::Condition::Cancelled, u.name()));
@@ -221,27 +233,13 @@ dstd::Result<Series> UdfBinding::run(dstd::Span<const Series* const> args,
     CallContext ctx;
     dftu_series* produced = nullptr;
     const dftu_status status =
-        u.desc_.exec(ctx.get(), bound_, handles.data(),
-                     static_cast<std::uint32_t>(handles.size()),
-                     static_cast<std::uint64_t>(rows), &produced);
-    Series out(produced);
-    if (status < 0)
-        return dstd::Unexpected(
-            call_error("udf", u.name(), "exec", status, ctx));
-    if (!out.valid())
-        return dstd::Unexpected(
-            dstd::Error::from_format<"udf '{}' exec returned no column">(
-                dstd::Condition::Internal, u.name()));
-    if (out.length() != rows || out.type() != result_.id)
-        return dstd::Unexpected(dstd::Error::from_format<
-                                "udf '{}' exec returned {} rows of {}, not "
-                                "{} rows of {}">(
-            dstd::Condition::Internal, u.name(), out.length(),
-            type_name(out.type()), rows, type_name(result_.id)));
-    if (auto checked = validate_if_checking(out); !checked)
-        return dstd::Unexpected(dstd::Error::from_format<
-                                "udf '{}' exec returned a broken column: {}">(
-            dstd::Condition::Internal, u.name(), checked.error().message()));
+        u.desc().exec(ctx.get(), bound(), handles.data(),
+                      static_cast<std::uint32_t>(handles.size()),
+                      static_cast<std::uint64_t>(rows), &produced);
+    auto checked = checked_result("udf", u.name(), "exec", status, ctx,
+                                  produced, rows, result_type().id);
+    if (!checked) return checked.error();
+    Series out = std::move(*checked);
     if (u.is_null_aware()) return out;
     return mask_nulls(u, std::move(out), args, rows);
 }
@@ -276,33 +274,17 @@ dstd::Result<void> add_udf(const dftu_udf_desc& desc, void* self,
                 dstd::Condition::InvalidArgument, dstd::StringView(desc.name)));
     auto record =
         dstd::make_shared<const UdfRecord>(desc, self, std::move(keep_alive));
-    {
-        Registry& reg = registry();
-        std::lock_guard<std::mutex> lock(reg.mutex);
-        for (const auto& held : reg.udfs)
-            if (held->name() == record->name())
-                return dstd::Unexpected(
-                    dstd::Error::from_format<"udf '{}' is already registered">(
-                        dstd::Condition::InvalidArgument, record->name()));
-        reg.udfs.push_back(record);
-    }
+    if (!RecordList<UdfRecord>::add(record))
+        return dstd::Unexpected(
+            dstd::Error::from_format<"udf '{}' is already registered">(
+                dstd::Condition::InvalidArgument, record->name()));
     // The op registry lists the UDF so dftu_op_find sees the name. The op has
     // no function: a UDF runs through duql and expressions, which bind it.
     const dftu_op_desc op{record->name().data(),
                           DFTU_OP_SIG(SERIES, SERIES, NONE, NONE), nullptr};
     if (!register_op(op, dstd::SharedPtr<const void>(record))) {
-        dstd::SharedPtr<const UdfRecord> removed;
-        Registry& reg = registry();
-        {
-            std::lock_guard<std::mutex> lock(reg.mutex);
-            for (auto it = reg.udfs.begin(); it != reg.udfs.end(); ++it) {
-                if (*it == record) {
-                    removed = std::move(*it);
-                    erase_locked(reg, it);
-                    break;
-                }
-            }
-        }
+        const auto removed = RecordList<UdfRecord>::take(
+            [&](const UdfRecord& held) { return &held == record.get(); });
         return dstd::Unexpected(
             dstd::Error::from_format<"udf '{}' clashes with an op of the same "
                                      "name">(dstd::Condition::InvalidArgument,
@@ -312,36 +294,16 @@ dstd::Result<void> add_udf(const dftu_udf_desc& desc, void* self,
 }
 
 dstd::SharedPtr<const UdfRecord> find_udf(dstd::StringView name) {
-    Registry& reg = registry();
-    std::lock_guard<std::mutex> lock(reg.mutex);
-    for (const auto& held : reg.udfs)
-        if (held->name() == name) return held;
-    return nullptr;
+    return RecordList<UdfRecord>::find(name);
 }
 
 dstd::Vector<dstd::String> udf_names() {
-    Registry& reg = registry();
-    std::lock_guard<std::mutex> lock(reg.mutex);
-    dstd::Vector<dstd::String> out;
-    for (const auto& held : reg.udfs) out.emplace_back(held->name());
-    return out;
+    return RecordList<UdfRecord>::names();
 }
 
 bool unregister_udf(dstd::StringView name) {
-    // The last reference may drop the plugin library, so `removed` outlives
-    // the lock.
-    dstd::SharedPtr<const UdfRecord> removed;
-    {
-        Registry& reg = registry();
-        std::lock_guard<std::mutex> lock(reg.mutex);
-        for (auto it = reg.udfs.begin(); it != reg.udfs.end(); ++it) {
-            if ((*it)->name() == name) {
-                removed = std::move(*it);
-                erase_locked(reg, it);
-                break;
-            }
-        }
-    }
+    const auto removed = RecordList<UdfRecord>::take(
+        [&](const UdfRecord& held) { return held.name() == name; });
     if (removed == nullptr) return false;
     dftu_op_unregister(removed->name().data());
     return true;

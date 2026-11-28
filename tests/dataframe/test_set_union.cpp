@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/split_merge.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg_expr.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -19,6 +20,8 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using dftracer::utils::dataframe::test_types::accumulated_whole;
+using dftracer::utils::dataframe::test_types::merged_across_blob;
 
 namespace {
 
@@ -32,28 +35,28 @@ dstd::String refusal(const dstd::Result<DataFrame>& r) {
     return dstd::String(r.error().message());
 }
 
-// Group a (rows 0..1) and b (row 2) over the key column `keys`.
-dstd::Result<DataFrame> set_union_of(const Series& values,
-                                     dstd::Vector<dstd::StringView> keys) {
+// Group a (rows 0..1) and b (row 2) over the key column `keys`; `typed` picks
+// the typed form of the union.
+dstd::Result<DataFrame> union_over(const Series& values,
+                                   dstd::Vector<dstd::StringView> keys,
+                                   bool typed) {
     Series g = Series::strings(dstd::Span<const dstd::StringView>(keys));
     dstd::Vector<const Series*> inputs = {&g, &values};
     return dataframe::group_agg_expr(
         dataframe::expr_col(0),
         dftu_utils_test::span_of<dftracer::utils::dataframe::AggExprSpec>(
-            {dataframe::agg_set_union(dataframe::expr_col(1), "u")}),
+            {dataframe::agg_set_union(dataframe::expr_col(1), "u", typed)}),
         inputs, "g");
 }
 
-// The typed form over `values`: groups a (rows 0..1) and b (row 2).
+dstd::Result<DataFrame> set_union_of(const Series& values,
+                                     dstd::Vector<dstd::StringView> keys) {
+    return union_over(values, std::move(keys), false);
+}
+
 dstd::Result<DataFrame> typed_of(const Series& values,
                                  dstd::Vector<dstd::StringView> keys) {
-    Series g = Series::strings(dstd::Span<const dstd::StringView>(keys));
-    dstd::Vector<const Series*> inputs = {&g, &values};
-    return dataframe::group_agg_expr(
-        dataframe::expr_col(0),
-        dftu_utils_test::span_of<dftracer::utils::dataframe::AggExprSpec>(
-            {dataframe::agg_set_union(dataframe::expr_col(1), "u", true)}),
-        inputs, "g");
+    return union_over(values, std::move(keys), true);
 }
 
 // The elements of row `row` of a list column, via its offsets.
@@ -266,17 +269,8 @@ TEST_CASE("typed set_union merges with a serialized partial") {
     dstd::Vector<const Series*> vals{&val};
     dstd::Vector<dataframe::AggSpec> specs{
         {dataframe::AggOp::SetUnion, 0, "su", 1.0}};
-    auto a = dataframe::agg_new(specs);
-    dftu_utils_test::ok(dataframe::agg_accumulate(*a, key, vals, 0, 200));
-    auto b = dataframe::agg_new(specs);
-    dftu_utils_test::ok(dataframe::agg_accumulate(*b, key, vals, 200, 400));
-    auto b2 = dftu_utils_test::ok(
-        dataframe::agg_deserialize(dataframe::agg_serialize(*b)));
-    dataframe::agg_merge(*a, *b2);
-    DataFrame merged = dataframe::agg_finalize(*a, "k");
-    auto full = dataframe::agg_new(specs);
-    dftu_utils_test::ok(dataframe::agg_accumulate(*full, key, vals));
-    DataFrame direct = dataframe::agg_finalize(*full, "k");
+    DataFrame merged = merged_across_blob(specs, key, vals, 200, 400);
+    DataFrame direct = accumulated_whole(specs, key, vals);
     REQUIRE(merged.num_rows() == direct.num_rows());
     for (std::int64_t r = 0; r < merged.num_rows(); ++r) {
         merged.names[1] = dstd::SharedString{"u"};

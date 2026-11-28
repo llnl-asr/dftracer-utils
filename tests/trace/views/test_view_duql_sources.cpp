@@ -32,9 +32,7 @@ dstd::String write_records(TestEnvironment& env, dstd::StringView name,
         dftu_utils_test::FileOut o(plain);
         for (const auto& l : lines) o << l << "\n";
     }
-    const dstd::String gz = plain + ".gz";
-    dftu_utils_test::compress_file_to_gzip(plain, gz);
-    dstd::fs::remove(plain).discard();
+    const dstd::String gz = test_view_common::gzip_pfw(plain);
     dftu_utils_test::ok(
         dftu_utils_test::ok(
             trace::index::Indexer::open({dstd::String(dstd::StringView(gz))}))
@@ -42,36 +40,9 @@ dstd::String write_records(TestEnvironment& env, dstd::StringView name,
     return gz;
 }
 
-View view_of(dstd::CStringView gz) {
-    return View::from_file(
-        dstd::String(gz),
-        dstd::String(dstd::String(determine_index_path(gz, ""))));
-}
+using test_view_common::flat_frame;
 
-dataframe::DataFrame frame(const View& v) {
-    dataframe::DataFrame f = run(v.lazy().collect());
-    for (auto& c : f.columns)
-        if (!c.is_flat()) c = c.materialize();
-    return f;
-}
-
-dstd::String cell(const dataframe::DataFrame& f, std::int64_t r,
-                  dstd::StringView name) {
-    const auto i = bcol(f, name);
-    REQUIRE(i >= 0);
-    const auto& c = f.columns[static_cast<std::size_t>(i)];
-    if (c.is_null(r)) return "null";
-    if (c.type() == dataframe::TypeId::String) return bstr(f, r, name);
-    return dstd::to_string(static_cast<long long>(bnum(f, r, name)));
-}
-
-dstd::Vector<dstd::String> column(const dataframe::DataFrame& f,
-                                  dstd::StringView name) {
-    dstd::Vector<dstd::String> out;
-    for (std::int64_t r = 0; r < f.num_rows(); ++r)
-        out.push_back(cell(f, r, name));
-    return out;
-}
+using test_view_common::column_texts;
 
 dstd::String meta(dstd::StringView name, dstd::StringView value,
                   dstd::StringView key) {
@@ -105,6 +76,16 @@ dstd::String error_of(Fn&& fn) {
     return dstd::String(status.error().message());
 }
 
+void check_source(const View& v, dstd::StringView source,
+                  dstd::Vector<dstd::String> names,
+                  dstd::StringView column_name,
+                  dstd::Vector<dstd::String> values) {
+    const dataframe::DataFrame f =
+        flat_frame(v.duql(dstd::String("from ") + dstd::String(source)));
+    CHECK(dstd::to_strings(f.names) == names);
+    if (!column_name.empty()) CHECK(column_texts(f, column_name) == values);
+}
+
 }  // namespace
 
 TEST_SUITE("View duql sources") {
@@ -112,26 +93,19 @@ TEST_SUITE("View duql sources") {
         TestEnvironment env(10);
         const View v = view_of(write_records(env, "t", dftracer_lines()));
         const dataframe::DataFrame files =
-            frame(v.duql("from files | sort fhash"));
+            flat_frame(v.duql("from files | sort fhash"));
         CHECK(dstd::to_strings(files.names) ==
               dstd::Vector<dstd::String>{"fhash", "path"});
-        CHECK(column(files, "path") ==
+        CHECK(column_texts(files, "path") ==
               dstd::Vector<dstd::String>{"/data/a", "/data/b"});
-        const dataframe::DataFrame hosts = frame(v.duql("from hosts"));
-        CHECK(dstd::to_strings(hosts.names) ==
-              dstd::Vector<dstd::String>{"hhash", "name"});
-        CHECK(column(hosts, "name") == dstd::Vector<dstd::String>{"node1"});
-        const dataframe::DataFrame strings = frame(v.duql("from strings"));
-        CHECK(dstd::to_strings(strings.names) ==
-              dstd::Vector<dstd::String>{"shash", "value"});
-        const dataframe::DataFrame ranks = frame(v.duql("from ranks"));
-        CHECK(dstd::to_strings(ranks.names) ==
-              dstd::Vector<dstd::String>{"pid", "rank"});
-        CHECK(column(ranks, "rank") == dstd::Vector<dstd::String>{"3"});
+        check_source(v, "hosts", {"hhash", "name"}, "name", {"node1"});
+        check_source(v, "strings", {"shash", "value"}, "", {});
+        check_source(v, "ranks", {"pid", "rank"}, "rank", {"3"});
         // Metadata rows keep their args, which the index does not list.
         const dataframe::DataFrame pr =
-            frame(v.duql("from all | where name == \"PR\" | take 1"));
-        CHECK(column(pr, "args.value") == dstd::Vector<dstd::String>{"3"});
+            flat_frame(v.duql("from all | where name == \"PR\" | take 1"));
+        CHECK(column_texts(pr, "args.value") ==
+              dstd::Vector<dstd::String>{"3"});
     }
 
     TEST_CASE("files that share a missing index read a schema tree") {
@@ -158,36 +132,38 @@ TEST_SUITE("View duql sources") {
         CHECK(plan.find("from files (rows stored in the index)") !=
               dstd::String::npos);
         CHECK(plan.find("scan") == dstd::String::npos);
-        CHECK(frame(v.duql("from files")).num_rows() == 2);
+        CHECK(flat_frame(v.duql("from files")).num_rows() == 2);
     }
 
     TEST_CASE("arrows into source row sets") {
         TestEnvironment env(10);
         const View v = view_of(write_records(env, "t", dftracer_lines()));
-        const dataframe::DataFrame f = frame(
+        const dataframe::DataFrame f = flat_frame(
             v.duql(R"(where fhash -> files.path == "/data/a" | select ts)"));
-        CHECK(column(f, "ts") == dstd::Vector<dstd::String>{"10", "30"});
+        CHECK(column_texts(f, "ts") == dstd::Vector<dstd::String>{"10", "30"});
         CHECK(dftu_utils_test::ok(
                   v.explain_duql(R"(where fhash -> files.path == "/data/a")"))
                   .find("fhash in (keys of files) (pushed)") !=
               dstd::String::npos);
         const dataframe::DataFrame d =
-            frame(v.duql("where ph != 4 | derive p = fhash -> files.path,"
-                         " h = hhash -> hosts.name,"
-                         " c = exec_hash -> strings(shash).value"
-                         " | select ts, p, h, c"));
-        CHECK(column(d, "p") ==
+            flat_frame(v.duql("where ph != 4 | derive p = fhash -> files.path,"
+                              " h = hhash -> hosts.name,"
+                              " c = exec_hash -> strings(shash).value"
+                              " | select ts, p, h, c"));
+        CHECK(column_texts(d, "p") ==
               dstd::Vector<dstd::String>{"/data/a", "/data/b", "/data/a"});
-        CHECK(column(d, "h") ==
+        CHECK(column_texts(d, "h") ==
               dstd::Vector<dstd::String>{"node1", "node1", "node1"});
-        CHECK(column(d, "c") ==
+        CHECK(column_texts(d, "c") ==
               dstd::Vector<dstd::String>{"laghos", "null", "null"});
         // A row set column typed only by its data (an args value) keeps it.
-        CHECK(column(frame(v.duql("where ph != 4 | derive r = pid -> "
-                                  "ranks.rank | select r")),
-                     "r") == dstd::Vector<dstd::String>{"3", "3", "3"});
-        CHECK(column(frame(v.duql("from ranks | derive x = rank | select x")),
-                     "x") == dstd::Vector<dstd::String>{"3"});
+        CHECK(
+            column_texts(flat_frame(v.duql("where ph != 4 | derive r = pid -> "
+                                           "ranks.rank | select r")),
+                         "r") == dstd::Vector<dstd::String>{"3", "3", "3"});
+        CHECK(column_texts(
+                  flat_frame(v.duql("from ranks | derive x = rank | select x")),
+                  "x") == dstd::Vector<dstd::String>{"3"});
     }
 
     TEST_CASE("pushdown on and off give the same rows") {
@@ -205,11 +181,11 @@ TEST_SUITE("View duql sources") {
                 dstd::String("where (") + q + ") or ts < 0 | select ts";
             CHECK(dftu_utils_test::ok(v.explain_duql(off)).find("keys of") ==
                   dstd::String::npos);
-            CHECK(column(frame(v.duql(on)), "ts") ==
-                  column(frame(v.duql(off)), "ts"));
+            CHECK(column_texts(flat_frame(v.duql(on)), "ts") ==
+                  column_texts(flat_frame(v.duql(off)), "ts"));
         }
-        CHECK(column(
-                  frame(v.duql(
+        CHECK(column_texts(
+                  flat_frame(v.duql(
                       R"(where fhash -> files.path == "/data/a" | select ts)")),
                   "ts") == dstd::Vector<dstd::String>{"10", "30"});
     }
@@ -219,7 +195,7 @@ TEST_SUITE("View duql sources") {
         const View v = view_of(write_records(env, "t", dftracer_lines()));
         const dstd::String q =
             "def slow(t) = dur > t; where slow(1) | select ts";
-        CHECK(column(frame(v.duql(q)), "ts") ==
+        CHECK(column_texts(flat_frame(v.duql(q)), "ts") ==
               dstd::Vector<dstd::String>{"20", "30"});
         CHECK(dftu_utils_test::ok(v.explain_duql(q))
                   .find("scan filter: dur > 1 (pushed)") != dstd::String::npos);
@@ -234,11 +210,12 @@ TEST_SUITE("View duql sources") {
         }
         REQUIRE(dftracer::utils::duql::load_macros(path).has_value());
         const View v = view_of(write_records(env, "t", dftracer_lines()));
-        CHECK(column(frame(v.duql("where long_io(0.0015) | select ts")),
-                     "ts") == dstd::Vector<dstd::String>{"20", "30"});
-        CHECK(column(frame(v.duql("def ms(x) = x; where ms(dur) > 2"
-                                  " | select ts")),
-                     "ts") == dstd::Vector<dstd::String>{"30"});
+        CHECK(column_texts(
+                  flat_frame(v.duql("where long_io(0.0015) | select ts")),
+                  "ts") == dstd::Vector<dstd::String>{"20", "30"});
+        CHECK(column_texts(flat_frame(v.duql("def ms(x) = x; where ms(dur) > 2"
+                                             " | select ts")),
+                           "ts") == dstd::Vector<dstd::String>{"30"});
     }
 
     TEST_CASE("a macro file that is missing gives an error") {
@@ -258,26 +235,29 @@ TEST_SUITE("View duql sources") {
         const dstd::String hand =
             "where cat == \"POSIX\" | bucket 10us | agg { b = sum(dur) } | "
             "sort b";
-        const dataframe::DataFrame want = frame(v.duql(hand));
+        const dataframe::DataFrame want = flat_frame(v.duql(hand));
         REQUIRE(want.num_rows() == 3);
         const dataframe::DataFrame stage =
-            frame(v.duql(rate + "where ts > 0 | io_rate(10us) | sort b"));
+            flat_frame(v.duql(rate + "where ts > 0 | io_rate(10us) | sort b"));
         CHECK(stage.names == want.names);
-        CHECK(column(stage, "b") == column(want, "b"));
-        CHECK(column(stage, "bucket") == column(want, "bucket"));
+        CHECK(column_texts(stage, "b") == column_texts(want, "b"));
+        CHECK(column_texts(stage, "bucket") == column_texts(want, "bucket"));
 
         const dstd::String leading = rate + "io_rate(10us) | sort b";
-        CHECK(column(frame(v.duql(leading)), "b") == column(want, "b"));
+        CHECK(column_texts(flat_frame(v.duql(leading)), "b") ==
+              column_texts(want, "b"));
         const dstd::String pushed = "scan filter: cat == \"POSIX\" (pushed)";
         REQUIRE(dftu_utils_test::ok(v.explain_duql(hand)).find(pushed) !=
                 dstd::String::npos);
         CHECK(dftu_utils_test::ok(v.explain_duql(leading)).find(pushed) !=
               dstd::String::npos);
 
-        CHECK(column(frame(v.duql("def slow(t) = dur > t; slow(1) | select "
-                                  "ts")),
-                     "ts") ==
-              column(frame(v.duql("where dur > 1 | select ts")), "ts"));
+        CHECK(column_texts(
+                  flat_frame(v.duql("def slow(t) = dur > t; slow(1) | select "
+                                    "ts")),
+                  "ts") ==
+              column_texts(flat_frame(v.duql("where dur > 1 | select ts")),
+                           "ts"));
         CHECK(error_of([&] {
                   return v.duql(rate + "where io_rate(1ms)");
               }).find("is a pipeline; call it as a stage") !=
@@ -306,9 +286,10 @@ source: |
                                    R"({"status":503,"request_time":2.5})",
                                    R"({"status":404,"request_time":1.5})"}))
                 .record_schema("weblog2");
-        CHECK(column(frame(w.duql("where status > 0 | worst(300) | select "
-                                  "status")),
-                     "status") == dstd::Vector<dstd::String>{"503", "404"});
+        CHECK(column_texts(
+                  flat_frame(w.duql("where status > 0 | worst(300) | select "
+                                    "status")),
+                  "status") == dstd::Vector<dstd::String>{"503", "404"});
 
         const dstd::String path = env.dir() + "/pm.duql";
         {
@@ -318,15 +299,17 @@ source: |
         }
         REQUIRE(dftracer::utils::duql::load_macros(path).has_value());
         const View v = view_of(write_records(env, "t", dftracer_lines()));
-        const dataframe::DataFrame want = frame(v.duql(
+        const dataframe::DataFrame want = flat_frame(v.duql(
             "where cat == \"POSIX\" | bucket 10us | agg { b = sum(dur) } | "
             "sort b"));
-        CHECK(column(frame(v.duql("where ts > 0 | posix_rate(10us) | sort b")),
-                     "b") == column(want, "b"));
-        CHECK(column(frame(v.duql("def posix_rate(d) = where dur > 1 | "
-                                  "take 1; where ts > 0 | posix_rate(10us)"
-                                  " | select ts")),
-                     "ts") == dstd::Vector<dstd::String>{"20"});
+        CHECK(column_texts(flat_frame(v.duql(
+                               "where ts > 0 | posix_rate(10us) | sort b")),
+                           "b") == column_texts(want, "b"));
+        CHECK(column_texts(
+                  flat_frame(v.duql("def posix_rate(d) = where dur > 1 | "
+                                    "take 1; where ts > 0 | posix_rate(10us)"
+                                    " | select ts")),
+                  "ts") == dstd::Vector<dstd::String>{"20"});
     }
 
     TEST_CASE("a user schema's source") {
@@ -346,10 +329,11 @@ source: |
                                   {R"({"status":200,"request_time":0.5})",
                                    R"({"status":503,"request_time":2.5})",
                                    R"({"status":200,"request_time":1.5})"}));
-        CHECK(column(frame(v.duql("from slow | select status")), "status") ==
+        CHECK(column_texts(flat_frame(v.duql("from slow | select status")),
+                           "status") ==
               dstd::Vector<dstd::String>{"503", "200"});
-        CHECK(column(frame(v.duql("where failed() | select status")),
-                     "status") == dstd::Vector<dstd::String>{"503"});
+        CHECK(column_texts(flat_frame(v.duql("where failed() | select status")),
+                           "status") == dstd::Vector<dstd::String>{"503"});
     }
 
     TEST_CASE("sources that do not compile reject registration") {
@@ -375,24 +359,26 @@ source: |
                         .args_fallback);
         TestEnvironment env(10);
         const View d = view_of(write_records(env, "t", dftracer_lines()));
-        CHECK(column(frame(d.duql(R"(where fhash == "h2" | select ts)")),
-                     "ts") == dstd::Vector<dstd::String>{"20"});
+        CHECK(column_texts(
+                  flat_frame(d.duql(R"(where fhash == "h2" | select ts)")),
+                  "ts") == dstd::Vector<dstd::String>{"20"});
         const View g = view_of(write_records(env, "g",
                                              {R"({"k":1,"args":{"y":2}})",
                                               R"({"k":2,"args":{"y":3}})"}))
                            .record_schema("generic");
-        CHECK(frame(g.duql("where y == 2 | select k")).num_rows() == 0);
-        CHECK(column(frame(g.duql("where args.y == 2 | select k")), "k") ==
-              dstd::Vector<dstd::String>{"1"});
-        CHECK(frame(g.duql("where k > 0 | derive z = y | where z == 2"))
+        CHECK(flat_frame(g.duql("where y == 2 | select k")).num_rows() == 0);
+        CHECK(column_texts(flat_frame(g.duql("where args.y == 2 | select k")),
+                           "k") == dstd::Vector<dstd::String>{"1"});
+        CHECK(flat_frame(g.duql("where k > 0 | derive z = y | where z == 2"))
                   .num_rows() == 0);
         const View a = view_of(write_records(
             env, "a", {event(10, R"("y":2)"), event(20, R"("y":3)")}));
-        CHECK(column(frame(a.duql("where y == 2 | select ts")), "ts") ==
-              dstd::Vector<dstd::String>{"10"});
-        CHECK(column(frame(a.duql("where ts > 0 | derive z = y | where z == 3"
-                                  " | select ts")),
-                     "ts") == dstd::Vector<dstd::String>{"20"});
+        CHECK(column_texts(flat_frame(a.duql("where y == 2 | select ts")),
+                           "ts") == dstd::Vector<dstd::String>{"10"});
+        CHECK(column_texts(
+                  flat_frame(a.duql("where ts > 0 | derive z = y | where z == 3"
+                                    " | select ts")),
+                  "ts") == dstd::Vector<dstd::String>{"20"});
     }
 
     TEST_CASE("a let cannot take a row set's name") {

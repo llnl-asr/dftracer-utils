@@ -133,6 +133,9 @@ struct IndexAccess {
     static void fail(FileBuild& build,
                      const dftracer::utils::store::NamespaceSpec& spec,
                      std::uint64_t params_hash);
+    static void settle(FileBuild& build,
+                       const dftracer::utils::store::NamespaceSpec& spec,
+                       std::uint64_t params_hash, bool failed);
     static void record_error(FileBuild& build, dstd::Error error);
     static void drop_unwritten(
         FileBuild& build,

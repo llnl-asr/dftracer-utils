@@ -12,6 +12,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/cache/lookup_store.h>
 #include <dftracer/utils/trace/index/plan/rowsets.h>
+#include <dftracer/utils/trace/views/stream_rows.h>
 #include <dftracer/utils/trace/views/view_duql_internal.h>
 
 #include <algorithm>
@@ -99,6 +100,20 @@ void persist(const CacheKey& key,
     (void)trace::index::cache::persist_lookup(*db, key.sig, *bytes);
 }
 
+// The frame in `slot`, computed once under `mu`.
+template <class Compute>
+dstd::Result<dstd::SharedPtr<const dataframe::DataFrame>> cached(
+    std::mutex& mu, dstd::SharedPtr<const dataframe::DataFrame>& slot,
+    Compute compute) {
+    const std::lock_guard<std::mutex> lock(mu);
+    if (!slot) {
+        auto rows = compute();
+        if (!rows) return rows.error();
+        slot = std::move(*rows);
+    }
+    return slot;
+}
+
 }  // namespace
 
 Sides::Sides(duql::Program p)
@@ -115,13 +130,7 @@ Sides::Sides(duql::Program p)
 
 dstd::Result<dstd::SharedPtr<const dataframe::DataFrame>> Sides::frame(
     std::size_t i) {
-    const std::lock_guard<std::mutex> lock(frame_mu_[i]);
-    if (!frames_[i]) {
-        auto rows = run(i);
-        if (!rows) return rows.error();
-        frames_[i] = std::move(*rows);
-    }
-    return frames_[i];
+    return cached(frame_mu_[i], frames_[i], [&] { return run(i); });
 }
 
 dstd::Result<dstd::SharedPtr<const dataframe::DataFrame>> Sides::probe(
@@ -135,13 +144,8 @@ dstd::Result<dstd::SharedPtr<const dataframe::DataFrame>> Sides::probe(
 
 dstd::Result<dstd::SharedPtr<const dataframe::DataFrame>> Sides::key_frame(
     std::size_t i) {
-    const std::lock_guard<std::mutex> lock(key_frame_mu_[i]);
-    if (!key_frames_[i]) {
-        auto rows = distinct(i);
-        if (!rows) return rows.error();
-        key_frames_[i] = std::move(*rows);
-    }
-    return key_frames_[i];
+    return cached(key_frame_mu_[i], key_frames_[i],
+                  [&] { return distinct(i); });
 }
 
 dstd::Result<Pushdown> Sides::prepare(const duql::Pipeline& p) {
@@ -351,14 +355,10 @@ class SideSource final : public dataframe::Source {
                 f.names = (*frame)->names;
                 for (const auto& c : (*frame)->columns)
                     f.columns.push_back(c.share());
-                if (!projection_.empty()) {
-                    auto selected = f.select(projection_);
-                    if (!selected) co_return selected.error();
-                    f = std::move(*selected);
-                }
-                auto scanned = dataframe::InMemorySource(std::move(f)).scan({});
+                auto scanned =
+                    detail::scan_projected(std::move(f), projection_);
                 if (!scanned) co_return scanned.error();
-                rows_ = std::move(scanned->cursor);
+                rows_ = std::move(*scanned);
             }
             auto next_task = rows_->next(max_rows);
             co_return co_await std::move(next_task);

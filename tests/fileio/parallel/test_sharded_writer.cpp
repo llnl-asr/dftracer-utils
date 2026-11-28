@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <dftracer/utils/coro/task.h>
-#include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
-#include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/fileio/parallel/parallel_writer.h>
-#include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
-#include <task_result.h>
-#include <testing_utilities.h>
+#include <fileio/parallel/writer_support.h>
 
 #include <cstdio>
 
@@ -20,20 +13,15 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::coro;
 using namespace dftracer::utils::fileio::parallel;
 
+using writer_test::chunk;
+using writer_test::footer;
+using writer_test::header;
+using writer_test::run_writes;
+using writer_test::sv;
+using writer_test::tmp_path;
+using writer_test::Write;
+
 namespace {
-
-dstd::String tmp_path(dstd::StringView name) {
-    return dstd::String(
-        dftu_utils_test::make_unique_test_path(dstd::String(name)).str());
-}
-
-dstd::String read_all(dstd::StringView path) {
-    return dstd::fs::read_file(dstd::PathView(path)).value_or(dstd::String());
-}
-
-dstd::ByteView sv(dstd::StringView s) {
-    return dstd::ByteView(s.data(), s.size());
-}
 
 void cleanup(dstd::Span<const dstd::String> paths) {
     for (const auto& p : paths) std::remove(p.c_str());
@@ -48,37 +36,21 @@ TEST_CASE("ShardedWriter - one shard per worker with header/footer placement") {
                                            dstd::fmt<"{}.shard_2">(base)};
     cleanup(expected);
 
-    Runtime runtime(2);
     dstd::Vector<dstd::String> paths;
-    auto task = [&]() -> CoroTask<int> {
-        auto w = make_sharded_writer();
-        auto open_result =
-            co_await w->open(dstd::String(base), 3, false, nullptr);
-        if (open_result != 0) co_return 1;
-        auto write_header_result = co_await w->write_header(sv("HDR\n"));
-        if (write_header_result != 0) co_return 2;
-        auto write_chunk_result = co_await w->write_chunk(0, sv("A\n"));
-        if (write_chunk_result != 0) co_return 3;
-        auto write_chunk_result2 = co_await w->write_chunk(1, sv("B\n"));
-        if (write_chunk_result2 != 0) co_return 4;
-        auto write_chunk_result3 = co_await w->write_chunk(2, sv("C\n"));
-        if (write_chunk_result3 != 0) co_return 5;
-        auto write_footer_result = co_await w->write_footer(sv("END\n"));
-        if (write_footer_result != 0) co_return 6;
-        paths = w->output_paths();
-        auto close_result = co_await w->close();
-        if (close_result != 0) co_return 7;
-        co_return 0;
-    };
-    CHECK(dftu_utils_test::ok(runtime.submit(task(), "sharded_basic").get()) ==
-          0);
+    const Write writes[] = {header(sv("HDR\n")), chunk(0, sv("A\n")),
+                            chunk(1, sv("B\n")), chunk(2, sv("C\n")),
+                            footer(sv("END\n"))};
+    CHECK(run_writes(make_sharded_writer, base, {.workers = 3, .paths = &paths},
+                     writes, "sharded_basic") == 0);
 
     REQUIRE(paths.size() == 3);
     CHECK(paths == expected);
 
-    CHECK(read_all(paths[0]) == "HDR\nA\n");  // header + worker 0
-    CHECK(read_all(paths[1]) == "B\n");
-    CHECK(read_all(paths[2]) == "C\nEND\n");  // worker 2 + footer
+    CHECK(dftu_utils_test::read_text(paths[0]) ==
+          "HDR\nA\n");  // header + worker 0
+    CHECK(dftu_utils_test::read_text(paths[1]) == "B\n");
+    CHECK(dftu_utils_test::read_text(paths[2]) ==
+          "C\nEND\n");  // worker 2 + footer
 
     cleanup(expected);
 }
@@ -89,23 +61,11 @@ TEST_CASE("ShardedWriter - gzip_extension appends .gz to shard names") {
                                            dstd::fmt<"{}.shard_1.gz">(base)};
     cleanup(expected);
 
-    Runtime runtime(2);
     dstd::Vector<dstd::String> paths;
-    auto task = [&]() -> CoroTask<int> {
-        auto w = make_sharded_writer();
-        auto open_result =
-            co_await w->open(dstd::String(base), 2, true, nullptr);
-        if (open_result != 0) co_return 1;
-        auto write_chunk_result = co_await w->write_chunk(0, sv("X"));
-        if (write_chunk_result != 0) co_return 2;
-        auto write_chunk_result2 = co_await w->write_chunk(1, sv("Y"));
-        if (write_chunk_result2 != 0) co_return 3;
-        paths = w->output_paths();
-        auto close_result = co_await w->close();
-        if (close_result != 0) co_return 4;
-        co_return 0;
-    };
-    CHECK(dftu_utils_test::ok(runtime.submit(task(), "sharded_gz").get()) == 0);
+    const Write writes[] = {chunk(0, sv("X")), chunk(1, sv("Y"))};
+    CHECK(run_writes(make_sharded_writer, base,
+                     {.workers = 2, .gzip = true, .paths = &paths}, writes,
+                     "sharded_gz") == 0);
     CHECK(paths == expected);
     for (const auto& p : expected) CHECK(dstd::fs::exists(p).value());
     cleanup(expected);

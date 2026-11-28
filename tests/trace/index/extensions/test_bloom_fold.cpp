@@ -29,6 +29,7 @@
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
+#include <trace/views/fold_event_helpers.h>
 #include <trace/views/test_view_common.h>
 
 #include <algorithm>
@@ -48,18 +49,9 @@ using namespace test_view_common;
 using namespace dftracer::utils::trace::views::detail;
 using namespace dftracer::utils::trace::index::build;
 using namespace dftracer::utils::trace::index::extensions;
+using namespace fold_event_helpers;
 
 namespace {
-
-FoldEvent extract_fold_event(simdjson::dom::element root,
-                             dstd::StringIntern& intern, bool needs_args,
-                             const dstd::Vector<dstd::String>* extra = nullptr,
-                             bool capture_schema = false) {
-    FoldEvent ev;
-    extract_fold_event_into(ev, root, intern, needs_args, extra,
-                            capture_schema);
-    return ev;
-}
 
 dstd::String create_bloom_trace(TestEnvironment& env, int n,
                                 std::size_t member_bytes) {
@@ -94,10 +86,9 @@ dftracer::utils::trace::index::FileBuild rebuild_file(
     return std::move(*build);
 }
 
-bool file_bloom_contains(
-    const dftracer::utils::trace::index::Snapshot& snapshot,
-    const dftracer::utils::trace::index::FileRef& file, dstd::StringView dim,
-    dstd::StringView value) {
+auto file_bloom(const dftracer::utils::trace::index::Snapshot& snapshot,
+                const dftracer::utils::trace::index::FileRef& file,
+                dstd::StringView dim) {
     auto fb =
         dftu_utils_test::index_take(dftracer::utils::trace::index::path_file(
             snapshot, file,
@@ -106,27 +97,42 @@ bool file_bloom_contains(
     auto bloom = dftracer::utils::trace::index::extensions::kinds::decode_bloom(
         dstd::StringView(fb->data(), fb->size()));
     REQUIRE(bloom.has_value());
-    return bloom->possibly_contains(value);
+    return std::move(*bloom);
+}
+
+bool file_bloom_contains(
+    const dftracer::utils::trace::index::Snapshot& snapshot,
+    const dftracer::utils::trace::index::FileRef& file, dstd::StringView dim,
+    dstd::StringView value) {
+    return file_bloom(snapshot, file, dim).possibly_contains(value);
 }
 
 bool file_bloom_contains_hashed(
     const dftracer::utils::trace::index::Snapshot& snapshot,
     const dftracer::utils::trace::index::FileRef& file, dstd::StringView dim,
     std::uint64_t value_hash) {
-    auto fb =
-        dftu_utils_test::index_take(dftracer::utils::trace::index::path_file(
-            snapshot, file,
-            dftracer::utils::trace::index::store::IndexExtension::Bloom, dim));
-    REQUIRE(fb.has_value());
-    auto bloom = dftracer::utils::trace::index::extensions::kinds::decode_bloom(
-        dstd::StringView(fb->data(), fb->size()));
-    REQUIRE(bloom.has_value());
-    return bloom->possibly_contains_hashed(value_hash);
+    return file_bloom(snapshot, file, dim).possibly_contains_hashed(value_hash);
 }
 
-dstd::String padded(dstd::String s) {
-    s.resize(s.size() + simdjson::SIMDJSON_PADDING, '\0');
-    return s;
+// Exports `gz` through its index; a non-empty `filter` makes the export
+// filtered, so it builds the members but attaches no index fold.
+void export_json(dstd::CStringView gz, dstd::CStringView index_path,
+                 dstd::StringView filter = {}) {
+    StringSink s;
+    View v = View::from_file(dstd::String(gz), dstd::String(index_path));
+    if (!filter.empty()) v = v.duql(filter);
+    dftu_utils_test::ok(v.sink_json(s).get());
+}
+
+// Writes both folds into a rebuild of `gz` and commits it.
+void write_folds_and_commit(BloomFold& bloom, RowSetFold& dict,
+                            dstd::CStringView gz,
+                            dstd::CStringView index_path) {
+    const auto logical = fileio::get_logical_path(gz);
+    auto build = rebuild_file(index_path, logical);
+    dftu_utils_test::ok(bloom.write(build));
+    dftu_utils_test::ok(dict.write(build));
+    REQUIRE(build.commit().get());
 }
 
 dstd::Vector<dftracer::utils::trace::index::IndexedRowSet> dftracer_rowsets() {
@@ -153,6 +159,17 @@ dstd::String stored_path(
     return {};
 }
 
+// The read-back checks both fold tests share: the names and the fhash the
+// bloom holds and the path the files row set stores.
+void check_read_back(dstd::CStringView index_path, dstd::CStringView gz) {
+    const auto rd = dftu_utils_test::index_snapshot(index_path);
+    const auto rfile = dftu_utils_test::require_indexed_file(rd, gz);
+    CHECK(file_bloom_contains(rd, rfile, "name", "read"));
+    CHECK(file_bloom_contains(rd, rfile, "name", "write"));
+    CHECK(file_bloom_contains(rd, rfile, "fhash", "fh1"));
+    CHECK(stored_path(rd, rfile, "fh1") == "/data/a.bin");
+}
+
 // Registers the fold's file, since a reader sees a file only through its
 // Members copy, and starts the build the fold writes into. The build must
 // exist before the fold spills: its commit publishes the record the tier
@@ -166,20 +183,6 @@ dftracer::utils::trace::index::FileBuild start_build(dstd::CStringView root) {
     auto build = index->build("f.pfw.gz", {});
     REQUIRE(build);
     return std::move(*build);
-}
-
-dstd::Vector<FoldEvent> events_of(dstd::Span<const dstd::String> lines,
-                                  dstd::StringIntern& intern) {
-    dstd::Vector<FoldEvent> out;
-    out.reserve(lines.size());
-    simdjson::dom::parser parser;
-    for (const auto& l : lines) {
-        dstd::String buf = padded(l);
-        auto doc = parser.parse(buf.data(), l.size(), false);
-        REQUIRE_FALSE(doc.error());
-        out.push_back(extract_fold_event(doc.value_unsafe(), intern, true));
-    }
-    return out;
 }
 
 }  // namespace
@@ -283,13 +286,7 @@ TEST_SUITE("BloomFold") {
         REQUIRE(env.is_valid());
         dstd::String gz = create_bloom_trace(env, 60, /*member_bytes=*/900);
         dstd::String index_path = dstd::String(determine_index_path(gz, ""));
-        {
-            StringSink s;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(index_path))
-                    .sink_json(s)
-                    .get());
-        }
+        export_json(gz, index_path);
 
         const auto snapshot = dftu_utils_test::index_snapshot(index_path);
         const auto file = dftu_utils_test::require_indexed_file(snapshot, gz);
@@ -332,12 +329,7 @@ TEST_SUITE("BloomFold") {
         {
             // A filtered export builds the members but attaches no index fold,
             // so the index starts without a bloom for the fold to establish.
-            StringSink s;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(index_path))
-                    .duql(R"(cat == "POSIX")")
-                    .sink_json(s)
-                    .get());
+            export_json(gz, index_path, R"(cat == "POSIX")");
             const auto snapshot = dftu_utils_test::index_snapshot(index_path);
             REQUIRE_FALSE(dftu_utils_test::pruning_tier_current(
                 snapshot, dftu_utils_test::require_indexed_file(snapshot, gz)));
@@ -395,14 +387,7 @@ TEST_SUITE("BloomFold") {
         REQUIRE(env.is_valid());
         dstd::String gz = create_bloom_trace(env, 20, /*member_bytes=*/2000);
         dstd::String index_path = dstd::String(determine_index_path(gz, ""));
-        {
-            StringSink s;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(index_path))
-                    .duql(R"(cat == "POSIX")")
-                    .sink_json(s)
-                    .get());
-        }
+        export_json(gz, index_path, R"(cat == "POSIX")");
 
         ScanUnit unit;
         unit.file_path = gz;
@@ -424,20 +409,9 @@ TEST_SUITE("BloomFold") {
         bloom.seal_unit(unit);
         dict.seal_unit(unit);
 
-        {
-            const auto logical = fileio::get_logical_path(gz);
-            auto build = rebuild_file(index_path, logical);
-            dftu_utils_test::ok(bloom.write(build));
-            dftu_utils_test::ok(dict.write(build));
-            REQUIRE(build.commit().get());
-        }
+        write_folds_and_commit(bloom, dict, gz, index_path);
 
-        const auto rd = dftu_utils_test::index_snapshot(index_path);
-        const auto rfile = dftu_utils_test::require_indexed_file(rd, gz);
-        CHECK(file_bloom_contains(rd, rfile, "name", "read"));
-        CHECK(file_bloom_contains(rd, rfile, "name", "write"));
-        CHECK(file_bloom_contains(rd, rfile, "fhash", "fh1"));
-        CHECK(stored_path(rd, rfile, "fh1") == "/data/a.bin");
+        check_read_back(index_path, gz);
     }
 
     // IndexFoldDriver parses member plaintext into the folds. Feeding it split
@@ -448,14 +422,7 @@ TEST_SUITE("BloomFold") {
         REQUIRE(env.is_valid());
         dstd::String gz = create_bloom_trace(env, 20, /*member_bytes=*/2000);
         dstd::String index_path = dstd::String(determine_index_path(gz, ""));
-        {
-            StringSink s;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(index_path))
-                    .duql(R"(cat == "POSIX")")
-                    .sink_json(s)
-                    .get());
-        }
+        export_json(gz, index_path, R"(cat == "POSIX")");
 
         dstd::String text =
             dstd::String(
@@ -480,23 +447,14 @@ TEST_SUITE("BloomFold") {
             drv.on_chunk(dstd::StringView(text).substr(half), /*cp=*/0).get());
         drv.seal();
 
-        {
-            const auto logical = fileio::get_logical_path(gz);
-            auto build = rebuild_file(index_path, logical);
-            dftu_utils_test::ok(bloom.write(build));
-            dftu_utils_test::ok(dict.write(build));
-            REQUIRE(build.commit().get());
-        }
+        write_folds_and_commit(bloom, dict, gz, index_path);
 
-        const auto rd = dftu_utils_test::index_snapshot(index_path);
-        const auto rfile = dftu_utils_test::require_indexed_file(rd, gz);
         // All three events survived the seam: both names, both cats, the fhash,
         // and the FH row of the files row set.
-        CHECK(file_bloom_contains(rd, rfile, "name", "read"));
-        CHECK(file_bloom_contains(rd, rfile, "name", "write"));
-        CHECK(file_bloom_contains(rd, rfile, "cat", "STDIO"));
-        CHECK(file_bloom_contains(rd, rfile, "fhash", "fh1"));
-        CHECK(stored_path(rd, rfile, "fh1") == "/data/a.bin");
+        check_read_back(index_path, gz);
+        const auto rd = dftu_utils_test::index_snapshot(index_path);
+        CHECK(file_bloom_contains(
+            rd, dftu_utils_test::require_indexed_file(rd, gz), "cat", "STDIO"));
     }
 
     // Schemaless column harvest: nested-object and array args surface as dotted
@@ -525,13 +483,7 @@ TEST_SUITE("BloomFold") {
         dftu_utils_test::compress_file_to_gzip(pfw, gz);
         dstd::fs::remove(pfw).discard();
         dstd::String index_path = dstd::String(determine_index_path(gz, ""));
-        {
-            StringSink s;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(index_path))
-                    .sink_json(s)
-                    .get());
-        }
+        export_json(gz, index_path);
 
         View v = View::from_file(dstd::String(gz), dstd::String(index_path));
         auto cols = dftu_utils_test::ok(v.columns());
@@ -539,25 +491,19 @@ TEST_SUITE("BloomFold") {
             return std::find(cols.begin(), cols.end(), dstd::String(c)) !=
                    cols.end();
         };
-        // Base axis fields.
-        CHECK(has("pid"));
-        CHECK(has("tid"));
-        CHECK(has("ts"));
-        CHECK(has("dur"));
-        // Top-level + flat args.
-        CHECK(has("name"));
-        CHECK(has("cat"));
-        CHECK(has("hostname"));
-        CHECK(has("size"));
-        CHECK(has("rate"));
-        // Nested object -> dotted leaves; array -> one leaf per element.
-        CHECK(has("pos.x"));
-        CHECK(has("pos.y"));
-        CHECK(has("tags.0"));
-        CHECK(has("tags.1"));
-        // Lifted hashes; their names are arrows into the row sets.
-        CHECK(has("fhash"));
-        CHECK(has("hhash"));
+        const dstd::StringView expected[] = {
+            // Base axis fields.
+            "pid", "tid", "ts", "dur",
+            // Top-level + flat args.
+            "name", "cat", "hostname", "size", "rate",
+            // Nested object -> dotted leaves; array -> one leaf per element.
+            "pos.x", "pos.y", "tags.0", "tags.1",
+            // Lifted hashes; their names are arrows into the row sets.
+            "fhash", "hhash"};
+        for (const auto c : expected) {
+            CAPTURE(c);
+            CHECK(has(c));
+        }
         CHECK_FALSE(has("resolved.fhash.path"));
 
         dstd::HashMap<dstd::String, dstd::String> ty;

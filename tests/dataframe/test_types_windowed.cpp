@@ -4,11 +4,13 @@
 
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 
 // Windowed/statistical kernel coverage (rolling, ewm, cut/qcut, moments,
 // quantile) for the non-native-constructor logical types, mirroring
 // test_types_matrix.cpp's default-less is_audited() switch.
 #include <dataframe/builders_types.h>
+#include <dataframe/type_matrix_rows.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/scalar.h>
@@ -23,55 +25,11 @@ using namespace dftracer::utils::dataframe::test_types;
 
 namespace {
 
-enum class Support {
-    Computes,
-    Refuses,
-};
-
-constexpr Support C = Support::Computes;
-constexpr Support R = Support::Refuses;
-
 struct TypeRow {
     TypeId id;
     Series (*build)();
     Support support;
 };
-
-Series build_float16() {
-    return make_float16(
-        dftu_utils_test::span_of<float>({3.0f, 1.0f, 2.0f, 1.0f}));
-}
-Series build_decimal128() {
-    return make_decimal128(
-        dftu_utils_test::span_of<std::int64_t>({300, 100, 200, 100}));
-}
-Series build_decimal256() {
-    return make_decimal256(
-        dftu_utils_test::span_of<std::int64_t>({300, 100, 200, 100}));
-}
-Series build_fixed_size_binary() {
-    return make_fixed_size_binary(dftu_utils_test::span_of<dstd::String>(
-                                      {"cccc", "aaaa", "bbbb", "aaaa"}),
-                                  4);
-}
-Series build_large_string() { return make_large_utf8({"c", "a", "b", "a"}); }
-Series build_large_binary() { return make_large_binary({"c", "a", "b", "a"}); }
-Series build_large_list() {
-    return make_large_list_i64(
-        dftu_utils_test::span_of<dstd::Vector<std::int64_t>>(
-            {{3}, {1}, {2}, {1}}));
-}
-Series build_fixed_size_list() {
-    return make_fixed_size_list_i64(
-        dftu_utils_test::span_of<dstd::Vector<std::int64_t>>(
-            {{3, 3}, {1, 1}, {2, 2}, {1, 1}}));
-}
-Series build_map() {
-    return make_map_string_i64(
-        dftu_utils_test::span_of<
-            dstd::Vector<dstd::Pair<dstd::String, std::int64_t>>>(
-            {{{"c", 3}}, {{"a", 1}}, {{"b", 2}}, {{"a", 1}}}));
-}
 
 // Decimal128/256 use scale 0, so their stored values are {300,100,200,100},
 // not {3,1,2,1}: every expectation below is scaled by this factor.
@@ -89,64 +47,30 @@ const TypeRow TYPE_ROWS[] = {
     {TypeId::Map, build_map, R},
 };
 
-constexpr bool is_audited(TypeId t) {
-    switch (t) {
-        case TypeId::Float16:
-        case TypeId::Decimal128:
-        case TypeId::Decimal256:
-        case TypeId::FixedSizeBinary:
-        case TypeId::LargeString:
-        case TypeId::LargeBinary:
-        case TypeId::LargeList:
-        case TypeId::FixedSizeList:
-        case TypeId::Map:
-            return true;
-        case TypeId::Unknown:
-        case TypeId::Bool:
-        case TypeId::Int8:
-        case TypeId::Int16:
-        case TypeId::Int32:
-        case TypeId::Int64:
-        case TypeId::Uint8:
-        case TypeId::Uint16:
-        case TypeId::Uint32:
-        case TypeId::Uint64:
-        case TypeId::Float32:
-        case TypeId::Float64:
-        case TypeId::String:
-        case TypeId::Binary:
-        case TypeId::List:
-        case TypeId::Struct:
-        case TypeId::Date32:
-        case TypeId::Date64:
-        case TypeId::Time32:
-        case TypeId::Time64:
-        case TypeId::Timestamp:
-        case TypeId::Duration:
-            return false;
-    }
-    return false;
-}
-
 double scale(TypeId t) {
     return (t == TypeId::Decimal128 || t == TypeId::Decimal256) ? DECIMAL_SCALE
                                                                 : 1.0;
+}
+
+// Rows first, first + 1, ... of the Float64 series `x` are `want * k`. With
+// `check_valid`, `x` must also be valid.
+void check_scaled(const Series& x, std::size_t first, double k,
+                  std::initializer_list<double> want, bool check_valid = true) {
+    if (check_valid) REQUIRE(x.valid());
+    const double* d = x.data<double>();
+    REQUIRE(d != nullptr);
+    std::size_t at = first;
+    for (const double w : want) {
+        CHECK(d[at] == doctest::Approx(w * k));
+        ++at;
+    }
 }
 
 }  // namespace
 
 TEST_SUITE("dataframe_types_windowed") {
     TEST_CASE("every audited TypeId has a matrix row") {
-        for (std::int32_t code = 0;
-             code <= static_cast<std::int32_t>(TypeId::Map); ++code) {
-            const TypeId t = static_cast<TypeId>(code);
-            if (!is_audited(t)) continue;
-            bool found = false;
-            for (const TypeRow& row : TYPE_ROWS)
-                if (row.id == t) found = true;
-            INFO("no TYPE_ROWS entry for ", type_name(t));
-            CHECK(found);
-        }
+        check_every_audited_type_has_row(TYPE_ROWS);
     }
 
     TEST_CASE("variance, stddev, skewness, kurtosis") {
@@ -206,26 +130,10 @@ TEST_SUITE("dataframe_types_windowed") {
             REQUIRE(sum.valid());
             REQUIRE(sum.length() == 4);
             CHECK(sum.is_null(0));
-            const double* sd = sum.data<double>();
-            REQUIRE(sd != nullptr);
-            CHECK(sd[1] == doctest::Approx(4.0 * k));
-            CHECK(sd[2] == doctest::Approx(3.0 * k));
-            CHECK(sd[3] == doctest::Approx(3.0 * k));
-            const double* md = mean.data<double>();
-            REQUIRE(md != nullptr);
-            CHECK(md[1] == doctest::Approx(2.0 * k));
-            CHECK(md[2] == doctest::Approx(1.5 * k));
-            CHECK(md[3] == doctest::Approx(1.5 * k));
-            const double* lod = lo.data<double>();
-            REQUIRE(lod != nullptr);
-            CHECK(lod[1] == doctest::Approx(1.0 * k));
-            CHECK(lod[2] == doctest::Approx(1.0 * k));
-            CHECK(lod[3] == doctest::Approx(1.0 * k));
-            const double* hid = hi.data<double>();
-            REQUIRE(hid != nullptr);
-            CHECK(hid[1] == doctest::Approx(3.0 * k));
-            CHECK(hid[2] == doctest::Approx(2.0 * k));
-            CHECK(hid[3] == doctest::Approx(2.0 * k));
+            check_scaled(sum, 1, k, {4.0, 3.0, 3.0}, false);
+            check_scaled(mean, 1, k, {2.0, 1.5, 1.5}, false);
+            check_scaled(lo, 1, k, {1.0, 1.0, 1.0}, false);
+            check_scaled(hi, 1, k, {3.0, 2.0, 2.0}, false);
         }
     }
 
@@ -246,30 +154,11 @@ TEST_SUITE("dataframe_types_windowed") {
                 continue;
             }
             const double k = scale(row.id);
-            REQUIRE(var.valid());
-            const double* vd = var.data<double>();
-            REQUIRE(vd != nullptr);
-            CHECK(vd[1] == doctest::Approx(2.0 * k * k));
-            CHECK(vd[2] == doctest::Approx(0.5 * k * k));
-            CHECK(vd[3] == doctest::Approx(0.5 * k * k));
-            REQUIRE(std_.valid());
-            const double* sdv = std_.data<double>();
-            REQUIRE(sdv != nullptr);
-            CHECK(sdv[1] == doctest::Approx(std::sqrt(2.0) * k));
-            CHECK(sdv[2] == doctest::Approx(std::sqrt(0.5) * k));
-            CHECK(sdv[3] == doctest::Approx(std::sqrt(0.5) * k));
-            REQUIRE(med.valid());
-            const double* medd = med.data<double>();
-            REQUIRE(medd != nullptr);
-            CHECK(medd[1] == doctest::Approx(2.0 * k));
-            CHECK(medd[2] == doctest::Approx(1.5 * k));
-            CHECK(medd[3] == doctest::Approx(1.5 * k));
-            REQUIRE(q.valid());
-            const double* qd = q.data<double>();
-            REQUIRE(qd != nullptr);
-            CHECK(qd[1] == doctest::Approx(1.5 * k));
-            CHECK(qd[2] == doctest::Approx(1.25 * k));
-            CHECK(qd[3] == doctest::Approx(1.25 * k));
+            check_scaled(var, 1, k * k, {2.0, 0.5, 0.5});
+            check_scaled(std_, 1, k,
+                         {std::sqrt(2.0), std::sqrt(0.5), std::sqrt(0.5)});
+            check_scaled(med, 1, k, {2.0, 1.5, 1.5});
+            check_scaled(q, 1, k, {1.5, 1.25, 1.25});
         }
     }
 
@@ -286,21 +175,13 @@ TEST_SUITE("dataframe_types_windowed") {
                 continue;
             }
             const double k = scale(row.id);
-            REQUIRE(mean.valid());
-            const double* md = mean.data<double>();
-            REQUIRE(md != nullptr);
             // pandas adjust=True over 3, 1, 2, 1.
-            CHECK(md[0] == doctest::Approx(3.0 * k));
-            CHECK(md[1] == doctest::Approx(5.0 / 3.0 * k));
-            CHECK(md[2] == doctest::Approx(13.0 / 7.0 * k));
-            CHECK(md[3] == doctest::Approx(1.4 * k));
+            check_scaled(mean, 0, k, {3.0, 5.0 / 3.0, 13.0 / 7.0, 1.4});
             REQUIRE(std_.valid());
             CHECK_FALSE(std_.is_null(1));
-            const double* sdd = std_.data<double>();
-            REQUIRE(sdd != nullptr);
-            CHECK(sdd[1] == doctest::Approx(std::sqrt(2.0) * k));
-            CHECK(sdd[2] == doctest::Approx(std::sqrt(5.0 / 7.0) * k));
-            CHECK(sdd[3] == doctest::Approx(std::sqrt(0.6) * k));
+            check_scaled(std_, 1, k,
+                         {std::sqrt(2.0), std::sqrt(5.0 / 7.0), std::sqrt(0.6)},
+                         false);
         }
     }
 

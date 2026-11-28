@@ -27,6 +27,7 @@
 #include <index_test_helpers.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/trace_index_helpers.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -89,6 +90,21 @@ void check_core_columns(const schemas::dft::agg::ChunkColumns& want,
     CHECK(got.name == want.name);
     CHECK(got.host == want.host);
     CHECK(got.file == want.file);
+}
+
+struct EncodedBlock {
+    schemas::dft::agg::ChunkColumns block;
+    dstd::Vector<std::uint8_t> bytes;
+};
+
+EncodedBlock encode_core_block_with_int_column(std::size_t rows) {
+    EncodedBlock out{core_block(rows), {}};
+    out.block.columns.push_back(
+        column_of(1, schemas::dft::agg::ColumnKind::Int64, {0, 1},
+                  {1, static_cast<std::uint64_t>(std::int64_t{-1})}));
+    schemas::dft::agg::encode_chunk_columns(out.block, out.block.columns.size(),
+                                            out.bytes);
+    return out;
 }
 
 schemas::dft::agg::ChunkColumns encode_then_decode(
@@ -369,15 +385,8 @@ dstd::String write_gzip(dstd::CStringView dir, dstd::StringView name,
                         dstd::StringView text) {
     const dstd::String sub = dstd::String(dir) + "/" + dstd::String(name);
     REQUIRE(dstd::fs::create_directories(sub).has_value());
-    const dstd::String pfw = sub + "/trace.pfw";
-    {
-        dstd::fs::write_file(dstd::PathView(pfw), text).discard();
-    }
-    const dstd::String gz = pfw + ".gz";
-    REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(
-        pfw, gz, CHECKPOINT_SIZE));
-    dstd::fs::remove(pfw).discard();
-    return gz;
+    return trace_index_helpers::write_multimember_gz(sub, "trace.pfw", text,
+                                                     CHECKPOINT_SIZE);
 }
 
 IndexerOptions options(dstd::CStringView index_dir) {
@@ -512,6 +521,14 @@ trace::index::Snapshot open_index(dstd::CStringView index_path) {
     auto snapshot = trace::index::plan::open_snapshot(index_path);
     REQUIRE_MESSAGE(snapshot.has_value(), "the index opens");
     return std::move(*snapshot);
+}
+
+trace::index::Snapshot build_and_open(dstd::CStringView dir,
+                                      dstd::CStringView gz) {
+    const dstd::String index_dir = dstd::String(dir) + "/idx";
+    build({dstd::String(gz)}, index_dir);
+    return open_index(
+        dstd::String(trace::internal::determine_index_path(gz, index_dir)));
 }
 
 trace::index::FileRef file_of(const trace::index::Snapshot& snapshot,
@@ -776,22 +793,11 @@ TEST_SUITE("ChunkColumns") {
         const auto got = encode_then_decode(block);
         check_core_columns(block, got);
         REQUIRE(got.columns.size() == 3);
-        for (std::size_t c = 0; c < got.columns.size(); ++c) {
-            CHECK(got.columns[c].path == block.columns[c].path);
-            CHECK(got.columns[c].kind == block.columns[c].kind);
-            CHECK(got.columns[c].rows == block.columns[c].rows);
-            CHECK(got.columns[c].bits == block.columns[c].bits);
-        }
+        trace_index_helpers::check_columns_match(got.columns, block.columns);
     }
 
     TEST_CASE("a malformed block is rejected") {
-        auto block = core_block(3);
-        block.columns.push_back(
-            column_of(1, schemas::dft::agg::ColumnKind::Int64, {0, 1},
-                      {1, static_cast<std::uint64_t>(std::int64_t{-1})}));
-        dstd::Vector<std::uint8_t> bytes;
-        schemas::dft::agg::encode_chunk_columns(block, block.columns.size(),
-                                                bytes);
+        const auto bytes = encode_core_block_with_int_column(3).bytes;
         const auto truncate = [&](std::size_t size) {
             auto got = schemas::dft::agg::decode_chunk_columns(
                 dstd::Span<const std::uint8_t>(bytes.data(), size));
@@ -806,14 +812,9 @@ TEST_SUITE("ChunkColumns") {
     }
 
     TEST_CASE("a cat, name or host run above the block's ids is rejected") {
-        auto block = core_block(4);
-        block.columns.push_back(
-            column_of(1, schemas::dft::agg::ColumnKind::Int64, {0, 1},
-                      {1, static_cast<std::uint64_t>(std::int64_t{-1})}));
-        dstd::Vector<std::uint8_t> bytes;
-        schemas::dft::agg::encode_chunk_columns(block, block.columns.size(),
-                                                bytes);
-        const std::size_t ids = block.ids.size();
+        const auto encoded = encode_core_block_with_int_column(4);
+        const auto& bytes = encoded.bytes;
+        const std::size_t ids = encoded.block.ids.size();
         const dstd::Vector<std::uint8_t> values = {2, 3, 4, 0x7f, 0x80, 0xff};
         std::size_t accepted = 0;
         std::size_t rejected = 0;
@@ -856,12 +857,7 @@ TEST_SUITE("ChunkColumns") {
         const auto rows = system_counters(all);
         REQUIRE(rows.size() > 0);
         REQUIRE(rows.size() < all.size());
-        const dstd::String index_dir = env.dir() + "/idx";
-        build({gz}, index_dir);
-
-        const auto index_path =
-            dstd::String(trace::internal::determine_index_path(gz, index_dir));
-        const auto snapshot = open_index(index_path);
+        const auto snapshot = build_and_open(env.dir(), gz);
         const auto file = file_of(snapshot, gz);
         const auto decoded = read_and_check(snapshot, file, rows);
         CHECK(decoded.blocks > 1);
@@ -887,12 +883,7 @@ TEST_SUITE("ChunkColumns") {
         text += "]\n";
         const dstd::String body = text;
         const dstd::String gz = write_gzip(env.dir(), "file_column", body);
-        const dstd::String index_dir = env.dir() + "/idx";
-        build({gz}, index_dir);
-
-        const auto index_path =
-            dstd::String(trace::internal::determine_index_path(gz, index_dir));
-        const auto snapshot = open_index(index_path);
+        const auto snapshot = build_and_open(env.dir(), gz);
         const auto file = file_of(snapshot, gz);
         const auto rows = parse_trace(body);
         std::size_t at = 0;
@@ -997,12 +988,7 @@ TEST_SUITE("ChunkColumns") {
         REQUIRE(env.is_valid());
         const dstd::String text = repeated_key_trace();
         const dstd::String gz = write_gzip(env.dir(), "repeat", text);
-        const dstd::String index_dir = env.dir() + "/idx";
-        build({gz}, index_dir);
-
-        const auto index_path =
-            dstd::String(trace::internal::determine_index_path(gz, index_dir));
-        const auto snapshot = open_index(index_path);
+        const auto snapshot = build_and_open(env.dir(), gz);
         const auto file = file_of(snapshot, gz);
         std::size_t at = 0;
         std::size_t blocks = 0;

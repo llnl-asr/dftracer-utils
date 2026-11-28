@@ -11,6 +11,9 @@
 #define HWY_TARGET_INCLUDE "dftracer/utils/dataframe/kernels/logical.cpp"
 #include <hwy/foreach_target.h>  // must precede highway.h
 #include <hwy/highway.h>
+// clang-format off
+#include <dftracer/utils/dataframe/internal/simd_loops-inl.h>
+// clang-format on
 
 HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
@@ -22,37 +25,34 @@ namespace HWY_NAMESPACE {
 void AndBytes(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* o,
               std::size_t n) {
     const hwy::HWY_NAMESPACE::ScalableTag<std::uint8_t> d;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-    std::size_t i = 0;
-    for (; i + lanes <= n; i += lanes)
+    std::size_t i = for_each_vector(d, n, [&](std::size_t k) HWY_ATTR {
         hwy::HWY_NAMESPACE::StoreU(
-            hwy::HWY_NAMESPACE::And(hwy::HWY_NAMESPACE::LoadU(d, a + i),
-                                    hwy::HWY_NAMESPACE::LoadU(d, b + i)),
-            d, o + i);
+            hwy::HWY_NAMESPACE::And(hwy::HWY_NAMESPACE::LoadU(d, a + k),
+                                    hwy::HWY_NAMESPACE::LoadU(d, b + k)),
+            d, o + k);
+    });
     for (; i < n; ++i) o[i] = static_cast<std::uint8_t>(a[i] & b[i]);
 }
 
 void OrBytes(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* o,
              std::size_t n) {
     const hwy::HWY_NAMESPACE::ScalableTag<std::uint8_t> d;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-    std::size_t i = 0;
-    for (; i + lanes <= n; i += lanes)
+    std::size_t i = for_each_vector(d, n, [&](std::size_t k) HWY_ATTR {
         hwy::HWY_NAMESPACE::StoreU(
-            hwy::HWY_NAMESPACE::Or(hwy::HWY_NAMESPACE::LoadU(d, a + i),
-                                   hwy::HWY_NAMESPACE::LoadU(d, b + i)),
-            d, o + i);
+            hwy::HWY_NAMESPACE::Or(hwy::HWY_NAMESPACE::LoadU(d, a + k),
+                                   hwy::HWY_NAMESPACE::LoadU(d, b + k)),
+            d, o + k);
+    });
     for (; i < n; ++i) o[i] = static_cast<std::uint8_t>(a[i] | b[i]);
 }
 
 void NotBytes(const std::uint8_t* a, std::uint8_t* o, std::size_t n) {
     const hwy::HWY_NAMESPACE::ScalableTag<std::uint8_t> d;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-    std::size_t i = 0;
-    for (; i + lanes <= n; i += lanes)
+    std::size_t i = for_each_vector(d, n, [&](std::size_t k) HWY_ATTR {
         hwy::HWY_NAMESPACE::StoreU(
-            hwy::HWY_NAMESPACE::Not(hwy::HWY_NAMESPACE::LoadU(d, a + i)), d,
-            o + i);
+            hwy::HWY_NAMESPACE::Not(hwy::HWY_NAMESPACE::LoadU(d, a + k)), d,
+            o + k);
+    });
     for (; i < n; ++i) o[i] = static_cast<std::uint8_t>(~a[i]);
 }
 

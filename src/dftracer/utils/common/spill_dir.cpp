@@ -105,6 +105,16 @@ dstd::Result<dstd::Path> spill_dir() {
 
 namespace {
 
+template <typename State, auto Member>
+bool clear_at_shutdown() {
+    dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
+        State& held = dstd::Singleton<State>::get();
+        std::lock_guard<std::mutex> lock(held.mu);
+        (held.*Member).clear();
+    });
+    return true;
+}
+
 struct DirKinds {
     std::mutex mu;
     dstd::Map<dstd::String, bool> kinds;
@@ -115,14 +125,8 @@ struct DirKinds {
 
 bool spill_dir_in_memory(dstd::CStringView dir) {
     DirKinds& known = dstd::Singleton<DirKinds>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            DirKinds& held = dstd::Singleton<DirKinds>::get();
-            std::lock_guard<std::mutex> lock(held.mu);
-            held.kinds.clear();
-        });
-        return true;
-    }();
+    [[maybe_unused]] static const bool hooked =
+        clear_at_shutdown<DirKinds, &DirKinds::kinds>();
     std::lock_guard<std::mutex> lock(known.mu);
     const auto found = known.kinds.find(dir.view());
     if (found != known.kinds.end()) return found->second;
@@ -240,14 +244,8 @@ dstd::Result<ScopedSpillSubdir> ScopedSpillSubdir::create(
     auto root = spill_dir();
     if (!root) return dstd::Unexpected(std::move(root).error());
     SweptPrefixes& swept = dstd::Singleton<SweptPrefixes>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            SweptPrefixes& held = dstd::Singleton<SweptPrefixes>::get();
-            std::lock_guard<std::mutex> lock(held.mu);
-            held.prefixes.clear();
-        });
-        return true;
-    }();
+    [[maybe_unused]] static const bool hooked =
+        clear_at_shutdown<SweptPrefixes, &SweptPrefixes::prefixes>();
     {
         std::lock_guard<std::mutex> lock(swept.mu);
         if (swept.prefixes.insert(dstd::String(prefix)).second)

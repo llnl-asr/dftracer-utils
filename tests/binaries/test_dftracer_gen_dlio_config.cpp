@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/span.h>
@@ -109,8 +110,24 @@ dstd::String find_binary() {
         "DFTRACER_UTILS_GEN_DLIO_CONFIG_PATH", "dftracer_gen_dlio_config");
 }
 
-int run_binary(dstd::String binary, dstd::Vector<dstd::String> args) {
-    return dftu_utils_test::run_process(binary, args);
+EventLabels custom_labels() {
+    EventLabels labels;
+    labels.fetch_block_cat = "io";
+    labels.fetch_block_name = "read";
+    labels.fetch_iter_cat = "io";
+    labels.fetch_iter_name = "iter";
+    labels.preprocess_cat = "cpu";
+    labels.preprocess_name = "transform";
+    return labels;
+}
+
+// Runs the tool over `dir` with the event map at `map_path`, writing `out`.
+int run_event_map(dstd::StringView binary, dstd::StringView dir,
+                  dstd::StringView map_path, dstd::StringView out) {
+    return dftu_utils_test::run_tool(
+        dstd::String(binary),
+        {dstd::String(dir), "-o", dstd::String(out), "--simulation-iterations",
+         "2", "--event-map", dstd::String(map_path)});
 }
 
 dstd::String read_file(dstd::StringView path) {
@@ -134,7 +151,7 @@ TEST_SUITE("DFTracerGenDlioConfig") {
     TEST_CASE("--help exits 0") {
         const auto binary = find_binary();
         if (binary.empty()) return;
-        CHECK(run_binary(binary, {"--help"}) == 0);
+        CHECK(dftu_utils_test::run_tool(binary, {"--help"}) == 0);
     }
 
     TEST_CASE("missing --output rejected") {
@@ -143,7 +160,7 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         // Pointing at a valid empty dir but no -o; the parser should fail.
         dftu_utils_test::TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        CHECK(run_binary(binary, {env.dir()}) != 0);
+        CHECK(dftu_utils_test::run_tool(binary, {env.dir()}) != 0);
     }
 
     TEST_CASE("directory without DLIO events fails gracefully") {
@@ -157,7 +174,8 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         REQUIRE(!trace_gz.empty());
 
         const dstd::String out = env.dir() + "/dlio_config.yaml";
-        const int rc = run_binary(binary, {env.dir(), "-o", out});
+        const int rc =
+            dftu_utils_test::run_tool(binary, {env.dir(), "-o", out});
         // Non-zero exit and no YAML produced.
         CHECK(rc != 0);
         CHECK_FALSE(dstd::fs::exists(out).value());
@@ -177,7 +195,7 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         }
 
         const dstd::String out = env.dir() + "/dlio_config.yaml";
-        const int rc = run_binary(
+        const int rc = dftu_utils_test::run_tool(
             binary, {env.dir(), "-o", out, "--simulation-iterations", "2"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(out).value());
@@ -199,13 +217,7 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         dftu_utils_test::TestEnvironment env(200);
         REQUIRE(env.is_valid());
 
-        EventLabels labels;
-        labels.fetch_block_cat = "io";
-        labels.fetch_block_name = "read";
-        labels.fetch_iter_cat = "io";
-        labels.fetch_iter_name = "iter";
-        labels.preprocess_cat = "cpu";
-        labels.preprocess_name = "transform";
+        const EventLabels labels = custom_labels();
 
         auto f = create_dlio_pfw_gz(env, 0, /*rank_count=*/2,
                                     /*events_per_rank=*/200, labels);
@@ -214,7 +226,7 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         // Without overrides the loader looks for DLIO defaults and finds
         // nothing.
         const dstd::String out_default = env.dir() + "/dlio_default.yaml";
-        const int rc_default = run_binary(
+        const int rc_default = dftu_utils_test::run_tool(
             binary,
             {env.dir(), "-o", out_default, "--simulation-iterations", "2"});
         CHECK(rc_default != 0);
@@ -237,9 +249,7 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         }
 
         const dstd::String out = env.dir() + "/dlio_config.yaml";
-        const int rc =
-            run_binary(binary, {env.dir(), "-o", out, "--simulation-iterations",
-                                "2", "--event-map", map_path});
+        const int rc = run_event_map(binary, env.dir(), map_path, out);
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(out).value());
 
@@ -254,13 +264,7 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         dftu_utils_test::TestEnvironment env(200);
         REQUIRE(env.is_valid());
 
-        EventLabels labels;
-        labels.fetch_block_cat = "io";
-        labels.fetch_block_name = "read";
-        labels.fetch_iter_cat = "io";
-        labels.fetch_iter_name = "iter";
-        labels.preprocess_cat = "cpu";
-        labels.preprocess_name = "transform";
+        const EventLabels labels = custom_labels();
 
         auto f = create_dlio_pfw_gz(env, 0, /*rank_count=*/2,
                                     /*events_per_rank=*/200, labels);
@@ -278,9 +282,7 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         }
 
         const dstd::String out = env.dir() + "/dlio_config.yaml";
-        const int rc =
-            run_binary(binary, {env.dir(), "-o", out, "--simulation-iterations",
-                                "2", "--event-map", map_path});
+        const int rc = run_event_map(binary, env.dir(), map_path, out);
         CHECK(rc == 0);
         CHECK(dstd::fs::exists(out).value());
     }
@@ -303,9 +305,7 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         }
 
         const dstd::String out = env.dir() + "/dlio_config.yaml";
-        const int rc =
-            run_binary(binary, {env.dir(), "-o", out, "--simulation-iterations",
-                                "2", "--event-map", map_path});
+        const int rc = run_event_map(binary, env.dir(), map_path, out);
         CHECK(rc != 0);
         CHECK_FALSE(dstd::fs::exists(out).value());
     }
@@ -321,7 +321,7 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         REQUIRE(!f.empty());
 
         const dstd::String out = env.dir() + "/dlio_config.yaml";
-        const int rc = run_binary(
+        const int rc = dftu_utils_test::run_tool(
             binary, {env.dir(), "-o", out, "--num-workers", "4",
                      "--prefetch-factor", "1", "--simulation-iterations", "2"});
         CHECK(rc == 0);

@@ -70,15 +70,49 @@ std::size_t random_size(std::mt19937_64& rng) {
     return MIB + 1 + rng() % (3 * MIB);
 }
 
+/// Pools under the root, with the live bytes and blocks of the root before
+/// them.
+struct Children {
+    template <std::size_t N>
+    Children(int count, const char (&name)[N]) {
+        for (int i = 0; i < count; ++i) pools.push_back(root().child(name));
+        before = root().live();
+        before_blocks = root().blocks();
+    }
+
+    /// Checks that each pool and the root hold what they held at the start.
+    void check_returned() const {
+        for (const PoolHandle& p : pools) {
+            CHECK(p->blocks() == 0);
+            CHECK(p->live() == 0);
+        }
+        CHECK(root().live() == before);
+        CHECK(root().blocks() == before_blocks);
+    }
+
+    std::vector<PoolHandle> pools;
+    std::size_t before = 0;
+    std::size_t before_blocks = 0;
+};
+
+/// Allocates @p count blocks of random sizes in @p pool, giving each to
+/// @p sink.
+template <class Sink>
+void allocate_in(Pool& pool, unsigned seed, int count, Sink sink) {
+    std::mt19937_64 rng(seed);
+    Scope scope{pool};
+    for (int i = 0; i < count; ++i) {
+        std::size_t size = random_size(rng);
+        sink(Item{allocate(size, 16), size});
+    }
+}
+
 }  // namespace
 
 TEST_CASE("blocks freed on other threads credit the pool that was charged") {
     constexpr int THREADS = 6;
     constexpr int PER_THREAD = 3000;
-    std::vector<PoolHandle> pools;
-    for (int i = 0; i < THREADS; ++i) pools.push_back(root().child("worker"));
-    std::size_t before = root().live();
-    std::size_t before_blocks = root().blocks();
+    const Children children(THREADS, "worker");
 
     std::vector<std::vector<Item>> made(THREADS);
     std::vector<std::size_t> asked(THREADS, 0);
@@ -86,14 +120,13 @@ TEST_CASE("blocks freed on other threads credit the pool that was charged") {
         std::vector<std::thread> producers;
         for (int t = 0; t < THREADS; ++t) {
             producers.emplace_back([&, t] {
-                std::mt19937_64 rng(1000 + static_cast<unsigned>(t));
-                Scope scope{*pools[static_cast<std::size_t>(t)]};
-                for (int i = 0; i < PER_THREAD; ++i) {
-                    std::size_t size = random_size(rng);
-                    made[static_cast<std::size_t>(t)].push_back(
-                        {allocate(size, 16), size});
-                    asked[static_cast<std::size_t>(t)] += size;
-                }
+                const auto at = static_cast<std::size_t>(t);
+                allocate_in(*children.pools[at],
+                            1000 + static_cast<unsigned>(t), PER_THREAD,
+                            [&](const Item& item) {
+                                made[at].push_back(item);
+                                asked[at] += item.size;
+                            });
             });
         }
         for (std::thread& th : producers) th.join();
@@ -101,12 +134,12 @@ TEST_CASE("blocks freed on other threads credit the pool that was charged") {
     std::size_t total = 0;
     for (int t = 0; t < THREADS; ++t) {
         auto i = static_cast<std::size_t>(t);
-        CHECK(pools[i]->blocks() == PER_THREAD);
-        CHECK(pools[i]->live() >= asked[i]);
-        total += pools[i]->live();
+        CHECK(children.pools[i]->blocks() == PER_THREAD);
+        CHECK(children.pools[i]->live() >= asked[i]);
+        total += children.pools[i]->live();
     }
-    CHECK(root().live() == before + total);
-    CHECK(root().blocks() == before_blocks + THREADS * PER_THREAD);
+    CHECK(root().live() == children.before + total);
+    CHECK(root().blocks() == children.before_blocks + THREADS * PER_THREAD);
 
     {
         std::vector<std::thread> consumers;
@@ -119,38 +152,28 @@ TEST_CASE("blocks freed on other threads credit the pool that was charged") {
         }
         for (std::thread& th : consumers) th.join();
     }
-    for (const PoolHandle& p : pools) {
-        CHECK(p->blocks() == 0);
-        CHECK(p->live() == 0);
-    }
-    CHECK(root().live() == before);
-    CHECK(root().blocks() == before_blocks);
+    children.check_returned();
 }
 
 TEST_CASE("producers and consumers running together end exact") {
     constexpr int PAIRS = 4;
     constexpr int PER_PRODUCER = 20000;
-    std::vector<PoolHandle> pools;
-    for (int i = 0; i < PAIRS; ++i) pools.push_back(root().child("pair"));
-    std::size_t before = root().live();
-    std::size_t before_blocks = root().blocks();
+    const Children children(PAIRS, "pair");
 
     std::vector<Mailbox> boxes(PAIRS);
     std::vector<std::thread> threads;
     for (int t = 0; t < PAIRS; ++t) {
         threads.emplace_back([&, t] {
-            std::mt19937_64 rng(77 + static_cast<unsigned>(t));
-            Scope scope{*pools[static_cast<std::size_t>(t)]};
-            for (int i = 0; i < PER_PRODUCER; ++i) {
-                std::size_t size = random_size(rng);
-                boxes[static_cast<std::size_t>(t)].push(
-                    {allocate(size, 16), size});
-            }
-            boxes[static_cast<std::size_t>(t)].close();
+            const auto at = static_cast<std::size_t>(t);
+            allocate_in(*children.pools[at], 77 + static_cast<unsigned>(t),
+                        PER_PRODUCER,
+                        [&](const Item& item) { boxes[at].push(item); });
+            boxes[at].close();
         });
         threads.emplace_back([&, t] {
             // A consumer with its own scope still credits the producer's pool.
-            Scope scope{*pools[static_cast<std::size_t>((t + 1) % PAIRS)]};
+            Scope scope{
+                *children.pools[static_cast<std::size_t>((t + 1) % PAIRS)]};
             Item item;
             while (boxes[static_cast<std::size_t>(t)].pop(item)) {
                 deallocate(item.p);
@@ -159,12 +182,7 @@ TEST_CASE("producers and consumers running together end exact") {
     }
     for (std::thread& th : threads) th.join();
 
-    for (const PoolHandle& p : pools) {
-        CHECK(p->blocks() == 0);
-        CHECK(p->live() == 0);
-    }
-    CHECK(root().live() == before);
-    CHECK(root().blocks() == before_blocks);
+    children.check_returned();
 }
 
 TEST_CASE("pools opened and closed on many threads end with clean slots") {

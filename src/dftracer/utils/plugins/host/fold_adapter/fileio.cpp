@@ -447,6 +447,36 @@ dftu_status host_gz_close(::dftu_ctx* ctx, void* h, ::dftu_gz_writer* w,
     });
 }
 
+template <class Body>
+dftu_status start_paths_task(::dftu_ctx* ctx, ::dftu_task** task,
+                             dstd::StringView op, dstd::StringView in_path,
+                             dstd::StringView out_path, Body body) {
+    if (in_path.data() == nullptr || out_path.data() == nullptr)
+        return invalid(ctx, op, "the paths must be set");
+    return start_task(
+        ctx, task,
+        [=, in = dstd::String(in_path),
+         out = dstd::String(out_path)](plugins::AbiTask* t) mutable {
+            return body(t, std::move(in), std::move(out));
+        });
+}
+
+// Runs the codec utility `Utility` on `input`; `size_of` reads the size the
+// plugin asked for from its result.
+template <class Utility, class Input, class SizeOf>
+coro::CoroTask<void> codec_body(plugins::AbiTask* task, dstd::StringView op,
+                                Input input, std::uint64_t* out_size,
+                                SizeOf size_of) {
+    const Utility utility;
+    auto done = co_await utility(input);
+    if (!done) {
+        fail_task(task, op, done.error());
+        co_return;
+    }
+    if (out_size != nullptr)
+        *out_size = static_cast<std::uint64_t>(size_of(*done));
+}
+
 coro::CoroTask<void> compress_body(plugins::AbiTask* task, dstd::String in,
                                    dstd::String out_path, std::int32_t level,
                                    std::uint64_t member_size,
@@ -456,26 +486,18 @@ coro::CoroTask<void> compress_body(plugins::AbiTask* task, dstd::String in,
     if (level != 0) input.with_compression_level(level);
     if (member_size != 0)
         input.with_member_size(static_cast<std::size_t>(member_size));
-    const fileio::FileCompressorUtility compressor;
-    auto done = co_await compressor(input);
-    if (!done) {
-        fail_task(task, "compress", done.error());
-        co_return;
-    }
-    if (out_size != nullptr)
-        *out_size = static_cast<std::uint64_t>(done->compressed_size);
+    return codec_body<fileio::FileCompressorUtility>(
+        task, "compress", std::move(input), out_size,
+        [](const auto& done) { return done.compressed_size; });
 }
 
 dftu_status host_compress(::dftu_ctx* ctx, void*, const char* in_path,
                           const char* out_path, std::int32_t level,
                           std::uint64_t member_size, std::uint64_t* out_size,
                           ::dftu_task** task) {
-    if (in_path == nullptr || out_path == nullptr)
-        return invalid(ctx, "compress", "the paths must be set");
-    return start_task(
-        ctx, task,
-        [=, in = dstd::String(in_path),
-         out = dstd::String(out_path)](plugins::AbiTask* t) mutable {
+    return start_paths_task(
+        ctx, task, "compress", view_of(in_path), view_of(out_path),
+        [=](plugins::AbiTask* t, dstd::String in, dstd::String out) {
             return compress_body(t, std::move(in), std::move(out), level,
                                  member_size, out_size);
         });
@@ -486,25 +508,17 @@ coro::CoroTask<void> decompress_body(plugins::AbiTask* task, dstd::String in,
                                      std::uint64_t* out_size) {
     auto input = fileio::FileDecompressionUtilityInput::from_file(in);
     input.with_output(out_path);
-    const fileio::FileDecompressorUtility decompressor;
-    auto done = co_await decompressor(input);
-    if (!done) {
-        fail_task(task, "decompress", done.error());
-        co_return;
-    }
-    if (out_size != nullptr)
-        *out_size = static_cast<std::uint64_t>(done->decompressed_size);
+    return codec_body<fileio::FileDecompressorUtility>(
+        task, "decompress", std::move(input), out_size,
+        [](const auto& done) { return done.decompressed_size; });
 }
 
 dftu_status host_decompress(::dftu_ctx* ctx, void*, const char* in_path,
                             const char* out_path, std::uint64_t* out_size,
                             ::dftu_task** task) {
-    if (in_path == nullptr || out_path == nullptr)
-        return invalid(ctx, "decompress", "the paths must be set");
-    return start_task(
-        ctx, task,
-        [=, in = dstd::String(in_path),
-         out = dstd::String(out_path)](plugins::AbiTask* t) mutable {
+    return start_paths_task(
+        ctx, task, "decompress", view_of(in_path), view_of(out_path),
+        [=](plugins::AbiTask* t, dstd::String in, dstd::String out) {
             return decompress_body(t, std::move(in), std::move(out), out_size);
         });
 }
@@ -529,13 +543,21 @@ dftu_status stat_for(::dftu_ctx* ctx, dstd::StringView op,
     return DFTU_OK;
 }
 
+// The file helpers check their arguments in one order: out, path, stat.
+dftu_status stat_args(::dftu_ctx* ctx, dstd::StringView op, const void* out,
+                      dstd::StringView path) {
+    if (out == nullptr) return invalid(ctx, op, "out is NULL");
+    if (path.data() == nullptr) return invalid(ctx, op, "path is NULL");
+    common::InputFileStat st;
+    return stat_for(ctx, op, dstd::CStringView::unchecked(path), &st);
+}
+
 dftu_status host_logical_path(::dftu_ctx* ctx, void*, const char* path,
                               dftu_bytes* out) {
-    if (out == nullptr) return invalid(ctx, "logical_path", "out is NULL");
-    common::InputFileStat st;
-    if (path == nullptr) return invalid(ctx, "logical_path", "path is NULL");
-    const dftu_status found = stat_for(ctx, "logical_path", path, &st);
-    if (found < 0) return found;
+    if (const dftu_status st =
+            stat_args(ctx, "logical_path", out, view_of(path));
+        st < 0)
+        return st;
     auto owned = dstd::make_unique<OwnedText>();
     owned->text = fileio::get_logical_path(path);
     const dstd::StringView text = owned->text;
@@ -546,11 +568,10 @@ dftu_status host_logical_path(::dftu_ctx* ctx, void*, const char* path,
 
 dftu_status host_mtime(::dftu_ctx* ctx, void*, const char* path,
                        std::int64_t* out_seconds) {
-    if (out_seconds == nullptr) return invalid(ctx, "mtime", "out is NULL");
-    common::InputFileStat st;
-    if (path == nullptr) return invalid(ctx, "mtime", "path is NULL");
-    const dftu_status found = stat_for(ctx, "mtime", path, &st);
-    if (found < 0) return found;
+    if (const dftu_status st =
+            stat_args(ctx, "mtime", out_seconds, view_of(path));
+        st < 0)
+        return st;
     *out_seconds = static_cast<std::int64_t>(
         fileio::get_file_modification_time(dstd::CStringView(path)));
     return DFTU_OK;
@@ -558,22 +579,19 @@ dftu_status host_mtime(::dftu_ctx* ctx, void*, const char* path,
 
 dftu_status host_size(::dftu_ctx* ctx, void*, const char* path,
                       std::uint64_t* out) {
-    if (out == nullptr) return invalid(ctx, "size", "out is NULL");
-    common::InputFileStat st;
-    if (path == nullptr) return invalid(ctx, "size", "path is NULL");
-    const dftu_status found = stat_for(ctx, "size", path, &st);
-    if (found < 0) return found;
+    if (const dftu_status st = stat_args(ctx, "size", out, view_of(path));
+        st < 0)
+        return st;
     *out = fileio::file_size_bytes(dstd::CStringView(path));
     return DFTU_OK;
 }
 
 dftu_status host_sampled_hash(::dftu_ctx* ctx, void*, const char* path,
                               std::uint64_t* out) {
-    if (out == nullptr) return invalid(ctx, "sampled_hash", "out is NULL");
-    common::InputFileStat st;
-    if (path == nullptr) return invalid(ctx, "sampled_hash", "path is NULL");
-    const dftu_status found = stat_for(ctx, "sampled_hash", path, &st);
-    if (found < 0) return found;
+    if (const dftu_status st =
+            stat_args(ctx, "sampled_hash", out, view_of(path));
+        st < 0)
+        return st;
     *out = fileio::calculate_file_hash(dstd::CStringView(path));
     return DFTU_OK;
 }

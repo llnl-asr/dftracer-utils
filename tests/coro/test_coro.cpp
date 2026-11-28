@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <coro/failing.h>
 #include <dftracer/utils/coro/detail/coro.h>
 #include <dftracer/utils/coro/join_handle.h>
 #include <dftracer/utils/coro/task.h>
@@ -19,6 +20,12 @@ using namespace dftracer::utils::coro::detail;
 // the lambda object holds the captures and must outlive the coroutine
 // frame. A temporary lambda is destroyed after initial_suspend,
 // leaving a dangling pointer in the coroutine frame.
+
+/// A coroutine that waits for every task of @p handle and then sets @p done.
+static Coro join_then_set(JoinHandle& handle, bool& done) {
+    co_await handle.join();
+    done = true;
+}
 
 // ============================================================================
 // Coro - Basic Tests
@@ -52,12 +59,8 @@ TEST_CASE("Coro - a task that failed settles with its status and message") {
     bool seen = false;
     auto* seen_ptr = &seen;
     auto make = [seen_ptr]() -> Coro {
-        auto failing = []() -> CoroTask<void> {
-            dstd::Error error{dstd::Condition::Unknown, "coro error"};
-            auto failure = fail_with(std::move(error));
-            co_await failure;
-        };
-        auto settled = co_await settle(failing());
+        auto failing = coro_test::failing_task("coro error");
+        auto settled = co_await settle(std::move(failing));
         *seen_ptr = settled.error.has_value() &&
                     settled.error->condition() == dstd::Condition::Unknown &&
                     dstd::String(settled.error->message()) == "coro error";
@@ -208,12 +211,8 @@ TEST_CASE("JoinHandle - Coro whose task failed, join still completes") {
     auto* failed_ptr = &failed;
 
     auto make = [failed_ptr]() -> Coro {
-        auto failing = []() -> CoroTask<void> {
-            dstd::Error error{dstd::Condition::Unknown, "error"};
-            auto failure = fail_with(std::move(error));
-            co_await failure;
-        };
-        auto settled = co_await settle(failing());
+        auto failing = coro_test::failing_task("error");
+        auto settled = co_await settle(std::move(failing));
         *failed_ptr = settled.error.has_value();
     };
     auto c = make();
@@ -239,12 +238,7 @@ TEST_CASE("JoinHandle - FinalAwaiter resumes continuation on last coro") {
     jh.track(worker);
 
     // Create a "joiner" coroutine that co_awaits the join handle
-    auto make_joiner = [&jh, resumed_ptr]() -> Coro {
-        co_await jh.join();
-        *resumed_ptr = true;
-        co_return;
-    };
-    auto joiner = make_joiner();
+    auto joiner = join_then_set(jh, *resumed_ptr);
 
     // Start the joiner -- it will suspend at jh.join()
     joiner.handle().resume();
@@ -274,12 +268,7 @@ TEST_CASE(
     jh.track(w2);
     jh.track(w3);
 
-    auto make_joiner = [&jh, resumed_ptr]() -> Coro {
-        co_await jh.join();
-        *resumed_ptr = true;
-        co_return;
-    };
-    auto joiner = make_joiner();
+    auto joiner = join_then_set(jh, *resumed_ptr);
 
     // Start joiner
     joiner.handle().resume();
@@ -418,12 +407,7 @@ TEST_CASE("Integration - JoinHandle with yielding coros") {
     jh.track(worker1);
     jh.track(worker2);
 
-    auto make_joiner = [&jh, joiner_ptr]() -> Coro {
-        co_await jh.join();
-        *joiner_ptr = true;
-        co_return;
-    };
-    auto joiner = make_joiner();
+    auto joiner = join_then_set(jh, *joiner_ptr);
 
     // Start joiner -- suspends at join()
     joiner.handle().resume();

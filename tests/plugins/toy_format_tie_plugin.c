@@ -4,10 +4,7 @@
  * file ambiguous. It never opens anything: the engine must refuse the tie
  * before asking either format to. */
 
-#include <dftracer/utils/dataframe/c_api.h>
-#include <dftracer/utils/plugins/abi.h>
-#include <stdint.h>
-#include <string.h>
+#include <plugins/c_api_row_format.h>
 
 static int32_t tie_probe(void* unused_self, const uint8_t* head, uint64_t n,
                          const char* unused_path) {
@@ -77,31 +74,6 @@ static const dftu_file_format_vt TIE_FORMAT_VT = {
 
 static dftu_plugin plugin;
 
-static dftu_status make_slice(dftu_ctx* unused_ctx, void* unused_self,
-                              void** slice) {
-    (void)unused_ctx;
-    (void)unused_self;
-    *slice = NULL;
-    return DFTU_OK;
-}
-static dftu_status on_batch(dftu_ctx* unused_ctx, void* unused_self,
-                            const dftu_dataframe* unused_batch,
-                            const dftu_plugin_host* unused_host) {
-    (void)unused_ctx;
-    (void)unused_self;
-    (void)unused_batch;
-    (void)unused_host;
-    return DFTU_OK;
-}
-static dftu_status merge(dftu_ctx* unused_ctx, void* unused_a, void* unused_b) {
-    (void)unused_ctx;
-    (void)unused_a;
-    (void)unused_b;
-    return DFTU_OK;
-}
-static void destroy_slice(void* unused_self) { (void)unused_self; }
-static void destroy(void* unused_self) { (void)unused_self; }
-
 DFTU_PLUGIN_INFO("toy_format_tie", "1.0")
 
 DFTU_PLUGIN_EXPORT dftu_status dftracer_plugin(dftu_ctx* ctx,
@@ -109,22 +81,12 @@ DFTU_PLUGIN_EXPORT dftu_status dftracer_plugin(dftu_ctx* ctx,
                                                const dftu_value* unused_config,
                                                dftu_plugin** out) {
     (void)unused_config;
-    const dftu_svc_file_formats* formats =
-        (const dftu_svc_file_formats*)h->get_service(h->h,
-                                                     DFTU_SVC_FILE_FORMATS);
-    if (!formats || !formats->register_format)
+    const dftu_svc_file_formats* formats = dftu_test_file_formats(h);
+    if (!formats)
         return dftu_fail(ctx, DFTU_E_UNSUPPORTED, "no file format registry");
     const dftu_status registered = formats->register_format(
         ctx, h->h, "toy_format_tie.rows", &TIE_FORMAT_VT, NULL);
     if (registered < 0) return registered;
 
-    memset(&plugin, 0, sizeof(plugin));
-    plugin.struct_size = sizeof(plugin);
-    plugin.make_slice = make_slice;
-    plugin.on_batch = on_batch;
-    plugin.merge = merge;
-    plugin.destroy_slice = destroy_slice;
-    plugin.destroy = destroy;
-    *out = &plugin;
-    return DFTU_OK;
+    return dftu_test_format_plugin(&plugin, out);
 }

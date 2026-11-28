@@ -159,15 +159,15 @@ dstd::Result<void> emit_counters_from_state(
     for (const auto& nm : f.names)
         if (!non_dyn.count(dstd::StringView(nm))) dyn_cols.emplace_back(nm);
 
-    dstd::Vector<int> gi(group_cols.size());
-    for (std::size_t k = 0; k < group_cols.size(); ++k)
-        gi[k] = static_cast<int>(f.column_index(group_cols[k]));
-    dstd::Vector<int> si(spec_cols.size());
-    for (std::size_t k = 0; k < spec_cols.size(); ++k)
-        si[k] = static_cast<int>(f.column_index(spec_cols[k]));
-    dstd::Vector<int> di(dyn_cols.size());
-    for (std::size_t k = 0; k < dyn_cols.size(); ++k)
-        di[k] = static_cast<int>(f.column_index(dyn_cols[k]));
+    const auto indices = [&](dstd::Span<const dstd::String> cols) {
+        dstd::Vector<int> out(cols.size());
+        for (std::size_t k = 0; k < cols.size(); ++k)
+            out[k] = static_cast<int>(f.column_index(cols[k]));
+        return out;
+    };
+    const dstd::Vector<int> gi = indices(group_cols);
+    const dstd::Vector<int> si = indices(spec_cols);
+    const dstd::Vector<int> di = indices(dyn_cols);
 
     // A path schema's entity and lane group columns play pid and tid; they
     // also stay args, since their values may be text the ids only hash.

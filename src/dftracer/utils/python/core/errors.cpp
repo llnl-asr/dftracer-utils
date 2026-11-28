@@ -46,18 +46,33 @@ int add_exc(PyObject *m, const char *short_name, PyObject *base,
 int init_py_errors(PyObject *m) {
     if (add_exc(m, "DFTUtilsError", PyExc_RuntimeError, &g_dft_error) < 0)
         return -1;
-    PyObject *value_bases = PyTuple_Pack(2, g_dft_error, PyExc_ValueError);
-    if (value_bases == nullptr) return -1;
-    const int value_status =
-        add_exc(m, "DFTUtilsValueError", value_bases, &g_dft_value_error);
-    Py_DECREF(value_bases);
-    if (value_status < 0) return -1;
-    PyObject *not_found_bases = PyTuple_Pack(2, g_dft_error, PyExc_KeyError);
-    if (not_found_bases == nullptr) return -1;
-    const int not_found_status = add_exc(
-        m, "DFTUtilsNotFoundError", not_found_bases, &g_dft_not_found_error);
-    Py_DECREF(not_found_bases);
-    if (not_found_status < 0) return -1;
+    struct ErrorSpec {
+        const char *name;
+        PyObject **slot;
+        PyObject **extra_base;
+    };
+    const ErrorSpec specs[] = {
+        {"DFTUtilsValueError", &g_dft_value_error, &PyExc_ValueError},
+        {"DFTUtilsNotFoundError", &g_dft_not_found_error, &PyExc_KeyError},
+        {"DFTUtilsIOError", &g_dft_io_error, nullptr},
+        {"DFTUtilsParseError", &g_dft_parse_error, nullptr},
+        {"DFTUtilsCompressionError", &g_dft_compression_error, nullptr},
+        {"DFTUtilsDuqlError", &g_dft_duql_error, nullptr},
+        {"DFTUtilsReaderError", &g_dft_reader_error, nullptr},
+        {"DFTUtilsIndexerError", &g_dft_indexer_error, nullptr},
+        {"DFTUtilsPipelineError", &g_dft_pipeline_error, nullptr},
+        {"DFTUtilsAggregationError", &g_dft_aggregation_error, nullptr},
+    };
+    for (const ErrorSpec &spec : specs) {
+        PyObject *bases = spec.extra_base == nullptr
+                              ? nullptr
+                              : PyTuple_Pack(2, g_dft_error, *spec.extra_base);
+        if (spec.extra_base != nullptr && bases == nullptr) return -1;
+        const int status = add_exc(
+            m, spec.name, bases != nullptr ? bases : g_dft_error, spec.slot);
+        Py_XDECREF(bases);
+        if (status < 0) return -1;
+    }
     // KeyError.__str__ quotes the message; keep the plain one.
     PyObject *plain_str =
         PyObject_GetAttrString(PyExc_BaseException, "__str__");
@@ -65,28 +80,7 @@ int init_py_errors(PyObject *m) {
     const int str_status =
         PyObject_SetAttrString(g_dft_not_found_error, "__str__", plain_str);
     Py_DECREF(plain_str);
-    if (str_status < 0) return -1;
-    if (add_exc(m, "DFTUtilsIOError", g_dft_error, &g_dft_io_error) < 0)
-        return -1;
-    if (add_exc(m, "DFTUtilsParseError", g_dft_error, &g_dft_parse_error) < 0)
-        return -1;
-    if (add_exc(m, "DFTUtilsCompressionError", g_dft_error,
-                &g_dft_compression_error) < 0)
-        return -1;
-    if (add_exc(m, "DFTUtilsDuqlError", g_dft_error, &g_dft_duql_error) < 0)
-        return -1;
-    if (add_exc(m, "DFTUtilsReaderError", g_dft_error, &g_dft_reader_error) < 0)
-        return -1;
-    if (add_exc(m, "DFTUtilsIndexerError", g_dft_error, &g_dft_indexer_error) <
-        0)
-        return -1;
-    if (add_exc(m, "DFTUtilsPipelineError", g_dft_error,
-                &g_dft_pipeline_error) < 0)
-        return -1;
-    if (add_exc(m, "DFTUtilsAggregationError", g_dft_error,
-                &g_dft_aggregation_error) < 0)
-        return -1;
-    return 0;
+    return str_status < 0 ? -1 : 0;
 }
 
 PyObject *py_error_type_for(common::ErrorCode code) {

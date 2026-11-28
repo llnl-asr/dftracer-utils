@@ -21,6 +21,7 @@
 #include <dftracer/utils/store/writer.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <store/test_support.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <unistd.h>
@@ -40,24 +41,12 @@
 
 using namespace dftracer::utils;
 
-namespace dftracer::utils::store::engine {
-
-struct DataFileWriterTestHook {
-    static void reopen_read_only(DataFileWriter& writer,
-                                 dstd::StringView path) {
-        auto file = dstd::File::open(dstd::PathView(path), {});
-        if (file) writer.fd_ = std::move(*file);
-    }
-};
-
-}  // namespace dftracer::utils::store::engine
-
 namespace {
 
 using namespace dftracer::utils::store;
+using namespace dftracer::utils::store::test_support;
 
 constexpr std::uint32_t EXTENT = 4096;
-constexpr int RUNTIME_THREADS = 8;
 
 // A sanitizer build runs under a ctest timeout of 120 s (ASan) or 300 s (TSan)
 // and makes a commit tens of times slower, so the thread and batch counts of
@@ -75,44 +64,6 @@ constexpr bool SANITIZED = false;
 constexpr bool SANITIZED = false;
 #endif
 
-dstd::ByteView view_of(dstd::StringView bytes) {
-    return {bytes.data(), bytes.size()};
-}
-
-dstd::String to_std(dstd::ByteView bytes) {
-    return dstd::String(reinterpret_cast<const char*>(bytes.data()),
-                        bytes.size());
-}
-
-dstd::String i64_bytes(std::int64_t value) {
-    dstd::String bytes(8, '\0');
-    dstd::write_u64_le(reinterpret_cast<std::uint8_t*>(bytes.data()),
-                       static_cast<std::uint64_t>(value));
-    return bytes;
-}
-
-std::int64_t read_i64(dstd::ByteView bytes) {
-    REQUIRE(bytes.size() == 8);
-    return std::bit_cast<std::int64_t>(
-        dstd::read_u64_le(reinterpret_cast<const std::uint8_t*>(bytes.data())));
-}
-
-NamespaceSpec put_spec(dstd::StringView name, std::uint32_t version = 0) {
-    NamespaceSpec spec;
-    spec.name = dstd::String(name);
-    spec.format_version = version;
-    spec.fold = FoldKind::None;
-    return spec;
-}
-
-NamespaceSpec fold_spec(dstd::StringView name, FoldKind kind) {
-    NamespaceSpec spec;
-    spec.name = dstd::String(name);
-    spec.format_version = 0;
-    spec.fold = kind;
-    return spec;
-}
-
 NamespaceSpec durable_spec(dstd::StringView name, bool durable) {
     NamespaceSpec spec;
     spec.name = dstd::String(name);
@@ -120,10 +71,6 @@ NamespaceSpec durable_spec(dstd::StringView name, bool durable) {
     spec.fold = FoldKind::None;
     spec.durable = durable;
     return spec;
-}
-
-ScopeKey file_scope(dstd::StringView path) {
-    return ScopeKey::file(dstd::String(path));
 }
 
 dstd::String scope_path(int index) {
@@ -147,28 +94,6 @@ engine::WriterOptions manual_options(std::uint32_t extent_size) {
                          std::chrono::hours(1));
 }
 
-Runtime& store_runtime() {
-    static Runtime runtime(RUNTIME_THREADS);
-    return runtime;
-}
-
-dstd::UniquePtr<engine::Writer> make_writer(
-    const dftu_utils_test::ScopedTestDir& dir,
-    const engine::WriterOptions& options) {
-    auto created =
-        engine::Writer::create(dir.str(), *store_runtime().executor(), options);
-    REQUIRE(created.has_value());
-    return std::move(*created);
-}
-
-dstd::Expected<void, dstd::Error> flush_writer(engine::Writer& writer) {
-    return store_runtime().submit(writer.flush()).get();
-}
-
-dstd::Expected<void, dstd::Error> close_writer(engine::Writer& writer) {
-    return store_runtime().submit(writer.close()).get();
-}
-
 /// commit() with the retry the writer documents, for a caller that is not a
 /// coroutine: on Busy it waits for space() on the store runtime and commits
 /// the same batch again, since a Busy commit left the batch whole.
@@ -182,11 +107,6 @@ dstd::Expected<void, dstd::Error> commit_waiting(engine::Writer& writer,
         }
         dftu_utils_test::ok(store_runtime().submit(writer.space()).get());
     }
-}
-
-dstd::Vector<std::uint8_t> read_file(dstd::StringView path) {
-    const dstd::String text = dftu_utils_test::read_text(path);
-    return dstd::Vector<std::uint8_t>(text.begin(), text.end());
 }
 
 dstd::String copy_out(dstd::StringView source,
@@ -245,34 +165,6 @@ dstd::Vector<std::uint64_t> drop_generations(dstd::StringView path) {
     return out;
 }
 
-struct Row {
-    dstd::String scope;
-    dstd::String key;
-    dstd::String value;
-};
-
-dstd::Vector<Row> collect(store::engine::ScanCursor& cursor) {
-    dstd::Vector<Row> rows;
-    while (!cursor.at_end()) {
-        auto value = cursor.value();
-        REQUIRE(value.has_value());
-        REQUIRE_FALSE(cursor.scope().paths.empty());
-        rows.push_back({dstd::String(cursor.scope().paths[0]),
-                        to_std(cursor.key()), to_std(*value)});
-        cursor.next();
-    }
-    return rows;
-}
-
-using RowsByScope =
-    dstd::Map<dstd::Pair<dstd::String, dstd::String>, dstd::String>;
-
-RowsByScope index_rows(dstd::Span<const Row> rows) {
-    RowsByScope out;
-    for (const Row& row : rows) out[{row.scope, row.key}] = row.value;
-    return out;
-}
-
 dstd::String batch_key(int index) {
     const dstd::String digits = dstd::to_string(index);
     return dstd::fmt<"b{}{}-k">(dstd::String(3 - digits.size(), '0'), digits);
@@ -291,15 +183,10 @@ TEST_CASE("many threads commit and one close keeps every key and every sum") {
     auto writer = make_writer(dir, store_options(64 * 1024, 256 * 1024,
                                                  std::chrono::milliseconds(5)));
 
-    auto created = writer->add_namespace(put_spec("raw-a", 0));
-    REQUIRE(created.has_value());
-    const engine::NamespaceId raw_a = *created;
-    created = writer->add_namespace(put_spec("raw-b", 1));
-    REQUIRE(created.has_value());
-    const engine::NamespaceId raw_b = *created;
-    created = writer->add_namespace(fold_spec("sums", FoldKind::SumI64));
-    REQUIRE(created.has_value());
-    const engine::NamespaceId sums = *created;
+    const engine::NamespaceId raw_a = require_ns(*writer, put_spec("raw-a", 0));
+    const engine::NamespaceId raw_b = require_ns(*writer, put_spec("raw-b", 1));
+    const engine::NamespaceId sums =
+        require_ns(*writer, fold_spec("sums", FoldKind::SumI64));
 
     const auto scope_of = [](int thread, int batch) {
         return scope_path((thread * 31 + batch * 7) % SCOPES);
@@ -366,28 +253,13 @@ TEST_CASE("many threads commit and one close keeps every key and every sum") {
     auto closed = close_writer(*writer);
     REQUIRE(closed.has_value());
 
-    auto snapshot = engine::Snapshot::open(dir.str());
-    REQUIRE(snapshot.has_value());
+    auto snapshot = open_snapshot(dir.str());
 
-    auto cursor = snapshot->scan_all(put_spec("raw-a", 0), {}, {});
-    const RowsByScope got_a = index_rows(collect(cursor));
-    CHECK(got_a.size() == expected_a.size());
-    CHECK(got_a == expected_a);
+    check_rows(*snapshot, put_spec("raw-a", 0), expected_a);
 
-    cursor = snapshot->scan_all(put_spec("raw-b", 1), {}, {});
-    const RowsByScope got_b = index_rows(collect(cursor));
-    CHECK(got_b.size() == expected_b.size());
-    CHECK(got_b == expected_b);
+    check_rows(*snapshot, put_spec("raw-b", 1), expected_b);
 
-    auto sums_cursor =
-        snapshot->scan_all(fold_spec("sums", FoldKind::SumI64), {}, {});
-    dstd::Map<dstd::String, std::int64_t> got_sum;
-    const dstd::Vector<Row> sum_rows = collect(sums_cursor);
-    for (const Row& row : sum_rows) {
-        got_sum[row.key] = read_i64(view_of(row.value));
-    }
-    CHECK(got_sum.size() == expected_sum.size());
-    CHECK(got_sum == expected_sum);
+    check_sums(*snapshot, fold_spec("sums", FoldKind::SumI64), expected_sum);
 }
 
 TEST_CASE("a batch appears whole or not at all in a snapshot taken mid-write") {
@@ -400,9 +272,7 @@ TEST_CASE("a batch appears whole or not at all in a snapshot taken mid-write") {
     auto writer = make_writer(
         dir, store_options(EXTENT, 256 * 1024, std::chrono::milliseconds(5)));
     const NamespaceSpec spec = put_spec("atomic", 0);
-    auto created = writer->add_namespace(spec);
-    REQUIRE(created.has_value());
-    const engine::NamespaceId space = *created;
+    const engine::NamespaceId space = require_ns(*writer, spec);
     const ScopeKey scope = file_scope("/data/atomic.dft");
     const dstd::String file_name = dstd::String(writer->name());
 
@@ -470,8 +340,7 @@ TEST_CASE("a batch appears whole or not at all in a snapshot taken mid-write") {
     auto closed = close_writer(*writer);
     REQUIRE(closed.has_value());
 
-    auto snapshot = engine::Snapshot::open(dir.str());
-    REQUIRE(snapshot.has_value());
+    auto snapshot = open_snapshot(dir.str());
     REQUIRE(snapshot->state(spec, scope) == ScopeState::Ready);
     auto cursor = snapshot->scan_all(spec, {}, {});
     dstd::Map<int, std::size_t> per_batch;
@@ -494,8 +363,7 @@ TEST_CASE("flush makes a committed batch visible in a byte copy") {
     dftu_utils_test::ScopedTestDir copies("store_concurrent_flush_copies");
     auto writer = make_writer(dir, manual_options(EXTENT));
     const NamespaceSpec spec = put_spec("flush", 0);
-    auto created = writer->add_namespace(spec);
-    REQUIRE(created.has_value());
+    auto created = add_ns(*writer, spec);
     const ScopeKey scope = file_scope("/data/flush.dft");
 
     Batch entries = writer->batch(*created, scope, 0);
@@ -511,16 +379,12 @@ TEST_CASE("flush makes a committed batch visible in a byte copy") {
 
     const dstd::String copy = copy_out(dstd::String(writer->path()), copies,
                                        dstd::String(writer->name()));
-    auto snapshot = engine::Snapshot::open(copy);
-    REQUIRE(snapshot.has_value());
+    auto snapshot = open_snapshot(copy);
     REQUIRE(snapshot->state(spec, scope) == ScopeState::Ready);
     for (int k = 0; k < 5; ++k) {
         const dstd::String key = dstd::fmt<"k{}">(k);
         const dstd::String expected = dstd::fmt<"v{}">(k);
-        auto value = snapshot->get(spec, scope, view_of(key));
-        REQUIRE(value.has_value());
-        REQUIRE(value->has_value());
-        CHECK(to_std((*value)->bytes()) == expected);
+        check_text(*snapshot, spec, scope, key, expected);
     }
 
     auto closed = close_writer(*writer);
@@ -597,9 +461,7 @@ TEST_CASE("flush holds every batch committed before it under other threads") {
     dftu_utils_test::ScopedTestDir dir("store_concurrent_flush_race");
     auto writer = make_writer(dir, manual_options(RACE_EXTENT));
     const NamespaceSpec spec = put_spec("raced", 0);
-    auto created = writer->add_namespace(spec);
-    REQUIRE(created.has_value());
-    const engine::NamespaceId space = *created;
+    const engine::NamespaceId space = require_ns(*writer, spec);
     const ScopeKey background_scope = file_scope("/data/background.dft");
     const ScopeKey marker_scope = file_scope("/data/marker.dft");
     const dstd::String value = "value";
@@ -635,7 +497,7 @@ TEST_CASE("flush holds every batch committed before it under other threads") {
         Batch marker = writer->batch(space, marker_scope, 0);
         marker.put(view_of(key), view_of(value));
         REQUIRE(commit_waiting(*writer, std::move(marker)).has_value());
-        REQUIRE(flush_writer(*writer).has_value());
+        flush_ok(*writer);
 
         if (!marker_recorded(path, key)) {
             if (first_missing < 0) first_missing = round;
@@ -649,15 +511,14 @@ TEST_CASE("flush holds every batch committed before it under other threads") {
     INFO("first missing marker: " << first_missing);
     CHECK(missing == 0);
 
-    REQUIRE(close_writer(*writer).has_value());
+    close_ok(*writer);
 }
 
 TEST_CASE("every extent ref carries the sequence of the record that holds it") {
     dftu_utils_test::ScopedTestDir dir("store_concurrent_ref_sequence");
     auto writer = make_writer(dir, manual_options(EXTENT));
     const NamespaceSpec spec = put_spec("sequences", 0);
-    auto created = writer->add_namespace(spec);
-    REQUIRE(created.has_value());
+    auto created = add_ns(*writer, spec);
     const ScopeKey scope = file_scope("/data/sequences.dft");
     const dstd::String value(700, 'r');
 
@@ -669,9 +530,9 @@ TEST_CASE("every extent ref carries the sequence of the record that holds it") {
             entries.put(view_of(key), view_of(value));
         }
         REQUIRE(commit_waiting(*writer, std::move(entries)).has_value());
-        REQUIRE(flush_writer(*writer).has_value());
+        flush_ok(*writer);
     }
-    REQUIRE(close_writer(*writer).has_value());
+    close_ok(*writer);
 
     const dstd::String path = dstd::String(writer->path());
     const dstd::Vector<std::uint8_t> file = read_file(path);
@@ -715,8 +576,7 @@ TEST_CASE(
     auto writer = make_writer(
         dir, store_options(EXTENT, COMMIT_BYTES, std::chrono::hours(1)));
     const NamespaceSpec spec = put_spec("sized", 0);
-    auto created = writer->add_namespace(spec);
-    REQUIRE(created.has_value());
+    auto created = add_ns(*writer, spec);
     const ScopeKey scope = file_scope("/data/sized.dft");
     const dstd::String file_name = dstd::String(writer->name());
     const dstd::String big_value(5000, 'x');
@@ -761,8 +621,7 @@ TEST_CASE("group commit by time writes a record without flush") {
         make_writer(dir, store_options(EXTENT, std::uint64_t{1} << 40,
                                        std::chrono::milliseconds(50)));
     const NamespaceSpec spec = put_spec("timed", 0);
-    auto created = writer->add_namespace(spec);
-    REQUIRE(created.has_value());
+    auto created = add_ns(*writer, spec);
     const ScopeKey scope = file_scope("/data/timed.dft");
     const dstd::String file_name = dstd::String(writer->name());
 
@@ -794,12 +653,10 @@ TEST_CASE(
     engine::CommitterTestHook::reset();
 
     auto writer = make_writer(dir, manual_options(EXTENT));
-    auto created = writer->add_namespace(durable_spec("durable", true));
-    REQUIRE(created.has_value());
-    const engine::NamespaceId durable = *created;
-    created = writer->add_namespace(durable_spec("volatile", false));
-    REQUIRE(created.has_value());
-    const engine::NamespaceId volatile_space = *created;
+    const engine::NamespaceId durable =
+        require_ns(*writer, durable_spec("durable", true));
+    const engine::NamespaceId volatile_space =
+        require_ns(*writer, durable_spec("volatile", false));
     const ScopeKey scope = file_scope("/data/durable.dft");
 
     const auto commit = [&](engine::NamespaceId space, dstd::StringView key) {
@@ -809,18 +666,18 @@ TEST_CASE(
     };
 
     commit(durable, "d1");
-    REQUIRE(flush_writer(*writer).has_value());
+    flush_ok(*writer);
     CHECK(engine::CommitterTestHook::syncs() == 2);
 
     commit(volatile_space, "v1");
-    REQUIRE(flush_writer(*writer).has_value());
+    flush_ok(*writer);
     CHECK(engine::CommitterTestHook::syncs() == 2);
 
     commit(durable, "d2");
-    REQUIRE(flush_writer(*writer).has_value());
+    flush_ok(*writer);
     CHECK(engine::CommitterTestHook::syncs() == 4);
 
-    REQUIRE(close_writer(*writer).has_value());
+    close_ok(*writer);
     CHECK(engine::CommitterTestHook::syncs() == 4);
 }
 
@@ -838,24 +695,23 @@ TEST_CASE("one publish of several building copies writes one record") {
 
     for (const engine::NamespaceId space : {*first, *second}) {
         Batch entries = writer->building_batch(space, scope);
-        entries.put(view_of(dstd::String("k")), view_of(dstd::String("v")));
+        put_text(entries, "k", "v");
         REQUIRE(commit_waiting(*writer, std::move(entries)).has_value());
     }
     Batch entries = writer->building_batch(*first, other);
-    entries.put(view_of(dstd::String("k")), view_of(dstd::String("v")));
+    put_text(entries, "k", "v");
     REQUIRE(commit_waiting(*writer, std::move(entries)).has_value());
-    REQUIRE(flush_writer(*writer).has_value());
+    flush_ok(*writer);
     const std::uint64_t before = engine::CommitterTestHook::syncs();
 
     const engine::CopyChange targets[] = {{*first, &scope, 1, nullptr},
                                           {*second, &scope, 2, nullptr},
                                           {*first, &other, 3, nullptr}};
     REQUIRE(writer->apply(targets).has_value());
-    REQUIRE(flush_writer(*writer).has_value());
+    flush_ok(*writer);
     CHECK(engine::CommitterTestHook::syncs() - before == 2);
 
-    auto snapshot = engine::Snapshot::open(dir.str());
-    REQUIRE(snapshot.has_value());
+    auto snapshot = open_snapshot(dir.str());
     CHECK(snapshot->copy_info(durable_spec("first", true), scope).state ==
           ScopeState::Ready);
     CHECK(
@@ -863,7 +719,7 @@ TEST_CASE("one publish of several building copies writes one record") {
         2);
     CHECK(snapshot->copy_info(durable_spec("first", true), other).state ==
           ScopeState::Ready);
-    REQUIRE(close_writer(*writer).has_value());
+    close_ok(*writer);
 }
 
 TEST_CASE("one apply of a drop, a fail and a publish writes one record") {
@@ -881,16 +737,15 @@ TEST_CASE("one apply of a drop, a fail and a publish writes one record") {
 
     for (const engine::NamespaceId space : {*dropped, *failed}) {
         Batch entries = writer->batch(space, scope, 1);
-        entries.put(view_of(dstd::String("k")), view_of(dstd::String("old")));
+        put_text(entries, "k", "old");
         REQUIRE(commit_waiting(*writer, std::move(entries)).has_value());
     }
     Batch entries = writer->building_batch(*built, scope);
-    entries.put(view_of(dstd::String("k")), view_of(dstd::String("new")));
+    put_text(entries, "k", "new");
     REQUIRE(commit_waiting(*writer, std::move(entries)).has_value());
-    REQUIRE(flush_writer(*writer).has_value());
+    flush_ok(*writer);
 
-    auto before = engine::Snapshot::open(dir.str());
-    REQUIRE(before.has_value());
+    auto before = open_snapshot(dir.str());
     const std::uint64_t syncs = engine::CommitterTestHook::syncs();
 
     const engine::CopyChange changes[] = {
@@ -898,11 +753,10 @@ TEST_CASE("one apply of a drop, a fail and a publish writes one record") {
         {*failed, &scope, 4, nullptr, engine::ChangeKind::Failed},
         {*built, &scope, 6, nullptr, engine::ChangeKind::Ready}};
     REQUIRE(writer->apply(changes).has_value());
-    REQUIRE(flush_writer(*writer).has_value());
+    flush_ok(*writer);
     CHECK(engine::CommitterTestHook::syncs() - syncs == 2);
 
-    auto after = engine::Snapshot::open(dir.str());
-    REQUIRE(after.has_value());
+    auto after = open_snapshot(dir.str());
     CHECK(after->copy_info(durable_spec("dropped", true), scope).state ==
           ScopeState::Absent);
     const auto failed_info =
@@ -920,7 +774,7 @@ TEST_CASE("one apply of a drop, a fail and a publish writes one record") {
           ScopeState::Ready);
     CHECK(before->copy_info(durable_spec("built", true), scope).state !=
           ScopeState::Ready);
-    REQUIRE(close_writer(*writer).has_value());
+    close_ok(*writer);
 }
 
 TEST_CASE("an apply with one bad change applies nothing") {
@@ -934,9 +788,9 @@ TEST_CASE("an apply with one bad change applies nothing") {
     const ScopeKey unbuilt = file_scope("/data/unbuilt.dft");
 
     Batch plain = writer->batch(*space, scope, 0);
-    plain.put(view_of(dstd::String("k")), view_of(dstd::String("v")));
+    put_text(plain, "k", "v");
     REQUIRE(commit_waiting(*writer, std::move(plain)).has_value());
-    REQUIRE(flush_writer(*writer).has_value());
+    flush_ok(*writer);
 
     const engine::CopyChange no_building[] = {
         {*space, &scope, 0, nullptr, engine::ChangeKind::Dropped},
@@ -955,10 +809,9 @@ TEST_CASE("an apply with one bad change applies nothing") {
         {engine::NamespaceId{99}, &scope, 0, nullptr,
          engine::ChangeKind::Failed}};
     CHECK_FALSE(writer->apply(unknown).has_value());
-    REQUIRE(flush_writer(*writer).has_value());
+    flush_ok(*writer);
 
-    auto snapshot = engine::Snapshot::open(dir.str());
-    REQUIRE(snapshot.has_value());
+    auto snapshot = open_snapshot(dir.str());
     CHECK(snapshot->copy_info(durable_spec("space", true), scope).state ==
           ScopeState::Ready);
     CHECK(snapshot->copy_info(durable_spec("other", true), unbuilt).state ==
@@ -967,24 +820,23 @@ TEST_CASE("an apply with one bad change applies nothing") {
     const engine::CopyChange fine[] = {
         {*space, &scope, 0, nullptr, engine::ChangeKind::Dropped}};
     REQUIRE(writer->apply(fine).has_value());
-    REQUIRE(close_writer(*writer).has_value());
+    close_ok(*writer);
 }
 
 TEST_CASE("a publish with one bad target publishes nothing") {
     dftu_utils_test::ScopedTestDir dir("store_concurrent_publish_bad");
     auto writer = make_writer(dir, manual_options(EXTENT));
-    auto space = writer->add_namespace(durable_spec("space", true));
-    REQUIRE(space.has_value());
+    auto space = add_ns(*writer, durable_spec("space", true));
     const ScopeKey building = file_scope("/data/building.dft");
     const ScopeKey ready = file_scope("/data/ready.dft");
 
     Batch staged = writer->building_batch(*space, building);
-    staged.put(view_of(dstd::String("k")), view_of(dstd::String("v")));
+    put_text(staged, "k", "v");
     REQUIRE(commit_waiting(*writer, std::move(staged)).has_value());
     Batch plain = writer->batch(*space, ready, 0);
-    plain.put(view_of(dstd::String("k")), view_of(dstd::String("v")));
+    put_text(plain, "k", "v");
     REQUIRE(commit_waiting(*writer, std::move(plain)).has_value());
-    REQUIRE(flush_writer(*writer).has_value());
+    flush_ok(*writer);
 
     const engine::CopyChange targets[] = {{*space, &building, 1, nullptr},
                                           {*space, &ready, 1, nullptr}};
@@ -992,14 +844,13 @@ TEST_CASE("a publish with one bad target publishes nothing") {
     const engine::CopyChange twice[] = {{*space, &building, 1, nullptr},
                                         {*space, &building, 1, nullptr}};
     CHECK_FALSE(writer->apply(twice).has_value());
-    REQUIRE(flush_writer(*writer).has_value());
+    flush_ok(*writer);
 
-    auto snapshot = engine::Snapshot::open(dir.str());
-    REQUIRE(snapshot.has_value());
+    auto snapshot = open_snapshot(dir.str());
     CHECK(snapshot->copy_info(durable_spec("space", true), building).state !=
           ScopeState::Ready);
     REQUIRE(writer->apply({targets, 1}).has_value());
-    REQUIRE(close_writer(*writer).has_value());
+    close_ok(*writer);
 }
 
 TEST_CASE("drops and failures from many threads keep the generation rules") {
@@ -1011,9 +862,7 @@ TEST_CASE("drops and failures from many threads keep the generation rules") {
     auto writer = make_writer(dir, store_options(64 * 1024, 256 * 1024,
                                                  std::chrono::milliseconds(5)));
     const NamespaceSpec spec = put_spec("generations", 0);
-    auto created = writer->add_namespace(spec);
-    REQUIRE(created.has_value());
-    const engine::NamespaceId space = *created;
+    const engine::NamespaceId space = require_ns(*writer, spec);
 
     const auto scope_of = [](int thread) { return scope_path(thread + 10); };
     const auto key_of = [](int thread, int round, int key) {
@@ -1047,7 +896,7 @@ TEST_CASE("drops and failures from many threads keep the generation rules") {
     for (dstd::Thread& worker : workers) worker.join();
     REQUIRE_FALSE(failed.load());
 
-    REQUIRE(close_writer(*writer).has_value());
+    close_ok(*writer);
 
     const dstd::String path = dstd::String(writer->path());
     dstd::Vector<std::uint64_t> generations = copy_generations(path);
@@ -1078,16 +927,15 @@ TEST_CASE("drops and failures from many threads keep the generation rules") {
     }
     CHECK(generations == distinct_expected);
 
-    auto snapshot = engine::Snapshot::open(dir.str());
-    REQUIRE(snapshot.has_value());
+    auto snapshot = open_snapshot(dir.str());
     for (int t = 0; t < THREADS; ++t) {
         const ScopeKey scope = file_scope(scope_of(t));
         REQUIRE(snapshot->state(spec, scope) == ScopeState::Ready);
         auto cursor = snapshot->scan(spec, scope, {}, {});
-        const dstd::Vector<Row> rows = collect(cursor);
+        const dstd::Vector<ScopedRow> rows = collect_scoped(cursor);
         REQUIRE(rows.size() == static_cast<std::size_t>(KEYS));
         dstd::Vector<dstd::String> keys;
-        for (const Row& row : rows) keys.push_back(row.key);
+        for (const ScopedRow& row : rows) keys.push_back(row.key);
         std::sort(keys.begin(), keys.end());
         dstd::Vector<dstd::String> expected_keys;
         for (int k = 0; k < KEYS; ++k) {
@@ -1104,8 +952,7 @@ TEST_CASE("a writer destroyed without close drains its extent writes") {
     {
         auto writer = make_writer(dir, manual_options(EXTENT));
         const NamespaceSpec spec = put_spec("teardown", 0);
-        auto created = writer->add_namespace(spec);
-        REQUIRE(created.has_value());
+        auto created = add_ns(*writer, spec);
         const ScopeKey scope = file_scope("/data/teardown.dft");
         // A value longer than an extent makes every batch a run of its own, so
         // writes are in flight while the writer is destroyed, and the last one
@@ -1117,8 +964,7 @@ TEST_CASE("a writer destroyed without close drains its extent writes") {
             REQUIRE(commit_waiting(*writer, std::move(entries)).has_value());
         }
         Batch open_extent = writer->batch(*created, scope, 0);
-        open_extent.put(view_of(dstd::String("open")),
-                        view_of(dstd::String("value")));
+        put_text(open_extent, "open", "value");
         REQUIRE(commit_waiting(*writer, std::move(open_extent)).has_value());
         CHECK(engine::CommitterTestHook::live_batches() > before);
 
@@ -1135,12 +981,11 @@ TEST_CASE("a failed extent write deletes the batches of its extent") {
     const std::uint64_t before = engine::CommitterTestHook::live_batches();
     auto writer = make_writer(dir, manual_options(EXTENT));
     const NamespaceSpec spec = put_spec("failed_extent", 0);
-    auto created = writer->add_namespace(spec);
-    REQUIRE(created.has_value());
+    auto created = add_ns(*writer, spec);
     const ScopeKey scope = file_scope("/data/failed_extent.dft");
 
     Batch entries = writer->batch(*created, scope, 0);
-    entries.put(view_of(dstd::String("key")), view_of(dstd::String("value")));
+    put_text(entries, "key", "value");
     REQUIRE(commit_waiting(*writer, std::move(entries)).has_value());
     CHECK(engine::CommitterTestHook::live_batches() == before + 1);
 
@@ -1158,9 +1003,7 @@ TEST_CASE("a failed record write latches for commit, flush and close") {
     engine::CommitterTestHook::reset();
     auto writer = make_writer(dir, manual_options(EXTENT));
     const NamespaceSpec spec = put_spec("latched", 0);
-    auto created = writer->add_namespace(spec);
-    REQUIRE(created.has_value());
-    const engine::NamespaceId space = *created;
+    const engine::NamespaceId space = require_ns(*writer, spec);
     const ScopeKey scope = file_scope("/data/latched.dft");
 
     const auto commit_one = [&](dstd::StringView key) {

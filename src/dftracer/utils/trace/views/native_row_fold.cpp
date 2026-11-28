@@ -147,10 +147,7 @@ dstd::Vector<std::uint8_t> validity_of(dstd::Span<const std::uint8_t> present) {
     if (std::all_of(present.begin(), present.end(),
                     [](std::uint8_t b) { return b != 0; }))
         return {};
-    dstd::Vector<std::uint8_t> v((present.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < present.size(); ++i)
-        if (present[i]) v[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-    return v;
+    return dataframe::bitmap_of(present);
 }
 
 // One array element or struct field value.
@@ -1309,24 +1306,17 @@ RowKeySource row_key_source(dstd::StringView sel, bool by_path) {
     const dstd::StringView key = common::strip_args_prefix(sel);
     const dstd::StringView field = is_top_level(sel) ? sel : key;
     if (is_top_level(sel) || is_hash_field(key)) {
-        if (field == "name")
-            out.kind = Kind::Name;
-        else if (field == "cat")
-            out.kind = Kind::Cat;
-        else if (field == "fhash")
-            out.kind = Kind::Fhash;
-        else if (field == "hhash")
-            out.kind = Kind::Hhash;
-        else if (field == "pid")
-            out.kind = Kind::Pid;
-        else if (field == "tid")
-            out.kind = Kind::Tid;
-        else if (field == "ts")
-            out.kind = Kind::Ts;
-        else if (field == "dur")
-            out.kind = Kind::Dur;
-        else
-            out.kind = Kind::Ph;
+        struct Named {
+            dstd::StringView name;
+            Kind kind;
+        };
+        static constexpr Named NAMED[] = {
+            {"name", Kind::Name},   {"cat", Kind::Cat}, {"fhash", Kind::Fhash},
+            {"hhash", Kind::Hhash}, {"pid", Kind::Pid}, {"tid", Kind::Tid},
+            {"ts", Kind::Ts},       {"dur", Kind::Dur}};
+        out.kind = Kind::Ph;
+        for (const Named& n : NAMED)
+            if (field == n.name) out.kind = n.kind;
         return out;
     }
     out.kind = Kind::Arg;

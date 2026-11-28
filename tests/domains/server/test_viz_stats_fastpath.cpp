@@ -14,87 +14,32 @@
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <domains/server/viz_serve.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/gzip_member_helpers.h>
 
 #include <fstream>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::domains::server;
+using namespace dftracer::utils::domains::server::viz_test;
 
-namespace {
-
-// One .pfw line. Duration events (ph=1) carry per-name-distinct durations so no
-// two names share a total (keeps the total-sorted output order deterministic).
-// A counter (ph=2, dur:0) is sprinkled in to exercise the has_dur path: the viz
-// stats fold counts a dur:0 event, and so must the stored per-chunk aggregate.
-dstd::String make_trace(int n) {
-    const char* names[] = {"read", "write", "open"};
-    const char* cats[] = {"POSIX", "STDIO", "MPI"};
-    const int durs[] = {100, 250, 40};
-    dstd::String s = "[\n";
-    for (int i = 0; i < n; ++i) {
-        int k = i % 3;
-        // name/cat/pid vary together so each group's per-key totals are
-        // distinct (no ties -> deterministic total-sorted output order).
-        s += "{\"id\":" + dstd::to_string(i) + ",\"name\":\"" + names[k] +
-             "\",\"cat\":\"" + cats[k] +
-             "\",\"pid\":" + dstd::to_string(1 + k) +
-             ",\"tid\":1,\"ts\":" + dstd::to_string(1000 + i) +
-             ",\"dur\":" + dstd::to_string(durs[k]) + ",\"ph\":1}\n";
-        if (i % 50 == 0) {
-            s += "{\"id\":" + dstd::to_string(i) +
-                 ",\"name\":\"cpu\",\"cat\":\"sys\",\"pid\":9,\"tid\":1,"
-                 "\"ts\":" +
-                 dstd::to_string(1000 + i) + ",\"dur\":0,\"ph\":2}\n";
-        }
-    }
-    return s;
-}
-
-void write_single_member(dstd::StringView path, dstd::StringView content) {
-    fileio::compress::GzipMemberCompressor comp;
-    auto member = comp.compress_member(content.data(), content.size());
-    REQUIRE(member.has_value());
-    dftu_utils_test::FileOut ofs(path);
-    ofs.write(reinterpret_cast<const char*>(member->data()),
-              static_cast<std::streamsize>(member->size()));
-}
-
-dstd::String stats_body(Router& router, dstd::StringView target) {
-    HttpRequest req;
-    req.method = "GET";
-    req.path = target;
-    dstd::String body;
-    Runtime rt(4);
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        HttpResponse resp = co_await router.handle(req);
-        CHECK(resp.status_code == 200);
-        body = resp.body;
-        co_return;
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), "stats").wait());
-    rt.shutdown();
-    return body;
-}
-
-}  // namespace
+namespace {}  // namespace
 
 TEST_SUITE("viz_stats_fastpath") {
     // The stored-aggregate fast path must produce byte-identical output to a
     // full live decode (nofast=1) for every unfiltered group-by-name window.
     TEST_CASE("fast path equals live scan over a multi-member trace") {
         const int n = 3000;
-        auto dir = dftu_utils_test::make_unique_test_path("viz_stats_fast");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
         // Not a .gz file: TraceIndex scans the dir and must see only the trace.
-        const dstd::String src = dstd::String((dir / "src.raw").str());
-        const dstd::String gz = dstd::String((dir / "trace.pfw.gz").str());
-        const dstd::String index_dir = dstd::String((dir / "idx").str());
+        const auto at = gzip_member_helpers::make_rechunk_case(
+            "viz_stats_fast", "src.raw", make_trace(n));
+        const dstd::String& src = at.src;
+        const dstd::String& gz = at.gz;
 
-        write_single_member(src, make_trace(n));
-
-        TraceIndex index(dstd::String(dir.str()), dstd::String(index_dir));
+        TraceIndex index(dstd::String(at.dir.str()),
+                         dstd::String(at.index_dir));
         {
             // Rechunk into many small members, then build the index; both need
             // a runtime. Members are the atomic decode/aggregate unit, so
@@ -140,8 +85,8 @@ TEST_SUITE("viz_stats_fastpath") {
                     "/api/viz/stats?begin=" + dstd::to_string(w.begin) +
                     "&end=" + dstd::to_string(w.end) +
                     "&summary=1&ts_normalize=0&group=" + g;
-                dstd::String fast = stats_body(router, q);
-                dstd::String live = stats_body(router, q + "&nofast=1");
+                dstd::String fast = get_body(router, q);
+                dstd::String live = get_body(router, q + "&nofast=1");
                 INFO("group=" << g << " window [" << w.begin << ", " << w.end
                               << "]");
                 CHECK(fast == live);

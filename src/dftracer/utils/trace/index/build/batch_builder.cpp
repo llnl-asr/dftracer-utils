@@ -752,21 +752,26 @@ static coro::CoroTask<void> run_streaming_pipeline(BatchWriteState* state) {
     co_return;
 }
 
+template <class To, class From>
+static void copy_build_options(To& to, const From& from) {
+    to.parallelism = from.parallelism;
+    to.checkpoint_size = from.checkpoint_size;
+    to.bloom_config = from.bloom_config;
+    to.build_bloom = from.build_bloom;
+    to.tier_only = from.tier_only;
+    to.memory_budget = from.memory_budget;
+    to.schema = from.schema;
+    to.force_rebuild = from.force_rebuild;
+    to.whole_members = from.whole_members;
+    to.walk_members = from.walk_members;
+}
+
 static dstd::UniquePtr<BatchWriteState> init_batch_write_state(
     IndexBuildBatchConfig& config) {
     auto state = dstd::make_unique<BatchWriteState>();
     state->file_count = config.file_paths.size();
     state->file_costs = config.file_costs;
-    state->parallelism = config.parallelism;
-    state->checkpoint_size = config.checkpoint_size;
-    state->bloom_config = config.bloom_config;
-    state->build_bloom = config.build_bloom;
-    state->tier_only = config.tier_only;
-    state->memory_budget = config.memory_budget;
-    state->schema = config.schema;
-    state->force_rebuild = config.force_rebuild;
-    state->whole_members = config.whole_members;
-    state->walk_members = config.walk_members;
+    copy_build_options(*state, config);
     state->progress = std::move(config.progress);
     state->bloom_dims = dstd::make_shared<dstd::Vector<dstd::String>>(
         config.bloom_dimensions.empty()
@@ -864,17 +869,8 @@ coro::CoroTask<IndexBuildBatchResult> BatchBuilder::process(
     for (std::size_t r = 0; r < roots.size(); ++r) {
         auto part = dstd::make_shared<IndexBuildBatchConfig>();
         part->index_dir = config.index_dir;
-        part->checkpoint_size = config.checkpoint_size;
-        part->parallelism = config.parallelism;
-        part->force_rebuild = config.force_rebuild;
-        part->build_bloom = config.build_bloom;
-        part->bloom_config = config.bloom_config;
+        copy_build_options(*part, config);
         part->bloom_dimensions = config.bloom_dimensions;
-        part->tier_only = config.tier_only;
-        part->memory_budget = config.memory_budget;
-        part->schema = config.schema;
-        part->whole_members = config.whole_members;
-        part->walk_members = config.walk_members;
         if (config.agg_fold_factory)
             part->agg_fold_factory =
                 [factory = &config.agg_fold_factory](

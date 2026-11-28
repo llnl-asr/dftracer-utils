@@ -110,6 +110,31 @@ static dftu_task* start(dftu_ctx* ctx, const dftu_plugin_host* h, dftu_job* job,
     return *t;
 }
 
+/* Joins the two `ops` with `join` (all or any) and starts the result. */
+static dftu_status join_and_start(dftu_ctx* ctx, const dftu_plugin_host* h,
+                                  dftu_status (*join)(dftu_ctx*, void*,
+                                                      dftu_job* const*,
+                                                      uint32_t, dftu_job**),
+                                  dftu_job* const* ops, const void* in,
+                                  void* out, dftu_task** t) {
+    dftu_job* joined;
+    dftu_status st = join(ctx, h->h, ops, 2, &joined);
+    if (st < 0) return st;
+    start(ctx, h, joined, in, out, t, &st);
+    return st;
+}
+
+/* A CPU job that waits for a cancel into ops[0], and `other` into ops[1]. */
+static dftu_status beside_waiter(dftu_ctx* ctx, const dftu_plugin_host* h,
+                                 int* saw_cancel, dftu_job_fn other,
+                                 dftu_job** ops) {
+    atomic_store(&g_waiter_started, 0);
+    const dftu_status st = leaf(ctx, h, c_wait_cancel, saw_cancel, DFTU_JOB_CPU,
+                                DFTU_T_I64, 8, DFTU_T_I64, 8, &ops[0]);
+    if (st < 0) return st;
+    return leaf_i64(ctx, h, other, NULL, &ops[1]);
+}
+
 /* (in*2) then (+10). */
 dftu_status dftu_test_task_pipe(dftu_ctx* ctx, const dftu_plugin_host* h,
                                 const int64_t* in, int64_t* out,
@@ -129,15 +154,11 @@ dftu_status dftu_test_task_pipe(dftu_ctx* ctx, const dftu_plugin_host* h,
 dftu_status dftu_test_task_all(dftu_ctx* ctx, const dftu_plugin_host* h,
                                const int64_t* in, int64_t* out, dftu_task** t) {
     dftu_job* ops[2];
-    dftu_job* all;
     dftu_status st = leaf_i64(ctx, h, c_double, NULL, &ops[0]);
     if (st < 0) return st;
     st = leaf_i64(ctx, h, c_plus10, NULL, &ops[1]);
     if (st < 0) return st;
-    st = task_of(h)->all(ctx, h->h, ops, 2, &all);
-    if (st < 0) return st;
-    start(ctx, h, all, in, out, t, &st);
-    return st;
+    return join_and_start(ctx, h, task_of(h)->all, ops, in, out, t);
 }
 
 /* The ABI rejects a mismatched pipe (i64 -> f64) with *mismatch set to its
@@ -164,18 +185,9 @@ dftu_status dftu_test_task_all_error(dftu_ctx* ctx, const dftu_plugin_host* h,
                                      const int64_t* in, int64_t* out,
                                      int* saw_cancel, dftu_task** t) {
     dftu_job* ops[2];
-    dftu_job* all;
-    dftu_status st;
-    atomic_store(&g_waiter_started, 0);
-    st = leaf(ctx, h, c_wait_cancel, saw_cancel, DFTU_JOB_CPU, DFTU_T_I64, 8,
-              DFTU_T_I64, 8, &ops[0]);
+    const dftu_status st = beside_waiter(ctx, h, saw_cancel, c_fail, ops);
     if (st < 0) return st;
-    st = leaf_i64(ctx, h, c_fail, NULL, &ops[1]);
-    if (st < 0) return st;
-    st = task_of(h)->all(ctx, h->h, ops, 2, &all);
-    if (st < 0) return st;
-    start(ctx, h, all, in, out, t, &st);
-    return st;
+    return join_and_start(ctx, h, task_of(h)->all, ops, in, out, t);
 }
 
 /* any(wait, plus10): the first to finish decides, so out = in+10, and the
@@ -184,18 +196,10 @@ dftu_status dftu_test_task_any_first(dftu_ctx* ctx, const dftu_plugin_host* h,
                                      const int64_t* in, int64_t* out,
                                      int* saw_cancel, dftu_task** t) {
     dftu_job* ops[2];
-    dftu_job* any;
-    dftu_status st;
-    atomic_store(&g_waiter_started, 0);
-    st = leaf(ctx, h, c_wait_cancel, saw_cancel, DFTU_JOB_CPU, DFTU_T_I64, 8,
-              DFTU_T_I64, 8, &ops[0]);
+    const dftu_status st =
+        beside_waiter(ctx, h, saw_cancel, c_plus10_late, ops);
     if (st < 0) return st;
-    st = leaf_i64(ctx, h, c_plus10_late, NULL, &ops[1]);
-    if (st < 0) return st;
-    st = task_of(h)->any(ctx, h->h, ops, 2, &any);
-    if (st < 0) return st;
-    start(ctx, h, any, in, out, t, &st);
-    return st;
+    return join_and_start(ctx, h, task_of(h)->any, ops, in, out, t);
 }
 
 /* any(wait, sleep(200 ms)) with no input or output: the deadline wins and the
@@ -204,17 +208,13 @@ dftu_status dftu_test_task_any_deadline(dftu_ctx* ctx,
                                         const dftu_plugin_host* h,
                                         int* saw_cancel, dftu_task** t) {
     dftu_job* ops[2];
-    dftu_job* any;
     dftu_status st = leaf(ctx, h, c_wait_cancel, saw_cancel, DFTU_JOB_CPU,
                           DFTU_T_VOID, 0, DFTU_T_VOID, 0, &ops[0]);
     atomic_store(&g_waiter_started, 0);
     if (st < 0) return st;
     st = task_of(h)->sleep(ctx, h->h, 200ull * 1000 * 1000, &ops[1]);
     if (st < 0) return st;
-    st = task_of(h)->any(ctx, h->h, ops, 2, &any);
-    if (st < 0) return st;
-    start(ctx, h, any, NULL, NULL, t, &st);
-    return st;
+    return join_and_start(ctx, h, task_of(h)->any, ops, NULL, NULL, t);
 }
 
 static atomic_int g_running;

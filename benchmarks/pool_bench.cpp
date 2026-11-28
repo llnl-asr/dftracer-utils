@@ -20,30 +20,29 @@
 //   loss)
 //
 // Each row prints the median ns per op.
+#include <bench_threads.h>
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/coro/yield.h>
-#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <thread>
 
 using namespace dftracer::utils;
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
+using dftu::bench::scaled;
+using Config = dftu::bench::ThreadsConfig;
 
 void require_ran(const dstd::Result<void>& ran) {
     if (ran.has_value()) return;
@@ -51,22 +50,10 @@ void require_ran(const dstd::Result<void>& ran) {
     std::exit(1);
 }
 
-struct Config {
-    std::size_t threads = 4;
-    std::size_t scale_percent = 100;
-    int reps = 5;
-    bool smoke = false;
-    const char* only = nullptr;
-};
-
 struct Outcome {
     std::uint64_t ops = 0;
     std::uint64_t counted = 0;
 };
-
-std::size_t scaled(const Config& config, std::size_t n) {
-    return std::max<std::size_t>(n * config.scale_percent / 100, 1);
-}
 
 coro::CoroTask<void> yielder(std::size_t rounds,
                              std::atomic<std::uint64_t>& counted) {
@@ -109,14 +96,17 @@ coro::CoroTask<void> relay_hop(coro::AsyncSemaphore& in,
     }
 }
 
-Outcome yield_storm(const Config& config, Runtime& rt) {
+// 4x threads coroutines, each `Task` of ROUNDS rounds at the scale of the
+// config. One op is one round of one coroutine.
+template <auto Task, std::size_t ROUNDS>
+Outcome per_task_case(const Config& config, Runtime& rt) {
     const std::size_t tasks = 4 * config.threads;
-    const std::size_t rounds = scaled(config, 20000);
+    const std::size_t rounds = scaled(config, ROUNDS);
     std::atomic<std::uint64_t> counted{0};
     require_ran(rt.block_on(
         coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
             for (std::size_t i = 0; i < tasks; ++i) {
-                scope.spawn(yielder(rounds, counted));
+                scope.spawn(Task(rounds, counted));
             }
             co_return;
         })));
@@ -135,20 +125,6 @@ Outcome spawn_join(const Config& config, Runtime& rt) {
     };
     require_ran(rt.block_on(body()));
     return {rounds * CHILDREN, counted.load()};
-}
-
-Outcome wave(const Config& config, Runtime& rt) {
-    const std::size_t tasks = 4 * config.threads;
-    const std::size_t rounds = scaled(config, 5000);
-    std::atomic<std::uint64_t> counted{0};
-    require_ran(rt.block_on(
-        coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
-            for (std::size_t i = 0; i < tasks; ++i) {
-                scope.spawn(waver(rounds, counted));
-            }
-            co_return;
-        })));
-    return {tasks * rounds, counted.load()};
 }
 
 Outcome relay(const Config& config, Runtime& rt) {
@@ -188,9 +164,9 @@ struct Case {
     Outcome (*run)(const Config&, Runtime&);
 };
 
-constexpr Case CASES[] = {{"yield_storm", yield_storm},
+constexpr Case CASES[] = {{"yield_storm", per_task_case<yielder, 20000>},
                           {"spawn_join", spawn_join},
-                          {"wave", wave},
+                          {"wave", per_task_case<waver, 5000>},
                           {"relay", relay},
                           {"spread", spread}};
 
@@ -198,51 +174,19 @@ constexpr Case CASES[] = {{"yield_storm", yield_storm},
 
 int main(int argc, char** argv) {
     Config config;
-    for (int i = 1; i < argc; ++i) {
-        const dstd::StringView arg = argv[i];
-        if (arg == "--smoke") {
-            config.smoke = true;
-            config.reps = 1;
-            config.scale_percent = 2;
-        } else if (arg == "--threads" && i + 1 < argc) {
-            config.threads = static_cast<std::size_t>(std::atoi(argv[++i]));
-        } else if (arg == "--reps" && i + 1 < argc) {
-            config.reps = std::atoi(argv[++i]);
-        } else if (arg == "--scale" && i + 1 < argc) {
-            config.scale_percent =
-                static_cast<std::size_t>(std::atoi(argv[++i]));
-        } else if (arg == "--case" && i + 1 < argc) {
-            config.only = argv[++i];
-        } else {
-            std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
-            return 2;
-        }
-    }
+    if (!dftu::bench::parse_threads_args(argc, argv, 2, config)) return 2;
     int failures = 0;
-    for (const Case& item : CASES) {
-        if (config.only != nullptr &&
-            std::strcmp(config.only, item.name) != 0) {
-            continue;
-        }
-        dstd::Vector<double> times;
-        for (int rep = 0; rep < config.reps; ++rep) {
-            Runtime rt(ExecutorConfig{.thread_count = config.threads}, false);
-            const auto start = dstd::steady_now();
-            const Outcome outcome = item.run(config, rt);
-            const std::chrono::duration<double, std::nano> took =
-                dstd::steady_now() - start;
+    dftu::bench::time_cases(
+        config, CASES,
+        [&](const Case& item, Runtime& rt) { return item.run(config, rt); },
+        [&](const Case& item, const Outcome& outcome) {
             if (outcome.ops != outcome.counted) {
                 std::fprintf(stderr, "%s: %llu ops, counted %llu\n", item.name,
                              static_cast<unsigned long long>(outcome.ops),
                              static_cast<unsigned long long>(outcome.counted));
                 ++failures;
             }
-            times.push_back(took.count() / static_cast<double>(outcome.ops));
-        }
-        std::sort(times.begin(), times.end());
-        std::printf("%-12s threads=%zu ns_per_op=%.1f\n", item.name,
-                    config.threads, times[times.size() / 2]);
-        std::fflush(stdout);
-    }
+            return outcome.ops;
+        });
     return failures == 0 ? 0 : 1;
 }

@@ -27,6 +27,7 @@
 #include <simdjson.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
+#include <trace/index/trace_index_helpers.h>
 #include <unistd.h>
 
 using namespace dftracer::utils;
@@ -332,13 +333,7 @@ TEST_SUITE("IndexBuilder") {
 
         auto members = index_take(trace::index::members(snapshot, file));
         auto spans = index_take(trace::index::spans(snapshot, file));
-        REQUIRE(spans.size() == members.size());
-        for (std::size_t i = 0; i < spans.size(); ++i) {
-            CHECK(spans[i].uc_offset == members[i].uc_offset);
-            CHECK(spans[i].uc_size == members[i].uc_size);
-            CHECK(spans[i].first_line_num == members[i].first_line_num);
-            CHECK(spans[i].last_line_num == members[i].last_line_num);
-        }
+        trace_index_helpers::check_spans_match_members(spans, members);
 
         // Events are attributed to the member that holds them, so a name
         // confined to one member yields exactly that chunk.

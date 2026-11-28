@@ -39,6 +39,34 @@ dstd::String write_trace(dstd::CStringView dir, int n, int events = EVENTS) {
         out);
 }
 
+struct PoolCount {
+    trace::index::build::IndexBuildBatchResult result;
+    decltype(memory::detail::debug_allocation_count()) pool;
+};
+
+// Builds `files` on four workers and counts the pool allocations of the build.
+PoolCount build_counting_pool(dstd::Span<const dstd::String> files,
+                              dstd::CStringView index_dir,
+                              dstd::StringView name) {
+    Runtime rt(4);
+    PoolCount out;
+    const auto pool_before = memory::detail::debug_allocation_count();
+    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
+        auto config =
+            dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
+        config->file_paths.assign(files.begin(), files.end());
+        config->index_dir = dstd::String(index_dir);
+        config->parallelism = 4;
+        out.result = co_await trace::index::build::BatchBuilder::process(
+            std::move(config));
+    });
+    dftu_utils_test::ok(rt.submit(std::move(task), name).wait());
+    out.pool = memory::detail::debug_allocation_count() - pool_before;
+    REQUIRE(out.pool > 0);
+    rt.shutdown();
+    return out;
+}
+
 }  // namespace
 
 TEST_SUITE("IndexParseAllocations") {
@@ -48,24 +76,8 @@ TEST_SUITE("IndexParseAllocations") {
         for (int i = 0; i < FILES; ++i)
             files.emplace_back(write_trace(env.dir(), i));
 
-        Runtime rt(4);
-        trace::index::build::IndexBuildBatchResult result;
-        const auto pool_before = memory::detail::debug_allocation_count();
-        auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-            auto config =
-                dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
-            config->file_paths = files;
-            config->index_dir = env.dir() + "/idx";
-            config->parallelism = 4;
-            result = co_await trace::index::build::BatchBuilder::process(
-                std::move(config));
-        });
-        dftu_utils_test::ok(
-            rt.submit(std::move(task), "parse-allocations").wait());
-        const auto pool =
-            memory::detail::debug_allocation_count() - pool_before;
-        REQUIRE(pool > 0);
-        rt.shutdown();
+        const auto [result, pool] =
+            build_counting_pool(files, env.dir() + "/idx", "parse-allocations");
 
         REQUIRE(result.indexed == FILES);
         const double per_event = static_cast<double>(pool) / (FILES * EVENTS);
@@ -85,24 +97,8 @@ TEST_SUITE("IndexParseAllocations") {
         for (int i = 0; i < SMALL_FILES; ++i)
             files.emplace_back(write_trace(env.dir(), i, SMALL_EVENTS));
 
-        Runtime rt(4);
-        trace::index::build::IndexBuildBatchResult result;
-        const auto pool_before = memory::detail::debug_allocation_count();
-        auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-            auto config =
-                dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
-            config->file_paths = files;
-            config->index_dir = env.dir() + "/idx";
-            config->parallelism = 4;
-            result = co_await trace::index::build::BatchBuilder::process(
-                std::move(config));
-        });
-        dftu_utils_test::ok(
-            rt.submit(std::move(task), "parse-allocations-small").wait());
-        const auto pool =
-            memory::detail::debug_allocation_count() - pool_before;
-        REQUIRE(pool > 0);
-        rt.shutdown();
+        const auto [result, pool] = build_counting_pool(
+            files, env.dir() + "/idx", "parse-allocations-small");
 
         REQUIRE(result.indexed == SMALL_FILES);
         const double per_file = static_cast<double>(pool) / SMALL_FILES;

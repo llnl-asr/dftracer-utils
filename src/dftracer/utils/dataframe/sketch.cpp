@@ -13,6 +13,22 @@
 
 namespace dftracer::utils::dataframe {
 
+namespace {
+
+// Moves the first bins up by `shift` and zeroes the vacated front.
+void shift_bins_up(std::uint32_t* store, int bin_count, int max_bins,
+                   int shift) {
+    if (shift <= 0 || bin_count <= 0) return;
+    const int to_move = std::min(bin_count, max_bins - shift);
+    if (to_move > 0)
+        std::memmove(store + shift, store,
+                     static_cast<std::size_t>(to_move) * sizeof(std::uint32_t));
+    std::memset(store, 0,
+                static_cast<std::size_t>(shift) * sizeof(std::uint32_t));
+}
+
+}  // namespace
+
 template <int BINS>
 BasicDDSketch<BINS>::BasicDDSketch(double relative_accuracy)
     : gamma_((1.0 + relative_accuracy) / (1.0 - relative_accuracy)),
@@ -157,18 +173,8 @@ void BasicDDSketch<BINS>::collapse_to_fit(int new_max_key) {
     } else {
         // new_min_key <= min_key_: data needs to shift right to make
         // room for the extended range below
-        int shift = min_key_ - new_min_key;
-        if (shift > 0 && bin_count_ > 0) {
-            int to_move = std::min(bin_count_, MAX_BINS - shift);
-            if (to_move > 0) {
-                std::memmove(
-                    &store_[shift], &store_[0],
-                    static_cast<std::size_t>(to_move) * sizeof(std::uint32_t));
-            }
-            std::memset(
-                &store_[0], 0,
-                static_cast<std::size_t>(shift) * sizeof(std::uint32_t));
-        }
+        shift_bins_up(store_.data(), bin_count_, MAX_BINS,
+                      min_key_ - new_min_key);
         offset_ = new_min_key;
         min_key_ = new_min_key;
     }
@@ -302,18 +308,8 @@ void BasicDDSketch<BINS>::merge(const BasicDDSketch& other) {
     }
 
     if (merged_min < min_key_) {
-        int shift = min_key_ - merged_min;
-        if (shift > 0 && bin_count_ > 0) {
-            int to_move = std::min(bin_count_, MAX_BINS - shift);
-            if (to_move > 0) {
-                std::memmove(
-                    &store_[shift], &store_[0],
-                    static_cast<std::size_t>(to_move) * sizeof(std::uint32_t));
-            }
-            std::memset(
-                &store_[0], 0,
-                static_cast<std::size_t>(shift) * sizeof(std::uint32_t));
-        }
+        shift_bins_up(store_.data(), bin_count_, MAX_BINS,
+                      min_key_ - merged_min);
         offset_ = merged_min;
         min_key_ = merged_min;
     }

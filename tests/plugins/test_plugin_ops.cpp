@@ -13,6 +13,7 @@
 #include <dftracer/utils/plugins/host/fold_adapter.h>
 #include <dftracer/utils/plugins/plugin.h>
 #include <doctest/doctest.h>
+#include <plugins/host_fixture.h>
 #include <plugins/test_abi_ctx.h>
 
 #include <cstdint>
@@ -21,25 +22,27 @@ using namespace dftracer::utils;
 
 namespace {
 
-struct TrivialSlice {
-    explicit TrivialSlice(const dftracer::utils::plugins::Config&) {}
-    void step(dataframe::FrameView, plugins::Host) {}
-    void merge(TrivialSlice&) {}
-    void finalize(plugins::Host) {}
-};
+using plugin_test::HostFixture;
 
-struct HostFixture {
-    dstd::StringIntern intern;
-    dftu_plugin* plugin =
-        dftracer::utils::plugins::make_plugin<TrivialSlice>(nullptr);
-    dstd::UniquePtr<plugins::host::PluginFold> fold =
-        dstd::make_unique<plugins::host::PluginFold>(plugin, intern);
-    dftu_plugin_host& host() { return fold->host(); }
-    ~HostFixture() {
-        fold.reset();
-        if (plugin && plugin->destroy) plugin->destroy(plugin->self);
-    }
-};
+const dftu_svc_ops* ops_of(HostFixture& fx) {
+    const auto* ops = static_cast<const dftu_svc_ops*>(
+        fx.host().get_service(fx.host().h, DFTU_SVC_OPS));
+    REQUIRE(ops);
+    return ops;
+}
+
+// register_op refuses `name`, and find then gives `found` for it.
+void check_register_refused(HostFixture& fx, dstd::CStringView name,
+                            const dftu_op_desc* found) {
+    INFO("op name: ", name.c_str());
+    const dftu_svc_ops* ops = ops_of(fx);
+    REQUIRE(ops->register_op);
+    dftu_op_desc desc{};
+    desc.name = name.c_str();
+    test_plugin_common::Ctx c;
+    CHECK(ops->register_op(c.get(), fx.host().h, &desc) < 0);
+    CHECK(ops->find(fx.host().h, name.c_str()) == found);
+}
 
 }  // namespace
 
@@ -95,9 +98,7 @@ TEST_CASE("plugin ops: run_op reports unknown names and bad arity") {
 
 TEST_CASE("plugin ops: unknown op and a failed op are distinguishable") {
     HostFixture fx;
-    const auto* ops = static_cast<const dftu_svc_ops*>(
-        fx.host().get_service(fx.host().h, DFTU_SVC_OPS));
-    REQUIRE(ops);
+    const dftu_svc_ops* ops = ops_of(fx);
     REQUIRE(ops->run);
 
     test_plugin_common::Ctx c;
@@ -134,42 +135,22 @@ TEST_CASE("plugin ops: find_op resolves a built-in by name") {
 
 TEST_CASE("plugin ops: a dftu. op name is refused") {
     HostFixture fx;
-    const auto* ops = static_cast<const dftu_svc_ops*>(
-        fx.host().get_service(fx.host().h, DFTU_SVC_OPS));
-    REQUIRE(ops);
-    REQUIRE(ops->register_op);
-
     // Shadowing a host op would silently change what every other plugin and
     // the planner resolve, so the name is refused before registration and the
     // host's own op keeps the name.
-    const dftu_op_desc* host_op = ops->find(fx.host().h, "dftu.hash.fnv1a");
+    const dftu_op_desc* host_op =
+        ops_of(fx)->find(fx.host().h, "dftu.hash.fnv1a");
     REQUIRE(host_op);
-    dftu_op_desc shadow{};
-    shadow.name = "dftu.hash.fnv1a";
-    test_plugin_common::Ctx c;
-    CHECK(ops->register_op(c.get(), fx.host().h, &shadow) < 0);
-    CHECK(ops->find(fx.host().h, "dftu.hash.fnv1a") == host_op);
-
-    dftu_op_desc fresh{};
-    fresh.name = "dftu.test.plugin_shadow";
-    CHECK(ops->register_op(c.get(), fx.host().h, &fresh) < 0);
-    CHECK(ops->find(fx.host().h, "dftu.test.plugin_shadow") == nullptr);
+    check_register_refused(fx, "dftu.hash.fnv1a", host_op);
+    check_register_refused(fx, "dftu.test.plugin_shadow", nullptr);
 }
 
 TEST_CASE("plugin ops: a bare op name is refused") {
     HostFixture fx;
-    const auto* ops = static_cast<const dftu_svc_ops*>(
-        fx.host().get_service(fx.host().h, DFTU_SVC_OPS));
-    REQUIRE(ops);
-
     // The bare namespace has no dot, so it fails the <plugin>.<name>
     // qualification a plugin op must have (reserved regardless of whether the
     // host currently populates it).
-    dftu_op_desc bare{};
-    bare.name = "my_op";
-    test_plugin_common::Ctx c;
-    CHECK(ops->register_op(c.get(), fx.host().h, &bare) < 0);
-    CHECK(ops->find(fx.host().h, "my_op") == nullptr);
+    check_register_refused(fx, "my_op", nullptr);
 }
 
 TEST_CASE("plugin agg: a dftu. accumulator name is refused") {

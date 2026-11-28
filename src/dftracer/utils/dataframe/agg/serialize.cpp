@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -110,6 +111,40 @@ void put_bytes(dstd::String& s, dstd::StringView b) {
     put(s, static_cast<std::uint64_t>(b.size()));
     s.append(b);
 }
+void put_flag(dstd::String& s, bool b) {
+    put(s, static_cast<std::uint8_t>(b ? 1 : 0));
+}
+// Every element as `W`.
+template <class W, class V>
+void put_all(dstd::String& s, const V& v) {
+    for (const auto& x : v) put(s, static_cast<W>(x));
+}
+template <class V>
+void put_all_bytes(dstd::String& s, const V& v) {
+    for (const auto& x : v) put_bytes(s, x);
+}
+// The first `n` elements as `W`, `fallback` past the end of `v`.
+template <class W, class V, class D>
+void put_padded(dstd::String& s, std::size_t n, const V& v, D fallback) {
+    for (std::size_t k = 0; k < n; ++k)
+        put(s, static_cast<W>(k < v.size() ? v[k] : fallback));
+}
+template <class Sketch>
+void put_sketches(dstd::String& s, dstd::Span<const Sketch> sketches) {
+    dstd::Vector<std::uint8_t> blob;
+    for (const Sketch& sk : sketches) {
+        sk.serialize_into(blob);
+        put(s, static_cast<std::uint32_t>(blob.size()));
+        s.append(reinterpret_cast<const char*>(blob.data()), blob.size());
+    }
+}
+void put_dyn_names(dstd::String& s, const AggState& st) {
+    put(s, static_cast<std::uint32_t>(st.dyn_names.size()));
+    for (std::size_t i = 0; i < st.dyn_names.size(); ++i) {
+        put_bytes(s, st.dyn_name(static_cast<std::uint32_t>(i)));
+        put(s, static_cast<std::uint8_t>(st.dyn_domain[i]));
+    }
+}
 // A bounded reader: a blob from another process is untrusted bytes, so every
 // read checks the end and every count is checked against the bytes left
 // (each counted element costs at least one byte to read) before a container
@@ -165,6 +200,37 @@ struct Reader {
         stat_from_words(w, f);
         return f;
     }
+    bool flag() { return get<std::uint8_t>() != 0; }
+    // Reads `n` length-prefixed sketches into `out`; false on a corrupt blob.
+    template <class Sketch, class V>
+    bool get_sketches(V& out, std::size_t n) {
+        if (!count(n)) return false;
+        out.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::uint32_t blen = get<std::uint32_t>();
+            if (!count(blen)) return false;
+            out.push_back(Sketch::deserialize(
+                reinterpret_cast<const std::uint8_t*>(p), blen));
+            p += blen;
+        }
+        return true;
+    }
+    // Counts `n` against the bytes left, then sizes `v` to it.
+    template <class V>
+    bool resized(V& v, std::size_t n) {
+        if (!count(n)) return false;
+        v.resize(n);
+        return true;
+    }
+    // Reads every element of `v` as a `W`.
+    template <class W, class V>
+    void get_all(V& v) {
+        for (auto& x : v) x = static_cast<typename V::value_type>(get<W>());
+    }
+    template <class V>
+    void get_all_bytes(V& v) {
+        for (auto& x : v) x = get_bytes();
+    }
     dstd::String get_bytes() {
         std::uint64_t n = get<std::uint64_t>();
         if (!count(n)) return {};
@@ -216,33 +282,17 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
     if (compact) s.append(COMPACT_MAGIC, sizeof(COMPACT_MAGIC));
     put(s, static_cast<std::uint32_t>(st.specs.size()));
     put(s, static_cast<std::uint32_t>(st.nkeys));
-    for (char b : st.key_is_bytes) put(s, static_cast<std::uint8_t>(b));
-    for (std::size_t k = 0; k < st.nkeys; ++k)
-        put(s, static_cast<std::uint8_t>(k < st.key_domain.size()
-                                             ? st.key_domain[k]
-                                             : FieldStatDomain::I64));
-    for (std::size_t k = 0; k < st.nkeys; ++k)
-        put(s, static_cast<std::uint8_t>(
-                   k < st.key_type.size() ? st.key_type[k] : TypeId::Int64));
-    for (std::size_t k = 0; k < st.nkeys; ++k)
-        put(s, static_cast<std::uint8_t>(k < st.key_json.size() ? st.key_json[k]
-                                                                : 0));
-    for (std::size_t k = 0; k < st.nkeys; ++k)
-        put(s, static_cast<std::int32_t>(k < st.key_time_unit.size()
-                                             ? st.key_time_unit[k]
-                                             : TimeUnit::Micro));
+    put_all<std::uint8_t>(s, st.key_is_bytes);
+    put_padded<std::uint8_t>(s, st.nkeys, st.key_domain, FieldStatDomain::I64);
+    put_padded<std::uint8_t>(s, st.nkeys, st.key_type, TypeId::Int64);
+    put_padded<std::uint8_t>(s, st.nkeys, st.key_json, 0);
+    put_padded<std::int32_t>(s, st.nkeys, st.key_time_unit, TimeUnit::Micro);
     for (std::size_t k = 0; k < st.nkeys; ++k)
         put_bytes(s, k < st.key_timezone.size() ? st.key_timezone[k]
                                                 : dstd::String());
-    for (std::size_t k = 0; k < st.nkeys; ++k)
-        put(s, k < st.key_byte_width.size() ? st.key_byte_width[k]
-                                            : std::int32_t{0});
-    for (std::size_t k = 0; k < st.nkeys; ++k)
-        put(s, k < st.key_decimal_precision.size() ? st.key_decimal_precision[k]
-                                                   : std::int32_t{0});
-    for (std::size_t k = 0; k < st.nkeys; ++k)
-        put(s, k < st.key_decimal_scale.size() ? st.key_decimal_scale[k]
-                                               : std::int32_t{0});
+    put_padded<std::int32_t>(s, st.nkeys, st.key_byte_width, 0);
+    put_padded<std::int32_t>(s, st.nkeys, st.key_decimal_precision, 0);
+    put_padded<std::int32_t>(s, st.nkeys, st.key_decimal_scale, 0);
     for (const AggSpec& sp : st.specs) {
         put(s, static_cast<std::int32_t>(sp.op));
         put(s, sp.value_col);
@@ -257,8 +307,7 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
         for (const std::int32_t a : sp.args) put(s, a);
     }
     put(s, static_cast<std::uint32_t>(st.nf));
-    for (FieldStatDomain d : st.field_domain)
-        put(s, static_cast<std::uint8_t>(d));
+    put_all<std::uint8_t>(s, st.field_domain);
     for (std::size_t fj = 0; fj < st.nf; ++fj) {
         put(s, static_cast<std::uint8_t>(fj < st.field_type.size()
                                              ? st.field_type[fj]
@@ -269,11 +318,8 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
         put_bytes(s, fj < st.field_timezone.size() ? st.field_timezone[fj]
                                                    : dstd::String());
     }
-    put(s, static_cast<std::uint8_t>(st.has_fl ? 1 : 0));
-    if (st.has_fl)
-        for (std::size_t fj = 0; fj < st.nf; ++fj)
-            put(s, static_cast<std::uint8_t>(
-                       fj < st.field_is_str.size() ? st.field_is_str[fj] : 0));
+    put_flag(s, st.has_fl);
+    if (st.has_fl) put_padded<std::uint8_t>(s, st.nf, st.field_is_str, 0);
     const std::int64_t ng = st.ngroups();
     put(s, ng);
     for (std::size_t k = 0; k < st.nkeys; ++k) {
@@ -283,39 +329,25 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
             for (std::int64_t v : st.ikey_cols[k]) put(s, v);
         for (std::uint8_t v : st.nkey_cols[k]) put(s, v);
     }
-    for (std::uint64_t c : st.counts) put(s, c);
+    put_all<std::uint64_t>(s, st.counts);
     for (const FieldStat& f : st.fstats) put_stat(s, f, compact);
     if (st.has_fl) {
-        for (std::uint64_t b : st.fl_first) put(s, b);
-        for (std::uint64_t b : st.fl_last) put(s, b);
-        for (std::int64_t x : st.fl_first_idx) put(s, x);
-        for (std::int64_t x : st.fl_last_idx) put(s, x);
-        for (const dstd::String& v : st.fl_first_s) put_bytes(s, v);
-        for (const dstd::String& v : st.fl_last_s) put_bytes(s, v);
+        put_all<std::uint64_t>(s, st.fl_first);
+        put_all<std::uint64_t>(s, st.fl_last);
+        put_all<std::int64_t>(s, st.fl_first_idx);
+        put_all<std::int64_t>(s, st.fl_last_idx);
+        put_all_bytes(s, st.fl_first_s);
+        put_all_bytes(s, st.fl_last_s);
     }
-    if (st.has_sketch) {
-        dstd::Vector<std::uint8_t> blob;
-        for (const DDSketch& sk : st.sketches) {
-            sk.serialize_into(blob);
-            put(s, static_cast<std::uint32_t>(blob.size()));
-            s.append(reinterpret_cast<const char*>(blob.data()), blob.size());
-        }
-    }
-    if (st.has_msk) {
-        dstd::Vector<std::uint8_t> blob;
-        for (const MergeSketch& sk : st.msk) {
-            sk.serialize_into(blob);
-            put(s, static_cast<std::uint32_t>(blob.size()));
-            s.append(reinterpret_cast<const char*>(blob.data()), blob.size());
-        }
-    }
-    put(s, static_cast<std::uint8_t>(st.has_arg ? 1 : 0));
+    if (st.has_sketch) put_sketches<DDSketch>(s, st.sketches);
+    if (st.has_msk) put_sketches<MergeSketch>(s, st.msk);
+    put_flag(s, st.has_arg);
     if (st.has_arg) {
-        for (double b : st.arg_by) put(s, b);
-        for (char h : st.arg_has) put(s, static_cast<std::uint8_t>(h));
-        for (const dstd::String& r : st.arg_repr) put_bytes(s, r);
+        put_all<double>(s, st.arg_by);
+        put_all<std::uint8_t>(s, st.arg_has);
+        put_all_bytes(s, st.arg_repr);
     }
-    put(s, static_cast<std::uint8_t>(st.has_set ? 1 : 0));
+    put_flag(s, st.has_set);
     if (st.has_set) {
         for (const AggState::StringSet& gset : st.sets) {
             put(s, static_cast<std::uint32_t>(gset.size()));
@@ -324,7 +356,7 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
             for (const dstd::StringView v : sorted) put_bytes(s, v);
         }
     }
-    put(s, static_cast<std::uint8_t>(st.has_occ ? 1 : 0));
+    put_flag(s, st.has_occ);
     if (st.has_occ) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st.n_occ;
         for (std::size_t i = 0; i < sz; ++i) put(s, st.occ_total[i]);
@@ -338,7 +370,7 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
             }
         }
     }
-    put(s, static_cast<std::uint8_t>(st.has_dyn ? 1 : 0));
+    put_flag(s, st.has_dyn);
     if (st.has_dyn) {
         put(s, static_cast<std::uint32_t>(st.dyn_specs.size()));
         for (const AggDynSpec& d : st.dyn_specs) {
@@ -346,16 +378,12 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
             put(s, d.param);
             put_bytes(s, d.out_prefix);
         }
-        put(s, static_cast<std::uint8_t>(st.dyn_has_sketch ? 1 : 0));
+        put_flag(s, st.dyn_has_sketch);
         // Tag, name table once (name and domain), then each group's cells by
         // id.
         if (st.dyn_light_on) {
             s.append(DYN_LIGHT_MAGIC, sizeof(DYN_LIGHT_MAGIC));
-            put(s, static_cast<std::uint32_t>(st.dyn_names.size()));
-            for (std::size_t i = 0; i < st.dyn_names.size(); ++i) {
-                put_bytes(s, st.dyn_name(static_cast<std::uint32_t>(i)));
-                put(s, static_cast<std::uint8_t>(st.dyn_domain[i]));
-            }
+            put_dyn_names(s, st);
             // The record the words are read with, so a reader whose mask rules
             // differ from the writer's fails here.
             put(s, st.dyn_light_mask);
@@ -373,11 +401,7 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
             }
         } else {
             s.append(DYN_FULL_MAGIC, sizeof(DYN_FULL_MAGIC));
-            put(s, static_cast<std::uint32_t>(st.dyn_names.size()));
-            for (std::size_t i = 0; i < st.dyn_names.size(); ++i) {
-                put_bytes(s, st.dyn_name(static_cast<std::uint32_t>(i)));
-                put(s, static_cast<std::uint8_t>(st.dyn_domain[i]));
-            }
+            put_dyn_names(s, st);
             for (std::int64_t g = 0; g < ng; ++g) {
                 const dstd::Vector<DynCell>& cells =
                     st.dyn_fs[static_cast<std::size_t>(g)];
@@ -407,29 +431,27 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
     // Which specs have a position slot follows from the specs, so a state
     // without one keeps its bytes.
     if (st.has_apos) {
-        for (std::uint64_t b : st.apos_bits) put(s, b);
-        for (std::int64_t k : st.apos_rank) put(s, k);
-        for (std::uint8_t d : st.apos_dom) put(s, d);
+        put_all<std::uint64_t>(s, st.apos_bits);
+        put_all<std::int64_t>(s, st.apos_rank);
+        put_all<std::uint8_t>(s, st.apos_dom);
     }
     // As the position slots, the bitwise slots follow from the specs.
     if (st.has_bw) {
-        for (TypeId t : st.bw_type) put(s, static_cast<std::uint8_t>(t));
-        for (std::uint64_t b : st.bw_acc) put(s, b);
-        for (std::uint8_t b : st.bw_seen) put(s, b);
+        put_all<std::uint8_t>(s, st.bw_type);
+        put_all<std::uint64_t>(s, st.bw_acc);
+        put_all<std::uint8_t>(s, st.bw_seen);
     }
-    put(s, static_cast<std::uint8_t>(st.has_bitor ? 1 : 0));
-    if (st.has_bitor)
-        for (std::uint64_t b : st.bitor_acc) put(s, b);
-    put(s, static_cast<std::uint8_t>(st.has_prod ? 1 : 0));
-    if (st.has_prod)
-        for (double p : st.prod_acc) put(s, p);
-    put(s, static_cast<std::uint8_t>(st.has_qv ? 1 : 0));
+    put_flag(s, st.has_bitor);
+    if (st.has_bitor) put_all<std::uint64_t>(s, st.bitor_acc);
+    put_flag(s, st.has_prod);
+    if (st.has_prod) put_all<double>(s, st.prod_acc);
+    put_flag(s, st.has_qv);
     if (st.has_qv)
         for (const dstd::Vector<double>& values : st.qv) {
             put(s, static_cast<std::uint64_t>(values.size()));
             for (double v : values) put(s, v);
         }
-    put(s, static_cast<std::uint8_t>(st.has_kmv ? 1 : 0));
+    put_flag(s, st.has_kmv);
     if (st.has_kmv) {
         for (const KmvMap& m : st.kmv) {
             put(s, static_cast<std::uint32_t>(m.size()));
@@ -439,7 +461,7 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
             }
         }
     }
-    put(s, static_cast<std::uint8_t>(st.has_lst ? 1 : 0));
+    put_flag(s, st.has_lst);
     if (st.has_lst) {
         for (const ListItems& items : st.lst) {
             put(s, static_cast<std::uint32_t>(items.size()));
@@ -449,7 +471,7 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
             }
         }
     }
-    put(s, static_cast<std::uint8_t>(st.has_ss ? 1 : 0));
+    put_flag(s, st.has_ss);
     if (st.has_ss) {
         for (const SpaceSavingMap& m : st.ss_counters) {
             put(s, static_cast<std::uint32_t>(m.size()));
@@ -459,7 +481,7 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
             }
         }
     }
-    put(s, static_cast<std::uint8_t>(st.has_co ? 1 : 0));
+    put_flag(s, st.has_co);
     if (st.has_co) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st.n_co;
         for (std::size_t i = 0; i < sz; ++i) {
@@ -484,11 +506,10 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
         dstd::String bytes;
         for (std::size_t i = 0; i < st.udafs.size(); ++i) {
             const AggState::UdafSlot& slot = st.udafs[i];
-            put(s, static_cast<std::uint8_t>(slot.binding ? 1 : 0));
+            put_flag(s, static_cast<bool>(slot.binding));
             if (!slot.binding) continue;
             put(s, static_cast<std::uint32_t>(slot.arg_types.size()));
-            for (const TypeId t : slot.arg_types)
-                put(s, static_cast<std::uint8_t>(t));
+            put_all<std::uint8_t>(s, slot.arg_types);
             dstd::Result<UdafStates*> table = st.udaf_table(i);
             if (!table) {
                 st.udaf_note(std::move(table.error()));
@@ -535,51 +556,40 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     const std::uint32_t ns = r.get<std::uint32_t>();
     const std::uint32_t nkeys = r.get<std::uint32_t>();
     st->nkeys = nkeys;
-    if (!r.count(nkeys)) return corrupt_blob();
-    st->key_is_bytes.resize(nkeys);
-    for (std::uint32_t k = 0; k < nkeys; ++k)
-        st->key_is_bytes[k] = static_cast<char>(r.get<std::uint8_t>());
-    if (!r.count(nkeys)) return corrupt_blob();
-    st->key_domain.resize(nkeys);
+    if (!r.resized(st->key_is_bytes, nkeys)) return corrupt_blob();
+    r.get_all<std::uint8_t>(st->key_is_bytes);
+    if (!r.resized(st->key_domain, nkeys)) return corrupt_blob();
     for (std::uint32_t k = 0; k < nkeys; ++k) {
         const std::uint8_t d = r.get<std::uint8_t>();
         if (d > static_cast<std::uint8_t>(FieldStatDomain::F64))
             return corrupt_blob();
         st->key_domain[k] = static_cast<FieldStatDomain>(d);
     }
-    if (!r.count(nkeys)) return corrupt_blob();
-    st->key_type.resize(nkeys);
+    if (!r.resized(st->key_type, nkeys)) return corrupt_blob();
     for (std::uint32_t k = 0; k < nkeys; ++k) {
         const std::uint8_t t = r.get<std::uint8_t>();
         if (t > static_cast<std::uint8_t>(TypeId::Map)) return corrupt_blob();
         st->key_type[k] = static_cast<TypeId>(t);
     }
-    if (!r.count(nkeys)) return corrupt_blob();
-    st->key_json.resize(nkeys);
+    if (!r.resized(st->key_json, nkeys)) return corrupt_blob();
     for (std::uint32_t k = 0; k < nkeys; ++k)
         st->key_json[k] = r.get<std::uint8_t>() != 0;
-    if (!r.count(nkeys)) return corrupt_blob();
-    st->key_time_unit.resize(nkeys);
+    if (!r.resized(st->key_time_unit, nkeys)) return corrupt_blob();
     for (std::uint32_t k = 0; k < nkeys; ++k)
         st->key_time_unit[k] = read_time_unit(r);
-    if (!r.count(nkeys)) return corrupt_blob();
-    st->key_timezone.resize(nkeys);
+    if (!r.resized(st->key_timezone, nkeys)) return corrupt_blob();
     for (std::uint32_t k = 0; k < nkeys; ++k)
         st->key_timezone[k] = r.get_bytes();
-    if (!r.count(nkeys)) return corrupt_blob();
-    st->key_byte_width.resize(nkeys);
+    if (!r.resized(st->key_byte_width, nkeys)) return corrupt_blob();
     for (std::uint32_t k = 0; k < nkeys; ++k)
         st->key_byte_width[k] = r.get<std::int32_t>();
-    if (!r.count(nkeys)) return corrupt_blob();
-    st->key_decimal_precision.resize(nkeys);
+    if (!r.resized(st->key_decimal_precision, nkeys)) return corrupt_blob();
     for (std::uint32_t k = 0; k < nkeys; ++k)
         st->key_decimal_precision[k] = r.get<std::int32_t>();
-    if (!r.count(nkeys)) return corrupt_blob();
-    st->key_decimal_scale.resize(nkeys);
+    if (!r.resized(st->key_decimal_scale, nkeys)) return corrupt_blob();
     for (std::uint32_t k = 0; k < nkeys; ++k)
         st->key_decimal_scale[k] = r.get<std::int32_t>();
-    if (!r.count(ns)) return corrupt_blob();
-    st->specs.resize(ns);
+    if (!r.resized(st->specs, ns)) return corrupt_blob();
     for (std::uint32_t i = 0; i < ns; ++i) {
         const std::int32_t op = r.get<std::int32_t>();
         if (op < 0 || op > static_cast<std::int32_t>(AGG_OP_LAST))
@@ -611,13 +621,11 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
                                   st->init_error);
     const std::uint32_t nf = r.get<std::uint32_t>();
     if (nf != st->nf) return corrupt_blob();
-    if (!r.count(nf)) return corrupt_blob();
-    st->field_domain.resize(nf);
+    if (!r.resized(st->field_domain, nf)) return corrupt_blob();
     for (std::uint32_t i = 0; i < nf; ++i)
         st->field_domain[i] =
             static_cast<FieldStatDomain>(r.get<std::uint8_t>());
-    if (!r.count(nf)) return corrupt_blob();
-    st->field_type.resize(nf);
+    if (!r.resized(st->field_type, nf)) return corrupt_blob();
     st->field_time_unit.resize(nf);
     st->field_timezone.resize(nf);
     for (std::uint32_t i = 0; i < nf; ++i) {
@@ -627,118 +635,74 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
         st->field_time_unit[i] = read_time_unit(r);
         st->field_timezone[i] = r.get_bytes();
     }
-    if (st->has_fl != (r.get<std::uint8_t>() != 0)) return corrupt_blob();
+    if (st->has_fl != r.flag()) return corrupt_blob();
     if (st->has_fl) {
-        if (!r.count(nf)) return corrupt_blob();
-        st->field_is_str.resize(nf);
-        for (std::uint32_t i = 0; i < nf; ++i)
-            st->field_is_str[i] = static_cast<char>(r.get<std::uint8_t>());
+        if (!r.resized(st->field_is_str, nf)) return corrupt_blob();
+        r.get_all<std::uint8_t>(st->field_is_str);
     }
     const std::int64_t ng = r.get<std::int64_t>();
     if (ng < 0) return corrupt_blob();
-    if (!r.count(nkeys)) return corrupt_blob();
-    st->ikey_cols.resize(nkeys);
-    if (!r.count(nkeys)) return corrupt_blob();
-    st->skey_cols.resize(nkeys);
-    if (!r.count(nkeys)) return corrupt_blob();
-    st->nkey_cols.resize(nkeys);
+    if (!r.resized(st->ikey_cols, nkeys)) return corrupt_blob();
+    if (!r.resized(st->skey_cols, nkeys)) return corrupt_blob();
+    if (!r.resized(st->nkey_cols, nkeys)) return corrupt_blob();
+    const auto groups = static_cast<std::size_t>(ng);
     for (std::uint32_t k = 0; k < nkeys; ++k) {
         if (st->key_is_bytes[k]) {
-            if (!r.count(static_cast<std::size_t>(ng))) return corrupt_blob();
-            st->skey_cols[k].resize(static_cast<std::size_t>(ng));
-            for (std::int64_t g = 0; g < ng; ++g)
-                st->skey_cols[k][static_cast<std::size_t>(g)] = r.get_bytes();
+            if (!r.resized(st->skey_cols[k], groups)) return corrupt_blob();
+            r.get_all_bytes(st->skey_cols[k]);
         } else {
-            if (!r.count(static_cast<std::size_t>(ng))) return corrupt_blob();
-            st->ikey_cols[k].resize(static_cast<std::size_t>(ng));
-            for (std::int64_t g = 0; g < ng; ++g)
-                st->ikey_cols[k][static_cast<std::size_t>(g)] =
-                    r.get<std::int64_t>();
+            if (!r.resized(st->ikey_cols[k], groups)) return corrupt_blob();
+            r.get_all<std::int64_t>(st->ikey_cols[k]);
         }
-        if (!r.count(static_cast<std::size_t>(ng))) return corrupt_blob();
-        st->nkey_cols[k].resize(static_cast<std::size_t>(ng));
-        for (std::int64_t g = 0; g < ng; ++g)
-            st->nkey_cols[k][static_cast<std::size_t>(g)] =
-                r.get<std::uint8_t>();
+        if (!r.resized(st->nkey_cols[k], groups)) return corrupt_blob();
+        r.get_all<std::uint8_t>(st->nkey_cols[k]);
     }
     st->rebuild_key_buckets(ng);
-    if (!r.count(static_cast<std::size_t>(ng))) return corrupt_blob();
-    st->counts.resize(static_cast<std::size_t>(ng));
-    for (std::int64_t g = 0; g < ng; ++g)
-        st->counts[static_cast<std::size_t>(g)] = r.get<std::uint64_t>();
-    if (!r.count(static_cast<std::size_t>(ng) * nf)) return corrupt_blob();
-    st->fstats.resize(static_cast<std::size_t>(ng) * nf);
+    if (!r.resized(st->counts, static_cast<std::size_t>(ng)))
+        return corrupt_blob();
+    r.get_all<std::uint64_t>(st->counts);
+    if (!r.resized(st->fstats, static_cast<std::size_t>(ng) * nf))
+        return corrupt_blob();
     for (std::size_t i = 0; i < st->fstats.size(); ++i)
         st->fstats[i] = r.get_stat(compact);
     if (st->has_fl) {
         const std::size_t sz = static_cast<std::size_t>(ng) * nf;
-        if (!r.count(sz)) return corrupt_blob();
-        st->fl_first.resize(sz);
-        if (!r.count(sz)) return corrupt_blob();
-        st->fl_last.resize(sz);
-        if (!r.count(sz)) return corrupt_blob();
-        st->fl_first_idx.resize(sz);
-        if (!r.count(sz)) return corrupt_blob();
-        st->fl_last_idx.resize(sz);
-        if (!r.count(sz)) return corrupt_blob();
-        st->fl_first_s.resize(sz);
-        if (!r.count(sz)) return corrupt_blob();
-        st->fl_last_s.resize(sz);
-        for (std::size_t i = 0; i < sz; ++i)
-            st->fl_first[i] = r.get<std::uint64_t>();
-        for (std::size_t i = 0; i < sz; ++i)
-            st->fl_last[i] = r.get<std::uint64_t>();
-        for (std::size_t i = 0; i < sz; ++i)
-            st->fl_first_idx[i] = r.get<std::int64_t>();
-        for (std::size_t i = 0; i < sz; ++i)
-            st->fl_last_idx[i] = r.get<std::int64_t>();
-        for (std::size_t i = 0; i < sz; ++i) st->fl_first_s[i] = r.get_bytes();
-        for (std::size_t i = 0; i < sz; ++i) st->fl_last_s[i] = r.get_bytes();
+        if (!r.resized(st->fl_first, sz)) return corrupt_blob();
+        if (!r.resized(st->fl_last, sz)) return corrupt_blob();
+        if (!r.resized(st->fl_first_idx, sz)) return corrupt_blob();
+        if (!r.resized(st->fl_last_idx, sz)) return corrupt_blob();
+        if (!r.resized(st->fl_first_s, sz)) return corrupt_blob();
+        if (!r.resized(st->fl_last_s, sz)) return corrupt_blob();
+        r.get_all<std::uint64_t>(st->fl_first);
+        r.get_all<std::uint64_t>(st->fl_last);
+        r.get_all<std::int64_t>(st->fl_first_idx);
+        r.get_all<std::int64_t>(st->fl_last_idx);
+        r.get_all_bytes(st->fl_first_s);
+        r.get_all_bytes(st->fl_last_s);
     }
     if (st->has_sketch) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_sketch;
-        if (!r.count(sz)) return corrupt_blob();
-        st->sketches.reserve(sz);
-        for (std::size_t i = 0; i < sz; ++i) {
-            const std::uint32_t blen = r.get<std::uint32_t>();
-            if (!r.count(blen)) return corrupt_blob();
-            st->sketches.push_back(DDSketch::deserialize(
-                reinterpret_cast<const std::uint8_t*>(r.p), blen));
-            r.p += blen;
-        }
+        if (!r.get_sketches<DDSketch>(st->sketches, sz)) return corrupt_blob();
     }
     if (st->has_msk) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_msk;
-        if (!r.count(sz)) return corrupt_blob();
-        st->msk.reserve(sz);
-        for (std::size_t i = 0; i < sz; ++i) {
-            const std::uint32_t blen = r.get<std::uint32_t>();
-            if (!r.count(blen)) return corrupt_blob();
-            st->msk.push_back(MergeSketch::deserialize(
-                reinterpret_cast<const std::uint8_t*>(r.p), blen));
-            r.p += blen;
-        }
+        if (!r.get_sketches<MergeSketch>(st->msk, sz)) return corrupt_blob();
     }
-    if (st->has_arg != (r.get<std::uint8_t>() != 0)) return corrupt_blob();
+    if (st->has_arg != r.flag()) return corrupt_blob();
     if (st->has_arg) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_arg;
         const std::size_t rz = static_cast<std::size_t>(ng) * st->n_arg_repr;
-        if (!r.count(sz)) return corrupt_blob();
-        st->arg_by.resize(sz);
-        if (!r.count(sz)) return corrupt_blob();
-        st->arg_has.resize(sz);
-        if (!r.count(rz)) return corrupt_blob();
-        st->arg_repr.resize(rz);
-        for (std::size_t i = 0; i < sz; ++i) st->arg_by[i] = r.get<double>();
-        for (std::size_t i = 0; i < sz; ++i)
-            st->arg_has[i] = static_cast<char>(r.get<std::uint8_t>());
-        for (std::size_t i = 0; i < rz; ++i) st->arg_repr[i] = r.get_bytes();
+        if (!r.resized(st->arg_by, sz)) return corrupt_blob();
+        if (!r.resized(st->arg_has, sz)) return corrupt_blob();
+        if (!r.resized(st->arg_repr, rz)) return corrupt_blob();
+        r.get_all<double>(st->arg_by);
+        r.get_all<std::uint8_t>(st->arg_has);
+        r.get_all_bytes(st->arg_repr);
     }
-    if (st->has_set != (r.get<std::uint8_t>() != 0)) return corrupt_blob();
+    if (st->has_set != r.flag()) return corrupt_blob();
     if (st->has_set) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_set;
-        if (!r.count(sz)) return corrupt_blob();
-        st->sets.resize(sz);
+        if (!r.resized(st->sets, sz)) return corrupt_blob();
         for (std::size_t i = 0; i < sz; ++i) {
             const std::uint32_t cnt = r.get<std::uint32_t>();
             if (!r.count(cnt)) return corrupt_blob();
@@ -746,23 +710,16 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
                 st->sets[i].insert(r.get_bytes());
         }
     }
-    if (st->has_occ != (r.get<std::uint8_t>() != 0)) return corrupt_blob();
+    if (st->has_occ != r.flag()) return corrupt_blob();
     if (st->has_occ) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_occ;
-        if (!r.count(sz)) return corrupt_blob();
-        st->occ_total.resize(sz);
-        if (!r.count(sz)) return corrupt_blob();
-        st->occ_ts.resize(sz);
-        if (!r.count(sz)) return corrupt_blob();
-        st->occ_te.resize(sz);
-        if (!r.count(sz)) return corrupt_blob();
-        st->occ_deltas.resize(sz);
-        for (std::size_t i = 0; i < sz; ++i)
-            st->occ_total[i] = r.get<std::uint64_t>();
-        for (std::size_t i = 0; i < sz; ++i)
-            st->occ_ts[i] = r.get<std::uint64_t>();
-        for (std::size_t i = 0; i < sz; ++i)
-            st->occ_te[i] = r.get<std::uint64_t>();
+        if (!r.resized(st->occ_total, sz)) return corrupt_blob();
+        if (!r.resized(st->occ_ts, sz)) return corrupt_blob();
+        if (!r.resized(st->occ_te, sz)) return corrupt_blob();
+        if (!r.resized(st->occ_deltas, sz)) return corrupt_blob();
+        r.get_all<std::uint64_t>(st->occ_total);
+        r.get_all<std::uint64_t>(st->occ_ts);
+        r.get_all<std::uint64_t>(st->occ_te);
         for (std::size_t i = 0; i < sz; ++i) {
             const std::uint64_t cnt = r.get<std::uint64_t>();
             if (!r.count(static_cast<std::size_t>(cnt))) return corrupt_blob();
@@ -780,8 +737,7 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     if (st->has_dyn) {
         const std::uint32_t nd = r.get<std::uint32_t>();
         if (nd == 0) return corrupt_blob();
-        if (!r.count(nd)) return corrupt_blob();
-        st->dyn_specs.resize(nd);
+        if (!r.resized(st->dyn_specs, nd)) return corrupt_blob();
         for (std::uint32_t i = 0; i < nd; ++i) {
             const std::int32_t op = r.get<std::int32_t>();
             if (op < 0 || op > static_cast<std::int32_t>(AGG_OP_LAST))
@@ -877,8 +833,8 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
             }
         }
         if (st->dyn_has_sketch) {
-            if (!r.count(static_cast<std::size_t>(ng))) return corrupt_blob();
-            st->dyn_sketch.resize(static_cast<std::size_t>(ng));
+            if (!r.resized(st->dyn_sketch, static_cast<std::size_t>(ng)))
+                return corrupt_blob();
             for (std::int64_t g = 0; g < ng; ++g) {
                 const std::uint64_t cnt = r.get<std::uint64_t>();
                 if (!r.count_cells(cnt)) return corrupt_blob();
@@ -906,10 +862,8 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
         st->apos_bits.resize(sz);
         st->apos_rank.resize(sz);
         st->apos_dom.resize(sz);
-        for (std::size_t i = 0; i < sz; ++i)
-            st->apos_bits[i] = r.get<std::uint64_t>();
-        for (std::size_t i = 0; i < sz; ++i)
-            st->apos_rank[i] = r.get<std::int64_t>();
+        r.get_all<std::uint64_t>(st->apos_bits);
+        r.get_all<std::int64_t>(st->apos_rank);
         for (std::size_t i = 0; i < sz; ++i) {
             st->apos_dom[i] = r.get<std::uint8_t>();
             if (st->apos_dom[i] > 3) return corrupt_blob();
@@ -926,33 +880,28 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
         }
         st->bw_acc.resize(sz);
         st->bw_seen.resize(sz);
-        for (std::size_t i = 0; i < sz; ++i)
-            st->bw_acc[i] = r.get<std::uint64_t>();
+        r.get_all<std::uint64_t>(st->bw_acc);
         for (std::size_t i = 0; i < sz; ++i) {
             st->bw_seen[i] = r.get<std::uint8_t>();
             if (st->bw_seen[i] > 1) return corrupt_blob();
         }
     }
-    if (st->has_bitor != (r.get<std::uint8_t>() != 0)) return corrupt_blob();
+    if (st->has_bitor != r.flag()) return corrupt_blob();
     if (st->has_bitor) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_bitor;
-        if (!r.count(sz)) return corrupt_blob();
-        st->bitor_acc.resize(sz);
-        for (std::size_t i = 0; i < sz; ++i)
-            st->bitor_acc[i] = r.get<std::uint64_t>();
+        if (!r.resized(st->bitor_acc, sz)) return corrupt_blob();
+        r.get_all<std::uint64_t>(st->bitor_acc);
     }
-    if (st->has_prod != (r.get<std::uint8_t>() != 0)) return corrupt_blob();
+    if (st->has_prod != r.flag()) return corrupt_blob();
     if (st->has_prod) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_prod;
-        if (!r.count(sz)) return corrupt_blob();
-        st->prod_acc.resize(sz);
-        for (std::size_t i = 0; i < sz; ++i) st->prod_acc[i] = r.get<double>();
+        if (!r.resized(st->prod_acc, sz)) return corrupt_blob();
+        r.get_all<double>(st->prod_acc);
     }
-    if (st->has_qv != (r.get<std::uint8_t>() != 0)) return corrupt_blob();
+    if (st->has_qv != r.flag()) return corrupt_blob();
     if (st->has_qv) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_qv;
-        if (!r.count(sz)) return corrupt_blob();
-        st->qv.resize(sz);
+        if (!r.resized(st->qv, sz)) return corrupt_blob();
         for (std::size_t i = 0; i < sz; ++i) {
             const std::uint64_t cnt = r.get<std::uint64_t>();
             if (cnt > r.left() / sizeof(double)) return corrupt_blob();
@@ -960,11 +909,10 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
             for (double& v : st->qv[i]) v = r.get<double>();
         }
     }
-    if (st->has_kmv != (r.get<std::uint8_t>() != 0)) return corrupt_blob();
+    if (st->has_kmv != r.flag()) return corrupt_blob();
     if (st->has_kmv) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_kmv;
-        if (!r.count(sz)) return corrupt_blob();
-        st->kmv.resize(sz);
+        if (!r.resized(st->kmv, sz)) return corrupt_blob();
         for (std::size_t i = 0; i < sz; ++i) {
             const std::uint32_t cnt = r.get<std::uint32_t>();
             if (!r.count(cnt)) return corrupt_blob();
@@ -974,11 +922,10 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
             }
         }
     }
-    if (st->has_lst != (r.get<std::uint8_t>() != 0)) return corrupt_blob();
+    if (st->has_lst != r.flag()) return corrupt_blob();
     if (st->has_lst) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_lst;
-        if (!r.count(sz)) return corrupt_blob();
-        st->lst.resize(sz);
+        if (!r.resized(st->lst, sz)) return corrupt_blob();
         for (std::size_t i = 0; i < sz; ++i) {
             const std::uint32_t cnt = r.get<std::uint32_t>();
             if (!r.count(cnt)) return corrupt_blob();
@@ -989,11 +936,10 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
             }
         }
     }
-    if (st->has_ss != (r.get<std::uint8_t>() != 0)) return corrupt_blob();
+    if (st->has_ss != r.flag()) return corrupt_blob();
     if (st->has_ss) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_ss;
-        if (!r.count(sz)) return corrupt_blob();
-        st->ss_counters.resize(sz);
+        if (!r.resized(st->ss_counters, sz)) return corrupt_blob();
         for (std::size_t i = 0; i < sz; ++i) {
             const std::uint32_t cnt = r.get<std::uint32_t>();
             if (!r.count(cnt)) return corrupt_blob();
@@ -1004,7 +950,7 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
             }
         }
     }
-    if (st->has_co != (r.get<std::uint8_t>() != 0)) return corrupt_blob();
+    if (st->has_co != r.flag()) return corrupt_blob();
     if (st->has_co) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_co;
         if (!r.count(sz * 64)) return corrupt_blob();

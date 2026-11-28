@@ -35,17 +35,25 @@ dstd::String describe_plugin(const plugins::host::Plugins::PluginInfo& info) {
     out += dstd::fmt<"  abi_version: {}\n">(info.abi_version);
     line(out, "plan_duql", info.has_plan_duql ? "yes" : "no");
     line(out, "fold", info.has_fold ? "yes" : "no");
-    line(out, "provides", join_or_none(info.provides));
-    line(out, "consumes", join_or_none(info.consumes));
-    line(out, "ops", join_or_none(info.ops));
-    line(out, "udfs", join_or_none(info.udfs));
-    line(out, "udafs", join_or_none(info.udafs));
-    line(out, "states", join_or_none(info.states));
-    line(out, "providers", join_or_none(info.providers));
-    line(out, "nodes", join_or_none(info.nodes));
-    line(out, "index_extensions", join_or_none(info.index_extensions));
-    line(out, "file_formats", join_or_none(info.file_formats));
-    line(out, "sinks", join_or_none(info.sinks));
+    struct NameList {
+        dstd::StringView key;
+        dstd::Span<const dstd::String> names;
+    };
+    const NameList lists[] = {
+        {"provides", info.provides},
+        {"consumes", info.consumes},
+        {"ops", info.ops},
+        {"udfs", info.udfs},
+        {"udafs", info.udafs},
+        {"states", info.states},
+        {"providers", info.providers},
+        {"nodes", info.nodes},
+        {"index_extensions", info.index_extensions},
+        {"file_formats", info.file_formats},
+        {"sinks", info.sinks},
+    };
+    for (const auto& list : lists)
+        line(out, list.key, join_or_none(list.names));
     // "(all columns)" means the plugin declared no projection, so it is handed
     // every batch column - not that it reads nothing.
     line(out, "reads",

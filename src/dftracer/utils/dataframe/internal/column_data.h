@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 
@@ -210,6 +211,53 @@ inline void adopt_type_params_as(dftu_series& out, const dftu_series& src,
                                  TypeId type) {
     adopt_type_from(out, src);
     out.type = type;
+}
+
+/// A FLAT column of `type` as long as `src`, with its null count and validity
+/// and a buffer of `data_bytes` for the values.
+inline dftu_series* new_flat_like(const dftu_series& src, TypeId type,
+                                  std::size_t data_bytes) {
+    auto* out = new dftu_series();
+    out->type = type;
+    out->encoding = Encoding::Flat;
+    out->length = src.length;
+    out->null_count = src.null_count;
+    out->validity = src.validity;
+    out->data = new_buffer(data_bytes);
+    return out;
+}
+
+/// A zeroed bit-packed Bool column of `n` rows with no nulls.
+inline dftu_series* new_bool_series(std::int64_t n) {
+    auto* out = new dftu_series();
+    out->type = TypeId::Bool;
+    out->encoding = Encoding::Flat;
+    out->length = n;
+    const std::size_t bytes = buffer_bytes(TypeId::Bool, n);
+    out->data = new_buffer(bytes == 0 ? 1 : bytes);
+    std::memset(writable(out->data), 0, out->data.size());
+    return out;
+}
+
+/// Makes the validity of `out` the AND of the two bitmaps (a missing bitmap
+/// means all valid) and recounts null_count, so a result is null where either
+/// input is.
+inline void and_validity(const dftu_series* a, const dftu_series* b,
+                         dftu_series* out) {
+    if (!a->validity.block() && !b->validity.block()) return;
+    const std::size_t bytes = buffer_bytes(TypeId::Bool, out->length);
+    auto v = new_buffer(bytes);
+    std::uint8_t* dst = writable(v);
+    const std::uint8_t* va = a->validity.block() ? a->validity.data() : nullptr;
+    const std::uint8_t* vb = b->validity.block() ? b->validity.data() : nullptr;
+    for (std::size_t i = 0; i < bytes; ++i)
+        dst[i] = static_cast<std::uint8_t>((va ? va[i] : 0xFF) &
+                                           (vb ? vb[i] : 0xFF));
+    std::int64_t nulls = 0;
+    for (std::int64_t i = 0; i < out->length; ++i)
+        if (!((dst[i >> 3] >> (i & 7)) & 1)) ++nulls;
+    out->validity = std::move(v);
+    out->null_count = nulls;
 }
 
 /// A CHUNKED column over `chunks` (at least two, same type, none CHUNKED).

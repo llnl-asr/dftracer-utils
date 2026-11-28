@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/calendar.h>
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dataframe/batch_ops.h>          // concat_columns
 #include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/internal/borrowed_inputs.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>  // cell_to_string
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/expr_handle.h>
@@ -276,24 +278,21 @@ dftracer::utils::dstd::SharedPtr<ExprNode> clone(const ExprNode& n) {
     return c;
 }
 
-dftracer::utils::dstd::SharedPtr<const ExprNode> node_remap(
+// `n` with every Col leaf replaced by `leaf(node)`, sharing every subtree
+// that comes out unchanged.
+template <class Leaf>
+dftracer::utils::dstd::SharedPtr<const ExprNode> node_map_leaves(
     const dftracer::utils::dstd::SharedPtr<const ExprNode>& n,
-    dstd::Span<const std::int32_t> old_to_new) {
+    const Leaf& leaf) {
     if (!n) return nullptr;
-    if (n->kind == ExprKind::Col) {
-        const bool in_range =
-            n->i >= 0 && static_cast<std::size_t>(n->i) < old_to_new.size();
-        auto c = clone(*n);
-        c->i = in_range ? old_to_new[static_cast<std::size_t>(n->i)] : n->i;
-        return c;
-    }
-    auto a = node_remap(n->a, old_to_new);
-    auto b = node_remap(n->b, old_to_new);
-    auto c3 = node_remap(n->c, old_to_new);
+    if (n->kind == ExprKind::Col) return leaf(n);
+    auto a = node_map_leaves(n->a, leaf);
+    auto b = node_map_leaves(n->b, leaf);
+    auto c3 = node_map_leaves(n->c, leaf);
     dstd::Vector<dstd::SharedPtr<const ExprNode>> args;
     bool same_args = true;
     for (const auto& arg : n->args) {
-        args.push_back(node_remap(arg, old_to_new));
+        args.push_back(node_map_leaves(arg, leaf));
         same_args = same_args && args.back() == arg;
     }
     if (a == n->a && b == n->b && c3 == n->c && same_args)
@@ -305,33 +304,34 @@ dftracer::utils::dstd::SharedPtr<const ExprNode> node_remap(
     c->args = std::move(args);
     return c;
 }
+
+dftracer::utils::dstd::SharedPtr<const ExprNode> node_remap(
+    const dftracer::utils::dstd::SharedPtr<const ExprNode>& n,
+    dstd::Span<const std::int32_t> old_to_new) {
+    return node_map_leaves(
+        n,
+        [&](const dftracer::utils::dstd::SharedPtr<const ExprNode>& leaf)
+            -> dftracer::utils::dstd::SharedPtr<const ExprNode> {
+            const bool in_range =
+                leaf->i >= 0 &&
+                static_cast<std::size_t>(leaf->i) < old_to_new.size();
+            auto c = clone(*leaf);
+            c->i = in_range ? old_to_new[static_cast<std::size_t>(leaf->i)]
+                            : leaf->i;
+            return c;
+        });
+}
 dftracer::utils::dstd::SharedPtr<const ExprNode> node_rebind(
     const dftracer::utils::dstd::SharedPtr<const ExprNode>& n,
     dstd::Span<const Expr> by) {
-    if (!n) return nullptr;
-    if (n->kind == ExprKind::Col) {
-        const bool in_range =
-            n->i >= 0 && static_cast<std::size_t>(n->i) < by.size();
-        return in_range && by[static_cast<std::size_t>(n->i)].valid()
-                   ? by[static_cast<std::size_t>(n->i)].node()
-                   : n;
-    }
-    auto a = node_rebind(n->a, by);
-    auto b = node_rebind(n->b, by);
-    auto c3 = node_rebind(n->c, by);
-    dstd::Vector<dstd::SharedPtr<const ExprNode>> args;
-    bool same_args = true;
-    for (const auto& arg : n->args) {
-        args.push_back(node_rebind(arg, by));
-        same_args = same_args && args.back() == arg;
-    }
-    if (a == n->a && b == n->b && c3 == n->c && same_args) return n;
-    auto c = clone(*n);
-    c->a = std::move(a);
-    c->b = std::move(b);
-    c->c = std::move(c3);
-    c->args = std::move(args);
-    return c;
+    return node_map_leaves(
+        n, [&](const dftracer::utils::dstd::SharedPtr<const ExprNode>& leaf) {
+            const bool in_range =
+                leaf->i >= 0 && static_cast<std::size_t>(leaf->i) < by.size();
+            return in_range && by[static_cast<std::size_t>(leaf->i)].valid()
+                       ? by[static_cast<std::size_t>(leaf->i)].node()
+                       : leaf;
+        });
 }
 
 void canonical_scalar(dstd::String& out, const dftu_scalar& v) {
@@ -440,15 +440,18 @@ Expr expr_clip(const Expr& a, Scalar lo, Scalar hi) {
     n->a = a.node();
     return Expr{std::move(n)};
 }
+// A STR scalar only borrows its text, and the caller's buffer may die before
+// the Expr is evaluated. Take a copy the node owns and repoint at it.
+static void own_str_scalar(const Expr& e, const dftu_scalar& raw) {
+    if (raw.kind != DFTU_SCALAR_TAG_STR) return;
+    auto* n = const_cast<ExprNode*>(e.node().get());
+    n->text.assign(raw.value.s != nullptr ? raw.value.s : "", raw.len);
+    n->scalar.value.s = n->text.data();
+    n->scalar.len = static_cast<std::uint32_t>(n->text.size());
+}
 Expr expr_fillna(const Expr& a, Scalar fill, bool nan) {
     Expr e = make(ExprKind::Fillna, nan ? 1 : 0, fill, a.node(), nullptr);
-    const dftu_scalar raw = fill;
-    if (raw.kind == DFTU_SCALAR_TAG_STR) {
-        auto* n = const_cast<ExprNode*>(e.node().get());
-        n->text.assign(raw.value.s != nullptr ? raw.value.s : "", raw.len);
-        n->scalar.value.s = n->text.data();
-        n->scalar.len = static_cast<std::uint32_t>(n->text.size());
-    }
+    own_str_scalar(e, fill);
     return e;
 }
 Expr expr_cmp(CmpOp cmp, const Expr& a, Scalar rhs) {
@@ -456,13 +459,7 @@ Expr expr_cmp(CmpOp cmp, const Expr& a, Scalar rhs) {
                   nullptr);
     // A STR rhs only borrows its text, and the caller's buffer may die before
     // the Expr is evaluated. Take a copy the node owns and repoint at it.
-    const dftu_scalar raw = rhs;
-    if (raw.kind == DFTU_SCALAR_TAG_STR) {
-        auto* n = const_cast<ExprNode*>(e.node().get());
-        n->text.assign(raw.value.s != nullptr ? raw.value.s : "", raw.len);
-        n->scalar.value.s = n->text.data();
-        n->scalar.len = static_cast<std::uint32_t>(n->text.size());
-    }
+    own_str_scalar(e, rhs);
     return e;
 }
 Expr expr_logical(LogicalOp op, const Expr& a, const Expr& b) {
@@ -776,13 +773,7 @@ Expr expr_list_sum(const Expr& a) {
 }
 Expr expr_list_contains(const Expr& a, Scalar value) {
     Expr e = make(ExprKind::ListContains, 0, value, a.node(), nullptr);
-    const dftu_scalar raw = value;
-    if (raw.kind == DFTU_SCALAR_TAG_STR) {
-        auto* n = const_cast<ExprNode*>(e.node().get());
-        n->text.assign(raw.value.s != nullptr ? raw.value.s : "", raw.len);
-        n->scalar.value.s = n->text.data();
-        n->scalar.len = static_cast<std::uint32_t>(n->text.size());
-    }
+    own_str_scalar(e, value);
     return e;
 }
 
@@ -2191,7 +2182,10 @@ Series flat_view(const Series& s) {
     return s.materialize();
 }
 
-bool valid_at(const dftu_series* h, std::int64_t i) {
+// Forced inline, with TextCol::at: the per-row loops of the kernels below call
+// both once per cell, and as calls they make those loops slower.
+DFTRACER_UTILS_ALWAYS_INLINE inline bool valid_at(const dftu_series* h,
+                                                  std::int64_t i) {
     return !h->validity.block() ||
            ((h->validity.data()[i >> 3] >> (i & 7)) & 1);
 }
@@ -2220,7 +2214,8 @@ struct TextCol {
             off64 = reinterpret_cast<const std::int64_t*>(h->offsets.data());
     }
     bool ok() const { return off32 || off64; }
-    dftracer::utils::dstd::StringView at(std::int64_t i) const {
+    DFTRACER_UTILS_ALWAYS_INLINE dftracer::utils::dstd::StringView at(
+        std::int64_t i) const {
         if (off32)
             return {data + off32[i],
                     static_cast<std::size_t>(off32[i + 1] - off32[i])};
@@ -2329,6 +2324,28 @@ void with_num(TypeId t, Fn&& fn) {
         fn(std::uint64_t{});
     else
         fn(double{});
+}
+
+// Calls fn(pa, pb) with the typed value arrays of two numeric columns.
+template <class Fn>
+void with_num_cols(const dftu_series* a, const dftu_series* b, Fn&& fn) {
+    with_num(a->type, [&](auto xa) {
+        with_num(b->type, [&](auto xb) {
+            fn(values_of<decltype(xa)>(a), values_of<decltype(xb)>(b));
+        });
+    });
+}
+
+// The text column of `sa` as its handle and cells, or an empty Series when it
+// holds no text. Calls fn(handle, cells) for a text column.
+template <class Fn>
+Series with_text_col(const Series& sa, Fn&& fn) {
+    const Series fa = flat_view(sa);
+    const dftu_series* a = fa.handle();
+    if (!a || !is_text_type(a->type)) return {};
+    const TextCol ta(a);
+    if (!ta.ok()) return {};
+    return fn(a, ta);
 }
 
 template <class T>
@@ -2621,16 +2638,10 @@ template <class Fn>
 bool order_rows(const dftu_series* a, const dftu_series* b, Fn&& fn) {
     const std::int64_t n = a->length;
     if (is_num_col(a) && is_num_col(b)) {
-        with_num(a->type, [&](auto xa) {
-            with_num(b->type, [&](auto xb) {
-                using A = decltype(xa);
-                using B = decltype(xb);
-                const A* pa = values_of<A>(a);
-                const B* pb = values_of<B>(b);
-                for (std::int64_t i = 0; i < n; ++i)
-                    if (valid_at(a, i) && valid_at(b, i))
-                        fn(i, cmp_numbers(pa[i], pb[i]));
-            });
+        with_num_cols(a, b, [&](const auto* pa, const auto* pb) {
+            for (std::int64_t i = 0; i < n; ++i)
+                if (valid_at(a, i) && valid_at(b, i))
+                    fn(i, cmp_numbers(pa[i], pb[i]));
         });
         return true;
     }
@@ -2798,17 +2809,11 @@ Series pow_kernel(const Series& sa, const Series& sb) {
     const dftu_series* b = fb.handle();
     if (!same_rows(a, b)) return {};
     Cells<double> c(a->length);
-    with_num(a->type, [&](auto xa) {
-        with_num(b->type, [&](auto xb) {
-            using A = decltype(xa);
-            using B = decltype(xb);
-            const A* pa = values_of<A>(a);
-            const B* pb = values_of<B>(b);
-            for (std::int64_t i = 0; i < a->length; ++i)
-                if (valid_at(a, i) && valid_at(b, i))
-                    c.set(i, of_double(std::pow(static_cast<double>(pa[i]),
-                                                static_cast<double>(pb[i]))));
-        });
+    with_num_cols(a, b, [&](const auto* pa, const auto* pb) {
+        for (std::int64_t i = 0; i < a->length; ++i)
+            if (valid_at(a, i) && valid_at(b, i))
+                c.set(i, of_double(std::pow(static_cast<double>(pa[i]),
+                                            static_cast<double>(pb[i]))));
     });
     return c.finish(TypeId::Float64);
 }
@@ -2829,26 +2834,23 @@ std::size_t utf8_offset(dftracer::utils::dstd::StringView s, std::uint64_t n) {
 }
 
 Series substr_kernel(const Series& sa, std::int64_t start, std::int64_t len) {
-    const Series fa = flat_view(sa);
-    const dftu_series* a = fa.handle();
-    if (!a || !is_text_type(a->type)) return {};
-    const TextCol ta(a);
-    if (!ta.ok()) return {};
-    TextCells c(a->length);
-    for (std::int64_t i = 0; i < a->length; ++i) {
-        if (start < 0 || !valid_at(a, i)) {
-            c.end_row(false);
-            continue;
+    return with_text_col(sa, [&](const dftu_series* a, const TextCol& ta) {
+        TextCells c(a->length);
+        for (std::int64_t i = 0; i < a->length; ++i) {
+            if (start < 0 || !valid_at(a, i)) {
+                c.end_row(false);
+                continue;
+            }
+            const dftracer::utils::dstd::StringView s = ta.at(i);
+            const dftracer::utils::dstd::StringView rest =
+                s.substr(utf8_offset(s, static_cast<std::uint64_t>(start)));
+            c.add(len < 0 ? rest
+                          : rest.substr(
+                                0, utf8_offset(
+                                       rest, static_cast<std::uint64_t>(len))));
         }
-        const dftracer::utils::dstd::StringView s = ta.at(i);
-        const dftracer::utils::dstd::StringView rest =
-            s.substr(utf8_offset(s, static_cast<std::uint64_t>(start)));
-        c.add(len < 0
-                  ? rest
-                  : rest.substr(
-                        0, utf8_offset(rest, static_cast<std::uint64_t>(len))));
-    }
-    return c.finish();
+        return c.finish();
+    });
 }
 
 // A time operand as whole units: a Float64 is floored, and a NaN, an infinity
@@ -2911,21 +2913,18 @@ Series format_time_kernel(const Series& sa,
 
 Series extract_kernel(const Series& sa, const duql::CompiledPattern& p,
                       std::size_t group) {
-    const Series fa = flat_view(sa);
-    const dftu_series* a = fa.handle();
-    if (!a || !is_text_type(a->type)) return {};
-    const TextCol ta(a);
-    if (!ta.ok()) return {};
-    TextCells c(a->length);
-    for (std::int64_t i = 0; i < a->length; ++i) {
-        dftracer::utils::dstd::StringView m;
-        if (valid_at(a, i) &&
-            duql::extract(p, ta.at(i), group, m) == duql::MatchResult::Yes)
-            c.add(m);
-        else
-            c.end_row(false);
-    }
-    return c.finish();
+    return with_text_col(sa, [&](const dftu_series* a, const TextCol& ta) {
+        TextCells c(a->length);
+        for (std::int64_t i = 0; i < a->length; ++i) {
+            dftracer::utils::dstd::StringView m;
+            if (valid_at(a, i) &&
+                duql::extract(p, ta.at(i), group, m) == duql::MatchResult::Yes)
+                c.add(m);
+            else
+                c.end_row(false);
+        }
+        return c.finish();
+    });
 }
 
 // An integer operand column as the scan evaluator reads one: a Float64 cell
@@ -4491,18 +4490,10 @@ dftu_series* dftu_expr_eval(const dftu_expr* root,
                             const dftu_series* const* inputs,
                             std::int32_t n_inputs) {
     if (!root) return nullptr;
-    dftracer::utils::dstd::Vector<dataframe::Series> owned;
-    dftracer::utils::dstd::Vector<const dataframe::Series*> cols;
-    owned.reserve(static_cast<std::size_t>(n_inputs));
-    cols.reserve(static_cast<std::size_t>(n_inputs));
-    for (std::int32_t i = 0; i < n_inputs; ++i) {
-        owned.emplace_back(const_cast<dftu_series*>(inputs[i]));
-        cols.push_back(&owned.back());
-    }
+    const dataframe::BorrowedInputs borrowed(inputs, n_inputs);
+    const auto& cols = borrowed.cols;
     dftu_series* out = nullptr;
     if (auto r = dataframe::eval(unwrap(root), cols)) out = r->release();
-    for (dataframe::Series& c : owned)
-        c.release();  // borrowed inputs, do not free
     return out;
 }
 
@@ -4517,21 +4508,13 @@ std::int32_t dftu_expr_eval_many(const dftu_expr* const* roots,
         if (!roots[i]) return -1;
         exprs.push_back(unwrap(roots[i]));
     }
-    dftracer::utils::dstd::Vector<dataframe::Series> owned;
-    dftracer::utils::dstd::Vector<const dataframe::Series*> cols;
-    owned.reserve(static_cast<std::size_t>(n_inputs));
-    cols.reserve(static_cast<std::size_t>(n_inputs));
-    for (std::int32_t i = 0; i < n_inputs; ++i) {
-        owned.emplace_back(const_cast<dftu_series*>(inputs[i]));
-        cols.push_back(&owned.back());
-    }
+    const dataframe::BorrowedInputs borrowed(inputs, n_inputs);
+    const auto& cols = borrowed.cols;
     std::int32_t written = -1;
     if (auto res = dataframe::eval_many(exprs, cols)) {
         for (std::size_t i = 0; i < res->size(); ++i)
             out[i] = (*res)[i].release();
         written = static_cast<std::int32_t>(res->size());
     }
-    for (dataframe::Series& c : owned)
-        c.release();  // borrowed inputs, do not free
     return written;
 }

@@ -31,17 +31,23 @@
 namespace dftracer::utils {
 
 namespace {
+// A positive number in the environment variable @p name, which overrides every
+// other source.
+dstd::Optional<std::size_t> threads_from_env(dstd::StringView name) {
+    if (auto env = common::Env::get<dstd::StringView>(name); env.has_value()) {
+        if (auto n = dstd::from_chars<long long>(*env); n && *n > 0) {
+            return static_cast<std::size_t>(*n);
+        }
+    }
+    return dstd::nullopt;
+}
+
 // Resolve the worker-thread count. DFTRACER_UTILS_THREADS overrides everything
 // (a debugging lever: force a fixed count, e.g. 1 for a single-threaded async
 // loop). Otherwise 0 means hardware_concurrency, kept to what the thread room
 // of the cgroup holds with an equal I/O pool.
 std::size_t resolve_threads(std::size_t requested) {
-    if (auto env = common::Env::get<dstd::StringView>("DFTRACER_UTILS_THREADS");
-        env.has_value()) {
-        if (auto n = dstd::from_chars<long long>(*env); n && *n > 0) {
-            return static_cast<std::size_t>(*n);
-        }
-    }
+    if (auto env = threads_from_env("DFTRACER_UTILS_THREADS")) return *env;
     if (requested != 0) return requested;
     return common::default_worker_threads(common::hardware_concurrency(),
                                           common::thread_room());
@@ -53,13 +59,7 @@ std::size_t resolve_threads(std::size_t requested) {
 // Otherwise 0 means one I/O thread per worker, kept to what the thread room
 // holds beside the workers.
 std::size_t resolve_io_threads(std::size_t requested, std::size_t workers) {
-    if (auto env =
-            common::Env::get<dstd::StringView>("DFTRACER_UTILS_IO_THREADS");
-        env.has_value()) {
-        if (auto n = dstd::from_chars<long long>(*env); n && *n > 0) {
-            return static_cast<std::size_t>(*n);
-        }
-    }
+    if (auto env = threads_from_env("DFTRACER_UTILS_IO_THREADS")) return *env;
     if (requested != 0) return requested;
     return common::default_io_threads(workers, common::thread_room());
 }
@@ -71,6 +71,16 @@ void start_or_fatal(TaskExecutor& executor) {
     if (!started) dstd::fatal("runtime: cannot start", started.error().c_str());
 }
 
+dstd::UniquePtr<TaskExecutor> start_executor(const ExecutorConfig& config,
+                                             std::size_t threads) {
+    ExecutorConfig resolved = config;
+    resolved.thread_count = threads;
+    resolved.io_pool_size = resolve_io_threads(config.io_pool_size, threads);
+    auto executor = make_task_executor(resolved);
+    start_or_fatal(*executor);
+    return executor;
+}
+
 void configure_memory_or_fatal() {
     auto configured = common::configure_memory_from_env();
     if (!configured)
@@ -80,13 +90,7 @@ void configure_memory_or_fatal() {
 
 Runtime::Runtime(std::size_t threads) : threads_(resolve_threads(threads)) {
     configure_memory_or_fatal();
-    ExecutorConfig config;
-    config.thread_count = threads_.load(std::memory_order_relaxed);
-    config.io_pool_size = resolve_io_threads(
-        config.io_pool_size, threads_.load(std::memory_order_relaxed));
-    executor_ = make_task_executor(config);
-    start_or_fatal(*executor_);
-
+    executor_ = start_executor(ExecutorConfig{}, threads_);
     watchdog_ = dstd::make_unique<Watchdog>();
     watchdog_->set_executor(executor_.get());
 }
@@ -96,13 +100,7 @@ Runtime::Runtime(const ExecutorConfig& config, bool enable_watchdog)
       io_backend_(config.io_backend_type),
       io_batch_threshold_(config.io_batch_threshold) {
     configure_memory_or_fatal();
-    ExecutorConfig cfg = config;
-    cfg.thread_count = threads_.load(std::memory_order_relaxed);
-    cfg.io_pool_size = resolve_io_threads(
-        config.io_pool_size, threads_.load(std::memory_order_relaxed));
-    executor_ = make_task_executor(cfg);
-    start_or_fatal(*executor_);
-
+    executor_ = start_executor(config, threads_);
     if (enable_watchdog) {
         watchdog_ = dstd::make_unique<Watchdog>();
         watchdog_->set_executor(executor_.get());
@@ -114,13 +112,7 @@ Runtime::Runtime(const ExecutorConfig& config,
     : threads_(resolve_threads(config.thread_count)),
       io_backend_(config.io_backend_type),
       io_batch_threshold_(config.io_batch_threshold) {
-    ExecutorConfig cfg = config;
-    cfg.thread_count = threads_.load(std::memory_order_relaxed);
-    cfg.io_pool_size = resolve_io_threads(
-        config.io_pool_size, threads_.load(std::memory_order_relaxed));
-    executor_ = make_task_executor(cfg);
-    start_or_fatal(*executor_);
-
+    executor_ = start_executor(config, threads_);
     watchdog_ = std::move(watchdog);
     if (watchdog_) {
         watchdog_->set_executor(executor_.get());
@@ -132,18 +124,13 @@ Runtime::~Runtime() { stop(); }
 TaskHandle Runtime::submit(coro::CoroTask<void> task, dstd::StringView name) {
     // The handle, its shared state and the futures list outlive the
     // submitting thread's pool scope, so they charge the general pool.
-    dstd::String task_name;
+    dstd::String task_name = make_task_name(name);
     dstd::SharedPtr<dstd::Promise<dstd::Result<void>>> promise;
     dstd::SharedFuture<dstd::Result<void>> future;
     dstd::SharedPtr<std::atomic<common::TaskIndex>> tid;
     {
         memory::detail::Scope bookkeeping_scope{
             memory::detail::Manager::get().general()};
-        if (name.empty()) {
-            task_name = dstd::fmt<"task-{}">(task_name_counter_++);
-        } else {
-            task_name.assign(name.data(), name.size());
-        }
         promise = dstd::make_shared<dstd::Promise<dstd::Result<void>>>();
         future = promise->get_future().share();
         tid = dstd::make_shared<std::atomic<common::TaskIndex>>(-1);
@@ -163,24 +150,14 @@ TaskHandle Runtime::submit(coro::CoroTask<void> task, dstd::StringView name) {
                       TaskExecutor* exec,
                       dstd::SharedPtr<std::atomic<common::TaskIndex>> task_id)
         -> coro::detail::Coro {
-        exec->mark_coro_started(task_id->load(std::memory_order_acquire));
+        detail::mark_started(*exec, *task_id);
         auto settled = co_await coro::settle(std::move(t));
-        if (settled.error) {
-            mark_coro_failed(*exec, task_id->load(std::memory_order_acquire),
-                             *settled.error);
-            detail::fulfill(
-                *p, f,
-                dstd::Unexpected<dstd::Error>(std::move(*settled.error)));
+        if (auto failure = detail::settle_failure(*exec, *task_id, settled)) {
+            detail::fulfill(*p, f,
+                            dstd::Unexpected<dstd::Error>(std::move(*failure)));
             co_return;
         }
-        if (settled.stopped) {
-            const dstd::Error error = coro::detail::stopped_error();
-            mark_coro_failed(*exec, task_id->load(std::memory_order_acquire),
-                             error);
-            detail::fulfill(*p, f, dstd::Unexpected<dstd::Error>(error));
-            co_return;
-        }
-        exec->mark_coro_completed(task_id->load(std::memory_order_acquire));
+        detail::mark_completed(*exec, *task_id);
         detail::fulfill(*p, f, dstd::Result<void>{});
     };
 
@@ -196,15 +173,24 @@ TaskHandle Runtime::submit(coro::CoroTask<void> task, dstd::StringView name) {
     common::TaskIndex id =
         executor_->enqueue_tracked(std::move(coro), task_name, tid);
 
-    {
-        memory::detail::Scope bookkeeping_scope{
-            memory::detail::Manager::get().general()};
-        std::lock_guard<std::mutex> lock(futures_mutex_);
-        cleanup_completed_futures();
-        outstanding_futures_.push_back(future);
-    }
+    track_future(future);
 
     return TaskHandle{future, id, std::move(task_name)};
+}
+
+dstd::String Runtime::make_task_name(dstd::StringView name) {
+    memory::detail::Scope bookkeeping_scope{
+        memory::detail::Manager::get().general()};
+    if (name.empty()) return dstd::fmt<"task-{}">(task_name_counter_++);
+    return dstd::String(name.data(), name.size());
+}
+
+void Runtime::track_future(dstd::SharedFuture<dstd::Result<void>> future) {
+    memory::detail::Scope bookkeeping_scope{
+        memory::detail::Manager::get().general()};
+    std::lock_guard<std::mutex> lock(futures_mutex_);
+    cleanup_completed_futures();
+    outstanding_futures_.push_back(std::move(future));
 }
 
 void Runtime::wait_all() {

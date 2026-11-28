@@ -5,6 +5,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/lazy/hash_arena.h>
@@ -74,10 +75,8 @@ TEST_SUITE("hash arena") {
                                            "a",  "xy", "ab"};
         const dstd::Vector<dstd::String> b{"c",  "bc", "c", "zz",
                                            "bc", "zw", "c"};
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"a", "b"});
-        df.columns.push_back(Series::strings(a));
-        df.columns.push_back(Series::strings(b));
+        DataFrame df = test_types::frame({"a", "b"}, Series::strings(a),
+                                         Series::strings(b));
         DataFrame out =
             dftu_utils_test::ok(dftracer::utils::default_runtime()
                                     .submit(df.lazy().unique().collect(2))

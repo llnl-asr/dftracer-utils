@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/trace/index/cache/phase_seed_store.h>
+#include <dftracer/utils/trace/index/cache/plan_inputs.h>
 #include <dftracer/utils/trace/index/cache/rollup_store.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/record_schema.h>
@@ -38,18 +39,11 @@ dstd::Optional<InputStats> index_input_stats(
     if (trace::views::detail::has_pin(plan)) return dstd::nullopt;
     InputStats total;
     bool any_start = false;
-    dstd::Map<dstd::String, dstd::Optional<trace::index::Snapshot>, std::less<>>
-        snaps;
+    PlanSnapshots snaps;
     for (const auto& f : plan.files) {
-        if (f.index_path.empty()) return dstd::nullopt;
-        auto [it, fresh] =
-            snaps.try_emplace(dstd::String(dstd::StringView(f.index_path)));
-        if (fresh) {
-            auto opened = trace::index::plan::open_snapshot(it->first);
-            if (!opened) return dstd::nullopt;
-            it->second.emplace(std::move(*opened));
-        }
-        const trace::index::Snapshot& snapshot = *it->second;
+        const trace::index::Snapshot* opened = snaps.open(f);
+        if (!opened) return dstd::nullopt;
+        const trace::index::Snapshot& snapshot = *opened;
         const dstd::String logical = fileio::get_logical_path(f.file_path);
         common::InputFileStat now;
         if (!common::stat_input(f.file_path, now)) return dstd::nullopt;

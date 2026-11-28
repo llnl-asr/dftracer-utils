@@ -762,6 +762,25 @@ inline String describe_path(const FoldEvent& ev, const StringIntern& intern) {
     return out;
 }
 
+/// The decode options of `o`. `fields` takes the declared field of each of its
+/// paths and, with `hints`, must outlive the options.
+inline dftracer::utils::trace::views::detail::DecodeOptions decode_options(
+    const PathOptions& o,
+    dftracer::utils::dstd::Vector<
+        const dftracer::utils::trace::index::FieldSpec*>& fields,
+    dftracer::utils::trace::views::detail::DecodeHints& hints) {
+    const auto* schema = o.typed ? &path_schema() : nullptr;
+    for (const String& path : o.paths)
+        fields.push_back(schema ? schema->field_at(path) : nullptr);
+    return {.capture_schema = o.capture_schema,
+            .paths = o.paths.empty() ? nullptr : &o.paths,
+            .record_schema = schema,
+            .path_fields = o.paths.empty() || !schema ? nullptr : &fields,
+            .max_children = o.max_children,
+            .hints = o.with_hints ? &hints : nullptr,
+            .skip_never_indexed = o.skip_never};
+}
+
 /// The DOM path reader on `line` with `o`, into `ev`. False when the parser
 /// rejects the line. `hints` is used when `o.with_hints`.
 inline bool read_dom_path(
@@ -771,17 +790,11 @@ inline bool read_dom_path(
     const simdjson::padded_string padded(line.data(), line.size());
     simdjson::dom::element root;
     if (parser.parse(padded).get(root)) return false;
-    const auto* schema = o.typed ? &path_schema() : nullptr;
     dftracer::utils::dstd::Vector<
         const dftracer::utils::trace::index::FieldSpec*>
         fields;
-    for (const String& path : o.paths)
-        fields.push_back(schema ? schema->field_at(path) : nullptr);
     dftracer::utils::trace::views::detail::decode_record_into(
-        ev, root, intern, o.capture_schema,
-        o.paths.empty() ? nullptr : &o.paths, schema,
-        o.paths.empty() || !schema ? nullptr : &fields, o.max_children,
-        o.with_hints ? &hints : nullptr, o.skip_never);
+        ev, root, intern, decode_options(o, fields, hints));
     return true;
 }
 

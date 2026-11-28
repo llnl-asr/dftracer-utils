@@ -174,7 +174,7 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
 
     bool ok = true;
     while (ok) {
-        if (plain) {
+        if (plain || gz.avail_in() == 0) {
             if (off >= file_size) break;
             const std::size_t want = static_cast<std::size_t>(
                 std::min<std::uint64_t>(in.size(), file_size - off));
@@ -182,20 +182,13 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
                 co_await runtime::io::pread(in_fd, in.data(), want, off);
             if (n <= 0) break;
             off += static_cast<std::uint64_t>(n);
-            auto fed = co_await feed(
-                dstd::StringView(reinterpret_cast<const char*>(in.data()),
-                                 static_cast<std::size_t>(n)));
-            if (!fed) co_return fed.error();
-            continue;
-        }
-        if (gz.avail_in() == 0) {
-            if (off >= file_size) break;
-            const std::size_t want = static_cast<std::size_t>(
-                std::min<std::uint64_t>(in.size(), file_size - off));
-            const ssize_t n =
-                co_await runtime::io::pread(in_fd, in.data(), want, off);
-            if (n <= 0) break;
-            off += static_cast<std::uint64_t>(n);
+            if (plain) {
+                auto fed = co_await feed(
+                    dstd::StringView(reinterpret_cast<const char*>(in.data()),
+                                     static_cast<std::size_t>(n)));
+                if (!fed) co_return fed.error();
+                continue;
+            }
             gz.set_input(in.data(), static_cast<std::size_t>(n));
         }
 

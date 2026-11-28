@@ -22,6 +22,7 @@
 #include <dftracer/utils/store/snapshot.h>
 #include <dftracer/utils/store/writer.h>
 #include <doctest/doctest.h>
+#include <store/test_support.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
@@ -41,12 +42,12 @@ using namespace dftracer::utils;
 namespace {
 
 using namespace dftracer::utils::store;
+using namespace dftracer::utils::store::test_support;
 
 constexpr std::uint32_t EXTENT_BYTES = 4 * 1024;
 constexpr std::uint64_t COMMIT_BYTES = 4 * 1024;
 constexpr std::chrono::milliseconds COMMIT_INTERVAL{20};
 constexpr std::uint64_t EXTENT_QUOTA_BYTES = 4ULL * EXTENT_BYTES;
-constexpr int RUNTIME_THREADS = 8;
 constexpr int COROUTINES = 16;
 constexpr int ROUNDS = 20;
 /// A durable batch in every fourth round: the rounds between two durable ones
@@ -90,59 +91,6 @@ constexpr bool SANITIZED = false;
 constexpr bool SANITIZED = false;
 #endif
 
-dstd::ByteView view_of(dstd::StringView bytes) {
-    return {bytes.data(), bytes.size()};
-}
-
-dstd::String to_std(dstd::ByteView bytes) {
-    return dstd::String(reinterpret_cast<const char*>(bytes.data()),
-                        bytes.size());
-}
-
-dstd::String i64_bytes(std::int64_t value) {
-    dstd::String bytes(8, '\0');
-    dstd::write_u64_le(reinterpret_cast<std::uint8_t*>(bytes.data()),
-                       static_cast<std::uint64_t>(value));
-    return bytes;
-}
-
-dstd::String padded(dstd::StringView head, std::size_t length) {
-    dstd::String out(head);
-    out.resize(length, 'x');
-    return out;
-}
-
-store::NamespaceSpec put_spec(dstd::StringView name, std::uint32_t version) {
-    store::NamespaceSpec spec;
-    spec.name = dstd::String(name);
-    spec.format_version = version;
-    spec.fold = store::FoldKind::None;
-    return spec;
-}
-
-store::NamespaceSpec durable_spec(dstd::StringView name) {
-    store::NamespaceSpec spec = put_spec(name, 0);
-    spec.durable = true;
-    return spec;
-}
-
-store::NamespaceSpec fold_spec(dstd::StringView name, store::FoldKind kind) {
-    store::NamespaceSpec spec;
-    spec.name = dstd::String(name);
-    spec.format_version = 0;
-    spec.fold = kind;
-    return spec;
-}
-
-store::ScopeKey file_scope(dstd::StringView path) {
-    return store::ScopeKey::file(dstd::String(path));
-}
-
-Runtime& store_runtime() {
-    static Runtime runtime(RUNTIME_THREADS);
-    return runtime;
-}
-
 void write_bytes(dstd::StringView path, dstd::StringView bytes) {
     dftu_utils_test::FileOut out(path);
     out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
@@ -164,18 +112,6 @@ template <class Handle>
 void await_handle(Handle& handle, std::chrono::seconds limit) {
     REQUIRE(handle.future.wait_for(limit) == std::future_status::ready);
     dftu_utils_test::ok(handle.wait());
-}
-
-dstd::Expected<void, dstd::Error> close_writer(store::engine::Writer& writer) {
-    return store_runtime().submit(writer.close()).get();
-}
-
-dstd::Expected<void, dstd::Error> flush_writer(store::engine::Writer& writer) {
-    return store_runtime().submit(writer.flush()).get();
-}
-
-bool is_busy(const dstd::Error& error) {
-    return error.is_code(store::engine::WriterErrc::Busy);
 }
 
 struct Namespaces {
@@ -205,19 +141,6 @@ dstd::String raw_key(int index, int round, std::size_t k) {
 
 dstd::String raw_value(int index, int round, std::size_t k) {
     return dstd::fmt<"v{}-{}-{}">(index, round, k);
-}
-
-coro::CoroTask<dstd::Expected<void, dstd::Error>> commit_retrying(
-    store::engine::Writer& writer, store::Batch batch, int attempts) {
-    for (int attempt = 0; attempt < attempts; ++attempt) {
-        auto committed = writer.commit(std::move(batch));
-        if (committed.has_value() || !is_busy(committed.error())) {
-            co_return committed;
-        }
-        co_await writer.space();
-    }
-    co_return dstd::Unexpected<dstd::Error>(dstd::Error(
-        store::engine::WriterErrc::Busy, "the writer made no progress"));
 }
 
 coro::CoroTask<void> write_coroutine(store::engine::Writer& writer,
@@ -819,7 +742,7 @@ TEST_CASE("crash: a kill point leaves only whole commits") {
         // A flush after every round: it waits for the extent writes of the
         // round and runs one group commit, so the log holds at least one record
         // per round whatever the scheduler does with the committer task.
-        REQUIRE(flush_writer(*writer).has_value());
+        flush_ok(*writer);
     };
 
     for (int round = 0; round < ROUNDS; ++round) run_round(round);
@@ -830,11 +753,11 @@ TEST_CASE("crash: a kill point leaves only whole commits") {
         Batch batch = writer->batch(ids.raw, file_scope("/crash/tail.pfw"), 0);
         const dstd::String key = dstd::fmt<"tail-{}">(tail);
         batch.put(view_of(key), view_of(key));
-        REQUIRE(writer->commit(std::move(batch)).has_value());
-        REQUIRE(flush_writer(*writer).has_value());
+        commit_ok(*writer, std::move(batch));
+        flush_ok(*writer);
     }
 
-    REQUIRE(close_writer(*writer).has_value());
+    close_ok(*writer);
     const dstd::Vector<engine::io_fault::Event> log = engine::io_fault::stop();
 
     const dstd::String file_name = dstd::String(writer->name());

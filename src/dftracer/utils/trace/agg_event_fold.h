@@ -119,6 +119,9 @@ class AggEventFolder {
     std::uint32_t read_cat(std::uint32_t id);
     std::uint32_t read_name(std::uint32_t id);
     std::uint32_t read_host(std::uint32_t id);
+    std::uint32_t read_allowed(AggIdCache& cache,
+                               const dstd::HashSet<dstd::String>& allow,
+                               std::uint32_t id, bool lower);
     /// The result id of the values of the extra group keys of the event, joined
     /// by 0x1F; NO_ID when it has none of them.
     template <class Acc>

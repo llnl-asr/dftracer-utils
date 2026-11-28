@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_arena.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -14,6 +15,7 @@
 #include <dftracer/utils/json/value_access.h>
 #include <doctest/doctest.h>
 #include <duql/filter_corpus.h>
+#include <duql/golden.h>
 #include <simdjson.h>
 #include <testing_utilities.h>
 
@@ -194,23 +196,13 @@ TEST_CASE("the on-demand evaluator equals the DOM evaluator") {
         check_filter(*q, events, tally);
     }
 
-    const auto golden = dstd::fs::read_file(DUQL_GOLDEN_PATH);
-    REQUIRE(golden.has_value());
-    dftu_utils_test::LineStream in(*golden);
-    simdjson::dom::parser rows;
     std::size_t golden_filters = 0;
-    for (dstd::String line; in.next(line);) {
-        if (line.empty()) continue;
-        simdjson::dom::element row;
-        const simdjson::padded_string padded(line);
-        REQUIRE(rows.parse(padded).get(row) == simdjson::SUCCESS);
-        if (!row["ok"].get_bool().value()) continue;
-        auto q = duql::Query::from_string(
-            dstd::String(row["q"].get_string().value()));
-        if (!q) continue;
+    duql_test::for_each_golden_filter([&](dstd::StringView filter) {
+        auto q = duql::Query::from_string(filter);
+        if (!q) return;
         ++golden_filters;
         check_filter(*q, events, tally);
-    }
+    });
 
     MESSAGE("filters ", filters, " extra ", extra, " golden ", golden_filters,
             " pairs ", tally.pairs);
@@ -270,6 +262,39 @@ constexpr const char* FILTER_SHAPES[] = {
     R"((dur ?? 0) >= 0)",
 };
 
+/// A line, a filter and whether the filter keeps the line.
+struct Case {
+    const char* line;
+    const char* filter;
+    bool expected;
+};
+
+void check_cases(json::Document& doc, dstd::Span<const Case> cases) {
+    for (const Case& c : cases) {
+        auto parsed = doc.parse(c.line);
+        REQUIRE(parsed.has_value());
+        auto q = duql::Query::from_string(c.filter);
+        REQUIRE(q.has_value());
+        INFO(dstd::String(c.line) << " | " << dstd::String(c.filter));
+        CHECK(q->matches(*parsed) == c.expected);
+        CHECK(q->matches(*parsed) == c.expected);
+    }
+}
+
+/// Checks that a "big" field too large to read is unknown for @p event, while
+/// the other fields of the line are still read.
+template <class Event>
+void check_big_is_unknown(const Event& event) {
+    auto q = duql::Query::from_string(R"(big > 1 or name == "read")");
+    auto only_big = duql::Query::from_string("big > 1");
+    auto none = duql::Query::from_string("not (big > 1)");
+    REQUIRE(q.has_value());
+    CHECK(q->matches(event));
+    CHECK_FALSE(only_big->matches(event));
+    CHECK_FALSE(none->matches(event));
+    CHECK(q->matches(event));
+}
+
 }  // namespace
 
 TEST_CASE("a line broken before the field it reads is dropped, never kept") {
@@ -319,11 +344,6 @@ TEST_CASE("a bad token is dropped when the filter reads it and not otherwise") {
 
 TEST_CASE("a number too large for a double is an infinity, not a bad token") {
     json::Document doc;
-    struct Case {
-        const char* line;
-        const char* filter;
-        bool expected;
-    };
     const Case cases[] = {
         {R"({"name":"read","args":{"a":1e400}})", "args.a > 1", true},
         {R"({"name":"read","args":{"a":1e400}})", "a > 1e308", true},
@@ -342,24 +362,11 @@ TEST_CASE("a number too large for a double is an infinity, not a bad token") {
         {R"({"name":"read","args":{"l":[1,1e400]}})", "any(args.l) > 1000",
          true},
     };
-    for (const Case& c : cases) {
-        auto parsed = doc.parse(c.line);
-        REQUIRE(parsed.has_value());
-        auto q = duql::Query::from_string(c.filter);
-        REQUIRE(q.has_value());
-        INFO(dstd::String(c.line) << " | " << dstd::String(c.filter));
-        CHECK(q->matches(*parsed) == c.expected);
-        CHECK(q->matches(*parsed) == c.expected);
-    }
+    check_cases(doc, cases);
 }
 
 TEST_CASE("a string with an invalid escape is its raw text") {
     json::Document doc;
-    struct Case {
-        const char* line;
-        const char* filter;
-        bool expected;
-    };
     const Case cases[] = {
         {R"({"name":"a\qb","dur":5})", R"(name == "a\\qb")", true},
         {R"({"name":"A\qB","dur":5})", R"(lower(name) == "a\\qb")", true},
@@ -377,15 +384,7 @@ TEST_CASE("a string with an invalid escape is its raw text") {
         {R"({"name":"read","x":"\q"})", R"(x == 1 or name == "read")", true},
         {R"({"name":"read","x":"\q"})", "x == 1", false},
     };
-    for (const Case& c : cases) {
-        auto parsed = doc.parse(c.line);
-        REQUIRE(parsed.has_value());
-        auto q = duql::Query::from_string(c.filter);
-        REQUIRE(q.has_value());
-        INFO(dstd::String(c.line) << " | " << dstd::String(c.filter));
-        CHECK(q->matches(*parsed) == c.expected);
-        CHECK(q->matches(*parsed) == c.expected);
-    }
+    check_cases(doc, cases);
 }
 
 TEST_CASE("a line broken after the field it reads is kept for that field") {
@@ -410,17 +409,11 @@ TEST_CASE("a 20-digit integer above uint64 is unknown, like a longer one") {
     json::Document doc;
     for (const char* digits : {"18446744073709551616", "99999999999999999999",
                                "123456789012345678901"}) {
+        CAPTURE(digits);
         auto parsed = doc.parse(dstd::String(R"({"big":)") + digits +
                                 R"(,"name":"read"})");
         REQUIRE(parsed.has_value());
-        auto q = duql::Query::from_string(R"(big > 1 or name == "read")");
-        auto only_big = duql::Query::from_string("big > 1");
-        auto none = duql::Query::from_string("not (big > 1)");
-        REQUIRE(q.has_value());
-        CHECK(q->matches(*parsed));
-        CHECK_FALSE(only_big->matches(*parsed));
-        CHECK_FALSE(none->matches(*parsed));
-        CHECK(q->matches(*parsed));
+        check_big_is_unknown(*parsed);
     }
 }
 
@@ -429,14 +422,7 @@ TEST_CASE("a bigint is unknown, and does not break the line") {
     auto parsed =
         doc.parse(R"({"big":123456789012345678901234567890,"name":"read"})");
     REQUIRE(parsed.has_value());
-    auto q = duql::Query::from_string(R"(big > 1 or name == "read")");
-    auto only_big = duql::Query::from_string("big > 1");
-    auto none = duql::Query::from_string("not (big > 1)");
-    REQUIRE(q.has_value());
-    CHECK(q->matches(*parsed));
-    CHECK_FALSE(only_big->matches(*parsed));
-    CHECK_FALSE(none->matches(*parsed));
-    CHECK(q->matches(*parsed));
+    check_big_is_unknown(*parsed);
 }
 
 TEST_CASE(

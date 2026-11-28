@@ -16,6 +16,7 @@
 #include <dftracer/utils/duql/syntax/parser.h>
 #include <dftracer/utils/duql/syntax/tree.h>
 #include <doctest/doctest.h>
+#include <duql/registered_ops.h>
 #include <testing_utilities.h>
 
 #include <algorithm>
@@ -144,6 +145,28 @@ dstd::String compile_error(dstd::StringView text) {
 
 bool has(dstd::StringView text, dstd::StringView part) {
     return text.find(part) != dstd::String::npos;
+}
+
+template <typename Cases>
+void check_parse_errors(const Cases& errors) {
+    for (const auto& [text, want] : errors) {
+        CAPTURE(dstd::String(text));
+        auto q = duql::syntax::parse(text);
+        REQUIRE_FALSE(q.has_value());
+        CAPTURE(q.error().message);
+        CHECK(has(q.error().message, want));
+    }
+}
+
+template <typename Cases>
+void check_compile_errors(const Cases& errors) {
+    for (const auto& [text, want] : errors) {
+        CAPTURE(dstd::String(text));
+        auto r = compile_pipeline(text, {}, nullptr);
+        REQUIRE_FALSE(r.has_value());
+        CAPTURE(r.error().message);
+        CHECK(has(r.error().message, want));
+    }
 }
 
 }  // namespace
@@ -504,13 +527,7 @@ TEST_CASE("parse - case block is the positional case") {
         {R"(derive s = case { else => 1, x > 1 => 2 })", "last"},
         {"derive s = case { x > 1 }", "'=>'"},
     };
-    for (const auto& [text, want] : errors) {
-        CAPTURE(dstd::String(text));
-        auto q = duql::syntax::parse(text);
-        REQUIRE_FALSE(q.has_value());
-        CAPTURE(q.error().message);
-        CHECK(has(q.error().message, want));
-    }
+    check_parse_errors(errors);
 }
 
 TEST_CASE("lower - regex_replace compile errors") {
@@ -1066,13 +1083,7 @@ TEST_CASE("parse - syntax, printing and errors") {
         {"parse name ~", "pattern"},
         {"parse name ~ 5", "pattern"},
     };
-    for (const auto& [text, want] : errors) {
-        CAPTURE(dstd::String(text));
-        auto q = duql::syntax::parse(text);
-        REQUIRE_FALSE(q.has_value());
-        CAPTURE(q.error().message);
-        CHECK(has(q.error().message, want));
-    }
+    check_parse_errors(errors);
 }
 
 TEST_CASE("parse - lowers to a derive of extract per named group") {
@@ -1576,7 +1587,7 @@ dftu_dataframe* plug_frame(const dftu_dataframe*, std::int64_t) {
 }
 double plug_total(const dftu_series*, double) { return 0; }
 
-struct PluginOps {
+struct PluginOps : duql_test::RegisteredOps {
     PluginOps() {
         const dftu_op_desc ops[] = {
             {"pa.unary", DFTU_OP_SIG(SERIES, SERIES, NONE, NONE),
@@ -1589,12 +1600,7 @@ struct PluginOps {
              reinterpret_cast<dftu_op_generic_fn>(&plug_total)},
             {"pa.scaled", DFTU_OP_SIG(F64, SERIES, F64, NONE),
              reinterpret_cast<dftu_op_generic_fn>(&plug_total)}};
-        for (const auto& op : ops) REQUIRE(dftu_op_register(&op) == 0);
-    }
-    ~PluginOps() {
-        for (const char* n :
-             {"pa.unary", "pb.binary", "pa.frame", "pa.total", "pa.scaled"})
-            dftu_op_unregister(n);
+        add(ops);
     }
 };
 
@@ -1642,13 +1648,7 @@ TEST_CASE("pipeline - plugin reducers lower to plugin aggregates") {
         {"agg { r = pa.scaled(x, y) }", "number literal or a parameter"},
         {"agg { r = pa.scaled(x, \"s\") }", "is a number"},
     };
-    for (const auto& [text, want] : cases) {
-        CAPTURE(dstd::String(text));
-        auto r = compile_pipeline(text, {}, nullptr);
-        REQUIRE_FALSE(r.has_value());
-        CAPTURE(r.error().message);
-        CHECK(has(r.error().message, want));
-    }
+    check_compile_errors(cases);
 }
 
 TEST_CASE("pipeline - plugin calls lower to plugin stages") {
@@ -1730,13 +1730,7 @@ TEST_CASE("pipeline - plugin calls lower to plugin stages") {
         {"call pa.frame(5) | union (from data)", "after 'call'"},
         {"call nope.g(1)", "loaded plugin namespaces: pa, pb"},
     };
-    for (const auto& [text, want] : cases) {
-        CAPTURE(dstd::String(text));
-        auto r = compile_pipeline(text, {}, nullptr);
-        REQUIRE_FALSE(r.has_value());
-        CAPTURE(r.error().message);
-        CHECK(has(r.error().message, want));
-    }
+    check_compile_errors(cases);
 }
 
 TEST_CASE("pipeline - sink trace and sink table name a path and ends") {

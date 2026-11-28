@@ -11,22 +11,24 @@ namespace dftracer::utils::domains::workload::dlio {
 namespace {
 
 template <class W>
+void write_two_params(W& w, dstd::StringView type, dstd::StringView first,
+                      dstd::StringView second, const FittedDistribution& f) {
+    w.member("type", type);
+    w.member(first, f.params[0]);
+    w.member(second, f.params[1]);
+}
+
+template <class W>
 void write_single(W& w, const FittedDistribution& f) {
     switch (f.kind) {
         case DistributionKind::Normal:
-            w.member("type", "normal");
-            w.member("mean", f.params[0]);
-            w.member("stdev", f.params[1]);
+            write_two_params(w, "normal", "mean", "stdev", f);
             break;
         case DistributionKind::Lognormal:
-            w.member("type", "lognormal");
-            w.member("mean", f.params[0]);
-            w.member("sigma", f.params[1]);
+            write_two_params(w, "lognormal", "mean", "sigma", f);
             break;
         case DistributionKind::Gamma:
-            w.member("type", "gamma");
-            w.member("shape", f.params[0]);
-            w.member("scale", f.params[1]);
+            write_two_params(w, "gamma", "shape", "scale", f);
             break;
         case DistributionKind::Exponential:
             // params[0] is rate; DLIO config expects "scale" = 1/rate.
@@ -34,9 +36,7 @@ void write_single(W& w, const FittedDistribution& f) {
             w.member("scale", f.params[0] > 0.0 ? 1.0 / f.params[0] : 0.0);
             break;
         case DistributionKind::Weibull:
-            w.member("type", "weibull");
-            w.member("shape", f.params[0]);
-            w.member("scale", f.params[1]);
+            write_two_params(w, "weibull", "shape", "scale", f);
             break;
     }
 }

@@ -12,6 +12,7 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/reader/built_indexer.h>
 
 #include <random>
 
@@ -88,32 +89,22 @@ TEST_CASE_TEMPLATE("Index building", FormatType, GZIPFormat) {
     FormatTestFixture fixture(FormatType::value);
 
     SUBCASE("Basic index building") {
-        auto indexer = dftu_utils_test::create_indexer(
+        auto indexer = built_indexer_helpers::built_indexer(
             fixture.test_file(), fixture.index_file(), 1024 * 1024);
-        REQUIRE(indexer != nullptr);
-
-        dftu_utils_test::build_indexer(*indexer);
         CHECK(indexer->line_count() > 0);
     }
 
     SUBCASE("Rebuild detection") {
-        auto indexer = dftu_utils_test::create_indexer(
+        auto indexer = built_indexer_helpers::built_indexer(
             fixture.test_file(), fixture.index_file(), 1024 * 1024);
-        REQUIRE(indexer != nullptr);
-
-        // First build
-        dftu_utils_test::build_indexer(*indexer);
 
         // Check if rebuild is needed (should not be needed after fresh build)
         CHECK_FALSE(indexer->need_rebuild());
     }
 
     SUBCASE("Force rebuild") {
-        auto indexer = dftu_utils_test::create_indexer(
+        auto indexer = built_indexer_helpers::built_indexer(
             fixture.test_file(), fixture.index_file(), 1024 * 1024, true);
-        REQUIRE(indexer != nullptr);
-
-        dftu_utils_test::build_indexer(*indexer);
     }
 }
 
@@ -121,10 +112,8 @@ TEST_CASE_TEMPLATE("Reader creation and basic functionality", FormatType,
                    GZIPFormat) {
     FormatTestFixture fixture(FormatType::value);
 
-    auto indexer = dftu_utils_test::create_indexer(
+    auto indexer = built_indexer_helpers::built_indexer(
         fixture.test_file(), fixture.index_file(), 1024 * 1024);
-    REQUIRE(indexer != nullptr);
-    dftu_utils_test::build_indexer(*indexer);
 
     SUBCASE("Reader creation with indexer") {
         auto reader = dftu_utils_test::ok(ReaderFactory::create(indexer));
@@ -143,10 +132,8 @@ TEST_CASE_TEMPLATE("Reader creation and basic functionality", FormatType,
 TEST_CASE_TEMPLATE("Data reading operations", FormatType, GZIPFormat) {
     FormatTestFixture fixture(FormatType::value);
 
-    auto indexer = dftu_utils_test::create_indexer(
+    auto indexer = built_indexer_helpers::built_indexer(
         fixture.test_file(), fixture.index_file(), 512 * 1024);
-    REQUIRE(indexer != nullptr);
-    dftu_utils_test::build_indexer(*indexer);
 
     auto reader = dftu_utils_test::ok(ReaderFactory::create(indexer));
     REQUIRE(reader != nullptr);
@@ -224,10 +211,8 @@ TEST_CASE_TEMPLATE("Data reading operations", FormatType, GZIPFormat) {
 TEST_CASE_TEMPLATE("JSON boundary detection", FormatType, GZIPFormat) {
     FormatTestFixture fixture(FormatType::value);
 
-    auto indexer = dftu_utils_test::create_indexer(
+    auto indexer = built_indexer_helpers::built_indexer(
         fixture.test_file(), fixture.index_file(), 512 * 1024);
-    REQUIRE(indexer != nullptr);
-    dftu_utils_test::build_indexer(*indexer);
 
     auto reader = dftu_utils_test::ok(ReaderFactory::create(indexer));
     REQUIRE(reader != nullptr);
@@ -277,10 +262,8 @@ TEST_CASE_TEMPLATE("Line-based reading", FormatType, GZIPFormat) {
 
     dstd::String large_index_file = large_env.get_index_path(large_test_file);
 
-    auto indexer = dftu_utils_test::create_indexer(
+    auto indexer = built_indexer_helpers::built_indexer(
         large_test_file, large_index_file, 100 * 1024);
-    REQUIRE(indexer != nullptr);
-    dftu_utils_test::build_indexer(*indexer);
 
     std::uint64_t total_lines = indexer->line_count();
     CHECK(total_lines > 0);

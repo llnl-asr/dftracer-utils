@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/ints_series.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -23,17 +24,6 @@ using namespace dftracer::utils;
 
 namespace {
 
-dataframe::Series ints(dstd::Vector<std::int64_t> v,
-                       dstd::Vector<std::uint8_t> valid = {}) {
-    dstd::Vector<std::uint8_t> bits((v.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < v.size(); ++i)
-        if (valid.empty() || valid[i])
-            bits[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
-    return dataframe::Series::flat_i64(v.data(),
-                                       static_cast<std::int64_t>(v.size()),
-                                       valid.empty() ? nullptr : bits.data());
-}
-
 dstd::Vector<std::int64_t> values_of(const dataframe::Series& s) {
     const dataframe::Series m = s.materialize();
     dstd::Vector<std::int64_t> out;
@@ -46,10 +36,8 @@ dstd::Vector<std::int64_t> values_of(const dataframe::Series& s) {
 const dstd::Vector<std::int64_t> X = {5, 0, 2, 5, 0, 5, 0, 2};
 const dstd::Vector<std::uint8_t> V = {1, 0, 1, 1, 0, 1, 0, 1};
 
-}  // namespace
-
-TEST_CASE("argsort keeps input order for ties and nulls in every mode") {
-    const dataframe::Series s = ints(X, V);
+// The argsort of the tie-and-null data in each of the four modes.
+void check_argsort_modes(const dataframe::Series& s) {
     using I = dstd::Vector<std::int64_t>;
     CHECK(values_of(dataframe::argsort(s, false, true)) ==
           I{2, 7, 0, 3, 5, 1, 4, 6});
@@ -59,6 +47,13 @@ TEST_CASE("argsort keeps input order for ties and nulls in every mode") {
           I{0, 3, 5, 2, 7, 1, 4, 6});
     CHECK(values_of(dataframe::argsort(s, true, false)) ==
           I{1, 4, 6, 0, 3, 5, 2, 7});
+}
+
+}  // namespace
+
+TEST_CASE("argsort keeps input order for ties and nulls in every mode") {
+    const dataframe::Series s = ints(X, V);
+    check_argsort_modes(s);
 }
 
 TEST_CASE("argsort and topk_indices with nulls match a stable sort") {
@@ -133,15 +128,7 @@ TEST_CASE("string argsort keeps input order for ties and nulls in every mode") {
     const std::uint8_t bits[] = {0b10101101};
     const dataframe::Series s = dataframe::Series::strings(
         dstd::Span<const dstd::StringView>(vals, 8), bits);
-    using I = dstd::Vector<std::int64_t>;
-    CHECK(values_of(dataframe::argsort(s, false, true)) ==
-          I{2, 7, 0, 3, 5, 1, 4, 6});
-    CHECK(values_of(dataframe::argsort(s, false, false)) ==
-          I{1, 4, 6, 2, 7, 0, 3, 5});
-    CHECK(values_of(dataframe::argsort(s, true, true)) ==
-          I{0, 3, 5, 2, 7, 1, 4, 6});
-    CHECK(values_of(dataframe::argsort(s, true, false)) ==
-          I{1, 4, 6, 0, 3, 5, 2, 7});
+    check_argsort_modes(s);
 }
 
 TEST_CASE("argsort of a string column in a selection reads nulls through it") {

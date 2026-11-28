@@ -14,6 +14,7 @@
 //      subsequent sleep be skipped).
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/temp_dir.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/domains/workload/replay/replay.h>
@@ -186,21 +187,9 @@ void check_fidelity(const FidelityStats& s, dstd::StringView label) {
     }
 }
 
-}  // namespace
-
-TEST_CASE("Replay fidelity - sync path") {
-    common::logger::init();
-
-    dstd::Path temp_dir =
-        dftu_utils_test::make_unique_test_path("dftracer_replay_fid_sync");
-    REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-    dstd::String trace_file = dstd::String((temp_dir / "fid.pfw.gz").str());
-
-    constexpr std::size_t N = 40;
-    constexpr std::uint64_t STEP_US = 5'000;
-    write_evenly_spaced_trace(trace_file, N, STEP_US);
-
-    DispatchRecorder rec;
+// A config that keeps the trace timing and dispatches for real, handing each
+// event to `rec`.
+ReplayConfig timed_config(DispatchRecorder& rec) {
     ReplayConfig config;
     config.maintain_timing = true;
     config.dry_run = false;
@@ -208,6 +197,23 @@ TEST_CASE("Replay fidelity - sync path") {
                                 std::chrono::steady_clock::time_point now) {
         rec.record(t, now);
     };
+    return config;
+}
+
+}  // namespace
+
+TEST_CASE("Replay fidelity - sync path") {
+    common::logger::init();
+
+    dftu_utils_test::TempDir dir("dftracer_replay_fid_sync");
+    const dstd::String trace_file = dir.file("fid.pfw.gz");
+
+    constexpr std::size_t N = 40;
+    constexpr std::uint64_t STEP_US = 5'000;
+    write_evenly_spaced_trace(trace_file, N, STEP_US);
+
+    DispatchRecorder rec;
+    ReplayConfig config = timed_config(rec);
 
     ReplayEngine engine(std::move(config));
     auto result = engine.replay(trace_file);
@@ -215,30 +221,20 @@ TEST_CASE("Replay fidelity - sync path") {
 
     auto stats = analyze(rec.samples);
     check_fidelity(stats, "sync");
-
-    dstd::fs::remove_all(temp_dir).discard();
 }
 
 TEST_CASE("Replay fidelity - pipelined path") {
     common::logger::init();
 
-    dstd::Path temp_dir =
-        dftu_utils_test::make_unique_test_path("dftracer_replay_fid_pipelined");
-    REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-    dstd::String trace_file = dstd::String((temp_dir / "fid.pfw.gz").str());
+    dftu_utils_test::TempDir dir("dftracer_replay_fid_pipelined");
+    const dstd::String trace_file = dir.file("fid.pfw.gz");
 
     constexpr std::size_t N = 40;
     constexpr std::uint64_t STEP_US = 5'000;
     write_evenly_spaced_trace(trace_file, N, STEP_US);
 
     DispatchRecorder rec;
-    ReplayConfig config;
-    config.maintain_timing = true;
-    config.dry_run = false;
-    config.on_dispatch = [&rec](const Trace& t,
-                                std::chrono::steady_clock::time_point now) {
-        rec.record(t, now);
-    };
+    ReplayConfig config = timed_config(rec);
 
     ReplayEngine engine(std::move(config));
     ReplayResult result;
@@ -252,30 +248,20 @@ TEST_CASE("Replay fidelity - pipelined path") {
     CHECK(result.total_events == N);
     auto stats = analyze(rec.samples);
     check_fidelity(stats, "pipelined");
-
-    dstd::fs::remove_all(temp_dir).discard();
 }
 
 TEST_CASE("Replay fidelity - first-event anchor reset survives warmup gap") {
     common::logger::init();
 
-    dstd::Path temp_dir =
-        dftu_utils_test::make_unique_test_path("dftracer_replay_fid_anchor");
-    REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-    dstd::String trace_file = dstd::String((temp_dir / "fid.pfw.gz").str());
+    dftu_utils_test::TempDir dir("dftracer_replay_fid_anchor");
+    const dstd::String trace_file = dir.file("fid.pfw.gz");
 
     constexpr std::size_t N = 20;
     constexpr std::uint64_t STEP_US = 5'000;  // 95ms span
     write_evenly_spaced_trace(trace_file, N, STEP_US);
 
     DispatchRecorder rec;
-    ReplayConfig config;
-    config.maintain_timing = true;
-    config.dry_run = false;
-    config.on_dispatch = [&rec](const Trace& t,
-                                std::chrono::steady_clock::time_point now) {
-        rec.record(t, now);
-    };
+    ReplayConfig config = timed_config(rec);
 
     ReplayEngine engine(std::move(config));
 
@@ -290,18 +276,14 @@ TEST_CASE("Replay fidelity - first-event anchor reset survives warmup gap") {
                               << "us < 70ms (wall-clock unreliable under "
                                  "Valgrind/CI slowdown)");
     check_fidelity(stats, "anchor-reset");
-
-    dstd::fs::remove_all(temp_dir).discard();
 }
 
 TEST_CASE("Replay pipelined - files replay at the same time") {
     common::logger::init();
 
-    dstd::Path temp_dir =
-        dftu_utils_test::make_unique_test_path("dftracer_replay_concurrent");
-    REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-    const dstd::String file_a = dstd::String((temp_dir / "a.pfw.gz").str());
-    const dstd::String file_b = dstd::String((temp_dir / "b.pfw.gz").str());
+    dftu_utils_test::TempDir dir("dftracer_replay_concurrent");
+    const dstd::String file_a = dir.file("a.pfw.gz");
+    const dstd::String file_b = dir.file("b.pfw.gz");
     constexpr std::size_t N = 8;
     constexpr std::uint32_t PID_A = 100;
     constexpr std::uint32_t PID_B = 200;
@@ -340,18 +322,14 @@ TEST_CASE("Replay pipelined - files replay at the same time") {
     CHECK(result.executed_events == 2 * N);
     CHECK(result.pid_counts[PID_A] == N);
     CHECK(result.pid_counts[PID_B] == N);
-
-    dstd::fs::remove_all(temp_dir).discard();
 }
 
 TEST_CASE("Replay pipelined - each file keeps its own timeline") {
     common::logger::init();
 
-    dstd::Path temp_dir =
-        dftu_utils_test::make_unique_test_path("dftracer_replay_lanes");
-    REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-    const dstd::String file_a = dstd::String((temp_dir / "a.pfw.gz").str());
-    const dstd::String file_b = dstd::String((temp_dir / "b.pfw.gz").str());
+    dftu_utils_test::TempDir dir("dftracer_replay_lanes");
+    const dstd::String file_a = dir.file("a.pfw.gz");
+    const dstd::String file_b = dir.file("b.pfw.gz");
     constexpr std::size_t N = 20;
     constexpr std::uint64_t STEP_US = 5'000;
     constexpr std::uint32_t PID_A = 100;
@@ -381,23 +359,19 @@ TEST_CASE("Replay pipelined - each file keeps its own timeline") {
     REQUIRE(rec_b.samples.size() == N);
     check_fidelity(analyze(rec_a.samples), "lane a");
     check_fidelity(analyze(rec_b.samples), "lane b");
-
-    dstd::fs::remove_all(temp_dir).has_value();
 }
 
 TEST_CASE("Replay pipelined - max_events caps the whole run") {
     common::logger::init();
 
-    dstd::Path temp_dir =
-        dftu_utils_test::make_unique_test_path("dftracer_replay_cap");
-    dstd::fs::create_directories(temp_dir).has_value();
+    dftu_utils_test::TempDir dir("dftracer_replay_cap");
     constexpr std::size_t FILES = 3;
     constexpr std::size_t N = 50;
     constexpr std::size_t MAX_EVENTS = 60;
     dstd::Vector<dstd::String> files;
     for (std::size_t i = 0; i < FILES; ++i) {
         files.push_back(dstd::String(
-            (temp_dir / ("f" + dstd::to_string(i) + ".pfw.gz")).str()));
+            (dir.path() / ("f" + dstd::to_string(i) + ".pfw.gz")).str()));
         write_evenly_spaced_trace(dstd::String(files.back()), N, 1,
                                   static_cast<std::uint32_t>(100 + i));
     }
@@ -413,6 +387,4 @@ TEST_CASE("Replay pipelined - max_events caps the whole run") {
 
     CHECK(result.total_events == FILES * N);
     CHECK(result.executed_events == MAX_EVENTS);
-
-    dstd::fs::remove_all(temp_dir).has_value();
 }

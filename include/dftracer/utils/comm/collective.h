@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_COMM_COLLECTIVE_H
 
 #include <dftracer/utils/comm/backend/collectives.h>
+#include <dftracer/utils/comm/codec.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/map.h>
@@ -309,22 +310,6 @@ backend::Contribution own_value(const T& value) {
     auto block = dstd::make_shared<T>(value);
     const dstd::Span<const std::byte> view = bytes_of_value(*block);
     return backend::Contribution{view, std::move(block), {}};
-}
-
-/// The values of @p bytes as an owned vector, which is the one copy a typed
-/// result makes out of the shared buffer. Bytes that are not a whole number of
-/// values came from a peer that broke the protocol and give an error.
-template <class T>
-dstd::Result<dstd::Vector<T>> vector_of(dstd::Span<const std::byte> bytes) {
-    if (bytes.size() % sizeof(T) != 0) {
-        return dstd::Unexpected(dstd::Error::from_format<
-                                "{} bytes are not a whole number of {}-byte "
-                                "values">(dstd::Condition::InvalidArgument,
-                                          bytes.size(), sizeof(T)));
-    }
-    dstd::Vector<T> out(bytes.size() / sizeof(T));
-    if (!bytes.empty()) std::memcpy(out.data(), bytes.data(), bytes.size());
-    return dstd::Result<dstd::Vector<T>>(std::move(out));
 }
 
 /// One value of @p T from @p bytes, or an error when they are not exactly one.

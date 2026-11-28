@@ -18,13 +18,7 @@ bool AsyncEvent::WaitAwaitable::suspend(std::coroutine_handle<> h,
     if (event_.is_set()) return false;
     handle_ = h;
     executor_ = executor;
-    next_ = nullptr;
-    if (event_.tail_) {
-        event_.tail_->next_ = this;
-    } else {
-        event_.head_ = this;
-    }
-    event_.tail_ = this;
+    detail::fifo_push<&WaitAwaitable::next_>(event_.head_, event_.tail_, this);
     queued_ = true;
     if (executor_) park_ = executor_->park(this, &cancel_thunk);
     return true;
@@ -73,19 +67,7 @@ void AsyncEvent::reset() noexcept {
 }
 
 bool AsyncEvent::remove_locked(WaitAwaitable* waiter) noexcept {
-    WaitAwaitable* prev = nullptr;
-    for (WaitAwaitable* curr = head_; curr; prev = curr, curr = curr->next_) {
-        if (curr != waiter) continue;
-        if (prev) {
-            prev->next_ = curr->next_;
-        } else {
-            head_ = curr->next_;
-        }
-        if (tail_ == curr) tail_ = prev;
-        curr->next_ = nullptr;
-        return true;
-    }
-    return false;
+    return detail::fifo_remove<&WaitAwaitable::next_>(head_, tail_, waiter);
 }
 
 }  // namespace dftracer::utils::coro

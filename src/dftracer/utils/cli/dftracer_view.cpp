@@ -29,6 +29,7 @@
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/store/shard_manifest.h>
 #include <dftracer/utils/trace/internal/utils.h>
+#include <dftracer/utils/trace/views/named_group_key.h>
 #include <dftracer/utils/trace/views/sharded_view.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_definition.h>
@@ -390,30 +391,8 @@ static dstd::Vector<dstd::String> texts(
 
 static bool parse_group_by(dstd::StringView spec, dstd::Vector<GroupKey>& out) {
     for (const auto tok : cli::split_csv(spec)) {
-        if (tok == "name")
-            out.push_back(GroupKey::name());
-        else if (tok == "cat")
-            out.push_back(GroupKey::cat());
-        else if (tok == "pid")
-            out.push_back(GroupKey::pid());
-        else if (tok == "tid")
-            out.push_back(GroupKey::tid());
-        else if (tok == "fhash")
-            out.push_back(GroupKey::fhash());
-        else if (tok == "hhash")
-            out.push_back(GroupKey::hhash());
-        else if (tok == "io_cat")
-            out.push_back(GroupKey::io_cat());
-        else if (tok == "acc_pat")
-            out.push_back(GroupKey::acc_pat());
-        else if (tok == "file_path")
-            out.push_back(GroupKey::file_path());
-        else if (tok == "file_name")
-            out.push_back(GroupKey::file_name());
-        else if (tok == "host_name")
-            out.push_back(GroupKey::host_name());
-        else if (tok == "rank")
-            out.push_back(GroupKey::rank());
+        if (auto named = named_group_key(tok))
+            out.push_back(std::move(*named));
         else if (tok.starts_with("arg:"))
             out.push_back(GroupKey::of_arg(text(tok.substr(4))));
         else
@@ -431,33 +410,37 @@ static bool parse_agg(dstd::StringView spec, dstd::Vector<AggSpec>& out) {
         const dstd::StringView field = colon == dstd::StringView::npos
                                            ? dstd::StringView()
                                            : tok.substr(colon + 1);
-        if (op == "count")
-            out.push_back({AggOp::Count, "", ""});
-        else if (op == "sum")
-            out.push_back({AggOp::Sum, text(field), ""});
-        else if (op == "min")
-            out.push_back({AggOp::Min, text(field), ""});
-        else if (op == "max")
-            out.push_back({AggOp::Max, text(field), ""});
-        else if (op == "mean")
-            out.push_back({AggOp::Mean, text(field), ""});
-        else if (op == "var")
-            out.push_back({AggOp::Var, text(field), ""});
-        else if (op == "std")
-            out.push_back({AggOp::Std, text(field), ""});
-        else if (op == "skew")
-            out.push_back({AggOp::Skew, text(field), ""});
-        else if (op == "kurt")
-            out.push_back({AggOp::Kurt, text(field), ""});
-        else if (op == "busy")
-            out.push_back({AggOp::Busy, "dur", ""});
-        else if (op == "concurrency")
-            out.push_back({AggOp::Concurrency, "dur", ""});
-        else if (op == "utilization")
-            out.push_back({AggOp::Utilization, "dur", ""});
-        else if (op == "active")
-            out.push_back({AggOp::Active, "dur", ""});
-        else if (op == "pct") {
+        enum class Input { None, Field, Dur };
+        struct Named {
+            dstd::StringView name;
+            AggOp op;
+            Input input;
+        };
+        static constexpr Named REDUCERS[] = {
+            {"count", AggOp::Count, Input::None},
+            {"sum", AggOp::Sum, Input::Field},
+            {"min", AggOp::Min, Input::Field},
+            {"max", AggOp::Max, Input::Field},
+            {"mean", AggOp::Mean, Input::Field},
+            {"var", AggOp::Var, Input::Field},
+            {"std", AggOp::Std, Input::Field},
+            {"skew", AggOp::Skew, Input::Field},
+            {"kurt", AggOp::Kurt, Input::Field},
+            {"busy", AggOp::Busy, Input::Dur},
+            {"concurrency", AggOp::Concurrency, Input::Dur},
+            {"utilization", AggOp::Utilization, Input::Dur},
+            {"active", AggOp::Active, Input::Dur}};
+        const Named* named = nullptr;
+        for (const Named& r : REDUCERS)
+            if (op == r.name) named = &r;
+        if (named) {
+            dstd::String input;
+            if (named->input == Input::Field)
+                input = text(field);
+            else if (named->input == Input::Dur)
+                input = "dur";
+            out.push_back({named->op, std::move(input), ""});
+        } else if (op == "pct") {
             // pct:FIELD:Q  (explicit quantile, 0 < Q < 1; e.g. pct:dur:0.99)
             const auto c2 = field.find(':');
             const double q =

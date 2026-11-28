@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/rank_checks.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -85,9 +86,7 @@ TEST_CASE("a zero over zero slope is unranked") {
     Series r =
         floats({0.5, zero / zero, 1.5}).rank(RankMethod::Average, false, true);
     REQUIRE(r.valid());
-    CHECK(r.data<double>()[0] == doctest::Approx(0.5));
-    CHECK(r.is_null(1));
-    CHECK(r.data<double>()[2] == doctest::Approx(1.0));
+    check_percentile_ranks_around_null(r);
 }
 
 TEST_CASE("every method and direction equals ranking the present rows") {

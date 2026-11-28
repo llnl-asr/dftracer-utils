@@ -5,8 +5,11 @@
 // Helpers shared across the viz_api modules (handlers + summary builder).
 // Internal to the server; not installed.
 
+#include <dftracer/utils/domains/server/http_request.h>
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/domains/server/viz/record_event.h>
+#include <dftracer/utils/domains/server/viz/scan.h>
+#include <dftracer/utils/domains/server/viz_summary.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
@@ -16,6 +19,7 @@
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 #include <dftracer/utils/trace/views/view.h>
+#include <dftracer/utils/trace/views/view_definition.h>
 #include <simdjson.h>
 
 #include <algorithm>
@@ -166,6 +170,50 @@ inline dstd::Vector<trace::views::ViewFile> to_view_files(
         v.push_back(std::move(vf));
     }
     return v;
+}
+
+// The Events-phase view of a viz request over the target files: cancelled with
+// the request and cut to [begin, end] unless one time-keyed file is asked for.
+inline trace::views::View viz_events_view(
+    const HttpRequest& req, const QueryParams& params,
+    const ViewDefinition& view, const TraceFields& fields,
+    dstd::Span<const TraceIndex::FileInfo* const> target_files, double begin,
+    double end) {
+    auto v =
+        trace::views::View::from_files(to_view_files(target_files))
+            .phase(trace::views::Phase::Events)
+            .cancel_when([&req]() { return req.cancel_token.cancelled(); });
+    if (view.query) v = v.filter(*view.query);
+    if (params.get("file").empty() || fields.by_path)
+        v = v.time_range(begin, end);
+    return v;
+}
+
+// Cuts `spans` to the MAX_RESPONSE_SPANS widest, calling `on_dropped` for
+// each span it drops.
+template <class Dropped>
+void keep_widest(dstd::Vector<const VizSummary::AppSpan*>& spans,
+                 Dropped&& on_dropped) {
+    constexpr std::size_t KEEP = VizSummary::MAX_RESPONSE_SPANS;
+    if (spans.size() <= KEEP) return;
+    std::nth_element(
+        spans.begin(), spans.begin() + KEEP, spans.end(),
+        [](const VizSummary::AppSpan* a, const VizSummary::AppSpan* b) {
+            return a->end - a->begin > b->end - b->begin;
+        });
+    for (std::size_t i = KEEP; i < spans.size(); ++i) on_dropped(*spans[i]);
+    spans.resize(KEEP);
+}
+
+// viz_events_view over the plain window [begin, end], with no extra predicate.
+inline trace::views::View viz_window_view(
+    const HttpRequest& req, const QueryParams& params,
+    const TraceFields& fields,
+    dstd::Span<const TraceIndex::FileInfo* const> target_files, double begin,
+    double end) {
+    return viz_events_view(req, params,
+                           build_viz_view(params, begin, end, 0, fields),
+                           fields, target_files, begin, end);
 }
 
 // A dftracer process-spawning call (POSIX fork/clone family or the kernel

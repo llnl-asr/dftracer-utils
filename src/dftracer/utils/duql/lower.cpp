@@ -590,15 +590,20 @@ class Lowering {
             dstd::fmt<"'{}' is not a let or a row set of the source">(name));
     }
 
+    Result<duql::PipelineUnion> union_lowered(
+        duql::Input in, dstd::Span<const Step> steps) const {
+        auto lowered = lower_steps(std::move(in), steps);
+        if (!lowered) return dstd::Unexpected(lowered.error());
+        return duql::PipelineUnion{
+            dstd::make_shared<const duql::Pipeline>(std::move(*lowered))};
+    }
+
     Result<duql::PipelineUnion> union_of(const From& f) const {
         duql::Input in;
         dstd::Vector<Step> steps;
         const auto r = read(f, in, steps);
         if (!r) return dstd::Unexpected(r.error());
-        auto lowered = lower_steps(std::move(in), steps);
-        if (!lowered) return dstd::Unexpected(lowered.error());
-        return duql::PipelineUnion{
-            dstd::make_shared<const duql::Pipeline>(std::move(*lowered))};
+        return union_lowered(std::move(in), steps);
     }
 
     Result<duql::PipelineUnion> union_of(const syntax::Pipeline& p) const {
@@ -606,10 +611,7 @@ class Lowering {
         dstd::Vector<Step> steps;
         const auto r = flatten(p, duql::InputKind::Data, in, steps);
         if (!r) return dstd::Unexpected(r.error());
-        auto lowered = lower_steps(std::move(in), steps);
-        if (!lowered) return dstd::Unexpected(lowered.error());
-        return duql::PipelineUnion{
-            dstd::make_shared<const duql::Pipeline>(std::move(*lowered))};
+        return union_lowered(std::move(in), steps);
     }
 
     // Lowers `p` as the row set `name`, reading `first` unless it says
@@ -680,6 +682,22 @@ class Lowering {
         return dstd::make_shared<duql::LookupSlot>();
     }
 
+    Result<void> require_record_key(const duql::Term& key, Span span,
+                                    dstd::StringView what) const {
+        dstd::Optional<duql::DuqlError> error;
+        duql::for_each_term(key, [&](const duql::Term& x) {
+            if (error) return;
+            if (const auto* f = std::get_if<duql::TField>(&x.node);
+                f && f->root != duql::FieldRoot::Record)
+                error = error_at(
+                    span,
+                    dstd::fmt<"{} inside any() or all() reads the record, not "
+                              "'.' or '^.'">(what));
+        });
+        if (error) return dstd::Unexpected(std::move(*error));
+        return {};
+    }
+
     // The key terms of `e`: the items of a tuple, else `e`.
     Result<dstd::Vector<duql::TermPtr>> key_terms(const Expr& e) const {
         dstd::Vector<duql::TermPtr> out;
@@ -694,17 +712,9 @@ class Lowering {
             if (!t) return dstd::Unexpected(t.error());
             out.push_back(std::move(*t));
         }
-        dstd::Optional<duql::DuqlError> error;
         for (const auto& k : out) {
-            duql::for_each_term(*k, [&](const duql::Term& x) {
-                if (error) return;
-                if (const auto* f = std::get_if<duql::TField>(&x.node);
-                    f && f->root != duql::FieldRoot::Record)
-                    error = error_at(e.span,
-                                     "a lookup key inside any() or all() "
-                                     "reads the record, not '.' or '^.'");
-            });
-            if (error) return dstd::Unexpected(std::move(*error));
+            const auto ok = require_record_key(*k, e.span, "a lookup key");
+            if (!ok) return dstd::Unexpected(ok.error());
         }
         return out;
     }
@@ -749,17 +759,8 @@ class Lowering {
             auto key = term(e);
             if (!key) return dstd::Unexpected(key.error());
             t.keys.push_back(std::move(*key));
-            dstd::Optional<duql::DuqlError> error;
-            duql::for_each_term(*t.keys.back(), [&](const duql::Term& x) {
-                if (error) return;
-                if (const auto* f = std::get_if<duql::TField>(&x.node);
-                    f && f->root != duql::FieldRoot::Record)
-                    error = error_at(e.span,
-                                     "a correlated key inside any() or all() "
-                                     "reads the record, not '.' or '^.'");
-            });
-            if (error) return dstd::Unexpected(std::move(*error));
-            return {};
+            return require_record_key(*t.keys.back(), e.span,
+                                      "a correlated key");
         };
         for (const auto& e : (*d)->outer) {
             const auto key = outer_key(*e);
@@ -1032,15 +1033,44 @@ class Lowering {
         return out;
     }
 
-    Result<duql::PipelineCall> call_stage(const Call& c, Span span) const {
+    dstd::Optional<duql::DuqlError> column_call_error(const Call& c,
+                                                      Span span) const {
+        if (c.args.empty())
+            return error_at(
+                span,
+                dstd::fmt<"'{}' takes a column as its first argument">(c.name));
+        for (const auto& a : c.args) {
+            if (!a.name.empty())
+                return error_at(a.value->span,
+                                dstd::fmt<"'{}' takes no named argument '{}'">(
+                                    c.name, a.name));
+            if (std::holds_alternative<Duration>(a.value->node))
+                return error_at(
+                    a.value->span,
+                    dstd::fmt<"'{}' takes no duration argument">(c.name));
+        }
+        return dstd::nullopt;
+    }
+
+    dstd::Optional<duql::DuqlError> plugin_kind_error(
+        const Call& c, Span span, duql::PluginKind want) const {
         const duql::PluginKind kind = plugin_kind(c.name);
         if (kind == duql::PluginKind::None)
-            return fail(span, unknown_function(c.name));
-        if (kind != duql::PluginKind::Table)
-            return fail(
+            return error_at(span, unknown_function(c.name));
+        if (kind == want) return dstd::nullopt;
+        if (want == duql::PluginKind::Table)
+            return error_at(
                 span,
                 dstd::fmt<"'{}' is not a table function; 'call' runs a table "
                           "to table op">(c.name));
+        return error_at(
+            span, dstd::fmt<"'{}' is not a column function; a table function "
+                            "runs as 'call {}(...)'">(c.name, c.name));
+    }
+
+    Result<duql::PipelineCall> call_stage(const Call& c, Span span) const {
+        if (auto bad = plugin_kind_error(c, span, duql::PluginKind::Table))
+            return dstd::Unexpected(std::move(*bad));
         duql::PipelineCall out;
         out.op = c.name;
         out.text = text_of(span);
@@ -1061,14 +1091,8 @@ class Lowering {
     }
 
     Result<duql::TermPtr> plugin_call(const Call& c, Span span) const {
-        const duql::PluginKind kind = plugin_kind(c.name);
-        if (kind == duql::PluginKind::None)
-            return fail(span, unknown_function(c.name));
-        if (kind != duql::PluginKind::Column)
-            return fail(
-                span,
-                dstd::fmt<"'{}' is not a column function; a table function "
-                          "runs as 'call {}(...)'">(c.name, c.name));
+        if (auto bad = plugin_kind_error(c, span, duql::PluginKind::Column))
+            return dstd::Unexpected(std::move(*bad));
         if (!plug_)
             return fail(
                 span,
@@ -1077,20 +1101,8 @@ class Lowering {
                     (side_depth_ > 0 ? "a 'derive' or 'select' of the main "
                                        "pipeline, not in a 'let' or a sub-query"
                                      : "a 'derive' or 'select' entry")));
-        if (c.args.empty())
-            return fail(
-                span,
-                dstd::fmt<"'{}' takes a column as its first argument">(c.name));
-        for (const auto& a : c.args) {
-            if (!a.name.empty())
-                return fail(a.value->span,
-                            dstd::fmt<"'{}' takes no named argument '{}'">(
-                                c.name, a.name));
-            if (std::holds_alternative<Duration>(a.value->node))
-                return fail(
-                    a.value->span,
-                    dstd::fmt<"'{}' takes no duration argument">(c.name));
-        }
+        if (auto bad = column_call_error(c, span))
+            return dstd::Unexpected(std::move(*bad));
         auto* sink = plug_;
         plug_ = nullptr;
         duql::PipelinePlugin st;
@@ -1135,11 +1147,7 @@ class Lowering {
         }
         plug_ = sink;
         sink->push_back(std::move(st));
-        duql::TField f;
-        f.base = name;
-        f.steps.push_back({name, false, dstd::nullopt});
-        f.neg_at = 1;
-        return make_term(std::move(f));
+        return column_ref(name);
     }
 
     Result<std::int64_t> count(dstd::StringView text, Span span) const {
@@ -1272,12 +1280,8 @@ class Lowering {
                         if (!built) return dstd::Unexpected(built.error());
                         out.keys.push_back(std::move(*built));
                     }
-                    for (const auto& key : n.order) {
-                        auto built = key_item(*key.value);
-                        if (!built) return dstd::Unexpected(built.error());
-                        out.order.push_back({std::move(*built), key.descending,
-                                             key.nulls == NullsOrder::First});
-                    }
+                    const auto ordered = append_order(n.order, out.order);
+                    if (!ordered) return dstd::Unexpected(ordered.error());
                     return out;
                 } else if constexpr (std::is_same_v<T, Skip>) {
                     const auto rows = count(n.count, s.span);
@@ -1621,6 +1625,38 @@ class Lowering {
         return out;
     }
 
+    Result<void> append_terms(dstd::Span<const ExprPtr> items,
+                              dstd::Vector<duql::TermPtr>& out) const {
+        for (const auto& item : items) {
+            auto value = term(*item);
+            if (!value) return dstd::Unexpected(value.error());
+            out.push_back(std::move(*value));
+        }
+        return {};
+    }
+
+    Result<double> quantile_level(const Expr& level) const {
+        const auto v = literal(level);
+        if (!v) return dstd::Unexpected(v.error());
+        const auto q = *v ? number((*v)->value) : dstd::nullopt;
+        if (!q || !(*q >= 0 && *q <= 1))
+            return fail(level.span,
+                        "a quantile level is a number in [0, 1], written "
+                        "as a literal or a parameter");
+        return *q;
+    }
+
+    Result<void> append_order(dstd::Span<const syntax::SortKey> keys,
+                              dstd::Vector<duql::PipelineSortKey>& out) const {
+        for (const auto& key : keys) {
+            auto built = key_item(*key.value);
+            if (!built) return dstd::Unexpected(built.error());
+            out.push_back({std::move(*built), key.descending,
+                           key.nulls == NullsOrder::First});
+        }
+        return {};
+    }
+
     Result<duql::PipelineItem> key_item(const Expr& e) const {
         auto name = entry_name(e);
         if (!name) return dstd::Unexpected(name.error());
@@ -1859,12 +1895,8 @@ class Lowering {
             if (!built) return dstd::Unexpected(built.error());
             out.keys.push_back(std::move(*built));
         }
-        for (const auto& key : n.order) {
-            auto built = key_item(*key.value);
-            if (!built) return dstd::Unexpected(built.error());
-            out.order.push_back({std::move(*built), key.descending,
-                                 key.nulls == NullsOrder::First});
-        }
+        const auto ordered = append_order(n.order, out.order);
+        if (!ordered) return dstd::Unexpected(ordered.error());
         for (const auto& a : n.fields) {
             const std::size_t before = out.calls.size();
             win_ = &out.calls;
@@ -2033,14 +2065,8 @@ class Lowering {
             win_arg_ = false;
         }
         if (n > 1 && w->fn == duql::WinFn::Quantile) {
-            const Expr& level = *c.args[1].value;
-            const auto v = literal(level);
-            if (!v) return dstd::Unexpected(v.error());
-            const auto q = *v ? number((*v)->value) : dstd::nullopt;
-            if (!q || !(*q >= 0 && *q <= 1))
-                return fail(level.span,
-                            "a quantile level is a number in [0, 1], written "
-                            "as a literal or a parameter");
+            const auto q = quantile_level(*c.args[1].value);
+            if (!q) return dstd::Unexpected(q.error());
             call.q = *q;
         } else if (w->fn == duql::WinFn::Ntile || w->fn == duql::WinFn::Nth) {
             const Expr& at = *c.args[w->fn == duql::WinFn::Ntile ? 0 : 1].value;
@@ -2075,17 +2101,19 @@ class Lowering {
             if (!fallback) return dstd::Unexpected(fallback.error());
             call.fallback = dstd::to_shared_ptr(std::move(*fallback));
         }
+        return push_window_call(std::move(call), over, span);
+    }
+
+    Result<dstd::Optional<duql::TermPtr>> push_window_call(
+        duql::PipelineWinCall call, const Over* over, Span span) const {
         if (over) {
             const auto frame = frame_of(*over, span);
             if (!frame) return dstd::Unexpected(frame.error());
             call.frame = *frame;
         }
-        duql::TField f;
-        f.base = call.column;
-        f.steps.push_back({call.column, false, dstd::nullopt});
-        f.neg_at = 1;
+        auto ref = column_ref(call.column);
         win_->push_back(std::move(call));
-        return dstd::Optional<duql::TermPtr>(make_term(std::move(f)));
+        return dstd::Optional<duql::TermPtr>(std::move(ref));
     }
 
     // A user-defined aggregate in a window entry: over its frame, else over
@@ -2094,11 +2122,8 @@ class Lowering {
         const Call& c, Span span, duql::UdfArity arity_of,
         const Over* over) const {
         const std::size_t n = c.args.size();
-        if (n < static_cast<std::size_t>(arity_of.min_args) ||
-            n > static_cast<std::size_t>(arity_of.max_args))
-            return fail(
-                span, arity(c.name, static_cast<std::size_t>(arity_of.min_args),
-                            static_cast<std::size_t>(arity_of.max_args), n));
+        if (auto bad = udf_arity_error(c, span, arity_of))
+            return dstd::Unexpected(std::move(*bad));
         duql::PipelineWinCall call;
         call.column = dstd::fmt<"__duql_w_{}">(win_->size());
         call.fn = duql::WinFn::Udaf;
@@ -2131,17 +2156,7 @@ class Lowering {
                 call.rest.push_back(dstd::to_shared_ptr(std::move(*arg)));
         }
         win_arg_ = false;
-        if (over) {
-            const auto frame = frame_of(*over, span);
-            if (!frame) return dstd::Unexpected(frame.error());
-            call.frame = *frame;
-        }
-        duql::TField f;
-        f.base = call.column;
-        f.steps.push_back({call.column, false, dstd::nullopt});
-        f.neg_at = 1;
-        win_->push_back(std::move(call));
-        return dstd::Optional<duql::TermPtr>(make_term(std::move(f)));
+        return push_window_call(std::move(call), over, span);
     }
 
     Result<dstd::Vector<duql::PipelineAgg>> aggregates(
@@ -2245,11 +2260,7 @@ class Lowering {
         agg_ = sink;
         if (!built) return dstd::Unexpected(built.error());
         sink->push_back(std::move(*built));
-        duql::TField f;
-        f.base = name;
-        f.steps.push_back({name, false, dstd::nullopt});
-        f.neg_at = 1;
-        return dstd::Optional<duql::TermPtr>(make_term(std::move(f)));
+        return dstd::Optional<duql::TermPtr>(column_ref(name));
     }
 
     static dstd::String plugin_aggregate_stage(dstd::StringView name) {
@@ -2268,11 +2279,8 @@ class Lowering {
                                              dstd::StringView name,
                                              duql::UdfArity arity_of) const {
         const std::size_t n = c.args.size();
-        if (n < static_cast<std::size_t>(arity_of.min_args) ||
-            n > static_cast<std::size_t>(arity_of.max_args))
-            return fail(
-                span, arity(c.name, static_cast<std::size_t>(arity_of.min_args),
-                            static_cast<std::size_t>(arity_of.max_args), n));
+        if (auto bad = udf_arity_error(c, span, arity_of))
+            return dstd::Unexpected(std::move(*bad));
         duql::PipelineAgg agg;
         agg.name = name;
         agg.fn = duql::AggFn::Udaf;
@@ -2303,20 +2311,8 @@ class Lowering {
 
     Result<duql::PipelineAgg> plugin_aggregate(const Call& c, Span span,
                                                dstd::StringView name) const {
-        if (c.args.empty())
-            return fail(
-                span,
-                dstd::fmt<"'{}' takes a column as its first argument">(c.name));
-        for (const auto& a : c.args) {
-            if (!a.name.empty())
-                return fail(a.value->span,
-                            dstd::fmt<"'{}' takes no named argument '{}'">(
-                                c.name, a.name));
-            if (std::holds_alternative<Duration>(a.value->node))
-                return fail(
-                    a.value->span,
-                    dstd::fmt<"'{}' takes no duration argument">(c.name));
-        }
+        if (auto bad = column_call_error(c, span))
+            return dstd::Unexpected(std::move(*bad));
         duql::PipelineAgg agg;
         agg.name = name;
         agg.fn = duql::AggFn::Plugin;
@@ -2391,14 +2387,8 @@ class Lowering {
             agg.text += dstd::fmt<", {}">(duql::term_text(*agg.by));
         }
         if (info->fn == duql::AggFn::Quantile) {
-            const Expr& level = *c->args[1].value;
-            const auto v = literal(level);
-            if (!v) return dstd::Unexpected(v.error());
-            const auto q = *v ? number((*v)->value) : dstd::nullopt;
-            if (!q || !(*q >= 0 && *q <= 1))
-                return fail(level.span,
-                            "a quantile level is a number in [0, 1], written "
-                            "as a literal or a parameter");
+            const auto q = quantile_level(*c->args[1].value);
+            if (!q) return dstd::Unexpected(q.error());
             agg.q = *q;
             agg.text += dstd::fmt<", {}">(
                 duql::term_text(*make_term(duql::TConst{*q})));
@@ -2564,6 +2554,17 @@ class Lowering {
                        dstd::Optional<std::int64_t> u) {
             if (!name.empty()) into[dstd::String(name)] = u;
         };
+        auto add_items = [&](Units& into,
+                             dstd::Span<const Item> items) -> Result<void> {
+            for (const auto& it : items) {
+                const auto name = column_name(it);
+                if (!name) return dstd::Unexpected(name.error());
+                const auto u = unit_of(*it.value, false);
+                if (!u) return dstd::Unexpected(u.error());
+                set(into, *name, *u);
+            }
+            return {};
+        };
         return std::visit(
             [&](const auto& n) -> Result<void> {
                 using T = std::decay_t<decltype(n)>;
@@ -2581,38 +2582,24 @@ class Lowering {
                         set(col_units_, a.name, dstd::nullopt);
                 } else if constexpr (std::is_same_v<T, Select>) {
                     Units next;
-                    for (const auto& it : n.items) {
-                        const auto name = column_name(it);
-                        if (!name) return dstd::Unexpected(name.error());
-                        const auto u = unit_of(*it.value, false);
-                        if (!u) return dstd::Unexpected(u.error());
-                        set(next, *name, *u);
-                    }
+                    const auto added = add_items(next, n.items);
+                    if (!added) return dstd::Unexpected(added.error());
                     col_units_ = std::move(next);
                     record_units_ = false;
                 } else if constexpr (std::is_same_v<T, Distinct>) {
                     if (n.keys.empty()) return {};
                     Units next;
-                    for (const auto& k : n.keys) {
-                        const auto name = column_name(k);
-                        if (!name) return dstd::Unexpected(name.error());
-                        const auto u = unit_of(*k.value, false);
-                        if (!u) return dstd::Unexpected(u.error());
-                        set(next, *name, *u);
-                    }
+                    const auto added = add_items(next, n.keys);
+                    if (!added) return dstd::Unexpected(added.error());
                     col_units_ = std::move(next);
                     record_units_ = false;
                 } else if constexpr (std::is_same_v<T, Group> ||
                                      std::is_same_v<T, Agg>) {
                     Units next;
-                    if constexpr (std::is_same_v<T, Group>)
-                        for (const auto& k : n.keys) {
-                            const auto name = column_name(k);
-                            if (!name) return dstd::Unexpected(name.error());
-                            const auto u = unit_of(*k.value, false);
-                            if (!u) return dstd::Unexpected(u.error());
-                            set(next, *name, *u);
-                        }
+                    if constexpr (std::is_same_v<T, Group>) {
+                        const auto added = add_items(next, n.keys);
+                        if (!added) return dstd::Unexpected(added.error());
+                    }
                     for (const auto& a : n.aggregates) {
                         const auto u = aggregate_unit(*a.value);
                         if (!u) return dstd::Unexpected(u.error());
@@ -2801,6 +2788,15 @@ class Lowering {
                                                  static_cast<double>(*per)})}));
     }
 
+    dstd::Optional<duql::DuqlError> udf_arity_error(
+        const Call& c, Span span, duql::UdfArity arity_of) const {
+        const std::size_t n = c.args.size();
+        const auto lo = static_cast<std::size_t>(arity_of.min_args);
+        const auto hi = static_cast<std::size_t>(arity_of.max_args);
+        if (n >= lo && n <= hi) return dstd::nullopt;
+        return error_at(span, arity(c.name, lo, hi, n));
+    }
+
     static dstd::String arity(dstd::StringView name, std::size_t lo,
                               std::size_t hi, std::size_t got) {
         auto args = [](std::size_t k) {
@@ -2821,6 +2817,16 @@ class Lowering {
         return Fail(error_at(span, std::move(msg)));
     }
 
+    template <class Node>
+    Result<detail::QueryNodePtr> condition_pair(const Binary& b) const {
+        auto left = condition(*b.left);
+        if (!left) return dstd::Unexpected(left.error());
+        auto right = condition(*b.right);
+        if (!right) return dstd::Unexpected(right.error());
+        return duql::detail::make_node(
+            Node{std::move(*left), std::move(*right)});
+    }
+
     Result<detail::QueryNodePtr> condition(const Expr& e) const {
         if (const auto* u = std::get_if<Unary>(&e.node)) {
             if (u->op == UnaryOp::Not) {
@@ -2831,22 +2837,10 @@ class Lowering {
             }
         } else if (const auto* b = std::get_if<Binary>(&e.node)) {
             switch (b->op) {
-                case BinaryOp::Or: {
-                    auto left = condition(*b->left);
-                    if (!left) return dstd::Unexpected(left.error());
-                    auto right = condition(*b->right);
-                    if (!right) return dstd::Unexpected(right.error());
-                    return duql::detail::make_node(duql::detail::OrNode{
-                        std::move(*left), std::move(*right)});
-                }
-                case BinaryOp::And: {
-                    auto left = condition(*b->left);
-                    if (!left) return dstd::Unexpected(left.error());
-                    auto right = condition(*b->right);
-                    if (!right) return dstd::Unexpected(right.error());
-                    return duql::detail::make_node(duql::detail::AndNode{
-                        std::move(*left), std::move(*right)});
-                }
+                case BinaryOp::Or:
+                    return condition_pair<duql::detail::OrNode>(*b);
+                case BinaryOp::And:
+                    return condition_pair<duql::detail::AndNode>(*b);
                 case BinaryOp::Eq:
                 case BinaryOp::Ne:
                 case BinaryOp::Lt:
@@ -3127,6 +3121,14 @@ class Lowering {
         return out;
     }
 
+    static duql::TermPtr column_ref(dstd::StringView name) {
+        duql::TField f;
+        f.base = dstd::String(name);
+        f.steps.push_back({dstd::String(name), false, dstd::nullopt});
+        f.neg_at = 1;
+        return make_term(std::move(f));
+    }
+
     static duql::TermPtr make_term(decltype(duql::Term::node) node) {
         return dstd::make_unique<const duql::Term>(duql::Term{std::move(node)});
     }
@@ -3240,11 +3242,8 @@ class Lowering {
                     auto subject = term(*n.subject);
                     if (!subject) return dstd::Unexpected(subject.error());
                     duql::TIn t{std::move(*subject), {}, n.negated};
-                    for (const auto& item : n.list) {
-                        auto value = term(*item);
-                        if (!value) return dstd::Unexpected(value.error());
-                        t.list.push_back(std::move(*value));
-                    }
+                    const auto listed = append_terms(n.list, t.list);
+                    if (!listed) return dstd::Unexpected(listed.error());
                     return make_term(std::move(t));
                 } else if constexpr (std::is_same_v<T, Contains>) {
                     if (!n.any) {
@@ -3328,11 +3327,8 @@ class Lowering {
                     return over_term(n, e.span);
                 } else if constexpr (std::is_same_v<T, List>) {
                     duql::TList t;
-                    for (const auto& item : n.items) {
-                        auto value = term(*item);
-                        if (!value) return dstd::Unexpected(value.error());
-                        t.items.push_back(std::move(*value));
-                    }
+                    const auto listed = append_terms(n.items, t.items);
+                    if (!listed) return dstd::Unexpected(listed.error());
                     return make_term(std::move(t));
                 } else if constexpr (std::is_same_v<T, Tuple>) {
                     return fail(e.span,
@@ -3556,26 +3552,38 @@ class Lowering {
         return out;
     }
 
-    Result<duql::TermPtr> udf_call(const Call& c, Span span,
-                                   duql::UdfArity arity_of) const {
-        const std::size_t n = c.args.size();
-        if (n < static_cast<std::size_t>(arity_of.min_args) ||
-            n > static_cast<std::size_t>(arity_of.max_args))
-            return fail(
-                span, arity(c.name, static_cast<std::size_t>(arity_of.min_args),
-                            static_cast<std::size_t>(arity_of.max_args), n));
-        duql::TCall t{duql::Fn::Udf, {}, nullptr, nullptr};
-        t.udf = c.name;
+    dstd::Optional<duql::DuqlError> positional_args(
+        const Call& c, dstd::Vector<duql::TermPtr>& out) const {
         for (const auto& a : c.args) {
             if (!a.name.empty())
-                return fail(a.value->span,
-                            dstd::fmt<"'{}' takes no named argument '{}'">(
-                                c.name, a.name));
+                return error_at(a.value->span,
+                                dstd::fmt<"'{}' takes no named argument '{}'">(
+                                    c.name, a.name));
             auto arg = term(*a.value);
-            if (!arg) return dstd::Unexpected(arg.error());
-            t.args.push_back(std::move(*arg));
+            if (!arg) return arg.error();
+            out.push_back(std::move(*arg));
         }
+        return dstd::nullopt;
+    }
+
+    Result<duql::TermPtr> udf_call(const Call& c, Span span,
+                                   duql::UdfArity arity_of) const {
+        if (auto bad = udf_arity_error(c, span, arity_of))
+            return dstd::Unexpected(std::move(*bad));
+        duql::TCall t{duql::Fn::Udf, {}, nullptr, nullptr};
+        t.udf = c.name;
+        if (auto bad = positional_args(c, t.args))
+            return dstd::Unexpected(std::move(*bad));
         return make_term(std::move(t));
+    }
+
+    Result<void> set_regex(duql::TCall& t, const Expr& at) const {
+        const auto regex = pattern(at);
+        if (!regex) return dstd::Unexpected(regex.error());
+        auto compiled = compile(MatchOp::Regex, *regex, dstd::nullopt, at);
+        if (!compiled) return dstd::Unexpected(compiled.error());
+        t.pattern = std::move(*compiled);
+        return {};
     }
 
     Result<duql::TermPtr> call_term(const Call& c, Span span) const {
@@ -3618,15 +3626,8 @@ class Lowering {
                                                                : info->max_args,
                               n));
         duql::TCall t{info->fn, {}, nullptr, nullptr};
-        for (const auto& a : c.args) {
-            if (!a.name.empty())
-                return fail(a.value->span,
-                            dstd::fmt<"'{}' takes no named argument '{}'">(
-                                c.name, a.name));
-            auto arg = term(*a.value);
-            if (!arg) return dstd::Unexpected(arg.error());
-            t.args.push_back(std::move(*arg));
-        }
+        if (auto bad = positional_args(c, t.args))
+            return dstd::Unexpected(std::move(*bad));
         if (info->fn == duql::Fn::Exists &&
             !std::holds_alternative<duql::TField>(t.args[0]->node))
             return fail(c.args[0].value->span, "exists() takes a path");
@@ -3637,11 +3638,8 @@ class Lowering {
         }
         if (info->fn == duql::Fn::Extract) {
             const Expr& at = *c.args[1].value;
-            const auto regex = pattern(at);
-            if (!regex) return dstd::Unexpected(regex.error());
-            auto compiled = compile(MatchOp::Regex, *regex, dstd::nullopt, at);
-            if (!compiled) return dstd::Unexpected(compiled.error());
-            t.pattern = std::move(*compiled);
+            const auto set = set_regex(t, at);
+            if (!set) return dstd::Unexpected(set.error());
             const std::size_t groups = duql::capture_count(*t.pattern);
             if (t.args.size() > 2)
                 if (const auto* g = std::get_if<duql::TConst>(&t.args[2]->node))
@@ -3656,11 +3654,8 @@ class Lowering {
         if (info->fn == duql::Fn::RegexReplace) {
             const Expr& at = *c.args[1].value;
             const Expr& to = *c.args[2].value;
-            const auto regex = pattern(at);
-            if (!regex) return dstd::Unexpected(regex.error());
-            auto compiled = compile(MatchOp::Regex, *regex, dstd::nullopt, at);
-            if (!compiled) return dstd::Unexpected(compiled.error());
-            t.pattern = std::move(*compiled);
+            const auto set = set_regex(t, at);
+            if (!set) return dstd::Unexpected(set.error());
             const auto text =
                 pattern(to, "regex_replace() takes a string replacement");
             if (!text) return dstd::Unexpected(text.error());
@@ -3980,87 +3975,26 @@ void for_each_pipeline_term(const duql::Pipeline& p,
     auto on = [&](const duql::TermRef& t) {
         if (t) duql::for_each_term(*t, fn);
     };
-    auto items = [&](dstd::Span<const duql::PipelineItem> v) {
-        for (const auto& it : v) on(it.term);
-    };
-    auto keys = [&](dstd::Span<const duql::PipelineSortKey> v) {
-        for (const auto& k : v) on(k.key.term);
-    };
-    dstd::Function<void(const duql::detail::QueryNode&)> node =
-        [&](const duql::detail::QueryNode& n) {
-            std::visit(
-                [&](const auto& x) {
-                    using T = std::decay_t<decltype(x)>;
-                    if constexpr (std::is_same_v<T, duql::detail::AndNode> ||
-                                  std::is_same_v<T, duql::detail::OrNode>) {
-                        node(*x.left);
-                        node(*x.right);
-                    } else if constexpr (std::is_same_v<
-                                             T, duql::detail::NotNode>) {
-                        node(*x.operand);
-                    } else if constexpr (std::is_same_v<
-                                             T, duql::detail::ExprLeaf>) {
-                        duql::for_each_term(*x.term, fn);
-                    }
-                },
-                n.data);
-        };
-    if (p.filter) node(*p.filter);
+    if (p.filter)
+        duql::for_each_leaf(*p.filter, [&](const auto& x) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(x)>,
+                                         duql::detail::ExprLeaf>)
+                duql::for_each_term(*x.term, fn);
+        });
     for (const auto& stage : p.stages)
         std::visit(
             [&](const auto& s) {
                 using T = std::decay_t<decltype(s)>;
-                if constexpr (std::is_same_v<T, duql::PipelineWhere>) {
-                    on(s.condition);
-                } else if constexpr (std::is_same_v<T, duql::PipelineSelect> ||
-                                     std::is_same_v<T, duql::PipelineDerive> ||
-                                     std::is_same_v<T,
-                                                    duql::PipelineDistinct>) {
-                    items(s.items);
-                } else if constexpr (std::is_same_v<T, duql::PipelineSort>) {
-                    keys(s.keys);
-                } else if constexpr (std::is_same_v<T, duql::PipelineTakeBy>) {
-                    items(s.keys);
-                    keys(s.order);
-                } else if constexpr (std::is_same_v<T, duql::PipelineGroup>) {
-                    items(s.keys);
-                    for (const auto& a : s.aggs) {
-                        on(a.arg);
-                        on(a.by);
-                        for (const auto& r : a.rest) on(r);
-                    }
-                } else if constexpr (std::is_same_v<T,
-                                                    duql::PipelineTimeRange>) {
-                    on(s.condition);
-                } else if constexpr (std::is_same_v<T, duql::PipelineBucket>) {
-                    on(s.key);
-                } else if constexpr (std::is_same_v<T, duql::PipelineWindow>) {
-                    items(s.keys);
-                    keys(s.order);
-                    for (const auto& c : s.calls) {
-                        on(c.arg);
-                        on(c.by);
-                        for (const auto& r : c.rest) on(r);
-                    }
-                    items(s.items);
-                } else if constexpr (std::is_same_v<T, duql::PipelinePivot>) {
-                    on(s.key.term);
-                    for (const auto& a : s.aggs) {
-                        on(a.arg);
-                        on(a.by);
-                    }
-                } else if constexpr (std::is_same_v<T, duql::PipelineLookup>) {
-                    for (const auto& k : s.keys) on(k.first.term);
-                    if (const auto* a =
-                            std::get_if<duql::PipelineAsof>(&s.mode))
-                        on(a->time.term);
-                    if (const auto* o =
-                            std::get_if<duql::PipelineOverlap>(&s.mode)) {
-                        on(o->time.term);
-                        on(o->duration.term);
-                    }
+                if constexpr (std::is_same_v<T, duql::PipelineWindow>) {
+                    duql::for_each_item_term(s.keys, on);
+                    duql::for_each_sort_term(s.order, on);
+                    for (const auto& c : s.calls)
+                        duql::for_each_call_term(c, on);
+                    duql::for_each_item_term(s.items, on);
                 } else if constexpr (std::is_same_v<T, duql::PipelineUnion>) {
                     for_each_pipeline_term(*s.other, fn);
+                } else {
+                    duql::for_each_stage_term(s, on);
                 }
             },
             stage);

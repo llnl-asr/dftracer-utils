@@ -10,6 +10,7 @@
 #include <dftracer/utils/duql/numbers.h>
 #include <dftracer/utils/duql/parser.h>
 #include <doctest/doctest.h>
+#include <duql/json_doc.h>
 #include <simdjson.h>
 #include <valgrind_quirks.h>
 
@@ -24,23 +25,6 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::duql;
 
 namespace {
-
-struct JsonDoc {
-    simdjson::dom::parser parser;
-    simdjson::dom::element elem;
-    bool valid = false;
-
-    JsonDoc(dstd::StringView json) {
-        auto result = parser.parse(json.data(), json.size());
-        if (!result.error()) {
-            elem = result.value_unsafe();
-            valid = true;
-        }
-    }
-    json::JsonValue root() {
-        return valid ? json::JsonValue(elem) : json::JsonValue();
-    }
-};
 
 bool eval(dstd::StringView query_str, dstd::StringView json_str) {
     auto ast = parse(query_str);
@@ -746,13 +730,7 @@ TEST_CASE("evaluate - regex_replace") {
 namespace {
 
 dstd::Optional<Number> parse_number_with_strtod_only(dstd::StringView text) {
-    const char* last = text.data() + text.size();
-    if (std::int64_t i = 0;
-        dstd::from_chars(text, i).ptr == last && !text.empty())
-        return Number{i};
-    if (std::uint64_t u = 0;
-        dstd::from_chars(text, u).ptr == last && !text.empty())
-        return Number{u};
+    if (const auto whole = parse_integer(text)) return whole;
     const dstd::String copy(text);
     char* end = nullptr;
     const double d = std::strtod(copy.c_str(), &end);

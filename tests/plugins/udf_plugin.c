@@ -12,11 +12,7 @@
  *   ustr(s)          String in, String out: s with "!" appended
  * It counts binds, frees and slow steps, which the test reads by dlsym. */
 
-#include <dftracer/utils/dataframe/c_api.h>
-#include <dftracer/utils/plugins/abi.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
+#include <plugins/c_api_ops_plugin.h>
 #include <unistd.h>
 
 DFTU_PLUGIN_EXPORT int64_t udf_plugin_binds(void);
@@ -186,37 +182,33 @@ static dftu_status unary_bind(dftu_ctx* ctx, void* self,
     return set_out(out, DFTU_TYPE_INT64);
 }
 
-static dftu_status uplus1_exec(dftu_ctx* ctx, void* bound,
-                               const dftu_series* const* args, uint32_t n,
-                               uint64_t rows, dftu_series** out) {
-    const Bound* b = (const Bound*)bound;
+/* An Int64 per row of the first argument: x + add, or -1 where x is null and
+ * `null_aware`. */
+static dftu_status map_i64(const Bound* b, const dftu_series* x, uint64_t rows,
+                           int64_t add, int null_aware, dftu_series** out) {
     int64_t* v = (int64_t*)malloc(rows * sizeof(int64_t) + 1);
     uint64_t i;
-    (void)ctx;
-    (void)n;
     for (i = 0; i < rows; ++i)
-        v[i] = (int64_t)at(args[0], b->t[0], (int64_t)i) + 1;
+        v[i] = null_aware && dftu_series_is_null(x, (int64_t)i)
+                   ? -1
+                   : (int64_t)at(x, b->t[0], (int64_t)i) + add;
     *out = new_i64(v, rows);
     free(v);
     return DFTU_OK;
 }
 
-static dftu_status unull_exec(dftu_ctx* ctx, void* bound,
-                              const dftu_series* const* args, uint32_t n,
-                              uint64_t rows, dftu_series** out) {
-    const Bound* b = (const Bound*)bound;
-    int64_t* v = (int64_t*)malloc(rows * sizeof(int64_t) + 1);
-    uint64_t i;
-    (void)ctx;
-    (void)n;
-    for (i = 0; i < rows; ++i)
-        v[i] = dftu_series_is_null(args[0], (int64_t)i)
-                   ? -1
-                   : (int64_t)at(args[0], b->t[0], (int64_t)i);
-    *out = new_i64(v, rows);
-    free(v);
-    return DFTU_OK;
-}
+#define DFTRACER_UTILS_TEST_MAP_I64_EXEC(NAME, ADD, NULL_AWARE)             \
+    static dftu_status NAME(dftu_ctx* ctx, void* bound,                     \
+                            const dftu_series* const* args, uint32_t n,     \
+                            uint64_t rows, dftu_series** out) {             \
+        (void)ctx;                                                          \
+        (void)n;                                                            \
+        return map_i64((const Bound*)bound, args[0], rows, ADD, NULL_AWARE, \
+                       out);                                                \
+    }
+
+DFTRACER_UTILS_TEST_MAP_I64_EXEC(uplus1_exec, 1, 0)
+DFTRACER_UTILS_TEST_MAP_I64_EXEC(unull_exec, 0, 1)
 
 static dftu_status ufail_exec(dftu_ctx* ctx, void* bound,
                               const dftu_series* const* args, uint32_t n,
@@ -340,50 +332,23 @@ static dftu_status ustr_exec(dftu_ctx* ctx, void* bound,
     return DFTU_OK;
 }
 
+#define DFTRACER_UTILS_TEST_UDF(NAME, FLAGS, ARGS, BIND, EXEC) \
+    {sizeof(dftu_udf_desc), NAME, FLAGS, ARGS, ARGS, BIND, EXEC, free_bound}
+
 static const dftu_udf_desc UDFS[] = {
-    {sizeof(dftu_udf_desc), "uadd", 0, 2, 2, uadd_bind, uadd_exec, free_bound},
-    {sizeof(dftu_udf_desc), "uover", 0, 2, 2, uover_bind, uover_exec,
-     free_bound},
-    {sizeof(dftu_udf_desc), "uplus1", 0, 1, 1, unary_bind, uplus1_exec,
-     free_bound},
-    {sizeof(dftu_udf_desc), "unull", DFTU_FN_NULL_AWARE, 1, 1, unary_bind,
-     unull_exec, free_bound},
-    {sizeof(dftu_udf_desc), "ufail", 0, 1, 1, unary_bind, ufail_exec,
-     free_bound},
-    {sizeof(dftu_udf_desc), "uslow", 0, 1, 1, unary_bind, uslow_exec,
-     free_bound},
-    {sizeof(dftu_udf_desc), "uvol", DFTU_FN_VOLATILE, 1, 1, unary_bind,
-     uident_exec, free_bound},
-    {sizeof(dftu_udf_desc), "ubadrows", 0, 1, 1, unary_bind, ubadrows_exec,
-     free_bound},
-    {sizeof(dftu_udf_desc), "ubadtype", 0, 1, 1, unary_bind, ubadtype_exec,
-     free_bound},
-    {sizeof(dftu_udf_desc), "ustr", 0, 1, 1, ustr_bind, ustr_exec, free_bound},
+    DFTRACER_UTILS_TEST_UDF("uadd", 0, 2, uadd_bind, uadd_exec),
+    DFTRACER_UTILS_TEST_UDF("uover", 0, 2, uover_bind, uover_exec),
+    DFTRACER_UTILS_TEST_UDF("uplus1", 0, 1, unary_bind, uplus1_exec),
+    DFTRACER_UTILS_TEST_UDF("unull", DFTU_FN_NULL_AWARE, 1, unary_bind,
+                            unull_exec),
+    DFTRACER_UTILS_TEST_UDF("ufail", 0, 1, unary_bind, ufail_exec),
+    DFTRACER_UTILS_TEST_UDF("uslow", 0, 1, unary_bind, uslow_exec),
+    DFTRACER_UTILS_TEST_UDF("uvol", DFTU_FN_VOLATILE, 1, unary_bind,
+                            uident_exec),
+    DFTRACER_UTILS_TEST_UDF("ubadrows", 0, 1, unary_bind, ubadrows_exec),
+    DFTRACER_UTILS_TEST_UDF("ubadtype", 0, 1, unary_bind, ubadtype_exec),
+    DFTRACER_UTILS_TEST_UDF("ustr", 0, 1, ustr_bind, ustr_exec),
 };
 
-static dftu_plugin g_plugin;
-
-static void destroy(void* self) { (void)self; }
-
-DFTU_PLUGIN_INFO("udf_plugin", "1.0")
-
-DFTU_PLUGIN_EXPORT dftu_status dftracer_plugin(dftu_ctx* ctx,
-                                               dftu_plugin_host* h,
-                                               const dftu_value* config,
-                                               dftu_plugin** out) {
-    const dftu_svc_ops* ops;
-    size_t i;
-    (void)config;
-    ops = (const dftu_svc_ops*)h->get_service(h->h, DFTU_SVC_OPS);
-    if (!ops || !ops->register_udf)
-        return dftu_fail(ctx, DFTU_E_UNSUPPORTED, "no udf registry at load");
-    for (i = 0; i < sizeof(UDFS) / sizeof(UDFS[0]); ++i) {
-        const dftu_status st = ops->register_udf(ctx, h->h, &UDFS[i], NULL);
-        if (st < 0) return st;
-    }
-    memset(&g_plugin, 0, sizeof(g_plugin));
-    g_plugin.struct_size = sizeof(g_plugin);
-    g_plugin.destroy = destroy;
-    *out = &g_plugin;
-    return DFTU_OK;
-}
+DFTRACER_UTILS_TEST_OPS_PLUGIN("udf_plugin", dftu_test_register_udfs, UDFS,
+                               sizeof(UDFS) / sizeof(UDFS[0]), dftu_test_keep)

@@ -31,6 +31,7 @@
 #include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/trace_index_helpers.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -195,13 +196,7 @@ void check_block(const schemas::dft::agg::ChunkColumns& got,
     CHECK(got.pid == expected.pid);
     CHECK(got.tid == expected.tid);
     CHECK(got.phase == expected.phase);
-    REQUIRE(got.columns.size() == expected.columns.size());
-    for (std::size_t i = 0; i < got.columns.size(); ++i) {
-        CHECK(got.columns[i].path == expected.columns[i].path);
-        CHECK(got.columns[i].kind == expected.columns[i].kind);
-        CHECK(got.columns[i].rows == expected.columns[i].rows);
-        CHECK(got.columns[i].bits == expected.columns[i].bits);
-    }
+    trace_index_helpers::check_columns_match(got.columns, expected.columns);
 }
 
 void check_file(const trace::index::Snapshot& snapshot, const FileRef& file,
@@ -219,13 +214,7 @@ void check_file(const trace::index::Snapshot& snapshot, const FileRef& file,
         CHECK(members[i].member_idx == i);
 
     const auto spans = take(trace::index::spans(snapshot, file));
-    REQUIRE(spans.size() == members.size());
-    for (std::size_t i = 0; i < spans.size(); ++i) {
-        CHECK(spans[i].uc_offset == members[i].uc_offset);
-        CHECK(spans[i].uc_size == members[i].uc_size);
-        CHECK(spans[i].first_line_num == members[i].first_line_num);
-        CHECK(spans[i].last_line_num == members[i].last_line_num);
-    }
+    trace_index_helpers::check_spans_match_members(spans, members);
 
     const auto meta = take(trace::index::file_metadata(snapshot, file));
     REQUIRE(meta.has_value());
@@ -373,6 +362,31 @@ void put_catalog(trace::index::FileBuild& build) {
     build.finish(trace::index::store::IndexExtension::Catalog, 13);
 }
 
+void commit_members(const Index& index, dstd::StringView path,
+                    const SourceStat& stat, std::uint64_t members,
+                    std::uint64_t chunks = 0) {
+    auto build = take(index.build(path, stat));
+    put_members(build, members);
+    if (chunks != 0) put_stats(build, chunks);
+    REQUIRE(run(build.commit()).has_value());
+}
+
+struct IndexRoot {
+    dftu_utils_test::TestEnvironment env;
+    dstd::String root;
+
+    IndexRoot() {
+        REQUIRE(env.is_valid());
+        root = env.dir() + "/.dftindex";
+    }
+};
+
+struct OpenIndex : IndexRoot {
+    dstd::Expected<Index, dstd::Error> opened = Index::open(root);
+
+    OpenIndex() { REQUIRE(opened.has_value()); }
+};
+
 }  // namespace
 
 TEST_CASE("the index api reads a built index and a plugin extension") {
@@ -488,11 +502,8 @@ TEST_CASE("the typed agg readers read what the aggregation store reads") {
 }
 
 TEST_CASE("a second dictionary read finds an id below one it already read") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
-    auto opened = Index::open(root);
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
 
     const auto commit_entry = [&](dstd::CStringView path, std::uint32_t id,
                                   dstd::StringView text) {
@@ -514,17 +525,13 @@ TEST_CASE("a second dictionary read finds an id below one it already read") {
 }
 
 TEST_CASE("a copy at another format version is not current") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
-    auto opened = Index::open(root);
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    const dstd::String& root = fixture.root;
+    auto& opened = fixture.opened;
     const dstd::String path = "/traces/versioned.pfw.gz";
     const SourceStat stat = stat_of(1000, 4000, 9);
 
-    auto build = take(opened->build(path, stat));
-    put_members(build, 1);
-    REQUIRE(run(build.commit()).has_value());
+    commit_members(*opened, path, stat, 1);
 
     auto store = dftracer::utils::store::Store::open(root + "/store");
     REQUIRE(store.has_value());
@@ -561,11 +568,8 @@ TEST_CASE("a copy at another format version is not current") {
 }
 
 TEST_CASE("a committed FileBuild is visible whole and only after the commit") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
-    auto opened = Index::open(root);
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const dstd::String path = "/traces/one.pfw.gz";
     const SourceStat stat = stat_of(1000, 4000, 9);
 
@@ -610,10 +614,7 @@ TEST_CASE("a committed FileBuild is visible whole and only after the commit") {
 
     SUBCASE("a snapshot taken before a rebuild keeps the old data") {
         const SourceStat changed = stat_of(2000, 5000, 10);
-        auto rebuild = take(opened->build(path, changed));
-        put_members(rebuild, 1);
-        put_stats(rebuild, 1);
-        REQUIRE(run(rebuild.commit()).has_value());
+        commit_members(*opened, path, changed, 1, 1);
 
         const auto latest = take(opened->snapshot());
         const auto fresh = latest.file(path);
@@ -645,10 +646,8 @@ TEST_CASE("a committed FileBuild is visible whole and only after the commit") {
 }
 
 TEST_CASE("a FileBuild that is never committed leaves no trace") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const dstd::String path = "/traces/dropped.pfw.gz";
     {
         auto build = take(opened->build(path, stat_of(1, 2)));
@@ -662,10 +661,8 @@ TEST_CASE("a FileBuild that is never committed leaves no trace") {
 }
 
 TEST_CASE("freshness reports current, stale, missing and failed") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const dstd::String good = "/traces/good.pfw.gz";
     const dstd::String bad = "/traces/bad.pfw.gz";
     const SourceStat stat = stat_of(500, 800);
@@ -701,10 +698,8 @@ TEST_CASE("freshness reports current, stale, missing and failed") {
 }
 
 TEST_CASE("a FileBuild with an unfinished extension does not commit") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const dstd::String path = "/traces/unfinished.pfw.gz";
     auto build = take(opened->build(path, stat_of(1, 2)));
     put_members(build, 1);
@@ -714,10 +709,8 @@ TEST_CASE("a FileBuild with an unfinished extension does not commit") {
 }
 
 TEST_CASE("a group of FileBuilds becomes visible together") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const dstd::String a = "/traces/group_a.pfw.gz";
     const dstd::String b = "/traces/group_b.pfw.gz";
     const dstd::String bad = "/traces/group_bad.pfw.gz";
@@ -754,10 +747,8 @@ TEST_CASE("a group of FileBuilds becomes visible together") {
 }
 
 TEST_CASE("a FileGroup publishes a repeated path in order and counts files") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const dstd::String plain = "/traces/rep.pfw.gz";
     const dstd::String dotted = "/traces/./rep.pfw.gz";
     const dstd::String other = "/traces/other.pfw.gz";
@@ -808,11 +799,8 @@ TEST_CASE("a FileGroup publishes a repeated path in order and counts files") {
 }
 
 TEST_CASE("a FileBuild writes the data the typed readers read") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
-    auto opened = Index::open(root);
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const dstd::String path = "/traces/written.pfw.gz";
     const SourceStat stat = stat_of(70, 90, 5);
 
@@ -905,10 +893,8 @@ dstd::Vector<dstd::String> zonemap_paths(const trace::index::Snapshot& snapshot,
 }  // namespace
 
 TEST_CASE("a rebuild keeps the extensions it neither writes nor clears") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const dstd::String path = "/traces/tier.pfw.gz";
     const SourceStat stat = stat_of(1000, 4000, 9);
 
@@ -1013,19 +999,14 @@ TEST_CASE("a rebuild keeps the extensions it neither writes nor clears") {
 }
 
 TEST_CASE("staging commits the batches so far and publishes nothing") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const dstd::String path = "/traces/staged.pfw.gz";
     const SourceStat stat = stat_of(1000, 4000, 9);
     constexpr std::uint64_t ROUNDS = 4;
     constexpr std::uint64_t PER_ROUND = 60;
 
-    auto old_build = take(opened->build(path, stat));
-    put_members(old_build, 1);
-    put_stats(old_build, 3);
-    REQUIRE(run(old_build.commit()).has_value());
+    commit_members(*opened, path, stat, 1, 3);
 
     SUBCASE("a staged rebuild is invisible until commit and then whole") {
         auto build = take(opened->build(path, stat));
@@ -1112,11 +1093,8 @@ TEST_CASE("staging commits the batches so far and publishes nothing") {
 }
 
 TEST_CASE("agg meta is replaced and deleted in one record at a time") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
-    auto opened = Index::open(root);
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
 
     schemas::dft::agg::tier::Config config;
     config.time_interval_us = 60;
@@ -1156,11 +1134,8 @@ TEST_CASE("agg meta is replaced and deleted in one record at a time") {
 }
 
 TEST_CASE("remove_extension drops one extension of many files in one record") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
-    auto opened = Index::open(root);
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const SourceStat stat = stat_of(1000, 4000, 9);
     const dstd::Vector<dstd::String> paths{
         "/traces/a.pfw.gz", "/traces/b.pfw.gz", "/traces/c.pfw.gz"};
@@ -1212,10 +1187,8 @@ TEST_CASE("remove_extension drops one extension of many files in one record") {
 }
 
 TEST_CASE("a second build of an extension replaces the first copy") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const dstd::String path = "/traces/co.pfw.gz";
     const SourceStat stat = stat_of(1000, 4000, 9);
 
@@ -1249,9 +1222,8 @@ TEST_CASE("a second build of an extension replaces the first copy") {
 }
 
 TEST_CASE("commits land across many openings of one root") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
+    IndexRoot fixture;
+    const dstd::String& root = fixture.root;
     constexpr int ROUNDS = 12;
     for (int round = 0; round < ROUNDS; ++round) {
         auto opened = Index::open(root);
@@ -1260,10 +1232,7 @@ TEST_CASE("commits land across many openings of one root") {
             "/traces/many_" + dstd::to_string(round) + ".pfw.gz";
         const SourceStat stat =
             stat_of(1000 + static_cast<std::uint64_t>(round), 4000, 9);
-        auto build = take(opened->build(path, stat));
-        put_members(build, 2);
-        put_stats(build, 2);
-        REQUIRE(run(build.commit()).has_value());
+        commit_members(*opened, path, stat, 2, 2);
         CHECK(take(opened->snapshot()).file(path).has_value());
     }
     auto reopened = Index::open(root);
@@ -1273,11 +1242,8 @@ TEST_CASE("commits land across many openings of one root") {
 }
 
 TEST_CASE("FileBuild commits from concurrent tasks and an open reader") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
-    auto opened = Index::open(root);
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const auto reader = take(opened->snapshot());
     CHECK_FALSE(reader.file("/traces/none.pfw.gz").has_value());
     constexpr int FILES = 24;
@@ -1313,9 +1279,8 @@ TEST_CASE("FileBuild commits from concurrent tasks and an open reader") {
 }
 
 TEST_CASE("a rebuilt extension replaces only its own copy") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
+    IndexRoot fixture;
+    const dstd::String& root = fixture.root;
     const dstd::String path = "/traces/reopen.pfw.gz";
     const SourceStat stat = stat_of(1000, 4000, 9);
     {
@@ -1362,10 +1327,8 @@ TEST_CASE("a rebuilt extension replaces only its own copy") {
 }
 
 TEST_CASE("rebuilding one plugin leaves the other plugin of the file whole") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const dstd::String path = "/traces/plugins.pfw.gz";
     const SourceStat stat = stat_of(1000, 4000, 9);
 
@@ -1431,10 +1394,8 @@ TEST_CASE("rebuilding one plugin leaves the other plugin of the file whole") {
 }
 
 TEST_CASE("a finished extension without data is a current empty copy") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const dstd::String path = "/traces/empty.pfw.gz";
     auto build = take(opened->build(path, stat_of(1, 2)));
     put_members(build, 1);
@@ -1453,10 +1414,8 @@ TEST_CASE("a finished extension without data is a current empty copy") {
 }
 
 TEST_CASE("erasing a path of a staged copy hides only its records") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const dstd::String path = "/traces/erase.pfw.gz";
     auto build = take(opened->build(path, stat_of(1, 2)));
     put_members(build, 1);
@@ -1501,10 +1460,8 @@ TEST_CASE("erasing a path of a staged copy hides only its records") {
 }
 
 TEST_CASE("commits from many threads all land") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     constexpr int THREADS = 4;
     constexpr int ROUNDS = 10;
     dstd::Vector<dstd::Thread> threads;
@@ -1545,10 +1502,8 @@ TEST_CASE("commits from many threads all land") {
 }
 
 TEST_CASE("a commit lands from a worker, a process worker and a plain thread") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const std::size_t previous = dftracer::utils::default_runtime().threads();
 
     SUBCASE("the only worker of the runtime") {
@@ -1606,9 +1561,7 @@ SourceStat stat_of_file(dstd::CStringView path) {
 
 void register_traces(const Index& index, dstd::Vector<dstd::String> paths) {
     for (const auto& path : paths) {
-        auto build = take(index.build(path, stat_of_file(path)));
-        put_members(build, 1);
-        REQUIRE(run(build.commit()).has_value());
+        commit_members(index, path, stat_of_file(path), 1);
     }
 }
 
@@ -1727,10 +1680,8 @@ TEST_CASE("an index root without a store reads nothing and stays absent") {
 }
 
 TEST_CASE("pid and tid counts round trip with large pids") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const dstd::String path = "/traces/pids.pfw.gz";
     auto build = take(opened->build(path, stat_of(1, 2)));
     put_members(build, 1);
@@ -1743,9 +1694,7 @@ TEST_CASE("pid and tid counts round trip with large pids") {
     build.finish(trace::index::store::IndexExtension::Stats, 1);
     REQUIRE(run(build.commit()).has_value());
 
-    auto other = take(opened->build("/traces/nopids.pfw.gz", stat_of(1, 2)));
-    put_members(other, 1);
-    REQUIRE(run(other.commit()).has_value());
+    commit_members(*opened, "/traces/nopids.pfw.gz", stat_of(1, 2), 1);
 
     const auto snapshot = take(opened->snapshot());
     const auto file = snapshot.file(path);
@@ -1765,10 +1714,8 @@ TEST_CASE("pid and tid counts round trip with large pids") {
 }
 
 TEST_CASE("column types come from the path catalog of a file") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    auto opened = Index::open(env.dir() + "/.dftindex");
-    REQUIRE(opened.has_value());
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
     const auto stat =
         [](std::initializer_list<trace::index::store::PathType> types,
            std::uint64_t count) {
@@ -1853,16 +1800,13 @@ TEST_CASE("a view or shard root normalizes to itself") {
 }
 
 TEST_CASE("opening a view root keeps its store inside the view root") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
+    IndexRoot fixture;
+    const dstd::String& root = fixture.root;
     const dstd::String view = trace::index::view_root(root, "v1");
     auto opened = Index::open(view);
     REQUIRE(opened.has_value());
     const dstd::String path = "/traces/one.pfw.gz";
-    auto build = take(opened->build(path, stat_of(1000, 4000, 9)));
-    put_members(build, 1);
-    REQUIRE(run(build.commit()).has_value());
+    commit_members(*opened, path, stat_of(1000, 4000, 9), 1);
 
     CHECK(dstd::fs::exists(root + "/views/v1/store").value());
     CHECK_FALSE(dstd::fs::exists(root + "/store").value());
@@ -1900,23 +1844,16 @@ TEST_CASE("an index deleted and built again at one path reads the new index") {
 }
 
 TEST_CASE("an index handle kept across a delete is not served again") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
+    IndexRoot fixture;
+    const dstd::String& root = fixture.root;
     {
         auto opened = take(Index::open(root));
-        auto build = take(opened.build("/traces/a.pfw.gz", stat_of(1, 10, 1)));
-        put_members(build, 2);
-        put_stats(build, 2);
-        REQUIRE(run(build.commit()).has_value());
+        commit_members(opened, "/traces/a.pfw.gz", stat_of(1, 10, 1), 2, 2);
     }
     REQUIRE(dstd::fs::remove_all(dstd::PathView(root)).has_value());
     auto reopened = take(Index::open(root));
     CHECK(take(take(reopened.snapshot()).files()).empty());
-    auto build = take(reopened.build("/traces/b.pfw.gz", stat_of(2, 20, 1)));
-    put_members(build, 2);
-    put_stats(build, 2);
-    REQUIRE(run(build.commit()).has_value());
+    commit_members(reopened, "/traces/b.pfw.gz", stat_of(2, 20, 1), 2, 2);
     const auto snapshot = take(reopened.snapshot());
     CHECK(take(snapshot.files()).size() == 1);
     CHECK(snapshot.file("/traces/b.pfw.gz").has_value());
@@ -1924,14 +1861,10 @@ TEST_CASE("an index handle kept across a delete is not served again") {
 }
 
 TEST_CASE("reopening an unchanged index keeps its generation and its store") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
+    IndexRoot fixture;
+    const dstd::String& root = fixture.root;
     dstd::Optional<Index> first(take(Index::open(root)));
-    auto build = take(first->build("/traces/a.pfw.gz", stat_of(1, 10, 1)));
-    put_members(build, 2);
-    put_stats(build, 2);
-    REQUIRE(run(build.commit()).has_value());
+    commit_members(*first, "/traces/a.pfw.gz", stat_of(1, 10, 1), 2, 2);
     const std::uint64_t generation = take(first->generation());
     const std::uint64_t opens = dftracer::utils::store::internal::opens();
 
@@ -1942,15 +1875,11 @@ TEST_CASE("reopening an unchanged index keeps its generation and its store") {
 }
 
 TEST_CASE("a child of a fork opens a retained root without waiting") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
+    IndexRoot fixture;
+    const dstd::String& root = fixture.root;
     {
         auto opened = take(Index::open(root));
-        auto build = take(opened.build("/traces/a.pfw.gz", stat_of(1, 10, 1)));
-        put_members(build, 2);
-        put_stats(build, 2);
-        REQUIRE(run(build.commit()).has_value());
+        commit_members(opened, "/traces/a.pfw.gz", stat_of(1, 10, 1), 2, 2);
     }
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);

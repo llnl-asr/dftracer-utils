@@ -164,24 +164,16 @@ class AsyncMutexLockOperation {
             if (acquired) return false;
             mutex_.push_locked(this);
             if (executor_) {
-                park_ = executor_->park(this,
-                                        &AsyncMutexLockOperation::cancel_thunk);
+                park_ = executor_->park(
+                    this,
+                    &detail::cancel_parked_thunk<AsyncMutexLockOperation>);
             }
         }
         return true;
     }
 
     void await_resume() {
-        if (park_) [[unlikely]] {
-            const bool cancelled = park_->cancelled;
-            executor_->unpark(park_);
-            park_ = nullptr;
-            if (cancelled) detail::cancelled_unstoppable("mutex lock");
-        }
-    }
-
-    static void cancel_thunk(void* self) noexcept {
-        static_cast<AsyncMutexLockOperation*>(self)->cancel_parked();
+        detail::end_parked_wait(executor_, park_, "mutex lock");
     }
 
     void cancel_parked() noexcept {

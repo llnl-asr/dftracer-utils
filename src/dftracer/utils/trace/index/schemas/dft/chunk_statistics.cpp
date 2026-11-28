@@ -9,6 +9,7 @@
 #include <dftracer/utils/json/record_parser.h>
 #include <dftracer/utils/trace/index/event_cost.h>
 #include <dftracer/utils/trace/index/schemas/dft/chunk_statistics.h>
+#include <dftracer/utils/trace/internal/utils.h>
 #include <simdjson.h>
 
 #include <algorithm>
@@ -192,33 +193,22 @@ void ChunkStatistics::merge_from(const ChunkStatistics& other) {
     duration_histogram.merge(other.duration_histogram);
     timestamp_histogram.merge(other.timestamp_histogram);
 
-    for (const auto& [k, v] : other.name_duration_sketches) {
-        name_duration_sketches[k].merge(v);
-    }
-    for (const auto& [k, v] : other.name_duration_histograms) {
-        name_duration_histograms[k].merge(v);
-    }
-    for (const auto& [k, v] : other.name_duration_sums) {
-        name_duration_sums[k] += v;
-    }
-    for (const auto& [k, v] : other.name_duration_sum_sqs) {
-        name_duration_sum_sqs[k] += v;
-    }
+    trace::internal::merge_entries(name_duration_sketches,
+                                   other.name_duration_sketches);
+    trace::internal::merge_entries(name_duration_histograms,
+                                   other.name_duration_histograms);
+    trace::internal::add_entries(name_duration_sums, other.name_duration_sums);
+    trace::internal::add_entries(name_duration_sum_sqs,
+                                 other.name_duration_sum_sqs);
     for (const auto& [k, v] : other.name_category) {
         name_category.emplace(k, v);
     }
-    for (const auto& [k, v] : other.cat_duration_sketches) {
-        cat_duration_sketches[k].merge(v);
-    }
-    for (const auto& [k, v] : other.cat_duration_sums) {
-        cat_duration_sums[k] += v;
-    }
-    for (const auto& [k, v] : other.pid_duration_sketches) {
-        pid_duration_sketches[k].merge(v);
-    }
-    for (const auto& [k, v] : other.pid_duration_sums) {
-        pid_duration_sums[k] += v;
-    }
+    trace::internal::merge_entries(cat_duration_sketches,
+                                   other.cat_duration_sketches);
+    trace::internal::add_entries(cat_duration_sums, other.cat_duration_sums);
+    trace::internal::merge_entries(pid_duration_sketches,
+                                   other.pid_duration_sketches);
+    trace::internal::add_entries(pid_duration_sums, other.pid_duration_sums);
 }
 
 std::int64_t saturating_duration_sum(std::int64_t sum, std::uint64_t add) {
@@ -255,10 +245,12 @@ dstd::String ChunkStatistics::name_category_json() const {
     return out;
 }
 
-dstd::StringViewMap<dstd::String> ChunkStatistics::parse_string_map_json(
-    dstd::StringView json) {
-    dstd::StringViewMap<dstd::String> result;
-
+namespace {
+// Parses `json` as an object and calls `visit(result, field)` for each member;
+// a text that is not an object gives an empty map.
+template <class Map, class Visit>
+Map parse_object_map(dstd::StringView json, Visit visit) {
+    Map result;
     dftracer::utils::json::RecordParser parser;
     auto parse_result = parser.parse(json.data(), json.size());
     if (parse_result.error()) return result;
@@ -267,14 +259,21 @@ dstd::StringViewMap<dstd::String> ChunkStatistics::parse_string_map_json(
     if (!root.is_object()) return result;
 
     auto obj = root.get_object().value_unsafe();
-    for (auto field : obj) {
-        auto val_result = field.value.get_string();
-        if (!val_result.error()) {
-            result[dstd::String(field.key)] =
-                dstd::String(val_result.value_unsafe());
-        }
-    }
+    for (auto field : obj) visit(result, field);
     return result;
+}
+}  // namespace
+
+dstd::StringViewMap<dstd::String> ChunkStatistics::parse_string_map_json(
+    dstd::StringView json) {
+    return parse_object_map<dstd::StringViewMap<dstd::String>>(
+        json, [](auto& result, auto field) {
+            auto val_result = field.value.get_string();
+            if (!val_result.error()) {
+                result[dstd::String(field.key)] =
+                    dstd::String(val_result.value_unsafe());
+            }
+        });
 }
 
 dstd::String ChunkStatistics::name_duration_histograms_json() const {
@@ -359,73 +358,54 @@ dstd::Vector<std::uint8_t> ChunkStatistics::serialize_sketch_map(
 
 dstd::StringViewMap<double> ChunkStatistics::parse_double_map_json(
     dstd::StringView json) {
-    dstd::StringViewMap<double> result;
-
-    dftracer::utils::json::RecordParser parser;
-    auto parse_result = parser.parse(json.data(), json.size());
-    if (parse_result.error()) return result;
-
-    auto root = parse_result.value_unsafe();
-    if (!root.is_object()) return result;
-
-    auto obj = root.get_object().value_unsafe();
-    for (auto field : obj) {
-        auto double_result = field.value.get_double();
-        if (!double_result.error()) {
-            result[dstd::String(field.key)] = double_result.value_unsafe();
-        } else {
-            auto int_result = field.value.get_int64();
-            if (!int_result.error()) {
-                result[dstd::String(field.key)] =
-                    static_cast<double>(int_result.value_unsafe());
+    return parse_object_map<dstd::StringViewMap<double>>(
+        json, [](auto& result, auto field) {
+            auto double_result = field.value.get_double();
+            if (!double_result.error()) {
+                result[dstd::String(field.key)] = double_result.value_unsafe();
             } else {
-                auto uint_result = field.value.get_uint64();
-                if (!uint_result.error()) {
+                auto int_result = field.value.get_int64();
+                if (!int_result.error()) {
                     result[dstd::String(field.key)] =
-                        static_cast<double>(uint_result.value_unsafe());
+                        static_cast<double>(int_result.value_unsafe());
+                } else {
+                    auto uint_result = field.value.get_uint64();
+                    if (!uint_result.error()) {
+                        result[dstd::String(field.key)] =
+                            static_cast<double>(uint_result.value_unsafe());
+                    }
                 }
             }
-        }
-    }
-    return result;
+        });
 }
 
 dstd::StringViewMap<dataframe::Log2Histogram>
 ChunkStatistics::parse_histogram_map_json(dstd::StringView json) {
-    dstd::StringViewMap<dataframe::Log2Histogram> result;
+    return parse_object_map<dstd::StringViewMap<dataframe::Log2Histogram>>(
+        json, [](auto& result, auto field) {
+            if (!field.value.is_array()) return;
 
-    dftracer::utils::json::RecordParser parser;
-    auto parse_result = parser.parse(json.data(), json.size());
-    if (parse_result.error()) return result;
+            dataframe::Log2Histogram hist;
+            auto arr = field.value.get_array().value_unsafe();
+            for (auto pair : arr) {
+                if (!pair.is_array()) continue;
+                auto pair_arr = pair.get_array().value_unsafe();
+                if (pair_arr.size() != 2) continue;
 
-    auto root = parse_result.value_unsafe();
-    if (!root.is_object()) return result;
+                auto bin_idx_result = pair_arr.at(0).get_uint64();
+                auto count_result = pair_arr.at(1).get_uint64();
+                if (bin_idx_result.error() || count_result.error()) continue;
 
-    auto obj = root.get_object().value_unsafe();
-    for (auto field : obj) {
-        if (!field.value.is_array()) continue;
-
-        dataframe::Log2Histogram hist;
-        auto arr = field.value.get_array().value_unsafe();
-        for (auto pair : arr) {
-            if (!pair.is_array()) continue;
-            auto pair_arr = pair.get_array().value_unsafe();
-            if (pair_arr.size() != 2) continue;
-
-            auto bin_idx_result = pair_arr.at(0).get_uint64();
-            auto count_result = pair_arr.at(1).get_uint64();
-            if (bin_idx_result.error() || count_result.error()) continue;
-
-            auto bin_idx =
-                static_cast<std::size_t>(bin_idx_result.value_unsafe());
-            auto count = count_result.value_unsafe();
-            if (bin_idx < dataframe::Log2Histogram::NUM_BINS) {
-                hist.add(dataframe::Log2Histogram::bin_lower(bin_idx), count);
+                auto bin_idx =
+                    static_cast<std::size_t>(bin_idx_result.value_unsafe());
+                auto count = count_result.value_unsafe();
+                if (bin_idx < dataframe::Log2Histogram::NUM_BINS) {
+                    hist.add(dataframe::Log2Histogram::bin_lower(bin_idx),
+                             count);
+                }
             }
-        }
-        result[dstd::String(field.key)] = std::move(hist);
-    }
-    return result;
+            result[dstd::String(field.key)] = std::move(hist);
+        });
 }
 
 dstd::StringViewMap<dataframe::DDSketch>

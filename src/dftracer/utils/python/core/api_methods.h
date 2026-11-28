@@ -153,8 +153,10 @@ PyObject* accessor_kw(PyObject* self, PyObject* args, PyObject* kw) {
 #define API_ENTRY_NONE(id, name, doc)                                         \
     {name, dftracer::utils::python::core::api::entry_noargs<id>, METH_NOARGS, \
      doc},
-#define API_ENTRY_SCALAR(id, name, doc)                                        \
-    {name, DFTU_PYCFUNCTION(dftracer::utils::python::core::api::entry_kw<id>), \
+#define API_ENTRY_SCALAR(id, name, doc)                     \
+    {name,                                                  \
+     DFTRACER_UTILS_PYCFUNCTION(                            \
+         dftracer::utils::python::core::api::entry_kw<id>), \
      METH_VARARGS | METH_KEYWORDS, doc},
 #define API_ENTRY_NUMBER2(id, name, doc) API_ENTRY_SCALAR(id, name, doc)
 #define API_ENTRY_STR(id, name, doc) API_ENTRY_SCALAR(id, name, doc)
@@ -165,9 +167,10 @@ PyObject* accessor_kw(PyObject* self, PyObject* args, PyObject* kw) {
 #define API_ACC_ENTRY_NONE(id, name, doc)                           \
     {name, dftracer::utils::python::core::api::accessor_noargs<id>, \
      METH_NOARGS, doc},
-#define API_ACC_ENTRY_SCALAR(id, name, doc)                                 \
-    {name,                                                                  \
-     DFTU_PYCFUNCTION(dftracer::utils::python::core::api::accessor_kw<id>), \
+#define API_ACC_ENTRY_SCALAR(id, name, doc)                    \
+    {name,                                                     \
+     DFTRACER_UTILS_PYCFUNCTION(                               \
+         dftracer::utils::python::core::api::accessor_kw<id>), \
      METH_VARARGS | METH_KEYWORDS, doc},
 #define API_ACC_ENTRY_NUMBER2(id, name, doc) API_ACC_ENTRY_SCALAR(id, name, doc)
 #define API_ACC_ENTRY_STR(id, name, doc) API_ACC_ENTRY_SCALAR(id, name, doc)

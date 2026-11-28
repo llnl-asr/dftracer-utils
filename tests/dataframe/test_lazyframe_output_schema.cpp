@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
@@ -13,6 +15,7 @@
 #include <task_result.h>
 
 #include <cstdint>
+#include <initializer_list>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -51,6 +54,18 @@ void check_matches_collect(const LazyFrame& lf) {
     }
 }
 
+// Fields first, first + 1, ... of `s` are Nullable scalars of these names and
+// types.
+void check_scalar_fields(
+    const Schema& s, std::size_t first,
+    std::initializer_list<dstd::Pair<const char*, TypeId>> want) {
+    std::size_t at = first;
+    for (const auto& [name, type] : want) {
+        CHECK(s.fields[at] == Field{name, scalar(type), true});
+        ++at;
+    }
+}
+
 Series i64(dstd::Vector<std::int64_t> v) {
     return Series::flat_i64(v.data(), static_cast<std::int64_t>(v.size()));
 }
@@ -63,12 +78,10 @@ dstd::SharedPtr<const Source> src(DataFrame df) {
 }
 
 DataFrame basic_frame() {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"a", "b", "cat"});
-    df.columns.push_back(i64({1, 2, 3, 4, 5}));
-    df.columns.push_back(f64({1.5, 2.5, 3.5, 4.5, 5.5}));
-    df.columns.push_back(Series::strings(
-        dftu_utils_test::span_of<dstd::StringView>({"x", "y", "x", "z", "y"})));
+    DataFrame df = test_types::frame(
+        {"a", "b", "cat"}, i64({1, 2, 3, 4, 5}), f64({1.5, 2.5, 3.5, 4.5, 5.5}),
+        Series::strings(dftu_utils_test::span_of<dstd::StringView>(
+            {"x", "y", "x", "z", "y"})));
     return df;
 }
 
@@ -76,19 +89,26 @@ DataFrame basic_frame() {
 // value column, a by-column linearly related to it (co-moment/argmax/list
 // ops), a raw-repr string column, and a ts/dur pair for occupancy.
 DataFrame mixed_frame() {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"cat", "a", "b", "s", "ts", "dur"});
-    df.columns.push_back(
+    DataFrame df = test_types::frame(
+        {"cat", "a", "b", "s", "ts", "dur"},
         Series::strings(dftu_utils_test::span_of<dstd::StringView>(
-            {"x", "x", "x", "y", "y", "y"})));
-    df.columns.push_back(i64({1, 2, 3, 10, 20, 30}));
-    df.columns.push_back(f64({1.5, 2.5, 3.5, 10.5, 20.5, 30.5}));
-    df.columns.push_back(
+            {"x", "x", "x", "y", "y", "y"})),
+        i64({1, 2, 3, 10, 20, 30}), f64({1.5, 2.5, 3.5, 10.5, 20.5, 30.5}),
         Series::strings(dftu_utils_test::span_of<dstd::StringView>(
-            {"p", "q", "r", "m", "n", "o"})));
-    df.columns.push_back(i64({100, 150, 200, 1000, 1050, 1100}));
-    df.columns.push_back(i64({10, 20, 15, 5, 25, 10}));
+            {"p", "q", "r", "m", "n", "o"})),
+        i64({100, 150, 200, 1000, 1050, 1100}), i64({10, 20, 15, 5, 25, 10}));
     return df;
+}
+
+// The columns "cat" (x, x, y, y), "ts" and "d32", four rows each.
+void add_cat_ts_d32(DataFrame& df) {
+    df.columns.push_back(Series::strings(
+        dftu_utils_test::span_of<dstd::StringView>({"x", "x", "y", "y"})));
+    df.columns.push_back(
+        make_timestamp(dftu_utils_test::span_of<std::int64_t>({1, 2, 3, 4}),
+                       TimeUnit::Nano, "UTC"));
+    df.columns.push_back(
+        make_date32(dftu_utils_test::span_of<std::int32_t>({1, 2, 3, 4})));
 }
 
 }  // namespace
@@ -98,8 +118,8 @@ TEST_SUITE("LazyFrame output_schema") {
         LazyFrame lf = LazyFrame::scan(src(basic_frame())).select({"cat", "a"});
         Schema s = lf.output_schema();
         REQUIRE(s.fields.size() == 2);
-        CHECK(s.fields[0] == Field{"cat", scalar(TypeId::String), true});
-        CHECK(s.fields[1] == Field{"a", scalar(TypeId::Int64), true});
+        check_scalar_fields(s, 0,
+                            {{"cat", TypeId::String}, {"a", TypeId::Int64}});
         check_matches_collect(lf);
     }
 
@@ -155,9 +175,7 @@ TEST_SUITE("LazyFrame output_schema") {
     }
 
     TEST_CASE("explode reports the List element type") {
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"k", "vals"});
-        df.columns.push_back(i64({1, 2}));
+        DataFrame df = test_types::frame({"k", "vals"}, i64({1, 2}));
         dstd::Vector<std::int32_t> off{0, 2, 3};
         df.columns.push_back(Series::list(off, i64({10, 20, 30})));
         LazyFrame lf = LazyFrame::scan(src(std::move(df))).explode("vals");
@@ -181,9 +199,8 @@ TEST_SUITE("LazyFrame output_schema") {
         "fill_null leaves a Timestamp column (and its timezone) untouched") {
         // dftu_series_fillna only runs on a numeric-dispatchable column, so a
         // Timestamp column is passed through unchanged, tz included.
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"ts"});
-        df.columns.push_back(
+        DataFrame df = test_types::frame(
+            {"ts"},
             make_timestamp(dftu_utils_test::span_of<std::int64_t>({1, 2, 3}),
                            TimeUnit::Micro, "America/Chicago"));
         LazyFrame lf =
@@ -198,14 +215,13 @@ TEST_SUITE("LazyFrame output_schema") {
     TEST_CASE(
         "select/rename/filter/sort_by preserve a Timestamp's tz and a "
         "Decimal128's precision/scale") {
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"ts", "dec", "n"});
-        df.columns.push_back(
+        DataFrame df = test_types::frame(
+            {"ts", "dec", "n"},
             make_timestamp(dftu_utils_test::span_of<std::int64_t>({1, 2, 3}),
-                           TimeUnit::Nano, "UTC"));
-        df.columns.push_back(make_decimal128(
-            dftu_utils_test::span_of<std::int64_t>({1, 2, 3}), 38, 9));
-        df.columns.push_back(i64({3, 1, 2}));
+                           TimeUnit::Nano, "UTC"),
+            make_decimal128(dftu_utils_test::span_of<std::int64_t>({1, 2, 3}),
+                            38, 9),
+            i64({3, 1, 2}));
 
         LazyFrame lf = LazyFrame::scan(src(std::move(df)))
                            .select({"ts", "dec", "n"})
@@ -229,12 +245,13 @@ TEST_SUITE("LazyFrame output_schema") {
                                              GroupAgg{Agg::Max, "b", "max_b"}});
         Schema s = lf.output_schema();
         REQUIRE(s.fields.size() == 6);
-        CHECK(s.fields[0] == Field{"cat", scalar(TypeId::String), true});
-        CHECK(s.fields[1] == Field{"n", scalar(TypeId::Int64), true});
-        CHECK(s.fields[2] == Field{"sum_a", scalar(TypeId::Int64), true});
-        CHECK(s.fields[3] == Field{"mean_a", scalar(TypeId::Float64), true});
-        CHECK(s.fields[4] == Field{"min_b", scalar(TypeId::Float64), true});
-        CHECK(s.fields[5] == Field{"max_b", scalar(TypeId::Float64), true});
+        check_scalar_fields(s, 0,
+                            {{"cat", TypeId::String},
+                             {"n", TypeId::Int64},
+                             {"sum_a", TypeId::Int64},
+                             {"mean_a", TypeId::Float64},
+                             {"min_b", TypeId::Float64},
+                             {"max_b", TypeId::Float64}});
         check_matches_collect(lf);
     }
 
@@ -269,13 +286,14 @@ TEST_SUITE("LazyFrame output_schema") {
                                   GroupAgg{Agg::Hist, "a", "hist_a"}});
         Schema s = lf.output_schema();
         REQUIRE(s.fields.size() == 9);
-        CHECK(s.fields[1] == Field{"var_a", scalar(TypeId::Float64), true});
-        CHECK(s.fields[2] == Field{"std_a", scalar(TypeId::Float64), true});
-        CHECK(s.fields[3] == Field{"skew_a", scalar(TypeId::Float64), true});
-        CHECK(s.fields[4] == Field{"kurt_a", scalar(TypeId::Float64), true});
-        CHECK(s.fields[5] == Field{"sumsq_a", scalar(TypeId::Float64), true});
-        CHECK(s.fields[6] == Field{"cv_a", scalar(TypeId::Int64), true});
-        CHECK(s.fields[7] == Field{"p50_a", scalar(TypeId::Float64), true});
+        check_scalar_fields(s, 1,
+                            {{"var_a", TypeId::Float64},
+                             {"std_a", TypeId::Float64},
+                             {"skew_a", TypeId::Float64},
+                             {"kurt_a", TypeId::Float64},
+                             {"sumsq_a", TypeId::Float64},
+                             {"cv_a", TypeId::Int64},
+                             {"p50_a", TypeId::Float64}});
         CHECK(s.fields[8] ==
               Field{"hist_a",
                     list_of(struct_of(
@@ -297,10 +315,11 @@ TEST_SUITE("LazyFrame output_schema") {
                                   GroupAgg{Agg::Last, "s", "last_s"}});
         Schema s = lf.output_schema();
         REQUIRE(s.fields.size() == 5);
-        CHECK(s.fields[1] == Field{"first_a", scalar(TypeId::Int64), true});
-        CHECK(s.fields[2] == Field{"last_a", scalar(TypeId::Int64), true});
-        CHECK(s.fields[3] == Field{"first_s", scalar(TypeId::String), true});
-        CHECK(s.fields[4] == Field{"last_s", scalar(TypeId::String), true});
+        check_scalar_fields(s, 1,
+                            {{"first_a", TypeId::Int64},
+                             {"last_a", TypeId::Int64},
+                             {"first_s", TypeId::String},
+                             {"last_s", TypeId::String}});
         check_matches_collect(lf);
     }
 
@@ -315,11 +334,12 @@ TEST_SUITE("LazyFrame output_schema") {
                            GroupAgg{Agg::SetUnion, "s", "setunion_s"}});
         Schema s = lf.output_schema();
         REQUIRE(s.fields.size() == 6);
-        CHECK(s.fields[1] == Field{"argmax_s", scalar(TypeId::String), true});
-        CHECK(s.fields[2] == Field{"argmin_s", scalar(TypeId::String), true});
-        CHECK(s.fields[3] == Field{"bitor_a", scalar(TypeId::Uint64), true});
-        CHECK(s.fields[4] == Field{"distinct_s", scalar(TypeId::Int64), true});
-        CHECK(s.fields[5] == Field{"setunion_s", scalar(TypeId::String), true});
+        check_scalar_fields(s, 1,
+                            {{"argmax_s", TypeId::String},
+                             {"argmin_s", TypeId::String},
+                             {"bitor_a", TypeId::Uint64},
+                             {"distinct_s", TypeId::Int64},
+                             {"setunion_s", TypeId::String}});
         check_matches_collect(lf);
     }
 
@@ -389,13 +409,12 @@ TEST_SUITE("LazyFrame output_schema") {
     TEST_CASE(
         "group_by widens a Decimal128 or Timestamp value column through the "
         "Int64 domain") {
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"cat", "dec", "ts"});
-        df.columns.push_back(Series::strings(
-            dftu_utils_test::span_of<dstd::StringView>({"x", "x", "y"})));
-        df.columns.push_back(make_decimal128(
-            dftu_utils_test::span_of<std::int64_t>({100, 200, 300}), 38, 9));
-        df.columns.push_back(
+        DataFrame df = test_types::frame(
+            {"cat", "dec", "ts"},
+            Series::strings(
+                dftu_utils_test::span_of<dstd::StringView>({"x", "x", "y"})),
+            make_decimal128(
+                dftu_utils_test::span_of<std::int64_t>({100, 200, 300}), 38, 9),
             make_timestamp(dftu_utils_test::span_of<std::int64_t>({1, 2, 3}),
                            TimeUnit::Micro, "America/Chicago"));
         LazyFrame lf =
@@ -409,9 +428,10 @@ TEST_SUITE("LazyFrame output_schema") {
         // Decimal128 falls through col_domain's default branch to I64, so its
         // scale is lost; a Timestamp keeps its unit and zone under First and
         // widens to Int64 under Sum.
-        CHECK(s.fields[1] == Field{"sum_dec", scalar(TypeId::Int64), true});
-        CHECK(s.fields[2] == Field{"first_dec", scalar(TypeId::Int64), true});
-        CHECK(s.fields[3] == Field{"sum_ts", scalar(TypeId::Int64), true});
+        check_scalar_fields(s, 1,
+                            {{"sum_dec", TypeId::Int64},
+                             {"first_dec", TypeId::Int64},
+                             {"sum_ts", TypeId::Int64}});
         CHECK(s.fields[4] ==
               Field{"first_ts", timestamp(TimeUnit::Micro, "America/Chicago"),
                     true});
@@ -423,13 +443,7 @@ TEST_SUITE("LazyFrame output_schema") {
         DataFrame df;
         df.names =
             dstd::make_shared_strings({"cat", "ts", "d32", "d64", "dur"});
-        df.columns.push_back(Series::strings(
-            dftu_utils_test::span_of<dstd::StringView>({"x", "x", "y", "y"})));
-        df.columns.push_back(
-            make_timestamp(dftu_utils_test::span_of<std::int64_t>({1, 2, 3, 4}),
-                           TimeUnit::Nano, "UTC"));
-        df.columns.push_back(
-            make_date32(dftu_utils_test::span_of<std::int32_t>({1, 2, 3, 4})));
+        add_cat_ts_d32(df);
         df.columns.push_back(
             make_date64(dftu_utils_test::span_of<std::int64_t>({1, 2, 3, 4})));
         df.columns.push_back(
@@ -462,13 +476,7 @@ TEST_SUITE("LazyFrame output_schema") {
         "keeps in their type") {
         DataFrame df;
         df.names = dstd::make_shared_strings({"cat", "ts", "d32", "dur", "s"});
-        df.columns.push_back(Series::strings(
-            dftu_utils_test::span_of<dstd::StringView>({"x", "x", "y", "y"})));
-        df.columns.push_back(
-            make_timestamp(dftu_utils_test::span_of<std::int64_t>({1, 2, 3, 4}),
-                           TimeUnit::Nano, "UTC"));
-        df.columns.push_back(
-            make_date32(dftu_utils_test::span_of<std::int32_t>({1, 2, 3, 4})));
+        add_cat_ts_d32(df);
         df.columns.push_back(
             make_duration(dftu_utils_test::span_of<std::int64_t>({1, 2, 3, 4}),
                           TimeUnit::Milli));

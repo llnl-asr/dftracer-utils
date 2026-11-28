@@ -14,22 +14,13 @@ dftu_status host_file_formats_register_format(::dftu_ctx* ctx, void*,
                                               const char* name,
                                               const ::dftu_file_format_vt*,
                                               void*) {
-    return host_fail(
-        ctx, DFTU_E_UNSUPPORTED,
-        dstd::fmt<"file format '{}' refused: register from the plugin factory, "
-                  "which runs before the scan; the scan-time host does not "
-                  "register file formats">(
-            dstd::StringView(name ? name : "(null)")));
+    return refuse_scan_time_register(ctx, "file format", view_of(name));
 }
 
 dftu_status host_file_formats_register_sink(::dftu_ctx* ctx, void*,
                                             const char* name,
                                             const ::dftu_sink_vt*, void*) {
-    return host_fail(
-        ctx, DFTU_E_UNSUPPORTED,
-        dstd::fmt<"sink '{}' refused: register from the plugin factory, which "
-                  "runs before the scan; the scan-time host does not register "
-                  "sinks">(dstd::StringView(name ? name : "(null)")));
+    return refuse_scan_time_register(ctx, "sink", view_of(name));
 }
 
 const ::dftu_svc_file_formats g_file_formats = {
@@ -43,41 +34,19 @@ dftu_status detail::register_plugin_file_format(
     const ::dftu_file_format_vt* vt, void* self,
     dstd::SharedPtr<PluginLibrary> library,
     dstd::SharedPtr<PluginMemory> memory) {
-    if (!name_in_plugin_namespace(name, plugin)) {
-        return host_fail(
-            ctx, DFTU_E_INVALID,
-            dstd::fmt<"file format '{}' refused: a file format name must be "
-                      "'{}' or '{}.<name>'; the bare and 'dftu.' namespaces "
-                      "belong to the host">(name, plugin, plugin));
-    }
-    auto registered = register_file_format_vtable(
-        name, vt, self, std::move(library), std::move(memory));
-    if (!registered) {
-        return host_fail(ctx, common::to_status(registered.error().condition()),
-                         dstd::fmt<"file format '{}' refused: {}">(
-                             name, registered.error().message()));
-    }
-    return DFTU_OK;
+    return register_in_plugin_namespace(ctx, "file format", plugin, name, [&] {
+        return register_file_format_vtable(name, vt, self, std::move(library),
+                                           std::move(memory));
+    });
 }
 
 dftu_status detail::register_plugin_sink(
     ::dftu_ctx* ctx, dstd::StringView plugin, dstd::StringView name,
     const ::dftu_sink_vt* vt, void* self,
     dstd::SharedPtr<PluginLibrary> library) {
-    if (!name_in_plugin_namespace(name, plugin)) {
-        return host_fail(
-            ctx, DFTU_E_INVALID,
-            dstd::fmt<"sink '{}' refused: a sink name must be '{}' or "
-                      "'{}.<name>'; the bare and 'dftu.' namespaces belong to "
-                      "the host">(name, plugin, plugin));
-    }
-    auto registered = register_sink_vtable(name, vt, self, std::move(library));
-    if (!registered) {
-        return host_fail(ctx, common::to_status(registered.error().condition()),
-                         dstd::fmt<"sink '{}' refused: {}">(
-                             name, registered.error().message()));
-    }
-    return DFTU_OK;
+    return register_in_plugin_namespace(ctx, "sink", plugin, name, [&] {
+        return register_sink_vtable(name, vt, self, std::move(library));
+    });
 }
 
 const void* detail::file_formats_ext_vtable() { return &g_file_formats; }

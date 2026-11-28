@@ -11,122 +11,31 @@
  * counts `frames`, passes its first frame and fails the next one.
  */
 
-#include <dftracer/utils/dataframe/c_api.h>
-#include <dftracer/utils/plugins/abi.h>
-#include <stdint.h>
+#include <plugins/c_api_provider_plugin.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-#define ROWS 6
-#define MORSEL 3
-
-static const char* NAMES[] = {"id", "v"};
-
-static dftu_status src_schema(dftu_ctx* ctx, void* self,
-                              const char* const** out_names,
-                              int32_t* out_count) {
-    (void)ctx;
-    (void)self;
-    *out_names = NAMES;
-    *out_count = 2;
-    return DFTU_OK;
-}
-
-typedef struct {
-    int64_t next_row;
-    int counting;
-    int n_columns;
-    int columns[2];
-} SrcCursor;
-
-static dftu_status src_next(dftu_ctx* ctx, void* self, int64_t max_rows,
-                            dftu_dataframe** out, dftu_task** pending) {
-    SrcCursor* cur = (SrcCursor*)self;
-    int64_t ids[MORSEL];
-    int64_t values[MORSEL];
-    const char* names[2];
-    dftu_series* cols[2];
-    int64_t n = 0;
-    int c;
-    (void)max_rows;
-    (void)pending;
-    while (cur->next_row < ROWS && n < MORSEL) {
-        ids[n] = cur->next_row + 1;
-        values[n] = (cur->next_row + 1) * 10;
-        ++cur->next_row;
-        ++n;
-    }
-    if (n == 0) {
-        *out = NULL;
-        return DFTU_END;
-    }
-    for (c = 0; c < cur->n_columns; ++c) {
-        names[c] = NAMES[cur->columns[c]];
-        cols[c] = dftu_series_new_flat(
-            DFTU_TYPE_INT64, cur->columns[c] == 0 ? ids : values, n, NULL);
-    }
-    *out = dftu_dataframe_new(names, cols, cur->n_columns);
-    if (cur->counting) {
-        dftu_counter(ctx, "morsels", 1);
-        dftu_counter(ctx, "rows", n);
-    }
-    return DFTU_OK;
-}
-
-static void src_cursor_destroy(void* self) { free(self); }
-
-static const dftu_cursor_vt SRC_CURSOR_VT = {sizeof(dftu_cursor_vt), src_next,
-                                             src_cursor_destroy, NULL};
 
 static dftu_status open_cursor(dftu_ctx* ctx, const dftu_scan_request* req,
                                int counting, int32_t* out_pushed,
                                void** out_cursor_self,
                                const dftu_cursor_vt** out_vt) {
-    SrcCursor* cur = (SrcCursor*)calloc(1, sizeof(SrcCursor));
-    int c;
-    if (!cur) return dftu_fail(ctx, DFTU_E_INTERNAL, "no memory");
-    cur->counting = counting;
-    cur->n_columns = req->n_projection <= 0 ? 2 : req->n_projection;
-    if (cur->n_columns > 2) {
-        free(cur);
-        return dftu_fail(ctx, DFTU_E_INVALID, "explain_plugin: two columns");
-    }
-    for (c = 0; c < cur->n_columns; ++c) {
-        const char* want =
-            req->n_projection <= 0 ? NAMES[c] : req->projection[c];
-        cur->columns[c] = strcmp(want, "id") == 0 ? 0 : 1;
-    }
+    const dftu_status st = dftu_test_id_v_open(
+        ctx, req, "explain_plugin: two columns", out_cursor_self, out_vt);
+    if (st < 0) return st;
+    ((dftu_test_id_v_cursor*)*out_cursor_self)->counting = counting;
     if (req->n_filters > 0) out_pushed[0] = DFTU_PUSHED_INEXACT;
     if (counting) dftu_counter(ctx, "scans", 1);
-    *out_cursor_self = cur;
-    *out_vt = &SRC_CURSOR_VT;
     return DFTU_OK;
 }
 
+/* A source registered with a non-NULL `self` counts. */
 static dftu_status src_scan(dftu_ctx* ctx, void* self,
                             const dftu_plugin_host* host,
                             const dftu_scan_request* req, int32_t* out_pushed,
                             void** out_cursor_self,
                             const dftu_cursor_vt** out_vt) {
-    (void)self;
     (void)host;
-    return open_cursor(ctx, req, 1, out_pushed, out_cursor_self, out_vt);
-}
-
-static dftu_status quiet_scan(dftu_ctx* ctx, void* self,
-                              const dftu_plugin_host* host,
-                              const dftu_scan_request* req, int32_t* out_pushed,
-                              void** out_cursor_self,
-                              const dftu_cursor_vt** out_vt) {
-    (void)self;
-    (void)host;
-    return open_cursor(ctx, req, 0, out_pushed, out_cursor_self, out_vt);
-}
-
-static void add(const dftu_explain_out* out, const char* key,
-                const char* value) {
-    out->add(out->self, key, strlen(key), value, strlen(value));
+    return open_cursor(ctx, req, self != NULL, out_pushed, out_cursor_self,
+                       out_vt);
 }
 
 static dftu_status src_explain(dftu_ctx* ctx, void* self,
@@ -136,18 +45,19 @@ static dftu_status src_explain(dftu_ctx* ctx, void* self,
     (void)ctx;
     (void)self;
     snprintf(text, sizeof(text), "%d", (int)req->n_filters);
-    add(out, "filters_offered", text);
-    add(out, "filters_accepted", req->n_filters > 0 ? "1" : "0");
+    dftu_test_explain_add(out, "filters_offered", text);
+    dftu_test_explain_add(out, "filters_accepted",
+                          req->n_filters > 0 ? "1" : "0");
     snprintf(text, sizeof(text), "%d",
              (int)(req->n_projection <= 0 ? 2 : req->n_projection));
-    add(out, "columns", text);
+    dftu_test_explain_add(out, "columns", text);
     return DFTU_OK;
 }
 
 static void src_destroy(void* self) { (void)self; }
 
 static const dftu_source_vt SRC_VT = {sizeof(dftu_source_vt),
-                                      src_schema,
+                                      dftu_test_id_v_schema,
                                       src_scan,
                                       src_destroy,
                                       NULL,
@@ -157,8 +67,8 @@ static const dftu_source_vt SRC_VT = {sizeof(dftu_source_vt),
                                       NULL};
 
 static const dftu_source_vt QUIET_VT = {sizeof(dftu_source_vt),
-                                        src_schema,
-                                        quiet_scan,
+                                        dftu_test_id_v_schema,
+                                        src_scan,
                                         src_destroy,
                                         NULL,
                                         NULL,
@@ -182,7 +92,7 @@ static dftu_status fail_scan(dftu_ctx* ctx, void* self,
 }
 
 static const dftu_source_vt FAIL_VT = {sizeof(dftu_source_vt),
-                                       src_schema,
+                                       dftu_test_id_v_schema,
                                        fail_scan,
                                        src_destroy,
                                        NULL,
@@ -192,8 +102,7 @@ static const dftu_source_vt FAIL_VT = {sizeof(dftu_source_vt),
                                        NULL};
 
 typedef struct {
-    void* in_self;
-    const dftu_cursor_vt* in_vt;
+    dftu_test_node_cursor input;
     int frames;
     int fail_after;
 } NodeCursor;
@@ -204,7 +113,7 @@ static dftu_status node_next(dftu_ctx* ctx, void* self, int64_t max_rows,
     dftu_status st;
     if (nc->fail_after > 0 && nc->frames >= nc->fail_after)
         return dftu_fail(ctx, DFTU_E_IO, "explain_plugin: next fails");
-    st = nc->in_vt->next(ctx, nc->in_self, max_rows, out, pending);
+    st = nc->input.in_vt->next(ctx, nc->input.in_self, max_rows, out, pending);
     if (st >= 0 && *out) {
         dftu_counter(ctx, "frames", 1);
         ++nc->frames;
@@ -212,41 +121,22 @@ static dftu_status node_next(dftu_ctx* ctx, void* self, int64_t max_rows,
     return st;
 }
 
-static void node_cursor_destroy(void* self) {
-    NodeCursor* nc = (NodeCursor*)self;
-    if (nc->in_vt->destroy) nc->in_vt->destroy(nc->in_self);
-    free(nc);
-}
-
-static const dftu_cursor_vt NODE_CURSOR_VT = {sizeof(dftu_cursor_vt), node_next,
-                                              node_cursor_destroy, NULL};
-
-static dftu_status node_schema(dftu_ctx* ctx, void* self, const dftu_schema* in,
-                               const dftu_op_arg* args, dftu_schema* out) {
-    int32_t i;
-    const int32_t n = dftu_schema_field_count(in);
-    (void)ctx;
-    (void)self;
-    (void)args;
-    for (i = 0; i < n; ++i) dftu_schema_copy_field(out, in, i);
-    return DFTU_OK;
-}
+static const dftu_cursor_vt NODE_CURSOR_VT = {
+    sizeof(dftu_cursor_vt), node_next, dftu_test_node_cursor_destroy, NULL};
 
 static dftu_status node_open(dftu_ctx* ctx, void* self,
                              const dftu_plugin_host* host, void* in_self,
                              const dftu_cursor_vt* in_vt,
                              const dftu_op_arg* args, uint64_t budget,
                              void** out_self, const dftu_cursor_vt** out_vt) {
-    NodeCursor* nc = (NodeCursor*)calloc(1, sizeof(NodeCursor));
     (void)host;
     (void)args;
     (void)budget;
-    if (!nc) return dftu_fail(ctx, DFTU_E_INTERNAL, "no memory");
-    nc->in_self = in_self;
-    nc->in_vt = in_vt;
-    nc->fail_after = self != NULL ? 1 : 0;
-    *out_self = nc;
-    *out_vt = &NODE_CURSOR_VT;
+    const dftu_status st =
+        dftu_test_open_node(ctx, sizeof(NodeCursor), in_self, in_vt,
+                            &NODE_CURSOR_VT, out_self, out_vt);
+    if (st < 0) return st;
+    ((NodeCursor*)*out_self)->fail_after = self != NULL ? 1 : 0;
     return DFTU_OK;
 }
 
@@ -256,18 +146,18 @@ static dftu_status node_explain(dftu_ctx* ctx, void* self,
     (void)ctx;
     (void)self;
     (void)args;
-    add(out, "mode", "pass");
+    dftu_test_explain_add(out, "mode", "pass");
     return DFTU_OK;
 }
 
 static void node_destroy(void* self) { (void)self; }
 
 static int fail_next_marker;
+static int counting_marker;
 
-static const dftu_node_vt NODE_VT = {sizeof(dftu_node_vt), node_schema,
-                                     node_open, node_destroy, node_explain};
-
-static void destroy(void* self) { (void)self; }
+static const dftu_node_vt NODE_VT = {sizeof(dftu_node_vt),
+                                     dftu_test_same_schema, node_open,
+                                     node_destroy, node_explain};
 
 static dftu_plugin g_plugin;
 
@@ -286,23 +176,16 @@ DFTU_PLUGIN_EXPORT dftu_status dftracer_plugin(dftu_ctx* ctx,
     nodes = (const dftu_svc_nodes*)h->get_service(h->h, DFTU_SVC_NODES);
     if (!providers || !nodes)
         return dftu_fail(ctx, DFTU_E_UNSUPPORTED, "no registry at load");
-    st = providers->register_provider(ctx, h->h, "explain_plugin.src", &SRC_VT,
-                                      NULL);
-    if (st < 0) return st;
-    st = providers->register_provider(ctx, h->h, "explain_plugin.quiet",
-                                      &QUIET_VT, NULL);
-    if (st < 0) return st;
-    st = providers->register_provider(ctx, h->h, "explain_plugin.fail",
-                                      &FAIL_VT, NULL);
+    const dftu_test_source sources[] = {
+        {"explain_plugin.src", &SRC_VT, &counting_marker},
+        {"explain_plugin.quiet", &QUIET_VT, NULL},
+        {"explain_plugin.fail", &FAIL_VT, NULL}};
+    st = dftu_test_register_sources(ctx, h, providers, sources, 3);
     if (st < 0) return st;
     st = nodes->register_node(ctx, h->h, "explain_plugin.pass", &NODE_VT, NULL);
     if (st < 0) return st;
     st = nodes->register_node(ctx, h->h, "explain_plugin.fail_next", &NODE_VT,
                               &fail_next_marker);
     if (st < 0) return st;
-    memset(&g_plugin, 0, sizeof(g_plugin));
-    g_plugin.struct_size = sizeof(g_plugin);
-    g_plugin.destroy = destroy;
-    *out = &g_plugin;
-    return DFTU_OK;
+    return dftu_test_bare_plugin(&g_plugin, dftu_test_keep, out);
 }

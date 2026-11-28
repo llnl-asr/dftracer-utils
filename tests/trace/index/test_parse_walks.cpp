@@ -28,6 +28,7 @@
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/build_batch_helpers.h>
 
 #include <cstdint>
 #include <ctime>
@@ -43,7 +44,6 @@ namespace {
 
 constexpr int RECORDS = 4000;
 constexpr int SHAPES = 8;
-constexpr std::time_t FIXED_MTIME = 1700000000;
 
 // Schema detection samples the head of the file, so records that do not look
 // like dftracer events come after it.
@@ -121,31 +121,23 @@ dstd::String write_trace(dstd::CStringView dir) {
         }
     }
     out += "]\n";
-    const dstd::String path = dftu_utils_test::write_stored_gz_trace(
-        dstd::String(dir) + "/trace.pfw.gz", out);
-    const timespec fixed[2] = {{FIXED_MTIME, 0}, {FIXED_MTIME, 0}};
-    REQUIRE(::utimensat(AT_FDCWD, path.c_str(), fixed, 0) == 0);
-    return path;
+    return build_batch_helpers::write_fixed_mtime_gz(dir, out);
 }
 
 trace::index::build::IndexBuildBatchResult build_one(
     dstd::CStringView file, dstd::CStringView index_dir,
     std::size_t checkpoint_size = 0) {
-    Runtime rt(4);
-    trace::index::build::IndexBuildBatchResult result;
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        auto config =
-            dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
-        config->file_paths = {dstd::String(dstd::StringView(file))};
-        config->index_dir = index_dir;
-        config->parallelism = 4;
-        if (checkpoint_size > 0) config->checkpoint_size = checkpoint_size;
-        result = co_await trace::index::build::BatchBuilder::process(
-            std::move(config));
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), "parse-walks").wait());
-    rt.shutdown();
-    REQUIRE(result.indexed == 1);
+    return build_batch_helpers::build_one_file("parse-walks", file, index_dir,
+                                               checkpoint_size);
+}
+
+trace::index::build::IndexBuildBatchResult build_text(
+    dftu_utils_test::TestEnvironment& env, dstd::StringView stem,
+    dstd::StringView text) {
+    const dstd::String file = dftu_utils_test::write_gz_trace(
+        env.dir() + "/" + dstd::String(stem) + ".pfw.gz", text);
+    const auto result = build_one(file, env.dir() + "/idx");
+    REQUIRE(result.results.size() == 1);
     return result;
 }
 
@@ -337,10 +329,7 @@ TEST_SUITE("IndexParseWalks") {
         }
         out += "]\n";
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::String file =
-            dftu_utils_test::write_gz_trace(env.dir() + "/bad.pfw.gz", out);
-        const auto result = build_one(file, env.dir() + "/idx");
-        REQUIRE(result.results.size() == 1);
+        const auto result = build_text(env, "bad", out);
         CHECK(result.results[0].events_processed == std::size_t{GOOD});
     }
 
@@ -533,14 +522,12 @@ TEST_SUITE("IndexParseWalks") {
         }
         out += "]\n";
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::String file =
-            dftu_utils_test::write_gz_trace(env.dir() + "/mixed.pfw.gz", out);
-        const auto result = build_one(file, env.dir() + "/idx");
-        REQUIRE(result.results.size() == 1);
+        const auto result = build_text(env, "mixed", out);
         CHECK(result.results[0].events_processed == tags.size());
 
         trace::reader::TraceReader reader(
-            {.file_path = file, .index_dir = env.dir() + "/idx"});
+            {.file_path = env.dir() + "/mixed.pfw.gz",
+             .index_dir = env.dir() + "/idx"});
         REQUIRE(reader.has_index());
         for (const auto& tag : tags) {
             trace::reader::ReadConfig rc;
@@ -577,14 +564,12 @@ TEST_SUITE("IndexParseWalks") {
         }
         out += "]\n";
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::String file =
-            dftu_utils_test::write_gz_trace(env.dir() + "/shape.pfw.gz", out);
-        const auto result = build_one(file, env.dir() + "/idx");
-        REQUIRE(result.results.size() == 1);
+        const auto result = build_text(env, "shape", out);
         CHECK(result.results[0].events_processed == std::size_t{GOOD + 3});
 
         trace::reader::TraceReader reader(
-            {.file_path = file, .index_dir = env.dir() + "/idx"});
+            {.file_path = env.dir() + "/shape.pfw.gz",
+             .index_dir = env.dir() + "/idx"});
         REQUIRE(reader.has_index());
         for (const char* tag : {"g0", "g39"}) {
             trace::reader::ReadConfig rc;
@@ -614,10 +599,7 @@ TEST_SUITE("IndexParseWalks") {
         }
         out += "]\n";
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::String file =
-            dftu_utils_test::write_gz_trace(env.dir() + "/pair.pfw.gz", out);
-        const auto result = build_one(file, env.dir() + "/idx");
-        REQUIRE(result.results.size() == 1);
+        const auto result = build_text(env, "pair", out);
         CHECK(result.results[0].events_processed == std::size_t{GOOD + 2});
         CHECK(result.results[0].dropped_lines == 0);
     }
@@ -637,10 +619,7 @@ TEST_SUITE("IndexParseWalks") {
         }
         out += "]\n";
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::String file =
-            dftu_utils_test::write_gz_trace(env.dir() + "/cut.pfw.gz", out);
-        const auto result = build_one(file, env.dir() + "/idx");
-        REQUIRE(result.results.size() == 1);
+        const auto result = build_text(env, "cut", out);
         CHECK(result.results[0].events_processed == std::size_t{GOOD});
         CHECK(result.results[0].dropped_lines == 1);
     }

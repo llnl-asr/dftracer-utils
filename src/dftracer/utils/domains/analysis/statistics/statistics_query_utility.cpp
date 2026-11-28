@@ -36,6 +36,28 @@ dstd::Vector<dstd::Pair<dstd::String, std::uint64_t>> top_n(const Map& m,
     return v;
 }
 
+void fill_time_range(StatisticsQueryOutput& output,
+                     const TraceStatistics& stats) {
+    const auto& merged = stats.merged;
+    if (merged.min_timestamp_us != std::numeric_limits<std::uint64_t>::max()) {
+        output.min_timestamp_us = merged.min_timestamp_us;
+        output.max_timestamp_us = merged.max_timestamp_us;
+    }
+    output.time_span_seconds = stats.time_span_seconds();
+}
+
+void fill_duration(StatisticsQueryOutput& output,
+                   const TraceStatistics& stats) {
+    const auto& merged = stats.merged;
+    output.duration_count = merged.duration_count;
+    output.duration_mean_us = stats.duration_mean_us();
+    output.duration_stddev_us = stats.duration_stddev_us();
+    if (merged.duration_min_us != std::numeric_limits<std::uint64_t>::max()) {
+        output.duration_min_us = merged.duration_min_us;
+    }
+    output.duration_max_us = merged.duration_max_us;
+}
+
 const char* query_type_to_string(StatisticsQueryType t) {
     switch (t) {
         case StatisticsQueryType::Summary:
@@ -74,20 +96,8 @@ coro::CoroTask<StatisticsQueryOutput> StatisticsQueryUtility::operator()(
     switch (input.query_type) {
         case StatisticsQueryType::Summary:
             output.results = sorted_desc(merged.category_counts);
-            if (merged.min_timestamp_us !=
-                std::numeric_limits<std::uint64_t>::max()) {
-                output.min_timestamp_us = merged.min_timestamp_us;
-                output.max_timestamp_us = merged.max_timestamp_us;
-            }
-            output.time_span_seconds = stats.time_span_seconds();
-            output.duration_count = merged.duration_count;
-            output.duration_mean_us = stats.duration_mean_us();
-            output.duration_stddev_us = stats.duration_stddev_us();
-            if (merged.duration_min_us !=
-                std::numeric_limits<std::uint64_t>::max()) {
-                output.duration_min_us = merged.duration_min_us;
-            }
-            output.duration_max_us = merged.duration_max_us;
+            fill_time_range(output, stats);
+            fill_duration(output, stats);
             break;
 
         case StatisticsQueryType::Categories:
@@ -103,23 +113,11 @@ coro::CoroTask<StatisticsQueryOutput> StatisticsQueryUtility::operator()(
             break;
 
         case StatisticsQueryType::TimeRange:
-            if (merged.min_timestamp_us !=
-                std::numeric_limits<std::uint64_t>::max()) {
-                output.min_timestamp_us = merged.min_timestamp_us;
-                output.max_timestamp_us = merged.max_timestamp_us;
-            }
-            output.time_span_seconds = stats.time_span_seconds();
+            fill_time_range(output, stats);
             break;
 
         case StatisticsQueryType::DurationStats:
-            output.duration_count = merged.duration_count;
-            output.duration_mean_us = stats.duration_mean_us();
-            output.duration_stddev_us = stats.duration_stddev_us();
-            if (merged.duration_min_us !=
-                std::numeric_limits<std::uint64_t>::max()) {
-                output.duration_min_us = merged.duration_min_us;
-            }
-            output.duration_max_us = merged.duration_max_us;
+            fill_duration(output, stats);
             break;
 
         case StatisticsQueryType::TopNNames:

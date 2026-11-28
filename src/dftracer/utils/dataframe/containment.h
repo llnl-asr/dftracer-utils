@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_CONTAINMENT_H
 
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <cstdint>
@@ -40,6 +41,20 @@ void containment_walk(std::int64_t n, Start&& start, End&& end, Handle root,
         const Handle parent = stack.empty() ? root : stack.back().second;
         stack.push_back({end(k), sink(k, level, parent)});
     }
+}
+
+/// @ref containment_walk over one lane given as `rows`, the row of each event
+/// in lane order: `start(row)` and `end(row)` read the interval of a row, and
+/// `sink` still takes the position `k` in the lane.
+template <class Time, class Handle, class Start, class End, class Sink>
+void containment_walk_rows(dstd::Span<const std::int64_t> rows, Start&& start,
+                           End&& end, Handle root, Sink&& sink,
+                           dstd::Vector<dstd::Pair<Time, Handle> >& stack) {
+    containment_walk(
+        static_cast<std::int64_t>(rows.size()),
+        [&](std::int64_t k) { return start(rows[k]); },
+        [&](std::int64_t k) { return end(rows[k]); }, root,
+        std::forward<Sink>(sink), stack);
 }
 
 }  // namespace dftracer::utils::dataframe

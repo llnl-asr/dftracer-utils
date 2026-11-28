@@ -125,6 +125,25 @@ bool timed_out(const R& result) {
            result.error().condition() == dstd::Condition::Timeout;
 }
 
+/// Runs @p task under a short timeout, which must end it long before it would
+/// end by itself.
+template <class T>
+void check_times_out(CoroTask<T> task) {
+    Runtime runtime(2);
+    const auto start = dstd::steady_now();
+    auto result = runtime.block_on(with_timeout(std::move(task), 10ms));
+    REQUIRE_FALSE(result);
+    CHECK(result.error().condition() == dstd::Condition::Timeout);
+    CHECK(dstd::steady_now() - start < 10s);
+}
+
+dstd::Vector<CoroTask<int>> two_slow_tasks() {
+    dstd::Vector<CoroTask<int>> tasks;
+    tasks.push_back(value_after(1, 30s));
+    tasks.push_back(value_after(2, 30s));
+    return tasks;
+}
+
 }  // namespace
 
 TEST_CASE("sleep waits at least its duration and does not raise") {
@@ -142,21 +161,11 @@ TEST_CASE("with_timeout gives the value of a task that ends in time") {
 }
 
 TEST_CASE("with_timeout gives a timeout error and cancels a slow task") {
-    Runtime runtime(2);
-    const auto start = dstd::steady_now();
-    auto result = runtime.block_on(with_timeout(value_after(7, 30s), 10ms));
-    REQUIRE_FALSE(result);
-    CHECK(result.error().condition() == dstd::Condition::Timeout);
-    CHECK(dstd::steady_now() - start < 10s);
+    check_times_out(value_after(7, 30s));
 }
 
 TEST_CASE("with_timeout wakes a parked wait in a nested task") {
-    Runtime runtime(2);
-    const auto start = dstd::steady_now();
-    auto result = runtime.block_on(with_timeout(value_nested(7, 30s), 10ms));
-    REQUIRE_FALSE(result);
-    CHECK(result.error().condition() == dstd::Condition::Timeout);
-    CHECK(dstd::steady_now() - start < 10s);
+    check_times_out(value_nested(7, 30s));
 }
 
 TEST_CASE("with_timeout cancels a task that holds the only worker") {
@@ -378,29 +387,11 @@ TEST_CASE("first_success ends with the last error when all fail") {
 }
 
 TEST_CASE("first_success cancelled mid-wait cancels its tasks and joins") {
-    Runtime runtime(2);
-    dstd::Vector<CoroTask<int>> tasks;
-    tasks.push_back(value_after(1, 30s));
-    tasks.push_back(value_after(2, 30s));
-    const auto start = dstd::steady_now();
-    auto result =
-        runtime.block_on(with_timeout(first_success(std::move(tasks)), 10ms));
-    REQUIRE_FALSE(result);
-    CHECK(result.error().condition() == dstd::Condition::Timeout);
-    CHECK(dstd::steady_now() - start < 10s);
+    check_times_out(first_success(two_slow_tasks()));
 }
 
 TEST_CASE("when_all_settled cancelled mid-wait cancels its tasks and joins") {
-    Runtime runtime(2);
-    dstd::Vector<CoroTask<int>> tasks;
-    tasks.push_back(value_after(1, 30s));
-    tasks.push_back(value_after(2, 30s));
-    const auto start = dstd::steady_now();
-    auto result = runtime.block_on(
-        with_timeout(when_all_settled(std::move(tasks)), 10ms));
-    REQUIRE_FALSE(result);
-    CHECK(result.error().condition() == dstd::Condition::Timeout);
-    CHECK(dstd::steady_now() - start < 10s);
+    check_times_out(when_all_settled(two_slow_tasks()));
 }
 
 TEST_CASE("parallel_map keeps item order and the in-flight limit") {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/span.h>
@@ -27,8 +28,35 @@ dstd::String find_gen_fake_trace_binary() {
         "DFTRACER_UTILS_GEN_FAKE_TRACE_PATH", "dftracer_gen_fake_trace");
 }
 
-int run_gen_fake_trace(dstd::String binary, dstd::Vector<dstd::String> args) {
-    return dftu_utils_test::run_process(binary, args);
+// A minimal run: one epoch, one step, one train file and one val file.
+int run_small(dstd::StringView binary, dstd::StringView out_dir,
+              dstd::StringView processes,
+              dstd::Vector<dstd::String> extra = {}) {
+    dstd::Vector<dstd::String> args = {"-o",
+                                       dstd::String(out_dir),
+                                       "--num-processes",
+                                       dstd::String(processes),
+                                       "--num-epochs",
+                                       "1",
+                                       "--steps-per-epoch",
+                                       "1",
+                                       "--num-train-files",
+                                       "1",
+                                       "--num-val-files",
+                                       "1"};
+    args.insert(args.end(), extra.begin(), extra.end());
+    return dftu_utils_test::run_tool(dstd::String(binary), args);
+}
+
+// A minimal run into `<env dir>/output`, which must end with 0. Returns the
+// output folder.
+dstd::String run_small_checked(dstd::StringView binary,
+                               const dftu_utils_test::TestEnvironment& env,
+                               dstd::StringView processes) {
+    dstd::String out_dir = env.dir() + "/output";
+    int rc = run_small(binary, out_dir, processes);
+    CHECK(rc == 0);
+    return out_dir;
 }
 
 }  // namespace
@@ -52,20 +80,12 @@ TEST_SUITE("DFTracerGenFakeTrace") {
 
     TEST_CASE("generate single rank") {
         auto binary = find_gen_fake_trace_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_gen_fake_trace binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_gen_fake_trace");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        dstd::String out_dir = env.dir() + "/output";
-        int rc = run_gen_fake_trace(
-            binary, {"-o", out_dir, "--num-processes", "1", "--num-epochs", "1",
-                     "--steps-per-epoch", "1", "--num-train-files", "1",
-                     "--num-val-files", "1"});
-        CHECK(rc == 0);
+        dstd::String out_dir = run_small_checked(binary, env, "1");
 
         dstd::String rank0 = out_dir + "/rank_0.pfw.gz";
         REQUIRE(dstd::fs::exists(rank0).value());
@@ -74,20 +94,12 @@ TEST_SUITE("DFTracerGenFakeTrace") {
 
     TEST_CASE("generate multiple ranks") {
         auto binary = find_gen_fake_trace_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_gen_fake_trace binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_gen_fake_trace");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        dstd::String out_dir = env.dir() + "/output";
-        int rc = run_gen_fake_trace(
-            binary, {"-o", out_dir, "--num-processes", "3", "--num-epochs", "1",
-                     "--steps-per-epoch", "1", "--num-train-files", "1",
-                     "--num-val-files", "1"});
-        CHECK(rc == 0);
+        dstd::String out_dir = run_small_checked(binary, env, "3");
 
         for (int rank = 0; rank < 3; ++rank) {
             dstd::String path =
@@ -99,20 +111,12 @@ TEST_SUITE("DFTracerGenFakeTrace") {
 
     TEST_CASE("output is valid gzip with JSON content") {
         auto binary = find_gen_fake_trace_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_gen_fake_trace binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_gen_fake_trace");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        dstd::String out_dir = env.dir() + "/output";
-        int rc = run_gen_fake_trace(
-            binary, {"-o", out_dir, "--num-processes", "1", "--num-epochs", "1",
-                     "--steps-per-epoch", "1", "--num-train-files", "1",
-                     "--num-val-files", "1"});
-        CHECK(rc == 0);
+        dstd::String out_dir = run_small_checked(binary, env, "1");
 
         dstd::String rank0 = out_dir + "/rank_0.pfw.gz";
         REQUIRE(dstd::fs::exists(rank0).value());
@@ -125,10 +129,7 @@ TEST_SUITE("DFTracerGenFakeTrace") {
 
     TEST_CASE("deterministic output with fixed seed") {
         auto binary = find_gen_fake_trace_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_gen_fake_trace binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_gen_fake_trace");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
@@ -151,12 +152,12 @@ TEST_SUITE("DFTracerGenFakeTrace") {
 
         auto args1 = common_args;
         args1.insert(args1.begin(), {"-o", out1});
-        int rc1 = run_gen_fake_trace(binary, args1);
+        int rc1 = dftu_utils_test::run_tool(binary, args1);
         CHECK(rc1 == 0);
 
         auto args2 = common_args;
         args2.insert(args2.begin(), {"-o", out2});
-        int rc2 = run_gen_fake_trace(binary, args2);
+        int rc2 = dftu_utils_test::run_tool(binary, args2);
         CHECK(rc2 == 0);
 
         dstd::String f1 = out1 + "/rank_0.pfw.gz";
@@ -171,34 +172,25 @@ TEST_SUITE("DFTracerGenFakeTrace") {
 
     TEST_CASE("verify mode succeeds") {
         auto binary = find_gen_fake_trace_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_gen_fake_trace binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_gen_fake_trace");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
         dstd::String out_dir = env.dir() + "/output";
         // Use minimal parameters to keep the test fast.
-        int rc = run_gen_fake_trace(
-            binary, {"-o", out_dir, "--num-processes", "1", "--num-epochs", "1",
-                     "--steps-per-epoch", "1", "--num-train-files", "1",
-                     "--num-val-files", "1", "--verify"});
+        int rc = run_small(binary, out_dir, "1", {"--verify"});
         CHECK(rc == 0);
     }
 
     TEST_CASE("missing required output dir argument fails") {
         auto binary = find_gen_fake_trace_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_gen_fake_trace binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_gen_fake_trace");
 
         // Omit -o; binary must exit non-zero.
-        int rc =
-            run_gen_fake_trace(binary, {"--num-processes", "1", "--num-epochs",
-                                        "1", "--steps-per-epoch", "1"});
+        int rc = dftu_utils_test::run_tool(
+            binary, {"--num-processes", "1", "--num-epochs", "1",
+                     "--steps-per-epoch", "1"});
         CHECK(rc != 0);
     }
 }

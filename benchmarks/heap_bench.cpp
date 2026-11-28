@@ -55,7 +55,10 @@
 // construction; the record keeps it so a case that changes its workload shows
 // up. Instructions are counted over the whole run of a case, set-up included.
 
+#include <bench_child.h>
 #include <bench_counters.h>
+#include <bench_record.h>
+#include <bench_stats.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -68,14 +71,10 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/heap_page.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -89,7 +88,8 @@ using namespace dftracer::utils;
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
+using dftu::bench::elapsed_ns;
+using dftu::bench::median;
 
 constexpr std::size_t KIB = 1024;
 constexpr std::size_t MIB = 1024 * KIB;
@@ -138,10 +138,6 @@ struct MallocPolicy {
 };
 
 void touch(void *p) { *static_cast<volatile unsigned char *>(p) = 1; }
-
-double elapsed_ns(Clock::time_point start, Clock::time_point end) {
-    return std::chrono::duration<double, std::nano>(end - start).count();
-}
 
 template <class A>
 Outcome small_case(std::size_t size, bool lifo, const Scale &scale) {
@@ -369,11 +365,6 @@ dftracer::utils::dstd::Vector<Case> make_cases() {
     return cases;
 }
 
-double median(dftracer::utils::dstd::Vector<double> values) {
-    std::sort(values.begin(), values.end());
-    return values[values.size() / 2];
-}
-
 struct ChildResult {
     double ns;
     double instr_per_op;
@@ -384,40 +375,16 @@ struct ChildResult {
 dftracer::utils::dstd::Optional<ChildResult> run_child(
     dftracer::utils::dstd::CStringView self,
     dftracer::utils::dstd::CStringView name, bool heap) {
-    int fds[2];
-    if (::pipe(fds) != 0) return dftracer::utils::dstd::nullopt;
-    pid_t pid = ::fork();
-    if (pid == 0) {
-        ::close(fds[0]);
-        ::dup2(fds[1], STDOUT_FILENO);
-        ::close(fds[1]);
-        ::execl(self.c_str(), self.c_str(), "--case", name.c_str(), "--alloc",
-                heap ? "heap" : "system", static_cast<char *>(nullptr));
-        ::_exit(127);
-    }
-    ::close(fds[1]);
-    dftracer::utils::dstd::String out;
-    char buffer[256];
-    ssize_t n;
-    while ((n = ::read(fds[0], buffer, sizeof(buffer))) > 0) {
-        out.append(buffer, static_cast<std::size_t>(n));
-    }
-    ::close(fds[0]);
-    int status = 0;
-    struct rusage usage{};
-    ::wait4(pid, &status, 0, &usage);
+    const dftracer::utils::dstd::CStringView args[] = {
+        self, "--case", name, "--alloc", heap ? "heap" : "system"};
+    const auto child = dftu::bench::run_child_process(args);
+    if (!child) return dftracer::utils::dstd::nullopt;
     ChildResult result{};
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
-        std::sscanf(out.c_str(), "RESULT %lf %lf %lf", &result.ns,
+    if (std::sscanf(child->out.c_str(), "RESULT %lf %lf %lf", &result.ns,
                     &result.instr_per_op, &result.heap_bytes) != 3) {
         return dftracer::utils::dstd::nullopt;
     }
-#if defined(__APPLE__)
-    double rss_bytes = static_cast<double>(usage.ru_maxrss);
-#else
-    double rss_bytes = static_cast<double>(usage.ru_maxrss) * 1024.0;
-#endif
-    result.rss_mib = rss_bytes / static_cast<double>(MIB);
+    result.rss_mib = child->rss_mib;
     return result;
 }
 
@@ -428,88 +395,32 @@ struct Recorded {
     double allocs = 1.0;
     double heap = 0.0;
     double instr_spread_pct = 0.0;
+
+    static void print(std::FILE *f, const Recorded &r) {
+        std::fprintf(f,
+                     "\"instr_per_op\": %.3f, \"allocs_per_op\": "
+                     "%.4f, \"peak_heap_bytes\": %.0f, \"instr_spread_pct\": "
+                     "%.3f",
+                     r.instr, r.allocs, r.heap, r.instr_spread_pct);
+    }
+
+    static bool parse(dftracer::utils::dstd::CStringView line,
+                      char (&name)[128], Recorded &r) {
+        return std::sscanf(line.c_str(),
+                           " \"%127[^\"]\": {\"instr_per_op\": %lf, "
+                           "\"allocs_per_op\": %lf, \"peak_heap_bytes\": %lf, "
+                           "\"instr_spread_pct\": %lf",
+                           name, &r.instr, &r.allocs, &r.heap,
+                           &r.instr_spread_pct) == 5;
+    }
+
+    static bool is_worse(const Recorded &n, const Recorded &b) {
+        return dftu::bench::counts_worse(
+            {28, 9, 0, "heap"}, n.name, {n.instr, n.allocs, n.heap},
+            {b.instr, b.allocs, b.heap}, b.instr_spread_pct,
+            dftu::bench::CHECK_INSTR_PCT);
+    }
 };
-
-constexpr double CHECK_INSTR_PCT = 2.0;
-constexpr double CHECK_ALLOC_SLACK = 0.001;
-constexpr double CHECK_HEAP_PCT = 5.0;
-
-bool write_record(dftracer::utils::dstd::CStringView path,
-                  dftracer::utils::dstd::Span<const Recorded> rows) {
-    std::FILE *f = std::fopen(path.c_str(), "w");
-    if (f == nullptr) return false;
-    std::fprintf(f, "{\n");
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        std::fprintf(
-            f,
-            "  \"%s\": {\"instr_per_op\": %.3f, \"allocs_per_op\": "
-            "%.4f, \"peak_heap_bytes\": %.0f, \"instr_spread_pct\": %.3f}%s\n",
-            rows[i].name.c_str(), rows[i].instr, rows[i].allocs, rows[i].heap,
-            rows[i].instr_spread_pct, i + 1 < rows.size() ? "," : "");
-    }
-    std::fprintf(f, "}\n");
-    return std::fclose(f) == 0;
-}
-
-bool read_record(dftracer::utils::dstd::CStringView path,
-                 dftracer::utils::dstd::Vector<Recorded> &rows) {
-    std::FILE *f = std::fopen(path.c_str(), "r");
-    if (f == nullptr) return false;
-    char line[512];
-    while (std::fgets(line, sizeof(line), f) != nullptr) {
-        char name[128];
-        Recorded r;
-        if (std::sscanf(line,
-                        " \"%127[^\"]\": {\"instr_per_op\": %lf, "
-                        "\"allocs_per_op\": %lf, \"peak_heap_bytes\": %lf, "
-                        "\"instr_spread_pct\": %lf",
-                        name, &r.instr, &r.allocs, &r.heap,
-                        &r.instr_spread_pct) == 5) {
-            r.name = name;
-            rows.push_back(r);
-        }
-    }
-    std::fclose(f);
-    return !rows.empty();
-}
-
-double pct_change(double now, double base) {
-    return base > 0.0 ? (now / base - 1.0) * 100.0 : 0.0;
-}
-
-int check_record(dftracer::utils::dstd::CStringView path,
-                 dftracer::utils::dstd::Span<const Recorded> now) {
-    dftracer::utils::dstd::Vector<Recorded> base;
-    if (!read_record(path, base)) {
-        std::fprintf(stderr, "cannot read record: %s\n", path.c_str());
-        return 1;
-    }
-    int worse = 0;
-    for (const Recorded &n : now) {
-        for (const Recorded &b : base) {
-            if (b.name != n.name) continue;
-            bool have_instr = n.instr > 0.0 && b.instr > 0.0;
-            double instr_change = pct_change(n.instr, b.instr);
-            double heap_change = pct_change(n.heap, b.heap);
-            double allowed = std::max(CHECK_INSTR_PCT, b.instr_spread_pct);
-            bool bad_instr = have_instr && instr_change > allowed;
-            bool bad_allocs = n.allocs > b.allocs + CHECK_ALLOC_SLACK;
-            bool bad_heap = heap_change > CHECK_HEAP_PCT;
-            std::fprintf(
-                stderr,
-                "check %-28s instr %9.1f vs %9.1f (%+.2f%%, allowed %.1f%%)%s "
-                "allocs "
-                "%.3f vs "
-                "%.3f%s heap %.0f vs %.0f (%+.1f%%)%s\n",
-                n.name.c_str(), n.instr, b.instr, instr_change, allowed,
-                have_instr ? (bad_instr ? " WORSE" : " ok") : " unavailable",
-                n.allocs, b.allocs, bad_allocs ? " WORSE" : " ok", n.heap,
-                b.heap, heap_change, bad_heap ? " WORSE" : " ok");
-            if (bad_instr || bad_allocs || bad_heap) ++worse;
-        }
-    }
-    return worse == 0 ? 0 : 1;
-}
 
 int drive(dftracer::utils::dstd::CStringView self, int rounds,
           dftracer::utils::dstd::CStringView record,
@@ -571,13 +482,7 @@ int drive(dftracer::utils::dstd::CStringView self, int rounds,
         rows.push_back({cases[c].name, mid, 1.0, heap_bytes[c],
                         mid > 0.0 ? (*high - *low) / mid * 100.0 : 0.0});
     }
-    int status = 0;
-    if (!record.empty() && !write_record(record, rows)) {
-        std::fprintf(stderr, "cannot write record: %s\n", record.c_str());
-        status = 1;
-    }
-    if (!check.empty() && check_record(check, rows) != 0) status = 1;
-    return status;
+    return dftu::bench::finish_record<Recorded>(0, record, check, rows);
 }
 
 int smoke() {

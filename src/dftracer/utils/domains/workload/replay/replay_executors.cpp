@@ -121,17 +121,24 @@ void PosixExecutor::ensure_io_buffer(std::size_t size) {
     }
 }
 
+PosixExecutor::OpenFile* PosixExecutor::prepare_io(const Trace& trace,
+                                                   const ReplayConfig& config,
+                                                   std::size_t& size) {
+    auto it = open_files_.find(trace.fhash);
+    if (it == open_files_.end() || trace.size <= 0) return nullptr;
+    size = std::min(static_cast<std::size_t>(trace.size), config.max_file_size);
+    ensure_io_buffer(size);
+    return &it->second;
+}
+
 bool PosixExecutor::execute_read(const Trace& trace,
                                  const ReplayConfig& config) {
     DFTRACER_UTILS_LOG_DEBUG("Executing POSIX read (size: {})",
                              static_cast<long long>(trace.size));
 
-    auto it = open_files_.find(trace.fhash);
-    if (it != open_files_.end() && trace.size > 0) {
-        std::size_t n = std::min(static_cast<std::size_t>(trace.size),
-                                 config.max_file_size);
-        ensure_io_buffer(n);
-        OpenFile& open = it->second;
+    std::size_t n = 0;
+    if (OpenFile* file = prepare_io(trace, config, n)) {
+        OpenFile& open = *file;
         const auto bytes_read = open.file.read_at(
             open.position,
             dstd::Span<std::uint8_t>(
@@ -150,12 +157,9 @@ bool PosixExecutor::execute_write(const Trace& trace,
     DFTRACER_UTILS_LOG_DEBUG("Executing POSIX write (size: {})",
                              static_cast<long long>(trace.size));
 
-    auto it = open_files_.find(trace.fhash);
-    if (it != open_files_.end() && trace.size > 0) {
-        std::size_t write_size = std::min(static_cast<std::size_t>(trace.size),
-                                          config.max_file_size);
-        ensure_io_buffer(write_size);
-        OpenFile& open = it->second;
+    std::size_t write_size = 0;
+    if (OpenFile* file = prepare_io(trace, config, write_size)) {
+        OpenFile& open = *file;
         const auto bytes_written = open.file.write_at(
             open.position, dstd::ByteView(io_buffer_.data(), write_size));
         if (bytes_written) open.position += *bytes_written;

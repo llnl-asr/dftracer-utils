@@ -2,6 +2,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/expected.h>
+#include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <doctest/doctest.h>
 
@@ -38,6 +40,19 @@ constexpr const dstd::ErrorCodeInfo& error_info(TestError code) noexcept {
 
 memory::Pool& root() { return memory::detail::Manager::get().root(); }
 
+/// A pool of its own that allocations go to, with the bytes live before them.
+struct TrackedPool {
+    explicit TrackedPool(dstd::StringView name) : pool(root().child(name)) {
+        REQUIRE(pool);
+        scope.emplace(*pool);
+        base = root().live();
+    }
+
+    memory::PoolHandle pool;
+    dstd::Optional<memory::detail::Scope> scope;
+    std::size_t base = 0;
+};
+
 }  // namespace
 
 static_assert(sizeof(dstd::Error) == 16);
@@ -62,10 +77,8 @@ TEST_CASE("Error carries domain code condition and name") {
 }
 
 TEST_CASE("a message is the only allocation and copies share it") {
-    memory::PoolHandle pool = root().child("error_message");
-    REQUIRE(pool);
-    memory::detail::Scope scope{*pool};
-    const std::size_t base = root().live();
+    const TrackedPool tracked("error_message");
+    const std::size_t base = tracked.base;
     {
         const dstd::Error plain{TestError::Parse};
         CHECK(root().live() == base);
@@ -86,10 +99,8 @@ TEST_CASE("a message is the only allocation and copies share it") {
 }
 
 TEST_CASE("copy assignment drops the old message and shares the new one") {
-    memory::PoolHandle pool = root().child("error_assign");
-    REQUIRE(pool);
-    memory::detail::Scope scope{*pool};
-    const std::size_t base = root().live();
+    const TrackedPool tracked("error_assign");
+    const std::size_t base = tracked.base;
     {
         dstd::Error target{TestError::Parse, "old text"};
         const dstd::Error source{TestError::NotFound, "new text"};
@@ -105,10 +116,8 @@ TEST_CASE("copy assignment drops the old message and shares the new one") {
 }
 
 TEST_CASE("a format with no holes allocates nothing") {
-    memory::PoolHandle pool = root().child("error_static");
-    REQUIRE(pool);
-    memory::detail::Scope scope{*pool};
-    const std::size_t base = root().live();
+    const TrackedPool tracked("error_static");
+    const std::size_t base = tracked.base;
     {
         dstd::Error err =
             dstd::Error::from_format<"no holes here">(TestError::NotFound);
@@ -142,10 +151,8 @@ TEST_CASE("a format with no holes allocates nothing") {
 }
 
 TEST_CASE("a no-hole format unescapes braces without allocating") {
-    memory::PoolHandle pool = root().child("error_static_braces");
-    REQUIRE(pool);
-    memory::detail::Scope scope{*pool};
-    const std::size_t base = root().live();
+    const TrackedPool tracked("error_static_braces");
+    const std::size_t base = tracked.base;
     {
         const dstd::Error err =
             dstd::Error::from_format<"json {{}} and {x}">(TestError::Parse);
@@ -161,10 +168,8 @@ TEST_CASE("a no-hole format unescapes braces without allocating") {
 }
 
 TEST_CASE("an empty format has no message and a format with holes allocates") {
-    memory::PoolHandle pool = root().child("error_static_holes");
-    REQUIRE(pool);
-    memory::detail::Scope scope{*pool};
-    const std::size_t base = root().live();
+    const TrackedPool tracked("error_static_holes");
+    const std::size_t base = tracked.base;
     {
         const dstd::Error empty =
             dstd::Error::from_format<"">(TestError::Parse);

@@ -7,6 +7,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 #include <doctest/doctest.h>
+#include <runtime/sum_reduce.h>
 #include <task_result.h>
 
 #include <atomic>
@@ -88,21 +89,13 @@ TEST_CASE("parallel_for covers every index once under contention") {
 TEST_CASE("parallel_reduce equals the serial result under contention") {
     Runtime rt(4);
     constexpr std::int64_t N = 100000;
-    std::int64_t expected = 0;
-    for (std::int64_t i = 0; i < N; ++i) expected += i;
+    const std::int64_t expected = runtime_test::serial_sum(N);
     std::atomic<int> wrong{0};
     dstd::Vector<dstd::Thread> callers;
     for (int c = 0; c < 8; ++c)
         callers.emplace_back([&] {
             for (int round = 0; round < 20; ++round) {
-                auto got = rt.parallel_reduce(
-                    N, 101, std::int64_t{0},
-                    [](std::int64_t b, std::int64_t e) {
-                        std::int64_t s = 0;
-                        for (std::int64_t i = b; i < e; ++i) s += i;
-                        return s;
-                    },
-                    [](std::int64_t a, std::int64_t b) { return a + b; });
+                auto got = runtime_test::parallel_sum(rt, N, 101);
                 if (!got || *got != expected) wrong.fetch_add(1);
             }
         });

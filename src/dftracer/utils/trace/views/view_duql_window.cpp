@@ -80,11 +80,7 @@ Status Applier::stage(const duql::PipelineTimeRange& t) {
         lines.push_back(dstd::fmt<"scan filter: {} (pushed)">(t.text));
         return {};
     }
-    auto condition = compile(t.condition, dstd::String(t.text), true);
-    if (!condition) return condition.error();
-    v_ = v_.filter(std::move(*condition));
-    lines.push_back(dstd::fmt<"filter after scan: {}">(t.text));
-    return {};
+    return filter_after_scan(t.condition, t.text);
 }
 
 Status Applier::stage(const duql::PipelineCallTree&) {
@@ -284,23 +280,25 @@ Status Applier::window_framed(WindowPasses& p, WinSpec s,
     return {};
 }
 
-dstd::Result<dstd::String> Applier::window_input(const duql::PipelineWinCall& c,
-                                                 std::size_t i) {
+dstd::Result<dstd::String> Applier::call_input(bool count_if, duql::TermRef arg,
+                                               dstd::StringView text,
+                                               std::size_t i) {
     dstd::String in;
-    if (c.fn == duql::WinFn::CountIf) {
+    if (count_if) {
         in = dstd::fmt<"__duql_in_{}">(i);
-        auto condition = compile(c.arg, dstd::String(c.text), true);
+        auto condition = compile(arg, dstd::String(text), true);
         if (!condition) return condition.error();
         if (auto done = with_column(
                 in,
                 dataframe::expr_select(
                     *condition, dataframe::expr_lit(std::int64_t{1}),
                     dataframe::expr_lit_null(dataframe::TypeId::Int64)),
-                dstd::String(c.text));
+                dstd::String(text));
             !done)
             return done.error();
-    } else if (c.arg) {
-        auto column = source({"", c.arg, c.text}, dstd::fmt<"__duql_in_{}">(i));
+    } else if (arg) {
+        auto column =
+            source({"", arg, dstd::String(text)}, dstd::fmt<"__duql_in_{}">(i));
         if (!column) return column.error();
         in = std::move(*column);
     }
@@ -321,7 +319,7 @@ Status Applier::window_arg(WindowPasses& p, const duql::PipelineWinCall& c,
 Status Applier::window_call(WindowPasses& p, const duql::PipelineWinCall& c,
                             std::size_t i) {
     const dataframe::DataType i64 = dataframe::scalar(dataframe::TypeId::Int64);
-    auto input = window_input(c, i);
+    auto input = call_input(c.fn == duql::WinFn::CountIf, c.arg, c.text, i);
     if (!input) return input.error();
     const dstd::String in = std::move(*input);
     const dstd::String tmp = dstd::fmt<"__duql_fill_{}">(i);
@@ -558,13 +556,8 @@ Status Applier::stage(const duql::PipelineWindow& w) {
     p.pos = pos;
     dstd::Vector<dstd::String> part;
     dstd::String keys_text;
-    for (std::size_t k = 0; k < w.keys.size(); ++k) {
-        auto column = source(w.keys[k], dstd::fmt<"__duql_part_{}">(k));
-        if (!column) return column.error();
-        part.push_back(std::move(*column));
-        if (!keys_text.empty()) keys_text += ", ";
-        keys_text += w.keys[k].text;
-    }
+    if (auto keyed = key_parts(w.keys, part, keys_text); !keyed)
+        return keyed.error();
     dstd::String ord = pos;
     dstd::String sort_text;
     if (!w.order.empty()) {

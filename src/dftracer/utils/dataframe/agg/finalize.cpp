@@ -89,12 +89,9 @@ Series flat_temporal(TypeId type, TimeUnit unit, dstd::StringView timezone,
     col->set_time_unit(unit);
     if (type == TypeId::Timestamp) col->set_timezone(timezone);
     const std::size_t bytes = buffer_bytes(type, n);
-    col->data = new_buffer(bytes);
-    if (bytes != 0) std::memcpy(writable(col->data), data, bytes);
+    col->data = copy_buffer(data, bytes);
     if (validity != nullptr) {
-        const std::size_t vbytes = static_cast<std::size_t>((n + 7) / 8);
-        col->validity = new_buffer(vbytes);
-        std::memcpy(writable(col->validity), validity, vbytes);
+        col->validity = copy_bitmap(validity, n);
         for (std::int64_t i = 0; i < n; ++i)
             if ((validity[i >> 3] & (1u << (i & 7))) == 0) ++col->null_count;
     }

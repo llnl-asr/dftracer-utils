@@ -33,6 +33,74 @@ static dstd::String create_temp_file(dstd::StringView content) {
     return dstd::String(path);
 }
 
+// Helper: open a path for reading and check that it opened.
+static dstd::File open_for_read(dstd::PathView path) {
+    auto opened = dstd::File::open(path, {});
+    REQUIRE(opened);
+    return std::move(*opened);
+}
+
+struct IovecPair {
+    struct iovec iov[2];
+
+    IovecPair(void* first, std::size_t first_size, void* second,
+              std::size_t second_size) {
+        iov[0].iov_base = first;
+        iov[0].iov_len = first_size;
+        iov[1].iov_base = second;
+        iov[1].iov_len = second_size;
+    }
+};
+
+static void check_pipe_holds_and_close(int (&pipefd)[2],
+                                       dstd::StringView data) {
+    char buf[128] = {};
+    ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+    CHECK(n == static_cast<ssize_t>(data.size()));
+    CHECK(dstd::String(buf, static_cast<std::size_t>(n)) == data);
+
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+}
+
+/// Writes `data` to the pipe end `fd` on the runtime and tells whether the
+/// whole of it went.
+static bool write_pipe_async(Runtime& rt, int fd, dstd::StringView data) {
+    std::atomic<bool> success{false};
+    auto body = [&]() -> coro::CoroTask<void> {
+        ssize_t n = co_await runtime::io::write(fd, data.data(), data.size());
+        if (n == static_cast<ssize_t>(data.size())) {
+            success.store(true);
+        }
+        co_return;
+    };
+    dftu_utils_test::ok(rt.block_on(body()));
+    return success.load();
+}
+
+/// Opens `path`, reads `length` bytes at offset 0 into `read_data` and closes
+/// it; `success` is set when the read and the close both went through.
+static coro::CoroTask<void> open_pread_close(dstd::CStringView path,
+                                             std::size_t length,
+                                             dstd::String& read_data,
+                                             std::atomic<bool>& success) {
+    ssize_t fd_result = co_await runtime::io::open(path.c_str(), O_RDONLY);
+    REQUIRE(fd_result >= 0);
+    int fd = static_cast<int>(fd_result);
+
+    char buf[128] = {};
+    ssize_t n = co_await runtime::io::pread(fd, buf, length, 0);
+    if (n == static_cast<ssize_t>(length)) {
+        read_data.assign(buf, static_cast<std::size_t>(n));
+    }
+
+    ssize_t close_result = co_await runtime::io::close(fd);
+    if (close_result == 0 && n == static_cast<ssize_t>(length)) {
+        success.store(true);
+    }
+    co_return;
+}
+
 // ============================================================================
 // Sync fallback tests (no executor), sequential runtime::io::read /
 // runtime::io::write
@@ -42,9 +110,8 @@ TEST_CASE("AsyncIO - sync fallback: read without executor") {
     dstd::String data = "Hello, async I/O world!";
     auto path = create_temp_file(data);
 
-    auto fd_file = dstd::File::open(path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    auto fd_file = open_for_read(path);
+    const int fd = fd_file.native_handle();
 
     // No executor -- falls back to synchronous ::read()
     char buf[64] = {};
@@ -101,9 +168,8 @@ TEST_CASE("AsyncIO - sync fallback: pread without executor") {
     dstd::String data = "Hello, positional I/O!";
     auto path = create_temp_file(data);
 
-    auto fd_file = dstd::File::open(path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    auto fd_file = open_for_read(path);
+    const int fd = fd_file.native_handle();
 
     // Read from offset 7
     char buf[64] = {};
@@ -157,14 +223,7 @@ TEST_CASE("AsyncIO - sync fallback: write to pipe (non-seekable fd)") {
     CHECK(awaitable.await_ready());
     CHECK(awaitable.result == static_cast<ssize_t>(data.size()));
 
-    // Read back from pipe
-    char buf[64] = {};
-    ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
-    CHECK(n == static_cast<ssize_t>(data.size()));
-    CHECK(dstd::String(buf, static_cast<std::size_t>(n)) == data);
-
-    ::close(pipefd[0]);
-    ::close(pipefd[1]);
+    check_pipe_holds_and_close(pipefd, data);
 }
 
 TEST_CASE("AsyncIO - sync fallback: read from pipe (non-seekable fd)") {
@@ -249,9 +308,8 @@ TEST_CASE("AsyncIO - sequential reads advance file position") {
     dstd::String data = "ABCDEFGHIJ";
     auto path = create_temp_file(data);
 
-    auto fd_file = dstd::File::open(path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    auto fd_file = open_for_read(path);
+    const int fd = fd_file.native_handle();
 
     // Two sequential reads should advance position
     char buf1[5] = {};
@@ -277,9 +335,8 @@ TEST_CASE("AsyncIO - pread does not change file position") {
     dstd::String data = "ABCDEFGHIJ";
     auto path = create_temp_file(data);
 
-    auto fd_file = dstd::File::open(path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    auto fd_file = open_for_read(path);
+    const int fd = fd_file.native_handle();
 
     // pread at offset 5
     char buf1[5] = {};
@@ -342,9 +399,8 @@ TEST_CASE("AsyncIO - async read with executor") {
     dstd::String read_data;
 
     auto body = [&]() -> coro::CoroTask<void> {
-        auto fd_file = dstd::File::open(path, {});
-        REQUIRE(fd_file);
-        const int fd = fd_file->native_handle();
+        auto fd_file = open_for_read(path);
+        const int fd = fd_file.native_handle();
 
         char buf[128] = {};
         ssize_t n = co_await runtime::io::pread(fd, buf, data.size(), 0);
@@ -395,9 +451,8 @@ TEST_CASE("AsyncIO - async write with executor") {
 
     // Read back and verify
     char buf[128] = {};
-    auto rfd_file = dstd::File::open(path, {});
-    REQUIRE(rfd_file);
-    const int rfd = rfd_file->native_handle();
+    auto rfd_file = open_for_read(path);
+    const int rfd = rfd_file.native_handle();
     ssize_t n = ::read(rfd, buf, sizeof(buf));
     CHECK(n == static_cast<ssize_t>(data.size()));
     CHECK(dstd::String(buf, static_cast<std::size_t>(n)) == data);
@@ -415,9 +470,8 @@ TEST_CASE("AsyncIO - async pread with executor") {
     dstd::String read_data;
 
     auto body = [&]() -> coro::CoroTask<void> {
-        auto fd_file = dstd::File::open(path, {});
-        REQUIRE(fd_file);
-        const int fd = fd_file->native_handle();
+        auto fd_file = open_for_read(path);
+        const int fd = fd_file.native_handle();
 
         // Read 5 bytes from offset 4
         char buf[16] = {};
@@ -470,9 +524,8 @@ TEST_CASE("AsyncIO - async pwrite with executor") {
 
     // Read back and verify
     char buf[64] = {};
-    auto rfd_file = dstd::File::open(path, {});
-    REQUIRE(rfd_file);
-    const int rfd = rfd_file->native_handle();
+    auto rfd_file = open_for_read(path);
+    const int rfd = rfd_file.native_handle();
     ssize_t n = ::read(rfd, buf, sizeof(buf));
     CHECK(n == static_cast<ssize_t>(initial.size()));
     CHECK(dstd::String(buf, static_cast<std::size_t>(n)) == "AAABBBAAAA");
@@ -487,28 +540,9 @@ TEST_CASE("AsyncIO - async write to pipe with executor") {
     Runtime rt(2);
 
     dstd::String data = "async pipe write";
-    std::atomic<bool> success{false};
+    CHECK(write_pipe_async(rt, pipefd[1], data));
 
-    auto body = [&]() -> coro::CoroTask<void> {
-        ssize_t n =
-            co_await runtime::io::write(pipefd[1], data.data(), data.size());
-        if (n == static_cast<ssize_t>(data.size())) {
-            success.store(true);
-        }
-        co_return;
-    };
-
-    dftu_utils_test::ok(rt.block_on(body()));
-    CHECK(success.load());
-
-    // Read back from pipe
-    char buf[64] = {};
-    ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
-    CHECK(n == static_cast<ssize_t>(data.size()));
-    CHECK(dstd::String(buf, static_cast<std::size_t>(n)) == data);
-
-    ::close(pipefd[0]);
-    ::close(pipefd[1]);
+    check_pipe_holds_and_close(pipefd, data);
 }
 
 TEST_CASE("AsyncIO - async open + pread + close lifecycle") {
@@ -521,21 +555,9 @@ TEST_CASE("AsyncIO - async open + pread + close lifecycle") {
     dstd::String read_data;
 
     auto body = [&]() -> coro::CoroTask<void> {
-        ssize_t fd_result = co_await runtime::io::open(path.c_str(), O_RDONLY);
-        REQUIRE(fd_result >= 0);
-        int fd = static_cast<int>(fd_result);
-
-        char buf[128] = {};
-        ssize_t n = co_await runtime::io::pread(fd, buf, data.size(), 0);
-        if (n == static_cast<ssize_t>(data.size())) {
-            read_data.assign(buf, static_cast<std::size_t>(n));
-        }
-
-        ssize_t close_result = co_await runtime::io::close(fd);
-        if (close_result == 0 && n == static_cast<ssize_t>(data.size())) {
-            success.store(true);
-        }
-
+        auto lifecycle =
+            open_pread_close(path, data.size(), read_data, success);
+        co_await lifecycle;
         co_return;
     };
 
@@ -663,9 +685,8 @@ TEST_CASE("AsyncIO - large pread with executor") {
     std::atomic<bool> success{false};
 
     auto body = [&]() -> coro::CoroTask<void> {
-        auto fd_file = dstd::File::open(path, {});
-        REQUIRE(fd_file);
-        const int fd = fd_file->native_handle();
+        auto fd_file = open_for_read(path);
+        const int fd = fd_file.native_handle();
 
         dstd::Vector<char> buf(SIZE);
         ssize_t n = co_await runtime::io::pread(fd, buf.data(), SIZE, 0);
@@ -705,21 +726,9 @@ static void run_lifecycle_on_backend(runtime::io::IoBackendType type,
         REQUIRE(backend != nullptr);
         backend_name = backend->name();
 
-        ssize_t fd_result = co_await runtime::io::open(path.c_str(), O_RDONLY);
-        REQUIRE(fd_result >= 0);
-        int fd = static_cast<int>(fd_result);
-
-        char buf[128] = {};
-        ssize_t n = co_await runtime::io::pread(fd, buf, data.size(), 0);
-        if (n == static_cast<ssize_t>(data.size())) {
-            read_data.assign(buf, static_cast<std::size_t>(n));
-        }
-
-        ssize_t close_result = co_await runtime::io::close(fd);
-        if (close_result == 0 && n == static_cast<ssize_t>(data.size())) {
-            success.store(true);
-        }
-
+        auto lifecycle =
+            open_pread_close(path, data.size(), read_data, success);
+        co_await lifecycle;
         co_return;
     };
 
@@ -741,28 +750,9 @@ static void run_pipe_write_on_backend(runtime::io::IoBackendType type,
     Runtime rt(ExecutorConfig{.thread_count = 2, .io_backend_type = type});
 
     dstd::String data = dstd::fmt<"pipe write on {}">(type_name);
-    std::atomic<bool> success{false};
+    CHECK(write_pipe_async(rt, pipefd[1], data));
 
-    auto body = [&]() -> coro::CoroTask<void> {
-        ssize_t n =
-            co_await runtime::io::write(pipefd[1], data.data(), data.size());
-        if (n == static_cast<ssize_t>(data.size())) {
-            success.store(true);
-        }
-        co_return;
-    };
-
-    dftu_utils_test::ok(rt.block_on(body()));
-    CHECK(success.load());
-
-    // Read back from pipe
-    char buf[128] = {};
-    ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
-    CHECK(n == static_cast<ssize_t>(data.size()));
-    CHECK(dstd::String(buf, static_cast<std::size_t>(n)) == data);
-
-    ::close(pipefd[0]);
-    ::close(pipefd[1]);
+    check_pipe_holds_and_close(pipefd, data);
 }
 
 TEST_CASE("AsyncIO - lifecycle on threadpool backend (forced)") {
@@ -821,11 +811,9 @@ TEST_CASE("AsyncIO - sync fallback: writev without executor") {
 
     dstd::String p1 = "Hello, ";
     dstd::String p2 = "World!";
-    struct iovec iov[2];
-    iov[0].iov_base = const_cast<char*>(p1.data());
-    iov[0].iov_len = p1.size();
-    iov[1].iov_base = const_cast<char*>(p2.data());
-    iov[1].iov_len = p2.size();
+    IovecPair iov_pair(const_cast<char*>(p1.data()), p1.size(),
+                       const_cast<char*>(p2.data()), p2.size());
+    struct iovec* iov = iov_pair.iov;
 
     auto awaitable = runtime::io::writev(fd, iov, 2);
     CHECK(awaitable.await_ready());
@@ -844,17 +832,13 @@ TEST_CASE("AsyncIO - sync fallback: readv without executor") {
     dstd::String data = "ABCDEFGHIJ";
     auto path = create_temp_file(data);
 
-    auto fd_file = dstd::File::open(path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    auto fd_file = open_for_read(path);
+    const int fd = fd_file.native_handle();
 
     char buf1[5] = {};
     char buf2[5] = {};
-    struct iovec iov[2];
-    iov[0].iov_base = buf1;
-    iov[0].iov_len = 5;
-    iov[1].iov_base = buf2;
-    iov[1].iov_len = 5;
+    IovecPair iov_pair(buf1, 5, buf2, 5);
+    struct iovec* iov = iov_pair.iov;
 
     auto awaitable = runtime::io::readv(fd, iov, 2);
     CHECK(awaitable.await_ready());
@@ -880,11 +864,9 @@ TEST_CASE("AsyncIO - sync fallback: pwritev without executor") {
 
     dstd::String p1 = "BB";
     dstd::String p2 = "CC";
-    struct iovec iov[2];
-    iov[0].iov_base = const_cast<char*>(p1.data());
-    iov[0].iov_len = p1.size();
-    iov[1].iov_base = const_cast<char*>(p2.data());
-    iov[1].iov_len = p2.size();
+    IovecPair iov_pair(const_cast<char*>(p1.data()), p1.size(),
+                       const_cast<char*>(p2.data()), p2.size());
+    struct iovec* iov = iov_pair.iov;
 
     auto awaitable = runtime::io::pwritev(fd, iov, 2, 3);
     CHECK(awaitable.await_ready());
@@ -902,17 +884,13 @@ TEST_CASE("AsyncIO - sync fallback: preadv without executor") {
     dstd::String data = "ABCDEFGHIJ";
     auto path = create_temp_file(data);
 
-    auto fd_file = dstd::File::open(path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    auto fd_file = open_for_read(path);
+    const int fd = fd_file.native_handle();
 
     char buf1[3] = {};
     char buf2[4] = {};
-    struct iovec iov[2];
-    iov[0].iov_base = buf1;
-    iov[0].iov_len = 3;
-    iov[1].iov_base = buf2;
-    iov[1].iov_len = 4;
+    IovecPair iov_pair(buf1, 3, buf2, 4);
+    struct iovec* iov = iov_pair.iov;
 
     auto awaitable = runtime::io::preadv(fd, iov, 2, 2);
     CHECK(awaitable.await_ready());
@@ -934,11 +912,9 @@ TEST_CASE("AsyncIO - writev to pipe (non-seekable fd)") {
 
     dstd::String p1 = "pipe ";
     dstd::String p2 = "scatter";
-    struct iovec iov[2];
-    iov[0].iov_base = const_cast<char*>(p1.data());
-    iov[0].iov_len = p1.size();
-    iov[1].iov_base = const_cast<char*>(p2.data());
-    iov[1].iov_len = p2.size();
+    IovecPair iov_pair(const_cast<char*>(p1.data()), p1.size(),
+                       const_cast<char*>(p2.data()), p2.size());
+    struct iovec* iov = iov_pair.iov;
 
     auto awaitable = runtime::io::writev(pipefd[1], iov, 2);
     CHECK(awaitable.await_ready());
@@ -960,9 +936,8 @@ TEST_CASE("AsyncIO - sync fallback: lseek without executor") {
     dstd::String data = "ABCDEFGHIJ";
     auto path = create_temp_file(data);
 
-    auto fd_file = dstd::File::open(path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    auto fd_file = open_for_read(path);
+    const int fd = fd_file.native_handle();
 
     // Seek to offset 5
     auto awaitable = runtime::io::lseek(fd, 5, SEEK_SET);
@@ -1007,9 +982,8 @@ TEST_CASE("AsyncIO - sync fallback: sendfile without executor") {
     dstd::String data = "sendfile test data for zero-copy";
     auto path = create_temp_file(data);
 
-    auto in_fd_file = dstd::File::open(path, {});
-    REQUIRE(in_fd_file);
-    const int in_fd = in_fd_file->native_handle();
+    auto in_fd_file = open_for_read(path);
+    const int in_fd = in_fd_file.native_handle();
 
     // Create output pipe to receive the data
     int pipefd[2];
@@ -1036,9 +1010,8 @@ TEST_CASE("AsyncIO - sendfile with offset") {
     dstd::String data = "0123456789ABCDEF";
     auto path = create_temp_file(data);
 
-    auto in_fd_file = dstd::File::open(path, {});
-    REQUIRE(in_fd_file);
-    const int in_fd = in_fd_file->native_handle();
+    auto in_fd_file = open_for_read(path);
+    const int in_fd = in_fd_file.native_handle();
 
     int pipefd[2];
     REQUIRE(::pipe(pipefd) == 0);
@@ -1126,9 +1099,8 @@ TEST_CASE("AsyncIO - async lseek + read with executor") {
     std::atomic<bool> success{false};
 
     auto body = [&]() -> coro::CoroTask<void> {
-        auto fd_file = dstd::File::open(path, {});
-        REQUIRE(fd_file);
-        const int fd = fd_file->native_handle();
+        auto fd_file = open_for_read(path);
+        const int fd = fd_file.native_handle();
 
         ssize_t pos = co_await runtime::io::lseek(fd, 5, SEEK_SET);
         REQUIRE(pos == 5);
@@ -1160,9 +1132,8 @@ TEST_CASE("AsyncIO - async sendfile with executor") {
     std::atomic<bool> success{false};
 
     auto body = [&]() -> coro::CoroTask<void> {
-        auto in_fd_file = dstd::File::open(path, {});
-        REQUIRE(in_fd_file);
-        const int in_fd = in_fd_file->native_handle();
+        auto in_fd_file = open_for_read(path);
+        const int in_fd = in_fd_file.native_handle();
 
         ssize_t n =
             co_await runtime::io::sendfile(pipefd[1], in_fd, 0, data.size());

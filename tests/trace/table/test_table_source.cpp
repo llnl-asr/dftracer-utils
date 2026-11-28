@@ -19,6 +19,7 @@
 #include <dftracer/utils/trace/table/table_source.h>
 #include <doctest/doctest.h>
 #include <testing_utilities.h>
+#include <trace/table/table_helpers.h>
 
 #include <algorithm>
 #include <cmath>
@@ -91,35 +92,7 @@ dstd::String table_text(dstd::StringView rows, std::size_t nrows) {
 }
 
 dstd::String gz(dstd::StringView text, std::size_t member_bytes) {
-    fileio::compress::GzipMemberCompressor comp(6);
-    dstd::String all;
-    for (std::size_t at = 0; at < text.size(); at += member_bytes) {
-        const auto piece = text.substr(at, member_bytes);
-        auto member = comp.compress_member(piece.data(), piece.size());
-        REQUIRE(member.has_value());
-        all.append(reinterpret_cast<const char*>(member->data()),
-                   member->size());
-    }
-    return all;
-}
-
-// Members that end at line ends, as the table writer cuts them.
-dstd::String gz_lines(dstd::StringView text, std::size_t member_bytes) {
-    fileio::compress::GzipMemberCompressor comp(6);
-    dstd::String all;
-    std::size_t at = 0;
-    while (at < text.size()) {
-        std::size_t end = std::min(text.size(), at + member_bytes);
-        const std::size_t nl = text.find('\n', end > 0 ? end - 1 : 0);
-        end = nl == dstd::StringView::npos ? text.size() : nl + 1;
-        const auto piece = text.substr(at, end - at);
-        auto member = comp.compress_member(piece.data(), piece.size());
-        REQUIRE(member.has_value());
-        all.append(reinterpret_cast<const char*>(member->data()),
-                   member->size());
-        at = end;
-    }
-    return all;
+    return table_helpers::gzip_members(text, member_bytes);
 }
 
 // gz_lines, with a file name and an unknown OS in the header of each member
@@ -150,8 +123,31 @@ dstd::String gz_lines_named(dstd::StringView text, std::size_t member_bytes,
     return all;
 }
 
+// Members that end at line ends, as the table writer cuts them.
+dstd::String gz_lines(dstd::StringView text, std::size_t member_bytes) {
+    return gz_lines_named(text, member_bytes, SIZE_MAX);
+}
+
 void put(dstd::StringView path, dstd::StringView text) {
     REQUIRE(dstd::fs::write_file(path, text).has_value());
+}
+
+dstd::String read_all_slabs(
+    dstd::PathView path, trace::table::detail::InflateStats* stats = nullptr) {
+    auto file = dstd::File::open(path, {});
+    REQUIRE(file.has_value());
+    auto size = file->size();
+    REQUIRE(size.has_value());
+    trace::table::detail::SlabReader reader(*file, *size, true, 128u << 10);
+    dstd::String got;
+    for (;;) {
+        auto next = default_runtime().block_on(reader.next());
+        REQUIRE(next.has_value());
+        if (next->size == 0) break;
+        got.append(next->text(), next->size);
+    }
+    if (stats != nullptr) *stats = reader.stats();
+    return got;
 }
 
 dstd::Result<dstd::Optional<dstd::SharedPtr<const dataframe::Source>>> open(
@@ -188,6 +184,16 @@ dstd::Vector<std::int64_t> ints(const DataFrame& df, std::size_t column) {
     for (std::int64_t i = 0; i < c.length(); ++i)
         out.push_back(c.values<std::int64_t>()[i]);
     return out;
+}
+
+DataFrame collect_slabs(
+    const dstd::SharedPtr<const dataframe::Source>& source) {
+    return collect(dataframe::LazyFrame::scan(source).memory_budget(16u << 20));
+}
+
+void check_numbered_rows(const DataFrame& frame, std::size_t n) {
+    CHECK(frame.num_rows() == static_cast<std::int64_t>(n));
+    CHECK(ints(frame, 0).back() == static_cast<std::int64_t>(n - 1));
 }
 
 }  // namespace
@@ -296,8 +302,7 @@ TEST_SUITE("trace::table source") {
             auto source = open_one(*path);
             reset_read_counters();
             DataFrame one = collect(dataframe::LazyFrame::scan(source));
-            DataFrame slabs = collect(
-                dataframe::LazyFrame::scan(source).memory_budget(16u << 20));
+            DataFrame slabs = collect_slabs(source);
             CHECK(read_counters().direct_files == 2);
             REQUIRE(slabs.num_rows() == static_cast<std::int64_t>(n));
             CHECK(slabs.columns[0].encoding() == dataframe::Encoding::Chunked);
@@ -327,13 +332,10 @@ TEST_SUITE("trace::table source") {
         const dstd::String empty = env.dir() + "/empty.pfw.gz";
         put(empty, gz(table_text("", 0), 40000));
         auto cut_source = open_one(cut_end);
-        DataFrame all = collect(
-            dataframe::LazyFrame::scan(cut_source).memory_budget(16u << 20));
-        CHECK(all.num_rows() == static_cast<std::int64_t>(n));
-        CHECK(ints(all, 0).back() == static_cast<std::int64_t>(n - 1));
+        DataFrame all = collect_slabs(cut_source);
+        check_numbered_rows(all, n);
         auto empty_source = open_one(empty);
-        DataFrame none = collect(
-            dataframe::LazyFrame::scan(empty_source).memory_budget(16u << 20));
+        DataFrame none = collect_slabs(empty_source);
         CHECK(none.num_rows() == 0);
         CHECK(none.columns.size() == 3);
     }
@@ -360,8 +362,7 @@ TEST_SUITE("trace::table source") {
             CAPTURE(*path);
             auto source = open_one(*path);
             reset_read_counters();
-            DataFrame got = collect(
-                dataframe::LazyFrame::scan(source).memory_budget(16u << 20));
+            DataFrame got = collect_slabs(source);
             CHECK(read_counters().direct_files == 1);
             CHECK(read_counters().streamed_files == 0);
             REQUIRE(got.num_rows() == static_cast<std::int64_t>(n));
@@ -386,22 +387,12 @@ TEST_SUITE("trace::table source") {
                         dstd::fmt<"\"v{}\"">(i * 31 % 977));
         const dstd::String path = env.dir() + "/one_named.pfw.gz";
         put(path, gz_lines_named(text, 32u << 10, 5, 6));
-        auto file = dstd::File::open(dstd::PathView(path), {});
-        REQUIRE(file.has_value());
-        auto size = file->size();
-        REQUIRE(size.has_value());
-        trace::table::detail::SlabReader reader(*file, *size, true, 128u << 10);
-        dstd::String got;
-        for (;;) {
-            auto next = default_runtime().block_on(reader.next());
-            REQUIRE(next.has_value());
-            if (next->size == 0) break;
-            got.append(next->text(), next->size);
-        }
+        trace::table::detail::InflateStats stats;
+        const dstd::String got = read_all_slabs(path, &stats);
         CHECK(got == text);
-        CHECK_FALSE(reader.stats().inflated_in_order);
-        CHECK(reader.stats().members_alone >= 1);
-        CHECK(reader.stats().members_in_parallel > 10);
+        CHECK_FALSE(stats.inflated_in_order);
+        CHECK(stats.members_alone >= 1);
+        CHECK(stats.members_in_parallel > 10);
     }
 
     TEST_CASE("an empty member is not the end of a slab read") {
@@ -419,18 +410,7 @@ TEST_SUITE("trace::table source") {
                                 empty->size());
         put(path, gz_lines(head, head.size()) + none +
                       gz_lines_named(rest, rest.size(), 0));
-        auto file = dstd::File::open(dstd::PathView(path), {});
-        REQUIRE(file.has_value());
-        auto size = file->size();
-        REQUIRE(size.has_value());
-        trace::table::detail::SlabReader reader(*file, *size, true, 128u << 10);
-        dstd::String got;
-        for (;;) {
-            auto next = default_runtime().block_on(reader.next());
-            REQUIRE(next.has_value());
-            if (next->size == 0) break;
-            got.append(next->text(), next->size);
-        }
+        const dstd::String got = read_all_slabs(path);
         CHECK(got == head + rest);
     }
 
@@ -499,10 +479,8 @@ TEST_SUITE("trace::table source") {
         const dstd::String path = env.dir() + "/named.pfw.gz";
         put(path, gz_lines_named(table_text(rows, n), 256u << 10, 6));
         auto source = open_one(path);
-        DataFrame all = collect(
-            dataframe::LazyFrame::scan(source).memory_budget(16u << 20));
-        CHECK(all.num_rows() == static_cast<std::int64_t>(n));
-        CHECK(ints(all, 0).back() == static_cast<std::int64_t>(n - 1));
+        DataFrame all = collect_slabs(source);
+        check_numbered_rows(all, n);
     }
 
     TEST_CASE("a parse error in a slab read names the row of the file") {

@@ -83,14 +83,11 @@ inline coro::AsyncGenerator<dstd::Result<Line>> async_streaming_gz_lines(
                         static_cast<const char*>(nl) - data);
                     // A line inside the member is yielded in place; only one
                     // cut by a member boundary is put together in line_buffer.
-                    dstd::StringView line(data + pos, nl_pos - pos);
-                    if (!line_buffer.empty()) {
-                        line_buffer.append(line);
-                        line = line_buffer;
-                    }
+                    const dstd::StringView line = complete_line(
+                        line_buffer,
+                        dstd::StringView(data + pos, nl_pos - pos));
                     current_line++;
-                    if ((start_line == 0 || current_line >= start_line) &&
-                        (end_line == 0 || current_line <= end_line)) {
+                    if (is_line_in_range(current_line, start_line, end_line)) {
                         co_yield dstd::Result<Line>(Line(line, current_line));
                     }
                     if (end_line > 0 && current_line >= end_line) {
@@ -107,8 +104,7 @@ inline coro::AsyncGenerator<dstd::Result<Line>> async_streaming_gz_lines(
         }
         if (!line_buffer.empty()) {
             current_line++;
-            if ((start_line == 0 || current_line >= start_line) &&
-                (end_line == 0 || current_line <= end_line)) {
+            if (is_line_in_range(current_line, start_line, end_line)) {
                 co_yield dstd::Result<Line>(
                     Line(dstd::StringView(line_buffer), current_line));
             }

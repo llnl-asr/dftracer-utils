@@ -32,6 +32,13 @@ void combine_value_ids(dstd::Vector<std::int32_t>& comb,
                        dstd::Span<const std::int32_t> next,
                        dstd::Vector<std::int64_t>& first);
 
+/// Folds key column number `c` of `n` rows into the composite ids `comb` and
+/// their first rows `first`. Returns true once every row has its own id, when
+/// the remaining columns cannot tell rows apart.
+bool add_value_ids_column(const dftu_series& col, std::size_t c, std::int64_t n,
+                          dstd::Vector<std::int32_t>& comb,
+                          dstd::Vector<std::int64_t>& first);
+
 }  // namespace dftracer::utils::dataframe
 
 #endif  // DFTRACER_UTILS_DATAFRAME_INTERNAL_VALUE_IDS_H

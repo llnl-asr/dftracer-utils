@@ -23,7 +23,7 @@ namespace dftracer::utils::trace::views::detail {
 /// (ts/dur/pid/tid/name/cat/ph), so a query the tier cannot key on still
 /// returns rows. `intern` must be the table fuse extracts events with, and must
 /// outlive the build_* calls.
-class IndexRecordsFold : public Fold {
+class IndexRecordsFold : public UnitlessFold {
    public:
     explicit IndexRecordsFold(const dftracer::utils::dstd::StringIntern& intern)
         : intern_(&intern) {}
@@ -55,9 +55,6 @@ class IndexRecordsFold : public Fold {
         }
         return {};
     }
-
-    void seal_unit(const ScanUnit&) override {}
-    void drop_unit(const ScanUnit&) override {}
 
     dstd::Result<void> merge(Fold& other) override {
         auto& o = static_cast<IndexRecordsFold&>(other);

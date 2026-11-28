@@ -25,6 +25,8 @@
 #include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
 #include <plugins/abi_c_consumers.h>
+#include <plugins/fold_pair.h>
+#include <plugins/slice_callbacks.h>
 #include <plugins/test_plugin_common.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -127,53 +129,13 @@ void reset_decls() {
     }
 }
 
-dftu_status make_empty_slice(dftu_ctx*, void*, void** out) {
-    *out = new int(0);
-    return DFTU_OK;
-}
-void destroy_empty_slice(void* slice) { delete static_cast<int*>(slice); }
-dftu_status no_merge(dftu_ctx*, void*, void*) { return DFTU_OK; }
-void no_destroy(void*) {}
-dftu_status no_finalize(dftu_ctx*, void*, const dftu_plugin_host*,
-                        dftu_task**) {
-    return DFTU_OK;
-}
-
-dftu_plugin make_bare_plugin() {
-    dftu_plugin p{};
-    p.struct_size = sizeof(p);
-    p.make_slice = make_empty_slice;
-    p.merge = no_merge;
-    p.on_finalize = no_finalize;
-    p.destroy_slice = destroy_empty_slice;
-    p.destroy = no_destroy;
-    return p;
-}
+using plugin_test::make_bare_plugin;
 
 // Two folds, alpha and beta, wired to one hub the way Plugins::run wires them.
-struct Scan {
-    dstd::StringIntern intern;
-    dftu_plugin pa = make_bare_plugin();
-    dftu_plugin pb = make_bare_plugin();
-    dstd::Optional<plugins::host::Plugins> set;
-    dstd::UniquePtr<PortHub> hub;
-    dstd::UniquePtr<PluginFold> alpha;
-    dstd::UniquePtr<PluginFold> beta;
-
-    Scan() {
-        auto built = plugins::host::build_injected_plugins_declaring(
-            {InjectedPlugin{&pa, "alpha", declare_alpha},
-             InjectedPlugin{&pb, "beta", declare_beta}});
-        REQUIRE(built.has_value());
-        set.emplace(std::move(*built));
-        hub = plugins::host::make_port_hub(*set);
-        alpha = dstd::make_unique<PluginFold>(&pa, intern);
-        beta = dstd::make_unique<PluginFold>(&pb, intern);
-        alpha->bind_ports(hub.get(), "alpha");
-        beta->bind_ports(hub.get(), "beta");
-    }
-    const dftu_plugin_host* a() { return &alpha->host(); }
-    const dftu_plugin_host* b() { return &beta->host(); }
+struct Scan : plugin_test::FoldPair {
+    Scan() : FoldPair("alpha", declare_alpha, "beta", declare_beta) {}
+    const dftu_plugin_host* a() { return &first->host(); }
+    const dftu_plugin_host* b() { return &second->host(); }
 };
 
 std::uint64_t open_channel(const dftu_plugin_host* h, const char* name) {
@@ -455,11 +417,18 @@ dftu_port_status g_last_send_status = DFTU_PORT_FULL;
 std::uint64_t g_received = 0;
 dftu_port_status g_end_status = DFTU_PORT_FULL;
 
+// Opens the plain channel `name`, with only the members in `mask` declared.
+dftu_status open_events(dftu_ctx* ctx, const dftu_plugin_host* host,
+                        const char* name, std::uint32_t mask,
+                        std::uint64_t* ch) {
+    return dftu_test_ports_open(ctx, host, name, mask, 0, DFTU_OVERFLOW_FAIL, 0,
+                                ch);
+}
+
 dftu_status send_values_on_finalize(dftu_ctx* ctx, void*,
                                     const dftu_plugin_host* host, dftu_task**) {
     std::uint64_t ch = 0;
-    dftu_status st = dftu_test_ports_open(ctx, host, "plugin.first.events", 0,
-                                          0, DFTU_OVERFLOW_FAIL, 0, &ch);
+    dftu_status st = open_events(ctx, host, "plugin.first.events", 0, &ch);
     if (st < 0) return st;
     for (std::uint64_t i = 0; i < G_SEND_COUNT; ++i) {
         st =
@@ -478,8 +447,7 @@ dftu_status count_until_closed_on_finalize(dftu_ctx* ctx, void*,
                                            const dftu_plugin_host* host,
                                            dftu_task**) {
     std::uint64_t ch = 0;
-    dftu_status st = dftu_test_ports_open(ctx, host, "plugin.first.events", 0,
-                                          0, DFTU_OVERFLOW_FAIL, 0, &ch);
+    dftu_status st = open_events(ctx, host, "plugin.first.events", 0, &ch);
     if (st < 0) return st;
     for (;;) {
         Got got;
@@ -493,27 +461,44 @@ dftu_status count_until_closed_on_finalize(dftu_ctx* ctx, void*,
 
 dftu_status declare_first_sender(dftu_ctx* ctx, const dftu_plugin_host* host) {
     std::uint64_t ch = 0;
-    return dftu_test_ports_open(ctx, host, "events", SENDS, 0,
-                                DFTU_OVERFLOW_FAIL, 0, &ch);
+    return open_events(ctx, host, "events", SENDS, &ch);
 }
 
 dftu_status declare_second_sender(dftu_ctx* ctx, const dftu_plugin_host* host) {
     std::uint64_t ch = 0;
-    return dftu_test_ports_open(ctx, host, "plugin.first.events", SENDS, 0,
-                                DFTU_OVERFLOW_FAIL, 0, &ch);
+    return open_events(ctx, host, "plugin.first.events", SENDS, &ch);
 }
 
 dftu_status declare_counting_receiver(dftu_ctx* ctx,
                                       const dftu_plugin_host* host) {
     std::uint64_t ch = 0;
-    return dftu_test_ports_open(ctx, host, "plugin.first.events", RECEIVES, 0,
-                                DFTU_OVERFLOW_FAIL, 0, &ch);
+    return open_events(ctx, host, "plugin.first.events", RECEIVES, &ch);
 }
 
 void reset_end_state() {
     g_last_send_status = DFTU_PORT_FULL;
     g_received = 0;
     g_end_status = DFTU_PORT_FULL;
+}
+
+// A run of `set` over `file`, with the error message of a failed run.
+dstd::String run_message(const plugins::host::Plugins& set,
+                         const trace::views::ViewFile& file,
+                         dstd::StringView tag) {
+    dstd::String message;
+    dstd::Vector<trace::views::ViewFile> files;
+    files.push_back(file);
+    const trace::views::View view = trace::views::View::from_files(files);
+    const plugins::host::Plugins* planned = &set;
+    Runtime rt(2);
+    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
+        auto body = run_for_message(planned, &view, &message);
+        co_await body;
+        co_return;
+    });
+    dftu_utils_test::ok(rt.submit(std::move(task), tag).wait());
+    rt.shutdown();
+    return message;
 }
 
 // A run of `plugins` over a 40 line trace, with the error message of a failed
@@ -525,45 +510,62 @@ dstd::String run_plugins_message(dstd::Vector<InjectedPlugin> plugins) {
     auto set =
         plugins::host::build_injected_plugins_declaring(std::move(plugins));
     REQUIRE(set.has_value());
-    dstd::String message;
-    dstd::Vector<trace::views::ViewFile> files;
-    files.push_back(file);
-    const trace::views::View view = trace::views::View::from_files(files);
-    const plugins::host::Plugins* planned = &*set;
-    Runtime rt(2);
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        auto body = run_for_message(planned, &view, &message);
-        co_await body;
-        co_return;
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), "ports-senders").wait());
-    rt.shutdown();
-    return message;
+    return run_message(*set, file, "ports-senders");
 }
+
+// What one of two plugins does: its batch and finalize callbacks (null keeps
+// the bare plugin's) and what it declares.
+struct Hooks {
+    decltype(dftu_plugin::on_batch) on_batch;
+    decltype(dftu_plugin::on_finalize) on_finalize;
+    dftu_status (*declare)(dftu_ctx*, const dftu_plugin_host*);
+};
+
+// A receiver and a sender plugin built into a set, the sender listed first
+// when `sender_first`.
+struct SenderReceiver {
+    dftu_plugin receiver = make_bare_plugin();
+    dftu_plugin sender = make_bare_plugin();
+    dstd::Optional<plugins::host::Plugins> set;
+
+    SenderReceiver(const Hooks& r, const Hooks& s, bool sender_first) {
+        receiver.on_batch = r.on_batch;
+        if (r.on_finalize) receiver.on_finalize = r.on_finalize;
+        sender.on_batch = s.on_batch;
+        if (s.on_finalize) sender.on_finalize = s.on_finalize;
+        InjectedPlugin rp{&receiver, "receiver", r.declare};
+        InjectedPlugin sp{&sender, "sender", s.declare};
+        dstd::Vector<InjectedPlugin> plugins;
+        plugins.push_back(sender_first ? sp : rp);
+        plugins.push_back(sender_first ? rp : sp);
+        auto built =
+            plugins::host::build_injected_plugins_declaring(std::move(plugins));
+        REQUIRE(built.has_value());
+        set.emplace(std::move(*built));
+    }
+};
+
+// A 40 line trace, indexed.
+struct IndexedTrace {
+    dftu_utils_test::TestEnvironment env{40};
+    trace::views::ViewFile file{
+        test_plugin_common::index_trace(make_trace(env, 40))};
+};
 
 }  // namespace
 
 TEST_SUITE("plugin ports: run") {
     TEST_CASE(
         "Plugins::run wires the hub, so a reader gets what an owner sent") {
-        dftu_utils_test::TestEnvironment env(40);
-        trace::views::ViewFile file =
-            test_plugin_common::index_trace(make_trace(env, 40));
-
-        dftu_plugin receiver = make_bare_plugin();
-        receiver.on_batch = quiet_on_batch;
-        receiver.on_finalize = receiver_on_finalize;
-        dftu_plugin sender = make_bare_plugin();
-        sender.on_batch = sender_on_batch;
-        auto set = plugins::host::build_injected_plugins_declaring(
-            {InjectedPlugin{&receiver, "receiver", declare_receiver},
-             InjectedPlugin{&sender, "sender", declare_sender}});
-        REQUIRE(set.has_value());
+        IndexedTrace tr;
+        SenderReceiver pair(
+            {quiet_on_batch, receiver_on_finalize, declare_receiver},
+            {sender_on_batch, nullptr, declare_sender}, false);
 
         g_recv_len = 0;
         g_recv_status = DFTU_PORT_FULL;
         test_plugin_common::run_set(
-            *set, trace::views::View::from_files({file}), "ports-run");
+            *pair.set, trace::views::View::from_files({tr.file}), "ports-run");
         CHECK(g_recv_status == DFTU_PORT_OK);
         CHECK(g_recv_len == 8);
     }
@@ -802,7 +804,7 @@ TEST_SUITE("plugin ports: latest and batch ports") {
         CHECK(st == DFTU_PORT_CLOSED);
 
         trace::views::detail::FoldPortBus bus;
-        scan.alpha->bind_port_bus(&bus);
+        scan.first->bind_port_bus(&bus);
         REQUIRE(dftu_test_ports_try_consume(c.get(), scan.a(), key, buf,
                                             sizeof buf, &len, &st) == DFTU_OK);
         CHECK(st == DFTU_PORT_NOT_READY);
@@ -823,7 +825,7 @@ TEST_SUITE("plugin ports: latest and batch ports") {
                     c.get(), scan.a(), key + 1, big.data(),
                     static_cast<std::uint32_t>(big.size()), &st) == DFTU_OK);
         CHECK(st == DFTU_PORT_FULL);
-        scan.alpha->bind_port_bus(nullptr);
+        scan.first->bind_port_bus(nullptr);
     }
 }
 
@@ -1077,26 +1079,17 @@ TEST_SUITE("plugin ports: plan-time rules") {
 
 TEST_SUITE("plugin ports: scan end and batch callbacks") {
     TEST_CASE("an attached scan closes its channels when it ends") {
-        dftu_utils_test::TestEnvironment env(40);
-        trace::views::ViewFile file =
-            test_plugin_common::index_trace(make_trace(env, 40));
-
-        dftu_plugin receiver = make_bare_plugin();
-        receiver.on_batch = quiet_on_batch;
-        receiver.on_finalize = bg_receiver_on_finalize;
-        dftu_plugin sender = make_bare_plugin();
-        sender.on_batch = quiet_on_batch;
-        auto set = plugins::host::build_injected_plugins_declaring(
-            {InjectedPlugin{&receiver, "receiver", declare_receiver},
-             InjectedPlugin{&sender, "sender", declare_sender}});
-        REQUIRE(set.has_value());
+        IndexedTrace tr;
+        SenderReceiver pair(
+            {quiet_on_batch, bg_receiver_on_finalize, declare_receiver},
+            {quiet_on_batch, nullptr, declare_sender}, false);
 
         g_bg_done.store(false);
         g_bg_status = DFTU_PORT_FULL;
         dstd::Vector<trace::views::ViewFile> files;
-        files.push_back(file);
+        files.push_back(tr.file);
         trace::views::View base = trace::views::View::from_files(files);
-        const plugins::host::Plugins* attached = &*set;
+        const plugins::host::Plugins* attached = &*pair.set;
         auto branch = [attached](trace::views::ViewSession& session) {
             return attach_and_wait(*attached, session);
         };
@@ -1122,76 +1115,35 @@ TEST_SUITE("plugin ports: scan end and batch callbacks") {
 
     TEST_CASE(
         "a Block send from on_batch fails at once and names the channel") {
-        dftu_utils_test::TestEnvironment env(40);
-        trace::views::ViewFile file =
-            test_plugin_common::index_trace(make_trace(env, 40));
+        IndexedTrace tr;
+        SenderReceiver pair(
+            {quiet_on_batch, nullptr, block_declare_receiver},
+            {block_sender_on_batch, nullptr, block_declare_sender}, true);
 
-        dftu_plugin receiver = make_bare_plugin();
-        receiver.on_batch = quiet_on_batch;
-        dftu_plugin sender = make_bare_plugin();
-        sender.on_batch = block_sender_on_batch;
-        auto set = plugins::host::build_injected_plugins_declaring(
-            {InjectedPlugin{&sender, "sender", block_declare_sender},
-             InjectedPlugin{&receiver, "receiver", block_declare_receiver}});
-        REQUIRE(set.has_value());
-
-        dstd::String message;
-        dstd::Vector<trace::views::ViewFile> files;
-        files.push_back(file);
-        const trace::views::View view = trace::views::View::from_files(files);
-        const plugins::host::Plugins* planned = &*set;
-        Runtime rt(2);
-        auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-            auto body = run_for_message(planned, &view, &message);
-            co_await body;
-            co_return;
-        });
-        dftu_utils_test::ok(rt.submit(std::move(task), "ports-block").wait());
-        rt.shutdown();
+        const dstd::String message =
+            run_message(*pair.set, tr.file, "ports-block");
         CHECK(message.find("plugin.sender.q") != dstd::String::npos);
         CHECK(message.find("on_batch") != dstd::String::npos);
     }
 
     TEST_CASE("a Block send from a state update fails and names the channel") {
-        dftu_utils_test::TestEnvironment env(40);
-        trace::views::ViewFile file =
-            test_plugin_common::index_trace(make_trace(env, 40));
-
-        dftu_plugin sender = make_bare_plugin();
-        sender.on_batch = keep_host_on_batch;
-        dftu_plugin receiver = make_bare_plugin();
-        receiver.on_batch = quiet_on_batch;
-        auto set = plugins::host::build_injected_plugins_declaring(
-            {InjectedPlugin{&sender, "sender", block_declare_sender},
-             InjectedPlugin{&receiver, "receiver", state_declare_receiver}});
-        REQUIRE(set.has_value());
+        IndexedTrace tr;
+        SenderReceiver pair({quiet_on_batch, nullptr, state_declare_receiver},
+                            {keep_host_on_batch, nullptr, block_declare_sender},
+                            true);
 
         g_kept_host = nullptr;
-        dstd::String message;
-        dstd::Vector<trace::views::ViewFile> files;
-        files.push_back(file);
-        const trace::views::View view = trace::views::View::from_files(files);
-        const plugins::host::Plugins* planned = &*set;
-        Runtime rt(2);
-        auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-            auto body = run_for_message(planned, &view, &message);
-            co_await body;
-            co_return;
-        });
-        dftu_utils_test::ok(rt.submit(std::move(task), "ports-state").wait());
-        rt.shutdown();
+        const dstd::String message =
+            run_message(*pair.set, tr.file, "ports-state");
         g_kept_host = nullptr;
         CHECK(message.find("plugin.sender.q") != dstd::String::npos);
     }
 
     TEST_CASE("a Block sender listed after its receiver runs first") {
-        dftu_plugin receiver = make_bare_plugin();
-        dftu_plugin sender = make_bare_plugin();
-        auto set = plugins::host::build_injected_plugins_declaring(
-            {InjectedPlugin{&receiver, "receiver", block_declare_receiver},
-             InjectedPlugin{&sender, "sender", block_declare_sender}});
-        REQUIRE(set.has_value());
-        const dstd::Vector<std::size_t> order = plugins::host::fold_order(*set);
+        SenderReceiver pair({nullptr, nullptr, block_declare_receiver},
+                            {nullptr, nullptr, block_declare_sender}, false);
+        const dstd::Vector<std::size_t> order =
+            plugins::host::fold_order(*pair.set);
         REQUIRE(order.size() == 2);
         CHECK(order[0] == 1);
         CHECK(order[1] == 0);

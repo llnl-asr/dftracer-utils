@@ -68,21 +68,6 @@ int cmp_code(CompareOp op) {
     return DFTU_CMP_EQ;
 }
 
-dftu_scalar numeric_scalar(const LiteralValue& v) {
-    dftu_scalar s{};
-    if (const auto* pi = std::get_if<std::int64_t>(&v)) {
-        s.kind = DFTU_SCALAR_TAG_I64;
-        s.value.i = *pi;
-    } else if (const auto* pu = std::get_if<std::uint64_t>(&v)) {
-        s.kind = DFTU_SCALAR_TAG_U64;
-        s.value.u = *pu;
-    } else {
-        s.kind = DFTU_SCALAR_TAG_F64;
-        s.value.d = std::get<double>(v);
-    }
-    return s;
-}
-
 Series negate(Series s) { return Series{dftu_series_logical_not(s.handle())}; }
 
 // A type mismatch is UNKNOWN on every row, as in the row evaluator.
@@ -114,7 +99,7 @@ dstd::Result<Series> compare_mask(const Series& col, CompareOp op,
     }
     Series m{dftu_series_compare(col.handle(),
                                  static_cast<dftu_cmp_op>(cmp_code(op)),
-                                 numeric_scalar(v))};
+                                 number_scalar(v).value())};
     if (!m.handle())
         return unsupported("no comparison kernel for the column type");
     return m;
@@ -192,6 +177,19 @@ dstd::Result<Series> leaf_mask(const duql::detail::ExprLeaf& leaf,
 }
 
 dstd::Result<Series> lower(const duql::detail::QueryNode& node,
+                           const DataFrame& b);
+
+dstd::Result<Series> lower_logical(const duql::detail::QueryNode& left,
+                                   const duql::detail::QueryNode& right,
+                                   const DataFrame& b, dftu_logical_op op) {
+    dstd::Result<Series> a = lower(left, b);
+    if (!a) return a.error();
+    dstd::Result<Series> c = lower(right, b);
+    if (!c) return c.error();
+    return Series{dftu_series_logical(a->handle(), c->handle(), op)};
+}
+
+dstd::Result<Series> lower(const duql::detail::QueryNode& node,
                            const DataFrame& b) {
     return std::visit(
         [&](const auto& n) -> dstd::Result<Series> {
@@ -222,19 +220,9 @@ dstd::Result<Series> lower(const duql::detail::QueryNode& node,
                                          : std::move(*m);
                     });
             } else if constexpr (std::is_same_v<T, duql::detail::AndNode>) {
-                dstd::Result<Series> a = lower(*n.left, b);
-                if (!a) return a.error();
-                dstd::Result<Series> c = lower(*n.right, b);
-                if (!c) return c.error();
-                return Series{dftu_series_logical(a->handle(), c->handle(),
-                                                  DFTU_LOGICAL_AND)};
+                return lower_logical(*n.left, *n.right, b, DFTU_LOGICAL_AND);
             } else if constexpr (std::is_same_v<T, duql::detail::OrNode>) {
-                dstd::Result<Series> a = lower(*n.left, b);
-                if (!a) return a.error();
-                dstd::Result<Series> c = lower(*n.right, b);
-                if (!c) return c.error();
-                return Series{dftu_series_logical(a->handle(), c->handle(),
-                                                  DFTU_LOGICAL_OR)};
+                return lower_logical(*n.left, *n.right, b, DFTU_LOGICAL_OR);
             } else if constexpr (std::is_same_v<T, duql::detail::NotNode>) {
                 dstd::Result<Series> operand = lower(*n.operand, b);
                 if (!operand) return operand.error();
@@ -247,6 +235,23 @@ dstd::Result<Series> lower(const duql::detail::QueryNode& node,
 }
 
 }  // namespace
+
+dstd::Optional<dftu_scalar> number_scalar(const LiteralValue& v) {
+    dftu_scalar s{};
+    if (const auto* i = std::get_if<std::int64_t>(&v)) {
+        s.kind = DFTU_SCALAR_TAG_I64;
+        s.value.i = *i;
+    } else if (const auto* u = std::get_if<std::uint64_t>(&v)) {
+        s.kind = DFTU_SCALAR_TAG_U64;
+        s.value.u = *u;
+    } else if (const auto* d = std::get_if<double>(&v)) {
+        s.kind = DFTU_SCALAR_TAG_F64;
+        s.value.d = *d;
+    } else {
+        return dstd::nullopt;
+    }
+    return s;
+}
 
 // An UNKNOWN row keeps its null and stores data 0, so a selection over the data
 // bits keeps only TRUE rows. The data buffer is replaced, not written, because

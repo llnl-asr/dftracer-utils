@@ -384,34 +384,28 @@ extern "C" char* dftu_canon(const char* p) {
     return fn(p);
 }
 
+#define DFTU_OPEN_BODY(type, sym, p, flags, ...) \
+    const int fail = -1;                         \
+    DFTU_NEXT(type, sym)                         \
+    va_list ap;                                  \
+    va_start(ap, flags);                         \
+    const mode_t mode = fetch_mode(flags, ap);   \
+    va_end(ap);                                  \
+    record(CallClass::Open, p);                  \
+    const int opened = fn(__VA_ARGS__, mode);    \
+    track_open(opened, p);                       \
+    return opened;
+
 #define DFTU_OPEN_HOOK(hook, sym)                                    \
     extern "C" int hook(const char* p, int flags, ...) __asm__(sym); \
     extern "C" int hook(const char* p, int flags, ...) {             \
-        const int fail = -1;                                         \
-        DFTU_NEXT(OpenFn, sym)                                       \
-        va_list ap;                                                  \
-        va_start(ap, flags);                                         \
-        const mode_t mode = fetch_mode(flags, ap);                   \
-        va_end(ap);                                                  \
-        record(CallClass::Open, p);                                  \
-        const int opened = fn(p, flags, mode);                       \
-        track_open(opened, p);                                       \
-        return opened;                                               \
+        DFTU_OPEN_BODY(OpenFn, sym, p, flags, p, flags)              \
     }
 
 #define DFTU_OPENAT_HOOK(hook, sym)                                          \
     extern "C" int hook(int fd, const char* p, int flags, ...) __asm__(sym); \
     extern "C" int hook(int fd, const char* p, int flags, ...) {             \
-        const int fail = -1;                                                 \
-        DFTU_NEXT(OpenAtFn, sym)                                             \
-        va_list ap;                                                          \
-        va_start(ap, flags);                                                 \
-        const mode_t mode = fetch_mode(flags, ap);                           \
-        va_end(ap);                                                          \
-        record(CallClass::Open, p);                                          \
-        const int opened = fn(fd, p, flags, mode);                           \
-        track_open(opened, p);                                               \
-        return opened;                                                       \
+        DFTU_OPEN_BODY(OpenAtFn, sym, p, flags, fd, p, flags)                \
     }
 
 DFTU_OPEN_HOOK(dftu_open, "open")

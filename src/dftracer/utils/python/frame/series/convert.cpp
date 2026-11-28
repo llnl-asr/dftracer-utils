@@ -1072,6 +1072,22 @@ PyObject* Series_item_unlabelled(PyObject* self, PyObject* arg) {
 
 namespace {
 
+// One value per item: a None clears its validity bit, any other item goes
+// through `convert(item, value)`, which returns false with a Python error set.
+template <class T, class Convert>
+bool fill_values(PyObject** items, Py_ssize_t n, Bits& bits,
+                 dftracer::utils::dstd::Vector<T>& data, Convert convert) {
+    data.assign(static_cast<std::size_t>(n), T{});
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        if (items[i] == Py_None) {
+            clear_bit(bits, static_cast<std::size_t>(i));
+            continue;
+        }
+        if (!convert(items[i], data[static_cast<std::size_t>(i)])) return false;
+    }
+    return true;
+}
+
 PyObject* build_plain(PyObject** items, Py_ssize_t n, Bits& bits, bool any_bool,
                       bool any_int, bool any_float, bool any_str,
                       bool any_bytes, bool any_big) {
@@ -1089,46 +1105,29 @@ PyObject* build_plain(PyObject** items, Py_ssize_t n, Bits& bits, bool any_bool,
         }
         out = Series::flat(TypeId::Bool, packed.data(), n, bits.data());
     } else if (any_float) {
-        dftracer::utils::dstd::Vector<double> data(static_cast<std::size_t>(n),
-                                                   0.0);
-        for (Py_ssize_t i = 0; i < n; ++i) {
-            if (items[i] == Py_None) {
-                clear_bit(bits, static_cast<std::size_t>(i));
-                continue;
-            }
-            const double x = PyFloat_AsDouble(items[i]);
-            if (x == -1.0 && PyErr_Occurred()) {
-                return nullptr;
-            }
-            data[static_cast<std::size_t>(i)] = x;
-        }
+        dftracer::utils::dstd::Vector<double> data;
+        if (!fill_values(items, n, bits, data, [](PyObject* v, double& x) {
+                x = PyFloat_AsDouble(v);
+                return !(x == -1.0 && PyErr_Occurred());
+            }))
+            return nullptr;
         out = Series::flat(TypeId::Float64, data.data(), n, bits.data());
     } else if (any_int) {
         if (any_big) {
-            dftracer::utils::dstd::Vector<std::uint64_t> data(
-                static_cast<std::size_t>(n), 0);
-            for (Py_ssize_t i = 0; i < n; ++i) {
-                if (items[i] == Py_None) {
-                    clear_bit(bits, static_cast<std::size_t>(i));
-                    continue;
-                }
-                data[static_cast<std::size_t>(i)] =
-                    PyLong_AsUnsignedLongLong(items[i]);
-                if (PyErr_Occurred()) {
-                    return nullptr;
-                }
-            }
+            dftracer::utils::dstd::Vector<std::uint64_t> data;
+            if (!fill_values(items, n, bits, data,
+                             [](PyObject* v, std::uint64_t& x) {
+                                 x = PyLong_AsUnsignedLongLong(v);
+                                 return !PyErr_Occurred();
+                             }))
+                return nullptr;
             out = Series::flat(TypeId::Uint64, data.data(), n, bits.data());
         } else {
-            dftracer::utils::dstd::Vector<std::int64_t> data(
-                static_cast<std::size_t>(n), 0);
-            for (Py_ssize_t i = 0; i < n; ++i) {
-                if (items[i] == Py_None) {
-                    clear_bit(bits, static_cast<std::size_t>(i));
-                    continue;
-                }
-                data[static_cast<std::size_t>(i)] = PyLong_AsLongLong(items[i]);
-            }
+            dftracer::utils::dstd::Vector<std::int64_t> data;
+            fill_values(items, n, bits, data, [](PyObject* v, std::int64_t& x) {
+                x = PyLong_AsLongLong(v);
+                return true;
+            });
             out = Series::flat(TypeId::Int64, data.data(), n, bits.data());
         }
     } else if (any_str || any_bytes) {
@@ -1305,61 +1304,47 @@ PyObject* build_datetimes(PyObject** items, Py_ssize_t n, Bits& bits) {
 }
 
 PyObject* build_dates(PyObject** items, Py_ssize_t n, Bits& bits) {
-    dftracer::utils::dstd::Vector<std::int32_t> days(
-        static_cast<std::size_t>(n), 0);
-    for (Py_ssize_t i = 0; i < n; ++i) {
-        if (items[i] == Py_None) {
-            clear_bit(bits, static_cast<std::size_t>(i));
-            continue;
-        }
-        days[static_cast<std::size_t>(i)] =
-            static_cast<std::int32_t>(common::days_from_civil(
-                PyDateTime_GET_YEAR(items[i]), PyDateTime_GET_MONTH(items[i]),
-                PyDateTime_GET_DAY(items[i])));
-    }
+    dftracer::utils::dstd::Vector<std::int32_t> days;
+    fill_values(items, n, bits, days, [](PyObject* v, std::int32_t& x) {
+        x = static_cast<std::int32_t>(common::days_from_civil(
+            PyDateTime_GET_YEAR(v), PyDateTime_GET_MONTH(v),
+            PyDateTime_GET_DAY(v)));
+        return true;
+    });
     Series base = Series::flat(TypeId::Int32, days.data(), n, bits.data());
     return make_series(retype_series(base, TypeId::Date32,
                                      dataframe::TimeUnit::Micro, "", 0, 0, 0));
 }
 
 PyObject* build_times(PyObject** items, Py_ssize_t n, Bits& bits) {
-    dftracer::utils::dstd::Vector<std::int64_t> micros(
-        static_cast<std::size_t>(n), 0);
-    for (Py_ssize_t i = 0; i < n; ++i) {
-        PyObject* v = items[i];
-        if (v == Py_None) {
-            clear_bit(bits, static_cast<std::size_t>(i));
-            continue;
-        }
-        if (reinterpret_cast<PyDateTime_Time*>(v)->hastzinfo)
-            return bad_value("timezone-aware times are not supported");
-        micros[static_cast<std::size_t>(i)] =
-            (PyDateTime_TIME_GET_HOUR(v) * 3600LL +
-             PyDateTime_TIME_GET_MINUTE(v) * 60LL +
-             PyDateTime_TIME_GET_SECOND(v)) *
-                1'000'000LL +
-            PyDateTime_TIME_GET_MICROSECOND(v);
-    }
+    dftracer::utils::dstd::Vector<std::int64_t> micros;
+    if (!fill_values(items, n, bits, micros, [](PyObject* v, std::int64_t& x) {
+            if (reinterpret_cast<PyDateTime_Time*>(v)->hastzinfo) {
+                bad_value("timezone-aware times are not supported");
+                return false;
+            }
+            x = (PyDateTime_TIME_GET_HOUR(v) * 3600LL +
+                 PyDateTime_TIME_GET_MINUTE(v) * 60LL +
+                 PyDateTime_TIME_GET_SECOND(v)) *
+                    1'000'000LL +
+                PyDateTime_TIME_GET_MICROSECOND(v);
+            return true;
+        }))
+        return nullptr;
     Series base = Series::flat_i64(micros.data(), n, bits.data());
     return make_series(retype_series(base, TypeId::Time64,
                                      dataframe::TimeUnit::Micro, "", 0, 0, 0));
 }
 
 PyObject* build_deltas(PyObject** items, Py_ssize_t n, Bits& bits) {
-    dftracer::utils::dstd::Vector<std::int64_t> micros(
-        static_cast<std::size_t>(n), 0);
-    for (Py_ssize_t i = 0; i < n; ++i) {
-        PyObject* v = items[i];
-        if (v == Py_None) {
-            clear_bit(bits, static_cast<std::size_t>(i));
-            continue;
-        }
-        micros[static_cast<std::size_t>(i)] =
-            (static_cast<std::int64_t>(PyDateTime_DELTA_GET_DAYS(v)) * 86400 +
+    dftracer::utils::dstd::Vector<std::int64_t> micros;
+    fill_values(items, n, bits, micros, [](PyObject* v, std::int64_t& x) {
+        x = (static_cast<std::int64_t>(PyDateTime_DELTA_GET_DAYS(v)) * 86400 +
              PyDateTime_DELTA_GET_SECONDS(v)) *
                 1'000'000LL +
             PyDateTime_DELTA_GET_MICROSECONDS(v);
-    }
+        return true;
+    });
     Series base = Series::flat_i64(micros.data(), n, bits.data());
     return make_series(retype_series(base, TypeId::Duration,
                                      dataframe::TimeUnit::Micro, "", 0, 0, 0));

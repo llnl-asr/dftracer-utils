@@ -18,24 +18,16 @@ namespace {
 // every field an expression leaf reads.
 template <class Fn>
 void for_each_field(const detail::QueryNode& node, Fn&& fn) {
-    std::visit(
-        [&fn](auto&& n) {
-            using T = std::decay_t<decltype(n)>;
-            if constexpr (std::is_same_v<T, detail::AndNode> ||
-                          std::is_same_v<T, detail::OrNode>) {
-                for_each_field(*n.left, fn);
-                for_each_field(*n.right, fn);
-            } else if constexpr (std::is_same_v<T, detail::NotNode>) {
-                for_each_field(*n.operand, fn);
-            } else if constexpr (std::is_same_v<T, detail::ExprLeaf>) {
-                for_each_term_field(*n.term, [&fn](const TField& f) {
-                    fn(dstd::StringView(f.base), false);
-                });
-            } else {
-                fn(dstd::StringView(n.field.path), n.field.any);
-            }
-        },
-        node.data);
+    for_each_leaf(node, [&fn](const auto& n) {
+        using T = std::decay_t<decltype(n)>;
+        if constexpr (std::is_same_v<T, detail::ExprLeaf>) {
+            for_each_term_field(*n.term, [&fn](const TField& f) {
+                fn(dstd::StringView(f.base), false);
+            });
+        } else {
+            fn(dstd::StringView(n.field.path), n.field.any);
+        }
+    });
 }
 
 }  // namespace

@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -24,6 +25,24 @@ constexpr std::size_t RADIX_DEDUP_PARTITIONS = 32;
 /// serial hash-set/map it would replace.
 constexpr std::int64_t RADIX_DEDUP_MIN_ROWS = 1 << 14;
 
+/// Partitions positions [0, m) by hash(key_of(j)) into
+/// `RADIX_DEDUP_PARTITIONS` disjoint buckets and calls `per_bucket(positions)`
+/// for each, one worker per bucket.
+template <class Key, class KeyOf, class PerBucket>
+void radix_for_each_bucket(std::int64_t m, KeyOf&& key_of,
+                           PerBucket&& per_bucket) {
+    const std::size_t p = RADIX_DEDUP_PARTITIONS;
+    dstd::Vector<dstd::Vector<std::int64_t>> buckets(p);
+    dstd::Hash<Key> hasher;
+    for (std::int64_t j = 0; j < m; ++j)
+        buckets[hasher(key_of(j)) % p].push_back(j);
+    parallel_for(static_cast<std::int64_t>(p), 1,
+                 [&](std::int64_t pb, std::int64_t pe) {
+                     for (std::int64_t g = pb; g < pe; ++g)
+                         per_bucket(buckets[static_cast<std::size_t>(g)]);
+                 });
+}
+
 /// Radix-partition positions [0, m) by hash(key_of(j)) into
 /// `RADIX_DEDUP_PARTITIONS` buckets, each with its own hash set, and mark
 /// keep[j] the first time each key is seen (order-preserving): buckets never
@@ -41,19 +60,12 @@ dstd::Vector<std::uint8_t> radix_first_seen_by(std::int64_t m, KeyOf&& key_of) {
                 keep[static_cast<std::size_t>(j)] = 1;
         return keep;
     }
-    const std::size_t p = RADIX_DEDUP_PARTITIONS;
-    dstd::Vector<dstd::Vector<std::int64_t>> buckets(p);
-    dstd::Hash<Key> hasher;
-    for (std::int64_t j = 0; j < m; ++j)
-        buckets[hasher(key_of(j)) % p].push_back(j);
-    parallel_for(
-        static_cast<std::int64_t>(p), 1, [&](std::int64_t pb, std::int64_t pe) {
-            for (std::int64_t g = pb; g < pe; ++g) {
-                dstd::HashSet<Key> seen;
-                for (std::int64_t j : buckets[static_cast<std::size_t>(g)])
-                    if (seen.insert(key_of(j)).second)
-                        keep[static_cast<std::size_t>(j)] = 1;
-            }
+    radix_for_each_bucket<Key>(
+        m, key_of, [&](dstd::Span<const std::int64_t> bucket) {
+            dstd::HashSet<Key> seen;
+            for (std::int64_t j : bucket)
+                if (seen.insert(key_of(j)).second)
+                    keep[static_cast<std::size_t>(j)] = 1;
         });
     return keep;
 }
@@ -73,20 +85,12 @@ dstd::Vector<std::int64_t> radix_counts_by(std::int64_t m, KeyOf&& key_of) {
             counts[static_cast<std::size_t>(j)] = cnt[key_of(j)];
         return counts;
     }
-    const std::size_t p = RADIX_DEDUP_PARTITIONS;
-    dstd::Vector<dstd::Vector<std::int64_t>> buckets(p);
-    dstd::Hash<Key> hasher;
-    for (std::int64_t j = 0; j < m; ++j)
-        buckets[hasher(key_of(j)) % p].push_back(j);
-    parallel_for(
-        static_cast<std::int64_t>(p), 1, [&](std::int64_t pb, std::int64_t pe) {
-            for (std::int64_t g = pb; g < pe; ++g) {
-                dstd::HashMap<Key, std::int64_t> cnt;
-                for (std::int64_t j : buckets[static_cast<std::size_t>(g)])
-                    ++cnt[key_of(j)];
-                for (std::int64_t j : buckets[static_cast<std::size_t>(g)])
-                    counts[static_cast<std::size_t>(j)] = cnt[key_of(j)];
-            }
+    radix_for_each_bucket<Key>(
+        m, key_of, [&](dstd::Span<const std::int64_t> bucket) {
+            dstd::HashMap<Key, std::int64_t> cnt;
+            for (std::int64_t j : bucket) ++cnt[key_of(j)];
+            for (std::int64_t j : bucket)
+                counts[static_cast<std::size_t>(j)] = cnt[key_of(j)];
         });
     return counts;
 }

@@ -126,6 +126,14 @@ class Fold {
     virtual void bind_port_bus(FoldPortBus*) {}
 };
 
+/// A Fold that keeps no per-unit state: sealing or dropping a unit does
+/// nothing.
+class UnitlessFold : public Fold {
+   public:
+    void seal_unit(const ScanUnit&) override {}
+    void drop_unit(const ScanUnit&) override {}
+};
+
 /// Advisory, mutable narrowing state a running fuse() scan consults before
 /// claiming each remaining unit: once populated, fuse_worker skips an
 /// excluded file or checkpoint without decompressing it. This is the backing

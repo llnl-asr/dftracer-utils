@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_INDEX_EXTENSIONS_SUMMARIES_H
 
 #include <dftracer/utils/dataframe/timestamp_histogram.h>
+#include <dftracer/utils/dstd/hash/value_hash.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
@@ -19,9 +20,41 @@
 // ColumnFeeder) own the formats.
 namespace dftracer::utils::trace::index::extensions {
 
+/// A builder that keeps granule payloads only.
+class GranuleOnlyBuilder : public SummaryBuilder {
+   public:
+    bool has_file_payload() const override { return false; }
+    bool finish_file(ExtensionOut&) override { return false; }
+};
+
+/// A builder of value hashes: @p Derived has a non-virtual add_hashed. It
+/// ignores nulls and the observed count, and keeps a file payload.
+template <class Derived>
+class HashedBuilder : public SummaryBuilder {
+   public:
+    void add_i64(dstd::Span<const std::int64_t> values) override {
+        for (const auto v : values)
+            self().add_hashed(dstd::hash::value_hash_int64(v));
+    }
+    void add_u64(dstd::Span<const std::uint64_t> values) override {
+        for (const auto v : values)
+            self().add_hashed(dstd::hash::value_hash_uint64(v));
+    }
+    void add_f64(dstd::Span<const double> values) override {
+        for (const auto v : values)
+            self().add_hashed(dstd::hash::value_hash_double(v));
+    }
+    void add_nulls(std::uint64_t) override {}
+    void set_observed(std::uint64_t) override {}
+    bool has_file_payload() const override { return true; }
+
+   private:
+    Derived& self() { return static_cast<Derived&>(*this); }
+};
+
 /// Value range per granule: the bounds, null and NaN counts and exact flags of
 /// @ref ZoneBounds. Stores no file payload.
-class ZonemapBuilder final : public SummaryBuilder {
+class ZonemapBuilder final : public GranuleOnlyBuilder {
    public:
     void add_i64(dstd::Span<const std::int64_t> values) override;
     void add_u64(dstd::Span<const std::uint64_t> values) override;
@@ -31,8 +64,6 @@ class ZonemapBuilder final : public SummaryBuilder {
     void set_observed(std::uint64_t records) override { observed_ = records; }
     void merge_from(const SummaryBuilder& other) override;
     bool finish_granule(ExtensionOut& out) override;
-    bool has_file_payload() const override { return false; }
-    bool finish_file(ExtensionOut&) override { return false; }
 
     /// The bounds, which a feeder on a hot path adds to without a virtual call.
     ZoneBounds& bounds() { return bounds_; }
@@ -53,21 +84,15 @@ class ZonemapBuilder final : public SummaryBuilder {
 };
 
 /// A bloom filter of the values, per granule and merged for the file.
-class BloomBuilder final : public SummaryBuilder {
+class BloomBuilder final : public HashedBuilder<BloomBuilder> {
    public:
     explicit BloomBuilder(std::size_t expected_entries = 1024,
                           double false_positive_rate = 0.01)
         : filter_(expected_entries, false_positive_rate) {}
 
-    void add_i64(dstd::Span<const std::int64_t> values) override;
-    void add_u64(dstd::Span<const std::uint64_t> values) override;
-    void add_f64(dstd::Span<const double> values) override;
     void add_str(dstd::Span<const dstd::StringView> values) override;
-    void add_nulls(std::uint64_t) override {}
-    void set_observed(std::uint64_t) override {}
     void merge_from(const SummaryBuilder& other) override;
     bool finish_granule(ExtensionOut& out) override;
-    bool has_file_payload() const override { return true; }
     bool finish_file(ExtensionOut& out) override;
 
     /// A value by its canonical hash, as @ref dstd::hash::value_hash_int64
@@ -87,7 +112,7 @@ class BloomBuilder final : public SummaryBuilder {
 
 /// How often each value occurs in a granule, kept only while its compressed
 /// form fits the cap.
-class CountsBuilder final : public SummaryBuilder {
+class CountsBuilder final : public GranuleOnlyBuilder {
    public:
     using Map = dftracer::utils::dstd::StringViewMap<std::uint64_t>;
 
@@ -107,8 +132,6 @@ class CountsBuilder final : public SummaryBuilder {
     void set_observed(std::uint64_t records) override { observed_ = records; }
     void merge_from(const SummaryBuilder& other) override;
     bool finish_granule(ExtensionOut& out) override;
-    bool has_file_payload() const override { return false; }
-    bool finish_file(ExtensionOut&) override { return false; }
 
     /// The largest compressed size kept; 0 keeps no counts.
     void set_cap(std::size_t cap_bytes) { cap_ = cap_bytes; }
@@ -145,17 +168,11 @@ class CountsBuilder final : public SummaryBuilder {
 
 /// The distinct values, by canonical hash, per granule and for the file: the
 /// posting lists the store keeps value to chunks.
-class PostingsBuilder final : public SummaryBuilder {
+class PostingsBuilder final : public HashedBuilder<PostingsBuilder> {
    public:
-    void add_i64(dstd::Span<const std::int64_t> values) override;
-    void add_u64(dstd::Span<const std::uint64_t> values) override;
-    void add_f64(dstd::Span<const double> values) override;
     void add_str(dstd::Span<const dstd::StringView> values) override;
-    void add_nulls(std::uint64_t) override {}
-    void set_observed(std::uint64_t) override {}
     void merge_from(const SummaryBuilder& other) override;
     bool finish_granule(ExtensionOut& out) override;
-    bool has_file_payload() const override { return true; }
     bool finish_file(ExtensionOut& out) override;
 
     void add_hashed(std::uint64_t value_hash) { hashes_.insert(value_hash); }
@@ -264,14 +281,23 @@ struct BloomParams {
     double false_positive_rate = 0.01;
 };
 
-class ZonemapSummary final : public Summary {
+class HashedSummary : public Summary {
+   public:
+    explicit HashedSummary(std::uint64_t params_hash)
+        : params_hash_(params_hash) {}
+    std::uint64_t params_hash() const override { return params_hash_; }
+
+   private:
+    std::uint64_t params_hash_;
+};
+
+class ZonemapSummary final : public HashedSummary {
    public:
     explicit ZonemapSummary(std::uint64_t params_hash)
-        : params_hash_(params_hash) {}
+        : HashedSummary(params_hash) {}
     dstd::StringView name() const override { return "zonemap"; }
     store::IndexExtension extension() const override;
     std::uint32_t version() const override;
-    std::uint64_t params_hash() const override { return params_hash_; }
     dstd::UniquePtr<SummaryBuilder> builder(
         dataframe::TypeId type) const override;
     dstd::Result<dstd::UniquePtr<ExtensionQuery>> compile(
@@ -279,19 +305,15 @@ class ZonemapSummary final : public Summary {
     /// @ref compile with the query's own type; null when the leaf has no
     /// evidence here.
     dstd::UniquePtr<ZonemapQuery> compile_zone(const ExtensionLeaf& leaf) const;
-
-   private:
-    std::uint64_t params_hash_;
 };
 
-class BloomSummary final : public Summary {
+class BloomSummary final : public HashedSummary {
    public:
     BloomSummary(BloomParams params, std::uint64_t params_hash)
-        : params_(params), params_hash_(params_hash) {}
+        : HashedSummary(params_hash), params_(params) {}
     dstd::StringView name() const override { return "bloom"; }
     store::IndexExtension extension() const override;
     std::uint32_t version() const override;
-    std::uint64_t params_hash() const override { return params_hash_; }
     dstd::UniquePtr<SummaryBuilder> builder(
         dataframe::TypeId type) const override;
     dstd::Result<dstd::UniquePtr<ExtensionQuery>> compile(
@@ -304,17 +326,15 @@ class BloomSummary final : public Summary {
 
    private:
     BloomParams params_;
-    std::uint64_t params_hash_;
 };
 
-class CountsSummary final : public Summary {
+class CountsSummary final : public HashedSummary {
    public:
     CountsSummary(std::size_t cap_bytes, std::uint64_t params_hash)
-        : cap_(cap_bytes), params_hash_(params_hash) {}
+        : HashedSummary(params_hash), cap_(cap_bytes) {}
     dstd::StringView name() const override { return "counts"; }
     store::IndexExtension extension() const override;
     std::uint32_t version() const override;
-    std::uint64_t params_hash() const override { return params_hash_; }
     dstd::UniquePtr<SummaryBuilder> builder(
         dataframe::TypeId type) const override;
     dstd::Result<dstd::UniquePtr<ExtensionQuery>> compile(
@@ -324,26 +344,21 @@ class CountsSummary final : public Summary {
 
    private:
     std::size_t cap_;
-    std::uint64_t params_hash_;
 };
 
-class PostingsSummary final : public Summary {
+class PostingsSummary final : public HashedSummary {
    public:
     explicit PostingsSummary(std::uint64_t params_hash)
-        : params_hash_(params_hash) {}
+        : HashedSummary(params_hash) {}
     dstd::StringView name() const override { return "postings"; }
     store::IndexExtension extension() const override;
     std::uint32_t version() const override;
-    std::uint64_t params_hash() const override { return params_hash_; }
     dstd::UniquePtr<SummaryBuilder> builder(
         dataframe::TypeId type) const override;
     dstd::Result<dstd::UniquePtr<ExtensionQuery>> compile(
         const ExtensionLeaf& leaf, dataframe::TypeId type) const override;
     dstd::UniquePtr<PostingsQuery> compile_postings(
         const ExtensionLeaf& leaf, dataframe::TypeId type) const;
-
-   private:
-    std::uint64_t params_hash_;
 };
 
 }  // namespace dftracer::utils::trace::index::extensions

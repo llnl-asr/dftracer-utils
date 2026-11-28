@@ -82,6 +82,33 @@ TEST_CASE("a column whose type differs from the locked one goes to _extra") {
 
 namespace {
 
+/// `other` reconciled under `reconciler`, which is finalized: the result's
+/// schema and array, and a validated view of them.
+struct Reconciled {
+    Reconciled(SchemaReconciler& reconciler, const arrow::Batch& other) {
+        REQUIRE(reconciler.copy_schema(schema.get()) == 0);
+        REQUIRE(reconciler.reconcile(other.schema(),
+                                     const_cast<ArrowArray*>(other.array()),
+                                     &out) == 0);
+        ArrowError error{};
+        REQUIRE(ArrowArrayViewInitFromSchema(&view, schema.get(), &error) ==
+                NANOARROW_OK);
+        REQUIRE(ArrowArrayViewSetArray(&view, &out, &error) == NANOARROW_OK);
+        CHECK(ArrowArrayViewValidate(&view, NANOARROW_VALIDATION_LEVEL_FULL,
+                                     &error) == NANOARROW_OK);
+    }
+    Reconciled(const Reconciled&) = delete;
+    Reconciled& operator=(const Reconciled&) = delete;
+    ~Reconciled() {
+        ArrowArrayViewReset(&view);
+        if (out.release != nullptr) out.release(&out);
+    }
+
+    nanoarrow::UniqueSchema schema;
+    ArrowArray out{};
+    ArrowArrayView view{};
+};
+
 /// A struct frame with one list column "l" over `child`.
 arrow::Batch list_batch(Series child) {
     const dstd::Vector<std::int32_t> off{0, 2};
@@ -104,23 +131,8 @@ bool moves_under(arrow::Batch locked, arrow::Batch other) {
     SchemaReconciler reconciler;
     reconciler.merge(locked.schema());
     REQUIRE(reconciler.finalize() == 0);
-    nanoarrow::UniqueSchema out_schema;
-    REQUIRE(reconciler.copy_schema(out_schema.get()) == 0);
-    ArrowArray out{};
-    REQUIRE(reconciler.reconcile(other.schema(),
-                                 const_cast<ArrowArray*>(other.array()),
-                                 &out) == 0);
-    ArrowArrayView view;
-    ArrowError error{};
-    REQUIRE(ArrowArrayViewInitFromSchema(&view, out_schema.get(), &error) ==
-            NANOARROW_OK);
-    REQUIRE(ArrowArrayViewSetArray(&view, &out, &error) == NANOARROW_OK);
-    CHECK(ArrowArrayViewValidate(&view, NANOARROW_VALIDATION_LEVEL_FULL,
-                                 &error) == NANOARROW_OK);
-    const bool moved = !ArrowArrayViewIsNull(view.children[0], 0);
-    ArrowArrayViewReset(&view);
-    out.release(&out);
-    return moved;
+    const Reconciled result(reconciler, other);
+    return !ArrowArrayViewIsNull(result.view.children[0], 0);
 }
 
 }  // namespace
@@ -173,34 +185,21 @@ TEST_CASE("a missing struct or fixed size list of dictionaries fills valid") {
     SchemaReconciler reconciler;
     reconciler.merge(locked.get());
     REQUIRE(reconciler.finalize() == 0);
-    nanoarrow::UniqueSchema out_schema;
-    REQUIRE(reconciler.copy_schema(out_schema.get()) == 0);
 
-    arrow::Batch other = one_row("int64", 7, 0.0);
-    ArrowArray out{};
-    REQUIRE(reconciler.reconcile(other.schema(),
-                                 const_cast<ArrowArray*>(other.array()),
-                                 &out) == 0);
-    ArrowArrayView view;
-    ArrowError error{};
-    REQUIRE(ArrowArrayViewInitFromSchema(&view, out_schema.get(), &error) ==
-            NANOARROW_OK);
-    REQUIRE(ArrowArrayViewSetArray(&view, &out, &error) == NANOARROW_OK);
-    CHECK(ArrowArrayViewValidate(&view, NANOARROW_VALIDATION_LEVEL_FULL,
-                                 &error) == NANOARROW_OK);
-    CHECK(ArrowArrayViewGetIntUnsafe(view.children[0], 0) == 7);
-    CHECK(ArrowArrayViewIsNull(view.children[1], 0));
-    CHECK(ArrowArrayViewIsNull(view.children[2], 0));
+    const arrow::Batch other = one_row("int64", 7, 0.0);
+    const Reconciled r(reconciler, other);
+    const ArrowSchema* out_schema = r.schema.get();
+    CHECK(ArrowArrayViewGetIntUnsafe(r.view.children[0], 0) == 7);
+    CHECK(ArrowArrayViewIsNull(r.view.children[1], 0));
+    CHECK(ArrowArrayViewIsNull(r.view.children[2], 0));
     CHECK(dstd::StringView(out_schema->children[1]->name) == "s");
     CHECK(dstd::StringView(out_schema->children[1]->children[0]->name) == "a");
     CHECK(dstd::StringView(out_schema->children[2]->name) == "f");
     // Each code under a null parent is in range of its dictionary.
-    const ArrowArray* a = out.children[1]->children[0];
-    const ArrowArray* item = out.children[2]->children[0];
+    const ArrowArray* a = r.out.children[1]->children[0];
+    const ArrowArray* item = r.out.children[2]->children[0];
     CHECK(a->length == 1);
     CHECK(a->dictionary->length >= 1);
     CHECK(item->length == 2);
     CHECK(item->dictionary->length >= 1);
-    ArrowArrayViewReset(&view);
-    out.release(&out);
 }

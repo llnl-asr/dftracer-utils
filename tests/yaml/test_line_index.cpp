@@ -10,6 +10,7 @@
 #include <doctest/doctest.h>
 #include <yaml/yaml_dump.h>
 #include <yaml/yaml_gen.h>
+#include <yaml/yaml_parse.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -36,11 +37,7 @@ dstd::String error_of(dstd::StringView text) {
     return dstd::String(doc.error().message());
 }
 
-Document must_parse(dstd::StringView text) {
-    auto doc = Document::parse(dstd::String(text), "");
-    REQUIRE(doc.has_value());
-    return std::move(*doc);
-}
+using dftu_yaml_test::must_parse;
 
 void check_same_index(const LineIndex& a, const LineIndex& b) {
     REQUIRE(a.line_count == b.line_count);

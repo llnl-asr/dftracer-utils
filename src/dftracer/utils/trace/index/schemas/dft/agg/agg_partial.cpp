@@ -38,6 +38,21 @@ bool get_count(dstd::LeReader& r, std::uint64_t limit, std::uint64_t& n) {
     return dstd::read_varint(r, n) && n <= limit && n <= r.remaining();
 }
 
+// Reads `n` strictly ascending ids, stored as the first id then the gaps.
+template <class Ids>
+bool read_ascending(dstd::LeReader& r, std::uint64_t n, Ids& out) {
+    out.reserve(n);
+    std::uint64_t prev = 0;
+    for (std::uint64_t i = 0; i < n; ++i) {
+        std::uint64_t d = 0;
+        if (!dstd::read_varint(r, d)) return false;
+        if (i > 0 && (d == 0 || d > UINT64_MAX - prev)) return false;
+        prev += d;
+        out.push_back(prev);
+    }
+    return true;
+}
+
 std::uint64_t mix(std::uint64_t id) {
     return dftracer::utils::dstd::hash::splitmix64(id);
 }
@@ -285,15 +300,7 @@ bool DistinctIds::read_from(dstd::LeReader& r) {
         std::uint64_t n = 0;
         if (!get_count(r, DISTINCT_EXACT_CAPACITY, n)) return false;
         List ids;
-        ids.reserve(n);
-        std::uint64_t prev = 0;
-        for (std::uint64_t i = 0; i < n; ++i) {
-            std::uint64_t d = 0;
-            if (!dstd::read_varint(r, d)) return false;
-            if (i > 0 && (d == 0 || d > UINT64_MAX - prev)) return false;
-            prev += d;
-            ids.push_back(prev);
-        }
+        if (!read_ascending(r, n, ids)) return false;
         list_ = std::move(ids);
         return true;
     }
@@ -302,15 +309,7 @@ bool DistinctIds::read_from(dstd::LeReader& r) {
         std::uint64_t n = 0;
         if (!get_count(r, Sketch::SPARSE_LIMIT, n)) return false;
         dstd::Vector<std::uint64_t> hashes;
-        hashes.reserve(n);
-        std::uint64_t prev = 0;
-        for (std::uint64_t i = 0; i < n; ++i) {
-            std::uint64_t d = 0;
-            if (!dstd::read_varint(r, d)) return false;
-            if (i > 0 && (d == 0 || d > UINT64_MAX - prev)) return false;
-            prev += d;
-            hashes.push_back(prev);
-        }
+        if (!read_ascending(r, n, hashes)) return false;
         fresh->set_sparse_hashes(std::move(hashes));
     } else if (tag == TAG_DENSE) {
         const std::uint8_t* regs = r.take(Sketch::REGISTERS);

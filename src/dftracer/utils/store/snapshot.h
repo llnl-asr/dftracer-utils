@@ -772,10 +772,14 @@ class Snapshot {
 
     Snapshot() = default;
 
-    /// Calls `visit(directory, index)` for each directory entry of `file`.
+    /// Calls `visit(directory, index)` for each directory entry of `file`, or
+    /// for the entries `range(directory)` gives as a first and a last index.
     template <typename Visit>
     dstd::Expected<void, dstd::Error> walk_directory(
         const detail::FileData& file, Visit&& visit) const;
+    template <typename Range, typename Visit>
+    dstd::Expected<void, dstd::Error> walk_directory(
+        const detail::FileData& file, Range&& range, Visit&& visit) const;
 
     dstd::Expected<dstd::Optional<Value>, dstd::Error> get_in_copy(
         const detail::CopyData& copy, const detail::ScopeGroup& group,
@@ -834,6 +838,26 @@ class Snapshot {
     /// Reads the extent refs of a summary commit once, under its index mutex,
     /// and builds its blocks, extents and segments.
     detail::LoadStatus load_index(detail::Commit& commit) const;
+    struct SegmentPlace {
+        const detail::SegmentSlot* slot;
+        const detail::ExtentSlot* extent;
+    };
+    /// Segment `index` of `block` with its loaded extent, once the segment is
+    /// checked to lie inside the pages of the extent. A Parse error when it
+    /// does not.
+    dstd::Expected<SegmentPlace, dstd::Error> segment_place(
+        const detail::FileData& file, detail::LazyBlock& block,
+        std::size_t index) const;
+    /// The view over all of a segment, its bytes held by `hold`.
+    dstd::Expected<SegmentView, dstd::Error> open_whole_segment(
+        const detail::FileData& file, const SegmentPlace& place,
+        detail::PageHold& hold) const;
+    /// The head of a segment through `read_head`, or an empty view when the
+    /// whole segment is to be read: it spans at most `whole_pages` pages or
+    /// has no head. A segment with no page is a Parse error.
+    dstd::Expected<dstd::ByteView, dstd::Error> segment_head(
+        const detail::FileData& file, const SegmentPlace& place,
+        std::size_t whole_pages, detail::PageHold& hold) const;
     /// The pages of one segment that can hold a key in [begin, end) and its
     /// view over them, for a cursor to own. An empty `end` is unbounded. An
     /// extent that failed its crc is a Parse error.

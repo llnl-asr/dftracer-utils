@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/series_bit.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
@@ -13,10 +14,6 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
 
 namespace {
-
-bool bit(const Series& s, std::int64_t i) {
-    return (s.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1;
-}
 
 template <class T>
 void check_to_bool(dstd::Vector<T> x, TypeId type,

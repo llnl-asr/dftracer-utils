@@ -53,15 +53,7 @@ dstd::String write_log(TestEnvironment& env) {
             out << "}\n";
         }
     }
-    const dstd::String gz = plain + ".gz";
-    REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
-                                                               16 * 1024));
-    dstd::fs::remove(plain).discard();
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}))
-            .build());
-    return gz;
+    return gzip_and_index(plain, 16 * 1024);
 }
 
 void register_log_schema() {
@@ -76,12 +68,6 @@ void register_log_schema() {
         "  tags: {type: json, optional: true}\n"
         "  host: {type: string, path: meta.host, optional: true}\n",
         "test_schema_view"));
-}
-
-View view_of(dstd::CStringView gz) {
-    return View::from_file(
-        dstd::String(gz),
-        dstd::String(dstd::String(determine_index_path(gz, ""))));
 }
 
 std::size_t rows(const View& v) {
@@ -158,12 +144,7 @@ TEST_SUITE("SchemaView") {
                                     .collect()
                                     .get());
         // ts_ms 1000..3999 falls in the 1 s buckets starting at 1, 2 and 3 s.
-        dstd::Map<std::int64_t, std::int64_t> per_bucket;
-        const auto& b = buckets.columns[buckets.column_index("time_bucket")];
-        const auto& n = buckets.columns[buckets.column_index("n")];
-        for (std::int64_t i = 0; i < n.length(); ++i)
-            per_bucket[dftu_utils_test::to_number<long long>(
-                dstd::String(b.string_at(i)))] += n.values<std::int64_t>()[i];
+        const auto per_bucket = bucket_counts_of(buckets);
         CHECK(per_bucket ==
               dstd::Map<std::int64_t, std::int64_t>{
                   {1000000, 990}, {2000000, 990}, {3000000, 990}});

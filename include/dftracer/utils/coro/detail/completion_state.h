@@ -13,6 +13,11 @@
 #include <atomic>
 #include <coroutine>
 #include <cstddef>
+#include <type_traits>
+
+namespace dftracer::utils::coro {
+struct PromiseBase;
+}
 
 namespace dftracer::utils::coro::detail {
 
@@ -35,11 +40,24 @@ struct CompletionState {
     /// The first child error. Written before `failed` is set.
     dstd::Optional<dstd::Error> error;
 
-    /// Records the awaiter. Call first in await_suspend.
+    /// Records the awaiter and the executor of its root task. Call first in
+    /// await_suspend.
     template <typename Promise>
     void bind_awaiter(std::coroutine_handle<Promise> h) noexcept {
         awaiting_coroutine = h;
         owner = park_owner_of(h);
+        if constexpr (std::is_base_of_v<PromiseBase, Promise>) {
+            executor = h.promise().get_root_promise()->get_executor();
+        }
+    }
+
+    /// Marks the awaiter as waiting on async work. Call before
+    /// mark_suspended_and_check_completion, after which the frame may be gone.
+    template <typename Promise>
+    static void mark_awaiting_async(std::coroutine_handle<Promise> h) {
+        if constexpr (std::is_base_of_v<PromiseBase, Promise>) {
+            h.promise().get_root_promise()->awaiting_async = true;
+        }
     }
 
     bool stop_wanted() const noexcept {

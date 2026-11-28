@@ -3,8 +3,8 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/trace/index/extensions/catalog_fold.h>
+#include <dftracer/utils/trace/index/extensions/fold_finalize.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
@@ -80,42 +80,13 @@ coro::CoroTask<dstd::Result<bool>> CatalogFold::finalize(
     if (!should_write_) co_return false;
     dstd::HashMap<dstd::String, trace::index::Snapshot> snapshots;
     for (auto& [file, fs] : files_) {
-        if (fs.index_path.empty() || fs.paths.empty()) continue;
-        if (!covered.covers_file(file)) continue;
+        const auto pending = pending_extension(
+            snapshots, covered.covers_file(file), file, fs.index_path,
+            !fs.paths.empty(), "catalog", IndexExtension::Catalog);
+        if (!pending) continue;
+        const dstd::String& logical = *pending;
 
-        const dstd::String logical = fileio::get_logical_path(file);
-        auto at = snapshots.find(dstd::StringView(fs.index_path));
-        if (at == snapshots.end()) {
-            const auto checked = trace::index::Index::open(
-                trace::index::normalize_index_root(fs.index_path));
-            if (!checked) {
-                DFTRACER_UTILS_LOG_WARN("catalog check failed for {}: {}",
-                                        fs.index_path,
-                                        checked.error().format());
-                continue;
-            }
-            auto taken = checked->snapshot();
-            if (!taken) {
-                DFTRACER_UTILS_LOG_WARN("catalog check failed for {}: {}",
-                                        fs.index_path, taken.error().format());
-                continue;
-            }
-            at = snapshots
-                     .emplace(dstd::String(fs.index_path), std::move(*taken))
-                     .first;
-        }
-        const trace::index::Snapshot& snapshot = at->second;
-        const auto ref = snapshot.file(logical);
-        if (!ref || trace::index::extension_current(snapshot, *ref,
-                                                    IndexExtension::Catalog))
-            continue;
-
-        auto opened = trace::index::Index::open(
-            trace::index::normalize_index_root(fs.index_path));
-        auto build = opened
-                         ? trace::index::rebuild(*opened, logical)
-                         : dstd::Expected<trace::index::FileBuild, dstd::Error>(
-                               dstd::Unexpected<dstd::Error>(opened.error()));
+        auto build = open_rebuild(fs.index_path, logical);
         dstd::String failure;
         if (build) {
             for (const auto& [id, stat] : fs.paths)

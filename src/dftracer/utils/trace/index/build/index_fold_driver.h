@@ -581,16 +581,17 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor {
         trace::views::detail::DecodeHints hints;
         dftracer::utils::dstd::InternCache cache(intern);
         if (cfg.decoder == trace::index::Decoder::Path) {
+            const trace::views::detail::DecodeOptions options{
+                .record_schema = cfg.record_schema,
+                .max_children = trace::views::detail::INDEX_MAX_CHILDREN,
+                .skip_never_indexed = cfg.skip_never_indexed};
             trace::parse_lines(
                 parser, dstd::StringView(c.buf->data(), total),
                 [&](simdjson::dom::element root, dstd::StringView line) {
                     if (!root.is_object()) return;
                     if (cfg.keep_lines) c.lines.push_back(line);
                     trace::views::detail::decode_record_into(
-                        c.batch->append(), root, intern, true, nullptr,
-                        cfg.record_schema, nullptr,
-                        trace::views::detail::INDEX_MAX_CHILDREN, nullptr,
-                        cfg.skip_never_indexed);
+                        c.batch->append(), root, intern, options);
                 },
                 [&](dstd::StringView line, std::size_t capacity) {
                     auto parsed = document.parse_in_place(line, capacity);
@@ -601,11 +602,10 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor {
                     json::Value& record = *parsed;
                     if (record.type() != json::Value::Type::Object) return;
                     trace::views::detail::DecodeHints refused_hints;
+                    trace::views::detail::DecodeOptions refused = options;
+                    refused.hints = &refused_hints;
                     trace::views::detail::decode_record_into(
-                        c.batch->append(), record, intern, true, nullptr,
-                        cfg.record_schema, nullptr,
-                        trace::views::detail::INDEX_MAX_CHILDREN,
-                        &refused_hints, cfg.skip_never_indexed, &cache);
+                        c.batch->append(), record, intern, refused, &cache);
                     if (json::detail::ValueAccess::broken(record)) {
                         c.batch->discard_last();
                         ++c.dropped;

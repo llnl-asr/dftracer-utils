@@ -763,24 +763,13 @@ class Group {
         if (rank_ == root) {
             holder = dstd::make_shared<const T>(std::move(value));
             if (!one) {
-                auto made = detail::serialize_owned<T>(codec, *holder);
-                if (made) {
-                    contribution = std::move(*made);
-                    unreadable = detail::check_readable<T>(
-                        codec, contribution.bytes, rank_);
-                } else {
-                    abort(made.error());
-                }
+                serialize_object<T>(codec, holder, contribution, unreadable);
             }
         }
         detail::DataCall call = detail::make_data_call(
             detail::CallKind::Broadcast, root, 1, backend::UNCHECKED_COUNT,
             backend::RECORD_WANTS, std::move(contribution));
-        if (one) {
-            call.record.color = detail::OBJECT_SHARED;
-            detail::set_type_key<T>(call.record);
-        }
-        call.object = std::move(holder);
+        share_object<T>(call, one, std::move(holder));
         const std::uint32_t rank = rank_;
         return data_op<Out>(
             std::move(call),
@@ -953,6 +942,34 @@ class Group {
         return Op<T>(std::move(state), state_, rank_);
     }
 
+    /// Serializes @p holder into @p contribution and checks that it reads back,
+    /// or aborts the group when the codec fails.
+    template <class T, class C>
+    void serialize_object(const C& codec,
+                          const dstd::SharedPtr<const T>& holder,
+                          backend::Contribution& contribution,
+                          dstd::Optional<dstd::Error>& unreadable) {
+        auto made = detail::serialize_owned<T>(codec, *holder);
+        if (made) {
+            contribution = std::move(*made);
+            unreadable =
+                detail::check_readable<T>(codec, contribution.bytes, rank_);
+        } else {
+            abort(made.error());
+        }
+    }
+
+    /// Hands @p holder to the call, so ranks of one process share the object.
+    template <class T>
+    static void share_object(detail::DataCall& call, bool one,
+                             dstd::SharedPtr<const T> holder) {
+        if (one) {
+            call.record.color = detail::OBJECT_SHARED;
+            detail::set_type_key<T>(call.record);
+        }
+        call.object = std::move(holder);
+    }
+
     /// A call whose result is the table of this rank.
     Op<Gathered> table_call(detail::DataCall call, const CallOpts& opts);
 
@@ -968,23 +985,12 @@ class Group {
         dstd::Optional<dstd::Error> unreadable;
         if (!one &&
             (kind == detail::CallKind::AllGather || !same_process(root))) {
-            auto made = detail::serialize_owned<T>(codec, *holder);
-            if (made) {
-                contribution = std::move(*made);
-                unreadable =
-                    detail::check_readable<T>(codec, contribution.bytes, rank_);
-            } else {
-                abort(made.error());
-            }
+            serialize_object<T>(codec, holder, contribution, unreadable);
         }
         detail::DataCall call =
             detail::make_data_call(kind, root, 1, backend::UNCHECKED_COUNT,
                                    flags, std::move(contribution));
-        if (one) {
-            call.record.color = detail::OBJECT_SHARED;
-            detail::set_type_key<T>(call.record);
-        }
-        call.object = std::move(holder);
+        share_object<T>(call, one, std::move(holder));
         const std::uint32_t rank = rank_;
         return data_op<Out>(
             std::move(call),

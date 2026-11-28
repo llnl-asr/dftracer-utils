@@ -20,6 +20,7 @@
 #include <dirent.h>
 #include <doctest/doctest.h>
 #include <plugins/abi_c_consumers.h>
+#include <plugins/c_test_frame.h>
 #include <plugins/test_plugin_common.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -39,69 +40,9 @@ struct TrivialSlice {
     void finalize(dftracer::utils::plugins::Host) {}
 };
 
-// Owning wrapper for a hand-built test dataframe (freed on scope exit).
-struct TestFrame {
-    dftu_dataframe* df = nullptr;
-    ~TestFrame() {
-        if (df) dftu_dataframe_free(df);
-    }
-    TestFrame(const TestFrame&) = delete;
-    TestFrame& operator=(const TestFrame&) = delete;
-    TestFrame() = default;
-    TestFrame(TestFrame&& o) noexcept : df(o.df) { o.df = nullptr; }
-};
-
-dftu_series* string_column(dstd::Span<const dstd::String> vals) {
-    dstd::Vector<std::int32_t> offsets(vals.size() + 1, 0);
-    dstd::String data;
-    for (std::size_t i = 0; i < vals.size(); ++i) {
-        data += vals[i];
-        offsets[i + 1] = static_cast<std::int32_t>(data.size());
-    }
-    return dftu_series_new_string(DFTU_TYPE_STRING, offsets.data(), data.data(),
-                                  static_cast<std::int64_t>(vals.size()),
-                                  nullptr);
-}
-
-// A [cat, name] string-column frame; only the columns dftu_svc_duql's tests
-// need.
-TestFrame cat_name_frame(dstd::Vector<dstd::String> cats,
-                         dstd::Vector<dstd::String> names) {
-    const char* col_names[2] = {"cat", "name"};
-    dftu_series* cols[2] = {string_column(cats), string_column(names)};
-    TestFrame f;
-    f.df = dftu_dataframe_new(col_names, cols, 2);
-    return f;
-}
-
-dftu_series* u64_column(dstd::Span<const std::uint64_t> vals) {
-    return dftu_series_new_flat(DFTU_TYPE_UINT64, vals.data(),
-                                static_cast<std::int64_t>(vals.size()),
-                                nullptr);
-}
-
-dftu_series* i64_column(dstd::Span<const std::int64_t> vals) {
-    return dftu_series_new_flat(DFTU_TYPE_INT64, vals.data(),
-                                static_cast<std::int64_t>(vals.size()),
-                                nullptr);
-}
-
-// A [cat, name, ph, pid, tid, ts, dur] frame - the columns trace_write reads
-// (see fold_adapter.cpp's serialize_row) - N complete events on one pid/tid.
-TestFrame trace_test_frame(std::uint32_t n) {
-    dstd::Vector<dstd::String> cats(n, "POSIX"), names(n, "write");
-    dstd::Vector<std::uint64_t> pid(n, 7), tid(n, 9), ts(n), dur(n, 3);
-    dstd::Vector<std::int64_t> ph(n, DFTU_PH_COMPLETE);
-    for (std::uint32_t i = 0; i < n; ++i) ts[i] = 1000000 + i * 100;
-    const char* col_names[7] = {"cat", "name", "ph", "pid", "tid", "ts", "dur"};
-    dftu_series* cols[7] = {string_column(cats), string_column(names),
-                            i64_column(ph),      u64_column(pid),
-                            u64_column(tid),     u64_column(ts),
-                            u64_column(dur)};
-    TestFrame f;
-    f.df = dftu_dataframe_new(col_names, cols, 7);
-    return f;
-}
+using plugin_test::cat_name_frame;
+using plugin_test::TestFrame;
+using plugin_test::trace_test_frame;
 
 struct HostFixture {
     dstd::StringIntern intern;
@@ -156,6 +97,27 @@ dftu_test_harness make_harness(Ctx& c) {
         copy_text(g_harness_ctx->message(), message, cap);
     };
     return hn;
+}
+
+using HarnessOp = void (*)(dftu_ctx*, const dftu_plugin_host*,
+                           const dftu_test_harness*);
+using HarnessArgOp = void (*)(dftu_ctx*, const dftu_plugin_host*,
+                              const dftu_test_harness*, const char*);
+
+// Runs the C scenario `op` against a fresh host.
+void run_harness(HarnessOp op) {
+    HostFixture fx;
+    Ctx c;
+    const dftu_test_harness hn = make_harness(c);
+    op(c.get(), &fx.host(), &hn);
+}
+
+// As above, for a scenario that takes a directory or a service id.
+void run_harness(HarnessArgOp op, const char* arg) {
+    HostFixture fx;
+    Ctx c;
+    const dftu_test_harness hn = make_harness(c);
+    op(c.get(), &fx.host(), &hn, arg);
 }
 
 }  // namespace
@@ -233,21 +195,39 @@ TEST_CASE("C ABI: any against a sleep job is a deadline") {
     CHECK(saw_cancel == 1);
 }
 
+namespace {
+
+constexpr std::uint64_t MAP_N = 16;
+
+struct MapJob {
+    std::int64_t items[MAP_N], results[MAP_N];
+    MapJob() {
+        for (std::uint64_t i = 0; i < MAP_N; ++i) {
+            items[i] = static_cast<std::int64_t>(i);
+            results[i] = -1;
+        }
+    }
+};
+
+// Starts the map task over `job` at most two items at a time; item `fail_at`
+// is refused, and -1 refuses none.
+::dftu_task* start_map(Ctx& c, HostFixture& fx, MapJob& job,
+                       std::int64_t fail_at) {
+    ::dftu_task* t = nullptr;
+    REQUIRE(dftu_test_task_map(c.get(), &fx.host(), job.items, job.results,
+                               MAP_N, 2, fail_at, nullptr, &t) >= 0);
+    return t;
+}
+
+}  // namespace
+
 TEST_CASE("C ABI: map keeps results in order within max_parallel") {
     HostFixture fx;
     Ctx c;
-    constexpr std::uint64_t N = 16;
-    std::int64_t items[N], results[N];
-    for (std::uint64_t i = 0; i < N; ++i) {
-        items[i] = static_cast<std::int64_t>(i);
-        results[i] = -1;
-    }
-    ::dftu_task* t = nullptr;
-    REQUIRE(dftu_test_task_map(c.get(), &fx.host(), items, results, N, 2, -1,
-                               nullptr, &t) >= 0);
-    CHECK(run(t) == DFTU_OK);
-    for (std::uint64_t i = 0; i < N; ++i)
-        CHECK(results[i] == static_cast<std::int64_t>(i) * 2);
+    MapJob job;
+    CHECK(run(start_map(c, fx, job, -1)) == DFTU_OK);
+    for (std::uint64_t i = 0; i < MAP_N; ++i)
+        CHECK(job.results[i] == static_cast<std::int64_t>(i) * 2);
     CHECK(dftu_test_task_map_max_seen() <= 2);
     CHECK(dftu_test_task_map_max_seen() >= 1);
 }
@@ -255,17 +235,9 @@ TEST_CASE("C ABI: map keeps results in order within max_parallel") {
 TEST_CASE("C ABI: map fails with the first error") {
     HostFixture fx;
     Ctx c;
-    constexpr std::uint64_t N = 16;
-    std::int64_t items[N], results[N];
-    for (std::uint64_t i = 0; i < N; ++i) {
-        items[i] = static_cast<std::int64_t>(i);
-        results[i] = -1;
-    }
-    ::dftu_task* t = nullptr;
-    REQUIRE(dftu_test_task_map(c.get(), &fx.host(), items, results, N, 2, 3,
-                               nullptr, &t) >= 0);
+    MapJob job;
     dstd::String message;
-    CHECK(run(t, &message) == DFTU_E_INVALID);
+    CHECK(run(start_map(c, fx, job, 3), &message) == DFTU_E_INVALID);
     CHECK(message.find("item refused") != dstd::String::npos);
 }
 
@@ -508,25 +480,16 @@ TEST_CASE("C ABI: dftu_io open of a missing file fails with NOT_FOUND") {
 
 TEST_CASE("C ABI: dftu_io file system ops succeed and fail from C") {
     dftu_utils_test::TestEnvironment env(0);
-    HostFixture fx;
-    Ctx c;
-    const dftu_test_harness hn = make_harness(c);
-    dftu_test_io_fs_ops(c.get(), &fx.host(), &hn, env.dir().c_str());
+    run_harness(dftu_test_io_fs_ops, env.dir().c_str());
 }
 
 TEST_CASE("C ABI: dftu_io socket ops succeed and fail from C") {
-    HostFixture fx;
-    Ctx c;
-    const dftu_test_harness hn = make_harness(c);
-    dftu_test_io_socket_ops(c.get(), &fx.host(), &hn);
+    run_harness(dftu_test_io_socket_ops);
 }
 
 TEST_CASE("C ABI: dftu_io Linux-only ops work on Linux and refuse elsewhere") {
     dftu_utils_test::TestEnvironment env(0);
-    HostFixture fx;
-    Ctx c;
-    const dftu_test_harness hn = make_harness(c);
-    dftu_test_io_linux_ops(c.get(), &fx.host(), &hn, env.dir().c_str());
+    run_harness(dftu_test_io_linux_ops, env.dir().c_str());
 }
 
 TEST_CASE("C ABI: dftu_svc_fs stat_batch refuses paths of two file systems") {
@@ -547,31 +510,19 @@ TEST_CASE("C ABI: dftu_svc_fs stat_batch refuses paths of two file systems") {
 
 TEST_CASE("C ABI: dftu_svc_fs calls succeed and fail from C") {
     dftu_utils_test::TestEnvironment env(0);
-    HostFixture fx;
-    Ctx c;
-    const dftu_test_harness hn = make_harness(c);
-    dftu_test_fs_ops(c.get(), &fx.host(), &hn, env.dir().c_str());
+    run_harness(dftu_test_fs_ops, env.dir().c_str());
 }
 
 TEST_CASE("C ABI: dftu_svc_memory blocks and reservations from C") {
-    HostFixture fx;
-    Ctx c;
-    const dftu_test_harness hn = make_harness(c);
-    dftu_test_memory_ops(c.get(), &fx.host(), &hn);
+    run_harness(dftu_test_memory_ops);
 }
 
 TEST_CASE("C ABI: dftu_svc_format JSON parses, writes and refuses from C") {
-    HostFixture fx;
-    Ctx c;
-    const dftu_test_harness hn = make_harness(c);
-    dftu_test_format_ops(c.get(), &fx.host(), &hn, DFTU_SVC_JSON);
+    run_harness(dftu_test_format_ops, DFTU_SVC_JSON);
 }
 
 TEST_CASE("C ABI: dftu_svc_format YAML parses, writes and refuses from C") {
-    HostFixture fx;
-    Ctx c;
-    const dftu_test_harness hn = make_harness(c);
-    dftu_test_format_ops(c.get(), &fx.host(), &hn, DFTU_SVC_YAML);
+    run_harness(dftu_test_format_ops, DFTU_SVC_YAML);
 }
 
 TEST_CASE("SDK: Json and Yaml parse, report errors and write a document") {
@@ -706,6 +657,20 @@ dstd::Vector<dstd::String> read_lines(Ctx& c, dftu_plugin_host& host,
     return lines;
 }
 
+// Opens `path` through lines_open and reads lines `first` to `last` (0 for
+// no bound), `max` per batch.
+dstd::Vector<dstd::String> read_line_range(
+    Ctx& c, dftu_plugin_host& host, dstd::CStringView path, std::uint64_t first,
+    std::uint64_t last, std::uint32_t max,
+    dstd::Vector<std::uint64_t>* firsts) {
+    ::dftu_line_reader* r = nullptr;
+    REQUIRE(dftu_test_lines_open(c.get(), &host, path.c_str(), first, last,
+                                 &r) >= 0);
+    auto lines = read_lines(c, host, r, max, firsts);
+    dftu_test_lines_close(&host, r);
+    return lines;
+}
+
 // How many entries of `dir` start with `prefix`.
 int entries_with_prefix(dstd::CStringView dir, dstd::CStringView prefix) {
     int count = 0;
@@ -719,15 +684,22 @@ int entries_with_prefix(dstd::CStringView dir, dstd::CStringView prefix) {
     return count;
 }
 
+// Starts gz_open on `path`; the caller runs the returned task.
+::dftu_task* open_gz(Ctx& c, dftu_plugin_host& host, dstd::CStringView path,
+                     std::uint64_t member_size, ::dftu_gz_writer** w) {
+    ::dftu_task* t = nullptr;
+    REQUIRE(dftu_test_gz_open(c.get(), &host, path.c_str(), member_size, w,
+                              &t) >= 0);
+    return t;
+}
+
 // A gzip file of `text` written through gz_open/gz_append/gz_close, in members
 // of `member_size` bytes.
 void write_gz_from_c(Ctx& c, dftu_plugin_host& host, dstd::String path,
                      dstd::CStringView text, std::uint64_t member_size,
                      dftu_gz_summary* summary) {
     ::dftu_gz_writer* w = nullptr;
-    ::dftu_task* t = nullptr;
-    REQUIRE(dftu_test_gz_open(c.get(), &host, path.c_str(), member_size, &w,
-                              &t) >= 0);
+    ::dftu_task* t = open_gz(c, host, path, member_size, &w);
     REQUIRE(w != nullptr);
     REQUIRE(run(t) == DFTU_OK);
     REQUIRE(dftu_test_gz_append(c.get(), &host, w, text.data(),
@@ -746,17 +718,14 @@ TEST_CASE("C ABI: lines_open reads a plain file by line range from C") {
     const dstd::String path =
         write_text(env.dir() + "/lines.txt", "one\ntwo\nthree\nfour\nfive\n");
 
-    ::dftu_line_reader* r = nullptr;
-    REQUIRE(dftu_test_lines_open(c.get(), &host, path.c_str(), 2, 4, &r) >= 0);
     dstd::Vector<std::uint64_t> firsts;
-    auto lines = read_lines(c, host, r, 2, &firsts);
+    auto lines = read_line_range(c, host, path, 2, 4, 2, &firsts);
     REQUIRE(lines.size() == 3);
     CHECK(lines[0] == "two");
     CHECK(lines[2] == "four");
     REQUIRE(firsts.size() == 2);
     CHECK(firsts[0] == 2);
     CHECK(firsts[1] == 4);
-    dftu_test_lines_close(&host, r);
 }
 
 TEST_CASE("C ABI: lines_open yields a last line with no trailing newline") {
@@ -766,12 +735,9 @@ TEST_CASE("C ABI: lines_open yields a last line with no trailing newline") {
     dftu_plugin_host& host = fx.host();
     const dstd::String path = write_text(env.dir() + "/nonl.txt", "a\nb\nlast");
 
-    ::dftu_line_reader* r = nullptr;
-    REQUIRE(dftu_test_lines_open(c.get(), &host, path.c_str(), 0, 0, &r) >= 0);
-    auto lines = read_lines(c, host, r, 0, nullptr);
+    auto lines = read_line_range(c, host, path, 0, 0, 0, nullptr);
     REQUIRE(lines.size() == 3);
     CHECK(lines[2] == "last");
-    dftu_test_lines_close(&host, r);
 }
 
 TEST_CASE("C ABI: gz writer round trip reads back through lines_open") {
@@ -790,13 +756,10 @@ TEST_CASE("C ABI: gz writer round trip reads back through lines_open") {
     CHECK(summary.members > 1);
     CHECK(summary.c_bytes > 0);
 
-    ::dftu_line_reader* r = nullptr;
-    REQUIRE(dftu_test_lines_open(c.get(), &host, path.c_str(), 5, 12, &r) >= 0);
-    auto lines = read_lines(c, host, r, 3, nullptr);
+    auto lines = read_line_range(c, host, path, 5, 12, 3, nullptr);
     REQUIRE(lines.size() == 8);
     CHECK(lines.front() == "event-line-4");
     CHECK(lines.back() == "event-line-11");
-    dftu_test_lines_close(&host, r);
 }
 
 TEST_CASE("C ABI: lines_open of a missing file is NOT_FOUND") {
@@ -874,8 +837,7 @@ TEST_CASE("C ABI: gz_append refuses data without a final newline") {
     const dstd::String path = env.dir() + "/nonl.pfw.gz";
 
     ::dftu_gz_writer* w = nullptr;
-    ::dftu_task* t = nullptr;
-    REQUIRE(dftu_test_gz_open(c.get(), &host, path.c_str(), 0, &w, &t) >= 0);
+    ::dftu_task* t = open_gz(c, host, path, 0, &w);
     REQUIRE(run(t) == DFTU_OK);
     CHECK(dftu_test_gz_append(c.get(), &host, w, "no newline", 10) ==
           DFTU_E_INVALID);
@@ -895,8 +857,7 @@ TEST_CASE("C ABI: gz_open into a missing directory fails the task") {
     dftu_plugin_host& host = fx.host();
     const dstd::String path = env.dir() + "/no_such_dir/out.pfw.gz";
     ::dftu_gz_writer* w = nullptr;
-    ::dftu_task* t = nullptr;
-    REQUIRE(dftu_test_gz_open(c.get(), &host, path.c_str(), 0, &w, &t) >= 0);
+    ::dftu_task* t = open_gz(c, host, path, 0, &w);
     dstd::String message;
     CHECK(run(t, &message) < 0);
     CHECK(message.find("gz_open") != dstd::String::npos);
@@ -969,6 +930,23 @@ TEST_CASE("C ABI: compress and decompress of a missing input are NOT_FOUND") {
                                  &size, &t) >= 0);
     CHECK(run(t, &message) == DFTU_E_NOT_FOUND);
     CHECK(message.find("decompress") != dstd::String::npos);
+}
+
+TEST_CASE("C ABI: compress and decompress refuse a null path") {
+    HostFixture fx;
+    Ctx c;
+    dftu_plugin_host& host = fx.host();
+    std::uint64_t size = 0;
+    ::dftu_task* t = nullptr;
+    CHECK(dftu_test_compress(c.get(), &host, nullptr, "out.gz", &size, &t) ==
+          DFTU_E_INVALID);
+    CHECK(t == nullptr);
+    CHECK(dftu_test_decompress(c.get(), &host, nullptr, "out.txt", &size, &t) ==
+          DFTU_E_INVALID);
+    CHECK(t == nullptr);
+    CHECK(dftu_test_decompress(c.get(), &host, "in.gz", nullptr, &size, &t) ==
+          DFTU_E_INVALID);
+    CHECK(t == nullptr);
 }
 
 TEST_CASE("C ABI: the file helpers answer for an existing file") {

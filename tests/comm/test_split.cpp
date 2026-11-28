@@ -17,12 +17,7 @@ using namespace dftracer::utils;
 
 namespace {
 
-comm::Communicator make_communicator(std::uint32_t ranks,
-                                     coro::Executor& exec) {
-    auto started = comm::Communicator::start_local(ranks, exec);
-    REQUIRE(started.has_value());
-    return std::move(*started);
-}
+using dftu_comm_test::make_communicator;
 
 /// What one rank got out of a split.
 struct Child {
@@ -35,25 +30,20 @@ struct Child {
 
 TEST_SUITE("CommSplit") {
     TEST_CASE("split orders the new ranks by key and leaves out no color") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(4, *rt.executor());
+        dftu_comm_test::World world(4);
         dstd::Vector<Child> children(4);
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 4,
-            [&communicator, &children](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
-                // Keys run against the parent order, and rank 3 stays out.
-                const std::uint32_t key = 3 - rank;
-                const std::uint32_t color =
-                    rank == 3 ? comm::Group::NO_COLOR : 7;
-                auto child = co_await group.split(color, key);
-                if (!child) co_return std::move(child).error();
-                children[rank] =
-                    Child{child->rank(), child->size(), child->id()};
-                auto barrier = co_await child->barrier();
-                co_return barrier;
-            });
+        auto errors = world.run([&children](comm::Group group,
+                                            std::uint32_t rank)
+                                    -> coro::CoroTask<dstd::Result<void>> {
+            // Keys run against the parent order, and rank 3 stays out.
+            const std::uint32_t key = 3 - rank;
+            const std::uint32_t color = rank == 3 ? comm::Group::NO_COLOR : 7;
+            auto child = co_await group.split(color, key);
+            if (!child) co_return std::move(child).error();
+            children[rank] = Child{child->rank(), child->size(), child->id()};
+            auto barrier = co_await child->barrier();
+            co_return barrier;
+        });
         for (std::uint32_t rank = 0; rank < 4; ++rank)
             CHECK_FALSE(errors[rank].has_value());
 
@@ -63,7 +53,7 @@ TEST_SUITE("CommSplit") {
         CHECK(children[1].rank == 1);
         CHECK(children[2].rank == 0);
         CHECK(children[0].id == children[2].id);
-        CHECK(children[0].id != communicator.world(0).id());
+        CHECK(children[0].id != world.communicator.world(0).id());
 
         CHECK(children[3].size == 0);
         CHECK(children[3].rank == 0);
@@ -71,14 +61,11 @@ TEST_SUITE("CommSplit") {
     }
 
     TEST_CASE("split breaks equal keys by the rank in the parent group") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(4, *rt.executor());
+        dftu_comm_test::World world(4);
         dstd::Vector<std::uint32_t> new_ranks(4);
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 4,
-            [&communicator, &new_ranks](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        auto errors =
+            world.run([&new_ranks](comm::Group group, std::uint32_t rank)
+                          -> coro::CoroTask<dstd::Result<void>> {
                 auto child = co_await group.split(5, 0);
                 if (!child) co_return std::move(child).error();
                 new_ranks[rank] = child->rank();
@@ -94,41 +81,33 @@ TEST_SUITE("CommSplit") {
     }
 
     TEST_CASE("every rank that passes no color gets an empty group") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
-                auto child = co_await group.split(comm::Group::NO_COLOR, 0);
-                if (!child) co_return std::move(child).error();
-                if (child->size() != 0 || child->id() != 0 ||
-                    child->rank() != 0)
-                    co_return dstd::Error{dstd::Condition::Internal,
-                                          "the empty group is not empty"};
-                // The collectives of an empty group end at once.
-                auto first = co_await child->barrier();
-                if (!first) co_return std::move(first).error();
-                auto second = co_await child->split(1, 0);
-                if (!second) co_return std::move(second).error();
-                if (second->size() != 0)
-                    co_return dstd::Error{dstd::Condition::Internal,
-                                          "a split of nothing made a group"};
-                co_return {};
-            });
+        dftu_comm_test::World world(2);
+        auto errors = world.run([](comm::Group group, std::uint32_t)
+                                    -> coro::CoroTask<dstd::Result<void>> {
+            auto child = co_await group.split(comm::Group::NO_COLOR, 0);
+            if (!child) co_return std::move(child).error();
+            if (child->size() != 0 || child->id() != 0 || child->rank() != 0)
+                co_return dstd::Error{dstd::Condition::Internal,
+                                      "the empty group is not empty"};
+            // The collectives of an empty group end at once.
+            auto first = co_await child->barrier();
+            if (!first) co_return std::move(first).error();
+            auto second = co_await child->split(1, 0);
+            if (!second) co_return std::move(second).error();
+            if (second->size() != 0)
+                co_return dstd::Error{dstd::Condition::Internal,
+                                      "a split of nothing made a group"};
+            co_return {};
+        });
         CHECK_FALSE(errors[0].has_value());
         CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("two groups of one split progress at once") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(4, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 4,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::World world(4);
+        auto errors = world.run(
+            [](comm::Group group,
+               std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
                 auto child = co_await group.split(rank / 2, rank);
                 if (!child) co_return std::move(child).error();
                 if (child->size() != 2)
@@ -146,26 +125,21 @@ TEST_SUITE("CommSplit") {
     }
 
     TEST_CASE("a child group splits again with its own id and sequence") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(4, *rt.executor());
+        dftu_comm_test::World world(4);
         dstd::Vector<Child> grand(4);
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 4,
-            [&communicator,
-             &grand](std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
-                auto child = co_await group.split(rank / 2, rank);
-                if (!child) co_return std::move(child).error();
-                auto nested = co_await child->split(rank % 2, 0);
-                if (!nested) co_return std::move(nested).error();
-                grand[rank] =
-                    Child{nested->rank(), nested->size(), nested->id()};
-                if (nested->id() == child->id() || nested->id() == group.id())
-                    co_return dstd::Error{dstd::Condition::Internal,
-                                          "a group reused an id"};
-                auto barrier = co_await nested->barrier();
-                co_return barrier;
-            });
+        auto errors = world.run([&grand](comm::Group group, std::uint32_t rank)
+                                    -> coro::CoroTask<dstd::Result<void>> {
+            auto child = co_await group.split(rank / 2, rank);
+            if (!child) co_return std::move(child).error();
+            auto nested = co_await child->split(rank % 2, 0);
+            if (!nested) co_return std::move(nested).error();
+            grand[rank] = Child{nested->rank(), nested->size(), nested->id()};
+            if (nested->id() == child->id() || nested->id() == group.id())
+                co_return dstd::Error{dstd::Condition::Internal,
+                                      "a group reused an id"};
+            auto barrier = co_await nested->barrier();
+            co_return barrier;
+        });
         for (std::uint32_t rank = 0; rank < 4; ++rank) {
             CHECK_FALSE(errors[rank].has_value());
             CHECK(grand[rank].size == 1);
@@ -177,13 +151,10 @@ TEST_SUITE("CommSplit") {
     }
 
     TEST_CASE("a rank that splits while a peer barriers is an error") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::World world(2);
+        auto errors = world.run(
+            [](comm::Group group,
+               std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
                 if (rank == 0) {
                     auto child = co_await group.split(0, 0);
                     if (!child) co_return std::move(child).error();
@@ -199,14 +170,11 @@ TEST_SUITE("CommSplit") {
         CHECK(dftu_comm_test::has_text(*errors[0], "monitored_barrier"));
     }
     TEST_CASE("an error names the ranks of the group that made the call") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(4, *rt.executor());
+        dftu_comm_test::World world(4);
         std::atomic<bool> finished{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 4,
-            [&communicator, &finished](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group parent = communicator.world(rank);
+        auto errors =
+            world.run([&finished](comm::Group parent, std::uint32_t rank)
+                          -> coro::CoroTask<dstd::Result<void>> {
                 // Keys run the other way, so world rank 0 is child rank 3.
                 auto child = co_await parent.split(0, 3 - rank);
                 if (!child) co_return std::move(child).error();
@@ -224,9 +192,9 @@ TEST_SUITE("CommSplit") {
             });
         REQUIRE(errors[0].has_value());
         CHECK(errors[0]->is(dstd::Condition::Timeout));
-        CHECK(dftu_comm_test::has_text(*errors[0], "aborted by rank 3"));
-        CHECK(dftu_comm_test::has_text(*errors[0], "missing ranks: 0, 1, 2"));
-        CHECK(dftu_comm_test::count_text(*errors[0], "group ") == 1);
+        const dstd::StringView named[] = {"aborted by rank 3",
+                                          "missing ranks: 0, 1, 2"};
+        dftu_comm_test::check_group_error(*errors[0], named);
         for (std::uint32_t rank = 1; rank < 4; ++rank) {
             REQUIRE(errors[rank].has_value());
             CHECK(errors[rank]->message() == errors[0]->message());

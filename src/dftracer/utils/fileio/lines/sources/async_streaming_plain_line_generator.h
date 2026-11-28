@@ -52,14 +52,10 @@ inline coro::AsyncGenerator<dstd::Result<Line>> async_streaming_plain_lines(
             }
             const std::size_t nl_pos =
                 static_cast<std::size_t>(static_cast<const char*>(nl) - data);
-            dstd::StringView line(data + pos, nl_pos - pos);
-            if (!line_buffer.empty()) {
-                line_buffer.append(line);
-                line = line_buffer;
-            }
+            const dstd::StringView line = complete_line(
+                line_buffer, dstd::StringView(data + pos, nl_pos - pos));
             current_line++;
-            if ((start_line == 0 || current_line >= start_line) &&
-                (end_line == 0 || current_line <= end_line)) {
+            if (is_line_in_range(current_line, start_line, end_line)) {
                 co_yield dstd::Result<Line>(Line(line, current_line));
             }
             if (end_line > 0 && current_line >= end_line) co_return;
@@ -69,8 +65,7 @@ inline coro::AsyncGenerator<dstd::Result<Line>> async_streaming_plain_lines(
     }
     if (!line_buffer.empty()) {
         current_line++;
-        if ((start_line == 0 || current_line >= start_line) &&
-            (end_line == 0 || current_line <= end_line)) {
+        if (is_line_in_range(current_line, start_line, end_line)) {
             co_yield dstd::Result<Line>(
                 Line(dstd::StringView(line_buffer), current_line));
         }

@@ -10,6 +10,7 @@
 #include <dftracer/utils/trace/views/view_aggregate.h>
 #include <doctest/doctest.h>
 #include <simdjson.h>
+#include <trace/views/fold_event_helpers.h>
 
 #include <optional>
 
@@ -19,23 +20,9 @@ using namespace dftracer::utils;
 // byte-for-byte (the same contract the old view_aggregate helpers gave), so the
 // hot-path rewire is identical by construction.
 using namespace dftracer::utils::trace::views::detail;
+using namespace fold_event_helpers;
 
 namespace {
-
-FoldEvent extract_fold_event(simdjson::dom::element root,
-                             dstd::StringIntern& intern, bool needs_args,
-                             const dstd::Vector<dstd::String>* extra = nullptr,
-                             bool capture_schema = false) {
-    FoldEvent ev;
-    extract_fold_event_into(ev, root, intern, needs_args, extra,
-                            capture_schema);
-    return ev;
-}
-
-dstd::String padded(dstd::String s) {
-    s.resize(s.size() + simdjson::SIMDJSON_PADDING, '\0');
-    return s;
-}
 
 simdjson::dom::element parse(simdjson::dom::parser& p, dstd::String& buf,
                              dstd::StringView json) {
@@ -61,42 +48,55 @@ dstd::String to_str_ref(simdjson::dom::element e) {
 }
 
 dstd::Optional<double> to_number_ref(simdjson::dom::element e) {
-    double d;
-    if (e.get_double().get(d) == simdjson::SUCCESS) return d;
-    std::int64_t i;
-    if (e.get_int64().get(i) == simdjson::SUCCESS)
-        return static_cast<double>(i);
-    std::uint64_t u;
-    if (e.get_uint64().get(u) == simdjson::SUCCESS)
-        return static_cast<double>(u);
-    return dstd::nullopt;
+    switch (e.type()) {
+        case simdjson::dom::element_type::DOUBLE:
+            return e.get_double().value_unsafe();
+        case simdjson::dom::element_type::INT64:
+            return static_cast<double>(e.get_int64().value_unsafe());
+        case simdjson::dom::element_type::UINT64:
+            return static_cast<double>(e.get_uint64().value_unsafe());
+        default:
+            return dstd::nullopt;
+    }
+}
+
+// `convert` of the member `key` of `root`, or of the one in its args, or
+// `missing`.
+template <class Convert, class T>
+T top_or_args(simdjson::dom::element root, dstd::StringView key,
+              Convert convert, T missing) {
+    auto r = root[key];
+    if (!r.error()) return convert(r.value_unsafe());
+    auto args = root["args"];
+    if (!args.error() && args.is_object()) {
+        auto rr = args[key];
+        if (!rr.error()) return convert(rr.value_unsafe());
+    }
+    return missing;
 }
 
 dstd::String top_or_args_str(simdjson::dom::element root,
                              dstd::StringView key) {
-    auto r = root[key];
-    if (!r.error()) return to_str_ref(r.value_unsafe());
-    auto args = root["args"];
-    if (!args.error() && args.is_object()) {
-        auto rr = args[key];
-        if (!rr.error()) return to_str_ref(rr.value_unsafe());
-    }
-    return {};
+    return top_or_args(root, key, to_str_ref, dstd::String());
 }
 
 dstd::Optional<double> agg_field(simdjson::dom::element root,
                                  dstd::StringView field) {
-    auto r = root[field];
-    if (!r.error()) return to_number_ref(r.value_unsafe());
-    auto args = root["args"];
-    if (!args.error() && args.is_object()) {
-        auto rr = args[field];
-        if (!rr.error()) return to_number_ref(rr.value_unsafe());
-    }
-    return dstd::nullopt;
+    return top_or_args(root, field, to_number_ref,
+                       dstd::Optional<double>(dstd::nullopt));
 }
 
 }  // namespace
+
+template <class A, class B>
+void check_same_field(const A& a, const B& b, dstd::StringView field) {
+    CAPTURE(field);
+    CHECK(a.value(field) == b.value(field));
+    auto an = a.number(field);
+    auto bn = b.number(field);
+    CHECK(an.has_value() == bn.has_value());
+    if (an) CHECK(*an == doctest::Approx(*bn));
+}
 
 TEST_SUITE("EventSource") {
     TEST_CASE("DomSource.value matches top_or_args_str across field shapes") {
@@ -166,12 +166,7 @@ TEST_SUITE("EventSource") {
         for (const char* field :
              {"name", "cat", "pid", "tid", "ts", "dur", "fhash", "hhash", "ret",
               "rate", "path", "absent"}) {
-            CAPTURE(field);
-            CHECK(pod.value(field) == dom.value(field));
-            auto pn = pod.number(field);
-            auto dn = dom.number(field);
-            CHECK(pn.has_value() == dn.has_value());
-            if (pn) CHECK(*pn == doctest::Approx(*dn));
+            check_same_field(pod, dom, field);
         }
 
         // Group dims read args-only (fhash/hhash/arg), which must also match.
@@ -211,12 +206,7 @@ TEST_SUITE("EventSource") {
 
         for (const char* field : {"cqe.raw_ns", "args.cqe.raw_ns", "ibv.qp",
                                   "args.ibv.qp", "mlx5.op", "args.mlx5.op"}) {
-            CAPTURE(field);
-            CHECK(dom.value(field) == pod.value(field));
-            auto dn = dom.number(field);
-            auto pn = pod.number(field);
-            CHECK(dn.has_value() == pn.has_value());
-            if (dn) CHECK(*dn == doctest::Approx(*pn));
+            check_same_field(dom, pod, field);
         }
 
         CHECK(dom.number("cqe.raw_ns").has_value());

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
+#include <dataframe/columns_match.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
@@ -68,6 +69,34 @@ dstd::Vector<AggSpec> mixed_specs() {
     };
 }
 
+DataFrame sorted_frame(dataframe::AggState& state, dstd::StringView key) {
+    dataframe::agg_sort_groups(state);
+    return dataframe::agg_finalize(state, key);
+}
+
+DataFrame coarsened_to_k1(const dataframe::AggState& fine) {
+    auto coarse = dataframe::agg_regroup(
+        fine, dftu_utils_test::span_of<std::int32_t>({0}));
+    return sorted_frame(*coarse, "k1");
+}
+
+DataFrame direct_by_k1(const Sample& s) {
+    auto direct = dftu_utils_test::ok(
+        dataframe::group_agg_state(s.keys1, s.values, mixed_specs()));
+    return sorted_frame(*direct, "k1");
+}
+
+void check_mixed_match(const DataFrame& got, const DataFrame& want,
+                       Cmp real = Cmp::Near) {
+    check_columns_match(got, want,
+                        {{"sum", Cmp::Int},
+                         {"cnt", Cmp::Int},
+                         {"mean", real},
+                         {"p50", real},
+                         {"tags", Cmp::Text},
+                         {"argmax", Cmp::Text}});
+}
+
 }  // namespace
 
 TEST_CASE("group_agg_state + agg_finalize matches group_agg") {
@@ -79,21 +108,8 @@ TEST_CASE("group_agg_state + agg_finalize matches group_agg") {
         s.keys1, s.values, mixed_specs(), dstd::Vector<dstd::String>{"k1"}));
     REQUIRE(a.num_rows() == b.num_rows());
     REQUIRE(a.names == b.names);
-    for (std::int64_t r = 0; r < a.num_rows(); ++r) {
-        CHECK(a.column("sum").data<std::int64_t>()[r] ==
-              b.column("sum").data<std::int64_t>()[r]);
-        CHECK(a.column("cnt").data<std::int64_t>()[r] ==
-              b.column("cnt").data<std::int64_t>()[r]);
-        CHECK(a.column("mean").data<double>()[r] ==
-              doctest::Approx(b.column("mean").data<double>()[r]));
-        CHECK(a.column("p50").data<double>()[r] ==
-              doctest::Approx(b.column("p50").data<double>()[r]));
-        CHECK(a.column("hist").length() == b.column("hist").length());
-        CHECK(dstd::String(a.column("tags").string_at(r)) ==
-              dstd::String(b.column("tags").string_at(r)));
-        CHECK(dstd::String(a.column("argmax").string_at(r)) ==
-              dstd::String(b.column("argmax").string_at(r)));
-    }
+    check_mixed_match(a, b);
+    CHECK(a.column("hist").length() == b.column("hist").length());
 }
 
 TEST_CASE("group_agg keeps a Uint64 key's type and its > 2^63 value") {
@@ -146,33 +162,12 @@ TEST_CASE("agg_regroup coarsens (k1,k2)->k1 matching a direct k1 group_agg") {
     auto fine = dftu_utils_test::ok(
         dataframe::group_agg_state(s.keys2, s.values, mixed_specs()));
 
-    auto coarse = dataframe::agg_regroup(
-        *fine, dftu_utils_test::span_of<std::int32_t>({0}));  // keep k1 only
-    dataframe::agg_sort_groups(*coarse);
-    DataFrame got = dataframe::agg_finalize(*coarse, "k1");
-
-    auto direct_st = dftu_utils_test::ok(
-        dataframe::group_agg_state(s.keys1, s.values, mixed_specs()));
-    dataframe::agg_sort_groups(*direct_st);
-    DataFrame want = dataframe::agg_finalize(*direct_st, "k1");
+    DataFrame got = coarsened_to_k1(*fine);
+    DataFrame want = direct_by_k1(s);
 
     REQUIRE(got.num_rows() == want.num_rows());
-    for (std::int64_t r = 0; r < got.num_rows(); ++r) {
-        CHECK(got.column("k1").data<std::int64_t>()[r] ==
-              want.column("k1").data<std::int64_t>()[r]);
-        CHECK(got.column("sum").data<std::int64_t>()[r] ==
-              want.column("sum").data<std::int64_t>()[r]);
-        CHECK(got.column("cnt").data<std::int64_t>()[r] ==
-              want.column("cnt").data<std::int64_t>()[r]);
-        CHECK(got.column("mean").data<double>()[r] ==
-              doctest::Approx(want.column("mean").data<double>()[r]));
-        CHECK(got.column("p50").data<double>()[r] ==
-              doctest::Approx(want.column("p50").data<double>()[r]));
-        CHECK(dstd::String(got.column("tags").string_at(r)) ==
-              dstd::String(want.column("tags").string_at(r)));
-        CHECK(dstd::String(got.column("argmax").string_at(r)) ==
-              dstd::String(want.column("argmax").string_at(r)));
-    }
+    check_columns_match(got, want, {{"k1", Cmp::Int}});
+    check_mixed_match(got, want);
     // Hist survives regroup as a list column with a row per group.
     CHECK(got.column("hist").length() == want.column("hist").length());
 }
@@ -200,23 +195,15 @@ TEST_CASE("agg_regroup preserves occupancy busy/active exactly") {
 
     auto fine =
         dftu_utils_test::ok(dataframe::group_agg_state(keys2, values, specs));
-    auto coarse = dataframe::agg_regroup(
-        *fine, dftu_utils_test::span_of<std::int32_t>({0}));
-    dataframe::agg_sort_groups(*coarse);
-    DataFrame got = dataframe::agg_finalize(*coarse, "k1");
+    DataFrame got = coarsened_to_k1(*fine);
 
     auto direct =
         dftu_utils_test::ok(dataframe::group_agg_state(keys1, values, specs));
-    dataframe::agg_sort_groups(*direct);
-    DataFrame want = dataframe::agg_finalize(*direct, "k1");
+    DataFrame want = sorted_frame(*direct, "k1");
 
     REQUIRE(got.num_rows() == want.num_rows());
-    for (std::int64_t r = 0; r < got.num_rows(); ++r) {
-        CHECK(got.column("busy").data<double>()[r] ==
-              doctest::Approx(want.column("busy").data<double>()[r]));
-        CHECK(got.column("active").data<double>()[r] ==
-              doctest::Approx(want.column("active").data<double>()[r]));
-    }
+    check_columns_match(got, want,
+                        {{"busy", Cmp::Near}, {"active", Cmp::Near}});
 }
 
 TEST_CASE("agg_regroup with bucket_recut coarsens the time grain") {
@@ -259,16 +246,11 @@ TEST_CASE("agg_regroup with bucket_recut coarsens the time grain") {
         *direct, dstd::Vector<dstd::String>{"bucket", "grp"});
 
     REQUIRE(got.num_rows() == want.num_rows());
-    for (std::int64_t r = 0; r < got.num_rows(); ++r) {
-        CHECK(got.column("bucket").data<std::int64_t>()[r] ==
-              want.column("bucket").data<std::int64_t>()[r]);
-        CHECK(got.column("grp").data<std::int64_t>()[r] ==
-              want.column("grp").data<std::int64_t>()[r]);
-        CHECK(got.column("sum").data<std::int64_t>()[r] ==
-              want.column("sum").data<std::int64_t>()[r]);
-        CHECK(got.column("cnt").data<std::int64_t>()[r] ==
-              want.column("cnt").data<std::int64_t>()[r]);
-    }
+    check_columns_match(got, want,
+                        {{"bucket", Cmp::Int},
+                         {"grp", Cmp::Int},
+                         {"sum", Cmp::Int},
+                         {"cnt", Cmp::Int}});
 }
 
 namespace {
@@ -302,8 +284,7 @@ TEST_CASE("AggState dyn: per-batch name discovery unions into each group") {
         *st, s.keys, {}, dstd::Vector<AggDynInput>{{"x", &s.sx}}));
     dftu_utils_test::ok(agg_accumulate(
         *st, s.keys, {}, dstd::Vector<AggDynInput>{{"y", &s.sy}}));
-    dataframe::agg_sort_groups(*st);
-    DataFrame r = dataframe::agg_finalize(*st, "k");
+    DataFrame r = sorted_frame(*st, "k");
 
     REQUIRE(r.num_rows() == 2);
     const dstd::Vector<dstd::String> expect{
@@ -331,8 +312,7 @@ TEST_CASE("AggState dyn: an Int64 arg keeps a stable exact Int64 sum column") {
                                  {{AggOp::Sum, 0.0, "sum_"}});
     dftu_utils_test::ok(
         agg_accumulate(*st, keys, {}, dstd::Vector<AggDynInput>{{"z", &sz}}));
-    dataframe::agg_sort_groups(*st);
-    DataFrame r = dataframe::agg_finalize(*st, "k");
+    DataFrame r = sorted_frame(*st, "k");
     CHECK(r.column("sum_z").type() == TypeId::Int64);
     CHECK(r.column("sum_z").data<std::int64_t>()[0] == 12);
     CHECK(r.column("sum_z").data<std::int64_t>()[1] == 24);
@@ -350,8 +330,7 @@ TEST_CASE("AggState dyn: merge unions disjoint and overlapping names") {
     dftu_utils_test::ok(agg_accumulate(
         *b, s.keys, {}, dstd::Vector<AggDynInput>{{"y", &s.sy}, {"w", &sw}}));
     dataframe::agg_merge(*a, *b);
-    dataframe::agg_sort_groups(*a);
-    DataFrame r = dataframe::agg_finalize(*a, "k");
+    DataFrame r = sorted_frame(*a, "k");
 
     // Union of names: w, x, y (sorted). y was seen in both, so its count is the
     // sum of both contributions.
@@ -372,8 +351,7 @@ TEST_CASE("AggState dyn: serialize/deserialize round-trips the side-table") {
     dftu_utils_test::ok(
         agg_accumulate(*st, s.keys, {},
                        dstd::Vector<AggDynInput>{{"x", &s.sx}, {"y", &s.sy}}));
-    dataframe::agg_sort_groups(*st);
-    DataFrame want = dataframe::agg_finalize(*st, "k");
+    DataFrame want = sorted_frame(*st, "k");
 
     dstd::String blob = dataframe::agg_serialize(*st);
     auto back = dftu_utils_test::ok(dataframe::agg_deserialize(blob));
@@ -485,20 +463,7 @@ TEST_CASE(
         *dftu_utils_test::ok(dataframe::agg_deserialize(compact, true)), "k1");
     REQUIRE(a.names == b.names);
     REQUIRE(a.num_rows() == b.num_rows());
-    for (std::int64_t r = 0; r < a.num_rows(); ++r) {
-        CHECK(a.column("sum").data<std::int64_t>()[r] ==
-              b.column("sum").data<std::int64_t>()[r]);
-        CHECK(a.column("cnt").data<std::int64_t>()[r] ==
-              b.column("cnt").data<std::int64_t>()[r]);
-        CHECK(a.column("mean").data<double>()[r] ==
-              b.column("mean").data<double>()[r]);
-        CHECK(a.column("p50").data<double>()[r] ==
-              b.column("p50").data<double>()[r]);
-        CHECK(dstd::String(a.column("tags").string_at(r)) ==
-              dstd::String(b.column("tags").string_at(r)));
-        CHECK(dstd::String(a.column("argmax").string_at(r)) ==
-              dstd::String(b.column("argmax").string_at(r)));
-    }
+    check_mixed_match(a, b, Cmp::Real);
 }
 
 TEST_CASE("agg_regroup over serialize/deserialize round-trip is exact") {
@@ -515,25 +480,13 @@ TEST_CASE("agg_regroup over serialize/deserialize round-trip is exact") {
         auto one = dftu_utils_test::ok(dataframe::agg_deserialize(blob));
         dataframe::agg_merge(*rebuilt, *one);
     }
-    auto coarse = dataframe::agg_regroup(
-        *rebuilt, dftu_utils_test::span_of<std::int32_t>({0}));
-    dataframe::agg_sort_groups(*coarse);
-    DataFrame got = dataframe::agg_finalize(*coarse, "k1");
-
-    auto direct = dftu_utils_test::ok(
-        dataframe::group_agg_state(s.keys1, s.values, mixed_specs()));
-    dataframe::agg_sort_groups(*direct);
-    DataFrame want = dataframe::agg_finalize(*direct, "k1");
+    DataFrame got = coarsened_to_k1(*rebuilt);
+    DataFrame want = direct_by_k1(s);
 
     REQUIRE(got.num_rows() == want.num_rows());
-    for (std::int64_t r = 0; r < got.num_rows(); ++r) {
-        CHECK(got.column("sum").data<std::int64_t>()[r] ==
-              want.column("sum").data<std::int64_t>()[r]);
-        CHECK(got.column("p50").data<double>()[r] ==
-              doctest::Approx(want.column("p50").data<double>()[r]));
-        CHECK(dstd::String(got.column("tags").string_at(r)) ==
-              dstd::String(want.column("tags").string_at(r)));
-    }
+    check_columns_match(
+        got, want,
+        {{"sum", Cmp::Int}, {"p50", Cmp::Near}, {"tags", Cmp::Text}});
 }
 
 namespace {
@@ -542,11 +495,16 @@ namespace {
 // first batch carries the dynamics) and the full FieldStat per cell (taken when
 // the state holds the group already). Every reduction must answer the same from
 // either.
+void accumulate_dyn(dataframe::AggState& st, dstd::Vector<const Series*> keys,
+                    dstd::Vector<AggDynInput> inputs) {
+    dftu_utils_test::ok(agg_accumulate(st, keys, {}, inputs));
+}
+
 dataframe::AggStatePtr dyn_light_state(dstd::Vector<AggDynSpec> specs,
                                        dstd::Vector<const Series*> keys,
                                        dstd::Vector<AggDynInput> inputs) {
     auto st = dataframe::agg_new({}, specs);
-    dftu_utils_test::ok(agg_accumulate(*st, keys, {}, inputs));
+    accumulate_dyn(*st, keys, inputs);
     return st;
 }
 
@@ -632,8 +590,7 @@ TEST_CASE("AggState dyn: the light cells finalize like the full ones") {
     auto st =
         dyn_light_state({{AggOp::Sum, 0.0, "sum_"}, {AggOp::Count, 0.0, "n_"}},
                         d.keys, {{"a", &d.sa}, {"b", &d.sb}});
-    dataframe::agg_sort_groups(*st);
-    DataFrame r = dataframe::agg_finalize(*st, "k");
+    DataFrame r = sorted_frame(*st, "k");
     CHECK(r.column("sum_a").type() == TypeId::Int64);
     CHECK(r.column("sum_a").data<std::int64_t>()[0] == 23);
     CHECK(r.column("sum_a").data<std::int64_t>()[1] == 17);
@@ -664,8 +621,7 @@ TEST_CASE("AggState dyn: an Int64 sum stays exact through the light cells") {
     check_same_dyn(specs, keys, in);
 
     auto st = dyn_light_state(specs, keys, in);
-    dataframe::agg_sort_groups(*st);
-    DataFrame r = dataframe::agg_finalize(*st, "k");
+    DataFrame r = sorted_frame(*st, "k");
     // Group 0 sums to big exactly. Group 1 wraps, so its sum column is null.
     CHECK(!r.column("sum_a").is_null(0));
     CHECK(r.column("sum_a").data<std::int64_t>()[0] == big);
@@ -687,24 +643,12 @@ TEST_CASE("AggState dyn: a name fed two domains keeps the full cells") {
                                          {AggOp::Count, 0.0, "n_"}};
 
     auto light = dataframe::agg_new({}, specs);
-    dftu_utils_test::ok(agg_accumulate(
-        *light, keys, {},
-        dftu_utils_test::span_of<dftracer::utils::dataframe::AggDynInput>(
-            {{"a", &sa}})));
-    dftu_utils_test::ok(agg_accumulate(
-        *light, keys, {},
-        dftu_utils_test::span_of<dftracer::utils::dataframe::AggDynInput>(
-            {{"a", &sf}})));
+    accumulate_dyn(*light, keys, {{"a", &sa}});
+    accumulate_dyn(*light, keys, {{"a", &sf}});
     auto full = dataframe::agg_new({}, specs);
     dftu_utils_test::ok(agg_accumulate(*full, keys, {}));
-    dftu_utils_test::ok(agg_accumulate(
-        *full, keys, {},
-        dftu_utils_test::span_of<dftracer::utils::dataframe::AggDynInput>(
-            {{"a", &sa}})));
-    dftu_utils_test::ok(agg_accumulate(
-        *full, keys, {},
-        dftu_utils_test::span_of<dftracer::utils::dataframe::AggDynInput>(
-            {{"a", &sf}})));
+    accumulate_dyn(*full, keys, {{"a", &sa}});
+    accumulate_dyn(*full, keys, {{"a", &sf}});
     dataframe::agg_sort_groups(*light);
     dataframe::agg_sort_groups(*full);
     check_same_columns(dataframe::agg_finalize(*light, "k"),
@@ -731,14 +675,8 @@ TEST_CASE("AggState dyn: merge unions names through both layouts") {
     // Two batches, one naming a only and one naming a and b. Folding them into
     // one state is the merge's answer. a is in both, so it counts twice.
     auto ref = dataframe::agg_new({}, specs);
-    dftu_utils_test::ok(agg_accumulate(
-        *ref, keys, {},
-        dftu_utils_test::span_of<dftracer::utils::dataframe::AggDynInput>(
-            {{"a", &sa}})));
-    dftu_utils_test::ok(agg_accumulate(
-        *ref, keys, {},
-        dftu_utils_test::span_of<dftracer::utils::dataframe::AggDynInput>(
-            {{"a", &sa}, {"b", &sb}})));
+    accumulate_dyn(*ref, keys, {{"a", &sa}});
+    accumulate_dyn(*ref, keys, {{"a", &sa}, {"b", &sb}});
     dataframe::agg_sort_groups(*ref);
     const DataFrame w = dataframe::agg_finalize(*ref, "k");
     CHECK(w.column("n_a").data<std::int64_t>()[0] == 4);
@@ -758,10 +696,7 @@ TEST_CASE("AggState dyn: merge unions names through both layouts") {
     // A full other, one pass of both names, into a fresh destination. The same
     // batches folded once into one state.
     auto one_pass = dataframe::agg_new({}, specs);
-    dftu_utils_test::ok(agg_accumulate(
-        *one_pass, keys, {},
-        dftu_utils_test::span_of<dftracer::utils::dataframe::AggDynInput>(
-            {{"a", &sa}, {"b", &sb}})));
+    accumulate_dyn(*one_pass, keys, {{"a", &sa}, {"b", &sb}});
     dataframe::agg_sort_groups(*one_pass);
     const DataFrame w1 = dataframe::agg_finalize(*one_pass, "k");
 

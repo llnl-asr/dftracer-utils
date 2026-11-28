@@ -7,6 +7,7 @@
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/store/crc.h>
+#include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/store/extent_codec.h>
 #include <zdict.h>
 #include <zstd.h>
@@ -23,15 +24,6 @@ namespace {
 /// Level 1: extents are written on the appending thread, so speed comes first.
 constexpr int PAGE_ZSTD_LEVEL = 1;
 constexpr std::size_t META_HEADER_BYTES = 5;
-
-dstd::Unexpected<dstd::Error> parse_error() {
-    return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Parse));
-}
-
-dstd::Unexpected<dstd::Error> invalid_error() {
-    return dstd::Unexpected<dstd::Error>(
-        dstd::Error(dstd::Condition::InvalidArgument));
-}
 
 // Thread-local contexts and shared dictionaries outlive any query pool, so
 // every block they take, including the workspace a context sizes on first use,

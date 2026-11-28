@@ -31,6 +31,13 @@ static bool is_io_event(dstd::StringView name) {
     return false;
 }
 
+template <class Int>
+static void append_id(dstd::String& key, Int v) {
+    char buf[32];
+    auto [ptr, ec] = dstd::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc()) key.append(buf, ptr - buf);
+}
+
 static void build_group_key(dstd::String& key,
                             dstd::Span<const dstd::String> group_by,
                             const DFTracerEvent& ev) {
@@ -43,29 +50,15 @@ static void build_group_key(dstd::String& key,
         } else if (dim == "cat") {
             key += ev.cat;
         } else if (dim == "pid") {
-            char buf[32];
-            auto [ptr, ec] = dstd::to_chars(buf, buf + sizeof(buf), ev.pid);
-            if (ec == std::errc()) key.append(buf, ptr - buf);
+            append_id(key, ev.pid);
         } else if (dim == "tid") {
-            char buf[32];
-            auto [ptr, ec] = dstd::to_chars(buf, buf + sizeof(buf), ev.tid);
-            if (ec == std::errc()) key.append(buf, ptr - buf);
+            append_id(key, ev.tid);
         } else if (dim == "pid_tid") {
-            char buf[64];
-            auto [ptr, ec] = dstd::to_chars(buf, buf + sizeof(buf), ev.pid);
-            if (ec == std::errc()) {
-                key.append(buf, ptr - buf);
-                key.push_back(':');
-                auto [ptr2, ec2] =
-                    dstd::to_chars(ptr, buf + sizeof(buf), ev.tid);
-                if (ec2 == std::errc()) key.append(ptr, ptr2 - ptr);
-            }
-        } else if (dim == "fhash") {
-            if (ev.args.exists())
-                key += ev.args["fhash"].get<dstd::StringView>();
-        } else if (dim == "hhash") {
-            if (ev.args.exists())
-                key += ev.args["hhash"].get<dstd::StringView>();
+            append_id(key, ev.pid);
+            key.push_back(':');
+            append_id(key, ev.tid);
+        } else if (dim == "fhash" || dim == "hhash") {
+            if (ev.args.exists()) key += ev.args[dim].get<dstd::StringView>();
         }
     }
 }

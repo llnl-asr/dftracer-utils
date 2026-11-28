@@ -10,6 +10,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 #include <doctest/doctest.h>
+#include <runtime/scheduler/gated_tasks.h>
 
 #include <algorithm>
 #include <atomic>
@@ -20,16 +21,8 @@ using namespace dftracer::utils;
 
 namespace {
 
-coro::CoroTask<void> bump(std::atomic<int>* done) {
-    done->fetch_add(1, std::memory_order_relaxed);
-    co_return;
-}
-
-coro::CoroTask<void> gated(std::atomic<bool>* go, std::atomic<int>* done) {
-    while (!go->load(std::memory_order_acquire)) std::this_thread::yield();
-    done->fetch_add(1, std::memory_order_relaxed);
-    co_return;
-}
+using scheduler_test::bump;
+using scheduler_test::gated;
 
 // Blocks its worker until `flag` is set or 5 s pass, and records what it saw.
 coro::CoroTask<void> block_until(std::atomic<bool>* flag,

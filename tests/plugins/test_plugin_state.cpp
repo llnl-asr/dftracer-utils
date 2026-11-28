@@ -25,6 +25,7 @@
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <doctest/doctest.h>
+#include <plugins/fold_harness.h>
 #include <plugins/test_abi_ctx.h>
 #include <task_result.h>
 
@@ -37,6 +38,11 @@
 using namespace dftracer::utils;
 
 namespace {
+
+using plugin_test::finalize_now;
+using plugin_test::make_event;
+using plugin_test::run_slices;
+using plugin_test::stateless_plugin;
 
 constexpr const char* STATE_NAME = "state_test.by_name";
 constexpr int GROUPS = 1000;
@@ -177,36 +183,9 @@ dftu_state_desc make_desc(bool spillable) {
 
 /* ---- the host-side harness ---------------------------------------------- */
 
-// A plugin that contributes nothing but the registered state, so anything the
-// run produces came through the tier-2 path.
-dftu_plugin state_only_plugin() {
-    dftu_plugin p{};
-    p.struct_size = sizeof(p);
-    p.make_slice = [](dftu_ctx*, void*, void** out) -> dftu_status {
-        static int sentinel;
-        *out = &sentinel;
-        return DFTU_OK;
-    };
-    p.merge = [](dftu_ctx*, void*, void*) -> dftu_status { return DFTU_OK; };
-    p.on_finalize = [](dftu_ctx*, void*, const dftu_plugin_host*,
-                       dftu_task**) -> dftu_status { return DFTU_OK; };
-    p.destroy_slice = [](void*) {};
-    p.destroy = [](void*) {};
-    return p;
-}
-
 trace::views::detail::FoldEvent evt(dstd::StringIntern& intern,
                                     dstd::String name, std::uint64_t dur) {
-    trace::views::detail::FoldEvent fe;
-    fe.cat_id = intern.get_or_insert("POSIX");
-    fe.name_id = intern.get_or_insert(name);
-    fe.phase = trace::RecordPhase::Complete;
-    fe.pid = 1;
-    fe.tid = 1;
-    fe.ts = dur;
-    fe.dur = dur;
-    fe.has_dur = true;
-    return fe;
+    return make_event(intern, "POSIX", name, 1, 1, dur, dur);
 }
 
 // GROUPS distinct names, each seen once per slice, so every total depends on
@@ -223,19 +202,6 @@ dstd::Vector<dstd::Vector<trace::views::detail::FoldEvent>> slices(
     return out;
 }
 
-void finalize_now(plugins::host::PluginFold& f) {
-    Runtime rt(1);
-    dftu_utils_test::ok(
-        rt.submit(coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-                      const trace::views::detail::CoverageSet covered{};
-                      auto finalized = co_await f.finalize(covered);
-                      CHECK(finalized.has_value());
-                  }),
-                  "fin")
-            .wait());
-    rt.shutdown();
-}
-
 struct RunResult {
     Totals totals;
     std::size_t runs = 0;
@@ -245,26 +211,14 @@ struct RunResult {
 RunResult run_state(bool spillable, std::uint64_t budget, int n_slices) {
     plugins::host::StateRegistry registry{plugins::host::RegisteredState{
         STATE_NAME, make_desc(spillable), nullptr}};
-    dftu_plugin p = state_only_plugin();
+    // Contributes nothing but the registered state, so anything the run
+    // produces came through the tier-2 path.
+    dftu_plugin p = stateless_plugin(nullptr);
     dstd::StringIntern intern;
     plugins::NamedResultRegistry named;
     plugins::host::PluginFold master(&p, intern, nullptr, &named, "state_test",
                                      budget, &registry);
-    for (const dstd::Vector<trace::views::detail::FoldEvent>& evs :
-         slices(intern, n_slices)) {
-        auto slice = master.slice();
-        auto* pf = static_cast<plugins::host::PluginFold*>(slice.get());
-        trace::views::detail::ScanUnit unit{};
-        for (std::size_t at = 0; at < evs.size(); at += BATCH) {
-            const std::size_t n = std::min<std::size_t>(BATCH, evs.size() - at);
-            dftu_utils_test::ok(pf->step(trace::views::detail::FoldBatch{
-                dstd::Span<const trace::views::detail::FoldEvent>(
-                    evs.data() + at, n),
-                unit,
-                {}}));
-        }
-        dftu_utils_test::ok(master.merge(*pf));
-    }
+    run_slices(master, slices(intern, n_slices), BATCH);
 
     RunResult out;
     out.runs = master.state_spill_runs(STATE_NAME);

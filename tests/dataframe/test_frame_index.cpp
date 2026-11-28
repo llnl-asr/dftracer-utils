@@ -2,6 +2,7 @@
 // The native row index: every frame op has a rule, and each rule (keep,
 // rebuild, drop) holds for a two-level index.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -36,11 +37,9 @@ Series i64s(dstd::Vector<std::int64_t> v) {
 // k1 = [1, 1, 2, 2, 3, 3], k2 = [10, 20, 10, 20, 10, 20], v = [6, 5, 4, 3, 2,
 // 1]
 DataFrame make_frame() {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k1", "k2", "v"});
-    df.columns.push_back(i64s({1, 1, 2, 2, 3, 3}));
-    df.columns.push_back(i64s({10, 20, 10, 20, 10, 20}));
-    df.columns.push_back(i64s({6, 5, 4, 3, 2, 1}));
+    DataFrame df = test_types::frame(
+        {"k1", "k2", "v"}, i64s({1, 1, 2, 2, 3, 3}),
+        i64s({10, 20, 10, 20, 10, 20}), i64s({6, 5, 4, 3, 2, 1}));
     return df;
 }
 
@@ -450,13 +449,9 @@ TEST_CASE("without_hidden_index_columns drops only __index_level_<digits>__") {
     CHECK_FALSE(is_hidden_index_name("__index_level_1x__"));
     CHECK_FALSE(is_hidden_index_name("user"));
 
-    DataFrame df;
-    df.names = dstd::make_shared_strings(
-        {"user", "__index_level_0__", "__index_level_x", "m"});
-    df.columns.push_back(i64s({1, 2}));
-    df.columns.push_back(i64s({3, 4}));
-    df.columns.push_back(i64s({5, 6}));
-    df.columns.push_back(i64s({7, 8}));
+    DataFrame df = test_types::frame(
+        {"user", "__index_level_0__", "__index_level_x", "m"}, i64s({1, 2}),
+        i64s({3, 4}), i64s({5, 6}), i64s({7, 8}));
     const dstd::StringView index[] = {"__index_level_0__", "__index_level_x",
                                       "m"};
     const DataFrame indexed = ok(df.with_index(index));

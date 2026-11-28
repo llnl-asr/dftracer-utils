@@ -201,37 +201,8 @@ struct FieldStat {
         }
     }
 
-    void add(std::int64_t x) {
-        const bool first = n == 0;
-        add_double(static_cast<double>(x));
-        if (first) {
-            domain = FieldStatDomain::I64;
-            esum = emin = emax = x;
-        } else if (domain == FieldStatDomain::I64) {
-            add_i64(x);
-            if (x < emin) emin = x;
-            if (x > emax) emax = x;
-        } else {
-            domain = FieldStatDomain::F64;  // mixed with U64/F64
-        }
-    }
-
-    void add(std::uint64_t x) {
-        const bool first = n == 0;
-        add_double(static_cast<double>(x));
-        if (first) {
-            domain = FieldStatDomain::U64;
-            esum = emin = emax = std::bit_cast<std::int64_t>(x);
-        } else if (domain == FieldStatDomain::U64) {
-            add_u64(x);
-            if (x < std::bit_cast<std::uint64_t>(emin))
-                emin = std::bit_cast<std::int64_t>(x);
-            if (x > std::bit_cast<std::uint64_t>(emax))
-                emax = std::bit_cast<std::int64_t>(x);
-        } else {
-            domain = FieldStatDomain::F64;  // mixed with I64/F64
-        }
-    }
+    void add(std::int64_t x) { add_with<true>(x); }
+    void add(std::uint64_t x) { add_with<true>(x); }
 
     void add_i64(std::int64_t x) {
         if (dstd::bits::add_overflow(esum, x, &esum)) [[unlikely]]

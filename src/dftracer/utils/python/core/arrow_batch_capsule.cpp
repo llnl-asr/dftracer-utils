@@ -5,30 +5,14 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/python/core/arrow_batch_capsule.h>
+#include <dftracer/utils/python/core/arrow_helpers.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/type_helpers.h>
 #include <nanoarrow/nanoarrow.h>
 
 using Batch = dftracer::utils::arrow::Batch;
-
-static void release_arrow_schema(PyObject *capsule) {
-    auto *schema = static_cast<ArrowSchema *>(
-        PyCapsule_GetPointer(capsule, "arrow_schema"));
-    if (schema && schema->release) {
-        schema->release(schema);
-    }
-    dftracer::utils::dstd::UniquePtr<ArrowSchema>(schema).reset();
-}
-
-static void release_arrow_array(PyObject *capsule) {
-    auto *array =
-        static_cast<ArrowArray *>(PyCapsule_GetPointer(capsule, "arrow_array"));
-    if (array && array->release) {
-        array->release(array);
-    }
-    dftracer::utils::dstd::UniquePtr<ArrowArray>(array).reset();
-}
+using namespace dftracer::utils::python::core;
 
 static PyObject *ArrowBatchCapsule_arrow_c_array(ArrowBatchCapsuleObject *self,
                                                  PyObject *args) {
@@ -48,7 +32,8 @@ static PyObject *ArrowBatchCapsule_arrow_c_array(ArrowBatchCapsuleObject *self,
     self->result->release_into(schema, array);
 
     PyObject *schema_capsule =
-        PyCapsule_New(schema, "arrow_schema", release_arrow_schema);
+        PyCapsule_New(schema, ARROW_CAPSULE_NAME<ArrowSchema>,
+                      release_arrow_capsule<ArrowSchema>);
     if (!schema_capsule) {
         if (schema->release) schema->release(schema);
         dftracer::utils::dstd::UniquePtr<ArrowSchema>(schema).reset();
@@ -58,7 +43,8 @@ static PyObject *ArrowBatchCapsule_arrow_c_array(ArrowBatchCapsuleObject *self,
     }
 
     PyObject *array_capsule =
-        PyCapsule_New(array, "arrow_array", release_arrow_array);
+        PyCapsule_New(array, ARROW_CAPSULE_NAME<ArrowArray>,
+                      release_arrow_capsule<ArrowArray>);
     if (!array_capsule) {
         Py_DECREF(schema_capsule);
         if (array->release) array->release(array);
@@ -90,8 +76,8 @@ static void ArrowBatchCapsule_dealloc(ArrowBatchCapsuleObject *self) {
 }
 
 static PyMethodDef ArrowBatchCapsule_methods[] = {
-    {"__arrow_c_array__", DFTU_PYCFUNCTION(ArrowBatchCapsule_arrow_c_array),
-     METH_VARARGS,
+    {"__arrow_c_array__",
+     DFTRACER_UTILS_PYCFUNCTION(ArrowBatchCapsule_arrow_c_array), METH_VARARGS,
      "Export as Arrow C Data Interface PyCapsule pair (schema, array)"},
     {NULL, NULL, 0, NULL}};
 

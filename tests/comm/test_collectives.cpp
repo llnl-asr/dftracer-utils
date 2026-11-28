@@ -37,7 +37,9 @@ using dftu_comm_test::Binding;
 using dftu_comm_test::binding_name;
 using dftu_comm_test::BINDINGS;
 using dftu_comm_test::bytes_of;
+using dftu_comm_test::check_cancel_aborts_group;
 using dftu_comm_test::for_each_run;
+using dftu_comm_test::gather_all;
 using dftu_comm_test::has_text;
 using dftu_comm_test::PerRank;
 using dftu_comm_test::RANK_COUNTS;
@@ -60,49 +62,19 @@ struct Best {
 /// A messaging that keeps the receives it is given, so a test ends one by hand
 /// after its provider is gone, as a transport thread that was already running
 /// that receive does.
-class ParkingMessaging final : public comm::backend::Messaging {
+class ParkingMessaging final : public dftu_comm_test::ForwardingMessaging {
    public:
-    explicit ParkingMessaging(dstd::SharedPtr<comm::backend::Messaging> inner)
-        : inner_(std::move(inner)) {}
+    using ForwardingMessaging::ForwardingMessaging;
 
-    comm::backend::OpId send(const comm::backend::MessageKey& key,
-                             comm::backend::Payload payload,
-                             comm::backend::StreamOpts opts,
-                             SendDone done) override {
-        return inner_->send(key, std::move(payload), opts, std::move(done));
-    }
     comm::backend::OpId recv(const comm::backend::MessageKey&,
                              RecvDone done) override {
         parked_.push_back(std::move(done));
         return comm::backend::NO_OP;
     }
-    comm::backend::OpId recv_any_source(const comm::backend::MessageKey& key,
-                                        std::uint32_t senders,
-                                        RecvFromDone done) override {
-        return inner_->recv_any_source(key, senders, std::move(done));
-    }
-    comm::backend::OpId recv_into(const comm::backend::MessageKey& key,
-                                  std::uint32_t senders,
-                                  dstd::Span<std::byte> buffer,
-                                  RecvIntoDone done) override {
-        return inner_->recv_into(key, senders, buffer, std::move(done));
-    }
-    bool cancel(const comm::backend::MessageKey& key, comm::backend::OpId op,
-                dstd::Error why) override {
-        return inner_->cancel(key, op, std::move(why));
-    }
-    void close(const comm::backend::MessageKey& key) override {
-        inner_->close(key);
-    }
-    void abort(std::uint64_t group, dstd::Error why) override {
-        inner_->abort(group, std::move(why));
-    }
-    void release(std::uint64_t group) override { inner_->release(group); }
 
     dstd::Vector<RecvDone>& parked() { return parked_; }
 
    private:
-    dstd::SharedPtr<comm::backend::Messaging> inner_;
     dstd::Vector<RecvDone> parked_;
 };
 
@@ -216,19 +188,12 @@ TEST_SUITE("CommCollectives") {
         "an all_gather gives every rank one buffer with a view per rank") {
         for_each_run([](Runtime& rt, comm::Communicator& communicator,
                         std::uint32_t ranks) {
-            dstd::Vector<comm::Gathered> got(ranks);
-            auto errors = run_ranks(
-                rt, ranks,
-                [&](std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                    comm::Group group = communicator.world(rank);
-                    const std::string word = word_of(rank);
-                    auto all_op = group.all_gather(bytes_of(word));
-                    auto all = co_await all_op;
-                    if (!all) co_return std::move(all).error();
-                    got[rank] = *all;
-                    co_return {};
+            auto got = gather_all(
+                rt, communicator, ranks,
+                [](std::uint32_t rank) { return word_of(rank); },
+                [](comm::Group& group, dstd::StringView word) {
+                    return group.all_gather(bytes_of(word));
                 });
-            CHECK(all_ok(errors));
             for (std::uint32_t rank = 0; rank < ranks; ++rank) {
                 REQUIRE(got[rank].size() == ranks);
                 const std::byte* at = got[rank].data().data();
@@ -248,21 +213,14 @@ TEST_SUITE("CommCollectives") {
     TEST_CASE("typed all_gather of equal counts reads as values") {
         for_each_run([](Runtime& rt, comm::Communicator& communicator,
                         std::uint32_t ranks) {
-            dstd::Vector<comm::Gathered> got(ranks);
-            auto errors = run_ranks(
-                rt, ranks,
-                [&](std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                    comm::Group group = communicator.world(rank);
-                    const dstd::Vector<double> values = {rank + 0.5,
-                                                         rank + 0.25};
-                    auto all_op =
-                        group.all_gather(dstd::Span<const double>(values));
-                    auto all = co_await all_op;
-                    if (!all) co_return std::move(all).error();
-                    got[rank] = *all;
-                    co_return {};
+            auto got = gather_all(
+                rt, communicator, ranks,
+                [](std::uint32_t rank) {
+                    return dstd::Vector<double>{rank + 0.5, rank + 0.25};
+                },
+                [](comm::Group& group, dstd::Span<const double> values) {
+                    return group.all_gather(values);
                 });
-            CHECK(all_ok(errors));
             for (std::uint32_t rank = 0; rank < ranks; ++rank) {
                 REQUIRE(got[rank].size() == ranks);
                 for (std::uint32_t from = 0; from < ranks; ++from) {
@@ -644,19 +602,14 @@ TEST_SUITE("CommCollectives") {
             CAPTURE(binding_name(binding));
             Runtime rt(4);
             comm::Communicator communicator = start(2, *rt.executor(), binding);
-            dstd::Vector<comm::Gathered> got(2);
-            auto errors = run_ranks(
-                rt, 2,
-                [&](std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                    comm::Group group = communicator.world(rank);
-                    const dstd::String word = "rank" + dstd::to_string(rank);
-                    auto all_op = group.all_gather(bytes_of(word));
-                    auto all = co_await all_op;
-                    if (!all) co_return std::move(all).error();
-                    got[rank] = *all;
-                    co_return {};
+            auto got = gather_all(
+                rt, communicator, 2,
+                [](std::uint32_t rank) {
+                    return "rank" + dstd::to_string(rank);
+                },
+                [](comm::Group& group, dstd::StringView word) {
+                    return group.all_gather(bytes_of(word));
                 });
-            CHECK(all_ok(errors));
             std::weak_ptr<const void> buffer = got[0].keep();
             REQUIRE_FALSE(buffer.expired());
             comm::Gathered second = got[1];
@@ -827,29 +780,12 @@ TEST_SUITE("CommCollectives") {
             CAPTURE(binding_name(binding));
             Runtime rt(4);
             comm::Communicator communicator = start(2, *rt.executor(), binding);
-            std::atomic<bool> cancelled{false};
-            auto errors = run_ranks(
-                rt, 2,
-                [&](std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                    comm::Group group = communicator.world(rank);
-                    const dstd::Vector<std::int32_t> values = {1};
-                    if (rank == 1)
-                        co_await dftu_comm_test::wait_flag(cancelled);
-                    comm::Op<comm::Gathered> op = group.all_gather(
-                        dstd::Span<const std::int32_t>(values));
-                    if (rank == 0) {
-                        op.cancel();
-                        cancelled.store(true, std::memory_order_release);
-                    }
-                    auto got = co_await op;
-                    if (!got) co_return std::move(got).error();
-                    co_return {};
+            const dstd::Vector<std::int32_t> values = {1};
+            check_cancel_aborts_group(
+                rt, communicator, dstd::Span<const std::int32_t>(values),
+                [](comm::Group& group, dstd::Span<const std::int32_t> sent) {
+                    return group.all_gather(sent);
                 });
-            REQUIRE(errors[0].has_value());
-            REQUIRE(errors[1].has_value());
-            CHECK(errors[0]->is(dstd::Condition::Cancelled));
-            CHECK(errors[1]->is(dstd::Condition::Cancelled));
-            CHECK(has_text(*errors[1], "aborted by rank 0"));
         }
     }
 
@@ -906,25 +842,23 @@ TEST_SUITE("CommCollectives") {
                 std::memcpy(acc + at, &left, sizeof(left));
             }
         };
+        int ended = 0;
+        auto done = [&ended](comm::backend::Table& into) {
+            return [&into, &ended](const comm::backend::SlotEnd& end) {
+                into = end.table;
+                ++ended;
+            };
+        };
         SUBCASE("every member that wants it gets the contributions") {
             auto zero = comm::backend::make_linear_collectives(messaging);
             auto one = comm::backend::make_linear_collectives(messaging);
             comm::backend::Table table0;
             comm::backend::Table table1;
-            int ended = 0;
-            auto done0 = [&](const comm::backend::SlotEnd& end) {
-                table0 = end.table;
-                ++ended;
-            };
-            auto done1 = [&](const comm::backend::SlotEnd& end) {
-                table1 = end.table;
-                ++ended;
-            };
             const auto wants = make_record(comm::backend::RECORD_WANTS);
-            CHECK(
-                one->arrive(1, 0, 2, 1, wants, contribution("second"), done1));
-            CHECK_FALSE(
-                zero->arrive(1, 0, 2, 0, wants, contribution("first"), done0));
+            CHECK(one->arrive(1, 0, 2, 1, wants, contribution("second"),
+                              done(table1)));
+            CHECK_FALSE(zero->arrive(1, 0, 2, 0, wants, contribution("first"),
+                                     done(table0)));
             CHECK(ended == 2);
             for (const auto* table : {&table0, &table1}) {
                 REQUIRE(table->size() == 2);
@@ -937,20 +871,11 @@ TEST_SUITE("CommCollectives") {
             auto one = comm::backend::make_linear_collectives(messaging);
             comm::backend::Table table0;
             comm::backend::Table table1;
-            int ended = 0;
-            auto done0 = [&](const comm::backend::SlotEnd& end) {
-                table0 = end.table;
-                ++ended;
-            };
-            auto done1 = [&](const comm::backend::SlotEnd& end) {
-                table1 = end.table;
-                ++ended;
-            };
             CHECK(one->arrive(1, 0, 2, 1, make_record(0),
-                              contribution("second"), done1));
+                              contribution("second"), done(table1)));
             CHECK_FALSE(zero->arrive(1, 0, 2, 0,
                                      make_record(comm::backend::RECORD_WANTS),
-                                     contribution("first"), done0));
+                                     contribution("first"), done(table0)));
             CHECK(ended == 2);
             REQUIRE(table0.size() == 2);
             CHECK(text_of(table0.at(1)) == "second");
@@ -963,13 +888,6 @@ TEST_SUITE("CommCollectives") {
             comm::backend::Table table0;
             comm::backend::Table table1;
             comm::backend::Table table2;
-            int ended = 0;
-            auto done = [&ended](comm::backend::Table& into) {
-                return [&into, &ended](const comm::backend::SlotEnd& end) {
-                    into = end.table;
-                    ++ended;
-                };
-            };
             const auto record = make_record(comm::backend::RECORD_WANTS |
                                             comm::backend::RECORD_COMBINE);
             auto number = [&](std::int32_t value) {

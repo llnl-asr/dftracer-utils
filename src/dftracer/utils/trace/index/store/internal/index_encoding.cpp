@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/store/internal/index_encoding.h>
 #include <dftracer/utils/trace/index/store/internal/payload_codec.h>
+#include <dftracer/utils/trace/index/store/internal/statistics_codec.h>
 
 namespace dftracer::utils::trace::index::store::internal::encoding {
 
@@ -43,21 +44,7 @@ dstd::String encode_metadata_record(std::uint64_t checkpoint_size,
 dstd::String encode_chunk_statistics_value(
     const trace::index::schemas::dft::ChunkStatistics& stats) {
     dstd::String value;
-    dstd::append_u64_be(value, stats.total_events);
-    dstd::append_u64_be(value, stats.min_timestamp_us);
-    dstd::append_u64_be(value, stats.max_timestamp_us);
-    dstd::append_u64_be(value,
-                        static_cast<std::uint64_t>(stats.duration_sum_us));
-    dstd::append_u64_be(value, stats.duration_min_us);
-    dstd::append_u64_be(value, stats.duration_max_us);
-    dstd::append_u64_be(value, stats.duration_count);
-    dstd::append_f64_be(value, stats.duration_m2);
-
-    auto duration_sketch = stats.duration_sketch.serialize();
-    append_blob(value, duration_sketch);
-
-    auto duration_histogram = stats.duration_histogram.to_json();
-    append_string(value, duration_histogram);
+    append_stats_head(value, stats);
 
     auto name_sketches = stats.serialize_name_duration_sketches();
     append_blob(value, name_sketches);

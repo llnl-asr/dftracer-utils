@@ -195,6 +195,16 @@ coro::CoroTask<dstd::Result<std::size_t>> GzipReader::read_async(
     co_return result;
 }
 
+dstd::Result<void> GzipReader::use_stream(StreamType type, RangeType range,
+                                          std::size_t from, std::size_t to) {
+    if (stream_cache_.can_continue(type, gz_path_, from, to)) return {};
+    auto new_stream = stream(
+        StreamConfig().stream_type(type).range_type(range).from(from).to(to));
+    if (!new_stream.has_value()) return new_stream.error();
+    stream_cache_.update(std::move(*new_stream), type, gz_path_, from, to);
+    return {};
+}
+
 coro::CoroTask<dstd::Result<std::size_t>> GzipReader::read_line_bytes_async(
     std::size_t start_bytes, std::size_t end_bytes, char *buffer,
     std::size_t buffer_size) {
@@ -208,19 +218,9 @@ coro::CoroTask<dstd::Result<std::size_t>> GzipReader::read_line_bytes_async(
                                      end_bytes, indexer_.get()->max_bytes());
     if (!valid.has_value()) co_return valid.error();
 
-    // Check if we can reuse cached stream
-    if (!stream_cache_.can_continue(StreamType::MultiLinesBytes, gz_path_,
-                                    start_bytes, end_bytes)) {
-        auto new_stream = stream(StreamConfig()
-                                     .stream_type(StreamType::MultiLinesBytes)
-                                     .range_type(RangeType::ByteRange)
-                                     .from(start_bytes)
-                                     .to(end_bytes));
-        if (!new_stream.has_value()) co_return new_stream.error();
-        stream_cache_.update(std::move(*new_stream),
-                             StreamType::MultiLinesBytes, gz_path_, start_bytes,
-                             end_bytes);
-    }
+    auto cached = use_stream(StreamType::MultiLinesBytes, RangeType::ByteRange,
+                             start_bytes, end_bytes);
+    if (!cached.has_value()) co_return cached.error();
 
     auto read = co_await stream_cache_.get()->read_async(buffer, buffer_size);
     if (!read.has_value()) co_return read.error();
@@ -240,18 +240,9 @@ coro::CoroTask<dstd::Result<dstd::String>> GzipReader::read_lines_async(
         validate_line_range(start_line, end_line, indexer_.get()->line_count());
     if (!valid.has_value()) co_return valid.error();
 
-    // Check if we can reuse cached stream
-    if (!stream_cache_.can_continue(StreamType::MultiLines, gz_path_,
-                                    start_line, end_line)) {
-        auto new_stream = stream(StreamConfig()
-                                     .stream_type(StreamType::MultiLines)
-                                     .range_type(RangeType::LineRange)
-                                     .from(start_line)
-                                     .to(end_line));
-        if (!new_stream.has_value()) co_return new_stream.error();
-        stream_cache_.update(std::move(*new_stream), StreamType::MultiLines,
-                             gz_path_, start_line, end_line);
-    }
+    auto cached = use_stream(StreamType::MultiLines, RangeType::LineRange,
+                             start_line, end_line);
+    if (!cached.has_value()) co_return cached.error();
 
     dstd::String result;
     // Pre-allocate to avoid reallocations (like old StringLineProcessor)
@@ -273,6 +264,30 @@ coro::CoroTask<dstd::Result<dstd::String>> GzipReader::read_lines_async(
     co_return result;
 }
 
+coro::CoroTask<dstd::Result<void>> GzipReader::process_range(
+    StreamConfig config, LineProcessor &processor) {
+    const bool is_line = config.stream_type() == StreamType::Line;
+    processor.begin(config.start(), config.end());
+    auto opened = stream(config);
+    if (!opened.has_value()) co_return opened.error();
+    auto lines = std::move(*opened);
+    dstd::Vector<char> buffer(default_buffer_size_);
+    while (!lines->done()) {
+        auto reading = lines->read_async(buffer.data(), buffer.size());
+        auto read = co_await reading;
+        if (!read.has_value()) co_return read.error();
+        std::size_t size = *read;
+        if (size == 0) break;
+        if (is_line && buffer[size - 1] == '\n') --size;
+        auto processing =
+            processor.process(dstd::StringView(buffer.data(), size));
+        const auto accepted = co_await processing;
+        if (is_line && !accepted) break;
+    }
+    processor.end();
+    co_return dstd::Result<void>{};
+}
+
 coro::CoroTask<dstd::Result<void>> GzipReader::read_lines_with_processor_async(
     std::size_t start_line, std::size_t end_line, LineProcessor &processor) {
     check_reader_state(is_open_, indexer_.get());
@@ -281,43 +296,13 @@ coro::CoroTask<dstd::Result<void>> GzipReader::read_lines_with_processor_async(
         validate_line_range(start_line, end_line, indexer_.get()->line_count());
     if (!valid.has_value()) co_return valid.error();
 
-    processor.begin(start_line, end_line);
-
-    // Create a LineStream that returns one line at a time
-    auto opened = stream(StreamConfig()
-                             .stream_type(StreamType::Line)
-                             .range_type(RangeType::LineRange)
-                             .from(start_line)
-                             .to(end_line));
-    if (!opened.has_value()) co_return opened.error();
-    auto line_stream = std::move(*opened);
-
-    dstd::Vector<char> buffer(default_buffer_size_);
-
-    while (!line_stream->done()) {
-        auto read =
-            co_await line_stream->read_async(buffer.data(), buffer.size());
-        if (!read.has_value()) co_return read.error();
-        const std::size_t bytes_read = *read;
-        if (bytes_read == 0) break;
-
-        // LineStream returns one complete line with \n
-        // Processor expects line without \n
-        std::size_t line_size = bytes_read;
-        if (line_size > 0 && buffer[line_size - 1] == '\n') {
-            line_size--;
-        }
-
-        const auto process_ok = co_await processor.process(
-            dstd::StringView(buffer.data(), line_size));
-        if (!process_ok) {
-            processor.end();
-            co_return dstd::Result<void>{};
-        }
-    }
-
-    processor.end();
-    co_return dstd::Result<void>{};
+    auto processing = process_range(StreamConfig()
+                                        .stream_type(StreamType::Line)
+                                        .range_type(RangeType::LineRange)
+                                        .from(start_line)
+                                        .to(end_line),
+                                    processor);
+    co_return co_await processing;
 }
 
 coro::CoroTask<dstd::Result<void>>
@@ -334,29 +319,13 @@ GzipReader::read_line_bytes_with_processor_async(std::size_t start_bytes,
         co_return dstd::Result<void>{};
     }
 
-    processor.begin(start_bytes, end_bytes);
-
-    auto opened = stream(StreamConfig()
-                             .stream_type(StreamType::LineBytes)
-                             .range_type(RangeType::ByteRange)
-                             .from(start_bytes)
-                             .to(end_bytes));
-    if (!opened.has_value()) co_return opened.error();
-    auto lines_stream = std::move(*opened);
-
-    dstd::Vector<char> buffer(default_buffer_size_);
-
-    while (!lines_stream->done()) {
-        auto read =
-            co_await lines_stream->read_async(buffer.data(), buffer.size());
-        if (!read.has_value()) co_return read.error();
-        const std::size_t bytes_read = *read;
-        if (bytes_read == 0) break;
-        co_await processor.process(dstd::StringView(buffer.data(), bytes_read));
-    }
-
-    processor.end();
-    co_return dstd::Result<void>{};
+    auto processing = process_range(StreamConfig()
+                                        .stream_type(StreamType::LineBytes)
+                                        .range_type(RangeType::ByteRange)
+                                        .from(start_bytes)
+                                        .to(end_bytes),
+                                    processor);
+    co_return co_await processing;
 }
 
 bool GzipReader::is_valid() const { return is_open_ && indexer_.get(); }
@@ -450,6 +419,25 @@ dstd::Result<dstd::UniquePtr<ReaderStream>> GzipReader::stream(
         }
     }
 
+    auto make_line_byte_stream = [&]() {
+        auto line_byte_stream =
+            dstd::make_unique<GzipLineByteStream>(buffer_size);
+        line_byte_stream->set_extend_to_line_boundary(extend_to_line_boundary);
+        line_byte_stream->set_open_at_earlier_piece(
+            range_type == RangeType::ByteRange && !extend_to_line_boundary);
+        line_byte_stream->initialize(gz_path_, start_bytes, end_bytes,
+                                     *indexer_);
+        return line_byte_stream;
+    };
+    auto wrap_lines = [&](auto line_byte_stream) {
+        if (range_type == RangeType::LineRange) {
+            return dstd::UniquePtr<ReaderStream>(dstd::make_unique<LineStream>(
+                std::move(line_byte_stream), start, end, actual_start_line));
+        }
+        return dstd::UniquePtr<ReaderStream>(
+            dstd::make_unique<LineStream>(std::move(line_byte_stream)));
+    };
+
     // Create appropriate stream type
     switch (stream_type) {
         case StreamType::Bytes: {
@@ -460,69 +448,25 @@ dstd::Result<dstd::UniquePtr<ReaderStream>> GzipReader::stream(
         }
         case StreamType::LineBytes: {
             // Single line-aligned bytes at a time
-            auto line_byte_stream =
-                dstd::make_unique<GzipLineByteStream>(buffer_size);
-            line_byte_stream->set_extend_to_line_boundary(
-                extend_to_line_boundary);
-            line_byte_stream->set_open_at_earlier_piece(
-                range_type == RangeType::ByteRange && !extend_to_line_boundary);
-            line_byte_stream->initialize(gz_path_, start_bytes, end_bytes,
-                                         *indexer_);
+            auto line_byte_stream = make_line_byte_stream();
 
-            // Wrap with LineStream to return one line-aligned chunk at a time
-            if (range_type == RangeType::LineRange) {
-                return dstd::UniquePtr<ReaderStream>(
-                    dstd::make_unique<LineStream>(std::move(line_byte_stream),
-                                                  start, end,
-                                                  actual_start_line));
-            } else {
-                return dstd::UniquePtr<ReaderStream>(
-                    dstd::make_unique<LineStream>(std::move(line_byte_stream)));
-            }
+            // One line-aligned chunk at a time
+            return wrap_lines(std::move(line_byte_stream));
         }
         case StreamType::MultiLinesBytes: {
             // Multiple line-aligned bytes per read
-            auto line_byte_stream =
-                dstd::make_unique<GzipLineByteStream>(buffer_size);
-            line_byte_stream->set_extend_to_line_boundary(
-                extend_to_line_boundary);
-            line_byte_stream->set_open_at_earlier_piece(
-                range_type == RangeType::ByteRange && !extend_to_line_boundary);
-            line_byte_stream->initialize(gz_path_, start_bytes, end_bytes,
-                                         *indexer_);
+            auto line_byte_stream = make_line_byte_stream();
             return dstd::UniquePtr<ReaderStream>(std::move(line_byte_stream));
         }
         case StreamType::Line: {
             // Single parsed line per read
-            auto line_byte_stream =
-                dstd::make_unique<GzipLineByteStream>(buffer_size);
-            line_byte_stream->set_extend_to_line_boundary(
-                extend_to_line_boundary);
-            line_byte_stream->set_open_at_earlier_piece(
-                range_type == RangeType::ByteRange && !extend_to_line_boundary);
-            line_byte_stream->initialize(gz_path_, start_bytes, end_bytes,
-                                         *indexer_);
+            auto line_byte_stream = make_line_byte_stream();
 
-            if (range_type == RangeType::LineRange) {
-                return dstd::UniquePtr<ReaderStream>(
-                    dstd::make_unique<LineStream>(std::move(line_byte_stream),
-                                                  start, end,
-                                                  actual_start_line));
-            } else {
-                return dstd::UniquePtr<ReaderStream>(
-                    dstd::make_unique<LineStream>(std::move(line_byte_stream)));
-            }
+            return wrap_lines(std::move(line_byte_stream));
         }
         case StreamType::MultiLines: {
             // Multiple parsed lines per read
-            auto line_byte_stream =
-                dstd::make_unique<GzipLineByteStream>(buffer_size);
-            line_byte_stream->set_extend_to_line_boundary(
-                extend_to_line_boundary);
-            line_byte_stream->set_open_at_earlier_piece(
-                range_type == RangeType::ByteRange && !extend_to_line_boundary);
-            line_byte_stream->initialize(gz_path_, start_bytes, end_bytes,
-                                         *indexer_);
+            auto line_byte_stream = make_line_byte_stream();
 
             if (range_type == RangeType::LineRange) {
                 return dstd::UniquePtr<ReaderStream>(

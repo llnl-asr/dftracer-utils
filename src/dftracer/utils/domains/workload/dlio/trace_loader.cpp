@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -169,6 +170,12 @@ dstd::Result<AggregatedTraces> load_aggregated_traces(
         return result.text(x.name) < result.text(y.name);
     });
 
+    const dstd::Pair<const EventSelector*, ComponentAccumulator*> targets[] = {
+        {&options.fetch_block, &acc_fetch_block},
+        {&options.fetch_iter, &acc_fetch_iter},
+        {&options.preprocess, &acc_preprocess},
+        {&options.item, &acc_getitem}};
+
     for (const auto* row : rows) {
         const trace::AggKey& key = row->first;
         const trace::index::schemas::dft::agg::AggPartial& partial =
@@ -177,21 +184,13 @@ dstd::Result<AggregatedTraces> load_aggregated_traces(
         const dstd::StringView name = result.text(key.name);
 
         ComponentAccumulator* target = nullptr;
-        if (matches(cat, options.fetch_block.cat) &&
-            matches(name, options.fetch_block.name)) {
-            target = &acc_fetch_block;
-        } else if (matches(cat, options.fetch_iter.cat) &&
-                   matches(name, options.fetch_iter.name)) {
-            target = &acc_fetch_iter;
-        } else if (matches(cat, options.preprocess.cat) &&
-                   matches(name, options.preprocess.name)) {
-            target = &acc_preprocess;
-        } else if (matches(cat, options.item.cat) &&
-                   matches(name, options.item.name)) {
-            target = &acc_getitem;
-        } else {
-            continue;
+        for (const auto& [selector, accumulator] : targets) {
+            if (matches(cat, selector->cat) && matches(name, selector->name)) {
+                target = accumulator;
+                break;
+            }
         }
+        if (!target) continue;
 
         if (partial.count == 0) continue;
 

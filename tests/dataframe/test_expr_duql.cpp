@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/expr_ok.h>
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/expr.h>
@@ -28,6 +29,7 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using dftracer::utils::dataframe::test_types::bits_of;
 
 namespace {
 
@@ -39,14 +41,6 @@ const double na_n = std::numeric_limits<double>::quiet_NaN();
 template <class T>
 using Opt = dstd::Vector<dstd::Optional<T>>;
 
-dstd::Vector<std::uint8_t> validity_of(dstd::Vector<bool> present) {
-    dstd::Vector<std::uint8_t> bits((present.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < present.size(); ++i)
-        if (present[i])
-            bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-    return bits;
-}
-
 template <class T>
 Series column(TypeId t, const Opt<T>& rows) {
     dstd::Vector<T> vals;
@@ -55,7 +49,7 @@ Series column(TypeId t, const Opt<T>& rows) {
         vals.push_back(r.value_or(T{}));
         present.push_back(r.has_value());
     }
-    const auto bits = validity_of(present);
+    const auto bits = bits_of(present);
     return Series::flat(t, vals.data(), static_cast<std::int64_t>(vals.size()),
                         bits.data());
 }
@@ -75,7 +69,7 @@ Series strs(const Opt<dstd::String>& rows) {
         vals.push_back(r ? dstd::StringView(*r) : dstd::StringView());
         present.push_back(r.has_value());
     }
-    const auto bits = validity_of(present);
+    const auto bits = bits_of(present);
     return Series::strings(dstd::Span<const dstd::StringView>(vals),
                            bits.data());
 }
@@ -86,8 +80,8 @@ Series bools(const Opt<bool>& rows) {
         on.push_back(r.value_or(false));
         present.push_back(r.has_value());
     }
-    const auto data = validity_of(on);
-    const auto bits = validity_of(present);
+    const auto data = bits_of(on);
+    const auto bits = bits_of(present);
     return Series::flat(TypeId::Bool, data.data(),
                         static_cast<std::int64_t>(rows.size()), bits.data());
 }

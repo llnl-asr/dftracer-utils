@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/series_bit.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -13,14 +14,6 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
-
-namespace {
-
-bool bit(const Series& s, std::int64_t i) {
-    return (s.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1;
-}
-
-}  // namespace
 
 TEST_CASE("integers and floats cast to text") {
     dstd::Vector<std::int64_t> ints{1, 2, -30};

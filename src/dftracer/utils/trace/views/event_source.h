@@ -230,18 +230,7 @@ class PodSource {
     dstd::Optional<dftracer::utils::dataframe::FieldNum> number_typed(
         dstd::StringView field) const {
         using dftracer::utils::dataframe::FieldNum;
-        const auto* v = ev_.by_path ? find_arg_by(field) : nullptr;
-        if (ev_.by_path) {
-            if (v) {
-                if (const auto* d = std::get_if<double>(v))
-                    return FieldNum::of(*d);
-                if (const auto* i = std::get_if<std::int64_t>(v))
-                    return FieldNum::of(*i);
-                if (const auto* u = std::get_if<std::uint64_t>(v))
-                    return FieldNum::of(*u);
-            }
-            return dstd::nullopt;
-        }
+        if (ev_.by_path) return typed_number(find_arg_by(field));
         // Top-level POD scalars are unsigned integers.
         if (field == "pid") return FieldNum::of(ev_.pid);
         if (field == "tid") return FieldNum::of(ev_.tid);
@@ -249,15 +238,8 @@ class PodSource {
         if (field == "dur")
             return ev_.has_dur ? dstd::Optional<FieldNum>(FieldNum::of(ev_.dur))
                                : dstd::nullopt;
-        v = is_schema_field(field) ? find_top(field) : find_arg(field);
-        if (v) {
-            if (const auto* d = std::get_if<double>(v)) return FieldNum::of(*d);
-            if (const auto* i = std::get_if<std::int64_t>(v))
-                return FieldNum::of(*i);
-            if (const auto* u = std::get_if<std::uint64_t>(v))
-                return FieldNum::of(*u);
-        }
-        return dstd::nullopt;
+        return typed_number(is_schema_field(field) ? find_top(field)
+                                                   : find_arg(field));
     }
 
     /// Appends the text of `field`; false when the event lacks it.
@@ -335,6 +317,19 @@ class PodSource {
     }
 
    private:
+    static dstd::Optional<dftracer::utils::dataframe::FieldNum> typed_number(
+        const FoldEvent::ArgValue* v) {
+        using dftracer::utils::dataframe::FieldNum;
+        if (v) {
+            if (const auto* d = std::get_if<double>(v)) return FieldNum::of(*d);
+            if (const auto* i = std::get_if<std::int64_t>(v))
+                return FieldNum::of(*i);
+            if (const auto* u = std::get_if<std::uint64_t>(v))
+                return FieldNum::of(*u);
+        }
+        return dstd::nullopt;
+    }
+
     static dstd::Optional<double> as_double(const FoldEvent::ArgValue* v) {
         if (v) {
             if (const auto* d = std::get_if<double>(v)) return *d;

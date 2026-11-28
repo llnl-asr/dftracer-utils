@@ -2,6 +2,7 @@
 // The row labels of a Series: kept with the rows by the ops that keep or move
 // them, shared by copies, dropped by reducers and aligned between two columns.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/kernels/cast.h>
@@ -15,28 +16,9 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using namespace dftracer::utils::dataframe::test_types;
 
 namespace {
-
-Series i64s(dstd::Vector<std::int64_t> v) {
-    return Series::flat_i64(v.data(), static_cast<std::int64_t>(v.size()));
-}
-
-Series f64s(dstd::Vector<double> v) {
-    return Series::flat_f64(v.data(), static_cast<std::int64_t>(v.size()));
-}
-
-Series labelled(Series values, Series level, dstd::StringView name = "k") {
-    const dstd::StringView names[] = {name};
-    Series levels[] = {std::move(level)};
-    return values.with_index(names, levels);
-}
-
-dstd::Vector<std::int64_t> ints(const Series& s) {
-    dstd::Vector<std::int64_t> out;
-    for (const std::int64_t v : s.values<std::int64_t>()) out.push_back(v);
-    return out;
-}
 
 dstd::Vector<double> doubles(const Series& s) {
     dstd::Vector<double> out;

@@ -267,6 +267,19 @@ bool same(const PathCase& p, const PathResult& got, dstd::StringView text) {
     return *got == text;
 }
 
+/// Checks that every path rejects the sample as @p corrupt makes it.
+template <class Corrupt>
+void check_rejected(Corrupt corrupt) {
+    Sample s;
+    for (const auto& p : PATHS) {
+        CAPTURE(dstd::String(p.name));
+        auto bytes = corrupt(s);
+        if (!p.whole_file) bytes.resize(s.first_member_size);
+        TempFile file(bytes);
+        CHECK_FALSE(p.run(file.path).has_value());
+    }
+}
+
 }  // namespace
 
 // Schema detection reads the head of a gzip file with a zlib-ng stream that
@@ -300,25 +313,11 @@ TEST_CASE(
 }
 
 TEST_CASE("a flipped trailer crc byte is rejected on every path") {
-    Sample s;
-    for (const auto& p : PATHS) {
-        CAPTURE(dstd::String(p.name));
-        auto bytes = s.bad_trailer_crc();
-        if (!p.whole_file) bytes.resize(s.first_member_size);
-        TempFile file(bytes);
-        CHECK_FALSE(p.run(file.path).has_value());
-    }
+    check_rejected([](Sample& s) { return s.bad_trailer_crc(); });
 }
 
 TEST_CASE("a flipped data byte is rejected on every path") {
-    Sample s;
-    for (const auto& p : PATHS) {
-        CAPTURE(dstd::String(p.name));
-        auto bytes = s.bad_data_byte();
-        if (!p.whole_file) bytes.resize(s.first_member_size);
-        TempFile file(bytes);
-        CHECK_FALSE(p.run(file.path).has_value());
-    }
+    check_rejected([](Sample& s) { return s.bad_data_byte(); });
 }
 
 TEST_CASE("a gzip header with FHCRC and optional fields is accepted") {

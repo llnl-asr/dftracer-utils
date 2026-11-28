@@ -201,13 +201,9 @@ dftu_series* dictionary_encode_w(const dftu_series* v) {
     dict->type = v->type;
     dict->encoding = Encoding::Flat;
     dict->length = static_cast<std::int64_t>(dict_offsets.size() - 1);
-    std::size_t off_bytes = dict_offsets.size() * sizeof(Off);
-    offsets_of<Off>(*dict) = new_buffer(off_bytes);
-    std::memcpy(writable(offsets_of<Off>(*dict)), dict_offsets.data(),
-                off_bytes);
-    dict->data = new_buffer(dict_data.size());
-    if (!dict_data.empty())
-        std::memcpy(writable(dict->data), dict_data.data(), dict_data.size());
+    offsets_of<Off>(*dict) =
+        copy_buffer(dict_offsets.data(), dict_offsets.size() * sizeof(Off));
+    dict->data = copy_buffer(dict_data.data(), dict_data.size());
 
     auto* out = new dftu_series();
     out->type = v->type;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/c_api_error.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -21,7 +22,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <optional>
 
 namespace {
@@ -97,6 +97,18 @@ dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> key_names(
     return ks;
 }
 
+// As key_names, false when a name is null.
+bool key_names_checked(
+    const char* const* names, std::int32_t n,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String>& out) {
+    out.reserve(static_cast<std::size_t>(n));
+    for (std::int32_t i = 0; i < n; ++i) {
+        if (!names[i]) return false;
+        out.emplace_back(names[i]);
+    }
+    return true;
+}
+
 // The GroupAgg of one dftu_group_agg. A name that is no built-in aggregate
 // resolves to the registered UDAF of that name, which takes `column` as its one
 // argument (none when `column` is empty). False for a name that is neither.
@@ -117,17 +129,20 @@ bool to_group_agg(const dftu_group_agg& in, GroupAgg& out) {
     return true;
 }
 
+bool to_group_aggs(const dftu_group_agg* aggs, std::int32_t n,
+                   dftracer::utils::dstd::Vector<GroupAgg>& out) {
+    out.reserve(static_cast<std::size_t>(n));
+    for (std::int32_t i = 0; i < n; ++i) {
+        GroupAgg a;
+        if (!to_group_agg(aggs[i], a)) return false;
+        out.push_back(std::move(a));
+    }
+    return true;
+}
+
 bool group_transform_args_ok(std::int32_t kind, std::int32_t rank_method) {
     return kind >= DFTU_GROUPWISE_CUMSUM && kind <= DFTU_GROUPWISE_CUMPROD &&
            rank_method >= DFTU_RANK_AVERAGE && rank_method <= DFTU_RANK_MAX;
-}
-
-char* dup_string(dftracer::utils::dstd::StringView s) {
-    char* out = static_cast<char*>(std::malloc(s.size() + 1));
-    if (!out) return nullptr;
-    std::memcpy(out, s.data(), s.size());
-    out[s.size()] = '\0';
-    return out;
 }
 
 // Run `fn(borrowed)` with a non-owning Series over `h`, without freeing `h`.
@@ -282,18 +297,14 @@ dftu_dataframe* dftu_dataframe_select(const dftu_dataframe* df,
                                       const char* const* names,
                                       std::int32_t n) {
     if (!df) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> cols;
-    cols.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) cols.emplace_back(names[i]);
+    auto cols = key_names(names, n);
     return wrap(df->df.select(cols));
 }
 dftu_dataframe* dftu_dataframe_rename(const dftu_dataframe* df,
                                       const char* const* new_names,
                                       std::int32_t n) {
     if (!df) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> names;
-    names.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) names.emplace_back(new_names[i]);
+    auto names = key_names(new_names, n);
     return wrap(df->df.rename(names));
 }
 dftu_dataframe* dftu_dataframe_with_column(const dftu_dataframe* df,
@@ -325,9 +336,7 @@ dftu_dataframe* dftu_dataframe_unique_by(const dftu_dataframe* df,
                                          const char* const* subset,
                                          std::int32_t n) {
     if (!df || !subset || n <= 0) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> cols;
-    cols.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) cols.emplace_back(subset[i]);
+    auto cols = key_names(subset, n);
     return wrap(df->df.unique(cols));
 }
 dftu_dataframe* dftu_dataframe_drop_duplicates(const dftu_dataframe* df) {
@@ -380,9 +389,7 @@ dftu_dataframe* dftu_dataframe_sort_by_multi_nulls(const dftu_dataframe* df,
                                                    std::int32_t descending,
                                                    std::int32_t nulls_last) {
     if (!df || n < 0 || (n > 0 && !names)) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> cols;
-    cols.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) cols.emplace_back(names[i]);
+    auto cols = key_names(names, n);
     return wrap(df->df.sort_by_multi(cols, descending != 0, nulls_last != 0));
 }
 dftu_dataframe* dftu_dataframe_sort_by_multi_per_col(
@@ -400,9 +407,7 @@ dftu_dataframe* dftu_dataframe_sort_by_multi_per_col_nulls(
         (n > 0 && !names) || (descending_n > 0 && !descending) ||
         (nulls_last_n > 0 && !nulls_last))
         return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> cols;
-    cols.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) cols.emplace_back(names[i]);
+    auto cols = key_names(names, n);
     dftracer::utils::dstd::Vector<std::uint8_t> desc;
     desc.reserve(static_cast<std::size_t>(descending_n));
     for (std::int32_t i = 0; i < descending_n; ++i)
@@ -461,9 +466,7 @@ dftu_series* dftu_dataframe_partition_id(const dftu_dataframe* df,
                                          const char* const* keys,
                                          std::int32_t n, std::int64_t n_parts) {
     if (!df || !keys || n <= 0) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> k;
-    k.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) k.emplace_back(keys[i]);
+    auto k = key_names(keys, n);
     return release_or_null(df->df.partition_id(k, n_parts));
 }
 dftu_series* dftu_dataframe_is_duplicated(const dftu_dataframe* df) {
@@ -493,11 +496,8 @@ dftu_dataframe* dftu_dataframe_unpivot(const dftu_dataframe* df,
                                        const char* const* value_vars,
                                        std::int32_t n_val) {
     if (!df || n_id < 0 || n_val < 0) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> ids, vals;
-    ids.reserve(static_cast<std::size_t>(n_id));
-    vals.reserve(static_cast<std::size_t>(n_val));
-    for (std::int32_t i = 0; i < n_id; ++i) ids.emplace_back(id_vars[i]);
-    for (std::int32_t i = 0; i < n_val; ++i) vals.emplace_back(value_vars[i]);
+    auto ids = key_names(id_vars, n_id);
+    auto vals = key_names(value_vars, n_val);
     return wrap(df->df.unpivot(ids, vals));
 }
 dftu_dataframe* dftu_dataframe_explode(const dftu_dataframe* df,
@@ -526,13 +526,8 @@ dftu_dataframe* dftu_dataframe_group_by_dynamic(
     const dftu_dataframe* df, const char* time_col, std::int64_t every,
     std::int64_t period, const dftu_group_agg* aggs, std::int32_t n_aggs) {
     if (!df || !time_col || n_aggs < 0 || (n_aggs > 0 && !aggs)) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dataframe::GroupAgg> v;
-    v.reserve(static_cast<std::size_t>(n_aggs));
-    for (std::int32_t i = 0; i < n_aggs; ++i) {
-        dftracer::utils::dataframe::GroupAgg a;
-        if (!to_group_agg(aggs[i], a)) return nullptr;
-        v.push_back(std::move(a));
-    }
+    dftracer::utils::dstd::Vector<GroupAgg> v;
+    if (!to_group_aggs(aggs, n_aggs, v)) return nullptr;
     return wrap(df->df.group_by_dynamic(time_col, every, period, v));
 }
 dftu_dataframe* dftu_dataframe_join(const dftu_dataframe* df,
@@ -543,14 +538,8 @@ dftu_dataframe* dftu_dataframe_join(const dftu_dataframe* df,
                                     std::int32_t nulls_equal) {
     if (!df || !other || n < 0 || (n > 0 && (!left_on || !right_on)))
         return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> l;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> r;
-    l.reserve(static_cast<std::size_t>(n));
-    r.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) {
-        l.emplace_back(left_on[i]);
-        r.emplace_back(right_on[i]);
-    }
+    auto l = key_names(left_on, n);
+    auto r = key_names(right_on, n);
     return wrap(df->df.join(
         other->df, l, r, static_cast<dftracer::utils::dataframe::JoinHow>(how),
         suffix ? suffix : "", nulls_equal != 0));
@@ -564,16 +553,9 @@ dftu_dataframe* dftu_dataframe_group_by(const dftu_dataframe* df,
     if (!df || n_keys < 0 || n_aggs < 0 || (n_keys > 0 && !keys) ||
         (n_aggs > 0 && !aggs))
         return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> ks;
-    ks.reserve(static_cast<std::size_t>(n_keys));
-    for (std::int32_t i = 0; i < n_keys; ++i) ks.emplace_back(keys[i]);
+    auto ks = key_names(keys, n_keys);
     dftracer::utils::dstd::Vector<GroupAgg> ag;
-    ag.reserve(static_cast<std::size_t>(n_aggs));
-    for (std::int32_t i = 0; i < n_aggs; ++i) {
-        GroupAgg a;
-        if (!to_group_agg(aggs[i], a)) return nullptr;
-        ag.push_back(std::move(a));
-    }
+    if (!to_group_aggs(aggs, n_aggs, ag)) return nullptr;
     return wrap(df->df.group_by(std::move(ks), std::move(ag)));
 }
 
@@ -626,12 +608,12 @@ char* dftu_lazyframe_schema(const dftu_lazyframe* lf) {
         lf->lf.schema();
     dftracer::utils::dstd::String joined;
     dftracer::utils::dstd::fmt_append_join<"\n">(joined, names);
-    return dup_string(joined);
+    return dftracer::utils::common::malloc_c_string(joined);
 }
 
 char* dftu_lazyframe_explain(const dftu_lazyframe* lf) {
     if (!lf) return nullptr;
-    return dup_string(lf->lf.explain());
+    return dftracer::utils::common::malloc_c_string(lf->lf.explain());
 }
 
 char* dftu_lazyframe_explain_analyze(const dftu_lazyframe* lf,
@@ -641,7 +623,7 @@ char* dftu_lazyframe_explain_analyze(const dftu_lazyframe* lf,
                    .submit(lf->lf.explain_analyze(batch_size))
                    .get();
     if (!out) return nullptr;
-    return dup_string(*out);
+    return dftracer::utils::common::malloc_c_string(*out);
 }
 
 dftu_lazyframe* dftu_lazyframe_filter(const dftu_lazyframe* lf,
@@ -655,9 +637,7 @@ dftu_lazyframe* dftu_lazyframe_select(const dftu_lazyframe* lf,
                                       const char* const* names,
                                       std::int32_t n) {
     if (!lf || n < 0 || (n > 0 && !names)) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> cols;
-    cols.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) cols.emplace_back(names[i]);
+    auto cols = key_names(names, n);
     return wrap_lazy(lf->lf.select(std::move(cols)));
 }
 
@@ -677,16 +657,9 @@ dftu_lazyframe* dftu_lazyframe_group_by(const dftu_lazyframe* lf,
     if (!lf || n_keys < 0 || n_aggs < 0 || (n_keys > 0 && !keys) ||
         (n_aggs > 0 && !aggs))
         return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> ks;
-    ks.reserve(static_cast<std::size_t>(n_keys));
-    for (std::int32_t i = 0; i < n_keys; ++i) ks.emplace_back(keys[i]);
+    auto ks = key_names(keys, n_keys);
     dftracer::utils::dstd::Vector<GroupAgg> ag;
-    ag.reserve(static_cast<std::size_t>(n_aggs));
-    for (std::int32_t i = 0; i < n_aggs; ++i) {
-        GroupAgg a;
-        if (!to_group_agg(aggs[i], a)) return nullptr;
-        ag.push_back(std::move(a));
-    }
+    if (!to_group_aggs(aggs, n_aggs, ag)) return nullptr;
     return wrap_lazy(lf->lf.group_by(std::move(ks), std::move(ag)));
 }
 
@@ -728,9 +701,7 @@ dftu_lazyframe* dftu_lazyframe_unique_by(const dftu_lazyframe* lf,
                                          const char* const* subset,
                                          std::int32_t n) {
     if (!lf || !subset || n <= 0) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> cols;
-    cols.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) cols.emplace_back(subset[i]);
+    auto cols = key_names(subset, n);
     return wrap_lazy(lf->lf.unique(std::move(cols)));
 }
 dftu_lazyframe* dftu_lazyframe_unique(const dftu_lazyframe* lf) {
@@ -748,11 +719,7 @@ dftu_lazyframe* dftu_lazyframe_head_by(const dftu_lazyframe* lf,
                                        std::int32_t n_keys, std::int64_t n) {
     if (!lf || n_keys < 0 || (n_keys > 0 && !keys)) return nullptr;
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> ks;
-    ks.reserve(static_cast<std::size_t>(n_keys));
-    for (std::int32_t i = 0; i < n_keys; ++i) {
-        if (!keys[i]) return nullptr;
-        ks.emplace_back(keys[i]);
-    }
+    if (!key_names_checked(keys, n_keys, ks)) return nullptr;
     return wrap_lazy(lf->lf.head_by(std::move(ks), n));
 }
 
@@ -760,9 +727,7 @@ dftu_lazyframe* dftu_lazyframe_rename(const dftu_lazyframe* lf,
                                       const char* const* names,
                                       std::int32_t n) {
     if (!lf || n < 0 || (n > 0 && !names)) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> v;
-    v.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) v.emplace_back(names[i]);
+    auto v = key_names(names, n);
     return wrap_lazy(lf->lf.rename(std::move(v)));
 }
 
@@ -770,11 +735,7 @@ dftu_lazyframe* dftu_lazyframe_drop(const dftu_lazyframe* lf,
                                     const char* const* names, std::int32_t n) {
     if (!lf || n < 0 || (n > 0 && !names)) return nullptr;
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> v;
-    v.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) {
-        if (!names[i]) return nullptr;
-        v.emplace_back(names[i]);
-    }
+    if (!key_names_checked(names, n, v)) return nullptr;
     return wrap_lazy(lf->lf.drop(std::move(v)));
 }
 
@@ -786,13 +747,9 @@ dftu_lazyframe* dftu_lazyframe_rename_columns(const dftu_lazyframe* lf,
     if (!lf || n_from < 0 || n_from != n_to || (n_from > 0 && (!from || !to)))
         return nullptr;
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> f, t;
-    f.reserve(static_cast<std::size_t>(n_from));
-    t.reserve(static_cast<std::size_t>(n_from));
-    for (std::int32_t i = 0; i < n_from; ++i) {
-        if (!from[i] || !to[i]) return nullptr;
-        f.emplace_back(from[i]);
-        t.emplace_back(to[i]);
-    }
+    if (!key_names_checked(from, n_from, f) ||
+        !key_names_checked(to, n_from, t))
+        return nullptr;
     return wrap_lazy(lf->lf.rename_columns(std::move(f), std::move(t)));
 }
 
@@ -862,11 +819,8 @@ dftu_lazyframe* dftu_lazyframe_unpivot(const dftu_lazyframe* lf,
                                        const char* const* value_vars,
                                        std::int32_t n_val) {
     if (!lf || n_id < 0 || n_val < 0) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> ids, vals;
-    ids.reserve(static_cast<std::size_t>(n_id));
-    vals.reserve(static_cast<std::size_t>(n_val));
-    for (std::int32_t i = 0; i < n_id; ++i) ids.emplace_back(id_vars[i]);
-    for (std::int32_t i = 0; i < n_val; ++i) vals.emplace_back(value_vars[i]);
+    auto ids = key_names(id_vars, n_id);
+    auto vals = key_names(value_vars, n_val);
     return wrap_lazy(lf->lf.unpivot(std::move(ids), std::move(vals)));
 }
 
@@ -876,11 +830,8 @@ dftu_lazyframe* dftu_lazyframe_melt(const dftu_lazyframe* lf,
                                     const char* const* value_vars,
                                     std::int32_t n_val) {
     if (!lf || n_id < 0 || n_val < 0) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> ids, vals;
-    ids.reserve(static_cast<std::size_t>(n_id));
-    vals.reserve(static_cast<std::size_t>(n_val));
-    for (std::int32_t i = 0; i < n_id; ++i) ids.emplace_back(id_vars[i]);
-    for (std::int32_t i = 0; i < n_val; ++i) vals.emplace_back(value_vars[i]);
+    auto ids = key_names(id_vars, n_id);
+    auto vals = key_names(value_vars, n_val);
     return wrap_lazy(lf->lf.melt(std::move(ids), std::move(vals)));
 }
 
@@ -912,12 +863,7 @@ dftu_lazyframe* dftu_lazyframe_group_by_dynamic(
     std::int64_t origin, std::int32_t origin_min) {
     if (!lf || !time_col || n_aggs < 0 || (n_aggs > 0 && !aggs)) return nullptr;
     dftracer::utils::dstd::Vector<GroupAgg> v;
-    v.reserve(static_cast<std::size_t>(n_aggs));
-    for (std::int32_t i = 0; i < n_aggs; ++i) {
-        GroupAgg a;
-        if (!to_group_agg(aggs[i], a)) return nullptr;
-        v.push_back(std::move(a));
-    }
+    if (!to_group_aggs(aggs, n_aggs, v)) return nullptr;
     return wrap_lazy(lf->lf.group_by_dynamic(
         time_col, every, period, std::move(v), origin, origin_min != 0));
 }
@@ -984,9 +930,7 @@ dftu_lazyframe* dftu_lazyframe_sort_by_multi_nulls(const dftu_lazyframe* lf,
                                                    std::int32_t descending,
                                                    std::int32_t nulls_last) {
     if (!lf || n < 0 || (n > 0 && !by)) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> cols;
-    cols.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) cols.emplace_back(by[i]);
+    auto cols = key_names(by, n);
     return wrap_lazy(lf->lf.sort_by_multi(std::move(cols), descending != 0,
                                           nulls_last != 0));
 }
@@ -999,14 +943,8 @@ dftu_lazyframe* dftu_lazyframe_join(const dftu_lazyframe* lf,
                                     std::int32_t nulls_equal) {
     if (!lf || !other || n < 0 || (n > 0 && (!left_on || !right_on)))
         return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> l;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> r;
-    l.reserve(static_cast<std::size_t>(n));
-    r.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) {
-        l.emplace_back(left_on[i]);
-        r.emplace_back(right_on[i]);
-    }
+    auto l = key_names(left_on, n);
+    auto r = key_names(right_on, n);
     return wrap_lazy(
         lf->lf.join(other->lf, std::move(l), std::move(r),
                     static_cast<dftracer::utils::dataframe::JoinHow>(how),
@@ -1022,8 +960,7 @@ dftu_lazyframe* dftu_lazyframe_asof(const dftu_lazyframe* lf,
     if (direction != DFTU_ASOF_BACKWARD && direction != DFTU_ASOF_FORWARD &&
         direction != DFTU_ASOF_NEAREST)
         return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> keys;
-    for (std::int32_t i = 0; i < n_by; ++i) keys.emplace_back(by[i]);
+    auto keys = key_names(by, n_by);
     dftracer::utils::dstd::Optional<double> tol;
     if (tolerance >= 0) tol = tolerance;
     return wrap_lazy(lf->lf.asof(
@@ -1039,8 +976,7 @@ dftu_lazyframe* dftu_lazyframe_interval(const dftu_lazyframe* lf,
                                         std::int32_t n_by, std::int32_t outer) {
     if (!lf || !other || !point || !lo || !hi || n_by < 0 || (n_by > 0 && !by))
         return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> keys;
-    for (std::int32_t i = 0; i < n_by; ++i) keys.emplace_back(by[i]);
+    auto keys = key_names(by, n_by);
     return wrap_lazy(
         lf->lf.interval(other->lf, point, lo, hi, std::move(keys), outer != 0));
 }
@@ -1081,9 +1017,7 @@ dftu_lazyframe* dftu_lazyframe_frame_op(const dftu_lazyframe* lf,
         if (!others[i]) return nullptr;
         plans.push_back(others[i]->lf);
     }
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> names;
-    names.reserve(static_cast<std::size_t>(n_out));
-    for (std::int32_t i = 0; i < n_out; ++i) names.emplace_back(out_names[i]);
+    auto names = key_names(out_names, n_out);
     return wrap_lazy(lf->lf.frame_op(
         name, dftracer::utils::dataframe::OpArgs(args ? *args : EMPTY_ARGS),
         std::move(plans), std::move(names)));

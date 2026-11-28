@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/agg.h>
@@ -67,11 +68,10 @@ DataFrame frame_of(dstd::Vector<Cell> cells) {
                                       : dstd::StringView());
         if (cells[i].text) valid[i >> 3] |= std::uint8_t(1u << (i & 7));
     }
-    DataFrame d;
-    d.names = dstd::make_shared_strings({"k", "s"});
-    d.columns.push_back(
-        Series::flat_i64(keys.data(), static_cast<std::int64_t>(keys.size())));
-    d.columns.push_back(Series::strings(views, valid.data()));
+    DataFrame d = test_types::frame(
+        {"k", "s"},
+        Series::flat_i64(keys.data(), static_cast<std::int64_t>(keys.size())),
+        Series::strings(views, valid.data()));
     return d;
 }
 
@@ -283,10 +283,8 @@ TEST_CASE("sketch_quantile: the agg state merges and round-trips") {
 TEST_CASE("sketch_quantile: a non-String column is refused") {
     dstd::Vector<std::int64_t> k{0, 0};
     dstd::Vector<std::int64_t> v{1, 2};
-    DataFrame d;
-    d.names = dstd::make_shared_strings({"k", "s"});
-    d.columns.push_back(Series::flat_i64(k.data(), 2));
-    d.columns.push_back(Series::flat_i64(v.data(), 2));
+    DataFrame d = test_types::frame({"k", "s"}, Series::flat_i64(k.data(), 2),
+                                    Series::flat_i64(v.data(), 2));
     dftu_utils_test::expect_error(
         d.group_by("k", quantile_aggs()),
         dftracer::utils::common::ErrorCode::InvalidArgument);

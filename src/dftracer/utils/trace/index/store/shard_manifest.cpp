@@ -3,11 +3,11 @@
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
-#include <dftracer/utils/dstd/hex.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/json/json_escape.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/store/shard_manifest.h>
 #include <simdjson.h>
@@ -17,35 +17,9 @@ namespace dftracer::utils::trace::index::store {
 
 namespace {
 
-void append_escaped(dstd::String& out, dstd::StringView s) {
+void append_quoted(dstd::String& out, dstd::StringView s) {
     out.push_back('"');
-    for (char c : s) {
-        switch (c) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            default:
-                if (const auto u = static_cast<unsigned char>(c); u < 0x20) {
-                    out += "\\u00";
-                    out += dstd::HEX_LOWER[u >> 4];
-                    out += dstd::HEX_LOWER[u & 15];
-                } else {
-                    out.push_back(c);
-                }
-        }
-    }
+    json::append_json_escaped_no_bf(out, s);
     out.push_back('"');
 }
 
@@ -62,7 +36,7 @@ dstd::String to_json(const IndexShardManifest& manifest) {
         const IndexShardEntry& e = manifest.shards[i];
         out += (i == 0) ? "\n    {" : ",\n    {";
         out += "\n      \"path\": ";
-        append_escaped(out, e.path);
+        append_quoted(out, e.path);
         out += ",\n      \"num_files\": ";
         out += dstd::to_string(e.file_count);
         out += ",\n      \"num_events\": ";

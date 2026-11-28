@@ -1055,9 +1055,7 @@ TEST_SUITE("View - trace terminals") {
                 << R"({"ph":1,"name":"b","cat":"APP","pid":1,"tid":2,"ts":150,"args":{}})"
                 << "\n";
         }
-        const dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
-        dstd::fs::remove(pfw).discard();
+        const dstd::String gz = test_view_common::gzip_pfw(pfw);
         const IndexRecords t =
             test_view_common::run(views::detail::scan::collect_index_records(
                 views::detail::scan::from_file(dstd::String(gz)), 0, 4096));
@@ -1404,9 +1402,7 @@ dstd::String write_args_trace(TestEnvironment& env) {
             << R"({"ph":1,"name":"op","cat":"POSIX","pid":1,"tid":1,"ts":3,"dur":10,"args":{"x":3}})"
             << "\n";
     }
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
+    const dstd::String gz = test_view_common::gzip_pfw(pfw);
     return gz;
 }
 
@@ -1427,9 +1423,7 @@ TEST_SUITE("View - computed columns over a trace scan") {
     TEST_CASE("select after with_column reads the computed columns") {
         TestEnvironment env(10);
         const dstd::String gz = write_args_trace(env);
-        View v = View::from_file(
-            dstd::String(gz),
-            dstd::String(dstd::String(determine_index_path(gz, ""))));
+        View v = view_of(gz);
         View a =
             v.with_column("z", dataframe::expr_lit(std::int64_t{1}))
                 .with_column("t",
@@ -1568,9 +1562,7 @@ TEST_SUITE("View - aggregate types over an untyped arg") {
                 << R"({"ph":1,"name":"op","cat":"POSIX","pid":1,"tid":1,"ts":3,"dur":10,"args":{"x":3}})"
                 << "\n";
         }
-        const dstd::String absent = absent_pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(absent_pfw, absent);
-        dstd::fs::remove(absent_pfw).discard();
+        const dstd::String absent = test_view_common::gzip_pfw(absent_pfw);
 
         for (const dstd::String& gz : {write_args_trace(env), absent}) {
             CAPTURE(gz);
@@ -1694,12 +1686,7 @@ View batch_viewer(dstd::CStringView dir, dstd::SharedPtr<ScanCounter> counter) {
                         ",\"dur\":" + dstd::to_string(1 + (n * 37) % 500) +
                         ",\"args\":{\"size\":" + dstd::to_string(n) + "}}\n";
             }
-            fileio::compress::GzipMemberCompressor c;
-            dstd::Vector<std::uint8_t> buf(c.bound(text.size()));
-            auto len =
-                c.compress(text.data(), text.size(), buf.data(), buf.size());
-            REQUIRE(len.has_value());
-            bytes.insert(bytes.end(), buf.begin(), buf.begin() + *len);
+            test_view_common::append_gzip_member(bytes, text);
         }
         ViewFile vf;
         vf.file_path =
@@ -1732,6 +1719,15 @@ dstd::Vector<dstd::String> sorted_rows(const dataframe::DataFrame& f) {
 }  // namespace
 
 constexpr std::uint64_t TINY_BUDGET = 4096;
+
+static dstd::Vector<dataframe::LazyFrame> tiny_budget_plans(const View& t) {
+    return {
+        t.lazy().head(1).memory_budget(TINY_BUDGET),
+        t.lazy().memory_budget(TINY_BUDGET),
+        t.duql(R"(cat == "POSIX")").lazy().head(0).memory_budget(TINY_BUDGET),
+        t.duql("dur > 400").lazy().memory_budget(TINY_BUDGET),
+    };
+}
 
 TEST_SUITE("View - batched row plans") {
     TEST_CASE("plans that promise scan order read on their own") {
@@ -1827,15 +1823,7 @@ TEST_SUITE("View - batched row plans") {
         // A budget far below the rows of one plan: a read that waited on a
         // cursor nobody drains would stall.
         View t = batch_viewer(env.dir(), counter);
-        const dstd::Vector<dataframe::LazyFrame> plans = {
-            t.lazy().head(1).memory_budget(TINY_BUDGET),
-            t.lazy().memory_budget(TINY_BUDGET),
-            t.duql(R"(cat == "POSIX")")
-                .lazy()
-                .head(0)
-                .memory_budget(TINY_BUDGET),
-            t.duql("dur > 400").lazy().memory_budget(TINY_BUDGET),
-        };
+        const dstd::Vector<dataframe::LazyFrame> plans = tiny_budget_plans(t);
         dstd::Vector<dataframe::DataFrame> together = test_view_common::run(
             dftracer::utils::dataframe::collect_all(plans));
         CHECK(together[0].num_rows() == 1);
@@ -1850,15 +1838,7 @@ TEST_SUITE("View - batched row plans") {
         TestEnvironment env(10);
         auto counter = dstd::make_shared<ScanCounter>();
         View t = batch_viewer(env.dir(), counter);
-        const dstd::Vector<dataframe::LazyFrame> plans = {
-            t.lazy().head(1).memory_budget(TINY_BUDGET),
-            t.lazy().memory_budget(TINY_BUDGET),
-            t.duql(R"(cat == "POSIX")")
-                .lazy()
-                .head(0)
-                .memory_budget(TINY_BUDGET),
-            t.duql("dur > 400").lazy().memory_budget(TINY_BUDGET),
-        };
+        const dstd::Vector<dataframe::LazyFrame> plans = tiny_budget_plans(t);
         TraceSession s = t.session();
         dstd::Vector<Deferred<dataframe::DataFrame>> handles;
         for (const auto& p : plans) handles.push_back(s.collect(p));

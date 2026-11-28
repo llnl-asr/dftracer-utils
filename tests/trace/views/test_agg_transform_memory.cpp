@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 #include <testing_utilities.h>
 #include <trace/views/agg_parity_common.h>
+#include <trace/views/test_view_common.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -60,9 +61,7 @@ dstd::String write_trace(dstd::CStringView dir) {
                 << pad << R"(","pid":1,"tid":1,"ts":)" << (1000 + i * 10)
                 << R"(,"dur":)" << (5 + i % 17) << R"(,"args":{}})" << "\n";
     }
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
+    const dstd::String gz = test_view_common::gzip_pfw(pfw);
     return gz;
 }
 

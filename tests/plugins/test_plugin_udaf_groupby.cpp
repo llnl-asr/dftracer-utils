@@ -24,6 +24,9 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dlfcn.h>
 #include <doctest/doctest.h>
+#include <plugins/failure_check.h>
+#include <plugins/nullable_ints.h>
+#include <plugins/plugin_load.h>
 #include <span_list.h>
 
 #include <cstdint>
@@ -42,49 +45,23 @@ using dataframe::Series;
 
 namespace {
 
+using plugin_test::check_refused;
+using plugin_test::has;
+using plugin_test::nullable_ints;
+using plugin_test::read_counter;
+using plugin_test::require_load;
+using plugin_test::require_symbol;
+
 using Ints = dstd::Vector<std::int64_t>;
 using ByKey = dstd::Map<std::int64_t, double>;
 
-bool has(dstd::StringView text, dstd::StringView word) {
-    return text.find(word) != dstd::StringView::npos;
-}
-
-dstd::Optional<plugins::host::Plugins> load(dstd::StringView path) {
-    auto built =
-        plugins::host::Plugins::builder().add(dstd::String(path)).build();
-    INFO((built.has_value() ? dstd::String{}
-                            : dstd::String(built.error().message())));
-    REQUIRE(built.has_value());
-    return std::move(*built);
-}
-
-void* plugin_symbol(dstd::CStringView symbol) {
-    void* h = dlopen(UDAF_PLUGIN_PATH, RTLD_NOW | RTLD_NOLOAD);
-    REQUIRE(h != nullptr);
-    void* fn = dlsym(h, symbol.c_str());
-    dlclose(h);
-    REQUIRE(fn != nullptr);
-    return fn;
-}
-
 std::int64_t counter(dstd::CStringView symbol) {
-    return reinterpret_cast<std::int64_t (*)()>(plugin_symbol(symbol))();
+    return read_counter(UDAF_PLUGIN_PATH, symbol);
 }
 
 void reset_active() {
-    reinterpret_cast<void (*)()>(plugin_symbol("udaf_plugin_reset_active"))();
-}
-
-// Row i is null when `null_every` divides i + 1; zero means no nulls.
-Series ints(const Ints& values, std::int64_t null_every = 0) {
-    dstd::Vector<std::uint8_t> valid((values.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < values.size(); ++i)
-        if (null_every == 0 ||
-            (static_cast<std::int64_t>(i) + 1) % null_every != 0)
-            valid[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-    return Series::flat_i64(values.data(),
-                            static_cast<std::int64_t>(values.size()),
-                            null_every == 0 ? nullptr : valid.data());
+    reinterpret_cast<void (*)()>(
+        require_symbol(UDAF_PLUGIN_PATH, "udaf_plugin_reset_active"))();
 }
 
 std::int64_t key_of(std::int64_t row, std::int64_t keys) {
@@ -102,8 +79,8 @@ DataFrame make_frame(std::int64_t rows, std::int64_t keys) {
     DataFrame df;
     df.names.push_back(dstd::SharedString{"k"});
     df.names.push_back(dstd::SharedString{"v"});
-    df.columns.push_back(ints(k));
-    df.columns.push_back(ints(v, 5));
+    df.columns.push_back(nullable_ints(k));
+    df.columns.push_back(nullable_ints(v, 5));
     return df;
 }
 
@@ -123,6 +100,20 @@ GroupAgg udaf_agg(dstd::StringView fn, dstd::StringView column,
     a.column = column;
     a.out = out;
     return a;
+}
+
+// One spec per UDAF over column 0, each output named after its UDAF.
+dstd::Vector<AggSpec> udaf_specs(dstd::StringView first,
+                                 dstd::StringView second) {
+    dstd::Vector<AggSpec> specs(2);
+    const dstd::StringView names[] = {first, second};
+    for (int i = 0; i < 2; ++i) {
+        specs[i].op = AggOp::Udaf;
+        specs[i].fn = names[i];
+        specs[i].value_col = 0;
+        specs[i].out = names[i];
+    }
+    return specs;
 }
 
 double number(const Series& s, std::int64_t i) {
@@ -207,7 +198,7 @@ struct RuntimeBackend {
 }  // namespace
 
 TEST_CASE("group_by runs a UDAF like the built-in aggregate it mirrors") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     const DataFrame df = make_frame(900, 7);
     ByKey want_sum, want_distinct;
     expected(900, 7, want_sum, want_distinct);
@@ -233,7 +224,7 @@ TEST_CASE("group_by runs a UDAF like the built-in aggregate it mirrors") {
 }
 
 TEST_CASE("a UDAF gives the same result over many batches of a lazy plan") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     RuntimeBackend backend;
     const DataFrame df = make_frame(1500, 11);
     ByKey want_sum, want_distinct;
@@ -254,22 +245,11 @@ TEST_CASE("a UDAF gives the same result over many batches of a lazy plan") {
 }
 
 TEST_CASE("two states fed apart and merged equal one state fed everything") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     const DataFrame df = make_frame(600, 9);
     const Series k = df.column("k");
     const Series v = df.column("v");
-    const dstd::Vector<AggSpec> specs = [] {
-        dstd::Vector<AggSpec> s(2);
-        s[0].op = AggOp::Udaf;
-        s[0].fn = "usum";
-        s[0].value_col = 0;
-        s[0].out = "usum";
-        s[1].op = AggOp::Udaf;
-        s[1].fn = "udistinct";
-        s[1].value_col = 0;
-        s[1].out = "udistinct";
-        return s;
-    }();
+    const dstd::Vector<AggSpec> specs = udaf_specs("usum", "udistinct");
     auto fed = [&](std::int64_t begin, std::int64_t end) {
         auto st = dataframe::agg_new(specs);
         const dstd::Vector<const Series*> values{&v};
@@ -312,17 +292,9 @@ TEST_CASE("two states fed apart and merged equal one state fed everything") {
 }
 
 TEST_CASE("a serialized state brings its UDAF states back") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     const DataFrame df = make_frame(400, 5);
-    dstd::Vector<AggSpec> specs(2);
-    specs[0].op = AggOp::Udaf;
-    specs[0].fn = "udistinct";
-    specs[0].value_col = 0;
-    specs[0].out = "udistinct";
-    specs[1].op = AggOp::Udaf;
-    specs[1].fn = "usum";
-    specs[1].value_col = 0;
-    specs[1].out = "usum";
+    const dstd::Vector<AggSpec> specs = udaf_specs("udistinct", "usum");
     auto st = dataframe::agg_new(specs);
     const Series v = df.column("v");
     REQUIRE(
@@ -348,7 +320,7 @@ TEST_CASE("a serialized state brings its UDAF states back") {
 }
 
 TEST_CASE("a UDAF without the parallel flag is never entered by two threads") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     RuntimeBackend backend;
     // Above 16 grains, with a string key of thousands of groups: the shape the
     // partitioned and by-key-hash drivers split over threads.
@@ -365,7 +337,7 @@ TEST_CASE("a UDAF without the parallel flag is never entered by two threads") {
     df.names.push_back(dstd::SharedString{"k"});
     df.names.push_back(dstd::SharedString{"v"});
     df.columns.push_back(Series::strings(keys));
-    df.columns.push_back(ints(v));
+    df.columns.push_back(nullable_ints(v));
 
     auto sums = [](const DataFrame& out, dstd::StringView name) {
         dstd::Map<dstd::String, std::int64_t> m;
@@ -415,7 +387,7 @@ TEST_CASE("a UDAF without the parallel flag is never entered by two threads") {
 }
 
 TEST_CASE("a spilled lazy group-by never enters a serial UDAF on two threads") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     RuntimeBackend backend;
     constexpr std::int64_t ROWS = 6000;
     constexpr std::int64_t KEYS = 1500;
@@ -443,7 +415,7 @@ TEST_CASE("a spilled lazy group-by never enters a serial UDAF on two threads") {
 }
 
 TEST_CASE("group_by_dynamic runs a UDAF over its windows, eager and lazy") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     RuntimeBackend backend;
     constexpr std::int64_t ROWS = 300;
     Ints t(ROWS), v(ROWS);
@@ -454,8 +426,8 @@ TEST_CASE("group_by_dynamic runs a UDAF over its windows, eager and lazy") {
     DataFrame df;
     df.names.push_back(dstd::SharedString{"t"});
     df.names.push_back(dstd::SharedString{"v"});
-    df.columns.push_back(ints(t));
-    df.columns.push_back(ints(v));
+    df.columns.push_back(nullable_ints(t));
+    df.columns.push_back(nullable_ints(v));
     const dstd::Vector<GroupAgg> aggs{builtin(Agg::Sum, "v", "sum"),
                                       udaf_agg("usum", "v", "usum"),
                                       udaf_agg("userial", "v", "userial")};
@@ -484,59 +456,50 @@ TEST_CASE("group_by_dynamic runs a UDAF over its windows, eager and lazy") {
     // A UDAF that fails is an error from both, not a column of zeros.
     const dstd::Vector<GroupAgg> failing{udaf_agg("ufail", "v", "x")};
     auto eager_fail = df.group_by_dynamic("t", 5, 12, failing);
-    REQUIRE_FALSE(eager_fail.has_value());
-    CHECK(has(eager_fail.error().message(), "refused on purpose"));
+    check_refused(eager_fail, "refused on purpose");
     auto lazy_fail =
         default_runtime()
             .submit(df.lazy().group_by_dynamic("t", 5, 12, failing).collect(7))
             .get();
-    REQUIRE_FALSE(lazy_fail.has_value());
-    CHECK(has(lazy_fail.error().message(), "refused on purpose"));
+    check_refused(lazy_fail, "refused on purpose");
 }
 
 TEST_CASE("a UDAF name or call that does not fit is an error") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     const DataFrame df = make_frame(40, 3);
 
     auto unknown = df.group_by(
         "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
                  {udaf_agg("nope", "v", "x")}));
-    REQUIRE_FALSE(unknown.has_value());
-    CHECK(has(unknown.error().message(), "nope"));
-    CHECK(has(unknown.error().message(), "udaf"));
+    check_refused(unknown, "nope", "udaf");
 
     auto unnamed = df.group_by(
         "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
                  {udaf_agg("", "v", "x")}));
-    REQUIRE_FALSE(unnamed.has_value());
-    CHECK(has(unnamed.error().message(), "no function name"));
+    check_refused(unnamed, "no function name");
 
     auto missing = df.group_by(
         "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
                  {udaf_agg("usum", "absent", "x")}));
-    REQUIRE_FALSE(missing.has_value());
-    CHECK(has(missing.error().message(), "absent"));
+    check_refused(missing, "absent");
 
     GroupAgg two = udaf_agg("usum", "v", "x");
     two.args.push_back("v");
     auto arity = df.group_by(
         "k",
         dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>({two}));
-    REQUIRE_FALSE(arity.has_value());
-    CHECK(has(arity.error().message(), "usum"));
-    CHECK(has(arity.error().message(), "arguments"));
+    check_refused(arity, "usum", "arguments");
 
     DataFrame strings;
     strings.names.push_back(dstd::SharedString{"k"});
     strings.names.push_back(dstd::SharedString{"v"});
-    strings.columns.push_back(ints({1, 2}));
+    strings.columns.push_back(nullable_ints({1, 2}));
     strings.columns.push_back(
         Series::strings(dstd::Vector<dstd::String>{"a", "b"}));
     auto refused = strings.group_by(
         "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
                  {udaf_agg("usum", "v", "x")}));
-    REQUIRE_FALSE(refused.has_value());
-    CHECK(has(refused.error().message(), "usum"));
+    check_refused(refused, "usum");
 
     // An unknown name reaches a lazy plan's collect too.
     auto lazy = default_runtime()
@@ -544,20 +507,19 @@ TEST_CASE("a UDAF name or call that does not fit is an error") {
                                 .group_by("k", {udaf_agg("nope", "v", "x")})
                                 .collect(8))
                     .get();
-    REQUIRE_FALSE(lazy.has_value());
-    CHECK(has(lazy.error().message(), "nope"));
+    check_refused(lazy, "nope");
 }
 
 TEST_CASE("a batch whose argument type changed is refused") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     dstd::Vector<AggSpec> specs(1);
     specs[0].op = AggOp::Udaf;
     specs[0].fn = "usum";
     specs[0].value_col = 0;
     specs[0].out = "usum";
     auto st = dataframe::agg_new(specs);
-    const Series k = ints({1, 2, 1});
-    const Series as_int = ints({1, 2, 3});
+    const Series k = nullable_ints({1, 2, 1});
+    const Series as_int = nullable_ints({1, 2, 3});
     const double floats[] = {1.5, 2.5, 3.5};
     const Series as_float = Series::flat_f64(floats, 3);
     REQUIRE(
@@ -570,30 +532,22 @@ TEST_CASE("a batch whose argument type changed is refused") {
         *st, k,
         dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
             {&as_float}));
-    REQUIRE_FALSE(changed.has_value());
-    CHECK(has(changed.error().message(), "usum"));
-    CHECK(has(changed.error().message(), "changed type"));
-    CHECK(has(changed.error().message(), "int64"));
-    CHECK(has(changed.error().message(), "float64"));
+    check_refused(changed, "usum", "changed type", "int64", "float64");
 }
 
 TEST_CASE("a failing UDAF callback reaches the caller with its message") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     const DataFrame df = make_frame(40, 3);
 
     auto update = df.group_by(
         "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
                  {udaf_agg("ufail", "v", "x")}));
-    REQUIRE_FALSE(update.has_value());
-    CHECK(has(update.error().message(), "ufail"));
-    CHECK(has(update.error().message(), "refused on purpose"));
+    check_refused(update, "ufail", "refused on purpose");
 
     auto finalize = df.group_by(
         "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
                  {udaf_agg("ubadrows", "v", "x")}));
-    REQUIRE_FALSE(finalize.has_value());
-    CHECK(has(finalize.error().message(), "ubadrows"));
-    CHECK(has(finalize.error().message(), "rows"));
+    check_refused(finalize, "ubadrows", "rows");
 
     // A merge cannot return its error, so the state holds it.
     dstd::Vector<AggSpec> specs(1);
@@ -622,16 +576,15 @@ TEST_CASE("a failing UDAF callback reaches the caller with its message") {
     REQUIRE(dataframe::agg_check(*a).has_value());
     dataframe::agg_merge(*a, *b);
     auto merged = dataframe::agg_check(*a);
-    REQUIRE_FALSE(merged.has_value());
-    CHECK(has(merged.error().message(), "ufailcombine"));
-    CHECK(has(merged.error().message(), "refused merge"));
+    check_refused(merged, "ufailcombine", "refused merge");
 }
 
 TEST_CASE("the C ABI group-by resolves an unknown op name to a UDAF") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     Ints k{1, 2, 1, 2, 1};
     Ints v{10, 20, 30, 40, 50};
-    dftu_series* cols[] = {ints(k).release(), ints(v).release()};
+    dftu_series* cols[] = {nullable_ints(k).release(),
+                           nullable_ints(v).release()};
     const char* names[] = {"k", "v"};
     dftu_dataframe* df = dftu_dataframe_new(names, cols, 2);
     REQUIRE(df != nullptr);
@@ -721,7 +674,7 @@ void spill_equals_memory(dstd::StringView fn, dstd::StringView what,
 }  // namespace
 
 TEST_CASE("a spilled non-POD UDAF equals the in-memory result") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     CHECK_FALSE(dataframe::find_udaf("udistinct")->is_pod());
     spill_equals_memory("udistinct", "distinct");
     spill_equals_memory("usum", "sum");
@@ -729,20 +682,20 @@ TEST_CASE("a spilled non-POD UDAF equals the in-memory result") {
 
 #ifdef STATS_UDAFS_PLUGIN_PATH
 TEST_CASE("a spilled p50 equals the in-memory median") {
-    auto set = load(STATS_UDAFS_PLUGIN_PATH);
+    auto set = require_load(STATS_UDAFS_PLUGIN_PATH);
     CHECK_FALSE(dataframe::find_udaf("p50")->is_pod());
     spill_equals_memory("p50", "median", false);
 }
 #endif
 
 TEST_CASE("group_by runs a UDAF of two arguments and one of none") {
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
     DataFrame df = make_frame(900, 7);
     Ints w(900);
     for (std::int64_t i = 0; i < 900; ++i)
         w[static_cast<std::size_t>(i)] = i % 5 + 1;
     df.names.push_back(dstd::SharedString{"w"});
-    df.columns.push_back(ints(w, 7));
+    df.columns.push_back(nullable_ints(w, 7));
 
     GroupAgg weighted = udaf_agg("uwsum", "v", "uwsum");
     weighted.args = {"w"};

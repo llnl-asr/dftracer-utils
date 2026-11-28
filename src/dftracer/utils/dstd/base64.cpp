@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/base64.h>
 
+#include <array>
+
 namespace dftracer::utils::dstd {
 
 namespace {
@@ -27,26 +29,14 @@ String base64_encode(const void* data, std::size_t len) {
 }
 
 bool base64_decode_into(StringView sv, String& out) {
-    static constexpr unsigned char DEC_TABLE[256] = {
-        // clang-format off
-        64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
-        64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
-        64,64,64,64,64,64,64,64,64,64,64,62,64,64,64,63,
-        52,53,54,55,56,57,58,59,60,61,64,64,64,64,64,64,
-        64, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
-        15,16,17,18,19,20,21,22,23,24,25,64,64,64,64,64,
-        64,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
-        41,42,43,44,45,46,47,48,49,50,51,64,64,64,64,64,
-        64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
-        64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
-        64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
-        64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
-        64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
-        64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
-        64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
-        64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
-        // clang-format on
-    };
+    static constexpr auto DEC_TABLE = [] {
+        std::array<unsigned char, 256> table{};
+        for (auto& entry : table) entry = 64;
+        for (unsigned char i = 0; i < 64; ++i) {
+            table[static_cast<unsigned char>(BASE64_CHARS[i])] = i;
+        }
+        return table;
+    }();
 
     out.clear();
     if (sv.size() % 4 != 0) return false;

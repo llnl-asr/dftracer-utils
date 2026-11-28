@@ -20,6 +20,7 @@
 #include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/cache/seed_events.h>
 
 #include <cstdint>
 
@@ -29,11 +30,8 @@ using namespace dftracer::utils::trace::index::cache;
 
 namespace {
 
-struct TestEvent {
-    std::uint64_t ts;
-    std::uint64_t dur;
-    bool metadata = false;
-};
+using dftu_seed_test::TestEvent;
+using dftu_seed_test::trace_text;
 
 // A function, since a global dstd::Vector would hold its block past the memory
 // exit check.
@@ -45,33 +43,9 @@ dstd::Vector<TestEvent> sample_events() {
 InputStats reference_of(dstd::Span<const TestEvent> events) {
     InputStats ref;
     bool any_start = false;
-    for (const TestEvent& e : events) {
-        if (e.metadata) continue;
-        ++ref.event_count;
-        if (e.ts > 0 && (!any_start || e.ts < ref.ts_min)) {
-            ref.ts_min = e.ts;
-            any_start = true;
-        }
-        if (e.ts + e.dur > ref.ts_max) ref.ts_max = e.ts + e.dur;
-    }
+    dftu_seed_test::add_seed_reference(events, ref.event_count, ref.ts_min,
+                                       ref.ts_max, any_start);
     return ref;
-}
-
-dstd::String trace_text(dstd::Span<const TestEvent> events) {
-    dstd::String lines;
-    for (const TestEvent& e : events) {
-        if (e.metadata) {
-            lines +=
-                "{\"ph\":4,\"name\":\"process_name\",\"cat\":\"dftracer\","
-                "\"pid\":1,\"tid\":1,\"args\":{\"name\":\"app\"}}\n";
-            continue;
-        }
-        dstd::fmt_append<
-            "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,"
-            "\"tid\":1,\"ts\":{},\"dur\":{}{}\n">(lines, e.ts, e.dur,
-                                                  R"(,"args":{}})");
-    }
-    return lines;
 }
 
 dstd::String write_trace(dstd::CStringView dir, dstd::StringView name,
@@ -104,6 +78,16 @@ dstd::Optional<InputStats> index_stats(const views::detail::ViewPlan& plan) {
     return index_input_stats(plan);
 }
 
+views::detail::ScanPlan plan_of_two(dstd::CStringView a, dstd::CStringView b) {
+    dstd::Vector<trace::views::ViewFile> files;
+    for (const dstd::CStringView gz : {a, b}) {
+        files.push_back(trace::views::ViewFile{
+            dstd::String(gz),
+            dstd::String(trace::internal::determine_index_path(gz, ""))});
+    }
+    return views::detail::scan::from_files(files);
+}
+
 }  // namespace
 
 TEST_SUITE("PhaseSeedStore") {
@@ -128,13 +112,7 @@ TEST_SUITE("PhaseSeedStore") {
         const dstd::String b = write_trace(env.dir(), "b", other);
         build_index(a);
         build_index(b);
-        dstd::Vector<trace::views::ViewFile> files;
-        for (const auto& gz : {a, b}) {
-            files.push_back(trace::views::ViewFile{
-                gz,
-                dstd::String(trace::internal::determine_index_path(gz, ""))});
-        }
-        const auto plan = views::detail::scan::from_files(files);
+        const auto plan = plan_of_two(a, b);
 
         const auto got = index_stats(*plan);
         REQUIRE(got.has_value());
@@ -286,13 +264,7 @@ TEST_SUITE("PhaseSeedStore") {
         const dstd::String b = write_trace(env.dir(), "b", sample_events());
         build_index(a);
         build_index(b);
-        dstd::Vector<trace::views::ViewFile> files;
-        for (const auto& gz : {a, b}) {
-            files.push_back(trace::views::ViewFile{
-                gz,
-                dstd::String(trace::internal::determine_index_path(gz, ""))});
-        }
-        const auto plan = views::detail::scan::from_files(files);
+        const auto plan = plan_of_two(a, b);
         REQUIRE(index_stats(*plan).has_value());
 
         dstd::Vector<TestEvent> grown = sample_events();

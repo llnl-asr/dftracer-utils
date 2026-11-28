@@ -21,6 +21,7 @@
 #include <dftracer/utils/duql/term.h>
 #include <dftracer/utils/json/canonical.h>
 #include <dftracer/utils/json/json_escape.h>
+#include <dftracer/utils/json/path_index.h>
 #include <dftracer/utils/json/record_parser.h>
 #include <dftracer/utils/json/value_access.h>
 
@@ -1646,13 +1647,11 @@ struct Resolver {
             if (*p == '[') {
                 ++p;
                 std::size_t index = 0;
-                bool any = false;
-                while (p < pend && *p >= '0' && *p <= '9') {
-                    index = index * 10 + static_cast<std::size_t>(*p - '0');
-                    ++p;
-                    any = true;
-                }
-                if (p < pend && *p == ']') ++p;
+                std::size_t used = 0;
+                const bool any = json::detail::read_bracket_index(
+                    dstd::StringView(p, static_cast<std::size_t>(pend - p)),
+                    used, index);
+                p += used;
                 OnDemand next;
                 if (!any || first_char(current) != '[' ||
                     !element(current, index, next))
@@ -1691,16 +1690,9 @@ struct Resolver {
                     }
                 }
             } else if (c == '[') {
-                bool digits = !key.empty();
                 std::size_t index = 0;
-                for (char d : key) {
-                    if (d < '0' || d > '9') {
-                        digits = false;
-                        break;
-                    }
-                    index = index * 10 + static_cast<std::size_t>(d - '0');
-                }
-                found = digits && element(current, index, next);
+                found = json::detail::read_digit_key(key, index) &&
+                        element(current, index, next);
             }
             if (!found || ev.broken) return false;
             current = next;

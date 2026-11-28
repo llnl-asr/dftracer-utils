@@ -25,6 +25,35 @@ inline dstd::StringView json_view(
     return text;
 }
 
+/// Writes `key, value` pairs as comma separated members of the open object.
+template <class Builder, class Key, class Value, class... Rest>
+void append_members(Builder& b, const Key& key, const Value& value,
+                    const Rest&... rest) {
+    b.append_key_value(key, value);
+    if constexpr (sizeof...(Rest) > 0) {
+        b.append_comma();
+        append_members(b, rest...);
+    }
+}
+
+/// Writes `key:` so the caller can write a value next.
+template <class Builder, class Key>
+void append_key(Builder& b, const Key& key) {
+    b.escape_and_append_with_quotes(key);
+    b.append_colon();
+}
+
+/// Calls `write(item)` for each item of `items`, comma separated.
+template <class Builder, class Items, class Write>
+void append_each(Builder& b, const Items& items, Write&& write) {
+    bool first = true;
+    for (const auto& item : items) {
+        if (!first) b.append_comma();
+        first = false;
+        write(item);
+    }
+}
+
 inline dstd::String json_string(
     const simdjson::builder::string_builder& builder) {
     return dstd::String(json_view(builder));

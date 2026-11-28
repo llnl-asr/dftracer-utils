@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/rank_checks.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -24,17 +25,13 @@ Series ints(dstd::Vector<std::int64_t> v,
 TEST_CASE("percentile rank divides the average rank by the count") {
     Series r = ints({10, 30, 20}).rank(RankMethod::Average, false, true);
     REQUIRE(r.valid());
-    CHECK(r.data<double>()[0] == doctest::Approx(1.0 / 3.0));
-    CHECK(r.data<double>()[1] == doctest::Approx(1.0));
-    CHECK(r.data<double>()[2] == doctest::Approx(2.0 / 3.0));
+    check_percentile_ranks_of_10_30_20(r);
 }
 
 TEST_CASE("nulls get a null rank and are not counted") {
     Series r = ints({10, 0, 20}, {0x05}).rank(RankMethod::Average, false, true);
     REQUIRE(r.valid());
-    CHECK(r.data<double>()[0] == doctest::Approx(0.5));
-    CHECK(r.is_null(1));
-    CHECK(r.data<double>()[2] == doctest::Approx(1.0));
+    check_percentile_ranks_around_null(r);
 }
 
 TEST_CASE("dense percentile rank divides by the distinct count") {
@@ -42,9 +39,7 @@ TEST_CASE("dense percentile rank divides by the distinct count") {
     Series s = ints({10, 30, 20, 20, 0, 10}, {0x2f});
     Series r = s.rank(RankMethod::Dense, false, true);
     REQUIRE(r.valid());
-    CHECK(r.data<double>()[0] == doctest::Approx(1.0 / 3.0));
-    CHECK(r.data<double>()[1] == doctest::Approx(1.0));
-    CHECK(r.data<double>()[2] == doctest::Approx(2.0 / 3.0));
+    check_percentile_ranks_of_10_30_20(r);
     CHECK(r.is_null(4));
 }
 

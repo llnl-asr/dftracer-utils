@@ -152,6 +152,7 @@ class GraceJoin {
     coro::CoroTask<dstd::Result<void>> assign_groups(std::int64_t max_rows);
     coro::CoroTask<FrameResult> next_group(std::int64_t max_rows);
     coro::CoroTask<dstd::Result<bool>> next_block(std::int64_t max_rows);
+    dstd::Result<void> start_join(DataFrame right);
     dstd::Result<void> start_deferred();
     coro::CoroTask<FrameResult> probe_left(std::int64_t max_rows);
     coro::CoroTask<FrameResult> deferred_left(std::int64_t max_rows);

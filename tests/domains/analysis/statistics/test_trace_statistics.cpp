@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/json_root.h>
 #include <dftracer/utils/domains/analysis/statistics/trace_statistics.h>
 #include <dftracer/utils/dstd/string.h>
 #include <doctest/doctest.h>
@@ -65,11 +66,8 @@ TEST_SUITE("TraceStatistics") {
         dstd::String json = dstd::String(ts.to_json());
 
         // Parse and validate the JSON
-        simdjson::dom::parser parser;
-        auto result = parser.parse(simdjson::padded_string(json));
-        REQUIRE(!result.error());
-
-        auto root = result.value_unsafe();
+        const dftu_utils_test::JsonRoot parsed(json);
+        const auto& root = parsed.root;
         REQUIRE(root.is_object());
 
         CHECK(dstd::String(root["file_path"].get_string().value()) ==
@@ -106,11 +104,8 @@ TEST_SUITE("TraceStatistics") {
 
         dstd::String json = dstd::String(ts.to_json());
 
-        simdjson::dom::parser parser;
-        auto result = parser.parse(simdjson::padded_string(json));
-        REQUIRE(!result.error());
-
-        auto root = result.value_unsafe();
+        const dftu_utils_test::JsonRoot parsed(json);
+        const auto& root = parsed.root;
         CHECK(root["success"].get_bool().value() == false);
         CHECK(dstd::String(root["error"].get_string().value()) ==
               "File not found");

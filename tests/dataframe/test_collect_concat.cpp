@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/columns_match.h>
+#include <dataframe/frame_parts_cursor.h>
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
@@ -38,32 +41,6 @@ dstd::Vector<DataFrame> shared(dstd::Span<const DataFrame> parts) {
     return out;
 }
 
-class PartsCursor : public Cursor {
-   public:
-    explicit PartsCursor(dstd::SharedPtr<const dstd::Vector<DataFrame>> parts)
-        : parts_(std::move(parts)) {}
-
-    coro::CoroTask<MorselResult> next(std::int64_t) override {
-        if (next_ >= parts_->size()) co_return MorselResult(dstd::nullopt);
-        const DataFrame& df = (*parts_)[next_++];
-        Morsel m;
-        m.rows = df.num_rows();
-        auto& dyn = m.dyn_state();
-        dyn.intern = intern_;
-        for (std::size_t c = 0; c < df.columns.size(); ++c) {
-            m.columns.push_back(df.columns[c].share());
-            dyn.name_ids.push_back(intern_->get_or_insert(df.names[c]));
-        }
-        co_return MorselResult(std::move(m));
-    }
-
-   private:
-    dstd::SharedPtr<const dstd::Vector<DataFrame>> parts_;
-    dstd::SharedPtr<dstd::StringIntern> intern_ =
-        dstd::make_shared<dstd::StringIntern>();
-    std::size_t next_ = 0;
-};
-
 class PartsSource : public Source {
    public:
     PartsSource(dstd::Span<const DataFrame> parts, std::size_t leading)
@@ -85,7 +62,7 @@ class PartsSource : public Source {
     dstd::Result<dftracer::utils::dataframe::ScanResult> scan(
         const dftracer::utils::dataframe::ScanRequest& req) const override {
         dftracer::utils::dataframe::ScanResult r;
-        r.cursor = dstd::make_unique<PartsCursor>(parts_);
+        r.cursor = dstd::make_unique<test_types::FramePartsCursor>(parts_);
         r.filters.assign(req.filters.size(),
                          dftracer::utils::dataframe::Pushed::No);
         return r;
@@ -126,17 +103,7 @@ void check_equal(const DataFrame& got, const DataFrame& want) {
         REQUIRE(g.type() == w.type());
         if (!chunked) CHECK(g.encoding() == w.encoding());
         CHECK(g.is_json() == w.is_json());
-        for (std::int64_t i = 0; i < w.length(); ++i) {
-            REQUIRE(g.is_null(i) == w.is_null(i));
-            if (w.is_null(i)) continue;
-            if (w.type() == TypeId::Int64)
-                CHECK(g.values<std::int64_t>()[i] ==
-                      w.values<std::int64_t>()[i]);
-            else if (w.type() == TypeId::Float64)
-                CHECK(g.values<double>()[i] == w.values<double>()[i]);
-            else
-                CHECK(g.string_at(i) == w.string_at(i));
-        }
+        test_types::check_same_cells(g, w);
     }
 }
 
@@ -166,11 +133,8 @@ dstd::Vector<DataFrame> equal_parts() {
     std::int64_t base = 0;
     for (int k = 0; k < PARTS; ++k) {
         const std::int64_t n = 5 + k % 7;
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"i", "f", "s"});
-        df.columns.push_back(ints(base, n));
-        df.columns.push_back(doubles(base, n));
-        df.columns.push_back(words(base, n));
+        DataFrame df = test_types::frame({"i", "f", "s"}, ints(base, n),
+                                         doubles(base, n), words(base, n));
         parts.push_back(std::move(df));
         base += n;
     }
@@ -182,9 +146,7 @@ dstd::Vector<DataFrame> ragged_parts() {
     std::int64_t base = 0;
     for (int k = 0; k < PARTS; ++k) {
         const std::int64_t n = 4 + k % 5;
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"i"});
-        df.columns.push_back(ints(base, n));
+        DataFrame df = test_types::frame({"i"}, ints(base, n));
         df.names.push_back(dstd::SharedString{dstd::fmt<"x{}">(k % 3)});
         df.columns.push_back(ints(base * 2, n));
         df.names.push_back(dstd::SharedString{"v"});

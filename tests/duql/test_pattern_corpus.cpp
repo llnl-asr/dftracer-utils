@@ -11,10 +11,12 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/utf8.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/parser.h>
 #include <dftracer/utils/duql/pattern_engine.h>
 #include <doctest/doctest.h>
+#include <duql/golden.h>
 #include <simdjson.h>
 #include <testing_utilities.h>
 
@@ -35,20 +37,24 @@ struct Leaf {
 };
 
 void leaves(const duql::detail::QueryNode& node, dstd::Vector<Leaf>& out) {
-    std::visit(
-        [&](const auto& n) {
-            using T = std::decay_t<decltype(n)>;
-            if constexpr (std::is_same_v<T, duql::detail::AndNode> ||
-                          std::is_same_v<T, duql::detail::OrNode>) {
-                leaves(*n.left, out);
-                leaves(*n.right, out);
-            } else if constexpr (std::is_same_v<T, duql::detail::NotNode>) {
-                leaves(*n.operand, out);
-            } else if constexpr (std::is_same_v<T, duql::detail::MatchNode>) {
-                out.push_back({n.op, n.pattern, n.compiled});
-            }
-        },
-        node.data);
+    duql_test::for_each_leaf(node, [&](const auto&, const auto& n) {
+        using T = std::decay_t<decltype(n)>;
+        if constexpr (std::is_same_v<T, duql::detail::MatchNode>) {
+            out.push_back({n.op, n.pattern, n.compiled});
+        }
+    });
+}
+
+/// Calls @p fn with each pattern leaf of the golden filters.
+template <class Fn>
+void for_each_golden_pattern(Fn&& fn) {
+    duql_test::for_each_golden_filter([&](dstd::StringView filter) {
+        const auto tree = duql::parse(filter);
+        REQUIRE(tree);
+        dstd::Vector<Leaf> found;
+        leaves(**tree, found);
+        for (const Leaf& l : found) fn(l);
+    });
 }
 
 void append_escaped(dstd::String& out, char c) {
@@ -115,100 +121,65 @@ dstd::Vector<dstd::String> strings_for(dstd::StringView pattern,
 }  // namespace
 
 TEST_CASE("golden patterns keep their results") {
-    const auto golden = dstd::fs::read_file(DUQL_GOLDEN_PATH);
-    REQUIRE(golden.has_value());
-    dftu_utils_test::LineStream in(*golden);
-    simdjson::dom::parser json;
     std::mt19937 rng(12);
     dstd::Set<dstd::Pair<int, dstd::String>> seen;
     std::size_t compared = 0;
-    for (dstd::String line; in.next(line);) {
-        if (line.empty()) continue;
-        simdjson::dom::element row;
-        const simdjson::padded_string padded(line);
-        REQUIRE(json.parse(padded).get(row) == simdjson::SUCCESS);
-        if (!row["ok"].get_bool().value()) continue;
-        const auto tree =
-            duql::parse(dstd::String(row["q"].get_string().value()));
-        REQUIRE(tree);
-        dstd::Vector<Leaf> found;
-        leaves(**tree, found);
-        for (const Leaf& l : found) {
-            if (!seen.emplace(static_cast<int>(l.op), l.pattern).second)
-                continue;
-            CAPTURE(l.pattern);
-            const std::regex re = old_regex(l);
-            const bool anchored =
-                l.op == duql::MatchOp::Like || l.op == duql::MatchOp::Ilike;
-            for (const auto& s : strings_for(l.pattern, rng)) {
-                CAPTURE(s);
-                const bool old = anchored ? std::regex_match(s, re)
-                                          : std::regex_search(s, re);
-                CHECK((duql::match(*l.compiled, s) == duql::MatchResult::Yes) ==
-                      old);
-                ++compared;
-            }
+    for_each_golden_pattern([&](const Leaf& l) {
+        if (!seen.emplace(static_cast<int>(l.op), l.pattern).second) return;
+        CAPTURE(l.pattern);
+        const std::regex re = old_regex(l);
+        const bool anchored =
+            l.op == duql::MatchOp::Like || l.op == duql::MatchOp::Ilike;
+        for (const auto& s : strings_for(l.pattern, rng)) {
+            CAPTURE(s);
+            const bool old =
+                anchored ? std::regex_match(s, re) : std::regex_search(s, re);
+            CHECK((duql::match(*l.compiled, s) == duql::MatchResult::Yes) ==
+                  old);
+            ++compared;
         }
-    }
+    });
     CHECK(seen.size() > 10);
     CHECK(compared > 400);
 }
 
 TEST_CASE("DataFrame kernels and duql agree on the golden patterns") {
-    const auto golden = dstd::fs::read_file(DUQL_GOLDEN_PATH);
-    REQUIRE(golden.has_value());
-    dftu_utils_test::LineStream in(*golden);
-    simdjson::dom::parser json;
     std::mt19937 rng(34);
-    for (dstd::String line; in.next(line);) {
-        if (line.empty()) continue;
-        simdjson::dom::element row;
-        const simdjson::padded_string padded(line);
-        REQUIRE(json.parse(padded).get(row) == simdjson::SUCCESS);
-        if (!row["ok"].get_bool().value()) continue;
-        const auto tree =
-            duql::parse(dstd::String(row["q"].get_string().value()));
-        REQUIRE(tree);
-        dstd::Vector<Leaf> found;
-        leaves(**tree, found);
-        for (const Leaf& l : found) {
-            const bool regex = l.op == duql::MatchOp::Regex;
-            // str_like escapes with `\`; duql like has no escape character.
-            const bool like = l.op == duql::MatchOp::Like &&
-                              l.pattern.find('\\') == dstd::String::npos;
-            if (!regex && !like) continue;
-            CAPTURE(l.pattern);
-            const auto strings = strings_for(l.pattern, rng);
-            dstd::Vector<dstd::StringView> views(strings.begin(),
-                                                 strings.end());
-            const dataframe::Series col = dataframe::Series::strings(views);
-            const dataframe::Series m =
-                regex ? col.str_search(l.pattern) : col.str_like(l.pattern);
-            REQUIRE(m.handle());
-            for (std::size_t i = 0; i < strings.size(); ++i) {
-                CAPTURE(strings[i]);
-                const bool bit =
-                    (m.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1;
-                CHECK(bit == (duql::match(*l.compiled, strings[i]) ==
-                              duql::MatchResult::Yes));
-            }
-            if (!regex) continue;
-            // str_matches is the whole-string form of the same regex.
-            const dataframe::Series whole = col.str_matches(l.pattern);
-            const auto full = duql::compile_regex(l.pattern, false, true);
-            REQUIRE(whole.handle());
-            REQUIRE(full);
-            const std::regex re(l.pattern);
-            for (std::size_t i = 0; i < strings.size(); ++i) {
-                CAPTURE(strings[i]);
-                const bool bit =
-                    (whole.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1;
-                CHECK(bit == ((*full) && duql::match(**full, strings[i]) ==
-                                             duql::MatchResult::Yes));
-                CHECK(bit == std::regex_match(strings[i], re));
-            }
+    for_each_golden_pattern([&](const Leaf& l) {
+        const bool regex = l.op == duql::MatchOp::Regex;
+        // str_like escapes with `\`; duql like has no escape character.
+        const bool like = l.op == duql::MatchOp::Like &&
+                          l.pattern.find('\\') == dstd::String::npos;
+        if (!regex && !like) return;
+        CAPTURE(l.pattern);
+        const auto strings = strings_for(l.pattern, rng);
+        dstd::Vector<dstd::StringView> views(strings.begin(), strings.end());
+        const dataframe::Series col = dataframe::Series::strings(views);
+        const dataframe::Series m =
+            regex ? col.str_search(l.pattern) : col.str_like(l.pattern);
+        REQUIRE(m.handle());
+        for (std::size_t i = 0; i < strings.size(); ++i) {
+            CAPTURE(strings[i]);
+            const bool bit = (m.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1;
+            CHECK(bit == (duql::match(*l.compiled, strings[i]) ==
+                          duql::MatchResult::Yes));
         }
-    }
+        if (!regex) return;
+        // str_matches is the whole-string form of the same regex.
+        const dataframe::Series whole = col.str_matches(l.pattern);
+        const auto full = duql::compile_regex(l.pattern, false, true);
+        REQUIRE(whole.handle());
+        REQUIRE(full);
+        const std::regex re(l.pattern);
+        for (std::size_t i = 0; i < strings.size(); ++i) {
+            CAPTURE(strings[i]);
+            const bool bit =
+                (whole.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1;
+            CHECK(bit == ((*full) && duql::match(**full, strings[i]) ==
+                                         duql::MatchResult::Yes));
+            CHECK(bit == std::regex_match(strings[i], re));
+        }
+    });
 }
 
 #ifdef DFTRACER_UTILS_ENABLE_VECTORSCAN
@@ -278,10 +249,6 @@ const dstd::Vector<dstd::String> INVALID = {"\xC0\xAF",
 }  // namespace
 
 TEST_CASE("Vectorscan and PCRE2 agree on every golden regex") {
-    const auto golden = dstd::fs::read_file(DUQL_GOLDEN_PATH);
-    REQUIRE(golden.has_value());
-    dftu_utils_test::LineStream in(*golden);
-    simdjson::dom::parser json;
     std::mt19937 rng(31);
     dstd::Set<dstd::Pair<int, dstd::String>> seen;
     std::size_t compared = 0;
@@ -340,34 +307,21 @@ TEST_CASE("Vectorscan and PCRE2 agree on every golden regex") {
                                          "[^a]",      "x?",
                                          "\\p{L}",    "caf\xc3\xa9",
                                          "."};
-    for (dstd::String line; in.next(line);) {
-        if (line.empty()) continue;
-        simdjson::dom::element row;
-        const simdjson::padded_string padded(line);
-        REQUIRE(json.parse(padded).get(row) == simdjson::SUCCESS);
-        if (!row["ok"].get_bool().value()) continue;
-        const auto tree =
-            duql::parse(dstd::String(row["q"].get_string().value()));
-        REQUIRE(tree);
-        dstd::Vector<Leaf> found;
-        leaves(**tree, found);
-        for (const Leaf& l : found) {
-            if (l.op != duql::MatchOp::Regex && l.op != duql::MatchOp::Iregex)
-                continue;
-            if (!seen.emplace(static_cast<int>(l.op), l.pattern).second)
-                continue;
-            CAPTURE(l.pattern);
-            auto strings = strings_for(l.pattern, rng);
-            strings.insert(strings.end(), extra.begin(), extra.end());
-            for (const auto& s : strings) agree(*l.compiled, s);
-            for (const bool whole : {false, true}) {
-                auto w = duql::compile_regex(
-                    l.pattern, l.op == duql::MatchOp::Iregex, whole);
-                REQUIRE(w);
-                for (const auto& s : strings) agree(**w, s);
-            }
+    for_each_golden_pattern([&](const Leaf& l) {
+        if (l.op != duql::MatchOp::Regex && l.op != duql::MatchOp::Iregex)
+            return;
+        if (!seen.emplace(static_cast<int>(l.op), l.pattern).second) return;
+        CAPTURE(l.pattern);
+        auto strings = strings_for(l.pattern, rng);
+        strings.insert(strings.end(), extra.begin(), extra.end());
+        for (const auto& s : strings) agree(*l.compiled, s);
+        for (const bool whole : {false, true}) {
+            auto w = duql::compile_regex(l.pattern,
+                                         l.op == duql::MatchOp::Iregex, whole);
+            REQUIRE(w);
+            for (const auto& s : strings) agree(**w, s);
         }
-    }
+    });
     for (const auto& pat : shapes)
         for (const bool icase : {false, true})
             for (const bool whole : {false, true}) {
@@ -382,10 +336,6 @@ TEST_CASE("Vectorscan and PCRE2 agree on every golden regex") {
 }
 
 TEST_CASE("Vectorscan and PCRE2 agree on non-ASCII and invalid UTF-8") {
-    const auto golden = dstd::fs::read_file(DUQL_GOLDEN_PATH);
-    REQUIRE(golden.has_value());
-    dftu_utils_test::LineStream in(*golden);
-    simdjson::dom::parser json;
     std::mt19937 rng(77);
     dstd::Set<dstd::String> seen;
     std::size_t compared = 0;
@@ -410,25 +360,13 @@ TEST_CASE("Vectorscan and PCRE2 agree on non-ASCII and invalid UTF-8") {
             }
         }
     };
-    for (dstd::String line; in.next(line);) {
-        if (line.empty()) continue;
-        simdjson::dom::element row;
-        const simdjson::padded_string padded(line);
-        REQUIRE(json.parse(padded).get(row) == simdjson::SUCCESS);
-        if (!row["ok"].get_bool().value()) continue;
-        const auto tree =
-            duql::parse(dstd::String(row["q"].get_string().value()));
-        REQUIRE(tree);
-        dstd::Vector<Leaf> found;
-        leaves(**tree, found);
-        for (const Leaf& l : found) {
-            if (l.op != duql::MatchOp::Regex && l.op != duql::MatchOp::Iregex)
-                continue;
-            if (!seen.insert(l.pattern).second) continue;
-            run(l.pattern, false);
-            run(l.pattern, true);
-        }
-    }
+    for_each_golden_pattern([&](const Leaf& l) {
+        if (l.op != duql::MatchOp::Regex && l.op != duql::MatchOp::Iregex)
+            return;
+        if (!seen.insert(l.pattern).second) return;
+        run(l.pattern, false);
+        run(l.pattern, true);
+    });
     for (const auto* pat : {".",
                             "..",
                             "^.$",
@@ -583,21 +521,7 @@ namespace {
 
 dstd::String encode(unsigned cp) {
     dstd::String s;
-    if (cp < 0x80) {
-        s += static_cast<char>(cp);
-    } else if (cp < 0x800) {
-        s += static_cast<char>(0xC0 | (cp >> 6));
-        s += static_cast<char>(0x80 | (cp & 63));
-    } else if (cp < 0x10000) {
-        s += static_cast<char>(0xE0 | (cp >> 12));
-        s += static_cast<char>(0x80 | ((cp >> 6) & 63));
-        s += static_cast<char>(0x80 | (cp & 63));
-    } else {
-        s += static_cast<char>(0xF0 | (cp >> 18));
-        s += static_cast<char>(0x80 | ((cp >> 12) & 63));
-        s += static_cast<char>(0x80 | ((cp >> 6) & 63));
-        s += static_cast<char>(0x80 | (cp & 63));
-    }
+    dstd::utf8_encode(cp, [&](char b) { s += b; });
     return s;
 }
 

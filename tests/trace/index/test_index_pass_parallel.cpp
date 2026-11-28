@@ -12,6 +12,7 @@
 #include <memory/fresh_process.h>
 #include <task_result.h>
 #include <testing_runtime.h>
+#include <trace/gzip_member_helpers.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -21,45 +22,13 @@
 #include <stdexcept>
 
 using namespace dftracer::utils;
+using gzip_member_helpers::gzip_member;
+using gzip_member_helpers::hex_lines;
+using gzip_member_helpers::TempFile;
 
 namespace {
 
 constexpr std::uint64_t CKPT = 1u << 20;
-
-dstd::String hex_lines(std::size_t bytes, std::uint32_t seed) {
-    std::mt19937 rng(seed);
-    static const char HEX[] = "0123456789abcdef";
-    dstd::String s;
-    while (s.size() < bytes) {
-        s += "{\"id\":\"";
-        for (int i = 0; i < 64; ++i) s += HEX[rng() & 15];
-        s += "\"}\n";
-    }
-    return s;
-}
-
-dstd::Vector<std::uint8_t> gzip(dstd::StringView text) {
-    fileio::compress::GzipMemberCompressor c;
-    dstd::Vector<std::uint8_t> out(c.bound(text.size()));
-    auto n = c.compress(text.data(), text.size(), out.data(), out.size());
-    REQUIRE(n.has_value());
-    out.resize(*n);
-    return out;
-}
-
-struct TempFile {
-    dstd::String path;
-    explicit TempFile(dstd::Span<const std::uint8_t> bytes) {
-        char tmpl[] = "/tmp/dftu_index_pass_XXXXXX";
-        const int fd = ::mkstemp(tmpl);
-        REQUIRE(fd >= 0);
-        path = tmpl;
-        REQUIRE(::write(fd, bytes.data(), bytes.size()) ==
-                static_cast<ssize_t>(bytes.size()));
-        ::close(fd);
-    }
-    ~TempFile() { std::remove(path.c_str()); }
-};
 
 class Recorder : public trace::index::build::IndexVisitor {
    public:
@@ -89,6 +58,20 @@ trace::index::gzip::GzipBuildArtifacts build(dstd::CStringView path,
     });
     REQUIRE(arts.has_value());
     return *arts;
+}
+
+void append_members(dstd::String& text, dstd::Vector<std::uint8_t>& comp,
+                    std::uint32_t count, std::uint32_t size, std::uint32_t seed,
+                    bool pad = false) {
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto part = hex_lines(size, seed + i);
+        const auto m = gzip_member(part);
+        comp.insert(comp.end(), m.begin(), m.end());
+        text += part;
+        // An older padded striped writer left up to 24 zero bytes
+        // before a stripe boundary.
+        if (pad && i % 7 == 3) comp.insert(comp.end(), 11 + i % 13, 0);
+    }
 }
 
 void check_same(const trace::index::gzip::GzipBuildArtifacts& a,
@@ -130,32 +113,19 @@ TEST_SUITE("index pass without visitors") {
     TEST_CASE("many members give the table a visitor sees") {
         dstd::String text;
         dstd::Vector<std::uint8_t> comp;
-        for (std::uint32_t i = 0; i < 40; ++i) {
-            const auto part = hex_lines(200u << 10, i);
-            const auto m = gzip(part);
-            comp.insert(comp.end(), m.begin(), m.end());
-            text += part;
-        }
+        append_members(text, comp, 40, 200u << 10, 0);
         check_file(comp, text);
     }
 
     TEST_CASE("one large member gives the same pieces") {
         const auto text = hex_lines(6u << 20, 99);
-        check_file(gzip(text), text);
+        check_file(gzip_member(text), text);
     }
 
     TEST_CASE("zero bytes between members are skipped") {
         dstd::String text;
         dstd::Vector<std::uint8_t> comp;
-        for (std::uint32_t i = 0; i < 40; ++i) {
-            const auto part = hex_lines(200u << 10, 300 + i);
-            const auto m = gzip(part);
-            comp.insert(comp.end(), m.begin(), m.end());
-            text += part;
-            // An older padded striped writer left up to 24 zero bytes
-            // before a stripe boundary.
-            if (i % 7 == 3) comp.insert(comp.end(), 11 + i % 13, 0);
-        }
+        append_members(text, comp, 40, 200u << 10, 300, true);
         check_file(comp, text);
         TempFile f(comp);
         const auto arts = build(f.path, nullptr);
@@ -177,7 +147,7 @@ TEST_SUITE("index pass without visitors") {
             dstd::String("x") + dstd::String(FAKE, sizeof(FAKE) - 1) + "\n";
         const dstd::String tail = hex_lines(100u << 10, 2);
         dstd::String text = hex_lines(CKPT + (200u << 10), 0);
-        dstd::Vector<std::uint8_t> comp = gzip(text);
+        dstd::Vector<std::uint8_t> comp = gzip_member(text);
         fileio::compress::GzipMemberCompressor stored(0);
         const dstd::String mid = head + fake + tail;
         dstd::Vector<std::uint8_t> m(stored.bound(mid.size()));
@@ -186,12 +156,7 @@ TEST_SUITE("index pass without visitors") {
         m.resize(*n);
         comp.insert(comp.end(), m.begin(), m.end());
         text += mid;
-        for (std::uint32_t i = 0; i < 2; ++i) {
-            const auto part = hex_lines(300u << 10, 10 + i);
-            const auto g = gzip(part);
-            comp.insert(comp.end(), g.begin(), g.end());
-            text += part;
-        }
+        append_members(text, comp, 2, 300u << 10, 10);
         check_file(comp, text);
         const auto* header = reinterpret_cast<const std::uint8_t*>(FAKE) + 4;
         const std::uint64_t fake_at = static_cast<std::uint64_t>(
@@ -218,7 +183,7 @@ TEST_SUITE("index pass without visitors") {
         };
         dstd::Vector<std::uint8_t> comp;
         for (std::uint32_t i = 0; i < 60; ++i) {
-            const auto m = gzip(hex_lines(200u << 10, 500 + i));
+            const auto m = gzip_member(hex_lines(200u << 10, 500 + i));
             comp.insert(comp.end(), m.begin(), m.end());
         }
         TempFile f(comp);
@@ -240,12 +205,7 @@ TEST_SUITE("index pass without visitors") {
     TEST_CASE("a cut file gives the same table") {
         dstd::String text;
         dstd::Vector<std::uint8_t> comp;
-        for (std::uint32_t i = 0; i < 8; ++i) {
-            const auto part = hex_lines(300u << 10, 200 + i);
-            const auto m = gzip(part);
-            comp.insert(comp.end(), m.begin(), m.end());
-            text += part;
-        }
+        append_members(text, comp, 8, 300u << 10, 200);
         comp.resize(comp.size() - 1000);
         TempFile f(comp);
         const auto bare = build(f.path, nullptr);
@@ -271,7 +231,7 @@ TEST_SUITE("gzip indexer arguments") {
         CHECK(dstd::String(absent.error().message())
                   .find("/no/such/dir/t.pfw.gz") != dstd::String::npos);
 
-        const auto comp = gzip(hex_lines(1u << 10, 1));
+        const auto comp = gzip_member(hex_lines(1u << 10, 1));
         TempFile f(dstd::Vector<std::uint8_t>(comp.begin(), comp.end()));
         const auto zero = GzipIndexer::check_arguments(f.path, 0);
         dftu_utils_test::expect_error(zero, common::ErrorCode::Indexer);

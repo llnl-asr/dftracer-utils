@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <coro/check_values.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/generator.h>
 #include <dftracer/utils/coro/stage.h>
@@ -46,12 +47,8 @@ TEST_CASE("Generator - Basic range generation") {
         result.push_back(value);
     }
 
-    CHECK(result.size() == 5);
-    CHECK(result[0] == 0);
-    CHECK(result[1] == 1);
-    CHECK(result[2] == 2);
-    CHECK(result[3] == 3);
-    CHECK(result[4] == 4);
+    const int want[] = {0, 1, 2, 3, 4};
+    coro_test::check_values(result, want);
 }
 
 TEST_CASE("Generator - Fibonacci sequence") {
@@ -60,14 +57,8 @@ TEST_CASE("Generator - Fibonacci sequence") {
         result.push_back(value);
     }
 
-    CHECK(result.size() == 7);
-    CHECK(result[0] == 0);
-    CHECK(result[1] == 1);
-    CHECK(result[2] == 1);
-    CHECK(result[3] == 2);
-    CHECK(result[4] == 3);
-    CHECK(result[5] == 5);
-    CHECK(result[6] == 8);
+    const int want[] = {0, 1, 1, 2, 3, 5, 8};
+    coro_test::check_values(result, want);
 }
 
 TEST_CASE("Generator - String generation") {
@@ -76,10 +67,8 @@ TEST_CASE("Generator - String generation") {
         result.push_back(word);
     }
 
-    CHECK(result.size() == 3);
-    CHECK(result[0] == "hello");
-    CHECK(result[1] == "world");
-    CHECK(result[2] == "coroutines");
+    const dstd::StringView want[] = {"hello", "world", "coroutines"};
+    coro_test::check_values(result, want);
 }
 
 TEST_CASE("Generator - Manual iteration") {
@@ -129,10 +118,8 @@ TEST_CASE("Generator - Move semantics") {
         result.push_back(value);
     }
 
-    CHECK(result.size() == 3);
-    CHECK(result[0] == 0);
-    CHECK(result[1] == 1);
-    CHECK(result[2] == 2);
+    const int want[] = {0, 1, 2};
+    coro_test::check_values(result, want);
 }
 
 // Test with larger data
@@ -172,10 +159,8 @@ TEST_CASE("Generator - Complex types") {
         result.push_back(p);
     }
 
-    CHECK(result.size() == 3);
-    CHECK(result[0] == (Point{0, 0}));
-    CHECK(result[1] == (Point{1, 1}));
-    CHECK(result[2] == (Point{2, 4}));
+    const Point want[] = {{0, 0}, {1, 1}, {2, 4}};
+    coro_test::check_values(result, want);
 }
 
 namespace {

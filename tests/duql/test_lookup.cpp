@@ -32,15 +32,21 @@ using namespace dftracer::utils::duql;
 
 namespace {
 
+// A table {run, app} of three rows.
+dstd::SharedPtr<const dataframe::DataFrame> run_table(
+    dataframe::Series run, dstd::Vector<dstd::String> apps) {
+    auto f = dstd::make_shared<dataframe::DataFrame>();
+    f->names = dstd::make_shared_strings({"run", "app"});
+    f->columns.push_back(std::move(run));
+    f->columns.push_back(dataframe::Series::strings(apps));
+    return f;
+}
+
 // The runs table {run, app}: 1 laghos, 2 amg, 2 amg.
 dstd::SharedPtr<const dataframe::DataFrame> runs() {
-    auto f = dstd::make_shared<dataframe::DataFrame>();
     const std::int64_t ids[] = {1, 2, 2};
-    f->names = dstd::make_shared_strings({"run", "app"});
-    f->columns.push_back(dataframe::Series::flat_i64(ids, 3));
-    f->columns.push_back(dataframe::Series::strings(
-        dstd::Vector<dstd::String>{"laghos", "amg", "amg"}));
-    return f;
+    return run_table(dataframe::Series::flat_i64(ids, 3),
+                     {"laghos", "amg", "amg"});
 }
 
 // The lookups of `p`, collected inside the walk: duql is built without
@@ -55,13 +61,9 @@ dstd::Vector<const TLookup*> lookups(const Pipeline& p) {
 
 // The runs table with a float key: NaN, -0.0 and 1.5 under three tags.
 dstd::SharedPtr<const dataframe::DataFrame> float_runs() {
-    auto f = dstd::make_shared<dataframe::DataFrame>();
     const double ids[] = {std::numeric_limits<double>::quiet_NaN(), -0.0, 1.5};
-    f->names = dstd::make_shared_strings({"run", "app"});
-    f->columns.push_back(dataframe::Series::flat_f64(ids, 3));
-    f->columns.push_back(dataframe::Series::strings(
-        dstd::Vector<dstd::String>{"nan", "zero", "frac"}));
-    return f;
+    return run_table(dataframe::Series::flat_f64(ids, 3),
+                     {"nan", "zero", "frac"});
 }
 
 // A one-column table {run} of the floats `ids`, the shape an `in` sub-query

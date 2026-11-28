@@ -46,19 +46,38 @@ dftu_status rejected(::dftu_ctx* ctx, dstd::StringView name,
         dstd::fmt<"op '{}' rejected: kind/arity/shape mismatch">(name));
 }
 
+// The checks every run entry makes before it runs the op.
+dftu_status resolve_op(::dftu_ctx* ctx, dstd::StringView what, const void* out,
+                       dstd::StringView name, const ::dftu_op_desc** op) {
+    if (out == nullptr)
+        return host_fail(ctx, DFTU_E_INVALID,
+                         dstd::fmt<"{}: out is NULL">(what));
+    if (name.data() == nullptr) return unnamed_op(ctx);
+    return find_op(ctx, dstd::CStringView::unchecked(name), op);
+}
+
+// `run(op)` gives the result handle, or null when the op rejected its input.
+template <class Out, class Run>
+dftu_status run_op(::dftu_ctx* ctx, dstd::StringView what,
+                   dstd::StringView name, Out** out, bool may_be_checked,
+                   Run run) {
+    const ::dftu_op_desc* op = nullptr;
+    if (const dftu_status found = resolve_op(ctx, what, out, name, &op);
+        found < 0)
+        return found;
+    Out* result = run(op);
+    if (result == nullptr) return rejected(ctx, name, may_be_checked);
+    *out = result;
+    return DFTU_OK;
+}
+
 dftu_status host_ops_run(::dftu_ctx* ctx, void*, const char* name,
                          const ::dftu_series* const* in, std::uint32_t n_in,
                          const ::dftu_op_arg* args, ::dftu_series** out) {
-    if (out == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "run: out is NULL");
-    if (name == nullptr) return unnamed_op(ctx);
-    const ::dftu_op_desc* op = nullptr;
-    if (const dftu_status found = find_op(ctx, name, &op); found < 0)
-        return found;
-    ::dftu_series* result = ::dftu_op_run(op, in, n_in, args);
-    if (result == nullptr) return rejected(ctx, name, true);
-    *out = result;
-    return DFTU_OK;
+    return run_op(ctx, "run", view_of(name), out, true,
+                  [&](const ::dftu_op_desc* op) {
+                      return ::dftu_op_run(op, in, n_in, args);
+                  });
 }
 
 dftu_status host_ops_run_aggregate(::dftu_ctx* ctx, void*, const char* name,
@@ -66,11 +85,10 @@ dftu_status host_ops_run_aggregate(::dftu_ctx* ctx, void*, const char* name,
                                    std::uint32_t n_in,
                                    const ::dftu_op_arg* args,
                                    ::dftu_scalar* out) {
-    if (out == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "run_aggregate: out is NULL");
-    if (name == nullptr) return unnamed_op(ctx);
     const ::dftu_op_desc* op = nullptr;
-    if (const dftu_status found = find_op(ctx, name, &op); found < 0)
+    if (const dftu_status found =
+            resolve_op(ctx, "run_aggregate", out, view_of(name), &op);
+        found < 0)
         return found;
     if (n_in != 1) return rejected(ctx, name);
     int run_ok = 0;
@@ -85,32 +103,20 @@ dftu_status host_ops_run_frame(::dftu_ctx* ctx, void*, const char* name,
                                const ::dftu_dataframe* const* frames,
                                std::uint32_t n_in, const ::dftu_op_arg* args,
                                ::dftu_dataframe** out) {
-    if (out == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "run_frame: out is NULL");
-    if (name == nullptr) return unnamed_op(ctx);
-    const ::dftu_op_desc* op = nullptr;
-    if (const dftu_status found = find_op(ctx, name, &op); found < 0)
-        return found;
-    ::dftu_dataframe* result = ::dftu_op_run_frame(op, frames, n_in, args);
-    if (result == nullptr) return rejected(ctx, name, true);
-    *out = result;
-    return DFTU_OK;
+    return run_op(ctx, "run_frame", view_of(name), out, true,
+                  [&](const ::dftu_op_desc* op) {
+                      return ::dftu_op_run_frame(op, frames, n_in, args);
+                  });
 }
 
 dftu_status host_ops_run_lazy(::dftu_ctx* ctx, void*, const char* name,
                               const ::dftu_lazyframe* const* in,
                               std::uint32_t n_in, const ::dftu_op_arg* args,
                               ::dftu_lazyframe** out) {
-    if (out == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "run_lazy: out is NULL");
-    if (name == nullptr) return unnamed_op(ctx);
-    const ::dftu_op_desc* op = nullptr;
-    if (const dftu_status found = find_op(ctx, name, &op); found < 0)
-        return found;
-    ::dftu_lazyframe* result = ::dftu_op_run_lazy(op, in, n_in, args);
-    if (result == nullptr) return rejected(ctx, name);
-    *out = result;
-    return DFTU_OK;
+    return run_op(ctx, "run_lazy", view_of(name), out, false,
+                  [&](const ::dftu_op_desc* op) {
+                      return ::dftu_op_run_lazy(op, in, n_in, args);
+                  });
 }
 
 const ::dftu_op_desc* host_ops_find(void*, const char* name) {
@@ -123,34 +129,22 @@ const ::dftu_op_desc* host_ops_find(void*, const char* name) {
 // morsel first. Talk to a peer during the scan through ports instead.
 dftu_status host_ops_register(::dftu_ctx* ctx, void*,
                               const ::dftu_op_desc* desc) {
-    return host_fail(
-        ctx, DFTU_E_UNSUPPORTED,
-        dstd::fmt<"op '{}' refused: register from the plugin factory, which "
-                  "runs before the scan; the scan-time host does not register "
-                  "ops">(
-            dstd::StringView(desc && desc->name ? desc->name : "(null)")));
+    return refuse_scan_time_register(ctx, "op",
+                                     view_of(desc ? desc->name : nullptr));
 }
 
 // A UDF registered mid-scan reaches no plan that was lowered before it, for
 // the same reason.
 dftu_status host_ops_register_udf(::dftu_ctx* ctx, void*,
                                   const ::dftu_udf_desc* desc, void*) {
-    return host_fail(
-        ctx, DFTU_E_UNSUPPORTED,
-        dstd::fmt<"udf '{}' refused: register from the plugin factory, which "
-                  "runs before the scan; the scan-time host does not register "
-                  "udfs">(
-            dstd::StringView(desc && desc->name ? desc->name : "(null)")));
+    return refuse_scan_time_register(ctx, "udf",
+                                     view_of(desc ? desc->name : nullptr));
 }
 
 dftu_status host_ops_register_udaf(::dftu_ctx* ctx, void*,
                                    const ::dftu_udaf_desc* desc, void*) {
-    return host_fail(
-        ctx, DFTU_E_UNSUPPORTED,
-        dstd::fmt<"udaf '{}' refused: register from the plugin factory, which "
-                  "runs before the scan; the scan-time host does not register "
-                  "udafs">(
-            dstd::StringView(desc && desc->name ? desc->name : "(null)")));
+    return refuse_scan_time_register(ctx, "udaf",
+                                     view_of(desc ? desc->name : nullptr));
 }
 
 const ::dftu_svc_ops g_ops = {
@@ -182,50 +176,45 @@ dftu_status detail::register_plugin_op(::dftu_ctx* ctx,
     return DFTU_OK;
 }
 
+// Copies the plugin's descriptor, whose size the plugin may have shorter than
+// the host's, and hands the copy to `add`.
+template <class Desc, class Add>
+dftu_status register_desc(::dftu_ctx* ctx, const Desc* desc, PluginStruct id,
+                          dstd::StringView kind, Add add) {
+    if (desc == nullptr || desc->name == nullptr)
+        return host_fail(
+            ctx, DFTU_E_INVALID,
+            dstd::fmt<"register_{}: desc or its name is NULL">(kind));
+    if (!plugin_struct_fits(id, desc))
+        return host_fail(
+            ctx, DFTU_E_INVALID,
+            dstd::fmt<"{} '{}' refused: struct_size {} is outside [{}, {}]">(
+                kind, dstd::StringView(desc->name), desc->struct_size,
+                plugin_struct_min_size(id),
+                static_cast<std::uint32_t>(sizeof(Desc))));
+    auto registered = add(copy_plugin_record(id, desc));
+    if (!registered) return host_fail(ctx, registered.error());
+    return DFTU_OK;
+}
+
 dftu_status detail::register_plugin_udf(
     ::dftu_ctx* ctx, const ::dftu_udf_desc* desc, void* self,
     dstd::SharedPtr<PluginLibrary> library) {
-    if (desc == nullptr || desc->name == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID,
-                         "register_udf: desc or its name is NULL");
-    if (!plugin_struct_size_ok(
-            PluginStruct::UdfDesc, desc->struct_size,
-            static_cast<std::uint32_t>(sizeof(::dftu_udf_desc))))
-        return host_fail(
-            ctx, DFTU_E_INVALID,
-            dstd::fmt<"udf '{}' refused: struct_size {} is outside [{}, {}]">(
-                dstd::StringView(desc->name), desc->struct_size,
-                plugin_struct_min_size(PluginStruct::UdfDesc),
-                static_cast<std::uint32_t>(sizeof(::dftu_udf_desc))));
-    ::dftu_udf_desc desc_copy{};
-    common::copy_struct(&desc_copy, sizeof(desc_copy), desc, desc->struct_size,
-                        plugin_struct_min_size(PluginStruct::UdfDesc));
-    auto registered = dataframe::add_udf(desc_copy, self, std::move(library));
-    if (!registered) return host_fail(ctx, registered.error());
-    return DFTU_OK;
+    return register_desc(ctx, desc, PluginStruct::UdfDesc, "udf",
+                         [&](const ::dftu_udf_desc& copy) {
+                             return dataframe::add_udf(copy, self,
+                                                       std::move(library));
+                         });
 }
 
 dftu_status detail::register_plugin_udaf(
     ::dftu_ctx* ctx, const ::dftu_udaf_desc* desc, void* self,
     dstd::SharedPtr<PluginLibrary> library) {
-    if (desc == nullptr || desc->name == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID,
-                         "register_udaf: desc or its name is NULL");
-    if (!plugin_struct_size_ok(
-            PluginStruct::UdafDesc, desc->struct_size,
-            static_cast<std::uint32_t>(sizeof(::dftu_udaf_desc))))
-        return host_fail(
-            ctx, DFTU_E_INVALID,
-            dstd::fmt<"udaf '{}' refused: struct_size {} is outside [{}, {}]">(
-                dstd::StringView(desc->name), desc->struct_size,
-                plugin_struct_min_size(PluginStruct::UdafDesc),
-                static_cast<std::uint32_t>(sizeof(::dftu_udaf_desc))));
-    ::dftu_udaf_desc desc_copy{};
-    common::copy_struct(&desc_copy, sizeof(desc_copy), desc, desc->struct_size,
-                        plugin_struct_min_size(PluginStruct::UdafDesc));
-    auto registered = dataframe::add_udaf(desc_copy, self, std::move(library));
-    if (!registered) return host_fail(ctx, registered.error());
-    return DFTU_OK;
+    return register_desc(ctx, desc, PluginStruct::UdafDesc, "udaf",
+                         [&](const ::dftu_udaf_desc& copy) {
+                             return dataframe::add_udaf(copy, self,
+                                                        std::move(library));
+                         });
 }
 
 const void* detail::ops_ext_vtable() { return &g_ops; }

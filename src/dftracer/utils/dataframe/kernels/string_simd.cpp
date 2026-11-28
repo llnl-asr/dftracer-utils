@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "dftracer/utils/dataframe/kernels/string_simd.cpp"
@@ -85,6 +86,14 @@ HWY_INLINE auto aux_mask(D d, V v) {
         return is_alpha(d, v);  // Title (the other kinds never ask)
 }
 
+// `v` with the case flipped where a letter starts a word (`pv` holds the byte
+// before each lane).
+template <class D, class V>
+HWY_INLINE V title_case(D d, V v, V pv, V flip) {
+    return hwy::HWY_NAMESPACE::IfThenElse(bad_mask<6>(d, v, pv, v),
+                                          hwy::HWY_NAMESPACE::Xor(v, flip), v);
+}
+
 // The two 64-bit words of one block: `cur` is the 64 bytes, `prev` the 64
 // bytes shifted back by one (prev[c] precedes cur[c]).
 template <int K>
@@ -152,36 +161,44 @@ void bits_blocks(const hn_u8* p, std::size_t n, std::size_t w0, std::size_t w1,
     }
 }
 
-void ClassBits(int kind, const hn_u8* p, std::size_t n, std::size_t w0,
-               std::size_t w1, hn_u8 eq, std::uint64_t* bad,
-               std::uint64_t* aux) {
+// Calls `f(std::integral_constant<int, K>{})` for the BitKind `kind`.
+template <class F>
+HWY_INLINE void with_bit_kind(int kind, F&& f) {
     using strsimd::BitKind;
     switch (static_cast<BitKind>(kind)) {
         case BitKind::Alnum:
-            bits_blocks<0>(p, n, w0, w1, eq, bad, aux);
+            f(std::integral_constant<int, 0>{});
             break;
         case BitKind::Alpha:
-            bits_blocks<1>(p, n, w0, w1, eq, bad, aux);
+            f(std::integral_constant<int, 1>{});
             break;
         case BitKind::Digit:
-            bits_blocks<2>(p, n, w0, w1, eq, bad, aux);
+            f(std::integral_constant<int, 2>{});
             break;
         case BitKind::Space:
-            bits_blocks<3>(p, n, w0, w1, eq, bad, aux);
+            f(std::integral_constant<int, 3>{});
             break;
         case BitKind::Lower:
-            bits_blocks<4>(p, n, w0, w1, eq, bad, aux);
+            f(std::integral_constant<int, 4>{});
             break;
         case BitKind::Upper:
-            bits_blocks<5>(p, n, w0, w1, eq, bad, aux);
+            f(std::integral_constant<int, 5>{});
             break;
         case BitKind::Title:
-            bits_blocks<6>(p, n, w0, w1, eq, bad, aux);
+            f(std::integral_constant<int, 6>{});
             break;
         case BitKind::Eq:
-            bits_blocks<7>(p, n, w0, w1, eq, bad, aux);
+            f(std::integral_constant<int, 7>{});
             break;
     }
+}
+
+void ClassBits(int kind, const hn_u8* p, std::size_t n, std::size_t w0,
+               std::size_t w1, hn_u8 eq, std::uint64_t* bad,
+               std::uint64_t* aux) {
+    with_bit_kind(kind, [&](auto k) {
+        bits_blocks<decltype(k)::value>(p, n, w0, w1, eq, bad, aux);
+    });
 }
 
 // Case maps: a letter's case is bit 5, so each flips it with an xor under a
@@ -200,29 +217,13 @@ void case_blocks(const hn_u8* in, hn_u8* out, std::size_t n) {
             std::memcpy(tmp + 1, in, lanes - 1);
             const auto v = hwy::HWY_NAMESPACE::LoadU(d, in);
             const auto pv = hwy::HWY_NAMESPACE::LoadU(d, tmp);
-            const auto prev_cased = is_alpha(d, pv);
-            const auto up =
-                hwy::HWY_NAMESPACE::And(in_range(d, v, 'A', 'Z'), prev_cased);
-            const auto lo = hwy::HWY_NAMESPACE::AndNot(
-                prev_cased, in_range(d, v, 'a', 'z'));
-            hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::IfThenElse(
-                                           hwy::HWY_NAMESPACE::Or(up, lo),
-                                           hwy::HWY_NAMESPACE::Xor(v, flip), v),
-                                       d, out);
+            hwy::HWY_NAMESPACE::StoreU(title_case(d, v, pv, flip), d, out);
             i = lanes;
         }
         for (; i + lanes <= n; i += lanes) {
             const auto v = hwy::HWY_NAMESPACE::LoadU(d, in + i);
             const auto pv = hwy::HWY_NAMESPACE::LoadU(d, in + i - 1);
-            const auto prev_cased = is_alpha(d, pv);
-            const auto up =
-                hwy::HWY_NAMESPACE::And(in_range(d, v, 'A', 'Z'), prev_cased);
-            const auto lo = hwy::HWY_NAMESPACE::AndNot(
-                prev_cased, in_range(d, v, 'a', 'z'));
-            hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::IfThenElse(
-                                           hwy::HWY_NAMESPACE::Or(up, lo),
-                                           hwy::HWY_NAMESPACE::Xor(v, flip), v),
-                                       d, out + i);
+            hwy::HWY_NAMESPACE::StoreU(title_case(d, v, pv, flip), d, out + i);
         }
         for (; i < n; ++i) {
             const hn_u8 c = in[i];
@@ -396,18 +397,7 @@ void rows_range(const hn_u8* data, const Off* off, std::int64_t lo,
                 // with the previous one are checked twice, which changes
                 // nothing since each byte is judged on its own (and its own
                 // previous byte).
-                const std::size_t k = t - lanes;
-                const auto v = hwy::HWY_NAMESPACE::LoadU(d, p + k);
-                const auto pv =
-                    is_title ? hwy::HWY_NAMESPACE::LoadU(d, p + k - 1) : v;
-                if (!hwy::HWY_NAMESPACE::AllFalse(d,
-                                                  bad_mask<K>(d, v, pv, veq))) {
-                    good = false;
-                } else if constexpr (has_aux) {
-                    if (!cased &&
-                        !hwy::HWY_NAMESPACE::AllFalse(d, aux_mask<K>(d, v)))
-                        cased = true;
-                }
+                one(t - lanes);
             } else {
                 for (; j < t; ++j) {
                     const hn_u8 prev =
@@ -430,32 +420,11 @@ template <class Off>
 void class_rows_dispatch(int kind, const hn_u8* data, const Off* off,
                          std::int64_t lo, std::int64_t r0, std::int64_t r1,
                          hn_u8* res) {
-    using strsimd::BitKind;
-    switch (static_cast<BitKind>(kind)) {
-        case BitKind::Alnum:
-            rows_range<0>(data, off, lo, r0, r1, res);
-            break;
-        case BitKind::Alpha:
-            rows_range<1>(data, off, lo, r0, r1, res);
-            break;
-        case BitKind::Digit:
-            rows_range<2>(data, off, lo, r0, r1, res);
-            break;
-        case BitKind::Space:
-            rows_range<3>(data, off, lo, r0, r1, res);
-            break;
-        case BitKind::Lower:
-            rows_range<4>(data, off, lo, r0, r1, res);
-            break;
-        case BitKind::Upper:
-            rows_range<5>(data, off, lo, r0, r1, res);
-            break;
-        case BitKind::Title:
-            rows_range<6>(data, off, lo, r0, r1, res);
-            break;
-        case BitKind::Eq:
-            break;  // not a row predicate
-    }
+    if (static_cast<strsimd::BitKind>(kind) == strsimd::BitKind::Eq)
+        return;  // not a row predicate
+    with_bit_kind(kind, [&](auto k) {
+        rows_range<decltype(k)::value>(data, off, lo, r0, r1, res);
+    });
 }
 
 void ClassRows32(int kind, const hn_u8* data, const std::int32_t* off,

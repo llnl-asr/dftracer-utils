@@ -6,6 +6,7 @@
 // byte-at-a-time reference forced, both equal to the reference.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/nullable_strings.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/string_simd.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -193,21 +194,6 @@ dstd::Vector<dstd::String> r_partition(dstd::StringView s, dstd::StringView sep,
 
 // ---- data ----
 
-Series make(const Rows& rows) {
-    dstd::Vector<dstd::StringView> views;
-    dstd::Vector<std::uint8_t> validity((rows.size() + 7) / 8, 0);
-    bool any_null = false;
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        views.push_back(rows[i] ? dstd::StringView(*rows[i])
-                                : dstd::StringView());
-        if (rows[i])
-            validity[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-        else
-            any_null = true;
-    }
-    return Series::strings(views, any_null ? validity.data() : nullptr);
-}
-
 // The rows after `junk` leading bytes of the data buffer: offsets[0] == junk.
 Series make_offset(const Rows& rows, std::size_t junk) {
     dstd::String data(junk, '#');
@@ -327,7 +313,7 @@ TEST_SUITE("string simd") {
 
     TEST_CASE("case maps") {
         for (const Rows& in : corpora()) {
-            Series s = make(in);
+            Series s = strings_with_nulls(in);
             both_modes([&](dstd::CStringView mode) {
                 expect_strings(Series{dftu_series_str_case(
                                    s.handle(), DFTU_STR_CAPITALIZE)},
@@ -344,7 +330,7 @@ TEST_SUITE("string simd") {
 
     TEST_CASE("character classes") {
         for (const Rows& in : corpora()) {
-            Series s = make(in);
+            Series s = strings_with_nulls(in);
             for (int cls = DFTU_STR_ALNUM; cls <= DFTU_STR_TITLE; ++cls) {
                 dstd::Vector<std::uint8_t> want;
                 for (const Row& r : in)
@@ -387,7 +373,7 @@ TEST_SUITE("string simd") {
             in.push_back(Row{});
             dstd::Vector<std::uint8_t> want;
             for (const Row& r : in) want.push_back(r ? r_is(*r, cls) : false);
-            Series s = make(in);
+            Series s = strings_with_nulls(in);
             for (strsimd::PredStrategy st :
                  {strsimd::PredStrategy::Bits, strsimd::PredStrategy::Rows,
                   strsimd::PredStrategy::Auto}) {
@@ -403,7 +389,7 @@ TEST_SUITE("string simd") {
 
     TEST_CASE("pad, zfill, repeat, remove, slice") {
         for (const Rows& in : corpora()) {
-            Series s = make(in);
+            Series s = strings_with_nulls(in);
             both_modes([&](dstd::CStringView mode) {
                 for (std::int64_t w : {0, 1, 5, 64, 131}) {
                     expect_strings(
@@ -490,9 +476,20 @@ TEST_SUITE("string simd") {
         }
     }
 
+    // Row i of `parts` is null where `in[i]` is, and elsewhere the list that
+    // `want` gives for the row's text.
+    template <class Want>
+    void check_list_rows(const Series& parts, const Rows& in, Want want) {
+        for (std::size_t i = 0; i < in.size(); ++i) {
+            const auto ii = static_cast<std::int64_t>(i);
+            REQUIRE(parts.is_null(ii) == !in[i].has_value());
+            if (in[i]) REQUIRE(list_row(parts, ii) == want(*in[i]));
+        }
+    }
+
     TEST_CASE("split, partition, join, rfind") {
         for (const Rows& in : corpora()) {
-            Series s = make(in);
+            Series s = strings_with_nulls(in);
             both_modes([&](dstd::CStringView mode) {
                 INFO(mode);
                 for (const dstd::String sep : {",", "--", "ab", "", "abc"}) {
@@ -500,13 +497,9 @@ TEST_SUITE("string simd") {
                         s.handle(), sep.data(),
                         static_cast<std::int32_t>(sep.size()))};
                     REQUIRE(parts.valid());
-                    for (std::size_t i = 0; i < in.size(); ++i) {
-                        const auto ii = static_cast<std::int64_t>(i);
-                        REQUIRE(parts.is_null(ii) == !in[i].has_value());
-                        if (in[i])
-                            REQUIRE(list_row(parts, ii) ==
-                                    r_split(*in[i], sep));
-                    }
+                    check_list_rows(parts, in, [&](dstd::StringView row) {
+                        return r_split(row, sep);
+                    });
                     Series joined{
                         dftu_series_list_join(parts.handle(), "|", 1)};
                     REQUIRE(joined.valid());
@@ -528,13 +521,9 @@ TEST_SUITE("string simd") {
                             s.handle(), sep.data(),
                             static_cast<std::int32_t>(sep.size()), right)};
                         REQUIRE(parts.valid());
-                        for (std::size_t i = 0; i < in.size(); ++i) {
-                            const auto ii = static_cast<std::int64_t>(i);
-                            REQUIRE(parts.is_null(ii) == !in[i].has_value());
-                            if (in[i])
-                                REQUIRE(list_row(parts, ii) ==
-                                        r_partition(*in[i], sep, right != 0));
-                        }
+                        check_list_rows(parts, in, [&](dstd::StringView row) {
+                            return r_partition(row, sep, right != 0);
+                        });
                     }
                 }
                 for (const dstd::String n :
@@ -563,7 +552,7 @@ TEST_SUITE("string simd") {
         const Rows a = corpus(3, false);
         Rows b = corpus(4, false);
         b.resize(a.size());
-        Series sa = make(a), sb = make(b);
+        Series sa = strings_with_nulls(a), sb = strings_with_nulls(b);
         Rows want;
         for (std::size_t i = 0; i < a.size(); ++i)
             want.push_back(a[i] && b[i] ? Row{*a[i] + *b[i]} : Row{});
@@ -573,7 +562,7 @@ TEST_SUITE("string simd") {
 
     TEST_CASE("a column cut from a larger one and a dictionary column") {
         const Rows in = corpus(5, false);
-        Series s = make(in);
+        Series s = strings_with_nulls(in);
         // A column whose offsets start past 0 (a window of a larger buffer):
         // 77 bytes of junk, then the rows.
         const Rows cut_rows(in.begin() + 40, in.begin() + 160);
@@ -629,7 +618,7 @@ TEST_SUITE("string simd") {
     TEST_CASE("output past the int32 offsets is refused, not wrapped") {
         const Rows in{Row{dstd::String(1 << 20, 'a')},
                       Row{dstd::String(1 << 20, 'b')}};
-        Series s = make(in);
+        Series s = strings_with_nulls(in);
         CHECK(dftu_series_str_repeat(s.handle(), 1 << 12) == nullptr);
     }
 }

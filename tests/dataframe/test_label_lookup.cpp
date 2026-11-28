@@ -2,6 +2,7 @@
 // Label lookup: Series::locate, DataFrame::locate and their range forms over
 // the hash a column or frame builds once from its labels.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/label_index.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -18,18 +19,11 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using namespace dftracer::utils::dataframe::test_types;
 
 namespace {
 
 using Ints = dstd::Vector<std::int64_t>;
-
-Series i64s(dstd::Vector<std::int64_t> v) {
-    return Series::flat_i64(v.data(), static_cast<std::int64_t>(v.size()));
-}
-
-Series f64s(dstd::Vector<double> v) {
-    return Series::flat_f64(v.data(), static_cast<std::int64_t>(v.size()));
-}
 
 Series strs(dstd::Vector<dstd::StringView> v) { return Series::strings(v); }
 

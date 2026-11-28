@@ -13,6 +13,7 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/build_batch_helpers.h>
 
 using namespace dftracer::utils;
 
@@ -45,20 +46,11 @@ TEST_SUITE("IndexFoldDriver") {
         for (int i = 0; i < 256; ++i)
             files.emplace_back(write_trace(env.dir(), i, 300));
 
-        trace::index::build::IndexBuildBatchResult result;
-        Runtime rt(8);
-        auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-            auto config =
-                dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
-            config->file_paths = files;
-            config->index_dir = env.dir() + "/idx";
-            config->parallelism = 8;
-            result = co_await trace::index::build::BatchBuilder::process(
-                std::move(config));
-        });
-        dftu_utils_test::ok(
-            rt.submit(std::move(task), "fold-buffer-pools").wait());
-        rt.shutdown();
+        const auto result = build_batch_helpers::run_batch_build(
+            8, "fold-buffer-pools", files, env.dir() + "/idx",
+            [](trace::index::build::IndexBuildBatchConfig& config) {
+                config.parallelism = 8;
+            });
 
         REQUIRE(result.indexed == files.size());
         CHECK_FALSE(memory::detail::Manager::get().leaked());

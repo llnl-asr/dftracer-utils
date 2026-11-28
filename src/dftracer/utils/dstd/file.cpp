@@ -167,28 +167,35 @@ Expected<void, Error> File::close() noexcept {
     return {};
 }
 
-Expected<std::size_t, Error> File::read_at(std::uint64_t offset,
-                                           Span<std::uint8_t> out) const {
-    auto at = to_offset(offset, out.size(), "pread");
+namespace {
+
+template <typename Io>
+Expected<std::size_t, Error> io_at(std::uint64_t offset, std::size_t size,
+                                   StringView what, Io io) {
+    auto at = to_offset(offset, size, what);
     if (!at) return Unexpected(at.error());
     ssize_t n = -1;
     do {
-        n = ::pread(handle_, out.data(), out.size(), *at);
+        n = io(*at);
     } while (n < 0 && errno == EINTR);
-    if (n < 0) return Unexpected(internal::errno_error(errno, "pread"));
+    if (n < 0) return Unexpected(internal::errno_error(errno, what));
     return static_cast<std::size_t>(n);
+}
+
+}  // namespace
+
+Expected<std::size_t, Error> File::read_at(std::uint64_t offset,
+                                           Span<std::uint8_t> out) const {
+    return io_at(offset, out.size(), "pread", [&](off_t at) {
+        return ::pread(handle_, out.data(), out.size(), at);
+    });
 }
 
 Expected<std::size_t, Error> File::write_at(std::uint64_t offset,
                                             ByteView data) const {
-    auto at = to_offset(offset, data.size(), "pwrite");
-    if (!at) return Unexpected(at.error());
-    ssize_t n = -1;
-    do {
-        n = ::pwrite(handle_, data.data(), data.size(), *at);
-    } while (n < 0 && errno == EINTR);
-    if (n < 0) return Unexpected(internal::errno_error(errno, "pwrite"));
-    return static_cast<std::size_t>(n);
+    return io_at(offset, data.size(), "pwrite", [&](off_t at) {
+        return ::pwrite(handle_, data.data(), data.size(), at);
+    });
 }
 
 Expected<void, Error> File::read_exact_at(std::uint64_t offset,

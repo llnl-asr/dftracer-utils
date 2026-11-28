@@ -247,23 +247,7 @@ static int Indexer_init(IndexerObject* self, PyObject* args, PyObject* kwds) {
         return -1;
     }
 
-    // Store runtime
-    if (runtime_arg && runtime_arg != Py_None) {
-        if (PyObject_TypeCheck(runtime_arg, &RuntimeType)) {
-            Py_INCREF(runtime_arg);
-            self->runtime_obj = runtime_arg;
-        } else {
-            PyObject* native = PyObject_GetAttrString(runtime_arg, "_native");
-            if (native && PyObject_TypeCheck(native, &RuntimeType)) {
-                self->runtime_obj = native;
-            } else {
-                Py_XDECREF(native);
-                PyErr_SetString(PyExc_TypeError,
-                                "runtime must be a Runtime instance or None");
-                return -1;
-            }
-        }
-    }
+    if (bind_runtime_arg(self, runtime_arg) != 0) return -1;
 
     self->index_dir = PyUnicode_FromString(index_dir);
     self->require_checkpoint = require_checkpoint;
@@ -430,47 +414,6 @@ static bool with_indexer(IndexerObject* self, Fn fn) {
     });
 }
 
-enum class IndexerCall { Status, Build, Rebuild };
-
-static bool run_indexer(IndexerObject* self, IndexerCall call,
-                        dftracer::utils::trace::index::IndexStatus& out) {
-    auto options = indexer_options(self);
-    if (!options) return false;
-    auto paths = indexer_paths(self);
-    return run_blocking([&] {
-        auto ix = dftracer::utils::python::core::py_unwrap(
-            dftracer::utils::trace::index::Indexer::open(std::move(paths),
-                                                         std::move(*options)));
-        switch (call) {
-            case IndexerCall::Status:
-                out = dftracer::utils::python::core::py_unwrap(ix.status());
-                break;
-            case IndexerCall::Build:
-                out = dftracer::utils::python::core::py_unwrap(ix.build());
-                break;
-            case IndexerCall::Rebuild:
-                out = dftracer::utils::python::core::py_unwrap(ix.rebuild());
-                break;
-        }
-    });
-}
-
-static PyObject* string_list(
-    dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> items) {
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(items.size()));
-    if (!list) return nullptr;
-    for (std::size_t i = 0; i < items.size(); ++i) {
-        PyObject* s = PyUnicode_FromStringAndSize(
-            items[i].data(), static_cast<Py_ssize_t>(items[i].size()));
-        if (!s) {
-            Py_DECREF(list);
-            return nullptr;
-        }
-        PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), s);
-    }
-    return list;
-}
-
 static PyObject* status_dict(
     const dftracer::utils::trace::index::IndexStatus& st) {
     PyObject* dict = PyDict_New();
@@ -482,10 +425,34 @@ static PyObject* status_dict(
                    PyLong_FromUnsignedLongLong(st.aggregation_interval_us));
     dict_set_steal(dict, "needs_rebuild",
                    PyBool_FromLong(st.aggregation_needs_rebuild));
-    dict_set_steal(dict, "ready", string_list(st.ready));
-    dict_set_steal(dict, "needs_work", string_list(st.needs_work));
-    dict_set_steal(dict, "truncated", string_list(st.truncated));
+    dict_set_steal(dict, "ready", str_list_from(st.ready));
+    dict_set_steal(dict, "needs_work", str_list_from(st.needs_work));
+    dict_set_steal(dict, "truncated", str_list_from(st.truncated));
     return dict;
+}
+
+// Runs `fn` on an Indexer, which returns an IndexStatus result, and gives the
+// status as a dict.
+template <class Fn>
+static PyObject* indexer_status_call(IndexerObject* self, Fn fn) {
+    dftracer::utils::trace::index::IndexStatus st;
+    if (!with_indexer(self, [&](dftracer::utils::trace::index::Indexer ix) {
+            st = dftracer::utils::python::core::py_unwrap(fn(ix));
+        }))
+        return nullptr;
+    return status_dict(st);
+}
+
+// Runs `fn` on an Indexer, which returns a String, and gives it as a str.
+template <class Fn>
+static PyObject* indexer_text_call(IndexerObject* self, Fn fn) {
+    dftracer::utils::dstd::String text;
+    if (!with_indexer(self, [&](dftracer::utils::trace::index::Indexer ix) {
+            text = fn(ix);
+        }))
+        return nullptr;
+    return PyUnicode_FromStringAndSize(text.data(),
+                                       static_cast<Py_ssize_t>(text.size()));
 }
 
 // ---------------------------------------------------------------------------
@@ -494,9 +461,9 @@ static PyObject* status_dict(
 
 static PyObject* Indexer_status(IndexerObject* self,
                                 PyObject* Py_UNUSED(ignored)) {
-    dftracer::utils::trace::index::IndexStatus st;
-    if (!run_indexer(self, IndexerCall::Status, st)) return nullptr;
-    return status_dict(st);
+    return indexer_status_call(
+        self,
+        [](dftracer::utils::trace::index::Indexer& ix) { return ix.status(); });
 }
 
 // ---------------------------------------------------------------------------
@@ -512,11 +479,10 @@ static PyObject* Indexer_build(IndexerObject* self, PyObject* args,
                                PyObject* kwds) {
     int force = 0;
     if (!parse_force(args, kwds, force)) return nullptr;
-    dftracer::utils::trace::index::IndexStatus st;
-    if (!run_indexer(self, force ? IndexerCall::Rebuild : IndexerCall::Build,
-                     st))
-        return nullptr;
-    return status_dict(st);
+    return indexer_status_call(
+        self, [force](dftracer::utils::trace::index::Indexer& ix) {
+            return force ? ix.rebuild() : ix.build();
+        });
 }
 
 static dftracer::utils::coro::CoroTask<
@@ -564,72 +530,74 @@ static PyObject* Indexer_build_async(IndexerObject* self, PyObject* args,
 
 static PyObject* Indexer_ensure(IndexerObject* self,
                                 PyObject* Py_UNUSED(ignored)) {
-    dftracer::utils::trace::index::IndexStatus st;
-    if (!run_indexer(self, IndexerCall::Build, st)) return nullptr;
-    return status_dict(st);
+    return indexer_status_call(
+        self,
+        [](dftracer::utils::trace::index::Indexer& ix) { return ix.build(); });
 }
 
 static PyObject* Indexer_manifest(IndexerObject* self,
                                   PyObject* Py_UNUSED(ignored)) {
-    dftracer::utils::dstd::String json;
-    if (!with_indexer(self, [&](dftracer::utils::trace::index::Indexer ix) {
-            json = dftracer::utils::trace::index::to_json(
+    return indexer_text_call(
+        self, [](dftracer::utils::trace::index::Indexer& ix) {
+            return dftracer::utils::trace::index::to_json(
                 dftracer::utils::python::core::py_unwrap(ix.manifest()));
-        }))
-        return nullptr;
-    return PyUnicode_FromStringAndSize(json.data(),
-                                       static_cast<Py_ssize_t>(json.size()));
+        });
+}
+
+// An indexer explain method: the query str, answered as the text `fn` makes of
+// the explanation.
+template <class Fn>
+static PyObject* indexer_explain_of(IndexerObject* self, PyObject* args,
+                                    Fn fn) {
+    const char* text = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &text)) return nullptr;
+    return indexer_text_call(
+        self, [&](dftracer::utils::trace::index::Indexer& ix) {
+            return fn(
+                dftracer::utils::python::core::py_unwrap(ix.explain(text)));
+        });
 }
 
 static PyObject* Indexer_explain(IndexerObject* self, PyObject* args) {
-    const char* query = nullptr;
-    if (!PyArg_ParseTuple(args, "s", &query)) return nullptr;
-    dftracer::utils::dstd::String json;
-    if (!with_indexer(self, [&](dftracer::utils::trace::index::Indexer ix) {
-            json = dftracer::utils::trace::index::to_json(
-                dftracer::utils::python::core::py_unwrap(ix.explain(query)));
-        }))
-        return nullptr;
-    return PyUnicode_FromStringAndSize(json.data(),
-                                       static_cast<Py_ssize_t>(json.size()));
+    return indexer_explain_of(self, args, [](const auto& explained) {
+        return dftracer::utils::trace::index::to_json(explained);
+    });
 }
 
 static PyObject* Indexer_explain_text(IndexerObject* self, PyObject* args) {
-    const char* query = nullptr;
-    if (!PyArg_ParseTuple(args, "s", &query)) return nullptr;
-    dftracer::utils::dstd::String text;
-    if (!with_indexer(self, [&](dftracer::utils::trace::index::Indexer ix) {
-            text = dftracer::utils::trace::index::to_text(
-                dftracer::utils::python::core::py_unwrap(ix.explain(query)));
-        }))
-        return nullptr;
-    return PyUnicode_FromStringAndSize(text.data(),
-                                       static_cast<Py_ssize_t>(text.size()));
+    return indexer_explain_of(self, args, [](const auto& explained) {
+        return dftracer::utils::trace::index::to_text(explained);
+    });
+}
+
+// An indexer method that takes the name of an extension and answers with a
+// status.
+template <class Fn>
+static PyObject* indexer_extension_of(IndexerObject* self, PyObject* args,
+                                      Fn fn) {
+    const char* name = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &name)) return nullptr;
+    return indexer_status_call(self,
+                               [&](dftracer::utils::trace::index::Indexer& ix) {
+                                   return fn(ix, name);
+                               });
 }
 
 static PyObject* Indexer_rebuild_extension(IndexerObject* self,
                                            PyObject* args) {
-    const char* name = nullptr;
-    if (!PyArg_ParseTuple(args, "s", &name)) return nullptr;
-    dftracer::utils::trace::index::IndexStatus st;
-    if (!with_indexer(self, [&](dftracer::utils::trace::index::Indexer ix) {
-            st = dftracer::utils::python::core::py_unwrap(
-                ix.rebuild_extension(name));
-        }))
-        return nullptr;
-    return status_dict(st);
+    return indexer_extension_of(
+        self, args,
+        [](dftracer::utils::trace::index::Indexer& ix, const char* name) {
+            return ix.rebuild_extension(name);
+        });
 }
 
 static PyObject* Indexer_drop_extension(IndexerObject* self, PyObject* args) {
-    const char* name = nullptr;
-    if (!PyArg_ParseTuple(args, "s", &name)) return nullptr;
-    dftracer::utils::trace::index::IndexStatus st;
-    if (!with_indexer(self, [&](dftracer::utils::trace::index::Indexer ix) {
-            st = dftracer::utils::python::core::py_unwrap(
-                ix.drop_extension(name));
-        }))
-        return nullptr;
-    return status_dict(st);
+    return indexer_extension_of(
+        self, args,
+        [](dftracer::utils::trace::index::Indexer& ix, const char* name) {
+            return ix.drop_extension(name);
+        });
 }
 
 static PyObject* Indexer_get_checkpoint_indexer(IndexerObject* self,
@@ -859,8 +827,8 @@ static PyObject* Indexer_query_file_info(IndexerObject* self,
 }
 
 static PyMethodDef Indexer_methods[] = {
-    {"get_checkpoint_indexer", DFTU_PYCFUNCTION(Indexer_get_checkpoint_indexer),
-     METH_VARARGS,
+    {"get_checkpoint_indexer",
+     DFTRACER_UTILS_PYCFUNCTION(Indexer_get_checkpoint_indexer), METH_VARARGS,
      "get_checkpoint_indexer(file_path)\n"
      "--\n\n"
      "Get a checkpoint indexer for a specific file.\n\n"
@@ -868,60 +836,64 @@ static PyMethodDef Indexer_methods[] = {
      "    file_path: Path to the trace file (.pfw/.pfw.gz)\n\n"
      "Returns:\n"
      "    Indexer instance for checkpoint-level operations.\n"},
-    {"status", DFTU_PYCFUNCTION(Indexer_status), METH_NOARGS,
+    {"status", DFTRACER_UTILS_PYCFUNCTION(Indexer_status), METH_NOARGS,
      "status()\n"
      "--\n\n"
      "Check what files exist vs need indexing. Builds nothing.\n\n"
      "Returns:\n"
      "    dict with 'total_files', 'ready', 'needs_work', 'index_dir'\n"},
-    {"build", DFTU_PYCFUNCTION(Indexer_build), METH_VARARGS | METH_KEYWORDS,
+    {"build", DFTRACER_UTILS_PYCFUNCTION(Indexer_build),
+     METH_VARARGS | METH_KEYWORDS,
      "build(force=False)\n"
      "--\n\n"
      "Build the missing index tiers based on require_* flags; with\n"
      "force=True, rebuild them even when they are fresh.\n\n"
      "Returns:\n"
      "    dict with index status after building.\n"},
-    {"build_async", DFTU_PYCFUNCTION(Indexer_build_async),
+    {"build_async", DFTRACER_UTILS_PYCFUNCTION(Indexer_build_async),
      METH_VARARGS | METH_KEYWORDS,
      "build_async(force=False) -> TaskHandle[dict]\n"
      "--\n\n"
      "Start build(force) on the Runtime and return at once. The handle's\n"
      "get() returns the status dict build() returns, or raises its error.\n"},
-    {"ensure", DFTU_PYCFUNCTION(Indexer_ensure), METH_NOARGS,
+    {"ensure", DFTRACER_UTILS_PYCFUNCTION(Indexer_ensure), METH_NOARGS,
      "ensure()\n"
      "--\n\n"
      "Build what is missing or stale; a no-op when the index is fresh.\n\n"
      "Returns:\n"
      "    dict with index status after building.\n"},
-    {"manifest", DFTU_PYCFUNCTION(Indexer_manifest), METH_NOARGS,
+    {"manifest", DFTRACER_UTILS_PYCFUNCTION(Indexer_manifest), METH_NOARGS,
      "manifest()\n"
      "--\n\n"
      "The manifest of every indexed file, as a JSON string.\n"},
-    {"explain", DFTU_PYCFUNCTION(Indexer_explain), METH_VARARGS,
+    {"explain", DFTRACER_UTILS_PYCFUNCTION(Indexer_explain), METH_VARARGS,
      "explain(query)\n"
      "--\n\n"
      "Per file, the chunks the query reads and what each pruning extension\n"
      "rules out alone, as a JSON string.\n"},
-    {"explain_text", DFTU_PYCFUNCTION(Indexer_explain_text), METH_VARARGS,
+    {"explain_text", DFTRACER_UTILS_PYCFUNCTION(Indexer_explain_text),
+     METH_VARARGS,
      "explain_text(query)\n"
      "--\n\n"
      "Per file, the chunks the query reads and a line for each summary that\n"
      "rules chunks out, as text.\n"},
-    {"rebuild_extension", DFTU_PYCFUNCTION(Indexer_rebuild_extension),
+    {"rebuild_extension", DFTRACER_UTILS_PYCFUNCTION(Indexer_rebuild_extension),
      METH_VARARGS,
      "rebuild_extension(name)\n"
      "--\n\n"
      "Rewrite one tier extension of every file; returns the status dict.\n"},
-    {"drop_extension", DFTU_PYCFUNCTION(Indexer_drop_extension), METH_VARARGS,
+    {"drop_extension", DFTRACER_UTILS_PYCFUNCTION(Indexer_drop_extension),
+     METH_VARARGS,
      "drop_extension(name)\n"
      "--\n\n"
      "Remove one tier extension from every file; returns the status dict.\n"},
-    {"rowset", DFTU_PYCFUNCTION(Indexer_rowset), METH_VARARGS,
+    {"rowset", DFTRACER_UTILS_PYCFUNCTION(Indexer_rowset), METH_VARARGS,
      "rowset(name)\n"
      "--\n\n"
      "The rows the index build stored for row set `name` of the source\n"
      "(for example 'files'), as a DataFrame.\n"},
-    {"query_file_pids", DFTU_PYCFUNCTION(Indexer_query_file_pids), METH_VARARGS,
+    {"query_file_pids", DFTRACER_UTILS_PYCFUNCTION(Indexer_query_file_pids),
+     METH_VARARGS,
      "query_file_pids(path)\n"
      "--\n\n"
      "Query PIDs observed in a specific file.\n\n"
@@ -929,15 +901,16 @@ static PyMethodDef Indexer_methods[] = {
      "    path: Path of the trace file, as given to the indexer.\n\n"
      "Returns:\n"
      "    set of PIDs, empty when the index holds no entry for the file.\n"},
-    {"query_all_file_pids", DFTU_PYCFUNCTION(Indexer_query_all_file_pids),
-     METH_NOARGS,
+    {"query_all_file_pids",
+     DFTRACER_UTILS_PYCFUNCTION(Indexer_query_all_file_pids), METH_NOARGS,
      "query_all_file_pids()\n"
      "--\n\n"
      "Query PIDs for every input file of this indexer; other files of the\n"
      "index root, such as a table written next to the traces, are left out.\n\n"
      "Returns:\n"
      "    dict mapping trace path to set of PIDs.\n"},
-    {"query_file_info", DFTU_PYCFUNCTION(Indexer_query_file_info), METH_NOARGS,
+    {"query_file_info", DFTRACER_UTILS_PYCFUNCTION(Indexer_query_file_info),
+     METH_NOARGS,
      "query_file_info()\n"
      "--\n\n"
      "Query every input file of this indexer with its PIDs in one call;\n"
@@ -1002,11 +975,21 @@ PyObject* schema_register_fn(PyObject*, PyObject* args) {
         });
 }
 
-PyObject* schema_load_fn(PyObject*, PyObject* args) {
+template <class Fn>
+PyObject* schema_of_path(PyObject* args, Fn fn) {
     const char* path = nullptr;
     if (!PyArg_ParseTuple(args, "s", &path)) return nullptr;
     return schema_str(
         [&]() -> dftracer::utils::dstd::Result<dftracer::utils::dstd::String> {
+            return fn(path);
+        });
+}
+
+PyObject* schema_load_fn(PyObject*, PyObject* args) {
+    return schema_of_path(
+        args,
+        [](const char* path)
+            -> dftracer::utils::dstd::Result<dftracer::utils::dstd::String> {
             const auto loaded =
                 dftracer::utils::trace::index::load_schemas(path);
             if (!loaded) return loaded.error();
@@ -1022,10 +1005,10 @@ PyObject* schema_list_fn(PyObject*, PyObject*) {
 }
 
 PyObject* schema_detect_fn(PyObject*, PyObject* args) {
-    const char* path = nullptr;
-    if (!PyArg_ParseTuple(args, "s", &path)) return nullptr;
-    return schema_str(
-        [&]() -> dftracer::utils::dstd::Result<dftracer::utils::dstd::String> {
+    return schema_of_path(
+        args,
+        [](const char* path)
+            -> dftracer::utils::dstd::Result<dftracer::utils::dstd::String> {
             const auto detected =
                 dftracer::utils::trace::index::detect_file_schema(path);
             if (!detected) return detected.error();
@@ -1034,10 +1017,10 @@ PyObject* schema_detect_fn(PyObject*, PyObject* args) {
 }
 
 PyObject* schema_explain_fn(PyObject*, PyObject* args) {
-    const char* path = nullptr;
-    if (!PyArg_ParseTuple(args, "s", &path)) return nullptr;
-    return schema_str(
-        [&]() -> dftracer::utils::dstd::Result<dftracer::utils::dstd::String> {
+    return schema_of_path(
+        args,
+        [](const char* path)
+            -> dftracer::utils::dstd::Result<dftracer::utils::dstd::String> {
             const auto explained =
                 dftracer::utils::trace::index::explain_file_schema(path);
             if (!explained) return explained.error();

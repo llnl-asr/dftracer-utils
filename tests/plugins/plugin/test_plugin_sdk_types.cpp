@@ -247,6 +247,23 @@ struct HostFixture {
     }
 };
 
+enum class Shape { Compare, StrPred, IsIn, Logical, Not };
+
+// The view is the one shape named and none of the other four.
+void check_only_shape(const ExprView& view, Shape shape) {
+    CHECK((shape == Shape::Compare) == view.as_compare().has_value());
+    CHECK((shape == Shape::StrPred) == view.as_str_pred().has_value());
+    CHECK((shape == Shape::IsIn) == view.as_is_in().has_value());
+    CHECK((shape == Shape::Logical) == view.as_logical().has_value());
+    CHECK((shape == Shape::Not) == view.as_not().has_value());
+}
+
+// Rows 0-7 are the bits of 0b10101101, rows 8-9 those of 0b00000001. Row 5 is
+// null and its value bit is set.
+Column ten_row_bool_column() {
+    return bool_column({0b10101101, 0b00000001}, 10, {0b11011111, 0b11111111});
+}
+
 }  // namespace
 
 TEST_CASE("plugin SDK enums keep their ABI values") {
@@ -409,10 +426,7 @@ TEST_CASE("ExprView::as_compare reads a column comparison") {
 
     // A comparison is not a bare column and not any other shape.
     CHECK_FALSE(view.column().has_value());
-    CHECK_FALSE(view.as_str_pred().has_value());
-    CHECK_FALSE(view.as_is_in().has_value());
-    CHECK_FALSE(view.as_logical().has_value());
-    CHECK_FALSE(view.as_not().has_value());
+    check_only_shape(view, Shape::Compare);
 
     const dstd::Optional<ExprView::Compare> cmp = view.as_compare();
     REQUIRE(cmp.has_value());
@@ -440,10 +454,7 @@ TEST_CASE("ExprView::as_str_pred reads a string predicate") {
     REQUIRE(static_cast<bool>(expr.view()));
     const ExprView view = expr.view();
 
-    CHECK_FALSE(view.as_compare().has_value());
-    CHECK_FALSE(view.as_is_in().has_value());
-    CHECK_FALSE(view.as_logical().has_value());
-    CHECK_FALSE(view.as_not().has_value());
+    check_only_shape(view, Shape::StrPred);
 
     const dstd::Optional<ExprView::StrPred> pred = view.as_str_pred();
     REQUIRE(pred.has_value());
@@ -459,10 +470,7 @@ TEST_CASE("ExprView::as_is_in reads the candidate values") {
     REQUIRE(static_cast<bool>(expr.view()));
     const ExprView view = expr.view();
 
-    CHECK_FALSE(view.as_compare().has_value());
-    CHECK_FALSE(view.as_str_pred().has_value());
-    CHECK_FALSE(view.as_logical().has_value());
-    CHECK_FALSE(view.as_not().has_value());
+    check_only_shape(view, Shape::IsIn);
 
     const dstd::Optional<ExprView::IsIn> in = view.as_is_in();
     REQUIRE(in.has_value());
@@ -488,10 +496,7 @@ TEST_CASE("ExprView::as_logical reads both children") {
     REQUIRE(static_cast<bool>(expr.view()));
     const ExprView view = expr.view();
 
-    CHECK_FALSE(view.as_compare().has_value());
-    CHECK_FALSE(view.as_str_pred().has_value());
-    CHECK_FALSE(view.as_is_in().has_value());
-    CHECK_FALSE(view.as_not().has_value());
+    check_only_shape(view, Shape::Logical);
 
     const dstd::Optional<ExprView::Logical> both = view.as_logical();
     REQUIRE(both.has_value());
@@ -519,10 +524,7 @@ TEST_CASE("ExprView::as_not reads the negated child") {
     REQUIRE(static_cast<bool>(expr.view()));
     const ExprView view = expr.view();
 
-    CHECK_FALSE(view.as_compare().has_value());
-    CHECK_FALSE(view.as_str_pred().has_value());
-    CHECK_FALSE(view.as_is_in().has_value());
-    CHECK_FALSE(view.as_logical().has_value());
+    check_only_shape(view, Shape::Not);
 
     const dstd::Optional<OwnedExpr> inner = view.as_not();
     REQUIRE(inner.has_value());
@@ -617,11 +619,8 @@ TEST_CASE("the schema field getters read one field") {
 }
 
 TEST_CASE("boolean_at reads a FLAT Bool column, a null row as false") {
-    // Rows 0-7 are the bits of 0b10101101, rows 8-9 those of 0b00000001, so
-    // row 8 is true and lives in the second byte. Row 5 is null and its value
-    // bit is set.
-    Column column =
-        bool_column({0b10101101, 0b00000001}, 10, {0b11011111, 0b11111111});
+    // Row 8 is true and lives in the second byte.
+    Column column = ten_row_bool_column();
     REQUIRE(column);
     CHECK(dftu_series_encoding(column.get()) ==
           static_cast<std::int32_t>(dataframe::Encoding::Flat));
@@ -645,8 +644,7 @@ TEST_CASE("boolean_at reads a FLAT Bool column, a null row as false") {
 }
 
 TEST_CASE("boolean_at on a SELECTION is false until the column is flat") {
-    Column base =
-        bool_column({0b10101101, 0b00000001}, 10, {0b11011111, 0b11111111});
+    Column base = ten_row_bool_column();
     REQUIRE(base);
     // Keep rows 5 (null) and 8 (true).
     Column mask = bool_column({0b00100000, 0b00000001}, 10);

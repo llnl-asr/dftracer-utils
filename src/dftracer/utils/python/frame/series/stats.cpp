@@ -122,23 +122,45 @@ PyObject* Series_sort(PyObject* self, PyObject* args, PyObject* kwds) {
     return make_series(
         kernel(*a, [&] { return a->sort(descending != 0, nulls_last != 0); }));
 }
+namespace {
+
+// A kernel of no argument.
+template <Series (Series::*Method)() const>
+PyObject* series_kernel(PyObject* self, PyObject*) {
+    return with_held(self, [&](Series& a) -> PyObject* {
+        return make_series(kernel(a, [&] { return (a.*Method)(); }));
+    });
+}
+
+// A kernel of one integer argument.
+template <Series (Series::*Method)(std::int64_t) const>
+PyObject* series_int_kernel(PyObject* self, PyObject* arg) {
+    return with_held(self, [&](Series& a) -> PyObject* {
+        long long n = PyLong_AsLongLong(arg);
+        if (n == -1 && PyErr_Occurred()) return nullptr;
+        return make_series(kernel(
+            a, [&] { return (a.*Method)(static_cast<std::int64_t>(n)); }));
+    });
+}
+
+// A kernel of an optional integer argument `n`, which is 5 when it is left out.
+template <Series (Series::*Method)(std::int64_t) const>
+PyObject* series_n_kernel(PyObject* self, PyObject* args, PyObject* kwds) {
+    return with_held(self, [&](Series& a) -> PyObject* {
+        long long n = 5;
+        if (!parse_kw<"|L">(args, kwds, {"n"}, &n)) return nullptr;
+        return make_series(kernel(
+            a, [&] { return (a.*Method)(static_cast<std::int64_t>(n)); }));
+    });
+}
+
+}  // namespace
+
 PyObject* Series_head(PyObject* self, PyObject* args, PyObject* kwds) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    long long n = 5;
-    if (!parse_kw<"|L">(args, kwds, {"n"}, &n)) return nullptr;
-    return make_series(
-        kernel(*a, [&] { return a->head(static_cast<std::int64_t>(n)); }));
+    return series_n_kernel<&Series::head>(self, args, kwds);
 }
 PyObject* Series_tail(PyObject* self, PyObject* args, PyObject* kwds) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    long long n = 5;
-    if (!parse_kw<"|L">(args, kwds, {"n"}, &n)) return nullptr;
-    return make_series(
-        kernel(*a, [&] { return a->tail(static_cast<std::int64_t>(n)); }));
+    return series_n_kernel<&Series::tail>(self, args, kwds);
 }
 PyObject* Series_shift(PyObject* self, PyObject* arg) {
     Held held_a(self);
@@ -155,22 +177,10 @@ PyObject* Series_shift(PyObject* self, PyObject* arg) {
                    *a));
 }
 PyObject* Series_top_k(PyObject* self, PyObject* arg) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    long long k = PyLong_AsLongLong(arg);
-    if (k == -1 && PyErr_Occurred()) return nullptr;
-    return make_series(
-        kernel(*a, [&] { return a->top_k(static_cast<std::int64_t>(k)); }));
+    return series_int_kernel<&Series::top_k>(self, arg);
 }
 PyObject* Series_bottom_k(PyObject* self, PyObject* arg) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    long long k = PyLong_AsLongLong(arg);
-    if (k == -1 && PyErr_Occurred()) return nullptr;
-    return make_series(
-        kernel(*a, [&] { return a->bottom_k(static_cast<std::int64_t>(k)); }));
+    return series_int_kernel<&Series::bottom_k>(self, arg);
 }
 PyObject* Series_sample(PyObject* self, PyObject* args, PyObject* kwds) {
     Held held_a(self);
@@ -380,50 +390,51 @@ PyObject* Series_arg_sort(PyObject* self, PyObject* args, PyObject* kwds) {
     return argsort_with_default(self, args, kwds, 0);
 }
 
-PyObject* Series_dictionary_encode(PyObject* self, PyObject*) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    return make_series(kernel(*a, [&] { return a->dictionary_encode(); }));
+PyObject* Series_dictionary_encode(PyObject* self, PyObject* arg) {
+    return series_kernel<&Series::dictionary_encode>(self, arg);
 }
-PyObject* Series_materialize(PyObject* self, PyObject*) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    return make_series(kernel(*a, [&] { return a->materialize(); }));
+PyObject* Series_materialize(PyObject* self, PyObject* arg) {
+    return series_kernel<&Series::materialize>(self, arg);
 }
 PyObject* Series_share(PyObject* self, PyObject*) {
-    Series* a = as_native<Series>(self);
-    if (!a) return nullptr;
-    return make_series(a->share());
+    return with_series(self, [](Series& a) { return make_series(a.share()); });
 }
 PyObject* Series_slice(PyObject* self, PyObject* args) {
-    Series* a = as_native<Series>(self);
-    if (!a) return nullptr;
-    long long offset = 0, length = 0;
-    if (!PyArg_ParseTuple(args, "LL", &offset, &length)) return nullptr;
-    return make_series(a->slice(static_cast<std::int64_t>(offset),
-                                static_cast<std::int64_t>(length)));
+    return with_series(self, [&](Series& a) -> PyObject* {
+        long long offset = 0, length = 0;
+        if (!PyArg_ParseTuple(args, "LL", &offset, &length)) return nullptr;
+        return make_series(a.slice(static_cast<std::int64_t>(offset),
+                                   static_cast<std::int64_t>(length)));
+    });
 }
 
+namespace {
+
+// `fn(series, i)` for the integer `arg`.
+template <class Fn>
+PyObject* with_index(PyObject* self, PyObject* arg, Fn fn) {
+    return with_series(self, [&](Series& a) -> PyObject* {
+        const long long i = PyLong_AsLongLong(arg);
+        if (i == -1 && PyErr_Occurred()) return nullptr;
+        return fn(a, static_cast<std::int64_t>(i));
+    });
+}
+
+}  // namespace
+
 PyObject* Series_is_null(PyObject* self, PyObject* arg) {
-    Series* a = as_native<Series>(self);
-    if (!a) return nullptr;
-    long long i = PyLong_AsLongLong(arg);
-    if (i == -1 && PyErr_Occurred()) return nullptr;
-    return PyBool_FromLong(a->is_null(static_cast<std::int64_t>(i)));
+    return with_index(self, arg, [](Series& a, std::int64_t i) {
+        return PyBool_FromLong(a.is_null(i));
+    });
 }
 PyObject* Series_num_children(PyObject* self, PyObject*) {
-    Series* a = as_native<Series>(self);
-    if (!a) return nullptr;
-    return PyLong_FromLongLong(a->num_children());
+    return with_series(
+        self, [](Series& a) { return PyLong_FromLongLong(a.num_children()); });
 }
 PyObject* Series_child(PyObject* self, PyObject* arg) {
-    Series* a = as_native<Series>(self);
-    if (!a) return nullptr;
-    long long i = PyLong_AsLongLong(arg);
-    if (i == -1 && PyErr_Occurred()) return nullptr;
-    return make_series(a->child(static_cast<std::int64_t>(i)));
+    return with_index(self, arg, [](Series& a, std::int64_t i) {
+        return make_series(a.child(i));
+    });
 }
 
 }  // namespace dftracer::utils::python::frame::series_detail

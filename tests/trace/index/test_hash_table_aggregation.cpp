@@ -15,19 +15,11 @@
 #include <doctest/doctest.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
+#include <trace/gzip_member_helpers.h>
 
 using namespace dftracer::utils;
 
 namespace {
-
-void write_single_member(dstd::CStringView path, dstd::StringView content) {
-    fileio::compress::GzipMemberCompressor comp;
-    auto member = comp.compress_member(content.data(), content.size());
-    REQUIRE(member.has_value());
-    dstd::String ofs;
-    ofs.append(reinterpret_cast<const char*>(member->data()), member->size());
-    dstd::fs::write_file(dstd::PathView(path), ofs).discard();
-}
 
 // A trace with one FH metadata entry (hash "f00d" -> a file path) plus data
 // events referencing it, so the file dictionary has something to resolve.
@@ -60,7 +52,7 @@ TEST_SUITE("hash_table_aggregation") {
         REQUIRE(dstd::fs::create_directories(dir).has_value());
         const dstd::String gz = dstd::String((dir / "trace.pfw.gz").str());
         const dstd::String index_dir = dstd::String((dir / "idx").str());
-        write_single_member(gz, make_trace_with_fh(50));
+        gzip_member_helpers::write_single_member(gz, make_trace_with_fh(50));
 
         trace::index::build::ResolveAndBuildInput input;
         input.directory = dir.str();

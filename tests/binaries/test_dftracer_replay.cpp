@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -9,6 +10,8 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
+#include <domains/workload/replay/gz_trace_writer.h>
+#include <read_child.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <testing_utilities.h>
@@ -23,35 +26,6 @@
 using namespace dftracer::utils;
 
 extern char** environ;
-
-namespace {
-/// Traces must be gzip. Drop-in for the std::ofstream these fixtures used:
-/// same `<<` and close(), but the bytes land compressed.
-class GzTraceWriter {
-   public:
-    explicit GzTraceWriter(dstd::StringView path) : path_(path) {}
-    ~GzTraceWriter() { close(); }
-
-    template <typename T>
-    GzTraceWriter& operator<<(const T& value) {
-        buffer_ << value;
-        return *this;
-    }
-
-    bool is_open() const { return true; }
-
-    void close() {
-        if (closed_) return;
-        closed_ = true;
-        dftu_utils_test::write_gz_trace(path_, buffer_.str());
-    }
-
-   private:
-    dstd::String path_;
-    dftu_utils_test::TextOut buffer_;
-    bool closed_ = false;
-};
-}  // namespace
 
 // ============================================================================
 // Helpers
@@ -120,22 +94,49 @@ dstd::String run_replay_capture(dstd::CStringView binary,
         if (exit_code) *exit_code = -1;
         return "";
     }
-    dstd::String output;
-    char buf[4096];
-    ssize_t n;
-    while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0)
-        output.append(buf, static_cast<std::size_t>(n));
-    ::close(pipefd[0]);
     int status = 0;
-    ::waitpid(pid, &status, 0);
+    dstd::String output = dftu_utils_test::read_child(pipefd[0], pid, status);
     if (exit_code) *exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     return output;
+}
+
+// True when the real trace `path` (a folder, or a file) is there; otherwise
+// notes that the test is skipped.
+bool real_trace_present(dstd::StringView path, dstd::StringView what,
+                        bool directory) {
+    const auto found = directory ? dstd::fs::is_directory(dstd::PathView(path))
+                                 : dstd::fs::exists(dstd::PathView(path));
+    if (found.value()) return true;
+    MESSAGE(
+        "Skipping ", what,
+        directory ? " - directory not found: " : " - file not found: ", path);
+    return false;
+}
+
+struct ReplayRun {
+    int rc = 0;
+    dstd::String output;
+};
+
+// Runs the tool with `flags` and then the trace `file` that `make` writes in a
+// new folder named `tag`.
+template <class Make>
+ReplayRun replay_trace(dstd::CStringView binary, dstd::StringView tag,
+                       dstd::StringView file, dstd::Vector<dstd::String> flags,
+                       Make make) {
+    dftu_utils_test::TempDir dir(tag);
+    const dstd::String trace_file = dir.file(file);
+    make(trace_file);
+    flags.push_back(trace_file);
+    ReplayRun r;
+    r.output = run_replay_capture(binary, flags, &r.rc);
+    return r;
 }
 
 // Create a plain .pfw trace file with sample events.
 // The replay binary handles uncompressed .pfw without needing an index.
 void create_sample_trace(dstd::StringView path, int event_count = 10) {
-    GzTraceWriter file(path);
+    dftu_utils_test::GzTraceWriter file(path);
     file << "[\n";
     for (int i = 0; i < event_count; i++) {
         file << R"({"id":)" << i
@@ -153,25 +154,27 @@ void create_sample_trace(dstd::StringView path, int event_count = 10) {
 }
 
 void create_multi_category_trace(dstd::StringView path) {
-    GzTraceWriter file(path);
-    file << "[\n";
-    file
-        << R"({"id":1,"name":"read","cat":"POSIX","pid":12345,"tid":12345,"ts":1000000,"dur":1500,"ph":1,"args":{"size":1024}})"
-        << ",\n";
-    file
-        << R"({"id":2,"name":"fopen","cat":"STDIO","pid":12345,"tid":12345,"ts":1002000,"dur":500,"ph":1,"args":{}})"
-        << ",\n";
-    file
-        << R"({"id":3,"name":"write","cat":"POSIX","pid":12345,"tid":12345,"ts":1003000,"dur":2000,"ph":1,"args":{"size":2048}})"
-        << ",\n";
-    file
-        << R"({"id":4,"name":"fread","cat":"STDIO","pid":12345,"tid":12345,"ts":1006000,"dur":800,"ph":1,"args":{"size":512}})"
-        << ",\n";
-    file
-        << R"({"id":5,"name":"open","cat":"POSIX","pid":12345,"tid":12345,"ts":1007500,"dur":300,"ph":1,"args":{}})"
-        << "\n";
-    file << "]";
-    file.close();
+    const dftu_utils_test::ReplayEvent events[] = {
+        {1, "read", "POSIX", 1000000, 1500, R"({"size":1024})"},
+        {2, "fopen", "STDIO", 1002000, 500, "{}"},
+        {3, "write", "POSIX", 1003000, 2000, R"({"size":2048})"},
+        {4, "fread", "STDIO", 1006000, 800, R"({"size":512})"},
+        {5, "open", "POSIX", 1007500, 300, "{}"}};
+    dftu_utils_test::write_replay_trace(path, events, true);
+}
+
+ReplayRun replay_sample(dstd::CStringView binary, dstd::StringView tag,
+                        dstd::StringView file, int events,
+                        dstd::Vector<dstd::String> flags) {
+    return replay_trace(binary, tag, file, flags, [&](dstd::StringView path) {
+        create_sample_trace(path, events);
+    });
+}
+
+ReplayRun replay_multi(dstd::CStringView binary, dstd::StringView tag,
+                       dstd::StringView file,
+                       dstd::Vector<dstd::String> flags) {
+    return replay_trace(binary, tag, file, flags, create_multi_category_trace);
 }
 
 }  // namespace
@@ -194,10 +197,7 @@ TEST_SUITE("DFTracerReplay") {
 
     TEST_CASE("help flag") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
         int rc = 0;
         auto output = run_replay_capture(binary, {"--help"}, &rc);
@@ -209,10 +209,7 @@ TEST_SUITE("DFTracerReplay") {
 
     TEST_CASE("version flag") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
         int rc = 0;
         auto output = run_replay_capture(binary, {"--version"}, &rc);
@@ -222,86 +219,43 @@ TEST_SUITE("DFTracerReplay") {
 
     TEST_CASE("dry run mode") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_dry");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "test_trace.pfw.gz").str());
-        create_sample_trace(trace_file, 5);
-
-        int rc = 0;
-        auto output =
-            run_replay_capture(binary, {"--dry-run", trace_file}, &rc);
-        CHECK(rc == 0);
-        CHECK(output.find("Replay Summary") != dstd::String::npos);
-        CHECK(output.find("Executed:") != dstd::String::npos);
-
-        dstd::fs::remove_all(temp_dir).discard();
+        const ReplayRun r = replay_sample(
+            binary, "replay_dry", "test_trace.pfw.gz", 5, {"--dry-run"});
+        CHECK(r.rc == 0);
+        CHECK(r.output.find("Replay Summary") != dstd::String::npos);
+        CHECK(r.output.find("Executed:") != dstd::String::npos);
     }
 
     TEST_CASE("dftracer mode with no-sleep") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_nosleep");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "test_trace.pfw.gz").str());
-        create_sample_trace(trace_file, 5);
-
-        int rc = 0;
-        auto output = run_replay_capture(
-            binary, {"--dftracer-mode", "--no-sleep", trace_file}, &rc);
-        CHECK(rc == 0);
-        CHECK(output.find("Replay Summary") != dstd::String::npos);
-
-        dstd::fs::remove_all(temp_dir).discard();
+        const ReplayRun r =
+            replay_sample(binary, "replay_nosleep", "test_trace.pfw.gz", 5,
+                          {"--dftracer-mode", "--no-sleep"});
+        CHECK(r.rc == 0);
+        CHECK(r.output.find("Replay Summary") != dstd::String::npos);
     }
 
     TEST_CASE("dftracer mode with no-timing") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_notiming");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "test_trace.pfw.gz").str());
-        create_sample_trace(trace_file, 5);
-
-        int rc = 0;
-        auto output = run_replay_capture(
-            binary, {"--dftracer-mode", "--no-timing", trace_file}, &rc);
-        CHECK(rc == 0);
-        CHECK(output.find("Executed:") != dstd::String::npos);
-
-        dstd::fs::remove_all(temp_dir).discard();
+        const ReplayRun r =
+            replay_sample(binary, "replay_notiming", "test_trace.pfw.gz", 5,
+                          {"--dftracer-mode", "--no-timing"});
+        CHECK(r.rc == 0);
+        CHECK(r.output.find("Executed:") != dstd::String::npos);
     }
 
     TEST_CASE("a bad pid or tid token is an error") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_bad_id");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "test_trace.pfw.gz").str());
+        dftu_utils_test::TempDir dir("replay_bad_id");
+        dstd::String trace_file = dir.file("test_trace.pfw.gz");
         create_sample_trace(trace_file, 10);
 
         for (const char* flag : {"--filter-pid", "--exclude-pid",
@@ -312,204 +266,106 @@ TEST_SUITE("DFTracerReplay") {
             CHECK(rc == 1);
             CHECK(output.find("abc") != dstd::String::npos);
         }
-
-        dstd::fs::remove_all(temp_dir).discard();
     }
 
     TEST_CASE("filter by category") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_filter_cat");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "multi_category.pfw.gz").str());
-        create_multi_category_trace(trace_file);
-
-        int rc = 0;
-        auto output = run_replay_capture(
-            binary, {"--dry-run", "--filter-category", "POSIX", trace_file},
-            &rc);
-        CHECK(rc == 0);
-        CHECK(output.find("Executed:") != dstd::String::npos);
-        CHECK(output.find("Filtered:") != dstd::String::npos);
-
-        dstd::fs::remove_all(temp_dir).discard();
+        const ReplayRun r =
+            replay_multi(binary, "replay_filter_cat", "multi_category.pfw.gz",
+                         {"--dry-run", "--filter-category", "POSIX"});
+        CHECK(r.rc == 0);
+        CHECK(r.output.find("Executed:") != dstd::String::npos);
+        CHECK(r.output.find("Filtered:") != dstd::String::npos);
     }
 
     TEST_CASE("filter by multiple categories") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_filter_multi");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "multi_category.pfw.gz").str());
+        dftu_utils_test::TempDir dir("replay_filter_multi");
+        dstd::String trace_file = dir.file("multi_category.pfw.gz");
         create_multi_category_trace(trace_file);
 
         // Exit code may vary but should run.
         run_replay(binary, {"--dry-run", "--filter-category", "POSIX,STDIO",
                             trace_file});
-
-        dstd::fs::remove_all(temp_dir).discard();
     }
 
     TEST_CASE("filter by function name") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_filter_func");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "multi_category.pfw.gz").str());
-        create_multi_category_trace(trace_file);
-
-        int rc = 0;
-        auto output = run_replay_capture(
-            binary,
-            {"--dry-run", "--filter-function", "read,write", trace_file}, &rc);
-        CHECK(output.find("Replay Summary") != dstd::String::npos);
-
-        dstd::fs::remove_all(temp_dir).discard();
+        const ReplayRun r =
+            replay_multi(binary, "replay_filter_func", "multi_category.pfw.gz",
+                         {"--dry-run", "--filter-function", "read,write"});
+        CHECK(r.output.find("Replay Summary") != dstd::String::npos);
     }
 
     TEST_CASE("max events limit") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_max_events");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "test_trace.pfw.gz").str());
-        create_sample_trace(trace_file, 20);
-
-        int rc = 0;
-        auto output = run_replay_capture(
-            binary, {"--dry-run", "--max-events", "10", trace_file}, &rc);
-        CHECK(rc == 0);
-        CHECK(output.find("Executed:") != dstd::String::npos);
-
-        dstd::fs::remove_all(temp_dir).discard();
+        const ReplayRun r =
+            replay_sample(binary, "replay_max_events", "test_trace.pfw.gz", 20,
+                          {"--dry-run", "--max-events", "10"});
+        CHECK(r.rc == 0);
+        CHECK(r.output.find("Executed:") != dstd::String::npos);
     }
 
     TEST_CASE("50% deterministic sampling") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_sample50");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "large_trace.pfw.gz").str());
-        create_sample_trace(trace_file, 100);
-
-        int rc = 0;
-        auto output = run_replay_capture(binary,
-                                         {"--dry-run", "--sample-rate", "0.5",
-                                          "--sample-seed", "42", trace_file},
-                                         &rc);
-        CHECK(rc == 0);
-        CHECK(output.find("Replay Summary") != dstd::String::npos);
-
-        dstd::fs::remove_all(temp_dir).discard();
+        const ReplayRun r = replay_sample(
+            binary, "replay_sample50", "large_trace.pfw.gz", 100,
+            {"--dry-run", "--sample-rate", "0.5", "--sample-seed", "42"});
+        CHECK(r.rc == 0);
+        CHECK(r.output.find("Replay Summary") != dstd::String::npos);
     }
 
     TEST_CASE("25% sampling") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_sample25");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "large_trace.pfw.gz").str());
-        create_sample_trace(trace_file, 100);
-
-        int rc = 0;
-        run_replay_capture(binary,
-                           {"--dry-run", "--sample-rate", "0.25",
-                            "--sample-seed", "42", trace_file},
-                           &rc);
-        CHECK(rc == 0);
-
-        dstd::fs::remove_all(temp_dir).discard();
+        const ReplayRun r = replay_sample(
+            binary, "replay_sample25", "large_trace.pfw.gz", 100,
+            {"--dry-run", "--sample-rate", "0.25", "--sample-seed", "42"});
+        CHECK(r.rc == 0);
     }
 
     TEST_CASE("invalid sampling rate") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_sample_bad");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "test_trace.pfw.gz").str());
+        dftu_utils_test::TempDir dir("replay_sample_bad");
+        dstd::String trace_file = dir.file("test_trace.pfw.gz");
         create_sample_trace(trace_file, 10);
 
         CHECK(run_replay(binary, {"--dry-run", "--sample-rate", "1.5",
                                   trace_file}) == 1);
-
-        dstd::fs::remove_all(temp_dir).discard();
     }
 
     TEST_CASE("timing scale factor") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_timing");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "perf_trace.pfw.gz").str());
+        dftu_utils_test::TempDir dir("replay_timing");
+        dstd::String trace_file = dir.file("perf_trace.pfw.gz");
         create_sample_trace(trace_file, 10);
 
         int rc =
             run_replay(binary, {"--dftracer-mode", "--no-sleep", trace_file});
         CHECK(rc == 0);
-
-        dstd::fs::remove_all(temp_dir).discard();
     }
 
     TEST_CASE("benchmark mode") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_bench");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "perf_trace.pfw.gz").str());
+        dftu_utils_test::TempDir dir("replay_bench");
+        dstd::String trace_file = dir.file("perf_trace.pfw.gz");
         create_sample_trace(trace_file, 50);
 
         auto start = dstd::steady_now();
@@ -522,84 +378,40 @@ TEST_SUITE("DFTracerReplay") {
         auto duration =
             std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
         if (!under_valgrind()) CHECK(duration.count() < 5000);
-
-        dstd::fs::remove_all(temp_dir).discard();
     }
 
     TEST_CASE("summary reports totals") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_verbose");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "stats_trace.pfw.gz").str());
-        create_sample_trace(trace_file, 5);
-
-        int rc = 0;
-        auto output =
-            run_replay_capture(binary, {"--dry-run", trace_file}, &rc);
-        CHECK(rc == 0);
-        CHECK(output.find("Total events:") != dstd::String::npos);
-
-        dstd::fs::remove_all(temp_dir).discard();
+        const ReplayRun r = replay_sample(
+            binary, "replay_verbose", "stats_trace.pfw.gz", 5, {"--dry-run"});
+        CHECK(r.rc == 0);
+        CHECK(r.output.find("Total events:") != dstd::String::npos);
     }
 
     TEST_CASE("statistics output") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_stats");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "stats_trace.pfw.gz").str());
-        create_multi_category_trace(trace_file);
-
-        int rc = 0;
-        auto output =
-            run_replay_capture(binary, {"--dry-run", trace_file}, &rc);
-        CHECK(output.find("Replay Summary") != dstd::String::npos);
-        CHECK(output.find("Executed:") != dstd::String::npos);
-
-        dstd::fs::remove_all(temp_dir).discard();
+        const ReplayRun r = replay_multi(binary, "replay_stats",
+                                         "stats_trace.pfw.gz", {"--dry-run"});
+        CHECK(r.output.find("Replay Summary") != dstd::String::npos);
+        CHECK(r.output.find("Executed:") != dstd::String::npos);
     }
 
     TEST_CASE("per-function statistics") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_perfunc");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace_file =
-            dstd::String((temp_dir / "stats_trace.pfw.gz").str());
-        create_multi_category_trace(trace_file);
-
-        int rc = 0;
-        auto output =
-            run_replay_capture(binary, {"--dry-run", trace_file}, &rc);
-        CHECK(!output.empty());
-
-        dstd::fs::remove_all(temp_dir).discard();
+        const ReplayRun r = replay_multi(binary, "replay_perfunc",
+                                         "stats_trace.pfw.gz", {"--dry-run"});
+        CHECK(!r.output.empty());
     }
 
     TEST_CASE("nonexistent trace file") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
         int rc =
             run_replay(binary, {"--dry-run", "/nonexistent/path/trace.pfw"});
@@ -608,41 +420,27 @@ TEST_SUITE("DFTracerReplay") {
 
     TEST_CASE("invalid trace format") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_bad_fmt");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String bad_trace =
-            dstd::String((temp_dir / "bad_trace.pfw.gz").str());
+        dftu_utils_test::TempDir dir("replay_bad_fmt");
+        dstd::String bad_trace = dir.file("bad_trace.pfw.gz");
 
         dftu_utils_test::FileOut file(bad_trace);
         file << "this is not valid JSON";
         file.close();
 
         CHECK(run_replay(binary, {"--dry-run", bad_trace}) == 1);
-
-        dstd::fs::remove_all(temp_dir).discard();
     }
 
     TEST_CASE("empty trace file") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_empty");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String empty_trace =
-            dstd::String((temp_dir / "empty_trace.pfw.gz").str());
+        dftu_utils_test::TempDir dir("replay_empty");
+        dstd::String empty_trace = dir.file("empty_trace.pfw.gz");
 
         // Must be a valid (empty) gzip, not plain text in a .gz name.
-        GzTraceWriter file(empty_trace);
+        dftu_utils_test::GzTraceWriter file(empty_trace);
         file << "[]";
         file.close();
 
@@ -650,22 +448,15 @@ TEST_SUITE("DFTracerReplay") {
         auto output =
             run_replay_capture(binary, {"--dry-run", empty_trace}, &rc);
         CHECK(output.find("Replay Summary") != dstd::String::npos);
-
-        dstd::fs::remove_all(temp_dir).discard();
     }
 
     TEST_CASE("multiple trace files") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_multi");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String trace1 = dstd::String((temp_dir / "trace1.pfw").str());
-        dstd::String trace2 = dstd::String((temp_dir / "trace2.pfw").str());
+        dftu_utils_test::TempDir dir("replay_multi");
+        dstd::String trace1 = dir.file("trace1.pfw");
+        dstd::String trace2 = dir.file("trace2.pfw");
 
         create_sample_trace(trace1, 5);
         create_sample_trace(trace2, 5);
@@ -675,22 +466,18 @@ TEST_SUITE("DFTracerReplay") {
             run_replay_capture(binary, {"--dry-run", trace1, trace2}, &rc);
         CHECK(rc == 0);
         CHECK(output.find("Replay Summary") != dstd::String::npos);
-
-        dstd::fs::remove_all(temp_dir).discard();
     }
 
     TEST_CASE("the thread count does not change the result") {
         auto binary = find_replay_binary();
         REQUIRE_FALSE(binary.empty());
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_threads");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
+        dftu_utils_test::TempDir dir("replay_threads");
         dstd::Vector<dstd::String> args = {"--dry-run", "--no-timing"};
         std::size_t expected = 0;
         for (int i = 0; i < 6; ++i) {
             const dstd::String path = dstd::String(
-                (temp_dir / ("trace" + dstd::to_string(i) + ".pfw")).str());
+                (dir.path() / ("trace" + dstd::to_string(i) + ".pfw")).str());
             create_sample_trace(path, 3 + i);
             args.push_back(path);
             expected += static_cast<std::size_t>(3 + i);
@@ -712,21 +499,14 @@ TEST_SUITE("DFTracerReplay") {
             CHECK(count_after(output, "Total events: ") == expected);
             CHECK(count_after(output, "Executed: ") == expected);
         }
-
-        dstd::fs::remove_all(temp_dir).discard();
     }
 
     TEST_CASE("directory with trace files") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_dir");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::Path trace_dir = temp_dir / "traces";
+        dftu_utils_test::TempDir dir("replay_dir");
+        dstd::Path trace_dir = dir.path() / "traces";
         REQUIRE(dstd::fs::create_directories(trace_dir).has_value());
 
         create_sample_trace(dstd::String((trace_dir / "trace1.pfw.gz").str()),
@@ -739,23 +519,14 @@ TEST_SUITE("DFTracerReplay") {
         int rc =
             run_replay(binary, {"--dry-run", dstd::String(trace_dir.str())});
         CHECK(rc == 0);
-
-        dstd::fs::remove_all(temp_dir).discard();
     }
 
     TEST_CASE("call tree mode with real traces") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
         dstd::String trace_dir = "trace_short/cosmoflow_h100/nodes-1";
-        if (!dstd::fs::is_directory(trace_dir).value()) {
-            MESSAGE("Skipping call tree test - directory not found: ",
-                    trace_dir);
-            return;
-        }
+        if (!real_trace_present(trace_dir, "call tree test", true)) return;
 
         int rc = run_replay(binary, {"--dry-run", "--use-call-tree",
                                      "--max-events", "10", trace_dir});
@@ -764,17 +535,11 @@ TEST_SUITE("DFTracerReplay") {
 
     TEST_CASE("hierarchical replay with call tree") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
         dstd::String trace_dir = "trace_short/cosmoflow_h100/nodes-1";
-        if (!dstd::fs::is_directory(trace_dir).value()) {
-            MESSAGE("Skipping hierarchical replay test - directory not found: ",
-                    trace_dir);
+        if (!real_trace_present(trace_dir, "hierarchical replay test", true))
             return;
-        }
 
         int rc =
             run_replay(binary, {"--dftracer-mode", "--use-call-tree",
@@ -784,16 +549,10 @@ TEST_SUITE("DFTracerReplay") {
 
     TEST_CASE("BERT trace replay") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
         dstd::String trace_file = "trace_short/bert_v100-1.pfw";
-        if (!dstd::fs::exists(trace_file).value()) {
-            MESSAGE("Skipping BERT trace test - file not found: ", trace_file);
-            return;
-        }
+        if (!real_trace_present(trace_file, "BERT trace test", false)) return;
 
         int rc = 0;
         auto output = run_replay_capture(binary,
@@ -806,17 +565,10 @@ TEST_SUITE("DFTracerReplay") {
 
     TEST_CASE("CosmoFlow A100 trace replay") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
         dstd::String trace_dir = "trace_short/cosmoflow_a100";
-        if (!dstd::fs::is_directory(trace_dir).value()) {
-            MESSAGE("Skipping CosmoFlow A100 test - directory not found: ",
-                    trace_dir);
-            return;
-        }
+        if (!real_trace_present(trace_dir, "CosmoFlow A100 test", true)) return;
 
         int rc =
             run_replay(binary, {"--dry-run", "--max-events", "50", trace_dir});
@@ -825,17 +577,10 @@ TEST_SUITE("DFTracerReplay") {
 
     TEST_CASE("CosmoFlow H100 trace replay") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
         dstd::String trace_dir = "trace_short/cosmoflow_h100";
-        if (!dstd::fs::is_directory(trace_dir).value()) {
-            MESSAGE("Skipping CosmoFlow H100 test - directory not found: ",
-                    trace_dir);
-            return;
-        }
+        if (!real_trace_present(trace_dir, "CosmoFlow H100 test", true)) return;
 
         int rc = run_replay(
             binary, {"--dftracer-mode", "--no-sleep", "--sample-rate", "0.1",
@@ -845,16 +590,10 @@ TEST_SUITE("DFTracerReplay") {
 
     TEST_CASE("large trace file stress test") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_stress");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String large_trace =
-            dstd::String((temp_dir / "large_trace.pfw.gz").str());
+        dftu_utils_test::TempDir dir("replay_stress");
+        dstd::String large_trace = dir.file("large_trace.pfw.gz");
         create_sample_trace(large_trace, 1000);
 
         auto start = dstd::steady_now();
@@ -866,29 +605,19 @@ TEST_SUITE("DFTracerReplay") {
         auto duration =
             std::chrono::duration_cast<std::chrono::seconds>(end - start);
         if (!under_valgrind()) CHECK(duration.count() < 10);
-
-        dstd::fs::remove_all(temp_dir).discard();
     }
 
     TEST_CASE("high sampling rate with large file") {
         auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_replay binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
 
-        dstd::Path temp_dir =
-            dftu_utils_test::make_unique_test_path("replay_stress2");
-        REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
-        dstd::String large_trace =
-            dstd::String((temp_dir / "large_trace2.pfw").str());
+        dftu_utils_test::TempDir dir("replay_stress2");
+        dstd::String large_trace = dir.file("large_trace2.pfw");
         create_sample_trace(large_trace, 500);
 
         int rc = run_replay(
             binary, {"--dftracer-mode", "--no-sleep", "--sample-rate", "0.9",
                      "--sample-seed", "42", large_trace});
         CHECK(rc == 0);
-
-        dstd::fs::remove_all(temp_dir).discard();
     }
 }

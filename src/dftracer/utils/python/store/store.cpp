@@ -225,32 +225,37 @@ Namespace *namespace_of(PyObject *obj) {
     return &reinterpret_cast<NamespaceObject *>(obj)->ns;
 }
 
-Store *store_of(StoreObject *self) {
-    if (!self->store) {
-        PyErr_SetString(dftracer::utils::python::core::g_dft_error,
-                        "the store is not open");
+template <class T>
+T *opened(dstd::Optional<T> &value, const char *message) {
+    if (!value) {
+        PyErr_SetString(dftracer::utils::python::core::g_dft_error, message);
         return nullptr;
     }
-    return &*self->store;
+    return &*value;
+}
+
+Store *store_of(StoreObject *self) {
+    return opened(self->store, "the store is not open");
 }
 
 Batch *batch_of(BatchObject *self) {
-    if (!self->batch) {
-        PyErr_SetString(dftracer::utils::python::core::g_dft_error,
-                        "the batch is already committed or discarded");
-        return nullptr;
-    }
-    return &*self->batch;
+    return opened(self->batch, "the batch is already committed or discarded");
 }
 
 Snapshot *snapshot_of(SnapshotObject *self) {
-    if (!self->snapshot) {
-        PyErr_SetString(dftracer::utils::python::core::g_dft_error,
-                        "the snapshot is not open");
-        return nullptr;
-    }
-    return &*self->snapshot;
+    return opened(self->snapshot, "the snapshot is not open");
 }
+
+// The ns and scope arguments of a call.
+struct NsScope {
+    Namespace *ns = nullptr;
+    ScopeKey scope;
+
+    bool parse(PyObject *ns_arg, PyObject *scope_arg) {
+        ns = namespace_of(ns_arg);
+        return ns && parse_scope(scope_arg, scope);
+    }
+};
 
 /* Store */
 
@@ -343,17 +348,15 @@ PyObject *Store_batch(StoreObject *self, PyObject *args, PyObject *kwds) {
     if (hash_arg && !as_u64(hash_arg, params_hash)) return NULL;
     Store *store = store_of(self);
     if (!store) return NULL;
-    Namespace *ns = namespace_of(ns_arg);
-    if (!ns) return NULL;
-    ScopeKey scope;
-    if (!parse_scope(scope_arg, scope)) return NULL;
+    NsScope target;
+    if (!target.parse(ns_arg, scope_arg)) return NULL;
     dstd::Vector<SourceStat> sources;
     if (!parse_sources(sources_arg, sources)) return NULL;
     dstd::Optional<Batch> batch;
     if (!run_blocking_r(
             [&] {
                 return dstd::Optional<Batch>(
-                    store->batch(*ns, scope, params_hash,
+                    store->batch(*target.ns, target.scope, params_hash,
                                  sources.empty() ? nullptr : &sources));
             },
             batch)) {
@@ -367,33 +370,28 @@ PyObject *Store_batch(StoreObject *self, PyObject *args, PyObject *kwds) {
     return reinterpret_cast<PyObject *>(obj);
 }
 
-PyObject *Store_flush(StoreObject *self, PyObject *) {
+template <class Fn>
+PyObject *store_call(StoreObject *self, Fn fn) {
     Store *store = store_of(self);
     if (!store) return NULL;
-    if (!run_blocking([&] {
-            check(dftracer::utils::default_runtime().block_on(store->flush()));
-        })) {
-        return NULL;
-    }
+    if (!run_blocking([&] { fn(*store); })) return NULL;
     Py_RETURN_NONE;
+}
+
+PyObject *Store_flush(StoreObject *self, PyObject *) {
+    return store_call(self, [](Store &store) {
+        check(dftracer::utils::default_runtime().block_on(store.flush()));
+    });
 }
 
 PyObject *Store_refresh(StoreObject *self, PyObject *) {
-    Store *store = store_of(self);
-    if (!store) return NULL;
-    if (!run_blocking([&] { check(store->refresh()); })) return NULL;
-    Py_RETURN_NONE;
+    return store_call(self, [](Store &store) { check(store.refresh()); });
 }
 
 PyObject *Store_close(StoreObject *self, PyObject *) {
-    Store *store = store_of(self);
-    if (!store) return NULL;
-    if (!run_blocking([&] {
-            check(dftracer::utils::default_runtime().block_on(store->close()));
-        })) {
-        return NULL;
-    }
-    Py_RETURN_NONE;
+    return store_call(self, [](Store &store) {
+        check(dftracer::utils::default_runtime().block_on(store.close()));
+    });
 }
 
 PyObject *Store_drop(StoreObject *self, PyObject *args, PyObject *kwds) {
@@ -404,11 +402,10 @@ PyObject *Store_drop(StoreObject *self, PyObject *args, PyObject *kwds) {
     }
     Store *store = store_of(self);
     if (!store) return NULL;
-    Namespace *ns = namespace_of(ns_arg);
-    if (!ns) return NULL;
-    ScopeKey scope;
-    if (!parse_scope(scope_arg, scope)) return NULL;
-    if (!run_blocking([&] { check(store->drop(*ns, scope)); })) return NULL;
+    NsScope target;
+    if (!target.parse(ns_arg, scope_arg)) return NULL;
+    if (!run_blocking([&] { check(store->drop(*target.ns, target.scope)); }))
+        return NULL;
     Py_RETURN_NONE;
 }
 
@@ -470,31 +467,34 @@ PyObject *Store_snapshot(StoreObject *self, PyObject *) {
 }
 
 PyMethodDef Store_methods[] = {
-    {"namespace", DFTU_PYCFUNCTION(Store_namespace),
+    {"namespace", DFTRACER_UTILS_PYCFUNCTION(Store_namespace),
      METH_VARARGS | METH_KEYWORDS,
      "namespace(name, format_version=0, fold=0, durable=False, shared=False)\n"
      "\n"
      "Register a namespace with this process's writer and return it."},
-    {"batch", DFTU_PYCFUNCTION(Store_batch), METH_VARARGS | METH_KEYWORDS,
+    {"batch", DFTRACER_UTILS_PYCFUNCTION(Store_batch),
+     METH_VARARGS | METH_KEYWORDS,
      "batch(ns, scope, params_hash=0, sources=None)\n"
      "\n"
      "Start a batch of writes for one scope."},
-    {"flush", DFTU_PYCFUNCTION(Store_flush), METH_NOARGS,
+    {"flush", DFTRACER_UTILS_PYCFUNCTION(Store_flush), METH_NOARGS,
      "Make the committed batches visible to readers."},
-    {"refresh", DFTU_PYCFUNCTION(Store_refresh), METH_NOARGS,
+    {"refresh", DFTRACER_UTILS_PYCFUNCTION(Store_refresh), METH_NOARGS,
      "Look for new data of other processes now."},
-    {"close", DFTU_PYCFUNCTION(Store_close), METH_NOARGS,
+    {"close", DFTRACER_UTILS_PYCFUNCTION(Store_close), METH_NOARGS,
      "Flush and close this process's writer."},
-    {"drop", DFTU_PYCFUNCTION(Store_drop), METH_VARARGS | METH_KEYWORDS,
+    {"drop", DFTRACER_UTILS_PYCFUNCTION(Store_drop),
+     METH_VARARGS | METH_KEYWORDS,
      "drop(ns, scope)\n"
      "\n"
      "Hide the whole scope."},
-    {"pack", DFTU_PYCFUNCTION(Store_pack), METH_VARARGS | METH_KEYWORDS,
+    {"pack", DFTRACER_UTILS_PYCFUNCTION(Store_pack),
+     METH_VARARGS | METH_KEYWORDS,
      "pack(small_file_bytes=None, dead_ratio=None, keep_seconds=None)\n"
      "\n"
      "Rewrite the chosen data files. Returns the counts of files packed,\n"
      "copies written, copies skipped, files deleted and bytes deleted."},
-    {"snapshot", DFTU_PYCFUNCTION(Store_snapshot), METH_NOARGS,
+    {"snapshot", DFTRACER_UTILS_PYCFUNCTION(Store_snapshot), METH_NOARGS,
      "A point-in-time view of every data file of the store."},
     {NULL, NULL, 0, NULL}};
 
@@ -624,18 +624,18 @@ PyObject *Batch_discard(BatchObject *self, PyObject *) {
 }
 
 PyMethodDef Batch_methods[] = {
-    {"put", DFTU_PYCFUNCTION(Batch_put), METH_VARARGS,
+    {"put", DFTRACER_UTILS_PYCFUNCTION(Batch_put), METH_VARARGS,
      "put(key, value)\n\nAdd a key and value; the bytes are copied."},
-    {"fold", DFTU_PYCFUNCTION(Batch_fold), METH_VARARGS,
+    {"fold", DFTRACER_UTILS_PYCFUNCTION(Batch_fold), METH_VARARGS,
      "fold(key, value)\n\nAdd a fold input to key (fold namespaces only)."},
-    {"erase", DFTU_PYCFUNCTION(Batch_erase), METH_VARARGS,
+    {"erase", DFTRACER_UTILS_PYCFUNCTION(Batch_erase), METH_VARARGS,
      "erase(key)\n\nHide key in the copy of this batch's scope."},
-    {"erase_range", DFTU_PYCFUNCTION(Batch_erase_range), METH_VARARGS,
+    {"erase_range", DFTRACER_UTILS_PYCFUNCTION(Batch_erase_range), METH_VARARGS,
      "erase_range(begin, end=None)\n\n"
      "Hide every key in [begin, end); None means to the last key."},
-    {"commit", DFTU_PYCFUNCTION(Batch_commit), METH_NOARGS,
+    {"commit", DFTRACER_UTILS_PYCFUNCTION(Batch_commit), METH_NOARGS,
      "Commit and consume the batch."},
-    {"discard", DFTU_PYCFUNCTION(Batch_discard), METH_NOARGS,
+    {"discard", DFTRACER_UTILS_PYCFUNCTION(Batch_discard), METH_NOARGS,
      "Drop the batch without writing it."},
     {NULL, NULL, 0, NULL}};
 
@@ -656,15 +656,16 @@ PyObject *Snapshot_get(SnapshotObject *self, PyObject *args, PyObject *kwds) {
     }
     Snapshot *snapshot = snapshot_of(self);
     if (!snapshot) return NULL;
-    Namespace *ns = namespace_of(ns_arg);
-    if (!ns) return NULL;
-    ScopeKey scope;
-    if (!parse_scope(scope_arg, scope)) return NULL;
+    NsScope target;
+    if (!target.parse(ns_arg, scope_arg)) return NULL;
     Bytes key;
     if (!key.acquire(key_arg)) return NULL;
     dstd::Optional<Value> found;
     if (!run_blocking_r(
-            [&] { return take(snapshot->get(*ns, scope, key.view())); },
+            [&] {
+                return take(
+                    snapshot->get(*target.ns, target.scope, key.view()));
+            },
             found)) {
         return NULL;
     }
@@ -683,10 +684,8 @@ PyObject *Snapshot_multi_get(SnapshotObject *self, PyObject *args,
     }
     Snapshot *snapshot = snapshot_of(self);
     if (!snapshot) return NULL;
-    Namespace *ns = namespace_of(ns_arg);
-    if (!ns) return NULL;
-    ScopeKey scope;
-    if (!parse_scope(scope_arg, scope)) return NULL;
+    NsScope target;
+    if (!target.parse(ns_arg, scope_arg)) return NULL;
     dstd::Vector<Bytes> held;
     if (!parse_seq<Bytes>(keys_arg, "keys must be a sequence of bytes-like",
                           held, [](PyObject *item, dstd::Vector<Bytes> &o) {
@@ -703,7 +702,7 @@ PyObject *Snapshot_multi_get(SnapshotObject *self, PyObject *args,
     if (!run_blocking_r(
             [&] {
                 return take(
-                    snapshot->multi_get(*ns, scope,
+                    snapshot->multi_get(*target.ns, target.scope,
                                         dstd::Span<const dstd::ByteView>(
                                             views.data(), views.size())));
             },
@@ -739,17 +738,15 @@ PyObject *Snapshot_scan(SnapshotObject *self, PyObject *args, PyObject *kwds) {
     }
     Snapshot *snapshot = snapshot_of(self);
     if (!snapshot) return NULL;
-    Namespace *ns = namespace_of(ns_arg);
-    if (!ns) return NULL;
-    ScopeKey scope;
-    if (!parse_scope(scope_arg, scope)) return NULL;
+    NsScope target;
+    if (!target.parse(ns_arg, scope_arg)) return NULL;
     Bytes prefix;
     if (prefix_arg && !prefix.acquire(prefix_arg)) return NULL;
     dstd::Optional<Cursor> cursor;
     if (!run_blocking_r(
             [&] {
                 return dstd::Optional<Cursor>(
-                    snapshot->scan(*ns, scope, prefix.view()));
+                    snapshot->scan(*target.ns, target.scope, prefix.view()));
             },
             cursor)) {
         return NULL;
@@ -772,13 +769,12 @@ PyObject *Snapshot_copy_info(SnapshotObject *self, PyObject *args,
     }
     Snapshot *snapshot = snapshot_of(self);
     if (!snapshot) return NULL;
-    Namespace *ns = namespace_of(ns_arg);
-    if (!ns) return NULL;
-    ScopeKey scope;
-    if (!parse_scope(scope_arg, scope)) return NULL;
+    NsScope target;
+    if (!target.parse(ns_arg, scope_arg)) return NULL;
     CopyInfo info;
-    if (!run_blocking_r([&] { return snapshot->copy_info(*ns, scope); },
-                        info)) {
+    if (!run_blocking_r(
+            [&] { return snapshot->copy_info(*target.ns, target.scope); },
+            info)) {
         return NULL;
     }
     PyObject *sources =
@@ -803,15 +799,17 @@ PyObject *Snapshot_copy_info(SnapshotObject *self, PyObject *args,
 }
 
 PyMethodDef Snapshot_methods[] = {
-    {"get", DFTU_PYCFUNCTION(Snapshot_get), METH_VARARGS | METH_KEYWORDS,
+    {"get", DFTRACER_UTILS_PYCFUNCTION(Snapshot_get),
+     METH_VARARGS | METH_KEYWORDS,
      "get(ns, scope, key)\n\nThe value of key as bytes, or None."},
-    {"multi_get", DFTU_PYCFUNCTION(Snapshot_multi_get),
+    {"multi_get", DFTRACER_UTILS_PYCFUNCTION(Snapshot_multi_get),
      METH_VARARGS | METH_KEYWORDS,
      "multi_get(ns, scope, keys)\n\nOne bytes-or-None per key, in order."},
-    {"scan", DFTU_PYCFUNCTION(Snapshot_scan), METH_VARARGS | METH_KEYWORDS,
+    {"scan", DFTRACER_UTILS_PYCFUNCTION(Snapshot_scan),
+     METH_VARARGS | METH_KEYWORDS,
      "scan(ns, scope, prefix=b'')\n\n"
      "An iterator of (key, value) in key order over the keys with prefix."},
-    {"copy_info", DFTU_PYCFUNCTION(Snapshot_copy_info),
+    {"copy_info", DFTRACER_UTILS_PYCFUNCTION(Snapshot_copy_info),
      METH_VARARGS | METH_KEYWORDS,
      "copy_info(ns, scope)\n\n"
      "(state, generation, params_hash, sources) of the current copy."},

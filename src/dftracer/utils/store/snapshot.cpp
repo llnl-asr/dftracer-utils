@@ -19,6 +19,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/store/scope_filter.h>
 #include <dftracer/utils/store/snapshot.h>
 #include <dftracer/utils/store/varint.h>
@@ -43,33 +44,6 @@ using dftracer::utils::Runtime;
 using dftracer::utils::dstd::ByteView;
 using dftracer::utils::dstd::read_u32_le;
 using dftracer::utils::dstd::read_u64_le;
-
-dstd::Unexpected<dstd::Error> io_error() {
-    return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Io));
-}
-
-dstd::Unexpected<dstd::Error> parse_error() {
-    return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Parse));
-}
-
-int compare_bytes(ByteView a, ByteView b) {
-    const std::size_t common = a.size() < b.size() ? a.size() : b.size();
-    if (common != 0) {
-        const int cmp = std::memcmp(a.data(), b.data(), common);
-        if (cmp != 0) return cmp;
-    }
-    if (a.size() < b.size()) return -1;
-    if (a.size() > b.size()) return 1;
-    return 0;
-}
-
-ByteView bytes_of(dstd::Span<const std::uint8_t> bytes) {
-    return {bytes.data(), bytes.size()};
-}
-
-ByteView bytes_of(const dstd::RawBuffer<std::uint8_t>& bytes) {
-    return {bytes.data(), bytes.size()};
-}
 
 dstd::String path_string(dstd::StringView dir, dstd::StringView name) {
     dstd::String out(dir.data(), dir.size());
@@ -1101,9 +1075,9 @@ dstd::Expected<CheckReport, dstd::Error> Snapshot::check() const {
     return report;
 }
 
-template <typename Visit>
+template <typename Range, typename Visit>
 dstd::Expected<void, dstd::Error> Snapshot::walk_directory(
-    const detail::FileData& file, Visit&& visit) const {
+    const detail::FileData& file, Range&& range, Visit&& visit) const {
     dstd::Optional<dstd::Error> failure;
     const auto walk = [&](const detail::LazyBlock& node, std::uint32_t level,
                           auto&& self) -> void {
@@ -1123,7 +1097,8 @@ dstd::Expected<void, dstd::Error> Snapshot::walk_directory(
             }
             return;
         }
-        for (std::size_t index = 0; index < node.directory->size(); ++index) {
+        const auto [first, last] = range(*node.directory);
+        for (std::size_t index = first; index < last; ++index) {
             auto visited = visit(*node.directory, index);
             if (!visited) {
                 failure = visited.error();
@@ -1138,6 +1113,17 @@ dstd::Expected<void, dstd::Error> Snapshot::walk_directory(
     }
     if (failure) return dstd::Unexpected<dstd::Error>(*failure);
     return {};
+}
+
+template <typename Visit>
+dstd::Expected<void, dstd::Error> Snapshot::walk_directory(
+    const detail::FileData& file, Visit&& visit) const {
+    return walk_directory(
+        file,
+        [](const ScopeDirectory& directory) {
+            return dstd::Pair<std::size_t, std::size_t>{0, directory.size()};
+        },
+        visit);
 }
 
 dstd::Expected<dstd::Vector<ScopeGeneration>, dstd::Error>
@@ -1689,141 +1675,171 @@ CopyInfo Snapshot::copy_info(const NamespaceSpec& spec,
     return info;
 }
 
-detail::LoadStatus Snapshot::verify_commit(detail::Commit& commit) const {
+namespace {
+
+detail::LoadState state_of_error(const dstd::Error& error) {
+    return error.is(dstd::Condition::Io) ? detail::LoadState::Failed
+                                         : detail::LoadState::Bad;
+}
+
+/// Runs `load` once for an item whose state is `Unknown`, under its mutex, and
+/// records the state it returns. Every call returns the recorded state, and
+/// the error unless the state is Good (`keep_bad_error`) or Failed.
+template <typename Load>
+detail::LoadStatus load_once(std::atomic<std::uint8_t>& state_slot,
+                             std::mutex& mutex, const dstd::Error& error,
+                             bool keep_bad_error, Load&& load) {
     const auto state_of = [&](detail::LoadState known) {
-        return detail::LoadStatus{known, known == detail::LoadState::Failed
-                                             ? commit.error
-                                             : dstd::Error{}};
+        const bool has_error = keep_bad_error
+                                   ? known != detail::LoadState::Good
+                                   : known == detail::LoadState::Failed;
+        return detail::LoadStatus{known, has_error ? error : dstd::Error{}};
     };
     const auto known = static_cast<detail::LoadState>(
-        commit.state.load(std::memory_order_acquire));
+        state_slot.load(std::memory_order_acquire));
     if (known != detail::LoadState::Unknown) return state_of(known);
 
-    std::lock_guard<std::mutex> locked(commit.mutex);
+    std::lock_guard<std::mutex> locked(mutex);
     const auto again = static_cast<detail::LoadState>(
-        commit.state.load(std::memory_order_acquire));
+        state_slot.load(std::memory_order_acquire));
     if (again != detail::LoadState::Unknown) return state_of(again);
 
-    const DataFileReader& reader = files_[commit.file_index].reader;
-    dstd::Vector<std::size_t> extent_blocks;
-    dstd::Vector<std::size_t> big_blocks;
-    for (std::size_t block = 0; block < commit.blocks.size(); ++block) {
-        const detail::CommitExtent& held = commit.blocks[block];
-        if (held.listed != nullptr && !held.listed->segments.empty()) {
-            extent_blocks.push_back(block);
-        } else {
-            big_blocks.push_back(block);
-        }
-    }
-
-    // Every extent in one read, on this thread: the commit's lock is held, and
-    // a fork-join here could wait on a pool worker that waits on this lock. The
-    // stored bytes live only while the commit is checked.
-    dstd::Vector<ExtentRef> refs;
-    dstd::Vector<ExtentTarget> targets;
-    dstd::Vector<dstd::Vector<std::uint8_t>> stored(commit.blocks.size());
-    dstd::Vector<std::uint8_t> bad(commit.blocks.size(), 0);
-    for (const std::size_t block : extent_blocks) {
-        refs.push_back(commit.blocks[block].ref);
-        targets.push_back({&stored[block], &bad[block]});
-    }
-    BlockReads reads;
-    bool any_bad = false;
-    dstd::Optional<dstd::Error> failure;
-    if (!refs.empty()) {
-        auto read = reader.read_extents(refs, targets);
-        if (!read) {
-            failure = read.error();
-        } else {
-            reads = *read;
-            for (const std::size_t block : extent_blocks) {
-                if (bad[block] != 0) any_bad = true;
-            }
-        }
-    }
-    // A segment that cannot be read makes the whole commit Bad.
-    dstd::Vector<dstd::Optional<ExtentPages>> whole(commit.blocks.size());
-    dstd::Vector<dstd::SharedPtr<const PageDict>> dicts(commit.blocks.size());
-    if (!failure && !any_bad) {
-        for (const std::size_t block : extent_blocks) {
-            const ByteView bytes = bytes_of(stored[block]);
-            auto pages = ExtentPages::open(bytes);
-            auto table = ExtentPages::open_table(bytes, bytes.size());
-            if (!pages || !table) {
-                any_bad = true;
-                break;
-            }
-            auto dict = page_dict(files_[commit.file_index], pages->dict());
-            if (!dict) {
-                if (dict.error().is(dstd::Condition::Io)) {
-                    failure = dict.error();
-                } else {
-                    any_bad = true;
-                }
-                break;
-            }
-            dicts[block] = std::move(*dict);
-            whole[block] = std::move(*pages);
-            detail::ExtentSlot& slot = commit.extent_slots[block];
-            slot.ref = commit.blocks[block].ref;
-            slot.pages = std::move(*table);
-        }
-    }
-    if (!failure && !any_bad) {
-        dstd::Vector<std::uint8_t> owned;
-        for (const dstd::UniquePtr<detail::LazyBlock>& block :
-             commit.segment_blocks) {
-            for (const detail::SegmentSlot& slot : block->segments) {
-                if (slot.block >= whole.size() || !whole[slot.block]) {
-                    any_bad = true;
-                    break;
-                }
-                auto bytes =
-                    decode_covering(*whole[slot.block], slot.offset_in_extent,
-                                    slot.length, bytes_of(stored[slot.block]),
-                                    0, owned, dicts[slot.block].get());
-                if (!bytes || !SegmentView::open_index(*bytes)) {
-                    any_bad = true;
-                    break;
-                }
-            }
-            if (any_bad) break;
-        }
-    }
-    for (const std::size_t block : big_blocks) {
-        if (failure) break;
-        // A big value run keeps no bytes here: only its crc matters, and its
-        // bytes are read again when a value is.
-        BlockReads block_reads;
-        auto verified =
-            reader.verify_block(commit.blocks[block].ref, &block_reads);
-        reads.calls += block_reads.calls;
-        reads.bytes += block_reads.bytes;
-        if (verified) continue;
-        if (verified.error().is(dstd::Condition::Parse)) {
-            any_bad = true;
-        } else {
-            failure = verified.error();
-        }
-    }
-
-    detail::LoadState state = detail::LoadState::Good;
-    if (any_bad) {
-        state = detail::LoadState::Bad;
-    } else if (failure) {
-        state = detail::LoadState::Failed;
-        commit.error = *failure;
-    }
-    reads_->add(state == detail::LoadState::Failed ? 0 : 1,
-                commit.blocks.size(), 0, reads);
-    if (state == detail::LoadState::Good && verified_) {
-        const std::lock_guard<std::mutex> held(verified_->mutex);
-        verified_->keys.insert(
-            verified_key(files_[commit.file_index], commit.sequence));
-    }
-    commit.state.store(static_cast<std::uint8_t>(state),
-                       std::memory_order_release);
+    const detail::LoadState state = load();
+    state_slot.store(static_cast<std::uint8_t>(state),
+                     std::memory_order_release);
     return state_of(state);
+}
+
+}  // namespace
+
+detail::LoadStatus Snapshot::verify_commit(detail::Commit& commit) const {
+    return load_once(
+        commit.state, commit.mutex, commit.error, false,
+        [&]() -> detail::LoadState {
+            const DataFileReader& reader = files_[commit.file_index].reader;
+            dstd::Vector<std::size_t> extent_blocks;
+            dstd::Vector<std::size_t> big_blocks;
+            for (std::size_t block = 0; block < commit.blocks.size(); ++block) {
+                const detail::CommitExtent& held = commit.blocks[block];
+                if (held.listed != nullptr && !held.listed->segments.empty()) {
+                    extent_blocks.push_back(block);
+                } else {
+                    big_blocks.push_back(block);
+                }
+            }
+
+            // Every extent in one read, on this thread: the commit's lock is
+            // held, and a fork-join here could wait on a pool worker that waits
+            // on this lock. The stored bytes live only while the commit is
+            // checked.
+            dstd::Vector<ExtentRef> refs;
+            dstd::Vector<ExtentTarget> targets;
+            dstd::Vector<dstd::Vector<std::uint8_t>> stored(
+                commit.blocks.size());
+            dstd::Vector<std::uint8_t> bad(commit.blocks.size(), 0);
+            for (const std::size_t block : extent_blocks) {
+                refs.push_back(commit.blocks[block].ref);
+                targets.push_back({&stored[block], &bad[block]});
+            }
+            BlockReads reads;
+            bool any_bad = false;
+            dstd::Optional<dstd::Error> failure;
+            if (!refs.empty()) {
+                auto read = reader.read_extents(refs, targets);
+                if (!read) {
+                    failure = read.error();
+                } else {
+                    reads = *read;
+                    for (const std::size_t block : extent_blocks) {
+                        if (bad[block] != 0) any_bad = true;
+                    }
+                }
+            }
+            // A segment that cannot be read makes the whole commit Bad.
+            dstd::Vector<dstd::Optional<ExtentPages>> whole(
+                commit.blocks.size());
+            dstd::Vector<dstd::SharedPtr<const PageDict>> dicts(
+                commit.blocks.size());
+            if (!failure && !any_bad) {
+                for (const std::size_t block : extent_blocks) {
+                    const ByteView bytes = bytes_of(stored[block]);
+                    auto pages = ExtentPages::open(bytes);
+                    auto table = ExtentPages::open_table(bytes, bytes.size());
+                    if (!pages || !table) {
+                        any_bad = true;
+                        break;
+                    }
+                    auto dict =
+                        page_dict(files_[commit.file_index], pages->dict());
+                    if (!dict) {
+                        if (dict.error().is(dstd::Condition::Io)) {
+                            failure = dict.error();
+                        } else {
+                            any_bad = true;
+                        }
+                        break;
+                    }
+                    dicts[block] = std::move(*dict);
+                    whole[block] = std::move(*pages);
+                    detail::ExtentSlot& slot = commit.extent_slots[block];
+                    slot.ref = commit.blocks[block].ref;
+                    slot.pages = std::move(*table);
+                }
+            }
+            if (!failure && !any_bad) {
+                dstd::Vector<std::uint8_t> owned;
+                for (const dstd::UniquePtr<detail::LazyBlock>& block :
+                     commit.segment_blocks) {
+                    for (const detail::SegmentSlot& slot : block->segments) {
+                        if (slot.block >= whole.size() || !whole[slot.block]) {
+                            any_bad = true;
+                            break;
+                        }
+                        auto bytes = decode_covering(
+                            *whole[slot.block], slot.offset_in_extent,
+                            slot.length, bytes_of(stored[slot.block]), 0, owned,
+                            dicts[slot.block].get());
+                        if (!bytes || !SegmentView::open_index(*bytes)) {
+                            any_bad = true;
+                            break;
+                        }
+                    }
+                    if (any_bad) break;
+                }
+            }
+            for (const std::size_t block : big_blocks) {
+                if (failure) break;
+                // A big value run keeps no bytes here: only its crc matters,
+                // and its bytes are read again when a value is.
+                BlockReads block_reads;
+                auto verified =
+                    reader.verify_block(commit.blocks[block].ref, &block_reads);
+                reads.calls += block_reads.calls;
+                reads.bytes += block_reads.bytes;
+                if (verified) continue;
+                if (verified.error().is(dstd::Condition::Parse)) {
+                    any_bad = true;
+                } else {
+                    failure = verified.error();
+                }
+            }
+
+            detail::LoadState state = detail::LoadState::Good;
+            if (any_bad) {
+                state = detail::LoadState::Bad;
+            } else if (failure) {
+                state = detail::LoadState::Failed;
+                commit.error = *failure;
+            }
+            reads_->add(state == detail::LoadState::Failed ? 0 : 1,
+                        commit.blocks.size(), 0, reads);
+            if (state == detail::LoadState::Good && verified_) {
+                const std::lock_guard<std::mutex> held(verified_->mutex);
+                verified_->keys.insert(
+                    verified_key(files_[commit.file_index], commit.sequence));
+            }
+            return state;
+        });
 }
 
 detail::LoadStatus Snapshot::ensure_copy(const detail::CopyData& copy) const {
@@ -1846,40 +1862,27 @@ detail::LoadStatus Snapshot::ensure_copy(const detail::CopyData& copy) const {
 }
 
 detail::LoadStatus Snapshot::load_index(detail::Commit& commit) const {
-    const auto state_of = [&](detail::LoadState known) {
-        return detail::LoadStatus{known, known == detail::LoadState::Good
-                                             ? dstd::Error{}
-                                             : commit.index_error};
-    };
-    const auto known = static_cast<detail::LoadState>(
-        commit.index_state.load(std::memory_order_acquire));
-    if (known != detail::LoadState::Unknown) return state_of(known);
-
-    std::lock_guard<std::mutex> locked(commit.index_mutex);
-    const auto again = static_cast<detail::LoadState>(
-        commit.index_state.load(std::memory_order_acquire));
-    if (again != detail::LoadState::Unknown) return state_of(again);
-
-    BlockReads reads;
-    auto refs =
-        files_[commit.file_index].reader.read_commit(*commit.summary, &reads);
-    reads_->add_index(reads);
-    detail::LoadState state = detail::LoadState::Good;
-    if (!refs) {
-        commit.index_error = refs.error();
-        state = refs.error().is(dstd::Condition::Io) ? detail::LoadState::Failed
-                                                     : detail::LoadState::Bad;
-    } else {
-        commit.listed_refs = std::move(*refs);
-        dstd::Vector<const ExtentRefItem*> listed;
-        listed.reserve(commit.listed_refs.size());
-        for (const ExtentRefItem& ref : commit.listed_refs)
-            listed.push_back(&ref);
-        fill_commit(commit, std::move(listed));
-    }
-    commit.index_state.store(static_cast<std::uint8_t>(state),
-                             std::memory_order_release);
-    return state_of(state);
+    return load_once(commit.index_state, commit.index_mutex, commit.index_error,
+                     true, [&]() -> detail::LoadState {
+                         BlockReads reads;
+                         auto refs =
+                             files_[commit.file_index].reader.read_commit(
+                                 *commit.summary, &reads);
+                         reads_->add_index(reads);
+                         detail::LoadState state = detail::LoadState::Good;
+                         if (!refs) {
+                             commit.index_error = refs.error();
+                             state = state_of_error(refs.error());
+                         } else {
+                             commit.listed_refs = std::move(*refs);
+                             dstd::Vector<const ExtentRefItem*> listed;
+                             listed.reserve(commit.listed_refs.size());
+                             for (const ExtentRefItem& ref : commit.listed_refs)
+                                 listed.push_back(&ref);
+                             fill_commit(commit, std::move(listed));
+                         }
+                         return state;
+                     });
 }
 
 namespace {
@@ -1897,199 +1900,177 @@ dstd::Expected<void, dstd::Error> index_result(
 
 detail::LoadStatus Snapshot::load_block(const detail::FileData& file,
                                         detail::LazyBlock& block) const {
-    const auto state_of = [&](detail::LoadState known) {
-        return detail::LoadStatus{known, known == detail::LoadState::Failed
-                                             ? block.error
-                                             : dstd::Error{}};
-    };
-    const auto known = static_cast<detail::LoadState>(
-        block.state.load(std::memory_order_acquire));
-    if (known != detail::LoadState::Unknown) return state_of(known);
-
-    std::lock_guard<std::mutex> locked(block.mutex);
-    const auto again = static_cast<detail::LoadState>(
-        block.state.load(std::memory_order_acquire));
-    if (again != detail::LoadState::Unknown) return state_of(again);
-
-    BlockReads reads;
-    auto bytes = file.reader.read_block(block.handle, &reads);
-    reads_->add_metadata(reads);
-    detail::LoadState state = detail::LoadState::Good;
-    if (!bytes) {
-        block.error = bytes.error();
-        state = bytes.error().is(dstd::Condition::Io)
-                    ? detail::LoadState::Failed
-                    : detail::LoadState::Bad;
-    } else {
-        block.bytes = std::move(*bytes);
-        const ByteView body = bytes_of(block.bytes);
-        switch (block.kind) {
-            case detail::BlockKind::Leaf: {
-                auto directory = ScopeDirectory::open(body);
-                if (!directory) {
-                    state = detail::LoadState::Bad;
-                    break;
-                }
-                auto groups = dstd::make_unique<detail::GroupSlots>();
-                groups->assign(directory->size());
-                block.directory =
-                    dstd::make_unique<ScopeDirectory>(std::move(*directory));
-                block.groups = std::move(groups);
-                break;
-            }
-            case detail::BlockKind::Middle: {
-                auto table = SlotTable::open(body);
-                if (!table) {
-                    state = detail::LoadState::Bad;
-                    break;
-                }
-                const std::uint32_t below = block.levels - 1;
-                for (std::size_t i = 0; i < table->size(); ++i) {
-                    BlockHandle handle;
-                    std::size_t at = 0;
-                    const ByteView payload = table->payload(i);
-                    if (!read_block_handle(payload, at, handle) ||
-                        at != payload.size()) {
-                        state = detail::LoadState::Bad;
-                        break;
-                    }
-                    auto child = dstd::make_unique<detail::LazyBlock>();
-                    child->handle = handle;
-                    child->levels = below;
-                    child->kind = below == 1 ? detail::BlockKind::Leaf
-                                             : detail::BlockKind::Middle;
-                    block.children.push_back(std::move(child));
-                }
-                if (state != detail::LoadState::Good) {
-                    block.children.clear();
-                    break;
-                }
-                block.separators = *table;
-                break;
-            }
-            case detail::BlockKind::Segments: {
-                struct Raw {
-                    ExtentRef extent;
-                    std::uint64_t sequence = 0;
-                    std::uint32_t extent_index = 0;
-                    std::uint32_t offset_in_extent = 0;
-                    std::uint32_t length = 0;
-                    std::uint64_t entry_count = 0;
-                    std::uint64_t ordinal = 0;
-                    std::size_t first_at = 0;
-                    std::size_t first_size = 0;
-                    std::size_t last_at = 0;
-                    std::size_t last_size = 0;
-                };
-                if (body.size() < 4) {
-                    state = detail::LoadState::Bad;
-                    break;
-                }
-                const std::uint64_t count = read_u32_le(
-                    reinterpret_cast<const std::uint8_t*>(body.data()));
-                std::size_t at = 4;
-                const std::uint8_t* data =
-                    reinterpret_cast<const std::uint8_t*>(body.data());
-                if (count > (body.size() - 4) / 52) {
-                    state = detail::LoadState::Bad;
-                    break;
-                }
-                dstd::Vector<Raw> raws;
-                raws.reserve(static_cast<std::size_t>(count));
-                for (std::uint64_t i = 0; i < count; ++i) {
-                    if (at + 52 > body.size()) {
-                        state = detail::LoadState::Bad;
-                        break;
-                    }
-                    Raw raw;
-                    raw.extent_index = read_u32_le(data + at);
-                    raw.sequence = read_u64_le(data + at + 4);
-                    raw.extent.offset = read_u64_le(data + at + 12);
-                    raw.extent.length = read_u32_le(data + at + 20);
-                    raw.extent.crc = read_u32_le(data + at + 24);
-                    raw.offset_in_extent = read_u32_le(data + at + 28);
-                    raw.length = read_u32_le(data + at + 32);
-                    raw.entry_count = read_u64_le(data + at + 36);
-                    raw.ordinal = read_u64_le(data + at + 44);
-                    at += 52;
-                    for (std::size_t k = 0; k < 2; ++k) {
-                        auto length = decode_varint(body, at);
-                        if (!length || *length > body.size() - at) {
+    return load_once(
+        block.state, block.mutex, block.error, false,
+        [&]() -> detail::LoadState {
+            BlockReads reads;
+            auto bytes = file.reader.read_block(block.handle, &reads);
+            reads_->add_metadata(reads);
+            detail::LoadState state = detail::LoadState::Good;
+            if (!bytes) {
+                block.error = bytes.error();
+                state = state_of_error(bytes.error());
+            } else {
+                block.bytes = std::move(*bytes);
+                const ByteView body = bytes_of(block.bytes);
+                switch (block.kind) {
+                    case detail::BlockKind::Leaf: {
+                        auto directory = ScopeDirectory::open(body);
+                        if (!directory) {
                             state = detail::LoadState::Bad;
                             break;
                         }
-                        if (k == 0) {
-                            raw.first_at = at;
-                            raw.first_size = static_cast<std::size_t>(*length);
-                        } else {
-                            raw.last_at = at;
-                            raw.last_size = static_cast<std::size_t>(*length);
-                        }
-                        at += static_cast<std::size_t>(*length);
+                        auto groups = dstd::make_unique<detail::GroupSlots>();
+                        groups->assign(directory->size());
+                        block.directory = dstd::make_unique<ScopeDirectory>(
+                            std::move(*directory));
+                        block.groups = std::move(groups);
+                        break;
                     }
-                    if (state != detail::LoadState::Good) break;
-                    raws.push_back(raw);
-                }
-                if (state != detail::LoadState::Good || at != body.size()) {
-                    state = detail::LoadState::Bad;
-                    break;
-                }
-                for (std::size_t i = 1; i < raws.size(); ++i) {
-                    if (raws[i].sequence < raws[i - 1U].sequence) {
-                        state = detail::LoadState::Bad;
+                    case detail::BlockKind::Middle: {
+                        auto table = SlotTable::open(body);
+                        if (!table) {
+                            state = detail::LoadState::Bad;
+                            break;
+                        }
+                        const std::uint32_t below = block.levels - 1;
+                        for (std::size_t i = 0; i < table->size(); ++i) {
+                            BlockHandle handle;
+                            std::size_t at = 0;
+                            const ByteView payload = table->payload(i);
+                            if (!read_block_handle(payload, at, handle) ||
+                                at != payload.size()) {
+                                state = detail::LoadState::Bad;
+                                break;
+                            }
+                            auto child = dstd::make_unique<detail::LazyBlock>();
+                            child->handle = handle;
+                            child->levels = below;
+                            child->kind = below == 1
+                                              ? detail::BlockKind::Leaf
+                                              : detail::BlockKind::Middle;
+                            block.children.push_back(std::move(child));
+                        }
+                        if (state != detail::LoadState::Good) {
+                            block.children.clear();
+                            break;
+                        }
+                        block.separators = *table;
+                        break;
+                    }
+                    case detail::BlockKind::Segments: {
+                        struct Raw {
+                            ExtentRef extent;
+                            std::uint64_t sequence = 0;
+                            std::uint32_t extent_index = 0;
+                            std::uint32_t offset_in_extent = 0;
+                            std::uint32_t length = 0;
+                            std::uint64_t entry_count = 0;
+                            std::uint64_t ordinal = 0;
+                            std::size_t first_at = 0;
+                            std::size_t first_size = 0;
+                            std::size_t last_at = 0;
+                            std::size_t last_size = 0;
+                        };
+                        if (body.size() < 4) {
+                            state = detail::LoadState::Bad;
+                            break;
+                        }
+                        const std::uint64_t count = read_u32_le(
+                            reinterpret_cast<const std::uint8_t*>(body.data()));
+                        std::size_t at = 4;
+                        const std::uint8_t* data =
+                            reinterpret_cast<const std::uint8_t*>(body.data());
+                        if (count > (body.size() - 4) / 52) {
+                            state = detail::LoadState::Bad;
+                            break;
+                        }
+                        dstd::Vector<Raw> raws;
+                        raws.reserve(static_cast<std::size_t>(count));
+                        for (std::uint64_t i = 0; i < count; ++i) {
+                            if (at + 52 > body.size()) {
+                                state = detail::LoadState::Bad;
+                                break;
+                            }
+                            Raw raw;
+                            raw.extent_index = read_u32_le(data + at);
+                            raw.sequence = read_u64_le(data + at + 4);
+                            raw.extent.offset = read_u64_le(data + at + 12);
+                            raw.extent.length = read_u32_le(data + at + 20);
+                            raw.extent.crc = read_u32_le(data + at + 24);
+                            raw.offset_in_extent = read_u32_le(data + at + 28);
+                            raw.length = read_u32_le(data + at + 32);
+                            raw.entry_count = read_u64_le(data + at + 36);
+                            raw.ordinal = read_u64_le(data + at + 44);
+                            at += 52;
+                            for (std::size_t k = 0; k < 2; ++k) {
+                                auto length = decode_varint(body, at);
+                                if (!length || *length > body.size() - at) {
+                                    state = detail::LoadState::Bad;
+                                    break;
+                                }
+                                if (k == 0) {
+                                    raw.first_at = at;
+                                    raw.first_size =
+                                        static_cast<std::size_t>(*length);
+                                } else {
+                                    raw.last_at = at;
+                                    raw.last_size =
+                                        static_cast<std::size_t>(*length);
+                                }
+                                at += static_cast<std::size_t>(*length);
+                            }
+                            if (state != detail::LoadState::Good) break;
+                            raws.push_back(raw);
+                        }
+                        if (state != detail::LoadState::Good ||
+                            at != body.size()) {
+                            state = detail::LoadState::Bad;
+                            break;
+                        }
+                        for (std::size_t i = 1; i < raws.size(); ++i) {
+                            if (raws[i].sequence < raws[i - 1U].sequence) {
+                                state = detail::LoadState::Bad;
+                                break;
+                            }
+                        }
+                        if (state != detail::LoadState::Good) break;
+                        block.segments =
+                            dstd::Vector<detail::SegmentSlot>(raws.size());
+                        for (std::size_t i = 0; i < raws.size(); ++i) {
+                            detail::SegmentSlot& slot = block.segments[i];
+                            slot.extent = raws[i].extent;
+                            slot.sequence = raws[i].sequence;
+                            slot.extent_index = raws[i].extent_index;
+                            slot.offset_in_extent = raws[i].offset_in_extent;
+                            slot.length = raws[i].length;
+                            slot.entry_count = raws[i].entry_count;
+                            slot.ordinal = raws[i].ordinal;
+                            slot.first_key = body.subspan(raws[i].first_at,
+                                                          raws[i].first_size);
+                            slot.last_key = body.subspan(raws[i].last_at,
+                                                         raws[i].last_size);
+                        }
                         break;
                     }
                 }
-                if (state != detail::LoadState::Good) break;
-                block.segments = dstd::Vector<detail::SegmentSlot>(raws.size());
-                for (std::size_t i = 0; i < raws.size(); ++i) {
-                    detail::SegmentSlot& slot = block.segments[i];
-                    slot.extent = raws[i].extent;
-                    slot.sequence = raws[i].sequence;
-                    slot.extent_index = raws[i].extent_index;
-                    slot.offset_in_extent = raws[i].offset_in_extent;
-                    slot.length = raws[i].length;
-                    slot.entry_count = raws[i].entry_count;
-                    slot.ordinal = raws[i].ordinal;
-                    slot.first_key =
-                        body.subspan(raws[i].first_at, raws[i].first_size);
-                    slot.last_key =
-                        body.subspan(raws[i].last_at, raws[i].last_size);
-                }
-                break;
             }
-        }
-    }
-    block.state.store(static_cast<std::uint8_t>(state),
-                      std::memory_order_release);
-    return state_of(state);
+            return state;
+        });
 }
 
 detail::LoadStatus Snapshot::load_extent(detail::Commit& commit,
                                          std::size_t block) const {
     detail::ExtentSlot& slot = commit.extent_slots[block];
-    const auto state_of = [&](detail::LoadState known) {
-        return detail::LoadStatus{known, known == detail::LoadState::Failed
-                                             ? slot.error
-                                             : dstd::Error{}};
-    };
-    const auto known = static_cast<detail::LoadState>(
-        slot.state.load(std::memory_order_acquire));
-    if (known != detail::LoadState::Unknown) return state_of(known);
-
-    std::lock_guard<std::mutex> locked(slot.mutex);
-    const auto again = static_cast<detail::LoadState>(
-        slot.state.load(std::memory_order_acquire));
-    if (again != detail::LoadState::Unknown) return state_of(again);
-
-    BlockReads reads;
-    const detail::FileData& file = files_[commit.file_index];
-    const detail::LoadState state =
-        read_table(file.reader, commit.blocks[block].ref, slot, reads);
-    reads_->add(0, 1, 0, reads);
-    slot.state.store(static_cast<std::uint8_t>(state),
-                     std::memory_order_release);
-    return state_of(state);
+    return load_once(
+        slot.state, slot.mutex, slot.error, false, [&]() -> detail::LoadState {
+            BlockReads reads;
+            const detail::FileData& file = files_[commit.file_index];
+            const detail::LoadState state =
+                read_table(file.reader, commit.blocks[block].ref, slot, reads);
+            reads_->add(0, 1, 0, reads);
+            return state;
+        });
 }
 
 detail::LoadStatus Snapshot::load_extent(const detail::FileData& file,
@@ -2099,26 +2080,14 @@ detail::LoadStatus Snapshot::load_extent(const detail::FileData& file,
         return detail::LoadStatus{detail::LoadState::Bad, dstd::Error{}};
     }
     detail::ExtentSlot& slot = file.extent_slots.slot(extent_index);
-    const auto state_of = [&](detail::LoadState known) {
-        return detail::LoadStatus{known, known == detail::LoadState::Failed
-                                             ? slot.error
-                                             : dstd::Error{}};
-    };
-    const auto known = static_cast<detail::LoadState>(
-        slot.state.load(std::memory_order_acquire));
-    if (known != detail::LoadState::Unknown) return state_of(known);
-
-    std::lock_guard<std::mutex> locked(slot.mutex);
-    const auto again = static_cast<detail::LoadState>(
-        slot.state.load(std::memory_order_acquire));
-    if (again != detail::LoadState::Unknown) return state_of(again);
-
-    BlockReads reads;
-    const detail::LoadState state = read_table(file.reader, ref, slot, reads);
-    reads_->add(0, 1, 0, reads);
-    slot.state.store(static_cast<std::uint8_t>(state),
-                     std::memory_order_release);
-    return state_of(state);
+    return load_once(slot.state, slot.mutex, slot.error, false,
+                     [&]() -> detail::LoadState {
+                         BlockReads reads;
+                         const detail::LoadState state =
+                             read_table(file.reader, ref, slot, reads);
+                         reads_->add(0, 1, 0, reads);
+                         return state;
+                     });
 }
 
 dstd::Expected<dstd::SharedPtr<const PageDict>, dstd::Error>
@@ -2295,9 +2264,9 @@ dstd::Expected<ByteView, dstd::Error> Snapshot::read_head(
     return ByteView{};
 }
 
-dstd::Expected<dstd::UniquePtr<detail::SegmentBody>, dstd::Error>
-Snapshot::open_segment(const detail::FileData& file, detail::LazyBlock& block,
-                       std::size_t index, ByteView begin, ByteView end) const {
+dstd::Expected<Snapshot::SegmentPlace, dstd::Error> Snapshot::segment_place(
+    const detail::FileData& file, detail::LazyBlock& block,
+    std::size_t index) const {
     if (index >= block.segments.size()) return bad_extent_error();
     const detail::SegmentSlot& slot = block.segments[index];
     auto loaded = loaded_extent(file, block, index);
@@ -2309,26 +2278,51 @@ Snapshot::open_segment(const detail::FileData& file, detail::LazyBlock& block,
         slot.length > pages.raw_size() - slot.offset_in_extent) {
         return bad_extent_error();
     }
+    return SegmentPlace{&slot, &extent};
+}
+
+dstd::Expected<dstd::ByteView, dstd::Error> Snapshot::segment_head(
+    const detail::FileData& file, const SegmentPlace& place,
+    std::size_t whole_pages, detail::PageHold& hold) const {
+    const detail::SegmentSlot& slot = *place.slot;
+    const auto covered =
+        place.extent->pages->covering(slot.offset_in_extent, slot.length);
+    if (covered.first >= covered.second) return bad_extent_error();
+    if (covered.second - covered.first <= whole_pages) return ByteView{};
+    return read_head(file, *place.extent, slot, covered.first, covered.second,
+                     hold);
+}
+
+dstd::Expected<SegmentView, dstd::Error> Snapshot::open_whole_segment(
+    const detail::FileData& file, const SegmentPlace& place,
+    detail::PageHold& hold) const {
+    auto bytes = read_raw(file, *place.extent, place.slot->offset_in_extent,
+                          place.slot->length, hold);
+    if (!bytes) return dstd::Unexpected<dstd::Error>(bytes.error());
+    auto opened = SegmentView::open_index(*bytes);
+    if (!opened) return bad_extent_error();
+    return std::move(*opened);
+}
+
+dstd::Expected<dstd::UniquePtr<detail::SegmentBody>, dstd::Error>
+Snapshot::open_segment(const detail::FileData& file, detail::LazyBlock& block,
+                       std::size_t index, ByteView begin, ByteView end) const {
+    const auto place = segment_place(file, block, index);
+    if (!place) return dstd::Unexpected<dstd::Error>(place.error());
     const auto whole = [&]()
         -> dstd::Expected<dstd::UniquePtr<detail::SegmentBody>, dstd::Error> {
         detail::PageHold hold;
-        auto bytes =
-            read_raw(file, extent, slot.offset_in_extent, slot.length, hold);
-        if (!bytes) return dstd::Unexpected<dstd::Error>(bytes.error());
-        auto opened = SegmentView::open_index(*bytes);
-        if (!opened) return bad_extent_error();
+        auto opened = open_whole_segment(file, *place, hold);
+        if (!opened) return dstd::Unexpected<dstd::Error>(opened.error());
         return dstd::make_unique<detail::SegmentBody>(std::move(hold),
                                                       std::move(*opened));
     };
+    const detail::SegmentSlot& slot = *place->slot;
+    const detail::ExtentSlot& extent = *place->extent;
     // A segment of many pages is decoded only where the range can lie, since
     // every scope of a file can share it.
-    const auto covered = pages.covering(slot.offset_in_extent, slot.length);
-    if (covered.first >= covered.second) return bad_extent_error();
-    if (covered.second - covered.first <= 2) return whole();
-
     detail::PageHold head_hold;
-    auto head =
-        read_head(file, extent, slot, covered.first, covered.second, head_hold);
+    auto head = segment_head(file, *place, 2, head_hold);
     if (!head) return dstd::Unexpected<dstd::Error>(head.error());
     if (head->empty()) return whole();
     auto opened = SegmentView::open_head(*head, slot.length);
@@ -2349,33 +2343,18 @@ dstd::Expected<dstd::Optional<SegmentView::Entry>, dstd::Error>
 Snapshot::find_in_segment(const detail::FileData& file,
                           detail::LazyBlock& block, std::size_t index,
                           ByteView key, detail::PageHold& holder) const {
-    if (index >= block.segments.size()) return bad_extent_error();
-    const detail::SegmentSlot& slot = block.segments[index];
-    auto loaded = loaded_extent(file, block, index);
-    if (!loaded) return dstd::Unexpected<dstd::Error>(loaded.error());
-    const detail::ExtentSlot& extent = **loaded;
-    if (!extent.pages.has_value()) return bad_extent_error();
-    const ExtentPages& pages = *extent.pages;
-    if (slot.offset_in_extent > pages.raw_size() ||
-        slot.length > pages.raw_size() - slot.offset_in_extent) {
-        return bad_extent_error();
-    }
+    const auto place = segment_place(file, block, index);
+    if (!place) return dstd::Unexpected<dstd::Error>(place.error());
     const auto whole = [&]()
         -> dstd::Expected<dstd::Optional<SegmentView::Entry>, dstd::Error> {
-        auto bytes =
-            read_raw(file, extent, slot.offset_in_extent, slot.length, holder);
-        if (!bytes) return dstd::Unexpected<dstd::Error>(bytes.error());
-        auto view = SegmentView::open_index(*bytes);
-        if (!view) return bad_extent_error();
+        auto view = open_whole_segment(file, *place, holder);
+        if (!view) return dstd::Unexpected<dstd::Error>(view.error());
         return view->find(key);
     };
-    const auto covered = pages.covering(slot.offset_in_extent, slot.length);
-    if (covered.first >= covered.second) return bad_extent_error();
-    if (covered.second - covered.first == 1) return whole();
-
+    const detail::SegmentSlot& slot = *place->slot;
+    const detail::ExtentSlot& extent = *place->extent;
     detail::PageHold head_hold;
-    auto head =
-        read_head(file, extent, slot, covered.first, covered.second, head_hold);
+    auto head = segment_head(file, *place, 1, head_hold);
     if (!head) return dstd::Unexpected<dstd::Error>(head.error());
     if (head->empty()) return whole();
     auto granule = SegmentView::find_granule(*head, slot.length, key);
@@ -3123,43 +3102,25 @@ dstd::Expected<dstd::Vector<NamespaceDecl>, dstd::Error> Snapshot::namespaces()
 dstd::Expected<dstd::Vector<ScopeKey>, dstd::Error> Snapshot::namespace_scopes(
     const NamespaceSpec& spec) const {
     dstd::Vector<ScopeKey> scopes;
-    dstd::Optional<dstd::Error> failure;
     for (const detail::FileData& file : files_) {
-        const auto walk = [&](const detail::LazyBlock& node,
-                              std::uint32_t level, auto&& self) -> void {
-            if (failure) return;
-            detail::LazyBlock& block = const_cast<detail::LazyBlock&>(node);
-            const detail::LoadStatus status = load_block(file, block);
-            if (status.state != detail::LoadState::Good) {
-                failure = status.state == detail::LoadState::Failed
-                              ? status.error
-                              : dstd::Error(dstd::Condition::Parse);
-                return;
-            }
-            if (level > 1) {
-                for (const dstd::UniquePtr<detail::LazyBlock>& child :
-                     node.children) {
-                    self(*child, level - 1, self);
-                }
-                return;
-            }
-            const auto [first, last] =
-                node.directory->namespace_range(spec.name, spec.format_version);
-            for (std::size_t index = first; index < last; ++index) {
-                auto key = node.directory->key(index);
+        auto walked = walk_directory(
+            file,
+            [&spec](const ScopeDirectory& directory) {
+                return directory.namespace_range(spec.name,
+                                                 spec.format_version);
+            },
+            [&scopes](const ScopeDirectory& directory,
+                      std::size_t index) -> dstd::Expected<void, dstd::Error> {
+                auto key = directory.key(index);
                 if (!key) {
-                    failure = dstd::Error(dstd::Condition::Parse);
-                    return;
+                    return dstd::Unexpected<dstd::Error>(
+                        dstd::Error(dstd::Condition::Parse));
                 }
                 scopes.push_back(scope_of(*key));
-            }
-        };
-        if (file.directory_levels == 0) continue;
-        for (const dstd::UniquePtr<detail::LazyBlock>& root : file.roots) {
-            walk(*root, file.directory_levels, walk);
-        }
+                return {};
+            });
+        if (!walked) return dstd::Unexpected<dstd::Error>(walked.error());
     }
-    if (failure) return dstd::Unexpected<dstd::Error>(*failure);
     std::sort(scopes.begin(), scopes.end(),
               [](const ScopeKey& a, const ScopeKey& b) {
                   return compare_scopes(a, b) < 0;

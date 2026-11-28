@@ -58,12 +58,8 @@ class TreeTableFormatter {
     const char* branch_cont() const;
     const char* branch_none() const;
 
-    const char* color_red() const;
-    const char* color_green() const;
-    const char* color_yellow() const;
-    const char* color_bold() const;
-    const char* color_dim() const;
-    const char* color_reset() const;
+    enum class Color { Red, Green, Yellow, Bold, Dim, Reset };
+    const char* color(Color c) const;
 
     dstd::String format_value(double value, dstd::StringView metric) const;
     dstd::String format_delta(double delta, dstd::StringView metric) const;

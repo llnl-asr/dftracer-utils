@@ -34,6 +34,22 @@ struct Line {
     std::size_t size() const { return content.size(); }
 };
 
+/// True when the 1-based line `number` is in `first..last`; 0 leaves that
+/// bound open.
+inline bool is_line_in_range(std::size_t number, std::size_t first,
+                             std::size_t last) {
+    return (first == 0 || number >= first) && (last == 0 || number <= last);
+}
+
+/// The line that ends at `tail`: `tail` itself, or joined onto `carry`, the
+/// text before a chunk boundary, when `carry` holds any.
+inline dstd::StringView complete_line(dstd::String& carry,
+                                      dstd::StringView tail) {
+    if (carry.empty()) return tail;
+    carry.append(tail);
+    return carry;
+}
+
 }  // namespace dftracer::utils::fileio::lines
 
 #endif  // DFTRACER_UTILS_FILEIO_LINES_LINE_TYPES_H

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/trace/index/extensions/plugin_columns.h>
 #include <dftracer/utils/trace/views/fold_event.h>
@@ -15,13 +16,6 @@ namespace {
 constexpr std::uint32_t NO_ID = dftracer::utils::dstd::StringIntern::NO_ID;
 constexpr std::uint64_t INT64_TOP =
     static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
-
-dstd::Vector<std::uint8_t> bitmap(dstd::Span<const std::uint8_t> valid) {
-    dstd::Vector<std::uint8_t> out((valid.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < valid.size(); ++i)
-        if (valid[i]) out[i / 8] |= static_cast<std::uint8_t>(1U << (i % 8));
-    return out;
-}
 
 bool has_nulls(dstd::Span<const std::uint8_t> valid) {
     for (std::uint8_t v : valid)
@@ -163,7 +157,7 @@ PluginColumns::Taken PluginColumns::take() {
             const auto n = static_cast<std::int64_t>(rows_);
             const bool nulls = has_nulls({a.valid.data(), a.valid.size()});
             dstd::Vector<std::uint8_t> bits;
-            if (nulls) bits = bitmap({a.valid.data(), a.valid.size()});
+            if (nulls) bits = dataframe::bitmap_of(a.valid);
             const std::uint8_t* validity = nulls ? bits.data() : nullptr;
             if (kind == Kind::String) {
                 dstd::Vector<dstd::StringView> views(rows_);

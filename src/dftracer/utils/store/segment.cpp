@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/store/segment.h>
 #include <dftracer/utils/store/varint.h>
 
@@ -21,34 +22,9 @@ constexpr std::size_t HEADER_BYTES = 20;
 constexpr std::size_t MIN_GRANULE_INDEX_BYTES = 9;
 constexpr std::array<std::uint8_t, 4> SEGMENT_MAGIC = {'S', 'E', 'C', 'T'};
 
-dstd::Unexpected<dstd::Error> parse_error() {
-    return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Parse));
-}
-
-dstd::Unexpected<dstd::Error> invalid_error() {
-    return dstd::Unexpected<dstd::Error>(
-        dstd::Error(dstd::Condition::InvalidArgument));
-}
-
-int compare_bytes(dstd::ByteView a, dstd::ByteView b) {
-    const std::size_t common = a.size() < b.size() ? a.size() : b.size();
-    if (common != 0) {
-        const int cmp = std::memcmp(a.data(), b.data(), common);
-        if (cmp != 0) return cmp;
-    }
-    if (a.size() < b.size()) return -1;
-    if (a.size() > b.size()) return 1;
-    return 0;
-}
-
-const std::uint8_t* byte_data(dstd::ByteView bytes) {
-    return reinterpret_cast<const std::uint8_t*>(bytes.data());
-}
-
-void append_bytes(dstd::Vector<std::uint8_t>& out, dstd::ByteView bytes) {
-    if (bytes.empty()) return;
-    const auto* begin = byte_data(bytes);
-    out.insert(out.end(), begin, begin + bytes.size());
+bool read_granule(ByteCursor& cursor, std::uint32_t& offset,
+                  std::uint32_t& length, dstd::ByteView& first_key) {
+    return cursor.u32(offset) && cursor.u32(length) && cursor.bytes(first_key);
 }
 
 dstd::ByteView vector_view(dstd::Span<const std::uint8_t> bytes,
@@ -71,7 +47,7 @@ std::size_t encoded_entry_size(dstd::ByteView key, dstd::ByteView value) {
 
 bool SegmentView::parse_entry(dstd::ByteView bytes, std::size_t& at,
                               std::size_t end, Entry& out) {
-    const auto* data = byte_data(bytes);
+    const auto* data = data_of(bytes);
 
     const auto key_size = decode_varint(bytes, at);
     if (!key_size || at > end) return false;
@@ -326,7 +302,7 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> SegmentBuilder::seal(
 dstd::Expected<SegmentView, dstd::Error> SegmentView::open_index(
     dstd::ByteView bytes) {
     if (bytes.size() < HEADER_BYTES) return parse_error();
-    const auto* data = byte_data(bytes);
+    const auto* data = data_of(bytes);
     if (std::memcmp(data, SEGMENT_MAGIC.data(), SEGMENT_MAGIC.size()) != 0) {
         return parse_error();
     }
@@ -349,24 +325,17 @@ dstd::Expected<SegmentView, dstd::Error> SegmentView::open_index(
         return parse_error();
     }
 
-    std::size_t at = HEADER_BYTES;
+    ByteCursor cursor(bytes);
+    cursor.position() = HEADER_BYTES;
     dstd::Vector<Granule> granules;
     granules.reserve(granule_count);
     for (std::uint32_t i = 0; i < granule_count; ++i) {
-        if (bytes.size() - at < 8U) return parse_error();
-        const std::uint32_t offset =
-            dftracer::utils::dstd::read_u32_le(data + at);
-        at += 4U;
-        const std::uint32_t length =
-            dftracer::utils::dstd::read_u32_le(data + at);
-        at += 4U;
-
-        const auto key_size = decode_varint(bytes, at);
-        if (!key_size || at > bytes.size()) return parse_error();
-        if (*key_size > bytes.size() - at) return parse_error();
-        const dstd::ByteView first_key = {data + at,
-                                          static_cast<std::size_t>(*key_size)};
-        at += static_cast<std::size_t>(*key_size);
+        std::uint32_t offset = 0;
+        std::uint32_t length = 0;
+        dstd::ByteView first_key;
+        if (!read_granule(cursor, offset, length, first_key)) {
+            return parse_error();
+        }
 
         if (offset > bytes.size() || length > bytes.size() - offset) {
             return parse_error();
@@ -386,7 +355,7 @@ dstd::Expected<SegmentView, dstd::Error> SegmentView::open_index(
     }
     if (entry_count == 0 || granule_count == 0) return parse_error();
 
-    std::size_t expected_offset = at;
+    std::size_t expected_offset = cursor.position();
     for (const Granule& granule : granules) {
         if (granule.offset != expected_offset || granule.length == 0) {
             return parse_error();
@@ -458,7 +427,7 @@ SegmentView::GranuleSpan SegmentView::granule(std::size_t i) const {
 
 std::uint32_t SegmentView::head_size(dstd::ByteView prefix) {
     if (prefix.size() < HEADER_BYTES) return 0;
-    const auto* data = byte_data(prefix);
+    const auto* data = data_of(prefix);
     if (std::memcmp(data, SEGMENT_MAGIC.data(), SEGMENT_MAGIC.size()) != 0) {
         return 0;
     }
@@ -483,7 +452,7 @@ dstd::Expected<dstd::Optional<SegmentView::GranuleSpan>, dstd::Error>
 SegmentView::find_granule(dstd::ByteView head, std::uint32_t segment_size,
                           dstd::ByteView key) {
     if (head.size() < HEADER_BYTES) return parse_error();
-    const auto* data = byte_data(head);
+    const auto* data = data_of(head);
     if (std::memcmp(data, SEGMENT_MAGIC.data(), SEGMENT_MAGIC.size()) != 0) {
         return parse_error();
     }
@@ -496,25 +465,20 @@ SegmentView::find_granule(dstd::ByteView head, std::uint32_t segment_size,
     const std::uint32_t granule_count =
         dftracer::utils::dstd::read_u32_le(data + 12U);
 
-    std::size_t at = HEADER_BYTES;
+    ByteCursor cursor(head);
+    cursor.position() = HEADER_BYTES;
     std::uint32_t first_offset = 0;
     std::uint32_t expected_offset = 0;
     dstd::ByteView previous_first;
     bool have_previous = false;
     dstd::Optional<GranuleSpan> found;
     for (std::uint32_t i = 0; i < granule_count; ++i) {
-        if (head.size() - at < 8U) return parse_error();
-        const std::uint32_t offset =
-            dftracer::utils::dstd::read_u32_le(data + at);
-        const std::uint32_t length =
-            dftracer::utils::dstd::read_u32_le(data + at + 4U);
-        at += 8U;
-        const auto key_size = decode_varint(head, at);
-        if (!key_size || at > head.size()) return parse_error();
-        if (*key_size > head.size() - at) return parse_error();
-        const dstd::ByteView first_key = {data + at,
-                                          static_cast<std::size_t>(*key_size)};
-        at += static_cast<std::size_t>(*key_size);
+        std::uint32_t offset = 0;
+        std::uint32_t length = 0;
+        dstd::ByteView first_key;
+        if (!read_granule(cursor, offset, length, first_key)) {
+            return parse_error();
+        }
 
         if (i == 0) first_offset = offset;
         if (length == 0 || offset > segment_size ||
@@ -532,15 +496,16 @@ SegmentView::find_granule(dstd::ByteView head, std::uint32_t segment_size,
             found = GranuleSpan{offset, length};
         }
     }
-    if (at != head.size()) return parse_error();
-    if (granule_count != 0 && first_offset != at) return parse_error();
+    if (cursor.position() != head.size()) return parse_error();
+    if (granule_count != 0 && first_offset != cursor.position())
+        return parse_error();
     return found;
 }
 
 dstd::Expected<SegmentView, dstd::Error> SegmentView::open_head(
     dstd::ByteView head, std::uint32_t segment_size) {
     if (head.size() < HEADER_BYTES) return parse_error();
-    const auto* data = byte_data(head);
+    const auto* data = data_of(head);
     if (std::memcmp(data, SEGMENT_MAGIC.data(), SEGMENT_MAGIC.size()) != 0) {
         return parse_error();
     }
@@ -561,23 +526,18 @@ dstd::Expected<SegmentView, dstd::Error> SegmentView::open_head(
         return parse_error();
     }
 
-    std::size_t at = HEADER_BYTES;
+    ByteCursor cursor(head);
+    cursor.position() = HEADER_BYTES;
     dstd::Vector<Granule> granules;
     granules.reserve(granule_count);
     std::size_t expected_offset = 0;
     for (std::uint32_t i = 0; i < granule_count; ++i) {
-        if (head.size() - at < 8U) return parse_error();
-        const std::uint32_t offset =
-            dftracer::utils::dstd::read_u32_le(data + at);
-        const std::uint32_t length =
-            dftracer::utils::dstd::read_u32_le(data + at + 4U);
-        at += 8U;
-        const auto key_size = decode_varint(head, at);
-        if (!key_size || at > head.size()) return parse_error();
-        if (*key_size > head.size() - at) return parse_error();
-        const dstd::ByteView first_key = {data + at,
-                                          static_cast<std::size_t>(*key_size)};
-        at += static_cast<std::size_t>(*key_size);
+        std::uint32_t offset = 0;
+        std::uint32_t length = 0;
+        dstd::ByteView first_key;
+        if (!read_granule(cursor, offset, length, first_key)) {
+            return parse_error();
+        }
 
         if (length == 0 || offset > segment_size ||
             length > segment_size - offset) {
@@ -591,8 +551,8 @@ dstd::Expected<SegmentView, dstd::Error> SegmentView::open_head(
         expected_offset = static_cast<std::size_t>(offset) + length;
         granules.push_back({offset, length, first_key});
     }
-    if (at != head.size()) return parse_error();
-    if (!granules.empty() && granules.front().offset != at) {
+    if (cursor.position() != head.size()) return parse_error();
+    if (!granules.empty() && granules.front().offset != cursor.position()) {
         return parse_error();
     }
     return SegmentView(dstd::ByteView{}, std::move(granules), entry_count);
@@ -702,7 +662,7 @@ SegmentView::Cursor SegmentView::lower_bound(dstd::ByteView key) const {
     }
     const std::uint32_t granule = low == 0 ? 0 : low - 1U;
     const Granule& selected = granules_[granule];
-    const auto* data = byte_data(bytes_);
+    const auto* data = data_of(bytes_);
     std::size_t at = selected.offset;
     const std::size_t granule_end = selected.offset + selected.length;
     while (at < granule_end) {
@@ -734,7 +694,7 @@ SegmentView::Cursor::Cursor(const SegmentView* view, std::uint32_t granule,
                             const std::uint8_t* position)
     : view_(view), granule_(granule), position_(position) {
     if (granule_ < static_cast<std::uint32_t>(view_->granules_.size())) {
-        const auto* data = byte_data(view_->bytes_);
+        const auto* data = data_of(view_->bytes_);
         const Granule& selected = view_->granules_[granule_];
         position_ = position == nullptr ? data + selected.offset : position;
         granule_end_ = data + selected.offset + selected.length;
@@ -749,7 +709,7 @@ bool SegmentView::Cursor::at_end() const {
 SegmentView::Entry SegmentView::Cursor::entry() const {
     Entry out;
     if (at_end()) return out;
-    const auto* data = byte_data(view_->bytes_);
+    const auto* data = data_of(view_->bytes_);
     std::size_t at = static_cast<std::size_t>(position_ - data);
     const std::size_t end = static_cast<std::size_t>(granule_end_ - data);
     if (!parse_entry(view_->bytes_, at, end, out)) return Entry{};
@@ -758,7 +718,7 @@ SegmentView::Entry SegmentView::Cursor::entry() const {
 
 void SegmentView::Cursor::next() {
     if (at_end()) return;
-    const auto* data = byte_data(view_->bytes_);
+    const auto* data = data_of(view_->bytes_);
     std::size_t at = static_cast<std::size_t>(position_ - data);
     const std::size_t end = static_cast<std::size_t>(granule_end_ - data);
     Entry ignored;

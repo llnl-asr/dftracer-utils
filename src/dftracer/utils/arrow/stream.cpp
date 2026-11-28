@@ -44,6 +44,16 @@ using dataframe::Series;
 
 namespace {
 
+// `batch` in the layout of `fixed`; the batch itself when it has it already.
+dstd::Result<Series> conform_batch(Series batch, const ArrowSchema& fixed) {
+    ArrowSchema own{};
+    detail::column_schema(batch, &own);
+    const bool same = detail::same_schema(fixed, own);
+    own.release(&own);
+    if (same) return batch;
+    return detail::conform_to_schema(batch, fixed, false);
+}
+
 /// One batch of a query, or the error that ended it.
 using QueryBatch = dstd::Result<DataFrame>;
 
@@ -113,16 +123,10 @@ class PartsBody final : public StreamBody {
             part = detail::for_export(column_of(parts_[index_]));
             // Every batch has the schema of the first one; a part of another
             // layout is converted to it, which copies the text it changes.
-            ArrowSchema own{};
-            detail::column_schema(part, &own);
-            const bool same = detail::same_schema(*schema_.get(), own);
-            own.release(&own);
-            if (!same) {
-                dstd::Result<Series> shaped =
-                    detail::conform_to_schema(part, *schema_.get(), false);
-                if (!shaped) return fail(shaped.error().c_str(), EIO);
-                part = std::move(*shaped);
-            }
+            dstd::Result<Series> shaped =
+                conform_batch(std::move(part), *schema_.get());
+            if (!shaped) return fail(shaped.error().c_str(), EIO);
+            part = std::move(*shaped);
         }
         detail::column_array(part, out);
         ++index_;
@@ -212,16 +216,10 @@ class LazyBody final : public StreamBody {
             // Every batch has the schema of the first one; a batch of another
             // layout is converted to it, which copies the text it changes.
             if (!is_first) {
-                detail::column_schema(st, &batch_schema);
-                const bool same =
-                    detail::same_schema(*fixed_.get(), batch_schema);
-                batch_schema.release(&batch_schema);
-                if (!same) {
-                    dstd::Result<Series> shaped =
-                        detail::conform_to_schema(st, *fixed_.get(), false);
-                    if (!shaped) return fail(shaped.error().c_str(), EIO);
-                    st = std::move(*shaped);
-                }
+                dstd::Result<Series> shaped =
+                    conform_batch(std::move(st), *fixed_.get());
+                if (!shaped) return fail(shaped.error().c_str(), EIO);
+                st = std::move(*shaped);
             }
             detail::column_array(st, out);
             return 0;
@@ -790,6 +788,23 @@ dstd::Result<void> to_arrow_stream(LazyFrame plan, Runtime& runtime,
 
 namespace {
 
+dstd::Unexpected<dstd::Error> series_type_error() {
+    return common::make_error<
+        "series_from_arrow_stream: an Arrow type the engine cannot "
+        "hold">(common::ErrorCode::InvalidArgument);
+}
+
+// An error naming the first column of `frame` that holds no Arrow type.
+dstd::Result<void> check_columns(const DataFrame& frame) {
+    for (std::size_t i = 0; i < frame.columns.size(); ++i)
+        if (!frame.columns[i].valid())
+            return common::make_error<
+                "dataframe_from_arrow_stream: an Arrow type the engine "
+                "cannot hold in column '{}'">(
+                common::ErrorCode::InvalidArgument, frame.names[i]);
+    return {};
+}
+
 // A batch of no rows of `schema`, for a stream that ends with no batch.
 bool empty_batch(const ArrowSchema* schema, nanoarrow::UniqueArray& out) {
     ArrowError err;
@@ -816,24 +831,15 @@ dstd::Result<Series> series_from_arrow_stream(ArrowArrayStream* in) {
         if (array.release == nullptr) break;
         Series column = detail::import_series(schema.get(), &array, nullptr);
         if (array.release != nullptr) array.release(&array);
-        if (!column.valid())
-            return common::make_error<
-                "series_from_arrow_stream: an Arrow type the engine cannot "
-                "hold">(common::ErrorCode::InvalidArgument);
+        if (!column.valid()) return series_type_error();
         parts.push_back(std::move(column));
     }
     if (parts.empty()) {
         nanoarrow::UniqueArray none;
-        if (!empty_batch(schema.get(), none))
-            return common::make_error<
-                "series_from_arrow_stream: an Arrow type the engine cannot "
-                "hold">(common::ErrorCode::InvalidArgument);
+        if (!empty_batch(schema.get(), none)) return series_type_error();
         Series column =
             detail::import_series(schema.get(), none.get(), nullptr);
-        if (!column.valid())
-            return common::make_error<
-                "series_from_arrow_stream: an Arrow type the engine cannot "
-                "hold">(common::ErrorCode::InvalidArgument);
+        if (!column.valid()) return series_type_error();
         return column;
     }
     return dataframe::chunked_column(std::move(parts));
@@ -868,12 +874,7 @@ dstd::Result<DataFrame> dataframe_from_arrow_stream(ArrowArrayStream* in) {
         }
         DataFrame frame = detail::import_frame(schema.get(), &array, nullptr);
         if (array.release != nullptr) array.release(&array);
-        for (std::size_t i = 0; i < frame.columns.size(); ++i)
-            if (!frame.columns[i].valid())
-                return common::make_error<
-                    "dataframe_from_arrow_stream: an Arrow type the engine "
-                    "cannot hold in column '{}'">(
-                    common::ErrorCode::InvalidArgument, frame.names[i]);
+        if (auto held = check_columns(frame); !held) return held.error();
         parts.push_back(std::move(frame));
     }
     if (parts.empty()) {
@@ -884,12 +885,7 @@ dstd::Result<DataFrame> dataframe_from_arrow_stream(ArrowArrayStream* in) {
                 "hold">(common::ErrorCode::InvalidArgument);
         DataFrame frame =
             detail::import_frame(schema.get(), none.get(), nullptr);
-        for (std::size_t i = 0; i < frame.columns.size(); ++i)
-            if (!frame.columns[i].valid())
-                return common::make_error<
-                    "dataframe_from_arrow_stream: an Arrow type the engine "
-                    "cannot hold in column '{}'">(
-                    common::ErrorCode::InvalidArgument, frame.names[i]);
+        if (auto held = check_columns(frame); !held) return held.error();
         return frame;
     }
     DataFrame out;

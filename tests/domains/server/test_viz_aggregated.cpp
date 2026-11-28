@@ -19,6 +19,7 @@
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <domains/server/viz_serve.h>
 #include <simdjson.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -29,6 +30,7 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::domains::server;
+using namespace dftracer::utils::domains::server::viz_test;
 
 namespace {
 
@@ -58,48 +60,6 @@ dstd::String regular_event(long ts) {
            dstd::to_string(ts) + ",\"dur\":40,\"ph\":1,\"pid\":1,\"tid\":1}\n";
 }
 
-void write_single_member(dstd::StringView path, dstd::StringView content) {
-    fileio::compress::GzipMemberCompressor comp;
-    auto member = comp.compress_member(content.data(), content.size());
-    REQUIRE(member.has_value());
-    dftu_utils_test::FileOut ofs(path);
-    ofs.write(reinterpret_cast<const char*>(member->data()),
-              static_cast<std::streamsize>(member->size()));
-}
-
-dstd::String density_body(Router& router, dstd::StringView target) {
-    HttpRequest req;
-    req.method = "GET";
-    req.path = target;
-    dstd::String body;
-    Runtime rt(4);
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        HttpResponse resp = co_await router.handle(req);
-        CHECK(resp.status_code == 200);
-        body = resp.body;
-        co_return;
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), "density").wait());
-    rt.shutdown();
-    return body;
-}
-
-dstd::UniquePtr<TraceIndex> build_index(dstd::StringView content,
-                                        const dstd::Path& dir) {
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    write_single_member(dstd::String((dir / "trace.pfw.gz").str()), content);
-    auto index = dstd::make_unique<TraceIndex>(
-        dstd::String(dir.str()), dstd::String((dir / "idx").str()));
-    Runtime rt(4);
-    auto task = coro::with_scope(
-        [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
-            co_return co_await index->initialize();
-        });
-    dftu_utils_test::ok(rt.submit(std::move(task), "setup").wait());
-    rt.shutdown();
-    return index;
-}
-
 // Collect the est=true (extrapolated aggregate) events from a response body.
 dstd::Vector<simdjson::dom::element> est_events(simdjson::dom::element root) {
     dstd::Vector<simdjson::dom::element> out;
@@ -108,6 +68,34 @@ dstd::Vector<simdjson::dom::element> est_events(simdjson::dom::element root) {
         if (!a.error() && a.get_bool().value_unsafe()) out.push_back(e);
     }
     return out;
+}
+
+// The density response over `trace`, written in a fresh folder named `tag`.
+dstd::String density_of(dstd::StringView trace, dstd::StringView tag,
+                        dstd::StringView end) {
+    auto dir = dftu_utils_test::make_unique_test_path(tag);
+    auto index = build_index(trace, dir);
+    Router router;
+    register_viz_api(router, *index);
+    return get_body(router,
+                    "/api/viz/density?begin=0&end=" + dstd::String(end) +
+                        "&width=100&ts_normalize=0");
+}
+
+// The sorted names of the events of a response that are not extrapolated.
+dstd::Vector<dstd::String> plain_event_names(dstd::StringView body) {
+    dftracer::utils::json::Document document;
+    auto parsed = document.parse(body);
+    REQUIRE(parsed.has_value());
+    dstd::Vector<dstd::String> names;
+    auto events = parsed->find("events");
+    REQUIRE(events.has_value());
+    events->for_each_element([&](dftracer::utils::json::Value e) {
+        if (e.find("est")) return;
+        names.emplace_back(*e.find("name")->as_string());
+    });
+    std::sort(names.begin(), names.end());
+    return names;
 }
 
 }  // namespace
@@ -132,7 +120,7 @@ TEST_SUITE("viz_aggregated") {
         Router router;
         register_viz_api(router, *index);
 
-        dstd::String body = density_body(
+        dstd::String body = get_body(
             router,
             "/api/viz/density?begin=0&end=1000000&width=100&ts_normalize=0");
 
@@ -166,14 +154,7 @@ TEST_SUITE("viz_aggregated") {
         trace += end_event(105000);
         trace += "]\n";
 
-        auto dir = dftu_utils_test::make_unique_test_path("viz_agg_cfg");
-        auto index = build_index(trace, dir);
-        Router router;
-        register_viz_api(router, *index);
-
-        dstd::String body = density_body(
-            router,
-            "/api/viz/density?begin=0&end=1000000&width=100&ts_normalize=0");
+        dstd::String body = density_of(trace, "viz_agg_cfg", "1000000");
 
         simdjson::dom::parser parser;
         auto root = parser.parse(
@@ -217,28 +198,13 @@ TEST_SUITE("viz_aggregated") {
         trace += end_event(9000);
         trace += "]\n";
 
-        auto dir = dftu_utils_test::make_unique_test_path("viz_refused");
-        auto index = build_index(trace, dir);
-        Router router;
-        register_viz_api(router, *index);
-
-        dstd::String body = density_body(
-            router,
-            "/api/viz/density?begin=0&end=10000&width=100&ts_normalize=0");
+        const dstd::String body = density_of(trace, "viz_refused", "10000");
+        CHECK(plain_event_names(body) ==
+              dstd::Vector<dstd::String>{"a", "b", "c", "d", "e"});
 
         dftracer::utils::json::Document document;
         auto parsed = document.parse(body);
         REQUIRE(parsed.has_value());
-        dstd::Vector<dstd::String> names;
-        auto events = parsed->find("events");
-        REQUIRE(events.has_value());
-        events->for_each_element([&](dftracer::utils::json::Value e) {
-            if (e.find("est")) return;
-            names.emplace_back(*e.find("name")->as_string());
-        });
-        std::sort(names.begin(), names.end());
-        CHECK(names == dstd::Vector<dstd::String>{"a", "b", "c", "d", "e"});
-
         dstd::Vector<dstd::String> blocks;
         auto density = parsed->find("density");
         REQUIRE(density.has_value());
@@ -265,25 +231,8 @@ TEST_SUITE("viz_aggregated") {
         trace += agg_event(6000, 5);
         trace += end_event(9000);
         trace += "]\n";
-        auto dir = dftu_utils_test::make_unique_test_path("viz_deep");
-        auto index = build_index(trace, dir);
-        Router router;
-        register_viz_api(router, *index);
-        dstd::String body = density_body(
-            router,
-            "/api/viz/density?begin=0&end=10000&width=100&ts_normalize=0");
-        dftracer::utils::json::Document document;
-        auto parsed = document.parse(body);
-        REQUIRE(parsed.has_value());
-        dstd::Vector<dstd::String> names;
-        auto events = parsed->find("events");
-        REQUIRE(events.has_value());
-        events->for_each_element([&](dftracer::utils::json::Value e) {
-            if (e.find("est")) return;
-            names.emplace_back(*e.find("name")->as_string());
-        });
-        std::sort(names.begin(), names.end());
-        CHECK(names == dstd::Vector<dstd::String>{"nest", "read"});
+        CHECK(plain_event_names(density_of(trace, "viz_deep", "10000")) ==
+              dstd::Vector<dstd::String>{"nest", "read"});
     }
 
     TEST_CASE("a repeated key in a density event keeps its first value") {

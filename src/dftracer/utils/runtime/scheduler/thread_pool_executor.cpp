@@ -21,6 +21,31 @@
 
 namespace dftracer::utils {
 
+namespace {
+
+// One time slice of @p task. Our coroutines enter their own pool, anything else
+// charges the general pool.
+inline void run_slice(coro::Executor& executor, memory::Pool& general,
+                      void* task) {
+    const auto handle = std::coroutine_handle<>::from_address(task);
+    if (handle.done()) return;
+    DFTRACER_UTILS_TSAN_ACQUIRE(task);
+    // Read once: resume and suspend must reach the same table.
+    const coro::CoroutineHooks* hooks = coro::coroutine_hooks();
+    if (hooks != nullptr) [[unlikely]] {
+        hooks->resume(hooks->user, task);
+    }
+    {
+        memory::detail::Scope scope{general, nullptr};
+        coro::resume_on(executor, handle);
+    }
+    if (hooks != nullptr) [[unlikely]] {
+        hooks->suspend(hooks->user, task);
+    }
+}
+
+}  // namespace
+
 ThreadPoolExecutor::ThreadPoolExecutor(const ExecutorConfig& config)
     : last_progress_ns_(dstd::steady_now_ns()),
       idle_timeout_(config.idle_timeout),
@@ -754,24 +779,7 @@ void ThreadPoolExecutor::worker_thread(WorkerContext* context) {
         context->resumes.store(
             context->resumes.load(std::memory_order_relaxed) + 1,
             std::memory_order_relaxed);
-        const auto handle = std::coroutine_handle<>::from_address(task);
-        if (!handle.done()) {
-            DFTRACER_UTILS_TSAN_ACQUIRE(task);
-            // Read once: resume and suspend must reach the same table.
-            const coro::CoroutineHooks* hooks = coro::coroutine_hooks();
-            if (hooks != nullptr) [[unlikely]] {
-                hooks->resume(hooks->user, task);
-            }
-            {
-                // Our coroutines enter their own pool. Anything else charges
-                // the general pool.
-                memory::detail::Scope scope{general, nullptr};
-                coro::resume_on(*this, handle);
-            }
-            if (hooks != nullptr) [[unlikely]] {
-                hooks->suspend(hooks->user, task);
-            }
-        }
+        run_slice(*this, general, task);
         // A batch held until this worker idles would wait behind a later slice
         // that blocks, so ops submitted in this slice start now.
         if (io_backend_) io_backend_->flush();
@@ -827,21 +835,7 @@ bool ThreadPoolExecutor::drive_until(
         if (task == nullptr) task = steal_task(core);
         if (task != nullptr) {
             coro::reset_timeslice();
-            const auto handle = std::coroutine_handle<>::from_address(task);
-            if (!handle.done()) {
-                DFTRACER_UTILS_TSAN_ACQUIRE(task);
-                const coro::CoroutineHooks* hooks = coro::coroutine_hooks();
-                if (hooks != nullptr) [[unlikely]] {
-                    hooks->resume(hooks->user, task);
-                }
-                {
-                    memory::detail::Scope scope{general, nullptr};
-                    coro::resume_on(*this, handle);
-                }
-                if (hooks != nullptr) [[unlikely]] {
-                    hooks->suspend(hooks->user, task);
-                }
-            }
+            run_slice(*this, general, task);
             coro::drain_thread_local_destroys();
             park = IDLE_PARK_MIN;
             continue;
@@ -1436,7 +1430,8 @@ void ThreadPoolExecutor::mark_coro_started(common::TaskIndex id) {
     if (ctx != nullptr) it->second.worker_id = ctx->worker_id;
 }
 
-void ThreadPoolExecutor::mark_coro_completed(common::TaskIndex id) {
+void ThreadPoolExecutor::finish_task(common::TaskIndex id, TaskState state,
+                                     dstd::StringView message) {
     bool was_new = false;
     {
         std::unique_lock<std::shared_mutex> lock(registry_mutex_);
@@ -1448,38 +1443,31 @@ void ThreadPoolExecutor::mark_coro_completed(common::TaskIndex id) {
             if (it->second.started_at.time_since_epoch().count() == 0) {
                 it->second.started_at = now;
             }
-            it->second.state = TaskState::Completed;
+            it->second.state = state;
             it->second.completed_at = now;
+            if (state == TaskState::Failed) {
+                it->second.error_message.assign(message.data(), message.size());
+            }
             it->second.location = TaskLocation::Done;
             was_new = true;
             retire_locked(id);
         }
     }
-    if (was_new) ++tasks_completed_;
+    if (!was_new) return;
+    if (state == TaskState::Failed) {
+        ++tasks_failed_;
+    } else {
+        ++tasks_completed_;
+    }
+}
+
+void ThreadPoolExecutor::mark_coro_completed(common::TaskIndex id) {
+    finish_task(id, TaskState::Completed, {});
 }
 
 void ThreadPoolExecutor::mark_coro_failed(common::TaskIndex id,
                                           dstd::StringView message) {
-    bool was_new = false;
-    {
-        std::unique_lock<std::shared_mutex> lock(registry_mutex_);
-        auto it = task_registry_.find(id);
-        if (it != task_registry_.end() &&
-            it->second.state != TaskState::Completed &&
-            it->second.state != TaskState::Failed) {
-            auto now = dstd::steady_now();
-            if (it->second.started_at.time_since_epoch().count() == 0) {
-                it->second.started_at = now;
-            }
-            it->second.state = TaskState::Failed;
-            it->second.completed_at = now;
-            it->second.error_message.assign(message.data(), message.size());
-            it->second.location = TaskLocation::Done;
-            was_new = true;
-            retire_locked(id);
-        }
-    }
-    if (was_new) ++tasks_failed_;
+    finish_task(id, TaskState::Failed, message);
 }
 
 void ThreadPoolExecutor::retire_locked(common::TaskIndex id) {

@@ -11,12 +11,24 @@ using namespace dftracer::utils;
 
 using namespace dftracer::utils::duql;
 
+/// The node of type @p Node that @p node holds.
+template <class Node>
+static const Node& as_node(const duql::detail::QueryNode& node) {
+    CHECK(std::holds_alternative<Node>(node.data));
+    return std::get<Node>(node.data);
+}
+
+/// As @ref as_node, and ends the test when @p node holds another type.
+template <class Node>
+static const Node& require_node(const duql::detail::QueryNode& node) {
+    REQUIRE(std::holds_alternative<Node>(node.data));
+    return std::get<Node>(node.data);
+}
+
 TEST_CASE("parse - simple comparison") {
     auto result = parse(R"(cat == "POSIX")");
     REQUIRE(result.has_value());
-    auto& node = **result;
-    CHECK(std::holds_alternative<duql::detail::CompareNode>(node.data));
-    auto& cmp = std::get<duql::detail::CompareNode>(node.data);
+    const auto& cmp = as_node<duql::detail::CompareNode>(**result);
     CHECK(cmp.field.path == "cat");
     CHECK(cmp.op == CompareOp::Eq);
     CHECK(std::get<dstd::String>(cmp.value.value) == "POSIX");
@@ -43,9 +55,7 @@ TEST_CASE("parse - not expression") {
 TEST_CASE("parse - in expression") {
     auto result = parse(R"(cat in ["POSIX", "STDIO"])");
     REQUIRE(result.has_value());
-    auto& node = **result;
-    CHECK(std::holds_alternative<duql::detail::InNode>(node.data));
-    auto& in = std::get<duql::detail::InNode>(node.data);
+    const auto& in = as_node<duql::detail::InNode>(**result);
     CHECK(in.field.path == "cat");
     CHECK(in.values.elements.size() == 2);
 }
@@ -60,8 +70,7 @@ TEST_CASE("parse - precedence: and binds tighter than or") {
     auto result = parse(R"(a == 1 or b == 2 and c == 3)");
     REQUIRE(result.has_value());
     // Should parse as: a == 1 or (b == 2 and c == 3)
-    CHECK(std::holds_alternative<duql::detail::OrNode>((*result)->data));
-    auto& or_node = std::get<duql::detail::OrNode>((*result)->data);
+    const auto& or_node = as_node<duql::detail::OrNode>(**result);
     CHECK(
         std::holds_alternative<duql::detail::CompareNode>(or_node.left->data));
     CHECK(std::holds_alternative<duql::detail::AndNode>(or_node.right->data));
@@ -70,8 +79,7 @@ TEST_CASE("parse - precedence: and binds tighter than or") {
 TEST_CASE("parse - parenthesized grouping") {
     auto result = parse(R"((a == 1 or b == 2) and c == 3)");
     REQUIRE(result.has_value());
-    CHECK(std::holds_alternative<duql::detail::AndNode>((*result)->data));
-    auto& and_node = std::get<duql::detail::AndNode>((*result)->data);
+    const auto& and_node = as_node<duql::detail::AndNode>(**result);
     CHECK(std::holds_alternative<duql::detail::OrNode>(and_node.left->data));
 }
 
@@ -110,9 +118,7 @@ TEST_CASE("parse - like / ilike / regex nodes") {
 TEST_CASE("parse - substring 'sub' in field") {
     auto result = parse(R"('send' in name)");
     REQUIRE(result.has_value());
-    auto& node = **result;
-    REQUIRE(std::holds_alternative<duql::detail::MatchNode>(node.data));
-    auto& m = std::get<duql::detail::MatchNode>(node.data);
+    const auto& m = require_node<duql::detail::MatchNode>(**result);
     CHECK(m.field.path == "name");
     CHECK(m.op == MatchOp::Icontains);
     CHECK_FALSE(m.negated);

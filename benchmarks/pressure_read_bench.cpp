@@ -131,22 +131,28 @@ bool read_once_file(dftracer::utils::dstd::CStringView path, Buffer& b) {
     return true;
 }
 
-std::uint64_t parse_stat(const Buffer& b) {
-    const dftracer::utils::dstd::StringView text(b.data, b.size);
-    std::uint64_t anon = 0;
-    std::uint64_t shmem = 0;
+// Calls `line(text)` for each line of `text` until it returns false.
+template <class Line>
+void for_each_line(dftracer::utils::dstd::StringView text, Line line) {
     std::size_t pos = 0;
     while (pos < text.size()) {
         std::size_t eol = text.find('\n', pos);
         if (eol == dftracer::utils::dstd::StringView::npos) eol = text.size();
-        const dftracer::utils::dstd::StringView line =
-            text.substr(pos, eol - pos);
+        if (!line(text.substr(pos, eol - pos))) break;
+        pos = eol + 1;
+    }
+}
+
+std::uint64_t parse_stat(const Buffer& b) {
+    std::uint64_t anon = 0;
+    std::uint64_t shmem = 0;
+    for_each_line({b.data, b.size}, [&](auto line) {
         if (line.starts_with("anon "))
             anon = std::strtoull(line.data() + 5, nullptr, 10);
         else if (line.starts_with("shmem "))
             shmem = std::strtoull(line.data() + 6, nullptr, 10);
-        pos = eol + 1;
-    }
+        return true;
+    });
     return anon + shmem;
 }
 
@@ -155,35 +161,24 @@ std::uint64_t parse_current(const Buffer& b) {
 }
 
 std::uint64_t parse_status(const Buffer& b) {
-    const dftracer::utils::dstd::StringView text(b.data, b.size);
-    std::size_t pos = 0;
-    while (pos < text.size()) {
-        std::size_t eol = text.find('\n', pos);
-        if (eol == dftracer::utils::dstd::StringView::npos) eol = text.size();
-        if (const auto v = dftu::memory_probe::detail::kib_field(
-                text.substr(pos, eol - pos), "RssAnon:"))
-            return v;
-        pos = eol + 1;
-    }
-    return 0;
+    std::uint64_t kib = 0;
+    for_each_line({b.data, b.size}, [&](auto line) {
+        kib = dftu::memory_probe::detail::kib_field(line, "RssAnon:");
+        return kib == 0;
+    });
+    return kib;
 }
 
 dftracer::utils::dstd::String cgroup_dir() {
     dftracer::utils::dstd::String path;
     Buffer b;
     if (!read_once_file("/proc/self/cgroup", b)) return path;
-    const dftracer::utils::dstd::StringView text(b.data, b.size);
-    std::size_t pos = 0;
-    while (pos < text.size()) {
-        std::size_t eol = text.find('\n', pos);
-        if (eol == dftracer::utils::dstd::StringView::npos) eol = text.size();
-        const dftracer::utils::dstd::StringView line =
-            text.substr(pos, eol - pos);
+    for_each_line({b.data, b.size}, [&](auto line) {
         if (line.starts_with("0::"))
             path =
                 dftracer::utils::dstd::fmt<"{}{}">(CGROUP_ROOT, line.substr(3));
-        pos = eol + 1;
-    }
+        return true;
+    });
     return path;
 }
 

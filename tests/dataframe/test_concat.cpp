@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -29,90 +30,26 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using namespace dftracer::utils::dataframe::test_types;
 
 namespace {
 
-DataFrame run(coro::CoroTask<dstd::Result<DataFrame>> t) {
-    return dftu_utils_test::ok(
-        dftracer::utils::default_runtime().submit(std::move(t)).get());
-}
-
-Series i64s(dstd::Vector<std::int64_t> v,
-            dstd::Vector<std::uint8_t> validity = {}) {
-    return Series::flat_i64(v.data(), static_cast<std::int64_t>(v.size()),
-                            validity.empty() ? nullptr : validity.data());
-}
-
 // a: k = [1, 2, null], s = [x, y, z]
 DataFrame make_a() {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k", "s"});
-    df.columns.push_back(i64s({1, 2, 0}, {0x03}));
-    df.columns.push_back(Series::strings(
-        dftu_utils_test::span_of<dstd::StringView>({"x", "y", "z"})));
+    DataFrame df =
+        frame({"k", "s"}, i64s({1, 2, 0}, {0x03}),
+              Series::strings(
+                  dftu_utils_test::span_of<dstd::StringView>({"x", "y", "z"})));
     return df;
 }
 
 // b: k = [2, 4], s = [y, w]
 DataFrame make_b() {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k", "s"});
-    df.columns.push_back(i64s({2, 4}));
-    df.columns.push_back(Series::strings(
-        dftu_utils_test::span_of<dstd::StringView>({"y", "w"})));
+    DataFrame df =
+        frame({"k", "s"}, i64s({2, 4}),
+              Series::strings(
+                  dftu_utils_test::span_of<dstd::StringView>({"y", "w"})));
     return df;
-}
-
-using I = dstd::Optional<std::int64_t>;
-using S = dstd::Optional<dstd::String>;
-const I NI = dstd::nullopt;
-
-dstd::Vector<I> i64_col(const DataFrame& df, dstd::StringView name) {
-    Series c = df.column(name);
-    REQUIRE(c.valid());
-    c = c.materialize();
-    dstd::Vector<I> out;
-    for (std::int64_t i = 0; i < c.length(); ++i) {
-        if (c.is_null(i))
-            out.emplace_back(dstd::nullopt);
-        else
-            out.emplace_back(c.data<std::int64_t>()[i]);
-    }
-    return out;
-}
-
-dstd::Vector<S> str_col(const DataFrame& df, dstd::StringView name) {
-    Series c = df.column(name);
-    REQUIRE(c.valid());
-    c = c.materialize();
-    dstd::Vector<S> out;
-    for (std::int64_t i = 0; i < c.length(); ++i) {
-        if (c.is_null(i))
-            out.emplace_back(dstd::nullopt);
-        else
-            out.emplace_back(dstd::String(c.string_at(i)));
-    }
-    return out;
-}
-
-dftu_dataframe* to_abi(const DataFrame& df) {
-    dstd::Vector<const char*> names;
-    dstd::Vector<dftu_series*> cols;
-    for (std::size_t i = 0; i < df.names.size(); ++i) {
-        names.push_back(df.names[i].c_str());
-        cols.push_back(df.columns[i].share().release());
-    }
-    return dftu_dataframe_new(names.data(), cols.data(),
-                              static_cast<std::int32_t>(names.size()));
-}
-
-dstd::Vector<S> texts(const Series& s) {
-    dstd::Vector<S> out;
-    for (std::int64_t i = 0; i < s.length(); ++i)
-        out.push_back(s.is_null(i) ? dstd::nullopt
-                                   : dstd::Optional<dstd::String>(
-                                         dstd::String(s.string_at(i))));
-    return out;
 }
 
 Series dict_of(dstd::Vector<dstd::String> v) {
@@ -236,9 +173,8 @@ TEST_SUITE("dataframe concat") {
         auto part = [](dstd::Vector<std::int32_t> offs,
                        dstd::Vector<std::int64_t> vals,
                        dstd::Vector<std::int64_t> rows) {
-            DataFrame df;
-            df.names = dstd::make_shared_strings({"l"});
-            df.columns.push_back(Series::list(offs, i64s(vals)).take(rows));
+            DataFrame df = test_types::frame(
+                {"l"}, Series::list(offs, i64s(vals)).take(rows));
             return df;
         };
         DataFrame a = part({0, 2, 2}, {1, 2}, {0, -1});
@@ -347,16 +283,12 @@ TEST_SUITE("dataframe concat") {
     TEST_CASE("refusals name the problem") {
         LazyFrame la =
             LazyFrame::scan(dstd::make_shared<InMemorySource>(make_a()));
-        DataFrame fewer;
-        fewer.names = dstd::make_shared_strings({"k"});
-        fewer.columns.push_back(i64s({1}));
+        DataFrame fewer = test_types::frame({"k"}, i64s({1}));
         DataFrame renamed = make_b();
         renamed.names = dstd::make_shared_strings({"k", "t"});
-        DataFrame retyped;
-        retyped.names = dstd::make_shared_strings({"k", "s"});
-        retyped.columns.push_back(
-            Series::strings(dftu_utils_test::span_of<dstd::StringView>({"1"})));
-        retyped.columns.push_back(
+        DataFrame retyped = frame(
+            {"k", "s"},
+            Series::strings(dftu_utils_test::span_of<dstd::StringView>({"1"})),
             Series::strings(dftu_utils_test::span_of<dstd::StringView>({"q"})));
         dftu_utils_test::expect_error(
             la.concat(LazyFrame::scan(

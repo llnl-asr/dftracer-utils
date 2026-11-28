@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/mask.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -42,19 +43,11 @@ const dstd::Vector<OptS> T = {"a", "B", "", "q", "bc", " x", "b", {}};
 const dstd::Vector<OptB> B = {true, false, {}, true, false, true, false, true};
 
 template <class V>
-dstd::Vector<std::uint8_t> validity(const V& v) {
-    dstd::Vector<std::uint8_t> bits((v.size() + 7) / 8, 0);
-    for (std::size_t r = 0; r < v.size(); ++r)
-        if (v[r]) bits[r / 8] |= static_cast<std::uint8_t>(1U << (r % 8));
-    return bits;
-}
-
-template <class V>
 dataframe::Series numbers(dataframe::TypeId type, const V& v) {
     using Elem = typename V::value_type::value_type;
     dstd::Vector<Elem> data;
     for (const auto& x : v) data.push_back(x.value_or(Elem{}));
-    const auto bits = validity(v);
+    const auto bits = dataframe::bitmap_of(v);
     return dataframe::Series::flat(type, data.data(), N, bits.data());
 }
 
@@ -67,19 +60,19 @@ dataframe::DataFrame frame() {
     f.columns.push_back(numbers(dataframe::TypeId::Uint64, U));
     dstd::Vector<dstd::StringView> s;
     for (const auto& x : S) s.push_back(x ? dstd::StringView(*x) : "");
-    const auto sbits = validity(S);
+    const auto sbits = dataframe::bitmap_of(S);
     f.columns.push_back(dataframe::Series::strings(s, sbits.data()));
     dstd::Vector<std::uint8_t> b;
     for (const auto& x : B) b.push_back(x.value_or(false) ? 1 : 0);
     dstd::Vector<std::uint8_t> packed((N + 7) / 8, 0);
     for (std::size_t r = 0; r < b.size(); ++r)
         if (b[r]) packed[r / 8] |= static_cast<std::uint8_t>(1U << (r % 8));
-    const auto bbits = validity(B);
+    const auto bbits = dataframe::bitmap_of(B);
     f.columns.push_back(dataframe::Series::flat(
         dataframe::TypeId::Bool, packed.data(), N, bbits.data()));
     dstd::Vector<dstd::StringView> t;
     for (const auto& x : T) t.push_back(x ? dstd::StringView(*x) : "");
-    const auto tbits = validity(T);
+    const auto tbits = dataframe::bitmap_of(T);
     f.columns.push_back(dataframe::Series::strings(t, tbits.data()));
     return f;
 }
@@ -109,6 +102,28 @@ Truth column_truth(const dataframe::Series& mask, std::int64_t r) {
 
 const char* name(Truth t) {
     return t == Truth::Yes ? "YES" : t == Truth::No ? "NO" : "UNKNOWN";
+}
+
+/// Checks that every query of @p forms gives each of @p rows rows of @p f the
+/// truth that the row evaluator gives the record @p record builds for it.
+template <class Record>
+void check_forms(dstd::Span<const char* const> forms,
+                 const dataframe::DataFrame& f, std::int64_t rows,
+                 Record record) {
+    for (const char* text : forms) {
+        INFO("query: ", dstd::String(text));
+        auto q = parse(text);
+        REQUIRE_MESSAGE(q.has_value(), (q ? "" : q.error().format()));
+        const dataframe::Series mask =
+            dftu_utils_test::ok(dataframe::evaluate_mask(**q, f));
+        for (std::int64_t r = 0; r < rows; ++r) {
+            const Truth want = evaluate_truth(**q, record(r));
+            const Truth got = column_truth(mask, r);
+            CHECK_MESSAGE(got == want, "row ", r, ": columns ",
+                          dstd::String(name(got)), ", rows ",
+                          dstd::String(name(want)));
+        }
+    }
 }
 
 }  // namespace
@@ -223,21 +238,9 @@ TEST_CASE("vectorized expressions agree with the row evaluator") {
         "i + 1 > 0 and f > 0",
     };
     const dataframe::DataFrame f = frame();
-    for (const char* text : FORMS) {
-        INFO("query: ", dstd::String(text));
-        auto q = parse(text);
-        REQUIRE_MESSAGE(q.has_value(), (q ? "" : q.error().format()));
-        const dataframe::Series mask =
-            dftu_utils_test::ok(dataframe::evaluate_mask(**q, f));
-        for (std::int64_t r = 0; r < N; ++r) {
-            const Truth want =
-                evaluate_truth(**q, row(static_cast<std::size_t>(r)));
-            const Truth got = column_truth(mask, r);
-            CHECK_MESSAGE(got == want, "row ", r, ": columns ",
-                          dstd::String(name(got)), ", rows ",
-                          dstd::String(name(want)));
-        }
-    }
+    check_forms(FORMS, f, N, [](std::int64_t r) {
+        return row(static_cast<std::size_t>(r));
+    });
 }
 
 TEST_CASE("calendar time agrees between the column and row evaluators") {
@@ -325,21 +328,10 @@ TEST_CASE("quantifiers over a list column agree with the row evaluator") {
         "any(l, . > 1 and ^.s != \"e\")",
         "all(l) > 0",
     };
-    for (const char* text : FORMS) {
-        INFO("query: ", dstd::String(text));
-        auto q = parse(text);
-        REQUIRE_MESSAGE(q.has_value(), (q ? "" : q.error().format()));
-        const dataframe::Series mask =
-            dftu_utils_test::ok(dataframe::evaluate_mask(**q, f));
-        for (std::int64_t r = 0; r < 5; ++r) {
-            ValueMap m;
-            if (JSON[r]) m["l"] = Cell::json(JSON[r], true);
-            m["s"] = Cell(dstd::String(S5[r]));
-            const Truth want = evaluate_truth(**q, m);
-            const Truth got = column_truth(mask, r);
-            CHECK_MESSAGE(got == want, "row ", r, ": columns ",
-                          dstd::String(name(got)), ", rows ",
-                          dstd::String(name(want)));
-        }
-    }
+    check_forms(FORMS, f, 5, [&](std::int64_t r) {
+        ValueMap m;
+        if (JSON[r]) m["l"] = Cell::json(JSON[r], true);
+        m["s"] = Cell(dstd::String(S5[r]));
+        return m;
+    });
 }

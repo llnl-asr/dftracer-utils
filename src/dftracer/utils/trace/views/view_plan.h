@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/function.h>
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -29,6 +30,21 @@ namespace dftracer::utils::trace::index::plan {
 /// view_resolver.h.
 class GroupResolver;
 }  // namespace dftracer::utils::trace::index::plan
+
+namespace dftracer::utils::trace::views {
+
+/// The lane, interval and label fields of a containment terminal (see
+/// View::flamegraph).
+struct ContainmentArgs {
+    dstd::Vector<dstd::String> partition{"pid", "tid"};
+    dstd::String ts = "ts";
+    dstd::String dur = "dur";
+    dstd::String name = "name";
+    dstd::Vector<dstd::String> group;
+    bool operator==(const ContainmentArgs&) const = default;
+};
+
+}  // namespace dftracer::utils::trace::views
 
 namespace dftracer::utils::trace::views::detail {
 
@@ -214,6 +230,13 @@ struct ViewPlan {
 /// The snapshot `plan` holds for `index_path`, else a new one.
 dstd::Result<dftracer::utils::trace::index::Snapshot> snapshot_of(
     const ViewPlan& plan, dstd::StringView index_path);
+
+/// The entry of @p snapshots for @p index_path, taken from @ref snapshot_of
+/// when not held yet. @p snapshots maps an index path to a snapshot.
+dstd::Result<const dftracer::utils::trace::index::Snapshot*> held_snapshot(
+    const ViewPlan& plan,
+    dstd::Map<dstd::String, dftracer::utils::trace::index::Snapshot>& snapshots,
+    dstd::StringView index_path);
 
 /// True when a file of `plan` has a pin (@ref ViewFile::pinned_c_end).
 bool has_pin(const ViewPlan& plan);

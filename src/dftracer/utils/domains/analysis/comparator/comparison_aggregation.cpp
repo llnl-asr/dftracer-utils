@@ -100,6 +100,15 @@ dstd::String join(dstd::StringView left, dstd::StringView op,
     return out;
 }
 
+template <class Node>
+dstd::String fold_set_leaf(const Node& node, const duql::detail::QueryNode& n) {
+    if (!is_category(node.field))
+        return dstd::String(duql::detail::to_string(n));
+    Node leaf = node;
+    lower_literals(leaf.values);
+    return lowered_leaf(std::move(leaf));
+}
+
 dstd::String fold_category(const duql::detail::QueryNode& n) {
     if (const auto* c = std::get_if<duql::detail::CompareNode>(&n.data)) {
         if (!is_category(c->field))
@@ -109,20 +118,10 @@ dstd::String fold_category(const duql::detail::QueryNode& n) {
             for (char& ch : *text) ch = dstd::to_ascii_lower(ch);
         return lowered_leaf(std::move(leaf));
     }
-    if (const auto* in = std::get_if<duql::detail::InNode>(&n.data)) {
-        if (!is_category(in->field))
-            return dstd::String(duql::detail::to_string(n));
-        duql::detail::InNode leaf = *in;
-        lower_literals(leaf.values);
-        return lowered_leaf(std::move(leaf));
-    }
-    if (const auto* in = std::get_if<duql::detail::NotInNode>(&n.data)) {
-        if (!is_category(in->field))
-            return dstd::String(duql::detail::to_string(n));
-        duql::detail::NotInNode leaf = *in;
-        lower_literals(leaf.values);
-        return lowered_leaf(std::move(leaf));
-    }
+    if (const auto* in = std::get_if<duql::detail::InNode>(&n.data))
+        return fold_set_leaf(*in, n);
+    if (const auto* in = std::get_if<duql::detail::NotInNode>(&n.data))
+        return fold_set_leaf(*in, n);
     if (const auto* m = std::get_if<duql::detail::MatchNode>(&n.data)) {
         if (!is_category(m->field))
             return dstd::String(duql::detail::to_string(n));

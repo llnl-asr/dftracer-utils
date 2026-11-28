@@ -42,6 +42,7 @@
 //   yaml_read_bench --smoke
 
 #include <bench_ok.h>
+#include <bench_stats.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/file.h>
@@ -69,6 +70,8 @@
 using namespace dftracer::utils;
 
 namespace {
+
+using dftu::bench::median;
 
 using Clock = std::chrono::steady_clock;
 
@@ -418,11 +421,6 @@ Outcome run_parallel(const dstd::Path& path, Shape shape,
     });
 }
 
-double median(dstd::Vector<double> values) {
-    std::sort(values.begin(), values.end());
-    return values[values.size() / 2];
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -435,20 +433,23 @@ int main(int argc, char** argv) {
     dstd::StringView only;
     dstd::StringView only_shape;
     bool smoke = false;
+    // The flags that take a size, and the variable each one sets.
+    const auto size_of = [&](dstd::StringView flag) -> std::size_t* {
+        if (flag == "--mb") return &megabytes;
+        if (flag == "--chunk") return &chunk_mib;
+        if (flag == "--pchunk") return &parallel_chunk_mib;
+        if (flag == "--threads") return &threads;
+        return nullptr;
+    };
     for (int i = 1; i < argc; ++i) {
         const dstd::StringView arg = argv[i];
+        std::size_t* const size = size_of(arg);
         if (arg == "--smoke") {
             smoke = true;
-        } else if (arg == "--mb" && i + 1 < argc) {
-            megabytes = std::strtoull(argv[++i], nullptr, 10);
+        } else if (size != nullptr && i + 1 < argc) {
+            *size = std::strtoull(argv[++i], nullptr, 10);
         } else if (arg == "--rounds" && i + 1 < argc) {
             rounds = std::atoi(argv[++i]);
-        } else if (arg == "--chunk" && i + 1 < argc) {
-            chunk_mib = std::strtoull(argv[++i], nullptr, 10);
-        } else if (arg == "--pchunk" && i + 1 < argc) {
-            parallel_chunk_mib = std::strtoull(argv[++i], nullptr, 10);
-        } else if (arg == "--threads" && i + 1 < argc) {
-            threads = std::strtoull(argv[++i], nullptr, 10);
         } else if (arg == "--dir" && i + 1 < argc) {
             dir = argv[++i];
         } else if (arg == "--only" && i + 1 < argc) {

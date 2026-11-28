@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/tuple.h>
+#include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/trace/index/key.h>
 #include <doctest/doctest.h>
 
@@ -23,16 +24,7 @@ namespace {
 constexpr std::uint64_t RANDOM_SEED = 0x5EED1234C0DEC0DEULL;
 constexpr std::size_t PAIR_COUNT = 10000;
 
-int compare_views(dstd::ByteView a, dstd::ByteView b) {
-    const auto common = a.size() < b.size() ? a.size() : b.size();
-    if (common != 0) {
-        const int cmp = std::memcmp(a.data(), b.data(), common);
-        if (cmp != 0) return cmp;
-    }
-    if (a.size() < b.size()) return -1;
-    if (a.size() > b.size()) return 1;
-    return 0;
-}
+using dftracer::utils::store::engine::compare_bytes;
 
 template <typename T>
 int compare_values(const T& a, const T& b) {
@@ -67,7 +59,7 @@ void check_pair(const T& a, const T& b, Encode encode, Compare compare) {
     encode(second, b);
     const auto first_view = first.view();
     const auto second_view = second.view();
-    const int encoded_order = compare_views(first_view, second_view);
+    const int encoded_order = compare_bytes(first_view, second_view);
     const int value_order = compare(a, b);
     CHECK((encoded_order < 0) == (value_order < 0));
     CHECK((encoded_order == 0) == (value_order == 0));

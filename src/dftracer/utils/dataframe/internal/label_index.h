@@ -162,6 +162,10 @@ class LabelIndex {
                                              FillMethod method) const;
     dstd::Result<dstd::SharedPtr<const LabelIndex>> in_units(
         dstd::Span<dstd::Vector<CellColumn>* const> sets) const;
+    /// Calls `fn(index, cells, count)` with the cells of `keys` on this index,
+    /// or on its copy in the finest unit of the keys when a level needs one.
+    template <class Fn>
+    auto with_key_cells(dstd::Span<const Series> keys, Fn&& fn) const;
     Located locate_cells(dstd::Span<const CellColumn> keys,
                          std::int64_t count) const;
     dstd::Result<dstd::Vector<std::int64_t>> reindex_cells(

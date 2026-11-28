@@ -19,6 +19,46 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::trace::index::extensions;
 using namespace dftracer::utils::trace::index::plan;
 
+struct ChunkDims {
+    dstd::StringView cat[2];
+    dstd::StringView name[2];
+    dstd::StringView dur[2];
+};
+
+template <class Writer>
+static void put_chunk_dims(Writer& writer, std::uint64_t ckpt,
+                           const ChunkDims& dims) {
+    ChunkDimensionStats cat_ds;
+    cat_ds.dimension = "cat";
+    for (const auto v : dims.cat) cat_ds.observe(v);
+    dftu_utils_test::put_dimension_stats(writer, ckpt, cat_ds, 2);
+
+    ChunkDimensionStats name_ds;
+    name_ds.dimension = "name";
+    for (const auto v : dims.name) name_ds.observe(v);
+    dftu_utils_test::put_dimension_stats(writer, ckpt, name_ds, 2);
+
+    ChunkDimensionStats dur_ds;
+    dur_ds.dimension = "dur";
+    dur_ds.numeric_text = true;
+    for (const auto v : dims.dur) dur_ds.observe(v);
+    dftu_utils_test::put_dimension_stats(writer, ckpt, dur_ds, 2);
+}
+
+static trace::index::gzip::GzipMemberRecord member_record(
+    std::uint64_t idx, std::uint64_t c_offset, std::uint64_t uc_offset,
+    std::uint64_t uc_size, std::uint64_t first_line, std::uint64_t last_line) {
+    return trace::index::gzip::GzipMemberRecord{
+        .member_idx = idx,
+        .c_offset = c_offset,
+        .c_size = 100,
+        .uc_offset = uc_offset,
+        .uc_size = uc_size,
+        .first_line_num = first_line,
+        .last_line_num = last_line,
+    };
+}
+
 // `members` replaces the base member of the same index, or adds a new one.
 // `name_file_bloom` adds the file-level "name" bloom that the tier-0 file skip
 // probes. The base fixture writes none, which is itself a case worth keeping:
@@ -31,72 +71,16 @@ static void populate_test_idx(
     auto writer = dftu_utils_test::register_test_file(
         index, dftu_utils_test::index_key(file_path), 12345);
 
-    {
-        ChunkDimensionStats cat_ds;
-        cat_ds.dimension = "cat";
-        cat_ds.observe("POSIX");
-        cat_ds.observe("POSIX");
-        dftu_utils_test::put_dimension_stats(writer, 0, cat_ds, 2);
-
-        ChunkDimensionStats name_ds;
-        name_ds.dimension = "name";
-        name_ds.observe("read");
-        name_ds.observe("read");
-        dftu_utils_test::put_dimension_stats(writer, 0, name_ds, 2);
-
-        ChunkDimensionStats dur_ds;
-        dur_ds.dimension = "dur";
-        dur_ds.numeric_text = true;
-        dur_ds.observe("100");
-        dur_ds.observe("200");
-        dftu_utils_test::put_dimension_stats(writer, 0, dur_ds, 2);
-
-        for (const char* path : {"cat", "name", "dur"})
-            dftracer::utils::trace::index::put_path(
-                writer, trace::index::store::IndexExtension::Bloom, path);
-    }
-
-    {
-        ChunkDimensionStats cat_ds;
-        cat_ds.dimension = "cat";
-        cat_ds.observe("STDIO");
-        cat_ds.observe("STDIO");
-        dftu_utils_test::put_dimension_stats(writer, 1, cat_ds, 2);
-
-        ChunkDimensionStats name_ds;
-        name_ds.dimension = "name";
-        name_ds.observe("write");
-        name_ds.observe("write");
-        dftu_utils_test::put_dimension_stats(writer, 1, name_ds, 2);
-
-        ChunkDimensionStats dur_ds;
-        dur_ds.dimension = "dur";
-        dur_ds.numeric_text = true;
-        dur_ds.observe("500");
-        dur_ds.observe("600");
-        dftu_utils_test::put_dimension_stats(writer, 1, dur_ds, 2);
-    }
-
-    {
-        ChunkDimensionStats cat_ds;
-        cat_ds.dimension = "cat";
-        cat_ds.observe("POSIX");
-        cat_ds.observe("MPI");
-        dftu_utils_test::put_dimension_stats(writer, 2, cat_ds, 2);
-
-        ChunkDimensionStats name_ds;
-        name_ds.dimension = "name";
-        name_ds.observe("read");
-        name_ds.observe("send");
-        dftu_utils_test::put_dimension_stats(writer, 2, name_ds, 2);
-
-        ChunkDimensionStats dur_ds;
-        dur_ds.dimension = "dur";
-        dur_ds.numeric_text = true;
-        dur_ds.observe("50");
-        dur_ds.observe("1000");
-        dftu_utils_test::put_dimension_stats(writer, 2, dur_ds, 2);
-    }
+    for (const char* path : {"cat", "name", "dur"})
+        dftracer::utils::trace::index::put_path(
+            writer, trace::index::store::IndexExtension::Bloom, path);
+    const ChunkDims chunks[] = {
+        {{"POSIX", "POSIX"}, {"read", "read"}, {"100", "200"}},
+        {{"STDIO", "STDIO"}, {"write", "write"}, {"500", "600"}},
+        {{"POSIX", "MPI"}, {"read", "send"}, {"50", "1000"}},
+    };
+    for (std::uint64_t ckpt = 0; ckpt < 3; ++ckpt)
+        put_chunk_dims(writer, ckpt, chunks[ckpt]);
     // Two data events per chunk, one line each, so the statistics describe
     // every record and all-match proofs (NOT) are allowed.
     dstd::Vector<trace::index::gzip::GzipMemberRecord> all;
@@ -105,15 +89,8 @@ static void populate_test_idx(
         stats.total_events = 2;
         dftracer::utils::trace::index::put_chunk_statistics(writer, ckpt,
                                                             stats);
-        all.push_back(trace::index::gzip::GzipMemberRecord{
-            .member_idx = ckpt,
-            .c_offset = ckpt * 100,
-            .c_size = 100,
-            .uc_offset = ckpt * 200,
-            .uc_size = 200,
-            .first_line_num = ckpt * 2 + 1,
-            .last_line_num = ckpt * 2 + 2,
-        });
+        all.push_back(member_record(ckpt, ckpt * 100, ckpt * 200, 200,
+                                    ckpt * 2 + 1, ckpt * 2 + 2));
     }
     for (const auto& member : members) {
         if (member.member_idx < all.size())
@@ -153,16 +130,54 @@ static ChunkPrunerOutput run_pruner(dstd::CStringView index_path,
     return dftu_utils_test::ok(pruner(input).get());
 }
 
+struct PrunerIndex {
+    dstd::String index_path;
+    dstd::String file_path;
+};
+
+static PrunerIndex make_pruner_index(
+    dstd::StringView name,
+    dstd::Vector<trace::index::gzip::GzipMemberRecord> members = {},
+    bool name_file_bloom = false) {
+    const dstd::String test_dir =
+        dstd::String(dftu_utils_test::make_unique_test_path(name).str());
+    REQUIRE(dstd::fs::create_directories(test_dir).has_value());
+    PrunerIndex pi{test_dir + "/test.pfw.gz.idx", "/fake/test.pfw.gz"};
+    populate_test_idx(pi.index_path, pi.file_path, std::move(members),
+                      name_file_bloom);
+    return pi;
+}
+
+static ChunkPrunerOutput run_pruner(const PrunerIndex& pi,
+                                    dstd::StringView query_str) {
+    return run_pruner(pi.index_path, pi.file_path, query_str);
+}
+
+using Chunks = dstd::Vector<std::uint64_t>;
+
+static void check_candidates(const PrunerIndex& pi, dstd::StringView query,
+                             const Chunks& expected) {
+    CAPTURE(query);
+    auto out = run_pruner(pi, query);
+    CHECK(out.success);
+    REQUIRE(out.candidate_checkpoints.size() == expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        CHECK(out.candidate_checkpoints[i] == expected[i]);
+}
+
+static void check_candidate_count(const PrunerIndex& pi, dstd::StringView query,
+                                  std::size_t expected) {
+    CAPTURE(query);
+    auto out = run_pruner(pi, query);
+    CHECK(out.success);
+    CHECK(out.candidate_checkpoints.size() == expected);
+}
+
 TEST_SUITE("ChunkPruner") {
     TEST_CASE("Pruner - equality match via dictionary") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_eq").str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
+        const PrunerIndex pi = make_pruner_index("test_pruner_eq");
 
-        auto out = run_pruner(index_path, file_path, R"(cat == "POSIX")");
+        auto out = run_pruner(pi, R"(cat == "POSIX")");
         CHECK(out.success);
         CHECK(out.total_checkpoints == 3);
         // Chunks 0 and 2 have POSIX, chunk 1 has only STDIO
@@ -172,283 +187,152 @@ TEST_SUITE("ChunkPruner") {
     }
 
     TEST_CASE("Pruner - equality no match") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_eq_none")
-                .str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
+        const PrunerIndex pi = make_pruner_index("test_pruner_eq_none");
 
-        auto out = run_pruner(index_path, file_path, R"(cat == "HDF5")");
+        auto out = run_pruner(pi, R"(cat == "HDF5")");
         CHECK(out.success);
         CHECK(out.candidate_checkpoints.empty());
         CHECK_FALSE(out.file_may_match);
     }
 
     TEST_CASE("Pruner - in operator") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_in").str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
+        const PrunerIndex pi = make_pruner_index("test_pruner_in");
 
-        auto out =
-            run_pruner(index_path, file_path, R"(cat in ["POSIX", "STDIO"])");
-        CHECK(out.success);
-        CHECK(out.candidate_checkpoints.size() == 3);
+        check_candidate_count(pi, R"(cat in ["POSIX", "STDIO"])", 3);
     }
 
     TEST_CASE("Pruner - not in operator") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_notin").str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
+        const PrunerIndex pi = make_pruner_index("test_pruner_notin");
 
         // Chunk 0: only POSIX -> excluded by not in ["POSIX"]
         // Chunk 1: only STDIO -> kept
         // Chunk 2: POSIX + MPI -> MPI not in list -> kept
-        auto out = run_pruner(index_path, file_path, R"(cat not in ["POSIX"])");
-        CHECK(out.success);
-        CHECK(out.candidate_checkpoints.size() == 2);
-        CHECK(out.candidate_checkpoints[0] == 1);
-        CHECK(out.candidate_checkpoints[1] == 2);
+        check_candidates(pi, R"(cat not in ["POSIX"])", {1, 2});
     }
 
     TEST_CASE("Pruner - AND intersection") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_and").str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
+        const PrunerIndex pi = make_pruner_index("test_pruner_and");
 
         // cat == "POSIX" -> chunks 0, 2
         // name == "read" -> chunks 0, 2
         // AND -> chunks 0, 2
-        auto out = run_pruner(index_path, file_path,
-                              R"(cat == "POSIX" and name == "read")");
-        CHECK(out.success);
-        CHECK(out.candidate_checkpoints.size() == 2);
+        check_candidate_count(pi, R"(cat == "POSIX" and name == "read")", 2);
     }
 
     TEST_CASE("Pruner - AND narrows results") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_and2").str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
+        const PrunerIndex pi = make_pruner_index("test_pruner_and2");
 
         // cat == "POSIX" -> chunks 0, 2
         // name == "send" -> chunk 2 only
         // AND -> chunk 2
-        auto out = run_pruner(index_path, file_path,
-                              R"(cat == "POSIX" and name == "send")");
-        CHECK(out.success);
-        CHECK(out.candidate_checkpoints.size() == 1);
-        CHECK(out.candidate_checkpoints[0] == 2);
+        check_candidates(pi, R"(cat == "POSIX" and name == "send")", {2});
     }
 
     TEST_CASE("Pruner - OR union") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_or").str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
+        const PrunerIndex pi = make_pruner_index("test_pruner_or");
 
         // cat == "STDIO" -> chunk 1
         // name == "send" -> chunk 2
         // OR -> chunks 1, 2
-        auto out = run_pruner(index_path, file_path,
-                              R"(cat == "STDIO" or name == "send")");
-        CHECK(out.success);
-        CHECK(out.candidate_checkpoints.size() == 2);
-        CHECK(out.candidate_checkpoints[0] == 1);
-        CHECK(out.candidate_checkpoints[1] == 2);
+        check_candidates(pi, R"(cat == "STDIO" or name == "send")", {1, 2});
     }
 
     TEST_CASE("Pruner - NOT via dictionary") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_not").str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
+        const PrunerIndex pi = make_pruner_index("test_pruner_not");
 
         // cat == "STDIO" -> chunk 1
         // NOT -> chunks 0, 2
-        auto out = run_pruner(index_path, file_path, R"(not cat == "STDIO")");
-        CHECK(out.success);
-        CHECK(out.candidate_checkpoints.size() == 2);
-        CHECK(out.candidate_checkpoints[0] == 0);
-        CHECK(out.candidate_checkpoints[1] == 2);
+        check_candidates(pi, R"(not cat == "STDIO")", {0, 2});
     }
 
     TEST_CASE("Pruner - NOT keeps a chunk with records the stats missed") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_not_meta")
-                .str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
         // Chunk 1 holds a third line (a metadata record, say) that has no
         // cat, so `not cat == "STDIO"` may match it.
-        populate_test_idx(index_path, file_path,
-                          {trace::index::gzip::GzipMemberRecord{
-                              .member_idx = 1,
-                              .c_offset = 100,
-                              .c_size = 100,
-                              .uc_offset = 200,
-                              .uc_size = 300,
-                              .first_line_num = 3,
-                              .last_line_num = 5,
-                          }});
-        auto out = run_pruner(index_path, file_path, R"(not cat == "STDIO")");
+        const PrunerIndex pi = make_pruner_index(
+            "test_pruner_not_meta", {member_record(1, 100, 200, 300, 3, 5)});
+        auto out = run_pruner(pi, R"(not cat == "STDIO")");
         CHECK(out.success);
         CHECK(out.candidate_checkpoints ==
               dstd::Vector<std::uint64_t>{0, 1, 2});
     }
 
     TEST_CASE("Pruner - a member without statistics stays a candidate") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_bare_member")
-                .str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
         // Member 3 holds only metadata records, so the index has no
         // statistics or bloom rows for it.
-        populate_test_idx(index_path, file_path,
-                          {trace::index::gzip::GzipMemberRecord{
-                              .member_idx = 3,
-                              .c_offset = 300,
-                              .c_size = 100,
-                              .uc_offset = 600,
-                              .uc_size = 200,
-                              .first_line_num = 7,
-                              .last_line_num = 8,
-                          }});
-        auto neg = run_pruner(index_path, file_path, R"(not cat == "STDIO")");
+        const PrunerIndex pi = make_pruner_index(
+            "test_pruner_bare_member", {member_record(3, 300, 600, 200, 7, 8)});
+        auto neg = run_pruner(pi, R"(not cat == "STDIO")");
         CHECK(neg.total_checkpoints == 4);
         CHECK(neg.candidate_checkpoints ==
               dstd::Vector<std::uint64_t>{0, 2, 3});
-        auto eq = run_pruner(index_path, file_path, R"(cat == "POSIX")");
+        auto eq = run_pruner(pi, R"(cat == "POSIX")");
         CHECK(eq.candidate_checkpoints == dstd::Vector<std::uint64_t>{0, 2, 3});
     }
 
     TEST_CASE("Pruner - NOT keeps a chunk holding both sides") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_not_mixed")
-                .str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
+        const PrunerIndex pi = make_pruner_index("test_pruner_not_mixed");
 
         // Chunk 2 holds cat POSIX AND MPI, so its MPI events match the
         // negation. The pruner used to complement the operand's MAY-match set
         // ({0, 2}) and answer {1}, dropping chunk 2 and every MPI event in it.
-        auto out = run_pruner(index_path, file_path, R"(not cat == "POSIX")");
-        CHECK(out.success);
-        REQUIRE(out.candidate_checkpoints.size() == 2);
-        CHECK(out.candidate_checkpoints[0] == 1);
-        CHECK(out.candidate_checkpoints[1] == 2);
+        check_candidates(pi, R"(not cat == "POSIX")", {1, 2});
     }
 
     TEST_CASE("Pruner - NOT over a range keeps straddling chunks") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_not_range")
-                .str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
+        const PrunerIndex pi = make_pruner_index("test_pruner_not_range");
 
         // dur ranges: chunk 0 [100,200], chunk 1 [500,600], chunk 2 [50,1000].
         // Only chunk 1 has EVERY event over 300, so only it can be dropped;
         // chunk 2 straddles and must be scanned.
-        auto out = run_pruner(index_path, file_path, "not dur > 300");
-        CHECK(out.success);
-        REQUIRE(out.candidate_checkpoints.size() == 2);
-        CHECK(out.candidate_checkpoints[0] == 0);
-        CHECK(out.candidate_checkpoints[1] == 2);
+        check_candidates(pi, "not dur > 300", {0, 2});
     }
 
     TEST_CASE("Pruner - range via min/max") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_range").str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
+        const PrunerIndex pi = make_pruner_index("test_pruner_range");
 
         // dur > "500": chunk 0 max=200 (skip), chunk 1 max=600 (keep),
         // chunk 2 max=1000 (keep)
-        auto out = run_pruner(index_path, file_path, R"(dur > "500")");
-        CHECK(out.success);
-        CHECK(out.candidate_checkpoints.size() == 2);
-        CHECK(out.candidate_checkpoints[0] == 1);
-        CHECK(out.candidate_checkpoints[1] == 2);
+        check_candidates(pi, R"(dur > "500")", {1, 2});
     }
 
     TEST_CASE("Pruner - case-insensitive keywords") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_case").str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path);
+        const PrunerIndex pi = make_pruner_index("test_pruner_case");
 
-        auto out = run_pruner(index_path, file_path,
-                              R"(cat == "POSIX" AND name == "send")");
-        CHECK(out.success);
-        CHECK(out.candidate_checkpoints.size() == 1);
+        check_candidate_count(pi, R"(cat == "POSIX" AND name == "send")", 1);
     }
 
     TEST_CASE("Pruner - file bloom skips the file before any chunk work") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_pruner_file_bloom")
-                .str());
-        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-        dstd::String index_path = test_dir + "/test.pfw.gz.idx";
-        dstd::String file_path = "/fake/test.pfw.gz";
-        populate_test_idx(index_path, file_path, {}, true);
+        const PrunerIndex pi =
+            make_pruner_index("test_pruner_file_bloom", {}, true);
 
         SUBCASE("absent value prunes the whole file") {
-            auto out = run_pruner(index_path, file_path, R"(name == "absent")");
+            auto out = run_pruner(pi, R"(name == "absent")");
             CHECK(out.success);
             CHECK_FALSE(out.file_may_match);
             CHECK(out.candidate_checkpoints.empty());
         }
 
         SUBCASE("present value still reaches chunk pruning") {
-            auto out = run_pruner(index_path, file_path, R"(name == "read")");
+            auto out = run_pruner(pi, R"(name == "read")");
             CHECK(out.success);
             CHECK(out.file_may_match);
             CHECK(out.candidate_checkpoints.size() == 2);
         }
 
         SUBCASE("OR keeps the file when one side may match") {
-            auto out = run_pruner(index_path, file_path,
-                                  R"(name == "absent" OR name == "read")");
+            auto out = run_pruner(pi, R"(name == "absent" OR name == "read")");
             CHECK(out.success);
             CHECK(out.file_may_match);
         }
 
         SUBCASE("AND prunes when either side is absent") {
-            auto out = run_pruner(index_path, file_path,
-                                  R"(name == "read" AND name == "absent")");
+            auto out = run_pruner(pi, R"(name == "read" AND name == "absent")");
             CHECK(out.success);
             CHECK_FALSE(out.file_may_match);
         }
 
         SUBCASE("non-equality predicates stay conservative") {
-            auto out = run_pruner(index_path, file_path, R"(dur > 100)");
+            auto out = run_pruner(pi, R"(dur > 100)");
             CHECK(out.success);
             CHECK(out.file_may_match);
         }

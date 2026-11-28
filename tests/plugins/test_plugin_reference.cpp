@@ -32,20 +32,7 @@ namespace {
 constexpr int EVENTS = 16;
 
 ViewFile make_trace(dftu_utils_test::TestEnvironment& env) {
-    const dstd::String dir = env.dir() + "/reference_trace";
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw = dir + "/trace.pfw";
-    dstd::String ofs;
-    for (int i = 0; i < EVENTS; ++i)
-        dstd::fmt_append<
-            "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,"
-            "\"tid\":1,\"ts\":{},\"dur\":{}{}\n">(ofs, (1000 + i * 100),
-                                                  (10 + i), R"(,"args":{}})");
-    dstd::fs::write_file(dstd::PathView(pfw), ofs).discard();
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
-    return test_plugin_common::index_trace(gz);
+    return test_plugin_common::indexed_events(env, "reference_trace", EVENTS);
 }
 
 // One worker: the plugin's checks write into a process-global status table
@@ -67,26 +54,15 @@ plugins::host::PluginRun run_single(const plugins::host::Plugins& set,
 }
 
 std::int32_t reference_ok(plugins::host::PluginRun& run) {
-    auto it = run.results.results().find("reference_ok");
-    REQUIRE(it != run.results.results().end());
-    const auto& bytes = std::get<dstd::Vector<std::byte>>(it->second);
-    REQUIRE(bytes.size() == sizeof(std::int32_t));
-    std::int32_t ok = 0;
-    std::memcpy(&ok, bytes.data(), sizeof(ok));
-    return ok;
+    return test_plugin_common::result_pod<std::int32_t>(run, "reference_ok");
 }
 
 // The reference plugin's tier-2 register_state result: dur summed across
 // every event by the plugin's own dur_sum_update/dur_sum_merge, finalized on
 // the merged master fold.
 std::uint64_t reference_dur_sum(plugins::host::PluginRun& run) {
-    auto it = run.results.results().find("reference_plugin.dur_sum");
-    REQUIRE(it != run.results.results().end());
-    const auto& bytes = std::get<dstd::Vector<std::byte>>(it->second);
-    REQUIRE(bytes.size() == sizeof(std::uint64_t));
-    std::uint64_t sum = 0;
-    std::memcpy(&sum, bytes.data(), sizeof(sum));
-    return sum;
+    return test_plugin_common::result_pod<std::uint64_t>(
+        run, "reference_plugin.dur_sum");
 }
 
 // Independent of the plugin: dur == 10 + i for i in [0, EVENTS), matching
@@ -104,22 +80,35 @@ plugins::host::ConfigTree config_of(dstd::StringView json) {
     return std::move(*tree);
 }
 
+// The reference plugin loaded with `env` as its work directory; `extra` adds
+// config members.
+dstd::Result<plugins::host::Plugins> load_reference(
+    const dftu_utils_test::TestEnvironment& env, dstd::StringView extra = {}) {
+    auto set = plugins::host::Plugins::builder()
+                   .add(REFERENCE_PLUGIN_PATH,
+                        config_of(R"({"workdir": ")" + env.dir() + "\"" +
+                                  dstd::String(extra) + "}"))
+                   .build();
+    INFO((set.has_value() ? dstd::String{}
+                          : dstd::String(set.error().message())));
+    REQUIRE(set.has_value());
+    return set;
+}
+
+// The run of `set` over one trace in `env`.
+plugins::host::PluginRun run_trace(dftu_utils_test::TestEnvironment& env,
+                                   const plugins::host::Plugins& set) {
+    return run_single(set, View::from_files({make_trace(env)}));
+}
+
 }  // namespace
 
 TEST_CASE("reference_plugin: every service reports OK") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
 
-    auto set = plugins::host::Plugins::builder()
-                   .add(REFERENCE_PLUGIN_PATH,
-                        config_of(R"({"workdir": ")" + env.dir() + R"("})"))
-                   .build();
-    INFO((set.has_value() ? dstd::String{}
-                          : dstd::String(set.error().message())));
-    REQUIRE(set.has_value());
-
-    View view = View::from_files({make_trace(env)});
-    plugins::host::PluginRun run = run_single(*set, view);
+    auto set = load_reference(env);
+    plugins::host::PluginRun run = run_trace(env, *set);
 
     const dstd::String report =
         test_plugin_common::result_text(run, "reference_report");
@@ -134,17 +123,8 @@ TEST_CASE("reference_plugin: a forced-missing service fails loudly") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
 
-    auto set = plugins::host::Plugins::builder()
-                   .add(REFERENCE_PLUGIN_PATH,
-                        config_of(R"({"workdir": ")" + env.dir() +
-                                  R"(", "force_missing": "dftu.svc.agg"})"))
-                   .build();
-    INFO((set.has_value() ? dstd::String{}
-                          : dstd::String(set.error().message())));
-    REQUIRE(set.has_value());
-
-    View view = View::from_files({make_trace(env)});
-    plugins::host::PluginRun run = run_single(*set, view);
+    auto set = load_reference(env, R"(, "force_missing": "dftu.svc.agg")");
+    plugins::host::PluginRun run = run_trace(env, *set);
 
     const dstd::String report =
         test_plugin_common::result_text(run, "reference_report");

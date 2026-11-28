@@ -4,9 +4,12 @@
 
 #include <dftracer/utils/common/c_api.h>
 #include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/string.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace dftracer::utils::common {
 
@@ -26,6 +29,16 @@ dftu_status fill_error(dftu_error* out, const dstd::Error& error) noexcept;
 /// @p min_size, the offset of the first field after struct_size.
 bool copy_struct(void* dst, std::size_t dst_size, const void* src,
                  std::uint32_t src_size, std::size_t min_size) noexcept;
+
+/// A NUL-terminated copy of @p s that the caller frees with free(), or NULL
+/// when the allocation fails.
+inline char* malloc_c_string(dstd::StringView s) {
+    char* out = static_cast<char*>(std::malloc(s.size() + 1));
+    if (!out) return nullptr;
+    std::memcpy(out, s.data(), s.size());
+    out[s.size()] = '\0';
+    return out;
+}
 
 }  // namespace dftracer::utils::common
 

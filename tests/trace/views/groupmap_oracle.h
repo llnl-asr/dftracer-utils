@@ -44,6 +44,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <span>
 
@@ -414,26 +415,26 @@ inline OccSummary occupancy_summary(const AggAccum& a) {
     OccSummary o;
     o.total = a.occ_total;
     o.span = a.occ_te > a.occ_ts ? a.occ_te - a.occ_ts : 0;
-    if (a.occ_deltas.empty()) return o;
-    dftracer::utils::dstd::Vector<
-        dftracer::utils::dstd::Pair<std::uint64_t, std::int64_t>>
-        pts(a.occ_deltas.begin(), a.occ_deltas.end());
-    std::sort(pts.begin(), pts.end(),
-              [](const auto& x, const auto& y) { return x.first < y.first; });
+    const dftracer::utils::dstd::Map<std::uint64_t, std::int64_t> by_time(
+        a.occ_deltas.begin(), a.occ_deltas.end());
+    // The depth after an endpoint holds until the next endpoint.
     std::int64_t depth = 0;
-    std::uint64_t last = 0, busy = 0, peak = 0;
-    bool started = false;
-    for (const auto& [t, dlt] : pts) {
-        if (started && depth > 0) busy += t - last;
-        depth += dlt;
-        if (depth > 0 && static_cast<std::uint64_t>(depth) > peak)
-            peak = static_cast<std::uint64_t>(depth);
-        last = t;
-        started = true;
+    for (auto at = by_time.begin(); at != by_time.end(); ++at) {
+        depth += at->second;
+        if (depth <= 0) continue;
+        o.active = std::max(o.active, static_cast<std::uint64_t>(depth));
+        const auto next = std::next(at);
+        if (next != by_time.end()) o.busy += next->first - at->first;
     }
-    o.busy = busy;
-    o.active = peak;
     return o;
+}
+
+inline const dftracer::utils::dataframe::FieldStat* spec_stat(
+    const AggAccum& a,
+    const dftracer::utils::trace::views::detail::ViewPlan& plan,
+    std::size_t i) {
+    const int fi = plan.schema->spec_field[i];
+    return fi >= 0 ? &a.fields[fi] : nullptr;
 }
 
 inline double finalize_value(
@@ -443,8 +444,7 @@ inline double finalize_value(
     const dftracer::utils::trace::views::detail::AggSchema& sch = *plan.schema;
     const auto& spec = plan.agg[i];
     const int fi = sch.spec_field[i];
-    const dftracer::utils::dataframe::FieldStat* fs =
-        fi >= 0 ? &a.fields[fi] : nullptr;
+    const dftracer::utils::dataframe::FieldStat* fs = spec_stat(a, plan, i);
     const double N = static_cast<double>(a.count);
     switch (spec.op) {
         case dftracer::utils::trace::views::AggOp::Count:
@@ -500,11 +500,8 @@ inline dftracer::utils::dataframe::FieldNum finalize_value_typed(
     const AggAccum& a,
     const dftracer::utils::trace::views::detail::ViewPlan& plan,
     std::size_t i) {
-    const dftracer::utils::trace::views::detail::AggSchema& sch = *plan.schema;
     const auto& spec = plan.agg[i];
-    const int fi = sch.spec_field[i];
-    const dftracer::utils::dataframe::FieldStat* fs =
-        fi >= 0 ? &a.fields[fi] : nullptr;
+    const dftracer::utils::dataframe::FieldStat* fs = spec_stat(a, plan, i);
     auto exact = [&](std::int64_t bits,
                      double dbl) -> dftracer::utils::dataframe::FieldNum {
         if (!fs) return dftracer::utils::dataframe::FieldNum::of(dbl);

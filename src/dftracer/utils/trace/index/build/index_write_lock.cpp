@@ -2,8 +2,7 @@
 #include <dftracer/utils/coro/async_mutex.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
-#include <dftracer/utils/dstd/shutdown.h>
-#include <dftracer/utils/dstd/singleton.h>
+#include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/store/directory_key.h>
@@ -22,17 +21,13 @@ struct IndexLocks {
         by_path;
 };
 
+void drop_index_locks(IndexLocks& dropped) {
+    const std::lock_guard<std::mutex> lock(dropped.mutex);
+    dropped.by_path.reset();
+}
+
 IndexLocks& locks() {
-    IndexLocks& held = dstd::Singleton<IndexLocks>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            IndexLocks& dropped = dstd::Singleton<IndexLocks>::get();
-            const std::lock_guard<std::mutex> lock(dropped.mutex);
-            dropped.by_path.reset();
-        });
-        return true;
-    }();
-    return held;
+    return dstd::singleton_cleared_at_shutdown<IndexLocks, drop_index_locks>();
 }
 
 }  // namespace

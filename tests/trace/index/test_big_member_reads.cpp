@@ -30,6 +30,8 @@
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
+#include <trace/gzip_member_helpers.h>
+#include <trace/index/build_batch_helpers.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -41,6 +43,7 @@
 #include <thread>
 
 using namespace dftracer::utils;
+using gzip_member_helpers::gzip_member;
 
 namespace {
 
@@ -98,17 +101,8 @@ Trace short_lines(std::size_t bytes, std::uint32_t seed) {
     return t;
 }
 
-dstd::Vector<std::uint8_t> member(dstd::StringView text) {
-    fileio::compress::GzipMemberCompressor c;
-    dstd::Vector<std::uint8_t> out(c.bound(text.size()));
-    auto n = c.compress(text.data(), text.size(), out.data(), out.size());
-    REQUIRE(n.has_value());
-    out.resize(*n);
-    return out;
-}
-
 void append(dstd::Vector<std::uint8_t>& to, dstd::StringView text) {
-    const auto m = member(text);
+    const auto m = gzip_member(text);
     to.insert(to.end(), m.begin(), m.end());
 }
 
@@ -140,27 +134,6 @@ dstd::Vector<std::uint8_t> many_members(const Trace& t) {
         from = to;
     }
     return bytes;
-}
-
-std::size_t peak_above_start(const dstd::Function<void()>& body) {
-    std::atomic<bool> done{false};
-    std::atomic<std::size_t> peak{0};
-    const std::size_t base = memory::detail::Manager::get().stats().live;
-    dstd::Thread sampler([&] {
-        while (!done.load(std::memory_order_relaxed)) {
-            const auto live = memory::detail::Manager::get().stats().live;
-            auto seen = peak.load(std::memory_order_relaxed);
-            while (live > seen && !peak.compare_exchange_weak(
-                                      seen, live, std::memory_order_relaxed)) {
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-    });
-    body();
-    done.store(true);
-    sampler.join();
-    const auto top = peak.load();
-    return top > base ? top - base : 0;
 }
 
 struct Files {
@@ -196,22 +169,14 @@ std::size_t inflate_mismatches(
         inf.set_member_bound(BOUND_BYTES);
         if (cache != nullptr) inf.set_cache(cache, 7);
         if (heads != nullptr) inf.set_index_hint(*heads);
-        off_t offset = 0;
-        auto initialize_result = co_await inf.initialize(fd, offset);
-        if (!initialize_result) co_return;
-        dstd::Vector<unsigned char> buf(1 << 20);
-        while (true) {
-            std::size_t n = 0;
-            auto read_result =
-                co_await inf.read(fd, offset, buf.data(), buf.size(), n);
-            if (!read_result) co_return;
-            if (n == 0) break;
+        auto compare = [&](const unsigned char* data, std::size_t n) {
             if (at + n > expected.size() ||
-                std::memcmp(buf.data(), expected.data() + at, n) != 0)
+                std::memcmp(data, expected.data() + at, n) != 0)
                 ++bad;
             at += n;
-        }
-        ok = true;
+        };
+        auto task = gzip_member_helpers::inflate_into(inf, fd, compare);
+        ok = co_await task;
     });
     REQUIRE(ok);
     return bad + (at == expected.size() ? 0 : 1);
@@ -248,13 +213,7 @@ struct Indexed {
         });
     }
     dstd::String read_lines(std::size_t first, std::size_t last) {
-        trace::reader::internal::GzipReader reader(indexer);
-        dstd::String out;
-        dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
-            out = dftu_utils_test::ok(
-                co_await reader.read_lines_async(first, last));
-        });
-        return out;
+        return gzip_member_helpers::read_lines_of(indexer, first, last);
     }
 };
 
@@ -276,24 +235,8 @@ std::size_t newlines_before(dstd::StringView text, std::size_t at);
 dstd::String read_line_bytes(
     const dstd::SharedPtr<trace::index::gzip::GzipIndexer>& indexer,
     std::size_t from) {
-    trace::reader::internal::GzipReader reader(indexer);
-    auto stream = dftu_utils_test::ok(reader.stream(
-        trace::reader::internal::StreamConfig()
-            .stream_type(trace::reader::internal::StreamType::LineBytes)
-            .range_type(trace::reader::internal::RangeType::ByteRange)
-            .from(from)
-            .to(reader.max_bytes())));
-    dstd::String out;
-    dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
-        dstd::Vector<char> buf(1u << 20);
-        while (true) {
-            const auto n = dftu_utils_test::ok(
-                co_await stream->read_async(buf.data(), buf.size()));
-            if (n == 0) break;
-            out.append(buf.data(), n);
-        }
-    });
-    return out;
+    return gzip_member_helpers::read_stream_from(
+        indexer, trace::reader::internal::StreamType::LineBytes, from);
 }
 
 dstd::String lines_of(dstd::StringView text, std::size_t first,
@@ -331,6 +274,41 @@ std::size_t count_reads(const trace::views::ViewFile& f) {
     return static_cast<std::size_t>(df.columns[0].data<std::uint64_t>()[0]);
 }
 
+template <class RunSmall, class RunBig>
+void check_bounded_peak(dstd::StringView what, std::size_t expect_small,
+                        std::size_t expect_big, RunSmall&& run_small,
+                        RunBig&& run_big, std::size_t budget) {
+    std::size_t n_small = expect_small + 1, n_big = expect_big + 1;
+    const auto p_small = build_batch_helpers::peak_live_above_start(
+        [&] { n_small = run_small(); });
+    const auto p_big =
+        build_batch_helpers::peak_live_above_start([&] { n_big = run_big(); });
+    CHECK(n_small == expect_small);
+    CHECK(n_big == expect_big);
+    MESSAGE(what << " peak: " << p_small << " small, " << p_big << " big");
+    CHECK(p_big <= budget);
+}
+
+// Writes a 6 MiB short-line trace per seed until both flags are set, and runs
+// `body` on it with its index; the directory goes away after each seed.
+template <class Body>
+void for_each_seeded_trace(std::uint32_t seed_base, dstd::StringView tag,
+                           const bool& done_a, const bool& done_b,
+                           Body&& body) {
+    for (std::uint32_t seed = 1; seed <= 80 && !(done_a && done_b); ++seed) {
+        const Trace t = short_lines(std::size_t{6} << 20, seed_base + seed);
+        const dstd::String dir = "/tmp/dftu_bigmember_" + dstd::String(tag) +
+                                 "_" + dstd::to_string(seed);
+        REQUIRE(dstd::fs::create_directories(dir).has_value());
+        dstd::Vector<std::uint8_t> bytes;
+        append(bytes, t.text);
+        write_file(dir + "/t.gz", bytes);
+        Indexed ix(dir + "/t.gz", dir + "/idx");
+        body(t, ix, seed);
+        dstd::fs::remove_all(dir).discard();
+    }
+}
+
 }  // namespace
 
 TEST_SUITE("BigMemberReads") {
@@ -338,31 +316,20 @@ TEST_SUITE("BigMemberReads") {
         "a member after a small one inflates with the memory of a small") {
         Files small(SMALL_BYTES, 1, "a");
         Files big(BIG_BYTES, 1, "b");
-        std::size_t bad_small = 1, bad_big = 1;
-        const auto p_small = peak_above_start([&] {
-            bad_small = inflate_mismatches(small.big, small.trace.text);
-        });
-        const auto p_big = peak_above_start(
-            [&] { bad_big = inflate_mismatches(big.big, big.trace.text); });
-        CHECK(bad_small == 0);
-        CHECK(bad_big == 0);
-        MESSAGE("inflater peak: " << p_small << " small, " << p_big << " big");
-        CHECK(p_big <= BUDGET_BYTES);
+        check_bounded_peak(
+            "inflater", 0, 0,
+            [&] { return inflate_mismatches(small.big, small.trace.text); },
+            [&] { return inflate_mismatches(big.big, big.trace.text); },
+            BUDGET_BYTES);
     }
 
     TEST_CASE("the member line reader holds a bounded part of a big member") {
         Files small(SMALL_BYTES, 2, "c");
         Files big(BIG_BYTES, 2, "d");
-        std::size_t lines_small = 0, lines_big = 0;
-        const auto p_small =
-            peak_above_start([&] { lines_small = members_lines(small.big); });
-        const auto p_big =
-            peak_above_start([&] { lines_big = members_lines(big.big); });
-        CHECK(lines_small == small.trace.lines);
-        CHECK(lines_big == big.trace.lines);
-        MESSAGE("member reader peak: " << p_small << " small, " << p_big
-                                       << " big");
-        CHECK(p_big <= BUDGET_BYTES);
+        check_bounded_peak(
+            "member reader", small.trace.lines, big.trace.lines,
+            [&] { return members_lines(small.big); },
+            [&] { return members_lines(big.big); }, BUDGET_BYTES);
     }
 
     TEST_CASE("the line reader serves lines from every piece of a big member") {
@@ -380,7 +347,7 @@ TEST_SUITE("BigMemberReads") {
         const std::size_t total = fx.trace.lines;
         std::mt19937 rng(11);
         std::size_t compared = 0;
-        const auto before = peak_above_start([&] {
+        const auto before = build_batch_helpers::peak_live_above_start([&] {
             for (const auto& p : pieces) {
                 const std::size_t first = std::min<std::size_t>(
                     static_cast<std::size_t>(p.first_line_num) + 3, total - 4);
@@ -431,35 +398,28 @@ TEST_SUITE("BigMemberReads") {
         // A piece almost always starts mid-line, so search seeds for a file
         // with a piece that starts right after a newline too.
         bool after_newline = false, mid_line = false;
-        for (std::uint32_t seed = 1; seed <= 80 && !(after_newline && mid_line);
-             ++seed) {
-            const Trace t = short_lines(std::size_t{6} << 20, 100 + seed);
-            const dstd::String dir =
-                "/tmp/dftu_bigmember_n_" + dstd::to_string(seed);
-            REQUIRE(dstd::fs::create_directories(dir).has_value());
-            dstd::Vector<std::uint8_t> bytes;
-            append(bytes, t.text);
-            write_file(dir + "/t.gz", bytes);
-            Indexed ix(dir + "/t.gz", dir + "/idx");
-            const auto pieces = ix.indexer->members();
-            for (const auto& p : pieces) {
-                if (p.kind != trace::index::gzip::GzipRecordKind::Restart)
-                    continue;
-                const std::size_t at = static_cast<std::size_t>(p.uc_offset);
-                const bool newline_before = t.text[at - 1] == '\n';
-                // The folds count a line in the piece where it ends.
-                CHECK(p.first_line_num == newlines_before(t.text, at) + 1);
-                const std::size_t first = static_cast<std::size_t>(
-                    p.first_line_num + (newline_before ? 0 : 1));
-                if (first + 2 > t.lines) continue;
-                CAPTURE(seed);
-                CAPTURE(p.member_idx);
-                CHECK(ix.read_lines(first, first + 2) ==
-                      lines_of(t.text, first, first + 2));
-                (newline_before ? after_newline : mid_line) = true;
-            }
-            dstd::fs::remove_all(dir).discard();
-        }
+        for_each_seeded_trace(
+            100, "n", after_newline, mid_line,
+            [&](const Trace& t, Indexed& ix, std::uint32_t seed) {
+                const auto pieces = ix.indexer->members();
+                for (const auto& p : pieces) {
+                    if (p.kind != trace::index::gzip::GzipRecordKind::Restart)
+                        continue;
+                    const std::size_t at =
+                        static_cast<std::size_t>(p.uc_offset);
+                    const bool newline_before = t.text[at - 1] == '\n';
+                    // The folds count a line in the piece where it ends.
+                    CHECK(p.first_line_num == newlines_before(t.text, at) + 1);
+                    const std::size_t first = static_cast<std::size_t>(
+                        p.first_line_num + (newline_before ? 0 : 1));
+                    if (first + 2 > t.lines) continue;
+                    CAPTURE(seed);
+                    CAPTURE(p.member_idx);
+                    CHECK(ix.read_lines(first, first + 2) ==
+                          lines_of(t.text, first, first + 2));
+                    (newline_before ? after_newline : mid_line) = true;
+                }
+            });
         CHECK(mid_line);
         CHECK(after_newline);
     }
@@ -483,15 +443,10 @@ TEST_SUITE("BigMemberReads") {
                 });
             return n;
         };
-        std::size_t n_small = 0, n_big = 0;
-        const auto p_small =
-            peak_above_start([&] { n_small = count(small.big); });
-        const auto p_big = peak_above_start([&] { n_big = count(big.big); });
-        CHECK(n_small == small.trace.lines);
-        CHECK(n_big == big.trace.lines);
-        MESSAGE("line generator peak: " << p_small << " small, " << p_big
-                                        << " big");
-        CHECK(p_big <= DEFAULT_BOUND_BUDGET_BYTES);
+        check_bounded_peak(
+            "line generator", small.trace.lines, big.trace.lines,
+            [&] { return count(small.big); }, [&] { return count(big.big); },
+            DEFAULT_BOUND_BUDGET_BYTES);
     }
 
     TEST_CASE("the view counts a big member like the same lines in members") {
@@ -499,8 +454,8 @@ TEST_SUITE("BigMemberReads") {
         const auto big = view_file(fx.big, fx.dir + "/vidx_big");
         const auto many = view_file(fx.many, fx.dir + "/vidx_many");
         std::size_t from_big = 0;
-        const auto peak =
-            peak_above_start([&] { from_big = count_reads(big); });
+        const auto peak = build_batch_helpers::peak_live_above_start(
+            [&] { from_big = count_reads(big); });
         const auto from_many = count_reads(many);
         CHECK(from_big == fx.trace.reads);
         CHECK(from_many == fx.trace.reads);
@@ -547,37 +502,30 @@ TEST_SUITE("BigMemberReads") {
     TEST_CASE(
         "a byte range inside the first partial line of a piece is aligned") {
         bool mid = false, after_newline = false;
-        for (std::uint32_t seed = 1; seed <= 80 && !(mid && after_newline);
-             ++seed) {
-            const Trace t = short_lines(std::size_t{6} << 20, 300 + seed);
-            const dstd::String dir =
-                "/tmp/dftu_bigmember_b_" + dstd::to_string(seed);
-            REQUIRE(dstd::fs::create_directories(dir).has_value());
-            dstd::Vector<std::uint8_t> bytes;
-            append(bytes, t.text);
-            write_file(dir + "/t.gz", bytes);
-            Indexed ix(dir + "/t.gz", dir + "/idx");
-            for (const auto& p : ix.indexer->members()) {
-                if (p.kind != trace::index::gzip::GzipRecordKind::Restart)
-                    continue;
-                const std::size_t at = static_cast<std::size_t>(p.uc_offset);
-                const std::size_t nl = t.text.find('\n', at);
-                if (nl == dstd::String::npos || nl < at + 2) continue;
-                CAPTURE(seed);
-                CAPTURE(p.member_idx);
-                const bool newline_before = t.text[at - 1] == '\n';
-                // The line under the target, wherever it opens: the range that
-                // ends inside it left it to this one.
-                const std::size_t expect_from =
-                    t.text.rfind('\n', at) == dstd::String::npos
-                        ? 0
-                        : t.text.rfind('\n', at) + 1;
-                CHECK(read_line_bytes(ix.indexer, at + 1) ==
-                      t.text.substr(expect_from));
-                (newline_before ? after_newline : mid) = true;
-            }
-            dstd::fs::remove_all(dir).discard();
-        }
+        for_each_seeded_trace(
+            300, "b", mid, after_newline,
+            [&](const Trace& t, Indexed& ix, std::uint32_t seed) {
+                for (const auto& p : ix.indexer->members()) {
+                    if (p.kind != trace::index::gzip::GzipRecordKind::Restart)
+                        continue;
+                    const std::size_t at =
+                        static_cast<std::size_t>(p.uc_offset);
+                    const std::size_t nl = t.text.find('\n', at);
+                    if (nl == dstd::String::npos || nl < at + 2) continue;
+                    CAPTURE(seed);
+                    CAPTURE(p.member_idx);
+                    const bool newline_before = t.text[at - 1] == '\n';
+                    // The line under the target, wherever it opens: the range
+                    // that ends inside it left it to this one.
+                    const std::size_t expect_from =
+                        t.text.rfind('\n', at) == dstd::String::npos
+                            ? 0
+                            : t.text.rfind('\n', at) + 1;
+                    CHECK(read_line_bytes(ix.indexer, at + 1) ==
+                          t.text.substr(expect_from));
+                    (newline_before ? after_newline : mid) = true;
+                }
+            });
         CHECK(mid);
         CHECK(after_newline);
     }

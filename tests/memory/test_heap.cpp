@@ -7,7 +7,7 @@
 #include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
-#include <fcntl.h>
+#include <memory/child.h>
 #include <memory/fresh_process.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -26,6 +26,7 @@
 
 using namespace dftracer::utils::memory;
 using namespace dftracer::utils::memory::detail;
+using memory_test::run_in_child;
 
 namespace {
 
@@ -79,22 +80,6 @@ void touch(void* p, std::size_t size) {
     }
     CHECK(b[0] == 0xab);
     CHECK(b[size - 1] == 0xab);
-}
-
-int run_in_child(void (*body)()) {
-    pid_t pid = ::fork();
-    if (pid == 0) {
-        no_core_dump::disable();
-        int null = ::open("/dev/null", O_WRONLY);
-        ::dup2(null, STDERR_FILENO);
-        ::dup2(null, STDOUT_FILENO);
-        ::signal(SIGABRT, SIG_DFL);
-        body();
-        ::_exit(0);
-    }
-    int status = 0;
-    ::waitpid(pid, &status, 0);
-    return status;
 }
 
 bool aborted(int status) {

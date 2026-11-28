@@ -298,6 +298,34 @@ class OrderedJoin : public Cursor {
         return ops::compare_keys(L.by, r, s.keys, j) == 0;
     }
 
+    // Whether right row `j` of `s` is of left row `r`'s group, has a time, and
+    // is not after the time of `r`.
+    bool right_due(const LeftBlock& L, std::int64_t r, const Seg& s,
+                   std::int64_t j) const {
+        return same_group(L, r, s, j) && !s.t->is_missing(j) &&
+               s.t->compare(j, *L.t, r) <= 0;
+    }
+
+    // Calls `on_row(seg, j)` for each right row, in feed order, that is of
+    // left row `r`'s group, has a time, and is not after the time of `r`, and
+    // moves the feed past it. Stops at the first row that is not.
+    template <class OnRow>
+    coro::CoroTask<dstd::Result<void>> take_due_right(const LeftBlock& L,
+                                                      std::int64_t r,
+                                                      OnRow on_row) {
+        for (;;) {
+            auto filling = feed_.fill(max_rows_);
+            const auto fill_ok = co_await std::move(filling).or_fail();
+            if (!fill_ok) break;
+            const SegPtr& s = feed_.seg();
+            const std::int64_t j = feed_.i();
+            if (!right_due(L, r, *s, j)) break;
+            on_row(s, j);
+            feed_.advance();
+        }
+        co_return dstd::Result<void>{};
+    }
+
     void push_row(std::int64_t r, Ref ref) {
         if (left_contig_ && !out_left_.empty() && out_left_.back() + 1 != r)
             left_contig_ = false;
@@ -506,9 +534,7 @@ class AsofCursor : public OrderedJoin {
             if (!fill_ok) break;
             const SegPtr& s = feed_.seg();
             const std::int64_t j = feed_.i();
-            if (!same_group(L, r, *s, j) || s->t->is_missing(j) ||
-                s->t->compare(j, lt, r) > 0)
-                break;
+            if (!right_due(L, r, *s, j)) break;
             if (!have_back_ ||
                 back_last_.seg->t->compare(back_last_.i, *s->t, j) != 0)
                 back_first_ = Held{s, j};
@@ -774,27 +800,15 @@ class IntervalCursor : public OrderedJoin {
     // Moves every right row with lo <= the point into the active set.
     coro::CoroTask<dstd::Result<void>> admit(const LeftBlock& L,
                                              std::int64_t r) {
-        for (;;) {
-            auto filling = feed_.fill(max_rows_);
-            const auto fill_ok = co_await std::move(filling).or_fail();
-            if (!fill_ok) break;
-            const SegPtr& s = feed_.seg();
-            const std::int64_t j = feed_.i();
-            if (!same_group(L, r, *s, j) || s->t->is_missing(j) ||
-                s->t->compare(j, *L.t, r) > 0)
-                break;
-            if (!s->hi->is_missing(j)) {
-                if (std::find(chunks_.begin(), chunks_.end(), s) ==
-                    chunks_.end())
-                    chunks_.push_back(s);
-                ++s->live;
-                active_.push_back(Entry{s.get(), j, seq_++});
-                std::push_heap(active_.begin(), active_.end(), hi_greater);
-                dirty_ = true;
-            }
-            feed_.advance();
-        }
-        co_return dstd::Result<void>{};
+        return take_due_right(L, r, [this](const SegPtr& s, std::int64_t j) {
+            if (s->hi->is_missing(j)) return;
+            if (std::find(chunks_.begin(), chunks_.end(), s) == chunks_.end())
+                chunks_.push_back(s);
+            ++s->live;
+            active_.push_back(Entry{s.get(), j, seq_++});
+            std::push_heap(active_.begin(), active_.end(), hi_greater);
+            dirty_ = true;
+        });
     }
 
     bool outer_;

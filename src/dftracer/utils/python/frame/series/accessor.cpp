@@ -34,20 +34,7 @@ PyObject* Accessor_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
     return reinterpret_cast<PyObject*>(self);
 }
 
-void Accessor_dealloc(AccessorObject* self) {
-    if (self->weaklist)
-        PyObject_ClearWeakRefs(reinterpret_cast<PyObject*>(self));
-    Py_XDECREF(self->series);
-    Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
-}
-
-PyObject* Accessor_get_series(PyObject* self, void*) {
-    PyObject* series = core::api::accessor_series(self);
-    Py_INCREF(series);
-    return series;
-}
-
-PyGetSetDef Accessor_getset[] = {{"_s", Accessor_get_series, nullptr,
+PyGetSetDef Accessor_getset[] = {{"_s", holder_series<AccessorObject>, nullptr,
                                   "The Series this accessor reads.", nullptr},
                                  {nullptr, nullptr, nullptr, nullptr, nullptr}};
 
@@ -90,16 +77,9 @@ PyMethodDef List_methods[] = {
 
 void make_type(PyTypeObject& t, const char* name, const char* doc,
                PyMethodDef* methods) {
-    t = {};
-    t.ob_base = {PyObject_HEAD_INIT(nullptr) 0};
-    t.tp_name = name;
-    t.tp_basicsize = sizeof(AccessorObject);
-    t.tp_weaklistoffset = WEAKLIST_OFFSET;
-    t.tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE;
-    t.tp_doc = doc;
+    fill_holder_type<AccessorObject>(t, name, doc, methods,
+                                     Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE);
     t.tp_new = Accessor_new;
-    t.tp_dealloc = reinterpret_cast<destructor>(Accessor_dealloc);
-    t.tp_methods = methods;
     t.tp_getset = Accessor_getset;
 }
 

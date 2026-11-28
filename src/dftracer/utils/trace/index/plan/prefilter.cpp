@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/cpu_features.h>
-#include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/common/jcc_variant.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -245,14 +244,8 @@ const PrefilterKernel* jcc_kernel() {
 
 const PrefilterKernel& resolve_prefilter_kernel(common::JccKernels request,
                                                 bool cpu_affected) {
-    if (!common::prefers_jcc_kernels(request, cpu_affected))
-        return plain::kernel();
-    if (const PrefilterKernel* jcc = jcc_kernel()) return *jcc;
-    if (request == common::JccKernels::Jcc)
-        DFTRACER_UTILS_LOG_WARN(
-            "{}=jcc, but this build has no jcc prefilter kernel; using plain",
-            common::constants::jcc_kernel_settings::KERNELS_ENV);
-    return plain::kernel();
+    return common::resolve_jcc_variant(request, cpu_affected, &plain::kernel,
+                                       &jcc_kernel, "prefilter kernel");
 }
 
 const PrefilterKernel& prefilter_kernel() {
@@ -262,15 +255,7 @@ const PrefilterKernel& prefilter_kernel() {
 }
 
 const PrefilterKernel* prefilter_kernel_variant(common::JccKernels kind) {
-    switch (kind) {
-        case common::JccKernels::Plain:
-            return &plain::kernel();
-        case common::JccKernels::Jcc:
-            return jcc_kernel();
-        case common::JccKernels::Auto:
-            break;
-    }
-    return nullptr;
+    return common::jcc_variant(kind, &plain::kernel, &jcc_kernel);
 }
 
 Prefilter::Prefilter() : kernel_(&prefilter_kernel()) {}

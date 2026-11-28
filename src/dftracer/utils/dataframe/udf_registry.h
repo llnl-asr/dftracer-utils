@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api_udf.h>
 #include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/function_registry.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -22,44 +23,24 @@ class UdfBinding;
 /// A registered scalar UDF: an immutable record that every plan holding a
 /// binding of it shares, so the library behind its callbacks stays loaded
 /// until the last plan is gone, as for @ref OpDesc.
-class UdfRecord {
+class UdfRecord : public FunctionRecord<dftu_udf_desc> {
    public:
-    UdfRecord(const dftu_udf_desc& desc, void* self,
-              dstd::SharedPtr<const void> keep_alive);
-    UdfRecord(const UdfRecord&) = delete;
-    UdfRecord& operator=(const UdfRecord&) = delete;
+    using FunctionRecord::FunctionRecord;
 
-    dstd::StringView name() const noexcept { return name_; }
-    std::int32_t min_args() const noexcept { return desc_.min_args; }
-    std::int32_t max_args() const noexcept { return desc_.max_args; }
+    std::int32_t min_args() const noexcept { return desc().min_args; }
+    std::int32_t max_args() const noexcept { return desc().max_args; }
     bool is_null_aware() const noexcept {
-        return (desc_.flags & DFTU_FN_NULL_AWARE) != 0;
+        return (desc().flags & DFTU_FN_NULL_AWARE) != 0;
     }
-
-   private:
-    friend class UdfBinding;
-    friend dstd::Result<UdfBinding> bind_udf(
-        dstd::SharedPtr<const UdfRecord> udf, dstd::Span<const DataType> args,
-        dstd::Span<const dftu_scalar* const> consts);
-
-    dftu_udf_desc desc_;
-    dstd::String name_;
-    void* self_;
-    dstd::SharedPtr<const void> keep_alive_;
 };
 
 /// A UDF bound to the argument types of one call site. exec of it may run on
 /// several batches at once.
-class UdfBinding {
+class UdfBinding : public FunctionBinding<UdfRecord> {
    public:
-    UdfBinding(UdfBinding&& other) noexcept;
-    UdfBinding& operator=(UdfBinding&&) = delete;
-    UdfBinding(const UdfBinding&) = delete;
-    UdfBinding& operator=(const UdfBinding&) = delete;
-    ~UdfBinding();
+    UdfBinding(UdfBinding&&) noexcept = default;
 
-    const DataType& result_type() const noexcept { return result_; }
-    const UdfRecord& udf() const noexcept { return *udf_; }
+    const UdfRecord& udf() const noexcept { return record(); }
 
     /// The result column over `rows` rows of the argument columns `args`
     /// (one per bound argument, each of `rows` rows). Polls the cancel of
@@ -74,17 +55,7 @@ class UdfBinding {
         dstd::SharedPtr<const UdfRecord> udf, dstd::Span<const DataType> args,
         dstd::Span<const dftu_scalar* const> consts);
 
-    UdfBinding(dstd::SharedPtr<const UdfRecord> udf, void* bound,
-               DataType result, std::uint32_t arg_count) noexcept
-        : udf_(std::move(udf)),
-          bound_(bound),
-          result_(std::move(result)),
-          arg_count_(arg_count) {}
-
-    dstd::SharedPtr<const UdfRecord> udf_;
-    void* bound_;
-    DataType result_;
-    std::uint32_t arg_count_;
+    using FunctionBinding::FunctionBinding;
 };
 
 /// Calls bind of `udf` for argument types `args` (each a type a UDF takes) and

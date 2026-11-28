@@ -55,21 +55,11 @@ TEST_SUITE("View") {
         const dstd::String idx2 = dstd::String(determine_index_path(gz2, ""));
         const dstd::String gz2a = write_agg_engine_trace(parity_sub("two"));
         if (!dstd::fs::exists(gz2).value()) {
-            dstd::String pfw2 = parity_sub("two") + "/agg_engine2.pfw";
-            dftu_utils_test::FileOut ofs(pfw2);
-            const char* names[] = {"read", "write", "open"};
+            const char* const names[] = {"read", "write", "open"};
+            const char* const cats[] = {"POSIX"};
             const int pids[] = {1, 2, 3};
-            int ts = 1000;
-            for (int i = 0; i < 60; ++i) {
-                ofs << R"({"ph":1,"name":")" << names[i % 3]
-                    << R"(","cat":"POSIX","pid":)" << pids[i % 3]
-                    << R"(,"tid":10,"ts":)" << ts << R"(,"dur":)"
-                    << (5 + (i % 11)) << R"(,"args":{}})" << "\n";
-                ts += 100;
-            }
-            ofs.close();
-            dftu_utils_test::compress_file_to_gzip(pfw2, gz2);
-            dstd::fs::remove(pfw2).discard();
+            write_cycling_trace(parity_sub("two") + "/agg_engine2.pfw", gz2, "",
+                                names, cats, pids, 60, 11, "{}");
         }
         SUBCASE("group_by (pid, fhash) across two files") {
             run_both_multi({{dstd::String(gz2a), dstd::String(idx2)},
@@ -90,22 +80,11 @@ TEST_SUITE("View") {
         const dstd::String gz3 = parity_sub("cat") + "/agg_engine_cat.pfw.gz";
         const dstd::String idx3 = dstd::String(determine_index_path(gz3, ""));
         if (!dstd::fs::exists(gz3).value()) {
-            dstd::String pfw3 = parity_sub("cat") + "/agg_engine_cat.pfw";
-            dftu_utils_test::FileOut ofs(pfw3);
-            const char* names[] = {"read", "write", "open"};
-            const char* cats[] = {"POSIX", "posix", "Stdio", "STDIO"};
+            const char* const names[] = {"read", "write", "open"};
+            const char* const cats[] = {"POSIX", "posix", "Stdio", "STDIO"};
             const int pids[] = {1, 2};
-            int ts = 1000;
-            for (int i = 0; i < 80; ++i) {
-                ofs << R"({"ph":1,"name":")" << names[i % 3] << R"(","cat":")"
-                    << cats[i % 4] << R"(","pid":)" << pids[i % 2]
-                    << R"(,"tid":10,"ts":)" << ts << R"(,"dur":)"
-                    << (5 + (i % 13)) << R"(,"args":{}})" << "\n";
-                ts += 100;
-            }
-            ofs.close();
-            dftu_utils_test::compress_file_to_gzip(pfw3, gz3);
-            dstd::fs::remove(pfw3).discard();
+            write_cycling_trace(parity_sub("cat") + "/agg_engine_cat.pfw", gz3,
+                                "", names, cats, pids, 80, 13, "{}");
         }
         SUBCASE("group_by cat, mixed case merges") {
             run_both_file(gz3, idx3, GroupKey::cat(), "cat", 0);
@@ -134,46 +113,23 @@ TEST_SUITE("View") {
         const dstd::String gz5 = rdir + "/agg_engine_resolved_b.pfw.gz";
         const dstd::String idx5 = dstd::String(determine_index_path(gz5, ""));
         if (!dstd::fs::exists(gz4).value() || !dstd::fs::exists(gz5).value()) {
-            dstd::String pfw4 = rdir + "/agg_engine_resolved_a.pfw";
-            dftu_utils_test::FileOut ofs(pfw4);
-            ofs << R"({"name":"FH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"/data/dirA/a.h5","value":"FA1"}})"
-                << "\n"
-                << R"({"name":"HH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"nodeA","value":"HA1"}})"
-                << "\n";
-            const char* names[] = {"read", "write", "open"};
+            const char* const names[] = {"read", "write", "open"};
+            const char* const cats[] = {"POSIX"};
             const int pids[] = {1, 2};
-            int ts = 1000;
-            for (int i = 0; i < 30; ++i) {
-                ofs << R"({"ph":1,"name":")" << names[i % 3]
-                    << R"(","cat":"POSIX","pid":)" << pids[i % 2]
-                    << R"(,"tid":10,"ts":)" << ts << R"(,"dur":)"
-                    << (5 + (i % 11))
-                    << R"(,"args":{"fhash":"FA1","hhash":"HA1"}})" << "\n";
-                ts += 100;
-            }
-            ofs.close();
-            dftu_utils_test::compress_file_to_gzip(pfw4, gz4);
-            dstd::fs::remove(pfw4).discard();
-
-            dstd::String pfw5 = rdir + "/agg_engine_resolved_b.pfw";
-            dftu_utils_test::FileOut ofs5(pfw5);
-            ofs5
-                << R"({"name":"FH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"/data/dirB/b.h5","value":"FB1"}})"
-                << "\n"
-                << R"({"name":"HH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"nodeB","value":"HB1"}})"
-                << "\n";
-            ts = 1000;
-            for (int i = 0; i < 20; ++i) {
-                ofs5 << R"({"ph":1,"name":")" << names[i % 3]
-                     << R"(","cat":"POSIX","pid":)" << pids[i % 2]
-                     << R"(,"tid":10,"ts":)" << ts << R"(,"dur":)"
-                     << (5 + (i % 7))
-                     << R"(,"args":{"fhash":"FB1","hhash":"HB1"}})" << "\n";
-                ts += 100;
-            }
-            ofs5.close();
-            dftu_utils_test::compress_file_to_gzip(pfw5, gz5);
-            dstd::fs::remove(pfw5).discard();
+            write_cycling_trace(
+                rdir + "/agg_engine_resolved_a.pfw", gz4,
+                R"({"name":"FH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"/data/dirA/a.h5","value":"FA1"}})"
+                "\n"
+                R"({"name":"HH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"nodeA","value":"HA1"}})"
+                "\n",
+                names, cats, pids, 30, 11, R"({"fhash":"FA1","hhash":"HA1"})");
+            write_cycling_trace(
+                rdir + "/agg_engine_resolved_b.pfw", gz5,
+                R"({"name":"FH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"/data/dirB/b.h5","value":"FB1"}})"
+                "\n"
+                R"({"name":"HH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"nodeB","value":"HB1"}})"
+                "\n",
+                names, cats, pids, 20, 7, R"({"fhash":"FB1","hhash":"HB1"})");
         }
         SUBCASE("group_by file_path across two files") {
             run_both_multi({{dstd::String(gz4), dstd::String(idx4)},
@@ -214,27 +170,18 @@ TEST_SUITE("View") {
         const dstd::String gz6 = parity_sub("rank") + "/agg_engine_rank.pfw.gz";
         const dstd::String idx6 = dstd::String(determine_index_path(gz6, ""));
         if (!dstd::fs::exists(gz6).value()) {
-            dstd::String pfw6 = parity_sub("rank") + "/agg_engine_rank.pfw";
-            dftu_utils_test::FileOut ofs(pfw6);
-            ofs << R"({"ph":4,"name":"PR","cat":"dftracer","pid":100,"tid":0,"args":{"name":"rank","value":"0"}})"
-                << "\n"
-                << R"({"ph":4,"name":"PR","cat":"dftracer","pid":200,"tid":0,"args":{"name":"rank","value":"1"}})"
-                << "\n"
-                << R"({"ph":4,"name":"PR","cat":"dftracer","pid":300,"tid":0,"args":{"name":"rank","value":"2"}})"
-                << "\n";
-            const char* names[] = {"read", "write", "open"};
+            const char* const names[] = {"read", "write", "open"};
+            const char* const cats[] = {"POSIX"};
             const int pids[] = {100, 200, 300};
-            int ts = 1000;
-            for (int i = 0; i < 90; ++i) {
-                ofs << R"({"ph":1,"name":")" << names[i % 3]
-                    << R"(","cat":"POSIX","pid":)" << pids[i % 3]
-                    << R"(,"tid":10,"ts":)" << ts << R"(,"dur":)"
-                    << (5 + (i % 17)) << R"(,"args":{}})" << "\n";
-                ts += 100;
-            }
-            ofs.close();
-            dftu_utils_test::compress_file_to_gzip(pfw6, gz6);
-            dstd::fs::remove(pfw6).discard();
+            write_cycling_trace(
+                parity_sub("rank") + "/agg_engine_rank.pfw", gz6,
+                R"({"ph":4,"name":"PR","cat":"dftracer","pid":100,"tid":0,"args":{"name":"rank","value":"0"}})"
+                "\n"
+                R"({"ph":4,"name":"PR","cat":"dftracer","pid":200,"tid":0,"args":{"name":"rank","value":"1"}})"
+                "\n"
+                R"({"ph":4,"name":"PR","cat":"dftracer","pid":300,"tid":0,"args":{"name":"rank","value":"2"}})"
+                "\n",
+                names, cats, pids, 90, 17, "{}");
         }
         SUBCASE("group_by rank") {
             run_both_file(gz6, idx6, GroupKey::rank(), "rank", 0);
@@ -306,10 +253,7 @@ TEST_SUITE("View") {
                 std::uint64_t mem_budget) {
                 auto build = [&] {
                     views::detail::scan::ScanPlan v =
-                        views::detail::scan::from_file(dstd::String(gz7),
-                                                       dstd::String(idx7));
-                    if (mem_budget)
-                        v = views::detail::scan::memory_budget(v, mem_budget);
+                        aggparity::budgeted_plan(gz7, idx7, mem_budget);
                     return agg_of(
                         views::detail::scan::group_by(v, {GroupKey::name()}));
                 };
@@ -381,10 +325,7 @@ TEST_SUITE("View") {
         auto run_single_scan_dyn = [&](std::uint64_t mem_budget) {
             auto build = [&] {
                 views::detail::scan::ScanPlan v =
-                    views::detail::scan::from_file(dstd::String(gz7),
-                                                   dstd::String(idx7));
-                if (mem_budget)
-                    v = views::detail::scan::memory_budget(v, mem_budget);
+                    aggparity::budgeted_plan(gz7, idx7, mem_budget);
                 return views::detail::scan::agg_numeric_args(
                     views::detail::scan::group_by(v, {GroupKey::name()}),
                     {AggSpec(AggOp::Mean), AggSpec(AggOp::Sum),
@@ -405,10 +346,7 @@ TEST_SUITE("View") {
         auto run_mixed = [&](std::uint64_t mem_budget) {
             auto build = [&] {
                 views::detail::scan::ScanPlan v =
-                    views::detail::scan::from_file(dstd::String(gz7),
-                                                   dstd::String(idx7));
-                if (mem_budget)
-                    v = views::detail::scan::memory_budget(v, mem_budget);
+                    aggparity::budgeted_plan(gz7, idx7, mem_budget);
                 return views::detail::scan::agg_numeric_args(
                     views::detail::scan::agg(
                         views::detail::scan::group_by(v, {GroupKey::name()}),
@@ -442,10 +380,7 @@ TEST_SUITE("View") {
                 std::uint64_t mem_budget) {
                 auto build = [&] {
                     views::detail::scan::ScanPlan v =
-                        views::detail::scan::from_file(dstd::String(gz),
-                                                       dstd::String(idx));
-                    if (mem_budget)
-                        v = views::detail::scan::memory_budget(v, mem_budget);
+                        aggparity::budgeted_plan(gz, idx, mem_budget);
                     views::detail::scan::ScanPlan grouped =
                         extra_gks.empty()
                             ? v
@@ -586,10 +521,7 @@ TEST_SUITE("View") {
         auto run_both_hist = [&](std::uint64_t mem_budget) {
             auto build = [&] {
                 views::detail::scan::ScanPlan v =
-                    views::detail::scan::from_file(dstd::String(gz),
-                                                   dstd::String(idx));
-                if (mem_budget)
-                    v = views::detail::scan::memory_budget(v, mem_budget);
+                    aggparity::budgeted_plan(gz, idx, mem_budget);
                 return views::detail::scan::agg(
                     views::detail::scan::group_by(v, {GroupKey::cat()}),
                     {{AggOp::Count, "", "n"}, {AggOp::Hist, "dur", "h"}});
@@ -608,14 +540,7 @@ TEST_SUITE("View") {
                 REQUIRE(er >= 0);
                 CHECK(bnum(legacy, lr, "n") ==
                       doctest::Approx(bnum(engine, er, "n")));
-                const auto lb = hist_bins(legacy, lr, "h");
-                const auto eb = hist_bins(engine, er, "h");
-                REQUIRE(lb.size() == eb.size());
-                for (std::size_t i = 0; i < lb.size(); ++i) {
-                    CHECK(lb[i].lower == doctest::Approx(eb[i].lower));
-                    CHECK(lb[i].upper == doctest::Approx(eb[i].upper));
-                    CHECK(lb[i].count == eb[i].count);
-                }
+                check_hist_cell(legacy, lr, engine, er, "h");
             }
         };
         SUBCASE("group_by cat + Hist") { run_both_hist(0); }

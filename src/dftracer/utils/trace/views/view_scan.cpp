@@ -713,24 +713,31 @@ coro::CoroTask<dstd::Result<ExportStats>> for_each_scanned_batch(
                                 if (!parsed) continue;
                                 json::Value& record = *parsed;
                                 FoldEvent& fe = fold_events.append();
-                                if (vdef.by_path)
-                                    decode_record_into(
-                                        fe, record, *intern, any_wants_schema,
-                                        any_wants_schema ||
-                                                any_reads_every_field ||
-                                                vdef.paths.empty()
-                                            ? nullptr
-                                            : &vdef.paths,
-                                        vdef.record_schema, &vdef.path_fields,
-                                        any_wants_schema ? INDEX_MAX_CHILDREN
-                                                         : 0,
-                                        &hints,
-                                        any_wants_schema && skip_never_indexed,
-                                        &*cache);
-                                else
+                                if (vdef.by_path) {
+                                    const DecodeOptions options{
+                                        .capture_schema = any_wants_schema,
+                                        .paths =
+                                            any_wants_schema ||
+                                                    any_reads_every_field ||
+                                                    vdef.paths.empty()
+                                                ? nullptr
+                                                : &vdef.paths,
+                                        .record_schema = vdef.record_schema,
+                                        .path_fields = &vdef.path_fields,
+                                        .max_children = any_wants_schema
+                                                            ? INDEX_MAX_CHILDREN
+                                                            : 0,
+                                        .hints = &hints,
+                                        .skip_never_indexed =
+                                            any_wants_schema &&
+                                            skip_never_indexed};
+                                    decode_record_into(fe, record, *intern,
+                                                       options, &*cache);
+                                } else {
                                     extract_fold_event_into(
                                         fe, record, *intern, any_needs_args,
                                         &*cache, nullptr, any_wants_schema);
+                                }
                                 if (json::detail::ValueAccess::broken(record))
                                     fold_events.discard_last();
                             }
@@ -780,17 +787,7 @@ coro::CoroTask<dstd::Result<ExportStats>> for_each_scanned_batch(
     // units sealed. Pruning is decided inside gather_units, after the folds
     // were attached, so it cannot be a requirement they declare - it has to
     // land here, as a coverage fact.
-    if (skipped == 0) {
-        dstd::HashMap<dstd::StringView, dstd::Pair<std::size_t, std::size_t>>
-            per_file;
-        for (const auto& u : units) {
-            auto& c = per_file[u.file_path];
-            ++c.first;
-            if (covered.covers(u.file_path, u.checkpoint_idx)) ++c.second;
-        }
-        for (const auto& [file, c] : per_file)
-            if (c.first == c.second) covered.add_file(file);
-    }
+    if (skipped == 0) covered.add_whole_files(units);
 
     for (std::size_t w = 0; w < nworkers; ++w)
         for (std::size_t k = 0; k < folds.size(); ++k)

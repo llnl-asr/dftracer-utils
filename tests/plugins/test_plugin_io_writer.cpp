@@ -24,6 +24,7 @@
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <plugins/host_fixture.h>
 #include <plugins/test_abi_ctx.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -41,25 +42,7 @@ using namespace dftracer::utils;
 
 namespace {
 
-struct TrivialSlice {
-    explicit TrivialSlice(const dftracer::utils::plugins::Config&) {}
-    void step(dataframe::FrameView, dftracer::utils::plugins::Host) {}
-    void merge(TrivialSlice&) {}
-    void finalize(dftracer::utils::plugins::Host) {}
-};
-
-struct HostFixture {
-    dstd::StringIntern intern;
-    dftu_plugin* plugin =
-        dftracer::utils::plugins::make_plugin<TrivialSlice>(nullptr);
-    dstd::UniquePtr<plugins::host::PluginFold> fold =
-        dstd::make_unique<plugins::host::PluginFold>(plugin, intern);
-    dftu_plugin_host& host() { return fold->host(); }
-    ~HostFixture() {
-        fold.reset();
-        if (plugin && plugin->destroy) plugin->destroy(plugin->self);
-    }
-};
+using plugin_test::HostFixture;
 
 std::uint64_t file_size(dstd::CStringView path) {
     struct stat st{};
@@ -90,6 +73,35 @@ dftu_status drive_status(dftu_plugin_host& host, MakeTask make,
     return driver.run(make(driver.host()), message);
 }
 
+// Drives the task over a fresh host and checks it ends with DFTU_OK.
+template <class MakeTask>
+void drive_fresh(MakeTask make) {
+    HostFixture fx;
+    drive_task(fx.host(), make);
+}
+
+// Drives the task over a fresh host; its status, and the message in `message`.
+template <class MakeTask>
+dftu_status drive_status_fresh(MakeTask make, dstd::String* message) {
+    HostFixture fx;
+    return drive_status(fx.host(), make, message);
+}
+
+// Writes `text` to `name` in the scratch directory and gives the path.
+dstd::String write_scratch(dftu_utils_test::TestEnvironment& env,
+                           dstd::CStringView name, dstd::StringView text) {
+    dstd::String path = env.dir() + "/" + name.c_str();
+    dstd::fs::write_file(dstd::PathView(path), text).discard();
+    return path;
+}
+
+struct iovec make_iov(const void* base, std::size_t len) {
+    struct iovec v;
+    v.iov_base = const_cast<void*>(base);
+    v.iov_len = len;
+    return v;
+}
+
 // Vectored write then vectored positional read back, with an lseek in between.
 dftracer::utils::plugins::Task vectored_roundtrip(
     dftracer::utils::plugins::Host h, dstd::String path, std::int64_t* wrote,
@@ -101,11 +113,7 @@ dftracer::utils::plugins::Task vectored_roundtrip(
 
     const char a[] = "hello ";
     const char b[] = "vectored world";
-    struct iovec wv[2];
-    wv[0].iov_base = const_cast<char*>(a);
-    wv[0].iov_len = 6;  // no NUL
-    wv[1].iov_base = const_cast<char*>(b);
-    wv[1].iov_len = 14;
+    struct iovec wv[2] = {make_iov(a, 6), make_iov(b, 14)};  // a has no NUL
     co_await io.writev(fd, dstd::Span<const struct iovec>(wv, 2), wrote);
 
     // Confirm the offset advanced to the total written via SEEK_CUR(0).
@@ -113,11 +121,7 @@ dftracer::utils::plugins::Task vectored_roundtrip(
 
     char buf0[6] = {};
     char buf1[14] = {};
-    struct iovec rv[2];
-    rv[0].iov_base = buf0;
-    rv[0].iov_len = 6;
-    rv[1].iov_base = buf1;
-    rv[1].iov_len = 14;
+    struct iovec rv[2] = {make_iov(buf0, 6), make_iov(buf1, 14)};
     std::int64_t rn = 0;
     co_await io.preadv(fd, dstd::Span<const struct iovec>(rv, 2), 0, &rn);
     got->assign(buf0, 6);
@@ -152,11 +156,7 @@ dftracer::utils::plugins::Task positional_vectored(
     co_await io.pwrite(fd, dstd::ByteView(head, 4), 0, &n);
     const char t0[] = "BB";
     const char t1[] = "CC";
-    struct iovec wv[2];
-    wv[0].iov_base = const_cast<char*>(t0);
-    wv[0].iov_len = 2;
-    wv[1].iov_base = const_cast<char*>(t1);
-    wv[1].iov_len = 2;
+    struct iovec wv[2] = {make_iov(t0, 2), make_iov(t1, 2)};
     co_await io.pwritev(fd, dstd::Span<const struct iovec>(wv, 2), 4, &n);
     char buf[8] = {};
     co_await io.pread(fd, dstd::MutableByteView(buf, 8), 0, &n);
@@ -675,14 +675,11 @@ TEST_CASE("plugin cxx: Fs reads, writes, lists, finds and stats files") {
 
 TEST_CASE("plugin cxx: LineReader batches a plain file by line range") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String path = env.dir() + "/sdk_lines.txt";
-    dstd::fs::write_file(dstd::PathView(path), dstd::String("a\nb\nc\nd\ne"))
-        .discard();
+    dstd::String path = write_scratch(env, "sdk_lines.txt", "a\nb\nc\nd\ne");
 
-    HostFixture fx;
     dstd::Vector<dstd::String> lines;
     dstd::Vector<std::uint64_t> firsts;
-    drive_task(fx.host(), [&](Host h) {
+    drive_fresh([&](Host h) {
         return read_lines_sdk(h, path.c_str(), 2, 0, &lines, &firsts);
     });
     REQUIRE(lines.size() == 4);
@@ -696,36 +693,30 @@ TEST_CASE("plugin cxx: LineReader batches a plain file by line range") {
 TEST_CASE("plugin cxx: LineReader on a missing file fails with NOT_FOUND") {
     dftu_utils_test::TestEnvironment env(0);
     dstd::String path = env.dir() + "/absent.txt";
-    HostFixture fx;
     dstd::String message;
-    const dftu_status status = drive_status(
-        fx.host(), [&](Host h) { return lines_missing_sdk(h, path.c_str()); },
-        &message);
+    const dftu_status status = drive_status_fresh(
+        [&](Host h) { return lines_missing_sdk(h, path.c_str()); }, &message);
     CHECK(status == DFTU_E_NOT_FOUND);
     CHECK(message.find("lines_open") != dstd::String::npos);
 }
 
 TEST_CASE("plugin cxx: ChunkReader reads a file in chunks") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String path = env.dir() + "/sdk_chunks.bin";
     const dstd::String body = "0123456789abcdef0123";
-    dstd::fs::write_file(dstd::PathView(path), body).discard();
+    dstd::String path = write_scratch(env, "sdk_chunks.bin", body);
 
-    HostFixture fx;
     dstd::String got;
-    drive_task(fx.host(), [&](Host h) {
-        return read_chunks_sdk(h, path.c_str(), 7, &got);
-    });
+    drive_fresh(
+        [&](Host h) { return read_chunks_sdk(h, path.c_str(), 7, &got); });
     CHECK(got == body);
 }
 
 TEST_CASE("plugin cxx: GzWriter writes lines that LineReader reads back") {
     dftu_utils_test::TestEnvironment env(0);
     dstd::String path = env.dir() + "/sdk_gz.pfw.gz";
-    HostFixture fx;
     dftracer::utils::plugins::GzSummary summary;
     dstd::Vector<dstd::String> back;
-    drive_task(fx.host(), [&](Host h) {
+    drive_fresh([&](Host h) {
         return gz_roundtrip_sdk(h, path.c_str(), &summary, &back);
     });
     CHECK(summary.lines() == 3);
@@ -738,11 +729,9 @@ TEST_CASE("plugin cxx: GzWriter writes lines that LineReader reads back") {
 TEST_CASE("plugin cxx: GzWriter append without a final newline is INVALID") {
     dftu_utils_test::TestEnvironment env(0);
     dstd::String path = env.dir() + "/sdk_bad.pfw.gz";
-    HostFixture fx;
     dstd::String message;
-    const dftu_status status = drive_status(
-        fx.host(), [&](Host h) { return gz_bad_append_sdk(h, path.c_str()); },
-        &message);
+    const dftu_status status = drive_status_fresh(
+        [&](Host h) { return gz_bad_append_sdk(h, path.c_str()); }, &message);
     CHECK(status == DFTU_E_INVALID);
 }
 

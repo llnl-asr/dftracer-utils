@@ -41,6 +41,14 @@ void permute_blocks(Vec& v, dstd::Span<const std::int64_t> perm,
                  });
 }
 
+// dst[o * stride + j] = src[g * stride + j] for the `stride` cells of a group.
+template <class Vec>
+void copy_group(Vec& dst, const Vec& src, std::size_t stride, std::size_t o,
+                std::size_t g) {
+    for (std::size_t j = 0; j < stride; ++j)
+        dst[o * stride + j] = src[g * stride + j];
+}
+
 dstd::Vector<std::int64_t> iota_to(std::size_t n) {
     dstd::Vector<std::int64_t> v(n);
     std::iota(v.begin(), v.end(), std::int64_t{0});
@@ -206,110 +214,50 @@ AggStatePtr agg_extract_groups(const AggState& st_in,
         }
         out->grow_group();
 
-        out->counts[o] = st.counts[static_cast<std::size_t>(g)];
-        const std::size_t base = static_cast<std::size_t>(g) * st.nf;
-        for (std::size_t fj = 0; fj < st.nf; ++fj)
-            out->fstats[o * st.nf + fj] = st.fstats[base + fj];
+        const auto gi = static_cast<std::size_t>(g);
+        out->counts[o] = st.counts[gi];
+        copy_group(out->fstats, st.fstats, st.nf, o, gi);
         if (st.has_fl) {
-            for (std::size_t fj = 0; fj < st.nf; ++fj) {
-                out->fl_first[o * st.nf + fj] = st.fl_first[base + fj];
-                out->fl_last[o * st.nf + fj] = st.fl_last[base + fj];
-                out->fl_first_s[o * st.nf + fj] = st.fl_first_s[base + fj];
-                out->fl_last_s[o * st.nf + fj] = st.fl_last_s[base + fj];
-                out->fl_first_idx[o * st.nf + fj] = st.fl_first_idx[base + fj];
-                out->fl_last_idx[o * st.nf + fj] = st.fl_last_idx[base + fj];
-            }
+            copy_group(out->fl_first, st.fl_first, st.nf, o, gi);
+            copy_group(out->fl_last, st.fl_last, st.nf, o, gi);
+            copy_group(out->fl_first_s, st.fl_first_s, st.nf, o, gi);
+            copy_group(out->fl_last_s, st.fl_last_s, st.nf, o, gi);
+            copy_group(out->fl_first_idx, st.fl_first_idx, st.nf, o, gi);
+            copy_group(out->fl_last_idx, st.fl_last_idx, st.nf, o, gi);
         }
-        if (st.has_sketch) {
-            const std::size_t sbase = static_cast<std::size_t>(g) * st.n_sketch;
-            for (std::size_t sk = 0; sk < st.n_sketch; ++sk)
-                out->sketches[o * st.n_sketch + sk] = st.sketches[sbase + sk];
-        }
+        if (st.has_sketch)
+            copy_group(out->sketches, st.sketches, st.n_sketch, o, gi);
         if (st.has_arg) {
-            const std::size_t abase = static_cast<std::size_t>(g) * st.n_arg;
-            for (std::size_t slot = 0; slot < st.n_arg; ++slot) {
-                out->arg_by[o * st.n_arg + slot] = st.arg_by[abase + slot];
-                out->arg_has[o * st.n_arg + slot] = st.arg_has[abase + slot];
-            }
-            const std::size_t rbase =
-                static_cast<std::size_t>(g) * st.n_arg_repr;
-            for (std::size_t ri = 0; ri < st.n_arg_repr; ++ri)
-                out->arg_repr[o * st.n_arg_repr + ri] = st.arg_repr[rbase + ri];
+            copy_group(out->arg_by, st.arg_by, st.n_arg, o, gi);
+            copy_group(out->arg_has, st.arg_has, st.n_arg, o, gi);
+            copy_group(out->arg_repr, st.arg_repr, st.n_arg_repr, o, gi);
         }
         if (st.has_apos) {
-            const std::size_t pbase = static_cast<std::size_t>(g) * st.n_apos;
-            for (std::size_t slot = 0; slot < st.n_apos; ++slot) {
-                out->apos_bits[o * st.n_apos + slot] =
-                    st.apos_bits[pbase + slot];
-                out->apos_rank[o * st.n_apos + slot] =
-                    st.apos_rank[pbase + slot];
-                out->apos_dom[o * st.n_apos + slot] = st.apos_dom[pbase + slot];
-            }
+            copy_group(out->apos_bits, st.apos_bits, st.n_apos, o, gi);
+            copy_group(out->apos_rank, st.apos_rank, st.n_apos, o, gi);
+            copy_group(out->apos_dom, st.apos_dom, st.n_apos, o, gi);
         }
         if (st.has_bw) {
-            const std::size_t wbase = static_cast<std::size_t>(g) * st.n_bw;
-            for (std::size_t slot = 0; slot < st.n_bw; ++slot) {
-                out->bw_acc[o * st.n_bw + slot] = st.bw_acc[wbase + slot];
-                out->bw_seen[o * st.n_bw + slot] = st.bw_seen[wbase + slot];
-            }
+            copy_group(out->bw_acc, st.bw_acc, st.n_bw, o, gi);
+            copy_group(out->bw_seen, st.bw_seen, st.n_bw, o, gi);
         }
-        if (st.has_bitor) {
-            const std::size_t bbase = static_cast<std::size_t>(g) * st.n_bitor;
-            for (std::size_t slot = 0; slot < st.n_bitor; ++slot)
-                out->bitor_acc[o * st.n_bitor + slot] =
-                    st.bitor_acc[bbase + slot];
-        }
-        if (st.has_prod) {
-            const std::size_t pbase = static_cast<std::size_t>(g) * st.n_prod;
-            for (std::size_t slot = 0; slot < st.n_prod; ++slot)
-                out->prod_acc[o * st.n_prod + slot] = st.prod_acc[pbase + slot];
-        }
-        if (st.has_qv) {
-            const std::size_t qbase = static_cast<std::size_t>(g) * st.n_qv;
-            for (std::size_t slot = 0; slot < st.n_qv; ++slot)
-                out->qv[o * st.n_qv + slot] = st.qv[qbase + slot];
-        }
-        if (st.has_msk) {
-            const std::size_t mbase = static_cast<std::size_t>(g) * st.n_msk;
-            for (std::size_t slot = 0; slot < st.n_msk; ++slot)
-                out->msk[o * st.n_msk + slot] = st.msk[mbase + slot];
-        }
-        if (st.has_kmv) {
-            const std::size_t kbase = static_cast<std::size_t>(g) * st.n_kmv;
-            for (std::size_t slot = 0; slot < st.n_kmv; ++slot)
-                out->kmv[o * st.n_kmv + slot] = st.kmv[kbase + slot];
-        }
-        if (st.has_lst) {
-            const std::size_t lbase = static_cast<std::size_t>(g) * st.n_lst;
-            for (std::size_t slot = 0; slot < st.n_lst; ++slot)
-                out->lst[o * st.n_lst + slot] = st.lst[lbase + slot];
-        }
-        if (st.has_ss) {
-            const std::size_t sbase = static_cast<std::size_t>(g) * st.n_ss;
-            for (std::size_t slot = 0; slot < st.n_ss; ++slot)
-                out->ss_counters[o * st.n_ss + slot] =
-                    st.ss_counters[sbase + slot];
-        }
-        if (st.has_co) {
-            const std::size_t cbase = static_cast<std::size_t>(g) * st.n_co;
-            for (std::size_t slot = 0; slot < st.n_co; ++slot)
-                out->co[o * st.n_co + slot] = st.co[cbase + slot];
-        }
-        if (st.has_set) {
-            const std::size_t setbase = static_cast<std::size_t>(g) * st.n_set;
-            for (std::size_t slot = 0; slot < st.n_set; ++slot)
-                out->sets[o * st.n_set + slot] = st.sets[setbase + slot];
-        }
+        if (st.has_bitor)
+            copy_group(out->bitor_acc, st.bitor_acc, st.n_bitor, o, gi);
+        if (st.has_prod)
+            copy_group(out->prod_acc, st.prod_acc, st.n_prod, o, gi);
+        if (st.has_qv) copy_group(out->qv, st.qv, st.n_qv, o, gi);
+        if (st.has_msk) copy_group(out->msk, st.msk, st.n_msk, o, gi);
+        if (st.has_kmv) copy_group(out->kmv, st.kmv, st.n_kmv, o, gi);
+        if (st.has_lst) copy_group(out->lst, st.lst, st.n_lst, o, gi);
+        if (st.has_ss)
+            copy_group(out->ss_counters, st.ss_counters, st.n_ss, o, gi);
+        if (st.has_co) copy_group(out->co, st.co, st.n_co, o, gi);
+        if (st.has_set) copy_group(out->sets, st.sets, st.n_set, o, gi);
         if (st.has_occ) {
-            const std::size_t obase = static_cast<std::size_t>(g) * st.n_occ;
-            for (std::size_t slot = 0; slot < st.n_occ; ++slot) {
-                out->occ_deltas[o * st.n_occ + slot] =
-                    st.occ_deltas[obase + slot];
-                out->occ_total[o * st.n_occ + slot] =
-                    st.occ_total[obase + slot];
-                out->occ_ts[o * st.n_occ + slot] = st.occ_ts[obase + slot];
-                out->occ_te[o * st.n_occ + slot] = st.occ_te[obase + slot];
-            }
+            copy_group(out->occ_deltas, st.occ_deltas, st.n_occ, o, gi);
+            copy_group(out->occ_total, st.occ_total, st.n_occ, o, gi);
+            copy_group(out->occ_ts, st.occ_ts, st.n_occ, o, gi);
+            copy_group(out->occ_te, st.occ_te, st.n_occ, o, gi);
         }
         if (st.has_dyn) {
             if (st.dyn_light_on)

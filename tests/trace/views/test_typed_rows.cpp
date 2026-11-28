@@ -58,15 +58,7 @@ dstd::String write_access(TestEnvironment& env, dstd::StringView extra) {
         }
         out << extra;
     }
-    const dstd::String gz = plain + ".gz";
-    REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
-                                                               16 * 1024));
-    dstd::fs::remove(plain).discard();
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}))
-            .build());
-    return gz;
+    return gzip_and_index(plain, 16 * 1024);
 }
 
 struct Wide {
@@ -76,12 +68,6 @@ struct Wide {
     trace::index::Field<dstd::Optional<dstd::String>, "s"> s;
     trace::index::Field<dstd::Optional<trace::index::Json>, "j"> j;
 };
-
-View view_of(dstd::CStringView gz) {
-    return View::from_file(
-        dstd::String(gz),
-        dstd::String(dstd::String(determine_index_path(gz, ""))));
-}
 
 }  // namespace
 
@@ -155,9 +141,7 @@ TEST_SUITE("TypedRows") {
                        R"("tid":1,"ts":)"
                     << 1000 + i << R"(,"dur":5,"args":{"size":)" << i << "}}\n";
         }
-        const dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
-        dstd::fs::remove(pfw).discard();
+        const dstd::String gz = test_view_common::gzip_pfw(pfw);
         const auto events = run(rows<Event>(view_of(gz)));
         REQUIRE(events.size() == 20);
         for (const Event& e : events) {
@@ -187,14 +171,7 @@ TEST_SUITE("TypedRows") {
             out << R"({"k":7,"big":123456789012345678901234567890,"s":"f"})"
                 << "\n";
         }
-        const dstd::String gz = plain + ".gz";
-        REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
-                                                                   1 << 20));
-        dstd::fs::remove(plain).discard();
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}))
-                .build());
+        const dstd::String gz = gzip_and_index(plain, 1 << 20);
         auto got = run(rows<Wide>(view_of(gz)));
         REQUIRE(got.size() == 7);
         std::sort(got.begin(), got.end(),

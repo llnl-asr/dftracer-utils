@@ -10,6 +10,21 @@ using namespace dftracer::utils;
 
 using namespace dftracer::utils::trace::index::schemas::dft::agg;
 
+namespace {
+
+void check_moments(const MetricStats& stats, std::uint64_t count, double mean,
+                   double total, double min, double max, double stddev,
+                   double stddev_epsilon) {
+    CHECK(stats.count() == count);
+    CHECK(stats.mean() == doctest::Approx(mean));
+    CHECK(stats.total() == total);
+    CHECK(stats.min() == min);
+    CHECK(stats.max() == max);
+    CHECK(stats.stddev() == doctest::Approx(stddev).epsilon(stddev_epsilon));
+}
+
+}  // namespace
+
 TEST_SUITE("MetricStats") {
     TEST_CASE("MetricStats - Single value") {
         MetricStats stats;
@@ -28,15 +43,8 @@ TEST_SUITE("MetricStats") {
         stats.update(10.0);
         stats.update(20.0);
 
-        CHECK(stats.count() == 2);
-        CHECK(stats.mean() == doctest::Approx(15.0));
-        CHECK(stats.total() == 30);
-        CHECK(stats.min() == 10);
-        CHECK(stats.max() == 20);
-
         // stddev = sqrt(((10-15)^2 + (20-15)^2) / 1) = sqrt(50) ~ 7.071
-        double stddev = stats.stddev();
-        CHECK(stddev == doctest::Approx(std::sqrt(50.0)).epsilon(0.001));
+        check_moments(stats, 2, 15.0, 30, 10, 20, std::sqrt(50.0), 0.001);
     }
 
     TEST_CASE("MetricStats - Known distribution") {
@@ -48,16 +56,9 @@ TEST_SUITE("MetricStats") {
             stats.update(v);
         }
 
-        CHECK(stats.count() == 8);
-        CHECK(stats.mean() == doctest::Approx(5.0));
-        CHECK(stats.total() == 40);
-        CHECK(stats.min() == 2);
-        CHECK(stats.max() == 9);
-
         // Sample stddev = sqrt(sum((x-mean)^2) / (n-1))
         // = sqrt((9+1+1+1+0+0+4+16)/7) = sqrt(32/7) ~ 2.138
-        double stddev = stats.stddev();
-        CHECK(stddev == doctest::Approx(std::sqrt(32.0 / 7.0)).epsilon(0.01));
+        check_moments(stats, 8, 5.0, 40, 2, 9, std::sqrt(32.0 / 7.0), 0.01);
     }
 
     TEST_CASE("MetricStats - Identical values") {

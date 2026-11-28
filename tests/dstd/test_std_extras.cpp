@@ -207,20 +207,23 @@ TEST_CASE("Thread takes a stack size at start") {
     CHECK(got < 2 * WANT);
 }
 
-TEST_CASE("to_chars writes integers and the shortest float that reads back") {
+namespace {
+
+/// Checks that to_chars writes @p value as @p want.
+template <class T>
+void check_writes(T value, dstd::StringView want) {
     char buf[32];
-    auto r = dstd::to_chars(buf, buf + sizeof(buf), -1234);
+    auto r = dstd::to_chars(buf, buf + sizeof(buf), value);
     REQUIRE(r.ec == std::errc{});
-    CHECK(dstd::StringView(buf, static_cast<std::size_t>(r.ptr - buf)) ==
-          "-1234");
-    r = dstd::to_chars(buf, buf + sizeof(buf), 2.5);
-    REQUIRE(r.ec == std::errc{});
-    CHECK(dstd::StringView(buf, static_cast<std::size_t>(r.ptr - buf)) ==
-          "2.5");
-    r = dstd::to_chars(buf, buf + sizeof(buf), 0.1f);
-    REQUIRE(r.ec == std::errc{});
-    CHECK(dstd::StringView(buf, static_cast<std::size_t>(r.ptr - buf)) ==
-          "0.1");
+    CHECK(dstd::StringView(buf, static_cast<std::size_t>(r.ptr - buf)) == want);
+}
+
+}  // namespace
+
+TEST_CASE("to_chars writes integers and the shortest float that reads back") {
+    check_writes(-1234, "-1234");
+    check_writes(2.5, "2.5");
+    check_writes(0.1f, "0.1");
     char tiny[2];
     CHECK(dstd::to_chars(tiny, tiny + sizeof(tiny), 0.125).ec ==
           std::errc::value_too_large);
@@ -244,7 +247,12 @@ TEST_CASE("from_chars stops at the first byte that is not part of a number") {
     CHECK_FALSE(dstd::from_chars<float>("1e300").has_value());
 }
 
-TEST_CASE("ConcurrentQueue takes its blocks from the memory library") {
+namespace {
+
+/// Fills a queue from a thread with @p enqueue, empties it with @p drain and
+/// checks that its blocks come from the memory library and go back to it.
+template <class Enqueue, class Drain>
+void check_queue_blocks(Enqueue enqueue, Drain drain) {
     const std::size_t before = memory::detail::Manager::get().root().blocks();
     const std::size_t general_before =
         memory::detail::Manager::get().general().blocks();
@@ -254,41 +262,41 @@ TEST_CASE("ConcurrentQueue takes its blocks from the memory library") {
         CHECK(memory::detail::Manager::get().general().blocks() ==
               general_before);
         dstd::Thread producer([&] {
-            for (std::int64_t i = 0; i < 10000; ++i) REQUIRE(queue.enqueue(i));
+            for (std::int64_t i = 0; i < 10000; ++i) enqueue(queue, i);
         });
         producer.join();
-        std::int64_t sum = 0;
-        std::int64_t item = 0;
-        while (queue.try_dequeue(item)) sum += item;
-        CHECK(sum == 10000LL * 9999 / 2);
+        drain(queue);
     }
     CHECK(memory::detail::Manager::get().root().blocks() == before);
 }
 
+}  // namespace
+
 TEST_CASE("ConcurrentQueue takes its blocks from the memory library") {
-    const std::size_t before = memory::detail::Manager::get().root().blocks();
-    const std::size_t general_before =
-        memory::detail::Manager::get().general().blocks();
-    {
-        dstd::ConcurrentQueue<std::int64_t> queue;
-        CHECK(memory::detail::Manager::get().root().blocks() > before);
-        CHECK(memory::detail::Manager::get().general().blocks() ==
-              general_before);
-        dstd::Thread producer([&] {
-            for (std::int64_t i = 0; i < 10000; ++i) (void)queue.enqueue(i);
+    check_queue_blocks(
+        [](auto& queue, std::int64_t i) { REQUIRE(queue.enqueue(i)); },
+        [](auto& queue) {
+            std::int64_t sum = 0;
+            std::int64_t item = 0;
+            while (queue.try_dequeue(item)) sum += item;
+            CHECK(sum == 10000LL * 9999 / 2);
         });
-        producer.join();
-        std::int64_t sum = 0;
-        std::int64_t count = 0;
-        std::int64_t item = 0;
-        while (queue.try_dequeue(item)) {
-            sum += item;
-            ++count;
-        }
-        CHECK(count == 10000);
-        CHECK(sum == 10000LL * 9999 / 2);
-    }
-    CHECK(memory::detail::Manager::get().root().blocks() == before);
+}
+
+TEST_CASE("ConcurrentQueue takes its blocks from the memory library") {
+    check_queue_blocks(
+        [](auto& queue, std::int64_t i) { (void)queue.enqueue(i); },
+        [](auto& queue) {
+            std::int64_t sum = 0;
+            std::int64_t count = 0;
+            std::int64_t item = 0;
+            while (queue.try_dequeue(item)) {
+                sum += item;
+                ++count;
+            }
+            CHECK(count == 10000);
+            CHECK(sum == 10000LL * 9999 / 2);
+        });
 }
 
 TEST_CASE("UniquePtr array form zeroes on make_unique and frees its block") {

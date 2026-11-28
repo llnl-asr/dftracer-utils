@@ -36,16 +36,7 @@ dstd::Result<RowNumbers> number_rows(dstd::Span<const Series> keys,
                 "unstack: a level of type '{}' has no value to compare">(
                 type_name(key.type()));
     for (std::size_t c = 0; n > 0 && c < keys.size(); ++c) {
-        ValueIds ids;
-        value_ids(*keys[c].handle(), ids);
-        // A column of values that all differ leaves nothing to tell apart.
-        if (c == 0 || static_cast<std::int64_t>(ids.first.size()) == n) {
-            comb = std::move(ids.ids);
-            first = std::move(ids.first);
-            if (static_cast<std::int64_t>(first.size()) == n) break;
-            continue;
-        }
-        combine_value_ids(comb, ids.ids, first);
+        if (add_value_ids_column(*keys[c].handle(), c, n, comb, first)) break;
     }
     const auto count = static_cast<std::int64_t>(first.size());
     dstd::Vector<std::int64_t> out(static_cast<std::size_t>(n));

@@ -823,6 +823,63 @@ dstd::String run_capture(dstd::StringView tool,
     return out;
 }
 
+struct ViewedEvents {
+    std::size_t count = 0;
+    dstd::String viewed;
+};
+
+ViewedEvents index_then_view(dstd::StringView ckpt_text,
+                             dstd::StringView idx_text,
+                             dstd::StringView in_text) {
+    const dstd::String ckpt(ckpt_text);
+    const dstd::String idx(idx_text);
+    const dstd::String in(in_text);
+    run_capture("dftracer_index",
+                {"--executor-threads", "2", "--checkpoint-size", ckpt,
+                 "--index-dir", idx, in});
+    const dstd::String counted = run_capture(
+        "dftracer_view",
+        {"--index-dir", idx, "--checkpoint-size", ckpt, "--agg", "count", in});
+    ViewedEvents out;
+    out.viewed = run_capture(
+        "dftracer_view",
+        {"--index-dir", idx, "--checkpoint-size", ckpt, "-q", "id >= 0", in});
+    const std::size_t digits = counted.find_first_of("0123456789");
+    REQUIRE(digits != dstd::String::npos);
+    const auto count =
+        dstd::from_chars<std::size_t>(dstd::StringView(counted).substr(
+            digits, counted.find_first_not_of("0123456789", digits) - digits));
+    REQUIRE(count.has_value());
+    out.count = *count;
+    return out;
+}
+
+struct LineTally {
+    std::size_t events = 0;
+    std::size_t unparsed = 0;
+    dstd::Map<dstd::String, std::size_t> seen;
+};
+
+LineTally tally_json_lines(dstd::StringView viewed) {
+    LineTally tally;
+    simdjson::dom::parser parser;
+    for (std::size_t at = 0; at < viewed.size();) {
+        std::size_t end = viewed.find('\n', at);
+        if (end == dstd::String::npos) end = viewed.size();
+        const dstd::String line(viewed.substr(at, end - at));
+        at = end + 1;
+        if (line.empty()) continue;
+        ++tally.events;
+        const simdjson::padded_string padded(line.data(), line.size());
+        simdjson::dom::element root;
+        if (parser.parse(padded).get(root)) ++tally.unparsed;
+        const std::size_t fh = line.find("\"fh\":\"");
+        if (fh != dstd::String::npos && line.size() >= fh + 38)
+            ++tally.seen[line.substr(fh, 38)];
+    }
+    return tally;
+}
+
 }  // namespace
 
 // What a damaged member leaves in the index is what a read returns: every
@@ -853,47 +910,11 @@ TEST_CASE("events read back after a damaged member match the index count") {
             REQUIRE(dstd::fs::create_directories(in).has_value());
             write_bytes(in + "/damaged.pfw.gz", file);
             const dstd::String idx = dir.file("idx");
-            const dstd::Vector<dstd::String> common_args = {"--index-dir", idx,
-                                                            in};
-            dstd::Vector<dstd::String> index_run = {"--executor-threads", "2",
-                                                    "--checkpoint-size",
-                                                    dstd::String(ckpt)};
-            for (const auto& a : common_args) index_run.push_back(a);
-            run_capture("dftracer_index", index_run);
-            const dstd::String counted = run_capture(
-                "dftracer_view", {"--index-dir", idx, "--checkpoint-size",
-                                  dstd::String(ckpt), "--agg", "count", in});
-            const dstd::String viewed = run_capture(
-                "dftracer_view", {"--index-dir", idx, "--checkpoint-size",
-                                  dstd::String(ckpt), "-q", "id >= 0", in});
-            const std::size_t digits = counted.find_first_of("0123456789");
-            REQUIRE(digits != dstd::String::npos);
-            const auto count =
-                dstd::from_chars<std::size_t>(dstd::StringView(counted).substr(
-                    digits,
-                    counted.find_first_not_of("0123456789", digits) - digits));
-            REQUIRE(count.has_value());
-
-            // Events by their file handle, which is unique in the generated
-            // text.
-            dstd::Map<dstd::String, std::size_t> seen;
-            std::size_t events = 0;
-            std::size_t unparsed = 0;
-            simdjson::dom::parser parser;
-            for (std::size_t at = 0; at < viewed.size();) {
-                std::size_t end = viewed.find('\n', at);
-                if (end == dstd::String::npos) end = viewed.size();
-                const dstd::String line = viewed.substr(at, end - at);
-                at = end + 1;
-                if (line.empty()) continue;
-                ++events;
-                const simdjson::padded_string padded(line.data(), line.size());
-                simdjson::dom::element root;
-                if (parser.parse(padded).get(root)) ++unparsed;
-                const std::size_t fh = line.find("\"fh\":\"");
-                if (fh != dstd::String::npos && line.size() >= fh + 38)
-                    ++seen[line.substr(fh, 38)];
-            }
+            const ViewedEvents run = index_then_view(ckpt, idx, in);
+            const LineTally tally = tally_json_lines(run.viewed);
+            const std::size_t events = tally.events;
+            const std::size_t unparsed = tally.unparsed;
+            const auto& seen = tally.seen;
             CHECK_MESSAGE(unparsed == 0,
                           unparsed << " printed lines are not JSON");
             std::size_t intact = 0;
@@ -916,8 +937,8 @@ TEST_CASE("events read back after a damaged member match the index count") {
             // The index reads the fields it indexes of a garbled line that
             // still parses lazily; a read prints only whole records, so it
             // can show fewer lines by a few of the garbled ones.
-            CHECK(events <= *count);
-            CHECK(*count - events <= texts[BAD].lines / 100 + 1);
+            CHECK(events <= run.count);
+            CHECK(run.count - events <= texts[BAD].lines / 100 + 1);
             CHECK(events >= intact);
             CHECK(events <= intact + texts[BAD].lines);
         }
@@ -973,40 +994,14 @@ TEST_CASE("the text before an early break in a member is read back") {
             REQUIRE(dstd::fs::create_directories(in).has_value());
             write_bytes(in + "/early.pfw.gz", file);
             const dstd::String idx = dir.file("idx");
-            run_capture("dftracer_index",
-                        {"--executor-threads", "2", "--checkpoint-size",
-                         dstd::String(ckpt), "--index-dir", idx, in});
-            const dstd::String counted = run_capture(
-                "dftracer_view", {"--index-dir", idx, "--checkpoint-size",
-                                  dstd::String(ckpt), "--agg", "count", in});
-            const dstd::String viewed = run_capture(
-                "dftracer_view", {"--index-dir", idx, "--checkpoint-size",
-                                  dstd::String(ckpt), "-q", "id >= 0", in});
-            const std::size_t digits = counted.find_first_of("0123456789");
-            REQUIRE(digits != dstd::String::npos);
-            const auto count =
-                dstd::from_chars<std::size_t>(dstd::StringView(counted).substr(
-                    digits,
-                    counted.find_first_not_of("0123456789", digits) - digits));
-            REQUIRE(count.has_value());
-            std::size_t events = 0;
-            std::size_t unparsed = 0;
-            simdjson::dom::parser parser;
-            for (std::size_t at = 0; at < viewed.size();) {
-                std::size_t end = viewed.find('\n', at);
-                if (end == dstd::String::npos) end = viewed.size();
-                const dstd::String line = viewed.substr(at, end - at);
-                at = end + 1;
-                if (line.empty()) continue;
-                ++events;
-                const simdjson::padded_string padded(line.data(), line.size());
-                simdjson::dom::element root;
-                if (parser.parse(padded).get(root)) ++unparsed;
-            }
+            const ViewedEvents run = index_then_view(ckpt, idx, in);
+            const LineTally tally = tally_json_lines(run.viewed);
+            const std::size_t events = tally.events;
+            const std::size_t unparsed = tally.unparsed;
             INFO("bad block " << bad << " ckpt " << dstd::String(ckpt));
             CHECK(unparsed == 0);
-            CHECK(*count == before.lines + kept + after.lines);
-            CHECK(events == *count);
+            CHECK(run.count == before.lines + kept + after.lines);
+            CHECK(events == run.count);
         }
     }
 }

@@ -44,6 +44,12 @@ struct ThreadBinding {
 constinit thread_local ThreadBinding t_binding{};
 constinit std::atomic<std::uint64_t> g_next_run{1};
 
+CoroutineEvent make_event(const void* coroutine, CoroutineEventKind kind,
+                          CoroutineOrigin origin) noexcept {
+    return CoroutineEvent{static_cast<std::int64_t>(dstd::steady_now_ns()),
+                          coroutine, t_worker_index, kind, origin};
+}
+
 }  // namespace
 
 int current_worker_index() noexcept { return t_worker_index; }
@@ -61,6 +67,11 @@ struct CoroutineEventLog::Impl {
     std::atomic<std::uint64_t> foreign_dropped{0};
 
     std::mutex drain_mutex;
+
+    template <CoroutineEventKind Kind, CoroutineOrigin Origin>
+    static void record(void* user, const void* coroutine) {
+        static_cast<Impl*>(user)->write(make_event(coroutine, Kind, Origin));
+    }
 
     WorkerLog& bind() {
         auto owned = dstd::make_unique<WorkerLog>();
@@ -119,16 +130,6 @@ struct CoroutineEventLog::Impl {
     }
 };
 
-namespace {
-
-CoroutineEvent make_event(const void* coroutine, CoroutineEventKind kind,
-                          CoroutineOrigin origin) noexcept {
-    return CoroutineEvent{static_cast<std::int64_t>(dstd::steady_now_ns()),
-                          coroutine, t_worker_index, kind, origin};
-}
-
-}  // namespace
-
 CoroutineEventLog::CoroutineEventLog(CoroutineEventLogOptions options)
     : impl_(dstd::make_unique<Impl>()) {
     impl_->options = options;
@@ -143,26 +144,16 @@ CoroutineEventLog::CoroutineEventLog(CoroutineEventLogOptions options)
         static_cast<Impl*>(user)->write(
             make_event(coroutine, CoroutineEventKind::Enqueue, origin));
     };
-    hooks.resume = [](void* user, const void* coroutine) {
-        static_cast<Impl*>(user)->write(make_event(
-            coroutine, CoroutineEventKind::Resume, CoroutineOrigin::Spawn));
-    };
-    hooks.suspend = [](void* user, const void* coroutine) {
-        static_cast<Impl*>(user)->write(make_event(
-            coroutine, CoroutineEventKind::Suspend, CoroutineOrigin::Spawn));
-    };
-    hooks.finish = [](void* user, const void* coroutine) {
-        static_cast<Impl*>(user)->write(make_event(
-            coroutine, CoroutineEventKind::Finish, CoroutineOrigin::Spawn));
-    };
-    hooks.await_begin = [](void* user, const void* coroutine) {
-        static_cast<Impl*>(user)->write(make_event(
-            coroutine, CoroutineEventKind::AwaitBegin, CoroutineOrigin::Await));
-    };
-    hooks.await_end = [](void* user, const void* coroutine) {
-        static_cast<Impl*>(user)->write(make_event(
-            coroutine, CoroutineEventKind::AwaitEnd, CoroutineOrigin::Await));
-    };
+    hooks.resume =
+        &Impl::record<CoroutineEventKind::Resume, CoroutineOrigin::Spawn>;
+    hooks.suspend =
+        &Impl::record<CoroutineEventKind::Suspend, CoroutineOrigin::Spawn>;
+    hooks.finish =
+        &Impl::record<CoroutineEventKind::Finish, CoroutineOrigin::Spawn>;
+    hooks.await_begin =
+        &Impl::record<CoroutineEventKind::AwaitBegin, CoroutineOrigin::Await>;
+    hooks.await_end =
+        &Impl::record<CoroutineEventKind::AwaitEnd, CoroutineOrigin::Await>;
     hooks.idle = [](void* user) { static_cast<Impl*>(user)->flush(); };
 }
 

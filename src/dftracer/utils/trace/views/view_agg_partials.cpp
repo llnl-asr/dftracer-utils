@@ -82,13 +82,9 @@ dstd::Result<bool> roles_complete(const ViewPlan& plan) {
     if (paths.empty()) return true;
     dstd::Map<dstd::String, trace::index::Snapshot> snapshots;
     for (const auto& f : plan.files) {
-        auto at = snapshots.find(f.index_path);
-        if (at == snapshots.end()) {
-            auto opened = snapshot_of(plan, f.index_path);
-            if (!opened) return opened.error();
-            at = snapshots.emplace(f.index_path, std::move(*opened)).first;
-        }
-        const trace::index::Snapshot& snapshot = at->second;
+        auto held = held_snapshot(plan, snapshots, f.index_path);
+        if (!held) return held.error();
+        const trace::index::Snapshot& snapshot = **held;
         const auto file = snapshot.file(get_logical_path(f.file_path));
         if (!file ||
             !trace::index::extension_current(

@@ -166,13 +166,16 @@ coro::CoroTask<dstd::Result<ChunkIndexerOutput>> ChunkIndexer::operator()(
 
     JsonParser parser;
 
-    const bool need_name = output.bloom_filters.count(DIM_NAME) > 0;
-    const bool need_cat = output.bloom_filters.count(DIM_CAT) > 0;
-    const bool need_pid = output.bloom_filters.count(DIM_PID) > 0;
-    const bool need_tid = output.bloom_filters.count(DIM_TID) > 0;
-    const bool need_hhash = output.bloom_filters.count(DIM_HHASH) > 0;
-    const bool need_fhash = output.bloom_filters.count(DIM_FHASH) > 0;
-    const bool need_shash = output.bloom_filters.count(DIM_SHASH) > 0;
+    const auto needs = [&](const auto& dim) {
+        return output.bloom_filters.count(dim) > 0;
+    };
+    const bool need_name = needs(DIM_NAME);
+    const bool need_cat = needs(DIM_CAT);
+    const bool need_pid = needs(DIM_PID);
+    const bool need_tid = needs(DIM_TID);
+    const bool need_hhash = needs(DIM_HHASH);
+    const bool need_fhash = needs(DIM_FHASH);
+    const bool need_shash = needs(DIM_SHASH);
     const bool has_extra_dims = !input.config.extra_dimensions.empty();
 
     auto scanned =

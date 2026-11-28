@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/nullable_strings.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -53,23 +54,8 @@ Morsel make_morsel(std::size_t n, std::size_t rot, std::size_t pool) {
     return m;
 }
 
-Series flat_keys(dstd::Vector<Row> keys) {
-    dstd::Vector<dstd::StringView> v;
-    dstd::Vector<std::uint8_t> valid((keys.size() + 7) / 8, 0);
-    bool any_null = false;
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-        v.emplace_back(keys[i] ? dstd::StringView(*keys[i])
-                               : dstd::StringView());
-        if (keys[i])
-            valid[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-        else
-            any_null = true;
-    }
-    return Series::strings(v, any_null ? valid.data() : nullptr);
-}
-
 Series keys_as(dstd::Vector<Row> keys, Layout layout) {
-    Series flat = flat_keys(keys);
+    Series flat = strings_with_nulls(keys);
     switch (layout) {
         case Layout::Flat:
             return flat;

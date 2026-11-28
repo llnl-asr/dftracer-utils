@@ -433,26 +433,21 @@ struct TraceNames {
 
 TraceNames make_trace_names(const GenOptions& opts) {
     TraceNames names;
-    names.host_names.resize(opts.host_count);
-    names.host_hashes.resize(opts.host_count);
-    for (int h = 0; h < opts.host_count; ++h) {
-        names.host_names[h] = dstd::fmt<"node-{}">(h);
-        names.host_hashes[h] = make_hash(names.host_names[h]);
-    }
-
-    names.train_file_names.resize(opts.train_file_count);
-    names.train_file_hashes.resize(opts.train_file_count);
-    for (int f = 0; f < opts.train_file_count; ++f) {
-        names.train_file_names[f] = dstd::fmt<"/data/train/shard_{}.h5">(f);
-        names.train_file_hashes[f] = make_hash(names.train_file_names[f]);
-    }
-
-    names.val_file_names.resize(opts.val_file_count);
-    names.val_file_hashes.resize(opts.val_file_count);
-    for (int f = 0; f < opts.val_file_count; ++f) {
-        names.val_file_names[f] = dstd::fmt<"/data/val/val_{}.h5">(f);
-        names.val_file_hashes[f] = make_hash(names.val_file_names[f]);
-    }
+    const auto fill = [](auto& file_names, auto& hashes, int count,
+                         auto make_name) {
+        file_names.resize(count);
+        hashes.resize(count);
+        for (int i = 0; i < count; ++i) {
+            file_names[i] = make_name(i);
+            hashes[i] = make_hash(file_names[i]);
+        }
+    };
+    fill(names.host_names, names.host_hashes, opts.host_count,
+         [](int i) { return dstd::fmt<"node-{}">(i); });
+    fill(names.train_file_names, names.train_file_hashes, opts.train_file_count,
+         [](int i) { return dstd::fmt<"/data/train/shard_{}.h5">(i); });
+    fill(names.val_file_names, names.val_file_hashes, opts.val_file_count,
+         [](int i) { return dstd::fmt<"/data/val/val_{}.h5">(i); });
 
     names.ckpt_file_name = "/checkpoints/model_ckpt.pt";
     names.ckpt_file_hash = make_hash(names.ckpt_file_name);
@@ -571,126 +566,93 @@ struct RankTrace {
                       names.script_hash);
     }
 
+    using Extra = decltype(EventArgs::extra);
+
+    void emit_op(dstd::StringView name, dstd::StringView cat,
+                 std::uint64_t event_tid, std::uint64_t dur, int level,
+                 Extra extra, dstd::StringView fhash = {}) {
+        auto a = make_event(name, cat, event_tid, ts, dur, level);
+        a.fhash = dstd::String(fhash);
+        a.extra = std::move(extra);
+        emit_event(writer, a);
+        ts += a.dur;
+        ++rank_events;
+    }
+
+    void emit_wrapper(dstd::StringView name, dstd::StringView cat,
+                      std::uint64_t event_tid, std::uint64_t start, int level,
+                      Extra extra) {
+        auto a = make_event(name, cat, event_tid, start, ts - start, level);
+        a.extra = std::move(extra);
+        emit_event(writer, a);
+        ++rank_events;
+    }
+
+    void emit_posix(dstd::StringView name, std::uint64_t dur, int level,
+                    dstd::StringView fhash, std::uint64_t ret) {
+        emit_op(name, "POSIX", tid_io, dur, level, {{"ret", ret}}, fhash);
+    }
+
+    void emit_rw(dstd::StringView name, std::uint64_t dur, int level,
+                 dstd::StringView fhash, std::uint64_t size,
+                 std::uint64_t offset) {
+        emit_op(name, "POSIX", tid_io, dur, level,
+                {{"ret", size}, {"count", size}, {"offset", offset}}, fhash);
+    }
+
+    void emit_reads(int count, dstd::StringView fhash, std::uint64_t size) {
+        const char* read_ops[] = {"pread", "read", "fread"};
+        for (int r = 0; r < count; ++r) {
+            emit_rw(read_ops[r % 3], jitter(rng, 20), 2, fhash, size,
+                    static_cast<std::uint64_t>(r) * size);
+        }
+    }
+
+    void emit_app(dstd::StringView name, std::uint64_t dur, int level,
+                  Extra extra) {
+        emit_op(name, "APP", tid_main, dur, level, std::move(extra));
+    }
+
     void emit_train_step(int epoch, int step) {
         std::uint64_t step_start = ts;
+        const auto epoch_step = [&] {
+            return Extra{{"epoch", epoch}, {"step", step}};
+        };
 
-        // -- Data loading I/O (on io thread, level=2)
-        // --
         std::uint64_t io_start = ts;
         int shard_idx =
             my_train_shards[step % static_cast<int>(my_train_shards.size())];
         const dstd::String& data_fhash = names.train_file_hashes[shard_idx];
         std::uint64_t io_size = jitter(rng, 4096);
 
-        // open
-        {
-            auto a = make_event("open", "POSIX", tid_io, ts, jitter(rng, 5), 2);
-            a.fhash = data_fhash;
-            a.extra = {{"ret", 3}};
-            emit_event(writer, a);
-            ts += a.dur;
-            ++rank_events;
-        }
-
-        // pread / read / fread (randomly 3-5 calls)
+        emit_posix("open", jitter(rng, 5), 2, data_fhash, 3);
         int read_count = 3 + static_cast<int>(rng() % 3);
-        const char* read_ops[] = {"pread", "read", "fread"};
-        for (int r = 0; r < read_count; ++r) {
-            auto a = make_event(read_ops[r % 3], "POSIX", tid_io, ts,
-                                jitter(rng, 20), 2);
-            a.fhash = data_fhash;
-            std::uint64_t offset = static_cast<std::uint64_t>(r) * io_size;
-            a.extra = {
-                {"ret", io_size}, {"count", io_size}, {"offset", offset}};
-            emit_event(writer, a);
-            ts += a.dur;
-            ++rank_events;
-        }
+        emit_reads(read_count, data_fhash, io_size);
+        emit_posix("close", jitter(rng, 3), 2, data_fhash, 0);
+        emit_wrapper("data_loading", "IO", tid_io, io_start, 1, epoch_step());
 
-        // close
-        {
-            auto a =
-                make_event("close", "POSIX", tid_io, ts, jitter(rng, 3), 2);
-            a.fhash = data_fhash;
-            a.extra = {{"ret", 0}};
-            emit_event(writer, a);
-            ts += a.dur;
-            ++rank_events;
-        }
-
-        // Emit data_loading wrapper (level=1, spans all
-        // I/O)
-        {
-            auto a = make_event("data_loading", "IO", tid_io, io_start,
-                                ts - io_start, 1);
-            a.extra = {{"epoch", epoch}, {"step", step}};
-            emit_event(writer, a);
-            ++rank_events;
-        }
-
-        // -- Forward pass (5 events on main thread,
-        // level=2) --
         std::uint64_t fwd_start = ts;
         const char* fwd_ops[] = {"conv3d", "batch_norm", "relu", "max_pool",
                                  "upsample"};
         for (int f = 0; f < 5; ++f) {
-            auto a = make_event(fwd_ops[f], "APP", tid_main, ts,
-                                jitter(rng, opts.step_dur_us / 5), 2);
-            a.extra = {{"epoch", epoch}, {"step", step}};
-            emit_event(writer, a);
-            ts += a.dur;
-            ++rank_events;
+            emit_app(fwd_ops[f], jitter(rng, opts.step_dur_us / 5), 2,
+                     epoch_step());
         }
+        emit_wrapper("forward", "APP", tid_main, fwd_start, 1, epoch_step());
 
-        // Emit forward wrapper (level=1)
-        {
-            auto a = make_event("forward", "APP", tid_main, fwd_start,
-                                ts - fwd_start, 1);
-            a.extra = {{"epoch", epoch}, {"step", step}};
-            emit_event(writer, a);
-            ++rank_events;
-        }
-
-        // -- Loss + backward (3 events, level=2) --
         std::uint64_t back_start = ts;
         const char* back_ops[] = {"dice_loss", "backward", "allreduce"};
         for (int b = 0; b < 3; ++b) {
-            auto a = make_event(back_ops[b], "APP", tid_main, ts,
-                                jitter(rng, opts.step_dur_us / 4), 2);
-            a.extra = {{"epoch", epoch}, {"step", step}};
-            emit_event(writer, a);
-            ts += a.dur;
-            ++rank_events;
+            emit_app(back_ops[b], jitter(rng, opts.step_dur_us / 4), 2,
+                     epoch_step());
         }
+        emit_wrapper("backward_pass", "APP", tid_main, back_start, 1,
+                     epoch_step());
 
-        // Emit backward wrapper (level=1)
-        {
-            auto a = make_event("backward_pass", "APP", tid_main, back_start,
-                                ts - back_start, 1);
-            a.extra = {{"epoch", epoch}, {"step", step}};
-            emit_event(writer, a);
-            ++rank_events;
-        }
-
-        // -- Optimizer step (1 event, level=1) --
-        {
-            auto a = make_event("optimizer_step", "APP", tid_main, ts,
-                                jitter(rng, opts.step_dur_us / 8), 1);
-            a.extra = {{"epoch", epoch}, {"step", step}};
-            emit_event(writer, a);
-            ts += a.dur;
-            ++rank_events;
-        }
-
-        // Emit train_step wrapper (level=0, spans
-        // entire step)
-        {
-            auto a = make_event("train_step", "APP", tid_main, step_start,
-                                ts - step_start, 0);
-            a.extra = {{"epoch", epoch}, {"step", step}};
-            emit_event(writer, a);
-            ++rank_events;
-        }
+        emit_app("optimizer_step", jitter(rng, opts.step_dur_us / 8), 1,
+                 epoch_step());
+        emit_wrapper("train_step", "APP", tid_main, step_start, 0,
+                     epoch_step());
     }
 
     void emit_validation(int epoch) {
@@ -701,144 +663,40 @@ struct RankTrace {
             const dstd::String& vf_hash = names.val_file_hashes[vf_idx];
             std::uint64_t vio_size = jitter(rng, 4096);
             std::uint64_t val_step_start = ts;
+            const auto epoch_step = [&] {
+                return Extra{{"epoch", epoch}, {"step", vs}};
+            };
 
-            // open (level=2)
-            {
-                auto a =
-                    make_event("open", "POSIX", tid_io, ts, jitter(rng, 5), 2);
-                a.fhash = vf_hash;
-                a.extra = {{"ret", 4}};
-                emit_event(writer, a);
-                ts += a.dur;
-                ++rank_events;
-            }
-
-            // read calls (2-3, level=2)
+            emit_posix("open", jitter(rng, 5), 2, vf_hash, 4);
             int read_count = 2 + static_cast<int>(rng() % 2);
-            const char* read_ops[] = {"pread", "read", "fread"};
-            for (int r = 0; r < read_count; ++r) {
-                auto a = make_event(read_ops[r % 3], "POSIX", tid_io, ts,
-                                    jitter(rng, 20), 2);
-                a.fhash = vf_hash;
-                a.extra = {
-                    {"ret", vio_size},
-                    {"count", vio_size},
-                    {"offset", static_cast<std::uint64_t>(r) * vio_size}};
-                emit_event(writer, a);
-                ts += a.dur;
-                ++rank_events;
-            }
-
-            // close (level=2)
-            {
-                auto a =
-                    make_event("close", "POSIX", tid_io, ts, jitter(rng, 3), 2);
-                a.fhash = vf_hash;
-                a.extra = {{"ret", 0}};
-                emit_event(writer, a);
-                ts += a.dur;
-                ++rank_events;
-            }
-
-            // val_forward (level=2)
-            {
-                auto a = make_event("val_forward", "APP", tid_main, ts,
-                                    jitter(rng, opts.step_dur_us / 3), 2);
-                a.extra = {{"epoch", epoch}, {"step", vs}};
-                emit_event(writer, a);
-                ts += a.dur;
-                ++rank_events;
-            }
-
-            // val_loss (level=2)
-            {
-                auto a = make_event("val_loss", "APP", tid_main, ts,
-                                    jitter(rng, opts.step_dur_us / 6), 2);
-                a.extra = {{"epoch", epoch}, {"step", vs}};
-                emit_event(writer, a);
-                ts += a.dur;
-                ++rank_events;
-            }
-
-            // val_step wrapper (level=1)
-            {
-                auto a = make_event("val_step", "APP", tid_main, val_step_start,
-                                    ts - val_step_start, 1);
-                a.extra = {{"epoch", epoch}, {"step", vs}};
-                emit_event(writer, a);
-                ++rank_events;
-            }
+            emit_reads(read_count, vf_hash, vio_size);
+            emit_posix("close", jitter(rng, 3), 2, vf_hash, 0);
+            emit_app("val_forward", jitter(rng, opts.step_dur_us / 3), 2,
+                     epoch_step());
+            emit_app("val_loss", jitter(rng, opts.step_dur_us / 6), 2,
+                     epoch_step());
+            emit_wrapper("val_step", "APP", tid_main, val_step_start, 1,
+                         epoch_step());
         }
-
-        // validation wrapper (level=0)
-        {
-            auto a = make_event("validation", "APP", tid_main, val_phase_start,
-                                ts - val_phase_start, 0);
-            a.extra = {{"epoch", epoch}};
-            emit_event(writer, a);
-            ++rank_events;
-        }
+        emit_wrapper("validation", "APP", tid_main, val_phase_start, 0,
+                     {{"epoch", epoch}});
     }
 
     void emit_checkpoint(int epoch) {
         std::uint64_t ckpt_start = ts;
 
-        // open checkpoint file (level=1)
-        {
-            auto a =
-                make_event("open", "POSIX", tid_io, ts, jitter(rng, 10), 1);
-            a.fhash = ckref;
-            a.extra = {{"ret", 5}};
-            emit_event(writer, a);
-            ts += a.dur;
-            ++rank_events;
-        }
-
-        // pwrite calls (10-20, level=1)
+        emit_posix("open", jitter(rng, 10), 1, ckref, 5);
         int write_count = 10 + static_cast<int>(rng() % 11);
         for (int wr = 0; wr < write_count; ++wr) {
-            auto a = make_event((wr % 2 == 0) ? "pwrite" : "write", "POSIX",
-                                tid_io, ts, jitter(rng, 50), 1);
-            a.fhash = ckref;
-            std::uint64_t wr_size = jitter(rng, 1048576);  // ~1 MB
-            a.extra = {{"ret", wr_size},
-                       {"count", wr_size},
-                       {"offset", static_cast<std::uint64_t>(wr) * wr_size}};
-            emit_event(writer, a);
-            ts += a.dur;
-            ++rank_events;
+            const auto dur = jitter(rng, 50);
+            std::uint64_t wr_size = jitter(rng, 1048576);
+            emit_rw((wr % 2 == 0) ? "pwrite" : "write", dur, 1, ckref, wr_size,
+                    static_cast<std::uint64_t>(wr) * wr_size);
         }
-
-        // fsync (level=1)
-        {
-            auto a =
-                make_event("fsync", "POSIX", tid_io, ts, jitter(rng, 200), 1);
-            a.fhash = ckref;
-            a.extra = {{"ret", 0}};
-            emit_event(writer, a);
-            ts += a.dur;
-            ++rank_events;
-        }
-
-        // close (level=1)
-        {
-            auto a =
-                make_event("close", "POSIX", tid_io, ts, jitter(rng, 3), 1);
-            a.fhash = ckref;
-            a.extra = {{"ret", 0}};
-            emit_event(writer, a);
-            ts += a.dur;
-            ++rank_events;
-        }
-
-        // checkpoint wrapper (level=0)
-        {
-            auto a = make_event("checkpoint", "IO", tid_io, ckpt_start,
-                                ts - ckpt_start, 0);
-            a.extra = {{"epoch", epoch}};
-            emit_event(writer, a);
-            ++rank_events;
-        }
+        emit_posix("fsync", jitter(rng, 200), 1, ckref, 0);
+        emit_posix("close", jitter(rng, 3), 1, ckref, 0);
+        emit_wrapper("checkpoint", "IO", tid_io, ckpt_start, 0,
+                     {{"epoch", epoch}});
     }
 
     dstd::Result<void> run() {
@@ -918,18 +776,20 @@ void print_summary(const GenOptions& opts, const TraceNames& names,
 dstd::Vector<QuerySpec> make_test_queries(const TraceNames& names) {
     dstd::Vector<QuerySpec> test_queries;
 
-    test_queries.push_back(
-        {"name=pwrite (sparse, ckpt only)", {{"name", {"pwrite"}}}});
-    test_queries.push_back(
-        {"name=allreduce (dense, every step)", {{"name", {"allreduce"}}}});
-    test_queries.push_back(
-        {"name=fsync (sparse, ckpt only)", {{"name", {"fsync"}}}});
-    test_queries.push_back(
-        {"name=val_forward (periodic)", {{"name", {"val_forward"}}}});
-    test_queries.push_back(
-        {"cat=POSIX (all I/O events)", {{"cat", {"POSIX"}}}});
-    test_queries.push_back(
-        {"cat=APP (all compute events)", {{"cat", {"APP"}}}});
+    struct Single {
+        const char* title;
+        const char* key;
+        const char* value;
+    };
+    static constexpr Single SINGLES[] = {
+        {"name=pwrite (sparse, ckpt only)", "name", "pwrite"},
+        {"name=allreduce (dense, every step)", "name", "allreduce"},
+        {"name=fsync (sparse, ckpt only)", "name", "fsync"},
+        {"name=val_forward (periodic)", "name", "val_forward"},
+        {"cat=POSIX (all I/O events)", "cat", "POSIX"},
+        {"cat=APP (all compute events)", "cat", "APP"}};
+    for (const Single& q : SINGLES)
+        test_queries.push_back({q.title, {{q.key, {q.value}}}});
 
     dstd::String pid0 = dstd::to_string(1000);
     test_queries.push_back(

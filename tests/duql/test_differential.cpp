@@ -14,6 +14,7 @@
 #include <dftracer/utils/json/canonical.h>
 #include <dftracer/utils/json/json_escape.h>
 #include <doctest/doctest.h>
+#include <duql/golden.h>
 #include <simdjson.h>
 #include <testing_utilities.h>
 
@@ -26,26 +27,19 @@ using namespace dftracer::utils;
 
 namespace {
 
-void leaves(const duql::detail::QueryNode& node,
+void leaves(const duql::detail::QueryNode& root,
             dstd::Vector<const duql::detail::QueryNode*>& out) {
-    std::visit(
-        [&](const auto& n) {
+    duql_test::for_each_leaf(
+        root, [&](const duql::detail::QueryNode& node, const auto& n) {
             using T = std::decay_t<decltype(n)>;
-            if constexpr (std::is_same_v<T, duql::detail::AndNode> ||
-                          std::is_same_v<T, duql::detail::OrNode>) {
-                leaves(*n.left, out);
-                leaves(*n.right, out);
-            } else if constexpr (std::is_same_v<T, duql::detail::NotNode>) {
-                leaves(*n.operand, out);
-            } else if constexpr (std::is_same_v<T, duql::detail::ExprLeaf>) {
+            if constexpr (std::is_same_v<T, duql::detail::ExprLeaf>) {
             } else if constexpr (std::is_same_v<T, duql::detail::MatchNode>) {
                 if (!n.field.any && n.op != duql::MatchOp::Icontains)
                     out.push_back(&node);
             } else {
                 if (!n.field.any) out.push_back(&node);
             }
-        },
-        node.data);
+        });
 }
 
 const duql::detail::FieldNode& field_of(const duql::detail::QueryNode& leaf) {
@@ -190,20 +184,10 @@ duql::ValueMap map_of(dstd::StringView path, simdjson::dom::element record) {
 }  // namespace
 
 TEST_CASE("literal leaves and their expression form agree") {
-    const auto golden = dstd::fs::read_file(DUQL_GOLDEN_PATH);
-    REQUIRE(golden.has_value());
-    dftu_utils_test::LineStream in(*golden);
-    simdjson::dom::parser json;
     simdjson::dom::parser records;
     std::size_t compared = 0;
-    for (dstd::String line; in.next(line);) {
-        if (line.empty()) continue;
-        simdjson::dom::element row;
-        const simdjson::padded_string padded(line);
-        REQUIRE(json.parse(padded).get(row) == simdjson::SUCCESS);
-        if (!row["ok"].get_bool().value()) continue;
-        const auto tree =
-            duql::parse(dstd::String(row["q"].get_string().value()));
+    duql_test::for_each_golden_filter([&](dstd::StringView filter) {
+        const auto tree = duql::parse(filter);
         REQUIRE(tree);
         dstd::Vector<const duql::detail::QueryNode*> found;
         leaves(**tree, found);
@@ -242,6 +226,6 @@ TEST_CASE("literal leaves and their expression form agree") {
             CHECK(duql::evaluate_truth(*leaf, json::JsonValue(empty)) ==
                   duql::evaluate_truth(**expr, json::JsonValue(empty)));
         }
-    }
+    });
     CHECK(compared > 1000);
 }

@@ -49,28 +49,10 @@ const char* TreeTableFormatter::branch_none() const { return "    "; }
 // ANSI color helpers
 // ---------------------------------------------------------------------------
 
-const char* TreeTableFormatter::color_red() const {
-    return options_.use_color ? "\033[31m" : "";
-}
-
-const char* TreeTableFormatter::color_green() const {
-    return options_.use_color ? "\033[32m" : "";
-}
-
-const char* TreeTableFormatter::color_yellow() const {
-    return options_.use_color ? "\033[33m" : "";
-}
-
-const char* TreeTableFormatter::color_bold() const {
-    return options_.use_color ? "\033[1m" : "";
-}
-
-const char* TreeTableFormatter::color_dim() const {
-    return options_.use_color ? "\033[2m" : "";
-}
-
-const char* TreeTableFormatter::color_reset() const {
-    return options_.use_color ? "\033[0m" : "";
+const char* TreeTableFormatter::color(Color c) const {
+    static constexpr const char* CODES[] = {"\033[31m", "\033[32m", "\033[33m",
+                                            "\033[1m",  "\033[2m",  "\033[0m"};
+    return options_.use_color ? CODES[static_cast<std::size_t>(c)] : "";
 }
 
 // ---------------------------------------------------------------------------
@@ -347,7 +329,7 @@ dstd::String TreeTableFormatter::format_pct(double pct) const {
 dstd::String TreeTableFormatter::format_significance(Significance sig) const {
     switch (sig) {
         case Significance::Negligible:
-            return dstd::fmt<"{}~{}">(color_dim(), color_reset());
+            return dstd::fmt<"{}~{}">(color(Color::Dim), color(Color::Reset));
         case Significance::Small:
             return "*";
         case Significance::Medium:
@@ -395,6 +377,18 @@ void TreeTableFormatter::measure_metrics_tree(
 
     const int prefix_dw = display_width(prefix);
 
+    auto fit_values = [&](const MetricComparison& mc) {
+        const int widths[] = {
+            display_width(format_val_str(mc, true)),
+            display_width(format_val_str(mc, false)),
+            display_width(format_delta(mc.delta, mc.metric_name)),
+            display_width(format_pct(mc.pct_change))};
+        int* const columns[] = {&cw.baseline, &cw.variant, &cw.delta,
+                                &cw.change};
+        for (int i = 0; i < 4; ++i)
+            if (widths[i] > *columns[i]) *columns[i] = widths[i];
+    };
+
     for (const auto& g : groups) {
         bool is_standalone = g.items.size() == 1 &&
                              metric_group(g.items[0]->metric_name).empty();
@@ -403,18 +397,7 @@ void TreeTableFormatter::measure_metrics_tree(
             if (w > cw.left) cw.left = w;
 
             const MetricComparison& mc = *g.items[0];
-            dstd::String bs = format_val_str(mc, true);
-            dstd::String vs = format_val_str(mc, false);
-            dstd::String ds = format_delta(mc.delta, mc.metric_name);
-            dstd::String ps = format_pct(mc.pct_change);
-            int bw = display_width(bs);
-            int vw = display_width(vs);
-            int dw = display_width(ds);
-            int pw = display_width(ps);
-            if (bw > cw.baseline) cw.baseline = bw;
-            if (vw > cw.variant) cw.variant = vw;
-            if (dw > cw.delta) cw.delta = dw;
-            if (pw > cw.change) cw.change = pw;
+            fit_values(mc);
         } else {
             int w = prefix_dw + BRANCH_W + static_cast<int>(g.name.size());
             if (w > cw.left) cw.left = w;
@@ -425,18 +408,7 @@ void TreeTableFormatter::measure_metrics_tree(
                          static_cast<int>(leaf.size());
                 if (lw > cw.left) cw.left = lw;
 
-                dstd::String bs = format_val_str(*mc, true);
-                dstd::String vs = format_val_str(*mc, false);
-                dstd::String ds = format_delta(mc->delta, mc->metric_name);
-                dstd::String ps = format_pct(mc->pct_change);
-                int bw = display_width(bs);
-                int vw = display_width(vs);
-                int dw = display_width(ds);
-                int pw = display_width(ps);
-                if (bw > cw.baseline) cw.baseline = bw;
-                if (vw > cw.variant) cw.variant = vw;
-                if (dw > cw.delta) cw.delta = dw;
-                if (pw > cw.change) cw.change = pw;
+                fit_values(*mc);
             }
         }
     }
@@ -448,11 +420,11 @@ void TreeTableFormatter::render_leaf(std::FILE* out, const MetricComparison& mc,
                                      const ColumnWidths& cw) const {
     const char* col = "";
     if (mc.significance >= Significance::Medium) {
-        col = mc.is_regression ? color_red() : color_green();
+        col = mc.is_regression ? color(Color::Red) : color(Color::Green);
     } else if (mc.significance == Significance::Small) {
-        col = color_yellow();
+        col = color(Color::Yellow);
     } else {
-        col = color_dim();
+        col = color(Color::Dim);
     }
 
     dstd::String base_s = format_val_str(mc, true);
@@ -471,7 +443,7 @@ void TreeTableFormatter::render_leaf(std::FILE* out, const MetricComparison& mc,
 
     std::fprintf(out, "%s | %s | %s | %s%s | %s | %s%s\n", left.c_str(),
                  base_s.c_str(), var_s.c_str(), col, delta_s.c_str(),
-                 pct_s.c_str(), sig_s.c_str(), color_reset());
+                 pct_s.c_str(), sig_s.c_str(), color(Color::Reset));
 }
 
 void TreeTableFormatter::render_metrics_tree(
@@ -574,34 +546,34 @@ void TreeTableFormatter::render_node(std::FILE* out, const NodeResult& node,
     const char* ann_close = "";
     if (!has_data) {
         annotation = "(no data)";
-        ann_open = color_dim();
-        ann_close = color_reset();
+        ann_open = color(Color::Dim);
+        ann_close = color(Color::Reset);
     } else if (negligible) {
         annotation = "(no change)";
-        ann_open = color_dim();
-        ann_close = color_reset();
+        ann_open = color(Color::Dim);
+        ann_close = color(Color::Reset);
     }
 
     if (is_top_level) {
         if (*annotation) {
-            std::fprintf(out, "%s%s%s%s %s%s%s\n", branch, color_bold(),
-                         node.name.c_str(), color_reset(), ann_open, annotation,
-                         ann_close);
+            std::fprintf(out, "%s%s%s%s %s%s%s\n", branch, color(Color::Bold),
+                         node.name.c_str(), color(Color::Reset), ann_open,
+                         annotation, ann_close);
         } else {
-            std::fprintf(out, "%s%s%s%s\n", branch, color_bold(),
-                         node.name.c_str(), color_reset());
+            std::fprintf(out, "%s%s%s%s\n", branch, color(Color::Bold),
+                         node.name.c_str(), color(Color::Reset));
         }
         cont = dstd::String(is_last ? branch_none() : branch_cont());
     } else {
         if (*annotation) {
             std::fprintf(out, "%.*s%s%s%s%s %s%s%s\n",
                          static_cast<int>(prefix.size()), prefix.data(), branch,
-                         color_bold(), node.name.c_str(), color_reset(),
-                         ann_open, annotation, ann_close);
+                         color(Color::Bold), node.name.c_str(),
+                         color(Color::Reset), ann_open, annotation, ann_close);
         } else {
             std::fprintf(out, "%.*s%s%s%s%s\n", static_cast<int>(prefix.size()),
-                         prefix.data(), branch, color_bold(), node.name.c_str(),
-                         color_reset());
+                         prefix.data(), branch, color(Color::Bold),
+                         node.name.c_str(), color(Color::Reset));
         }
         cont = dstd::String(prefix) + (is_last ? branch_none() : branch_cont());
     }
@@ -615,8 +587,8 @@ void TreeTableFormatter::render_node(std::FILE* out, const NodeResult& node,
     if (has_summary_data) {
         bool summary_last = !has_groups && !has_children;
         const char* sbr = summary_last ? branch_last() : branch_mid();
-        std::fprintf(out, "%s%s%sSUMMARY%s\n", cont.c_str(), sbr, color_bold(),
-                     color_reset());
+        std::fprintf(out, "%s%s%sSUMMARY%s\n", cont.c_str(), sbr,
+                     color(Color::Bold), color(Color::Reset));
         dstd::String summary_cont =
             cont + (summary_last ? branch_none() : branch_cont());
         render_metrics_tree(out, node.summary.metrics, summary_cont,
@@ -654,21 +626,21 @@ void TreeTableFormatter::render(std::FILE* out,
         for (const auto& n : output.nodes) {
             gather_node_stats(n, stats);
         }
-        std::fprintf(out, "  %s%d node%s%s", color_bold(), stats.total,
-                     stats.total == 1 ? "" : "s", color_reset());
+        std::fprintf(out, "  %s%d node%s%s", color(Color::Bold), stats.total,
+                     stats.total == 1 ? "" : "s", color(Color::Reset));
         if (stats.regression > 0) {
-            std::fprintf(out, "  %s%d regression%s%s", color_red(),
+            std::fprintf(out, "  %s%d regression%s%s", color(Color::Red),
                          stats.regression, stats.regression == 1 ? "" : "s",
-                         color_reset());
+                         color(Color::Reset));
         }
         if (stats.improvement > 0) {
-            std::fprintf(out, "  %s%d improvement%s%s", color_green(),
+            std::fprintf(out, "  %s%d improvement%s%s", color(Color::Green),
                          stats.improvement, stats.improvement == 1 ? "" : "s",
-                         color_reset());
+                         color(Color::Reset));
         }
         if (stats.no_data > 0) {
-            std::fprintf(out, "  %s%d no data%s", color_dim(), stats.no_data,
-                         color_reset());
+            std::fprintf(out, "  %s%d no data%s", color(Color::Dim),
+                         stats.no_data, color(Color::Reset));
         }
         std::fprintf(out, "\n\n");
     }
@@ -726,15 +698,16 @@ void TreeTableFormatter::render(std::FILE* out,
         if (!regs.empty()) {
             int show = std::min(options_.top_regressions,
                                 static_cast<int>(regs.size()));
-            std::fprintf(out, "\n%sTop %d regression%s:%s\n", color_bold(),
-                         show, show == 1 ? "" : "s", color_reset());
+            std::fprintf(out, "\n%sTop %d regression%s:%s\n",
+                         color(Color::Bold), show, show == 1 ? "" : "s",
+                         color(Color::Reset));
             for (int i = 0; i < show; ++i) {
                 const auto& r = regs[static_cast<std::size_t>(i)];
                 const char* sig = r.sig == Significance::Large ? "***" : "**";
-                std::fprintf(out, "  %s%s%s  %s  %s%+.1f%%%s  %s\n",
-                             color_red(), r.path.c_str(), color_reset(),
-                             r.metric.c_str(), color_red(), r.pct_change,
-                             color_reset(), sig);
+                std::fprintf(
+                    out, "  %s%s%s  %s  %s%+.1f%%%s  %s\n", color(Color::Red),
+                    r.path.c_str(), color(Color::Reset), r.metric.c_str(),
+                    color(Color::Red), r.pct_change, color(Color::Reset), sig);
             }
         }
     }
@@ -758,25 +731,21 @@ dstd::String double_to_json(double v) {
 
 void build_metric_json(dstd::String& out, const MetricComparison& mc) {
     auto safe = [](double v) { return std::isfinite(v) ? v : 0.0; };
-    out += "{";
-    out += "\"name\":\"";
+    auto number = [&](dstd::StringView key, double v) {
+        out += "\"";
+        out += key;
+        out += "\":";
+        trace::internal::append_value(out, double_to_json(safe(v)));
+        out += ",";
+    };
+    out += "{\"name\":\"";
     trace::internal::append_value(out, escape_json_string(mc.metric_name));
     out += "\",";
-    out += "\"baseline\":";
-    trace::internal::append_value(out, double_to_json(safe(mc.baseline_value)));
-    out += ",";
-    out += "\"variant\":";
-    trace::internal::append_value(out, double_to_json(safe(mc.variant_value)));
-    out += ",";
-    out += "\"delta\":";
-    trace::internal::append_value(out, double_to_json(safe(mc.delta)));
-    out += ",";
-    out += "\"pct_change\":";
-    trace::internal::append_value(out, double_to_json(safe(mc.pct_change)));
-    out += ",";
-    out += "\"cohens_d\":";
-    trace::internal::append_value(out, double_to_json(safe(mc.cohens_d)));
-    out += ",";
+    number("baseline", mc.baseline_value);
+    number("variant", mc.variant_value);
+    number("delta", mc.delta);
+    number("pct_change", mc.pct_change);
+    number("cohens_d", mc.cohens_d);
     out += "\"significance\":\"";
     trace::internal::append_value(out, significance_to_string(mc.significance));
     out += "\",";

@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/python/core/seq_helpers.h>
+#include <dftracer/utils/python/core/str_helpers.h>
 
 #include <cstring>
 
@@ -17,33 +18,19 @@ namespace dftracer::utils::python::frame {
 /// name.
 inline bool join_how_from_str(const char* how, dataframe::JoinHow& out) {
     using dataframe::JoinHow;
-    if (std::strcmp(how, "inner") == 0)
-        out = JoinHow::Inner;
-    else if (std::strcmp(how, "left") == 0)
-        out = JoinHow::Left;
-    else if (std::strcmp(how, "right") == 0)
-        out = JoinHow::Right;
-    else if (std::strcmp(how, "outer") == 0 || std::strcmp(how, "full") == 0)
-        out = JoinHow::Outer;
-    else if (std::strcmp(how, "semi") == 0)
-        out = JoinHow::Semi;
-    else if (std::strcmp(how, "anti") == 0)
-        out = JoinHow::Anti;
-    else if (std::strcmp(how, "cross") == 0)
-        out = JoinHow::Cross;
-    else if (std::strcmp(how, "lookup") == 0)
-        out = JoinHow::Lookup;
-    else if (std::strcmp(how, "nest") == 0)
-        out = JoinHow::Nest;
-    else {
-        PyErr_Format(PyExc_ValueError,
-                     "join() how must be "
-                     "inner|left|right|outer|full|semi|anti|cross|lookup|nest, "
-                     "got '%s'",
-                     how);
-        return false;
-    }
-    return true;
+    static const NamedValue<JoinHow> TABLE[] = {
+        {"inner", JoinHow::Inner},   {"left", JoinHow::Left},
+        {"right", JoinHow::Right},   {"outer", JoinHow::Outer},
+        {"full", JoinHow::Outer},    {"semi", JoinHow::Semi},
+        {"anti", JoinHow::Anti},     {"cross", JoinHow::Cross},
+        {"lookup", JoinHow::Lookup}, {"nest", JoinHow::Nest}};
+    if (find_named(TABLE, how, &out)) return true;
+    PyErr_Format(PyExc_ValueError,
+                 "join() how must be "
+                 "inner|left|right|outer|full|semi|anti|cross|lookup|nest, "
+                 "got '%s'",
+                 how);
+    return false;
 }
 
 /// The join(on=, left_on=, right_on=) keys resolved to one pair of lists: `on`
@@ -70,14 +57,9 @@ inline bool join_keys_from_objs(
                             "not both");
             return false;
         }
-        if (PyUnicode_Check(on)) {
-            const char* s = PyUnicode_AsUTF8(on);
-            if (!s) return false;
-            l.emplace_back(s);
-        } else if (!core::parse_string_seq(
-                       on, "on must be a str or a sequence of str", l)) {
+        if (!core::parse_str_or_seq(on, "on must be a str or a sequence of str",
+                                    l))
             return false;
-        }
         r = l;
     } else {
         if (!is_set(left_on) || !is_set(right_on)) {
@@ -85,24 +67,11 @@ inline bool join_keys_from_objs(
                             "join(): pass on= or both left_on= and right_on=");
             return false;
         }
-        if (PyUnicode_Check(left_on)) {
-            const char* s = PyUnicode_AsUTF8(left_on);
-            if (!s) return false;
-            l.emplace_back(s);
-        } else if (!core::parse_string_seq(
-                       left_on, "left_on must be a str or a sequence of str",
-                       l)) {
+        if (!core::parse_str_or_seq(
+                left_on, "left_on must be a str or a sequence of str", l) ||
+            !core::parse_str_or_seq(
+                right_on, "right_on must be a str or a sequence of str", r))
             return false;
-        }
-        if (PyUnicode_Check(right_on)) {
-            const char* s = PyUnicode_AsUTF8(right_on);
-            if (!s) return false;
-            r.emplace_back(s);
-        } else if (!core::parse_string_seq(
-                       right_on, "right_on must be a str or a sequence of str",
-                       r)) {
-            return false;
-        }
     }
     if (l.empty()) {
         PyErr_SetString(PyExc_ValueError,

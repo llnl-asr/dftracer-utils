@@ -1,51 +1,13 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/error.h>
-#include <dftracer/utils/common/field_ref.h>
 #include <dftracer/utils/common/logging.h>
-#include <dftracer/utils/coro/channel.h>
-#include <dftracer/utils/domains/server/http_request.h>
-#include <dftracer/utils/domains/server/http_response.h>
-#include <dftracer/utils/domains/server/json_builder.h>
 #include <dftracer/utils/domains/server/router.h>
-#include <dftracer/utils/domains/server/signal_handler.h>
-#include <dftracer/utils/domains/server/trace_index.h>
-#include <dftracer/utils/domains/server/viz/calltree.h>
 #include <dftracer/utils/domains/server/viz/density.h>
 #include <dftracer/utils/domains/server/viz/handlers.h>
 #include <dftracer/utils/domains/server/viz/internal.h>
-#include <dftracer/utils/domains/server/viz/record_event.h>
-#include <dftracer/utils/domains/server/viz/scan.h>
 #include <dftracer/utils/domains/server/viz/summary_build.h>
-#include <dftracer/utils/domains/server/viz_api.h>
-#include <dftracer/utils/dstd/ascii.h>
-#include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/function.h>
-#include <dftracer/utils/dstd/hash_map.h>
-#include <dftracer/utils/dstd/optional.h>
-#include <dftracer/utils/dstd/pair.h>
-#include <dftracer/utils/dstd/span.h>
-#include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/to_chars.h>
-#include <dftracer/utils/dstd/transparent_string_hash.h>
-#include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/errc.h>
-#include <dftracer/utils/duql/query.h>
-#include <dftracer/utils/json/json_doc_guard.h>
-#include <dftracer/utils/json/json_value.h>
-#include <dftracer/utils/json/value_access.h>
-#include <dftracer/utils/trace/index/record_schema.h>
-#include <dftracer/utils/trace/views/view.h>
-#include <dftracer/utils/trace/views/view_aggregate.h>
-#include <dftracer/utils/trace/views/view_definition.h>
-#include <dftracer/utils/trace/views/view_planner_utility.h>
 #include <dftracer/utils/trace/views/view_scanner_utility.h>
-#include <simdjson.h>
 
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
-#include <cstdlib>
-#include <limits>
 #include <numeric>
 
 namespace dftracer::utils::domains::server {
@@ -87,26 +49,12 @@ void tag_invoke(simdjson::serialize_tag, BuilderType& b,
         b.append_key_value("group", d.group);
         b.append_comma();
     }
-    b.append_key_value("name", d.name);
-    b.append_comma();
-    b.append_key_value("pid", d.pid);
-    b.append_comma();
-    b.append_key_value("tid", d.tid);
-    b.append_comma();
-    b.append_key_value("ts", d.ts);
-    b.append_comma();
-    b.append_key_value("dur", d.dur);
-    b.append_comma();
-    b.append_key_value("count", d.count);
-    b.append_comma();
-    b.append_key_value("total", d.total);
-    b.append_comma();
-    b.append_key_value("depth", d.depth);
+    append_members(b, "name", d.name, "pid", d.pid, "tid", d.tid, "ts", d.ts,
+                   "dur", d.dur, "count", d.count, "total", d.total, "depth",
+                   d.depth);
     if (d.counter) {
         b.append_comma();
-        b.append_key_value("counter", true);
-        b.append_comma();
-        b.append_key_value("value", d.value);
+        append_members(b, "counter", true, "value", d.value);
     }
     b.end_object();
 }
@@ -168,23 +116,11 @@ static dstd::String serialize_density_body(
     b.escape_and_append_with_quotes("metadata");
     b.append_colon();
     b.start_object();
-    b.append_key_value("begin", original_begin);
-    b.append_comma();
-    b.append_key_value("end", original_end);
-    b.append_comma();
-    b.append_key_value("count", big.size());
-    b.append_comma();
-    b.append_key_value("limit", limit);
-    b.append_comma();
-    b.append_key_value("density_count", dens.size());
-    b.append_comma();
-    b.append_key_value("truncated", truncated);
-    b.append_comma();
-    b.append_key_value("ts_normalized", ts_normalized);
-    b.append_comma();
-    b.append_key_value("global_min_timestamp_us", display_global_min);
-    b.append_comma();
-    b.append_key_value("max_dur", max_dur);
+    append_members(b, "begin", original_begin, "end", original_end, "count",
+                   big.size(), "limit", limit, "density_count", dens.size(),
+                   "truncated", truncated, "ts_normalized", ts_normalized,
+                   "global_min_timestamp_us", display_global_min, "max_dur",
+                   max_dur);
     if (group_names && !group_names->empty()) {
         b.append_comma();
         b.escape_and_append_with_quotes("group_names");
@@ -225,14 +161,7 @@ coro::CoroTask<dstd::Result<void>> append_app_spans(
     if (!ensured) co_return ensured.error();
     const VizSummary* s = *ensured;
     if (!s) co_return dstd::Result<void>{};
-    auto pid_s = params.get("pid");
-    auto tid_s = params.get("tid");
-    bool has_pid = !pid_s.empty();
-    bool has_tid = !tid_s.empty();
-    std::int64_t want_pid =
-        has_pid ? std::strtoll(pid_s.data(), nullptr, 10) : 0;
-    std::int64_t want_tid =
-        has_tid ? std::strtoll(tid_s.data(), nullptr, 10) : 0;
+    const auto [has_pid, has_tid, want_pid, want_tid] = pid_tid_filter(params);
     for (const auto& sp : s->app_spans) {
         if (has_pid && sp.pid != want_pid) continue;
         if (has_tid && sp.tid != want_tid) continue;
@@ -258,14 +187,7 @@ static dstd::String serve_density_from_summary(
     const std::uint64_t native_global_min =
         dftracer::utils::trace::scale_between(TraceIndex::TimeMetric::Us,
                                               metric, display_global_min);
-    auto pid_s = params.get("pid");
-    auto tid_s = params.get("tid");
-    bool has_pid = !pid_s.empty();
-    bool has_tid = !tid_s.empty();
-    std::int64_t want_pid =
-        has_pid ? std::strtoll(pid_s.data(), nullptr, 10) : 0;
-    std::int64_t want_tid =
-        has_tid ? std::strtoll(tid_s.data(), nullptr, 10) : 0;
+    const auto [has_pid, has_tid, want_pid, want_tid] = pid_tid_filter(params);
 
     std::int64_t b0 = s.bucket_of(begin_abs, level.bucket_us, level.nbuckets);
     std::int64_t b1 = s.bucket_of(end_abs, level.bucket_us, level.nbuckets);
@@ -348,18 +270,7 @@ static dstd::String serve_density_from_summary(
         else
             fold_span(sp);
     }
-    if (wide.size() > VizSummary::MAX_RESPONSE_SPANS) {
-        std::nth_element(
-            wide.begin(), wide.begin() + VizSummary::MAX_RESPONSE_SPANS,
-            wide.end(),
-            [](const VizSummary::AppSpan* a, const VizSummary::AppSpan* b) {
-                return a->end - a->begin > b->end - b->begin;
-            });
-        for (std::size_t i = VizSummary::MAX_RESPONSE_SPANS; i < wide.size();
-             ++i)
-            fold_span(*wide[i]);
-        wide.resize(VizSummary::MAX_RESPONSE_SPANS);
-    }
+    keep_widest(wide, fold_span);
 
     dstd::Vector<dstd::String> spans;
     dstd::HashSet<std::int64_t> span_lanes;
@@ -608,8 +519,7 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     double scan_begin = begin - lookback;
     if (scan_begin < 0) scan_begin = 0;
 
-    int limit = params.get_int("limit", 0);
-    if (limit < 0) limit = 0;
+    int limit = viz_limit(params);
 
     // Per-scan partial: sub-pixel events fold into `dens`, the rest are kept
     // raw in `big` (with their durations). `max_dur` tracks the longest event
@@ -865,14 +775,8 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     // Enclosers wide enough to be listed in the summary, found without the
     // scan back toward the start of the trace that finding them live takes.
     if (enc_summary != nullptr) {
-        auto pid_s = params.get("pid");
-        auto tid_s = params.get("tid");
-        bool has_pid = !pid_s.empty();
-        bool has_tid = !tid_s.empty();
-        std::int64_t want_pid =
-            has_pid ? std::strtoll(pid_s.data(), nullptr, 10) : 0;
-        std::int64_t want_tid =
-            has_tid ? std::strtoll(tid_s.data(), nullptr, 10) : 0;
+        const auto [has_pid, has_tid, want_pid, want_tid] =
+            pid_tid_filter(params);
         for (const auto& sp : enc_summary->long_events) {
             auto dur = static_cast<double>(sp.end - sp.begin);
             // Shorter enclosers are caught by the live scan above; serving them

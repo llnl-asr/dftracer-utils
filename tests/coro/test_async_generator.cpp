@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <coro/check_values.h>
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/string.h>
@@ -100,12 +101,8 @@ TEST_CASE("AsyncGenerator - Basic async range generation") {
     auto task = consume_int_generator(std::move(gen));
     auto result = dftu_utils_test::ok(task.get());
 
-    CHECK(result.size() == 5);
-    CHECK(result[0] == 0);
-    CHECK(result[1] == 1);
-    CHECK(result[2] == 2);
-    CHECK(result[3] == 3);
-    CHECK(result[4] == 4);
+    const int want[] = {0, 1, 2, 3, 4};
+    coro_test::check_values(result, want);
 }
 
 TEST_CASE("AsyncGenerator - Async fibonacci sequence") {
@@ -113,14 +110,8 @@ TEST_CASE("AsyncGenerator - Async fibonacci sequence") {
     auto task = consume_int_generator(std::move(gen));
     auto result = dftu_utils_test::ok(task.get());
 
-    CHECK(result.size() == 7);
-    CHECK(result[0] == 0);
-    CHECK(result[1] == 1);
-    CHECK(result[2] == 1);
-    CHECK(result[3] == 2);
-    CHECK(result[4] == 3);
-    CHECK(result[5] == 5);
-    CHECK(result[6] == 8);
+    const int want[] = {0, 1, 1, 2, 3, 5, 8};
+    coro_test::check_values(result, want);
 }
 
 TEST_CASE("AsyncGenerator - String generation with async delays") {
@@ -128,10 +119,8 @@ TEST_CASE("AsyncGenerator - String generation with async delays") {
     auto task = consume_string_generator(std::move(gen));
     auto result = dftu_utils_test::ok(task.get());
 
-    CHECK(result.size() == 3);
-    CHECK(result[0] == "hello");
-    CHECK(result[1] == "async");
-    CHECK(result[2] == "world");
+    const dstd::StringView want[] = {"hello", "async", "world"};
+    coro_test::check_values(result, want);
 }
 
 TEST_CASE("AsyncGenerator - Empty generator") {
@@ -149,10 +138,8 @@ TEST_CASE("AsyncGenerator - Move semantics") {
     auto task = consume_int_generator(std::move(gen2));
     auto result = dftu_utils_test::ok(task.get());
 
-    CHECK(result.size() == 3);
-    CHECK(result[0] == 0);
-    CHECK(result[1] == 1);
-    CHECK(result[2] == 2);
+    const int want[] = {0, 1, 2};
+    coro_test::check_values(result, want);
 }
 
 // Async generator that ends with an error
@@ -204,9 +191,8 @@ TEST_CASE("AsyncGenerator - Error propagation") {
     auto result = dftu_utils_test::ok(task.get());
 
     // Should have gotten first two values before exception
-    CHECK(result.size() == 2);
-    CHECK(result[0] == 1);
-    CHECK(result[1] == 2);
+    const int want[] = {1, 2};
+    coro_test::check_values(result, want);
 }
 
 static AsyncGenerator<int> fail_then_yield(int* ran_after) {
@@ -287,10 +273,8 @@ TEST_CASE("AsyncGenerator - Complex types with async operations") {
 
     auto result = dftu_utils_test::ok(task.get());
 
-    CHECK(result.size() == 3);
-    CHECK(result[0] == (Point{0, 0}));
-    CHECK(result[1] == (Point{1, 1}));
-    CHECK(result[2] == (Point{2, 4}));
+    const Point want[] = {{0, 0}, {1, 1}, {2, 4}};
+    coro_test::check_values(result, want);
 }
 
 TEST_CASE("AsyncGenerator - Manual next() calls") {

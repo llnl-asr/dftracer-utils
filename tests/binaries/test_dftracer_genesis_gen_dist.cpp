@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/genesis_dist_fixture.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
@@ -23,60 +24,43 @@ using namespace dftracer::utils;
 
 namespace {
 
-dstd::String binary() {
-    static const dstd::String path = dftu_utils_test::find_binary_by_name(
-        "DFTRACER_UTILS_GENESIS_GEN_DIST_PATH", "dftracer_genesis_gen_dist");
-    return path;
-}
+dstd::String binary() { return dftu_utils_test::genesis_gen_dist_binary(); }
 
 dstd::String call(int pid, dstd::StringView name, int ts, int dur,
                   dstd::StringView cat = "CPP_APP") {
-    dftu_utils_test::TextOut o;
-    o << R"({"name":")" << name << R"(","cat":")" << cat << R"(","pid":)" << pid
-      << R"(,"tid":)" << pid << R"(,"ts":)" << ts << R"(,"dur":)" << dur
-      << R"(,"ph":1,"args":{"hhash":"h1"}})"
-      << "\n";
-    return o.str();
+    return dftu_utils_test::genesis_call(pid, name, ts, dur, cat);
+}
+
+dstd::Vector<dstd::String> gz_lines(dstd::CStringView path) {
+    return dftu_utils_test::gz_lines(path);
 }
 
 // One complete matrix-layout run under `root` with a single set.
 dstd::Path write_run(const dstd::Path& root, dstd::StringView input) {
-    const dstd::Path dir = root / "app" / "sys" / input / "nodes_1" / "ppn_1";
-    REQUIRE(dstd::fs::create_directories(dir / "compacted").has_value());
-    dftu_utils_test::FileOut(dir / "summary.json")
-        << R"({"ok":true,"app":"app","system":"sys","input":")" << input
-        << R"(","nodes":1,"ppn":1,"sets":["set1"]})";
+    const dstd::Path dir = dftu_utils_test::genesis_run_dir(root, input);
+    REQUIRE(dstd::fs::is_directory(dir / "compacted").value());
     dstd::String t = "[\n" + call(1, "start", 0, 0, "dftracer") +
                      call(1, "end", 100000, 0, "dftracer");
     for (int i = 0; i < 500; ++i) t += call(1, "work", i * 100, 50);
-    dftu_utils_test::write_gz_trace(
-        dstd::String((dir / "compacted" / "set1.pfw.gz").str()), t);
-    return dir / "compacted" / "set1.pfw.gz";
+    return dftu_utils_test::write_genesis_set(dir, t);
 }
 
 // A run with `paths` distinct call names, so records outnumber its run record.
 void write_wide_run(const dstd::Path& root, dstd::StringView input, int paths) {
-    const dstd::Path dir = root / "app" / "sys" / input / "nodes_1" / "ppn_1";
-    REQUIRE(dstd::fs::create_directories(dir / "compacted").has_value());
-    dftu_utils_test::FileOut(dir / "summary.json")
-        << R"({"ok":true,"app":"app","system":"sys","input":")" << input
-        << R"(","nodes":1,"ppn":1,"sets":["set1"]})";
+    const dstd::Path dir = dftu_utils_test::genesis_run_dir(root, input);
+    REQUIRE(dstd::fs::is_directory(dir / "compacted").value());
     dstd::String t = "[\n" + call(1, "start", 0, 0, "dftracer") +
                      call(1, "end", 1000000, 0, "dftracer");
     for (int i = 0; i < 400; ++i)
         t += call(1, "f" + dstd::to_string(i % paths), i * 1000, 500);
-    dftu_utils_test::write_gz_trace(
-        dstd::String((dir / "compacted" / "set1.pfw.gz").str()), t);
+    dftu_utils_test::write_genesis_set(dir, t);
 }
 
 // A run of `depth` nested calls with long names: its path records hold about
 // depth * depth * 13 bytes of path text, from a small trace file.
 void write_deep_run(const dstd::Path& root, dstd::StringView input, int depth) {
-    const dstd::Path dir = root / "app" / "sys" / input / "nodes_1" / "ppn_1";
-    REQUIRE(dstd::fs::create_directories(dir / "compacted").has_value());
-    dftu_utils_test::FileOut(dir / "summary.json")
-        << R"({"ok":true,"app":"app","system":"sys","input":")" << input
-        << R"(","nodes":1,"ppn":1,"sets":["set1"]})";
+    const dstd::Path dir = dftu_utils_test::genesis_run_dir(root, input);
+    REQUIRE(dstd::fs::is_directory(dir / "compacted").value());
     dstd::String t = "[\n" + call(1, "start", 0, 0, "dftracer") +
                      call(1, "end", 1000000, 0, "dftracer");
     for (int i = 0; i < depth; ++i) {
@@ -84,24 +68,7 @@ void write_deep_run(const dstd::Path& root, dstd::StringView input, int depth) {
         name.resize(24, '_');
         t += call(1, name, i, 2 * (depth - i));
     }
-    dftu_utils_test::write_gz_trace(
-        dstd::String((dir / "compacted" / "set1.pfw.gz").str()), t);
-}
-
-dstd::Vector<dstd::String> gz_lines(dstd::CStringView path) {
-    dstd::Vector<dstd::String> out;
-    gzFile f = gzopen(path.c_str(), "rb");
-    REQUIRE(f != nullptr);
-    dstd::String text;
-    char buf[65536];
-    int n = 0;
-    while ((n = gzread(f, buf, sizeof(buf))) > 0) text.append(buf, n);
-    gzclose(f);
-    dftu_utils_test::LineStream in(text);
-    dstd::String l;
-    while (in.next(l))
-        if (!l.empty()) out.push_back(l);
-    return out;
+    dftu_utils_test::write_genesis_set(dir, t);
 }
 
 dstd::Vector<std::size_t> member_sizes(dstd::CStringView path) {
@@ -351,11 +318,7 @@ TEST_CASE("the run and func records follow every counter record") {
     dftu_utils_test::ScopedTestDir d("gen_dist_layout");
     for (const dstd::String input : {"a", "b", "c"}) {
         const dstd::Path dir =
-            d.path() / "root" / "app" / "sys" / input / "nodes_1" / "ppn_1";
-        dstd::fs::create_directories(dir / "compacted").has_value();
-        dftu_utils_test::FileOut(dir / "summary.json")
-            << R"({"ok":true,"app":"app","system":"sys","input":")" << input
-            << R"(","nodes":1,"ppn":1,"sets":["set1"]})";
+            dftu_utils_test::genesis_run_dir(d.path() / "root", input);
         dstd::String t = "[\n" + call(1, "start", 0, 0, "dftracer") +
                          call(1, "end", 100000, 0, "dftracer");
         for (int i = 0; i < 200; ++i) {
@@ -367,8 +330,7 @@ TEST_CASE("the run and func records follow every counter record") {
               << 10 * i << "}}\n";
             t += o.str() + call(1, "f" + dstd::to_string(i % 40), i * 500, 200);
         }
-        dftu_utils_test::write_gz_trace(
-            dstd::String((dir / "compacted" / "set1.pfw.gz").str()), t);
+        dftu_utils_test::write_genesis_set(dir, t);
     }
     const dstd::String out = d.file("out.pfw.gz");
     REQUIRE(run({d.file("root"), "-o", out, "--member-size", "4096"}) == 0);
@@ -442,11 +404,7 @@ TEST_CASE("the thread count does not change the output") {
     dftu_utils_test::set_test_library_path(binary());
     dftu_utils_test::ScopedTestDir d("gen_dist_threads");
     const dstd::Path dir =
-        d.path() / "root" / "app" / "sys" / "in" / "nodes_1" / "ppn_4";
-    dstd::fs::create_directories(dir / "compacted").has_value();
-    dftu_utils_test::FileOut(dir / "summary.json")
-        << R"({"ok":true,"app":"app","system":"sys","input":"in","nodes":1,)"
-           R"("ppn":4,"sets":["set1"]})";
+        dftu_utils_test::genesis_run_dir(d.path() / "root", "in", 4);
     dstd::String t = "[\n";
     for (int pid = 1; pid <= 4; ++pid) {
         t += call(pid, "start", 0, 0, "dftracer");
@@ -455,8 +413,7 @@ TEST_CASE("the thread count does not change the output") {
             t += call(pid, "f" + dstd::to_string((i * pid) % 13), i * 100,
                       30 + (i * 7 + pid) % 60);
     }
-    dftu_utils_test::write_gz_trace(
-        dstd::String((dir / "compacted" / "set1.pfw.gz").str()), t);
+    dftu_utils_test::write_genesis_set(dir, t);
     dstd::Vector<dstd::String> outs[2];
     const char* threads[2] = {"1", "4"};
     for (int k = 0; k < 2; ++k) {

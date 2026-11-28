@@ -19,6 +19,7 @@
 #include <dftracer/utils/store/segment.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <testing_utilities.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -55,19 +56,6 @@ constexpr std::uint32_t FOUR_KIB = 4096;
 constexpr std::uint32_t SIXTY_FOUR_KIB = 64 * 1024;
 constexpr std::uint32_t EIGHT_KIB = 8 * 1024;
 constexpr std::chrono::milliseconds EXTENT_WRITE_DEADLINE{5000};
-
-struct TempDir {
-    dstd::Path path;
-    TempDir() {
-        path = dstd::fs::temp_directory() /
-               (dstd::fmt<"dftu_store_open_extent_{}">(::getpid()));
-        REQUIRE(dstd::fs::remove_all(path).has_value());
-        REQUIRE(dstd::fs::create_directories(path).has_value());
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-    ~TempDir() { dstd::fs::remove_all(path).discard(); }
-};
 
 struct Collector {
     std::mutex mutex;
@@ -316,142 +304,218 @@ engine::ExtentSegment segment_info(std::uint32_t copy_id,
     return info;
 }
 
-}  // namespace
-
-TEST_CASE("store open extent: a sealed writer holds no open buffer") {
-    Runtime runtime(2);
+runtime::io::IoBackend& io_backend_of(Runtime& runtime) {
     auto* executor = runtime.executor();
     REQUIRE(executor->has_io_backend());
-    auto& backend = executor->io_backend();
-
-    TempDir dir;
-    auto file = engine::DataFileWriter::create((dir.path / "data.dfs").str(),
-                                               SIXTY_FOUR_KIB, "host", "label");
-    REQUIRE(file.has_value());
-    Collector collector;
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(),
-                                SIXTY_FOUR_KIB, &collect_written, &collector);
-
-    for (std::uint32_t ns = 1; ns <= 4; ++ns) {
-        const dstd::Vector<std::uint8_t> bytes = make_segment(ns, 400);
-        REQUIRE(writer
-                    .append(ns, dstd::ByteView(bytes.data(), bytes.size()),
-                            segment_info(7, ns), nullptr)
-                    .has_value());
-    }
-    CHECK(engine::ExtentWriterTestHook::open_bytes(writer) >=
-          4 * SIXTY_FOUR_KIB);
-    REQUIRE(writer.seal_all().has_value());
-    REQUIRE(writer.wait_idle().has_value());
-    CHECK(engine::ExtentWriterTestHook::open_bytes(writer) == 0);
-
-    // The next append installs a buffer again and is written.
-    const dstd::Vector<std::uint8_t> bytes = make_segment(9, 400);
-    REQUIRE(writer
-                .append(1, dstd::ByteView(bytes.data(), bytes.size()),
-                        segment_info(7, 9), nullptr)
-                .has_value());
-    REQUIRE(writer.seal_all().has_value());
-    REQUIRE(writer.wait_idle().has_value());
-    CHECK(collector.take().size() == 5);
+    return executor->io_backend();
 }
 
-TEST_CASE("store open extent: one thread fills one namespace") {
-    Runtime runtime(4);
-    auto* executor = runtime.executor();
-    REQUIRE(executor->has_io_backend());
-    auto& backend = executor->io_backend();
-
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), SIXTY_FOUR_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
-    CHECK(file->fd() >= 0);
-
-    Collector collector;
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(),
-                                SIXTY_FOUR_KIB, &collect_written, &collector);
-
-    constexpr std::uint32_t SEGMENTS = 1000;
-    for (std::uint32_t id = 0; id < SEGMENTS; ++id) {
-        const dstd::Vector<std::uint8_t> bytes = make_segment(id, 400);
-        auto appended =
-            writer.append(1, dstd::ByteView(bytes.data(), bytes.size()),
-                          segment_info(7, 1), nullptr);
-        REQUIRE(appended.has_value());
+class DiskFile {
+   public:
+    explicit DiskFile(const dstd::Path& path)
+        : file_(dstd::File::open(path, {})) {
+        REQUIRE(file_);
     }
+    int fd() const { return file_->native_handle(); }
+
+   private:
+    dstd::Expected<dstd::File, dstd::Error> file_;
+};
+
+struct FileRig {
+    dftu_utils_test::ScopedTestDir dir{"dftu_store_open_extent"};
+    dstd::Path file_path{dir.path() / "data.dfs"};
+    dstd::Expected<engine::DataFileWriter, dstd::Error> file;
+
+    explicit FileRig(std::uint32_t extent_size, bool read_only = false)
+        : file(engine::DataFileWriter::create(file_path.str(), extent_size,
+                                              "host", "label")) {
+        REQUIRE(file.has_value());
+        if (read_only) {
+            engine::DataFileWriterTestHook::reopen_read_only(*file,
+                                                             file_path.str());
+        }
+    }
+};
+
+struct WriterRig : FileRig {
+    Runtime runtime;
+    Collector collector;
+    engine::ExtentWriter writer;
+
+    WriterRig(std::size_t threads, std::uint32_t extent_size,
+              runtime::io::IoBackend* backend = nullptr, bool read_only = false,
+              engine::DiscardedContextFn on_discarded = nullptr)
+        : FileRig(extent_size, read_only),
+          runtime(threads),
+          writer(*file, backend ? *backend : io_backend_of(runtime),
+                 *runtime.executor(), extent_size, &collect_written, &collector,
+                 on_discarded) {}
+};
+
+void append_segment(engine::ExtentWriter& writer, std::uint32_t namespace_id,
+                    dstd::Span<const std::uint8_t> bytes, std::uint32_t copy_id,
+                    std::uint64_t entry_count, void* context = nullptr) {
+    REQUIRE(writer
+                .append(namespace_id,
+                        dstd::ByteView(bytes.data(), bytes.size()),
+                        segment_info(copy_id, entry_count), context)
+                .has_value());
+}
+
+void seal_and_wait(engine::ExtentWriter& writer) {
     REQUIRE(writer.seal_all().has_value());
     REQUIRE(writer.wait_idle().has_value());
+}
 
-    dstd::Vector<engine::WrittenExtent> extents = collector.take();
-    REQUIRE(!extents.empty());
-    check_extent_layout(extents, SIXTY_FOUR_KIB);
+void check_idle_error(engine::ExtentWriter& writer, Collector& collector) {
+    REQUIRE(writer.seal_all().has_value());
+    auto idle = writer.wait_idle();
+    REQUIRE_FALSE(idle.has_value());
+    CHECK(idle.error().is(dstd::Condition::Io));
+    CHECK(collector.take().empty());
+}
 
-    auto fd_file = dstd::File::open(file_path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
-    dstd::Vector<int> seen(SEGMENTS, 0);
-    check_extents_on_disk(fd, extents, seen);
-    for (std::uint32_t id = 0; id < SEGMENTS; ++id) {
+dstd::Vector<int> read_seen(const dstd::Path& path,
+                            dstd::Span<const engine::WrittenExtent> extents,
+                            std::size_t total) {
+    DiskFile disk(path);
+    dstd::Vector<int> seen(total, 0);
+    check_extents_on_disk(disk.fd(), extents, seen);
+    return seen;
+}
+
+dstd::Vector<engine::WrittenExtent> take_one_extent(WriterRig& rig) {
+    dstd::Vector<engine::WrittenExtent> extents = rig.collector.take();
+    REQUIRE(extents.size() == 1);
+    return extents;
+}
+
+void check_id_on_disk(WriterRig& rig,
+                      dstd::Span<const engine::WrittenExtent> extents,
+                      std::uint32_t id) {
+    CHECK(read_seen(rig.file_path, extents, id + 1)[id] == 1);
+}
+
+void check_each_seen_once(dstd::Span<const int> seen) {
+    for (std::size_t id = 0; id < seen.size(); ++id) {
         CHECK(seen[id] == 1);
     }
 }
 
-TEST_CASE("store open extent: many threads across three namespaces") {
-    Runtime runtime(4);
-    auto* executor = runtime.executor();
-    REQUIRE(executor->has_io_backend());
-    auto& backend = executor->io_backend();
+dstd::Vector<engine::WrittenExtent> check_all_ids_land_once(
+    WriterRig& rig, std::uint32_t extent_size, std::uint32_t total) {
+    seal_and_wait(rig.writer);
+    dstd::Vector<engine::WrittenExtent> extents = rig.collector.take();
+    REQUIRE(!extents.empty());
+    check_extent_layout(extents, extent_size);
+    check_each_seen_once(read_seen(rig.file_path, extents, total));
+    return extents;
+}
 
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), SIXTY_FOUR_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
+void check_one_short_extent(const engine::WrittenExtent& extent) {
+    CHECK(extent.length % store::engine::EXTENT_ALIGN_BYTES == 0);
+    CHECK(extent.length < FOUR_KIB);
+}
 
-    Collector collector;
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(),
-                                SIXTY_FOUR_KIB, &collect_written, &collector);
+void check_one_segment_extent(WriterRig& rig, std::size_t length,
+                              dstd::Span<const std::uint8_t> payload) {
+    dstd::Vector<engine::WrittenExtent> extents = rig.collector.take();
+    REQUIRE(extents.size() == 1);
+    const engine::WrittenExtent& extent = extents.front();
+    CHECK(extent.offset % store::engine::EXTENT_ALIGN_BYTES == 0);
+    CHECK(extent.length % store::engine::EXTENT_ALIGN_BYTES == 0);
+    REQUIRE(extent.segments.size() == 1);
+    CHECK(extent.segments.front().offset_in_extent == 0);
+    CHECK(extent.segments.front().length == length);
+    CHECK(extent.segments.front().entry_count == 5);
 
-    constexpr std::uint32_t THREADS = 16;
-    constexpr std::uint32_t PER_THREAD = 2000;
-    constexpr std::uint32_t NAMESPACES = 3;
+    DiskFile disk(rig.file_path);
+    CHECK(read_extent_raw(disk.fd(), extent) ==
+          dstd::Vector<std::uint8_t>(payload.begin(), payload.end()));
+}
+
+std::uint32_t append_from_threads(engine::ExtentWriter& writer,
+                                  std::uint32_t thread_count,
+                                  std::uint32_t per_thread,
+                                  std::size_t value_bytes,
+                                  std::uint32_t namespaces,
+                                  std::uint32_t sealer_count = 0) {
+    std::atomic<bool> appending{true};
     std::atomic<int> failures{0};
     dstd::Vector<dstd::Thread> threads;
-    threads.reserve(THREADS);
-    for (std::uint32_t t = 0; t < THREADS; ++t) {
+    threads.reserve(thread_count + sealer_count);
+    for (std::uint32_t t = 0; t < thread_count; ++t) {
         threads.emplace_back([&, t] {
-            for (std::uint32_t i = 0; i < PER_THREAD; ++i) {
-                const std::uint32_t id = t * PER_THREAD + i;
-                const std::uint32_t namespace_id = id % NAMESPACES;
-                const dstd::Vector<std::uint8_t> bytes = make_segment(id, 40);
+            for (std::uint32_t i = 0; i < per_thread; ++i) {
+                const std::uint32_t id = t * per_thread + i;
+                const std::uint32_t namespace_id =
+                    namespaces == 1 ? 1 : id % namespaces;
+                const dstd::Vector<std::uint8_t> bytes =
+                    make_segment(id, value_bytes);
                 auto appended = writer.append(
                     namespace_id, dstd::ByteView(bytes.data(), bytes.size()),
-                    segment_info(namespace_id + 1, 1), nullptr);
+                    segment_info(namespaces == 1 ? 1 : namespace_id + 1, 1),
+                    nullptr);
                 if (!appended) ++failures;
             }
         });
     }
-    for (dstd::Thread& thread : threads) thread.join();
-    CHECK(failures.load() == 0);
-
-    REQUIRE(writer.seal_all().has_value());
-    REQUIRE(writer.wait_idle().has_value());
-
-    dstd::Vector<engine::WrittenExtent> extents = collector.take();
-    REQUIRE(!extents.empty());
-    check_extent_layout(extents, SIXTY_FOUR_KIB);
-
-    auto fd_file = dstd::File::open(file_path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
-    const std::uint32_t total = THREADS * PER_THREAD;
-    dstd::Vector<int> seen(total, 0);
-    check_extents_on_disk(fd, extents, seen);
-    for (std::uint32_t id = 0; id < total; ++id) {
-        CHECK(seen[id] == 1);
+    for (std::uint32_t s = 0; s < sealer_count; ++s) {
+        threads.emplace_back([&] {
+            while (appending.load(std::memory_order_acquire)) {
+                if (!writer.seal_all()) ++failures;
+            }
+        });
     }
+    for (std::uint32_t t = 0; t < thread_count; ++t) threads[t].join();
+    appending.store(false, std::memory_order_release);
+    for (std::uint32_t s = 0; s < sealer_count; ++s) {
+        threads[thread_count + s].join();
+    }
+    return static_cast<std::uint32_t>(failures.load());
+}
+
+}  // namespace
+
+TEST_CASE("store open extent: a sealed writer holds no open buffer") {
+    WriterRig rig(2, SIXTY_FOUR_KIB);
+
+    for (std::uint32_t ns = 1; ns <= 4; ++ns) {
+        append_segment(rig.writer, ns, make_segment(ns, 400), 7, ns);
+    }
+    CHECK(engine::ExtentWriterTestHook::open_bytes(rig.writer) >=
+          4 * SIXTY_FOUR_KIB);
+    seal_and_wait(rig.writer);
+    CHECK(engine::ExtentWriterTestHook::open_bytes(rig.writer) == 0);
+
+    // The next append installs a buffer again and is written.
+    append_segment(rig.writer, 1, make_segment(9, 400), 7, 9);
+    seal_and_wait(rig.writer);
+    CHECK(rig.collector.take().size() == 5);
+}
+
+TEST_CASE("store open extent: one thread fills one namespace") {
+    WriterRig rig(4, SIXTY_FOUR_KIB);
+    CHECK(rig.file->fd() >= 0);
+
+    constexpr std::uint32_t SEGMENTS = 1000;
+    for (std::uint32_t id = 0; id < SEGMENTS; ++id) {
+        append_segment(rig.writer, 1, make_segment(id, 400), 7, 1);
+    }
+    check_all_ids_land_once(rig, SIXTY_FOUR_KIB, SEGMENTS);
+}
+
+TEST_CASE("store open extent: many threads across three namespaces") {
+    WriterRig rig(4, SIXTY_FOUR_KIB);
+
+    constexpr std::uint32_t THREADS = 16;
+    constexpr std::uint32_t PER_THREAD = 2000;
+    constexpr std::uint32_t NAMESPACES = 3;
+    CHECK(append_from_threads(rig.writer, THREADS, PER_THREAD, 40,
+                              NAMESPACES) == 0);
+    const dstd::Vector<engine::WrittenExtent> extents =
+        check_all_ids_land_once(rig, SIXTY_FOUR_KIB, THREADS * PER_THREAD);
 
     for (const engine::WrittenExtent& extent : extents) {
         const std::uint32_t namespace_id = extent.segments.front().copy_id - 1;
@@ -462,64 +526,19 @@ TEST_CASE("store open extent: many threads across three namespaces") {
 }
 
 TEST_CASE("store open extent: a segment of three extents is written alone") {
-    Runtime runtime(4);
-    auto* executor = runtime.executor();
-    REQUIRE(executor->has_io_backend());
-    auto& backend = executor->io_backend();
-
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), EIGHT_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
-
-    Collector collector;
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(), EIGHT_KIB,
-                                &collect_written, &collector);
+    WriterRig rig(4, EIGHT_KIB);
 
     const std::size_t length = 3U * EIGHT_KIB;
     const dstd::Vector<std::uint8_t> payload = make_segment_of(11, length);
     REQUIRE(payload.size() == length);
-    REQUIRE(writer
-                .append(1, dstd::ByteView(payload.data(), payload.size()),
-                        segment_info(1, 5), nullptr)
-                .has_value());
-    REQUIRE(writer.seal_all().has_value());
-    REQUIRE(writer.wait_idle().has_value());
-
-    dstd::Vector<engine::WrittenExtent> extents = collector.take();
-    REQUIRE(extents.size() == 1);
-    const engine::WrittenExtent& extent = extents.front();
-    CHECK(extent.offset % store::engine::EXTENT_ALIGN_BYTES == 0);
-    CHECK(extent.length % store::engine::EXTENT_ALIGN_BYTES == 0);
-    REQUIRE(extent.segments.size() == 1);
-    CHECK(extent.segments.front().offset_in_extent == 0);
-    CHECK(extent.segments.front().length == length);
-    CHECK(extent.segments.front().entry_count == 5);
-
-    auto fd_file = dstd::File::open(file_path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
-    const dstd::Vector<std::uint8_t> bytes = read_extent_raw(fd, extent);
-    CHECK(bytes == payload);
+    append_segment(rig.writer, 1, payload, 1, 5);
+    seal_and_wait(rig.writer);
+    check_one_segment_extent(rig, length, payload);
 }
 
 TEST_CASE(
     "store open extent: an exact fit fills the extent and one more seals it") {
-    Runtime runtime(4);
-    auto* executor = runtime.executor();
-    REQUIRE(executor->has_io_backend());
-    auto& backend = executor->io_backend();
-
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), EIGHT_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
-
-    Collector collector;
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(), EIGHT_KIB,
-                                &collect_written, &collector);
+    WriterRig rig(4, EIGHT_KIB);
 
     const std::size_t first =
         EIGHT_KIB - store::engine::EXTENT_HEADER_BYTES - 64;
@@ -532,22 +551,12 @@ TEST_CASE(
     int context_a = 0;
     int context_b = 0;
     int context_c = 0;
-    REQUIRE(writer
-                .append(1, dstd::ByteView(a.data(), a.size()),
-                        segment_info(1, 1), &context_a)
-                .has_value());
-    REQUIRE(writer
-                .append(1, dstd::ByteView(b.data(), b.size()),
-                        segment_info(1, 1), &context_b)
-                .has_value());
-    REQUIRE(writer
-                .append(1, dstd::ByteView(c.data(), c.size()),
-                        segment_info(1, 1), &context_c)
-                .has_value());
-    REQUIRE(writer.seal_all().has_value());
-    REQUIRE(writer.wait_idle().has_value());
+    append_segment(rig.writer, 1, a, 1, 1, &context_a);
+    append_segment(rig.writer, 1, b, 1, 1, &context_b);
+    append_segment(rig.writer, 1, c, 1, 1, &context_c);
+    seal_and_wait(rig.writer);
 
-    dstd::Vector<engine::WrittenExtent> extents = collector.take();
+    dstd::Vector<engine::WrittenExtent> extents = rig.collector.take();
     check_extent_layout(extents, EIGHT_KIB);
     REQUIRE(extents.size() == 2);
 
@@ -566,60 +575,32 @@ TEST_CASE(
     REQUIRE(rest.segments.size() == 1);
     CHECK(rest.segments[0].offset_in_extent == 0);
     CHECK(rest.segments[0].length == c.size());
-    CHECK(rest.length % store::engine::EXTENT_ALIGN_BYTES == 0);
-    CHECK(rest.length < FOUR_KIB);
+    check_one_short_extent(rest);
     REQUIRE(rest.contexts.size() == 1);
     CHECK(rest.contexts[0] == &context_c);
 
-    auto fd_file = dstd::File::open(file_path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    DiskFile disk(rig.file_path);
     dstd::Vector<std::uint8_t> expected = a;
     expected.insert(expected.end(), b.begin(), b.end());
-    const dstd::Vector<std::uint8_t> full_bytes = read_extent_raw(fd, full);
-    CHECK(full_bytes == expected);
-    const dstd::Vector<std::uint8_t> rest_bytes = read_extent_raw(fd, rest);
-    CHECK(rest_bytes == c);
+    CHECK(read_extent_raw(disk.fd(), full) == expected);
+    CHECK(read_extent_raw(disk.fd(), rest) == c);
 }
 
 TEST_CASE("store open extent: a failed write latches and reports no extent") {
-    Runtime runtime(4);
-    auto* executor = runtime.executor();
-    REQUIRE(executor->has_io_backend());
-    auto& backend = executor->io_backend();
-
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), EIGHT_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
-    store::engine::DataFileWriterTestHook::reopen_read_only(
-        *file, dstd::String(file_path.str()));
-
-    Collector collector;
     std::atomic<std::size_t> discarded{0};
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(), EIGHT_KIB,
-                                &collect_written, &collector, &count_discarded);
+    WriterRig rig(4, EIGHT_KIB, nullptr, true, &count_discarded);
 
     const dstd::Vector<std::uint8_t> payload = make_segment(1, 1024);
-    REQUIRE(writer
-                .append(1, dstd::ByteView(payload.data(), payload.size()),
-                        segment_info(1, 1), &discarded)
-                .has_value());
-    REQUIRE(writer.seal_all().has_value());
-
-    auto idle = writer.wait_idle();
-    REQUIRE_FALSE(idle.has_value());
-    CHECK(idle.error().is(dstd::Condition::Io));
-    CHECK(collector.take().empty());
+    append_segment(rig.writer, 1, payload, 1, 1, &discarded);
+    check_idle_error(rig.writer, rig.collector);
     CHECK(discarded.load() == 1);
 
     auto later =
-        writer.append(21, dstd::ByteView(payload.data(), payload.size()),
-                      segment_info(1, 1), nullptr);
+        rig.writer.append(21, dstd::ByteView(payload.data(), payload.size()),
+                          segment_info(1, 1), nullptr);
     REQUIRE_FALSE(later.has_value());
     CHECK(later.error().is(dstd::Condition::Io));
-    auto sealed = writer.seal_all();
+    auto sealed = rig.writer.seal_all();
     REQUIRE_FALSE(sealed.has_value());
     CHECK(sealed.error().is(dstd::Condition::Io));
 }
@@ -627,29 +608,17 @@ TEST_CASE("store open extent: a failed write latches and reports no extent") {
 TEST_CASE(
     "store open extent: the extents no write took hand back their contexts") {
     Runtime runtime(4);
-    auto* executor = runtime.executor();
-    REQUIRE(executor->has_io_backend());
-    auto& backend = executor->io_backend();
-
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), EIGHT_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
+    FileRig files(EIGHT_KIB);
 
     Collector collector;
     std::atomic<std::size_t> discarded{0};
     {
-        engine::ExtentWriter writer(*file, backend, *runtime.executor(),
-                                    EIGHT_KIB, &collect_written, &collector,
-                                    &count_discarded);
+        engine::ExtentWriter writer(
+            *files.file, io_backend_of(runtime), *runtime.executor(), EIGHT_KIB,
+            &collect_written, &collector, &count_discarded);
         constexpr std::uint32_t SEGMENTS = 3;
         for (std::uint32_t id = 0; id < SEGMENTS; ++id) {
-            const dstd::Vector<std::uint8_t> bytes = make_segment(id, 120);
-            REQUIRE(writer
-                        .append(1, dstd::ByteView(bytes.data(), bytes.size()),
-                                segment_info(1, 1), &discarded)
-                        .has_value());
+            append_segment(writer, 1, make_segment(id, 120), 1, 1, &discarded);
         }
         CHECK(discarded.load() == 0);
     }
@@ -659,11 +628,8 @@ TEST_CASE(
 
 TEST_CASE(
     "store open extent: the file hands out aligned ranges from one counter") {
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), SIXTY_FOUR_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
+    FileRig files(SIXTY_FOUR_KIB);
+    auto& file = files.file;
 
     CHECK(file->reserve_range(10, FOUR_KIB) == FOUR_KIB);
     CHECK(file->reserve_range(20, FOUR_KIB) == 2 * FOUR_KIB);
@@ -685,387 +651,118 @@ TEST_CASE(
 }
 
 TEST_CASE("store open extent: stress a small extent from many threads") {
-    Runtime runtime(4);
-    auto* executor = runtime.executor();
-    REQUIRE(executor->has_io_backend());
-    auto& backend = executor->io_backend();
-
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), EIGHT_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
-
-    Collector collector;
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(), EIGHT_KIB,
-                                &collect_written, &collector);
+    WriterRig rig(4, EIGHT_KIB);
 
     constexpr std::uint32_t THREADS = 32;
     constexpr std::uint32_t PER_THREAD = 1563;
-    std::atomic<int> failures{0};
-    dstd::Vector<dstd::Thread> threads;
-    threads.reserve(THREADS);
-    for (std::uint32_t t = 0; t < THREADS; ++t) {
-        threads.emplace_back([&, t] {
-            for (std::uint32_t i = 0; i < PER_THREAD; ++i) {
-                const std::uint32_t id = t * PER_THREAD + i;
-                const dstd::Vector<std::uint8_t> bytes = make_segment(id, 80);
-                auto appended =
-                    writer.append(1, dstd::ByteView(bytes.data(), bytes.size()),
-                                  segment_info(1, 1), nullptr);
-                if (!appended) ++failures;
-            }
-        });
-    }
-    for (dstd::Thread& thread : threads) thread.join();
-    CHECK(failures.load() == 0);
-
-    REQUIRE(writer.seal_all().has_value());
-    REQUIRE(writer.wait_idle().has_value());
-
-    dstd::Vector<engine::WrittenExtent> extents = collector.take();
-    REQUIRE(!extents.empty());
-    check_extent_layout(extents, EIGHT_KIB);
-
-    auto fd_file = dstd::File::open(file_path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
-    const std::uint32_t total = THREADS * PER_THREAD;
-    dstd::Vector<int> seen(total, 0);
-    check_extents_on_disk(fd, extents, seen);
-    for (std::uint32_t id = 0; id < total; ++id) {
-        CHECK(seen[id] == 1);
-    }
+    CHECK(append_from_threads(rig.writer, THREADS, PER_THREAD, 80, 1) == 0);
+    check_all_ids_land_once(rig, EIGHT_KIB, THREADS * PER_THREAD);
 }
 
 TEST_CASE("store open extent: a short write is finished with resubmissions") {
-    Runtime runtime(1);
     FaultBackend backend(FaultBackend::Fault::ShortWrite);
+    WriterRig rig(1, EIGHT_KIB, &backend);
 
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), EIGHT_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
-
-    Collector collector;
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(), EIGHT_KIB,
-                                &collect_written, &collector);
-
-    const dstd::Vector<std::uint8_t> bytes = make_segment(3, 200);
-    REQUIRE(writer
-                .append(1, dstd::ByteView(bytes.data(), bytes.size()),
-                        segment_info(1, 1), nullptr)
-                .has_value());
-    REQUIRE(writer.seal_all().has_value());
-    REQUIRE(writer.wait_idle().has_value());
+    append_segment(rig.writer, 1, make_segment(3, 200), 1, 1);
+    seal_and_wait(rig.writer);
     CHECK(backend.completions() > 1);
 
-    dstd::Vector<engine::WrittenExtent> extents = collector.take();
-    REQUIRE(extents.size() == 1);
-    CHECK(extents.front().length % store::engine::EXTENT_ALIGN_BYTES == 0);
-    CHECK(extents.front().length < FOUR_KIB);
-
-    auto fd_file = dstd::File::open(file_path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
-    dstd::Vector<int> seen(4, 0);
-    check_extents_on_disk(fd, extents, seen);
-    CHECK(seen[3] == 1);
+    const auto extents = take_one_extent(rig);
+    check_one_short_extent(extents.front());
+    check_id_on_disk(rig, extents, 3);
 }
 
 TEST_CASE("store open extent: an interrupted write is retried in full") {
-    Runtime runtime(1);
     FaultBackend backend(FaultBackend::Fault::EintrOnce);
+    WriterRig rig(1, EIGHT_KIB, &backend);
 
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), EIGHT_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
-
-    Collector collector;
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(), EIGHT_KIB,
-                                &collect_written, &collector);
-
-    const dstd::Vector<std::uint8_t> bytes = make_segment(4, 300);
-    REQUIRE(writer
-                .append(1, dstd::ByteView(bytes.data(), bytes.size()),
-                        segment_info(1, 1), nullptr)
-                .has_value());
-    REQUIRE(writer.seal_all().has_value());
-    REQUIRE(writer.wait_idle().has_value());
+    append_segment(rig.writer, 1, make_segment(4, 300), 1, 1);
+    seal_and_wait(rig.writer);
     CHECK(backend.completions() > 1);
 
-    dstd::Vector<engine::WrittenExtent> extents = collector.take();
-    REQUIRE(extents.size() == 1);
-
-    auto fd_file = dstd::File::open(file_path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
-    dstd::Vector<int> seen(5, 0);
-    check_extents_on_disk(fd, extents, seen);
-    CHECK(seen[4] == 1);
+    check_id_on_disk(rig, take_one_extent(rig), 4);
 }
 
 TEST_CASE("store open extent: a zero write result latches an Io error") {
-    Runtime runtime(1);
     FaultBackend backend(FaultBackend::Fault::ZeroOnce);
+    WriterRig rig(1, EIGHT_KIB, &backend);
 
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), EIGHT_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
-
-    Collector collector;
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(), EIGHT_KIB,
-                                &collect_written, &collector);
-
-    const dstd::Vector<std::uint8_t> bytes = make_segment(5, 128);
-    REQUIRE(writer
-                .append(1, dstd::ByteView(bytes.data(), bytes.size()),
-                        segment_info(1, 1), nullptr)
-                .has_value());
-    REQUIRE(writer.seal_all().has_value());
-
-    auto idle = writer.wait_idle();
-    REQUIRE_FALSE(idle.has_value());
-    CHECK(idle.error().is(dstd::Condition::Io));
-    CHECK(collector.take().empty());
+    append_segment(rig.writer, 1, make_segment(5, 128), 1, 1);
+    check_idle_error(rig.writer, rig.collector);
 }
 
 TEST_CASE("store open extent: an extent write needs the backend flush") {
-    Runtime runtime(1);
     FaultBackend backend(FaultBackend::Fault::None);
+    WriterRig rig(1, EIGHT_KIB, &backend);
 
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), EIGHT_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
+    append_segment(rig.writer, 1, make_segment(6, 96), 1, 1);
+    REQUIRE(rig.writer.seal_all().has_value());
+    REQUIRE(rig.collector.wait_for(1, EXTENT_WRITE_DEADLINE));
+    REQUIRE(rig.writer.wait_idle().has_value());
 
-    Collector collector;
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(), EIGHT_KIB,
-                                &collect_written, &collector);
-
-    const dstd::Vector<std::uint8_t> bytes = make_segment(6, 96);
-    REQUIRE(writer
-                .append(1, dstd::ByteView(bytes.data(), bytes.size()),
-                        segment_info(1, 1), nullptr)
-                .has_value());
-    REQUIRE(writer.seal_all().has_value());
-    REQUIRE(collector.wait_for(1, EXTENT_WRITE_DEADLINE));
-    REQUIRE(writer.wait_idle().has_value());
-
-    dstd::Vector<engine::WrittenExtent> extents = collector.take();
-    REQUIRE(extents.size() == 1);
-    CHECK(extents.front().length % store::engine::EXTENT_ALIGN_BYTES == 0);
-    CHECK(extents.front().length < FOUR_KIB);
-
-    auto fd_file = dstd::File::open(file_path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
-    dstd::Vector<int> seen(7, 0);
-    check_extents_on_disk(fd, extents, seen);
-    CHECK(seen[6] == 1);
+    const auto extents = take_one_extent(rig);
+    check_one_short_extent(extents.front());
+    check_id_on_disk(rig, extents, 6);
 }
 
 TEST_CASE(
     "store open extent: a segment of exactly one extent is written alone") {
-    Runtime runtime(4);
-    auto* executor = runtime.executor();
-    REQUIRE(executor->has_io_backend());
-    auto& backend = executor->io_backend();
-
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), EIGHT_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
-
-    Collector collector;
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(), EIGHT_KIB,
-                                &collect_written, &collector);
+    WriterRig rig(4, EIGHT_KIB);
 
     const dstd::Vector<std::uint8_t> payload = make_segment_of(11, EIGHT_KIB);
     REQUIRE(payload.size() == EIGHT_KIB);
-    REQUIRE(writer
-                .append(1, dstd::ByteView(payload.data(), payload.size()),
-                        segment_info(1, 5), nullptr)
-                .has_value());
-    REQUIRE(writer.wait_idle().has_value());
-
-    dstd::Vector<engine::WrittenExtent> extents = collector.take();
-    REQUIRE(extents.size() == 1);
-    const engine::WrittenExtent& extent = extents.front();
-    CHECK(extent.offset % store::engine::EXTENT_ALIGN_BYTES == 0);
-    CHECK(extent.length % store::engine::EXTENT_ALIGN_BYTES == 0);
-    REQUIRE(extent.segments.size() == 1);
-    CHECK(extent.segments.front().offset_in_extent == 0);
-    CHECK(extent.segments.front().length == EIGHT_KIB);
-    CHECK(extent.segments.front().entry_count == 5);
-
-    auto fd_file = dstd::File::open(file_path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
-    const dstd::Vector<std::uint8_t> bytes = read_extent_raw(fd, extent);
-    CHECK(bytes == payload);
+    append_segment(rig.writer, 1, payload, 1, 5);
+    REQUIRE(rig.writer.wait_idle().has_value());
+    check_one_segment_extent(rig, EIGHT_KIB, payload);
 }
 
 TEST_CASE("store open extent: appends concurrent with seal_all land once") {
-    Runtime runtime(4);
-    auto* executor = runtime.executor();
-    REQUIRE(executor->has_io_backend());
-    auto& backend = executor->io_backend();
-
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), EIGHT_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
-
-    Collector collector;
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(), EIGHT_KIB,
-                                &collect_written, &collector);
+    WriterRig rig(4, EIGHT_KIB);
 
     constexpr std::uint32_t APPENDERS = 8;
     constexpr std::uint32_t SEALERS = 2;
     constexpr std::uint32_t PER_THREAD = 1000;
-    std::atomic<bool> appending{true};
-    std::atomic<int> failures{0};
-    dstd::Vector<dstd::Thread> threads;
-    threads.reserve(APPENDERS + SEALERS);
-    for (std::uint32_t t = 0; t < APPENDERS; ++t) {
-        threads.emplace_back([&, t] {
-            for (std::uint32_t i = 0; i < PER_THREAD; ++i) {
-                const std::uint32_t id = t * PER_THREAD + i;
-                const dstd::Vector<std::uint8_t> bytes = make_segment(id, 40);
-                auto appended =
-                    writer.append(1, dstd::ByteView(bytes.data(), bytes.size()),
-                                  segment_info(1, 1), nullptr);
-                if (!appended) ++failures;
-            }
-        });
-    }
-    for (std::uint32_t s = 0; s < SEALERS; ++s) {
-        threads.emplace_back([&] {
-            while (appending.load(std::memory_order_acquire)) {
-                if (!writer.seal_all()) ++failures;
-            }
-        });
-    }
-    for (std::uint32_t t = 0; t < APPENDERS; ++t) threads[t].join();
-    appending.store(false, std::memory_order_release);
-    for (std::uint32_t s = 0; s < SEALERS; ++s) {
-        threads[APPENDERS + s].join();
-    }
-    CHECK(failures.load() == 0);
-
-    REQUIRE(writer.seal_all().has_value());
-    REQUIRE(writer.wait_idle().has_value());
-
-    dstd::Vector<engine::WrittenExtent> extents = collector.take();
-    REQUIRE(!extents.empty());
-    check_extent_layout(extents, EIGHT_KIB);
-
-    auto fd_file = dstd::File::open(file_path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
-    const std::uint32_t total = APPENDERS * PER_THREAD;
-    dstd::Vector<int> seen(total, 0);
-    check_extents_on_disk(fd, extents, seen);
-    for (std::uint32_t id = 0; id < total; ++id) {
-        CHECK(seen[id] == 1);
-    }
+    CHECK(append_from_threads(rig.writer, APPENDERS, PER_THREAD, 40, 1,
+                              SEALERS) == 0);
+    check_all_ids_land_once(rig, EIGHT_KIB, APPENDERS * PER_THREAD);
 }
 
 TEST_CASE(
     "store open extent: an append on a sealed extent goes to the next extent") {
-    Runtime runtime(4);
-    auto* executor = runtime.executor();
-    REQUIRE(executor->has_io_backend());
-    auto& backend = executor->io_backend();
-
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), EIGHT_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
-
-    Collector collector;
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(), EIGHT_KIB,
-                                &collect_written, &collector);
+    WriterRig rig(4, EIGHT_KIB);
 
     const dstd::Vector<std::uint8_t> first = make_segment(1, 300);
     const dstd::Vector<std::uint8_t> second = make_segment(2, 300);
-    REQUIRE(writer
-                .append(1, dstd::ByteView(first.data(), first.size()),
-                        segment_info(1, 1), nullptr)
-                .has_value());
-    REQUIRE(store::engine::ExtentWriterTestHook::seal_in_place(writer, 1));
-    REQUIRE(writer
-                .append(1, dstd::ByteView(second.data(), second.size()),
-                        segment_info(1, 1), nullptr)
-                .has_value());
-    REQUIRE(writer.seal_all().has_value());
-    REQUIRE(writer.wait_idle().has_value());
+    append_segment(rig.writer, 1, first, 1, 1);
+    REQUIRE(store::engine::ExtentWriterTestHook::seal_in_place(rig.writer, 1));
+    append_segment(rig.writer, 1, second, 1, 1);
+    seal_and_wait(rig.writer);
 
-    dstd::Vector<engine::WrittenExtent> extents = collector.take();
+    dstd::Vector<engine::WrittenExtent> extents = rig.collector.take();
     REQUIRE(extents.size() == 2);
     check_extent_layout(extents, EIGHT_KIB);
     REQUIRE(extents[0].segments.size() == 1);
     REQUIRE(extents[1].segments.size() == 1);
 
-    auto fd_file = dstd::File::open(file_path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
-    const dstd::Vector<std::uint8_t> first_bytes =
-        read_extent_raw(fd, extents[0]);
-    CHECK(first_bytes == first);
-    const dstd::Vector<std::uint8_t> second_bytes =
-        read_extent_raw(fd, extents[1]);
-    CHECK(second_bytes == second);
+    DiskFile disk(rig.file_path);
+    CHECK(read_extent_raw(disk.fd(), extents[0]) == first);
+    CHECK(read_extent_raw(disk.fd(), extents[1]) == second);
 }
 
 TEST_CASE("store open extent: sealing an empty extent holds no buffer") {
-    Runtime runtime(4);
-    auto* executor = runtime.executor();
-    REQUIRE(executor->has_io_backend());
-    auto& backend = executor->io_backend();
+    WriterRig rig(4, EIGHT_KIB);
 
-    TempDir dir;
-    const dstd::Path file_path = dir.path / "data.dfs";
-    auto file = engine::DataFileWriter::create(file_path.str(), EIGHT_KIB,
-                                               "host", "label");
-    REQUIRE(file.has_value());
-
-    Collector collector;
-    engine::ExtentWriter writer(*file, backend, *runtime.executor(), EIGHT_KIB,
-                                &collect_written, &collector);
-
-    const dstd::Vector<std::uint8_t> bytes = make_segment(7, 120);
-    REQUIRE(writer
-                .append(1, dstd::ByteView(bytes.data(), bytes.size()),
-                        segment_info(1, 1), nullptr)
-                .has_value());
+    append_segment(rig.writer, 1, make_segment(7, 120), 1, 1);
 
     constexpr int SEALS = 2000;
     for (int i = 0; i < SEALS; ++i) {
-        REQUIRE(writer.seal_all().has_value());
+        REQUIRE(rig.writer.seal_all().has_value());
     }
-    CHECK(store::engine::ExtentWriterTestHook::retired_bytes(writer) <
+    CHECK(store::engine::ExtentWriterTestHook::retired_bytes(rig.writer) <
           2 * std::size_t{EIGHT_KIB});
-    CHECK(store::engine::ExtentWriterTestHook::retired_extents(writer) <= 2);
+    CHECK(store::engine::ExtentWriterTestHook::retired_extents(rig.writer) <=
+          2);
 
-    REQUIRE(writer.wait_idle().has_value());
-    dstd::Vector<engine::WrittenExtent> extents = collector.take();
-    REQUIRE(extents.size() == 1);
-
-    auto fd_file = dstd::File::open(file_path, {});
-    REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
-    dstd::Vector<int> seen(8, 0);
-    check_extents_on_disk(fd, extents, seen);
-    CHECK(seen[7] == 1);
+    REQUIRE(rig.writer.wait_idle().has_value());
+    check_id_on_disk(rig, take_one_extent(rig), 7);
 }

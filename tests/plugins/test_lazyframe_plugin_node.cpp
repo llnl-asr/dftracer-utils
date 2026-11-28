@@ -17,6 +17,7 @@
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -29,6 +30,8 @@
 #include <dftracer/utils/plugins/task_abi.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <plugins/fixture_cursor.h>
+#include <plugins/schema_checks.h>
 #include <span_list.h>
 #include <task_result.h>
 
@@ -47,6 +50,15 @@ dftu_status register_node(dstd::StringView name, const dftu_node_vt* vt,
                             registered.error().condition());
 }
 
+// Pass every input field through unchanged, so a parameterized type (Timestamp
+// + timezone) keeps its parameters.
+dftu_status pass_through_schema(dftu_ctx*, void*, const dftu_schema* in,
+                                const dftu_op_arg*, dftu_schema* out) {
+    const std::int32_t n = dftu_schema_field_count(in);
+    for (std::int32_t i = 0; i < n; ++i) dftu_schema_copy_field(out, in, i);
+    return DFTU_OK;
+}
+
 dataframe::DataFrame run(coro::CoroTask<dstd::Result<dataframe::DataFrame>> t) {
     dataframe::DataFrame out = dftu_utils_test::ok(
         dftracer::utils::default_runtime().submit(std::move(t)).get());
@@ -61,45 +73,6 @@ struct IntSource {
     dstd::Vector<std::int64_t> col0;
 };
 
-dftu_status src_schema(dftu_ctx*, void* self, const char* const** out_names,
-                       std::int32_t* out_count) {
-    auto* s = static_cast<IntSource*>(self);
-    static thread_local dstd::Vector<const char*> storage;
-    storage.clear();
-    for (const dstd::String& n : s->names) storage.push_back(n.c_str());
-    *out_names = storage.data();
-    *out_count = static_cast<std::int32_t>(storage.size());
-    return DFTU_OK;
-}
-
-struct SrcCursorState {
-    dftu_dataframe* frame;
-    bool done = false;
-};
-
-dftu_status src_cursor_next(dftu_ctx*, void* self, std::int64_t,
-                            dftu_dataframe** out, dftu_task** pending) {
-    auto* cs = static_cast<SrcCursorState*>(self);
-    *pending = nullptr;
-    if (cs->done) {
-        *out = nullptr;
-        return DFTU_END;
-    }
-    *out = cs->frame;
-    cs->frame = nullptr;
-    cs->done = true;
-    return DFTU_OK;
-}
-
-void src_cursor_destroy(void* self) {
-    auto* cs = static_cast<SrcCursorState*>(self);
-    if (cs->frame) dftu_dataframe_free(cs->frame);
-    delete cs;
-}
-
-const dftu_cursor_vt SRC_CURSOR_VT = {sizeof(dftu_cursor_vt), src_cursor_next,
-                                      src_cursor_destroy, nullptr};
-
 dftu_status src_scan(dftu_ctx*, void* self, const dftu_plugin_host*,
                      const dftu_scan_request*, std::int32_t*,
                      void** out_cursor_self, const dftu_cursor_vt** out_vt) {
@@ -109,9 +82,8 @@ dftu_status src_scan(dftu_ctx*, void* self, const dftu_plugin_host*,
         static_cast<std::int64_t>(s->col0.size()), nullptr);
     const char* names[1] = {s->names[0].c_str()};
     dftu_series* cols[1] = {c};
-    auto* cs = new SrcCursorState{dftu_dataframe_new(names, cols, 1)};
-    *out_cursor_self = cs;
-    *out_vt = &SRC_CURSOR_VT;
+    plugin_test::give_frame(dftu_dataframe_new(names, cols, 1), out_cursor_self,
+                            out_vt);
     return DFTU_OK;
 }
 
@@ -130,7 +102,7 @@ dftu_status src_schema_types(dftu_ctx*, void*, dftu_schema* out) {
 dstd::SharedPtr<dataframe::Source> make_int_source(IntSource& fx, bool typed) {
     dftu_source_vt vt{};
     vt.struct_size = sizeof(vt);
-    vt.schema = src_schema;
+    vt.schema = plugin_test::names_schema<IntSource>;
     vt.scan = src_scan;
     vt.destroy = src_destroy;
     if (typed) vt.schema_types = src_schema_types;
@@ -195,14 +167,29 @@ coro::CoroTask<void> pull_and_double(plugins::AbiTask* task, void* in_self,
     *out = result;
 }
 
-struct DoubleCursorState {
+struct ForwardCursorState {
     void* in_self;
     const dftu_cursor_vt* in_vt;
 };
 
+void forward_cursor_destroy(void* self) {
+    auto* st = static_cast<ForwardCursorState*>(self);
+    if (st->in_vt->destroy) st->in_vt->destroy(st->in_self);
+    delete st;
+}
+
+// Wraps the input cursor in a ForwardCursorState driven by `vt`.
+dftu_status open_over(const dftu_cursor_vt* vt, void* in_self,
+                      const dftu_cursor_vt* in_vt, void** out_self,
+                      const dftu_cursor_vt** out_vt) {
+    *out_self = new ForwardCursorState{in_self, in_vt};
+    *out_vt = vt;
+    return DFTU_OK;
+}
+
 dftu_status double_cursor_next(dftu_ctx*, void* self, std::int64_t max_rows,
                                dftu_dataframe** out, dftu_task** pending) {
-    auto* st = static_cast<DoubleCursorState*>(self);
+    auto* st = static_cast<ForwardCursorState*>(self);
     *out = nullptr;
     *pending = plugins::make_abi_task([=](plugins::AbiTask* task) {
         return pull_and_double(task, st->in_self, st->in_vt, max_rows, out);
@@ -210,32 +197,15 @@ dftu_status double_cursor_next(dftu_ctx*, void* self, std::int64_t max_rows,
     return DFTU_OK;
 }
 
-void double_cursor_destroy(void* self) {
-    auto* st = static_cast<DoubleCursorState*>(self);
-    if (st->in_vt->destroy) st->in_vt->destroy(st->in_self);
-    delete st;
-}
-
-const dftu_cursor_vt DOUBLE_CURSOR_VT = {
-    sizeof(dftu_cursor_vt), double_cursor_next, double_cursor_destroy, nullptr};
+const dftu_cursor_vt DOUBLE_CURSOR_VT = {sizeof(dftu_cursor_vt),
+                                         double_cursor_next,
+                                         forward_cursor_destroy, nullptr};
 
 dftu_status double_node_open(dftu_ctx*, void*, const dftu_plugin_host*,
                              void* in_self, const dftu_cursor_vt* in_vt,
                              const dftu_op_arg*, std::uint64_t, void** out_self,
                              const dftu_cursor_vt** out_vt) {
-    auto* st = new DoubleCursorState{in_self, in_vt};
-    *out_self = st;
-    *out_vt = &DOUBLE_CURSOR_VT;
-    return DFTU_OK;
-}
-
-// Pass every input field through unchanged - doubling a value never changes
-// its declared type, including a parameterized one (Timestamp + timezone).
-dftu_status double_node_schema(dftu_ctx*, void*, const dftu_schema* in,
-                               const dftu_op_arg*, dftu_schema* out) {
-    const std::int32_t n = dftu_schema_field_count(in);
-    for (std::int32_t i = 0; i < n; ++i) dftu_schema_copy_field(out, in, i);
-    return DFTU_OK;
+    return open_over(&DOUBLE_CURSOR_VT, in_self, in_vt, out_self, out_vt);
 }
 
 void double_node_destroy(void*) {}
@@ -243,7 +213,7 @@ void double_node_destroy(void*) {}
 dftu_node_vt make_double_vt() {
     dftu_node_vt vt{};
     vt.struct_size = sizeof(vt);
-    vt.output_schema = double_node_schema;
+    vt.output_schema = pass_through_schema;
     vt.open = double_node_open;
     vt.destroy = double_node_destroy;
     return vt;
@@ -269,13 +239,6 @@ struct RecordingNode {
     std::uint64_t budget = 0;
 };
 
-dftu_status recording_node_schema(dftu_ctx*, void*, const dftu_schema* in,
-                                  const dftu_op_arg*, dftu_schema* out) {
-    const std::int32_t n = dftu_schema_field_count(in);
-    for (std::int32_t i = 0; i < n; ++i) dftu_schema_copy_field(out, in, i);
-    return DFTU_OK;
-}
-
 // Reuses the doubler's cursor machinery (values end up doubled); the test
 // below only checks that open() ran and where the node sits in explain(),
 // not the values.
@@ -286,10 +249,7 @@ dftu_status recording_node_open(dftu_ctx*, void* self, const dftu_plugin_host*,
                                 const dftu_cursor_vt** out_vt) {
     static_cast<RecordingNode*>(self)->opened = true;
     static_cast<RecordingNode*>(self)->budget = memory_budget;
-    auto* st = new DoubleCursorState{in_self, in_vt};
-    *out_self = st;
-    *out_vt = &DOUBLE_CURSOR_VT;
-    return DFTU_OK;
+    return open_over(&DOUBLE_CURSOR_VT, in_self, in_vt, out_self, out_vt);
 }
 
 // ---- "test.sync_probe.*": a transparent node that forwards in_vt->next
@@ -322,13 +282,6 @@ void probe_cursor_destroy(void* self) {
 const dftu_cursor_vt PROBE_CURSOR_VT = {
     sizeof(dftu_cursor_vt), probe_cursor_next, probe_cursor_destroy, nullptr};
 
-dftu_status probe_node_schema(dftu_ctx*, void*, const dftu_schema* in,
-                              const dftu_op_arg*, dftu_schema* out) {
-    const std::int32_t n = dftu_schema_field_count(in);
-    for (std::int32_t i = 0; i < n; ++i) dftu_schema_copy_field(out, in, i);
-    return DFTU_OK;
-}
-
 dftu_status probe_node_open(dftu_ctx*, void* self, const dftu_plugin_host*,
                             void* in_self, const dftu_cursor_vt* in_vt,
                             const dftu_op_arg*, std::uint64_t, void** out_self,
@@ -343,7 +296,7 @@ dftu_status probe_node_open(dftu_ctx*, void* self, const dftu_plugin_host*,
 dftu_node_vt make_probe_vt() {
     dftu_node_vt vt{};
     vt.struct_size = sizeof(vt);
-    vt.output_schema = probe_node_schema;
+    vt.output_schema = pass_through_schema;
     vt.open = probe_node_open;
     return vt;
 }
@@ -361,14 +314,15 @@ struct NarrowSource {
 };
 
 struct NarrowCursorState {
-    SrcCursorState base;
+    plugin_test::CursorState base;
     NarrowSource* owner;
 };
 
 dftu_status narrow_cursor_next(dftu_ctx* ctx, void* self, std::int64_t max_rows,
                                dftu_dataframe** out, dftu_task** pending) {
-    return src_cursor_next(ctx, &static_cast<NarrowCursorState*>(self)->base,
-                           max_rows, out, pending);
+    return plugin_test::fixture_cursor_next(
+        ctx, &static_cast<NarrowCursorState*>(self)->base, max_rows, out,
+        pending);
 }
 
 void narrow_cursor_destroy(void* self) {
@@ -402,11 +356,11 @@ const dftu_cursor_vt NARROW_CURSOR_VT = {
     sizeof(dftu_cursor_vt), narrow_cursor_next, narrow_cursor_destroy,
     narrow_cursor_narrow};
 
-dftu_status narrow_src_schema(dftu_ctx* ctx, void* self,
+dftu_status narrow_src_schema(dftu_ctx*, void* self,
                               const char* const** out_names,
                               std::int32_t* out_count) {
-    return src_schema(ctx, &static_cast<NarrowSource*>(self)->src, out_names,
-                      out_count);
+    return plugin_test::fixture_names(
+        static_cast<NarrowSource*>(self)->src.names, out_names, out_count);
 }
 
 dftu_status narrow_src_scan(dftu_ctx*, void* self, const dftu_plugin_host*,
@@ -437,22 +391,11 @@ dstd::SharedPtr<dataframe::Source> make_narrow_source(NarrowSource& fx) {
 // ---- "test.forward": a transparent node that forwards narrow() to its
 // input.
 
-struct ForwardCursorState {
-    void* in_self;
-    const dftu_cursor_vt* in_vt;
-};
-
 dftu_status forward_cursor_next(dftu_ctx* ctx, void* self,
                                 std::int64_t max_rows, dftu_dataframe** out,
                                 dftu_task** pending) {
     auto* st = static_cast<ForwardCursorState*>(self);
     return st->in_vt->next(ctx, st->in_self, max_rows, out, pending);
-}
-
-void forward_cursor_destroy(void* self) {
-    auto* st = static_cast<ForwardCursorState*>(self);
-    if (st->in_vt->destroy) st->in_vt->destroy(st->in_self);
-    delete st;
 }
 
 dftu_status forward_cursor_narrow(dftu_ctx* ctx, void* self,
@@ -472,27 +415,17 @@ const dftu_cursor_vt FORWARD_CURSOR_VT = {
     sizeof(dftu_cursor_vt), forward_cursor_next, forward_cursor_destroy,
     forward_cursor_narrow};
 
-dftu_status forward_node_schema(dftu_ctx*, void*, const dftu_schema* in,
-                                const dftu_op_arg*, dftu_schema* out) {
-    const std::int32_t n = dftu_schema_field_count(in);
-    for (std::int32_t i = 0; i < n; ++i) dftu_schema_copy_field(out, in, i);
-    return DFTU_OK;
-}
-
 dftu_status forward_node_open(dftu_ctx*, void*, const dftu_plugin_host*,
                               void* in_self, const dftu_cursor_vt* in_vt,
                               const dftu_op_arg*, std::uint64_t,
                               void** out_self, const dftu_cursor_vt** out_vt) {
-    auto* st = new ForwardCursorState{in_self, in_vt};
-    *out_self = st;
-    *out_vt = &FORWARD_CURSOR_VT;
-    return DFTU_OK;
+    return open_over(&FORWARD_CURSOR_VT, in_self, in_vt, out_self, out_vt);
 }
 
 dftu_node_vt make_forward_vt() {
     dftu_node_vt vt{};
     vt.struct_size = sizeof(vt);
-    vt.output_schema = forward_node_schema;
+    vt.output_schema = pass_through_schema;
     vt.open = forward_node_open;
     return vt;
 }
@@ -709,7 +642,7 @@ dftu_status reserving_node_open(dftu_ctx* ctx, void* self,
 dftu_node_vt make_reserving_vt() {
     dftu_node_vt vt{};
     vt.struct_size = sizeof(vt);
-    vt.output_schema = forward_node_schema;
+    vt.output_schema = pass_through_schema;
     vt.open = reserving_node_open;
     return vt;
 }
@@ -861,41 +794,51 @@ dstd::Vector<std::int64_t> multi_morsel_data() {
     return {1, 2, 3, 4, 5, 6, 7, 8, 9};
 }
 
+// Hands out `chunk` rows of `data` at a time until it is exhausted.
+struct ChunkReader {
+    ChunkReader(dstd::Vector<std::int64_t> d, std::int64_t c)
+        : data(std::move(d)), chunk(c) {}
+
+    void fill(dstd::Optional<dataframe::Morsel>& out) {
+        const auto n64 = static_cast<std::int64_t>(data.size());
+        if (off >= n64) {
+            out.reset();
+            return;
+        }
+        const std::int64_t n = std::min(chunk, n64 - off);
+        dataframe::Morsel m;
+        m.columns.push_back(dataframe::Series::flat_i64(data.data() + off, n));
+        m.rows = n;
+        off += n;
+        out = std::move(m);
+    }
+
+    dataframe::MorselResult take() {
+        dstd::Optional<dataframe::Morsel> morsel;
+        fill(morsel);
+        return dataframe::MorselResult(std::move(morsel));
+    }
+
+    dstd::Vector<std::int64_t> data;
+    std::int64_t chunk;
+    std::int64_t off = 0;
+};
+
 // Answers every call via try_next: `chunk` rows at a time until exhausted.
 class MultiSyncCursor : public dataframe::Cursor {
    public:
     MultiSyncCursor(dstd::Vector<std::int64_t> data, std::int64_t chunk)
-        : data_(std::move(data)), chunk_(chunk) {}
+        : reader_(std::move(data), chunk) {}
     coro::CoroTask<dataframe::MorselResult> next(std::int64_t) override {
-        dstd::Optional<dataframe::Morsel> out;
-        fill(out);
-        co_return dataframe::MorselResult(std::move(out));
+        co_return reader_.take();
     }
     bool try_next(std::int64_t, dataframe::MorselResult& out) override {
-        dstd::Optional<dataframe::Morsel> morsel;
-        fill(morsel);
-        out = dataframe::MorselResult(std::move(morsel));
+        out = reader_.take();
         return true;
     }
 
    private:
-    void fill(dstd::Optional<dataframe::Morsel>& out) {
-        const auto n64 = static_cast<std::int64_t>(data_.size());
-        if (off_ >= n64) {
-            out.reset();
-            return;
-        }
-        const std::int64_t n = std::min(chunk_, n64 - off_);
-        dataframe::Morsel m;
-        m.columns.push_back(
-            dataframe::Series::flat_i64(data_.data() + off_, n));
-        m.rows = n;
-        off_ += n;
-        out = std::move(m);
-    }
-    dstd::Vector<std::int64_t> data_;
-    std::int64_t chunk_;
-    std::int64_t off_ = 0;
+    ChunkReader reader_;
 };
 
 // Genuinely suspends on every call (try_next always false, the Cursor
@@ -903,27 +846,14 @@ class MultiSyncCursor : public dataframe::Cursor {
 class MultiAsyncCursor : public dataframe::Cursor {
    public:
     MultiAsyncCursor(dstd::Vector<std::int64_t> data, std::int64_t chunk)
-        : data_(std::move(data)), chunk_(chunk) {}
+        : reader_(std::move(data), chunk) {}
     coro::CoroTask<dataframe::MorselResult> next(std::int64_t) override {
         co_await dftracer::utils::coro::yield();
-        dstd::Optional<dataframe::Morsel> out;
-        const auto n64 = static_cast<std::int64_t>(data_.size());
-        if (off_ < n64) {
-            const std::int64_t n = std::min(chunk_, n64 - off_);
-            dataframe::Morsel m;
-            m.columns.push_back(
-                dataframe::Series::flat_i64(data_.data() + off_, n));
-            m.rows = n;
-            off_ += n;
-            out = std::move(m);
-        }
-        co_return dataframe::MorselResult(std::move(out));
+        co_return reader_.take();
     }
 
    private:
-    dstd::Vector<std::int64_t> data_;
-    std::int64_t chunk_;
-    std::int64_t off_ = 0;
+    ChunkReader reader_;
 };
 
 // The SpoolReader shape: answers the first `sync_rows` rows via try_next
@@ -933,44 +863,25 @@ class SyncThenAsyncCursor : public dataframe::Cursor {
    public:
     SyncThenAsyncCursor(dstd::Vector<std::int64_t> data, std::int64_t chunk,
                         std::int64_t sync_rows)
-        : data_(std::move(data)), chunk_(chunk), sync_rows_(sync_rows) {}
+        : reader_(std::move(data), chunk), sync_rows_(sync_rows) {}
 
     coro::CoroTask<dataframe::MorselResult> next(
         std::int64_t max_rows) override {
         dataframe::MorselResult sync(dstd::nullopt);
         if (try_next(max_rows, sync)) co_return std::move(sync);
         co_await dftracer::utils::coro::yield();
-        dstd::Optional<dataframe::Morsel> out;
-        fill(out);
-        co_return dataframe::MorselResult(std::move(out));
+        co_return reader_.take();
     }
 
     bool try_next(std::int64_t, dataframe::MorselResult& out) override {
-        if (off_ >= sync_rows_) return false;
-        dstd::Optional<dataframe::Morsel> morsel;
-        fill(morsel);
-        out = dataframe::MorselResult(std::move(morsel));
+        if (reader_.off >= sync_rows_) return false;
+        out = reader_.take();
         return true;
     }
 
    private:
-    void fill(dstd::Optional<dataframe::Morsel>& out) {
-        const auto n64 = static_cast<std::int64_t>(data_.size());
-        if (off_ >= n64) {
-            out.reset();
-            return;
-        }
-        const std::int64_t n = std::min(chunk_, n64 - off_);
-        dataframe::Morsel m;
-        m.columns.push_back(
-            dataframe::Series::flat_i64(data_.data() + off_, n));
-        m.rows = n;
-        off_ += n;
-        out = std::move(m);
-    }
-    dstd::Vector<std::int64_t> data_;
-    std::int64_t chunk_, sync_rows_;
-    std::int64_t off_ = 0;
+    ChunkReader reader_;
+    std::int64_t sync_rows_;
 };
 
 // The chain the fast-path propagation tests all drive: filter (keep
@@ -996,13 +907,135 @@ void check_multi_morsel_output(const dataframe::DataFrame& out) {
     }
 }
 
+dstd::String collect_error(dataframe::LazyFrame lf) {
+    const auto result =
+        dftracer::utils::default_runtime().submit(lf.collect()).get();
+    REQUIRE_FALSE(result.has_value());
+    return dstd::String(result.error().c_str());
+}
+
+void register_probe(dstd::CStringView name, dstd::Vector<bool>* flags) {
+    dftu_node_vt vt = make_probe_vt();
+    REQUIRE(register_node(name, &vt, flags) == 0);
+}
+
+struct ProbeRun {
+    dataframe::DataFrame out;
+    dstd::Vector<bool> flags;
+};
+
+// Registers the probe node as `name`, collects the plan `build(name)` returns
+// and unregisters the node.
+template <class Build>
+ProbeRun run_probe_node(dstd::CStringView name, Build build) {
+    ProbeRun r;
+    register_probe(name, &r.flags);
+    r.out = run(build(name).collect());
+    CHECK(dftu_node_unregister(name.c_str()) == 0);
+    return r;
+}
+
+void check_probe_flags(dstd::Vector<bool> flags, bool synced) {
+    REQUIRE(!flags.empty());
+    for (bool f : flags) CHECK(f == synced);
+}
+
+template <class Cursor, class... Args>
+dstd::SharedPtr<dataframe::Source> source_of(Args... args) {
+    return dstd::make_shared<CursorSource>(
+        [=]() -> dstd::UniquePtr<dataframe::Cursor> {
+            return dstd::make_unique<Cursor>(args...);
+        });
+}
+
+// A cursor that fails on its second call, once on the sync and once on the
+// async path; each must report its own message through the plan `build`
+// makes over it.
+template <class Build>
+void check_sync_and_async_errors(Build build) {
+    CHECK(collect_error(build(source_of<ThrowingSyncCursor>(2)))
+              .find("sync boom") != dstd::String::npos);
+    CHECK(collect_error(build(source_of<ThrowingAsyncCursor>(2)))
+              .find("async boom") != dstd::String::npos);
+}
+
+ProbeRun run_chain(dstd::CStringView name,
+                   dstd::SharedPtr<dataframe::Source> src) {
+    ProbeRun r = run_probe_node(name, [&](dstd::CStringView n) {
+        return build_probe_chain(src, dstd::String(n));
+    });
+    check_multi_morsel_output(r.out);
+    return r;
+}
+
+void check_first_column(const dataframe::DataFrame& out,
+                        dstd::Span<const std::int64_t> want) {
+    REQUIRE(out.num_rows() == static_cast<std::int64_t>(want.size()));
+    for (std::size_t i = 0; i < want.size(); ++i) {
+        CAPTURE(i);
+        CAPTURE(want[i]);
+        CHECK(out.columns[0].data<std::int64_t>()[i] == want[i]);
+    }
+}
+
+void register_recording(dstd::CStringView name, RecordingNode* rec) {
+    dftu_node_vt vt{};
+    vt.struct_size = sizeof(vt);
+    vt.output_schema = pass_through_schema;
+    vt.open = recording_node_open;
+    REQUIRE(register_node(name, &vt, rec) == 0);
+}
+
+void register_double(dstd::CStringView name) {
+    dftu_node_vt vt = make_double_vt();
+    REQUIRE(register_node(name, &vt, nullptr) == 0);
+}
+
+void check_reclaimed(const MemoryProbe& probe) {
+    CHECK(probe.reclaims >= 1);
+    CHECK(probe.wanted > 0);
+    CHECK(probe.nexts_at_reclaim == 1);
+    CHECK(probe.held < PROBE_BYTES);
+}
+
+// Scans a ChunkSource through the reserving node registered as `name`.
+std::int64_t run_reserving_node(
+    dstd::CStringView name, MemoryProbe* probe,
+    const dstd::SharedPtr<plugins::host::PluginMemory>& memory) {
+    ReservingNode node{probe};
+    dftu_node_vt vt = make_reserving_vt();
+    REQUIRE(
+        plugins::host::register_node_vtable(name, &vt, &node, nullptr, memory)
+            .has_value());
+    MemoryProbe source_probe;
+    ChunkSource fx{&source_probe, false, false};
+    dataframe::LazyFrame lf =
+        dataframe::LazyFrame::scan(make_chunk_source(fx, memory))
+            .op(dstd::String(name), dataframe::OpArgs());
+    dataframe::DataFrame out = run(lf.collect());
+    CHECK(memory->pool().reserved() == 0);
+    CHECK(dftu_node_unregister(name.c_str()) == 0);
+    return out.num_rows();
+}
+
+// Scans a ChunkSource provider that reserves in scan().
+std::int64_t run_reserving_provider(
+    MemoryProbe* probe, bool presses,
+    const dstd::SharedPtr<plugins::host::PluginMemory>& memory) {
+    ChunkSource fx{probe, true, presses};
+    dataframe::LazyFrame lf =
+        dataframe::LazyFrame::scan(make_chunk_source(fx, memory));
+    dataframe::DataFrame out = run(lf.collect());
+    CHECK(memory->pool().reserved() == 0);
+    return out.num_rows();
+}
+
 }  // namespace
 
 TEST_SUITE("lazyframe plugin node") {
     TEST_CASE("a streaming node doubles values through the pull chain") {
         REQUIRE(register_node("test.double", nullptr, nullptr) != 0);
-        dftu_node_vt vt = make_double_vt();
-        REQUIRE(register_node("test.double.a", &vt, nullptr) == 0);
+        register_double("test.double.a");
 
         IntSource fx{{"val"}, {1, 2, 3, 4}};
         dataframe::LazyFrame lf =
@@ -1010,11 +1043,8 @@ TEST_SUITE("lazyframe plugin node") {
                 .op("test.double.a", dataframe::OpArgs());
         dataframe::DataFrame out = run(lf.collect());
         REQUIRE(out.columns.size() == 1);
-        REQUIRE(out.num_rows() == 4);
-        CHECK(out.columns[0].data<std::int64_t>()[0] == 2);
-        CHECK(out.columns[0].data<std::int64_t>()[1] == 4);
-        CHECK(out.columns[0].data<std::int64_t>()[2] == 6);
-        CHECK(out.columns[0].data<std::int64_t>()[3] == 8);
+        const std::int64_t want[] = {2, 4, 6, 8};
+        check_first_column(out, want);
 
         CHECK(dftu_node_unregister("test.double.a") == 0);
         CHECK(dftu_node_unregister("test.double.a") != 0);
@@ -1034,8 +1064,7 @@ TEST_SUITE("lazyframe plugin node") {
     TEST_CASE(
         "output_schema over a plan reports the node's declared types, "
         "including a parameterized type") {
-        dftu_node_vt vt = make_double_vt();
-        REQUIRE(register_node("test.double.c", &vt, nullptr) == 0);
+        register_double("test.double.c");
 
         // Schema-only: output_schema() never scans, so the source need not
         // actually carry a "ts" column, only declare it.
@@ -1047,17 +1076,13 @@ TEST_SUITE("lazyframe plugin node") {
         REQUIRE(s.fields.size() == 2);
         CHECK(s.fields[0].name == "val");
         CHECK(s.fields[0].type.id == dataframe::TypeId::Int64);
-        CHECK(s.fields[1].name == "ts");
-        CHECK(s.fields[1].type.id == dataframe::TypeId::Timestamp);
-        CHECK(s.fields[1].type.time_unit() == dataframe::TimeUnit::Milli);
-        CHECK(s.fields[1].type.timezone() == "UTC");
+        plugin_test::check_utc_milli_ts(s.fields[1]);
 
         CHECK(dftu_node_unregister("test.double.c") == 0);
     }
 
     TEST_CASE("explain names the node") {
-        dftu_node_vt vt = make_double_vt();
-        REQUIRE(register_node("test.double.d", &vt, nullptr) == 0);
+        register_double("test.double.d");
 
         IntSource fx{{"val"}, {1}};
         dataframe::LazyFrame lf =
@@ -1095,19 +1120,14 @@ TEST_SUITE("lazyframe plugin node") {
         dataframe::LazyFrame lf =
             dataframe::LazyFrame::scan(make_int_source(fx, false))
                 .op("test.fails", dataframe::OpArgs());
-        const auto result =
-            dftracer::utils::default_runtime().submit(lf.collect()).get();
-        REQUIRE_FALSE(result.has_value());
-        CHECK(
-            dstd::String(result.error().c_str()).find("node refused to open") !=
-            dstd::String::npos);
+        CHECK(collect_error(lf).find("node refused to open") !=
+              dstd::String::npos);
 
         CHECK(dftu_node_unregister("test.fails") == 0);
     }
 
     TEST_CASE("a filter placed after a node is not pushed through it") {
-        dftu_node_vt vt = make_double_vt();
-        REQUIRE(register_node("test.double.e", &vt, nullptr) == 0);
+        register_double("test.double.e");
 
         IntSource fx{{"val"}, {1, 2, 3, 4, 5}};
         dataframe::LazyFrame lf =
@@ -1126,10 +1146,9 @@ TEST_SUITE("lazyframe plugin node") {
         // Functional: the filter must see doubled values (it runs on the
         // node's OUTPUT), not the source's original column.
         dataframe::DataFrame out = run(lf.collect());
-        REQUIRE(out.num_rows() == 3);  // doubled: 2,4,6,8,10 -> >5: 6,8,10
-        CHECK(out.columns[0].data<std::int64_t>()[0] == 6);
-        CHECK(out.columns[0].data<std::int64_t>()[1] == 8);
-        CHECK(out.columns[0].data<std::int64_t>()[2] == 10);
+        // doubled: 2,4,6,8,10 -> >5: 6,8,10
+        const std::int64_t want[] = {6, 8, 10};
+        check_first_column(out, want);
 
         CHECK(dftu_node_unregister("test.double.e") == 0);
     }
@@ -1138,11 +1157,7 @@ TEST_SUITE("lazyframe plugin node") {
         "a select placed after a node is not pushed into the scan "
         "across it") {
         RecordingNode rec;
-        dftu_node_vt vt{};
-        vt.struct_size = sizeof(vt);
-        vt.output_schema = recording_node_schema;
-        vt.open = recording_node_open;
-        REQUIRE(register_node("test.double.f", &vt, &rec) == 0);
+        register_recording("test.double.f", &rec);
 
         IntSource fx{{"val"}, {10, 20}};
         dataframe::LazyFrame lf =
@@ -1170,11 +1185,7 @@ TEST_SUITE("lazyframe plugin node") {
 
     TEST_CASE("a node's open gets the plan's memory budget") {
         RecordingNode rec;
-        dftu_node_vt vt{};
-        vt.struct_size = sizeof(vt);
-        vt.output_schema = recording_node_schema;
-        vt.open = recording_node_open;
-        REQUIRE(register_node("test.double.budget", &vt, &rec) == 0);
+        register_recording("test.double.budget", &rec);
 
         IntSource fx{{"val"}, {10, 20}};
         dataframe::LazyFrame base =
@@ -1283,57 +1294,43 @@ TEST_SUITE("lazyframe plugin node") {
     TEST_CASE(
         "a node over a resident source observes next() returning NULL "
         "(sync path)") {
-        dstd::Vector<bool> sync_flags;
-        dftu_node_vt vt = make_probe_vt();
-        REQUIRE(register_node("test.sync_probe.resident", &vt, &sync_flags) ==
-                0);
-
         dataframe::DataFrame df;
         df.names = dstd::make_shared_strings({"val"});
         dstd::Vector<std::int64_t> v{1, 2, 3};
         df.columns.push_back(dataframe::Series::flat_i64(v.data(), 3));
 
-        dataframe::LazyFrame lf =
-            df.lazy().op("test.sync_probe.resident", dataframe::OpArgs());
-        dataframe::DataFrame out = run(lf.collect());
+        ProbeRun run_result = run_probe_node(
+            "test.sync_probe.resident", [&](dstd::CStringView name) {
+                return df.lazy().op(dstd::String(name), dataframe::OpArgs());
+            });
+        const dataframe::DataFrame& out = run_result.out;
 
-        REQUIRE(out.num_rows() == 3);
-        CHECK(out.columns[0].data<std::int64_t>()[0] == 1);
-        CHECK(out.columns[0].data<std::int64_t>()[1] == 2);
-        CHECK(out.columns[0].data<std::int64_t>()[2] == 3);
+        const std::int64_t want[] = {1, 2, 3};
+        check_first_column(out, want);
 
         // The defect under test: an in-memory upstream can always answer
         // without suspending, so the node's own in_vt->next() call must get
         // a NULL task back every time, never a heap-allocated one it then
         // has to await for data it already had.
-        REQUIRE(!sync_flags.empty());
-        for (bool synced : sync_flags) CHECK(synced);
-
-        CHECK(dftu_node_unregister("test.sync_probe.resident") == 0);
+        check_probe_flags(run_result.flags, true);
     }
 
     TEST_CASE(
         "a node over a genuinely suspending source still gets a task and "
         "the right values") {
-        dstd::Vector<bool> sync_flags;
-        dftu_node_vt vt = make_probe_vt();
-        REQUIRE(register_node("test.sync_probe.async", &vt, &sync_flags) == 0);
+        auto src = source_of<ThrowingAsyncCursor>(-1);
+        ProbeRun run_result = run_probe_node(
+            "test.sync_probe.async", [&](dstd::CStringView name) {
+                return dataframe::LazyFrame::scan(src).op(dstd::String(name),
+                                                          dataframe::OpArgs());
+            });
 
-        auto src = dstd::make_shared<CursorSource>(
-            [] { return dstd::make_unique<ThrowingAsyncCursor>(); });
-        dataframe::LazyFrame lf = dataframe::LazyFrame::scan(src).op(
-            "test.sync_probe.async", dataframe::OpArgs());
-        dataframe::DataFrame out = run(lf.collect());
-
-        REQUIRE(out.num_rows() == 1);
-        CHECK(out.columns[0].data<std::int64_t>()[0] == 9);
+        const std::int64_t want[] = {9};
+        check_first_column(run_result.out, want);
 
         // Every call genuinely suspended (coro::yield always reschedules),
         // so the node's in_vt->next() must have gotten a real task back.
-        REQUIRE(!sync_flags.empty());
-        for (bool synced : sync_flags) CHECK_FALSE(synced);
-
-        CHECK(dftu_node_unregister("test.sync_probe.async") == 0);
+        check_probe_flags(run_result.flags, false);
     }
 
     TEST_CASE(
@@ -1342,92 +1339,39 @@ TEST_SUITE("lazyframe plugin node") {
         // Unchecked here: the probe node requires a live self to record into,
         // not nullptr.
         dstd::Vector<bool> sync_flags;
-        dftu_node_vt vt = make_probe_vt();
-        REQUIRE(register_node("test.sync_probe.err", &vt, &sync_flags) == 0);
-
-        {
-            auto src = dstd::make_shared<CursorSource>(
-                [] { return dstd::make_unique<ThrowingSyncCursor>(2); });
-            dataframe::LazyFrame lf = dataframe::LazyFrame::scan(src).op(
-                "test.sync_probe.err", dataframe::OpArgs());
-            const auto result =
-                dftracer::utils::default_runtime().submit(lf.collect()).get();
-            REQUIRE_FALSE(result.has_value());
-            CHECK(dstd::String(result.error().c_str()).find("sync boom") !=
-                  dstd::String::npos);
-        }
-        {
-            auto src = dstd::make_shared<CursorSource>(
-                [] { return dstd::make_unique<ThrowingAsyncCursor>(2); });
-            dataframe::LazyFrame lf = dataframe::LazyFrame::scan(src).op(
-                "test.sync_probe.err", dataframe::OpArgs());
-            const auto result =
-                dftracer::utils::default_runtime().submit(lf.collect()).get();
-            REQUIRE_FALSE(result.has_value());
-            CHECK(dstd::String(result.error().c_str()).find("async boom") !=
-                  dstd::String::npos);
-        }
-
+        register_probe("test.sync_probe.err", &sync_flags);
+        check_sync_and_async_errors([](dstd::SharedPtr<dataframe::Source> src) {
+            return dataframe::LazyFrame::scan(src).op("test.sync_probe.err",
+                                                      dataframe::OpArgs());
+        });
         CHECK(dftu_node_unregister("test.sync_probe.err") == 0);
     }
 
     TEST_CASE(
         "a resident multi-stage chain (filter/select/with_column) takes the "
         "sync path for every call") {
-        dstd::Vector<bool> sync_flags;
-        dftu_node_vt vt = make_probe_vt();
-        REQUIRE(register_node("test.sync_probe.chain.resident", &vt,
-                              &sync_flags) == 0);
-
-        auto src = dstd::make_shared<CursorSource>([] {
-            return dstd::make_unique<MultiSyncCursor>(multi_morsel_data(), 3);
-        });
-        dataframe::DataFrame out = run(
-            build_probe_chain(src, "test.sync_probe.chain.resident").collect());
-        check_multi_morsel_output(out);
-
-        REQUIRE(!sync_flags.empty());
-        for (bool synced : sync_flags) CHECK(synced);
-
-        CHECK(dftu_node_unregister("test.sync_probe.chain.resident") == 0);
+        ProbeRun run_result =
+            run_chain("test.sync_probe.chain.resident",
+                      source_of<MultiSyncCursor>(multi_morsel_data(), 3));
+        check_probe_flags(run_result.flags, true);
     }
 
     TEST_CASE(
         "a genuinely suspending multi-stage chain takes the async path "
         "throughout and produces identical values") {
-        dstd::Vector<bool> sync_flags;
-        dftu_node_vt vt = make_probe_vt();
-        REQUIRE(register_node("test.sync_probe.chain.async", &vt,
-                              &sync_flags) == 0);
-
-        auto src = dstd::make_shared<CursorSource>([] {
-            return dstd::make_unique<MultiAsyncCursor>(multi_morsel_data(), 3);
-        });
-        dataframe::DataFrame out = run(
-            build_probe_chain(src, "test.sync_probe.chain.async").collect());
-        check_multi_morsel_output(out);
-
-        REQUIRE(!sync_flags.empty());
-        for (bool synced : sync_flags) CHECK_FALSE(synced);
-
-        CHECK(dftu_node_unregister("test.sync_probe.chain.async") == 0);
+        ProbeRun run_result =
+            run_chain("test.sync_probe.chain.async",
+                      source_of<MultiAsyncCursor>(multi_morsel_data(), 3));
+        check_probe_flags(run_result.flags, false);
     }
 
     TEST_CASE(
         "a chain that starts resident and becomes async partway (the "
         "SpoolReader shape) produces correct values across the transition") {
-        dstd::Vector<bool> sync_flags;
-        dftu_node_vt vt = make_probe_vt();
-        REQUIRE(register_node("test.sync_probe.chain.hybrid", &vt,
-                              &sync_flags) == 0);
-
-        auto src = dstd::make_shared<CursorSource>([] {
-            return dstd::make_unique<SyncThenAsyncCursor>(multi_morsel_data(),
-                                                          3, 3);
-        });
-        dataframe::DataFrame out = run(
-            build_probe_chain(src, "test.sync_probe.chain.hybrid").collect());
-        check_multi_morsel_output(out);
+        ProbeRun run_result = run_chain(
+            "test.sync_probe.chain.hybrid",
+            source_of<SyncThenAsyncCursor>(multi_morsel_data(), 3, 3));
+        const dstd::Vector<bool>& sync_flags = run_result.flags;
 
         // The first morsel (3 rows) is answered by the resident prefix; every
         // call after the transition must genuinely suspend. try_next never
@@ -1436,41 +1380,16 @@ TEST_SUITE("lazyframe plugin node") {
         CHECK(sync_flags.front());
         for (std::size_t i = 1; i < sync_flags.size(); ++i)
             CHECK_FALSE(sync_flags[i]);
-
-        CHECK(dftu_node_unregister("test.sync_probe.chain.hybrid") == 0);
     }
 
     TEST_CASE(
         "an upstream error through the filter/select/with_column chain is "
         "reported identically on the sync and async paths") {
         dstd::Vector<bool> sync_flags;
-        dftu_node_vt vt = make_probe_vt();
-        REQUIRE(register_node("test.sync_probe.chain.err", &vt, &sync_flags) ==
-                0);
-
-        {
-            auto src = dstd::make_shared<CursorSource>(
-                [] { return dstd::make_unique<ThrowingSyncCursor>(2); });
-            dataframe::LazyFrame lf =
-                build_probe_chain(src, "test.sync_probe.chain.err");
-            const auto result =
-                dftracer::utils::default_runtime().submit(lf.collect()).get();
-            REQUIRE_FALSE(result.has_value());
-            CHECK(dstd::String(result.error().c_str()).find("sync boom") !=
-                  dstd::String::npos);
-        }
-        {
-            auto src = dstd::make_shared<CursorSource>(
-                [] { return dstd::make_unique<ThrowingAsyncCursor>(2); });
-            dataframe::LazyFrame lf =
-                build_probe_chain(src, "test.sync_probe.chain.err");
-            const auto result =
-                dftracer::utils::default_runtime().submit(lf.collect()).get();
-            REQUIRE_FALSE(result.has_value());
-            CHECK(dstd::String(result.error().c_str()).find("async boom") !=
-                  dstd::String::npos);
-        }
-
+        register_probe("test.sync_probe.chain.err", &sync_flags);
+        check_sync_and_async_errors([](dstd::SharedPtr<dataframe::Source> src) {
+            return build_probe_chain(src, "test.sync_probe.chain.err");
+        });
         CHECK(dftu_node_unregister("test.sync_probe.chain.err") == 0);
     }
 
@@ -1569,27 +1488,9 @@ TEST_SUITE("lazyframe plugin node") {
         auto memory = dstd::make_shared<plugins::host::PluginMemory>(
             "node_cursor_memory");
         MemoryProbe probe;
-        ReservingNode node{&probe};
-        dftu_node_vt vt = make_reserving_vt();
-        REQUIRE(plugins::host::register_node_vtable("test.reserving", &vt,
-                                                    &node, nullptr, memory)
-                    .has_value());
-
-        MemoryProbe source_probe;
-        ChunkSource fx{&source_probe, false, false};
-        dataframe::LazyFrame lf =
-            dataframe::LazyFrame::scan(make_chunk_source(fx, memory))
-                .op("test.reserving", dataframe::OpArgs());
-        dataframe::DataFrame out = run(lf.collect());
-        CHECK(out.num_rows() == 2 * PROBE_FRAMES);
-
-        CHECK(probe.reclaims >= 1);
-        CHECK(probe.wanted > 0);
-        CHECK(probe.nexts_at_reclaim == 1);
-        CHECK(probe.held < PROBE_BYTES);
-        CHECK(memory->pool().reserved() == 0);
-
-        CHECK(dftu_node_unregister("test.reserving") == 0);
+        CHECK(run_reserving_node("test.reserving", &probe, memory) ==
+              2 * PROBE_FRAMES);
+        check_reclaimed(probe);
     }
 
     TEST_CASE("a provider cursor's reclaimer runs between two next() calls") {
@@ -1597,17 +1498,8 @@ TEST_SUITE("lazyframe plugin node") {
         auto memory = dstd::make_shared<plugins::host::PluginMemory>(
             "provider_cursor_memory");
         MemoryProbe probe;
-        ChunkSource fx{&probe, true, true};
-        dataframe::LazyFrame lf =
-            dataframe::LazyFrame::scan(make_chunk_source(fx, memory));
-        dataframe::DataFrame out = run(lf.collect());
-        CHECK(out.num_rows() == 2 * PROBE_FRAMES);
-
-        CHECK(probe.reclaims >= 1);
-        CHECK(probe.wanted > 0);
-        CHECK(probe.nexts_at_reclaim == 1);
-        CHECK(probe.held < PROBE_BYTES);
-        CHECK(memory->pool().reserved() == 0);
+        CHECK(run_reserving_provider(&probe, true, memory) == 2 * PROBE_FRAMES);
+        check_reclaimed(probe);
     }
 
     TEST_CASE("a reservation a cursor leaves is released when it closes") {
@@ -1618,31 +1510,15 @@ TEST_SUITE("lazyframe plugin node") {
         SUBCASE("provider") {
             MemoryProbe probe;
             probe.release_on_destroy = false;
-            ChunkSource fx{&probe, true, false};
-            dataframe::LazyFrame lf =
-                dataframe::LazyFrame::scan(make_chunk_source(fx, memory));
-            dataframe::DataFrame out = run(lf.collect());
-            CHECK(out.num_rows() == 2 * PROBE_FRAMES);
-            CHECK(memory->pool().reserved() == 0);
+            CHECK(run_reserving_provider(&probe, false, memory) ==
+                  2 * PROBE_FRAMES);
         }
 
         SUBCASE("node") {
             MemoryProbe probe;
             probe.release_on_destroy = false;
-            ReservingNode node{&probe};
-            dftu_node_vt vt = make_reserving_vt();
-            REQUIRE(plugins::host::register_node_vtable(
-                        "test.reserving.leak", &vt, &node, nullptr, memory)
-                        .has_value());
-            MemoryProbe source_probe;
-            ChunkSource fx{&source_probe, false, false};
-            dataframe::LazyFrame lf =
-                dataframe::LazyFrame::scan(make_chunk_source(fx, memory))
-                    .op("test.reserving.leak", dataframe::OpArgs());
-            dataframe::DataFrame out = run(lf.collect());
-            CHECK(out.num_rows() == 2 * PROBE_FRAMES);
-            CHECK(memory->pool().reserved() == 0);
-            CHECK(dftu_node_unregister("test.reserving.leak") == 0);
+            CHECK(run_reserving_node("test.reserving.leak", &probe, memory) ==
+                  2 * PROBE_FRAMES);
         }
     }
 }

@@ -426,30 +426,79 @@ UdfConsts udf_consts(const duql::TCall& c) {
     return out;
 }
 
-dstd::Result<dataframe::DataFrame> run_udf_batch(
-    const dataframe::UdfBinding& binding,
-    dstd::Span<const dataframe::Expr> args, dstd::StringView name,
-    dataframe::DataFrame f) {
+// `f` with the column `name` appended: the Series `compute(inputs, rows)`
+// returns for the columns of `f`, or its error.
+template <class Compute>
+dstd::Result<dataframe::DataFrame> with_computed(dataframe::DataFrame f,
+                                                 dstd::StringView name,
+                                                 Compute compute) {
     dstd::Vector<const dataframe::Series*> inputs;
     for (const auto& x : f.columns) inputs.push_back(&x);
-    dstd::Vector<dataframe::Series> values;
+    auto column = compute(inputs, f.num_rows());
+    if (!column) return column.error();
+    f.names.emplace_back(name);
+    f.columns.push_back(std::move(*column));
+    return f;
+}
+
+dstd::Result<void> eval_args(dstd::Span<const dataframe::Expr> args,
+                             dstd::Span<const dataframe::Series* const> inputs,
+                             dstd::Vector<dataframe::Series>& values) {
     for (const auto& a : args) {
         auto value = dataframe::eval(a, inputs);
         if (!value) return value.error();
         values.push_back(std::move(*value));
     }
-    dstd::Vector<const dataframe::Series*> columns;
-    for (const auto& v : values) columns.push_back(&v);
-    auto out = binding.run(dstd::Span<const dataframe::Series* const>(
-                               columns.data(), columns.size()),
-                           f.num_rows());
-    if (!out) return out.error();
-    f.names.emplace_back(name);
-    f.columns.push_back(std::move(*out));
-    return f;
+    return {};
+}
+
+// with_computed over `finish(values, rows)`, `values` being `args` evaluated
+// over the columns of `f`.
+template <class Finish>
+dstd::Result<dataframe::DataFrame> with_evaluated(
+    dataframe::DataFrame f, dstd::StringView name,
+    dstd::Span<const dataframe::Expr> args, Finish finish) {
+    return with_computed(
+        std::move(f), name,
+        [&](dstd::Span<const dataframe::Series* const> inputs,
+            std::int64_t rows) -> dstd::Result<dataframe::Series> {
+            dstd::Vector<dataframe::Series> values;
+            if (auto evaluated = eval_args(args, inputs, values); !evaluated)
+                return evaluated.error();
+            return finish(values, rows);
+        });
+}
+
+dstd::Result<dataframe::DataFrame> run_udf_batch(
+    const dataframe::UdfBinding& binding,
+    dstd::Span<const dataframe::Expr> args, dstd::StringView name,
+    dataframe::DataFrame f) {
+    return with_evaluated(
+        std::move(f), name, args,
+        [&](dstd::Vector<dataframe::Series>& values,
+            std::int64_t rows) -> dstd::Result<dataframe::Series> {
+            dstd::Vector<const dataframe::Series*> columns;
+            for (const auto& v : values) columns.push_back(&v);
+            return binding.run(dstd::Span<const dataframe::Series* const>(
+                                   columns.data(), columns.size()),
+                               rows);
+        });
 }
 
 }  // namespace
+
+Status Applier::push_arg(const duql::Term& a, dstd::StringView text,
+                         dstd::Vector<dataframe::Expr>& args) {
+    if (const auto* inner = std::get_if<duql::TCall>(&a.node);
+        inner && inner->fn == duql::Fn::ParseJson)
+        return refuse<
+            "'{}' reads a parse_json() value, which only a scan "
+            "filter evaluates">(text);
+    auto e = dataframe::query::vectorize(a, cols_, schema_.args_fallback);
+    if (!e) return refuse<"{} in '{}'">(e.error().message(), text);
+    args.push_back(std::move(*e));
+    return {};
+}
 
 Status Applier::udf_call(const duql::TermRef& t, const duql::Term* term) {
     const auto& c = std::get<duql::TCall>(term->node);
@@ -464,14 +513,8 @@ Status Applier::udf_call(const duql::TermRef& t, const duql::Term* term) {
     dstd::Vector<dataframe::DataType> arg_types;
     dstd::Vector<bool> per_batch;
     for (const auto& a : c.args) {
-        if (const auto* inner = std::get_if<duql::TCall>(&a->node);
-            inner && inner->fn == duql::Fn::ParseJson)
-            return refuse<
-                "'{}' reads a parse_json() value, which only a scan "
-                "filter evaluates">(text);
-        auto e = dataframe::query::vectorize(*a, cols_, schema_.args_fallback);
-        if (!e) return refuse<"{} in '{}'">(e.error().message(), text);
-        args.push_back(std::move(*e));
+        if (auto pushed = push_arg(*a, text, args); !pushed)
+            return pushed.error();
         auto inferred = dataframe::infer_type(args.back(), types());
         if (!inferred) return inferred.error();
         arg_types.push_back(std::move(*inferred));
@@ -564,15 +607,8 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
                 return done;
     } else {
         for (const auto* a : operands) {
-            if (const auto* inner = std::get_if<duql::TCall>(&a->node);
-                inner && inner->fn == duql::Fn::ParseJson)
-                return refuse<
-                    "'{}' reads a parse_json() value, which only a scan "
-                    "filter evaluates">(text);
-            auto e =
-                dataframe::query::vectorize(*a, cols_, schema_.args_fallback);
-            if (!e) return refuse<"{} in '{}'">(e.error().message(), text);
-            args.push_back(std::move(*e));
+            if (auto pushed = push_arg(*a, text, args); !pushed)
+                return pushed.error();
             if (ls && dataframe::query::is_null_term(*a, cols_,
                                                      schema_.args_fallback)) {
                 arg_types.push_back(
@@ -650,20 +686,13 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
     map_rows(
         [t, term, args, keys, type = *type,
          name](dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
-            // Series*>
-            dstd::Vector<const dataframe::Series*> inputs;
-            for (const auto& x : f.columns) inputs.push_back(&x);
-            dstd::Vector<dataframe::Series> values;
-            for (const auto& a : args) {
-                auto value = dataframe::eval(a, inputs);
-                if (!value) return value.error();
-                values.push_back(std::move(*value));
-            }
-            const std::int64_t rows = f.num_rows();
-            f.names.emplace_back(name);
-            f.columns.push_back(
-                dataframe::query::call_column(*term, values, keys, type, rows));
-            return f;
+            return with_evaluated(
+                std::move(f), name, args,
+                [&](dstd::Vector<dataframe::Series>& values,
+                    std::int64_t rows) -> dstd::Result<dataframe::Series> {
+                    return dataframe::query::call_column(*term, values, keys,
+                                                         type, rows);
+                });
         },
         std::move(next), dstd::fmt<"call {} = {}">(name, text));
     return {};
@@ -674,6 +703,31 @@ Status Applier::ready(const dstd::SharedPtr<const detail::BuildStep>& step) {
     auto ran = step->run(dstd::nullopt);
     if (!ran) return ran.error();
     return {};
+}
+
+template <class Node>
+void Applier::map_query_column(
+    const duql::TermRef& t, const Node* node,
+    dstd::Result<dataframe::Series> (*run)(
+        const Node&, dstd::Span<const dataframe::Series* const>,
+        dstd::Span<const dataframe::query::VectorColumn>, bool),
+    dstd::String name, dstd::Vector<dataframe::query::VectorColumn> in,
+    dstd::Vector<dataframe::query::VectorColumn> next, dstd::String line) {
+    map_rows(
+        [t, node, run, in = std::move(in), name, step = step_,
+         fb = schema_.args_fallback](
+            dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
+            if (auto bound = ready(step); !bound) return bound.error();
+            return with_computed(
+                std::move(f), name,
+                [&](dstd::Span<const dataframe::Series* const> inputs,
+                    std::int64_t) -> dstd::Result<dataframe::Series> {
+                    auto column = run(*node, inputs, in, fb);
+                    if (!column) return refuse<"{}">(column.error().message());
+                    return column;
+                });
+        },
+        std::move(next), std::move(line));
 }
 
 Status Applier::quantifier(const duql::TermRef& t, const duql::Term* term) {
@@ -697,21 +751,8 @@ Status Applier::quantifier(const duql::TermRef& t, const duql::Term* term) {
     dstd::Vector<dataframe::query::VectorColumn> next = cols_;
     next.push_back(
         {name, dataframe::scalar(dataframe::TypeId::Bool), false, false, q});
-    map_rows(
-        [t, q, in = std::move(in), name, step = step_,
-         fb = schema_.args_fallback](
-            dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
-            if (auto bound = ready(step); !bound) return bound.error();
-            // Series*>
-            dstd::Vector<const dataframe::Series*> inputs;
-            for (const auto& c : f.columns) inputs.push_back(&c);
-            auto truth = dataframe::query::quantify(*q, inputs, in, fb);
-            if (!truth) return refuse<"{}">(truth.error().message());
-            f.names.emplace_back(name);
-            f.columns.push_back(std::move(*truth));
-            return f;
-        },
-        std::move(next),
+    map_query_column(
+        t, q, &dataframe::query::quantify, name, std::move(in), std::move(next),
         dstd::fmt<"quantify {} = {}">(name, duql::term_text(*term)));
     return {};
 }
@@ -936,22 +977,9 @@ Status Applier::lookup(const duql::TermRef& t, const duql::Term* term) {
     dstd::Vector<dataframe::query::VectorColumn> in = cols_;
     dstd::Vector<dataframe::query::VectorColumn> next = cols_;
     next.push_back({name, type, false, false, nullptr, l});
-    map_rows(
-        [t, l, in = std::move(in), name, step = step_,
-         fb = schema_.args_fallback](
-            dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
-            if (auto bound = ready(step); !bound) return bound.error();
-            // Series*>
-            dstd::Vector<const dataframe::Series*> inputs;
-            for (const auto& c : f.columns) inputs.push_back(&c);
-            auto values = dataframe::query::lookup(*l, inputs, in, fb);
-            if (!values) return refuse<"{}">(values.error().message());
-            f.names.emplace_back(name);
-            f.columns.push_back(std::move(*values));
-            return f;
-        },
-        std::move(next),
-        dstd::fmt<"lookup {} = {}">(name, duql::term_text(*term)));
+    map_query_column(t, l, &dataframe::query::lookup, name, std::move(in),
+                     std::move(next),
+                     dstd::fmt<"lookup {} = {}">(name, duql::term_text(*term)));
     return {};
 }
 
@@ -986,6 +1014,19 @@ void Applier::rename(dstd::Vector<dstd::String> to) {
     for (std::size_t i = 0; i < to.size(); ++i) cols_[i].name = to[i];
     lines.push_back("rename " + joined(to));
     v_ = v_.with_lazy(v_.lazy().rename(std_strs(to)));
+}
+
+Status Applier::key_parts(dstd::Span<const duql::PipelineItem> keys,
+                          dstd::Vector<dstd::String>& part,
+                          dstd::String& text) {
+    for (std::size_t k = 0; k < keys.size(); ++k) {
+        auto column = source(keys[k], dstd::fmt<"__duql_part_{}">(k));
+        if (!column) return column.error();
+        part.push_back(std::move(*column));
+        if (!text.empty()) text += ", ";
+        text += keys[k].text;
+    }
+    return {};
 }
 
 dstd::Result<dstd::String> Applier::source(const duql::PipelineItem& it,
@@ -1036,10 +1077,15 @@ Status Applier::stage(const duql::PipelineWhere& w) {
         l && l->kind == duql::LookupKind::In && !l->negated &&
         duql::joined(*l) && typed_keys(*l))
         return semi_join(w.condition, *l);
-    auto condition = compile(w.condition, dstd::String(w.text), true);
-    if (!condition) return condition.error();
-    v_ = v_.filter(std::move(*condition));
-    lines.push_back(dstd::fmt<"filter after scan: {}">(w.text));
+    return filter_after_scan(w.condition, w.text);
+}
+
+Status Applier::filter_after_scan(const duql::TermRef& condition,
+                                  dstd::StringView text) {
+    auto compiled = compile(condition, text, true);
+    if (!compiled) return compiled.error();
+    v_ = v_.filter(std::move(*compiled));
+    lines.push_back(dstd::fmt<"filter after scan: {}">(text));
     return {};
 }
 

@@ -28,11 +28,8 @@ dstd::String openapi_json(const Router& router) {
     b.escape_and_append_with_quotes("info");
     b.append_colon();
     b.start_object();
-    b.append_key_value("title", "DFTracer Server API");
-    b.append_comma();
-    b.append_key_value("version", "0");
-    b.append_comma();
-    b.append_key_value("description", "Query and visualize DFTracer traces.");
+    append_members(b, "title", "DFTracer Server API", "version", "0",
+                   "description", "Query and visualize DFTracer traces.");
     b.end_object();
     b.append_comma();
     b.escape_and_append_with_quotes("servers");
@@ -76,9 +73,7 @@ dstd::String openapi_json(const Router& router) {
             if (!first_param) b.append_comma();
             first_param = false;
             b.start_object();
-            b.append_key_value("name", p.name);
-            b.append_comma();
-            b.append_key_value("in", "query");
+            append_members(b, "name", p.name, "in", "query");
             b.append_comma();
             b.escape_and_append_with_quotes("required");
             b.append_colon();

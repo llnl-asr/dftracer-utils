@@ -139,9 +139,12 @@ void format_event(dstd::String& out, dstd::StringView name,
     out += '\n';
 }
 
-void format_counter(dstd::String& out, dstd::StringView name,
-                    dstd::StringView cat, std::uint64_t ts, std::uint64_t pid,
-                    std::uint64_t tid, Args args, RecordExtras extras) {
+namespace {
+
+void format_phased(dstd::String& out, dstd::StringView name,
+                   dstd::StringView cat, std::uint64_t ts, int ph,
+                   std::uint64_t pid, std::uint64_t tid, Args args,
+                   RecordExtras extras) {
     {
         json::Writer w(out);
         w.begin_object();
@@ -150,7 +153,7 @@ void format_counter(dstd::String& out, dstd::StringView name,
         w.member("cat", cat);
         write_type(w, extras);
         w.member("ts", ts);
-        w.member("ph", PH_COUNTER);
+        w.member("ph", ph);
         w.member("pid", pid);
         w.member("tid", tid);
         write_args(w, args);
@@ -159,25 +162,19 @@ void format_counter(dstd::String& out, dstd::StringView name,
     out += '\n';
 }
 
+}  // namespace
+
+void format_counter(dstd::String& out, dstd::StringView name,
+                    dstd::StringView cat, std::uint64_t ts, std::uint64_t pid,
+                    std::uint64_t tid, Args args, RecordExtras extras) {
+    format_phased(out, name, cat, ts, PH_COUNTER, pid, tid, args, extras);
+}
+
 void format_aggregated(dstd::String& out, dstd::StringView name,
                        dstd::StringView cat, std::uint64_t ts,
                        std::uint64_t pid, std::uint64_t tid, Args args,
                        RecordExtras extras) {
-    {
-        json::Writer w(out);
-        w.begin_object();
-        write_id(w, extras);
-        w.member("name", name);
-        w.member("cat", cat);
-        write_type(w, extras);
-        w.member("ts", ts);
-        w.member("ph", PH_AGGREGATED);
-        w.member("pid", pid);
-        w.member("tid", tid);
-        write_args(w, args);
-        w.end_object();
-    }
-    out += '\n';
+    format_phased(out, name, cat, ts, PH_AGGREGATED, pid, tid, args, extras);
 }
 
 void format_metadata(dstd::String& out, dstd::StringView name,

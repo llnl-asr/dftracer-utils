@@ -208,7 +208,7 @@ PyObject* py_bind_types(PyObject*, PyObject* args, PyObject* kwds) {
 }
 
 PyMethodDef dftracer_utils_methods[] = {
-    {"_bind_types", DFTU_PYCFUNCTION(py_bind_types),
+    {"_bind_types", DFTRACER_UTILS_PYCFUNCTION(py_bind_types),
      METH_VARARGS | METH_KEYWORDS,
      "_bind_types(*, Series=None, DataFrame=None, LazyFrame=None, "
      "TraceViewer=None) -> None\n\n"
@@ -231,7 +231,8 @@ PyMethodDef dftracer_utils_methods[] = {
      "names.\n"
      "Nothing runs until collect(), which returns the error of a file no\n"
      "format claims."},
-    {"_memory_budget_advice", DFTU_PYCFUNCTION(py_memory_budget_advice),
+    {"_memory_budget_advice",
+     DFTRACER_UTILS_PYCFUNCTION(py_memory_budget_advice),
      METH_VARARGS | METH_KEYWORDS,
      "_memory_budget_advice(required_bytes, available_bytes=0) -> tuple\n\n"
      "(fits, required_bytes, peak_bytes, available_bytes, suggested_nodes,\n"
@@ -325,32 +326,32 @@ PyMODINIT_FUNC PyInit_dftracer_utils_ext(void) {
         PyErr_SetString(PyExc_ImportError, configured.error().format().c_str());
         return NULL;
     }
-    if (dftracer::utils::python::core::init_py_errors(m) < 0) return NULL;
-    if (dftracer::utils::python::index::init_checkpoint_indexer(m) < 0)
-        return NULL;
-    if (dftracer::utils::python::index::init_indexer(m) < 0) return NULL;
-    if (dftracer::utils::python::runtime::init_task_handle(m) < 0) return NULL;
-    if (dftracer::utils::python::runtime::init_runtime(m) < 0) return NULL;
-    if (dftracer::utils::python::store::init_store(m) < 0) return NULL;
-    if (dftracer::utils::python::formats::init_formats(m) < 0) return NULL;
-    if (dftracer::utils::python::core::init_arrow_batch_capsule(m) < 0)
-        return NULL;
-    if (dftracer::utils::python::trace::init_arrow_streaming_iterator(m) < 0)
-        return NULL;
-    if (dftracer::utils::python::core::init_arrow_batch_stream(m) < 0)
-        return NULL;
-    if (dftracer::utils::python::trace::init_trace_viewer(m) < 0) return NULL;
-    if (dftracer::utils::python::trace::init_trace_writer(m) < 0) return NULL;
-    if (dftracer::utils::python::trace::init_table_codec(m) < 0) return NULL;
-    if (dftracer::utils::python::plugins::init_plugin_host(m) < 0) return NULL;
-    if (dftracer::utils::python::frame::init_op_runner(m) < 0) return NULL;
-    if (dftracer::utils::python::frame::init_ops(m) < 0) return NULL;
-    if (dftracer::utils::python::index::init_index(m) < 0) return NULL;
-    if (dftracer::utils::python::trace::init_distribution(m) < 0) return NULL;
-    if (dftracer::utils::python::frame::init_series(m) < 0) return NULL;
-    if (dftracer::utils::python::frame::init_dataframe(m) < 0) return NULL;
-    if (dftracer::utils::python::frame::init_lazyframe(m) < 0) return NULL;
-    if (dftracer::utils::python::frame::init_columnar_eval(m) < 0) return NULL;
-    if (dftracer::utils::python::frame::init_udf_python(m) < 0) return NULL;
+    using Init = int (*)(PyObject*);
+    static constexpr Init INITS[] = {
+        dftracer::utils::python::core::init_py_errors,
+        dftracer::utils::python::index::init_checkpoint_indexer,
+        dftracer::utils::python::index::init_indexer,
+        dftracer::utils::python::runtime::init_task_handle,
+        dftracer::utils::python::runtime::init_runtime,
+        dftracer::utils::python::store::init_store,
+        dftracer::utils::python::formats::init_formats,
+        dftracer::utils::python::core::init_arrow_batch_capsule,
+        dftracer::utils::python::trace::init_arrow_streaming_iterator,
+        dftracer::utils::python::core::init_arrow_batch_stream,
+        dftracer::utils::python::trace::init_trace_viewer,
+        dftracer::utils::python::trace::init_trace_writer,
+        dftracer::utils::python::trace::init_table_codec,
+        dftracer::utils::python::plugins::init_plugin_host,
+        dftracer::utils::python::frame::init_op_runner,
+        dftracer::utils::python::frame::init_ops,
+        dftracer::utils::python::index::init_index,
+        dftracer::utils::python::trace::init_distribution,
+        dftracer::utils::python::frame::init_series,
+        dftracer::utils::python::frame::init_dataframe,
+        dftracer::utils::python::frame::init_lazyframe,
+        dftracer::utils::python::frame::init_columnar_eval,
+        dftracer::utils::python::frame::init_udf_python};
+    for (Init init : INITS)
+        if (init(m) < 0) return NULL;
     return m;
 }

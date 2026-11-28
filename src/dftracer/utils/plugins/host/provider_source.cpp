@@ -106,16 +106,13 @@ class ProviderCursor final : public dataframe::Cursor {
         dstd::SharedPtr<dataframe::RunCounters> counters)
         : counters_(std::move(counters)),
           source_(std::move(source)),
-          vt_(),
+          vt_(copy_plugin_record(PluginStruct::CursorVt, vt)),
           self_(self),
           host_(std::move(host)),
           expected_projection_(std::move(expected_projection)),
           expected_types_(std::move(expected_types)),
           label_(std::move(label)),
-          owner_(std::move(owner)) {
-        common::copy_struct(&vt_, sizeof(vt_), vt, vt->struct_size,
-                            plugin_struct_min_size(PluginStruct::CursorVt));
-    }
+          owner_(std::move(owner)) {}
 
     ~ProviderCursor() override {
         if (pending_task_) plugins::free_abi_task(pending_task_);
@@ -163,30 +160,13 @@ class ProviderCursor final : public dataframe::Cursor {
 
     // The three optional slots, each absent when the provider left it NULL.
     coro::CoroTask<bool> narrow(const dataframe::Expr& predicate) override {
-        if (!vt_.narrow) co_return false;
-        std::int32_t applied = 0;
-        AbiHandle<::dftu_expr, ::dftu_expr_free> h(
-            dataframe::expr_handle_wrap(predicate));
-        const coro::CancelView cancel = co_await coro::this_coro::cancel_view;
-        plugins::AbiContext ctx(cancel, owner_, counters_.get());
-        ::dftu_task* t = nullptr;
-        const dftu_status status =
-            vt_.narrow(ctx.get(), self_, h.get(), &applied, &t);
-        bool awaited_ok = status >= 0;
-        if (status < 0) {
-            if (t) plugins::free_abi_task(t);
-            DFTRACER_UTILS_LOG_WARN(
-                "{}", plugin_error(ctx, status, "provider narrow").format());
-        } else if (t) {
-            auto awaiting = await_plugin_task(t);
-            auto awaited = co_await std::move(awaiting);
-            awaited_ok = awaited.has_value();
-            if (!awaited_ok)
-                DFTRACER_UTILS_LOG_WARN("provider narrow failed: {}",
-                                        awaited.error().c_str());
-        }
-        const bool narrowed = awaited_ok && applied != 0;
-        co_return narrowed;
+        return narrow_plugin(predicate, owner_, "provider narrow",
+                             counters_.get(), vt_.narrow != nullptr,
+                             [this](::dftu_ctx* ctx, ::dftu_expr* expr,
+                                    std::int32_t* applied, ::dftu_task** task) {
+                                 return vt_.narrow(ctx, self_, expr, applied,
+                                                   task);
+                             });
     }
 
    private:
@@ -503,35 +483,13 @@ class ProviderSource final
         dataframe::ScanResult r;
         r.filters.assign(req.filters.size(), dataframe::Pushed::No);
 
-        dstd::Vector<const char*> projection;
-        projection.reserve(req.projection.size());
-        for (const dstd::String& name : req.projection)
-            projection.push_back(name.c_str());
-
-        dstd::Vector<dftu_expr*> owned_filters;
-        owned_filters.reserve(req.filters.size());
-        dstd::Vector<const dftu_expr*> filters;
-        filters.reserve(req.filters.size());
-        for (const dataframe::Expr& f : req.filters) {
-            dftu_expr* h = dataframe::expr_handle_wrap(f);
-            owned_filters.push_back(h);
-            filters.push_back(h);
-        }
-
-        ::dftu_scan_request creq{};
-        creq.projection = projection.empty() ? nullptr : projection.data();
-        creq.n_projection = static_cast<std::int32_t>(projection.size());
-        creq.filters = filters.empty() ? nullptr : filters.data();
-        creq.n_filters = static_cast<std::int32_t>(filters.size());
-        creq.limit = req.limit;
-        creq.memory_budget = req.memory_budget;
-        const AbiPlan planned(req.plan);
-        creq.plan = planned.get();
+        const AbiScanRequest creq(req);
 
         // Pre-filled DFTU_PUSHED_NO: a provider that writes nothing, or writes
         // only some entries, degrades to "the engine re-applies", which is
         // always sound.
-        dstd::Vector<std::int32_t> out_pushed(filters.size(), DFTU_PUSHED_NO);
+        dstd::Vector<std::int32_t> out_pushed(req.filters.size(),
+                                              DFTU_PUSHED_NO);
 
         void* cursor_self = nullptr;
         const ::dftu_cursor_vt* vt = nullptr;
@@ -539,17 +497,11 @@ class ProviderSource final
         auto host = dstd::make_unique<CursorHost>(handle_->memory, "provider",
                                                   req.memory_budget);
         const dftu_status status =
-            handle_->vt.scan(ctx.get(), handle_->self, host->host(), &creq,
+            handle_->vt.scan(ctx.get(), handle_->self, host->host(), creq.get(),
                              out_pushed.data(), &cursor_self, &vt);
 
-        for (dftu_expr* h : owned_filters) dftu_expr_free(h);
-
         if (status < 0) return plugin_error(ctx, status, "provider scan");
-        if (!vt ||
-            !plugin_struct_size_ok(
-                PluginStruct::CursorVt, vt->struct_size,
-                static_cast<std::uint32_t>(sizeof(::dftu_cursor_vt))) ||
-            !vt->next)
+        if (!vt || !plugin_struct_fits(PluginStruct::CursorVt, vt) || !vt->next)
             return common::make_error<
                 "provider scan: the provider gave no valid cursor vtable">(
                 common::ErrorCode::Internal);
@@ -659,19 +611,14 @@ class ProviderSource final
             return dftracer::utils::dstd::nullopt;
         dftracer::utils::dstd::Optional<dataframe::ApplyStatus> status =
             to_apply_status(out.status);
-        if (!out.vt ||
-            !plugin_struct_size_ok(
-                PluginStruct::SourceVt, out.vt->struct_size,
-                static_cast<std::uint32_t>(sizeof(::dftu_source_vt)))) {
+        if (!out.vt || !plugin_struct_fits(PluginStruct::SourceVt, out.vt)) {
             DFTRACER_UTILS_LOG_ERROR(
                 "provider apply: the derived source's vtable has a wrong "
                 "struct_size; the engine applies the operation itself");
             return dftracer::utils::dstd::nullopt;
         }
-        ::dftu_source_vt derived_vt{};
-        common::copy_struct(&derived_vt, sizeof(derived_vt), out.vt,
-                            out.vt->struct_size,
-                            plugin_struct_min_size(PluginStruct::SourceVt));
+        const auto derived_vt =
+            copy_plugin_record(PluginStruct::SourceVt, out.vt);
         dstd::Vector<dftracer::utils::dstd::SharedPtr<const dataframe::Source>>
             inputs{shared_from_this()};
         if (other) inputs.push_back(std::move(other));
@@ -746,9 +693,7 @@ dstd::Vector<dataframe::TypeId> declared_types(
 dstd::SharedPtr<dataframe::Source> make_provider_source(
     const ::dftu_source_vt& vt, void* self,
     dstd::SharedPtr<PluginMemory> memory) {
-    ::dftu_source_vt vt_copy{};
-    common::copy_struct(&vt_copy, sizeof(vt_copy), &vt, vt.struct_size,
-                        plugin_struct_min_size(PluginStruct::SourceVt));
+    const auto vt_copy = copy_plugin_record(PluginStruct::SourceVt, &vt);
     return dstd::make_shared<ProviderSource>(dstd::make_shared<ProviderHandle>(
         nullptr, std::move(memory), vt_copy, self, false));
 }
@@ -757,23 +702,9 @@ dstd::Result<void> register_provider_vtable(
     dstd::StringView name, const ::dftu_source_vt* vt, void* self,
     dstd::SharedPtr<PluginLibrary> library,
     dstd::SharedPtr<PluginMemory> memory) {
-    if (name.empty() || !vt) {
-        return dstd::Error::from_format<
-            "provider register: the name and the vtable must be set">(
-            dstd::Condition::InvalidArgument);
-    }
-    if (!plugin_struct_size_ok(
-            PluginStruct::SourceVt, vt->struct_size,
-            static_cast<std::uint32_t>(sizeof(::dftu_source_vt)))) {
-        return dstd::Error::from_format<
-            "provider '{}': struct_size {} is outside [{}, {}]">(
-            dstd::Condition::InvalidArgument, name, vt->struct_size,
-            plugin_struct_min_size(PluginStruct::SourceVt),
-            static_cast<std::uint32_t>(sizeof(::dftu_source_vt)));
-    }
-    ::dftu_source_vt vt_copy{};
-    common::copy_struct(&vt_copy, sizeof(vt_copy), vt, vt->struct_size,
-                        plugin_struct_min_size(PluginStruct::SourceVt));
+    auto checked = checked_vtable(PluginStruct::SourceVt, "provider", name, vt);
+    if (!checked) return checked.error();
+    const ::dftu_source_vt& vt_copy = *checked;
     // Not owned until registered, so a refused registration leaves `self` to
     // the caller.
     auto handle = dstd::make_shared<ProviderHandle>(

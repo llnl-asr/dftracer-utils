@@ -53,6 +53,16 @@ static dstd::String create_test_trace_file(dstd::CStringView dir,
     return dftu_utils_test::write_gz_trace(file_path, ofs.str());
 }
 
+static auto collect_metadata(MetadataCollectorUtilityInput input) {
+    MetadataCollectorUtility collector;
+    return dftu_utils_test::ok(collector(input).get());
+}
+
+static MetadataCollectorUtilityInput hashed_input(dstd::StringView trace_file) {
+    return MetadataCollectorUtilityInput::from_file(dstd::String(trace_file))
+        .with_compute_hash(true);
+}
+
 TEST_SUITE("MetadataCollector") {
     TEST_CASE("MetadataCollector - Collect from a gzip trace file") {
         // Create temp directory
@@ -65,14 +75,7 @@ TEST_SUITE("MetadataCollector") {
             // Create a test trace file with 10 events
             dstd::String trace_file = create_test_trace_file(test_dir, 10);
 
-            // Create input
-            auto input = MetadataCollectorUtilityInput::from_file(
-                             dstd::String(trace_file))
-                             .with_compute_hash(true);
-
-            // Process
-            MetadataCollectorUtility collector;
-            auto output = dftu_utils_test::ok(collector(input).get());
+            auto output = collect_metadata(hashed_input(trace_file));
 
             // Verify output
             CHECK(output.success == true);
@@ -87,16 +90,10 @@ TEST_SUITE("MetadataCollector") {
             // Create larger trace file
             dstd::String trace_file = create_test_trace_file(test_dir, 1000);
 
-            // Create input with small checkpoint size
-            auto input = MetadataCollectorUtilityInput::from_file(
-                             dstd::String(trace_file))
-                             .with_checkpoint_size(100)
-                             .with_force_rebuild(true)
-                             .with_compute_hash(true);
-
-            // Process
-            MetadataCollectorUtility collector;
-            auto output = dftu_utils_test::ok(collector(input).get());
+            // Small checkpoint size
+            auto output = collect_metadata(hashed_input(trace_file)
+                                               .with_checkpoint_size(100)
+                                               .with_force_rebuild(true));
 
             // Verify
             CHECK(output.success == true);
@@ -111,14 +108,7 @@ TEST_SUITE("MetadataCollector") {
             REQUIRE(dstd::fs::create_directories(own_dir).has_value());
             dstd::String trace_file = create_test_trace_file(own_dir, 100);
 
-            // Create input
-            auto input = MetadataCollectorUtilityInput::from_file(
-                             dstd::String(trace_file))
-                             .with_compute_hash(true);
-
-            // Process
-            MetadataCollectorUtility collector;
-            auto output = dftu_utils_test::ok(collector(input).get());
+            auto output = collect_metadata(hashed_input(trace_file));
 
             // Verify extended metadata fields
             CHECK(output.success == true);

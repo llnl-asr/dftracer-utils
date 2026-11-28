@@ -15,7 +15,6 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/fnv1a.h>
-#include <dftracer/utils/dstd/hex.h>
 #include <dftracer/utils/dstd/intern_cache.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -24,6 +23,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/gzip_line_writer.h>
+#include <dftracer/utils/json/json_escape.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 #include <dftracer/utils/memory/budget.h>
@@ -92,6 +92,20 @@ void host_log(void* h, std::uint8_t level, const char* s, std::uint32_t n) {
         s ? dstd::StringView(s, n) : dstd::StringView());
 }
 
+// dftu_dataframe_new takes ownership of the column handles, so it gets shared
+// copies (a refcount bump, no data copy) and `df` keeps its own.
+dftu_dataframe* share_as_c_frame(const dataframe::DataFrame& df) {
+    dstd::Vector<dftu_series*> handles;
+    handles.reserve(df.columns.size());
+    dstd::Vector<const char*> names;
+    names.reserve(df.names.size());
+    for (const auto& c : df.columns)
+        handles.push_back(dftu_series_share(c.handle()));
+    for (const auto& n : df.names) names.push_back(n.c_str());
+    return dftu_dataframe_new(names.data(), handles.data(),
+                              static_cast<std::int32_t>(handles.size()));
+}
+
 // A negative result is -errno from the I/O layer; it fails the task as
 // DFTU_E_IO (DFTU_E_NOT_FOUND for ENOENT, DFTU_E_INVALID for EINVAL and EBADF,
 // DFTU_E_UNSUPPORTED for ENOSYS, EOPNOTSUPP and ENOTSUP).
@@ -142,17 +156,39 @@ dftu_status io_start(::dftu_ctx* ctx, ::dftu_task** out, dstd::String op,
     });
 }
 
+// The path is copied into the task: the plugin's buffer need not outlive the
+// call. `make(copy)` gives the I/O call.
+template <class Slot, class Make>
+dftu_status io_path_start(::dftu_ctx* ctx, ::dftu_task** out, dstd::String op,
+                          dstd::StringView path, Slot* slot, Make make) {
+    if (path.data() == nullptr)
+        return host_fail(ctx, DFTU_E_INVALID,
+                         dstd::fmt<"{}: path is NULL">(op));
+    const dstd::String copy(path);
+    return io_start(ctx, out, op, slot, [=] { return make(copy); });
+}
+
+// The same for a call on two paths.
+template <class Make>
+dftu_status io_paths_start(::dftu_ctx* ctx, ::dftu_task** out, dstd::String op,
+                           dstd::StringView first, dstd::StringView second,
+                           Make make) {
+    if (first.data() == nullptr || second.data() == nullptr)
+        return host_fail(ctx, DFTU_E_INVALID,
+                         dstd::fmt<"{}: a path is NULL">(op));
+    const dstd::String first_copy(first);
+    const dstd::String second_copy(second);
+    return io_start(ctx, out, op, static_cast<std::int64_t*>(nullptr),
+                    [=] { return make(first_copy, second_copy); });
+}
+
 dftu_status io_open(::dftu_ctx* ctx, void*, const char* path,
                     std::int32_t flags, std::int32_t mode, std::int32_t* out_fd,
                     ::dftu_task** out) {
-    if (path == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "open: path is NULL");
-    // The path is copied into the task: the plugin's buffer need not outlive
-    // the call.
-    const dstd::String copy(path);
-    return io_start(ctx, out, "open", out_fd, [=] {
-        return runtime::io::open(copy, flags, static_cast<mode_t>(mode));
-    });
+    return io_path_start(
+        ctx, out, "open", view_of(path), out_fd, [=](dstd::CStringView copy) {
+            return runtime::io::open(copy, flags, static_cast<mode_t>(mode));
+        });
 }
 
 dftu_status io_close(::dftu_ctx* ctx, void*, std::int32_t fd,
@@ -299,40 +335,34 @@ dftu_status io_send(::dftu_ctx* ctx, void*, std::int32_t fd, const void* buf,
 
 dftu_status io_unlink(::dftu_ctx* ctx, void*, const char* path,
                       ::dftu_task** out) {
-    if (path == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "unlink: path is NULL");
-    const dstd::String copy(path);
-    return io_start(ctx, out, "unlink", static_cast<std::int64_t*>(nullptr),
-                    [=] { return runtime::io::unlink(copy); });
+    return io_path_start(
+        ctx, out, "unlink", view_of(path), static_cast<std::int64_t*>(nullptr),
+        [](dstd::CStringView copy) { return runtime::io::unlink(copy); });
 }
 
 dftu_status io_rmdir(::dftu_ctx* ctx, void*, const char* path,
                      ::dftu_task** out) {
-    if (path == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "rmdir: path is NULL");
-    const dstd::String copy(path);
-    return io_start(ctx, out, "rmdir", static_cast<std::int64_t*>(nullptr),
-                    [=] { return runtime::io::rmdir(copy); });
+    return io_path_start(
+        ctx, out, "rmdir", view_of(path), static_cast<std::int64_t*>(nullptr),
+        [](dstd::CStringView copy) { return runtime::io::rmdir(copy); });
 }
 
 dftu_status io_rename(::dftu_ctx* ctx, void*, const char* from, const char* to,
                       ::dftu_task** out) {
-    if (from == nullptr || to == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "rename: a path is NULL");
-    const dstd::String from_copy(from);
-    const dstd::String to_copy(to);
-    return io_start(ctx, out, "rename", static_cast<std::int64_t*>(nullptr),
-                    [=] { return runtime::io::rename(from_copy, to_copy); });
+    return io_paths_start(
+        ctx, out, "rename", view_of(from), view_of(to),
+        [](dstd::CStringView from_copy, dstd::CStringView to_copy) {
+            return runtime::io::rename(from_copy, to_copy);
+        });
 }
 
 dftu_status io_mkdir(::dftu_ctx* ctx, void*, const char* path,
                      std::int32_t mode, ::dftu_task** out) {
-    if (path == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "mkdir: path is NULL");
-    const dstd::String copy(path);
-    return io_start(
-        ctx, out, "mkdir", static_cast<std::int64_t*>(nullptr),
-        [=] { return runtime::io::mkdir(copy, static_cast<mode_t>(mode)); });
+    return io_path_start(
+        ctx, out, "mkdir", view_of(path), static_cast<std::int64_t*>(nullptr),
+        [=](dstd::CStringView copy) {
+            return runtime::io::mkdir(copy, static_cast<mode_t>(mode));
+        });
 }
 
 dftu_status io_fadvise(::dftu_ctx* ctx, void*, std::int32_t fd,
@@ -345,27 +375,22 @@ dftu_status io_fadvise(::dftu_ctx* ctx, void*, std::int32_t fd,
 dftu_status io_linkat(::dftu_ctx* ctx, void*, std::int32_t from_dirfd,
                       const char* from, std::int32_t to_dirfd, const char* to,
                       std::int32_t flags, ::dftu_task** out) {
-    if (from == nullptr || to == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "linkat: a path is NULL");
-    const dstd::String from_copy(from);
-    const dstd::String to_copy(to);
-    return io_start(ctx, out, "linkat", static_cast<std::int64_t*>(nullptr),
-                    [=] {
-                        return runtime::io::linkat(from_dirfd, from_copy,
-                                                   to_dirfd, to_copy, flags);
-                    });
+    return io_paths_start(
+        ctx, out, "linkat", view_of(from), view_of(to),
+        [=](dstd::CStringView from_copy, dstd::CStringView to_copy) {
+            return runtime::io::linkat(from_dirfd, from_copy, to_dirfd, to_copy,
+                                       flags);
+        });
 }
 
 dftu_status io_symlinkat(::dftu_ctx* ctx, void*, const char* target,
                          std::int32_t dirfd, const char* link,
                          ::dftu_task** out) {
-    if (target == nullptr || link == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "symlinkat: a path is NULL");
-    const dstd::String target_copy(target);
-    const dstd::String link_copy(link);
-    return io_start(
-        ctx, out, "symlinkat", static_cast<std::int64_t*>(nullptr),
-        [=] { return runtime::io::symlinkat(target_copy, dirfd, link_copy); });
+    return io_paths_start(
+        ctx, out, "symlinkat", view_of(target), view_of(link),
+        [=](dstd::CStringView target_copy, dstd::CStringView link_copy) {
+            return runtime::io::symlinkat(target_copy, dirfd, link_copy);
+        });
 }
 
 dftu_status io_socket(::dftu_ctx* ctx, void*, std::int32_t domain,
@@ -818,36 +843,6 @@ void host_sketch_free(void*, ::dftu_sketch* s) {
     delete reinterpret_cast<SketchBox*>(s);
 }
 
-void append_json_escaped(dstd::String& out, dstd::StringView s) {
-    for (char c : s) {
-        switch (c) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            default:
-                if (const auto u = static_cast<unsigned char>(c); u < 0x20) {
-                    out += "\\u00";
-                    out += dstd::HEX_LOWER[u >> 4];
-                    out += dstd::HEX_LOWER[u & 15];
-                } else {
-                    out += c;
-                }
-        }
-    }
-}
-
 // Named-column access to a batch's dyn arg columns, resolved once per
 // dftu_dataframe (not per row): each ("args.<key>", column) pair the frame
 // carries. Used only for serializing a whole row's args (trace_write), which
@@ -923,9 +918,9 @@ void serialize_row(dstd::String& out, const dftu_dataframe* df,
     out += "{\"id\":";
     out += dstd::to_string(id);
     out += ",\"name\":\"";
-    append_json_escaped(out, name_v);
+    json::append_json_escaped_no_bf(out, name_v);
     out += "\",\"cat\":\"";
-    append_json_escaped(out, cat_v);
+    json::append_json_escaped_no_bf(out, cat_v);
     out += "\",\"ph\":";
     out += dstd::to_string(has_ph ? ph
                                   : static_cast<std::int64_t>(DFTU_PH_UNKNOWN));
@@ -949,7 +944,7 @@ void serialize_row(dstd::String& out, const dftu_dataframe* df,
             out += ',';
         }
         out += '"';
-        append_json_escaped(out, key);
+        json::append_json_escaped_no_bf(out, key);
         out += "\":";
         switch (dftu_series_type(c)) {
             case DFTU_TYPE_STRING: {
@@ -959,7 +954,7 @@ void serialize_row(dstd::String& out, const dftu_dataframe* df,
                     p ? dstd::StringView{p, static_cast<std::size_t>(n)}
                       : dstd::StringView{};
                 out += '"';
-                append_json_escaped(out, sv);
+                json::append_json_escaped_no_bf(out, sv);
                 out += '"';
                 break;
             }
@@ -1039,6 +1034,8 @@ dftu_status host_trace_read(::dftu_ctx* ctx, void* h, const char* path,
             const bool by_path = schema.decoder == trace::index::Decoder::Path;
             const trace::index::RecordSchema* declared =
                 schema.fields.empty() ? nullptr : &schema;
+            const trace::views::detail::DecodeOptions by_path_options{
+                .capture_schema = false, .record_schema = declared};
             trace::views::View v = trace::views::View::from_file(p);
             auto scanned = co_await v.for_each_batch(
                 [&](std::size_t, dstd::Span<const dstd::StringView> events) {
@@ -1052,9 +1049,7 @@ dftu_status host_trace_read(::dftu_ctx* ctx, void* h, const char* path,
                             batch_events.append();
                         if (by_path)
                             trace::views::detail::decode_record_into(
-                                fe, record, intern,
-                                /*capture_schema=*/false, nullptr, declared,
-                                nullptr, 0, nullptr, false, &cache);
+                                fe, record, intern, by_path_options, &cache);
                         else
                             trace::views::detail::extract_fold_event_into(
                                 fe, record, intern, /*needs_args=*/true,
@@ -1066,16 +1061,7 @@ dftu_status host_trace_read(::dftu_ctx* ctx, void* h, const char* path,
                     dataframe::DataFrame df =
                         trace::views::detail::build_row_frame(
                             batch_events.events(), intern, {}, 1.0, by_path);
-                    dstd::Vector<dftu_series*> handles;
-                    handles.reserve(df.columns.size());
-                    dstd::Vector<const char*> names;
-                    names.reserve(df.names.size());
-                    for (const auto& c : df.columns)
-                        handles.push_back(dftu_series_share(c.handle()));
-                    for (const auto& n : df.names) names.push_back(n.c_str());
-                    dftu_dataframe* cdf = dftu_dataframe_new(
-                        names.data(), handles.data(),
-                        static_cast<std::int32_t>(handles.size()));
+                    dftu_dataframe* cdf = share_as_c_frame(df);
                     failed = on_batch(ctx, cdf, ud);
                     dftu_dataframe_free(cdf);
                 },
@@ -1445,19 +1431,7 @@ dstd::Result<void> PluginFold::step(const FoldBatch& batch) {
     }
     if (df.num_rows() == 0) return {};
 
-    // dftu_dataframe_new takes ownership of the column handles, so pass shared
-    // copies (a refcount bump, no data copy); df keeps its own.
-    dstd::Vector<dftu_series*> handles;
-    handles.reserve(df.columns.size());
-    dstd::Vector<const char*> names;
-    names.reserve(df.names.size());
-    for (const auto& c : df.columns)
-        handles.push_back(dftu_series_share(c.handle()));
-    for (const auto& n : df.names) names.push_back(n.c_str());
-
-    dftu_dataframe* cdf =
-        dftu_dataframe_new(names.data(), handles.data(),
-                           static_cast<std::int32_t>(handles.size()));
+    dftu_dataframe* cdf = share_as_c_frame(df);
     dstd::Result<void> stepped;
     {
         BatchCallbackScope in_batch;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/c_api_error.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/internal/dataframe_handle.h>
 #include <dftracer/utils/dataframe/internal/lazyframe_handle.h>
@@ -16,7 +17,6 @@
 #include <dftracer/utils/trace/views/view_source.h>
 
 #include <cstdlib>
-#include <cstring>
 
 using namespace dftracer::utils;
 
@@ -48,16 +48,8 @@ dftu_view* wrap(trace::views::detail::scan::ScanPlan p) {
 
 using dftracer::utils::trace::views::View;
 
-char* owned_string(dftracer::utils::dstd::StringView s) {
-    char* out = static_cast<char*>(std::malloc(s.size() + 1));
-    if (!out) return nullptr;
-    std::memcpy(out, s.data(), s.size());
-    out[s.size()] = '\0';
-    return out;
-}
-
 void set_error(char** error, dftracer::utils::dstd::StringView what) {
-    if (error) *error = owned_string(what);
+    if (error) *error = common::malloc_c_string(what);
 }
 
 dftracer::utils::dstd::Result<View> duql_view(const dftu_view* v,
@@ -85,6 +77,26 @@ dftracer::utils::dstd::Result<dftracer::utils::duql::Params> duql_params(
         out.insert_or_assign(names[i], std::move(*value));
     }
     return out;
+}
+
+// Resolves the view and the parameters of a duql call and gives them to `run`.
+// A failure goes to `error` and the call gives null.
+template <class Run>
+auto with_duql(const dftu_view* v, const char* text, const char* const* names,
+               const char* const* values, std::int32_t n, char** error, Run run)
+    -> decltype(run(std::declval<View&>(),
+                    std::declval<const dftracer::utils::duql::Params&>())) {
+    auto view = duql_view(v, text);
+    if (!view) {
+        set_error(error, view.error().message());
+        return nullptr;
+    }
+    auto params = duql_params(names, values, n);
+    if (!params) {
+        set_error(error, params.error().message());
+        return nullptr;
+    }
+    return run(*view, *params);
 }
 
 Runtime& runtime_of(dftu_runtime* rt) {
@@ -252,7 +264,7 @@ char* dftu_view_schema_tree(const dftu_view* v) {
     if (!v) return nullptr;
     auto tree = trace::views::detail::scan::schema_tree(v->p);
     if (!tree) return nullptr;
-    return owned_string(schema_tree_json(*tree));
+    return common::malloc_c_string(schema_tree_json(*tree));
 }
 
 void dftu_view_string_free(char* s) { std::free(s); }
@@ -376,44 +388,34 @@ dftu_lazyframe* dftu_view_duql(const dftu_view* v, const char* text,
                                const char* const* names,
                                const char* const* values, std::int32_t n,
                                char** error) {
-    auto view = duql_view(v, text);
-    if (!view) {
-        set_error(error, view.error().message());
-        return nullptr;
-    }
-    auto params = duql_params(names, values, n);
-    if (!params) {
-        set_error(error, params.error().message());
-        return nullptr;
-    }
-    const View planned = view->duql(text, *params);
-    if (auto kept = planned.status(); !kept) {
-        set_error(error, kept.error().message());
-        return nullptr;
-    }
-    return lazyframe_handle_wrap(LazyFrame(planned.lazy()));
+    return with_duql(
+        v, text, names, values, n, error,
+        [text, error](View& view, const dftracer::utils::duql::Params& params)
+            -> dftu_lazyframe* {
+            const View planned = view.duql(text, params);
+            if (auto kept = planned.status(); !kept) {
+                set_error(error, kept.error().message());
+                return nullptr;
+            }
+            return lazyframe_handle_wrap(LazyFrame(planned.lazy()));
+        });
 }
 
 char* dftu_view_explain_duql(const dftu_view* v, const char* text,
                              const char* const* names,
                              const char* const* values, std::int32_t n,
                              char** error) {
-    auto view = duql_view(v, text);
-    if (!view) {
-        set_error(error, view.error().message());
-        return nullptr;
-    }
-    auto params = duql_params(names, values, n);
-    if (!params) {
-        set_error(error, params.error().message());
-        return nullptr;
-    }
-    auto explained = view->explain_duql(text, *params);
-    if (!explained) {
-        set_error(error, explained.error().message());
-        return nullptr;
-    }
-    return owned_string(*explained);
+    return with_duql(
+        v, text, names, values, n, error,
+        [text, error](View& view,
+                      const dftracer::utils::duql::Params& params) -> char* {
+            auto explained = view.explain_duql(text, params);
+            if (!explained) {
+                set_error(error, explained.error().message());
+                return nullptr;
+            }
+            return common::malloc_c_string(*explained);
+        });
 }
 
 }  // extern "C"

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/columns_match.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -15,14 +16,9 @@ using namespace dftu_utils_test;
 
 using namespace test_view_common;
 using namespace dftracer::utils::trace;
+using dftracer::utils::dataframe::test_types::required_column;
 
 namespace {
-
-std::size_t col(const dataframe::DataFrame& b, dstd::CStringView name) {
-    for (std::size_t i = 0; i < b.names.size(); ++i)
-        if (b.names[i] == name) return i;
-    dstd::fatal("no column", name.c_str());
-}
 
 // Row index whose group-key (column 0) string equals `cat`.
 std::int64_t row_of(const dataframe::DataFrame& b, dstd::StringView cat) {
@@ -72,13 +68,14 @@ TEST_SUITE("CompareView") {
 
         // Join outputs are selections; materialize before raw data<> reads.
         dataframe::Series lc =
-            result.columns[col(result, "l_count")].materialize();
+            result.columns[required_column(result, "l_count")].materialize();
         dataframe::Series rc =
-            result.columns[col(result, "r_count")].materialize();
+            result.columns[required_column(result, "r_count")].materialize();
         dataframe::Series dc =
-            result.columns[col(result, "delta_count")].materialize();
+            result.columns[required_column(result, "delta_count")]
+                .materialize();
         dataframe::Series pc =
-            result.columns[col(result, "pct_count")].materialize();
+            result.columns[required_column(result, "pct_count")].materialize();
         const auto* l = lc.data<std::int64_t>();
         const auto* r = rc.data<std::int64_t>();
         const auto* d = dc.data<std::int64_t>();

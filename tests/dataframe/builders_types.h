@@ -49,16 +49,9 @@ inline void set_validity(dftu_series* col, const std::uint8_t* validity,
 
 /// The validity bitmap of `values`: null where the cell is empty.
 inline dstd::Vector<std::uint8_t> cells_validity(const Cells& values) {
-    dstd::Vector<std::uint8_t> validity;
-    bool any_null = false;
     for (const auto& v : values)
-        if (!v) any_null = true;
-    if (!any_null) return validity;
-    validity.assign((values.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < values.size(); ++i)
-        if (values[i])
-            validity[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-    return validity;
+        if (!v) return bitmap_of(values);
+    return {};
 }
 
 /// A FLAT fixed-width column holding `values`.
@@ -317,6 +310,18 @@ inline Series make_date32(dstd::Span<const std::int32_t> values) {
 
 inline Series make_date64(dstd::Span<const std::int64_t> values) {
     return make_fixed<std::int64_t>(TypeId::Date64, values);
+}
+
+/// Three histogram bins as a struct column of lo, hi and count.
+inline Series histogram_bins() {
+    const dstd::Vector<double> lo{0.0, 1.0, 5.0};
+    const dstd::Vector<double> hi{1.0, 2.0, 6.0};
+    const dstd::Vector<std::int64_t> cnt{10, 20, 30};
+    dstd::Vector<Series> fields;
+    fields.push_back(Series::flat_f64(lo.data(), 3));
+    fields.push_back(Series::flat_f64(hi.data(), 3));
+    fields.push_back(Series::flat_i64(cnt.data(), 3));
+    return Series::structs({"lo", "hi", "count"}, std::move(fields));
 }
 
 }  // namespace dftracer::utils::dataframe::test_types

@@ -358,6 +358,44 @@ bool has_ring() {
     return backend.probe();
 #endif
 }
+
+/// Runs `body(backend, done)` on an io_uring backend that has no timed enter,
+/// with one read of an empty pipe pending, and then lets that read end.
+template <class Body>
+void run_with_pending_read(Body body) {
+    if (!has_ring()) {
+        MESSAGE("skipped: needs the io_uring backend");
+        return;
+    }
+    Runtime rt(ExecutorConfig{.thread_count = 1,
+                              .io_backend_factory = &make_no_timed_enter},
+               false);
+    runtime::io::IoBackend& backend = rt.executor()->io_backend();
+    REQUIRE(backend.name() == "io_uring");
+    int fds[2];
+    REQUIRE(::pipe(fds) == 0);
+    char byte = 0;
+    std::atomic<int> done{0};
+    IoOp op;
+    op.kind = IoOpKind::Pread;
+    op.handle = fds[0];
+    op.buffer = &byte;
+    op.length = 1;
+    op.offset = -1;
+    op.complete = &sync_done;
+    op.context = &done;
+    auto run = [&]() -> coro::CoroTask<void> {
+        backend.submit(op);
+        backend.flush();
+        body(backend, done);
+        co_return;
+    };
+    dftu_utils_test::ok(rt.block_on(run()));
+    REQUIRE(::write(fds[1], "x", 1) == 1);
+    while (done.load(std::memory_order_acquire) == 0) ::usleep(100);
+    ::close(fds[0]);
+    ::close(fds[1]);
+}
 #endif
 
 constexpr runtime::io::IoBackendType TYPES[] = {
@@ -1049,100 +1087,45 @@ TEST_CASE(
 }
 
 TEST_CASE("io op: a timed park ends with nothing done, with no timed enter") {
-    if (!has_ring()) {
-        MESSAGE("skipped: needs the io_uring backend");
-        return;
-    }
-    Runtime rt(ExecutorConfig{.thread_count = 1,
-                              .io_backend_factory = &make_no_timed_enter},
-               false);
-    runtime::io::IoBackend& backend = rt.executor()->io_backend();
-    REQUIRE(backend.name() == "io_uring");
-    int fds[2];
-    REQUIRE(::pipe(fds) == 0);
-    char byte = 0;
-    std::atomic<int> done{0};
-    IoOp op;
-    op.kind = IoOpKind::Pread;
-    op.handle = fds[0];
-    op.buffer = &byte;
-    op.length = 1;
-    op.offset = -1;
-    op.complete = &sync_done;
-    op.context = &done;
-    auto body = [&]() -> coro::CoroTask<void> {
-        backend.submit(op);
-        backend.flush();
-        // Each round must arm a new timeout, so the last one reaped must not
-        // read as an operation.
-        for (int round = 0; round < 8; ++round) {
-            void* token = backend.prepare_park();
-            REQUIRE(token != nullptr);
-            const auto began = dstd::steady_now();
-            backend.park(token, 20);
-            const auto elapsed = dstd::steady_now() - began;
-            backend.finish_park(token);
-            // Each timeout expired before the next arms, so none ends it early.
-            CHECK(elapsed >= std::chrono::milliseconds(20));
-            CHECK(elapsed < std::chrono::seconds(5));
-            CHECK(done.load(std::memory_order_acquire) == 0);
-        }
-        co_return;
-    };
-    dftu_utils_test::ok(rt.block_on(body()));
-    REQUIRE(::write(fds[1], "x", 1) == 1);
-    while (done.load(std::memory_order_acquire) == 0) ::usleep(100);
-    ::close(fds[0]);
-    ::close(fds[1]);
+    run_with_pending_read(
+        [](runtime::io::IoBackend& backend, std::atomic<int>& done) {
+            // Each round must arm a new timeout, so the last one reaped must
+            // not read as an operation.
+            for (int round = 0; round < 8; ++round) {
+                void* token = backend.prepare_park();
+                REQUIRE(token != nullptr);
+                const auto began = dstd::steady_now();
+                backend.park(token, 20);
+                const auto elapsed = dstd::steady_now() - began;
+                backend.finish_park(token);
+                // Each timeout expired before the next arms, so none ends it
+                // early.
+                CHECK(elapsed >= std::chrono::milliseconds(20));
+                CHECK(elapsed < std::chrono::seconds(5));
+                CHECK(done.load(std::memory_order_acquire) == 0);
+            }
+        });
 }
 
 TEST_CASE("io op: a long armed timeout does not hold a shorter park") {
-    if (!has_ring()) {
-        MESSAGE("skipped: needs the io_uring backend");
-        return;
-    }
-    Runtime rt(ExecutorConfig{.thread_count = 1,
-                              .io_backend_factory = &make_no_timed_enter},
-               false);
-    runtime::io::IoBackend& backend = rt.executor()->io_backend();
-    REQUIRE(backend.name() == "io_uring");
-    int fds[2];
-    REQUIRE(::pipe(fds) == 0);
-    char byte = 0;
-    std::atomic<int> done{0};
-    IoOp op;
-    op.kind = IoOpKind::Pread;
-    op.handle = fds[0];
-    op.buffer = &byte;
-    op.length = 1;
-    op.offset = -1;
-    op.complete = &sync_done;
-    op.context = &done;
     constexpr auto LONG_MS = 3000;
-    auto body = [&]() -> coro::CoroTask<void> {
-        backend.submit(op);
-        backend.flush();
-        // A wake ends this park, which leaves its long timeout armed.
-        void* token = backend.prepare_park();
-        REQUIRE(token != nullptr);
-        backend.unpark(token);
-        backend.park(token, LONG_MS);
-        backend.finish_park(token);
+    run_with_pending_read(
+        [&](runtime::io::IoBackend& backend, std::atomic<int>&) {
+            // A wake ends this park, which leaves its long timeout armed.
+            void* token = backend.prepare_park();
+            REQUIRE(token != nullptr);
+            backend.unpark(token);
+            backend.park(token, LONG_MS);
+            backend.finish_park(token);
 
-        token = backend.prepare_park();
-        REQUIRE(token != nullptr);
-        const auto began = dstd::steady_now();
-        backend.park(token, 1);
-        const auto elapsed = dstd::steady_now() - began;
-        backend.finish_park(token);
-        CHECK(elapsed < std::chrono::milliseconds(LONG_MS / 2));
-        co_return;
-    };
-    dftu_utils_test::ok(rt.block_on(body()));
-    REQUIRE(::write(fds[1], "x", 1) == 1);
-    while (done.load(std::memory_order_acquire) == 0) ::usleep(100);
-    ::close(fds[0]);
-    ::close(fds[1]);
+            token = backend.prepare_park();
+            REQUIRE(token != nullptr);
+            const auto began = dstd::steady_now();
+            backend.park(token, 1);
+            const auto elapsed = dstd::steady_now() - began;
+            backend.finish_park(token);
+            CHECK(elapsed < std::chrono::milliseconds(LONG_MS / 2));
+        });
 }
 
 TEST_CASE("io op: a parked worker resumes, with no timed enter") {

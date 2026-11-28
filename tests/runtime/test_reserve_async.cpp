@@ -139,6 +139,19 @@ CoroTask<void> start_and_destroy(memory::Pool* pool, std::size_t bytes,
     co_return;
 }
 
+/// A runtime of two threads, a budget of 64 MiB that the pool "holds" has
+/// reserved in full, and the pool "task" to wait in.
+struct Crowded {
+    Crowded() { REQUIRE(held); }
+
+    Runtime rt{2};
+    Budget budget{64 * MIB};
+    memory::PoolHandle holds = open_pool("holds");
+    memory::PoolHandle pool = open_pool("task");
+    memory::Reservation held =
+        memory::detail::PoolAccess::reserve(*holds, 64 * MIB);
+};
+
 }  // namespace
 
 TEST_CASE("a waiter with room gets its bytes without waiting") {
@@ -171,13 +184,8 @@ TEST_CASE("a request that can never fit fails at once") {
 }
 
 TEST_CASE("a waiter resumes on its executor when another task releases") {
-    Runtime rt(2);
-    Budget budget(64 * MIB);
-    memory::PoolHandle holds = open_pool("holds");
-    memory::PoolHandle pool = open_pool("task");
-    memory::Reservation held =
-        memory::detail::PoolAccess::reserve(*holds, 64 * MIB);
-    REQUIRE(held);
+    Crowded crowded;
+    auto& [rt, budget, holds, pool, held] = crowded;
 
     Outcome out;
     std::atomic<bool> about_to_wait{false};
@@ -202,13 +210,8 @@ TEST_CASE("a waiter resumes on its executor when another task releases") {
 }
 
 TEST_CASE("a release from a plain thread does not resume the waiter inline") {
-    Runtime rt(2);
-    Budget budget(64 * MIB);
-    memory::PoolHandle holds = open_pool("holds");
-    memory::PoolHandle pool = open_pool("task");
-    memory::Reservation held =
-        memory::detail::PoolAccess::reserve(*holds, 64 * MIB);
-    REQUIRE(held);
+    Crowded crowded;
+    auto& [rt, budget, holds, pool, held] = crowded;
 
     Outcome out;
     std::atomic<bool> about_to_wait{false};
@@ -234,13 +237,8 @@ TEST_CASE("a release from a plain thread does not resume the waiter inline") {
 }
 
 TEST_CASE("a waiter times out and the later release skips it") {
-    Runtime rt(2);
-    Budget budget(64 * MIB);
-    memory::PoolHandle holds = open_pool("holds");
-    memory::PoolHandle pool = open_pool("task");
-    memory::Reservation held =
-        memory::detail::PoolAccess::reserve(*holds, 64 * MIB);
-    REQUIRE(held);
+    Crowded crowded;
+    auto& [rt, budget, holds, pool, held] = crowded;
 
     Outcome out;
     auto start = dstd::steady_now();

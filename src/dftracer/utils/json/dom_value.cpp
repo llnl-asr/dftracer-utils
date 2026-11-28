@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/utf8.h>
 #include <dftracer/utils/json/dom_value.h>
 #include <simdjson.h>
 
@@ -138,32 +139,9 @@ class JsonChecker {
 
     // The length of the well-formed UTF-8 sequence at the current byte, or 0.
     std::size_t utf8_length() const {
-        const auto at = [&](std::size_t i) {
-            return pos_ + i < text_.size()
-                       ? static_cast<unsigned char>(text_[pos_ + i])
-                       : static_cast<unsigned char>(0);
-        };
-        const unsigned char lead = at(0);
-        std::size_t length = 0;
-        unsigned char low = 0x80;
-        unsigned char high = 0xBF;
-        if (lead >= 0xC2 && lead <= 0xDF) {
-            length = 2;
-        } else if (lead >= 0xE0 && lead <= 0xEF) {
-            length = 3;
-            if (lead == 0xE0) low = 0xA0;
-            if (lead == 0xED) high = 0x9F;
-        } else if (lead >= 0xF0 && lead <= 0xF4) {
-            length = 4;
-            if (lead == 0xF0) low = 0x90;
-            if (lead == 0xF4) high = 0x8F;
-        } else {
-            return 0;
-        }
-        if (at(1) < low || at(1) > high) return 0;
-        for (std::size_t i = 2; i < length; ++i)
-            if (at(i) < 0x80 || at(i) > 0xBF) return 0;
-        return length;
+        return dstd::utf8_sequence_size(
+            reinterpret_cast<const unsigned char*>(text_.data()) + pos_,
+            text_.size() - pos_);
     }
 
     bool string() {

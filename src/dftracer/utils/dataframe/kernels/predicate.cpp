@@ -22,6 +22,9 @@
 #define HWY_TARGET_INCLUDE "dftracer/utils/dataframe/kernels/predicate.cpp"
 #include <hwy/foreach_target.h>  // must precede highway.h
 #include <hwy/highway.h>
+// clang-format off
+#include <dftracer/utils/dataframe/internal/simd_loops-inl.h>
+// clang-format on
 
 HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
@@ -34,25 +37,13 @@ template <class T>
 void pred_bits(const T* p, std::int64_t n, std::int32_t mode,
                std::uint8_t* out) {
     const hwy::HWY_NAMESPACE::ScalableTag<T> d;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-    const std::uint64_t lane_mask =
-        lanes >= 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << lanes) - 1);
-    std::int64_t i = 0;
-    for (; i + 64 <= n; i += 64) {
-        std::uint64_t bits = 0;
-        for (std::size_t c = 0; c < 64; c += lanes) {
-            const auto v = hwy::HWY_NAMESPACE::LoadU(
-                d, p + i + static_cast<std::int64_t>(c));
-            const auto m = mode == 0   ? hwy::HWY_NAMESPACE::IsNaN(v)
-                           : mode == 1 ? hwy::HWY_NAMESPACE::IsFinite(v)
-                                       : hwy::HWY_NAMESPACE::IsInf(v);
-            std::uint64_t cb = 0;
-            hwy::HWY_NAMESPACE::StoreMaskBits(
-                d, m, reinterpret_cast<std::uint8_t*>(&cb));
-            bits |= (cb & lane_mask) << c;
-        }
-        std::memcpy(out + (i >> 3), &bits, 8);
-    }
+    std::int64_t i =
+        pack_mask_blocks(d, n, out, [&](std::int64_t row) HWY_ATTR {
+            const auto v = hwy::HWY_NAMESPACE::LoadU(d, p + row);
+            return mode == 0   ? hwy::HWY_NAMESPACE::IsNaN(v)
+                   : mode == 1 ? hwy::HWY_NAMESPACE::IsFinite(v)
+                               : hwy::HWY_NAMESPACE::IsInf(v);
+        });
     for (; i < n; ++i) {
         const bool r = mode == 0   ? std::isnan(p[i])
                        : mode == 1 ? std::isfinite(p[i])
@@ -87,23 +78,10 @@ bool is_numeric(TypeId t) {
            t != TypeId::Struct;
 }
 
-// A zeroed bit-packed Bool column of `n` rows.
-dftu_series* new_bool(std::int64_t n) {
-    auto* out = new dftu_series();
-    out->type = TypeId::Bool;
-    out->encoding = Encoding::Flat;
-    out->length = n;
-    out->null_count = 0;
-    std::size_t bytes = buffer_bytes(TypeId::Bool, n);
-    out->data = new_buffer(bytes == 0 ? 1 : bytes);
-    std::memset(writable(out->data), 0, out->data.size());
-    return out;
-}
-
 // mode: 0 = is_nan, 1 = is_finite, 2 = is_infinite.
 dftu_series* predicate_mask(const dftu_series* v, std::int32_t mode) {
     if (v->encoding != Encoding::Flat || !is_numeric(v->type)) return nullptr;
-    dftu_series* out = new_bool(v->length);
+    dftu_series* out = new_bool_series(v->length);
     if (v->type == TypeId::Float32) {
         HWY_DYNAMIC_DISPATCH(PredF32)
         (v->data.data(), v->length, mode, writable(out->data));
@@ -285,7 +263,7 @@ dftu_series* validity_mask(const dftu_series* v,
                            bool valid) {
     if (!v) return nullptr;
     DFTU_PER_CHUNK(v, self);
-    dftu_series* out = new_bool(v->length);
+    dftu_series* out = new_bool_series(v->length);
     if (v->rowwise_nulls()) {
         std::uint8_t* dst = writable(out->data);
         for (std::int64_t i = 0; i < v->length; ++i)

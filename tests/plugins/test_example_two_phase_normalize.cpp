@@ -15,7 +15,6 @@
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <dftracer/utils/runtime/runtime.h>
-#include <dftracer/utils/trace/index/build/resolve_and_build.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
@@ -34,6 +33,8 @@ using trace::views::ViewFile;
 
 namespace {
 
+using test_plugin_common::build_indexes;
+
 dstd::String write_trace(dftu_utils_test::TestEnvironment& env,
                          dstd::CStringView name,
                          dstd::Vector<std::uint64_t> starts) {
@@ -51,27 +52,6 @@ dstd::String write_trace(dftu_utils_test::TestEnvironment& env,
     dftu_utils_test::compress_file_to_gzip(pfw, gz);
     dstd::fs::remove(pfw).discard();
     return gz;
-}
-
-dstd::Vector<ViewFile> build_indexes(dstd::Vector<dstd::String> gz_files) {
-    trace::index::build::ResolveAndBuildInput in;
-    for (const auto& gz : gz_files) in.files.emplace_back(gz);
-    in.require_checkpoints = true;
-    Runtime rt(2);
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        dftu_utils_test::ok(
-            co_await trace::index::build::resolve_and_build_index(
-                std::move(in)));
-        co_return;
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), "normalize-index").wait());
-    rt.shutdown();
-    dstd::Vector<ViewFile> files;
-    for (const auto& gz : gz_files) {
-        files.push_back(ViewFile{
-            gz, dstd::String(trace::internal::determine_index_path(gz, ""))});
-    }
-    return files;
 }
 
 dstd::String span_of(const View& view) {

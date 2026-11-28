@@ -14,7 +14,9 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/indexer.h>
+#include <dftracer/utils/trace/views/plain_cell_text.h>
 #include <doctest/doctest.h>
+#include <duql/registered_ops.h>
 #include <span_list.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -112,10 +114,7 @@ std::int32_t plug_big(const dftu_series* in, std::int32_t n) {
 
 dftu_scalar plug_unrun(const dftu_series*, std::int32_t) { return {}; }
 
-struct PluginReducers {
-    static constexpr const char* NAMES[] = {"myplug.total", "myplug.scaled",
-                                            "myplug.count_i", "myplug.big",
-                                            "myplug.unrun"};
+struct PluginReducers : duql_test::RegisteredOps {
     PluginReducers() {
         const dftu_op_desc ops[] = {
             {"myplug.total", DFTU_OP_SIG(F64, SERIES, NONE, NONE),
@@ -128,14 +127,11 @@ struct PluginReducers {
              reinterpret_cast<dftu_op_generic_fn>(&plug_big)},
             {"myplug.unrun", DFTU_OP_SIG(SCALAR, SERIES, I32, NONE),
              reinterpret_cast<dftu_op_generic_fn>(&plug_unrun)}};
-        for (const auto& op : ops) REQUIRE(dftu_op_register(&op) == 0);
-    }
-    ~PluginReducers() {
-        for (const char* n : NAMES) dftu_op_unregister(n);
+        add(ops);
     }
 };
 
-struct PluginOps {
+struct PluginOps : duql_test::RegisteredOps {
     PluginOps() {
         const dftu_op_desc ops[] = {
             {"myplug.twice", DFTU_OP_SIG(SERIES, SERIES, NONE, NONE),
@@ -146,12 +142,7 @@ struct PluginOps {
              reinterpret_cast<dftu_op_generic_fn>(&plug_scale)},
             {"myplug.head", DFTU_OP_SIG(FRAME, FRAME, I64, NONE),
              reinterpret_cast<dftu_op_generic_fn>(&plug_head)}};
-        for (const auto& op : ops) REQUIRE(dftu_op_register(&op) == 0);
-    }
-    ~PluginOps() {
-        for (const char* n :
-             {"myplug.twice", "myplug.add2", "myplug.scale", "myplug.head"})
-            dftu_op_unregister(n);
+        add(ops);
     }
 };
 
@@ -218,6 +209,18 @@ dstd::String items(const dataframe::DataFrame& f, std::int64_t r,
     return out + "]";
 }
 
+dstd::String multimember_and_index(dstd::StringView pfw,
+                                   std::size_t member_bytes) {
+    const dstd::String gz = dstd::String(pfw) + ".gz";
+    dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, member_bytes);
+    dstd::fs::remove(pfw).discard();
+    dftu_utils_test::ok(
+        dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
+                                {dstd::String(dstd::StringView(gz))}))
+            .build());
+    return gz;
+}
+
 dstd::String text(const dataframe::DataFrame& f) {
     dstd::String out;
     for (std::size_t c = 0; c < f.columns.size(); ++c) {
@@ -262,16 +265,12 @@ View view_of_lines(TestEnvironment& env, dstd::Vector<dstd::String> lines,
         dftu_utils_test::FileOut o(pfw);
         for (const auto& l : lines) o << l << "\n";
     }
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
+    const dstd::String gz = test_view_common::gzip_pfw(pfw);
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
                                 {dstd::String(dstd::StringView(gz))}))
             .build());
-    return View::from_file(
-        dstd::String(gz),
-        dstd::String(dstd::String(determine_index_path(gz, ""))));
+    return view_of(gz);
 }
 
 // A 60-record trace whose every third record carries no dur, so the duration
@@ -298,6 +297,31 @@ std::int32_t col_of(const View& v, dstd::StringView name) {
         if (names[i] == name) return static_cast<std::int32_t>(i);
     FAIL("no column ", name);
     return -1;
+}
+
+template <class Render>
+void check_same_across_workers(dstd::Span<const dstd::String> queries,
+                               dstd::Span<const dstd::String> files,
+                               Render render, bool require_rows) {
+    for (const auto& q : queries) {
+        INFO("query: ", q);
+        dstd::Optional<dstd::String> want;
+        for (const auto& gz : files)
+            for (std::size_t workers : {1, 2, 8}) {
+                dftracer::utils::Runtime rt(workers);
+                const View v =
+                    View::from_file(dstd::String(gz),
+                                    dstd::String(dstd::String(
+                                        determine_index_path(gz, ""))))
+                        .duql(q);
+                const dstd::String got =
+                    render(dftu_utils_test::ok(rt.submit(v.collect()).get()));
+                if (!want) want = got;
+                CHECK_MESSAGE(got == *want, gz, " workers ", workers, ": ",
+                              got.substr(0, 200), " vs ", want->substr(0, 200));
+            }
+        if (require_rows) CHECK_FALSE(want->empty());
+    }
 }
 
 }  // namespace
@@ -834,25 +858,7 @@ TEST_SUITE("View duql pipeline") {
         const dstd::Vector<dstd::String> files = {
             create_multimember_trace(big, 300, 6000),
             create_multimember_trace(small, 300, 1024)};
-        for (const auto& q : queries) {
-            INFO("query: ", q);
-            dstd::Optional<dstd::String> want;
-            for (const auto& gz : files)
-                for (std::size_t workers : {1, 2, 8}) {
-                    dftracer::utils::Runtime rt(workers);
-                    const View v =
-                        View::from_file(dstd::String(gz),
-                                        dstd::String(dstd::String(
-                                            determine_index_path(gz, ""))))
-                            .duql(q);
-                    const dstd::String got =
-                        text(dftu_utils_test::ok(rt.submit(v.collect()).get()));
-                    if (!want) want = got;
-                    CHECK_MESSAGE(got == *want, gz, " workers ", workers, ": ",
-                                  got.substr(0, 200), " vs ",
-                                  want->substr(0, 200));
-                }
-        }
+        check_same_across_workers(queries, files, text, false);
     }
 
     TEST_CASE("stages of a later release fail naming it") {
@@ -1128,9 +1134,7 @@ TEST_SUITE("View duql aggregation") {
         // The bounds are 10% of the expected 10% sample, as a count.
         constexpr int EVENTS = 20000;
         const dstd::String gz = create_multimember_trace(env, EVENTS, 1 << 20);
-        const View v = View::from_file(
-            dstd::String(gz),
-            dstd::String(dstd::String(determine_index_path(gz, ""))));
+        const View v = view_of(gz);
         const std::int64_t n =
             frame(v.duql("sample 10% | select ts")).num_rows();
         CHECK(n >= EVENTS / 10 - EVENTS / 100);
@@ -1624,13 +1628,8 @@ TEST_SUITE("View duql aggregation") {
 namespace {
 
 dstd::String cell(const dataframe::Series& s, std::int64_t r) {
-    if (s.is_null(r)) return "null";
-    if (s.type() == dataframe::TypeId::String)
-        return dstd::String(s.string_at(r));
-    if (s.type() == dataframe::TypeId::Bool)
-        return s.cast(dataframe::TypeId::Int64).data<std::int64_t>()[r]
-                   ? "true"
-                   : "false";
+    if (auto plain = trace::views::detail::plain_cell_text(s, r))
+        return std::move(*plain);
     const double v = s.cast(dataframe::TypeId::Float64).data<double>()[r];
     if (v == static_cast<double>(static_cast<std::int64_t>(v)))
         return dstd::to_string(static_cast<std::int64_t>(v));
@@ -2450,15 +2449,7 @@ TEST_SUITE("View duql reshape determinism") {
                   << 1000 + i * 100 << R"(,"dur":)" << (i * 37) % 101
                   << R"(,"args":{"n":)" << i << tags[i % 4] << "}}\n";
         }
-        const dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz,
-                                                           member_bytes);
-        dstd::fs::remove(pfw).discard();
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}))
-                .build());
-        return gz;
+        return multimember_and_index(pfw, member_bytes);
     }
 
     TEST_CASE("reshaping stages do not depend on workers or checkpoints") {
@@ -2476,34 +2467,13 @@ TEST_SUITE("View duql reshape determinism") {
         TestEnvironment small(10);
         const dstd::Vector<dstd::String> files = {reshape_trace(big, 20000),
                                                   reshape_trace(small, 2048)};
-        for (const auto& q : queries) {
-            INFO("query: ", q);
-            dstd::Optional<dstd::String> want;
-            for (const auto& gz : files)
-                for (std::size_t workers : {1, 2, 8}) {
-                    dftracer::utils::Runtime rt(workers);
-                    const View v =
-                        View::from_file(dstd::String(gz),
-                                        dstd::String(dstd::String(
-                                            determine_index_path(gz, ""))))
-                            .duql(q);
-                    const dstd::String got =
-                        rows(dftu_utils_test::ok(rt.submit(v.collect()).get()));
-                    if (!want) want = got;
-                    CHECK_MESSAGE(got == *want, gz, " workers ", workers, ": ",
-                                  got.substr(0, 200), " vs ",
-                                  want->substr(0, 200));
-                }
-            CHECK_FALSE(want->empty());
-        }
+        check_same_across_workers(queries, files, rows, true);
     }
 
     TEST_CASE("a quantifier gives the same rows in the scan and after it") {
         TestEnvironment env(10);
         const dstd::String gz = reshape_trace(env, 4096);
-        const View v = View::from_file(
-            dstd::String(gz),
-            dstd::String(dstd::String(determine_index_path(gz, ""))));
+        const View v = view_of(gz);
         for (const char* cond :
              {R"(any(tags, . == "b"))", R"(all(tags, . != "a"))",
               R"(not any(tags, . < "b" and ^.dur > 50))"}) {
@@ -2912,21 +2882,7 @@ TEST_SUITE("View duql session") {
                   << R"(,"tid":)" << tid << R"(,"ts":)" << ts << R"(,"dur":)"
                   << dur << "}\n";
         }
-        const dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz,
-                                                           member_bytes);
-        dstd::fs::remove(pfw).discard();
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}))
-                .build());
-        return gz;
-    }
-
-    static View view_of(dstd::CStringView gz) {
-        return View::from_file(
-            dstd::String(gz),
-            dstd::String(dstd::String(determine_index_path(gz, ""))));
+        return multimember_and_index(pfw, member_bytes);
     }
 
     TEST_CASE("an idle gap after the latest end starts a session") {

@@ -1,47 +1,10 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/error.h>
-#include <dftracer/utils/common/field_ref.h>
-#include <dftracer/utils/common/logging.h>
-#include <dftracer/utils/coro/channel.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
-#include <dftracer/utils/domains/server/http_request.h>
-#include <dftracer/utils/domains/server/http_response.h>
-#include <dftracer/utils/domains/server/json_builder.h>
 #include <dftracer/utils/domains/server/router.h>
-#include <dftracer/utils/domains/server/signal_handler.h>
-#include <dftracer/utils/domains/server/trace_index.h>
-#include <dftracer/utils/domains/server/viz/calltree.h>
-#include <dftracer/utils/domains/server/viz/density.h>
 #include <dftracer/utils/domains/server/viz/handlers.h>
 #include <dftracer/utils/domains/server/viz/internal.h>
-#include <dftracer/utils/domains/server/viz/record_event.h>
-#include <dftracer/utils/domains/server/viz/scan.h>
 #include <dftracer/utils/domains/server/viz/summary_build.h>
-#include <dftracer/utils/domains/server/viz_api.h>
-#include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/span.h>
-#include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/to_chars.h>
-#include <dftracer/utils/dstd/transparent_string_hash.h>
-#include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/errc.h>
-#include <dftracer/utils/duql/query.h>
-#include <dftracer/utils/json/json_doc_guard.h>
-#include <dftracer/utils/json/json_value.h>
-#include <dftracer/utils/trace/views/view.h>
-#include <dftracer/utils/trace/views/view_aggregate.h>
-#include <dftracer/utils/trace/views/view_definition.h>
-#include <dftracer/utils/trace/views/view_planner_utility.h>
-#include <dftracer/utils/trace/views/view_scanner_utility.h>
-#include <simdjson.h>
-
-#include <algorithm>
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <cstdlib>
-#include <limits>
-#include <numeric>
 
 namespace dftracer::utils::domains::server {
 
@@ -82,19 +45,10 @@ static dstd::String build_viz_events_body(dstd::Vector<dstd::String>& events,
     b.escape_and_append_with_quotes("metadata");
     b.append_colon();
     b.start_object();
-    b.append_key_value("begin", meta_begin);
-    b.append_comma();
-    b.append_key_value("end", meta_end);
-    b.append_comma();
-    b.append_key_value("count", events.size());
-    b.append_comma();
-    b.append_key_value("limit", limit);
-    b.append_comma();
-    b.append_key_value("truncated", truncated);
-    b.append_comma();
-    b.append_key_value("ts_normalized", global_min > 0);
-    b.append_comma();
-    b.append_key_value("global_min_timestamp_us", display_global_min);
+    append_members(b, "begin", meta_begin, "end", meta_end, "count",
+                   events.size(), "limit", limit, "truncated", truncated,
+                   "ts_normalized", global_min > 0, "global_min_timestamp_us",
+                   display_global_min);
     b.end_object();
     b.end_object();
     return json_string(b);
@@ -149,8 +103,7 @@ coro::CoroTask<HttpResponse> handle_viz_events(const HttpRequest& req,
         build_viz_view(params, scan_begin, end, min_dur, fields);
 
     // Optional limit: 0 (default) means no limit.
-    int limit = params.get_int("limit", 0);
-    if (limit < 0) limit = 0;
+    int limit = viz_limit(params);
 
     // Zoom-out fast path: when nothing is filtered and the duration threshold
     // is at least the summary's long-event threshold, the events that survive
@@ -162,14 +115,8 @@ coro::CoroTask<HttpResponse> handle_viz_events(const HttpRequest& req,
         const VizSummary* s = *ensured;
         if (s != nullptr && s->long_threshold_us > 0 &&
             min_dur >= s->long_threshold_us) {
-            auto pid_s = params.get("pid");
-            auto tid_s = params.get("tid");
-            bool has_pid = !pid_s.empty();
-            bool has_tid = !tid_s.empty();
-            std::int64_t want_pid =
-                has_pid ? std::strtoll(pid_s.data(), nullptr, 10) : 0;
-            std::int64_t want_tid =
-                has_tid ? std::strtoll(tid_s.data(), nullptr, 10) : 0;
+            const auto [has_pid, has_tid, want_pid, want_tid] =
+                pid_tid_filter(params);
             dstd::Vector<const VizSummary::AppSpan*> hits;
             for (const auto& ev : s->long_events) {
                 if (static_cast<double>(ev.end - ev.begin) < min_dur) continue;
@@ -182,16 +129,7 @@ coro::CoroTask<HttpResponse> handle_viz_events(const HttpRequest& req,
             }
             // Keep the widest: a shallow zoom can match more of the list than
             // any response should carry.
-            if (hits.size() > VizSummary::MAX_RESPONSE_SPANS) {
-                std::nth_element(
-                    hits.begin(), hits.begin() + VizSummary::MAX_RESPONSE_SPANS,
-                    hits.end(),
-                    [](const VizSummary::AppSpan* a,
-                       const VizSummary::AppSpan* x) {
-                        return a->end - a->begin > x->end - x->begin;
-                    });
-                hits.resize(VizSummary::MAX_RESPONSE_SPANS);
-            }
+            keep_widest(hits, [](const VizSummary::AppSpan&) {});
             dstd::Vector<dstd::String> collected;
             collected.reserve(hits.size());
             for (const auto* ev : hits) collected.push_back(ev->json);
@@ -210,17 +148,12 @@ coro::CoroTask<HttpResponse> handle_viz_events(const HttpRequest& req,
     dstd::Vector<const TraceIndex::FileInfo*> target_files =
         select_viz_target_files(index, params, scan_begin, end);
     std::size_t slots = std::max<std::size_t>(1, index.max_concurrent());
-    bool single_file = !params.get("file").empty();
 
     struct EvAcc {
         dstd::Vector<dstd::String> events;
     };
-    views::View v =
-        views::View::from_files(to_view_files(target_files))
-            .phase(views::Phase::Events)
-            .cancel_when([&req]() { return req.cancel_token.cancelled(); });
-    if (view.query) v = v.filter(*view.query);
-    if (!single_file || fields.by_path) v = v.time_range(scan_begin, end);
+    views::View v = viz_events_view(req, params, view, fields, target_files,
+                                    scan_begin, end);
     auto mapped = co_await v.map_batches<EvAcc>(
         [&fields](EvAcc& a, dstd::Span<const dstd::StringView> events) {
             a.events.reserve(a.events.size() + events.size());
@@ -342,11 +275,7 @@ coro::CoroTask<HttpResponse> handle_viz_untimed(const HttpRequest& req,
         b.append_colon();
         b.append_raw(dstd::fmt<"[{}]">(page));
         b.append_comma();
-        b.append_key_value("count", count);
-        b.append_comma();
-        b.append_key_value("offset", offset);
-        b.append_comma();
-        b.append_key_value("limit", limit);
+        append_members(b, "count", count, "offset", offset, "limit", limit);
         b.end_object();
         return json_string(b);
     };

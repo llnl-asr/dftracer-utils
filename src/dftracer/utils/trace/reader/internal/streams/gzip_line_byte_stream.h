@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/platform_compat.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -44,11 +45,12 @@ class GzipLineByteStream : public GzipStream {
     /// line to the next one return every line once.
     void set_open_at_earlier_piece(bool v) { open_at_earlier_piece_ = v; }
 
-    void initialize(dstd::StringView gz_path, std::size_t start_bytes,
+    void initialize(dstd::Path gz_path, std::size_t start_bytes,
                     std::size_t end_bytes,
                     dftracer::utils::trace::index::gzip::CheckpointIndexer
                         &indexer) override {
-        GzipStream::initialize(gz_path, start_bytes, end_bytes, indexer);
+        GzipStream::initialize(std::move(gz_path), start_bytes, end_bytes,
+                               indexer);
         actual_start_bytes_ = start_bytes;
         current_position_ = start_bytes;
     }

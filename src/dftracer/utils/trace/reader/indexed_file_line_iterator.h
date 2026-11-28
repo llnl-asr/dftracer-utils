@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/reader/internal/reader.h>
 #include <dftracer/utils/trace/reader/internal/reader_factory.h>
@@ -51,8 +52,8 @@ class IndexedFileLineIteratorConfig {
 
     /// Opens a reader over @p file_path. When that fails, the config holds the
     /// error, which @ref error gives, and no reader.
-    IndexedFileLineIteratorConfig& with_file(dstd::CStringView file_path,
-                                             dstd::StringView index_path = "") {
+    IndexedFileLineIteratorConfig& with_file(dstd::PathView file_path,
+                                             dstd::PathView index_path = {}) {
         auto created =
             dftracer::utils::trace::reader::internal::ReaderFactory::create(
                 file_path, index_path);

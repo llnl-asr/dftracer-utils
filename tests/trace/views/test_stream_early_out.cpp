@@ -40,14 +40,14 @@ TEST_SUITE("View - streaming early-out") {
         TestEnvironment env(200);
         // Enough members that a whole-trace scan needs many units, and a byte
         // budget small enough that the producer must wait on the consumer.
-        dstd::String gz =
+        dstd::Path gz =
             test_view_common::create_multimember_trace(env, 4000, 512);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path idx = determine_index_path(gz);
 
         ProducerSentinel sentinel;
         {
             View v =
-                View::from_file(dstd::String(gz), dstd::String(idx))
+                View::from_file(dstd::Path(gz), idx)
                     .memory_budget(4096)
                     .cancel_when([keep = sentinel.strong] { return false; });
 
@@ -73,11 +73,10 @@ TEST_SUITE("View - streaming early-out") {
 
     TEST_CASE("a fully drained stream still returns every row") {
         TestEnvironment env(200);
-        dstd::String gz =
+        dstd::Path gz =
             test_view_common::create_multimember_trace(env, 500, 512);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
-        View v = View::from_file(dstd::String(gz), dstd::String(idx))
-                     .memory_budget(4096);
+        dstd::Path idx = determine_index_path(gz);
+        View v = View::from_file(dstd::Path(gz), idx).memory_budget(4096);
 
         const std::int64_t rows = dftu_utils_test::ok(
             dftracer::utils::default_runtime()

@@ -29,7 +29,7 @@ Found find_all_on_pool(std::size_t threads, std::size_t io_threads,
     settings.io_threads = io_threads;
     return configure_default_runtime(settings).block_on(
         coro::named("scan trace files",
-                    find_in_scope(dstd::Path(root.str()), std::move(options))));
+                    find_in_scope(dstd::Path(root), std::move(options))));
 }
 
 }  // namespace dftracer::utils::runtime::fs

@@ -5,6 +5,7 @@
 #include <dftracer/utils/domains/workload/dlio/barrier_simulator.h>
 #include <dftracer/utils/domains/workload/dlio/statistic.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -110,7 +111,7 @@ struct TraceLoaderOptions {
 /// is the index store of `files` and `config` the config it was built with.
 /// Blocks until the query ends. Returns an Io error when the query fails.
 dstd::Result<AggregatedTraces> load_aggregated_traces(
-    dstd::StringView index_path, dstd::Span<const dstd::String> files,
+    dstd::PathView index_path, dstd::Span<const dstd::Path> files,
     const trace::index::schemas::dft::agg::AggregationConfig& config,
     const TraceLoaderOptions& options = {});
 
@@ -119,7 +120,7 @@ dstd::Result<AggregatedTraces> load_aggregated_traces(
 /// and item each take an optional `cat` and `name`; omitted keys and fields are
 /// left untouched. Returns an InvalidArgument error on a missing file, a parse
 /// error or a document that is not a mapping.
-dstd::Result<void> load_event_map(dstd::StringView path,
+dstd::Result<void> load_event_map(dstd::PathView path,
                                   TraceLoaderOptions& options);
 
 /// Convenience: build a @ref BarrierSimulatorContext from loaded traces.

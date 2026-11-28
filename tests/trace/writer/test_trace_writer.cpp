@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -41,13 +42,13 @@ coro::CoroTask<dstd::Vector<dstd::String>> collect_lines(
     co_return lines;
 }
 
-dstd::Vector<dstd::String> read_gzip_lines(dstd::StringView path) {
-    TraceReader reader({.file_path = dstd::String(path)});
+dstd::Vector<dstd::String> read_gzip_lines(dstd::PathView path) {
+    TraceReader reader({.file_path = dstd::Path(path)});
     return dftu_utils_test::ok(
         collect_lines(dftu_utils_test::ok_items(reader.read_lines())).get());
 }
 
-dstd::Vector<dstd::String> read_plain_lines(dstd::StringView path) {
+dstd::Vector<dstd::String> read_plain_lines(dstd::PathView path) {
     const dstd::String text = dftu_utils_test::ok(dstd::fs::read_file(path));
     dstd::Vector<dstd::String> lines;
     std::size_t start = 0;
@@ -60,10 +61,10 @@ dstd::Vector<dstd::String> read_plain_lines(dstd::StringView path) {
     return lines;
 }
 
-TraceWriter open_writer(dstd::StringView path, bool compress = true) {
+TraceWriter open_writer(dstd::PathView path, bool compress = true) {
     TraceWriterOptions opts;
     opts.compress = compress;
-    return dftu_utils_test::ok(TraceWriter::open(path, opts));
+    return dftu_utils_test::ok(TraceWriter::open(dstd::Path(path), opts));
 }
 
 void write_one_of_each(TraceWriter& w) {
@@ -98,13 +99,13 @@ dstd::String str_field(json::Value& v, dstd::StringView key) {
 TEST_SUITE("trace::writer::TraceWriter") {
     TEST_CASE("each record kind reads back with integer ph") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/kinds.pfw";
+        const dstd::Path path = env.dir() / "kinds.pfw";
         {
-            auto w = open_writer(path, false);
+            auto w = open_writer(path.str(), false);
             write_one_of_each(w);
             REQUIRE(w.close());
         }
-        auto lines = read_plain_lines(path);
+        auto lines = read_plain_lines(path.str());
         REQUIRE(lines.size() == 4);
 
         json::Document doc;
@@ -137,21 +138,21 @@ TEST_SUITE("trace::writer::TraceWriter") {
 
     TEST_CASE("a gzip file holds the same lines as a plain one") {
         TestEnvironment env(0);
-        const dstd::String plain = env.dir() + "/same.pfw";
-        const dstd::String gz = env.dir() + "/same.pfw.gz";
+        const dstd::Path plain = env.dir() / "same.pfw";
+        const dstd::Path gz = env.dir() / "same.pfw.gz";
         for (bool compress : {false, true}) {
-            auto w = open_writer(compress ? gz : plain, compress);
+            auto w = open_writer((compress ? gz : plain).str(), compress);
             write_one_of_each(w);
             REQUIRE(w.close());
         }
-        CHECK(read_gzip_lines(gz) == read_plain_lines(plain));
+        CHECK(read_gzip_lines(gz.str()) == read_plain_lines(plain.str()));
     }
 
     TEST_CASE("id and type go out only when given") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/extras.pfw";
+        const dstd::Path path = env.dir() / "extras.pfw";
         {
-            auto w = open_writer(path, false);
+            auto w = open_writer(path.str(), false);
             RecordExtras extras;
             extras.has_id = true;
             extras.id = 9;
@@ -160,7 +161,7 @@ TEST_SUITE("trace::writer::TraceWriter") {
             REQUIRE(w.write_event("read", "POSIX", 1, 2, 3, 4));
             REQUIRE(w.close());
         }
-        auto lines = read_plain_lines(path);
+        auto lines = read_plain_lines(path.str());
         REQUIRE(lines.size() == 2);
         CHECK(lines[0] ==
               R"({"id":9,"name":"read","cat":"POSIX","type":3,"pid":3,)"
@@ -172,9 +173,9 @@ TEST_SUITE("trace::writer::TraceWriter") {
 
     TEST_CASE("NaN and infinities are strings, nested raw args pass through") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/special.pfw";
+        const dstd::Path path = env.dir() / "special.pfw";
         {
-            auto w = open_writer(path, false);
+            auto w = open_writer(path.str(), false);
             const double nan = std::numeric_limits<double>::quiet_NaN();
             const double inf = std::numeric_limits<double>::infinity();
             const Arg args[] = {
@@ -191,7 +192,7 @@ TEST_SUITE("trace::writer::TraceWriter") {
             REQUIRE(w.write_counter("c", "sys", 1, 2, 3, args));
             REQUIRE(w.close());
         }
-        auto lines = read_plain_lines(path);
+        auto lines = read_plain_lines(path.str());
         REQUIRE(lines.size() == 1);
         CHECK(lines[0].find(R"("nan":"NaN","inf":"Infinity",)"
                             R"("ninf":"-Infinity","none":null,"flag":true,)"
@@ -204,7 +205,7 @@ TEST_SUITE("trace::writer::TraceWriter") {
 
     TEST_CASE("finite doubles round-trip bit for bit") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/doubles.pfw";
+        const dstd::Path path = env.dir() / "doubles.pfw";
         std::mt19937_64 rng(42);
         dstd::Vector<double> sent;
         while (sent.size() < 2000) {
@@ -219,14 +220,14 @@ TEST_SUITE("trace::writer::TraceWriter") {
         sent.push_back(std::numeric_limits<double>::denorm_min());
         sent.push_back(std::numeric_limits<double>::max());
         {
-            auto w = open_writer(path, false);
+            auto w = open_writer(path.str(), false);
             for (double d : sent) {
                 const Arg args[] = {{"v", d}};
                 REQUIRE(w.write_counter("c", "sys", 1, 2, 3, args));
             }
             REQUIRE(w.close());
         }
-        auto lines = read_plain_lines(path);
+        auto lines = read_plain_lines(path.str());
         REQUIRE(lines.size() == sent.size());
         json::Document doc;
         for (std::size_t i = 0; i < sent.size(); ++i) {
@@ -245,9 +246,9 @@ TEST_SUITE("trace::writer::TraceWriter") {
 
     TEST_CASE("write_raw appends whole lines and rejects a partial one") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/raw.pfw";
+        const dstd::Path path = env.dir() / "raw.pfw";
         {
-            auto w = open_writer(path, false);
+            auto w = open_writer(path.str(), false);
             REQUIRE(w.write_raw("[\n"));
             auto bad = w.write_raw("{\"x\":1}");
             REQUIRE_FALSE(bad.has_value());
@@ -257,7 +258,7 @@ TEST_SUITE("trace::writer::TraceWriter") {
             REQUIRE(w.write_raw(""));
             REQUIRE(w.close());
         }
-        auto lines = read_plain_lines(path);
+        auto lines = read_plain_lines(path.str());
         REQUIRE(lines.size() == 3);
         CHECK(lines[0] == "[");
         CHECK(lines[2] == R"({"x":2})");
@@ -265,10 +266,10 @@ TEST_SUITE("trace::writer::TraceWriter") {
 
     TEST_CASE("a large raw write goes through the file") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/big.pfw.gz";
+        const dstd::Path path = env.dir() / "big.pfw.gz";
         TraceWriterOptions opts;
         opts.member_size = 4096;
-        auto w = dftu_utils_test::ok(TraceWriter::open(path, opts));
+        auto w = dftu_utils_test::ok(TraceWriter::open(path.str(), opts));
         dstd::String big;
         for (int i = 0; i < 1000; ++i) {
             big += "{\"i\":";
@@ -279,18 +280,19 @@ TEST_SUITE("trace::writer::TraceWriter") {
         REQUIRE(w.write_raw(big));
         REQUIRE(w.write_event("c", "d", 1, 2, 3, 4));
         REQUIRE(w.close());
-        CHECK(read_gzip_lines(path).size() == 1002);
+        CHECK(read_gzip_lines(path.str()).size() == 1002);
     }
 
     TEST_CASE("an unwritable path fails to open") {
         TestEnvironment env(0);
-        auto opened = TraceWriter::open(env.dir() + "/missing_dir/x.pfw.gz");
+        auto opened =
+            TraceWriter::open((env.dir() / "missing_dir" / "x.pfw.gz").str());
         CHECK_FALSE(opened.has_value());
     }
 
     TEST_CASE("a closed writer refuses records, and close is repeatable") {
         TestEnvironment env(0);
-        auto w = open_writer(env.dir() + "/closed.pfw", false);
+        auto w = open_writer((env.dir() / "closed.pfw").str(), false);
         REQUIRE(w.close());
         REQUIRE(w.close());
         auto late = w.write_event("a", "b", 1, 2, 3, 4);
@@ -302,9 +304,9 @@ TEST_SUITE("trace::writer::TraceWriter") {
 
     TEST_CASE("a writer destroyed without close leaves no file") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/discard.pfw.gz";
+        const dstd::Path path = env.dir() / "discard.pfw.gz";
         {
-            auto w = open_writer(path);
+            auto w = open_writer(path.str());
             REQUIRE(w.write_event("a", "b", 1, 2, 3, 4));
         }
         CHECK_FALSE(dstd::fs::exists(path).value());
@@ -312,9 +314,9 @@ TEST_SUITE("trace::writer::TraceWriter") {
 
     TEST_CASE("the view reads back the phase counts") {
         TestEnvironment env(0);
-        const dstd::String gz = env.dir() + "/view.pfw.gz";
+        const dstd::Path gz = env.dir() / "view.pfw.gz";
         {
-            auto w = open_writer(gz);
+            auto w = open_writer(gz.str());
             REQUIRE(w.write_raw("[\n"));
             for (int i = 0; i < 5; ++i)
                 REQUIRE(w.write_event("read", "POSIX", 1000 + i * 10, 5, 1, 2));
@@ -330,15 +332,13 @@ TEST_SUITE("trace::writer::TraceWriter") {
             REQUIRE(w.close());
         }
         using namespace trace::views;
-        const dstd::String idx =
-            dstd::String(trace::internal::determine_index_path(gz, ""));
+        const dstd::Path idx = trace::internal::determine_index_path(gz);
         auto count = [&](Phase p) {
             test_view_common::StringSink sink;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
-                    .phase(p)
-                    .sink_json(sink)
-                    .get());
+            dftu_utils_test::ok(View::from_file(gz, dstd::Path(idx))
+                                    .phase(p)
+                                    .sink_json(sink)
+                                    .get());
             return sink.lines().size();
         };
         CHECK(count(Phase::Events) == 5);

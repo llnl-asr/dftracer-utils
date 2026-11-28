@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -67,11 +68,11 @@ constexpr std::size_t INFLATE_STEP_BYTES = std::size_t{1} << 20;
 struct IndexedCounts {
     std::size_t total_events = 0;
     std::size_t files_counted = 0;
-    dstd::Vector<dstd::String> to_stream;
+    dstd::Vector<dstd::Path> to_stream;
 };
 
 dstd::Result<IndexedCounts> read_index_counts(
-    dstd::StringView index_path, dstd::Span<const ResolvedFile> entries) {
+    dstd::PathView index_path, dstd::Span<const ResolvedFile> entries) {
     IndexedCounts counts;
     auto snapshot =
         dftracer::utils::trace::index::plan::open_snapshot(index_path);
@@ -96,12 +97,12 @@ dstd::Result<IndexedCounts> read_index_counts(
     return counts;
 }
 
-IndexedCounts count_from_index(dstd::StringView index_path,
+IndexedCounts count_from_index(dstd::PathView index_path,
                                dstd::Span<const ResolvedFile> entries) {
     auto counts = read_index_counts(index_path, entries);
     if (counts) return std::move(*counts);
     DFTRACER_UTILS_LOG_WARN("Cannot read index {} ({}); streaming its files",
-                            index_path, counts.error().c_str());
+                            index_path.str(), counts.error().c_str());
     IndexedCounts fallback;
     for (const auto& entry : entries)
         fallback.to_stream.push_back(entry.file_path);
@@ -174,19 +175,19 @@ class StreamCounter {
     bool path_decoder_;
 };
 
-coro::CoroTask<dstd::Result<std::size_t>> stream_count(dstd::String path) {
+coro::CoroTask<dstd::Result<std::size_t>> stream_count(dstd::Path path) {
     const dstd::OpenOptions open_options;
-    auto opening = runtime::io::open_file(dstd::PathView(path), open_options);
+    auto opening = runtime::io::open_file(path, open_options);
     auto file = co_await std::move(opening);
     if (!file)
         co_return common::make_error<"cannot open {}">(common::ErrorCode::Io,
-                                                       path);
+                                                       path.str());
     const int fd = file->native_handle();
     struct stat st;
     const ssize_t stat_result = co_await runtime::io::fstat(fd, &st);
     if (stat_result != 0)
         co_return common::make_error<"cannot stat {}">(common::ErrorCode::Io,
-                                                       path);
+                                                       path.str());
     const auto size = static_cast<std::uint64_t>(st.st_size);
     auto detected = trace::index::detect_file_schema(path, *file, size,
                                                      common::stat_mtime_ns(st));
@@ -213,7 +214,7 @@ coro::CoroTask<dstd::Result<std::size_t>> stream_count(dstd::String path) {
                 co_await runtime::io::pread(fd, buf.data(), buf.size(), offset);
             if (got < 0)
                 co_return common::make_error<"cannot read {}">(
-                    common::ErrorCode::Io, path);
+                    common::ErrorCode::Io, path.str());
             if (got == 0) break;
             counter.feed(
                 dstd::StringView(buf.data(), static_cast<std::size_t>(got)));
@@ -222,7 +223,7 @@ coro::CoroTask<dstd::Result<std::size_t>> stream_count(dstd::String path) {
     }
     if (counter.dropped_count() > 0)
         DFTRACER_UTILS_LOG_WARN("{}: {} line(s) could not be read in full",
-                                path, counter.dropped_count());
+                                path.str(), counter.dropped_count());
     co_return counter.count();
 }
 
@@ -243,19 +244,19 @@ static int run_event_count(const EventCountArgParse* cli) {
         if (!absolute) return cli::report_error(absolute.error());
         log_dir = std::move(*absolute);
     }
-    const dstd::String index_dir(cli->indexing.index_dir);
+    const dstd::PathView index_dir = cli->indexing.index_dir;
     const auto force = cli->indexing.force;
     const auto executor_threads = cli->runtime_args.executor_threads;
 
     Resolver resolver;
     ResolverInput resolve_input;
-    resolve_input.directory = dstd::String(log_dir.str());
+    resolve_input.directory = log_dir;
     for (const auto file : cli->inputs.files) {
         auto absolute = cli::absolute_path(file);
         if (!absolute) return cli::report_error(absolute.error());
-        resolve_input.files.emplace_back(absolute->str());
+        resolve_input.files.push_back(std::move(*absolute));
     }
-    resolve_input.index_dir = index_dir;
+    resolve_input.index_dir = dstd::Path(index_dir);
     resolve_input.require_checkpoints = true;
 
     auto resolved = resolver(resolve_input).get();
@@ -266,7 +267,7 @@ static int run_event_count(const EventCountArgParse* cli) {
     auto& resolve_result = *resolved;
 
     if (resolve_result.all_files.empty()) {
-        DFTRACER_UTILS_LOG_ERROR("No trace files found in: {}", log_dir);
+        DFTRACER_UTILS_LOG_ERROR("No trace files found in: {}", log_dir.str());
         return 1;
     }
 
@@ -276,8 +277,8 @@ static int run_event_count(const EventCountArgParse* cli) {
     std::atomic<std::size_t> files_processed{0};
     std::atomic<bool> failed{false};
 
-    dstd::Vector<dstd::String> stream_items;
-    dstd::HashMap<dstd::String, dstd::Vector<ResolvedFile>> index_groups;
+    dstd::Vector<dstd::Path> stream_items;
+    dstd::Map<dstd::Path, dstd::Vector<ResolvedFile>> index_groups;
     for (auto& entry : resolve_result.cached) {
         if (force) {
             stream_items.push_back(std::move(entry.file_path));
@@ -311,8 +312,8 @@ static int run_event_count(const EventCountArgParse* cli) {
                         scope, std::move(stream_items), executor_threads,
                         [total_events_ptr = &total_events,
                          files_processed_ptr = &files_processed,
-                         failed_ptr = &failed](
-                            dstd::String path) -> coro::CoroTask<void> {
+                         failed_ptr =
+                             &failed](dstd::Path path) -> coro::CoroTask<void> {
                             auto counting = stream_count(path);
                             auto counted = co_await std::move(counting);
                             if (counted) {
@@ -322,7 +323,7 @@ static int run_event_count(const EventCountArgParse* cli) {
                                     1, std::memory_order_relaxed);
                             } else {
                                 DFTRACER_UTILS_LOG_ERROR(
-                                    "Cannot count {}: {}", path,
+                                    "Cannot count {}: {}", path.str(),
                                     counted.error().c_str());
                                 failed_ptr->store(true,
                                                   std::memory_order_relaxed);

@@ -95,7 +95,7 @@ struct Plugins::Impl {
         dftu_plugin* plugin = nullptr;
         bool owned = true; /* injected test plugins are not owned */
         dstd::String name; /* load-path stem, used to tag the plugin's logs */
-        dstd::String path; /* as given to Builder::add; empty for injected test
+        dstd::Path path;   /* as given to Builder::add; empty for injected test
                               plugins */
         /* State types the factory registered; one instance per fold slice. */
         StateRegistry states;
@@ -159,7 +159,7 @@ struct Plugins::Impl {
 
 struct Plugins::Builder::State {
     struct Pending {
-        dstd::String path;
+        dstd::Path path;
         ConfigTree config;
         bool has_config = false;
         // Parsed at build() rather than add(), so a malformed literal fails
@@ -204,13 +204,8 @@ namespace {
 
 // The path's file stem (drop directory and the final extension), used to tag
 // the plugin's log lines. "/x/y/name_edges.so" -> "name_edges".
-dstd::String plugin_name_from_path(dstd::StringView path) {
-    std::size_t slash = path.find_last_of("/\\");
-    dstd::StringView base =
-        slash == dstd::StringView::npos ? path : path.substr(slash + 1);
-    std::size_t dot = base.find_last_of('.');
-    if (dot != dstd::StringView::npos && dot != 0) base = base.substr(0, dot);
-    return dstd::String(base);
+dstd::String plugin_name_from_path(dstd::PathView path) {
+    return dstd::String(path.stem());
 }
 
 const char* value_kind_name(std::int32_t kind) {
@@ -317,12 +312,12 @@ dstd::String config_violation(const dftu_plugin* plugin,
 
 // A malformed literal fails at build() alongside every other plugin load
 // error, not in Builder::add.
-dstd::Result<ConfigTree> parse_config_json(dstd::StringView path,
+dstd::Result<ConfigTree> parse_config_json(dstd::PathView path,
                                            dstd::StringView json) {
     auto parsed = ConfigTree::from_json_string(json);
     if (!parsed)
         return common::make_error<"plugin '{}' config does not parse: {}">(
-            common::ErrorCode::Parse, path, parsed.error().message());
+            common::ErrorCode::Parse, path.str(), parsed.error().message());
     return parsed;
 }
 
@@ -482,7 +477,7 @@ dstd::Result<Plugins::Impl::Loaded> load_plugin(dstd::CStringView path,
         plugin,
         true,
         plugin_name_from_path(path),
-        dstd::String(path),
+        dstd::Path(path.view()),
         build_host.take_states(),
         {build_host.take_registered(Registry::Op),
          build_host.take_registered(Registry::Udf),
@@ -827,13 +822,13 @@ Plugins::Builder::~Builder() = default;
 Plugins::Builder::Builder(Builder&&) noexcept = default;
 Plugins::Builder& Plugins::Builder::operator=(Builder&&) noexcept = default;
 
-Plugins::Builder& Plugins::Builder::add(dstd::String path, ConfigTree config) {
+Plugins::Builder& Plugins::Builder::add(dstd::Path path, ConfigTree config) {
     state_->pending.push_back(
         {std::move(path), std::move(config), true, dstd::nullopt});
     return *this;
 }
 
-Plugins::Builder& Plugins::Builder::add(dstd::String path,
+Plugins::Builder& Plugins::Builder::add(dstd::Path path,
                                         dstd::String config_json) {
     State::Pending pending;
     pending.path = std::move(path);
@@ -842,7 +837,7 @@ Plugins::Builder& Plugins::Builder::add(dstd::String path,
     return *this;
 }
 
-Plugins::Builder& Plugins::Builder::add(dstd::String path) {
+Plugins::Builder& Plugins::Builder::add(dstd::Path path) {
     state_->pending.push_back(
         {std::move(path), ConfigTree{}, false, dstd::nullopt});
     return *this;

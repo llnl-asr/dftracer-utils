@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -25,11 +26,11 @@ dstd::String env_or_probe(dstd::CStringView var, dstd::String name) {
     return dftu_utils_test::env_or_probe(var, name, X_OK);
 }
 
-dstd::String create_pfw_gz(dftu_utils_test::TestEnvironment& env,
-                           int event_count) {
+dstd::Path create_pfw_gz(dftu_utils_test::TestEnvironment& env,
+                         int event_count) {
     auto trace_gz = env.create_dft_test_gzip_file(event_count);
-    if (trace_gz.empty()) return "";
-    dstd::String pfw_path = env.dir() + "/trace.pfw.gz";
+    if (trace_gz.empty()) return {};
+    dstd::Path pfw_path = env.dir() / "trace.pfw.gz";
     REQUIRE(dstd::fs::rename(trace_gz, pfw_path).has_value());
     return pfw_path;
 }
@@ -79,7 +80,8 @@ TEST_SUITE("DFTracerRun") {
         REQUIRE(env.is_valid());
         REQUIRE(!create_pfw_gz(env, 50).empty());
 
-        const auto r = run_capture_stderr(run, {env.dir(), "--plugin", plugin});
+        const auto r = run_capture_stderr(
+            run, {dstd::String(env.dir().str()), "--plugin", plugin});
         CHECK(r.exit_code == 0);
         long events = first_capture(r.text, "events=([0-9]+)");
         long with_dur = first_capture(r.text, "with_dur=([0-9]+)");
@@ -103,7 +105,8 @@ TEST_SUITE("DFTracerRun") {
         REQUIRE(env.is_valid());
         REQUIRE(!create_pfw_gz(env, 40).empty());
 
-        const auto r = run_capture_stderr(run, {env.dir(), "--plugin", plugin});
+        const auto r = run_capture_stderr(
+            run, {dstd::String(env.dir().str()), "--plugin", plugin});
         CHECK(r.exit_code == 0);
 
         long total = 0;
@@ -135,12 +138,13 @@ TEST_SUITE("DFTracerRun") {
         dftu_utils_test::TestEnvironment env(40);
         REQUIRE(env.is_valid());
         REQUIRE(!create_pfw_gz(env, 40).empty());
-        dstd::String out_dir = env.dir() + "/out";
+        dstd::Path out_dir = env.dir() / "out";
         REQUIRE(dstd::fs::create_directories(out_dir).has_value());
-        dstd::String report = out_dir + "/report.jsonl.gz";
+        dstd::Path report = out_dir / "report.jsonl.gz";
 
         dftu_utils_test::ProcessResult r = run_capture_stderr(
-            run, {env.dir(), "--plugin", plugin, "--parg", "out=" + report});
+            run, {dstd::String(env.dir().str()), "--plugin", plugin, "--parg",
+                  "out=" + dstd::String(report.str())});
         CHECK(r.exit_code == 0);
         long lines = first_capture(r.text, "duration_report: lines=([0-9]+)");
         CHECK(lines >= 1);
@@ -179,7 +183,8 @@ TEST_SUITE("DFTracerRun") {
         REQUIRE(env.is_valid());
         REQUIRE(!create_pfw_gz(env, 50).empty());
 
-        const auto r = run_capture_stderr(run, {env.dir(), "--plugin", plugin});
+        const auto r = run_capture_stderr(
+            run, {dstd::String(env.dir().str()), "--plugin", plugin});
         CHECK(r.exit_code == 0);
         long matched = first_capture(r.text, "matched=([0-9]+)");
         long total = first_capture(r.text, "total=([0-9]+)");
@@ -209,8 +214,9 @@ TEST_SUITE("DFTracerRun") {
 
         // Consumer first on the command line: the fold order comes from the
         // declared provides/consumes, so the producer still runs first.
-        dftu_utils_test::ProcessResult r = run_capture_stderr(
-            run, {env.dir(), "--plugin", consumer, "--plugin", producer});
+        dftu_utils_test::ProcessResult r =
+            run_capture_stderr(run, {dstd::String(env.dir().str()), "--plugin",
+                                     consumer, "--plugin", producer});
         CHECK(r.exit_code == 0);
         CHECK(r.text.find("perbatch_consumer: WIRED") != dstd::String::npos);
         // Every generated event carries a duration, so the producer's summed
@@ -236,8 +242,8 @@ TEST_SUITE("DFTracerRun") {
         REQUIRE(env.is_valid());
         REQUIRE(!create_pfw_gz(env, 20).empty());
 
-        dftu_utils_test::ProcessResult r =
-            run_capture_stderr(run, {env.dir(), "--plugin", consumer});
+        dftu_utils_test::ProcessResult r = run_capture_stderr(
+            run, {dstd::String(env.dir().str()), "--plugin", consumer});
         CHECK(r.exit_code != 0);
         CHECK(r.text.find("com.example.perbatch_dur") != dstd::String::npos);
         CHECK(r.text.find("no loaded plugin provides") != dstd::String::npos);
@@ -265,8 +271,9 @@ TEST_SUITE("DFTracerRun") {
 
         // Consumer first on the command line: agg_result still finds the
         // producer's merged accumulator because the fold order is derived.
-        dftu_utils_test::ProcessResult r = run_capture_stderr(
-            run, {env.dir(), "--plugin", consumer, "--plugin", producer});
+        dftu_utils_test::ProcessResult r =
+            run_capture_stderr(run, {dstd::String(env.dir().str()), "--plugin",
+                                     consumer, "--plugin", producer});
         CHECK(r.exit_code == 0);
         CHECK(r.text.find("dur_stats_consumer: WIRED") != dstd::String::npos);
         // The merged count equals the whole-scan event count only if every
@@ -297,8 +304,8 @@ TEST_SUITE("DFTracerRun") {
         REQUIRE(env.is_valid());
         REQUIRE(!create_pfw_gz(env, 20).empty());
 
-        dftu_utils_test::ProcessResult r =
-            run_capture_stderr(run, {env.dir(), "--plugin", consumer});
+        dftu_utils_test::ProcessResult r = run_capture_stderr(
+            run, {dstd::String(env.dir().str()), "--plugin", consumer});
         CHECK(r.exit_code != 0);
         CHECK(r.text.find("com.example.dur_stats") != dstd::String::npos);
         CHECK(r.text.find("no loaded plugin provides") != dstd::String::npos);
@@ -387,7 +394,8 @@ TEST_SUITE("DFTracerRun") {
         REQUIRE(!create_pfw_gz(env, 10).empty());
 
         dftu_utils_test::ProcessResult r = run_capture_stderr(
-            run, {env.dir(), "--plugin", "/no/such/plugin.so"});
+            run,
+            {dstd::String(env.dir().str()), "--plugin", "/no/such/plugin.so"});
         CHECK(r.exit_code != 0);
     }
 }

@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -166,12 +167,12 @@ struct ViewPlan {
     /// Root holding the rollup cache store. Empty = the files' index root.
     /// Rollups are keyed by the plan signature, so a changed grain (files,
     /// filter, group_by, agg, bucket, range) recomputes instead of matching.
-    dstd::String rollup_root;
+    dstd::Path rollup_root;
 
     /// Directory holding materialized filtered-trace views, one subdir per
     /// view. Empty = the index root's `views`. Set to relocate MVs (a scratch
     /// dir) away from the dataset.
-    dstd::String views_root;
+    dstd::Path views_root;
 
     /// Persist this query's result as a materialized view (rollup) as a
     /// byproduct of answering it, so a later matching query reads it back.
@@ -222,21 +223,21 @@ struct ViewPlan {
     /// read. Every read of those indexes goes through them, so a refresh that
     /// commits later cannot show a view rows past its pin.
     dstd::Vector<dstd::Pair<
-        dstd::String,
+        dstd::Path,
         dstd::SharedPtr<const dftracer::utils::trace::index::Snapshot>>>
         index_snapshots;
 };
 
 /// The snapshot `plan` holds for `index_path`, else a new one.
 dstd::Result<dftracer::utils::trace::index::Snapshot> snapshot_of(
-    const ViewPlan& plan, dstd::StringView index_path);
+    const ViewPlan& plan, dstd::PathView index_path);
 
 /// The entry of @p snapshots for @p index_path, taken from @ref snapshot_of
 /// when not held yet. @p snapshots maps an index path to a snapshot.
 dstd::Result<const dftracer::utils::trace::index::Snapshot*> held_snapshot(
     const ViewPlan& plan,
     dstd::Map<dstd::String, dftracer::utils::trace::index::Snapshot>& snapshots,
-    dstd::StringView index_path);
+    dstd::PathView index_path);
 
 /// True when a file of `plan` has a pin (@ref ViewFile::pinned_c_end).
 bool has_pin(const ViewPlan& plan);

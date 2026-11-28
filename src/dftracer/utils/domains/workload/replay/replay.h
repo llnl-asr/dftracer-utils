@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -36,10 +37,10 @@ struct ReplayConfig {
     double timing_scale = 1.0;   ///< Scale timing (1.0 = original, 0.5 = 2x
                                  ///< faster, 2.0 = 2x slower)
     std::uint64_t start_time_offset = 0;  ///< Offset to add to all timestamps
-    dstd::String output_directory;  ///< Directory for creating files (empty =
-                                    ///< use original paths)
+    dstd::Path output_directory;  ///< Directory for creating files (empty =
+                                  ///< use original paths)
     std::size_t max_file_size =
-        1024 * 1024 * 100;          ///< Max file size to create (100MB default)
+        1024 * 1024 * 100;        ///< Max file size to create (100MB default)
 
     /// Function and category filters
     dstd::HashSet<dstd::String>
@@ -249,7 +250,7 @@ class ReplayEngine {
      * @param trace_file Path to trace file
      * @param config Replay configuration options
      */
-    ReplayEngine(dstd::StringView trace_file, ReplayConfig config);
+    ReplayEngine(dstd::PathView trace_file, ReplayConfig config);
 
     ~ReplayEngine();
 
@@ -259,15 +260,15 @@ class ReplayEngine {
      * @param index_file Optional path to index file
      * @return Replay results and statistics
      */
-    ReplayResult replay(dstd::StringView trace_file,
-                        dstd::StringView index_file = "");
+    ReplayResult replay(dstd::PathView trace_file,
+                        dstd::PathView index_file = {});
 
     /**
      * Replay traces from multiple files
      * @param trace_files Vector of trace file paths
      * @return Aggregated replay results
      */
-    ReplayResult replay(dstd::Span<const dstd::String> trace_files);
+    ReplayResult replay(dstd::Span<const dstd::Path> trace_files);
 
     /**
      * Replay traces using call tree structure
@@ -276,7 +277,7 @@ class ReplayEngine {
      * @param pattern File pattern (default: "*.pfw.gz")
      * @return Replay results with call tree statistics
      */
-    ReplayResult replay_with_call_tree(dstd::StringView trace_dir,
+    ReplayResult replay_with_call_tree(dstd::PathView trace_dir,
                                        dstd::StringView pattern = "*.pfw.gz");
 
     /**
@@ -284,7 +285,7 @@ class ReplayEngine {
      * TraceReader::read_json under the hood; each call yields one event. A
      * line that cannot be read yields its error and ends the stream.
      */
-    coro::AsyncGenerator<dstd::Result<Trace>> stream_traces(dstd::String file);
+    coro::AsyncGenerator<dstd::Result<Trace>> stream_traces(dstd::Path file);
 
     /**
      * Replay files in parallel, one lane per file, at most one file per
@@ -294,7 +295,7 @@ class ReplayEngine {
      * Returns the first read error of a file; `result` is then not merged.
      */
     coro::CoroTask<dstd::Result<void>> run_pipelined(
-        coro::Scope& scope, dstd::Vector<dstd::String> files,
+        coro::Scope& scope, dstd::Vector<dstd::Path> files,
         ReplayResult& result, std::size_t channel_capacity = 4096);
 
    private:
@@ -313,8 +314,8 @@ class ReplayEngine {
     Lane make_lane() const;
 
     /// replay(file) without resetting the max_events count.
-    ReplayResult replay_file_sync(dstd::StringView trace_file,
-                                  dstd::StringView index_file);
+    ReplayResult replay_file_sync(dstd::PathView trace_file,
+                                  dstd::PathView index_file);
 
     /**
      * Counts the event into the lane's result. Returns false when it is skipped
@@ -328,7 +329,7 @@ class ReplayEngine {
     void replay_one_trace(const Trace& trace, Lane& lane);
 
     coro::CoroTask<dstd::Result<void>> replay_file(
-        dstd::String file, Lane& lane, std::size_t channel_capacity);
+        dstd::Path file, Lane& lane, std::size_t channel_capacity);
 
     /**
      * Populate a Trace from a parsed JsonParser document.

@@ -2,8 +2,8 @@
 #ifndef DFTRACER_UTILS_FILEIO_FILE_HELPERS_H
 #define DFTRACER_UTILS_FILEIO_FILE_HELPERS_H
 
-#include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 
 #include <cstdint>
@@ -11,13 +11,13 @@
 
 namespace dftracer::utils::fileio {
 
-dstd::String get_logical_path(dstd::StringView path);
-time_t get_file_modification_time(dstd::CStringView file_path);
-std::uint64_t calculate_file_hash(dstd::CStringView file_path);
+dstd::String get_logical_path(dstd::PathView path);
+time_t get_file_modification_time(dstd::PathView file_path);
+std::uint64_t calculate_file_hash(dstd::PathView file_path);
 /// The same hash of an open file of `file_size` bytes.
 std::uint64_t calculate_file_hash(const dstd::File& file,
                                   std::uint64_t file_size);
-std::uint64_t file_size_bytes(dstd::CStringView path);
+std::uint64_t file_size_bytes(dstd::PathView path);
 }  // namespace dftracer::utils::fileio
 
 #endif  // DFTRACER_UTILS_FILEIO_FILE_HELPERS_H

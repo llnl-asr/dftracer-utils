@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -138,8 +139,8 @@ FileBuild begin_member_build(Index& index) {
 
 // Feeds three chunks through the registered extensions into a file build and
 // reads back what the build stored.
-PluginData build_three_chunks(Registered& reg, dstd::String& dir) {
-    auto opened = Index::open(dir + "/.dftindex");
+PluginData build_three_chunks(Registered& reg, dstd::PathView dir) {
+    auto opened = Index::open((dir / ".dftindex").str());
     REQUIRE(opened.has_value());
     auto build = begin_member_build(*opened);
 
@@ -174,8 +175,7 @@ PluginData build_three_chunks(Registered& reg, dstd::String& dir) {
 PluginData build_three_chunks_in_temp_dir(Registered& reg) {
     dftu_utils_test::TestEnvironment env;
     REQUIRE(env.is_valid());
-    dstd::String dir = env.dir();
-    return build_three_chunks(reg, dir);
+    return build_three_chunks(reg, env.dir());
 }
 
 void check_chunks_zero_and_two_stored(const PluginData& data) {
@@ -309,7 +309,7 @@ class ColumnBuilder final : public ExtensionBuilder {
             return common::make_error<"column refused">(
                 common::ErrorCode::Internal);
         Seen s;
-        s.path = dstd::String(name);
+        s.path = name;
         s.type = column.type();
         s.rows = column.length();
         s.nulls = column.null_count();
@@ -382,10 +382,10 @@ FoldEvent make_event(dftracer::utils::dstd::StringIntern& intern,
 // Feeds `chunks` (each a list of pieces of events) to a column extension and
 // returns what the build stored.
 PluginData build_columns(
-    ColumnLog& log, dstd::String& dir,
+    ColumnLog& log, dstd::PathView dir,
     dstd::Span<const dstd::Vector<dstd::Vector<FoldEvent>>> chunks,
     dftracer::utils::dstd::StringIntern& intern) {
-    auto opened = Index::open(dir + "/.dftindex");
+    auto opened = Index::open((dir / ".dftindex").str());
     REQUIRE(opened.has_value());
     auto build = begin_member_build(*opened);
 
@@ -415,8 +415,7 @@ PluginData build_columns_in(
     dftu_utils_test::TestEnvironment& env, ColumnLog& log,
     dstd::Span<const dstd::Vector<dstd::Vector<FoldEvent>>> chunks,
     dftracer::utils::dstd::StringIntern& intern) {
-    dstd::String dir = env.dir();
-    return build_columns(log, dir, chunks, intern);
+    return build_columns(log, env.dir(), chunks, intern);
 }
 
 dstd::Vector<dstd::Vector<dstd::Vector<FoldEvent>>> one_event_chunks(

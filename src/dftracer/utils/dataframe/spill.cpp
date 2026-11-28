@@ -716,16 +716,15 @@ Dir::~Dir() = default;
 
 int Dir::next_run() { return runs_.fetch_add(1); }
 
-void Dir::remove_run(dstd::CStringView path) const noexcept {
-    const auto size = dstd::fs::file_size(dstd::PathView(path));
+void Dir::remove_run(dstd::PathView path) const noexcept {
+    const auto size = dstd::fs::file_size(path);
     const std::uint64_t bytes = size.has_value() ? *size : 0;
-    const auto removed = dstd::fs::remove(dstd::PathView(path));
+    const auto removed = dstd::fs::remove(path);
     if (removed.has_value() && *removed && bytes) dir_.charge().release(bytes);
 }
 
-dstd::String Dir::run_path(int id) const {
-    return dstd::String(
-        (dir_.path().view() / dstd::fmt<"run_{}.bin">(id)).str());
+dstd::Path Dir::run_path(int id) const {
+    return dir_.path() / dstd::fmt<"run_{}.bin">(id);
 }
 
 namespace {
@@ -779,8 +778,7 @@ dstd::Result<Writer> Writer::open(dstd::CStringView path) {
     if (!os)
         return common::make_error<"spill: cannot open run file {}">(
             common::ErrorCode::Io, path);
-    Writer w(std::move(os),
-             common::ScopedSpillSubdir::charge_for(dstd::PathView(path)));
+    Writer w(std::move(os), common::ScopedSpillSubdir::charge_for(path));
     if (spill_compression_on(path)) w.codec_ = dstd::make_unique<Codec>();
     return w;
 }
@@ -897,7 +895,7 @@ dstd::Result<dstd::UniquePtr<Reader>> Reader::open(dstd::CStringView path) {
     if (!is)
         return common::make_error<"spill: cannot open run file {}">(
             common::ErrorCode::Io, path);
-    const auto sized = dstd::fs::file_size(dstd::PathView(path));
+    const auto sized = dstd::fs::file_size(path);
     if (!sized)
         return common::make_error<"spill: cannot stat run file {}">(
             common::ErrorCode::Io, path);
@@ -1072,7 +1070,7 @@ dstd::Result<void> write_agg_run(AggState& state, dstd::CStringView path) {
         return common::make_error<"agg spill: cannot open run {}">(
             common::ErrorCode::Io, path);
     const dstd::SharedPtr<common::SpillCharge> charge =
-        common::ScopedSpillSubdir::charge_for(dstd::PathView(path));
+        common::ScopedSpillSubdir::charge_for(path);
     const std::int64_t ng = agg_group_count(state);
     for (std::int64_t g = 0; g < ng; ++g) {
         const AggStatePtr one = agg_extract_group(state, g);
@@ -1104,7 +1102,7 @@ dstd::Result<dstd::UniquePtr<AggRunReader>> AggRunReader::open(
     if (!is)
         return common::make_error<"agg spill: cannot open run {}">(
             common::ErrorCode::Io, path);
-    const auto sized = dstd::fs::file_size(dstd::PathView(path));
+    const auto sized = dstd::fs::file_size(path);
     if (!sized)
         return common::make_error<"agg spill: cannot stat run {}">(
             common::ErrorCode::Io, path);

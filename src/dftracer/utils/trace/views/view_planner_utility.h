@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/store/types.h>
@@ -23,8 +24,8 @@ namespace dftracer::utils::trace::views {
 
 struct ViewPlannerInput {
     ViewDefinition view;
-    dstd::String file_path;
-    dstd::String index_path;  // `.dftindex` store path
+    dstd::Path file_path;
+    dstd::Path index_path;  // `.dftindex` store path
     std::size_t uncompressed_size = 0;
     std::size_t checkpoint_count = 0;
     dstd::Optional<dstd::Pair<double, double>> time_range;  // {begin, end}
@@ -37,8 +38,8 @@ struct ViewPlannerInput {
     const trace::index::Snapshot* snapshot = nullptr;
 
     ViewPlannerInput& with_view(const ViewDefinition& v);
-    ViewPlannerInput& with_file_path(dstd::StringView path);
-    ViewPlannerInput& with_index_path(dstd::StringView path);
+    ViewPlannerInput& with_file_path(dstd::Path path);
+    ViewPlannerInput& with_index_path(dstd::Path path);
     ViewPlannerInput& with_uncompressed_size(std::size_t s);
     ViewPlannerInput& with_checkpoint_count(std::size_t n);
     ViewPlannerInput& with_time_range(double begin, double end);

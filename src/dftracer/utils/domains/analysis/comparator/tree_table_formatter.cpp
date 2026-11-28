@@ -840,11 +840,12 @@ dstd::String TreeTableFormatter::render_json(
 
     out += "{";
     out += "\"baseline\":\"";
-    trace::internal::append_value(out,
-                                  escape_json_string(output.baseline_path));
+    trace::internal::append_value(
+        out, escape_json_string(output.baseline_path.str()));
     out += "\",";
     out += "\"variant\":\"";
-    trace::internal::append_value(out, escape_json_string(output.variant_path));
+    trace::internal::append_value(
+        out, escape_json_string(output.variant_path.str()));
     out += "\",";
     out += "\"baseline_meta\":";
     build_meta_json(out, output.baseline_meta);

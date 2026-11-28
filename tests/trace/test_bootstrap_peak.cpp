@@ -2,8 +2,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/dataframe/dataframe.h>
-#include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -61,10 +61,10 @@ dstd::String big_trace_text() {
 
 // Every file has the same text, so a run spends its time in the bootstrap and
 // not in making the input.
-dstd::String write_big_trace(dstd::CStringView dir, int n) {
+dstd::Path write_big_trace(dstd::PathView dir, int n) {
     static const dstd::String text = big_trace_text();
     return dftu_utils_test::write_gz_trace(
-        dstd::String(dir) + dstd::fmt<"/b{:04}.pfw.gz">(n), text);
+        dstd::PathView(dir) / dstd::fmt<"b{:04}.pfw.gz">(n), text);
 }
 
 // The most live bytes above the start that the memory manager reports each
@@ -116,7 +116,7 @@ BootstrapRun run_bootstrap(int files) {
 TEST_SUITE("BootstrapPeak") {
     TEST_CASE("the peak grows by a fixed budget for each extra worker") {
         dftu_utils_test::TestEnvironment env(10);
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         for (int i = 0; i < PEAK_FILES; ++i)
             files.push_back(write_big_trace(env.dir(), i));
 
@@ -126,12 +126,12 @@ TEST_SUITE("BootstrapPeak") {
         configure_default_runtime({.threads = FEW_WORKERS, .eager = true});
         const auto few_peak = peak_live([&] {
             few_df =
-                bootstrap_test::count_by_name(files, env.dir() + "/idx_few");
+                bootstrap_test::count_by_name(files, env.dir() / "idx_few");
         });
         configure_default_runtime({.threads = PEAK_WORKERS, .eager = true});
         const auto many_peak = peak_live([&] {
             many_df =
-                bootstrap_test::count_by_name(files, env.dir() + "/idx_many");
+                bootstrap_test::count_by_name(files, env.dir() / "idx_many");
         });
         trace::index::build::g_max_sink_bytes.store(limit);
         MESSAGE("peak live bytes: " << FEW_WORKERS << " workers " << few_peak
@@ -154,7 +154,7 @@ TEST_SUITE("BootstrapPeak") {
         const auto n = common::Env::get<int>(FILES_ENV);
         REQUIRE(n.has_value());
         dftu_utils_test::TestEnvironment env(10);
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         for (int i = 0; i < *n; ++i)
             files.push_back(write_big_trace(env.dir(), i));
         trace::index::build::g_max_sink_bytes.store(SINK_LIMIT);
@@ -163,7 +163,7 @@ TEST_SUITE("BootstrapPeak") {
         configure_default_runtime({.threads = PEAK_WORKERS, .eager = true});
         dataframe::DataFrame df;
         const auto peak = peak_live([&] {
-            df = bootstrap_test::count_by_name(files, env.dir() + "/idx");
+            df = bootstrap_test::count_by_name(files, env.dir() / "idx");
         });
         std::fprintf(stderr, "PEAK %zu EVENTS %lld\n", peak,
                      static_cast<long long>(total_of(df)));

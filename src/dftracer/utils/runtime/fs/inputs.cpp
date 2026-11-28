@@ -23,7 +23,7 @@ constexpr const char* ANY_DEPTH = "**";
 // One file an input names. A file of a path the user named has its stat
 // already; the others get one in a batch.
 struct Candidate {
-    dstd::String path;
+    dstd::Path path;
     std::uint64_t dev = 0;
     std::uint64_t ino = 0;
     bool known = false;
@@ -53,40 +53,38 @@ FindOptions scan_options(bool every_file) {
 }
 
 // The files below a directory, sorted by path, appended to `into`.
-coro::CoroTask<Done> scan_directory(coro::Scope& scope, dstd::String dir,
+coro::CoroTask<Done> scan_directory(coro::Scope& scope, dstd::Path dir,
                                     bool every_file,
-                                    dstd::Vector<dstd::String>& into) {
-    auto scanning =
-        find_all(scope, dstd::PathView(dir), scan_options(every_file));
+                                    dstd::Vector<dstd::Path>& into) {
+    auto scanning = find_all(scope, dir, scan_options(every_file));
     auto found = co_await std::move(scanning);
     if (!found) co_return Failure(found.error());
     for (auto& e : *found) {
         if (is_staging(e.path.view().filename())) continue;
-        into.emplace_back(e.path.str());
+        into.push_back(std::move(e.path));
     }
     co_return Done();
 }
 
 enum class Kind { Missing, Directory, File };
 
-Kind kind_of(dstd::StringView path, FileKind reported) {
+Kind kind_of(dstd::PathView path, FileKind reported) {
     if (reported == FileKind::Directory) return Kind::Directory;
     if (reported == FileKind::File) return Kind::File;
     if (reported == FileKind::Other) return Kind::Missing;
-    const dstd::PathView view(path);
-    const auto dir = dstd::fs::is_directory(view);
+    const auto dir = dstd::fs::is_directory(path);
     if (dir.has_value() && *dir) return Kind::Directory;
-    const auto file = dstd::fs::is_regular_file(view);
+    const auto file = dstd::fs::is_regular_file(path);
     return file.has_value() && *file ? Kind::File : Kind::Missing;
 }
 
 struct Step {
-    dstd::String dir;
+    dstd::Path dir;
     std::size_t at = 0;
 };
 
 // The files of every path that matches `pattern`, sorted by path.
-coro::CoroTask<dstd::Expected<dstd::Vector<dstd::String>, dstd::Error>>
+coro::CoroTask<dstd::Expected<dstd::Vector<dstd::Path>, dstd::Error>>
 expand_glob(coro::Scope& scope, dstd::String pattern) {
     dstd::Vector<dstd::String> parts;
     {
@@ -104,11 +102,10 @@ expand_glob(coro::Scope& scope, dstd::String pattern) {
     while (literal < parts.size() && !dstd::fs::has_glob_chars(parts[literal]))
         ++literal;
 
-    dstd::String root = rooted ? dstd::String("/") : dstd::String();
-    for (std::size_t i = 0; i < literal; ++i)
-        root = dstd::String((dstd::PathView(root) / parts[i]).str());
+    dstd::Path root = rooted ? dstd::Path("/") : dstd::Path();
+    for (std::size_t i = 0; i < literal; ++i) root /= parts[i];
 
-    dstd::Vector<dstd::String> matched;
+    dstd::Vector<dstd::Path> matched;
     dstd::Vector<Step> work;
     work.push_back(Step{std::move(root), literal});
     while (!work.empty()) {
@@ -117,8 +114,7 @@ expand_glob(coro::Scope& scope, dstd::String pattern) {
         const dstd::StringView part = parts[step.at];
         const bool last = step.at + 1 == parts.size();
         const bool every_depth = part == ANY_DEPTH;
-        const dstd::String where =
-            step.dir.empty() ? dstd::String(".") : step.dir;
+        const dstd::Path where = step.dir.empty() ? dstd::Path(".") : step.dir;
 
         if (every_depth && last) {
             if (kind_of(where, FileKind::Unknown) == Kind::Directory) {
@@ -131,8 +127,7 @@ expand_glob(coro::Scope& scope, dstd::String pattern) {
         if (every_depth) work.push_back(Step{step.dir, step.at + 1});
 
         if (!every_depth && !dstd::fs::has_glob_chars(part)) {
-            const dstd::String child =
-                dstd::String((dstd::PathView(step.dir) / part).str());
+            const dstd::Path child = step.dir / part;
             if (!last) {
                 work.push_back(Step{child, step.at + 1});
                 continue;
@@ -148,7 +143,7 @@ expand_glob(coro::Scope& scope, dstd::String pattern) {
             continue;
         }
 
-        auto listing = list_dir(dstd::PathView(where));
+        auto listing = list_dir(where);
         auto entries = co_await std::move(listing);
         // An unreadable or missing directory is left out, as in a scan.
         if (!entries) continue;
@@ -156,8 +151,7 @@ expand_glob(coro::Scope& scope, dstd::String pattern) {
             const dstd::StringView name = entry.path.view().filename();
             if (is_staging(name) || dstd::fs::match_name(".dftindex*", name))
                 continue;
-            const dstd::String child =
-                dstd::String((dstd::PathView(step.dir) / name).str());
+            const dstd::Path child = step.dir / name;
             if (every_depth) {
                 if (entry.kind == FileKind::Directory && !is_skipped(name))
                     work.push_back(Step{child, step.at});
@@ -177,8 +171,15 @@ expand_glob(coro::Scope& scope, dstd::String pattern) {
             }
         }
     }
-    std::sort(matched.begin(), matched.end());
-    matched.erase(std::unique(matched.begin(), matched.end()), matched.end());
+    const auto by_path = [](const dstd::Path& a, const dstd::Path& b) {
+        return a.str() < b.str();
+    };
+    const auto same_path = [](const dstd::Path& a, const dstd::Path& b) {
+        return a.str() == b.str();
+    };
+    std::sort(matched.begin(), matched.end(), by_path);
+    matched.erase(std::unique(matched.begin(), matched.end(), same_path),
+                  matched.end());
     co_return matched;
 }
 
@@ -194,14 +195,15 @@ coro::CoroTask<dstd::Expected<ExpandedInputs, dstd::Error>> expand_inputs(
         if (found ||
             (!wildcard && !stat.error().is(dstd::Condition::NotFound))) {
             if (found && stat->kind == FileKind::Directory) {
-                dstd::Vector<dstd::String> files;
-                auto scanned = scan_directory(scope, input, false, files);
+                dstd::Vector<dstd::Path> files;
+                auto scanned =
+                    scan_directory(scope, dstd::Path(input), false, files);
                 auto done = co_await std::move(scanned);
                 if (!done) co_return Failure(done.error());
                 for (auto& path : files)
                     candidates.push_back(Candidate{std::move(path)});
             } else {
-                Candidate one{input};
+                Candidate one{dstd::Path(input)};
                 if (found) {
                     one.dev = stat->dev;
                     one.ino = stat->ino;
@@ -212,7 +214,7 @@ coro::CoroTask<dstd::Expected<ExpandedInputs, dstd::Error>> expand_inputs(
             continue;
         }
         if (!wildcard) {
-            Candidate gone{input};
+            Candidate gone{dstd::Path(input)};
             gone.missing = true;
             candidates.push_back(std::move(gone));
             continue;
@@ -232,7 +234,7 @@ coro::CoroTask<dstd::Expected<ExpandedInputs, dstd::Error>> expand_inputs(
     if (check_overlap) {
         dstd::Vector<dstd::Path> unknown;
         for (const Candidate& c : candidates)
-            if (!c.known && !c.missing) unknown.emplace_back(c.path);
+            if (!c.known && !c.missing) unknown.push_back(c.path);
         auto statting = stat_many(
             dstd::Span<const dstd::Path>(unknown.data(), unknown.size()));
         auto stats = co_await std::move(statting);
@@ -250,15 +252,15 @@ coro::CoroTask<dstd::Expected<ExpandedInputs, dstd::Error>> expand_inputs(
     dstd::HashSet<dstd::String> seen;
     for (Candidate& c : candidates) {
         if (c.missing) {
-            if (seen.insert(c.path).second) {
+            if (seen.insert(dstd::String(c.path.str())).second) {
                 out.missing.push_back(c.path);
                 out.files.push_back(std::move(c.path));
             }
             continue;
         }
         if (check_overlap) {
-            dstd::String key =
-                c.known ? dstd::fmt<"{}:{}">(c.dev, c.ino) : c.path;
+            dstd::String key = c.known ? dstd::fmt<"{}:{}">(c.dev, c.ino)
+                                       : dstd::String(c.path.str());
             if (!seen.insert(std::move(key)).second) continue;
         }
         out.files.push_back(std::move(c.path));

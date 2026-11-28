@@ -14,9 +14,9 @@ namespace dftracer::utils::fileio::detail {
 /// Removes the partial output and reports the cause as a Compression error
 /// with the format `Msg`, which takes the cause message.
 template <dstd::FixedString Msg>
-dstd::Unexpected<dstd::Error> fail_and_remove(dstd::StringView output_path,
+dstd::Unexpected<dstd::Error> fail_and_remove(dstd::PathView output_path,
                                               const dstd::Error& cause) {
-    dstd::fs::remove(dstd::PathView(output_path)).discard();
+    dstd::fs::remove(output_path).discard();
     return common::make_error<Msg>(common::ErrorCode::Compression,
                                    cause.message());
 }
@@ -24,14 +24,14 @@ dstd::Unexpected<dstd::Error> fail_and_remove(dstd::StringView output_path,
 /// The error for an input file that cannot be checked or is missing, else
 /// nothing. A failed check removes the partial output like fail_and_remove.
 template <dstd::FixedString Msg>
-dstd::Optional<dstd::Error> missing_input_error(dstd::StringView input_path,
-                                                dstd::StringView output_path) {
-    const auto found = dstd::fs::exists(dstd::PathView(input_path));
+dstd::Optional<dstd::Error> missing_input_error(dstd::PathView input_path,
+                                                dstd::PathView output_path) {
+    const auto found = dstd::fs::exists(input_path);
     if (!found.has_value())
         return fail_and_remove<Msg>(output_path, found.error()).error();
     if (*found) return dstd::nullopt;
     return common::make_error<"Input file does not exist: {}">(
-               common::ErrorCode::NotFound, input_path)
+               common::ErrorCode::NotFound, input_path.str())
         .error();
 }
 

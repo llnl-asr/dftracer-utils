@@ -39,7 +39,7 @@ TEST_SUITE("FileCompressor") {
         const fileio_test::ScratchDir dir("dftracer_test_compressor");
 
         SUBCASE("Compress small text file") {
-            dstd::String test_file = dir.file("test_compress.txt");
+            dstd::Path test_file = dir.file("test_compress.txt");
             dstd::String expected_output = dstd::fmt<"{}.gz">(test_file);
 
             dstd::String ofs;
@@ -52,9 +52,9 @@ TEST_SUITE("FileCompressor") {
 
             auto original_size = dstd::fs::file_size(test_file).value();
 
-            auto result =
-                compress_file(FileCompressionUtilityInput::from_file(test_file)
-                                  .with_compression_level(6));
+            auto result = compress_file(
+                FileCompressionUtilityInput::from_file(dstd::Path(test_file))
+                    .with_compression_level(6));
 
             REQUIRE(result.has_value());
             CHECK(result->input_path == test_file);
@@ -68,7 +68,7 @@ TEST_SUITE("FileCompressor") {
         }
 
         SUBCASE("File without a final newline") {
-            dstd::String test_file = dir.file("no_newline.txt");
+            dstd::Path test_file = dir.file("no_newline.txt");
             dstd::String content;
             for (int i = 0; i < 500; ++i) {
                 content += dstd::fmt<"line {} of the file\n">(i);
@@ -80,9 +80,9 @@ TEST_SUITE("FileCompressor") {
                 write(test_file, ofs);
             }
 
-            auto result =
-                compress_file(FileCompressionUtilityInput::from_file(test_file)
-                                  .with_member_size(1000));
+            auto result = compress_file(
+                FileCompressionUtilityInput::from_file(dstd::Path(test_file))
+                    .with_member_size(1000));
             REQUIRE(result.has_value());
 
             gzFile g = gzopen(result->output_path.c_str(), "rb");
@@ -97,14 +97,14 @@ TEST_SUITE("FileCompressor") {
         }
 
         SUBCASE("Compress with custom output path") {
-            dstd::String test_file = dir.file("test_input.txt");
-            dstd::String custom_output = dir.file("custom_output.gz");
+            dstd::Path test_file = dir.file("test_input.txt");
+            dstd::Path custom_output = dir.file("custom_output.gz");
 
             write(test_file, "Test content for custom output path\n");
 
             auto result = compress_file(
-                FileCompressionUtilityInput::from_file(test_file).with_output(
-                    custom_output));
+                FileCompressionUtilityInput::from_file(dstd::Path(test_file))
+                    .with_output(custom_output));
 
             check_written_to(result, custom_output);
         }
@@ -114,7 +114,7 @@ TEST_SUITE("FileCompressor") {
         const fileio_test::ScratchDir dir("dftracer_test_compressor");
 
         SUBCASE("Different compression levels") {
-            dstd::String test_file = dir.file("test_levels.txt");
+            dstd::Path test_file = dir.file("test_levels.txt");
 
             dstd::String ofs;
             for (int i = 0; i < 1000; ++i) {
@@ -122,13 +122,13 @@ TEST_SUITE("FileCompressor") {
             }
             write(test_file, ofs);
 
-            auto [result1, result9] =
-                compress_pair(FileCompressionUtilityInput::from_file(test_file)
-                                  .with_output(dir.file("level1.gz"))
-                                  .with_compression_level(1),
-                              FileCompressionUtilityInput::from_file(test_file)
-                                  .with_output(dir.file("level9.gz"))
-                                  .with_compression_level(9));
+            auto [result1, result9] = compress_pair(
+                FileCompressionUtilityInput::from_file(dstd::Path(test_file))
+                    .with_output(dir.file("level1.gz"))
+                    .with_compression_level(1),
+                FileCompressionUtilityInput::from_file(dstd::Path(test_file))
+                    .with_output(dir.file("level9.gz"))
+                    .with_compression_level(9));
 
             REQUIRE(result1.has_value());
             REQUIRE(result9.has_value());
@@ -140,7 +140,7 @@ TEST_SUITE("FileCompressor") {
         const fileio_test::ScratchDir dir("dftracer_test_compressor");
 
         SUBCASE("Compress file with different chunk sizes") {
-            dstd::String test_file = dir.file("test_chunks.txt");
+            dstd::Path test_file = dir.file("test_chunks.txt");
 
             dstd::String ofs;
             std::random_device rd;
@@ -155,13 +155,13 @@ TEST_SUITE("FileCompressor") {
             }
             write(test_file, ofs);
 
-            auto [result_small, result_large] =
-                compress_pair(FileCompressionUtilityInput::from_file(test_file)
-                                  .with_output(dir.file("small_chunks.gz"))
-                                  .with_member_size(1024),
-                              FileCompressionUtilityInput::from_file(test_file)
-                                  .with_output(dir.file("large_chunks.gz"))
-                                  .with_member_size(64 * 1024));
+            auto [result_small, result_large] = compress_pair(
+                FileCompressionUtilityInput::from_file(dstd::Path(test_file))
+                    .with_output(dir.file("small_chunks.gz"))
+                    .with_member_size(1024),
+                FileCompressionUtilityInput::from_file(dstd::Path(test_file))
+                    .with_output(dir.file("large_chunks.gz"))
+                    .with_member_size(64 * 1024));
 
             REQUIRE(result_small.has_value());
             REQUIRE(result_large.has_value());
@@ -185,8 +185,9 @@ TEST_SUITE("FileCompressor") {
         SUBCASE("Non-existent input file") {
             FileCompressorUtility compressor;
 
-            dstd::String non_existent = dir.file("non_existent.txt");
-            auto input = FileCompressionUtilityInput::from_file(non_existent);
+            dstd::Path non_existent = dir.file("non_existent.txt");
+            auto input = FileCompressionUtilityInput::from_file(
+                dstd::Path(non_existent));
             auto result = compressor(input).get();
 
             check_missing_input(result);
@@ -194,13 +195,13 @@ TEST_SUITE("FileCompressor") {
         }
 
         SUBCASE("Empty file") {
-            dstd::String test_file = dir.file("empty.txt");
+            dstd::Path test_file = dir.file("empty.txt");
             dstd::String output_file = dstd::fmt<"{}.gz">(test_file);
 
             write(test_file, "");
 
             auto result = compress_file(
-                FileCompressionUtilityInput::from_file(test_file));
+                FileCompressionUtilityInput::from_file(dstd::Path(test_file)));
 
             REQUIRE(result.has_value());
             CHECK(result->original_size == 0);
@@ -209,13 +210,13 @@ TEST_SUITE("FileCompressor") {
         }
 
         SUBCASE("Invalid compression level") {
-            dstd::String test_file = dir.file("test.txt");
+            dstd::Path test_file = dir.file("test.txt");
 
             write(test_file, "Test content");
 
-            auto result =
-                compress_file(FileCompressionUtilityInput::from_file(test_file)
-                                  .with_compression_level(100));
+            auto result = compress_file(
+                FileCompressionUtilityInput::from_file(dstd::Path(test_file))
+                    .with_compression_level(100));
 
             if (result.has_value()) {
                 CHECK(dstd::fs::exists(dstd::fmt<"{}.gz">(test_file)).value());
@@ -227,7 +228,7 @@ TEST_SUITE("FileCompressor") {
         const fileio_test::ScratchDir dir("dftracer_test_compressor");
 
         SUBCASE("Compress binary data") {
-            dstd::String test_file = dir.file("binary.dat");
+            dstd::Path test_file = dir.file("binary.dat");
             dstd::String output_file = dstd::fmt<"{}.gz">(test_file);
 
             dstd::String ofs;
@@ -243,7 +244,7 @@ TEST_SUITE("FileCompressor") {
             write(test_file, ofs);
 
             auto result = compress_file(
-                FileCompressionUtilityInput::from_file(test_file));
+                FileCompressionUtilityInput::from_file(dstd::Path(test_file)));
 
             REQUIRE(result.has_value());
             CHECK(result->original_size == data.size());

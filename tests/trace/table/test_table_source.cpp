@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
@@ -128,7 +129,7 @@ dstd::String gz_lines(dstd::StringView text, std::size_t member_bytes) {
     return gz_lines_named(text, member_bytes, SIZE_MAX);
 }
 
-void put(dstd::StringView path, dstd::StringView text) {
+void put(dstd::PathView path, dstd::StringView text) {
     REQUIRE(dstd::fs::write_file(path, text).has_value());
 }
 
@@ -153,13 +154,14 @@ dstd::String read_all_slabs(
 dstd::Result<dstd::Optional<dstd::SharedPtr<const dataframe::Source>>> open(
     dstd::Span<const dstd::String> paths) {
     dstd::Vector<TableInput> inputs;
-    for (const dstd::String& p : paths) inputs.push_back(TableInput{p, {}});
+    for (const dstd::String& p : paths)
+        inputs.push_back(TableInput{dstd::Path(p), {}});
     return open_table_inputs(
         dstd::Span<const TableInput>(inputs.data(), inputs.size()));
 }
 
-dstd::SharedPtr<const dataframe::Source> open_one(dstd::StringView path) {
-    const dstd::String p(path);
+dstd::SharedPtr<const dataframe::Source> open_one(dstd::PathView path) {
+    const dstd::String p(path.str());
     auto opened = open(dstd::Span<const dstd::String>(&p, 1));
     const dstd::String why =
         opened ? dstd::String() : dstd::String(opened.error().message());
@@ -201,21 +203,22 @@ void check_numbered_rows(const DataFrame& frame, std::size_t n) {
 TEST_SUITE("trace::table source") {
     TEST_CASE("a table is detected by line 1, a trace is not") {
         TestEnvironment env(0);
-        const dstd::String table = env.dir() + "/a.pfw";
-        const dstd::String trace = env.dir() + "/b.pfw";
+        const dstd::Path table = env.dir() / "a.pfw";
+        const dstd::Path trace = env.dir() / "b.pfw";
         put(table, table_text(edge_rows(), 6));
         put(trace,
             "[\n{\"name\":\"n\",\"cat\":\"c\",\"pid\":1,\"tid\":1,\"ts\":1,"
             "\"dur\":1,\"ph\":\"X\"}\n");
-        const dstd::String one[] = {table};
+        const dstd::String one[] = {dstd::String(table.str())};
         auto opened = open(one);
         REQUIRE(opened.has_value());
         CHECK(opened->has_value());
-        const dstd::String two[] = {trace};
+        const dstd::String two[] = {dstd::String(trace.str())};
         auto none = open(two);
         REQUIRE(none.has_value());
         CHECK_FALSE(none->has_value());
-        const dstd::String gone[] = {env.dir() + "/missing.pfw"};
+        const dstd::String gone[] = {
+            dstd::String((env.dir() / "missing.pfw").str())};
         auto missing = open(gone);
         REQUIRE(missing.has_value());
         CHECK_FALSE(missing->has_value());
@@ -224,65 +227,67 @@ TEST_SUITE("trace::table source") {
     TEST_CASE("a gzip table is detected from its first member only") {
         TestEnvironment env(0);
         dstd::String text = table_text(edge_rows(), 6);
-        const dstd::String path = env.dir() + "/a.pfw.gz";
+        const dstd::Path path = env.dir() / "a.pfw.gz";
         put(path, gz(text, 64));
         auto source = open_one(path);
         CHECK(table_headers(*source).size() == 1);
-        CHECK(table_paths(*source)[0] == path);
+        CHECK(table_paths(*source)[0] == path.str());
     }
 
     TEST_CASE("a line 1 that claims the format and is wrong is an error") {
         TestEnvironment env(0);
-        const dstd::String bad_version = env.dir() + "/v.pfw";
+        const dstd::Path bad_version = env.dir() / "v.pfw";
         put(bad_version, header_line(header_args(0, "2")));
-        const dstd::String not_phase_four = env.dir() + "/p.pfw";
+        const dstd::Path not_phase_four = env.dir() / "p.pfw";
         put(not_phase_four, "{\"name\":\"dftu.table\",\"ph\":3,\"args\":" +
                                 header_args(0) + "}\n");
-        const dstd::String cut = env.dir() + "/c.pfw";
+        const dstd::Path cut = env.dir() / "c.pfw";
         put(cut, "{\"name\":\"dftu.table\",\"ph\":4,\"args\":{\"format\":");
-        const dstd::String no_fields = env.dir() + "/n.pfw";
+        const dstd::Path no_fields = env.dir() / "n.pfw";
         put(no_fields,
             "{\"name\":\"dftu.table\",\"ph\":4,\"args\":{\"format\":"
             "\"dftu.table\",\"format_version\":1}}\n");
-        for (const dstd::String* p :
+        for (const dstd::Path* p :
              {&bad_version, &not_phase_four, &cut, &no_fields}) {
-            auto opened = open(dstd::Span<const dstd::String>(p, 1));
+            const dstd::String one(p->str());
+            auto opened = open(dstd::Span<const dstd::String>(&one, 1));
             CHECK_FALSE(opened.has_value());
         }
     }
 
     TEST_CASE("tables and traces together raise and name one of each") {
         TestEnvironment env(0);
-        const dstd::String table = env.dir() + "/a.pfw";
-        const dstd::String trace = env.dir() + "/b.pfw";
+        const dstd::Path table = env.dir() / "a.pfw";
+        const dstd::Path trace = env.dir() / "b.pfw";
         put(table, table_text(edge_rows(), 6));
         put(trace, "[\n{\"name\":\"n\",\"ph\":\"X\",\"ts\":1}\n");
-        const dstd::String both[] = {table, trace};
+        const dstd::String both[] = {dstd::String(table.str()),
+                                     dstd::String(trace.str())};
         auto opened = open(both);
         REQUIRE_FALSE(opened.has_value());
         const dstd::String message(opened.error().message());
-        CHECK(message.find(table) != dstd::String::npos);
-        CHECK(message.find(trace) != dstd::String::npos);
+        CHECK(message.find(dstd::String(table.str())) != dstd::String::npos);
+        CHECK(message.find(dstd::String(trace.str())) != dstd::String::npos);
     }
 
     TEST_CASE("tables among traces are flagged, tables alone are not") {
         TestEnvironment env(0);
-        const dstd::String table = env.dir() + "/a.pfw.gz";
-        const dstd::String trace = env.dir() + "/b.pfw";
-        const dstd::String bad = env.dir() + "/c.pfw";
+        const dstd::Path table = env.dir() / "a.pfw.gz";
+        const dstd::Path trace = env.dir() / "b.pfw";
+        const dstd::Path bad = env.dir() / "c.pfw";
         put(table, gz(table_text(edge_rows(), 6), 64));
         put(trace, "[\n{\"name\":\"n\",\"ph\":\"X\",\"ts\":1}\n");
         put(bad, header_line(header_args(0, "2")));
-        const dstd::StringView mixed[] = {trace, table, table};
+        const dstd::PathView mixed[] = {trace.str(), table.str(), table.str()};
         auto flags = tables_among_traces(mixed);
         REQUIRE(flags.has_value());
         CHECK(*flags == dstd::Vector<std::uint8_t>{0, 1, 1});
-        const dstd::StringView alone[] = {table, table};
+        const dstd::PathView alone[] = {table.str(), table.str()};
         auto none = tables_among_traces(alone);
         REQUIRE(none.has_value());
         CHECK(*none == dstd::Vector<std::uint8_t>{0, 0});
         CHECK(tables_among_traces({})->empty());
-        const dstd::StringView broken[] = {trace, bad};
+        const dstd::PathView broken[] = {trace.str(), bad.str()};
         CHECK_FALSE(tables_among_traces(broken).has_value());
     }
 
@@ -294,11 +299,11 @@ TEST_SUITE("trace::table source") {
             rows += row(static_cast<std::int64_t>(i), dstd::fmt<"{}.5">(i % 97),
                         "\"text of a row\"");
         const dstd::String text = table_text(rows, n);
-        const dstd::String inside = env.dir() + "/inside.pfw.gz";
-        const dstd::String at_ends = env.dir() + "/ends.pfw.gz";
+        const dstd::Path inside = env.dir() / "inside.pfw.gz";
+        const dstd::Path at_ends = env.dir() / "ends.pfw.gz";
         put(inside, gz(text, 50000));
         put(at_ends, gz_lines(text, 50000));
-        for (const dstd::String* path : {&inside, &at_ends}) {
+        for (const dstd::Path* path : {&inside, &at_ends}) {
             auto source = open_one(*path);
             reset_read_counters();
             DataFrame one = collect(dataframe::LazyFrame::scan(source));
@@ -327,9 +332,9 @@ TEST_SUITE("trace::table source") {
         for (std::size_t i = 0; i < n; ++i)
             rows += row(static_cast<std::int64_t>(i), "0.5", "\"x\"");
         rows.pop_back();
-        const dstd::String cut_end = env.dir() + "/cut.pfw.gz";
+        const dstd::Path cut_end = env.dir() / "cut.pfw.gz";
         put(cut_end, gz(table_text(rows, n), 40000));
-        const dstd::String empty = env.dir() + "/empty.pfw.gz";
+        const dstd::Path empty = env.dir() / "empty.pfw.gz";
         put(empty, gz(table_text("", 0), 40000));
         auto cut_source = open_one(cut_end);
         DataFrame all = collect_slabs(cut_source);
@@ -352,14 +357,14 @@ TEST_SUITE("trace::table source") {
                     dstd::fmt<"\"r{}\"">(i * 7919 % 100003));
         const dstd::String text = table_text(rows, n);
         REQUIRE(text.size() > (std::size_t{8} << 20));
-        const dstd::String members = env.dir() + "/members.pfw.gz";
-        const dstd::String one = env.dir() + "/one.pfw.gz";
-        const dstd::String plain = env.dir() + "/plain.pfw";
+        const dstd::Path members = env.dir() / "members.pfw.gz";
+        const dstd::Path one = env.dir() / "one.pfw.gz";
+        const dstd::Path plain = env.dir() / "plain.pfw";
         put(members, gz_lines(text, 64u << 10));
         put(one, gz(text, text.size()));
         put(plain, text);
-        for (const dstd::String* path : {&members, &one, &plain}) {
-            CAPTURE(*path);
+        for (const dstd::Path* path : {&members, &one, &plain}) {
+            CAPTURE(path->str());
             auto source = open_one(*path);
             reset_read_counters();
             DataFrame got = collect_slabs(source);
@@ -385,7 +390,7 @@ TEST_SUITE("trace::table source") {
         for (std::size_t i = 0; i < 40000; ++i)
             text += row(static_cast<std::int64_t>(i), "0.5",
                         dstd::fmt<"\"v{}\"">(i * 31 % 977));
-        const dstd::String path = env.dir() + "/one_named.pfw.gz";
+        const dstd::Path path = env.dir() / "one_named.pfw.gz";
         put(path, gz_lines_named(text, 32u << 10, 5, 6));
         trace::table::detail::InflateStats stats;
         const dstd::String got = read_all_slabs(path, &stats);
@@ -402,7 +407,7 @@ TEST_SUITE("trace::table source") {
             head += row(static_cast<std::int64_t>(i), "0.5", "\"a\"");
         for (std::size_t i = 100; i < 200; ++i)
             rest += row(static_cast<std::int64_t>(i), "0.5", "\"b\"");
-        const dstd::String path = env.dir() + "/empty_member.pfw.gz";
+        const dstd::Path path = env.dir() / "empty_member.pfw.gz";
         fileio::compress::GzipMemberCompressor comp(6);
         auto empty = comp.compress_member("", 0);
         REQUIRE(empty.has_value());
@@ -419,13 +424,13 @@ TEST_SUITE("trace::table source") {
         const dstd::String line = row(1, "0.5", "\"same text in every row\"");
         dstd::String text;
         while (text.size() < (std::size_t{70} << 20)) text += line;
-        const dstd::String path = env.dir() + "/huge_member.pfw.gz";
+        const dstd::Path path = env.dir() / "huge_member.pfw.gz";
         // A small member first, so the big one is not the first held.
         const std::size_t small = line.size() * 10;
         put(path,
             gz(dstd::StringView(text).substr(0, small), small) +
                 gz(dstd::StringView(text).substr(small), text.size() - small));
-        auto file = dstd::File::open(dstd::PathView(path), {});
+        auto file = dstd::File::open(path, {});
         REQUIRE(file.has_value());
         auto size = file->size();
         REQUIRE(size.has_value());
@@ -452,7 +457,7 @@ TEST_SUITE("trace::table source") {
     TEST_CASE(
         "a table with no columns still counts its rows in a direct read") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/no_columns.pfw";
+        const dstd::Path path = env.dir() / "no_columns.pfw";
         dstd::String text = header_line(
             "{\"format\":\"dftu.table\",\"format_version\":1,\"table\":\"t\","
             "\"nrows\":3,\"index\":[],"
@@ -476,7 +481,7 @@ TEST_SUITE("trace::table source") {
         for (std::size_t i = 0; i < n; ++i)
             rows += row(static_cast<std::int64_t>(i), "0.5",
                         dstd::fmt<"\"{}\"">(dstd::StringView(same)));
-        const dstd::String path = env.dir() + "/named.pfw.gz";
+        const dstd::Path path = env.dir() / "named.pfw.gz";
         put(path, gz_lines_named(table_text(rows, n), 256u << 10, 6));
         auto source = open_one(path);
         DataFrame all = collect_slabs(source);
@@ -491,7 +496,7 @@ TEST_SUITE("trace::table source") {
             rows += i == 25000
                         ? row(static_cast<std::int64_t>(i), "\"no\"", "\"x\"")
                         : row(static_cast<std::int64_t>(i), "0.5", "\"x\"");
-        const dstd::String path = env.dir() + "/bad.pfw.gz";
+        const dstd::Path path = env.dir() / "bad.pfw.gz";
         put(path, gz_lines(table_text(rows, n), 40000));
         auto source = open_one(path);
         const auto message = [&](std::uint64_t budget) {
@@ -508,49 +513,51 @@ TEST_SUITE("trace::table source") {
 
     TEST_CASE("parts must agree on their fields before any row is read") {
         TestEnvironment env(0);
-        const dstd::String a = env.dir() + "/a.pfw";
-        const dstd::String b = env.dir() + "/b.pfw";
+        const dstd::Path a = env.dir() / "a.pfw";
+        const dstd::Path b = env.dir() / "b.pfw";
         put(a, table_text(edge_rows(), 6));
         put(b, header_line(header_args(0, "1", "float64")));
-        const dstd::String both[] = {a, b};
+        const dstd::String both[] = {dstd::String(a.str()),
+                                     dstd::String(b.str())};
         CHECK_FALSE(open(both).has_value());
-        const dstd::String extra = env.dir() + "/c.pfw";
+        const dstd::Path extra = env.dir() / "c.pfw";
         put(extra,
             header_line(header_args(0, "1", "int64",
                                     ",{\"name\":\"z\",\"dtype\":\"int64\"}")));
-        const dstd::String more[] = {a, extra};
+        const dstd::String more[] = {dstd::String(a.str()),
+                                     dstd::String(extra.str())};
         CHECK_FALSE(open(more).has_value());
     }
 
     TEST_CASE("parts read in part-number order, folders in list order") {
         TestEnvironment env(0);
-        REQUIRE(dstd::fs::create_directories(env.dir() + "/x").has_value());
-        REQUIRE(dstd::fs::create_directories(env.dir() + "/y").has_value());
+        REQUIRE(dstd::fs::create_directories(env.dir() / "x").has_value());
+        REQUIRE(dstd::fs::create_directories(env.dir() / "y").has_value());
         dstd::Vector<dstd::String> paths;
         for (const char* name : {"x/part-10.pfw", "x/part-2.pfw",
                                  "y/part-1.pfw", "x/part-1.pfw"}) {
-            const dstd::String p = env.dir() + "/" + name;
+            const dstd::Path p = env.dir() / name;
             put(p, table_text(row(1, "1.0", "\"a\""), 1));
-            paths.push_back(p);
+            paths.push_back(dstd::String(p.str()));
         }
         auto opened = open(paths);
         REQUIRE(opened.has_value());
         const auto got = table_paths(***opened);
         REQUIRE(got.size() == 4);
-        CHECK(got[0] == env.dir() + "/x/part-1.pfw");
-        CHECK(got[1] == env.dir() + "/x/part-2.pfw");
-        CHECK(got[2] == env.dir() + "/x/part-10.pfw");
-        CHECK(got[3] == env.dir() + "/y/part-1.pfw");
+        CHECK(got[0] == (env.dir() / "x" / "part-1.pfw").str());
+        CHECK(got[1] == (env.dir() / "x" / "part-2.pfw").str());
+        CHECK(got[2] == (env.dir() / "x" / "part-10.pfw").str());
+        CHECK(got[3] == (env.dir() / "y" / "part-1.pfw").str());
     }
 
     TEST_CASE("a filter reads in batches and keeps the full predicate") {
         TestEnvironment env(0);
         const dstd::String text = table_text(edge_rows(), 6);
-        const dstd::String plain = env.dir() + "/a.pfw";
-        const dstd::String zipped = env.dir() + "/a.pfw.gz";
+        const dstd::Path plain = env.dir() / "a.pfw";
+        const dstd::Path zipped = env.dir() / "a.pfw.gz";
         put(plain, text);
         put(zipped, gz(text, 200));
-        for (const dstd::String& path : {plain, zipped}) {
+        for (const dstd::Path& path : {plain, zipped}) {
             auto source = open_one(path);
             reset_read_counters();
             DataFrame all = collect(dataframe::LazyFrame::scan(source));
@@ -579,7 +586,7 @@ TEST_SUITE("trace::table source") {
         dstd::String text = header_line(header_args(2));
         text += row(1, "1.0", "\"a\"");
         text += row(2, "2.0", "5");
-        const dstd::String path = env.dir() + "/a.pfw";
+        const dstd::Path path = env.dir() / "a.pfw";
         put(path, text);
         auto source = open_one(path);
         DataFrame picked = collect(dataframe::LazyFrame::scan(source).select(
@@ -593,7 +600,7 @@ TEST_SUITE("trace::table source") {
 
     TEST_CASE("a header that counts the wrong rows is an error") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/a.pfw";
+        const dstd::Path path = env.dir() / "a.pfw";
         put(path, table_text(edge_rows(), 5));
         auto source = open_one(path);
         auto done = default_runtime().block_on(
@@ -622,19 +629,19 @@ TEST_SUITE("trace::table source") {
             if (member.size() >= 32768) flush();
         }
         if (!member.empty()) flush();
-        const dstd::String indexed = env.dir() + "/idx.pfw.gz";
-        const dstd::String plain_dir = env.dir() + "/plain";
+        const dstd::Path indexed = env.dir() / "idx.pfw.gz";
+        const dstd::Path plain_dir = env.dir() / "plain";
         REQUIRE(dstd::fs::create_directories(plain_dir).has_value());
-        const dstd::String plain = plain_dir + "/idx.pfw.gz";
+        const dstd::Path plain = plain_dir / "idx.pfw.gz";
         put(indexed, zipped);
         put(plain, zipped);
-        const dstd::String index_dir = env.dir() + "/index";
+        const dstd::Path index_dir = env.dir() / "index";
         REQUIRE(dftu_utils_test::build_index(indexed, index_dir, 32768));
-        const dstd::String index_path = dstd::String(
-            trace::internal::determine_index_path(indexed, index_dir));
+        const dstd::Path index_path =
+            trace::internal::determine_index_path(indexed, index_dir.str());
 
         const dstd::Vector<TableInput> with_index{
-            TableInput{indexed, index_path}};
+            TableInput{indexed, dstd::Path(index_path)}};
         auto indexed_open = open_table_inputs(
             dstd::Span<const TableInput>(with_index.data(), with_index.size()));
         REQUIRE(indexed_open.has_value());
@@ -678,12 +685,12 @@ TEST_SUITE("trace::table source") {
         TestEnvironment env(0);
         dstd::String text;
         for (std::int64_t k = 0; k < 3000; ++k) text += row(k, "1.5", "\"a\"");
-        const dstd::String path = env.dir() + "/old.pfw.gz";
+        const dstd::Path path = env.dir() / "old.pfw.gz";
         put(path, gz_lines(table_text(text, 3000), 4096));
-        const dstd::String index_dir = env.dir() + "/index";
+        const dstd::Path index_dir = env.dir() / "index";
         REQUIRE(dftu_utils_test::build_index(path, index_dir, 4096));
-        const dstd::String index_path = dstd::String(
-            trace::internal::determine_index_path(path, index_dir));
+        const dstd::Path index_path =
+            trace::internal::determine_index_path(path, index_dir.str());
 
         // Writes the members and metadata of the file as the Indexer does, with
         // or without the fact that its rows read clean.
@@ -696,7 +703,7 @@ TEST_SUITE("trace::table source") {
             auto opened = trace::index::Index::open(index_path);
             REQUIRE(opened.has_value());
             auto build =
-                opened->build(fileio::get_logical_path(path),
+                opened->build(fileio::get_logical_path(path.str()),
                               trace::index::SourceStat{
                                   static_cast<std::uint64_t>(
                                       fileio::get_file_modification_time(path)),
@@ -709,7 +716,8 @@ TEST_SUITE("trace::table source") {
             REQUIRE(committed.has_value());
         };
         auto read = [&] {
-            const dstd::Vector<TableInput> inputs{TableInput{path, index_path}};
+            const dstd::Vector<TableInput> inputs{
+                TableInput{path, dstd::Path(index_path)}};
             auto source = open_table_inputs(
                 dstd::Span<const TableInput>(inputs.data(), inputs.size()));
             REQUIRE(source.has_value());

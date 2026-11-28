@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -64,7 +65,7 @@ static trace::index::gzip::GzipMemberRecord member_record(
 // probes. The base fixture writes none, which is itself a case worth keeping:
 // a file without blooms must stay unpruned.
 static void populate_test_idx(
-    dstd::CStringView index_path, dstd::CStringView file_path,
+    dstd::PathView index_path, dstd::CStringView file_path,
     dstd::Vector<trace::index::gzip::GzipMemberRecord> members = {},
     bool name_file_bloom = false) {
     auto index = dftu_utils_test::open_test_index(index_path);
@@ -117,13 +118,13 @@ static void populate_test_idx(
     dftu_utils_test::commit_test_build(writer);
 }
 
-static ChunkPrunerOutput run_pruner(dstd::CStringView index_path,
+static ChunkPrunerOutput run_pruner(dstd::PathView index_path,
                                     dstd::CStringView file_path,
                                     dstd::StringView query_str) {
     auto q = duql::Query::from_string(query_str);
     REQUIRE(q.has_value());
 
-    ChunkPrunerInput input{dstd::String(index_path), dstd::String(file_path),
+    ChunkPrunerInput input{dstd::Path(index_path), dstd::Path(file_path),
                            std::move(*q), nullptr};
 
     ChunkPruner pruner;
@@ -131,18 +132,18 @@ static ChunkPrunerOutput run_pruner(dstd::CStringView index_path,
 }
 
 struct PrunerIndex {
-    dstd::String index_path;
-    dstd::String file_path;
+    dstd::Path index_path;
+    dstd::Path file_path;
 };
 
 static PrunerIndex make_pruner_index(
     dstd::StringView name,
     dstd::Vector<trace::index::gzip::GzipMemberRecord> members = {},
     bool name_file_bloom = false) {
-    const dstd::String test_dir =
-        dstd::String(dftu_utils_test::make_unique_test_path(name).str());
+    const dstd::Path test_dir = dftu_utils_test::make_unique_test_path(name);
     REQUIRE(dstd::fs::create_directories(test_dir).has_value());
-    PrunerIndex pi{test_dir + "/test.pfw.gz.idx", "/fake/test.pfw.gz"};
+    PrunerIndex pi{(dstd::PathView(test_dir) / "test.pfw.gz.idx"),
+                   dstd::Path("/fake/test.pfw.gz")};
     populate_test_idx(pi.index_path, pi.file_path, std::move(members),
                       name_file_bloom);
     return pi;

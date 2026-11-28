@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DOMAINS_ANALYSIS_STATISTICS_TRACE_STATISTICS_H
 #define DFTRACER_UTILS_DOMAINS_ANALYSIS_STATISTICS_TRACE_STATISTICS_H
 
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/schemas/dft/chunk_statistics.h>
 
@@ -12,8 +13,8 @@ namespace dftracer::utils::domains::analysis::statistics {
 using dftracer::utils::trace::index::schemas::dft::ChunkStatistics;
 
 struct TraceStatistics {
-    dstd::String file_path;
-    dstd::String index_path;
+    dstd::Path file_path;
+    dstd::Path index_path;
     ChunkStatistics merged;
     std::uint64_t chunk_count = 0;
     bool success = false;

@@ -190,6 +190,8 @@ class Path {
    public:
     Path() = default;
     Path(StringView path) : path_(path) {}
+    /// Takes the bytes of @p path without a copy.
+    static Path from_string(String path) noexcept;
     Path(const Path&) = default;
     Path(Path&&) noexcept = default;
     Path& operator=(const Path&) = default;
@@ -208,6 +210,17 @@ class Path {
         return CStringView::unchecked(path_);
     }
 
+    /// Byte comparison, so two spellings of one file differ.
+    friend bool operator==(const Path& a, const Path& b) noexcept {
+        return a.path_ == b.path_;
+    }
+    friend bool operator<(const Path& a, const Path& b) noexcept {
+        return a.path_ < b.path_;
+    }
+    friend bool operator==(const Path& a, StringView b) noexcept {
+        return a.path_ == b;
+    }
+
     /// An absolute rhs replaces the path, an empty rhs adds nothing.
     Path& operator/=(StringView rhs);
     /// A replacement that does not start with '.' gets one prepended, and an
@@ -215,15 +228,14 @@ class Path {
     Path& replace_extension(StringView replacement);
 
    private:
+    friend Path operator/(PathView base, StringView child);
+
     String path_;
 };
 
-/// Joins with the host separator. An absolute child replaces the base.
-inline Path operator/(PathView base, StringView child) {
-    Path joined(base.str());
-    joined /= child;
-    return joined;
-}
+/// Joins with the host separator, in one allocation. An absolute child
+/// replaces the base.
+Path operator/(PathView base, StringView child);
 
 /// Lexical only: "." is dropped, ".." cancels the component before it, a ".."
 /// that has nothing before it is kept unless the path is absolute, and the root

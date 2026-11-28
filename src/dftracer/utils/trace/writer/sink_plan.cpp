@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/json/json_escape.h>
 #include <dftracer/utils/json/value.h>
@@ -54,10 +55,10 @@ dstd::Result<bool> truth(dstd::StringView key, dstd::StringView text) {
 }
 
 dstd::Result<OutputOptions> options_of(
-    OutputRows rows, dstd::StringView path,
+    OutputRows rows, dstd::Path path,
     dstd::Span<const dstd::Pair<dstd::String, dstd::String>> given) {
     OutputOptions o;
-    o.path = dstd::String(path);
+    o.path = std::move(path);
     o.rows = rows;
     dstd::String name;
     dstd::String meta = "{}";
@@ -128,17 +129,17 @@ dstd::Result<OutputOptions> options_of(
         }
     }
     const bool is_file = is_file_output(path);
-    const bool natural = path.ends_with(".gz");
+    const bool natural = path.str().ends_with(".gz");
     if (is_file) {
         if (compress && *compress != natural)
             return common::make_error<
                 "compress contradicts the extension of {}">(
-                ErrorCode::InvalidArgument, path);
+                ErrorCode::InvalidArgument, path.str());
         o.compress = natural;
     } else {
         if (compress && !*compress)
             return common::make_error<"{} is a folder of parts, which is gzip">(
-                ErrorCode::InvalidArgument, path);
+                ErrorCode::InvalidArgument, path.str());
         o.compress = true;
     }
     if (build_index) {
@@ -151,11 +152,7 @@ dstd::Result<OutputOptions> options_of(
     }
     if (rows == OutputRows::Records) {
         if (name.empty()) {
-            dstd::StringView stem = path;
-            while (stem.size() > 1 && stem.back() == '/') stem.remove_suffix(1);
-            stem = stem.substr(stem.rfind('/') == dstd::StringView::npos
-                                   ? 0
-                                   : stem.rfind('/') + 1);
+            dstd::StringView stem = path.view().filename();
             for (const dstd::StringView suffix : {".pfw.gz", ".pfw"})
                 if (stem.ends_with(suffix) && stem.size() > suffix.size()) {
                     stem.remove_suffix(suffix.size());
@@ -288,10 +285,10 @@ class OutputSource final : public dataframe::Source {
 }  // namespace
 
 dstd::Result<LazyFrame> output_sink_plan(
-    const LazyFrame& plan, OutputRows rows, dstd::StringView path,
+    const LazyFrame& plan, OutputRows rows, dstd::Path path,
     dstd::Vector<dstd::Pair<dstd::String, dstd::String>> options) {
     auto parsed =
-        options_of(rows, path,
+        options_of(rows, std::move(path),
                    dstd::Span<const dstd::Pair<dstd::String, dstd::String>>(
                        options.data(), options.size()));
     if (!parsed) return parsed.error();

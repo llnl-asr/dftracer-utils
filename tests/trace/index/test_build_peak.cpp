@@ -30,12 +30,12 @@ namespace {
 
 constexpr int EVENTS = 3000;
 
-dstd::String write_trace(dstd::CStringView dir, int n) {
+dstd::Path write_trace(dstd::PathView dir, int n) {
     return build_batch_helpers::write_synthetic_trace(dir, "t", n, EVENTS);
 }
 
-std::size_t peak_live(dstd::Span<const dstd::String> files,
-                      dstd::CStringView index_dir) {
+std::size_t peak_live(dstd::Span<const dstd::Path> files,
+                      dstd::PathView index_dir) {
     trace::index::build::IndexBuildBatchResult result;
     const auto bytes = build_batch_helpers::peak_live_above_start([&] {
         result = build_batch_helpers::run_batch_build(
@@ -53,18 +53,18 @@ std::size_t peak_live(dstd::Span<const dstd::String> files,
 TEST_SUITE("IndexBuildPeak") {
     TEST_CASE("one worker holds the state of a file only until it is written") {
         dftu_utils_test::TestEnvironment env(10);
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         for (int i = 0; i < 64; ++i)
             files.emplace_back(write_trace(env.dir(), i));
-        const dstd::Vector<dstd::String> few(files.begin(), files.begin() + 16);
+        const dstd::Vector<dstd::Path> few(files.begin(), files.begin() + 16);
         // The store trains each namespace's dictionary on samples that fill
         // within the first files, so 16 files hold as many sample bytes as 64.
         const auto samples =
             dftracer::utils::store::engine::g_dict_sample_bytes.exchange(
                 std::size_t{256} << 10);
 
-        const auto small = peak_live(few, env.dir() + "/idx16");
-        const auto large = peak_live(files, env.dir() + "/idx64");
+        const auto small = peak_live(few, env.dir() / "idx16");
+        const auto large = peak_live(files, env.dir() / "idx64");
         dftracer::utils::store::engine::g_dict_sample_bytes.store(samples);
         MESSAGE("peak live bytes: 16 files " << small << ", 64 files "
                                              << large);

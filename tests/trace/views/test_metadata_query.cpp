@@ -3,6 +3,7 @@
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/trace/index/indexer.h>
@@ -28,12 +29,12 @@ using namespace dftracer::utils::trace;
 
 namespace {
 
-views::detail::scan::ScanPlan metadata_matching(dstd::CStringView gz,
-                                                dstd::CStringView idx,
+views::detail::scan::ScanPlan metadata_matching(dstd::PathView gz,
+                                                dstd::PathView idx,
                                                 dstd::StringView query) {
     return views::detail::scan::filter(
         views::detail::scan::phase(
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx)),
+            views::detail::scan::from_file(dstd::Path(gz), dstd::Path(idx)),
             Phase::Metadata),
         dftu_utils_test::ok(duql::Query::from_string(query)));
 }
@@ -42,11 +43,11 @@ views::detail::scan::ScanPlan metadata_matching(dstd::CStringView gz,
 // plus a few normal complete events. `numeric_ph` writes the current integer
 // "ph" form (4 = metadata, 1 = complete); otherwise the legacy letter form
 // ("M"/"X"), so the same code path is exercised through read_phase either way.
-dstd::String create_metadata_trace(TestEnvironment& env, bool numeric_ph) {
+dstd::Path create_metadata_trace(TestEnvironment& env, bool numeric_ph) {
     const dstd::String tag = numeric_ph ? "num" : "str";
-    const dstd::String dir = env.dir() + "/" + tag;
+    const dstd::Path dir = env.dir() / tag;
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw = dir + "/meta.pfw";
+    const dstd::Path pfw = dir / "meta.pfw";
     dftu_utils_test::FileOut ofs(pfw);
     if (numeric_ph)
         ofs << R"({"name":"CM","ph":4,"pid":0,"tid":0,"ts":0,"args":{"name":"time_metric","value":"NS"}})"
@@ -60,17 +61,16 @@ dstd::String create_metadata_trace(TestEnvironment& env, bool numeric_ph) {
             << R"(,"pid":1,"tid":1,"ts":)" << (1000 + i * 100) << R"(,"dur":)"
             << (10 + i) << R"(,"args":{}})" << "\n";
     ofs.close();
-    const dstd::String gz = test_view_common::gzip_pfw(pfw);
+    const dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
     return gz;
 }
 
 // Build the index once (a metadata-phase query is not bootstrap-eligible, so an
 // index must already exist).
-void prime_index(dstd::CStringView gz, dstd::CStringView idx) {
+void prime_index(dstd::PathView gz, dstd::PathView idx) {
     StringSink sink;
-    dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
-                            .sink_json(sink)
-                            .get());
+    dftu_utils_test::ok(
+        View::from_file(dstd::Path(gz), dstd::Path(idx)).sink_json(sink).get());
 }
 
 // Rows whose top-level name column equals `name`.
@@ -83,9 +83,9 @@ std::int64_t rows_named(const dataframe::DataFrame& df, dstd::StringView name) {
 }
 
 // One record per phase repeated 1..4 times, with ph as letters or integers.
-dstd::String create_all_phases_trace(TestEnvironment& env, bool numeric_ph) {
-    const dstd::String pfw =
-        env.dir() + (numeric_ph ? "/phases_num.pfw" : "/phases_str.pfw");
+dstd::Path create_all_phases_trace(TestEnvironment& env, bool numeric_ph) {
+    const dstd::Path pfw =
+        env.dir() / (numeric_ph ? "phases_num.pfw" : "phases_str.pfw");
     const char* const letters[] = {"\"X\"", "\"C\"", "\"A\"", "\"M\""};
     const char* const numbers[] = {"1", "2", "3", "4"};
     {
@@ -97,28 +97,25 @@ dstd::String create_all_phases_trace(TestEnvironment& env, bool numeric_ph) {
                     << R"(,"pid":1,"tid":1,"ts":)" << (1000 + p * 10 + i)
                     << R"(,"dur":3,"args":{}})" << "\n";
     }
-    const dstd::String gz = test_view_common::gzip_pfw(pfw);
+    const dstd::Path gz = test_view_common::gzip_pfw(pfw);
     return gz;
 }
 
-std::int64_t phase_rows(dstd::CStringView gz, dstd::CStringView idx,
-                        Phase phase) {
+std::int64_t phase_rows(dstd::PathView gz, dstd::PathView idx, Phase phase) {
     views::detail::scan::ScanPlan plan = views::detail::scan::phase(
-        views::detail::scan::from_file(dstd::String(gz), dstd::String(idx)),
-        phase);
+        views::detail::scan::from_file(dstd::Path(gz), dstd::Path(idx)), phase);
     return run(views::detail::scan::collect_frame(plan)).num_rows();
 }
 
 void check_metadata_variant(bool numeric_ph) {
     TestEnvironment env(200);
-    const dstd::String gz = create_metadata_trace(env, numeric_ph);
-    const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+    const dstd::Path gz = create_metadata_trace(env, numeric_ph);
+    const dstd::Path idx = determine_index_path(gz);
     prime_index(gz, idx);
 
     // phase("metadata") returns the CM record as a row, args flattened.
     views::detail::scan::ScanPlan meta = views::detail::scan::phase(
-        views::detail::scan::from_file(dstd::String(gz), dstd::String(idx)),
-        Phase::Metadata);
+        views::detail::scan::from_file(dstd::Path(gz), idx), Phase::Metadata);
     dataframe::LazyFrame meta_lazy = views::detail::scan::collect(meta);
     dataframe::DataFrame via_lazy = run(meta_lazy.collect());
     dataframe::DataFrame via_eager =
@@ -157,8 +154,7 @@ void check_metadata_variant(bool numeric_ph) {
 
     // A normal event row query never includes the metadata record.
     views::detail::scan::ScanPlan events = views::detail::scan::phase(
-        views::detail::scan::from_file(dstd::String(gz), dstd::String(idx)),
-        Phase::Events);
+        views::detail::scan::from_file(dstd::Path(gz), idx), Phase::Events);
     dataframe::LazyFrame events_lazy = views::detail::scan::collect(events);
     dataframe::DataFrame ev_lazy = run(events_lazy.collect());
     CHECK(ev_lazy.num_rows() == 5);
@@ -188,9 +184,8 @@ TEST_SUITE("View - legacy letter phase") {
             std::int64_t rows[2] = {0, 0};
             for (int form = 0; form < 2; ++form) {
                 TestEnvironment env(200);
-                const dstd::String gz = create_all_phases_trace(env, form == 1);
-                const dstd::String idx =
-                    dstd::String(determine_index_path(gz, ""));
+                const dstd::Path gz = create_all_phases_trace(env, form == 1);
+                const dstd::Path idx = determine_index_path(gz);
                 prime_index(gz, idx);
                 rows[form] = phase_rows(gz, idx, phases[p]);
             }
@@ -205,8 +200,8 @@ namespace {
 // 40 threads, each named by a thread_name record just before its events, and
 // 4 FH records, over small gzip members so the records spread across chunks.
 // Only thread 0 writes "open" events.
-dstd::String create_threaded_trace(TestEnvironment& env) {
-    const dstd::String pfw = env.dir() + "/threads.pfw";
+dstd::Path create_threaded_trace(TestEnvironment& env) {
+    const dstd::Path pfw = env.dir() / "threads.pfw";
     {
         dftu_utils_test::FileOut ofs(pfw);
         ofs << "[\n";
@@ -225,18 +220,18 @@ dstd::String create_threaded_trace(TestEnvironment& env) {
         }
         ofs << "]\n";
     }
-    const dstd::String gz = pfw + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
     REQUIRE(
         dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, 4 * 1024));
     dstd::fs::remove(pfw).discard();
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}))
+                                {dstd::String(gz.str())}))
             .build());
     return gz;
 }
 
-std::int64_t thread_name_rows(dstd::CStringView gz, dstd::CStringView idx) {
+std::int64_t thread_name_rows(dstd::PathView gz, dstd::PathView idx) {
     views::detail::scan::ScanPlan all =
         metadata_matching(gz, idx, R"(name == "thread_name")");
     return run(views::detail::scan::collect_frame(all)).num_rows();
@@ -247,9 +242,9 @@ std::int64_t thread_name_rows(dstd::CStringView gz, dstd::CStringView idx) {
 TEST_SUITE("View - metadata under pruning") {
     TEST_CASE("the index counts metadata records per chunk") {
         TestEnvironment env(200);
-        const dstd::String gz = create_threaded_trace(env);
-        const auto snapshot = dftu_utils_test::index_snapshot(
-            dstd::String(determine_index_path(gz, "")));
+        const dstd::Path gz = create_threaded_trace(env);
+        const auto snapshot =
+            dftu_utils_test::index_snapshot(determine_index_path(gz));
         auto counts = dftu_utils_test::index_take(
             dftracer::utils::trace::index::chunk_meta(
                 snapshot, dftu_utils_test::require_indexed_file(snapshot, gz)));
@@ -266,21 +261,17 @@ TEST_SUITE("View - metadata under pruning") {
 
     TEST_CASE("metadata records are rows only under all") {
         TestEnvironment env(200);
-        const dstd::String gz = create_threaded_trace(env);
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const dstd::Path gz = create_threaded_trace(env);
+        const dstd::Path idx = determine_index_path(gz);
         StringSink data;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
-                                .sink_json(data)
-                                .get());
+        dftu_utils_test::ok(View::from_file(gz, idx).sink_json(data).get());
         CHECK(count_containing(data.lines(), "thread_name") == 0);
         StringSink every;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
-                                .phase(Phase::Any)
-                                .sink_json(every)
-                                .get());
+        dftu_utils_test::ok(
+            View::from_file(gz, idx).phase(Phase::Any).sink_json(every).get());
         CHECK(count_containing(every.lines(), "thread_name") == 40);
         StringSink pruned;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
+        dftu_utils_test::ok(View::from_file(gz, idx)
                                 .phase(Phase::Any)
                                 .duql(R"(name in ["open", "thread_name"])")
                                 .sink_json(pruned)
@@ -291,8 +282,8 @@ TEST_SUITE("View - metadata under pruning") {
 
     TEST_CASE("a metadata query finds records in any chunk") {
         TestEnvironment env(200);
-        const dstd::String gz = create_threaded_trace(env);
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const dstd::Path gz = create_threaded_trace(env);
+        const dstd::Path idx = determine_index_path(gz);
         views::detail::scan::ScanPlan q =
             metadata_matching(gz, idx, R"(args.name == "t37")");
         CHECK(run(views::detail::scan::collect_frame(q)).num_rows() == 1);
@@ -301,7 +292,7 @@ TEST_SUITE("View - metadata under pruning") {
 
     TEST_CASE("a metadata query reads no chunk of a file without metadata") {
         TestEnvironment env(200);
-        const dstd::String pfw = env.dir() + "/plain.pfw";
+        const dstd::Path pfw = env.dir() / "plain.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             for (int i = 0; i < 2000; ++i)
@@ -309,12 +300,12 @@ TEST_SUITE("View - metadata under pruning") {
                     << R"("tid":1,"ts":)" << i << R"(,"dur":1,"args":{}})"
                     << "\n";
         }
-        const dstd::String gz = pfw + ".gz";
+        const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
         REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz,
                                                                    4 * 1024));
         dftu_utils_test::ok(
             dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}))
+                                    {dstd::String(gz.str())}))
                 .build());
         StringSink sink;
         const auto stats =
@@ -325,11 +316,11 @@ TEST_SUITE("View - metadata under pruning") {
 
     TEST_CASE("an index without dft.metadata still returns every record") {
         TestEnvironment env(200);
-        const dstd::String gz = create_threaded_trace(env);
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const dstd::Path gz = create_threaded_trace(env);
+        const dstd::Path idx = determine_index_path(gz);
         dftu_utils_test::ok(
             dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}))
+                                    {dstd::String(gz.str())}))
                 .drop_extension("dft.metadata"));
         {
             const auto snapshot = dftu_utils_test::index_snapshot(idx);
@@ -341,7 +332,7 @@ TEST_SUITE("View - metadata under pruning") {
         }
         CHECK(thread_name_rows(gz, idx) == 40);
         StringSink pruned;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
+        dftu_utils_test::ok(View::from_file(dstd::Path(gz), idx)
                                 .phase(Phase::Any)
                                 .duql(R"(name in ["open", "thread_name"])")
                                 .sink_json(pruned)
@@ -351,11 +342,11 @@ TEST_SUITE("View - metadata under pruning") {
 
     TEST_CASE("the trace reader keeps metadata lines its query matches") {
         TestEnvironment env(200);
-        const dstd::String gz = create_threaded_trace(env);
+        const dstd::Path gz = create_threaded_trace(env);
         auto count_with = [&](dstd::StringView text, bool skip) {
             auto run = [&]() -> coro::CoroTask<std::size_t> {
                 dftracer::utils::trace::reader::TraceReader reader(
-                    {.file_path = dstd::String(gz)});
+                    {.file_path = gz});
                 dftracer::utils::trace::reader::ReadConfig cfg;
                 cfg.query = text;
                 cfg.skip_pruning = skip;
@@ -384,14 +375,14 @@ TEST_SUITE("View - metadata under pruning") {
 
     TEST_CASE("metadata evidence prunes chunks no record can match") {
         TestEnvironment env(200);
-        const dstd::String gz = create_threaded_trace(env);
+        const dstd::Path gz = create_threaded_trace(env);
         auto chunks = [&](dstd::StringView text,
                           trace::index::plan::MetadataUse use) {
             const auto q = dftu_utils_test::ok(
                 dftracer::utils::duql::Query::from_string(text));
             auto out = trace::index::plan::prune_file(
-                           {.index_path = determine_index_path(gz, ""),
-                            .file_path = dstd::String(dstd::StringView(gz)),
+                           {.index_path = determine_index_path(gz),
+                            .file_path = gz,
                             .query = &q,
                             .metadata = use})
                            .get();

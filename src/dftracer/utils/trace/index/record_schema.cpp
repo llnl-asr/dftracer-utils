@@ -1022,7 +1022,7 @@ dstd::Result<dstd::String> schemas_json() {
     return dstd::String(out);
 }
 
-dstd::Result<void> load_index_schemas(dstd::StringView index_path) {
+dstd::Result<void> load_index_schemas(dstd::PathView index_path) {
     const dstd::Path dir = dstd::PathView(index_path).parent() / "schemas";
     const auto is_dir = dstd::fs::is_directory(dir.view());
     if (!is_dir.has_value()) return is_dir.error();
@@ -1069,7 +1069,7 @@ DetectionCache& detection_cache() {
 }
 
 dstd::Optional<SchemaDetection> cached_detection(Registry& registry,
-                                                 dstd::StringView file_path,
+                                                 dstd::PathView file_path,
                                                  std::uint64_t size,
                                                  std::int64_t mtime_ns) {
     const std::size_t schemas = registry.size();
@@ -1085,7 +1085,7 @@ dstd::Optional<SchemaDetection> cached_detection(Registry& registry,
 
 }  // namespace
 
-dstd::Result<SchemaDetection> explain_file_schema(dstd::CStringView file_path,
+dstd::Result<SchemaDetection> explain_file_schema(dstd::PathView file_path,
                                                   const dstd::File& file,
                                                   std::uint64_t size,
                                                   std::int64_t mtime_ns) {
@@ -1105,26 +1105,26 @@ dstd::Result<SchemaDetection> explain_file_schema(dstd::CStringView file_path,
         auto& map = detection_cache().map;
         if (!map) map = dstd::make_unique<DetectionMap>();
         map->insert_or_assign(
-            dstd::String(file_path.view()),
+            dstd::String(file_path.str()),
             CachedDetection{mtime_ns, size, (*reg)->size(), out});
     }
     return out;
 }
 
-dstd::Result<SchemaDetection> explain_file_schema(dstd::CStringView file_path) {
+dstd::Result<SchemaDetection> explain_file_schema(dstd::PathView file_path) {
     auto reg = try_registry();
     if (!reg) return reg.error();
     common::InputFileStat st;
     if (!common::stat_input(file_path, st))
         return common::make_error<"cannot read trace for schema detection: {}">(
-            common::ErrorCode::Io, file_path);
+            common::ErrorCode::Io, file_path.str());
     if (const auto hit =
             cached_detection(**reg, file_path, st.size, st.mtime_ns))
         return *hit;
-    auto file = dstd::File::open(dstd::PathView(file_path), {});
+    auto file = dstd::File::open(file_path, {});
     if (!file)
         return common::make_error<"cannot read trace for schema detection: {}">(
-            common::ErrorCode::Io, file_path);
+            common::ErrorCode::Io, file_path.str());
     return explain_file_schema(file_path, *file, st.size, st.mtime_ns);
 }
 
@@ -1152,16 +1152,16 @@ dstd::Result<const RecordSchema*> detect_schema(
     return detection->chosen;
 }
 
-dstd::Result<const RecordSchema*> detect_file_schema(
-    dstd::CStringView file_path) {
+dstd::Result<const RecordSchema*> detect_file_schema(dstd::PathView file_path) {
     auto detection = explain_file_schema(file_path);
     if (!detection) return detection.error();
     return detection->chosen;
 }
 
-dstd::Result<const RecordSchema*> detect_file_schema(
-    dstd::CStringView file_path, const dstd::File& file, std::uint64_t size,
-    std::int64_t mtime_ns) {
+dstd::Result<const RecordSchema*> detect_file_schema(dstd::PathView file_path,
+                                                     const dstd::File& file,
+                                                     std::uint64_t size,
+                                                     std::int64_t mtime_ns) {
     auto detection = explain_file_schema(file_path, file, size, mtime_ns);
     if (!detection) return detection.error();
     return detection->chosen;

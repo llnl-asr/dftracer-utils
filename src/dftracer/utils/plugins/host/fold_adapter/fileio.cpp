@@ -75,14 +75,14 @@ dftu_status invalid(::dftu_ctx* ctx, dstd::StringView op,
 }
 
 coro::CoroTask<void> merge_shards_body(plugins::AbiTask* task,
-                                       dstd::String target,
-                                       dstd::Vector<dstd::String> shards) {
+                                       dstd::Path target,
+                                       dstd::Vector<dstd::Path> shards) {
     const int rc =
         co_await fileio::parallel::merge_shards(target, std::move(shards));
     if (rc != 0) {
-        task->fail(DFTU_E_IO,
-                   dstd::fmt<"merge_shards: could not merge into '{}'">(
-                       dstd::StringView(target)));
+        task->fail(
+            DFTU_E_IO,
+            dstd::fmt<"merge_shards: could not merge into '{}'">(target.str()));
     }
 }
 
@@ -91,17 +91,17 @@ dftu_status host_merge_shards(::dftu_ctx* ctx, void*, const char* target,
                               ::dftu_task** out) {
     if (target == nullptr)
         return host_fail(ctx, DFTU_E_INVALID, "merge_shards: target is NULL");
-    dstd::Vector<dstd::String> names;
+    dstd::Vector<dstd::Path> names;
     names.reserve(n);
     for (std::uint32_t i = 0; i < n; ++i) {
         if (shards[i] == nullptr)
             return host_fail(ctx, DFTU_E_INVALID,
                              "merge_shards: a shard path is NULL");
-        names.emplace_back(shards[i]);
+        names.emplace_back(dstd::StringView(shards[i]));
     }
     return start_task(
         ctx, out,
-        [path = dstd::String(target),
+        [path = dstd::Path(dstd::StringView(target)),
          names = std::move(names)](plugins::AbiTask* task) mutable {
             return merge_shards_body(task, std::move(path), std::move(names));
         });
@@ -111,7 +111,7 @@ dftu_status host_merge_shards(::dftu_ctx* ctx, void*, const char* target,
 // worker_count and gzip are captured at writer_create for a later writer_open.
 struct WriterHandle : PluginHandle {
     dstd::UniquePtr<fileio::parallel::ParallelWriter> writer;
-    dstd::String path;
+    dstd::Path path;
     std::size_t worker_count = 1;
     bool gzip = false;
 };
@@ -125,7 +125,7 @@ dftu_status host_writer_create(::dftu_ctx* ctx, void* h, const char* path,
     }
     auto handle = dstd::make_unique<WriterHandle>();
     handle->writer = fileio::parallel::make_sharded_writer();
-    handle->path = path;
+    handle->path = dstd::Path(dstd::StringView(path));
     handle->worker_count = worker_count ? worker_count : 1;
     handle->gzip = gzip != 0;
     *out = reinterpret_cast<::dftu_writer*>(
@@ -139,9 +139,8 @@ coro::CoroTask<void> writer_body(plugins::AbiTask* task, dstd::String op,
                                  WriterHandle* writer, Call call) {
     const int rc = co_await call(writer);
     if (rc != 0) {
-        task->fail(DFTU_E_IO,
-                   dstd::fmt<"{}: could not write '{}'">(
-                       dstd::StringView(op), dstd::StringView(writer->path)));
+        task->fail(DFTU_E_IO, dstd::fmt<"{}: could not write '{}'">(
+                                  dstd::StringView(op), writer->path.str()));
     }
 }
 
@@ -179,7 +178,7 @@ coro::CoroTask<void> writer_close_body(plugins::AbiTask* task, PluginFold* fold,
     const int rc = co_await writer->writer->close();
     if (rc != 0) {
         task->fail(DFTU_E_IO, dstd::fmt<"writer_close: could not write '{}'">(
-                                  dstd::StringView(writer->path)));
+                                  writer->path.str()));
     }
     fold->release_handle(writer);
 }
@@ -232,15 +231,16 @@ dftu_status host_lines_open(::dftu_ctx* ctx, void* h, const char* path,
         return invalid(ctx, "lines_open", "path and out must be set");
     if (end_line != 0 && end_line < start_line)
         return invalid(ctx, "lines_open", "end_line is before start_line");
-    const dstd::Result<bool> gzip = has_gzip_magic(dstd::StringView(path));
+    const dstd::Path file{dstd::StringView(path)};
+    const dstd::Result<bool> gzip = has_gzip_magic(file);
     if (!gzip.has_value()) return fail_error(ctx, "lines_open", gzip.error());
     const auto start = static_cast<std::size_t>(start_line);
     const auto end = static_cast<std::size_t>(end_line);
     LineGenerator gen =
-        *gzip ? fileio::lines::sources::async_streaming_gz_lines(
-                    dstd::String(path), start, end)
-              : fileio::lines::sources::async_streaming_plain_lines(
-                    dstd::String(path), start, end);
+        *gzip
+            ? fileio::lines::sources::async_streaming_gz_lines(file, start, end)
+            : fileio::lines::sources::async_streaming_plain_lines(file, start,
+                                                                  end);
     *out = reinterpret_cast<::dftu_line_reader*>(fold_of(h).adopt_handle(
         dstd::make_unique<LineReaderHandle>(std::move(gen))));
     return DFTU_OK;
@@ -358,7 +358,7 @@ void host_chunks_close(void* h, ::dftu_chunk_reader* r) {
 }
 
 coro::CoroTask<void> gz_open_body(plugins::AbiTask* task, GzHandle* g,
-                                  dstd::String path,
+                                  dstd::Path path,
                                   fileio::GzipWriterOptions options) {
     auto opened = co_await fileio::GzipLineWriter::open(std::move(path),
                                                         std::move(options));
@@ -397,7 +397,7 @@ dftu_status host_gz_open(::dftu_ctx* ctx, void* h, const char* path,
         fold_of(h).adopt_handle(std::move(handle)));
     return start_task(
         ctx, task,
-        [g, p = dstd::String(path),
+        [g, p = dstd::Path(dstd::StringView(path)),
          options = std::move(options)](plugins::AbiTask* t) mutable {
             return gz_open_body(t, g, std::move(p), std::move(options));
         });
@@ -449,16 +449,15 @@ dftu_status host_gz_close(::dftu_ctx* ctx, void* h, ::dftu_gz_writer* w,
 
 template <class Body>
 dftu_status start_paths_task(::dftu_ctx* ctx, ::dftu_task** task,
-                             dstd::StringView op, dstd::StringView in_path,
-                             dstd::StringView out_path, Body body) {
-    if (in_path.data() == nullptr || out_path.data() == nullptr)
+                             dstd::StringView op, dstd::PathView in_path,
+                             dstd::PathView out_path, Body body) {
+    if (in_path.str().data() == nullptr || out_path.str().data() == nullptr)
         return invalid(ctx, op, "the paths must be set");
-    return start_task(
-        ctx, task,
-        [=, in = dstd::String(in_path),
-         out = dstd::String(out_path)](plugins::AbiTask* t) mutable {
-            return body(t, std::move(in), std::move(out));
-        });
+    return start_task(ctx, task,
+                      [=, in = dstd::Path(in_path), out = dstd::Path(out_path)](
+                          plugins::AbiTask* t) mutable {
+                          return body(t, std::move(in), std::move(out));
+                      });
 }
 
 // Runs the codec utility `Utility` on `input`; `size_of` reads the size the
@@ -477,12 +476,12 @@ coro::CoroTask<void> codec_body(plugins::AbiTask* task, dstd::StringView op,
         *out_size = static_cast<std::uint64_t>(size_of(*done));
 }
 
-coro::CoroTask<void> compress_body(plugins::AbiTask* task, dstd::String in,
-                                   dstd::String out_path, std::int32_t level,
+coro::CoroTask<void> compress_body(plugins::AbiTask* task, dstd::Path in,
+                                   dstd::Path out_path, std::int32_t level,
                                    std::uint64_t member_size,
                                    std::uint64_t* out_size) {
-    auto input = fileio::FileCompressionUtilityInput::from_file(in);
-    input.with_output(out_path);
+    auto input = fileio::FileCompressionUtilityInput::from_file(std::move(in));
+    input.with_output(std::move(out_path));
     if (level != 0) input.with_compression_level(level);
     if (member_size != 0)
         input.with_member_size(static_cast<std::size_t>(member_size));
@@ -497,17 +496,18 @@ dftu_status host_compress(::dftu_ctx* ctx, void*, const char* in_path,
                           ::dftu_task** task) {
     return start_paths_task(
         ctx, task, "compress", view_of(in_path), view_of(out_path),
-        [=](plugins::AbiTask* t, dstd::String in, dstd::String out) {
+        [=](plugins::AbiTask* t, dstd::Path in, dstd::Path out) {
             return compress_body(t, std::move(in), std::move(out), level,
                                  member_size, out_size);
         });
 }
 
-coro::CoroTask<void> decompress_body(plugins::AbiTask* task, dstd::String in,
-                                     dstd::String out_path,
+coro::CoroTask<void> decompress_body(plugins::AbiTask* task, dstd::Path in,
+                                     dstd::Path out_path,
                                      std::uint64_t* out_size) {
-    auto input = fileio::FileDecompressionUtilityInput::from_file(in);
-    input.with_output(out_path);
+    auto input =
+        fileio::FileDecompressionUtilityInput::from_file(std::move(in));
+    input.with_output(std::move(out_path));
     return codec_body<fileio::FileDecompressorUtility>(
         task, "decompress", std::move(input), out_size,
         [](const auto& done) { return done.decompressed_size; });
@@ -518,7 +518,7 @@ dftu_status host_decompress(::dftu_ctx* ctx, void*, const char* in_path,
                             ::dftu_task** task) {
     return start_paths_task(
         ctx, task, "decompress", view_of(in_path), view_of(out_path),
-        [=](plugins::AbiTask* t, dstd::String in, dstd::String out) {
+        [=](plugins::AbiTask* t, dstd::Path in, dstd::Path out) {
             return decompress_body(t, std::move(in), std::move(out), out_size);
         });
 }
@@ -533,23 +533,22 @@ void free_owned_text(void*, void* ud) {
 }
 
 // The file helpers share one rule: a path that cannot be stat'ed is not found.
-dftu_status stat_for(::dftu_ctx* ctx, dstd::StringView op,
-                     dstd::CStringView path, common::InputFileStat* st) {
+dftu_status stat_for(::dftu_ctx* ctx, dstd::StringView op, dstd::PathView path,
+                     common::InputFileStat* st) {
     if (!common::stat_input(path, *st)) {
-        return host_fail(
-            ctx, DFTU_E_NOT_FOUND,
-            dstd::fmt<"{}: cannot stat '{}'">(op, dstd::StringView(path)));
+        return host_fail(ctx, DFTU_E_NOT_FOUND,
+                         dstd::fmt<"{}: cannot stat '{}'">(op, path.str()));
     }
     return DFTU_OK;
 }
 
 // The file helpers check their arguments in one order: out, path, stat.
 dftu_status stat_args(::dftu_ctx* ctx, dstd::StringView op, const void* out,
-                      dstd::StringView path) {
+                      dstd::PathView path) {
     if (out == nullptr) return invalid(ctx, op, "out is NULL");
-    if (path.data() == nullptr) return invalid(ctx, op, "path is NULL");
+    if (path.str().data() == nullptr) return invalid(ctx, op, "path is NULL");
     common::InputFileStat st;
-    return stat_for(ctx, op, dstd::CStringView::unchecked(path), &st);
+    return stat_for(ctx, op, path, &st);
 }
 
 dftu_status host_logical_path(::dftu_ctx* ctx, void*, const char* path,
@@ -559,7 +558,7 @@ dftu_status host_logical_path(::dftu_ctx* ctx, void*, const char* path,
         st < 0)
         return st;
     auto owned = dstd::make_unique<OwnedText>();
-    owned->text = fileio::get_logical_path(path);
+    owned->text = fileio::get_logical_path(view_of(path));
     const dstd::StringView text = owned->text;
     *out =
         dftu_bytes{text.data(), text.size(), &free_owned_text, owned.release()};
@@ -573,7 +572,7 @@ dftu_status host_mtime(::dftu_ctx* ctx, void*, const char* path,
         st < 0)
         return st;
     *out_seconds = static_cast<std::int64_t>(
-        fileio::get_file_modification_time(dstd::CStringView(path)));
+        fileio::get_file_modification_time(view_of(path)));
     return DFTU_OK;
 }
 
@@ -582,7 +581,7 @@ dftu_status host_size(::dftu_ctx* ctx, void*, const char* path,
     if (const dftu_status st = stat_args(ctx, "size", out, view_of(path));
         st < 0)
         return st;
-    *out = fileio::file_size_bytes(dstd::CStringView(path));
+    *out = fileio::file_size_bytes(view_of(path));
     return DFTU_OK;
 }
 
@@ -592,7 +591,7 @@ dftu_status host_sampled_hash(::dftu_ctx* ctx, void*, const char* path,
             stat_args(ctx, "sampled_hash", out, view_of(path));
         st < 0)
         return st;
-    *out = fileio::calculate_file_hash(dstd::CStringView(path));
+    *out = fileio::calculate_file_hash(view_of(path));
     return DFTU_OK;
 }
 

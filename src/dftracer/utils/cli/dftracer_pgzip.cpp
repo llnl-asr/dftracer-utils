@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/files_with_extension.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -57,8 +58,8 @@ class PgzipArgParse : public cli::ArgParse {
 namespace {
 
 struct FileResult {
-    dstd::String input_path;
-    dstd::String output_path;
+    dstd::Path input_path;
+    dstd::Path output_path;
     bool success = false;
     std::size_t original_size = 0;
     std::size_t compressed_size = 0;
@@ -66,29 +67,30 @@ struct FileResult {
 };
 
 static coro::CoroTask<dstd::Result<void>> compress_file_body(
-    FileResult& result, dstd::String file_path, int compression_level,
+    FileResult& result, dstd::Path file_path, int compression_level,
     std::size_t worker_count, std::size_t chunk_size) {
-    auto checking = runtime::fs::exists(dstd::PathView(file_path));
+    auto checking = runtime::fs::exists(file_path);
     auto checked = co_await coro::or_fail(std::move(checking));
     if (!checked) {
-        result.error_message = dstd::fmt<"File does not exist: {}">(file_path);
+        result.error_message =
+            dstd::fmt<"File does not exist: {}">(file_path.str());
         co_return dstd::Result<void>();
     }
 
-    auto input_stat = runtime::fs::stat(dstd::PathView(file_path));
+    auto input_stat = runtime::fs::stat(file_path);
     auto input_info = co_await coro::or_fail(std::move(input_stat));
     result.original_size = static_cast<std::size_t>(input_info.size);
     if (result.original_size == 0) {
-        result.error_message = dstd::fmt<"Empty file: {}">(file_path);
+        result.error_message = dstd::fmt<"Empty file: {}">(file_path.str());
         co_return dstd::Result<void>();
     }
 
     const dstd::OpenOptions open_options;
-    auto opening =
-        runtime::io::open_file(dstd::PathView(file_path), open_options);
+    auto opening = runtime::io::open_file(file_path, open_options);
     auto input = co_await std::move(opening);
     if (!input) {
-        result.error_message = dstd::fmt<"Cannot open file: {}">(file_path);
+        result.error_message =
+            dstd::fmt<"Cannot open file: {}">(file_path.str());
         co_return dstd::Result<void>();
     }
 
@@ -96,8 +98,8 @@ static coro::CoroTask<dstd::Result<void>> compress_file_body(
     opts.member_size = chunk_size;
     opts.level = compression_level;
     opts.workers = worker_count;
-    auto opening_writer = fileio::GzipLineWriter::open(
-        dstd::String(result.output_path), std::move(opts));
+    auto opening_writer =
+        fileio::GzipLineWriter::open(result.output_path, std::move(opts));
     auto writer = co_await coro::or_fail(std::move(opening_writer));
 
     dstd::String buf;
@@ -137,11 +139,11 @@ static coro::CoroTask<dstd::Result<void>> compress_file_body(
     }
     if (read_failed)
         co_return common::make_error<"read error: {}">(common::ErrorCode::Io,
-                                                       file_path);
+                                                       file_path.str());
 
     auto closing = writer.close(carry);
     co_await coro::or_fail(std::move(closing));
-    auto output_stat = runtime::fs::stat(dstd::PathView(result.output_path));
+    auto output_stat = runtime::fs::stat(result.output_path);
     auto output_info = co_await coro::or_fail(std::move(output_stat));
     result.compressed_size = static_cast<std::size_t>(output_info.size);
     result.success = true;
@@ -149,11 +151,11 @@ static coro::CoroTask<dstd::Result<void>> compress_file_body(
 }
 
 static coro::CoroTask<FileResult> compress_file_parallel(
-    dstd::String file_path, int compression_level, std::size_t worker_count,
+    dstd::Path file_path, int compression_level, std::size_t worker_count,
     std::size_t chunk_size) {
     FileResult result;
     result.input_path = file_path;
-    result.output_path = dstd::fmt<"{}.gz">(file_path);
+    result.output_path = dstd::Path(dstd::fmt<"{}.gz">(file_path.str()));
 
     auto body = compress_file_body(result, file_path, compression_level,
                                    worker_count, chunk_size);
@@ -161,7 +163,7 @@ static coro::CoroTask<FileResult> compress_file_parallel(
     if (!outcome) {
         result.error_message =
             dstd::fmt<"Compression failed: {}">(outcome.error().c_str());
-        auto removing = runtime::fs::remove(dstd::PathView(result.output_path));
+        auto removing = runtime::fs::remove(result.output_path);
         // Best effort: the compression error is already recorded.
         (co_await std::move(removing)).discard();
     }
@@ -179,19 +181,17 @@ static int run_pgzip(const PgzipArgParse& cli) {
     const auto compression_level = cli.compression_level;
     const auto chunk_size = cli.chunk_size;
 
-    dstd::Vector<dstd::String> input_files;
+    dstd::Vector<dstd::Path> input_files;
     if (!cli.inputs.directory.empty()) {
-        auto found =
-            dstd::fs::files_with_extension(dstd::PathView(input_dir), ".pfw");
+        auto found = dstd::fs::files_with_extension(input_dir, ".pfw");
         if (!found) return cli::report_error(found.error());
-        for (const dstd::Path& file : *found)
-            input_files.emplace_back(file.str());
+        for (dstd::Path& file : *found) input_files.push_back(std::move(file));
     }
     for (const auto file : cli.inputs.files) {
-        if (dstd::PathView(file).extension() != ".pfw") continue;
+        if (file.extension() != ".pfw") continue;
         auto absolute = cli::absolute_path(file);
         if (!absolute) return cli::report_error(absolute.error());
-        input_files.emplace_back(absolute->str());
+        input_files.push_back(std::move(*absolute));
     }
 
     if (input_files.empty()) {
@@ -266,7 +266,7 @@ static int run_pgzip(const PgzipArgParse& cli) {
                                               100.0
                                         : 0.0;
                                 const dstd::StringView name =
-                                    dstd::PathView(path).filename();
+                                    path.view().filename();
                                 DFTRACER_UTILS_LOG_DEBUG(
                                     "Compressed {}: {} -> {} bytes ({:.1f}%)",
                                     name, result.original_size,
@@ -274,11 +274,10 @@ static int run_pgzip(const PgzipArgParse& cli) {
                             }
 
                             if (result.success) {
-                                auto removed =
-                                    dstd::fs::remove(dstd::PathView(path));
+                                auto removed = dstd::fs::remove(path);
                                 if (!removed.has_value())
                                     DFTRACER_UTILS_LOG_ERROR(
-                                        "Failed to remove {}: {}", path,
+                                        "Failed to remove {}: {}", path.str(),
                                         removed.error().c_str());
                             }
 

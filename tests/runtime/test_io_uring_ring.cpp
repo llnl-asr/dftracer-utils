@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
@@ -191,10 +192,13 @@ void fill_pattern(char* out, std::size_t size, int seed) {
 class TempFile {
    public:
     TempFile() {
-        const dstd::FmtResult written =
-            dstd::fmt_to<"{}/dftu_uring_ring_XXXXXX">(
-                path_, sizeof(path_) - 1, dstd::fs::temp_directory());
-        path_[written.size] = '\0';
+        const dstd::Path tmpl =
+            dstd::fs::temp_directory() / "dftu_uring_ring_XXXXXX";
+        const std::size_t size = tmpl.str().size() < sizeof(path_)
+                                     ? tmpl.str().size()
+                                     : sizeof(path_) - 1;
+        std::memcpy(path_, tmpl.c_str(), size);
+        path_[size] = '\0';
         fd_ = ::mkstemp(path_);
         REQUIRE(fd_ >= 0);
     }
@@ -1112,8 +1116,8 @@ dstd::Vector<pid_t> iowq_workers() {
     if (dir == nullptr) return workers;
     while (struct dirent* entry = ::readdir(dir)) {
         if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
-        const dstd::String path =
-            dstd::fmt<"/proc/self/task/{}/comm">(entry->d_name);
+        const dstd::Path path =
+            dstd::PathView("/proc/self/task") / entry->d_name / "comm";
         const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
         char comm[64];

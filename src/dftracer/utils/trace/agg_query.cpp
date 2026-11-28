@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -88,7 +89,7 @@ struct Source {
         return {};
     }
 
-    dstd::String path;
+    dstd::Path path;
     dstd::Optional<trace::index::Snapshot> snapshot;
     std::uint64_t params_hash;
 };
@@ -185,7 +186,7 @@ class Runner {
 
     coro::CoroTask<void> file_task(std::size_t source, std::size_t file,
                                    std::size_t seq);
-    coro::CoroTask<void> chunk_task(Source* source, const dstd::String* path,
+    coro::CoroTask<void> chunk_task(Source* source, const dstd::Path* path,
                                     const trace::index::gzip::ChunkSpan* span,
                                     const ChunkJob* job, std::size_t seq,
                                     std::size_t sub,
@@ -216,15 +217,15 @@ class Task {
     /// Fills `jobs` with the chunks to re-read, in chunk order, and `spans`
     /// with the chunk table of the file.
     coro::CoroTask<dstd::Result<void>> scan_file(
-        dstd::String path, dstd::Vector<ChunkJob>& jobs,
+        dstd::Path path, dstd::Vector<ChunkJob>& jobs,
         dstd::Vector<trace::index::gzip::ChunkSpan>& spans);
 
     coro::CoroTask<dstd::Result<void>> trace_jobs(
-        dstd::String path, dstd::Vector<ChunkJob>& jobs,
+        dstd::Path path, dstd::Vector<ChunkJob>& jobs,
         dstd::Vector<trace::index::gzip::ChunkSpan>& spans);
 
     coro::CoroTask<dstd::Result<void>> read_chunk(
-        dstd::String path, const trace::index::gzip::ChunkSpan& span,
+        dstd::Path path, const trace::index::gzip::ChunkSpan& span,
         const ChunkJob& job, const trace::index::gzip::ChunkSpan* spans);
 
    private:
@@ -297,18 +298,18 @@ class Task {
                    AggKey key);
 
     coro::CoroTask<dstd::Result<void>> whole_file_chunks(
-        dstd::String path, const trace::index::FileRef* file,
+        dstd::Path path, const trace::index::FileRef* file,
         std::size_t chunk_count, dstd::Vector<ChunkJob>& jobs);
 
     // The head of a line that a member boundary cut: the bytes before `chunk`
     // that follow the last newline.
     coro::CoroTask<dstd::Result<dstd::String>> tail_before(
-        dstd::String path, std::uint32_t chunk,
+        dstd::Path path, std::uint32_t chunk,
         const trace::index::gzip::ChunkSpan* spans);
 
     coro::CoroTask<
         dstd::Result<dstd::SharedPtr<trace::reader::internal::Reader>>>
-    open_reader(dstd::String path);
+    open_reader(dstd::Path path);
 
     void parse_lines_of(dstd::String& pending, std::uint32_t chunk,
                         const dstd::HashSet<AggGroup, AggGroupHash>* wanted);
@@ -549,7 +550,7 @@ coro::CoroTask<void> Runner::move_task(
 coro::CoroTask<void> Runner::file_task(std::size_t source, std::size_t file,
                                        std::size_t seq) {
     Source& src = *sources[source];
-    const dstd::String path(rules.q.sources[source].files[file]);
+    const dstd::Path path = rules.q.sources[source].files[file];
     dstd::Vector<ChunkJob> jobs;
     dstd::Vector<trace::index::gzip::ChunkSpan> spans;
     {
@@ -587,7 +588,7 @@ coro::CoroTask<void> Runner::file_task(std::size_t source, std::size_t file,
 }
 
 coro::CoroTask<void> Runner::chunk_task(
-    Source* source, const dstd::String* path,
+    Source* source, const dstd::Path* path,
     const trace::index::gzip::ChunkSpan* spans, const ChunkJob* job,
     std::size_t seq, std::size_t sub, std::atomic<std::size_t>* dropped) {
     co_await permits->acquire(1);
@@ -608,7 +609,7 @@ coro::CoroTask<void> Runner::chunk_task(
 }
 
 coro::CoroTask<dstd::Result<void>> Task::scan_file(
-    dstd::String path, dstd::Vector<ChunkJob>& jobs,
+    dstd::Path path, dstd::Vector<ChunkJob>& jobs,
     dstd::Vector<trace::index::gzip::ChunkSpan>& spans) {
     if (!src_.snapshot)
         co_return common::make_error<
@@ -718,7 +719,7 @@ coro::CoroTask<dstd::Result<void>> Task::scan_file(
 }
 
 coro::CoroTask<dstd::Result<void>> Task::trace_jobs(
-    dstd::String path, dstd::Vector<ChunkJob>& jobs,
+    dstd::Path path, dstd::Vector<ChunkJob>& jobs,
     dstd::Vector<trace::index::gzip::ChunkSpan>& spans) {
     ++stats.files;
     dstd::Optional<trace::index::FileRef> file;
@@ -744,8 +745,8 @@ coro::CoroTask<dstd::Result<void>> Task::trace_jobs(
 }
 
 coro::CoroTask<dstd::Result<void>> Task::whole_file_chunks(
-    dstd::String path, const trace::index::FileRef* file,
-    std::size_t chunk_count, dstd::Vector<ChunkJob>& jobs) {
+    dstd::Path path, const trace::index::FileRef* file, std::size_t chunk_count,
+    dstd::Vector<ChunkJob>& jobs) {
     dstd::Vector<std::uint64_t> chunks;
     bool pruned_to_list = false;
     if (r_.has_time && src_.snapshot) {
@@ -940,7 +941,7 @@ void Task::take_bins(const trace::index::schemas::dft::agg::AggPartial& p,
 }
 
 coro::CoroTask<dstd::Result<dstd::SharedPtr<trace::reader::internal::Reader>>>
-Task::open_reader(dstd::String path) {
+Task::open_reader(dstd::Path path) {
     auto input =
         trace::reader::IndexedReadInput::from_file(path).with_index(src_.path);
     trace::reader::IndexedFileReaderUtility utility;
@@ -949,7 +950,7 @@ Task::open_reader(dstd::String path) {
 }
 
 coro::CoroTask<dstd::Result<dstd::String>> Task::tail_before(
-    dstd::String path, std::uint32_t chunk,
+    dstd::Path path, std::uint32_t chunk,
     const trace::index::gzip::ChunkSpan* spans) {
     auto opened = co_await open_reader(std::move(path));
     if (!opened) co_return opened.error();
@@ -1029,7 +1030,7 @@ void Task::parse_lines_of(dstd::String& pending, std::uint32_t chunk,
 }
 
 coro::CoroTask<dstd::Result<void>> Task::read_chunk(
-    dstd::String path, const trace::index::gzip::ChunkSpan& span,
+    dstd::Path path, const trace::index::gzip::ChunkSpan& span,
     const ChunkJob& job, const trace::index::gzip::ChunkSpan* spans) {
     ++stats.chunks_reread;
     dstd::HashSet<AggGroup, AggGroupHash> wanted;

@@ -23,12 +23,11 @@ ChunkWriter::~ChunkWriter() {
 }
 
 coro::CoroTask<dstd::Result<void>> ChunkWriter::open() {
-    const dstd::PathView output_dir(config_.output_dir);
-    auto checking = runtime::fs::exists(output_dir);
+    auto checking = runtime::fs::exists(config_.output_dir);
     auto checked = co_await std::move(checking);
     const bool found = co_await coro::or_fail(std::move(checked));
     if (!found) {
-        auto creating = runtime::fs::create_directories(output_dir);
+        auto creating = runtime::fs::create_directories(config_.output_dir);
         auto created = co_await std::move(creating);
         co_await coro::or_fail(std::move(created));
     }
@@ -39,14 +38,14 @@ coro::CoroTask<dstd::Result<void>> ChunkWriter::open() {
     opts.memory_budget = config_.memory_budget;
     opts.part_size = config_.chunk_size_bytes;
     opts.part_name = [this](std::size_t idx) {
-        return dstd::fmt<"{}/{}_chunk{}.pfw{}">(
-            config_.output_dir, config_.base_name, idx,
-            (config_.compress ? ".gz" : ""));
+        return config_.output_dir /
+               dstd::fmt<"{}_chunk{}.pfw{}">(config_.base_name, idx,
+                                             (config_.compress ? ".gz" : ""));
     };
-    opts.on_part = [this](std::size_t part, dstd::StringView path,
+    opts.on_part = [this](std::size_t part, dstd::PathView path,
                           std::uint64_t uc_bytes, std::uint64_t lines) {
         chunks_.push_back(ChunkInfo{
-            .path = dstd::String(path),
+            .path = dstd::Path(path),
             .bytes_written = static_cast<std::size_t>(uc_bytes),
             .events_written = static_cast<std::size_t>(lines),
             .chunk_index = static_cast<int>(part),
@@ -57,7 +56,7 @@ coro::CoroTask<dstd::Result<void>> ChunkWriter::open() {
                                       static_cast<std::size_t>(uc_bytes));
         }
     };
-    dstd::String first_part = opts.part_name(0);
+    dstd::Path first_part = opts.part_name(0);
     auto opening = GzipLineWriter::open(std::move(first_part), std::move(opts));
     writer_.emplace(co_await std::move(opening).or_fail());
     open_ = true;

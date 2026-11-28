@@ -256,7 +256,7 @@ void start(
         return;
     }
     plan->scope->spawn(
-        walk_root(plan, dstd::Path(root.str()), plan->channel->producer()));
+        walk_root(plan, dstd::Path(root), plan->channel->producer()));
 }
 
 dstd::SharedPtr<WalkPlan> start_find(coro::Scope& scope, dstd::PathView root,
@@ -552,35 +552,35 @@ struct StatSlice {
 
 coro::CoroTask<dstd::Expected<dstd::Vector<Entry>, dstd::Error>> list_dir(
     dstd::PathView path) {
-    return list_owned(dstd::Path(path.str()));
+    return list_owned(dstd::Path(path));
 }
 
 coro::CoroTask<dstd::Expected<dstd::fs::FileStat, dstd::Error>> stat(
     dstd::PathView path) {
-    return stat_owned(dstd::Path(path.str()));
+    return stat_owned(dstd::Path(path));
 }
 
 coro::CoroTask<dstd::Expected<dstd::String, dstd::Error>> read_file(
     dstd::PathView path) {
-    return read_owned(dstd::Path(path.str()));
+    return read_owned(dstd::Path(path));
 }
 
 coro::CoroTask<dstd::Expected<void, dstd::Error>> write_file(
     dstd::PathView path, dstd::StringView data) {
-    return write_owned(dstd::Path(path.str()), data);
+    return write_owned(dstd::Path(path), data);
 }
 
 coro::CoroTask<dstd::Expected<bool, dstd::Error>> exists(dstd::PathView path) {
-    return exists_owned(dstd::Path(path.str()));
+    return exists_owned(dstd::Path(path));
 }
 
 coro::CoroTask<dstd::Expected<bool, dstd::Error>> create_directories(
     dstd::PathView path) {
-    return create_directories_owned(dstd::Path(path.str()));
+    return create_directories_owned(dstd::Path(path));
 }
 
 coro::CoroTask<dstd::Expected<bool, dstd::Error>> remove(dstd::PathView path) {
-    return remove_owned(dstd::Path(path.str()));
+    return remove_owned(dstd::Path(path));
 }
 
 coro::CoroTask<dstd::Vector<dstd::Expected<dstd::fs::FileStat, dstd::Error>>>

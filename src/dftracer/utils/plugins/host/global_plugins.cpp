@@ -46,10 +46,10 @@ dstd::HashMap<dstd::String, Entry>& entries(State& s) {
     return *s.entries;
 }
 
-dstd::String key_of(dstd::StringView path) {
-    if (auto canonical = dstd::fs::canonical(dstd::PathView(path)))
+dstd::String key_of(dstd::PathView path) {
+    if (auto canonical = dstd::fs::canonical(path))
         return dstd::String(canonical->str());
-    return dstd::String(path);
+    return dstd::String(path.str());
 }
 
 // With the lock held, before the state allocates anything: frees it all at
@@ -73,7 +73,7 @@ void hook(State& s) {
 
 // With the lock held. Loads `path` or joins it; `from_env` marks it for the
 // process.
-dstd::Result<void> load_locked(State& s, dstd::StringView path, bool from_env) {
+dstd::Result<void> load_locked(State& s, dstd::PathView path, bool from_env) {
     hook(s);
     const dstd::String key = key_of(path);
     auto& all = entries(s);
@@ -85,7 +85,7 @@ dstd::Result<void> load_locked(State& s, dstd::StringView path, bool from_env) {
         return {};
     }
     t_loading = true;
-    auto built = Plugins::builder().add(dstd::String(path)).build();
+    auto built = Plugins::builder().add(dstd::Path(path)).build();
     t_loading = false;
     if (!built) return built.error();
     Entry entry;
@@ -121,7 +121,7 @@ dstd::Result<void> ensure_global_plugins() {
     return {};
 }
 
-bool with_global_plugin(dstd::StringView path,
+bool with_global_plugin(dstd::PathView path,
                         dstd::Function<void(const Plugins&)> use) {
     if (t_loading) return false;
     State& s = state();
@@ -133,13 +133,13 @@ bool with_global_plugin(dstd::StringView path,
     return true;
 }
 
-dstd::Result<void> load_plugin(dstd::StringView path) {
+dstd::Result<void> load_plugin(dstd::PathView path) {
     State& s = state();
     const std::lock_guard<std::mutex> lock(s.mutex);
     return load_locked(s, path, false);
 }
 
-dstd::Result<void> unload_plugin(dstd::StringView path) {
+dstd::Result<void> unload_plugin(dstd::PathView path) {
     State& s = state();
     dstd::UniquePtr<Plugins> dropped;
     {
@@ -149,13 +149,13 @@ dstd::Result<void> unload_plugin(dstd::StringView path) {
         auto found = all.find(key_of(path));
         if (found == all.end() || found->second.holders == 0)
             return common::make_error<"plugin '{}' is not loaded">(
-                common::ErrorCode::NotFound, path);
+                common::ErrorCode::NotFound, path.str());
         if (found->second.holders == 1 && !found->second.from_env &&
             found->second.set->in_use())
             return common::make_error<
                 "plugin '{}' cannot be unloaded: a scan through one of its "
                 "formats is still open">(common::ErrorCode::InvalidArgument,
-                                         path);
+                                         path.str());
         if (--found->second.holders > 0 || found->second.from_env) return {};
         dropped = std::move(found->second.set);
         all.erase(found);

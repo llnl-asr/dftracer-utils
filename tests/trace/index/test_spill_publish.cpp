@@ -38,8 +38,7 @@ constexpr std::uint64_t MIB = std::uint64_t{1} << 20;
 
 // Small gzip members, so the file has about a thousand chunks and a small
 // budget forces the bloom tier to spill.
-dstd::String write_trace(dstd::CStringView dir, dstd::StringView name,
-                         int events) {
+dstd::Path write_trace(dstd::PathView dir, dstd::StringView name, int events) {
     dstd::String out;
     out += "[\n";
     std::uint64_t ts = 1000000;
@@ -52,11 +51,11 @@ dstd::String write_trace(dstd::CStringView dir, dstd::StringView name,
             i % 600, i % 50);
     }
     out += "]\n";
-    const auto plain = dstd::String(dir) + "/" + dstd::String(name) + ".pfw";
+    const auto plain = dir / (dstd::String(name) + ".pfw");
     {
         dstd::fs::write_file(dstd::PathView(plain), out).discard();
     }
-    const auto gz = plain + ".gz";
+    const auto gz = dftu_utils_test::with_suffix(plain, ".gz");
     REQUIRE(
         dftu_utils_test::compress_file_to_gzip_multimember(plain, gz, 2048));
     dstd::fs::remove(plain).discard();
@@ -64,8 +63,7 @@ dstd::String write_trace(dstd::CStringView dir, dstd::StringView name,
 }
 
 trace::index::build::IndexBuildBatchResult run_build(
-    dstd::CStringView file, dstd::CStringView index_dir,
-    std::uint64_t memory_budget,
+    dstd::PathView file, dstd::PathView index_dir, std::uint64_t memory_budget,
     trace::index::build::IndexBuildBatchConfig::AggFoldFactory
         agg_fold_factory = {}) {
     trace::index::build::IndexBuildBatchResult out;
@@ -73,8 +71,8 @@ trace::index::build::IndexBuildBatchResult run_build(
     auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
         auto config =
             dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
-        config->file_paths = {dstd::String(dstd::StringView(file))};
-        config->index_dir = index_dir;
+        config->file_paths = {dstd::Path(file)};
+        config->index_dir = dstd::Path(index_dir);
         config->parallelism = 2;
         config->memory_budget = memory_budget;
         config->agg_fold_factory = std::move(agg_fold_factory);
@@ -89,9 +87,9 @@ trace::index::build::IndexBuildBatchResult run_build(
     return out;
 }
 
-dstd::String index_root(dstd::CStringView file, dstd::CStringView dir) {
-    return dstd::String(trace::index::normalize_index_root(
-        trace::internal::determine_index_path(file, dir)));
+dstd::Path index_root(dstd::PathView file, dstd::PathView dir) {
+    return trace::index::normalize_index_root(
+        trace::internal::determine_index_path(file, dir));
 }
 
 }  // namespace
@@ -100,7 +98,7 @@ TEST_SUITE("SpillPublish") {
     TEST_CASE("a spilled file is never visible without its tier") {
         dftu_utils_test::TestEnvironment env(10);
         const auto file = write_trace(env.dir(), "spill", 12000);
-        const auto dir = env.dir() + "/idx";
+        const auto dir = env.dir() / "idx";
         const auto logical = fileio::get_logical_path(file);
         auto index = trace::index::Index::open(index_root(file, dir));
         REQUIRE(index);
@@ -143,10 +141,10 @@ TEST_SUITE("SpillPublish") {
     TEST_CASE("a file written through is never visible without its rows") {
         dftu_utils_test::TestEnvironment env(10);
         const auto file = write_trace(env.dir(), "through", 12000);
-        const auto dir = env.dir() + "/idx";
+        const auto dir = env.dir() / "idx";
         const auto logical = fileio::get_logical_path(file);
         const auto path =
-            dstd::String(trace::internal::determine_index_path(file, dir));
+            trace::internal::determine_index_path(file, dir.str());
         auto index = trace::index::Index::open(index_root(file, dir));
         REQUIRE(index);
 
@@ -205,7 +203,7 @@ TEST_SUITE("SpillPublish") {
             CAPTURE(budget);
             dftu_utils_test::TestEnvironment env(10);
             const auto file = write_trace(env.dir(), "plugin", 12000);
-            const auto dir = env.dir() + "/idx";
+            const auto dir = env.dir() / "idx";
             const auto logical = fileio::get_logical_path(file);
             REQUIRE(run_build(file, dir, budget).indexed == 1);
 

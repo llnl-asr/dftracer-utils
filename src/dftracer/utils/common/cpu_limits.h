@@ -2,7 +2,7 @@
 #ifndef DFTRACER_UTILS_COMMON_CPU_LIMITS_H
 #define DFTRACER_UTILS_COMMON_CPU_LIMITS_H
 
-#include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/path.h>
 
 #include <cstddef>
 #include <limits>
@@ -16,8 +16,8 @@ inline constexpr std::size_t UNLIMITED_THREADS =
 /// Where the readers look. The defaults are the live system; a test points
 /// them at a copy of the cgroup tree.
 struct CgroupFs {
-    dstd::StringView proc_cgroup = "/proc/self/cgroup";
-    dstd::StringView root = "/sys/fs/cgroup";
+    dstd::PathView proc_cgroup = "/proc/self/cgroup";
+    dstd::PathView root = "/sys/fs/cgroup";
 };
 
 /// The CPUs the CPU quota of the process's cgroup allows, rounded up: the

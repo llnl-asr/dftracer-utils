@@ -7,6 +7,7 @@
 
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/index.h>
@@ -40,8 +41,7 @@ class PlanSnapshots {
     template <class File>
     const trace::index::Snapshot* open(const File& file) {
         if (file.index_path.empty()) return nullptr;
-        auto [it, fresh] =
-            snaps_.try_emplace(dstd::String(dstd::StringView(file.index_path)));
+        auto [it, fresh] = snaps_.try_emplace(file.index_path);
         if (fresh) {
             auto opened = trace::index::plan::open_snapshot(it->first);
             if (opened) it->second.emplace(std::move(*opened));
@@ -50,8 +50,7 @@ class PlanSnapshots {
     }
 
    private:
-    dstd::Map<dstd::String, dstd::Optional<trace::index::Snapshot>, std::less<>>
-        snaps_;
+    dstd::Map<dstd::Path, dstd::Optional<trace::index::Snapshot>> snaps_;
 };
 
 }  // namespace dftracer::utils::trace::index::cache

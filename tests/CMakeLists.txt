@@ -603,6 +603,7 @@ set(TEST_CPP_SOURCES
     dstd/test_path.cpp
     dstd/test_file.cpp
     dstd/test_fs.cpp
+    dstd/test_fs_allocations.cpp
     dstd/test_process.cpp
     dstd/test_raw_buffer.cpp
     dstd/test_expected.cpp
@@ -775,6 +776,9 @@ if(DFTRACER_UTILS_TEST_PROBES)
     )
 endif()
 
+set(DFTRACER_UTILS_MEMORY_DEBUG_TESTS trace/index/test_parse_allocations
+                                      dstd/test_path
+                                      dstd/test_fs_allocations)
 foreach(test_file ${TEST_CPP_SOURCES})
   # Extract path and filename
   string(REPLACE ".cpp" "" bin_exec ${test_file})
@@ -893,7 +897,7 @@ foreach(test_file ${TEST_CPP_SOURCES})
 
   # The allocator counts its allocations only in debug mode, which is fixed
   # before the first allocation.
-  if(bin_exec STREQUAL "trace/index/test_parse_allocations")
+  if(bin_exec IN_LIST DFTRACER_UTILS_MEMORY_DEBUG_TESTS)
     set_tests_properties(${bin_exec} PROPERTIES ENVIRONMENT
                                            "DFTRACER_UTILS_MEMORY_DEBUG=1")
   endif()

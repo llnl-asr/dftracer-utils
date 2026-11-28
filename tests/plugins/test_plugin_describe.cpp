@@ -50,10 +50,10 @@ struct Described {
     dstd::Vector<Info> info;
 };
 
-Described describe_one(dstd::StringView path) {
+Described describe_one(dstd::PathView path) {
     Described d;
     auto built =
-        plugins::host::Plugins::Builder().add(dstd::String(path)).build();
+        plugins::host::Plugins::Builder().add(dstd::Path(path)).build();
     if (!built) {
         d.error = built.error().message();
         return d;
@@ -109,7 +109,7 @@ const Info* only(const Described& d) {
 struct Loaded {
     Described d;
     const Info* p;
-    explicit Loaded(dstd::StringView path) : d(describe_one(path)), p(only(d)) {
+    explicit Loaded(dstd::PathView path) : d(describe_one(path)), p(only(d)) {
         REQUIRE(p != nullptr);
     }
 };

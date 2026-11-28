@@ -257,14 +257,14 @@ struct Scratch : plugin_test::Scratch {
     Scratch() : plugin_test::Scratch("explain") {}
 };
 
-dstd::String write_rows(dstd::StringView dir, dstd::StringView name,
-                        dstd::StringView magic, std::int64_t rows) {
+dstd::Path write_rows(dstd::PathView dir, dstd::StringView name,
+                      dstd::StringView magic, std::int64_t rows) {
     dstd::String text(magic);
     text.push_back('\n');
     for (std::int64_t i = 1; i <= rows; ++i)
         text += dstd::to_string(i) + " n" + dstd::to_string(i) + "\n";
-    const dstd::String path = dstd::String(dir) + "/" + dstd::String(name);
-    REQUIRE(dstd::fs::write_file(dstd::PathView(path), text).has_value());
+    const dstd::Path path = dir / name;
+    REQUIRE(dstd::fs::write_file(path, text).has_value());
     return path;
 }
 
@@ -273,9 +273,10 @@ dstd::String write_rows(dstd::StringView dir, dstd::StringView name,
 TEST_CASE("a file format with an explain hook prints its lines") {
     Scratch s;
     auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-    const dstd::String path = write_rows(s.data, "a.rows", "CHK1", 16);
-    const dstd::String plan =
-        LazyFrame::scan_file(path, s.index).filter(id_above(12)).explain();
+    const dstd::Path path = write_rows(s.data, "a.rows", "CHK1", 16);
+    const dstd::String plan = LazyFrame::scan_file(path.str(), s.index)
+                                  .filter(id_above(12))
+                                  .explain();
     CAPTURE(plan);
     CHECK(has(plan,
               "file format 'chunked_format.rows': chunks=4 of 4 read; "
@@ -285,8 +286,9 @@ TEST_CASE("a file format with an explain hook prints its lines") {
 TEST_CASE("a file format without the hook shows only the chunks it reads") {
     Scratch s;
     auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-    const dstd::String path = write_rows(s.data, "a.plain", "PLN1", 16);
-    const dstd::String plan = LazyFrame::scan_file(path, s.index).explain();
+    const dstd::Path path = write_rows(s.data, "a.plain", "PLN1", 16);
+    const dstd::String plan =
+        LazyFrame::scan_file(path.str(), s.index).explain();
     CAPTURE(plan);
     CHECK(has(plan, "file format 'chunked_format.plain': chunks=4 of 4 read"));
     CHECK_FALSE(has(plan, "chunk_rows"));
@@ -295,9 +297,9 @@ TEST_CASE("a file format without the hook shows only the chunks it reads") {
 TEST_CASE("explain analyze counts the chunks a format scan opened") {
     Scratch s;
     auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-    const dstd::String path = write_rows(s.data, "a.rows", "CHK1", 16);
+    const dstd::Path path = write_rows(s.data, "a.rows", "CHK1", 16);
     const dstd::String text =
-        analyze(LazyFrame::scan_file(path, s.index).filter(id_above(12)));
+        analyze(LazyFrame::scan_file(path.str(), s.index).filter(id_above(12)));
     CAPTURE(text);
     CHECK(has(text, "pushed filter 0: no"));
     CHECK(has(text, "counter chunked_format.rows.chunks: 4"));

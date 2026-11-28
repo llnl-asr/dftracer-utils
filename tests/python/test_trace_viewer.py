@@ -826,7 +826,9 @@ class TestTraceViewer:
     def test_aggregate_partial_merge_matches_collect(self):
         """Distributed partial+merge equals a single collect (incl. mean/std)."""
         with Environment(lines=300) as env:
-            files = [env.create_test_gzip_file(f"f{k}/t{k}.pfw.gz") for k in range(3)]
+            files = [
+                env.create_test_gzip_file(os.path.join(f"f{k}", f"t{k}.pfw.gz")) for k in range(3)
+            ]
             with dftu_utils.index.Indexer(files=files, index_dir=env.temp_dir) as ix:
                 ix.ensure()
 
@@ -856,7 +858,7 @@ class TestTraceViewer:
             def view():
                 return (
                     TraceViewer(gz)
-                    .rollup_root(env.temp_dir + "/vc")
+                    .rollup_root(os.path.join(env.temp_dir, "vc"))
                     .group_by("cat")
                     .time_bucket(1000)
                     .agg("count", "mean:dur")
@@ -891,7 +893,7 @@ class TestTraceViewer:
             assert isinstance(base.agg("count"), TraceViewer)
             agg = base.group_by("cat").time_bucket(1000)
             assert isinstance(agg, TraceViewer)
-            assert agg.rollup_root(env.temp_dir + "/vc").reconstruct_if_cached() is None
+            assert agg.rollup_root(os.path.join(env.temp_dir, "vc")).reconstruct_if_cached() is None
             with pytest.raises(TypeError):
                 base.collect(cache=True)
 

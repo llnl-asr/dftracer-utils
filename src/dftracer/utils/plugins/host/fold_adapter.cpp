@@ -18,6 +18,7 @@
 #include <dftracer/utils/dstd/intern_cache.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -985,7 +986,8 @@ dftu_status host_trace_open_write(::dftu_ctx* ctx, void* h, const char* path,
         return host_fail(ctx, DFTU_E_INVALID,
                          "trace_open_write: the path and out must be set");
     }
-    *out = static_cast<PluginFold*>(h)->make_trace_writer(dstd::String(path));
+    *out = static_cast<PluginFold*>(h)->make_trace_writer(
+        dstd::Path(dstd::StringView(path)));
     return DFTU_OK;
 }
 
@@ -1021,7 +1023,7 @@ dftu_status host_trace_read(::dftu_ctx* ctx, void* h, const char* path,
                          "trace_read: the path and on_batch must be set");
     }
     auto& intern = static_cast<PluginFold*>(h)->intern_table();
-    dstd::String p(path);
+    const dstd::Path p{dstd::StringView(path)};
     dftu_status failed = DFTU_OK;
     const auto ran = dftracer::utils::default_runtime().block_on(coro::named(
         "dft-plugin-trace-read", [&]() -> coro::CoroTask<dstd::Result<void>> {
@@ -1179,7 +1181,7 @@ void PluginFold::release_handle(const void* raw) {
     }
 }
 
-::dftu_trace_writer* PluginFold::make_trace_writer(dstd::String path) {
+::dftu_trace_writer* PluginFold::make_trace_writer(dstd::Path path) {
     auto tw = dstd::make_unique<PluginTraceWriter>();
     tw->path = std::move(path);
     trace_writers_.push_back(std::move(tw));
@@ -1197,7 +1199,7 @@ dstd::Result<void> write_trace_file(const PluginTraceWriter& tw) {
         fileio::GzipLineWriterBlocking::open(tw.path, std::move(opts));
     if (!opened) {
         return common::make_error<"trace_close: cannot open '{}': {}">(
-            common::ErrorCode::Io, tw.path, opened.error().message());
+            common::ErrorCode::Io, tw.path.str(), opened.error().message());
     }
     auto& writer = *opened;
     const dstd::StringView buf = tw.buffer;
@@ -1208,13 +1210,13 @@ dstd::Result<void> write_trace_file(const PluginTraceWriter& tw) {
         cut = cut == dstd::StringView::npos || cut >= end ? end : cut + 1;
         if (!writer.append(buf.substr(pos, cut - pos))) {
             return common::make_error<"trace_close: cannot write '{}'">(
-                common::ErrorCode::Io, tw.path);
+                common::ErrorCode::Io, tw.path.str());
         }
         pos = cut;
     }
     if (!writer.close(buf.substr(end))) {
         return common::make_error<"trace_close: cannot finish '{}'">(
-            common::ErrorCode::Io, tw.path);
+            common::ErrorCode::Io, tw.path.str());
     }
     return {};
 }

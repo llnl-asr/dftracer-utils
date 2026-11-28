@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/memory/budget.h>
@@ -77,9 +78,9 @@ using StageProducer = decltype(std::declval<StageChannel&>().producer());
 // the parse and the fold steps run beside the compression that follows.
 class WriteFeed::File : public std::enable_shared_from_this<WriteFeed::File> {
    public:
-    dstd::String final_path;
+    dstd::Path final_path;
     dstd::String logical_path;
-    dstd::String index_root;
+    dstd::Path index_root;
     dstd::UniquePtr<dftracer::utils::dstd::StringIntern> intern;
     dstd::UniquePtr<extensions::BloomFold> bloom;
     dstd::UniquePtr<extensions::RowSetFold> rowset;
@@ -162,13 +163,12 @@ dstd::Result<WriteFeed> WriteFeed::open(IndexerOptions options) {
                                              std::move(*config), *schema));
 }
 
-dstd::Result<WriteFeed::File*> WriteFeed::add_file(
-    dstd::StringView final_path) {
+dstd::Result<WriteFeed::File*> WriteFeed::add_file(dstd::Path final_path) {
     Impl& s = *impl_;
     auto file = dstd::make_shared<File>();
     file->budget = s.budget;
     file->drain_every = s.drain_every;
-    file->final_path = dstd::String(final_path);
+    file->final_path = std::move(final_path);
     file->logical_path = fileio::get_logical_path(file->final_path);
     file->index_root = trace::internal::determine_index_path(
         file->final_path, s.options.index_dir);
@@ -340,8 +340,8 @@ dstd::Result<void> WriteFeed::finish(File& file,
                                      std::int64_t table_rows) {
     if (members.size() != file.fed_bytes.size())
         return common::make_error<"{} has {} members, the index was fed {}">(
-            ErrorCode::Internal, dstd::StringView(file.final_path),
-            members.size(), file.fed_bytes.size());
+            ErrorCode::Internal, file.final_path.str(), members.size(),
+            file.fed_bytes.size());
     gzip::GzipBuildArtifacts a;
     a.checkpoint_size = impl_->options.checkpoint_size;
     std::uint64_t compressed = 0;
@@ -351,8 +351,8 @@ dstd::Result<void> WriteFeed::finish(File& file,
             return common::make_error<
                 "member {} of {} holds {} bytes in {} lines, the index was "
                 "fed {} bytes in {} lines">(
-                ErrorCode::Internal, i, dstd::StringView(file.final_path),
-                m.uc_size, m.lines, file.fed_bytes[i], file.fed_lines[i]);
+                ErrorCode::Internal, i, file.final_path.str(), m.uc_size,
+                m.lines, file.fed_bytes[i], file.fed_lines[i]);
         gzip::GzipMemberRecord r;
         r.member_idx = i;
         r.c_offset = m.c_offset;
@@ -379,7 +379,7 @@ dstd::Result<void> WriteFeed::finish(File& file,
 
 coro::CoroTask<dstd::Result<void>> WriteFeed::commit() {
     Impl& s = *impl_;
-    dstd::Map<dstd::String, dstd::Vector<File*>> by_root;
+    dstd::Map<dstd::Path, dstd::Vector<File*>> by_root;
     for (const auto& f : s.files)
         if (f->finished) by_root[f->index_root].push_back(f.get());
     for (auto& [root, files] : by_root) {
@@ -400,13 +400,13 @@ coro::CoroTask<dstd::Result<void>> WriteFeed::commit() {
             struct stat st{};
             if (::stat(f->final_path.c_str(), &st) != 0)
                 co_return common::make_error<"cannot stat {}">(
-                    ErrorCode::Io, dstd::StringView(f->final_path));
+                    ErrorCode::Io, f->final_path.str());
             const auto size = static_cast<std::uint64_t>(st.st_size);
             dstd::OpenOptions read;
-            auto opened = dstd::File::open(dstd::PathView(f->final_path), read);
+            auto opened = dstd::File::open(f->final_path, read);
             if (!opened)
                 co_return common::make_error<"cannot open {}: {}">(
-                    ErrorCode::Io, dstd::StringView(f->final_path),
+                    ErrorCode::Io, f->final_path.str(),
                     opened.error().message());
             const SourceStat stat{static_cast<std::uint64_t>(st.st_mtime), size,
                                   fileio::calculate_file_hash(*opened, size)};
@@ -425,7 +425,7 @@ coro::CoroTask<dstd::Result<void>> WriteFeed::commit() {
             build::FileAdmission::Ticket ticket;
             if (!build::fill_index_job(*started, job, ticket))
                 co_return common::make_error<"index of {}: {}">(
-                    ErrorCode::Io, dstd::StringView(f->final_path),
+                    ErrorCode::Io, f->final_path.str(),
                     dstd::StringView(job.error_message));
             if (f->is_table)
                 started->finish(store::IndexExtension::Agg, agg_params);
@@ -434,7 +434,7 @@ coro::CoroTask<dstd::Result<void>> WriteFeed::commit() {
             const dstd::String staged = co_await std::move(adding);
             if (!staged.empty())
                 co_return common::make_error<"index of {}: {}">(
-                    ErrorCode::Io, dstd::StringView(f->final_path),
+                    ErrorCode::Io, f->final_path.str(),
                     dstd::StringView(staged));
         }
         auto committing = group.commit();

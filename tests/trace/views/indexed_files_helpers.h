@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TESTS_TRACE_VIEWS_INDEXED_FILES_HELPERS_H
 
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -22,18 +23,20 @@ namespace indexed_files_helpers {
 // Writes `<env>/f<i>/t.pfw` through `write`, compresses it into gzip members of
 // `member_bytes` (one member when zero) and removes the plain file.
 template <class Write>
-dftracer::utils::dstd::String write_gz_file(
-    dftu_utils_test::TestEnvironment& env, int i, std::size_t member_bytes,
-    Write&& write) {
-    const dftracer::utils::dstd::String dir =
-        env.dir() + "/f" + dftracer::utils::dstd::to_string(i);
+dftracer::utils::dstd::Path write_gz_file(dftu_utils_test::TestEnvironment& env,
+                                          int i, std::size_t member_bytes,
+                                          Write&& write) {
+    const dftracer::utils::dstd::Path dir =
+        env.dir() / (dftracer::utils::dstd::String("f") +
+                     dftracer::utils::dstd::to_string(i));
     REQUIRE(dftracer::utils::dstd::fs::create_directories(dir).has_value());
-    const dftracer::utils::dstd::String plain = dir + "/t.pfw";
+    const dftracer::utils::dstd::Path plain = dir / "t.pfw";
     {
         dftu_utils_test::FileOut o(plain);
         write(o);
     }
-    const dftracer::utils::dstd::String out = plain + ".gz";
+    const dftracer::utils::dstd::Path out =
+        dftu_utils_test::with_suffix(plain, ".gz");
     if (member_bytes == 0)
         REQUIRE(dftu_utils_test::compress_file_to_gzip(plain, out));
     else
@@ -44,29 +47,26 @@ dftracer::utils::dstd::String write_gz_file(
 }
 
 // Builds one index over `gz` with `options` and returns its path.
-inline dftracer::utils::dstd::String index_files(
-    dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> gz,
+inline dftracer::utils::dstd::Path index_files(
+    dftracer::utils::dstd::Span<const dftracer::utils::dstd::Path> gz,
     const dftracer::utils::trace::index::IndexerOptions& options) {
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
                                 dftu_utils_test::dstd_paths(gz), options))
             .build());
-    return dftracer::utils::dstd::String(
-        dftracer::utils::trace::internal::determine_index_path(
-            gz.front(), options.index_dir));
+    return dftracer::utils::trace::internal::determine_index_path(
+        gz.front(), options.index_dir);
 }
 
 struct IndexedFiles {
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> gz;
-    dftracer::utils::dstd::String index_path;
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> gz;
+    dftracer::utils::dstd::Path index_path;
 
     dftracer::utils::dstd::Vector<dftracer::utils::trace::views::ViewFile>
     files() const {
         dftracer::utils::dstd::Vector<dftracer::utils::trace::views::ViewFile>
             out;
-        for (const auto& g : gz)
-            out.push_back({dftracer::utils::dstd::String(g),
-                           dftracer::utils::dstd::String(index_path)});
+        for (const auto& g : gz) out.push_back({g, index_path});
         return out;
     }
 

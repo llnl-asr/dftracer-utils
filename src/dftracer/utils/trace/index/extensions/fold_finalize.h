@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/trace/index/index.h>
@@ -22,23 +23,23 @@ namespace dftracer::utils::trace::index::extensions {
 /// cannot be opened or read.
 inline const trace::index::Snapshot* held_snapshot(
     dstd::HashMap<dstd::String, trace::index::Snapshot>& snapshots,
-    dstd::StringView index_path, dstd::StringView what) {
-    auto at = snapshots.find(index_path);
+    dstd::PathView index_path, dstd::StringView what) {
+    auto at = snapshots.find(index_path.str());
     if (at != snapshots.end()) return &at->second;
     const auto checked = trace::index::Index::open(
         trace::index::normalize_index_root(index_path));
     if (!checked) {
-        DFTRACER_UTILS_LOG_WARN("{} check failed for {}: {}", what, index_path,
-                                checked.error().format());
+        DFTRACER_UTILS_LOG_WARN("{} check failed for {}: {}", what,
+                                index_path.str(), checked.error().format());
         return nullptr;
     }
     auto taken = checked->snapshot();
     if (!taken) {
-        DFTRACER_UTILS_LOG_WARN("{} check failed for {}: {}", what, index_path,
-                                taken.error().format());
+        DFTRACER_UTILS_LOG_WARN("{} check failed for {}: {}", what,
+                                index_path.str(), taken.error().format());
         return nullptr;
     }
-    return &snapshots.emplace(dstd::String(index_path), std::move(*taken))
+    return &snapshots.emplace(dstd::String(index_path.str()), std::move(*taken))
                 .first->second;
 }
 
@@ -47,8 +48,8 @@ inline const trace::index::Snapshot* held_snapshot(
 /// names @p what.
 inline bool lacks_extension(
     dstd::HashMap<dstd::String, trace::index::Snapshot>& snapshots,
-    dstd::StringView index_path, dstd::StringView what,
-    dstd::StringView logical, trace::index::store::IndexExtension extension) {
+    dstd::PathView index_path, dstd::StringView what, dstd::StringView logical,
+    trace::index::store::IndexExtension extension) {
     const trace::index::Snapshot* held =
         held_snapshot(snapshots, index_path, what);
     if (!held) return false;
@@ -61,7 +62,7 @@ inline bool lacks_extension(
 /// index at @p index_path lacks a current @p extension.
 inline dstd::Optional<dstd::String> pending_extension(
     dstd::HashMap<dstd::String, trace::index::Snapshot>& snapshots,
-    bool is_covered, dstd::StringView file, dstd::StringView index_path,
+    bool is_covered, dstd::PathView file, dstd::PathView index_path,
     bool has_data, dstd::StringView what,
     trace::index::store::IndexExtension extension) {
     if (index_path.empty() || !has_data || !is_covered) return dstd::nullopt;
@@ -75,7 +76,7 @@ inline dstd::Optional<dstd::String> pending_extension(
 /// read-only index gives an error, so the caller can skip the write instead of
 /// failing the query.
 inline dstd::Expected<trace::index::FileBuild, dstd::Error> open_rebuild(
-    dstd::StringView index_path, dstd::StringView logical) {
+    dstd::PathView index_path, dstd::StringView logical) {
     auto opened = trace::index::Index::open(
         trace::index::normalize_index_root(index_path));
     if (!opened) return dstd::Unexpected<dstd::Error>(opened.error());

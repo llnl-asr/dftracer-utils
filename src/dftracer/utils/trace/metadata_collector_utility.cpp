@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/fileio/file_helpers.h>
@@ -37,13 +38,13 @@ MetadataCollectorUtility::operator()(
     meta.file_path = input.file_path;
     meta.success = false;
 
-    const dstd::String& file_path = input.file_path;
+    const dstd::StringView file_path = input.file_path.str();
     if (file_path.size() <= 3 || !file_path.ends_with(".gz")) {
         const dstd::String message = dstd::fmt<
             "Not a gzip trace: {} (dftracer traces must be gzip-compressed)">(
             file_path);
         DFTRACER_UTILS_LOG_ERROR("Failed to collect metadata for {}: {}",
-                                 input.file_path, message);
+                                 file_path, message);
         meta.error_message = message;
         co_return meta;
     }
@@ -51,7 +52,7 @@ MetadataCollectorUtility::operator()(
     MetadataCollectorUtilityInput modified_input = input;
     if (modified_input.index_path.empty()) {
         modified_input.index_path =
-            internal::determine_index_path(file_path, "");
+            internal::determine_index_path(input.file_path);
     } else {
         modified_input.index_path =
             dftracer::utils::trace::index::normalize_index_root(
@@ -66,11 +67,11 @@ namespace {
 // The index record of `file` when the index holds it unchanged since the stat
 // the caller read, or a prefix of it. Only a file that grew is opened again.
 dstd::Optional<internal::IndexedFile> fresh_index_record(
-    dstd::StringView index_path, dstd::StringView file,
+    dstd::PathView index_path, dstd::PathView file,
     const dftracer::utils::common::InputFileStat& st, bool& is_prefix) {
     auto snapshot = trace::index::plan::open_snapshot(index_path);
     if (!snapshot) {
-        DFTRACER_UTILS_LOG_DEBUG("Index of {} unreadable ({})", file,
+        DFTRACER_UTILS_LOG_DEBUG("Index of {} unreadable ({})", file.str(),
                                  snapshot.error().message());
         return dstd::nullopt;
     }
@@ -84,12 +85,11 @@ dstd::Optional<internal::IndexedFile> fresh_index_record(
     if (!ref) return dstd::nullopt;
     // A clean append keeps its index, which stops at the verified end. A
     // full rebuild here would read the member still being written.
-    if (!is_current && !trace::index::is_append_of(dstd::StringView(file),
-                                                   st.size, ref->stat()))
+    if (!is_current && !trace::index::is_append_of(file, st.size, ref->stat()))
         return dstd::nullopt;
     const auto meta = trace::index::file_metadata(*snapshot, *ref);
     if (!meta) {
-        DFTRACER_UTILS_LOG_DEBUG("Index of {} unreadable ({})", file,
+        DFTRACER_UTILS_LOG_DEBUG("Index of {} unreadable ({})", file.str(),
                                  meta.error().message());
         return dstd::nullopt;
     }
@@ -98,7 +98,7 @@ dstd::Optional<internal::IndexedFile> fresh_index_record(
         return dstd::nullopt;
     const auto members = trace::index::members(*snapshot, *ref);
     if (!members) {
-        DFTRACER_UTILS_LOG_DEBUG("Index of {} unreadable ({})", file,
+        DFTRACER_UTILS_LOG_DEBUG("Index of {} unreadable ({})", file.str(),
                                  members.error().message());
         return dstd::nullopt;
     }
@@ -120,14 +120,14 @@ coro::CoroTask<dstd::Result<void>> read_metadata(
     dftracer::utils::common::InputFileStat input_stat;
     if (!dftracer::utils::common::stat_input(input.file_path, input_stat))
         co_return common::make_error<"cannot stat {}">(common::ErrorCode::Io,
-                                                       input.file_path);
+                                                       input.file_path.str());
     meta.compressed_size = input_stat.size;
 
     const dstd::SharedPtr<internal::IndexRoot> root =
         internal::index_root(input.index_path);
     const dstd::Pair<std::int64_t, std::uint64_t> stamp{input_stat.mtime,
                                                         input_stat.size};
-    const dstd::String& file_key = input.file_path;
+    const dstd::String file_key(input.file_path.str());
 
     using dftracer::utils::trace::index::gzip::CheckpointIndexer;
     using dftracer::utils::trace::index::gzip::CheckpointIndexerFactory;
@@ -186,17 +186,17 @@ coro::CoroTask<dstd::Result<void>> read_metadata(
             const bool rebuild = !meta.has_index || input.force_rebuild;
             if (rebuild && input.force_rebuild && meta.has_index) {
                 DFTRACER_UTILS_LOG_DEBUG("Removing existing index: {}",
-                                         input.index_path);
+                                         input.index_path.str());
                 dftracer::utils::trace::index::release_root(input.index_path);
-                const dstd::String store =
+                const dstd::Path store =
                     dftracer::utils::trace::index::store_of(input.index_path);
-                auto removed = dstd::fs::remove_all(dstd::PathView(store));
+                auto removed = dstd::fs::remove_all(store);
                 if (!removed) co_return removed.error();
                 common::forget_input(store);
             }
             if (rebuild)
                 DFTRACER_UTILS_LOG_DEBUG("Building index for: {}",
-                                         input.file_path);
+                                         input.file_path.str());
             // The root can exist without this file in it, as when a
             // concurrent first-touch bootstrap reserved the file id. The
             // build returns at once for a fresh record.
@@ -220,7 +220,7 @@ coro::CoroTask<dstd::Result<void>> read_metadata(
     meta.line_count = total_lines;
 
     if (total_lines == 0) {
-        DFTRACER_UTILS_LOG_DEBUG("File {} has no lines", input.file_path);
+        DFTRACER_UTILS_LOG_DEBUG("File {} has no lines", input.file_path.str());
         meta.success = true;
         co_return dstd::Result<void>{};
     }
@@ -271,7 +271,7 @@ coro::CoroTask<dstd::Result<void>> read_metadata(
     DFTRACER_UTILS_LOG_DEBUG(
         "File {}: {:.2f} MB, {} valid events from {} lines, {:.8f} "
         "MB/event",
-        input.file_path, meta.size_mb, meta.valid_events, total_lines,
+        input.file_path.str(), meta.size_mb, meta.valid_events, total_lines,
         meta.size_per_line);
     co_return dstd::Result<void>{};
 }

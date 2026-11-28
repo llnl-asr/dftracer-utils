@@ -103,7 +103,7 @@ TEST_SUITE("viz_errors") {
 
     TEST_CASE("a duql param that ends in a sink is a 400 and writes nothing") {
         auto s = serve("viz_errors_sink");
-        const dstd::String out(s->dir.file("sink_out.csv"));
+        const dstd::String out(s->dir.file("sink_out.csv").str());
         const dstd::String query =
             dstd::fmt<"cat == \"POSIX\" | sink \"csv.write\" path \"{}\"">(out);
         const auto resp =

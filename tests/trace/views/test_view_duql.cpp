@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -148,7 +149,7 @@ struct PluginOps : duql_test::RegisteredOps {
 
 View base() {
     const auto& s = shared_trace();
-    return View::from_file(dstd::String(s.gz), dstd::String(s.idx));
+    return View::from_file(dstd::Path(s.gz), s.idx);
 }
 
 dstd::Result<dataframe::DataFrame> frame_result(const View& v) {
@@ -209,14 +210,13 @@ dstd::String items(const dataframe::DataFrame& f, std::int64_t r,
     return out + "]";
 }
 
-dstd::String multimember_and_index(dstd::StringView pfw,
-                                   std::size_t member_bytes) {
-    const dstd::String gz = dstd::String(pfw) + ".gz";
+dstd::Path multimember_and_index(dstd::PathView pfw, std::size_t member_bytes) {
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
     dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, member_bytes);
     dstd::fs::remove(pfw).discard();
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}))
+                                {dstd::String(gz.str())}))
             .build());
     return gz;
 }
@@ -260,15 +260,15 @@ dstd::String event(int ts, dstd::StringView args, int dur = 10) {
 
 View view_of_lines(TestEnvironment& env, dstd::Vector<dstd::String> lines,
                    dstd::StringView name = "lines.pfw") {
-    const dstd::String pfw = env.dir() + "/" + dstd::String(name);
+    const dstd::Path pfw = env.dir() / name;
     {
         dftu_utils_test::FileOut o(pfw);
         for (const auto& l : lines) o << l << "\n";
     }
-    const dstd::String gz = test_view_common::gzip_pfw(pfw);
+    const dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}))
+                                {dstd::String(gz.str())}))
             .build());
     return view_of(gz);
 }
@@ -301,7 +301,7 @@ std::int32_t col_of(const View& v, dstd::StringView name) {
 
 template <class Render>
 void check_same_across_workers(dstd::Span<const dstd::String> queries,
-                               dstd::Span<const dstd::String> files,
+                               dstd::Span<const dstd::Path> files,
                                Render render, bool require_rows) {
     for (const auto& q : queries) {
         INFO("query: ", q);
@@ -310,10 +310,7 @@ void check_same_across_workers(dstd::Span<const dstd::String> queries,
             for (std::size_t workers : {1, 2, 8}) {
                 dftracer::utils::Runtime rt(workers);
                 const View v =
-                    View::from_file(dstd::String(gz),
-                                    dstd::String(dstd::String(
-                                        determine_index_path(gz, ""))))
-                        .duql(q);
+                    View::from_file(gz, determine_index_path(gz)).duql(q);
                 const dstd::String got =
                     render(dftu_utils_test::ok(rt.submit(v.collect()).get()));
                 if (!want) want = got;
@@ -855,7 +852,7 @@ TEST_SUITE("View duql pipeline") {
         };
         TestEnvironment big(10);
         TestEnvironment small(10);
-        const dstd::Vector<dstd::String> files = {
+        const dstd::Vector<dstd::Path> files = {
             create_multimember_trace(big, 300, 6000),
             create_multimember_trace(small, 300, 1024)};
         check_same_across_workers(queries, files, text, false);
@@ -1133,7 +1130,7 @@ TEST_SUITE("View duql aggregation") {
         TestEnvironment env(10);
         // The bounds are 10% of the expected 10% sample, as a count.
         constexpr int EVENTS = 20000;
-        const dstd::String gz = create_multimember_trace(env, EVENTS, 1 << 20);
+        const dstd::Path gz = create_multimember_trace(env, EVENTS, 1 << 20);
         const View v = view_of(gz);
         const std::int64_t n =
             frame(v.duql("sample 10% | select ts")).num_rows();
@@ -2436,9 +2433,9 @@ TEST_SUITE("View duql reshape determinism") {
     // bytes and 18 of 2048.
     constexpr int RESHAPE_EVENTS = 300;
 
-    static dstd::String reshape_trace(TestEnvironment & env,
-                                      std::size_t member_bytes) {
-        const dstd::String pfw = env.dir() + "/rs.pfw";
+    static dstd::Path reshape_trace(TestEnvironment & env,
+                                    std::size_t member_bytes) {
+        const dstd::Path pfw = env.dir() / "rs.pfw";
         {
             dftu_utils_test::FileOut o(pfw);
             const char* tags[] = {R"(,"tags":["a","b"])", R"(,"tags":[])",
@@ -2465,14 +2462,14 @@ TEST_SUITE("View duql reshape determinism") {
         };
         TestEnvironment big(10);
         TestEnvironment small(10);
-        const dstd::Vector<dstd::String> files = {reshape_trace(big, 20000),
-                                                  reshape_trace(small, 2048)};
+        const dstd::Vector<dstd::Path> files = {reshape_trace(big, 20000),
+                                                reshape_trace(small, 2048)};
         check_same_across_workers(queries, files, rows, true);
     }
 
     TEST_CASE("a quantifier gives the same rows in the scan and after it") {
         TestEnvironment env(10);
-        const dstd::String gz = reshape_trace(env, 4096);
+        const dstd::Path gz = reshape_trace(env, 4096);
         const View v = view_of(gz);
         for (const char* cond :
              {R"(any(tags, . == "b"))", R"(all(tags, . != "a"))",
@@ -2871,10 +2868,10 @@ TEST_SUITE("View duql array indexes and lists") {
 TEST_SUITE("View duql session") {
     // `events` as a dftracer trace, one event per (pid, tid, ts, dur), in
     // the order given, gzip members of about `member_bytes`.
-    static dstd::String session_trace(
+    static dstd::Path session_trace(
         TestEnvironment & env, dstd::Vector<std::array<std::int64_t, 4>> events,
         std::size_t member_bytes = 4096) {
-        const dstd::String pfw = env.dir() + "/sess.pfw";
+        const dstd::Path pfw = env.dir() / "sess.pfw";
         {
             dftu_utils_test::FileOut o(pfw);
             for (const auto& [pid, tid, ts, dur] : events)
@@ -2888,7 +2885,7 @@ TEST_SUITE("View duql session") {
     TEST_CASE("an idle gap after the latest end starts a session") {
         TestEnvironment env(10);
         // Written newest first; pid 1 ends at 110 before its third event.
-        const dstd::String gz = session_trace(
+        const dstd::Path gz = session_trace(
             env,
             {{1, 1, 500, 5}, {2, 1, 20, 5}, {1, 1, 10, 100}, {1, 1, 0, 5}});
         const dataframe::DataFrame f = frame(
@@ -2898,7 +2895,7 @@ TEST_SUITE("View duql session") {
 
     TEST_CASE("a session longer than max splits") {
         TestEnvironment env(10);
-        const dstd::String gz = session_trace(
+        const dstd::Path gz = session_trace(
             env, {{1, 1, 0, 0}, {1, 1, 50, 0}, {1, 1, 100, 0}, {1, 1, 150, 0}});
         const dataframe::DataFrame f = frame(
             view_of(gz).duql("session gap 60 max 120 as s | select ts, s"));
@@ -2907,7 +2904,7 @@ TEST_SUITE("View duql session") {
 
     TEST_CASE("one scan reads the keys, time and duration") {
         TestEnvironment env(10);
-        const dstd::String gz = session_trace(env, {{1, 1, 0, 5}});
+        const dstd::Path gz = session_trace(env, {{1, 1, 0, 5}});
         const dstd::String plan = dftu_utils_test::ok(view_of(gz).explain_duql(
             "session pid gap 1s | group pid, session { n = count() }"));
         CHECK(plan.find("scan select: pid, ts, dur\n") != dstd::String::npos);
@@ -2933,7 +2930,7 @@ TEST_SUITE("View duql session") {
         }
         TestEnvironment big(10);
         TestEnvironment small(10);
-        const dstd::Vector<dstd::String> files = {
+        const dstd::Vector<dstd::Path> files = {
             session_trace(big, events, 20000),
             session_trace(small, events, 2048)};
         for (const char* q :

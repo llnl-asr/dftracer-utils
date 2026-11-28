@@ -69,7 +69,7 @@ std::uint64_t run_writer(
     o.level = level;
     o.compress = comp;
     auto w =
-        fileio::GzipLineWriterBlocking::open(dstd::String(path), std::move(o));
+        fileio::GzipLineWriterBlocking::open(dstd::Path(path), std::move(o));
     if (!w) {
         std::fprintf(stderr, "open failed\n");
         std::exit(1);

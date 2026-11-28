@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/fileio/file_helpers.h>
@@ -162,7 +163,7 @@ dstd::String first_missing(const trace::views::detail::ViewPlan& plan) {
 // returned only for files that were the same before and after the scan, so
 // they never mix two states of an input.
 coro::CoroTask<dstd::Result<InputStats>> scan_stable_input_stats(
-    trace::views::detail::ScanPlan plan, dstd::String cache_path) {
+    trace::views::detail::ScanPlan plan, dstd::Path cache_path) {
     constexpr int ATTEMPTS = 2;
     dstd::String changed;
     for (int attempt = 0; attempt < ATTEMPTS; ++attempt) {
@@ -211,20 +212,20 @@ coro::CoroTask<dstd::Result<Found>> find_input_stats(
         co_return Found{*indexed, SeedSource::Index};
 
     const auto fingerprint = trace::index::cache::input_fingerprint(*plan);
-    const dstd::String path = trace::index::cache::phase_seed_cache_path(*plan);
+    const dstd::Path path = trace::index::cache::phase_seed_cache_path(*plan);
     if (fingerprint && !path.empty() &&
         trace::index::cache::CacheStore::exists(path)) {
         auto db = trace::index::cache::CacheStore::open(
             path, trace::index::cache::CacheStore::Mode::ReadOnly);
         if (!db) {
             DFTRACER_UTILS_LOG_WARN("phase seed cache: cannot be opened at {}",
-                                    path);
+                                    path.str());
         } else {
             auto cached =
                 trace::index::cache::read_input_stats(*db, *fingerprint);
             if (!cached) {
                 DFTRACER_UTILS_LOG_WARN(
-                    "phase seed cache: unreadable at {}: {}", path,
+                    "phase seed cache: unreadable at {}: {}", path.str(),
                     cached.error().message());
             } else if (*cached) {
                 co_return Found{**cached, SeedSource::Cache};

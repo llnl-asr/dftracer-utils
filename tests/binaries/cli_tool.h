@@ -6,7 +6,9 @@
 #include <binaries/temp_dir.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -38,32 +40,32 @@ inline void check_binary_exists(dftracer::utils::dstd::StringView binary,
 }
 
 /// Moves `produced`, a trace the env just made, to `<dir>/trace_<id><ext>`,
-/// `dir` being the env folder when empty. Returns the new path, or "" when
-/// the env made no trace.
-inline dftracer::utils::dstd::String place_trace(
-    TestEnvironment& env, dftracer::utils::dstd::String produced, int id,
+/// `dir` being the env folder when empty. Returns the new path, or an empty
+/// path when the env made no trace.
+inline dftracer::utils::dstd::Path place_trace(
+    TestEnvironment& env, dftracer::utils::dstd::PathView produced, int id,
     dftracer::utils::dstd::StringView ext,
-    dftracer::utils::dstd::StringView dir = {}) {
-    if (produced.empty()) return "";
+    dftracer::utils::dstd::PathView dir = {}) {
+    if (produced.empty()) return {};
 
-    dftracer::utils::dstd::String path(dir.empty() ? env.dir() : dir);
-    path += "/trace_" + dftracer::utils::dstd::to_string(id);
-    path += ext;
+    const dftracer::utils::dstd::Path path =
+        (dir.empty() ? env.dir().view() : dir) /
+        dftracer::utils::dstd::fmt<"trace_{}{}">(id, ext);
     REQUIRE(dftracer::utils::dstd::fs::rename(produced, path).has_value());
     return path;
 }
 
 /// A fresh dftracer trace of `event_count` events as `<dir>/trace_<id>.pfw.gz`.
-inline dftracer::utils::dstd::String create_pfw_gz(
+inline dftracer::utils::dstd::Path create_pfw_gz(
     TestEnvironment& env, int event_count, int id,
-    dftracer::utils::dstd::StringView dir = {}) {
+    dftracer::utils::dstd::PathView dir = {}) {
     return place_trace(env, env.create_dft_test_gzip_file(event_count), id,
                        ".pfw.gz", dir);
 }
 
 /// A fresh uncompressed dftracer trace as `<env dir>/trace_<id>.pfw`.
-inline dftracer::utils::dstd::String create_plain_pfw(TestEnvironment& env,
-                                                      int event_count, int id) {
+inline dftracer::utils::dstd::Path create_plain_pfw(TestEnvironment& env,
+                                                    int event_count, int id) {
     return place_trace(env, env.create_dft_test_file(event_count), id, ".pfw");
 }
 
@@ -92,8 +94,9 @@ struct OneTrace {
 
     explicit OneTrace(int events, bool plain = false) {
         REQUIRE(env.is_valid());
-        trace = plain ? create_plain_pfw(env, events, 0)
-                      : create_pfw_gz(env, events, 0);
+        trace = (plain ? create_plain_pfw(env, events, 0)
+                       : create_pfw_gz(env, events, 0))
+                    .str();
         REQUIRE(!trace.empty());
     }
 };
@@ -143,7 +146,7 @@ inline void check_stale_index_rebuild(
 
     OneTrace one(100);
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> args = {
-        one.env.dir()};
+        dftracer::utils::dstd::String(one.env.dir().str())};
     args.insert(args.end(), extra.begin(), extra.end());
 
     int rc = 0;

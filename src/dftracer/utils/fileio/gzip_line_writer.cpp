@@ -65,12 +65,14 @@ dstd::Vector<std::uint8_t> gzip_stored_member(dstd::StringView bytes) {
     return out;
 }
 
-dstd::String gzip_part_path(dstd::StringView base, int idx, bool multi) {
-    if (!multi) return dstd::String(base);
-    const std::size_t pos = base.rfind(".pfw");
-    if (pos == dstd::StringView::npos) return dstd::fmt<"{}-{}">(base, idx);
-    return dstd::fmt<"{}-{}{}">(dstd::String(base.substr(0, pos)), idx,
-                                base.substr(pos));
+dstd::Path gzip_part_path(dstd::PathView base, int idx, bool multi) {
+    const dstd::StringView text = base.str();
+    if (!multi) return dstd::Path(text);
+    const std::size_t pos = text.rfind(".pfw");
+    if (pos == dstd::StringView::npos)
+        return dstd::Path(dstd::fmt<"{}-{}">(text, idx));
+    return dstd::Path(
+        dstd::fmt<"{}-{}{}">(text.substr(0, pos), idx, text.substr(pos)));
 }
 
 namespace {
@@ -109,7 +111,7 @@ constexpr std::size_t UNIT_BYTES = 1024;
 }  // namespace
 
 struct GzipLineWriter::Impl {
-    Impl(dstd::String base_path, GzipWriterOptions o, std::size_t w)
+    Impl(dstd::Path base_path, GzipWriterOptions o, std::size_t w)
         : base(std::move(base_path)),
           opts(std::move(o)),
           workers(w),
@@ -178,7 +180,7 @@ struct GzipLineWriter::Impl {
         sem.release(units);
     }
 
-    dstd::String base;
+    dstd::Path base;
     GzipWriterOptions opts;
     std::size_t workers;
     coro::Scope scope;
@@ -206,13 +208,13 @@ struct GzipLineWriter::Impl {
     // Writer step state; touched only under drain_mu, or after join.
     dstd::UniquePtr<parallel::ParallelWriter> writer;
     parallel::FileLayout layout = parallel::FileLayout::Striped;
-    dstd::String cur_path;
+    dstd::Path cur_path;
     std::size_t part = 0;
     std::uint64_t member_idx = 0;
     std::uint64_t part_c = 0;
     std::uint64_t part_uc = 0;
     std::uint64_t part_lines = 0;
-    dstd::Vector<dstd::String> created;
+    dstd::Vector<dstd::Path> created;
     WriteSummary summary;
     bool cleaned = false;
     bool closed = false;
@@ -267,7 +269,7 @@ struct GzipLineWriter::Impl {
             cur_path, unordered() ? workers : 1, opts.compress, &scope);
         if (open_rc != 0) {
             set_error(common::ErrorCode::Io,
-                      dstd::fmt<"cannot open {}">(cur_path));
+                      dstd::fmt<"cannot open {}">(cur_path.str()));
             co_return false;
         }
         for (auto& p : writer->output_paths()) created.push_back(p);
@@ -298,7 +300,7 @@ struct GzipLineWriter::Impl {
                                   : co_await writer->write_footer(chunk);
             if (rc != 0) {
                 set_error(common::ErrorCode::Io,
-                          dstd::fmt<"write failed for {}">(cur_path));
+                          dstd::fmt<"write failed for {}">(cur_path.str()));
                 co_return false;
             }
             summary.c_bytes += chunk.size();
@@ -307,7 +309,7 @@ struct GzipLineWriter::Impl {
         const auto write_chunk_rc = co_await writer->write_chunk(0, chunk);
         if (write_chunk_rc != 0) {
             set_error(common::ErrorCode::Io,
-                      dstd::fmt<"write failed for {}">(cur_path));
+                      dstd::fmt<"write failed for {}">(cur_path.str()));
             co_return false;
         }
         auto span = writer->last_member(0);
@@ -322,7 +324,7 @@ struct GzipLineWriter::Impl {
         ok = co_await writer->close() == 0 && ok;
         if (ok && layout == parallel::FileLayout::Sharded) {
             // GCC 12 destroys a temporary built inside co_await twice.
-            dstd::Vector<dstd::String> shards = writer->output_paths();
+            dstd::Vector<dstd::Path> shards = writer->output_paths();
             ok = co_await parallel::merge_shards(cur_path, std::move(shards)) ==
                  0;
         }
@@ -330,7 +332,7 @@ struct GzipLineWriter::Impl {
         if (!ok) {
             if (!failed())
                 set_error(common::ErrorCode::Io,
-                          dstd::fmt<"cannot finish {}">(cur_path));
+                          dstd::fmt<"cannot finish {}">(cur_path.str()));
             co_return false;
         }
         if (opts.on_part) opts.on_part(part, cur_path, part_uc, part_lines);
@@ -350,7 +352,7 @@ struct GzipLineWriter::Impl {
         const auto write_chunk_rc = co_await writer->write_chunk(0, chunk);
         if (write_chunk_rc != 0) {
             set_error(common::ErrorCode::Io,
-                      dstd::fmt<"write failed for {}">(cur_path));
+                      dstd::fmt<"write failed for {}">(cur_path.str()));
             co_return;
         }
         auto span = writer->last_member(0);
@@ -384,7 +386,7 @@ struct GzipLineWriter::Impl {
         const auto write_chunk_rc = co_await writer->write_chunk(slot, chunk);
         if (write_chunk_rc != 0) {
             set_error(common::ErrorCode::Io,
-                      dstd::fmt<"write failed for {}">(cur_path));
+                      dstd::fmt<"write failed for {}">(cur_path.str()));
             co_return;
         }
         std::lock_guard<std::mutex> lk(mu);
@@ -543,8 +545,7 @@ struct GzipLineWriter::Impl {
             if (writer) co_await writer->close();
             writer.reset();
             // Cleanup of a failed write, so a file already gone is fine.
-            for (auto& p : created)
-                dstd::fs::remove(dstd::PathView(p)).discard();
+            for (auto& p : created) dstd::fs::remove(p).discard();
         }
         if (!job_error) job_error = scope.take_error();
         if (job_error) {
@@ -572,7 +573,7 @@ GzipLineWriter::~GzipLineWriter() {
 }
 
 coro::CoroTask<dstd::Result<GzipLineWriter>> GzipLineWriter::open(
-    dstd::String path, GzipWriterOptions opts) {
+    dstd::Path path, GzipWriterOptions opts) {
     if (opts.member_size == 0)
         co_return common::make_error(common::ErrorCode::InvalidArgument,
                                      "member_size must be positive");
@@ -898,7 +899,7 @@ dstd::Result<T> run_on_default(dstd::StringView name, F&& f) {
 }  // namespace
 
 dstd::Result<GzipLineWriterBlocking> GzipLineWriterBlocking::open(
-    dstd::String path, GzipWriterOptions opts) {
+    dstd::Path path, GzipWriterOptions opts) {
     auto r = run_on_default<GzipLineWriter>("gzip_line_writer_open", [&] {
         return GzipLineWriter::open(std::move(path), std::move(opts));
     });

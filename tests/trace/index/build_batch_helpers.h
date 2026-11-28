@@ -27,8 +27,8 @@
 namespace build_batch_helpers {
 
 // A gzip trace of `events` synthetic events named `<prefix><n>.pfw.gz`.
-inline dftracer::utils::dstd::String write_synthetic_trace(
-    dftracer::utils::dstd::CStringView dir,
+inline dftracer::utils::dstd::Path write_synthetic_trace(
+    dftracer::utils::dstd::PathView dir,
     dftracer::utils::dstd::StringView prefix, int n, int events) {
     dftracer::utils::dstd::String out;
     out += "[\n";
@@ -42,22 +42,21 @@ inline dftracer::utils::dstd::String write_synthetic_trace(
     }
     out += "]\n";
     return dftu_utils_test::write_gz_trace(
-        dftracer::utils::dstd::String(dir) + "/" +
-            dftracer::utils::dstd::String(prefix) +
-            dftracer::utils::dstd::String(dftracer::utils::dstd::to_string(n)) +
-            ".pfw.gz",
+        dir / (dftracer::utils::dstd::String(prefix) +
+               dftracer::utils::dstd::String(
+                   dftracer::utils::dstd::to_string(n)) +
+               ".pfw.gz"),
         out);
 }
 
 // A stored (uncompressed-member) gzip trace `<dir>/trace.pfw.gz` of `body`
 // whose mtime is fixed, so a run over it hashes the same each time.
-inline dftracer::utils::dstd::String write_fixed_mtime_gz(
-    dftracer::utils::dstd::CStringView dir,
+inline dftracer::utils::dstd::Path write_fixed_mtime_gz(
+    dftracer::utils::dstd::PathView dir,
     dftracer::utils::dstd::StringView body) {
     constexpr std::time_t FIXED_MTIME = 1700000000;
-    const dftracer::utils::dstd::String path =
-        dftu_utils_test::write_stored_gz_trace(
-            dftracer::utils::dstd::String(dir) + "/trace.pfw.gz", body);
+    const dftracer::utils::dstd::Path path =
+        dftu_utils_test::write_stored_gz_trace(dir / "trace.pfw.gz", body);
     const timespec fixed[2] = {{FIXED_MTIME, 0}, {FIXED_MTIME, 0}};
     REQUIRE(::utimensat(AT_FDCWD, path.c_str(), fixed, 0) == 0);
     return path;
@@ -68,8 +67,8 @@ inline dftracer::utils::dstd::String write_fixed_mtime_gz(
 template <class Configure>
 dftracer::utils::trace::index::build::IndexBuildBatchResult run_batch_build(
     std::size_t workers, dftracer::utils::dstd::StringView name,
-    dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> files,
-    dftracer::utils::dstd::CStringView index_dir, Configure&& configure) {
+    dftracer::utils::dstd::Span<const dftracer::utils::dstd::Path> files,
+    dftracer::utils::dstd::PathView index_dir, Configure&& configure) {
     dftracer::utils::trace::index::build::IndexBuildBatchResult result;
     dftracer::utils::Runtime rt(workers);
     auto task = dftracer::utils::coro::with_scope(
@@ -79,7 +78,7 @@ dftracer::utils::trace::index::build::IndexBuildBatchResult run_batch_build(
                 dftracer::utils::trace::index::build::IndexBuildBatchConfig>();
             for (const auto& file : files)
                 config->file_paths.emplace_back(file);
-            config->index_dir = dftracer::utils::dstd::String(index_dir);
+            config->index_dir = dftracer::utils::dstd::Path(index_dir);
             configure(*config);
             result = co_await dftracer::utils::trace::index::build::
                 BatchBuilder::process(std::move(config));
@@ -118,11 +117,11 @@ std::size_t peak_live_above_start(Body&& body) {
 // `checkpoint_size` overrides the default.
 inline dftracer::utils::trace::index::build::IndexBuildBatchResult
 build_one_file(dftracer::utils::dstd::StringView name,
-               dftracer::utils::dstd::CStringView file,
-               dftracer::utils::dstd::CStringView index_dir,
+               dftracer::utils::dstd::PathView file,
+               dftracer::utils::dstd::PathView index_dir,
                std::size_t checkpoint_size = 0) {
-    const dftracer::utils::dstd::String files[] = {
-        dftracer::utils::dstd::String(dftracer::utils::dstd::StringView(file))};
+    const dftracer::utils::dstd::Path files[] = {
+        dftracer::utils::dstd::Path(file)};
     const auto result = run_batch_build(
         4, name, files, index_dir,
         [&](dftracer::utils::trace::index::build::IndexBuildBatchConfig&

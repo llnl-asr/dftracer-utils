@@ -45,13 +45,6 @@ using dftracer::utils::dstd::ByteView;
 using dftracer::utils::dstd::read_u32_le;
 using dftracer::utils::dstd::read_u64_le;
 
-dstd::String path_string(dstd::StringView dir, dstd::StringView name) {
-    dstd::String out(dir.data(), dir.size());
-    if (!out.empty() && out.back() != '/') out.push_back('/');
-    out.append(name.data(), name.size());
-    return out;
-}
-
 bool namespace_is_shared(const detail::FileData& file,
                          const NamespaceSpec& spec) {
     for (const NamespaceItem& item : file.reader.index().namespaces) {
@@ -63,12 +56,12 @@ bool namespace_is_shared(const detail::FileData& file,
     return false;
 }
 
-void warn_skipped(dstd::StringView dir, dstd::StringView name,
+void warn_skipped(dstd::PathView dir, dstd::StringView name,
                   const dstd::Error& error) {
-    const dstd::String path = path_string(dir, name);
+    const dstd::Path path = dir / name;
     const bool unsupported = error.is(dstd::Condition::Unsupported);
     DFTRACER_UTILS_LOG_WARN(
-        "store: skipping data file {}: {}", path,
+        "store: skipping data file {}: {}", path.str(),
         unsupported ? "unsupported version" : "cannot be read");
 }
 
@@ -540,7 +533,7 @@ ScopeKey scope_of(const DirectoryKey& key) {
 }  // namespace
 
 dstd::Expected<Snapshot, dstd::Error> Snapshot::open(
-    dstd::StringView dir, dstd::SharedPtr<detail::VerifiedCommits> verified) {
+    dstd::PathView dir, dstd::SharedPtr<detail::VerifiedCommits> verified) {
     Snapshot snapshot;
     snapshot.verified_ = std::move(verified);
     auto loaded = snapshot.load(dir);
@@ -548,7 +541,7 @@ dstd::Expected<Snapshot, dstd::Error> Snapshot::open(
     return snapshot;
 }
 
-dstd::Expected<void, dstd::Error> Snapshot::load(dstd::StringView dir) {
+dstd::Expected<void, dstd::Error> Snapshot::load(dstd::PathView dir) {
     std::size_t cache_bytes =
         common::constants::store::STORE_DEFAULT_PAGE_CACHE_BYTES;
     if (common::Env::get<dstd::StringView>(
@@ -566,7 +559,7 @@ dstd::Expected<void, dstd::Error> Snapshot::load(dstd::StringView dir) {
     groups_ = dstd::make_unique<detail::GroupIndex>();
     const auto start = dstd::steady_now();
     dstd::Vector<dstd::String> names;
-    const auto dir_handle = dstd::fs::Dir::open(dstd::PathView(dir));
+    const auto dir_handle = dstd::fs::Dir::open(dir);
     if (!dir_handle) return io_error();
     auto listing = dir_handle->entries();
     if (!listing) return io_error();
@@ -592,7 +585,7 @@ dstd::Expected<void, dstd::Error> Snapshot::load(dstd::StringView dir) {
     dstd::Vector<dstd::Optional<dstd::Error>> open_errors(names.size());
     dstd::Vector<std::uint8_t> from_summary(names.size(), 0);
     const auto open_one = [&](std::size_t index) {
-        const dstd::String path = path_string(dir, names[index]);
+        const dstd::Path path = dir / names[index];
         const auto listed_entry = summarized.find(names[index]);
         if (listed_entry != summarized.end()) {
             auto reader =
@@ -610,7 +603,7 @@ dstd::Expected<void, dstd::Error> Snapshot::load(dstd::StringView dir) {
         if (!reader) {
             // Another process just created it and has not written its header,
             // or crashed before that. Either way it holds no commit.
-            const auto size = dstd::fs::file_size(dstd::PathView(path));
+            const auto size = dstd::fs::file_size(path);
             if (!size || *size >= FILE_HEADER_BYTES) {
                 open_errors[index] = reader.error();
             }

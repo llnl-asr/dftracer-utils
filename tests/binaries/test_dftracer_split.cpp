@@ -3,6 +3,7 @@
 #include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -27,15 +28,16 @@ namespace {
 
 // Inputs live in their own folder: split reads every subfolder of -d, so an
 // output folder inside it would be read back as input by the next run.
-dstd::String input_dir(dftu_utils_test::TestEnvironment& env) {
-    const dstd::String dir = env.dir() + "/in";
+dstd::Path input_dir(dftu_utils_test::TestEnvironment& env) {
+    const dstd::Path dir = env.dir() / "in";
     REQUIRE(dstd::fs::create_directories(dir).has_value());
     return dir;
 }
 
-dstd::String create_input_trace(dftu_utils_test::TestEnvironment& env,
-                                int event_count, int id) {
-    return dftu_utils_test::create_pfw_gz(env, event_count, id, input_dir(env));
+dstd::Path create_input_trace(dftu_utils_test::TestEnvironment& env,
+                              int event_count, int id) {
+    return dftu_utils_test::create_pfw_gz(env, event_count, id,
+                                          input_dir(env).str());
 }
 
 dstd::String find_split_binary() {
@@ -147,13 +149,14 @@ TEST_SUITE("DFTracerSplit") {
         auto f = create_input_trace(env, 100, 0);
         REQUIRE(!f.empty());
 
-        dstd::String out_dir = env.dir() + "/split_out";
+        dstd::Path out_dir = env.dir() / "split_out";
         int rc = dftu_utils_test::run_tool(
-            binary, {input_dir(env), "-o", out_dir, "--disable-watchdog"});
+            binary, {dstd::String(input_dir(env).str()), "-o",
+                     dftu_utils_test::cli_arg(out_dir), "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(out_dir).value());
-        CHECK(count_gz_files(out_dir) > 0);
-        CHECK(all_files_start_with_event(out_dir));
+        CHECK(count_gz_files(out_dir.str()) > 0);
+        CHECK(all_files_start_with_event(out_dir.str()));
     }
 
     TEST_CASE("checkpoint-size controls multi-member output") {
@@ -168,22 +171,24 @@ TEST_SUITE("DFTracerSplit") {
 
         // Small checkpoint (member) size over several MB of events -> many
         // members. checkpoint-size is the gzip member size.
-        dstd::String mm = env.dir() + "/split_mm";
+        dstd::Path mm = env.dir() / "split_mm";
         int rc = dftu_utils_test::run_tool(
-            binary, {input_dir(env), "-o", mm, "--checkpoint-size", "1048576",
-                     "--disable-watchdog"});
+            binary,
+            {dstd::String(input_dir(env).str()), "-o", dstd::String(mm.str()),
+             "--checkpoint-size", "1048576", "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(mm).value());
-        CHECK(count_gzip_members(mm) >= 2);
+        CHECK(count_gzip_members(mm.str()) >= 2);
 
         // A checkpoint larger than the data -> one member per output file.
-        dstd::String sm = env.dir() + "/split_sm";
+        dstd::Path sm = env.dir() / "split_sm";
         rc = dftu_utils_test::run_tool(
-            binary, {input_dir(env), "-o", sm, "--checkpoint-size",
-                     "1073741824", "--disable-watchdog"});
+            binary,
+            {dstd::String(input_dir(env).str()), "-o", dstd::String(sm.str()),
+             "--checkpoint-size", "1073741824", "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(sm).value());
-        CHECK(count_gzip_members(sm) == count_gz_files(sm));
+        CHECK(count_gzip_members(sm.str()) == count_gz_files(sm.str()));
     }
 
     TEST_CASE("a small chunk size rolls the output over to more files") {
@@ -194,23 +199,26 @@ TEST_SUITE("DFTracerSplit") {
         REQUIRE(env.is_valid());
         REQUIRE(!create_input_trace(env, 40000, 0).empty());
 
-        dstd::String one = env.dir() + "/split_one";
+        dstd::Path one = env.dir() / "split_one";
         int rc = dftu_utils_test::run_tool(
-            binary, {input_dir(env), "-o", one, "--disable-watchdog"});
+            binary, {dstd::String(input_dir(env).str()), "-o",
+                     dstd::String(one.str()), "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(one).value());
 
         // 64 KB of gzip is a few MB of events; a chunk ends at a member end
         // past that, so 256 KB members give several chunk files.
-        dstd::String many = env.dir() + "/split_many";
+        dstd::Path many = env.dir() / "split_many";
         rc = dftu_utils_test::run_tool(
-            binary, {input_dir(env), "-o", many, "--chunk-size", "64KB",
+            binary, {dstd::String(input_dir(env).str()), "-o",
+                     dstd::String(many.str()), "--chunk-size", "64KB",
                      "--checkpoint-size", "262144", "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(many).value());
 
-        CHECK(count_gz_files(many) > count_gz_files(one));
-        CHECK(count_gz_lines_in_dir(many) == count_gz_lines_in_dir(one));
+        CHECK(count_gz_files(many.str()) > count_gz_files(one.str()));
+        CHECK(count_gz_lines_in_dir(many.str()) ==
+              count_gz_lines_in_dir(one.str()));
     }
 
     TEST_CASE("a chunk size without a unit is refused") {
@@ -222,13 +230,14 @@ TEST_SUITE("DFTracerSplit") {
         REQUIRE(!create_input_trace(env, 1000, 0).empty());
 
         dftu_utils_test::set_test_library_path(binary);
-        const dstd::String out = env.dir() + "/split_bare";
+        const dstd::Path out = env.dir() / "split_bare";
         int rc = -1;
         const dstd::String text = dftu_utils_test::run_process_capture(
             binary,
-            dftu_utils_test::span_of<dstd::String>({input_dir(env), "-o", out,
-                                                    "--chunk-size", "4",
-                                                    "--disable-watchdog"}),
+            dftu_utils_test::span_of<dstd::String>(
+                {dstd::String(input_dir(env).str()), "-o",
+                 dstd::String(out.str()), "--chunk-size", "4",
+                 "--disable-watchdog"}),
             true, &rc);
         INFO(text);
         CHECK(rc != 0);
@@ -247,23 +256,26 @@ TEST_SUITE("DFTracerSplit") {
             REQUIRE(!create_input_trace(env, 5000, id).empty());
         }
 
-        dstd::String open_dir = env.dir() + "/split_open";
+        dstd::Path open_dir = env.dir() / "split_open";
         int rc = dftu_utils_test::run_tool(
             binary,
-            {input_dir(env), "-o", open_dir, "--verify", "--disable-watchdog"});
+            {dstd::String(input_dir(env).str()), "-o",
+             dstd::String(open_dir.str()), "--verify", "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(open_dir).value());
 
-        dstd::String tight_dir = env.dir() + "/split_tight";
+        dstd::Path tight_dir = env.dir() / "split_tight";
         rc = dftu_utils_test::run_tool(
-            binary, {input_dir(env), "-o", tight_dir, "--memory-budget", "1MB",
+            binary, {dstd::String(input_dir(env).str()), "-o",
+                     dstd::String(tight_dir.str()), "--memory-budget", "1MB",
                      "--verify", "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(tight_dir).value());
 
-        CHECK(count_gz_files(tight_dir) == count_gz_files(open_dir));
-        CHECK(count_gz_lines_in_dir(tight_dir) ==
-              count_gz_lines_in_dir(open_dir));
+        CHECK(count_gz_files(tight_dir.str()) ==
+              count_gz_files(open_dir.str()));
+        CHECK(count_gz_lines_in_dir(tight_dir.str()) ==
+              count_gz_lines_in_dir(open_dir.str()));
     }
 
     TEST_CASE("split with verify flag") {
@@ -276,10 +288,11 @@ TEST_SUITE("DFTracerSplit") {
         REQUIRE(!create_input_trace(env, 50, 0).empty());
         REQUIRE(!create_input_trace(env, 50, 1).empty());
 
-        dstd::String out_dir = env.dir() + "/split_verify";
+        dstd::Path out_dir = env.dir() / "split_verify";
         int rc = dftu_utils_test::run_tool(
-            binary,
-            {input_dir(env), "-o", out_dir, "--verify", "--disable-watchdog"});
+            binary, {dstd::String(input_dir(env).str()), "-o",
+                     dftu_utils_test::cli_arg(out_dir), "--verify",
+                     "--disable-watchdog"});
         CHECK(rc == 0);
     }
 
@@ -294,13 +307,14 @@ TEST_SUITE("DFTracerSplit") {
         auto f = create_input_trace(env, event_count, 0);
         REQUIRE(!f.empty());
 
-        dstd::String out_dir = env.dir() + "/split_lines";
+        dstd::Path out_dir = env.dir() / "split_lines";
         int rc = dftu_utils_test::run_tool(
-            binary, {input_dir(env), "-o", out_dir, "--disable-watchdog"});
+            binary, {dstd::String(input_dir(env).str()), "-o",
+                     dftu_utils_test::cli_arg(out_dir), "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(out_dir).value());
 
-        int total_lines = count_gz_lines_in_dir(out_dir);
+        int total_lines = count_gz_lines_in_dir(out_dir.str());
         // Split output contains all events plus possible metadata lines.
         // Must have at least as many lines as events.
         CHECK(total_lines >= event_count);
@@ -316,12 +330,13 @@ TEST_SUITE("DFTracerSplit") {
         REQUIRE(!create_input_trace(env, 30, 0).empty());
         REQUIRE(!create_input_trace(env, 30, 1).empty());
 
-        dstd::String out_dir = env.dir() + "/split_multi";
+        dstd::Path out_dir = env.dir() / "split_multi";
         int rc = dftu_utils_test::run_tool(
-            binary, {input_dir(env), "-o", out_dir, "--disable-watchdog"});
+            binary, {dstd::String(input_dir(env).str()), "-o",
+                     dftu_utils_test::cli_arg(out_dir), "--disable-watchdog"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(out_dir).value());
-        CHECK(count_gz_files(out_dir) > 0);
+        CHECK(count_gz_files(out_dir.str()) > 0);
     }
 
     TEST_CASE("a rerun does not read its own output back") {
@@ -332,18 +347,24 @@ TEST_SUITE("DFTracerSplit") {
         REQUIRE(env.is_valid());
         REQUIRE(!create_input_trace(env, 2000, 0).empty());
 
-        const dstd::String out = input_dir(env) + "/chunks";
-        REQUIRE(dftu_utils_test::run_tool(binary, {input_dir(env), "-o", out,
-                                                   "--disable-watchdog"}) == 0);
-        const auto first = count_gz_lines_in_dir(out);
+        const dstd::Path out = dstd::PathView(input_dir(env)) / "chunks";
+        REQUIRE(dftu_utils_test::run_tool(
+                    binary, {dstd::String(input_dir(env).str()), "-o",
+                             dstd::String(out.str()), "--disable-watchdog"}) ==
+                0);
+        const auto first = count_gz_lines_in_dir(out.str());
         REQUIRE(first > 0);
         dstd::fs::remove_all(out).discard();
-        REQUIRE(dftu_utils_test::run_tool(binary, {input_dir(env), "-o", out,
-                                                   "--disable-watchdog"}) == 0);
-        REQUIRE(dstd::fs::create_directories(out + "/stale").has_value());
-        REQUIRE(dftu_utils_test::run_tool(binary, {input_dir(env), "-o", out,
-                                                   "--disable-watchdog"}) == 0);
-        CHECK(count_gz_lines_in_dir(out) == first);
+        REQUIRE(dftu_utils_test::run_tool(
+                    binary, {dstd::String(input_dir(env).str()), "-o",
+                             dstd::String(out.str()), "--disable-watchdog"}) ==
+                0);
+        REQUIRE(dstd::fs::create_directories(out / "stale").has_value());
+        REQUIRE(dftu_utils_test::run_tool(
+                    binary, {dstd::String(input_dir(env).str()), "-o",
+                             dstd::String(out.str()), "--disable-watchdog"}) ==
+                0);
+        CHECK(count_gz_lines_in_dir(out.str()) == first);
     }
 
     TEST_CASE("empty directory returns non-zero") {
@@ -353,9 +374,10 @@ TEST_SUITE("DFTracerSplit") {
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        dstd::String out_dir = env.dir() + "/split_empty";
+        dstd::Path out_dir = env.dir() / "split_empty";
         int rc = dftu_utils_test::run_tool(
-            binary, {input_dir(env), "-o", out_dir, "--disable-watchdog"});
+            binary, {dstd::String(input_dir(env).str()), "-o",
+                     dftu_utils_test::cli_arg(out_dir), "--disable-watchdog"});
         CHECK(rc != 0);
     }
 
@@ -367,15 +389,17 @@ TEST_SUITE("DFTracerSplit") {
         REQUIRE(env.is_valid());
 
         {
-            dftu_utils_test::FileOut plain(input_dir(env) + "/plain.pfw");
+            dftu_utils_test::FileOut plain(dstd::PathView(input_dir(env)) /
+                                           "plain.pfw");
             plain << "{\"name\":\"read\",\"cat\":\"POSIX\",\"ph\":1}\n";
         }
 
-        dstd::String out_dir = env.dir() + "/split_plain";
+        dstd::Path out_dir = env.dir() / "split_plain";
         int rc = dftu_utils_test::run_tool(
-            binary, {input_dir(env), "-o", out_dir, "--disable-watchdog"});
+            binary, {dstd::String(input_dir(env).str()), "-o",
+                     dftu_utils_test::cli_arg(out_dir), "--disable-watchdog"});
         CHECK(rc != 0);
-        CHECK(count_gz_files(out_dir) == 0);
+        CHECK(count_gz_files(out_dir.str()) == 0);
     }
 
     TEST_CASE("a plain trace is not listed and the run reports no files") {
@@ -386,7 +410,8 @@ TEST_SUITE("DFTracerSplit") {
         REQUIRE(env.is_valid());
 
         {
-            dftu_utils_test::FileOut plain(input_dir(env) + "/plain.pfw");
+            dftu_utils_test::FileOut plain(dstd::PathView(input_dir(env)) /
+                                           "plain.pfw");
             plain << "{\"name\":\"read\",\"cat\":\"POSIX\",\"ph\":1}\n";
         }
 
@@ -394,9 +419,10 @@ TEST_SUITE("DFTracerSplit") {
         int rc = 0;
         const dstd::String out = dftu_utils_test::run_process_capture(
             binary,
-            dftu_utils_test::span_of<dstd::String>({input_dir(env), "-o",
-                                                    env.dir() + "/split_plain",
-                                                    "--disable-watchdog"}),
+            dftu_utils_test::span_of<dstd::String>(
+                {dstd::String(input_dir(env).str()), "-o",
+                 dstd::String((env.dir() / "split_plain").str()),
+                 "--disable-watchdog"}),
             true, &rc);
         CHECK(rc != 0);
         CHECK(out.find("No trace files found") != dstd::String::npos);

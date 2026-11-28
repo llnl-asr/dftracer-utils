@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <task_result.h>
@@ -24,7 +25,7 @@ TEST_SUITE("View") {
         // Overlapping intervals per name group: same-name events are 150 us
         // apart but each lasts 200 us, so pairs overlap (busy < sum(dur), peak
         // depth 2) while a third never joins them.
-        dstd::String pfw = env.dir() + "/occ_engine.pfw";
+        dstd::Path pfw = env.dir() / "occ_engine.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             const char* names[] = {"read", "write", "open"};
@@ -36,8 +37,8 @@ TEST_SUITE("View") {
                 ts += 50;
             }
         }
-        dstd::String gz = test_view_common::gzip_pfw(pfw);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+        dstd::Path idx = determine_index_path(gz);
 
         auto run_both = [&](std::uint64_t occ_cell, std::uint64_t mem_budget) {
             auto build = [&] {
@@ -110,7 +111,7 @@ TEST_SUITE("View") {
     TEST_CASE("View - global aggregation (no group_by) matches GroupMap") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String pfw = env.dir() + "/agg_global.pfw";
+        dstd::Path pfw = env.dir() / "agg_global.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             const char* names[] = {"read", "write", "open"};
@@ -124,12 +125,12 @@ TEST_SUITE("View") {
                 ts += 100;
             }
         }
-        dstd::String gz = test_view_common::gzip_pfw(pfw);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+        dstd::Path idx = determine_index_path(gz);
 
         auto build = [&](std::uint64_t mem) {
-            views::detail::scan::ScanPlan v = views::detail::scan::from_file(
-                dstd::String(gz), dstd::String(idx));
+            views::detail::scan::ScanPlan v =
+                views::detail::scan::from_file(dstd::Path(gz), idx);
             if (mem) v = views::detail::scan::memory_budget(v, mem);
             return views::detail::scan::agg(v, standard_agg_specs());
         };
@@ -158,8 +159,7 @@ TEST_SUITE("View") {
         SUBCASE("bare count") {
             auto q = [&] {
                 return views::detail::scan::agg(
-                    views::detail::scan::from_file(dstd::String(gz),
-                                                   dstd::String(idx)),
+                    views::detail::scan::from_file(dstd::Path(gz), idx),
                     dstd::Vector<AggSpec>{});
             };
             cmp_one(gmoracle::groupmap_oracle(q()), collect_engine_plan(q()));
@@ -167,8 +167,7 @@ TEST_SUITE("View") {
         SUBCASE("global histogram") {
             auto q = [&] {
                 return views::detail::scan::agg(
-                    views::detail::scan::from_file(dstd::String(gz),
-                                                   dstd::String(idx)),
+                    views::detail::scan::from_file(dstd::Path(gz), idx),
                     {{AggOp::Hist, "dur", "h"}});
             };
             dataframe::DataFrame a = gmoracle::groupmap_oracle(q());
@@ -183,8 +182,7 @@ TEST_SUITE("View") {
         SUBCASE("global auto numeric metrics") {
             auto q = [&] {
                 return views::detail::scan::agg_numeric_args(
-                    views::detail::scan::from_file(dstd::String(gz),
-                                                   dstd::String(idx)));
+                    views::detail::scan::from_file(dstd::Path(gz), idx));
             };
             frames_equal(gmoracle::groupmap_oracle(q()),
                          collect_engine_plan(q()), {});
@@ -194,9 +192,9 @@ TEST_SUITE("View") {
     TEST_CASE("View - session collect matches a fresh engine scan") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 30, 20);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
-        View base = View::from_file(dstd::String(gz), dstd::String(idx));
+        dstd::Path gz = create_mixed_trace(env, 30, 20);
+        dstd::Path idx = determine_index_path(gz);
+        View base = View::from_file(gz, idx);
         const dstd::Vector<AggSpec> specs = {
             {AggOp::Count, "", "n"},
             {AggOp::Sum, "dur", "sum_dur"},
@@ -212,8 +210,7 @@ TEST_SUITE("View") {
         const dataframe::DataFrame fresh =
             collect_engine_plan(views::detail::scan::agg(
                 views::detail::scan::group_by(
-                    views::detail::scan::from_file(dstd::String(gz),
-                                                   dstd::String(idx)),
+                    views::detail::scan::from_file(gz, idx),
                     {GroupKey::cat(), GroupKey::name()}),
                 specs));
 
@@ -237,8 +234,7 @@ TEST_SUITE("View") {
             frames_equal(*d2,
                          collect_engine_plan(views::detail::scan::agg(
                              views::detail::scan::group_by(
-                                 views::detail::scan::from_file(
-                                     dstd::String(gz), dstd::String(idx)),
+                                 views::detail::scan::from_file(gz, idx),
                                  {GroupKey::pid()}),
                              {{AggOp::Count, "", "n"}})),
                          {"pid"});
@@ -248,7 +244,7 @@ TEST_SUITE("View") {
     TEST_CASE("View - rank harvest resolves identically to the GroupMap path") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String pfw = env.dir() + "/agg_rank.pfw";
+        dstd::Path pfw = env.dir() / "agg_rank.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             for (int pid : {1, 2, 3})
@@ -263,14 +259,13 @@ TEST_SUITE("View") {
                 ts += 100;
             }
         }
-        dstd::String gz = test_view_common::gzip_pfw(pfw);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+        dstd::Path idx = determine_index_path(gz);
 
         auto q = [&] {
             return views::detail::scan::agg(
                 views::detail::scan::group_by(
-                    views::detail::scan::from_file(dstd::String(gz),
-                                                   dstd::String(idx)),
+                    views::detail::scan::from_file(gz, idx),
                     {GroupKey::rank()}),
                 {{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "sum_dur"}});
         };

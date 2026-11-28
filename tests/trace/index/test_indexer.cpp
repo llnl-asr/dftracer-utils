@@ -51,18 +51,17 @@ IndexerOptions with_runtime(Runtime& rt) {
     return o;
 }
 
-dstd::String index_of(dstd::StringView trace) {
-    return trace::internal::determine_index_path(dstd::String(trace), "");
+dstd::Path index_of(dstd::PathView trace) {
+    return trace::internal::determine_index_path(trace);
 }
 
-dstd::Vector<dstd::String> names_of(
-    std::initializer_list<dstd::StringView> names) {
-    dstd::Vector<dstd::String> out;
-    for (const auto& name : names) out.emplace_back(name);
+dstd::Vector<dstd::Path> names_of(std::initializer_list<dstd::PathView> names) {
+    dstd::Vector<dstd::Path> out;
+    for (const auto& name : names) out.emplace_back(name.str());
     return out;
 }
 
-dstd::Vector<dstd::String> sorted(dstd::Vector<dstd::String> v) {
+dstd::Vector<dstd::Path> sorted(dstd::Vector<dstd::Path> v) {
     std::sort(v.begin(), v.end());
     return v;
 }
@@ -83,19 +82,20 @@ void replace_with_new_trace(dftu_utils_test::TestEnvironment& env,
     touch_later(path);
 }
 
-Indexer open_one(dstd::StringView trace, const IndexerOptions& options) {
-    return dftu_utils_test::ok(Indexer::open({dstd::String(trace)}, options));
+Indexer open_one(dstd::PathView trace, const IndexerOptions& options) {
+    return dftu_utils_test::ok(
+        Indexer::open({dstd::String(trace.str())}, options));
 }
 
-Indexer open_pair(dstd::StringView a, dstd::StringView b,
+Indexer open_pair(dstd::PathView a, dstd::PathView b,
                   const IndexerOptions& options) {
     return dftu_utils_test::ok(
-        Indexer::open({dstd::String(a), dstd::String(b)}, options));
+        Indexer::open({dstd::String(a.str()), dstd::String(b.str())}, options));
 }
 
 IndexerOptions shared_index_options(Runtime& rt, const dstd::Path& root) {
     IndexerOptions options = with_runtime(rt);
-    options.index_dir = dstd::String((root / "shared_index").str());
+    options.index_dir = (root / "shared_index");
     return options;
 }
 
@@ -113,9 +113,9 @@ std::size_t indexed_count(dstd::StringView trace,
 
 // `count` complete events called `name`, then one metadata line, so the trace
 // is never empty.
-void write_named_trace(dstd::CStringView gz, dstd::StringView name,
+void write_named_trace(dstd::PathView gz, dstd::StringView name,
                        int count = 20) {
-    const dstd::String plain = dstd::String(gz) + ".plain";
+    const dstd::Path plain = dftu_utils_test::with_suffix(gz, ".plain");
     {
         dftu_utils_test::FileOut out(plain);
         out << R"({"ph":4,"name":"process_name","pid":1,"tid":1,"args":{"name":"p"}})"
@@ -125,16 +125,17 @@ void write_named_trace(dstd::CStringView gz, dstd::StringView name,
                 << R"(","cat":"POSIX","pid":1,"tid":1,"ts":)" << 1000 + i * 100
                 << R"(,"dur":50,"args":{}})" << "\n";
     }
-    REQUIRE(dftu_utils_test::compress_file_to_gzip(plain, dstd::String(gz)));
-    dstd::fs::remove(dstd::PathView(plain)).discard();
+    REQUIRE(dftu_utils_test::compress_file_to_gzip(plain, dstd::Path(gz)));
+    dstd::fs::remove(plain).discard();
 }
 
 dstd::Map<dstd::String, double> event_counts_of(
-    dstd::Vector<dstd::String> traces, dstd::CStringView index_dir) {
+    std::initializer_list<dstd::PathView> traces, dstd::PathView index_dir) {
     dstd::Vector<trace::views::ViewFile> files;
     for (const auto& t : traces)
         files.push_back(trace::views::ViewFile{
-            t, trace::internal::determine_index_path(t, index_dir)});
+            dstd::Path(t),
+            trace::internal::determine_index_path(t, index_dir)});
     auto df =
         dftu_utils_test::ok(trace::views::View::from_files(std::move(files))
                                 .group_by({trace::views::GroupKey::name()})
@@ -148,9 +149,9 @@ dstd::Map<dstd::String, double> event_counts_of(
     return out;
 }
 
-dstd::Map<dstd::String, double> event_counts(dstd::CStringView trace,
-                                             dstd::CStringView index_dir) {
-    return event_counts_of({dstd::String(trace)}, index_dir);
+dstd::Map<dstd::String, double> event_counts(dstd::PathView trace,
+                                             dstd::PathView index_dir) {
+    return event_counts_of({trace}, index_dir);
 }
 
 }  // namespace
@@ -169,9 +170,9 @@ TEST_SUITE("Indexer") {
 
         auto ix = dftu_utils_test::ok(
             Indexer::open({dstd::String(dir.str())}, with_runtime(rt)));
-        dstd::Vector<dstd::String> names;
+        dstd::Vector<dstd::Path> names;
         for (const auto& p : ix.paths())
-            names.emplace_back(dstd::PathView(p).filename());
+            names.emplace_back(p.view().filename());
         CHECK(sorted(names) == names_of({"a.pfw.gz", "b.ndjson.gz"}));
         rt.shutdown();
     }
@@ -191,14 +192,14 @@ TEST_SUITE("Indexer") {
         Runtime rt(2);
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = env.create_dft_test_gzip_file(20);
-        auto ix = dftu_utils_test::ok(Indexer::open(
-            {dstd::String(dstd::StringView(trace))}, with_runtime(rt)));
+        auto ix = dftu_utils_test::ok(
+            Indexer::open({dstd::String(trace.str())}, with_runtime(rt)));
         auto st = dftu_utils_test::ok(ix.status());
         CHECK(st.total == 1);
         CHECK(st.ready.empty());
-        CHECK(st.needs_work == names_of({trace}));
+        CHECK(st.needs_work == names_of({trace.str()}));
         CHECK(st.indexed == 0);
-        CHECK_FALSE(dstd::fs::exists(index_of(trace)).value());
+        CHECK_FALSE(dstd::fs::exists(index_of(trace.str())).value());
         rt.shutdown();
     }
 
@@ -206,10 +207,10 @@ TEST_SUITE("Indexer") {
         Runtime rt(2);
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = env.create_dft_test_gzip_file(30);
-        CHECK(indexed_count(trace, with_runtime(rt)) == 1);
+        CHECK(indexed_count(trace.str(), with_runtime(rt)) == 1);
 
         // A cache survives where the store does not, so the root stays.
-        const dstd::Path root(index_of(trace));
+        const dstd::Path root(index_of(trace.str()));
         REQUIRE(dstd::fs::create_directories(root / "rollups" / "store")
                     .has_value());
         dstd::fs::write_file(dstd::PathView(root / "rollups" / "marker"), "r")
@@ -218,9 +219,10 @@ TEST_SUITE("Indexer") {
         REQUIRE(dstd::fs::exists(root).value());
         REQUIRE_FALSE(dstd::fs::exists(root / "store").value());
 
-        auto ix = dftu_utils_test::ok(Indexer::open(
-            {dstd::String(dstd::StringView(trace))}, with_runtime(rt)));
-        CHECK(dftu_utils_test::ok(ix.status()).needs_work == names_of({trace}));
+        auto ix = dftu_utils_test::ok(
+            Indexer::open({dstd::String(trace.str())}, with_runtime(rt)));
+        CHECK(dftu_utils_test::ok(ix.status()).needs_work ==
+              names_of({trace.str()}));
         CHECK(dftu_utils_test::ok(ix.build()).indexed == 1);
         CHECK(dstd::fs::exists(root / "store").value());
         CHECK(dstd::fs::exists(root / "rollups" / "marker").value());
@@ -232,17 +234,17 @@ TEST_SUITE("Indexer") {
         dftu_utils_test::TestEnvironment env(10);
         const auto a = env.create_dft_test_gzip_file(30);
         const auto b = env.create_dft_test_gzip_file(40);
-        auto ix = open_pair(a, b, with_runtime(rt));
+        auto ix = open_pair(a.str(), b.str(), with_runtime(rt));
 
         auto first = dftu_utils_test::ok(ix.build());
         CHECK(first.indexed == 2);
         CHECK(first.needs_work.empty());
-        CHECK(sorted(first.ready) == sorted(names_of({a, b})));
+        CHECK(sorted(first.ready) == sorted(names_of({a.str(), b.str()})));
         CHECK(dstd::fs::exists(first.index_path).value());
 
         auto second = dftu_utils_test::ok(ix.build());
         CHECK(second.indexed == 0);
-        CHECK(sorted(second.ready) == sorted(names_of({a, b})));
+        CHECK(sorted(second.ready) == sorted(names_of({a.str(), b.str()})));
 
         replace_with_new_trace(env, a);
         auto third = dftu_utils_test::ok(ix.build());
@@ -263,12 +265,12 @@ TEST_SUITE("Indexer") {
         Runtime rt(4);
         dftu_utils_test::TestEnvironment env(10);
         const auto a = env.create_dft_test_gzip_file(30);
-        CHECK(indexed_count(a, with_runtime(rt)) == 1);
+        CHECK(indexed_count(a.str(), with_runtime(rt)) == 1);
 
-        auto ix = dftu_utils_test::ok(Indexer::open(
-            {dstd::String(dstd::StringView(a))}, with_runtime(rt)));
+        auto ix = dftu_utils_test::ok(
+            Indexer::open({dstd::String(a.str())}, with_runtime(rt)));
         replace_with_new_trace(env, a);
-        check_one_file_built(ix, a);
+        check_one_file_built(ix, a.str());
         rt.shutdown();
     }
 
@@ -278,11 +280,12 @@ TEST_SUITE("Indexer") {
         const auto a = env.create_dft_test_gzip_file(30);
         auto no_bloom = with_runtime(rt);
         no_bloom.bloom.reset();
-        CHECK(indexed_count(a, no_bloom) == 1);
+        CHECK(indexed_count(a.str(), no_bloom) == 1);
 
-        auto ix = dftu_utils_test::ok(Indexer::open(
-            {dstd::String(dstd::StringView(a))}, with_runtime(rt)));
-        CHECK(dftu_utils_test::ok(ix.status()).needs_work == names_of({a}));
+        auto ix = dftu_utils_test::ok(
+            Indexer::open({dstd::String(a.str())}, with_runtime(rt)));
+        CHECK(dftu_utils_test::ok(ix.status()).needs_work ==
+              names_of({a.str()}));
         auto st = dftu_utils_test::ok(ix.build());
         CHECK(st.indexed == 1);
         CHECK(st.needs_work.empty());
@@ -295,20 +298,20 @@ TEST_SUITE("Indexer") {
         const auto a = env.create_dft_test_gzip_file(30);
         auto first = with_runtime(rt);
         first.bloom->fields = {"size"};
-        CHECK(indexed_count(a, first) == 1);
+        CHECK(indexed_count(a.str(), first) == 1);
 
         auto fewer = with_runtime(rt);
         fewer.bloom->fields = {};
         CHECK(dftu_utils_test::ok(
                   dftu_utils_test::ok(
-                      Indexer::open({dstd::String(dstd::StringView(a))}, fewer))
+                      Indexer::open({dstd::String(a.str())}, fewer))
                       .status())
                   .needs_work.empty());
 
         auto other_rate = first;
         other_rate.bloom->false_positive_rate = 0.05;
-        auto ix = open_one(a, other_rate);
-        check_one_file_built(ix, a);
+        auto ix = open_one(a.str(), other_rate);
+        check_one_file_built(ix, a.str());
         rt.shutdown();
     }
 
@@ -317,11 +320,11 @@ TEST_SUITE("Indexer") {
         dftu_utils_test::TestEnvironment env(10);
         const auto a = env.create_dft_test_gzip_file(30);
         const auto b = env.create_dft_test_gzip_file(30);
-        auto ix = open_pair(a, b, with_runtime(rt));
+        auto ix = open_pair(a.str(), b.str(), with_runtime(rt));
         dftu_utils_test::ok(ix.build());
         auto st = dftu_utils_test::ok(ix.rebuild());
         CHECK(st.indexed == 2);
-        CHECK(sorted(st.ready) == sorted(names_of({a, b})));
+        CHECK(sorted(st.ready) == sorted(names_of({a.str(), b.str()})));
         rt.shutdown();
     }
 
@@ -369,16 +372,17 @@ TEST_SUITE("Indexer") {
         Runtime rt(4);
         dftu_utils_test::TestEnvironment env(10);
         const dstd::Path root(env.dir());
-        const dstd::String a((root / "a.pfw.gz").str());
-        const dstd::String b((root / "b.pfw.gz").str());
+        const dstd::Path a = root / "a.pfw.gz";
+        const dstd::Path b = root / "b.pfw.gz";
         write_named_trace(a, "name_a");
         write_named_trace(b, "name_b");
         const IndexerOptions options = shared_index_options(rt, root);
-        auto ix = dftu_utils_test::ok(Indexer::open({a, b}, options));
+        auto ix = dftu_utils_test::ok(Indexer::open(
+            {dstd::String(a.str()), dstd::String(b.str())}, options));
         dftu_utils_test::ok(ix.build());
 
-        auto has_agg = [&](dstd::CStringView trace) {
-            const dstd::String shared =
+        auto has_agg = [&](dstd::PathView trace) {
+            const dstd::Path shared =
                 trace::internal::determine_index_path(trace, options.index_dir);
             auto opened = dftu_utils_test::ok(Index::open(shared));
             auto snapshot = dftu_utils_test::ok(opened.snapshot());
@@ -413,8 +417,8 @@ TEST_SUITE("Indexer") {
         REQUIRE(dstd::fs::set_mtime_ns(b, dstd::fs::mtime_ns(a).value())
                     .has_value());
 
-        auto blocking = dftu_utils_test::ok(Indexer::open(
-            {dstd::String(dstd::StringView(a))}, with_runtime(rt)));
+        auto blocking = dftu_utils_test::ok(
+            Indexer::open({dstd::String(a.str())}, with_runtime(rt)));
         const IndexStatus by_block = dftu_utils_test::ok(blocking.build());
         const auto files_block = dftu_utils_test::ok(blocking.files());
 
@@ -450,21 +454,19 @@ TEST_SUITE("Indexer") {
         const auto locked = env.create_dft_test_gzip_file(30);
         REQUIRE(dstd::fs::set_permissions(locked, 0).has_value());
 
-        auto ix = dftu_utils_test::ok(
-            Indexer::open({dstd::String(dstd::StringView(good)),
-                           dstd::String(dstd::StringView(locked))},
-                          with_runtime(rt)));
+        auto ix = dftu_utils_test::ok(Indexer::open(
+            {dstd::String(good.str()), dstd::String(locked.str())},
+            with_runtime(rt)));
         const auto built = ix.build();
         REQUIRE(dstd::fs::set_permissions(locked, 0700).has_value());
         REQUIRE_FALSE(built.has_value());
-        CHECK(dstd::String(built.error().message()).find(locked) !=
-              dstd::String::npos);
+        CHECK(dstd::String(built.error().message())
+                  .find(dstd::String(locked.str())) != dstd::String::npos);
         auto st = dftu_utils_test::ok(
             dftu_utils_test::ok(
-                Indexer::open({dstd::String(dstd::StringView(good))},
-                              with_runtime(rt)))
+                Indexer::open({dstd::String(good.str())}, with_runtime(rt)))
                 .status());
-        CHECK(st.ready == names_of({good}));
+        CHECK(st.ready == names_of({good.str()}));
         rt.shutdown();
     }
 
@@ -477,7 +479,7 @@ TEST_SUITE("Indexer") {
         options.bloom->fields = {"io.off"};
 
         Indexer indexer = dftu_utils_test::ok(
-            Indexer::open({dstd::String(dstd::StringView(trace))}, options));
+            Indexer::open({dstd::String(trace.str())}, options));
         IndexStatus status = dftu_utils_test::ok(indexer.build());
         CHECK(status.indexed == 1);
         CHECK(dftu_utils_test::ok(indexer.build()).indexed == 0);
@@ -495,7 +497,7 @@ struct ZlibPrefix {
     dstd::Vector<std::size_t> member_starts;
 };
 
-ZlibPrefix zlib_prefix(dstd::CStringView path) {
+ZlibPrefix zlib_prefix(dstd::PathView path) {
     const dstd::String data_raw =
         dstd::fs::read_file(dstd::PathView(path)).value_or(dstd::String());
     dstd::Vector<unsigned char> data(data_raw.begin(), data_raw.end());
@@ -532,7 +534,7 @@ ZlibPrefix zlib_prefix(dstd::CStringView path) {
     return r;
 }
 
-dstd::String write_prefix(dstd::StringView src, dstd::StringView dst,
+dstd::String write_prefix(dstd::PathView src, dstd::StringView dst,
                           double frac) {
     dstd::String bytes =
         dstd::fs::read_file(dstd::PathView(src)).value_or(dstd::String());
@@ -551,7 +553,7 @@ struct Indexed {
     std::uint64_t members_end = 0;
 };
 
-Indexed indexed(dstd::CStringView trace) {
+Indexed indexed(dstd::PathView trace) {
     const auto snapshot = dftu_utils_test::index_snapshot(index_of(trace));
     const auto file = dftu_utils_test::require_indexed_file(snapshot, trace);
     Indexed r;
@@ -647,8 +649,8 @@ TEST_SUITE("Truncated") {
         dftu_utils_test::TestEnvironment env(10);
         const auto full = env.create_dft_test_gzip_file(3000);
         const auto cut = write_prefix(
-            full, dstd::String((dstd::Path(env.dir()) / "cut.pfw.gz").str()),
-            0.5);
+            full.str(),
+            dstd::String((dstd::Path(env.dir()) / "cut.pfw.gz").str()), 0.5);
         dftu_utils_test::ok(
             dftu_utils_test::ok(
                 Indexer::open({dstd::String(dstd::StringView(cut))},
@@ -735,10 +737,10 @@ TEST_SUITE("Truncated") {
         const auto ref = zlib_prefix(cut);
         REQUIRE(ref.events > 0);
 
-        const auto count_lines = [](dstd::CStringView path)
+        const auto count_lines = [](dstd::PathView path)
             -> dftracer::utils::coro::CoroTask<std::size_t> {
             dftracer::utils::trace::reader::TraceReader reader(
-                {.file_path = dstd::String(path)});
+                {.file_path = dstd::Path(path)});
             auto gen = dftu_utils_test::ok_items(reader.read_lines());
             std::size_t n = 0;
             while (true) {
@@ -760,7 +762,7 @@ TEST_SUITE("Truncated") {
               ref.lines);  // indexed
 
         auto df = dftu_utils_test::ok(
-            dftracer::utils::trace::views::View::from_file(dstd::String(cut))
+            dftracer::utils::trace::views::View::from_file(dstd::Path(cut))
                 .collect()
                 .get());
         CHECK(static_cast<std::size_t>(df.num_rows()) == ref.events);
@@ -783,8 +785,7 @@ TEST_SUITE("Truncated") {
         CHECK(sorted(st.ready) == sorted(names_of({full, cut})));
         CHECK(st.truncated == names_of({cut}));
         for (const auto& f : dftu_utils_test::ok(ix.files()))
-            CHECK(f.truncated ==
-                  (dstd::StringView(f.path) == dstd::StringView(cut)));
+            CHECK(f.truncated == (f.path == dstd::StringView(cut)));
         rt.shutdown();
     }
 }

@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -27,8 +28,8 @@ struct FileRef::Data {
 };
 
 struct Index::Impl {
-    dstd::String root;
-    dstd::String store_dir;
+    dstd::Path root;
+    dstd::Path store_dir;
     std::mutex mutex;
     dstd::Optional<dftracer::utils::store::Store> store;
 
@@ -61,7 +62,7 @@ struct FileBuild::Impl {
         bool failed = false;
     };
 
-    dstd::String root;
+    dstd::Path root;
     dftracer::utils::store::Store store;
     dftracer::utils::store::ScopeKey scope;
     /// Held by the fold task that puts and stages a spilled run, so two tasks
@@ -84,7 +85,7 @@ struct FileBuild::Impl {
     dstd::Optional<dstd::Error> error;
     bool committed = false;
 
-    Impl(dstd::String index_root, dftracer::utils::store::Store s,
+    Impl(dstd::Path index_root, dftracer::utils::store::Store s,
          dftracer::utils::store::ScopeKey key, const SourceStat& stat);
 
     Copy* copy_of(const dftracer::utils::store::NamespaceSpec& spec);
@@ -108,7 +109,7 @@ struct IndexAccess {
                              const SourceStat& stat);
     static Snapshot make_snapshot(
         dstd::Optional<dftracer::utils::store::Snapshot> snap);
-    static FileBuild make_build(dstd::String root,
+    static FileBuild make_build(dstd::Path root,
                                 dftracer::utils::store::Store store,
                                 dftracer::utils::store::ScopeKey scope,
                                 const SourceStat& stat);
@@ -153,7 +154,7 @@ struct IndexAccess {
                       const dftracer::utils::store::NamespaceSpec& spec,
                       dstd::ByteView begin, dstd::ByteView end);
 
-    static const dstd::String& root(const Index& index);
+    static dstd::PathView root(const Index& index);
     static bool is_current(const Index& index);
     static bool same(const Index& a, const Index& b);
     /// Opens the store, which creates its directory.

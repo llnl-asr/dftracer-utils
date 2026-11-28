@@ -33,7 +33,7 @@ long field(dstd::CStringView out, dstd::StringView label) {
     return std::strtol(out.c_str() + at + label.size(), nullptr, 10);
 }
 
-IndexRun run_index(dstd::CStringView dir, bool force) {
+IndexRun run_index(dstd::PathView dir, bool force) {
     const dstd::String binary = DFTRACER_UTILS_TEST_INDEX_BINARY;
     REQUIRE_MESSAGE(::access(binary.c_str(), X_OK) == 0,
                     binary << " is not built");
@@ -48,7 +48,7 @@ IndexRun run_index(dstd::CStringView dir, bool force) {
     return run;
 }
 
-dstd::Vector<dstd::String> index_files(dstd::CStringView dir) {
+dstd::Vector<dstd::String> index_files(dstd::PathView dir) {
     dstd::Vector<dstd::String> files;
     const dstd::Path root = dstd::Path(dir) / ".dftindex";
     if (!dstd::fs::exists(root).value()) return files;
@@ -60,8 +60,8 @@ dstd::Vector<dstd::String> index_files(dstd::CStringView dir) {
     return files;
 }
 
-dstd::String trace_path(dstd::CStringView dir, int id) {
-    return dstd::String(dir) + "/trace_" + dstd::to_string(id) + ".pfw.gz";
+dstd::Path trace_path(dstd::PathView dir, int id) {
+    return dir / (dstd::String("trace_") + dstd::to_string(id) + ".pfw.gz");
 }
 
 void write_trace(dftu_utils_test::TestEnvironment& env, int id,
@@ -76,7 +76,7 @@ void write_trace(dftu_utils_test::TestEnvironment& env, int id,
 TEST_CASE("a second dftracer_index skips files that did not change") {
     dftu_utils_test::TestEnvironment env(50);
     REQUIRE(env.is_valid());
-    const dstd::String dir = env.dir();
+    const dstd::Path dir = env.dir();
     for (int i = 0; i < FILE_COUNT; ++i) write_trace(env, i, 50 + i);
 
     const auto first = run_index(dir, false);
@@ -103,7 +103,7 @@ TEST_CASE("a second dftracer_index skips files that did not change") {
     }
 
     SUBCASE("a file with a newer mtime is indexed again") {
-        const dstd::String path = trace_path(dir, 2);
+        const dstd::Path path = trace_path(dir, 2);
         REQUIRE(dstd::fs::set_mtime_ns(
                     path, dstd::fs::mtime_ns(path).value() + 60'000'000'000ULL)
                     .has_value());

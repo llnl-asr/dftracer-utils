@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_arena.h>
@@ -554,15 +555,14 @@ View::View(detail::ScanPlan plan, dataframe::LazyFrame lf)
 
 void register_trace_reader() {
     dataframe::set_trace_open(
-        [](dstd::StringView path, dstd::StringView index_dir) {
-            const dstd::String file(path);
-            return View::from_file(
-                       file, internal::determine_index_path(file, index_dir))
-                .lazy();
+        [](dstd::PathView path, dstd::PathView index_dir) {
+            dstd::Path file(path);
+            dstd::Path index = internal::determine_index_path(file, index_dir);
+            return View::from_file(std::move(file), std::move(index)).lazy();
         });
 }
 
-View View::from_file(dstd::String file_path, dstd::String index_path) {
+View View::from_file(dstd::Path file_path, dstd::Path index_path) {
     dstd::Vector<ViewFile> files;
     files.push_back(ViewFile{std::move(file_path), std::move(index_path)});
     return from_files(std::move(files));
@@ -575,7 +575,7 @@ View View::from_files(dstd::Vector<ViewFile> files) {
 }
 
 coro::CoroTask<View> View::from_inputs(dstd::Vector<dstd::String> inputs,
-                                       dstd::String index_dir,
+                                       dstd::Path index_dir,
                                        dstd::String format) {
     auto listing = detail::scan::from_inputs(
         std::move(inputs), std::move(index_dir), std::move(format));
@@ -584,8 +584,7 @@ coro::CoroTask<View> View::from_inputs(dstd::Vector<dstd::String> inputs,
     co_return View(std::move(plan));
 }
 
-coro::CoroTask<View> View::from_directory(dstd::String dir,
-                                          dstd::String index_dir,
+coro::CoroTask<View> View::from_directory(dstd::Path dir, dstd::Path index_dir,
                                           dstd::String format) {
     auto listing = detail::scan::from_directory(
         std::move(dir), std::move(index_dir), std::move(format));
@@ -1109,19 +1108,19 @@ dataframe::LazyResult<ExportStats> View::materialize(
             }};
 }
 
-dstd::Result<dstd::Vector<dstd::String>> View::mv_source() const {
+dstd::Result<dstd::Vector<dstd::Path>> View::mv_source() const {
     auto v = absorbed("mv_source", Need::Any);
     if (!v) return v.error();
     return detail::scan::mv_source(*v);
 }
 
-dstd::Result<dstd::String> View::materialize_dir() const {
+dstd::Result<dstd::Path> View::materialize_dir() const {
     auto v = absorbed("materialize_dir", Need::Any);
     if (!v) return v.error();
     return detail::scan::materialize_dir(*v);
 }
 
-dstd::Result<void> View::register_materialized(dstd::StringView dir) const {
+dstd::Result<void> View::register_materialized(dstd::PathView dir) const {
     auto v = absorbed("register_materialized", Need::Any);
     if (!v) return v.error();
     return detail::scan::register_materialized(*v, dir);
@@ -1228,13 +1227,13 @@ View View::record_schema(dstd::String id) const {
     });
 }
 
-View View::rollup_root(dstd::String dir) const {
+View View::rollup_root(dstd::Path dir) const {
     return reshape("rollup_root", [&](const detail::scan::ScanPlan& v) {
         return detail::scan::rollup_root(v, std::move(dir));
     });
 }
 
-View View::views_root(dstd::String dir) const {
+View View::views_root(dstd::Path dir) const {
     return reshape("views_root", [&](const detail::scan::ScanPlan& v) {
         return detail::scan::views_root(v, std::move(dir));
     });

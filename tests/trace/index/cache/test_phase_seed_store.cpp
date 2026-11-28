@@ -48,30 +48,28 @@ InputStats reference_of(dstd::Span<const TestEvent> events) {
     return ref;
 }
 
-dstd::String write_trace(dstd::CStringView dir, dstd::StringView name,
-                         dstd::Vector<TestEvent> events) {
+dstd::Path write_trace(dstd::PathView dir, dstd::StringView name,
+                       dstd::Vector<TestEvent> events) {
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw =
-        dstd::String(dir) + "/" + dstd::String(name) + ".pfw";
+    const dstd::Path pfw = dir / (dstd::String(name) + ".pfw");
     const dstd::String lines = trace_text(events);
-    dstd::fs::write_file(dstd::PathView(pfw), lines).discard();
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
+    dstd::fs::write_file(pfw, lines).discard();
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
     dstd::fs::remove(pfw).discard();
     return gz;
 }
 
-void build_index(dstd::CStringView gz) {
+void build_index(dstd::PathView gz) {
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
                                 {dstd::String(dstd::StringView(gz))}))
             .build());
 }
 
-views::detail::ScanPlan plan_of(dstd::CStringView gz) {
+views::detail::ScanPlan plan_of(dstd::PathView gz) {
     return views::detail::scan::from_file(
-        dstd::String(gz),
-        dstd::String(trace::internal::determine_index_path(gz, "")));
+        dstd::Path(gz), trace::internal::determine_index_path(gz));
 }
 
 dstd::Optional<InputStats> index_stats(const views::detail::ViewPlan& plan) {
@@ -82,8 +80,7 @@ views::detail::ScanPlan plan_of_two(dstd::CStringView a, dstd::CStringView b) {
     dstd::Vector<trace::views::ViewFile> files;
     for (const dstd::CStringView gz : {a, b}) {
         files.push_back(trace::views::ViewFile{
-            dstd::String(gz),
-            dstd::String(trace::internal::determine_index_path(gz, ""))});
+            dstd::Path(gz), trace::internal::determine_index_path(gz)});
     }
     return views::detail::scan::from_files(files);
 }
@@ -93,7 +90,7 @@ views::detail::ScanPlan plan_of_two(dstd::CStringView a, dstd::CStringView b) {
 TEST_SUITE("PhaseSeedStore") {
     TEST_CASE("a current index gives the stats of every event but metadata") {
         dftu_utils_test::TestEnvironment env(0);
-        const dstd::String gz = write_trace(env.dir(), "t", sample_events());
+        const dstd::Path gz = write_trace(env.dir(), "t", sample_events());
         build_index(gz);
         const auto plan = plan_of(gz);
 
@@ -108,8 +105,8 @@ TEST_SUITE("PhaseSeedStore") {
     TEST_CASE("the stats of several files are merged") {
         dftu_utils_test::TestEnvironment env(0);
         const dstd::Vector<TestEvent> other = {{700, 5}, {20000, 15}, {650, 1}};
-        const dstd::String a = write_trace(env.dir(), "a", sample_events());
-        const dstd::String b = write_trace(env.dir(), "b", other);
+        const dstd::Path a = write_trace(env.dir(), "a", sample_events());
+        const dstd::Path b = write_trace(env.dir(), "b", other);
         build_index(a);
         build_index(b);
         const auto plan = plan_of_two(a, b);
@@ -123,8 +120,7 @@ TEST_SUITE("PhaseSeedStore") {
 
     TEST_CASE("a file that grew since its index gives no stats") {
         dftu_utils_test::TestEnvironment env(0);
-        const dstd::String gz =
-            write_trace(env.dir(), "grown", sample_events());
+        const dstd::Path gz = write_trace(env.dir(), "grown", sample_events());
         build_index(gz);
         const auto plan = plan_of(gz);
         REQUIRE(index_stats(*plan).has_value());
@@ -137,30 +133,28 @@ TEST_SUITE("PhaseSeedStore") {
 
     TEST_CASE("a file touched since its index gives no stats") {
         dftu_utils_test::TestEnvironment env(0);
-        const dstd::String gz =
+        const dstd::Path gz =
             write_trace(env.dir(), "touched", sample_events());
         build_index(gz);
         const auto plan = plan_of(gz);
         REQUIRE(index_stats(*plan).has_value());
 
-        const auto before = dstd::fs::mtime_ns(dstd::PathView(gz)).value();
-        REQUIRE(dstd::fs::set_mtime_ns(dstd::PathView(gz),
-                                       before + 10'000'000'000ULL)
-                    .has_value());
+        const auto before = dstd::fs::mtime_ns(gz).value();
+        REQUIRE(
+            dstd::fs::set_mtime_ns(gz, before + 10'000'000'000ULL).has_value());
         CHECK_FALSE(index_stats(*plan).has_value());
     }
 
     TEST_CASE("a file with no index gives no stats") {
         dftu_utils_test::TestEnvironment env(0);
-        const dstd::String gz = write_trace(env.dir(), "bare", sample_events());
+        const dstd::Path gz = write_trace(env.dir(), "bare", sample_events());
         const auto plan = plan_of(gz);
         CHECK_FALSE(index_stats(*plan).has_value());
     }
 
     TEST_CASE("a plan that pins a file has no stats, key or cache") {
         dftu_utils_test::TestEnvironment env(0);
-        const dstd::String gz =
-            write_trace(env.dir(), "pinned", sample_events());
+        const dstd::Path gz = write_trace(env.dir(), "pinned", sample_events());
         build_index(gz);
         views::detail::ViewPlan pinned = *plan_of(gz);
         REQUIRE(index_stats(pinned).has_value());
@@ -175,8 +169,9 @@ TEST_SUITE("PhaseSeedStore") {
         "the fingerprint follows the path, stat and bytes of the inputs") {
         dftu_utils_test::TestEnvironment env(0);
         // Stored (not compressed) gzip, so a same-length edit keeps the size.
-        const dstd::String gz = env.dir() + "/keyed.pfw.gz";
-        dftu_utils_test::write_stored_gz_trace(gz, trace_text(sample_events()));
+        const dstd::Path gz = env.dir() / "keyed.pfw.gz";
+        dftu_utils_test::write_stored_gz_trace(gz.str(),
+                                               trace_text(sample_events()));
         const auto key = input_fingerprint(*plan_of(gz));
         REQUIRE(key.has_value());
         CHECK(input_fingerprint(*plan_of(gz)) == key);
@@ -184,27 +179,26 @@ TEST_SUITE("PhaseSeedStore") {
         // Another size.
         dstd::Vector<TestEvent> grown = sample_events();
         grown.push_back({60000, 1});
-        dftu_utils_test::write_stored_gz_trace(gz, trace_text(grown));
+        dftu_utils_test::write_stored_gz_trace(gz.str(), trace_text(grown));
         const auto grown_key = input_fingerprint(*plan_of(gz));
         REQUIRE(grown_key.has_value());
         CHECK(*grown_key != *key);
 
         // The same size and mtime, other bytes.
-        const auto stamp = dstd::fs::mtime_ns(dstd::PathView(gz)).value();
-        const auto grown_size = dstd::fs::file_size(dstd::PathView(gz)).value();
+        const auto stamp = dstd::fs::mtime_ns(gz).value();
+        const auto grown_size = dstd::fs::file_size(gz).value();
         dstd::Vector<TestEvent> shifted = grown;
         shifted[0].ts = 5001;
-        dftu_utils_test::write_stored_gz_trace(gz, trace_text(shifted));
-        REQUIRE(dstd::fs::set_mtime_ns(dstd::PathView(gz), stamp).has_value());
-        CHECK(dstd::fs::file_size(dstd::PathView(gz)).value() == grown_size);
+        dftu_utils_test::write_stored_gz_trace(gz.str(), trace_text(shifted));
+        REQUIRE(dstd::fs::set_mtime_ns(gz, stamp).has_value());
+        CHECK(dstd::fs::file_size(gz).value() == grown_size);
         const auto shifted_key = input_fingerprint(*plan_of(gz));
         REQUIRE(shifted_key.has_value());
         CHECK(*shifted_key != *grown_key);
 
         // The same bytes, another mtime.
         REQUIRE(
-            dstd::fs::set_mtime_ns(dstd::PathView(gz), stamp + 3'000'000'000ULL)
-                .has_value());
+            dstd::fs::set_mtime_ns(gz, stamp + 3'000'000'000ULL).has_value());
         const auto touched_key = input_fingerprint(*plan_of(gz));
         REQUIRE(touched_key.has_value());
         CHECK(*touched_key != *shifted_key);
@@ -212,16 +206,17 @@ TEST_SUITE("PhaseSeedStore") {
 
     TEST_CASE("a size change with the old mtime set back changes the key") {
         dftu_utils_test::TestEnvironment env(0);
-        const dstd::String gz = env.dir() + "/sized.pfw.gz";
-        dftu_utils_test::write_stored_gz_trace(gz, trace_text(sample_events()));
-        const auto stamp = dstd::fs::mtime_ns(dstd::PathView(gz)).value();
+        const dstd::Path gz = env.dir() / "sized.pfw.gz";
+        dftu_utils_test::write_stored_gz_trace(gz.str(),
+                                               trace_text(sample_events()));
+        const auto stamp = dstd::fs::mtime_ns(gz).value();
         const auto key = input_fingerprint(*plan_of(gz));
         REQUIRE(key.has_value());
 
         dstd::Vector<TestEvent> grown = sample_events();
         grown.push_back({60000, 1});
-        dftu_utils_test::write_stored_gz_trace(gz, trace_text(grown));
-        REQUIRE(dstd::fs::set_mtime_ns(dstd::PathView(gz), stamp).has_value());
+        dftu_utils_test::write_stored_gz_trace(gz.str(), trace_text(grown));
+        REQUIRE(dstd::fs::set_mtime_ns(gz, stamp).has_value());
         const auto grown_key = input_fingerprint(*plan_of(gz));
         REQUIRE(grown_key.has_value());
         CHECK(*grown_key != *key);
@@ -230,12 +225,12 @@ TEST_SUITE("PhaseSeedStore") {
     TEST_CASE("the same bytes under another logical path change the key") {
         dftu_utils_test::TestEnvironment env(0);
         const dstd::String text = trace_text(sample_events());
-        dstd::String one = env.dir() + "/one.pfw.gz";
-        dstd::String two = env.dir() + "/two.pfw.gz";
-        dftu_utils_test::write_stored_gz_trace(one, text);
-        dftu_utils_test::write_stored_gz_trace(two, text);
-        const auto stamp = dstd::fs::mtime_ns(dstd::PathView(one)).value();
-        REQUIRE(dstd::fs::set_mtime_ns(dstd::PathView(two), stamp).has_value());
+        dstd::Path one = env.dir() / "one.pfw.gz";
+        dstd::Path two = env.dir() / "two.pfw.gz";
+        dftu_utils_test::write_stored_gz_trace(one.str(), text);
+        dftu_utils_test::write_stored_gz_trace(two.str(), text);
+        const auto stamp = dstd::fs::mtime_ns(one).value();
+        REQUIRE(dstd::fs::set_mtime_ns(two, stamp).has_value());
         const auto one_key = input_fingerprint(*plan_of(one));
         const auto two_key = input_fingerprint(*plan_of(two));
         REQUIRE(one_key.has_value());
@@ -245,10 +240,9 @@ TEST_SUITE("PhaseSeedStore") {
 
     TEST_CASE("a file named twice in a plan changes the key") {
         dftu_utils_test::TestEnvironment env(0);
-        const dstd::String gz =
-            write_trace(env.dir(), "twice", sample_events());
+        const dstd::Path gz = write_trace(env.dir(), "twice", sample_events());
         const trace::views::ViewFile file{
-            gz, dstd::String(trace::internal::determine_index_path(gz, ""))};
+            dstd::Path(gz), trace::internal::determine_index_path(gz)};
         const auto once =
             input_fingerprint(*views::detail::scan::from_files({file}));
         const auto twice =
@@ -260,8 +254,8 @@ TEST_SUITE("PhaseSeedStore") {
 
     TEST_CASE("one stale file among two gives no stats") {
         dftu_utils_test::TestEnvironment env(0);
-        const dstd::String a = write_trace(env.dir(), "a", sample_events());
-        const dstd::String b = write_trace(env.dir(), "b", sample_events());
+        const dstd::Path a = write_trace(env.dir(), "a", sample_events());
+        const dstd::Path b = write_trace(env.dir(), "b", sample_events());
         build_index(a);
         build_index(b);
         const auto plan = plan_of_two(a, b);
@@ -277,15 +271,13 @@ TEST_SUITE("PhaseSeedStore") {
 
     TEST_CASE("the fingerprint does not depend on the order of the files") {
         dftu_utils_test::TestEnvironment env(0);
-        const dstd::String a = write_trace(env.dir(), "a", sample_events());
-        const dstd::String b = write_trace(env.dir(), "b", {{1, 2}});
+        const dstd::Path a = write_trace(env.dir(), "a", sample_events());
+        const dstd::Path b = write_trace(env.dir(), "b", {{1, 2}});
         auto key_of = [&](dstd::CStringView first, dstd::CStringView second) {
             dstd::Vector<trace::views::ViewFile> files;
             for (const dstd::CStringView gz : {first, second}) {
                 files.push_back(trace::views::ViewFile{
-                    dstd::String(gz),
-                    dstd::String(
-                        trace::internal::determine_index_path(gz, ""))});
+                    dstd::Path(gz), trace::internal::determine_index_path(gz)});
             }
             return input_fingerprint(*views::detail::scan::from_files(files));
         };
@@ -296,10 +288,9 @@ TEST_SUITE("PhaseSeedStore") {
 
     TEST_CASE("the cache lives under the index root and keeps the stats") {
         dftu_utils_test::TestEnvironment env(0);
-        const dstd::String gz =
-            write_trace(env.dir(), "stored", sample_events());
+        const dstd::Path gz = write_trace(env.dir(), "stored", sample_events());
         const auto plan = plan_of(gz);
-        const dstd::String path = phase_seed_cache_path(*plan);
+        const dstd::Path path = phase_seed_cache_path(*plan);
         REQUIRE_FALSE(path.empty());
         CHECK(path == trace::index::phase_seeds_dir(cache_dir(*plan)));
 
@@ -319,8 +310,8 @@ TEST_SUITE("PhaseSeedStore") {
 
     TEST_CASE("an entry of another format or size is not used") {
         dftu_utils_test::TestEnvironment env(0);
-        auto writer =
-            CacheStore::open(env.dir() + "/seeds", CacheStore::Mode::ReadWrite);
+        auto writer = CacheStore::open((env.dir() / "seeds").str(),
+                                       CacheStore::Mode::ReadWrite);
         REQUIRE(writer);
         dstd::Vector<dstd::Pair<dstd::String, dstd::String>> entries;
         entries.emplace_back(dstd::String("\x01"), dstd::String(25, '\x09'));

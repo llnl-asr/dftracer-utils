@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -90,8 +91,9 @@ Fixture write_fixture(dstd::String dir) {
             fx.max_end = std::max(fx.max_end, ts + dur);
         }
         text += "]\n";
-        const dstd::String path =
-            dir + "/fixture_" + dstd::to_string(f) + ".pfw.gz";
+        const dstd::Path path =
+            dstd::PathView(dir) /
+            (dstd::String("fixture_") + dstd::to_string(f) + ".pfw.gz");
         gzFile out = gzopen(path.c_str(), "wb");
         gzwrite(out, text.data(), static_cast<unsigned>(text.size()));
         gzclose(out);
@@ -148,8 +150,8 @@ TEST_SUITE("DFTracerStats") {
 
         // dftracer_stats auto-builds the .bidx when missing.
         int rc = 0;
-        auto output =
-            dftu_utils_test::run_tool_capture(binary, {one.env.dir()}, &rc);
+        auto output = dftu_utils_test::run_tool_capture(
+            binary, {dstd::String(one.env.dir().str())}, &rc);
         CHECK(rc == 0);
         // Text summary always prints "Events Scanned:".
         CHECK(output.find("Events Scanned") != dstd::String::npos);
@@ -163,7 +165,7 @@ TEST_SUITE("DFTracerStats") {
 
         int rc = 0;
         auto output = dftu_utils_test::run_tool_capture(
-            binary, {one.env.dir(), "--json"}, &rc);
+            binary, {dstd::String(one.env.dir().str()), "--json"}, &rc);
         CHECK(rc == 0);
         // JSON output is a JSON array; each element is an object.
         CHECK(output.find('{') != dstd::String::npos);
@@ -176,7 +178,7 @@ TEST_SUITE("DFTracerStats") {
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");
 
         dftu_utils_test::OneTrace one(30);
-        const dstd::String bad = one.env.dir() + "/trace_1.pfw.gz";
+        const dstd::Path bad = one.env.dir() / "trace_1.pfw.gz";
         {
             std::FILE* out = std::fopen(bad.c_str(), "wb");
             REQUIRE(out != nullptr);
@@ -186,7 +188,8 @@ TEST_SUITE("DFTracerStats") {
 
         int rc = 0;
         auto output = dftu_utils_test::run_tool_capture(
-            binary, {one.env.dir(), "--report", "detailed"}, &rc);
+            binary, {dstd::String(one.env.dir().str()), "--report", "detailed"},
+            &rc);
         CHECK(rc == 1);
         CHECK(output.find("Error: ") != dstd::String::npos);
     }
@@ -203,7 +206,8 @@ TEST_SUITE("DFTracerStats") {
             REQUIRE(!f.empty());
         }
 
-        int rc = dftu_utils_test::run_tool(binary, {env.dir()});
+        int rc =
+            dftu_utils_test::run_tool(binary, {dstd::String(env.dir().str())});
         CHECK(rc == 0);
     }
 
@@ -221,17 +225,18 @@ TEST_SUITE("DFTracerStats") {
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
-        const Fixture fx = write_fixture(env.dir());
+        const Fixture fx = write_fixture(dstd::String(env.dir().str()));
 
         int rc = 0;
-        dftu_utils_test::run_tool_capture(binary, {env.dir()}, &rc);
+        dftu_utils_test::run_tool_capture(binary,
+                                          {dstd::String(env.dir().str())}, &rc);
         REQUIRE(rc == 0);
-        const auto before = snapshot(env.dir());
+        const auto before = snapshot(dstd::String(env.dir().str()));
 
         auto report = [&](dstd::StringView name,
                           dstd::Vector<dstd::String> extra = {}) {
-            dstd::Vector<dstd::String> args{env.dir(), "--report",
-                                            dstd::String(name)};
+            dstd::Vector<dstd::String> args{dstd::String(env.dir().str()),
+                                            "--report", dstd::String(name)};
             args.insert(args.end(), extra.begin(), extra.end());
             auto out = dftu_utils_test::run_tool_capture(binary, args, &rc);
             CHECK(rc == 0);
@@ -271,7 +276,7 @@ TEST_SUITE("DFTracerStats") {
 
         // A warm unfiltered run neither folds nor writes: the index and the
         // rollup cache beside it keep the same files and sizes.
-        CHECK(snapshot(env.dir()) == before);
+        CHECK(snapshot(dstd::String(env.dir().str())) == before);
         for (const auto& [path, size] : before)
             CHECK(path.find("-cache") == dstd::String::npos);
     }
@@ -282,11 +287,13 @@ TEST_SUITE("DFTracerStats") {
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
-        write_fixture(env.dir());
+        write_fixture(dstd::String(env.dir().str()));
 
         int rc = 0;
         auto out = dftu_utils_test::run_tool_capture(
-            binary, {env.dir(), "--json", "--report", "categories"}, &rc);
+            binary,
+            {dstd::String(env.dir().str()), "--json", "--report", "categories"},
+            &rc);
         CHECK(rc == 0);
         for (const char* total :
              {"\"total_events\":60,", "\"total_events\":120,",

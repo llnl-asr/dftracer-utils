@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/trace/internal/utils.h>
@@ -46,13 +47,13 @@ dstd::String end_event(std::uint64_t pid, bool with_args) {
     return s;
 }
 
-dstd::String make_gz(TestEnvironment& env, dstd::StringView body) {
-    dstd::String pfw = env.dir() + "/tc.pfw";
+dstd::Path make_gz(TestEnvironment& env, dstd::StringView body) {
+    dstd::Path pfw = env.dir() / "tc.pfw";
     {
         dftu_utils_test::FileOut(pfw) << body;
     }
-    dstd::String gz = pfw + ".gz";
-    compress_file_to_gzip_multimember(pfw, gz, 512);
+    dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    compress_file_to_gzip_multimember(pfw.str(), gz, 512);
     dstd::fs::remove(pfw).discard();
     return gz;
 }
@@ -67,7 +68,7 @@ TEST_SUITE("trace-config") {
         add_completes(body, 0, 40);
         body += end_event(1, true) + "\n";
 
-        auto cfgs = read_trace_config(dstd::String(make_gz(env, body)));
+        auto cfgs = read_trace_config(make_gz(env, body));
         REQUIRE(cfgs.size() == 1);
         CHECK(cfgs[0].pid == 1);
         CHECK(cfgs[0].args["num_events"].get<std::uint64_t>() == 41);
@@ -84,7 +85,7 @@ TEST_SUITE("trace-config") {
         body += end_event(1, true) + "\n";
         body += end_event(2, true) + "\n";
 
-        auto cfgs = read_trace_config(dstd::String(make_gz(env, body)));
+        auto cfgs = read_trace_config(make_gz(env, body));
         REQUIRE(cfgs.size() == 2);
         CHECK(cfgs[0].pid == 1);
         CHECK(cfgs[1].pid == 2);
@@ -97,7 +98,7 @@ TEST_SUITE("trace-config") {
         add_completes(body, 0, 20);
         body += end_event(7, false) + "\n";
 
-        auto cfgs = read_trace_config(dstd::String(make_gz(env, body)));
+        auto cfgs = read_trace_config(make_gz(env, body));
         REQUIRE(cfgs.size() == 1);
         CHECK(cfgs[0].pid == 7);
         CHECK_FALSE(cfgs[0].args.exists());
@@ -109,7 +110,7 @@ TEST_SUITE("trace-config") {
         dstd::String body;
         add_completes(body, 0, 40);
 
-        CHECK(read_trace_config(dstd::String(make_gz(env, body))).empty());
+        CHECK(read_trace_config(make_gz(env, body)).empty());
     }
 
     // View::config() tail path: end in the last member, no index needed.
@@ -119,13 +120,10 @@ TEST_SUITE("trace-config") {
         dstd::String body;
         add_completes(body, 0, 40);
         body += end_event(1, true) + "\n";
-        dstd::String gz = make_gz(env, body);
+        dstd::Path gz = make_gz(env, body);
 
         auto cfgs = dftu_utils_test::ok(
-            View::from_file(
-                dstd::String(gz),
-                dstd::String(dstd::String(determine_index_path(gz, ""))))
-                .config());
+            View::from_file(dstd::Path(gz), determine_index_path(gz)).config());
         REQUIRE(cfgs.size() == 1);
         CHECK(cfgs[0].args["app.model"].get<dstd::StringView>() == "resnet50");
     }
@@ -139,13 +137,12 @@ TEST_SUITE("trace-config") {
         add_completes(body, 0, 20);
         body += end_event(5, true) + "\n";
         add_completes(body, 20, 60);  // end buried
-        dstd::String gz = make_gz(env, body);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = make_gz(env, body);
+        dstd::Path idx = determine_index_path(gz);
 
-        REQUIRE(read_trace_config(dstd::String(gz))
-                    .empty());  // tail probe alone misses it
-        auto cfgs = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx)).config());
+        REQUIRE(read_trace_config(gz).empty());  // tail probe alone misses it
+        auto cfgs =
+            dftu_utils_test::ok(View::from_file(dstd::Path(gz), idx).config());
         REQUIRE(cfgs.size() == 1);
         CHECK(cfgs[0].pid == 5);
         CHECK(cfgs[0].args["num_events"].get<std::uint64_t>() == 41);
@@ -166,7 +163,7 @@ TEST_SUITE("trace-config") {
                     R"("tid":1,"ts":9000,"dur":0,"ph":1,"args":{"hhash":"h",)"
                     R"("num_events":41,"cfg":{"compression":1},)" +
                     member + "}}\n";
-            const dstd::String gz = make_gz(env, body);
+            const dstd::Path gz = make_gz(env, body);
             CHECK(read_time_metric(gz) == TimeMetric::Ns);
             auto cfgs = read_trace_config(gz);
             REQUIRE(cfgs.size() == 1);

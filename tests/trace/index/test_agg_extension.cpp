@@ -42,10 +42,9 @@ namespace {
 constexpr dstd::StringView SENTINEL = "agg_extension.sentinel";
 
 // `n` POSIX reads of 100 us each, one per millisecond from `start_us`.
-dstd::String write_trace(dstd::CStringView dir, dstd::StringView name, int n,
-                         std::uint64_t start_us, bool system = false) {
-    const dstd::String pfw =
-        dstd::String(dir) + "/" + dstd::String(name) + ".pfw";
+dstd::Path write_trace(dstd::PathView dir, dstd::StringView name, int n,
+                       std::uint64_t start_us, bool system = false) {
+    const dstd::Path pfw = dir / (dstd::String(name) + ".pfw");
     {
         dstd::String out;
         for (int i = 0; i < n; ++i)
@@ -59,9 +58,9 @@ dstd::String write_trace(dstd::CStringView dir, dstd::StringView name, int n,
                 "{\"ph\":2,\"name\":\"cpu\",\"cat\":\"sys\",\"pid\":1,"
                 "\"tid\":1,\"ts\":{},\"args\":{\"hhash\":\"h1\",\"util\":{}}}"
                 "\n">(out, start_us + static_cast<std::uint64_t>(i) * 1000, i);
-        dstd::fs::write_file(dstd::PathView(pfw), out).discard();
+        dstd::fs::write_file(pfw, out).discard();
     }
-    const dstd::String gz = pfw + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
     REQUIRE(dftu_utils_test::compress_file_to_gzip(pfw, gz));
     dstd::fs::remove(pfw).discard();
     return gz;
@@ -75,26 +74,25 @@ IndexerOptions with_aggregation(std::uint64_t interval_us) {
     return o;
 }
 
-Indexer open_agg(dstd::Vector<dstd::String> files,
+Indexer open_agg(dstd::Vector<dstd::Path> files,
                  IndexerOptions options = with_aggregation(1'000'000)) {
     return dftu_utils_test::ok(
-        Indexer::open(std::move(files), std::move(options)));
+        Indexer::open(dftu_utils_test::dstd_paths(files), std::move(options)));
 }
 
-void build_agg(dstd::Vector<dstd::String> files,
+void build_agg(dstd::Vector<dstd::Path> files,
                IndexerOptions options = with_aggregation(1'000'000)) {
     auto ix = open_agg(std::move(files), std::move(options));
     dftu_utils_test::ok(ix.build());
 }
 
-dstd::String index_of(dstd::CStringView trace) {
-    return dstd::String(trace::internal::determine_index_path(trace, ""));
+dstd::Path index_of(dstd::PathView trace) {
+    return trace::internal::determine_index_path(trace);
 }
 
-dataframe::DataFrame counters_of(dstd::Vector<dstd::String> traces) {
+dataframe::DataFrame counters_of(dstd::Vector<dstd::Path> traces) {
     dstd::Vector<trace::views::ViewFile> files;
-    for (const auto& t : traces)
-        files.push_back({dstd::String(t), dstd::String(index_of(t))});
+    for (const auto& t : traces) files.push_back({t, index_of(t)});
     return dftu_utils_test::ok(trace::views::View::from_files(std::move(files))
                                    .collect_index_records()
                                    .get())
@@ -125,7 +123,7 @@ bool same_counters(const dataframe::DataFrame& a,
 
 // A bloom granule no build writes: it survives only while the file's bloom
 // data is not rewritten, so the rewrite keeps everything the file holds.
-void plant_sentinel(dstd::CStringView trace) {
+void plant_sentinel(dstd::PathView trace) {
     const auto opened = dftu_utils_test::open_test_index(index_of(trace));
     const auto snapshot = dftu_utils_test::index_take(opened.snapshot());
     const auto file = dftu_utils_test::require_indexed_file(snapshot, trace);
@@ -158,7 +156,7 @@ void plant_sentinel(dstd::CStringView trace) {
     dftu_utils_test::commit_test_build(build);
 }
 
-bool has_sentinel(dstd::CStringView trace) {
+bool has_sentinel(dstd::PathView trace) {
     const auto snapshot = dftu_utils_test::index_snapshot(index_of(trace));
     const auto file = dftu_utils_test::require_indexed_file(snapshot, trace);
     return !dftu_utils_test::index_take(
@@ -168,20 +166,19 @@ bool has_sentinel(dstd::CStringView trace) {
                 .empty();
 }
 
-dstd::Optional<trace::index::ExtensionEntry> agg_entry(
-    const Indexer& ix, dstd::CStringView trace) {
+dstd::Optional<trace::index::ExtensionEntry> agg_entry(const Indexer& ix,
+                                                       dstd::PathView trace) {
     const auto manifest = dftu_utils_test::ok(ix.manifest());
     for (const auto& f : manifest)
-        if (dstd::StringView(f.path) == dstd::StringView(trace))
+        if (f.path == dstd::StringView(trace))
             for (const auto& e : f.extensions)
                 if (e.name == "dftracer.agg") return e;
     return dstd::nullopt;
 }
 
-double count_reads(dstd::Vector<dstd::String> traces) {
+double count_reads(dstd::Vector<dstd::Path> traces) {
     dstd::Vector<trace::views::ViewFile> files;
-    for (const auto& t : traces)
-        files.push_back({dstd::String(t), dstd::String(index_of(t))});
+    for (const auto& t : traces) files.push_back({t, index_of(t)});
     const auto df =
         dftu_utils_test::ok(trace::views::View::from_files(std::move(files))
                                 .phase(trace::views::Phase::Events)
@@ -226,7 +223,10 @@ TEST_SUITE("AggExtension") {
         {
             // A value that does not decode as a config reads as absent.
             auto store = dftracer::utils::store::Store::open(
-                trace::index::normalize_index_root(index_of(gz)) + "/store");
+                (dstd::PathView(
+                     trace::index::normalize_index_root(index_of(gz))) /
+                 "store")
+                    .str());
             REQUIRE(store.has_value());
             dftracer::utils::store::NamespaceSpec spec;
             const auto name =
@@ -274,7 +274,8 @@ TEST_SUITE("AggExtension") {
 
     TEST_CASE("the message for a corrupt index names the directories") {
         const auto once = trace::index::build::corrupt_index_message(
-            {"/data/a/.dftindex", "/data/b/.dftindex"}, "Corruption: x", false);
+            {dstd::Path("/data/a/.dftindex"), dstd::Path("/data/b/.dftindex")},
+            "Corruption: x", false);
         CHECK(once.find("/data/a/.dftindex") != dstd::String::npos);
         CHECK(once.find("/data/b/.dftindex") != dstd::String::npos);
         CHECK(once.find("Corruption: x") != dstd::String::npos);
@@ -282,7 +283,7 @@ TEST_SUITE("AggExtension") {
         CHECK(once.find("delete that directory and build the index again") !=
               dstd::String::npos);
         const auto twice = trace::index::build::corrupt_index_message(
-            {"/data/a/.dftindex"}, "Corruption: y", true);
+            {dstd::Path("/data/a/.dftindex")}, "Corruption: y", true);
         CHECK(twice.find("clearing its aggregation tier did not repair it") !=
               dstd::String::npos);
         CHECK(twice.find("delete that directory and build the index again") !=
@@ -336,8 +337,8 @@ TEST_SUITE("AggExtension") {
 
         // A fresh index over the same files gives the same answer.
         dftu_utils_test::TestEnvironment fresh(10);
-        const auto fa = fresh.dir() + "/a.pfw.gz";
-        const auto fb = fresh.dir() + "/b.pfw.gz";
+        const auto fa = fresh.dir() / "a.pfw.gz";
+        const auto fb = fresh.dir() / "b.pfw.gz";
         REQUIRE(dstd::fs::copy_file(a, fa, dstd::fs::CopyMode::FailIfExists)
                     .has_value());
         REQUIRE(dstd::fs::copy_file(b, fb, dstd::fs::CopyMode::FailIfExists)
@@ -379,7 +380,7 @@ TEST_SUITE("AggExtension") {
         dftu_utils_test::TestEnvironment env(10);
         const auto a = write_trace(env.dir(), "a", 30, 1000, true);
         const auto b = write_trace(env.dir(), "b", 20, 500'000, true);
-        const dstd::Vector<dstd::String> both = {a, b};
+        const dstd::Vector<dstd::Path> both = {a, b};
         auto with_pct = with_aggregation(1'000'000);
         with_pct.aggregation.compute_percentiles = true;
         build_agg(both, with_pct);

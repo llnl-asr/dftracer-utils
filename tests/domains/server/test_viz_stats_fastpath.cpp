@@ -35,11 +35,10 @@ TEST_SUITE("viz_stats_fastpath") {
         // Not a .gz file: TraceIndex scans the dir and must see only the trace.
         const auto at = gzip_member_helpers::make_rechunk_case(
             "viz_stats_fast", "src.raw", make_trace(n));
-        const dstd::String& src = at.src;
-        const dstd::String& gz = at.gz;
+        const dstd::Path& src = at.src;
+        const dstd::Path& gz = at.gz;
 
-        TraceIndex index(dstd::String(at.dir.str()),
-                         dstd::String(at.index_dir));
+        TraceIndex index(at.dir, at.index_dir);
         {
             // Rechunk into many small members, then build the index; both need
             // a runtime. Members are the atomic decode/aggregate unit, so
@@ -48,11 +47,9 @@ TEST_SUITE("viz_stats_fastpath") {
             Runtime rt(4);
             auto task = coro::with_scope(
                 [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
-                    auto rechunked =
-                        co_await fileio::compress::gzip_rechunk_to_members(
-                            dstd::String(src), dstd::String(gz),
-                            /*member_size=*/4096,
-                            /*level=*/6);
+                    auto rechunking = fileio::compress::gzip_rechunk_to_members(
+                        src, gz, /*member_size=*/4096, /*level=*/6);
+                    auto rechunked = co_await rechunking;
                     if (!rechunked) co_return rechunked.error();
                     co_return co_await index.initialize();
                 });

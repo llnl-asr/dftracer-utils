@@ -13,8 +13,8 @@ namespace dftracer::utils::trace::internal {
 
 namespace {
 
-bool is_input_file_name(dstd::StringView path) {
-    const dstd::StringView name = dstd::PathView(path).filename();
+bool is_input_file_name(dstd::PathView path) {
+    const dstd::StringView name = path.filename();
     for (const char* pattern :
          dftracer::utils::common::constants::indexer::INPUT_FILE_PATTERNS) {
         if (dstd::fs::match_name(pattern, name)) return true;
@@ -22,29 +22,32 @@ bool is_input_file_name(dstd::StringView path) {
     return false;
 }
 
-bool is_directory_input(dstd::CStringView path) {
+bool is_directory_input(dstd::PathView path) {
     dftracer::utils::common::InputFileStat st;
     return dftracer::utils::common::stat_input(path, st) && st.is_directory;
 }
 
 }  // namespace
 
-dstd::String determine_index_path(dstd::CStringView cpath,
-                                  dstd::StringView index_dir) {
-    const dstd::StringView path = cpath.view();
+dstd::Path determine_index_path(dstd::PathView input,
+                                dstd::PathView index_dir) {
+    const dstd::StringView path = input.str();
+    const auto is_separator = [](char c) {
+        return dstd::path_detail::is_separator(c, dstd::HOST_PATH_STYLE);
+    };
     // A trace file name needs no stat to tell it from a directory.
-    dstd::StringView root = index_dir;
+    dstd::StringView root = index_dir.str();
     if (index_dir.empty()) {
-        if (!is_input_file_name(path) && is_directory_input(cpath)) {
+        if (!is_input_file_name(input) && is_directory_input(input)) {
             root = path;
-        } else if (!path.empty() && path.back() == '/') {
+        } else if (!path.empty() && is_separator(path.back())) {
             // The parent of "a/b/" is "a/b", where PathView would give "a".
             root = path;
-            while (root.size() > 1 && root.back() == '/') {
+            while (root.size() > 1 && is_separator(root.back())) {
                 root.remove_suffix(1);
             }
         } else {
-            root = dstd::PathView(path).parent().str();
+            root = input.parent().str();
         }
     }
     return dftracer::utils::trace::index::normalize_index_root(root);

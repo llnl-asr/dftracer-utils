@@ -40,7 +40,7 @@ namespace {
 // the files' stale extensions; rewriting a current one is correct, only
 // slower.
 coro::CoroTask<dstd::Result<dstd::Vector<ResolverResult::Failure>>> build_tier(
-    dstd::Vector<dstd::String> files, const ResolveAndBuildInput& input,
+    dstd::Vector<dstd::Path> files, const ResolveAndBuildInput& input,
     trace::index::store::ExtensionMask tier, dstd::String schema,
     std::size_t parallelism) {
     auto config = dstd::make_shared<IndexBuildBatchConfig>();
@@ -65,8 +65,8 @@ coro::CoroTask<dstd::Result<dstd::Vector<ResolverResult::Failure>>> build_tier(
 
 // Aggregates files whose members are current, leaving every other extension.
 coro::CoroTask<dstd::Result<dstd::Vector<ResolverResult::Failure>>>
-build_aggregation(dstd::Vector<dstd::String> files,
-                  const ResolveAndBuildInput& input, dstd::String index_path,
+build_aggregation(dstd::Vector<dstd::Path> files,
+                  const ResolveAndBuildInput& input, dstd::Path index_path,
                   dstd::String schema, std::size_t parallelism) {
     auto started = start_aggregation(index_path, input.aggregation_config);
     if (!started) co_return started.error();
@@ -122,7 +122,7 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
     // A stale tier is the index-wide config or layout, so the whole root is
     // cleared. A forced rebuild rebuilds only its own files, so it clears only
     // their rows: a trace folder that shares the root keeps its tier.
-    const dstd::HashSet<dstd::String> stale_tiers(
+    const dstd::Set<dstd::Path> stale_tiers(
         result.stale_aggregation_roots.begin(),
         result.stale_aggregation_roots.end());
     for (const auto& root : stale_tiers) {
@@ -130,7 +130,7 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
         if (!cleared) co_return cleared.error();
     }
     if (input.force_rebuild) {
-        dstd::Map<dstd::String, dstd::Vector<dstd::String>> forced_by_root;
+        dstd::Map<dstd::Path, dstd::Vector<dstd::Path>> forced_by_root;
         for (const auto& file : result.all_files) {
             auto root =
                 trace::internal::determine_index_path(file, input.index_dir);
@@ -138,8 +138,8 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
             forced_by_root[std::move(root)].push_back(file);
         }
         for (const auto& [root, files] : forced_by_root) {
-            const dstd::String store_path = trace::index::store_dir(root);
-            auto checking = runtime::fs::exists(dstd::PathView(store_path));
+            const dstd::Path store_path = trace::index::store_dir(root);
+            auto checking = runtime::fs::exists(store_path);
             auto has_store = co_await std::move(checking);
             if (!has_store.has_value()) co_return has_store.error();
             if (!*has_store) continue;
@@ -148,11 +148,11 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
         }
     }
 
-    dstd::Vector<dstd::String> files_needing_work;
+    dstd::Vector<dstd::Path> files_needing_work;
     if (input.force_rebuild) {
         files_needing_work = result.all_files;
     } else {
-        dstd::Set<dstd::String> files_needing_work_set;
+        dstd::Set<dstd::Path> files_needing_work_set;
         for (const auto& item : result.needs_checkpoint) {
             files_needing_work_set.insert(item.file_path);
         }
@@ -160,7 +160,7 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
                                   files_needing_work_set.end());
 
         // One tier build per recorded schema, which decodes its files.
-        dstd::Map<dstd::String, dstd::Pair<dstd::Vector<dstd::String>,
+        dstd::Map<dstd::String, dstd::Pair<dstd::Vector<dstd::Path>,
                                            trace::index::store::ExtensionMask>>
             tier_by_schema;
         for (const auto& item : result.needs_bloom) {
@@ -183,7 +183,7 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
             for (auto& f : *failures) result.failures.push_back(std::move(f));
         }
 
-        dstd::Map<dstd::String, dstd::Vector<dstd::String>> agg_by_schema;
+        dstd::Map<dstd::String, dstd::Vector<dstd::Path>> agg_by_schema;
         for (const auto& item : result.needs_aggregation)
             agg_by_schema[item.schema].push_back(item.file_path);
         for (auto& [schema, files] : agg_by_schema) {
@@ -204,23 +204,22 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
         // Build a fresh single-root index on node-local scratch when the
         // destination is a slow filesystem, then publish it back. Incremental
         // and multi-root builds run in place.
-        dstd::String build_index_dir = input.index_dir;
-        dstd::String build_index_path = result.index_path;
-        dstd::String staged_final_path;
+        dstd::Path build_index_dir = input.index_dir;
+        dstd::Path build_index_path = result.index_path;
+        dstd::Path staged_final_path;
         dstd::Optional<common::ScratchSession> scratch;
         // should_stage is cheap for the common local destination and short
         // circuits before any mount probing; only a network destination reaches
         // the single-root and size checks below.
-        const dstd::String result_store_path =
+        const dstd::Path result_store_path =
             trace::index::store_dir(result.index_path);
-        auto checking_store =
-            runtime::fs::exists(dstd::PathView(result_store_path));
+        auto checking_store = runtime::fs::exists(result_store_path);
         auto has_result_store_checked = co_await std::move(checking_store);
         if (!has_result_store_checked.has_value())
             co_return has_result_store_checked.error();
         const bool has_result_store = *has_result_store_checked;
         if (!has_result_store && common::should_stage(result.index_path)) {
-            dstd::HashSet<dstd::String> roots;
+            dstd::Set<dstd::Path> roots;
             for (const auto& f : files_needing_work)
                 roots.insert(
                     trace::internal::determine_index_path(f, input.index_dir));
@@ -228,12 +227,12 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
                 auto staged = common::staged_build_scratch(files_needing_work);
                 if (staged) {
                     staged_final_path = *roots.begin();
-                    build_index_dir = dstd::String(staged->dir().str());
+                    build_index_dir = staged->dir();
                     build_index_path = trace::internal::determine_index_path(
                         files_needing_work.front(), build_index_dir);
                     DFTRACER_UTILS_LOG_INFO("Staging index build at {} -> {}",
-                                            build_index_path,
-                                            staged_final_path);
+                                            build_index_path.str(),
+                                            staged_final_path.str());
                     scratch.emplace(std::move(*staged));
                 }
             }
@@ -254,11 +253,10 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
                 dstd::HashMap<dstd::StringView, std::uint64_t> size_of;
                 size_of.reserve(result.all_files.size());
                 for (std::size_t i = 0; i < result.all_files.size(); ++i)
-                    size_of.emplace(result.all_files[i],
+                    size_of.emplace(result.all_files[i].str(),
                                     result.all_file_sizes[i]);
                 for (const auto& f : files_needing_work)
-                    batch_config->file_costs.push_back(
-                        size_of[dstd::StringView(f)]);
+                    batch_config->file_costs.push_back(size_of[f.str()]);
             }
             batch_config->index_dir = build_index_dir;
             batch_config->checkpoint_size = input.checkpoint_size;
@@ -323,8 +321,8 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
             trace::index::release_root(build_index_path);
             trace::index::release_root(staged_final_path);
             auto published = common::publish_path(
-                dstd::PathView(trace::index::store_dir(build_index_path)),
-                dstd::PathView(trace::index::store_dir(staged_final_path)));
+                trace::index::store_dir(build_index_path),
+                trace::index::store_dir(staged_final_path));
             if (!published) co_return published.error();
         }
 
@@ -379,8 +377,8 @@ coro::CoroTask<dstd::Result<IndexWork>> files_needing_index(
 }
 
 coro::CoroTask<dstd::Result<void>> ensure_indexes_fresh(
-    dstd::String directory, dstd::Vector<dstd::String> files,
-    dstd::String index_dir, bool force_rebuild) {
+    dstd::Path directory, dstd::Vector<dstd::Path> files, dstd::Path index_dir,
+    bool force_rebuild) {
     ResolveAndBuildInput in;
     in.directory = std::move(directory);
     in.files = std::move(files);
@@ -392,11 +390,11 @@ coro::CoroTask<dstd::Result<void>> ensure_indexes_fresh(
     co_return dstd::Result<void>{};
 }
 
-coro::CoroTask<dstd::Result<void>> ensure_index_fresh(dstd::String directory,
-                                                      dstd::String file,
-                                                      dstd::String index_dir,
+coro::CoroTask<dstd::Result<void>> ensure_index_fresh(dstd::Path directory,
+                                                      dstd::Path file,
+                                                      dstd::Path index_dir,
                                                       bool force_rebuild) {
-    dstd::Vector<dstd::String> files;
+    dstd::Vector<dstd::Path> files;
     if (!file.empty()) files.push_back(std::move(file));
     auto fresh =
         co_await ensure_indexes_fresh(std::move(directory), std::move(files),
@@ -422,14 +420,14 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_index(
     if (input.entries.empty() && input.files.empty() &&
         !input.directory.empty()) {
         auto walking = coro::with_scope([&](coro::Scope& scope) {
-            return find_input_files(scope, dstd::PathView(input.directory));
+            return find_input_files(scope, input.directory);
         });
         auto found = co_await std::move(walking);
         if (!found) co_return found.error();
         input.entries = std::move(*found);
-        input.directory.clear();
+        input.directory = {};
     }
-    dstd::Set<dstd::String> roots;
+    dstd::Set<dstd::Path> roots;
     for (const auto& file : input.files)
         roots.insert(
             trace::internal::determine_index_path(file, input.index_dir));
@@ -455,8 +453,8 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_index(
         "aggregating again",
         roots.size(), first.error().message());
     for (const auto& root : roots) {
-        const dstd::String store_path = trace::index::store_dir(root);
-        auto checking = runtime::fs::exists(dstd::PathView(store_path));
+        const dstd::Path store_path = trace::index::store_dir(root);
+        auto checking = runtime::fs::exists(store_path);
         auto has_store = co_await std::move(checking);
         if (!has_store.has_value()) co_return has_store.error();
         if (*has_store) {

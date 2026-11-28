@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -58,7 +59,7 @@ dstd::Optional<std::uint64_t> input_fingerprint(
 
 /// Where the stats cache of `plan` lives: `<index root>/phase_seeds`. Empty
 /// when the plan has no single index root.
-dstd::String phase_seed_cache_path(const trace::views::detail::ViewPlan& plan);
+dstd::Path phase_seed_cache_path(const trace::views::detail::ViewPlan& plan);
 
 /// The stats stored for `fingerprint`, or nullopt when there are none or the
 /// entry is of another format. A hit does not refresh the entry's LRU time: the

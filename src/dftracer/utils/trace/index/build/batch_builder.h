@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -59,8 +60,8 @@ inline constexpr std::array<dstd::StringView, 7> DEFAULT_BLOOM_DIMENSIONS = {
 };
 
 struct IndexBuildResult {
-    dstd::String file_path;
-    dstd::String index_path;
+    dstd::Path file_path;
+    dstd::Path index_path;
     bool success = false;
     bool was_skipped = false;
     bool index_created = false;
@@ -78,8 +79,8 @@ struct IndexBuildResult {
 };
 
 struct IndexBuildBatchConfig {
-    dstd::Vector<dstd::String> file_paths;
-    dstd::String index_dir;
+    dstd::Vector<dstd::Path> file_paths;
+    dstd::Path index_dir;
     std::size_t checkpoint_size =
         common::constants::indexer::DEFAULT_CHECKPOINT_SIZE;
     std::size_t parallelism = 1;

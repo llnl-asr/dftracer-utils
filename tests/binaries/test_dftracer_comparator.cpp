@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -36,22 +37,24 @@ dstd::String find_gen_binary() {
         "DFTRACER_UTILS_GEN_FAKE_TRACE_PATH", "dftracer_gen_fake_trace");
 }
 
-dstd::String generate_pfw_gz(dftu_utils_test::TestEnvironment& env,
-                             int /* event_count */, int id) {
+dstd::Path generate_pfw_gz(dftu_utils_test::TestEnvironment& env,
+                           int /* event_count */, int id) {
     auto gen = find_gen_binary();
-    if (gen.empty()) return "";
+    if (gen.empty()) return {};
 
-    dstd::String out_dir = env.dir() + "/gen_" + dstd::to_string(id);
+    dstd::Path out_dir =
+        env.dir() / (dstd::String("gen_") + dstd::to_string(id));
     // Generate a tiny trace: 1 rank, 1 epoch, 2 steps
-    dstd::String cmd = gen + " -o '" + out_dir +
+    dstd::String cmd = gen + " -o '" + dftu_utils_test::cli_arg(out_dir) +
                        "' --num-processes 1 --num-epochs 1 --steps-per-epoch 2 "
                        "--num-train-files 1"
                        " --num-val-files 1 --seed 42 2>/dev/null";
-    if (std::system(cmd.c_str()) != 0) return "";
+    if (std::system(cmd.c_str()) != 0) return {};
 
-    dstd::String src = out_dir + "/rank_0.pfw.gz";
-    dstd::String dst = env.dir() + "/trace_" + dstd::to_string(id) + ".pfw.gz";
-    if (!dstd::fs::exists(src).value()) return "";
+    dstd::Path src = out_dir / "rank_0.pfw.gz";
+    dstd::Path dst =
+        env.dir() / (dstd::String("trace_") + dstd::to_string(id) + ".pfw.gz");
+    if (!dstd::fs::exists(src).value()) return {};
     REQUIRE(dstd::fs::rename(src, dst).has_value());
     return dst;
 }
@@ -104,10 +107,10 @@ struct Compared {
 Compared compare(dstd::CStringView binary,
                  const dftu_utils_test::TestEnvironment& env,
                  dstd::StringView out_name, dstd::Vector<dstd::String> flags) {
-    const dstd::String output = env.dir() + "/" + dstd::String(out_name);
+    const dstd::Path output = env.dir() / out_name;
     Compared c;
     c.rc = run_comparator(binary, flags, output);
-    c.content = read_file(output);
+    c.content = read_file(dstd::String(output.str()));
     return c;
 }
 
@@ -171,9 +174,10 @@ void write_scale_set(dstd::String dir, int files, bool variant) {
                 "}}\n";
         }
         text += "]\n";
-        REQUIRE(!dftu_utils_test::write_gz_trace(
-                     dir + dstd::fmt<"/trace_{:04}.pfw.gz">(f), text)
-                     .empty());
+        REQUIRE(
+            !dftu_utils_test::write_gz_trace(
+                 dstd::PathView(dir) / dstd::fmt<"trace_{:04}.pfw.gz">(f), text)
+                 .empty());
     }
 }
 
@@ -202,17 +206,26 @@ struct ScaleRss {
 
 // Peak RSS in bytes of comparing two `files`-file sets.
 ScaleRss scale_run_rss(dstd::String binary, dstd::String work_dir, int files) {
-    const dstd::String base = work_dir + "/base_" + dstd::to_string(files);
-    const dstd::String var = work_dir + "/var_" + dstd::to_string(files);
-    write_scale_set(base, files, false);
-    write_scale_set(var, files, true);
+    const dstd::Path base = dstd::PathView(work_dir) /
+                            (dstd::String("base_") + dstd::to_string(files));
+    const dstd::Path var = dstd::PathView(work_dir) /
+                           (dstd::String("var_") + dstd::to_string(files));
+    write_scale_set(dstd::String(base.str()), files, false);
+    write_scale_set(dstd::String(var.str()), files, true);
     const dstd::Vector<dstd::String> args{
-        "--baseline", base, "--variant", var, "--format", "json", "--no-color"};
+        "--baseline", dstd::String(base.str()),
+        "--variant",  dstd::String(var.str()),
+        "--format",   "json",
+        "--no-color"};
     ScaleRss rss;
     rss.cold = run_comparator_peak_rss(
-        binary, args, work_dir + "/cold_" + dstd::to_string(files) + ".json");
+        binary, args,
+        dstd::PathView(work_dir) /
+            (dstd::String("cold_") + dstd::to_string(files) + ".json"));
     rss.warm = run_comparator_peak_rss(
-        binary, args, work_dir + "/warm_" + dstd::to_string(files) + ".json");
+        binary, args,
+        dstd::PathView(work_dir) /
+            (dstd::String("warm_") + dstd::to_string(files) + ".json"));
     REQUIRE(rss.cold > 0);
     REQUIRE(rss.warm > 0);
     return rss;
@@ -221,7 +234,7 @@ ScaleRss scale_run_rss(dstd::String binary, dstd::String work_dir, int files) {
 // One trace with a known number of events per kind: 6 POSIX reads, 4 POSIX
 // writes, 3 STDIO fwrites, 2 COMPUTE steps and 5 dataloader fetches whose
 // level arg is 1 to 5. 20 events in all.
-dstd::String write_filter_trace(dstd::String dir) {
+dstd::Path write_filter_trace(dstd::String dir) {
     REQUIRE(dstd::fs::create_directories(dir).has_value());
     struct Kind {
         const char* cat;
@@ -249,7 +262,7 @@ dstd::String write_filter_trace(dstd::String dir) {
         }
     }
     text += "]\n";
-    const dstd::String path = dir + "/filters.pfw.gz";
+    const dstd::Path path = dstd::PathView(dir) / "filters.pfw.gz";
     REQUIRE(!dftu_utils_test::write_gz_trace(path, text).empty());
     return path;
 }
@@ -257,13 +270,13 @@ dstd::String write_filter_trace(dstd::String dir) {
 // The events the root node counted for `query`.
 std::uint64_t counted_events(dstd::String binary, dstd::StringView trace,
                              dstd::String out_dir, dstd::StringView query) {
-    const dstd::String out = out_dir + "/count.json";
+    const dstd::Path out = dstd::PathView(out_dir) / "count.json";
     REQUIRE(run_comparator(binary,
                            {"--baseline", dstd::String(trace), "--variant",
                             dstd::String(trace), "--format", "json", "-q",
                             dstd::String(query)},
                            out) == 0);
-    const dftu_utils_test::JsonRoot doc(read_file(out));
+    const dftu_utils_test::JsonRoot doc(read_file(dstd::String(out.str())));
     for (auto m : doc.root["nodes"].at(0)["summary"]["metrics"]) {
         dstd::StringView name;
         if (m["name"].get(name) == simdjson::SUCCESS && name == "count") {
@@ -331,7 +344,7 @@ TEST_SUITE("DFTracerComparator") {
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
-        const dstd::String traces = env.dir() + "/traces";
+        const dstd::Path traces = env.dir() / "traces";
         REQUIRE(dstd::fs::create_directories(traces).has_value());
         // Durations near 2^50 make a floating point sum depend on the order
         // of its adds, and many files with two threads each spread the
@@ -355,19 +368,23 @@ TEST_SUITE("DFTracerComparator") {
                         dstd::to_string(4096 + i) + "}}\n";
             }
             text += "]\n";
-            REQUIRE(
-                !dftu_utils_test::write_gz_trace(
-                     traces + "/rank_" + dstd::to_string(f) + ".pfw.gz", text)
-                     .empty());
+            REQUIRE(!dftu_utils_test::write_gz_trace(
+                         traces / (dstd::String("rank_") + dstd::to_string(f) +
+                                   ".pfw.gz"),
+                         text)
+                         .empty());
         }
-        const dstd::String out = env.dir() + "/self.json";
-        REQUIRE(run_comparator(binary,
-                               {"--baseline", traces, "--variant", traces,
-                                "--baseline-index-dir", env.dir() + "/idx_base",
-                                "--variant-index-dir", env.dir() + "/idx_var",
-                                "--format", "json", "--executor-threads", "16"},
-                               out) == 0);
-        const dftu_utils_test::JsonRoot doc(read_file(out));
+        const dstd::Path out = env.dir() / "self.json";
+        REQUIRE(run_comparator(
+                    binary,
+                    {"--baseline", dstd::String(traces.str()), "--variant",
+                     dstd::String(traces.str()), "--baseline-index-dir",
+                     dstd::String((env.dir() / "idx_base").str()),
+                     "--variant-index-dir",
+                     dstd::String((env.dir() / "idx_var").str()), "--format",
+                     "json", "--executor-threads", "16"},
+                    out) == 0);
+        const dftu_utils_test::JsonRoot doc(read_file(dstd::String(out.str())));
         std::size_t metrics = 0, changed = 0, regressions = 0;
         count_changes(doc.root, metrics, changed, regressions);
         CHECK(metrics > 0);
@@ -385,9 +402,10 @@ TEST_SUITE("DFTracerComparator") {
         auto f = generate_pfw_gz(env, 100, 0);
         REQUIRE(!f.empty());
 
-        const Compared c = compare(binary, env, "cmp_output.txt",
-                                   {"--baseline", f, "--variant", f,
-                                    "--no-color", "-q", R"(cat == "POSIX")"});
+        const Compared c = compare(
+            binary, env, "cmp_output.txt",
+            {"--baseline", dstd::String(f.str()), "--variant",
+             dstd::String(f.str()), "--no-color", "-q", R"(cat == "POSIX")"});
         CHECK(c.rc == 0);
         REQUIRE(!c.content.empty());
         CHECK(contains(c.content, "SUMMARY"));
@@ -408,10 +426,10 @@ TEST_SUITE("DFTracerComparator") {
         REQUIRE(!baseline.empty());
         REQUIRE(!variant.empty());
 
-        const Compared c =
-            compare(binary, env, "cmp_diff.txt",
-                    {"--baseline", baseline, "--variant", variant, "--no-color",
-                     "-q", R"(cat == "POSIX")"});
+        const Compared c = compare(binary, env, "cmp_diff.txt",
+                                   {"--baseline", dstd::String(baseline.str()),
+                                    "--variant", dstd::String(variant.str()),
+                                    "--no-color", "-q", R"(cat == "POSIX")"});
         CHECK(c.rc == 0);
         REQUIRE(!c.content.empty());
         CHECK(contains(c.content, "SUMMARY"));
@@ -426,8 +444,8 @@ TEST_SUITE("DFTracerComparator") {
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        dstd::String base_dir = env.dir() + "/baseline";
-        dstd::String var_dir = env.dir() + "/variant";
+        dstd::Path base_dir = env.dir() / "baseline";
+        dstd::Path var_dir = env.dir() / "variant";
         REQUIRE(dstd::fs::create_directories(base_dir).has_value());
         REQUIRE(dstd::fs::create_directories(var_dir).has_value());
 
@@ -436,20 +454,20 @@ TEST_SUITE("DFTracerComparator") {
             auto f = base_env.create_dft_test_gzip_file(50);
             REQUIRE(!f.empty());
             REQUIRE(
-                dstd::fs::rename(f, base_dir + "/trace_0.pfw.gz").has_value());
+                dstd::fs::rename(f, base_dir / "trace_0.pfw.gz").has_value());
         }
         {
             dftu_utils_test::TestEnvironment var_env(100);
             auto f = var_env.create_dft_test_gzip_file(80);
             REQUIRE(!f.empty());
             REQUIRE(
-                dstd::fs::rename(f, var_dir + "/trace_0.pfw.gz").has_value());
+                dstd::fs::rename(f, var_dir / "trace_0.pfw.gz").has_value());
         }
 
-        const Compared c =
-            compare(binary, env, "cmp_dir.txt",
-                    {"--baseline", base_dir, "--variant", var_dir, "--no-color",
-                     "-q", R"(cat == "POSIX")"});
+        const Compared c = compare(binary, env, "cmp_dir.txt",
+                                   {"--baseline", dstd::String(base_dir.str()),
+                                    "--variant", dstd::String(var_dir.str()),
+                                    "--no-color", "-q", R"(cat == "POSIX")"});
         CHECK(c.rc == 0);
         REQUIRE(!c.content.empty());
         CHECK(contains(c.content, "SUMMARY"));
@@ -466,9 +484,11 @@ TEST_SUITE("DFTracerComparator") {
         auto f = generate_pfw_gz(env, 50, 0);
         REQUIRE(!f.empty());
 
-        const Compared c = compare(binary, env, "cmp_json.txt",
-                                   {"--baseline", f, "--variant", f, "--format",
-                                    "json", "-q", R"(cat == "POSIX")"});
+        const Compared c =
+            compare(binary, env, "cmp_json.txt",
+                    {"--baseline", dstd::String(f.str()), "--variant",
+                     dstd::String(f.str()), "--format", "json", "-q",
+                     R"(cat == "POSIX")"});
         CHECK(c.rc == 0);
         REQUIRE(!c.content.empty());
 
@@ -554,9 +574,11 @@ TEST_SUITE("DFTracerComparator") {
         auto f = generate_pfw_gz(env, 50, 0);
         REQUIRE(!f.empty());
 
-        const Compared c = compare(binary, env, "cmp_json_zero.txt",
-                                   {"--baseline", f, "--variant", f, "--format",
-                                    "json", "-q", R"(cat == "POSIX")"});
+        const Compared c =
+            compare(binary, env, "cmp_json_zero.txt",
+                    {"--baseline", dstd::String(f.str()), "--variant",
+                     dstd::String(f.str()), "--format", "json", "-q",
+                     R"(cat == "POSIX")"});
         CHECK(c.rc == 0);
         REQUIRE(!c.content.empty());
 
@@ -585,11 +607,13 @@ TEST_SUITE("DFTracerComparator") {
         auto f = generate_pfw_gz(env, 50, 0);
         REQUIRE(!f.empty());
 
-        dstd::String output = env.dir() + "/cmp_interval.txt";
-        int rc = run_comparator(binary,
-                                {"--baseline", f, "--variant", f, "--no-color",
-                                 "-t", "1000", "-q", R"(cat == "POSIX")"},
-                                output);
+        dstd::Path output = env.dir() / "cmp_interval.txt";
+        int rc =
+            run_comparator(binary,
+                           {"--baseline", dstd::String(f.str()), "--variant",
+                            dstd::String(f.str()), "--no-color", "-t", "1000",
+                            "-q", R"(cat == "POSIX")"},
+                           output);
         CHECK(rc == 0);
     }
 
@@ -603,8 +627,9 @@ TEST_SUITE("DFTracerComparator") {
         auto f = generate_pfw_gz(env, 50, 0);
         REQUIRE(!f.empty());
 
-        int rc = run_comparator(binary, {"--baseline", "/nonexistent/path",
-                                         "--variant", f, "--no-color"});
+        int rc = run_comparator(binary,
+                                {"--baseline", "/nonexistent/path", "--variant",
+                                 dstd::String(f.str()), "--no-color"});
         CHECK(rc != 0);
     }
 
@@ -637,14 +662,20 @@ TEST_SUITE("DFTracerComparator") {
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
         dftu_utils_test::ScopedTestDir dir("comparator_meta");
         const dstd::String work = dstd::String(dir.path().str());
-        write_scale_set(work + "/base", 3, false);
-        write_scale_set(work + "/var", 3, true);
-        const dstd::String out = work + "/meta.json";
-        REQUIRE(run_comparator(binary,
-                               {"--baseline", work + "/base", "--variant",
-                                work + "/var", "--format", "json"},
-                               out) == 0);
-        const dftu_utils_test::JsonRoot doc(read_file(out));
+        write_scale_set(dstd::String((dstd::PathView(work) / "base").str()), 3,
+                        false);
+        write_scale_set(dstd::String((dstd::PathView(work) / "var").str()), 3,
+                        true);
+        const dstd::Path out = dstd::PathView(work) / "meta.json";
+        REQUIRE(
+            run_comparator(binary,
+                           {"--baseline",
+                            dstd::String((dstd::PathView(work) / "base").str()),
+                            "--variant",
+                            dstd::String((dstd::PathView(work) / "var").str()),
+                            "--format", "json"},
+                           out) == 0);
+        const dftu_utils_test::JsonRoot doc(read_file(dstd::String(out.str())));
         for (const char* side : {"baseline_meta", "variant_meta"}) {
             INFO("side: ", dstd::String(side));
             // The four file hashes of the events, not the three trace files.
@@ -677,7 +708,8 @@ TEST_SUITE("DFTracerComparator") {
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
         dftu_utils_test::ScopedTestDir dir("comparator_filters");
         const dstd::String work = dstd::String(dir.path().str());
-        const dstd::String trace = write_filter_trace(work + "/data");
+        const dstd::Path trace = write_filter_trace(
+            dstd::String((dstd::PathView(work) / "data").str()));
 
         struct Case {
             const char* what;
@@ -699,7 +731,8 @@ TEST_SUITE("DFTracerComparator") {
             {"set and expression", R"(cat == "POSIX" and name != "read")", 4}};
         for (const Case& c : cases) {
             SUBCASE(c.what) {
-                CHECK(counted_events(binary, trace, work, c.query) == c.events);
+                CHECK(counted_events(binary, trace.str(), work, c.query) ==
+                      c.events);
             }
         }
     }

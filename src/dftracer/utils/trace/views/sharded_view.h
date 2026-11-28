@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/function.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/views/view.h>
@@ -39,12 +40,15 @@ class ShardedView {
     /// result when the manifest is absent or unreadable, and an
     /// InvalidArgument one when it was built with a schema version this build
     /// cannot read.
-    static dstd::Result<ShardedView> from_manifest(dstd::StringView root);
+    static dstd::Result<ShardedView> from_manifest(dstd::PathView root);
 
     /// Use an explicit set of shard index directories, bypassing the manifest.
-    static ShardedView from_shard_dirs(dstd::Vector<dstd::String> shard_dirs);
+    static ShardedView from_shard_dirs(dstd::Vector<dstd::Path> shard_dirs);
 
-    const dstd::Vector<dstd::String>& shard_dirs() const { return shard_dirs_; }
+    dstd::Span<const dstd::Path> shard_dirs() const {
+        return dstd::Span<const dstd::Path>(shard_dirs_.data(),
+                                            shard_dirs_.size());
+    }
 
     /// Aggregate (group_by/agg) across all shards into one table. `configure`
     /// must set an aggregation; a raw-event configuration has no partial to
@@ -59,14 +63,14 @@ class ShardedView {
         Configure configure, ExportSink& sink) const;
 
    private:
-    explicit ShardedView(dstd::Vector<dstd::String> shard_dirs)
+    explicit ShardedView(dstd::Vector<dstd::Path> shard_dirs)
         : shard_dirs_(std::move(shard_dirs)) {}
 
     dstd::Result<dstd::Vector<ViewFile>> shard_view_files(
-        dstd::StringView shard_dir) const;
+        dstd::PathView shard_dir) const;
     dstd::Result<dstd::Vector<View>> shards(const Configure& configure) const;
 
-    dstd::Vector<dstd::String> shard_dirs_;
+    dstd::Vector<dstd::Path> shard_dirs_;
 };
 
 /// Write the root's `shards.json` manifest cataloging `shard_dirs` as the
@@ -76,8 +80,8 @@ class ShardedView {
 /// absolute. Overwrites any existing manifest atomically. A later
 /// `ShardedView::from_manifest(root)` reads the set back. The error of a shard
 /// that cannot be opened, or of the manifest write, is the result.
-dstd::Result<void> write_shard_set(dstd::StringView root,
-                                   dstd::Span<const dstd::String> shard_dirs);
+dstd::Result<void> write_shard_set(dstd::PathView root,
+                                   dstd::Span<const dstd::Path> shard_dirs);
 
 /// Merge the shards the root's `shards.json` names into the root's own store,
 /// by moving each shard's data files, and return the number of trace files the
@@ -89,7 +93,7 @@ dstd::Result<void> write_shard_set(dstd::StringView root,
 /// with the manifest and the shard directories, so a later call retries the
 /// merge without a rebuild. Releases the handles of the root and of every
 /// shard.
-dstd::Result<std::size_t> consolidate_shard_set(dstd::StringView root);
+dstd::Result<std::size_t> consolidate_shard_set(dstd::PathView root);
 
 /// Merge a shard set's aggregation tiers into one consolidated tier index at
 /// `out_root` WITHOUT re-reading traces. Each shard's tier is re-keyed into a
@@ -97,8 +101,8 @@ dstd::Result<std::size_t> consolidate_shard_set(dstd::StringView root);
 /// answers tier-covered queries from one index, while the shards stay in place.
 /// Returns the number of files cataloged, or the error of the manifest, a shard
 /// or the write.
-dstd::Result<std::size_t> merge_shard_set(dstd::StringView root,
-                                          dstd::StringView out_root);
+dstd::Result<std::size_t> merge_shard_set(dstd::PathView root,
+                                          dstd::PathView out_root);
 
 }  // namespace dftracer::utils::trace::views
 

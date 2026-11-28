@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_TRACE_READER_INTERNAL_STREAMS_STREAM_H
 #define DFTRACER_UTILS_TRACE_READER_INTERNAL_STREAMS_STREAM_H
 
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer.h>
 #include <dftracer/utils/trace/reader/internal/stream.h>  // Public ReaderStream interface
@@ -25,8 +26,7 @@ class StreamBase : public ReaderStream {
      * Internal method used by stream factories to set up the stream.
      */
     virtual void initialize(
-        dstd::StringView gz_path, std::size_t start_bytes,
-        std::size_t end_bytes,
+        dstd::Path gz_path, std::size_t start_bytes, std::size_t end_bytes,
         dftracer::utils::trace::index::gzip::CheckpointIndexer &indexer) = 0;
 };
 

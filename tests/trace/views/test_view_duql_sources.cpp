@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/function.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -25,18 +26,17 @@ using namespace test_view_common;
 
 namespace {
 
-dstd::String write_records(TestEnvironment& env, dstd::StringView name,
-                           dstd::Vector<dstd::String> lines) {
-    const dstd::String plain = env.dir() + "/" + dstd::String(name) + ".ndjson";
+dstd::Path write_records(TestEnvironment& env, dstd::StringView name,
+                         dstd::Vector<dstd::String> lines) {
+    const dstd::Path plain = env.dir() / (dstd::String(name) + ".ndjson");
     {
         dftu_utils_test::FileOut o(plain);
         for (const auto& l : lines) o << l << "\n";
     }
-    const dstd::String gz = test_view_common::gzip_pfw(plain);
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(
-            trace::index::Indexer::open({dstd::String(dstd::StringView(gz))}))
-            .build());
+    const dstd::Path gz = test_view_common::gzip_pfw(plain.str());
+    dftu_utils_test::ok(dftu_utils_test::ok(trace::index::Indexer::open(
+                                                {dstd::String(gz.str())}))
+                            .build());
     return gz;
 }
 
@@ -110,17 +110,15 @@ TEST_SUITE("View duql sources") {
 
     TEST_CASE("files that share a missing index read a schema tree") {
         TestEnvironment env(10);
-        dstd::Vector<dstd::String> gzs;
+        dstd::Vector<dstd::Path> gzs;
         for (const char* n : {"a", "b"}) {
-            const dstd::String plain = env.dir() + "/" + n + ".pfw";
+            const dstd::Path plain = env.dir() / (dstd::String(n) + ".pfw");
             dftu_utils_test::FileOut(plain) << event(10, R"("x":1)") << "\n";
-            gzs.push_back(plain + ".gz");
+            gzs.push_back(dftu_utils_test::with_suffix(plain, ".gz"));
             dftu_utils_test::compress_file_to_gzip(plain, gzs.back());
         }
-        const dstd::String idx = env.dir() + "/none/.dftindex";
-        const View v =
-            View::from_files({{dstd::String(gzs[0]), dstd::String(idx)},
-                              {dstd::String(gzs[1]), dstd::String(idx)}});
+        const dstd::Path idx = env.dir() / "none" / ".dftindex";
+        const View v = View::from_files({{gzs[0], idx}, {gzs[1], idx}});
         CHECK_NOTHROW((void)v.schema_tree());
     }
 
@@ -203,7 +201,7 @@ TEST_SUITE("View duql sources") {
 
     TEST_CASE("macros from a file") {
         TestEnvironment env(10);
-        const dstd::String path = env.dir() + "/ms.duql";
+        const dstd::Path path = env.dir() / "ms.duql";
         {
             dftu_utils_test::FileOut o(path);
             o << "def ms(x) = x / 1000;\ndef long_io(t) = ms(dur) > t;\n";
@@ -220,8 +218,8 @@ TEST_SUITE("View duql sources") {
 
     TEST_CASE("a macro file that is missing gives an error") {
         TestEnvironment env(10);
-        const auto loaded =
-            dftracer::utils::duql::load_macros(env.dir() + "/missing.duql");
+        const auto loaded = dftracer::utils::duql::load_macros(
+            (env.dir() / "missing.duql").str());
         REQUIRE_FALSE(loaded.has_value());
         CHECK(loaded.error().is_code(dftracer::utils::common::ErrorCode::Io));
     }
@@ -291,13 +289,13 @@ source: |
                                     "status")),
                   "status") == dstd::Vector<dstd::String>{"503", "404"});
 
-        const dstd::String path = env.dir() + "/pm.duql";
+        const dstd::Path path = env.dir() / "pm.duql";
         {
             dftu_utils_test::FileOut o(path);
             o << "def posix_rate(d) = where cat == \"POSIX\" | bucket d | agg "
                  "{ b = sum(dur) };\n";
         }
-        REQUIRE(dftracer::utils::duql::load_macros(path).has_value());
+        REQUIRE(dftracer::utils::duql::load_macros(path.str()).has_value());
         const View v = view_of(write_records(env, "t", dftracer_lines()));
         const dataframe::DataFrame want = flat_frame(v.duql(
             "where cat == \"POSIX\" | bucket 10us | agg { b = sum(dur) } | "

@@ -8,7 +8,9 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -56,7 +58,7 @@ struct SummaryChoice {
 
 struct IndexerOptions {
     /// Directory holding the index; empty puts it beside each trace.
-    dstd::String index_dir;
+    dstd::Path index_dir;
     /// The reader of every file, by name: "jsonl" for the built-in trace
     /// reader or a registered file format. Empty picks one per file by
     /// content, as @ref dataframe::LazyFrame::scan_file does. An unknown name
@@ -96,12 +98,12 @@ struct IndexerOptions {
 
 struct IndexStatus {
     std::size_t total = 0;
-    dstd::Vector<dstd::String> ready;
-    dstd::Vector<dstd::String> needs_work;
+    dstd::Vector<dstd::Path> ready;
+    dstd::Vector<dstd::Path> needs_work;
     /// Ready files whose last gzip member was cut short when indexed; their
     /// recovered tail is not checksum-verified.
-    dstd::Vector<dstd::String> truncated;
-    dstd::String index_path;
+    dstd::Vector<dstd::Path> truncated;
+    dstd::Path index_path;
     std::uint64_t aggregation_interval_us = 0;
     /// The stored aggregation tier was built with another config than the
     /// requested one, or holds rows of a file that changed, so the next build
@@ -112,8 +114,8 @@ struct IndexStatus {
 };
 
 struct IndexedFile {
-    dstd::String path;
-    dstd::String index_path;
+    dstd::Path path;
+    dstd::Path index_path;
     /// Size and modification time recorded when the file was indexed.
     std::uint64_t size_bytes = 0;
     std::uint64_t mtime = 0;
@@ -137,8 +139,8 @@ struct ExtensionEntry {
 };
 
 struct FileManifest {
-    dstd::String path;
-    dstd::String index_path;
+    dstd::Path path;
+    dstd::Path index_path;
     /// The extensions built for the file, in manifest order.
     dstd::Vector<ExtensionEntry> extensions;
 };
@@ -164,7 +166,7 @@ struct SummarySkipped {
 };
 
 struct FileExplain {
-    dstd::String path;
+    dstd::Path path;
     /// False when the file is not in the index; nothing is pruned then.
     bool indexed = false;
     bool may_match = true;
@@ -272,7 +274,7 @@ class Indexer {
     dstd::Result<dataframe::DataFrame> rowset(dstd::String name) const;
 
     /// The expanded trace list, in open order.
-    const dstd::Vector<dstd::String>& paths() const;
+    dstd::Span<const dstd::Path> paths() const;
     const IndexerOptions& options() const;
 
    private:

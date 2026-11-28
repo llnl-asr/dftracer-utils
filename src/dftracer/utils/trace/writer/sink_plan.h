@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -20,7 +21,7 @@ namespace dftracer::utils::trace::writer {
 /// name and meta (a JSON object). An unknown key or a value that does not
 /// parse is an InvalidArgument error.
 dstd::Result<dataframe::LazyFrame> output_sink_plan(
-    const dataframe::LazyFrame& plan, OutputRows rows, dstd::StringView path,
+    const dataframe::LazyFrame& plan, OutputRows rows, dstd::Path path,
     dstd::Vector<dstd::Pair<dstd::String, dstd::String>> options);
 
 }  // namespace dftracer::utils::trace::writer

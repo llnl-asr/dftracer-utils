@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -68,9 +69,7 @@ const dftracer::utils::trace::index::RecordSchema& plan_record_schema(
     dstd::Vector<trace::index::plan::RowSetFile> files;
     files.reserve(plan.files.size());
     for (const auto& f : plan.files)
-        files.push_back({dstd::String(dstd::StringView(f.file_path)),
-                         dstd::String(dstd::StringView(f.index_path)),
-                         f.fd.get()});
+        files.push_back({f.file_path, f.index_path, f.fd.get()});
     const trace::index::RecordSchema* found = nullptr;
     auto resolved = trace::index::plan::files_schema(files);
     if (resolved) {
@@ -412,15 +411,15 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
 
     // One snapshot per index root, taken after the metadata pass may have
     // built the index, and shared read-only by every planner.
-    dstd::HashMap<dstd::String, trace::index::Snapshot> snapshots;
-    dstd::HashSet<dstd::String> seen_roots;
+    dstd::Map<dstd::Path, trace::index::Snapshot> snapshots;
+    dstd::Set<dstd::Path> seen_roots;
     for (const auto& f : plan.files) {
         if (f.index_path.empty()) continue;
-        if (!seen_roots.insert(dstd::String(f.index_path)).second) continue;
+        if (!seen_roots.insert(f.index_path).second) continue;
         if (!common::input_exists(trace::index::store_of(f.index_path)))
             continue;
         if (auto taken = snapshot_of(plan, f.index_path))
-            snapshots.emplace(dstd::String(f.index_path), std::move(*taken));
+            snapshots.emplace(f.index_path, std::move(*taken));
     }
 
     co_await coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
@@ -430,7 +429,7 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                 const auto& f = plan.files[fi];
                 const std::size_t ckpt =
                     checkpoint_size_or_default(f.checkpoint_size);
-                const dstd::String& index_path = f.index_path;
+                const dstd::Path& index_path = f.index_path;
 
                 ViewPlannerInput pin;
                 pin.with_view(vdef)
@@ -438,10 +437,10 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                     .with_index_path(
                         common::input_exists(trace::index::store_of(index_path))
                             ? index_path
-                            : "")
+                            : dstd::Path())
                     .with_uncompressed_size(uc_sizes[fi])
                     .with_checkpoint_count(ckpt_counts[fi]);
-                const auto held = snapshots.find(dstd::StringView(index_path));
+                const auto held = snapshots.find(index_path);
                 if (held != snapshots.end()) pin.with_snapshot(&held->second);
                 // Path-decoded files prune time through their time field.
                 if (plan.time_range && !vdef.by_path)
@@ -520,7 +519,7 @@ namespace {
 bool any_file_missing_extension(
     const ViewPlan& plan,
     dftracer::utils::trace::index::store::IndexExtension ext) {
-    dstd::Map<dstd::String, trace::index::Snapshot> snapshots;
+    dstd::Map<dstd::Path, trace::index::Snapshot> snapshots;
     for (const auto& f : plan.files) {
         auto at = snapshots.find(f.index_path);
         if (at == snapshots.end()) {

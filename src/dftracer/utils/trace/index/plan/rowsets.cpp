@@ -129,15 +129,14 @@ dstd::Result<const RecordSchema*> files_schema(
     dstd::Span<const RowSetFile> files) {
     // A missing trace with no recorded schema is read as dftracer here, and
     // the scan reports the missing trace.
-    dstd::Map<dstd::String, dstd::Optional<Snapshot>> snapshots;
+    dstd::Map<dstd::Path, dstd::Optional<Snapshot>> snapshots;
     dstd::Vector<const Snapshot*> snapshot_of(files.size(), nullptr);
     for (std::size_t i = 0; i < files.size(); ++i) {
         const auto& f = files[i];
         if (f.index.empty()) continue;
         auto [it, fresh] = snapshots.try_emplace(f.index);
         if (fresh) {
-            const auto present =
-                dstd::fs::exists(dstd::PathView(store_of(f.index)));
+            const auto present = dstd::fs::exists(store_of(f.index));
             if (!present.has_value()) return present.error();
             if (*present) {
                 if (auto loaded = load_index_schemas(f.index); !loaded)
@@ -239,7 +238,7 @@ dstd::Result<const RecordSchema*> files_schema(
 dstd::Optional<dataframe::DataFrame> stored_rowset(
     dstd::Span<const RowSetFile> files, dstd::StringView name) {
     if (files.empty()) return dstd::nullopt;
-    dstd::Map<dstd::String, dstd::Optional<Snapshot>, std::less<>> snapshots;
+    dstd::Map<dstd::Path, dstd::Optional<Snapshot>> snapshots;
     dstd::Vector<dataframe::DataFrame> parts;
     for (const auto& f : files) {
         if (f.index.empty()) return dstd::nullopt;
@@ -268,7 +267,7 @@ dstd::Optional<dataframe::DataFrame> stored_rowset(
 
 bool has_stored_rowsets(dstd::Span<const RowSetFile> files) {
     if (files.empty()) return false;
-    dstd::Map<dstd::String, dstd::Optional<Snapshot>, std::less<>> snapshots;
+    dstd::Map<dstd::Path, dstd::Optional<Snapshot>> snapshots;
     for (const auto& f : files) {
         if (f.index.empty()) return false;
         auto [it, fresh] = snapshots.try_emplace(f.index);

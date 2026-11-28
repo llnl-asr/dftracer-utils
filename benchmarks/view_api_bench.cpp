@@ -26,6 +26,7 @@
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/function_ref.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -64,17 +65,17 @@ constexpr int RUNS = 20;
 constexpr double MAX_SLOWDOWN = 0.05;
 
 // A multi-member trace of dftu::bench::write_posix_trace.
-dstd::String write_trace(dstd::StringView dir, std::int64_t events) {
-    const dstd::String gz = dstd::String(dir) + "/bench.pfw.gz";
-    dftu::bench::write_posix_trace(gz, events, 7);
+dstd::Path write_trace(dstd::PathView dir, std::int64_t events) {
+    const dstd::Path gz = dir / "bench.pfw.gz";
+    dftu::bench::write_posix_trace(gz.str(), events, 7);
     return gz;
 }
 
 // Records whose `blk` changes every 10000 events, so each key sits in a
 // few chunks.
-dstd::String write_clustered(dstd::StringView dir, std::int64_t events) {
-    const dstd::String gz = dstd::String(dir) + "/clustered.pfw.gz";
-    dftu::bench::GzMembers out(gz);
+dstd::Path write_clustered(dstd::PathView dir, std::int64_t events) {
+    const dstd::Path gz = dir / "clustered.pfw.gz";
+    dftu::bench::GzMembers out(gz.str());
     dstd::String& chunk = out.chunk();
     for (std::int64_t i = 0; i < events; ++i) {
         chunk += R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1)";
@@ -88,9 +89,9 @@ dstd::String write_clustered(dstd::StringView dir, std::int64_t events) {
 }
 
 // The same records without a ph, read by path.
-dstd::String write_generic(dstd::StringView dir, std::int64_t records) {
-    const dstd::String gz = dstd::String(dir) + "/bench.ndjson.gz";
-    dftu::bench::GzMembers out(gz);
+dstd::Path write_generic(dstd::PathView dir, std::int64_t records) {
+    const dstd::Path gz = dir / "bench.ndjson.gz";
+    dftu::bench::GzMembers out(gz.str());
     const char* ops[] = {"read", "write", "open", "close"};
     std::mt19937_64 rng(7);
     dstd::String& chunk = out.chunk();
@@ -179,12 +180,12 @@ int main(int argc, char** argv) {
     const bool smoke = argc == 2 && dstd::StringView(argv[1]) == "--smoke";
     const std::int64_t events =
         smoke ? 20'000 : (argc > 1 ? std::atoll(argv[1]) : 2'000'000);
-    const dstd::String dir =
-        !smoke && argc > 2 ? argv[2]
-                           : dstd::String(dstd::fs::temp_directory().str()) +
-                                 (smoke ? "/view_bench_smoke" : "/view_bench");
+    const dstd::Path dir =
+        !smoke && argc > 2 ? dstd::Path(argv[2])
+                           : dstd::fs::temp_directory() /
+                                 (smoke ? "view_bench_smoke" : "view_bench");
     require_ok(dstd::fs::create_directories(dir), "create_directories");
-    const dstd::String gz = write_trace(dir, events);
+    const dstd::Path gz = write_trace(dir.str(), events);
     std::printf("trace: %s (%lld events)\n", gz.c_str(),
                 static_cast<long long>(events));
 
@@ -200,11 +201,11 @@ int main(int argc, char** argv) {
             std::find(cols.begin(), cols.end(), name) - cols.begin());
     };
 
-    const dstd::String generic = write_generic(dir, events);
+    const dstd::Path generic = write_generic(dir.str(), events);
     run(View::from_file(generic).agg({{AggOp::Count, "", "n"}}).collect());
     const View gv = View::from_file(generic);
 
-    const dstd::String clustered = write_clustered(dir, events);
+    const dstd::Path clustered = write_clustered(dir.str(), events);
     run(View::from_file(clustered).agg({{AggOp::Count, "", "n"}}).collect());
     const View cv = View::from_file(clustered);
 

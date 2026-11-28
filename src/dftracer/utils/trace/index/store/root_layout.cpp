@@ -7,85 +7,70 @@
 
 namespace dftracer::utils::trace::index {
 
-namespace {
+dstd::Path store_dir(dstd::PathView root) { return root / STORE_DIR; }
 
-dstd::String join(dstd::StringView base, dstd::StringView leaf) {
-    return dstd::String((dstd::PathView(base) / leaf).str());
-}
-
-}  // namespace
-
-dstd::String store_dir(dstd::StringView root) { return join(root, STORE_DIR); }
-
-dstd::String normalize_index_root(dstd::StringView path) {
-    if (auto nested = nested_root_of(path)) return *nested;
+dstd::Path normalize_index_root(dstd::PathView path) {
+    if (auto nested = nested_root_of(path)) return std::move(*nested);
     // A trailing separator leaves the last component empty, so it is neither
     // the index directory nor a file with an extension.
-    if (!path.empty() && path.back() == '/') {
-        dstd::StringView stripped = path;
-        while (stripped.size() > 1 && stripped.back() == '/') {
+    const dstd::StringView text = path.str();
+    if (!text.empty() &&
+        dstd::path_detail::is_separator(text.back(), dstd::HOST_PATH_STYLE)) {
+        dstd::StringView stripped = text;
+        while (stripped.size() > 1 &&
+               dstd::path_detail::is_separator(stripped.back(),
+                                               dstd::HOST_PATH_STYLE)) {
             stripped.remove_suffix(1);
         }
-        if (dstd::PathView(stripped).filename() == ".dftindex") {
-            return dstd::String(stripped);
-        }
-        return dstd::String((dstd::PathView(stripped) / ".dftindex").str());
+        const dstd::PathView base(stripped);
+        if (base.filename() == INDEX_ROOT_NAME) return dstd::Path(stripped);
+        return base / INDEX_ROOT_NAME;
     }
-    const dstd::PathView input(path);
-    if (input.filename() == ".dftindex") {
-        return dstd::String(path);
+    if (path.filename() == INDEX_ROOT_NAME) return dstd::Path(text);
+    if (path.parent().filename() == INDEX_ROOT_NAME) {
+        return dstd::Path(path.parent());
     }
-    if (input.parent().filename() == ".dftindex") {
-        return dstd::String(input.parent().str());
-    }
-    if (!input.extension().empty()) {
-        return dstd::String((input.parent() / ".dftindex").str());
-    }
-    return dstd::String((input / ".dftindex").str());
+    if (!path.extension().empty()) return path.parent() / INDEX_ROOT_NAME;
+    return path / INDEX_ROOT_NAME;
 }
 
-dstd::String store_of(dstd::StringView path) {
+dstd::Path store_of(dstd::PathView path) {
     if (path.empty()) return {};
     return store_dir(normalize_index_root(path));
 }
 
-dstd::String rollups_dir(dstd::StringView root) {
-    return join(root, ROLLUPS_DIR);
+dstd::Path rollups_dir(dstd::PathView root) { return root / ROLLUPS_DIR; }
+
+dstd::Path lookups_dir(dstd::PathView root) { return root / LOOKUPS_DIR; }
+
+dstd::Path phase_seeds_dir(dstd::PathView root) {
+    return root / PHASE_SEEDS_DIR;
 }
 
-dstd::String lookups_dir(dstd::StringView root) {
-    return join(root, LOOKUPS_DIR);
+dstd::Path views_dir(dstd::PathView root) { return root / VIEWS_DIR; }
+
+dstd::Path view_root(dstd::PathView root, dstd::StringView slug) {
+    return views_dir(root) / slug;
 }
 
-dstd::String phase_seeds_dir(dstd::StringView root) {
-    return join(root, PHASE_SEEDS_DIR);
+dstd::Path view_parts_dir(dstd::PathView view_root) {
+    return view_root / VIEW_PARTS_DIR;
 }
 
-dstd::String views_dir(dstd::StringView root) { return join(root, VIEWS_DIR); }
+dstd::Path shards_dir(dstd::PathView root) { return root / SHARDS_DIR; }
 
-dstd::String view_root(dstd::StringView root, dstd::StringView slug) {
-    return join(views_dir(root), slug);
+dstd::Path shard_root(dstd::PathView root, std::size_t n) {
+    return shards_dir(root) / dstd::to_string(n);
 }
 
-dstd::String view_parts_dir(dstd::StringView view_root) {
-    return join(view_root, VIEW_PARTS_DIR);
+dstd::Path shard_manifest_path(dstd::PathView root) {
+    return root / SHARD_MANIFEST;
 }
 
-dstd::String shards_dir(dstd::StringView root) {
-    return join(root, SHARDS_DIR);
-}
+dstd::Path spill_dir(dstd::PathView root) { return root / SPILL_DIR; }
 
-dstd::String shard_root(dstd::StringView root, std::size_t n) {
-    return join(shards_dir(root), dstd::to_string(n));
-}
-
-dstd::String shard_manifest_path(dstd::StringView root) {
-    return join(root, SHARD_MANIFEST);
-}
-
-dstd::String spill_dir(dstd::StringView root) { return join(root, SPILL_DIR); }
-
-dstd::Optional<dstd::String> nested_root_of(dstd::StringView path) {
+dstd::Optional<dstd::Path> nested_root_of(dstd::PathView path_view) {
+    const dstd::StringView path = path_view.str();
     // Runs for every index path a query resolves, so it scans the text and
     // allocates only for a match. The deepest match wins.
     dstd::Optional<dstd::StringView> found;
@@ -116,7 +101,7 @@ dstd::Optional<dstd::String> nested_root_of(dstd::StringView path) {
             path.substr(0, end == dstd::StringView::npos ? path.size() : end);
     }
     if (!found) return dstd::nullopt;
-    return dstd::String(*found);
+    return dstd::Path(*found);
 }
 
 }  // namespace dftracer::utils::trace::index

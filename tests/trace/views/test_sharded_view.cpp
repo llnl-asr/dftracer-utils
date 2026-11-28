@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -36,11 +37,11 @@ using namespace dftracer::utils::trace;
 namespace {
 
 // A ph=1 trace in its own subdir, so each shard's sidecar index is distinct.
-dstd::String make_x_trace(TestEnvironment& env, dstd::StringView tag,
-                          int posix_n, int stdio_n) {
-    dstd::String dir = env.dir() + "/" + dstd::String(tag);
+dstd::Path make_x_trace(TestEnvironment& env, dstd::StringView tag, int posix_n,
+                        int stdio_n) {
+    dstd::Path dir = env.dir() / tag;
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    dstd::String pfw = dir + "/" + dstd::String(tag) + ".pfw";
+    dstd::Path pfw = dir / (dstd::String(tag) + ".pfw");
     dftu_utils_test::FileOut ofs(pfw);
     for (int i = 0; i < posix_n; ++i)
         ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)"
@@ -51,7 +52,7 @@ dstd::String make_x_trace(TestEnvironment& env, dstd::StringView tag,
             << (5000 + i * 100) << R"(,"dur":)" << (20 + i) << R"(,"args":{}})"
             << "\n";
     ofs.close();
-    dstd::String gz = test_view_common::gzip_pfw(pfw);
+    dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
     return gz;
 }
 
@@ -59,12 +60,12 @@ dstd::String make_x_trace(TestEnvironment& env, dstd::StringView tag,
 // aggregator does, so the chunk partials can answer without a scan. `index_dir`
 // names the index root to build into, such as a shard root.
 void build_shard_index(
-    dstd::CStringView gz,
+    dstd::PathView gz,
     const trace::index::schemas::dft::agg::AggregationConfig& config = {},
-    dstd::CStringView index_dir = "") {
+    dstd::PathView index_dir = "") {
     dftracer::utils::trace::index::IndexerOptions options;
     options.aggregation = config;
-    options.index_dir = index_dir;
+    options.index_dir = dstd::Path(index_dir);
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
                                 {dstd::String(dstd::StringView(gz))}, options))
@@ -72,21 +73,19 @@ void build_shard_index(
 }
 
 // The trace files the root's store holds a current index for.
-dstd::Vector<dstd::String> indexed_files(dstd::CStringView root,
-                                         dstd::Span<const dstd::String> files) {
+dstd::Vector<dstd::Path> indexed_files(dstd::PathView root,
+                                       dstd::Span<const dstd::Path> files) {
     dftracer::utils::trace::index::IndexerOptions options;
-    options.index_dir = dstd::String(dstd::StringView(root));
+    options.index_dir = dstd::Path(root);
     options.aggregation = trace::index::schemas::dft::agg::AggregationConfig{};
     dstd::Vector<dstd::String> paths;
-    for (const auto& file : files) paths.emplace_back(file);
+    for (const auto& file : files) paths.emplace_back(file.str());
     auto status = dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
                                 std::move(paths), options))
             .status());
     REQUIRE(status.needs_work.empty());
-    dstd::Vector<dstd::String> ready;
-    for (const auto& file : status.ready) ready.emplace_back(file);
-    return ready;
+    return std::move(status.ready);
 }
 
 struct QueryOut {
@@ -101,17 +100,16 @@ struct QueryOut {
 };
 
 template <class... Files>
-void add_source(dftracer::utils::trace::AggQuery& q, dstd::StringView index,
+void add_source(dftracer::utils::trace::AggQuery& q, dstd::PathView index,
                 const Files&... files) {
     auto& source = q.sources.emplace_back();
-    source.index_path = dstd::String(index);
-    (source.files.push_back(dstd::String(dstd::StringView(files))), ...);
+    source.index_path = dstd::Path(index);
+    (source.files.push_back(files), ...);
 }
 
-View view_over_all(dstd::Span<const dstd::String> files,
-                   dstd::StringView index) {
+View view_over_all(dstd::Span<const dstd::Path> files, dstd::PathView index) {
     dstd::Vector<dftracer::utils::trace::views::ViewFile> sources;
-    for (const auto& f : files) sources.push_back({f, dstd::String(index)});
+    for (const auto& f : files) sources.push_back({f, dstd::Path(index)});
     return View::from_files(std::move(sources));
 }
 
@@ -143,21 +141,19 @@ void check_merged_partials(
     const trace::index::schemas::dft::agg::AggregationConfig& config) {
     TestEnvironment env(200);
     REQUIRE(env.is_valid());
-    dstd::String a = make_x_trace(env, dstd::String(tag) + "alpha", 30, 20);
-    dstd::String b = make_x_trace(env, dstd::String(tag) + "beta", 10, 40);
-    dstd::String ia = dstd::String(determine_index_path(a, ""));
-    dstd::String ib = dstd::String(determine_index_path(b, ""));
+    dstd::Path a = make_x_trace(env, dstd::String(tag) + "alpha", 30, 20);
+    dstd::Path b = make_x_trace(env, dstd::String(tag) + "beta", 10, 40);
+    dstd::Path ia = determine_index_path(a);
+    dstd::Path ib = determine_index_path(b);
     build_shard_index(a, config);
     build_shard_index(b, config);
 
-    dstd::String root = env.dir() + "/set";
-    const dstd::String shard_indexes[] = {ia, ib};
-    dftu_utils_test::ok(
-        views::write_shard_set(dstd::String(root), shard_indexes));
-    dstd::String out = env.dir() + "/merged";
-    dftu_utils_test::ok(
-        views::merge_shard_set(dstd::String(root), dstd::String(out)));
-    dstd::String merged_idx = dstd::String(determine_index_path("x", out));
+    dstd::Path root = env.dir() / "set";
+    const dstd::Path shard_indexes[] = {ia, ib};
+    dftu_utils_test::ok(views::write_shard_set(root, shard_indexes));
+    dstd::Path out = env.dir() / "merged";
+    dftu_utils_test::ok(views::merge_shard_set(root, out));
+    dstd::Path merged_idx = determine_index_path("x", out);
 
     dstd::fs::remove(a).discard();
     dstd::fs::remove(b).discard();
@@ -203,10 +199,10 @@ View by_cat_count_sum(View v) {
 }
 
 struct ShardPair {
-    dstd::String a;
-    dstd::String b;
-    dstd::String ia;
-    dstd::String ib;
+    dstd::Path a;
+    dstd::Path b;
+    dstd::Path ia;
+    dstd::Path ib;
 };
 
 ShardPair make_shard_pair(TestEnvironment& env, dstd::StringView tag_a,
@@ -214,8 +210,8 @@ ShardPair make_shard_pair(TestEnvironment& env, dstd::StringView tag_a,
     ShardPair p;
     p.a = make_x_trace(env, tag_a, 30, 20);
     p.b = make_x_trace(env, tag_b, 10, 40);
-    p.ia = dstd::String(determine_index_path(p.a, ""));
-    p.ib = dstd::String(determine_index_path(p.b, ""));
+    p.ia = determine_index_path(p.a);
+    p.ib = determine_index_path(p.b);
     build_shard_index(p.a);
     build_shard_index(p.b);
     return p;
@@ -224,13 +220,12 @@ ShardPair make_shard_pair(TestEnvironment& env, dstd::StringView tag_a,
 dstd::Vector<dstd::String> canon_single_view(const ShardPair& p,
                                              ConfigureFn configure) {
     return canon_rows(dftu_utils_test::ok(
-        configure(View::from_files({{dstd::String(p.a), dstd::String(p.ia)},
-                                    {dstd::String(p.b), dstd::String(p.ib)}}))
+        configure(View::from_files({{p.a, p.ia}, {p.b, p.ib}}))
             .collect()
             .get()));
 }
 
-dstd::Vector<dstd::String> canon_from_manifest(dstd::StringView root,
+dstd::Vector<dstd::String> canon_from_manifest(dstd::PathView root,
                                                ConfigureFn configure) {
     return canon_rows(dftu_utils_test::ok(
         dftu_utils_test::ok(ShardedView::from_manifest(root))
@@ -241,20 +236,17 @@ dstd::Vector<dstd::String> canon_from_manifest(dstd::StringView root,
 dstd::Vector<dstd::String> canon_from_shard_dirs(const ShardPair& p,
                                                  ConfigureFn configure) {
     return canon_rows(dftu_utils_test::ok(
-        ShardedView::from_shard_dirs({dstd::String(p.ia), dstd::String(p.ib)})
-            .aggregate(configure)
-            .get()));
+        ShardedView::from_shard_dirs({p.ia, p.ib}).aggregate(configure).get()));
 }
 
-dstd::Vector<dstd::String> build_shards_under(
-    dstd::StringView root, dstd::Span<const dstd::String> files) {
-    dstd::Vector<dstd::String> shards;
+dstd::Vector<dstd::Path> build_shards_under(
+    dstd::PathView root, dstd::Span<const dstd::Path> files) {
+    dstd::Vector<dstd::Path> shards;
     for (std::size_t i = 0; i < files.size(); ++i) {
-        shards.emplace_back(
-            dstd::String(dftracer::utils::trace::index::shard_root(root, i)));
+        shards.emplace_back(dftracer::utils::trace::index::shard_root(root, i));
         build_shard_index(files[i], {}, shards.back());
     }
-    dftu_utils_test::ok(views::write_shard_set(dstd::String(root), shards));
+    dftu_utils_test::ok(views::write_shard_set(root, shards));
     return shards;
 }
 
@@ -274,10 +266,10 @@ TEST_SUITE("ShardedView") {
     TEST_CASE("counter aggregation over shards merges like one view") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String a = create_counter_file(env, "ca", {40, 40});
-        dstd::String b = create_counter_file(env, "cb", {80, 80});
-        dstd::String ia = dstd::String(determine_index_path(a, ""));
-        dstd::String ib = dstd::String(determine_index_path(b, ""));
+        dstd::Path a = create_counter_file(env, "ca", {40, 40});
+        dstd::Path b = create_counter_file(env, "cb", {80, 80});
+        dstd::Path ia = determine_index_path(a);
+        dstd::Path ib = determine_index_path(b);
         build_shard_index(a);
         build_shard_index(b);
 
@@ -288,15 +280,12 @@ TEST_SUITE("ShardedView") {
         };
 
         StringSink single;
-        dftu_utils_test::ok(
-            configure(View::from_files({{dstd::String(a), dstd::String(ia)},
-                                        {dstd::String(b), dstd::String(ib)}}))
-                .sink_counters(single)
-                .get());
+        dftu_utils_test::ok(configure(View::from_files({{a, ia}, {b, ib}}))
+                                .sink_counters(single)
+                                .get());
 
         StringSink sharded;
-        dftu_utils_test::ok(views::ShardedView::from_shard_dirs(
-                                {dstd::String(ia), dstd::String(ib)})
+        dftu_utils_test::ok(views::ShardedView::from_shard_dirs({ia, ib})
                                 .aggregate_counters(configure, sharded)
                                 .get());
 
@@ -317,15 +306,13 @@ TEST_SUITE("ShardedView") {
         trace::index::store::IndexShardManifest manifest;
         manifest.format_version =
             static_cast<std::uint32_t>(DFTRACER_UTILS_INDEX_FORMAT_VERSION);
-        manifest.shards.push_back(
-            {dstd::String(dstd::StringView(sp.ia)), 1, 0});
-        manifest.shards.push_back(
-            {dstd::String(dstd::StringView(sp.ib)), 1, 0});
-        dstd::String root = env.dir() + "/set";
+        manifest.shards.push_back({dstd::String(sp.ia.str()), 1, 0});
+        manifest.shards.push_back({dstd::String(sp.ib.str()), 1, 0});
+        dstd::Path root = env.dir() / "set";
         dftu_utils_test::ok(
-            trace::index::store::write_shard_manifest(root, manifest));
+            trace::index::store::write_shard_manifest(root.str(), manifest));
 
-        CHECK(canon_from_manifest(root, by_cat_count) ==
+        CHECK(canon_from_manifest(root.str(), by_cat_count) ==
               canon_single_view(sp, by_cat_count));
     }
 
@@ -350,20 +337,19 @@ TEST_SUITE("ShardedView") {
         REQUIRE(env.is_valid());
         const ShardPair sp = make_shard_pair(env, "wa", "wb");
 
-        dstd::String root = env.dir() + "/set";
-        const dstd::String shard_indexes[] = {sp.ia, sp.ib};
-        dftu_utils_test::ok(
-            views::write_shard_set(dstd::String(root), shard_indexes));
+        dstd::Path root = env.dir() / "set";
+        const dstd::Path shard_indexes[] = {sp.ia, sp.ib};
+        dftu_utils_test::ok(views::write_shard_set(root, shard_indexes));
 
-        auto manifest =
-            dftu_utils_test::ok(trace::index::store::read_shard_manifest(root));
+        auto manifest = dftu_utils_test::ok(
+            trace::index::store::read_shard_manifest(root.str()));
         REQUIRE(manifest.has_value());
         CHECK(manifest->format_version ==
               static_cast<std::uint32_t>(DFTRACER_UTILS_INDEX_FORMAT_VERSION));
         REQUIRE(manifest->shards.size() == 2);
         for (const auto& s : manifest->shards) CHECK(s.file_count == 1);
 
-        CHECK(canon_from_manifest(root, by_cat_count) ==
+        CHECK(canon_from_manifest(root.str(), by_cat_count) ==
               canon_single_view(sp, by_cat_count));
     }
 
@@ -393,15 +379,15 @@ TEST_SUITE("ShardedView") {
     TEST_CASE("a relocated shard finds its traces via the registry path") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String a = make_x_trace(env, "rel", 30, 20);
-        dstd::String ia = dstd::String(determine_index_path(a, ""));
+        dstd::Path a = make_x_trace(env, "rel", 30, 20);
+        dstd::Path ia = determine_index_path(a);
         build_shard_index(a);
 
         // Copy the index into a directory that holds no traces of its own. Copy
         // rather than move so the cached read-only handle stays valid.
-        dstd::String movedir = env.dir() + "/relocated";
+        dstd::Path movedir = env.dir() / "relocated";
         REQUIRE(dstd::fs::create_directories(movedir).has_value());
-        dstd::String moved = movedir + "/.dftindex";
+        dstd::Path moved = movedir / ".dftindex";
         REQUIRE(dstd::fs::copy_tree(ia, moved, dstd::fs::CopyMode::FailIfExists)
                     .has_value());
 
@@ -413,12 +399,13 @@ TEST_SUITE("ShardedView") {
         trace::index::store::IndexShardManifest m;
         m.format_version =
             static_cast<std::uint32_t>(DFTRACER_UTILS_INDEX_FORMAT_VERSION);
-        m.shards.push_back({dstd::String(dstd::StringView(moved)), 1, 0});
-        dstd::String root = env.dir() + "/set";
-        dftu_utils_test::ok(trace::index::store::write_shard_manifest(root, m));
+        m.shards.push_back({dstd::String(moved.str()), 1, 0});
+        dstd::Path root = env.dir() / "set";
+        dftu_utils_test::ok(
+            trace::index::store::write_shard_manifest(root.str(), m));
         auto got = dftu_utils_test::ok(
             dftu_utils_test::ok(
-                views::ShardedView::from_manifest(dstd::String(root)))
+                views::ShardedView::from_manifest(dstd::String(root.str())))
                 .aggregate(scan_cfg)
                 .get());
 
@@ -430,41 +417,40 @@ TEST_SUITE("ShardedView") {
     TEST_CASE("consolidate_shard_set merges the shards into the root store") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String a = make_x_trace(env, "ga", 30, 20);
-        dstd::String b = make_x_trace(env, "gb", 10, 40);
-        dstd::String c = make_x_trace(env, "gc", 5, 5);
-        const dstd::Vector<dstd::String> files{a, b, c};
+        dstd::Path a = make_x_trace(env, "ga", 30, 20);
+        dstd::Path b = make_x_trace(env, "gb", 10, 40);
+        dstd::Path c = make_x_trace(env, "gc", 5, 5);
+        const dstd::Vector<dstd::Path> files{a, b, c};
 
-        const dstd::String root = env.dir() + "/root/.dftindex";
-        const dstd::Vector<dstd::String> shards =
-            build_shards_under(root, files);
-        auto manifest =
-            dftu_utils_test::ok(trace::index::store::read_shard_manifest(root));
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Vector<dstd::Path> shards = build_shards_under(root, files);
+        auto manifest = dftu_utils_test::ok(
+            trace::index::store::read_shard_manifest(root.str()));
         REQUIRE(manifest.has_value());
         REQUIRE(manifest->shards.size() == 3);
         CHECK(manifest->shards[0].path == "shards/0");
 
         auto configure = by_cat_count_sum;
-        const dstd::String single = env.dir() + "/single/.dftindex";
+        const dstd::Path single = env.dir() / "single" / ".dftindex";
         for (const auto& f : files) build_shard_index(f, {}, single);
         auto expect = canon_rows(dftu_utils_test::ok(
-            configure(view_over_all(files, single)).collect().get()));
+            configure(view_over_all(files, single.str())).collect().get()));
         REQUIRE(expect.size() == 2);
 
-        CHECK(dftu_utils_test::ok(
-                  views::consolidate_shard_set(dstd::String(root))) == 3);
-        CHECK_FALSE(
-            dftu_utils_test::ok(trace::index::store::read_shard_manifest(root))
-                .has_value());
-        CHECK_FALSE(
-            dstd::fs::exists(dftracer::utils::trace::index::shards_dir(root))
-                .value());
-        CHECK(dstd::fs::exists(dftracer::utils::trace::index::store_dir(root))
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root)) == 3);
+        CHECK_FALSE(dftu_utils_test::ok(
+                        trace::index::store::read_shard_manifest(root.str()))
+                        .has_value());
+        CHECK_FALSE(dstd::fs::exists(
+                        dftracer::utils::trace::index::shards_dir(root.str()))
+                        .value());
+        CHECK(dstd::fs::exists(
+                  dftracer::utils::trace::index::store_dir(root.str()))
                   .value());
         CHECK(indexed_files(root, files).size() == 3);
 
         auto got = canon_rows(dftu_utils_test::ok(
-            configure(view_over_all(files, root)).collect().get()));
+            configure(view_over_all(files, root.str())).collect().get()));
         CHECK(got == expect);
     }
 
@@ -473,35 +459,33 @@ TEST_SUITE("ShardedView") {
     TEST_CASE("a failed merge keeps the shards for a retry") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String a = make_x_trace(env, "fa", 30, 20);
-        dstd::String b = make_x_trace(env, "fb", 10, 40);
-        const dstd::Vector<dstd::String> files{a, b};
+        dstd::Path a = make_x_trace(env, "fa", 30, 20);
+        dstd::Path b = make_x_trace(env, "fb", 10, 40);
+        const dstd::Vector<dstd::Path> files{a, b};
 
-        const dstd::String root = env.dir() + "/root/.dftindex";
-        const dstd::Vector<dstd::String> shards =
-            build_shards_under(root, files);
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Vector<dstd::Path> shards = build_shards_under(root, files);
 
         // A regular file where the second shard's store belongs, so listing it
         // fails whatever user the merge runs as.
-        const dstd::String store_b(
-            dftracer::utils::trace::index::store_dir(shards[1]));
-        const dstd::String held = store_b + ".held";
+        const dstd::Path store_b =
+            dftracer::utils::trace::index::store_dir(shards[1]);
+        const dstd::Path held = dftu_utils_test::with_suffix(store_b, ".held");
         REQUIRE(dstd::fs::rename(store_b, held).has_value());
         {
             dftu_utils_test::FileOut ofs(store_b);
             ofs << "not a store";
         }
 
-        CHECK_FALSE(
-            views::consolidate_shard_set(dstd::String(root)).has_value());
-        CHECK(
-            dftu_utils_test::ok(trace::index::store::read_shard_manifest(root))
-                .has_value());
+        CHECK_FALSE(views::consolidate_shard_set(root).has_value());
+        CHECK(dftu_utils_test::ok(
+                  trace::index::store::read_shard_manifest(root.str()))
+                  .has_value());
         CHECK(dstd::fs::exists(shards[0]).value());
         CHECK(dstd::fs::exists(shards[1]).value());
         std::size_t moved = 0;
         for (const auto& entry : dftu_utils_test::list_dir(
-                 dftracer::utils::trace::index::store_dir(root))) {
+                 dftracer::utils::trace::index::store_dir(root.str()))) {
             if (entry.path.view().extension() == ".dfs") ++moved;
         }
         CHECK(moved == 1);
@@ -509,18 +493,16 @@ TEST_SUITE("ShardedView") {
         dstd::fs::remove(store_b).discard();
         REQUIRE(dstd::fs::rename(held, store_b).has_value());
 
-        CHECK(dftu_utils_test::ok(
-                  views::consolidate_shard_set(dstd::String(root))) == 2);
-        CHECK_FALSE(
-            dftu_utils_test::ok(trace::index::store::read_shard_manifest(root))
-                .has_value());
-        CHECK_FALSE(
-            dstd::fs::exists(dftracer::utils::trace::index::shards_dir(root))
-                .value());
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root)) == 2);
+        CHECK_FALSE(dftu_utils_test::ok(
+                        trace::index::store::read_shard_manifest(root.str()))
+                        .has_value());
+        CHECK_FALSE(dstd::fs::exists(
+                        dftracer::utils::trace::index::shards_dir(root.str()))
+                        .value());
         CHECK(indexed_files(root, files).size() == 2);
-        dftu_utils_test::expect_error(
-            views::consolidate_shard_set(dstd::String(root)),
-            dftracer::utils::common::ErrorCode::Io);
+        dftu_utils_test::expect_error(views::consolidate_shard_set(root),
+                                      dftracer::utils::common::ErrorCode::Io);
     }
 
     // No-rescan tier merge: transcode each shard's tier into one consolidated
@@ -530,39 +512,35 @@ TEST_SUITE("ShardedView") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         const ShardPair sp = make_shard_pair(env, "malpha", "mbeta");
-        const dstd::String& a = sp.a;
-        const dstd::String& b = sp.b;
+        const dstd::Path& a = sp.a;
+        const dstd::Path& b = sp.b;
 
-        dstd::String root = env.dir() + "/set";
-        const dstd::String shard_indexes[] = {sp.ia, sp.ib};
-        dftu_utils_test::ok(
-            views::write_shard_set(dstd::String(root), shard_indexes));
+        dstd::Path root = env.dir() / "set";
+        const dstd::Path shard_indexes[] = {sp.ia, sp.ib};
+        dftu_utils_test::ok(views::write_shard_set(root, shard_indexes));
 
         auto configure = by_cat_count_sum;
-        auto sharded = canon_from_manifest(root, configure);
+        auto sharded = canon_from_manifest(root.str(), configure);
         REQUIRE(sharded.size() == 2);
 
-        dstd::String out = env.dir() + "/merged";
-        std::size_t n = dftu_utils_test::ok(
-            views::merge_shard_set(dstd::String(root), dstd::String(out)));
+        dstd::Path out = env.dir() / "merged";
+        std::size_t n = dftu_utils_test::ok(views::merge_shard_set(
+            dstd::String(root.str()), dstd::String(out.str())));
         CHECK(n == 2);
 
         // The tiers arrive in the new root; the shards stay where they are.
-        CHECK(
-            dftu_utils_test::ok(trace::index::store::read_shard_manifest(root))
-                .has_value());
-        CHECK_FALSE(
-            dftu_utils_test::ok(trace::index::store::read_shard_manifest(out))
-                .has_value());
+        CHECK(dftu_utils_test::ok(
+                  trace::index::store::read_shard_manifest(root.str()))
+                  .has_value());
+        CHECK_FALSE(dftu_utils_test::ok(
+                        trace::index::store::read_shard_manifest(out.str()))
+                        .has_value());
 
         dstd::fs::remove(a).discard();
         dstd::fs::remove(b).discard();
-        const dstd::String out_idx =
-            dstd::String(determine_index_path("x", out));
+        dstd::Path out_idx = determine_index_path("x", out);
         auto merged = canon_rows(dftu_utils_test::ok(
-            configure(
-                View::from_files({{dstd::String(a), dstd::String(out_idx)},
-                                  {dstd::String(b), dstd::String(out_idx)}}))
+            configure(View::from_files({{a, out_idx}, {b, out_idx}}))
                 .collect()
                 .get()));
         CHECK(merged == sharded);
@@ -584,40 +562,41 @@ TEST_SUITE("ShardedView") {
     TEST_CASE("from_manifest is an Io error when the manifest is absent") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dftu_utils_test::expect_error(views::ShardedView::from_manifest(
-                                          dstd::String(env.dir() + "/nope")),
-                                      dftracer::utils::common::ErrorCode::Io);
+        dftu_utils_test::expect_error(
+            views::ShardedView::from_manifest(
+                dstd::String((env.dir() / "nope").str())),
+            dftracer::utils::common::ErrorCode::Io);
     }
 
     TEST_CASE("from_manifest rejects a manifest with no or another version") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String root = env.dir() + "/set";
+        dstd::Path root = env.dir() / "set";
         REQUIRE(dstd::fs::create_directories(root).has_value());
 
         {
-            dftu_utils_test::FileOut ofs(root + "/shards.json");
+            dftu_utils_test::FileOut ofs(root / "shards.json");
             ofs << R"({"shards":[]})";
         }
         dftu_utils_test::expect_error(
-            views::ShardedView::from_manifest(dstd::String(root)),
+            views::ShardedView::from_manifest(dstd::String(root.str())),
             dftracer::utils::common::ErrorCode::InvalidArgument);
 
         trace::index::store::IndexShardManifest other;
         other.format_version =
             static_cast<std::uint32_t>(DFTRACER_UTILS_INDEX_FORMAT_VERSION) + 1;
         dftu_utils_test::ok(
-            trace::index::store::write_shard_manifest(root, other));
+            trace::index::store::write_shard_manifest(root.str(), other));
         dftu_utils_test::expect_error(
-            views::ShardedView::from_manifest(dstd::String(root)),
+            views::ShardedView::from_manifest(dstd::String(root.str())),
             dftracer::utils::common::ErrorCode::InvalidArgument);
 
         trace::index::store::IndexShardManifest current;
         current.format_version =
             static_cast<std::uint32_t>(DFTRACER_UTILS_INDEX_FORMAT_VERSION);
         dftu_utils_test::ok(
-            trace::index::store::write_shard_manifest(root, current));
-        CHECK(
-            views::ShardedView::from_manifest(dstd::String(root)).has_value());
+            trace::index::store::write_shard_manifest(root.str(), current));
+        CHECK(views::ShardedView::from_manifest(dstd::String(root.str()))
+                  .has_value());
     }
 }

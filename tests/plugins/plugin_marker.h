@@ -5,6 +5,7 @@
 // something.
 
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <plugins/plugin_load.h>
 #include <unistd.h>
@@ -25,7 +26,7 @@ class Marker {
     Marker(dstd::String pattern, dstd::CStringView env) : env_(env) {
         if (mkdtemp(pattern.data()) == nullptr) return;
         dir_ = std::move(pattern);
-        path_ = dstd::String(dir_) + "/marker";
+        path_ = (dftracer::utils::dstd::PathView(dir_) / "marker").str();
         setenv(env_.c_str(), path_.c_str(), 1);
     }
     Marker(const Marker&) = delete;

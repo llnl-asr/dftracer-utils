@@ -120,9 +120,9 @@ dstd::Vector<dstd::String> comparator_args(dstd::StringView in,
             "--variant",
             dstd::String(in) + "_variant",
             "--baseline-index-dir",
-            dstd::String(idx) + "/baseline",
+            dstd::String((dstd::PathView(idx) / "baseline").str()),
             "--variant-index-dir",
-            dstd::String(idx) + "/variant"};
+            dstd::String((dstd::PathView(idx) / "variant").str())};
 }
 
 dstd::Vector<dstd::String> replay_args(dstd::StringView in, dstd::StringView,
@@ -246,31 +246,36 @@ void check_run(dstd::StringView label, dstd::StringView tool,
 }
 
 void run_tool(const Tool& tool) {
-    const dstd::String binary = dstd::String(DFTRACER_UTILS_TEST_BIN_DIR) +
-                                "/" + "dftracer_" + tool.name;
+    const dstd::Path binary = dstd::PathView(DFTRACER_UTILS_TEST_BIN_DIR) /
+                              (dstd::String("dftracer_") + tool.name);
     REQUIRE_MESSAGE(::access(binary.c_str(), X_OK) == 0,
                     binary << " is not built");
 
     dftu_utils_test::ScopedTestDir dir("input_syscalls_" + tool.name);
-    const dstd::String in = dir.file("in");
+    const dstd::String in = dftu_utils_test::cli_arg(dir.file("in"));
     // The comparator reads one directory per side. Each side gets its own copy
     // of the files, so every input file is read for one side only.
     dstd::Vector<dstd::String> roots{in};
     if (tool.name == "comparator") roots.push_back(in + "_variant");
     dstd::Vector<dstd::String> inputs;
     for (const auto& root : roots) {
-        REQUIRE(dstd::fs::create_directories(root + "/sub").has_value());
+        REQUIRE(dstd::fs::create_directories(dstd::PathView(root) / "sub")
+                    .has_value());
         for (int i = 0; i < 4; ++i)
-            inputs.push_back(root + "/trace_" + dstd::to_string(i) + ".pfw.gz");
-        inputs.push_back(root + "/sub/trace_4.pfw.gz");
+            inputs.push_back(dstd::String(
+                (dstd::PathView(root) /
+                 (dstd::String("trace_") + dstd::to_string(i) + ".pfw.gz"))
+                    .str()));
+        inputs.push_back(dstd::String(
+            (dstd::PathView(root) / "sub" / "trace_4.pfw.gz").str()));
     }
     for (std::size_t i = 0; i < inputs.size(); ++i)
         REQUIRE(!dftu_utils_test::write_gz_trace(
                      inputs[i], make_trace(static_cast<int>(i % 5) + 1, 300))
                      .empty());
 
-    const dstd::String idx = dir.file("idx");
-    const dstd::String out = dir.file("out");
+    const dstd::String idx = dftu_utils_test::cli_arg(dir.file("idx"));
+    const dstd::String out = dftu_utils_test::cli_arg(dir.file("out"));
     REQUIRE(dstd::fs::create_directories(idx).has_value());
     REQUIRE(dstd::fs::create_directories(out).has_value());
     const auto args = tool.args(in, idx, out);
@@ -278,35 +283,38 @@ void run_tool(const Tool& tool) {
     // A view reads line 1 of every input once, to tell a table from a trace.
     const std::size_t probe = tool.name == "view" ? 1 : 0;
     const auto cold =
-        run_once(binary, args, dir.file("cold.log"), roots, inputs);
+        run_once(binary.str(), args, dir.file("cold.log"), roots, inputs);
     check_run("cold", tool.name, cold, inputs,
               (tool.name == "index" ? 1 : 2) + probe, roots.size());
     const auto warm =
-        run_once(binary, args, dir.file("warm.log"), roots, inputs);
+        run_once(binary.str(), args, dir.file("warm.log"), roots, inputs);
     check_run("warm", tool.name, warm, inputs, 1 + probe, roots.size());
 }
 
 }  // namespace
 
 TEST_CASE("a cold index build looks for the schemas folder once per root") {
-    const dstd::String binary =
-        dstd::String(DFTRACER_UTILS_TEST_BIN_DIR) + "/dftracer_index";
+    const dstd::Path binary =
+        dstd::PathView(DFTRACER_UTILS_TEST_BIN_DIR) / "dftracer_index";
     REQUIRE_MESSAGE(::access(binary.c_str(), X_OK) == 0,
-                    binary << " is not built");
+                    binary.str() << " is not built");
     dftu_utils_test::ScopedTestDir dir("input_syscalls_schemas");
-    const dstd::String in = dir.file("in");
-    const dstd::String idx = dir.file("idx");
+    const dstd::String in = dftu_utils_test::cli_arg(dir.file("in"));
+    const dstd::String idx = dftu_utils_test::cli_arg(dir.file("idx"));
     REQUIRE(dstd::fs::create_directories(in).has_value());
     REQUIRE(dstd::fs::create_directories(idx).has_value());
     constexpr int FILES = 24;
     dstd::Vector<dstd::String> inputs;
     for (int i = 0; i < FILES; ++i) {
-        inputs.push_back(in + "/trace_" + dstd::to_string(i) + ".pfw.gz");
+        inputs.push_back(
+            dstd::String((dstd::PathView(in) / (dstd::String("trace_") +
+                                                dstd::to_string(i) + ".pfw.gz"))
+                             .str()));
         REQUIRE(!dftu_utils_test::write_gz_trace(inputs.back(),
                                                  make_trace(i + 1, 50))
                      .empty());
     }
-    const auto run = run_once(binary, index_args(in, idx, {}),
+    const auto run = run_once(binary.str(), index_args(in, idx, {}),
                               dir.file("schemas.log"), {in}, inputs);
     REQUIRE(run.log_found);
     REQUIRE(run.exit_code == 0);
@@ -509,10 +517,10 @@ Shape false_header(std::size_t min_count, std::size_t range) {
 }  // namespace
 
 TEST_CASE("an index build reads each gzip input byte about once") {
-    const dstd::String binary =
-        dstd::String(DFTRACER_UTILS_TEST_BIN_DIR) + "/dftracer_index";
+    const dstd::Path binary =
+        dstd::PathView(DFTRACER_UTILS_TEST_BIN_DIR) / "dftracer_index";
     REQUIRE_MESSAGE(::access(binary.c_str(), X_OK) == 0,
-                    binary << " is not built");
+                    binary.str() << " is not built");
     constexpr std::uint64_t CKPT = std::uint64_t{4} << 20;
     // The size of the ranges the indexer cuts, set to a small one so that the
     // files below have many.
@@ -536,20 +544,21 @@ TEST_CASE("an index build reads each gzip input byte about once") {
     add(single_member(std::size_t{6} << 20), "single");
 
     dftu_utils_test::ScopedTestDir dir("index_input_bytes");
-    const dstd::String in = dir.file("in");
-    const dstd::String idx = dir.file("idx");
+    const dstd::String in = dftu_utils_test::cli_arg(dir.file("in"));
+    const dstd::String idx = dftu_utils_test::cli_arg(dir.file("idx"));
     REQUIRE(dstd::fs::create_directories(in).has_value());
     REQUIRE(dstd::fs::create_directories(idx).has_value());
     dstd::Vector<dstd::String> inputs;
     for (const Shape& s : shapes) {
-        inputs.push_back(in + "/" + s.name + ".pfw.gz");
+        inputs.push_back(dstd::String(
+            (dstd::PathView(in) / (dstd::String(s.name) + ".pfw.gz")).str()));
         write_bytes(inputs.back(), s.bytes);
     }
 
     ::setenv("DFTRACER_UTILS_IO_BACKEND", "threadpool", 1);
     ::setenv("DFTRACER_UTILS_INDEX_RANGE_BYTES", dstd::to_string(RANGE).c_str(),
              1);
-    const auto run = run_once(binary,
+    const auto run = run_once(binary.str(),
                               {"--executor-threads", "4", in, "--index-dir",
                                idx, "--checkpoint-size", dstd::to_string(CKPT)},
                               dir.file("bytes.log"), {in}, inputs);
@@ -701,8 +710,8 @@ TEST_CASE("member ranges cut by bytes index like a pass over scanned members") {
     dftu_utils_test::ScopedTestDir dir("index_member_ranges");
     std::size_t n = 0;
     for (const Shape& s : shapes) {
-        const dstd::String path =
-            dir.file(dstd::fmt<"{}_{}.pfw.gz">(n++, s.name));
+        const dstd::String path = dftu_utils_test::cli_arg(
+            dir.file(dstd::fmt<"{}_{}.pfw.gz">(n++, s.name)));
         write_bytes(path, s.bytes);
         INFO(path);
         const Built scanned = build_artifacts(path, CKPT, 4, true);
@@ -761,8 +770,8 @@ TEST_CASE("unreadable bytes between or inside members lose only those bytes") {
     dftu_utils_test::ScopedTestDir dir("index_member_loss");
     std::size_t n = 0;
     for (const Shape& s : shapes) {
-        const dstd::String path =
-            dir.file(dstd::fmt<"{}_{}.pfw.gz">(n++, s.name));
+        const dstd::String path = dftu_utils_test::cli_arg(
+            dir.file(dstd::fmt<"{}_{}.pfw.gz">(n++, s.name)));
         write_bytes(path, s.bytes);
         INFO(path);
         std::uint64_t lines = 0;
@@ -799,11 +808,12 @@ TEST_CASE("a file shorter than a gzip member indexes like the scanned pass") {
     // A gzip header and nothing else, and text.
     const unsigned char header[10] = {0x1F, 0x8B, 0x08, 0x00, 0x00,
                                       0x00, 0x00, 0x00, 0x00, 0x03};
-    const dstd::String path = dir.file("header.pfw.gz");
+    const dstd::String path =
+        dftu_utils_test::cli_arg(dir.file("header.pfw.gz"));
     write_bytes(path, Bytes(header, header + sizeof header));
     check_same(build_artifacts(path, CKPT, 4, true),
                build_artifacts(path, CKPT, 4, false), "header only");
-    const dstd::String text = dir.file("text.pfw.gz");
+    const dstd::String text = dftu_utils_test::cli_arg(dir.file("text.pfw.gz"));
     write_bytes(text, Bytes{'a', ' ', 'b', '\n'});
     check_same(build_artifacts(text, CKPT, 4, true),
                build_artifacts(text, CKPT, 4, false), "text");
@@ -813,9 +823,9 @@ namespace {
 
 dstd::String run_capture(dstd::StringView tool,
                          dstd::Vector<dstd::String> args) {
-    const dstd::String binary =
-        dstd::String(DFTRACER_UTILS_TEST_BIN_DIR) + "/" + dstd::String(tool);
-    dftu_utils_test::set_test_library_path(binary);
+    const dstd::Path binary =
+        dstd::PathView(DFTRACER_UTILS_TEST_BIN_DIR) / tool;
+    dftu_utils_test::set_test_library_path(binary.str());
     int code = -1;
     const dstd::String out =
         dftu_utils_test::run_process_capture(binary, args, false, &code);
@@ -906,10 +916,10 @@ TEST_CASE("events read back after a damaged member match the index count") {
                 put(file, m);
             }
             dftu_utils_test::ScopedTestDir dir("index_damaged_read");
-            const dstd::String in = dir.file("in");
+            const dstd::String in = dftu_utils_test::cli_arg(dir.file("in"));
             REQUIRE(dstd::fs::create_directories(in).has_value());
-            write_bytes(in + "/damaged.pfw.gz", file);
-            const dstd::String idx = dir.file("idx");
+            write_bytes(dstd::PathView(in) / "damaged.pfw.gz", file);
+            const dstd::String idx = dftu_utils_test::cli_arg(dir.file("idx"));
             const ViewedEvents run = index_then_view(ckpt, idx, in);
             const LineTally tally = tally_json_lines(run.viewed);
             const std::size_t events = tally.events;
@@ -990,10 +1000,10 @@ TEST_CASE("the text before an early break in a member is read back") {
             for (std::size_t i = 0; i < bad * 65535; ++i)
                 kept += damaged.bytes[i] == '\n';
             dftu_utils_test::ScopedTestDir dir("index_early_break");
-            const dstd::String in = dir.file("in");
+            const dstd::String in = dftu_utils_test::cli_arg(dir.file("in"));
             REQUIRE(dstd::fs::create_directories(in).has_value());
-            write_bytes(in + "/early.pfw.gz", file);
-            const dstd::String idx = dir.file("idx");
+            write_bytes(dstd::PathView(in) / "early.pfw.gz", file);
+            const dstd::String idx = dftu_utils_test::cli_arg(dir.file("idx"));
             const ViewedEvents run = index_then_view(ckpt, idx, in);
             const LineTally tally = tally_json_lines(run.viewed);
             const std::size_t events = tally.events;

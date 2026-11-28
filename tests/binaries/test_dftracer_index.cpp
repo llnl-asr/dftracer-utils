@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -68,13 +69,13 @@ TEST_SUITE("DFTracerIndex") {
 
         dftu_utils_test::OneTrace one(100);
 
-        int rc = dftu_utils_test::run_tool(binary, {one.env.dir(), "--force"});
+        int rc = dftu_utils_test::run_tool(
+            binary, {dstd::String(one.env.dir().str()), "--force"});
         CHECK(rc == 0);
 
         CHECK(dstd::fs::exists(
-                  dstd::String(
-                      dftracer::utils::trace::internal::determine_index_path(
-                          one.trace, "")))
+                  dftracer::utils::trace::internal::determine_index_path(
+                      one.trace))
                   .value());
     }
 
@@ -85,17 +86,17 @@ TEST_SUITE("DFTracerIndex") {
         dftu_utils_test::OneTrace one(100);
 
         // Place index files in a separate subdirectory.
-        dstd::String idx_dir = one.env.dir() + "/idx";
+        dstd::Path idx_dir = one.env.dir() / "idx";
         REQUIRE(dstd::fs::create_directories(idx_dir).has_value());
 
         int rc = dftu_utils_test::run_tool(
-            binary, {one.env.dir(), "--force", "--index-dir", idx_dir});
+            binary, {dstd::String(one.env.dir().str()), "--force",
+                     "--index-dir", dftu_utils_test::cli_arg(idx_dir)});
         CHECK(rc == 0);
 
         CHECK(dstd::fs::exists(
-                  dstd::String(
-                      dftracer::utils::trace::internal::determine_index_path(
-                          one.trace, idx_dir)))
+                  dftracer::utils::trace::internal::determine_index_path(
+                      one.trace, idx_dir.str()))
                   .value());
     }
 
@@ -105,21 +106,21 @@ TEST_SUITE("DFTracerIndex") {
 
         dftu_utils_test::OneTrace one(100);
 
-        int rc1 = dftu_utils_test::run_tool(binary, {one.env.dir(), "--force"});
+        int rc1 = dftu_utils_test::run_tool(
+            binary, {dstd::String(one.env.dir().str()), "--force"});
         CHECK(rc1 == 0);
         REQUIRE(dstd::fs::exists(
-                    dstd::String(
-                        dftracer::utils::trace::internal::determine_index_path(
-                            one.trace, "")))
+                    dftracer::utils::trace::internal::determine_index_path(
+                        one.trace))
                     .value());
 
         // Second run with --force must overwrite successfully.
-        int rc2 = dftu_utils_test::run_tool(binary, {one.env.dir(), "--force"});
+        int rc2 = dftu_utils_test::run_tool(
+            binary, {dstd::String(one.env.dir().str()), "--force"});
         CHECK(rc2 == 0);
         CHECK(dstd::fs::exists(
-                  dstd::String(
-                      dftracer::utils::trace::internal::determine_index_path(
-                          one.trace, "")))
+                  dftracer::utils::trace::internal::determine_index_path(
+                      one.trace))
                   .value());
     }
     TEST_CASE("stats share and path budget flags") {
@@ -129,17 +130,18 @@ TEST_SUITE("DFTracerIndex") {
         dftu_utils_test::OneTrace one(100);
 
         CHECK(dftu_utils_test::run_tool(
-                  binary, {one.env.dir(), "--force", "--stats-share", "0.2",
-                           "--path-budget", "5"}) == 0);
+                  binary, {dstd::String(one.env.dir().str()), "--force",
+                           "--stats-share", "0.2", "--path-budget", "5"}) == 0);
         CHECK(dstd::fs::exists(
-                  dstd::String(
-                      dftracer::utils::trace::internal::determine_index_path(
-                          one.trace, "")))
+                  dftracer::utils::trace::internal::determine_index_path(
+                      one.trace))
                   .value());
-        CHECK(dftu_utils_test::run_tool(binary, {one.env.dir(), "--force",
-                                                 "--stats-share", "0"}) != 0);
-        CHECK(dftu_utils_test::run_tool(binary, {one.env.dir(), "--force",
-                                                 "--stats-share", "1.5"}) != 0);
+        CHECK(dftu_utils_test::run_tool(
+                  binary, {dstd::String(one.env.dir().str()), "--force",
+                           "--stats-share", "0"}) != 0);
+        CHECK(dftu_utils_test::run_tool(
+                  binary, {dstd::String(one.env.dir().str()), "--force",
+                           "--stats-share", "1.5"}) != 0);
     }
 
     TEST_CASE("a later run reads the index back and builds only new files") {
@@ -156,7 +158,9 @@ TEST_SUITE("DFTracerIndex") {
                                          std::size_t skipped) {
             int rc = -1;
             const dstd::String out = dftu_utils_test::run_process_capture(
-                binary, dftu_utils_test::span_of<dstd::String>({env.dir()}),
+                binary,
+                dftu_utils_test::span_of<dstd::String>(
+                    {dstd::String(env.dir().str())}),
                 true, &rc);
             INFO(out);
             CHECK(rc == 0);
@@ -186,7 +190,7 @@ TEST_SUITE("DFTracerIndex") {
         const dstd::String out = dftu_utils_test::run_process_capture(
             binary,
             dftu_utils_test::span_of<dstd::String>(
-                {env.dir(), "--read-batch-size", "4"}),
+                {dstd::String(env.dir().str()), "--read-batch-size", "4"}),
             true, &rc);
         INFO(out);
         CHECK(rc != 0);
@@ -205,21 +209,24 @@ TEST_SUITE("DFTracerIndex") {
         trace::index::IndexerOptions o;
         o.aggregation.time_interval_us = 5'000'000;
         dftu_utils_test::ok(
-            dftu_utils_test::ok(trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(f))}, o))
+            dftu_utils_test::ok(
+                trace::index::Indexer::open(
+                    {dstd::String(dstd::StringView(f.str()))}, o))
                 .build());
 
-        const auto index_path = dstd::String(
-            dftracer::utils::trace::internal::determine_index_path(f, ""));
+        const auto index_path =
+            dftracer::utils::trace::internal::determine_index_path(f);
         dftu_utils_test::set_test_library_path(binary);
         int rc = -1;
         const dstd::String out = dftu_utils_test::run_process_capture(
-            binary, dftu_utils_test::span_of<dstd::String>({env.dir()}), true,
-            &rc);
+            binary,
+            dftu_utils_test::span_of<dstd::String>(
+                {dstd::String(env.dir().str())}),
+            true, &rc);
         INFO(out);
         CHECK(rc == 0);
-        CHECK(out.find("Clearing the aggregation tier of " + index_path) !=
-              dstd::String::npos);
+        CHECK(out.find("Clearing the aggregation tier of " +
+                       dstd::String(index_path.str())) != dstd::String::npos);
         CHECK(out.find("Files processed: 1\n") != dstd::String::npos);
 
         trace::index::release_root(index_path);
@@ -240,14 +247,15 @@ TEST_SUITE("DFTracerIndex") {
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        const dstd::String plain = env.dir() + "/plain.pfw.gz";
-        write_plain_pfw(plain);
+        const dstd::Path plain = env.dir() / "plain.pfw.gz";
+        write_plain_pfw(plain.str());
 
         dftu_utils_test::set_test_library_path(binary);
         int rc = 0;
         const dstd::String out = dftu_utils_test::run_process_capture(
             binary,
-            dftu_utils_test::span_of<dstd::String>({env.dir(), "--force"}),
+            dftu_utils_test::span_of<dstd::String>(
+                {dstd::String(env.dir().str()), "--force"}),
             true, &rc);
         CHECK(rc != 0);
         CHECK(out.find("plain.pfw.gz") != dstd::String::npos);
@@ -259,14 +267,13 @@ TEST_SUITE("DFTracerIndex") {
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_index");
 
         dftu_utils_test::OneTrace one(100);
-        write_plain_pfw(one.env.dir() + "/plain.pfw.gz");
+        write_plain_pfw((one.env.dir() / "plain.pfw.gz").str());
 
-        CHECK(dftu_utils_test::run_tool(binary, {one.env.dir(), "--force"}) !=
-              0);
+        CHECK(dftu_utils_test::run_tool(
+                  binary, {dstd::String(one.env.dir().str()), "--force"}) != 0);
         CHECK(dstd::fs::exists(
-                  dstd::String(
-                      dftracer::utils::trace::internal::determine_index_path(
-                          one.trace, "")))
+                  dftracer::utils::trace::internal::determine_index_path(
+                      one.trace))
                   .value());
     }
 }

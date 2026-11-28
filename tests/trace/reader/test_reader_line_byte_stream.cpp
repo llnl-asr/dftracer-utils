@@ -91,8 +91,8 @@ TEST_CASE("LINE_BYTES Stream - Edge Cases") {
     SUBCASE("Chunk boundary at exact line boundary") {
         byte_stream_test::IndexedFile file(100);
 
-        dstd::String txt_file = file.env().dir() + "/uniform.txt";
-        dstd::String gz_file = file.env().dir() + "/uniform.gz";
+        dstd::Path txt_file = file.env().dir() / "uniform.txt";
+        dstd::Path gz_file = file.env().dir() / "uniform.gz";
 
         dftu_utils_test::FileOut f(txt_file);
         for (int i = 1; i <= 100; ++i) {
@@ -100,7 +100,7 @@ TEST_CASE("LINE_BYTES Stream - Edge Cases") {
         }
         f.close();
 
-        compress_file_to_gzip(txt_file, gz_file);
+        compress_file_to_gzip(txt_file.str(), gz_file);
         dstd::fs::remove(txt_file).discard();
 
         file.set_gz_file(gz_file);

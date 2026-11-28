@@ -147,16 +147,15 @@ std::uint64_t cache_max_bytes() {
         DEFAULT_CACHE_MAX_BYTES);
 }
 
-bool CacheStore::exists(dstd::StringView path) {
-    const auto found = dstd::fs::exists(dstd::PathView(store_dir(path)));
+bool CacheStore::exists(dstd::PathView path) {
+    const auto found = dstd::fs::exists(store_dir(path));
     return found.has_value() && *found;
 }
 
-dstd::SharedPtr<CacheStore> CacheStore::open(dstd::StringView path, Mode mode) {
+dstd::SharedPtr<CacheStore> CacheStore::open(dstd::PathView path, Mode mode) {
     const bool writable = mode == Mode::ReadWrite;
     if (writable) {
-        if (!dstd::fs::create_directories(dstd::PathView(path)).has_value())
-            return nullptr;
+        if (!dstd::fs::create_directories(path).has_value()) return nullptr;
     } else if (!exists(path)) {
         return nullptr;
     }
@@ -164,7 +163,7 @@ dstd::SharedPtr<CacheStore> CacheStore::open(dstd::StringView path, Mode mode) {
     {
         CacheRoots& all = cache_roots();
         std::lock_guard<std::mutex> lock(all.mutex);
-        auto held = all.roots.find(path);
+        auto held = all.roots.find(path.str());
         // A folder removed since this process wrote it gets a new writer,
         // so later writes do not land in a data file that is gone.
         if (held != all.roots.end() && !exists(path)) {
@@ -172,16 +171,18 @@ dstd::SharedPtr<CacheStore> CacheStore::open(dstd::StringView path, Mode mode) {
             if (!closed) {
                 const dstd::String text = closed.error().format();
                 DFTRACER_UTILS_LOG_WARN("cache store: close the removed {}: {}",
-                                        path, text);
+                                        path.str(), text);
             }
             all.roots.erase(held);
             held = all.roots.end();
         }
         if (held == all.roots.end()) {
-            const dstd::String dir = store_dir(path);
-            auto opened = store::Store::open(dstd::StringView(dir));
+            const dstd::Path dir = store_dir(path);
+            auto opened = store::Store::open(dir);
             if (!opened) return nullptr;
-            held = all.roots.emplace(path, std::move(*opened)).first;
+            held =
+                all.roots.emplace(dstd::String(path.str()), std::move(*opened))
+                    .first;
         }
         store = held->second;
     }

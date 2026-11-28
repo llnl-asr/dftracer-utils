@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -107,14 +108,14 @@ struct Sample {
 };
 
 struct TempFile {
-    dstd::String dir;
-    dstd::String path;
+    dstd::Path dir;
+    dstd::Path path;
 
     explicit TempFile(dstd::Span<const std::uint8_t> bytes) {
         char tmpl[] = "/tmp/dftu_gzcrc_XXXXXX";
         REQUIRE(::mkdtemp(tmpl) != nullptr);
-        dir = tmpl;
-        path = dstd::fmt<"{}/t.gz">(dir);
+        dir = dstd::Path(dstd::StringView(tmpl));
+        path = dir / "t.gz";
         std::FILE* f = std::fopen(path.c_str(), "wb");
         REQUIRE(f != nullptr);
         REQUIRE(std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size());
@@ -231,12 +232,13 @@ PathResult truncated_decoder(dstd::CStringView path) {
 }
 
 PathResult rechunker(dstd::CStringView path) {
-    const dstd::String out_path = dstd::fmt<"{}.rechunked.gz">(path.view());
+    const dstd::Path out_path{dstd::fmt<"{}.rechunked.gz">(path.c_str())};
     bool ok = true;
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
         CrcWindow window;
-        auto rechunked = co_await fileio::compress::gzip_rechunk_to_members(
-            dstd::String(path), out_path, 1u << 20, 1);
+        auto rechunking = fileio::compress::gzip_rechunk_to_members(
+            dstd::Path(dstd::StringView(path)), out_path, 1u << 20, 1);
+        auto rechunked = co_await rechunking;
         ok = rechunked.has_value();
     });
     if (!ok) return dstd::nullopt;
@@ -288,8 +290,7 @@ TEST_CASE("the control: a stream that verifies the gzip checksum is counted") {
     Sample s;
     TempFile f(s.bytes);
     const auto before = fileio::compress::zlib_checksum_streams_opened();
-    dftu_utils_test::ok_ref(
-        trace::index::detect_file_schema(dstd::String(f.path)));
+    dftu_utils_test::ok_ref(trace::index::detect_file_schema(f.path));
     CHECK(fileio::compress::zlib_checksum_streams_opened() > before);
 }
 

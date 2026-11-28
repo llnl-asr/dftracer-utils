@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/env.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/trace/index/cache/cache_store.h>
@@ -41,11 +42,12 @@ TEST_CASE("index: writes an index and a cache then returns" * doctest::skip()) {
     const auto dir = common::Env::get(TEST_DIR_ENV);
     REQUIRE(dir.has_value());
     const dstd::String root(*dir);
-    const dstd::String trace =
-        dftu_utils_test::write_gz_trace(root + "/t.pfw.gz", trace_text());
+    const dstd::Path trace = dftu_utils_test::write_gz_trace(
+        dstd::PathView(root) / "t.pfw.gz", trace_text());
     REQUIRE(!trace.empty());
-    REQUIRE(dftu_utils_test::build_index(trace, root + "/.dftindex"));
-    auto held = cache::CacheStore::open(root + "/cache",
+    REQUIRE(dftu_utils_test::build_index(trace,
+                                         dstd::PathView(root) / ".dftindex"));
+    auto held = cache::CacheStore::open((dstd::PathView(root) / "cache").str(),
                                         cache::CacheStore::Mode::ReadWrite);
     REQUIRE(held != nullptr);
     const dstd::Pair<dstd::String, dstd::String> entry[] = {{"k", "v"}};

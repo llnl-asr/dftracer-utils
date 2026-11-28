@@ -40,14 +40,14 @@ using trace::index::store::IndexExtension;
 
 struct PendingFile {
     std::size_t file_index;
-    dstd::String file_path;
+    dstd::Path file_path;
     dstd::String logical_path;
     std::uint64_t mtime;
     std::uint64_t size;
 };
 
 struct ResolveGroupInput {
-    dstd::String index_path;
+    dstd::Path index_path;
     dstd::Vector<PendingFile> files;
     bool require_checkpoints;
     bool require_bloom;
@@ -69,7 +69,7 @@ struct ResolveGroupOutput {
     std::uint64_t stored_time_interval_us = 0;
     bool stale_detected = false;
     bool aggregation_stale = false;
-    dstd::String index_path;
+    dstd::Path index_path;
 };
 
 // The file's copy of `ext` was built, and with `params_hash`.
@@ -451,7 +451,7 @@ dstd::Vector<runtime::fs::FoundFile> scanned_entries(
     out.reserve(result.all_files.size());
     for (std::size_t i = 0; i < result.all_files.size(); ++i) {
         runtime::fs::FoundFile entry;
-        entry.path = dstd::Path(result.all_files[i]);
+        entry.path = result.all_files[i];
         entry.size = result.all_file_sizes[i];
         entry.mtime_ns =
             result.all_file_mtimes[i] * runtime::fs::NANOS_PER_SECOND;
@@ -466,7 +466,7 @@ dstd::Vector<runtime::fs::FoundFile> scanned_entries(
     out.reserve(items.size());
     for (const auto& item : items) {
         runtime::fs::FoundFile entry;
-        entry.path = dstd::Path(item.file_path);
+        entry.path = item.file_path;
         entry.size = result.all_file_sizes[item.file_index];
         entry.mtime_ns = result.all_file_mtimes[item.file_index] *
                          runtime::fs::NANOS_PER_SECOND;
@@ -488,10 +488,10 @@ find_input_files(coro::Scope& scope, dstd::PathView directory) {
 }
 
 static ResolveGroupInput make_group_input(const ResolverInput& input,
-                                          dstd::StringView index_path,
+                                          dstd::Path index_path,
                                           dstd::Vector<PendingFile> files) {
     ResolveGroupInput group_input;
-    group_input.index_path = index_path;
+    group_input.index_path = std::move(index_path);
     group_input.files = std::move(files);
     group_input.tail_is_current = input.tail_is_current;
     group_input.require_checkpoints = input.require_checkpoints;
@@ -513,20 +513,19 @@ coro::CoroTask<dstd::Result<ResolverResult>> Resolver::operator()(
         result.all_file_sizes.reserve(input.entries.size());
         result.all_file_mtimes.reserve(input.entries.size());
         for (const auto& entry : input.entries) {
-            result.all_files.push_back(dstd::String(entry.path.str()));
+            result.all_files.push_back(entry.path);
             result.all_file_sizes.push_back(entry.size);
             result.all_file_mtimes.push_back(entry.mtime_seconds());
         }
     } else if (!input.directory.empty()) {
-        auto found =
-            co_await find_input_files(ctx, dstd::PathView(input.directory));
+        auto found = co_await find_input_files(ctx, input.directory);
         if (!found) co_return found.error();
         const dstd::Vector<runtime::fs::FoundFile>& matched = *found;
         result.all_files.reserve(matched.size());
         result.all_file_sizes.reserve(matched.size());
         result.all_file_mtimes.reserve(matched.size());
         for (const auto& entry : matched) {
-            result.all_files.push_back(dstd::String(entry.path.str()));
+            result.all_files.push_back(entry.path);
             result.all_file_sizes.push_back(entry.size);
             result.all_file_mtimes.push_back(entry.mtime_seconds());
         }
@@ -573,9 +572,9 @@ coro::CoroTask<dstd::Result<ResolverResult>> Resolver::operator()(
         auto idx_path =
             trace::internal::determine_index_path(file_path, input.index_dir);
         auto logical = fileio::get_logical_path(file_path);
-        groups[idx_path].push_back(PendingFile{i, file_path, std::move(logical),
-                                               result.all_file_mtimes[i],
-                                               result.all_file_sizes[i]});
+        groups[idx_path.str()].push_back(
+            PendingFile{i, file_path, std::move(logical),
+                        result.all_file_mtimes[i], result.all_file_sizes[i]});
     }
 
     dstd::Vector<ResolveGroupOutput> outputs;
@@ -588,7 +587,7 @@ coro::CoroTask<dstd::Result<ResolverResult>> Resolver::operator()(
 
         for (auto& [idx_path, files] : groups) {
             ResolveGroupInput group_input =
-                make_group_input(input, idx_path, std::move(files));
+                make_group_input(input, dstd::Path(idx_path), std::move(files));
 
             futures.push_back(ctx.spawn_future(
                 [gi = std::move(group_input)]() mutable
@@ -605,7 +604,7 @@ coro::CoroTask<dstd::Result<ResolverResult>> Resolver::operator()(
     } else {
         for (auto& [idx_path, files] : groups) {
             ResolveGroupInput group_input =
-                make_group_input(input, idx_path, std::move(files));
+                make_group_input(input, dstd::Path(idx_path), std::move(files));
 
             auto resolved = resolve_group_sync(std::move(group_input));
             if (!resolved) co_return resolved.error();

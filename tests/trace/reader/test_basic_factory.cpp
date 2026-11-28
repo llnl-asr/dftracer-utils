@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <checkpoint_indexer_helpers.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer_factory.h>
@@ -21,17 +22,17 @@ TEST_CASE("Factory Pattern - Basic GZIP functionality") {
     TestEnvironment env(100, Format::Gzip);
     REQUIRE(env.is_valid());
 
-    dstd::String gz_file = env.create_test_file();
+    dstd::Path gz_file = env.create_test_file();
     REQUIRE(!gz_file.empty());
 
-    dstd::String idx_file = env.get_index_path(gz_file);
-    dstd::String db_root = dstd::String(determine_index_path(gz_file, ""));
+    dstd::Path idx_file = env.get_index_path(gz_file);
+    dstd::Path db_root = determine_index_path(gz_file);
 
     SUBCASE("CheckpointIndexerFactory creates valid indexer") {
         auto indexer =
             dftu_utils_test::create_indexer(gz_file, idx_file, 1024 * 1024);
         REQUIRE(indexer != nullptr);
-        CHECK(dstd::StringView(indexer->archive_path()) == gz_file);
+        CHECK(dstd::StringView(indexer->archive_path()) == gz_file.str());
         CHECK(dstd::StringView(indexer->index_path()) == db_root);
     }
 
@@ -42,7 +43,7 @@ TEST_CASE("Factory Pattern - Basic GZIP functionality") {
         auto reader = dftu_utils_test::ok(ReaderFactory::create(indexer));
         REQUIRE(reader != nullptr);
         CHECK(reader->is_valid());
-        CHECK(dstd::StringView(reader->archive_path()) == gz_file);
+        CHECK(dstd::StringView(reader->archive_path()) == gz_file.str());
         CHECK(dstd::StringView(reader->index_path()) == db_root);
     }
 
@@ -63,10 +64,10 @@ TEST_CASE("Basic Reading Operations") {
     TestEnvironment env(50, Format::Gzip);
     REQUIRE(env.is_valid());
 
-    dstd::String gz_file = env.create_test_file();
+    dstd::Path gz_file = env.create_test_file();
     REQUIRE(!gz_file.empty());
 
-    dstd::String idx_file = env.get_index_path(gz_file);
+    dstd::Path idx_file = env.get_index_path(gz_file);
 
     auto indexer =
         built_indexer_helpers::built_indexer(gz_file, idx_file, 512 * 1024);

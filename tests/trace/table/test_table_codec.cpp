@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
@@ -193,11 +194,11 @@ bool same_frame(const DataFrame& a, const DataFrame& b) {
     return true;
 }
 
-void write_text(dstd::StringView path, dstd::StringView text) {
+void write_text(dstd::PathView path, dstd::StringView text) {
     REQUIRE(dstd::fs::write_file(path, text));
 }
 
-auto write_list_table(dstd::StringView path, dstd::StringView name, Series list,
+auto write_list_table(dstd::PathView path, dstd::StringView name, Series list,
                       int header_rows) {
     DataFrame frame;
     frame.names.push_back(dstd::SharedString(name));
@@ -208,10 +209,11 @@ auto write_list_table(dstd::StringView path, dstd::StringView name, Series list,
     WriteOptions options;
     options.raw_columns = raw;
     options.compress = false;
-    return write_table(frame, path, header_json(header_rows, fields), options);
+    return write_table(frame, dstd::Path(path),
+                       header_json(header_rows, fields), options);
 }
 
-void write_gzip_members(dstd::StringView path, dstd::StringView text,
+void write_gzip_members(dstd::PathView path, dstd::StringView text,
                         std::size_t member_bytes) {
     write_text(path, table_helpers::gzip_members(text, member_bytes));
 }
@@ -303,8 +305,8 @@ TEST_SUITE("trace::table codec") {
         TestEnvironment env(0);
         auto sample = sample_frame();
         for (const bool compress : {false, true}) {
-            const dstd::String path =
-                env.dir() + (compress ? "/a.pfw.gz" : "/a.pfw");
+            const dstd::Path path =
+                env.dir() / (compress ? "a.pfw.gz" : "a.pfw");
             auto opts = plain_options();
             opts.compress = compress;
             REQUIRE(write_table(sample.frame, path, sample.header, opts));
@@ -322,10 +324,10 @@ TEST_SUITE("trace::table codec") {
     TEST_CASE("null, NaN and infinity stay apart in one float column") {
         TestEnvironment env(0);
         auto sample = sample_frame();
-        const dstd::String path = env.dir() + "/f.pfw";
-        REQUIRE(
-            write_table(sample.frame, path, sample.header, plain_options()));
-        auto back = dftu_utils_test::ok(read_table(path));
+        const dstd::Path path = env.dir() / "f.pfw";
+        REQUIRE(write_table(sample.frame, path.str(), sample.header,
+                            plain_options()));
+        auto back = dftu_utils_test::ok(read_table(path.str()));
         const Series& f = back.frame.columns[2];
         CHECK_FALSE(f.is_null(1));
         CHECK(std::isnan(f.values<double>()[1]));
@@ -338,9 +340,9 @@ TEST_SUITE("trace::table codec") {
     TEST_CASE("the file lines are DFTracer records with integer ph") {
         TestEnvironment env(0);
         auto sample = sample_frame();
-        const dstd::String path = env.dir() + "/l.pfw";
-        REQUIRE(
-            write_table(sample.frame, path, sample.header, plain_options()));
+        const dstd::Path path = env.dir() / "l.pfw";
+        REQUIRE(write_table(sample.frame, path.str(), sample.header,
+                            plain_options()));
         const dstd::String text = read_text(path);
         json::Document doc;
         std::size_t line_no = 0;
@@ -372,9 +374,9 @@ TEST_SUITE("trace::table codec") {
         const dstd::String fields[] = {field_json("a", "int64"),
                                        field_json("s", "object")};
         const dstd::String header = header_json(0, fields);
-        const dstd::String path = env.dir() + "/e.pfw.gz";
-        REQUIRE(write_table(frame, path, header));
-        auto back = dftu_utils_test::ok(read_table(path));
+        const dstd::Path path = env.dir() / "e.pfw.gz";
+        REQUIRE(write_table(frame, path.str(), header));
+        auto back = dftu_utils_test::ok(read_table(path.str()));
         CHECK(back.frame.num_columns() == 2);
         CHECK(back.frame.num_rows() == 0);
         CHECK(back.frame.columns[0].type() == TypeId::Int64);
@@ -384,16 +386,16 @@ TEST_SUITE("trace::table codec") {
     TEST_CASE("single member, many members and members cut mid line agree") {
         TestEnvironment env(0);
         auto sample = sample_frame();
-        const dstd::String plain = env.dir() + "/p.pfw";
-        REQUIRE(
-            write_table(sample.frame, plain, sample.header, plain_options()));
+        const dstd::Path plain = env.dir() / "p.pfw";
+        REQUIRE(write_table(sample.frame, plain.str(), sample.header,
+                            plain_options()));
         const dstd::String text = read_text(plain);
-        auto want = dftu_utils_test::ok(read_table(plain));
+        auto want = dftu_utils_test::ok(read_table(plain.str()));
         for (const std::size_t member : {text.size(), std::size_t{200},
                                          std::size_t{97}, std::size_t{16}}) {
-            const dstd::String path = env.dir() + "/m.pfw.gz";
-            write_gzip_members(path, text, member);
-            auto got = dftu_utils_test::ok(read_table(path));
+            const dstd::Path path = env.dir() / "m.pfw.gz";
+            write_gzip_members(path.str(), text, member);
+            auto got = dftu_utils_test::ok(read_table(path.str()));
             CHECK(same_frame(want.frame, got.frame));
             CHECK_FALSE(got.inflated_in_order);
             CHECK(got.members_in_parallel >= 1);
@@ -404,11 +406,11 @@ TEST_SUITE("trace::table codec") {
     TEST_CASE("a gzip header mark inside a member sends the file in order") {
         TestEnvironment env(0);
         auto sample = sample_frame();
-        const dstd::String plain = env.dir() + "/p.pfw";
-        REQUIRE(
-            write_table(sample.frame, plain, sample.header, plain_options()));
+        const dstd::Path plain = env.dir() / "p.pfw";
+        REQUIRE(write_table(sample.frame, plain.str(), sample.header,
+                            plain_options()));
         const dstd::String text = read_text(plain);
-        auto want = dftu_utils_test::ok(read_table(plain));
+        auto want = dftu_utils_test::ok(read_table(plain.str()));
         const dstd::String one = table_helpers::gzip_members(text, text.size());
         // An extra field holding a whole gzip header puts a false member start
         // in the file.
@@ -417,9 +419,9 @@ TEST_SUITE("trace::table codec") {
         forged.append(one.data() + 4, 6);
         forged.append("\x0a\x00\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03", 12);
         forged.append(one.data() + 10, one.size() - 10);
-        const dstd::String path = env.dir() + "/forged.pfw.gz";
-        write_text(path, forged);
-        auto got = dftu_utils_test::ok(read_table(path));
+        const dstd::Path path = env.dir() / "forged.pfw.gz";
+        write_text(path.str(), forged);
+        auto got = dftu_utils_test::ok(read_table(path.str()));
         CHECK(got.inflated_in_order);
         CHECK(same_frame(want.frame, got.frame));
     }
@@ -427,41 +429,41 @@ TEST_SUITE("trace::table codec") {
     TEST_CASE("corrupt gzip data is refused") {
         TestEnvironment env(0);
         auto sample = sample_frame();
-        const dstd::String plain = env.dir() + "/p.pfw";
-        REQUIRE(
-            write_table(sample.frame, plain, sample.header, plain_options()));
+        const dstd::Path plain = env.dir() / "p.pfw";
+        REQUIRE(write_table(sample.frame, plain.str(), sample.header,
+                            plain_options()));
         const dstd::String good =
             table_helpers::gzip_members(read_text(plain), 1 << 20);
-        const dstd::String path = env.dir() + "/bad.pfw.gz";
+        const dstd::Path path = env.dir() / "bad.pfw.gz";
 
         dstd::String crc = good;
         crc[crc.size() - 8] = static_cast<char>(crc[crc.size() - 8] ^ 0x55);
-        write_text(path, crc);
-        auto bad_crc = read_table(path);
+        write_text(path.str(), crc);
+        auto bad_crc = read_table(path.str());
         REQUIRE_FALSE(bad_crc.has_value());
         CHECK(code_of(bad_crc.error()) == common::ErrorCode::Compression);
 
-        write_text(path, good + "trailing garbage");
-        auto trailing = read_table(path);
+        write_text(path.str(), good + "trailing garbage");
+        auto trailing = read_table(path.str());
         REQUIRE_FALSE(trailing.has_value());
         CHECK(code_of(trailing.error()) == common::ErrorCode::Compression);
 
-        write_text(path, good.substr(0, good.size() / 2));
-        CHECK_FALSE(read_table(path).has_value());
+        write_text(path.str(), good.substr(0, good.size() / 2));
+        CHECK_FALSE(read_table(path.str()).has_value());
     }
 
     TEST_CASE("a forged size in a gzip trailer cannot make a huge allocation") {
         TestEnvironment env(0);
         auto sample = sample_frame();
-        const dstd::String plain = env.dir() + "/p.pfw";
-        REQUIRE(
-            write_table(sample.frame, plain, sample.header, plain_options()));
+        const dstd::Path plain = env.dir() / "p.pfw";
+        REQUIRE(write_table(sample.frame, plain.str(), sample.header,
+                            plain_options()));
         dstd::String forged =
             table_helpers::gzip_members(read_text(plain), 1 << 20);
         for (std::size_t i = 1; i <= 4; ++i) forged[forged.size() - i] = '\xff';
-        const dstd::String path = env.dir() + "/isize.pfw.gz";
-        write_text(path, forged);
-        auto r = read_table(path);
+        const dstd::Path path = env.dir() / "isize.pfw.gz";
+        write_text(path.str(), forged);
+        auto r = read_table(path.str());
         REQUIRE_FALSE(r.has_value());
         CHECK(code_of(r.error()) == common::ErrorCode::Compression);
     }
@@ -469,25 +471,25 @@ TEST_SUITE("trace::table codec") {
     TEST_CASE("CRLF line ends read like LF") {
         TestEnvironment env(0);
         auto sample = sample_frame();
-        const dstd::String plain = env.dir() + "/p.pfw";
-        REQUIRE(
-            write_table(sample.frame, plain, sample.header, plain_options()));
+        const dstd::Path plain = env.dir() / "p.pfw";
+        REQUIRE(write_table(sample.frame, plain.str(), sample.header,
+                            plain_options()));
         const dstd::String text = read_text(plain);
         dstd::String crlf;
         for (const char c : text) {
             if (c == '\n') crlf += '\r';
             crlf += c;
         }
-        const dstd::String path = env.dir() + "/crlf.pfw";
-        write_text(path, crlf);
-        auto got = dftu_utils_test::ok(read_table(path));
-        auto want = dftu_utils_test::ok(read_table(plain));
+        const dstd::Path path = env.dir() / "crlf.pfw";
+        write_text(path.str(), crlf);
+        auto got = dftu_utils_test::ok(read_table(path.str()));
+        auto want = dftu_utils_test::ok(read_table(plain.str()));
         CHECK(same_frame(want.frame, got.frame));
     }
 
     TEST_CASE("a token that is not JSON is never a null") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/tok.pfw";
+        const dstd::Path path = env.dir() / "tok.pfw";
         const char* const dtypes[] = {"Float64", "Int64",  "UInt64",
                                       "boolean", "string", "object"};
         const char* const tokens[] = {"NaN",  "Infinity", "nan",
@@ -501,35 +503,35 @@ TEST_SUITE("trace::table codec") {
                 text += "{\"args\":{\"x\":";
                 text += token;
                 text += "}}\n";
-                write_text(path, text);
-                CHECK_FALSE(read_table(path).has_value());
+                write_text(path.str(), text);
+                CHECK_FALSE(read_table(path.str()).has_value());
             }
         }
         const dstd::String raw_field[] = {
             field_json("x", "object", "\"elem\":\"list\"")};
         dstd::String text = header_line(header_json(1, raw_field));
         text += "{\"args\":{\"x\":NaN}}\n";
-        write_text(path, text);
-        CHECK_FALSE(read_table(path).has_value());
+        write_text(path.str(), text);
+        CHECK_FALSE(read_table(path.str()).has_value());
     }
 
     TEST_CASE("the string NaN is a string, a float and not an integer") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/nan.pfw";
+        const dstd::Path path = env.dir() / "nan.pfw";
         const dstd::String ints[] = {field_json("x", "Int64")};
-        write_text(path, header_line(header_json(1, ints)) +
-                             "{\"args\":{\"x\":\"NaN\"}}\n");
-        CHECK_FALSE(read_table(path).has_value());
+        write_text(path.str(), header_line(header_json(1, ints)) +
+                                   "{\"args\":{\"x\":\"NaN\"}}\n");
+        CHECK_FALSE(read_table(path.str()).has_value());
         const dstd::String strs[] = {field_json("x", "string")};
-        write_text(path, header_line(header_json(1, strs)) +
-                             "{\"args\":{\"x\":\"NaN\"}}\n");
-        auto s = dftu_utils_test::ok(read_table(path));
+        write_text(path.str(), header_line(header_json(1, strs)) +
+                                   "{\"args\":{\"x\":\"NaN\"}}\n");
+        auto s = dftu_utils_test::ok(read_table(path.str()));
         CHECK(s.frame.columns[0].null_count() == 0);
         CHECK(s.frame.columns[0].string_at(0) == "NaN");
         const dstd::String floats[] = {field_json("x", "Float64")};
-        write_text(path, header_line(header_json(1, floats)) +
-                             "{\"args\":{\"x\":\"NaN\"}}\n");
-        auto f = dftu_utils_test::ok(read_table(path));
+        write_text(path.str(), header_line(header_json(1, floats)) +
+                                   "{\"args\":{\"x\":\"NaN\"}}\n");
+        auto f = dftu_utils_test::ok(read_table(path.str()));
         CHECK(f.frame.columns[0].null_count() == 0);
         CHECK(std::isnan(f.frame.columns[0].values<double>()[0]));
     }
@@ -560,12 +562,12 @@ TEST_SUITE("trace::table codec") {
                                        field_json("b", "float64"),
                                        field_json("s", "object")};
         const dstd::String header = header_json(n, fields);
-        const dstd::String path = env.dir() + "/big.pfw.gz";
+        const dstd::Path path = env.dir() / "big.pfw.gz";
         WriteOptions opts;
         opts.member_size = 64 * 1024;
-        REQUIRE(write_table(frame, path, header, opts));
-        auto one = dftu_utils_test::ok(read_table(path, {.parts = 1}));
-        auto many = dftu_utils_test::ok(read_table(path, {.parts = 7}));
+        REQUIRE(write_table(frame, path.str(), header, opts));
+        auto one = dftu_utils_test::ok(read_table(path.str(), {.parts = 1}));
+        auto many = dftu_utils_test::ok(read_table(path.str(), {.parts = 7}));
         CHECK(many.members_in_parallel > 1);
         CHECK_FALSE(many.inflated_in_order);
         CHECK(same_frame(frame, one.frame));
@@ -583,9 +585,9 @@ TEST_SUITE("trace::table codec") {
         dstd::String text = header_line(args);
         text += "{\"ph\": 3, \"args\": {\"x\": 1, \"y\": null}}\n";
         text += "{\"args\":{\"y\":\"-Infinity\",\"x\":-2}}";
-        const dstd::String path = env.dir() + "/tol.pfw";
-        write_text(path, text);
-        auto t = dftu_utils_test::ok(read_table(path));
+        const dstd::Path path = env.dir() / "tol.pfw";
+        write_text(path.str(), text);
+        auto t = dftu_utils_test::ok(read_table(path.str()));
         CHECK(t.frame.num_rows() == 2);
         CHECK(t.frame.columns[0].values<std::int64_t>()[1] == -2);
         CHECK(t.frame.columns[1].is_null(0));
@@ -603,9 +605,9 @@ TEST_SUITE("trace::table codec") {
         dstd::String text = header_line(header_json(2, fields));
         text += "{\"args\":{\"cs\":\"b\",\"ci\":3,\"cf\":2.5}}\n";
         text += "{\"args\":{\"cs\":null,\"ci\":4,\"cf\":null}}\n";
-        const dstd::String path = env.dir() + "/cat.pfw";
-        write_text(path, text);
-        auto t = dftu_utils_test::ok(read_table(path));
+        const dstd::Path path = env.dir() / "cat.pfw";
+        write_text(path.str(), text);
+        auto t = dftu_utils_test::ok(read_table(path.str()));
         CHECK(t.frame.columns[0].type() == TypeId::String);
         CHECK(t.frame.columns[0].string_at(0) == "b");
         CHECK(t.frame.columns[0].is_null(1));
@@ -675,14 +677,14 @@ TEST_SUITE("trace::table codec") {
         };
         for (const Case& c : cases) {
             CAPTURE(dstd::StringView(c.name));
-            const dstd::String path = env.dir() + "/bad.pfw";
-            write_text(path, c.text);
-            auto r = read_table(path);
+            const dstd::Path path = env.dir() / "bad.pfw";
+            write_text(path.str(), c.text);
+            auto r = read_table(path.str());
             REQUIRE_FALSE(r.has_value());
             CHECK(code_of(r.error()) == c.code);
             CHECK_FALSE(r.error().message().empty());
         }
-        auto missing = read_table(env.dir() + "/missing.pfw");
+        auto missing = read_table((env.dir() / "missing.pfw").str());
         REQUIRE_FALSE(missing.has_value());
     }
 
@@ -692,10 +694,10 @@ TEST_SUITE("trace::table codec") {
         const dstd::String row1 = "{\"args\":{\"x\":1}}\n";
         for (const char* version : {"\"1.0\"", "1"}) {
             CAPTURE(dstd::StringView(version));
-            const dstd::String path = env.dir() + "/ok.pfw";
-            write_text(path,
+            const dstd::Path path = env.dir() / "ok.pfw";
+            write_text(path.str(),
                        header_line(header_json(1, fields, version)) + row1);
-            auto r = read_table(path);
+            auto r = read_table(path.str());
             REQUIRE(r.has_value());
             CHECK(r->frame.num_rows() == 1);
         }
@@ -707,9 +709,9 @@ TEST_SUITE("trace::table codec") {
         const dstd::String text = header_line(header_json(2, fields)) +
                                   "{\"args\":{\"x\":1}}\n\n  \n"
                                   "{\"args\":{\"x\":2}}\n\n";
-        const dstd::String path = env.dir() + "/blank.pfw";
-        write_text(path, text);
-        auto t = dftu_utils_test::ok(read_table(path));
+        const dstd::Path path = env.dir() / "blank.pfw";
+        write_text(path.str(), text);
+        auto t = dftu_utils_test::ok(read_table(path.str()));
         CHECK(t.frame.num_rows() == 2);
         CHECK(t.frame.columns[0].values<std::int64_t>()[1] == 2);
     }
@@ -719,17 +721,17 @@ TEST_SUITE("trace::table codec") {
         const dstd::String small[] = {field_json("x", "int8")};
         dstd::String text =
             header_line(header_json(1, small)) + "{\"args\":{\"x\":200}}\n";
-        const dstd::String path = env.dir() + "/w.pfw";
-        write_text(path, text);
-        CHECK_FALSE(read_table(path).has_value());
+        const dstd::Path path = env.dir() / "w.pfw";
+        write_text(path.str(), text);
+        CHECK_FALSE(read_table(path.str()).has_value());
         const dstd::String uns[] = {field_json("x", "uint64")};
         text = header_line(header_json(1, uns)) + "{\"args\":{\"x\":-1}}\n";
-        write_text(path, text);
-        CHECK_FALSE(read_table(path).has_value());
+        write_text(path.str(), text);
+        CHECK_FALSE(read_table(path.str()).has_value());
         text = header_line(header_json(1, uns)) +
                "{\"args\":{\"x\":18446744073709551615}}\n";
-        write_text(path, text);
-        auto ok_read = dftu_utils_test::ok(read_table(path));
+        write_text(path.str(), text);
+        auto ok_read = dftu_utils_test::ok(read_table(path.str()));
         CHECK(ok_read.frame.columns[0].values<std::uint64_t>()[0] == U64_MAX);
     }
 
@@ -741,9 +743,10 @@ TEST_SUITE("trace::table codec") {
         Series child = Series::strings(items, item_valid);
         const std::int32_t offsets[] = {0, 2, 2, 4};
         Series list = Series::list(offsets, std::move(child));
-        const dstd::String path = env.dir() + "/list.pfw";
-        dftu_utils_test::ok(write_list_table(path, "tags", std::move(list), 3));
-        auto t = dftu_utils_test::ok(read_table(path));
+        const dstd::Path path = env.dir() / "list.pfw";
+        dftu_utils_test::ok(
+            write_list_table(path.str(), "tags", std::move(list), 3));
+        auto t = dftu_utils_test::ok(read_table(path.str()));
         const Series& back = t.frame.columns[0];
         CHECK(back.string_at(0) == "[\"a\",\"b\"]");
         CHECK(back.string_at(1) == "[]");
@@ -756,8 +759,8 @@ TEST_SUITE("trace::table codec") {
         Series child = Series::flat_f64(items, 2);
         const std::int32_t offsets[] = {0, 2};
         Series list = Series::list(offsets, std::move(child));
-        const dstd::String path = env.dir() + "/nan_list.pfw";
-        auto written = write_list_table(path, "xs", std::move(list), 1);
+        const dstd::Path path = env.dir() / "nan_list.pfw";
+        auto written = write_list_table(path.str(), "xs", std::move(list), 1);
         REQUIRE_FALSE(written.has_value());
         CHECK(code_of(written.error()) == common::ErrorCode::InvalidArgument);
     }
@@ -770,9 +773,10 @@ TEST_SUITE("trace::table codec") {
         REQUIRE(child.encoding() == dataframe::Encoding::Dictionary);
         const std::int32_t offsets[] = {0, 2, 3};
         Series list = Series::list(offsets, std::move(child));
-        const dstd::String path = env.dir() + "/dict_list.pfw";
-        dftu_utils_test::ok(write_list_table(path, "tags", std::move(list), 2));
-        auto t = dftu_utils_test::ok(read_table(path));
+        const dstd::Path path = env.dir() / "dict_list.pfw";
+        dftu_utils_test::ok(
+            write_list_table(path.str(), "tags", std::move(list), 2));
+        auto t = dftu_utils_test::ok(read_table(path.str()));
         const Series& back = t.frame.columns[0];
         CHECK(back.string_at(0) == "[\"x\",\"y\"]");
         CHECK(back.string_at(1) == "[\"x\"]");
@@ -781,20 +785,20 @@ TEST_SUITE("trace::table codec") {
     TEST_CASE("the writer checks the header against the frame") {
         TestEnvironment env(0);
         auto sample = sample_frame();
-        const dstd::String path = env.dir() + "/h.pfw";
+        const dstd::Path path = env.dir() / "h.pfw";
         const dstd::String fields[] = {field_json("i64", "Int64")};
-        auto few = write_table(sample.frame, path, header_json(6, fields),
+        auto few = write_table(sample.frame, path.str(), header_json(6, fields),
                                plain_options());
         REQUIRE_FALSE(few.has_value());
         CHECK(code_of(few.error()) == common::ErrorCode::InvalidArgument);
-        auto rows = write_table(sample.frame, path, header_json(5, {}),
+        auto rows = write_table(sample.frame, path.str(), header_json(5, {}),
                                 plain_options());
         REQUIRE_FALSE(rows.has_value());
         CHECK(code_of(rows.error()) == common::ErrorCode::InvalidArgument);
         const dstd::StringView unknown[] = {"nope"};
         WriteOptions bad = plain_options();
         bad.raw_columns = unknown;
-        auto raw = write_table(sample.frame, path, sample.header, bad);
+        auto raw = write_table(sample.frame, path.str(), sample.header, bad);
         REQUIRE_FALSE(raw.has_value());
         CHECK(code_of(raw.error()) == common::ErrorCode::InvalidArgument);
     }
@@ -802,7 +806,7 @@ TEST_SUITE("trace::table codec") {
     TEST_CASE("the writer refuses a dtype the column cannot carry") {
         TestEnvironment env(0);
         auto sample = sample_frame();
-        const dstd::String path = env.dir() + "/d.pfw";
+        const dstd::Path path = env.dir() / "d.pfw";
         const auto with_dtype = [&](std::size_t at, dstd::StringView dtype,
                                     dstd::StringView extra = {}) {
             dstd::String fields[] = {
@@ -815,7 +819,7 @@ TEST_SUITE("trace::table codec") {
             static const char* const names[] = {"i64", "u64", "f64",
                                                 "b",   "s",   "raw"};
             fields[at] = field_json(names[at], dtype, extra);
-            return write_table(sample.frame, path, header_json(6, fields),
+            return write_table(sample.frame, path.str(), header_json(6, fields),
                                plain_options());
         };
         CHECK_FALSE(with_dtype(0, "float64").has_value());
@@ -835,7 +839,7 @@ TEST_SUITE("trace::table codec") {
 
     TEST_CASE("the writer refuses an empty or multi-line raw cell and header") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/r.pfw";
+        const dstd::Path path = env.dir() / "r.pfw";
         const dstd::String fields[] = {
             field_json("raw", "object", "\"elem\":\"list\"")};
         const dstd::StringView bad_cells[] = {"", "[1,\n2]"};
@@ -844,7 +848,7 @@ TEST_SUITE("trace::table codec") {
             DataFrame frame;
             frame.names.push_back(dstd::SharedString("raw"));
             frame.columns.push_back(Series::strings(cells));
-            auto r = write_table(frame, path, header_json(2, fields),
+            auto r = write_table(frame, path.str(), header_json(2, fields),
                                  plain_options());
             REQUIRE_FALSE(r.has_value());
             CHECK(code_of(r.error()) == common::ErrorCode::InvalidArgument);
@@ -852,7 +856,7 @@ TEST_SUITE("trace::table codec") {
         auto sample = sample_frame();
         dstd::String header = sample.header;
         header.insert(header.size() - 1, "\n");
-        auto r = write_table(sample.frame, path, header, plain_options());
+        auto r = write_table(sample.frame, path.str(), header, plain_options());
         REQUIRE_FALSE(r.has_value());
         CHECK(code_of(r.error()) == common::ErrorCode::InvalidArgument);
     }
@@ -865,14 +869,14 @@ TEST_SUITE("trace::table codec") {
         DataFrame frame;
         frame.names.push_back(dstd::SharedString("v"));
         frame.columns.push_back(int32_lists(rows));
-        const dstd::String path = env.dir() + "/typed.pfw";
+        const dstd::Path path = env.dir() / "typed.pfw";
         WriteOptions options;
         options.compress = false;
-        dftu_utils_test::ok(
-            write_table(frame, path, list_header("v", "int32", 4), options));
+        dftu_utils_test::ok(write_table(frame, path.str(),
+                                        list_header("v", "int32", 4), options));
         const dstd::String text = read_text(path);
         CHECK(text.find("\"elem_dtype\":\"int32\"") != dstd::String::npos);
-        auto t = dftu_utils_test::ok(read_table(path));
+        auto t = dftu_utils_test::ok(read_table(path.str()));
         const Series& back = t.frame.columns[0];
         REQUIRE(back.type() == TypeId::List);
         CHECK(back.child(0).type() == TypeId::Int32);
@@ -899,16 +903,16 @@ TEST_SUITE("trace::table codec") {
         DataFrame frame;
         frame.names.push_back(dstd::SharedString("v"));
         frame.columns.push_back(int32_lists(rows));
-        const dstd::String path = env.dir() + "/many.pfw.gz";
+        const dstd::Path path = env.dir() / "many.pfw.gz";
         WriteOptions options;
         options.member_size = 512;
-        dftu_utils_test::ok(
-            write_table(frame, path, list_header("v", "int32", 200), options));
+        dftu_utils_test::ok(write_table(
+            frame, path.str(), list_header("v", "int32", 200), options));
         for (const std::size_t parts :
              {std::size_t{1}, std::size_t{3}, std::size_t{16}}) {
             ReadOptions read;
             read.parts = parts;
-            auto t = dftu_utils_test::ok(read_table(path, read));
+            auto t = dftu_utils_test::ok(read_table(path.str(), read));
             CHECK(read_int32_lists(t.frame.columns[0]) == rows);
         }
     }
@@ -950,12 +954,12 @@ TEST_SUITE("trace::table codec") {
                        "\"elem\":\"list\",\"elem_dtype\":\"float32\""),
             field_json("u", "object",
                        "\"elem\":\"list\",\"elem_dtype\":\"uint8\"")};
-        const dstd::String path = env.dir() + "/kinds.pfw";
+        const dstd::Path path = env.dir() / "kinds.pfw";
         WriteOptions options;
         options.compress = false;
         dftu_utils_test::ok(write_table(
-            frame, path, header_json(3, fields, "\"1.0\""), options));
-        auto t = dftu_utils_test::ok(read_table(path));
+            frame, path.str(), header_json(3, fields, "\"1.0\""), options));
+        auto t = dftu_utils_test::ok(read_table(path.str()));
         const TypeId want[] = {TypeId::String, TypeId::Bool, TypeId::Float32,
                                TypeId::Uint8};
         for (std::size_t c = 0; c < 4; ++c) {
@@ -981,11 +985,11 @@ TEST_SUITE("trace::table codec") {
         TestEnvironment env(0);
         const dstd::String fields[] = {
             field_json("v", "object", "\"elem\":\"list\"")};
-        const dstd::String path = env.dir() + "/old.pfw";
-        write_text(path, header_line(header_json(2, fields, "\"1.0\"")) +
-                             "{\"args\":{\"v\":[1,2]}}\n"
-                             "{\"args\":{\"v\":null}}\n");
-        auto t = dftu_utils_test::ok(read_table(path));
+        const dstd::Path path = env.dir() / "old.pfw";
+        write_text(path.str(), header_line(header_json(2, fields, "\"1.0\"")) +
+                                   "{\"args\":{\"v\":[1,2]}}\n"
+                                   "{\"args\":{\"v\":null}}\n");
+        auto t = dftu_utils_test::ok(read_table(path.str()));
         REQUIRE(t.frame.columns[0].type() == TypeId::String);
         CHECK(t.frame.columns[0].string_at(0) == "[1,2]");
         CHECK(t.frame.columns[0].is_null(1));
@@ -993,15 +997,15 @@ TEST_SUITE("trace::table codec") {
 
     TEST_CASE("the reader refuses a typed list cell that does not fit") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/bad.pfw";
+        const dstd::Path path = env.dir() / "bad.pfw";
         const auto read_cell = [&](dstd::StringView dtype,
                                    dstd::StringView cell) {
             dstd::String text = header_line(list_header("v", dtype, 1));
             text += "{\"args\":{\"v\":";
             text += cell;
             text += "}}\n";
-            write_text(path, text);
-            return read_table(path);
+            write_text(path.str(), text);
+            return read_table(path.str());
         };
         CHECK(read_cell("int8", "[1,2]").has_value());
         CHECK_FALSE(read_cell("int8", "[200]").has_value());
@@ -1020,7 +1024,7 @@ TEST_SUITE("trace::table codec") {
     TEST_CASE(
         "a malformed list cell is an error that names the row and field") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/malformed.pfw";
+        const dstd::Path path = env.dir() / "malformed.pfw";
         const struct {
             const char* dtype;
             const char* cell;
@@ -1041,8 +1045,8 @@ TEST_SUITE("trace::table codec") {
             text += "{\"args\":{\"v\":[]}}\n{\"args\":{\"v\":";
             text += c.cell;
             text += "}}\n";
-            write_text(path, text);
-            auto r = read_table(path);
+            write_text(path.str(), text);
+            auto r = read_table(path.str());
             REQUIRE_FALSE(r.has_value());
             CHECK(code_of(r.error()) == common::ErrorCode::Parse);
             const dstd::StringView why(r.error().c_str());
@@ -1051,23 +1055,24 @@ TEST_SUITE("trace::table codec") {
         }
         dstd::String ok = header_line(list_header("v", "uint64", 1));
         ok += "{\"args\":{\"v\":[0,10]}}\n";
-        write_text(path, ok);
-        CHECK(read_table(path).has_value());
+        write_text(path.str(), ok);
+        CHECK(read_table(path.str()).has_value());
     }
 
     TEST_CASE(
         "an elem_dtype that is present must be a valid list element name") {
         TestEnvironment env(0);
-        const dstd::String path = env.dir() + "/inv.pfw";
+        const dstd::Path path = env.dir() / "inv.pfw";
         const char* values[] = {"34", "null", "\"\"", "\"int33\"", "true"};
         for (const char* value : values) {
             CAPTURE(dstd::StringView(value));
             const dstd::String fields[] = {field_json(
                 "v", "object",
                 dstd::fmt<"\"elem\":\"list\",\"elem_dtype\":{}">(value))};
-            write_text(path, header_line(header_json(1, fields, "\"1.0\"")) +
-                                 "{\"args\":{\"v\":[1]}}\n");
-            auto r = read_table(path);
+            write_text(path.str(),
+                       header_line(header_json(1, fields, "\"1.0\"")) +
+                           "{\"args\":{\"v\":[1]}}\n");
+            auto r = read_table(path.str());
             REQUIRE_FALSE(r.has_value());
             CHECK(code_of(r.error()) == common::ErrorCode::Parse);
             CHECK(dstd::StringView(r.error().c_str()).find("elem_dtype") !=
@@ -1079,9 +1084,10 @@ TEST_SUITE("trace::table codec") {
                        "\"elem\":\"set\",\"elem_dtype\":\"int32\"")};
         for (const dstd::String& field : not_list) {
             const dstd::String fields[] = {field};
-            write_text(path, header_line(header_json(1, fields, "\"1.0\"")) +
-                                 "{\"args\":{\"v\":[1]}}\n");
-            auto r = read_table(path);
+            write_text(path.str(),
+                       header_line(header_json(1, fields, "\"1.0\"")) +
+                           "{\"args\":{\"v\":[1]}}\n");
+            auto r = read_table(path.str());
             REQUIRE_FALSE(r.has_value());
             CHECK(dstd::StringView(r.error().c_str()).find("not a list") !=
                   dstd::StringView::npos);
@@ -1094,20 +1100,21 @@ TEST_SUITE("trace::table codec") {
         DataFrame frame;
         frame.names.push_back(dstd::SharedString("v"));
         frame.columns.push_back(int32_lists(rows));
-        const dstd::String path = env.dir() + "/m.pfw";
+        const dstd::Path path = env.dir() / "m.pfw";
         WriteOptions options;
         options.compress = false;
-        CHECK(write_table(frame, path, list_header("v", "int32", 1), options)
+        CHECK(write_table(frame, path.str(), list_header("v", "int32", 1),
+                          options)
                   .has_value());
-        auto wide =
-            write_table(frame, path, list_header("v", "int64", 1), options);
+        auto wide = write_table(frame, path.str(), list_header("v", "int64", 1),
+                                options);
         REQUIRE_FALSE(wide.has_value());
         CHECK(code_of(wide.error()) == common::ErrorCode::InvalidArgument);
         DataFrame flat;
         flat.names.push_back(dstd::SharedString("v"));
         flat.columns.push_back(Series::flat(TypeId::Int32, nullptr, 0));
         CHECK_FALSE(
-            write_table(flat, path, list_header("v", "int32", 0), options)
+            write_table(flat, path.str(), list_header("v", "int32", 0), options)
                 .has_value());
     }
 

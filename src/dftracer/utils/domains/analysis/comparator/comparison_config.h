@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DOMAINS_ANALYSIS_COMPARATOR_COMPARISON_CONFIG_H
 
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -73,16 +74,16 @@ struct ComparisonNode {
 /// to propagate defaults down the node tree.
 struct ComparisonConfig {
     /// Baseline trace file or directory path.
-    dstd::String baseline;
+    dstd::Path baseline;
     /// Variant trace file or directory path.
-    dstd::String variant;
+    dstd::Path variant;
     /// Default settings inherited by all nodes.
     ComparisonDefaults defaults;
     /// Hierarchical comparison tree (top-level nodes).
     dstd::Vector<ComparisonNode> nodes;
 
     /// Output file paths (CLI only, detect format by extension).
-    dstd::Vector<dstd::String> output_paths;
+    dstd::Vector<dstd::Path> output_paths;
     /// Output format: "table" or "json".
     dstd::String format = "table";
     /// Disable ANSI color in table output.
@@ -94,28 +95,28 @@ struct ComparisonConfig {
     /// Checkpoint size for index building (0 = default).
     std::size_t checkpoint_size = 0;
     /// Directory for baseline `.dftindex` store (empty = co-located).
-    dstd::String baseline_index_dir;
+    dstd::Path baseline_index_dir;
     /// Directory for variant `.dftindex` store (empty = co-located).
-    dstd::String variant_index_dir;
+    dstd::Path variant_index_dir;
     /// Force rebuild of existing indexes.
     bool force_rebuild = false;
 
     /// Parse a JSON config file. Returns nullopt and sets @p error on
     /// failure.
-    static dstd::Optional<ComparisonConfig> from_json_file(
-        dstd::StringView path, dstd::String& error);
+    static dstd::Optional<ComparisonConfig> from_json_file(dstd::PathView path,
+                                                           dstd::String& error);
 
     /// Build config from CLI arguments (quick mode without JSON).
     /// Creates a single root node with the given query and group-by.
-    static ComparisonConfig from_cli(dstd::String baseline,
-                                     dstd::String variant, dstd::String query,
+    static ComparisonConfig from_cli(dstd::Path baseline, dstd::Path variant,
+                                     dstd::String query,
                                      dstd::StringView group_by_str);
 
     /// Build a preset comparison config. Returns nullopt for unknown presets.
     /// Supported presets: "dlio".
     static dstd::Optional<ComparisonConfig> from_preset(dstd::StringView preset,
-                                                        dstd::String baseline,
-                                                        dstd::String variant);
+                                                        dstd::Path baseline,
+                                                        dstd::Path variant);
 
     /// Resolve inheritance: compose queries and propagate defaults
     /// down the node tree. Must be called before using the config.

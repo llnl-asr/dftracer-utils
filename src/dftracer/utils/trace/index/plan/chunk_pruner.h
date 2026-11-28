@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -26,9 +27,9 @@ using duql::Query;
 /// the index at `index_path` and taking its own. The caller keeps it alive for
 /// the whole query, so many files pruned against one index share one.
 struct ChunkPrunerInput {
-    dstd::String index_path;  ///< Path to the `.dftindex` store.
-    dstd::String file_path;   ///< Path to trace file.
-    Query query;              ///< Query to evaluate for pruning.
+    dstd::Path index_path;  ///< Path to the `.dftindex` store.
+    dstd::Path file_path;   ///< Path to trace file.
+    Query query;            ///< Query to evaluate for pruning.
     const trace::index::Snapshot* snapshot = nullptr;  ///< Borrowed.
 };
 
@@ -44,12 +45,12 @@ struct ChunkPrunerOutput {
 /// Input for pruning many files that share one `.dftindex` store with one
 /// snapshot.
 struct ChunkPrunerBatchItem {
-    dstd::String file_path;
+    dstd::Path file_path;
     Query query;
 };
 
 struct ChunkPrunerBatchInput {
-    dstd::String index_path;
+    dstd::Path index_path;
     dstd::Vector<ChunkPrunerBatchItem> items;
     const trace::index::Snapshot* snapshot = nullptr;  ///< Borrowed, as above.
 };
@@ -85,7 +86,7 @@ struct ChunkExplanation {
 /// Explains the pruning of `file_path` for `query`. An error when the index
 /// cannot be read or holds corrupt evidence, as @ref ChunkPruner returns one.
 dstd::Result<ChunkExplanation> explain_file_chunks(
-    const trace::index::Snapshot& snapshot, dstd::StringView file_path,
+    const trace::index::Snapshot& snapshot, dstd::PathView file_path,
     const Query& query);
 
 /// Chunk pruner over the index's pruning kinds (bloom, postings, counts,

@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
@@ -22,7 +23,7 @@ using namespace dftracer::utils::trace::index::extensions;
 //   1: name={open,close}, cat={POSIX}
 //   2: name={train}, cat={compute}
 //   3: name={forward}, cat={compute,ai_framework}
-static void populate_test_idx(dstd::CStringView index_path,
+static void populate_test_idx(dstd::PathView index_path,
                               dstd::CStringView file_path) {
     auto index = dftu_utils_test::open_test_index(index_path);
     auto writer = dftu_utils_test::register_test_file(
@@ -94,17 +95,17 @@ static void populate_test_idx(dstd::CStringView index_path,
 }
 
 struct PlannerIndex {
-    dstd::String dir;
-    dstd::String index_path;
-    dstd::String file_path;
+    dstd::Path dir;
+    dstd::Path index_path;
+    dstd::Path file_path;
 };
 
 static PlannerIndex make_planner_index(dstd::StringView name, bool populate) {
     PlannerIndex pi;
-    pi.dir = dstd::String(dftu_utils_test::make_unique_test_path(name).str());
+    pi.dir = dftu_utils_test::make_unique_test_path(name);
     REQUIRE(dstd::fs::create_directories(pi.dir).has_value());
-    pi.index_path = pi.dir + "/test.pfw.gz.idx";
-    pi.file_path = "/fake/test.pfw.gz";
+    pi.index_path = (dstd::PathView(pi.dir) / "test.pfw.gz.idx").str();
+    pi.file_path = dstd::Path("/fake/test.pfw.gz");
     if (populate) populate_test_idx(pi.index_path, pi.file_path);
     return pi;
 }
@@ -114,8 +115,8 @@ static auto run_planner(const ViewDefinition& view, const PlannerIndex& pi,
                         std::size_t checkpoint_count) {
     ViewPlannerInput input;
     input.with_view(view)
-        .with_file_path(dstd::String(pi.file_path))
-        .with_index_path(dstd::String(pi.index_path))
+        .with_file_path(dstd::Path(pi.file_path))
+        .with_index_path(dstd::Path(pi.index_path))
         .with_uncompressed_size(uncompressed_size)
         .with_checkpoint_count(checkpoint_count);
     ViewPlannerUtility builder;
@@ -201,8 +202,8 @@ TEST_SUITE("ViewPlannerUtility") {
 
         ViewPlannerInput input;
         input.with_view(view)
-            .with_file_path("/fake/file.pfw.gz")
-            .with_index_path("")  // No bloom index
+            .with_file_path(dstd::Path("/fake/file.pfw.gz"))
+            .with_index_path(dstd::Path(""))  // No bloom index
             .with_uncompressed_size(30000)
             .with_checkpoint_count(3);
 
@@ -223,8 +224,8 @@ TEST_SUITE("ViewPlannerUtility") {
 
         ViewPlannerInput input;
         input.with_view(view)
-            .with_file_path("/fake/file.pfw.gz")
-            .with_index_path("")
+            .with_file_path(dstd::Path("/fake/file.pfw.gz"))
+            .with_index_path(dstd::Path(""))
             .with_uncompressed_size(10000)
             .with_checkpoint_count(0);
 

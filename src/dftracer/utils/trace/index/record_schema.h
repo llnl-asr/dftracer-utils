@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -213,7 +214,7 @@ dstd::Result<dstd::String> schemas_json();
 /// load_schemas on `<index_dir>/schemas` for the index at `index_path`
 /// (`<index_dir>/.dftindex`), when that directory exists. The errors of
 /// load_schemas.
-dstd::Result<void> load_index_schemas(dstd::StringView index_path);
+dstd::Result<void> load_index_schemas(dstd::PathView index_path);
 
 /// Share of the records a schema judges that it must match to be chosen.
 inline constexpr double SCHEMA_MATCH_SHARE = 0.9;
@@ -259,12 +260,12 @@ dstd::Result<SchemaDetection> explain_schema(
 /// plain), up to SCHEMA_SAMPLE_LINES records; the last line needs no
 /// newline. Cached per process by path, modification time, size and the
 /// registered schemas. An Io error when the file cannot be read.
-dstd::Result<SchemaDetection> explain_file_schema(dstd::CStringView file_path);
+dstd::Result<SchemaDetection> explain_file_schema(dstd::PathView file_path);
 
 /// The same over an open file of `size` bytes modified at `mtime_ns`
 /// nanoseconds since the epoch, read at offsets. `file` stays open and owned
 /// by the caller.
-dstd::Result<SchemaDetection> explain_file_schema(dstd::CStringView file_path,
+dstd::Result<SchemaDetection> explain_file_schema(dstd::PathView file_path,
                                                   const dstd::File& file,
                                                   std::uint64_t size,
                                                   std::int64_t mtime_ns);
@@ -278,13 +279,13 @@ dstd::Result<const RecordSchema*> detect_schema(
     dstd::Span<const dstd::StringView> lines);
 
 /// explain_file_schema(file_path).chosen.
-dstd::Result<const RecordSchema*> detect_file_schema(
-    dstd::CStringView file_path);
+dstd::Result<const RecordSchema*> detect_file_schema(dstd::PathView file_path);
 
 /// explain_file_schema(file_path, file, size, mtime_ns).chosen.
-dstd::Result<const RecordSchema*> detect_file_schema(
-    dstd::CStringView file_path, const dstd::File& file, std::uint64_t size,
-    std::int64_t mtime_ns);
+dstd::Result<const RecordSchema*> detect_file_schema(dstd::PathView file_path,
+                                                     const dstd::File& file,
+                                                     std::uint64_t size,
+                                                     std::int64_t mtime_ns);
 
 }  // namespace dftracer::utils::trace::index
 

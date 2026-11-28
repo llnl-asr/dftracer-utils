@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/value_hash.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/build/chunk_indexer.h>
@@ -21,18 +22,17 @@ static dstd::Pair<dstd::String, std::size_t> gzip_plain_trace(
     dstd::String plain_path) {
     std::size_t uncompressed_size = dstd::fs::file_size(plain_path).value();
     dstd::String gz_path = plain_path + ".gz";
-    dftu_utils_test::compress_file_to_gzip(dstd::String(plain_path),
-                                           dstd::String(gz_path));
+    dftu_utils_test::compress_file_to_gzip(dstd::String(plain_path), gz_path);
     dstd::fs::remove(plain_path).discard();
     return {gz_path, uncompressed_size};
 }
 
-static ChunkIndexerInput make_input(dstd::StringView path,
+static ChunkIndexerInput make_input(dstd::PathView path,
                                     std::size_t uncompressed_size,
                                     const ChunkIndexerConfig& config) {
     ChunkIndexerInput input;
-    input.with_file_path(path)
-        .with_index_path("")
+    input.with_file_path(dstd::Path(path))
+        .with_index_path(dstd::Path(""))
         .with_checkpoint_size(uncompressed_size)
         .with_checkpoint_idx(0)
         .with_byte_range(0, uncompressed_size)
@@ -75,8 +75,8 @@ static void check_bloom_present(const ChunkIndexerOutput& output,
 // Helper to create a test trace file (plain text), then compress to gzip.
 // Returns the .gz path and the uncompressed size.
 static dstd::Pair<dstd::String, std::size_t> create_test_trace_gz(
-    dstd::CStringView dir, int event_count) {
-    dstd::String plain_path = dstd::String(dir) + "/test_index.trace";
+    dstd::PathView dir, int event_count) {
+    dstd::Path plain_path = dir / "test_index.trace";
     {
         dftu_utils_test::FileOut ofs(plain_path);
 
@@ -108,13 +108,13 @@ static dstd::Pair<dstd::String, std::size_t> create_test_trace_gz(
         ofs.close();
     }
 
-    return gzip_plain_trace(plain_path);
+    return gzip_plain_trace(dstd::String(plain_path.str()));
 }
 
 TEST_SUITE("ChunkIndexer") {
     TEST_CASE("ChunkIndexer - Process trace with metadata and events") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_chunk_indexer").str());
+        dstd::Path test_dir =
+            dftu_utils_test::make_unique_test_path("test_chunk_indexer");
         REQUIRE(dstd::fs::create_directories(test_dir).has_value());
 
         auto [trace_file, uncompressed_size] =
@@ -160,9 +160,8 @@ TEST_SUITE("ChunkIndexer") {
     }
 
     TEST_CASE("ChunkIndexer - Extra dimensions with nested keys") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_chunk_indexer_extra")
-                .str());
+        dstd::Path test_dir =
+            dftu_utils_test::make_unique_test_path("test_chunk_indexer_extra");
         REQUIRE(dstd::fs::create_directories(test_dir).has_value());
 
         auto [trace_file, uncompressed_size] =
@@ -197,12 +196,11 @@ TEST_SUITE("ChunkIndexer") {
     }
 
     TEST_CASE("ChunkIndexer - Events missing some fields") {
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_chunk_indexer_missing")
-                .str());
+        dstd::Path test_dir = dftu_utils_test::make_unique_test_path(
+            "test_chunk_indexer_missing");
         REQUIRE(dstd::fs::create_directories(test_dir).has_value());
 
-        dstd::String plain_path = test_dir + "/test_sparse.trace";
+        dstd::Path plain_path = dstd::PathView(test_dir) / "test_sparse.trace";
         {
             dftu_utils_test::FileOut ofs(plain_path);
             // Event without fhash (not all events are I/O)
@@ -214,7 +212,8 @@ TEST_SUITE("ChunkIndexer") {
             ofs.close();
         }
 
-        auto [gz_path, uncompressed_size] = gzip_plain_trace(plain_path);
+        auto [gz_path, uncompressed_size] =
+            gzip_plain_trace(dstd::String(plain_path.str()));
 
         ChunkIndexerConfig config;
         config.expected_entries_per_chunk = 100;
@@ -236,8 +235,8 @@ TEST_SUITE("ChunkIndexer") {
         dstd::fs::create_directories(test_dir).discard();
         ChunkIndexerConfig config;
         ChunkIndexerInput input;
-        input.with_file_path(test_dir + "/absent.pfw.gz")
-            .with_index_path("")
+        input.with_file_path((dstd::PathView(test_dir) / "absent.pfw.gz").str())
+            .with_index_path(dstd::Path(""))
             .with_checkpoint_size(1024)
             .with_checkpoint_idx(0)
             .with_byte_range(0, 1024)
@@ -269,9 +268,9 @@ TEST_SUITE("ChunkIndexer") {
 }
 
 TEST_CASE("corrupt_index_message names every index directory") {
-    dstd::Set<dstd::String> roots;
-    roots.insert(dstd::String("/idx/a"));
-    roots.insert(dstd::String("/idx/b"));
+    dstd::Set<dstd::Path> roots;
+    roots.insert(dstd::Path("/idx/a"));
+    roots.insert(dstd::Path("/idx/b"));
     CHECK(corrupt_index_message(roots, "bad page", false) ==
           "the index at /idx/a, /idx/b is corrupt (bad page); delete that "
           "directory and build the index again");

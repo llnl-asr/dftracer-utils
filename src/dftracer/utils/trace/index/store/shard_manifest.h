@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_INDEX_STORE_SHARD_MANIFEST_H
 
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -43,23 +44,23 @@ dstd::Result<IndexShardManifest> parse_manifest(dstd::StringView json);
 /// Writes a temporary file beside it and renames it into place so a concurrent
 /// reader never observes a partial manifest. Returns an Io error on I/O
 /// failure. The manifest's `format_version` must be set.
-dstd::Result<void> write_shard_manifest(dstd::StringView root,
+dstd::Result<void> write_shard_manifest(dstd::PathView root,
                                         const IndexShardManifest& manifest);
 
 /// Read the root's `shards.json`. Returns dstd::nullopt when the file is
 /// absent; returns an Io or Parse error when it exists but cannot be read or
 /// parsed.
 dstd::Result<dstd::Optional<IndexShardManifest>> read_shard_manifest(
-    dstd::StringView root);
+    dstd::PathView root);
 
 /// True when the root holds a `shards.json`: the shards of a build are waiting
 /// to be merged.
-bool has_shard_manifest(dstd::StringView root);
+bool has_shard_manifest(dstd::PathView root);
 
 /// Resolve the index root under `target` that holds a manifest, else empty.
 /// Accepts the root itself or the directory its `.dftindex` sits in, so a tool
 /// autodetects a shard set by pointing at the trace directory.
-dstd::String resolve_shard_set_root(dstd::StringView target);
+dstd::Path resolve_shard_set_root(dstd::PathView target);
 
 }  // namespace dftracer::utils::trace::index::store
 

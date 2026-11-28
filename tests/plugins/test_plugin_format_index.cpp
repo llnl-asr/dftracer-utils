@@ -68,9 +68,10 @@ constexpr std::int64_t CHUNK_ROWS = 4;
 // for the whole run, so the counters stay readable after ~Plugins drops the
 // host's reference.
 template <class Fn>
-Fn plugin_symbol(dstd::CStringView path, dstd::CStringView symbol) {
+Fn plugin_symbol(dstd::PathView path, dstd::CStringView symbol) {
     static dstd::Vector<void*> handles;
-    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* handle =
+        dlopen(dstd::String(path.str()).c_str(), RTLD_NOW | RTLD_LOCAL);
     REQUIRE(handle != nullptr);
     handles.push_back(handle);
     auto fn = reinterpret_cast<Fn>(dlsym(handle, symbol.c_str()));
@@ -102,10 +103,10 @@ struct Scratch : plugin_test::Scratch {
 
 // `rows` rows from id `first`, as the rows format reads them: a magic line,
 // then `<id> n<id>`. `offsets` gets the byte offset of each row's line.
-dstd::String write_rows(dstd::StringView dir, dstd::StringView name,
-                        std::int64_t first, std::int64_t rows,
-                        dstd::StringView magic = "CHK1",
-                        dstd::Vector<std::uint64_t>* offsets = nullptr) {
+dstd::Path write_rows(dstd::PathView dir, dstd::StringView name,
+                      std::int64_t first, std::int64_t rows,
+                      dstd::StringView magic = "CHK1",
+                      dstd::Vector<std::uint64_t>* offsets = nullptr) {
     dstd::String text(magic);
     text.push_back('\n');
     for (std::int64_t i = 0; i < rows; ++i) {
@@ -113,14 +114,14 @@ dstd::String write_rows(dstd::StringView dir, dstd::StringView name,
         const std::int64_t id = first + i;
         text += dstd::to_string(id) + " n" + dstd::to_string(id) + "\n";
     }
-    const dstd::String path = dstd::String(dir) + "/" + dstd::String(name);
-    REQUIRE(dstd::fs::write_file(dstd::PathView(path), text).has_value());
+    const dstd::Path path = dir / name;
+    REQUIRE(dstd::fs::write_file(path, text).has_value());
     return path;
 }
 
 IndexerOptions options_in(const Scratch& s) {
     IndexerOptions o;
-    o.index_dir = s.index;
+    o.index_dir = dstd::Path(s.index);
     return o;
 }
 
@@ -135,7 +136,7 @@ trace::index::Snapshot snapshot_of(const trace::index::IndexStatus& status) {
 }
 
 trace::index::store::FormatRecord record_of(
-    const trace::index::Snapshot& snapshot, dstd::StringView path) {
+    const trace::index::Snapshot& snapshot, dstd::PathView path) {
     const auto file = snapshot.file(fileio::get_logical_path(path));
     REQUIRE(file.has_value());
     auto record =
@@ -196,15 +197,15 @@ TEST_CASE("the indexer indexes a plugin-format file, a granule per chunk") {
     Scratch s;
     auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
     dstd::Vector<std::uint64_t> offsets;
-    const dstd::String path =
+    const dstd::Path path =
         write_rows(s.data, "a.rows", 1, 16, "CHK1", &offsets);
-    auto ix = open_indexer({path}, options_in(s));
+    auto ix = open_indexer({dstd::String(path.str())}, options_in(s));
 
     const auto built = build_all(ix, 1);
     CHECK(built.indexed == 1);
 
     const auto snapshot = snapshot_of(built);
-    const auto record = record_of(snapshot, path);
+    const auto record = record_of(snapshot, path.str());
     CHECK(record.format == "chunked_format.rows");
     CHECK(record.feeder == trace::index::store::FeederKind::Column);
     CHECK(record.chunk_count == 4);
@@ -214,7 +215,7 @@ TEST_CASE("the indexer indexes a plugin-format file, a granule per chunk") {
         CHECK(record.tokens[static_cast<std::size_t>(c)] ==
               offsets[static_cast<std::size_t>(c * CHUNK_ROWS)]);
 
-    const auto file = snapshot.file(fileio::get_logical_path(path));
+    const auto file = snapshot.file(fileio::get_logical_path(path.str()));
     REQUIRE(file.has_value());
     for (auto ext : {trace::index::store::IndexExtension::Zonemap,
                      trace::index::store::IndexExtension::Bloom,
@@ -238,8 +239,8 @@ TEST_CASE("a filter skips the chunks the index rules out, rows unchanged") {
     Scratch s;
     Scratch none;
     auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-    const dstd::String path = write_rows(s.data, "a.rows", 1, 16);
-    auto ix = open_indexer({path}, options_in(s));
+    const dstd::Path path = write_rows(s.data, "a.rows", 1, 16);
+    auto ix = open_indexer({dstd::String(path.str())}, options_in(s));
     dftu_utils_test::ok(ix.build());
 
     struct Case {
@@ -273,7 +274,7 @@ TEST_CASE("a filter skips the chunks the index rules out, rows unchanged") {
         CAPTURE(c.what);
         reset_counters(CHUNKED_FORMAT_PLUGIN_PATH);
         const DataFrame indexed =
-            run(LazyFrame::scan_file(path, s.index).filter(c.filter));
+            run(LazyFrame::scan_file(path.str(), s.index).filter(c.filter));
         CHECK(show(scanned_chunks(CHUNKED_FORMAT_PLUGIN_PATH)) ==
               show(c.chunks));
         CHECK(show(ids_of(indexed)) == show(c.rows));
@@ -282,40 +283,41 @@ TEST_CASE("a filter skips the chunks the index rules out, rows unchanged") {
         // rows are the same.
         reset_counters(CHUNKED_FORMAT_PLUGIN_PATH);
         const DataFrame whole =
-            run(LazyFrame::scan_file(path, none.index).filter(c.filter));
+            run(LazyFrame::scan_file(path.str(), none.index).filter(c.filter));
         CHECK(show(scanned_chunks(CHUNKED_FORMAT_PLUGIN_PATH)) ==
               show(all_chunks));
         CHECK(show(ids_of(whole)) == show(c.rows));
     }
 
     reset_counters(CHUNKED_FORMAT_PLUGIN_PATH);
-    CHECK(run(LazyFrame::scan_file(path, s.index)).num_rows() == 16);
+    CHECK(run(LazyFrame::scan_file(path.str(), s.index)).num_rows() == 16);
     CHECK(show(scanned_chunks(CHUNKED_FORMAT_PLUGIN_PATH)) == show(all_chunks));
 }
 
 TEST_CASE("a changed file is indexed again and no other file is touched") {
     Scratch s;
     auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-    const dstd::String a = write_rows(s.data, "a.rows", 1, 16);
-    const dstd::String b = write_rows(s.data, "b.rows", 101, 8);
-    auto ix = open_indexer({a, b}, options_in(s));
+    const dstd::Path a = write_rows(s.data, "a.rows", 1, 16);
+    const dstd::Path b = write_rows(s.data, "b.rows", 101, 8);
+    auto ix = open_indexer({dstd::String(a.str()), dstd::String(b.str())},
+                           options_in(s));
     const auto first = dftu_utils_test::ok(ix.build());
     CHECK(first.ready.size() == 2);
-    const auto b_before = record_of(snapshot_of(first), b);
+    const auto b_before = record_of(snapshot_of(first), b.str());
 
     // Two more chunks of rows: the size changes, whatever the mtime does.
     write_rows(s.data, "a.rows", 1, 24);
     const auto stale = dftu_utils_test::ok(ix.status());
     REQUIRE(stale.needs_work.size() == 1);
-    CHECK(stale.needs_work[0] == a);
+    CHECK(stale.needs_work[0] == a.str());
     REQUIRE(stale.ready.size() == 1);
-    CHECK(stale.ready[0] == b);
+    CHECK(stale.ready[0] == b.str());
 
     // The stale index is not used: every chunk is read, and the new rows are
     // there.
     reset_counters(CHUNKED_FORMAT_PLUGIN_PATH);
-    const DataFrame rows =
-        run(LazyFrame::scan_file(a, s.index).filter(cmp_i64(CmpOp::Gt, 0, 20)));
+    const DataFrame rows = run(LazyFrame::scan_file(a.str(), s.index)
+                                   .filter(cmp_i64(CmpOp::Gt, 0, 20)));
     CHECK(scanned_chunks(CHUNKED_FORMAT_PLUGIN_PATH) ==
           dstd::Vector<std::int64_t>{0, 1, 2, 3, 4, 5});
     CHECK(show(ids_of(rows)) == show(iota(21, 24)));
@@ -327,14 +329,14 @@ TEST_CASE("a changed file is indexed again and no other file is touched") {
     CHECK(opened_files(CHUNKED_FORMAT_PLUGIN_PATH) == 1);
 
     const auto snapshot = snapshot_of(rebuilt);
-    CHECK(record_of(snapshot, a).chunk_count == 6);
-    const auto b_after = record_of(snapshot, b);
+    CHECK(record_of(snapshot, a.str()).chunk_count == 6);
+    const auto b_after = record_of(snapshot, b.str());
     CHECK(b_after.tokens == b_before.tokens);
     CHECK(b_after.params_hash == b_before.params_hash);
 
     reset_counters(CHUNKED_FORMAT_PLUGIN_PATH);
-    const DataFrame skipped =
-        run(LazyFrame::scan_file(a, s.index).filter(cmp_i64(CmpOp::Gt, 0, 20)));
+    const DataFrame skipped = run(LazyFrame::scan_file(a.str(), s.index)
+                                      .filter(cmp_i64(CmpOp::Gt, 0, 20)));
     CHECK(scanned_chunks(CHUNKED_FORMAT_PLUGIN_PATH) ==
           dstd::Vector<std::int64_t>{5});
     CHECK(show(ids_of(skipped)) == show(iota(21, 24)));
@@ -342,17 +344,17 @@ TEST_CASE("a changed file is indexed again and no other file is touched") {
 
 TEST_CASE("another owner or other settings index the file again") {
     Scratch s;
-    const dstd::String path = write_rows(s.data, "a.rows", 1, 16);
+    const dstd::Path path = write_rows(s.data, "a.rows", 1, 16);
     {
         auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-        auto ix = open_indexer({path}, options_in(s));
+        auto ix = open_indexer({dstd::String(path.str())}, options_in(s));
         dftu_utils_test::ok(ix.build());
         CHECK(dftu_utils_test::ok(ix.status()).needs_work.empty());
 
         // The same format with other settings is a new index.
         IndexerOptions tuned = options_in(s);
         tuned.bloom->false_positive_rate = 0.05;
-        auto other = open_indexer({path}, tuned);
+        auto other = open_indexer({dstd::String(path.str())}, tuned);
         CHECK(dftu_utils_test::ok(other.status()).needs_work.size() == 1);
         dftu_utils_test::ok(other.build());
         CHECK(dftu_utils_test::ok(other.status()).needs_work.empty());
@@ -364,30 +366,31 @@ TEST_CASE("another owner or other settings index the file again") {
     // Another plugin's format claims the file: its index is the other
     // format's, so it is indexed again.
     auto plugins = require_load_all({CHUNKED_ALT_PLUGIN_PATH});
-    auto ix = open_indexer({path}, options_in(s));
+    auto ix = open_indexer({dstd::String(path.str())}, options_in(s));
     const auto stale = dftu_utils_test::ok(ix.status());
     CHECK(stale.needs_work.size() == 1);
     reset_counters(CHUNKED_ALT_PLUGIN_PATH);
     const auto built = dftu_utils_test::ok(ix.build());
     CHECK(built.ready.size() == 1);
     CHECK(opened_files(CHUNKED_ALT_PLUGIN_PATH) == 1);
-    CHECK(record_of(snapshot_of(built), path).format == "chunked_alt.rows");
+    CHECK(record_of(snapshot_of(built), path.str()).format ==
+          "chunked_alt.rows");
     CHECK(dftu_utils_test::ok(ix.status()).needs_work.empty());
 }
 
 TEST_CASE("rebuild_extension builds the summary a format file lacks") {
     Scratch s;
     auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-    const dstd::String path = write_rows(s.data, "a.rows", 1, 16);
+    const dstd::Path path = write_rows(s.data, "a.rows", 1, 16);
     IndexerOptions zonemap_only = options_in(s);
     zonemap_only.extensions = {"zonemap"};
-    auto ix = open_indexer({path}, zonemap_only);
+    auto ix = open_indexer({dstd::String(path.str())}, zonemap_only);
     const auto built = dftu_utils_test::ok(ix.build());
     using trace::index::store::IndexExtension;
     const auto has = [&](const trace::index::IndexStatus& status,
                          IndexExtension ext) {
         const auto snapshot = snapshot_of(status);
-        const auto file = snapshot.file(fileio::get_logical_path(path));
+        const auto file = snapshot.file(fileio::get_logical_path(path.str()));
         REQUIRE(file.has_value());
         const auto state = trace::index::extension_state(snapshot, *file, ext);
         return state.has_value() && state->ready;
@@ -407,36 +410,37 @@ TEST_CASE("rebuild_extension builds the summary a format file lacks") {
 
 TEST_CASE("a newer plugin of the same name indexes its files again") {
     Scratch s;
-    const dstd::String path = write_rows(s.data, "a.rows", 1, 16);
+    const dstd::Path path = write_rows(s.data, "a.rows", 1, 16);
     const Expr filter = cmp_i64(CmpOp::Gt, 0, 12);
     {
         auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-        auto ix = open_indexer({path}, options_in(s));
+        auto ix = open_indexer({dstd::String(path.str())}, options_in(s));
         const auto built = dftu_utils_test::ok(ix.build());
-        CHECK(record_of(snapshot_of(built), path).plugin_version == "1.0");
+        CHECK(record_of(snapshot_of(built), path.str()).plugin_version ==
+              "1.0");
         CHECK(dftu_utils_test::ok(ix.status()).needs_work.empty());
     }
 
     // The tokens and the format name are unchanged, but the plugin that wrote
     // the index is not the one that reads the file now.
     auto plugins = require_load_all({CHUNKED_V2_PLUGIN_PATH});
-    auto ix = open_indexer({path}, options_in(s));
+    auto ix = open_indexer({dstd::String(path.str())}, options_in(s));
     CHECK(dftu_utils_test::ok(ix.status()).needs_work.size() == 1);
     reset_counters(CHUNKED_V2_PLUGIN_PATH);
-    CHECK(
-        show(ids_of(run(LazyFrame::scan_file(path, s.index).filter(filter)))) ==
-        show(iota(13, 16)));
+    CHECK(show(ids_of(
+              run(LazyFrame::scan_file(path.str(), s.index).filter(filter)))) ==
+          show(iota(13, 16)));
     CHECK(show(scanned_chunks(CHUNKED_V2_PLUGIN_PATH)) ==
           show(dstd::Vector<std::int64_t>{0, 1, 2, 3}));
 
     const auto rebuilt = dftu_utils_test::ok(ix.build());
     CHECK(rebuilt.indexed == 1);
-    CHECK(record_of(snapshot_of(rebuilt), path).plugin_version == "2.0");
+    CHECK(record_of(snapshot_of(rebuilt), path.str()).plugin_version == "2.0");
     CHECK(dftu_utils_test::ok(ix.status()).needs_work.empty());
     reset_counters(CHUNKED_V2_PLUGIN_PATH);
-    CHECK(
-        show(ids_of(run(LazyFrame::scan_file(path, s.index).filter(filter)))) ==
-        show(iota(13, 16)));
+    CHECK(show(ids_of(
+              run(LazyFrame::scan_file(path.str(), s.index).filter(filter)))) ==
+          show(iota(13, 16)));
     CHECK(show(scanned_chunks(CHUNKED_V2_PLUGIN_PATH)) ==
           show(dstd::Vector<std::int64_t>{3}));
 }
@@ -444,39 +448,42 @@ TEST_CASE("a newer plugin of the same name indexes its files again") {
 TEST_CASE("a stale check of one folder keeps the index of another") {
     Scratch s;
     auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-    REQUIRE(dstd::fs::create_directories(dstd::PathView(s.data + "/d1"))
+    REQUIRE(dstd::fs::create_directories(dstd::PathView(s.data) / "d1")
                 .has_value());
-    REQUIRE(dstd::fs::create_directories(dstd::PathView(s.data + "/d2"))
+    REQUIRE(dstd::fs::create_directories(dstd::PathView(s.data) / "d2")
                 .has_value());
-    const dstd::String a = write_rows(s.data + "/d1", "a.rows", 1, 16);
-    const dstd::String b = write_rows(s.data + "/d2", "b.rows", 101, 16);
+    const dstd::Path a =
+        write_rows((dstd::PathView(s.data) / "d1").str(), "a.rows", 1, 16);
+    const dstd::Path b =
+        write_rows((dstd::PathView(s.data) / "d2").str(), "b.rows", 101, 16);
     {
-        auto both = open_indexer({a, b}, options_in(s));
+        auto both = open_indexer({dstd::String(a.str()), dstd::String(b.str())},
+                                 options_in(s));
         CHECK(dftu_utils_test::ok(both.build()).ready.size() == 2);
     }
     const auto b_before = record_of(
-        snapshot_of(
-            dftu_utils_test::ok(open_indexer({b}, options_in(s)).status())),
-        b);
+        snapshot_of(dftu_utils_test::ok(
+            open_indexer({dstd::String(b.str())}, options_in(s)).status())),
+        b.str());
 
     // The first folder changes; an Indexer over it alone builds it.
-    write_rows(s.data + "/d1", "a.rows", 1, 20);
+    write_rows((dstd::PathView(s.data) / "d1").str(), "a.rows", 1, 20);
     reset_counters(CHUNKED_FORMAT_PLUGIN_PATH);
-    auto first = open_indexer({a}, options_in(s));
+    auto first = open_indexer({dstd::String(a.str())}, options_in(s));
     CHECK(dftu_utils_test::ok(first.status()).needs_work.size() == 1);
     dftu_utils_test::ok(first.build());
     CHECK(opened_files(CHUNKED_FORMAT_PLUGIN_PATH) == 1);
 
-    auto second = open_indexer({b}, options_in(s));
+    auto second = open_indexer({dstd::String(b.str())}, options_in(s));
     const auto status = dftu_utils_test::ok(second.status());
     CHECK(status.needs_work.empty());
     CHECK(status.ready.size() == 1);
-    const auto b_after = record_of(snapshot_of(status), b);
+    const auto b_after = record_of(snapshot_of(status), b.str());
     CHECK(b_after.tokens == b_before.tokens);
     CHECK(dftu_utils_test::ok(second.files()).size() == 1);
 
     reset_counters(CHUNKED_FORMAT_PLUGIN_PATH);
-    CHECK(ids_of(run(LazyFrame::scan_file(b, s.index)
+    CHECK(ids_of(run(LazyFrame::scan_file(b.str(), s.index)
                          .filter(cmp_i64(CmpOp::Gt, 0, 112)))) ==
           iota(113, 116));
     CHECK(scanned_chunks(CHUNKED_FORMAT_PLUGIN_PATH) ==
@@ -486,15 +493,15 @@ TEST_CASE("a stale check of one folder keeps the index of another") {
 TEST_CASE("a format with no chunk tokens is one chunk to the index") {
     Scratch s;
     auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-    const dstd::String path = write_rows(s.data, "p.rows", 1, 16, "PLN1");
-    auto ix = open_indexer({path}, options_in(s));
+    const dstd::Path path = write_rows(s.data, "p.rows", 1, 16, "PLN1");
+    auto ix = open_indexer({dstd::String(path.str())}, options_in(s));
     const auto built = dftu_utils_test::ok(ix.build());
     const auto snapshot = snapshot_of(built);
-    const auto record = record_of(snapshot, path);
+    const auto record = record_of(snapshot, path.str());
     CHECK(record.format == "chunked_format.plain");
     CHECK(record.tokens.empty());
     CHECK(record.chunk_count == 4);
-    const auto file = snapshot.file(fileio::get_logical_path(path));
+    const auto file = snapshot.file(fileio::get_logical_path(path.str()));
     REQUIRE(file.has_value());
     CHECK(dftu_utils_test::ok(trace::index::granules(
                                   snapshot, *file,
@@ -504,12 +511,12 @@ TEST_CASE("a format with no chunk tokens is one chunk to the index") {
 
     // The index can rule the whole file out and cannot rule one chunk out.
     reset_counters(CHUNKED_FORMAT_PLUGIN_PATH);
-    CHECK(run(LazyFrame::scan_file(path, s.index)
+    CHECK(run(LazyFrame::scan_file(path.str(), s.index)
                   .filter(cmp_i64(CmpOp::Gt, 0, 100)))
               .num_rows() == 0);
     CHECK(scanned_chunks(CHUNKED_FORMAT_PLUGIN_PATH).empty());
     reset_counters(CHUNKED_FORMAT_PLUGIN_PATH);
-    CHECK(ids_of(run(LazyFrame::scan_file(path, s.index)
+    CHECK(ids_of(run(LazyFrame::scan_file(path.str(), s.index)
                          .filter(cmp_i64(CmpOp::Gt, 0, 12)))) == iota(13, 16));
     CHECK(scanned_chunks(CHUNKED_FORMAT_PLUGIN_PATH) ==
           dstd::Vector<std::int64_t>{0, 1, 2, 3});
@@ -517,10 +524,10 @@ TEST_CASE("a format with no chunk tokens is one chunk to the index") {
 
 // Rewrites `rows` ids from `first` in place with the same byte size as before
 // and an mtime a minute later, so only the stat's mtime says the file changed.
-static void rewrite_same_size(dstd::StringView dir, dstd::StringView name,
+static void rewrite_same_size(dstd::PathView dir, dstd::StringView name,
                               std::int64_t first, std::int64_t rows,
                               dstd::StringView magic) {
-    const dstd::String path = write_rows(dir, name, first, rows, magic);
+    const dstd::Path path = write_rows(dir, name, first, rows, magic);
     struct stat st;
     REQUIRE(::stat(path.c_str(), &st) == 0);
     struct timeval times[2];
@@ -535,13 +542,13 @@ TEST_CASE("a scan of a rewritten file ignores its stale index") {
         Scratch s;
         Scratch none;
         auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-        const dstd::String path = write_rows(s.data, "r.rows", 10, 16, magic);
-        auto ix = open_indexer({path}, options_in(s));
+        const dstd::Path path = write_rows(s.data, "r.rows", 10, 16, magic);
+        auto ix = open_indexer({dstd::String(path.str())}, options_in(s));
         dftu_utils_test::ok(ix.build());
 
         // The index proves that no id is above 50.
         reset_counters(CHUNKED_FORMAT_PLUGIN_PATH);
-        CHECK(run(LazyFrame::scan_file(path, s.index)
+        CHECK(run(LazyFrame::scan_file(path.str(), s.index)
                       .filter(cmp_i64(CmpOp::Gt, 0, 50)))
                   .num_rows() == 0);
         CHECK(scanned_chunks(CHUNKED_FORMAT_PLUGIN_PATH).empty());
@@ -549,11 +556,11 @@ TEST_CASE("a scan of a rewritten file ignores its stale index") {
         // The same chunk boundaries and token values, other rows.
         rewrite_same_size(s.data, "r.rows", 60, 16, magic);
         reset_counters(CHUNKED_FORMAT_PLUGIN_PATH);
-        const DataFrame got = run(LazyFrame::scan_file(path, s.index)
+        const DataFrame got = run(LazyFrame::scan_file(path.str(), s.index)
                                       .filter(cmp_i64(CmpOp::Gt, 0, 50)));
         CHECK(show(scanned_chunks(CHUNKED_FORMAT_PLUGIN_PATH)) ==
               show(dstd::Vector<std::int64_t>{0, 1, 2, 3}));
-        const DataFrame whole = run(LazyFrame::scan_file(path, none.index)
+        const DataFrame whole = run(LazyFrame::scan_file(path.str(), none.index)
                                         .filter(cmp_i64(CmpOp::Gt, 0, 50)));
         CHECK(show(ids_of(got)) == show(iota(60, 75)));
         CHECK(show(ids_of(got)) == show(ids_of(whole)));
@@ -572,8 +579,8 @@ TEST_CASE(
     Scratch s;
     Scratch none;
     auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-    const dstd::String path = write_rows(s.data, "e.rows", 1, 16);
-    auto ix = open_indexer({path}, options_in(s));
+    const dstd::Path path = write_rows(s.data, "e.rows", 1, 16);
+    auto ix = open_indexer({dstd::String(path.str())}, options_in(s));
     dftu_utils_test::ok(ix.build());
     const Expr nothing = cmp_i64(CmpOp::Gt, 0, 100);
 
@@ -604,11 +611,11 @@ TEST_CASE(
     for (const Query& q : queries) {
         CAPTURE(q.what);
         reset_counters(CHUNKED_FORMAT_PLUGIN_PATH);
-        const DataFrame got =
-            run(q.shape(LazyFrame::scan_file(path, s.index).filter(nothing)));
+        const DataFrame got = run(
+            q.shape(LazyFrame::scan_file(path.str(), s.index).filter(nothing)));
         CHECK(scanned_chunks(CHUNKED_FORMAT_PLUGIN_PATH).empty());
-        const DataFrame want = run(
-            q.shape(LazyFrame::scan_file(path, none.index).filter(nothing)));
+        const DataFrame want = run(q.shape(
+            LazyFrame::scan_file(path.str(), none.index).filter(nothing)));
         CHECK(got.num_rows() == want.num_rows());
         CHECK(show_names(column_names(got)) == show_names(column_names(want)));
     }
@@ -618,8 +625,8 @@ TEST_CASE("plugin column extensions get a granule per chunk") {
     Scratch s;
     auto plugins = require_load_all(
         {CHUNKED_FORMAT_PLUGIN_PATH, INDEX_COLUMNS_PLUGIN_PATH});
-    const dstd::String path = write_rows(s.data, "a.rows", 1, 16);
-    auto ix = open_indexer({path}, options_in(s));
+    const dstd::Path path = write_rows(s.data, "a.rows", 1, 16);
+    auto ix = open_indexer({dstd::String(path.str())}, options_in(s));
     const auto built = dftu_utils_test::ok(ix.build());
     const auto manifest = dftu_utils_test::ok(ix.manifest());
     REQUIRE(manifest.size() == 1);
@@ -629,7 +636,7 @@ TEST_CASE("plugin column extensions get a granule per chunk") {
     CHECK(range->current);
 
     const auto snapshot = snapshot_of(built);
-    const auto file = snapshot.file(fileio::get_logical_path(path));
+    const auto file = snapshot.file(fileio::get_logical_path(path.str()));
     REQUIRE(file.has_value());
     const auto data = dftu_utils_test::ok(
         trace::index::plugin(snapshot, *file, "index_columns.range"));
@@ -642,21 +649,22 @@ TEST_CASE("plugin column extensions get a granule per chunk") {
 TEST_CASE("a trace the built-in reader indexes is not a format's index") {
     Scratch s;
     dftu_utils_test::TestEnvironment env(40);
-    const dstd::String gz = env.create_dft_test_gzip_file(40);
+    const dstd::Path gz = env.create_dft_test_gzip_file(40);
     auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-    const dstd::String path = write_rows(s.data, "a.rows", 1, 16);
+    const dstd::Path path = write_rows(s.data, "a.rows", 1, 16);
 
     // One build indexes both kinds of file, each by its own reader.
-    auto ix = open_indexer({gz, path}, options_in(s));
+    auto ix = open_indexer({dstd::String(gz.str()), dstd::String(path.str())},
+                           options_in(s));
     const auto built = build_all(ix, 2);
 
     const auto snapshot = snapshot_of(built);
-    const auto trace_file = snapshot.file(fileio::get_logical_path(gz));
+    const auto trace_file = snapshot.file(fileio::get_logical_path(gz.str()));
     REQUIRE(trace_file.has_value());
     CHECK_FALSE(
         dftu_utils_test::ok(trace::index::format_record(snapshot, *trace_file))
             .has_value());
-    CHECK(record_of(snapshot, path).format == "chunked_format.rows");
+    CHECK(record_of(snapshot, path.str()).format == "chunked_format.rows");
 
     // A format that claims a file the built-in reader indexed finds no
     // current index of its own.
@@ -667,15 +675,15 @@ TEST_CASE("a trace the built-in reader indexes is not a format's index") {
     const trace::index::SourceStat now{static_cast<std::uint64_t>(stat.mtime),
                                        stat.size, 0};
     CHECK_FALSE(dftu_utils_test::ok(trace::index::format_file_current(
-        snapshot, fileio::get_logical_path(gz), now, "chunked_format.rows",
-        "1.0", settings)));
+        snapshot, fileio::get_logical_path(gz.str()), now,
+        "chunked_format.rows", "1.0", settings)));
 }
 
 TEST_CASE("the C ABI scan reads the index of index_dir and skips chunks") {
     Scratch s;
     auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-    const dstd::String path = write_rows(s.data, "c.rows", 1, 16);
-    auto ix = open_indexer({path}, options_in(s));
+    const dstd::Path path = write_rows(s.data, "c.rows", 1, 16);
+    auto ix = open_indexer({dstd::String(path.str())}, options_in(s));
     dftu_utils_test::ok(ix.build());
 
     dftu_scalar bound;
@@ -723,17 +731,17 @@ TEST_CASE("an SDK format with a chunk_token hook is indexed and skipped") {
     auto plugins = require_load_all({SDK_CHUNKED_PLUGIN_PATH});
     dstd::String text("SDKC\n");
     for (int i = 1; i <= 16; ++i) text += dstd::to_string(i) + "\n";
-    const dstd::String path = dstd::String(s.data) + "/s.sdk";
-    REQUIRE(dstd::fs::write_file(dstd::PathView(path), text).has_value());
-    auto ix = open_indexer({path}, options_in(s));
+    const dstd::Path path = dstd::PathView(s.data) / "s.sdk";
+    REQUIRE(dstd::fs::write_file(path, text).has_value());
+    auto ix = open_indexer({dstd::String(path.str())}, options_in(s));
     dftu_utils_test::ok(ix.build());
 
-    const dstd::String log = dstd::String(s.data) + "/scanned.log";
+    const dstd::Path log = dstd::PathView(s.data) / "scanned.log";
     REQUIRE(setenv("SDK_CHUNKED_LOG", log.c_str(), 1) == 0);
-    const DataFrame got = run(
-        LazyFrame::scan_file(path, s.index).filter(cmp_i64(CmpOp::Gt, 0, 12)));
+    const DataFrame got = run(LazyFrame::scan_file(path.str(), s.index)
+                                  .filter(cmp_i64(CmpOp::Gt, 0, 12)));
     unsetenv("SDK_CHUNKED_LOG");
-    auto logged = dstd::fs::read_file(dstd::PathView(log));
+    auto logged = dstd::fs::read_file(log);
     REQUIRE(logged.has_value());
     CHECK(dstd::String(*logged) == "3\n");
     CHECK(show(ids_of(got)) == show(iota(13, 16)));
@@ -745,13 +753,13 @@ TEST_CASE("a summary choice applies to the columns of a format file") {
         CAPTURE(spelling);
         Scratch s;
         auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
-        const dstd::String path = write_rows(s.data, "a.rows", 1, 16, "CHK1");
+        const dstd::Path path = write_rows(s.data, "a.rows", 1, 16, "CHK1");
         IndexerOptions o = options_in(s);
         o.summaries = {{spelling, {"zonemap"}}};
-        auto ix = open_indexer({path}, o);
+        auto ix = open_indexer({dstd::String(path.str())}, o);
         const auto built = dftu_utils_test::ok(ix.build());
         const auto snapshot = snapshot_of(built);
-        const auto file = snapshot.file(fileio::get_logical_path(path));
+        const auto file = snapshot.file(fileio::get_logical_path(path.str()));
         REQUIRE(file.has_value());
         const auto count = [&](IndexExtension ext) {
             return dftu_utils_test::ok(

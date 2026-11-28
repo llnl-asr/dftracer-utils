@@ -80,11 +80,14 @@ static bool write_pipe_async(Runtime& rt, int fd, dstd::StringView data) {
 
 /// Opens `path`, reads `length` bytes at offset 0 into `read_data` and closes
 /// it; `success` is set when the read and the close both went through.
-static coro::CoroTask<void> open_pread_close(dstd::CStringView path,
+static coro::CoroTask<void> open_pread_close(dstd::PathView path,
                                              std::size_t length,
                                              dstd::String& read_data,
                                              std::atomic<bool>& success) {
-    ssize_t fd_result = co_await runtime::io::open(path.c_str(), O_RDONLY);
+    // The op keeps the raw pointer until it completes.
+    const dstd::String path_text(path.str());
+    auto opening = runtime::io::open(path_text.c_str(), O_RDONLY);
+    ssize_t fd_result = co_await opening;
     REQUIRE(fd_result >= 0);
     int fd = static_cast<int>(fd_result);
 

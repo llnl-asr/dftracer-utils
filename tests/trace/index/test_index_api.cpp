@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
@@ -96,16 +97,15 @@ void ok(dstd::Expected<void, dstd::Error> result) {
     REQUIRE(result.has_value());
 }
 
-dstd::String build_into(dstd::CStringView dir,
-                        dstd::Span<const dstd::String> traces) {
-    const auto index_path = dstd::String(dir) + "/.dftindex";
+dstd::Path build_into(dstd::PathView dir,
+                      dstd::Span<const dstd::String> traces) {
+    const auto index_path = dir / ".dftindex";
     for (const auto& trace : traces)
-        REQUIRE(dftu_utils_test::build_index(
-            dstd::String(trace), dstd::String(index_path), CHECKPOINT));
+        REQUIRE(dftu_utils_test::build_index(trace, index_path, CHECKPOINT));
     return index_path;
 }
 
-void put_plugin_extension(dstd::CStringView index_path,
+void put_plugin_extension(dstd::PathView index_path,
                           dstd::Span<const dstd::String> traces) {
     auto opened = Index::open(index_path);
     REQUIRE(opened.has_value());
@@ -124,7 +124,7 @@ dstd::Vector<dstd::String> create_traces(dftu_utils_test::TestEnvironment& env,
                                          const dstd::Path& dir) {
     dstd::Vector<dstd::String> traces;
     for (const char* name : {"c.pfw.gz", "a.pfw.gz", "b.pfw.gz"}) {
-        const dstd::String created = env.create_dft_test_gzip_file(120);
+        const dstd::Path created = env.create_dft_test_gzip_file(120);
         REQUIRE_FALSE(created.empty());
         const dstd::String renamed((dir / name).str());
         REQUIRE(dstd::fs::rename(created, renamed).has_value());
@@ -362,7 +362,7 @@ void put_catalog(trace::index::FileBuild& build) {
     build.finish(trace::index::store::IndexExtension::Catalog, 13);
 }
 
-void commit_members(const Index& index, dstd::StringView path,
+void commit_members(const Index& index, dstd::PathView path,
                     const SourceStat& stat, std::uint64_t members,
                     std::uint64_t chunks = 0) {
     auto build = take(index.build(path, stat));
@@ -373,11 +373,11 @@ void commit_members(const Index& index, dstd::StringView path,
 
 struct IndexRoot {
     dftu_utils_test::TestEnvironment env;
-    dstd::String root;
+    dstd::Path root;
 
     IndexRoot() {
         REQUIRE(env.is_valid());
-        root = env.dir() + "/.dftindex";
+        root = (env.dir() / ".dftindex").str();
     }
 };
 
@@ -395,10 +395,10 @@ TEST_CASE("the index api reads a built index and a plugin extension") {
     const dstd::Path root(env.dir());
     REQUIRE(dstd::fs::create_directories(root).has_value());
     const auto traces = create_traces(env, root);
-    const auto index_path = build_into(dstd::String(root.str()), traces);
+    const auto index_path = build_into(root, traces);
     put_plugin_extension(index_path, traces);
 
-    auto opened = Index::open(index_path);
+    auto opened = Index::open(index_path.str());
     REQUIRE(opened.has_value());
     const auto snapshot = take(opened->snapshot());
 
@@ -449,7 +449,7 @@ TEST_CASE("the typed agg readers read what the aggregation store reads") {
         dftu_utils_test::ok(trace::index::Indexer::open(traces, options));
     dftu_utils_test::ok(indexer.build());
 
-    const dstd::String index_path = dstd::String((root / ".dftindex").str());
+    const dstd::Path index_path = root / ".dftindex";
     auto opened = Index::open(index_path);
     REQUIRE(opened.has_value());
     const auto snapshot = take(opened->snapshot());
@@ -505,7 +505,7 @@ TEST_CASE("a second dictionary read finds an id below one it already read") {
     OpenIndex fixture;
     auto& opened = fixture.opened;
 
-    const auto commit_entry = [&](dstd::CStringView path, std::uint32_t id,
+    const auto commit_entry = [&](dstd::PathView path, std::uint32_t id,
                                   dstd::StringView text) {
         auto build = take(opened->build(path, stat_of(1000, 4000, 9)));
         trace::index::put_agg_dictionary_entry(build, id, text);
@@ -526,14 +526,15 @@ TEST_CASE("a second dictionary read finds an id below one it already read") {
 
 TEST_CASE("a copy at another format version is not current") {
     OpenIndex fixture;
-    const dstd::String& root = fixture.root;
+    const dstd::Path& root = fixture.root;
     auto& opened = fixture.opened;
     const dstd::String path = "/traces/versioned.pfw.gz";
     const SourceStat stat = stat_of(1000, 4000, 9);
 
     commit_members(*opened, path, stat, 1);
 
-    auto store = dftracer::utils::store::Store::open(root + "/store");
+    auto store = dftracer::utils::store::Store::open(
+        (dstd::PathView(root) / "store").str());
     REQUIRE(store.has_value());
     dftracer::utils::store::NamespaceSpec spec;
     const dstd::String name = trace::index::store::store_layout::namespace_name(
@@ -753,7 +754,7 @@ TEST_CASE("a FileGroup publishes a repeated path in order and counts files") {
     const dstd::String dotted = "/traces/./rep.pfw.gz";
     const dstd::String other = "/traces/other.pfw.gz";
     const dstd::String bad = "/traces/bad.pfw.gz";
-    const auto key = [](dstd::CStringView path) {
+    const auto key = [](dstd::PathView path) {
         return fileio::get_logical_path(path);
     };
     const auto run_task = [](auto task) {
@@ -869,7 +870,7 @@ TEST_CASE("a FileBuild writes the data the typed readers read") {
 
 namespace {
 
-void put_zonemap(trace::index::FileBuild& build, dstd::StringView path,
+void put_zonemap(trace::index::FileBuild& build, dstd::PathView path,
                  std::uint64_t granules, std::uint64_t params_hash) {
     trace::index::put_path(build, trace::index::store::IndexExtension::Zonemap,
                            path);
@@ -1223,13 +1224,12 @@ TEST_CASE("a second build of an extension replaces the first copy") {
 
 TEST_CASE("commits land across many openings of one root") {
     IndexRoot fixture;
-    const dstd::String& root = fixture.root;
+    const dstd::Path& root = fixture.root;
     constexpr int ROUNDS = 12;
     for (int round = 0; round < ROUNDS; ++round) {
         auto opened = Index::open(root);
         REQUIRE(opened.has_value());
-        const dstd::String path =
-            "/traces/many_" + dstd::to_string(round) + ".pfw.gz";
+        const dstd::String path = dstd::fmt<"/traces/many_{}.pfw.gz">(round);
         const SourceStat stat =
             stat_of(1000 + static_cast<std::uint64_t>(round), 4000, 9);
         commit_members(*opened, path, stat, 2, 2);
@@ -1248,8 +1248,7 @@ TEST_CASE("FileBuild commits from concurrent tasks and an open reader") {
     CHECK_FALSE(reader.file("/traces/none.pfw.gz").has_value());
     constexpr int FILES = 24;
     const auto one = [](Index index, int i) -> coro::CoroTask<bool> {
-        const dstd::String path =
-            "/traces/conc_" + dstd::to_string(i) + ".pfw.gz";
+        const dstd::String path = dstd::fmt<"/traces/conc_{}.pfw.gz">(i);
         auto build = index.build(path, stat_of(1000, 4000, 9));
         if (!build) co_return false;
         put_members(*build, 2);
@@ -1271,8 +1270,7 @@ TEST_CASE("FileBuild commits from concurrent tasks and an open reader") {
     }
     const auto after = take(opened->snapshot());
     for (int i = 0; i < FILES; ++i) {
-        CHECK(after.file("/traces/conc_" + dstd::to_string(i) + ".pfw.gz")
-                  .has_value());
+        CHECK(after.file(dstd::fmt<"/traces/conc_{}.pfw.gz">(i)).has_value());
     }
     CHECK(take(after.files()).size() == FILES);
     CHECK(take(reader.files()).empty());
@@ -1280,7 +1278,7 @@ TEST_CASE("FileBuild commits from concurrent tasks and an open reader") {
 
 TEST_CASE("a rebuilt extension replaces only its own copy") {
     IndexRoot fixture;
-    const dstd::String& root = fixture.root;
+    const dstd::Path& root = fixture.root;
     const dstd::String path = "/traces/reopen.pfw.gz";
     const SourceStat stat = stat_of(1000, 4000, 9);
     {
@@ -1468,7 +1466,7 @@ TEST_CASE("commits from many threads all land") {
     std::atomic<int> failed{0};
     for (int t = 0; t < THREADS; ++t) {
         threads.emplace_back([&opened, &failed, t] {
-            const dstd::String path = "/traces/t" + dstd::to_string(t);
+            const dstd::String path = dstd::fmt<"/traces/t{}">(t);
             for (int round = 0; round < ROUNDS; ++round) {
                 auto build = opened->build(path, stat_of(1, 2));
                 if (!build) {
@@ -1490,7 +1488,7 @@ TEST_CASE("commits from many threads all land") {
 
     const auto snapshot = take(opened->snapshot());
     for (int t = 0; t < THREADS; ++t) {
-        const auto file = snapshot.file("/traces/t" + dstd::to_string(t));
+        const auto file = snapshot.file(dstd::fmt<"/traces/t{}">(t));
         REQUIRE(file.has_value());
         CHECK(snapshot.extension(*file,
                                  trace::index::store::IndexExtension::Catalog,
@@ -1549,11 +1547,11 @@ TEST_CASE("a commit lands from a worker, a process worker and a plain thread") {
 namespace {
 
 dstd::String write_bytes(const dstd::Path& path, dstd::StringView contents) {
-    dstd::fs::write_file(dstd::PathView(path), contents).discard();
+    dstd::fs::write_file(path, contents).discard();
     return dstd::String(path.str());
 }
 
-SourceStat stat_of_file(dstd::CStringView path) {
+SourceStat stat_of_file(dstd::PathView path) {
     dftracer::utils::common::InputFileStat st;
     REQUIRE(dftracer::utils::common::stat_input(path, st));
     return stat_of(static_cast<std::uint64_t>(st.mtime), st.size);
@@ -1641,18 +1639,18 @@ TEST_CASE("freshness follows the size and the mtime of the trace file") {
 TEST_CASE("a snapshot sees a commit made after the first one") {
     dftu_utils_test::TestEnvironment env;
     REQUIRE(env.is_valid());
-    const dstd::String trace = env.create_dft_test_gzip_file(50);
+    const dstd::Path trace = env.create_dft_test_gzip_file(50);
     REQUIRE_FALSE(trace.empty());
-    const dstd::String index_path = env.dir() + "/.dftindex";
-    const dstd::String key = fileio::get_logical_path(trace);
+    const dstd::Path index_path = env.dir() / ".dftindex";
+    const dstd::String key = fileio::get_logical_path(trace.str());
 
-    auto opened = Index::open(index_path);
+    auto opened = Index::open(index_path.str());
     REQUIRE(opened.has_value());
     const auto before = take(opened->snapshot());
     CHECK_FALSE(before.file(key).has_value());
 
-    REQUIRE(dftu_utils_test::build_index(dstd::String(trace),
-                                         dstd::String(index_path), CHECKPOINT));
+    REQUIRE(dftu_utils_test::build_index(
+        dstd::String(trace.str()), dstd::String(index_path.str()), CHECKPOINT));
 
     const auto after = take(opened->snapshot());
     const auto file = after.file(key);
@@ -1668,14 +1666,14 @@ TEST_CASE("an index root without a store reads nothing and stays absent") {
     REQUIRE(env.is_valid());
     const auto root = dstd::Path(env.dir()) / "empty";
     REQUIRE(dstd::fs::create_directories(root).has_value());
-    const dstd::String trace = dstd::String((root / "a.pfw.gz").str());
+    const dstd::Path trace = root / "a.pfw.gz";
 
     auto opened = Index::open((root / ".dftindex").str());
     REQUIRE(opened.has_value());
     const auto snapshot = take(opened->snapshot());
     CHECK(take(snapshot.files()).empty());
-    CHECK_FALSE(snapshot.file(trace).has_value());
-    CHECK(snapshot.freshness(trace, stat_of(1, 2)) == Freshness::Missing);
+    CHECK_FALSE(snapshot.file(trace.str()).has_value());
+    CHECK(snapshot.freshness(trace.str(), stat_of(1, 2)) == Freshness::Missing);
     CHECK_FALSE(dstd::fs::exists(root / ".dftindex").value());
 }
 
@@ -1801,15 +1799,16 @@ TEST_CASE("a view or shard root normalizes to itself") {
 
 TEST_CASE("opening a view root keeps its store inside the view root") {
     IndexRoot fixture;
-    const dstd::String& root = fixture.root;
-    const dstd::String view = trace::index::view_root(root, "v1");
+    const dstd::Path& root = fixture.root;
+    const dstd::Path view = trace::index::view_root(root, "v1");
     auto opened = Index::open(view);
     REQUIRE(opened.has_value());
     const dstd::String path = "/traces/one.pfw.gz";
     commit_members(*opened, path, stat_of(1000, 4000, 9), 1);
 
-    CHECK(dstd::fs::exists(root + "/views/v1/store").value());
-    CHECK_FALSE(dstd::fs::exists(root + "/store").value());
+    CHECK(dstd::fs::exists(dstd::PathView(root) / "views" / "v1" / "store")
+              .value());
+    CHECK_FALSE(dstd::fs::exists(dstd::PathView(root) / "store").value());
     trace::index::release_root(view);
 }
 
@@ -1819,38 +1818,38 @@ TEST_CASE("an index deleted and built again at one path reads the new index") {
     const dstd::Path root(env.dir());
     REQUIRE(dstd::fs::create_directories(root).has_value());
     const auto traces = create_traces(env, root);
-    const auto index_path = dstd::String(root.str()) + "/.dftindex";
+    const auto index_path = root / ".dftindex";
 
     auto build_and_count = [&](dstd::Span<const dstd::String> some) {
         for (const auto& trace : some)
-            REQUIRE(dftu_utils_test::build_index(
-                dstd::String(trace), dstd::String(index_path), CHECKPOINT));
-        auto opened = take(Index::open(index_path));
+            REQUIRE(
+                dftu_utils_test::build_index(trace, index_path, CHECKPOINT));
+        auto opened = take(Index::open(index_path.str()));
         return take(take(opened.snapshot()).files()).size();
     };
 
     CHECK(build_and_count(dstd::Span<const dstd::String>(traces)) == 3);
-    auto before = take(Index::open(index_path));
+    auto before = take(Index::open(index_path.str()));
     const std::uint64_t first = take(before.generation());
     CHECK(first != 0);
 
     for (int round = 0; round < 3; ++round) {
-        REQUIRE(dstd::fs::remove_all(dstd::PathView(index_path)).has_value());
+        REQUIRE(dstd::fs::remove_all(index_path).has_value());
         const std::size_t kept = 1 + static_cast<std::size_t>(round % 2);
         CHECK(build_and_count(
                   dstd::Span<const dstd::String>(traces.data(), kept)) == kept);
-        CHECK(take(take(Index::open(index_path)).generation()) != first);
+        CHECK(take(take(Index::open(index_path.str())).generation()) != first);
     }
 }
 
 TEST_CASE("an index handle kept across a delete is not served again") {
     IndexRoot fixture;
-    const dstd::String& root = fixture.root;
+    const dstd::Path& root = fixture.root;
     {
         auto opened = take(Index::open(root));
         commit_members(opened, "/traces/a.pfw.gz", stat_of(1, 10, 1), 2, 2);
     }
-    REQUIRE(dstd::fs::remove_all(dstd::PathView(root)).has_value());
+    REQUIRE(dstd::fs::remove_all(root).has_value());
     auto reopened = take(Index::open(root));
     CHECK(take(take(reopened.snapshot()).files()).empty());
     commit_members(reopened, "/traces/b.pfw.gz", stat_of(2, 20, 1), 2, 2);
@@ -1862,7 +1861,7 @@ TEST_CASE("an index handle kept across a delete is not served again") {
 
 TEST_CASE("reopening an unchanged index keeps its generation and its store") {
     IndexRoot fixture;
-    const dstd::String& root = fixture.root;
+    const dstd::Path& root = fixture.root;
     dstd::Optional<Index> first(take(Index::open(root)));
     commit_members(*first, "/traces/a.pfw.gz", stat_of(1, 10, 1), 2, 2);
     const std::uint64_t generation = take(first->generation());
@@ -1876,7 +1875,7 @@ TEST_CASE("reopening an unchanged index keeps its generation and its store") {
 
 TEST_CASE("a child of a fork opens a retained root without waiting") {
     IndexRoot fixture;
-    const dstd::String& root = fixture.root;
+    const dstd::Path& root = fixture.root;
     {
         auto opened = take(Index::open(root));
         commit_members(opened, "/traces/a.pfw.gz", stat_of(1, 10, 1), 2, 2);

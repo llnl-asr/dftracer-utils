@@ -5,8 +5,10 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/tuple.h>
@@ -542,7 +544,7 @@ CollapsedMap collapse_by_group(const trace::AggQueryResult& windows,
 }
 
 coro::CoroTask<dstd::Result<SideAggregate>> aggregate_side(
-    dstd::Vector<dstd::String> files, dstd::String index_dir,
+    dstd::Vector<dstd::Path> files, dstd::Path index_dir,
     dstd::Vector<ComparisonFilter> filters, std::uint64_t window_us,
     std::size_t workers, dstd::StringIntern& strings) {
     SideAggregate side;
@@ -550,10 +552,10 @@ coro::CoroTask<dstd::Result<SideAggregate>> aggregate_side(
 
     trace::AggQuery base;
     {
-        dstd::HashMap<dstd::String, std::size_t> root_of;
+        dstd::Map<dstd::Path, std::size_t> root_of;
         for (const auto& f : files) {
-            dstd::String root(
-                trace::internal::determine_index_path(f, index_dir));
+            dstd::Path root =
+                trace::internal::determine_index_path(f, index_dir);
             auto it = root_of.find(root);
             if (it == root_of.end()) {
                 it = root_of.emplace(root, base.sources.size()).first;
@@ -561,7 +563,7 @@ coro::CoroTask<dstd::Result<SideAggregate>> aggregate_side(
                 src.index_path = std::move(root);
                 base.sources.push_back(std::move(src));
             }
-            base.sources[it->second].files.emplace_back(f);
+            base.sources[it->second].files.push_back(f);
         }
     }
     base.config =

@@ -1495,18 +1495,17 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> process_chunks(
 }  // namespace
 
 dftracer::utils::coro::CoroTask<dstd::Result<GzipBuildArtifacts>>
-build_gzip_index_artifacts(dstd::CStringView gz_path, std::uint64_t ckpt_size,
+build_gzip_index_artifacts(dstd::PathView gz_path, std::uint64_t ckpt_size,
                            const CheckpointIndexer::VisitorList& visitors,
                            coro::Scope* scope, const GzipMemberSlice* slice,
                            std::size_t ways) {
     const dstd::OpenOptions open_options;
-    auto opening =
-        runtime::io::open_file(dstd::PathView(gz_path), open_options);
+    auto opening = runtime::io::open_file(gz_path, open_options);
     auto file = co_await std::move(opening);
     if (!file) {
         co_return trace::index::store::indexer_error(
             trace::index::store::IndexerErrorKind::BuildError,
-            dstd::fmt<"Failed to build index for {}">(gz_path));
+            dstd::fmt<"Failed to build index for {}">(gz_path.str()));
     }
     co_return co_await build_gzip_index_artifacts(file->native_handle(),
                                                   gz_path, ckpt_size, visitors,
@@ -1514,7 +1513,7 @@ build_gzip_index_artifacts(dstd::CStringView gz_path, std::uint64_t ckpt_size,
 }
 
 dftracer::utils::coro::CoroTask<dstd::Result<GzipBuildArtifacts>>
-build_gzip_index_artifacts(int fd, dstd::CStringView gz_path,
+build_gzip_index_artifacts(int fd, dstd::PathView gz_path,
                            std::uint64_t ckpt_size,
                            const CheckpointIndexer::VisitorList& visitors,
                            coro::Scope* scope, const GzipMemberSlice* slice,
@@ -1550,7 +1549,7 @@ build_gzip_index_artifacts(int fd, dstd::CStringView gz_path,
     if (!*processed) {
         co_return trace::index::store::indexer_error(
             trace::index::store::IndexerErrorKind::BuildError,
-            dstd::fmt<"Failed to build index for {}">(gz_path),
+            dstd::fmt<"Failed to build index for {}">(gz_path.str()),
             common::ErrorCode::Compression);
     }
 
@@ -1612,7 +1611,7 @@ void persist_gzip_index_artifacts(trace::index::FileBuild& build,
     build.finish(trace::index::store::IndexExtension::Members, 0);
 }
 
-dstd::Result<void> GzipIndexer::check_arguments(dstd::CStringView gz_path,
+dstd::Result<void> GzipIndexer::check_arguments(dstd::PathView gz_path,
                                                 std::uint64_t ckpt_size) {
     if (gz_path.empty()) {
         return trace::index::store::indexer_error(
@@ -1622,7 +1621,7 @@ dstd::Result<void> GzipIndexer::check_arguments(dstd::CStringView gz_path,
     if (!common::input_exists(gz_path)) {
         return trace::index::store::indexer_error(
             trace::index::store::IndexerErrorKind::FileError,
-            dstd::fmt<"gz_path does not exist: {}">(gz_path));
+            dstd::fmt<"gz_path does not exist: {}">(gz_path.str()));
     }
     if (ckpt_size == 0) {
         return trace::index::store::indexer_error(
@@ -1632,7 +1631,7 @@ dstd::Result<void> GzipIndexer::check_arguments(dstd::CStringView gz_path,
     return {};
 }
 
-GzipIndexer::GzipIndexer(dstd::String gz_path, dstd::String idx_path,
+GzipIndexer::GzipIndexer(dstd::Path gz_path, dstd::Path idx_path,
                          std::uint64_t ckpt_size, bool force_rebuild)
     : gz_path_(std::move(gz_path)),
       gz_path_logical_path_(fileio::get_logical_path(gz_path_)),
@@ -1652,7 +1651,7 @@ GzipIndexer::GzipIndexer(dstd::String gz_path, dstd::String idx_path,
 }
 
 GzipIndexer::~GzipIndexer() {
-    DFTRACER_UTILS_LOG_DEBUG("Destroying GZIP indexer for {}", gz_path_);
+    DFTRACER_UTILS_LOG_DEBUG("Destroying GZIP indexer for {}", gz_path_.str());
     close();
 }
 
@@ -1854,11 +1853,11 @@ bool GzipIndexer::need_rebuild() const {
     return *stale;
 }
 
-const dstd::String& GzipIndexer::index_path() const { return index_path_; }
+dstd::PathView GzipIndexer::index_path() const { return index_path_; }
 
-const dstd::String& GzipIndexer::archive_path() const { return gz_path_; }
+dstd::PathView GzipIndexer::archive_path() const { return gz_path_; }
 
-const dstd::String& GzipIndexer::gz_path() const { return gz_path_; }
+dstd::PathView GzipIndexer::gz_path() const { return gz_path_; }
 
 dstd::Result<void> GzipIndexer::load() const {
     if (cached_loaded_.load(std::memory_order_acquire)) {

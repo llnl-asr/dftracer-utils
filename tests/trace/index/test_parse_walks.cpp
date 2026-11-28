@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -56,7 +57,7 @@ bool has_args_object(int shape) {
     return shape == 0 || shape == 2 || shape == 3 || shape == 5 || shape == 6;
 }
 
-dstd::String write_trace(dstd::CStringView dir) {
+dstd::Path write_trace(dstd::PathView dir) {
     dstd::String out;
     out += "[\n";
     for (int i = 0; i < RECORDS; ++i) {
@@ -125,7 +126,7 @@ dstd::String write_trace(dstd::CStringView dir) {
 }
 
 trace::index::build::IndexBuildBatchResult build_one(
-    dstd::CStringView file, dstd::CStringView index_dir,
+    dstd::PathView file, dstd::PathView index_dir,
     std::size_t checkpoint_size = 0) {
     return build_batch_helpers::build_one_file("parse-walks", file, index_dir,
                                                checkpoint_size);
@@ -134,9 +135,9 @@ trace::index::build::IndexBuildBatchResult build_one(
 trace::index::build::IndexBuildBatchResult build_text(
     dftu_utils_test::TestEnvironment& env, dstd::StringView stem,
     dstd::StringView text) {
-    const dstd::String file = dftu_utils_test::write_gz_trace(
-        env.dir() + "/" + dstd::String(stem) + ".pfw.gz", text);
-    const auto result = build_one(file, env.dir() + "/idx");
+    const dstd::Path file = dftu_utils_test::write_gz_trace(
+        env.dir() / (dstd::String(stem) + ".pfw.gz"), text);
+    const auto result = build_one(file, env.dir() / "idx");
     REQUIRE(result.results.size() == 1);
     return result;
 }
@@ -162,17 +163,17 @@ constexpr NamespaceDigest RECORDED[] = {
 // The test directory is cut out of each record, since its length varies. A
 // record is its namespace, scope paths, key and value.
 dstd::Map<dstd::String, std::uint64_t> namespace_digests(
-    dstd::StringView index_path, dstd::StringView dir) {
+    dstd::PathView index_path, dstd::PathView dir) {
     dstd::Map<dstd::String, std::uint64_t> out;
     const auto without_dir = [&dir](dstd::StringView bytes) {
         dstd::String text(bytes);
         for (auto at = text.find(dir); at != dstd::String::npos;
              at = text.find(dir, at))
-            text.erase(at, dir.size());
+            text.erase(at, dir.str().size());
         return text;
     };
-    auto opened = dftracer::utils::store::Store::open(dstd::String(index_path) +
-                                                      "/store");
+    auto opened =
+        dftracer::utils::store::Store::open((index_path / "store").str());
     REQUIRE(opened.has_value());
     auto snapshot = opened->snapshot();
     REQUIRE(snapshot.has_value());
@@ -268,7 +269,7 @@ dstd::String describe(const trace::views::detail::FoldEvent& ev,
 TEST_SUITE("IndexParseWalks") {
     TEST_CASE("each record and each args object is walked once") {
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::String file = write_trace(env.dir());
+        const dstd::Path file = write_trace(env.dir());
         std::uint64_t with_args = 0;
         for (int i = 0; i < RECORDS; ++i)
             if (has_args_object(shape_of(i))) ++with_args;
@@ -276,7 +277,7 @@ TEST_SUITE("IndexParseWalks") {
         trace::internal::parse_walks::g_record_walks = 0;
         trace::internal::parse_walks::g_args_walks = 0;
         trace::internal::parse_walks::g_count = true;
-        build_one(file, env.dir() + "/idx");
+        build_one(file, env.dir() / "idx");
         trace::internal::parse_walks::g_count = false;
 
         MESSAGE("record walks "
@@ -291,12 +292,12 @@ TEST_SUITE("IndexParseWalks") {
 
     TEST_CASE("the index of a fixed trace is unchanged") {
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::String file = write_trace(env.dir());
-        build_one(file, env.dir() + "/idx");
-        const dstd::String path =
-            trace::internal::determine_index_path(file, env.dir() + "/idx");
+        const dstd::Path file = write_trace(env.dir());
+        build_one(file, env.dir() / "idx");
+        const dstd::Path path = trace::internal::determine_index_path(
+            file, (env.dir() / "idx").str());
         const auto digests = namespace_digests(
-            trace::index::normalize_index_root(path), env.dir());
+            trace::index::normalize_index_root(path), env.dir().str());
         for (const auto& [name, digest] : digests)
             MESSAGE("namespace " << name << " " << digest);
         CHECK(digests.size() == std::size(RECORDED));
@@ -391,16 +392,16 @@ TEST_SUITE("IndexParseWalks") {
                                          odd.fields);
                 }
                 dftu_utils_test::TestEnvironment env(10);
-                const dstd::String file = dftu_utils_test::write_gz_trace(
-                    env.dir() + "/odd.pfw.gz", out);
+                const dstd::Path file = dftu_utils_test::write_gz_trace(
+                    env.dir() / "odd.pfw.gz", out);
                 const auto result =
-                    build_one(file, env.dir() + "/idx", 32 * 1024);
+                    build_one(file, env.dir() / "idx", 32 * 1024);
                 REQUIRE(result.results.size() == 1);
                 CHECK(result.results[0].events_processed ==
                       std::size_t{GOOD + 1});
 
                 trace::reader::TraceReader reader(
-                    {.file_path = file, .index_dir = env.dir() + "/idx"});
+                    {.file_path = file, .index_dir = env.dir() / "idx"});
                 REQUIRE(reader.has_index());
                 const auto found = [&](dstd::StringView query) {
                     trace::reader::ReadConfig rc;
@@ -526,8 +527,8 @@ TEST_SUITE("IndexParseWalks") {
         CHECK(result.results[0].events_processed == tags.size());
 
         trace::reader::TraceReader reader(
-            {.file_path = env.dir() + "/mixed.pfw.gz",
-             .index_dir = env.dir() + "/idx"});
+            {.file_path = env.dir() / "mixed.pfw.gz",
+             .index_dir = env.dir() / "idx"});
         REQUIRE(reader.has_index());
         for (const auto& tag : tags) {
             trace::reader::ReadConfig rc;
@@ -568,8 +569,8 @@ TEST_SUITE("IndexParseWalks") {
         CHECK(result.results[0].events_processed == std::size_t{GOOD + 3});
 
         trace::reader::TraceReader reader(
-            {.file_path = env.dir() + "/shape.pfw.gz",
-             .index_dir = env.dir() + "/idx"});
+            {.file_path = env.dir() / "shape.pfw.gz",
+             .index_dir = env.dir() / "idx"});
         REQUIRE(reader.has_index());
         for (const char* tag : {"g0", "g39"}) {
             trace::reader::ReadConfig rc;
@@ -641,11 +642,11 @@ TEST_SUITE("IndexParseWalks") {
         }
         out += "]\n";
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::String file =
-            dftu_utils_test::write_gz_trace(env.dir() + "/long.pfw.gz", out);
+        const dstd::Path file =
+            dftu_utils_test::write_gz_trace(env.dir() / "long.pfw.gz", out);
         trace::internal::parse_walks::g_record_walks = 0;
         trace::internal::parse_walks::g_count = true;
-        const auto result = build_one(file, env.dir() + "/idx");
+        const auto result = build_one(file, env.dir() / "idx");
         trace::internal::parse_walks::g_count = false;
         REQUIRE(result.results.size() == 1);
         CHECK(result.results[0].events_processed == std::size_t{LINES});

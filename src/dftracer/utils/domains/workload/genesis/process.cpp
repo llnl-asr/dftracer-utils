@@ -22,6 +22,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -187,10 +188,10 @@ template <class T>
 using GResult = dstd::Expected<T, GroupError>;
 
 dstd::Unexpected<GroupError> fail(
-    dstd::String file, dstd::String reason,
+    dstd::StringView file, dstd::StringView reason,
     common::ErrorCode code = common::ErrorCode::Parse) {
     return dstd::Unexpected<GroupError>(
-        GroupError{code, std::move(file), std::move(reason)});
+        GroupError{code, dstd::String(file), dstd::String(reason)});
 }
 
 dstd::Unexpected<GroupError> fail_from(const dstd::Error& e) {
@@ -550,17 +551,18 @@ class GroupReader {
 
     explicit GroupReader(GroupMem& mem) : mem_(&mem), charge_(mem) {}
 
-    coro::CoroTask<GResult<void>> read(dstd::String file) {
+    coro::CoroTask<GResult<void>> read(dstd::Path file) {
         // An unfinished run is skipped, not counted from a recovered tail.
-        auto gen = async_streaming_gz_lines(dstd::String(file), 0, 0,
+        auto gen = async_streaming_gz_lines(file, 0, 0,
                                             /*recover_truncated=*/false);
         std::size_t n = 0;
         for (;;) {
             auto line = co_await gen.next();
             if (!line) break;
             if (!*line)
-                co_return fail(file, dstd::String(line->error().message()));
-            auto st = handle_line(file, (*line)->content);
+                co_return fail(file.str(),
+                               dstd::String(line->error().message()));
+            auto st = handle_line(file.str(), (*line)->content);
             if (!st) co_return st;
             if (++n % 4096 == 0) co_await coro::maybe_yield();
         }
@@ -607,7 +609,7 @@ class GroupReader {
         }
     }
 
-    GResult<void> load_gpu_csv(dstd::Span<const dstd::String> files) {
+    GResult<void> load_gpu_csv(dstd::Span<const dstd::Path> files) {
         static constexpr const char* FIELDS[] = {
             "gpu.power.GPU_", "gpu.utilization.GPU_", "gpu.memory_used.GPU_"};
         for (const auto& f : files) {
@@ -632,13 +634,14 @@ class GroupReader {
                     rest.remove_prefix(c + 1);
                 }
                 if (cols.size() != 6)
-                    return fail(f, "GPU CSV row without 6 columns");
+                    return fail(f.str(), "GPU CSV row without 6 columns");
                 const auto hh = host_hash.find(dstd::String(cols[1]));
                 if (hh == host_hash.end())
                     return fail(
-                        f, dstd::fmt<"no HH metadata for host {}">(cols[1]));
+                        f.str(),
+                        dstd::fmt<"no HH metadata for host {}">(cols[1]));
                 const auto parsed = dstd::from_chars<double>(cols[0]);
-                if (!parsed) return fail(f, "stod: no conversion");
+                if (!parsed) return fail(f.str(), "stod: no conversion");
                 const auto ts =
                     static_cast<std::int64_t>(std::llround(*parsed * 1e6));
                 auto& h = host_series(hh->second);
@@ -646,7 +649,7 @@ class GroupReader {
                     auto& s = h[FIELDS[k] + dstd::String(cols[2])];
                     s.kind = Kind::Gauge;
                     const auto value = dstd::from_chars<double>(cols[3 + k]);
-                    if (!value) return fail(f, "stod: no conversion");
+                    if (!value) return fail(f.str(), "stod: no conversion");
                     if (auto st = add_sample(s, ts, *value); !st) return st;
                 }
             }
@@ -1300,7 +1303,7 @@ struct ReaderSize {
 // The READER_BYTES slots a reader of `file` takes: one for its buffers and as
 // many as its decoded gzip member needs, the size the decoder takes from the
 // file's last trailer. A file whose size cannot be read takes UNKNOWN_SLOTS.
-coro::CoroTask<ReaderSize> reader_size(dstd::String file) {
+coro::CoroTask<ReaderSize> reader_size(dstd::Path file) {
     ReaderSize out;
     co_await probe_slots().acquire(1);
     SlotGuard probe(probe_slots(), 1);
@@ -1329,7 +1332,7 @@ coro::CoroTask<ReaderSize> reader_size(dstd::String file) {
     co_return out;
 }
 
-coro::CoroTask<FilePart> read_file(dstd::String file, GroupMem* mem,
+coro::CoroTask<FilePart> read_file(dstd::Path file, GroupMem* mem,
                                    coro::AsyncSemaphore* slots,
                                    std::uint64_t total_slots,
                                    GroupProgress* progress) {
@@ -1397,7 +1400,7 @@ using CallSorter = common::ExternalSorter<SortRec, SortLess>;
 // within the 47 bytes a pool name keeps.
 dstd::String group_pool_name(const RunGroup& g) {
     constexpr std::size_t KEEP = 39;
-    const dstd::StringView dir = g.dir;
+    const dstd::StringView dir = g.dir.str();
     return dstd::fmt<"genesis/{}">(
         dir.size() > KEEP ? dir.substr(dir.size() - KEEP) : dir);
 }

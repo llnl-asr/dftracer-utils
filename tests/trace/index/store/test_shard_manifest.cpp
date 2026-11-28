@@ -110,14 +110,12 @@ TEST_SUITE("shard_manifest") {
                   dstd::String(dir.path().str()))
                   .empty());
 
-        const dstd::String root = dstd::String(
+        const dstd::Path root =
             (dir.path() /
-             dstd::String(dftracer::utils::trace::index::INDEX_ROOT_NAME))
-                .str());
+             dstd::String(dftracer::utils::trace::index::INDEX_ROOT_NAME));
         dftu_utils_test::ok(
             trace::index::store::write_shard_manifest(root, sample()));
-        CHECK(trace::index::store::resolve_shard_set_root(
-                  dstd::String(dir.path().str())) == root);
+        CHECK(trace::index::store::resolve_shard_set_root(dir.path()) == root);
         CHECK(trace::index::store::resolve_shard_set_root(root) == root);
         CHECK(
             dstd::fs::exists(trace::index::shard_manifest_path(root)).value());

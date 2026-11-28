@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -14,7 +15,7 @@ namespace dftracer::utils::fileio::parallel {
 /// JSON/NDJSON, gzip members). Shards are left in place on failure.
 /// Returns 0 on success, -1 on any I/O failure.
 coro::CoroTask<int> merge_shards(dstd::CStringView target,
-                                 dstd::Vector<dstd::String> shards);
+                                 dstd::Vector<dstd::Path> shards);
 
 }  // namespace dftracer::utils::fileio::parallel
 

@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer.h>
@@ -32,8 +33,8 @@ class GzipReader : public Reader {
     std::size_t max_bytes() const override;
     std::size_t line_count() const override;
     bool has_damage() const override;
-    const dstd::String &archive_path() const override;
-    const dstd::String &index_path() const override;
+    dstd::PathView archive_path() const override;
+    dstd::PathView index_path() const override;
     void set_buffer_size(std::size_t size) override;
 
     coro::CoroTask<dstd::Result<std::size_t>> read_async(
@@ -67,8 +68,8 @@ class GzipReader : public Reader {
     coro::CoroTask<dstd::Result<void>> process_range(StreamConfig config,
                                                      LineProcessor &processor);
 
-    dstd::String gz_path_;
-    dstd::String index_path_;
+    dstd::Path gz_path_;
+    dstd::Path index_path_;
     bool is_open_;
     std::size_t default_buffer_size_;
     dstd::SharedPtr<dftracer::utils::trace::index::gzip::CheckpointIndexer>

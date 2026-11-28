@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
@@ -63,7 +64,7 @@ dstd::Optional<dstd::Vector<Root>> covering_roots(const ViewPlan& plan,
         return dstd::nullopt;
     }
     dstd::Vector<Root> roots;
-    dstd::HashMap<dstd::String, std::size_t> at;
+    dstd::Map<dstd::Path, std::size_t> at;
     bool seen_interval = false;
     for (const auto& f : plan.files) {
         if (f.index_path.empty()) {

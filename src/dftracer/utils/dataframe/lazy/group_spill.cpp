@@ -320,7 +320,7 @@ class GroupByCursor : public Cursor {
                 return common::make_error<
                     "group_by spill: cannot open part file {}">(
                     common::ErrorCode::Io, path);
-            const auto sized = dstd::fs::file_size(dstd::PathView(path));
+            const auto sized = dstd::fs::file_size(path);
             if (!sized)
                 return common::make_error<
                     "group_by spill: cannot stat part file {}">(
@@ -419,7 +419,7 @@ class GroupByCursor : public Cursor {
     }
 
     struct Part {
-        dstd::String path;
+        dstd::Path path;
         std::uint64_t bytes;
         int depth;
     };
@@ -428,7 +428,7 @@ class GroupByCursor : public Cursor {
     // salted hash, so the same keys spread over new parts. Blobs are folded
     // into one state first, so the pieces written are as large as a flush.
     dstd::Result<void> split_part(const Part& part) {
-        dstd::Vector<dstd::String> paths;
+        dstd::Vector<dstd::Path> paths;
         dstd::Vector<dstd::ScopedFile> out;
         dstd::Vector<std::uint64_t> bytes(GROUP_SPILL_PARTS, 0);
         {
@@ -532,7 +532,7 @@ class GroupByCursor : public Cursor {
     AggDynLayout layout_;
     Morsel result_;
     dstd::SharedPtr<spill::Dir> dir_;
-    dstd::Vector<dstd::String> part_paths_;
+    dstd::Vector<dstd::Path> part_paths_;
     dstd::Vector<dstd::ScopedFile> part_out_;
     dstd::Vector<std::uint64_t> part_bytes_;
     dstd::Vector<Part> todo_;

@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -47,7 +48,7 @@ std::size_t extract_id_from_json(dstd::StringView line);
 // Helper to create large JSON test data
 class LargeTestEnvironment {
    private:
-    dstd::String temp_dir_;
+    dstd::Path temp_dir_;
     std::size_t line_count_;
     std::size_t bytes_per_line_;
 
@@ -57,7 +58,7 @@ class LargeTestEnvironment {
         : bytes_per_line_(bytes_per_line) {
         // Calculate number of lines needed for target size
         line_count_ = (target_size_mb * 1024 * 1024) / bytes_per_line;
-        temp_dir_ = make_unique_test_path("dftu_robustness_test").str();
+        temp_dir_ = make_unique_test_path("dftu_robustness_test");
         REQUIRE(dstd::fs::create_directories(temp_dir_).has_value());
     }
 
@@ -68,13 +69,12 @@ class LargeTestEnvironment {
         }
     }
 
-    dstd::String create_large_gzip_file(
-        dstd::StringView name = "large_test.gz") {
-        dstd::String txt_file = temp_dir_ + "/" + dstd::String(name) + ".txt";
-        dstd::String gz_file = temp_dir_ + "/" + dstd::String(name);
+    dstd::Path create_large_gzip_file(dstd::StringView name = "large_test.gz") {
+        dstd::Path txt_file = temp_dir_ / dstd::fmt<"{}.txt">(name);
+        dstd::Path gz_file = temp_dir_ / name;
 
         dftu_utils_test::FileOut f(txt_file);
-        if (!f) return "";
+        if (!f) return {};
 
         constexpr std::size_t closing_size = 3;  // "\"}\n"
 
@@ -111,14 +111,14 @@ class LargeTestEnvironment {
         bool success =
             compress_file_to_gzip_multimember(txt_file, gz_file, 512 * 1024);
         dstd::fs::remove(txt_file).discard();
-        return success ? gz_file : "";
+        return success ? gz_file : dstd::Path();
     }
 
-    dstd::String get_index_path(dstd::CStringView gz_file) {
-        return dstd::String(gz_file) + ".idx";
+    dstd::Path get_index_path(dstd::PathView gz_file) {
+        return with_suffix(gz_file, ".idx");
     }
 
-    dstd::String dir() const { return temp_dir_; }
+    dstd::PathView dir() const { return temp_dir_; }
     std::size_t line_count() const { return line_count_; }
     std::size_t bytes_per_line() const { return bytes_per_line_; }
     bool is_valid() const { return dstd::fs::exists(temp_dir_).value(); }
@@ -219,8 +219,8 @@ static void push_id_range(
 // and building a file of this size is much of the cost of the test.
 struct Prepared {
     LargeTestEnvironment env;
-    dstd::String gz_file;
-    dstd::String idx_file;
+    dstd::Path gz_file;
+    dstd::Path idx_file;
     std::size_t total_lines = 0;
 
     Prepared(std::size_t size_mb, std::size_t bytes_per_line,
@@ -938,8 +938,8 @@ TEST_CASE("Robustness - Complete file reading equivalence") {
 
 TEST_CASE("Robustness - Memory and performance stress") {
     Prepared& fx = prepared(4, 64, 1.0);
-    const dstd::String gz_file = fx.gz_file;
-    const dstd::String idx_file = fx.idx_file;
+    const dstd::Path gz_file = fx.gz_file;
+    const dstd::Path idx_file = fx.idx_file;
 
     SUBCASE("Many small reads with different buffer sizes") {
         dstd::Vector<std::size_t> buffer_sizes = {256, 1024, 4096, 16384,
@@ -1101,8 +1101,8 @@ TEST_CASE("Robustness - Line-based reading stress tests") {
     // A larger file with bigger lines and small chunks, to force many
     // checkpoints with line counts.
     Prepared& fx = prepared(8, 1024, 0.5, true);
-    const dstd::String gz_file = fx.gz_file;
-    const dstd::String idx_file = fx.idx_file;
+    const dstd::Path gz_file = fx.gz_file;
+    const dstd::Path idx_file = fx.idx_file;
     LargeTestEnvironment& env = fx.env;
 
     printf("Expected lines: %zu, bytes per line: %zu, indexed lines: %zu\n",
@@ -1394,8 +1394,8 @@ TEST_CASE("Robustness - Line-based reading stress tests") {
 
 TEST_CASE("Robustness - Line reading consistency across multiple readers") {
     Prepared& fx = prepared(8, 128, 2.0, true);
-    const dstd::String gz_file = fx.gz_file;
-    const dstd::String idx_file = fx.idx_file;
+    const dstd::Path gz_file = fx.gz_file;
+    const dstd::Path idx_file = fx.idx_file;
     const std::size_t total_lines = fx.total_lines;
 
     SUBCASE("Multiple reader instances return identical results") {

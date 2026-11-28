@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -45,21 +46,20 @@ dstd::Vector<dstd::String> trace_lines() {
     };
 }
 
-dstd::String write_trace(TestEnvironment& env, dstd::Vector<dstd::String> lines,
-                         bool build = true) {
-    const dstd::String pfw = env.dir() + "/rows.pfw";
+dstd::Path write_trace(TestEnvironment& env, dstd::Vector<dstd::String> lines,
+                       bool build = true) {
+    const dstd::Path pfw = env.dir() / "rows.pfw";
     {
         dftu_utils_test::FileOut o(pfw);
         for (const auto& l : lines) o << l << "\n";
     }
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
     dstd::fs::remove(pfw).discard();
     if (build)
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}))
-                .build());
+        dftu_utils_test::ok(dftu_utils_test::ok(trace::index::Indexer::open(
+                                                    {dstd::String(gz.str())}))
+                                .build());
     return gz;
 }
 
@@ -133,9 +133,9 @@ TEST_SUITE("RowSetFold") {
 
     TEST_CASE("each stored row set equals the pipeline over every record") {
         TestEnvironment env(10);
-        const dstd::String gz = write_trace(env, trace_lines());
+        const dstd::Path gz = write_trace(env, trace_lines());
         const auto ixr = dftu_utils_test::ok(
-            trace::index::Indexer::open({dstd::String(dstd::StringView(gz))}));
+            trace::index::Indexer::open({dstd::String(gz.str())}));
         const View v = view_of(gz);
         for (const char* name : {"files", "hosts", "strings", "ranks"}) {
             CAPTURE(name);
@@ -161,9 +161,9 @@ TEST_SUITE("RowSetFold") {
         for (int i = 0; i < 30; ++i)
             lines.push_back(
                 R"({"gtype":"func","run":"ab","path":"main;f","ts":1,"depth":1,"count":2})");
-        const dstd::String gz = write_trace(env, lines);
+        const dstd::Path gz = write_trace(env, lines);
         const auto ixr = dftu_utils_test::ok(
-            trace::index::Indexer::open({dstd::String(dstd::StringView(gz))}));
+            trace::index::Indexer::open({dstd::String(gz.str())}));
         const View v = view_of(gz);
         const dataframe::DataFrame stored =
             dftu_utils_test::ok(ixr.rowset("runs"));
@@ -180,7 +180,7 @@ TEST_SUITE("RowSetFold") {
         for (int i = 0; i < 30; ++i)
             lines.push_back(
                 R"({"gtype":"func","run":"ab","path":"main;f","ts":1,"depth":1,"count":2})");
-        const dstd::String gz = write_trace(env, lines, /*build=*/false);
+        const dstd::Path gz = write_trace(env, lines, /*build=*/false);
         const View v = view_of(gz)
                            .group_by({GroupKey::field("gtype")})
                            .agg({{AggOp::Count, "", "n"}});
@@ -201,7 +201,7 @@ TEST_SUITE("RowSetFold") {
                         trace::index::indexed_rowsets(dftu_utils_test::ok_ref(
                             trace::index::get_schema("dftracer"))));
         ScanUnit unit;
-        unit.file_path = "x";
+        unit.file_path = dstd::Path("x");
         for (int i = 0; i < 2; ++i) {
             dftu_utils_test::ok(fold.step(
                 FoldBatch{dstd::Span<const FoldEvent>(events), unit}));
@@ -218,7 +218,7 @@ TEST_SUITE("RowSetFold") {
                             trace::index::get_schema("dftracer"))),
                         16);
         ScanUnit unit;
-        unit.file_path = "x";
+        unit.file_path = dstd::Path("x");
         dftu_utils_test::ok(
             fold.step(FoldBatch{dstd::Span<const FoldEvent>(events), unit}));
         fold.seal_unit(unit);
@@ -233,7 +233,7 @@ TEST_SUITE("RowSetFold") {
                         trace::index::indexed_rowsets(dftu_utils_test::ok_ref(
                             trace::index::get_schema("dftracer"))));
         ScanUnit unit;
-        unit.file_path = "x";
+        unit.file_path = dstd::Path("x");
         dftu_utils_test::ok(
             fold.step(FoldBatch{dstd::Span<const FoldEvent>(events), unit}));
         fold.drop_unit(unit);
@@ -282,9 +282,9 @@ TEST_SUITE("RowSetFold") {
             lines.push_back(
                 R"({"gtype":"func","run":"ab","path":"main;f","ts":1,"dur":{"sketch":"SK)" +
                 dstd::to_string(i) + R"(","count":2}})");
-        const dstd::String gz = write_trace(env, lines);
+        const dstd::Path gz = write_trace(env, lines);
         const auto ixr = dftu_utils_test::ok(
-            trace::index::Indexer::open({dstd::String(dstd::StringView(gz))}));
+            trace::index::Indexer::open({dstd::String(gz.str())}));
         const View v = view_of(gz);
         const dataframe::DataFrame f = dftu_utils_test::ok(
             v.duql("where dur.sketch == \"SK7\" | select path, dur.count")

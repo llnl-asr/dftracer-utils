@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -460,8 +461,8 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
     // The first root with a config fixes the span of a pre-aggregated counter
     // and the extra keys. A root without one says nothing about either.
     bool config_seen = false;
-    dstd::HashMap<dstd::String, std::size_t> root_of;
-    dstd::Map<dstd::String, trace::index::Snapshot> snapshots;
+    dstd::Map<dstd::Path, std::size_t> root_of;
+    dstd::Map<dstd::Path, trace::index::Snapshot> snapshots;
     for (const auto& f : plan.files) {
         std::size_t at = q.sources.size();
         bool indexed = false;
@@ -481,8 +482,7 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
                     if (!*config && !trace)
                         return "an index with no aggregation config";
                     AggQuerySource src;
-                    src.index_path =
-                        dstd::String(f.index_path.data(), f.index_path.size());
+                    src.index_path = f.index_path;
                     if (*config) {
                         src.params_hash = (*config)->params_hash;
                         if (!config_seen) {
@@ -531,16 +531,15 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
         }
         if (!indexed) {
             // A file with no usable index is a source of its own.
-            auto it = root_of.find(dstd::String());
+            auto it = root_of.find(dstd::Path());
             if (it == root_of.end()) {
                 AggQuerySource src;
-                it = root_of.emplace(dstd::String(), q.sources.size()).first;
+                it = root_of.emplace(dstd::Path(), q.sources.size()).first;
                 q.sources.push_back(std::move(src));
             }
             at = it->second;
         }
-        q.sources[at].files.emplace_back(f.file_path.data(),
-                                         f.file_path.size());
+        q.sources[at].files.push_back(f.file_path);
     }
 
     for (const auto& gk : p.keys) {

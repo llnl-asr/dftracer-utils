@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -30,8 +31,7 @@ class ParallelWriter {
     /// Create/truncate backing storage. `scope` may be null for layouts that
     /// don't spawn internal coroutines; padded-striped requires a non-null
     /// scope that outlives close().
-    virtual coro::CoroTask<int> open(dstd::String path,
-                                     std::size_t worker_count,
+    virtual coro::CoroTask<int> open(dstd::Path path, std::size_t worker_count,
                                      bool gzip_extension,
                                      coro::Scope* scope) = 0;
 
@@ -48,7 +48,7 @@ class ParallelWriter {
     virtual coro::CoroTask<int> close() = 0;
 
     /// One entry for striped; N entries (read order) for sharded.
-    virtual dstd::Vector<dstd::String> output_paths() const = 0;
+    virtual dstd::Vector<dstd::Path> output_paths() const = 0;
 
     /// Per-write_chunk layout entry: byte offset + length of one independently
     /// decompressable gzip member (or raw chunk for non-gzip layouts).
@@ -94,7 +94,7 @@ dstd::UniquePtr<ParallelWriter> make_padded_striped_writer(
 
 /// Everything needed to build a writer for a target path in one place.
 struct WriterRequest {
-    dstd::String path;
+    dstd::Path path;
     std::size_t baseline_workers;
     std::size_t default_flush_bytes;
     std::size_t buffer_headroom_bytes;

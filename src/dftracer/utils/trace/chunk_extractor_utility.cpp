@@ -101,7 +101,7 @@ ChunkExtractorUtility::extract_and_write(
     for (std::size_t i = 0; i < input.files.size(); ++i) {
         const auto& file = input.files[i];
         auto line_gen = fileio::lines::sources::async_streaming_gz_lines(
-            dstd::String(file), 0, 0, true,
+            file, 0, 0, true,
             i < input.open_files.size() ? input.open_files[i] : nullptr);
         for (;;) {
             auto line_opt = co_await line_gen.next();

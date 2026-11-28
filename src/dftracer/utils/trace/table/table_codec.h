@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_TABLE_TABLE_CODEC_H
 
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -32,7 +33,7 @@ struct WriteOptions {
 /// order. The frame's row index is not written; the caller passes the index
 /// levels as columns.
 dstd::Result<void> write_table(const dataframe::DataFrame& frame,
-                               dstd::StringView path,
+                               dstd::Path path,
                                dstd::StringView header_args_json,
                                const WriteOptions& options = {});
 
@@ -66,7 +67,7 @@ struct Table {
 /// format or format_version, a row that lacks a field or holds a value its
 /// dtype cannot take, a row that is not JSON, and a row count that differs
 /// from the header's. Blank lines are skipped.
-dstd::Result<Table> read_table(dstd::StringView path,
+dstd::Result<Table> read_table(dstd::PathView path,
                                const ReadOptions& options = {});
 
 }  // namespace dftracer::utils::trace::table

@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -37,6 +38,7 @@
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <doctest/doctest.h>
+#include <index_test_helpers.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/index/schemas/dft/agg/agg_events.h>
@@ -118,8 +120,8 @@ dstd::Vector<Ev> make_events(std::uint64_t seed) {
 
 // With `cut_mid_line` the gzip members are cut every CHECKPOINT_SIZE bytes of
 // text wherever that falls, so most members end inside a line.
-dstd::String write_trace(dstd::CStringView dir, int n, dstd::Vector<Ev> events,
-                         bool cut_mid_line) {
+dstd::Path write_trace(dstd::PathView dir, int n, dstd::Vector<Ev> events,
+                       bool cut_mid_line) {
     dftu_utils_test::TextOut out;
     out << "[\n";
     int id = 0;
@@ -139,13 +141,13 @@ dstd::String write_trace(dstd::CStringView dir, int n, dstd::Vector<Ev> events,
         out << "}}\n";
     }
     out << "]\n";
-    const dstd::String pfw =
-        dstd::String(dir) + "/t" + dstd::to_string(n) + ".pfw";
+    const dstd::Path pfw =
+        dir / (dstd::String("t") + dstd::to_string(n) + ".pfw");
     {
         dftu_utils_test::FileOut file(pfw);
         file << out.str();
     }
-    const dstd::String gz = pfw + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
     if (!cut_mid_line) {
         REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(
             pfw, gz, CHECKPOINT_SIZE));
@@ -314,9 +316,9 @@ void check_group(const trace::index::schemas::dft::agg::AggPartial& p,
 struct Fixture {
     dftu_utils_test::TestEnvironment env{10};
     dstd::Vector<Ev> events;  // all files
-    dstd::Vector<dstd::String> files;
-    dstd::String index_dir;
-    dstd::String index_path;
+    dstd::Vector<dstd::Path> files;
+    dstd::Path index_dir;
+    dstd::Path index_path;
 };
 
 void build_fixture_index(Fixture& fx, std::size_t checkpoint_size) {
@@ -325,13 +327,11 @@ void build_fixture_index(Fixture& fx, std::size_t checkpoint_size) {
     o.checkpoint_size = checkpoint_size;
     o.aggregation = make_config(FIVE_SECONDS_US);
     dftu_utils_test::ok(
-        dftu_utils_test::ok(
-            trace::index::Indexer::open(
-                dstd::Vector<dstd::String>(fx.files.begin(), fx.files.end()),
-                o))
+        dftu_utils_test::ok(trace::index::Indexer::open(
+                                dftu_utils_test::dstd_paths(fx.files), o))
             .build());
-    fx.index_path = dstd::String(
-        trace::internal::determine_index_path(fx.files[0], fx.index_dir));
+    fx.index_path =
+        trace::internal::determine_index_path(fx.files[0], fx.index_dir);
 }
 
 dstd::UniquePtr<Fixture> build(std::uint64_t interval_us, dstd::StringView tag,
@@ -345,17 +345,18 @@ dstd::UniquePtr<Fixture> build(std::uint64_t interval_us, dstd::StringView tag,
             write_trace(fx->env.dir(), i, events, cut_mid_line));
         fx->events.insert(fx->events.end(), events.begin(), events.end());
     }
-    fx->index_dir = fx->env.dir() + "/idx_" + dstd::String(tag);
+    fx->index_dir =
+        (fx->env.dir() / (dstd::String("idx_") + dstd::String(tag))).str();
     trace::index::IndexerOptions o;
     o.index_dir = fx->index_dir;
     o.checkpoint_size = CHECKPOINT_SIZE;
     o.parallelism = 4;
     o.aggregation = make_config(interval_us);
-    auto ix = dftu_utils_test::ok(trace::index::Indexer::open(
-        dstd::Vector<dstd::String>(fx->files.begin(), fx->files.end()), o));
+    auto ix = dftu_utils_test::ok(
+        trace::index::Indexer::open(dftu_utils_test::dstd_paths(fx->files), o));
     dftu_utils_test::ok(ix.build());
-    fx->index_path = dstd::String(
-        trace::internal::determine_index_path(fx->files[0], fx->index_dir));
+    fx->index_path =
+        trace::internal::determine_index_path(fx->files[0], fx->index_dir);
     return fx;
 }
 
@@ -624,7 +625,7 @@ TEST_SUITE("AggQuery") {
         // One process and thread per file, every event in one 5 s window: no
         // partial crosses a window or holds a second pid or tid.
         dftu_utils_test::TestEnvironment env{10};
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         for (int f = 0; f < 3; ++f) {
             dstd::Vector<Ev> events;
             for (int i = 0; i < 200; ++i) {
@@ -641,13 +642,13 @@ TEST_SUITE("AggQuery") {
             }
             files.push_back(write_trace(env.dir(), f, events, false));
         }
-        const dstd::String index_dir = env.dir() + "/idx_cmp";
+        const dstd::Path index_dir = env.dir() / "idx_cmp";
         trace::index::IndexerOptions o;
         o.index_dir = index_dir;
         o.checkpoint_size = CHECKPOINT_SIZE;
         o.parallelism = 2;
-        auto ix = dftu_utils_test::ok(trace::index::Indexer::open(
-            dstd::Vector<dstd::String>(files.begin(), files.end()), o));
+        auto ix = dftu_utils_test::ok(
+            trace::index::Indexer::open(dftu_utils_test::dstd_paths(files), o));
         dftu_utils_test::ok(ix.build());
 
         dstd::Vector<domains::analysis::comparator::ComparisonFilter> filters;
@@ -659,9 +660,7 @@ TEST_SUITE("AggQuery") {
             "comparator-side",
             coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
                 auto r = co_await domains::analysis::comparator::aggregate_side(
-                    dstd::Vector<dstd::String>(files.begin(), files.end()),
-                    dstd::String(index_dir), filters, FIVE_SECONDS_US, 0,
-                    strings);
+                    files, index_dir, filters, FIVE_SECONDS_US, 0, strings);
                 if (r)
                     side = std::move(*r);
                 else
@@ -902,29 +901,27 @@ TEST_SUITE("AggQuery") {
 
     TEST_CASE("a filter that keeps every record re-reads the same rows") {
         auto fx = dstd::make_unique<Fixture>();
-        const dstd::String pfw = fx->env.dir() + "/mixed.pfw";
+        const dstd::Path pfw = fx->env.dir() / "mixed.pfw";
         {
             dftu_utils_test::FileOut file(pfw);
             file << mixed_trace();
         }
-        const dstd::String gz = pfw + ".gz";
+        const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
         REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(
             pfw, gz, CHECKPOINT_SIZE));
         dstd::fs::remove(pfw).discard();
         fx->files.push_back(gz);
-        fx->index_dir = fx->env.dir() + "/idx_mixed";
+        fx->index_dir = (fx->env.dir() / "idx_mixed").str();
         trace::index::IndexerOptions o;
         o.index_dir = fx->index_dir;
         o.checkpoint_size = CHECKPOINT_SIZE;
         o.aggregation = make_config(FIVE_SECONDS_US);
         dftu_utils_test::ok(
             dftu_utils_test::ok(trace::index::Indexer::open(
-                                    dstd::Vector<dstd::String>(
-                                        fx->files.begin(), fx->files.end()),
-                                    o))
+                                    dftu_utils_test::dstd_paths(fx->files), o))
                 .build());
-        fx->index_path = dstd::String(
-            trace::internal::determine_index_path(gz, fx->index_dir));
+        fx->index_path =
+            trace::internal::determine_index_path(gz, fx->index_dir);
 
         // Every key finer than category and name, with quantiles: the stored
         // partials answer none of it whole, so every chunk is re-read.
@@ -1075,8 +1072,8 @@ TEST_SUITE("AggQuery") {
                  << "\n";
         text << "]\n";
         fx->files.push_back(dftu_utils_test::write_gz_trace(
-            fx->env.dir() + "/one.pfw.gz", text.str()));
-        fx->index_dir = fx->env.dir() + "/idx_one";
+            fx->env.dir() / "one.pfw.gz", text.str()));
+        fx->index_dir = (fx->env.dir() / "idx_one").str();
         build_fixture_index(*fx, std::size_t{64} << 10);
 
         auto indexer = dstd::make_shared<trace::index::gzip::GzipIndexer>(
@@ -1107,8 +1104,8 @@ TEST_SUITE("AggQuery") {
                  << R"(,"dur":1,"args":{}})" << "\n";
         text << "]\n";
         fx->files.push_back(dftu_utils_test::write_gz_trace(
-            fx->env.dir() + "/tiny.pfw.gz", text.str()));
-        fx->index_dir = fx->env.dir() + "/idx_tiny";
+            fx->env.dir() / "tiny.pfw.gz", text.str()));
+        fx->index_dir = (fx->env.dir() / "idx_tiny").str();
         build_fixture_index(*fx, ONE_CHUNK);
 
         AggQuery q = make_query(*fx, Ask{}, FIVE_SECONDS_US);
@@ -1152,8 +1149,8 @@ TEST_SUITE("AggQuery") {
             line(1 + i % 3, "good", R"({"n":)" + dstd::to_string(i) + "}", 10);
         text << "]\n";
         fx->files.push_back(dftu_utils_test::write_gz_trace(
-            fx->env.dir() + "/odd.pfw.gz", text.str()));
-        fx->index_dir = fx->env.dir() + "/idx_odd";
+            fx->env.dir() / "odd.pfw.gz", text.str()));
+        fx->index_dir = (fx->env.dir() / "idx_odd").str();
         build_fixture_index(*fx, std::size_t{64} << 20);
 
         Ask ask;

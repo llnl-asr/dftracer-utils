@@ -12,6 +12,7 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/constants.h>
@@ -102,24 +103,19 @@ dstd::String substituted(const cli::PluginTemplate& file,
 }
 
 /// Write one file, creating the folders above it.
-dstd::Result<void> write_project_file(dstd::StringView path,
+dstd::Result<void> write_project_file(dstd::PathView path,
                                       dstd::StringView data) {
-    const dstd::StringView view(path);
-    const std::size_t slash = view.find_last_of('/');
-    if (slash != dstd::StringView::npos) {
-        auto made =
-            dstd::fs::create_directories(dstd::PathView(view.substr(0, slash)));
+    const dstd::PathView parent = path.parent();
+    if (!parent.empty()) {
+        auto made = dstd::fs::create_directories(parent);
         if (!made.has_value()) return made.error();
     }
-    return dstd::fs::write_file(dstd::PathView(path), data);
+    return dstd::fs::write_file(path, data);
 }
 
-int run_new(dstd::StringView kind, dstd::StringView name,
-            dstd::StringView dir) {
-    const dstd::String root =
-        dir.empty() ? dstd::String(".") : dstd::String(dir);
-    const dstd::String project = dstd::fmt<"{}/{}">(root, name);
-    auto exists = dstd::fs::exists(dstd::PathView(project));
+int run_new(dstd::StringView kind, dstd::StringView name, dstd::PathView dir) {
+    const dstd::Path project = (dir.empty() ? dstd::PathView(".") : dir) / name;
+    auto exists = dstd::fs::exists(project);
     if (!exists.has_value()) {
         DFTRACER_UTILS_LOG_ERROR("Error: {}", exists.error().format());
         return 1;
@@ -127,7 +123,7 @@ int run_new(dstd::StringView kind, dstd::StringView name,
     if (*exists) {
         DFTRACER_UTILS_LOG_ERROR(
             "Error: {} already exists; move it away or pick another name",
-            project);
+            project.str());
         return 1;
     }
     dstd::String listing;
@@ -138,15 +134,14 @@ int run_new(dstd::StringView kind, dstd::StringView name,
         const dstd::StringView leaf = relative.starts_with("sample/")
                                           ? relative
                                           : relative.substr(kind.size() + 1);
-        const dstd::String path =
-            dstd::fmt<"{}/{}">(project, target_path(leaf));
+        const dstd::Path path = project / target_path(leaf);
         auto written = write_project_file(path, substituted(file, name));
         if (!written.has_value()) {
             DFTRACER_UTILS_LOG_ERROR("Error: {}", written.error().format());
             return 1;
         }
         listing += "  ";
-        listing += path;
+        listing += path.str();
         listing += '\n';
     }
     if (listing.empty()) {
@@ -167,26 +162,24 @@ class TempIndexRoot {
    public:
     TempIndexRoot() {
         static int counter = 0;
-        const dstd::Path temp = dstd::fs::temp_directory();
-        const dstd::String root(temp.str());
-        path_ = dstd::fmt<"{}/dftracer_plugin_{}_{}">(
-            root, static_cast<long long>(::getpid()), ++counter);
-        auto made = dstd::fs::create_directories(dstd::PathView(path_));
-        if (!made.has_value()) path_.clear();
+        path_ = dstd::fs::temp_directory() /
+                dstd::fmt<"dftracer_plugin_{}_{}">(
+                    static_cast<long long>(::getpid()), ++counter);
+        auto made = dstd::fs::create_directories(path_);
+        if (!made.has_value()) path_ = {};
     }
     TempIndexRoot(const TempIndexRoot&) = delete;
     TempIndexRoot& operator=(const TempIndexRoot&) = delete;
     ~TempIndexRoot() {
         if (path_.empty()) return;
         // Nothing can report a folder that stays behind: the run is over.
-        [[maybe_unused]] auto removed =
-            dstd::fs::remove_all(dstd::PathView(path_));
+        [[maybe_unused]] auto removed = dstd::fs::remove_all(path_);
     }
 
-    dstd::StringView path() const { return dstd::StringView(path_); }
+    dstd::PathView path() const { return path_; }
 
    private:
-    dstd::String path_;
+    dstd::Path path_;
 };
 
 void print_line(dstd::StringView prefix, dstd::StringView text) {
@@ -204,7 +197,7 @@ void print_each_line(dstd::StringView prefix, dstd::StringView text) {
     }
 }
 
-int report_golden(dstd::StringView tests_dir, bool record,
+int report_golden(dstd::PathView tests_dir, bool record,
                   const plugins::host::Plugins* folds) {
     auto files = cli::golden_test_files(tests_dir);
     if (!files.has_value()) {
@@ -213,7 +206,8 @@ int report_golden(dstd::StringView tests_dir, bool record,
     }
     if (files->empty()) {
         std::printf("golden: no .test file in %.*s\n",
-                    static_cast<int>(tests_dir.size()), tests_dir.data());
+                    static_cast<int>(tests_dir.str().size()),
+                    tests_dir.str().data());
         return 0;
     }
     // The queries build an index of the inputs they read. It goes in a folder
@@ -225,27 +219,25 @@ int report_golden(dstd::StringView tests_dir, bool record,
     }
     std::size_t passed = 0;
     std::size_t failed = 0;
-    for (const dstd::String& path : *files) {
-        const dstd::StringView path_view(path);
-        auto text = dstd::fs::read_file(dstd::PathView(path));
+    for (const dstd::Path& path : *files) {
+        const dstd::StringView path_view = path.str();
+        auto text = dstd::fs::read_file(path);
         if (!text.has_value()) {
             print_line("golden: ", text.error().message());
             ++failed;
             continue;
         }
-        auto parsed =
-            cli::parse_golden_file(dstd::StringView(*text), path_view);
+        auto parsed = cli::parse_golden_file(dstd::StringView(*text), path);
         if (!parsed.has_value()) {
             print_line("golden: ", parsed.error().message());
             ++failed;
             continue;
         }
-        const std::size_t slash = path_view.find_last_of('/');
-        const dstd::String base = slash == dstd::StringView::npos
-                                      ? dstd::String(".")
-                                      : path.substr(0, slash);
-        auto ran = cli::run_golden_file(*parsed, dstd::StringView(base),
-                                        index_root.path(), record, folds);
+        const dstd::PathView parent = path.view().parent();
+        const dstd::PathView base =
+            parent.empty() ? dstd::PathView(".") : parent;
+        auto ran = cli::run_golden_file(*parsed, base, index_root.path(),
+                                        record, folds);
         if (!ran.has_value()) {
             print_line("golden: ", ran.error().message());
             ++failed;
@@ -274,13 +266,13 @@ int report_golden(dstd::StringView tests_dir, bool record,
     return failed == 0 ? 0 : 1;
 }
 
-int report_plugin(dstd::StringView lib, dstd::StringView tests_dir,
-                  bool record) {
+int report_plugin(dstd::PathView lib, dstd::PathView tests_dir, bool record) {
     int code = 0;
-    std::printf("checking: %.*s\n", static_cast<int>(lib.size()), lib.data());
+    std::printf("checking: %.*s\n", static_cast<int>(lib.str().size()),
+                lib.str().data());
     {
         auto builder = plugins::host::Plugins::builder();
-        builder.add(dstd::String(lib));
+        builder.add(dstd::Path(lib));
         auto loaded = builder.build();
         if (!loaded.has_value()) {
             print_line("load error: ", loaded.error().message());
@@ -366,15 +358,15 @@ dstd::Vector<dstd::String> child_env() {
     return env;
 }
 
-int run_check(dstd::StringView argv0, dstd::StringView lib,
-              dstd::StringView tests, bool record) {
+int run_check(dstd::StringView argv0, dstd::PathView lib, dstd::PathView tests,
+              bool record) {
     dstd::Vector<dstd::String> owned;
     owned.push_back(self_path(argv0));
     owned.push_back(dstd::String(CHECK_CHILD_FLAG));
-    owned.push_back(dstd::String(lib));
+    owned.push_back(dstd::String(lib.str()));
     if (!tests.empty()) {
         owned.push_back(dstd::String("--tests"));
-        owned.push_back(dstd::String(tests));
+        owned.push_back(dstd::String(tests.str()));
     }
     if (record) owned.push_back(dstd::String("--record"));
     dstd::Vector<char*> argv;
@@ -466,10 +458,10 @@ int run_check(dstd::StringView argv0, dstd::StringView lib,
 class PluginArgParse : public cli::ArgParse {
    public:
     dstd::Vector<dstd::StringView> words;
-    dstd::StringView dir;
-    dstd::StringView tests;
+    dstd::PathView dir;
+    dstd::PathView tests;
     bool record = false;
-    dstd::StringView lib;
+    dstd::PathView lib;
 
     explicit PluginArgParse(cli::ArgParser& p) : ArgParse(p) {}
 
@@ -503,8 +495,7 @@ int main(int argc, char** argv) {
         "crash.",
         [argv0](PluginArgParse& cli) -> int {
             if (!cli.lib.empty())
-                return report_plugin(dstd::String(cli.lib), cli.tests,
-                                     cli.record);
+                return report_plugin(cli.lib, cli.tests, cli.record);
             if (cli.words.empty()) {
                 DFTRACER_UTILS_LOG_ERROR(
                     "Error: name a subcommand: new <kind> <name>, or check "
@@ -543,7 +534,7 @@ int main(int argc, char** argv) {
                         "[--tests DIR] [--record]");
                     return 1;
                 }
-                return run_check(argv0, dstd::String(cli.words[1]), cli.tests,
+                return run_check(argv0, dstd::PathView(cli.words[1]), cli.tests,
                                  cli.record);
             }
             DFTRACER_UTILS_LOG_ERROR("Error: unknown subcommand '{}'",

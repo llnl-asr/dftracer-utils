@@ -21,8 +21,8 @@ namespace dftracer::utils::fileio {
  * @brief Input for file decompression workflow.
  */
 struct FileDecompressionUtilityInput {
-    dstd::String input_path;  ///< Input .gz file path
-    dstd::String
+    dstd::Path input_path;  ///< Input .gz file path
+    dstd::Path
         output_path;  ///< Output decompressed file path (empty = auto-generate)
 
     /**
@@ -30,9 +30,8 @@ struct FileDecompressionUtilityInput {
      *
      * Strips .gz extension from input path to generate output path.
      */
-    static FileDecompressionUtilityInput from_file(
-        dstd::StringView input_path) {
-        dstd::String output(input_path);
+    static FileDecompressionUtilityInput from_file(dstd::Path input_path) {
+        dstd::String output(input_path.str());
 
         // Strip .gz extension if present
         if (output.size() > 3 && output.ends_with(".gz")) {
@@ -42,14 +41,15 @@ struct FileDecompressionUtilityInput {
             output += ".decompressed";
         }
 
-        return FileDecompressionUtilityInput{dstd::String(input_path), output};
+        return FileDecompressionUtilityInput{std::move(input_path),
+                                             dstd::Path(output)};
     }
 
     /**
      * @brief Fluent builder: Set output path.
      */
-    FileDecompressionUtilityInput& with_output(dstd::StringView path) {
-        output_path = dstd::String(path);
+    FileDecompressionUtilityInput& with_output(dstd::Path path) {
+        output_path = std::move(path);
         return *this;
     }
 };
@@ -61,18 +61,18 @@ struct FileDecompressionUtilityInput {
  * this struct carries only the successful-result data.
  */
 struct FileDecompressionUtilityOutput {
-    dstd::String input_path;        ///< Original .gz input file path
-    dstd::String output_path;       ///< Decompressed output file path
+    dstd::Path input_path;          ///< Original .gz input file path
+    dstd::Path output_path;         ///< Decompressed output file path
     std::size_t compressed_size;    ///< Compressed file size (bytes)
     std::size_t decompressed_size;  ///< Decompressed file size (bytes)
 
     FileDecompressionUtilityOutput()
         : compressed_size(0), decompressed_size(0) {}
 
-    FileDecompressionUtilityOutput& with_paths(dstd::StringView in_path,
-                                               dstd::StringView out_path) {
-        input_path = in_path;
-        output_path = out_path;
+    FileDecompressionUtilityOutput& with_paths(dstd::Path in_path,
+                                               dstd::Path out_path) {
+        input_path = std::move(in_path);
+        output_path = std::move(out_path);
         return *this;
     }
 
@@ -125,29 +125,27 @@ class FileDecompressorUtility {
                     input.input_path, input.output_path))
             co_return dstd::Unexpected(std::move(*missing));
 
-        const auto compressed =
-            dstd::fs::file_size(dstd::PathView(input.input_path));
+        const auto compressed = dstd::fs::file_size(input.input_path);
         if (!compressed) co_return failed(input, compressed.error());
 
         auto opened = co_await runtime::io::open_file(input.input_path, {});
         if (!opened) {
             co_return common::make_error<"Cannot open file: {}">(
-                common::ErrorCode::Io, input.input_path);
+                common::ErrorCode::Io, input.input_path.str());
         }
         const dstd::File fd_file = std::move(*opened);
 
         const auto st = fd_file.stat();
         if (!st) {
             co_return common::make_error<"Cannot stat file: {}">(
-                common::ErrorCode::Io, input.input_path);
+                common::ErrorCode::Io, input.input_path.str());
         }
 
         auto written =
             co_await write_plain(input, fd_file.native_handle(), st->size);
         if (!written) co_return failed(input, written.error());
 
-        const auto decompressed =
-            dstd::fs::file_size(dstd::PathView(input.output_path));
+        const auto decompressed = dstd::fs::file_size(input.output_path);
         if (!decompressed) co_return failed(input, decompressed.error());
 
         FileDecompressionUtilityOutput payload;
@@ -167,8 +165,8 @@ class FileDecompressorUtility {
     static coro::CoroTask<dstd::Result<void>> write_plain(
         const FileDecompressionUtilityInput& input, int fd,
         std::uint64_t size) {
-        auto opened = fileio::StreamingFileWriterUtility::open(
-            dstd::PathView(input.output_path));
+        auto opened =
+            fileio::StreamingFileWriterUtility::open(input.output_path);
         if (!opened) co_return opened.error();
         auto writer = std::move(*opened);
 

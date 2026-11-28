@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/trace/writer/trace_writer.h>
 
 #include <cmath>
@@ -81,7 +82,7 @@ TraceWriter::TraceWriter(TraceWriter&&) noexcept = default;
 TraceWriter& TraceWriter::operator=(TraceWriter&&) noexcept = default;
 TraceWriter::~TraceWriter() = default;
 
-dstd::Result<TraceWriter> TraceWriter::open(dstd::StringView path,
+dstd::Result<TraceWriter> TraceWriter::open(dstd::Path path,
                                             TraceWriterOptions opts) {
     fileio::GzipWriterOptions gz;
     gz.member_size = opts.member_size;
@@ -89,7 +90,7 @@ dstd::Result<TraceWriter> TraceWriter::open(dstd::StringView path,
     gz.workers = opts.workers;
     gz.compress = opts.compress;
     auto opened =
-        fileio::GzipLineWriterBlocking::open(dstd::String(path), std::move(gz));
+        fileio::GzipLineWriterBlocking::open(std::move(path), std::move(gz));
     if (!opened) return opened.error();
     return TraceWriter(std::move(*opened), opts.member_size);
 }

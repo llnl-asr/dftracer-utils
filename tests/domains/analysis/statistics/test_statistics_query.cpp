@@ -14,8 +14,8 @@ static TraceStatistics make_test_stats() {
     TraceStatistics ts;
     ts.success = true;
     ts.chunk_count = 2;
-    ts.file_path = "/test/file.pfw.gz";
-    ts.index_path = "/test/file.pfw.gz.idx";
+    ts.file_path = dstd::Path("/test/file.pfw.gz");
+    ts.index_path = dstd::Path("/test/file.pfw.gz.idx");
 
     // Simulate a variety of events
     ts.merged.update_from_event("read", "POSIX", 1, 1, 1000, 100);

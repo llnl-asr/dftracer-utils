@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -191,21 +192,35 @@ inline dftracer::utils::dstd::Path make_unique_test_path(
     return path;
 }
 
+/// `path` as one command line argument.
+inline dftracer::utils::dstd::String cli_arg(
+    dftracer::utils::dstd::PathView path) {
+    return dftracer::utils::dstd::String(path.str());
+}
+
+/// `path` with `suffix` appended to its last component.
+inline dftracer::utils::dstd::Path with_suffix(
+    dftracer::utils::dstd::PathView path,
+    dftracer::utils::dstd::StringView suffix) {
+    return dftracer::utils::dstd::Path(
+        dftracer::utils::dstd::fmt<"{}{}">(path, suffix));
+}
+
 /// Write `content` as a gzip trace at `path` and return that path. Traces
 /// must be gzip, so fixtures that used to be written as plain .pfw go
 /// through this.
-dftracer::utils::dstd::String write_gz_trace(
+dftracer::utils::dstd::Path write_gz_trace(
     dftracer::utils::dstd::CStringView path,
     dftracer::utils::dstd::StringView content);
 
 /// Like write_gz_trace, but in stored (uncompressed) deflate blocks written
 /// here, so the file has the same bytes whichever zlib the process loads. For
 /// tests that compare an index with recorded digests.
-dftracer::utils::dstd::String write_stored_gz_trace(
-    dftracer::utils::dstd::StringView path,
+dftracer::utils::dstd::Path write_stored_gz_trace(
+    dftracer::utils::dstd::PathView path,
     dftracer::utils::dstd::StringView content);
 
-bool compress_file_to_gzip(dftracer::utils::dstd::StringView input_file,
+bool compress_file_to_gzip(dftracer::utils::dstd::PathView input_file,
                            dftracer::utils::dstd::CStringView output_file);
 
 /// Like compress_file_to_gzip but emits a multi-member gzip: the input is
@@ -214,14 +229,14 @@ bool compress_file_to_gzip(dftracer::utils::dstd::StringView input_file,
 /// by member, so multi-member output keeps a read from re-inflating the whole
 /// file to reach a mid-file offset.
 bool compress_file_to_gzip_multimember(
-    dftracer::utils::dstd::StringView input_file,
-    dftracer::utils::dstd::StringView output_file, std::size_t member_bytes);
+    dftracer::utils::dstd::PathView input_file,
+    dftracer::utils::dstd::PathView output_file, std::size_t member_bytes);
 
 /// Build the index for a single gzip trace via the batch pipeline, blocking.
 /// Returns true if indexed or already up to date. Empty `index_dir` writes
 /// next to the trace; a 0 checkpoint size means the default.
-bool build_index(dftracer::utils::dstd::StringView gz,
-                 dftracer::utils::dstd::StringView index_dir = "",
+bool build_index(dftracer::utils::dstd::PathView gz,
+                 dftracer::utils::dstd::PathView index_dir = "",
                  std::size_t checkpoint_size = 0);
 
 class TestEnvironment {
@@ -233,32 +248,32 @@ class TestEnvironment {
     TestEnvironment& operator=(const TestEnvironment&) = delete;
     ~TestEnvironment();
 
-    const dftracer::utils::dstd::String& dir() const;
+    const dftracer::utils::dstd::Path& dir() const;
     bool is_valid() const;
-    dftracer::utils::dstd::String
+    dftracer::utils::dstd::Path
     create_test_file();  // Format-aware file creation
-    dftracer::utils::dstd::String create_test_gzip_file();
-    dftracer::utils::dstd::String get_index_path(
-        dftracer::utils::dstd::CStringView gz_file);
+    dftracer::utils::dstd::Path create_test_gzip_file();
+    dftracer::utils::dstd::Path get_index_path(
+        dftracer::utils::dstd::PathView gz_file);
     Format format() const { return format_; }
 
     // DFTracer-specific test file creation
-    dftracer::utils::dstd::String create_dft_test_file(int event_count = 100);
-    dftracer::utils::dstd::String create_dft_test_gzip_file(
+    dftracer::utils::dstd::Path create_dft_test_file(int event_count = 100);
+    dftracer::utils::dstd::Path create_dft_test_gzip_file(
         int event_count = 100);
 
     // Multi-run trace: `run_count` app spans (one pid each), separated by
     // `gap_us` idle time. Returns the .pfw.gz path.
-    dftracer::utils::dstd::String create_dft_multirun_gzip_file(
+    dftracer::utils::dstd::Path create_dft_multirun_gzip_file(
         int run_count, std::uint64_t run_us = 10000,
         std::uint64_t gap_us = 5000);
 
    private:
     std::size_t line_count_;
-    dftracer::utils::dstd::String test_dir_;
+    dftracer::utils::dstd::Path test_dir_;
     Format format_;
 
-    dftracer::utils::dstd::String create_test_gzip_file_impl();
+    dftracer::utils::dstd::Path create_test_gzip_file_impl();
 };
 
 // -- Running a built binary from a test --
@@ -359,8 +374,10 @@ void append_text(dftracer::utils::dstd::String& out, const T& value) {
             text, text + sizeof(text), static_cast<double>(value), 6);
         out.append(text,
                    end != nullptr ? static_cast<std::size_t>(end - text) : 0);
+    } else if constexpr (std::is_same_v<T, dftracer::utils::dstd::Path>) {
+        out.append(value.str());
     } else {
-        out.append(dftracer::utils::dstd::StringView(value));
+        out.append(value);
     }
 }
 
@@ -498,13 +515,10 @@ class ScopedTestDir {
     }
 
     const dftracer::utils::dstd::Path& path() const { return path_; }
-    dftracer::utils::dstd::String str() const {
-        return dftracer::utils::dstd::String(path_.str());
-    }
     /// `name` resolved inside the directory.
-    dftracer::utils::dstd::String file(
+    dftracer::utils::dstd::Path file(
         dftracer::utils::dstd::StringView name) const {
-        return dftracer::utils::dstd::String((path_ / name).str());
+        return path_ / name;
     }
 
     /// Write `content` at `relative_path`, creating any parent directories.

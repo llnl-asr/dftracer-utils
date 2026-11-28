@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -47,35 +48,34 @@ using test_view_common::full_scan_frame;
 
 // `lines` as a gzip of members of about `member_bytes`, indexed with small
 // checkpoints so each member is its own chunk.
-dstd::String write_gz(TestEnvironment& env, dstd::StringView name,
-                      dstd::Span<const dstd::String> lines,
-                      std::size_t member_bytes = 256) {
-    const dstd::String plain = env.dir() + "/" + dstd::String(name) + ".ndjson";
+dstd::Path write_gz(TestEnvironment& env, dstd::StringView name,
+                    dstd::Span<const dstd::String> lines,
+                    std::size_t member_bytes = 256) {
+    const dstd::Path plain = env.dir() / (dstd::String(name) + ".ndjson");
     {
         dftu_utils_test::FileOut o(plain);
         for (const auto& l : lines) o << l << "\n";
     }
-    const dstd::String gz = plain + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
     REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
                                                                member_bytes));
     dstd::fs::remove(plain).discard();
     return gz;
 }
 
-dstd::String write_indexed(TestEnvironment& env, dstd::StringView name,
-                           dstd::Vector<dstd::String> lines,
-                           std::size_t member_bytes = 256,
-                           dstd::StringView schema = "",
-                           std::uint64_t tier_interval_us = 0) {
-    const dstd::String gz = write_gz(env, name, lines, member_bytes);
+dstd::Path write_indexed(TestEnvironment& env, dstd::StringView name,
+                         dstd::Vector<dstd::String> lines,
+                         std::size_t member_bytes = 256,
+                         dstd::StringView schema = "",
+                         std::uint64_t tier_interval_us = 0) {
+    const dstd::Path gz = write_gz(env, name, lines, member_bytes);
     trace::index::IndexerOptions o;
     o.checkpoint_size = member_bytes;
     o.schema = schema;
     if (tier_interval_us > 0) o.aggregation.time_interval_us = tier_interval_us;
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}, o))
-            .build());
+    dftu_utils_test::ok(dftu_utils_test::ok(trace::index::Indexer::open(
+                                                {dstd::String(gz.str())}, o))
+                            .build());
     return gz;
 }
 
@@ -216,8 +216,8 @@ dstd::Map<dstd::String, double> counts_by_op(const View& v) {
     return out;
 }
 
-bool bloom_has(dstd::CStringView idx, dstd::CStringView gz,
-               dstd::StringView dim, dstd::StringView value) {
+bool bloom_has(dstd::PathView idx, dstd::PathView gz, dstd::StringView dim,
+               dstd::StringView value) {
     const auto snapshot = dftu_utils_test::index_snapshot(idx);
     const auto file = dftu_utils_test::require_indexed_file(snapshot, gz);
     const auto bytes = dftu_utils_test::index_take(trace::index::path_file(
@@ -229,8 +229,8 @@ bool bloom_has(dstd::CStringView idx, dstd::CStringView gz,
 }
 
 // The file's recorded schema and whether its pruning tier is built.
-dstd::Pair<dstd::String, bool> index_state(dstd::CStringView gz,
-                                           dstd::CStringView idx) {
+dstd::Pair<dstd::String, bool> index_state(dstd::PathView gz,
+                                           dstd::PathView idx) {
     const auto snapshot = dftu_utils_test::index_snapshot(idx);
     const auto file = dftu_utils_test::require_indexed_file(snapshot, gz);
     const auto schema =
@@ -293,8 +293,8 @@ fields:
                                                               "test"));
         TestEnvironment env(10);
         const auto dft = nested_calls(dft_line);
-        const dstd::String a = write_indexed(env, "dft", dft, 1024);
-        const dstd::String b =
+        const dstd::Path a = write_indexed(env, "dft", dft, 1024);
+        const dstd::Path b =
             write_indexed(env, "roles", dft, 1024, "dft_roles");
         const auto secs =
             nested_calls([](int pid, int tid, dstd::StringView name,
@@ -309,7 +309,7 @@ fields:
                            dstd::double_text(static_cast<double>(dur) / 1e3)) +
                        "}";
             });
-        const dstd::String c =
+        const dstd::Path c =
             write_indexed(env, "secs", secs, 1024, "secs_roles");
         const View va = view_of(a);
         const View vb = view_of(b);
@@ -380,7 +380,7 @@ fields:
 
     TEST_CASE("integers past int64 stay exact and wider ones keep the line") {
         TestEnvironment env(10);
-        const dstd::String gz = write_indexed(
+        const dstd::Path gz = write_indexed(
             env, "big",
             {R"({"id":18446744073709551615,"k":1})",
              R"({"id":18446744073709551614,"k":2})",
@@ -403,7 +403,7 @@ fields:
 
     TEST_CASE("an export with select writes nested and dotted paths") {
         TestEnvironment env(10);
-        const dstd::String gz = write_indexed(
+        const dstd::Path gz = write_indexed(
             env, "nested",
             {R"({"id":"a","actor":{"login":"u1"},"x.y":7,"tags":["p","q"],"args":{"z":1}})"});
         const View v = view_of(gz).record_schema("generic");
@@ -427,18 +427,18 @@ source: |
 )",
                                                               "test"));
         TestEnvironment env(10);
-        const dstd::String plain = env.dir() + "/t.ndjson";
+        const dstd::Path plain = env.dir() / "t.ndjson";
         {
             dftu_utils_test::FileOut o(plain);
             o << R"({"n":2.0,"meta":{"b":1,"a":[1,2]}})" << "\n"
               << R"({"n":3,"meta":"x"})" << "\n";
         }
-        const dstd::String gz = plain + ".gz";
+        const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
         REQUIRE(dftu_utils_test::compress_file_to_gzip(plain, gz));
         trace::index::IndexerOptions o;
         o.schema = "typed_rows";
-        auto indexer = dftu_utils_test::ok(trace::index::Indexer::open(
-            {dstd::String(dstd::StringView(gz))}, o));
+        auto indexer = dftu_utils_test::ok(
+            trace::index::Indexer::open({dstd::String(gz.str())}, o));
         dftu_utils_test::ok(indexer.build());
         const dataframe::DataFrame stored =
             dftu_utils_test::ok(indexer.rowset("items"));
@@ -458,7 +458,7 @@ fields:
 )",
                                                               "test"));
         TestEnvironment env(10);
-        const dstd::String gz = write_indexed(
+        const dstd::Path gz = write_indexed(
             env, "coerce",
             {R"({"at":"2024-01-01T00:00:00Z","n":"42","label":7})",
              R"({"at":"2024-01-01T00:30:00.5+00:00","n":2.0,"label":"x"})",
@@ -495,7 +495,7 @@ fields:
 )",
                                                               "test"));
         TestEnvironment env(10);
-        const dstd::String gz = write_indexed(
+        const dstd::Path gz = write_indexed(
             env, "digits",
             {R"({"at":"2024-01-01T00:00:00Z","x":"1e3","label":"007"})",
              R"({"at":"2024-01-01T00:30:00Z","x":"-1.5","label":"1.50"})"});
@@ -518,7 +518,7 @@ fields:
         for (int i = 0; i < 1100; ++i) deep += R"({"a":)";
         deep += "1";
         for (int i = 0; i < 1100; ++i) deep += "}";
-        const dstd::String gz =
+        const dstd::Path gz =
             write_indexed(env, "bad",
                           {"[", R"({"n":1},)", R"({"n":"n/a"},)", "{not json",
                            deep, R"({"n":3})", "]"},
@@ -555,7 +555,7 @@ fields:
         for (int i = 0; i < 300; ++i)
             lines.push_back(R"({"t":)" + dstd::to_string(1000 + i) +
                             R"(.25,"d":0.5,"k":"a"})");
-        const dstd::String gz = write_indexed(env, "secs", lines, 4096);
+        const dstd::Path gz = write_indexed(env, "secs", lines, 4096);
         const View v = view_of(gz).record_schema("seconds_log");
         const dataframe::DataFrame trace =
             run(v.duql("bucket 60s | agg { n = count() } | sort bucket")
@@ -593,7 +593,7 @@ fields:
 
     TEST_CASE("a column a select dropped is an error, not nulls") {
         TestEnvironment env(10);
-        const dstd::String gz =
+        const dstd::Path gz =
             write_indexed(env, "sel", {R"({"a":1,"b":2})", R"({"a":3,"b":4})"});
         const View v = view_of(gz).record_schema("generic");
         expect_refused(
@@ -608,7 +608,7 @@ fields:
         for (int i = 0; i < 40; ++i)
             lines.push_back(R"({"k":"a","x":)" +
                             dstd::to_string(i < 20 ? 1 : 5) + "}");
-        const dstd::String gz = write_indexed(env, "zones", lines);
+        const dstd::Path gz = write_indexed(env, "zones", lines);
         const View v = view_of(gz).record_schema("generic");
         CHECK(count_of(v, "where x < 1.5") == 20);
         CHECK(count_of(v, "where x > 4.5") == 20);
@@ -627,7 +627,7 @@ fields:
             lines.push_back(R"({"k":)" + dstd::to_string(r) + R"(,"big":[)" +
                             big + "]}");
         }
-        const dstd::String gz = write_indexed(env, "huge", lines, 4096);
+        const dstd::Path gz = write_indexed(env, "huge", lines, 4096);
         const View v = view_of(gz).record_schema("generic");
         CHECK(dftu_utils_test::ok(v.schema_tree()).size() < 300);
         CHECK(count_of(v, "where big[500] == 505") == 1);
@@ -646,16 +646,16 @@ fields:
                                 R"(","pid":)" + dstd::to_string(i) + "}");
             }
         // Chunks of more than 256 names carry no bloom, so zones prune.
-        const dstd::String gz = write_indexed(env, "named", lines, 16384);
+        const dstd::Path gz = write_indexed(env, "named", lines, 16384);
         const View v = view_of(gz).record_schema("generic");
         CHECK(count_of(v, "where name == \"b0150\"") == 1);
         CHECK(count_of(v, "where name in [\"a0001\", \"c0999\"]") == 2);
-        const auto snapshot = trace::index::plan::open_snapshot(
-            dstd::String(determine_index_path(gz, "")));
+        const auto snapshot =
+            trace::index::plan::open_snapshot(determine_index_path(gz));
         REQUIRE(snapshot.has_value());
         const auto plan =
             dftu_utils_test::ok(trace::index::plan::explain_file_chunks(
-                *snapshot, dstd::String(dstd::StringView(gz)),
+                *snapshot, gz,
                 dftu_utils_test::ok(
                     duql::Query::from_string("name == \"b0150\""))));
         REQUIRE(plan.total_chunks > 3);
@@ -680,17 +680,16 @@ fields:
         // gets its own directory.
         TestEnvironment ea(10), eb(10), ec(10);
         const auto lines = nested_calls(dft_line);
-        const dstd::String a = write_indexed(ea, "dft", lines, 1024, "", 1000);
-        const dstd::String b =
+        const dstd::Path a = write_indexed(ea, "dft", lines, 1024, "", 1000);
+        const dstd::Path b =
             write_indexed(eb, "roles", lines, 1024, "dft_roles", 1000);
-        const dstd::String c =
+        const dstd::Path c =
             write_indexed(ec, "loose", lines, 1024, "loose_roles", 1000);
-        auto plan = [](dstd::CStringView gz, dstd::Vector<GroupKey> keys,
+        auto plan = [](dstd::PathView gz, dstd::Vector<GroupKey> keys,
                        dstd::Vector<AggSpec> aggs,
                        dstd::StringView where = "") {
-            auto p = views::detail::scan::from_file(
-                dstd::String(gz),
-                dstd::String(dstd::String(determine_index_path(gz, ""))));
+            auto p = views::detail::scan::from_file(dstd::Path(gz),
+                                                    determine_index_path(gz));
             if (!where.empty())
                 p = views::detail::scan::filter(
                     p, dftu_utils_test::ok(duql::Query::from_string(where)));
@@ -750,9 +749,9 @@ fields:
             R"({"id":1,"name":"read","cat":"POSIX","tid":10,"ts":7,"dur":3})";
         auto neg_tid = lines;
         neg_tid[7] = dft_line(1, -3, "read", 9, 4);
-        const dstd::String d =
+        const dstd::Path d =
             write_indexed(ed, "nopid", no_pid, 1024, "dft_roles", 1000);
-        const dstd::String e =
+        const dstd::Path e =
             write_indexed(ee, "negtid", neg_tid, 1024, "dft_roles", 1000);
         CHECK(declines(plan(d, keys, aggs)));
         CHECK(declines(plan(e, keys, aggs)));
@@ -815,7 +814,7 @@ fields:
                     static_cast<std::int64_t>(bnum(f, r, "n"));
             return out;
         };
-        const dstd::String gz =
+        const dstd::Path gz =
             write_indexed(env, "ranked", lines, 256, "ranked_io");
         const View v = view_of(gz);
         CHECK(counts(v, GroupKey::file_path(), "file_path") ==
@@ -827,7 +826,7 @@ fields:
         CHECK(counts(v, GroupKey::fhash(), "fhash") ==
               Counts{{"f1", 4}, {"f2", 2}});
 
-        const dstd::String plain =
+        const dstd::Path plain =
             write_indexed(env, "unranked", lines, 256, "unranked_io");
         const View u = view_of(plain);
         expect_refused(u.group_by({GroupKey::rank()})
@@ -849,23 +848,21 @@ fields:
     TEST_CASE("an indexed export of path records reads back as their schema") {
         const trace::index::RecordSchema& schema = path_roles();
         TestEnvironment env(10);
-        const dstd::String src =
+        const dstd::Path src =
             write_indexed(env, "src", path_role_lines(), 1024, schema.id);
         const View vs = view_of(src);
         TraceWriteOptions opts;
-        opts.output_path = env.dir() + "/out.pfw.gz";
+        opts.output_path = (env.dir() / "out.pfw.gz").str();
         opts.build_index = true;
         opts.member_size = 1024;
         (void)vs.sink_trace(opts).get();
 
-        const dstd::String idx =
-            dstd::String(determine_index_path(opts.output_path, ""));
-        const auto [id, tier] =
-            index_state(dstd::String(opts.output_path), idx);
+        const dstd::Path idx = determine_index_path(opts.output_path);
+        const auto [id, tier] = index_state(opts.output_path, idx);
         CHECK(id == dstd::String(schema.id));
         CHECK(tier);
 
-        const View vo = View::from_file(opts.output_path, dstd::String(idx));
+        const View vo = View::from_file(opts.output_path, dstd::Path(idx));
         CHECK(count_of(vo, "where size < 50") == 50);
         CHECK(counts_by_op(vo) == counts_by_op(vs));
         StringSink sink;
@@ -887,11 +884,11 @@ fields:
             R"({"k":4,"b":123456789012345678901234567890,"s":"c"})",
             R"({"k":5,"inf":-1e400,"s":"d"})",
             R"({"k":6,"s":"e"})"};
-        const dstd::String gz = write_gz(env, "ride", lines, 40);
-        const dstd::String idx =
-            dstd::String(determine_index_path(gz, env.dir() + "/ri"));
-        const View v = View::from_file(dstd::String(gz), dstd::String(idx))
-                           .record_schema("generic");
+        const dstd::Path gz = write_gz(env, "ride", lines, 40);
+        const dstd::Path idx =
+            determine_index_path(gz, (env.dir() / "ri").str());
+        const View v =
+            View::from_file(dstd::Path(gz), idx).record_schema("generic");
         (void)v.select({"k"}).collect().get();
         REQUIRE_FALSE(index_state(gz, idx).second);
         StringSink all;
@@ -915,20 +912,18 @@ fields:
             R"({"k":4,"b":123456789012345678901234567890,"s":"c"})",
             R"({"k":5,"inf":-1e400,"s":"d"})",
             R"({"k":6,"s":"e"})"};
-        const dstd::String src = write_indexed(env, "src", lines, 1 << 20);
+        const dstd::Path src = write_indexed(env, "src", lines, 1 << 20);
         const View vs =
-            View::from_file(dstd::String(src),
-                            dstd::String(determine_index_path(src, "")))
+            View::from_file(dstd::Path(src), determine_index_path(src))
                 .record_schema("generic");
         TraceWriteOptions opts;
-        opts.output_path = env.dir() + "/out.ndjson.gz";
+        opts.output_path = (env.dir() / "out.ndjson.gz").str();
         opts.build_index = true;
         opts.member_size = 40;
         const ExportStats st = dftu_utils_test::ok(vs.sink_trace(opts).get());
         CHECK(st.lines_invalid == 0);
 
-        const dstd::String idx =
-            dstd::String(determine_index_path(opts.output_path, ""));
+        const dstd::Path idx = determine_index_path(opts.output_path);
         for (const char* value : {"a", R"(a\qb)", "c", "d", "e"}) {
             CAPTURE(dstd::String(value));
             CHECK(bloom_has(idx, opts.output_path, "s", value));
@@ -961,10 +956,10 @@ fields:
                 ev("array", R"(,"args":{"k":)" + arr + "}"),
                 ev("top", R"(,"deep":)" + arr)};
             TestEnvironment env(10);
-            const dstd::String gz = write_gz(env, "deep", lines, 1 << 24);
+            const dstd::Path gz = write_gz(env, "deep", lines, 1 << 24);
             const View v = View::from_file(
-                dstd::String(gz),
-                dstd::String(determine_index_path(gz, env.dir() + "/di")));
+                dstd::Path(gz),
+                determine_index_path(gz, (env.dir() / "di").str()));
             const dataframe::DataFrame f =
                 dftu_utils_test::ok(v.collect().get());
             REQUIRE(f.num_rows() == 4);
@@ -1006,12 +1001,11 @@ fields:
                 R"({"k":2,"s":"obj","v":)" + mid + "}",
                 R"({"k":3,"s":"arr","v":)" + arr + "}"};
             TestEnvironment env(10);
-            const dstd::String gz = write_gz(env, "pdeep", lines, 1 << 24);
-            const View v =
-                View::from_file(
-                    dstd::String(gz),
-                    dstd::String(determine_index_path(gz, env.dir() + "/pi")))
-                    .record_schema("generic");
+            const dstd::Path gz = write_gz(env, "pdeep", lines, 1 << 24);
+            const View v = View::from_file(dstd::Path(gz),
+                                           determine_index_path(
+                                               gz, (env.dir() / "pi").str()))
+                               .record_schema("generic");
             const dataframe::DataFrame f =
                 dftu_utils_test::ok(v.collect().get());
             REQUIRE(f.num_rows() == 3);
@@ -1029,36 +1023,32 @@ fields:
         const trace::index::RecordSchema& schema = path_roles();
         TestEnvironment env(10);
         const auto lines = path_role_lines();
-        const dstd::String ref =
+        const dstd::Path ref =
             write_indexed(env, "ref", lines, 1024, schema.id);
         const View vr = view_of(ref);
 
-        const dstd::String agg = write_gz(env, "agg", lines, 1024);
-        const dstd::String agg_idx =
-            dstd::String(determine_index_path(agg, env.dir() + "/agg_index"));
+        const dstd::Path agg = write_gz(env, "agg", lines, 1024);
+        const dstd::Path agg_idx =
+            determine_index_path(agg, (env.dir() / "agg_index").str());
         REQUIRE_FALSE(dstd::fs::exists(agg_idx).value());
-        const View va =
-            View::from_file(dstd::String(agg), dstd::String(agg_idx));
+        const View va = View::from_file(dstd::Path(agg), agg_idx);
         CHECK(counts_by_op(va) == counts_by_op(vr));
         const auto [agg_id, agg_tier] = index_state(agg, agg_idx);
         CHECK(agg_id == dstd::String(schema.id));
         CHECK(agg_tier);
         CHECK(count_of(va, "where size < 50") == 50);
 
-        const dstd::String dump = write_gz(env, "dump", lines, 1024);
-        const dstd::String dump_idx =
-            dstd::String(determine_index_path(dump, env.dir() + "/dump_index"));
+        const dstd::Path dump = write_gz(env, "dump", lines, 1024);
+        const dstd::Path dump_idx =
+            determine_index_path(dump, (env.dir() / "dump_index").str());
         REQUIRE_FALSE(dstd::fs::exists(dump_idx).value());
         StringSink sink;
-        (void)View::from_file(dstd::String(dump), dstd::String(dump_idx))
-            .sink_json(sink)
-            .get();
+        (void)View::from_file(dstd::Path(dump), dump_idx).sink_json(sink).get();
         CHECK(sink.lines().size() == lines.size());
         const auto [dump_id, dump_tier] = index_state(dump, dump_idx);
         CHECK(dump_id == dstd::String(schema.id));
         CHECK(dump_tier);
-        const View vd =
-            View::from_file(dstd::String(dump), dstd::String(dump_idx));
+        const View vd = View::from_file(dstd::Path(dump), dump_idx);
         CHECK(counts_by_op(vd) == counts_by_op(vr));
         StringSink pruned;
         const ExportStats st =
@@ -1068,11 +1058,10 @@ fields:
 
         // A time window takes no bootstrap; the next whole read builds the
         // tier along the way.
-        const dstd::String late = write_gz(env, "late", lines, 1024);
-        const dstd::String late_idx =
-            dstd::String(determine_index_path(late, env.dir() + "/late_index"));
-        const View vl =
-            View::from_file(dstd::String(late), dstd::String(late_idx));
+        const dstd::Path late = write_gz(env, "late", lines, 1024);
+        const dstd::Path late_idx =
+            determine_index_path(late, (env.dir() / "late_index").str());
+        const View vl = View::from_file(dstd::Path(late), late_idx);
         CHECK(count_of(vl, "time_range 1000 .. 2000") == 100);
         CHECK_FALSE(index_state(late, late_idx).second);
         StringSink whole;
@@ -1085,7 +1074,7 @@ fields:
     TEST_CASE("counters of path records take the lane from its role") {
         const trace::index::RecordSchema& schema = path_roles();
         TestEnvironment env(10);
-        const dstd::String gz =
+        const dstd::Path gz =
             write_indexed(env, "ctr", path_role_lines(), 1024, schema.id);
         StringSink sink;
         (void)view_of(gz)
@@ -1113,7 +1102,7 @@ fields:
                             R"(","v":)" + dstd::to_string(i) + R"(,"tags":[)" +
                             dstd::String(i % 4 ? "1,2" : "3") +
                             R"(],"objs":[{"x":1},{"x":2}]})");
-        const dstd::String gz = write_indexed(env, "exprs", lines, 1024);
+        const dstd::Path gz = write_indexed(env, "exprs", lines, 1024);
         const View v = view_of(gz).record_schema("generic");
         const dataframe::DataFrame f = run(
             v.duql("group k { s = sum(v + 1), n = sum(len(tags)) } | sort k")
@@ -1138,7 +1127,7 @@ fields:
             lines.push_back(R"({"k":)" + dstd::to_string(i) + R"(,"flag":)" +
                             dstd::String(i % 4 ? "true" : "false") +
                             R"(,"v":)" + dstd::to_string(i) + "}");
-        const dstd::String gz = write_indexed(env, "bools", lines, 256);
+        const dstd::Path gz = write_indexed(env, "bools", lines, 256);
         const View v = view_of(gz).record_schema("generic");
         const dataframe::DataFrame f =
             run(v.duql("group flag { n = count(), s = sum(v) } | sort flag")
@@ -1166,7 +1155,7 @@ fields:
             lines.push_back(R"({"k":)" + dstd::to_string(i) + R"(,"x":)" +
                             dstd::to_string(i % 3) + R"(.5,"flag":)" +
                             dstd::String(i % 2 ? "true" : "false") + "}");
-        const dstd::String gz = write_indexed(env, "tkeys", lines, 256);
+        const dstd::Path gz = write_indexed(env, "tkeys", lines, 256);
         const View v = view_of(gz).record_schema("generic");
         for (const char* field : {"x", "flag"}) {
             CAPTURE(field);
@@ -1185,7 +1174,7 @@ fields:
                           dstd::to_string(1000 + i) + R"(,"dur":5,"args":{)" +
                           R"("x":)" + dstd::to_string(i % 3) + R"(.5,"flag":)" +
                           dstd::String(i % 2 ? "true" : "false") + "}}");
-        const dstd::String dgz = write_indexed(env, "tkeys_dft", dft, 256);
+        const dstd::Path dgz = write_indexed(env, "tkeys_dft", dft, 256);
         const View d = view_of(dgz);
         for (const char* arg : {"x", "flag"}) {
             CAPTURE(arg);
@@ -1206,7 +1195,7 @@ fields:
         for (int i = 0; i < 50; ++i)
             lines.push_back(R"({"k":)" + dstd::to_string(i) + R"(,"retry":)" +
                             retry[i % 5] + "}");
-        const dstd::String gz = write_indexed(env, "mixed", lines, 256);
+        const dstd::Path gz = write_indexed(env, "mixed", lines, 256);
         const View v = view_of(gz).record_schema("generic");
         const dataframe::DataFrame rows =
             run(v.duql("sort k | take 5 | select retry").lazy().collect());
@@ -1247,7 +1236,7 @@ fields:
             R"({"k":4,"b":123456789012345678901234567890,"s":"c"})",
             R"({"k":5,"inf":-1e400,"s":"d"})",
             R"({"k":6,"s":"e"})"};
-        const dstd::String gz = write_indexed(env, "kept", lines, 1 << 20);
+        const dstd::Path gz = write_indexed(env, "kept", lines, 1 << 20);
         const View v = view_of(gz).record_schema("generic");
         const auto frames = run(dataframe::collect_all(
             {v.duql("select k, s, inf, b | sort k").lazy(),
@@ -1281,7 +1270,7 @@ fields:
             dstd::String("{\"name\":\"c\",\"cat\":\"P\",\"pid\":1,"
                          "\"tid\":1,\"ts\":120,\"dur\":5,\"note\":\"p\xff"
                          "q\"}")};
-        const dstd::String gz =
+        const dstd::Path gz =
             write_indexed(env, "tree", lines, 1 << 20, "dft_roles");
         const View v = view_of(gz);
         const auto [tree, flame] =
@@ -1327,8 +1316,8 @@ fields:
                 "}");
         }
         secs.push_back(R"({"host":"h1","thread":"t1","took":1})");
-        const dstd::String a = write_indexed(env, "sdft", dft, 4096);
-        const dstd::String b =
+        const dstd::Path a = write_indexed(env, "sdft", dft, 4096);
+        const dstd::Path b =
             write_indexed(env, "ssecs", secs, 4096, "secs_sessions");
         const View va = view_of(a);
         const View vb = view_of(b);

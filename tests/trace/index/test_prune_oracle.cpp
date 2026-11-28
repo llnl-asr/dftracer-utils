@@ -84,7 +84,7 @@ struct Lcg {
 // large members, so its name dictionaries overflow and postings and blooms have
 // to answer; every trace jumps in time mid-run so the ts histogram prunes where
 // min/max cannot.
-dstd::String write_trace(dstd::CStringView dir, int seed, int events) {
+dstd::Path write_trace(dstd::PathView dir, int seed, int events) {
     Lcg rng{static_cast<std::uint64_t>(seed) * 7919};
     dstd::String out;
     out += "[\n";
@@ -216,11 +216,11 @@ dstd::String range_str(const TimeRange& r) {
 
 struct Corpus {
     dftu_utils_test::TestEnvironment env{10};
-    dstd::String index_dir;
-    dstd::Vector<dstd::String> traces;
+    dstd::Path index_dir;
+    dstd::Vector<dstd::Path> traces;
 
     Corpus() {
-        index_dir = env.dir() + "/idx";
+        index_dir = env.dir() / "idx";
         for (int seed : {1, 2, 3})
             traces.push_back(write_trace(env.dir(), seed, 6000));
         trace::index::IndexerOptions opts;
@@ -230,9 +230,8 @@ struct Corpus {
                                     dftu_utils_test::dstd_paths(traces), opts))
                 .build());
     }
-    dstd::String index_of(dstd::CStringView trace) const {
-        return dstd::String(
-            trace::internal::determine_index_path(trace, index_dir));
+    dstd::Path index_of(dstd::PathView trace) const {
+        return trace::internal::determine_index_path(trace, index_dir);
     }
 };
 
@@ -257,10 +256,7 @@ dstd::Vector<dstd::String> run_oracle(const Corpus& c) {
 
             plan::ChunkPruner pruner;
             auto one = dftu_utils_test::ok(
-                pruner(plan::ChunkPrunerInput{
-                           dstd::String(dstd::StringView(index_path)),
-                           dstd::String(dstd::StringView(trace)), q})
-                    .get());
+                pruner(plan::ChunkPrunerInput{index_path, trace, q}).get());
             lines.push_back(
                 key + "-|pruner|" +
                 dstd::to_string(static_cast<int>(one.success)) + "/" +
@@ -270,7 +266,7 @@ dstd::Vector<dstd::String> run_oracle(const Corpus& c) {
 
             plan::ChunkPrunerBatchInput batch;
             batch.index_path = index_path;
-            batch.items.push_back({dstd::String(dstd::StringView(trace)), q});
+            batch.items.push_back({trace, q});
             auto many = pruner.process_batch(batch);
             REQUIRE(many);
             const auto& b = many->outputs.at(0);
@@ -283,8 +279,7 @@ dstd::Vector<dstd::String> run_oracle(const Corpus& c) {
 
             for (const auto& tr : TIME_RANGES) {
                 trace::views::detail::ViewPlan vp;
-                vp.files.push_back({dstd::String(trace),
-                                    dstd::String(index_path), uc, members, 0});
+                vp.files.push_back({trace, index_path, uc, members, 0});
                 vp.query = q;
                 vp.time_range = tr;
                 const auto vdef = dftu_utils_test::ok(
@@ -312,7 +307,7 @@ dstd::String recording_path() {
                             .str());
 }
 
-std::size_t count_json(dstd::CStringView trace, dstd::CStringView index_dir,
+std::size_t count_json(dstd::PathView trace, dstd::PathView index_dir,
                        dstd::StringView text, bool skip_pruning) {
     return trace_index_helpers::count_rows(trace, index_dir, text, skip_pruning,
                                            SCAN_BUFFER_BYTES);
@@ -333,11 +328,10 @@ coro::CoroTask<std::uint64_t> scan_unit(
     co_return n;
 }
 
-std::uint64_t count_view(dstd::CStringView trace, dstd::CStringView index_path,
+std::uint64_t count_view(dstd::PathView trace, dstd::PathView index_path,
                          dstd::StringView text) {
     trace::views::detail::ViewPlan vp;
-    vp.files.push_back(
-        {dstd::String(trace), dstd::String(index_path), 0, 0, 0});
+    vp.files.push_back({dstd::Path(trace), dstd::Path(index_path), 0, 0, 0});
     vp.query = dftu_utils_test::ok(duql::Query::from_string(text));
     const auto vdef =
         dftu_utils_test::ok(trace::views::detail::make_vdef(vp, false));
@@ -353,8 +347,8 @@ std::uint64_t count_view(dstd::CStringView trace, dstd::CStringView index_path,
 }
 
 // The View scan without pruning: the whole file as one unit.
-std::uint64_t count_view_unpruned(dstd::CStringView trace,
-                                  dstd::CStringView index_path,
+std::uint64_t count_view_unpruned(dstd::PathView trace,
+                                  dstd::PathView index_path,
                                   dstd::StringView text) {
     trace::views::detail::ViewPlan vp;
     vp.query = dftu_utils_test::ok(duql::Query::from_string(text));
@@ -366,8 +360,8 @@ std::uint64_t count_view_unpruned(dstd::CStringView trace,
     REQUIRE_FALSE(spans.empty());
     dstd::SharedPtr<const duql::Query> q;
     const trace::views::detail::ScanUnit u{
-        dstd::String(trace),
-        dstd::String(index_path),
+        dstd::Path(trace),
+        dstd::Path(index_path),
         trace::views::detail::checkpoint_size_or_default(0),
         0,
         0,
@@ -427,14 +421,14 @@ TEST_CASE("pruning never drops a matching event") {
 
 namespace {
 
-dstd::Vector<std::uint64_t> view_chunks(dstd::CStringView trace,
-                                        dstd::CStringView index_path,
+dstd::Vector<std::uint64_t> view_chunks(dstd::PathView trace,
+                                        dstd::PathView index_path,
                                         dstd::StringView text) {
     const auto snapshot = dftu_utils_test::index_snapshot(index_path);
     const auto file = dftu_utils_test::require_indexed_file(snapshot, trace);
     trace::views::detail::ViewPlan vp;
     vp.files.push_back(
-        {dstd::String(trace), dstd::String(index_path),
+        {dstd::Path(trace), dstd::Path(index_path),
          dftu_utils_test::index_take(
              trace::index::file_metadata(snapshot, file))
              ->max_bytes,
@@ -454,10 +448,10 @@ dstd::Vector<std::uint64_t> view_chunks(dstd::CStringView trace,
 
 using Manifest = dstd::Map<dstd::String, trace::index::ExtensionEntry>;
 
-Manifest manifest_of(const trace::index::Indexer& ix, dstd::CStringView trace) {
+Manifest manifest_of(const trace::index::Indexer& ix, dstd::PathView trace) {
     Manifest out;
     for (const auto& f : dftu_utils_test::ok(ix.manifest()))
-        if (dstd::StringView(f.path) == dstd::StringView(trace))
+        if (f.path == dstd::StringView(trace))
             for (const auto& e : f.extensions) out[e.name] = e;
     return out;
 }
@@ -496,8 +490,7 @@ TEST_CASE("explain reads the chunks a View scan reads") {
             CAPTURE(text);
             CHECK(f.indexed);
             const auto view =
-                view_chunks(dstd::String(f.path),
-                            corpus.index_of(dstd::String(f.path)), text);
+                view_chunks(f.path, corpus.index_of(f.path), text);
             CHECK(f.may_match == !view.empty());
             if (f.may_match) CHECK(f.read == view);
             for (const auto& e : f.extensions)
@@ -580,7 +573,7 @@ TEST_CASE("one extension is rebuilt or dropped without the others") {
 TEST_CASE("a spilled build indexes the corpus as an unbounded one") {
     Corpus corpus;
     auto spill = corpus_options(corpus);
-    spill.index_dir = dstd::String(corpus.env.dir()) + "/idx_spill";
+    spill.index_dir = corpus.env.dir() / "idx_spill";
     spill.memory_budget = 64 * 1024;
     dftu_utils_test::ok(
         dftu_utils_test::ok(
@@ -590,7 +583,7 @@ TEST_CASE("a spilled build indexes the corpus as an unbounded one") {
     // The aggregation tier keys its rows by interned string ids that follow the
     // build's file order, and a memory budget changes that order. Its bytes may
     // differ, its answers may not.
-    auto contents = [](dstd::CStringView index_path) {
+    auto contents = [](dstd::PathView index_path) {
         dstd::Vector<dftu_utils_test::IndexRecord> out;
         for (auto& record : dftu_utils_test::dump_index(index_path))
             if (record.name != "dftu.idx.dftracer.agg")
@@ -598,17 +591,16 @@ TEST_CASE("a spilled build indexes the corpus as an unbounded one") {
         return out;
     };
     const auto& trace = corpus.traces.front();
-    const auto spilled = dstd::String(
-        trace::internal::determine_index_path(trace, spill.index_dir));
+    const auto spilled =
+        trace::internal::determine_index_path(trace, spill.index_dir);
     const auto a = contents(corpus.index_of(trace));
     const auto b = contents(spilled);
     CHECK(a.size() == b.size());
     CHECK(a == b);
 
-    const auto summary = [&](dstd::CStringView index_path) {
+    const auto summary = [&](dstd::PathView index_path) {
         const auto df = dftu_utils_test::ok(
-            trace::views::View::from_files(
-                {{dstd::String(trace), dstd::String(index_path)}})
+            trace::views::View::from_files({{trace, dstd::Path(index_path)}})
                 .group_by({trace::views::GroupKey::cat(),
                            trace::views::GroupKey::name(),
                            trace::views::GroupKey::pid(),
@@ -659,8 +651,8 @@ TEST_CASE("a spilled build indexes the corpus as an unbounded one") {
 
 TEST_CASE("a name two traces hash differently is an arrow to both hashes") {
     dftu_utils_test::TestEnvironment env{10};
-    const auto index_dir = env.dir() + "/idx";
-    dstd::Vector<dstd::String> traces;
+    const auto index_dir = env.dir() / "idx";
+    dstd::Vector<dstd::Path> traces;
     for (const char* hash : {"aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"}) {
         dstd::String out;
         dstd::fmt_append<
@@ -672,9 +664,10 @@ TEST_CASE("a name two traces hash differently is an arrow to both hashes") {
                 "\"tid\":1,\"ph\":1  ,\"ts\":{},\"dur\":5,\"args\":{"
                 "\"fhash\":\"{}\"}}\n">(out, i, 1000 + i, hash);
         const auto plain =
-            env.dir() + "/t" + dstd::to_string(traces.size()) + ".pfw";
+            env.dir() /
+            (dstd::String("t") + dstd::to_string(traces.size()) + ".pfw");
         dstd::fs::write_file(dstd::PathView(plain), out).discard();
-        const auto gz = plain + ".gz";
+        const auto gz = dftu_utils_test::with_suffix(plain, ".gz");
         REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
                                                                    1024));
         dstd::fs::remove(plain).discard();
@@ -686,20 +679,16 @@ TEST_CASE("a name two traces hash differently is an arrow to both hashes") {
         dftu_utils_test::ok(trace::index::Indexer::open(
                                 dftu_utils_test::dstd_paths(traces), opts))
             .build());
-    const auto index_path = dstd::String(
-        trace::internal::determine_index_path(traces[0], index_dir));
+    const auto index_path =
+        trace::internal::determine_index_path(traces[0], index_dir);
     const trace::index::plan::RowSetFile rowset_files[] = {
-        {dstd::String(dstd::StringView(traces[0])),
-         dstd::String(dstd::StringView(index_path))},
-        {dstd::String(dstd::StringView(traces[1])),
-         dstd::String(dstd::StringView(index_path))}};
+        {traces[0], index_path}, {traces[1], index_path}};
     const auto rows = trace::index::plan::stored_rowset(rowset_files, "files");
     REQUIRE(rows);
     CHECK(rows->num_rows() == 2);
     for (const auto& trace : traces) {
         CAPTURE(trace);
-        const auto v = trace::views::View::from_file(dstd::String(trace),
-                                                     dstd::String(index_path));
+        const auto v = trace::views::View::from_file(trace, index_path);
         const auto f = dftu_utils_test::ok(
             dftracer::utils::default_runtime()
                 .submit(

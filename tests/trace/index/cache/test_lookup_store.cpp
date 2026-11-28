@@ -30,19 +30,18 @@ namespace {
 
 using namespace dftracer::utils::trace;
 
-dstd::String indexed_trace(TestEnvironment& env, int posix_n) {
-    const dstd::String gz = create_mixed_trace(env, posix_n, 20);
+dstd::Path indexed_trace(TestEnvironment& env, int posix_n) {
+    const dstd::Path gz = create_mixed_trace(env, posix_n, 20);
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}))
+                                {dstd::String(gz.str())}))
             .build());
     return gz;
 }
 
-auto plan_of(dstd::CStringView gz) {
-    auto p = views::detail::scan::from_file(
-        dstd::String(gz),
-        dstd::String(dstd::String(determine_index_path(gz, ""))));
+auto plan_of(dstd::PathView gz) {
+    auto p = views::detail::scan::from_file(dstd::Path(gz),
+                                            determine_index_path(gz));
     dftracer::utils::trace::views::detail::plan_record_schema(*p);
     return p;
 }
@@ -50,12 +49,12 @@ auto plan_of(dstd::CStringView gz) {
 dstd::SharedPtr<trace::index::cache::CacheStore> store_in(
     TestEnvironment& env) {
     return trace::index::cache::open_lookup_db(
-        env.dir() + "/lookups",
+        (env.dir() / "lookups").str(),
         trace::index::cache::CacheStore::Mode::ReadWrite);
 }
 
-dstd::String lookup_trace(TestEnvironment& env) {
-    const dstd::String plain = env.dir() + "/side.ndjson";
+dstd::Path lookup_trace(TestEnvironment& env) {
+    const dstd::Path plain = env.dir() / "side.ndjson";
     {
         dftu_utils_test::FileOut o(plain);
         o << R"({"type":"run","run":1,"app":"laghos"})" << "\n";
@@ -64,12 +63,12 @@ dstd::String lookup_trace(TestEnvironment& env) {
             o << R"({"type":"ev","i":)" << i << R"(,"run":)" << i % 2 + 1
               << "}\n";
     }
-    const dstd::String gz = plain + ".gz";
-    dftu_utils_test::compress_file_to_gzip(plain, gz);
+    const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
+    dftu_utils_test::compress_file_to_gzip(plain.str(), gz);
     dstd::fs::remove(plain).discard();
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}))
+                                {dstd::String(gz.str())}))
             .build());
     return gz;
 }
@@ -136,7 +135,7 @@ TEST_SUITE("LookupStore") {
         const auto plan = plan_of(gz);
         const auto path = trace::index::cache::lookup_cache_path(*plan);
         CHECK(path == dftracer::utils::trace::index::lookups_dir(
-                          dstd::String(determine_index_path(gz, ""))));
+                          determine_index_path(gz)));
         const auto sig = trace::index::cache::lookup_signature(
             *plan, "where type == \"run\"");
         REQUIRE(sig);
@@ -243,7 +242,7 @@ TEST_SUITE("LookupStore") {
 
     TEST_CASE("repeated queries that hit a stored side add one data file") {
         TestEnvironment env(200);
-        const dstd::String gz = lookup_trace(env);
+        const dstd::Path gz = lookup_trace(env);
         const dstd::String q = lookup_query();
         for (int query = 0; query < 20; ++query) {
             const View v = view_of(gz);
@@ -252,7 +251,7 @@ TEST_SUITE("LookupStore") {
         }
         const auto store = dftracer::utils::trace::index::store_dir(
             dftracer::utils::trace::index::lookups_dir(
-                dstd::String(determine_index_path(gz, ""))));
+                determine_index_path(gz)));
         REQUIRE(dstd::fs::exists(store).value());
         std::size_t files = 0;
         for (const auto& entry : dftu_utils_test::list_dir(store))
@@ -262,17 +261,17 @@ TEST_SUITE("LookupStore") {
 
     TEST_CASE("a store written after reads is seen by the next read") {
         TestEnvironment env(200);
-        const dstd::String path = env.dir() + "/lookups";
+        const dstd::Path path = env.dir() / "lookups";
         {
             auto db = trace::index::cache::open_lookup_db(
-                path, trace::index::cache::CacheStore::Mode::ReadWrite);
+                path.str(), trace::index::cache::CacheStore::Mode::ReadWrite);
             REQUIRE(db);
             dftu_utils_test::ok(
                 trace::index::cache::persist_lookup(*db, 1, "one"));
         }
         {
             auto ro = trace::index::cache::open_lookup_db(
-                path, trace::index::cache::CacheStore::Mode::ReadOnly);
+                path.str(), trace::index::cache::CacheStore::Mode::ReadOnly);
             REQUIRE(ro);
             CHECK(dftu_utils_test::ok(
                 trace::index::cache::lookup_exists(*ro, 1)));
@@ -281,23 +280,23 @@ TEST_SUITE("LookupStore") {
         }
         {
             auto rw = trace::index::cache::open_lookup_db(
-                path, trace::index::cache::CacheStore::Mode::ReadWrite);
+                path.str(), trace::index::cache::CacheStore::Mode::ReadWrite);
             REQUIRE(rw);
             dftu_utils_test::ok(
                 trace::index::cache::persist_lookup(*rw, 2, "two"));
         }
         auto ro = trace::index::cache::open_lookup_db(
-            path, trace::index::cache::CacheStore::Mode::ReadOnly);
+            path.str(), trace::index::cache::CacheStore::Mode::ReadOnly);
         REQUIRE(ro);
         CHECK(dftu_utils_test::ok(trace::index::cache::lookup_exists(*ro, 2)));
     }
 
     TEST_CASE("a store that cannot be opened is null") {
         TestEnvironment env(200);
-        const dstd::String blocker = env.dir() + "/blocker";
+        const dstd::Path blocker = env.dir() / "blocker";
         dftu_utils_test::FileOut(blocker) << "x";
         CHECK_FALSE(trace::index::cache::open_lookup_db(
-            blocker + "/lookups",
+            (blocker / "lookups").str(),
             trace::index::cache::CacheStore::Mode::ReadWrite));
     }
 }

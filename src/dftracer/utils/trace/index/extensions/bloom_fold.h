@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -227,7 +228,7 @@ class BloomFold : public trace::views::detail::Fold {
     };
 
     struct FileState {
-        dstd::String index_path;
+        dstd::Path index_path;
         dstd::Vector<Shape> shapes;
         dstd::HashMap<std::uint64_t, std::uint32_t> shape_ids;
         std::uint32_t last_shape = 0;

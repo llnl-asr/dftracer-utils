@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/heap.h>
 #include <doctest/doctest.h>
 
 #include <filesystem>
@@ -115,6 +116,52 @@ TEST_CASE("Path joins with the host separator") {
     CHECK((dstd::PathView("") / "b").str() == "b");
 }
 
+TEST_CASE("a join, normalize and relative each allocate once") {
+    // Long enough that no string keeps its bytes inline. Built with the host
+    // separator, since a join and normalize write that one.
+    const dstd::String sep(1, dstd::PATH_SEPARATOR);
+    dstd::String base = sep + "data";
+    dstd::String child;
+    for (int i = 0; i < 16; ++i) {
+        base += sep + "dir";
+        child += "file" + sep;
+    }
+    child += "name.pfw";
+    const dstd::String messy =
+        base + sep + "." + sep + "x" + sep + ".." + sep + child;
+    // One ".." for each of the 16 dirs, 16 files and the name below /data.
+    dstd::String up = "..";
+    for (int i = 1; i < 33; ++i) up += sep + "..";
+    const auto count = [] { return memory::detail::debug_allocation_count(); };
+    REQUIRE(count() > 0);
+
+    auto before = count();
+    const dstd::Path joined = dstd::PathView(base) / child;
+    CHECK(count() - before == 1);
+    CHECK(joined.str() == base + sep + child);
+
+    before = count();
+    const dstd::Path normal = dstd::normalize(dstd::PathView(messy));
+    CHECK(count() - before == 1);
+    CHECK(normal.str() == joined.str());
+
+    before = count();
+    const dstd::Path rel = dstd::relative(joined, dstd::PathView(base));
+    CHECK(count() - before == 1);
+    CHECK(rel.str() == child);
+
+    before = count();
+    const dstd::Path back =
+        dstd::relative(dstd::PathView(sep + "data"), joined.view());
+    CHECK(count() - before == 1);
+    CHECK(back.str() == up);
+
+    before = count();
+    const dstd::Path same = dstd::PathView(base) / "";
+    CHECK(count() - before == 1);
+    CHECK(same.str() == base);
+}
+
 TEST_CASE("Path converts to CStringView") {
     const dstd::Path path("/a/b.txt");
     const dstd::CStringView view = path;
@@ -123,9 +170,21 @@ TEST_CASE("Path converts to CStringView") {
     CHECK(view.view() == "/a/b.txt");
 }
 
+TEST_CASE("a path compares to text by bytes") {
+    CHECK(dstd::Path("/a/b") == "/a/b");
+    CHECK_FALSE(dstd::Path("/a/b") == "/a//b");
+}
+
+TEST_CASE("paths compare by bytes") {
+    CHECK(dstd::Path("/a/b") == dstd::Path("/a/b"));
+    CHECK_FALSE(dstd::Path("/a/b") == dstd::Path("/a//b"));
+    CHECK(dstd::Path("/a") < dstd::Path("/b"));
+    CHECK_FALSE(dstd::Path("/b") < dstd::Path("/a"));
+}
+
 TEST_CASE("replace_extension") {
     struct Case {
-        dstd::StringView path;
+        dstd::PathView path;
         dstd::StringView extension;
         dstd::StringView want;
     };
@@ -147,7 +206,7 @@ TEST_CASE("replace_extension") {
 
 TEST_CASE("normalize resolves dots and keeps what has nothing to cancel") {
     struct Case {
-        dstd::StringView path;
+        dstd::PathView path;
         dstd::StringView want;
     };
     const Case cases[] = {{"a/./b/../c", "a/c"}, {"../a", "../a"},
@@ -164,7 +223,7 @@ TEST_CASE("normalize resolves dots and keeps what has nothing to cancel") {
 
 TEST_CASE("relative is lexical") {
     struct Case {
-        dstd::StringView path;
+        dstd::PathView path;
         dstd::StringView base;
         dstd::StringView want;
     };
@@ -235,6 +294,18 @@ TEST_CASE("the Windows style rules run on any platform") {
     CHECK(dstd::relative(dstd::PathView("C:\\a"), dstd::PathView("D:\\a"),
                          dstd::PathStyle::Windows)
               .str() == "");
+
+    CHECK(dstd::normalize(dstd::PathView("C:a"), dstd::PathStyle::Windows)
+              .str() == "C:a");
+    CHECK(dstd::normalize(dstd::PathView("C:a\\..\\..\\b"),
+                          dstd::PathStyle::Windows)
+              .str() == "C:..\\b");
+    CHECK(dstd::normalize(dstd::PathView("\\\\srv\\share\\a\\..\\x"),
+                          dstd::PathStyle::Windows)
+              .str() == "\\\\srv\\share\\x");
+    CHECK(dstd::relative(dstd::PathView("C:\\a\\b"), dstd::PathView("C:/a"),
+                         dstd::PathStyle::Windows)
+              .str() == "b");
 }
 
 TEST_CASE("the host style is the one the platform uses") {

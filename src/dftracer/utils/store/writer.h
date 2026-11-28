@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/hasher.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_arena.h>
@@ -115,7 +116,7 @@ class Writer {
     /// InvalidArgument when the executor has no I/O backend, and when
     /// `options.extent_size` is set but out of range.
     static dstd::Expected<dstd::UniquePtr<Writer>, dstd::Error> create(
-        dstd::StringView dir, TaskExecutor& executor,
+        dstd::PathView dir, TaskExecutor& executor,
         const WriterOptions& options = WriterOptions{});
 
     Writer(const Writer&) = delete;
@@ -203,7 +204,7 @@ class Writer {
     }
 
     const dstd::String& name() const { return name_; }
-    const dstd::String& path() const { return path_; }
+    dstd::PathView path() const { return path_; }
     std::uint32_t extent_size() const { return extent_size_; }
 
    private:
@@ -255,7 +256,7 @@ class Writer {
         dstd::Vector<ExtentRef> big_runs;
     };
 
-    Writer(dstd::String name, dstd::String path, std::uint32_t extent_size,
+    Writer(dstd::String name, dstd::Path path, std::uint32_t extent_size,
            dstd::Vector<ScopeGeneration> generations, DataFileWriter file,
            memory::PoolHandle extent_pool, std::uint64_t extent_quota,
            TaskExecutor& executor, const WriterOptions& options);
@@ -336,7 +337,7 @@ class Writer {
     // it.
     ExtentWriter extents_;
     dstd::String name_;
-    dstd::String path_;
+    dstd::Path path_;
     std::uint64_t serial_ = 0;
     std::uint32_t extent_size_ = 0;
     std::uint32_t next_namespace_id_ = 1;

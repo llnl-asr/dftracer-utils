@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -65,7 +66,7 @@ dstd::Result<dstd::Vector<Macro>> path_macros();
 /// directory in name order. A path is loaded once. Fails with
 /// ErrorCode::InvalidArgument for a file that holds anything but `def`s or
 /// does not parse, ErrorCode::Io when it cannot be read.
-dstd::Result<void> load_macros(dstd::StringView path);
+dstd::Result<void> load_macros(dstd::PathView path);
 
 }  // namespace dftracer::utils::duql
 

@@ -66,8 +66,7 @@ struct EnvGuard {
 
 TEST_CASE("a set variable is the spill directory and is created") {
     DiskDir d("spill_dir_env");
-    const dstd::String want =
-        dstd::String((d.path() / "nested" / "spill").str());
+    const dstd::Path want = d.path() / "nested" / "spill";
     EnvGuard env(want.c_str());
     auto dir = dftracer::utils::common::spill_dir();
     REQUIRE(dir.has_value());
@@ -104,10 +103,8 @@ TEST_CASE("without a variable or a local disk the first usable fallback wins") {
     DiskDir d("spill_dir_fallback");
     const dstd::Path file = d.path() / "file";
     dftu_utils_test::FileOut(file) << "x";
-    const dstd::String good =
-        dstd::String((d.path() / "cache" / "spill").str());
-    const dstd::Path fallbacks[] = {dstd::Path((file / "sub").str()),
-                                    dstd::Path(good)};
+    const dstd::Path good = d.path() / "cache" / "spill";
+    const dstd::Path fallbacks[] = {dstd::Path(file / "sub"), dstd::Path(good)};
     auto dir =
         dftracer::utils::common::detail::choose_spill_dir("", {}, fallbacks);
     REQUIRE(dir.has_value());
@@ -122,7 +119,7 @@ TEST_CASE("a RAM-backed fallback is never the spill directory") {
         return;
     }
     DiskDir d("spill_dir_ram");
-    const dstd::String disk = dstd::String((d.path() / "spill").str());
+    const dstd::Path disk = d.path() / "spill";
     const dstd::String ram = "/dev/shm/dftu_spill_dir_test";
     const dstd::Path both[] = {dstd::Path(ram), dstd::Path(disk)};
     auto dir = dftracer::utils::common::detail::choose_spill_dir("", {}, both);
@@ -141,7 +138,7 @@ TEST_CASE("no usable spill directory is an error naming the variable") {
     DiskDir d("spill_dir_none");
     const dstd::Path file = d.path() / "file";
     dftu_utils_test::FileOut(file) << "x";
-    const dstd::Path unusable[] = {dstd::Path((file / "sub").str())};
+    const dstd::Path unusable[] = {dstd::Path(file / "sub")};
     auto dir =
         dftracer::utils::common::detail::choose_spill_dir("", {}, unusable);
     REQUIRE_FALSE(dir.has_value());

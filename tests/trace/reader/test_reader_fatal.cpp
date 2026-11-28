@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <checkpoint_indexer_helpers.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer_factory.h>
 #include <dftracer/utils/trace/reader/internal/gzip_reader.h>
 #include <doctest/doctest.h>
@@ -31,7 +32,7 @@ TEST_CASE("a moved-from GzipReader used again is fatal") {
 TEST_CASE("gzip reader moved from scenario" * doctest::skip()) {
     fresh_process::announce_abort();
     TestEnvironment env(10);
-    dstd::String gz_file = env.create_dft_test_gzip_file(10);
+    dstd::Path gz_file = env.create_dft_test_gzip_file(10);
     auto indexer = dftu_utils_test::create_indexer(
         gz_file, env.get_index_path(gz_file), 32 * 1024 * 1024, false);
     dftu_utils_test::build_indexer(*indexer);

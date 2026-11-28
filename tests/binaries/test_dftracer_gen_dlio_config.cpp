@@ -3,6 +3,7 @@
 #include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -41,8 +42,8 @@ struct EventLabels {
 dstd::String create_dlio_pfw_gz(dftu_utils_test::TestEnvironment& env, int id,
                                 int rank_count, int events_per_rank,
                                 const EventLabels& labels = {}) {
-    const dstd::String plain_path =
-        env.dir() + "/dlio_trace_" + dstd::to_string(id) + ".pfw";
+    const dstd::Path plain_path = env.dir() / (dstd::String("dlio_trace_") +
+                                               dstd::to_string(id) + ".pfw");
     {
         dftu_utils_test::FileOut ofs(plain_path);
         if (!ofs.is_open()) return "";
@@ -93,7 +94,7 @@ dstd::String create_dlio_pfw_gz(dftu_utils_test::TestEnvironment& env, int id,
     }
 
     // Compress to .pfw.gz.
-    dstd::String gz_path = plain_path + ".gz";
+    dstd::String gz_path = dstd::String(plain_path.str()) + ".gz";
     {
         gzFile gz = gzopen(gz_path.c_str(), "wb");
         if (!gz) return "";
@@ -160,7 +161,8 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         // Pointing at a valid empty dir but no -o; the parser should fail.
         dftu_utils_test::TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        CHECK(dftu_utils_test::run_tool(binary, {env.dir()}) != 0);
+        CHECK(dftu_utils_test::run_tool(binary,
+                                        {dstd::String(env.dir().str())}) != 0);
     }
 
     TEST_CASE("directory without DLIO events fails gracefully") {
@@ -173,9 +175,10 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         auto trace_gz = env.create_dft_test_gzip_file(50);
         REQUIRE(!trace_gz.empty());
 
-        const dstd::String out = env.dir() + "/dlio_config.yaml";
-        const int rc =
-            dftu_utils_test::run_tool(binary, {env.dir(), "-o", out});
+        const dstd::Path out = env.dir() / "dlio_config.yaml";
+        const int rc = dftu_utils_test::run_tool(
+            binary,
+            {dstd::String(env.dir().str()), "-o", dstd::String(out.str())});
         // Non-zero exit and no YAML produced.
         CHECK(rc != 0);
         CHECK_FALSE(dstd::fs::exists(out).value());
@@ -194,13 +197,14 @@ TEST_SUITE("DFTracerGenDlioConfig") {
             REQUIRE(!f.empty());
         }
 
-        const dstd::String out = env.dir() + "/dlio_config.yaml";
+        const dstd::Path out = env.dir() / "dlio_config.yaml";
         const int rc = dftu_utils_test::run_tool(
-            binary, {env.dir(), "-o", out, "--simulation-iterations", "2"});
+            binary, {dstd::String(env.dir().str()), "-o",
+                     dstd::String(out.str()), "--simulation-iterations", "2"});
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(out).value());
 
-        const dstd::String contents = read_file(out);
+        const dstd::String contents = read_file(out.str());
         // Spot-check the YAML schema. Don't pin specific distribution choice
         // (fitter may pick any of single/GMM-2/GMM-3 depending on data).
         CHECK(contents.find("train:") != dstd::String::npos);
@@ -225,15 +229,16 @@ TEST_SUITE("DFTracerGenDlioConfig") {
 
         // Without overrides the loader looks for DLIO defaults and finds
         // nothing.
-        const dstd::String out_default = env.dir() + "/dlio_default.yaml";
+        const dstd::Path out_default = env.dir() / "dlio_default.yaml";
         const int rc_default = dftu_utils_test::run_tool(
             binary,
-            {env.dir(), "-o", out_default, "--simulation-iterations", "2"});
+            {dstd::String(env.dir().str()), "-o",
+             dstd::String(out_default.str()), "--simulation-iterations", "2"});
         CHECK(rc_default != 0);
         CHECK_FALSE(dstd::fs::exists(out_default).value());
 
         // A YAML event map remaps the components onto the custom events.
-        const dstd::String map_path = env.dir() + "/event_map.yaml";
+        const dstd::Path map_path = env.dir() / "event_map.yaml";
         {
             dftu_utils_test::FileOut ofs(map_path);
             REQUIRE(ofs.is_open());
@@ -248,12 +253,13 @@ TEST_SUITE("DFTracerGenDlioConfig") {
                 << "  name: " << labels.preprocess_name << "\n";
         }
 
-        const dstd::String out = env.dir() + "/dlio_config.yaml";
-        const int rc = run_event_map(binary, env.dir(), map_path, out);
+        const dstd::Path out = env.dir() / "dlio_config.yaml";
+        const int rc =
+            run_event_map(binary, env.dir().str(), map_path.str(), out.str());
         CHECK(rc == 0);
         REQUIRE(dstd::fs::exists(out).value());
 
-        const dstd::String contents = read_file(out);
+        const dstd::String contents = read_file(out.str());
         CHECK(contents.find("computation_time:") != dstd::String::npos);
         CHECK(contents.find("preprocess_time:") != dstd::String::npos);
     }
@@ -271,7 +277,7 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         REQUIRE(!f.empty());
 
         // JSON is a YAML subset, so the same loader accepts a .json map.
-        const dstd::String map_path = env.dir() + "/event_map.json";
+        const dstd::Path map_path = env.dir() / "event_map.json";
         {
             dftu_utils_test::FileOut ofs(map_path);
             REQUIRE(ofs.is_open());
@@ -281,8 +287,9 @@ TEST_SUITE("DFTracerGenDlioConfig") {
                 << R"(","name":")" << labels.preprocess_name << R"("}})";
         }
 
-        const dstd::String out = env.dir() + "/dlio_config.yaml";
-        const int rc = run_event_map(binary, env.dir(), map_path, out);
+        const dstd::Path out = env.dir() / "dlio_config.yaml";
+        const int rc =
+            run_event_map(binary, env.dir().str(), map_path.str(), out.str());
         CHECK(rc == 0);
         CHECK(dstd::fs::exists(out).value());
     }
@@ -297,15 +304,16 @@ TEST_SUITE("DFTracerGenDlioConfig") {
                                     /*events_per_rank=*/150);
         REQUIRE(!f.empty());
 
-        const dstd::String map_path = env.dir() + "/bad_map.yaml";
+        const dstd::Path map_path = env.dir() / "bad_map.yaml";
         {
             dftu_utils_test::FileOut ofs(map_path);
             REQUIRE(ofs.is_open());
             ofs << "fetch_block: {cat: dataloader, name: fetch.block\n";
         }
 
-        const dstd::String out = env.dir() + "/dlio_config.yaml";
-        const int rc = run_event_map(binary, env.dir(), map_path, out);
+        const dstd::Path out = env.dir() / "dlio_config.yaml";
+        const int rc =
+            run_event_map(binary, env.dir().str(), map_path.str(), out.str());
         CHECK(rc != 0);
         CHECK_FALSE(dstd::fs::exists(out).value());
     }
@@ -320,9 +328,10 @@ TEST_SUITE("DFTracerGenDlioConfig") {
                                     /*events_per_rank=*/150);
         REQUIRE(!f.empty());
 
-        const dstd::String out = env.dir() + "/dlio_config.yaml";
+        const dstd::Path out = env.dir() / "dlio_config.yaml";
         const int rc = dftu_utils_test::run_tool(
-            binary, {env.dir(), "-o", out, "--num-workers", "4",
+            binary, {dstd::String(env.dir().str()), "-o",
+                     dstd::String(out.str()), "--num-workers", "4",
                      "--prefetch-factor", "1", "--simulation-iterations", "2"});
         CHECK(rc == 0);
         CHECK(dstd::fs::exists(out).value());

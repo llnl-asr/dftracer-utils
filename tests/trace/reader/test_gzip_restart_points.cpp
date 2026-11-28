@@ -4,6 +4,7 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -31,24 +32,23 @@ namespace {
 constexpr std::uint64_t CKPT = 128u << 10;
 
 struct Fixture {
-    dstd::String dir;
-    dstd::String gz_path;
-    dstd::String index_path;
+    dstd::Path dir;
+    dstd::Path gz_path;
+    dstd::Path index_path;
     dstd::SharedPtr<trace::index::gzip::GzipIndexer> indexer;
 
     explicit Fixture(dstd::Span<const std::uint8_t> bytes) {
         char tmpl[] = "/tmp/dftu_restart_XXXXXX";
         REQUIRE(::mkdtemp(tmpl) != nullptr);
-        dir = tmpl;
-        gz_path = dir + "/t.gz";
-        index_path = dir + "/idx";
+        dir = dstd::Path(dstd::StringView(tmpl));
+        gz_path = dir / "t.gz";
+        index_path = dir / "idx";
         std::FILE* f = std::fopen(gz_path.c_str(), "wb");
         REQUIRE(f != nullptr);
         REQUIRE(std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size());
         std::fclose(f);
         indexer = dstd::make_shared<trace::index::gzip::GzipIndexer>(
-            dstd::String(dstd::StringView(gz_path)),
-            dstd::String(dstd::StringView(index_path)), CKPT, true);
+            gz_path, index_path, CKPT, true);
         dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
             co_await dftu_utils_test::build_indexer_async(*indexer);
         });
@@ -113,9 +113,8 @@ TEST_SUITE("gzip_restart_points") {
         REQUIRE(built.size() == 1);
         CHECK(built[0] == 0);
 
-        trace::index::gzip::GzipIndexer loaded(
-            dstd::String(dstd::StringView(fx.gz_path)),
-            dstd::String(dstd::StringView(fx.index_path)), CKPT, false);
+        trace::index::gzip::GzipIndexer loaded(fx.gz_path, fx.index_path, CKPT,
+                                               false);
         REQUIRE(loaded.load().has_value());
         const auto reread = loaded.piece_heads();
         REQUIRE(reread.size() == built.size());

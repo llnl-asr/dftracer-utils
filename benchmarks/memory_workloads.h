@@ -145,9 +145,9 @@ inline dftracer::utils::coro::CoroTask<std::int64_t> drain_count(
 }
 
 inline dftracer::utils::coro::CoroTask<void> genesis_run(
-    dftracer::utils::coro::Scope& ctx, dftracer::utils::dstd::String root) {
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> roots{
-        std::move(root)};
+    dftracer::utils::coro::Scope& ctx, dftracer::utils::dstd::Path root) {
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> roots;
+    roots.push_back(std::move(root));
     auto found = co_await dftracer::utils::domains::workload::genesis::discover(
         ctx, std::move(roots));
     if (!found || found->groups.empty()) {
@@ -167,10 +167,9 @@ inline dftracer::utils::coro::CoroTask<void> genesis_run(
     }
 }
 
-inline void write_gz(dftracer::utils::dstd::StringView path,
+inline void write_gz(dftracer::utils::dstd::PathView path,
                      dftracer::utils::dstd::StringView content) {
-    require_ok(dftracer::utils::dstd::fs::create_directories(
-                   dftracer::utils::dstd::PathView(path).parent()),
+    require_ok(dftracer::utils::dstd::fs::create_directories(path.parent()),
                "create_directories");
     dftracer::utils::fileio::compress::GzipMemberCompressor comp(1);
     auto member = comp.compress_member(

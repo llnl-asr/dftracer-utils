@@ -79,10 +79,10 @@ dstd::Result<ConfigTree::Node> ConfigTree::build_node(
     return n;
 }
 
-dstd::Result<ConfigTree> ConfigTree::from_json_file(dstd::StringView path) {
+dstd::Result<ConfigTree> ConfigTree::from_json_file(dstd::PathView path) {
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
-    const auto err = parser.load(path).get(doc);
+    const auto err = parser.load(path.str()).get(doc);
     if (err)
         return common::make_error<"failed to parse plugin config '{}': {}">(
             err == simdjson::IO_ERROR ? common::ErrorCode::Io

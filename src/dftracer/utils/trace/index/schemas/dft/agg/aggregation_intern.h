@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_INDEX_SCHEMAS_DFT_AGG_AGGREGATION_INTERN_H
 
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 
@@ -24,7 +25,7 @@ using AggInternPtr = dstd::SharedPtr<AggInternTable>;
 /// @ref dftracer::utils::trace::index::Index::generation of that index: a table
 /// made for an index that was deleted and built again at the same path is
 /// dropped, never served.
-AggInternPtr intern_for_index(dstd::StringView index_path,
+AggInternPtr intern_for_index(dstd::PathView index_path,
                               std::uint64_t generation);
 
 /// A table bound to no index, for aggregating without persisting.

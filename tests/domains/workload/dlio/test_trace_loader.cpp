@@ -39,8 +39,10 @@ constexpr Component COMPONENTS[] = {{"dataloader", "fetch.block", 100, 0},
 
 // One rank per file, all events inside one 5 s window, several gzip members
 // per file.
-dstd::String write_rank(dstd::String dir, int file, std::uint64_t& dur_sum) {
-    const dstd::String pfw = dir + "/rank_" + dstd::to_string(file) + ".pfw";
+dstd::Path write_rank(dstd::Path dir, int file, std::uint64_t& dur_sum) {
+    const dstd::Path pfw =
+        dstd::PathView(dir) /
+        (dstd::String("rank_") + dstd::to_string(file) + ".pfw");
     {
         dstd::String ofs;
         const std::uint64_t pid = 1000 + static_cast<std::uint64_t>(file);
@@ -61,9 +63,9 @@ dstd::String write_rank(dstd::String dir, int file, std::uint64_t& dur_sum) {
             }
         }
         ofs += "]\n";
-        dstd::fs::write_file(dstd::PathView(pfw), ofs).discard();
+        dstd::fs::write_file(pfw, ofs).discard();
     }
-    const dstd::String gz = pfw + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
     REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(
         pfw, gz, CHECKPOINT_SIZE));
     return gz;
@@ -74,7 +76,7 @@ dstd::String write_rank(dstd::String dir, int file, std::uint64_t& dur_sum) {
 TEST_SUITE("dlio trace loader") {
     TEST_CASE("one rank per file is answered from the partials alone") {
         dftu_utils_test::TestEnvironment env{10};
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         std::uint64_t dur_sum = 0;
         for (int i = 0; i < FILES; ++i)
             files.emplace_back(write_rank(env.dir(), i, dur_sum));
@@ -85,17 +87,17 @@ TEST_SUITE("dlio trace loader") {
         config.compute_percentiles = true;
 
         trace::index::IndexerOptions o;
-        o.index_dir = env.dir() + "/idx";
+        o.index_dir = env.dir() / "idx";
         o.checkpoint_size = CHECKPOINT_SIZE;
         o.parallelism = 2;
         o.aggregation = config;
         dstd::Vector<dstd::String> paths;
-        for (const auto& f : files) paths.emplace_back(f);
+        for (const auto& f : files) paths.emplace_back(f.str());
         auto ix = dftu_utils_test::ok(trace::index::Indexer::open(
             dstd::Vector<dstd::String>(paths.begin(), paths.end()), o));
         dftu_utils_test::ok(ix.build());
-        const dstd::String index_path = dstd::String(
-            trace::internal::determine_index_path(paths[0], o.index_dir));
+        const dstd::Path index_path =
+            trace::internal::determine_index_path(paths[0], o.index_dir);
 
         const domains::workload::dlio::AggregatedTraces a =
             dftu_utils_test::ok(domains::workload::dlio::load_aggregated_traces(

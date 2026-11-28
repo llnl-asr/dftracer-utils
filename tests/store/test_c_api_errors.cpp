@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/little_endian.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/store/c_api.h>
 #include <dftracer/utils/store/data_file.h>
@@ -19,7 +20,7 @@ using namespace dftracer::utils;
 
 namespace {
 
-dstd::String data_file_of(dstd::StringView dir) {
+dstd::String data_file_of(dstd::PathView dir) {
     dstd::String found;
     for (const auto& entry : dftu_utils_test::list_dir(dir)) {
         if (entry.path.view().extension() == ".dfs") {
@@ -31,7 +32,7 @@ dstd::String data_file_of(dstd::StringView dir) {
 
 // Cuts the footer and removes the summary, so that opening the store recovers
 // the commit chain by reading the file and keeps its descriptor.
-void drop_footer(dstd::StringView dir) {
+void drop_footer(dstd::PathView dir) {
     const dstd::String path = data_file_of(dir);
     REQUIRE_FALSE(path.empty());
     const dstd::String bytes = dftu_utils_test::read_text(path);
@@ -41,12 +42,10 @@ void drop_footer(dstd::StringView dir) {
         store::engine::FILE_TRAILER_BYTES + 8U);
     REQUIRE(footer < bytes.size());
     REQUIRE(::truncate(path.c_str(), static_cast<off_t>(footer)) == 0);
-    ::unlink((dstd::String(dir) + "/" +
-              dstd::String(store::engine::SUMMARY_FILE_NAME))
-                 .c_str());
+    ::unlink((dir / store::engine::SUMMARY_FILE_NAME).c_str());
 }
 
-int descriptor_of_data_file(dstd::StringView dir) {
+int descriptor_of_data_file(dstd::PathView dir) {
     const dstd::String found = data_file_of(dir);
     return found.empty() ? -1 : store::test_support::descriptor_of(found);
 }
@@ -55,7 +54,7 @@ int descriptor_of_data_file(dstd::StringView dir) {
 
 TEST_CASE("cursor_next returns the failure of a scan that cannot read") {
     dftu_utils_test::ScopedTestDir dir("store_abi_cursor_error");
-    const dstd::String root = dir.str();
+    const dstd::Path root = dir.path();
     const char* path = "/traces/a.pfw";
     const dftu_store_scope scope = {DFTU_STORE_SCOPE_FILE, &path, 1};
 

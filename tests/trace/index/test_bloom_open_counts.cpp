@@ -108,8 +108,8 @@ void check_same(
 
 trace::views::detail::ScanUnit unit_of(std::uint64_t checkpoint) {
     trace::views::detail::ScanUnit u;
-    u.file_path = "/t/a.pfw.gz";
-    u.index_path = "/t/a.idx";
+    u.file_path = dstd::Path("/t/a.pfw.gz");
+    u.index_path = dstd::Path("/t/a.idx");
     u.checkpoint_idx = checkpoint;
     return u;
 }

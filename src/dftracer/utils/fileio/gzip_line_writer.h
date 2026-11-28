@@ -7,6 +7,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/fileio/json_line_format.h>
 #include <dftracer/utils/fileio/line_format.h>
@@ -56,7 +57,7 @@ struct GzipWriterOptions {
     /// part_header and part_footer still bracket the file.
     bool ordered = true;
     /// Path of part `i`; empty uses gzip_part_path.
-    dstd::Function<dstd::String(std::size_t)> part_name;
+    dstd::Function<dstd::Path(std::size_t)> part_name;
     /// Each is a member of its own at the start / end of every part. Not
     /// lines, not counted in part_size or @ref MemberInfo, not sent to
     /// on_member.
@@ -68,7 +69,7 @@ struct GzipWriterOptions {
     bool part_header_stored = false;
     /// Once per part, after its file is closed. `uc_bytes` and `lines` count
     /// appended data only. Must not throw.
-    dstd::Function<void(std::size_t part, dstd::StringView path,
+    dstd::Function<void(std::size_t part, dstd::PathView path,
                         std::uint64_t uc_bytes, std::uint64_t lines)>
         on_part;
     /// In member order, on the writer step. Must not throw. Refused with
@@ -104,7 +105,7 @@ dstd::Vector<std::uint8_t> gzip_stored_member(dstd::StringView bytes);
 
 /// `<stem>-<idx>.pfw[.gz]` from a base like `<stem>.pfw[.gz]`; `base` itself
 /// when `multi` is false.
-dstd::String gzip_part_path(dstd::StringView base, int idx, bool multi);
+dstd::Path gzip_part_path(dstd::PathView base, int idx, bool multi);
 
 namespace detail {
 
@@ -228,7 +229,7 @@ class GzipLineWriter : public detail::LineFormatAppend<GzipLineWriter> {
     dstd::Result<Producer> producer();
 
     static coro::CoroTask<dstd::Result<GzipLineWriter>> open(
-        dstd::String path, GzipWriterOptions opts);
+        dstd::Path path, GzipWriterOptions opts);
 
     /// Empty; only open() produces a usable writer.
     GzipLineWriter();
@@ -266,7 +267,7 @@ class GzipLineWriter : public detail::LineFormatAppend<GzipLineWriter> {
 /// The same operations, blocking on the default runtime.
 class GzipLineWriterBlocking {
    public:
-    static dstd::Result<GzipLineWriterBlocking> open(dstd::String path,
+    static dstd::Result<GzipLineWriterBlocking> open(dstd::Path path,
                                                      GzipWriterOptions opts);
 
     GzipLineWriterBlocking(GzipLineWriterBlocking&&) noexcept;

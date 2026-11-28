@@ -26,7 +26,7 @@ dstd::Result<dstd::Path> spill_dir();
 /// True when `dir` is on a RAM-backed file system (tmpfs). Decided once per
 /// directory. The first such directory logs one warning per process naming it
 /// and DFTRACER_UTILS_SPILL_DIR. Thread safe.
-bool spill_dir_in_memory(dstd::CStringView dir);
+bool spill_dir_in_memory(dstd::PathView dir);
 
 /// Live bytes of spill files, added to the process-wide @ref
 /// memory::detail::ExternalSlot named "spill" and taken back on destruction.

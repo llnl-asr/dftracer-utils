@@ -119,7 +119,7 @@ TEST_SUITE("spill") {
 
         const auto dir_owner = make_dir();
         spill::Dir& dir = *dir_owner;
-        const dstd::String path = dir.run_path(0);
+        const dstd::Path path = dir.run_path(0);
         {
             auto w = open_writer(path);
             dftu_utils_test::ok(w.write(cols, 4));
@@ -177,7 +177,7 @@ TEST_SUITE("spill") {
             Env env(mode);
             const auto dir_owner = make_dir();
             spill::Dir& dir = *dir_owner;
-            const dstd::String path = dir.run_path(0);
+            const dstd::Path path = dir.run_path(0);
             {
                 auto w = open_writer(path);
                 dftu_utils_test::ok(w.write(cols, N));
@@ -208,7 +208,7 @@ TEST_SUITE("spill") {
     TEST_CASE("empty run reads back as no morsels") {
         const auto dir_owner = make_dir();
         spill::Dir& dir = *dir_owner;
-        const dstd::String path = dir.run_path(1);
+        const dstd::Path path = dir.run_path(1);
         {
             auto w = open_writer(path);
             dftu_utils_test::ok(w.close());
@@ -224,7 +224,7 @@ TEST_SUITE("spill") {
         cols.push_back(Series::strings(dstd::Vector<dstd::String>{"x", "y"}));
         const auto dir_owner = make_dir();
         spill::Dir& dir = *dir_owner;
-        const dstd::String path = dir.run_path(0);
+        const dstd::Path path = dir.run_path(0);
         {
             auto w = open_writer(path);
             dftu_utils_test::ok(w.write(cols, 2));
@@ -303,7 +303,7 @@ TEST_SUITE("spill errors") {
         cols.push_back(Series::flat_i64(a.data(), 8));
         const auto dir_owner = make_dir();
         spill::Dir& dir = *dir_owner;
-        const dstd::String path = dir.run_path(0);
+        const dstd::Path path = dir.run_path(0);
         {
             auto w = open_writer(path);
             dftu_utils_test::ok(w.write(cols, 8));
@@ -323,7 +323,7 @@ TEST_SUITE("spill errors") {
     TEST_CASE("a truncated aggregate run is an error") {
         const auto dir_owner = make_dir();
         spill::Dir& dir = *dir_owner;
-        const dstd::String path = dir.run_path(0);
+        const dstd::Path path = dir.run_path(0);
         {
             dstd::String os;
             const std::uint32_t len = 100;
@@ -351,7 +351,7 @@ TEST_SUITE("spill errors") {
     TEST_CASE("a morsel size that is not in the file is an error") {
         const auto dir_owner = make_dir();
         spill::Dir& dir = *dir_owner;
-        const dstd::String path = dir.run_path(0);
+        const dstd::Path path = dir.run_path(0);
         {
             dstd::String os;
             const std::int64_t sizes[2] = {std::int64_t{1} << 40,
@@ -381,7 +381,7 @@ TEST_SUITE("spill errors") {
     TEST_CASE("an aggregate state length past the file is an error") {
         const auto dir_owner = make_dir();
         spill::Dir& dir = *dir_owner;
-        const dstd::String path = dir.run_path(0);
+        const dstd::Path path = dir.run_path(0);
         dstd::String os;
         const std::uint32_t len = 0xFFFFFFF0u;
         os.append(reinterpret_cast<const char*>(&len), sizeof(len));
@@ -397,7 +397,7 @@ TEST_SUITE("spill errors") {
         cols.push_back(Series::flat_i64(a.data(), 3));
         const auto dir_owner = make_dir();
         spill::Dir& dir = *dir_owner;
-        const dstd::String path = dir.run_path(0);
+        const dstd::Path path = dir.run_path(0);
         std::uint64_t largest = 0;
         {
             auto w = open_writer(path);
@@ -484,7 +484,7 @@ TEST_SUITE("spill errors") {
         "opening a run file that blocks leaves the worker to other tasks") {
         const auto dir_owner = make_dir();
         spill::Dir& dir = *dir_owner;
-        const dstd::String path = dir.run_path(0);
+        const dstd::Path path = dir.run_path(0);
         REQUIRE(::mkfifo(path.c_str(), 0600) == 0);
 
         // One worker: the open of a FIFO blocks until a writer appears, so the

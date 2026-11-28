@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dftracer/utils/trace/reader/error.h>
@@ -12,23 +13,22 @@
 namespace dftracer::utils::trace::reader::internal {
 
 dstd::Result<dstd::SharedPtr<Reader>> ReaderFactory::create(
-    dstd::CStringView archive_path, dstd::StringView index_path,
+    dstd::PathView archive_path, dstd::PathView index_path,
     std::size_t index_ckpt_size) {
     common::ArchiveFormat format = common::FormatDetector::detect(archive_path);
 
     DFTRACER_UTILS_LOG_DEBUG(
         "ReaderFactory::create_reader - detected format: {} for file: {}",
-        static_cast<int>(format), archive_path);
+        static_cast<int>(format), archive_path.str());
 
     switch (format) {
         case common::ArchiveFormat::Gzip: {
             dstd::SharedPtr<
                 dftracer::utils::trace::index::gzip::CheckpointIndexer>
                 indexer;
-            const dstd::String index(index_path);
-            auto created =
-                dftracer::utils::trace::index::gzip::CheckpointIndexerFactory::
-                    try_create(archive_path, index, index_ckpt_size, false);
+            auto created = dftracer::utils::trace::index::gzip::
+                CheckpointIndexerFactory::try_create(archive_path, index_path,
+                                                     index_ckpt_size, false);
             if (!created) {
                 return reader_error<ReaderErrorType::InitializationError,
                                     "Failed to initialize reader with "
@@ -47,7 +47,7 @@ dstd::Result<dstd::SharedPtr<Reader>> ReaderFactory::create(
             }
             DFTRACER_UTILS_LOG_DEBUG(
                 "Successfully created GZIP reader for gz: {} and index: {}",
-                archive_path, index_path);
+                archive_path.str(), index_path.str());
             return dstd::SharedPtr<Reader>(
                 dstd::make_shared<GzipReader>(std::move(indexer)));
         }
@@ -55,7 +55,7 @@ dstd::Result<dstd::SharedPtr<Reader>> ReaderFactory::create(
         default:
             return reader_error<ReaderErrorType::InvalidArgument,
                                 "Unsupported archive format for file: {}">(
-                archive_path.view());
+                archive_path.str());
     }
 }
 

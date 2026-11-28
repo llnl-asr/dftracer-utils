@@ -19,7 +19,7 @@ inline void expect_clean_exit(dftracer::utils::dstd::CStringView dir_env,
                               dftracer::utils::dstd::StringView dir_name,
                               dftracer::utils::dstd::StringView child_case) {
     dftu_utils_test::ScopedTestDir dir(dir_name);
-    ::setenv(dir_env.c_str(), dir.str().c_str(), 1);
+    ::setenv(dir_env.c_str(), dir.path().c_str(), 1);
     ::setenv("DFTRACER_UTILS_MEMORY_EXIT_CHECK", "1", 1);
 
     const auto result = fresh_process::run(child_case);

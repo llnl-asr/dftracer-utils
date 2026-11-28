@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -163,7 +164,7 @@ struct Fixture : indexed_files_helpers::IndexedFiles {
                 env, i, MEMBER_BYTES,
                 [&](dftu_utils_test::FileOut& o) { write_trace(o, i); }));
         trace::index::IndexerOptions o;
-        o.index_dir = env.dir() + "/idx";
+        o.index_dir = env.dir() / "idx";
         o.checkpoint_size = MEMBER_BYTES;
         index_path = indexed_files_helpers::index_files(gz, o);
     }
@@ -525,7 +526,7 @@ TEST_SUITE("ViewIndexParity") {
         "a trace counts the events of a counter, a frame counts its rows") {
         TestEnvironment env{201};
         REQUIRE(env.is_valid());
-        const dstd::String plain = env.dir() + "/preagg.pfw";
+        const dstd::Path plain = env.dir() / "preagg.pfw";
         {
             dftu_utils_test::FileOut o(plain);
             o << R"({"ph":2,"name":"pwrite","cat":"STDIO","pid":7,"tid":2,)"
@@ -533,27 +534,25 @@ TEST_SUITE("ViewIndexParity") {
                  R"("dur_max":20,"ret_sum":4096,"offset_sum":8192}})"
               << "\n";
         }
-        const dstd::String gz = plain + ".gz";
-        REQUIRE(compress_file_to_gzip(plain, gz));
+        const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
+        REQUIRE(compress_file_to_gzip(plain.str(), gz));
         dstd::fs::remove(plain).discard();
         trace::index::IndexerOptions o;
-        o.index_dir = env.dir() + "/idx";
+        o.index_dir = env.dir() / "idx";
         dftu_utils_test::ok(
-            dftu_utils_test::ok(trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}, o))
+            dftu_utils_test::ok(
+                trace::index::Indexer::open({dstd::String(gz.str())}, o))
                 .build());
-        const dstd::String index =
-            dstd::String(determine_index_path(gz, o.index_dir));
+        const dstd::Path index = determine_index_path(gz, o.index_dir);
 
         const dstd::Vector<AggSpec> count{{AggOp::Count, "", "n"}};
-        const dataframe::DataFrame trace = dftu_utils_test::ok(scan_only(
-            views::detail::scan::agg(views::detail::scan::from_file(
-                                         dstd::String(gz), dstd::String(index)),
-                                     count)));
+        const dataframe::DataFrame trace =
+            dftu_utils_test::ok(scan_only(views::detail::scan::agg(
+                views::detail::scan::from_file(dstd::Path(gz), index), count)));
         REQUIRE(trace.num_rows() == 1);
         CHECK(bnum(trace, 0, "n") == doctest::Approx(4));
 
-        const View v = View::from_file(dstd::String(gz), dstd::String(index));
+        const View v = View::from_file(dstd::Path(gz), index);
         const dataframe::DataFrame frame = dftu_utils_test::ok(
             v.with_column("z", dataframe::expr_lit(std::int64_t{1}))
                 .group_by(dstd::Vector<dstd::String>{"z"},
@@ -573,7 +572,7 @@ TEST_SUITE("ViewIndexParity") {
         constexpr std::uint64_t FILE_GAP = 1'000'000;
         TestEnvironment env{202};
         REQUIRE(env.is_valid());
-        dstd::Vector<dstd::String> gz;
+        dstd::Vector<dstd::Path> gz;
         for (int i = 0; i < 2; ++i)
             gz.push_back(indexed_files_helpers::write_gz_file(
                 env, i, 0, [&](dftu_utils_test::FileOut& o) {
@@ -587,17 +586,14 @@ TEST_SUITE("ViewIndexParity") {
                           << R"("dur_max":20}})" << "\n";
                 }));
         trace::index::IndexerOptions opts;
-        opts.index_dir = env.dir() + "/idx";
+        opts.index_dir = env.dir() / "idx";
         opts.aggregation.time_interval_us = INTERVAL_US;
         opts.aggregation.extra_group_keys = {"epoch"};
-        const dstd::String index = indexed_files_helpers::index_files(gz, opts);
+        const dstd::Path index = indexed_files_helpers::index_files(gz, opts);
 
-        const dstd::Vector<ViewFile> mixed{
-            {dstd::String(gz[0]), ""},
-            {dstd::String(gz[1]), dstd::String(index)}};
-        const dstd::Vector<ViewFile> indexed{
-            {dstd::String(gz[0]), dstd::String(index)},
-            {dstd::String(gz[1]), dstd::String(index)}};
+        const dstd::Vector<ViewFile> mixed{{gz[0], dstd::Path()},
+                                           {gz[1], index}};
+        const dstd::Vector<ViewFile> indexed{{gz[0], index}, {gz[1], index}};
         const dstd::Vector<GroupKey> keys{GroupKey::of_arg("epoch")};
         const dstd::Vector<dstd::String> columns{"epoch"};
         const AggSpec count{AggOp::Count, "", "n"};
@@ -624,7 +620,7 @@ TEST_SUITE("ViewIndexParity") {
     TEST_CASE("the first aggregate of an unindexed trace equals the next") {
         TestEnvironment env{206};
         REQUIRE(env.is_valid());
-        const dstd::String plain = env.dir() + "/t.pfw";
+        const dstd::Path plain = env.dir() / "t.pfw";
         {
             dftu_utils_test::FileOut o(plain);
             for (int k = 0; k < 2; ++k)
@@ -637,16 +633,14 @@ TEST_SUITE("ViewIndexParity") {
                   << R"("tid":1,"ts":)" << (1200 + k * 100) << R"(,"dur":)"
                   << (10 + k * 20) << R"(,"args":{}})" << "\n";
         }
-        const dstd::String gz = plain + ".gz";
-        REQUIRE(compress_file_to_gzip(plain, gz));
+        const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
+        REQUIRE(compress_file_to_gzip(plain.str(), gz));
         dstd::fs::remove(plain).discard();
-        const dstd::String index_dir = env.dir() + "/idx";
-        const dstd::String index =
-            dstd::String(determine_index_path(gz, index_dir));
+        const dstd::Path index_dir = env.dir() / "idx";
+        const dstd::Path index = determine_index_path(gz, index_dir.str());
         REQUIRE_FALSE(dstd::fs::exists(index).value());
 
-        const dstd::Vector<ViewFile> files{
-            {dstd::String(gz), dstd::String(index)}};
+        const dstd::Vector<ViewFile> files{{gz, index}};
         const dstd::Vector<GroupKey> keys{GroupKey::name()};
         const dstd::Vector<dstd::String> columns{"name"};
         const dstd::Vector<AggSpec> specs{{AggOp::Count, "", "n"},
@@ -685,7 +679,7 @@ TEST_SUITE("ViewIndexParity") {
     TEST_CASE("a missing or unreadable index root reads the trace") {
         TestEnvironment env{204};
         REQUIRE(env.is_valid());
-        const dstd::String plain = env.dir() + "/t.pfw";
+        const dstd::Path plain = env.dir() / "t.pfw";
         {
             dftu_utils_test::FileOut o(plain);
             for (int i = 0; i < 12; ++i)
@@ -695,35 +689,31 @@ TEST_SUITE("ViewIndexParity") {
                   << R"(,"dur":)" << (10 + i) << R"(,"args":{"ret":)"
                   << (i * 512) << "}}\n";
         }
-        const dstd::String junk = env.dir() + "/junk.idx";
+        const dstd::Path junk = env.dir() / "junk.idx";
         {
             dftu_utils_test::FileOut o(junk);
             o << "not a database\n";
         }
-        const dstd::String gz = plain + ".gz";
+        const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
         REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(
             plain, gz, MEMBER_BYTES));
         dstd::fs::remove(plain).discard();
         trace::index::IndexerOptions opts;
-        opts.index_dir = env.dir() + "/idx";
+        opts.index_dir = env.dir() / "idx";
         opts.checkpoint_size = MEMBER_BYTES;
         dftu_utils_test::ok(
-            dftu_utils_test::ok(trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}, opts))
+            dftu_utils_test::ok(
+                trace::index::Indexer::open({dstd::String(gz.str())}, opts))
                 .build());
-        const dstd::String index =
-            dstd::String(determine_index_path(gz, opts.index_dir));
+        const dstd::Path index = determine_index_path(gz, opts.index_dir);
 
         const dstd::Vector<GroupKey> keys{GroupKey::cat(), GroupKey::name()};
         const dstd::Vector<dstd::String> columns{"cat", "name"};
         const AggSpec sum_dur{AggOp::Sum, "dur", "sum_dur"};
 
-        const dstd::Vector<ViewFile> missing{
-            {dstd::String(gz), dstd::String(env.dir() + "/no-such")}};
-        const dstd::Vector<ViewFile> unreadable{
-            {dstd::String(gz), dstd::String(junk)}};
-        const Cells want = view_cells({{dstd::String(gz), dstd::String(index)}},
-                                      keys, columns, sum_dur);
+        const dstd::Vector<ViewFile> missing{{gz, env.dir() / "no-such"}};
+        const dstd::Vector<ViewFile> unreadable{{gz, junk}};
+        const Cells want = view_cells({{gz, index}}, keys, columns, sum_dur);
         const Cells from_missing = view_cells(missing, keys, columns, sum_dur);
         const Cells from_unreadable =
             view_cells(unreadable, keys, columns, sum_dur);
@@ -737,18 +727,16 @@ TEST_SUITE("ViewIndexParity") {
     TEST_CASE("a fused scan folds a branch like the branch alone") {
         TestEnvironment env{205};
         REQUIRE(env.is_valid());
-        dstd::Vector<dstd::String> gz;
+        dstd::Vector<dstd::Path> gz;
         for (int i = 0; i < 2; ++i)
             gz.push_back(indexed_files_helpers::write_gz_file(
                 env, i, MEMBER_BYTES,
                 [&](dftu_utils_test::FileOut& o) { write_trace(o, i); }));
         trace::index::IndexerOptions opts;
-        opts.index_dir = env.dir() + "/idx";
+        opts.index_dir = env.dir() / "idx";
         opts.checkpoint_size = MEMBER_BYTES;
-        const dstd::String index = indexed_files_helpers::index_files(gz, opts);
-        const dstd::Vector<ViewFile> files{
-            {dstd::String(gz[0]), dstd::String(index)},
-            {dstd::String(gz[1]), dstd::String(index)}};
+        const dstd::Path index = indexed_files_helpers::index_files(gz, opts);
+        const dstd::Vector<ViewFile> files{{gz[0], index}, {gz[1], index}};
         const Query stdio = Query::from_string(R"(cat == "STDIO")").value();
         const Query posix = Query::from_string(R"(cat == "POSIX")").value();
         const dstd::Vector<GroupKey> by_name{GroupKey::name()};

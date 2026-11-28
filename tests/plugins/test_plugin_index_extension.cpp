@@ -39,16 +39,17 @@ constexpr dstd::StringView EXT = "index_minmax.range";
 
 // Records {"op":"read","v":i} in gzip members of about 8 KB, so the chunks
 // hold rising ranges of v.
-dstd::String write_records(dftu_utils_test::TestEnvironment& env,
-                           dstd::CStringView name) {
-    const dstd::String plain = env.dir() + "/" + name.c_str() + ".ndjson";
+dstd::Path write_records(dftu_utils_test::TestEnvironment& env,
+                         dstd::CStringView name) {
+    const dstd::Path plain =
+        env.dir() / (dstd::String(name.c_str()) + ".ndjson");
     {
         dstd::String out;
         for (int i = 0; i < RECORDS; ++i)
             dstd::fmt_append<"{\"op\":\"read\",\"v\":{}}\n">(out, i);
-        dstd::fs::write_file(dstd::PathView(plain), out).discard();
+        dstd::fs::write_file(plain, out).discard();
     }
-    const dstd::String gz = plain + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
     REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
                                                                8 * 1024));
     dstd::fs::remove(plain).discard();
@@ -58,15 +59,15 @@ dstd::String write_records(dftu_utils_test::TestEnvironment& env,
 plugins::host::Plugins load(dstd::StringView config = "") {
     auto builder = plugins::host::Plugins::builder();
     if (config.empty())
-        builder.add(INDEX_MINMAX_PLUGIN_PATH);
+        builder.add(dstd::Path(INDEX_MINMAX_PLUGIN_PATH));
     else
-        builder.add(INDEX_MINMAX_PLUGIN_PATH, dstd::String(config));
+        builder.add(dstd::Path(INDEX_MINMAX_PLUGIN_PATH), dstd::String(config));
     auto set = builder.build();
     REQUIRE(set.has_value());
     return std::move(*set);
 }
 
-trace::index::Indexer open(dstd::CStringView gz) {
+trace::index::Indexer open(dstd::PathView gz) {
     trace::index::IndexerOptions o;
     o.extensions = {};
     return dftu_utils_test::ok(
@@ -92,11 +93,10 @@ struct NullSink : trace::views::ExportSink {
     void write(dstd::StringView) override {}
 };
 
-trace::views::View view_of(dstd::CStringView gz) {
+trace::views::View view_of(dstd::PathView gz) {
     return trace::views::View::from_file(
-        dstd::String(gz),
-        dstd::String(dstd::String(
-            dftracer::utils::trace::internal::determine_index_path(gz, ""))));
+        dstd::Path(gz),
+        dftracer::utils::trace::internal::determine_index_path(gz));
 }
 
 }  // namespace
@@ -187,7 +187,7 @@ TEST_CASE("drop and rebuild a plugin extension by name") {
 TEST_CASE("a second registration of the same name fails to load") {
     plugins::host::Plugins set = load();
     CHECK_FALSE(plugins::host::Plugins::builder()
-                    .add(INDEX_MINMAX_PLUGIN_PATH)
+                    .add(dstd::Path(INDEX_MINMAX_PLUGIN_PATH))
                     .build());
 }
 
@@ -213,9 +213,10 @@ constexpr dstd::StringView BLOOM = "index_columns.bloom";
 // Events with the int `v` and the string `s` under args. The line extension
 // finds "v" by text and the column extension reads the column `args.v`, so
 // both see the same numbers. `s` changes every 300 events.
-dstd::String write_events(dftu_utils_test::TestEnvironment& env,
-                          dstd::CStringView name) {
-    const dstd::String plain = env.dir() + "/" + name.c_str() + ".ndjson";
+dstd::Path write_events(dftu_utils_test::TestEnvironment& env,
+                        dstd::CStringView name) {
+    const dstd::Path plain =
+        env.dir() / (dstd::String(name.c_str()) + ".ndjson");
     {
         dstd::String out;
         for (int i = 0; i < RECORDS; ++i)
@@ -223,9 +224,9 @@ dstd::String write_events(dftu_utils_test::TestEnvironment& env,
                 "{\"id\":{},\"name\":\"read\",\"cat\":\"POSIX\","
                 "\"pid\":1,\"tid\":1,\"ts\":{},\"dur\":1,\"ph\":1,"
                 "\"args\":{\"v\":{},\"s\":\"k{}\"}}\n">(out, i, i, i, i / 300);
-        dstd::fs::write_file(dstd::PathView(plain), out).discard();
+        dstd::fs::write_file(plain, out).discard();
     }
-    const dstd::String gz = plain + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
     REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
                                                                8 * 1024));
     dstd::fs::remove(plain).discard();
@@ -234,8 +235,8 @@ dstd::String write_events(dftu_utils_test::TestEnvironment& env,
 
 plugins::host::Plugins load_both() {
     auto builder = plugins::host::Plugins::builder();
-    builder.add(INDEX_MINMAX_PLUGIN_PATH);
-    builder.add(INDEX_COLUMNS_PLUGIN_PATH);
+    builder.add(dstd::Path(INDEX_MINMAX_PLUGIN_PATH));
+    builder.add(dstd::Path(INDEX_COLUMNS_PLUGIN_PATH));
     auto set = builder.build();
     REQUIRE(set.has_value());
     return std::move(*set);
@@ -309,7 +310,7 @@ TEST_CASE("a bloom of host hashes prunes by value and keeps every match") {
 
 TEST_CASE("an index extension with neither step nor step_column is refused") {
     auto set = plugins::host::Plugins::builder()
-                   .add(INDEX_NO_STEP_PLUGIN_PATH)
+                   .add(dstd::Path(INDEX_NO_STEP_PLUGIN_PATH))
                    .build();
     REQUIRE_FALSE(set.has_value());
     const dstd::String message(set.error().message());
@@ -324,7 +325,7 @@ constexpr dstd::StringView STAR = "index_columns.star";
 
 plugins::host::Plugins load_columns() {
     auto builder = plugins::host::Plugins::builder();
-    builder.add(INDEX_COLUMNS_PLUGIN_PATH);
+    builder.add(dstd::Path(INDEX_COLUMNS_PLUGIN_PATH));
     auto set = builder.build();
     REQUIRE(set.has_value());
     return std::move(*set);
@@ -332,9 +333,10 @@ plugins::host::Plugins load_columns() {
 
 // Genesis records: the schema marks `dur.sketch` never_index, so the index
 // build decodes no value of it.
-dstd::String write_genesis(dftu_utils_test::TestEnvironment& env,
-                           dstd::CStringView name) {
-    const dstd::String plain = env.dir() + "/" + name.c_str() + ".ndjson";
+dstd::Path write_genesis(dftu_utils_test::TestEnvironment& env,
+                         dstd::CStringView name) {
+    const dstd::Path plain =
+        env.dir() / (dstd::String(name.c_str()) + ".ndjson");
     {
         dstd::String out;
         for (int i = 0; i < 600; ++i)
@@ -342,16 +344,16 @@ dstd::String write_genesis(dftu_utils_test::TestEnvironment& env,
                 "{\"gtype\":\"func\",\"run\":\"ab\",\"path\":\"main;f\","
                 "\"ts\":1,\"dur\":{\"sketch\":\"SK{}\",\"count\":2}}\n">(out,
                                                                          i);
-        dstd::fs::write_file(dstd::PathView(plain), out).discard();
+        dstd::fs::write_file(plain, out).discard();
     }
-    const dstd::String gz = plain + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
     REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
                                                                4 * 1024));
     dstd::fs::remove(plain).discard();
     return gz;
 }
 
-std::size_t rows(dstd::CStringView gz, dstd::StringView query) {
+std::size_t rows(dstd::PathView gz, dstd::StringView query) {
     return dftu_utils_test::ok(
                view_of(gz).duql(dstd::String(query)).collect().get())
         .num_rows();
@@ -359,9 +361,10 @@ std::size_t rows(dstd::CStringView gz, dstd::StringView query) {
 
 // Variants of args.v over events 1000 to 1299 (`kind`): 0 leaves it out, 1
 // alternates ints and floats, 2 alternates ints and nulls.
-dstd::String write_untidy(dftu_utils_test::TestEnvironment& env,
-                          dstd::CStringView name, int kind) {
-    const dstd::String plain = env.dir() + "/" + name.c_str() + ".ndjson";
+dstd::Path write_untidy(dftu_utils_test::TestEnvironment& env,
+                        dstd::CStringView name, int kind) {
+    const dstd::Path plain =
+        env.dir() / (dstd::String(name.c_str()) + ".ndjson");
     {
         dstd::String out;
         for (int i = 0; i < RECORDS; ++i) {
@@ -379,9 +382,9 @@ dstd::String write_untidy(dftu_utils_test::TestEnvironment& env,
                 "\"pid\":1,\"tid\":1,\"ts\":{},\"dur\":1,\"ph\":1,"
                 "\"args\":{{}\"s\":\"k\"}}\n">(out, i, i, args);
         }
-        dstd::fs::write_file(dstd::PathView(plain), out).discard();
+        dstd::fs::write_file(plain, out).discard();
     }
-    const dstd::String gz = plain + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
     REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
                                                                8 * 1024));
     dstd::fs::remove(plain).discard();

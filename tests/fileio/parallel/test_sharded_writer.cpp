@@ -23,20 +23,21 @@ using writer_test::Write;
 
 namespace {
 
-void cleanup(dstd::Span<const dstd::String> paths) {
+void cleanup(dstd::Span<const dstd::Path> paths) {
     for (const auto& p : paths) std::remove(p.c_str());
 }
 
 }  // namespace
 
 TEST_CASE("ShardedWriter - one shard per worker with header/footer placement") {
-    dstd::String base = tmp_path("test_sharded_basic");
-    dstd::Vector<dstd::String> expected = {dstd::fmt<"{}.shard_0">(base),
-                                           dstd::fmt<"{}.shard_1">(base),
-                                           dstd::fmt<"{}.shard_2">(base)};
+    dstd::Path base = tmp_path("test_sharded_basic");
+    dstd::Vector<dstd::Path> expected = {
+        dftu_utils_test::with_suffix(base, ".shard_0"),
+        dftu_utils_test::with_suffix(base, ".shard_1"),
+        dftu_utils_test::with_suffix(base, ".shard_2")};
     cleanup(expected);
 
-    dstd::Vector<dstd::String> paths;
+    dstd::Vector<dstd::Path> paths;
     const Write writes[] = {header(sv("HDR\n")), chunk(0, sv("A\n")),
                             chunk(1, sv("B\n")), chunk(2, sv("C\n")),
                             footer(sv("END\n"))};
@@ -56,12 +57,13 @@ TEST_CASE("ShardedWriter - one shard per worker with header/footer placement") {
 }
 
 TEST_CASE("ShardedWriter - gzip_extension appends .gz to shard names") {
-    dstd::String base = tmp_path("test_sharded_gz");
-    dstd::Vector<dstd::String> expected = {dstd::fmt<"{}.shard_0.gz">(base),
-                                           dstd::fmt<"{}.shard_1.gz">(base)};
+    dstd::Path base = tmp_path("test_sharded_gz");
+    dstd::Vector<dstd::Path> expected = {
+        dftu_utils_test::with_suffix(base, ".shard_0.gz"),
+        dftu_utils_test::with_suffix(base, ".shard_1.gz")};
     cleanup(expected);
 
-    dstd::Vector<dstd::String> paths;
+    dstd::Vector<dstd::Path> paths;
     const Write writes[] = {chunk(0, sv("X")), chunk(1, sv("Y"))};
     CHECK(run_writes(make_sharded_writer, base,
                      {.workers = 2, .gzip = true, .paths = &paths}, writes,
@@ -72,15 +74,16 @@ TEST_CASE("ShardedWriter - gzip_extension appends .gz to shard names") {
 }
 
 TEST_CASE("ShardedWriter - out-of-range worker_idx fails") {
-    dstd::String base = tmp_path("test_sharded_oor");
-    const dstd::String shard_files[] = {dstd::fmt<"{}.shard_0">(base)};
+    dstd::Path base = tmp_path("test_sharded_oor");
+    const dstd::Path shard_files[] = {
+        dftu_utils_test::with_suffix(base, ".shard_0")};
     cleanup(shard_files);
 
     Runtime runtime(2);
     auto task = [&]() -> CoroTask<int> {
         auto w = make_sharded_writer();
-        auto open_result =
-            co_await w->open(dstd::String(base), 1, false, nullptr);
+        auto opening = w->open(dstd::Path(base), 1, false, nullptr);
+        auto open_result = co_await opening;
         if (open_result != 0) co_return 1;
         auto rc = co_await w->write_chunk(5, sv("oops"));
         co_await w->close();
@@ -88,6 +91,7 @@ TEST_CASE("ShardedWriter - out-of-range worker_idx fails") {
     };
     CHECK(dftu_utils_test::ok(runtime.submit(task(), "sharded_oor").get()) ==
           0);
-    const dstd::String leftover[] = {dstd::fmt<"{}.shard_0">(base)};
+    const dstd::Path leftover[] = {
+        dftu_utils_test::with_suffix(base, ".shard_0")};
     cleanup(leftover);
 }

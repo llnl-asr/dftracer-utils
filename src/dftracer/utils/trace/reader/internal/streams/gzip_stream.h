@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/hasher.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
@@ -36,7 +37,7 @@ class GzipStream : public StreamBase {
     bool mid_line_start_ = false;
 
     // Less frequently accessed members
-    dstd::String current_gz_path_;
+    dstd::Path current_gz_path_;
     dftracer::utils::trace::index::gzip::CheckpointIndexer *indexer_ = nullptr;
     std::size_t start_bytes_;
     dftracer::utils::trace::index::gzip::GzipMemberRecord member_;
@@ -67,12 +68,13 @@ class GzipStream : public StreamBase {
 
     virtual ~GzipStream() { reset(); }
 
-    bool matches(dstd::StringView gz_path, std::size_t /*start_bytes*/,
+    bool matches(dstd::PathView gz_path, std::size_t /*start_bytes*/,
                  std::size_t end_bytes) const {
         // Reuse the stream if same file and same end position.
         // For POSIX-style sequential reads, the stream continues from
         // current_position_ regardless of start_bytes (which is unused).
-        return current_gz_path_ == gz_path && target_end_bytes_ == end_bytes;
+        return current_gz_path_.str() == gz_path.str() &&
+               target_end_bytes_ == end_bytes;
     }
 
     bool done() const override { return is_finished_; }
@@ -127,7 +129,7 @@ class GzipStream : public StreamBase {
     }
 
     void reset() override {
-        current_gz_path_.clear();
+        current_gz_path_ = {};
         indexer_ = nullptr;
         start_bytes_ = 0;
         current_position_ = 0;
@@ -145,12 +147,12 @@ class GzipStream : public StreamBase {
     }
 
    protected:
-    dstd::Result<dstd::File> open_file(dstd::StringView path) {
-        auto file = dstd::File::open(dstd::PathView(path), {});
+    dstd::Result<dstd::File> open_file(dstd::PathView path) {
+        auto file = dstd::File::open(path, {});
         if (!file) {
             return reader_error<ReaderErrorType::FileIoError,
                                 "Failed to open file: {}: {}">(
-                path, file.error().message());
+                path.str(), file.error().message());
         }
         file->advise(dstd::Advice::Sequential).discard();
         return std::move(*file);
@@ -159,14 +161,14 @@ class GzipStream : public StreamBase {
     /// Records the request only. Opening and seeking happen on the first
     /// read, so a stream is built without blocking a caller who is going to
     /// await the data anyway.
-    void initialize(dstd::StringView gz_path, std::size_t start_bytes,
+    void initialize(dstd::Path gz_path, std::size_t start_bytes,
                     std::size_t end_bytes,
                     dftracer::utils::trace::index::gzip::CheckpointIndexer
                         &indexer) override {
         if (is_active_) {
             reset();
         }
-        current_gz_path_ = gz_path;
+        current_gz_path_ = std::move(gz_path);
         start_bytes_ = start_bytes;
         target_end_bytes_ = end_bytes;
         indexer_ = &indexer;
@@ -189,7 +191,7 @@ class GzipStream : public StreamBase {
         // different fds to the same file coalesce.
         if (auto *cache = global_member_decode_cache()) {
             inflater_.set_cache(
-                cache, dstd::Hash<dstd::StringView>{}(current_gz_path_));
+                cache, dstd::Hash<dstd::StringView>{}(current_gz_path_.str()));
         }
 
         if (indexer_) {
@@ -227,7 +229,7 @@ class GzipStream : public StreamBase {
                 dftracer::utils::trace::index::gzip::GzipRecordKind::Member) {
             co_return reader_error<ReaderErrorType::CompressionError,
                                    "Failed to start at a restart point of {}">(
-                current_gz_path_);
+                current_gz_path_.str());
         }
         if (!use_member_) {
             const auto initialize_ok = co_await inflater_.initialize(

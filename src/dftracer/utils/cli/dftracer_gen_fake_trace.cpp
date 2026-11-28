@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -59,7 +60,7 @@ struct QuerySpec {
     dstd::Map<dstd::String, dstd::Vector<dstd::String>> predicates;
 };
 
-static coro::CoroTask<int> run_verify(dstd::Vector<dstd::String> file_paths,
+static coro::CoroTask<int> run_verify(dstd::Vector<dstd::Path> file_paths,
                                       dstd::Vector<QuerySpec> queries,
                                       std::size_t ckpt_size) {
     // Extra dimensions: arbitrary dot-paths into args
@@ -83,7 +84,7 @@ static coro::CoroTask<int> run_verify(dstd::Vector<dstd::String> file_paths,
 
     // Batch-build gzip indexes for all files
     {
-        dstd::Vector<dstd::String> abs_paths;
+        dstd::Vector<dstd::Path> abs_paths;
         abs_paths.reserve(file_paths.size());
         for (const auto& fp : file_paths) {
             auto absolute = cli::absolute_path(fp);
@@ -91,7 +92,7 @@ static coro::CoroTask<int> run_verify(dstd::Vector<dstd::String> file_paths,
             abs_paths.emplace_back(absolute->str());
         }
 
-        auto index_path = internal::determine_index_path(abs_paths.front(), "");
+        auto index_path = internal::determine_index_path(abs_paths.front());
         dftracer::utils::trace::index::release_root(index_path);
 
         auto batch_config = dstd::make_shared<IndexBuildBatchConfig>();
@@ -105,8 +106,8 @@ static coro::CoroTask<int> run_verify(dstd::Vector<dstd::String> file_paths,
     for (const auto& file_path : file_paths) {
         auto absolute = cli::absolute_path(file_path);
         if (!absolute) co_return cli::report_error(absolute.error());
-        dstd::String abs_path(absolute->str());
-        dstd::String index_path = internal::determine_index_path(abs_path, "");
+        const dstd::Path abs_path = std::move(*absolute);
+        const dstd::Path index_path = internal::determine_index_path(abs_path);
 
         // Collect metadata
         auto meta_input = MetadataCollectorUtilityInput::from_file(abs_path)
@@ -123,9 +124,7 @@ static coro::CoroTask<int> run_verify(dstd::Vector<dstd::String> file_paths,
         }
 
         // 3. Index chunks and write to .idx
-        dstd::String idx_path_bidx =
-            internal::determine_index_path(abs_path, "");
-        auto opened = trace::index::Index::open(idx_path_bidx);
+        auto opened = trace::index::Index::open(index_path);
         if (!opened) {
             std::fprintf(stderr, "  WARN: index open failed for %s\n",
                          abs_path.c_str());
@@ -227,7 +226,7 @@ static coro::CoroTask<int> run_verify(dstd::Vector<dstd::String> file_paths,
             continue;
         }
 
-        const dstd::StringView basename = dstd::PathView(abs_path).filename();
+        const dstd::StringView basename = abs_path.view().filename();
         std::printf("  %.*s: indexed (%zu events, %zu chunks)\n",
                     static_cast<int>(basename.size()), basename.data(),
                     total_events, chunks.size());
@@ -250,9 +249,9 @@ static coro::CoroTask<int> run_verify(dstd::Vector<dstd::String> file_paths,
         for (const auto& file_path : file_paths) {
             auto absolute = cli::absolute_path(file_path);
             if (!absolute) co_return cli::report_error(absolute.error());
-            dstd::String abs_path(absolute->str());
-            dstd::String idx_path_q =
-                internal::determine_index_path(abs_path, "");
+            const dstd::Path abs_path = std::move(*absolute);
+            const dstd::Path idx_path_q =
+                internal::determine_index_path(abs_path);
 
             // Convert predicate map to query DSL string
             dstd::String query_dsl;
@@ -385,7 +384,7 @@ class GenFakeTraceArgParse : public cli::ArgParse {
 namespace {
 
 struct GenOptions {
-    dstd::StringView output_dir;
+    dstd::PathView output_dir;
     int rank_count = 0;
     int host_count = 0;
     int epoch_count = 0;
@@ -476,11 +475,11 @@ void print_banner(const GenOptions& opts) {
     std::printf("==========================================\n\n");
 }
 
-dstd::Vector<dstd::String> plan_files(const GenOptions& opts) {
-    dstd::Vector<dstd::String> generated_files(opts.rank_count);
+dstd::Vector<dstd::Path> plan_files(const GenOptions& opts) {
+    dstd::Vector<dstd::Path> generated_files(opts.rank_count);
     for (int rank = 0; rank < opts.rank_count; ++rank) {
         generated_files[rank] =
-            dstd::fmt<"{}/rank_{}.pfw.gz">(opts.output_dir, rank);
+            opts.output_dir / dstd::fmt<"rank_{}.pfw.gz">(rank);
     }
     return generated_files;
 }
@@ -723,7 +722,7 @@ struct RankTrace {
 coro::CoroTask<dstd::Result<void>> generate_rank(const GenOptions* opts,
                                                  const TraceNames* names,
                                                  int rank,
-                                                 const dstd::String* file,
+                                                 const dstd::Path* file,
                                                  std::size_t* event_count) {
     auto opened = TraceWriter::open(*file);
     if (!opened) co_return opened.error();
@@ -735,7 +734,7 @@ coro::CoroTask<dstd::Result<void>> generate_rank(const GenOptions* opts,
 
 // Prints the results after generation.
 void print_summary(const GenOptions& opts, const TraceNames& names,
-                   dstd::Span<const dstd::String> generated_files,
+                   dstd::Span<const dstd::Path> generated_files,
                    dstd::Span<const std::size_t> rank_event_counts) {
     std::size_t total_events = 0;
     for (int rank = 0; rank < opts.rank_count; ++rank) {
@@ -865,14 +864,13 @@ int main(int argc, char** argv) {
         [](GenFakeTraceArgParse& cli) -> int {
             const GenOptions opts(cli);
 
-            auto created =
-                dstd::fs::create_directories(dstd::PathView(opts.output_dir));
+            auto created = dstd::fs::create_directories(opts.output_dir);
             if (!created.has_value()) return cli::report_error(created.error());
 
             const TraceNames names = make_trace_names(opts);
             print_banner(opts);
 
-            dstd::Vector<dstd::String> generated_files = plan_files(opts);
+            dstd::Vector<dstd::Path> generated_files = plan_files(opts);
             dstd::Vector<std::size_t> rank_event_counts(opts.rank_count, 0);
 
             const auto executor_threads = cli.runtime_args.executor_threads;

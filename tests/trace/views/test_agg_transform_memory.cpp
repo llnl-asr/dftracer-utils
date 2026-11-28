@@ -9,6 +9,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -51,8 +52,8 @@ constexpr int EVENTS = static_cast<int>((2 * MAX_EXTRA) / KEY_PAD);
 
 dstd::String g_self;
 
-dstd::String write_trace(dstd::CStringView dir) {
-    const dstd::String pfw = dstd::String(dir) + "/transform_memory.pfw";
+dstd::Path write_trace(dstd::PathView dir) {
+    const dstd::Path pfw = dir / "transform_memory.pfw";
     const dstd::String pad = KEY_PAD ? "_" + dstd::String(KEY_PAD, 'x') : "";
     {
         dftu_utils_test::FileOut ofs(pfw);
@@ -61,12 +62,12 @@ dstd::String write_trace(dstd::CStringView dir) {
                 << pad << R"(","pid":1,"tid":1,"ts":)" << (1000 + i * 10)
                 << R"(,"dur":)" << (5 + i % 17) << R"(,"args":{}})" << "\n";
     }
-    const dstd::String gz = test_view_common::gzip_pfw(pfw);
+    const dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
     return gz;
 }
 
-int child_main(dstd::StringView mode, dstd::CStringView gz) {
-    const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+int child_main(dstd::StringView mode, dstd::PathView gz) {
+    const dstd::Path idx = determine_index_path(gz);
     GroupKey key = GroupKey::cat();
     if (mode == "transform") {
         key.transform = GroupKey::Transform::Bucket;
@@ -75,9 +76,7 @@ int child_main(dstd::StringView mode, dstd::CStringView gz) {
     views::detail::scan::ScanPlan plan = views::detail::scan::agg(
         views::detail::scan::group_by(
             views::detail::scan::memory_budget(
-                views::detail::scan::from_file(dstd::String(gz),
-                                               dstd::String(idx)),
-                BUDGET),
+                views::detail::scan::from_file(dstd::Path(gz), idx), BUDGET),
             {key}),
         {{AggOp::Sum, "dur", "sum_dur"}});
     static dftracer::utils::Runtime rt;
@@ -134,7 +133,7 @@ TEST_CASE("a group-key transform holds no more than one morsel" *
           doctest::skip(instrumentation::active())) {
     TestEnvironment env(200);
     REQUIRE(env.is_valid());
-    const dstd::String gz = write_trace(env.dir());
+    const dstd::Path gz = write_trace(env.dir());
     // Under load a run's peak can drop by tens of MiB, so each side is the
     // median of a few runs; the lowest let one side dip alone. The first run
     // builds the index. The runs go one at a time, as children that compete

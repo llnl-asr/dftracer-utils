@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/cache/cache_store.h>
 
@@ -17,7 +18,7 @@ namespace dftracer::utils::trace::index::cache {
 
 /// Where `plan`'s lookup sides live: `cache_dir(plan)/lookups`. Empty when
 /// there is none.
-dstd::String lookup_cache_path(const trace::views::detail::ViewPlan& plan);
+dstd::Path lookup_cache_path(const trace::views::detail::ViewPlan& plan);
 
 /// A lookup side's identity: a hash of `side_text` (the side's canonical
 /// text), the duql version, the record schema params hash, and each file's
@@ -31,7 +32,7 @@ dstd::Optional<std::uint64_t> lookup_signature(
 /// Open (or reuse) the lookup store at `path`. A ReadWrite open creates the
 /// folder. Null when the store cannot be opened, or for a ReadOnly open of a
 /// folder with no store. Never throws.
-dstd::SharedPtr<CacheStore> open_lookup_db(dstd::StringView path,
+dstd::SharedPtr<CacheStore> open_lookup_db(dstd::PathView path,
                                            CacheStore::Mode mode);
 
 /// The value stored for `sig`, or nullopt. Marks it used when `db` is

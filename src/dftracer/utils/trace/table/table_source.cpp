@@ -91,8 +91,8 @@ void count(std::atomic<std::uint64_t>& c, std::uint64_t n = 1) {
 // The text of line 1 of `path`, inflating only as much of its first gzip
 // member as that takes; empty when the file does not open, is not gzip or a
 // JSON object per line, or its first line is cut short by an inflate error.
-dstd::Optional<dstd::String> first_line(dstd::StringView path) {
-    auto file = dstd::File::open(dstd::PathView(path), {});
+dstd::Optional<dstd::String> first_line(dstd::PathView path) {
+    auto file = dstd::File::open(path, {});
     if (!file) return dstd::nullopt;
     dstd::Vector<std::uint8_t> in(PROBE_READ);
     auto first =
@@ -180,7 +180,7 @@ struct Probed {
     dstd::String args_json;
 };
 
-dstd::Result<dstd::Optional<Probed>> probe_file(dstd::StringView path) {
+dstd::Result<dstd::Optional<Probed>> probe_file(dstd::PathView path) {
     dstd::Optional<dstd::String> line = first_line(path);
     if (!line) return dstd::Optional<Probed>{};
     std::size_t i = 0;
@@ -198,7 +198,7 @@ dstd::Result<dstd::Optional<Probed>> probe_file(dstd::StringView path) {
         if (!root)
             return common::make_error<
                 "the first line of {} names dftu.table but is not JSON">(
-                ErrorCode::Parse, path);
+                ErrorCode::Parse, path.str());
         if (auto n = root->find("name")) {
             auto s = n->as_string();
             name_ok = s && *s == FORMAT_NAME;
@@ -243,17 +243,6 @@ dstd::Result<dstd::Optional<Probed>> probe_file(dstd::StringView path) {
 
 // -- part order -------------------------------------------------------------
 
-dstd::StringView base_name(dstd::StringView path) {
-    const std::size_t slash = path.rfind('/');
-    return slash == dstd::StringView::npos ? path : path.substr(slash + 1);
-}
-
-dstd::StringView parent_of(dstd::StringView path) {
-    const std::size_t slash = path.rfind('/');
-    return slash == dstd::StringView::npos ? dstd::StringView()
-                                           : path.substr(0, slash);
-}
-
 bool is_part_name(dstd::StringView name) {
     if (!name.starts_with("part-")) return false;
     name.remove_prefix(5);
@@ -278,12 +267,12 @@ std::uint64_t part_number(dstd::StringView name) {
 // Orders `inputs`: the files of one folder by part number when every one of
 // them is a `part-N` file, folders by the position of their first file.
 dstd::Vector<std::size_t> read_order(dstd::Span<const TableInput> inputs) {
-    dstd::Vector<dstd::StringView> folders;
+    dstd::Vector<dstd::PathView> folders;
     dstd::Vector<dstd::Vector<std::size_t>> groups;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
-        const dstd::StringView folder = parent_of(inputs[i].path);
+        const dstd::PathView folder = inputs[i].path.view().parent();
         std::size_t g = 0;
-        while (g < folders.size() && folders[g] != folder) ++g;
+        while (g < folders.size() && folders[g].str() != folder.str()) ++g;
         if (g == folders.size()) {
             folders.push_back(folder);
             groups.emplace_back();
@@ -295,13 +284,13 @@ dstd::Vector<std::size_t> read_order(dstd::Span<const TableInput> inputs) {
     for (dstd::Vector<std::size_t>& group : groups) {
         const bool parts =
             std::all_of(group.begin(), group.end(), [&](std::size_t i) {
-                return is_part_name(base_name(inputs[i].path));
+                return is_part_name(inputs[i].path.view().filename());
             });
         if (parts)
             dstd::stable_sort(
                 group.begin(), group.end(), [&](std::size_t a, std::size_t b) {
-                    return part_number(base_name(inputs[a].path)) <
-                           part_number(base_name(inputs[b].path));
+                    return part_number(inputs[a].path.view().filename()) <
+                           part_number(inputs[b].path.view().filename());
                 });
         for (const std::size_t i : group) order.push_back(i);
     }
@@ -380,8 +369,8 @@ dstd::Optional<duql::Expr> as_question(const dataframe::Expr& e,
 // -- the source -------------------------------------------------------------
 
 struct FileInfo {
-    dstd::String path;
-    dstd::String index_path;
+    dstd::Path path;
+    dstd::Path index_path;
     Header header;
     dstd::String args_json;
     std::uint64_t file_size = 0;
@@ -450,8 +439,8 @@ coro::CoroTask<dstd::Result<dstd::Optional<ReadPlan>>> plan_indexed(
     if (!(*meta)->table_rows_complete) co_return dstd::Optional<ReadPlan>{};
 
     index::plan::PruneRequest request{
-        dstd::String(dstd::StringView(file.index_path)),
-        dstd::String(dstd::StringView(file.path)),
+        file.index_path,
+        file.path,
         question,
         &snapshot,
         dstd::nullopt,
@@ -599,7 +588,7 @@ dstd::Result<void> TableCursor::start_streamed() {
     const FileInfo& f = file();
     plan_.mode = ReadPlan::Mode::Streamed;
     count(g_streamed_files);
-    auto opened = dstd::File::open(dstd::PathView(f.path), {});
+    auto opened = dstd::File::open(f.path, {});
     if (!opened) return opened.error();
     handle_.emplace(std::move(*opened));
     plain_at_ = 0;
@@ -642,7 +631,7 @@ coro::CoroTask<dstd::Result<void>> TableCursor::open_file() {
     if (!settings_.has_filters && settings_.limit < 0) {
         plan_.mode = ReadPlan::Mode::Direct;
         count(g_direct_files);
-        auto opened = dstd::File::open(dstd::PathView(f.path), {});
+        auto opened = dstd::File::open(f.path, {});
         if (!opened) co_return opened.error();
         handle_.emplace(std::move(*opened));
         slabs_.emplace(*handle_, f.file_size, f.gzip, settings_.slab);
@@ -834,8 +823,8 @@ dstd::Result<void> TableCursor::finish_file() {
         rows_in_file_ != static_cast<std::size_t>(file().header.nrows))
         return common::make_error<
             "the header of {} says {} rows, the file has {}">(
-            ErrorCode::Parse, dstd::StringView(file().path),
-            file().header.nrows, rows_in_file_);
+            ErrorCode::Parse, file().path.str(), file().header.nrows,
+            rows_in_file_);
     return {};
 }
 
@@ -1097,18 +1086,17 @@ dstd::Result<void> probe_all(std::size_t n, PathOf path_of, Store store) {
 }
 
 dstd::Result<dstd::Vector<std::uint8_t>> table_flags(
-    dstd::Span<const dstd::StringView> paths) {
+    dstd::Span<const dstd::PathView> paths) {
     dstd::Vector<std::uint8_t> table(paths.size(), 0);
     auto probed = probe_all(
-        paths.size(),
-        [&](std::size_t i) -> dstd::StringView { return paths[i]; },
+        paths.size(), [&](std::size_t i) -> dstd::PathView { return paths[i]; },
         [&](std::size_t i, const auto& one) { table[i] = one.has_value(); });
     if (!probed) return probed.error();
     return table;
 }
 
 dstd::Result<dstd::Vector<std::uint8_t>> tables_among_traces(
-    dstd::Span<const dstd::StringView> paths) {
+    dstd::Span<const dstd::PathView> paths) {
     auto table = table_flags(paths);
     if (!table) return table.error();
     std::size_t tables = 0;
@@ -1125,7 +1113,7 @@ open_table_inputs(dstd::Span<const TableInput> inputs) {
     if (n == 0) return Out{};
     dstd::Vector<dstd::Optional<Probed>> probed(n);
     auto ran = probe_all(
-        n, [&](std::size_t i) -> dstd::StringView { return inputs[i].path; },
+        n, [&](std::size_t i) -> dstd::PathView { return inputs[i].path; },
         [&](std::size_t i, auto& one) { probed[i] = std::move(one); });
     if (!ran) return ran.error();
 
@@ -1140,9 +1128,8 @@ open_table_inputs(dstd::Span<const TableInput> inputs) {
         while (probed[trace_at]) ++trace_at;
         return common::make_error<
             "the inputs mix table files and trace files: {} is a table, {} is "
-            "a trace">(ErrorCode::InvalidArgument,
-                       dstd::StringView(inputs[table_at].path),
-                       dstd::StringView(inputs[trace_at].path));
+            "a trace">(ErrorCode::InvalidArgument, inputs[table_at].path.str(),
+                       inputs[trace_at].path.str());
     }
 
     dstd::Vector<FileInfo> files;
@@ -1153,7 +1140,7 @@ open_table_inputs(dstd::Span<const TableInput> inputs) {
         f.index_path = inputs[i].index_path;
         f.header = std::move(probed[i]->header);
         f.args_json = std::move(probed[i]->args_json);
-        auto stat = dstd::File::open(dstd::PathView(f.path), {});
+        auto stat = dstd::File::open(f.path, {});
         if (!stat) return stat.error();
         auto size = stat->size();
         if (!size) return size.error();
@@ -1166,8 +1153,8 @@ open_table_inputs(dstd::Span<const TableInput> inputs) {
     for (std::size_t i = 1; i < files.size(); ++i)
         if (auto why = detail::disagreement(files[0].header, files[i].header))
             return common::make_error<"the table parts {} and {} differ: {}">(
-                ErrorCode::InvalidArgument, dstd::StringView(files[0].path),
-                dstd::StringView(files[i].path), dstd::StringView(*why));
+                ErrorCode::InvalidArgument, files[0].path.str(),
+                files[i].path.str(), dstd::StringView(*why));
     return Out(dstd::SharedPtr<const dataframe::Source>(
         dstd::make_shared<const TableSource>(std::move(files))));
 }
@@ -1179,8 +1166,8 @@ dstd::Vector<dstd::String> table_headers(const dataframe::Source& source) {
     return out;
 }
 
-dstd::Vector<dstd::String> table_paths(const dataframe::Source& source) {
-    dstd::Vector<dstd::String> out;
+dstd::Vector<dstd::Path> table_paths(const dataframe::Source& source) {
+    dstd::Vector<dstd::Path> out;
     if (const auto* t = dynamic_cast<const TableSource*>(&source))
         for (const FileInfo& f : t->files()) out.push_back(f.path);
     return out;

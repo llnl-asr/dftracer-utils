@@ -102,7 +102,7 @@ namespace {
 
 // Persists `state` as the rollup of `plan` under `rdir`; a failure only warns.
 // `what` qualifies the warning.
-void persist_rollup_state(const ViewPlan& plan, dstd::StringView rdir,
+void persist_rollup_state(const ViewPlan& plan, dstd::PathView rdir,
                           const dataframe::AggState& state,
                           dstd::StringView what) {
     auto db = dftracer::utils::trace::index::cache::open_rollup_db(
@@ -123,7 +123,7 @@ void persist_rollup_state(const ViewPlan& plan, dstd::StringView rdir,
 // Every file is a clean first touch: it has an index path with no store yet,
 // so a bootstrap can build it (and there is nothing to read instead).
 static bool all_files_fresh(const ViewPlan& plan) {
-    const dstd::String* checked = nullptr;
+    const dstd::Path* checked = nullptr;
     for (const auto& f : plan.files) {
         if (f.index_path.empty()) return false;
         if (checked && *checked == f.index_path) continue;
@@ -206,7 +206,7 @@ namespace {
 //
 // The descriptor is the one open_bootstrap_source hashed.
 coro::CoroTask<void> build_bootstrap_artifacts(
-    coro::Scope& scope, dstd::String file,
+    coro::Scope& scope, dstd::Path file,
     dftracer::utils::trace::index::gzip::CheckpointIndexer::VisitorList
         visitors,
     dftracer::utils::trace::index::gzip::GzipBuildArtifacts* arts, bool* ok,
@@ -234,14 +234,14 @@ struct BootstrapSource {
     bool ok = false;
 };
 
-BootstrapSource open_bootstrap_source(dstd::StringView file,
+BootstrapSource open_bootstrap_source(dstd::PathView file,
                                       dstd::SharedPtr<dstd::File> shared) {
     // A region, not an async op: a task that resumes on another worker frees
     // its memory away from the owning heap, and the view's peak grows.
     coro::BlockingRegion blocking;
     BootstrapSource out;
     if (!shared) {
-        auto opened = dstd::File::open(dstd::PathView(file), {});
+        auto opened = dstd::File::open(file, {});
         if (!opened) return out;
         shared = dstd::make_shared<dstd::File>(std::move(*opened));
     }
@@ -255,7 +255,7 @@ BootstrapSource open_bootstrap_source(dstd::StringView file,
 }
 
 struct BootstrapRoot {
-    dstd::String index_path;
+    dstd::Path index_path;
     dstd::Vector<std::size_t> members;
     dstd::Optional<dftracer::utils::trace::index::Index> index;
     /// The index before this bootstrap; empty when it could not be read.
@@ -282,7 +282,7 @@ struct BootstrapStores {
 coro::CoroTask<void> open_bootstrap_stores(const ViewPlan& plan,
                                            BootstrapStores& out) {
     const std::size_t n = plan.files.size();
-    dstd::Map<dstd::String, dstd::Vector<std::size_t>> by_index;
+    dstd::Map<dstd::Path, dstd::Vector<std::size_t>> by_index;
     for (std::size_t i = 0; i < n; ++i)
         by_index[plan.files[i].index_path].push_back(i);
     for (const auto& entry : by_index) {
@@ -321,7 +321,7 @@ struct BootstrapBuild {
     bool fresh = false;
 };
 
-BootstrapBuild open_bootstrap_build(BootstrapRoot& root, dstd::StringView file,
+BootstrapBuild open_bootstrap_build(BootstrapRoot& root, dstd::PathView file,
                                     std::uint64_t mtime,
                                     const BootstrapSource& source) {
     BootstrapBuild out;
@@ -445,7 +445,7 @@ coro::CoroTask<bool> try_export_bootstrap(const ViewPlan& plan,
 
     BootstrapStores stores;
     co_await open_bootstrap_stores(plan, stores);
-    dstd::HashMap<dstd::String, std::size_t> slot_of;
+    dstd::Map<dstd::Path, std::size_t> slot_of;
     for (std::size_t r = 0; r < stores.roots.size(); ++r)
         slot_of.emplace(stores.roots[r]->index_path, r);
 
@@ -474,8 +474,7 @@ coro::CoroTask<bool> try_export_bootstrap(const ViewPlan& plan,
             intern, dftracer::utils::trace::index::indexed_rowsets(schema));
         std::array<Fold*, 2> folds{&bloom, &rowsets};
         dftracer::utils::trace::index::build::IndexFoldDriver driver(
-            intern, folds, dstd::String(dstd::StringView(f.file_path)),
-            dstd::String(dstd::StringView(f.index_path)));
+            intern, folds, f.file_path, f.index_path);
         driver.set_record_schema(schema);
         // Path-decoded records have no phase: every one is data.
         SinkWriterVisitor writer(sink, !plan.all_records &&
@@ -979,9 +978,7 @@ coro::CoroTask<dstd::Result<BootstrapFile>> bootstrap_file(
         bloom.enable_spill(ticket.elastic_bytes(), *started.build);
     std::array<Fold*, 3> folds{agg, &bloom, &rowsets};
     dftracer::utils::trace::index::build::IndexFoldDriver driver(
-        intern, folds, dstd::String(dstd::StringView(f.file_path)),
-        dstd::String(dstd::StringView(f.index_path)),
-        extra_capture_fields(*plan));
+        intern, folds, f.file_path, f.index_path, extra_capture_fields(*plan));
     driver.set_record_schema(schema);
     driver.share_buffers(run->buffers);
     driver.set_parse_gate(run->admission->gate());
@@ -1231,7 +1228,7 @@ coro::CoroTask<dstd::Result<ExportStats>> run_materialize(
         !plan.auto_numeric_metrics) {
         if (dftracer::utils::trace::index::cache::view_is_fresh(plan))
             co_return ExportStats{};  // already built
-        const dstd::String dir =
+        const dstd::Path dir =
             dftracer::utils::trace::index::cache::materialize_view_dir(plan);
         if (dir.empty()) co_return ExportStats{};
         // Single-flight: one builder per view root. A loser skips - the winner
@@ -1260,7 +1257,7 @@ coro::CoroTask<dstd::Result<ExportStats>> run_materialize(
         co_return *exported;
     }
 
-    const dstd::String rdir =
+    const dstd::Path rdir =
         dftracer::utils::trace::index::cache::rollup_cache_path(plan);
     // Idempotent prewarm: skip if this view is already materialized.
     if (!rdir.empty() &&
@@ -1298,7 +1295,7 @@ coro::CoroTask<dstd::Result<ExportStats>> run_materialize(
 // engine collect path and the session so the two agree on what a rollup
 // answers.
 dstd::Optional<dataframe::DataFrame> try_serve_rollup(const ViewPlan& plan) {
-    const dstd::String rdir =
+    const dstd::Path rdir =
         dftracer::utils::trace::index::cache::rollup_cache_path(plan);
     if (rdir.empty() ||
         !dftracer::utils::trace::index::cache::CacheStore::exists(rdir))
@@ -1940,7 +1937,7 @@ coro::CoroTask<dstd::Result<void>> run_materialize_partials(
     if (auto resolved = resolve_record_schema(plan); !resolved)
         co_return resolved.error();
     ensure_schema(plan);
-    const dstd::String rdir =
+    const dstd::Path rdir =
         dftracer::utils::trace::index::cache::rollup_cache_path(plan);
     if (rdir.empty()) co_return dstd::Result<void>{};
     auto decoded = decode_partials(partials);
@@ -2113,7 +2110,7 @@ void add_materialize_branch(ViewSessionState& state,
         return [](json::Value&, dstd::StringView) {};
     };
     h.finalize = [plan]() -> dstd::Result<void> {
-        const dstd::String rdir =
+        const dstd::Path rdir =
             dftracer::utils::trace::index::cache::rollup_cache_path(*plan);
         if (rdir.empty()) return {};
         dataframe::AggStatePtr state_out;

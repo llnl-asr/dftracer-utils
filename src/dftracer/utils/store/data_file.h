@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -122,8 +123,8 @@ inline constexpr dstd::StringView DATA_FILE_SUFFIX = ".dfs";
 /// rename, so both directories must share a filesystem. On an Io error the
 /// files already moved stay moved and `from` keeps the rest, so a later call
 /// continues.
-dstd::Expected<std::size_t, dstd::Error> move_data_files(dstd::StringView from,
-                                                         dstd::StringView to);
+dstd::Expected<std::size_t, dstd::Error> move_data_files(dstd::PathView from,
+                                                         dstd::PathView to);
 
 /// The file of a store directory that lists the footer of every closed data
 /// file, so a snapshot learns a file's directory without opening it. A writer
@@ -143,12 +144,12 @@ struct SummaryEntry {
 /// that does not verify. Empty when the directory has no summary. Io when it
 /// cannot be read.
 dstd::Expected<dstd::Vector<SummaryEntry>, dstd::Error> read_summary(
-    dstd::StringView dir);
+    dstd::PathView dir);
 
 class DataFileWriter {
    public:
     static dstd::Expected<DataFileWriter, dstd::Error> create(
-        dstd::StringView path, std::uint32_t extent_size, dstd::StringView host,
+        dstd::Path path, std::uint32_t extent_size, dstd::StringView host,
         dstd::StringView label);
 
     DataFileWriter(const DataFileWriter&) = delete;
@@ -215,7 +216,7 @@ class DataFileWriter {
     dstd::Error latched_result() const;
 
     dstd::File fd_;
-    dstd::String path_;
+    dstd::Path path_;
     std::uint32_t extent_size_ = 0;
     std::atomic<std::uint64_t> next_offset_{FILE_HEADER_BYTES};
     std::uint64_t last_sequence_ = 0;
@@ -253,13 +254,13 @@ class DataFileReader {
     /// end: the index holds its header fields, namespaces and tail, and its
     /// `scopes`, `copies`, `drops` and commit summaries stay empty.
     static dstd::Expected<DataFileReader, dstd::Error> open(
-        dstd::StringView path, FooterItems footer = FooterItems::All);
+        dstd::Path path, FooterItems footer = FooterItems::All);
     /// The reader of the closed file at `path` as its summary entry lists it,
     /// with nothing read. The file opens on the first read, which fails with
     /// Parse when the file is shorter than the entry's needed bytes. Parse when
     /// the entry holds no tail or one this reader cannot use.
     static dstd::Expected<DataFileReader, dstd::Error> from_summary(
-        dstd::StringView path, const SummaryEntry& entry);
+        dstd::Path path, const SummaryEntry& entry);
 
     DataFileReader(const DataFileReader&) = delete;
     DataFileReader& operator=(const DataFileReader&) = delete;
@@ -356,7 +357,7 @@ class DataFileReader {
     std::uint64_t file_size_ = 0;
     std::size_t records_read_ = 0;
     FileIndex index_;
-    dstd::String path_;
+    dstd::Path path_;
     dstd::UniquePtr<std::mutex> open_mutex_;
     /// Null unless DFTRACER_UTILS_STORE_DIRECT_READS asked for direct reads.
     struct DirectReads;
@@ -412,7 +413,7 @@ struct SpaceReport {
 /// The space report of one closed data file. It decodes no page. Parse when the
 /// file is not closed, when a record, an extent or a block does not verify, or
 /// when two categories claim the same bytes. Io when a read fails.
-dstd::Expected<SpaceReport, dstd::Error> space_report(dstd::StringView path);
+dstd::Expected<SpaceReport, dstd::Error> space_report(dstd::Path path);
 
 }  // namespace dftracer::utils::store::engine
 

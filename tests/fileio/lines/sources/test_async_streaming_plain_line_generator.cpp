@@ -20,11 +20,11 @@ using line_source_test::Collected;
 
 namespace {
 
-Collected read(dstd::StringView path, std::size_t start = 0,
-               std::size_t end = 0, std::size_t chunk = 1 << 20) {
+Collected read(dstd::PathView path, std::size_t start = 0, std::size_t end = 0,
+               std::size_t chunk = 1 << 20) {
     return dftu_utils_test::ok(
         collect_lines(
-            async_streaming_plain_lines(dstd::String(path), start, end, chunk))
+            async_streaming_plain_lines(dstd::Path(path), start, end, chunk))
             .get());
 }
 

@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <binaries/genesis_dist_fixture.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -116,7 +117,9 @@ TEST_CASE("a truncated run is skipped and the others are written") {
     REQUIRE(dstd::fs::resize_file(bad, dstd::fs::file_size(bad).value() / 2)
                 .has_value());
     dstd::String text;
-    CHECK(run({d.file("root"), "-o", d.file("out.pfw.gz")}, &text) == 0);
+    CHECK(run({dftu_utils_test::cli_arg(d.file("root")), "-o",
+               dftu_utils_test::cli_arg(d.file("out.pfw.gz"))},
+              &text) == 0);
     CHECK(text.find("Wrote 1 run(s)") != dstd::String::npos);
     CHECK(text.find(bad.str()) != dstd::String::npos);
     const auto lines = gz_lines(d.file("out.pfw.gz"));
@@ -129,7 +132,8 @@ TEST_CASE("the output path must end with .pfw.gz") {
     dftu_utils_test::set_test_library_path(binary());
     dftu_utils_test::ScopedTestDir d("gen_dist_ext");
     write_run(d.path(), "a");
-    CHECK(run({d.str(), "-o", d.file("out.jsonl")}) != 0);
+    CHECK(run({dftu_utils_test::cli_arg(d.path()), "-o",
+               dftu_utils_test::cli_arg(d.file("out.jsonl"))}) != 0);
     CHECK_FALSE(dstd::fs::exists(d.file("out.jsonl")).value());
 }
 
@@ -140,10 +144,12 @@ TEST_CASE(
     dftu_utils_test::ScopedTestDir d("gen_dist_det");
     write_run(d.path() / "a", "x");
     write_run(d.path() / "b", "y");
-    const dstd::String a = dstd::String(d.file("a"));
-    const dstd::String b = dstd::String(d.file("b"));
-    CHECK(run({a, b, "-o", d.file("ab1.pfw.gz")}) == 0);
-    CHECK(run({a, b, "-o", d.file("ab2.pfw.gz")}) == 0);
+    const dstd::String a = dftu_utils_test::cli_arg(d.file("a"));
+    const dstd::String b = dftu_utils_test::cli_arg(d.file("b"));
+    CHECK(run({a, b, "-o", dftu_utils_test::cli_arg(d.file("ab1.pfw.gz"))}) ==
+          0);
+    CHECK(run({a, b, "-o", dftu_utils_test::cli_arg(d.file("ab2.pfw.gz"))}) ==
+          0);
     // Workers write their runs as they finish, so only the set of lines is
     // fixed, not their order in the file.
     auto first = gz_lines(d.file("ab1.pfw.gz"));
@@ -152,8 +158,8 @@ TEST_CASE(
     std::sort(second.begin(), second.end());
     CHECK(first == second);
 
-    CHECK(run({a, "-o", d.file("a.pfw.gz")}) == 0);
-    CHECK(run({b, "-o", d.file("b.pfw.gz")}) == 0);
+    CHECK(run({a, "-o", dftu_utils_test::cli_arg(d.file("a.pfw.gz"))}) == 0);
+    CHECK(run({b, "-o", dftu_utils_test::cli_arg(d.file("b.pfw.gz"))}) == 0);
     dftu_utils_test::FileOut(d.file("cat.pfw.gz"))
         << slurp(d.file("a.pfw.gz")) << slurp(d.file("b.pfw.gz"));
     auto joined = gz_lines(d.file("cat.pfw.gz"));
@@ -168,11 +174,12 @@ TEST_CASE("members follow the member size, not the run") {
     dftu_utils_test::set_test_library_path(binary());
     dftu_utils_test::ScopedTestDir d("gen_dist_member");
     write_wide_run(d.path() / "root", "w", 300);
-    const dstd::String root = dstd::String(d.file("root"));
+    const dstd::String root = dftu_utils_test::cli_arg(d.file("root"));
     constexpr std::size_t MEMBER = 2048;
-    CHECK(run({root, "-o", d.file("small.pfw.gz"), "--member-size",
-               dstd::to_string(MEMBER)}) == 0);
-    CHECK(run({root, "-o", d.file("big.pfw.gz")}) == 0);
+    CHECK(run({root, "-o", dftu_utils_test::cli_arg(d.file("small.pfw.gz")),
+               "--member-size", dstd::to_string(MEMBER)}) == 0);
+    CHECK(run({root, "-o", dftu_utils_test::cli_arg(d.file("big.pfw.gz"))}) ==
+          0);
 
     auto small = gz_lines(d.file("small.pfw.gz"));
     auto big = gz_lines(d.file("big.pfw.gz"));
@@ -193,8 +200,8 @@ TEST_CASE("records carry the run id and resolve run keys through the index") {
     dftu_utils_test::ScopedTestDir d("gen_dist_run_dict");
     write_wide_run(d.path() / "root", "x", 20);
     write_wide_run(d.path() / "root", "y", 20);
-    const dstd::String out = d.file("out.pfw.gz");
-    REQUIRE(run({d.file("root"), "-o", out}) == 0);
+    const dstd::String out = dftu_utils_test::cli_arg(d.file("out.pfw.gz"));
+    REQUIRE(run({dftu_utils_test::cli_arg(d.file("root")), "-o", out}) == 0);
 
     std::size_t records = 0;
     for (const auto& line : gz_lines(out)) {
@@ -209,21 +216,21 @@ TEST_CASE("records carry the run id and resolve run keys through the index") {
     REQUIRE(records > 0);
 
     trace::index::IndexerOptions o;
-    o.index_dir = d.str();
+    o.index_dir = d.path();
     auto indexer = dftu_utils_test::ok(
         trace::index::Indexer::open({dstd::String(dstd::StringView(out))}, o));
     dftu_utils_test::ok(indexer.build());
     REQUIRE(dftu_utils_test::ok(indexer.files()).size() == 1);
     CHECK(dftu_utils_test::ok(indexer.files())[0].schema == "genesis");
 
-    const dstd::String index_path = d.file(".dftindex");
+    const dstd::String index_path =
+        dftu_utils_test::cli_arg(d.file(".dftindex"));
     auto rows = [&](dstd::StringView q) {
-        return dftu_utils_test::ok(
-                   trace::views::View::from_file(dstd::String(out),
-                                                 dstd::String(index_path))
-                       .duql(q)
-                       .collect()
-                       .get())
+        return dftu_utils_test::ok(trace::views::View::from_file(
+                                       dstd::Path(out), dstd::Path(index_path))
+                                       .duql(q)
+                                       .collect()
+                                       .get())
             .num_rows();
     };
     const std::size_t x = rows(R"(run -> runs.unique_input == "x")");
@@ -234,8 +241,7 @@ TEST_CASE("records carry the run id and resolve run keys through the index") {
     CHECK(rows(R"(run -> runs.papi_set == "set1")") == records);
 
     const auto df = dftu_utils_test::ok(
-        trace::views::View::from_file(dstd::String(out),
-                                      dstd::String(index_path))
+        trace::views::View::from_file(dstd::Path(out), dstd::Path(index_path))
             .duql("derive u = run -> runs.unique_input | select "
                   "path, u")
             .collect()
@@ -247,12 +253,11 @@ TEST_CASE("records carry the run id and resolve run keys through the index") {
         CHECK((v == "x" || v == "y"));
     }
 
-    const auto runs =
-        dftu_utils_test::ok(trace::views::View::from_file(
-                                dstd::String(out), dstd::String(index_path))
-                                .duql("from runs | where true")
-                                .collect()
-                                .get());
+    const auto runs = dftu_utils_test::ok(
+        trace::views::View::from_file(dstd::Path(out), dstd::Path(index_path))
+            .duql("from runs | where true")
+            .collect()
+            .get());
     CHECK(runs.num_rows() == 2);
     for (const char* name :
          {"run", "app", "system", "unique_input", "nodes", "ppn", "papi_set",
@@ -262,25 +267,24 @@ TEST_CASE("records carry the run id and resolve run keys through the index") {
     }
 
     CHECK(rows(R"(gtype == "run")") == 0);
-    const auto run_records =
-        dftu_utils_test::ok(trace::views::View::from_file(
-                                dstd::String(out), dstd::String(index_path))
-                                .duql(R"(from all | where gtype == "run")")
-                                .collect()
-                                .get());
+    const auto run_records = dftu_utils_test::ok(
+        trace::views::View::from_file(dstd::Path(out), dstd::Path(index_path))
+            .duql(R"(from all | where gtype == "run")")
+            .collect()
+            .get());
     CHECK(run_records.num_rows() == 2);
     CHECK(run_records.column_index("summary.ok") >= 0);
 }
 
 TEST_CASE("a dftracer trace is still detected as dftracer") {
     dftu_utils_test::ScopedTestDir d("gen_dist_detect_dft");
-    const dstd::String trace = d.file("t.pfw.gz");
+    const dstd::String trace = dftu_utils_test::cli_arg(d.file("t.pfw.gz"));
     dftu_utils_test::write_gz_trace(
         trace, R"({"id":1,"name":"read","cat":"POSIX","pid":1,"tid":1,)"
                R"("ts":1,"dur":5,"ph":1})"
                "\n");
     trace::index::IndexerOptions o;
-    o.index_dir = d.str();
+    o.index_dir = d.path();
     auto indexer = dftu_utils_test::ok(trace::index::Indexer::open(
         {dstd::String(dstd::StringView(trace))}, o));
     dftu_utils_test::ok(indexer.build());
@@ -299,7 +303,8 @@ TEST_CASE("a run over its share is still written") {
     // again with a larger share.
     write_deep_run(root, "deep", 1400);
     dstd::String text;
-    CHECK(run({dstd::String(root.str()), "-o", d.file("out.pfw.gz"),
+    CHECK(run({dftu_utils_test::cli_arg(root), "-o",
+               dftu_utils_test::cli_arg(d.file("out.pfw.gz")),
                "--memory-budget", "160MB", "--executor-threads", "2"},
               &text) == 0);
     CHECK(text.find("Wrote 7 run(s)") != dstd::String::npos);
@@ -332,8 +337,9 @@ TEST_CASE("the run and func records follow every counter record") {
         }
         dftu_utils_test::write_genesis_set(dir, t);
     }
-    const dstd::String out = d.file("out.pfw.gz");
-    REQUIRE(run({d.file("root"), "-o", out, "--member-size", "4096"}) == 0);
+    const dstd::String out = dftu_utils_test::cli_arg(d.file("out.pfw.gz"));
+    REQUIRE(run({dftu_utils_test::cli_arg(d.file("root")), "-o", out,
+                 "--member-size", "4096"}) == 0);
     const auto lines = gz_lines(out);
     const auto first_head =
         std::find_if(lines.begin(), lines.end(), [](dstd::StringView l) {
@@ -364,14 +370,16 @@ TEST_CASE("the shards of a sweep hold each run once") {
     dftu_utils_test::FileOut(off / "summary.json") << R"({"ok":false})";
 
     dstd::String full_text;
-    REQUIRE(run({dstd::String(root.str()), "-o", d.file("full.pfw.gz")},
+    REQUIRE(run({dftu_utils_test::cli_arg(root), "-o",
+                 dftu_utils_test::cli_arg(d.file("full.pfw.gz"))},
                 &full_text) == 0);
     dstd::Vector<dstd::String> parts;
     dstd::String texts[2];
     for (int i = 0; i < 2; ++i) {
-        const dstd::String out = d.file("s" + dstd::to_string(i) + ".pfw.gz");
-        REQUIRE(run({dstd::String(root.str()), "-o", out, "--shard",
-                     dstd::to_string(i) + "/2"},
+        const dstd::String out = dftu_utils_test::cli_arg(
+            d.file("s" + dstd::to_string(i) + ".pfw.gz"));
+        REQUIRE(run({dftu_utils_test::cli_arg(root), "-o", out, "--shard",
+                     dstd::fmt<"{}/2">(i)},
                     &texts[i]) == 0);
         const auto lines = gz_lines(out);
         CHECK_FALSE(lines.empty());
@@ -394,8 +402,9 @@ TEST_CASE("a shard outside i/N with 0 <= i < N is refused") {
     write_run(d.path() / "root", "in");
     for (const char* bad : {"2/2", "0/0", "1", "a/2", "1/2/3", "-1/2", "/2"}) {
         CAPTURE(bad);
-        CHECK(run({d.file("root"), "-o", d.file("o.pfw.gz"), "--shard", bad}) !=
-              0);
+        CHECK(run({dftu_utils_test::cli_arg(d.file("root")), "-o",
+                   dftu_utils_test::cli_arg(d.file("o.pfw.gz")), "--shard",
+                   bad}) != 0);
     }
 }
 
@@ -417,9 +426,10 @@ TEST_CASE("the thread count does not change the output") {
     dstd::Vector<dstd::String> outs[2];
     const char* threads[2] = {"1", "4"};
     for (int k = 0; k < 2; ++k) {
-        const dstd::String out =
+        const dstd::Path out =
             d.file(dstd::String("o") + threads[k] + ".pfw.gz");
-        REQUIRE(run({d.file("root"), "-o", out, "--executor-threads",
+        REQUIRE(run({dftu_utils_test::cli_arg(d.file("root")), "-o",
+                     dftu_utils_test::cli_arg(out), "--executor-threads",
                      threads[k]}) == 0);
         outs[k] = gz_lines(out);
         std::sort(outs[k].begin(), outs[k].end());

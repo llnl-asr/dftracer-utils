@@ -30,11 +30,11 @@ class FixedScore final : public FileFormatFactory {
     dstd::StringView name() const override { return name_; }
     dstd::StringView version() const override { return {}; }
     int probe(const std::uint8_t*, std::uint64_t,
-              dstd::StringView) const override {
+              dstd::PathView) const override {
         return score_;
     }
     dstd::Result<dstd::SharedPtr<const FormatFileSource>> open(
-        dstd::StringView, dstd::StringView) override {
+        dstd::PathView, dstd::PathView) override {
         return dstd::SharedPtr<const FormatFileSource>();
     }
 
@@ -54,11 +54,11 @@ struct Registered {
     ~Registered() { unregister_file_format(name); }
 };
 
-dstd::String write_text(dstd::StringView name, dstd::StringView text) {
+dstd::Path write_text(dstd::StringView name, dstd::StringView text) {
     const dstd::Path dir =
         dftu_utils_test::make_unique_test_path("reader_probe");
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String path = dstd::String((dir / dstd::PathView(name)).str());
+    const dstd::Path path = dir / dstd::PathView(name);
     std::FILE* f = std::fopen(path.c_str(), "wb");
     REQUIRE(f != nullptr);
     REQUIRE(std::fwrite(text.data(), 1, text.size(), f) == text.size());
@@ -69,13 +69,13 @@ dstd::String write_text(dstd::StringView name, dstd::StringView text) {
 const char* const JSONL =
     "[\n{\"id\":1,\"name\":\"a\",\"ph\":1},\n{\"id\":2,\"name\":\"b\"}\n";
 
-dstd::String claimed_name(dstd::StringView path, dstd::StringView forced = {}) {
+dstd::String claimed_name(dstd::PathView path, dstd::StringView forced = {}) {
     auto reader = claim_reader(path, forced);
     REQUIRE(reader.has_value());
     return reader->name;
 }
 
-dstd::String claim_error(dstd::StringView path, dstd::StringView forced = {}) {
+dstd::String claim_error(dstd::PathView path, dstd::StringView forced = {}) {
     auto reader = claim_reader(path, forced);
     REQUIRE(!reader.has_value());
     return dstd::String(reader.error().c_str());
@@ -92,16 +92,16 @@ TEST_CASE("bulk readers pick the built-in reader without reading the file") {
 }
 
 TEST_CASE("one file is probed even with no plugin format registered") {
-    const dstd::String other = write_text("h.csv", "id,name\n1,a\n");
+    const dstd::Path other = write_text("h.csv", "id,name\n1,a\n");
     CHECK(claim_error(other).find("no format claims") != dstd::String::npos);
     CHECK(claimed_name(write_text("i.pfw", JSONL)) == BUILTIN_READER);
 }
 
 TEST_CASE("the built-in reader claims JSON lines, gzip and an empty file") {
     Registered weak("probe.weak", 5);
-    const dstd::String text = write_text("a.pfw", JSONL);
-    const dstd::String gz = write_text("b.pfw.gz", "\x1f\x8b\x08\x00 not read");
-    const dstd::String empty = write_text("c.pfw", "");
+    const dstd::Path text = write_text("a.pfw", JSONL);
+    const dstd::Path gz = write_text("b.pfw.gz", "\x1f\x8b\x08\x00 not read");
+    const dstd::Path empty = write_text("c.pfw", "");
     CHECK(claimed_name(text) == BUILTIN_READER);
     CHECK(claimed_name(gz) == BUILTIN_READER);
     CHECK(claimed_name(empty) == BUILTIN_READER);
@@ -109,13 +109,13 @@ TEST_CASE("the built-in reader claims JSON lines, gzip and an empty file") {
 
 TEST_CASE("a file that is not JSON lines goes to a format that claims it") {
     Registered weak("probe.weak", 5);
-    const dstd::String other = write_text("d.csv", "id,name\n1,a\n");
+    const dstd::Path other = write_text("d.csv", "id,name\n1,a\n");
     CHECK(claimed_name(other) == "probe.weak");
 }
 
 TEST_CASE("a file no reader claims is an error naming the path") {
     Registered none("probe.none", 0);
-    const dstd::String other = write_text("e.csv", "id,name\n1,a\n");
+    const dstd::Path other = write_text("e.csv", "id,name\n1,a\n");
     const dstd::String message = claim_error(other);
     CHECK(message.find("no format claims") != dstd::String::npos);
     CHECK(message.find(other.c_str()) != dstd::String::npos);
@@ -124,13 +124,13 @@ TEST_CASE("a file no reader claims is an error naming the path") {
 TEST_CASE("the highest score wins") {
     Registered high("probe.high", 90);
     Registered low("probe.low", 20);
-    const dstd::String text = write_text("f.pfw", JSONL);
+    const dstd::Path text = write_text("f.pfw", JSONL);
     CHECK(claimed_name(text) == "probe.high");
 }
 
 TEST_CASE("a tie with the built-in reader is refused with both names") {
     Registered rival("probe.rival", 50);
-    const dstd::String text = write_text("g.pfw", JSONL);
+    const dstd::Path text = write_text("g.pfw", JSONL);
     const dstd::String message = claim_error(text);
     CHECK(message.find("jsonl") != dstd::String::npos);
     CHECK(message.find("probe.rival") != dstd::String::npos);

@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -59,7 +60,7 @@ using namespace dftracer::utils::trace;
 
 // Build the aggregation tier every build makes, so the chunk partials can
 // answer without a scan.
-void build_tier_index(dstd::CStringView gz) {
+void build_tier_index(dstd::PathView gz) {
     dftracer::utils::trace::index::IndexerOptions options;
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
@@ -70,8 +71,8 @@ void build_tier_index(dstd::CStringView gz) {
 // A trace with a numeric arg ("level") and overlapping durations, so one trace
 // exercises numeric reductions, per-arg dyn, sketches (Pct/Hist), SetUnion, and
 // occupancy at once. Two names per cat make SetUnion(name) non-trivial.
-dstd::String write_agg_trace(TestEnvironment& env) {
-    dstd::String pfw = env.dir() + "/agg_parity.pfw";
+dstd::Path write_agg_trace(TestEnvironment& env) {
+    dstd::Path pfw = env.dir() / "agg_parity.pfw";
     {
         dftu_utils_test::FileOut ofs(pfw);
         for (int i = 0; i < 30; ++i)
@@ -83,28 +84,28 @@ dstd::String write_agg_trace(TestEnvironment& env) {
                 << (2000 + i * 5) << R"(,"dur":300,"args":{"level":)"
                 << (100 + i) << R"(}})" << "\n";
     }
-    dstd::String gz = test_view_common::gzip_pfw(pfw);
+    dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
     return gz;
 }
 
 struct MixedTrace {
     TestEnvironment env{200};
-    dstd::String gz;
-    dstd::String idx;
+    dstd::Path gz;
+    dstd::Path idx;
 
     MixedTrace(int posix_n, int stdio_n) {
         REQUIRE(env.is_valid());
         gz = create_mixed_trace(env, posix_n, stdio_n);
-        idx = dstd::String(determine_index_path(gz, ""));
+        idx = determine_index_path(gz);
     }
 };
 
-dstd::Map<dstd::String, double> group_counts(dstd::StringView gz,
-                                             dstd::StringView idx,
+dstd::Map<dstd::String, double> group_counts(dstd::PathView gz,
+                                             dstd::PathView idx,
                                              dstd::StringView col,
                                              const GroupKey& gk) {
     dataframe::DataFrame b =
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
+        dftu_utils_test::ok(View::from_file(dstd::Path(gz), dstd::Path(idx))
                                 .group_by({gk})
                                 .agg({{AggOp::Count, "", "n"}})
                                 .collect()
@@ -122,34 +123,25 @@ struct CounterShardLines {
 // Two counter shards aggregated alone and merged, and both at once, as
 // sorted lines.
 CounterShardLines counter_shard_lines(TestEnvironment& env) {
-    dstd::String a = create_counter_file(env, "a", {40, 40});
-    dstd::String b = create_counter_file(env, "b", {80, 80});
-    dstd::String ia = dstd::String(determine_index_path(a, ""));
-    dstd::String ib = dstd::String(determine_index_path(b, ""));
+    dstd::Path a = create_counter_file(env, "a", {40, 40});
+    dstd::Path b = create_counter_file(env, "b", {80, 80});
+    dstd::Path ia = determine_index_path(a);
+    dstd::Path ib = determine_index_path(b);
     auto view = [](dstd::Vector<ViewFile> files) {
         return View::from_files(std::move(files))
             .phase(Phase::Counters)
             .group_by({GroupKey::name()})
             .agg_numeric_args();
     };
-    dstd::String pa =
-        dftu_utils_test::ok(view({{dstd::String(a), dstd::String(ia)}})
-                                .aggregate_partial()
-                                .collect()
-                                .get());
-    dstd::String pb =
-        dftu_utils_test::ok(view({{dstd::String(b), dstd::String(ib)}})
-                                .aggregate_partial()
-                                .collect()
-                                .get());
+    dstd::String pa = dftu_utils_test::ok(
+        view({{a, ia}}).aggregate_partial().collect().get());
+    dstd::String pb = dftu_utils_test::ok(
+        view({{b, ib}}).aggregate_partial().collect().get());
     StringSink merged;
     dftu_utils_test::ok(view({}).merge_counter_partials(
         test_view_common::partial_views(pa, pb), merged));
     StringSink single;
-    dftu_utils_test::ok(view({{dstd::String(a), dstd::String(ia)},
-                              {dstd::String(b), dstd::String(ib)}})
-                            .sink_counters(single)
-                            .get());
+    dftu_utils_test::ok(view({{a, ia}, {b, ib}}).sink_counters(single).get());
     CounterShardLines out{merged.lines(), single.lines()};
     std::sort(out.merged.begin(), out.merged.end());
     std::sort(out.single.begin(), out.single.end());
@@ -162,10 +154,10 @@ TEST_SUITE("View") {
     TEST_CASE(
         "View - sort_by/topk match the vec kernels applied post-collect") {
         MixedTrace mixed(30, 20);  // posix=30, stdio=20
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
         auto make = [&] {
-            return View::from_file(dstd::String(gz), dstd::String(idx))
+            return View::from_file(dstd::Path(gz), dstd::Path(idx))
                 .group_by({GroupKey::cat()})
                 .agg({{AggOp::Count, "", "n"}});
         };
@@ -199,9 +191,9 @@ TEST_SUITE("View") {
         "View - session collect applies each branch's full plan over one "
         "scan") {
         MixedTrace mixed(30, 20);  // posix=30, stdio=20
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
-        View base = View::from_file(dstd::String(gz), dstd::String(idx));
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
+        View base = View::from_file(dstd::Path(gz), dstd::Path(idx));
 
         auto run = base.session();
         auto a = run.collect(base.group_by({GroupKey::cat()})
@@ -228,9 +220,9 @@ TEST_SUITE("View") {
     TEST_CASE(
         "View - session fold factory rides the shared scan with a collect") {
         MixedTrace mixed(30, 20);  // 50 events
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
-        View base = View::from_file(dstd::String(gz), dstd::String(idx));
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
+        View base = View::from_file(dstd::Path(gz), dstd::Path(idx));
 
         auto total = dstd::make_shared<std::atomic<std::uint64_t>>(0);
         dataframe::LazyResult<dataframe::DataFrame> plan =
@@ -255,9 +247,9 @@ TEST_SUITE("View") {
     TEST_CASE(
         "View - session join/compare combine two branches over the one scan") {
         MixedTrace mixed(30, 20);  // posix=30, stdio=20
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
-        View base = View::from_file(dstd::String(gz), dstd::String(idx));
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
+        View base = View::from_file(dstd::Path(gz), dstd::Path(idx));
         Query posix = Query::from_string(R"(cat == "POSIX")").value();
         auto by_cat = [] { return dstd::Vector<GroupKey>{GroupKey::cat()}; };
         auto count = [] {
@@ -281,19 +273,19 @@ TEST_SUITE("View") {
 
         // Reference: collect both branches standalone, combine with the same
         // primitives the session ops wrap. The session must match exactly.
-        auto ra = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .group_by(by_cat())
-                .agg(count())
-                .collect()
-                .get());
-        auto rb = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .filter(posix)
-                .group_by(by_cat())
-                .agg(count())
-                .collect()
-                .get());
+        auto ra =
+            dftu_utils_test::ok(View::from_file(dstd::Path(gz), dstd::Path(idx))
+                                    .group_by(by_cat())
+                                    .agg(count())
+                                    .collect()
+                                    .get());
+        auto rb =
+            dftu_utils_test::ok(View::from_file(dstd::Path(gz), dstd::Path(idx))
+                                    .filter(posix)
+                                    .group_by(by_cat())
+                                    .agg(count())
+                                    .collect()
+                                    .get());
         auto rj = dftu_utils_test::ok(join_batches(ra, rb, 1, JoinType::Inner));
         auto rc = dftu_utils_test::ok(
             trace::views::CompareView::compare_batches(ra, rb, 1));
@@ -314,9 +306,9 @@ TEST_SUITE("View") {
 
     TEST_CASE("View - session join rejects a foreign handle") {
         MixedTrace mixed(30, 20);
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
-        View base = View::from_file(dstd::String(gz), dstd::String(idx));
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
+        View base = View::from_file(dstd::Path(gz), dstd::Path(idx));
 
         auto foreign = dstd::make_shared<Deferred<dataframe::DataFrame>>();
         dataframe::LazyResult<dataframe::DataFrame> other =
@@ -342,20 +334,20 @@ TEST_SUITE("View") {
     TEST_CASE("View - agg accepts unified F field expressions") {
         const auto& F = dataframe::field::F;
         MixedTrace mixed(30, 20);
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         // Named field aggregates lower to the matching AggSpec, so the F form
         // and the AggSpec form produce the same table (same default col names).
         auto by_expr = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
+            View::from_file(dstd::Path(gz), dstd::Path(idx))
                 .group_by({GroupKey::cat()})
                 .agg(dstd::Vector<dataframe::field::FieldAggExpr>{
                     F("dur").sum(), F("dur").mean(), F.any.count()})
                 .collect()
                 .get());
         auto by_spec = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
+            View::from_file(dstd::Path(gz), idx)
                 .group_by({GroupKey::cat()})
                 .agg(
                     {{AggOp::Sum, "dur"}, {AggOp::Mean, "dur"}, {AggOp::Count}})
@@ -380,7 +372,7 @@ TEST_SUITE("View") {
     TEST_CASE("View - an integer sum that overflows is null") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        const dstd::String pfw = env.dir() + "/overflow.pfw";
+        const dstd::Path pfw = env.dir() / "overflow.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             auto event = [&](dstd::StringView name, int ts, std::uint64_t dur) {
@@ -393,14 +385,13 @@ TEST_SUITE("View") {
             event("ok", 2000, 5);
             event("ok", 2001, 7);
         }
-        const dstd::String gz = test_view_common::gzip_pfw(pfw);
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
-        auto out = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .group_by({GroupKey::name()})
-                .agg({{AggOp::Sum, "dur", "t"}})
-                .collect()
-                .get());
+        const dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+        const dstd::Path idx = determine_index_path(gz);
+        auto out = dftu_utils_test::ok(View::from_file(gz, idx)
+                                           .group_by({GroupKey::name()})
+                                           .agg({{AggOp::Sum, "dur", "t"}})
+                                           .collect()
+                                           .get());
         REQUIRE(out.num_rows() == 2);
         const dataframe::Series t = out.column("t").materialize();
         CHECK(t.type() == dataframe::TypeId::Uint64);
@@ -421,7 +412,7 @@ TEST_SUITE("View") {
         REQUIRE(env.is_valid());
         // Two cats, each with a numeric arg "level"; mean over the wildcard
         // path must match the mean the AggSpec form computes for that field.
-        dstd::String pfw = env.dir() + "/args.pfw";
+        dstd::Path pfw = env.dir() / "args.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             for (int i = 0; i < 10; ++i)
@@ -433,11 +424,11 @@ TEST_SUITE("View") {
                     << (5000 + i * 10) << R"(,"dur":5,"args":{"level":)"
                     << (100 + i) << R"(}})" << "\n";
         }
-        dstd::String gz = test_view_common::gzip_pfw(pfw);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+        dstd::Path idx = determine_index_path(gz);
 
         auto any = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
+            View::from_file(gz, idx)
                 .group_by({GroupKey::cat()})
                 .agg(dstd::Vector<dataframe::field::FieldAggExpr>{
                     F.any.mean(), F.any.count()})
@@ -458,7 +449,7 @@ TEST_SUITE("View") {
 
         // F.any.sum() applies a sum to every numeric arg (one sum_<arg>).
         auto anysum = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
+            View::from_file(gz, idx)
                 .group_by({GroupKey::cat()})
                 .agg(dstd::Vector<dataframe::field::FieldAggExpr>{F.any.sum()})
                 .collect()
@@ -472,7 +463,7 @@ TEST_SUITE("View") {
         // A per-arg percentile collects a per-arg sketch (p90 of posix level
         // 0..9 is ~9; DDSketch is approximate, so allow a small band).
         auto anypct = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
+            View::from_file(gz, idx)
                 .group_by({GroupKey::cat()})
                 .agg_numeric_args({AggSpec(AggOp::Pct, "", "p90", "", 0.9)})
                 .collect()
@@ -486,7 +477,7 @@ TEST_SUITE("View") {
         // An op with no per-arg support (Hist) is still rejected on the dyn
         // path (only FieldStat/sketch-derivable reductions are allowed).
         dftu_utils_test::expect_error(
-            View::from_file(dstd::String(gz), dstd::String(idx))
+            View::from_file(gz, idx)
                 .group_by({GroupKey::cat()})
                 .agg_numeric_args({AggSpec(AggOp::Hist, "level")})
                 .status(),
@@ -495,17 +486,17 @@ TEST_SUITE("View") {
 
     TEST_CASE("View - set_union collects distinct field values per group") {
         MixedTrace mixed(30, 20);  // read/POSIX, fwrite/STDIO
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         // Per-cat distinct names: each cat has exactly one name here.
-        auto t = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .group_by({GroupKey::cat()})
-                .agg({{AggOp::Count, "", "n"},
-                      {AggOp::SetUnion, "name", "names"}})
-                .collect()
-                .get());
+        auto t =
+            dftu_utils_test::ok(View::from_file(gz, idx)
+                                    .group_by({GroupKey::cat()})
+                                    .agg({{AggOp::Count, "", "n"},
+                                          {AggOp::SetUnion, "name", "names"}})
+                                    .collect()
+                                    .get());
         CHECK(bhas(t, "names"));
         dstd::Map<dstd::String, dstd::String> got =
             test_view_common::text_by_key(t, "cat", "names");
@@ -513,11 +504,11 @@ TEST_SUITE("View") {
         CHECK(got["stdio"] == "fwrite");
 
         // No grouping: one row unioning both names, sorted + SET_SEP-joined.
-        auto whole = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .agg({{AggOp::SetUnion, "name", "names"}})
-                .collect()
-                .get());
+        auto whole =
+            dftu_utils_test::ok(View::from_file(gz, idx)
+                                    .agg({{AggOp::SetUnion, "name", "names"}})
+                                    .collect()
+                                    .get());
         REQUIRE(whole.num_rows() == 1);
         const dstd::String joined = bstr(whole, 0, "names");
         dstd::Set<dstd::String> vals;
@@ -529,14 +520,14 @@ TEST_SUITE("View") {
         CHECK(vals == dstd::Set<dstd::String>{"read", "fwrite"});
 
         // Distributed partial + merge preserves the union.
-        dstd::String p = dftu_utils_test::ok(
-            (View::from_file(dstd::String(gz), dstd::String(idx))
-                 .agg({{AggOp::SetUnion, "name", "names"}})
-                 .aggregate_partial()
-                 .collect()
-                 .get()));
+        dstd::String p =
+            dftu_utils_test::ok((View::from_file(gz, idx)
+                                     .agg({{AggOp::SetUnion, "name", "names"}})
+                                     .aggregate_partial()
+                                     .collect()
+                                     .get()));
         auto merged = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
+            View::from_file(gz, idx)
                 .agg({{AggOp::SetUnion, "name", "names"}})
                 .merge_partials(test_view_common::partial_views(p)));
         REQUIRE(merged.num_rows() == 1);
@@ -545,7 +536,7 @@ TEST_SUITE("View") {
         // Rollup round-trip: materialize persists the set, a repeat reads it
         // back.
         auto make = [&]() {
-            return View::from_file(dstd::String(gz), dstd::String(idx))
+            return View::from_file(gz, idx)
                 .group_by({GroupKey::cat()})
                 .agg({{AggOp::SetUnion, "name", "names"}});
         };
@@ -560,19 +551,18 @@ TEST_SUITE("View") {
     TEST_CASE("View - export_counters out-of-core spill matches in-memory") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_bulk_counters(env, 400);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = create_bulk_counters(env, 400);
+        dstd::Path idx = determine_index_path(gz);
 
         auto run = [&](std::uint64_t budget) {
             StringSink s;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
-                    .phase(Phase::Counters)
-                    .group_by({GroupKey::name()})
-                    .agg_numeric_args()
-                    .memory_budget(budget)
-                    .sink_counters(s)
-                    .get());
+            dftu_utils_test::ok(View::from_file(gz, idx)
+                                    .phase(Phase::Counters)
+                                    .group_by({GroupKey::name()})
+                                    .agg_numeric_args()
+                                    .memory_budget(budget)
+                                    .sink_counters(s)
+                                    .get());
             auto l = s.lines();
             std::sort(l.begin(), l.end());
             return l;
@@ -592,8 +582,7 @@ TEST_SUITE("View") {
                     views::detail::scan::agg_numeric_args(
                         views::detail::scan::group_by(
                             views::detail::scan::phase(
-                                views::detail::scan::from_file(
-                                    dstd::String(gz), dstd::String(idx)),
+                                views::detail::scan::from_file(gz, idx),
                                 Phase::Counters),
                             {GroupKey::name()}))),
                 sa)
@@ -609,21 +598,20 @@ TEST_SUITE("View") {
         // SAMPLE convention (matches the dataframe engine and pandas): sample
         // variance of 200 consecutive ints is n(n+1)/12 = 200*201/12 = 3350;
         // mean 109.5.
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         auto row = [&](std::uint64_t budget) {
-            auto t = dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
-                    .group_by({GroupKey::cat()})
-                    .agg({{AggOp::Mean, "dur", "m"},
-                          {AggOp::Var, "dur", "v"},
-                          {AggOp::Std, "dur", "s"},
-                          {AggOp::Skew, "dur", "sk"},
-                          {AggOp::Kurt, "dur", "ku"}})
-                    .memory_budget(budget)
-                    .collect()
-                    .get());
+            auto t = dftu_utils_test::ok(View::from_file(gz, idx)
+                                             .group_by({GroupKey::cat()})
+                                             .agg({{AggOp::Mean, "dur", "m"},
+                                                   {AggOp::Var, "dur", "v"},
+                                                   {AggOp::Std, "dur", "s"},
+                                                   {AggOp::Skew, "dur", "sk"},
+                                                   {AggOp::Kurt, "dur", "ku"}})
+                                             .memory_budget(budget)
+                                             .collect()
+                                             .get());
             REQUIRE(t.num_rows() == 1);
             return dstd::Vector<double>{bnum(t, 0, "m"), bnum(t, 0, "v"),
                                         bnum(t, 0, "s"), bnum(t, 0, "sk"),
@@ -644,17 +632,16 @@ TEST_SUITE("View") {
     TEST_CASE("View - integer field Min/Max/Sum are exact integer columns") {
         MixedTrace mixed(200, 0);
         // 200 POSIX events, dur = 10..209 (one cat group).
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
-        auto t = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .group_by({GroupKey::cat()})
-                .agg({{AggOp::Min, "dur", "mn"},
-                      {AggOp::Max, "dur", "mx"},
-                      {AggOp::Sum, "dur", "sm"}})
-                .collect()
-                .get());
+        auto t = dftu_utils_test::ok(View::from_file(gz, idx)
+                                         .group_by({GroupKey::cat()})
+                                         .agg({{AggOp::Min, "dur", "mn"},
+                                               {AggOp::Max, "dur", "mx"},
+                                               {AggOp::Sum, "dur", "sm"}})
+                                         .collect()
+                                         .get());
         REQUIRE(t.num_rows() == 1);
         // dur is a non-negative integer field, so the aggregates come back as
         // an exact Uint64 column, not a Float64 rounded through a double.
@@ -671,11 +658,11 @@ TEST_SUITE("View") {
         "View - partial/merge preserves the integer domain of the direct "
         "collect path") {
         MixedTrace mixed(200, 0);
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         auto make = [&] {
-            return View::from_file(dstd::String(gz), dstd::String(idx))
+            return View::from_file(gz, idx)
                 .group_by({GroupKey::cat()})
                 .agg({{AggOp::Min, "dur", "mn"},
                       {AggOp::Max, "dur", "mx"},
@@ -716,12 +703,12 @@ TEST_SUITE("View") {
     TEST_CASE("View - percentiles survive spill (DDSketch round-trips)") {
         MixedTrace mixed(200, 0);
         // 200 POSIX events, dur = 10..209.
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         auto p99 = [&](std::uint64_t budget) {
             auto t = dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
+                View::from_file(gz, idx)
                     .group_by({GroupKey::cat()})
                     .agg({{AggOp::Pct, "dur", "p99", "", 0.99}})
                     .memory_budget(budget)
@@ -741,17 +728,16 @@ TEST_SUITE("View") {
     TEST_CASE("View - histogram buckets cover every event and survive spill") {
         MixedTrace mixed(200, 0);
         // 200 POSIX events, dur = 10..209.
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         auto hist = [&](std::uint64_t budget) {
-            auto t = dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
-                    .group_by({GroupKey::cat()})
-                    .agg({{AggOp::Hist, "dur", "h"}})
-                    .memory_budget(budget)
-                    .collect()
-                    .get());
+            auto t = dftu_utils_test::ok(View::from_file(gz, idx)
+                                             .group_by({GroupKey::cat()})
+                                             .agg({{AggOp::Hist, "dur", "h"}})
+                                             .memory_budget(budget)
+                                             .collect()
+                                             .get());
             REQUIRE(t.num_rows() == 1);
             REQUIRE(bhas(t, "h"));
             return hist_bins(t, 0, "h");
@@ -778,19 +764,19 @@ TEST_SUITE("View") {
         MixedTrace mixed(200, 0);
         // 200 POSIX events at ts 1000,1100,..; 100us buckets -> ~200 groups,
         // enough that a 1-byte budget spills after nearly every batch.
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         auto run = [&](std::uint64_t budget) {
-            auto t = dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
-                    .group_by({GroupKey::cat()})
-                    .time_bucket(100)
-                    .agg(
-                        {{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "total"}})
-                    .memory_budget(budget)
-                    .collect()
-                    .get());
+            auto t =
+                dftu_utils_test::ok(View::from_file(gz, idx)
+                                        .group_by({GroupKey::cat()})
+                                        .time_bucket(100)
+                                        .agg({{AggOp::Count, "", "n"},
+                                              {AggOp::Sum, "dur", "total"}})
+                                        .memory_budget(budget)
+                                        .collect()
+                                        .get());
             dstd::Vector<dstd::String> rows;
             for (std::int64_t i = 0; i < t.num_rows(); ++i) {
                 dstd::String s;
@@ -813,15 +799,12 @@ TEST_SUITE("View") {
     TEST_CASE("trace scan - a transformed-key rollup serves only that key") {
         MixedTrace mixed(30, 20);
         TestEnvironment& env = mixed.env;
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
         StringSink sink;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
-                                .sink_json(sink)
-                                .get());
+        dftu_utils_test::ok(View::from_file(gz, idx).sink_json(sink).get());
         views::detail::scan::ScanPlan base = views::detail::scan::rollup_root(
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx)),
-            dstd::String(env.dir() + "/rollups"));
+            views::detail::scan::from_file(gz, idx), (env.dir() / "rollups"));
 
         GroupKey bucketed = GroupKey::name();
         bucketed.transform = GroupKey::Transform::Bucket;
@@ -855,8 +838,8 @@ TEST_SUITE("View") {
         "trace scan - a materialize plan persists a rollup a repeat query "
         "reads") {
         MixedTrace mixed(200, 60);
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         // A per-event predicate (dur is not a tier key) forces the real scan
         // path where the materialize hook lives, independent of tier state.
@@ -864,8 +847,7 @@ TEST_SUITE("View") {
             return views::detail::scan::agg(
                 views::detail::scan::group_by(
                     views::detail::scan::filter(
-                        views::detail::scan::from_file(dstd::String(gz),
-                                                       dstd::String(idx)),
+                        views::detail::scan::from_file(gz, idx),
                         dftu_utils_test::ok(
                             duql::Query::from_string("dur >= 0"))),
                     {GroupKey::cat()}),
@@ -897,11 +879,11 @@ TEST_SUITE("View") {
 
     TEST_CASE("View - materialize() builds the rollup without a table") {
         MixedTrace mixed(200, 60);
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         auto make = [&]() {
-            return View::from_file(dstd::String(gz), dstd::String(idx))
+            return View::from_file(gz, idx)
                 .duql("dur >= 0")
                 .group_by({GroupKey::cat()})
                 .agg({{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "total"}});
@@ -929,19 +911,19 @@ TEST_SUITE("View") {
 
     TEST_CASE("View - a coarser query is served by rolling up a finer view") {
         MixedTrace mixed(200, 60);
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         // Finer and coarser views differ only in grouping (same filter + aggs),
         // so the coarser is the finer rolled up over `name`.
         auto fine = [&]() {
-            return View::from_file(dstd::String(gz), dstd::String(idx))
+            return View::from_file(gz, idx)
                 .duql("dur >= 0")
                 .group_by({GroupKey::cat(), GroupKey::name()})
                 .agg({{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "total"}});
         };
         auto coarse = [&]() {
-            return View::from_file(dstd::String(gz), dstd::String(idx))
+            return View::from_file(gz, idx)
                 .duql("dur >= 0")
                 .group_by({GroupKey::cat()})
                 .agg({{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "total"}});
@@ -962,13 +944,13 @@ TEST_SUITE("View") {
     TEST_CASE(
         "View - a coarser time bucket is served by re-bucketing a finer one") {
         MixedTrace mixed(200, 60);
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         // Same grouping and aggs, differing only in time grain. 1000 is a
         // multiple of 100, so the coarse view is the fine one re-bucketed.
         auto at_bucket = [&](std::uint64_t b) {
-            return View::from_file(dstd::String(gz), dstd::String(idx))
+            return View::from_file(gz, idx)
                 .duql("dur >= 0")
                 .time_bucket(b)
                 .group_by({GroupKey::cat()})
@@ -1001,18 +983,16 @@ TEST_SUITE("View") {
         REQUIRE(env.is_valid());
         // Two shards sharing one aggregation index (as the tier requires), so
         // the cross-shard rollup has a single anchor.
-        dstd::String a = create_mixed_trace(env, 100, 30);
-        dstd::String b = create_mixed_trace(env, 100, 30);
-        dstd::String shared = env.dir() + "/shared_idx";
+        dstd::Path a = create_mixed_trace(env, 100, 30);
+        dstd::Path b = create_mixed_trace(env, 100, 30);
+        dstd::Path shared = env.dir() / "shared_idx";
 
         auto view = [&](dstd::Vector<ViewFile> files) {
             return View::from_files(std::move(files))
                 .group_by({GroupKey::cat()})
                 .agg({{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "total"}});
         };
-        const dstd::Vector<ViewFile> both{
-            {dstd::String(a), dstd::String(shared)},
-            {dstd::String(b), dstd::String(shared)}};
+        const dstd::Vector<ViewFile> both{{a, shared}, {b, shared}};
 
         auto expect = canon_rows(dftu_utils_test::ok(
             view(both).collect().get()));  // single-node baseline
@@ -1020,16 +1000,10 @@ TEST_SUITE("View") {
 
         // Each rank aggregates its shard; the coordinator reduces +
         // materializes.
-        dstd::String pa =
-            dftu_utils_test::ok(view({{dstd::String(a), dstd::String(shared)}})
-                                    .aggregate_partial()
-                                    .collect()
-                                    .get());
-        dstd::String pb =
-            dftu_utils_test::ok(view({{dstd::String(b), dstd::String(shared)}})
-                                    .aggregate_partial()
-                                    .collect()
-                                    .get());
+        dstd::String pa = dftu_utils_test::ok(
+            view({{a, shared}}).aggregate_partial().collect().get());
+        dstd::String pb = dftu_utils_test::ok(
+            view({{b, shared}}).aggregate_partial().collect().get());
         dftu_utils_test::ok(view(both).materialize_partials({pa, pb}).get());
 
         // The full query now reads the distributed-built rollup.
@@ -1054,11 +1028,11 @@ TEST_SUITE("View") {
         "scan") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = write_agg_trace(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
-        View base = View::from_file(dstd::String(gz), dstd::String(idx));
+        dstd::Path gz = write_agg_trace(env);
+        dstd::Path idx = determine_index_path(gz);
+        View base = View::from_file(dstd::Path(gz), idx);
         views::detail::scan::ScanPlan plan =
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx));
+            views::detail::scan::from_file(dstd::Path(gz), idx);
 
         // Mixed keys/ops over one shared scan: numeric + a sketch + SetUnion,
         // an auto-numeric dyn branch, and an occupancy branch.
@@ -1099,10 +1073,10 @@ TEST_SUITE("View") {
         "scan") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = write_agg_trace(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = write_agg_trace(env);
+        dstd::Path idx = determine_index_path(gz);
         views::detail::scan::ScanPlan base =
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx));
+            views::detail::scan::from_file(dstd::Path(gz), idx);
         auto by = [&](GroupKey gk, dstd::Vector<AggSpec> specs) {
             return views::detail::scan::agg(
                 views::detail::scan::group_by(base, {std::move(gk)}),
@@ -1167,9 +1141,9 @@ TEST_SUITE("View") {
     TEST_CASE("View - an aggregate partial with a bad wire tag is rejected") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = write_agg_trace(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
-        View v = View::from_file(dstd::String(gz), dstd::String(idx))
+        dstd::Path gz = write_agg_trace(env);
+        dstd::Path idx = determine_index_path(gz);
+        View v = View::from_file(dstd::Path(gz), idx)
                      .group_by({GroupKey::cat()})
                      .agg({{AggOp::Count, "", "n"}});
 
@@ -1198,16 +1172,15 @@ TEST_SUITE("View") {
         MixedTrace mixed(30, 0);
         // POSIX ts = 1000,1100,..,3900 (span 2900us). 1000us buckets -> 4
         // buckets.
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
-        auto table = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .group_by({GroupKey::cat()})
-                .time_bucket(1000)
-                .agg({{AggOp::Count, "", "n"}})
-                .collect()
-                .get());
+        auto table = dftu_utils_test::ok(View::from_file(gz, idx)
+                                             .group_by({GroupKey::cat()})
+                                             .time_bucket(1000)
+                                             .agg({{AggOp::Count, "", "n"}})
+                                             .collect()
+                                             .get());
 
         REQUIRE(table.num_columns() == 3);  // time_bucket, cat, n
         CHECK(table.names[0] == "time_bucket");
@@ -1226,8 +1199,8 @@ TEST_SUITE("View") {
         // POSIX ts = 1000,1100,..,3900; trace min ts = 1000. Width 700 does not
         // divide 1000, so absolute vs min alignment land the first bucket
         // differently.
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         auto first_bucket = [&](View v) {
             auto t = dftu_utils_test::ok(
@@ -1241,29 +1214,28 @@ TEST_SUITE("View") {
         };
 
         // Absolute (aligned to 0): floor(1000/700)*700 = 700.
-        CHECK(first_bucket(View::from_file(dstd::String(gz), dstd::String(idx))
+        CHECK(first_bucket(View::from_file(gz, idx)
                                .group_by({GroupKey::cat()})
                                .time_bucket(700)) == 700);
         // Min-aligned: first bucket starts at the trace min ts (1000).
-        CHECK(first_bucket(View::from_file(dstd::String(gz), dstd::String(idx))
+        CHECK(first_bucket(View::from_file(gz, idx)
                                .group_by({GroupKey::cat()})
                                .time_bucket_min(700)) == 1000);
         // Explicit origin 500: floor((1000-500)/700)*700 + 500 = 500.
-        CHECK(first_bucket(View::from_file(dstd::String(gz), dstd::String(idx))
+        CHECK(first_bucket(View::from_file(gz, idx)
                                .group_by({GroupKey::cat()})
                                .time_bucket(700, 500)) == 500);
     }
 
     TEST_CASE("View - collect with no group_by folds whole set into one row") {
         MixedTrace mixed(30, 20);
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
-        auto table = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .agg({{AggOp::Count, "", "n"}})
-                .collect()
-                .get());
+        auto table = dftu_utils_test::ok(View::from_file(gz, idx)
+                                             .agg({{AggOp::Count, "", "n"}})
+                                             .collect()
+                                             .get());
 
         REQUIRE(table.num_rows() == 1);
         CHECK(bnum(table, 0, "n") == doctest::Approx(50));
@@ -1273,7 +1245,7 @@ TEST_SUITE("View") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         // POSIX: read(10), write(99), read(20). The longest is "write".
-        dstd::String pfw = env.dir() + "/am.pfw";
+        dstd::Path pfw = env.dir() / "am.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":10,"args":{}})"
@@ -1283,11 +1255,11 @@ TEST_SUITE("View") {
                 << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1200,"dur":20,"args":{}})"
                 << "\n";
         }
-        dstd::String gz = test_view_common::gzip_pfw(pfw);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+        dstd::Path idx = determine_index_path(gz);
 
         auto table = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
+            View::from_file(dstd::Path(gz), idx)
                 .group_by({GroupKey::cat()})
                 .agg({{AggOp::Max, "dur", "max_dur"},
                       {AggOp::ArgMax, "name", "longest", "dur"}})
@@ -1306,7 +1278,7 @@ TEST_SUITE("View") {
         // Two processes, each declared once by a PR metadata record mapping
         // pid -> rank. Grouping by rank harvests that map during the scan and
         // relabels the pid groups to "0"/"1" at the resolver, like host_name.
-        dstd::String pfw = env.dir() + "/rank.pfw";
+        dstd::Path pfw = env.dir() / "rank.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             ofs << R"({"ph":4,"name":"PR","cat":"dftracer","pid":100,"tid":0,"args":{"name":"rank","value":"0"}})"
@@ -1320,15 +1292,14 @@ TEST_SUITE("View") {
                 ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":200,"tid":1,"ts":)"
                     << (2000 + i * 10) << R"(,"dur":5,"args":{}})" << "\n";
         }
-        dstd::String gz = test_view_common::gzip_pfw(pfw);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+        dstd::Path idx = determine_index_path(gz);
 
-        auto table = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .group_by({GroupKey::rank()})
-                .agg({{AggOp::Count, "", "n"}})
-                .collect()
-                .get());
+        auto table = dftu_utils_test::ok(View::from_file(gz, idx)
+                                             .group_by({GroupKey::rank()})
+                                             .agg({{AggOp::Count, "", "n"}})
+                                             .collect()
+                                             .get());
 
         REQUIRE(bhas(table, "rank"));
         dstd::Map<dstd::String, double> n =
@@ -1344,8 +1315,8 @@ TEST_SUITE("View") {
         // POSIX dur 10..39 (30), STDIO dur 20..39 (20). The custom fold splits
         // small (dur < 25) from big and keeps the big lines aside - the density
         // shape the built-in agg cannot express in one pass.
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         struct Acc {
             std::size_t small = 0;
@@ -1360,7 +1331,7 @@ TEST_SUITE("View") {
                                      nullptr);
         };
         auto res = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
+            View::from_file(gz, idx)
                 .map_batches<Acc>(
                     [&](Acc& a, dstd::Span<const dstd::StringView> evs) {
                         for (auto e : evs) {
@@ -1394,14 +1365,14 @@ TEST_SUITE("View") {
 
     TEST_CASE("View - map_batches honors the event limit (truncates)") {
         MixedTrace mixed(30, 20);
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         struct Cnt {
             std::size_t n = 0;
         };
         auto res = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
+            View::from_file(gz, idx)
                 .map_batches<Cnt>(
                     [](Cnt& c, dstd::Span<const dstd::StringView> e) {
                         c.n += e.size();
@@ -1422,8 +1393,8 @@ TEST_SUITE("View") {
         "View - fused partition drives heterogeneous branches in one scan") {
         MixedTrace mixed(30, 20);
         // POSIX dur 10..39 (30), STDIO dur 20..39 (20).
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         struct Small {
             std::size_t n = 0;
@@ -1436,34 +1407,32 @@ TEST_SUITE("View") {
         Deferred<dataframe::DataFrame> posix;
         ExportStats stats;
         dataframe::LazyFrame plan =
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .branch([&](ViewSession& run) {
-                    // custom fold: small events (dur < 25), reusing the parsed
-                    // event.
-                    small = run.fold<Small>(
-                        Query::from_string("dur < 25").value(),
-                        [](Small& s, json::Value& jv, dstd::StringView) {
-                            ++s.n;
-                            auto dur = jv.find("dur");
-                            s.sum += dur ? dur->as_double().value_or(0) : 0;
-                        },
-                        [](Small&& a, Small&& b) {
-                            a.n += b.n;
-                            a.sum += b.sum;
-                            return std::move(a);
-                        });
-                    // raw passthrough: big events (dur >= 25).
-                    big_stats = run.export_json(
-                        Query::from_string("dur >= 25").value(), big);
-                    // built-in agg: POSIX count/sum over the same scan.
-                    posix = run.collect(
-                        Query::from_string(R"(cat == "POSIX")").value(),
-                        {GroupKey::cat()},
-                        {{AggOp::Count, "", "n"},
-                         {AggOp::Sum, "dur", "sum_dur"}});
-                    return dstd::Function<void(const ExportStats&)>(
-                        [&stats](const ExportStats& st) { stats = st; });
-                });
+            View::from_file(gz, idx).branch([&](ViewSession& run) {
+                // custom fold: small events (dur < 25), reusing the parsed
+                // event.
+                small = run.fold<Small>(
+                    Query::from_string("dur < 25").value(),
+                    [](Small& s, json::Value& jv, dstd::StringView) {
+                        ++s.n;
+                        auto dur = jv.find("dur");
+                        s.sum += dur ? dur->as_double().value_or(0) : 0;
+                    },
+                    [](Small&& a, Small&& b) {
+                        a.n += b.n;
+                        a.sum += b.sum;
+                        return std::move(a);
+                    });
+                // raw passthrough: big events (dur >= 25).
+                big_stats = run.export_json(
+                    Query::from_string("dur >= 25").value(), big);
+                // built-in agg: POSIX count/sum over the same scan.
+                posix = run.collect(
+                    Query::from_string(R"(cat == "POSIX")").value(),
+                    {GroupKey::cat()},
+                    {{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "sum_dur"}});
+                return dstd::Function<void(const ExportStats&)>(
+                    [&stats](const ExportStats& st) { stats = st; });
+            });
         dftu_utils_test::ok(plan.collect().get());
 
         // small: POSIX 10..24 (15) + STDIO 20..24 (5) = 20; sum 255 + 110.
@@ -1493,12 +1462,12 @@ TEST_SUITE("View") {
         "View - phase(Events) vs phase(Counters) separate ph=1 and ph=2") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_trace_with_counters(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = create_trace_with_counters(env);
+        dstd::Path idx = determine_index_path(gz);
 
         // Events: the 10 ph=1 reads, no counters.
         StringSink ev;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
+        dftu_utils_test::ok(View::from_file(dstd::Path(gz), idx)
                                 .phase(Phase::Events)
                                 .sink_json(ev)
                                 .get());
@@ -1507,7 +1476,7 @@ TEST_SUITE("View") {
 
         // Counters: the 2 ph=2 events only.
         StringSink ct;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
+        dftu_utils_test::ok(View::from_file(dstd::Path(gz), idx)
                                 .phase(Phase::Counters)
                                 .sink_json(ct)
                                 .get());
@@ -1520,11 +1489,11 @@ TEST_SUITE("View") {
         MixedTrace mixed(30, 0);
         // 30 POSIX reads, ts 1000..3900, dur 10..39.
         TestEnvironment& env = mixed.env;
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         StringSink sink;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
+        dftu_utils_test::ok(View::from_file(gz, idx)
                                 .group_by({GroupKey::cat()})
                                 .time_bucket(1000)
                                 .agg({{AggOp::Count, "", "count"},
@@ -1542,15 +1511,14 @@ TEST_SUITE("View") {
 
         // Re-read the emitted counter trace as a View: phase(Counters) sees
         // them.
-        dstd::String out = env.dir() + "/agg.pfw.gz";
+        dstd::Path out = env.dir() / "agg.pfw.gz";
         dftu_utils_test::write_gz_trace(out, sink.buffer);
-        dstd::String out_idx = dstd::String(determine_index_path(out, ""));
+        dstd::Path out_idx = determine_index_path(out);
         StringSink reread;
-        dftu_utils_test::ok(
-            View::from_file(dstd::String(out), dstd::String(out_idx))
-                .phase(Phase::Counters)
-                .sink_json(reread)
-                .get());
+        dftu_utils_test::ok(View::from_file(out, out_idx)
+                                .phase(Phase::Counters)
+                                .sink_json(reread)
+                                .get());
         CHECK(reread.lines().size() == lines.size());
     }
 
@@ -1560,7 +1528,7 @@ TEST_SUITE("View") {
         REQUIRE(env.is_valid());
         // "overlap" has two overlapping intervals (exact union 150 < sum
         // 200); "serial" has two disjoint ones (union == sum(dur)).
-        dstd::String pfw = env.dir() + "/occ.pfw";
+        dstd::Path pfw = env.dir() / "occ.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             auto ev = [&](dstd::StringView name, long ts, long dur) {
@@ -1573,10 +1541,10 @@ TEST_SUITE("View") {
             ev("serial", 1000, 100);
             ev("serial", 2000, 100);
         }
-        dstd::String gz = test_view_common::gzip_pfw(pfw);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+        dstd::Path idx = determine_index_path(gz);
         dataframe::DataFrame b = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
+            View::from_file(dstd::Path(gz), idx)
                 .time_range(900, 2200)
                 .resolution(5)
                 .group_by({GroupKey::name()})
@@ -1644,7 +1612,7 @@ TEST_SUITE("View") {
         return total;
     }
 
-    static void write_occ_trace(dstd::StringView pfw,
+    static void write_occ_trace(dstd::PathView pfw,
                                 dstd::Span<const dstd::Pair<long, long>> iv,
                                 dstd::StringView name = "e") {
         dftu_utils_test::FileOut ofs(pfw);
@@ -1657,11 +1625,10 @@ TEST_SUITE("View") {
 
     static View occ_view(TestEnvironment & env, dstd::StringView name,
                          dstd::Span<const dstd::Pair<long, long>> iv) {
-        const dstd::String pfw = env.dir() + "/" + dstd::String(name) + ".pfw";
-        write_occ_trace(pfw, iv);
-        const dstd::String gz = test_view_common::gzip_pfw(pfw);
-        return View::from_file(dstd::String(gz),
-                               dstd::String(determine_index_path(gz, "")));
+        const dstd::Path pfw = env.dir() / (dstd::String(name) + ".pfw");
+        write_occ_trace(pfw.str(), iv);
+        const dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+        return View::from_file(gz, determine_index_path(gz));
     }
 
     TEST_CASE("View - occupancy busy is the exact union, not sum(dur)") {
@@ -1742,33 +1709,33 @@ TEST_SUITE("View") {
         dstd::Vector<dstd::Pair<long, long>> iv = {{1000, 90}, {1100, 90}};
         const std::uint64_t expect_exact = exact_union(iv);
 
-        dstd::String pfw = env.dir() + "/occ_tol.pfw";
-        write_occ_trace(pfw, iv);
-        dstd::String gz = test_view_common::gzip_pfw(pfw);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path pfw = env.dir() / "occ_tol.pfw";
+        write_occ_trace(pfw.str(), iv);
+        dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+        dstd::Path idx = determine_index_path(gz);
 
         {
-            dataframe::DataFrame b0 = dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
-                    .time_range(0, 1000000)
-                    .group_by({GroupKey::name()})
-                    .agg({{AggOp::Busy, "", "busy"}})
-                    .collect()
-                    .get());
+            dataframe::DataFrame b0 =
+                dftu_utils_test::ok(View::from_file(dstd::Path(gz), idx)
+                                        .time_range(0, 1000000)
+                                        .group_by({GroupKey::name()})
+                                        .agg({{AggOp::Busy, "", "busy"}})
+                                        .collect()
+                                        .get());
             REQUIRE(bhas(b0, "busy_cell_us"));
             CHECK(bnum(b0, 0, "busy_cell_us") == 0);
             CHECK(bnum(b0, 0, "busy") == static_cast<double>(expect_exact));
         }
         {
             const std::uint64_t cell = 50;
-            dataframe::DataFrame b1 = dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
-                    .time_range(0, 1000000)
-                    .resolution(cell)
-                    .group_by({GroupKey::name()})
-                    .agg({{AggOp::Busy, "", "busy"}})
-                    .collect()
-                    .get());
+            dataframe::DataFrame b1 =
+                dftu_utils_test::ok(View::from_file(dstd::Path(gz), idx)
+                                        .time_range(0, 1000000)
+                                        .resolution(cell)
+                                        .group_by({GroupKey::name()})
+                                        .agg({{AggOp::Busy, "", "busy"}})
+                                        .collect()
+                                        .get());
             REQUIRE(bhas(b1, "busy_cell_us"));
             CHECK(bnum(b1, 0, "busy_cell_us") == static_cast<double>(cell));
             CHECK(bnum(b1, 0, "busy") >= static_cast<double>(expect_exact));
@@ -1783,16 +1750,14 @@ TEST_SUITE("View") {
         "scan") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = write_agg_trace(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = write_agg_trace(env);
+        dstd::Path idx = determine_index_path(gz);
         build_tier_index(gz);  // an EVENT tier answerable() would try
 
         auto make = [&] {
             return views::detail::scan::agg(
                 views::detail::scan::group_by(
-                    views::detail::scan::from_file(dstd::String(gz),
-                                                   dstd::String(idx)),
-                    {GroupKey::cat()}),
+                    views::detail::scan::from_file(gz, idx), {GroupKey::cat()}),
                 {{AggOp::Busy, "", "busy"},
                  {AggOp::Active, "", "active"},
                  {AggOp::Count, "", "n"}});
@@ -1813,13 +1778,13 @@ TEST_SUITE("View") {
         "scan") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = write_agg_trace(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = write_agg_trace(env);
+        dstd::Path idx = determine_index_path(gz);
         build_tier_index(gz);
         const dstd::Vector<AggSpec> occ{{AggOp::Busy, "", "busy"},
                                         {AggOp::Active, "", "active"},
                                         {AggOp::Count, "", "n"}};
-        View base = View::from_file(dstd::String(gz), dstd::String(idx));
+        View base = View::from_file(dstd::Path(gz), idx);
         auto run = base.session();
         auto got =
             run.collect(base.group_by({GroupKey::cat()}).agg(occ).lazy());
@@ -1827,9 +1792,7 @@ TEST_SUITE("View") {
 
         dataframe::DataFrame scanned = full_scan_frame(views::detail::scan::agg(
             views::detail::scan::group_by(
-                views::detail::scan::from_file(dstd::String(gz),
-                                               dstd::String(idx)),
-                {GroupKey::cat()}),
+                views::detail::scan::from_file(gz, idx), {GroupKey::cat()}),
             occ));
         frames_equal(*got, scanned, {"cat"});
         double max_busy = 0;
@@ -1844,17 +1807,15 @@ TEST_SUITE("View") {
         "scan") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = write_agg_trace(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = write_agg_trace(env);
+        dstd::Path idx = determine_index_path(gz);
         build_tier_index(gz);
 
         auto make = [&] {
             return views::detail::scan::agg(
                 views::detail::scan::group_by(
                     views::detail::scan::time_scale(
-                        views::detail::scan::from_file(dstd::String(gz),
-                                                       dstd::String(idx)),
-                        0.001),
+                        views::detail::scan::from_file(gz, idx), 0.001),
                     {GroupKey::cat()}),
                 {{AggOp::Sum, "dur", "total"},
                  {AggOp::Mean, "dur", "avg"},
@@ -1872,7 +1833,7 @@ TEST_SUITE("View") {
     TEST_CASE("View - group_by resolves any field, top-level and nested") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String pfw = env.dir() + "/schemaless.pfw";
+        dstd::Path pfw = env.dir() / "schemaless.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             auto ev = [&](dstd::StringView type, dstd::StringView host,
@@ -1888,8 +1849,8 @@ TEST_SUITE("View") {
             ev("posix", "B", "z", 9, 1200);
             ev("posix", "B", "z", 9, 1300);
         }
-        dstd::String gz = test_view_common::gzip_pfw(pfw);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+        dstd::Path idx = determine_index_path(gz);
         auto counts = [&](dstd::StringView col, const GroupKey& gk) {
             return group_counts(gz, idx, col, gk);
         };
@@ -1912,7 +1873,7 @@ TEST_SUITE("View") {
         }
 
         dataframe::DataFrame b = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
+            View::from_file(dstd::Path(gz), idx)
                 .group_by({GroupKey::field("args.meta.host")})
                 .agg({{AggOp::Mean, "args.n.v", "mv"}})
                 .collect()
@@ -1927,7 +1888,7 @@ TEST_SUITE("View") {
         "View - a same-named arg never shadows a top-level schema field") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String pfw = env.dir() + "/shadow.pfw";
+        dstd::Path pfw = env.dir() / "shadow.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             // Top-level type "mpi" on every record; four also carry an
@@ -1940,8 +1901,8 @@ TEST_SUITE("View") {
                 ofs << R"({"ph":1,"name":"send","cat":"MPI","type":"mpi","pid":1,"tid":1,"ts":)"
                     << (2000 + i) << R"(,"dur":5,"args":{"count":10}})" << "\n";
         }
-        dstd::String gz = test_view_common::gzip_pfw(pfw);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+        dstd::Path idx = determine_index_path(gz);
         auto counts = [&](dstd::StringView col, const GroupKey& gk) {
             return group_counts(gz, idx, col, gk);
         };
@@ -1963,7 +1924,7 @@ TEST_SUITE("View") {
     TEST_CASE("View - time_metric reads the CM record, no scan") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String pfw = env.dir() + "/time_metric.pfw";
+        dstd::Path pfw = env.dir() / "time_metric.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             ofs << R"({"name":"CM","ph":4,"cat":"dftracer","pid":0,"tid":0,)"
@@ -1977,21 +1938,21 @@ TEST_SUITE("View") {
                 ts += 100;
             }
         }
-        dstd::String gz = test_view_common::gzip_pfw(pfw);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+        dstd::Path idx = determine_index_path(gz);
 
-        CHECK(View::from_file(dstd::String(gz), dstd::String(idx))
-                  .time_metric() == trace::TimeMetric::Ns);
+        CHECK(View::from_file(dstd::Path(gz), idx).time_metric() ==
+              trace::TimeMetric::Ns);
     }
 
     TEST_CASE("View - the tier after a grow matches a full scan") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/grow.pfw.gz";
+        const dstd::Path gz = env.dir() / "grow.pfw.gz";
         const auto append_member = [&](int first, dstd::StringView name,
                                        dstd::StringView cat, int ts_base) {
-            const dstd::String plain = env.dir() + "/part.txt";
-            const dstd::String part = env.dir() + "/part.txt.gz";
+            const dstd::Path plain = env.dir() / "part.txt";
+            const dstd::Path part = env.dir() / "part.txt.gz";
             {
                 dftu_utils_test::FileOut ofs(plain);
                 if (first == 0) ofs << "[\n";
@@ -2002,7 +1963,7 @@ TEST_SUITE("View") {
                         << R"(,"dur":50,"args":{"level":)" << i << "}}\n";
             }
             REQUIRE(dftu_utils_test::compress_file_to_gzip(plain, part));
-            auto in = dstd::File::open(dstd::PathView(part), {});
+            auto in = dstd::File::open(part, {});
             REQUIRE(in.has_value());
             dstd::String bytes(in->size().value(), '\0');
             REQUIRE(in->read_exact_at(
@@ -2013,9 +1974,9 @@ TEST_SUITE("View") {
             dstd::OpenOptions options;
             options.access = dstd::Access::Write;
             options.creation = dstd::Creation::IfNeeded;
-            auto out = dstd::File::open(dstd::PathView(gz), options);
+            auto out = dstd::File::open(gz, options);
             REQUIRE(out.has_value());
-            const auto size = dstd::fs::file_size(dstd::PathView(gz));
+            const auto size = dstd::fs::file_size(gz);
             REQUIRE(
                 out->write_all_at(size ? *size : 0,
                                   dstd::ByteView(bytes.data(), bytes.size()))
@@ -2023,21 +1984,19 @@ TEST_SUITE("View") {
         };
         append_member(0, "read", "POSIX", 1000000);
         build_tier_index(gz);
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path idx = determine_index_path(gz);
         const auto check = [&] {
             const dstd::Vector<AggSpec> aggs{{AggOp::Count, "", "n"},
                                              {AggOp::Sum, "dur", "total"},
                                              {AggOp::Max, "dur", "longest"}};
-            const auto scan_plan = views::detail::scan::from_file(
-                dstd::String(gz), dstd::String(idx));
+            const auto scan_plan = views::detail::scan::from_file(gz, idx);
             const auto same = [&](dstd::Vector<GroupKey> keys,
                                   dstd::Vector<dstd::String> names) {
-                const auto answer = dftu_utils_test::ok(
-                    View::from_file(dstd::String(gz), dstd::String(idx))
-                        .group_by(keys)
-                        .agg(aggs)
-                        .collect()
-                        .get());
+                const auto answer = dftu_utils_test::ok(View::from_file(gz, idx)
+                                                            .group_by(keys)
+                                                            .agg(aggs)
+                                                            .collect()
+                                                            .get());
                 frames_equal(
                     answer,
                     full_scan_frame(views::detail::scan::agg(
@@ -2046,13 +2005,13 @@ TEST_SUITE("View") {
             };
             same({GroupKey::cat()}, {"cat"});
             same({GroupKey::cat(), GroupKey::name()}, {"cat", "name"});
-            const auto by_bucket = dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
-                    .group_by({GroupKey::cat()})
-                    .time_bucket(1000000)
-                    .agg(aggs)
-                    .collect()
-                    .get());
+            const auto by_bucket =
+                dftu_utils_test::ok(View::from_file(gz, idx)
+                                        .group_by({GroupKey::cat()})
+                                        .time_bucket(1000000)
+                                        .agg(aggs)
+                                        .collect()
+                                        .get());
             frames_equal(by_bucket,
                          full_scan_frame(views::detail::scan::agg(
                              views::detail::scan::time_bucket(
@@ -2070,15 +2029,15 @@ TEST_SUITE("View") {
         build_tier_index(gz);
         check();
         const auto counter = dstd::make_shared<ScanCounter>();
-        const auto totals = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .count_scans(counter)
-                .group_by({GroupKey::cat()})
-                .agg({{AggOp::Count, "", "n"},
-                      {AggOp::Sum, "dur", "total"},
-                      {AggOp::Max, "ts", "last"}})
-                .collect()
-                .get());
+        const auto totals =
+            dftu_utils_test::ok(View::from_file(gz, idx)
+                                    .count_scans(counter)
+                                    .group_by({GroupKey::cat()})
+                                    .agg({{AggOp::Count, "", "n"},
+                                          {AggOp::Sum, "dur", "total"},
+                                          {AggOp::Max, "ts", "last"}})
+                                    .collect()
+                                    .get());
         // The tier answers, so no chunk is read.
         CHECK(counter->chunks_scanned.load() == 0);
         REQUIRE(totals.num_rows() == 2);

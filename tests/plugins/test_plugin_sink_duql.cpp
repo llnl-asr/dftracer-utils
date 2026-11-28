@@ -37,7 +37,7 @@ using plugin_test::try_load;
 
 // A trace file of `rows` events, indexed, ready for a View.
 ViewFile file_of(dftu_utils_test::TestEnvironment& env, int rows) {
-    return plugin_test::op_trace(env.dir() + "/f", 0, rows, 3);
+    return plugin_test::op_trace((env.dir() / "f").str(), 0, rows, 3);
 }
 
 // The counters the toy sink plugin exports, read from the loaded library.

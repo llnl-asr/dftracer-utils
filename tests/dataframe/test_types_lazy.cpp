@@ -99,7 +99,7 @@ dstd::Optional<Morsel> spill_round_trip(const Series& col, spill::Dir& dir,
                                         int id) {
     dstd::Vector<Series> cols;
     cols.push_back(col.share());
-    const dstd::String path = dir.run_path(id);
+    const dstd::Path path = dir.run_path(id);
     auto w = dftu_utils_test::ok(spill::Writer::open(path));
     dftu_utils_test::ok(w.write(cols, col.length()));
     dftu_utils_test::ok(w.close());

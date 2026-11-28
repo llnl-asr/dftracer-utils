@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/thread.h>
@@ -105,8 +106,8 @@ dstd::Vector<dstd::String> matching_names(const NameCollectorFold& f,
 // what the producer has not claimed yet, and the producer runs ahead by a
 // roughly fixed number of rows, so at 40 it pruned 8 rows of 158 and a fast
 // machine lost the race outright. At 200 it prunes about half.
-dstd::String create_grouped_trace(TestEnvironment& env, int per_name = 40) {
-    dstd::String pfw = env.dir() + "/grouped.pfw";
+dstd::Path create_grouped_trace(TestEnvironment& env, int per_name = 40) {
+    dstd::Path pfw = env.dir() / "grouped.pfw";
     dftu_utils_test::FileOut ofs(pfw);
     std::uint64_t ts = 1000;
     int pid = 1;
@@ -120,19 +121,18 @@ dstd::String create_grouped_trace(TestEnvironment& env, int per_name = 40) {
         ++pid;
     }
     ofs.close();
-    dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, 200);
+    dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip_multimember(pfw.str(), gz, 200);
     dstd::fs::remove(pfw).discard();
     return gz;
 }
 
 struct GroupedIndex {
-    dstd::String gz;
-    dstd::String idx;
+    dstd::Path gz;
+    dstd::Path idx;
 
     views::detail::scan::ScanPlan plan() const {
-        return views::detail::scan::from_file(dstd::String(gz),
-                                              dstd::String(idx));
+        return views::detail::scan::from_file(dstd::Path(gz), idx);
     }
 };
 
@@ -140,11 +140,10 @@ GroupedIndex index_grouped_trace(TestEnvironment& env, dstd::StringView stem,
                                  int per_name = 40) {
     GroupedIndex g;
     g.gz = create_grouped_trace(env, per_name);
-    const dstd::String idx_dir =
-        env.dir() + "/" + dstd::String(stem) + ".dftindex";
+    const dstd::Path idx_dir = env.dir() / (dstd::String(stem) + ".dftindex");
     REQUIRE(dftu_utils_test::build_index(g.gz, idx_dir,
                                          /*checkpoint_size=*/256));
-    g.idx = dstd::String(determine_index_path(g.gz, idx_dir));
+    g.idx = determine_index_path(g.gz, idx_dir.str());
     return g;
 }
 
@@ -240,8 +239,8 @@ TEST_SUITE("Dynamic filter pushdown") {
         DynamicPrune dyn_prune;
         for (const ViewFile& f : plan.files) {
             dftracer::utils::trace::index::plan::ChunkPrunerInput pin{
-                dstd::String(dstd::StringView(f.index_path)),
-                dstd::String(dstd::StringView(f.file_path)), narrow_query};
+                dstd::Path(f.index_path), dstd::Path(f.file_path),
+                narrow_query};
             dftracer::utils::trace::index::plan::ChunkPruner pruner;
             auto out = run(pruner(pin));
             REQUIRE(out.success);

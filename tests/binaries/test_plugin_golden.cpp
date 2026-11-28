@@ -4,6 +4,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/cli/plugin_golden.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <doctest/doctest.h>
 #include <testing_utilities.h>
@@ -43,7 +44,7 @@ TEST_SUITE("PluginGolden") {
             cli::parse_golden_file(dstd::StringView(text), "basic.test");
         REQUIRE(parsed.has_value());
         REQUIRE(parsed->blocks.size() == 2);
-        CHECK(text_of(parsed->path) == "basic.test");
+        CHECK(text_of(parsed->path.str()) == "basic.test");
 
         const cli::GoldenBlock& first = parsed->blocks[0];
         CHECK(text_of(first.input) == "data/sample.pfw.gz");
@@ -208,24 +209,25 @@ TEST_SUITE("PluginGolden") {
     TEST_CASE("a record run writes the file and the next parse sees it") {
         dftu_utils_test::TestEnvironment env(4);
         REQUIRE(env.is_valid());
-        const dstd::String path = env.dir() + "/recorded.test";
+        const dstd::Path path = env.dir() / "recorded.test";
         const dstd::String text =
             "input data/sample.pfw.gz\n"
             "query error not run\nselect nope\n----\n";
-        REQUIRE(dstd::fs::write_file(dstd::PathView(path), text).has_value());
+        REQUIRE(dstd::fs::write_file(path, text).has_value());
 
-        auto parsed = cli::parse_golden_file(dstd::StringView(text), path);
+        auto parsed =
+            cli::parse_golden_file(dstd::StringView(text), path.str());
         REQUIRE(parsed.has_value());
         dstd::Vector<dstd::String> actuals;
         actuals.push_back(dstd::String());
         const dstd::String rewritten =
             cli::render_golden_file(*parsed, actuals);
-        REQUIRE(
-            dstd::fs::write_file(dstd::PathView(path), rewritten).has_value());
+        REQUIRE(dstd::fs::write_file(path, rewritten).has_value());
 
-        auto read = dstd::fs::read_file(dstd::PathView(path));
+        auto read = dstd::fs::read_file(path);
         REQUIRE(read.has_value());
-        auto again = cli::parse_golden_file(dstd::StringView(*read), path);
+        auto again =
+            cli::parse_golden_file(dstd::StringView(*read), path.str());
         REQUIRE(again.has_value());
         REQUIRE(again->blocks.size() == 1);
         CHECK(text_of(again->blocks[0].query) == "select nope");
@@ -235,17 +237,16 @@ TEST_SUITE("PluginGolden") {
         dftu_utils_test::TestEnvironment env(4);
         REQUIRE(env.is_valid());
         for (const char* name : {"a.test", "b.test", "notes.txt"})
-            REQUIRE(
-                dstd::fs::write_file(dstd::PathView(env.dir() + "/" + name), "")
-                    .has_value());
-        auto files = cli::golden_test_files(dstd::StringView(env.dir()));
+            REQUIRE(dstd::fs::write_file(dstd::PathView(env.dir() / name), "")
+                        .has_value());
+        auto files = cli::golden_test_files(dstd::StringView(env.dir().str()));
         REQUIRE(files.has_value());
         REQUIRE(files->size() == 2);
-        CHECK(files->at(0).ends_with("a.test"));
-        CHECK(files->at(1).ends_with("b.test"));
+        CHECK(files->at(0).str().ends_with("a.test"));
+        CHECK(files->at(1).str().ends_with("b.test"));
 
-        auto missing =
-            cli::golden_test_files(dstd::StringView(env.dir() + "/nope"));
+        auto missing = cli::golden_test_files(
+            dstd::StringView((env.dir() / "nope").str()));
         CHECK(!missing.has_value());
     }
 }

@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/int128.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -48,15 +49,15 @@ namespace {
 
 // Rechunk a single-member fixture into a multi-member trace whose members are
 // about `member_bytes` uncompressed, for exercising ingest member handling.
-dstd::String make_multimember_pfw_gz(dftu_utils_test::TestEnvironment& env,
-                                     int event_count, std::size_t member_bytes,
-                                     int id) {
-    dstd::String single = dftu_utils_test::create_pfw_gz(env, event_count, id);
-    if (single.empty()) return "";
-    dstd::String mm = env.dir() + "/mm_" + dstd::to_string(id) + ".pfw.gz";
+dstd::Path make_multimember_pfw_gz(dftu_utils_test::TestEnvironment& env,
+                                   int event_count, std::size_t member_bytes,
+                                   int id) {
+    dstd::Path single = dftu_utils_test::create_pfw_gz(env, event_count, id);
+    if (single.empty()) return {};
+    dstd::Path mm =
+        env.dir() / (dstd::String("mm_") + dstd::to_string(id) + ".pfw.gz");
     dftu_utils_test::ok(
-        fileio::compress::gzip_rechunk_to_members(
-            dstd::String(single), dstd::String(mm), member_bytes, 6)
+        fileio::compress::gzip_rechunk_to_members(single, mm, member_bytes, 6)
             .get());
     dstd::fs::remove(single).discard();
     return mm;
@@ -111,9 +112,9 @@ int run_view(dstd::CStringView binary, dstd::Vector<dstd::String> args) {
 // `out`. The capture file is opened in the parent.
 int run_view_redirect(int target_fd, dstd::CStringView binary,
                       dstd::Vector<dstd::String> args,
-                      dstd::StringView capture_path, dstd::String& out) {
+                      dstd::PathView capture_path, dstd::String& out) {
     auto capture = dstd::File::open(
-        dstd::PathView(capture_path),
+        capture_path,
         {.access = dstd::Access::Write, .creation = dstd::Creation::AlwaysNew});
     if (!capture) return -1;
     const Exit result =
@@ -124,13 +125,13 @@ int run_view_redirect(int target_fd, dstd::CStringView binary,
 }
 
 int run_view_capture(dstd::CStringView binary, dstd::Vector<dstd::String> args,
-                     dstd::StringView capture_path, dstd::String& out) {
+                     dstd::PathView capture_path, dstd::String& out) {
     return run_view_redirect(STDOUT_FILENO, binary, std::move(args),
                              capture_path, out);
 }
 
 int run_view_stderr(dstd::CStringView binary, dstd::Vector<dstd::String> args,
-                    dstd::StringView capture_path, dstd::String& err) {
+                    dstd::PathView capture_path, dstd::String& err) {
     return run_view_redirect(STDERR_FILENO, binary, std::move(args),
                              capture_path, err);
 }
@@ -176,12 +177,12 @@ struct ViewCase {
             return false;
         }
         REQUIRE(env.is_valid());
-        cap = env.dir() + "/cap.txt";
+        cap = (env.dir() / "cap.txt").str();
         return true;
     }
 
-    dstd::String trace(int events = 50) {
-        dstd::String gz = dftu_utils_test::create_pfw_gz(env, events, 0);
+    dstd::Path trace(int events = 50) {
+        dstd::Path gz = dftu_utils_test::create_pfw_gz(env, events, 0);
         REQUIRE(!gz.empty());
         return gz;
     }
@@ -198,15 +199,15 @@ struct ViewCase {
     // the .gz path. `sub` is a folder of the test folder, or empty.
     template <class Fill>
     dstd::String gz_trace(Fill fill, dstd::StringView sub = "") {
-        dstd::String dir = env.dir();
-        if (!sub.empty()) dir += "/" + dstd::String(sub);
+        dstd::Path dir = env.dir();
+        if (!sub.empty()) dir /= sub;
         REQUIRE(dstd::fs::create_directories(dir).has_value());
-        dstd::String pfw = dir + "/t.pfw";
+        dstd::Path pfw = dir / "t.pfw";
         {
             dftu_utils_test::FileOut out(pfw);
             fill(out);
         }
-        dstd::String gz = pfw + ".gz";
+        dstd::String gz = dstd::String(pfw.str()) + ".gz";
         REQUIRE(dftu_utils_test::compress_file_to_gzip(pfw, gz));
         dstd::fs::remove(pfw).discard();
         return gz;
@@ -234,8 +235,8 @@ struct ViewCase {
     }
 
     void check_no_split_copy() {
-        CHECK_FALSE(dstd::fs::exists(env.dir() + "/split").value());
-        CHECK_FALSE(dstd::fs::exists(env.dir() + "/.dftindex.split").value());
+        CHECK_FALSE(dstd::fs::exists(env.dir() / "split").value());
+        CHECK_FALSE(dstd::fs::exists(env.dir() / ".dftindex.split").value());
     }
 };
 
@@ -245,7 +246,8 @@ void check_query_runs(dstd::StringView query) {
     if (!v.ready()) return;
     v.trace();
 
-    CHECK(v.run({"-q", dstd::String(query), v.env.dir()}) == 0);
+    CHECK(v.run({"-q", dstd::String(query), dstd::String(v.env.dir().str())}) ==
+          0);
 }
 
 // ----------------------------------------------------------------------------
@@ -306,29 +308,29 @@ dataframe::Series make_unknown_series(std::int64_t n) {
 dstd::String cell(const dataframe::Series& c, std::int64_t i) {
     dstd::String s;
     dftracer::utils::cli::append_cell_json(s, c, i);
-    return dstd::String(s);
+    return s;
 }
 
 // Create a trace in its own subdir and build its index, with the aggregation
 // tier every build makes, over it; returns the shard's .dftindex path.
-dstd::String build_aggregated_shard(dftu_utils_test::TestEnvironment& env,
-                                    dstd::CStringView tag, int event_count,
-                                    dstd::StringView index_dir = "") {
-    dstd::String dir = env.dir() + "/" + tag.c_str();
+dstd::Path build_aggregated_shard(dftu_utils_test::TestEnvironment& env,
+                                  dstd::CStringView tag, int event_count,
+                                  dstd::PathView index_dir = {}) {
+    dstd::Path dir = env.dir() / tag.c_str();
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    dstd::String src = env.create_dft_test_gzip_file(event_count);
-    dstd::String gz = dir + "/t.pfw.gz";
+    dstd::Path src = env.create_dft_test_gzip_file(event_count);
+    dstd::Path gz = dir / "t.pfw.gz";
     REQUIRE(dstd::fs::rename(src, gz).has_value());
 
     dftracer::utils::trace::index::IndexerOptions options;
-    options.index_dir = index_dir;
+    options.index_dir = dstd::Path(index_dir);
     dftu_utils_test::ok(
-        dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}, options))
+        dftu_utils_test::ok(
+            dftracer::utils::trace::index::Indexer::open(
+                {dstd::String(dstd::StringView(gz.str()))}, options))
             .build());
-    if (index_dir.empty())
-        return dstd::String(trace::internal::determine_index_path(gz, ""));
-    return dstd::String(trace::internal::determine_index_path("x", index_dir));
+    if (index_dir.empty()) return trace::internal::determine_index_path(gz);
+    return trace::internal::determine_index_path("x", index_dir);
 }
 
 // Split into non-empty lines and sort, so two aggregations can be compared
@@ -379,13 +381,14 @@ TEST_SUITE("DFTracerView") {
         v.trace();
 
         CHECK(v.run({"--group-by", "cat", "--agg",
-                     "p99:dur,pct:dur:0.95,skew:dur,kurt:dur", v.env.dir()}) ==
-              0);
+                     "p99:dur,pct:dur:0.95,skew:dur,kurt:dur",
+                     dstd::String(v.env.dir().str())}) == 0);
 
         // pct without a quantile and pNN without a field are rejected.
-        CHECK(v.run({"--group-by", "cat", "--agg", "pct:dur", v.env.dir()}) !=
-              0);
-        CHECK(v.run({"--group-by", "cat", "--agg", "p99", v.env.dir()}) != 0);
+        CHECK(v.run({"--group-by", "cat", "--agg", "pct:dur",
+                     dstd::String(v.env.dir().str())}) != 0);
+        CHECK(v.run({"--group-by", "cat", "--agg", "p99",
+                     dstd::String(v.env.dir().str())}) != 0);
     }
 
     TEST_CASE("output to file") {
@@ -394,11 +397,13 @@ TEST_SUITE("DFTracerView") {
         v.trace();
 
         // File output is always a compressed (.gz) trace.
-        dstd::String output = v.env.dir() + "/view_output.pfw";
-        CHECK(v.run({"-q", R"(cat == "POSIX")", "--no-index", v.env.dir(), "-o",
-                     output}) == 0);
-        REQUIRE(dstd::fs::exists(output + ".gz").value());
-        CHECK(dstd::fs::file_size(output + ".gz").value() > 0);
+        dstd::Path output = v.env.dir() / "view_output.pfw";
+        CHECK(v.run({"-q", R"(cat == "POSIX")", "--no-index",
+                     dstd::String(v.env.dir().str()), "-o",
+                     dstd::String(output.str())}) == 0);
+        REQUIRE(dstd::fs::exists(dstd::String(output.str()) + ".gz").value());
+        CHECK(dstd::fs::file_size(dstd::String(output.str()) + ".gz").value() >
+              0);
     }
 
     TEST_CASE("fused index round-trips (--merge --verify)") {
@@ -407,7 +412,7 @@ TEST_SUITE("DFTracerView") {
 
         // Inputs in their own dir so the .pfw.gz output is not rescanned as
         // input on a subsequent run.
-        dstd::String in = v.env.dir() + "/in";
+        dstd::Path in = v.env.dir() / "in";
         REQUIRE(dstd::fs::create_directories(in).has_value());
         REQUIRE(!dftu_utils_test::create_pfw_gz(v.env, 50, 0, in).empty());
 
@@ -415,12 +420,13 @@ TEST_SUITE("DFTracerView") {
         // --verify re-scans the written+indexed trace via that index and checks
         // the event count round-trips, so rc==0 proves the fused member index
         // is correct.
-        dstd::String output = v.env.dir() + "/merged.pfw";
-        CHECK(v.run({in, "--merge", "--verify", "-o", output}) == 0);
-        REQUIRE(dstd::fs::exists(output + ".gz").value());
+        dstd::Path output = v.env.dir() / "merged.pfw";
+        CHECK(v.run({dstd::String(in.str()), "--merge", "--verify", "-o",
+                     dstd::String(output.str())}) == 0);
+        REQUIRE(dstd::fs::exists(dstd::String(output.str()) + ".gz").value());
         // The index was built by the write, not a separate pass: its .dftindex
         // directory must exist next to the output.
-        CHECK(dstd::fs::exists(v.env.dir() + "/.dftindex").value());
+        CHECK(dstd::fs::exists(v.env.dir() / ".dftindex").value());
     }
 
     TEST_CASE("duql with name filter") {
@@ -436,8 +442,10 @@ TEST_SUITE("DFTracerView") {
         v.trace();
 
         dstd::String full, narrow;
-        CHECK(v.capture({"-q", "ts >= 0", v.env.dir()}, full) == 0);
-        CHECK(v.capture({"--time-range", "0,1000200000", v.env.dir()},
+        CHECK(v.capture({"-q", "ts >= 0", dstd::String(v.env.dir().str())},
+                        full) == 0);
+        CHECK(v.capture({"--time-range", "0,1000200000",
+                         dstd::String(v.env.dir().str())},
                         narrow) == 0);
         // [0, ts of i=2) keeps only i=1: the window excludes its end.
         CHECK(count_lines(narrow) == 1);
@@ -457,14 +465,15 @@ TEST_SUITE("DFTracerView") {
                     "\"pid\":1,\"tid\":0,\"ts\":{},\"dur\":5,\"ph\":\"X\","
                     "\"args\":{\"sizes\":[{},{}],\"level\":{}}}\n">(
                     body, f * 10 + i, 1000 + 10 * (f * 10 + i), f, i, i);
-            REQUIRE(
-                !dftu_utils_test::write_gz_trace(
-                     v.env.dir() + "/t" + dstd::to_string(f) + ".pfw.gz", body)
-                     .empty());
+            REQUIRE(!dftu_utils_test::write_gz_trace(
+                         v.env.dir() / (dstd::String("t") + dstd::to_string(f) +
+                                        ".pfw.gz"),
+                         body)
+                         .empty());
         }
         dstd::String out;
         REQUIRE(v.capture({"-q", R"(cat == "POSIX" | select args.sizes)",
-                           v.env.dir()},
+                           dstd::String(v.env.dir().str())},
                           out) == 0);
         const auto lines = sorted_lines(out);
         CHECK(lines.size() == 12);
@@ -472,9 +481,9 @@ TEST_SUITE("DFTracerView") {
                         dstd::String(R"({"args.sizes":[2,3]})")) !=
               lines.end());
         dstd::String structs;
-        REQUIRE(
-            v.capture({"-q", R"(cat == "POSIX" | select args)", v.env.dir()},
-                      structs) == 0);
+        REQUIRE(v.capture({"-q", R"(cat == "POSIX" | select args)",
+                           dstd::String(v.env.dir().str())},
+                          structs) == 0);
         CHECK(sorted_lines(structs).size() == 12);
         CHECK(structs.find(R"("sizes":[2,3])") != dstd::String::npos);
     }
@@ -485,11 +494,12 @@ TEST_SUITE("DFTracerView") {
         v.trace();
 
         dstd::String plain, numeric;
-        CHECK(v.capture({"--group-by", "cat", "--agg", "count", v.env.dir()},
+        CHECK(v.capture({"--group-by", "cat", "--agg", "count",
+                         dstd::String(v.env.dir().str())},
                         plain) == 0);
-        CHECK(
-            v.capture({"--group-by", "cat", "--agg-numeric-args", v.env.dir()},
-                      numeric) == 0);
+        CHECK(v.capture({"--group-by", "cat", "--agg-numeric-args",
+                         dstd::String(v.env.dir().str())},
+                        numeric) == 0);
         CHECK(!numeric.empty());
         // The fixture carries a numeric arg, so --agg-numeric-args adds a value
         // column that a bare count does not.
@@ -504,36 +514,35 @@ TEST_SUITE("DFTracerView") {
         if (!v.ready()) return;
         auto& env = v.env;
 
-        const dstd::String set = env.dir() + "/set";
-        const dstd::String root =
-            set + "/" +
-            dstd::String(dftracer::utils::trace::index::INDEX_ROOT_NAME);
-        dstd::String sa = build_aggregated_shard(
-            env, "sa", 50,
-            dstd::String(dftracer::utils::trace::index::shard_root(root, 0)));
-        dstd::String sb = build_aggregated_shard(
-            env, "sb", 40,
-            dstd::String(dftracer::utils::trace::index::shard_root(root, 1)));
-        const dstd::String shard_dirs[] = {sa, sb};
-        dftu_utils_test::ok(dftracer::utils::trace::views::write_shard_set(
-            dstd::String(root), shard_dirs));
+        const dstd::Path set = env.dir() / "set";
+        const dstd::Path root =
+            set / dftracer::utils::trace::index::INDEX_ROOT_NAME;
+        dstd::Path sa = build_aggregated_shard(
+            env, "sa", 50, dftracer::utils::trace::index::shard_root(root, 0));
+        dstd::Path sb = build_aggregated_shard(
+            env, "sb", 40, dftracer::utils::trace::index::shard_root(root, 1));
+        const dstd::Path shard_dirs[] = {sa, sb};
+        dftu_utils_test::ok(
+            dftracer::utils::trace::views::write_shard_set(root, shard_dirs));
 
         // A flat directory with the same two traces for the baseline query.
-        dstd::String both = env.dir() + "/both";
+        dstd::Path both = env.dir() / "both";
         REQUIRE(dstd::fs::create_directories(both).has_value());
-        REQUIRE(dstd::fs::copy_file(env.dir() + "/sa/t.pfw.gz",
-                                    both + "/a.pfw.gz",
+        REQUIRE(dstd::fs::copy_file(env.dir() / "sa" / "t.pfw.gz",
+                                    both / "a.pfw.gz",
                                     dstd::fs::CopyMode::FailIfExists)
                     .has_value());
-        REQUIRE(dstd::fs::copy_file(env.dir() + "/sb/t.pfw.gz",
-                                    both + "/b.pfw.gz",
+        REQUIRE(dstd::fs::copy_file(env.dir() / "sb" / "t.pfw.gz",
+                                    both / "b.pfw.gz",
                                     dstd::fs::CopyMode::FailIfExists)
                     .has_value());
 
         dstd::String shard_out, direct_out;
-        CHECK(v.capture({"--group-by", "cat", "--agg", "count", set},
+        CHECK(v.capture({"--group-by", "cat", "--agg", "count",
+                         dstd::String(set.str())},
                         shard_out) == 0);
-        CHECK(v.capture({"--group-by", "cat", "--agg", "count", both},
+        CHECK(v.capture({"--group-by", "cat", "--agg", "count",
+                         dstd::String(both.str())},
                         direct_out) == 0);
 
         CHECK(!shard_out.empty());
@@ -541,9 +550,10 @@ TEST_SUITE("DFTracerView") {
 
         // The projection and row window apply to the merged table too.
         dstd::String shaped;
-        CHECK(v.capture({"--group-by", "cat", "--agg", "count,sum:dur",
-                         "--select", "cat,count", "--limit", "1", set},
-                        shaped) == 0);
+        CHECK(v.capture(
+                  {"--group-by", "cat", "--agg", "count,sum:dur", "--select",
+                   "cat,count", "--limit", "1", dstd::String(set.str())},
+                  shaped) == 0);
         CHECK(sorted_lines(shaped).size() == 1);
         CHECK(shaped.find("\"count\"") != dstd::String::npos);
         CHECK(shaped.find("sum_dur") == dstd::String::npos);
@@ -617,30 +627,30 @@ TEST_SUITE("DFTracerView") {
     TEST_CASE("--query runs a pipeline with --param and --explain") {
         ViewCase v;
         if (!v.ready()) return;
-        const dstd::String gz = v.trace();
+        const dstd::Path gz = v.trace();
         const dstd::String q = "sort -ts | take $n | select ts";
 
-        const auto out = v.query(gz, q, {"--param", "n=3"});
+        const auto out = v.query(gz.str(), q, {"--param", "n=3"});
         const auto ts = numbers_after(out, "\"ts\":");
         REQUIRE(ts.size() == 3);
         CHECK(ts[0] >= ts[1]);
         CHECK(ts[1] >= ts[2]);
 
-        const auto plan = v.query(gz, q, {"--param", "n=3", "--explain"});
+        const auto plan = v.query(gz.str(), q, {"--param", "n=3", "--explain"});
         CHECK(plan ==
               "scan select: ts\nscan order: file, then line\nsort_by_multi "
               "ts\nhead 3\nselect ts\n");
 
-        CHECK(v.run({gz, "-q", q}) != 0);
-        CHECK(v.run({gz, "-q", q, "--param", "n"}) != 0);
+        CHECK(v.run({dstd::String(gz.str()), "-q", q}) != 0);
+        CHECK(v.run({dstd::String(gz.str()), "-q", q, "--param", "n"}) != 0);
     }
 
     TEST_CASE("--query runs a semi-join, an arrow and a lookup") {
         ViewCase v;
         if (!v.ready()) return;
-        const dstd::String gz = v.trace();
+        const dstd::Path gz = v.trace();
         auto rows = [&](dstd::StringView q) {
-            return count_of(v.query(gz, q), "\"cat\":");
+            return count_of(v.query(gz.str(), q), "\"cat\":");
         };
         const std::size_t posix = rows(R"(where cat == "POSIX" | select cat)");
         CHECK(posix == 38);
@@ -654,7 +664,7 @@ TEST_SUITE("DFTracerView") {
         CHECK(rows(let + "lookup one on cat | where k == 1 | select cat") ==
               posix);
         const auto plan =
-            v.query(gz, let + "where cat -> one.k == 1", {"--explain"});
+            v.query(gz.str(), let + "where cat -> one.k == 1", {"--explain"});
         CHECK(plan.find("side one: from data") != dstd::String::npos);
     }
 
@@ -681,10 +691,10 @@ TEST_SUITE("DFTracerView") {
     TEST_CASE("--query prints the table of a group with --param") {
         ViewCase v;
         if (!v.ready()) return;
-        const dstd::String gz = v.trace();
+        const dstd::Path gz = v.trace();
         const dstd::String q = "where dur >= $min | group cat { n = count() }";
 
-        const auto out = v.query(gz, q, {"--param", "min=0"});
+        const auto out = v.query(gz.str(), q, {"--param", "min=0"});
         const auto counts = numbers_after(out, "\"n\":");
         long long total = 0;
         for (long long n : counts) total += n;
@@ -692,7 +702,8 @@ TEST_SUITE("DFTracerView") {
         CHECK(total == 50);
         CHECK(out.find("\"cat\":") != dstd::String::npos);
 
-        const auto plan = v.query(gz, q, {"--param", "min=0", "--explain"});
+        const auto plan =
+            v.query(gz.str(), q, {"--param", "min=0", "--explain"});
         CHECK(plan.find("group (trace plan): keys cat; aggs n = count()") !=
               dstd::String::npos);
     }
@@ -732,10 +743,12 @@ TEST_SUITE("DFTracerView") {
         dstd::String spilled, in_mem;
         const dstd::Vector<dstd::String> agg = {"--group-by", "name", "--agg",
                                                 "count,sum:dur"};
-        CHECK(v.capture(with_args(agg, {"--memory-budget", "1", v.env.dir()}),
+        CHECK(v.capture(with_args(agg, {"--memory-budget", "1",
+                                        dstd::String(v.env.dir().str())}),
                         spilled) == 0);
-        CHECK(v.capture(with_args(agg, {"--no-spill", v.env.dir()}), in_mem) ==
-              0);
+        CHECK(v.capture(with_args(agg, {"--no-spill",
+                                        dstd::String(v.env.dir().str())}),
+                        in_mem) == 0);
         CHECK(!spilled.empty());
         CHECK(sorted_lines(spilled) == sorted_lines(in_mem));
     }
@@ -746,7 +759,7 @@ TEST_SUITE("DFTracerView") {
         v.trace();
 
         CHECK(v.run({"--group-by", "cat", "--agg", "sum:dur", "--time-scale",
-                     "1000", v.env.dir()}) == 0);
+                     "1000", dstd::String(v.env.dir().str())}) == 0);
     }
 
     TEST_CASE("select projects out unselected columns") {
@@ -757,8 +770,10 @@ TEST_SUITE("DFTracerView") {
         dstd::String full, projected;
         const dstd::Vector<dstd::String> agg = {"--group-by", "cat", "--agg",
                                                 "count,sum:dur"};
-        CHECK(v.capture(with_args(agg, {v.env.dir()}), full) == 0);
-        CHECK(v.capture(with_args(agg, {"--select", "cat,count", v.env.dir()}),
+        CHECK(v.capture(with_args(agg, {dstd::String(v.env.dir().str())}),
+                        full) == 0);
+        CHECK(v.capture(with_args(agg, {"--select", "cat,count",
+                                        dstd::String(v.env.dir().str())}),
                         projected) == 0);
         CHECK(full.find("sum_dur") != dstd::String::npos);
         CHECK(projected.find("sum_dur") == dstd::String::npos);  // dropped
@@ -773,7 +788,8 @@ TEST_SUITE("DFTracerView") {
         v.trace();
 
         const dstd::Vector<dstd::String> q = {"--group-by", "cat", "--agg",
-                                              "count,sum:dur", v.env.dir()};
+                                              "count,sum:dur",
+                                              dstd::String(v.env.dir().str())};
         dstd::String baseline, requery;
         CHECK(v.capture(q, baseline) == 0);
 
@@ -792,7 +808,7 @@ TEST_SUITE("DFTracerView") {
         v.trace();
 
         CHECK(v.run({"--group-by", "cat", "--agg", "count", "--index-records",
-                     v.env.dir()}) == 0);
+                     dstd::String(v.env.dir().str())}) == 0);
     }
 
     // --materialize is meaningless without an aggregation and must be rejected.
@@ -802,7 +818,7 @@ TEST_SUITE("DFTracerView") {
         v.trace();
 
         CHECK(v.run({"-q", R"(cat == "POSIX")", "--materialize",
-                     v.env.dir()}) != 0);
+                     dstd::String(v.env.dir().str())}) != 0);
     }
 
     // A single-member input larger than the checkpoint size is read through
@@ -812,11 +828,11 @@ TEST_SUITE("DFTracerView") {
     TEST_CASE("single-member input over the checkpoint size is read in place") {
         ViewCase v;
         if (!v.ready()) return;
-        dstd::String orig = v.trace();
+        dstd::Path orig = v.trace();
         const auto orig_size = dstd::fs::file_size(orig).value();
 
         CHECK(v.run({"--group-by", "cat", "--agg", "count", "--checkpoint-size",
-                     "2048", v.env.dir()}) == 0);
+                     "2048", dstd::String(v.env.dir().str())}) == 0);
         CHECK(dstd::fs::file_size(orig).value() == orig_size);
         v.check_no_split_copy();
     }
@@ -829,7 +845,7 @@ TEST_SUITE("DFTracerView") {
         REQUIRE(!make_multimember_pfw_gz(v.env, 200, 4096, 0).empty());
 
         CHECK(v.run({"--group-by", "cat", "--agg", "count", "--checkpoint-size",
-                     "1048576", v.env.dir()}) == 0);
+                     "1048576", dstd::String(v.env.dir().str())}) == 0);
         v.check_no_split_copy();
     }
 }
@@ -1051,9 +1067,10 @@ struct SinkCase {
                  dstd::Vector<dstd::String> sink_args, dstd::String& err) {
         return run_view_stderr(
             v.binary,
-            with_args(with_args({"--plugin", plugin}, std::move(sink_args)),
-                      {"-q", R"(cat == "POSIX")", v.env.dir()}),
-            v.env.dir() + "/" + dstd::String(err_name), err);
+            with_args(
+                with_args({"--plugin", plugin}, std::move(sink_args)),
+                {"-q", R"(cat == "POSIX")", dstd::String(v.env.dir().str())}),
+            (v.env.dir() / err_name).str(), err);
     }
 };
 
@@ -1063,10 +1080,11 @@ TEST_CASE("--sink writes the query's rows and reports the totals") {
     SinkCase s;
     if (!s.ready()) return;
 
-    const dstd::String out = s.v.env.dir() + "/sink_out.csv";
+    const dstd::Path out = s.v.env.dir() / "sink_out.csv";
     dstd::String err;
     CHECK(s.run_sink("sink_err.txt",
-                     {"--sink", "csv.write", "--sink-option", "path=" + out},
+                     {"--sink", "csv.write", "--sink-option",
+                      "path=" + dstd::String(out.str())},
                      err) == 0);
     // The totals line names the sink, its rows and its batches.
     CHECK(err.find("sink csv.write: ") != dstd::String::npos);
@@ -1091,10 +1109,11 @@ TEST_CASE("--sink with a terminal mode is refused") {
     if (!s.ready()) return;
 
     dstd::String err;
-    CHECK(s.run_sink("sink_mode_err.txt",
-                     {"--sink", "csv.write", "--sink-option",
-                      "path=" + s.v.env.dir() + "/mode.csv", "--counters"},
-                     err) != 0);
+    CHECK(s.run_sink(
+              "sink_mode_err.txt",
+              {"--sink", "csv.write", "--sink-option",
+               dstd::fmt<"path={}">(s.v.env.dir() / "mode.csv"), "--counters"},
+              err) != 0);
     CHECK(err.find("cannot be combined with --counters") != dstd::String::npos);
 }
 
@@ -1103,5 +1122,5 @@ TEST_CASE("--sink-option without --sink is refused") {
     if (!v.ready()) return;
 
     CHECK(v.run({"--sink-option", "path=x.csv", "-q", R"(cat == "POSIX")",
-                 v.env.dir()}) != 0);
+                 dstd::String(v.env.dir().str())}) != 0);
 }

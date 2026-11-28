@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -222,7 +223,7 @@ Status Applier::stage(const duql::PipelineSink& s) {
                              s.kind == duql::PipelineSink::Kind::Trace
                                  ? trace::writer::OutputRows::Events
                                  : trace::writer::OutputRows::Records,
-                             s.name, s.options);
+                             dstd::Path(s.name), s.options);
     if (!wrapped) return wrapped.error();
     lines.push_back(dstd::fmt<"sink {}">(s.name));
     v_ = v_.with_lazy(std::move(*wrapped));

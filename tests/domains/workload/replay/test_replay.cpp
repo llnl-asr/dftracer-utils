@@ -26,8 +26,7 @@ TEST_CASE("DFTracer Replay - Basic functionality") {
         dftu_utils_test::make_unique_test_path("dftracer_replay_test");
     REQUIRE(dstd::fs::create_directories(temp_dir).has_value());
 
-    dstd::String trace_file =
-        dstd::String((temp_dir / "test_trace.pfw.gz").str());
+    dstd::Path trace_file = temp_dir / "test_trace.pfw.gz";
 
     SUBCASE("Create sample trace file") {
         // Sample trace entries based on the DFTracer format

@@ -217,11 +217,12 @@ bool run_platform(std::size_t reads, dftracer::utils::dstd::Vector<Row>& rows) {
             },
             rows);
         ok &= measure_file("memory.stat anon+shmem",
-                           dftracer::utils::dstd::fmt<"{}/memory.stat">(dir),
+                           dftracer::utils::dstd::PathView(dir) / "memory.stat",
                            reads, parse_stat, rows);
-        ok &= measure_file("memory.current",
-                           dftracer::utils::dstd::fmt<"{}/memory.current">(dir),
-                           reads, parse_current, rows);
+        ok &= measure_file(
+            "memory.current",
+            dftracer::utils::dstd::PathView(dir) / "memory.current", reads,
+            parse_current, rows);
     }
     ok &= measure_file("/proc/self/status RssAnon", "/proc/self/status", reads,
                        parse_status, rows);

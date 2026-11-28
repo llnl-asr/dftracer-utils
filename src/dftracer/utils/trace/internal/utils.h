@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 
@@ -196,8 +197,8 @@ bool is_data_transfer_op(dstd::StringView cat, dstd::StringView name);
  * @param index_dir Optional custom directory for the index root.
  * @return Path to the owning `.dftindex` directory.
  */
-dstd::String determine_index_path(dstd::CStringView path,
-                                  dstd::StringView index_dir = {});
+dstd::Path determine_index_path(dstd::PathView path,
+                                dstd::PathView index_dir = {});
 
 }  // namespace dftracer::utils::trace::internal
 

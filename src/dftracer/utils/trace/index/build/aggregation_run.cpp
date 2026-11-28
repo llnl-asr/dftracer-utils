@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -18,12 +19,12 @@
 
 namespace dftracer::utils::trace::index::build {
 
-AggRun::AggRun(dstd::String path,
+AggRun::AggRun(dstd::Path path,
                IndexBuildBatchConfig::AggFoldFactory agg_factory)
     : index_path(std::move(path)), factory(std::move(agg_factory)) {}
 
 dstd::Result<AggRun> start_aggregation(
-    dstd::StringView index_path,
+    dstd::PathView index_path,
     const trace::index::schemas::dft::agg::AggregationConfig& config) {
     auto target = trace::index::Index::open(
         trace::index::normalize_index_root(index_path));
@@ -51,7 +52,7 @@ dstd::Result<AggRun> start_aggregation(
             trace::index::schemas::dft::agg::AggregationFold>(build_intern,
                                                               intern, *cfg);
     };
-    return AggRun(dstd::String(index_path), std::move(factory));
+    return AggRun(dstd::Path(index_path), std::move(factory));
 }
 
 dstd::Result<void> finish_aggregation(AggRun& run,
@@ -63,24 +64,25 @@ dstd::Result<void> finish_aggregation(AggRun& run,
         batch.agg_outputs, *target);
 }
 
-dstd::Result<void> clear_aggregation(dstd::StringView index_path) {
-    DFTRACER_UTILS_LOG_INFO("Clearing the aggregation tier of {}", index_path);
+dstd::Result<void> clear_aggregation(dstd::PathView index_path) {
+    DFTRACER_UTILS_LOG_INFO("Clearing the aggregation tier of {}",
+                            index_path.str());
     auto target = trace::index::Index::open(
         trace::index::normalize_index_root(index_path));
     if (!target) return target.error();
     return trace::index::schemas::dft::agg::tier::clear(*target);
 }
 
-dstd::Result<void> clear_aggregation_files(
-    dstd::StringView index_path, dstd::Span<const dstd::String> files) {
+dstd::Result<void> clear_aggregation_files(dstd::PathView index_path,
+                                           dstd::Span<const dstd::Path> files) {
     DFTRACER_UTILS_LOG_INFO("Clearing the aggregation rows of {} files in {}",
-                            files.size(), index_path);
+                            files.size(), index_path.str());
     auto target = trace::index::Index::open(
         trace::index::normalize_index_root(index_path));
     if (!target) return target.error();
     dstd::Vector<dstd::String> logical;
     logical.reserve(files.size());
-    for (const dstd::String& file : files)
+    for (const dstd::Path& file : files)
         logical.push_back(fileio::get_logical_path(file));
     dstd::Vector<dstd::StringView> views(logical.begin(), logical.end());
     return trace::index::schemas::dft::agg::tier::clear_files(

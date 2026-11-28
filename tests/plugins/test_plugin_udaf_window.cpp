@@ -683,8 +683,8 @@ TEST_CASE("a sliding UDAF over frames reaching the end of a long partition") {
 #ifdef STATS_UDAFS_PLUGIN_PATH
 TEST_CASE("p50 over frames equals the element at count / 2 of the frame") {
     auto built = plugins::host::Plugins::builder()
-                     .add(UDAF_PLUGIN_PATH)
-                     .add(STATS_UDAFS_PLUGIN_PATH)
+                     .add(dstd::Path(UDAF_PLUGIN_PATH))
+                     .add(dstd::Path(STATS_UDAFS_PLUGIN_PATH))
                      .build();
     REQUIRE(built.has_value());
     const DataFrame df = make_big(4200, 2);
@@ -705,8 +705,8 @@ TEST_CASE("p50 over frames equals the element at count / 2 of the frame") {
 
 TEST_CASE("p50 over a window whose states span several chunks is exact") {
     auto built = plugins::host::Plugins::builder()
-                     .add(UDAF_PLUGIN_PATH)
-                     .add(STATS_UDAFS_PLUGIN_PATH)
+                     .add(dstd::Path(UDAF_PLUGIN_PATH))
+                     .add(dstd::Path(STATS_UDAFS_PLUGIN_PATH))
                      .build();
     REQUIRE(built.has_value());
     const DataFrame df = make_big(30000, 1);

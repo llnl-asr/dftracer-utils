@@ -34,6 +34,7 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -80,8 +81,11 @@ dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> make_strings(
         if (i % 4 == 3) {
             s = dftracer::utils::dstd::fmt<"{}::{}">(FUNCS[i % 8], i);
         } else {
-            s = dftracer::utils::dstd::fmt<"{}/part{}/shard_{}.dat">(
-                DIRS[i % 5], i / 5, i);
+            s = dftracer::utils::dstd::String(
+                (dftracer::utils::dstd::PathView(DIRS[i % 5]) /
+                 dftracer::utils::dstd::fmt<"part{}">(i / 5) /
+                 dftracer::utils::dstd::fmt<"shard_{}.dat">(i))
+                    .str());
         }
         out.push_back(std::move(s));
     }

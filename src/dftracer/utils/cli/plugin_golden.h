@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/expected.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -62,7 +63,7 @@ struct GoldenBlock {
 };
 
 struct GoldenFile {
-    dstd::String path;
+    dstd::Path path;
     dstd::Vector<GoldenBlock> blocks;
     /// Comment and blank lines after the last block, so a rewrite keeps them.
     dstd::String trailing;
@@ -70,8 +71,8 @@ struct GoldenFile {
 
 /// Parse @p text, which came from @p path (used in errors only). Every error
 /// names the line it was found on.
-dstd::Expected<GoldenFile, dstd::Error> parse_golden_file(
-    dstd::StringView text, dstd::StringView path);
+dstd::Expected<GoldenFile, dstd::Error> parse_golden_file(dstd::StringView text,
+                                                          dstd::PathView path);
 
 /// The file as text again, with each block's expected output replaced by
 /// `actuals[i]`; a block whose `actuals` entry is empty keeps what it had.
@@ -88,8 +89,8 @@ dstd::String table_text(const dataframe::DataFrame& table);
 /// the user's inputs. When `folds` is set, every plugin it holds also runs as a
 /// fold over a trace input, so a fold plugin is exercised too.
 dstd::Result<dstd::String> run_golden_query(
-    const GoldenBlock& block, dstd::StringView base_dir,
-    dstd::StringView index_dir, const plugins::host::Plugins* folds);
+    const GoldenBlock& block, dstd::PathView base_dir, dstd::PathView index_dir,
+    const plugins::host::Plugins* folds);
 
 /// One block's outcome.
 struct GoldenOutcome {
@@ -101,7 +102,7 @@ struct GoldenOutcome {
 
 /// The outcome of one .test file.
 struct GoldenFileOutcome {
-    dstd::String path;
+    dstd::Path path;
     dstd::Vector<GoldenOutcome> blocks;
     bool ok() const;
 };
@@ -110,13 +111,11 @@ struct GoldenFileOutcome {
 /// output back into the file instead of comparing; a block whose query failed
 /// keeps its expected output and stays a failure.
 dstd::Result<GoldenFileOutcome> run_golden_file(
-    const GoldenFile& file, dstd::StringView base_dir,
-    dstd::StringView index_dir, bool record,
-    const plugins::host::Plugins* folds);
+    const GoldenFile& file, dstd::PathView base_dir, dstd::PathView index_dir,
+    bool record, const plugins::host::Plugins* folds);
 
 /// Every `*.test` file under @p dir, sorted, with the directory walked.
-dstd::Result<dstd::Vector<dstd::String>> golden_test_files(
-    dstd::StringView dir);
+dstd::Result<dstd::Vector<dstd::Path>> golden_test_files(dstd::PathView dir);
 
 }  // namespace dftracer::utils::cli
 

@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/reader/internal/line_processor.h>
@@ -29,8 +30,8 @@ class Reader {
     /// See @ref
     /// dftracer::utils::trace::index::gzip::CheckpointIndexer::has_damage.
     virtual bool has_damage() const = 0;
-    virtual const dstd::String &archive_path() const = 0;
-    virtual const dstd::String &index_path() const = 0;
+    virtual dstd::PathView archive_path() const = 0;
+    virtual dstd::PathView index_path() const = 0;
     virtual void set_buffer_size(std::size_t size) = 0;
 
     // Estimate line count for a byte range (for pre-allocation)

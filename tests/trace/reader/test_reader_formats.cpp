@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <checkpoint_indexer_helpers.h>
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer.h>
@@ -36,15 +37,15 @@ class FormatTestFixture {
     }
 
     Format format() const { return format_; }
-    const dstd::String& test_file() const { return test_file_; }
-    const dstd::String& index_file() const { return index_file_; }
+    dstd::PathView test_file() const { return test_file_; }
+    dstd::PathView index_file() const { return index_file_; }
     const TestEnvironment& env() const { return env_; }
 
    private:
     Format format_;
     TestEnvironment env_;
-    dstd::String test_file_;
-    dstd::String index_file_;
+    dstd::Path test_file_;
+    dstd::Path index_file_;
 };
 
 // Helper function to get format name for test output
@@ -257,10 +258,10 @@ TEST_CASE_TEMPLATE("Line-based reading", FormatType, GZIPFormat) {
     TestEnvironment large_env(1000, fixture.format());
     REQUIRE(large_env.is_valid());
 
-    dstd::String large_test_file = large_env.create_test_file();
+    dstd::Path large_test_file = large_env.create_test_file();
     REQUIRE(!large_test_file.empty());
 
-    dstd::String large_index_file = large_env.get_index_path(large_test_file);
+    dstd::Path large_index_file = large_env.get_index_path(large_test_file);
 
     auto indexer = built_indexer_helpers::built_indexer(
         large_test_file, large_index_file, 100 * 1024);

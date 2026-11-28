@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/tz.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/path.h>
@@ -549,24 +550,19 @@ std::uint64_t next_random(std::uint64_t& state) {
     return z ^ (z >> 31);
 }
 
-dstd::String temp_dir(dstd::StringView leaf) {
-    dstd::String out(dstd::fs::temp_directory().str());
-    out += "/dftu_tz_";
-    out += leaf;
-    out += "_";
-    out += dstd::to_string(::getpid());
-    return out;
+dstd::Path temp_dir(dstd::StringView leaf) {
+    return dstd::fs::temp_directory() /
+           dstd::fmt<"dftu_tz_{}_{}">(leaf, ::getpid());
 }
 
-void remove_tree(dstd::StringView root) {
+void remove_tree(dstd::PathView root) {
     [[maybe_unused]] const auto removed = dstd::fs::remove_all(root);
 }
 
-void write_zone(dstd::StringView root, dstd::StringView name,
+void write_zone(dstd::PathView root, dstd::StringView name,
                 dstd::StringView bytes) {
-    const dstd::Path file = dstd::Path(root) / name;
-    const dstd::Path parent(file.str().substr(0, file.str().rfind('/')));
-    REQUIRE(dstd::fs::create_directories(parent).has_value());
+    const dstd::Path file = root / name;
+    REQUIRE(dstd::fs::create_directories(file.view().parent()).has_value());
     REQUIRE(dstd::fs::write_file(file, bytes).has_value());
 }
 
@@ -985,22 +981,22 @@ TEST_SUITE("tz") {
     }
 
     TEST_CASE("the first directory that holds the zone wins") {
-        const dstd::String root = temp_dir("order");
-        const dstd::String a = root + "/a";
-        const dstd::String b = root + "/b";
-        const dstd::String empty = root + "/empty";
+        const dstd::Path root = temp_dir("order");
+        const dstd::Path a = root / "a";
+        const dstd::Path b = root / "b";
+        const dstd::Path empty = root / "empty";
         write_zone(a, "Test/Zone", read_fixture("Asia/Tokyo"));
         write_zone(b, "Test/Zone", read_fixture("Asia/Kolkata"));
         REQUIRE(dstd::fs::create_directories(empty).has_value());
 
-        const auto offset_in =
-            [](std::initializer_list<const dstd::String*> d) {
-                dstd::Vector<dstd::String> dirs;
-                for (const dstd::String* one : d) dirs.push_back(*one);
-                auto zone = tz::load_zone("Test/Zone", dirs);
-                REQUIRE(zone.has_value());
-                return zone->offset_at(0);
-            };
+        const auto offset_in = [](std::initializer_list<const dstd::Path*> d) {
+            dstd::Vector<dstd::String> dirs;
+            for (const dstd::Path* one : d)
+                dirs.push_back(dstd::String(one->str()));
+            auto zone = tz::load_zone("Test/Zone", dirs);
+            REQUIRE(zone.has_value());
+            return zone->offset_at(0);
+        };
         CHECK(offset_in({&a, &b}) == 32400);
         CHECK(offset_in({&b, &a}) == 19800);
         CHECK(offset_in({&empty, &b, &a}) == 19800);
@@ -1009,13 +1005,13 @@ TEST_SUITE("tz") {
     }
 
     TEST_CASE("a damaged file in the first directory is an error, not a skip") {
-        const dstd::String root = temp_dir("damaged");
-        const dstd::String a = root + "/a";
+        const dstd::Path root = temp_dir("damaged");
+        const dstd::Path a = root / "a";
         write_zone(a, "Test/Broken", dstd::String("not a zone file at all"));
-        write_zone(root + "/b", "Test/Broken", read_fixture("Asia/Tokyo"));
+        write_zone(root / "b", "Test/Broken", read_fixture("Asia/Tokyo"));
         dstd::Vector<dstd::String> dirs;
-        dirs.push_back(a);
-        dirs.push_back(root + "/b");
+        dirs.push_back(dstd::String(a.str()));
+        dirs.push_back(dstd::String((root / "b").str()));
         auto zone = tz::load_zone("Test/Broken", dirs);
         REQUIRE_FALSE(zone.has_value());
         CHECK(has_code(zone.error(), common::ErrorCode::Parse));
@@ -1024,23 +1020,24 @@ TEST_SUITE("tz") {
 
     TEST_CASE(
         "the search path: set list, DFTRACER_UTILS_TZDIR, TZDIR, system") {
-        const dstd::String root = temp_dir("path");
-        const dstd::String set_dir = root + "/set";
-        const dstd::String tzdir = root + "/tzdir";
-        const dstd::String ours = root + "/ours";
+        const dstd::Path root = temp_dir("path");
+        const dstd::Path set_dir = root / "set";
+        const dstd::Path tzdir = root / "tzdir";
+        const dstd::Path ours = root / "ours";
+        const dstd::Path second = root / "second";
         write_zone(set_dir, "Test/Cached", read_fixture("Asia/Tokyo"));
         write_zone(ours, "Test/FromEnv", read_fixture("Asia/Kolkata"));
         write_zone(tzdir, "Test/FromTzdir", read_fixture("Pacific/Chatham"));
 
         ::unsetenv("DFTRACER_UTILS_TZDIR");
         ::unsetenv("TZDIR");
-        const dstd::String list = set_dir + ":" + root + "/second";
+        const dstd::String list = dstd::fmt<"{}:{}">(set_dir, second);
         dftu_tz_set_search_path(list.data(),
                                 static_cast<std::int32_t>(list.size()));
         dstd::Vector<dstd::String> dirs = tz::search_dirs();
         REQUIRE(dirs.size() >= 3);
-        CHECK(dirs[0] == set_dir);
-        CHECK(dirs[1] == root + "/second");
+        CHECK(dirs[0] == set_dir.str());
+        CHECK(dirs[1] == second.str());
         CHECK(dirs[2] == "/usr/share/zoneinfo");
         CHECK(dirs.back() == "/etc/zoneinfo");
 
@@ -1048,10 +1045,10 @@ TEST_SUITE("tz") {
         ::setenv("TZDIR", tzdir.c_str(), 1);
         dirs = tz::search_dirs();
         REQUIRE(dirs.size() >= 5);
-        CHECK(dirs[0] == set_dir);
-        CHECK(dirs[1] == root + "/second");
-        CHECK(dirs[2] == ours);
-        CHECK(dirs[3] == tzdir);
+        CHECK(dirs[0] == set_dir.str());
+        CHECK(dirs[1] == second.str());
+        CHECK(dirs[2] == ours.str());
+        CHECK(dirs[3] == tzdir.str());
         CHECK(dirs[4] == "/usr/share/zoneinfo");
 
         auto cached = tz::zone("Test/Cached");
@@ -1076,8 +1073,8 @@ TEST_SUITE("tz") {
         dftu_tz_set_search_path(nullptr, 0);
         dirs = tz::search_dirs();
         REQUIRE(dirs.size() >= 3);
-        CHECK(dirs[0] == ours);
-        CHECK(dirs[1] == tzdir);
+        CHECK(dirs[0] == ours.str());
+        CHECK(dirs[1] == tzdir.str());
         // A zone loaded earlier stays.
         auto kept = tz::zone("Test/Cached");
         REQUIRE(kept.has_value());

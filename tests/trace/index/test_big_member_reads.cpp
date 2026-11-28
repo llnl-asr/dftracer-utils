@@ -4,6 +4,7 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -106,11 +107,10 @@ void append(dstd::Vector<std::uint8_t>& to, dstd::StringView text) {
     to.insert(to.end(), m.begin(), m.end());
 }
 
-void write_file(dstd::CStringView path, dstd::Span<const std::uint8_t> bytes) {
+void write_file(dstd::PathView path, dstd::Span<const std::uint8_t> bytes) {
     dstd::fs::write_file(
-        dstd::PathView(path),
-        dstd::StringView(reinterpret_cast<const char*>(bytes.data()),
-                         bytes.size()))
+        path, dstd::StringView(reinterpret_cast<const char*>(bytes.data()),
+                               bytes.size()))
         .discard();
 }
 
@@ -137,18 +137,19 @@ dstd::Vector<std::uint8_t> many_members(const Trace& t) {
 }
 
 struct Files {
-    dstd::String dir;
-    dstd::String big;   // a small member, then one big member
-    dstd::String many;  // the same lines in small members
+    dstd::Path dir;
+    dstd::Path big;   // a small member, then one big member
+    dstd::Path many;  // the same lines in small members
     Trace trace;
     explicit Files(std::size_t bytes, std::uint32_t seed,
                    dstd::StringView tag) {
-        dir = dstd::String("/tmp/dftu_bigmember_") + dstd::String(tag) +
-              "_XXXXXX";
-        REQUIRE(::mkdtemp(dir.data()) != nullptr);
+        dstd::String pattern = dstd::String("/tmp/dftu_bigmember_") +
+                               dstd::String(tag) + "_XXXXXX";
+        REQUIRE(::mkdtemp(pattern.data()) != nullptr);
+        dir = dstd::Path(pattern);
         trace = make_trace(bytes, seed);
-        big = dir + "/big.pfw.gz";
-        many = dir + "/many.pfw.gz";
+        big = dir / "big.pfw.gz";
+        many = dir / "many.pfw.gz";
         write_file(big, one_big_member(trace));
         write_file(many, many_members(trace));
     }
@@ -156,7 +157,7 @@ struct Files {
 };
 
 std::size_t inflate_mismatches(
-    dstd::CStringView path, dstd::StringView expected,
+    dstd::PathView path, dstd::StringView expected,
     trace::reader::internal::MemberDecodeCache* cache = nullptr,
     const dstd::Vector<std::uint64_t>* heads = nullptr) {
     auto fd_file = dstd::File::open(path, {});
@@ -182,7 +183,7 @@ std::size_t inflate_mismatches(
     return bad + (at == expected.size() ? 0 : 1);
 }
 
-std::size_t members_lines(dstd::CStringView path) {
+std::size_t members_lines(dstd::PathView path) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
     const int fd = fd_file->native_handle();
@@ -203,11 +204,10 @@ std::size_t members_lines(dstd::CStringView path) {
 
 struct Indexed {
     dstd::SharedPtr<trace::index::gzip::GzipIndexer> indexer;
-    Indexed(dstd::CStringView path, dstd::CStringView index_path,
+    Indexed(dstd::PathView path, dstd::PathView index_path,
             std::uint64_t ckpt = CKPT) {
         indexer = dstd::make_shared<trace::index::gzip::GzipIndexer>(
-            dstd::String(dstd::StringView(path)),
-            dstd::String(dstd::StringView(index_path)), ckpt, true);
+            dstd::Path(path), dstd::Path(index_path), ckpt, true);
         dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
             co_await dftu_utils_test::build_indexer_async(*indexer);
         });
@@ -253,12 +253,10 @@ std::size_t newlines_before(dstd::StringView text, std::size_t at) {
         std::count(text.begin(), text.begin() + static_cast<long>(at), '\n'));
 }
 
-trace::views::ViewFile view_file(dstd::CStringView gz_path,
-                                 dstd::CStringView dir) {
-    REQUIRE(dftu_utils_test::build_index(dstd::String(gz_path),
-                                         dstd::String(dir), CKPT));
+trace::views::ViewFile view_file(dstd::PathView gz_path, dstd::PathView dir) {
+    REQUIRE(dftu_utils_test::build_index(gz_path, dir, CKPT));
     trace::views::ViewFile f;
-    f.file_path = gz_path;
+    f.file_path = dstd::Path(gz_path);
     f.index_path = trace::internal::determine_index_path(gz_path, dir);
     f.checkpoint_size = CKPT;
     return f;
@@ -297,13 +295,13 @@ void for_each_seeded_trace(std::uint32_t seed_base, dstd::StringView tag,
                            Body&& body) {
     for (std::uint32_t seed = 1; seed <= 80 && !(done_a && done_b); ++seed) {
         const Trace t = short_lines(std::size_t{6} << 20, seed_base + seed);
-        const dstd::String dir = "/tmp/dftu_bigmember_" + dstd::String(tag) +
-                                 "_" + dstd::to_string(seed);
+        const dstd::Path dir = dstd::PathView("/tmp") /
+                               dstd::fmt<"dftu_bigmember_{}_{}">(tag, seed);
         REQUIRE(dstd::fs::create_directories(dir).has_value());
         dstd::Vector<std::uint8_t> bytes;
         append(bytes, t.text);
-        write_file(dir + "/t.gz", bytes);
-        Indexed ix(dir + "/t.gz", dir + "/idx");
+        write_file(dir / "t.gz", bytes);
+        Indexed ix(dir / "t.gz", dir / "idx");
         body(t, ix, seed);
         dstd::fs::remove_all(dir).discard();
     }
@@ -334,8 +332,8 @@ TEST_SUITE("BigMemberReads") {
 
     TEST_CASE("the line reader serves lines from every piece of a big member") {
         Files fx(BIG_BYTES, 3, "e");
-        Indexed big(fx.big, fx.dir + "/idx_big");
-        Indexed many(fx.many, fx.dir + "/idx_many");
+        Indexed big(fx.big, dstd::PathView(fx.dir) / "idx_big");
+        Indexed many(fx.many, dstd::PathView(fx.dir) / "idx_many");
         const auto pieces = big.indexer->members();
         REQUIRE(pieces.size() > 16);
         std::size_t restarts = 0;
@@ -375,7 +373,7 @@ TEST_SUITE("BigMemberReads") {
         // Wider than the pieces a streamed member ships in, so each restart
         // window spans bytes already shipped.
         constexpr std::uint64_t WIDE_CKPT = std::uint64_t{10} << 20;
-        Indexed big(fx.big, fx.dir + "/idx_wide", WIDE_CKPT);
+        Indexed big(fx.big, dstd::PathView(fx.dir) / "idx_wide", WIDE_CKPT);
         const auto pieces = big.indexer->members();
         std::size_t restarts = 0;
         for (const auto& p : pieces)
@@ -427,13 +425,13 @@ TEST_SUITE("BigMemberReads") {
     TEST_CASE("the unindexed line reader streams a big member") {
         Files small(SMALL_BYTES, 4, "f");
         Files big(BIG_BYTES, 4, "g");
-        auto count = [](dstd::CStringView path) {
+        auto count = [](dstd::PathView path) {
             std::size_t n = 0;
             dftu_utils_test::run_coro(
                 [&](coro::Scope&) -> coro::CoroTask<void> {
                     auto lines =
                         fileio::lines::sources::async_streaming_gz_lines(
-                            dstd::String(path));
+                            dstd::Path(path));
                     while (true) {
                         auto line = co_await lines.next();
                         if (!line) break;
@@ -451,8 +449,9 @@ TEST_SUITE("BigMemberReads") {
 
     TEST_CASE("the view counts a big member like the same lines in members") {
         Files fx(BIG_BYTES, 5, "h");
-        const auto big = view_file(fx.big, fx.dir + "/vidx_big");
-        const auto many = view_file(fx.many, fx.dir + "/vidx_many");
+        const auto big = view_file(fx.big, dstd::PathView(fx.dir) / "vidx_big");
+        const auto many =
+            view_file(fx.many, dstd::PathView(fx.dir) / "vidx_many");
         std::size_t from_big = 0;
         const auto peak = build_batch_helpers::peak_live_above_start(
             [&] { from_big = count_reads(big); });
@@ -468,8 +467,9 @@ TEST_SUITE("BigMemberReads") {
         // The cache serves the small members without reading their input, so
         // the stream of the big member must start from the member's offset.
         const std::size_t small_bytes = std::size_t{300} << 10;
-        dstd::String dir = "/tmp/dftu_bigmember_cache_XXXXXX";
-        REQUIRE(::mkdtemp(dir.data()) != nullptr);
+        dstd::String pattern = "/tmp/dftu_bigmember_cache_XXXXXX";
+        REQUIRE(::mkdtemp(pattern.data()) != nullptr);
+        const dstd::Path dir(pattern);
         dstd::String text;
         dstd::Vector<std::uint8_t> bytes;
         std::uint64_t big_offset = 0;
@@ -483,7 +483,7 @@ TEST_SUITE("BigMemberReads") {
         add(make_trace(std::size_t{24} << 20, 30));
         for (std::uint32_t i = 0; i < 4; ++i)
             add(make_trace(small_bytes, 40 + i));
-        const dstd::String path = dir + "/mixed.pfw.gz";
+        const dstd::Path path = dstd::PathView(dir) / "mixed.pfw.gz";
         write_file(path, bytes);
 
         dstd::Vector<std::uint64_t> heads{big_offset};
@@ -533,7 +533,7 @@ TEST_SUITE("BigMemberReads") {
     TEST_CASE(
         "a line range reads the piece it starts in, not the whole member") {
         Files fx(BIG_BYTES, 6, "i");
-        Indexed big(fx.big, fx.dir + "/idx_big");
+        Indexed big(fx.big, dstd::PathView(fx.dir) / "idx_big");
         if (bytes_read_by_process() == 0) {
             MESSAGE("no /proc/self/io; the bytes read are not counted");
             return;
@@ -558,12 +558,12 @@ TEST_SUITE("BigMemberReads") {
         Trace t = short_lines(std::size_t{6} << 20, 77);
         t.text.pop_back();
         --t.lines;  // the last line has no newline, and the index counts none
-        const dstd::String dir = "/tmp/dftu_bigmember_nonl";
+        const dstd::Path dir("/tmp/dftu_bigmember_nonl");
         REQUIRE(dstd::fs::create_directories(dir).has_value());
         dstd::Vector<std::uint8_t> bytes;
         append(bytes, t.text);
-        write_file(dir + "/t.gz", bytes);
-        Indexed ix(dir + "/t.gz", dir + "/idx");
+        write_file(dstd::PathView(dir) / "t.gz", bytes);
+        Indexed ix(dstd::PathView(dir) / "t.gz", dstd::PathView(dir) / "idx");
         const auto pieces = ix.indexer->members();
         REQUIRE(pieces.size() >= 3);
         const auto& last = pieces.back();

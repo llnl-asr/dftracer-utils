@@ -53,7 +53,7 @@ dstd::Vector<dstd::String> rows(const Series& s) {
 }
 
 void write_file(dstd::PathView p, dstd::StringView text) {
-    const dstd::Path owned(p.str());
+    const dstd::Path owned(p);
     dstd::fs::write_file(dstd::PathView(owned), text).discard();
 }
 
@@ -93,7 +93,7 @@ TEST_SUITE("host_ops") {
         write_file(dir.path() / "a.log", "x");
         write_file(dir.path() / "b.txt", "y");
 
-        const dstd::String root = dstd::String(dir.path().str());
+        const dstd::Path root = dir.path();
         dftu_op_arg arg{};
         arg.args[0] = str_val(root);
         Series out = run_series("dftu.fs.scan_dir", nullptr, arg);
@@ -106,8 +106,8 @@ TEST_SUITE("host_ops") {
     }
 
     TEST_CASE("dftu.fs.scan_dir reports a missing directory as a null column") {
-        const dstd::String missing = dstd::String(
-            (dstd::fs::current_path().value() / "dftu_host_ops_absent").str());
+        const dstd::Path missing =
+            dstd::fs::current_path().value() / "dftu_host_ops_absent";
         dftu_op_arg arg{};
         arg.args[0] = str_val(missing);
         Series out = run_series("dftu.fs.scan_dir", nullptr, arg);
@@ -120,7 +120,7 @@ TEST_SUITE("host_ops") {
         write_file(dir.path() / "b.txt", "y");
         write_file(dir.path() / "c.log", "z");
 
-        const dstd::String root = dstd::String(dir.path().str());
+        const dstd::Path root = dir.path();
         const dstd::String pattern = ".log";
         dftu_op_arg arg{};
         arg.args[0] = str_val(root);
@@ -136,9 +136,9 @@ TEST_SUITE("host_ops") {
     TEST_CASE("dftu.file.compress and dftu.file.decompress round trip") {
         dftu_utils_test::ScopedTestDir dir("dftu_host_ops_gzip");
         const dstd::String text(64 * 1024, 'q');
-        const dstd::String src = dstd::String((dir.path() / "in.txt").str());
-        const dstd::String gz = dstd::String((dir.path() / "in.txt.gz").str());
-        const dstd::String back = dstd::String((dir.path() / "out.txt").str());
+        const dstd::Path src = dir.path() / "in.txt";
+        const dstd::Path gz = dir.path() / "in.txt.gz";
+        const dstd::Path back = dir.path() / "out.txt";
         write_file(src, text);
 
         dftu_op_arg carg{};
@@ -159,10 +159,8 @@ TEST_SUITE("host_ops") {
 
     TEST_CASE("dftu.file.compress reports a missing input as false") {
         dftu_utils_test::ScopedTestDir dir("dftu_host_ops_gzip_missing");
-        const dstd::String src =
-            dstd::String((dir.path() / "absent.txt").str());
-        const dstd::String gz =
-            dstd::String((dir.path() / "absent.txt.gz").str());
+        const dstd::Path src = dir.path() / "absent.txt";
+        const dstd::Path gz = dir.path() / "absent.txt.gz";
         dftu_op_arg arg{};
         arg.args[0] = str_val(src);
         arg.args[1] = str_val(gz);

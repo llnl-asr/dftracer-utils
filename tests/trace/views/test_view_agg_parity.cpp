@@ -18,21 +18,20 @@ namespace {
 
 struct RollupTrace {
     TestEnvironment env{200};
-    dstd::String gz;
-    dstd::String idx;
+    dstd::Path gz;
+    dstd::Path idx;
 
     RollupTrace() {
         REQUIRE(env.is_valid());
         gz = write_agg_engine_trace(env.dir());
-        idx = dstd::String(determine_index_path(gz, ""));
+        idx = determine_index_path(gz);
     }
 
     views::detail::scan::ScanPlan agg(dstd::Vector<GroupKey> keys,
                                       dstd::Vector<AggSpec> specs) const {
         return views::detail::scan::agg(
             views::detail::scan::group_by(
-                views::detail::scan::from_file(dstd::String(gz),
-                                               dstd::String(idx)),
+                views::detail::scan::from_file(dstd::Path(gz), idx),
                 std::move(keys)),
             std::move(specs));
     }
@@ -83,8 +82,8 @@ void check_rollup_both_grains(const RollupTrace& rt,
 TEST_SUITE("View") {
     TEST_CASE("View - agg engine path matches the GroupMap path") {
         REQUIRE(parity_env().is_valid());
-        const dstd::String gz = write_agg_engine_trace(parity_sub("base"));
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const dstd::Path gz = write_agg_engine_trace(parity_sub("base"));
+        const dstd::Path idx = determine_index_path(gz);
         auto run_both = [&](const GroupKey& gk, dstd::StringView key_col,
                             std::uint64_t mem_budget) {
             run_both_file(gz, idx, gk, key_col, mem_budget);

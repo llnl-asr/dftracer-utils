@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/varint.h>
@@ -113,13 +114,6 @@ std::uint64_t random_bits() {
     return rng() ^ (rng() << 32U);
 }
 
-dstd::String path_of(dstd::StringView dir, dstd::StringView name) {
-    dstd::String out(dir.data(), dir.size());
-    if (!out.empty() && out.back() != '/') out.push_back('/');
-    out.append(name.data(), name.size());
-    return out;
-}
-
 struct KeyGroup {
     std::size_t begin = 0;
     std::size_t end = 0;
@@ -205,8 +199,7 @@ dstd::Optional<dstd::Error> Writer::latched() const {
 }
 
 dstd::Expected<dstd::UniquePtr<Writer>, dstd::Error> Writer::create(
-    dstd::StringView dir, TaskExecutor& executor,
-    const WriterOptions& options) {
+    dstd::PathView dir, TaskExecutor& executor, const WriterOptions& options) {
     if (!executor.has_io_backend()) {
         return dstd::Unexpected<dstd::Error>(
             dstd::Error(dstd::Condition::InvalidArgument,
@@ -265,7 +258,7 @@ dstd::Expected<dstd::UniquePtr<Writer>, dstd::Error> Writer::create(
     dstd::String name =
         data_file_name(options.host, static_cast<std::uint32_t>(::getpid()),
                        random_bits(), options.label);
-    dstd::String path(path_of(dir, name));
+    dstd::Path path = dir / name;
     auto file =
         DataFileWriter::create(path, extent_size, options.host, options.label);
     if (!file) return dstd::Unexpected<dstd::Error>(file.error());
@@ -278,7 +271,7 @@ dstd::Expected<dstd::UniquePtr<Writer>, dstd::Error> Writer::create(
     return writer;
 }
 
-Writer::Writer(dstd::String name, dstd::String path, std::uint32_t extent_size,
+Writer::Writer(dstd::String name, dstd::Path path, std::uint32_t extent_size,
                dstd::Vector<ScopeGeneration> generations, DataFileWriter file,
                memory::PoolHandle extent_pool, std::uint64_t extent_quota,
                TaskExecutor& executor, const WriterOptions& options)

@@ -164,8 +164,8 @@ TEST_CASE("line_format - writer output equals hand-built lines") {
     // A unique folder, as two test processes must not share and remove it.
     dftu_utils_test::ScopedTestDir scoped("dftu_line_format_test");
     const dstd::Path& dir = scoped.path();
-    const dstd::String p1 = dstd::String((dir / "ordered.gz").str());
-    const dstd::String p2 = dstd::String((dir / "producer.gz").str());
+    const dstd::Path p1 = dir / "ordered.gz";
+    const dstd::Path p2 = dir / "producer.gz";
     auto lf =
         line_format::JsonLineFormat::parse(R"({"id":{},"n":"{}","v":{}})");
     REQUIRE(lf.has_value());
@@ -178,7 +178,8 @@ TEST_CASE("line_format - writer output equals hand-built lines") {
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
         GzipWriterOptions o;
         o.member_size = 1024;
-        auto w = co_await GzipLineWriter::open(p1, std::move(o));
+        auto opening = GzipLineWriter::open(dstd::Path(p1), std::move(o));
+        auto w = co_await opening;
         REQUIRE(w.has_value());
         for (int i = 0; i < 500; ++i) {
             const dstd::String n = dstd::fmt<"n\"{}">(i);
@@ -205,7 +206,8 @@ TEST_CASE("line_format - writer output equals hand-built lines") {
         GzipWriterOptions u;
         u.ordered = false;
         u.member_size = 1024;
-        auto wu = co_await GzipLineWriter::open(p2, std::move(u));
+        auto opening_u = GzipLineWriter::open(dstd::Path(p2), std::move(u));
+        auto wu = co_await opening_u;
         REQUIRE(wu.has_value());
         auto pr = wu->producer();
         REQUIRE(pr.has_value());

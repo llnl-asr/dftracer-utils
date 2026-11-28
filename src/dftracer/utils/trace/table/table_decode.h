@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -68,7 +69,7 @@ dstd::Result<Decoded> decode_lines(const Header& header,
                                    std::size_t row_base = 0);
 
 /// Reads a whole file into one buffer.
-dstd::Result<Buffer> read_whole(dstd::StringView path);
+dstd::Result<Buffer> read_whole(dstd::PathView path);
 
 /// Whether `bytes` starts with the gzip magic.
 bool has_gzip_magic(const unsigned char* bytes, std::size_t size);

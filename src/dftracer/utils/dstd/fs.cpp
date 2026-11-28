@@ -74,18 +74,31 @@ Expected<Dir, Error> open_dir_nofollow(int parent, StringView name,
 }
 
 struct NamedEntry {
-    String name;
+    std::size_t offset;
+    std::size_t size;
     FileKind kind;
 };
 
-/// Reads every entry of dir into names and closes the listing, so a caller
+/// Entry names of one directory, packed in one buffer.
+struct Listing {
+    String names;
+    Vector<NamedEntry> entries;
+
+    StringView name(const NamedEntry& entry) const {
+        return StringView(names).substr(entry.offset, entry.size);
+    }
+};
+
+/// Reads every entry of dir into out and closes the listing, so a caller
 /// that descends holds one descriptor per level.
 Expected<void, Error> list_entries(const Dir& dir, StringView shown,
-                                   Vector<NamedEntry>& out) {
+                                   Listing& out) {
     Expected<DirEntries, Error> entries = dir.entries();
     if (!entries) return Unexpected(entries.error());
     for (const DirEntry& entry : *entries) {
-        out.push_back(NamedEntry{String(entry.name), entry.kind});
+        out.entries.push_back(
+            NamedEntry{out.names.size(), entry.name.size(), entry.kind});
+        out.names.append(entry.name);
     }
     if (entries->error() != 0) {
         return Unexpected(errno_error(entries->error(), shown));
@@ -102,15 +115,16 @@ struct WalkState {
 
 Expected<void, Error> walk_children(Dir& dir, WalkState& state) {
     const std::size_t parent_size = state.path->size();
-    Vector<NamedEntry> entries;
+    Listing listing;
     const Expected<void, Error> listed =
-        list_entries(dir, StringView(*state.path), entries);
+        list_entries(dir, StringView(*state.path), listing);
     if (!listed) return listed;
-    for (const NamedEntry& entry : entries) {
+    for (const NamedEntry& entry : listing.entries) {
         if (state.stopped) break;
+        const StringView name = listing.name(entry);
         FileKind kind = entry.kind;
         if (kind == FileKind::Unknown) {
-            const Expected<FileStat, Error> found = dir.lstat(entry.name);
+            const Expected<FileStat, Error> found = dir.lstat(name);
             if (!found) {
                 if (found.error().is(Condition::NotFound)) continue;
                 return Unexpected(found.error());
@@ -118,15 +132,15 @@ Expected<void, Error> walk_children(Dir& dir, WalkState& state) {
             kind = found->kind;
         }
         state.path->push_back(PATH_SEPARATOR);
-        state.path->append(entry.name);
+        state.path->append(name);
         ++state.count;
         const WalkAction action = state.fn(PathView(*state.path), kind);
         if (action == WalkAction::Stop) {
             state.stopped = true;
         } else if (kind == FileKind::Directory &&
                    action != WalkAction::SkipDir) {
-            Expected<Dir, Error> child = open_dir_nofollow(
-                dir.fd(), entry.name, StringView(*state.path));
+            Expected<Dir, Error> child =
+                open_dir_nofollow(dir.fd(), name, StringView(*state.path));
             if (!child) return Unexpected(child.error());
             const Expected<void, Error> below = walk_children(*child, state);
             if (!below) return below;
@@ -139,16 +153,17 @@ Expected<void, Error> walk_children(Dir& dir, WalkState& state) {
 /// Removes everything below dir by name relative to the held descriptor, so a
 /// subdirectory swapped for a symlink during the run is never followed.
 Expected<std::uint64_t, Error> remove_children(Dir& dir, String& shown) {
-    Vector<NamedEntry> entries;
+    Listing listing;
     const Expected<void, Error> listed =
-        list_entries(dir, StringView(shown), entries);
+        list_entries(dir, StringView(shown), listing);
     if (!listed) return Unexpected(listed.error());
     std::uint64_t count = 0;
     const std::size_t parent_size = shown.size();
-    for (const NamedEntry& entry : entries) {
+    for (const NamedEntry& entry : listing.entries) {
+        const StringView name = listing.name(entry);
         shown.push_back(PATH_SEPARATOR);
-        shown.append(entry.name);
-        const PathCString relative{StringView(entry.name)};
+        shown.append(name);
+        const PathCString relative{name};
         struct stat info;
         if (::fstatat(dir.fd(), relative.c_str(), &info, AT_SYMLINK_NOFOLLOW) !=
             0) {
@@ -161,7 +176,7 @@ Expected<std::uint64_t, Error> remove_children(Dir& dir, String& shown) {
         }
         if (S_ISDIR(info.st_mode)) {
             Expected<Dir, Error> child =
-                open_dir_nofollow(dir.fd(), entry.name, StringView(shown));
+                open_dir_nofollow(dir.fd(), name, StringView(shown));
             if (!child) return Unexpected(child.error());
             const Expected<std::uint64_t, Error> below =
                 remove_children(*child, shown);
@@ -488,15 +503,13 @@ Expected<void, Error> create_symlink(PathView target, PathView link) {
 
 Expected<Path, Error> absolute(PathView path) {
     if (path_detail::is_absolute(path.str(), HOST_PATH_STYLE)) {
-        return Path(path.str());
+        return Path(path);
     }
     char cwd[PATH_MAX];
     if (::getcwd(cwd, sizeof cwd) == nullptr) {
         return Unexpected(errno_error(errno, "getcwd"));
     }
-    Path joined(cwd);
-    joined /= path.str();
-    return joined;
+    return PathView(StringView(cwd)) / path.str();
 }
 
 Expected<Path, Error> canonical(PathView path) {

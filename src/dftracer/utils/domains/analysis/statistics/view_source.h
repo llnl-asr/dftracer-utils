@@ -2,7 +2,7 @@
 #ifndef DFTRACER_UTILS_DOMAINS_ANALYSIS_STATISTICS_VIEW_SOURCE_H
 #define DFTRACER_UTILS_DOMAINS_ANALYSIS_STATISTICS_VIEW_SOURCE_H
 
-#include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/views/view.h>
 
@@ -16,7 +16,7 @@ namespace dftracer::utils::domains::analysis::statistics {
 template <class Derived>
 class ViewSource {
    public:
-    static Derived from_file(dstd::String file, dstd::String index = "") {
+    static Derived from_file(dstd::Path file, dstd::Path index = {}) {
         Derived s;
         s.file_ = std::move(file);
         s.index_ = std::move(index);
@@ -36,7 +36,7 @@ class ViewSource {
     }
 
    private:
-    dstd::String file_, index_;
+    dstd::Path file_, index_;
     dstd::Vector<trace::views::ViewFile> files_;
     bool multi_ = false;
 };

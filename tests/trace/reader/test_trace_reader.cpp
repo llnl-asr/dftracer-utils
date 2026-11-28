@@ -187,31 +187,28 @@ namespace {
 /// The result goes in its own directory: a gzip trace sitting directly in
 /// the temp root would pick up any .dftindex another test left there and be
 /// read through an index that does not list it.
-dstd::String gzip_fixture(dstd::StringView plain_path) {
+dstd::Path gzip_fixture(dstd::PathView plain_path) {
     const dstd::Path dir = make_unique_test_path("trace_fixture");
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String gz_path(
-        (dir / (dstd::String(dstd::PathView(plain_path).filename()) + ".gz"))
-            .str());
-    REQUIRE(dftu_utils_test::compress_file_to_gzip(dstd::String(plain_path),
-                                                   gz_path));
+    const dstd::Path gz_path = dir / dstd::fmt<"{}.gz">(plain_path.filename());
+    REQUIRE(dftu_utils_test::compress_file_to_gzip(plain_path, gz_path));
     dstd::fs::remove(plain_path).discard();
     return gz_path;
 }
 
-dstd::String gzip_text(dstd::StringView tag, dstd::StringView content) {
+dstd::Path gzip_text(dstd::StringView tag, dstd::StringView content) {
     const dstd::Path dir = make_unique_test_path(tag);
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw((dir / "trace.pfw").str());
-    REQUIRE(dstd::fs::write_file(dstd::PathView(pfw), content).has_value());
+    const dstd::Path pfw = dir / "trace.pfw";
+    REQUIRE(dstd::fs::write_file(pfw, content).has_value());
     return gzip_fixture(pfw);
 }
 
-dstd::String gzip_lines(dstd::StringView tag,
-                        dstd::Span<const dstd::String> lines, bool indexed) {
+dstd::Path gzip_lines(dstd::StringView tag,
+                      dstd::Span<const dstd::String> lines, bool indexed) {
     dstd::String content;
     for (const auto& l : lines) content += l + "\n";
-    const dstd::String gz = gzip_text(tag, content);
+    const dstd::Path gz = gzip_text(tag, content);
     if (indexed) REQUIRE(dftu_utils_test::build_index(gz));
     return gz;
 }
@@ -248,38 +245,36 @@ dstd::String padded_events(dstd::StringView pad, int posix_before,
     return out;
 }
 
-dstd::String gzip_and_index(dstd::StringView pfw,
-                            std::size_t checkpoint_size = 0) {
-    dstd::String gz = dstd::String(pfw) + ".gz";
+dstd::Path gzip_and_index(dstd::PathView pfw, std::size_t checkpoint_size = 0) {
+    dstd::Path gz{dstd::fmt<"{}.gz">(pfw)};
     REQUIRE(dftu_utils_test::compress_file_to_gzip(pfw, gz));
     dstd::fs::remove(pfw).discard();
     REQUIRE(dftu_utils_test::build_index(gz, "", checkpoint_size));
     return gz;
 }
 
-dstd::String indexed_events_gz(const TestEnvironment& env,
-                               dstd::StringView stem, int read_count,
-                               int train_count, int train_pid) {
-    dstd::String pfw = env.dir() + "/" + dstd::String(stem) + ".pfw";
+dstd::Path indexed_events_gz(const TestEnvironment& env, dstd::StringView stem,
+                             int read_count, int train_count, int train_pid) {
+    dstd::Path pfw = env.dir() / (dstd::String(stem) + ".pfw");
     dstd::String out;
     append_plain_events(out, read_count, train_count, train_pid);
-    dstd::fs::write_file(dstd::PathView(pfw), out).discard();
-    return gzip_and_index(pfw);
+    dstd::fs::write_file(pfw, out).discard();
+    return gzip_and_index(pfw.str());
 }
 
 struct GzTrace {
-    dstd::String gz_file;
+    dstd::Path gz_file;
     std::size_t uncompressed_size;
 };
 
 GzTrace gzip_trace(const dstd::Path& plain) {
     const std::size_t size = dstd::fs::file_size(plain).value();
-    return {gzip_fixture(dstd::String(plain.str())), size};
+    return {gzip_fixture(plain), size};
 }
 
 dstd::Vector<dstd::String> query_lines(const GzTrace& trace,
                                        dstd::StringView query) {
-    TraceReader reader({.file_path = dstd::String(trace.gz_file)});
+    TraceReader reader({.file_path = trace.gz_file});
     ReadConfig rc;
     rc.start_byte = 0;
     rc.end_byte = trace.uncompressed_size;
@@ -289,14 +284,14 @@ dstd::Vector<dstd::String> query_lines(const GzTrace& trace,
 
 struct DftTrace {
     TestEnvironment env;
-    dstd::String gz_file;
-    dstd::String index_dir;
-    dstd::String index_path;
+    dstd::Path gz_file;
+    dstd::Path index_dir;
+    dstd::Path index_path;
 
     explicit DftTrace(int lines)
         : env(lines),
-          gz_file(env.create_dft_test_gzip_file(lines)),
-          index_dir(env.dir()),
+          gz_file(dstd::String(env.create_dft_test_gzip_file(lines).str())),
+          index_dir(dstd::String(env.dir().str())),
           index_path(env.get_index_path(gz_file)) {}
 
     auto build_index() const {
@@ -308,12 +303,11 @@ struct DftTrace {
     }
 
     TraceReader plain_reader() const {
-        return TraceReader({.file_path = dstd::String(gz_file)});
+        return TraceReader({.file_path = gz_file});
     }
 
     TraceReader indexed_reader() const {
-        return TraceReader({.file_path = dstd::String(gz_file),
-                            .index_dir = dstd::String(index_dir)});
+        return TraceReader({.file_path = gz_file, .index_dir = index_dir});
     }
 };
 }  // namespace
@@ -361,7 +355,7 @@ TEST_SUITE("TraceReader") {
         DftTrace dft(100);
 
         auto indexer = dft.build_index();
-        const dstd::String root =
+        const dstd::Path root =
             determine_index_path(dft.gz_file, dft.index_dir);
         REQUIRE(dstd::fs::exists(root).value());
 
@@ -369,8 +363,7 @@ TEST_SUITE("TraceReader") {
         // readable.
         indexer.reset();
         dftracer::utils::trace::index::release_root(root);
-        const dstd::String store =
-            dftracer::utils::trace::index::store_dir(root);
+        const dstd::Path store = dftracer::utils::trace::index::store_dir(root);
         REQUIRE(dstd::fs::set_permissions(store, 0).has_value());
         auto restore = dstd::defer(
             [&store] { (void)dstd::fs::set_permissions(store, 0755); });
@@ -459,14 +452,14 @@ TEST_SUITE("TraceReader") {
     }
 
     TEST_CASE("Empty file path yields zero lines or an error item") {
-        TraceReader reader({.file_path = ""});
+        TraceReader reader({.file_path = dstd::Path()});
         auto counted = count_lines_until_error(reader.read_lines()).get();
         CHECK((!counted.has_value() || counted.value() == 0));
     }
 
     TEST_CASE("A file that is not gzip is an error item") {
         TestEnvironment env(10);
-        dstd::String plain = dstd::fmt<"{}/plain.pfw">(env.dir());
+        const dstd::Path plain = env.dir() / "plain.pfw";
         REQUIRE(
             dstd::fs::write_file(plain, "{\"name\":\"a\"}\n{\"name\":\"b\"}\n")
                 .has_value());
@@ -535,9 +528,9 @@ TEST_SUITE("TraceReader") {
             dstd::fmt_append<"{}\n">(out, third_line);
             dstd::fs::write_file(dstd::PathView(test_file), out).discard();
         }
-        auto gz_file = gzip_fixture(dstd::String(test_file.str()));
+        auto gz_file = gzip_fixture(test_file);
 
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        TraceReader reader({.file_path = gz_file});
 
         ReadConfig rc;
         rc.start_byte = 0;
@@ -563,9 +556,9 @@ TEST_SUITE("TraceReader") {
             out += "gamma\n";
             dstd::fs::write_file(dstd::PathView(test_file), out).discard();
         }
-        auto gz_file = gzip_fixture(dstd::String(test_file.str()));
+        auto gz_file = gzip_fixture(test_file);
 
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        TraceReader reader({.file_path = gz_file});
 
         ReadConfig rc;
         rc.start_byte = 2;
@@ -740,8 +733,8 @@ TEST_SUITE("TraceReader") {
                     "\n";
                 dstd::fs::write_file(dstd::PathView(test_file), out).discard();
             }
-            auto gz_file = gzip_fixture(dstd::String(test_file.str()));
-            TraceReader reader({.file_path = dstd::String(gz_file)});
+            auto gz_file = gzip_fixture(test_file);
+            TraceReader reader({.file_path = gz_file});
             CHECK(dftu_utils_test::ok(reader.read_time_metric().get()) ==
                   trace::TimeMetric::Ns);
             dstd::fs::remove(gz_file).discard();
@@ -827,9 +820,9 @@ TEST_SUITE("TraceReader") {
 
     TEST_CASE("Query with index filters events per-line") {
         TestEnvironment env(100);
-        dstd::String gz = indexed_events_gz(env, "multi_cat", 200, 200, 1);
+        dstd::Path gz = indexed_events_gz(env, "multi_cat", 200, 200, 1);
 
-        TraceReader reader({.file_path = dstd::String(gz)});
+        TraceReader reader({.file_path = gz});
         REQUIRE(reader.has_index());
 
         auto all = lines_read(reader);
@@ -856,9 +849,9 @@ TEST_SUITE("TraceReader") {
 
     TEST_CASE("Query file-level skip for raw bytes") {
         TestEnvironment env(100);
-        dstd::String gz = indexed_events_gz(env, "raw_skip", 100, 0, 1);
+        dstd::Path gz = indexed_events_gz(env, "raw_skip", 100, 0, 1);
 
-        TraceReader reader({.file_path = dstd::String(gz)});
+        TraceReader reader({.file_path = gz});
         REQUIRE(reader.has_index());
 
         auto all_bytes = raw_bytes_read(reader);
@@ -879,7 +872,7 @@ TEST_SUITE("TraceReader") {
 
     TEST_CASE("Chunk pruning skips non-matching checkpoints") {
         TestEnvironment env(100);
-        dstd::String pfw = env.dir() + "/multi_ckpt.pfw";
+        dstd::Path pfw = env.dir() / "multi_ckpt.pfw";
         constexpr int POSIX_BEFORE = 100;
         constexpr int COMPUTE_COUNT = 5;
         constexpr int POSIX_AFTER = 100;
@@ -891,12 +884,11 @@ TEST_SUITE("TraceReader") {
         {
             dstd::String out =
                 padded_events(pad, POSIX_BEFORE, COMPUTE_COUNT, POSIX_AFTER);
-            dstd::fs::write_file(dstd::PathView(pfw), out).discard();
+            dstd::fs::write_file(pfw, out).discard();
         }
-        dstd::String gz = gzip_and_index(pfw, 32 * 1024);
+        dstd::Path gz = gzip_and_index(pfw.str(), 32 * 1024);
 
-        TraceReader reader(
-            {.file_path = dstd::String(gz), .checkpoint_size = 32 * 1024});
+        TraceReader reader({.file_path = gz, .checkpoint_size = 32 * 1024});
         REQUIRE(reader.has_index());
 
         auto all = lines_read(reader);
@@ -990,16 +982,16 @@ TEST_SUITE("TraceReader::read_json") {
 
     TEST_CASE("read_json matches read_lines query count") {
         TestEnvironment env(100);
-        dstd::String pfw = env.dir() + "/json_vs_lines.pfw";
+        dstd::Path pfw = env.dir() / "json_vs_lines.pfw";
         {
             dstd::String out;
             append_plain_events(out, 100, 50, 2);
-            dstd::fs::write_file(dstd::PathView(pfw), out).discard();
+            dstd::fs::write_file(pfw, out).discard();
         }
 
-        auto gz = gzip_fixture(pfw);
+        auto gz = gzip_fixture(pfw.str());
 
-        TraceReader reader({.file_path = dstd::String(gz)});
+        TraceReader reader({.file_path = gz});
 
         ReadConfig rc;
         rc.query = R"(cat == "POSIX")";
@@ -1013,16 +1005,15 @@ TEST_SUITE("TraceReader::read_json") {
 
     TEST_CASE("read_json works with index and chunk pruning") {
         TestEnvironment env(100);
-        dstd::String pfw = env.dir() + "/json_indexed.pfw";
+        dstd::Path pfw = env.dir() / "json_indexed.pfw";
         dstd::String pad(400, 'x');
         {
             dstd::String out = padded_events(pad, 100, 5, 100);
-            dstd::fs::write_file(dstd::PathView(pfw), out).discard();
+            dstd::fs::write_file(pfw, out).discard();
         }
-        dstd::String gz = gzip_and_index(pfw, 32 * 1024);
+        dstd::Path gz = gzip_and_index(pfw.str(), 32 * 1024);
 
-        TraceReader reader(
-            {.file_path = dstd::String(gz), .checkpoint_size = 32 * 1024});
+        TraceReader reader({.file_path = gz, .checkpoint_size = 32 * 1024});
         REQUIRE(reader.has_index());
 
         ReadConfig rc;
@@ -1055,9 +1046,9 @@ TEST_SUITE("TraceReader::read_json") {
                 .discard();
         }
 
-        auto gz_file = gzip_fixture(dstd::String(test_file.str()));
+        auto gz_file = gzip_fixture(test_file);
 
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        TraceReader reader({.file_path = gz_file});
         auto events = json_events_read(reader);
         REQUIRE(events.size() == 1);
         CHECK(events[0].name == "read");
@@ -1074,7 +1065,7 @@ namespace {
 // an index. Returns the line count the reader keeps.
 std::size_t read_kept(dstd::Span<const dstd::String> lines,
                       dstd::StringView query, bool indexed) {
-    const dstd::String gz = gzip_lines("malformed_reader", lines, indexed);
+    const dstd::Path gz = gzip_lines("malformed_reader", lines, indexed);
     TraceReader reader({.file_path = gz});
     REQUIRE(reader.has_index() == indexed);
     ReadConfig rc;
@@ -1248,7 +1239,7 @@ static CoroTask<dstd::Vector<dstd::String>> collect_json_text(
 }
 
 struct WindowFixture {
-    dstd::String gz;
+    dstd::Path gz;
     dstd::Vector<dstd::String> lines;
     dstd::Vector<std::size_t> starts;
     std::size_t total = 0;
@@ -1337,7 +1328,7 @@ TEST_SUITE("TraceReader byte windows") {
         const std::size_t checkpoint = 64 * 1024;
         const WindowFixture f = window_fixture(30, checkpoint);
         const auto indexer = dftu_utils_test::create_indexer(
-            f.gz, determine_index_path(f.gz, ""), checkpoint, false);
+            f.gz, determine_index_path(f.gz), checkpoint, false);
         REQUIRE(indexer != nullptr);
         std::size_t mid_line_pieces = 0;
         dstd::Vector<std::size_t> cuts;
@@ -1380,8 +1371,7 @@ static CoroTask<void> collect_odd_json(AsyncGenerator<JsonLine> gen,
     }
 }
 
-dstd::String write_odd_trace(dstd::Span<const dstd::String> lines,
-                             bool indexed) {
+dstd::Path write_odd_trace(dstd::Span<const dstd::String> lines, bool indexed) {
     return gzip_lines("odd_reader", lines, indexed);
 }
 
@@ -1429,7 +1419,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                          << " expression=" << expression);
                     const dstd::Vector<dstd::String> lines = {
                         odd.line, odd.is_string ? next_string_line : next_line};
-                    const dstd::String gz = write_odd_trace(lines, indexed);
+                    const dstd::Path gz = write_odd_trace(lines, indexed);
                     TraceReader reader({.file_path = gz});
                     REQUIRE(reader.has_index() == indexed);
 
@@ -1482,7 +1472,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                     const dstd::Vector<dstd::String> lines = {
                         dstd::fmt<"{\"name\":\"read\",\"x\":{}}">(digits),
                         R"({"name":"read","x":2})"};
-                    const dstd::String gz = write_odd_trace(lines, indexed);
+                    const dstd::Path gz = write_odd_trace(lines, indexed);
                     TraceReader reader({.file_path = gz});
                     ReadConfig rc;
                     rc.query = query;
@@ -1527,7 +1517,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                         lines.push_back(good);
                         if (place == Place::Last) lines.push_back(bad.line);
                         const std::size_t at = static_cast<std::size_t>(place);
-                        const dstd::String gz = write_odd_trace(lines, indexed);
+                        const dstd::Path gz = write_odd_trace(lines, indexed);
                         TraceReader reader({.file_path = gz});
                         ReadConfig rc;
                         rc.query = query;
@@ -1569,7 +1559,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                 INFO(drop.line << " indexed=" << indexed);
                 const dstd::Vector<dstd::String> lines = {good, drop.line,
                                                           good};
-                const dstd::String gz = write_odd_trace(lines, indexed);
+                const dstd::Path gz = write_odd_trace(lines, indexed);
                 ReadConfig rc;
                 rc.query = R"(x != "zzz" or name == "read")";
                 {
@@ -1622,7 +1612,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                         lines.push_back(good);
                         if (place == Place::Last || place == Place::Each)
                             add_bad();
-                        const dstd::String gz = write_odd_trace(lines, indexed);
+                        const dstd::Path gz = write_odd_trace(lines, indexed);
                         ReadConfig rc;
                         rc.query = query;
                         {
@@ -1652,7 +1642,7 @@ TEST_SUITE("TraceReader valid but odd values") {
             const dstd::Vector<dstd::String> lines = {
                 "[",   R"({"name":"read","x":1},)", "",
                 "   ", R"({"name":"read","x":2})",  "]"};
-            const dstd::String gz = write_odd_trace(lines, indexed);
+            const dstd::Path gz = write_odd_trace(lines, indexed);
             TraceReader reader({.file_path = gz});
             ReadConfig rc;
             (void)count_json_lines(
@@ -1671,7 +1661,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                  {R"(x != "ok" and name == "read")",
                   R"(lower(name) == "read" and x != "ok")"}) {
                 INFO("indexed=" << indexed << " " << dstd::String(query));
-                const dstd::String gz = write_odd_trace(lines, indexed);
+                const dstd::Path gz = write_odd_trace(lines, indexed);
                 ReadConfig rc;
                 rc.query = query;
                 {
@@ -1695,7 +1685,7 @@ TEST_SUITE("TraceReader valid but odd values") {
             for (const bool indexed : {false, true}) {
                 INFO(bad.line << " indexed=" << indexed);
                 const dstd::Vector<dstd::String> lines = {good, bad.line, good};
-                const dstd::String gz = write_odd_trace(lines, indexed);
+                const dstd::Path gz = write_odd_trace(lines, indexed);
                 ReadConfig rc;
                 {
                     TraceReader reader({.file_path = gz});
@@ -1712,7 +1702,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                                                   "tru", R"({"name":"c"})"};
         for (const bool indexed : {false, true}) {
             CAPTURE(indexed);
-            const dstd::String gz = write_odd_trace(lines, indexed);
+            const dstd::Path gz = write_odd_trace(lines, indexed);
             TraceReader reader({.file_path = gz});
             const auto events = json_events_read(reader);
             REQUIRE(events.size() == lines.size());
@@ -1738,7 +1728,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                     INFO(shape << " indexed=" << indexed << " " << query);
                     const dstd::Vector<dstd::String> lines = {
                         shape, R"({"name":"read","x":0})"};
-                    const dstd::String gz = write_odd_trace(lines, indexed);
+                    const dstd::Path gz = write_odd_trace(lines, indexed);
                     TraceReader reader({.file_path = gz});
                     ReadConfig rc;
                     rc.query = query;
@@ -1761,7 +1751,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                 const dstd::Vector<dstd::String> lines = {
                     dstd::fmt<"{\"name\":\"read\",\"x\":{},\"y\":1}">(bad),
                     R"({"name":"read","x":2,"y":1})"};
-                const dstd::String gz = write_odd_trace(lines, indexed);
+                const dstd::Path gz = write_odd_trace(lines, indexed);
                 TraceReader reader({.file_path = gz});
                 ReadConfig rc;
                 rc.query = R"(x == 1 or name == "read")";

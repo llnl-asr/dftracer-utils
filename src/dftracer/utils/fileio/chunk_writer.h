@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/gzip_line_writer.h>
@@ -17,7 +18,7 @@
 namespace dftracer::utils::fileio {
 
 struct ChunkWriterConfig {
-    dstd::String output_dir;
+    dstd::Path output_dir;
     dstd::String base_name;
     std::size_t chunk_size_bytes = 256 * 1024 * 1024;
     /// Uncompressed bytes per gzip member; members end at line boundaries.
@@ -35,13 +36,13 @@ struct ChunkWriterConfig {
     std::uint64_t memory_budget = 0;
 
     /// Called once per finished chunk file. Must not throw.
-    using ChunkRotationCallback = dstd::Function<void(
-        std::size_t chunk_index, dstd::StringView chunk_path,
-        std::size_t event_count, std::size_t byte_count)>;
+    using ChunkRotationCallback =
+        dstd::Function<void(std::size_t chunk_index, dstd::PathView chunk_path,
+                            std::size_t event_count, std::size_t byte_count)>;
     ChunkRotationCallback on_chunk_complete;
 
-    ChunkWriterConfig& with_output_dir(dstd::StringView dir) {
-        output_dir = dir;
+    ChunkWriterConfig& with_output_dir(dstd::Path dir) {
+        output_dir = std::move(dir);
         return *this;
     }
     ChunkWriterConfig& with_member_size(std::size_t bytes) {
@@ -59,7 +60,7 @@ struct ChunkWriterConfig {
 };
 
 struct ChunkInfo {
-    dstd::String path;
+    dstd::Path path;
     std::size_t bytes_written = 0;
     std::size_t events_written = 0;
     int chunk_index = 0;

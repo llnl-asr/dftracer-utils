@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -52,22 +53,22 @@ struct ScopedEnv {
 
 // `lines` as an indexed NDJSON trace; `member_bytes` > 0 frames it into
 // gzip members of about that size, so the index holds several chunks.
-dstd::String write_records(TestEnvironment& env, dstd::StringView name,
-                           dstd::Vector<dstd::String> lines,
-                           std::size_t member_bytes = 0,
-                           std::size_t checkpoint_size = 0,
-                           dstd::Vector<dstd::String> extensions = {}) {
-    const dstd::String plain = env.dir() + "/" + dstd::String(name) + ".ndjson";
+dstd::Path write_records(TestEnvironment& env, dstd::StringView name,
+                         dstd::Vector<dstd::String> lines,
+                         std::size_t member_bytes = 0,
+                         std::size_t checkpoint_size = 0,
+                         dstd::Vector<dstd::String> extensions = {}) {
+    const dstd::Path plain = env.dir() / (dstd::String(name) + ".ndjson");
     {
         dftu_utils_test::FileOut o(plain);
         for (const auto& l : lines) o << l << "\n";
     }
-    const dstd::String gz = plain + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
     if (member_bytes)
         REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(
             plain, gz, member_bytes));
     else
-        dftu_utils_test::compress_file_to_gzip(plain, gz);
+        dftu_utils_test::compress_file_to_gzip(plain.str(), gz);
     dstd::fs::remove(plain).discard();
     dftracer::utils::trace::index::IndexerOptions o;
     if (checkpoint_size) o.checkpoint_size = checkpoint_size;
@@ -78,7 +79,7 @@ dstd::String write_records(TestEnvironment& env, dstd::StringView name,
     }
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}, o))
+                                {dstd::String(gz.str())}, o))
             .build());
     return gz;
 }
@@ -138,7 +139,7 @@ dstd::Vector<dstd::String> runs_and_events() {
 TEST_SUITE("View duql joins") {
     TEST_CASE("a let reads data unless it says from all") {
         TestEnvironment env(10);
-        const dstd::String pfw = env.dir() + "/meta.pfw";
+        const dstd::Path pfw = env.dir() / "meta.pfw";
         {
             dftu_utils_test::FileOut o(pfw);
             for (int i = 0; i < 3; ++i)
@@ -148,7 +149,7 @@ TEST_SUITE("View duql joins") {
                 o << R"({"ph":4,"name":"FH","pid":1,"tid":1,"args":{"name":"/f)"
                   << i << R"(","value":")" << i << R"("}})" << "\n";
         }
-        const dstd::String gz = test_view_common::gzip_pfw(pfw);
+        const dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
         const View v = view_of(gz);
         const auto f = flat_frame(v.duql(
             R"(let fh = from all | where ph == 4 and name == "FH"; from fh | agg { n = count() })"));
@@ -167,7 +168,7 @@ TEST_SUITE("View duql joins") {
         for (const auto& outer : outers) {
             CAPTURE(outer);
             TestEnvironment env(10);
-            const dstd::String pfw = env.dir() + "/fresh.pfw";
+            const dstd::Path pfw = env.dir() / "fresh.pfw";
             double sum[2] = {0, 0};
             int cnt[2] = {0, 0};
             dstd::Vector<int> name_of;
@@ -186,10 +187,8 @@ TEST_SUITE("View duql joins") {
                       << i << R"(,"dur":)" << dur << R"(,"args":{}})" << "\n";
                 }
             }
-            const dstd::String gz = test_view_common::gzip_pfw(pfw);
-            REQUIRE_FALSE(
-                dstd::fs::exists(dstd::String(determine_index_path(gz, "")))
-                    .value());
+            const dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+            REQUIRE_FALSE(dstd::fs::exists(determine_index_path(gz)).value());
             dstd::Vector<dstd::String> want;
             for (int i = 0; i < 60; ++i) {
                 const auto k = static_cast<std::size_t>(name_of[i]);
@@ -733,7 +732,7 @@ TEST_SUITE("View duql joins") {
         dstd::Vector<dstd::String> want;
         for (const std::size_t checkpoint :
              {std::size_t{2048}, std::size_t{65536}}) {
-            const dstd::String gz =
+            const dstd::Path gz =
                 write_records(env, "b" + dstd::to_string(checkpoint), d.lines,
                               4096, checkpoint);
             for (const char* where :
@@ -851,7 +850,7 @@ TEST_SUITE("View duql joins") {
         const OverlapData d = overlap_data(200, 60, 3);
         for (const std::size_t checkpoint :
              {std::size_t{2048}, std::size_t{65536}}) {
-            const dstd::String gz =
+            const dstd::Path gz =
                 write_records(env, "o" + dstd::to_string(checkpoint), d.lines,
                               4096, checkpoint);
             for (const char* where :
@@ -916,28 +915,31 @@ TEST_SUITE("View duql joins") {
 
     TEST_CASE("union and from a, b") {
         TestEnvironment env(10);
-        const dstd::String a = write_records(
+        const dstd::Path a = write_records(
             env, "ua", {R"({"x":1,"y":"p"})", R"({"x":2,"y":"q"})"});
-        const dstd::String b =
+        const dstd::Path b =
             write_records(env, "ub", {R"({"x":2.5,"z":true})"});
-        const auto n = flat_frame(view_of(a).duql("union (from \"" + b +
+        const auto n = flat_frame(view_of(a).duql("union (from \"" +
+                                                  dstd::String(b.str()) +
                                                   "\") | agg { n = count() }"));
         CHECK(bnum(n, 0, "n") == 3);
-        const auto u = flat_frame(view_of(a).duql(
-            "select x, y | union (from \"" + b + "\" | select x, z)"));
+        const auto u = flat_frame(
+            view_of(a).duql("select x, y | union (from \"" +
+                            dstd::String(b.str()) + "\" | select x, z)"));
         CHECK(dstd::to_strings(u.names) ==
               dstd::Vector<dstd::String>{"x", "y", "z"});
         CHECK(column_texts(u, "x") ==
               dstd::Vector<dstd::String>{"1", "2", "2.500000"});
         CHECK(column_texts(u, "y") ==
               dstd::Vector<dstd::String>{"p", "q", "null"});
-        const auto both = flat_frame(
-            view_of(a).duql("let one = where x == 1; let two = from \"" + b +
-                            "\"; from one, two | select x"));
+        const auto both = flat_frame(view_of(a).duql(
+            "let one = where x == 1; let two = from \"" +
+            dstd::String(b.str()) + "\"; from one, two | select x"));
         CHECK(column_texts(both, "x") ==
               dstd::Vector<dstd::String>{"1", "2.500000"});
         CHECK(has(error_of([&] {
-                      return view_of(a).duql("select y | union (from \"" + b +
+                      return view_of(a).duql("select y | union (from \"" +
+                                             dstd::String(b.str()) +
                                              "\" | select y = z)");
                   }),
                   {"'y'", "union"}));
@@ -1084,7 +1086,7 @@ TEST_SUITE("View duql joins") {
     TEST_CASE("lookup sides are cached and invalidated by a re-index") {
         TestEnvironment env(10);
         auto lines = runs_and_events();
-        const dstd::String gz = write_records(env, "c", lines);
+        const dstd::Path gz = write_records(env, "c", lines);
         const dstd::String q =
             "let runs = where type == \"run\"; where type == \"ev\" and run "
             "-> runs.app == \"laghos\"";
@@ -1098,15 +1100,15 @@ TEST_SUITE("View duql joins") {
 
         lines.push_back(R"({"type":"run","run":3,"app":"laghos"})");
         dstd::fs::remove(gz).has_value();
-        const dstd::String again = write_records(env, "c", lines);
+        const dstd::Path again = write_records(env, "c", lines);
         REQUIRE(again == gz);
         CHECK(has(dftu_utils_test::ok(view_of(gz).explain_duql(q)),
                   {"not cached"}));
         CHECK(column_texts(flat_frame(view_of(gz).duql(q)), "i") ==
               dstd::Vector<dstd::String>{"0", "2", "3", "5", "6", "8"});
 
-        const dstd::String cache(dftracer::utils::trace::index::lookups_dir(
-            dstd::String(determine_index_path(gz, ""))));
+        const dstd::Path cache = dftracer::utils::trace::index::lookups_dir(
+            determine_index_path(gz));
         REQUIRE(dstd::fs::exists(cache).value());
         dstd::fs::remove_all(cache).has_value();
         CHECK(column_texts(flat_frame(view_of(gz).duql(q)), "i") ==
@@ -1142,11 +1144,11 @@ TEST_SUITE("View duql joins") {
         for (const std::size_t checkpoint :
              {std::size_t{2048}, std::size_t{65536}}) {
             CAPTURE(checkpoint);
-            const dstd::String gz =
+            const dstd::Path gz =
                 write_records(env, "d" + dstd::to_string(checkpoint), lines,
                               4096, checkpoint);
-            const dstd::String cache(dftracer::utils::trace::index::lookups_dir(
-                dstd::String(determine_index_path(gz, ""))));
+            const dstd::Path cache = dftracer::utils::trace::index::lookups_dir(
+                determine_index_path(gz));
             for (int pass = 0; pass < 3; ++pass) {
                 CAPTURE(pass);
                 if (pass == 2) dstd::fs::remove_all(cache).has_value();
@@ -1653,7 +1655,7 @@ TEST_SUITE("View duql joins") {
                                   Config{2048, 0, "(i >= 0) or false"},
                                   Config{65536, 1024, "(i >= 0) or false"},
                                   Config{65536, 0, "i >= 0"}}) {
-            const dstd::String gz =
+            const dstd::Path gz =
                 write_records(env, "cs" + dstd::to_string(cfg.checkpoint),
                               d.lines, 4096, cfg.checkpoint);
             const View v = cfg.budget ? view_of(gz).memory_budget(cfg.budget)

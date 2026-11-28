@@ -73,8 +73,7 @@ coro::CoroTask<void> wait_for(std::chrono::microseconds wait) {
 
 ReplayEngine::ReplayEngine(ReplayConfig config) : config_(std::move(config)) {}
 
-ReplayEngine::ReplayEngine(dstd::StringView /* trace_file */,
-                           ReplayConfig config)
+ReplayEngine::ReplayEngine(dstd::PathView /* trace_file */, ReplayConfig config)
     : config_(std::move(config)) {}
 
 ReplayEngine::~ReplayEngine() = default;
@@ -90,7 +89,7 @@ ReplayEngine::Lane ReplayEngine::make_lane() const {
 }
 
 coro::AsyncGenerator<dstd::Result<Trace>> ReplayEngine::stream_traces(
-    dstd::String file) {
+    dstd::Path file) {
     using trace::reader::ReadConfig;
     using trace::reader::TraceReader;
     using trace::reader::TraceReaderConfig;
@@ -119,7 +118,7 @@ coro::AsyncGenerator<dstd::Result<Trace>> ReplayEngine::stream_traces(
 }
 
 coro::CoroTask<dstd::Result<void>> ReplayEngine::replay_file(
-    dstd::String file, Lane& lane, std::size_t channel_capacity) {
+    dstd::Path file, Lane& lane, std::size_t channel_capacity) {
     coro::Channel<Trace> ch_instance(channel_capacity);
     auto* channel = &ch_instance;
 
@@ -161,7 +160,7 @@ coro::CoroTask<dstd::Result<void>> ReplayEngine::replay_file(
 }
 
 coro::CoroTask<dstd::Result<void>> ReplayEngine::run_pipelined(
-    coro::Scope& scope, dstd::Vector<dstd::String> files, ReplayResult& result,
+    coro::Scope& scope, dstd::Vector<dstd::Path> files, ReplayResult& result,
     std::size_t channel_capacity) {
     admitted_.store(0, std::memory_order_relaxed);
     dstd::Vector<Lane> lanes(files.size());
@@ -205,8 +204,8 @@ namespace {
 // Sync drive used by the existing replay(file)/replay(vector) entry points.
 // Pipeline-driven callers use ReplayEngine::run_pipelined instead.
 template <typename OnEvent>
-coro::CoroTask<dstd::Result<void>> read_file_events(dstd::String trace_file,
-                                                    dstd::String index_file,
+coro::CoroTask<dstd::Result<void>> read_file_events(dstd::Path trace_file,
+                                                    dstd::Path index_file,
                                                     OnEvent on_event) {
     using trace::reader::ReadConfig;
     using trace::reader::TraceReader;
@@ -234,28 +233,27 @@ coro::CoroTask<dstd::Result<void>> read_file_events(dstd::String trace_file,
 
 }  // namespace
 
-ReplayResult ReplayEngine::replay(dstd::StringView trace_file,
-                                  dstd::StringView index_file) {
+ReplayResult ReplayEngine::replay(dstd::PathView trace_file,
+                                  dstd::PathView index_file) {
     admitted_.store(0, std::memory_order_relaxed);
     return replay_file_sync(trace_file, index_file);
 }
 
-ReplayResult ReplayEngine::replay_file_sync(dstd::StringView trace_file,
-                                            dstd::StringView index_file) {
+ReplayResult ReplayEngine::replay_file_sync(dstd::PathView trace_file,
+                                            dstd::PathView index_file) {
     Lane lane = make_lane();
 
-    DFTRACER_UTILS_LOG_DEBUG("Starting replay of file: {}", trace_file);
+    DFTRACER_UTILS_LOG_DEBUG("Starting replay of file: {}", trace_file.str());
 
     auto start_time = dstd::steady_now();
 
-    auto read =
-        read_file_events(dstd::String(trace_file), dstd::String(index_file),
-                         [this, &lane](json::JsonParser& parser) {
-                             Trace trace;
-                             if (parse_trace_json(parser, trace))
-                                 replay_one_trace(trace, lane);
-                         })
-            .get();
+    auto read = read_file_events(dstd::Path(trace_file), dstd::Path(index_file),
+                                 [this, &lane](json::JsonParser& parser) {
+                                     Trace trace;
+                                     if (parse_trace_json(parser, trace))
+                                         replay_one_trace(trace, lane);
+                                 })
+                    .get();
     if (!read) {
         lane.result.error_messages.push_back(
             dstd::fmt<"Replay stopped: {}">(read.error().format()));
@@ -274,12 +272,12 @@ ReplayResult ReplayEngine::replay_file_sync(dstd::StringView trace_file,
     return result;
 }
 
-ReplayResult ReplayEngine::replay(dstd::Span<const dstd::String> trace_files) {
+ReplayResult ReplayEngine::replay(dstd::Span<const dstd::Path> trace_files) {
     ReplayResult aggregated_result;
 
     admitted_.store(0, std::memory_order_relaxed);
     for (const auto& file : trace_files) {
-        aggregated_result.merge(replay_file_sync(file, ""));
+        aggregated_result.merge(replay_file_sync(file, {}));
     }
 
     return aggregated_result;
@@ -572,14 +570,14 @@ bool ReplayEngine::should_execute_trace(const Trace& trace) const {
 
 namespace {
 // Files under `dir` whose name ends with `pattern`'s suffix (e.g. "*.pfw.gz").
-dstd::Result<dstd::Vector<dstd::String>> glob_trace_files(
-    dstd::StringView dir, dstd::StringView pattern) {
+dstd::Result<dstd::Vector<dstd::Path>> glob_trace_files(
+    dstd::PathView dir, dstd::StringView pattern) {
     dstd::String suffix(pattern);
     if (auto star = suffix.find('*'); star != dstd::String::npos)
         suffix = suffix.substr(star + 1);
-    dstd::Vector<dstd::String> out;
-    auto walked = dstd::fs::walk(
-        dstd::PathView(dir), [&](dstd::PathView path, dstd::fs::FileKind kind) {
+    dstd::Vector<dstd::Path> out;
+    auto walked =
+        dstd::fs::walk(dir, [&](dstd::PathView path, dstd::fs::FileKind kind) {
             if (kind == dstd::fs::FileKind::Symlink) {
                 const auto target = dstd::fs::stat(path);
                 if (!target || target->kind != dstd::fs::FileKind::File) {
@@ -589,7 +587,8 @@ dstd::Result<dstd::Vector<dstd::String>> glob_trace_files(
                 return dstd::fs::WalkAction::Continue;
             }
             const dstd::StringView s = path.str();
-            if (suffix.empty() || s.ends_with(suffix)) out.emplace_back(s);
+            if (suffix.empty() || s.ends_with(suffix))
+                out.emplace_back(path.str());
             return dstd::fs::WalkAction::Continue;
         });
     if (!walked) return walked.error();
@@ -598,8 +597,8 @@ dstd::Result<dstd::Vector<dstd::String>> glob_trace_files(
 }
 }  // namespace
 
-ReplayResult ReplayEngine::replay_with_call_tree(
-    dstd::StringView trace_directory, dstd::StringView pattern) {
+ReplayResult ReplayEngine::replay_with_call_tree(dstd::PathView trace_directory,
+                                                 dstd::StringView pattern) {
     admitted_.store(0, std::memory_order_relaxed);
     Lane lane = make_lane();
     ReplayResult& result = lane.result;
@@ -610,20 +609,21 @@ ReplayResult ReplayEngine::replay_with_call_tree(
         if (!globbed) {
             result.error_messages.push_back(
                 dstd::fmt<"Cannot list trace directory {}: {}">(
-                    trace_directory, globbed.error().message()));
+                    trace_directory.str(), globbed.error().message()));
             return std::move(lane.result);
         }
-        dstd::Vector<dstd::String> files = std::move(*globbed);
+        dstd::Vector<dstd::Path> files = std::move(*globbed);
         if (files.empty()) {
             result.error_messages.push_back(
-                dstd::fmt<"No trace files in directory: {}">(trace_directory));
+                dstd::fmt<"No trace files in directory: {}">(
+                    trace_directory.str()));
             return std::move(lane.result);
         }
 
         // Read every event once.
         dstd::Vector<Trace> events;
         auto read_events = [&]() -> coro::CoroTask<dstd::Result<void>> {
-            for (const dstd::String& file : files) {
+            for (const dstd::Path& file : files) {
                 auto gen = stream_traces(file);
                 for (;;) {
                     auto opt = co_await gen.next();

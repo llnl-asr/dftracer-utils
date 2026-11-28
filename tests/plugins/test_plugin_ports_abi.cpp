@@ -251,10 +251,10 @@ dftu_status declare_receiver(dftu_ctx* ctx, const dftu_plugin_host* host) {
                                 DFTU_OVERFLOW_FAIL, 0, &ch);
 }
 
-dstd::String make_trace(dftu_utils_test::TestEnvironment& env, int n) {
-    dstd::String dir = env.dir() + "/ports";
+dstd::Path make_trace(dftu_utils_test::TestEnvironment& env, int n) {
+    dstd::Path dir = env.dir() / "ports";
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    dstd::String pfw = dir + "/trace.pfw";
+    dstd::Path pfw = dir / "trace.pfw";
     dstd::String lines;
     for (int i = 0; i < n; ++i) {
         dstd::fmt_append<
@@ -262,9 +262,9 @@ dstd::String make_trace(dftu_utils_test::TestEnvironment& env, int n) {
             "\"tid\":1,\"ts\":{},\"dur\":{}{}\n">(lines, (1000 + i * 100),
                                                   (10 + i), R"(,"args":{}})");
     }
-    dstd::fs::write_file(dstd::PathView(pfw), lines).discard();
-    dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
+    dstd::fs::write_file(pfw, lines).discard();
+    dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
     dstd::fs::remove(pfw).discard();
     return gz;
 }

@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -24,8 +25,8 @@ dstd::Result<const RecordSchema*> recorded_schema(const Snapshot& snapshot,
 
 /// A trace and the index that covers it.
 struct RowSetFile {
-    dstd::String trace;
-    dstd::String index;
+    dstd::Path trace;
+    dstd::Path index;
     /// An open `trace` the caller owns and keeps open, or null. A schema probe
     /// reads through it instead of opening the file.
     const dstd::File* file = nullptr;

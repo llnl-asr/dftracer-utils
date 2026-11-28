@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/plan/view_resolver.h>
@@ -109,11 +110,10 @@ const dftracer::utils::trace::index::plan::GroupResolver* ensure_resolver(
     if (columns.empty()) return nullptr;
     dstd::Vector<dftracer::utils::trace::index::plan::RowSetFile> files;
     for (const auto& f : plan.files) {
-        dstd::String index{dstd::StringView(f.index_path)};
+        dstd::Path index = f.index_path;
         if (index.empty())
-            index = trace::internal::determine_index_path(f.file_path, "");
-        files.push_back(
-            {dstd::String(dstd::StringView(f.file_path)), std::move(index)});
+            index = trace::internal::determine_index_path(f.file_path);
+        files.push_back({f.file_path, std::move(index)});
     }
     plan.resolver =
         dstd::make_shared<dftracer::utils::trace::index::plan::GroupResolver>(

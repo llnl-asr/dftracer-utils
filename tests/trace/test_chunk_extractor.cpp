@@ -3,6 +3,7 @@
 #include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -36,7 +37,7 @@ struct AdmittedRun {
     std::uint64_t peak_reserved = 0;
 };
 
-AdmittedRun run_admitted(dstd::CStringView file, dstd::CStringView out_dir,
+AdmittedRun run_admitted(dstd::PathView file, dstd::CStringView out_dir,
                          std::size_t groups, std::uint64_t total_bytes,
                          std::uint64_t reserve_bytes) {
     ExtractionAdmission admission(total_bytes, reserve_bytes, groups);
@@ -46,14 +47,15 @@ AdmittedRun run_admitted(dstd::CStringView file, dstd::CStringView out_dir,
         dstd::Vector<coro::CoroTask<ChunkExtractorUtilityOutput>> tasks;
         for (std::size_t i = 0; i < groups; ++i) {
             tasks.push_back(admitted_extract(
-                &admission, ChunkExtractorUtilityInput::from_files(
-                                static_cast<int>(i + 1), {dstd::String(file)})
-                                .with_output_dir(dstd::String(out_dir))
-                                .with_app_name("bounded")
-                                .with_compression(true)
-                                .with_member_size(64 * 1024)
-                                .with_chunk_size(128 * 1024)
-                                .with_memory_budget(reserve_bytes)));
+                &admission,
+                ChunkExtractorUtilityInput::from_files(static_cast<int>(i + 1),
+                                                       {dstd::Path(file)})
+                    .with_output_dir(dstd::Path(dstd::StringView(out_dir)))
+                    .with_app_name("bounded")
+                    .with_compression(true)
+                    .with_member_size(64 * 1024)
+                    .with_chunk_size(128 * 1024)
+                    .with_memory_budget(reserve_bytes)));
         }
         run.outputs = co_await coro::when_all(std::move(tasks));
     };
@@ -71,12 +73,11 @@ TEST_SUITE("ChunkExtractor") {
     TEST_CASE("ChunkExtractor - Basic extraction") {
         TestEnvironment env(100);
 
-        dstd::String test_file = env.create_dft_test_gzip_file(5);
+        dstd::Path test_file = env.create_dft_test_gzip_file(5);
 
-        auto input =
-            ChunkExtractorUtilityInput::from_files(0, {dstd::String(test_file)})
-                .with_output_dir(dstd::String(env.dir()))
-                .with_app_name("test");
+        auto input = ChunkExtractorUtilityInput::from_files(0, {test_file})
+                         .with_output_dir(env.dir())
+                         .with_app_name("test");
 
         ChunkExtractorUtility extractor;
         auto output = dftu_utils_test::ok(extractor(input).get());
@@ -90,17 +91,16 @@ TEST_SUITE("ChunkExtractor") {
     TEST_CASE("ChunkExtractor - Rolls over at the chunk size") {
         TestEnvironment env(100);
 
-        dstd::String test_file = env.create_dft_test_gzip_file(20000);
+        dstd::Path test_file = env.create_dft_test_gzip_file(20000);
 
         // A chunk ends at the first member end past its size, so small
         // members give several chunks.
-        auto input =
-            ChunkExtractorUtilityInput::from_files(1, {dstd::String(test_file)})
-                .with_output_dir(dstd::String(env.dir()))
-                .with_app_name("test")
-                .with_compression(true)
-                .with_member_size(64 * 1024)
-                .with_chunk_size(128 * 1024);
+        auto input = ChunkExtractorUtilityInput::from_files(1, {test_file})
+                         .with_output_dir(env.dir())
+                         .with_app_name("test")
+                         .with_compression(true)
+                         .with_member_size(64 * 1024)
+                         .with_chunk_size(128 * 1024);
 
         ChunkExtractorUtility extractor;
         auto output = dftu_utils_test::ok(extractor(input).get());
@@ -118,26 +118,23 @@ TEST_SUITE("ChunkExtractor") {
     TEST_CASE("ChunkExtractor - Reads files in order into one writer") {
         TestEnvironment env(100);
 
-        dstd::String first = env.create_dft_test_gzip_file(30);
-        dstd::String second = env.create_dft_test_gzip_file(40);
+        dstd::Path first = env.create_dft_test_gzip_file(30);
+        dstd::Path second = env.create_dft_test_gzip_file(40);
 
         ChunkExtractorUtility extractor;
         auto one = dftu_utils_test::ok(
-            extractor(
-                ChunkExtractorUtilityInput::from_files(0, {dstd::String(first)})
-                    .with_output_dir(dstd::String(env.dir()))
-                    .with_app_name("one"))
+            extractor(ChunkExtractorUtilityInput::from_files(0, {first})
+                          .with_output_dir(env.dir())
+                          .with_app_name("one"))
                 .get());
         auto two = dftu_utils_test::ok(
-            extractor(ChunkExtractorUtilityInput::from_files(
-                          0, {dstd::String(second)})
-                          .with_output_dir(dstd::String(env.dir()))
+            extractor(ChunkExtractorUtilityInput::from_files(0, {second})
+                          .with_output_dir(env.dir())
                           .with_app_name("two"))
                 .get());
         auto both = dftu_utils_test::ok(
-            extractor(ChunkExtractorUtilityInput::from_files(
-                          0, {dstd::String(first), dstd::String(second)})
-                          .with_output_dir(dstd::String(env.dir()))
+            extractor(ChunkExtractorUtilityInput::from_files(0, {first, second})
+                          .with_output_dir(env.dir())
                           .with_app_name("both"))
                 .get());
 
@@ -150,10 +147,10 @@ TEST_SUITE("ChunkExtractor") {
     TEST_CASE("ChunkExtractor - A missing file fails the group") {
         TestEnvironment env(100);
 
-        auto input = ChunkExtractorUtilityInput::from_files(
-                         0, {dstd::String(env.dir() + "/no")})
-                         .with_output_dir(dstd::String(env.dir()))
-                         .with_app_name("test");
+        auto input =
+            ChunkExtractorUtilityInput::from_files(0, {(env.dir() / "no")})
+                .with_output_dir(env.dir())
+                .with_app_name("test");
 
         ChunkExtractorUtility extractor;
         auto output = dftu_utils_test::ok(extractor(input).get());
@@ -165,16 +162,15 @@ TEST_SUITE("ChunkExtractor") {
     TEST_CASE("ChunkExtractor - A file that is not gzip fails the group") {
         TestEnvironment env(100);
 
-        const dstd::String plain = env.dir() + "/plain.pfw.gz";
+        const dstd::Path plain = env.dir() / "plain.pfw.gz";
         {
             dftu_utils_test::FileOut out(plain);
             out << "{\"name\":\"read\",\"cat\":\"POSIX\",\"ph\":1}\n";
         }
 
-        auto input =
-            ChunkExtractorUtilityInput::from_files(0, {dstd::String(plain)})
-                .with_output_dir(dstd::String(env.dir()))
-                .with_app_name("test");
+        auto input = ChunkExtractorUtilityInput::from_files(0, {plain})
+                         .with_output_dir(env.dir())
+                         .with_app_name("test");
 
         ChunkExtractorUtility extractor;
         auto output = dftu_utils_test::ok(extractor(input).get());
@@ -208,18 +204,18 @@ TEST_SUITE("ChunkExtractor") {
 
     TEST_CASE("ChunkExtractor - A small budget bounds the extractions held") {
         TestEnvironment env(100);
-        const dstd::String file = env.create_dft_test_gzip_file(20000);
+        const dstd::Path file = env.create_dft_test_gzip_file(20000);
 
         constexpr std::size_t GROUPS = 6;
         constexpr std::uint64_t RESERVE = 8 * 1024 * 1024;
 
-        const dstd::String loose_dir = env.dir() + "/loose";
-        const dstd::String tight_dir = env.dir() + "/tight";
+        const dstd::Path loose_dir = env.dir() / "loose";
+        const dstd::Path tight_dir = env.dir() / "tight";
         const auto loose =
             run_admitted(file, loose_dir, GROUPS, RESERVE * GROUPS, RESERVE);
         const auto tight =
             run_admitted(file, tight_dir, GROUPS, RESERVE * 2, RESERVE);
-        const auto single = run_admitted(file, env.dir() + "/single", GROUPS,
+        const auto single = run_admitted(file, env.dir() / "single", GROUPS,
                                          RESERVE / 2, RESERVE);
 
         CHECK(loose.peak_in_flight <= GROUPS);

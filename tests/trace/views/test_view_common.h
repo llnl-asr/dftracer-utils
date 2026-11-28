@@ -5,8 +5,10 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -40,10 +42,9 @@
 namespace test_view_common {
 
 // `pfw` compressed to `<pfw>.gz`, which replaces it.
-inline dftracer::utils::dstd::String gzip_pfw(
-    dftracer::utils::dstd::StringView pfw) {
-    dftracer::utils::dstd::String gz =
-        dftracer::utils::dstd::String(pfw) + ".gz";
+inline dftracer::utils::dstd::Path gzip_pfw(
+    dftracer::utils::dstd::PathView pfw) {
+    dftracer::utils::dstd::Path gz{dftracer::utils::dstd::fmt<"{}.gz">(pfw)};
     REQUIRE(dftu_utils_test::compress_file_to_gzip(pfw, gz));
     dftracer::utils::dstd::fs::remove(pfw).discard();
     return gz;
@@ -57,12 +58,12 @@ inline void append_gzip_member(dftracer::utils::dstd::Vector<std::uint8_t>& out,
 }
 
 // `pfw` compressed to `<pfw>.gz`, which replaces it, and indexed.
-inline dftracer::utils::dstd::String gzip_pfw_and_index(
-    dftracer::utils::dstd::StringView pfw) {
-    const dftracer::utils::dstd::String gz = gzip_pfw(pfw);
+inline dftracer::utils::dstd::Path gzip_pfw_and_index(
+    dftracer::utils::dstd::PathView pfw) {
+    const dftracer::utils::dstd::Path gz = gzip_pfw(pfw);
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dftracer::utils::dstd::String(gz)}))
+                                {dftracer::utils::dstd::String(gz.str())}))
             .build());
     return gz;
 }
@@ -146,9 +147,9 @@ void expect_refused(const T& what, dftracer::utils::dstd::StringView text,
 }
 
 // A trace mixing POSIX and STDIO events so filters have something to cut.
-inline dftracer::utils::dstd::String create_mixed_trace(
+inline dftracer::utils::dstd::Path create_mixed_trace(
     dftu_utils_test::TestEnvironment& env, int posix_n, int stdio_n) {
-    dftracer::utils::dstd::String pfw = env.dir() + "/mixed.pfw";
+    dftracer::utils::dstd::Path pfw = env.dir() / "mixed.pfw";
     dftu_utils_test::FileOut ofs(pfw);
     for (int i = 0; i < posix_n; ++i) {
         ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)"
@@ -168,9 +169,9 @@ inline dftracer::utils::dstd::String create_mixed_trace(
 // `member_bytes` each, so the scan must cross member boundaries. Each member's
 // last event straddles into the next member (content here, terminating newline
 // there), which is exactly the case that must not drop events.
-inline dftracer::utils::dstd::String create_multimember_trace(
+inline dftracer::utils::dstd::Path create_multimember_trace(
     dftu_utils_test::TestEnvironment& env, int n, std::size_t member_bytes) {
-    dftracer::utils::dstd::String pfw = env.dir() + "/mm.pfw";
+    dftracer::utils::dstd::Path pfw = env.dir() / "mm.pfw";
     dftu_utils_test::FileOut ofs(pfw);
     for (int i = 0; i < n; ++i) {
         ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)"
@@ -178,16 +179,16 @@ inline dftracer::utils::dstd::String create_multimember_trace(
             << "\n";
     }
     ofs.close();
-    dftracer::utils::dstd::String gz = pfw + ".gz";
+    dftracer::utils::dstd::Path gz{dftracer::utils::dstd::fmt<"{}.gz">(pfw)};
     dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, member_bytes);
     dftracer::utils::dstd::fs::remove(pfw).discard();
     return gz;
 }
 
 // A trace with ph=1 events plus ph=2 counter events (aggregator style).
-inline dftracer::utils::dstd::String create_trace_with_counters(
+inline dftracer::utils::dstd::Path create_trace_with_counters(
     dftu_utils_test::TestEnvironment& env) {
-    dftracer::utils::dstd::String pfw = env.dir() + "/ctr.pfw";
+    dftracer::utils::dstd::Path pfw = env.dir() / "ctr.pfw";
     dftu_utils_test::FileOut ofs(pfw);
     for (int i = 0; i < 10; ++i)
         ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)"
@@ -203,9 +204,9 @@ inline dftracer::utils::dstd::String create_trace_with_counters(
 
 // Many ph=2 counter events over two names (cpu, gpu), enough to span several
 // scan batches so a tiny memory budget forces multiple spills of each group.
-inline dftracer::utils::dstd::String create_bulk_counters(
+inline dftracer::utils::dstd::Path create_bulk_counters(
     dftu_utils_test::TestEnvironment& env, int n) {
-    dftracer::utils::dstd::String pfw = env.dir() + "/bulk.pfw";
+    dftracer::utils::dstd::Path pfw = env.dir() / "bulk.pfw";
     dftu_utils_test::FileOut ofs(pfw);
     for (int i = 0; i < n; ++i) {
         const char* nm = (i % 2 == 0) ? "cpu" : "gpu";
@@ -219,16 +220,15 @@ inline dftracer::utils::dstd::String create_bulk_counters(
 
 // A file of cpu counter events with the given user_pct readings (one per
 // event).
-inline dftracer::utils::dstd::String create_counter_file(
+inline dftracer::utils::dstd::Path create_counter_file(
     dftu_utils_test::TestEnvironment& env,
     dftracer::utils::dstd::StringView tag,
     dftracer::utils::dstd::Vector<int> user_pcts) {
     // Each shard gets its own dir so its index (keyed off the parent dir) does
     // not collide with the other shard's.
-    dftracer::utils::dstd::String dir = env.dir() + "/";
-    dir.append(tag);
+    const dftracer::utils::dstd::Path dir = env.dir() / tag;
     REQUIRE(dftracer::utils::dstd::fs::create_directories(dir).has_value());
-    dftracer::utils::dstd::String pfw = dir + "/ctr.pfw";
+    dftracer::utils::dstd::Path pfw = dir / "ctr.pfw";
     dftu_utils_test::FileOut ofs(pfw);
     int ts = 1000;
     for (int v : user_pcts) {
@@ -242,12 +242,11 @@ inline dftracer::utils::dstd::String create_counter_file(
 
 // A view over `gz` and the index next to it; a non-empty `schema` records it.
 inline dftracer::utils::trace::views::View view_of(
-    dftracer::utils::dstd::CStringView gz,
+    dftracer::utils::dstd::PathView gz,
     dftracer::utils::dstd::StringView schema = "") {
     auto v = dftracer::utils::trace::views::View::from_file(
-        dftracer::utils::dstd::String(gz),
-        dftracer::utils::dstd::String(dftracer::utils::dstd::String(
-            dftracer::utils::trace::internal::determine_index_path(gz, ""))));
+        dftracer::utils::dstd::Path(gz),
+        dftracer::utils::trace::internal::determine_index_path(gz));
     return schema.empty()
                ? v
                : v.record_schema(dftracer::utils::dstd::String(schema));
@@ -255,17 +254,16 @@ inline dftracer::utils::trace::views::View view_of(
 
 // Gzips `plain` into `<plain>.gz` over members of about `member_bytes`,
 // removes `plain`, builds the index of the gz and returns its path.
-inline dftracer::utils::dstd::String gzip_and_index(
-    dftracer::utils::dstd::CStringView plain, std::size_t member_bytes) {
-    const dftracer::utils::dstd::String gz =
-        dftracer::utils::dstd::String(plain) + ".gz";
+inline dftracer::utils::dstd::Path gzip_and_index(
+    dftracer::utils::dstd::PathView plain, std::size_t member_bytes) {
+    const dftracer::utils::dstd::Path gz{
+        dftracer::utils::dstd::fmt<"{}.gz">(plain)};
     REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
                                                                member_bytes));
     dftracer::utils::dstd::fs::remove(plain).discard();
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dftracer::utils::dstd::String(
-                                    dftracer::utils::dstd::StringView(gz))}))
+                                {dftracer::utils::dstd::String(gz.str())}))
             .build());
     return gz;
 }
@@ -292,11 +290,11 @@ struct StringSink : dftracer::utils::trace::views::ExportSink {
 
 // A view of `gz` whose index is built by a first pass over it.
 inline dftracer::utils::trace::views::View indexed_view(
-    dftracer::utils::dstd::StringView gz_path) {
+    dftracer::utils::dstd::PathView gz_path) {
     using dftracer::utils::trace::views::View;
-    const dftracer::utils::dstd::String gz(gz_path);
-    const dftracer::utils::dstd::String idx(
-        dftracer::utils::trace::internal::determine_index_path(gz, ""));
+    const dftracer::utils::dstd::Path gz{gz_path};
+    const dftracer::utils::dstd::Path idx =
+        dftracer::utils::trace::internal::determine_index_path(gz);
     {
         StringSink index_build;
         dftu_utils_test::ok(
@@ -493,17 +491,16 @@ sorted_row_keys(const dftracer::utils::dataframe::DataFrame& b) {
 // concern.
 struct SharedIndexedTrace {
     dftu_utils_test::TestEnvironment env{200};
-    dftracer::utils::dstd::String gz;
-    dftracer::utils::dstd::String idx;
+    dftracer::utils::dstd::Path gz;
+    dftracer::utils::dstd::Path idx;
     SharedIndexedTrace() {
         gz = create_mixed_trace(env, 30, 20);
-        idx = dftracer::utils::trace::internal::determine_index_path(gz, "");
+        idx = dftracer::utils::trace::internal::determine_index_path(gz);
         StringSink sink;
-        dftu_utils_test::ok(dftracer::utils::trace::views::View::from_file(
-                                dftracer::utils::dstd::String(gz),
-                                dftracer::utils::dstd::String(idx))
-                                .sink_json(sink)
-                                .get());
+        dftu_utils_test::ok(
+            dftracer::utils::trace::views::View::from_file(gz, idx)
+                .sink_json(sink)
+                .get());
     }
 };
 

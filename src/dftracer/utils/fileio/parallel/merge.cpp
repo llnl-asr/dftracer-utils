@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/parallel/merge.h>
@@ -56,7 +57,7 @@ coro::CoroTask<int> stream_shard_to_fd(int out_fd, dstd::CStringView shard) {
 }  // namespace
 
 coro::CoroTask<int> merge_shards(dstd::CStringView target,
-                                 dstd::Vector<dstd::String> shards) {
+                                 dstd::Vector<dstd::Path> shards) {
     if (shards.empty()) co_return 0;
 
     ssize_t out_fd = co_await ::dftracer::utils::runtime::io::open(
@@ -80,7 +81,7 @@ coro::CoroTask<int> merge_shards(dstd::CStringView target,
     co_await ::dftracer::utils::runtime::io::close(static_cast<int>(out_fd));
 
     for (const auto& shard : shards) {
-        dstd::fs::remove(dstd::PathView(shard)).discard();
+        dstd::fs::remove(shard).discard();
     }
     co_return 0;
 }

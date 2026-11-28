@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer_factory.h>
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
@@ -11,19 +12,18 @@
 namespace dftracer::utils::trace::index::gzip {
 
 dstd::Result<dstd::SharedPtr<CheckpointIndexer>>
-CheckpointIndexerFactory::try_create(dstd::CStringView archive_path,
-                                     dstd::CStringView index_path,
+CheckpointIndexerFactory::try_create(dstd::PathView archive_path,
+                                     dstd::PathView index_path,
                                      std::uint64_t checkpoint_size,
                                      bool force) {
-    common::ArchiveFormat format =
-        common::FormatDetector::detect(archive_path.view());
-    dstd::String final_idx_path =
-        index_path.empty() ? generate_index_path(archive_path, format)
-                           : dstd::String(index_path.view());
+    common::ArchiveFormat format = common::FormatDetector::detect(archive_path);
+    dstd::Path final_idx_path = index_path.empty()
+                                    ? generate_index_path(archive_path, format)
+                                    : dstd::Path(index_path);
 
     switch (format) {
         case common::ArchiveFormat::Gzip: {
-            dstd::String path(archive_path.view());
+            dstd::Path path(archive_path);
             auto checked = GzipIndexer::check_arguments(path, checkpoint_size);
             if (!checked) return checked.error();
             return dstd::SharedPtr<CheckpointIndexer>(
@@ -36,20 +36,20 @@ CheckpointIndexerFactory::try_create(dstd::CStringView archive_path,
         default:
             DFTRACER_UTILS_LOG_ERROR(
                 "Unsupported or unrecognized archive format for file: {}",
-                archive_path);
+                archive_path.str());
             return dstd::SharedPtr<CheckpointIndexer>();
     }
 }
 
 common::ArchiveFormat CheckpointIndexerFactory::detect_format(
-    dstd::CStringView archive_path) {
-    return common::FormatDetector::detect(archive_path.view());
+    dstd::PathView archive_path) {
+    return common::FormatDetector::detect(archive_path);
 }
 
-dstd::String CheckpointIndexerFactory::generate_index_path(
-    dstd::CStringView archive_path, common::ArchiveFormat format) {
+dstd::Path CheckpointIndexerFactory::generate_index_path(
+    dstd::PathView archive_path, common::ArchiveFormat format) {
     if (format == common::ArchiveFormat::Unknown) {
-        format = common::FormatDetector::detect(archive_path.view());
+        format = common::FormatDetector::detect(archive_path);
     }
 
     switch (format) {
@@ -60,7 +60,7 @@ dstd::String CheckpointIndexerFactory::generate_index_path(
         default:
             DFTRACER_UTILS_LOG_WARN(
                 "Unknown format for {}, using root-local .dftindex",
-                archive_path);
+                archive_path.str());
             return trace::internal::determine_index_path(archive_path, "");
     }
 }

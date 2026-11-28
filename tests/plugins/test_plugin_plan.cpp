@@ -200,11 +200,11 @@ struct Scratch : plugin_test::Scratch {
     Scratch() : plugin_test::Scratch("plan") {}
 };
 
-dstd::String write_rows(dstd::StringView dir, std::int64_t rows) {
+dstd::Path write_rows(dstd::PathView dir, std::int64_t rows) {
     dstd::String text = "SDKP\n";
     for (std::int64_t i = 1; i <= rows; ++i) text += dstd::to_string(i) + "\n";
-    const dstd::String path = dstd::String(dir) + "/a.sdkp";
-    REQUIRE(dstd::fs::write_file(dstd::PathView(path), text).has_value());
+    const dstd::Path path = dir / "a.sdkp";
+    REQUIRE(dstd::fs::write_file(path, text).has_value());
     return path;
 }
 
@@ -213,9 +213,9 @@ dstd::String write_rows(dstd::StringView dir, std::int64_t rows) {
 TEST_CASE("a file format plans once per scan and gives every chunk the token") {
     Scratch s;
     auto plugins = require_load_all({SDK_PLAN_PLUGIN_PATH});
-    const dstd::String path = write_rows(s.data, 5);
+    const dstd::Path path = write_rows(s.data, 5);
     const LazyFrame lf =
-        LazyFrame::scan_file(path, s.index).filter(id_above(2));
+        LazyFrame::scan_file(path.str(), s.index).filter(id_above(2));
     const dstd::String plan = lf.explain();
     CAPTURE(plan);
     CHECK(has(plan,

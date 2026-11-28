@@ -32,8 +32,8 @@ const char* op_of(int i) {
 
 // NDJSON records of no trace format: `op` cycles read/write/close, `lat` is
 // i % 50, `io.off` is i * 4096 and `name` cycles x0..x4.
-dstd::String write_ndjson(TestEnvironment& env, dstd::StringView name) {
-    const dstd::String plain = env.dir() + "/" + dstd::String(name) + ".ndjson";
+dstd::Path write_ndjson(TestEnvironment& env, dstd::StringView name) {
+    const dstd::Path plain = env.dir() / (dstd::String(name) + ".ndjson");
     {
         dftu_utils_test::FileOut out(plain);
         for (int i = 0; i < RECORDS; ++i)
@@ -163,13 +163,10 @@ TEST_SUITE("GenericView") {
         const auto dft = create_mixed_trace(env, 5, 5);
         dftu_utils_test::ok(
             dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(dft))}))
+                                    {dstd::String(dft.str())}))
                 .build());
         View v = View::from_files(
-            {{dstd::String(gz),
-              dstd::String(dstd::String(determine_index_path(gz, "")))},
-             {dstd::String(dft),
-              dstd::String(dstd::String(determine_index_path(dft, "")))}});
+            {{gz, determine_index_path(gz)}, {dft, determine_index_path(dft)}});
         const auto collected = v.collect().get();
         REQUIRE_FALSE(collected.has_value());
         const dstd::String what = collected.error().c_str();
@@ -196,13 +193,10 @@ TEST_SUITE("GenericView") {
         const auto dft = create_mixed_trace(env, 5, 5);
         dftu_utils_test::ok(
             dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(dft))}))
+                                    {dstd::String(dft.str())}))
                 .build());
         const View v = View::from_files(
-            {{dstd::String(gz),
-              dstd::String(dstd::String(determine_index_path(gz, "")))},
-             {dstd::String(dft),
-              dstd::String(dstd::String(determine_index_path(dft, "")))}});
+            {{gz, determine_index_path(gz)}, {dft, determine_index_path(dft)}});
         const View counted = v.group_by({GroupKey::field("name")})
                                  .agg({{AggOp::Count, "", "n"}});
         auto mixed = [](const auto& result) {
@@ -230,14 +224,14 @@ TEST_SUITE("GenericView") {
     TEST_CASE("from_directory finds JSON lines files") {
         TestEnvironment env(10);
         write_ndjson(env, "d");
-        View v = run(View::from_directory(dstd::String(env.dir())));
+        View v = run(View::from_directory(env.dir()));
         CHECK(dftu_utils_test::ok(v.collect().get()).num_rows() == RECORDS);
     }
 
     TEST_CASE("files without records take no vote") {
         TestEnvironment env(10);
         const auto dft = create_mixed_trace(env, 5, 5);
-        const dstd::Path dir(dstd::PathView(dft).parent().str());
+        const dstd::Path dir(dstd::PathView(dft).parent());
         dftu_utils_test::FileOut(dir / "rank_1.pfw.gz");
         {
             const dstd::String meta((dir / "rank_2.pfw").str());
@@ -250,10 +244,10 @@ TEST_SUITE("GenericView") {
         }
         // Unindexed, then indexed with each file's own detection.
         auto rows = [&] {
-            return dftu_utils_test::ok(run(View::from_directory(dstd::String(
-                                               dstd::String(dir.str()))))
-                                           .collect()
-                                           .get())
+            return dftu_utils_test::ok(
+                       run(View::from_directory(dstd::Path(dir)))
+                           .collect()
+                           .get())
                 .num_rows();
         };
         CHECK(rows() == 10);
@@ -265,19 +259,19 @@ TEST_SUITE("GenericView") {
         CHECK(rows() == 10);
 
         TestEnvironment empty_env(10);
-        dftu_utils_test::FileOut(empty_env.dir() + "/a.pfw.gz");
-        dftu_utils_test::FileOut(empty_env.dir() + "/b.pfw.gz");
-        View empty = run(View::from_directory(dstd::String(empty_env.dir())));
+        dftu_utils_test::FileOut(empty_env.dir() / "a.pfw.gz");
+        dftu_utils_test::FileOut(empty_env.dir() / "b.pfw.gz");
+        View empty = run(View::from_directory(empty_env.dir()));
         CHECK(dftu_utils_test::ok(empty.collect().get()).num_rows() == 0);
     }
 
     TEST_CASE(
         "from_directory reads a non-gzip .gz file as an error, not as empty") {
         TestEnvironment env(10);
-        dftu_utils_test::FileOut(env.dir() + "/plain.jsonl.gz")
+        dftu_utils_test::FileOut(env.dir() / "plain.jsonl.gz")
             << R"({"k":1})" << "\n";
         const auto collected =
-            run(View::from_directory(dstd::String(env.dir()))).collect().get();
+            run(View::from_directory(env.dir())).collect().get();
         REQUIRE_FALSE(collected.has_value());
         CAPTURE(dstd::String(collected.error().c_str()));
         CHECK(dstd::String(collected.error().c_str())

@@ -34,22 +34,21 @@ void clear_index_roots(IndexRoots& roots) {
 
 }  // namespace
 
-dstd::SharedPtr<IndexRoot> index_root(dstd::StringView index_path) {
+dstd::SharedPtr<IndexRoot> index_root(dstd::PathView index_path) {
     IndexRoots& known =
         dstd::singleton_cleared_at_shutdown<IndexRoots, clear_index_roots>();
     {
         const std::lock_guard<std::mutex> lock(known.guard);
         RootMap& spellings = held(known.by_spelling);
-        const auto it = spellings.find(index_path);
+        const auto it = spellings.find(index_path.str());
         if (it != spellings.end()) return it->second;
     }
-    const auto canonical =
-        dstd::fs::weakly_canonical(dstd::PathView(index_path));
+    const auto canonical = dstd::fs::weakly_canonical(index_path);
     const std::lock_guard<std::mutex> lock(known.guard);
-    auto& r = held(
-        known.roots)[canonical ? dstd::String(canonical->str()) : index_path];
+    auto& r = held(known.roots)[dstd::String(canonical ? canonical->str()
+                                                       : index_path.str())];
     if (!r) r = dstd::make_shared<IndexRoot>();
-    held(known.by_spelling)[index_path] = r;
+    held(known.by_spelling)[dstd::String(index_path.str())] = r;
     return r;
 }
 

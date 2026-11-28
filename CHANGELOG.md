@@ -157,6 +157,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
   A value that the integer dtype cannot hold now raises `OverflowError` in place of wrapping.
 - Make `loc` writes and lookups build values in the full column type, so a decimal, time, `date64` or nested column keeps its type.
 - Make `Series.from_numpy` raise `TypeError` for an array it cannot import, in place of trying pyarrow.
+- Take and return `dstd::Path` and `dstd::PathView` for every filesystem path of the C++ library, in place of `dstd::String` and `dstd::StringView`.
+  A path now joins with the host separator and no caller needs a string cast.
+  Store keys, logical index paths, dotted JSON paths, URLs and globs stay text, and the C ABI and the Python API still take `const char*` and `str` or `os.PathLike`.
 
 ### Added
 

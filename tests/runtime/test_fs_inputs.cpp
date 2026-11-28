@@ -52,7 +52,7 @@ void write_file_at(const dstd::Path& path) {
 // with links: link -> sub, alias.pfw.gz -> a.pfw.gz, hard.pfw.gz = a.pfw.gz
 struct Tree {
     dftu_utils_test::ScopedTestDir dir;
-    dstd::String root;
+    dstd::Path root;
 
     explicit Tree(bool links = false) : dir("dftu_test_fs_inputs") {
         const dstd::Path base = dir.path() / "tree";
@@ -73,19 +73,19 @@ struct Tree {
                                              (base / "alias.pfw.gz").view())
                         .has_value());
         }
-        root = dstd::String(base.str());
+        root = base;
     }
 
-    dstd::String at(dstd::StringView rel) const {
-        return dstd::String(root) + "/" + dstd::String(rel);
+    dstd::Path at(dstd::StringView rel) const {
+        return dstd::PathView(root) / rel;
     }
 
     Names rel(const ExpandedInputs& result) const {
         Names out;
-        for (const dstd::String& f : result.files) {
-            dstd::StringView v(f);
-            if (v.size() > root.size() && v.starts_with(dstd::StringView(root)))
-                v.remove_prefix(root.size() + 1);
+        for (const dstd::Path& f : result.files) {
+            dstd::StringView v = f.str();
+            if (v.size() > root.str().size() && v.starts_with(root.str()))
+                v.remove_prefix(root.str().size() + 1);
             out.push_back(dstd::String(v));
         }
         return out;
@@ -93,7 +93,7 @@ struct Tree {
 
     Names expand_rel(std::initializer_list<const char*> inputs) const {
         Names in;
-        for (const char* i : inputs) in.push_back(at(i));
+        for (const char* i : inputs) in.push_back(dstd::String(at(i).str()));
         return rel(expand(in));
     }
 };
@@ -109,7 +109,7 @@ Names names(std::initializer_list<const char*> list) {
 TEST_CASE("a directory is scanned recursively, sorted, trace files only") {
     Tree t;
     Names in;
-    in.push_back(t.root);
+    in.push_back(dstd::String(t.root.str()));
     CHECK(t.rel(expand(in)) ==
           names({".hid/h.pfw.gz", "a.pfw.gz", "other/g.pfw.gz", "sub/c.pfw.gz",
                  "sub/deep/d.pfw.gz", "x1.pfw.gz", "x[1].pfw.gz"}));
@@ -124,13 +124,13 @@ TEST_CASE("files keep the order of the inputs and any name is taken") {
 TEST_CASE("a missing path with no wildcard stays and is reported") {
     Tree t;
     Names in;
-    in.push_back(t.at("nope.pfw.gz"));
-    in.push_back(t.at("a.pfw.gz"));
-    in.push_back(t.at("nope.pfw.gz"));
+    in.push_back(dstd::String(t.at("nope.pfw.gz").str()));
+    in.push_back(dstd::String(t.at("a.pfw.gz").str()));
+    in.push_back(dstd::String(t.at("nope.pfw.gz").str()));
     const auto out = expand(in);
     CHECK(t.rel(out) == names({"nope.pfw.gz", "a.pfw.gz"}));
     REQUIRE(out.missing.size() == 1);
-    CHECK(out.missing[0] == t.at("nope.pfw.gz"));
+    CHECK(out.missing[0] == t.at("nope.pfw.gz").str());
 }
 
 TEST_CASE("a list of directories and a mixed list") {
@@ -179,7 +179,7 @@ TEST_CASE("a glob that matches a directory scans it") {
 TEST_CASE("a single input lists a link as often as it names it") {
     Tree t(true);
     Names in;
-    in.push_back(t.root);
+    in.push_back(dstd::String(t.root.str()));
     const Names once = t.rel(expand(in));
     CHECK(std::count(once.begin(), once.end(), dstd::String("a.pfw.gz")) == 1);
     CHECK(std::count(once.begin(), once.end(), dstd::String("hard.pfw.gz")) ==
@@ -203,7 +203,7 @@ namespace {
 
 // Removes the permissions of a folder and gives them back on scope exit.
 struct Locked {
-    dstd::String path;
+    dstd::Path path;
     explicit Locked(dstd::String p) : path(std::move(p)) {
         REQUIRE(::chmod(path.c_str(), 0) == 0);
     }
@@ -216,13 +216,13 @@ TEST_CASE("an unreadable folder is left out by a scan and by every glob form") {
     if (::geteuid() == 0) return;
     Tree t;
     write_file_at(dstd::Path(t.at("locked/z.pfw.gz")));
-    Locked locked(t.at("locked"));
+    Locked locked(dstd::String(t.at("locked").str()));
     const Names expected = t.expand_rel({"sub/**"});
     CHECK(!expected.empty());
     for (const char* spec : {"", "**/*.gz", "*/*.gz", "**", "lock*/*.gz",
                              "locked/**", "locked/*.gz"}) {
         Names in;
-        in.push_back(*spec ? t.at(spec) : t.root);
+        in.push_back(dstd::String(*spec ? t.at(spec).str() : t.root.str()));
         for (const dstd::String& f : t.rel(expand(in))) {
             INFO(spec);
             CHECK(f.find("locked/") == dstd::String::npos);
@@ -250,7 +250,8 @@ TEST_CASE("glob with ** at the start, middle and end") {
 
 TEST_CASE("** does not enter a skipped folder or a symlinked folder") {
     Tree t;
-    for (const dstd::String& f : t.rel(expand(Names{t.at("**/*.pfw.gz")}))) {
+    for (const dstd::String& f :
+         t.rel(expand(Names{dstd::String(t.at("**/*.pfw.gz").str())}))) {
         CHECK(f.find("split/") == dstd::String::npos);
         CHECK(f.find(".dftindex") == dstd::String::npos);
         CHECK(f.find("link/") == dstd::String::npos);
@@ -273,9 +274,9 @@ TEST_CASE("an existing file whose name has a wildcard is taken literally") {
 TEST_CASE("a glob that matches nothing adds nothing and is not missing") {
     Tree t;
     Names in;
-    in.push_back(t.at("*.nothing"));
-    in.push_back(t.at("nodir/**/*.gz"));
-    in.push_back(t.at("b.txt/*"));
+    in.push_back(dstd::String(t.at("*.nothing").str()));
+    in.push_back(dstd::String(t.at("nodir/**/*.gz").str()));
+    in.push_back(dstd::String(t.at("b.txt/*").str()));
     const auto out = expand(in);
     CHECK(out.files.empty());
     CHECK(out.missing.empty());
@@ -291,7 +292,7 @@ TEST_CASE("a relative glob keeps relative paths") {
     in.push_back(dstd::String("**/d.pfw.gz"));
     const auto out = expand(in);
     REQUIRE(::chdir(cwd) == 0);
-    CHECK(out.files == names({"sub/c.pfw.gz", "sub/deep/d.pfw.gz"}));
+    CHECK(t.rel(out) == names({"sub/c.pfw.gz", "sub/deep/d.pfw.gz"}));
 }
 
 TEST_CASE("an empty directory and no inputs are no files") {
@@ -310,8 +311,8 @@ TEST_CASE("a hard link and the file it links name one file") {
     // Scanned beside another input: a.pfw.gz sorts first, alias and hard
     // are the same inode.
     Names in;
-    in.push_back(t.root);
-    in.push_back(t.at("b.txt"));
+    in.push_back(dstd::String(t.root.str()));
+    in.push_back(dstd::String(t.at("b.txt").str()));
     for (const dstd::String& f : t.rel(expand(in))) {
         CHECK(f != "hard.pfw.gz");
         CHECK(f != "alias.pfw.gz");
@@ -321,7 +322,7 @@ TEST_CASE("a hard link and the file it links name one file") {
 TEST_CASE("staging names are skipped by scans and globs, not by name") {
     Tree t;
     Names in;
-    in.push_back(t.root);
+    in.push_back(dstd::String(t.root.str()));
     for (const dstd::String& f : t.rel(expand(in))) {
         CHECK(f.find(".tmp-") == dstd::String::npos);
         CHECK(f.find(".old-") == dstd::String::npos);

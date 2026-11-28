@@ -44,10 +44,10 @@ struct BaseId {
     std::int64_t mtime = 0;
 };
 
-dstd::Optional<BaseId> stat_base(dstd::CStringView path) {
+dstd::Optional<BaseId> stat_base(dstd::PathView path) {
     dftracer::utils::common::InputFileStat st;
     if (!dftracer::utils::common::stat_input(path, st)) return dstd::nullopt;
-    return BaseId{dstd::String(path.view()), st.size, st.mtime};
+    return BaseId{dstd::String(path.str()), st.size, st.mtime};
 }
 
 // Base-file identities of the plan, sorted by path so the identity hash and
@@ -159,9 +159,7 @@ dstd::String hex8(std::uint64_t h) {
     return dstd::fmt<"{:08x}">(static_cast<std::uint32_t>(h & 0xFFFFFFFFu));
 }
 
-dstd::Path manifest_path(dstd::StringView dir) {
-    return dstd::PathView(dir) / MANIFEST_NAME;
-}
+dstd::Path manifest_path(dstd::PathView dir) { return dir / MANIFEST_NAME; }
 
 // A listed entry is of `want` kind, following a symlink to find it out.
 bool entry_is(const dstd::fs::Dir& dir, const dstd::fs::DirEntry& entry,
@@ -177,16 +175,16 @@ bool entry_is(const dstd::fs::Dir& dir, const dstd::fs::DirEntry& entry,
 
 // The entries of `dir` that are of `want` kind, as full paths. A directory that
 // cannot be listed has none.
-dstd::Vector<dstd::Path> list_kind(dstd::StringView dir,
+dstd::Vector<dstd::Path> list_kind(dstd::PathView dir,
                                    dstd::fs::FileKind want) {
     dstd::Vector<dstd::Path> out;
-    const auto opened = dstd::fs::Dir::open(dstd::PathView(dir));
+    const auto opened = dstd::fs::Dir::open(dir);
     if (!opened) return out;
     auto listing = opened->entries();
     if (!listing) return out;
     for (const dstd::fs::DirEntry& entry : *listing) {
         if (entry_is(*opened, entry, want)) {
-            out.push_back(dstd::PathView(dir) / entry.name);
+            out.push_back(dir / entry.name);
         }
     }
     return out;
@@ -221,9 +219,9 @@ dstd::Optional<std::uint64_t> parse_hex(dstd::StringView text) {
     return out;
 }
 
-dstd::Optional<Manifest> read_manifest(dstd::StringView dir) {
+dstd::Optional<Manifest> read_manifest(dstd::PathView dir) {
     const dstd::Path path = manifest_path(dir);
-    const auto found = dstd::fs::exists(path.view());
+    const auto found = dstd::fs::exists(path);
     if (!found.has_value() || !*found) return dstd::nullopt;
     simdjson::dom::parser parser;
     simdjson::dom::element root;
@@ -276,11 +274,10 @@ dstd::Optional<Manifest> read_manifest(dstd::StringView dir) {
     return m;
 }
 
-std::uint64_t dir_size(dstd::StringView dir) {
+std::uint64_t dir_size(dstd::PathView dir) {
     std::uint64_t sum = 0;
     // A tree that cannot be walked sums what was visited.
-    dstd::fs::walk(dstd::PathView(dir), [&](dstd::PathView path,
-                                            dstd::fs::FileKind kind) {
+    dstd::fs::walk(dir, [&](dstd::PathView path, dstd::fs::FileKind kind) {
         if (kind == dstd::fs::FileKind::File ||
             kind == dstd::fs::FileKind::Symlink) {
             const auto found = dstd::fs::stat(path);
@@ -295,40 +292,38 @@ std::uint64_t dir_size(dstd::StringView dir) {
 
 // When a view was last used: its last_used file, else its manifest. Only the
 // order of two values matters.
-std::int64_t last_used(dstd::StringView dir) {
+std::int64_t last_used(dstd::PathView dir) {
     for (const char* name : {LAST_USED_NAME, MANIFEST_NAME}) {
-        const dstd::Path file = dstd::PathView(dir) / name;
-        const auto t = dstd::fs::mtime_ns(file.view());
+        const dstd::Path file = dir / name;
+        const auto t = dstd::fs::mtime_ns(file);
         if (t) return static_cast<std::int64_t>(*t);
     }
     return 0;
 }
 
-void touch_last_used(dstd::StringView dir) {
-    const dstd::Path path = dstd::PathView(dir) / LAST_USED_NAME;
-    auto file =
-        dstd::File::open(path.view(), {.access = dstd::Access::Write,
-                                       .creation = dstd::Creation::IfNeeded,
-                                       .mode = 0666});
+void touch_last_used(dstd::PathView dir) {
+    const dstd::Path path = dir / LAST_USED_NAME;
+    auto file = dstd::File::open(path, {.access = dstd::Access::Write,
+                                        .creation = dstd::Creation::IfNeeded,
+                                        .mode = 0666});
     if (!file) return;
     file->close().discard();
-    dstd::fs::set_mtime_ns(path.view(), dstd::system_now_ns()).discard();
+    dstd::fs::set_mtime_ns(path, dstd::system_now_ns()).discard();
 }
 
 // Removes the least recently used views under `root` until they hold at most
 // cache_max_bytes(); `keep` goes only when it alone is over the budget. Another
 // view whose lock is held (it is being built) stays.
-void evict_views(dstd::StringView root, dstd::StringView keep) {
+void evict_views(dstd::PathView root, dstd::PathView keep) {
     struct Entry {
-        dstd::String dir;
+        dstd::Path dir;
         std::uint64_t bytes;
         std::int64_t last_used;
     };
     dstd::Vector<Entry> entries;
     std::uint64_t total = 0;
-    for (const dstd::Path& path :
+    for (const dstd::Path& dir :
          list_kind(root, dstd::fs::FileKind::Directory)) {
-        const dstd::String dir(path.str());
         auto m = read_manifest(dir);
         if (!m) continue;
         const std::uint64_t bytes = m->bytes ? m->bytes : dir_size(dir);
@@ -344,41 +339,39 @@ void evict_views(dstd::StringView root, dstd::StringView keep) {
     auto drop = [&](const Entry& e) {
         // The caller wrote `keep` and may hold its lock.
         dstd::File lock;
-        if (e.dir != keep) lock = lock_view_dir(e.dir);
-        if (!lock.is_open() && e.dir != keep) return;
+        const bool is_kept = e.dir.str() == keep.str();
+        if (!is_kept) lock = lock_view_dir(e.dir);
+        if (!lock.is_open() && !is_kept) return;
         release_root(e.dir);
-        const auto removed = dstd::fs::remove_all(dstd::PathView(e.dir));
+        const auto removed = dstd::fs::remove_all(e.dir);
         unlock_view_dir(lock);
         if (removed) total -= e.bytes;
     };
     for (const auto& e : entries) {
         if (total <= budget) break;
-        if (e.dir != keep) drop(e);
+        if (e.dir.str() != keep.str()) drop(e);
     }
     if (total > budget)
         for (const auto& e : entries)
-            if (e.dir == keep) drop(e);
+            if (e.dir.str() == keep.str()) drop(e);
 }
 
 // Trace files inside an MV directory (its own index is a subdir, skipped).
-dstd::Vector<dstd::String> view_trace_files(dstd::StringView dir) {
-    dstd::Vector<dstd::String> out;
+dstd::Vector<dstd::Path> view_trace_files(dstd::PathView dir) {
+    dstd::Vector<dstd::Path> out;
     for (const dstd::Path& path : list_kind(dir, dstd::fs::FileKind::File)) {
         const dstd::StringView name = path.view().filename();
-        if (name.ends_with(".pfw"))
-            out.emplace_back(path.str());
-        else if (name.ends_with(".pfw.gz"))
-            out.emplace_back(path.str());
+        if (name.ends_with(".pfw") || name.ends_with(".pfw.gz"))
+            out.push_back(path);
     }
     std::sort(out.begin(), out.end());
     return out;
 }
 
-trace::views::ViewFile view_file(dstd::StringView file,
-                                 dstd::StringView index) {
+trace::views::ViewFile view_file(dstd::Path file, dstd::Path index) {
     trace::views::ViewFile out;
-    out.file_path.assign(file.data(), file.size());
-    out.index_path.assign(index.data(), index.size());
+    out.file_path = std::move(file);
+    out.index_path = std::move(index);
     return out;
 }
 
@@ -386,18 +379,15 @@ trace::views::ViewFile view_file(dstd::StringView file,
 // used. Parts directly under parts/ use the view root. A distributed
 // materialize puts each rank's parts in a subdir of parts/, which resolves to
 // the same view root inside the index root and to its own root elsewhere.
-dstd::Vector<trace::views::ViewFile> gather_view_files(dstd::CStringView dir) {
+dstd::Vector<trace::views::ViewFile> gather_view_files(dstd::PathView dir) {
     dstd::Vector<trace::views::ViewFile> out;
-    const dstd::String view_idx =
-        trace::internal::determine_index_path(dir, "");
-    const dstd::String parts = trace::index::view_parts_dir(dir);
+    const dstd::Path view_idx = trace::internal::determine_index_path(dir);
+    const dstd::Path parts = trace::index::view_parts_dir(dir);
     for (const auto& t : view_trace_files(parts))
         out.push_back(view_file(t, view_idx));
-    for (const dstd::Path& sub_path :
+    for (const dstd::Path& sub :
          list_kind(parts, dstd::fs::FileKind::Directory)) {
-        const dstd::String sub(sub_path.str());
-        const dstd::String sidx =
-            trace::internal::determine_index_path(sub, "");
+        const dstd::Path sidx = trace::internal::determine_index_path(sub);
         for (const auto& t : view_trace_files(sub))
             out.push_back(view_file(t, sidx));
     }
@@ -460,12 +450,11 @@ bool manifest_is_stale(const Manifest& m) {
 
 }  // namespace
 
-dstd::String views_root(const trace::views::detail::ViewPlan& plan) {
+dstd::Path views_root(const trace::views::detail::ViewPlan& plan) {
     // A view's identity needs the record schema; without it there is no cache.
     if (!plan.record_schema || plan.build_step) return {};
-    if (!plan.views_root.empty())
-        return dstd::String(dstd::StringView(plan.views_root));
-    const dstd::String dir = cache_dir(plan);
+    if (!plan.views_root.empty()) return plan.views_root;
+    const dstd::Path dir = cache_dir(plan);
     if (dir.empty()) return {};
     return trace::index::views_dir(dir);
 }
@@ -480,19 +469,17 @@ dstd::String view_slug(const trace::views::detail::ViewPlan& plan) {
 }
 
 bool view_is_fresh(const trace::views::detail::ViewPlan& plan) {
-    const dstd::String root = views_root(plan);
+    const dstd::Path root = views_root(plan);
     if (root.empty()) return false;
-    const dstd::Path dir = dstd::PathView(root) / view_slug(plan);
-    const auto present = dstd::fs::exists(manifest_path(dir.str()).view());
-    return present.has_value() && *present &&
-           !gather_view_files(dstd::String(dir.str())).empty();
+    const dstd::Path dir = root / view_slug(plan);
+    const auto present = dstd::fs::exists(manifest_path(dir));
+    return present.has_value() && *present && !gather_view_files(dir).empty();
 }
 
-dstd::File lock_view_dir(dstd::StringView dir) {
-    const dstd::Path path = dstd::PathView(dir) / ".lock";
-    auto file =
-        dstd::File::open(path.view(), {.access = dstd::Access::ReadWrite,
-                                       .creation = dstd::Creation::IfNeeded});
+dstd::File lock_view_dir(dstd::PathView dir) {
+    const dstd::Path path = dir / ".lock";
+    auto file = dstd::File::open(path, {.access = dstd::Access::ReadWrite,
+                                        .creation = dstd::Creation::IfNeeded});
     if (!file) return {};
     const auto locked = file->try_lock();
     if (!locked.has_value() || !*locked) return {};  // another builder holds it
@@ -505,20 +492,18 @@ void unlock_view_dir(dstd::File& lock) {
     lock.close().discard();
 }
 
-dstd::String materialize_view_dir(const trace::views::detail::ViewPlan& plan) {
-    const dstd::String root = views_root(plan);
+dstd::Path materialize_view_dir(const trace::views::detail::ViewPlan& plan) {
+    const dstd::Path root = views_root(plan);
     if (root.empty()) return {};
-    const dstd::Path dir = dstd::PathView(root) / view_slug(plan);
-    dstd::String dir_text(dir.str());
-    if (!dstd::fs::create_directories(
-             dstd::PathView(trace::index::view_parts_dir(dir_text)))
+    dstd::Path dir = root / view_slug(plan);
+    if (!dstd::fs::create_directories(trace::index::view_parts_dir(dir))
              .has_value()) {
         return {};
     }
-    return dir_text;
+    return dir;
 }
 
-void register_view(dstd::StringView dir,
+void register_view(dstd::PathView dir,
                    const trace::views::detail::ViewPlan& plan) {
     const dstd::String schema = dstd::fmt<"{:016x}">(static_cast<std::uint64_t>(
         plan.record_schema ? plan.record_schema->params_hash() : 0));
@@ -548,18 +533,18 @@ void register_view(dstd::StringView dir,
     }
     j += bases.empty() ? "]\n}\n" : "\n  ]\n}\n";
 
-    dstd::fs::write_file(manifest_path(dir).view(), j).discard();
+    dstd::fs::write_file(manifest_path(dir), j).discard();
     if (!plan.record_schema) return;
-    const dstd::String root = views_root(plan);
+    const dstd::Path root = views_root(plan);
     if (!root.empty()) evict_views(root, dir);
 }
 
 dstd::Optional<dstd::Vector<trace::views::ViewFile>> find_subsuming_view(
     const trace::views::detail::ViewPlan& plan) {
     if (trace::views::detail::has_pin(plan)) return dstd::nullopt;
-    const dstd::String root = views_root(plan);
+    const dstd::Path root = views_root(plan);
     if (root.empty()) return dstd::nullopt;
-    const auto root_is_dir = dstd::fs::is_directory(dstd::PathView(root));
+    const auto root_is_dir = dstd::fs::is_directory(root);
     if (!root_is_dir.has_value() || !*root_is_dir) return dstd::nullopt;
 
     const auto q_bases = plan_bases(plan);
@@ -572,18 +557,17 @@ dstd::Optional<dstd::Vector<trace::views::ViewFile>> find_subsuming_view(
     }();
 
     dstd::Vector<trace::views::ViewFile> best;
-    dstd::String best_dir;
+    dstd::Path best_dir;
     std::uint64_t best_bytes = base_bytes;  // must beat the base to be worth it
-    for (const dstd::Path& path :
+    for (const dstd::Path& dir :
          list_kind(root, dstd::fs::FileKind::Directory)) {
-        const dstd::String dir(path.str());
         auto m = read_manifest(dir);
         if (!m) continue;
         // Evict a view built from a base that has since changed or vanished: it
         // can never be served again, and nobody reads a non-matching MV.
         if (manifest_is_stale(*m)) {
             release_root(dir);
-            dstd::fs::remove_all(dstd::PathView(dir)).discard();
+            dstd::fs::remove_all(dir).discard();
             continue;
         }
         if (!manifest_matches(*m, plan, q_bases)) continue;

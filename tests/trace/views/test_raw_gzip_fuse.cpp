@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -51,11 +52,11 @@ using namespace dftracer::utils::trace::index::extensions;
 
 namespace {
 
-ViewPlan count_plan(dstd::CStringView gz, dstd::CStringView idx) {
+ViewPlan count_plan(dstd::PathView gz, dstd::PathView idx) {
     ViewPlan plan;
     ViewFile f;
-    f.file_path = gz;
-    f.index_path = idx;
+    f.file_path = dstd::Path(gz);
+    f.index_path = dstd::Path(idx);
     plan.files.push_back(f);
     plan.phase = Phase::Events;  // aggregate data events, not metadata
     plan.group_by = {GroupKey::cat()};
@@ -65,8 +66,8 @@ ViewPlan count_plan(dstd::CStringView gz, dstd::CStringView idx) {
 
 // FH/HH metadata (ph=4, cat "dftracer") plus data events (ph=1, POSIX/STDIO).
 // The metadata must land in the row sets but NOT in a cat aggregation.
-dstd::String create_meta_trace(TestEnvironment& env) {
-    dstd::String pfw = env.dir() + "/mt.pfw";
+dstd::Path create_meta_trace(TestEnvironment& env) {
+    dstd::Path pfw = env.dir() / "mt.pfw";
     {
         dftu_utils_test::FileOut ofs(pfw);
         ofs << R"({"name":"FH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"/data/a.bin","value":"fh1"}})"
@@ -78,8 +79,8 @@ dstd::String create_meta_trace(TestEnvironment& env) {
                 << (i % 3 ? "POSIX" : "STDIO") << R"(","pid":1,"tid":1,"ts":)"
                 << (100 + i) << R"(,"dur":2,"args":{"fhash":"fh1"}})" << "\n";
     }
-    dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, 600);
+    dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip_multimember(pfw.str(), gz, 600);
     dstd::fs::remove(pfw).discard();
     return gz;
 }
@@ -97,7 +98,7 @@ bool rows_equal(const dftracer::utils::dataframe::DataFrame& a,
 }
 
 dstd::Result<trace::index::gzip::GzipBuildArtifacts> run_gzip_build(
-    dstd::CStringView gz, IndexFoldDriver& driver, dstd::StringView name) {
+    dstd::PathView gz, IndexFoldDriver& driver, dstd::StringView name) {
     dstd::Optional<dstd::Result<trace::index::gzip::GzipBuildArtifacts>> built;
     dftu_utils_test::run_coro(
         [&](coro::Scope& scope) -> dftracer::utils::coro::CoroTask<void> {
@@ -114,7 +115,7 @@ dstd::Result<trace::index::gzip::GzipBuildArtifacts> run_gzip_build(
     return std::move(*built);
 }
 
-trace::index::gzip::GzipBuildArtifacts drive_gzip_build(dstd::CStringView gz,
+trace::index::gzip::GzipBuildArtifacts drive_gzip_build(dstd::PathView gz,
                                                         IndexFoldDriver& driver,
                                                         dstd::StringView name) {
     auto built = run_gzip_build(gz, driver, name);
@@ -125,43 +126,38 @@ trace::index::gzip::GzipBuildArtifacts drive_gzip_build(dstd::CStringView gz,
 
 // The row count per category of `gz` through the index at `idx`, filtered by
 // `filter`.
-dataframe::DataFrame count_by_cat(dstd::CStringView gz, dstd::StringView idx,
+dataframe::DataFrame count_by_cat(dstd::PathView gz, dstd::PathView idx,
                                   dstd::StringView filter) {
-    return dftu_utils_test::ok(
-        View::from_file(dstd::String(gz), dstd::String(idx))
-            .duql(filter)
-            .group_by({GroupKey::cat()})
-            .agg({{AggOp::Count, "", "n"}})
-            .collect()
-            .get());
+    return dftu_utils_test::ok(View::from_file(dstd::Path(gz), dstd::Path(idx))
+                                   .duql(filter)
+                                   .group_by({GroupKey::cat()})
+                                   .agg({{AggOp::Count, "", "n"}})
+                                   .collect()
+                                   .get());
 }
 
-dstd::Vector<dstd::String> bootstrap_lines(dstd::CStringView gz,
-                                           dstd::String idx) {
+dstd::Vector<dstd::String> bootstrap_lines(dstd::PathView gz, dstd::Path idx) {
     StringSink boot;
     dftu_utils_test::ok(
-        View::from_file(dstd::String(gz), idx).sink_json(boot).get());
+        View::from_file(dstd::Path(gz), dstd::Path(idx)).sink_json(boot).get());
     return boot.lines();
 }
 
-dstd::String build_reference_index(TestEnvironment& env, dstd::CStringView gz,
-                                   dstd::StringView dir) {
-    dstd::String idx = dstd::String(
-        determine_index_path(gz, env.dir() + "/" + dstd::String(dir)));
+dstd::Path build_reference_index(TestEnvironment& env, dstd::PathView gz,
+                                 dstd::PathView dir) {
+    dstd::Path idx = determine_index_path(gz, (env.dir() / dir).str());
     StringSink s;
-    dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
-                            .sink_json(s)
-                            .get());
+    dftu_utils_test::ok(
+        View::from_file(dstd::Path(gz), idx).sink_json(s).get());
     return idx;
 }
 
 dstd::Vector<dstd::String> bootstrap_lines_of(TestEnvironment& env,
-                                              dstd::CStringView pfw) {
+                                              dstd::PathView pfw) {
     dstd::String gz = dstd::String(pfw) + ".gz";
     dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, 600);
     dstd::fs::remove(pfw).discard();
-    dstd::String idx =
-        dstd::String(determine_index_path(gz, env.dir() + "/ei"));
+    dstd::Path idx = determine_index_path(gz, env.dir() / "ei");
     return bootstrap_lines(gz, idx);
 }
 
@@ -176,12 +172,11 @@ TEST_SUITE("RawGzipFuse") {
     TEST_CASE("one raw-gzip pass fuses aggregation with the index build") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz =
-            create_meta_trace(env);  // FH/HH metadata + data events
+        dstd::Path gz = create_meta_trace(env);  // FH/HH metadata + data events
 
         // Reference: build the index eagerly, aggregate through the normal
         // fused scan.
-        const dstd::String ref_idx = build_reference_index(env, gz, "refi");
+        const dstd::Path ref_idx = build_reference_index(env, gz, "refi");
         gmoracle::GroupMap ref;
         {
             ViewPlan rp = count_plan(gz, ref_idx);
@@ -198,8 +193,7 @@ TEST_SUITE("RawGzipFuse") {
 
         // Prototype: no index for this path. One pass builds it while
         // aggregating.
-        dstd::String idx =
-            dstd::String(determine_index_path(gz, env.dir() + "/onei"));
+        dstd::Path idx = determine_index_path(gz, env.dir() / "onei");
         ViewPlan pp = count_plan(gz, idx);
         ensure_schema(pp);
         dstd::StringIntern intern;
@@ -211,9 +205,7 @@ TEST_SUITE("RawGzipFuse") {
                 dftu_utils_test::ok_ref(
                     dftracer::utils::trace::index::get_schema("dftracer"))));
         std::array<Fold*, 3> folds{&agg, &bloom, &dict};
-        IndexFoldDriver driver(intern, folds,
-                               dstd::String(dstd::StringView(gz)),
-                               dstd::String(dstd::StringView(idx)));
+        IndexFoldDriver driver(intern, folds, dstd::Path(gz), dstd::Path(idx));
 
         trace::index::gzip::GzipBuildArtifacts arts =
             drive_gzip_build(gz, driver, "raw-gzip-fuse");
@@ -266,25 +258,23 @@ TEST_SUITE("RawGzipFuse") {
     TEST_CASE("View.collect on a first-touch file bootstraps the index") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_meta_trace(env);
+        dstd::Path gz = create_meta_trace(env);
 
-        const dstd::String ref_idx = build_reference_index(env, gz, "ri");
-        auto ref = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(ref_idx))
-                .group_by({GroupKey::cat()})
-                .agg({{AggOp::Count, "", "n"}})
-                .collect()
-                .get());
+        const dstd::Path ref_idx = build_reference_index(env, gz, "ri");
+        auto ref = dftu_utils_test::ok(View::from_file(dstd::Path(gz), ref_idx)
+                                           .group_by({GroupKey::cat()})
+                                           .agg({{AggOp::Count, "", "n"}})
+                                           .collect()
+                                           .get());
 
-        dstd::String boot_idx =
-            dstd::String(determine_index_path(gz, env.dir() + "/bi"));
+        dstd::Path boot_idx = determine_index_path(gz, env.dir() / "bi");
         REQUIRE_FALSE(dstd::fs::exists(boot_idx).value());
-        auto boot = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(boot_idx))
-                .group_by({GroupKey::cat()})
-                .agg({{AggOp::Count, "", "n"}})
-                .collect()
-                .get());
+        auto boot =
+            dftu_utils_test::ok(View::from_file(dstd::Path(gz), boot_idx)
+                                    .group_by({GroupKey::cat()})
+                                    .agg({{AggOp::Count, "", "n"}})
+                                    .collect()
+                                    .get());
 
         CHECK(boot.names == ref.names);            // same group + value columns
         CHECK(boot.num_rows() == ref.num_rows());  // same groups, no metadata
@@ -303,14 +293,12 @@ TEST_SUITE("RawGzipFuse") {
     TEST_CASE("View.sink_json on a first-touch file bootstraps the data") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz =
-            create_meta_trace(env);  // 2 metadata + 20 data events
+        dstd::Path gz = create_meta_trace(env);  // 2 metadata + 20 data events
 
-        dstd::String idx =
-            dstd::String(determine_index_path(gz, env.dir() + "/ei"));
+        dstd::Path idx = determine_index_path(gz, env.dir() / "ei");
         REQUIRE_FALSE(dstd::fs::exists(idx).value());
         StringSink boot;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
+        dftu_utils_test::ok(View::from_file(dstd::Path(gz), idx)
                                 .sink_json(boot)
                                 .get());  // bootstrap path
 
@@ -320,7 +308,7 @@ TEST_SUITE("RawGzipFuse") {
         CHECK(count_containing(lines, R"("ph":1)") == 20);
 
         StringSink all;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
+        dftu_utils_test::ok(View::from_file(dstd::Path(gz), idx)
                                 .phase(Phase::Any)
                                 .sink_json(all)
                                 .get());
@@ -339,7 +327,7 @@ TEST_SUITE("RawGzipFuse") {
     TEST_CASE("View.sink_json drops a metadata record with a bad byte") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String pfw = env.dir() + "/badmeta.pfw";
+        dstd::Path pfw = env.dir() / "badmeta.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             ofs << dstd::String(
@@ -367,7 +355,7 @@ TEST_SUITE("RawGzipFuse") {
         "bad bytes and drops the metadata ones") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String pfw = env.dir() + "/refused.pfw";
+        dstd::Path pfw = env.dir() / "refused.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             ofs << R"({"name":"FH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"/a\q","value":"fh1","n":1e400}})"
@@ -399,14 +387,13 @@ TEST_SUITE("RawGzipFuse") {
     TEST_CASE("a POD-evaluable filtered first-touch aggregation bootstraps") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_meta_trace(env);  // cats POSIX + STDIO
+        dstd::Path gz = create_meta_trace(env);  // cats POSIX + STDIO
 
-        const dstd::String ref_idx = build_reference_index(env, gz, "fr");
+        const dstd::Path ref_idx = build_reference_index(env, gz, "fr");
         auto ref = count_by_cat(gz, ref_idx, R"(cat == "POSIX")");
         REQUIRE(ref.num_rows() == 1);  // only POSIX
 
-        dstd::String fresh =
-            dstd::String(determine_index_path(gz, env.dir() + "/ff"));
+        dstd::Path fresh = determine_index_path(gz, env.dir() / "ff");
         REQUIRE_FALSE(dstd::fs::exists(fresh).value());
         auto got = count_by_cat(gz, fresh, R"(cat == "POSIX")");
         CHECK(got.num_rows() == ref.num_rows());  // filter applied: 1 group
@@ -423,14 +410,12 @@ TEST_SUITE("RawGzipFuse") {
     TEST_CASE("a non-POD filtered first-touch aggregation still answers") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz =
-            create_meta_trace(env);  // data events carry fhash=fh1
+        dstd::Path gz = create_meta_trace(env);  // data events carry fhash=fh1
 
-        const dstd::String ref_idx = build_reference_index(env, gz, "nr");
+        const dstd::Path ref_idx = build_reference_index(env, gz, "nr");
         auto ref = count_by_cat(gz, ref_idx, R"(fhash == "fh1")");
 
-        dstd::String fresh =
-            dstd::String(determine_index_path(gz, env.dir() + "/nf"));
+        dstd::Path fresh = determine_index_path(gz, env.dir() / "nf");
         auto got = count_by_cat(gz, fresh, R"(fhash == "fh1")");
         CHECK(rows_equal(got, ref));  // correctly filtered via the fallback
     }
@@ -492,9 +477,9 @@ class RecordingFold final : public Fold {
 
 // `members` gzip members of `events` events each; every fifth member ends
 // inside a line that the next member finishes.
-dstd::String write_multi_member(dstd::CStringView dir, int members = 40,
-                                int events = 300) {
-    const dstd::String path = dstd::String(dir) + "/multi.pfw.gz";
+dstd::Path write_multi_member(dstd::PathView dir, int members = 40,
+                              int events = 300) {
+    const dstd::Path path = dir / "multi.pfw.gz";
     dstd::String carry;
     int ts = 0;
     for (int m = 0; m < members; ++m) {
@@ -525,14 +510,13 @@ dstd::String write_multi_member(dstd::CStringView dir, int members = 40,
     return path;
 }
 
-dstd::Vector<dstd::String> record_index_pass(dstd::CStringView gz,
-                                             dstd::CStringView idx,
+dstd::Vector<dstd::String> record_index_pass(dstd::PathView gz,
+                                             dstd::PathView idx,
                                              std::size_t workers) {
     dstd::StringIntern intern;
     RecordingFold rec(intern);
     std::array<Fold*, 1> folds{&rec};
-    IndexFoldDriver driver(intern, folds, dstd::String(dstd::StringView(gz)),
-                           dstd::String(dstd::StringView(idx)));
+    IndexFoldDriver driver(intern, folds, dstd::Path(gz), dstd::Path(idx));
     dftracer::utils::trace::index::build::ParseGate gate(nullptr, workers);
     if (workers > 1) driver.set_parse_gate(gate);
     drive_gzip_build(gz, driver, "parse-ahead");
@@ -543,38 +527,37 @@ dstd::Vector<dstd::String> record_index_pass(dstd::CStringView gz,
 
 // Every live record of every family of an index, in order.
 static dstd::Vector<dftu_utils_test::IndexRecord> index_contents(
-    dstd::CStringView index_path) {
+    dstd::PathView index_path) {
     return dftu_utils_test::dump_index(index_path);
 }
 
 TEST_CASE("a first-touch query under a small budget spills the same index") {
     TestEnvironment env(10);
     REQUIRE(env.is_valid());
-    const dstd::String gz = write_multi_member(env.dir());
-    auto count = [&](dstd::CStringView idx, std::uint64_t budget) {
-        return dftu_utils_test::ok(
-                   View::from_file(dstd::String(gz), dstd::String(idx))
-                       .memory_budget(budget)
-                       .group_by({GroupKey::cat()})
-                       .agg({{AggOp::Count, "", "n"}})
-                       .collect()
-                       .get())
+    const dstd::Path gz = write_multi_member(env.dir());
+    auto count = [&](dstd::PathView idx, std::uint64_t budget) {
+        return dftu_utils_test::ok(View::from_file(gz, dstd::Path(idx))
+                                       .memory_budget(budget)
+                                       .group_by({GroupKey::cat()})
+                                       .agg({{AggOp::Count, "", "n"}})
+                                       .collect()
+                                       .get())
             .num_rows();
     };
-    const dstd::String held =
-        dstd::String(determine_index_path(gz, env.dir() + "/held"));
-    const dstd::String spilled =
-        dstd::String(determine_index_path(gz, env.dir() + "/spilled"));
+    const dstd::Path held = determine_index_path(gz, env.dir() / "held");
+    const dstd::Path spilled = determine_index_path(gz, env.dir() / "spilled");
     // The default budget holds every chunk, and the tier is still written
     // as sorted runs.
-    const dstd::String runs =
-        dstd::String(determine_index_path(gz, env.dir() + "/runs"));
+    const dstd::Path runs = determine_index_path(gz, env.dir() / "runs");
     CHECK(count(held, dftracer::utils::memory::NO_SPILL_BUDGET) ==
           count(spilled, 4096));
     CHECK(count(runs, 0) ==
           count(held, dftracer::utils::memory::NO_SPILL_BUDGET));
-    CHECK_FALSE(dstd::fs::exists(spilled + ".spill").value());
-    CHECK_FALSE(dstd::fs::exists(runs + ".spill").value());
+    CHECK_FALSE(
+        dstd::fs::exists(dftu_utils_test::with_suffix(spilled, ".spill"))
+            .value());
+    CHECK_FALSE(
+        dstd::fs::exists(dftu_utils_test::with_suffix(runs, ".spill")).value());
     const auto expected = index_contents(held);
     CHECK(expected == index_contents(spilled));
     CHECK(expected == index_contents(runs));
@@ -583,13 +566,12 @@ TEST_CASE("a first-touch query under a small budget spills the same index") {
 TEST_CASE("a fold whose step fails ends the index pass with its error") {
     TestEnvironment env(10);
     REQUIRE(env.is_valid());
-    const dstd::String gz = write_multi_member(env.dir());
+    const dstd::Path gz = write_multi_member(env.dir());
     dstd::StringIntern intern;
     dftracer::utils::trace::index::extensions::BloomFold bloom(intern);
     FailingFold failing;
     std::array<Fold*, 2> folds{&bloom, &failing};
-    IndexFoldDriver driver(intern, folds, dstd::String(dstd::StringView(gz)),
-                           dstd::String(dstd::StringView(env.dir() + "/idx")));
+    IndexFoldDriver driver(intern, folds, gz, env.dir() / "idx");
     dftracer::utils::trace::index::build::ParseGate gate(nullptr, 8);
     driver.set_parse_gate(gate);
     const auto built = run_gzip_build(gz, driver, "fold-fails");
@@ -602,9 +584,9 @@ TEST_CASE("a fold whose step fails ends the index pass with its error") {
 TEST_CASE("parsing ahead steps the folds with the same events in order") {
     TestEnvironment env(10);
     REQUIRE(env.is_valid());
-    const dstd::String gz = write_multi_member(env.dir());
-    const auto inline_log = record_index_pass(gz, env.dir() + "/idx_inline", 0);
-    const auto ahead_log = record_index_pass(gz, env.dir() + "/idx_ahead", 8);
+    const dstd::Path gz = write_multi_member(env.dir());
+    const auto inline_log = record_index_pass(gz, env.dir() / "idx_inline", 0);
+    const auto ahead_log = record_index_pass(gz, env.dir() / "idx_ahead", 8);
     // 40 * 300 events plus the 7 that straddle a member boundary.
     CHECK(inline_log.size() == 40 * 300 + 7);
     CHECK(ahead_log == inline_log);
@@ -619,9 +601,9 @@ TEST_CASE(
     TestEnvironment env(10);
     REQUIRE(env.is_valid());
     // Each member inflates to about 7 MB, above the driver's parse piece.
-    const dstd::String gz = write_multi_member(env.dir(), 6, 60000);
-    const auto inline_log = record_index_pass(gz, env.dir() + "/idx_inline", 0);
-    const auto ahead_log = record_index_pass(gz, env.dir() + "/idx_ahead", 8);
+    const dstd::Path gz = write_multi_member(env.dir(), 6, 60000);
+    const auto inline_log = record_index_pass(gz, env.dir() / "idx_inline", 0);
+    const auto ahead_log = record_index_pass(gz, env.dir() / "idx_ahead", 8);
     CHECK(inline_log.size() == 6 * 60000 + 1);
     CHECK(ahead_log == inline_log);
 }

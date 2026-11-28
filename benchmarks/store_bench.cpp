@@ -878,10 +878,10 @@ bool print_space(dstd::StringView dir) {
     std::sort(names.begin(), names.end());
     store::engine::SpaceReport sum;
     for (const dstd::String& name : names) {
-        const dstd::String path = dstd::fmt<"{}/{}">(dir, name);
-        auto report = store::engine::space_report(path);
+        const dstd::Path path = dstd::PathView(dir) / name;
+        auto report = store::engine::space_report(path.str());
         if (!report) {
-            std::cerr << "store_bench: " << path << ": "
+            std::cerr << "store_bench: " << path.str() << ": "
                       << to_std(report.error()) << "\n";
             return false;
         }
@@ -979,8 +979,8 @@ struct Bench {
 
     void cleanup() { dftracer::utils::dstd::fs::remove_all(root).discard(); }
 
-    dstd::String case_dir(dstd::StringView name) {
-        return dstd::fmt<"{}/{}-{}">(root, case_index++, name);
+    dstd::Path case_dir(dstd::StringView name) {
+        return dstd::PathView(root) / dstd::fmt<"{}-{}">(case_index++, name);
     }
 
     void note_backend(Runtime& runtime) {
@@ -1680,13 +1680,14 @@ bool Bench::run_query_case(const Workload& workload, dstd::StringView dir) {
 ScopeRow Bench::run_scope_case(Runtime& runtime, std::uint64_t scopes) {
     ScopeRow row;
     row.scopes = scopes;
-    const dstd::String dir = case_dir(dstd::fmt<"scopes-{}">(scopes));
+    const dstd::Path dir = case_dir(dstd::fmt<"scopes-{}">(scopes));
     const auto made = dftracer::utils::dstd::fs::create_directories(dir);
     if (!made.has_value()) {
         fail(dstd::fmt<"cannot create {}: {}">(dir, to_std(made.error())));
         return row;
     }
-    auto created = Writer::create(dir, *runtime.executor(), writer_options());
+    auto created =
+        Writer::create(dir.str(), *runtime.executor(), writer_options());
     if (!created) {
         fail(dstd::fmt<"writer of {}: {}">(dir, to_std(created.error())));
         return row;
@@ -1744,7 +1745,7 @@ ScopeRow Bench::run_scope_case(Runtime& runtime, std::uint64_t scopes) {
             }
             commit_nanos = nanos_between(commit_started, dstd::steady_now());
         }())));
-    close_writer(runtime, *writer, "store_bench scopes close", dir, ok);
+    close_writer(runtime, *writer, "store_bench scopes close", dir.str(), ok);
     if (!ok.load()) fail(dstd::fmt<"scope case of {} scopes">(scopes));
     row.ns_new_scope =
         static_cast<double>(new_scope_nanos) / static_cast<double>(scopes);
@@ -1900,13 +1901,13 @@ bool Bench::run_fold_case(Runtime& runtime, std::uint64_t scopes) {
     for (std::uint64_t scope = 0; scope < scopes; ++scope) {
         scope_keys.push_back(ScopeKey::file(scope_name(0, scope)));
     }
-    const dstd::String dir = case_dir(dstd::fmt<"fold-{}">(scopes));
+    const dstd::Path dir = case_dir(dstd::fmt<"fold-{}">(scopes));
     bool ok = true;
-    if (!write_fold(runtime, dir, scopes, keys)) {
+    if (!write_fold(runtime, dir.str(), scopes, keys)) {
         ok = false;
     } else {
         const auto open_started = dstd::steady_now();
-        auto opened = Snapshot::open(dir);
+        auto opened = Snapshot::open(dir.str());
         const std::uint64_t open_nanos =
             nanos_between(open_started, dstd::steady_now());
         const double ms_open = static_cast<double>(open_nanos) / 1e6;
@@ -1922,7 +1923,7 @@ bool Bench::run_fold_case(Runtime& runtime, std::uint64_t scopes) {
                 query_row("open", 1, open_nanos, dftu::bench::peak_heap_bytes(),
                           scope_column + format_stats(snapshot.open_stats(),
                                                       snapshot.read_stats())));
-            if (!report_single_thread_open(dir, scope_column, true)) {
+            if (!report_single_thread_open(dir.str(), scope_column, true)) {
                 ok = false;
             }
             const NamespaceSpec namespace_spec = fold_spec();
@@ -2167,8 +2168,8 @@ bool Bench::run_grow_case(dstd::StringView label, std::uint64_t copies,
         return false;
     }
     const std::uint64_t total = per_refresh * copies;
-    const dstd::String dir = case_dir(dstd::fmt<"grow-{}">(label));
-    auto opened = store::Store::open(dstd::StringView(dir.data(), dir.size()));
+    const dstd::Path dir = case_dir(dstd::fmt<"grow-{}">(label));
+    auto opened = store::Store::open(dir.str());
     if (!opened) {
         fail(dstd::fmt<"store of {}: {}">(dir, to_std(opened.error())));
         return false;
@@ -2239,8 +2240,8 @@ bool Bench::run_grow_case(dstd::StringView label, std::uint64_t copies,
             fixed(static_cast<double>(refresh_nanos[p99_at]) / 1e6, 3),
             fixed(static_cast<double>(write_nanos) / 1e6, 3), per_refresh,
             total)));
-    bool ok = grow_reads(label, "grown", dir, namespace_spec, scope, total,
-                         copies - 1);
+    bool ok = grow_reads(label, "grown", dir.str(), namespace_spec, scope,
+                         total, copies - 1);
     if (ok && do_pack) {
         store::PackOptions pack_options;
         pack_options.keep_seconds = 0;
@@ -2258,8 +2259,8 @@ bool Bench::run_grow_case(dstd::StringView label, std::uint64_t copies,
                     packed->files_packed, packed->copies_written,
                     packed->copies_skipped, packed->files_deleted,
                     packed->bytes_deleted)));
-            ok = grow_reads(label, "packed", dir, namespace_spec, scope, total,
-                            copies - 1);
+            ok = grow_reads(label, "packed", dir.str(), namespace_spec, scope,
+                            total, copies - 1);
         }
     }
     dftracer::utils::dstd::fs::remove_all(dir).discard();
@@ -2278,7 +2279,7 @@ bool Bench::run_kept() {
                 workload_of(opt, static_cast<std::uint64_t>(threads));
             const dstd::String name =
                 dstd::fmt<"{}-{}-{}">(mode, threads, opt.payload_mib);
-            const dstd::String dir = dstd::fmt<"{}/{}">(base, name);
+            const dstd::Path dir = dstd::PathView(base) / name;
             const bool exists =
                 dftracer::utils::dstd::fs::exists(dir).value_or(false);
             if (keep && exists) {
@@ -2292,10 +2293,10 @@ bool Bench::run_kept() {
                 return false;
             }
             if (keep) {
-                print_write_row(
-                    run_write_case(runtime, workload, dir, per_thread, true));
+                print_write_row(run_write_case(runtime, workload, dir.str(),
+                                               per_thread, true));
             } else {
-                run_query_case(workload, dir);
+                run_query_case(workload, dir.str());
             }
         }
     }
@@ -2328,8 +2329,9 @@ bool Bench::run() {
                 const bool keep_dir = do_query && !per_thread;
                 const dstd::String name =
                     dstd::fmt<"{}-{}-{}">(mode, threads, opt.payload_mib);
-                const WriteRow row = run_write_case(
-                    runtime, workload, case_dir(name), per_thread, keep_dir);
+                const WriteRow row =
+                    run_write_case(runtime, workload, case_dir(name).str(),
+                                   per_thread, keep_dir);
                 if (print_writes) print_write_row(row);
                 if (keep_dir) query_dir = row.keep_dir;
             }

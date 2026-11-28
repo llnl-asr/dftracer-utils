@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/fileio/hash/fnv1a_hasher_utility.h>
 #include <dftracer/utils/trace/index/extensions/column_feeder.h>
@@ -285,8 +286,7 @@ dstd::Optional<dstd::Vector<std::uint64_t>> candidates_in(
     const auto file = snapshot.file(logical);
     if (!file) return dstd::nullopt;
     common::InputFileStat stat;
-    if (!common::stat_input(dstd::String(scan.path), stat))
-        return dstd::nullopt;
+    if (!common::stat_input(scan.path, stat)) return dstd::nullopt;
     const SourceStat now{static_cast<std::uint64_t>(stat.mtime), stat.size, 0};
     if (snapshot.freshness(logical, now) != Freshness::Current)
         return dstd::nullopt;
@@ -294,7 +294,7 @@ dstd::Optional<dstd::Vector<std::uint64_t>> candidates_in(
     const auto record = format_record(snapshot, *file);
     if (!record) {
         DFTRACER_UTILS_LOG_WARN(
-            "index of {} unreadable, reading every chunk: {}", scan.path,
+            "index of {} unreadable, reading every chunk: {}", scan.path.str(),
             record.error().message());
         return dstd::nullopt;
     }
@@ -340,7 +340,7 @@ dstd::Optional<dstd::Vector<std::uint64_t>> candidates_in(
             if (!stored) {
                 DFTRACER_UTILS_LOG_WARN(
                     "index of {} unreadable, reading every chunk: {}",
-                    scan.path, stored.error().message());
+                    scan.path.str(), stored.error().message());
                 return dstd::nullopt;
             }
             for (const auto& [granule, payload] : *stored) {
@@ -377,14 +377,14 @@ dstd::Optional<dstd::Vector<std::uint64_t>> candidates_in(
 dstd::Optional<dstd::Vector<std::uint64_t>> format_candidate_chunks(
     const FormatScan& scan) {
     if (scan.filters.empty()) return dstd::nullopt;
-    const dstd::String root = trace::internal::determine_index_path(
-        dstd::String(scan.path), scan.index_dir);
-    const auto present = dstd::fs::exists(dstd::PathView(store_of(root)));
+    const dstd::Path root =
+        trace::internal::determine_index_path(scan.path, scan.index_dir);
+    const auto present = dstd::fs::exists(store_of(root));
     if (!present.has_value() || !*present) return dstd::nullopt;
     const auto snapshot = plan::open_snapshot(root);
     if (!snapshot) {
         DFTRACER_UTILS_LOG_WARN(
-            "index of {} unreadable, reading every chunk: {}", scan.path,
+            "index of {} unreadable, reading every chunk: {}", scan.path.str(),
             snapshot.error().message());
         return dstd::nullopt;
     }

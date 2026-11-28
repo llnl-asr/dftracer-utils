@@ -50,8 +50,8 @@ TEST_SUITE("hash_table_aggregation") {
     TEST_CASE("aggregation build populates the file hash table") {
         auto dir = dftu_utils_test::make_unique_test_path("hashagg");
         REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String gz = dstd::String((dir / "trace.pfw.gz").str());
-        const dstd::String index_dir = dstd::String((dir / "idx").str());
+        const dstd::Path gz = dir / "trace.pfw.gz";
+        const dstd::Path index_dir = dir / "idx";
         gzip_member_helpers::write_single_member(gz, make_trace_with_fh(50));
 
         trace::index::build::ResolveAndBuildInput input;
@@ -61,7 +61,7 @@ TEST_SUITE("hash_table_aggregation") {
         input.require_bloom = false;
         input.build_bloom = false;
 
-        dstd::String index_path;
+        dstd::Path index_path;
         dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
             auto res =
                 co_await trace::index::build::resolve_and_build_index(input);
@@ -71,8 +71,8 @@ TEST_SUITE("hash_table_aggregation") {
         REQUIRE_FALSE(index_path.empty());
 
         using ::dftracer::utils::trace::index::plan::GroupResolver;
-        const dftracer::utils::trace::index::plan::RowSetFile file{gz,
-                                                                   index_path};
+        const dftracer::utils::trace::index::plan::RowSetFile file{
+            dstd::Path(gz), dstd::Path(index_path)};
         const GroupResolver::Column column{"path", "files", "fhash", "path"};
         const GroupResolver files(
             dstd::Span<const dftracer::utils::trace::index::plan::RowSetFile>(

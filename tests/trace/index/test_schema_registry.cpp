@@ -44,7 +44,7 @@ bool mentions(dstd::StringView text, dstd::StringView part) {
 
 // nginx-style JSON logs over small gzip members: `upstream` is constant for
 // runs of 300 records, so chunks hold disjoint upstreams.
-dstd::String write_nginx(dstd::CStringView dir, int records) {
+dstd::Path write_nginx(dstd::PathView dir, int records) {
     dstd::String out;
     for (int i = 0; i < records; ++i)
         dstd::fmt_append<
@@ -410,27 +410,27 @@ TEST_SUITE("SchemaRegistry") {
 
     TEST_CASE("a directory of specs loads once") {
         dftu_utils_test::TestEnvironment env(1);
-        const auto dir = env.dir() + "/specs";
+        const auto dir = env.dir() / "specs";
         REQUIRE(dstd::fs::create_directories(dir).has_value());
-        dstd::fs::write_file(dstd::PathView(dir + "/a.yaml"), "id: dir_a\n")
+        dstd::fs::write_file(dstd::PathView(dir / "a.yaml"), "id: dir_a\n")
             .discard();
-        dstd::fs::write_file(dstd::PathView(dir + "/b.json"),
+        dstd::fs::write_file(dstd::PathView(dir / "b.json"),
                              R"({"id":"dir_b","extends":"dir_a"})")
             .discard();
-        dstd::fs::write_file(dstd::PathView(dir + "/notes.txt"), "not a spec")
+        dstd::fs::write_file(dstd::PathView(dir / "notes.txt"), "not a spec")
             .discard();
-        dftu_utils_test::ok(trace::index::load_schemas(dir));
+        dftu_utils_test::ok(trace::index::load_schemas(dir.str()));
         REQUIRE(dftu_utils_test::ok(trace::index::find_schema("dir_b")) !=
                 nullptr);
-        dftu_utils_test::ok(trace::index::load_schemas(dir));
+        dftu_utils_test::ok(trace::index::load_schemas(dir.str()));
 
-        const auto bad = env.dir() + "/broken";
+        const auto bad = env.dir() / "broken";
         REQUIRE(dstd::fs::create_directories(bad).has_value());
-        dstd::fs::write_file(dstd::PathView(bad + "/c.yaml"),
+        dstd::fs::write_file(dstd::PathView(bad / "c.yaml"),
                              "id: dir_c\nbogus: 1\n")
             .discard();
         const auto what =
-            error_of([&] { return trace::index::load_schemas(bad); });
+            error_of([&] { return trace::index::load_schemas(bad.str()); });
         CHECK(mentions(what, "c.yaml"));
         CHECK(mentions(what, "bogus"));
     }
@@ -476,12 +476,12 @@ TEST_SUITE("SchemaRegistry") {
     TEST_CASE("a user schema from the index directory is detected and used") {
         dftu_utils_test::TestEnvironment env(1);
         const auto gz = write_nginx(env.dir(), 3000);
-        const auto index_dir = env.dir() + "/idx";
+        const auto index_dir = env.dir() / "idx";
         REQUIRE(
-            dstd::fs::create_directories(index_dir + "/schemas").has_value());
+            dstd::fs::create_directories(index_dir / "schemas").has_value());
         // path_budget 1: the always-indexed field and the first other path.
         dstd::fs::write_file(
-            dstd::PathView(index_dir + "/schemas/nginx.yaml"),
+            dstd::PathView(index_dir / "schemas" / "nginx.yaml"),
             dstd::String(
                 "id: idx_nginx\nfields:\n  remote_addr: {type: string}\n  "
                 "status: {type: int}\n  request_time: {type: float}\n  "
@@ -490,8 +490,8 @@ TEST_SUITE("SchemaRegistry") {
             .discard();
         trace::index::IndexerOptions o;
         o.index_dir = index_dir;
-        auto indexer = dftu_utils_test::ok(trace::index::Indexer::open(
-            {dstd::String(dstd::StringView(gz))}, o));
+        auto indexer = dftu_utils_test::ok(
+            trace::index::Indexer::open({dstd::String(gz.str())}, o));
         dftu_utils_test::ok(indexer.build());
         const auto files = dftu_utils_test::ok(indexer.files());
         REQUIRE(files.size() == 1);
@@ -561,16 +561,13 @@ TEST_SUITE("SchemaDetection") {
     static dstd::String write_file(dftu_utils_test::TestEnvironment & env,
                                    dstd::StringView name, dstd::StringView text,
                                    bool gz) {
-        dstd::String plain(dstd::StringView(env.dir()));
-        plain += "/";
-        plain += name;
-        dstd::fs::write_file(dstd::PathView(plain), text).discard();
-        if (!gz) return plain;
-        const auto out = plain + ".gz";
-        REQUIRE(dftu_utils_test::compress_file_to_gzip(dstd::String(plain),
-                                                       dstd::String(out)));
+        const dstd::Path plain = env.dir() / name;
+        dstd::fs::write_file(plain, text).discard();
+        if (!gz) return dstd::String(plain.str());
+        const dstd::Path out(dstd::fmt<"{}.gz">(plain));
+        REQUIRE(dftu_utils_test::compress_file_to_gzip(plain, out));
         dstd::fs::remove(plain).discard();
-        return out;
+        return dstd::String(out.str());
     }
 
     static dstd::String chosen(dstd::Span<const dstd::String> lines) {
@@ -702,7 +699,7 @@ TEST_SUITE("SchemaDetection") {
 
     TEST_CASE("a trace that cannot be read is an Io error") {
         dftu_utils_test::TestEnvironment env(1);
-        const dstd::String missing = env.dir() + "/missing.pfw";
+        const dstd::Path missing = env.dir() / "missing.pfw";
         dftu_utils_test::expect_error(
             trace::index::explain_file_schema(missing), common::ErrorCode::Io);
         dftu_utils_test::expect_error(trace::index::detect_file_schema(missing),
@@ -711,8 +708,8 @@ TEST_SUITE("SchemaDetection") {
 
     TEST_CASE("a schema spec file that does not exist is an Io error") {
         dftu_utils_test::TestEnvironment env(1);
-        const dstd::String missing = env.dir() + "/missing.yaml";
-        const auto loaded = trace::index::load_schemas(missing);
+        const dstd::Path missing = env.dir() / "missing.yaml";
+        const auto loaded = trace::index::load_schemas(missing.str());
         REQUIRE_FALSE(loaded.has_value());
         CHECK(loaded.error().is_code(common::ErrorCode::Io));
     }
@@ -735,9 +732,9 @@ TEST_SUITE("SchemaDetection") {
 
     TEST_CASE("a failed environment load is reported by every reader") {
         dftu_utils_test::TestEnvironment env(1);
-        const dstd::String dir = env.dir() + "/env_specs";
+        const dstd::Path dir = env.dir() / "env_specs";
         REQUIRE(dstd::fs::create_directories(dir).has_value());
-        dstd::fs::write_file(dstd::PathView(dir + "/a.yaml"),
+        dstd::fs::write_file(dstd::PathView(dir / "a.yaml"),
                              "id: env_broken\nbogus: 1\n")
             .discard();
         ::setenv("DFTRACER_UTILS_SCHEMA_PATH", dir.c_str(), 1);
@@ -764,10 +761,12 @@ TEST_SUITE("SchemaDetection") {
         dftu_utils_test::expect_error(trace::index::explain_schema({}),
                                       invalid);
         dftu_utils_test::expect_error(
-            trace::index::explain_file_schema(dir + "/a.yaml"), invalid);
+            trace::index::explain_file_schema(dstd::PathView(dir) / "a.yaml"),
+            invalid);
         dftu_utils_test::expect_error(
-            trace::index::detect_file_schema(dir + "/a.yaml"), invalid);
-        dstd::fs::write_file(dstd::PathView(dir + "/a.yaml"),
+            trace::index::detect_file_schema(dstd::PathView(dir) / "a.yaml"),
+            invalid);
+        dstd::fs::write_file(dstd::PathView(dir) / "a.yaml",
                              "id: env_fixed\nfields: {a: {type: int}}\n")
             .discard();
         CHECK(dftu_utils_test::ok(trace::index::schemas_json())
@@ -830,7 +829,7 @@ TEST_SUITE("SchemaDetection") {
 
     TEST_CASE("file detection is cached until the file changes") {
         dftu_utils_test::TestEnvironment env(1);
-        const auto path = env.dir() + "/c.ndjson";
+        const auto path = env.dir() / "c.ndjson";
         dstd::fs::write_file(dstd::PathView(path), dstd::String("{\"k\":1}\n"))
             .discard();
         CHECK(dftu_utils_test::ok_ref(trace::index::detect_file_schema(path))

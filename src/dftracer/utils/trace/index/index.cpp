@@ -127,7 +127,7 @@ Index::Impl::find_store() {
         std::lock_guard<std::mutex> lock(mutex);
         if (store) return store;
     }
-    const auto present = dstd::fs::exists(dstd::PathView(store_dir));
+    const auto present = dstd::fs::exists(store_dir);
     if (!present.has_value() || !*present)
         return dstd::Optional<dftracer::utils::store::Store>{};
     auto opened = open_store();
@@ -161,7 +161,7 @@ Snapshot IndexAccess::make_snapshot(
     return Snapshot(std::move(state));
 }
 
-FileBuild IndexAccess::make_build(dstd::String root,
+FileBuild IndexAccess::make_build(dstd::Path root,
                                   dftracer::utils::store::Store store,
                                   dftracer::utils::store::ScopeKey scope,
                                   const SourceStat& stat) {
@@ -169,7 +169,7 @@ FileBuild IndexAccess::make_build(dstd::String root,
         std::move(root), std::move(store), std::move(scope), stat));
 }
 
-const dstd::String& IndexAccess::root(const Index& index) {
+dstd::PathView IndexAccess::root(const Index& index) {
     return index.impl_->root;
 }
 
@@ -300,7 +300,7 @@ void IndexAccess::clear(FileBuild& build,
     impl.cleared.push_back(*registered);
 }
 
-FileBuild::Impl::Impl(dstd::String index_root, dftracer::utils::store::Store s,
+FileBuild::Impl::Impl(dstd::Path index_root, dftracer::utils::store::Store s,
                       dftracer::utils::store::ScopeKey key,
                       const SourceStat& stat)
     : root(std::move(index_root)), store(std::move(s)), scope(std::move(key)) {
@@ -554,10 +554,10 @@ dstd::Expected<dstd::Vector<FileRef>, dstd::Error> Snapshot::files() const {
     return out;
 }
 
-bool is_append_of(dstd::StringView path, std::uint64_t size,
+bool is_append_of(dstd::PathView path, std::uint64_t size,
                   const SourceStat& stored) {
     if (size <= stored.size) return false;
-    auto file = dstd::File::open(dstd::PathView(path), {});
+    auto file = dstd::File::open(path, {});
     if (!file) return false;
     return fileio::calculate_file_hash(*file, stored.size) == stored.hash;
 }
@@ -612,7 +612,7 @@ constexpr std::size_t INDEX_ROOTS_RETAINED = 64;
 class RetainedRoots {
    public:
     template <class Make>
-    Index find_or_add(dstd::StringView root, Make make) {
+    Index find_or_add(dstd::PathView root, Make make) {
         memory::detail::Scope general(memory::detail::Manager::get().general());
         // Both are destroyed after the lock is gone: dropping the last handle
         // of a store closes it.
@@ -660,7 +660,7 @@ class RetainedRoots {
         dropped.swap(roots_);
     }
 
-    void forget(dstd::StringView root) {
+    void forget(dstd::PathView root) {
         Held dropped;
         std::lock_guard<std::shared_mutex> lock(mutex_);
         const auto known = find(root);
@@ -670,10 +670,10 @@ class RetainedRoots {
 
    private:
     struct Entry {
-        Entry(dstd::StringView key, Index handle, std::uint64_t tick)
-            : root(key), index(std::move(handle)), used(tick) {}
+        Entry(dstd::PathView key, Index handle, std::uint64_t tick)
+            : root(key.str()), index(std::move(handle)), used(tick) {}
 
-        dstd::String root;
+        dstd::Path root;
         Index index;
         /// The tick of the last open, so the entry that went unused longest
         /// is the one dropped past the limit.
@@ -685,10 +685,10 @@ class RetainedRoots {
         return tick_.fetch_add(1, std::memory_order_relaxed) + 1;
     }
 
-    Held::iterator find(dstd::StringView root) {
+    Held::iterator find(dstd::PathView root) {
         return std::find_if(
             roots_.begin(), roots_.end(),
-            [&](const auto& held) { return held.root == root; });
+            [&](const auto& held) { return held.root.str() == root.str(); });
     }
 
     std::shared_mutex mutex_;
@@ -710,9 +710,7 @@ RetainedRoots& retained_roots() {
 
 }  // namespace
 
-void release_root(dstd::StringView root) {
-    retained_roots().forget(dstd::String(root));
-}
+void release_root(dstd::PathView root) { retained_roots().forget(root); }
 
 void release_all_roots() {
     cache::clear_cache_roots();
@@ -723,11 +721,11 @@ void release_all_roots() {
     }
 }
 
-dstd::Expected<Index, dstd::Error> Index::open(dstd::StringView root) {
+dstd::Expected<Index, dstd::Error> Index::open(dstd::PathView root) {
     if (root.empty()) return invalid("index: the root is empty");
     return retained_roots().find_or_add(root, [root] {
         auto impl = dstd::make_shared<Impl>();
-        impl->root = dstd::String(root);
+        impl->root = dstd::Path(root);
         impl->store_dir = trace::index::store_dir(impl->root);
         return Index(std::move(impl));
     });

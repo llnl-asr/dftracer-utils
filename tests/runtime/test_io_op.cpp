@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -55,11 +56,14 @@ using runtime::io::IoOpKind;
 
 class TempFile {
    public:
-    TempFile() : TempFile(dstd::fs::temp_directory().str()) {}
-    explicit TempFile(dstd::StringView folder) {
-        const dstd::FmtResult written = dstd::fmt_to<"{}/dftu_io_op_XXXXXX">(
-            path_, sizeof(path_) - 1, folder);
-        path_[written.size] = '\0';
+    TempFile() : TempFile(dstd::fs::temp_directory()) {}
+    explicit TempFile(dstd::PathView folder) {
+        const dstd::Path tmpl = folder / "dftu_io_op_XXXXXX";
+        const std::size_t size = tmpl.str().size() < sizeof(path_)
+                                     ? tmpl.str().size()
+                                     : sizeof(path_) - 1;
+        std::memcpy(path_, tmpl.c_str(), size);
+        path_[size] = '\0';
         fd_ = ::mkstemp(path_);
         REQUIRE(fd_ >= 0);
     }
@@ -76,41 +80,45 @@ class TempFile {
 
 class TempDir {
    public:
-    TempDir() : TempDir(dstd::fs::temp_directory().str()) {}
-    explicit TempDir(dstd::StringView folder) {
-        const dstd::FmtResult written = dstd::fmt_to<"{}/dftu_io_dir_XXXXXX">(
-            path_, sizeof(path_) - 1, folder);
-        path_[written.size] = '\0';
+    TempDir() : TempDir(dstd::fs::temp_directory()) {}
+    explicit TempDir(dstd::PathView folder) {
+        const dstd::Path tmpl = folder / "dftu_io_dir_XXXXXX";
+        const std::size_t size = tmpl.str().size() < sizeof(path_)
+                                     ? tmpl.str().size()
+                                     : sizeof(path_) - 1;
+        std::memcpy(path_, tmpl.c_str(), size);
+        path_[size] = '\0';
         REQUIRE(::mkdtemp(path_) != nullptr);
     }
     ~TempDir() { dstd::fs::remove_all(dstd::PathView(path_)).discard(); }
-    dstd::String join(dstd::StringView name) const {
-        return dstd::fmt<"{}/{}">(path_, name);
+    dstd::Path join(dstd::StringView name) const {
+        return dstd::PathView(path_) / name;
     }
 
    private:
     char path_[512];
 };
 
-void write_text(dstd::CStringView path, dstd::StringView text) {
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+void write_text(dstd::PathView path, dstd::StringView text) {
+    const int fd = ::open(dstd::String(path.str()).c_str(),
+                          O_WRONLY | O_CREAT | O_TRUNC, 0644);
     REQUIRE(fd >= 0);
     const auto length = static_cast<ssize_t>(text.size());
     REQUIRE(::write(fd, text.data(), text.size()) == length);
     ::close(fd);
 }
 
-dstd::String read_text(dstd::CStringView path) {
+dstd::String read_text(dstd::PathView path) {
     char buffer[256] = {};
-    const int fd = ::open(path.c_str(), O_RDONLY);
+    const int fd = ::open(dstd::String(path.str()).c_str(), O_RDONLY);
     if (fd < 0) return dstd::String("<missing>");
     const ssize_t got = ::read(fd, buffer, sizeof(buffer) - 1);
     ::close(fd);
     return got < 0 ? dstd::String("<unreadable>") : dstd::String(buffer);
 }
 
-bool is_on_disk(dstd::CStringView path) {
-    return ::access(path.c_str(), F_OK) == 0;
+bool is_on_disk(dstd::PathView path) {
+    return ::access(dstd::String(path.str()).c_str(), F_OK) == 0;
 }
 
 struct Write {
@@ -1146,8 +1154,8 @@ TEST_CASE("io op: a parked worker resumes, with no timed enter") {
 TEST_CASE("io op: unlink removes a file, and a missing one gives -ENOENT") {
     on_each_backend([](Runtime& rt) {
         TempDir dir;
-        const dstd::String path = dir.join("file");
-        const dstd::String missing = dir.join("missing");
+        const dstd::Path path = dir.join("file");
+        const dstd::Path missing = dir.join("missing");
         write_text(path, "bytes");
         ssize_t unlinked = 1;
         ssize_t unlink_missing = 1;
@@ -1165,8 +1173,8 @@ TEST_CASE("io op: unlink removes a file, and a missing one gives -ENOENT") {
 TEST_CASE("io op: the renamed file is found under its new name") {
     on_each_backend([](Runtime& rt) {
         TempDir dir;
-        const dstd::String from = dir.join("from");
-        const dstd::String to = dir.join("to");
+        const dstd::Path from = dir.join("from");
+        const dstd::Path to = dir.join("to");
         write_text(from, "moved bytes");
         ssize_t renamed = 1;
         auto body = [&]() -> coro::CoroTask<void> {
@@ -1182,8 +1190,8 @@ TEST_CASE("io op: the renamed file is found under its new name") {
 TEST_CASE("io op: mkdir makes a directory and rmdir refuses a full one") {
     on_each_backend([](Runtime& rt) {
         TempDir dir;
-        const dstd::String sub = dir.join("sub");
-        const dstd::String inside = dstd::fmt<"{}/file">(sub);
+        const dstd::Path sub = dir.join("sub");
+        const dstd::Path inside = sub / "file";
         ssize_t made = 1;
         ssize_t made_again = 0;
         ssize_t full = 0;
@@ -1296,9 +1304,9 @@ std::uint16_t bound_port(int fd) {
 TEST_CASE("io op: linkat makes a second name and symlinkat a link") {
     on_each_backend([](Runtime& rt) {
         TempDir dir;
-        const dstd::String from = dir.join("from");
-        const dstd::String hard = dir.join("hard");
-        const dstd::String soft = dir.join("soft");
+        const dstd::Path from = dir.join("from");
+        const dstd::Path hard = dir.join("hard");
+        const dstd::Path soft = dir.join("soft");
         write_text(from, "linked bytes");
         ssize_t linked = 1;
         ssize_t linked_again = 0;
@@ -1328,7 +1336,7 @@ TEST_CASE("io op: linkat makes a second name and symlinkat a link") {
         CHECK(read_text(hard) == "linked bytes");
         char target[256] = {};
         REQUIRE(::readlink(soft.c_str(), target, sizeof(target) - 1) > 0);
-        CHECK(from == target);
+        CHECK(from.str() == target);
         CHECK(read_text(soft) == "linked bytes");
     });
 }

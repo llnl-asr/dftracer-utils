@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 
 #include <mutex>
 
@@ -20,26 +21,26 @@ dstd::SharedPtr<InputStatCache> published() {
 
 }  // namespace
 
-bool InputStatCache::find(dstd::StringView path, InputFileStat& out) const {
+bool InputStatCache::find(dstd::PathView path, InputFileStat& out) const {
     std::shared_lock lock(mutex_);
     if (!map_) return false;
-    const auto it = map_->find(path);
+    const auto it = map_->find(path.str());
     if (it == map_->end()) return false;
     out = it->second;
     return true;
 }
 
-void InputStatCache::insert(dstd::StringView path, const InputFileStat& st) {
+void InputStatCache::insert(dstd::PathView path, const InputFileStat& st) {
     std::unique_lock lock(mutex_);
     if (!map_)
         map_ = dstd::make_unique<dstd::HashMap<dstd::String, InputFileStat>>();
-    map_->emplace(dstd::String(path), st);
+    map_->emplace(dstd::String(path.str()), st);
 }
 
-void InputStatCache::erase(dstd::StringView path) {
+void InputStatCache::erase(dstd::PathView path) {
     std::unique_lock lock(mutex_);
     if (!map_) return;
-    const auto it = map_->find(path);
+    const auto it = map_->find(path.str());
     if (it != map_->end()) map_->erase(it);
 }
 
@@ -56,26 +57,26 @@ InputStatScope::~InputStatScope() {
     if (g_published == cache_) g_published.reset();
 }
 
-bool stat_input(dstd::CStringView path, InputFileStat& out) {
+bool stat_input(dstd::PathView path, InputFileStat& out) {
     const dstd::SharedPtr<InputStatCache> cache = published();
-    if (!cache) return stat_path(path.view(), out);
-    if (cache->find(path.view(), out)) return true;
-    if (!stat_path(path.view(), out)) return false;
-    cache->insert(path.view(), out);
+    if (!cache) return stat_path(path, out);
+    if (cache->find(path, out)) return true;
+    if (!stat_path(path, out)) return false;
+    cache->insert(path, out);
     return true;
 }
 
-bool cached_input(dstd::StringView path, InputFileStat& out) {
+bool cached_input(dstd::PathView path, InputFileStat& out) {
     const dstd::SharedPtr<InputStatCache> cache = published();
     return cache && cache->find(path, out);
 }
 
-void remember_input(dstd::StringView path, const InputFileStat& st) {
+void remember_input(dstd::PathView path, const InputFileStat& st) {
     const dstd::SharedPtr<InputStatCache> cache = published();
     if (cache) cache->insert(path, st);
 }
 
-void forget_input(dstd::StringView path) {
+void forget_input(dstd::PathView path) {
     const dstd::SharedPtr<InputStatCache> cache = published();
     if (cache) cache->erase(path);
 }

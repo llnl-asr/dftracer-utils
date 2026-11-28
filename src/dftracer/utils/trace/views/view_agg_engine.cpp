@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -1195,7 +1196,7 @@ namespace {
 
 // A paginated result is never cached.
 void persist_rollup(const ViewPlan& plan, const dataframe::AggState& state) {
-    const dstd::String rdir =
+    const dstd::Path rdir =
         dftracer::utils::trace::index::cache::rollup_cache_path(plan);
     if (rdir.empty()) return;
     auto db = dftracer::utils::trace::index::cache::open_rollup_db(

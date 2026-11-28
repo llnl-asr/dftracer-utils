@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -48,14 +49,16 @@ void check_fails_on_read_only_dir(dstd::String env_name, dstd::String tool) {
     REQUIRE(env.is_valid());
     const auto trace_gz = env.create_dft_test_gzip_file(20);
     REQUIRE(!trace_gz.empty());
-    const dstd::String trace = env.dir() + "/trace.pfw.gz";
+    const dstd::Path trace = env.dir() / "trace.pfw.gz";
     REQUIRE(dstd::fs::rename(trace_gz, trace).has_value());
 
-    ReadOnlyDir read_only(env.dir());
+    ReadOnlyDir read_only(env.dir().str());
     dftu_utils_test::set_test_library_path(binary);
     int rc = 0;
     const auto output = dftu_utils_test::run_process_capture(
-        binary, dftu_utils_test::span_of<dstd::String>({env.dir()}), true, &rc);
+        binary,
+        dftu_utils_test::span_of<dstd::String>({dstd::String(env.dir().str())}),
+        true, &rc);
     CHECK(rc == 1);
     CHECK(output.find("Error:") != dstd::String::npos);
 }

@@ -122,8 +122,8 @@ inline Runtime& store_runtime() {
 inline dstd::UniquePtr<engine::Writer> make_writer(
     const dftu_utils_test::ScopedTestDir& dir,
     const engine::WriterOptions& options) {
-    auto created =
-        engine::Writer::create(dir.str(), *store_runtime().executor(), options);
+    auto created = engine::Writer::create(dir.path(),
+                                          *store_runtime().executor(), options);
     REQUIRE(created.has_value());
     return std::move(*created);
 }
@@ -203,7 +203,7 @@ inline void fold_text(Batch& batch, dstd::StringView key,
 }
 
 template <class... Args>
-auto open_snapshot(dstd::StringView root, Args&&... args) {
+auto open_snapshot(dstd::PathView root, Args&&... args) {
     auto snapshot = engine::Snapshot::open(root, std::forward<Args>(args)...);
     REQUIRE(snapshot.has_value());
     return snapshot;
@@ -359,7 +359,7 @@ inline ScopeKey scope_of(dstd::StringView path) {
 }
 
 inline Store open_store(const dftu_utils_test::ScopedTestDir& dir) {
-    auto opened = Store::open(dir.str());
+    auto opened = Store::open(dir.path());
     REQUIRE(opened.has_value());
     return std::move(*opened);
 }

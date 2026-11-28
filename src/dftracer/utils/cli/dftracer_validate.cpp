@@ -40,7 +40,7 @@ class ValidateArgParse : public cli::ArgParse {
 namespace {
 
 struct FileValResult {
-    dstd::String path;
+    dstd::Path path;
     std::size_t total_lines = 0;
     std::size_t invalid_lines = 0;
     std::size_t first_bad_line = 0;
@@ -51,11 +51,11 @@ struct FileValResult {
 // The file inputs plus a recursive trace file scan of the directory. The
 // scanner is spawned on the scope so its recursive walk fans out per
 // subdirectory (parallel readdir); sizes are not needed here.
-coro::CoroTask<dstd::Result<dstd::Vector<dstd::String>>> collect_files(
-    coro::Scope& ctx, dstd::StringView directory,
-    const dstd::Vector<dstd::StringView>* cli_files) {
-    dstd::Vector<dstd::String> files;
-    for (const auto f : *cli_files) files.emplace_back(f);
+coro::CoroTask<dstd::Result<dstd::Vector<dstd::Path>>> collect_files(
+    coro::Scope& ctx, dstd::PathView directory,
+    const dstd::Vector<dstd::PathView>* cli_files) {
+    dstd::Vector<dstd::Path> files;
+    for (const auto f : *cli_files) files.emplace_back(f.str());
     if (!directory.empty()) {
         auto scanned = co_await cli::scan_directory_trace_files(
             ctx, directory, /*recursive=*/true);
@@ -75,8 +75,7 @@ coro::CoroTask<dstd::Result<void>> validate_lines(FileValResult* result) {
     // entry is absent from a shared root index resolves to zero bytes, so
     // validate would read no lines and still count the file as passing
     // without ever decompressing it.
-    const dstd::String std_path(result->path);
-    if (CheckpointIndexerFactory::detect_format(std_path) !=
+    if (CheckpointIndexerFactory::detect_format(result->path) !=
         common::ArchiveFormat::Gzip) {
         co_return dstd::Unexpected<dstd::Error>(dstd::Error{
             dstd::Condition::Parse,
@@ -111,7 +110,7 @@ coro::CoroTask<dstd::Result<void>> validate_lines(FileValResult* result) {
     co_return dstd::Result<void>{};
 }
 
-coro::CoroTask<void> validate_file(dstd::String path, FileValResult* result) {
+coro::CoroTask<void> validate_file(dstd::Path path, FileValResult* result) {
     result->path = std::move(path);
     auto validated = co_await validate_lines(result);
     if (!validated) result->error = validated.error().c_str();
@@ -122,7 +121,7 @@ coro::CoroTask<void> validate_file(dstd::String path, FileValResult* result) {
 }  // namespace
 
 static coro::CoroTask<int> run_validate(const ValidateArgParse* cli) {
-    auto files = dstd::make_shared<dstd::Vector<dstd::String>>();
+    auto files = dstd::make_shared<dstd::Vector<dstd::Path>>();
     dstd::Vector<FileValResult> results;
     const auto executor_threads = cli->runtime_args.executor_threads;
 
@@ -163,17 +162,18 @@ static coro::CoroTask<int> run_validate(const ValidateArgParse* cli) {
         total_lines += r.total_lines;
         if (r.ok) {
             ++passed;
-            DFTRACER_UTILS_LOG_DEBUG("valid: {} ({} lines)", r.path,
+            DFTRACER_UTILS_LOG_DEBUG("valid: {} ({} lines)", r.path.str(),
                                      r.total_lines);
         } else {
             ++failed;
             if (!r.error.empty()) {
-                DFTRACER_UTILS_LOG_ERROR("unreadable: {} ({})", r.path,
+                DFTRACER_UTILS_LOG_ERROR("unreadable: {} ({})", r.path.str(),
                                          r.error);
             } else {
                 DFTRACER_UTILS_LOG_ERROR(
                     "invalid: {} ({} of {} lines bad, first at line {})",
-                    r.path, r.invalid_lines, r.total_lines, r.first_bad_line);
+                    r.path.str(), r.invalid_lines, r.total_lines,
+                    r.first_bad_line);
             }
         }
     }

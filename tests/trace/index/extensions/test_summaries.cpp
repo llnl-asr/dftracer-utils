@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/hash/value_hash.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -284,8 +285,8 @@ TEST_SUITE("summaries") {
 namespace {
 
 // A trace whose events carry name, cat, pid and tid.
-dstd::String write_trace(dftu_utils_test::TestEnvironment& env, int events) {
-    const dstd::String pfw = env.dir() + "/feeders.pfw";
+dstd::Path write_trace(dftu_utils_test::TestEnvironment& env, int events) {
+    const dstd::Path pfw = env.dir() / "feeders.pfw";
     {
         dftu_utils_test::FileOut out(pfw);
         const char* cats[] = {"POSIX", "STDIO", "MPI"};
@@ -296,7 +297,7 @@ dstd::String write_trace(dftu_utils_test::TestEnvironment& env, int events) {
                 << R"(,"dur":5,"args":{}})"
                 << "\n";
     }
-    const dstd::String gz = pfw + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
     REQUIRE(
         dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, 8 * 1024));
     dstd::fs::remove(pfw).discard();
@@ -309,9 +310,8 @@ TEST_SUITE("feeders") {
     TEST_CASE("the column feeder gives the summaries the JSON feeder builds") {
         dftu_utils_test::TestEnvironment env(10);
         constexpr int EVENTS = 4000;
-        const dstd::String gz = write_trace(env, EVENTS);
-        auto ix = dftu_utils_test::ok(
-            Indexer::open({dstd::String(dstd::StringView(gz))}));
+        const dstd::Path gz = write_trace(env, EVENTS);
+        auto ix = dftu_utils_test::ok(Indexer::open({dstd::String(gz.str())}));
         const auto built = dftu_utils_test::ok(ix.build());
         const auto snapshot = dftu_utils_test::index_snapshot(built.index_path);
         const auto file = dftu_utils_test::require_indexed_file(snapshot, gz);

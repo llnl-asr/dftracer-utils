@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/intern_cache.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/duql/lookup.h>
@@ -375,13 +376,13 @@ void ScanCounts::add_to(ExportStats& st) const {
     st.values_unconverted += values_unconverted;
 }
 
-ViewScannerInput& ViewScannerInput::with_file_path(dstd::StringView path) {
-    file_path = path;
+ViewScannerInput& ViewScannerInput::with_file_path(dstd::Path path) {
+    file_path = std::move(path);
     return *this;
 }
 
-ViewScannerInput& ViewScannerInput::with_index_path(dstd::StringView path) {
-    index_path = path;
+ViewScannerInput& ViewScannerInput::with_index_path(dstd::Path path) {
+    index_path = std::move(path);
     return *this;
 }
 

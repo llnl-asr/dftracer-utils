@@ -581,10 +581,10 @@ TEST_CASE("plugin ABI: on_batch hands the batch as columns") {
 
 TEST_CASE("plugin ABI: config tree reads scalars, nested, array, and default") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String path = env.dir() + "/config.json";
+    dstd::Path path = env.dir() / "config.json";
     {
         dstd::fs::write_file(
-            dstd::PathView(path),
+            path,
             dstd::String("{\"threshold\":42,\"ratio\":2.5,\"label\":\"posix\","
                          "\"enabled\":true,\"nested\":{\"inner\":7},"
                          "\"buckets\":[10,20,30]}"))

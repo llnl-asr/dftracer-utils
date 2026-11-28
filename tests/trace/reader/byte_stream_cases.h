@@ -5,6 +5,7 @@
 #include <checkpoint_indexer_helpers.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
@@ -50,17 +51,18 @@ struct ByteRange {
     std::size_t to;
 };
 
-inline String create_variable_line_test_file(const Flavor& fx,
-                                             StringView test_dir,
-                                             std::size_t line_count,
-                                             std::size_t min_line_size = 50,
-                                             std::size_t max_line_size = 500) {
-    String txt_file = String(test_dir) + "/" + fx.stem + ".txt";
-    String gz_file = String(test_dir) + "/" + fx.stem + ".gz";
+inline dftracer::utils::dstd::Path create_variable_line_test_file(
+    const Flavor& fx, dftracer::utils::dstd::PathView test_dir,
+    std::size_t line_count, std::size_t min_line_size = 50,
+    std::size_t max_line_size = 500) {
+    const dftracer::utils::dstd::Path txt_file =
+        test_dir / (String(fx.stem) + ".txt");
+    const dftracer::utils::dstd::Path gz_file =
+        test_dir / (String(fx.stem) + ".gz");
 
     dftu_utils_test::FileOut f(txt_file);
     if (!f.is_open()) {
-        return "";
+        return {};
     }
 
     std::mt19937 rng(fx.seed);
@@ -90,7 +92,7 @@ inline String create_variable_line_test_file(const Flavor& fx,
     f.close();
 
     if (!dftu_utils_test::compress_file_to_gzip(txt_file, gz_file)) {
-        return "";
+        return {};
     }
 
     dftracer::utils::dstd::fs::remove(txt_file).discard();
@@ -120,9 +122,11 @@ class IndexedFile {
     }
 
     dftu_utils_test::TestEnvironment& env() { return env_; }
-    const String& gz_file() const { return gz_file_; }
-    const String& idx_file() const { return idx_file_; }
-    void set_gz_file(String gz_file) { gz_file_ = std::move(gz_file); }
+    const dftracer::utils::dstd::Path& gz_file() const { return gz_file_; }
+    const dftracer::utils::dstd::Path& idx_file() const { return idx_file_; }
+    void set_gz_file(dftracer::utils::dstd::Path gz_file) {
+        gz_file_ = std::move(gz_file);
+    }
 
     dftracer::utils::dstd::SharedPtr<Reader> open_reader() const {
         auto reader =
@@ -135,8 +139,8 @@ class IndexedFile {
 
    private:
     dftu_utils_test::TestEnvironment env_;
-    String gz_file_;
-    String idx_file_;
+    dftracer::utils::dstd::Path gz_file_;
+    dftracer::utils::dstd::Path idx_file_;
 };
 
 inline StreamConfig byte_range(StreamType type, std::size_t from,

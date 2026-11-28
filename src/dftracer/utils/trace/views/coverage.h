@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 
@@ -20,8 +21,8 @@ namespace dftracer::utils::trace::views::detail {
 /// rather than a slow one.
 class CoverageSet {
    public:
-    static dstd::String key(dstd::StringView file, std::uint64_t checkpoint) {
-        dstd::String k(file);
+    static dstd::String key(dstd::PathView file, std::uint64_t checkpoint) {
+        dstd::String k(file.str());
         k += '\x1f';
         k += dstd::to_string(checkpoint);
         return k;
@@ -29,24 +30,24 @@ class CoverageSet {
 
     /// Whole-file unit, for artifacts a single member cannot establish. The
     /// marker is not a digit, so it cannot collide with a checkpoint key.
-    static dstd::String file_key(dstd::StringView file) {
-        dstd::String k(file);
+    static dstd::String file_key(dstd::PathView file) {
+        dstd::String k(file.str());
         k += '\x1f';
         k += '*';
         return k;
     }
 
-    void add(dstd::StringView file, std::uint64_t checkpoint) {
+    void add(dstd::PathView file, std::uint64_t checkpoint) {
         units_.insert(key(file, checkpoint));
     }
 
-    bool covers(dstd::StringView file, std::uint64_t checkpoint) const {
+    bool covers(dstd::PathView file, std::uint64_t checkpoint) const {
         return units_.count(key(file, checkpoint)) != 0;
     }
 
-    void add_file(dstd::StringView file) { units_.insert(file_key(file)); }
+    void add_file(dstd::PathView file) { units_.insert(file_key(file)); }
 
-    bool covers_file(dstd::StringView file) const {
+    bool covers_file(dstd::PathView file) const {
         return units_.count(file_key(file)) != 0;
     }
 
@@ -57,7 +58,7 @@ class CoverageSet {
         dstd::HashMap<dstd::StringView, dstd::Pair<std::size_t, std::size_t>>
             per_file;
         for (const auto& u : units) {
-            auto& c = per_file[u.file_path];
+            auto& c = per_file[u.file_path.str()];
             ++c.first;
             if (covers(u.file_path, u.checkpoint_idx)) ++c.second;
         }
@@ -104,7 +105,7 @@ class PendingCoverage {
     ~PendingCoverage() { abandon(); }
 
     /// Record that `checkpoint` of `file` was scanned end to end.
-    void mark_complete(dstd::StringView file, std::uint64_t checkpoint) {
+    void mark_complete(dstd::PathView file, std::uint64_t checkpoint) {
         pending_.insert(CoverageSet::key(file, checkpoint));
     }
 
@@ -112,7 +113,7 @@ class PendingCoverage {
     /// by artifacts a single member cannot establish: metadata that defines a
     /// hash is emitted at the hash's first use, so a later member referencing
     /// it carries no definition of its own.
-    void mark_file_complete(dstd::StringView file) {
+    void mark_file_complete(dstd::PathView file) {
         pending_.insert(CoverageSet::file_key(file));
     }
 

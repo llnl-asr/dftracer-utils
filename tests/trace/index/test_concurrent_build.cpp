@@ -77,9 +77,9 @@ bool build_files(Runtime& rt, dstd::StringView file) {
     return built.has_value() && built->needs_work.empty();
 }
 
-bool build_directory(Runtime& rt, dstd::StringView directory) {
+bool build_directory(Runtime& rt, dstd::PathView directory) {
     trace::index::build::ResolveAndBuildInput in;
-    in.directory = dstd::String(directory);
+    in.directory = dstd::Path(directory);
     in.require_checkpoints = true;
     return rt
         .submit(trace::index::build::resolve_and_build_index(std::move(in)))
@@ -94,7 +94,7 @@ TEST_SUITE("trace/index/concurrent_build") {
         Runtime rt(4);
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = env.create_dft_test_gzip_file(2000);
-        const dstd::String path{dstd::StringView(trace)};
+        const dstd::String path{dstd::StringView(trace.str())};
         run_overlapping([&] { return build_files(rt, path); },
                         [&] { return build_files(rt, path); }, "same spelling");
         auto ix = dftu_utils_test::ok(Indexer::open({path}, [&] {
@@ -110,8 +110,7 @@ TEST_SUITE("trace/index/concurrent_build") {
         Runtime rt(4);
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = env.create_dft_test_gzip_file(2000);
-        const dstd::String dir{
-            dstd::Path(dstd::StringView(trace)).view().parent().str()};
+        const dstd::String dir{dstd::Path(trace).view().parent().str()};
         run_overlapping([&] { return build_directory(rt, dir); },
                         [&] { return build_directory(rt, dir); }, "directory");
         rt.shutdown();
@@ -121,34 +120,34 @@ TEST_SUITE("trace/index/concurrent_build") {
         Runtime rt(4);
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = env.create_dft_test_gzip_file(2000);
-        const dstd::PathView file{dstd::StringView(trace)};
+        const dstd::PathView file{dstd::StringView(trace.str())};
         const dstd::String parent{file.parent().str()};
         const dstd::String name{file.filename()};
         const dstd::String plain{file.str()};
-        const dstd::String dotted = parent + "/./" + name;
-        REQUIRE(plain != dotted);
+        const dstd::Path dotted = dstd::PathView(parent) / "." / name;
+        REQUIRE(plain != dotted.str());
         run_overlapping([&] { return build_files(rt, plain); },
-                        [&] { return build_files(rt, dotted); }, "dotted");
+                        [&] { return build_files(rt, dotted.str()); },
+                        "dotted");
 
         // Another file, by a path relative to the working directory and by its
         // absolute path.
         const auto other = env.create_dft_test_gzip_file(2100);
         // The working directory is a real path, so the relative and the
         // absolute spelling name one directory for the store too.
-        char* real =
-            ::realpath(dstd::String(dstd::StringView(other)).c_str(), nullptr);
+        char* real = ::realpath(dstd::String(other.str()).c_str(), nullptr);
         REQUIRE(real != nullptr);
         const dstd::String absolute{real};
         ::free(real);
         const dstd::PathView other_file{absolute};
         const dstd::String above{other_file.parent().parent().str()};
-        const dstd::String relative =
-            dstd::String(other_file.parent().filename()) + "/" +
-            dstd::String(other_file.filename());
+        const dstd::Path relative =
+            dstd::PathView(other_file.parent().filename()) /
+            other_file.filename();
         char* here = ::getcwd(nullptr, 0);
         REQUIRE(here != nullptr);
         REQUIRE(::chdir(above.c_str()) == 0);
-        run_overlapping([&] { return build_files(rt, relative); },
+        run_overlapping([&] { return build_files(rt, relative.str()); },
                         [&] { return build_files(rt, absolute); }, "relative");
         REQUIRE(::chdir(here) == 0);
         ::free(here);

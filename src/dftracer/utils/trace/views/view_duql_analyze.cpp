@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/duql/fields.h>
 #include <dftracer/utils/duql/pattern.h>
@@ -756,8 +757,8 @@ dstd::Optional<CacheKey> cache_key(const detail::ViewPlan& given,
     detail::ViewPlan plan = given;
     for (auto& f : plan.files)
         if (f.index_path.empty())
-            f.index_path = internal::determine_index_path(f.file_path, "");
-    const dstd::String path = trace::index::cache::lookup_cache_path(plan);
+            f.index_path = internal::determine_index_path(f.file_path);
+    const dstd::Path path = trace::index::cache::lookup_cache_path(plan);
     if (path.empty()) return dstd::nullopt;
     detail::plan_record_schema(plan);
     // A `data` side reads the View as given: its filters are part of it.
@@ -773,7 +774,7 @@ dstd::Optional<CacheKey> cache_key(const detail::ViewPlan& given,
     }
     const auto sig = trace::index::cache::lookup_signature(plan, key);
     if (!sig) return dstd::nullopt;
-    return CacheKey{dstd::String(path.data(), path.size()), *sig};
+    return CacheKey{dstd::String(path.str()), *sig};
 }
 
 }  // namespace dftracer::utils::trace::views::duql_detail

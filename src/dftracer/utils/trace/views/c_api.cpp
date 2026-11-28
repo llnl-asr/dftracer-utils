@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/internal/lazyframe_handle.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/internal/duql_handle.h>
@@ -232,8 +233,11 @@ dftu_view* dftu_view_from_files(const char* const* paths,
     for (std::int32_t i = 0; i < n; ++i) {
         if (!paths[i]) return nullptr;
         ViewFile f;
-        f.file_path = paths[i];
-        if (index_paths && index_paths[i]) f.index_path = index_paths[i];
+        f.file_path = dftracer::utils::dstd::Path(
+            dftracer::utils::dstd::StringView(paths[i]));
+        if (index_paths && index_paths[i])
+            f.index_path = dftracer::utils::dstd::Path(
+                dftracer::utils::dstd::StringView(index_paths[i]));
         files.push_back(std::move(f));
     }
     return wrap(trace::views::detail::scan::from_files(std::move(files)));
@@ -242,10 +246,15 @@ dftu_view* dftu_view_from_files(const char* const* paths,
 dftu_view* dftu_view_from_directory(const char* dir, const char* index_dir,
                                     dftu_runtime* rt) {
     if (!dir) return nullptr;
-    auto planned = runtime_of(rt)
-                       .submit(trace::views::detail::scan::from_directory(
-                           dir, index_dir ? index_dir : ""))
-                       .get();
+    auto planned =
+        runtime_of(rt)
+            .submit(trace::views::detail::scan::from_directory(
+                dftracer::utils::dstd::Path(
+                    dftracer::utils::dstd::StringView(dir)),
+                index_dir ? dftracer::utils::dstd::Path(
+                                dftracer::utils::dstd::StringView(index_dir))
+                          : dftracer::utils::dstd::Path()))
+            .get();
     if (!planned) return nullptr;
     trace::views::detail::scan::ScanPlan v = std::move(*planned);
     if (v->files.empty()) return nullptr;

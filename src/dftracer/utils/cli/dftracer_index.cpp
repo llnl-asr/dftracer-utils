@@ -46,7 +46,7 @@ class IndexArgParse : public cli::ArgParse {
     std::size_t read_batch_size = 4ull * 1024 * 1024;
     std::size_t expected_entries = 1024;
     double false_positive_rate = 0.01;
-    dstd::Vector<dstd::StringView> plugins;
+    dstd::Vector<dstd::PathView> plugins;
 
     explicit IndexArgParse(cli::ArgParser& p) : ArgParse(p) {
         indexing.index_dir_help =
@@ -132,11 +132,14 @@ static coro::CoroTask<dstd::Result<int>> select_stale_task(ResolverInput input,
 // Indexes `paths` through the Indexer, which reads them with the file format
 // that claims each. Split out for the same reason as select_stale_task.
 static coro::CoroTask<dstd::Result<trace::index::IndexStatus>>
-build_format_files(dstd::Vector<dstd::String> paths,
+build_format_files(dstd::Vector<dstd::Path> paths,
                    trace::index::IndexerOptions options, bool force,
                    coro::Scope& scope) {
+    dstd::Vector<dstd::String> inputs;
+    inputs.reserve(paths.size());
+    for (const dstd::Path& path : paths) inputs.emplace_back(path.str());
     auto opened =
-        trace::index::Indexer::open(std::move(paths), std::move(options));
+        trace::index::Indexer::open(std::move(inputs), std::move(options));
     if (!opened) co_return opened.error();
     trace::index::Indexer indexer = std::move(*opened);
     auto building = force ? indexer.rebuild(scope) : indexer.build(scope);
@@ -175,9 +178,9 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
     // Without --index-dir the index goes next to the input data, where
     // determine_index_path(file, "") puts each file's index. The top-level
     // scanner is non-recursive, so all input files share log_dir.
-    const dstd::String index_dir = cli->indexing.index_dir.empty()
-                                       ? dstd::String(log_dir.str())
-                                       : dstd::String(cli->indexing.index_dir);
+    const dstd::Path index_dir = cli->indexing.index_dir.empty()
+                                     ? log_dir
+                                     : dstd::Path(cli->indexing.index_dir);
     const auto expected_entries = cli->expected_entries;
     const auto false_positive_rate = cli->false_positive_rate;
 
@@ -188,7 +191,7 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
     dstd::Optional<plugins::host::Plugins> loaded;
     if (!cli->plugins.empty()) {
         auto builder = plugins::host::Plugins::builder();
-        for (const auto& path : cli->plugins) builder.add(dstd::String(path));
+        for (const auto& path : cli->plugins) builder.add(dstd::Path(path));
         auto built = builder.build();
         if (!built) {
             DFTRACER_UTILS_LOG_ERROR("Failed to load plugins: {}",
@@ -252,14 +255,13 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
         stage_start = now;
     };
 
-    auto scanned =
-        cli::scan_trace_files_on_pool(cli->runtime_args, log_dir.str());
+    auto scanned = cli::scan_trace_files_on_pool(cli->runtime_args, log_dir);
     if (!scanned) co_return cli::report_error(scanned.error());
     auto matched_entries = std::move(*scanned);
 
     const auto start_time = dstd::steady_now();
     if (matched_entries.empty()) {
-        DFTRACER_UTILS_LOG_ERROR("No trace files found in: {}", log_dir);
+        DFTRACER_UTILS_LOG_ERROR("No trace files found in: {}", log_dir.str());
         co_return 1;
     }
     DFTRACER_UTILS_LOG_INFO("Found {} input files", matched_entries.size());
@@ -267,18 +269,18 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
 
     // A file that a plugin file format claims, or that --format gives to one,
     // is indexed through the Indexer, one granule per chunk of the format.
-    dstd::Vector<dstd::String> format_files;
+    dstd::Vector<dstd::Path> format_files;
     std::size_t format_count = 0;
     {
         dstd::Vector<runtime::fs::FoundFile> trace_entries;
         for (auto& entry : matched_entries) {
-            auto reader = dataframe::claim_trace_reader(entry.path.str(),
-                                                        cli->reader.format);
+            auto reader =
+                dataframe::claim_trace_reader(entry.path, cli->reader.format);
             if (!reader) co_return cli::report_error(reader.error());
             if (reader->is_builtin())
                 trace_entries.push_back(std::move(entry));
             else
-                format_files.emplace_back(entry.path.str());
+                format_files.push_back(entry.path);
         }
         matched_entries = std::move(trace_entries);
     }
@@ -309,7 +311,7 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
     }
 
     std::size_t skipped_fresh = 0;
-    dstd::HashSet<dstd::String> stale_tiers;
+    dstd::Set<dstd::Path> stale_tiers;
     if (!force_rebuild) {
         ResolverInput resolve_input;
         resolve_input.entries = matched_entries;
@@ -340,12 +342,12 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
         co_return 0;
     }
 
-    dstd::Vector<dstd::String> input_files;
+    dstd::Vector<dstd::Path> input_files;
     dstd::Vector<std::size_t> scanned_sizes;
     input_files.reserve(matched_entries.size());
     scanned_sizes.reserve(matched_entries.size());
     for (const auto& entry : matched_entries) {
-        input_files.emplace_back(entry.path.str());
+        input_files.push_back(entry.path);
         scanned_sizes.push_back(entry.size);
     }
 
@@ -360,7 +362,7 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
                   [&](std::size_t a, std::size_t b) {
                       return logical[a] < logical[b];
                   });
-        dstd::Vector<dstd::String> files(input_files.size());
+        dstd::Vector<dstd::Path> files(input_files.size());
         dstd::Vector<std::size_t> sizes(input_files.size());
         for (std::size_t i = 0; i < order.size(); ++i) {
             files[i] = std::move(input_files[order[i]]);
@@ -377,14 +379,14 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
         common::estimate_per_file_bytes(scanned_sizes) * scanned_sizes.size();
     cli::warn_if_memory_tight(required_bytes);
 
-    const dstd::String agg_index =
+    const dstd::Path agg_index =
         trace::internal::determine_index_path(input_files.front(), index_dir);
     for (const auto& root : stale_tiers) {
         auto cleared = clear_aggregation(root);
         if (!cleared) co_return cli::report_error(cleared.error());
     }
     if (force_rebuild && !stale_tiers.contains(agg_index)) {
-        auto agg_exists = dstd::fs::exists(dstd::PathView(agg_index));
+        auto agg_exists = dstd::fs::exists(agg_index);
         if (!agg_exists.has_value())
             co_return cli::report_error(agg_exists.error());
         if (*agg_exists) {
@@ -446,8 +448,8 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
 
     for (const auto& r : batch_result.results) {
         if (!r.success && !r.was_skipped) {
-            DFTRACER_UTILS_LOG_ERROR("Failed to index {}: {}", r.file_path,
-                                     r.error_message);
+            DFTRACER_UTILS_LOG_ERROR("Failed to index {}: {}",
+                                     r.file_path.str(), r.error_message);
         }
     }
     co_return batch_result.failed > 0 ? 1 : 0;

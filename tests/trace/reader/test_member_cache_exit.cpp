@@ -37,12 +37,11 @@ TEST_CASE("member cache: fills from a read then returns" * doctest::skip()) {
     const auto dir = common::Env::get(TEST_DIR_ENV);
     REQUIRE(dir.has_value());
     const dstd::String root(*dir);
-    const dstd::String plain = root + "/plain.pfw";
-    const dstd::String gz = root + "/trace.pfw.gz";
-    const dstd::String index_dir = root + "/idx";
+    const dstd::Path plain = dstd::PathView(root) / "plain.pfw";
+    const dstd::Path gz = dstd::PathView(root) / "trace.pfw.gz";
+    const dstd::Path index_dir = dstd::PathView(root) / "idx";
     {
-        dstd::fs::write_file(dstd::PathView(plain),
-                             member_cache_helpers::make_trace(4000))
+        dstd::fs::write_file(plain, member_cache_helpers::make_trace(4000))
             .discard();
     }
     REQUIRE(

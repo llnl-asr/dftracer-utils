@@ -38,10 +38,10 @@ TEST_SUITE("CompareView") {
         TestEnvironment var_env(200);
         REQUIRE(base_env.is_valid());
         REQUIRE(var_env.is_valid());
-        dstd::String base_gz = create_mixed_trace(base_env, 30, 20);
-        dstd::String var_gz = create_mixed_trace(var_env, 40, 20);
-        dstd::String base_idx = dstd::String(determine_index_path(base_gz, ""));
-        dstd::String var_idx = dstd::String(determine_index_path(var_gz, ""));
+        dstd::Path base_gz = create_mixed_trace(base_env, 30, 20);
+        dstd::Path var_gz = create_mixed_trace(var_env, 40, 20);
+        dstd::Path base_idx = determine_index_path(base_gz);
+        dstd::Path var_idx = determine_index_path(var_gz);
 
         dftracer::utils::Runtime rt;
         dataframe::DataFrame result;
@@ -49,13 +49,12 @@ TEST_SUITE("CompareView") {
             "compare",
             coro::with_scope(
                 [&](coro::Scope&) -> dftracer::utils::coro::CoroTask<void> {
-                    auto view = trace::views::CompareView::of(
-                                    View::from_file(dstd::String(base_gz),
-                                                    dstd::String(base_idx)),
-                                    View::from_file(dstd::String(var_gz),
-                                                    dstd::String(var_idx)))
-                                    .group_by({GroupKey::cat()})
-                                    .agg({AggSpec(AggOp::Count, "", "count")});
+                    auto view =
+                        trace::views::CompareView::of(
+                            View::from_file(dstd::Path(base_gz), base_idx),
+                            View::from_file(dstd::Path(var_gz), var_idx))
+                            .group_by({GroupKey::cat()})
+                            .agg({AggSpec(AggOp::Count, "", "count")});
                     result = dftu_utils_test::ok(co_await view.collect());
                 }))));
 

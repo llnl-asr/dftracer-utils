@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -32,9 +33,9 @@ namespace dftracer::utils::trace {
 
 struct AggQuerySource {
     /// The index store of the files.
-    dstd::String index_path;
+    dstd::Path index_path;
     /// Trace paths as the index was built from them.
-    dstd::Vector<dstd::String> files;
+    dstd::Vector<dstd::Path> files;
     /// The params hash the files of this index were built with. Unset takes
     /// the hash of the index's stored config when that config covers the
     /// query's config, else config.params_hash().

@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
@@ -170,7 +171,7 @@ dstd::Result<void> bind_file(FileIndexData& ctx, const Snapshot& snapshot,
 }
 
 dstd::Result<ChunkPrunerOutput> prune_file_chunks(const Snapshot& snapshot,
-                                                  dstd::StringView file_path,
+                                                  dstd::PathView file_path,
                                                   const Query& query_in) {
     ChunkPrunerOutput out;
     const auto file = snapshot.file(get_logical_path(file_path));
@@ -230,7 +231,7 @@ ChunkExplanation::ByExtension explain_alone(const Query& query,
 }  // namespace
 
 dstd::Result<ChunkExplanation> explain_file_chunks(const Snapshot& snapshot,
-                                                   dstd::StringView file_path,
+                                                   dstd::PathView file_path,
                                                    const Query& query_in) {
     ChunkExplanation out;
     const auto file = snapshot.file(get_logical_path(file_path));

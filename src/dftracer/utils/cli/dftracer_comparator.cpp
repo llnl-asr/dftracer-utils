@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -40,12 +41,12 @@ class ComparatorArgParse : public cli::ArgParse {
     cli::IndexingArgs indexing;
     cli::DuqlArgs duql_args{"duql filter (default: all events)"};
 
-    dstd::StringView config_path;
+    dstd::PathView config_path;
     dstd::StringView preset;
-    dstd::StringView baseline;
-    dstd::StringView variant;
-    dstd::StringView baseline_index_dir;
-    dstd::StringView variant_index_dir;
+    dstd::PathView baseline;
+    dstd::PathView variant;
+    dstd::PathView baseline_index_dir;
+    dstd::PathView variant_index_dir;
     dstd::StringView group_by;
     dstd::StringView format = "table";
     double time_interval = 5000.0;
@@ -130,8 +131,8 @@ static dstd::Vector<ComparisonFilter> copy_of(
 }
 
 static coro::CoroTask<void> aggregate_all(
-    dstd::Vector<dstd::String> files, dstd::Vector<ComparisonFilter> filters,
-    dstd::String index_dir, const ComparisonConfig& config, std::size_t workers,
+    dstd::Vector<dstd::Path> files, dstd::Vector<ComparisonFilter> filters,
+    dstd::Path index_dir, const ComparisonConfig& config, std::size_t workers,
     dstd::StringIntern& strings, SideAggregate& out, bool& failed) {
     if (files.empty()) co_return;
     auto result = co_await aggregate_side(
@@ -167,8 +168,9 @@ void render_comparison_output(const ComparisonOutput& output,
 // Indexes the traces under `path` with the aggregation config the queries use
 // and lists the trace files.
 coro::CoroTask<dstd::Result<void>> resolve_and_build(
-    const ComparisonConfig& config, dstd::String path, dstd::String index_dir,
-    dstd::Vector<dstd::String>& out_files, std::size_t parallelism) {
+    const ComparisonConfig& config, dstd::PathView path,
+    dstd::PathView index_dir, dstd::Vector<dstd::Path>& out_files,
+    std::size_t parallelism) {
     if (!common::input_exists(path)) {
         DFTRACER_UTILS_LOG_ERROR("Path does not exist: {}", path);
         co_return dstd::Result<void>();
@@ -176,11 +178,11 @@ coro::CoroTask<dstd::Result<void>> resolve_and_build(
 
     ResolveAndBuildInput input;
     if (common::input_is_regular_file(path)) {
-        input.files.emplace_back(dstd::StringView(path));
+        input.files.emplace_back(path.str());
     } else {
-        input.directory.assign(path.data(), path.size());
+        input.directory = dstd::Path(path);
     }
-    input.index_dir.assign(index_dir.data(), index_dir.size());
+    input.index_dir = dstd::Path(index_dir);
     input.checkpoint_size = config.checkpoint_size;
     input.parallelism = parallelism;
     input.force_rebuild = config.force_rebuild;
@@ -189,8 +191,7 @@ coro::CoroTask<dstd::Result<void>> resolve_and_build(
     auto building = resolve_and_build_index(std::move(input));
     auto result = co_await coro::or_fail(std::move(building));
     out_files.clear();
-    for (const auto& f : result.all_files)
-        out_files.emplace_back(f.data(), f.size());
+    out_files = std::move(result.all_files);
 
     if (out_files.empty()) {
         DFTRACER_UTILS_LOG_ERROR("No trace files found in: {}", path);
@@ -213,8 +214,8 @@ struct ComparatorState {
     const ComparisonConfig& config;
     dstd::Span<const ComparisonFilter> filters;
     dstd::Span<const NodeAggPlan> agg_plans;
-    dstd::Vector<dstd::String> baseline_files;
-    dstd::Vector<dstd::String> variant_files;
+    dstd::Vector<dstd::Path> baseline_files;
+    dstd::Vector<dstd::Path> variant_files;
     dstd::StringIntern strings;
     SideAggregate baseline_side;
     SideAggregate variant_side;
@@ -350,10 +351,10 @@ coro::CoroTask<dstd::Result<int>> compare_sides(ComparatorState& state,
 // nullopt on any user-facing error (already logged).
 static dstd::Optional<ComparisonConfig> build_comparison_config(
     const ComparatorArgParse* cli) {
-    const dstd::String config_path(cli->config_path);
+    const dstd::PathView config_path = cli->config_path;
     const dstd::String preset(cli->preset);
-    const dstd::String baseline_path(cli->baseline);
-    const dstd::String variant_path(cli->variant);
+    const dstd::PathView baseline_path = cli->baseline;
+    const dstd::PathView variant_path = cli->variant;
     const dstd::String duql_str(cli->duql_args.duql);
     const dstd::String group_by_str(cli->group_by);
     const dstd::String format(cli->format);
@@ -378,8 +379,8 @@ static dstd::Optional<ComparisonConfig> build_comparison_config(
                 "--preset requires both --baseline and --variant");
             return dstd::nullopt;
         }
-        auto parsed =
-            ComparisonConfig::from_preset(preset, baseline_path, variant_path);
+        auto parsed = ComparisonConfig::from_preset(
+            preset, dstd::Path(baseline_path), dstd::Path(variant_path));
         if (!parsed) {
             DFTRACER_UTILS_LOG_ERROR("Unknown preset: {}. Supported: dlio",
                                      preset);
@@ -396,8 +397,9 @@ static dstd::Optional<ComparisonConfig> build_comparison_config(
             }
         }
     } else if (!baseline_path.empty() && !variant_path.empty()) {
-        config = ComparisonConfig::from_cli(baseline_path, variant_path,
-                                            duql_str, group_by_str);
+        config = ComparisonConfig::from_cli(dstd::Path(baseline_path),
+                                            dstd::Path(variant_path), duql_str,
+                                            group_by_str);
     } else {
         DFTRACER_UTILS_LOG_ERROR(
             "Must specify --config, --preset, or both --baseline and "
@@ -412,9 +414,9 @@ static dstd::Optional<ComparisonConfig> build_comparison_config(
         config.executor_threads = cli->runtime_args.executor_threads;
     if (checkpoint_size > 0) config.checkpoint_size = checkpoint_size;
     if (!cli->baseline_index_dir.empty())
-        config.baseline_index_dir = dstd::String(cli->baseline_index_dir);
+        config.baseline_index_dir = dstd::Path(cli->baseline_index_dir);
     if (!cli->variant_index_dir.empty())
-        config.variant_index_dir = dstd::String(cli->variant_index_dir);
+        config.variant_index_dir = dstd::Path(cli->variant_index_dir);
     if (force_rebuild) config.force_rebuild = force_rebuild;
     if (threshold > 0.0) config.defaults.threshold_pct = threshold;
     if (time_interval_ms > 0.0)

@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -19,14 +20,14 @@ namespace dftracer::utils::trace::index::build {
 
 struct ResolvedFile {
     std::size_t file_index = 0;
-    dstd::String file_path;
+    dstd::Path file_path;
     /// The schema the file was indexed with.
     dstd::String schema;
 };
 
 struct FileWorkItem {
     std::size_t file_index = 0;
-    dstd::String file_path;
+    dstd::Path file_path;
     /// For needs_bloom: the tier extensions that are missing or stale.
     trace::index::store::ExtensionMask extensions;
     /// For needs_bloom: the schema the file was indexed with, which a tier
@@ -35,9 +36,9 @@ struct FileWorkItem {
 };
 
 struct ResolverInput {
-    dstd::String directory;
-    dstd::String index_dir;
-    dstd::Vector<dstd::String> files;
+    dstd::Path directory;
+    dstd::Path index_dir;
+    dstd::Vector<dstd::Path> files;
     /// Files already scanned, with the size and mtime that scan read. When not
     /// empty they replace `directory` and `files`: nothing is walked or
     /// stat'ed again.
@@ -72,10 +73,10 @@ struct ResolverInput {
 };
 
 struct ResolverResult {
-    dstd::Vector<dstd::String> all_files;
+    dstd::Vector<dstd::Path> all_files;
     dstd::Vector<std::size_t> all_file_sizes;
     dstd::Vector<std::uint64_t> all_file_mtimes;
-    dstd::String index_path;
+    dstd::Path index_path;
 
     dstd::Vector<FileWorkItem> needs_checkpoint;
     dstd::Vector<FileWorkItem> needs_bloom;
@@ -95,11 +96,11 @@ struct ResolverResult {
     /// Index roots whose aggregation tier must be cleared before a build:
     /// rows built with other params, or of a file rebuilt whole. Their
     /// dftracer files are all in needs_aggregation when aggregating.
-    dstd::Vector<dstd::String> stale_aggregation_roots;
+    dstd::Vector<dstd::Path> stale_aggregation_roots;
 
     /// Files a build attempted and could not index, with the reason.
     struct Failure {
-        dstd::String file_path;
+        dstd::Path file_path;
         dstd::String message;
     };
     dstd::Vector<Failure> failures;

@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/store/extent_size.h>
 
@@ -49,8 +50,7 @@ dstd::Expected<std::uint32_t, dstd::Error> choose_extent_size(
             : aligned);
 }
 
-dstd::Expected<std::uint32_t, dstd::Error> extent_size_for(
-    dstd::StringView dir) {
+dstd::Expected<std::uint32_t, dstd::Error> extent_size_for(dstd::PathView dir) {
     dstd::Optional<std::uint64_t> override_bytes;
     if (common::Env::get<dstd::StringView>(
             common::constants::store::STORE_EXTENT_BYTES_ENV)
@@ -62,8 +62,7 @@ dstd::Expected<std::uint32_t, dstd::Error> extent_size_for(
             return override_error("must be a plain number of bytes");
         override_bytes = *parsed;
     }
-    const dstd::String path(dir.data(), dir.size());
-    return choose_extent_size(common::lustre_stripe(path).size, override_bytes);
+    return choose_extent_size(common::lustre_stripe(dir).size, override_bytes);
 }
 
 }  // namespace dftracer::utils::store::engine

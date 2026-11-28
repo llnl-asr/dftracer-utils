@@ -33,8 +33,8 @@ struct Event {
 
 // Events over gzip members of `member_bytes`, plus one thread_name record, and
 // an index for them.
-dstd::String write_trace(TestEnvironment& env, dstd::StringView name,
-                         dstd::Vector<Event> events, std::size_t member_bytes) {
+dstd::Path write_trace(TestEnvironment& env, dstd::StringView name,
+                       dstd::Vector<Event> events, std::size_t member_bytes) {
     dftu_utils_test::TextOut out;
     out << "[\n";
     out << R"({"name":"thread_name","ph":4,"pid":1,"tid":1,)"
@@ -46,19 +46,19 @@ dstd::String write_trace(TestEnvironment& env, dstd::StringView name,
             << R"("pid":1,"tid":1,"ph":1,"ts":)" << e.ts << R"(,"dur":)"
             << e.dur << R"(,"args":{"bytes":1}})" << "\n";
     out << "]\n";
-    const auto plain = env.dir() + "/" + dstd::String(name) + ".pfw";
+    const auto plain = env.dir() / (dstd::String(name) + ".pfw");
     {
         dftu_utils_test::FileOut(plain) << out.str();
     }
     return gzip_and_index(plain, member_bytes);
 }
 
-std::int64_t rows_in(dstd::CStringView gz, double b, double e) {
+std::int64_t rows_in(dstd::PathView gz, double b, double e) {
     return dftu_utils_test::ok(view_of(gz).time_range(b, e).collect().get())
         .num_rows();
 }
 
-void check_windows(dstd::CStringView gz, dstd::Span<const Event> events,
+void check_windows(dstd::PathView gz, dstd::Span<const Event> events,
                    dstd::Span<const dstd::Pair<double, double>> windows) {
     auto expect = [&](double b, double e) {
         std::int64_t n = 0;
@@ -76,7 +76,7 @@ void check_windows(dstd::CStringView gz, dstd::Span<const Event> events,
     }
 }
 
-double agg_in(dstd::CStringView gz, double b, double e, AggOp op,
+double agg_in(dstd::PathView gz, double b, double e, AggOp op,
               dstd::StringView field) {
     auto df = dftu_utils_test::ok(view_of(gz)
                                       .time_range(b, e)
@@ -116,7 +116,7 @@ dstd::Map<dstd::String, Occ> occupancy(const View& v) {
     return out;
 }
 
-Occ window_occ(dstd::CStringView gz, double b, double e) {
+Occ window_occ(dstd::PathView gz, double b, double e) {
     auto m = occupancy(view_of(gz).time_range(b, e));
     return m.empty() ? Occ{} : m.begin()->second;
 }

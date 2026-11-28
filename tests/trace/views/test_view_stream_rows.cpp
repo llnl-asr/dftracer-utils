@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/tuple.h>
@@ -37,8 +38,8 @@ namespace {
 // A multi-member trace whose members carry different arg keys (x on the
 // first half, y on the second), so a per-batch morsel's columns differ and
 // the streaming path must exercise name-based reconciliation.
-dstd::String create_mixed_arg_trace(TestEnvironment& env) {
-    dstd::String pfw = env.dir() + "/mixed_args.pfw";
+dstd::Path create_mixed_arg_trace(TestEnvironment& env) {
+    dstd::Path pfw = env.dir() / "mixed_args.pfw";
     dftu_utils_test::FileOut ofs(pfw);
     for (int i = 0; i < 25; ++i)
         ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)"
@@ -49,10 +50,10 @@ dstd::String create_mixed_arg_trace(TestEnvironment& env) {
             << (4000 + i * 100) << R"(,"dur":)" << (10 + i)
             << R"(,"args":{"y":)" << i << R"(}})" << "\n";
     ofs.close();
-    dstd::String gz = pfw + ".gz";
+    dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
     // A small member size forces the x-events and y-events into separate
     // gzip members, so the scan splits them into separate batches/morsels.
-    dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, 512);
+    dftu_utils_test::compress_file_to_gzip_multimember(pfw.str(), gz, 512);
     dstd::fs::remove(pfw).discard();
     return gz;
 }
@@ -82,9 +83,9 @@ dstd::Vector<dstd::Tuple<dstd::String, double, double>> row_key_set(
 }
 
 // 40 events whose args carry exactly `keys`, in a trace named `name`.
-dstd::String create_args_trace(TestEnvironment& env, dstd::StringView name,
-                               dstd::Vector<dstd::String> keys) {
-    const dstd::String pfw = env.dir() + "/" + dstd::String(name) + ".pfw";
+dstd::Path create_args_trace(TestEnvironment& env, dstd::StringView name,
+                             dstd::Vector<dstd::String> keys) {
+    const dstd::Path pfw = env.dir() / (dstd::String(name) + ".pfw");
     dftu_utils_test::FileOut ofs(pfw);
     for (int i = 0; i < 40; ++i) {
         ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)"
@@ -94,8 +95,8 @@ dstd::String create_args_trace(TestEnvironment& env, dstd::StringView name,
         ofs << "}}\n";
     }
     ofs.close();
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, 512);
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip_multimember(pfw.str(), gz, 512);
     dstd::fs::remove(pfw).has_value();
     return gz;
 }
@@ -126,9 +127,9 @@ dstd::String distinct_metric(int i) {
 // 900 events whose (run, metric) pairs first appear at scattered rows, written
 // into many small gzip members and indexed with a tiny checkpoint size, so the
 // scan has many units and first occurrences land in different ones.
-dstd::String create_distinct_trace(TestEnvironment& env,
-                                   dstd::StringView idx_dir) {
-    dstd::String pfw = env.dir() + "/distinct.pfw";
+dstd::Path create_distinct_trace(TestEnvironment& env,
+                                 dstd::StringView idx_dir) {
+    dstd::Path pfw = env.dir() / "distinct.pfw";
     dftu_utils_test::FileOut ofs(pfw);
     for (int i = 0; i < DISTINCT_EVENTS; ++i) {
         static const char* const NAMES[] = {"read", "write", "open", "lseek"};
@@ -138,10 +139,10 @@ dstd::String create_distinct_trace(TestEnvironment& env,
             << distinct_metric(i) << R"(","val":)" << (i % 5) << "}\n";
     }
     ofs.close();
-    dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, 512);
+    dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip_multimember(pfw.str(), gz, 512);
     dstd::fs::remove(pfw).has_value();
-    REQUIRE(dftu_utils_test::build_index(gz, dstd::String(idx_dir),
+    REQUIRE(dftu_utils_test::build_index(gz, idx_dir,
                                          /*checkpoint_size=*/256));
     return gz;
 }
@@ -168,29 +169,29 @@ void check_name_and_args_x_schema(const dataframe::Schema& schema,
 }
 
 struct DistinctTrace {
-    dstd::String gz;
-    dstd::String idx;
+    dstd::Path gz;
+    dstd::Path idx;
 
     views::detail::scan::ScanPlan select(
         dstd::Vector<dstd::String> columns) const {
         return views::detail::scan::select(
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx)),
+            views::detail::scan::from_file(dstd::Path(gz), idx),
             std::move(columns));
     }
 };
 
 DistinctTrace make_distinct_trace(TestEnvironment& env) {
-    const dstd::String idx_dir = env.dir() + "/distinct.dftindex";
+    const dstd::Path idx_dir = env.dir() / "distinct.dftindex";
     DistinctTrace d;
-    d.gz = create_distinct_trace(env, idx_dir);
-    d.idx = dstd::String(determine_index_path(d.gz, idx_dir));
+    d.gz = create_distinct_trace(env, idx_dir.str());
+    d.idx = determine_index_path(d.gz, idx_dir.str());
     return d;
 }
 
 views::detail::scan::ScanPlan mixed_args_scan(TestEnvironment& env) {
-    const dstd::String gz = create_mixed_arg_trace(env);
-    const dstd::String idx = dstd::String(determine_index_path(gz, ""));
-    return views::detail::scan::from_file(dstd::String(gz), dstd::String(idx));
+    const dstd::Path gz = create_mixed_arg_trace(env);
+    const dstd::Path idx = determine_index_path(gz);
+    return views::detail::scan::from_file(dstd::Path(gz), idx);
 }
 
 // The chunk count and total rows of a stream of `v` in chunks of `chunk_rows`.
@@ -218,8 +219,7 @@ dstd::Pair<std::size_t, std::int64_t> stream_counts(
 
 views::detail::scan::ScanPlan shared_plan() {
     const auto& s = shared_trace();
-    return views::detail::scan::from_file(dstd::String(s.gz),
-                                          dstd::String(s.idx));
+    return views::detail::scan::from_file(dstd::Path(s.gz), s.idx);
 }
 
 int column_index(const ViewSource& src, dstd::StringView name) {
@@ -236,20 +236,18 @@ int column_index(const ViewSource& src, dstd::StringView name) {
 TEST_SUITE("trace scan - streaming row query") {
     TEST_CASE("a select-all frame holds only its own trace's args columns") {
         TestEnvironment env(200);
-        const dstd::String gz_a = create_args_trace(env, "trace_a", {"a", "b"});
-        const dstd::String gz_b = create_args_trace(env, "trace_b", {"c"});
+        const dstd::Path gz_a = create_args_trace(env, "trace_a", {"a", "b"});
+        const dstd::Path gz_b = create_args_trace(env, "trace_b", {"c"});
         const dstd::Set<dstd::String> only_a{"args.a", "args.b"};
         const dstd::Set<dstd::String> only_b{"args.c"};
 
         const auto plan_a = views::detail::scan::from_file(
-            dstd::String(gz_a),
-            dstd::String(dstd::String(determine_index_path(gz_a, ""))));
+            dstd::Path(gz_a), determine_index_path(gz_a));
         CHECK(arg_columns(run(
                   views::detail::scan::collect(plan_a).collect())) == only_a);
 
         const auto plan_b = views::detail::scan::from_file(
-            dstd::String(gz_b),
-            dstd::String(dstd::String(determine_index_path(gz_b, ""))));
+            dstd::Path(gz_b), determine_index_path(gz_b));
         CHECK(arg_columns(run(
                   views::detail::scan::collect(plan_b).collect())) == only_b);
         CHECK(arg_columns(run(views::detail::scan::collect_frame(plan_b))) ==
@@ -275,21 +273,19 @@ TEST_SUITE("trace scan - streaming row query") {
 
     TEST_CASE("traces sharing one index root keep their own args columns") {
         TestEnvironment env(200);
-        const dstd::String gz_a = create_args_trace(env, "trace_a", {"a", "b"});
-        const dstd::String gz_b = create_args_trace(env, "trace_b", {"c"});
-        const dstd::String idx_dir = env.dir() + "/shared.dftindex";
+        const dstd::Path gz_a = create_args_trace(env, "trace_a", {"a", "b"});
+        const dstd::Path gz_b = create_args_trace(env, "trace_b", {"c"});
+        const dstd::Path idx_dir = env.dir() / "shared.dftindex";
         REQUIRE(dftu_utils_test::build_index(gz_a, idx_dir, 256));
         REQUIRE(dftu_utils_test::build_index(gz_b, idx_dir, 256));
 
         const auto plan_a = views::detail::scan::from_file(
-            dstd::String(gz_a),
-            dstd::String(dstd::String(determine_index_path(gz_a, idx_dir))));
+            dstd::Path(gz_a), determine_index_path(gz_a, idx_dir.str()));
         CHECK(
             arg_columns(run(views::detail::scan::collect(plan_a).collect())) ==
             dstd::Set<dstd::String>{"args.a", "args.b"});
         const auto plan_b = views::detail::scan::from_file(
-            dstd::String(gz_b),
-            dstd::String(dstd::String(determine_index_path(gz_b, idx_dir))));
+            dstd::Path(gz_b), determine_index_path(gz_b, idx_dir.str()));
         CHECK(
             arg_columns(run(views::detail::scan::collect(plan_b).collect())) ==
             dstd::Set<dstd::String>{"args.c"});
@@ -300,10 +296,10 @@ TEST_SUITE("trace scan - streaming row query") {
     TEST_CASE(
         "collect() streaming row query matches the buffered collect_frame()") {
         TestEnvironment env(200);
-        dstd::String gz = create_mixed_arg_trace(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = create_mixed_arg_trace(env);
+        dstd::Path idx = determine_index_path(gz);
         views::detail::scan::ScanPlan v =
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx));
+            views::detail::scan::from_file(dstd::Path(gz), idx);
 
         dataframe::DataFrame via_lazy =
             run(views::detail::scan::collect(v).collect());
@@ -322,10 +318,10 @@ TEST_SUITE("trace scan - streaming row query") {
 
     TEST_CASE("scan::stream() drained matches scan::collect()") {
         TestEnvironment env(200);
-        dstd::String gz = create_mixed_arg_trace(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = create_mixed_arg_trace(env);
+        dstd::Path idx = determine_index_path(gz);
         views::detail::scan::ScanPlan v =
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx));
+            views::detail::scan::from_file(dstd::Path(gz), idx);
 
         auto drain = [](const views::detail::scan::ScanPlan& view) {
             return dftracer::utils::default_runtime()
@@ -361,9 +357,7 @@ TEST_SUITE("trace scan - streaming row query") {
     TEST_CASE("collect() falls back to buffered collect_frame() with select") {
         const auto& s = shared_trace();
         views::detail::scan::ScanPlan v = views::detail::scan::select(
-            views::detail::scan::from_file(dstd::String(s.gz),
-                                           dstd::String(s.idx)),
-            {"cat", "name"});
+            views::detail::scan::from_file(s.gz, s.idx), {"cat", "name"});
 
         dataframe::DataFrame via_lazy =
             run(views::detail::scan::collect(v).collect());
@@ -379,9 +373,7 @@ TEST_SUITE("trace scan - streaming row query") {
         "scan::stream() bounds a buffered select-plan into multiple chunks") {
         const auto& s = shared_trace();  // 50 rows
         views::detail::scan::ScanPlan v = views::detail::scan::select(
-            views::detail::scan::from_file(dstd::String(s.gz),
-                                           dstd::String(s.idx)),
-            {"cat", "name"});
+            views::detail::scan::from_file(s.gz, s.idx), {"cat", "name"});
 
         auto [chunks, rows] = stream_counts(v, 10);
 
@@ -398,8 +390,7 @@ TEST_SUITE("trace scan - streaming row query") {
         views::detail::scan::ScanPlan v = views::detail::scan::limit(
             views::detail::scan::sort_by(
                 views::detail::scan::select(
-                    views::detail::scan::from_file(dstd::String(s.gz),
-                                                   dstd::String(s.idx)),
+                    views::detail::scan::from_file(s.gz, s.idx),
                     {"cat", "name", "dur"}),
                 "dur", /*descending=*/true),
             20);
@@ -422,14 +413,13 @@ TEST_SUITE("trace scan - streaming row query") {
         "aggregated trace scan sort_by+limit is identical whether run via "
         "collect() or collect_frame()") {
         TestEnvironment env(200);
-        dstd::String gz = create_mixed_arg_trace(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = create_mixed_arg_trace(env);
+        dstd::Path idx = determine_index_path(gz);
         views::detail::scan::ScanPlan v = views::detail::scan::limit(
             views::detail::scan::sort_by(
                 views::detail::scan::agg(
                     views::detail::scan::group_by(
-                        views::detail::scan::from_file(dstd::String(gz),
-                                                       dstd::String(idx)),
+                        views::detail::scan::from_file(dstd::Path(gz), idx),
                         {GroupKey::name()}),
                     {{AggOp::Count, "", "n"}}),
                 "n", /*descending=*/true),
@@ -731,8 +721,7 @@ TEST_SUITE("trace scan - streaming row query") {
         "for a statically-known select") {
         const auto& s = shared_trace();
         views::detail::scan::ScanPlan v = views::detail::scan::select(
-            views::detail::scan::from_file(dstd::String(s.gz),
-                                           dstd::String(s.idx)),
+            views::detail::scan::from_file(s.gz, s.idx),
             {"name", "cat", "pid", "ts", "dur"});
         auto src = dstd::make_shared<ViewSource>(v);
 
@@ -792,12 +781,11 @@ TEST_SUITE("trace scan - streaming row query") {
 
     TEST_CASE("scan::stream() over a histogram aggregation yields one chunk") {
         TestEnvironment env(200);
-        dstd::String gz = create_mixed_arg_trace(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = create_mixed_arg_trace(env);
+        dstd::Path idx = determine_index_path(gz);
         views::detail::scan::ScanPlan v = views::detail::scan::agg(
             views::detail::scan::group_by(
-                views::detail::scan::from_file(dstd::String(gz),
-                                               dstd::String(idx)),
+                views::detail::scan::from_file(dstd::Path(gz), idx),
                 {GroupKey::cat()}),
             {{AggOp::Hist, "dur", "h"}});
 
@@ -824,23 +812,22 @@ TEST_SUITE("trace scan - streaming row query") {
         "ViewSource schema() reports a concrete type for an args column once "
         "the index has harvested it") {
         TestEnvironment env(200);
-        dstd::String gz = create_mixed_arg_trace(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = create_mixed_arg_trace(env);
+        dstd::Path idx = determine_index_path(gz);
 
         // Build the index (and its harvested column types) before asking for
         // the schema, so the "x" arg's type is known from the index rather
         // than data-dependent.
         {
             StringSink sink;
-            dftu_utils_test::ok(views::detail::scan::export_json(
-                                    views::detail::scan::from_file(
-                                        dstd::String(gz), dstd::String(idx)),
-                                    sink)
-                                    .get());
+            dftu_utils_test::ok(
+                views::detail::scan::export_json(
+                    views::detail::scan::from_file(dstd::Path(gz), idx), sink)
+                    .get());
         }
 
         views::detail::scan::ScanPlan v = views::detail::scan::select(
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx)),
+            views::detail::scan::from_file(dstd::Path(gz), idx),
             {"name", "args.x"});
         auto src = dstd::make_shared<ViewSource>(v);
 
@@ -903,8 +890,8 @@ TEST_SUITE("trace scan - streaming row query") {
     TEST_CASE("ViewSource refuses a distinct over a computed column") {
         TestEnvironment env(200);
         const DistinctTrace d = make_distinct_trace(env);
-        const dstd::String& gz = d.gz;
-        const dstd::String& idx = d.idx;
+        const dstd::Path& gz = d.gz;
+        const dstd::Path& idx = d.idx;
         views::detail::scan::ScanPlan v = d.select({"io_cat"});
         dataframe::LazyFrame lf = views::detail::scan::collect(v);
         CHECK(lf.unique().explain().find("unique") != dstd::String::npos);
@@ -914,8 +901,8 @@ TEST_SUITE("trace scan - streaming row query") {
             dftu_utils_test::ok(
                 run(views::detail::scan::collect(
                         views::detail::scan::select(
-                            views::detail::scan::from_file(dstd::String(gz),
-                                                           dstd::String(idx)),
+                            views::detail::scan::from_file(dstd::Path(gz),
+                                                           dstd::Path(idx)),
                             {"io_cat"}))
                         .collect())
                     .unique())

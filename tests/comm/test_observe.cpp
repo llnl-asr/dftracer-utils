@@ -267,7 +267,7 @@ TEST_SUITE("comm observation") {
         "them") {
         dftu_utils_test::ScopedTestDir dir("comm_trace");
         ::setenv(common::constants::comm_settings::COMM_TRACE_ENV,
-                 dir.str().c_str(), 1);
+                 dir.path().c_str(), 1);
         {
             Runtime rt(4);
             comm::Communicator communicator =
@@ -321,7 +321,7 @@ TEST_SUITE("comm observation") {
             CHECK(b.wait().has_value());
         }
         std::size_t entries = 0;
-        for (const auto& entry : dftu_utils_test::walk_dir(dir.str())) {
+        for (const auto& entry : dftu_utils_test::walk_dir(dir.path())) {
             (void)entry;
             ++entries;
         }
@@ -331,7 +331,7 @@ TEST_SUITE("comm observation") {
     TEST_CASE("two communicators in one process write files of their own") {
         dftu_utils_test::ScopedTestDir dir("comm_trace_two");
         ::setenv(common::constants::comm_settings::COMM_TRACE_ENV,
-                 dir.str().c_str(), 1);
+                 dir.path().c_str(), 1);
         for (int which = 0; which < 2; ++which) {
             Runtime rt(4);
             comm::Communicator communicator =

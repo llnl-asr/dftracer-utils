@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/format_detector.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer.h>
@@ -23,7 +24,7 @@ class ReaderFactory {
      * the error of an unsupported format or an index that cannot be opened
      */
     static dstd::Result<dstd::SharedPtr<Reader>> create(
-        dstd::CStringView archive_path, dstd::StringView index_path,
+        dstd::PathView archive_path, dstd::PathView index_path,
         std::size_t index_ckpt_size = dftracer::utils::trace::index::gzip::
             CheckpointIndexer::DEFAULT_CHECKPOINT_SIZE);
 

@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -23,14 +24,14 @@ using plugins::host::ConfigTree;
 using plugins::host::Plugins;
 
 struct PluginBlock {
-    dstd::StringView path;
-    dstd::StringView pconfig;
+    dstd::PathView path;
+    dstd::PathView pconfig;
     dstd::Vector<dstd::Pair<dstd::StringView, dstd::StringView>> pargs;
 };
 
 // Config applied under every plugin block.
 struct SharedConfig {
-    dstd::StringView pconfig;
+    dstd::PathView pconfig;
     dstd::Vector<dstd::Pair<dstd::StringView, dstd::StringView>> pargs;
 };
 
@@ -158,10 +159,10 @@ class RunArgParse : public cli::ArgParse {
 };
 
 static dstd::Result<void> merge_layer(
-    ConfigTree& tree, dstd::StringView pconfig,
+    ConfigTree& tree, dstd::PathView pconfig,
     dstd::Span<const dstd::Pair<dstd::StringView, dstd::StringView>> pargs) {
     if (!pconfig.empty()) {
-        auto file = ConfigTree::from_json_file(dstd::String(pconfig));
+        auto file = ConfigTree::from_json_file(pconfig);
         if (!file) return file.error();
         tree.merge_from(*file);
     }
@@ -200,9 +201,9 @@ static dstd::Result<Plugins> build_plugins(const PluginArgs& plugin_args) {
                 return common::make_error<"plugin '{}' config error: {}">(
                     common::ErrorCode::InvalidArgument, block.path,
                     config.error().message());
-            builder.add(dstd::String(block.path), std::move(*config));
+            builder.add(dstd::Path(block.path.str()), std::move(*config));
         } else {
-            builder.add(dstd::String(block.path));
+            builder.add(dstd::Path(block.path.str()));
         }
     }
     return builder.build();
@@ -231,8 +232,8 @@ static int describe_plugins(const PluginArgs& plugin_args) {
 
 static coro::CoroTask<int> run_plugins(const RunArgParse* cli,
                                        const PluginArgs* plugin_args) {
-    const dstd::String directory(cli->inputs.directory);
-    const dstd::String index_dir(cli->indexing.index_dir);
+    const dstd::PathView directory = cli->inputs.directory;
+    const dstd::PathView index_dir = cli->indexing.index_dir;
     const auto checkpoint_size = cli->indexing.checkpoint_size;
     const bool no_auto_index = cli->no_auto_index;
 
@@ -242,7 +243,7 @@ static coro::CoroTask<int> run_plugins(const RunArgParse* cli,
         co_return 1;
     }
 
-    dstd::Vector<dstd::String> files;
+    dstd::Vector<dstd::Path> files;
     if (!directory.empty()) {
         auto matched =
             cli::scan_trace_files_on_pool(cli->runtime_args, directory);
@@ -252,7 +253,7 @@ static coro::CoroTask<int> run_plugins(const RunArgParse* cli,
         }
         for (const auto& entry : *matched) files.emplace_back(entry.path.str());
     }
-    for (const auto file : cli->inputs.files) files.emplace_back(file);
+    for (const auto file : cli->inputs.files) files.emplace_back(file.str());
 
     if (files.empty()) {
         DFTRACER_UTILS_LOG_ERROR("{}", "No trace files found.");
@@ -270,10 +271,8 @@ static coro::CoroTask<int> run_plugins(const RunArgParse* cli,
     view_files.reserve(files.size());
     for (const auto& file_path : files) {
         ViewFile vf;
-        vf.file_path.assign(file_path.data(), file_path.size());
-        const dstd::String index_path =
-            internal::determine_index_path(file_path, index_dir);
-        vf.index_path.assign(index_path.data(), index_path.size());
+        vf.file_path = file_path;
+        vf.index_path = internal::determine_index_path(file_path, index_dir);
         vf.checkpoint_size = checkpoint_size;
         vf.format = cli->reader.format;
         view_files.push_back(std::move(vf));
@@ -285,7 +284,8 @@ static coro::CoroTask<int> run_plugins(const RunArgParse* cli,
         [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
             if (!no_auto_index) {
                 auto fresh = co_await dftracer::utils::trace::index::build::
-                    ensure_indexes_fresh("", files, index_dir);
+                    ensure_indexes_fresh({}, files,
+                                         dstd::Path(index_dir.str()));
                 if (!fresh) co_return fresh.error();
             }
             View view = View::from_files(view_files);

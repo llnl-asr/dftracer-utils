@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/record_schema.h>
@@ -29,8 +30,8 @@ constexpr int RECORDS = 3000;
 // for every 100th record), `took` is (i % 7) * 0.5 seconds, `worker` cycles
 // w0..w2, `status` is "n/a" for every 11th record and an integer otherwise,
 // and `tags` is an array written with and without spaces.
-dstd::String write_log(TestEnvironment& env) {
-    const dstd::String plain = env.dir() + "/log.ndjson";
+dstd::Path write_log(TestEnvironment& env) {
+    const dstd::Path plain = env.dir() / "log.ndjson";
     {
         dftu_utils_test::FileOut out(plain);
         for (int i = 0; i < RECORDS; ++i) {

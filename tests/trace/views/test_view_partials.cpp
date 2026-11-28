@@ -7,6 +7,7 @@
 #include <dftracer/utils/domains/analysis/statistics/stats_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -110,7 +111,7 @@ struct Fixture : indexed_files_helpers::IndexedFiles {
         aggregation.compute_percentiles = true;
         if (extras) aggregation.extra_group_keys = {"epoch", "step"};
         trace::index::IndexerOptions o;
-        o.index_dir = env.dir() + "/idx";
+        o.index_dir = env.dir() / "idx";
         o.checkpoint_size = MEMBER_BYTES;
         o.aggregation = aggregation;
         index_path = indexed_files_helpers::index_files(gz, o);
@@ -169,10 +170,9 @@ trace::AggQuery query_over(const Fixture& fx) {
     trace::AggQuery q;
     for (int i = 0; i < FILES; ++i) {
         trace::AggQuerySource src;
-        src.index_path =
-            dstd::String(fx.index_path.data(), fx.index_path.size());
+        src.index_path = fx.index_path;
         src.params_hash = fx.aggregation.params_hash();
-        src.files.emplace_back(fx.gz[i].data(), fx.gz[i].size());
+        src.files.push_back(fx.gz[i]);
         q.sources.push_back(std::move(src));
     }
     q.config.compute_percentiles = true;
@@ -364,9 +364,7 @@ TEST_SUITE("ViewPartials") {
             {0}, {1}, {2}, {0, 1}, {1, 2}, {0, 1, 2}};
         auto files_of = [&](dstd::Span<const int> subset) {
             dstd::Vector<ViewFile> out;
-            for (const int i : subset)
-                out.push_back(
-                    {dstd::String(fx.gz[i]), dstd::String(fx.index_path)});
+            for (const int i : subset) out.push_back({fx.gz[i], fx.index_path});
             return out;
         };
         dstd::Vector<dataframe::DataFrame> expected;
@@ -404,20 +402,20 @@ TEST_SUITE("ViewPartials") {
         // The first two files keep the root of the fixture, and the third has
         // a root of its own.
         trace::index::IndexerOptions own;
-        own.index_dir = fx.env.dir() + "/idx_own";
+        own.index_dir = fx.env.dir() / "idx_own";
         own.checkpoint_size = MEMBER_BYTES;
         own.aggregation = fx.aggregation;
-        const dstd::Vector<dstd::String> third{fx.gz[2]};
+        const dstd::Vector<dstd::Path> third{fx.gz[2]};
         dftu_utils_test::ok(
             dftu_utils_test::ok(trace::index::Indexer::open(
                                     dftu_utils_test::dstd_paths(third), own))
                 .build());
-        const dstd::String own_path(
-            determine_index_path(fx.gz[2], own.index_dir));
+        const dstd::Path own_path =
+            determine_index_path(fx.gz[2], own.index_dir);
         dstd::Vector<ViewFile> files;
-        files.push_back({dstd::String(fx.gz[0]), dstd::String(fx.index_path)});
-        files.push_back({dstd::String(fx.gz[1]), dstd::String(fx.index_path)});
-        files.push_back({dstd::String(fx.gz[2]), own_path});
+        files.push_back({fx.gz[0], fx.index_path});
+        files.push_back({fx.gz[1], fx.index_path});
+        files.push_back({fx.gz[2], own_path});
 
         auto p = views::detail::scan::from_files(files);
         p = views::detail::scan::filter(
@@ -444,12 +442,12 @@ TEST_SUITE("ViewPartials") {
         // The index of one file is built again with another interval, so the
         // aggregation data of the others no longer matches its config.
         trace::index::IndexerOptions again;
-        again.index_dir = fx.env.dir() + "/idx";
+        again.index_dir = fx.env.dir() / "idx";
         again.checkpoint_size = MEMBER_BYTES;
         again.aggregation = fx.aggregation;
         again.aggregation.time_interval_us =
             fx.aggregation.time_interval_us / 2 + 1;
-        const dstd::Vector<dstd::String> one{fx.gz[1]};
+        const dstd::Vector<dstd::Path> one{fx.gz[1]};
         dftu_utils_test::ok(
             dftu_utils_test::ok(trace::index::Indexer::open(
                                     dftu_utils_test::dstd_paths(one), again))
@@ -472,7 +470,7 @@ TEST_SUITE("ViewPartials") {
         // A view makes the index fresh when it is made, so the old counts of
         // a changed trace are never served.
         Fixture fx;
-        const dstd::String plain = fx.env.dir() + "/changed.pfw";
+        const dstd::Path plain = fx.env.dir() / "changed.pfw";
         {
             dftu_utils_test::FileOut o(plain);
             for (int j = 0; j < 7; ++j)

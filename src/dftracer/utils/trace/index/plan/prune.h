@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/query.h>
@@ -34,8 +35,8 @@ enum class MetadataUse : std::uint8_t {
 };
 
 struct PruneRequest {
-    dstd::String index_path;
-    dstd::String file_path;
+    dstd::Path index_path;
+    dstd::Path file_path;
     /// Borrowed; nullptr skips query pruning.
     const duql::Query* query = nullptr;
     /// Borrowed snapshot of the index at `index_path`, held by the caller
@@ -65,7 +66,7 @@ struct PruneResult {
 };
 
 /// Opens the index at `index_path` and takes one snapshot of it.
-dstd::Result<trace::index::Snapshot> open_snapshot(dstd::StringView index_path);
+dstd::Result<trace::index::Snapshot> open_snapshot(dstd::PathView index_path);
 
 /// Decides which chunks of one file a query must read: the query's
 /// Conditions first, then the time range against per-chunk time bounds, then

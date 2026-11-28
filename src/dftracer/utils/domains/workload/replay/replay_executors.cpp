@@ -19,11 +19,10 @@ namespace {
 /**
  * Create directory path if it doesn't exist
  */
-bool ensure_directory_exists(dstd::StringView path) {
-    dstd::String dir_path(path.substr(0, path.rfind('/')));
-    if (dir_path.empty() || dir_path == path) return true;
-
-    return dstd::fs::create_directories(dstd::PathView(dir_path)).has_value();
+bool ensure_directory_exists(dstd::PathView path) {
+    const dstd::PathView dir = path.parent();
+    if (dir.empty()) return true;
+    return dstd::fs::create_directories(dir).has_value();
 }
 
 }  // anonymous namespace
@@ -70,31 +69,24 @@ bool PosixExecutor::execute_open(const Trace& trace,
     DFTRACER_UTILS_LOG_DEBUG("Executing POSIX open");
 
     if (!trace.fhash.empty()) {
-        dstd::String file_path;
-        if (config.output_directory.empty()) {
-            file_path.reserve(12 + trace.fhash.size());
-            file_path = "replay_file_";
-        } else {
-            file_path.reserve(config.output_directory.size() + 13 +
-                              trace.fhash.size());
-            file_path = config.output_directory;
-            file_path += "/replay_file_";
-        }
-        file_path.append(trace.fhash.data(), trace.fhash.size());
+        const dstd::String name = dstd::fmt<"replay_file_{}">(trace.fhash);
+        const dstd::Path file_path = config.output_directory.empty()
+                                         ? dstd::Path(name)
+                                         : config.output_directory / name;
 
         ensure_directory_exists(file_path);
 
-        auto opened = dstd::File::open(dstd::PathView(file_path),
-                                       {.access = dstd::Access::ReadWrite,
-                                        .creation = dstd::Creation::IfNeeded});
+        auto opened =
+            dstd::File::open(file_path, {.access = dstd::Access::ReadWrite,
+                                         .creation = dstd::Creation::IfNeeded});
         if (opened) {
-            DFTRACER_UTILS_LOG_DEBUG("Opened file {} with fd {}", file_path,
-                                     opened->native_handle());
+            DFTRACER_UTILS_LOG_DEBUG("Opened file {} with fd {}",
+                                     file_path.str(), opened->native_handle());
             open_files_[trace.fhash] = OpenFile{std::move(*opened), 0};
             return true;
         } else {
-            DFTRACER_UTILS_LOG_ERROR("Failed to open file {}: {}", file_path,
-                                     opened.error().format());
+            DFTRACER_UTILS_LOG_ERROR("Failed to open file {}: {}",
+                                     file_path.str(), opened.error().format());
             return false;
         }
     }

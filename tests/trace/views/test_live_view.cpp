@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -64,7 +65,7 @@ dstd::Map<std::int64_t, std::int64_t> bucket_counts(const View& v) {
     return bucket_counts_of(df);
 }
 
-void put(dstd::CStringView path, dstd::StringView bytes) {
+void put(dstd::PathView path, dstd::StringView bytes) {
     REQUIRE(dstd::fs::write_file(path, bytes).has_value());
 }
 
@@ -109,7 +110,7 @@ TEST_SUITE("LiveView") {
     TEST_CASE("an unfinished tail is left out until it is finished") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/a.pfw.gz";
+        const dstd::Path gz = env.dir() / "a.pfw.gz";
         const dstd::String m0 = member(0), m1 = member(100);
         put(gz, m0 + m1.substr(0, m1.size() / 2));
 
@@ -127,14 +128,14 @@ TEST_SUITE("LiveView") {
     TEST_CASE("a hole stops the read and a filled hole resumes it") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/a.pfw.gz";
+        const dstd::Path gz = env.dir() / "a.pfw.gz";
         const dstd::String m0 = member(0), m1 = member(100), m2 = member(200);
         put(gz, m0 + dstd::String(m1.size(), '\0') + m2);
 
         LiveView live({gz});
         CHECK(count(snap(live)) == ROWS);
         REQUIRE(live.status().size() == 1);
-        CHECK(live.status()[0].path == gz);
+        CHECK(live.status()[0].path == gz.str());
         CHECK(live.status()[0].state == LiveFileState::Hole);
         CHECK(live.status()[0].verified_bytes == m0.size());
         CHECK(live.status()[0].hole_bytes == m1.size());
@@ -147,7 +148,7 @@ TEST_SUITE("LiveView") {
     TEST_CASE("a corrupt member is not read") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/a.pfw.gz";
+        const dstd::Path gz = env.dir() / "a.pfw.gz";
         const dstd::String m0 = member(0);
         dstd::String bad = member(100);
         bad[bad.size() - 6] ^= 0x55;  // the CRC of the trailer
@@ -162,7 +163,7 @@ TEST_SUITE("LiveView") {
     TEST_CASE("a replaced file drops the rows of the old one") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/a.pfw.gz";
+        const dstd::Path gz = env.dir() / "a.pfw.gz";
         put(gz, member(0) + member(100));
         LiveView live({gz});
         CHECK(count(snap(live)) == 2 * ROWS);
@@ -179,14 +180,14 @@ TEST_SUITE("LiveView") {
     TEST_CASE("a directory is scanned again and its new files join") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String dir = env.dir() + "/traces";
-        REQUIRE(dstd::fs::create_directories(dir + "/rank0").has_value());
-        put(dir + "/rank0/a.pfw.gz", member(0));
+        const dstd::Path dir = env.dir() / "traces";
+        REQUIRE(dstd::fs::create_directories(dir / "rank0").has_value());
+        put(dir / "rank0" / "a.pfw.gz", member(0));
         // Inside the traces, so a rescan must not read the snapshots back.
         LiveView live({dir});
         CHECK(count(snap(live)) == ROWS);
 
-        put(dir + "/b-spill.pfw.gz", member(100));
+        put(dir / "b-spill.pfw.gz", member(100));
         CHECK(count(snap(live)) == 2 * ROWS);
         CHECK(count(snap(live)) == 2 * ROWS);
     }
@@ -194,8 +195,8 @@ TEST_SUITE("LiveView") {
     TEST_CASE("several new files are all read") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String a = env.dir() + "/a.pfw.gz";
-        const dstd::String b = env.dir() + "/b.pfw.gz";
+        const dstd::Path a = env.dir() / "a.pfw.gz";
+        const dstd::Path b = env.dir() / "b.pfw.gz";
         put(a, member(0));
         put(b, member(100));
         LiveView live({a, b});
@@ -205,14 +206,14 @@ TEST_SUITE("LiveView") {
     TEST_CASE("a named file that does not exist is an Io error") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        LiveView live({env.dir() + "/absent.pfw.gz"});
+        LiveView live({(env.dir() / "absent.pfw.gz")});
         expect_error(live.snapshot(), common::ErrorCode::Io);
     }
 
     TEST_CASE("an old view keeps its rows after the file grows") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/a.pfw.gz";
+        const dstd::Path gz = env.dir() / "a.pfw.gz";
         const dstd::String m0 = member(0), m1 = member(100);
         put(gz, m0);
         LiveView live({gz});
@@ -238,7 +239,7 @@ TEST_SUITE("LiveView") {
     TEST_CASE("a view with no whole member yet reads nothing") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/a.pfw.gz";
+        const dstd::Path gz = env.dir() / "a.pfw.gz";
         const dstd::String m0 = member(0);
         put(gz, m0.substr(0, m0.size() / 2));
         LiveView live({gz});
@@ -254,7 +255,7 @@ TEST_SUITE("LiveView") {
     TEST_CASE("new rows come once, whatever the snapshots between them") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/a.pfw.gz";
+        const dstd::Path gz = env.dir() / "a.pfw.gz";
         const dstd::String m0 = member(0), m1 = member(100), m2 = member(200);
         put(gz, m0);
         LiveView live({gz});
@@ -286,7 +287,7 @@ TEST_SUITE("LiveView") {
     TEST_CASE("new rows keep a line that ends in a later member") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/a.pfw.gz";
+        const dstd::Path gz = env.dir() / "a.pfw.gz";
         const dstd::String m0 = member(0);
         const dstd::String line =
             R"({"id":99,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":9000,"dur":5,"ph":1})";
@@ -308,7 +309,7 @@ TEST_SUITE("LiveView") {
     TEST_CASE("new rows start over when a new file replaces the old one") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/a.pfw.gz";
+        const dstd::Path gz = env.dir() / "a.pfw.gz";
         const dstd::String m0 = member(0), m1 = member(100);
         const dstd::String a = member(300), b = member(400), c = member(500);
         put(gz, m0 + m1);
@@ -329,13 +330,13 @@ TEST_SUITE("LiveView") {
     TEST_CASE("new rows hold a file that joins a directory") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String dir = env.dir() + "/traces";
+        const dstd::Path dir = env.dir() / "traces";
         REQUIRE(dstd::fs::create_directories(dir).has_value());
-        put(dir + "/a.pfw.gz", member(0));
+        put(dir / "a.pfw.gz", member(0));
         LiveView live({dir});
         REQUIRE(rows(live).has_value());
 
-        put(dir + "/b.pfw.gz", member(100));
+        put(dir / "b.pfw.gz", member(100));
         auto joined = rows(live);
         REQUIRE(joined.has_value());
         CHECK(count(*joined) == ROWS);
@@ -344,7 +345,7 @@ TEST_SUITE("LiveView") {
     TEST_CASE("new rows share no cached DUQL side with a whole view") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/a.pfw.gz";
+        const dstd::Path gz = env.dir() / "a.pfw.gz";
         const dstd::String m0 = member(0);
         dstd::String late;
         for (int i = 0; i < ROWS; ++i) {
@@ -370,7 +371,7 @@ TEST_SUITE("LiveView") {
     TEST_CASE("an old view keeps its schema counts and paths") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/a.pfw.gz";
+        const dstd::Path gz = env.dir() / "a.pfw.gz";
         const dstd::String m0 = member(0);
         dstd::String late;
         for (int i = 0; i < ROWS; ++i) {
@@ -404,7 +405,7 @@ fields:
                                                               "test"));
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/a.jsonl.gz";
+        const dstd::Path gz = env.dir() / "a.jsonl.gz";
         const auto records = [](int start) {
             dstd::String text;
             for (int i = 0; i < ROWS; ++i)
@@ -417,7 +418,8 @@ fields:
         trace::index::IndexerOptions options;
         options.schema = "live_path_roles";
         dftu_utils_test::ok(
-            dftu_utils_test::ok(trace::index::Indexer::open({gz}, options))
+            dftu_utils_test::ok(
+                trace::index::Indexer::open({dstd::String(gz.str())}, options))
                 .build());
 
         LiveView live({gz});
@@ -434,7 +436,7 @@ fields:
     TEST_CASE("readers keep their rows while the index grows") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/a.pfw.gz";
+        const dstd::Path gz = env.dir() / "a.pfw.gz";
         put(gz, member(0));
         LiveView live({gz});
         const View first = snap(live);

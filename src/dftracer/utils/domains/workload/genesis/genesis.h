@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -33,7 +34,7 @@ struct RunKeys {
 struct SetSpec {
     RunKeys keys;
     dstd::Vector<dstd::String> papi_counters;
-    dstd::Vector<dstd::String> gpu_csvs;
+    dstd::Vector<dstd::Path> gpu_csvs;
 };
 
 /// Files read together: one set (matrix) or all sets of a tioga run
@@ -41,9 +42,9 @@ struct SetSpec {
 /// holds one template whose keys lack `papi_set`, and each distinct PAPI
 /// counter list found in the traces becomes a set.
 struct RunGroup {
-    dstd::String dir;
+    dstd::Path dir;
     dstd::String rel_dir;
-    dstd::Vector<dstd::String> files;
+    dstd::Vector<dstd::Path> files;
     std::uint64_t compressed_bytes = 0;
     dstd::String summary_json;
     dstd::Vector<SetSpec> sets;
@@ -51,7 +52,7 @@ struct RunGroup {
 };
 
 struct Skip {
-    dstd::String dir;
+    dstd::Path dir;
     dstd::String file;
     dstd::String reason;
 };
@@ -151,7 +152,7 @@ struct GroupProgress {
 /// traces are reported as skips. A root or run directory that cannot be
 /// resolved, or a failed walk, gives the error of that call.
 coro::CoroTask<dstd::Result<Discovery>> discover(
-    coro::Scope& ctx, dstd::Vector<dstd::String> roots);
+    coro::Scope& ctx, dstd::Vector<dstd::Path> roots);
 
 /// 16-digit lowercase hex XXH3-64 of `app|system|unique_input|nodes|ppn|
 /// papi_set`.

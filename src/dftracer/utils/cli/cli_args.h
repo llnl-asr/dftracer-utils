@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -88,9 +89,17 @@ class ArgParser {
     ArgSpec& option(dstd::StringView& target, Names names,
                     dstd::StringView help);
 
+    /// As the text option, for a file system path. @p target views the argv
+    /// text.
+    ArgSpec& option(dstd::PathView& target, Names names, dstd::StringView help);
+
     /// A list option. Without @ref ArgSpec::append it takes every following
     /// value.
     ArgSpec& option(dstd::Vector<dstd::StringView>& target, Names names,
+                    dstd::StringView help);
+
+    /// As the list option, for file system paths.
+    ArgSpec& option(dstd::Vector<dstd::PathView>& target, Names names,
                     dstd::StringView help);
 
     /// An integer or floating point option.
@@ -152,6 +161,10 @@ class ArgParser {
     ArgSpec& positional(dstd::Vector<dstd::StringView>& target,
                         dstd::StringView name, dstd::StringView help);
 
+    /// As the text positional, for file system paths.
+    ArgSpec& positional(dstd::Vector<dstd::PathView>& target,
+                        dstd::StringView name, dstd::StringView help);
+
     /// The usage line, description and option list.
     dstd::String help() const;
 
@@ -163,6 +176,14 @@ class ArgParser {
     ParseOutcome parse(dstd::Span<const dstd::StringView> args);
 
    private:
+    template <class T>
+    ArgSpec& add_single(T& target, Names names, dstd::StringView help);
+    template <class T>
+    ArgSpec& add_many(dstd::Vector<T>& target, Names names,
+                      dstd::StringView help);
+    template <class T>
+    ArgSpec& add_positional(dstd::Vector<T>& target, dstd::StringView name,
+                            dstd::StringView help);
     ArgSpec& add_value(Names names, dstd::StringView help,
                        dstd::String default_repr, bool has_default);
     ArgSpec& add_bytes(Names names, dstd::StringView help,

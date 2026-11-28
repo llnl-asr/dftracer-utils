@@ -3,6 +3,7 @@
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -28,18 +29,18 @@ using namespace dftracer::utils::trace::internal;
 using namespace dftracer::utils::trace::views;
 using namespace dftu_utils_test;
 
-static ViewScannerInput whole_file_input(dstd::CStringView gz,
+static ViewScannerInput whole_file_input(dstd::PathView gz,
                                          std::size_t checkpoint_size) {
     ViewScannerInput input;
-    input.with_file_path(dstd::String(gz))
-        .with_index_path(dstd::String(determine_index_path(gz, "")))
+    input.with_file_path(dstd::Path(gz))
+        .with_index_path(determine_index_path(gz))
         .with_checkpoint_size(checkpoint_size)
         .with_byte_range(0, std::numeric_limits<std::size_t>::max());
     return input;
 }
 
-static dstd::String create_pfw_gz(TestEnvironment& env, int n) {
-    dstd::String pfw = env.dir() + "/trace.pfw";
+static dstd::Path create_pfw_gz(TestEnvironment& env, int n) {
+    dstd::Path pfw = env.dir() / "trace.pfw";
     dftu_utils_test::FileOut ofs(pfw);
     for (int i = 0; i < n; ++i) {
         ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)"
@@ -47,8 +48,8 @@ static dstd::String create_pfw_gz(TestEnvironment& env, int n) {
             << "\n";
     }
     ofs.close();
-    dstd::String gz = pfw + ".gz";
-    compress_file_to_gzip(pfw, gz);
+    dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    compress_file_to_gzip(pfw.str(), gz);
     dstd::fs::remove(pfw).discard();
     return gz;
 }
@@ -56,8 +57,8 @@ static dstd::String create_pfw_gz(TestEnvironment& env, int n) {
 // A trace with hash metadata plus a dftracer "start" event that references the
 // SH/FH entries through non-standard field names (exec_hash/cmd_hash/cwd), and
 // one SH nothing references.
-static dstd::String create_metadata_pfw_gz(TestEnvironment& env) {
-    dstd::String pfw = env.dir() + "/meta.pfw";
+static dstd::Path create_metadata_pfw_gz(TestEnvironment& env) {
+    dstd::Path pfw = env.dir() / "meta.pfw";
     dftu_utils_test::FileOut ofs(pfw);
     ofs << R"({"name":"HH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"hhash":"H1","name":"host1","value":"H1"}})"
         << "\n"
@@ -74,8 +75,8 @@ static dstd::String create_metadata_pfw_gz(TestEnvironment& env) {
         << R"({"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1100,"dur":10,"args":{"hhash":"H1"}})"
         << "\n";
     ofs.close();
-    dstd::String gz = pfw + ".gz";
-    compress_file_to_gzip(pfw, gz);
+    dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    compress_file_to_gzip(pfw.str(), gz);
     dstd::fs::remove(pfw).discard();
     return gz;
 }
@@ -119,7 +120,7 @@ static CollectedViewOutput collect_view_output(ViewScannerUtility& reader,
 // events when empty.
 static CollectedViewOutput scan_pfw_gz(TestEnvironment& env, int n,
                                        dstd::StringView query) {
-    const dstd::String gz = create_pfw_gz(env, n);
+    const dstd::Path gz = create_pfw_gz(env, n);
     ViewScannerInput input = whole_file_input(gz, 1024);
     if (!query.empty()) {
         auto q = duql::Query::from_string(query);
@@ -130,8 +131,8 @@ static CollectedViewOutput scan_pfw_gz(TestEnvironment& env, int n,
     return collect_view_output(reader, input);
 }
 
-static dstd::String create_refused_gz(TestEnvironment& env) {
-    dstd::String pfw = env.dir() + "/refused.pfw";
+static dstd::Path create_refused_gz(TestEnvironment& env) {
+    dstd::Path pfw = env.dir() / "refused.pfw";
     {
         dftu_utils_test::FileOut ofs(pfw);
         ofs << R"({"ph":1,"name":"a","cat":"P","pid":1,"tid":1,"ts":100,"dur":5,"args":{"x":1e400}})"
@@ -148,16 +149,16 @@ static dstd::String create_refused_gz(TestEnvironment& env) {
             << R"({"ph":1,"name":"e","cat":"P","pid":1,"tid":1,"ts":140,"dur":5})"
             << "\n";
     }
-    dstd::String gz = pfw + ".gz";
-    compress_file_to_gzip(pfw, gz);
+    dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    compress_file_to_gzip(pfw.str(), gz);
     dstd::fs::remove(pfw).discard();
     return gz;
 }
 
 // A two-member trace whose first member ends inside a line: the newline that
 // ends it opens the second member, and the file's last line has none.
-static dstd::String write_newline_split_trace(TestEnvironment& env,
-                                              std::size_t& first_size) {
+static dstd::Path write_newline_split_trace(TestEnvironment& env,
+                                            std::size_t& first_size) {
     auto line = [](int i) {
         return R"({"name":"read","cat":"POSIX","ph":1,"pid":1,"tid":1,"ts":)" +
                dstd::to_string(1000 + i) + R"(,"dur":1,"args":{}})";
@@ -166,7 +167,7 @@ static dstd::String write_newline_split_trace(TestEnvironment& env,
     for (int i = 0; i < 10; ++i) first += (i ? "\n" : "") + line(i);
     for (int i = 10; i < 20; ++i) second += "\n" + line(i);
     first_size = first.size();
-    const dstd::String gz = env.dir() + "/split_line.pfw.gz";
+    const dstd::Path gz = env.dir() / "split_line.pfw.gz";
     dftu_utils_test::FileOut out(gz);
     for (const auto* text : {&first, &second}) {
         dftracer::utils::fileio::compress::GzipMemberCompressor comp;
@@ -183,12 +184,11 @@ TEST_SUITE("ViewScanner") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         std::size_t first_size = 0;
-        const dstd::String gz = write_newline_split_trace(env, first_size);
+        const dstd::Path gz = write_newline_split_trace(env, first_size);
         auto scan = [&](std::size_t begin, std::size_t end) {
             ViewScannerInput input;
-            input.with_file_path(dstd::String(gz))
-                .with_index_path(
-                    dstd::String(dstd::String(determine_index_path(gz, ""))))
+            input.with_file_path(gz)
+                .with_index_path(determine_index_path(gz))
                 .with_checkpoint_size(1024)
                 .with_batch_size(128)
                 .with_byte_range(begin, end);
@@ -214,7 +214,7 @@ TEST_SUITE("ViewScanner") {
     TEST_CASE("ViewScanner - a line longer than the read buffer is kept") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String pfw = env.dir() + "/longline.pfw";
+        dstd::Path pfw = env.dir() / "longline.pfw";
         dstd::Vector<dstd::String> lines;
         for (int i = 0; i < 5; ++i) {
             dstd::String line =
@@ -232,8 +232,8 @@ TEST_SUITE("ViewScanner") {
             dftu_utils_test::FileOut ofs(pfw);
             for (const auto& l : lines) ofs << l << "\n";
         }
-        dstd::String gz = pfw + ".gz";
-        compress_file_to_gzip(pfw, gz);
+        dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+        compress_file_to_gzip(pfw.str(), gz);
         dstd::fs::remove(pfw).discard();
 
         ViewScannerInput input = whole_file_input(gz, 1024 * 1024);
@@ -277,7 +277,7 @@ TEST_SUITE("ViewScanner") {
         "ViewScanner - a metadata record with a bad byte is still dropped") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String pfw = env.dir() + "/badmeta.pfw";
+        dstd::Path pfw = env.dir() / "badmeta.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":1,"args":{}})"
@@ -293,8 +293,8 @@ TEST_SUITE("ViewScanner") {
                 << R"({"ph":1,"name":"write","cat":"POSIX","pid":1,"tid":1,"ts":1100,"dur":1,"args":{}})"
                 << "\n";
         }
-        dstd::String gz = pfw + ".gz";
-        compress_file_to_gzip(pfw, gz);
+        dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+        compress_file_to_gzip(pfw.str(), gz);
         dstd::fs::remove(pfw).discard();
 
         ViewScannerInput input = whole_file_input(gz, 1024);
@@ -310,7 +310,7 @@ TEST_SUITE("ViewScanner") {
         "the query") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_metadata_pfw_gz(env);
+        dstd::Path gz = create_metadata_pfw_gz(env);
 
         ViewScannerInput input = whole_file_input(gz, 1024);
         input.view.include_metadata = true;
@@ -339,7 +339,7 @@ TEST_SUITE("ViewScanner") {
         "or bad bytes") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        const dstd::String gz = create_refused_gz(env);
+        const dstd::Path gz = create_refused_gz(env);
         ViewScannerInput input = whole_file_input(gz, 1024);
         auto q = duql::Query::from_string("pid == 1");
         REQUIRE(q.has_value());
@@ -356,7 +356,7 @@ TEST_SUITE("ViewScanner") {
         "escape or bad bytes") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        const dstd::String gz = create_refused_gz(env);
+        const dstd::Path gz = create_refused_gz(env);
         dftracer::utils::dstd::StringIntern intern;
         detail::FoldEventBuffer buffer;
         ViewScannerInput input = whole_file_input(gz, 1024);
@@ -375,7 +375,7 @@ TEST_SUITE("ViewScanner") {
         "ViewScanner - schema capture keeps the lines the DOM parser refuses") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        const dstd::String gz = create_refused_gz(env);
+        const dstd::Path gz = create_refused_gz(env);
         dftracer::utils::dstd::StringIntern intern;
         detail::FoldEventBuffer buffer;
         ViewScannerInput input = whole_file_input(gz, 1024);

@@ -162,8 +162,8 @@ struct CopyRow {
     std::uint64_t generation = 0;
 };
 
-dstd::Vector<CopyRow> read_copies(dstd::StringView path) {
-    auto reader = engine::DataFileReader::open(dstd::String(path));
+dstd::Vector<CopyRow> read_copies(dstd::PathView path) {
+    auto reader = engine::DataFileReader::open(dstd::Path(path));
     REQUIRE(reader.has_value());
     dstd::Map<std::uint32_t, dstd::String> scope_paths;
     for (const store::engine::ScopeItem& scope : reader->index().scopes) {
@@ -321,7 +321,7 @@ TEST_CASE("back pressure: 64 coroutines commit over a two extent quota") {
     CHECK(counters.held == 0);
     CHECK(counters.reserved == 0);
 
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
 
     check_rows(*snapshot, put_spec("raw-a", 0), expected_a);
 
@@ -365,7 +365,7 @@ TEST_CASE("back pressure: a one extent quota holds one extent at a time") {
     CHECK(after.held == 0);
     CHECK(after.reserved == 0);
 
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
     auto cursor = snapshot->scan_all(put_spec("quota", 0), {}, {});
     const RowsByScope got = index_rows(collect_scoped(cursor));
     CHECK(got.size() == expected.size());
@@ -373,7 +373,7 @@ TEST_CASE("back pressure: a one extent quota holds one extent at a time") {
 
     dftu_utils_test::ScopedTestDir other("store_backpressure_zero_quota");
     auto refused = engine::Writer::create(
-        other.str(), *store_runtime().executor(), manual_options(0));
+        other.path(), *store_runtime().executor(), manual_options(0));
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error().is(dstd::Condition::InvalidArgument));
 }
@@ -429,7 +429,7 @@ TEST_CASE("back pressure: a Busy commit assigns no copy id or generation") {
     CHECK(copy_id_of(copies, scope_path(0)) == 3);
     for (const CopyRow& copy : copies) CHECK(copy.generation == 1);
 
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
     REQUIRE(snapshot->state(put_spec("busy", 0), refused_scope) ==
             ScopeState::Ready);
     for (const ScopeKey& scope : {first_scope, refused_scope}) {
@@ -493,7 +493,7 @@ TEST_CASE("back pressure: a batch larger than the quota is taken over it") {
 
     close_ok(*writer);
 
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
     for (std::size_t k = 0; k < BIG_KEYS; ++k) {
         check_text(*snapshot, put_spec("over", 0), scope, key_of(k),
                    padded(value_of(k), BIG_VALUE_BYTES));
@@ -577,7 +577,7 @@ TEST_CASE("back pressure: the held extent bytes are reserved in the pool") {
     CHECK(after.held == 0);
     CHECK(after.reserved == 0);
 
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
     auto cursor = snapshot->scan_all(put_spec("budget", 0), {}, {});
     const RowsByScope got = index_rows(collect_scoped(cursor));
     CHECK(got.size() == expected.size());
@@ -622,7 +622,7 @@ TEST_CASE("back pressure: a pool that refuses every charge still completes") {
     close_ok(*writer);
     CHECK(engine::WriterTestHook::extents(*writer).held == 0);
 
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
     auto cursor = snapshot->scan_all(put_spec("refused", 0), {}, {});
     const RowsByScope got = index_rows(collect_scoped(cursor));
     CHECK(got.size() == expected.size());
@@ -725,7 +725,7 @@ TEST_CASE("back pressure: a pool limit below the quota refuses some charges") {
     {
         memory::detail::Scope pool_scope(*budget_pool.get());
         auto created =
-            engine::Writer::create(dir.str(), *store_runtime().executor(),
+            engine::Writer::create(dir.path(), *store_runtime().executor(),
                                    manual_options(16 * LIMIT_BYTES));
         REQUIRE(created.has_value());
         writer = std::move(*created);
@@ -798,7 +798,7 @@ TEST_CASE("back pressure: a pool limit below the quota refuses some charges") {
     CHECK(after.held == 0);
     CHECK(after.over_released == 0);
 
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
     for (int n = 0; n < NAMESPACES; ++n) {
         auto cursor =
             snapshot->scan_all(put_spec(dstd::fmt<"limit-{}">(n), 0), {}, {});
@@ -840,7 +840,7 @@ TEST_CASE("back pressure: a Busy commit writes none of its big values") {
     CHECK(retried.get().has_value());
     close_ok(*writer);
 
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
     auto cursor = snapshot->scan_all(put_spec("big", 0), {}, {});
     const dstd::Vector<ScopedRow> rows = collect_scoped(cursor);
     REQUIRE(rows.size() == 2);
@@ -882,7 +882,7 @@ TEST_CASE(
     CHECK(engine::WriterTestHook::extents(*writer).held == 0);
 
     close_ok(*writer);
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
     auto cursor = snapshot->scan_all(put_spec("announce", 0), {}, {});
     CHECK(collect_scoped(cursor).size() == 1);
 }
@@ -926,8 +926,8 @@ TEST_CASE("back pressure keeps extents full under steady load") {
     if (!SANITIZED) CHECK(busy > 0);
     // Extents hold at least half an extent of raw segment bytes on average. The
     // stored extents are smaller, since they are compressed.
-    auto reader = store::engine::DataFileReader::open(
-        dstd::String(writer->path().data(), writer->path().size()));
+    auto reader =
+        store::engine::DataFileReader::open(dstd::Path(writer->path()));
     REQUIRE(reader.has_value());
     auto refs = reader->all_extent_refs();
     REQUIRE(refs.has_value());

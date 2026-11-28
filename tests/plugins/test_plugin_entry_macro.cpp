@@ -20,7 +20,9 @@
 using namespace dftracer::utils;
 
 TEST_CASE("a plugin whose body only fills the builder loads") {
-    auto set = plugins::host::Plugins::builder().add(MACRO_PLUGIN_PATH).build();
+    auto set = plugins::host::Plugins::builder()
+                   .add(dstd::Path(MACRO_PLUGIN_PATH))
+                   .build();
     INFO((set.has_value() ? dstd::String{}
                           : dstd::String(set.error().message())));
     REQUIRE(set.has_value());
@@ -34,8 +36,9 @@ TEST_CASE("a plugin whose body only fills the builder loads") {
 }
 
 TEST_CASE("an error returned by the body fails the load with its message") {
-    auto set =
-        plugins::host::Plugins::builder().add(MACRO_ERROR_PLUGIN_PATH).build();
+    auto set = plugins::host::Plugins::builder()
+                   .add(dstd::Path(MACRO_ERROR_PLUGIN_PATH))
+                   .build();
 
     REQUIRE_FALSE(set.has_value());
     CHECK(set.error().condition() == dstd::Condition::InvalidArgument);

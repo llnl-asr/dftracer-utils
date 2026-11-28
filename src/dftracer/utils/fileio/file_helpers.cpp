@@ -16,23 +16,23 @@ namespace dftracer::utils::fileio {
 // directories are distinct and the key locates the trace. Applied on both the
 // write and read side so lookups stay consistent; relative inputs resolve
 // against the cwd, so the index is not portable across an absolute-layout move.
-dstd::String get_logical_path(dstd::StringView path) {
-    const auto abs = dstd::fs::absolute(dstd::PathView(path));
-    if (!abs) return dstd::String(dstd::normalize(dstd::PathView(path)).str());
-    return dstd::String(dstd::normalize(abs->view()).str());
+dstd::String get_logical_path(dstd::PathView path) {
+    const auto abs = dstd::fs::absolute(path);
+    if (!abs) return dstd::String(dstd::normalize(path).str());
+    return dstd::String(dstd::normalize(*abs).str());
 }
 
-time_t get_file_modification_time(dstd::CStringView file_path) {
+time_t get_file_modification_time(dstd::PathView file_path) {
     dftracer::utils::common::InputFileStat st;
     if (!dftracer::utils::common::stat_input(file_path, st)) return 0;
     return static_cast<time_t>(st.mtime);
 }
 
-std::uint64_t calculate_file_hash(dstd::CStringView file_path) {
-    auto file = dstd::File::open(dstd::PathView(file_path), {});
+std::uint64_t calculate_file_hash(dstd::PathView file_path) {
+    auto file = dstd::File::open(file_path, {});
     if (!file) {
         DFTRACER_UTILS_LOG_ERROR("Cannot open file for hash calculation: {}",
-                                 file_path);
+                                 file_path.str());
         return 0;
     }
 
@@ -81,12 +81,12 @@ std::uint64_t calculate_file_hash(const dstd::File &file,
     return static_cast<std::uint64_t>(hasher.hash().value);
 }
 
-std::uint64_t file_size_bytes(dstd::CStringView path) {
+std::uint64_t file_size_bytes(dstd::PathView path) {
     dftracer::utils::common::InputFileStat st;
     if (dftracer::utils::common::stat_input(path, st) && st.is_regular_file)
         return st.size;
 
-    auto file = dstd::File::open(dstd::PathView(path), {});
+    auto file = dstd::File::open(path, {});
     if (!file) return 0;
     const auto size = file->size();
     return size ? *size : 0;

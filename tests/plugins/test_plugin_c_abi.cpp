@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -422,7 +423,7 @@ TEST_CASE("C ABI: dftu_svc_trace write then read round-trips from C") {
     const std::uint32_t N = 20;
     TestFrame frame = trace_test_frame(N);
 
-    dstd::String path = env.dir() + "/c_abi.pfw.gz";
+    dstd::Path path = env.dir() / "c_abi.pfw.gz";
     int read = 0;
     Ctx c;
     REQUIRE(dftu_test_trace_roundtrip(c.get(), &host, path.c_str(), frame.df,
@@ -435,7 +436,7 @@ TEST_CASE("C ABI: dftu_io write/read round-trips from C") {
     HostFixture fx;
     Ctx c;
     dftu_plugin_host& host = fx.host();
-    dstd::String path = env.dir() + "/io_c.bin";
+    dstd::Path path = env.dir() / "io_c.bin";
     dstd::String data = "hello-io";
     char buf[16] = {0};
     int fd = -1;
@@ -467,7 +468,7 @@ TEST_CASE("C ABI: dftu_io open of a missing file fails with NOT_FOUND") {
     dftu_utils_test::TestEnvironment env(0);
     HostFixture fx;
     Ctx c;
-    dstd::String path = env.dir() + "/does_not_exist.bin";
+    dstd::Path path = env.dir() / "does_not_exist.bin";
     int fd = 123;
     ::dftu_task* t = nullptr;
     REQUIRE(dftu_test_io_open_existing(c.get(), &fx.host(), path.c_str(), &fd,
@@ -601,7 +602,7 @@ TEST_CASE("C ABI: dftu_svc_fileio writer create/open/chunk/close from C") {
     HostFixture fx;
     Ctx c;
     dftu_plugin_host& host = fx.host();
-    dstd::String path = env.dir() + "/writer_c.out";
+    dstd::Path path = env.dir() / "writer_c.out";
     dstd::String data = "chunk-from-c";
 
     ::dftu_writer* w = nullptr;
@@ -618,15 +619,15 @@ TEST_CASE("C ABI: dftu_svc_fileio writer create/open/chunk/close from C") {
     CHECK(run(t) == DFTU_OK);
 
     // The sharded writer emits one file per worker: `<path>.shard_0`.
-    const auto sz = dstd::fs::file_size(path + ".shard_0");
+    const auto sz = dstd::fs::file_size(dstd::String(path.str()) + ".shard_0");
     CHECK(sz.has_value());
     CHECK(sz.value_or(0) > 0);
 }
 
 namespace {
 
-dstd::String write_text(dstd::String path, dstd::CStringView text) {
-    dstd::fs::write_file(dstd::PathView(path), text).discard();
+dstd::Path write_text(dstd::Path path, dstd::CStringView text) {
+    dstd::fs::write_file(path, text).discard();
     return path;
 }
 
@@ -660,11 +661,12 @@ dstd::Vector<dstd::String> read_lines(Ctx& c, dftu_plugin_host& host,
 // Opens `path` through lines_open and reads lines `first` to `last` (0 for
 // no bound), `max` per batch.
 dstd::Vector<dstd::String> read_line_range(
-    Ctx& c, dftu_plugin_host& host, dstd::CStringView path, std::uint64_t first,
+    Ctx& c, dftu_plugin_host& host, dstd::PathView path, std::uint64_t first,
     std::uint64_t last, std::uint32_t max,
     dstd::Vector<std::uint64_t>* firsts) {
     ::dftu_line_reader* r = nullptr;
-    REQUIRE(dftu_test_lines_open(c.get(), &host, path.c_str(), first, last,
+    REQUIRE(dftu_test_lines_open(c.get(), &host,
+                                 dstd::String(path.str()).c_str(), first, last,
                                  &r) >= 0);
     auto lines = read_lines(c, host, r, max, firsts);
     dftu_test_lines_close(&host, r);
@@ -672,9 +674,9 @@ dstd::Vector<dstd::String> read_line_range(
 }
 
 // How many entries of `dir` start with `prefix`.
-int entries_with_prefix(dstd::CStringView dir, dstd::CStringView prefix) {
+int entries_with_prefix(dstd::PathView dir, dstd::CStringView prefix) {
     int count = 0;
-    DIR* d = ::opendir(dir.c_str());
+    DIR* d = ::opendir(dstd::String(dir.str()).c_str());
     if (d == nullptr) return 0;
     while (const struct dirent* e = ::readdir(d)) {
         if (std::strncmp(e->d_name, prefix.c_str(), prefix.size()) == 0)
@@ -685,17 +687,17 @@ int entries_with_prefix(dstd::CStringView dir, dstd::CStringView prefix) {
 }
 
 // Starts gz_open on `path`; the caller runs the returned task.
-::dftu_task* open_gz(Ctx& c, dftu_plugin_host& host, dstd::CStringView path,
+::dftu_task* open_gz(Ctx& c, dftu_plugin_host& host, dstd::PathView path,
                      std::uint64_t member_size, ::dftu_gz_writer** w) {
     ::dftu_task* t = nullptr;
-    REQUIRE(dftu_test_gz_open(c.get(), &host, path.c_str(), member_size, w,
-                              &t) >= 0);
+    REQUIRE(dftu_test_gz_open(c.get(), &host, dstd::String(path.str()).c_str(),
+                              member_size, w, &t) >= 0);
     return t;
 }
 
 // A gzip file of `text` written through gz_open/gz_append/gz_close, in members
 // of `member_size` bytes.
-void write_gz_from_c(Ctx& c, dftu_plugin_host& host, dstd::String path,
+void write_gz_from_c(Ctx& c, dftu_plugin_host& host, dstd::Path path,
                      dstd::CStringView text, std::uint64_t member_size,
                      dftu_gz_summary* summary) {
     ::dftu_gz_writer* w = nullptr;
@@ -715,8 +717,8 @@ TEST_CASE("C ABI: lines_open reads a plain file by line range from C") {
     HostFixture fx;
     Ctx c;
     dftu_plugin_host& host = fx.host();
-    const dstd::String path =
-        write_text(env.dir() + "/lines.txt", "one\ntwo\nthree\nfour\nfive\n");
+    const dstd::Path path =
+        write_text((env.dir() / "lines.txt"), "one\ntwo\nthree\nfour\nfive\n");
 
     dstd::Vector<std::uint64_t> firsts;
     auto lines = read_line_range(c, host, path, 2, 4, 2, &firsts);
@@ -733,7 +735,7 @@ TEST_CASE("C ABI: lines_open yields a last line with no trailing newline") {
     HostFixture fx;
     Ctx c;
     dftu_plugin_host& host = fx.host();
-    const dstd::String path = write_text(env.dir() + "/nonl.txt", "a\nb\nlast");
+    const dstd::Path path = write_text((env.dir() / "nonl.txt"), "a\nb\nlast");
 
     auto lines = read_line_range(c, host, path, 0, 0, 0, nullptr);
     REQUIRE(lines.size() == 3);
@@ -745,7 +747,7 @@ TEST_CASE("C ABI: gz writer round trip reads back through lines_open") {
     HostFixture fx;
     Ctx c;
     dftu_plugin_host& host = fx.host();
-    const dstd::String path = env.dir() + "/round.pfw.gz";
+    const dstd::Path path = env.dir() / "round.pfw.gz";
     dstd::String text;
     for (int i = 0; i < 40; ++i) text += dstd::fmt<"event-line-{}\n">(i);
 
@@ -767,7 +769,7 @@ TEST_CASE("C ABI: lines_open of a missing file is NOT_FOUND") {
     HostFixture fx;
     Ctx c;
     ::dftu_line_reader* r = nullptr;
-    const dstd::String path = env.dir() + "/absent.txt";
+    const dstd::Path path = env.dir() / "absent.txt";
     CHECK(dftu_test_lines_open(c.get(), &fx.host(), path.c_str(), 0, 0, &r) ==
           DFTU_E_NOT_FOUND);
     CHECK(c.message().find("lines_open") != dstd::String::npos);
@@ -777,7 +779,7 @@ TEST_CASE("C ABI: lines_open refuses an end line before the start line") {
     dftu_utils_test::TestEnvironment env(0);
     HostFixture fx;
     Ctx c;
-    const dstd::String path = write_text(env.dir() + "/range.txt", "a\nb\n");
+    const dstd::Path path = write_text((env.dir() / "range.txt"), "a\nb\n");
     ::dftu_line_reader* r = nullptr;
     CHECK(dftu_test_lines_open(c.get(), &fx.host(), path.c_str(), 3, 2, &r) ==
           DFTU_E_INVALID);
@@ -789,7 +791,7 @@ TEST_CASE("C ABI: chunks_next reads a file in chunks and ends with END") {
     Ctx c;
     dftu_plugin_host& host = fx.host();
     const dstd::String body = "0123456789abcdefghij";
-    const dstd::String path = write_text(env.dir() + "/chunks.bin", body);
+    const dstd::Path path = write_text((env.dir() / "chunks.bin"), body);
 
     ::dftu_chunk_reader* r = nullptr;
     REQUIRE(dftu_test_chunks_open(c.get(), &host, path.c_str(), 8, &r) >= 0);
@@ -817,7 +819,7 @@ TEST_CASE("C ABI: chunks_next of a missing file is NOT_FOUND") {
     HostFixture fx;
     Ctx c;
     dftu_plugin_host& host = fx.host();
-    const dstd::String path = env.dir() + "/absent.bin";
+    const dstd::Path path = env.dir() / "absent.bin";
     ::dftu_chunk_reader* r = nullptr;
     REQUIRE(dftu_test_chunks_open(c.get(), &host, path.c_str(), 0, &r) >= 0);
     dftu_bytes chunk{};
@@ -834,7 +836,7 @@ TEST_CASE("C ABI: gz_append refuses data without a final newline") {
     HostFixture fx;
     Ctx c;
     dftu_plugin_host& host = fx.host();
-    const dstd::String path = env.dir() + "/nonl.pfw.gz";
+    const dstd::Path path = env.dir() / "nonl.pfw.gz";
 
     ::dftu_gz_writer* w = nullptr;
     ::dftu_task* t = open_gz(c, host, path, 0, &w);
@@ -855,7 +857,7 @@ TEST_CASE("C ABI: gz_open into a missing directory fails the task") {
     HostFixture fx;
     Ctx c;
     dftu_plugin_host& host = fx.host();
-    const dstd::String path = env.dir() + "/no_such_dir/out.pfw.gz";
+    const dstd::Path path = env.dir() / "no_such_dir" / "out.pfw.gz";
     ::dftu_gz_writer* w = nullptr;
     ::dftu_task* t = open_gz(c, host, path, 0, &w);
     dstd::String message;
@@ -866,7 +868,7 @@ TEST_CASE("C ABI: gz_open into a missing directory fails the task") {
 
 TEST_CASE("C ABI: a gz writer left open is aborted when the fold ends") {
     dftu_utils_test::TestEnvironment env(0);
-    const dstd::String path = env.dir() + "/abandoned.pfw.gz";
+    const dstd::Path path = env.dir() / "abandoned.pfw.gz";
     {
         HostFixture fx;
         Ctx c;
@@ -879,7 +881,7 @@ TEST_CASE("C ABI: a gz writer left open is aborted when the fold ends") {
         REQUIRE(dftu_test_gz_append(c.get(), &host, w, "x\n", 2) >= 0);
         REQUIRE(entries_with_prefix(env.dir(), "abandoned.pfw.gz") > 0);
         ::dftu_line_reader* r = nullptr;
-        const dstd::String plain = write_text(env.dir() + "/p.txt", "a\n");
+        const dstd::Path plain = write_text((env.dir() / "p.txt"), "a\n");
         REQUIRE(dftu_test_lines_open(c.get(), &host, plain.c_str(), 0, 0, &r) >=
                 0);
     }
@@ -893,9 +895,9 @@ TEST_CASE("C ABI: compress then decompress round-trips a file") {
     dftu_plugin_host& host = fx.host();
     dstd::String text;
     for (int i = 0; i < 200; ++i) text += dstd::fmt<"row {}\n">(i);
-    const dstd::String plain = write_text(env.dir() + "/in.txt", text);
-    const dstd::String gz = env.dir() + "/in.txt.gz";
-    const dstd::String back = env.dir() + "/back.txt";
+    const dstd::Path plain = write_text((env.dir() / "in.txt"), text);
+    const dstd::Path gz = env.dir() / "in.txt.gz";
+    const dstd::Path back = env.dir() / "back.txt";
 
     std::uint64_t gz_size = 0, back_size = 0;
     ::dftu_task* t = nullptr;
@@ -903,13 +905,12 @@ TEST_CASE("C ABI: compress then decompress round-trips a file") {
                                &gz_size, &t) >= 0);
     CHECK(run(t) == DFTU_OK);
     CHECK(gz_size > 0);
-    CHECK(gz_size == dstd::fs::file_size(dstd::PathView(gz)).value_or(0));
+    CHECK(gz_size == dstd::fs::file_size(gz).value_or(0));
     REQUIRE(dftu_test_decompress(c.get(), &host, gz.c_str(), back.c_str(),
                                  &back_size, &t) >= 0);
     CHECK(run(t) == DFTU_OK);
     CHECK(back_size == text.size());
-    CHECK(dstd::fs::read_file(dstd::PathView(back)).value_or(dstd::String()) ==
-          text);
+    CHECK(dstd::fs::read_file(back).value_or(dstd::String()) == text);
 }
 
 TEST_CASE("C ABI: compress and decompress of a missing input are NOT_FOUND") {
@@ -917,8 +918,8 @@ TEST_CASE("C ABI: compress and decompress of a missing input are NOT_FOUND") {
     HostFixture fx;
     Ctx c;
     dftu_plugin_host& host = fx.host();
-    const dstd::String absent = env.dir() + "/absent.txt";
-    const dstd::String out = env.dir() + "/out.gz";
+    const dstd::Path absent = env.dir() / "absent.txt";
+    const dstd::Path out = env.dir() / "out.gz";
     std::uint64_t size = 0;
     ::dftu_task* t = nullptr;
     dstd::String message;
@@ -954,7 +955,7 @@ TEST_CASE("C ABI: the file helpers answer for an existing file") {
     HostFixture fx;
     Ctx c;
     dftu_plugin_host& host = fx.host();
-    const dstd::String path = write_text(env.dir() + "/helper.txt", "12345");
+    const dstd::Path path = write_text((env.dir() / "helper.txt"), "12345");
 
     char logical[1024] = {};
     CHECK(dftu_test_logical_path(c.get(), &host, path.c_str(), logical,
@@ -978,7 +979,7 @@ TEST_CASE("C ABI: the file helpers report a missing file as NOT_FOUND") {
     HostFixture fx;
     Ctx c;
     dftu_plugin_host& host = fx.host();
-    const dstd::String path = env.dir() + "/absent.txt";
+    const dstd::Path path = env.dir() / "absent.txt";
     char logical[64] = {};
     CHECK(dftu_test_logical_path(c.get(), &host, path.c_str(), logical,
                                  sizeof(logical)) == DFTU_E_NOT_FOUND);
@@ -998,19 +999,17 @@ TEST_CASE("C ABI: merge_shards joins shards and reports a missing shard") {
     HostFixture fx;
     Ctx c;
     dftu_plugin_host& host = fx.host();
-    const dstd::String a = write_text(env.dir() + "/m.a", "AA");
-    const dstd::String b = write_text(env.dir() + "/m.b", "BB");
-    const dstd::String target = env.dir() + "/m.out";
+    const dstd::Path a = write_text((env.dir() / "m.a"), "AA");
+    const dstd::Path b = write_text((env.dir() / "m.b"), "BB");
+    const dstd::Path target = env.dir() / "m.out";
     ::dftu_task* t = nullptr;
     REQUIRE(dftu_test_merge_shards(c.get(), &host, target.c_str(), a.c_str(),
                                    b.c_str(), &t) >= 0);
     CHECK(run(t) == DFTU_OK);
-    CHECK(
-        dstd::fs::read_file(dstd::PathView(target)).value_or(dstd::String()) ==
-        "AABB");
+    CHECK(dstd::fs::read_file(target).value_or(dstd::String()) == "AABB");
 
-    const dstd::String missing = env.dir() + "/m.absent";
-    const dstd::String target2 = env.dir() + "/m2.out";
+    const dstd::Path missing = env.dir() / "m.absent";
+    const dstd::Path target2 = env.dir() / "m2.out";
     dstd::String message;
     REQUIRE(dftu_test_merge_shards(c.get(), &host, target2.c_str(),
                                    missing.c_str(), missing.c_str(), &t) >= 0);

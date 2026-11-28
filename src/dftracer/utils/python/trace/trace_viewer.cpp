@@ -395,11 +395,12 @@ int tv_init(TraceViewerObject* self, PyObject* args, PyObject* kwds) {
         if (!s) return -1;
         format = s;
     }
-    dftracer::utils::dstd::String index_dir;
+    dftracer::utils::dstd::Path index_dir;
     if (index_obj && index_obj != Py_None) {
         const char* s = as_utf8(index_obj);
         if (!s) return -1;
-        index_dir = s;
+        index_dir =
+            dftracer::utils::dstd::Path(dftracer::utils::dstd::StringView(s));
     }
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> paths;
     if (!python::core::parse_trace_files(files, paths)) return -1;
@@ -407,8 +408,8 @@ int tv_init(TraceViewerObject* self, PyObject* args, PyObject* kwds) {
     if (!run_blocking([&] {
             tv = dftracer::utils::python::core::py_unwrap(
                 python::runtime::get_default_runtime()
-                    ->submit(View::from_inputs(std::move(paths), DS(index_dir),
-                                               DS(format)))
+                    ->submit(View::from_inputs(
+                        std::move(paths), std::move(index_dir), DS(format)))
                     .get());
             dftracer::utils::python::core::py_unwrap(tv.status());
         }))
@@ -720,13 +721,13 @@ PyObject* tv_record_schema(PyObject* self, PyObject* arg) {
 
 PyObject* tv_rollup_root(PyObject* self, PyObject* arg) {
     return build_str(self, arg, [](const View& t, const char* dir) {
-        return t.rollup_root(dir);
+        return t.rollup_root(dftracer::utils::dstd::Path(dir));
     });
 }
 
 PyObject* tv_views_root(PyObject* self, PyObject* arg) {
     return build_str(self, arg, [](const View& t, const char* dir) {
-        return t.views_root(dir);
+        return t.views_root(dftracer::utils::dstd::Path(dir));
     });
 }
 
@@ -1005,7 +1006,7 @@ PyObject* tv_reconstruct_if_cached(PyObject* self, PyObject*) {
 }
 
 PyObject* tv_mv_source(PyObject* self, PyObject*) {
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> out;
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> out;
     if (!run_blocking([&] {
             out = dftracer::utils::python::core::py_unwrap(
                 tv_of(self).mv_source());
@@ -1015,24 +1016,25 @@ PyObject* tv_mv_source(PyObject* self, PyObject*) {
 }
 
 PyObject* tv_materialize_dir(PyObject* self, PyObject*) {
-    dftracer::utils::dstd::String out;
+    dftracer::utils::dstd::Path out;
     if (!run_blocking([&] {
             out = dftracer::utils::python::core::py_unwrap(
                 tv_of(self).materialize_dir());
         }))
         return nullptr;
-    return PyUnicode_FromStringAndSize(out.data(),
-                                       static_cast<Py_ssize_t>(out.size()));
+    const dftracer::utils::dstd::StringView text = out.str();
+    return PyUnicode_FromStringAndSize(text.data(),
+                                       static_cast<Py_ssize_t>(text.size()));
 }
 
 PyObject* tv_register_materialized(PyObject* self, PyObject* arg) {
     const char* dir = as_utf8(arg);
     if (!dir) return nullptr;
-    const dftracer::utils::dstd::String d{
-        dftracer::utils::dstd::StringView(dir)};
     if (!run_blocking([&] {
             dftracer::utils::python::core::py_unwrap(
-                tv_of(self).register_materialized(d));
+                tv_of(self).register_materialized(
+                    dftracer::utils::dstd::PathView(
+                        dftracer::utils::dstd::StringView(dir))));
         }))
         return nullptr;
     Py_RETURN_NONE;
@@ -1255,15 +1257,15 @@ int ltv_init(LiveTraceViewerObject* self, PyObject* args, PyObject* kwds) {
     if (!parse_kw<"O|O">(args, kwds, {"files", "index_dir"}, &files,
                          &index_obj))
         return -1;
-    dstd::Vector<dstd::String> paths;
-    if (!python::core::parse_string_seq(
+    dstd::Vector<dstd::Path> paths;
+    if (!python::core::parse_path_seq(
             files, "files must be a sequence of paths", paths))
         return -1;
-    dstd::String index_dir;
+    dstd::Path index_dir;
     if (index_obj && index_obj != Py_None) {
         const char* text = as_utf8(index_obj);
         if (!text) return -1;
-        index_dir = text;
+        index_dir = dstd::Path(dstd::StringView(text));
     }
     dstd::UniquePtr<trace::views::LiveView> live;
     if (!run_blocking([&] {

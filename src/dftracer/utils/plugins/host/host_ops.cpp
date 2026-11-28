@@ -29,6 +29,12 @@ dstd::String to_string(const char* p, std::int32_t n) {
                         : dstd::String();
 }
 
+dstd::Path to_path(const char* p, std::int32_t n) {
+    return (p && n > 0)
+               ? dstd::Path(dstd::StringView(p, static_cast<std::size_t>(n)))
+               : dstd::Path();
+}
+
 // The utilities are coroutines; a registry op is synchronous. Drive one to
 // completion on the default runtime, reporting an error result as failure at
 // the C ABI seam a plugin calls across.
@@ -58,12 +64,11 @@ dftu_series* run_paths(const char* name, Fn body) {
 }
 
 dftu_series* scan_dir(const char* root, std::int32_t root_size) {
-    const dstd::String dir = to_string(root, root_size);
+    const dstd::Path dir = to_path(root, root_size);
     return run_paths("dftu.fs.scan_dir",
                      [&](coro::Scope&, dstd::Vector<dstd::Path>& paths)
                          -> coro::CoroTask<dstd::Result<void>> {
-                         auto listing_task =
-                             runtime::fs::list_dir(dstd::PathView(dir));
+                         auto listing_task = runtime::fs::list_dir(dir);
                          auto listing = co_await std::move(listing_task);
                          if (!listing) co_return listing.error();
                          for (auto& entry : *listing)
@@ -74,7 +79,7 @@ dftu_series* scan_dir(const char* root, std::int32_t root_size) {
 
 dftu_series* scan_dir_pattern(const char* root, std::int32_t root_size,
                               const char* pattern, std::int32_t pattern_size) {
-    const dstd::String dir = to_string(root, root_size);
+    const dstd::Path dir = to_path(root, root_size);
     runtime::fs::FindOptions options;
     options.recursive = false;
     options.with_stat = false;
@@ -86,8 +91,8 @@ dftu_series* scan_dir_pattern(const char* root, std::int32_t root_size,
     return run_paths("dftu.fs.scan_dir_pattern",
                      [&](coro::Scope& scope, dstd::Vector<dstd::Path>& paths)
                          -> coro::CoroTask<dstd::Result<void>> {
-                         auto found_task = runtime::fs::find_all(
-                             scope, dstd::PathView(dir), options);
+                         auto found_task =
+                             runtime::fs::find_all(scope, dir, options);
                          auto found = co_await std::move(found_task);
                          if (!found) co_return found.error();
                          for (auto& file : *found)
@@ -116,8 +121,8 @@ std::int32_t run_codec(const char* name, Input& input) {
 std::int32_t compress(const char* in, std::int32_t in_size, const char* out,
                       std::int32_t out_size) {
     fileio::FileCompressionUtilityInput input =
-        fileio::FileCompressionUtilityInput::from_file(to_string(in, in_size))
-            .with_output(to_string(out, out_size));
+        fileio::FileCompressionUtilityInput::from_file(to_path(in, in_size))
+            .with_output(to_path(out, out_size));
     return run_codec<fileio::FileCompressorUtility>("dftu.file.compress",
                                                     input);
 }
@@ -125,8 +130,8 @@ std::int32_t compress(const char* in, std::int32_t in_size, const char* out,
 std::int32_t decompress(const char* in, std::int32_t in_size, const char* out,
                         std::int32_t out_size) {
     fileio::FileDecompressionUtilityInput input =
-        fileio::FileDecompressionUtilityInput::from_file(to_string(in, in_size))
-            .with_output(to_string(out, out_size));
+        fileio::FileDecompressionUtilityInput::from_file(to_path(in, in_size))
+            .with_output(to_path(out, out_size));
     return run_codec<fileio::FileDecompressorUtility>("dftu.file.decompress",
                                                       input);
 }

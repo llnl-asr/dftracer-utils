@@ -31,21 +31,18 @@ namespace {
 
 using namespace dftracer::utils::trace;
 
-dstd::String cache_of(dstd::CStringView gz) {
-    return dstd::String(determine_index_path(gz, ""));
+dstd::Path cache_of(dstd::PathView gz) { return determine_index_path(gz); }
+
+dstd::Path rollups_of(dstd::PathView gz) {
+    return dftracer::utils::trace::index::rollups_dir(cache_of(gz));
 }
 
-dstd::String rollups_of(dstd::CStringView gz) {
-    return dstd::String(
-        dftracer::utils::trace::index::rollups_dir(cache_of(gz)));
-}
-
-dstd::String views_of(dstd::CStringView gz) {
-    return dstd::String(dftracer::utils::trace::index::views_dir(cache_of(gz)));
+dstd::Path views_of(dstd::PathView gz) {
+    return dftracer::utils::trace::index::views_dir(cache_of(gz));
 }
 
 // Signatures in the rollup store, from its usage records.
-dstd::Vector<std::uint64_t> rollup_sigs(dstd::CStringView gz) {
+dstd::Vector<std::uint64_t> rollup_sigs(dstd::PathView gz) {
     dstd::Vector<std::uint64_t> out;
     auto db = dftracer::utils::trace::index::cache::open_rollup_db(
         rollups_of(gz),
@@ -54,7 +51,7 @@ dstd::Vector<std::uint64_t> rollup_sigs(dstd::CStringView gz) {
     return out;
 }
 
-std::uint64_t rollup_bytes(dstd::CStringView gz) {
+std::uint64_t rollup_bytes(dstd::PathView gz) {
     std::uint64_t total = 0;
     auto db = dftracer::utils::trace::index::cache::open_rollup_db(
         rollups_of(gz),
@@ -63,7 +60,7 @@ std::uint64_t rollup_bytes(dstd::CStringView gz) {
     return total;
 }
 
-View by_cat(dstd::CStringView gz, dstd::StringView query) {
+View by_cat(dstd::PathView gz, dstd::StringView query) {
     return view_of(gz)
         .duql(query)
         .group_by({GroupKey::cat()})
@@ -80,12 +77,11 @@ dstd::Vector<dstd::String> canon(const dataframe::DataFrame& df) {
     return rows;
 }
 
-dstd::String indexed_trace(TestEnvironment& env) {
-    dstd::String gz = create_mixed_trace(env, 30, 20);
+dstd::Path indexed_trace(TestEnvironment& env) {
+    dstd::Path gz = create_mixed_trace(env, 30, 20);
     StringSink warm;
     dftu_utils_test::ok(
-        View::from_file(dstd::String(gz), dstd::String(dstd::String(
-                                              determine_index_path(gz, ""))))
+        View::from_file(dstd::Path(gz), determine_index_path(gz))
             .sink_json(warm)
             .get());
     return gz;
@@ -105,8 +101,7 @@ TEST_SUITE("QueryCache") {
                                      ".dftindex-cache")
                         .value());
         auto store = dftracer::utils::store::Store::open(
-            (dstd::Path(dstd::String(determine_index_path(gz, ""))) / "store")
-                .str());
+            (dstd::Path(determine_index_path(gz)) / "store").str());
         REQUIRE(store.has_value());
         auto snapshot = store->snapshot();
         REQUIRE(snapshot.has_value());
@@ -124,17 +119,17 @@ TEST_SUITE("QueryCache") {
     TEST_CASE("deleting the cache changes no result") {
         TestEnvironment env(200);
         const auto gz = indexed_trace(env);
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const dstd::Path idx = determine_index_path(gz);
         const auto agg =
             canon(dftu_utils_test::ok(by_cat(gz, "dur >= 0").collect().get()));
         StringSink rows;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
+        dftu_utils_test::ok(View::from_file(dstd::Path(gz), idx)
                                 .duql(R"(name == "read")")
                                 .sink_json(rows)
                                 .get());
 
         dftu_utils_test::ok(by_cat(gz, "dur >= 0").materialize().get());
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
+        dftu_utils_test::ok(View::from_file(dstd::Path(gz), idx)
                                 .duql(R"(name == "read")")
                                 .materialize()
                                 .get());
@@ -148,11 +143,10 @@ TEST_SUITE("QueryCache") {
         CHECK(canon(dftu_utils_test::ok(
                   by_cat(gz, "dur >= 0").collect().get())) == agg);
         StringSink again;
-        const auto st = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .duql(R"(name == "read")")
-                .sink_json(again)
-                .get());
+        const auto st = dftu_utils_test::ok(View::from_file(dstd::Path(gz), idx)
+                                                .duql(R"(name == "read")")
+                                                .sink_json(again)
+                                                .get());
         CHECK(again.lines() == rows.lines());
         CHECK(st.events_scanned == 50);
     }
@@ -160,7 +154,7 @@ TEST_SUITE("QueryCache") {
     TEST_CASE("a root holding only caches is not mistaken for an index") {
         TestEnvironment env(200);
         const auto gz = create_mixed_trace(env, 30, 20);
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const dstd::Path idx = determine_index_path(gz);
         dftu_utils_test::ok(by_cat(gz, "dur >= 0").materialize().get());
         const dstd::Path store = dstd::Path(idx) / "store";
         REQUIRE(dstd::fs::exists(store).value());
@@ -171,11 +165,10 @@ TEST_SUITE("QueryCache") {
         REQUIRE_FALSE(dstd::fs::exists(store).value());
 
         StringSink rows;
-        const auto st = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .duql(R"(name == "read")")
-                .sink_json(rows)
-                .get());
+        const auto st = dftu_utils_test::ok(View::from_file(gz, idx)
+                                                .duql(R"(name == "read")")
+                                                .sink_json(rows)
+                                                .get());
         CHECK(rows.lines().size() == 30);
         CHECK(st.events_scanned == 50);
         CHECK(dstd::fs::exists(store).value());
@@ -197,13 +190,12 @@ TEST_SUITE("QueryCache") {
     TEST_CASE("the rollup store evicts the least recently used rollup") {
         TestEnvironment env(200);
         const auto gz = indexed_trace(env);
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const dstd::Path idx = determine_index_path(gz);
         auto plan = [&](dstd::StringView q) {
             return views::detail::scan::agg(
                 views::detail::scan::group_by(
                     views::detail::scan::filter(
-                        views::detail::scan::from_file(dstd::String(gz),
-                                                       dstd::String(idx)),
+                        views::detail::scan::from_file(dstd::Path(gz), idx),
                         dftu_utils_test::ok(duql::Query::from_string(q))),
                     {GroupKey::cat()}),
                 {{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "total"}});
@@ -235,9 +227,9 @@ TEST_SUITE("QueryCache") {
         "a rollup made under one record schema is not reused by another") {
         TestEnvironment env(200);
         const auto gz = indexed_trace(env);
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const dstd::Path idx = determine_index_path(gz);
         auto view = [&](bool generic) {
-            View v = View::from_file(dstd::String(gz), dstd::String(idx));
+            View v = View::from_file(dstd::Path(gz), idx);
             if (generic) v = v.record_schema("generic");
             return v.group_by(dstd::Vector<dstd::String>{"cat"},
                               {{dataframe::Agg::Count, "", "n"}});
@@ -251,9 +243,9 @@ TEST_SUITE("QueryCache") {
     TEST_CASE("a view larger than the whole budget is not kept") {
         TestEnvironment env(200);
         const auto gz = indexed_trace(env);
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const dstd::Path idx = determine_index_path(gz);
         ::setenv("DFTRACER_UTILS_CACHE_MAX_BYTES", "1", 1);
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
+        dftu_utils_test::ok(View::from_file(dstd::Path(gz), idx)
                                 .duql(R"(name == "read")")
                                 .materialize()
                                 .get());
@@ -264,11 +256,10 @@ TEST_SUITE("QueryCache") {
             views.push_back(dstd::String(e.path.str()));
         CHECK(views.empty());
         StringSink rows;
-        const auto st = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .duql(R"(name == "read")")
-                .sink_json(rows)
-                .get());
+        const auto st = dftu_utils_test::ok(View::from_file(dstd::Path(gz), idx)
+                                                .duql(R"(name == "read")")
+                                                .sink_json(rows)
+                                                .get());
         CHECK(rows.lines().size() == 30);
         CHECK(st.events_scanned == 50);
     }

@@ -28,7 +28,8 @@ constexpr const char* CONFIG_JSON =
 
 dstd::Result<plugins::host::Plugins> load() {
     return plugins::host::Plugins::builder()
-        .add(ERROR_AFTER_REGISTER_PLUGIN_PATH, dstd::String(CONFIG_JSON))
+        .add(dstd::Path(ERROR_AFTER_REGISTER_PLUGIN_PATH),
+             dstd::String(CONFIG_JSON))
         .build();
 }
 

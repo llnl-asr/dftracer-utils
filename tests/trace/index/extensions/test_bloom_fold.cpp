@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/value_hash.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -53,9 +54,9 @@ using namespace fold_event_helpers;
 
 namespace {
 
-dstd::String create_bloom_trace(TestEnvironment& env, int n,
-                                std::size_t member_bytes) {
-    dstd::String pfw = env.dir() + "/bloom.pfw";
+dstd::Path create_bloom_trace(TestEnvironment& env, int n,
+                              std::size_t member_bytes) {
+    dstd::Path pfw = env.dir() / "bloom.pfw";
     {
         dftu_utils_test::FileOut ofs(pfw);
         for (int i = 0; i < n; ++i) {
@@ -68,7 +69,7 @@ dstd::String create_bloom_trace(TestEnvironment& env, int n,
                 << "\n";
         }
     }
-    dstd::String gz = pfw + ".gz";
+    dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
     dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, member_bytes);
     dstd::fs::remove(pfw).discard();
     return gz;
@@ -76,7 +77,7 @@ dstd::String create_bloom_trace(TestEnvironment& env, int n,
 
 // A FileBuild for the indexed file `logical_path` of the index at `index_path`.
 dftracer::utils::trace::index::FileBuild rebuild_file(
-    dstd::CStringView index_path, dstd::StringView logical_path) {
+    dstd::PathView index_path, dstd::StringView logical_path) {
     auto index = dftracer::utils::trace::index::Index::open(
         dftracer::utils::trace::index::normalize_index_root(index_path));
     REQUIRE(index);
@@ -116,18 +117,17 @@ bool file_bloom_contains_hashed(
 
 // Exports `gz` through its index; a non-empty `filter` makes the export
 // filtered, so it builds the members but attaches no index fold.
-void export_json(dstd::CStringView gz, dstd::CStringView index_path,
+void export_json(dstd::PathView gz, dstd::PathView index_path,
                  dstd::StringView filter = {}) {
     StringSink s;
-    View v = View::from_file(dstd::String(gz), dstd::String(index_path));
+    View v = View::from_file(dstd::Path(gz), dstd::Path(index_path));
     if (!filter.empty()) v = v.duql(filter);
     dftu_utils_test::ok(v.sink_json(s).get());
 }
 
 // Writes both folds into a rebuild of `gz` and commits it.
 void write_folds_and_commit(BloomFold& bloom, RowSetFold& dict,
-                            dstd::CStringView gz,
-                            dstd::CStringView index_path) {
+                            dstd::PathView gz, dstd::PathView index_path) {
     const auto logical = fileio::get_logical_path(gz);
     auto build = rebuild_file(index_path, logical);
     dftu_utils_test::ok(bloom.write(build));
@@ -161,7 +161,7 @@ dstd::String stored_path(
 
 // The read-back checks both fold tests share: the names and the fhash the
 // bloom holds and the path the files row set stores.
-void check_read_back(dstd::CStringView index_path, dstd::CStringView gz) {
+void check_read_back(dstd::PathView index_path, dstd::PathView gz) {
     const auto rd = dftu_utils_test::index_snapshot(index_path);
     const auto rfile = dftu_utils_test::require_indexed_file(rd, gz);
     CHECK(file_bloom_contains(rd, rfile, "name", "read"));
@@ -174,7 +174,7 @@ void check_read_back(dstd::CStringView index_path, dstd::CStringView gz) {
 // Members copy, and starts the build the fold writes into. The build must
 // exist before the fold spills: its commit publishes the record the tier
 // hangs off.
-dftracer::utils::trace::index::FileBuild start_build(dstd::CStringView root) {
+dftracer::utils::trace::index::FileBuild start_build(dstd::PathView root) {
     auto index = dftracer::utils::trace::index::Index::open(
         dftracer::utils::trace::index::normalize_index_root(root));
     REQUIRE(index);
@@ -206,14 +206,14 @@ TEST_SUITE("BloomFold") {
             // A chunk spills once SPILL_LAG later checkpoints have started.
             for (std::uint64_t cp = 0; cp < CHUNKS; ++cp) {
                 ScanUnit unit;
-                unit.file_path = "f.pfw.gz";
-                unit.index_path = env.dir() + "/.dftindex";
+                unit.file_path = dstd::Path("f.pfw.gz");
+                unit.index_path = env.dir() / ".dftindex";
                 unit.checkpoint_idx = cp;
                 dftu_utils_test::ok(fold.step(
                     FoldBatch{dstd::Span<const FoldEvent>(events), unit}));
             }
         };
-        const dstd::String dropped = env.dir() + "/dropped";
+        const dstd::Path dropped = env.dir() / "dropped";
         {
             auto build = start_build(dropped);
             BloomFold fold(intern);
@@ -226,7 +226,7 @@ TEST_SUITE("BloomFold") {
         }
         {
             const auto snapshot =
-                dftu_utils_test::index_snapshot(dropped + "/.dftindex");
+                dftu_utils_test::index_snapshot((dropped / ".dftindex").str());
             const auto file = snapshot.file("f.pfw.gz");
             REQUIRE(file.has_value());
             CHECK_FALSE(dftu_utils_test::pruning_tier_current(snapshot, *file));
@@ -236,7 +236,7 @@ TEST_SUITE("BloomFold") {
                     .empty());
         }
 
-        const dstd::String kept = env.dir() + "/kept";
+        const dstd::Path kept = env.dir() / "kept";
         {
             auto build = start_build(kept);
             BloomFold fold(intern);
@@ -251,7 +251,7 @@ TEST_SUITE("BloomFold") {
         }
         // The staged tier holds every chunk the fold saw, as the tier a fold
         // that fit in memory writes does.
-        const dstd::String memory = env.dir() + "/memory";
+        const dstd::Path memory = env.dir() / "memory";
         {
             auto build = start_build(memory);
             BloomFold fold(intern);
@@ -260,9 +260,9 @@ TEST_SUITE("BloomFold") {
             dftu_utils_test::ok(fold.write(build));
             REQUIRE(build.commit().get());
         }
-        auto chunks = [](dstd::CStringView path) {
-            const auto snapshot = dftu_utils_test::index_snapshot(
-                dstd::String(path) + "/.dftindex");
+        auto chunks = [](dstd::PathView path) {
+            const auto snapshot =
+                dftu_utils_test::index_snapshot((path / ".dftindex").str());
             const auto file = snapshot.file("f.pfw.gz");
             REQUIRE(file.has_value());
             return dftu_utils_test::index_take(
@@ -284,8 +284,8 @@ TEST_SUITE("BloomFold") {
     TEST_CASE("builds a functional pruner index lazily") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_bloom_trace(env, 60, /*member_bytes=*/900);
-        dstd::String index_path = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = create_bloom_trace(env, 60, /*member_bytes=*/900);
+        dstd::Path index_path = determine_index_path(gz);
         export_json(gz, index_path);
 
         const auto snapshot = dftu_utils_test::index_snapshot(index_path);
@@ -324,8 +324,8 @@ TEST_SUITE("BloomFold") {
     TEST_CASE("coverage gate and single write") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_bloom_trace(env, 20, /*member_bytes=*/2000);
-        dstd::String index_path = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = create_bloom_trace(env, 20, /*member_bytes=*/2000);
+        dstd::Path index_path = determine_index_path(gz);
         {
             // A filtered export builds the members but attaches no index fold,
             // so the index starts without a bloom for the fold to establish.
@@ -385,8 +385,8 @@ TEST_SUITE("BloomFold") {
     TEST_CASE("write writes queryable bloom and hash") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_bloom_trace(env, 20, /*member_bytes=*/2000);
-        dstd::String index_path = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = create_bloom_trace(env, 20, /*member_bytes=*/2000);
+        dstd::Path index_path = determine_index_path(gz);
         export_json(gz, index_path, R"(cat == "POSIX")");
 
         ScanUnit unit;
@@ -420,8 +420,8 @@ TEST_SUITE("BloomFold") {
     TEST_CASE("IndexFoldDriver harvests folds across a chunk boundary") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_bloom_trace(env, 20, /*member_bytes=*/2000);
-        dstd::String index_path = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = create_bloom_trace(env, 20, /*member_bytes=*/2000);
+        dstd::Path index_path = determine_index_path(gz);
         export_json(gz, index_path, R"(cat == "POSIX")");
 
         dstd::String text =
@@ -437,8 +437,7 @@ TEST_SUITE("BloomFold") {
         BloomFold bloom(intern);
         RowSetFold dict(intern, dftracer_rowsets());
         std::array<Fold*, 2> fp{&bloom, &dict};
-        IndexFoldDriver drv(intern, fp, dstd::String(dstd::StringView(gz)),
-                            dstd::String(dstd::StringView(index_path)));
+        IndexFoldDriver drv(intern, fp, gz, index_path);
         // Split mid-way (lands inside the "read" line) to force reassembly.
         std::size_t half = text.size() / 2;
         dftu_utils_test::ok(
@@ -463,7 +462,7 @@ TEST_SUITE("BloomFold") {
     TEST_CASE("schemaless columns and schema over nested args") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String pfw = env.dir() + "/schema.pfw";
+        dstd::Path pfw = env.dir() / "schema.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             // hostname/size/rate are flat; pos is a nested object; tags is an
@@ -479,13 +478,13 @@ TEST_SUITE("BloomFold") {
             ofs << R"({"ph":1,"name":"write","cat":"POSIX","pid":1,"tid":2,"ts":200,"dur":6,)"
                 << R"("args":{"size":2.5}})" << "\n";
         }
-        dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
+        dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+        dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
         dstd::fs::remove(pfw).discard();
-        dstd::String index_path = dstd::String(determine_index_path(gz, ""));
+        dstd::Path index_path = determine_index_path(gz);
         export_json(gz, index_path);
 
-        View v = View::from_file(dstd::String(gz), dstd::String(index_path));
+        View v = View::from_file(dstd::Path(gz), index_path);
         auto cols = dftu_utils_test::ok(v.columns());
         auto has = [&](dstd::StringView c) {
             return std::find(cols.begin(), cols.end(), dstd::String(c)) !=
@@ -606,8 +605,8 @@ TEST_SUITE("BloomCore") {
 TEST_SUITE("BloomFold - auto fields") {
     // Four members; member m holds size m*100+{0,1,2}, mode "m<m>", and
     // fname unique per event.
-    static dstd::String create_auto_trace(TestEnvironment & env) {
-        dstd::String pfw = env.dir() + "/auto.pfw";
+    static dstd::Path create_auto_trace(TestEnvironment & env) {
+        dstd::Path pfw = env.dir() / "auto.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             for (int m = 0; m < 4; ++m)
@@ -618,8 +617,8 @@ TEST_SUITE("BloomFold - auto fields") {
                         << R"(","fname":"/f/)" << m << "/" << i << R"("}})"
                         << "\n";
         }
-        dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, 4000);
+        dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+        dftu_utils_test::compress_file_to_gzip_multimember(pfw.str(), gz, 4000);
         dstd::fs::remove(pfw).discard();
         return gz;
     }
@@ -627,14 +626,14 @@ TEST_SUITE("BloomFold - auto fields") {
     TEST_CASE("auto fields keep numeric min/max and capped string blooms") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_auto_trace(env);
+        dstd::Path gz = create_auto_trace(env);
         dftracer::utils::trace::index::build::ResolveAndBuildInput input;
-        input.files = {dstd::String(dstd::StringView(gz))};
+        input.files = {gz};
         input.require_bloom = true;
         input.bloom_config.extra_dimensions.clear();
         input.bloom_config.path_budget = 1024;
         input.bloom_config.auto_max_distinct = 8;
-        dstd::String index_path;
+        dstd::Path index_path;
         dftu_utils_test::run_coro([&](dftracer::utils::coro::Scope&)
                                       -> dftracer::utils::coro::CoroTask<void> {
             auto res = co_await dftracer::utils::trace::index::build::

@@ -81,26 +81,25 @@ dstd::Result<IndexShardManifest> parse_manifest(dstd::StringView json) {
     return manifest;
 }
 
-dstd::Result<void> write_shard_manifest(dstd::StringView root,
+dstd::Result<void> write_shard_manifest(dstd::PathView root,
                                         const IndexShardManifest& manifest) {
     // A directory that cannot be made fails the write below.
-    dstd::fs::create_directories(dstd::PathView(root)).discard();
+    dstd::fs::create_directories(root).discard();
 
-    const dstd::Path final_path{shard_manifest_path(root)};
+    const dstd::Path final_path = shard_manifest_path(root);
     const dstd::Path tmp_path =
-        dstd::PathView(root) /
-        dstd::fmt<"{}.tmp.{}">(SHARD_MANIFEST, ::getpid());
+        root / dstd::fmt<"{}.tmp.{}">(SHARD_MANIFEST, ::getpid());
 
     const dstd::String body = to_json(manifest);
-    if (!dstd::fs::write_file(tmp_path.view(), body)) {
-        dstd::fs::remove(tmp_path.view()).discard();
+    if (!dstd::fs::write_file(tmp_path, body)) {
+        dstd::fs::remove(tmp_path).discard();
         return common::make_error<"failed to write shard manifest: {}">(
             common::ErrorCode::Io, tmp_path.str());
     }
 
-    const auto renamed = dstd::fs::rename(tmp_path.view(), final_path.view());
+    const auto renamed = dstd::fs::rename(tmp_path, final_path);
     if (!renamed) {
-        dstd::fs::remove(tmp_path.view()).discard();
+        dstd::fs::remove(tmp_path).discard();
         return common::make_error<"failed to publish shard manifest to {}: {}">(
             common::ErrorCode::Io, final_path.str(), renamed.error().message());
     }
@@ -108,10 +107,10 @@ dstd::Result<void> write_shard_manifest(dstd::StringView root,
 }
 
 dstd::Result<dstd::Optional<IndexShardManifest>> read_shard_manifest(
-    dstd::StringView root) {
-    const dstd::Path path{shard_manifest_path(root)};
+    dstd::PathView root) {
+    const dstd::Path path = shard_manifest_path(root);
     // An unreadable path reads as no manifest.
-    const auto found = dstd::fs::exists(path.view());
+    const auto found = dstd::fs::exists(path);
     if (!found.has_value() || !*found) return dstd::nullopt;
 
     simdjson::padded_string contents;
@@ -127,17 +126,16 @@ dstd::Result<dstd::Optional<IndexShardManifest>> read_shard_manifest(
     return dstd::Optional<IndexShardManifest>(std::move(*parsed));
 }
 
-bool has_shard_manifest(dstd::StringView root) {
-    const auto found =
-        dstd::fs::exists(dstd::PathView(shard_manifest_path(root)));
+bool has_shard_manifest(dstd::PathView root) {
+    const auto found = dstd::fs::exists(shard_manifest_path(root));
     return found.has_value() && *found;
 }
 
-dstd::String resolve_shard_set_root(dstd::StringView target) {
-    if (target.empty()) return "";
-    const dstd::String root = normalize_index_root(target);
+dstd::Path resolve_shard_set_root(dstd::PathView target) {
+    if (target.empty()) return {};
+    dstd::Path root = normalize_index_root(target);
     if (has_shard_manifest(root)) return root;
-    return "";
+    return {};
 }
 
 }  // namespace dftracer::utils::trace::index::store

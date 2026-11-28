@@ -55,16 +55,16 @@ class Plugins {
         Builder& operator=(Builder&&) noexcept;
 
         /// Queue a shared library and the config tree its factory receives.
-        Builder& add(dstd::String path, ConfigTree config);
+        Builder& add(dstd::Path path, ConfigTree config);
 
         /// Queue a shared library and a JSON object literal for its config.
         /// The caller owns @p config_json only for the duration of this call;
         /// it is copied and parsed at build(), so a parse failure or a
         /// non-object root is reported there, as a `build()` error naming
         /// this plugin's path, not thrown by add().
-        Builder& add(dstd::String path, dstd::String config_json);
+        Builder& add(dstd::Path path, dstd::String config_json);
 
-        Builder& add(dstd::String path);
+        Builder& add(dstd::Path path);
 
         /// dlopen and gate the ABI version in queue order, then order the fold
         /// from the plugins' declared provides/consumes. The first failure
@@ -94,7 +94,7 @@ class Plugins {
     /// only way to discover a compiled plugin's provides/consumes without its
     /// source.
     struct PluginInfo {
-        dstd::String path;  ///< the shared-library path given to Builder::add
+        dstd::Path path;  ///< the shared-library path given to Builder::add
         /// The name the plugin declares in its dftu_plugin_info, or its
         /// load-path stem when it declares none.
         dstd::String name;

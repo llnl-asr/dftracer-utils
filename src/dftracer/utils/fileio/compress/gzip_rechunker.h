@@ -7,6 +7,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/gzip_stream_inflater.h>
@@ -110,7 +111,7 @@ inline coro::CoroTask<FirstMember> gzip_first_member(
 /// statted, @ref common::ErrorCode::Compression when it cannot be decoded, and
 /// with the writer's error when the output cannot be written.
 inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
-    dstd::String in_path, dstd::String out_path, std::size_t member_size,
+    dstd::Path in_path, dstd::Path out_path, std::size_t member_size,
     int level) {
     if (member_size == 0)
         member_size = common::constants::indexer::DEFAULT_CHECKPOINT_SIZE;
@@ -119,7 +120,7 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
     auto opened = co_await runtime::io::open_file(in_path, {});
     if (!opened) {
         co_return common::make_error<"Cannot open file: {}">(
-            common::ErrorCode::Io, in_path)
+            common::ErrorCode::Io, in_path.str())
             .error();
     }
     const dstd::File in_file = std::move(*opened);
@@ -129,7 +130,7 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
     const ssize_t stat_result = co_await runtime::io::fstat(in_fd, &st);
     if (stat_result != 0) {
         co_return common::make_error<"Cannot stat file: {}">(
-            common::ErrorCode::Io, in_path)
+            common::ErrorCode::Io, in_path.str())
             .error();
     }
     const auto file_size = static_cast<std::uint64_t>(st.st_size);
@@ -140,7 +141,7 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
     GzipStreamInflater gz;
     if (!plain && !gz.init(15 + 16)) {
         co_return common::make_error<"cannot open a gzip stream for {}">(
-            common::ErrorCode::Compression, in_path)
+            common::ErrorCode::Compression, in_path.str())
             .error();
     }
 
@@ -212,7 +213,7 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
 
     if (!ok) {
         co_return common::make_error<"decompression failed for {}">(
-            common::ErrorCode::Compression, in_path)
+            common::ErrorCode::Compression, in_path.str())
             .error();
     }
     auto closed = co_await writer.close(carry);

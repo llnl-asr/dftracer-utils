@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TESTS_DOMAINS_ANALYSIS_STATISTICS_MIXED_TRACE_FIXTURE_H
 
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <doctest/doctest.h>
 #include <testing_utilities.h>
@@ -14,14 +15,13 @@ namespace dftu_utils_test {
 /// gzipped in a fresh environment, with the path of its index.
 struct MixedTraceFixture {
     TestEnvironment env{200};
-    dftracer::utils::dstd::String gz;
-    dftracer::utils::dstd::String idx;
+    dftracer::utils::dstd::Path gz;
+    dftracer::utils::dstd::Path idx;
 
     MixedTraceFixture() {
         REQUIRE(env.is_valid());
         gz = test_view_common::create_mixed_trace(env, 30, 20);
-        idx = dftracer::utils::dstd::String(
-            dftracer::utils::trace::internal::determine_index_path(gz, ""));
+        idx = dftracer::utils::trace::internal::determine_index_path(gz);
     }
 };
 
@@ -30,14 +30,14 @@ struct MixedTraceFixture {
 template <class Write>
 dftracer::utils::dstd::String gzip_events(
     TestEnvironment& env, dftracer::utils::dstd::StringView name, Write write) {
-    const dftracer::utils::dstd::String pfw =
-        env.dir() + "/" + dftracer::utils::dstd::String(name);
+    const dftracer::utils::dstd::Path pfw = env.dir() / name;
     {
         FileOut ofs(pfw);
         write(ofs);
     }
-    const dftracer::utils::dstd::String gz = pfw + ".gz";
-    compress_file_to_gzip(pfw, gz);
+    const dftracer::utils::dstd::String gz =
+        dftracer::utils::dstd::String(pfw.str()) + ".gz";
+    compress_file_to_gzip(pfw.str(), gz);
     dftracer::utils::dstd::fs::remove(pfw).discard();
     return gz;
 }

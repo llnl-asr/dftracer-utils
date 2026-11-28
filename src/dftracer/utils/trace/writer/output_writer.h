@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -66,7 +67,7 @@ SinkBudget split_sink_budget(std::uint64_t budget);
 struct OutputOptions {
     /// A path ending in `.pfw.gz` or `.pfw` is one file; any other path is a
     /// folder of `part-NNNNN.pfw.gz` files, unless @ref one_file is set.
-    dstd::String path;
+    dstd::Path path;
     /// Write one file at path whatever its name. A name ending in `.pfw.gz`
     /// or `.pfw` must still agree with compress.
     bool one_file = false;
@@ -117,7 +118,7 @@ struct OutputOptions {
     /// Events: the record schema the index decodes the lines with; empty is
     /// "dftracer".
     dstd::String schema;
-    dstd::String index_dir;  ///< empty is the default root of the files
+    dstd::Path index_dir;  ///< empty is the default root of the files
 
     /// Records: the args object of the header without "nrows". The writer
     /// puts the row count in a fixed-width slot at the start of the object.
@@ -137,8 +138,8 @@ struct OutputOptions {
 };
 
 struct OutputSummary {
-    dstd::String root;                 ///< the file or the folder
-    dstd::Vector<dstd::String> files;  ///< the written files, in part order
+    dstd::Path root;                 ///< the file or the folder
+    dstd::Vector<dstd::Path> files;  ///< the written files, in part order
     std::uint64_t rows = 0;
     /// Partitioned output: the most bytes of rows that waited in partition
     /// buffers at once. It stays under the memory budget's share plus one
@@ -148,11 +149,11 @@ struct OutputSummary {
     /// and when the writer's own index could not be written, and for records
     /// the files past the share of the memory budget that it may hold. Pass the
     /// summary to @ref index_output.
-    dstd::Vector<dstd::String> unindexed;
+    dstd::Vector<dstd::Path> unindexed;
 };
 
 /// True for a path that names one file (`.pfw.gz` or `.pfw`).
-bool is_file_output(dstd::StringView path);
+bool is_file_output(dstd::PathView path);
 
 /// Writes DFTracer events or table records as one file or a folder of parts,
 /// into a staging path next to the target, and renames it into place at
@@ -224,9 +225,8 @@ class OutputWriter {
 /// the first is undone and `target` is as it was; when that fails too the error
 /// names both paths and `aside` is left in place. On success the caller removes
 /// `aside`.
-dstd::Result<void> replace_folder(dstd::StringView staging,
-                                  dstd::StringView target,
-                                  dstd::StringView aside);
+dstd::Result<void> replace_folder(dstd::PathView staging, dstd::PathView target,
+                                  dstd::PathView aside);
 
 /// Builds the index of `summary.unindexed` (under `options.index_dir`, or the
 /// root of the files) with the engine's indexer. The index is a cache: a

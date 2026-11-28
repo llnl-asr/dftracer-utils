@@ -83,14 +83,13 @@ struct DirectOpen {
     std::uint32_t align = 0;
 };
 
-dstd::Expected<DirectOpen, dstd::Error> open_direct(dstd::StringView path) {
-    const dstd::PathView view(path);
-    const std::uint32_t align = dstd::File::direct_alignment(view);
+dstd::Expected<DirectOpen, dstd::Error> open_direct(dstd::PathView path) {
+    const std::uint32_t align = dstd::File::direct_alignment(path);
     if (align == 0 || align > DIRECT_READ_CHUNK_BYTES ||
         (align & (align - 1U)) != 0) {
         return DirectOpen{};
     }
-    auto file = dstd::File::open(view, {.caching = dstd::Caching::Bypass});
+    auto file = dstd::File::open(path, {.caching = dstd::Caching::Bypass});
     if (!file) {
         if (file.error().is(dstd::Condition::Unsupported)) return DirectOpen{};
         return io_error();
@@ -124,10 +123,6 @@ dstd::Unexpected<dstd::Error> unsupported_error() {
 io_fault::WriteKind fault_kind_of(RecordKind kind) {
     return kind == RecordKind::Footer ? io_fault::WriteKind::Footer
                                       : io_fault::WriteKind::Record;
-}
-
-dstd::String path_string(dstd::StringView path) {
-    return dstd::String(path.data(), path.size());
 }
 
 dstd::Expected<void, dstd::Error> pwrite_all(const dstd::File& file,
@@ -450,31 +445,29 @@ dstd::String data_file_name(dstd::StringView host, std::uint32_t pid,
     return out;
 }
 
-dstd::Expected<std::size_t, dstd::Error> move_data_files(dstd::StringView from,
-                                                         dstd::StringView to) {
+dstd::Expected<std::size_t, dstd::Error> move_data_files(dstd::PathView from,
+                                                         dstd::PathView to) {
     const auto io_error = [](dstd::StringView what, dstd::StringView path,
                              dstd::StringView cause) {
         return dstd::Unexpected<dstd::Error>(
             dstd::Error::from_format<"{}{}: {}">(dstd::Condition::Io, what,
                                                  path, cause));
     };
-    const dstd::PathView from_dir(from);
-    const dstd::PathView to_dir(to);
-    const auto made = dstd::fs::create_directories(to_dir);
+    const auto made = dstd::fs::create_directories(to);
     if (!made.has_value()) {
-        return io_error("store: cannot create the directory ", to,
+        return io_error("store: cannot create the directory ", to.str(),
                         made.error().message());
     }
 
     dstd::Vector<dstd::String> names;
-    const auto dir = dstd::fs::Dir::open(from_dir);
+    const auto dir = dstd::fs::Dir::open(from);
     if (!dir) {
-        return io_error("store: cannot list the directory ", from,
+        return io_error("store: cannot list the directory ", from.str(),
                         dir.error().message());
     }
     auto listing = dir->entries();
     if (!listing) {
-        return io_error("store: cannot list the directory ", from,
+        return io_error("store: cannot list the directory ", from.str(),
                         listing.error().message());
     }
     for (const dstd::fs::DirEntry& entry : *listing) {
@@ -494,14 +487,14 @@ dstd::Expected<std::size_t, dstd::Error> move_data_files(dstd::StringView from,
         names.emplace_back(name);
     }
     if (listing->error() != 0) {
-        return io_error("store: cannot list the directory ", from,
+        return io_error("store: cannot list the directory ", from.str(),
                         std::strerror(listing->error()));
     }
     std::sort(names.begin(), names.end());
 
     for (const dstd::String& name : names) {
-        const dstd::Path src = from_dir / name;
-        const auto moved = dstd::fs::rename(src.view(), (to_dir / name).view());
+        const dstd::Path src = from / name;
+        const auto moved = dstd::fs::rename(src, to / name);
         if (!moved)
             return io_error("store: cannot move ", src.str(),
                             moved.error().message());
@@ -514,24 +507,11 @@ namespace {
 constexpr dstd::StringView SUMMARY_MAGIC = "DFSM";
 constexpr std::size_t SUMMARY_ENTRY_HEADER_BYTES = 12;
 
-dstd::Pair<dstd::String, dstd::String> split_path(dstd::StringView path) {
-    const dstd::String whole(path.data(), path.size());
-    const std::size_t slash = whole.find_last_of('/');
-    if (slash == dstd::String::npos) return {".", whole};
-    return {slash == 0 ? dstd::String("/") : whole.substr(0, slash),
-            whole.substr(slash + 1)};
-}
+dstd::Path summary_path(dstd::PathView dir) { return dir / SUMMARY_FILE_NAME; }
 
-dstd::String summary_path(dstd::StringView dir) {
-    dstd::String path(dir);
-    if (!path.empty() && path.back() != '/') path.push_back('/');
-    path.append(SUMMARY_FILE_NAME.data(), SUMMARY_FILE_NAME.size());
-    return path;
-}
-
-void append_summary(dstd::StringView data_path, std::uint64_t needed_bytes,
+void append_summary(dstd::PathView data_path, std::uint64_t needed_bytes,
                     std::uint64_t sequence, const RecordItems& footer) {
-    const auto [dir, name] = split_path(data_path);
+    const dstd::StringView name = data_path.filename();
     dstd::Vector<std::uint8_t> payload;
     dstd::append_u32_le(payload, static_cast<std::uint32_t>(name.size()));
     payload.insert(payload.end(), name.begin(), name.end());
@@ -546,10 +526,9 @@ void append_summary(dstd::StringView data_path, std::uint64_t needed_bytes,
     dstd::append_u32_le(entry, static_cast<std::uint32_t>(payload.size()));
     dstd::append_u32_le(entry, crc32(0, payload.data(), payload.size()));
     entry.insert(entry.end(), payload.begin(), payload.end());
-    const dstd::String path = summary_path(dir);
-    auto file = dstd::File::open(
-        dstd::PathView(path),
-        {.access = dstd::Access::Append, .creation = dstd::Creation::IfNeeded});
+    const dstd::Path path = summary_path(data_path.parent());
+    auto file = dstd::File::open(path, {.access = dstd::Access::Append,
+                                        .creation = dstd::Creation::IfNeeded});
     if (!file) return;
     // One write, so writers that close at once append whole entries.
     file->append(
@@ -560,10 +539,10 @@ void append_summary(dstd::StringView data_path, std::uint64_t needed_bytes,
 }  // namespace
 
 dstd::Expected<dstd::Vector<SummaryEntry>, dstd::Error> read_summary(
-    dstd::StringView dir) {
+    dstd::PathView dir) {
     dstd::Vector<SummaryEntry> entries;
-    const dstd::String path = summary_path(dir);
-    auto file = dstd::File::open(dstd::PathView(path), {});
+    const dstd::Path path = summary_path(dir);
+    auto file = dstd::File::open(path, {});
     if (!file) {
         if (file.error().is(dstd::Condition::NotFound)) return entries;
         return io_error();
@@ -614,7 +593,7 @@ dstd::Expected<dstd::Vector<SummaryEntry>, dstd::Error> read_summary(
 }
 
 dstd::Expected<DataFileWriter, dstd::Error> DataFileWriter::create(
-    dstd::StringView path, std::uint32_t extent_size, dstd::StringView host,
+    dstd::Path path, std::uint32_t extent_size, dstd::StringView host,
     dstd::StringView label) {
     if (extent_size < FILE_HEADER_BYTES ||
         extent_size % FILE_HEADER_BYTES != 0) {
@@ -622,15 +601,13 @@ dstd::Expected<DataFileWriter, dstd::Error> DataFileWriter::create(
     }
     if (host.size() > 255 || label.size() > 255) return invalid_error();
 
-    const dstd::String path_std = path_string(path);
-    auto file = dstd::File::open(
-        dstd::PathView(path_std),
-        {.access = dstd::Access::Write, .creation = dstd::Creation::OnlyIfNew});
+    auto file = dstd::File::open(path, {.access = dstd::Access::Write,
+                                        .creation = dstd::Creation::OnlyIfNew});
     if (!file) return io_error();
 
     DataFileWriter writer;
     writer.fd_ = std::move(*file);
-    writer.path_.assign(path.data(), path.size());
+    writer.path_ = std::move(path);
     writer.extent_size_ = extent_size;
     writer.host_.assign(host.data(), host.size());
     writer.label_.assign(label.data(), label.size());
@@ -1299,9 +1276,8 @@ dstd::Expected<void, dstd::Error> DataFileWriter::sync_data() {
 }
 
 dstd::Expected<DataFileReader, dstd::Error> DataFileReader::open(
-    dstd::StringView path, FooterItems footer) {
-    const dstd::String path_std = path_string(path);
-    auto opened = dstd::File::open(dstd::PathView(path_std), {});
+    dstd::Path path, FooterItems footer) {
+    auto opened = dstd::File::open(path, {});
     if (!opened) return io_error();
     auto size = opened->size();
     if (!size) return io_error();
@@ -1318,7 +1294,7 @@ dstd::Expected<DataFileReader, dstd::Error> DataFileReader::open(
     const dstd::File& file = reader.file_;
     reader.file_size_ = file_size;
     if (*direct) {
-        reader.path_ = path_std;
+        reader.path_ = std::move(path);
         reader.direct_ = dstd::make_unique<DirectReads>();
     }
 
@@ -1496,7 +1472,7 @@ dstd::Expected<std::uint32_t, dstd::Error> DataFileReader::direct_align()
     std::lock_guard<std::mutex> locked(direct_->mutex);
     const std::uint32_t again = direct_->align.load(std::memory_order_acquire);
     if (again != DIRECT_UNPROBED) return again;
-    auto opened = open_direct(path_string(path_));
+    auto opened = open_direct(path_);
     if (!opened) return dstd::Unexpected<dstd::Error>(opened.error());
     const std::uint32_t align = opened->align;
     if (opened->file.is_open()) {
@@ -1617,8 +1593,7 @@ dstd::Expected<const dstd::File*, dstd::Error> DataFileReader::descriptor()
     }
     std::lock_guard<std::mutex> locked(*open_mutex_);
     if (opened_.load(std::memory_order_acquire)) return &file_;
-    const dstd::String path = path_string(path_);
-    auto opened = dstd::File::open(dstd::PathView(path), {});
+    auto opened = dstd::File::open(path_, {});
     if (!opened) return io_error();
     auto size = opened->size();
     if (!size) return io_error();
@@ -1630,10 +1605,10 @@ dstd::Expected<const dstd::File*, dstd::Error> DataFileReader::descriptor()
 }
 
 dstd::Expected<DataFileReader, dstd::Error> DataFileReader::from_summary(
-    dstd::StringView path, const SummaryEntry& entry) {
+    dstd::Path path, const SummaryEntry& entry) {
     DataFileReader reader;
     reader.file_size_ = entry.needed_bytes;
-    reader.path_.assign(path.data(), path.size());
+    reader.path_ = std::move(path);
     reader.open_mutex_ = dstd::make_unique<std::mutex>();
     auto direct = direct_reads_wanted();
     if (!direct.has_value())
@@ -2124,8 +2099,8 @@ dstd::Expected<void, dstd::Error> space_records(SpaceScan& scan) {
 
 }  // namespace
 
-dstd::Expected<SpaceReport, dstd::Error> space_report(dstd::StringView path) {
-    auto opened = DataFileReader::open(path, FooterItems::All);
+dstd::Expected<SpaceReport, dstd::Error> space_report(dstd::Path path) {
+    auto opened = DataFileReader::open(std::move(path), FooterItems::All);
     if (!opened) return dstd::Unexpected<dstd::Error>(opened.error());
     const FileIndex& index = opened->index();
     if (!index.closed || !index.tail.has_value()) return parse_error();

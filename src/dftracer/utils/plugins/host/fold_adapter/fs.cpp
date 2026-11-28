@@ -42,7 +42,7 @@ dstd::StringView scheme_of(dstd::StringView path) {
 }
 
 struct PathItem {
-    dstd::String path;
+    dstd::Path path;
     std::uint64_t size = 0;
     std::uint64_t mtime_ns = 0;
     dftu_file_kind kind = DFTU_FILE_UNKNOWN;
@@ -77,7 +77,7 @@ dftu_status start_task(::dftu_ctx* ctx, ::dftu_task** out, Make&& make) {
 template <class Body>
 dftu_status start_path_task(::dftu_ctx* ctx, ::dftu_task** task,
                             dstd::StringView path, Body body) {
-    const dstd::String copy(path);
+    const dstd::Path copy(path);
     return start_task(ctx, task,
                       [=](plugins::AbiTask* t) { return body(t, copy); });
 }
@@ -104,9 +104,9 @@ void free_owned_string(void*, void* ud) {
     dstd::UniquePtr<dstd::String> owned(static_cast<dstd::String*>(ud));
 }
 
-coro::CoroTask<void> read_file_body(plugins::AbiTask* task, dstd::String path,
+coro::CoroTask<void> read_file_body(plugins::AbiTask* task, dstd::Path path,
                                     dftu_bytes* out) {
-    auto reading = runtime::fs::read_file(dstd::PathView(path));
+    auto reading = runtime::fs::read_file(path);
     auto read = co_await std::move(reading);
     if (!read) {
         fail_with(task, "read_file", read.error());
@@ -126,16 +126,16 @@ dftu_status fs_read_file(::dftu_ctx* ctx, void*, const char* path,
         return st;
     if (out != nullptr) *out = dftu_bytes{nullptr, 0, nullptr, nullptr};
     return start_path_task(ctx, task, view_of(path),
-                           [=](plugins::AbiTask* t, dstd::String p) {
+                           [=](plugins::AbiTask* t, dstd::Path p) {
                                return read_file_body(t, std::move(p), out);
                            });
 }
 
-coro::CoroTask<void> write_file_body(plugins::AbiTask* task, dstd::String path,
+coro::CoroTask<void> write_file_body(plugins::AbiTask* task, dstd::Path path,
                                      const void* data, std::uint64_t len) {
     auto writing = runtime::fs::write_file(
-        dstd::PathView(path), dstd::StringView(static_cast<const char*>(data),
-                                               static_cast<std::size_t>(len)));
+        path, dstd::StringView(static_cast<const char*>(data),
+                               static_cast<std::size_t>(len)));
     auto written = co_await std::move(writing);
     if (!written) fail_with(task, "write_file", written.error());
 }
@@ -148,7 +148,7 @@ dftu_status fs_write_file(::dftu_ctx* ctx, void*, const char* path,
         st < 0)
         return st;
     return start_path_task(
-        ctx, task, view_of(path), [=](plugins::AbiTask* t, dstd::String p) {
+        ctx, task, view_of(path), [=](plugins::AbiTask* t, dstd::Path p) {
             return write_file_body(t, std::move(p), data, len);
         });
 }
@@ -157,14 +157,14 @@ dftu_status fs_write_file(::dftu_ctx* ctx, void*, const char* path,
 // failure is the task's, and `out_n` is the byte count `io` gave.
 template <class Io>
 coro::CoroTask<void> file_io_body(plugins::AbiTask* task, dstd::StringView op,
-                                  dstd::String path, dstd::OpenOptions options,
+                                  dstd::Path path, dstd::OpenOptions options,
                                   std::int64_t* out_n, Io io) {
-    auto file_system = runtime::fs::file_system_for(dstd::PathView(path));
+    auto file_system = runtime::fs::file_system_for(path);
     if (!file_system) {
         fail_with(task, op, file_system.error());
         co_return;
     }
-    auto opening = (*file_system)->open(dstd::PathView(path), options);
+    auto opening = (*file_system)->open(path, options);
     auto opened = co_await std::move(opening);
     if (!opened) {
         fail_with(task, op, opened.error());
@@ -184,7 +184,7 @@ coro::CoroTask<void> file_io_body(plugins::AbiTask* task, dstd::StringView op,
     }
 }
 
-coro::CoroTask<void> read_at_body(plugins::AbiTask* task, dstd::String path,
+coro::CoroTask<void> read_at_body(plugins::AbiTask* task, dstd::Path path,
                                   std::uint64_t off, void* buf,
                                   std::uint64_t len, std::int64_t* out_n) {
     return file_io_body(
@@ -207,7 +207,7 @@ dftu_status start_at_task(::dftu_ctx* ctx, ::dftu_task** task,
         st < 0)
         return st;
     return start_path_task(
-        ctx, task, path, [=](plugins::AbiTask* t, dstd::String p) {
+        ctx, task, path, [=](plugins::AbiTask* t, dstd::Path p) {
             return body(t, std::move(p), off, buf, len, out_n);
         });
 }
@@ -219,7 +219,7 @@ dftu_status fs_read_at(::dftu_ctx* ctx, void*, const char* path,
                          out_n, read_at_body);
 }
 
-coro::CoroTask<void> write_at_body(plugins::AbiTask* task, dstd::String path,
+coro::CoroTask<void> write_at_body(plugins::AbiTask* task, dstd::Path path,
                                    std::uint64_t off, const void* buf,
                                    std::uint64_t len, std::int64_t* out_n) {
     dstd::OpenOptions options;
@@ -252,7 +252,7 @@ void publish_paths(plugins::AbiTask* task, dstd::StringView op, Result& result,
     list->items.reserve(result->size());
     for (const auto& entry : *result) {
         PathItem item;
-        item.path.assign(entry.path.str().data(), entry.path.str().size());
+        item.path = entry.path;
         fill(item, entry);
         list->items.push_back(std::move(item));
     }
@@ -264,9 +264,9 @@ dftu_file_kind kind_of(dstd::fs::FileKind kind) {
     return static_cast<dftu_file_kind>(kind);
 }
 
-coro::CoroTask<void> list_dir_body(plugins::AbiTask* task, dstd::String path,
+coro::CoroTask<void> list_dir_body(plugins::AbiTask* task, dstd::Path path,
                                    ::dftu_path_list** out) {
-    auto listing = runtime::fs::list_dir(dstd::PathView(path));
+    auto listing = runtime::fs::list_dir(path);
     auto listed = co_await std::move(listing);
     publish_paths(task, "list_dir", listed, out,
                   [](PathItem& item, const runtime::fs::Entry& entry) {
@@ -280,7 +280,7 @@ dftu_status fs_list_dir(::dftu_ctx* ctx, void*, const char* path,
         return st;
     if (out != nullptr) *out = nullptr;
     return start_path_task(ctx, task, view_of(path),
-                           [=](plugins::AbiTask* t, dstd::String p) {
+                           [=](plugins::AbiTask* t, dstd::Path p) {
                                return list_dir_body(t, std::move(p), out);
                            });
 }
@@ -288,7 +288,7 @@ dftu_status fs_list_dir(::dftu_ctx* ctx, void*, const char* path,
 using FoundResult =
     dstd::Expected<dstd::Vector<runtime::fs::FoundFile>, dstd::Error>;
 
-coro::CoroTask<void> find_all_body(plugins::AbiTask* task, dstd::String root,
+coro::CoroTask<void> find_all_body(plugins::AbiTask* task, dstd::Path root,
                                    runtime::fs::FindOptions options,
                                    ::dftu_path_list** out) {
     auto body = [&](coro::Scope& scope) -> coro::CoroTask<FoundResult> {
@@ -342,7 +342,7 @@ dftu_status fs_find_all(::dftu_ctx* ctx, void*, const char* root,
     find.skip_unreadable = given.skip_unreadable != 0;
     if (out != nullptr) *out = nullptr;
     return start_path_task(ctx, task, view_of(root),
-                           [=](plugins::AbiTask* t, dstd::String p) {
+                           [=](plugins::AbiTask* t, dstd::Path p) {
                                return find_all_body(t, std::move(p), find, out);
                            });
 }
@@ -362,7 +362,7 @@ dftu_status fs_list_entry(::dftu_ctx* ctx, const ::dftu_path_list* list,
     out->path = item.path.c_str();
     out->size = item.size;
     out->mtime_ns = item.mtime_ns;
-    out->path_len = static_cast<std::uint32_t>(item.path.size());
+    out->path_len = static_cast<std::uint32_t>(item.path.str().size());
     out->kind = item.kind;
     return DFTU_OK;
 }
@@ -373,9 +373,8 @@ void fs_list_free(::dftu_path_list* list) {
 
 template <class Call>
 coro::CoroTask<void> flag_body(plugins::AbiTask* task, dstd::String op,
-                               dstd::String path, std::int32_t* out,
-                               Call call) {
-    auto running = call(dstd::PathView(path));
+                               dstd::Path path, std::int32_t* out, Call call) {
+    auto running = call(path);
     auto result = co_await std::move(running);
     if (!result.has_value()) {
         fail_with(task, op, result.error());
@@ -390,7 +389,7 @@ dftu_status flag_start(::dftu_ctx* ctx, dstd::String op, dstd::StringView path,
     if (dftu_status st = check_path(ctx, op, path.data() != nullptr); st < 0)
         return st;
     return start_path_task(ctx, task, path,
-                           [=](plugins::AbiTask* t, dstd::String p) {
+                           [=](plugins::AbiTask* t, dstd::Path p) {
                                return flag_body(t, op, std::move(p), out, call);
                            });
 }

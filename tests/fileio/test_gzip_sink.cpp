@@ -18,7 +18,7 @@ using namespace dftracer::utils;
 TEST_CASE("GzipSink - pieces split mid-line") {
     auto dir = dftu_utils_test::make_unique_test_path("dftracer_test_sink");
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String path = dstd::String((dir / "out.pfw.gz").str());
+    const dstd::Path path = dir / "out.pfw.gz";
 
     dstd::String expected;
     for (int i = 0; i < 9000; ++i) {

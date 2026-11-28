@@ -46,7 +46,7 @@ void close_writer(Store& store) { REQUIRE(run(store.close()).has_value()); }
 struct OpenWriter {
     OpenWriter(const dftu_utils_test::ScopedTestDir& dir,
                const NamespaceSpec& spec)
-        : writer(engine::Writer::create(dir.str(),
+        : writer(engine::Writer::create(dir.path(),
                                         *default_runtime().executor())) {
         REQUIRE(writer.has_value());
         auto added = (*writer)->add_namespace(spec);
@@ -84,7 +84,7 @@ Rows rows_of(Store& store, const Namespace& ns, const ScopeKey& scope) {
 
 std::size_t data_files(const dftu_utils_test::ScopedTestDir& dir) {
     std::size_t count = 0;
-    for (const auto& entry : dftu_utils_test::list_dir(dir.str())) {
+    for (const auto& entry : dftu_utils_test::list_dir(dir.path())) {
         if (entry.path.view().extension() == ".dfs") ++count;
     }
     return count;

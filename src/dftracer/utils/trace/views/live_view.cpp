@@ -32,8 +32,7 @@ namespace dftracer::utils::trace::views {
 
 namespace {
 
-dstd::Result<dstd::Vector<dstd::String>> trace_files_under(
-    dstd::StringView dir) {
+dstd::Result<dstd::Vector<dstd::Path>> trace_files_under(dstd::PathView dir) {
     runtime::fs::FindOptions options;
     options.patterns =
         runtime::fs::names_of(common::constants::indexer::INPUT_FILE_PATTERNS);
@@ -41,27 +40,27 @@ dstd::Result<dstd::Vector<dstd::String>> trace_files_under(
     options.skip_unreadable = true;
 
     auto scoped = coro::with_scope([&](coro::Scope& scope) {
-        return runtime::fs::find_all(scope, dstd::PathView(dir), options);
+        return runtime::fs::find_all(scope, dir, options);
     });
     auto found = default_runtime().block_on(std::move(scoped));
     if (!found) return found.error();
 
-    dstd::Vector<dstd::String> out;
+    dstd::Vector<dstd::Path> out;
     out.reserve(found->size());
-    for (const auto& e : *found) out.emplace_back(e.path.str());
+    for (auto& e : *found) out.push_back(std::move(e.path));
     std::sort(out.begin(), out.end());
     return out;
 }
 
-dstd::Result<dstd::Vector<dstd::String>> files_of(
-    dstd::Span<const dstd::String> paths) {
-    dstd::HashSet<dstd::String> seen;
-    dstd::Vector<dstd::String> out;
-    for (const dstd::String& p : paths) {
+dstd::Result<dstd::Vector<dstd::Path>> files_of(
+    dstd::Span<const dstd::Path> paths) {
+    dstd::Set<dstd::Path> seen;
+    dstd::Vector<dstd::Path> out;
+    for (const dstd::Path& p : paths) {
         if (dstd::fs::is_directory(p).value_or(false)) {
             auto under = trace_files_under(p);
             if (!under) return under.error();
-            for (dstd::String& f : *under)
+            for (dstd::Path& f : *under)
                 if (seen.insert(f).second) out.push_back(std::move(f));
         } else if (seen.insert(p).second) {
             out.push_back(p);
@@ -78,7 +77,7 @@ View pinned_view(
     auto plan = dstd::make_shared<detail::ViewPlan>(
         *detail::scan::from_files(std::move(files)));
     for (std::size_t i = 0; i < plan->files.size(); ++i) {
-        const dstd::String& root = plan->files[i].index_path;
+        const dstd::Path& root = plan->files[i].index_path;
         const bool is_known = std::any_of(
             plan->index_snapshots.begin(), plan->index_snapshots.end(),
             [&](const auto& s) { return s.first == root; });
@@ -89,7 +88,7 @@ View pinned_view(
 
 }  // namespace
 
-LiveView::LiveView(dstd::Vector<dstd::String> paths, dstd::String index_dir)
+LiveView::LiveView(dstd::Vector<dstd::Path> paths, dstd::Path index_dir)
     : paths_(std::move(paths)), index_dir_(std::move(index_dir)) {}
 
 dstd::Result<View> LiveView::snapshot() {
@@ -117,7 +116,7 @@ dstd::Result<dstd::Optional<View>> LiveView::new_rows() {
     for (PinnedFile& p : refreshed) {
         if (p.has_open_line) continue;
         ViewFile& f = p.file;
-        const auto seen = returned_.find(f.file_path);
+        const auto seen = returned_.find(f.file_path.str());
         if (seen != returned_.end()) {
             trace::index::SourceStat stored;
             stored.size = seen->second.c_end;
@@ -129,7 +128,8 @@ dstd::Result<dstd::Optional<View>> LiveView::new_rows() {
                 f.pinned_uc_begin = seen->second.uc_end;
         }
         returned_.insert_or_assign(
-            f.file_path, ReturnedEnd{f.pinned_c_end, f.pinned_uc_end, p.hash});
+            dstd::String(f.file_path.str()),
+            ReturnedEnd{f.pinned_c_end, f.pinned_uc_end, p.hash});
         if (f.pinned_uc_end > f.pinned_uc_begin) {
             fresh.push_back(std::move(f));
             snapshots.push_back(std::move(p.index));
@@ -142,16 +142,16 @@ dstd::Result<dstd::Optional<View>> LiveView::new_rows() {
 dstd::Result<dstd::Vector<LiveView::PinnedFile>> LiveView::refresh() {
     auto listed = files_of(paths_);
     if (!listed) return listed.error();
-    const dstd::Vector<dstd::String> files = std::move(*listed);
+    const dstd::Vector<dstd::Path> files = std::move(*listed);
     dstd::Vector<common::InputFileStat> stats(files.size());
     for (std::size_t i = 0; i < files.size(); ++i) {
         if (!common::stat_input(files[i], stats[i]))
             return common::make_error<"cannot stat {}">(common::ErrorCode::Io,
-                                                        files[i]);
+                                                        files[i].str());
     }
 
     trace::index::build::ResolveAndBuildInput in;
-    for (const auto& f : files) in.files.emplace_back(f);
+    in.files = files;
     in.index_dir = index_dir_;
     in.require_checkpoints = true;
     in.whole_members = true;
@@ -165,7 +165,7 @@ dstd::Result<dstd::Vector<LiveView::PinnedFile>> LiveView::refresh() {
     }
     if (!built.failures.empty())
         return common::make_error<"index of {}: {}">(
-            common::ErrorCode::Io, built.failures.front().file_path,
+            common::ErrorCode::Io, built.failures.front().file_path.str(),
             built.failures.front().message);
 
     // The build reads the file again, so a size from before it can be behind
@@ -173,7 +173,7 @@ dstd::Result<dstd::Vector<LiveView::PinnedFile>> LiveView::refresh() {
     for (std::size_t i = 0; i < files.size(); ++i) {
         if (!common::stat_input(files[i], stats[i]))
             return common::make_error<"cannot stat {}">(common::ErrorCode::Io,
-                                                        files[i]);
+                                                        files[i].str());
     }
 
     status_.clear();
@@ -181,13 +181,13 @@ dstd::Result<dstd::Vector<LiveView::PinnedFile>> LiveView::refresh() {
     dstd::Vector<PinnedFile> pinned;
     pinned.reserve(files.size());
     dstd::Vector<
-        dstd::Pair<dstd::String, dstd::SharedPtr<const trace::index::Snapshot>>>
+        dstd::Pair<dstd::Path, dstd::SharedPtr<const trace::index::Snapshot>>>
         opened;
     for (std::size_t i = 0; i < files.size(); ++i) {
-        const dstd::String& path = files[i];
+        const dstd::Path& path = files[i];
         LiveFileStatus st;
         st.path = path;
-        const dstd::String root =
+        const dstd::Path root =
             internal::determine_index_path(path, index_dir_);
         std::uint64_t uc_end = 0;
         std::size_t members = 0;
@@ -227,7 +227,7 @@ dstd::Result<dstd::Vector<LiveView::PinnedFile>> LiveView::refresh() {
         st.skipped_bytes = stats[i].size - st.verified_bytes;
         if (st.skipped_bytes > 0) {
             st.state = LiveFileState::Tail;
-            auto file = dstd::File::open(dstd::PathView(path), {});
+            auto file = dstd::File::open(path, {});
             if (!file) return file.error();
             auto scan = trace::index::build::find_member_after_hole(
                 file->native_handle(), st.verified_bytes, stats[i].size);

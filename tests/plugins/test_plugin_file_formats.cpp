@@ -59,17 +59,17 @@ dstd::String write_temp(dstd::CStringView name, dstd::CStringView text) {
     return dstd::String(name);
 }
 
-dstd::Optional<plugins::host::Plugins> load(dstd::StringView path) {
+dstd::Optional<plugins::host::Plugins> load(dstd::PathView path) {
     auto result =
-        plugins::host::Plugins::Builder().add(dstd::String(path)).build();
+        plugins::host::Plugins::Builder().add(dstd::Path(path)).build();
     REQUIRE(result.has_value());
     return std::move(result).value();
 }
 
 dstd::Optional<plugins::host::Plugins> load_both() {
     auto result = plugins::host::Plugins::Builder()
-                      .add(TOY_FORMAT_PLUGIN_PATH)
-                      .add(TOY_FORMAT_TIE_PLUGIN_PATH)
+                      .add(dstd::Path(TOY_FORMAT_PLUGIN_PATH))
+                      .add(dstd::Path(TOY_FORMAT_TIE_PLUGIN_PATH))
                       .build();
     REQUIRE(result.has_value());
     return std::move(result).value();
@@ -115,9 +115,10 @@ dstd::Vector<dstd::String> str_column(const DataFrame& df,
 // library stays mapped after ~Plugins drops the host's reference and the
 // counters below still see what the plugin wrote while it ran.
 template <class Getter>
-Getter plugin_symbol(dstd::CStringView path, dstd::CStringView symbol) {
+Getter plugin_symbol(dstd::PathView path, dstd::CStringView symbol) {
     static dstd::Vector<void*> handles;
-    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* handle =
+        dlopen(dstd::String(path.str()).c_str(), RTLD_NOW | RTLD_LOCAL);
     REQUIRE(handle != nullptr);
     handles.push_back(handle);
     auto getter = reinterpret_cast<Getter>(dlsym(handle, symbol.c_str()));
@@ -433,8 +434,9 @@ TEST_CASE("a sink writer is released on finalize and on abort") {
 }
 
 TEST_CASE("a sink without write is refused and named") {
-    auto built =
-        plugins::host::Plugins::Builder().add(TOY_BAD_SINK_PLUGIN_PATH).build();
+    auto built = plugins::host::Plugins::Builder()
+                     .add(dstd::Path(TOY_BAD_SINK_PLUGIN_PATH))
+                     .build();
     REQUIRE(!built.has_value());
     const dstd::String message = built.error().c_str();
     check_mentions(message, "toy_bad_sink.out", "write");

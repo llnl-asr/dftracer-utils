@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/expected.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -16,9 +17,9 @@ namespace dftracer::utils::runtime::fs {
 struct ExpandedInputs {
     /// The files, in the order of the inputs, each once. A path that does not
     /// exist and has no wildcard stays here, as the user wrote it.
-    dstd::Vector<dstd::String> files;
+    dstd::Vector<dstd::Path> files;
     /// The paths of @ref files that do not exist.
-    dstd::Vector<dstd::String> missing;
+    dstd::Vector<dstd::Path> missing;
 };
 
 /// Turns the input paths of a view or an indexer into trace files.

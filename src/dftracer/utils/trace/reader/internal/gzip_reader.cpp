@@ -3,6 +3,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -88,8 +89,8 @@ GzipReader::GzipReader(
         dstd::fatal("GzipReader needs an indexer");
     }
     is_open_ = true;
-    gz_path_ = dstd::String(indexer_->archive_path());
-    index_path_ = dstd::String(indexer_->index_path());
+    gz_path_ = dstd::Path(indexer_->archive_path());
+    index_path_ = dstd::Path(indexer_->index_path());
 }
 
 GzipReader::~GzipReader() {
@@ -140,9 +141,9 @@ std::size_t GzipReader::line_count() const {
     return line_count;
 }
 
-const dstd::String &GzipReader::archive_path() const { return gz_path_; }
+dstd::PathView GzipReader::archive_path() const { return gz_path_; }
 
-const dstd::String &GzipReader::index_path() const { return index_path_; }
+dstd::PathView GzipReader::index_path() const { return index_path_; }
 
 void GzipReader::set_buffer_size(std::size_t size) {
     default_buffer_size_ = size;

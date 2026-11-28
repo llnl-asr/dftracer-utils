@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -379,11 +380,9 @@ dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> View::duql_plan(
                 return detail::view_of(std::move(all));
             }
             case duql::InputKind::File: {
-                const dstd::String index =
-                    internal::determine_index_path(dstd::String(in.path), "");
-                return View::from_file(
-                    dstd::String(in.path),
-                    dstd::String(index.data(), index.size()));
+                dstd::Path file(in.path);
+                dstd::Path index = internal::determine_index_path(file);
+                return View::from_file(std::move(file), std::move(index));
             }
         }
         return *this;
@@ -439,10 +438,10 @@ dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> View::duql_plan(
         if (side.rowset) {
             for (const auto& f : plan_->files)
                 sides.files[i].push_back(
-                    {dstd::String(dstd::StringView(f.file_path)),
+                    {f.file_path,
                      f.index_path.empty()
                          ? internal::determine_index_path(f.file_path, "")
-                         : dstd::String(dstd::StringView(f.index_path))});
+                         : f.index_path});
             const auto past = detail::is_past_pin(*plan_);
             if (!past.has_value()) return past.error();
             sides.stored[i] = !*past && trace::index::plan::has_stored_rowsets(

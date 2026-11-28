@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -91,12 +92,12 @@ constexpr bool SANITIZED = false;
 constexpr bool SANITIZED = false;
 #endif
 
-void write_bytes(dstd::StringView path, dstd::StringView bytes) {
+void write_bytes(dstd::PathView path, dstd::StringView bytes) {
     dftu_utils_test::FileOut out(path);
     out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
-dstd::String read_bytes(dstd::StringView path) {
+dstd::String read_bytes(dstd::PathView path) {
     return dftu_utils_test::read_text(path);
 }
 
@@ -705,7 +706,7 @@ TEST_CASE("crash: a kill point leaves only whole commits") {
     options.label = dstd::String("crash");
 
     auto created =
-        Writer::create(dir.str(), *store_runtime().executor(), options);
+        Writer::create(dir.path(), *store_runtime().executor(), options);
     REQUIRE(created.has_value());
     dstd::UniquePtr<Writer> writer = std::move(*created);
 
@@ -810,12 +811,12 @@ TEST_CASE("crash: a kill point leaves only whole commits") {
 
     // One directory and one file, truncated before every image: a fresh
     // directory per image would be several thousand directory trees.
-    const dstd::String image_dir = dstd::fmt<"{}/images">(dir.str());
+    const dstd::Path image_dir = dir.path() / "images";
     REQUIRE(dstd::fs::create_directories(image_dir).has_value());
-    const dstd::String image_path = dstd::fmt<"{}/{}">(image_dir, file_name);
+    const dstd::Path image_path = image_dir / file_name;
     const auto dump_of = [&](dstd::StringView bytes) {
-        write_bytes(image_path, bytes);
-        auto snapshot = store::engine::Snapshot::open(image_dir);
+        write_bytes(image_path.str(), bytes);
+        auto snapshot = store::engine::Snapshot::open(image_dir.str());
         REQUIRE(snapshot.has_value());
         return dump_snapshot(*snapshot, specs);
     };
@@ -959,13 +960,13 @@ TEST_CASE("crash: a kill point leaves only whole commits") {
             ++failures;
             if (reported < FAILURE_REPORTS) {
                 ++reported;
-                const dstd::String root = dstd::String(
-                    (dstd::fs::temp_directory() / "dftu_store_crash_failure")
-                        .str());
+                const dstd::Path root =
+                    dstd::fs::temp_directory() / "dftu_store_crash_failure";
                 REQUIRE(dstd::fs::create_directories(root).has_value());
                 const dstd::String tag = dstd::fmt<"{}-k{}">(stat.name, kill);
-                write_bytes(dstd::fmt<"{}/{}.dfs">(root, tag), image);
-                write_bytes(dstd::fmt<"{}/{}.log">(root, tag), log_text(log));
+                write_bytes((root / dstd::fmt<"{}.dfs">(tag)).str(), image);
+                write_bytes((root / dstd::fmt<"{}.log">(tag)).str(),
+                            log_text(log));
                 std::printf(
                     "crash image failed: variant=%s kill=%zu m_lo=%zu m_hi=%zu "
                     "exact=%zu matched=%d seen=%zu read=%s, image and log in "

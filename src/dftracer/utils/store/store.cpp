@@ -83,10 +83,10 @@ dstd::Error foreign_copy_error() {
 
 }  // namespace
 
-dstd::Path directory_key(dstd::StringView dir) {
-    const auto absolute = dstd::fs::absolute(dstd::PathView(dir));
+dstd::Path directory_key(dstd::PathView dir) {
+    const auto absolute = dstd::fs::absolute(dir);
     if (!absolute) return dstd::Path(dir);
-    return dstd::normalize(absolute->view());
+    return dstd::normalize(*absolute);
 }
 
 bool operator==(const NamespaceSpec& a, const NamespaceSpec& b) {
@@ -352,7 +352,7 @@ struct Store::State {
     /// marker, and then `dir_identity` decides. The path is written before the
     /// id and never again.
     std::atomic<std::uint64_t> marker_id{0};
-    dstd::String marker_path;
+    dstd::Path marker_path;
     std::mutex marker_mutex;
     /// Set when a reader found a store.id that no creator is writing. It stays
     /// set, so the readers of this state do not read the file again; a writer
@@ -411,7 +411,7 @@ struct Store::State {
     ~State();
 
     static dstd::Expected<dstd::SharedPtr<State>, dstd::Error> get_or_open(
-        dstd::StringView dir);
+        dstd::PathView dir);
 
     dstd::Expected<void, dstd::Error> ensure_dir_locked();
     dstd::Expected<dstd::SharedPtr<engine::Writer>, dstd::Error>
@@ -474,7 +474,7 @@ void Store::State::adopt_marker(bool may_create) {
         }
         return;
     }
-    marker_path = dstd::String((dir / detail::marker_file_name(id)).str());
+    marker_path = dir / detail::marker_file_name(id);
     marker_id.store(id, std::memory_order_release);
 }
 
@@ -483,7 +483,7 @@ bool Store::State::is_current() const {
     if (forked()) return false;
     const std::uint64_t id = marker_id.load(std::memory_order_acquire);
     if (id != 0) {
-        const auto mark = dstd::fs::stat(dstd::PathView(marker_path));
+        const auto mark = dstd::fs::stat(marker_path);
         if (mark) return true;
         // A failure that does not say the path is gone, such as ESTALE or a
         // timeout, is no evidence that the store was replaced.
@@ -542,7 +542,7 @@ Store::State::~State() {
 }
 
 dstd::Expected<dstd::SharedPtr<Store::State>, dstd::Error>
-Store::State::get_or_open(dstd::StringView dir) {
+Store::State::get_or_open(dstd::PathView dir) {
     Store::register_shutdown_close();
     const dstd::Path key = directory_key(dir);
     // Declared before the lock, so the last owner of a stale state goes after
@@ -685,7 +685,7 @@ Store::State::foreign_files_locked() const {
     auto listing = opened->entries();
     if (!listing) return files;
     const dstd::StringView own =
-        writer ? dstd::PathView(writer->path()).filename() : dstd::StringView();
+        writer ? writer->path().filename() : dstd::StringView();
     for (const dstd::fs::DirEntry& entry : *listing) {
         if (dstd::PathView(entry.name).extension() !=
             engine::DATA_FILE_SUFFIX) {
@@ -967,8 +967,7 @@ coro::CoroTask<dstd::Expected<PackReport, dstd::Error>> Store::State::pack_task(
     for (const engine::ReplacedFile& file : settled->replaced) {
         bool old_enough = true;
         for (const dstd::String& name : file.replaced_by) {
-            auto stamp =
-                dstd::fs::mtime_ns((self->dir / dstd::PathView(name)).view());
+            auto stamp = dstd::fs::mtime_ns(self->dir / name);
             if (!stamp) {
                 old_enough = false;
                 break;
@@ -980,8 +979,7 @@ coro::CoroTask<dstd::Expected<PackReport, dstd::Error>> Store::State::pack_task(
             old_enough = old_enough && age >= keep_ns;
         }
         if (!old_enough) continue;
-        auto removed =
-            dstd::fs::remove((self->dir / dstd::PathView(file.name)).view());
+        auto removed = dstd::fs::remove(self->dir / file.name);
         if (!removed.has_value()) {
             co_return Failure(
                 dstd::Error::from_format<"store: cannot delete {}: {}">(
@@ -994,7 +992,7 @@ coro::CoroTask<dstd::Expected<PackReport, dstd::Error>> Store::State::pack_task(
     co_return report;
 }
 
-dstd::Expected<Store, dstd::Error> Store::open(dstd::StringView dir) {
+dstd::Expected<Store, dstd::Error> Store::open(dstd::PathView dir) {
     auto state = State::get_or_open(dir);
     if (!state) return dstd::Unexpected<dstd::Error>(state.error());
     return Store(std::move(*state));
@@ -1182,8 +1180,8 @@ dstd::Expected<void, dstd::Error> Store::close_all() {
     return first;
 }
 
-dstd::Expected<std::size_t, dstd::Error> Store::adopt(dstd::StringView from_dir,
-                                                      dstd::StringView to_dir) {
+dstd::Expected<std::size_t, dstd::Error> Store::adopt(dstd::PathView from_dir,
+                                                      dstd::PathView to_dir) {
     auto moved = engine::move_data_files(from_dir, to_dir);
     const dstd::Path key = directory_key(to_dir);
     dstd::SharedPtr<State> live;

@@ -33,7 +33,7 @@ dstd::String make_lines(std::size_t n) {
     return s;
 }
 
-dstd::String write_single_member_gz(dstd::StringView path,
+dstd::String write_single_member_gz(dstd::PathView path,
                                     dstd::StringView payload) {
     fileio::compress::GzipMemberCompressor comp;
     auto member = comp.compress_member(payload.data(), payload.size());
@@ -46,7 +46,7 @@ dstd::String write_single_member_gz(dstd::StringView path,
 
 // Decode every member; returns (concatenated bytes, per-member last byte).
 dstd::Pair<dstd::String, dstd::Vector<char>> decode_members(
-    dstd::StringView path) {
+    dstd::PathView path) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
     const int fd = fd_file->native_handle();
@@ -71,12 +71,12 @@ dstd::Pair<dstd::String, dstd::Vector<char>> decode_members(
     return {out, last_bytes};
 }
 
-dstd::Pair<dstd::String, int> decode_all(dstd::StringView path) {
+dstd::Pair<dstd::String, int> decode_all(dstd::PathView path) {
     auto [bytes, lasts] = decode_members(path);
     return {bytes, static_cast<int>(lasts.size())};
 }
 
-bool needs_rechunk(dstd::StringView path, std::size_t cap) {
+bool needs_rechunk(dstd::PathView path, std::size_t cap) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
     const int fd = fd_file->native_handle();
@@ -94,7 +94,7 @@ bool needs_rechunk(dstd::StringView path, std::size_t cap) {
 TEST_SUITE("gzip_rechunker") {
     TEST_CASE("needs_rechunk flags a member over the cap only") {
         const fileio_test::ScratchDir dir("rechunk_probe");
-        const dstd::String gz = dir.file("one.pfw.gz");
+        const dstd::Path gz = dir.file("one.pfw.gz");
         const auto payload = make_lines(2000);  // ~90 KB uncompressed
         write_single_member_gz(gz, payload);
 
@@ -104,7 +104,7 @@ TEST_SUITE("gzip_rechunker") {
 
     TEST_CASE("first_member samples past a tiny first member") {
         const fileio_test::ScratchDir dir("rechunk_sample");
-        const dstd::String gz = dir.file("wrapped.pfw.gz");
+        const dstd::Path gz = dir.file("wrapped.pfw.gz");
         const auto payload = make_lines(5000);
         {
             fileio::compress::GzipMemberCompressor comp;
@@ -145,15 +145,15 @@ TEST_SUITE("gzip_rechunker") {
 
     TEST_CASE("rechunk preserves bytes and produces multiple members") {
         const fileio_test::ScratchDir dir("rechunk_split");
-        const dstd::String in = dir.file("big.pfw.gz");
-        const dstd::String out = dir.file("out.pfw.gz");
+        const dstd::Path in = dir.file("big.pfw.gz");
+        const dstd::Path out = dir.file("out.pfw.gz");
         const auto payload = make_lines(5000);
         write_single_member_gz(in, payload);
 
         // One member in, small member size out.
         CHECK(decode_all(in).second == 1);
         dftu_utils_test::ok(
-            fileio::compress::gzip_rechunk_to_members(in, out,
+            fileio::compress::gzip_rechunk_to_members(dstd::Path(in), out,
                                                       /*member_size=*/8 * 1024,
                                                       /*level=*/6)
                 .get());
@@ -169,26 +169,26 @@ TEST_SUITE("gzip_rechunker") {
 
     TEST_CASE("rechunk of a missing input is an Io error") {
         const fileio_test::ScratchDir dir("rechunk_missing");
-        const dstd::String in = dir.file("absent.pfw.gz");
-        const dstd::String out = dir.file("out.pfw.gz");
+        const dstd::Path in = dir.file("absent.pfw.gz");
+        const dstd::Path out = dir.file("out.pfw.gz");
 
-        dftu_utils_test::expect_error(
-            fileio::compress::gzip_rechunk_to_members(in, out, 4 * 1024, 6)
-                .get(),
-            common::ErrorCode::Io);
+        dftu_utils_test::expect_error(fileio::compress::gzip_rechunk_to_members(
+                                          dstd::Path(in), out, 4 * 1024, 6)
+                                          .get(),
+                                      common::ErrorCode::Io);
     }
 
     TEST_CASE("rechunk handles a payload with no trailing newline") {
         const fileio_test::ScratchDir dir("rechunk_nonl");
-        const dstd::String in = dir.file("in.pfw.gz");
-        const dstd::String out = dir.file("out.pfw.gz");
+        const dstd::Path in = dir.file("in.pfw.gz");
+        const dstd::Path out = dir.file("out.pfw.gz");
         dstd::String payload = make_lines(1000);
         payload += "{\"id\":99999,\"trailing\":true}";  // no final '\n'
         write_single_member_gz(in, payload);
 
-        dftu_utils_test::ok(
-            fileio::compress::gzip_rechunk_to_members(in, out, 4 * 1024, 6)
-                .get());
+        dftu_utils_test::ok(fileio::compress::gzip_rechunk_to_members(
+                                dstd::Path(in), out, 4 * 1024, 6)
+                                .get());
         CHECK(decode_all(out).first == payload);
     }
 }

@@ -52,7 +52,7 @@ std::uint64_t file_size(dstd::CStringView path) {
 }
 
 dstd::String read_all(dstd::CStringView path) {
-    return dstd::fs::read_file(dstd::PathView(path)).value_or(dstd::String());
+    return dstd::fs::read_file(path).value_or(dstd::String());
 }
 
 // Drive a plugin Task to completion the way the fold drives a plugin
@@ -88,10 +88,10 @@ dftu_status drive_status_fresh(MakeTask make, dstd::String* message) {
 }
 
 // Writes `text` to `name` in the scratch directory and gives the path.
-dstd::String write_scratch(dftu_utils_test::TestEnvironment& env,
-                           dstd::CStringView name, dstd::StringView text) {
-    dstd::String path = env.dir() + "/" + name.c_str();
-    dstd::fs::write_file(dstd::PathView(path), text).discard();
+dstd::Path write_scratch(dftu_utils_test::TestEnvironment& env,
+                         dstd::CStringView name, dstd::StringView text) {
+    dstd::Path path = env.dir() / name.c_str();
+    dstd::fs::write_file(path, text).discard();
     return path;
 }
 
@@ -333,7 +333,7 @@ Task buffer_roundtrip_sdk(Host h, dstd::CStringView path, dstd::ByteView in,
 
 TEST_CASE("plugin cxx: vectored io writev/preadv and lseek round-trip") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String path = env.dir() + "/vec.bin";
+    dstd::Path path = env.dir() / "vec.bin";
 
     HostFixture fx;
     std::int64_t wrote = 0, off = 0;
@@ -349,7 +349,7 @@ TEST_CASE("plugin cxx: vectored io writev/preadv and lseek round-trip") {
 
 TEST_CASE("plugin cxx: positional vectored pwritev/pwrite round-trip") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String path = env.dir() + "/posvec.bin";
+    dstd::Path path = env.dir() / "posvec.bin";
     HostFixture fx;
     dstd::String got;
     drive_task(fx.host(), [&](dftracer::utils::plugins::Host h) {
@@ -360,7 +360,7 @@ TEST_CASE("plugin cxx: positional vectored pwritev/pwrite round-trip") {
 
 TEST_CASE("plugin cxx: io.write and io.read round-trip a ByteView") {
     dftu_utils_test::TestEnvironment env(0);
-    const dstd::String path = env.dir() + "/sdk_view.bin";
+    const dstd::Path path = env.dir() / "sdk_view.bin";
     const dstd::String body = "view-bytes";
 
     HostFixture fx;
@@ -379,10 +379,10 @@ TEST_CASE("plugin cxx: io.write and io.read round-trip a ByteView") {
 
 TEST_CASE("plugin cxx: sendfile transfers a file into a socket") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String src = env.dir() + "/src.bin";
+    dstd::Path src = env.dir() / "src.bin";
     const dstd::String body = "zero-copy transfer payload\n";
     {
-        dstd::fs::write_file(dstd::PathView(src), body).discard();
+        dstd::fs::write_file(src, body).discard();
     }
 
     int sv[2] = {-1, -1};
@@ -416,7 +416,7 @@ TEST_CASE(
 
 TEST_CASE("plugin cxx: Writer open/chunk/close writes a non-empty file") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String path = env.dir() + "/writer_out.dat";
+    dstd::Path path = env.dir() / "writer_out.dat";
 
     HostFixture fx;
     drive_task(fx.host(), [&](dftracer::utils::plugins::Host h) {
@@ -424,7 +424,7 @@ TEST_CASE("plugin cxx: Writer open/chunk/close writes a non-empty file") {
     });
 
     // The sharded writer emits per-worker shard files ("<path>.shard_<N>").
-    dstd::String shard = path + ".shard_0";
+    dstd::String shard = dstd::String(path.str()) + ".shard_0";
     CHECK(file_size(shard) > 0);
     CHECK(read_all(shard) == "writer-chunk-payload\n");
 }
@@ -450,16 +450,16 @@ TEST_CASE("plugin cxx: typed job pipe/when_all/when_any run") {
 
 TEST_CASE("plugin cxx: merge_shards concatenates shard files into a target") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String a = env.dir() + "/a.shard";
-    dstd::String b = env.dir() + "/b.shard";
-    dstd::String target = env.dir() + "/merged.out";
+    dstd::Path a = env.dir() / "a.shard";
+    dstd::Path b = env.dir() / "b.shard";
+    dstd::Path target = env.dir() / "merged.out";
     {
         dstd::String fa;
         fa += "AAAA";
         dstd::String fb;
         fb += "BBBB";
-        dstd::fs::write_file(dstd::PathView(a), fa).discard();
-        dstd::fs::write_file(dstd::PathView(b), fb).discard();
+        dstd::fs::write_file(a, fa).discard();
+        dstd::fs::write_file(b, fb).discard();
     }
 
     HostFixture fx;
@@ -534,10 +534,10 @@ dftracer::utils::plugins::Task sdk_loopback(dftracer::utils::plugins::Host h,
 
 TEST_CASE("plugin cxx: Io directory and link ops, a failed op, a platform op") {
     dftu_utils_test::TestEnvironment env(0);
-    const dstd::String dir = env.dir() + "/sdk_dir";
-    const dstd::String renamed = env.dir() + "/sdk_renamed";
-    const dstd::String link = env.dir() + "/sdk_link";
-    const dstd::String missing = env.dir() + "/sdk_missing";
+    const dstd::Path dir = env.dir() / "sdk_dir";
+    const dstd::Path renamed = env.dir() / "sdk_renamed";
+    const dstd::Path link = env.dir() / "sdk_link";
+    const dstd::Path missing = env.dir() / "sdk_missing";
     HostFixture fx;
     test_plugin_common::TaskDriver driver(fx.host());
     dftu_status unlink_status = DFTU_OK;
@@ -649,9 +649,9 @@ dftracer::utils::plugins::Task sdk_fs_ops(dftracer::utils::plugins::Host h,
 
 TEST_CASE("plugin cxx: Fs reads, writes, lists, finds and stats files") {
     dftu_utils_test::TestEnvironment env(0);
-    const dstd::String dir = env.dir() + "/sdk_fs";
-    const dstd::String file = dir + "/f.txt";
-    const dstd::String missing = dir + "/missing.txt";
+    const dstd::Path dir = env.dir() / "sdk_fs";
+    const dstd::Path file = dir / "f.txt";
+    const dstd::Path missing = dir / "missing.txt";
     HostFixture fx;
     FsSdkResult r;
     drive_task(fx.host(), [&](dftracer::utils::plugins::Host h) {
@@ -661,7 +661,7 @@ TEST_CASE("plugin cxx: Fs reads, writes, lists, finds and stats files") {
     CHECK(r.at_back == "sdk FILE");
     CHECK(r.listed == 1);
     CHECK(r.found == 1);
-    CHECK(r.first_found == file);
+    CHECK(r.first_found == file.str());
     CHECK(r.first_size == 8);
     CHECK(r.created);
     CHECK(r.removed);
@@ -675,7 +675,7 @@ TEST_CASE("plugin cxx: Fs reads, writes, lists, finds and stats files") {
 
 TEST_CASE("plugin cxx: LineReader batches a plain file by line range") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String path = write_scratch(env, "sdk_lines.txt", "a\nb\nc\nd\ne");
+    dstd::Path path = write_scratch(env, "sdk_lines.txt", "a\nb\nc\nd\ne");
 
     dstd::Vector<dstd::String> lines;
     dstd::Vector<std::uint64_t> firsts;
@@ -692,7 +692,7 @@ TEST_CASE("plugin cxx: LineReader batches a plain file by line range") {
 
 TEST_CASE("plugin cxx: LineReader on a missing file fails with NOT_FOUND") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String path = env.dir() + "/absent.txt";
+    dstd::Path path = env.dir() / "absent.txt";
     dstd::String message;
     const dftu_status status = drive_status_fresh(
         [&](Host h) { return lines_missing_sdk(h, path.c_str()); }, &message);
@@ -703,7 +703,7 @@ TEST_CASE("plugin cxx: LineReader on a missing file fails with NOT_FOUND") {
 TEST_CASE("plugin cxx: ChunkReader reads a file in chunks") {
     dftu_utils_test::TestEnvironment env(0);
     const dstd::String body = "0123456789abcdef0123";
-    dstd::String path = write_scratch(env, "sdk_chunks.bin", body);
+    dstd::Path path = write_scratch(env, "sdk_chunks.bin", body);
 
     dstd::String got;
     drive_fresh(
@@ -713,7 +713,7 @@ TEST_CASE("plugin cxx: ChunkReader reads a file in chunks") {
 
 TEST_CASE("plugin cxx: GzWriter writes lines that LineReader reads back") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String path = env.dir() + "/sdk_gz.pfw.gz";
+    dstd::Path path = env.dir() / "sdk_gz.pfw.gz";
     dftracer::utils::plugins::GzSummary summary;
     dstd::Vector<dstd::String> back;
     drive_fresh([&](Host h) {
@@ -728,7 +728,7 @@ TEST_CASE("plugin cxx: GzWriter writes lines that LineReader reads back") {
 
 TEST_CASE("plugin cxx: GzWriter append without a final newline is INVALID") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String path = env.dir() + "/sdk_bad.pfw.gz";
+    dstd::Path path = env.dir() / "sdk_bad.pfw.gz";
     dstd::String message;
     const dftu_status status = drive_status_fresh(
         [&](Host h) { return gz_bad_append_sdk(h, path.c_str()); }, &message);
@@ -737,12 +737,12 @@ TEST_CASE("plugin cxx: GzWriter append without a final newline is INVALID") {
 
 TEST_CASE("plugin cxx: Fileio compress then decompress round-trips") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String in = env.dir() + "/sdk_in.txt";
-    dstd::String gz = env.dir() + "/sdk_in.txt.gz";
-    dstd::String back = env.dir() + "/sdk_back.txt";
+    dstd::Path in = env.dir() / "sdk_in.txt";
+    dstd::Path gz = env.dir() / "sdk_in.txt.gz";
+    dstd::Path back = env.dir() / "sdk_back.txt";
     dstd::String text;
     for (int i = 0; i < 100; ++i) text += dstd::fmt<"line {}\n">(i);
-    dstd::fs::write_file(dstd::PathView(in), text).discard();
+    dstd::fs::write_file(in, text).discard();
 
     HostFixture fx;
     std::uint64_t gz_size = 0, back_size = 0;
@@ -757,8 +757,8 @@ TEST_CASE("plugin cxx: Fileio compress then decompress round-trips") {
 
 TEST_CASE("plugin cxx: Fileio compress of a missing input is NOT_FOUND") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String in = env.dir() + "/absent.txt";
-    dstd::String out = env.dir() + "/absent.gz";
+    dstd::Path in = env.dir() / "absent.txt";
+    dstd::Path out = env.dir() / "absent.gz";
     HostFixture fx;
     dstd::String message;
     const dftu_status status = drive_status(
@@ -848,8 +848,8 @@ Task xattr_roundtrip_sdk(Host h, dstd::CStringView path, dstd::String* got,
 
 TEST_CASE("plugin cxx: Fs stat_batch refuses a span shorter than the paths") {
     dftu_utils_test::TestEnvironment env(0);
-    const dstd::String a = env.dir() + "/short_a.txt";
-    const dstd::String b = env.dir() + "/short_b.txt";
+    const dstd::Path a = env.dir() / "short_a.txt";
+    const dstd::Path b = env.dir() / "short_b.txt";
     const dstd::CStringView paths[2] = {a, b};
     HostFixture fx;
     test_plugin_common::TaskDriver driver(fx.host());
@@ -872,13 +872,13 @@ TEST_CASE("plugin cxx: Fs stat_batch refuses a span shorter than the paths") {
 
 TEST_CASE("plugin cxx: Fs find_all takes patterns and skip_dirs") {
     dftu_utils_test::TestEnvironment env(0);
-    const dstd::String root = env.dir() + "/sdk_find";
-    dstd::fs::create_directories(dstd::PathView(root + "/sub")).discard();
-    dstd::fs::create_directories(dstd::PathView(root + "/skipme")).discard();
-    for (const dstd::String& f :
-         {root + "/top.txt", root + "/keep.log", root + "/sub/a.txt",
-          root + "/sub/b.log", root + "/skipme/deep.txt"}) {
-        dstd::fs::write_file(dstd::PathView(f), dstd::String("x")).discard();
+    const dstd::Path root = env.dir() / "sdk_find";
+    dstd::fs::create_directories(dstd::PathView(root / "sub")).discard();
+    dstd::fs::create_directories(dstd::PathView(root / "skipme")).discard();
+    for (const dstd::Path& f :
+         {root / "top.txt", root / "keep.log", root / "sub" / "a.txt",
+          root / "sub" / "b.log", root / "skipme" / "deep.txt"}) {
+        dstd::fs::write_file(f, dstd::String("x")).discard();
     }
 
     const dstd::CStringView patterns[2] = {"*.txt", "*/*.txt"};
@@ -897,11 +897,11 @@ TEST_CASE("plugin cxx: Fs find_all takes patterns and skip_dirs") {
         CHECK(found.kinds[i] == FileKind::File);
         CHECK(found.paths[i].find("skipme") == dstd::String::npos);
         CHECK(found.paths[i].find(".log") == dstd::String::npos);
-        if (found.paths[i] == root + "/top.txt") {
+        if (found.paths[i] == (root / "top.txt").str()) {
             saw_top = true;
             CHECK(found.sizes[i] == 1);
         }
-        if (found.paths[i] == root + "/sub/a.txt") saw_sub = true;
+        if (found.paths[i] == (root / "sub" / "a.txt").str()) saw_sub = true;
     }
     CHECK(saw_top);
     CHECK(saw_sub);
@@ -909,9 +909,9 @@ TEST_CASE("plugin cxx: Fs find_all takes patterns and skip_dirs") {
 
 TEST_CASE("plugin cxx: Fs list_dir reports the kind of a file and a dir") {
     dftu_utils_test::TestEnvironment env(0);
-    const dstd::String root = env.dir() + "/sdk_kinds";
-    dstd::fs::create_directories(dstd::PathView(root + "/sub")).discard();
-    dstd::fs::write_file(dstd::PathView(root + "/top.txt"), dstd::String("xy"))
+    const dstd::Path root = env.dir() / "sdk_kinds";
+    dstd::fs::create_directories(dstd::PathView(root / "sub")).discard();
+    dstd::fs::write_file(dstd::PathView(root / "top.txt"), dstd::String("xy"))
         .discard();
 
     HostFixture fx;
@@ -922,11 +922,11 @@ TEST_CASE("plugin cxx: Fs list_dir reports the kind of a file and a dir") {
     REQUIRE(listed.paths.size() == 2);
     bool saw_file = false, saw_dir = false;
     for (std::size_t i = 0; i < listed.paths.size(); ++i) {
-        if (listed.paths[i] == root + "/top.txt") {
+        if (listed.paths[i] == (root / "top.txt").str()) {
             saw_file = true;
             CHECK(listed.kinds[i] == FileKind::File);
         }
-        if (listed.paths[i] == root + "/sub") {
+        if (listed.paths[i] == (root / "sub").str()) {
             saw_dir = true;
             CHECK(listed.kinds[i] == FileKind::Directory);
         }
@@ -941,8 +941,8 @@ TEST_CASE("plugin cxx: Io openat2 opens through an OpenHow") {
     return;
 #endif
     dftu_utils_test::TestEnvironment env(0);
-    const dstd::String path = env.dir() + "/sdk_openat2.bin";
-    dstd::fs::write_file(dstd::PathView(path), dstd::String("how")).discard();
+    const dstd::Path path = env.dir() / "sdk_openat2.bin";
+    dstd::fs::write_file(path, dstd::String("how")).discard();
 
     HostFixture fx;
     std::uint64_t size = 0;
@@ -961,8 +961,8 @@ TEST_CASE("plugin cxx: Io openat2 opens through an OpenHow") {
 
 TEST_CASE("plugin cxx: Io xattr round-trips through the byte views") {
     dftu_utils_test::TestEnvironment env(0);
-    const dstd::String path = env.dir() + "/sdk_xattr.bin";
-    dstd::fs::write_file(dstd::PathView(path), dstd::String("xattr")).discard();
+    const dstd::Path path = env.dir() / "sdk_xattr.bin";
+    dstd::fs::write_file(path, dstd::String("xattr")).discard();
 
     HostFixture fx;
     dstd::String got;
@@ -984,8 +984,8 @@ TEST_CASE("plugin cxx: Io xattr round-trips through the byte views") {
 
 TEST_CASE("plugin cxx: Fileio helpers answer and fail on a missing file") {
     dftu_utils_test::TestEnvironment env(0);
-    dstd::String path = env.dir() + "/sdk_helper.txt";
-    dstd::fs::write_file(dstd::PathView(path), dstd::String("abc")).discard();
+    dstd::Path path = env.dir() / "sdk_helper.txt";
+    dstd::fs::write_file(path, dstd::String("abc")).discard();
 
     HostFixture fx;
     dstd::String logical;
@@ -999,7 +999,7 @@ TEST_CASE("plugin cxx: Fileio helpers answer and fail on a missing file") {
     CHECK(size == 3);
     CHECK(hash != 0);
 
-    dstd::String missing = env.dir() + "/absent.txt";
+    dstd::Path missing = env.dir() / "absent.txt";
     dstd::String message;
     const dftu_status status = drive_status(
         fx.host(), [&](Host h) { return size_missing_sdk(h, missing.c_str()); },

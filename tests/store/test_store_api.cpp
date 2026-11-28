@@ -147,8 +147,9 @@ TEST_SUITE("store api") {
     TEST_CASE("two opens of one directory share one state") {
         dftu_utils_test::ScopedTestDir dir("store_api_shared");
         Store first = open_store(dir);
-        auto second_open = Store::open(dstd::StringView(
-            (dstd::fmt<"{}/">(dir.str())).data(), dir.str().size() + 1));
+        auto second_open =
+            Store::open(dstd::StringView((dstd::fmt<"{}/">(dir.path())).data(),
+                                         dir.path().str().size() + 1));
         REQUIRE(second_open.has_value());
         Store second = std::move(*second_open);
 
@@ -727,7 +728,7 @@ TEST_SUITE("store api") {
         CHECK_FALSE(get_value(store, ns, other, "k").has_value());
 
         auto created = store::engine::Writer::create(
-            dstd::StringView(dir.str().data(), dir.str().size()),
+            dstd::StringView(dir.path().str().data(), dir.path().str().size()),
             *dftracer::utils::default_runtime().executor());
         REQUIRE(created.has_value());
         auto& writer = **created;
@@ -846,10 +847,11 @@ TEST_SUITE("store api") {
             dstd::Thread opener([&] {
                 while (!go.load(std::memory_order_acquire))
                     std::this_thread::yield();
-                opened.store(Store::open(dstd::StringView(dir.str().data(),
-                                                          dir.str().size()))
-                                 .has_value(),
-                             std::memory_order_release);
+                opened.store(
+                    Store::open(dstd::StringView(dir.path().str().data(),
+                                                 dir.path().str().size()))
+                        .has_value(),
+                    std::memory_order_release);
             });
             go.store(true, std::memory_order_release);
             held.reset();
@@ -870,8 +872,8 @@ TEST_SUITE("store api") {
         REQUIRE(pid >= 0);
         if (pid == 0) {
             ::alarm(60);
-            auto opened = Store::open(
-                dstd::StringView(dir.str().data(), dir.str().size()));
+            auto opened = Store::open(dstd::StringView(
+                dir.path().str().data(), dir.path().str().size()));
             if (!opened || !opened->is_current())
                 dftu_utils_test::exit_forked_child(1);
             const Namespace ns = [&] {
@@ -960,9 +962,9 @@ TEST_SUITE("store api") {
 
         // A directory that cannot be searched makes stat fail with EACCES.
         if (::geteuid() != 0) {
-            REQUIRE(::chmod(dir.str().c_str(), 0) == 0);
+            REQUIRE(::chmod(dir.path().c_str(), 0) == 0);
             const bool current = store.is_current();
-            REQUIRE(::chmod(dir.str().c_str(), 0755) == 0);
+            REQUIRE(::chmod(dir.path().c_str(), 0755) == 0);
             CHECK(current);
         }
         CHECK(store.is_current());
@@ -1022,8 +1024,8 @@ TEST_SUITE("store api") {
         REQUIRE(pid >= 0);
         if (pid == 0) {
             ::alarm(60);
-            auto writer = Store::open(
-                dstd::StringView(dir.str().data(), dir.str().size()));
+            auto writer = Store::open(dstd::StringView(
+                dir.path().str().data(), dir.path().str().size()));
             if (!writer) dftu_utils_test::exit_forked_child(1);
             const Namespace ns = [&] {
                 auto added = writer->ns(spec_of("dftu.test.marker"));
@@ -1082,8 +1084,8 @@ TEST_SUITE("store api") {
         internal::set_open_probe([] {
             if (held != nullptr) held->reset();
         });
-        auto reopened =
-            Store::open(dstd::StringView(dir.str().data(), dir.str().size()));
+        auto reopened = Store::open(
+            dstd::StringView(dir.path().str().data(), dir.path().str().size()));
         internal::set_open_probe(nullptr);
         held = nullptr;
         // Before the fix the stale state was destroyed under the registry

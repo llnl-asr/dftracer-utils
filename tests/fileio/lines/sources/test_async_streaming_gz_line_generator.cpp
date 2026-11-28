@@ -37,12 +37,12 @@ void append_member(dstd::Vector<std::uint8_t>& out, dstd::StringView text) {
     out.insert(out.end(), member->begin(), member->end());
 }
 
-dstd::String write_gz(dstd::Span<const std::uint8_t> bytes) {
+dstd::Path write_gz(dstd::Span<const std::uint8_t> bytes) {
     dstd::Path p = dftu_utils_test::make_unique_test_path("stream_gz.pfw.gz");
     dstd::String ofs;
     ofs.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     dstd::fs::write_file(dstd::PathView(p), ofs).discard();
-    return dstd::String(p.str());
+    return p;
 }
 
 }  // namespace
@@ -53,10 +53,10 @@ TEST_SUITE("AsyncStreamingGzLineGenerator") {
         append_member(file, "line1\nline2\nline3\n");
         append_member(file, "line4\nline5\n");
         append_member(file, "line6\n");
-        const dstd::String path = write_gz(file);
+        const dstd::Path path = write_gz(file);
 
-        auto lines = lines_of(
-            collect_lines(async_streaming_gz_lines(dstd::String(path))).get());
+        auto lines =
+            lines_of(collect_lines(async_streaming_gz_lines(path)).get());
         REQUIRE(lines.size() == 6);
         CHECK(lines[0] == "line1");
         CHECK(lines[2] == "line3");
@@ -68,11 +68,10 @@ TEST_SUITE("AsyncStreamingGzLineGenerator") {
         dstd::Vector<std::uint8_t> file;
         append_member(file, "a\nb\nc\n");
         append_member(file, "d\ne\nf\n");
-        const dstd::String path = write_gz(file);
+        const dstd::Path path = write_gz(file);
 
-        auto lines = lines_of(
-            collect_lines(async_streaming_gz_lines(dstd::String(path), 2, 5))
-                .get());
+        auto lines =
+            lines_of(collect_lines(async_streaming_gz_lines(path, 2, 5)).get());
         REQUIRE(lines.size() == 4);
         CHECK(lines.front() == "b");
         CHECK(lines.back() == "e");
@@ -82,10 +81,10 @@ TEST_SUITE("AsyncStreamingGzLineGenerator") {
         dstd::Vector<std::uint8_t> file;
         append_member(file, "x\ny\n");
         append_member(file, "z");  // no trailing newline
-        const dstd::String path = write_gz(file);
+        const dstd::Path path = write_gz(file);
 
-        auto lines = lines_of(
-            collect_lines(async_streaming_gz_lines(dstd::String(path))).get());
+        auto lines =
+            lines_of(collect_lines(async_streaming_gz_lines(path)).get());
         REQUIRE(lines.size() == 3);
         CHECK(lines.back() == "z");
     }
@@ -93,10 +92,10 @@ TEST_SUITE("AsyncStreamingGzLineGenerator") {
     TEST_CASE("still reads a single-member file (streaming fallback)") {
         dstd::Vector<std::uint8_t> file;
         append_member(file, "only1\nonly2\n");
-        const dstd::String path = write_gz(file);
+        const dstd::Path path = write_gz(file);
 
-        auto lines = lines_of(
-            collect_lines(async_streaming_gz_lines(dstd::String(path))).get());
+        auto lines =
+            lines_of(collect_lines(async_streaming_gz_lines(path)).get());
         REQUIRE(lines.size() == 2);
         CHECK(lines[0] == "only1");
         CHECK(lines[1] == "only2");
@@ -106,10 +105,10 @@ TEST_SUITE("AsyncStreamingGzLineGenerator") {
         dstd::Vector<std::uint8_t> file;
         for (char c : dstd::String("this is not gzip data at all, 0123456789"))
             file.push_back(static_cast<std::uint8_t>(c));
-        const dstd::String path = write_gz(file);
+        const dstd::Path path = write_gz(file);
 
         auto result = dftu_utils_test::ok(
-            collect_lines(async_streaming_gz_lines(dstd::String(path))).get());
+            collect_lines(async_streaming_gz_lines(path)).get());
         dftu_utils_test::expect_error(
             result.status(), dftracer::utils::common::ErrorCode::Compression,
             "gzip member failed to decompress");
@@ -122,12 +121,10 @@ TEST_SUITE("AsyncStreamingGzLineGenerator") {
         append_member(file, "first\nsecond\n");
         append_member(file, text);
         file.resize(file.size() - 12);
-        const dstd::String path = write_gz(file);
+        const dstd::Path path = write_gz(file);
 
         auto strict = dftu_utils_test::ok(
-            collect_lines(
-                async_streaming_gz_lines(dstd::String(path), 0, 0, false))
-                .get());
+            collect_lines(async_streaming_gz_lines(path, 0, 0, false)).get());
         REQUIRE(strict.lines.size() == 2);
         CHECK(strict.lines[0] == "first");
         CHECK(strict.lines[1] == "second");
@@ -135,8 +132,8 @@ TEST_SUITE("AsyncStreamingGzLineGenerator") {
             strict.status(), dftracer::utils::common::ErrorCode::Compression,
             "gzip member failed to decompress");
 
-        auto recovered = lines_of(
-            collect_lines(async_streaming_gz_lines(dstd::String(path))).get());
+        auto recovered =
+            lines_of(collect_lines(async_streaming_gz_lines(path)).get());
         REQUIRE(recovered.size() >= 2);
         CHECK(recovered[0] == "first");
         CHECK(recovered[1] == "second");
@@ -145,7 +142,7 @@ TEST_SUITE("AsyncStreamingGzLineGenerator") {
     TEST_CASE("a missing file is an Io error") {
         auto result = dftu_utils_test::ok(
             collect_lines(
-                async_streaming_gz_lines(dstd::String("/nonexistent/x.gz")))
+                async_streaming_gz_lines(dstd::Path("/nonexistent/x.gz")))
                 .get());
         CHECK(result.lines.empty());
         dftu_utils_test::expect_error(

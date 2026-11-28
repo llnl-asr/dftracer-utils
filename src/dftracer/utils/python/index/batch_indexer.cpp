@@ -325,7 +325,7 @@ static dftracer::utils::dstd::Optional<
 indexer_options(IndexerObject* self) {
     dftracer::utils::trace::index::IndexerOptions o;
     const char* index_dir = as_utf8(self->index_dir);
-    o.index_dir = index_dir ? index_dir : "";
+    o.index_dir = dstd::Path(dstd::StringView(index_dir ? index_dir : ""));
     o.checkpoint_size = self->checkpoint_size;
     o.parallelism = self->parallelism;
     o.checkpoints = self->require_checkpoint;
@@ -609,9 +609,12 @@ static PyObject* Indexer_get_checkpoint_indexer(IndexerObject* self,
 
     // Determine index path using BatchIndexer's index_dir setting
     const char* index_dir = as_utf8(self->index_dir);
-    dftracer::utils::dstd::String index_path =
+    const dftracer::utils::dstd::Path index_path =
         dftracer::utils::trace::internal::determine_index_path(
-            file_path, index_dir ? index_dir : "");
+            dftracer::utils::dstd::PathView(
+                dftracer::utils::dstd::StringView(file_path)),
+            dftracer::utils::dstd::PathView(
+                dftracer::utils::dstd::StringView(index_dir ? index_dir : "")));
 
     // Create IndexerObject
     CheckpointIndexerObject* indexer =
@@ -639,7 +642,9 @@ static PyObject* Indexer_get_checkpoint_indexer(IndexerObject* self,
     {
         auto created =
             dftracer::utils::trace::index::gzip::CheckpointIndexerFactory::
-                try_create(file_path, index_path, self->checkpoint_size, false);
+                try_create(dftracer::utils::dstd::PathView(
+                               dftracer::utils::dstd::StringView(file_path)),
+                           index_path, self->checkpoint_size, false);
         if (!created) {
             Py_DECREF((PyObject*)indexer);
             const auto message = created.error().message();
@@ -663,7 +668,7 @@ static PyObject* Indexer_get_checkpoint_indexer(IndexerObject* self,
     return (PyObject*)indexer;
 }
 
-static dftracer::utils::dstd::Optional<dftracer::utils::dstd::String>
+static dftracer::utils::dstd::Optional<dftracer::utils::dstd::Path>
 resolve_index_path(IndexerObject* self) {
     PyObject* status = Indexer_status(self, nullptr);
     if (!status) return dftracer::utils::dstd::nullopt;
@@ -674,7 +679,7 @@ resolve_index_path(IndexerObject* self) {
         PyErr_SetString(PyExc_RuntimeError, "No index path available");
         return dftracer::utils::dstd::nullopt;
     }
-    dftracer::utils::dstd::String result(path);
+    dftracer::utils::dstd::Path result{dftracer::utils::dstd::StringView(path)};
     Py_DECREF(status);
     return result;
 }
@@ -720,8 +725,8 @@ PidSet file_pids(const dftracer::utils::trace::index::Snapshot& snapshot,
 // The PID set of each of `paths` that the index holds, keyed by the path the
 // index names it by. The index root may hold files of other inputs too.
 PidsByPath all_file_pids(
-    dftracer::utils::dstd::StringView index_path,
-    dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> paths) {
+    dftracer::utils::dstd::PathView index_path,
+    dftracer::utils::dstd::Span<const dftracer::utils::dstd::Path> paths) {
     const auto snapshot = dftracer::utils::python::core::py_unwrap(
         dftracer::utils::trace::index::plan::open_snapshot(index_path));
     dftracer::utils::dstd::HashSet<dftracer::utils::dstd::String> wanted;
@@ -742,12 +747,9 @@ PidsByPath all_file_pids(
 bool indexer_file_pids(IndexerObject* self, PidsByPath& out) {
     auto idx_opt = resolve_index_path(self);
     if (!idx_opt) return false;
-    const dftracer::utils::dstd::String index_path = std::move(*idx_opt);
+    const dftracer::utils::dstd::Path index_path = std::move(*idx_opt);
     return with_indexer(self, [&](dftracer::utils::trace::index::Indexer ix) {
-        out = all_file_pids(
-            index_path,
-            dftracer::utils::dstd::Span<const dftracer::utils::dstd::String>(
-                ix.paths().data(), ix.paths().size()));
+        out = all_file_pids(index_path, ix.paths());
     });
 }
 
@@ -794,7 +796,7 @@ static PyObject* Indexer_query_file_pids(IndexerObject* self, PyObject* args) {
 
     auto idx_opt = resolve_index_path(self);
     if (!idx_opt) return nullptr;
-    dftracer::utils::dstd::String index_path = std::move(*idx_opt);
+    const dftracer::utils::dstd::Path index_path = std::move(*idx_opt);
 
     PidSet pids;
     if (!run_blocking_r(

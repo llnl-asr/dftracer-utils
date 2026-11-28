@@ -44,18 +44,18 @@ dstd::Optional<std::int64_t> slice_index(dstd::StringView file_name) {
 
 struct DirFiles {
     bool summary = false;
-    dstd::Vector<dstd::Pair<dstd::String, std::uint64_t>> traces;
+    dstd::Vector<dstd::Pair<dstd::Path, std::uint64_t>> traces;
     // Traces directly in the run directory, used when it has no compacted/.
-    dstd::Vector<dstd::Pair<dstd::String, std::uint64_t>> run_traces;
+    dstd::Vector<dstd::Pair<dstd::Path, std::uint64_t>> run_traces;
     // raw/<set>/*.pfw.gz, used for a set whose compacted file is missing.
     dstd::HashMap<dstd::String,
-                  dstd::Vector<dstd::Pair<dstd::String, std::uint64_t>>>
+                  dstd::Vector<dstd::Pair<dstd::Path, std::uint64_t>>>
         raw;
-    dstd::HashMap<dstd::String, dstd::Vector<dstd::String>> gpu_csvs;
+    dstd::HashMap<dstd::String, dstd::Vector<dstd::Path>> gpu_csvs;
 };
 
 void set_files(RunGroup& g,
-               dstd::Span<const dstd::Pair<dstd::String, std::uint64_t>> fs) {
+               dstd::Span<const dstd::Pair<dstd::Path, std::uint64_t>> fs) {
     g.files.clear();
     g.compressed_bytes = 0;
     for (const auto& [f, size] : fs) {
@@ -97,9 +97,10 @@ bool slices_complete(RunGroup& base, const DirFiles& files, Discovery& out) {
     }
     dstd::Vector<std::int64_t> idx;
     for (const auto& f : base.files) {
-        const auto i = slice_index(dstd::PathView(f).filename());
+        const auto i = slice_index(f.view().filename());
         if (!i) {
-            out.skips.push_back({base.dir, f, "unrecognized trace file name"});
+            out.skips.push_back({base.dir, dstd::String(f.str()),
+                                 "unrecognized trace file name"});
             return false;
         }
         idx.push_back(*i);
@@ -152,22 +153,21 @@ void discover_v1(dstd::PathView dir, const DirFiles& files,
     }
     std::sort(names.begin(), names.end());
     for (const auto& set : names) {
-        const dstd::String file(
-            ((dir / "compacted").view() / (set + ".pfw.gz")).str());
+        const dstd::Path file = dir / "compacted" / dstd::fmt<"{}.pfw.gz">(set);
         const auto it =
             std::find_if(files.traces.begin(), files.traces.end(),
                          [&](const auto& t) { return t.first == file; });
         const auto raw = files.raw.find(set);
         if (it == files.traces.end() && raw == files.raw.end()) {
-            out.skips.push_back(
-                {base.dir, file, "set listed but file missing"});
+            out.skips.push_back({base.dir, dstd::String(file.str()),
+                                 "set listed but file missing"});
             continue;
         }
         RunGroup g = base;
         if (it != files.traces.end())
-            set_files(g,
-                      dstd::Span<const dstd::Pair<dstd::String, std::uint64_t>>(
-                          &*it, 1));
+            set_files(
+                g, dstd::Span<const dstd::Pair<dstd::Path, std::uint64_t>>(&*it,
+                                                                           1));
         else
             set_files(g, raw->second);
         SetSpec spec;
@@ -249,7 +249,7 @@ dstd::Result<void> discover_dir(dstd::PathView root, dstd::PathView dir,
     if (!ppn || !nodes) return {};
 
     RunGroup base;
-    base.dir = dstd::String(dir.str());
+    base.dir = dstd::Path(dir);
     // Relative to the resolved root, as std::filesystem::relative was.
     const auto dir_real = dstd::fs::weakly_canonical(dir);
     if (!dir_real) return dir_real.error();
@@ -321,10 +321,10 @@ dstd::String run_id(const RunKeys& k) {
 }
 
 coro::CoroTask<dstd::Result<Discovery>> discover(
-    coro::Scope& ctx, dstd::Vector<dstd::String> roots) {
+    coro::Scope& ctx, dstd::Vector<dstd::Path> roots) {
     Discovery out;
     for (const auto& r : roots) {
-        auto absolute = dstd::fs::absolute(dstd::PathView(r));
+        auto absolute = dstd::fs::absolute(r);
         if (!absolute) co_return absolute.error();
         const dstd::Path root = std::move(*absolute);
         runtime::fs::FindOptions options;
@@ -344,19 +344,18 @@ coro::CoroTask<dstd::Result<Discovery>> discover(
                 files_of(dirs, parent).summary = true;
             } else if (parent.filename() == "compacted") {
                 files_of(dirs, parent.parent())
-                    .traces.emplace_back(dstd::String(path.str()), e.size);
+                    .traces.emplace_back(e.path, e.size);
             } else if (path.extension() == ".gz" &&
                        parent.filename().starts_with("ppn_")) {
                 // <run>/<stem>-<k>_chunk<c>.pfw.gz: slices kept in the run
                 // directory itself rather than in compacted/.
-                files_of(dirs, parent)
-                    .run_traces.emplace_back(dstd::String(path.str()), e.size);
+                files_of(dirs, parent).run_traces.emplace_back(e.path, e.size);
             } else if (path.extension() == ".gz" &&
                        parent.parent().filename() == "raw") {
                 // <run>/raw/<set>/<file>.pfw.gz
                 files_of(dirs, parent.parent().parent())
                     .raw[dstd::String(parent.filename())]
-                    .emplace_back(dstd::String(path.str()), e.size);
+                    .emplace_back(e.path, e.size);
             } else if (parent.filename() == "dftracer_service" &&
                        path.filename().starts_with("gpu_power_")) {
                 // <run>/raw/<set>/dftracer_service/gpu_power_<host>.csv

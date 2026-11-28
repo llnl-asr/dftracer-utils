@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/dstd/string.h>
@@ -56,7 +57,7 @@ AggInternPtr new_table() {
 }
 }  // namespace
 
-AggInternPtr intern_for_index(dstd::StringView index_path,
+AggInternPtr intern_for_index(dstd::PathView index_path,
                               std::uint64_t generation) {
     if (index_path.empty() || generation == 0) return make_intern_table();
 

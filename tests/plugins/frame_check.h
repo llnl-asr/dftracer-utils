@@ -37,8 +37,9 @@
 namespace dftracer::utils::plugin_test {
 
 inline dstd::Optional<plugins::host::Plugins> load_fixture() {
-    auto built =
-        plugins::host::Plugins::Builder().add(BROKEN_FRAME_PLUGIN_PATH).build();
+    auto built = plugins::host::Plugins::Builder()
+                     .add(dstd::Path(BROKEN_FRAME_PLUGIN_PATH))
+                     .build();
     if (!built) {
         MESSAGE("load failed: " << built.error().message());
         return dstd::nullopt;
@@ -47,12 +48,12 @@ inline dstd::Optional<plugins::host::Plugins> load_fixture() {
 }
 
 // A file the fixture's format claims by its magic, at `path`.
-inline dstd::String write_sample(dstd::CStringView path) {
-    std::FILE* f = std::fopen(path.c_str(), "wb");
+inline dstd::String write_sample(dstd::PathView path) {
+    std::FILE* f = std::fopen(dstd::String(path.str()).c_str(), "wb");
     REQUIRE(f != nullptr);
     std::fputs("BFRAME\none\ntwo\n", f);
     std::fclose(f);
-    return dstd::String(path.c_str());
+    return dstd::String(path.str());
 }
 
 // The fixture's broken UDF over the rows {1, 2, 3}.

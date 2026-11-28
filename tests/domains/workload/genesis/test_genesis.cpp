@@ -92,9 +92,10 @@ coro::CoroTask<void> process_into(coro::Scope& ctx, RunGroup g,
     *out = co_await process_group(ctx, std::move(g), share, nullptr, borrow);
 }
 
-coro::CoroTask<void> discover_into(coro::Scope& ctx, dstd::String root,
+coro::CoroTask<void> discover_into(coro::Scope& ctx, dstd::Path root,
                                    Discovery* out) {
-    dstd::Vector<dstd::String> roots{std::move(root)};
+    dstd::Vector<dstd::Path> roots;
+    roots.push_back(std::move(root));
     auto found = co_await discover(ctx, std::move(roots));
     CHECK(found.has_value());
     if (found) *out = std::move(*found);
@@ -111,10 +112,8 @@ GroupResult process(RunGroup g, std::uint64_t share = TEST_SHARE,
 
 Discovery discover_dir(const dftu_utils_test::ScopedTestDir& d) {
     Discovery out;
-    dftu_utils_test::run_coro([&](coro::Scope& ctx) {
-        return discover_into(ctx, dstd::String(d.str().data(), d.str().size()),
-                             &out);
-    });
+    dftu_utils_test::run_coro(
+        [&](coro::Scope& ctx) { return discover_into(ctx, d.path(), &out); });
     return out;
 }
 
@@ -238,8 +237,7 @@ TEST_CASE("discover reads the matrix layout, one group per set") {
     CHECK(k.ppn == 4);
     CHECK(k.papi_set == "s2");
     CHECK(disc.groups[1].files ==
-          dstd::Vector<dstd::String>{
-              dstd::String((dir / "compacted" / "s2.pfw.gz").str())});
+          dstd::Vector<dstd::Path>{dir / "compacted" / "s2.pfw.gz"});
 }
 
 TEST_CASE("discover reads the tioga v2 layout as one group of several sets") {
@@ -314,9 +312,8 @@ TEST_CASE("discover reads path-only slices kept in the run directory") {
     REQUIRE(disc.groups.size() == 1);
     CHECK(disc.groups[0].sets_from_counters);
     CHECK(disc.groups[0].files ==
-          dstd::Vector<dstd::String>{
-              dstd::String((run / "app-1_chunk0.pfw.gz").str()),
-              dstd::String((run / "app-2_chunk0.pfw.gz").str())});
+          dstd::Vector<dstd::Path>{run / "app-1_chunk0.pfw.gz",
+                                   run / "app-2_chunk0.pfw.gz"});
 }
 
 TEST_CASE("compacted slices win over traces beside them in the run directory") {
@@ -329,8 +326,7 @@ TEST_CASE("compacted slices win over traces beside them in the run directory") {
     REQUIRE(disc.skips.empty());
     REQUIRE(disc.groups.size() == 1);
     CHECK(disc.groups[0].files ==
-          dstd::Vector<dstd::String>{
-              dstd::String((run / "compacted" / "nx-1_chunk0.pfw.gz").str())});
+          dstd::Vector<dstd::Path>{run / "compacted" / "nx-1_chunk0.pfw.gz"});
 }
 
 TEST_CASE("a matrix set without its compacted file reads its raw traces") {
@@ -348,13 +344,11 @@ TEST_CASE("a matrix set without its compacted file reads its raw traces") {
     auto disc = discover_dir(d);
     REQUIRE(disc.groups.size() == 2);
     CHECK(disc.groups[0].files ==
-          dstd::Vector<dstd::String>{
-              dstd::String((dir / "compacted" / "s1.pfw.gz").str())});
+          dstd::Vector<dstd::Path>{dir / "compacted" / "s1.pfw.gz"});
     CHECK(disc.groups[1].sets.at(0).keys.papi_set == "s2");
     CHECK(disc.groups[1].files ==
-          dstd::Vector<dstd::String>{
-              dstd::String((dir / "raw" / "s2" / "b-app.pfw.gz").str()),
-              dstd::String((dir / "raw" / "s2" / "service_h1.pfw.gz").str())});
+          dstd::Vector<dstd::Path>{dir / "raw" / "s2" / "b-app.pfw.gz",
+                                   dir / "raw" / "s2" / "service_h1.pfw.gz"});
     REQUIRE(disc.skips.size() == 1);
     CHECK(disc.skips[0].reason == "set listed but file missing");
     CHECK(disc.skips[0].file == (dir / "compacted" / "s3.pfw.gz").str());

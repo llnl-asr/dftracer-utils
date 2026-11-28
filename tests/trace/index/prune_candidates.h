@@ -17,14 +17,14 @@ namespace prune_candidates {
 // The chunks that survive pruning `trace` of the index at `index_path` with the
 // duql text `query`.
 inline dftracer::utils::dstd::Vector<std::uint64_t> of(
-    dftracer::utils::dstd::CStringView index_path,
-    dftracer::utils::dstd::CStringView trace,
+    dftracer::utils::dstd::PathView index_path,
+    dftracer::utils::dstd::PathView trace,
     dftracer::utils::dstd::StringView query) {
     auto q = dftracer::utils::duql::Query::from_string(query);
     REQUIRE(q.has_value());
     const auto pruned = dftracer::utils::trace::index::plan::prune_file(
-                            {dftracer::utils::dstd::String(index_path),
-                             dftracer::utils::dstd::String(trace), &*q, nullptr,
+                            {dftracer::utils::dstd::Path(index_path),
+                             dftracer::utils::dstd::Path(trace), &*q, nullptr,
                              dftracer::utils::dstd::nullopt})
                             .get();
     REQUIRE(pruned.has_value());

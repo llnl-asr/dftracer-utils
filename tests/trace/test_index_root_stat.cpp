@@ -16,7 +16,7 @@ TEST_SUITE("IndexRootStat") {
     TEST_CASE("a root found to exist is kept until it is forgotten") {
         const dstd::Path dir =
             dftu_utils_test::make_unique_test_path("test_index_root_stat");
-        const dstd::String root = dstd::String((dir / ".dftindex").str());
+        const dstd::Path root = dir / ".dftindex";
         REQUIRE(dstd::fs::create_directories(dir).has_value());
 
         common::InputStatScope scope;

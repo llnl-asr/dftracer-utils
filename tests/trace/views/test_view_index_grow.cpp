@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -46,7 +47,7 @@ dstd::String events(int first, int n, dstd::StringView cat,
     return text;
 }
 
-dstd::String read_bytes(dstd::CStringView path) {
+dstd::String read_bytes(dstd::PathView path) {
     auto file = dstd::File::open(dstd::PathView(path), {});
     REQUIRE(file.has_value());
     const std::uint64_t size = file->size().value();
@@ -57,7 +58,7 @@ dstd::String read_bytes(dstd::CStringView path) {
     return bytes;
 }
 
-void write_at(dstd::CStringView path, std::uint64_t offset,
+void write_at(dstd::PathView path, std::uint64_t offset,
               dstd::StringView bytes) {
     dstd::OpenOptions options;
     options.access = dstd::Access::Write;
@@ -69,14 +70,14 @@ void write_at(dstd::CStringView path, std::uint64_t offset,
             .has_value());
 }
 
-void append_bytes(dstd::CStringView path, dstd::StringView bytes) {
+void append_bytes(dstd::PathView path, dstd::StringView bytes) {
     const auto size = dstd::fs::file_size(dstd::PathView(path));
     write_at(path, size ? *size : 0, bytes);
 }
 
-dstd::String member(dstd::CStringView dir, dstd::StringView text) {
-    const dstd::String plain = dstd::String(dir) + "/member.txt";
-    const dstd::String gz = dstd::String(dir) + "/member.txt.gz";
+dstd::String member(dstd::PathView dir, dstd::StringView text) {
+    const dstd::Path plain = dir / "member.txt";
+    const dstd::Path gz = dir / "member.txt.gz";
     {
         dftu_utils_test::FileOut ofs(plain);
         ofs << text;
@@ -120,15 +121,15 @@ dstd::String stored_member(dstd::StringView text) {
     return out;
 }
 
-void start_trace(dstd::CStringView dir, dstd::CStringView gz, int n,
+void start_trace(dstd::PathView dir, dstd::PathView gz, int n,
                  dstd::StringView cat, dstd::StringView name) {
     append_bytes(gz,
                  member(dir, dstd::String("[\n") + events(0, n, cat, name)));
 }
 
-coro::CoroTask<std::size_t> build_tier(dstd::String gz) {
+coro::CoroTask<std::size_t> build_tier(dstd::Path gz) {
     trace::index::build::ResolveAndBuildInput in;
-    in.files.push_back(dstd::String(dstd::StringView(gz)));
+    in.files.push_back(gz);
     in.require_checkpoints = true;
     trace::index::build::ResolverResult result;
     co_await coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
@@ -152,23 +153,23 @@ coro::CoroTask<trace::index::build::ResolverResult> resolve_entries(
 }
 
 coro::CoroTask<trace::index::build::ResolverResult> resolve_file(
-    dstd::String gz) {
+    dstd::Path gz) {
     trace::index::build::ResolverInput in;
     in.files.emplace_back(gz);
     in.require_checkpoints = true;
     co_return co_await resolve_entries(std::move(in));
 }
 
-View dir_view(dstd::CStringView dir) {
-    return run(View::from_directory(dstd::String(dir), dstd::String("")));
+View dir_view(dstd::PathView dir) {
+    return run(View::from_directory(dstd::Path(dir), dstd::Path("")));
 }
 
-std::size_t rows(dstd::CStringView dir, dstd::StringView q) {
+std::size_t rows(dstd::PathView dir, dstd::StringView q) {
     return dftu_utils_test::ok(dir_view(dir).duql(q).collect().get())
         .num_rows();
 }
 
-std::int64_t count_of(dstd::CStringView dir, dstd::StringView cat) {
+std::int64_t count_of(dstd::PathView dir, dstd::StringView cat) {
     const auto df = dftu_utils_test::ok(dir_view(dir)
                                             .group_by({GroupKey::cat()})
                                             .agg({{AggOp::Count, "", "n"}})
@@ -199,7 +200,7 @@ struct LineSink : ExportSink {
 };
 
 // Every event of the view, in a fixed order.
-dstd::Vector<dstd::String> all_lines(dstd::CStringView dir) {
+dstd::Vector<dstd::String> all_lines(dstd::PathView dir) {
     LineSink sink;
     (void)dir_view(dir).sink_json(sink).get();
     dstd::Vector<dstd::String> lines;
@@ -218,31 +219,31 @@ dstd::Vector<dstd::String> all_lines(dstd::CStringView dir) {
 // The same bytes in a new folder, indexed in one fresh build.
 struct Rebuilt {
     TestEnvironment env{10};
-    dstd::String dir;
-    explicit Rebuilt(dstd::CStringView grown) {
+    dstd::Path dir;
+    explicit Rebuilt(dstd::PathView grown) {
         REQUIRE(env.is_valid());
-        dir = env.dir();
-        const dstd::String gz = dir + "/t.pfw.gz";
+        dir = env.dir().str();
+        const dstd::Path gz = dstd::PathView(dir) / "t.pfw.gz";
         append_bytes(gz, read_bytes(grown));
         run(build_tier(gz));
     }
 };
 
-bool grows_in_place(dstd::CStringView gz) {
-    const auto result = run(resolve_file(dstd::String(gz)));
+bool grows_in_place(dstd::PathView gz) {
+    const auto result = run(resolve_file(dstd::Path(gz)));
     return !result.stale_detected && result.needs_checkpoint.size() == 1;
 }
 
 // A trace of one member, "first", with its tier built.
 struct BuiltTrace {
     TestEnvironment env{10};
-    dstd::String dir;
-    dstd::String gz;
+    dstd::Path dir;
+    dstd::Path gz;
 
     BuiltTrace() {
         REQUIRE(env.is_valid());
-        dir = env.dir();
-        gz = dir + "/t.pfw.gz";
+        dir = env.dir().str();
+        gz = (dstd::PathView(dir) / "t.pfw.gz").str();
         start_trace(dir, gz, MEMBER_EVENTS, "A", "first");
         run(build_tier(gz));
     }
@@ -253,8 +254,8 @@ struct BuiltTrace {
 TEST_SUITE("ViewIndexGrow") {
     TEST_CASE("each grown step gives what one fresh build of the bytes gives") {
         const BuiltTrace built;
-        const dstd::String& dir = built.dir;
-        const dstd::String& gz = built.gz;
+        const dstd::Path& dir = built.dir;
+        const dstd::Path& gz = built.gz;
 
         int next = MEMBER_EVENTS;
         for (const char* cat : {"B", "A", "C"}) {
@@ -279,8 +280,8 @@ TEST_SUITE("ViewIndexGrow") {
 
     TEST_CASE("a query prunes the old members after a grow") {
         const BuiltTrace built;
-        const dstd::String& dir = built.dir;
-        const dstd::String& gz = built.gz;
+        const dstd::Path& dir = built.dir;
+        const dstd::Path& gz = built.gz;
         append_bytes(gz, member(dir, events(MEMBER_EVENTS, MEMBER_EVENTS, "A",
                                             "second")));
         REQUIRE(grows_in_place(gz));
@@ -297,8 +298,8 @@ TEST_SUITE("ViewIndexGrow") {
 
     TEST_CASE("a build that read past its scan leaves the file current") {
         const BuiltTrace built;
-        const dstd::String& dir = built.dir;
-        const dstd::String& gz = built.gz;
+        const dstd::Path& dir = built.dir;
+        const dstd::Path& gz = built.gz;
         const dstd::String first_bytes = read_bytes(gz);
         common::InputFileStat scanned;
         REQUIRE(common::stat_input(gz, scanned));
@@ -327,8 +328,8 @@ TEST_SUITE("ViewIndexGrow") {
 
     TEST_CASE("a member still being written waits for the next refresh") {
         const BuiltTrace built;
-        const dstd::String& dir = built.dir;
-        const dstd::String& gz = built.gz;
+        const dstd::Path& dir = built.dir;
+        const dstd::Path& gz = built.gz;
 
         const dstd::String whole =
             member(dir, events(MEMBER_EVENTS, MEMBER_EVENTS, "B", "second"));
@@ -346,8 +347,8 @@ TEST_SUITE("ViewIndexGrow") {
 
     TEST_CASE("a hole stops at the verified end and fills later") {
         const BuiltTrace built;
-        const dstd::String& dir = built.dir;
-        const dstd::String& gz = built.gz;
+        const dstd::Path& dir = built.dir;
+        const dstd::Path& gz = built.gz;
         const std::size_t old_size = read_bytes(gz).size();
 
         const dstd::String second =
@@ -370,8 +371,8 @@ TEST_SUITE("ViewIndexGrow") {
 
     TEST_CASE("a member with false header bytes in it keeps every event") {
         const BuiltTrace built;
-        const dstd::String& dir = built.dir;
-        const dstd::String& gz = built.gz;
+        const dstd::Path& dir = built.dir;
+        const dstd::Path& gz = built.gz;
 
         dstd::String text;
         text += R"({"id":9000,"name":"false)";
@@ -395,8 +396,8 @@ TEST_SUITE("ViewIndexGrow") {
     TEST_CASE("a line split over two members stays one event") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String dir = env.dir();
-        const dstd::String gz = dir + "/t.pfw.gz";
+        const dstd::Path dir = env.dir();
+        const dstd::Path gz = dir / "t.pfw.gz";
         const dstd::String line(events(MEMBER_EVENTS, 1, "S", "split").c_str());
         const std::size_t cut = line.size() / 2;
         append_bytes(gz,
@@ -424,8 +425,8 @@ TEST_SUITE("ViewIndexGrow") {
 
     TEST_CASE("changed old bytes in a larger file force a full rebuild") {
         const BuiltTrace built;
-        const dstd::String& dir = built.dir;
-        const dstd::String& gz = built.gz;
+        const dstd::Path& dir = built.dir;
+        const dstd::Path& gz = built.gz;
 
         dstd::fs::remove(gz).discard();
         start_trace(dir, gz, 2 * MEMBER_EVENTS, "B", "other");
@@ -438,7 +439,7 @@ TEST_SUITE("ViewIndexGrow") {
 
     TEST_CASE("a refresh with no new bytes leaves the index as it is") {
         const BuiltTrace built;
-        const dstd::String& gz = built.gz;
+        const dstd::Path& gz = built.gz;
         const auto result = run(resolve_file(gz));
         CHECK(result.needs_checkpoint.empty());
         CHECK_FALSE(result.stale_detected);
@@ -447,8 +448,8 @@ TEST_SUITE("ViewIndexGrow") {
     TEST_CASE("a line across a restart piece is found by its keys") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String dir = env.dir();
-        const dstd::String gz = dir + "/t.pfw.gz";
+        const dstd::Path dir = env.dir();
+        const dstd::Path gz = dir / "t.pfw.gz";
         dstd::String text("[\n");
         constexpr int COUNT = 40000;
         for (int i = 0; i < COUNT; ++i) {
@@ -457,14 +458,15 @@ TEST_SUITE("ViewIndexGrow") {
         }
         append_bytes(gz, member(dir, text));
         trace::index::build::ResolveAndBuildInput in;
-        in.files.emplace_back(gz);
+        in.files.emplace_back(gz.str());
         in.require_checkpoints = true;
         in.checkpoint_size = 32 * 1024;
         (void)run(trace::index::build::resolve_and_build_index(std::move(in)));
 
-        const auto snapshot = dftu_utils_test::index_snapshot(
-            dstd::String(determine_index_path(gz, "")));
-        const auto file = dftu_utils_test::require_indexed_file(snapshot, gz);
+        const auto snapshot =
+            dftu_utils_test::index_snapshot(determine_index_path(gz));
+        const auto file =
+            dftu_utils_test::require_indexed_file(snapshot, gz.str());
         const auto spans =
             dftu_utils_test::ok(trace::index::spans(snapshot, file));
         std::size_t split_lines = 0;

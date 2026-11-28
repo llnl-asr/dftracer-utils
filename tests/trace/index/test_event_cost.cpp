@@ -36,7 +36,7 @@ constexpr int EVENTS = 6000;
 constexpr int SHAPES = 3;
 constexpr std::uint64_t LEAF_PATHS = 24;
 constexpr std::uint64_t MIN_REDUCTION = 20;
-dstd::String write_trace(dstd::CStringView dir) {
+dstd::Path write_trace(dstd::PathView dir) {
     dstd::String out;
     out += "[\n";
     for (int i = 0; i < EVENTS; ++i) {
@@ -69,14 +69,13 @@ dstd::String write_trace(dstd::CStringView dir) {
     return build_batch_helpers::write_fixed_mtime_gz(dir, out);
 }
 
-void build_one(dstd::CStringView file, dstd::CStringView index_dir) {
+void build_one(dstd::PathView file, dstd::PathView index_dir) {
     build_batch_helpers::build_one_file("event-cost", file, index_dir);
 }
 
 template <class Counter>
-std::uint64_t counted_during_build(const Counter& counter,
-                                   dstd::CStringView file,
-                                   dstd::CStringView index_dir) {
+std::uint64_t counted_during_build(const Counter& counter, dstd::PathView file,
+                                   dstd::PathView index_dir) {
     const std::uint64_t before = counter.load();
     build_one(file, index_dir);
     return counter.load() - before;
@@ -88,9 +87,9 @@ TEST_SUITE("IndexEventCost") {
     TEST_CASE(
         "schema leaf paths are interned per record shape, not per event") {
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::String file = write_trace(env.dir());
+        const dstd::Path file = write_trace(env.dir());
         const auto interns = counted_during_build(
-            event_cost::g_leaf_path_interns, file, env.dir() + "/idx");
+            event_cost::g_leaf_path_interns, file, env.dir() / "idx");
         MESSAGE("leaf path interns: " << interns << " for " << EVENTS
                                       << " events");
         CHECK(interns > 0);
@@ -100,9 +99,9 @@ TEST_SUITE("IndexEventCost") {
 
     TEST_CASE("chunk statistics find known keys by interned id") {
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::String file = write_trace(env.dir());
+        const dstd::Path file = write_trace(env.dir());
         const auto lookups = counted_during_build(
-            event_cost::g_stats_string_lookups, file, env.dir() + "/idx");
+            event_cost::g_stats_string_lookups, file, env.dir() / "idx");
         MESSAGE("statistics string lookups: " << lookups << " for " << EVENTS
                                               << " events");
         CHECK(lookups * MIN_REDUCTION < std::uint64_t{EVENTS});

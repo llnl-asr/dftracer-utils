@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/gzip_member_reader.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
@@ -65,8 +66,8 @@ void Buffer::reserve(std::size_t n) {
 
 void Buffer::seal() { std::memset(data.get() + size, 0, PADDING); }
 
-dstd::Result<Buffer> read_whole(dstd::StringView path) {
-    auto file = dstd::File::open(dstd::PathView(path), {});
+dstd::Result<Buffer> read_whole(dstd::PathView path) {
+    auto file = dstd::File::open(path, {});
     if (!file) return file.error();
     auto size = file->size();
     if (!size) return size.error();

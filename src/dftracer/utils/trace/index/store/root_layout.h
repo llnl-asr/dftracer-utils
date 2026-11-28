@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_INDEX_STORE_ROOT_LAYOUT_H
 
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 
 #include <cstddef>
@@ -22,25 +23,25 @@ inline constexpr dstd::StringView SPILL_DIR = "spill";
 
 // The index root `path` names: the `.dftindex` directory itself, the one beside
 // a file or inside a directory, or the enclosing view or shard root.
-dstd::String normalize_index_root(dstd::StringView path);
-dstd::String store_dir(dstd::StringView root);
+dstd::Path normalize_index_root(dstd::PathView path);
+dstd::Path store_dir(dstd::PathView root);
 // The store directory under the root `path` names, normalized first, so a plain
 // directory names its own `.dftindex`. Empty `path` names nothing.
-dstd::String store_of(dstd::StringView path);
-dstd::String rollups_dir(dstd::StringView root);
-dstd::String lookups_dir(dstd::StringView root);
-dstd::String phase_seeds_dir(dstd::StringView root);
-dstd::String views_dir(dstd::StringView root);
-dstd::String view_root(dstd::StringView root, dstd::StringView slug);
-dstd::String view_parts_dir(dstd::StringView view_root);
-dstd::String shards_dir(dstd::StringView root);
-dstd::String shard_root(dstd::StringView root, std::size_t n);
-dstd::String shard_manifest_path(dstd::StringView root);
-dstd::String spill_dir(dstd::StringView root);
+dstd::Path store_of(dstd::PathView path);
+dstd::Path rollups_dir(dstd::PathView root);
+dstd::Path lookups_dir(dstd::PathView root);
+dstd::Path phase_seeds_dir(dstd::PathView root);
+dstd::Path views_dir(dstd::PathView root);
+dstd::Path view_root(dstd::PathView root, dstd::StringView slug);
+dstd::Path view_parts_dir(dstd::PathView view_root);
+dstd::Path shards_dir(dstd::PathView root);
+dstd::Path shard_root(dstd::PathView root, std::size_t n);
+dstd::Path shard_manifest_path(dstd::PathView root);
+dstd::Path spill_dir(dstd::PathView root);
 
 // The nearest ancestor-or-self of `path` that is a view or shard root, that is
 // `<x>/.dftindex/{views,shards}/<name>`. Lexical only.
-dstd::Optional<dstd::String> nested_root_of(dstd::StringView path);
+dstd::Optional<dstd::Path> nested_root_of(dstd::PathView path);
 
 }  // namespace dftracer::utils::trace::index
 

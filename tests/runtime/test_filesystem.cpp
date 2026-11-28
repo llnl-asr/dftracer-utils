@@ -3,6 +3,7 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/runtime/fs/filesystem.h>
 #include <dftracer/utils/runtime/fs/fs.h>
@@ -261,45 +262,44 @@ TEST_CASE(
     "file system: exists, create_directories and remove run off the worker") {
     char root[] = "/tmp/dftu_fs_ops_XXXXXX";
     REQUIRE(::mkdtemp(root) != nullptr);
-    const dstd::String dir = dstd::fmt<"{}/a/b">(root);
-    const dstd::String file = dstd::fmt<"{}/file">(root);
+    const dstd::PathView root_dir(root);
+    const dstd::Path dir = root_dir / "a" / "b";
+    const dstd::Path file = root_dir / "file";
+    const dstd::Path under_file_dir = file / "sub";
+    const dstd::Path inner_dir = root_dir / "a";
     Runtime rt(ExecutorConfig{.thread_count = 2}, false);
     auto body = [&]() -> coro::CoroTask<void> {
-        auto missing = co_await runtime::fs::exists(dstd::PathView(dir));
+        auto missing = co_await runtime::fs::exists(dir);
         REQUIRE(missing.has_value());
         CHECK_FALSE(*missing);
 
-        auto made =
-            co_await runtime::fs::create_directories(dstd::PathView(dir));
+        auto made = co_await runtime::fs::create_directories(dir);
         REQUIRE(made.has_value());
         CHECK(*made);
-        auto present = co_await runtime::fs::exists(dstd::PathView(dir));
+        auto present = co_await runtime::fs::exists(dir);
         REQUIRE(present.has_value());
         CHECK(*present);
-        auto again =
-            co_await runtime::fs::create_directories(dstd::PathView(dir));
+        auto again = co_await runtime::fs::create_directories(dir);
         REQUIRE(again.has_value());
         CHECK_FALSE(*again);
 
-        auto written =
-            co_await runtime::fs::write_file(dstd::PathView(file), "x");
+        auto written = co_await runtime::fs::write_file(file, "x");
         REQUIRE(written.has_value());
-        auto under_file = co_await runtime::fs::create_directories(
-            dstd::PathView(dstd::fmt<"{}/sub">(file)));
+        auto under_file =
+            co_await runtime::fs::create_directories(under_file_dir);
         CHECK_FALSE(under_file.has_value());
 
-        auto removed = co_await runtime::fs::remove(dstd::PathView(file));
+        auto removed = co_await runtime::fs::remove(file);
         REQUIRE(removed.has_value());
         CHECK(*removed);
-        auto gone = co_await runtime::fs::remove(dstd::PathView(file));
+        auto gone = co_await runtime::fs::remove(file);
         REQUIRE(gone.has_value());
         CHECK_FALSE(*gone);
-        auto not_empty = co_await runtime::fs::remove(
-            dstd::PathView(dstd::fmt<"{}/a">(root)));
+        auto not_empty = co_await runtime::fs::remove(inner_dir);
         CHECK_FALSE(not_empty.has_value());
     };
     dftu_utils_test::ok(rt.block_on(body()));
     ::rmdir(dir.c_str());
-    ::rmdir((dstd::fmt<"{}/a">(root)).c_str());
+    ::rmdir(inner_dir.c_str());
     ::rmdir(root);
 }

@@ -18,6 +18,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -979,21 +980,24 @@ inline dftracer::utils::dataframe::DataFrame groupmap_oracle(
     // reused: a fresh one per call rebuilds an index on every scan, which
     // dominates the run under Valgrind.
     static dftracer::utils::dstd::Map<dftracer::utils::dstd::String,
-                                      dftracer::utils::dstd::String>
+                                      dftracer::utils::dstd::Path>
         bases;
     dftracer::utils::dstd::String key;
-    for (const auto& f : plan.files) key += f.file_path + "\n";
+    for (const auto& f : plan.files) {
+        key += f.file_path.str();
+        key += "\n";
+    }
     auto it = bases.find(key);
     if (it == bases.end()) {
-        dftracer::utils::dstd::String base = dftracer::utils::dstd::String(
-            dftu_utils_test::make_unique_test_path("gmoracle").str());
+        dftracer::utils::dstd::Path base =
+            dftu_utils_test::make_unique_test_path("gmoracle");
         REQUIRE(
             dftracer::utils::dstd::fs::create_directories(base).has_value());
         it = bases.emplace(std::move(key), std::move(base)).first;
     }
     for (std::size_t i = 0; i < plan.files.size(); ++i)
         plan.files[i].index_path =
-            it->second + "/idx_" + dftracer::utils::dstd::to_string(i);
+            it->second / dftracer::utils::dstd::fmt<"idx_{}">(i);
     plan.resolver.reset();
     dftracer::utils::trace::views::detail::ensure_schema(plan);
     dftracer::utils::trace::views::ViewDefinition vdef =

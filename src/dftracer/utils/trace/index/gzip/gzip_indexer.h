@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/build/index_visitor.h>
@@ -87,7 +88,7 @@ struct GzipMemberSlice {
 /// An InvalidArgument error when the file is not gzip, a Build error when the
 /// pass fails, or the error a visitor returned.
 coro::CoroTask<dstd::Result<GzipBuildArtifacts>> build_gzip_index_artifacts(
-    dstd::CStringView gz_path, std::uint64_t ckpt_size,
+    dstd::PathView gz_path, std::uint64_t ckpt_size,
     const CheckpointIndexer::VisitorList &visitors,
     coro::Scope *scope = nullptr, const GzipMemberSlice *slice = nullptr,
     std::size_t ways = 0);
@@ -95,7 +96,7 @@ coro::CoroTask<dstd::Result<GzipBuildArtifacts>> build_gzip_index_artifacts(
 /// The same over an open file. `fd` stays open and owned by the caller.
 /// `gz_path` only names the file in messages.
 coro::CoroTask<dstd::Result<GzipBuildArtifacts>> build_gzip_index_artifacts(
-    int fd, dstd::CStringView gz_path, std::uint64_t ckpt_size,
+    int fd, dstd::PathView gz_path, std::uint64_t ckpt_size,
     const CheckpointIndexer::VisitorList &visitors,
     coro::Scope *scope = nullptr, const GzipMemberSlice *slice = nullptr,
     std::size_t ways = 0);
@@ -113,10 +114,10 @@ class GzipIndexer : public CheckpointIndexer {
     /// Checks what the constructor requires: a non-empty existing `gz_path` and
     /// a non-zero `ckpt_size`. The constructor ends the process on arguments
     /// that fail it.
-    static dstd::Result<void> check_arguments(dstd::CStringView gz_path,
+    static dstd::Result<void> check_arguments(dstd::PathView gz_path,
                                               std::uint64_t ckpt_size);
 
-    GzipIndexer(dstd::String gz_path, dstd::String index_path,
+    GzipIndexer(dstd::Path gz_path, dstd::Path index_path,
                 std::uint64_t checkpoint_size = DEFAULT_CHECKPOINT_SIZE,
                 bool force = false);
     ~GzipIndexer();
@@ -136,9 +137,9 @@ class GzipIndexer : public CheckpointIndexer {
     }
 
     // Metadata - BaseIndexer interface implementation
-    const dstd::String &index_path() const override;
-    const dstd::String &archive_path() const override;
-    const dstd::String &gz_path() const;
+    dstd::PathView index_path() const override;
+    dstd::PathView archive_path() const override;
+    dstd::PathView gz_path() const;
     std::uint64_t checkpoint_size() const override;
     std::uint64_t max_bytes() const override;
     std::uint64_t line_count() const override;
@@ -160,9 +161,9 @@ class GzipIndexer : public CheckpointIndexer {
     }
 
    private:
-    dstd::String gz_path_;
+    dstd::Path gz_path_;
     dstd::String gz_path_logical_path_;
-    dstd::String index_path_;
+    dstd::Path index_path_;
     std::uint64_t ckpt_size_;
     bool force_rebuild_;
     VisitorList visitors_;

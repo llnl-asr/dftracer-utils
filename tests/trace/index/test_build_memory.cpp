@@ -43,9 +43,8 @@ namespace {
 // `events` events over small gzip members. Each event carries a few of
 // `paths` distinct args keys (numbers and strings), names from a small set,
 // and a time jump halfway, so chunks differ in every kind.
-dstd::String write_trace(dstd::CStringView dir, dstd::StringView name,
-                         int events, int paths,
-                         std::size_t member_bytes = 16 * 1024) {
+dstd::Path write_trace(dstd::PathView dir, dstd::StringView name, int events,
+                       int paths, std::size_t member_bytes = 16 * 1024) {
     dstd::String out;
     out += "[\n";
     std::uint64_t ts = 1000000;
@@ -73,7 +72,7 @@ dstd::String write_trace(dstd::CStringView dir, dstd::StringView name,
 }
 
 trace::index::build::IndexBuildBatchResult run_build(
-    dstd::Vector<dstd::String> files, dstd::CStringView index_dir,
+    dstd::Vector<dstd::Path> files, dstd::PathView index_dir,
     std::uint64_t memory_budget, std::size_t path_budget = 0,
     std::size_t parallelism = 4) {
     const auto out = build_batch_helpers::run_batch_build(
@@ -89,13 +88,12 @@ trace::index::build::IndexBuildBatchResult run_build(
 }
 
 // Every live record of every family, in order.
-dstd::Vector<dftu_utils_test::IndexRecord> contents(
-    dstd::CStringView index_path) {
+dstd::Vector<dftu_utils_test::IndexRecord> contents(dstd::PathView index_path) {
     return dftu_utils_test::dump_index(index_path);
 }
 
-dstd::String index_of(dstd::CStringView trace, dstd::CStringView dir) {
-    return dstd::String(trace::internal::determine_index_path(trace, dir));
+dstd::Path index_of(dstd::PathView trace, dstd::PathView dir) {
+    return trace::internal::determine_index_path(trace, dir);
 }
 
 constexpr std::uint64_t MIB = std::uint64_t{1} << 20;
@@ -134,7 +132,7 @@ TEST_SUITE("IndexBuildMemory") {
                 trace::index::build::g_max_sink_bytes.store(previous);
             }
         } sink_limit;
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         for (int i = 0; i < 4; ++i)
             files.push_back(
                 write_trace(env.dir(), "t" + dstd::to_string(i), 2000, 20));
@@ -156,8 +154,8 @@ TEST_SUITE("IndexBuildMemory") {
             tight - plan.workers * plan.sink_bytes -
             tight / common::constants::file_admission::UNTRACKED_DIVISOR;
         REQUIRE(room / held < WORKERS);
-        const auto few = run_build(files, env.dir() + "/few", tight);
-        const auto many = run_build(files, env.dir() + "/many", 32 * tight);
+        const auto few = run_build(files, env.dir() / "few", tight);
+        const auto many = run_build(files, env.dir() / "many", 32 * tight);
         REQUIRE(few.indexed == 4);
         REQUIRE(many.indexed == 4);
         CHECK(few.failed == 0);
@@ -171,7 +169,7 @@ TEST_SUITE("IndexBuildMemory") {
         dftu_utils_test::TestEnvironment env(10);
         // Small members are one parse piece each; a 6 MB member is several
         // pieces of one checkpoint.
-        const dstd::Vector<dstd::String> files = {
+        const dstd::Vector<dstd::Path> files = {
             write_trace(env.dir(), "small", 6000, 600),
             write_trace(env.dir(), "large", 60000, 600, 6u << 20)};
         for (const auto& file : files) {
@@ -182,8 +180,10 @@ TEST_SUITE("IndexBuildMemory") {
                 const auto tag = dstd::String(dstd::PathView(file).stem()) +
                                  dstd::to_string(static_cast<int>(
                                      budget == memory::NO_SPILL_BUDGET));
-                const auto serial_dir = env.dir() + "/serial" + tag;
-                const auto ahead_dir = env.dir() + "/ahead" + tag;
+                const auto serial_dir =
+                    env.dir() / (dstd::String("serial") + tag);
+                const auto ahead_dir =
+                    env.dir() / (dstd::String("ahead") + tag);
                 const auto serial = run_build({file}, serial_dir, budget, 0, 1);
                 const auto ahead = run_build({file}, ahead_dir, budget, 0, 4);
                 REQUIRE(serial.indexed == 1);
@@ -198,9 +198,9 @@ TEST_SUITE("IndexBuildMemory") {
         // 2 KB members give about 1200 chunks, so the last spill writes them
         // into several runs at once.
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::Vector<dstd::String> files = {
+        const dstd::Vector<dstd::Path> files = {
             write_trace(env.dir(), "many", 12000, 600, 2048)};
-        const auto big_dir = env.dir() + "/big";
+        const auto big_dir = env.dir() / "big";
         const auto big = run_build(files, big_dir, memory::NO_SPILL_BUDGET);
         REQUIRE(big.indexed == 1);
         const auto expect = contents(index_of(files[0], big_dir));
@@ -209,7 +209,8 @@ TEST_SUITE("IndexBuildMemory") {
         // share has a floor, so the runs stay few.
         for (std::uint64_t budget : {1 * MIB, 8 * MIB}) {
             CAPTURE(budget);
-            const auto dir = env.dir() + "/small" + dstd::to_string(budget);
+            const auto dir =
+                env.dir() / (dstd::String("small") + dstd::to_string(budget));
             const auto small = run_build(files, dir, budget);
             REQUIRE(small.indexed == 1);
             CHECK(small.failed == 0);
@@ -239,15 +240,15 @@ TEST_SUITE("IndexBuildMemory") {
 
     TEST_CASE("a spilled build writes the same index as an unbounded one") {
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::Vector<dstd::String> files = {
+        const dstd::Vector<dstd::Path> files = {
             write_trace(env.dir(), "narrow", 6000, 12),
             write_trace(env.dir(), "wide", 6000, 600)};
         for (std::size_t path_budget : {std::size_t{0}, std::size_t{40}}) {
             CAPTURE(path_budget);
-            const auto big_dir =
-                env.dir() + "/big" + dstd::to_string(path_budget);
-            const auto small_dir =
-                env.dir() + "/small" + dstd::to_string(path_budget);
+            const auto big_dir = env.dir() / (dstd::String("big") +
+                                              dstd::to_string(path_budget));
+            const auto small_dir = env.dir() / (dstd::String("small") +
+                                                dstd::to_string(path_budget));
             const auto big =
                 run_build(files, big_dir, memory::NO_SPILL_BUDGET, path_budget);
             const auto small =
@@ -261,7 +262,8 @@ TEST_SUITE("IndexBuildMemory") {
             CHECK(a.size() == b.size());
             CHECK(a == b);
             CHECK_FALSE(
-                dstd::fs::exists(index_of(files[0], small_dir) + ".spill")
+                dstd::fs::exists(dftu_utils_test::with_suffix(
+                                     index_of(files[0], small_dir), ".spill"))
                     .value());
         }
     }
@@ -297,10 +299,10 @@ TEST_SUITE("IndexBuildMemory") {
     TEST_CASE(
         "a build whose fold buffers are asked for writes the same index") {
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::Vector<dstd::String> files = {
+        const dstd::Vector<dstd::Path> files = {
             write_trace(env.dir(), "asked", 60000, 600, 1u << 20)};
-        const auto plain_dir = env.dir() + "/plain";
-        const auto asked_dir = env.dir() + "/asked";
+        const auto plain_dir = env.dir() / "plain";
+        const auto asked_dir = env.dir() / "asked";
         const auto plain = run_build(files, plain_dir, memory::NO_SPILL_BUDGET);
         REQUIRE(plain.indexed == 1);
 

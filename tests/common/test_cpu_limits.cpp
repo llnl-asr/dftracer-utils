@@ -32,8 +32,8 @@ class FakeCgroupFs {
 
     void listing(dstd::StringView text) {
         write(base_ / "proc_cgroup", text);
-        proc_ = (base_ / "proc_cgroup").str();
-        root_ = (base_ / "sys").str();
+        proc_ = base_ / "proc_cgroup";
+        root_ = base_ / "sys";
     }
     // `rel` is relative to the cgroup root, such as "a/b/cpu.max".
     void file(dstd::StringView rel, dstd::StringView text) {
@@ -53,8 +53,8 @@ class FakeCgroupFs {
         return id++;
     }
     dstd::Path base_;
-    dstd::String proc_;
-    dstd::String root_;
+    dstd::Path proc_;
+    dstd::Path root_;
 };
 
 }  // namespace

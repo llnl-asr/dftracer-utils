@@ -75,7 +75,7 @@ void register_schemas() {
 }
 
 dstd::String file_of(Served& s) {
-    return dstd::String(s.index->files().front().path);
+    return dstd::String(s.index->files().front().path.str());
 }
 
 constexpr int WEB_RECORDS = 300;

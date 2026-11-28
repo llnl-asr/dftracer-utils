@@ -41,6 +41,7 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
@@ -157,29 +158,29 @@ void group_by(const Sizes& s) {
                "task");
 }
 
-void genesis(dstd::StringView root) {
+void genesis(dstd::PathView root) {
     require_ok(default_runtime()
                    .submit(coro::with_scope([&](coro::Scope& ctx) {
-                       return genesis_run(ctx, dstd::String(root));
+                       return genesis_run(ctx, dstd::Path(root));
                    }))
                    .wait(),
                "task");
 }
 
-dstd::String prepare_genesis(dstd::StringView dir, const Sizes& s) {
+dstd::Path prepare_genesis(dstd::PathView dir, const Sizes& s) {
     dstd::fs::remove_all(dir).discard();
-    const dstd::String run =
-        dstd::String(dir) + "/genesis/app1/sys1/in1/nodes_1/ppn_1";
+    const dstd::Path run =
+        dir / "genesis" / "app1" / "sys1" / "in1" / "nodes_1" / "ppn_1";
     require_ok(dstd::fs::create_directories(run), "create_directories");
     require_ok(
         dstd::fs::write_file(
-            run + "/summary.json",
+            run / "summary.json",
             dstd::fmt<
                 "{\"ok\":true,\"app\":\"app1\",\"system\":\"sys1\",\"input\":"
                 "\"in1\",\"nodes\":1,\"ppn\":{},\"sets\":[\"set1\"]}">(RANKS)),
         "write summary.json");
-    write_gz(run + "/compacted/set1.pfw.gz", genesis_text(s.genesis_calls));
-    return dstd::String(dir) + "/genesis";
+    write_gz(run / "compacted" / "set1.pfw.gz", genesis_text(s.genesis_calls));
+    return dir / "genesis";
 }
 
 struct SizeMix {
@@ -196,7 +197,7 @@ std::uint64_t calls_up_to(const SizeMix& m, std::size_t max_bucket) {
 SizeMix collect_mix(const Sizes& s) {
     const dstd::String dir(
         (dstd::fs::temp_directory() / "counter_contention_bench").str());
-    const dstd::String root = prepare_genesis(dir, s);
+    const dstd::Path root = prepare_genesis(dir, s);
     SizeMix mix_out;
     std::array<std::uint64_t, dftu::memory_probe::HISTOGRAM_BUCKETS> before{};
     for (std::size_t b = 0; b < before.size(); ++b)

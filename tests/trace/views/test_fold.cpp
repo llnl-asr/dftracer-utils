@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -37,12 +38,11 @@ using namespace fold_event_helpers;
 namespace {
 
 void add_indexed_mixed_file(ViewPlan& plan, TestEnvironment& env) {
-    dstd::String gz = create_mixed_trace(env, 30, 20);
-    dstd::String idx = dstd::String(determine_index_path(gz, ""));
+    dstd::Path gz = create_mixed_trace(env, 30, 20);
+    dstd::Path idx = determine_index_path(gz);
     StringSink s;
-    dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
-                            .sink_json(s)
-                            .get());
+    dftu_utils_test::ok(
+        View::from_file(dstd::Path(gz), idx).sink_json(s).get());
     ViewFile f;
     f.file_path = gz;
     f.index_path = idx;
@@ -209,14 +209,12 @@ TEST_SUITE("Fold") {
     TEST_CASE("fuse drives a fold over every event exactly once") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 30, 20);  // 50 events
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = create_mixed_trace(env, 30, 20);  // 50 events
+        dstd::Path idx = determine_index_path(gz);
         {
             StringSink s;
             dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
-                    .sink_json(s)
-                    .get());
+                View::from_file(dstd::Path(gz), idx).sink_json(s).get());
         }
 
         ViewPlan plan;
@@ -242,7 +240,7 @@ TEST_SUITE("Fold") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         // One FH and one HH metadata record, then data events.
-        dstd::String pfw = env.dir() + "/meta.pfw";
+        dstd::Path pfw = env.dir() / "meta.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             ofs << R"({"name":"HH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"node0","value":"hh1"}})"
@@ -254,16 +252,14 @@ TEST_SUITE("Fold") {
                     << (100 + i) << R"(,"dur":2,"args":{"fhash":"fh1"}})"
                     << "\n";
         }
-        dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
+        dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+        dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
         dstd::fs::remove(pfw).has_value();
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path idx = determine_index_path(gz);
         {
             StringSink s;
             dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
-                    .sink_json(s)
-                    .get());
+                View::from_file(dstd::Path(gz), idx).sink_json(s).get());
         }
 
         // A minimal dictionary fold: collects (type -> {name -> value}) from

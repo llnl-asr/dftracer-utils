@@ -653,16 +653,16 @@ std::uint64_t commit_record_offset(std::uint32_t commit_id) {
     return 2U * static_cast<std::uint64_t>(commit_id) * EXTENT_SIZE;
 }
 
-auto create_file(dstd::StringView path, dstd::StringView host = "host",
+auto create_file(dstd::PathView path, dstd::StringView host = "host",
                  dstd::StringView label = "label") {
-    auto created =
-        engine::DataFileWriter::create(path, EXTENT_SIZE, host, label);
+    auto created = engine::DataFileWriter::create(dstd::Path(path), EXTENT_SIZE,
+                                                  host, label);
     REQUIRE(created.has_value());
     return created;
 }
 
-auto open_file(dstd::StringView path) {
-    auto opened = engine::DataFileReader::open(path);
+auto open_file(dstd::PathView path) {
+    auto opened = engine::DataFileReader::open(dstd::Path(path));
     REQUIRE(opened.has_value());
     return opened;
 }
@@ -672,7 +672,7 @@ auto open_file(dstd::StringView path) {
 TEST_SUITE("index store file") {
     TEST_CASE("five commits round-trip through a footer") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("footer.dfs");
+        const dstd::Path path = temp.file("footer.dfs");
         const dstd::String host = "host.example";
         const dstd::String label = "rank-0";
 
@@ -709,7 +709,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("five commits recover from the tail without a footer") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("tail.dfs");
+        const dstd::Path path = temp.file("tail.dfs");
         const dstd::String host = "host.example";
         const dstd::String label = "rank-0";
 
@@ -727,7 +727,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("200 commits recover through the newest checkpoint") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("checkpoints.dfs");
+        const dstd::Path path = temp.file("checkpoints.dfs");
 
         auto created = create_file(path);
         auto& writer = *created;
@@ -765,7 +765,7 @@ TEST_SUITE("index store file") {
     TEST_CASE(
         "truncated files open as exactly the commit prefix before the cut") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("crash.dfs");
+        const dstd::Path path = temp.file("crash.dfs");
 
         auto created = create_file(path);
         auto& writer = *created;
@@ -790,7 +790,7 @@ TEST_SUITE("index store file") {
         }
 
         for (const std::size_t length : lengths) {
-            const dstd::String copy_path = temp.file("crash_copy.dfs");
+            const dstd::Path copy_path = temp.file("crash_copy.dfs");
             dstd::Vector<std::uint8_t> truncated(
                 original.begin(),
                 original.begin() + static_cast<std::ptrdiff_t>(length));
@@ -810,7 +810,7 @@ TEST_SUITE("index store file") {
                 }
             }
 
-            auto opened = engine::DataFileReader::open(copy_path);
+            auto opened = engine::DataFileReader::open(dstd::Path(copy_path));
             if (commits_before == 0) {
                 REQUIRE_FALSE(opened.has_value());
                 CHECK((opened.error().is(dstd::Condition::Parse) ||
@@ -825,7 +825,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("a missing middle record recovers to the exact earlier commit") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("missing_middle.dfs");
+        const dstd::Path path = temp.file("missing_middle.dfs");
 
         auto created = create_file(path);
         auto& writer = *created;
@@ -847,7 +847,7 @@ TEST_SUITE("index store file") {
                 0);
             if (bad_header) corrupt_header(corrupted);
 
-            const dstd::String copy_path = temp.file("missing_middle_copy.dfs");
+            const dstd::Path copy_path = temp.file("missing_middle_copy.dfs");
             write_file(copy_path, corrupted);
 
             auto opened = open_file(copy_path);
@@ -857,7 +857,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("a record copied inside an extent is not applied") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("copied_record.dfs");
+        const dstd::Path path = temp.file("copied_record.dfs");
 
         auto created = create_file(path);
         auto& writer = *created;
@@ -878,7 +878,7 @@ TEST_SUITE("index store file") {
         REQUIRE(corrupted.size() == append_offset + EXTENT_SIZE);
         corrupt_header(corrupted);
 
-        const dstd::String copy_path = temp.file("copied_record_copy.dfs");
+        const dstd::Path copy_path = temp.file("copied_record_copy.dfs");
         write_file(copy_path, corrupted);
 
         auto opened = open_file(copy_path);
@@ -887,9 +887,9 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("an empty file opens as an empty index with and without close") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String no_close_path = temp.file("empty_no_close.dfs");
+        const dstd::Path no_close_path = temp.file("empty_no_close.dfs");
         auto created = engine::DataFileWriter::create(
-            no_close_path, EXTENT_SIZE, "host", "label");
+            dstd::Path(no_close_path), EXTENT_SIZE, "host", "label");
         REQUIRE(created.has_value());
 
         auto opened_no_close = open_file(no_close_path);
@@ -901,9 +901,9 @@ TEST_SUITE("index store file") {
         CHECK(opened_no_close->index().drops.size() == 0);
         CHECK(opened_no_close->index().extent_refs.size() == 0);
 
-        const dstd::String close_path = temp.file("empty_close.dfs");
+        const dstd::Path close_path = temp.file("empty_close.dfs");
         auto close_created = engine::DataFileWriter::create(
-            close_path, EXTENT_SIZE, "host", "label");
+            dstd::Path(close_path), EXTENT_SIZE, "host", "label");
         REQUIRE(close_created.has_value());
         REQUIRE(close_created->close().has_value());
 
@@ -919,7 +919,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("a header with version 2 opens as unsupported") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("version.dfs");
+        const dstd::Path path = temp.file("version.dfs");
 
         auto created = create_file(path);
         REQUIRE(created->close().has_value());
@@ -932,7 +932,7 @@ TEST_SUITE("index store file") {
         bytes[11] = 0;
         write_file(path, bytes);
 
-        auto opened = engine::DataFileReader::open(path);
+        auto opened = engine::DataFileReader::open(dstd::Path(path));
         REQUIRE_FALSE(opened.has_value());
         CHECK(opened.error().is(dstd::Condition::Unsupported));
     }
@@ -940,7 +940,7 @@ TEST_SUITE("index store file") {
     TEST_CASE(
         "a writer latches its first write error and writes no duplicates") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("latched.dfs");
+        const dstd::Path path = temp.file("latched.dfs");
 
         auto created = create_file(path);
         auto& writer = *created;
@@ -971,7 +971,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("a bad header with a checkpoint still scans the full state") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("checkpoint_bad_header.dfs");
+        const dstd::Path path = temp.file("checkpoint_bad_header.dfs");
 
         auto created = create_file(path);
         auto& writer = *created;
@@ -982,7 +982,7 @@ TEST_SUITE("index store file") {
 
         dstd::Vector<std::uint8_t> corrupted = read_file(path);
         corrupt_header(corrupted);
-        const dstd::String copy_path =
+        const dstd::Path copy_path =
             temp.file("checkpoint_bad_header_copy.dfs");
         write_file(copy_path, corrupted);
 
@@ -993,22 +993,23 @@ TEST_SUITE("index store file") {
     TEST_CASE("garbage and truncated headers open with an error") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
 
-        const dstd::String garbage_path = temp.file("garbage.dfs");
+        const dstd::Path garbage_path = temp.file("garbage.dfs");
         dstd::Vector<std::uint8_t> garbage(store::engine::FILE_HEADER_BYTES * 2,
                                            'g');
         write_file(garbage_path, garbage);
-        auto opened_garbage = engine::DataFileReader::open(garbage_path);
+        auto opened_garbage =
+            engine::DataFileReader::open(dstd::Path(garbage_path));
         REQUIRE_FALSE(opened_garbage.has_value());
         CHECK((opened_garbage.error().is(dstd::Condition::Parse) ||
                opened_garbage.error().is(dstd::Condition::Io)));
 
-        const dstd::String valid_path = temp.file("valid.dfs");
+        const dstd::Path valid_path = temp.file("valid.dfs");
         auto created = create_file(valid_path);
         REQUIRE(created->commit().has_value());
         const dstd::Vector<std::uint8_t> valid = read_file(valid_path);
         REQUIRE(valid.size() > 100);
 
-        const dstd::String short_path = temp.file("short_header.dfs");
+        const dstd::Path short_path = temp.file("short_header.dfs");
         write_file(short_path, dstd::Vector<std::uint8_t>(valid.begin(),
                                                           valid.begin() + 100));
         auto opened_short = engine::DataFileReader::open(short_path);
@@ -1019,7 +1020,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("a zeroed extent passes open and fails the extent crc") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("zero_extent.dfs");
+        const dstd::Path path = temp.file("zero_extent.dfs");
 
         auto created = create_file(path);
         auto& writer = *created;
@@ -1044,7 +1045,7 @@ TEST_SUITE("index store file") {
                 static_cast<std::ptrdiff_t>(extent->offset + extent->length),
             0);
 
-        const dstd::String copy_path = temp.file("zero_extent_copy.dfs");
+        const dstd::Path copy_path = temp.file("zero_extent_copy.dfs");
         write_file(copy_path, corrupted);
 
         auto opened = open_file(copy_path);
@@ -1059,7 +1060,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("a corrupt header falls back to the boundary scan") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("bad_header.dfs");
+        const dstd::Path path = temp.file("bad_header.dfs");
 
         auto created = create_file(path);
         auto& writer = *created;
@@ -1070,7 +1071,7 @@ TEST_SUITE("index store file") {
         dstd::Vector<std::uint8_t> corrupted = read_file(path);
         corrupt_header(corrupted);
 
-        const dstd::String copy_path = temp.file("bad_header_copy.dfs");
+        const dstd::Path copy_path = temp.file("bad_header_copy.dfs");
         write_file(copy_path, corrupted);
 
         auto opened = open_file(copy_path);
@@ -1084,7 +1085,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("a corrupt newest commit uses the previous commit") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("bad_tail.dfs");
+        const dstd::Path path = temp.file("bad_tail.dfs");
 
         auto created = create_file(path);
         auto& writer = *created;
@@ -1098,7 +1099,7 @@ TEST_SUITE("index store file") {
         REQUIRE(tail + 40 <= corrupted.size());
         corrupted[tail + 20] ^= 1;
 
-        const dstd::String copy_path = temp.file("bad_tail_copy.dfs");
+        const dstd::Path copy_path = temp.file("bad_tail_copy.dfs");
         write_file(copy_path, corrupted);
 
         auto opened = open_file(copy_path);
@@ -1109,7 +1110,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("extents without a commit open as an empty index") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("extents_no_commit.dfs");
+        const dstd::Path path = temp.file("extents_no_commit.dfs");
 
         {
             auto created = create_file(path);
@@ -1311,7 +1312,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("a newest record with a forward prev offset falls back cleanly") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("forward_prev.dfs");
+        const dstd::Path path = temp.file("forward_prev.dfs");
 
         auto created = create_file(path);
         auto& writer = *created;
@@ -1348,7 +1349,7 @@ TEST_SUITE("index store file") {
                                                       corrupted, tail_offset)));
         rewrite_header_crc(corrupted);
 
-        const dstd::String copy_path = temp.file("forward_prev_copy.dfs");
+        const dstd::Path copy_path = temp.file("forward_prev_copy.dfs");
         write_file(copy_path, corrupted);
 
         auto opened = open_file(copy_path);
@@ -1357,7 +1358,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("record bit flips recover to the newest intact chain") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("bit_flips.dfs");
+        const dstd::Path path = temp.file("bit_flips.dfs");
 
         auto created = create_file(path);
         auto& writer = *created;
@@ -1376,7 +1377,7 @@ TEST_SUITE("index store file") {
                 REQUIRE(flip_at < original.size());
                 dstd::Vector<std::uint8_t> corrupted = original;
                 corrupted[flip_at] ^= 1;
-                const dstd::String copy_path = temp.file("flip_record.dfs");
+                const dstd::Path copy_path = temp.file("flip_record.dfs");
                 write_file(copy_path, corrupted);
 
                 auto opened = open_file(copy_path);
@@ -1399,7 +1400,7 @@ TEST_SUITE("index store file") {
                 REQUIRE(flip_at < original.size());
                 dstd::Vector<std::uint8_t> corrupted = original;
                 corrupted[flip_at] ^= 1;
-                const dstd::String copy_path = temp.file("flip_extent.dfs");
+                const dstd::Path copy_path = temp.file("flip_extent.dfs");
                 write_file(copy_path, corrupted);
 
                 auto opened = open_file(copy_path);
@@ -1410,7 +1411,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("torn headers still open the newest commit") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("torn_header.dfs");
+        const dstd::Path path = temp.file("torn_header.dfs");
 
         auto created = create_file(path);
         auto& writer = *created;
@@ -1433,7 +1434,7 @@ TEST_SUITE("index store file") {
                         read_u32_le_at(current, stale_crc_at));
         rewrite_header_crc(stale_header);
 
-        const dstd::String stale_path = temp.file("torn_header_stale.dfs");
+        const dstd::Path stale_path = temp.file("torn_header_stale.dfs");
         write_file(stale_path, stale_header);
         auto opened_stale = open_file(stale_path);
         check_index_equal(*opened_stale, prefix_state(expected, 3));
@@ -1444,7 +1445,7 @@ TEST_SUITE("index store file") {
                         read_u32_le_at(current, tail_at + 8U));
         write_u32_le_at(torn, tail_at + 12U,
                         read_u32_le_at(current, tail_at + 12U));
-        const dstd::String torn_path = temp.file("torn_header_new_tail.dfs");
+        const dstd::Path torn_path = temp.file("torn_header_new_tail.dfs");
         write_file(torn_path, torn);
         auto opened_torn = open_file(torn_path);
         check_index_equal(*opened_torn, expected);
@@ -1642,7 +1643,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("segment runs pack into blocks of one copy") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("segment_blocks.dfs");
+        const dstd::Path path = temp.file("segment_blocks.dfs");
         auto created = create_file(path, "host.example", "rank-0");
         auto& writer = *created;
 
@@ -1776,10 +1777,10 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("a space report accounts for every byte of a closed file") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("space.dfs");
+        const dstd::Path path = temp.file("space.dfs");
         constexpr std::size_t SPACE_EXTENT_SIZE = std::size_t{1} << 20;
-        auto created = engine::DataFileWriter::create(path, SPACE_EXTENT_SIZE,
-                                                      "host.example", "rank-0");
+        auto created = engine::DataFileWriter::create(
+            dstd::Path(path), SPACE_EXTENT_SIZE, "host.example", "rank-0");
         REQUIRE(created.has_value());
         auto& writer = *created;
 
@@ -1973,7 +1974,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("a space report reads every leaf of a directory") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("space_leaves.dfs");
+        const dstd::Path path = temp.file("space_leaves.dfs");
         auto created = create_file(path);
         auto& writer = *created;
 
@@ -1993,7 +1994,7 @@ TEST_SUITE("index store file") {
         REQUIRE(top.has_value());
         CHECK(top->size() == 2);
 
-        auto report = store::engine::space_report(path);
+        auto report = store::engine::space_report(dstd::Path(path));
         REQUIRE(report.has_value());
         const store::engine::SpaceReport& space = *report;
         CHECK(space.file_bytes == dstd::fs::file_size(path).value());
@@ -2017,7 +2018,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("a space report refuses a file that is not closed") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("space_open.dfs");
+        const dstd::Path path = temp.file("space_open.dfs");
         auto created = create_file(path);
         auto& writer = *created;
         const SegmentData segment = make_segment(1, 2);
@@ -2030,14 +2031,14 @@ TEST_SUITE("index store file") {
         writer.add(make_extent_ref(*extent, segment, 1));
         REQUIRE(writer.commit().has_value());
 
-        auto report = store::engine::space_report(path);
+        auto report = store::engine::space_report(dstd::Path(path));
         REQUIRE_FALSE(report.has_value());
         CHECK(report.error().is(dstd::Condition::Parse));
     }
 
     TEST_CASE("direct reads return the bytes of cached reads") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("direct.dfs");
+        const dstd::Path path = temp.file("direct.dfs");
         auto created = create_file(path);
         engine::FileIndex expected;
         dstd::Vector<engine::ExtentRef> extents;
@@ -2114,7 +2115,7 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("a file still written reads through the page cache") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("live.dfs");
+        const dstd::Path path = temp.file("live.dfs");
         auto created = create_file(path);
         engine::FileIndex expected;
         dstd::Vector<engine::ExtentRef> extents;
@@ -2136,14 +2137,14 @@ TEST_SUITE("index store file") {
 
     TEST_CASE("a direct reads value that is not a number is refused") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::String path = temp.file("refused.dfs");
+        const dstd::Path path = temp.file("refused.dfs");
         auto created = create_file(path);
         engine::FileIndex expected;
         add_five_commit(*created, expected, 1, nullptr);
         REQUIRE(created->close().has_value());
 
         DirectReadsEnv direct("yes");
-        auto reader = engine::DataFileReader::open(path);
+        auto reader = engine::DataFileReader::open(dstd::Path(path));
         REQUIRE_FALSE(reader.has_value());
         CHECK(reader.error().is(dstd::Condition::InvalidArgument));
     }

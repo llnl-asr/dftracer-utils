@@ -39,7 +39,7 @@ dstd::Result<void> overlay_selector(const Value& root, dstd::StringView key,
 
 }  // namespace
 
-dstd::Result<void> load_event_map(dstd::StringView path,
+dstd::Result<void> load_event_map(dstd::PathView path,
                                   TraceLoaderOptions& options) {
     auto text = dstd::fs::read_file(path);
     if (!text) return text.error();

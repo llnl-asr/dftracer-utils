@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
@@ -82,13 +83,13 @@ class Dir {
     Dir(const Dir&) = delete;
     Dir& operator=(const Dir&) = delete;
     /// Path of run file `id` within this directory.
-    dstd::String run_path(int id) const;
+    dstd::Path run_path(int id) const;
     /// A run id no other caller of this directory has taken. Thread-safe.
     int next_run();
     common::SpillCharge& charge() const noexcept { return dir_.charge(); }
     /// Delete the file `path` in this directory and release its bytes from
     /// the charge.
-    void remove_run(dstd::CStringView path) const noexcept;
+    void remove_run(dstd::PathView path) const noexcept;
 
    private:
     common::ScopedSpillSubdir dir_;
@@ -141,13 +142,13 @@ class HashPartitions {
                              std::int64_t rows);
     /// Flushes and closes every partition's file.
     dstd::Result<void> close();
-    const dstd::String& path(std::size_t p) const { return paths_[p]; }
+    dstd::PathView path(std::size_t p) const { return paths_[p]; }
     std::uint64_t bytes(std::size_t p) const { return bytes_[p]; }
     std::int64_t rows(std::size_t p) const { return rows_[p]; }
 
    private:
     explicit HashPartitions(std::size_t parts);
-    dstd::Vector<dstd::String> paths_;
+    dstd::Vector<dstd::Path> paths_;
     dstd::Vector<Writer> writers_;
     dstd::Vector<std::uint64_t> bytes_;
     dstd::Vector<std::int64_t> rows_;
@@ -257,7 +258,7 @@ class Spool {
     dstd::Vector<Morsel> mem_;
     dstd::Vector<std::uint64_t> offsets_;  // where each spilled morsel starts
     dstd::SharedPtr<Dir> dir_;
-    dstd::String run_;
+    dstd::Path run_;
     dstd::UniquePtr<Writer> writer_;
 };
 

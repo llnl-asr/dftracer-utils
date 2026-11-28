@@ -18,6 +18,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -493,7 +494,7 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
         if (!built.has_value()) co_return false;
 
         bool any = false;
-        dstd::Map<dstd::String, dftracer::utils::trace::index::Snapshot>
+        dstd::Map<dstd::Path, dftracer::utils::trace::index::Snapshot>
             snapshots;
         for (const ViewFile& f : files_) {
             // One snapshot per index for the whole call. A failed open leaves
@@ -510,8 +511,8 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
             }
             // GCC 12 destroys a temporary built inside co_await twice.
             trace::index::plan::PruneRequest prune_req{
-                .index_path = dstd::String(dstd::StringView(f.index_path)),
-                .file_path = dstd::String(dstd::StringView(f.file_path)),
+                .index_path = f.index_path,
+                .file_path = f.file_path,
                 .query = &built.value(),
                 .snapshot = snapshot,
                 .metadata = metadata_rows_
@@ -865,9 +866,9 @@ dstd::Optional<dstd::String> ViewSource::batch_key() const {
         return dstd::nullopt;
     dstd::String key;
     for (const ViewFile& f : p.files) {
-        key += f.file_path;
+        key += f.file_path.str();
         key += '\0';
-        key += f.index_path;
+        key += f.index_path.str();
         key += '\0';
         key += dstd::to_string(f.pinned_c_end);
         key += '\0';
@@ -879,9 +880,12 @@ dstd::Optional<dstd::String> ViewSource::batch_key() const {
                dstd::to_string(p.time_range->second);
     key += '\0';
     key += dstd::to_string(p.time_scale) + '\0' +
-           dstd::to_string(static_cast<int>(p.all_records)) + '\0' +
-           p.rollup_root + '\0' + p.views_root + '\0' +
-           dstd::to_string(p.memory_budget);
+           dstd::to_string(static_cast<int>(p.all_records)) + '\0';
+    key += p.rollup_root.str();
+    key += '\0';
+    key += p.views_root.str();
+    key += '\0';
+    key += dstd::to_string(p.memory_budget);
     return dstd::String(key);
 }
 

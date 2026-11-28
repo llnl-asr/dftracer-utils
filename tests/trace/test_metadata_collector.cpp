@@ -26,9 +26,8 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::trace;
 
 // Helper to create a test trace file
-static dstd::String create_test_trace_file(dstd::CStringView dir,
-                                           int event_count) {
-    dstd::String file_path = dstd::String(dir) + "/test.trace.gz";
+static dstd::Path create_test_trace_file(dstd::PathView dir, int event_count) {
+    dstd::Path file_path = dir / "test.trace.gz";
     dftu_utils_test::TextOut ofs;
 
     const char* io_names[] = {"pread", "pwrite", "read",
@@ -58,28 +57,27 @@ static auto collect_metadata(MetadataCollectorUtilityInput input) {
     return dftu_utils_test::ok(collector(input).get());
 }
 
-static MetadataCollectorUtilityInput hashed_input(dstd::StringView trace_file) {
-    return MetadataCollectorUtilityInput::from_file(dstd::String(trace_file))
+static MetadataCollectorUtilityInput hashed_input(dstd::PathView trace_file) {
+    return MetadataCollectorUtilityInput::from_file(dstd::Path(trace_file))
         .with_compute_hash(true);
 }
 
 TEST_SUITE("MetadataCollector") {
     TEST_CASE("MetadataCollector - Collect from a gzip trace file") {
         // Create temp directory
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_metadata_collector")
-                .str());
+        dstd::Path test_dir =
+            dftu_utils_test::make_unique_test_path("test_metadata_collector");
         REQUIRE(dstd::fs::create_directories(test_dir).has_value());
 
         SUBCASE("Small trace file") {
             // Create a test trace file with 10 events
-            dstd::String trace_file = create_test_trace_file(test_dir, 10);
+            dstd::Path trace_file = create_test_trace_file(test_dir, 10);
 
             auto output = collect_metadata(hashed_input(trace_file));
 
             // Verify output
             CHECK(output.success == true);
-            CHECK(dstd::String(output.file_path) == trace_file);
+            CHECK(output.file_path == trace_file);
             CHECK(output.valid_events == 10);
             CHECK(output.end_line >= 9);  // Should have at least 10 lines (0-9)
             CHECK(output.size_mb > 0);
@@ -88,7 +86,7 @@ TEST_SUITE("MetadataCollector") {
 
         SUBCASE("Large trace file with checkpoint") {
             // Create larger trace file
-            dstd::String trace_file = create_test_trace_file(test_dir, 1000);
+            dstd::Path trace_file = create_test_trace_file(test_dir, 1000);
 
             // Small checkpoint size
             auto output = collect_metadata(hashed_input(trace_file)
@@ -102,17 +100,16 @@ TEST_SUITE("MetadataCollector") {
         }
 
         SUBCASE("Extended metadata fields") {
-            const dstd::String own_dir = dstd::String(
-                dftu_utils_test::make_unique_test_path("metadata_no_index")
-                    .str());
+            const dstd::Path own_dir =
+                dftu_utils_test::make_unique_test_path("metadata_no_index");
             REQUIRE(dstd::fs::create_directories(own_dir).has_value());
-            dstd::String trace_file = create_test_trace_file(own_dir, 100);
+            dstd::Path trace_file = create_test_trace_file(own_dir, 100);
 
             auto output = collect_metadata(hashed_input(trace_file));
 
             // Verify extended metadata fields
             CHECK(output.success == true);
-            CHECK(dstd::String(output.file_path) == trace_file);
+            CHECK(output.file_path == trace_file);
             CHECK(output.valid_events == 100);
 
             // Collecting metadata for a gzip trace builds its index.
@@ -131,21 +128,19 @@ TEST_SUITE("MetadataCollector") {
 
     TEST_CASE("MetadataCollector - Extended fields for compressed files") {
         // Create temp directory
-        dstd::String test_dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_metadata_compressed")
-                .str());
+        dstd::Path test_dir =
+            dftu_utils_test::make_unique_test_path("test_metadata_compressed");
         REQUIRE(dstd::fs::create_directories(test_dir).has_value());
 
         SUBCASE("Compressed file with index - extended metadata") {
-            dstd::String gz_file = create_test_trace_file(test_dir, 50);
+            dstd::Path gz_file = create_test_trace_file(test_dir, 50);
             REQUIRE(dstd::fs::exists(gz_file).value());
 
             // Create input with index
-            dstd::String index_path =
-                dstd::String(internal::determine_index_path(gz_file, ""));
+            dstd::Path index_path = internal::determine_index_path(gz_file);
             auto input =
-                MetadataCollectorUtilityInput::from_file(dstd::String(gz_file))
-                    .with_index(dstd::String(index_path))
+                MetadataCollectorUtilityInput::from_file(dstd::Path(gz_file))
+                    .with_index(index_path)
                     .with_checkpoint_size(1024 * 1024)  // 1MB
                     .with_force_rebuild(true)
                     .with_compute_hash(true);
@@ -156,14 +151,14 @@ TEST_SUITE("MetadataCollector") {
 
             // Verify basic fields
             CHECK(output.success == true);
-            CHECK(dstd::String(output.file_path) == gz_file);
+            CHECK(output.file_path == gz_file);
             CHECK(output.valid_events > 0);
 
             // Verify extended fields for compressed files
             CHECK(output.format == common::ArchiveFormat::Gzip);
             CHECK(output.has_index == true);
             CHECK(output.index_valid == true);
-            CHECK(dstd::String(output.index_path) == index_path);
+            CHECK(output.index_path == index_path);
             CHECK(output.compressed_size > 0);
             CHECK(output.uncompressed_size > 0);
             CHECK(output.compressed_size <
@@ -177,16 +172,15 @@ TEST_SUITE("MetadataCollector") {
         }
 
         SUBCASE("Reuse existing index") {
-            dstd::String gz_file = create_test_trace_file(test_dir, 25);
+            dstd::Path gz_file = create_test_trace_file(test_dir, 25);
 
-            dstd::String index_path =
-                dstd::String(internal::determine_index_path(gz_file, ""));
+            dstd::Path index_path = internal::determine_index_path(gz_file);
 
             // First run - build index
             {
                 auto input = MetadataCollectorUtilityInput::from_file(
-                                 dstd::String(gz_file))
-                                 .with_index(dstd::String(index_path))
+                                 dstd::Path(gz_file))
+                                 .with_index(index_path)
                                  .with_force_rebuild(true)
                                  .with_compute_hash(true);
 
@@ -202,8 +196,8 @@ TEST_SUITE("MetadataCollector") {
             // Second run - reuse index (no force rebuild)
             {
                 auto input = MetadataCollectorUtilityInput::from_file(
-                                 dstd::String(gz_file))
-                                 .with_index(dstd::String(index_path))
+                                 dstd::Path(gz_file))
+                                 .with_index(index_path)
                                  .with_force_rebuild(false)
                                  .with_compute_hash(true);
 
@@ -224,17 +218,15 @@ TEST_SUITE("MetadataCollector") {
 
     TEST_CASE(
         "MetadataCollector - force rebuild keeps the other index entries") {
-        const dstd::String dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("metadata_keep_entries")
-                .str());
+        const dstd::Path dir =
+            dftu_utils_test::make_unique_test_path("metadata_keep_entries");
         REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String gz_file = create_test_trace_file(dir, 25);
-        const dstd::String root =
-            dstd::String(internal::determine_index_path(gz_file, ""));
+        const dstd::Path gz_file = create_test_trace_file(dir, 25);
+        const dstd::Path root = internal::determine_index_path(gz_file);
 
         auto first =
-            MetadataCollectorUtilityInput::from_file(dstd::String(gz_file))
-                .with_index(dstd::String(root))
+            MetadataCollectorUtilityInput::from_file(dstd::Path(gz_file))
+                .with_index(root)
                 .with_force_rebuild(true);
         MetadataCollectorUtility collector;
         REQUIRE(dftu_utils_test::ok(collector(first).get()).success);
@@ -251,8 +243,8 @@ TEST_SUITE("MetadataCollector") {
             << "s";
 
         auto second =
-            MetadataCollectorUtilityInput::from_file(dstd::String(gz_file))
-                .with_index(dstd::String(root))
+            MetadataCollectorUtilityInput::from_file(dstd::Path(gz_file))
+                .with_index(root)
                 .with_force_rebuild(true);
         const auto output = dftu_utils_test::ok(collector(second).get());
         CHECK(output.success);
@@ -270,7 +262,7 @@ TEST_SUITE("MetadataCollector") {
     TEST_CASE("MetadataCollector - Invalid inputs") {
         SUBCASE("Non-existent file") {
             auto input = MetadataCollectorUtilityInput::from_file(
-                "/non/existent/file.trace");
+                dstd::Path("/non/existent/file.trace"));
 
             MetadataCollectorUtility collector;
             MetadataCollectorUtilityOutput output;
@@ -282,23 +274,21 @@ TEST_SUITE("MetadataCollector") {
         }
 
         SUBCASE("Empty trace file") {
-            dstd::String test_dir = dstd::String(
-                dftu_utils_test::make_unique_test_path("test_metadata_empty")
-                    .str());
+            dstd::Path test_dir =
+                dftu_utils_test::make_unique_test_path("test_metadata_empty");
             REQUIRE(dstd::fs::create_directories(test_dir).has_value());
 
-            dstd::String empty_file = test_dir + "/empty.trace";
+            dstd::Path empty_file = dstd::PathView(test_dir) / "empty.trace";
             dftu_utils_test::FileOut ofs(empty_file);
             ofs.close();
 
-            auto input = MetadataCollectorUtilityInput::from_file(
-                dstd::String(empty_file));
+            auto input = MetadataCollectorUtilityInput::from_file(empty_file);
 
             MetadataCollectorUtility collector;
             auto output = dftu_utils_test::ok(collector(input).get());
 
             // Empty file should still succeed but with 0 events
-            CHECK(dstd::String(output.file_path) == empty_file);
+            CHECK(output.file_path == empty_file.str());
             CHECK(output.valid_events == 0);
             CHECK(output.size_mb == 0);
 
@@ -311,31 +301,32 @@ TEST_SUITE("MetadataCollectorRoot") {
     TEST_CASE(
         "fresh files of one root are checked alongside a reader, and a "
         "build waits for readers") {
-        const dstd::String dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("test_metadata_root").str());
+        const dstd::Path dir =
+            dftu_utils_test::make_unique_test_path("test_metadata_root");
         REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String index_path = dir + "/root.dftindex";
+        const dstd::Path index_path = dstd::PathView(dir) / "root.dftindex";
         constexpr int FILES = 8;
 
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         for (int i = 0; i < FILES; ++i) {
-            const dstd::String sub = dir + "/f" + dstd::to_string(i);
+            const dstd::Path sub =
+                dstd::PathView(dir) / (dstd::String("f") + dstd::to_string(i));
             REQUIRE(dstd::fs::create_directories(sub).has_value());
             files.push_back(create_test_trace_file(sub, 20 + i));
         }
-        auto collect = [&](dstd::CStringView file) {
+        auto collect = [&](dstd::PathView file) {
             MetadataCollectorUtility collector;
             return collector(MetadataCollectorUtilityInput::from_file(
-                                 dstd::String(file))
-                                 .with_index(dstd::String(index_path)))
+                                 dstd::Path(file))
+                                 .with_index(index_path))
                 .get();
         };
         for (const auto& file : files)
             REQUIRE(dftu_utils_test::ok(collect(file)).success);
 
         // The collector keys the root by its normalized path.
-        auto root = internal::index_root(dstd::String(
-            dstd::String(trace::index::normalize_index_root(index_path))));
+        auto root = internal::index_root(
+            trace::index::normalize_index_root(index_path.str()));
         // Forget what this process saw, so each check reads the index.
         {
             std::lock_guard<std::mutex> lock(root->current_mutex);
@@ -353,9 +344,9 @@ TEST_SUITE("MetadataCollectorRoot") {
             CHECK(out.line_count == static_cast<std::size_t>(20 + i));
         }
 
-        const dstd::String sub = dir + "/new";
+        const dstd::Path sub = dstd::PathView(dir) / "new";
         REQUIRE(dstd::fs::create_directories(sub).has_value());
-        const dstd::String fresh = create_test_trace_file(sub, 7);
+        const dstd::Path fresh = create_test_trace_file(sub, 7);
         auto build = std::async(std::launch::async, collect, fresh);
         CHECK(build.wait_for(std::chrono::milliseconds(300)) ==
               std::future_status::timeout);

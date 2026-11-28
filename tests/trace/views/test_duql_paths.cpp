@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -83,9 +84,9 @@ const dstd::Vector<Case>& cases() {
     return c;
 }
 
-dstd::String write_indexed_trace(TestEnvironment& env, dstd::StringView stem,
-                                 dstd::Span<const char* const> events) {
-    const dstd::String plain = env.dir() + "/" + dstd::String(stem) + ".pfw";
+dstd::Path write_indexed_trace(TestEnvironment& env, dstd::StringView stem,
+                               dstd::Span<const char* const> events) {
+    const dstd::Path plain = env.dir() / (dstd::String(stem) + ".pfw");
     {
         dftu_utils_test::FileOut out(plain);
         int ts = 1000;
@@ -97,7 +98,7 @@ dstd::String write_indexed_trace(TestEnvironment& env, dstd::StringView stem,
             ts += 100;
         }
     }
-    const dstd::String gz = test_view_common::gzip_pfw_and_index(plain);
+    const dstd::Path gz = test_view_common::gzip_pfw_and_index(plain.str());
     return gz;
 }
 
@@ -118,7 +119,7 @@ Names names_of(const dataframe::DataFrame& df) {
     return out;
 }
 
-View filtered_view_of(dstd::CStringView gz, dstd::StringView filter) {
+View filtered_view_of(dstd::PathView gz, dstd::StringView filter) {
     return view_of(gz).duql(filter);
 }
 
@@ -144,7 +145,7 @@ coro::CoroTask<Names> reader_json(
     co_return out;
 }
 
-void check_sink_and_reader(dstd::CStringView gz, trace::reader::TraceReader& tr,
+void check_sink_and_reader(dstd::PathView gz, trace::reader::TraceReader& tr,
                            dstd::StringView filter, const Names& expected) {
     StringSink sink;
     run(filtered_view_of(gz, filter).sink_json(sink));
@@ -196,9 +197,9 @@ dataframe::DataFrame frame_of(bool numeric_x) {
 TEST_SUITE("duql paths") {
     TEST_CASE("every path selects the records the three-valued rule keeps") {
         TestEnvironment env(10);
-        const dstd::String gz = write_indexed_trace(env, "paths", EVENTS);
-        trace::reader::TraceReader tr({.file_path = dstd::String(gz),
-                                       .index_dir = dstd::String(env.dir())});
+        const dstd::Path gz = write_indexed_trace(env, "paths", EVENTS);
+        trace::reader::TraceReader tr(
+            {.file_path = gz, .index_dir = env.dir()});
         REQUIRE(tr.has_index());
 
         for (const auto& c : cases()) {
@@ -272,9 +273,9 @@ TEST_SUITE("duql paths") {
         };
 
         TestEnvironment env(10);
-        const dstd::String gz = write_indexed_trace(env, "exprs", RECORDS);
-        trace::reader::TraceReader tr({.file_path = dstd::String(gz),
-                                       .index_dir = dstd::String(env.dir())});
+        const dstd::Path gz = write_indexed_trace(env, "exprs", RECORDS);
+        trace::reader::TraceReader tr(
+            {.file_path = gz, .index_dir = env.dir()});
         REQUIRE(tr.has_index());
 
         dataframe::DataFrame frame;
@@ -308,13 +309,13 @@ TEST_SUITE("duql paths") {
 
     TEST_CASE("exists() keeps a file whose only value is an empty array") {
         TestEnvironment env(10);
-        const dstd::String plain = env.dir() + "/empty.pfw";
+        const dstd::Path plain = env.dir() / "empty.pfw";
         {
             dftu_utils_test::FileOut out(plain);
             out << R"({"ph":1,"pid":1,"tid":1,"ts":1,"dur":1,"name":"e","args":{"tags":[]}})"
                 << "\n";
         }
-        const dstd::String gz = test_view_common::gzip_pfw_and_index(plain);
+        const dstd::Path gz = test_view_common::gzip_pfw_and_index(plain.str());
         CHECK(names_of(run(filtered_view_of(gz, "exists(tags)").collect())) ==
               Names{"e"});
         CHECK(run(filtered_view_of(gz, "exists(nothing_here)").collect())

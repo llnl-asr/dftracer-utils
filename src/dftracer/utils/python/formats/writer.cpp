@@ -219,11 +219,11 @@ int Writer_init(PyObject *py_self, PyObject *args, PyObject *kwds) {
         Py_DECREF(fs);
         return -1;
     }
-    dstd::String path(chars, static_cast<std::size_t>(size));
+    dstd::Path path{dstd::StringView(chars, static_cast<std::size_t>(size))};
     Py_DECREF(fs);
     bool compress = false;
     if (compress_arg == Py_None) {
-        compress = dstd::StringView(path).ends_with(".gz");
+        compress = path.str().ends_with(".gz");
     } else {
         const int truth = PyObject_IsTrue(compress_arg);
         if (truth < 0) return -1;

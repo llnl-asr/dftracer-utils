@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -27,14 +28,12 @@ constexpr int RECORDS = 3000;
 // and p75, c with a scalar `meta` one segment short of the pattern) and an
 // array of 12 positions. a.p50 climbs with the record, so only the last
 // chunks hold a value above 92.
-dstd::String write_counters(TestEnvironment& env, dstd::CStringView dir = "",
-                            bool build = true) {
-    if (!dir.empty())
-        dstd::fs::create_directories(env.dir() + "/" + dstd::String(dir))
-            .has_value();
-    const dstd::String plain = env.dir() + "/" +
-                               (dir.empty() ? "" : dstd::String(dir) + "/") +
-                               "counters.ndjson";
+dstd::Path write_counters(TestEnvironment& env, dstd::PathView dir = "",
+                          bool build = true) {
+    if (!dir.empty()) dstd::fs::create_directories(env.dir() / dir).has_value();
+    dstd::Path plain = env.dir();
+    if (!dir.empty()) plain /= dir;
+    plain /= "counters.ndjson";
     {
         dftu_utils_test::FileOut out(plain);
         for (int i = 0; i < RECORDS; ++i) {
@@ -47,14 +46,14 @@ dstd::String write_counters(TestEnvironment& env, dstd::CStringView dir = "",
             out << "]}}\n";
         }
     }
-    const dstd::String gz = plain + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
     REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
                                                                16 * 1024));
     dstd::fs::remove(plain).discard();
     if (build)
         dftu_utils_test::ok(
             dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}))
+                                    {dstd::String(gz.str())}))
                 .build());
     return gz;
 }
@@ -160,10 +159,11 @@ TEST_SUITE("DuqlWildcards") {
 
     TEST_CASE("a wildcard on a missing trace file reports the failed scan") {
         TestEnvironment env(10);
-        const dstd::String gz = env.dir() + "/absent.ndjson.gz";
+        const dstd::Path gz = env.dir() / "absent.ndjson.gz";
         const auto v = view_of(gz);
         const dstd::String e = error_of(v, "select args.counters.*.p50");
-        CHECK(e.find("metadata read failed for " + gz) != dstd::String::npos);
+        CHECK(e.find("metadata read failed for " + dstd::String(gz.str())) !=
+              dstd::String::npos);
         CHECK(e.find("cannot stat") != dstd::String::npos);
     }
 
@@ -193,14 +193,14 @@ TEST_SUITE("DuqlWildcards") {
 
     TEST_CASE("a wildcard on a trace with no catalog builds it first") {
         TestEnvironment env(10);
-        const dstd::String plain = env.dir() + "/first.ndjson";
+        const dstd::Path plain = env.dir() / "first.ndjson";
         {
             dftu_utils_test::FileOut out(plain);
             for (int i = 0; i < 300; ++i)
                 out << R"({"name":"e","args":{"counters":{"a":{"p50":)" << i
                     << R"(},"b":{"p50":)" << i % 5 << "}}}}\n";
         }
-        const dstd::String gz = plain + ".gz";
+        const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
         REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
                                                                    2048));
         const View v = view_of(gz);
@@ -247,12 +247,9 @@ TEST_SUITE("DuqlWildcards") {
 
     TEST_CASE("a pattern on a fresh genesis trace builds the catalog") {
         TestEnvironment env(10);
-        const auto mk = [&](dstd::CStringView dir, bool build) {
-            REQUIRE(dstd::fs::create_directories(env.dir() + "/" +
-                                                 dstd::String(dir))
-                        .has_value());
-            const dstd::String plain =
-                env.dir() + "/" + dstd::String(dir) + "/g.ndjson";
+        const auto mk = [&](dstd::PathView dir, bool build) {
+            REQUIRE(dstd::fs::create_directories(env.dir() / dir).has_value());
+            const dstd::Path plain = env.dir() / dir / "g.ndjson";
             {
                 dftu_utils_test::FileOut out(plain);
                 for (int i = 0; i < 600; ++i)
@@ -260,7 +257,7 @@ TEST_SUITE("DuqlWildcards") {
                         << R"(,"v":{"p50":)" << i / 30 << R"(,"p99":)"
                         << i / 30 + 5 << R"(},"count":)" << i % 7 << "}\n";
             }
-            const dstd::String gz = plain + ".gz";
+            const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
             REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(
                 plain, gz, 2048));
             dstd::fs::remove(plain).discard();
@@ -268,7 +265,7 @@ TEST_SUITE("DuqlWildcards") {
                 dftu_utils_test::ok(
                     dftu_utils_test::ok(
                         dftracer::utils::trace::index::Indexer::open(
-                            {dstd::String(dstd::StringView(gz))}))
+                            {dstd::String(gz.str())}))
                         .build());
             return view_of(gz);
         };

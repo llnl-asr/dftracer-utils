@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -44,7 +45,7 @@ struct PluginHandle {
 // Host-owned trace writer handed to the plugin as an opaque dftu_trace_writer*.
 // trace_close compresses `buffer` into gzip members as a re-indexable .pfw.gz.
 struct PluginTraceWriter {
-    dstd::String path;
+    dstd::Path path;
     dstd::String buffer;
     std::uint64_t next_id = 0;
 };
@@ -289,7 +290,7 @@ class PluginFold : public trace::views::detail::Fold {
         }
         return nullptr;
     }
-    ::dftu_trace_writer* make_trace_writer(dstd::String path);
+    ::dftu_trace_writer* make_trace_writer(dstd::Path path);
     dstd::Result<void> close_trace_writer(::dftu_trace_writer* w);
 
     /// The store of the scan's index root (dftu.svc.store), opened on the
@@ -299,7 +300,7 @@ class PluginFold : public trace::views::detail::Fold {
     /// names the same one, since the store state is shared per directory, and a
     /// handle the host made carries it so another directory's fold can refuse
     /// it.
-    const dstd::String& store_identity();
+    dstd::PathView store_identity() const { return store_dir_; }
     /// Flushes the plugin's store once, from finalize, so a reader in another
     /// process sees what the fold committed; the error is the run's. A slice
     /// that used the store left its handle behind, so the master opens the
@@ -310,20 +311,21 @@ class PluginFold : public trace::views::detail::Fold {
     /// a conflict the store call reports, since one store serves one root.
     /// Units of one root may name its directory or a file inside it, so the two
     /// index paths are compared by the store directory they resolve to.
-    void note_index_path(dstd::StringView index_path) {
-        if (index_path.empty() || index_path == last_index_path_) return;
-        last_index_path_ = dstd::String(index_path);
-        const dstd::String dir = trace::index::store_of(index_path);
+    void note_index_path(dstd::PathView index_path) {
+        if (index_path.empty() || index_path.str() == last_index_path_.str())
+            return;
+        last_index_path_ = dstd::Path(index_path);
+        dstd::Path dir = trace::index::store_of(index_path);
         if (dir.empty()) return;
         if (store_dir_.empty()) {
-            store_root_ = dstd::String(index_path);
-            store_dir_ = dir;
+            store_root_ = dstd::Path(index_path);
+            store_dir_ = std::move(dir);
             return;
         }
         if (store_dir_ == dir) return;
         if (store_conflict_.empty()) {
-            store_conflict_ = dstd::String(index_path);
-            store_conflict_dir_ = dir;
+            store_conflict_ = dstd::Path(index_path);
+            store_conflict_dir_ = std::move(dir);
         }
     }
 
@@ -332,17 +334,17 @@ class PluginFold : public trace::views::detail::Fold {
     void take_store_notes(const PluginFold& other) {
         if (!other.store_dir_.empty()) {
             if (store_dir_.empty()) {
-                store_root_ = dstd::String(other.store_root_);
-                store_dir_ = dstd::String(other.store_dir_);
-            } else if (store_dir_ != other.store_dir_ &&
+                store_root_ = other.store_root_;
+                store_dir_ = other.store_dir_;
+            } else if (!(store_dir_ == other.store_dir_) &&
                        store_conflict_.empty()) {
-                store_conflict_ = dstd::String(other.store_root_);
-                store_conflict_dir_ = dstd::String(other.store_dir_);
+                store_conflict_ = other.store_root_;
+                store_conflict_dir_ = other.store_dir_;
             }
         }
         if (store_conflict_.empty() && !other.store_conflict_.empty()) {
-            store_conflict_ = dstd::String(other.store_conflict_);
-            store_conflict_dir_ = dstd::String(other.store_conflict_dir_);
+            store_conflict_ = other.store_conflict_;
+            store_conflict_dir_ = other.store_conflict_dir_;
         }
         if (other.store_used_) store_used_ = true;
     }
@@ -452,13 +454,13 @@ class PluginFold : public trace::views::detail::Fold {
     // the store dftu.svc.store lends, that root's store directory, and the
     // handle once opened. `store_used_` records that this fold or a slice it
     // merged handed the store out, so finalize flushes the shared writer.
-    dstd::String store_root_;
-    dstd::String store_conflict_;
-    dstd::String store_dir_;
-    dstd::String store_conflict_dir_;
+    dstd::Path store_root_;
+    dstd::Path store_conflict_;
+    dstd::Path store_dir_;
+    dstd::Path store_conflict_dir_;
     /// The index path note_index_path saw last, so a batch of the same unit
     /// skips resolving its store directory again.
-    dstd::String last_index_path_;
+    dstd::Path last_index_path_;
     bool store_used_ = false;
     ::dftu_store_t* store_ = nullptr;
 };

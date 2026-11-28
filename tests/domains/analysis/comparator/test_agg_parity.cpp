@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -53,23 +54,23 @@ constexpr std::uint64_t SPAN_US = 12000000ULL;
 constexpr std::uint64_t ONE_SECOND_US = 1000000ULL;
 constexpr std::uint64_t FIVE_SECONDS_US = 5000000ULL;
 
-dstd::String read_text(dstd::StringView path) {
+dstd::String read_text(dstd::PathView path) {
     return dftu_utils_test::read_text(path);
 }
 
 // Writes the reference when recording and returns "", else returns the
 // reference text (a failure when the file is missing).
-dstd::String reference(dstd::CStringView file, dstd::StringView produced) {
+dstd::String reference(dstd::PathView file, dstd::StringView produced) {
     if (const auto dir = common::Env::get(RECORD_ENV)) {
         REQUIRE(dstd::fs::create_directories(*dir).has_value());
-        dftu_utils_test::FileOut ofs(dstd::String(*dir) + "/" + file.c_str());
+        dftu_utils_test::FileOut ofs(dstd::PathView(*dir) / file.str());
         ofs << produced;
         return dstd::String();
     }
-    const dstd::String path =
-        dstd::String(DFTRACER_UTILS_AGG_PARITY_DATA_DIR) + "/" + file.c_str();
-    dstd::String text = read_text(path);
-    INFO("missing reference " << path);
+    const dstd::Path path =
+        dstd::PathView(DFTRACER_UTILS_AGG_PARITY_DATA_DIR) / file.str();
+    dstd::String text = read_text(path.str());
+    INFO("missing reference " << path.str());
     REQUIRE(!text.empty());
     return text;
 }
@@ -89,10 +90,11 @@ enum class Kind { Read, Write, Open, Close, Fwrite, Step, Fetch };
 
 // The variant changes durations, sizes and one event name so the comparator
 // report has differences in every direction.
-dstd::String write_trace(dstd::StringView dir, int file, std::uint64_t seed,
-                         bool variant) {
-    const dstd::String pfw =
-        dstd::String(dir) + "/rank_" + dstd::to_string(file) + ".pfw";
+dstd::Path write_trace(dstd::PathView dir, int file, std::uint64_t seed,
+                       bool variant) {
+    const dstd::Path pfw =
+        dstd::PathView(dir) /
+        (dstd::String("rank_") + dstd::to_string(file) + ".pfw");
     {
         dftu_utils_test::FileOut ofs(pfw);
         Rng rng(seed * 1000 + static_cast<std::uint64_t>(file));
@@ -183,18 +185,19 @@ dstd::String write_trace(dstd::StringView dir, int file, std::uint64_t seed,
         }
         ofs << "]\n";
     }
-    const dstd::String gz = pfw + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
     REQUIRE(dftu_utils_test::compress_file_to_gzip(pfw, gz));
     dstd::fs::remove(pfw).discard();
     return gz;
 }
 
 // A seeded jitter keeps the fitted distributions from being degenerate.
-void write_dlio_traces(dstd::StringView dir) {
+void write_dlio_traces(dstd::PathView dir) {
     REQUIRE(dstd::fs::create_directories(dir).has_value());
     for (int file = 0; file < 2; ++file) {
-        const dstd::String pfw =
-            dstd::String(dir) + "/dlio_" + dstd::to_string(file) + ".pfw";
+        const dstd::Path pfw =
+            dstd::PathView(dir) /
+            (dstd::String("dlio_") + dstd::to_string(file) + ".pfw");
         {
             dftu_utils_test::FileOut ofs(pfw);
             Rng rng(77 + static_cast<std::uint64_t>(file));
@@ -231,7 +234,8 @@ void write_dlio_traces(dstd::StringView dir) {
             }
             ofs << "]\n";
         }
-        REQUIRE(dftu_utils_test::compress_file_to_gzip(pfw, pfw + ".gz"));
+        REQUIRE(dftu_utils_test::compress_file_to_gzip(
+            pfw, dstd::String(pfw.str()) + ".gz"));
         dstd::fs::remove(pfw).discard();
     }
 }
@@ -241,12 +245,12 @@ struct Fixtures {
     dstd::String baseline_dir;
     dstd::String variant_dir;
     dstd::String dlio_dir;
-    dstd::Vector<dstd::String> baseline_files;
+    dstd::Vector<dstd::Path> baseline_files;
 
     Fixtures() {
-        baseline_dir = root.str() + "/baseline";
-        variant_dir = root.str() + "/variant";
-        dlio_dir = root.str() + "/dlio";
+        baseline_dir = (dstd::PathView(root.path()) / "baseline").str();
+        variant_dir = (dstd::PathView(root.path()) / "variant").str();
+        dlio_dir = (dstd::PathView(root.path()) / "dlio").str();
         REQUIRE(dstd::fs::create_directories(baseline_dir).has_value());
         REQUIRE(dstd::fs::create_directories(variant_dir).has_value());
         for (int f = 0; f < FILES_PER_SET; ++f) {
@@ -576,10 +580,9 @@ dstd::Vector<ViewQuery> view_queries() {
     return queries;
 }
 
-dstd::Vector<ViewFile> view_files(dstd::Span<const dstd::String> gz) {
+dstd::Vector<ViewFile> view_files(dstd::Span<const dstd::Path> gz) {
     dstd::Vector<ViewFile> files;
-    for (const auto& f : gz)
-        files.push_back({dstd::String(f), determine_index_path(f, "")});
+    for (const auto& f : gz) files.push_back({f, determine_index_path(f)});
     return files;
 }
 
@@ -595,7 +598,7 @@ dstd::String replace_all(dstd::String s, dstd::StringView from,
 // The scratch directory name and the wall-clock time differ on every run, so
 // both are fixed to constants.
 dstd::String normalize_report(dstd::String text) {
-    text = replace_all(std::move(text), fixtures().root.str(), "<DIR>");
+    text = replace_all(std::move(text), fixtures().root.path().str(), "<DIR>");
     const dstd::StringView tag = "\"execution_time_ms\":";
     for (auto p = text.find(tag); p != dstd::String::npos;
          p = text.find(tag, p + 1)) {
@@ -778,7 +781,7 @@ void compare_named(const Elem& ref_e, const Elem& out_e,
         const auto it = out.find(id);
         CHECK_MESSAGE(it != out.end(), where << ": missing in output: " << id);
         if (it != out.end())
-            each(item, it->second, (dstd::String(where) + "/" + id));
+            each(item, it->second, dstd::fmt<"{}/{}">(where, id));
     }
     for (const auto& entry : out)
         CHECK_MESSAGE(ref.count(entry.first) != 0,
@@ -913,12 +916,14 @@ TEST_SUITE("AggParity") {
         const dstd::String binary = dftu_utils_test::find_binary_by_name(
             "DFTRACER_UTILS_GEN_DLIO_CONFIG_PATH", "dftracer_gen_dlio_config");
         REQUIRE(!binary.empty());
-        const dstd::String out = fixtures().root.str() + "/dlio_config.yaml";
-        REQUIRE(dftu_utils_test::run_process(
-                    binary, dftu_utils_test::span_of<dstd::String>(
-                                {fixtures().dlio_dir, "-o", out,
-                                 "--simulation-iterations", "2"})) == 0);
-        const dstd::String produced = read_text(out);
+        const dstd::Path out =
+            dstd::PathView(fixtures().root.path()) / "dlio_config.yaml";
+        REQUIRE(
+            dftu_utils_test::run_process(
+                binary, dftu_utils_test::span_of<dstd::String>(
+                            {fixtures().dlio_dir, "-o", dstd::String(out.str()),
+                             "--simulation-iterations", "2"})) == 0);
+        const dstd::String produced = read_text(out.str());
         const dstd::String ref = reference("dlio_config.yaml", produced);
         if (!ref.empty()) compare_yaml(ref, produced);
     }

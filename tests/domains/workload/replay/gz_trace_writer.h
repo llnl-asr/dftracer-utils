@@ -12,7 +12,7 @@ namespace dftu_utils_test {
 /// same `<<` and close(), but the bytes land compressed.
 class GzTraceWriter {
    public:
-    explicit GzTraceWriter(dftracer::utils::dstd::StringView path)
+    explicit GzTraceWriter(dftracer::utils::dstd::PathView path)
         : path_(path) {}
     ~GzTraceWriter() { close(); }
 
@@ -49,7 +49,7 @@ struct ReplayEvent {
 /// Writes `events` as a trace array, one line each, with a comma after every
 /// line but the last when `commas`. Returns whether the writer was open.
 inline bool write_replay_trace(
-    dftracer::utils::dstd::StringView path,
+    dftracer::utils::dstd::PathView path,
     dftracer::utils::dstd::Span<const ReplayEvent> events,
     bool commas = false) {
     GzTraceWriter file(path);

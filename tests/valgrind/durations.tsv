@@ -359,6 +359,7 @@ dataframe/test_distinct_sketch	5.6
 fileio/parallel/test_sharded_writer	5.6
 trace/test_index_root_stat	5.6
 plugins/test_plugin_callback_errors	5.6
+dstd/test_fs_allocations	5.6
 common/test_spill_dir	5.5
 dataframe/test_nan_missing	5.4
 common/test_external_sort	5.4

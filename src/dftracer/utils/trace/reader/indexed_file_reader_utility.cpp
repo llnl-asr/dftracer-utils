@@ -20,13 +20,13 @@ IndexedFileReaderUtility::operator()(const IndexedReadInput& input) const {
     // Validate input
     if (!dftracer::utils::common::input_exists(input.file_path)) {
         co_return common::make_error<"File does not exist: {}">(
-            common::ErrorCode::NotFound, input.file_path);
+            common::ErrorCode::NotFound, input.file_path.str());
     }
 
-    const dstd::String normalized_index_path =
+    const dstd::Path normalized_index_path =
         input.index_path.empty()
             ? dftracer::utils::trace::internal::determine_index_path(
-                  input.file_path, "")
+                  input.file_path)
             : dftracer::utils::trace::index::normalize_index_root(
                   input.index_path);
 
@@ -43,10 +43,10 @@ IndexedFileReaderUtility::operator()(const IndexedReadInput& input) const {
                                            normalized_index_path))) {
             // Force rebuild drops the handle this process keeps before removing
             // the store. The other artifacts in the root stay.
-            const dstd::String store =
+            const dstd::Path store =
                 dftracer::utils::trace::index::store_of(normalized_index_path);
             dftracer::utils::trace::index::release_root(normalized_index_path);
-            auto removed = dstd::fs::remove_all(dstd::PathView(store));
+            auto removed = dstd::fs::remove_all(store);
             if (!removed.has_value()) co_return removed.error();
             common::forget_input(store);
         }
@@ -59,7 +59,7 @@ IndexedFileReaderUtility::operator()(const IndexedReadInput& input) const {
             indexer = std::move(*created);
         if (!indexer) {
             co_return common::make_error<"No indexer for file: {}">(
-                common::ErrorCode::InvalidArgument, input.file_path);
+                common::ErrorCode::InvalidArgument, input.file_path.str());
         }
         auto building = indexer->try_build_async();
         auto built = co_await std::move(building);

@@ -3,6 +3,7 @@
 #include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -85,7 +86,7 @@ dstd::String mixed_fixture(bool no_phase_line) {
 constexpr int DFTRACER_UTILS_FIXTURE_EVENTS = 6;
 constexpr int PATH_FIXTURE_EVENTS = 9;
 
-bool dir_has_dftindex(dstd::StringView dir) {
+bool dir_has_dftindex(dstd::PathView dir) {
     for (const auto& entry : dftu_utils_test::walk_dir(dir)) {
         if (entry.path.view().filename() == ".dftindex") return true;
     }
@@ -132,7 +133,8 @@ TEST_SUITE("DFTracerEventCount") {
 
         dftu_utils_test::OneTrace one(50);
 
-        auto output = run_event_count_capture(binary, {one.env.dir(), "-f"});
+        auto output = run_event_count_capture(
+            binary, {dstd::String(one.env.dir().str()), "-f"});
         int count = parse_event_count(output);
         CHECK(count == 50);
     }
@@ -148,7 +150,8 @@ TEST_SUITE("DFTracerEventCount") {
         REQUIRE(!dftu_utils_test::create_pfw_gz(env, 20, 1).empty());
         REQUIRE(!dftu_utils_test::create_pfw_gz(env, 30, 2).empty());
 
-        auto output = run_event_count_capture(binary, {env.dir(), "-f"});
+        auto output = run_event_count_capture(
+            binary, {dstd::String(env.dir().str()), "-f"});
         int count = parse_event_count(output);
         CHECK(count == 60);
     }
@@ -161,7 +164,8 @@ TEST_SUITE("DFTracerEventCount") {
         REQUIRE(env.is_valid());
 
         // No trace files -- binary either exits non-zero or prints 0.
-        auto output = run_event_count_capture(binary, {env.dir(), "-f"});
+        auto output = run_event_count_capture(
+            binary, {dstd::String(env.dir().str()), "-f"});
         int count = parse_event_count(output);
         // Either the binary reports 0 events or fails; both are acceptable.
         CHECK((count == 0 || count == -1));
@@ -174,11 +178,13 @@ TEST_SUITE("DFTracerEventCount") {
         dftu_utils_test::OneTrace one(25);
 
         // Both runs stream, since --force ignores any index.
-        auto out1 = run_event_count_capture(binary, {one.env.dir(), "-f"});
+        auto out1 = run_event_count_capture(
+            binary, {dstd::String(one.env.dir().str()), "-f"});
         int count1 = parse_event_count(out1);
         CHECK(count1 == 25);
 
-        auto out2 = run_event_count_capture(binary, {one.env.dir(), "-f"});
+        auto out2 = run_event_count_capture(
+            binary, {dstd::String(one.env.dir().str()), "-f"});
         int count2 = parse_event_count(out2);
         CHECK(count2 == 25);
     }
@@ -189,8 +195,9 @@ TEST_SUITE("DFTracerEventCount") {
 
         dftu_utils_test::OneTrace one(15);
 
-        auto output = run_event_count_capture(
-            binary, {one.env.dir(), "-f", "--executor-threads", "2"});
+        auto output =
+            run_event_count_capture(binary, {dstd::String(one.env.dir().str()),
+                                             "-f", "--executor-threads", "2"});
         int count = parse_event_count(output);
         CHECK(count == 15);
     }
@@ -201,11 +208,12 @@ TEST_SUITE("DFTracerEventCount") {
 
         dftu_utils_test::OneTrace one(20);
 
-        dstd::String idx_dir = one.env.dir() + "/idx";
+        dstd::Path idx_dir = one.env.dir() / "idx";
         REQUIRE(dstd::fs::create_directories(idx_dir).has_value());
 
         auto output = run_event_count_capture(
-            binary, {one.env.dir(), "-f", "--index-dir", idx_dir});
+            binary, {dstd::String(one.env.dir().str()), "-f", "--index-dir",
+                     dftu_utils_test::cli_arg(idx_dir)});
         int count = parse_event_count(output);
         CHECK(count == 20);
     }
@@ -224,36 +232,42 @@ TEST_SUITE("DFTracerEventCount") {
             dftu_utils_test::ScopedTestDir dir("event_count_mixed");
             dftu_utils_test::write_gz_trace(dir.file("mixed.pfw.gz"),
                                             mixed_fixture(no_phase_line));
-            const dstd::String idx_dir = dir.file("idx");
+            const dstd::String idx_dir =
+                dftu_utils_test::cli_arg(dir.file("idx"));
 
             auto cold = run_event_count_capture(
-                binary, {dir.str(), "--index-dir", idx_dir});
+                binary,
+                {dftu_utils_test::cli_arg(dir.path()), "--index-dir", idx_dir});
             CHECK(parse_event_count(cold) == expected);
             const auto warned = dftu_utils_test::run_process_capture(
                 binary,
                 dftu_utils_test::span_of<dstd::String>(
-                    {dir.str(), "--index-dir", idx_dir}),
+                    {dftu_utils_test::cli_arg(dir.path()), "--index-dir",
+                     idx_dir}),
                 true);
             CHECK(warned.find("2 line(s) could not be read in full") !=
                   dstd::String::npos);
             CHECK(!dstd::fs::exists(idx_dir).value());
-            CHECK(!dir_has_dftindex(dir.str()));
+            CHECK(!dir_has_dftindex(dir.path()));
 
             int exit_code = -1;
             dftu_utils_test::run_process_capture(
                 index_binary,
                 dftu_utils_test::span_of<dstd::String>(
-                    {dir.str(), "--index-dir", idx_dir}),
+                    {dftu_utils_test::cli_arg(dir.path()), "--index-dir",
+                     idx_dir}),
                 false, &exit_code);
             REQUIRE(exit_code == 0);
             REQUIRE(dstd::fs::exists(idx_dir).value());
 
             auto warm = run_event_count_capture(
-                binary, {dir.str(), "--index-dir", idx_dir});
+                binary,
+                {dftu_utils_test::cli_arg(dir.path()), "--index-dir", idx_dir});
             CHECK(parse_event_count(warm) == expected);
 
             auto forced = run_event_count_capture(
-                binary, {dir.str(), "--index-dir", idx_dir, "-f"});
+                binary, {dftu_utils_test::cli_arg(dir.path()), "--index-dir",
+                         idx_dir, "-f"});
             CHECK(parse_event_count(forced) == expected);
         }
     }
@@ -265,9 +279,10 @@ TEST_SUITE("DFTracerEventCount") {
         dftu_utils_test::ScopedTestDir dir("event_count_cold");
         dftu_utils_test::write_gz_trace(dir.file("mixed.pfw.gz"),
                                         mixed_fixture(false));
-        auto out = run_event_count_capture(binary, {dir.str()});
+        auto out = run_event_count_capture(
+            binary, {dftu_utils_test::cli_arg(dir.path())});
         CHECK(parse_event_count(out) == DFTRACER_UTILS_FIXTURE_EVENTS);
-        CHECK(!dir_has_dftindex(dir.str()));
+        CHECK(!dir_has_dftindex(dir.path()));
     }
 
     TEST_CASE("multi-member gzip counts every member") {
@@ -280,31 +295,35 @@ TEST_SUITE("DFTracerEventCount") {
 
         dftu_utils_test::ScopedTestDir dir("event_count_members");
         constexpr int EVENTS = 300;
-        const dstd::String plain = dir.file("plain.txt");
+        const dstd::String plain =
+            dftu_utils_test::cli_arg(dir.file("plain.txt"));
         {
             dftu_utils_test::FileOut ofs(plain);
             ofs << "[\n";
             for (int i = 1; i <= EVENTS; ++i) ofs << event_line(i, "X") << "\n";
         }
-        const dstd::String gz = dir.file("members.pfw.gz");
+        const dstd::String gz =
+            dftu_utils_test::cli_arg(dir.file("members.pfw.gz"));
         REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
                                                                    4096));
         dstd::fs::remove(plain).discard();
-        const dstd::String idx_dir = dir.file("idx");
+        const dstd::String idx_dir = dftu_utils_test::cli_arg(dir.file("idx"));
 
         auto cold = run_event_count_capture(
-            binary, {dir.str(), "--index-dir", idx_dir});
+            binary,
+            {dftu_utils_test::cli_arg(dir.path()), "--index-dir", idx_dir});
         CHECK(parse_event_count(cold) == EVENTS);
 
         int exit_code = -1;
         dftu_utils_test::run_process_capture(
             index_binary,
             dftu_utils_test::span_of<dstd::String>(
-                {dir.str(), "--index-dir", idx_dir}),
+                {dftu_utils_test::cli_arg(dir.path()), "--index-dir", idx_dir}),
             false, &exit_code);
         REQUIRE(exit_code == 0);
         auto warm = run_event_count_capture(
-            binary, {dir.str(), "--index-dir", idx_dir});
+            binary,
+            {dftu_utils_test::cli_arg(dir.path()), "--index-dir", idx_dir});
         CHECK(parse_event_count(warm) == EVENTS);
     }
 }

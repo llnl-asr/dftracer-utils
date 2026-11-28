@@ -7,6 +7,7 @@
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -53,7 +54,7 @@ struct Folder {
         REQUIRE(dstd::fs::create_directories(dstd::PathView(data)).has_value());
         REQUIRE(
             dstd::fs::create_directories(dstd::PathView(index)).has_value());
-        file = data + "/rows.pfw.gz";
+        file = (dstd::PathView(data) / "rows.pfw.gz").str();
         dstd::String text = "CHK1\n";
         for (int i = 1; i <= 8; ++i)
             text += dstd::to_string(i) + " n" + dstd::to_string(i) + "\n";
@@ -93,8 +94,8 @@ TEST_CASE("a tool reads a file with the format DFTRACER_UTILS_PLUGINS loads") {
 
 TEST_CASE("a plugin path that does not load stops the tool and is named") {
     Folder folder;
-    const dstd::String missing =
-        dstd::String(folder.root.str()) + "/no_such_plugin.so";
+    const dstd::Path missing =
+        dstd::PathView(folder.root.str()) / "no_such_plugin.so";
     ::setenv(PLUGINS_ENV, missing.c_str(), 1);
     int code = -1;
     const dstd::String output = run_index(folder, code);
@@ -134,12 +135,11 @@ int exit_of(dstd::CStringView binary, dstd::Vector<dstd::String> args,
 }
 
 // A gzip trace named `name` in `folder`.
-dstd::String add_trace(dftu_utils_test::TestEnvironment& env,
-                       dstd::StringView folder, dstd::StringView name,
-                       int events) {
+dstd::Path add_trace(dftu_utils_test::TestEnvironment& env,
+                     dstd::PathView folder, dstd::StringView name, int events) {
     auto made = env.create_dft_test_gzip_file(events);
     REQUIRE(!made.empty());
-    const dstd::String path = dstd::String(folder) + "/" + dstd::String(name);
+    const dstd::Path path = folder / name;
     REQUIRE(dstd::fs::rename(made, path).has_value());
     return path;
 }
@@ -152,7 +152,7 @@ TEST_CASE(
     dftu_utils_test::TestEnvironment env;
     REQUIRE(env.is_valid());
     Folder folder;
-    const dstd::String trace = add_trace(env, folder.data, "t.pfw.gz", 8);
+    const dstd::Path trace = add_trace(env, folder.data, "t.pfw.gz", 8);
     ::setenv(PLUGINS_ENV, "/no/such/plugin.so", 1);
     const dstd::String index = index_binary();
     const dstd::String stats =
@@ -160,7 +160,7 @@ TEST_CASE(
     CHECK(exit_of(index, {"--help"}) == 0);
     CHECK(exit_of(index, {"--version"}) == 0);
     CHECK(exit_of(stats, {"--version"}) == 0);
-    CHECK(exit_of(stats, {trace}) == 0);
+    CHECK(exit_of(stats, {dstd::String(trace.str())}) == 0);
 
     dstd::String output;
     CHECK(exit_of(index, {folder.data, "--index-dir", folder.index}, &output) ==

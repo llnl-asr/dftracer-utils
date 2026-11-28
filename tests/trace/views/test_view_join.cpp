@@ -38,14 +38,13 @@ TEST_SUITE("ViewJoin") {
     TEST_CASE("LazyFrame join equi-joins two aggregated Views") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
-        dstd::String gz =
-            create_mixed_trace(env, 30, 20);  // 30 posix, 20 stdio
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = create_mixed_trace(env, 30, 20);  // 30 posix, 20 stdio
+        dstd::Path idx = determine_index_path(gz);
 
-        auto left = View::from_file(dstd::String(gz), dstd::String(idx))
+        auto left = View::from_file(dstd::Path(gz), idx)
                         .group_by({GroupKey::cat()})
                         .agg({{AggOp::Count, "", "n"}});
-        auto right = View::from_file(dstd::String(gz), dstd::String(idx))
+        auto right = View::from_file(dstd::Path(gz), idx)
                          .duql(R"(cat == "POSIX")")
                          .group_by({GroupKey::cat()})
                          .agg({{AggOp::Sum, "dur", "s"}});
@@ -89,7 +88,7 @@ TEST_SUITE("ViewJoin") {
         }
 
         SUBCASE("a key absent from one side fails at collect") {
-            auto other = View::from_file(dstd::String(gz), dstd::String(idx))
+            auto other = View::from_file(dstd::Path(gz), idx)
                              .group_by({GroupKey::pid()})
                              .agg({{AggOp::Count, "", "n"}});
             auto plan =

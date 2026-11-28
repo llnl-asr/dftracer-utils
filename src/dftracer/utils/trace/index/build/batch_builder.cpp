@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -64,9 +65,9 @@ bool covers_every_byte(
 
 struct PreparedFile {
     std::size_t index;
-    dstd::String file_path;
+    dstd::Path file_path;
     dstd::String logical_path;
-    dstd::String index_path;
+    dstd::Path index_path;
     std::uint64_t file_hash = 0;
     std::uint64_t file_mtime = 0;
     std::int64_t file_mtime_ns = 0;
@@ -91,13 +92,13 @@ struct ParsedBloomJob {
     const trace::index::RecordSchema* schema = nullptr;
 };
 
-PreparedFile prepare_file(std::size_t i, dstd::StringView file_path,
-                          dstd::StringView index_path) {
+PreparedFile prepare_file(std::size_t i, dstd::Path file_path,
+                          dstd::Path index_path) {
     PreparedFile pf;
     pf.index = i;
-    pf.file_path = file_path;
     pf.logical_path = fileio::get_logical_path(file_path);
-    pf.index_path = index_path;
+    pf.file_path = std::move(file_path);
+    pf.index_path = std::move(index_path);
     return pf;
 }
 
@@ -126,7 +127,7 @@ struct BatchWriteState {
     dstd::SharedPtr<dstd::Vector<dstd::Optional<ParsedBloomJob>>> parsed_jobs;
     dstd::SharedPtr<dstd::Vector<PreparedFile>> prepared;
     dstd::SharedPtr<dstd::Vector<dstd::String>> bloom_dims;
-    dstd::String index_path;
+    dstd::Path index_path;
     IndexBuildBatchMetrics metrics;
     trace::index::build::ChunkIndexerConfig bloom_config;
     std::size_t file_count = 0;
@@ -144,10 +145,8 @@ struct BatchWriteState {
     IndexBuildBatchConfig::ProgressFn progress;
 };
 
-static dstd::String basename_of(dstd::StringView path) {
-    auto pos = path.find_last_of('/');
-    return dstd::String(pos == dstd::StringView::npos ? path
-                                                      : path.substr(pos + 1));
+static dstd::String basename_of(dstd::PathView path) {
+    return dstd::String(path.filename());
 }
 
 struct BlockWriter {
@@ -852,10 +851,10 @@ coro::CoroTask<IndexBuildBatchResult> BatchBuilder::process(
     // The pipeline writes one index; files whose indexes live in different
     // roots build one root at a time, each into its own.
     const IndexBuildBatchConfig& config = *config_ptr;
-    dstd::Vector<dstd::String> roots;
+    dstd::Vector<dstd::Path> roots;
     dstd::Vector<std::size_t> root_of(config.file_paths.size());
     for (std::size_t i = 0; i < config.file_paths.size(); ++i) {
-        const dstd::String root =
+        const dstd::Path root =
             determine_index_path(config.file_paths[i], config.index_dir);
         auto it = std::find(roots.begin(), roots.end(), root);
         root_of[i] = static_cast<std::size_t>(it - roots.begin());

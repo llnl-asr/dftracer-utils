@@ -3,6 +3,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -41,7 +42,7 @@ constexpr std::size_t RUNNING_WORKERS = WORKERS;
 #endif
 constexpr int EVENTS = 1000;
 
-dstd::String write_trace(dstd::CStringView dir, int n, int events = EVENTS) {
+dstd::Path write_trace(dstd::PathView dir, int n, int events = EVENTS) {
     dftu_utils_test::TextOut out;
     out << "[\n";
     for (int i = 0; i < events; ++i) {
@@ -51,11 +52,11 @@ dstd::String write_trace(dstd::CStringView dir, int n, int events = EVENTS) {
     }
     out << "]\n";
     return dftu_utils_test::write_gz_trace(
-        dstd::String(dir) + dstd::fmt<"/t{:04}.pfw.gz">(n), out.str());
+        dstd::PathView(dir) / dstd::fmt<"t{:04}.pfw.gz">(n), out.str());
 }
 
-dstd::Vector<dstd::String> write_traces(dstd::CStringView dir) {
-    dstd::Vector<dstd::String> files;
+dstd::Vector<dstd::Path> write_traces(dstd::PathView dir) {
+    dstd::Vector<dstd::Path> files;
     for (int i = 0; i < FILES; ++i) files.push_back(write_trace(dir, i));
     return files;
 }
@@ -76,8 +77,8 @@ class LineSink : public ExportSink {
     }
 };
 
-dstd::Vector<dstd::String> export_lines(dstd::Span<const dstd::String> files,
-                                        dstd::CStringView index_dir) {
+dstd::Vector<dstd::String> export_lines(dstd::Span<const dstd::Path> files,
+                                        dstd::PathView index_dir) {
     const auto view =
         View::from_files(bootstrap_test::view_files_of(files, index_dir));
     LineSink sink;
@@ -95,7 +96,7 @@ TEST_SUITE("BootstrapParallelism") {
     TEST_CASE("a cold bootstrap keeps a file in flight per worker") {
         dftu_utils_test::TestEnvironment env(10);
         const auto files = write_traces(env.dir());
-        const auto index_dir = env.dir() + "/idx";
+        const auto index_dir = env.dir() / "idx";
 
         configure_default_runtime({.threads = WORKERS, .eager = true});
         REQUIRE(default_runtime().threads() == WORKERS);
@@ -124,10 +125,10 @@ TEST_SUITE("BootstrapParallelism") {
     TEST_CASE("a bootstrap hides older copies only of a file it rebuilds") {
         dftu_utils_test::TestEnvironment env(10);
         constexpr int FEW = 4;
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         for (int i = 0; i < FEW; ++i)
             files.push_back(write_trace(env.dir(), i));
-        const auto index_dir = env.dir() + "/idx";
+        const auto index_dir = env.dir() / "idx";
 
         auto& hiding = dftracer::utils::store::engine::g_hiding_publishes;
         hiding.store(0);
@@ -150,7 +151,7 @@ TEST_SUITE("BootstrapParallelism") {
         "an export bootstrap opens the store once and equals a warm one") {
         dftu_utils_test::TestEnvironment env(10);
         const auto files = write_traces(env.dir());
-        const auto index_dir = env.dir() + "/idx";
+        const auto index_dir = env.dir() / "idx";
 
         configure_default_runtime({.threads = WORKERS, .eager = true});
         const auto store_opens_before =

@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -17,7 +18,7 @@ namespace {
 
 class ShardedWriter final : public ParallelWriter {
    public:
-    coro::CoroTask<int> open(dstd::String path, std::size_t worker_count,
+    coro::CoroTask<int> open(dstd::Path path, std::size_t worker_count,
                              bool gzip_extension,
                              coro::Scope* /*scope*/) override {
         base_path_ = std::move(path);
@@ -27,12 +28,13 @@ class ShardedWriter final : public ParallelWriter {
         shard_offsets_.assign(worker_count, 0);
         per_worker_last_.assign(worker_count, dstd::nullopt);
         for (std::size_t i = 0; i < worker_count; ++i) {
-            shard_paths_[i] = dstd::fmt<"{}.shard_{}{}">(base_path_, i, ext);
+            shard_paths_[i] = dstd::Path(
+                dstd::fmt<"{}.shard_{}{}">(base_path_.str(), i, ext));
             ssize_t fd = co_await ::dftracer::utils::runtime::io::open(
                 shard_paths_[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (fd < 0) {
                 DFTRACER_UTILS_LOG_ERROR("Failed to open shard: {}",
-                                         shard_paths_[i]);
+                                         shard_paths_[i].str());
                 co_return -1;
             }
             shard_fds_[i] = static_cast<int>(fd);
@@ -76,7 +78,7 @@ class ShardedWriter final : public ParallelWriter {
         co_return status;
     }
 
-    dstd::Vector<dstd::String> output_paths() const override {
+    dstd::Vector<dstd::Path> output_paths() const override {
         return shard_paths_;
     }
 
@@ -113,8 +115,8 @@ class ShardedWriter final : public ParallelWriter {
         co_return 0;
     }
 
-    dstd::String base_path_;
-    dstd::Vector<dstd::String> shard_paths_;
+    dstd::Path base_path_;
+    dstd::Vector<dstd::Path> shard_paths_;
     dstd::Vector<int> shard_fds_;
     dstd::Vector<std::uint64_t> shard_offsets_;
     dstd::Vector<dstd::Optional<MemberSpan>> per_worker_last_;

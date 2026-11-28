@@ -22,9 +22,9 @@ namespace dftracer::utils::fileio {
  * @brief Input for file compression workflow.
  */
 struct FileCompressionUtilityInput {
-    dstd::String input_path;   ///< Input file path
-    dstd::String output_path;  ///< Output .gz file path (empty = auto-generate)
-    int compression_level;     ///< libdeflate level (0-12)
+    dstd::Path input_path;   ///< Input file path
+    dstd::Path output_path;  ///< Output .gz file path (empty = auto-generate)
+    int compression_level;   ///< libdeflate level (0-12)
     /// Uncompressed bytes per gzip member; the output is multi-member so it can
     /// be inflated/indexed in parallel.
     std::size_t member_size;
@@ -33,20 +33,20 @@ struct FileCompressionUtilityInput {
      * @brief Create input with auto-generated output path.
      */
     static FileCompressionUtilityInput from_file(
-        dstd::StringView input_path, int compression_level = 6,
+        dstd::Path input_path, int compression_level = 6,
         std::size_t member_size =
             common::constants::indexer::DEFAULT_CHECKPOINT_SIZE) {
-        return FileCompressionUtilityInput{
-            dstd::String(input_path),
-            dstd::fmt<"{}.gz">(input_path),  // Auto-generate output path
-            compression_level, member_size};
+        dstd::Path output(dstd::fmt<"{}.gz">(input_path.str()));
+        return FileCompressionUtilityInput{std::move(input_path),
+                                           std::move(output), compression_level,
+                                           member_size};
     }
 
     /**
      * @brief Set output path.
      */
-    FileCompressionUtilityInput& with_output(dstd::StringView path) {
-        output_path = dstd::String(path);
+    FileCompressionUtilityInput& with_output(dstd::Path path) {
+        output_path = std::move(path);
         return *this;
     }
 
@@ -74,8 +74,8 @@ struct FileCompressionUtilityInput {
  * struct carries only the successful-result data.
  */
 struct FileCompressionUtilityOutput {
-    dstd::String input_path;      ///< Original input file path
-    dstd::String output_path;     ///< Compressed output file path
+    dstd::Path input_path;        ///< Original input file path
+    dstd::Path output_path;       ///< Compressed output file path
     std::size_t original_size;    ///< Original file size (bytes)
     std::size_t compressed_size;  ///< Compressed file size (bytes)
 
@@ -133,15 +133,13 @@ class FileCompressorUtility {
                     input.input_path, input.output_path))
             co_return dstd::Unexpected(std::move(*missing));
 
-        const auto original =
-            dstd::fs::file_size(dstd::PathView(input.input_path));
+        const auto original = dstd::fs::file_size(input.input_path);
         if (!original) co_return failed(input, original.error());
 
         auto written = co_await write_gzip(input);
         if (!written) co_return failed(input, written.error());
 
-        const auto compressed =
-            dstd::fs::file_size(dstd::PathView(input.output_path));
+        const auto compressed = dstd::fs::file_size(input.output_path);
         if (!compressed) co_return failed(input, compressed.error());
 
         FileCompressionUtilityOutput payload;
@@ -177,8 +175,7 @@ class FileCompressorUtility {
         auto writer = std::move(*opened);
 
         dstd::String carry;
-        auto gen =
-            fileio::read_binary_file(dstd::Path(input.input_path), member_size);
+        auto gen = fileio::read_binary_file(input.input_path, member_size);
         for (;;) {
             auto chunk = co_await gen.next();
             if (!chunk) break;

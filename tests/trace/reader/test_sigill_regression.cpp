@@ -64,14 +64,13 @@ TEST_SUITE("sigill_regression") {
         comp.resize(*n);
 
         dftu_utils_test::ScopedTestDir dir("sigill");
-        const dstd::String gz_path = dir.file("t.gz");
+        const dstd::Path gz_path = dir.file("t.gz");
         std::FILE* f = std::fopen(gz_path.c_str(), "wb");
         REQUIRE(f != nullptr);
         REQUIRE(std::fwrite(comp.data(), 1, comp.size(), f) == comp.size());
         std::fclose(f);
         auto indexer = dstd::make_shared<trace::index::gzip::GzipIndexer>(
-            dstd::String(dstd::StringView(gz_path)),
-            dstd::String(dstd::StringView(dir.file("idx"))), 1u << 20, true);
+            gz_path, dir.file("idx"), 1u << 20, true);
         dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
             co_await dftu_utils_test::build_indexer_async(*indexer);
         });

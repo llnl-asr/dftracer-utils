@@ -3,6 +3,7 @@
 fills, JSON documents that are parsed again, the store in a task, the tag of a
 failure with a long path, and awaits in nested blocks of a task."""
 
+import os
 import time
 
 import pytest
@@ -206,7 +207,7 @@ def test_a_task_cannot_touch_the_store(tmp_path, stmt):
 
 
 def test_a_long_path_does_not_cut_the_tag(trace, tmp_path):
-    long_path = "/nonexistent/" + "d" * 900 + "/f.txt"
+    long_path = os.path.join("/nonexistent", "d" * 900, "f.txt")
     module = load_module(
         tmp_path,
         "long_path",

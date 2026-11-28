@@ -5,7 +5,9 @@
 
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -33,21 +35,20 @@ inline dstd::String op_event(int i, int names) {
 
 // Writes `lines` as the gzip trace `pfw` + ".gz" and indexes it.
 inline trace::views::ViewFile indexed_trace(
-    dstd::CStringView pfw, dstd::Span<const dstd::String> lines) {
+    dstd::PathView pfw, dstd::Span<const dstd::String> lines) {
     {
         dftu_utils_test::FileOut o(pfw);
         for (const auto& l : lines) o << l << "\n";
     }
-    const dstd::String gz = dstd::String(pfw.c_str()) + ".gz";
+    const dstd::Path gz{dstd::fmt<"{}.gz">(pfw)};
     dftu_utils_test::compress_file_to_gzip(pfw, gz);
     dstd::fs::remove(pfw).discard();
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(
-            trace::index::Indexer::open({dstd::String(dstd::StringView(gz))}))
-            .build());
+    dftu_utils_test::ok(dftu_utils_test::ok(trace::index::Indexer::open(
+                                                {dstd::String(gz.str())}))
+                            .build());
     trace::views::ViewFile f;
     f.file_path = gz;
-    f.index_path = trace::internal::determine_index_path(gz, "");
+    f.index_path = trace::internal::determine_index_path(gz);
     return f;
 }
 
@@ -60,7 +61,8 @@ inline trace::views::ViewFile op_trace(dstd::StringView under, int first,
     dstd::Vector<dstd::String> lines;
     for (int i = first; i < first + rows; ++i)
         lines.push_back(op_event(i, names));
-    const dstd::String pfw = dir + "/trace.pfw";
+    const dftracer::utils::dstd::Path pfw =
+        dftracer::utils::dstd::PathView(dir) / "trace.pfw";
     return indexed_trace(pfw, lines);
 }
 

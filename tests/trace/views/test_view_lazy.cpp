@@ -4,10 +4,12 @@
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -39,8 +41,7 @@ TEST_SUITE("trace scan - lazy collect") {
         const auto& s = shared_trace();
         views::detail::scan::ScanPlan v = views::detail::scan::agg(
             views::detail::scan::group_by(
-                views::detail::scan::from_file(dstd::String(s.gz),
-                                               dstd::String(s.idx)),
+                views::detail::scan::from_file(dstd::Path(s.gz), s.idx),
                 {GroupKey::cat()}),
             {{AggOp::Count, "", "n"}});
 
@@ -59,8 +60,8 @@ TEST_SUITE("trace scan - lazy collect") {
 
     TEST_CASE("scan::collect() lazy plan composes filter + select") {
         const auto& s = shared_trace();
-        views::detail::scan::ScanPlan base = views::detail::scan::from_file(
-            dstd::String(s.gz), dstd::String(s.idx));
+        views::detail::scan::ScanPlan base =
+            views::detail::scan::from_file(dstd::Path(s.gz), s.idx);
 
         dataframe::DataFrame all_events =
             test_view_common::run(views::detail::scan::collect_frame(base));
@@ -84,10 +85,9 @@ TEST_SUITE("trace scan - lazy collect") {
 
     TEST_CASE("sorting and reversing a filter that matches nothing") {
         const auto& s = shared_trace();
-        const auto none =
-            View::from_file(dstd::String(s.gz), dstd::String(s.idx))
-                .duql(R"(cat == "NOPE")")
-                .select({"name", "dur"});
+        const auto none = View::from_file(dstd::Path(s.gz), s.idx)
+                              .duql(R"(cat == "NOPE")")
+                              .select({"name", "dur"});
         CHECK(test_view_common::run(
                   none.sort_by_multi({"dur", "name"},
                                      dstd::Vector<bool>{true, false})
@@ -164,13 +164,12 @@ void check_same_rows(const dataframe::DataFrame& a,
 
 views::detail::scan::ScanPlan base_plan() {
     const auto& s = shared_trace();
-    return views::detail::scan::from_file(dstd::String(s.gz),
-                                          dstd::String(s.idx));
+    return views::detail::scan::from_file(dstd::Path(s.gz), s.idx);
 }
 
 View base_viewer() {
     const auto& s = shared_trace();
-    return View::from_file(dstd::String(s.gz), dstd::String(s.idx));
+    return View::from_file(dstd::Path(s.gz), s.idx);
 }
 
 }  // namespace
@@ -545,10 +544,10 @@ namespace {
 // args have something to select.
 struct FnameTrace {
     TestEnvironment env{200};
-    dstd::String gz;
-    dstd::String idx;
+    dstd::Path gz;
+    dstd::Path idx;
     FnameTrace() {
-        dstd::String pfw = env.dir() + "/fname.pfw";
+        dstd::Path pfw = env.dir() / "fname.pfw";
         dftu_utils_test::FileOut ofs(pfw);
         for (int i = 0; i < 20; ++i)
             ofs << R"({"ph":1,"name":"open","cat":"POSIX","pid":1,"tid":1,)"
@@ -556,14 +555,13 @@ struct FnameTrace {
                 << R"(,"args":{"fname":")" << (i % 4 == 0 ? "/a" : "/b")
                 << R"("}})" << "\n";
         ofs.close();
-        gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
+        gz = dftu_utils_test::with_suffix(pfw, ".gz");
+        dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
         dstd::fs::remove(pfw).discard();
-        idx = dstd::String(determine_index_path(gz, ""));
+        idx = determine_index_path(gz);
         StringSink sink;
         test_view_common::run(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .sink_json(sink));
+            View::from_file(dstd::Path(gz), idx).sink_json(sink));
     }
 };
 
@@ -602,7 +600,7 @@ TEST_SUITE("View - streamed batches") {
 
     TEST_CASE("a branch predicate on a string arg selects its events") {
         FnameTrace f;
-        View t = View::from_file(dstd::String(f.gz), dstd::String(f.idx));
+        View t = View::from_file(dstd::Path(f.gz), f.idx);
         dstd::Vector<dataframe::DataFrame> r =
             test_view_common::run(dftracer::utils::dataframe::collect_all(
                 {t.duql(R"(fname == "/a")").lazy(),
@@ -683,10 +681,10 @@ TEST_SUITE("View - expression keys") {
     TEST_CASE("a computed-key rollup serves only the same expression") {
         const auto& sh = shared_trace();
         TestEnvironment env(10);
-        const dstd::String roots = env.dir() + "/rollups";
+        const dstd::Path roots = env.dir() / "rollups";
         auto polls = dstd::make_shared<int>(0);
-        View t = View::from_file(dstd::String(sh.gz), dstd::String(sh.idx))
-                     .rollup_root(dstd::String(roots))
+        View t = View::from_file(dstd::Path(sh.gz), sh.idx)
+                     .rollup_root(roots)
                      .cancel_when([polls] {
                          ++*polls;
                          return false;
@@ -762,9 +760,9 @@ namespace {
 // "decode", then a sibling "write".
 struct NestedTrace {
     TestEnvironment env{50};
-    dstd::String gz;
+    dstd::Path gz;
     NestedTrace() {
-        const dstd::String pfw = env.dir() + "/nested.pfw";
+        const dstd::Path pfw = env.dir() / "nested.pfw";
         dftu_utils_test::FileOut ofs(pfw);
         auto ev = [&](dstd::StringView name, dstd::StringView cat, int tid,
                       int ts, int dur) {
@@ -782,12 +780,11 @@ struct NestedTrace {
                 ev("write", "POSIX", tid, t0 + 500, 300);
             }
         ofs.close();
-        gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
+        gz = dftu_utils_test::with_suffix(pfw, ".gz");
+        dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
         dstd::fs::remove(pfw).discard();
         StringSink sink;
-        test_view_common::run(
-            View::from_file(dstd::String(gz)).sink_json(sink));
+        test_view_common::run(View::from_file(dstd::Path(gz)).sink_json(sink));
     }
 };
 
@@ -797,7 +794,7 @@ const NestedTrace& nested_trace() {
 }
 
 views::detail::scan::ScanPlan nested_plan() {
-    return views::detail::scan::from_file(dstd::String(nested_trace().gz));
+    return views::detail::scan::from_file(dstd::Path(nested_trace().gz));
 }
 
 dataframe::DataFrame scan_flamegraph(views::detail::scan::ScanPlan p,
@@ -811,9 +808,7 @@ dataframe::DataFrame scan_call_tree(views::detail::scan::ScanPlan p) {
         std::move(p), {"pid", "tid"}, "ts", "dur", "name"));
 }
 
-View nested_viewer() {
-    return View::from_file(dstd::String(nested_trace().gz));
-}
+View nested_viewer() { return View::from_file(dstd::Path(nested_trace().gz)); }
 
 // The rows of `f` over `cols`, one string each, in sorted order: containment
 // ids depend on scan order, so frames compare by content.
@@ -1047,7 +1042,7 @@ TEST_SUITE("View - trace terminals") {
     TEST_CASE(
         "collect_index_records leaves dur null where the record has none") {
         TestEnvironment env(10);
-        const dstd::String pfw = env.dir() + "/dur_gap.pfw";
+        const dstd::Path pfw = env.dir() / "dur_gap.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             ofs << R"({"ph":1,"name":"a","cat":"APP","pid":1,"tid":1,"ts":100,"dur":50,"args":{}})"
@@ -1055,10 +1050,10 @@ TEST_SUITE("View - trace terminals") {
                 << R"({"ph":1,"name":"b","cat":"APP","pid":1,"tid":2,"ts":150,"args":{}})"
                 << "\n";
         }
-        const dstd::String gz = test_view_common::gzip_pfw(pfw);
+        const dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
         const IndexRecords t =
             test_view_common::run(views::detail::scan::collect_index_records(
-                views::detail::scan::from_file(dstd::String(gz)), 0, 4096));
+                views::detail::scan::from_file(dstd::Path(gz)), 0, 4096));
         REQUIRE(t.regular.num_rows() == 2);
         const dataframe::Series& dur =
             t.regular.columns[static_cast<std::size_t>(bcol(t.regular, "dur"))];
@@ -1090,7 +1085,7 @@ TEST_SUITE("View - trace terminals") {
 
     TEST_CASE("a batched containment branch honors phase") {
         TestEnvironment env(10);
-        const dstd::String pfw = env.dir() + "/phased.pfw";
+        const dstd::Path pfw = env.dir() / "phased.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             ofs << R"({"ph":1,"name":"step","cat":"APP","pid":1,"tid":1,"ts":100,"dur":50,"args":{}})"
@@ -1098,13 +1093,12 @@ TEST_SUITE("View - trace terminals") {
                 << R"({"ph":3,"name":"folded","cat":"APP","pid":1,"tid":1,"ts":110,"dur":20,"args":{}})"
                 << "\n";
         }
-        const dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
-        View t = View::from_file(dstd::String(gz));
+        const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+        dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
+        View t = View::from_file(dstd::Path(gz));
         const dataframe::DataFrame want =
             scan_flamegraph(views::detail::scan::phase(
-                views::detail::scan::from_file(dstd::String(gz)),
-                Phase::Events));
+                views::detail::scan::from_file(dstd::Path(gz)), Phase::Events));
         auto [events, any] =
             test_view_common::run(dftracer::utils::dataframe::collect_all(
                 t.phase(Phase::Events).flamegraph(), t.flamegraph()));
@@ -1117,7 +1111,7 @@ TEST_SUITE("View - trace terminals") {
         TestEnvironment env(10);
         auto polls = dstd::make_shared<int>(0);
         View t = nested_viewer()
-                     .rollup_root(dstd::String(env.dir() + "/rollups"))
+                     .rollup_root((env.dir() / "rollups"))
                      .cancel_when([polls] {
                          ++*polls;
                          return false;
@@ -1190,7 +1184,7 @@ TEST_SUITE("View - trace terminals") {
     TEST_CASE("sink_trace writes a trace the viewer reads back") {
         TestEnvironment env(10);
         TraceWriteOptions opts;
-        opts.output_path = env.dir() + "/posix.pfw.gz";
+        opts.output_path = (env.dir() / "posix.pfw.gz").str();
         opts.compress = true;
         test_view_common::run(
             nested_viewer().duql(R"(cat == "POSIX")").sink_trace(opts));
@@ -1201,7 +1195,7 @@ TEST_SUITE("View - trace terminals") {
     TEST_CASE("distributed rollup terminals work through the viewer") {
         TestEnvironment env(10);
         View agg = nested_viewer()
-                       .rollup_root(dstd::String(env.dir() + "/rollups"))
+                       .rollup_root((env.dir() / "rollups"))
                        .group_by({GroupKey::name()})
                        .agg({{AggOp::Count, "", "n"}});
         CHECK_FALSE(dftu_utils_test::ok(agg.reconstruct_if_cached()));
@@ -1254,16 +1248,16 @@ TEST_SUITE("View - trace terminals") {
 
     TEST_CASE("select on raw events reads fields the index does not list") {
         TestEnvironment env(10);
-        const dstd::String pfw = env.dir() + "/args.pfw";
+        const dstd::Path pfw = env.dir() / "args.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             for (int i = 0; i < 4; ++i)
                 ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)"
                     << 100 * i << R"(,"dur":10,"args":{"size":)" << i << "}}\n";
         }
-        const dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
-        View t = View::from_file(dstd::String(gz));
+        const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+        dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
+        View t = View::from_file(dstd::Path(gz));
         dataframe::DataFrame rows =
             test_view_common::run(t.select({"name", "size"}).collect());
         CHECK(dstd::to_strings(rows.names) ==
@@ -1365,10 +1359,10 @@ TEST_SUITE("View - low-level scans") {
 TEST_SUITE("View - unindexed reads") {
     TEST_CASE("an unindexed multi-member trace reads every event once") {
         TestEnvironment env(10);
-        const dstd::String gz = create_multimember_trace(env, 5000, 20000);
-        const auto rows = test_view_common::run(
-                              View::from_file(dstd::String(gz), "").collect())
-                              .num_rows();
+        const dstd::Path gz = create_multimember_trace(env, 5000, 20000);
+        const auto rows =
+            test_view_common::run(View::from_file(gz, dstd::Path("")).collect())
+                .num_rows();
         CHECK(rows == 5000);
     }
 
@@ -1376,23 +1370,19 @@ TEST_SUITE("View - unindexed reads") {
         "a first-touch multi-member read builds its index and reads every "
         "event once") {
         TestEnvironment env(10);
-        const dstd::String gz = create_multimember_trace(env, 5000, 20000);
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
-        CHECK(
-            test_view_common::run(
-                View::from_file(dstd::String(gz), dstd::String(idx)).collect())
-                .num_rows() == 5000);
-        CHECK(
-            test_view_common::run(
-                View::from_file(dstd::String(gz), dstd::String(idx)).collect())
-                .num_rows() == 5000);
+        const dstd::Path gz = create_multimember_trace(env, 5000, 20000);
+        const dstd::Path idx = determine_index_path(gz);
+        CHECK(test_view_common::run(View::from_file(gz, idx).collect())
+                  .num_rows() == 5000);
+        CHECK(test_view_common::run(View::from_file(gz, idx).collect())
+                  .num_rows() == 5000);
     }
 }
 
 namespace {
 
-dstd::String write_args_trace(TestEnvironment& env) {
-    const dstd::String pfw = env.dir() + "/args.pfw";
+dstd::Path write_args_trace(TestEnvironment& env) {
+    const dstd::Path pfw = env.dir() / "args.pfw";
     {
         dftu_utils_test::FileOut ofs(pfw);
         ofs << R"({"ph":1,"name":"op","cat":"POSIX","pid":1,"tid":1,"ts":1,"dur":10,"args":{"x":1,"s":"a"}})"
@@ -1402,7 +1392,7 @@ dstd::String write_args_trace(TestEnvironment& env) {
             << R"({"ph":1,"name":"op","cat":"POSIX","pid":1,"tid":1,"ts":3,"dur":10,"args":{"x":3}})"
             << "\n";
     }
-    const dstd::String gz = test_view_common::gzip_pfw(pfw);
+    const dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
     return gz;
 }
 
@@ -1422,7 +1412,7 @@ dstd::Vector<dstd::String> cells(const dataframe::DataFrame& df,
 TEST_SUITE("View - computed columns over a trace scan") {
     TEST_CASE("select after with_column reads the computed columns") {
         TestEnvironment env(10);
-        const dstd::String gz = write_args_trace(env);
+        const dstd::Path gz = write_args_trace(env);
         View v = view_of(gz);
         View a =
             v.with_column("z", dataframe::expr_lit(std::int64_t{1}))
@@ -1439,9 +1429,8 @@ TEST_SUITE("View - computed columns over a trace scan") {
 
     TEST_CASE("a filter on a row index keeps its rows over many morsels") {
         TestEnvironment env(10);
-        const dstd::String gz = create_multimember_trace(env, 20000, 1 << 16);
-        View big =
-            View::from_file(dstd::String(gz), determine_index_path(gz, ""));
+        const dstd::Path gz = create_multimember_trace(env, 20000, 1 << 16);
+        View big = View::from_file(gz, determine_index_path(gz));
         dataframe::LazyFrame lf = big.lazy().with_row_index("r");
         const std::int32_t r = 0;
         REQUIRE(lf.schema()[0] == "r");
@@ -1457,10 +1446,10 @@ TEST_SUITE("View - computed columns over a trace scan") {
         TestEnvironment env(10);
         for (std::size_t member : {std::size_t{2048}, std::size_t{20000}}) {
             CAPTURE(member);
-            const dstd::String gz = create_multimember_trace(env, 3000, member);
+            const dstd::Path gz = create_multimember_trace(env, 3000, member);
             dataframe::LazyFrame lf = views::detail::scan::collect(
                 views::detail::scan::ordered(views::detail::scan::from_file(
-                    dstd::String(gz), determine_index_path(gz, ""))));
+                    gz, determine_index_path(gz))));
             const dstd::Vector<dstd::String> names = lf.schema();
             const auto at = [&](dstd::StringView n) {
                 return static_cast<std::int32_t>(
@@ -1501,11 +1490,10 @@ TEST_SUITE("View - computed columns over a trace scan") {
 TEST_SUITE("View - aggregations over a nullable arg") {
     TEST_CASE("absorbed or not, the aggregation skips nulls") {
         TestEnvironment env(10);
-        const dstd::String gz = write_args_trace(env);
+        const dstd::Path gz = write_args_trace(env);
         dataframe::LazyFrame lf = views::detail::scan::collect(
             views::detail::scan::ordered(views::detail::scan::select(
-                views::detail::scan::from_file(dstd::String(gz),
-                                               determine_index_path(gz, "")),
+                views::detail::scan::from_file(gz, determine_index_path(gz)),
                 {"name", "cat", "pid", "tid", "ts", "dur", "ph", "x"})));
         const std::int32_t x =
             static_cast<std::int32_t>(lf.schema().size()) - 1;
@@ -1552,7 +1540,7 @@ TEST_SUITE("View - aggregate types over an untyped arg") {
         dstd::Vector<dataframe::GroupAgg> engine = typed;
         engine.push_back({dataframe::Agg::CountValid, "args.x", "c"});
 
-        const dstd::String absent_pfw = env.dir() + "/absent.pfw";
+        const dstd::Path absent_pfw = env.dir() / "absent.pfw";
         {
             dftu_utils_test::FileOut ofs(absent_pfw);
             ofs << R"({"ph":1,"name":"op","cat":"POSIX","pid":1,"tid":1,"ts":1,"dur":10,"args":{"x":1}})"
@@ -1562,15 +1550,15 @@ TEST_SUITE("View - aggregate types over an untyped arg") {
                 << R"({"ph":1,"name":"op","cat":"POSIX","pid":1,"tid":1,"ts":3,"dur":10,"args":{"x":3}})"
                 << "\n";
         }
-        const dstd::String absent = test_view_common::gzip_pfw(absent_pfw);
+        const dstd::Path absent = test_view_common::gzip_pfw(absent_pfw.str());
 
-        for (const dstd::String& gz : {write_args_trace(env), absent}) {
+        for (const dstd::Path& gz : {write_args_trace(env), absent}) {
             CAPTURE(gz);
-            const dstd::String idx = determine_index_path(gz, "");
-            View v = View::from_file(dstd::String(gz), idx);
+            const dstd::Path idx = determine_index_path(gz);
+            View v = View::from_file(dstd::Path(gz), idx);
             const dataframe::LazyFrame ordered = views::detail::scan::collect(
                 views::detail::scan::ordered(views::detail::scan::select(
-                    views::detail::scan::from_file(dstd::String(gz), idx),
+                    views::detail::scan::from_file(dstd::Path(gz), idx),
                     cols)));
             for (const dataframe::LazyFrame& lf :
                  {v.select(cols).lazy(), ordered,
@@ -1615,9 +1603,9 @@ namespace {
 // The fold path reads only what a branch asks for, so it keeps that line.
 struct BadPartTrace {
     TestEnvironment env{51};
-    dstd::String gz;
+    dstd::Path gz;
     BadPartTrace() {
-        const dstd::String pfw = env.dir() + "/badpart.pfw";
+        const dstd::Path pfw = env.dir() / "badpart.pfw";
         dftu_utils_test::FileOut ofs(pfw);
         auto ev = [&](int ts, dstd::StringView tail) {
             ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,)"
@@ -1629,8 +1617,8 @@ struct BadPartTrace {
         ev(3, "");
         ev(4, "");
         ofs.close();
-        gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
+        gz = dftu_utils_test::with_suffix(pfw, ".gz");
+        dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
         dstd::fs::remove(pfw).discard();
     }
 };
@@ -1642,8 +1630,7 @@ TEST_SUITE("View - malformed lines") {
         "an export writes a line whose bad part nothing reads, verbatim") {
         BadPartTrace trace;
         StringSink sink;
-        test_view_common::run(
-            View::from_file(dstd::String(trace.gz)).sink_json(sink));
+        test_view_common::run(View::from_file(trace.gz).sink_json(sink));
         const auto lines = sink.lines();
         REQUIRE(lines.size() == 4);
         std::size_t bad = 0;
@@ -1666,7 +1653,7 @@ constexpr int BATCH_PER_MEMBER = 400;
 
 // BATCH_FILES gzip files of BATCH_MEMBERS members each, so a scan has many
 // units to hand out of order.
-View batch_viewer(dstd::CStringView dir, dstd::SharedPtr<ScanCounter> counter) {
+View batch_viewer(dstd::PathView dir, dstd::SharedPtr<ScanCounter> counter) {
     dstd::Vector<ViewFile> files;
     const char* names[] = {"read", "write", "open", "close"};
     for (int f = 0; f < BATCH_FILES; ++f) {
@@ -1690,8 +1677,9 @@ View batch_viewer(dstd::CStringView dir, dstd::SharedPtr<ScanCounter> counter) {
         }
         ViewFile vf;
         vf.file_path =
-            dstd::String(dir) + "/b" + dstd::to_string(f) + ".pfw.gz";
-        vf.index_path = dstd::String(dir) + "/b" + dstd::to_string(f) + ".idx";
+            (dir / (dstd::String("b") + dstd::to_string(f) + ".pfw.gz")).str();
+        vf.index_path =
+            (dir / (dstd::String("b") + dstd::to_string(f) + ".idx")).str();
         {
             dftu_utils_test::FileOut out(vf.file_path);
             out.write(reinterpret_cast<const char*>(bytes.data()),

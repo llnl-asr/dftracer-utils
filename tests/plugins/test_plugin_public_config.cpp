@@ -33,7 +33,7 @@ namespace {
 constexpr int NUM_EVENTS = 5;
 
 ViewFile make_trace(dftu_utils_test::TestEnvironment& env) {
-    const dstd::String pfw = env.dir() + "/public_config.pfw";
+    const dstd::Path pfw = env.dir() / "public_config.pfw";
     dstd::String ofs;
     for (int i = 0; i < NUM_EVENTS; ++i) {
         dstd::fmt_append<
@@ -41,10 +41,10 @@ ViewFile make_trace(dftu_utils_test::TestEnvironment& env) {
             "\"tid\":1,\"ts\":{}{}\n">(ofs, (1000 + i * 100),
                                        R"(,"dur":10,"args":{}})");
     }
-    dstd::fs::write_file(dstd::PathView(pfw), ofs).discard();
+    dstd::fs::write_file(pfw, ofs).discard();
 
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
     dstd::fs::remove(pfw).discard();
 
     return test_plugin_common::index_trace(gz);
@@ -56,7 +56,7 @@ TEST_CASE(
     "add(path, json) builds config from only the public header and the "
     "plugin receives it") {
     auto set = plugins::host::Plugins::builder()
-                   .add(CONFIG_KEYS_PLUGIN_PATH,
+                   .add(dstd::Path(CONFIG_KEYS_PLUGIN_PATH),
                         dstd::String(R"({"label": "rows", "stride": 3})"))
                    .build();
     plugins::host::PluginRun run =
@@ -71,8 +71,8 @@ TEST_CASE(
 
 TEST_CASE("add(path, json) fails at build(), not at add()") {
     plugins::host::Plugins::Builder builder = plugins::host::Plugins::builder();
-    REQUIRE_NOTHROW(
-        builder.add(CONFIG_KEYS_PLUGIN_PATH, dstd::String("{not json")));
+    REQUIRE_NOTHROW(builder.add(dstd::Path(CONFIG_KEYS_PLUGIN_PATH),
+                                dstd::String("{not json")));
 
     auto set = builder.build();
     REQUIRE(!set.has_value());

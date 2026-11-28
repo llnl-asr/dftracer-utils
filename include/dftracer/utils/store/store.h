@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_arena.h>
@@ -324,7 +325,7 @@ class Store {
    public:
     /// Creates the directory when it does not exist. A fork while another
     /// thread is inside this call can leave a later call in the child waiting.
-    static dstd::Expected<Store, dstd::Error> open(dstd::StringView dir);
+    static dstd::Expected<Store, dstd::Error> open(dstd::PathView dir);
 
     /// False once the directory this handle opened was deleted, or deleted and
     /// created again: @ref Store::open of that path then returns a new store,
@@ -418,7 +419,7 @@ class Store {
     /// closed and no scope may live in both. Files moved before an Io error
     /// stay moved, so a retry continues.
     static dstd::Expected<std::size_t, dstd::Error> adopt(
-        dstd::StringView from_dir, dstd::StringView to_dir);
+        dstd::PathView from_dir, dstd::PathView to_dir);
 
    private:
     struct State;

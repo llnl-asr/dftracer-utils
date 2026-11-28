@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <doctest/doctest.h>
@@ -48,10 +49,10 @@ int valgrind_timeout_scale() {
 /// Write a gzipped .pfw trace declaring time_metric=NS into `dir`. Events span
 /// ts 5000100000..5020000000 ns (=> 5000100..5020000 us) with durations
 /// 50000..250000 ns (=> 50..250 us), so scaling is observable in the response.
-dstd::String create_ns_pfw_gz(dstd::String dir) {
-    dstd::String path = dir + "/ns_trace.pfw.gz";
+dstd::Path create_ns_pfw_gz(dstd::String dir) {
+    dstd::Path path = dstd::PathView(dir) / "ns_trace.pfw.gz";
     gzFile f = gzopen(path.c_str(), "wb");
-    if (f == nullptr) return "";
+    if (f == nullptr) return {};
     gzputs(f, "[\n");
     gzputs(f,
            "{\"id\":0,\"name\":\"CM\",\"cat\":\"dft\",\"pid\":0,\"tid\":0,"
@@ -511,7 +512,7 @@ struct ServerFixture {
     void install_multirun(dstd::StringView name, int runs) {
         auto raw = env.create_dft_multirun_gzip_file(runs, 1000000, 10000);
         REQUIRE(!raw.empty());
-        dstd::String pfw = env.dir() + "/" + dstd::String(name);
+        dstd::Path pfw = env.dir() / name;
         dstd::fs::remove(pfw).discard();
         REQUIRE(dstd::fs::rename(raw, pfw).has_value());
     }
@@ -763,7 +764,7 @@ TEST_CASE("DFTracer Server - density surfaces ph=2 counters as blocks") {
     ServerFixture fx(1);
     if (!fx.ready()) return;
     {
-        GzTrace trace(fx.env.dir() + "/ctr.pfw.gz");
+        GzTrace trace((fx.env.dir() / "ctr.pfw.gz").str());
         trace.add_reads(10, 1000, 1000);
         // Counter events: cpu utilization with two numeric args -> two series.
         for (int i = 0; i < 5; ++i)
@@ -790,7 +791,7 @@ TEST_CASE(
     ServerFixture fx(1);
     if (!fx.ready()) return;
     {
-        GzTrace trace(fx.env.dir() + "/untimed.pfw.gz");
+        GzTrace trace((fx.env.dir() / "untimed.pfw.gz").str());
         trace.add_reads(10, 5000, 1000);
         for (int i = 0; i < 3; ++i)
             trace.add(trace_event("cudaLaunchKernel", "CUDA", 1, 2, 0, 7, 1));
@@ -831,7 +832,7 @@ TEST_CASE("DFTracer Server - untimed pages of many records") {
         ServerFixture fx(1);
         if (!fx.ready()) return;
         {
-            GzTrace trace(fx.env.dir() + "/many_untimed.pfw.gz");
+            GzTrace trace((fx.env.dir() / "many_untimed.pfw.gz").str());
             trace.add(trace_event("read", "POSIX", 1, 1, 5000, 10, 1));
             for (int i = 1; i <= UNTIMED; ++i)
                 trace.add(trace_event(name, "CUDA", 1, 2, 0, i, 1));
@@ -886,7 +887,7 @@ TEST_CASE("DFTracer Server - viz summary cache persists and invalidates") {
     // proven in tests/domains/server/test_viz_store_cache.cpp.
     check_has(fx.serve_get("/api/viz/breaks"),
               "\"begin\":1000000,\"end\":1010000");
-    CHECK_FALSE(dstd::fs::exists(fx.env.dir() + "/.dftviz_summary").value());
+    CHECK_FALSE(dstd::fs::exists(fx.env.dir() / ".dftviz_summary").value());
 
     // Second run reads the stored summary; the result is unchanged.
     auto body = fx.serve_get("/api/viz/breaks");
@@ -989,7 +990,7 @@ TEST_CASE("DFTracer Server - calltree endpoint") {
 TEST_CASE("DFTracer Server - CM time_metric scales viz to microseconds") {
     ServerFixture fx(1);
     if (!fx.ready()) return;
-    auto ns_file = create_ns_pfw_gz(fx.env.dir());
+    auto ns_file = create_ns_pfw_gz(dstd::String(fx.env.dir().str()));
     REQUIRE(!ns_file.empty());
 
     int port = fx.start(false);

@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/domains/analysis/comparator/comparison_result.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -75,7 +76,7 @@ struct SideAggregate {
 /// Memory is the rows of the per-window query for one cut at a time, then the
 /// collapsed groups.
 coro::CoroTask<dstd::Result<SideAggregate>> aggregate_side(
-    dstd::Vector<dstd::String> files, dstd::String index_dir,
+    dstd::Vector<dstd::Path> files, dstd::Path index_dir,
     dstd::Vector<ComparisonFilter> filters, std::uint64_t window_us,
     std::size_t workers, dstd::StringIntern& strings);
 

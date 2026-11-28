@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -63,9 +64,9 @@ class Tracer {
     /// Writes into @p directory, which is made when missing. Gives nothing when
     /// it cannot be, after one warning that names it. Each tracer of a process
     /// numbers its files, so two communicators never write the same one.
-    static dstd::SharedPtr<Tracer> make(dstd::StringView directory);
+    static dstd::SharedPtr<Tracer> make(dstd::Path directory);
 
-    Tracer(dstd::String directory, std::uint64_t number);
+    Tracer(dstd::Path directory, std::uint64_t number);
     Tracer(const Tracer&) = delete;
     Tracer& operator=(const Tracer&) = delete;
     ~Tracer();
@@ -81,15 +82,15 @@ class Tracer {
 
    private:
     struct Sink {
-        dstd::String path;
+        dstd::Path path;
         dstd::String buffer;
         bool started = false;
     };
 
     void write_locked(Sink& sink);
-    void warn_once(dstd::StringView path, const dstd::Error& why);
+    void warn_once(dstd::PathView path, const dstd::Error& why);
 
-    dstd::String directory_;
+    dstd::Path directory_;
     std::uint64_t pid_ = 0;
     std::uint64_t number_ = 0;
     bool warned_ = false;

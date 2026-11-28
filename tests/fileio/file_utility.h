@@ -22,7 +22,7 @@ struct ScratchDir : dftu_utils_test::ScopedTestDir {
     }
 };
 
-inline void write(dftracer::utils::dstd::StringView path,
+inline void write(dftracer::utils::dstd::PathView path,
                   dftracer::utils::dstd::StringView content) {
     dftracer::utils::dstd::fs::write_file(dftracer::utils::dstd::PathView(path),
                                           content)
@@ -39,9 +39,9 @@ inline auto compress_file(
 /// Checks that @p result succeeded and wrote the file @p output.
 template <class Result>
 void check_written_to(const Result& result,
-                      dftracer::utils::dstd::StringView output) {
+                      dftracer::utils::dstd::PathView output) {
     REQUIRE(result.has_value());
-    CHECK(result->output_path == output);
+    CHECK(result->output_path.str() == output.str());
     CHECK(dftracer::utils::dstd::fs::exists(output).value());
 }
 

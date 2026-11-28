@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_PLUGINS_HOST_GLOBAL_PLUGINS_H
 
 #include <dftracer/utils/dstd/function.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 
@@ -27,19 +28,19 @@ dstd::Result<void> ensure_global_plugins();
 /// loaded, as `ensure_global_plugins` does for the environment's plugins. Every
 /// successful call must be matched by one @ref unload_plugin. Any error of the
 /// load names the path.
-dstd::Result<void> load_plugin(dstd::StringView path);
+dstd::Result<void> load_plugin(dstd::PathView path);
 
 /// Ends one @ref load_plugin of `path`. The plugin is dropped, and its formats
 /// unregistered, when the last load of it ends, unless the environment loaded
 /// it: that one stays for the process. An InvalidArgument error, and the load
 /// kept, when a plan of a scan through one of its formats is still open; a
 /// NotFound error for a path that is not loaded.
-dstd::Result<void> unload_plugin(dstd::StringView path);
+dstd::Result<void> unload_plugin(dstd::PathView path);
 
 /// Calls `use` with the global set that holds `path`, with the lock held, and
 /// returns true; false when none does. A @ref Plugins build of a path that is
 /// held shares the held entry through this, instead of registering it again.
-bool with_global_plugin(dstd::StringView path,
+bool with_global_plugin(dstd::PathView path,
                         dstd::Function<void(const Plugins&)> use);
 
 }  // namespace dftracer::utils::plugins::host

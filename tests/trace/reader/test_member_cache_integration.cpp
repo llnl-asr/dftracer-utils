@@ -37,21 +37,20 @@ TEST_SUITE("member_cache_integration") {
         const int n = 4000;
         const auto at =
             make_rechunk_case("mcache", "src.pfw.gz", make_trace(n));
-        const dstd::String& src = at.src;
-        const dstd::String& gz = at.gz;
-        const dstd::String& index_dir = at.index_dir;
+        const dstd::Path& src = at.src;
+        const dstd::Path& gz = at.gz;
+        const dstd::Path& index_dir = at.index_dir;
         dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
-            dftu_utils_test::ok(
-                co_await fileio::compress::gzip_rechunk_to_members(
-                    dstd::String(src), dstd::String(gz), /*member_size=*/4096,
-                    /*level=*/6));
+            auto rechunking = fileio::compress::gzip_rechunk_to_members(
+                src, gz, /*member_size=*/4096, /*level=*/6);
+            dftu_utils_test::ok(co_await rechunking);
             co_return;
         });
         {
             dftu_utils_test::run_coro(
                 [&](coro::Scope&) -> coro::CoroTask<void> {
                     auto config = dstd::make_shared<IndexBuildBatchConfig>();
-                    config->file_paths = {dstd::String(dstd::StringView(gz))};
+                    config->file_paths = {gz};
                     config->index_dir = index_dir;
                     auto r = co_await BatchBuilder::process(std::move(config));
                     REQUIRE(r.indexed + r.skipped == 1);
@@ -79,11 +78,11 @@ TEST_SUITE("member_cache_integration") {
             tasks.reserve(readers);
             for (int r = 0; r < readers; ++r) {
                 tasks.push_back(
-                    [](dstd::String gzp,
-                       dstd::String idxp) -> coro::CoroTask<std::int64_t> {
+                    [](dstd::Path gzp,
+                       dstd::Path idxp) -> coro::CoroTask<std::int64_t> {
                         trace::reader::TraceReader reader(
-                            trace::reader::TraceReaderConfig{
-                                dstd::String(gzp), dstd::String(idxp)});
+                            trace::reader::TraceReaderConfig{std::move(gzp),
+                                                             std::move(idxp)});
                         auto gen = dftu_utils_test::ok_items(
                             reader.read_lines(trace::reader::ReadConfig{}));
                         std::int64_t c = 0;

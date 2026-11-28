@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/runtime/fs/filesystem.h>
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/fs/fs_probes.h>
@@ -107,8 +108,8 @@ class LocalFile final : public FileSystemFile {
             }
             if (got == -EINTR) continue;
             if (got < 0) {
-                co_return dstd::Unexpected(
-                    dstd::internal::errno_error(static_cast<int>(-got), path_));
+                co_return dstd::Unexpected(dstd::internal::errno_error(
+                    static_cast<int>(-got), path_.str()));
             }
             co_return static_cast<std::size_t>(got);
         }
@@ -121,8 +122,8 @@ class LocalFile final : public FileSystemFile {
                 file_.native_handle(), data.data(), data.size(), offset);
             if (put == -EINTR) continue;
             if (put < 0) {
-                co_return dstd::Unexpected(
-                    dstd::internal::errno_error(static_cast<int>(-put), path_));
+                co_return dstd::Unexpected(dstd::internal::errno_error(
+                    static_cast<int>(-put), path_.str()));
             }
             co_return static_cast<std::size_t>(put);
         }
@@ -132,15 +133,15 @@ class LocalFile final : public FileSystemFile {
         const dstd::NativeHandle handle = file_.release();
         const ssize_t closed = co_await runtime::io::close(handle);
         if (closed < 0) {
-            co_return dstd::Unexpected(
-                dstd::internal::errno_error(static_cast<int>(-closed), path_));
+            co_return dstd::Unexpected(dstd::internal::errno_error(
+                static_cast<int>(-closed), path_.str()));
         }
         co_return dstd::Expected<void, dstd::Error>{};
     }
 
    private:
     dstd::File file_;
-    dstd::String path_;
+    dstd::Path path_;
 };
 
 class LocalFileSystem final : public FileSystem {

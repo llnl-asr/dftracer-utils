@@ -42,7 +42,7 @@ constexpr int EVENTS = 3;
 
 // A trace file of `rows` events, indexed, ready for a View.
 ViewFile file_of(dftu_utils_test::TestEnvironment& env, int rows) {
-    return plugin_test::op_trace(env.dir() + "/f", 0, rows, 3);
+    return plugin_test::op_trace((env.dir() / "f").str(), 0, rows, 3);
 }
 
 // "toy_node.dup" is also a node; a `call` naming it must reach this op.

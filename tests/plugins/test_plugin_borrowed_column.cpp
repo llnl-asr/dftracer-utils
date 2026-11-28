@@ -50,7 +50,7 @@ dftu_dataframe* input_frame() {
 
 dstd::Result<plugins::host::Plugins> load_plugin() {
     return plugins::host::Plugins::Builder()
-        .add(BORROWED_FRAME_PLUGIN_PATH)
+        .add(dstd::Path(BORROWED_FRAME_PLUGIN_PATH))
         .build();
 }
 

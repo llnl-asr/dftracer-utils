@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -34,9 +35,9 @@ constexpr int NEW_EVENTS = 1500;
 constexpr std::size_t MEMBER_BYTES = 64 * 1024;
 constexpr int MEMBER_EVENTS = 6000;
 
-void write_events(dstd::CStringView gz, dstd::StringView cat, int n,
+void write_events(dstd::PathView gz, dstd::StringView cat, int n,
                   std::size_t member_bytes, dstd::StringView odd_cat = {}) {
-    const dstd::String plain = dstd::String(gz) + ".plain";
+    const dstd::Path plain = dftu_utils_test::with_suffix(gz, ".plain");
     {
         dftu_utils_test::FileOut ofs(plain);
         ofs << "[\n";
@@ -50,23 +51,22 @@ void write_events(dstd::CStringView gz, dstd::StringView cat, int n,
     }
     if (member_bytes)
         REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(
-            plain, dstd::String(gz), member_bytes));
+            plain, dstd::Path(gz), member_bytes));
     else
-        REQUIRE(
-            dftu_utils_test::compress_file_to_gzip(plain, dstd::String(gz)));
+        REQUIRE(dftu_utils_test::compress_file_to_gzip(plain, dstd::Path(gz)));
     dstd::fs::remove(plain).discard();
 }
 
-void rewrite_events(dstd::CStringView gz, dstd::StringView cat, int n,
+void rewrite_events(dstd::PathView gz, dstd::StringView cat, int n,
                     std::size_t member_bytes = 0) {
     const auto before = dstd::fs::mtime_ns(gz).value();
     write_events(gz, cat, n, member_bytes);
     REQUIRE(dstd::fs::set_mtime_ns(gz, before + 10'000'000'000ULL).has_value());
 }
 
-coro::CoroTask<void> build_tier(dstd::String gz, dstd::String index_dir = "") {
+coro::CoroTask<void> build_tier(dstd::Path gz, dstd::Path index_dir = {}) {
     dftracer::utils::trace::index::build::ResolveAndBuildInput in;
-    in.files.push_back(dstd::String(dstd::StringView(gz)));
+    in.files.push_back(gz);
     in.index_dir = std::move(index_dir);
     in.require_checkpoints = true;
     co_await coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
@@ -103,8 +103,8 @@ std::size_t rows(const View& v, dstd::StringView q) {
     return dftu_utils_test::ok(v.duql(q).collect().get()).num_rows();
 }
 
-View dir_view(dstd::CStringView dir, dstd::CStringView root = "") {
-    return run(View::from_directory(dstd::String(dir), dstd::String(root)));
+View dir_view(dstd::PathView dir, dstd::PathView root = "") {
+    return run(View::from_directory(dstd::Path(dir), dstd::Path(root)));
 }
 
 std::int64_t count_by(const dataframe::DataFrame& df, dstd::StringView cat) {
@@ -131,7 +131,7 @@ TEST_SUITE("ViewIndexFreshness") {
     TEST_CASE("a rewritten trace gives the rows of its new content") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/t.pfw.gz";
+        const dstd::Path gz = env.dir() / "t.pfw.gz";
         write_events(gz, "A", OLD_EVENTS, 0);
         (void)run(dir_view(env.dir()).agg({{AggOp::Count, "", "n"}}).collect());
         CHECK(rows(dir_view(env.dir()), R"(cat == "A")") == OLD_EVENTS);
@@ -146,7 +146,7 @@ TEST_SUITE("ViewIndexFreshness") {
     TEST_CASE("an aggregation after a rewrite counts the new content") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/t.pfw.gz";
+        const dstd::Path gz = env.dir() / "t.pfw.gz";
         write_events(gz, "A", OLD_EVENTS, 0);
         run(build_tier(gz));
         const auto first = by_cat(dir_view(env.dir()));
@@ -162,7 +162,7 @@ TEST_SUITE("ViewIndexFreshness") {
         "an identical rewrite is rebuilt and then served from the index") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/t.pfw.gz";
+        const dstd::Path gz = env.dir() / "t.pfw.gz";
         write_events(gz, "A", MEMBER_EVENTS, MEMBER_BYTES);
         CHECK(rows(dir_view(env.dir()), R"(cat == "A")") == MEMBER_EVENTS);
 
@@ -173,9 +173,10 @@ TEST_SUITE("ViewIndexFreshness") {
             static_cast<std::uint64_t>(fileio::get_file_modification_time(gz));
 
         CHECK(rows(dir_view(env.dir()), R"(cat == "A")") == MEMBER_EVENTS);
-        const auto snapshot = dftu_utils_test::index_snapshot(
-            dstd::String(determine_index_path(gz, "")));
-        const auto file = dftu_utils_test::require_indexed_file(snapshot, gz);
+        const auto snapshot =
+            dftu_utils_test::index_snapshot(determine_index_path(gz));
+        const auto file =
+            dftu_utils_test::require_indexed_file(snapshot, gz.str());
         CHECK(file.stat().mtime == want);
         CHECK(rows(dir_view(env.dir()), R"(cat == "B")") == 0);
     }
@@ -183,13 +184,13 @@ TEST_SUITE("ViewIndexFreshness") {
     TEST_CASE("a rebuild leaves the other directories of a shared root alone") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String d1 = env.dir() + "/d1";
-        const dstd::String d2 = env.dir() + "/d2";
-        const dstd::String root = env.dir() + "/shared";
+        const dstd::Path d1 = env.dir() / "d1";
+        const dstd::Path d2 = env.dir() / "d2";
+        const dstd::Path root = env.dir() / "shared";
         REQUIRE(dstd::fs::create_directories(d1).has_value());
         REQUIRE(dstd::fs::create_directories(d2).has_value());
-        const dstd::String f1 = d1 + "/a.pfw.gz";
-        const dstd::String f2 = d2 + "/b.pfw.gz";
+        const dstd::Path f1 = d1 / "a.pfw.gz";
+        const dstd::Path f2 = d2 / "b.pfw.gz";
         write_events(f1, "A", OLD_EVENTS, 0);
         write_events(f2, "C", MEMBER_EVENTS, MEMBER_BYTES);
         run(build_tier(f1, root));
@@ -197,13 +198,14 @@ TEST_SUITE("ViewIndexFreshness") {
         CHECK(rows(dir_view(d1, root), R"(cat == "A")") == OLD_EVENTS);
         CHECK(rows(dir_view(d2, root), R"(cat == "C")") == MEMBER_EVENTS);
 
-        const auto idx = dstd::String(determine_index_path(f1, root));
+        const auto idx = determine_index_path(f1, root.str());
 
         rewrite_events(f1, "B", NEW_EVENTS);
         CHECK(rows(dir_view(d1, root), R"(cat == "B")") == NEW_EVENTS);
 
         const auto snapshot = dftu_utils_test::index_snapshot(idx);
-        const auto other = dftu_utils_test::require_indexed_file(snapshot, f2);
+        const auto other =
+            dftu_utils_test::require_indexed_file(snapshot, f2.str());
         CHECK(
             other.stat().mtime ==
             static_cast<std::uint64_t>(fileio::get_file_modification_time(f2)));
@@ -217,19 +219,21 @@ TEST_SUITE("ViewIndexFreshness") {
         constexpr int FILES = 40;
         dstd::Vector<dstd::String> files;
         for (int i = 0; i < FILES; ++i) {
-            const dstd::String gz =
-                env.dir() + "/t" + dstd::to_string(100 + i) + ".pfw.gz";
+            const dstd::Path gz =
+                env.dir() /
+                (dstd::String("t") + dstd::to_string(100 + i) + ".pfw.gz");
             write_events(gz, "A", 50, 0);
-            files.push_back(gz);
+            files.push_back(dstd::String(gz.str()));
         }
         run(build_files(files));
         const dstd::Set<int> rewritten = {3, 17, 38};
         for (const int i : rewritten) rewrite_events(files[i], "B", 60);
         for (int i = FILES; i < FILES + 2; ++i) {
-            const dstd::String gz =
-                env.dir() + "/t" + dstd::to_string(100 + i) + ".pfw.gz";
+            const dstd::Path gz =
+                env.dir() /
+                (dstd::String("t") + dstd::to_string(100 + i) + ".pfw.gz");
             write_events(gz, "A", 50, 0);
-            files.push_back(gz);
+            files.push_back(dstd::String(gz.str()));
         }
 
         const auto result = run(resolve_files(files));
@@ -244,7 +248,7 @@ TEST_SUITE("ViewIndexFreshness") {
         for (std::size_t i = 0; i < result.cached.size(); ++i) {
             const auto& cached = result.cached[i];
             CHECK(expected.count(cached.file_index) == 0);
-            CHECK(dstd::StringView(cached.file_path) ==
+            CHECK(cached.file_path ==
                   dstd::StringView(files[cached.file_index]));
             if (i > 0) CHECK(cached.file_index > last);
             last = cached.file_index;
@@ -254,15 +258,13 @@ TEST_SUITE("ViewIndexFreshness") {
     TEST_CASE("from_file without an index path prunes with the default index") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dstd::String gz = env.dir() + "/t.pfw.gz";
+        const dstd::Path gz = env.dir() / "t.pfw.gz";
         write_events(gz, "A", MEMBER_EVENTS, MEMBER_BYTES, "RARE");
         REQUIRE(dftu_utils_test::build_index(gz));
 
         NullSink sink;
-        const auto stats = dftu_utils_test::ok(View::from_file(dstd::String(gz))
-                                                   .duql(R"(cat == "RARE")")
-                                                   .sink_json(sink)
-                                                   .get());
+        const auto stats = dftu_utils_test::ok(
+            View::from_file(gz).duql(R"(cat == "RARE")").sink_json(sink).get());
         CHECK(stats.events_matched == 3);
         CHECK(stats.chunks_skipped > 0);
     }

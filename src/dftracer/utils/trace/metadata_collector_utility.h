@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/archive_format.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer_factory.h>
 #include <dftracer/utils/trace/reader/internal/reader_factory.h>
@@ -14,8 +15,8 @@ namespace dftracer::utils::trace {
  * @brief Input for DFTracer file metadata collection.
  */
 struct MetadataCollectorUtilityInput {
-    dstd::String file_path;
-    dstd::String index_path;  ///< Empty for plain files, otherwise `.dftindex`.
+    dstd::Path file_path;
+    dstd::Path index_path;  ///< Empty for plain files, otherwise `.dftindex`.
     std::size_t checkpoint_size = dftracer::utils::trace::index::gzip::
         CheckpointIndexer::DEFAULT_CHECKPOINT_SIZE;
     bool force_rebuild = false;
@@ -24,7 +25,7 @@ struct MetadataCollectorUtilityInput {
     MetadataCollectorUtilityInput() = default;
 
     MetadataCollectorUtilityInput(
-        dstd::String fpath, dstd::String ipath = "",
+        dstd::Path fpath, dstd::Path ipath = {},
         std::size_t ckpt = dftracer::utils::trace::index::gzip::
             CheckpointIndexer::DEFAULT_CHECKPOINT_SIZE,
         bool force = false, bool hash = false)
@@ -34,13 +35,13 @@ struct MetadataCollectorUtilityInput {
           force_rebuild(force),
           compute_hash(hash) {}
 
-    static MetadataCollectorUtilityInput from_file(dstd::String path) {
+    static MetadataCollectorUtilityInput from_file(dstd::Path path) {
         MetadataCollectorUtilityInput input;
         input.file_path = std::move(path);
         return input;
     }
 
-    MetadataCollectorUtilityInput& with_index(dstd::String idx) {
+    MetadataCollectorUtilityInput& with_index(dstd::Path idx) {
         index_path = std::move(idx);
         return *this;
     }
@@ -72,8 +73,8 @@ struct MetadataCollectorUtilityInput {
  * @brief Output from DFTracer file metadata collection.
  */
 struct MetadataCollectorUtilityOutput {
-    dstd::String file_path;
-    dstd::String index_path;  ///< Root-local `.dftindex` path when available.
+    dstd::Path file_path;
+    dstd::Path index_path;  ///< Root-local `.dftindex` path when available.
     double size_mb = 0;
     std::size_t start_line = 0;
     std::size_t end_line = 0;

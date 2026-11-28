@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -126,7 +127,7 @@ void format_metadata(dstd::String& out, dstd::StringView name,
 /// close() discards its output. Not thread-safe.
 class TraceWriter {
    public:
-    static dstd::Result<TraceWriter> open(dstd::StringView path,
+    static dstd::Result<TraceWriter> open(dstd::Path path,
                                           TraceWriterOptions opts = {});
 
     TraceWriter(TraceWriter&&) noexcept;

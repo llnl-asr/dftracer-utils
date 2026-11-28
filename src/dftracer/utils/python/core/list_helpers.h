@@ -3,11 +3,13 @@
 #define DFTRACER_UTILS_PYTHON_CORE_LIST_HELPERS_H
 
 #include <Python.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <cstddef>
+#include <type_traits>
 
 // Append the strings of a Python list to `out`. NULL or None is a no-op
 // success (callers that require the argument reject None before calling). A
@@ -56,11 +58,17 @@ inline PyObject *list_from(Items &&items, Make make) {
 }
 
 // New Python list of the strings of `items`, whose elements convert to a
-// StringView. NULL with the error set on failure.
+// StringView or are a dstd::Path. NULL with the error set on failure.
 template <class Items>
 inline PyObject *str_list_from(const Items &items) {
     return list_from(items, [](const auto &text) {
-        const dftracer::utils::dstd::StringView view(text);
+        const dftracer::utils::dstd::StringView view = [&] {
+            if constexpr (std::is_same_v<std::decay_t<decltype(text)>,
+                                         dftracer::utils::dstd::Path>)
+                return text.str();
+            else
+                return dftracer::utils::dstd::StringView(text);
+        }();
         return PyUnicode_FromStringAndSize(
             view.data(), static_cast<Py_ssize_t>(view.size()));
     });

@@ -50,7 +50,7 @@ constexpr std::size_t CHECKPOINT_SIZE = 2048;
 // an integer, and every third event is a pre-aggregated counter, which the
 // counters skip. App counters and plain events share the trace and are not
 // counters at all.
-dstd::String write_trace(dstd::CStringView dir) {
+dstd::Path write_trace(dstd::PathView dir) {
     dstd::String out;
     for (int i = 0; i < 24; ++i) {
         const dstd::String host = (i % 2 == 0) ? "h1" : "h2";
@@ -82,9 +82,9 @@ dstd::String write_trace(dstd::CStringView dir) {
                                                      CHECKPOINT_SIZE);
 }
 
-IndexerOptions with_aggregation(dstd::CStringView index_dir) {
+IndexerOptions with_aggregation(dstd::PathView index_dir) {
     IndexerOptions o;
-    o.index_dir = index_dir;
+    o.index_dir = dstd::Path(index_dir);
     o.checkpoint_size = CHECKPOINT_SIZE;
     schemas::dft::agg::AggregationConfig c;
     c.time_interval_us = 1'000'000;
@@ -222,10 +222,9 @@ struct Blocks {
     std::size_t other_rows = 0;
 };
 
-Blocks blocks_of(dstd::CStringView gz, dstd::CStringView idx) {
+Blocks blocks_of(dstd::PathView gz, dstd::PathView idx) {
     Blocks out;
-    const auto index_path =
-        dstd::String(trace::internal::determine_index_path(gz, idx));
+    const auto index_path = trace::internal::determine_index_path(gz, idx);
     const auto snapshot =
         dftu_utils_test::ok(trace::index::plan::open_snapshot(index_path));
     const auto file = snapshot.file(fileio::get_logical_path(gz));
@@ -248,13 +247,13 @@ Blocks blocks_of(dstd::CStringView gz, dstd::CStringView idx) {
     return out;
 }
 
-auto build_and_collect(dstd::CStringView gz, dstd::CStringView idx) {
+auto build_and_collect(dstd::PathView gz, dstd::PathView idx) {
     dftu_utils_test::ok(
         dftu_utils_test::ok(
-            Indexer::open({dstd::String(gz)}, with_aggregation(idx)))
+            Indexer::open({dstd::String(gz.str())}, with_aggregation(idx)))
             .build());
     return dftu_utils_test::ok(
-        trace::views::View::from_files({{dstd::String(gz), dstd::String(idx)}})
+        trace::views::View::from_files({{dstd::Path(gz), dstd::Path(idx)}})
             .collect_index_records()
             .get());
 }
@@ -265,7 +264,7 @@ TEST_SUITE("CountersColumns") {
     TEST_CASE("the counters of the index are the per-second means") {
         dftu_utils_test::TestEnvironment env(10);
         const auto gz = write_trace(env.dir());
-        const dstd::String idx = env.dir() + "/idx";
+        const dstd::Path idx = env.dir() / "idx";
         const auto typed = build_and_collect(gz, idx);
         check_against(typed.counters, expected_groups());
 
@@ -280,7 +279,7 @@ TEST_SUITE("CountersColumns") {
     TEST_CASE("a shard split splits the counters without a repeat") {
         dftu_utils_test::TestEnvironment env(10);
         const auto gz = write_trace(env.dir());
-        const dstd::String idx = env.dir() + "/idx";
+        const dstd::Path idx = env.dir() / "idx";
         const auto whole = build_and_collect(gz, idx);
         check_against(whole.counters, expected_groups());
 
@@ -299,13 +298,11 @@ TEST_SUITE("CountersColumns") {
         CHECK_FALSE(hi.empty());
 
         const auto first =
-            dftu_utils_test::ok(trace::views::View::from_files(
-                                    {{dstd::String(gz), dstd::String(idx)}})
+            dftu_utils_test::ok(trace::views::View::from_files({{gz, idx}})
                                     .collect_index_records(0, boundary)
                                     .get());
         const auto second =
-            dftu_utils_test::ok(trace::views::View::from_files(
-                                    {{dstd::String(gz), dstd::String(idx)}})
+            dftu_utils_test::ok(trace::views::View::from_files({{gz, idx}})
                                     .collect_index_records(boundary, 4096)
                                     .get());
         check_against(first.counters, lo);

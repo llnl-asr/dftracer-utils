@@ -126,7 +126,7 @@ PyObject *sink_output_py(PyObject *, PyObject *args) {
     auto rt = runtime_from_arg(runtime_obj);
     if (!rt) return nullptr;
     trace::writer::OutputOptions options;
-    options.path = dstd::String(path);
+    options.path = dstd::Path(dstd::StringView(path));
     options.rows = dstd::StringView(kind) == "events"
                        ? trace::writer::OutputRows::Events
                        : trace::writer::OutputRows::Records;
@@ -177,8 +177,8 @@ PyObject *sink_output_py(PyObject *, PyObject *args) {
         if (!files) return nullptr;
         for (std::size_t i = 0; i < summary.files.size(); ++i) {
             PyObject *name = PyUnicode_FromStringAndSize(
-                summary.files[i].data(),
-                static_cast<Py_ssize_t>(summary.files[i].size()));
+                summary.files[i].str().data(),
+                static_cast<Py_ssize_t>(summary.files[i].str().size()));
             if (!name) {
                 Py_DECREF(files);
                 return nullptr;
@@ -186,8 +186,8 @@ PyObject *sink_output_py(PyObject *, PyObject *args) {
             PyList_SET_ITEM(files, static_cast<Py_ssize_t>(i), name);
         }
         PyObject *result =
-            Py_BuildValue("(s#KN)", summary.root.data(),
-                          static_cast<Py_ssize_t>(summary.root.size()),
+            Py_BuildValue("(s#KN)", summary.root.str().data(),
+                          static_cast<Py_ssize_t>(summary.root.str().size()),
                           static_cast<unsigned long long>(summary.rows), files);
         return result;
     });

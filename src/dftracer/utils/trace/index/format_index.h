@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/internal/file_format_registry.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -64,8 +65,8 @@ coro::CoroTask<dstd::Result<void>> build_format_index(
 /// What a scan of a format's file asks the index.
 struct FormatScan {
     /// The index directory; empty puts the index beside the file.
-    dstd::StringView index_dir;
-    dstd::StringView path;
+    dstd::PathView index_dir;
+    dstd::PathView path;
     dstd::StringView format;
     /// The version text of the plugin that registered the format.
     dstd::StringView plugin_version;

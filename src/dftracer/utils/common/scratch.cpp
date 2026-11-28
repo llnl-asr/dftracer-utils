@@ -228,7 +228,7 @@ ScratchSession::~ScratchSession() {
 }
 
 dstd::Optional<ScratchSession> staged_build_scratch(
-    dstd::Span<const dstd::String> files) {
+    dstd::Span<const dstd::Path> files) {
     std::uint64_t input_bytes = 0;
     for (const auto& file : files) {
         InputFileStat st;

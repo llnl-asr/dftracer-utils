@@ -72,7 +72,8 @@ TEST_SUITE("DFTracerInfo") {
             REQUIRE(!f.empty());
         }
 
-        int rc = dftu_utils_test::run_tool(binary, {env.dir()});
+        int rc =
+            dftu_utils_test::run_tool(binary, {dstd::String(env.dir().str())});
         CHECK(rc == 0);
     }
 

@@ -39,8 +39,8 @@ inline constexpr std::size_t VIZ_RESULT_CACHE_BYTES = 256UL * 1024 * 1024;
 class TraceIndex {
    public:
     struct FileInfo {
-        dstd::String path;
-        dstd::String index_path;
+        dstd::Path path;
+        dstd::Path index_path;
         bool has_bloom_data = false;
         bool has_checkpoint_index = false;
         std::uint64_t min_timestamp_us = 0;
@@ -62,7 +62,7 @@ class TraceIndex {
             stats;
     };
 
-    TraceIndex(dstd::String directory, dstd::String index_dir,
+    TraceIndex(dstd::Path directory, dstd::Path index_dir,
                std::size_t max_concurrent = 8,
                std::size_t checkpoint_size =
                    common::constants::indexer::DEFAULT_CHECKPOINT_SIZE);
@@ -79,7 +79,7 @@ class TraceIndex {
     const dstd::Vector<FileInfo>& files() const { return files_; }
 
     /// Find a file by its path. Returns nullptr if not found.
-    const FileInfo* find_file(dstd::StringView path) const;
+    const FileInfo* find_file(dstd::PathView path) const;
 
     /// Find a file by index. Returns nullptr if out of range.
     const FileInfo* file_at(std::size_t index) const;
@@ -89,8 +89,8 @@ class TraceIndex {
     /// nullptr when the file has no index or the read fails. Thread-safe.
     dstd::SharedPtr<const FileChunkMeta> chunk_meta(const FileInfo& file);
 
-    const dstd::String& directory() const { return directory_; }
-    const dstd::String& index_dir() const { return index_dir_; }
+    dstd::PathView directory() const { return directory_; }
+    dstd::PathView index_dir() const { return index_dir_; }
     std::size_t max_concurrent() const { return max_concurrent_; }
 
     /// The record schema of the served files (a viewer reads one), from the
@@ -218,12 +218,12 @@ class TraceIndex {
     static coro::CoroTask<void> write_viz_result(dstd::SharedPtr<VizStore> viz,
                                                  dstd::String stored_key,
                                                  dstd::String body,
-                                                 dstd::String directory);
+                                                 dstd::Path directory);
     /// The fingerprint of the folder as it stands, from one stat per file.
     dstd::String compute_folder_fingerprint() const;
 
-    dstd::String directory_;
-    dstd::String index_dir_;
+    dstd::Path directory_;
+    dstd::Path index_dir_;
     dstd::Vector<FileInfo> files_;
     dstd::HashMap<dstd::String, std::size_t> path_to_index_;
     std::uint64_t global_min_ts_ = std::numeric_limits<std::uint64_t>::max();

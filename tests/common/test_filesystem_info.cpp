@@ -61,11 +61,11 @@ TEST_CASE("find_mountpoint returns a mounted ancestor") {
 }
 
 TEST_CASE("ScratchSession creates and cleans up its directory") {
-    dstd::String dir;
+    dstd::Path dir;
     {
         common::ScratchSession s;
         REQUIRE(s.valid());  // /tmp forced above
-        dir = dstd::String(s.dir().str());
+        dir = s.dir();
         CHECK(dstd::fs::exists(dir).value());
         CHECK(dstd::fs::is_directory(dir).value());
     }
@@ -73,11 +73,11 @@ TEST_CASE("ScratchSession creates and cleans up its directory") {
 }
 
 TEST_CASE("ScratchSession release keeps the directory") {
-    dstd::String dir;
+    dstd::Path dir;
     {
         common::ScratchSession s;
         REQUIRE(s.valid());
-        dir = dstd::String(s.dir().str());
+        dir = s.dir();
         s.release();
     }
     CHECK(dstd::fs::exists(dir).value());
@@ -87,18 +87,17 @@ TEST_CASE("ScratchSession release keeps the directory") {
 TEST_CASE("publish_path moves a built directory to its destination") {
     common::ScratchSession s;
     REQUIRE(s.valid());
-    const dstd::String src = dstd::fmt<"{}/build">(s.dir().str());
+    const dstd::Path src = s.dir() / "build";
     REQUIRE(dstd::fs::create_directories(src).has_value());
     {
-        dftu_utils_test::FileOut(dstd::fmt<"{}/marker.txt">(src)) << "hello";
+        dftu_utils_test::FileOut(src / "marker.txt") << "hello";
     }
 
-    const dstd::String dst = dstd::fmt<"{}/published">(s.dir().str());
-    CHECK(common::publish_path(dstd::PathView(src), dstd::PathView(dst))
-              .has_value());
+    const dstd::Path dst = s.dir() / "published";
+    CHECK(common::publish_path(src, dst).has_value());
 
     CHECK_FALSE(dstd::fs::exists(src).value());
-    CHECK(dstd::fs::exists(dstd::fmt<"{}/marker.txt">(dst)).value());
+    CHECK(dstd::fs::exists(dst / "marker.txt").value());
 }
 
 TEST_CASE("should_stage honors the never override") {

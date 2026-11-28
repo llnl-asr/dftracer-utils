@@ -46,7 +46,7 @@ class Recorder : public trace::index::build::IndexVisitor {
     }
 };
 
-trace::index::gzip::GzipBuildArtifacts build(dstd::CStringView path,
+trace::index::gzip::GzipBuildArtifacts build(dstd::PathView path,
                                              Recorder* rec) {
     dstd::Optional<trace::index::gzip::GzipBuildArtifacts> arts;
     dftu_utils_test::run_coro([&](coro::Scope& scope) -> coro::CoroTask<void> {
@@ -250,6 +250,7 @@ TEST_SUITE("gzip indexer arguments") {
     TEST_CASE("a gzip indexer over unchecked arguments ends the process" *
               doctest::skip()) {
         fresh_process::announce_abort();
-        trace::index::gzip::GzipIndexer indexer("", "/tmp/dftu_unchecked_idx");
+        trace::index::gzip::GzipIndexer indexer(
+            dstd::Path(), dstd::Path("/tmp/dftu_unchecked_idx"));
     }
 }

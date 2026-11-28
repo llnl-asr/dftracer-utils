@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/memory/cgroup.h>
 
@@ -17,7 +18,7 @@ namespace dftracer::utils::common {
 namespace {
 
 // A cgroup file holds a number, or "max" and "-1" for no limit.
-dstd::Optional<std::size_t> read_count(dstd::StringView dir,
+dstd::Optional<std::size_t> read_count(dstd::PathView dir,
                                        dstd::StringView leaf) {
     const auto text = memory::read_cgroup_file(dir, leaf);
     if (text.empty()) return dstd::nullopt;
@@ -28,10 +29,10 @@ dstd::Optional<std::size_t> read_count(dstd::StringView dir,
 // `level` returns the limit a directory sets, or 0 for none. The result is the
 // smallest, 0 when no level sets one.
 template <class Level>
-std::size_t smallest_limit(dstd::StringView root, dstd::StringView cg_path,
+std::size_t smallest_limit(dstd::PathView root, dstd::StringView cg_path,
                            Level&& level) {
     std::size_t smallest = 0;
-    memory::for_each_cgroup_dir(root, cg_path, [&](dstd::StringView dir) {
+    memory::for_each_cgroup_dir(root, cg_path, [&](dstd::PathView dir) {
         const std::size_t n = level(dir);
         if (n != 0 && (smallest == 0 || n < smallest)) smallest = n;
         return false;
@@ -41,7 +42,7 @@ std::size_t smallest_limit(dstd::StringView root, dstd::StringView cg_path,
 
 std::size_t ceil_div(std::size_t a, std::size_t b) { return (a + b - 1) / b; }
 
-std::size_t v2_cpu_level(dstd::StringView dir) {
+std::size_t v2_cpu_level(dstd::PathView dir) {
     const auto text = memory::read_cgroup_file(dir, "/cpu.max");
     const std::size_t space = text.find(' ');
     if (space == dstd::StringView::npos) return 0;
@@ -53,7 +54,7 @@ std::size_t v2_cpu_level(dstd::StringView dir) {
     return ceil_div(*quota, *period);
 }
 
-std::size_t v1_cpu_level(dstd::StringView dir) {
+std::size_t v1_cpu_level(dstd::PathView dir) {
     const auto quota = read_count(dir, "/cpu.cfs_quota_us");
     const auto period = read_count(dir, "/cpu.cfs_period_us");
     if (!quota || !period || *quota == 0 || *period == 0) return 0;
@@ -62,7 +63,7 @@ std::size_t v1_cpu_level(dstd::StringView dir) {
 
 // Room in one level, plus one so that a full group (0 left) is told apart from
 // "no limit" by smallest_limit.
-std::size_t pids_level(dstd::StringView dir) {
+std::size_t pids_level(dstd::PathView dir) {
     const auto max = read_count(dir, "/pids.max");
     if (!max) return 0;
     const auto current = read_count(dir, "/pids.current").value_or(0);
@@ -73,13 +74,14 @@ std::size_t pids_level(dstd::StringView dir) {
 
 std::size_t cgroup_cpu_limit(const CgroupFs& fs) {
     const memory::CgroupPaths v2 =
-        memory::read_self_cgroup_paths(fs.proc_cgroup, "cpu");
+        memory::read_self_cgroup_paths(fs.proc_cgroup.str(), "cpu");
     if (!v2.v2.empty()) {
-        const std::size_t n = smallest_limit(fs.root, v2.v2, v2_cpu_level);
+        const std::size_t n =
+            smallest_limit(fs.root.str(), v2.v2, v2_cpu_level);
         if (n != 0) return n;
     }
     if (!v2.v1.empty()) {
-        const dstd::String root = dstd::fmt<"{}/cpu">(fs.root);
+        const dstd::String root = dstd::fmt<"{}/cpu">(fs.root.str());
         return smallest_limit(root, v2.v1, v1_cpu_level);
     }
     return 0;
@@ -87,11 +89,12 @@ std::size_t cgroup_cpu_limit(const CgroupFs& fs) {
 
 std::size_t cgroup_thread_room(const CgroupFs& fs) {
     const memory::CgroupPaths paths =
-        memory::read_self_cgroup_paths(fs.proc_cgroup, "pids");
+        memory::read_self_cgroup_paths(fs.proc_cgroup.str(), "pids");
     std::size_t room = 0;
-    if (!paths.v2.empty()) room = smallest_limit(fs.root, paths.v2, pids_level);
+    if (!paths.v2.empty())
+        room = smallest_limit(fs.root.str(), paths.v2, pids_level);
     if (room == 0 && !paths.v1.empty()) {
-        const dstd::String root = dstd::fmt<"{}/pids">(fs.root);
+        const dstd::String root = dstd::fmt<"{}/pids">(fs.root.str());
         room = smallest_limit(root, paths.v1, pids_level);
     }
     return room == 0 ? UNLIMITED_THREADS : room - 1;

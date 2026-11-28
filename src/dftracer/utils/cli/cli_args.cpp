@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/to_chars.h>
 
@@ -135,30 +136,51 @@ ArgSpec& ArgParser::flag(bool& target, Names names, StringView help) {
     return *specs_.back();
 }
 
-ArgSpec& ArgParser::option(StringView& target, Names names, StringView help) {
+template <class T>
+ArgSpec& ArgParser::add_single(T& target, Names names, StringView help) {
     ArgSpec& spec = add_value(names, help, String(), true);
-    spec.default_view_ = target;
+    spec.default_view_ = StringView(target);
     spec.quote_default_ = true;
     spec.set_ = [&target](StringView text) -> Optional<String> {
-        target = text;
+        target = T(text);
         return dstd::nullopt;
     };
     return spec;
 }
 
-ArgSpec& ArgParser::option(Vector<StringView>& target, Names names,
-                           StringView help) {
+template <class T>
+ArgSpec& ArgParser::add_many(Vector<T>& target, Names names, StringView help) {
     String repr = "{";
-    dstd::fmt_append_join<", ">(
-        repr, target, [](String& o, StringView t) { o += quoted(t); });
+    dstd::fmt_append_join<", ">(repr, target, [](String& o, const T& t) {
+        o += quoted(StringView(t));
+    });
     repr += "}";
     ArgSpec& spec = add_value(names, help, std::move(repr), true);
     spec.kind_ = ArgSpec::Kind::Many;
     spec.set_ = [&target](StringView text) -> Optional<String> {
-        target.push_back(text);
+        target.emplace_back(text);
         return dstd::nullopt;
     };
     return spec;
+}
+
+ArgSpec& ArgParser::option(StringView& target, Names names, StringView help) {
+    return add_single(target, names, help);
+}
+
+ArgSpec& ArgParser::option(dstd::PathView& target, Names names,
+                           StringView help) {
+    return add_single(target, names, help);
+}
+
+ArgSpec& ArgParser::option(Vector<dstd::PathView>& target, Names names,
+                           StringView help) {
+    return add_many(target, names, help);
+}
+
+ArgSpec& ArgParser::option(Vector<StringView>& target, Names names,
+                           StringView help) {
+    return add_many(target, names, help);
 }
 
 ArgSpec& ArgParser::add_bytes(Names names, StringView help,
@@ -268,18 +290,29 @@ ArgSpec& ArgParser::optional_duration(Optional<double>& target,
     return spec;
 }
 
-ArgSpec& ArgParser::positional(Vector<StringView>& target, StringView name,
-                               StringView help) {
+template <class T>
+ArgSpec& ArgParser::add_positional(Vector<T>& target, StringView name,
+                                   StringView help) {
     auto spec = dstd::make_unique<ArgSpec>();
     spec->kind_ = ArgSpec::Kind::Positional;
     spec->names_.emplace_back(name);
     spec->help_ = help;
     spec->set_ = [&target](StringView text) -> Optional<String> {
-        target.push_back(text);
+        target.emplace_back(text);
         return dstd::nullopt;
     };
     specs_.push_back(std::move(spec));
     return *specs_.back();
+}
+
+ArgSpec& ArgParser::positional(Vector<StringView>& target, StringView name,
+                               StringView help) {
+    return add_positional(target, name, help);
+}
+
+ArgSpec& ArgParser::positional(Vector<dstd::PathView>& target, StringView name,
+                               StringView help) {
+    return add_positional(target, name, help);
 }
 
 String ArgParser::help() const {

@@ -369,7 +369,10 @@ class TestPathParsing:
     )
     def test_a_hundred_thousand_distinct_paths_construct_quickly(self):
         with Environment() as env:
-            paths = [f"{env.temp_dir}/some/long/dir/trace-{i:08d}.pfw.gz" for i in range(100_000)]
+            paths = [
+                os.path.join(env.temp_dir, "some", "long", "dir", f"trace-{i:08d}.pfw.gz")
+                for i in range(100_000)
+            ]
             start = time.monotonic()
             _indexer(paths, os.path.join(env.temp_dir, "idx"))
             assert time.monotonic() - start < 2.0

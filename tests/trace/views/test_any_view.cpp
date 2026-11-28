@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
@@ -22,8 +23,8 @@ constexpr int RECORDS = 3000;
 // Records whose `tags` hold 2 to 4 copies of "t<i / 300>", so each run of 300
 // records, and so each chunk, holds its own tag; `sizes` holds [i % 7, i].
 // Record 2999 also carries "rare" at position 5.
-dstd::String write_tagged(TestEnvironment& env, std::size_t path_budget) {
-    const dstd::String plain = env.dir() + "/tagged.ndjson";
+dstd::Path write_tagged(TestEnvironment& env, std::size_t path_budget) {
+    const dstd::Path plain = env.dir() / "tagged.ndjson";
     {
         dftu_utils_test::FileOut out(plain);
         for (int i = 0; i < RECORDS; ++i) {
@@ -34,7 +35,7 @@ dstd::String write_tagged(TestEnvironment& env, std::size_t path_budget) {
             out << R"(],"sizes":[)" << i % 7 << "," << i << "]}\n";
         }
     }
-    const dstd::String gz = plain + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
     REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
                                                                16 * 1024));
     dstd::fs::remove(plain).discard();
@@ -42,7 +43,7 @@ dstd::String write_tagged(TestEnvironment& env, std::size_t path_budget) {
     o.bloom->path_budget = path_budget;
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}, o))
+                                {dstd::String(gz.str())}, o))
             .build());
     return gz;
 }
@@ -74,7 +75,7 @@ TEST_SUITE("AnyView") {
 
         auto ix =
             dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                {dstd::String(dstd::StringView(gz))}));
+                {dstd::String(gz.str())}));
         const auto e = dftu_utils_test::ok(ix.explain(q));
         REQUIRE(e.size() == 1);
         CHECK(e[0].read.size() < e[0].chunks);
@@ -127,7 +128,7 @@ TEST_SUITE("AnyView") {
         }
         auto ix =
             dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                {dstd::String(dstd::StringView(gz))}));
+                {dstd::String(gz.str())}));
         const auto e =
             dftu_utils_test::ok(ix.explain(R"(any(tags, . == "absent"))"));
         REQUIRE(e.size() == 1);

@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/trace/index/store/types.h>
@@ -67,7 +68,7 @@ class CatalogFold : public trace::views::detail::UnitlessFold {
 
    private:
     struct FileState {
-        dstd::String index_path;
+        dstd::Path index_path;
         dstd::HashMap<std::uint32_t, trace::index::store::PathStat> paths;
     };
 

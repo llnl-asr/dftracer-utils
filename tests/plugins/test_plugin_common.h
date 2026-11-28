@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/host/plugins.h>
@@ -28,22 +29,21 @@ namespace test_plugin_common {
 // Indexes an already-written gzip trace, discarding the export output; the
 // caller only needs the resulting ViewFile.
 inline dftracer::utils::trace::views::ViewFile index_trace(
-    dftracer::utils::dstd::CStringView gz) {
+    dftracer::utils::dstd::PathView gz) {
     using View = dftracer::utils::trace::views::View;
     using ViewFile = dftracer::utils::trace::views::ViewFile;
     using ExportSink = dftracer::utils::trace::views::ExportSink;
 
-    const dftracer::utils::dstd::String idx = dftracer::utils::dstd::String(
-        dftracer::utils::trace::internal::determine_index_path(gz, ""));
+    const dftracer::utils::dstd::Path idx =
+        dftracer::utils::trace::internal::determine_index_path(gz);
     struct Sink : ExportSink {
         void write(dftracer::utils::dstd::StringView) override {}
     } sink;
-    dftu_utils_test::ok(View::from_file(dftracer::utils::dstd::String(gz),
-                                        dftracer::utils::dstd::String(idx))
-                            .sink_json(sink)
-                            .get());
-    return ViewFile{dftracer::utils::dstd::String(gz),
-                    dftracer::utils::dstd::String(idx)};
+    dftu_utils_test::ok(
+        View::from_file(dftracer::utils::dstd::Path(gz.str()), idx)
+            .sink_json(sink)
+            .get());
+    return ViewFile{dftracer::utils::dstd::Path(gz.str()), idx};
 }
 
 // Runs a built plugin set over `view` to completion and returns the result.
@@ -76,9 +76,9 @@ inline dftracer::utils::dstd::String write_events_trace(
     dftracer::utils::dstd::CStringView tag, int n,
     dftracer::utils::dstd::StringView name = "read",
     dftracer::utils::dstd::StringView cat = "POSIX", int pids = 1) {
-    const dftracer::utils::dstd::String dir = env.dir() + "/" + tag.c_str();
+    const dftracer::utils::dstd::Path dir = env.dir() / tag.c_str();
     REQUIRE(dftracer::utils::dstd::fs::create_directories(dir).has_value());
-    const dftracer::utils::dstd::String pfw = dir + "/trace.pfw";
+    const dftracer::utils::dstd::Path pfw = dir / "trace.pfw";
     dftracer::utils::dstd::String ofs;
     for (int i = 0; i < n; ++i)
         dftracer::utils::dstd::fmt_append<
@@ -86,11 +86,10 @@ inline dftracer::utils::dstd::String write_events_trace(
             "\"tid\":1,\"ts\":{},\"dur\":{}{}\n">(
             ofs, name, cat, (i % pids + 1), (1000 + i * 100), (10 + i),
             R"(,"args":{}})");
-    dftracer::utils::dstd::fs::write_file(dftracer::utils::dstd::PathView(pfw),
-                                          ofs)
-        .discard();
-    const dftracer::utils::dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
+    dftracer::utils::dstd::fs::write_file(pfw, ofs).discard();
+    const dftracer::utils::dstd::String gz =
+        dftracer::utils::dstd::String(pfw.str()) + ".gz";
+    dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
     dftracer::utils::dstd::fs::remove(pfw).discard();
     return gz;
 }
@@ -165,7 +164,7 @@ T result_pod(dftracer::utils::plugins::host::PluginRun& run,
 // rebuild a stale index.
 inline dftracer::utils::dstd::Vector<dftracer::utils::trace::views::ViewFile>
 build_indexes(
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> gz_files) {
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> gz_files) {
     dftracer::utils::trace::index::build::ResolveAndBuildInput in;
     for (const auto& gz : gz_files) in.files.emplace_back(gz);
     in.require_checkpoints = true;
@@ -183,9 +182,7 @@ build_indexes(
         files;
     for (const auto& gz : gz_files) {
         files.push_back(dftracer::utils::trace::views::ViewFile{
-            gz, dftracer::utils::dstd::String(
-                    dftracer::utils::trace::internal::determine_index_path(
-                        gz, ""))});
+            gz, dftracer::utils::trace::internal::determine_index_path(gz)});
     }
     return files;
 }

@@ -31,7 +31,7 @@ namespace {
 // The readers read 1 MiB of compressed bytes at a time.
 constexpr std::size_t READ_BYTES = 1u << 20;
 
-dstd::String read_all(dstd::CStringView path) {
+dstd::String read_all(dstd::PathView path) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
     const int fd = fd_file->native_handle();
@@ -49,7 +49,7 @@ dstd::String read_all(dstd::CStringView path) {
     return out;
 }
 
-dstd::String read_members(dstd::CStringView path) {
+dstd::String read_members(dstd::PathView path) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
     const int fd = fd_file->native_handle();

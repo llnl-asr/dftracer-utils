@@ -341,7 +341,7 @@ def test_schema_path_environment_and_spec_edits(tmp_path):
     # Read without the schema registered: an error that says where to load it.
     read = f"""
         import dftracer.utils as d
-        d.trace.TraceViewer({trace!r}, index_dir={index_dir + "/.dftindex"!r}).collect()
+        d.trace.TraceViewer({trace!r}, index_dir={os.path.join(index_dir, ".dftindex")!r}).collect()
     """
     code, out = _run(read, {"DFTRACER_UTILS_SCHEMA_PATH": ""})
     assert code == 1, out

@@ -39,10 +39,10 @@ static domains::analysis::statistics::DetailedStatistics run_detail(
 }
 
 static domains::analysis::statistics::DetailedStatistics detail_of(
-    dstd::StringView gz, dstd::StringView idx,
+    dstd::PathView gz, dstd::PathView idx,
     const domains::analysis::statistics::DetailNeeds& needs) {
     return run_detail(domains::analysis::statistics::DetailStatsView::from_file(
-                          dstd::String(gz), dstd::String(idx)),
+                          dstd::Path(gz), dstd::Path(idx)),
                       needs);
 }
 
@@ -76,7 +76,7 @@ TEST_SUITE("detail stats via View") {
                         << R"("tid":1,"ts":)" << (2000 + i * 100)
                         << R"(,"args":{}})" << "\n";
             });
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const dstd::Path idx = determine_index_path(gz);
 
         dstd::Vector<dstd::String> group_by{"name"};
         domains::analysis::statistics::DetailNeeds needs;
@@ -108,7 +108,7 @@ TEST_SUITE("detail stats via View") {
                                    R"(,"dur":)" + dstd::to_string(100 + k))
                         << "\n";
             });
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const dstd::Path idx = determine_index_path(gz);
 
         dstd::Vector<dstd::String> group_by{"name"};
         domains::analysis::statistics::DetailNeeds needs;

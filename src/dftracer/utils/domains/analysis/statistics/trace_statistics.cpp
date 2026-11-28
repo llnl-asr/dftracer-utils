@@ -66,10 +66,10 @@ dstd::String TraceStatistics::to_json() const {
     ss += '{';
 
     ss += "\"file_path\":\"";
-    trace::internal::append_value(ss, file_path);
+    trace::internal::append_value(ss, file_path.str());
     ss += '"';
     ss += ",\"index_dir\":\"";
-    trace::internal::append_value(ss, index_path);
+    trace::internal::append_value(ss, index_path.str());
     ss += '"';
     ss += ",\"success\":";
     trace::internal::append_value(ss, (success ? "true" : "false"));

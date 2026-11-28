@@ -309,8 +309,7 @@ dstd::Result<void> load_file(PathRegistry& r, dstd::PathView file) {
     return {};
 }
 
-dstd::Result<void> load_locked(PathRegistry& r, dstd::StringView path_text) {
-    const dstd::PathView path(path_text);
+dstd::Result<void> load_locked(PathRegistry& r, dstd::PathView path) {
     auto canonical = dstd::fs::weakly_canonical(path);
     if (!canonical) return dstd::Unexpected(canonical.error());
     if (!r.loaded.insert(dstd::String(canonical->str())).second) return {};
@@ -427,7 +426,7 @@ dstd::Result<dstd::Vector<Macro>> path_macros() {
     return r.macros;
 }
 
-dstd::Result<void> load_macros(dstd::StringView path) {
+dstd::Result<void> load_macros(dstd::PathView path) {
     auto& r = registry();
     std::lock_guard lock(r.mu);
     auto loaded = load_env(r);

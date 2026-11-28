@@ -61,7 +61,7 @@ dstd::Result<dstd::Path> choose_spill_dir(
         const dstd::Path probe =
             (present.has_value() && *present) || parent.empty()
                 ? dir
-                : dstd::Path(parent.str());
+                : dstd::Path(parent);
         if (is_memory_filesystem(filesystem_kind(probe))) continue;
         if (!dstd::fs::create_directories(dir.view()).has_value() ||
             ::access(dir.c_str(), W_OK | X_OK) != 0)
@@ -123,22 +123,22 @@ struct DirKinds {
 
 }  // namespace
 
-bool spill_dir_in_memory(dstd::CStringView dir) {
+bool spill_dir_in_memory(dstd::PathView dir) {
     DirKinds& known = dstd::Singleton<DirKinds>::get();
     [[maybe_unused]] static const bool hooked =
         clear_at_shutdown<DirKinds, &DirKinds::kinds>();
     std::lock_guard<std::mutex> lock(known.mu);
-    const auto found = known.kinds.find(dir.view());
+    const auto found = known.kinds.find(dir.str());
     if (found != known.kinds.end()) return found->second;
     const bool in_memory = is_memory_filesystem(filesystem_kind(dir));
-    known.kinds.emplace(dstd::String(dir.view()), in_memory);
+    known.kinds.emplace(dstd::String(dir.str()), in_memory);
     if (in_memory && !known.warned) {
         known.warned = true;
         DFTRACER_UTILS_LOG_WARN(
             "spill directory '{}' is RAM-backed (tmpfs): spilled bytes stay in "
             "memory and count toward the memory budget; set {} to a directory "
             "on a disk",
-            dir, constants::SPILL_DIR_ENV);
+            dir.str(), constants::SPILL_DIR_ENV);
     }
     return in_memory;
 }

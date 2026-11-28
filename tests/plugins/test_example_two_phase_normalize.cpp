@@ -35,28 +35,28 @@ namespace {
 
 using test_plugin_common::build_indexes;
 
-dstd::String write_trace(dftu_utils_test::TestEnvironment& env,
-                         dstd::CStringView name,
-                         dstd::Vector<std::uint64_t> starts) {
-    const dstd::String dir = env.dir() + "/normalize";
+dstd::Path write_trace(dftu_utils_test::TestEnvironment& env,
+                       dstd::CStringView name,
+                       dstd::Vector<std::uint64_t> starts) {
+    const dstd::Path dir = env.dir() / "normalize";
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw = dir + "/" + name.c_str() + ".pfw";
+    const dstd::Path pfw = dir / (dstd::String(name.c_str()) + ".pfw");
     dstd::String lines;
     for (const std::uint64_t ts : starts) {
         dstd::fmt_append<
             "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,"
             "\"tid\":1,\"ts\":{},\"dur\":10{}\n">(lines, ts, R"(,"args":{}})");
     }
-    dstd::fs::write_file(dstd::PathView(pfw), lines).discard();
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
+    dstd::fs::write_file(pfw, lines).discard();
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
     dstd::fs::remove(pfw).discard();
     return gz;
 }
 
 dstd::String span_of(const View& view) {
     auto set = plugins::host::Plugins::Builder()
-                   .add(TWO_PHASE_NORMALIZE_PLUGIN_PATH)
+                   .add(dstd::Path(TWO_PHASE_NORMALIZE_PLUGIN_PATH))
                    .build();
     REQUIRE(set.has_value());
     auto run = test_plugin_common::run_set(*set, view, "normalize-run");
@@ -92,7 +92,7 @@ TEST_CASE("the origin is of the whole input, not of the filtered view") {
 TEST_CASE("a file with no index gets the same origin") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
-    const dstd::String gz = write_trace(env, "plain", {700, 800, 900});
-    CHECK(span_of(View::from_file(gz)) ==
+    const dstd::Path gz = write_trace(env, "plain", {700, 800, 900});
+    CHECK(span_of(View::from_file(dstd::Path(gz))) ==
           "origin=700 first=0 last=200 events=3");
 }

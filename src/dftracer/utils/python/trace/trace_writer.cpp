@@ -308,13 +308,13 @@ int TraceWriter_init(TraceWriterObject *self, PyObject *args, PyObject *kwds) {
                         "threads must be >= 0 and member_size > 0");
         return -1;
     }
-    dstd::String path;
+    dstd::Path path;
     {
         PyObject *fs = PyOS_FSPath(path_obj);
         if (!fs) return -1;
         dstd::StringView text;
         const bool ok = PyUnicode_Check(fs) && read_text(fs, text);
-        if (ok) path.assign(text.data(), text.size());
+        if (ok) path = dstd::Path(text);
         if (!ok && !PyErr_Occurred())
             PyErr_SetString(PyExc_TypeError, "path must be str or PathLike");
         Py_DECREF(fs);

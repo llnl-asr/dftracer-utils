@@ -11,7 +11,8 @@ using namespace dftracer::utils::domains::analysis::comparator;
 
 TEST_SUITE("ComparisonConfig") {
     TEST_CASE("from_cli - default query and group_by") {
-        auto cfg = ComparisonConfig::from_cli("base/", "var/", "", "");
+        auto cfg = ComparisonConfig::from_cli(dstd::Path("base/"),
+                                              dstd::Path("var/"), "", "");
         REQUIRE(cfg.nodes.size() == 1);
         const auto& node = cfg.nodes[0];
         // No query given means compare every event (not an IO-only default).
@@ -23,15 +24,15 @@ TEST_SUITE("ComparisonConfig") {
     }
 
     TEST_CASE("from_cli - custom query") {
-        auto cfg = ComparisonConfig::from_cli("base/", "var/",
-                                              R"(cat == "POSIX")", "");
+        auto cfg = ComparisonConfig::from_cli(
+            dstd::Path("base/"), dstd::Path("var/"), R"(cat == "POSIX")", "");
         REQUIRE(cfg.nodes.size() == 1);
         CHECK(cfg.nodes[0].query == R"(cat == "POSIX")");
     }
 
     TEST_CASE("from_cli - custom group_by") {
-        auto cfg =
-            ComparisonConfig::from_cli("base/", "var/", "", "cat,name,pid");
+        auto cfg = ComparisonConfig::from_cli(
+            dstd::Path("base/"), dstd::Path("var/"), "", "cat,name,pid");
         REQUIRE(cfg.nodes.size() == 1);
         const auto& gb = cfg.nodes[0].group_by;
         REQUIRE(gb.size() == 3);
@@ -147,12 +148,14 @@ TEST_SUITE("ComparisonConfig") {
 
 TEST_SUITE("ComparisonConfigPreset") {
     TEST_CASE("from_preset - unknown preset returns nullopt") {
-        auto cfg = ComparisonConfig::from_preset("unknown", "base/", "var/");
+        auto cfg = ComparisonConfig::from_preset("unknown", dstd::Path("base/"),
+                                                 dstd::Path("var/"));
         CHECK(!cfg.has_value());
     }
 
     TEST_CASE("from_preset - dlio has 8 top-level nodes") {
-        auto cfg = ComparisonConfig::from_preset("dlio", "base/", "var/");
+        auto cfg = ComparisonConfig::from_preset("dlio", dstd::Path("base/"),
+                                                 dstd::Path("var/"));
         REQUIRE(cfg.has_value());
         CHECK(cfg->baseline == "base/");
         CHECK(cfg->variant == "var/");
@@ -160,7 +163,8 @@ TEST_SUITE("ComparisonConfigPreset") {
     }
 
     TEST_CASE("from_preset - dlio node names") {
-        auto cfg = ComparisonConfig::from_preset("dlio", "b", "v");
+        auto cfg = ComparisonConfig::from_preset("dlio", dstd::Path("b"),
+                                                 dstd::Path("v"));
         REQUIRE(cfg.has_value());
         const auto& nodes = cfg->nodes;
         REQUIRE(nodes.size() == 8);
@@ -175,7 +179,8 @@ TEST_SUITE("ComparisonConfigPreset") {
     }
 
     TEST_CASE("from_preset - dlio every node has a non-empty query") {
-        auto cfg = ComparisonConfig::from_preset("dlio", "b", "v");
+        auto cfg = ComparisonConfig::from_preset("dlio", dstd::Path("b"),
+                                                 dstd::Path("v"));
         REQUIRE(cfg.has_value());
         for (const auto& n : cfg->nodes) {
             CHECK_FALSE(n.query.empty());
@@ -183,7 +188,8 @@ TEST_SUITE("ComparisonConfigPreset") {
     }
 
     TEST_CASE("from_preset - dlio Pipeline has 4 children") {
-        auto cfg = ComparisonConfig::from_preset("dlio", "b", "v");
+        auto cfg = ComparisonConfig::from_preset("dlio", dstd::Path("b"),
+                                                 dstd::Path("v"));
         REQUIRE(cfg.has_value());
         const auto& pipeline = cfg->nodes[0];
         REQUIRE(pipeline.children.size() == 4);
@@ -194,7 +200,8 @@ TEST_SUITE("ComparisonConfigPreset") {
     }
 
     TEST_CASE("from_preset - dlio POSIX/STDIO I/O has 4 children") {
-        auto cfg = ComparisonConfig::from_preset("dlio", "b", "v");
+        auto cfg = ComparisonConfig::from_preset("dlio", dstd::Path("b"),
+                                                 dstd::Path("v"));
         REQUIRE(cfg.has_value());
         const auto& posix = cfg->nodes[5];
         REQUIRE(posix.children.size() == 4);
@@ -206,7 +213,8 @@ TEST_SUITE("ComparisonConfigPreset") {
 
     TEST_CASE(
         "from_preset - dlio POSIX/STDIO I/O children have non-empty queries") {
-        auto cfg = ComparisonConfig::from_preset("dlio", "b", "v");
+        auto cfg = ComparisonConfig::from_preset("dlio", dstd::Path("b"),
+                                                 dstd::Path("v"));
         REQUIRE(cfg.has_value());
         for (const auto& child : cfg->nodes[5].children) {
             CHECK_FALSE(child.query.empty());
@@ -214,7 +222,8 @@ TEST_SUITE("ComparisonConfigPreset") {
     }
 
     TEST_CASE("from_preset - dlio POSIX/STDIO query covers both cats") {
-        auto cfg = ComparisonConfig::from_preset("dlio", "b", "v");
+        auto cfg = ComparisonConfig::from_preset("dlio", dstd::Path("b"),
+                                                 dstd::Path("v"));
         REQUIRE(cfg.has_value());
         const auto& q = cfg->nodes[5].query;
         CHECK(q.find("POSIX") != dstd::String::npos);

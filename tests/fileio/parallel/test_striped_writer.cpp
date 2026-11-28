@@ -21,7 +21,7 @@ using writer_test::tmp_path;
 using writer_test::Write;
 
 TEST_CASE("StripedWriter - header, chunks, footer land in single file") {
-    dstd::String path = tmp_path("test_striped_basic.txt");
+    dstd::Path path = tmp_path("test_striped_basic.txt");
     std::remove(path.c_str());
 
     const Write writes[] = {header(sv("HDR\n")), chunk(0, sv("worker0\n")),
@@ -53,7 +53,7 @@ TEST_CASE("StripedWriter - header, chunks, footer land in single file") {
 }
 
 TEST_CASE("StripedWriter - empty chunks are no-ops") {
-    dstd::String path = tmp_path("test_striped_empty.txt");
+    dstd::Path path = tmp_path("test_striped_empty.txt");
     std::remove(path.c_str());
 
     const Write writes[] = {chunk(0, dstd::ByteView()),
@@ -66,15 +66,15 @@ TEST_CASE("StripedWriter - empty chunks are no-ops") {
 }
 
 TEST_CASE("StripedWriter - output_paths returns single entry") {
-    dstd::String path = tmp_path("test_striped_paths.txt");
+    dstd::Path path = tmp_path("test_striped_paths.txt");
     std::remove(path.c_str());
 
     Runtime runtime(2);
-    dstd::Vector<dstd::String> paths;
+    dstd::Vector<dstd::Path> paths;
     auto task = [&]() -> CoroTask<int> {
         auto w = make_striped_writer();
-        auto open_result =
-            co_await w->open(dstd::String(path), 4, false, nullptr);
+        auto opening = w->open(dstd::Path(path), 4, false, nullptr);
+        auto open_result = co_await opening;
         if (open_result != 0) co_return 1;
         paths = w->output_paths();
         co_await w->close();

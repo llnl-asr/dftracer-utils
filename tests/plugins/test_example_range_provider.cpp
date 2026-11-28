@@ -27,8 +27,9 @@ namespace {
 dstd::Result<plugins::host::Plugins> load(dstd::StringView config_json = {}) {
     auto builder = plugins::host::Plugins::builder();
     if (config_json.empty())
-        return builder.add(RANGE_PROVIDER_PLUGIN_PATH).build();
-    return builder.add(RANGE_PROVIDER_PLUGIN_PATH, dstd::String(config_json))
+        return builder.add(dstd::Path(RANGE_PROVIDER_PLUGIN_PATH)).build();
+    return builder
+        .add(dstd::Path(RANGE_PROVIDER_PLUGIN_PATH), dstd::String(config_json))
         .build();
 }
 

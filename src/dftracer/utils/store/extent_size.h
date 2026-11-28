@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 
 #include <cstddef>
@@ -26,8 +27,7 @@ dstd::Expected<std::uint32_t, dstd::Error> choose_extent_size(
 /// `dir` and the DFTRACER_UTILS_STORE_EXTENT_BYTES override, both read here. An
 /// unreadable stripe is unknown, not an error; a set but unparsable or
 /// out-of-range override is InvalidArgument. Never throws.
-dstd::Expected<std::uint32_t, dstd::Error> extent_size_for(
-    dstd::StringView dir);
+dstd::Expected<std::uint32_t, dstd::Error> extent_size_for(dstd::PathView dir);
 
 }  // namespace dftracer::utils::store::engine
 

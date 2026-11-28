@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/intern_cache.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -160,7 +161,7 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor {
    public:
     IndexFoldDriver(dftracer::utils::dstd::StringIntern& intern,
                     dstd::Span<trace::views::detail::Fold* const> folds,
-                    dstd::String file_path, dstd::String index_path,
+                    dstd::Path file_path, dstd::Path index_path,
                     dstd::Vector<dstd::String> extra_fields = {})
         : intern_(&intern),
           folds_(folds.begin(), folds.end()),
@@ -934,14 +935,14 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor {
     bool skip_never_indexed_ = true;
     dstd::String partial_;
     std::size_t plain_offset_ = 0;
-    dstd::String file_path_;
+    dstd::Path file_path_;
     std::size_t dropped_lines_ = 0;
     // Set when line 1 of the file is a dftu.table header; its rows are then
     // checked as they are parsed.
     dstd::SharedPtr<const TableShape> table_;
     bool table_probed_ = false;
     std::size_t table_rows_ = 0;
-    dstd::String index_path_;
+    dstd::Path index_path_;
     dstd::Vector<dstd::String> extra_fields_;
     trace::index::extensions::ExtensionBuilders* builders_ = nullptr;
 };

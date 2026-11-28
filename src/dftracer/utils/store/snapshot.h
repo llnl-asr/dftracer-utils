@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -689,7 +690,7 @@ class Snapshot {
     /// `verified`, when given, is shared by the snapshots of one store, so each
     /// commit that is not synced is checked once and not once per snapshot.
     static dstd::Expected<Snapshot, dstd::Error> open(
-        dstd::StringView dir,
+        dstd::PathView dir,
         dstd::SharedPtr<detail::VerifiedCommits> verified = nullptr);
 
     Snapshot(const Snapshot&) = delete;
@@ -892,7 +893,7 @@ class Snapshot {
         std::size_t file_index, BigRef ref, dstd::ByteView& view,
         dstd::Vector<std::uint8_t>& owned) const;
 
-    dstd::Expected<void, dstd::Error> load(dstd::StringView dir);
+    dstd::Expected<void, dstd::Error> load(dstd::PathView dir);
 
     /// The scopes of the namespace and version in any file's directory, sorted
     /// and without duplicates. The error is the one a block failed to read

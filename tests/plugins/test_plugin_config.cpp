@@ -32,7 +32,7 @@ plugins::host::ConfigTree config_of(dstd::StringView json) {
 
 auto load(plugins::host::ConfigTree cfg) {
     return plugins::host::Plugins::builder()
-        .add(CONFIG_KEYS_PLUGIN_PATH, std::move(cfg))
+        .add(dstd::Path(CONFIG_KEYS_PLUGIN_PATH), std::move(cfg))
         .build();
 }
 
@@ -78,7 +78,7 @@ TEST_CASE("a missing required key fails the load") {
 
 TEST_CASE("a declared key with an empty name fails the load") {
     auto set = plugins::host::Plugins::builder()
-                   .add(EMPTY_CONFIG_KEY_PLUGIN_PATH)
+                   .add(dstd::Path(EMPTY_CONFIG_KEY_PLUGIN_PATH))
                    .build();
     REQUIRE_FALSE(set.has_value());
     CHECK(has_substr(set.error().message(), "config key with an empty name"));
@@ -109,8 +109,9 @@ TEST_CASE("an unparseable `query` fails the load") {
 }
 
 TEST_CASE("no config at all still fails when a key is required") {
-    auto set =
-        plugins::host::Plugins::builder().add(CONFIG_KEYS_PLUGIN_PATH).build();
+    auto set = plugins::host::Plugins::builder()
+                   .add(dstd::Path(CONFIG_KEYS_PLUGIN_PATH))
+                   .build();
     REQUIRE(!set.has_value());
     CHECK(has_substr(set.error().message(), "required key 'label' is missing"));
 }

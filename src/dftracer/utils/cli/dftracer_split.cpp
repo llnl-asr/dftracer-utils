@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -96,7 +97,7 @@ class SplitArgParse : public cli::ArgParse {
 namespace {
 
 struct FileProbe {
-    dstd::String path;   ///< The rechunked copy when the input was rechunked
+    dstd::Path path;     ///< The rechunked copy when the input was rechunked
     std::uint64_t bytes = 0;
     double ratio = 1.0;  ///< Uncompressed bytes per compressed byte
     bool ok = false;
@@ -106,7 +107,7 @@ struct FileProbe {
 };
 
 struct FileGroup {
-    dstd::Vector<dstd::String> files;
+    dstd::Vector<dstd::Path> files;
     // use std types (tasks step)
     dstd::Vector<dstd::SharedPtr<dstd::File>> open_files;
     // (tasks step)
@@ -188,12 +189,12 @@ std::size_t chunk_uncompressed_bytes(std::size_t chunk_bytes, double ratio,
     return static_cast<std::size_t>(std::max(aim, 1.0));
 }
 
-coro::CoroTask<dstd::Result<std::size_t>> hash_events(dstd::String path) {
+coro::CoroTask<dstd::Result<std::size_t>> hash_events(dstd::Path path) {
     // std::string (utilities step)
     std::size_t content_hash = 0;
     fileio::hash::HasherUtility hasher;
     auto line_gen =
-        fileio::lines::sources::async_streaming_gz_lines(dstd::String(path));
+        fileio::lines::sources::async_streaming_gz_lines(std::move(path));
     for (;;) {
         auto line_opt = co_await line_gen.next();
         if (!line_opt) break;
@@ -220,8 +221,8 @@ struct SplitSettings {
     std::uint64_t memory_budget = 0;
 };
 
-void print_banner(const SplitSettings& settings, const dstd::Path& log_dir,
-                  const dstd::Path& output_dir) {
+void print_banner(const SplitSettings& settings, dstd::PathView log_dir,
+                  dstd::PathView output_dir) {
     const double chunk_size_mb =
         static_cast<double>(settings.chunk_size_bytes) / (1024.0 * 1024.0);
     std::printf("==========================================\n");
@@ -230,8 +231,11 @@ void print_banner(const SplitSettings& settings, const dstd::Path& log_dir,
     std::printf("Arguments:\n");
     std::printf("  App name: %s\n", settings.app_name.c_str());
     std::printf("  Compress: %s\n", settings.compress ? "true" : "false");
-    std::printf("  Data dir: %s\n", log_dir.c_str());
-    std::printf("  Output dir: %s\n", output_dir.c_str());
+    std::printf("  Data dir: %.*s\n", static_cast<int>(log_dir.str().size()),
+                log_dir.str().data());
+    std::printf("  Output dir: %.*s\n",
+                static_cast<int>(output_dir.str().size()),
+                output_dir.str().data());
     std::printf("  Chunk size: %.2f MB (compressed)\n", chunk_size_mb);
     std::printf("  Gzip member size: %zu bytes\n", settings.member_size_bytes);
     std::printf("  Executor threads: %zu\n", settings.executor_threads);
@@ -239,21 +243,19 @@ void print_banner(const SplitSettings& settings, const dstd::Path& log_dir,
     std::printf("==========================================\n\n");
 }
 
-dstd::Result<dstd::Vector<dstd::String>> collect_inputs(
-    const SplitArgParse& cli, const dstd::Path& log_dir,
-    const dstd::Path& output_dir) {
-    dstd::Vector<dstd::String> input_files;
-    auto matched =
-        cli::scan_trace_files_on_pool(cli.runtime_args, log_dir.str());
+dstd::Result<dstd::Vector<dstd::Path>> collect_inputs(
+    const SplitArgParse& cli, dstd::PathView log_dir,
+    dstd::PathView output_dir) {
+    dstd::Vector<dstd::Path> input_files;
+    auto matched = cli::scan_trace_files_on_pool(cli.runtime_args, log_dir);
     if (!matched) return dstd::Unexpected<dstd::Error>(matched.error());
     // Never read back this run's own output. A file is tested by its walked
     // path, so a symlink into the output directory from outside its
     // spelling is not caught.
     // A root that cannot be resolved excludes nothing.
-    const auto canonical =
-        dstd::fs::weakly_canonical(dstd::PathView(output_dir));
+    const auto canonical = dstd::fs::weakly_canonical(output_dir);
     const dstd::Path out_canonical = canonical ? *canonical : dstd::Path();
-    const auto walked = dstd::fs::absolute(dstd::PathView(output_dir));
+    const auto walked = dstd::fs::absolute(output_dir);
     const dstd::Path out_walked =
         walked ? dstd::normalize(walked->view()) : dstd::Path();
     auto inside = [](dstd::PathView p, dstd::PathView root) {
@@ -272,8 +274,8 @@ dstd::Result<dstd::Vector<dstd::String>> collect_inputs(
 }
 
 // False when there is nothing to split. Sorts the inputs.
-bool check_inputs(dstd::Vector<dstd::String>& input_files,
-                  const dstd::Path& log_dir) {
+bool check_inputs(dstd::Vector<dstd::Path>& input_files,
+                  dstd::PathView log_dir) {
     if (input_files.empty()) {
         DFTRACER_UTILS_LOG_ERROR("No trace files found in {}", log_dir);
         return false;
@@ -287,7 +289,7 @@ bool check_inputs(dstd::Vector<dstd::String>& input_files,
 // pointers to `rechunk_dir` and `open_count`, which must outlive it.
 class ProbeStage {
    public:
-    using Input = dstd::Vector<dstd::String>;
+    using Input = dstd::Vector<dstd::Path>;
     using Output = dstd::Result<FileProbes>;
     static constexpr const char* NAME = "ProbeFile";
 
@@ -302,7 +304,7 @@ class ProbeStage {
     coro::CoroTask<Output> run(Input input_files) const {
         auto probing = coro::parallel_map(
             std::move(input_files),
-            [this](dstd::String path) { return probe_file(std::move(path)); },
+            [this](dstd::Path path) { return probe_file(std::move(path)); },
             {.max_in_flight = executor_threads_});
         auto results = co_await std::move(probing);
         FileProbes probes;
@@ -315,8 +317,7 @@ class ProbeStage {
     }
 
    private:
-    coro::CoroTask<dstd::Result<FileProbe>> probe_file(
-        dstd::String path) const {
+    coro::CoroTask<dstd::Result<FileProbe>> probe_file(dstd::Path path) const {
         FileProbe probe;
         probe.path = std::move(path);
         auto opened = co_await runtime::io::open_file(probe.path, {});
@@ -349,20 +350,18 @@ class ProbeStage {
         if (first.exceeds_cap) {
             auto rechunk_path = rechunk_dir_->get();
             if (!rechunk_path) co_return rechunk_path.error();
-            dstd::String out(
-                (rechunk_path->view() / dstd::PathView(probe.path).filename())
-                    .str());
+            dstd::Path out =
+                rechunk_path->view() / probe.path.view().filename();
             DFTRACER_UTILS_LOG_WARN(
                 "Input {} is a single large gzip member; rechunking to bounded "
                 "members at {}",
                 probe.path, out);
             auto rechunking = fileio::compress::gzip_rechunk_to_members(
-                dstd::String(probe.path), dstd::String(out), member_size_bytes_,
-                6);
+                probe.path, out, member_size_bytes_, 6);
             auto rechunked = co_await std::move(rechunking);
             if (!rechunked) co_return rechunked.error();
-            probe.path = out;
-            auto rechunked_size = dstd::fs::file_size(dstd::PathView(out));
+            probe.path = std::move(out);
+            auto rechunked_size = dstd::fs::file_size(probe.path);
             if (!rechunked_size) co_return rechunked_size.error();
             probe.bytes = *rechunked_size;
         }
@@ -410,7 +409,7 @@ class ExtractStage {
     using Output = ExtractChunksOutput;
     static constexpr const char* NAME = "ExtractChunks";
 
-    ExtractStage(const SplitSettings& settings, dstd::String output_dir)
+    ExtractStage(const SplitSettings& settings, dstd::Path output_dir)
         : settings_(&settings), output_dir_(std::move(output_dir)) {}
 
     coro::CoroTask<Output> run(Input groups) const {
@@ -472,12 +471,12 @@ class ExtractStage {
 
    private:
     const SplitSettings* settings_;
-    dstd::String output_dir_;
+    dstd::Path output_dir_;
 };
 
 struct VerifyInput {
     const ExtractChunksOutput* chunks;  ///< Must outlive the run
-    dstd::Vector<dstd::String> files;   ///< The split input files
+    dstd::Vector<dstd::Path> files;     ///< The split input files
 };
 
 class VerifyStage {
@@ -497,8 +496,8 @@ class VerifyStage {
 
         auto hashing = coro::parallel_map(
             std::move(input.files),
-            [](dstd::String path) -> coro::CoroTask<dstd::Result<std::size_t>> {
-                auto hashed = hash_events(path);
+            [](dstd::Path path) -> coro::CoroTask<dstd::Result<std::size_t>> {
+                auto hashed = hash_events(std::move(path));
                 co_return co_await std::move(hashed);
             },
             {.max_in_flight = executor_threads_});
@@ -596,11 +595,11 @@ static coro::CoroTask<int> run_split(const SplitArgParse* cli) {
 
     print_banner(settings, log_dir, output_dir);
 
-    auto output_exists = dstd::fs::exists(dstd::PathView(output_dir));
+    auto output_exists = dstd::fs::exists(output_dir);
     if (!output_exists.has_value())
         co_return cli::report_error(output_exists.error());
     if (!*output_exists) {
-        auto created = dstd::fs::create_directories(dstd::PathView(output_dir));
+        auto created = dstd::fs::create_directories(output_dir);
         if (!created.has_value()) co_return cli::report_error(created.error());
     }
 
@@ -610,7 +609,7 @@ static coro::CoroTask<int> run_split(const SplitArgParse* cli) {
 
     auto collected = collect_inputs(*cli, log_dir, output_dir);
     if (!collected) co_return cli::report_error(collected.error());
-    dstd::Vector<dstd::String> input_files = std::move(*collected);
+    dstd::Vector<dstd::Path> input_files = std::move(*collected);
     if (!check_inputs(input_files, log_dir)) co_return 1;
 
     DFTRACER_UTILS_LOG_INFO("Found {} input files", input_files.size());
@@ -618,13 +617,12 @@ static coro::CoroTask<int> run_split(const SplitArgParse* cli) {
     const std::size_t input_count = input_files.size();
     RechunkDir rechunk_dir;
     std::atomic<std::size_t> open_count{0};
-    dstd::String output_dir_text(output_dir.str());
     ExtractChunksOutput split_results;
     dstd::Optional<trace::ChunkVerificationUtilityOutput> verification;
 
     const ProbeStage probe_stage(settings, rechunk_dir, open_count);
     const GroupStage group_stage(settings);
-    const ExtractStage extract_stage(settings, std::move(output_dir_text));
+    const ExtractStage extract_stage(settings, output_dir);
     const VerifyStage verify_stage(settings);
 
     DFTRACER_UTILS_LOG_INFO("{}", "Running...");
@@ -635,7 +633,7 @@ static coro::CoroTask<int> run_split(const SplitArgParse* cli) {
             auto probing = probe_stage.run(std::move(input_files));
             auto probes = co_await coro::or_fail(std::move(probing));
             auto groups = co_await group_stage.run(std::move(probes));
-            dstd::Vector<dstd::String> split_files;
+            dstd::Vector<dstd::Path> split_files;
             for (const auto& group : groups) {
                 split_files.insert(split_files.end(), group.files.begin(),
                                    group.files.end());

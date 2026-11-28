@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -35,10 +36,10 @@ constexpr std::uint64_t SIG_BYTES = 8;
 
 }  // namespace
 
-dstd::String lookup_cache_path(const trace::views::detail::ViewPlan& plan) {
+dstd::Path lookup_cache_path(const trace::views::detail::ViewPlan& plan) {
     // A pin selects other rows at the same file stat, which a key cannot see.
     if (trace::views::detail::has_pin(plan)) return {};
-    const dstd::String dir = cache_dir(plan);
+    const dstd::Path dir = cache_dir(plan);
     return dir.empty() ? dir : trace::index::lookups_dir(dir);
 }
 
@@ -80,7 +81,7 @@ dstd::Optional<std::uint64_t> lookup_signature(
     return dftracer::utils::dstd::hash::xxh3_64(sig);
 }
 
-dstd::SharedPtr<CacheStore> open_lookup_db(dstd::StringView path,
+dstd::SharedPtr<CacheStore> open_lookup_db(dstd::PathView path,
                                            CacheStore::Mode mode) {
     return CacheStore::open(path, mode);
 }

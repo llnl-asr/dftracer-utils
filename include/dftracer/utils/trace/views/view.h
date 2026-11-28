@@ -16,6 +16,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -185,8 +186,8 @@ struct AggSpec {
 /// A file and its index. Sizes are optional; zero means read them from the
 /// index.
 struct ViewFile {
-    dstd::String file_path;
-    dstd::String index_path;
+    dstd::Path file_path;
+    dstd::Path index_path;
     std::uint64_t uncompressed_size = 0;
     std::size_t checkpoint_count = 0;
     std::size_t checkpoint_size = 0;  ///< 0 = indexer default
@@ -261,7 +262,7 @@ struct ScanCounter {
 /// output is staged beside `output_path` and renamed over it when complete; a
 /// failed or cancelled write leaves the target as it was.
 struct TraceWriteOptions {
-    dstd::String output_path;
+    dstd::Path output_path;
     std::size_t member_size = 0;
     std::size_t worker_count = 0;
     bool compress = true;
@@ -270,7 +271,7 @@ struct TraceWriteOptions {
     /// aggregation tier). `index_dir` is the index root; empty is the default
     /// root of `output_path`. Plain output cannot be indexed.
     bool build_index = false;
-    dstd::String index_dir;
+    dstd::Path index_dir;
     /// 0 writes one file at `output_path`. Otherwise `output_path` is a folder
     /// of `part-NNNNN.pfw.gz` files, each ending at the first line end at or
     /// past this many uncompressed bytes.
@@ -729,7 +730,7 @@ class View : public dataframe::LazyOps<View> {
     /// An empty view (no files); collects to an empty result.
     View();
 
-    static View from_file(dstd::String file_path, dstd::String index_path = "");
+    static View from_file(dstd::Path file_path, dstd::Path index_path = {});
     static View from_files(dstd::Vector<ViewFile> files);
     /// A view over every input form: a file, a directory, a glob (`*`, `?`,
     /// `[...]`, `**`), or a list of them. A directory is scanned as
@@ -742,7 +743,7 @@ class View : public dataframe::LazyOps<View> {
     /// `format` is
     /// @ref ViewFile::format of every file.
     static coro::CoroTask<View> from_inputs(dstd::Vector<dstd::String> inputs,
-                                            dstd::String index_dir = "",
+                                            dstd::Path index_dir = {},
                                             dstd::String format = "");
     /// Scans `dir` recursively for gzip trace files (*.gz),
     /// sorted by path; index, split and schemas
@@ -751,8 +752,8 @@ class View : public dataframe::LazyOps<View> {
     /// share one record_schema. A directory that cannot be listed is an Io
     /// error, kept as @ref status. `format` is @ref ViewFile::format of every
     /// file.
-    static coro::CoroTask<View> from_directory(dstd::String dir,
-                                               dstd::String index_dir = "",
+    static coro::CoroTask<View> from_directory(dstd::Path dir,
+                                               dstd::Path index_dir = {},
                                                dstd::String format = "");
 
     /// The error this view kept: that of a builder that refused, or of the
@@ -826,8 +827,8 @@ class View : public dataframe::LazyOps<View> {
     /// recorded or detected one. An unregistered id is an InvalidArgument
     /// error, kept as @ref status.
     View record_schema(dstd::String id) const;
-    View rollup_root(dstd::String dir) const;
-    View views_root(dstd::String dir) const;
+    View rollup_root(dstd::Path dir) const;
+    View views_root(dstd::Path dir) const;
     View cancel_when(dstd::Function<bool()> pred) const;
     /// Spill budget for both the trace aggregation and the @ref
     /// dftracer::utils::dataframe::LazyFrame "LazyFrame" ops.
@@ -1030,9 +1031,9 @@ class View : public dataframe::LazyOps<View> {
 
     /// Materialized-view bookkeeping over this viewer's events. Each returns
     /// the error of a view that is not a plain aggregation or events scan.
-    dstd::Result<dstd::Vector<dstd::String>> mv_source() const;
-    dstd::Result<dstd::String> materialize_dir() const;
-    dstd::Result<void> register_materialized(dstd::StringView dir) const;
+    dstd::Result<dstd::Vector<dstd::Path>> mv_source() const;
+    dstd::Result<dstd::Path> materialize_dir() const;
+    dstd::Result<void> register_materialized(dstd::PathView dir) const;
 
     /// Whether the files are dftu.table files: the plan then reads them as a
     /// table, so the trace builders (phase, time range, time buckets, group

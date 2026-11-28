@@ -92,6 +92,21 @@ inline bool parse_string_seq(
     return true;
 }
 
+// Append the UTF-8 strings of a Python sequence to `out` as paths. Errors as
+// @ref parse_string_seq.
+inline bool parse_path_seq(
+    PyObject* obj, const char* msg,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path>& out) {
+    return parse_seq(obj, msg, out, [](PyObject* item, auto& paths) {
+        Py_ssize_t len = 0;
+        const char* s = PyUnicode_AsUTF8AndSize(item, &len);
+        if (!s) return false;
+        paths.emplace_back(dftracer::utils::dstd::StringView(
+            s, static_cast<std::size_t>(len)));
+        return true;
+    });
+}
+
 // Append the one str, or the strs of the sequence, `obj` is to `out`. `msg` is
 // the TypeError text of a sequence that is not one.
 inline bool parse_str_or_seq(

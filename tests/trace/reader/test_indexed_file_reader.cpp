@@ -30,13 +30,13 @@ namespace {
 
 struct BuiltIndex {
     TestEnvironment env;
-    dstd::String gz_path;
-    dstd::String db_root;
+    dstd::Path gz_path;
+    dstd::Path db_root;
 
     explicit BuiltIndex(std::size_t lines)
         : env(lines),
-          gz_path(env.create_test_gzip_file()),
-          db_root(determine_index_path(gz_path, "")) {
+          gz_path(dstd::String(env.create_test_gzip_file().str())),
+          db_root(determine_index_path(gz_path)) {
         // Create index first
         auto indexer =
             built_indexer_helpers::built_indexer(gz_path, db_root, 1024, true);
@@ -44,23 +44,25 @@ struct BuiltIndex {
     }
 };
 
-auto open_indexed_reader(dstd::CStringView gz_path) {
+auto open_indexed_reader(dstd::PathView gz_path) {
     dftracer::utils::trace::reader::IndexedFileReaderUtility reader_utility;
     dftracer::utils::trace::reader::IndexedReadInput input =
-        dftracer::utils::trace::reader::IndexedReadInput::from_file(gz_path)
-            .with_index(dstd::fmt<"{}.idx">(gz_path));
+        dftracer::utils::trace::reader::IndexedReadInput::from_file(
+            dstd::Path(gz_path))
+            .with_index(dstd::Path(dstd::fmt<"{}.idx">(gz_path)));
 
     auto reader = dftu_utils_test::ok(reader_utility(input).get());
     REQUIRE(reader != nullptr);
     return reader;
 }
 
-auto open_with(dstd::CStringView gz_path, dstd::CStringView db_root,
+auto open_with(dstd::PathView gz_path, dstd::CStringView db_root,
                std::size_t checkpoint_size, bool force_rebuild = false) {
     dftracer::utils::trace::reader::IndexedFileReaderUtility reader_utility;
     dftracer::utils::trace::reader::IndexedReadInput input =
-        dftracer::utils::trace::reader::IndexedReadInput::from_file(gz_path)
-            .with_index(db_root)
+        dftracer::utils::trace::reader::IndexedReadInput::from_file(
+            dstd::Path(gz_path))
+            .with_index(dstd::Path(db_root))
             .with_checkpoint_size(checkpoint_size);
     if (force_rebuild) input.with_force_rebuild(true);
     auto reader = dftu_utils_test::ok(reader_utility(input).get());
@@ -69,12 +71,12 @@ auto open_with(dstd::CStringView gz_path, dstd::CStringView db_root,
     return reader;
 }
 
-void expect_open_not_found(dstd::CStringView gz_path,
-                           dstd::CStringView index_path) {
+void expect_open_not_found(dstd::PathView gz_path, dstd::PathView index_path) {
     dftracer::utils::trace::reader::IndexedFileReaderUtility reader_utility;
     dftracer::utils::trace::reader::IndexedReadInput input =
-        dftracer::utils::trace::reader::IndexedReadInput::from_file(gz_path)
-            .with_index(index_path);
+        dftracer::utils::trace::reader::IndexedReadInput::from_file(
+            dstd::Path(gz_path))
+            .with_index(dstd::Path(index_path));
     dftu_utils_test::expect_error(reader_utility(input).get(),
                                   dftracer::utils::common::ErrorCode::NotFound);
 }
@@ -85,9 +87,8 @@ TEST_SUITE("IndexedFileReader") {
     TEST_CASE("IndexedFileReader - Basic File Processing") {
         SUBCASE("Process gzip file without existing index") {
             TestEnvironment env(10);
-            dstd::String gz_path = env.create_test_gzip_file();
-            dstd::String db_root =
-                dstd::String(determine_index_path(gz_path, ""));
+            dstd::Path gz_path = env.create_test_gzip_file();
+            dstd::Path db_root = determine_index_path(gz_path);
 
             // Ensure no index exists initially
             if (dstd::fs::exists(db_root).value()) {
@@ -112,8 +113,8 @@ TEST_SUITE("IndexedFileReader") {
 
         SUBCASE("Process gzip file with existing index") {
             BuiltIndex built(5);
-            const dstd::String& gz_path = built.gz_path;
-            const dstd::String& db_root = built.db_root;
+            const dstd::Path& gz_path = built.gz_path;
+            const dstd::Path& db_root = built.db_root;
 
             // Process with existing index (should not rebuild)
             auto reader = open_with(gz_path, db_root, 1024);
@@ -122,8 +123,8 @@ TEST_SUITE("IndexedFileReader") {
 
         SUBCASE("Force rebuild existing index") {
             BuiltIndex built(5);
-            const dstd::String& gz_path = built.gz_path;
-            const dstd::String& db_root = built.db_root;
+            const dstd::Path& gz_path = built.gz_path;
+            const dstd::Path& db_root = built.db_root;
 
             // Sleep to ensure different timestamp
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -139,9 +140,8 @@ TEST_SUITE("IndexedFileReader") {
     TEST_CASE("IndexedFileReader - Configuration") {
         SUBCASE("Configure checkpoint size") {
             TestEnvironment env(20);
-            dstd::String gz_path = env.create_test_gzip_file();
-            dstd::String db_root =
-                dstd::String(determine_index_path(gz_path, ""));
+            dstd::Path gz_path = env.create_test_gzip_file();
+            dstd::Path db_root = determine_index_path(gz_path);
 
             auto reader = open_with(gz_path, db_root, 2048);
 
@@ -151,7 +151,7 @@ TEST_SUITE("IndexedFileReader") {
 
         SUBCASE("Fluent configuration API") {
             TestEnvironment env(5);
-            dstd::String gz_path = env.create_test_gzip_file();
+            dstd::Path gz_path = env.create_test_gzip_file();
 
             dftracer::utils::trace::reader::IndexedFileReaderUtility
                 reader_utility;
@@ -159,8 +159,8 @@ TEST_SUITE("IndexedFileReader") {
             // Test fluent API
             auto input =
                 dftracer::utils::trace::reader::IndexedReadInput::from_file(
-                    gz_path)
-                    .with_index(dstd::String(determine_index_path(gz_path, "")))
+                    gz_path.str())
+                    .with_index(determine_index_path(gz_path))
                     .with_checkpoint_size(512)
                     .with_force_rebuild(false);
 
@@ -172,16 +172,15 @@ TEST_SUITE("IndexedFileReader") {
 
         SUBCASE("Constructor with all parameters") {
             TestEnvironment env(5);
-            dstd::String gz_path = env.create_test_gzip_file();
-            dstd::String db_root =
-                dstd::String(determine_index_path(gz_path, ""));
+            dstd::Path gz_path = env.create_test_gzip_file();
+            dstd::Path db_root = determine_index_path(gz_path);
 
             dftracer::utils::trace::reader::IndexedFileReaderUtility
                 reader_utility;
 
             // Use constructor directly
             dftracer::utils::trace::reader::IndexedReadInput input(
-                gz_path, db_root, 1024, false);
+                gz_path.str(), db_root, 1024, false);
 
             auto reader = dftu_utils_test::ok(reader_utility(input).get());
 
@@ -207,15 +206,14 @@ TEST_SUITE("IndexedFileReader") {
     TEST_CASE("IndexedFileReader - Different File Types") {
         SUBCASE("Gzip compressed file") {
             TestEnvironment env(15);
-            dstd::String gz_path = env.create_test_gzip_file();
+            dstd::Path gz_path = env.create_test_gzip_file();
 
             dftracer::utils::trace::reader::IndexedFileReaderUtility
                 reader_utility;
             dftracer::utils::trace::reader::IndexedReadInput input =
                 dftracer::utils::trace::reader::IndexedReadInput::from_file(
-                    gz_path)
-                    .with_index(
-                        dstd::String(determine_index_path(gz_path, "")));
+                    gz_path.str())
+                    .with_index(determine_index_path(gz_path));
 
             auto reader = dftu_utils_test::ok(reader_utility(input).get());
 
@@ -243,10 +241,10 @@ TEST_SUITE("IndexedFileReader") {
     TEST_CASE("IndexedFileReader - Index Rebuild Detection") {
         SUBCASE("Rebuild when file modified after index") {
             TestEnvironment env(5);
-            dstd::String gz_path = env.create_test_gzip_file();
-            dstd::String index_path = dstd::fmt<"{}.idx">(gz_path);
-            dstd::String db_root =
-                dstd::String(determine_index_path(gz_path, ""));
+            dstd::Path gz_path = env.create_test_gzip_file();
+            dstd::Path index_path =
+                dftu_utils_test::with_suffix(gz_path, ".idx");
+            dstd::Path db_root = determine_index_path(gz_path);
 
             // Create index
             auto indexer = dftu_utils_test::create_indexer(gz_path, index_path,
@@ -259,15 +257,15 @@ TEST_SUITE("IndexedFileReader") {
 
             // Modify the gz file (touch it to update mtime)
             dstd::String ofs;
-            dstd::fs::append_file(dstd::PathView(gz_path), ofs).discard();
+            dstd::fs::append_file(gz_path, ofs).discard();
 
             // Process should detect outdated index and rebuild
             dftracer::utils::trace::reader::IndexedFileReaderUtility
                 reader_utility;
             dftracer::utils::trace::reader::IndexedReadInput input =
                 dftracer::utils::trace::reader::IndexedReadInput::from_file(
-                    gz_path)
-                    .with_index(index_path);
+                    gz_path.str())
+                    .with_index(dstd::Path(index_path));
 
             auto reader = dftu_utils_test::ok(reader_utility(input).get());
 
@@ -279,10 +277,10 @@ TEST_SUITE("IndexedFileReader") {
 
         SUBCASE("No rebuild when index is up to date") {
             TestEnvironment env(5);
-            dstd::String gz_path = env.create_test_gzip_file();
-            dstd::String index_path = dstd::fmt<"{}.idx">(gz_path);
-            dstd::String db_root =
-                dstd::String(determine_index_path(gz_path, ""));
+            dstd::Path gz_path = env.create_test_gzip_file();
+            dstd::Path index_path =
+                dftu_utils_test::with_suffix(gz_path, ".idx");
+            dstd::Path db_root = determine_index_path(gz_path);
 
             // Create index
             auto indexer = dftu_utils_test::create_indexer(gz_path, index_path,
@@ -293,8 +291,8 @@ TEST_SUITE("IndexedFileReader") {
                 reader_utility;
             dftracer::utils::trace::reader::IndexedReadInput input =
                 dftracer::utils::trace::reader::IndexedReadInput::from_file(
-                    gz_path)
-                    .with_index(index_path);
+                    gz_path.str())
+                    .with_index(dstd::Path(index_path));
 
             auto reader = dftu_utils_test::ok(reader_utility(input).get());
 
@@ -307,7 +305,7 @@ TEST_SUITE("IndexedFileReader") {
     TEST_CASE("IndexedFileReader - Reader Functionality") {
         SUBCASE("Read specific lines") {
             TestEnvironment env(20);
-            dstd::String gz_path = env.create_test_gzip_file();
+            dstd::Path gz_path = env.create_test_gzip_file();
 
             auto reader = open_indexed_reader(gz_path);
 
@@ -333,14 +331,14 @@ TEST_SUITE("IndexedFileReader") {
 
         SUBCASE("Get reader metadata") {
             TestEnvironment env(10);
-            dstd::String gz_path = env.create_test_gzip_file();
+            dstd::Path gz_path = env.create_test_gzip_file();
 
             auto reader = open_indexed_reader(gz_path);
 
             CHECK(reader->line_count() == 10);
-            CHECK(dstd::StringView(reader->archive_path()) == gz_path);
+            CHECK(dstd::StringView(reader->archive_path()) == gz_path.str());
             CHECK(dstd::StringView(reader->index_path()) ==
-                  dstd::String(determine_index_path(gz_path, "")));
+                  determine_index_path(gz_path));
         }
     }
 }

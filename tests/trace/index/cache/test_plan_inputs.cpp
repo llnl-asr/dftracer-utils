@@ -14,7 +14,7 @@ using namespace dftracer::utils::trace::index::cache;
 namespace {
 
 struct File {
-    dstd::String index_path;
+    dstd::Path index_path;
 };
 
 }  // namespace
@@ -27,11 +27,12 @@ TEST_CASE("PlanSnapshots: a file without an index path has no snapshot") {
 TEST_CASE("PlanSnapshots: an index that cannot be opened stays null") {
     dftu_utils_test::TestEnvironment env;
     REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
-    REQUIRE(dstd::fs::create_directories(dstd::PathView(root)).has_value());
-    REQUIRE(dstd::fs::write_file(dstd::PathView(trace::index::store_dir(root)),
-                                 "not a store")
-                .has_value());
+    const dstd::Path root = env.dir() / ".dftindex";
+    REQUIRE(dstd::fs::create_directories(root).has_value());
+    REQUIRE(
+        dstd::fs::write_file(
+            dstd::PathView(trace::index::store_dir(root.str())), "not a store")
+            .has_value());
     PlanSnapshots snaps;
     const File broken{root};
     CHECK(snaps.open(broken) == nullptr);

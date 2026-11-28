@@ -418,7 +418,9 @@ constexpr dstd::StringView GZ_EXTENSION = ".pfw.gz";
 constexpr dstd::StringView PLAIN_EXTENSION = ".pfw";
 
 dstd::StringView without_trailing_slashes(dstd::StringView path) {
-    while (path.size() > 1 && path.back() == '/') path.remove_suffix(1);
+    while (path.size() > 1 &&
+           dstd::path_detail::is_separator(path.back(), dstd::HOST_PATH_STYLE))
+        path.remove_suffix(1);
     return path;
 }
 
@@ -446,25 +448,25 @@ dstd::String slot_text(std::int64_t value) {
     return text;
 }
 
-dstd::Error io_error(dstd::StringView what, dstd::StringView path,
+dstd::Error io_error(dstd::StringView what, dstd::PathView path,
                      const dstd::Error& cause) {
-    return common::make_error<"{} {}: {}">(ErrorCode::Io, what, path,
+    return common::make_error<"{} {}: {}">(ErrorCode::Io, what, path.str(),
                                            cause.message())
         .error();
 }
 
-dstd::Result<void> sync_directory(dstd::StringView path) {
-    auto dir = dstd::fs::Dir::open(dstd::PathView(path));
+dstd::Result<void> sync_directory(dstd::PathView path) {
+    auto dir = dstd::fs::Dir::open(path);
     if (!dir)
         return common::make_error<"cannot open {} to sync it: {}">(
-            ErrorCode::Io, path, dir.error().message());
+            ErrorCode::Io, path.str(), dir.error().message());
     if (::fsync(dir->fd()) != 0)
-        return common::make_error<"cannot sync {}">(ErrorCode::Io, path);
+        return common::make_error<"cannot sync {}">(ErrorCode::Io, path.str());
     return {};
 }
 
-dstd::Result<bool> exists_no_follow(dstd::StringView path) {
-    auto st = dstd::fs::lstat(dstd::PathView(path));
+dstd::Result<bool> exists_no_follow(dstd::PathView path) {
+    auto st = dstd::fs::lstat(path);
     if (st) return true;
     if (st.error().is(dstd::Condition::NotFound)) return false;
     return io_error("cannot stat", path, st.error());
@@ -519,8 +521,9 @@ bool key_text(dstd::String& text, const ArgValue& v) {
 
 }  // namespace
 
-bool is_file_output(dstd::StringView path) {
-    return path.ends_with(GZ_EXTENSION) || path.ends_with(PLAIN_EXTENSION);
+bool is_file_output(dstd::PathView path) {
+    const dstd::StringView text = path.str();
+    return text.ends_with(GZ_EXTENSION) || text.ends_with(PLAIN_EXTENSION);
 }
 
 namespace {
@@ -579,7 +582,7 @@ coro::CoroTask<dstd::Result<CompressedMember>> compress_member(
 
 struct OutputWriter::Impl {
     struct PartDone {
-        dstd::String staged;
+        dstd::Path staged;
         dstd::String name;
         std::uint64_t rows = 0;
     };
@@ -588,10 +591,10 @@ struct OutputWriter::Impl {
     dstd::Optional<memory::JobBudgetScope> idle_budget;
     bool is_file = false;
     bool committed = false;
-    dstd::String target;
-    dstd::String parent;
+    dstd::Path target;
+    dstd::Path parent;
     dstd::String leaf;  // the target's own name
-    dstd::String staging;
+    dstd::Path staging;
     dstd::String id;
 
     // records
@@ -604,7 +607,7 @@ struct OutputWriter::Impl {
 
     // the part being written
     dstd::Optional<fileio::GzipLineWriter> gz;
-    dstd::String part_path;
+    dstd::Path part_path;
     std::uint64_t part_rows = 0;
     std::uint64_t part_text = 0;  // uncompressed bytes of the part's rows
     std::uint64_t rows = 0;
@@ -620,7 +623,7 @@ struct OutputWriter::Impl {
     // partitioned output
     struct Partition {
         dstd::String rel;  // `key=value/...` under the folder
-        dstd::String dir;  // the staged folder of the partition
+        dstd::Path dir;    // the staged folder of the partition
         dstd::String buf;  // rows that wait to become a member
         std::uint64_t part_rows = 0;
         std::uint64_t buf_rows = 0;
@@ -663,17 +666,17 @@ struct OutputWriter::Impl {
     trace::index::WriteFeed::File* part_feed = nullptr;
     std::size_t fed_file_limit = 0;
     std::size_t fed_files = 0;
-    dstd::Vector<dstd::String> unfed;
+    dstd::Vector<dstd::Path> unfed;
     dstd::Vector<trace::index::FedMember> placed;
     dstd::Vector<trace::index::FedMember> fed_prefix;
     std::uint64_t stream_pos = 0;    // data bytes of the part fed so far
     std::uint64_t member_start = 0;  // where the member being fed began
 
-    dstd::String final_path_of(dstd::StringView relative) const {
-        return relative.empty() ? target : dstd::fmt<"{}/{}">(target, relative);
+    dstd::Path final_path_of(dstd::StringView relative) const {
+        return relative.empty() ? target : target / relative;
     }
     dstd::Result<trace::index::WriteFeed::File*> begin_fed_file(
-        dstd::StringView final_path);
+        dstd::Path final_path);
     coro::CoroTask<dstd::Result<void>> feed_header(
         trace::index::WriteFeed::File& file,
         dstd::Vector<trace::index::FedMember>& members);
@@ -702,8 +705,7 @@ struct OutputWriter::Impl {
 
     ~Impl() {
         gz.reset();
-        if (!committed && !staging.empty())
-            (void)dstd::fs::remove_all(dstd::PathView(staging));
+        if (!committed && !staging.empty()) (void)dstd::fs::remove_all(staging);
     }
 
     bool gzip() const { return opts.compress; }
@@ -729,9 +731,9 @@ struct OutputWriter::Impl {
         return text;
     }
 
-    dstd::String part_staged_path(std::size_t index) const {
+    dstd::Path part_staged_path(std::size_t index) const {
         if (is_file) return staging;
-        return dstd::fmt<"{}/{}">(staging, part_file_name(index, gzip()));
+        return staging / part_file_name(index, gzip());
     }
 
     dstd::Result<void> sweep_leftovers() const;
@@ -779,10 +781,10 @@ struct OutputWriter::Impl {
     coro::CoroTask<dstd::Result<void>> start_part();
     coro::CoroTask<dstd::Result<void>> finish_part();
     coro::CoroTask<dstd::Result<void>> flush_lines();
-    dstd::Result<void> patch_and_sync(dstd::StringView path,
+    dstd::Result<void> patch_and_sync(dstd::PathView path,
                                       std::uint64_t part_rows,
                                       std::int64_t written_slot) const;
-    dstd::Result<void> write_empty_part(dstd::StringView path) const;
+    dstd::Result<void> write_empty_part(dstd::PathView path) const;
     dstd::Result<void> commit();
 
     // events
@@ -797,11 +799,11 @@ struct OutputWriter::Impl {
 dstd::Result<void> OutputWriter::Impl::sweep_leftovers() const {
     const dstd::String tmp = dstd::fmt<".{}.tmp-">(leaf);
     const dstd::String old = dstd::fmt<".{}.old-">(leaf);
-    auto exists = dstd::fs::exists(dstd::PathView(parent));
+    auto exists = dstd::fs::exists(parent);
     if (!exists.has_value())
         return io_error("cannot stat", parent, exists.error());
     if (!*exists) return {};
-    auto dir = dstd::fs::Dir::open(dstd::PathView(parent));
+    auto dir = dstd::fs::Dir::open(parent);
     if (!dir) return io_error("cannot open", parent, dir.error());
     auto entries = dir->entries();
     if (!entries) return io_error("cannot list", parent, entries.error());
@@ -811,8 +813,7 @@ dstd::Result<void> OutputWriter::Impl::sweep_leftovers() const {
             stale.emplace_back(e.name);
     }
     for (const dstd::String& name : stale) {
-        auto removed = dstd::fs::remove_all(
-            dstd::PathView(dstd::fmt<"{}/{}">(parent, name)));
+        auto removed = dstd::fs::remove_all(parent / name);
         if (!removed)
             return io_error("cannot remove the leftover", name,
                             removed.error());
@@ -1197,11 +1198,11 @@ coro::CoroTask<dstd::Result<void>> OutputWriter::Impl::roll_part() {
 }
 
 dstd::Result<void> OutputWriter::Impl::patch_and_sync(
-    dstd::StringView path, std::uint64_t rows_in_part,
+    dstd::PathView path, std::uint64_t rows_in_part,
     std::int64_t written_slot) const {
     dstd::OpenOptions open_options;
     open_options.access = dstd::Access::ReadWrite;
-    auto file = dstd::File::open(dstd::PathView(path), open_options);
+    auto file = dstd::File::open(path, open_options);
     if (!file) return io_error("cannot reopen", path, file.error());
     if (records() && written_slot != static_cast<std::int64_t>(rows_in_part)) {
         const auto real = static_cast<std::int64_t>(rows_in_part);
@@ -1248,13 +1249,11 @@ coro::CoroTask<dstd::Result<void>> OutputWriter::Impl::finish_part() {
     if (!summary) co_return summary.error();
     if (summary->lines != part_rows)
         co_return common::make_error<"{} wrote {} lines for {} rows">(
-            ErrorCode::Internal, dstd::StringView(part_path), summary->lines,
-            part_rows);
+            ErrorCode::Internal, part_path.str(), summary->lines, part_rows);
     const std::int64_t known = known_part_rows(done.size());
     if (known >= 0 && static_cast<std::uint64_t>(known) != part_rows)
         co_return common::make_error<"{} holds {} rows, its header says {}">(
-            ErrorCode::InvalidArgument, dstd::StringView(part_path), part_rows,
-            known);
+            ErrorCode::InvalidArgument, part_path.str(), part_rows, known);
     if (auto synced = patch_and_sync(part_path, part_rows, known); !synced)
         co_return synced.error();
     if (part_feed != nullptr) {
@@ -1285,7 +1284,7 @@ coro::CoroTask<dstd::Result<void>> OutputWriter::Impl::finish_part() {
 }
 
 dstd::Result<void> OutputWriter::Impl::write_empty_part(
-    dstd::StringView path) const {
+    dstd::PathView path) const {
     dstd::String text;
     if (records()) {
         const std::int64_t known = known_part_rows(0);
@@ -1299,78 +1298,71 @@ dstd::Result<void> OutputWriter::Impl::write_empty_part(
     } else {
         bytes = std::move(text);
     }
-    auto wrote = dstd::fs::write_file(dstd::PathView(path), bytes);
+    auto wrote = dstd::fs::write_file(path, bytes);
     if (!wrote) return io_error("cannot write", path, wrote.error());
     dstd::OpenOptions open_options;
     open_options.access = dstd::Access::ReadWrite;
-    auto file = dstd::File::open(dstd::PathView(path), open_options);
+    auto file = dstd::File::open(path, open_options);
     if (!file) return io_error("cannot reopen", path, file.error());
     auto synced = file->sync(dstd::SyncMode::All);
     if (!synced) return io_error("cannot sync", path, synced.error());
     return {};
 }
 
-dstd::Result<void> replace_folder(dstd::StringView staging,
-                                  dstd::StringView target,
-                                  dstd::StringView aside) {
-    auto moved =
-        dstd::fs::rename(dstd::PathView(target), dstd::PathView(aside));
+dstd::Result<void> replace_folder(dstd::PathView staging, dstd::PathView target,
+                                  dstd::PathView aside) {
+    auto moved = dstd::fs::rename(target, aside);
     if (!moved) return io_error("cannot move aside", target, moved.error());
-    auto renamed =
-        dstd::fs::rename(dstd::PathView(staging), dstd::PathView(target));
+    auto renamed = dstd::fs::rename(staging, target);
     if (renamed) return {};
-    auto restored =
-        dstd::fs::rename(dstd::PathView(aside), dstd::PathView(target));
+    auto restored = dstd::fs::rename(aside, target);
     if (restored)
         return io_error("cannot rename into", target, renamed.error());
     return common::make_error<
         "cannot rename {} into {}: {}; cannot restore {} from {}: {}">(
-        ErrorCode::Io, staging, target, renamed.error().message(), target,
-        aside, restored.error().message());
+        ErrorCode::Io, staging.str(), target.str(), renamed.error().message(),
+        target.str(), aside.str(), restored.error().message());
 }
 
 dstd::Result<void> OutputWriter::Impl::commit() {
-    dstd::String old_aside;
+    dstd::Path old_aside;
     if (opts.mode == OutputMode::Error) {
-        auto moved = dstd::fs::rename_no_replace(dstd::PathView(staging),
-                                                 dstd::PathView(target));
+        auto moved = dstd::fs::rename_no_replace(staging, target);
         if (!moved.has_value())
             return io_error("cannot rename into", target, moved.error());
         if (!*moved)
             return common::make_error<"{} already exists">(
-                ErrorCode::InvalidArgument, dstd::StringView(target));
+                ErrorCode::InvalidArgument, target.str());
     } else {
         auto present = exists_no_follow(target);
         if (!present.has_value()) return present.error();
         if (*present) {
-            auto st = dstd::fs::lstat(dstd::PathView(target));
+            auto st = dstd::fs::lstat(target);
             if (!st) return io_error("cannot stat", target, st.error());
             const bool is_dir = st->kind == dstd::fs::FileKind::Directory;
             if (is_dir != !is_file)
                 return common::make_error<
                     "{} is {} and cannot be overwritten by {}">(
-                    ErrorCode::InvalidArgument, dstd::StringView(target),
+                    ErrorCode::InvalidArgument, target.str(),
                     is_dir ? "a folder" : "not a folder",
                     is_file ? "a file" : "a folder");
             if (!is_file)
-                old_aside = dstd::fmt<"{}/.{}.old-{}">(parent, leaf,
-                                                       dstd::StringView(id));
+                old_aside = parent /
+                            dstd::fmt<".{}.old-{}">(leaf, dstd::StringView(id));
         }
         if (!old_aside.empty()) {
             if (auto replaced = replace_folder(staging, target, old_aside);
                 !replaced)
                 return replaced;
         } else {
-            auto renamed = dstd::fs::rename(dstd::PathView(staging),
-                                            dstd::PathView(target));
+            auto renamed = dstd::fs::rename(staging, target);
             if (!renamed)
                 return io_error("cannot rename into", target, renamed.error());
         }
     }
     committed = true;
     auto synced = sync_directory(parent);
-    if (!old_aside.empty())
-        (void)dstd::fs::remove_all(dstd::PathView(old_aside));
+    if (!old_aside.empty()) (void)dstd::fs::remove_all(old_aside);
     return synced;
 }
 
@@ -1440,21 +1432,21 @@ dstd::Result<OutputWriter::Impl::Partition*> OutputWriter::Impl::partition_for(
     }
     auto p = dstd::make_unique<Partition>();
     p->rel = key_scratch;
-    p->dir = dstd::fmt<"{}/{}">(staging, dstd::StringView(key_scratch));
+    p->dir = staging / key_scratch;
     partition_of.emplace(key_scratch, partitions.size());
     partitions.push_back(std::move(p));
     return partitions.back().get();
 }
 
 dstd::Result<trace::index::WriteFeed::File*> OutputWriter::Impl::begin_fed_file(
-    dstd::StringView final_path) {
+    dstd::Path final_path) {
     if (!feed) return static_cast<trace::index::WriteFeed::File*>(nullptr);
     if (fed_files >= fed_file_limit) {
-        unfed.push_back(dstd::String(final_path));
+        unfed.push_back(std::move(final_path));
         return static_cast<trace::index::WriteFeed::File*>(nullptr);
     }
     ++fed_files;
-    return feed->add_file(final_path);
+    return feed->add_file(std::move(final_path));
 }
 
 coro::CoroTask<dstd::Result<void>> OutputWriter::Impl::feed_header(
@@ -1678,7 +1670,7 @@ coro::CoroTask<dstd::Result<void>> OutputWriter::Impl::finish_partition_part(
         if (!closed) co_return io_error("cannot close", p.dir, closed.error());
     }
     const dstd::String name = part_file_name(p.part_index, true);
-    const dstd::String path = dstd::fmt<"{}/{}">(p.dir, name);
+    dstd::Path path = p.dir / name;
     if (auto synced = patch_and_sync(path, p.part_rows, -1); !synced)
         co_return synced;
     if (p.fed != nullptr) {
@@ -1691,7 +1683,7 @@ coro::CoroTask<dstd::Result<void>> OutputWriter::Impl::finish_partition_part(
         p.placed.clear();
     }
     PartDone d;
-    d.staged = path;
+    d.staged = std::move(path);
     d.name =
         dstd::fmt<"{}/{}">(dstd::StringView(p.rel), dstd::StringView(name));
     d.rows = p.part_rows;
@@ -1780,10 +1772,10 @@ coro::CoroTask<dstd::Result<void>> OutputWriter::Impl::finish_partitions() {
         }
         for (PartDone& d : p->finished) done.push_back(std::move(d));
         p->finished.clear();
-        dstd::StringView dir(p->dir);
-        while (dir.size() > staging.size()) {
+        dstd::PathView dir = p->dir;
+        while (dir.str().size() > staging.str().size()) {
             if (auto synced = sync_directory(dir); !synced) co_return synced;
-            dir = dir.substr(0, dir.rfind('/'));
+            dir = dir.parent();
         }
     }
     co_return dstd::Result<void>{};
@@ -1809,28 +1801,29 @@ dstd::Result<OutputWriter> OutputWriter::open(OutputOptions options) {
     if (o.path.empty())
         return common::make_error(ErrorCode::InvalidArgument,
                                   "the output path is empty");
-    s.is_file = o.one_file || is_file_output(without_trailing_slashes(o.path));
-    s.target = dstd::String(without_trailing_slashes(o.path));
+    s.is_file =
+        o.one_file ||
+        is_file_output(dstd::PathView(without_trailing_slashes(o.path.str())));
+    s.target = dstd::Path(without_trailing_slashes(o.path.str()));
     if (s.is_file) {
         if (is_file_output(s.target) &&
-            o.compress != s.target.ends_with(GZ_EXTENSION))
+            o.compress != s.target.str().ends_with(GZ_EXTENSION))
             return common::make_error<
                 "compress does not agree with the extension of {}">(
-                ErrorCode::InvalidArgument, dstd::StringView(s.target));
+                ErrorCode::InvalidArgument, s.target.str());
         if (o.part_size != 0 || o.part_bytes != 0)
             return common::make_error<
                 "part_size and part_bytes need a folder, but {} names one "
-                "file">(ErrorCode::InvalidArgument, dstd::StringView(s.target));
+                "file">(ErrorCode::InvalidArgument, s.target.str());
     } else if (!o.compress) {
         return common::make_error<
             "{} is a folder of parts, which is gzip; write a single .pfw file "
-            "for plain output">(ErrorCode::InvalidArgument,
-                                dstd::StringView(s.target));
+            "for plain output">(ErrorCode::InvalidArgument, s.target.str());
     }
     if (!o.partition_by.empty() && s.is_file)
         return common::make_error<
             "partition_by needs a folder, but {} names one file">(
-            ErrorCode::InvalidArgument, dstd::StringView(s.target));
+            ErrorCode::InvalidArgument, s.target.str());
     if (o.part_bytes != 0 && !o.partition_by.empty())
         return common::make_error(
             ErrorCode::InvalidArgument,
@@ -1842,7 +1835,7 @@ dstd::Result<OutputWriter> OutputWriter::open(OutputOptions options) {
     if (o.build_index && (s.records() || !o.aggregation_tier)) {
         if (!o.compress)
             return common::make_error<"a plain output {} cannot be indexed">(
-                ErrorCode::InvalidArgument, dstd::StringView(s.target));
+                ErrorCode::InvalidArgument, s.target.str());
         trace::index::IndexerOptions io;
         io.index_dir = o.index_dir;
         if (io.index_dir.empty() && !s.is_file) io.index_dir = s.target;
@@ -1866,33 +1859,32 @@ dstd::Result<OutputWriter> OutputWriter::open(OutputOptions options) {
                 return common::make_error<"partition_by names {} twice">(
                     ErrorCode::InvalidArgument,
                     dstd::StringView(o.partition_by[i]));
-    const dstd::PathView target_path(s.target);
+    const dstd::PathView target_path = s.target;
     s.leaf = dstd::String(target_path.filename());
-    dstd::StringView parent_view = target_path.parent().str();
-    s.parent =
-        parent_view.empty() ? dstd::String(".") : dstd::String(parent_view);
+    const dstd::PathView parent_view = target_path.parent();
+    s.parent = parent_view.empty() ? dstd::Path(".") : dstd::Path(parent_view);
     if (s.leaf.empty())
         return common::make_error<"{} names no file or folder">(
-            ErrorCode::InvalidArgument, dstd::StringView(s.target));
+            ErrorCode::InvalidArgument, s.target.str());
     if (s.records() && !o.fields_from_first_batch) {
         if (auto prepared = s.prepare_header_from(nullptr); !prepared)
             return prepared.error();
     }
-    auto made = dstd::fs::create_directories(dstd::PathView(s.parent));
+    auto made = dstd::fs::create_directories(s.parent);
     if (!made.has_value())
         return io_error("cannot create", s.parent, made.error());
     auto present = exists_no_follow(s.target);
     if (!present.has_value()) return present.error();
     if (*present && o.mode == OutputMode::Error)
         return common::make_error<"{} already exists">(
-            ErrorCode::InvalidArgument, dstd::StringView(s.target));
+            ErrorCode::InvalidArgument, s.target.str());
     if (auto swept = s.sweep_leftovers(); !swept) return swept.error();
     s.id = dstd::fmt<"{}-{}">(static_cast<std::uint64_t>(::getpid()),
                               g_staging_counter.fetch_add(1));
     s.staging =
-        dstd::fmt<"{}/.{}.tmp-{}">(s.parent, s.leaf, dstd::StringView(s.id));
+        s.parent / dstd::fmt<".{}.tmp-{}">(s.leaf, dstd::StringView(s.id));
     if (!s.is_file) {
-        auto dir = dstd::fs::create_directory(dstd::PathView(s.staging));
+        auto dir = dstd::fs::create_directory(s.staging);
         if (!dir.has_value())
             return io_error("cannot create", s.staging, dir.error());
     }
@@ -2045,7 +2037,7 @@ coro::CoroTask<dstd::Result<void>> OutputWriter::Impl::write_text(
     if (s.records())
         co_return common::make_error<
             "{} holds table records; write_lines takes event lines">(
-            ErrorCode::InvalidArgument, dstd::StringView(s.target));
+            ErrorCode::InvalidArgument, s.target.str());
     if (s.partitioned())
         co_return common::make_error(
             ErrorCode::InvalidArgument,
@@ -2177,11 +2169,11 @@ coro::CoroTask<dstd::Result<OutputSummary>> OutputWriter::Impl::finish_all() {
             co_return prepared.error();
     }
     if (s.done.empty()) {
-        const dstd::String path = s.part_staged_path(0);
+        dstd::Path path = s.part_staged_path(0);
         if (auto wrote = s.write_empty_part(path); !wrote)
             co_return wrote.error();
         Impl::PartDone p;
-        p.staged = path;
+        p.staged = std::move(path);
         p.name = s.is_file ? s.leaf : part_file_name(0, s.gzip());
         s.done.push_back(std::move(p));
     }
@@ -2202,7 +2194,7 @@ coro::CoroTask<dstd::Result<OutputSummary>> OutputWriter::Impl::finish_all() {
         if (!indexed) {
             index_failed = true;
             DFTRACER_UTILS_LOG_WARN(
-                "the index of {} was not written: {}", s.target,
+                "the index of {} was not written: {}", s.target.str(),
                 dstd::StringView(indexed.error().message()));
         }
     }
@@ -2211,8 +2203,7 @@ coro::CoroTask<dstd::Result<OutputSummary>> OutputWriter::Impl::finish_all() {
     out.rows = s.rows;
     out.peak_buffer_bytes = s.peak_buffered;
     for (const Impl::PartDone& p : s.done)
-        out.files.push_back(s.is_file ? s.target
-                                      : dstd::fmt<"{}/{}">(s.target, p.name));
+        out.files.push_back(s.is_file ? s.target : s.target / p.name);
     if (s.opts.build_index)
         out.unindexed =
             index_failed || !s.feed ? out.files : std::move(s.unfed);
@@ -2270,7 +2261,9 @@ dstd::Result<void> index_output(const OutputSummary& summary,
         io.index_dir = summary.root;
     io.memory_budget = options.memory_budget;
     if (options.rows == OutputRows::Events) io.schema = options.schema;
-    dstd::Vector<dstd::String> paths = summary.unindexed;
+    dstd::Vector<dstd::String> paths;
+    paths.reserve(summary.unindexed.size());
+    for (const dstd::Path& p : summary.unindexed) paths.emplace_back(p.str());
     auto indexer = trace::index::Indexer::open(std::move(paths), std::move(io));
     dstd::Optional<dstd::Error> failure;
     if (!indexer) {
@@ -2280,7 +2273,7 @@ dstd::Result<void> index_output(const OutputSummary& summary,
     }
     if (failure)
         DFTRACER_UTILS_LOG_WARN("the index of {} was not written: {}",
-                                summary.root,
+                                summary.root.str(),
                                 dstd::StringView(failure->message()));
     return {};
 }

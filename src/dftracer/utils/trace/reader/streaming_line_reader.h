@@ -40,21 +40,21 @@ inline coro::AsyncGenerator<dstd::Result<fileio::lines::Line>> failed_lines(
  */
 class StreamingLineReaderConfig {
    private:
-    dstd::String file_path_;
-    dstd::String index_path_;
+    dstd::Path file_path_;
+    dstd::Path index_path_;
     std::size_t start_line_ = 0;
     std::size_t end_line_ = 0;
 
    public:
     StreamingLineReaderConfig() = default;
 
-    StreamingLineReaderConfig& with_file(dstd::StringView file_path) {
-        file_path_ = file_path;
+    StreamingLineReaderConfig& with_file(dstd::Path file_path) {
+        file_path_ = std::move(file_path);
         return *this;
     }
 
-    StreamingLineReaderConfig& with_index(dstd::StringView index_path) {
-        index_path_ = index_path;
+    StreamingLineReaderConfig& with_index(dstd::Path index_path) {
+        index_path_ = std::move(index_path);
         return *this;
     }
 
@@ -65,8 +65,8 @@ class StreamingLineReaderConfig {
         return *this;
     }
 
-    dstd::CStringView file_path() const { return file_path_; }
-    dstd::CStringView index_path() const { return index_path_; }
+    dstd::PathView file_path() const { return file_path_; }
+    dstd::PathView index_path() const { return index_path_; }
     std::size_t start_line() const { return start_line_; }
     std::size_t end_line() const { return end_line_; }
 };
@@ -98,8 +98,8 @@ class StreamingLineReader {
      */
     static coro::AsyncGenerator<dstd::Result<fileio::lines::Line>> read_async(
         const StreamingLineReaderConfig& config) {
-        dstd::CStringView file_path = config.file_path();
-        dstd::CStringView index_path = config.index_path();
+        const dstd::PathView file_path = config.file_path();
+        const dstd::PathView index_path = config.index_path();
         bool is_compressed = is_compressed_format(file_path);
 
         // Only use the indexed path when an index was explicitly
@@ -107,11 +107,8 @@ class StreamingLineReader {
         // override callers that intentionally omit the index to
         // get single-pass streaming decompression.
         bool has_index = false;
-        dstd::String actual_index_path;
         if (!index_path.empty()) {
-            actual_index_path = index_path;
-            const auto found =
-                dstd::fs::exists(dstd::PathView(actual_index_path));
+            const auto found = dstd::fs::exists(index_path);
             if (!found.has_value()) return detail::failed_lines(found.error());
             has_index = *found;
         }
@@ -119,7 +116,7 @@ class StreamingLineReader {
         if (is_compressed && has_index) {
             auto iter_config =
                 trace::reader::IndexedFileLineIteratorConfig().with_file(
-                    file_path, actual_index_path);
+                    file_path, index_path);
             if (config.start_line() > 0 || config.end_line() > 0) {
                 iter_config.with_line_range(config.start_line(),
                                             config.end_line());
@@ -127,16 +124,15 @@ class StreamingLineReader {
             return trace::reader::async_indexed_file_lines(iter_config);
         }
         return fileio::lines::sources::async_streaming_gz_lines(
-            dstd::String(file_path.view()), config.start_line(),
-            config.end_line());
+            dstd::Path(file_path), config.start_line(), config.end_line());
     }
 
    private:
     /**
      * @brief Check if file extension indicates compressed format.
      */
-    static bool is_compressed_format(dstd::StringView file_path) {
-        return dstd::PathView(file_path).extension() == ".gz";
+    static bool is_compressed_format(dstd::PathView file_path) {
+        return file_path.extension() == ".gz";
     }
 };
 

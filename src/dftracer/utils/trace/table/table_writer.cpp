@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/named.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/writer.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -30,7 +31,7 @@ coro::CoroTask<dstd::Result<writer::OutputSummary>> write_one(
 }  // namespace
 
 dstd::Result<void> write_table(const dataframe::DataFrame& frame,
-                               dstd::StringView path,
+                               dstd::Path path,
                                dstd::StringView header_args_json,
                                const WriteOptions& options) {
     json::Document doc;
@@ -60,7 +61,7 @@ dstd::Result<void> write_table(const dataframe::DataFrame& frame,
             ErrorCode::InvalidArgument, nrows, frame.num_rows());
 
     writer::OutputOptions out;
-    out.path = dstd::String(path);
+    out.path = std::move(path);
     out.rows = writer::OutputRows::Records;
     out.mode = writer::OutputMode::Overwrite;
     out.compress = options.compress;

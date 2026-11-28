@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -30,7 +31,7 @@ class FormatFileSource : public Source {
     virtual dstd::StringView plugin_version() const = 0;
 
     /// The file's path, as it was given to open.
-    virtual dstd::StringView path() const = 0;
+    virtual dstd::PathView path() const = 0;
 
     /// How many chunks the file has, at least 1.
     virtual std::uint64_t chunk_count() const = 0;
@@ -65,14 +66,14 @@ class FileFormatFactory {
     /// (certain); the registry clamps anything outside that range. `head` and
     /// `path` are borrowed for the call. Consulted from any thread.
     virtual int probe(const std::uint8_t* head, std::uint64_t n,
-                      dstd::StringView path) const = 0;
+                      dstd::PathView path) const = 0;
 
     /// A Source over the file at `path`, or the error that stopped it. Every
     /// call opens the file afresh, so one format backs many plans. A scan of
     /// the Source that carries filters asks the index at `index_dir` (empty:
     /// the one beside the file) which chunks may match, and reads only those.
     virtual dstd::Result<dstd::SharedPtr<const FormatFileSource>> open(
-        dstd::StringView path, dstd::StringView index_dir) = 0;
+        dstd::PathView path, dstd::PathView index_dir) = 0;
 
     /// How many files opened through this format are still open. Zero for a
     /// format that keeps no count.
@@ -160,14 +161,14 @@ struct Reader {
 /// score above or below. A NotFound error when no reader claims the file, an
 /// InvalidArgument error naming both readers when two tie at the top, and the
 /// error that stopped reading the head.
-dstd::Result<Reader> claim_reader(dstd::StringView path,
+dstd::Result<Reader> claim_reader(dstd::PathView path,
                                   dstd::StringView forced = {});
 
 /// As @ref claim_reader, for the entry points that read trace files in bulk
 /// (the Indexer and the View): while no plugin format is registered and
 /// nothing is forced, the reader is the built-in one and the file is not read,
 /// so a file that is not a trace fails when it is read, not when it is picked.
-dstd::Result<Reader> claim_trace_reader(dstd::StringView path,
+dstd::Result<Reader> claim_trace_reader(dstd::PathView path,
                                         dstd::StringView forced = {});
 
 /// The names of the readers known now, sorted: @ref BUILTIN_READER and every
@@ -176,8 +177,7 @@ dstd::Vector<dstd::String> reader_names();
 
 /// How the built-in reader opens a file as a plan: the file at `path` with its
 /// index at `index_dir` (empty: the one beside the file).
-using TraceOpen = LazyFrame (*)(dstd::StringView path,
-                                dstd::StringView index_dir);
+using TraceOpen = LazyFrame (*)(dstd::PathView path, dstd::PathView index_dir);
 
 /// Sets how @ref LazyFrame::scan_file opens a file the built-in reader claims.
 /// The trace library sets it; until then such a scan fails with an error.

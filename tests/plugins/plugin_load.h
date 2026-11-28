@@ -25,7 +25,7 @@ inline bool has(dstd::StringView text, dstd::StringView word) {
 inline dstd::Optional<plugins::host::Plugins> require_load(
     dstd::StringView path) {
     auto built =
-        plugins::host::Plugins::builder().add(dstd::String(path)).build();
+        plugins::host::Plugins::builder().add(dstd::Path(path)).build();
     INFO((built.has_value() ? dstd::String{}
                             : dstd::String(built.error().message())));
     REQUIRE(built.has_value());
@@ -37,7 +37,7 @@ inline dstd::Optional<plugins::host::Plugins> require_load(
 inline dstd::Optional<plugins::host::Plugins> require_load_all(
     std::initializer_list<const char*> paths) {
     plugins::host::Plugins::Builder builder;
-    for (const char* path : paths) builder.add(dstd::String(path));
+    for (const char* path : paths) builder.add(dstd::Path(path));
     auto built = builder.build();
     const dstd::String failure = built.has_value()
                                      ? dstd::String()
@@ -50,7 +50,7 @@ inline dstd::Optional<plugins::host::Plugins> require_load_all(
 // The plugin set of the library at `path`, or nullopt after a MESSAGE.
 inline dstd::Optional<plugins::host::Plugins> try_load(dstd::StringView path) {
     auto loaded =
-        plugins::host::Plugins::Builder().add(dstd::String(path)).build();
+        plugins::host::Plugins::Builder().add(dstd::Path(path)).build();
     if (!loaded) {
         MESSAGE("cannot load ", path, ": ", loaded.error().c_str());
         return dstd::nullopt;

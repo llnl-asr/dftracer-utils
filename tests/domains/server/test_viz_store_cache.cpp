@@ -42,9 +42,8 @@ struct BuiltSummary {
     std::uint64_t events = 0;
 };
 
-BuiltSummary build_and_ensure(dstd::StringView directory,
-                              dstd::String index_dir) {
-    TraceIndex index(dstd::String(directory), std::move(index_dir));
+BuiltSummary build_and_ensure(dstd::PathView directory, dstd::Path index_dir) {
+    TraceIndex index(dstd::Path(directory), std::move(index_dir));
     BuiltSummary out;
     Runtime rt(4);
     auto task = coro::with_scope(
@@ -63,7 +62,7 @@ BuiltSummary build_and_ensure(dstd::StringView directory,
     return out;
 }
 
-void write_trace(dstd::String path, int n) {
+void write_trace(dstd::Path path, int n) {
     dftu_utils_test::write_gz_trace(path, make_trace(n));
 }
 
@@ -77,7 +76,7 @@ constexpr const char* VIZ_RESULT_TARGET =
 // index roots it held, as a restart does.
 class FolderServer {
    public:
-    FolderServer(dstd::String directory, dstd::String index_dir)
+    FolderServer(dstd::Path directory, dstd::Path index_dir)
         : index_(directory, index_dir), rt_(4) {
         auto task = coro::with_scope(
             [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
@@ -161,12 +160,12 @@ class FolderServer {
 };
 
 // The index root of `index_dir`, the way the server names it.
-dstd::String index_root(dstd::StringView index_dir) {
+dstd::Path index_root(dstd::PathView index_dir) {
     return trace::index::normalize_index_root(index_dir);
 }
 
 // Every path the index under `root` holds, in path order.
-dstd::Vector<dstd::String> indexed_paths(dstd::StringView root) {
+dstd::Vector<dstd::String> indexed_paths(dstd::PathView root) {
     auto index = dftu_utils_test::ok(trace::index::Index::open(root));
     auto snapshot = dftu_utils_test::ok(index.snapshot());
     auto files = dftu_utils_test::ok(snapshot.files());
@@ -188,11 +187,10 @@ constexpr dstd::StringView VIZ_SUMMARY_NAMESPACE = "server.viz_summary";
 
 // Every record of `name` the store under `index_dir` holds, in key order: the
 // keys and bytes a scan of the namespace reports.
-dstd::Vector<StoreRecord> stored_records(dstd::StringView index_dir,
+dstd::Vector<StoreRecord> stored_records(dstd::PathView index_dir,
                                          dstd::StringView name) {
     dstd::Vector<StoreRecord> out;
-    const dstd::String store_path =
-        trace::index::store_of(index_root(index_dir));
+    const dstd::Path store_path = trace::index::store_of(index_root(index_dir));
     const auto exists = dstd::fs::exists(dstd::PathView(store_path));
     if (!exists.has_value() || !*exists) return out;
     auto store = dftu_utils_test::ok(store::Store::open(store_path));
@@ -215,7 +213,7 @@ dstd::Vector<StoreRecord> stored_records(dstd::StringView index_dir,
 
 // The stored responses of the folder: every record of the result namespace but
 // the folder's byte count, whose key starts with a NUL.
-dstd::Vector<StoreRecord> result_records(dstd::StringView index_dir) {
+dstd::Vector<StoreRecord> result_records(dstd::PathView index_dir) {
     dstd::Vector<StoreRecord> out;
     for (auto& record : stored_records(index_dir, VIZ_RESULT_NAMESPACE)) {
         if (!record.key.empty() && record.key.front() == '\0') continue;
@@ -280,9 +278,9 @@ class WorkingDirectory {
 // A fresh folder with `events` events in one trace, and its index dir.
 struct Folder {
     dstd::Path dir;
-    dstd::String directory;
-    dstd::String index_dir;
-    dstd::String trace;
+    dstd::Path directory;
+    dstd::Path index_dir;
+    dstd::Path trace;
 };
 
 Folder make_folder(dstd::StringView tag,
@@ -290,33 +288,33 @@ Folder make_folder(dstd::StringView tag,
     Folder f;
     f.dir = dftu_utils_test::make_unique_test_path(tag);
     REQUIRE(dstd::fs::create_directories(f.dir).has_value());
-    f.directory = dstd::String(f.dir.str());
-    f.index_dir = dstd::String((f.dir / "idx").str());
-    f.trace = dstd::String((f.dir / trace_name).str());
+    f.directory = f.dir;
+    f.index_dir = f.dir / "idx";
+    f.trace = f.dir / trace_name;
     write_trace(f.trace, 12);
     return f;
 }
 
 // Two folders a and b under one index dir, each with one trace.
 struct TwoFolders {
-    dstd::String dir_a;
-    dstd::String dir_b;
-    dstd::String index_dir;
-    dstd::String trace_a;
-    dstd::String trace_b;
+    dstd::Path dir_a;
+    dstd::Path dir_b;
+    dstd::Path index_dir;
+    dstd::Path trace_a;
+    dstd::Path trace_b;
 };
 
 TwoFolders make_two_folders(dstd::StringView tag) {
     const dstd::Path base = dftu_utils_test::make_unique_test_path(tag);
     REQUIRE(dstd::fs::create_directories(base).has_value());
     TwoFolders f;
-    f.dir_a = dstd::String((base / "a").str());
-    f.dir_b = dstd::String((base / "b").str());
-    REQUIRE(dstd::fs::create_directories(dstd::PathView(f.dir_a)).has_value());
-    REQUIRE(dstd::fs::create_directories(dstd::PathView(f.dir_b)).has_value());
-    f.index_dir = dstd::String((base / "idx").str());
-    f.trace_a = dstd::String((dstd::PathView(f.dir_a) / "trace.pfw.gz").str());
-    f.trace_b = dstd::String((dstd::PathView(f.dir_b) / "trace.pfw.gz").str());
+    f.dir_a = base / "a";
+    f.dir_b = base / "b";
+    REQUIRE(dstd::fs::create_directories(f.dir_a).has_value());
+    REQUIRE(dstd::fs::create_directories(f.dir_b).has_value());
+    f.index_dir = base / "idx";
+    f.trace_a = f.dir_a / "trace.pfw.gz";
+    f.trace_b = f.dir_b / "trace.pfw.gz";
     write_trace(f.trace_a, 12);
     write_trace(f.trace_b, 12);
     return f;
@@ -325,7 +323,7 @@ TwoFolders make_two_folders(dstd::StringView tag) {
 struct RemovalCase {
     dstd::Path base;
     dstd::Path folder;
-    dstd::String index_dir;
+    dstd::Path index_dir;
     dstd::Path first;
     dstd::Path second;
 };
@@ -338,19 +336,19 @@ RemovalCase make_removal_case(dstd::String tag) {
     c.folder = c.base / "traces";
     dftu_utils_test::require_ok(dstd::fs::create_directories(c.folder.view()),
                                 "create_directories");
-    c.index_dir = (c.base / "idx").str();
+    c.index_dir = c.base / "idx";
     c.first = c.folder / "a.pfw.gz";
     c.second = c.folder / "b.pfw.gz";
-    write_trace(dstd::String(c.first.str()), 12);
-    write_trace(dstd::String(c.second.str()), 13);
+    write_trace(c.first, 12);
+    write_trace(c.second, 13);
     return c;
 }
 
 // Two traces in `directory` (one root), the second removed, then two restarts.
 // The restart after the removal drops the removed trace from the root, so the
 // restart after that finds the folder current and re-indexes nothing.
-void check_removal(const RemovalCase& c, dstd::StringView directory) {
-    const dstd::String root = index_root(c.index_dir);
+void check_removal(const RemovalCase& c, dstd::PathView directory) {
+    const dstd::Path root = index_root(c.index_dir);
     const BuiltSummary first = build_and_ensure(directory, c.index_dir);
     REQUIRE(first.computes == 1);
     const auto before = indexed_paths(root);
@@ -422,8 +420,9 @@ TEST_SUITE("viz_store_cache") {
 
         trace::index::IndexerOptions options;
         options.index_dir = f.index_dir;
-        auto indexer = dftu_utils_test::ok(
-            trace::index::Indexer::open({f.trace_a, f.trace_b}, options));
+        auto indexer = dftu_utils_test::ok(trace::index::Indexer::open(
+            {dstd::String(f.trace_a.str()), dstd::String(f.trace_b.str())},
+            options));
         dftu_utils_test::ok(indexer.build());
         trace::index::release_all_roots();
 
@@ -450,22 +449,21 @@ TEST_SUITE("viz_store_cache") {
         auto base =
             dftu_utils_test::make_unique_test_path("viz_store_subfolder");
         REQUIRE(dstd::fs::create_directories(base).has_value());
-        const dstd::String parent = dstd::String(base.str());
-        const dstd::String sub = dstd::String((base / "sub").str());
-        REQUIRE(dstd::fs::create_directories(dstd::PathView(sub)).has_value());
-        const dstd::String index_dir = dstd::String((base / "idx").str());
-        const dstd::String parent_trace =
-            dstd::String((base / "trace.pfw.gz").str());
-        const dstd::String sub_trace =
-            dstd::String((dstd::PathView(sub) / "trace.pfw.gz").str());
+        const dstd::Path parent = base;
+        const dstd::Path sub = base / "sub";
+        REQUIRE(dstd::fs::create_directories(sub).has_value());
+        const dstd::Path index_dir = base / "idx";
+        const dstd::Path parent_trace = base / "trace.pfw.gz";
+        const dstd::Path sub_trace = sub / "trace.pfw.gz";
         write_trace(parent_trace, 12);
         write_trace(sub_trace, 21);
 
         // One root holds both folders, and the parent scan does not recurse.
         trace::index::IndexerOptions options;
         options.index_dir = index_dir;
-        auto indexer = dftu_utils_test::ok(
-            trace::index::Indexer::open({parent_trace, sub_trace}, options));
+        auto indexer = dftu_utils_test::ok(trace::index::Indexer::open(
+            {dstd::String(parent_trace.str()), dstd::String(sub_trace.str())},
+            options));
         dftu_utils_test::ok(indexer.build());
         trace::index::release_all_roots();
 
@@ -608,7 +606,7 @@ TEST_SUITE("viz_store_cache") {
 
         // A new file makes the folder stale, and the folder scope it drops is
         // the only one either namespace has.
-        write_trace(dstd::String((f.dir / "b.pfw.gz").str()), 12);
+        write_trace((f.dir / "b.pfw.gz"), 12);
         {
             FolderServer server(f.directory, f.index_dir);
         }

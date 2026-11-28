@@ -247,16 +247,18 @@ TEST_CASE("a plugin UDAF is registered while the plugin is loaded") {
 }
 
 TEST_CASE("a refused UDAF fails the load with a message") {
-    auto bad =
-        plugins::host::Plugins::builder().add(UDAF_BAD_PLUGIN_PATH).build();
+    auto bad = plugins::host::Plugins::builder()
+                   .add(dstd::Path(UDAF_BAD_PLUGIN_PATH))
+                   .build();
     REQUIRE_FALSE(bad.has_value());
     CHECK(has(bad.error().message(), "ubad"));
     CHECK(has(bad.error().message(), "serialize"));
     CHECK(dataframe::find_udaf("ubad") == nullptr);
 
     auto first = require_load(UDAF_PLUGIN_PATH);
-    auto again =
-        plugins::host::Plugins::builder().add(UDAF_PLUGIN_PATH).build();
+    auto again = plugins::host::Plugins::builder()
+                     .add(dstd::Path(UDAF_PLUGIN_PATH))
+                     .build();
     REQUIRE_FALSE(again.has_value());
     CHECK(has(again.error().message(), "usum"));
     CHECK(has(again.error().message(), "already"));

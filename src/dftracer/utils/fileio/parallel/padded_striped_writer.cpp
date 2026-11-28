@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/long_lived_release.h>
@@ -99,7 +100,7 @@ struct Chunk {
 struct PaddedStripedImpl {
     explicit PaddedStripedImpl(std::size_t stripe) : stripe_size(stripe) {}
 
-    dstd::String path;
+    dstd::Path path;
     dstd::File file;
     std::size_t stripe_size;
     std::atomic<std::uint64_t> next_stripe_idx{0};
@@ -260,7 +261,8 @@ struct PaddedStripedImpl {
         const int rc =
             co_await pwrite_fully(file.native_handle(), bytes, size, offset);
         if (rc != 0)
-            DFTRACER_UTILS_LOG_ERROR("pwrite failed on {} at offset {}", path,
+            DFTRACER_UTILS_LOG_ERROR("pwrite failed on {} at offset {}",
+                                     path.str(),
                                      static_cast<long long>(offset));
         co_return rc;
     }
@@ -282,7 +284,7 @@ class PaddedStripedWriter : public ParallelWriter {
     }
     ~PaddedStripedWriter() override { release(); }
 
-    coro::CoroTask<int> open(dstd::String path, std::size_t worker_count,
+    coro::CoroTask<int> open(dstd::Path path, std::size_t worker_count,
                              bool /*gzip_extension*/,
                              coro::Scope* /*scope*/) override {
         PaddedStripedImpl& s = *impl_;
@@ -291,7 +293,7 @@ class PaddedStripedWriter : public ParallelWriter {
             s.path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) {
             DFTRACER_UTILS_LOG_ERROR("Failed to open padded output: {}",
-                                     s.path);
+                                     s.path.str());
             co_return -1;
         }
         s.file = dstd::File::from_native_handle(static_cast<int>(fd));
@@ -397,7 +399,7 @@ class PaddedStripedWriter : public ParallelWriter {
         co_return static_cast<int>(rc);
     }
 
-    dstd::Vector<dstd::String> output_paths() const override {
+    dstd::Vector<dstd::Path> output_paths() const override {
         return {impl_->path};
     }
 

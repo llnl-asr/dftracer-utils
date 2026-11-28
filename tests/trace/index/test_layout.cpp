@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -110,18 +111,17 @@ TEST_SUITE("index layout") {
     TEST_CASE("a stored key is its kind byte then its big-endian tail") {
         dftu_utils_test::TestEnvironment env(10);
         REQUIRE(env.is_valid());
-        const dftracer::utils::dstd::String root =
-            dftracer::utils::dstd::String(env.dir().data(), env.dir().size()) +
-            "/.dftindex";
+        const dftracer::utils::dstd::Path root = env.dir() / ".dftindex";
         const dftracer::utils::dstd::String trace = "/traces/layout.pfw.gz";
         const trace::index::gzip::GzipMemberRecord member{1,    4096, 512, 100,
                                                           4096, 7,    8};
         trace::index::SourceStat stat;
         stat.hash = 1;
         auto build = dftu_utils_test::index_take(
-            dftu_utils_test::open_test_index(root).build(
-                dftracer::utils::dstd::StringView(trace.data(), trace.size()),
-                stat));
+            dftu_utils_test::open_test_index(root.str())
+                .build(dftracer::utils::dstd::StringView(trace.data(),
+                                                         trace.size()),
+                       stat));
         trace::index::put_file_metadata(build, 0, 0, 0, false);
         trace::index::put_gzip_member(build, member);
         trace::index::put_path_granule(
@@ -130,7 +130,7 @@ TEST_SUITE("index layout") {
         dftu_utils_test::mark_built(build);
         dftu_utils_test::commit_test_build(build);
 
-        const auto records = dftu_utils_test::dump_index(root);
+        const auto records = dftu_utils_test::dump_index(root.str());
         dftracer::utils::dstd::String member_key =
             kind_key(trace::index::store::layout::members::MEMBER);
         member_key.append("\x00\x00\x00\x01", 4);

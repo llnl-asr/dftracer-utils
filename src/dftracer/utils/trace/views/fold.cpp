@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_arena.h>
@@ -42,19 +43,19 @@
 
 namespace dftracer::utils::trace::views::detail {
 
-void DynamicPrune::exclude_file(dstd::StringView file_path) {
+void DynamicPrune::exclude_file(dstd::PathView file_path) {
     std::lock_guard<std::mutex> lk(mu_);
     excluded_files_.insert(file_path);
 }
 
 void DynamicPrune::exclude_checkpoints(
-    dstd::StringView file_path, dstd::Vector<std::uint64_t> checkpoints) {
+    dstd::PathView file_path, dstd::Vector<std::uint64_t> checkpoints) {
     std::lock_guard<std::mutex> lk(mu_);
     auto& set = excluded_checkpoints_[file_path];
     for (std::uint64_t c : checkpoints) set.insert(c);
 }
 
-bool DynamicPrune::is_excluded(dstd::StringView file_path,
+bool DynamicPrune::is_excluded(dstd::PathView file_path,
                                std::uint64_t checkpoint_idx) const {
     std::lock_guard<std::mutex> lk(mu_);
     if (excluded_files_.count(file_path)) return true;

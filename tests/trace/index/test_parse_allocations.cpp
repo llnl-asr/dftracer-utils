@@ -23,7 +23,7 @@ constexpr int EVENTS = 4000;
 constexpr double MAX_PER_EVENT = 8.0;
 constexpr double MAX_PER_FILE = 2051.0;
 
-dstd::String write_trace(dstd::CStringView dir, int n, int events = EVENTS) {
+dstd::Path write_trace(dstd::PathView dir, int n, int events = EVENTS) {
     dstd::String out;
     out += "[\n";
     for (int i = 0; i < events; ++i)
@@ -35,7 +35,8 @@ dstd::String write_trace(dstd::CStringView dir, int n, int events = EVENTS) {
                                 i % 4096, i % 3);
     out += "]\n";
     return dftu_utils_test::write_gz_trace(
-        dstd::String(dir) + "/t" + dstd::String(dstd::to_string(n)) + ".pfw.gz",
+        dir /
+            (dstd::String("t") + dstd::String(dstd::to_string(n)) + ".pfw.gz"),
         out);
 }
 
@@ -45,9 +46,8 @@ struct PoolCount {
 };
 
 // Builds `files` on four workers and counts the pool allocations of the build.
-PoolCount build_counting_pool(dstd::Span<const dstd::String> files,
-                              dstd::CStringView index_dir,
-                              dstd::StringView name) {
+PoolCount build_counting_pool(dstd::Span<const dstd::Path> files,
+                              dstd::PathView index_dir, dstd::StringView name) {
     Runtime rt(4);
     PoolCount out;
     const auto pool_before = memory::detail::debug_allocation_count();
@@ -55,7 +55,7 @@ PoolCount build_counting_pool(dstd::Span<const dstd::String> files,
         auto config =
             dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
         config->file_paths.assign(files.begin(), files.end());
-        config->index_dir = dstd::String(index_dir);
+        config->index_dir = dstd::Path(index_dir.str());
         config->parallelism = 4;
         out.result = co_await trace::index::build::BatchBuilder::process(
             std::move(config));
@@ -72,12 +72,12 @@ PoolCount build_counting_pool(dstd::Span<const dstd::String> files,
 TEST_SUITE("IndexParseAllocations") {
     TEST_CASE("the index parse makes few global allocations per event") {
         dftu_utils_test::TestEnvironment env(10);
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         for (int i = 0; i < FILES; ++i)
             files.emplace_back(write_trace(env.dir(), i));
 
         const auto [result, pool] =
-            build_counting_pool(files, env.dir() + "/idx", "parse-allocations");
+            build_counting_pool(files, env.dir() / "idx", "parse-allocations");
 
         REQUIRE(result.indexed == FILES);
         const double per_event = static_cast<double>(pool) / (FILES * EVENTS);
@@ -93,12 +93,12 @@ TEST_SUITE("IndexParseAllocations") {
         constexpr int SMALL_FILES = 64;
         constexpr int SMALL_EVENTS = 500;
         dftu_utils_test::TestEnvironment env(10);
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         for (int i = 0; i < SMALL_FILES; ++i)
             files.emplace_back(write_trace(env.dir(), i, SMALL_EVENTS));
 
         const auto [result, pool] = build_counting_pool(
-            files, env.dir() + "/idx", "parse-allocations-small");
+            files, env.dir() / "idx", "parse-allocations-small");
 
         REQUIRE(result.indexed == SMALL_FILES);
         const double per_file = static_cast<double>(pool) / SMALL_FILES;

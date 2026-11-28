@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -68,18 +69,16 @@ Trace make_trace() {
 
 using test_view_common::append_gzip_member;
 
-void write_file(dstd::CStringView path, dstd::Span<const std::uint8_t> b) {
+void write_file(dstd::PathView path, dstd::Span<const std::uint8_t> b) {
     dftu_utils_test::FileOut f(path);
     f.write(reinterpret_cast<const char*>(b.data()),
             static_cast<std::streamsize>(b.size()));
 }
 
 struct Indexed {
-    dstd::String gz;
-    dstd::String idx;
-    ViewFile file() const {
-        return ViewFile{dstd::String(gz), dstd::String(idx), 0, 0, CKPT};
-    }
+    dstd::Path gz;
+    dstd::Path idx;
+    ViewFile file() const { return ViewFile{gz, idx, 0, 0, CKPT}; }
 };
 
 Indexed make_indexed(TestEnvironment& env, const Trace& t,
@@ -101,11 +100,11 @@ Indexed make_indexed(TestEnvironment& env, const Trace& t,
         if (!cur.empty()) append_gzip_member(bytes, cur);
     }
     Indexed r;
-    r.gz = env.dir() + "/" + dstd::String(name) + ".pfw.gz";
+    r.gz = (env.dir() / (dstd::String(name) + ".pfw.gz")).str();
     write_file(r.gz, bytes);
-    const dstd::String dir = env.dir() + "/" + dstd::String(name) + ".dftindex";
+    const dstd::Path dir = env.dir() / (dstd::String(name) + ".dftindex");
     REQUIRE(dftu_utils_test::build_index(r.gz, dir, CKPT));
-    r.idx = determine_index_path(r.gz, dir);
+    r.idx = determine_index_path(r.gz, dir.str());
     return r;
 }
 

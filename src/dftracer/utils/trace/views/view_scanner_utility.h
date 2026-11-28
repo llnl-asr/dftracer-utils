@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/intern_cache.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -23,8 +24,8 @@
 namespace dftracer::utils::trace::views {
 
 struct ViewScannerInput {
-    dstd::String file_path;
-    dstd::String index_path;
+    dstd::Path file_path;
+    dstd::Path index_path;
     std::size_t checkpoint_size = dftracer::utils::trace::index::gzip::
         CheckpointIndexer::DEFAULT_CHECKPOINT_SIZE;
     std::size_t start_byte = 0;
@@ -69,8 +70,8 @@ struct ViewScannerInput {
     /// of the decoded events; set only when no fold reads them.
     bool fold_skip_never_indexed = false;
 
-    ViewScannerInput& with_file_path(dstd::StringView path);
-    ViewScannerInput& with_index_path(dstd::StringView path);
+    ViewScannerInput& with_file_path(dstd::Path path);
+    ViewScannerInput& with_index_path(dstd::Path path);
     ViewScannerInput& with_checkpoint_size(std::size_t sz);
     ViewScannerInput& with_byte_range(std::size_t start, std::size_t end);
     ViewScannerInput& with_checkpoint_idx(std::uint64_t idx);

@@ -42,15 +42,15 @@ namespace {
 // caller concern (resolve_and_build pre-filters), so `success` == indexed.
 struct BuildOutcome {
     bool success = false;
-    dstd::String index_path;
+    dstd::Path index_path;
     std::size_t total_lines = 0;
 };
 
-BuildOutcome build_one(dstd::CStringView gz, bool force = false) {
+BuildOutcome build_one(dstd::PathView gz, bool force = false) {
     BuildOutcome out;
     run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
         auto cfg = dstd::make_shared<IndexBuildBatchConfig>();
-        cfg->file_paths = {dstd::String(dstd::StringView(gz))};
+        cfg->file_paths = {dstd::Path(gz)};
         cfg->force_rebuild = force;
         auto r = co_await BatchBuilder::process(std::move(cfg));
         out.success = r.indexed >= 1 && r.failed == 0;
@@ -65,7 +65,7 @@ BuildOutcome build_one(dstd::CStringView gz, bool force = false) {
 
 // Build a gzip file out of `member_texts`, one gzip member each, and return
 // its path plus the compressed offset of every member.
-dstd::Pair<dstd::String, dstd::Vector<std::uint64_t>> write_multi_member_gz(
+dstd::Pair<dstd::Path, dstd::Vector<std::uint64_t>> write_multi_member_gz(
     dstd::Vector<dstd::String> member_texts) {
     dstd::Vector<std::uint8_t> bytes;
     dstd::Vector<std::uint64_t> offsets;
@@ -86,7 +86,7 @@ dstd::Pair<dstd::String, dstd::Vector<std::uint64_t>> write_multi_member_gz(
     dstd::String ofs;
     ofs.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     dstd::fs::write_file(dstd::PathView(path), ofs).discard();
-    return {dstd::String(path.str()), offsets};
+    return {path, offsets};
 }
 
 dstd::String dftu_lines(int start_id, int count, dstd::StringView name = "op") {
@@ -158,7 +158,7 @@ TEST_SUITE("IndexBuilder") {
 
     TEST_CASE("Build checkpoint-only index") {
         TestEnvironment env(valgrind_scale(1000, 10));
-        dstd::String gz_file = env.create_dft_test_gzip_file(
+        dstd::Path gz_file = env.create_dft_test_gzip_file(
             static_cast<int>(valgrind_scale(1000, 10)));
 
         auto result = build_one(gz_file);
@@ -168,11 +168,11 @@ TEST_SUITE("IndexBuilder") {
     }
 
     TEST_CASE("Files under different index roots each build into their own") {
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         for (const char* name : {"a", "b"}) {
             auto dir = make_unique_test_path(name);
             REQUIRE(dstd::fs::create_directories(dir).has_value());
-            const dstd::String path = dstd::String((dir / "t.pfw.gz").str());
+            const dstd::Path path = dir / "t.pfw.gz";
             const dstd::String text = dftu_lines(0, 20);
             dftracer::utils::fileio::compress::GzipMemberCompressor comp;
             auto member = comp.compress_member(text.data(), text.size());
@@ -195,11 +195,10 @@ TEST_SUITE("IndexBuilder") {
         REQUIRE(r.results.size() == 2);
         for (std::size_t i = 0; i < files.size(); ++i) {
             CAPTURE(files[i]);
-            const dstd::String idx = dstd::String(
-                dftracer::utils::trace::internal::determine_index_path(files[i],
-                                                                       ""));
-            CHECK(dstd::StringView(r.results[i].index_path) ==
-                  dstd::StringView(idx));
+            const dstd::Path idx =
+                dftracer::utils::trace::internal::determine_index_path(
+                    files[i]);
+            CHECK(r.results[i].index_path == idx);
             const auto snapshot = index_snapshot(idx);
             CHECK(find_indexed_file(snapshot, files[i]).has_value());
         }
@@ -207,7 +206,7 @@ TEST_SUITE("IndexBuilder") {
 
     TEST_CASE("Build with bloom") {
         TestEnvironment env(valgrind_scale(1000, 10));
-        dstd::String gz_file = env.create_dft_test_gzip_file(
+        dstd::Path gz_file = env.create_dft_test_gzip_file(
             static_cast<int>(valgrind_scale(1000, 10)));
 
         auto result = build_one(gz_file);
@@ -216,7 +215,7 @@ TEST_SUITE("IndexBuilder") {
         REQUIRE(dstd::fs::exists(result.index_path).value());
 
         const auto snapshot = index_snapshot(result.index_path);
-        const auto file = require_indexed_file(snapshot, gz_file);
+        const auto file = require_indexed_file(snapshot, gz_file.str());
         CHECK(pruning_tier_current(snapshot, file));
     }
 
@@ -372,7 +371,7 @@ TEST_SUITE("IndexBuilder") {
     // No builder-level skip: a repeat build re-indexes and must stay valid.
     TEST_CASE("Repeat build re-indexes and stays valid") {
         TestEnvironment env(valgrind_scale(1000, 10));
-        dstd::String gz_file = env.create_dft_test_gzip_file(
+        dstd::Path gz_file = env.create_dft_test_gzip_file(
             static_cast<int>(valgrind_scale(1000, 10)));
 
         auto first = build_one(gz_file);
@@ -382,13 +381,13 @@ TEST_SUITE("IndexBuilder") {
         CHECK(second.success);
 
         const auto snapshot = index_snapshot(second.index_path);
-        const auto file = require_indexed_file(snapshot, gz_file);
+        const auto file = require_indexed_file(snapshot, gz_file.str());
         CHECK(pruning_tier_current(snapshot, file));
     }
 
     TEST_CASE("Force rebuild") {
         TestEnvironment env(valgrind_scale(1000, 10));
-        dstd::String gz_file = env.create_dft_test_gzip_file(
+        dstd::Path gz_file = env.create_dft_test_gzip_file(
             static_cast<int>(valgrind_scale(1000, 10)));
 
         auto first = build_one(gz_file);
@@ -401,7 +400,7 @@ TEST_SUITE("IndexBuilder") {
     TEST_CASE("Result has correct line count") {
         const std::size_t n_idx_lines = valgrind_scale(1000, 10);
         TestEnvironment env(n_idx_lines);
-        dstd::String gz_file =
+        dstd::Path gz_file =
             env.create_dft_test_gzip_file(static_cast<int>(n_idx_lines));
 
         auto result = build_one(gz_file);

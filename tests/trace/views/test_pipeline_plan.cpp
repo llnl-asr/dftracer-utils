@@ -63,11 +63,11 @@ TEST_SUITE("Pipeline plan") {
 
     TEST_CASE("a row query lowered to the identity pipeline returns its rows") {
         TestEnvironment env(200);
-        dstd::String gz = test_view_common::create_mixed_trace(env, 30, 20);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dstd::Path gz = test_view_common::create_mixed_trace(env, 30, 20);
+        dstd::Path idx = determine_index_path(gz);
 
         views::detail::scan::ScanPlan base =
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx));
+            views::detail::scan::from_file(dstd::Path(gz), idx);
         dataframe::DataFrame all =
             run(views::detail::scan::collect_frame(base));
         REQUIRE(all.num_rows() == 50);

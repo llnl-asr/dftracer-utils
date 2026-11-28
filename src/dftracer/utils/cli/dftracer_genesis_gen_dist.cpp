@@ -49,8 +49,8 @@ struct Shard {
 
 class GenDistArgParse : public cli::ArgParse {
    public:
-    dstd::Vector<dstd::StringView> roots;
-    dstd::StringView output;
+    dstd::Vector<dstd::PathView> roots;
+    dstd::PathView output;
     std::size_t member_size = 0;
     dstd::StringView shard_text;
     Shard shard;
@@ -91,7 +91,7 @@ class GenDistArgParse : public cli::ArgParse {
     }
 
     bool validate() override {
-        if (!output.ends_with(".pfw.gz")) {
+        if (!output.str().ends_with(".pfw.gz")) {
             DFTRACER_UTILS_LOG_ERROR("--output must end with .pfw.gz: {}",
                                      cli::c_str(output));
             return false;
@@ -109,7 +109,7 @@ class GenDistArgParse : public cli::ArgParse {
             return false;
         }
         for (const auto& r : roots) {
-            const auto is_dir = dstd::fs::is_directory(dstd::PathView(r));
+            const auto is_dir = dstd::fs::is_directory(r);
             if (!is_dir.has_value() || !*is_dir) {
                 DFTRACER_UTILS_LOG_ERROR("Not a directory: {}", r);
                 return false;
@@ -578,9 +578,9 @@ coro::CoroTask<void> group_worker(
 constexpr std::size_t COPY_BYTES = 8 * 1024 * 1024;
 
 // Copies all of `from` into `to` at `offset`.
-bool copy_into(dstd::StringView from, const dstd::File& to,
+bool copy_into(dstd::PathView from, const dstd::File& to,
                std::uint64_t offset) {
-    auto source = dstd::File::open(dstd::PathView(from), {});
+    auto source = dstd::File::open(from, {});
     if (!source) return false;
     auto buf = dstd::make_unique_for_overwrite<char[]>(COPY_BYTES);
     std::uint64_t read_offset = 0;
@@ -602,11 +602,11 @@ bool copy_into(dstd::StringView from, const dstd::File& to,
 // Writes this process's groups to `output`. Skips go to stderr; the summary
 // line is the caller's, after an MPI join.
 coro::CoroTask<int> run_gen_dist(coro::Scope& ctx, const GenDistArgParse* cli,
-                                 Shard shard, dstd::StringView output,
+                                 Shard shard, dstd::PathView output,
                                  Report* report) {
     // discover takes owned paths
-    dstd::Vector<dstd::String> roots;
-    for (const auto root : cli->roots) roots.emplace_back(root);
+    dstd::Vector<dstd::Path> roots;
+    for (const auto root : cli->roots) roots.emplace_back(root.str());
     auto discovered = co_await domains::workload::genesis::discover(ctx, roots);
     if (!discovered) {
         DFTRACER_UTILS_LOG_ERROR("Discovery failed: {}",
@@ -644,7 +644,7 @@ coro::CoroTask<int> run_gen_dist(coro::Scope& ctx, const GenDistArgParse* cli,
                                     writer_bytes / 4 / threads)));
     };
     const std::size_t member_size = member_size_of(writer_budget);
-    auto open_writer = [&](dstd::StringView path, std::uint64_t bytes)
+    auto open_writer = [&](dstd::Path path, std::uint64_t bytes)
         -> coro::CoroTask<dstd::Optional<fileio::GzipLineWriter>> {
         fileio::GzipWriterOptions opts;
         opts.member_size = member_size_of(bytes);
@@ -652,10 +652,10 @@ coro::CoroTask<int> run_gen_dist(coro::Scope& ctx, const GenDistArgParse* cli,
             std::max<std::size_t>(1, cli->runtime_args.executor_threads);
         opts.memory_budget = bytes;
         opts.ordered = false;
-        auto opened = co_await fileio::GzipLineWriter::open(dstd::String(path),
-                                                            std::move(opts));
+        auto opened =
+            co_await fileio::GzipLineWriter::open(path, std::move(opts));
         if (!opened) {
-            DFTRACER_UTILS_LOG_ERROR("Cannot write {}: {}", cli::c_str(path),
+            DFTRACER_UTILS_LOG_ERROR("Cannot write {}: {}", path,
                                      dstd::String(opened.error().message()));
             co_return dstd::nullopt;
         }
@@ -663,10 +663,11 @@ coro::CoroTask<int> run_gen_dist(coro::Scope& ctx, const GenDistArgParse* cli,
     };
     // The run and func records go to their own members after the counters,
     // so a query on them reads a few chunks, not every chunk of every run.
-    const dstd::String head_path = dstd::fmt<"{}.head">(output);
+    const dstd::Path head_path(dstd::fmt<"{}.head">(output));
     auto head_opened = co_await open_writer(head_path, head_budget);
     if (!head_opened) co_return 1;
-    auto body_opened = co_await open_writer(output, writer_budget);
+    const dstd::Path body_path(output);
+    auto body_opened = co_await open_writer(body_path, writer_budget);
     if (!body_opened) co_return 1;
     fileio::GzipLineWriter writer = std::move(*body_opened);
     fileio::GzipLineWriter head_writer = std::move(*head_opened);
@@ -741,15 +742,15 @@ coro::CoroTask<int> run_gen_dist(coro::Scope& ctx, const GenDistArgParse* cli,
     if (closed && !head_closed) closed = std::move(head_closed);
     bool appended = false;
     if (!io_error && closed) {
-        const auto end = dstd::fs::file_size(dstd::PathView(output));
+        const auto end = dstd::fs::file_size(output);
         if (end) {
-            auto target = dstd::File::open(dstd::PathView(output),
-                                           {.access = dstd::Access::Write});
+            auto target =
+                dstd::File::open(output, {.access = dstd::Access::Write});
             appended = target && copy_into(head_path, *target, *end);
             if (target && !target->close()) appended = false;
         }
     }
-    dstd::fs::remove(dstd::PathView(head_path)).discard();
+    dstd::fs::remove(head_path).discard();
     if (io_error || !closed || !appended) {
         DFTRACER_UTILS_LOG_ERROR(
             "Cannot write {}{}{}", cli::c_str(output), closed ? "" : ": ",
@@ -768,7 +769,7 @@ coro::CoroTask<int> run_gen_dist(coro::Scope& ctx, const GenDistArgParse* cli,
     co_return 0;
 }
 
-int run_local(GenDistArgParse& cli, Shard shard, dstd::StringView output,
+int run_local(GenDistArgParse& cli, Shard shard, dstd::PathView output,
               Report* report) {
     return cli::exit_code_of(cli::run_on_pool(
         "DFTracer Genesis Gen Dist", cli.runtime_args,
@@ -777,7 +778,7 @@ int run_local(GenDistArgParse& cli, Shard shard, dstd::StringView output,
         }));
 }
 
-void print_summary(const Report& r, dstd::StringView output) {
+void print_summary(const Report& r, dstd::PathView output) {
     std::printf("Wrote %zu run(s) to %s, skipped %zu\n", r.runs,
                 cli::c_str(output), r.skips);
 }
@@ -796,14 +797,14 @@ bool all_ranks(comm::Group& world, bool ok) {
 // Joins every rank's part into `output` in rank order: gzip members
 // concatenate into one valid file. Rank 0 sizes the file, then every rank
 // copies its part to its offset at the same time.
-int join_parts(comm::Group& world, dstd::StringView output,
-               dstd::StringView part, bool ok, const Report& report) {
+int join_parts(comm::Group& world, dstd::PathView output, dstd::PathView part,
+               bool ok, const Report& report) {
     const std::uint32_t rank = world.rank();
-    const auto part_size = ok ? dstd::fs::file_size(dstd::PathView(part))
+    const auto part_size = ok ? dstd::fs::file_size(part)
                               : dstd::Expected<std::uint64_t, dstd::Error>(0);
     const std::uint64_t mine = part_size ? *part_size : 0;
     if (!all_ranks(world, ok && part_size)) {
-        dstd::fs::remove(dstd::PathView(part)).discard();
+        dstd::fs::remove(part).discard();
         return 1;
     }
     auto gather = world.all_gather<std::uint64_t>(
@@ -812,7 +813,7 @@ int join_parts(comm::Group& world, dstd::StringView output,
     if (!sizes) {
         DFTRACER_UTILS_LOG_ERROR("Cannot share the part sizes: {}",
                                  sizes.error().c_str());
-        dstd::fs::remove(dstd::PathView(part)).discard();
+        dstd::fs::remove(part).discard();
         return 1;
     }
     std::uint64_t offset = 0;
@@ -824,19 +825,18 @@ int join_parts(comm::Group& world, dstd::StringView output,
     }
     bool made = true;
     if (rank == 0) {
-        auto file = dstd::File::open(dstd::PathView(output),
-                                     {.access = dstd::Access::Write,
+        auto file =
+            dstd::File::open(output, {.access = dstd::Access::Write,
                                       .creation = dstd::Creation::AlwaysNew});
         made = file && file->resize(total);
     }
     bool copied = all_ranks(world, made);
     if (copied) {
-        auto file = dstd::File::open(dstd::PathView(output),
-                                     {.access = dstd::Access::Write});
+        auto file = dstd::File::open(output, {.access = dstd::Access::Write});
         copied = file && copy_into(part, *file, offset);
         if (file && !file->close()) copied = false;
     }
-    dstd::fs::remove(dstd::PathView(part)).discard();
+    dstd::fs::remove(part).discard();
     copied = all_ranks(world, copied);
     const std::uint64_t counts[2] = {report.runs, report.skips};
     auto reduction = world.reduce<std::uint64_t>(
@@ -845,7 +845,7 @@ int join_parts(comm::Group& world, dstd::StringView output,
     if (rank != 0) return copied && sums ? 0 : 1;
     if (!copied || !sums) {
         DFTRACER_UTILS_LOG_ERROR("Cannot write {}", cli::c_str(output));
-        dstd::fs::remove(dstd::PathView(output)).discard();
+        dstd::fs::remove(output).discard();
         return 1;
     }
     print_summary({static_cast<std::size_t>((*sums)[0]),
@@ -878,7 +878,7 @@ int run_distributed(GenDistArgParse& cli) {
             memory::MIN_MEMORY_BUDGET_BYTES,
             memory::resolve_spill_budget(0) / cli.comm_args.node().size());
     const Shard shard{rank, size};
-    const dstd::String part = dstd::fmt<"{}.{}.part">(cli.output, rank);
+    const dstd::Path part(dstd::fmt<"{}.{}.part">(cli.output, rank));
     Report report;
     const int rc = run_local(cli, shard, part, &report);
     return join_parts(world, cli.output, part, rc == 0, report);

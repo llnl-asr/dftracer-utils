@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -32,16 +33,16 @@ constexpr int RECORDS = 400;
 
 using Catalog = dstd::Map<dstd::String, dstd::Tuple<int, int, std::uint64_t>>;
 
-dstd::String write_gz(TestEnvironment& env, dstd::CStringView dir,
-                      dstd::Span<const dstd::String> lines) {
-    const dstd::String d = env.dir() + "/" + dstd::String(dir);
+dstd::Path write_gz(TestEnvironment& env, dstd::PathView dir,
+                    dstd::Span<const dstd::String> lines) {
+    const dstd::Path d = env.dir() / dir;
     REQUIRE(dstd::fs::create_directories(d).has_value());
-    const dstd::String plain = d + "/t.ndjson";
+    const dstd::Path plain = d / "t.ndjson";
     {
         dftu_utils_test::FileOut out(plain);
         for (const auto& l : lines) out << l << "\n";
     }
-    const dstd::String gz = plain + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
     REQUIRE(
         dftu_utils_test::compress_file_to_gzip_multimember(plain, gz, 2048));
     dstd::fs::remove(plain).discard();
@@ -102,18 +103,18 @@ void register_log_schema() {
         "test_catalog_fold"));
 }
 
-bool has_catalog(dstd::CStringView gz) {
-    const auto snapshot = dftu_utils_test::index_snapshot(
-        dstd::String(determine_index_path(gz, "")));
+bool has_catalog(dstd::PathView gz) {
+    const auto snapshot =
+        dftu_utils_test::index_snapshot(determine_index_path(gz));
     const auto file = dftu_utils_test::find_indexed_file(snapshot, gz);
     return file &&
            trace::index::extension_current(
                snapshot, *file, trace::index::store::IndexExtension::Catalog);
 }
 
-Catalog catalog_of(dstd::CStringView gz) {
-    const auto snapshot = dftu_utils_test::index_snapshot(
-        dstd::String(determine_index_path(gz, "")));
+Catalog catalog_of(dstd::PathView gz) {
+    const auto snapshot =
+        dftu_utils_test::index_snapshot(determine_index_path(gz));
     const auto file = dftu_utils_test::require_indexed_file(snapshot, gz);
     Catalog out;
     for (const auto& [path, stat] :
@@ -123,7 +124,7 @@ Catalog catalog_of(dstd::CStringView gz) {
     return out;
 }
 
-void build_full(dstd::CStringView gz, dstd::StringView schema = "") {
+void build_full(dstd::PathView gz, dstd::StringView schema = "") {
     trace::index::IndexerOptions o;
     o.checkpoint_size = 2048;
     o.schema = schema;
@@ -136,8 +137,8 @@ void build_full(dstd::CStringView gz, dstd::StringView schema = "") {
 void expect_scan_catalog_equals_build(dstd::Span<const dstd::String> lines,
                                       dstd::StringView schema) {
     TestEnvironment env(10);
-    const dstd::String scanned = write_gz(env, "scanned", lines);
-    const dstd::String built = write_gz(env, "built", lines);
+    const dstd::Path scanned = write_gz(env, "scanned", lines);
+    const dstd::Path built = write_gz(env, "built", lines);
     build_full(built, schema);
     REQUIRE(has_catalog(built));
 
@@ -149,9 +150,9 @@ void expect_scan_catalog_equals_build(dstd::Span<const dstd::String> lines,
 }
 
 // Rewrites the file's catalog with one more path, as the build wrote it.
-void plant_sentinel(dstd::CStringView gz) {
-    const auto index = dftu_utils_test::open_test_index(
-        dstd::String(determine_index_path(gz, "")));
+void plant_sentinel(dstd::PathView gz) {
+    const auto index =
+        dftu_utils_test::open_test_index(determine_index_path(gz));
     const auto snapshot = dftu_utils_test::index_take(index.snapshot());
     const auto file = dftu_utils_test::require_indexed_file(snapshot, gz);
     const auto state = trace::index::extension_state(
@@ -168,7 +169,7 @@ void plant_sentinel(dstd::CStringView gz) {
     dftu_utils_test::commit_test_build(build);
 }
 
-bool has_sentinel(dstd::CStringView gz) {
+bool has_sentinel(dstd::PathView gz) {
     return catalog_of(gz).count("zz.sentinel") == 1;
 }
 
@@ -195,7 +196,7 @@ TEST_SUITE("CatalogFold") {
         lines.push_back(
             dstd::String("{\"op\":\"z\xff\",\"took\":1,\"worker\":\"w\","
                          "\"extra\":{\"onlyC\":1}}"));
-        const dstd::String gz = write_gz(env, "r", lines);
+        const dstd::Path gz = write_gz(env, "r", lines);
         (void)view_of(gz, "cf_log").duql(R"(op == "read")").collect().get();
         REQUIRE_FALSE(has_catalog(gz));
         (void)view_of(gz, "cf_log").collect().get();
@@ -209,7 +210,7 @@ TEST_SUITE("CatalogFold") {
 
     TEST_CASE("a filtered first query writes no catalog until a full scan") {
         TestEnvironment env(10);
-        const dstd::String gz = write_gz(env, "f", dftracer_lines());
+        const dstd::Path gz = write_gz(env, "f", dftracer_lines());
         (void)view_of(gz).duql(R"(name == "read")").collect().get();
         CHECK_FALSE(has_catalog(gz));
         (void)view_of(gz).collect().get();
@@ -218,7 +219,7 @@ TEST_SUITE("CatalogFold") {
 
     TEST_CASE("a second collect leaves the catalog alone") {
         TestEnvironment env(10);
-        const dstd::String gz = write_gz(env, "s", dftracer_lines());
+        const dstd::Path gz = write_gz(env, "s", dftracer_lines());
         (void)view_of(gz).collect().get();
         REQUIRE(has_catalog(gz));
         plant_sentinel(gz);
@@ -228,7 +229,7 @@ TEST_SUITE("CatalogFold") {
 
     TEST_CASE("columns on a fresh trace list every path and scan once") {
         TestEnvironment env(10);
-        const dstd::String gz = write_gz(env, "c", dftracer_lines());
+        const dstd::Path gz = write_gz(env, "c", dftracer_lines());
         {
             // A query-built index holds no catalog.
             (void)view_of(gz).duql(R"(name == "read")").collect().get();
@@ -236,7 +237,7 @@ TEST_SUITE("CatalogFold") {
         }
         const auto cols = dftu_utils_test::ok(view_of(gz).columns());
         REQUIRE(has_catalog(gz));
-        const dstd::String built = write_gz(env, "cb", dftracer_lines());
+        const dstd::Path built = write_gz(env, "cb", dftracer_lines());
         build_full(built);
         CHECK(cols.size() > 7);
         CHECK(cols == dftu_utils_test::ok(view_of(built).columns()));
@@ -250,8 +251,8 @@ TEST_SUITE("CatalogFold") {
 
     TEST_CASE("only the file without a catalog is scanned") {
         TestEnvironment env(10);
-        const dstd::String have = write_gz(env, "have", dftracer_lines());
-        const dstd::String fresh = write_gz(env, "fresh", dftracer_lines());
+        const dstd::Path have = write_gz(env, "have", dftracer_lines());
+        const dstd::Path fresh = write_gz(env, "fresh", dftracer_lines());
         (void)view_of(have).collect().get();
         REQUIRE(has_catalog(have));
         plant_sentinel(have);
@@ -259,8 +260,8 @@ TEST_SUITE("CatalogFold") {
         REQUIRE_FALSE(has_catalog(fresh));
 
         dstd::Vector<ViewFile> files;
-        files.push_back({dstd::String(have), determine_index_path(have, "")});
-        files.push_back({dstd::String(fresh), determine_index_path(fresh, "")});
+        files.push_back({have, determine_index_path(have)});
+        files.push_back({fresh, determine_index_path(fresh)});
         (void)View::from_files(std::move(files)).columns();
         CHECK(has_catalog(fresh));
         CHECK(has_sentinel(have));
@@ -268,8 +269,8 @@ TEST_SUITE("CatalogFold") {
 
     TEST_CASE("columns on a fresh genesis trace list its paths") {
         TestEnvironment env(10);
-        const dstd::String gz = write_gz(env, "g", genesis_lines());
-        const dstd::String built = write_gz(env, "gb", genesis_lines());
+        const dstd::Path gz = write_gz(env, "g", genesis_lines());
+        const dstd::Path built = write_gz(env, "gb", genesis_lines());
         build_full(built);
         REQUIRE(has_catalog(built));
         const auto cols = dftu_utils_test::ok(view_of(gz).columns());

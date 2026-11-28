@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/views/view.h>
@@ -29,7 +30,7 @@ enum class LiveFileState : std::uint8_t {
 
 /// One file as the last @ref LiveView::snapshot found it.
 struct LiveFileStatus {
-    dstd::String path;
+    dstd::Path path;
     LiveFileState state = LiveFileState::Whole;
     /// Bytes of whole members with a checked CRC, from the start of the file.
     std::uint64_t verified_bytes = 0;
@@ -51,8 +52,8 @@ struct LiveFileStatus {
 /// and are not read. Not thread safe.
 class LiveView {
    public:
-    explicit LiveView(dstd::Vector<dstd::String> paths,
-                      dstd::String index_dir = "");
+    explicit LiveView(dstd::Vector<dstd::Path> paths,
+                      dstd::Path index_dir = {});
 
     /// Adds the members written since the last call to the index, once each,
     /// and returns a View of every whole member. Each file stops at its first
@@ -90,8 +91,8 @@ class LiveView {
 
     dstd::Result<dstd::Vector<PinnedFile>> refresh();
 
-    dstd::Vector<dstd::String> paths_;
-    dstd::String index_dir_;
+    dstd::Vector<dstd::Path> paths_;
+    dstd::Path index_dir_;
     dstd::Vector<LiveFileStatus> status_;
     dstd::HashMap<dstd::String, ReturnedEnd> returned_;
 };

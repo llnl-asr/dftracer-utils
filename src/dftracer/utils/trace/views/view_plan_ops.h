@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -32,15 +33,15 @@ using detail::ScanPlan;
 /// group key the schema lacks) returns a plan that holds the error
 /// (@ref ViewPlan::error); every terminal on it returns that error.
 ScanPlan from_files(dstd::Vector<ViewFile> files);
-ScanPlan from_file(dstd::String file_path, dstd::String index_path = "");
+ScanPlan from_file(dstd::Path file_path, dstd::Path index_path = {});
 /// The plan over the files that @ref runtime::fs::expand_inputs makes of
 /// `inputs`, in its order. A missing path stays a file of the plan, so the plan
 /// keeps its error.
 coro::CoroTask<ScanPlan> from_inputs(dstd::Vector<dstd::String> inputs,
-                                     dstd::String index_dir = "",
+                                     dstd::Path index_dir = {},
                                      dstd::String format = "");
-coro::CoroTask<ScanPlan> from_directory(dstd::String dir,
-                                        dstd::String index_dir = "",
+coro::CoroTask<ScanPlan> from_directory(dstd::Path dir,
+                                        dstd::Path index_dir = {},
                                         dstd::String format = "");
 dstd::Result<dstd::Vector<TraceConfig>> config(const ScanPlan& plan);
 dstd::Result<dstd::Vector<dstd::String>> columns(const ScanPlan& plan);
@@ -55,7 +56,7 @@ dstd::Result<dstd::Vector<SchemaLeaf>> schema_tree(const ScanPlan& plan);
 dstd::Result<dstd::Vector<SchemaLeaf>> catalog_tree(const ScanPlan& plan);
 /// The first file of the plan whose index holds no path catalog (no index,
 /// or one built without its statistics tier), or nullopt.
-dstd::Result<dstd::Optional<dstd::String>> file_without_catalog(
+dstd::Result<dstd::Optional<dstd::Path>> file_without_catalog(
     const ScanPlan& plan);
 /// Each column's type from the index; a column of mixed JSON types is a JSON
 /// String (DataType::json).
@@ -100,8 +101,8 @@ ScanPlan timed(const ScanPlan& plan);
 ScanPlan record_schema(const ScanPlan& plan, dstd::StringView id);
 ScanPlan cancel_when(const ScanPlan& plan, dstd::Function<bool()> pred);
 ScanPlan ordered(const ScanPlan& plan);
-ScanPlan rollup_root(const ScanPlan& plan, dstd::String dir);
-ScanPlan views_root(const ScanPlan& plan, dstd::String dir);
+ScanPlan rollup_root(const ScanPlan& plan, dstd::Path dir);
+ScanPlan views_root(const ScanPlan& plan, dstd::Path dir);
 coro::CoroTask<dstd::Result<ExportStats>> for_each_batch(
     ScanPlan plan,
     dstd::Function<void(std::size_t, dstd::Span<const dstd::StringView>)>
@@ -149,10 +150,10 @@ coro::CoroTask<dstd::Result<ExportStats>> run_folds(
     coro::AsyncSemaphore* gate = nullptr);
 coro::CoroTask<dstd::Result<ExportStats>> run(
     ScanPlan plan, const ProgressFn* progress = nullptr);
-dstd::Result<dstd::String> materialize_dir(const ScanPlan& plan);
+dstd::Result<dstd::Path> materialize_dir(const ScanPlan& plan);
 dstd::Result<void> register_materialized(const ScanPlan& plan,
-                                         dstd::StringView dir);
-dstd::Result<dstd::Vector<dstd::String>> mv_source(const ScanPlan& plan);
+                                         dstd::PathView dir);
+dstd::Result<dstd::Vector<dstd::Path>> mv_source(const ScanPlan& plan);
 coro::CoroTask<dstd::Result<IndexRecords>> collect_index_records(
     ScanPlan plan, int shard_begin, int shard_end,
     const ProgressFn* progress = nullptr);

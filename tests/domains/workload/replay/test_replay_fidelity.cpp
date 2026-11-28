@@ -47,7 +47,7 @@ namespace {
 // apart. The events name "read" / cat "POSIX" pass the default filters but
 // dry_run=true skips actual I/O so the consumer's per-event work is
 // dominated by apply_timing sleep.
-void write_evenly_spaced_trace(dstd::String path, std::size_t n,
+void write_evenly_spaced_trace(dstd::Path path, std::size_t n,
                                std::uint64_t step_us, std::uint32_t pid = 12345,
                                std::uint64_t base_ts = 1'000'000) {
     dftu_utils_test::TextOut f;
@@ -120,7 +120,7 @@ FidelityStats analyze(dstd::Span<const DispatchSample> samples) {
     return out;
 }
 
-void run_pipelined(ReplayEngine& engine, dstd::Vector<dstd::String> files,
+void run_pipelined(ReplayEngine& engine, dstd::Vector<dstd::Path> files,
                    ReplayResult& result, std::size_t threads) {
     Runtime rt(threads);
     dftu_utils_test::ok(rt.block_on(coro::with_scope([&](coro::Scope& scope) {
@@ -206,7 +206,7 @@ TEST_CASE("Replay fidelity - sync path") {
     common::logger::init();
 
     dftu_utils_test::TempDir dir("dftracer_replay_fid_sync");
-    const dstd::String trace_file = dir.file("fid.pfw.gz");
+    const dstd::Path trace_file = dir.path() / "fid.pfw.gz";
 
     constexpr std::size_t N = 40;
     constexpr std::uint64_t STEP_US = 5'000;
@@ -227,7 +227,7 @@ TEST_CASE("Replay fidelity - pipelined path") {
     common::logger::init();
 
     dftu_utils_test::TempDir dir("dftracer_replay_fid_pipelined");
-    const dstd::String trace_file = dir.file("fid.pfw.gz");
+    const dstd::Path trace_file = dir.path() / "fid.pfw.gz";
 
     constexpr std::size_t N = 40;
     constexpr std::uint64_t STEP_US = 5'000;
@@ -238,7 +238,7 @@ TEST_CASE("Replay fidelity - pipelined path") {
 
     ReplayEngine engine(std::move(config));
     ReplayResult result;
-    dstd::Vector<dstd::String> files = {dstd::String(trace_file)};
+    dstd::Vector<dstd::Path> files = {trace_file};
 
     Runtime rt(4);
     dftu_utils_test::ok(rt.block_on(coro::with_scope([&](coro::Scope& scope) {
@@ -254,7 +254,7 @@ TEST_CASE("Replay fidelity - first-event anchor reset survives warmup gap") {
     common::logger::init();
 
     dftu_utils_test::TempDir dir("dftracer_replay_fid_anchor");
-    const dstd::String trace_file = dir.file("fid.pfw.gz");
+    const dstd::Path trace_file = dir.path() / "fid.pfw.gz";
 
     constexpr std::size_t N = 20;
     constexpr std::uint64_t STEP_US = 5'000;  // 95ms span
@@ -282,8 +282,8 @@ TEST_CASE("Replay pipelined - files replay at the same time") {
     common::logger::init();
 
     dftu_utils_test::TempDir dir("dftracer_replay_concurrent");
-    const dstd::String file_a = dir.file("a.pfw.gz");
-    const dstd::String file_b = dir.file("b.pfw.gz");
+    const dstd::Path file_a = dir.path() / "a.pfw.gz";
+    const dstd::Path file_b = dir.path() / "b.pfw.gz";
     constexpr std::size_t N = 8;
     constexpr std::uint32_t PID_A = 100;
     constexpr std::uint32_t PID_B = 200;
@@ -314,8 +314,7 @@ TEST_CASE("Replay pipelined - files replay at the same time") {
 
     ReplayEngine engine(std::move(config));
     ReplayResult result;
-    run_pipelined(engine, {dstd::String(file_a), dstd::String(file_b)}, result,
-                  4);
+    run_pipelined(engine, {file_a, file_b}, result, 4);
 
     CHECK_FALSE(gave_up);
     CHECK(result.total_events == 2 * N);
@@ -328,8 +327,8 @@ TEST_CASE("Replay pipelined - each file keeps its own timeline") {
     common::logger::init();
 
     dftu_utils_test::TempDir dir("dftracer_replay_lanes");
-    const dstd::String file_a = dir.file("a.pfw.gz");
-    const dstd::String file_b = dir.file("b.pfw.gz");
+    const dstd::Path file_a = dir.path() / "a.pfw.gz";
+    const dstd::Path file_b = dir.path() / "b.pfw.gz";
     constexpr std::size_t N = 20;
     constexpr std::uint64_t STEP_US = 5'000;
     constexpr std::uint32_t PID_A = 100;
@@ -351,8 +350,7 @@ TEST_CASE("Replay pipelined - each file keeps its own timeline") {
 
     ReplayEngine engine(std::move(config));
     ReplayResult result;
-    run_pipelined(engine, {dstd::String(file_a), dstd::String(file_b)}, result,
-                  4);
+    run_pipelined(engine, {file_a, file_b}, result, 4);
 
     CHECK(result.total_events == 2 * N);
     REQUIRE(rec_a.samples.size() == N);
@@ -368,11 +366,10 @@ TEST_CASE("Replay pipelined - max_events caps the whole run") {
     constexpr std::size_t FILES = 3;
     constexpr std::size_t N = 50;
     constexpr std::size_t MAX_EVENTS = 60;
-    dstd::Vector<dstd::String> files;
+    dstd::Vector<dstd::Path> files;
     for (std::size_t i = 0; i < FILES; ++i) {
-        files.push_back(dstd::String(
-            (dir.path() / ("f" + dstd::to_string(i) + ".pfw.gz")).str()));
-        write_evenly_spaced_trace(dstd::String(files.back()), N, 1,
+        files.push_back(dir.path() / dstd::fmt<"f{}.pfw.gz">(i));
+        write_evenly_spaced_trace(files.back(), N, 1,
                                   static_cast<std::uint32_t>(100 + i));
     }
 

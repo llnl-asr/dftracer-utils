@@ -28,8 +28,8 @@ namespace {
 
 dstd::Result<plugins::host::Plugins> load() {
     return plugins::host::Plugins::Builder()
-        .add(SESSIONIZE_PLUGIN_PATH)
-        .add(SESSIONIZE_INPUT_PLUGIN_PATH)
+        .add(dstd::Path(SESSIONIZE_PLUGIN_PATH))
+        .add(dstd::Path(SESSIONIZE_INPUT_PLUGIN_PATH))
         .build();
 }
 

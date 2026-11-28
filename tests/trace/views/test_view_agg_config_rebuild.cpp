@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/big_endian.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -36,7 +37,7 @@ namespace {
 constexpr std::size_t MEMBER_BYTES = 2048;
 constexpr std::uint64_t BASE_TS = 1'000'000'000;
 
-void write_trace(dstd::StringView gz_path, int pid, int reads, int writes) {
+void write_trace(dstd::PathView gz_path, int pid, int reads, int writes) {
     const dstd::String gz(gz_path);
     const dstd::String plain = gz.substr(0, gz.size() - 3);
     {
@@ -84,38 +85,39 @@ dstd::Map<dstd::String, double> plus(dstd::Map<dstd::String, double> a,
     return a;
 }
 
-dstd::Vector<dstd::String> write_two_dirs(TestEnvironment& env) {
-    dstd::Vector<dstd::String> gz;
+dstd::Vector<dstd::Path> write_two_dirs(TestEnvironment& env) {
+    dstd::Vector<dstd::Path> gz;
     for (int i = 0; i < 2; ++i) {
-        const dstd::String dir = env.dir() + "/d" + dstd::to_string(i);
+        const dstd::Path dir =
+            env.dir() / (dstd::String("d") + dstd::to_string(i));
         REQUIRE(dstd::fs::create_directories(dir).has_value());
-        gz.push_back(dir + "/t.pfw.gz");
+        gz.push_back(dir / "t.pfw.gz");
     }
     write_trace(gz[0], 100, 60, 20);
     write_trace(gz[1], 101, 40, 30);
     return gz;
 }
 
-dstd::String index_two_dirs(dstd::Span<const dstd::String> gz,
-                            const trace::index::IndexerOptions& o) {
+dstd::Path index_two_dirs(dstd::Span<const dstd::Path> gz,
+                          const trace::index::IndexerOptions& o) {
     dftu_utils_test::ok(
         dftu_utils_test::ok(
             trace::index::Indexer::open(dftu_utils_test::dstd_paths(gz), o))
             .build());
-    return dstd::String(determine_index_path(gz.front(), o.index_dir));
+    return determine_index_path(gz.front(), o.index_dir);
 }
 
 void rewritten_trace_keeps_the_root_config(
     trace::index::schemas::dft::agg::AggregationConfig config) {
     TestEnvironment env{10};
     REQUIRE(env.is_valid());
-    const dstd::Vector<dstd::String> gz = write_two_dirs(env);
+    const dstd::Vector<dstd::Path> gz = write_two_dirs(env);
 
     trace::index::IndexerOptions o;
-    o.index_dir = env.dir() + "/idx";
+    o.index_dir = env.dir() / "idx";
     o.checkpoint_size = MEMBER_BYTES;
     o.aggregation = config;
-    const dstd::String root = index_two_dirs(gz, o);
+    const dstd::Path root = index_two_dirs(gz, o);
     const dstd::Vector<ViewFile> left{{gz[0], root}};
     const dstd::Vector<ViewFile> right{{gz[1], root}};
     const dstd::Vector<ViewFile> both{{gz[0], root}, {gz[1], root}};
@@ -145,11 +147,11 @@ template <class Record>
 void unreadable_config_clears_nothing(const Record& record) {
     TestEnvironment env{10};
     REQUIRE(env.is_valid());
-    const dstd::Vector<dstd::String> gz = write_two_dirs(env);
+    const dstd::Vector<dstd::Path> gz = write_two_dirs(env);
     trace::index::IndexerOptions o;
-    o.index_dir = env.dir() + "/idx";
+    o.index_dir = env.dir() / "idx";
     o.checkpoint_size = MEMBER_BYTES;
-    const dstd::String root = index_two_dirs(gz, o);
+    const dstd::Path root = index_two_dirs(gz, o);
     auto index = dftu_utils_test::ok(trace::index::Index::open(root));
     if constexpr (std::is_same_v<Record, dstd::String>) {
         run(trace::index::put_agg_meta(index, "config", record));
@@ -172,8 +174,7 @@ void unreadable_config_clears_nothing(const Record& record) {
     REQUIRE(dstd::fs::remove(gz[1]).has_value());
     const auto changed = collect_of({{gz[0], root}});
     REQUIRE(!changed.has_value());
-    CHECK(dstd::String(changed.error().message()).find(root) !=
-          dstd::String::npos);
+    CHECK(changed.error().message().find(root.str()) != dstd::String::npos);
     // The other dir either answers from its tier or errors; its records stay.
     const auto other = collect_of({{gz[1], root}});
     if (other.has_value()) {
@@ -259,7 +260,7 @@ TEST_SUITE("ViewAggConfigRebuild") {
         TestEnvironment env{10};
         REQUIRE(env.is_valid());
         auto index = dftu_utils_test::ok(
-            trace::index::Index::open(env.dir() + "/.dftindex"));
+            trace::index::Index::open((env.dir() / ".dftindex").str()));
         for (const char* bad : {"",
                                 "a\x1f"
                                 "b"}) {

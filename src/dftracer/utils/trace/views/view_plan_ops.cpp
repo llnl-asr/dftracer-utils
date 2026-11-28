@@ -73,22 +73,23 @@ bool has_pin(const ViewPlan& plan) {
 }
 
 dstd::Result<trace::index::Snapshot> snapshot_of(const ViewPlan& plan,
-                                                 dstd::StringView index_path) {
+                                                 dstd::PathView index_path) {
     for (const auto& [path, snapshot] : plan.index_snapshots)
-        if (path == index_path) return *snapshot;
+        if (path.str() == index_path.str()) return *snapshot;
     return trace::index::plan::open_snapshot(index_path);
 }
 
 dstd::Result<const trace::index::Snapshot*> held_snapshot(
     const ViewPlan& plan,
     dstd::Map<dstd::String, trace::index::Snapshot>& snapshots,
-    dstd::StringView index_path) {
-    auto at = snapshots.find(index_path);
+    dstd::PathView index_path) {
+    auto at = snapshots.find(index_path.str());
     if (at == snapshots.end()) {
         auto taken = snapshot_of(plan, index_path);
         if (!taken) return taken.error();
-        at = snapshots.emplace(dstd::String(index_path), std::move(*taken))
-                 .first;
+        at =
+            snapshots.emplace(dstd::String(index_path.str()), std::move(*taken))
+                .first;
     }
     return &at->second;
 }
@@ -241,12 +242,14 @@ struct FileIndex {
 dstd::Result<FileIndex> find_file_index(const ViewPlan* plan,
                                         Snapshots& snapshots,
                                         const ViewFile& f) {
-    auto at = snapshots.find(f.index_path);
+    auto at = snapshots.find(f.index_path.str());
     if (at == snapshots.end()) {
         auto opened = plan ? snapshot_of(*plan, f.index_path)
                            : trace::index::plan::open_snapshot(f.index_path);
         if (!opened) return opened.error();
-        at = snapshots.emplace(f.index_path, std::move(*opened)).first;
+        at = snapshots
+                 .emplace(dstd::String(f.index_path.str()), std::move(*opened))
+                 .first;
     }
     return FileIndex{&at->second,
                      at->second.file(fileio::get_logical_path(f.file_path))};
@@ -279,7 +282,7 @@ ConfirmedFiles& confirmed_files() {
 // other trace folders that share the root.
 dstd::Result<trace::index::schemas::dft::agg::AggregationConfig>
 stored_aggregation_config(const trace::index::Snapshot& snapshot,
-                          dstd::StringView root) {
+                          dstd::PathView root) {
     const auto stored =
         trace::index::schemas::dft::agg::tier::read_config(snapshot);
     if (!stored) return stored.error();
@@ -313,10 +316,10 @@ stored_aggregation_config(const trace::index::Snapshot& snapshot,
 dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
     struct Pending {
         dstd::String key;
-        dstd::String file;
+        dstd::Path file;
     };
     struct Group {
-        dstd::String root;
+        dstd::Path root;
         std::size_t checkpoint_size;
         dstd::String schema;
         bool operator<(const Group& o) const {
@@ -325,8 +328,7 @@ dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
         }
     };
     dstd::Map<Group, dstd::Vector<Pending>> groups;
-    dstd::HashMap<dstd::String,
-                  trace::index::schemas::dft::agg::AggregationConfig>
+    dstd::Map<dstd::Path, trace::index::schemas::dft::agg::AggregationConfig>
         aggregation;
     dstd::Vector<dstd::String> confirmed;
     {
@@ -345,16 +347,15 @@ dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
             key += '\n';
             key += dstd::to_string(file_stat.size);
             key += '\n';
-            key += f.index_path;
+            key += f.index_path.str();
             key += '\n';
             key += dstd::to_string(f.checkpoint_size);
             if (confirmed_files().keys().contains(key)) continue;
 
-            if (missing_roots.contains(dstd::StringView(f.index_path)))
-                continue;
-            if (!snapshots.contains(f.index_path) &&
+            if (missing_roots.contains(f.index_path.str())) continue;
+            if (!snapshots.contains(f.index_path.str()) &&
                 !common::input_exists(trace::index::store_of(f.index_path))) {
-                missing_roots.insert(dstd::String(f.index_path));
+                missing_roots.insert(dstd::String(f.index_path.str()));
                 continue;
             }
             const auto opened = find_file_index(nullptr, snapshots, f);
@@ -409,8 +410,7 @@ dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
         in.schema = group.schema;
         in.require_checkpoints = true;
         in.aggregation_config = aggregation.at(group.root);
-        for (const auto& p : pending)
-            in.files.emplace_back(dstd::StringView(p.file));
+        for (const auto& p : pending) in.files.push_back(p.file);
         auto built = default_runtime().block_on(coro::named(
             "view_index_freshness",
             trace::index::build::resolve_and_build_index(std::move(in))));
@@ -419,7 +419,7 @@ dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
         if (!result.failures.empty())
             return common::make_error<
                 "index of {} is stale and its rebuild failed: {}">(
-                common::ErrorCode::Io, result.failures.front().file_path,
+                common::ErrorCode::Io, result.failures.front().file_path.str(),
                 result.failures.front().message);
         std::lock_guard<std::mutex> lock(confirmed_files().mu);
         for (auto& p : pending)
@@ -452,13 +452,13 @@ dstd::Result<void> check_readers(dstd::Span<const ViewFile> files) {
 ScanPlan from_files(dstd::Vector<ViewFile> files) {
     for (auto& f : files)
         if (f.index_path.empty())
-            f.index_path = internal::determine_index_path(f.file_path, "");
+            f.index_path = internal::determine_index_path(f.file_path);
     {
-        dstd::Vector<dstd::StringView> paths;
+        dstd::Vector<dstd::PathView> paths;
         paths.reserve(files.size());
-        for (const auto& f : files) paths.emplace_back(f.file_path);
+        for (const auto& f : files) paths.push_back(f.file_path);
         auto flags = table::table_flags(
-            dstd::Span<const dstd::StringView>(paths.data(), paths.size()));
+            dstd::Span<const dstd::PathView>(paths.data(), paths.size()));
         if (!flags)
             return failed_plan(dstd::make_shared<detail::ViewPlan>(),
                                flags.error());
@@ -503,14 +503,14 @@ ScanPlan from_files(dstd::Vector<ViewFile> files) {
     return plan;
 }
 
-ScanPlan from_file(dstd::String file_path, dstd::String index_path) {
+ScanPlan from_file(dstd::Path file_path, dstd::Path index_path) {
     dstd::Vector<ViewFile> files;
     files.push_back(ViewFile{std::move(file_path), std::move(index_path)});
     return from_files(std::move(files));
 }
 
 coro::CoroTask<ScanPlan> from_inputs(dstd::Vector<dstd::String> inputs,
-                                     dstd::String index_dir,
+                                     dstd::Path index_dir,
                                      dstd::String format) {
     auto scoped = coro::with_scope([&](coro::Scope& scope) {
         return runtime::fs::expand_inputs(
@@ -525,52 +525,55 @@ coro::CoroTask<ScanPlan> from_inputs(dstd::Vector<dstd::String> inputs,
     // A folder input holds one index at its root for the files below it,
     // such as the parts of a partitioned output; a nearer folder with its own
     // index store keeps its files.
-    dstd::Vector<dstd::String> folders;
+    dstd::Vector<dstd::Path> folders;
     if (index_dir.empty()) {
         for (const auto& in : inputs) {
             dstd::StringView trimmed(in);
-            while (trimmed.size() > 1 && trimmed.back() == '/')
+            while (trimmed.size() > 1 &&
+                   dstd::path_detail::is_separator(trimmed.back(),
+                                                   dstd::HOST_PATH_STYLE))
                 trimmed.remove_suffix(1);
             common::InputFileStat st;
-            if (common::stat_input(dstd::Path(dstd::String(trimmed)), st) &&
+            if (common::stat_input(dstd::PathView(trimmed), st) &&
                 !st.is_regular_file)
                 folders.emplace_back(trimmed);
         }
     }
-    const auto index_root = [&](dstd::StringView path) -> dstd::String {
-        for (const dstd::String& folder : folders) {
-            if (!path.starts_with(folder) || path.size() <= folder.size() ||
-                path[folder.size()] != '/')
+    const auto index_root = [&](dstd::PathView path) -> dstd::Path {
+        const dstd::StringView text = path.str();
+        for (const dstd::Path& folder : folders) {
+            const dstd::StringView base = folder.str();
+            if (!text.starts_with(base) || text.size() <= base.size() ||
+                !dstd::path_detail::is_separator(text[base.size()],
+                                                 dstd::HOST_PATH_STYLE))
                 continue;
-            dstd::StringView at = path.substr(0, path.rfind('/'));
-            while (at.size() >= folder.size()) {
-                if (common::input_exists(
-                        trace::index::store_of(dstd::String(at))))
-                    return dstd::String(at);
-                const std::size_t slash = at.rfind('/');
-                if (slash == dstd::StringView::npos) break;
-                at = at.substr(0, slash);
+            dstd::PathView at = path.parent();
+            while (at.str().size() >= base.size()) {
+                if (common::input_exists(trace::index::store_of(at)))
+                    return dstd::Path(at);
+                const dstd::PathView up = at.parent();
+                if (up.str().size() >= at.str().size()) break;
+                at = up;
             }
         }
-        return internal::determine_index_path(dstd::String(path), index_dir);
+        return internal::determine_index_path(path, index_dir);
     };
 
     dstd::Vector<ViewFile> files;
     files.reserve(expanded->files.size());
     for (auto& path : expanded->files) {
-        const dstd::String index = index_root(path);
-        ViewFile vf{std::move(path), dstd::String(index.data(), index.size())};
+        dstd::Path index = index_root(path);
+        ViewFile vf{std::move(path), std::move(index)};
         vf.format = format;
         files.push_back(std::move(vf));
     }
     co_return from_files(std::move(files));
 }
 
-coro::CoroTask<ScanPlan> from_directory(dstd::String dir,
-                                        dstd::String index_dir,
+coro::CoroTask<ScanPlan> from_directory(dstd::Path dir, dstd::Path index_dir,
                                         dstd::String format) {
     dstd::Vector<dstd::String> inputs;
-    inputs.push_back(std::move(dir));
+    inputs.emplace_back(dir.str());
     auto planning =
         from_inputs(std::move(inputs), std::move(index_dir), std::move(format));
     co_return co_await std::move(planning);
@@ -653,7 +656,7 @@ dstd::Result<ColTypeMap> harvest_column_types(const ViewPlan& plan) {
     const dstd::Vector<ViewFile>& files = plan.files;
     // Distinct index roots (many files often share one index), each with the
     // logical paths of the view's files in it.
-    dstd::Vector<dstd::String> roots;
+    dstd::Vector<dstd::Path> roots;
     dstd::Vector<dstd::Vector<dstd::String>> root_files;
     for (const auto& f : files) {
         if (f.index_path.empty()) continue;
@@ -812,20 +815,20 @@ const char* path_type_name(dftracer::utils::trace::index::store::PathType t) {
 
 }  // namespace
 
-dstd::Result<dstd::Optional<dstd::String>> file_without_catalog(
+dstd::Result<dstd::Optional<dstd::Path>> file_without_catalog(
     const ScanPlan& plan) {
     Snapshots snapshots;
     for (const auto& f : plan->files) {
         if (f.index_path.empty())
-            return dstd::Optional<dstd::String>(f.file_path);
+            return dstd::Optional<dstd::Path>(f.file_path);
         const auto found = find_file_index(plan.get(), snapshots, f);
         if (!found) return found.error();
         if (!found->file || !dftracer::utils::trace::index::extension_state(
                                 *found->snapshot, *found->file,
                                 trace::index::store::IndexExtension::Catalog))
-            return dstd::Optional<dstd::String>(f.file_path);
+            return dstd::Optional<dstd::Path>(f.file_path);
     }
-    return dstd::Optional<dstd::String>();
+    return dstd::Optional<dstd::Path>();
 }
 
 namespace {
@@ -1357,13 +1360,13 @@ ScanPlan ordered(const ScanPlan& plan) {
     return next;
 }
 
-ScanPlan rollup_root(const ScanPlan& plan, dstd::String dir) {
+ScanPlan rollup_root(const ScanPlan& plan, dstd::Path dir) {
     auto next = clone(plan);
     next->rollup_root = std::move(dir);
     return next;
 }
 
-ScanPlan views_root(const ScanPlan& plan, dstd::String dir) {
+ScanPlan views_root(const ScanPlan& plan, dstd::Path dir) {
     auto next = clone(plan);
     next->views_root = std::move(dir);
     return next;
@@ -1598,26 +1601,24 @@ coro::CoroTask<dstd::Result<ExportStats>> run(ScanPlan plan,
     co_return co_await detail::run_materialize(*plan, progress);
 }
 
-dstd::Result<dstd::String> materialize_dir(const ScanPlan& plan) {
+dstd::Result<dstd::Path> materialize_dir(const ScanPlan& plan) {
     if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
         return resolved.error();
-    const dstd::String dir =
-        dftracer::utils::trace::index::cache::materialize_view_dir(*plan);
-    return dstd::String(dir.data(), dir.size());
+    return dftracer::utils::trace::index::cache::materialize_view_dir(*plan);
 }
 
 dstd::Result<void> register_materialized(const ScanPlan& plan,
-                                         dstd::StringView dir) {
+                                         dstd::PathView dir) {
     if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
         return resolved.error();
     dftracer::utils::trace::index::cache::register_view(dir, *plan);
     return {};
 }
 
-dstd::Result<dstd::Vector<dstd::String>> mv_source(const ScanPlan& plan) {
+dstd::Result<dstd::Vector<dstd::Path>> mv_source(const ScanPlan& plan) {
     if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
         return resolved.error();
-    dstd::Vector<dstd::String> out;
+    dstd::Vector<dstd::Path> out;
     if (auto mv =
             dftracer::utils::trace::index::cache::find_subsuming_view(*plan))
         for (const auto& f : *mv) out.push_back(f.file_path);

@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -27,21 +28,21 @@ namespace {
 
 constexpr int RECORDS = 3000;
 
-dstd::String gzip_of(TestEnvironment& env, dstd::StringView stem,
-                     dstd::StringView body) {
-    const dstd::String plain = env.dir() + "/" + dstd::String(stem) + ".ndjson";
+dstd::Path gzip_of(TestEnvironment& env, dstd::StringView stem,
+                   dstd::StringView body) {
+    const dstd::Path plain = env.dir() / (dstd::String(stem) + ".ndjson");
     {
         dftu_utils_test::FileOut out(plain);
         out << body;
     }
-    const dstd::String gz = plain + ".gz";
+    const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
     REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
                                                                16 * 1024));
     dstd::fs::remove(plain).discard();
     return gz;
 }
 
-dstd::String genesis_trace(TestEnvironment& env) {
+dstd::Path genesis_trace(TestEnvironment& env) {
     dstd::String body;
     for (int i = 0; i < RECORDS; ++i)
         body += R"({"gtype":"func","run":"ab","ts":)" + dstd::to_string(i) +
@@ -53,7 +54,7 @@ dstd::String genesis_trace(TestEnvironment& env) {
 
 // A field of text, one that is an int in the first half of the trace and a
 // float in the second, and a timestamp-like int.
-dstd::String shapes_trace(TestEnvironment& env) {
+dstd::Path shapes_trace(TestEnvironment& env) {
     dstd::String body;
     for (int i = 0; i < RECORDS; ++i) {
         const dstd::String mix = i < RECORDS / 2
@@ -67,7 +68,7 @@ dstd::String shapes_trace(TestEnvironment& env) {
     return gzip_of(env, "shapes", body);
 }
 
-dstd::String dft_trace(TestEnvironment& env) {
+dstd::Path dft_trace(TestEnvironment& env) {
     dstd::String body;
     for (int i = 0; i < RECORDS; ++i)
         body += R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)" +
@@ -78,12 +79,11 @@ dstd::String dft_trace(TestEnvironment& env) {
     return gzip_of(env, "dft", body);
 }
 
-View query_indexed(dstd::CStringView gz, dstd::StringView schema) {
-    return View::from_file(dstd::String(gz))
-        .record_schema(dstd::String(schema));
+View query_indexed(dstd::PathView gz, dstd::StringView schema) {
+    return View::from_file(dstd::Path(gz)).record_schema(dstd::String(schema));
 }
 
-View full_index(dstd::CStringView gz, dstd::StringView schema) {
+View full_index(dstd::PathView gz, dstd::StringView schema) {
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
                                 {dstd::String(dstd::StringView(gz))}))
@@ -106,10 +106,10 @@ bool has(const dataframe::DataFrame& f, dstd::StringView n) {
 }
 
 // Reads the catalog as it is: schema_tree() would build a missing one.
-bool declares(const View& v, dstd::CStringView path) {
+bool declares(const View& v, dstd::StringView path) {
     for (const auto& leaf : dftu_utils_test::ok(
              dftracer::utils::trace::views::detail::catalog_leaves(v)))
-        if (dstd::String(leaf.path) == path) return true;
+        if (leaf.path == path) return true;
     return false;
 }
 
@@ -135,10 +135,10 @@ dstd::String join_names(const dataframe::DataFrame& f) {
     return out;
 }
 
-bool has_catalog(dstd::CStringView gz) {
+bool has_catalog(dstd::PathView gz) {
     auto index = dftracer::utils::trace::index::Index::open(
         dftracer::utils::trace::index::normalize_index_root(
-            dstd::String(determine_index_path(gz, ""))));
+            determine_index_path(gz)));
     if (!index) return false;
     auto snapshot = index->snapshot();
     if (!snapshot) return false;
@@ -152,11 +152,11 @@ bool has_catalog(dstd::CStringView gz) {
 // query gets its own copy.
 struct Fresh {
     dstd::UniquePtr<TestEnvironment> env;
-    dstd::String gz;
+    dstd::Path gz;
     View view;
 };
 
-using Gen = dstd::String (*)(TestEnvironment&);
+using Gen = dstd::Path (*)(TestEnvironment&);
 
 Fresh fresh(Gen gen, dstd::StringView schema) {
     Fresh f;

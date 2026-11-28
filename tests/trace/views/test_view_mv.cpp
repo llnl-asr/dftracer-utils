@@ -24,13 +24,12 @@ using namespace test_view_common;
 
 namespace {
 
-dstd::String views_root_of(dstd::CStringView gz) {
-    return dstd::String(dftracer::utils::trace::index::views_dir(
-        dstd::String(determine_index_path(gz, ""))));
+dstd::Path views_root_of(dstd::PathView gz) {
+    return dftracer::utils::trace::index::views_dir(determine_index_path(gz));
 }
 
 // Every part file of the single MV, including the rank subdirs below parts/.
-void collect_parts(dstd::CStringView dir, dstd::Vector<dstd::String>& parts) {
+void collect_parts(dstd::PathView dir, dstd::Vector<dstd::String>& parts) {
     for (const auto& e : dftu_utils_test::list_dir(dir)) {
         if (e.kind == dstd::fs::FileKind::Directory) {
             collect_parts(dstd::String(e.path.str()), parts);
@@ -43,22 +42,21 @@ void collect_parts(dstd::CStringView dir, dstd::Vector<dstd::String>& parts) {
 }
 
 // The part files inside the single MV directory under the views root.
-dstd::Vector<dstd::String> mv_parts(dstd::CStringView gz) {
+dstd::Vector<dstd::String> mv_parts(dstd::PathView gz) {
     dstd::Vector<dstd::String> parts;
-    const dstd::String root = views_root_of(gz);
+    const dstd::Path root = views_root_of(gz);
     for (const auto& e : dftu_utils_test::list_dir(root)) {
         if (e.kind != dstd::fs::FileKind::Directory) continue;
-        collect_parts(
-            dstd::String(dftracer::utils::trace::index::view_parts_dir(
-                dstd::String(e.path.str()))),
-            parts);
+        collect_parts(dftracer::utils::trace::index::view_parts_dir(
+                          dstd::String(e.path.str())),
+                      parts);
     }
     std::sort(parts.begin(), parts.end());
     return parts;
 }
 
 // The one MV directory (slug dir) under the views root.
-dstd::String mv_root(dstd::CStringView gz) {
+dstd::String mv_root(dstd::PathView gz) {
     for (const auto& e : dftu_utils_test::list_dir(views_root_of(gz)))
         if (e.kind == dstd::fs::FileKind::Directory)
             return dstd::String(e.path.str());
@@ -78,7 +76,7 @@ dstd::Map<dstd::String, dstd::String> part_stamps(
 }
 
 // Data files in the store of one index root.
-std::size_t store_files(dstd::CStringView root) {
+std::size_t store_files(dstd::PathView root) {
     std::size_t n = 0;
     for (const auto& e : dftu_utils_test::walk_dir(
              dftracer::utils::trace::index::store_dir(root)))
@@ -93,19 +91,19 @@ dstd::Vector<dstd::String> sorted_lines(StringSink& s) {
 }
 
 // Number of MV directories (slug dirs) under the views root.
-std::size_t mv_dir_count(dstd::CStringView gz) {
+std::size_t mv_dir_count(dstd::PathView gz) {
     std::size_t n = 0;
     for (const auto& e : dftu_utils_test::list_dir(views_root_of(gz)))
         if (e.kind == dstd::fs::FileKind::Directory) ++n;
     return n;
 }
 
-View reads_view(dstd::CStringView gz, dstd::CStringView idx) {
-    return View::from_file(dstd::String(gz), dstd::String(idx))
+View reads_view(dstd::PathView gz, dstd::PathView idx) {
+    return View::from_file(dstd::Path(gz), dstd::Path(idx))
         .duql(R"(name == "read")");
 }
 
-void materialize_reads(dstd::CStringView gz, dstd::CStringView idx) {
+void materialize_reads(dstd::PathView gz, dstd::PathView idx) {
     dftu_utils_test::ok(reads_view(gz, idx).materialize().get());
 }
 
@@ -113,18 +111,17 @@ void materialize_reads(dstd::CStringView gz, dstd::CStringView idx) {
 // directory. `read_rows()` is the row query the MV tests materialize.
 struct MixedTrace {
     TestEnvironment env{200};
-    dstd::String gz;
-    dstd::String idx;
+    dstd::Path gz;
+    dstd::Path idx;
 
     MixedTrace(int reads, int writes) {
         REQUIRE(env.is_valid());
         gz = create_mixed_trace(env, reads, writes);
-        idx = determine_index_path(gz, "");
+        idx = determine_index_path(gz);
     }
 
     View read_rows() const {
-        return View::from_file(dstd::String(gz), dstd::String(idx))
-            .duql(R"(name == "read")");
+        return View::from_file(dstd::Path(gz), idx).duql(R"(name == "read")");
     }
 };
 
@@ -133,7 +130,7 @@ struct MixedTrace {
 TEST_SUITE("ViewMV") {
     TEST_CASE("MV - materialize a row query then serve it on repeat") {
         const MixedTrace mixed(30, 20);
-        const dstd::String& gz = mixed.gz;
+        const dstd::Path& gz = mixed.gz;
 
         auto reads = [&]() { return mixed.read_rows(); };
 
@@ -156,12 +153,12 @@ TEST_SUITE("ViewMV") {
 
     TEST_CASE("MV - a narrower query is served by re-filtering the MV") {
         const MixedTrace mixed(30, 20);
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         // Baseline for the narrow query, before any MV exists.
         StringSink base;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
+        dftu_utils_test::ok(View::from_file(dstd::Path(gz), dstd::Path(idx))
                                 .duql(R"((name == "read") and (dur > 20))")
                                 .sink_json(base)
                                 .get());
@@ -172,42 +169,42 @@ TEST_SUITE("ViewMV") {
         materialize_reads(gz, idx);
 
         StringSink narrow;
-        ExportStats st = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .duql(R"((name == "read") and (dur > 20))")
-                .sink_json(narrow)
-                .get());
+        ExportStats st =
+            dftu_utils_test::ok(View::from_file(dstd::Path(gz), dstd::Path(idx))
+                                    .duql(R"((name == "read") and (dur > 20))")
+                                    .sink_json(narrow)
+                                    .get());
         CHECK(sorted_lines(narrow) == want);
         CHECK(st.events_scanned == 30);  // scanned the MV (30 reads), not 50
     }
 
     TEST_CASE("MV - a non-subsuming query still reads the base") {
         const MixedTrace mixed(30, 20);
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         materialize_reads(gz, idx);
 
         // fwrite is not in the read-only MV, so this must fall back to the
         // base.
         StringSink other;
-        ExportStats st = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .duql(R"(name == "fwrite")")
-                .sink_json(other)
-                .get());
+        ExportStats st =
+            dftu_utils_test::ok(View::from_file(dstd::Path(gz), dstd::Path(idx))
+                                    .duql(R"(name == "fwrite")")
+                                    .sink_json(other)
+                                    .get());
         CHECK(other.lines().size() == 20);
         CHECK(st.events_scanned == 50);  // whole base, not the MV
     }
 
     TEST_CASE("MV - true split rolls into multiple part files") {
         const MixedTrace mixed(300, 0);
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         // Tiny checkpoint + part size so the write rolls to many parts.
         dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
+            View::from_file(dstd::Path(gz), dstd::Path(idx))
                 .duql(R"(name == "read")")
                 .materialize(/*checkpoint_size=*/2048, /*part_size=*/2048)
                 .get());
@@ -221,8 +218,8 @@ TEST_SUITE("ViewMV") {
 
     TEST_CASE("MV - a stale view is evicted on read") {
         MixedTrace mixed(30, 20);
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         materialize_reads(gz, idx);
         REQUIRE(mv_dir_count(gz) == 1);
@@ -243,9 +240,9 @@ TEST_SUITE("ViewMV") {
         // Two files in their own dirs (so each gets its own index), each with
         // 30 read + 20 fwrite events at a distinct ts range.
         auto write_mixed = [&](dstd::StringView sub, int ts0) {
-            dstd::String d = env.dir() + "/" + dstd::String(sub);
+            dstd::Path d = env.dir() / sub;
             REQUIRE(dstd::fs::create_directories(d).has_value());
-            dstd::String pfw = d + "/trace.pfw";
+            dstd::Path pfw = d / "trace.pfw";
             dftu_utils_test::FileOut ofs(pfw);
             for (int i = 0; i < 30; ++i)
                 ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,)"
@@ -256,22 +253,19 @@ TEST_SUITE("ViewMV") {
                        R"("tid":1,"ts":)"
                     << (ts0 + 1000 + i) << R"(,"dur":10,"args":{}})" << "\n";
             ofs.close();
-            dstd::String gz = test_view_common::gzip_pfw(pfw);
+            dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
             return gz;
         };
-        dstd::String a = write_mixed("da", 1000);
-        dstd::String b = write_mixed("db", 900000);
-        const dstd::Vector<ViewFile> both{
-            {dstd::String(a),
-             dstd::String(dstd::String(determine_index_path(a, "")))},
-            {dstd::String(b),
-             dstd::String(dstd::String(determine_index_path(b, "")))}};
-        const dstd::String vroot = env.dir() + "/mv";
+        dstd::Path a = write_mixed("da", 1000);
+        dstd::Path b = write_mixed("db", 900000);
+        const dstd::Vector<ViewFile> both{{a, determine_index_path(a)},
+                                          {b, determine_index_path(b)}};
+        const dstd::Path vroot = env.dir() / "mv";
 
         auto full = [&]() {
             return View::from_files(both)
                 .duql(R"(name == "read")")
-                .views_root(dstd::String(vroot));
+                .views_root(vroot);
         };
 
         StringSink base;
@@ -281,17 +275,17 @@ TEST_SUITE("ViewMV") {
 
         // Coordinator picks the shared MV dir; each shard materializes its own
         // file into its own subdir; the coordinator writes the manifest.
-        const dstd::String dir = dftu_utils_test::ok(full().materialize_dir());
+        const dstd::Path dir = dftu_utils_test::ok(full().materialize_dir());
         REQUIRE(!dir.empty());
         int r = 0;
         for (const auto& f : both) {
-            const dstd::String sub =
-                dstd::String(
-                    dftracer::utils::trace::index::view_parts_dir(dir)) +
-                "/shard-" + dstd::to_string(r++);
+            const dstd::Path sub =
+                dstd::PathView(
+                    dftracer::utils::trace::index::view_parts_dir(dir)) /
+                (dstd::String("shard-") + dstd::to_string(r++));
             REQUIRE(dstd::fs::create_directories(sub).has_value());
             TraceWriteOptions opts;
-            opts.output_path = sub + "/part.pfw.gz";
+            opts.output_path = (sub / "part.pfw.gz").str();
             // The view sits outside .dftindex, so each rank indexes its own
             // subdir.
             opts.build_index = true;
@@ -300,12 +294,11 @@ TEST_SUITE("ViewMV") {
                                     .sink_trace(opts)
                                     .get());
         }
-        dftu_utils_test::ok(full().register_materialized(dstd::String(dir)));
+        dftu_utils_test::ok(full().register_materialized(dir));
         // The parts of both ranks sit under the one view root.
         dstd::Vector<dstd::String> parts;
-        collect_parts(
-            dstd::String(dftracer::utils::trace::index::view_parts_dir(dir)),
-            parts);
+        collect_parts(dftracer::utils::trace::index::view_parts_dir(dir),
+                      parts);
         CHECK(parts.size() == 2);
 
         // The full query now reads the two shard parts, not the base.
@@ -316,19 +309,20 @@ TEST_SUITE("ViewMV") {
         for (int k = 0; k < r; ++k)
             CHECK(dstd::fs::exists(
                       dftracer::utils::trace::index::store_dir(
-                          dstd::String(determine_index_path(
-                              dstd::String(
+                          determine_index_path(
+
+                              dstd::PathView(
                                   dftracer::utils::trace::index::view_parts_dir(
-                                      dir)) +
-                                  "/shard-" + dstd::to_string(k),
-                              ""))))
+                                      dir)) /
+                                  (dstd::String("shard-") + dstd::to_string(k)),
+                              "")))
                       .value());
     }
 
     TEST_CASE("MV - a view is its own index root and a repeat query is no-op") {
         const MixedTrace mixed(30, 20);
-        const dstd::String& gz = mixed.gz;
-        const dstd::String& idx = mixed.idx;
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
 
         auto reads = [&]() { return mixed.read_rows(); };
         dftu_utils_test::ok(reads().materialize().get());
@@ -343,7 +337,7 @@ TEST_SUITE("ViewMV") {
         CHECK(dstd::fs::exists(dstd::Path(root) / "parts").value());
         // The index of the view's parts is the view root itself.
         CHECK(dstd::fs::exists(dstd::Path(root) / "store").value());
-        CHECK(dstd::String(determine_index_path(root, "")) == root);
+        CHECK(determine_index_path(root) == root);
         const auto parts = mv_parts(gz);
         REQUIRE(parts.size() == 1);
         CHECK(dstd::PathView(parts.front()).parent().str() ==

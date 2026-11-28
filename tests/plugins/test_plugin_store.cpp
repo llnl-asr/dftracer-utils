@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -78,8 +79,8 @@ struct StoreRun {
               plugin, intern, nullptr, nullptr,
               dstd::String(plugin_name.data(), plugin_name.size()))) {
         trace::views::detail::ScanUnit unit;
-        unit.index_path = dstd::String(index_path.data(), index_path.size());
-        unit.file_path = unit.index_path + "/a.pfw";
+        unit.index_path = dstd::Path(index_path);
+        unit.file_path = unit.index_path / "a.pfw";
         trace::views::detail::FoldBatch batch{{}, unit};
         REQUIRE(fold->step(batch).has_value());
     }
@@ -176,8 +177,8 @@ struct StoreRun {
         auto made = fold->slice();
         auto* worker = static_cast<plugins::host::PluginFold*>(made.get());
         trace::views::detail::ScanUnit unit;
-        unit.index_path = text(path);
-        unit.file_path = unit.index_path + "/a.pfw";
+        unit.index_path = dstd::Path(text(path));
+        unit.file_path = unit.index_path / "a.pfw";
         trace::views::detail::FoldBatch step_batch{{}, unit};
         REQUIRE(worker->step(step_batch).has_value());
         return made;
@@ -185,8 +186,8 @@ struct StoreRun {
     // Hand the fold a unit of another index root.
     void second_root(dstd::StringView index_path) {
         trace::views::detail::ScanUnit unit;
-        unit.index_path = dstd::String(index_path.data(), index_path.size());
-        unit.file_path = unit.index_path + "/b.pfw";
+        unit.index_path = dstd::Path(index_path);
+        unit.file_path = unit.index_path / "b.pfw";
         trace::views::detail::FoldBatch batch{{}, unit};
         REQUIRE(fold->step(batch).has_value());
     }
@@ -215,7 +216,7 @@ TEST_CASE("store: probes a namespace in a fresh process" * doctest::skip()) {
     const auto trace = common::Env::get("DFTRACER_UTILS_STORE_PROBE_TRACE");
     REQUIRE(root.has_value());
     REQUIRE(trace.has_value());
-    const dstd::String dir = trace::index::store_of(*root);
+    const dstd::Path dir = trace::index::store_of(*root);
     const dstd::String path(*trace);
     const char* paths[1] = {path.c_str()};
     dftu_store_scope scope = {DFTU_STORE_SCOPE_FILE, paths, 1};
@@ -273,12 +274,12 @@ dstd::String probe_in_fresh_process(dstd::StringView root,
 // A new store root named by `tag` with a one-line trace file in it.
 struct StoreFile {
     const dstd::String root;
-    const dstd::String trace = root + "/a.pfw";
+    const dstd::Path trace = dstd::PathView(root) / "a.pfw";
     explicit StoreFile(dstd::StringView tag)
         : root(StoreRun::text(
               dftu_utils_test::make_unique_test_path(tag).str())) {
         REQUIRE(dstd::fs::create_directories(dstd::PathView(root)).has_value());
-        REQUIRE(dstd::fs::write_file(dstd::PathView(trace), "one").has_value());
+        REQUIRE(dstd::fs::write_file(trace, "one").has_value());
     }
 };
 
@@ -287,10 +288,10 @@ struct StoreFile {
 TEST_CASE("store: a plugin's committed value survives into a later run") {
     const StoreFile file("plugin_store_run");
     const dstd::String& root = file.root;
-    const dstd::String& trace = file.trace;
+    const dstd::Path& trace = file.trace;
     {
         StoreRun run("toy_store", root);
-        const auto report = run.write("counters", trace, "first");
+        const auto report = run.write("counters", trace.str(), "first");
         REQUIRE(report.has_service == 1);
         REQUIRE(report.namespace_registered == 1);
         REQUIRE(report.committed == 1);
@@ -298,7 +299,7 @@ TEST_CASE("store: a plugin's committed value survives into a later run") {
     }
     // A new host over the same index root, as a later run would make it.
     StoreRun again("toy_store", root);
-    const auto back = again.read("counters", trace);
+    const auto back = again.read("counters", trace.str());
     REQUIRE(back.namespace_registered == 1);
     REQUIRE(back.found == 1);
     CHECK(std::strcmp(back.value, "first") == 0);
@@ -307,18 +308,18 @@ TEST_CASE("store: a plugin's committed value survives into a later run") {
 TEST_CASE("store: a reader in a fresh process sees a batch after the flush") {
     const dstd::String root = StoreRun::text(
         dftu_utils_test::make_unique_test_path("plugin_store_visible").str());
-    const dstd::String trace = root + "/a.pfw";
+    const dstd::Path trace = dstd::PathView(root) / "a.pfw";
     StoreRun run("toy_store", root);
-    REQUIRE(run.write("counters", trace, "seen").committed == 1);
+    REQUIRE(run.write("counters", trace.str(), "seen").committed == 1);
     // No shared or inherited handle and no flush yet: this says whether a
     // commit alone reaches another process.
-    const dstd::String before = probe_in_fresh_process(root, trace);
+    const dstd::String before = probe_in_fresh_process(root, trace.str());
     CHECK(before.empty());
     // The fold's finalize flushes the writer once.
     const auto finished = default_runtime().block_on(
         run.fold->finalize(trace::views::detail::CoverageSet{}));
     REQUIRE(finished.has_value());
-    CHECK(probe_in_fresh_process(root, trace) == dstd::String("seen"));
+    CHECK(probe_in_fresh_process(root, trace.str()) == dstd::String("seen"));
 }
 
 TEST_CASE("store: a namespace handle of another host's store is refused") {
@@ -328,7 +329,8 @@ TEST_CASE("store: a namespace handle of another host's store is refused") {
         dftu_utils_test::make_unique_test_path("plugin_store_cross_b").str());
     StoreRun a("toy_a", root_a);
     StoreRun b("toy_a", root_b);
-    const auto refused = b.cross(a, "counters", root_a + "/a.pfw");
+    const auto refused =
+        b.cross(a, "counters", (dstd::PathView(root_a) / "a.pfw").str());
     CHECK(refused.namespace_registered == 1);
     CHECK(refused.status == DFTU_E_INVALID);
     CHECK_MESSAGE(
@@ -349,7 +351,8 @@ TEST_CASE("store: a scan over two index roots is refused") {
             .str());
     StoreRun run("toy_a", root_a);
     run.second_root(root_b);
-    const auto report = run.write("counters", root_a + "/a.pfw", "x");
+    const auto report =
+        run.write("counters", (dstd::PathView(root_a) / "a.pfw").str(), "x");
     CHECK(report.committed == 0);
     CHECK(report.status == DFTU_E_INVALID);
     const dstd::StringView message(report.message);
@@ -362,7 +365,8 @@ TEST_CASE("store: a failed fold-end flush reaches the run's result") {
         dftu_utils_test::make_unique_test_path("plugin_store_flush_fail")
             .str());
     StoreRun run("toy_store", root);
-    REQUIRE(run.write("counters", root + "/a.pfw", "x").committed == 1);
+    REQUIRE(run.write("counters", (dstd::PathView(root) / "a.pfw").str(), "x")
+                .committed == 1);
     plugins::host::detail::fail_next_store_flush_for_test();
     const auto finished = run.finalize();
     REQUIRE_FALSE(finished.has_value());
@@ -373,7 +377,7 @@ TEST_CASE("store: a failed fold-end flush reaches the run's result") {
 TEST_CASE("store: the C++ SDK writes and reads through Host::store()") {
     const dstd::String root = StoreRun::text(
         dftu_utils_test::make_unique_test_path("plugin_store_sdk").str());
-    const dstd::String trace = root + "/a.pfw";
+    const dstd::Path trace = dstd::PathView(root) / "a.pfw";
     const dstd::ByteView key{"k", 1};
     const dstd::ByteView value{"sdk", 3};
     {
@@ -383,7 +387,7 @@ TEST_CASE("store: the C++ SDK writes and reads through Host::store()") {
         const plugins::Store store = host.store();
         const auto ns = store.ns("counters");
         REQUIRE(ns.has_value());
-        auto batch = store.batch(*ns, plugins::StoreScope::file(trace));
+        auto batch = store.batch(*ns, plugins::StoreScope::file(trace.str()));
         REQUIRE(batch.has_value());
         REQUIRE(batch->put(key, value).has_value());
         REQUIRE(batch->commit().has_value());
@@ -396,7 +400,7 @@ TEST_CASE("store: the C++ SDK writes and reads through Host::store()") {
     const plugins::Store store = host.store();
     const auto ns = store.ns("counters");
     REQUIRE(ns.has_value());
-    const plugins::StoreScope scope = plugins::StoreScope::file(trace);
+    const plugins::StoreScope scope = plugins::StoreScope::file(trace.str());
     auto snapshot = store.snapshot();
     REQUIRE(snapshot.has_value());
 
@@ -433,7 +437,7 @@ TEST_CASE("store: the C++ SDK writes and reads through Host::store()") {
 TEST_CASE("store: a value a slice commits is flushed by the master") {
     const StoreFile file("plugin_store_slices");
     const dstd::String& root = file.root;
-    const dstd::String& trace = file.trace;
+    const dstd::Path& trace = file.trace;
 
     static const char* const KEYS[] = {"s0", "s1", "s2"};
     static const char* const VALUES[] = {"v0", "v1", "v2"};
@@ -442,10 +446,10 @@ TEST_CASE("store: a value a slice commits is flushed by the master") {
     // nothing in on_finalize.
     dstd::Vector<dstd::UniquePtr<trace::views::detail::Fold>> slices;
     for (int i = 0; i < 3; ++i) {
-        auto worker = run.slice(trace);
+        auto worker = run.slice(trace.str());
         auto* w = static_cast<plugins::host::PluginFold*>(worker.get());
-        const auto report =
-            run.write_at(&w->host(), "counters", trace, KEYS[i], VALUES[i]);
+        const auto report = run.write_at(&w->host(), "counters", trace.str(),
+                                         KEYS[i], VALUES[i]);
         REQUIRE(report.committed == 1);
         slices.push_back(std::move(worker));
     }
@@ -457,18 +461,19 @@ TEST_CASE("store: a value a slice commits is flushed by the master") {
     const auto finished = run.finalize();
     if (!finished.has_value()) MESSAGE(finished.error().message());
     REQUIRE(finished.has_value());
-    CHECK(probe_in_fresh_process(root, trace) == dstd::String("v0|v1|v2"));
+    CHECK(probe_in_fresh_process(root, trace.str()) ==
+          dstd::String("v0|v1|v2"));
 }
 
 TEST_CASE("store: a namespace handle of a slice is accepted by the master") {
     const dstd::String root = StoreRun::text(
         dftu_utils_test::make_unique_test_path("plugin_store_slice_ns").str());
-    const dstd::String trace = root + "/a.pfw";
+    const dstd::Path trace = dstd::PathView(root) / "a.pfw";
     StoreRun run("toy_a", root);
-    auto worker = run.slice(trace);
+    auto worker = run.slice(trace.str());
     auto* w = static_cast<plugins::host::PluginFold*>(worker.get());
     // Both folds lend the same directory, so a handle one made is the other's.
-    const auto accepted = run.cross(&w->host(), "counters", trace);
+    const auto accepted = run.cross(&w->host(), "counters", trace.str());
     CHECK(accepted.namespace_registered == 1);
     CHECK(accepted.status == DFTU_OK);
     CHECK(accepted.refused_read == 0);
@@ -480,7 +485,7 @@ TEST_CASE("store: a refused commit consumes the batch") {
         dftu_utils_test::make_unique_test_path("plugin_store_leak_a").str());
     const dstd::String root_b = StoreRun::text(
         dftu_utils_test::make_unique_test_path("plugin_store_leak_b").str());
-    const dstd::String trace = root_a + "/a.pfw";
+    const dstd::Path trace = dstd::PathView(root_a) / "a.pfw";
     // A batch the host forgot is still live at exit. The tests preset arms the
     // memory exit check, so a commit that returns before freeing fails this
     // run, and the store error paths above are the ones that hold a batch.
@@ -488,9 +493,9 @@ TEST_CASE("store: a refused commit consumes the batch") {
         // A second index root arrives after the batches were made, so both
         // commits are refused; the host still owns and frees each batch.
         StoreRun run("toy_a", root_a);
-        REQUIRE(run.write("counters", trace, "warm").committed == 1);
-        dftu_store_batch_t* first = run.batch("counters", trace);
-        dftu_store_batch_t* second = run.batch("counters", trace);
+        REQUIRE(run.write("counters", trace.str(), "warm").committed == 1);
+        dftu_store_batch_t* first = run.batch("counters", trace.str());
+        dftu_store_batch_t* second = run.batch("counters", trace.str());
         REQUIRE(first != nullptr);
         REQUIRE(second != nullptr);
         run.second_root(root_b);
@@ -505,9 +510,9 @@ TEST_CASE("store: a refused commit consumes the batch") {
         // A batch of one store committed through another: refused and freed.
         StoreRun a("toy_a", root_a);
         StoreRun b("toy_a", root_b);
-        REQUIRE(a.write("counters", trace, "warm").committed == 1);
-        dftu_store_batch_t* first = a.batch("counters", trace);
-        dftu_store_batch_t* second = a.batch("counters", trace);
+        REQUIRE(a.write("counters", trace.str(), "warm").committed == 1);
+        dftu_store_batch_t* first = a.batch("counters", trace.str());
+        dftu_store_batch_t* second = a.batch("counters", trace.str());
         REQUIRE(first != nullptr);
         REQUIRE(second != nullptr);
         const auto refused = b.commit(first);
@@ -521,9 +526,9 @@ TEST_CASE("store: a refused commit consumes the batch") {
 TEST_CASE("store: a NULL handle is refused by every call") {
     const dstd::String root = StoreRun::text(
         dftu_utils_test::make_unique_test_path("plugin_store_nulls").str());
-    const dstd::String trace = root + "/a.pfw";
+    const dstd::Path trace = dstd::PathView(root) / "a.pfw";
     StoreRun run("toy_a", root);
-    const auto report = run.nulls("counters", trace);
+    const auto report = run.nulls("counters", trace.str());
     CHECK(report.null_refused == 13);
     CHECK(report.status == DFTU_OK);
     CHECK(dstd::StringView(report.message).find("handle is NULL") !=
@@ -545,7 +550,8 @@ TEST_CASE("store: a handle of a freed fold is refused by another root") {
         REQUIRE(report.namespace_registered == 1);
     }
     StoreRun other("toy_a", root_b);
-    const auto refused = other.use(stale, root_b + "/a.pfw");
+    const auto refused =
+        other.use(stale, (dstd::PathView(root_b) / "a.pfw").str());
     CHECK(refused.namespace_registered == 0);
     CHECK(refused.status == DFTU_E_INVALID);
     CHECK(dstd::StringView(refused.message).find("another host's store") !=
@@ -562,20 +568,20 @@ TEST_CASE("store: a handle of a freed fold is refused by another root") {
 TEST_CASE("store: two plugins keep separate data under one namespace name") {
     const dstd::String root = StoreRun::text(
         dftu_utils_test::make_unique_test_path("plugin_store_two").str());
-    const dstd::String trace = root + "/a.pfw";
+    const dstd::Path trace = dstd::PathView(root) / "a.pfw";
     {
         StoreRun a("toy_a", root);
-        REQUIRE(a.write("counters", trace, "from-a").committed == 1);
+        REQUIRE(a.write("counters", trace.str(), "from-a").committed == 1);
     }
     {
         StoreRun b("toy_b", root);
-        REQUIRE(b.write("counters", trace, "from-b").committed == 1);
+        REQUIRE(b.write("counters", trace.str(), "from-b").committed == 1);
     }
     // The same namespace name, one per plugin, read by a later fold of each.
     StoreRun a("toy_a", root);
     StoreRun b("toy_b", root);
-    const auto back_a = a.read("counters", trace);
-    const auto back_b = b.read("counters", trace);
+    const auto back_a = a.read("counters", trace.str());
+    const auto back_b = b.read("counters", trace.str());
     REQUIRE(back_a.found == 1);
     REQUIRE(back_b.found == 1);
     CHECK(std::strcmp(back_a.value, "from-a") == 0);
@@ -612,7 +618,7 @@ TEST_CASE("store: a namespace name cannot escape the plugin's own names") {
 TEST_CASE("store: a copy pinned to a file signature refuses a changed file") {
     const StoreFile file("plugin_store_sources");
     const dstd::String& root = file.root;
-    const dstd::String& trace = file.trace;
+    const dstd::Path& trace = file.trace;
     struct stat st{};
     REQUIRE(::stat(trace.c_str(), &st) == 0);
     const dftu_store_source_stat before{static_cast<std::uint64_t>(st.st_mtime),
@@ -620,16 +626,15 @@ TEST_CASE("store: a copy pinned to a file signature refuses a changed file") {
                                         11};
 
     StoreRun run("toy_a", root);
-    REQUIRE(run.write("pinned", trace, "pinned", &before).committed == 1);
+    REQUIRE(run.write("pinned", trace.str(), "pinned", &before).committed == 1);
 
-    REQUIRE(dstd::fs::write_file(dstd::PathView(trace), "one and a longer tail")
-                .has_value());
+    REQUIRE(dstd::fs::write_file(trace, "one and a longer tail").has_value());
     REQUIRE(::stat(trace.c_str(), &st) == 0);
     const dftu_store_source_stat after{static_cast<std::uint64_t>(st.st_mtime),
                                        static_cast<std::uint64_t>(st.st_size),
                                        22};
     REQUIRE(after.size != before.size);
-    const auto refused = run.write("pinned", trace, "stale", &after);
+    const auto refused = run.write("pinned", trace.str(), "stale", &after);
     CHECK(refused.committed == 0);
     CHECK(refused.message[0] != '\0');
 }

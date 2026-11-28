@@ -53,8 +53,9 @@ constexpr int KEYS = 4;
 
 // Events `first` to `first + rows - 1` in a trace file of their own.
 ViewFile file_of(dftu_utils_test::TestEnvironment& env, int first, int rows) {
-    return plugin_test::op_trace(env.dir() + "/f" + dstd::to_string(first),
-                                 first, rows, KEYS);
+    return plugin_test::op_trace(
+        (env.dir() / (dstd::String("f") + dstd::to_string(first))).str(), first,
+        rows, KEYS);
 }
 
 View view_of(dftu_utils_test::TestEnvironment& env, int files,

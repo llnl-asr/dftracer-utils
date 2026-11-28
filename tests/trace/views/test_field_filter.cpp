@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <doctest/doctest.h>
@@ -16,7 +17,7 @@ using namespace test_view_common;
 
 namespace {
 
-std::int64_t count_rows_in_phase(dstd::CStringView gz, Phase ph,
+std::int64_t count_rows_in_phase(dstd::PathView gz, Phase ph,
                                  dstd::StringView q) {
     return run(view_of(gz).phase(ph).duql(q).collect()).num_rows();
 }
@@ -27,7 +28,7 @@ struct QueryRows {
 };
 
 template <std::size_t N>
-void check_event_rows(dstd::CStringView gz, const QueryRows (&expected)[N]) {
+void check_event_rows(dstd::PathView gz, const QueryRows (&expected)[N]) {
     for (const auto& row : expected) {
         CAPTURE(row.query);
         CHECK(count_rows_in_phase(gz, Phase::Events, row.query) == row.rows);
@@ -41,7 +42,7 @@ TEST_SUITE("View unified F filter") {
         const auto& s = shared_trace();
         StringSink sink;
         auto stats = dftu_utils_test::ok(
-            View::from_file(dstd::String(s.gz), dstd::String(s.idx))
+            View::from_file(dstd::Path(s.gz), s.idx)
                 .filter(dataframe::field::F("cat") == "POSIX")
                 .sink_json(sink)
                 .get());
@@ -57,11 +58,10 @@ TEST_SUITE("View unified F filter") {
         const auto& s = shared_trace();
         StringSink sink;
         // POSIX dur is 10..39, STDIO dur is 20..39; dur >= 30 keeps a subset.
-        dftu_utils_test::ok(
-            View::from_file(dstd::String(s.gz), dstd::String(s.idx))
-                .filter(dataframe::field::F("dur") >= 30)
-                .sink_json(sink)
-                .get());
+        dftu_utils_test::ok(View::from_file(dstd::Path(s.gz), s.idx)
+                                .filter(dataframe::field::F("dur") >= 30)
+                                .sink_json(sink)
+                                .get());
         CHECK(sink.lines().size() > 0);
         CHECK(sink.lines().size() < 50);
     }
@@ -71,7 +71,7 @@ TEST_SUITE("View unified F filter") {
         // fields, and aggregated records hold only args.dur, which `dur`
         // reads for them. Pruning must answer as a full scan does.
         TestEnvironment env(10);
-        const dstd::String plain = env.dir() + "/shadow.pfw";
+        const dstd::Path plain = env.dir() / "shadow.pfw";
         {
             dftu_utils_test::FileOut out(plain);
             for (int i = 0; i < 4000; ++i)
@@ -84,7 +84,7 @@ TEST_SUITE("View unified F filter") {
                     << 1000 + i * 100 << R"(,"ph":3,"args":{"dur":)" << i % 100
                     << R"(,"dft_cnt":2}})" << "\n";
         }
-        const dstd::String gz = gzip_and_index(plain, 16 * 1024);
+        const dstd::Path gz = gzip_and_index(plain, 16 * 1024);
         auto count = [&](Phase ph, dstd::StringView q) {
             return count_rows_in_phase(gz, ph, q);
         };
@@ -100,7 +100,7 @@ TEST_SUITE("View unified F filter") {
         // those of a scan: the evaluator compares ints and doubles as numbers
         // and never equates a string with a number.
         TestEnvironment env(10);
-        const dstd::String plain = env.dir() + "/typed.pfw";
+        const dstd::Path plain = env.dir() / "typed.pfw";
         {
             dftu_utils_test::FileOut out(plain);
             const auto rec = [&](int i, dstd::StringView size) {
@@ -114,7 +114,7 @@ TEST_SUITE("View unified F filter") {
             for (int i = 6000; i < 9000; ++i)
                 rec(i, i % 2 == 0 ? "\"5\"" : "\"7\"");
         }
-        const dstd::String gz = gzip_and_index(plain, 16 * 1024);
+        const dstd::Path gz = gzip_and_index(plain, 16 * 1024);
         const QueryRows expected[] = {
             {"args.size == 5", 3000},
             {"args.size == 5.0", 3000},
@@ -138,7 +138,7 @@ TEST_SUITE("View unified F filter") {
     TEST_CASE("a zone keeps the real value of a small double") {
         // A chunk of doubles near 1e-7 must not be pruned as if they were 0.
         TestEnvironment env(10);
-        const dstd::String plain = env.dir() + "/small.pfw";
+        const dstd::Path plain = env.dir() / "small.pfw";
         {
             dftu_utils_test::FileOut out(plain);
             const auto rec = [&](int i, dstd::StringView lat) {
@@ -151,7 +151,7 @@ TEST_SUITE("View unified F filter") {
             for (int i = 3000; i < 6000; ++i)
                 rec(i, i % 2 == 0 ? "5.0" : "6.5");
         }
-        const dstd::String gz = gzip_and_index(plain, 16 * 1024);
+        const dstd::Path gz = gzip_and_index(plain, 16 * 1024);
         const QueryRows expected[] = {
             {"args.lat > 1.5e-7", 5000}, {"args.lat >= 3e-7", 4000},
             {"args.lat < 1.5e-7", 1000}, {"args.lat < 1e-7", 0},
@@ -163,7 +163,7 @@ TEST_SUITE("View unified F filter") {
     TEST_CASE("a zone over ints and doubles prunes by exact numbers") {
         // Chunk A holds ints, chunk B ints and doubles in one path.
         TestEnvironment env(10);
-        const dstd::String plain = env.dir() + "/mixed_num.pfw";
+        const dstd::Path plain = env.dir() / "mixed_num.pfw";
         {
             dftu_utils_test::FileOut out(plain);
             const auto rec = [&](int i, dstd::StringView v) {
@@ -175,7 +175,7 @@ TEST_SUITE("View unified F filter") {
             for (int i = 0; i < 3000; ++i) rec(i, ints[i % 3]);
             for (int i = 3000; i < 6000; ++i) rec(i, i % 2 == 0 ? "2.5" : "7");
         }
-        const dstd::String gz = gzip_and_index(plain, 16 * 1024);
+        const dstd::Path gz = gzip_and_index(plain, 16 * 1024);
         const QueryRows expected[] = {
             {"args.v > 3.5", 1500},  {"args.v < 2.5", 2000},
             {"args.v >= 3", 2500},   {"args.v == 2.5", 1500},
@@ -194,24 +194,20 @@ TEST_SUITE("View unified F filter") {
         const auto& s = shared_trace();
 
         StringSink pos;
-        dftu_utils_test::ok(
-            View::from_file(dstd::String(s.gz), dstd::String(s.idx))
-                .filter(dataframe::field::F("dur") >= 30)
-                .sink_json(pos)
-                .get());
+        dftu_utils_test::ok(View::from_file(dstd::Path(s.gz), s.idx)
+                                .filter(dataframe::field::F("dur") >= 30)
+                                .sink_json(pos)
+                                .get());
 
         StringSink neg;
-        dftu_utils_test::ok(
-            View::from_file(dstd::String(s.gz), dstd::String(s.idx))
-                .filter(!(dataframe::field::F("dur") >= 30))
-                .sink_json(neg)
-                .get());
+        dftu_utils_test::ok(View::from_file(dstd::Path(s.gz), s.idx)
+                                .filter(!(dataframe::field::F("dur") >= 30))
+                                .sink_json(neg)
+                                .get());
 
         StringSink all;
         dftu_utils_test::ok(
-            View::from_file(dstd::String(s.gz), dstd::String(s.idx))
-                .sink_json(all)
-                .get());
+            View::from_file(dstd::Path(s.gz), s.idx).sink_json(all).get());
 
         CHECK(pos.lines().size() > 0);
         CHECK(neg.lines().size() > 0);
@@ -221,7 +217,7 @@ TEST_SUITE("View unified F filter") {
 
     TEST_CASE("non-pushable F predicate is an error kept at filter") {
         const auto& s = shared_trace();
-        View base = View::from_file(dstd::String(s.gz), dstd::String(s.idx));
+        View base = View::from_file(dstd::Path(s.gz), s.idx);
         const View refused = base.filter(
             (dataframe::field::F("dur") + dataframe::field::F("ts")) > 3);
         dftu_utils_test::expect_error(

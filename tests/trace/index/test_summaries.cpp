@@ -26,7 +26,7 @@ constexpr int EVENTS = 240;
 
 // `size` rises with the event number and `m` repeats in runs of ten, so each
 // gzip member holds its own range of `size` and its own few values of `m`.
-dstd::String write_trace(dstd::CStringView dir) {
+dstd::Path write_trace(dstd::PathView dir) {
     dstd::String body = "[\n";
     for (int i = 0; i < EVENTS; ++i) {
         dstd::fmt_append<
@@ -36,9 +36,9 @@ dstd::String write_trace(dstd::CStringView dir) {
                       i / 10);
     }
     body += "]\n";
-    const auto plain = dstd::String(dir) + "/summaries.pfw";
+    const auto plain = dir / "summaries.pfw";
     dstd::fs::write_file(dstd::PathView(plain), body).discard();
-    const auto gz = plain + ".gz";
+    const auto gz = dftu_utils_test::with_suffix(plain, ".gz");
     REQUIRE(
         dftu_utils_test::compress_file_to_gzip_multimember(plain, gz, 1024));
     dstd::fs::remove(plain).discard();
@@ -46,22 +46,22 @@ dstd::String write_trace(dstd::CStringView dir) {
 }
 
 trace::index::IndexerOptions options(
-    dstd::CStringView index_dir,
+    dstd::PathView index_dir,
     dstd::Vector<trace::index::SummaryChoice> summaries = {}) {
     trace::index::IndexerOptions o;
-    o.index_dir = index_dir;
+    o.index_dir = dstd::Path(index_dir);
     o.summaries = std::move(summaries);
     return o;
 }
 
-trace::index::Indexer open(dstd::CStringView trace,
+trace::index::Indexer open(dstd::PathView trace,
                            trace::index::IndexerOptions o) {
     return dftu_utils_test::ok(
         trace::index::Indexer::open({dstd::String(trace)}, std::move(o)));
 }
 
-dstd::Vector<trace::index::SummaryRow> rows_of(dstd::CStringView trace,
-                                               dstd::CStringView index_path) {
+dstd::Vector<trace::index::SummaryRow> rows_of(dstd::PathView trace,
+                                               dstd::PathView index_path) {
     const auto snapshot = dftu_utils_test::index_snapshot(index_path);
     const auto file = dftu_utils_test::require_indexed_file(snapshot, trace);
     return dftu_utils_test::index_take(
@@ -86,9 +86,10 @@ TEST_SUITE("Summaries") {
     TEST_CASE("a bad summary choice is an error that names it") {
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = write_trace(env.dir());
-        const auto idx = env.dir() + "/idx";
+        const auto idx = env.dir() / "idx";
         const auto message = [&](trace::index::IndexerOptions o) {
-            auto opened = trace::index::Indexer::open({trace}, std::move(o));
+            auto opened = trace::index::Indexer::open(
+                {dstd::String(trace.str())}, std::move(o));
             REQUIRE_FALSE(opened.has_value());
             return dstd::String(opened.error().message());
         };
@@ -114,7 +115,7 @@ TEST_SUITE("Summaries") {
     TEST_CASE("a path keeps only the summaries it is given") {
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = write_trace(env.dir());
-        const auto idx = env.dir() + "/idx";
+        const auto idx = env.dir() / "idx";
         auto ix = open(trace, options(idx, {{"args.size", {"zonemap"}},
                                             {"m", {"bloom", "zonemap"}}}));
         const auto built = dftu_utils_test::ok(ix.build());
@@ -150,8 +151,8 @@ TEST_SUITE("Summaries") {
         "not") {
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = write_trace(env.dir());
-        const auto idx = env.dir() + "/idx";
-        const dstd::Vector<dstd::String> pending{trace};
+        const auto idx = env.dir() / "idx";
+        const dstd::Vector<dstd::Path> pending{trace};
         auto a = [&] { return options(idx, {{"size", {"zonemap"}}}); };
         auto b = [&] { return options(idx, {{"size", {"bloom"}}}); };
 
@@ -178,7 +179,7 @@ TEST_SUITE("Summaries") {
     TEST_CASE("explain counts the chunks each summary skips") {
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = write_trace(env.dir());
-        const auto idx = env.dir() + "/idx";
+        const auto idx = env.dir() / "idx";
         auto ix = open(trace,
                        options(idx, {{"size", {"zonemap"}}, {"m", {"bloom"}}}));
         dftu_utils_test::ok(ix.build());
@@ -223,14 +224,14 @@ TEST_SUITE("Summaries") {
             dstd::fmt_append<
                 "{\"op\":\"r\",\"args\":{\"tag\":\"t{}\"},\"io\":{"
                 "\"off\":{}}}\n">(body, i / 10, i);
-        const auto plain = env.dir() + "/generic.jsonl";
+        const auto plain = env.dir() / "generic.jsonl";
         dstd::fs::write_file(dstd::PathView(plain), body).discard();
-        const auto gz = plain + ".gz";
+        const auto gz = dftu_utils_test::with_suffix(plain, ".gz");
         REQUIRE(
             dftu_utils_test::compress_file_to_gzip_multimember(plain, gz, 256));
-        const auto kinds = [&](dstd::StringView spelling, dstd::StringView path,
-                               dstd::StringView dir) {
-            auto o = options(env.dir() + "/" + dstd::String(dir),
+        const auto kinds = [&](dstd::StringView spelling, dstd::PathView path,
+                               dstd::PathView dir) {
+            auto o = options(env.dir() / dir,
                              {{dstd::String(spelling), {"zonemap"}}});
             o.schema = "generic";
             auto ix = open(gz, std::move(o));

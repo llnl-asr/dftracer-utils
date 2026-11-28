@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_READER_INTERNAL_STREAMS_GZIP_BYTE_STREAM_H
 
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -23,11 +24,12 @@ class GzipByteStream : public GzipStream {
 
     using GzipStream::read_async;
 
-    void initialize(dstd::StringView gz_path, std::size_t start_bytes,
+    void initialize(dstd::Path gz_path, std::size_t start_bytes,
                     std::size_t end_bytes,
                     dftracer::utils::trace::index::gzip::CheckpointIndexer
                         &indexer) override {
-        GzipStream::initialize(gz_path, start_bytes, end_bytes, indexer);
+        GzipStream::initialize(std::move(gz_path), start_bytes, end_bytes,
+                               indexer);
         current_position_ = start_bytes;
     }
 

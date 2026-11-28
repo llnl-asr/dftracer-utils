@@ -58,21 +58,23 @@ TEST_CASE("ranks split the run groups and join one output") {
     for (int i = 0; i < 6; ++i)
         write_run(root, "in" + dstd::to_string(i), 200 * (i + 1));
 
-    REQUIRE(dftu_utils_test::run_mpi(launcher, 1, binary(),
-                                     dftu_utils_test::span_of<dstd::String>(
-                                         {dstd::String(root.str()), "-o",
-                                          d.file("one.pfw.gz")})) == 0);
-    REQUIRE(dftu_utils_test::run_mpi(launcher, 3, binary(),
-                                     dftu_utils_test::span_of<dstd::String>(
-                                         {dstd::String(root.str()), "-o",
-                                          d.file("three.pfw.gz")})) == 0);
+    REQUIRE(dftu_utils_test::run_mpi(
+                launcher, 1, binary(),
+                dftu_utils_test::span_of<dstd::String>(
+                    {dftu_utils_test::cli_arg(root), "-o",
+                     dftu_utils_test::cli_arg(d.file("one.pfw.gz"))})) == 0);
+    REQUIRE(dftu_utils_test::run_mpi(
+                launcher, 3, binary(),
+                dftu_utils_test::span_of<dstd::String>(
+                    {dftu_utils_test::cli_arg(root), "-o",
+                     dftu_utils_test::cli_arg(d.file("three.pfw.gz"))})) == 0);
     const auto one = sorted_gz_lines(d.file("one.pfw.gz"));
     REQUIRE_FALSE(one.empty());
     CHECK(sorted_gz_lines(d.file("three.pfw.gz")) == one);
     for (int r = 0; r < 3; ++r)
-        CHECK_FALSE(dstd::fs::exists(
-                        d.file("three.pfw.gz." + dstd::to_string(r) + ".part"))
-                        .value());
+        CHECK_FALSE(
+            dstd::fs::exists(d.file(dstd::fmt<"three.pfw.gz.{}.part">(r)))
+                .value());
 }
 
 TEST_CASE("--shard is refused with more than one rank") {
@@ -87,6 +89,7 @@ TEST_CASE("--shard is refused with more than one rank") {
     CHECK(dftu_utils_test::run_mpi(
               launcher, 2, binary(),
               dftu_utils_test::span_of<dstd::String>(
-                  {dstd::String((d.path() / "root").str()), "-o",
-                   d.file("o.pfw.gz"), "--shard", "0/2"})) != 0);
+                  {dftu_utils_test::cli_arg(d.path() / "root"), "-o",
+                   dftu_utils_test::cli_arg(d.file("o.pfw.gz")), "--shard",
+                   "0/2"})) != 0);
 }

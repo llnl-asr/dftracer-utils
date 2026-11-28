@@ -3,6 +3,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/domains/workload/trace_gen/fake_trace_writer.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/reader/trace_reader.h>
@@ -39,11 +40,11 @@ CoroTask<dstd::Vector<dstd::String>> collect_lines(
 TEST_SUITE("trace_gen::TraceWriter") {
     TEST_CASE("writes a gzip trace that TraceReader can read back") {
         TestEnvironment env(0);
-        const dstd::String gz_path = env.dir() + "/fake.pfw.gz";
+        const dstd::Path gz_path = env.dir() / "fake.pfw.gz";
 
         constexpr int NUM_EVENTS = 8;
         {
-            auto writer = dftu_utils_test::ok(TraceWriter::open(gz_path));
+            auto writer = dftu_utils_test::ok(TraceWriter::open(gz_path.str()));
             REQUIRE(writer.write_raw("[\n"));
             emit_metadata(writer, "HH", "hh0", "node-0", "hh0");
             for (int i = 0; i < NUM_EVENTS; ++i) {
@@ -66,7 +67,7 @@ TEST_SUITE("trace_gen::TraceWriter") {
         REQUIRE(dstd::fs::exists(gz_path).value());
         CHECK(dstd::fs::file_size(gz_path).value() > 0);
 
-        TraceReader reader({.file_path = dstd::String(gz_path)});
+        TraceReader reader({.file_path = gz_path});
         CHECK_FALSE(reader.has_index());
 
         auto lines = dftu_utils_test::ok(
@@ -86,14 +87,15 @@ TEST_SUITE("trace_gen::TraceWriter") {
     TEST_CASE("open reports a file that cannot be created") {
         TestEnvironment env(0);
         CHECK_FALSE(
-            TraceWriter::open(env.dir() + "/missing_dir/x.pfw.gz").has_value());
+            TraceWriter::open((env.dir() / "missing_dir" / "x.pfw.gz").str())
+                .has_value());
     }
 
     TEST_CASE("escapes control characters in string fields") {
         TestEnvironment env(0);
-        const dstd::String gz_path = env.dir() + "/escaped.pfw.gz";
+        const dstd::Path gz_path = env.dir() / "escaped.pfw.gz";
         {
-            auto writer = dftu_utils_test::ok(TraceWriter::open(gz_path));
+            auto writer = dftu_utils_test::ok(TraceWriter::open(gz_path.str()));
             EventArgs a;
             a.id = 1;
             a.name =
@@ -105,7 +107,7 @@ TEST_SUITE("trace_gen::TraceWriter") {
             REQUIRE(writer.close());
         }
 
-        TraceReader reader({.file_path = dstd::String(gz_path)});
+        TraceReader reader({.file_path = gz_path});
         auto lines = dftu_utils_test::ok(
             collect_lines(dftu_utils_test::ok_items(reader.read_lines()))
                 .get());

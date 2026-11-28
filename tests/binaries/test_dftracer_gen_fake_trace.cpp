@@ -3,6 +3,7 @@
 #include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -50,11 +51,11 @@ int run_small(dstd::StringView binary, dstd::StringView out_dir,
 
 // A minimal run into `<env dir>/output`, which must end with 0. Returns the
 // output folder.
-dstd::String run_small_checked(dstd::StringView binary,
-                               const dftu_utils_test::TestEnvironment& env,
-                               dstd::StringView processes) {
-    dstd::String out_dir = env.dir() + "/output";
-    int rc = run_small(binary, out_dir, processes);
+dstd::Path run_small_checked(dstd::StringView binary,
+                             const dftu_utils_test::TestEnvironment& env,
+                             dstd::StringView processes) {
+    dstd::Path out_dir = env.dir() / "output";
+    int rc = run_small(binary, out_dir.str(), processes);
     CHECK(rc == 0);
     return out_dir;
 }
@@ -85,9 +86,9 @@ TEST_SUITE("DFTracerGenFakeTrace") {
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        dstd::String out_dir = run_small_checked(binary, env, "1");
+        dstd::Path out_dir = run_small_checked(binary, env, "1");
 
-        dstd::String rank0 = out_dir + "/rank_0.pfw.gz";
+        dstd::Path rank0 = out_dir / "rank_0.pfw.gz";
         REQUIRE(dstd::fs::exists(rank0).value());
         CHECK(dstd::fs::file_size(rank0).value() > 0);
     }
@@ -99,11 +100,11 @@ TEST_SUITE("DFTracerGenFakeTrace") {
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        dstd::String out_dir = run_small_checked(binary, env, "3");
+        dstd::Path out_dir = run_small_checked(binary, env, "3");
 
         for (int rank = 0; rank < 3; ++rank) {
-            dstd::String path =
-                out_dir + "/rank_" + dstd::to_string(rank) + ".pfw.gz";
+            dstd::Path path = out_dir / (dstd::String("rank_") +
+                                         dstd::to_string(rank) + ".pfw.gz");
             CHECK(dstd::fs::exists(path).value());
             CHECK(dstd::fs::file_size(path).value() > 0);
         }
@@ -116,9 +117,9 @@ TEST_SUITE("DFTracerGenFakeTrace") {
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        dstd::String out_dir = run_small_checked(binary, env, "1");
+        dstd::Path out_dir = run_small_checked(binary, env, "1");
 
-        dstd::String rank0 = out_dir + "/rank_0.pfw.gz";
+        dstd::Path rank0 = out_dir / "rank_0.pfw.gz";
         REQUIRE(dstd::fs::exists(rank0).value());
 
         // First line is the opening JSON array bracket.
@@ -134,8 +135,8 @@ TEST_SUITE("DFTracerGenFakeTrace") {
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        dstd::String out1 = env.dir() + "/run1";
-        dstd::String out2 = env.dir() + "/run2";
+        dstd::Path out1 = env.dir() / "run1";
+        dstd::Path out2 = env.dir() / "run2";
 
         dstd::Vector<dstd::String> common_args = {"--num-processes",
                                                   "1",
@@ -151,17 +152,17 @@ TEST_SUITE("DFTracerGenFakeTrace") {
                                                   "42"};
 
         auto args1 = common_args;
-        args1.insert(args1.begin(), {"-o", out1});
+        args1.insert(args1.begin(), {"-o", dstd::String(out1.str())});
         int rc1 = dftu_utils_test::run_tool(binary, args1);
         CHECK(rc1 == 0);
 
         auto args2 = common_args;
-        args2.insert(args2.begin(), {"-o", out2});
+        args2.insert(args2.begin(), {"-o", dstd::String(out2.str())});
         int rc2 = dftu_utils_test::run_tool(binary, args2);
         CHECK(rc2 == 0);
 
-        dstd::String f1 = out1 + "/rank_0.pfw.gz";
-        dstd::String f2 = out2 + "/rank_0.pfw.gz";
+        dstd::Path f1 = out1 / "rank_0.pfw.gz";
+        dstd::Path f2 = out2 / "rank_0.pfw.gz";
         REQUIRE(dstd::fs::exists(f1).value());
         REQUIRE(dstd::fs::exists(f2).value());
 
@@ -177,9 +178,9 @@ TEST_SUITE("DFTracerGenFakeTrace") {
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        dstd::String out_dir = env.dir() + "/output";
+        dstd::Path out_dir = env.dir() / "output";
         // Use minimal parameters to keep the test fast.
-        int rc = run_small(binary, out_dir, "1", {"--verify"});
+        int rc = run_small(binary, out_dir.str(), "1", {"--verify"});
         CHECK(rc == 0);
     }
 

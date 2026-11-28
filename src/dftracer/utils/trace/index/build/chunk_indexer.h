@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -251,8 +252,8 @@ struct ChunkIndexState {
 };
 
 struct ChunkIndexerInput {
-    dstd::String file_path;
-    dstd::String index_path;
+    dstd::Path file_path;
+    dstd::Path index_path;
     std::size_t checkpoint_size = 0;
     std::uint64_t checkpoint_idx = 0;
     std::size_t start_byte = 0;
@@ -260,13 +261,13 @@ struct ChunkIndexerInput {
     ChunkIndexerConfig config;
     std::size_t batch_size = 4 * 1024 * 1024;
 
-    ChunkIndexerInput& with_file_path(dstd::StringView path) {
-        file_path = path;
+    ChunkIndexerInput& with_file_path(dstd::Path path) {
+        file_path = std::move(path);
         return *this;
     }
 
-    ChunkIndexerInput& with_index_path(dstd::StringView path) {
-        index_path = path;
+    ChunkIndexerInput& with_index_path(dstd::Path path) {
+        index_path = std::move(path);
         return *this;
     }
 

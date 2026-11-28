@@ -23,8 +23,7 @@ namespace dftracer::utils::domains::server::viz_test {
 
 /// An index over the trace files of `dir`, kept in `dir/idx`, ready to serve.
 inline dstd::UniquePtr<TraceIndex> index_over(const dstd::Path& dir) {
-    auto index = dstd::make_unique<TraceIndex>(
-        dstd::String(dir.str()), dstd::String((dir / "idx").str()));
+    auto index = dstd::make_unique<TraceIndex>(dir, dir / "idx");
     Runtime rt(4);
     auto task = coro::with_scope(
         [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {

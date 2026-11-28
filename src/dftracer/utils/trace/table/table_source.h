@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -16,8 +17,8 @@ namespace dftracer::utils::trace::table {
 
 /// One input file of a view, with the index root that serves it.
 struct TableInput {
-    dstd::String path;
-    dstd::String index_path;  ///< empty for none
+    dstd::Path path;
+    dstd::Path index_path;  ///< empty for none
 };
 
 /// What the table reads of this process have done, for tests and tuning.
@@ -66,7 +67,7 @@ open_table_inputs(dstd::Span<const TableInput> inputs);
 /// claims dftu.table but is malformed. Reads the first line of each file, in
 /// parallel.
 dstd::Result<dstd::Vector<std::uint8_t>> table_flags(
-    dstd::Span<const dstd::StringView> paths);
+    dstd::Span<const dstd::PathView> paths);
 
 /// A flag per file of `paths`, 1 for each table file when `paths` also holds a
 /// file that is not a table, else all 0: a folder may hold traces and the
@@ -75,14 +76,14 @@ dstd::Result<dstd::Vector<std::uint8_t>> table_flags(
 /// line 1 that claims dftu.table but is malformed is an error. Reads the first
 /// line of each file, in parallel.
 dstd::Result<dstd::Vector<std::uint8_t>> tables_among_traces(
-    dstd::Span<const dstd::StringView> paths);
+    dstd::Span<const dstd::PathView> paths);
 
 /// The args object (JSON text) of the header record of each file of a source
 /// made by @ref open_table_inputs, in read order; empty for any other source.
 dstd::Vector<dstd::String> table_headers(const dataframe::Source& source);
 
 /// The paths of those files, in the same order.
-dstd::Vector<dstd::String> table_paths(const dataframe::Source& source);
+dstd::Vector<dstd::Path> table_paths(const dataframe::Source& source);
 
 }  // namespace dftracer::utils::trace::table
 

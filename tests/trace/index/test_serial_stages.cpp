@@ -46,9 +46,8 @@ constexpr std::size_t WORKERS = 8;
 constexpr int VIEW_FILES = 12;
 constexpr std::size_t VIEW_WORKERS = 4;
 
-void write_sized_file(dstd::CStringView path, std::size_t bytes) {
-    dstd::fs::write_file(dstd::PathView(path), dstd::String(bytes, 'x'))
-        .discard();
+void write_sized_file(dstd::PathView path, std::size_t bytes) {
+    dstd::fs::write_file(path, dstd::String(bytes, 'x')).discard();
 }
 
 runtime::fs::FindOptions input_options(bool with_stat) {
@@ -59,14 +58,14 @@ runtime::fs::FindOptions input_options(bool with_stat) {
     return options;
 }
 
-dstd::Vector<runtime::fs::FoundFile> scan_dir(dstd::StringView dir) {
+dstd::Vector<runtime::fs::FoundFile> scan_dir(dstd::PathView dir) {
     dstd::Vector<runtime::fs::FoundFile> entries;
     Runtime rt(4);
     auto task =
         coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
             runtime::fs::FindOptions options = input_options(true);
-            auto found = co_await runtime::fs::find_all(
-                scope, dstd::PathView(dir), std::move(options));
+            auto found =
+                co_await runtime::fs::find_all(scope, dir, std::move(options));
             REQUIRE(found.has_value());
             entries = std::move(*found);
         });
@@ -78,37 +77,35 @@ dstd::Vector<runtime::fs::FoundFile> scan_dir(dstd::StringView dir) {
 // The scan as the CLIs run it, from a coroutine that get() drives on the main
 // thread.
 coro::CoroTask<dstd::Vector<runtime::fs::FoundFile>> cli_scan_task(
-    dstd::String dir) {
-    auto found = runtime::fs::find_all_on_pool(WORKERS, 2, dstd::PathView(dir),
-                                               input_options(true));
+    dstd::Path dir) {
+    auto found =
+        runtime::fs::find_all_on_pool(WORKERS, 2, dir, input_options(true));
     REQUIRE(found.has_value());
     co_return std::move(*found);
 }
 
-dstd::Vector<runtime::fs::FoundFile> cli_scan(dstd::StringView dir) {
-    return dftu_utils_test::ok(cli_scan_task(dstd::String(dir)).get());
+dstd::Vector<runtime::fs::FoundFile> cli_scan(dstd::PathView dir) {
+    return dftu_utils_test::ok(cli_scan_task(dstd::Path(dir)).get());
 }
 
-dstd::Vector<dstd::String> write_view_traces(dstd::CStringView dir, int count) {
-    dstd::Vector<dstd::String> files;
+dstd::Vector<dstd::Path> write_view_traces(dstd::PathView dir, int count) {
+    dstd::Vector<dstd::Path> files;
     for (int i = 0; i < count; ++i) files.push_back(write_small_trace(dir, i));
     return files;
 }
 
-dstd::String write_corrupt_trace(dstd::CStringView dir, int n) {
-    const auto path = dstd::String(dir) + dstd::fmt<"/t{:04}.pfw.gz">(n);
-    dstd::fs::write_file(dstd::PathView(path), dstd::String(4096, 'x'))
-        .discard();
+dstd::Path write_corrupt_trace(dstd::PathView dir, int n) {
+    const dstd::Path path = dir / dstd::fmt<"t{:04}.pfw.gz">(n);
+    dstd::fs::write_file(path, dstd::String(4096, 'x')).discard();
     return path;
 }
 
-dstd::String view_index_root(dstd::CStringView file,
-                             dstd::CStringView index_dir) {
-    return dstd::String(trace::internal::determine_index_path(file, index_dir));
+dstd::Path view_index_root(dstd::PathView file, dstd::PathView index_dir) {
+    return trace::internal::determine_index_path(file, index_dir);
 }
 
-dstd::Result<void> cold_count(dstd::Span<const dstd::String> files,
-                              dstd::CStringView index_dir) {
+dstd::Result<void> cold_count(dstd::Span<const dstd::Path> files,
+                              dstd::PathView index_dir) {
     dstd::Vector<trace::views::ViewFile> view_files;
     for (const auto& f : files) {
         trace::views::ViewFile vf;
@@ -132,7 +129,7 @@ struct ViewRun {
     }
 
     dftu_utils_test::TestEnvironment env;
-    dstd::Vector<dstd::String> files;
+    dstd::Vector<dstd::Path> files;
 };
 
 ViewRun& view_run() {
@@ -145,27 +142,30 @@ ViewRun& view_run() {
 TEST_SUITE("SerialStages") {
     TEST_CASE("a directory scan stats its files in parallel batches") {
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::String dir = env.dir() + "/scan";
-        REQUIRE(dstd::fs::create_directories(dir + "/sub").has_value());
+        const dstd::Path dir = env.dir() / "scan";
+        REQUIRE(dstd::fs::create_directories(dir / "sub").has_value());
         for (int i = 0; i < SCAN_FILES; ++i)
-            write_sized_file(dir + "/f" + dstd::to_string(i) + ".pfw.gz",
-                             static_cast<std::size_t>(i) * 7 + 1);
+            write_sized_file(
+                dir / (dstd::String("f") + dstd::to_string(i) + ".pfw.gz"),
+                static_cast<std::size_t>(i) * 7 + 1);
         for (int i = 0; i < NESTED_FILES; ++i)
-            write_sized_file(dir + "/sub/n" + dstd::to_string(i) + ".pfw.gz",
-                             static_cast<std::size_t>(i) + 100);
-        write_sized_file(dir + "/skip.txt", 5);
+            write_sized_file(
+                dir / "sub" /
+                    (dstd::String("n") + dstd::to_string(i) + ".pfw.gz"),
+                static_cast<std::size_t>(i) + 100);
+        write_sized_file(dir / "skip.txt", 5);
 
         dstd::Vector<dstd::String> expected;
         for (const auto& e : dftu_utils_test::list_dir(dir))
             if ((e.kind == dstd::fs::FileKind::File) &&
                 e.path.view().extension() == ".gz")
                 expected.push_back(dstd::String(e.path.str()));
-        for (const auto& e : dftu_utils_test::list_dir(dir + "/sub"))
+        for (const auto& e : dftu_utils_test::list_dir(dir / "sub"))
             expected.push_back(dstd::String(e.path.str()));
         std::sort(expected.begin(), expected.end());
 
         const auto before = runtime::fs::stat_batch_count();
-        const auto entries = scan_dir(dir);
+        const auto entries = scan_dir(dir.str());
         const auto batches = runtime::fs::stat_batch_count() - before;
 
         REQUIRE(entries.size() == expected.size());
@@ -181,18 +181,18 @@ TEST_SUITE("SerialStages") {
 
     TEST_CASE("a CLI scan stats its files on the pool, not the main thread") {
         dftu_utils_test::TestEnvironment env(10);
-        const dstd::String dir = env.dir() + "/cli_scan";
-        REQUIRE(dstd::fs::create_directories(dir + "/a").has_value());
-        REQUIRE(dstd::fs::create_directories(dir + "/b").has_value());
+        const dstd::Path dir = env.dir() / "cli_scan";
+        REQUIRE(dstd::fs::create_directories(dir / "a").has_value());
+        REQUIRE(dstd::fs::create_directories(dir / "b").has_value());
         for (int i = 0; i < SCAN_FILES; ++i)
-            write_sized_file(dir + (i % 2 ? "/a/f" : "/b/f") +
-                                 dstd::to_string(i) + ".pfw.gz",
-                             static_cast<std::size_t>(i) + 1);
+            write_sized_file(
+                dir / (i % 2 ? "a" : "b") / dstd::fmt<"f{}.pfw.gz">(i),
+                static_cast<std::size_t>(i) + 1);
 
         runtime::fs::reset_stat_threads();
         // A CLI drives its run coroutine with get() on the main thread, with
         // no executor running there but the main run loop.
-        const auto entries = cli_scan(dir);
+        const auto entries = cli_scan(dir.str());
 
         CHECK(entries.size() == SCAN_FILES);
         CHECK(runtime::fs::stat_thread_count() >= 1);
@@ -203,7 +203,7 @@ TEST_SUITE("SerialStages") {
         const auto& run = view_run();
         auto files = run.files;
         files.push_back(write_corrupt_trace(run.env.dir(), VIEW_FILES));
-        const auto index_dir = run.env.dir() + "/failed";
+        const auto index_dir = run.env.dir() / "failed";
         configure_default_runtime({.threads = 2, .eager = true});
         cold_count(files, index_dir).discard();
 

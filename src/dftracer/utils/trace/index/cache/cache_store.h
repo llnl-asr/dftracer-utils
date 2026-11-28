@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -38,9 +39,9 @@ class CacheStore {
     /// Kept open for the life of the process. ReadWrite creates the folder.
     /// Null when the store cannot be opened or, for ReadOnly, the folder holds
     /// none. Never throws.
-    static dstd::SharedPtr<CacheStore> open(dstd::StringView path, Mode mode);
+    static dstd::SharedPtr<CacheStore> open(dstd::PathView path, Mode mode);
 
-    static bool exists(dstd::StringView path);
+    static bool exists(dstd::PathView path);
 
     bool writable() const noexcept { return writable_; }
 

@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <dftracer/utils/trace/index/build/resolve_and_build.h>
@@ -81,29 +82,23 @@ dstd::Vector<dstd::StringView> split_lines(dstd::StringView text) {
 }
 
 /// The `input` path a line declares, or an empty view when it declares none.
-bool is_trace_input(dstd::StringView path) {
+bool is_trace_input(dstd::PathView input) {
+    const dstd::StringView path = input.str();
     if (path.ends_with(".pfw") || path.ends_with(".pfw.gz") ||
         path.ends_with(".jsonl") || path.ends_with(".ndjson") ||
         path.ends_with(".trace"))
         return true;
-    const auto is_dir = dstd::fs::is_directory(dstd::PathView(path));
+    const auto is_dir = dstd::fs::is_directory(input);
     return is_dir.has_value() && *is_dir;
 }
 
-dstd::String absolute_from(dstd::StringView base_dir, dstd::StringView path) {
-    dstd::String joined;
-    if (path.starts_with('/')) {
-        joined.assign(path.data(), path.size());
-    } else {
-        joined.assign(base_dir.data(), base_dir.size());
-        joined += '/';
-        joined.append(path.data(), path.size());
-    }
+dstd::Path absolute_from(dstd::PathView base_dir, dstd::StringView path) {
+    dstd::Path joined = base_dir / path;
     // `..` and `.` resolved: the trace reader stats this path itself and does
     // not normalize it.
-    auto absolute = dstd::fs::weakly_canonical(dstd::PathView(joined));
+    auto absolute = dstd::fs::weakly_canonical(joined);
     if (!absolute) return joined;
-    return dstd::String(absolute->str());
+    return std::move(*absolute);
 }
 
 /// The columns a plugin-format query asks for: `select a, b`, the one stage a
@@ -213,9 +208,10 @@ dstd::String table_text(const dataframe::DataFrame& table) {
 }
 
 dstd::Expected<GoldenFile, dstd::Error> parse_golden_file(
-    dstd::StringView text, dstd::StringView path) {
+    dstd::StringView text, dstd::PathView file_path) {
+    const dstd::StringView path = file_path.str();
     GoldenFile file;
-    file.path.assign(path.data(), path.size());
+    file.path = dstd::Path(path);
     dstd::String lead;
     dstd::String input;
     const dstd::Vector<dstd::StringView> lines = split_lines(text);
@@ -324,25 +320,26 @@ dstd::String render_golden_file(const GoldenFile& file,
 }
 
 dstd::Result<dstd::String> run_golden_query(
-    const GoldenBlock& block, dstd::StringView base_dir,
-    dstd::StringView index_dir, const plugins::host::Plugins* folds) {
-    const dstd::String input = absolute_from(base_dir, block.input);
-    const dstd::String index_root(index_dir);
+    const GoldenBlock& block, dstd::PathView base_dir, dstd::PathView index_dir,
+    const plugins::host::Plugins* folds) {
+    const dstd::Path input = absolute_from(base_dir, block.input);
+    const dstd::Path index_root(index_dir);
     const dstd::String query(block.query);
-    const bool trace_input = is_trace_input(dstd::StringView(input));
+    const bool trace_input = is_trace_input(input);
     if (trace_input) {
         return run_on_pool(
             "dftracer_plugin golden", RuntimeArgs{},
             [input, index_root, query, folds](
                 coro::Scope&) -> coro::CoroTask<dstd::Result<dstd::String>> {
-                auto fresh = co_await trace::index::build::ensure_index_fresh(
-                    dstd::String(), input, index_root);
+                auto freshening = trace::index::build::ensure_index_fresh(
+                    dstd::Path(), input, index_root);
+                auto fresh = co_await freshening;
                 if (!fresh.has_value()) co_return fresh.error();
                 // The view reads the index this run built, not the default
                 // `.dftindex` beside the user's trace, so it builds none there.
-                const dstd::String index_path =
+                const dstd::Path index_path =
                     trace::internal::determine_index_path(input, index_root);
-                auto is_dir = dstd::fs::is_directory(dstd::PathView(input));
+                auto is_dir = dstd::fs::is_directory(input);
                 if (!is_dir.has_value()) co_return is_dir.error();
                 const bool directory_input = *is_dir;
                 trace::views::View view;
@@ -371,8 +368,7 @@ dstd::Result<dstd::String> run_golden_query(
         "dftracer_plugin golden", RuntimeArgs{},
         [input, names = std::move(names)](
             coro::Scope&) -> coro::CoroTask<dstd::Result<dstd::String>> {
-            dataframe::LazyFrame frame =
-                dataframe::LazyFrame::scan_file(dstd::StringView(input));
+            dataframe::LazyFrame frame = dataframe::LazyFrame::scan_file(input);
             frame = frame.select(std::move(names));
             auto collected = co_await frame.collect();
             if (!collected.has_value()) co_return collected.error();
@@ -414,9 +410,8 @@ dstd::String sorted_rows(dstd::StringView actual) {
 }  // namespace
 
 dstd::Result<GoldenFileOutcome> run_golden_file(
-    const GoldenFile& file, dstd::StringView base_dir,
-    dstd::StringView index_dir, bool record,
-    const plugins::host::Plugins* folds) {
+    const GoldenFile& file, dstd::PathView base_dir, dstd::PathView index_dir,
+    bool record, const plugins::host::Plugins* folds) {
     GoldenFileOutcome out;
     out.path = file.path;
     dstd::Vector<dstd::String> actuals;
@@ -456,31 +451,29 @@ dstd::Result<GoldenFileOutcome> run_golden_file(
     }
     if (record) {
         const dstd::String text = render_golden_file(file, actuals);
-        auto written = dstd::fs::write_file(dstd::PathView(file.path), text);
+        auto written = dstd::fs::write_file(file.path, text);
         if (!written) return written.error();
     }
     return out;
 }
 
-dstd::Result<dstd::Vector<dstd::String>> golden_test_files(
-    dstd::StringView dir) {
-    dstd::Vector<dstd::String> files;
-    auto exists = dstd::fs::exists(dstd::PathView(dir));
+dstd::Result<dstd::Vector<dstd::Path>> golden_test_files(dstd::PathView dir) {
+    dstd::Vector<dstd::Path> files;
+    auto exists = dstd::fs::exists(dir);
     if (!exists.has_value()) return exists.error();
     if (!*exists)
         return dstd::Error::from_format<"no such golden-test folder: {}">(
-            common::ErrorCode::NotFound, dir);
-    auto walked =
-        dstd::fs::walk(dstd::PathView(dir),
-                       [&files](dstd::PathView path, dstd::fs::FileKind kind) {
-                           if (kind != dstd::fs::FileKind::File)
-                               return dstd::fs::WalkAction::Continue;
-                           const dstd::StringView leaf = path.str();
-                           if (!leaf.ends_with(TEST_SUFFIX))
-                               return dstd::fs::WalkAction::Continue;
-                           files.emplace_back(leaf.data(), leaf.size());
-                           return dstd::fs::WalkAction::Continue;
-                       });
+            common::ErrorCode::NotFound, dir.str());
+    auto walked = dstd::fs::walk(
+        dir, [&files](dstd::PathView path, dstd::fs::FileKind kind) {
+            if (kind != dstd::fs::FileKind::File)
+                return dstd::fs::WalkAction::Continue;
+            const dstd::StringView leaf = path.str();
+            if (!leaf.ends_with(TEST_SUFFIX))
+                return dstd::fs::WalkAction::Continue;
+            files.emplace_back(leaf);
+            return dstd::fs::WalkAction::Continue;
+        });
     if (!walked.has_value()) return walked.error();
     std::sort(files.begin(), files.end());
     return files;

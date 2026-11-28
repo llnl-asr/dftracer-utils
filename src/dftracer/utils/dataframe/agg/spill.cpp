@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/spill.h>  // spill::Dir
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -105,10 +106,10 @@ class LiveSource : public GroupSource {
 struct AggSpiller::Impl {
     std::uint64_t budget = 0;
     dstd::Vector<dstd::SharedPtr<spill::Dir>> dirs;
-    dstd::Vector<dstd::String> runs;
+    dstd::Vector<dstd::Path> runs;
     int next_id = 0;
 
-    dstd::Result<dstd::String> new_run_path() {
+    dstd::Result<dstd::Path> new_run_path() {
         if (dirs.empty()) {
             auto dir = spill::Dir::create();
             if (!dir) return dir.error();
@@ -176,7 +177,7 @@ dstd::Result<DataFrame> AggSpiller::drain(
 
     dstd::Vector<dstd::UniquePtr<GroupSource>> sources;
     sources.reserve(impl_->runs.size() + 1);
-    for (const dstd::String& path : impl_->runs) {
+    for (const dstd::Path& path : impl_->runs) {
         auto source = RunSource::open(path);
         if (!source) return source.error();
         sources.push_back(std::move(*source));

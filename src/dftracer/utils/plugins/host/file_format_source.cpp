@@ -20,7 +20,9 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -127,8 +129,8 @@ enum class ChunkChoice : std::uint8_t { Indexed, Given };
 class FormatSource final : public dataframe::FormatFileSource,
                            public std::enable_shared_from_this<FormatSource> {
    public:
-    FormatSource(dstd::SharedPtr<FormatFile> file, dstd::String path,
-                 dstd::String index_dir)
+    FormatSource(dstd::SharedPtr<FormatFile> file, dstd::Path path,
+                 dstd::Path index_dir)
         : file_(std::move(file)),
           path_(std::move(path)),
           index_dir_(std::move(index_dir)) {}
@@ -152,7 +154,7 @@ class FormatSource final : public dataframe::FormatFileSource,
     dstd::StringView format_name() const override {
         return file_->handle->name;
     }
-    dstd::StringView path() const override { return path_; }
+    dstd::PathView path() const override { return path_; }
     std::uint64_t chunk_count() const override { return file_->chunks; }
     dstd::Span<const std::uint64_t> chunk_tokens() const override {
         return file_->tokens;
@@ -181,8 +183,8 @@ class FormatSource final : public dataframe::FormatFileSource,
         const dataframe::ScanRequest& req) const;
 
     dstd::SharedPtr<FormatFile> file_;
-    dstd::String path_;
-    dstd::String index_dir_;
+    dstd::Path path_;
+    dstd::Path index_dir_;
     ChunkChoice choice_ = ChunkChoice::Indexed;
     dstd::Vector<std::uint64_t> given_;
 };
@@ -301,18 +303,18 @@ class VtableFormat final : public dataframe::FileFormatFactory {
     }
 
     int probe(const std::uint8_t* head, std::uint64_t n,
-              dstd::StringView path) const override {
-        const dstd::String path_str(path);
-        return handle_->vt.probe(handle_->self, head, n, path_str.c_str());
+              dstd::PathView path) const override {
+        const dstd::internal::PathCString text(path.str());
+        return handle_->vt.probe(handle_->self, head, n, text.c_str());
     }
 
     dstd::Result<dstd::SharedPtr<const dataframe::FormatFileSource>> open(
-        dstd::StringView path, dstd::StringView index_dir) override {
-        const dstd::String path_str(path);
+        dstd::PathView path, dstd::PathView index_dir) override {
+        const dstd::internal::PathCString text(path.str());
         void* file = nullptr;
         plugins::AbiContext ctx({}, handle_->name);
         dftu_status status =
-            handle_->vt.open(ctx.get(), handle_->self, path_str.c_str(), &file);
+            handle_->vt.open(ctx.get(), handle_->self, text.c_str(), &file);
         if (status < 0) return plugin_error(ctx, status, "file format open");
         if (!file)
             return dstd::Error::from_format<
@@ -377,9 +379,8 @@ class VtableFormat final : public dataframe::FileFormatFactory {
         auto opened = dstd::make_shared<FormatFile>(
             handle_, file, chunks, std::move(schema), std::move(tokens));
         return dstd::SharedPtr<const dataframe::FormatFileSource>(
-            dstd::make_shared<FormatSource>(std::move(opened),
-                                            dstd::String(path),
-                                            dstd::String(index_dir)));
+            dstd::make_shared<FormatSource>(std::move(opened), dstd::Path(path),
+                                            dstd::Path(index_dir)));
     }
 
    private:

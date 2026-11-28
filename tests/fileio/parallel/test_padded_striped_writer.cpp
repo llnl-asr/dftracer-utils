@@ -46,7 +46,7 @@ constexpr std::size_t STRIPE = 1 * 1024 * 1024;  // 1 MB stripe for the test
 
 /// Runs @p writes in the scope of the run, on a padded striped writer of
 /// @p workers workers.
-int run_padded(dstd::StringView path, std::size_t workers,
+int run_padded(dstd::PathView path, std::size_t workers,
                dstd::Span<const Write> writes, dstd::StringView name) {
     return run_writes([] { return make_padded_striped_writer(STRIPE); }, path,
                       {.workers = workers, .gzip = true, .scoped = true},
@@ -87,7 +87,7 @@ void check_lands(dstd::CStringView path, dstd::StringView payload) {
 }  // namespace
 
 TEST_CASE("PaddedStripedWriter - gzip -t passes and payload round-trips") {
-    dstd::String path = tmp_path("test_padded_basic.json.gz");
+    dstd::Path path = tmp_path("test_padded_basic.json.gz");
     std::remove(path.c_str());
 
     dstd::String hdr_payload = "HDR\n";
@@ -129,7 +129,7 @@ TEST_CASE("PaddedStripedWriter - gzip -t passes and payload round-trips") {
 // and joins that scope before it calls close(). A packer started in that scope
 // could only end in close(), so the join never returned.
 TEST_CASE("PaddedStripedWriter - the caller's scope joins before close") {
-    dstd::String path = tmp_path("test_padded_join.json.gz");
+    dstd::Path path = tmp_path("test_padded_join.json.gz");
     std::remove(path.c_str());
     constexpr std::size_t WORKERS = 8;
     dstd::Vector<dstd::String> payloads;
@@ -145,8 +145,9 @@ TEST_CASE("PaddedStripedWriter - the caller's scope joins before close") {
             .submit(coro::with_scope([&](coro::Scope&) -> CoroTask<void> {
                         auto w = make_padded_striped_writer(STRIPE);
                         auto jobs = dstd::make_unique<coro::Scope>();
-                        auto open_result = co_await w->open(
-                            dstd::String(path), WORKERS, true, jobs.get());
+                        auto opening = w->open(dstd::Path(path), WORKERS, true,
+                                               jobs.get());
+                        auto open_result = co_await opening;
                         if (open_result != 0) {
                             result = 1;
                             co_return;
@@ -182,7 +183,7 @@ TEST_CASE("PaddedStripedWriter - the caller's scope joins before close") {
 
 TEST_CASE(
     "PaddedStripedWriter - a member larger than a stripe takes whole stripes") {
-    dstd::String path = tmp_path("test_padded_oversize.gz");
+    dstd::Path path = tmp_path("test_padded_oversize.gz");
     std::remove(path.c_str());
 
     // Text that does not compress, so its member spans more than two stripes,
@@ -219,7 +220,7 @@ TEST_CASE(
 
 TEST_CASE(
     "PaddedStripedWriter - file-level gzip integrity (decompress twice)") {
-    dstd::String path = tmp_path("test_padded_integrity.json.gz");
+    dstd::Path path = tmp_path("test_padded_integrity.json.gz");
     std::remove(path.c_str());
 
     // Bigger payload so the test meaningfully exercises padding members.
@@ -297,7 +298,7 @@ dstd::Vector<std::uint8_t> exact_member(dstd::StringView head, char fill,
 }  // namespace
 
 TEST_CASE("PaddedStripedWriter - a drop without close on an executor joins") {
-    dstd::String path = tmp_path("test_padded_dropped.json.gz");
+    dstd::Path path = tmp_path("test_padded_dropped.json.gz");
     std::remove(path.c_str());
     const dstd::String payload = "{\"dropped\":1}\n";
     const auto member = gzip_member(payload);
@@ -308,8 +309,8 @@ TEST_CASE("PaddedStripedWriter - a drop without close on an executor joins") {
         runtime
             .submit(coro::with_scope([&](coro::Scope& s) -> CoroTask<void> {
                         auto w = make_padded_striped_writer(STRIPE);
-                        auto open_result =
-                            co_await w->open(dstd::String(path), 2, true, &s);
+                        auto opening = w->open(dstd::Path(path), 2, true, &s);
+                        auto open_result = co_await opening;
                         if (open_result != 0) {
                             result = 1;
                             co_return;
@@ -340,7 +341,7 @@ TEST_CASE("PaddedStripedWriter - every stripe ends in whole gzip members") {
         members.push_back(exact_member(dstd::fmt<"{\"k\":{}}\n">(k),
                                        static_cast<char>('a' + k % 26),
                                        STRIPE - PAD_MAX - k, payloads[k]));
-    dstd::String path = tmp_path("test_padded_whole_members.json.gz");
+    dstd::Path path = tmp_path("test_padded_whole_members.json.gz");
     std::remove(path.c_str());
     dstd::Vector<Write> writes;
     for (const auto& m : members) writes.push_back(chunk(0, as_bv(m)));
@@ -356,7 +357,7 @@ TEST_CASE("PaddedStripedWriter - every stripe ends in whole gzip members") {
 TEST_CASE(
     "PaddedStripedWriter - a task stopped after a write drops its writer "
     "cleanly and the chunk lands") {
-    dstd::String path = tmp_path("test_padded_stopped.json.gz");
+    dstd::Path path = tmp_path("test_padded_stopped.json.gz");
     std::remove(path.c_str());
     const dstd::String payload = "{\"stopped\":1}\n";
     const auto member = gzip_member(payload);
@@ -369,8 +370,8 @@ TEST_CASE(
         auto writing = [&]() -> CoroTask<void> {
             auto w = make_padded_striped_writer(STRIPE);
             auto jobs = dstd::make_unique<coro::Scope>();
-            REQUIRE(co_await w->open(dstd::String(path), 2, true, jobs.get()) ==
-                    0);
+            auto opening = w->open(dstd::Path(path), 2, true, jobs.get());
+            REQUIRE(co_await opening == 0);
             REQUIRE(co_await w->write_chunk(0, as_bv(member)) == 0);
             wrote = true;
             co_await coro::sleep(std::chrono::seconds(30));

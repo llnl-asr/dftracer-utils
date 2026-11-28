@@ -11,6 +11,7 @@
 #include <dftracer/utils/domains/workload/dlio/trace_loader.h>
 #include <dftracer/utils/domains/workload/dlio/yaml_emit.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -37,7 +38,7 @@ class GenDlioConfigArgParse : public cli::ArgParse {
     cli::RuntimeArgs runtime_args;
     cli::IndexingArgs indexing;
 
-    dstd::StringView output;
+    dstd::PathView output;
     double max_bound_percentile = 95.0;
     int simulation_iterations = 5;
     double target_e2e_error = 0.05;
@@ -53,7 +54,7 @@ class GenDlioConfigArgParse : public cli::ArgParse {
     double time_interval = 5000.0;
 
     // Optional YAML/JSON file remapping the (cat, name) of each DLIO component.
-    dstd::StringView event_map;
+    dstd::PathView event_map;
 
     explicit GenDlioConfigArgParse(cli::ArgParser& p) : ArgParse(p) {
         indexing.index_dir_help =
@@ -206,9 +207,8 @@ int main(int argc, char** argv) {
                     dstd::String(cli.inputs.directory));
                 return 1;
             }
-            const dstd::String index_path =
-                trace::internal::determine_index_path(
-                    scanned.front().path.c_str(), cli.indexing.index_dir);
+            const dstd::Path index_path = trace::internal::determine_index_path(
+                scanned.front().path, cli.indexing.index_dir);
 
             // --- Load aggregated traces
             // ---------------------------------------------
@@ -218,7 +218,7 @@ int main(int argc, char** argv) {
             // Remap component (cat, name) selectors from the event map, if any.
             if (!cli.event_map.empty()) {
                 const auto mapped = domains::workload::dlio::load_event_map(
-                    dstd::String(cli.event_map), loader_opts);
+                    cli.event_map, loader_opts);
                 if (!mapped) {
                     DFTRACER_UTILS_LOG_ERROR("{}", mapped.error().message());
                     return 1;
@@ -232,8 +232,8 @@ int main(int argc, char** argv) {
                                          absolute.error().c_str());
                 return 1;
             }
-            resolver_input.directory = dstd::String(absolute->str());
-            resolver_input.index_dir = dstd::String(cli.indexing.index_dir);
+            resolver_input.directory = std::move(*absolute);
+            resolver_input.index_dir = dstd::Path(cli.indexing.index_dir);
             resolver_input.require_checkpoints = false;
             const auto resolved =
                 trace::index::build::Resolver{}(resolver_input).get();
@@ -241,8 +241,8 @@ int main(int argc, char** argv) {
                 DFTRACER_UTILS_LOG_ERROR("{}", resolved.error().format());
                 return 1;
             }
-            dstd::Vector<dstd::String> files;
-            for (const auto& f : resolved->all_files) files.emplace_back(f);
+            dstd::Vector<dstd::Path> files;
+            files = resolved->all_files;
             auto loaded = domains::workload::dlio::load_aggregated_traces(
                 index_path, files, query_config, loader_opts);
             if (!loaded) {
@@ -347,7 +347,7 @@ int main(int argc, char** argv) {
                 prep_block_ptr = &(*prep_block_storage);
             }
 
-            const dstd::String out_path(cli.output);
+            const dstd::Path out_path(cli.output);
             dstd::ScopedFile out(std::fopen(out_path.c_str(), "w"));
             if (!out) {
                 DFTRACER_UTILS_LOG_ERROR("Cannot open {} for writing",
@@ -363,8 +363,7 @@ int main(int argc, char** argv) {
                 DFTRACER_UTILS_LOG_ERROR("Failed to write {}", out_path);
                 return 1;
             }
-            std::printf("  Wrote DLIO config: %s\n",
-                        dstd::String(cli.output).c_str());
+            std::printf("  Wrote DLIO config: %s\n", out_path.c_str());
             std::printf("==========================================\n");
             return 0;
         });

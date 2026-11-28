@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -70,7 +71,7 @@ struct RootInfoSummary {
 };
 
 static coro::CoroTask<dstd::Result<dstd::SharedPtr<RootInfoSummary>>>
-load_root_info_summary(dstd::String index_path) {
+load_root_info_summary(dstd::Path index_path) {
     auto result = dstd::make_shared<RootInfoSummary>();
 
     auto snapshot = trace::index::plan::open_snapshot(index_path);
@@ -94,8 +95,8 @@ load_root_info_summary(dstd::String index_path) {
 
 // Files of `index_path` in path order, with the ones whose pruning tier is
 // current added to `group`.
-static dstd::Result<void> load_cached_files(dstd::StringView index_path,
-                                            dstd::Vector<dstd::String>& files,
+static dstd::Result<void> load_cached_files(dstd::PathView index_path,
+                                            dstd::Vector<dstd::Path>& files,
                                             dstd::Vector<ResolvedFile>& group) {
     auto snapshot = trace::index::plan::open_snapshot(index_path);
     if (!snapshot) return snapshot.error();
@@ -115,7 +116,7 @@ static dstd::Result<void> load_cached_files(dstd::StringView index_path,
 }
 
 static dstd::Result<dstd::Vector<MetadataCollectorUtilityOutput>>
-process_index_group_info_sync(dstd::String index_path,
+process_index_group_info_sync(dstd::Path index_path,
                               dstd::Vector<ResolvedFile> entries) {
     auto opened = trace::index::plan::open_snapshot(index_path);
     if (!opened) return opened.error();
@@ -126,8 +127,8 @@ process_index_group_info_sync(dstd::String index_path,
 
     for (const auto& entry : entries) {
         MetadataCollectorUtilityOutput meta;
-        meta.file_path.assign(entry.file_path.data(), entry.file_path.size());
-        meta.index_path.assign(index_path.data(), index_path.size());
+        meta.file_path = entry.file_path;
+        meta.index_path = index_path;
         meta.has_index = true;
         meta.index_valid = true;
 
@@ -189,7 +190,7 @@ process_index_group_info_sync(dstd::String index_path,
 
 static coro::CoroTask<
     dstd::Result<dstd::Vector<MetadataCollectorUtilityOutput>>>
-process_index_group_info(dstd::SharedPtr<dstd::String> index_path,
+process_index_group_info(dstd::SharedPtr<dstd::Path> index_path,
                          dstd::SharedPtr<dstd::Vector<ResolvedFile>> entries) {
     co_return process_index_group_info_sync(std::move(*index_path),
                                             std::move(*entries));
@@ -311,18 +312,18 @@ static void print_file_info(const MetadataCollectorUtilityOutput& info,
     std::printf("\n");
 }
 
-using IndexedGroups = dstd::HashMap<dstd::String, dstd::Vector<ResolvedFile>>;
+using IndexedGroups = dstd::Map<dstd::Path, dstd::Vector<ResolvedFile>>;
 
 struct ResolvedInputs {
-    dstd::Vector<dstd::String> files;
+    dstd::Vector<dstd::Path> files;
     dstd::Vector<FileWorkItem> needs_index;
-    dstd::String index_path;
+    dstd::Path index_path;
     dstd::Vector<ResolvedFile> cached;
 };
 
 static coro::CoroTask<dstd::Result<ResolvedInputs>> resolve_inputs(
-    dstd::String directory, dstd::Vector<dstd::String> files,
-    dstd::String index_dir) {
+    dstd::Path directory, dstd::Vector<dstd::Path> files,
+    dstd::Path index_dir) {
     ResolverInput input;
     input.directory = std::move(directory);
     input.files = std::move(files);
@@ -338,7 +339,7 @@ static coro::CoroTask<dstd::Result<ResolvedInputs>> resolve_inputs(
 }
 
 static void keep_resolved(ResolvedInputs resolved,
-                          dstd::Vector<dstd::String>& files,
+                          dstd::Vector<dstd::Path>& files,
                           dstd::Vector<FileWorkItem>& files_needing_index,
                           IndexedGroups& indexed_groups) {
     files = std::move(resolved.files);
@@ -356,7 +357,7 @@ read_index_groups(IndexedGroups indexed_groups) {
     auto scoped =
         coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
             for (auto& [ip, group] : indexed_groups) {
-                auto idx_path_ptr = dstd::make_shared<dstd::String>(ip);
+                auto idx_path_ptr = dstd::make_shared<dstd::Path>(ip);
                 auto entries_ptr =
                     dstd::make_shared<dstd::Vector<ResolvedFile>>(
                         std::move(group));
@@ -383,7 +384,7 @@ read_index_groups(IndexedGroups indexed_groups) {
 }
 
 static coro::CoroTask<dstd::Result<void>> auto_index_and_resolve(
-    dstd::Vector<FileWorkItem>& files_needing_index, dstd::String index_dir,
+    dstd::Vector<FileWorkItem>& files_needing_index, dstd::Path index_dir,
     std::size_t checkpoint_size, std::size_t executor_threads,
     IndexedGroups& indexed_groups) {
     auto index_path = internal::determine_index_path(
@@ -406,13 +407,13 @@ static coro::CoroTask<dstd::Result<void>> auto_index_and_resolve(
         for (const auto& result : batch_result.results) {
             if (!result.success && !result.error_message.empty()) {
                 DFTRACER_UTILS_LOG_ERROR("Auto-indexing failed for {}: {}",
-                                         result.file_path,
+                                         result.file_path.str(),
                                          result.error_message);
             }
         }
     }
 
-    dstd::Vector<dstd::String> newly_indexed;
+    dstd::Vector<dstd::Path> newly_indexed;
     newly_indexed.reserve(files_needing_index.size());
     for (const auto& item : files_needing_index) {
         newly_indexed.push_back(item.file_path);
@@ -436,11 +437,11 @@ static coro::CoroTask<dstd::Result<void>> auto_index_and_resolve(
 }
 
 static coro::CoroTask<int> run_info(const InfoArgParse* cli) {
-    const dstd::String directory(cli->inputs.directory);
+    const dstd::Path directory(cli->inputs.directory);
     const auto report = cli->report;
     const auto force_rebuild = cli->indexing.force;
     const auto checkpoint_size = cli->indexing.checkpoint_size;
-    const dstd::String index_dir(cli->indexing.index_dir);
+    const dstd::Path index_dir(cli->indexing.index_dir);
     const auto executor_threads = cli->runtime_args.executor_threads;
     const bool summary_mode = (report != "detailed");
 
@@ -449,9 +450,10 @@ static coro::CoroTask<int> run_info(const InfoArgParse* cli) {
         cli->runtime_args.time_profiling ? &stages_storage : nullptr;
     common::Timer overall(true);
 
-    dstd::Vector<dstd::String> files;
-    dstd::Vector<dstd::String> cli_files;
-    for (const auto file : cli->inputs.files) cli_files.emplace_back(file);
+    dstd::Vector<dstd::Path> files;
+    dstd::Vector<dstd::Path> cli_files;
+    for (const auto file : cli->inputs.files)
+        cli_files.emplace_back(file.str());
     dstd::Vector<FileWorkItem> files_needing_index;
     IndexedGroups indexed_groups;
 
@@ -461,21 +463,22 @@ static coro::CoroTask<int> run_info(const InfoArgParse* cli) {
         if (!directory.empty()) {
             if (!common::input_exists(directory)) {
                 DFTRACER_UTILS_LOG_ERROR("Directory does not exist: {}",
-                                         directory);
+                                         directory.str());
                 co_return 1;
             }
 
-            auto fresh = co_await ensure_index_fresh(directory, "", index_dir,
-                                                     force_rebuild);
+            auto freshening = ensure_index_fresh(directory, dstd::Path(),
+                                                 index_dir, force_rebuild);
+            auto fresh = co_await freshening;
             if (!fresh) co_return cli::report_error(fresh.error());
 
             auto trusted_index_path =
                 internal::determine_index_path(directory, index_dir);
             bool has_store = false;
             if (!force_rebuild) {
-                auto store_exists = dstd::fs::exists(
-                    dstd::PathView(dftracer::utils::trace::index::store_dir(
-                        trusted_index_path)));
+                auto store_exists =
+                    dstd::fs::exists(dftracer::utils::trace::index::store_dir(
+                        trusted_index_path));
                 if (!store_exists.has_value())
                     co_return cli::report_error(store_exists.error());
                 has_store = *store_exists;
@@ -541,10 +544,11 @@ static coro::CoroTask<int> run_info(const InfoArgParse* cli) {
             }
         } else {
             common::ScopedTimer rs(stages, "resolve_index_state");
-            auto fresh = co_await ensure_indexes_fresh("", cli_files, index_dir,
-                                                       force_rebuild);
+            auto freshening = ensure_indexes_fresh(dstd::Path(), cli_files,
+                                                   index_dir, force_rebuild);
+            auto fresh = co_await freshening;
             if (!fresh) co_return cli::report_error(fresh.error());
-            auto resolving = resolve_inputs("", cli_files, index_dir);
+            auto resolving = resolve_inputs(dstd::Path(), cli_files, index_dir);
             auto resolved = co_await resolving;
             if (!resolved) co_return cli::report_error(resolved.error());
             keep_resolved(std::move(*resolved), files, files_needing_index,
@@ -633,7 +637,7 @@ static coro::CoroTask<int> run_info(const InfoArgParse* cli) {
         co_return (bad == 0) ? 0 : 1;
     }
 
-    dstd::HashMap<dstd::String, trace::index::Snapshot> snapshots;
+    dstd::Map<dstd::Path, trace::index::Snapshot> snapshots;
     for (const auto& r : all_results) {
         auto it = snapshots.find(r.index_path);
         if (it == snapshots.end()) {

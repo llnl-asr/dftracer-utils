@@ -365,18 +365,20 @@ TEST_CASE("C++ API - Advanced indexer functionality") {
 
     SUBCASE("Different checkpoint sizes") {
         auto indexer_small = dftu_utils_test::create_indexer(
-            fx.gz_file, fx.idx_file + "_small", mb_to_b(0.1));
+            fx.gz_file, dftu_utils_test::with_suffix(fx.idx_file, "_small"),
+            mb_to_b(0.1));
         auto indexer_large = dftu_utils_test::create_indexer(
-            fx.gz_file, fx.idx_file + "_large", mb_to_b(10.0));
+            fx.gz_file, dftu_utils_test::with_suffix(fx.idx_file, "_large"),
+            mb_to_b(10.0));
 
         CHECK_NOTHROW(dftu_utils_test::build_indexer(*indexer_small));
         CHECK_NOTHROW(dftu_utils_test::build_indexer(*indexer_large));
 
         // Both should create valid indices
-        CHECK_NOTHROW(dftu_utils_test::ok(
-            ReaderFactory::create(fx.gz_file, fx.idx_file + "_small")));
-        CHECK_NOTHROW(dftu_utils_test::ok(
-            ReaderFactory::create(fx.gz_file, fx.idx_file + "_large")));
+        CHECK_NOTHROW(dftu_utils_test::ok(ReaderFactory::create(
+            fx.gz_file, dftu_utils_test::with_suffix(fx.idx_file, "_small"))));
+        CHECK_NOTHROW(dftu_utils_test::ok(ReaderFactory::create(
+            fx.gz_file, dftu_utils_test::with_suffix(fx.idx_file, "_large"))));
     }
 
     SUBCASE("Indexer state after operations") {
@@ -661,10 +663,10 @@ TEST_CASE("C++ API - Regression and stress tests") {
         REQUIRE(env.is_valid());
 
         // Create test data with specific pattern that might trigger the bug
-        dstd::String test_dir = env.dir();
-        dstd::String gz_file = test_dir + "/regression_test.gz";
-        dstd::String idx_file = test_dir + "/regression_test.gz.idx";
-        dstd::String txt_file = test_dir + "/regression_test.txt";
+        dstd::Path test_dir = env.dir();
+        dstd::Path gz_file = test_dir / "regression_test.gz";
+        dstd::Path idx_file = test_dir / "regression_test.gz.idx";
+        dstd::Path txt_file = test_dir / "regression_test.txt";
 
         // Create test data similar to trace.pfw.gz format
         dftu_utils_test::FileOut f(txt_file);
@@ -678,7 +680,7 @@ TEST_CASE("C++ API - Regression and stress tests") {
         f.close();
 
         bool success =
-            dftu_utils_test::compress_file_to_gzip(txt_file, gz_file);
+            dftu_utils_test::compress_file_to_gzip(txt_file.str(), gz_file);
         REQUIRE(success);
         dstd::fs::remove(txt_file).discard();
 
@@ -1146,11 +1148,14 @@ TEST_CASE("C++ Advanced Functions - Error Paths and Edge Cases") {
         for (double ckpt_size_mb : {0.1, 0.5, 1.0, 2.0, 5.0}) {
             std::size_t ckpt_size = mb_to_b(ckpt_size_mb);
             auto indexer = dftu_utils_test::create_indexer(
-                fx.gz_file, fx.idx_file + dstd::to_string(ckpt_size_mb),
+                fx.gz_file,
+                dftu_utils_test::with_suffix(fx.idx_file,
+                                             dstd::to_string(ckpt_size_mb)),
                 ckpt_size);
             CHECK_NOTHROW(dftu_utils_test::build_indexer(*indexer));
             CHECK(indexer->checkpoint_size() <= ckpt_size);
-            dstd::fs::remove(fx.idx_file + dstd::to_string(ckpt_size_mb))
+            dstd::fs::remove(dftu_utils_test::with_suffix(
+                                 fx.idx_file, dstd::to_string(ckpt_size_mb)))
                 .discard();
         }
     }
@@ -1263,8 +1268,8 @@ TEST_CASE("C++ Advanced Functions - Error Paths and Edge Cases") {
     SUBCASE("Large file handling") {
         // Create larger test environment
         TestEnvironment large_env(valgrind_scale(5000, 10));
-        dstd::String large_gz = large_env.create_test_gzip_file();
-        dstd::String large_idx = large_env.get_index_path(large_gz);
+        dstd::Path large_gz = large_env.create_test_gzip_file();
+        dstd::Path large_idx = large_env.get_index_path(large_gz);
 
         // Build index with small chunks to force more complex compression
         {

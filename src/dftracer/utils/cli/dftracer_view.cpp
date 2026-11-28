@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -45,10 +46,10 @@ using namespace dftracer::utils::trace::views;
 
 // The files owned by `rank` of `size`: a deterministic round-robin split, so
 // every rank derives the same assignment from the same sorted file list.
-static dstd::Vector<dstd::String> shard_files(
-    dstd::Span<const dstd::String> all_files, std::uint32_t rank,
+static dstd::Vector<dstd::Path> shard_files(
+    dstd::Span<const dstd::Path> all_files, std::uint32_t rank,
     std::uint32_t size) {
-    dstd::Vector<dstd::String> shard;
+    dstd::Vector<dstd::Path> shard;
     for (std::size_t i = 0; i < all_files.size(); ++i)
         if (i % size == rank) shard.push_back(all_files[i]);
     return shard;
@@ -66,12 +67,12 @@ class ViewArgParse : public cli::ArgParse {
     cli::CommArgs comm_args;
 
     dstd::StringView preset;
-    dstd::StringView recipe;
-    dstd::StringView save_recipe;
+    dstd::PathView recipe;
+    dstd::PathView save_recipe;
     dstd::StringView time_range;
     double min_duration = 0.0;
     double max_duration = 0.0;
-    dstd::StringView output;
+    dstd::PathView output;
     bool no_auto_index = false;
     dstd::StringView group_by;
     dstd::StringView agg;
@@ -101,7 +102,7 @@ class ViewArgParse : public cli::ArgParse {
     bool materialize = false;
     dstd::StringView sink_name;
     dstd::Vector<dstd::StringView> sink_options;
-    dstd::Vector<dstd::StringView> plugins;
+    dstd::Vector<dstd::PathView> plugins;
 
     explicit ViewArgParse(cli::ArgParser& p) : ArgParse(p) {
         indexing.with_force = false;
@@ -328,11 +329,11 @@ class NullSink : public ExportSink {
     void write(dstd::StringView) override {}
 };
 
-static ViewFile make_view_file(dstd::StringView file, dstd::String index_path,
+static ViewFile make_view_file(dstd::Path file, dstd::Path index_path,
                                std::size_t checkpoint_size,
                                dstd::StringView format = {}) {
     ViewFile vf;
-    vf.file_path = file;
+    vf.file_path = std::move(file);
     vf.format = format;
     vf.index_path = std::move(index_path);
     vf.checkpoint_size = checkpoint_size;
@@ -348,14 +349,11 @@ static bool fatal(const dstd::Error& error) {
 // Re-scan a freshly written trace and confirm the event count round-trips.
 template <class Configure>
 static coro::CoroTask<dstd::Result<void>> verify_output(
-    dstd::String final_output, dstd::String index_dir,
-    std::size_t checkpoint_size, Configure&& configure,
-    std::uint64_t expected_events, bool& verify_failed) {
-    dstd::String output_arg{dstd::StringView(final_output)};
-    dstd::String index_dir_arg{dstd::StringView(index_dir)};
+    dstd::Path final_output, dstd::Path index_dir, std::size_t checkpoint_size,
+    Configure&& configure, std::uint64_t expected_events, bool& verify_failed) {
     auto fresh =
         co_await dftracer::utils::trace::index::build::ensure_index_fresh(
-            "", std::move(output_arg), std::move(index_dir_arg));
+            {}, final_output, index_dir);
     if (!fresh) co_return fresh.error();
     ViewFile ovf = make_view_file(
         final_output, internal::determine_index_path(final_output, index_dir),
@@ -522,10 +520,10 @@ namespace {
 
 // Rebuilds the stale indexes of `files` under `index_dir`.
 static coro::CoroTask<dstd::Result<void>> refresh_indexes(
-    dstd::Vector<dstd::String> files, dstd::String index_dir) {
+    dstd::Vector<dstd::Path> files, dstd::Path index_dir) {
     auto fresh =
         co_await dftracer::utils::trace::index::build::ensure_indexes_fresh(
-            "", std::move(files), std::move(index_dir));
+            {}, std::move(files), std::move(index_dir));
     if (!fresh) co_return fresh.error();
     co_return dstd::Result<void>{};
 }
@@ -537,7 +535,7 @@ static dstd::Vector<dstd::String> select_columns(dstd::StringView select) {
 static bool resolve_view_definition(const ViewArgParse& cli,
                                     ViewDefinition& view) {
     const dstd::StringView preset = cli.preset;
-    const dstd::StringView recipe_path = cli.recipe;
+    const dstd::PathView recipe_path = cli.recipe;
     if (!preset.empty()) {
         if (preset == "io") {
             view = ViewDefinition::io_view();
@@ -552,14 +550,13 @@ static bool resolve_view_definition(const ViewArgParse& cli,
             return false;
         }
     } else if (!recipe_path.empty()) {
-        auto recipe_exists = dstd::fs::exists(dstd::PathView(recipe_path));
+        auto recipe_exists = dstd::fs::exists(recipe_path);
         if (!recipe_exists.has_value()) return fatal(recipe_exists.error());
         if (!*recipe_exists) {
-            DFTRACER_UTILS_LOG_ERROR("Recipe file not found: {}",
-                                     dstd::String(recipe_path));
+            DFTRACER_UTILS_LOG_ERROR("Recipe file not found: {}", recipe_path);
             return false;
         }
-        auto json_content = dstd::fs::read_file(dstd::PathView(recipe_path));
+        auto json_content = dstd::fs::read_file(recipe_path);
         if (!json_content) return fatal(json_content.error());
         view = ViewDefinition::from_json(dstd::String(*json_content));
     } else {
@@ -658,15 +655,14 @@ static bool parse_phase(dstd::StringView phase, Phase& out) {
 }
 
 static bool collect_input_files(const ViewArgParse& cli,
-                                dstd::StringView shard_set_root,
-                                dstd::Vector<dstd::String>& files) {
-    const dstd::StringView directory = cli.inputs.directory;
+                                dstd::PathView shard_set_root,
+                                dstd::Vector<dstd::Path>& files) {
+    const dstd::PathView directory = cli.inputs.directory;
     if (!shard_set_root.empty()) {
         // Self-describing: ShardedView enumerates files from each shard index.
     } else if (!directory.empty()) {
-        if (!common::input_exists(dstd::CStringView(directory.data()))) {
-            DFTRACER_UTILS_LOG_ERROR("Directory does not exist: {}",
-                                     dstd::String(directory));
+        if (!common::input_exists(directory)) {
+            DFTRACER_UTILS_LOG_ERROR("Directory does not exist: {}", directory);
             return false;
         }
 
@@ -684,12 +680,11 @@ static bool collect_input_files(const ViewArgParse& cli,
         std::sort(files.begin(), files.end());
 
         if (files.empty()) {
-            DFTRACER_UTILS_LOG_ERROR("No trace files found in: {}",
-                                     dstd::String(directory));
+            DFTRACER_UTILS_LOG_ERROR("No trace files found in: {}", directory);
             return false;
         }
     }
-    for (const auto file : cli.inputs.files) files.emplace_back(file);
+    for (const auto file : cli.inputs.files) files.emplace_back(file.str());
     if (shard_set_root.empty() && files.empty()) {
         DFTRACER_UTILS_LOG_ERROR(
             "{}", "No files or folder specified. Use --help for usage.");
@@ -699,15 +694,15 @@ static bool collect_input_files(const ViewArgParse& cli,
 }
 
 // False when a file lacks its index and --no-auto-index forbids building it.
-static bool check_missing_indexes(dstd::Span<const dstd::String> files,
-                                  dstd::StringView index_dir,
+static bool check_missing_indexes(dstd::Span<const dstd::Path> files,
+                                  dstd::PathView index_dir,
                                   bool no_auto_index) {
-    dstd::Vector<dstd::String> files_needing_index;
+    dstd::Vector<dstd::Path> files_needing_index;
     for (const auto& file_path : files) {
-        const dstd::String index_path =
+        const dstd::Path index_path =
             internal::determine_index_path(file_path, index_dir);
-        auto store_exists = dstd::fs::exists(dstd::PathView(
-            dftracer::utils::trace::index::store_dir(index_path)));
+        auto store_exists = dstd::fs::exists(
+            dftracer::utils::trace::index::store_dir(index_path));
         if (!store_exists.has_value()) return fatal(store_exists.error());
         if (!*store_exists) files_needing_index.push_back(file_path);
     }
@@ -779,12 +774,11 @@ struct ViewRun {
     std::int64_t window_size = 0;
     std::uint64_t member_size = 0;
     std::uint64_t checkpoint_size = 0;
-    dstd::StringView index_dir;
-    dstd::String index_dir_std;
-    dstd::String shard_set_root;
-    dstd::Vector<dstd::String> files;
+    dstd::Path index_dir;
+    dstd::Path shard_set_root;
+    dstd::Vector<dstd::Path> files;
     dstd::Vector<ViewFile> view_files;
-    dstd::String final_output;
+    dstd::Path final_output;
     dstd::SharedPtr<ScanCounter> scans;
     FILE* out_file = nullptr;
     FILE* out_target = nullptr;
@@ -838,8 +832,7 @@ ViewRun::ViewRun(const ViewArgParse* c)
       // member).
       member_size(c->indexing.checkpoint_size),
       checkpoint_size(c->indexing.checkpoint_size),
-      index_dir(c->indexing.index_dir),
-      index_dir_std(c->indexing.index_dir),
+      index_dir(c->indexing.index_dir.str()),
       // collect() returns only its table, so its scans count here.
       scans(dstd::make_shared<ScanCounter>()) {
     ct_partition = texts(cli::split_csv(c->ct_partition));
@@ -912,7 +905,7 @@ dstd::Optional<int> ViewRun::probe_duql() {
         auto refreshed = cli::run_on_pool(
             "dftracer_view index", cli->runtime_args,
             [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
-                co_return co_await refresh_indexes(files, index_dir_std);
+                co_return co_await refresh_indexes(files, index_dir);
             });
         if (!refreshed) {
             DFTRACER_UTILS_LOG_ERROR("Fatal: {}", refreshed.error().c_str());
@@ -951,9 +944,9 @@ coro::CoroTask<dstd::Result<dstd::String>> ViewRun::shard_partial(
     // Each rank builds its own shard of the root, on node-local scratch when
     // the destination warrants it, and publishes it as <root>/shards/<rank>.
     // Rank 0 merges the shards once every rank published its own.
-    const dstd::String idx_root =
+    const dstd::Path idx_root =
         internal::determine_index_path(files.front(), index_dir);
-    const dstd::String rank_idx = dftracer::utils::trace::index::shard_root(
+    const dstd::Path rank_idx = dftracer::utils::trace::index::shard_root(
         idx_root, static_cast<std::size_t>(world.rank()));
     if (!no_auto_index) {
         // Build each rank's index with its aggregation tier.
@@ -990,7 +983,7 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_aggregate(
         co_return made.error();
     }
     dstd::String partial = std::move(*made);
-    const dstd::String idx_root =
+    const dstd::Path idx_root =
         internal::determine_index_path(files.front(), index_dir);
     auto gather =
         world.all_gather_object(std::move(partial), comm::StringCodec{});
@@ -1004,12 +997,12 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_aggregate(
         // manifest and the shards, so a later call retries it without a
         // rebuild.
         if (!no_auto_index) {
-            dstd::Vector<dstd::String> shard_dirs;
+            dstd::Vector<dstd::Path> shard_dirs;
             for (std::uint32_t r = 0; r < world.size(); ++r) {
-                dstd::String d(dftracer::utils::trace::index::shard_root(
-                    idx_root, static_cast<std::size_t>(r)));
-                auto shard_exists = dstd::fs::exists(dstd::PathView(
-                    dftracer::utils::trace::index::store_dir(d)));
+                dstd::Path d = dftracer::utils::trace::index::shard_root(
+                    idx_root, static_cast<std::size_t>(r));
+                auto shard_exists = dstd::fs::exists(
+                    dftracer::utils::trace::index::store_dir(d));
                 if (!shard_exists.has_value()) co_return shard_exists.error();
                 if (*shard_exists) shard_dirs.push_back(std::move(d));
             }
@@ -1058,10 +1051,10 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_aggregate(
 coro::CoroTask<dstd::Result<dstd::String>> ViewRun::shard_write(
     comm::Group& world) {
     auto shard = shard_files(files, world.rank(), world.size());
-    dstd::String idx_base(index_dir);
-    if (idx_base.empty())
-        idx_base = dstd::String(dstd::PathView(files.front()).parent().str());
-    dstd::String rank_idx = dstd::fmt<"{}/rank_{}">(idx_base, world.rank());
+    dstd::Path idx_base = index_dir;
+    if (idx_base.str().empty())
+        idx_base = dstd::Path(files.front().view().parent());
+    const dstd::Path rank_idx = idx_base / dstd::fmt<"rank_{}">(world.rank());
     if (!no_auto_index) {
         auto refreshed = co_await refresh_indexes(shard, rank_idx);
         if (!refreshed) co_return refreshed.error();
@@ -1072,8 +1065,7 @@ coro::CoroTask<dstd::Result<dstd::String>> ViewRun::shard_write(
             make_view_file(f, internal::determine_index_path(f, rank_idx),
                            checkpoint_size, cli->reader.format));
     }
-    const dstd::String rank_out =
-        dstd::fmt<"{}.rank_{}">(final_output, world.rank());
+    dstd::Path rank_out(dstd::fmt<"{}.rank_{}">(final_output, world.rank()));
     TraceWriteOptions topts;
     topts.output_path = rank_out;
     topts.member_size = member_size;
@@ -1084,7 +1076,7 @@ coro::CoroTask<dstd::Result<dstd::String>> ViewRun::shard_write(
     auto written = co_await shard_view.sink_trace(topts);
     if (!written) co_return written.error();
     stats = *written;
-    co_return rank_out;
+    co_return dstd::String(rank_out.str());
 }
 
 // Distributed: each rank writes its shard, rank 0 concatenates.
@@ -1100,19 +1092,17 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_write(
     auto gathered = co_await gather;
     if (!gathered) co_return gathered.error();
     if (world.rank() == 0) {
-        dstd::Vector<dstd::String> rank_outs;
+        dstd::Vector<dstd::Path> rank_outs;
         rank_outs.reserve(gathered->size());
-        for (const auto& out : *gathered) rank_outs.push_back(*out);
+        for (const auto& out : *gathered) rank_outs.emplace_back(*out);
         const auto merge_rc = co_await fileio::parallel::merge_shards(
             final_output, std::move(rank_outs));
         if (merge_rc != 0) {
             DFTRACER_UTILS_LOG_ERROR("merge_shards failed for {}",
                                      final_output);
         } else if (!no_index) {
-            dstd::String file_arg{dstd::StringView(final_output)};
-            dstd::String dir_arg{dstd::StringView(index_dir)};
             auto fresh = co_await dftracer::utils::trace::index::build::
-                ensure_index_fresh("", std::move(file_arg), std::move(dir_arg));
+                ensure_index_fresh({}, final_output, index_dir);
             if (!fresh) co_return fresh.error();
         }
     }
@@ -1168,7 +1158,7 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_local() {
     // its index is built first and never bootstrapped by the scan.
     if (records_mode) will_bootstrap = false;
     if (!no_auto_index && !will_bootstrap) {
-        auto refreshed = co_await refresh_indexes(files, index_dir_std);
+        auto refreshed = co_await refresh_indexes(files, index_dir);
         if (!refreshed) co_return refreshed.error();
     }
 
@@ -1248,7 +1238,7 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_local() {
             return windowed(configure(b));
         };
         auto verified = co_await verify_output(
-            final_output, index_dir_std, checkpoint_size, verify_configure,
+            final_output, index_dir, checkpoint_size, verify_configure,
             stats.events_matched, verify_failed);
         if (!verified) co_return verified.error();
     }
@@ -1268,8 +1258,8 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run() {
     dstd::Optional<plugins::host::Plugins> loaded;
     if (!cli->plugins.empty()) {
         auto builder = plugins::host::Plugins::builder();
-        for (const dstd::StringView path : cli->plugins)
-            builder.add(dstd::String(path));
+        for (const dstd::PathView path : cli->plugins)
+            builder.add(dstd::Path(path));
         auto built = builder.build();
         if (!built) {
             if (distributes(world)) world.abort(built.error());
@@ -1296,7 +1286,7 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run() {
 // call collectives.
 static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
                                          bool& entered) {
-    const dstd::StringView save_recipe = cli->save_recipe;
+    const dstd::PathView save_recipe = cli->save_recipe;
 
     if (!resolve_view_definition(*cli, run.view)) co_return 1;
 
@@ -1351,25 +1341,24 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
     }
 
     if (!save_recipe.empty()) {
-        auto saved = dstd::fs::write_file(dstd::PathView(save_recipe),
-                                          run.view.to_json());
+        auto saved = dstd::fs::write_file(save_recipe, run.view.to_json());
         if (!saved) {
             fatal(saved.error());
             co_return 1;
         }
         std::printf("View recipe saved to: %.*s\n",
-                    static_cast<int>(save_recipe.size()), save_recipe.data());
+                    static_cast<int>(save_recipe.str().size()),
+                    save_recipe.str().data());
     }
 
     // A shard set is a directory holding a shards.json manifest. When the
     // target is one, the query runs over the immutable shards via ShardedView
     // and needs no trace-file arguments (the shards are self-describing).
-    const dstd::StringView directory = cli->inputs.directory;
-    const dstd::String directory_std(directory);
+    const dstd::PathView directory = cli->inputs.directory;
     if (!directory.empty())
-        run.shard_set_root = resolve_shard_set_root(directory_std);
+        run.shard_set_root = resolve_shard_set_root(directory);
     if (run.shard_set_root.empty() && !run.index_dir.empty())
-        run.shard_set_root = resolve_shard_set_root(run.index_dir_std);
+        run.shard_set_root = resolve_shard_set_root(run.index_dir);
 
     if (!run.shard_set_root.empty() && !run.aggregate && !run.counters) {
         DFTRACER_UTILS_LOG_ERROR(
@@ -1414,11 +1403,11 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
         co_return 1;
 
     // Trace output is always compressed; ensure the .gz extension.
-    run.final_output = dstd::String(dstd::StringView(cli->output));
-    if (run.write_trace && !run.final_output.empty()) {
-        const dstd::String gz = ".gz";
-        if (!run.final_output.ends_with(gz)) run.final_output += gz;
-    }
+    dstd::String output_text(cli->output.str());
+    if (run.write_trace && !output_text.empty() &&
+        !output_text.ends_with(".gz"))
+        output_text += ".gz";
+    run.final_output = dstd::Path(output_text);
 
     // The trace-writing path owns its output through the parallel writer; only
     // the FileSink path (stdout / plain non-merge export) opens a FILE here.

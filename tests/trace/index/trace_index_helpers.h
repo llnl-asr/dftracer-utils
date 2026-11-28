@@ -18,16 +18,13 @@
 namespace trace_index_helpers {
 
 // `body` as `<file_name>.gz` over gzip members of about `member_bytes` bytes.
-inline dftracer::utils::dstd::String write_multimember_gz(
-    dftracer::utils::dstd::CStringView dir,
+inline dftracer::utils::dstd::Path write_multimember_gz(
+    dftracer::utils::dstd::PathView dir,
     dftracer::utils::dstd::StringView file_name,
     dftracer::utils::dstd::StringView body, std::size_t member_bytes) {
-    const auto plain = dftracer::utils::dstd::String(dir) + "/" +
-                       dftracer::utils::dstd::String(file_name);
-    dftracer::utils::dstd::fs::write_file(
-        dftracer::utils::dstd::PathView(plain), body)
-        .discard();
-    const auto gz = plain + ".gz";
+    const auto plain = dir / file_name;
+    dftracer::utils::dstd::fs::write_file(plain, body).discard();
+    const auto gz = dftu_utils_test::with_suffix(plain, ".gz");
     REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
                                                                member_bytes));
     dftracer::utils::dstd::fs::remove(plain).discard();
@@ -35,8 +32,8 @@ inline dftracer::utils::dstd::String write_multimember_gz(
 }
 
 // A 40 event trace named `t<n>.pfw.gz`.
-inline dftracer::utils::dstd::String write_small_trace(
-    dftracer::utils::dstd::CStringView dir, int n) {
+inline dftracer::utils::dstd::Path write_small_trace(
+    dftracer::utils::dstd::PathView dir, int n) {
     dftracer::utils::dstd::String out;
     out += "[\n";
     for (int i = 0; i < 40; ++i) {
@@ -47,8 +44,8 @@ inline dftracer::utils::dstd::String write_small_trace(
     }
     out += "]\n";
     return dftu_utils_test::write_gz_trace(
-        dftracer::utils::dstd::String(dir) +
-            dftracer::utils::dstd::fmt<"/t{:04}.pfw.gz">(n),
+        dftracer::utils::dstd::PathView(dir) /
+            dftracer::utils::dstd::fmt<"t{:04}.pfw.gz">(n),
         out);
 }
 
@@ -78,14 +75,14 @@ void check_columns_match(const Columns& got, const Columns& expected) {
 
 // How many lines the query reads from `trace`; a `buffer_size` of 0 keeps the
 // reader default.
-inline std::size_t count_rows(dftracer::utils::dstd::CStringView trace,
-                              dftracer::utils::dstd::CStringView index_dir,
+inline std::size_t count_rows(dftracer::utils::dstd::PathView trace,
+                              dftracer::utils::dstd::PathView index_dir,
                               dftracer::utils::dstd::StringView query,
                               bool skip_pruning, std::size_t buffer_size = 0) {
     auto run = [&]() -> dftracer::utils::coro::CoroTask<std::size_t> {
         dftracer::utils::trace::reader::TraceReader reader(
-            {.file_path = dftracer::utils::dstd::String(trace),
-             .index_dir = dftracer::utils::dstd::String(index_dir)});
+            {.file_path = dftracer::utils::dstd::Path(trace),
+             .index_dir = dftracer::utils::dstd::Path(index_dir)});
         dftracer::utils::trace::reader::ReadConfig cfg;
         cfg.query = query;
         cfg.skip_pruning = skip_pruning;

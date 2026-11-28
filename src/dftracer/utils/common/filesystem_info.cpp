@@ -71,20 +71,19 @@ FilesystemKind classify_fstype_name(dstd::StringView name) noexcept {
     return FilesystemKind::Unknown;
 }
 
-dstd::Path probe_path(dstd::StringView path) noexcept {
-    const auto found = dstd::fs::exists(dstd::PathView(path));
+dstd::Path probe_path(dstd::PathView path) noexcept {
+    const auto found = dstd::fs::exists(path);
     if (found.has_value() && *found) return dstd::Path(path);
-    const dstd::PathView parent = dstd::PathView(path).parent();
+    const dstd::PathView parent = path.parent();
     if (parent.empty()) return dstd::Path(".");
     const auto parent_found = dstd::fs::exists(parent);
-    if (parent_found.has_value() && *parent_found)
-        return dstd::Path(parent.str());
+    if (parent_found.has_value() && *parent_found) return dstd::Path(parent);
     return dstd::Path(".");
 }
 
-bool same_device(dstd::CStringView a, dstd::CStringView b) noexcept {
-    const auto sa = dstd::fs::stat(dstd::PathView(a));
-    const auto sb = dstd::fs::stat(dstd::PathView(b));
+bool same_device(dstd::PathView a, dstd::PathView b) noexcept {
+    const auto sa = dstd::fs::stat(a);
+    const auto sb = dstd::fs::stat(b);
     if (!sa || !sb) return false;
     return sa->dev == sb->dev;
 }
@@ -143,8 +142,8 @@ dstd::StringView next_field(dstd::StringView& line) noexcept {
 
 }  // namespace
 
-FilesystemKind filesystem_kind(dstd::CStringView path) noexcept {
-    [[maybe_unused]] const dstd::Path target = probe_path(path.view());
+FilesystemKind filesystem_kind(dstd::PathView path) noexcept {
+    [[maybe_unused]] const dstd::Path target = probe_path(path);
 #if defined(__linux__)
     struct statfs st{};
     if (::statfs(target.c_str(), &st) != 0) return FilesystemKind::Unknown;
@@ -159,16 +158,15 @@ FilesystemKind filesystem_kind(dstd::CStringView path) noexcept {
 #endif
 }
 
-dstd::Path find_mountpoint(dstd::CStringView path) noexcept {
-    const auto absolute =
-        dstd::fs::absolute(dstd::PathView(probe_path(path.view()).str()));
+dstd::Path find_mountpoint(dstd::PathView path) noexcept {
+    const auto absolute = dstd::fs::absolute(probe_path(path));
     if (!absolute) return {};
     dstd::Path cur = dstd::normalize(absolute->view());
     // Climb until the parent crosses a device boundary.
     while (cur.str() != cur.view().root()) {
         const dstd::PathView parent = cur.view().parent();
         if (parent.empty() || parent.str() == cur.str()) break;
-        const dstd::Path parent_path(parent.str());
+        const dstd::Path parent_path(parent);
         if (!same_device(cur, parent_path)) return cur;
         cur = parent_path;
     }
@@ -191,14 +189,14 @@ dstd::Vector<MountInfo> list_mounts() noexcept {
     return mounts;
 }
 
-StripeInfo lustre_stripe([[maybe_unused]] dstd::CStringView path) noexcept {
+StripeInfo lustre_stripe([[maybe_unused]] dstd::PathView path) noexcept {
     StripeInfo info;
 #ifdef DFTRACER_UTILS_HAVE_LUSTREAPI
     // Every value above this is a layout sentinel (LLAPI_LAYOUT_DEFAULT, the
     // raid0 or wide pattern markers), never a byte count.
     constexpr std::uint64_t MAX_STRIPE_BYTES = std::uint64_t{1} << 40;
 
-    const dstd::Path probe = probe_path(path.view());
+    const dstd::Path probe = probe_path(path);
     // The layout, not a single getstripe ioctl: a progressive file layout
     // (PFL) has several components with a stripe size each.
     struct llapi_layout* layout =

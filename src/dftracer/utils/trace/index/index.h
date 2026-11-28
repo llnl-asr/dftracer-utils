@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/store/store.h>
@@ -22,7 +23,7 @@ using SourceStat = dftracer::utils::store::SourceStat;
 /// True when the file at `path`, now `size` bytes, holds more than `stored` and
 /// its first `stored.size` bytes still match the sampled hash in `stored`. The
 /// bytes past `stored.size` are not read and may be short or bad.
-bool is_append_of(dstd::StringView path, std::uint64_t size,
+bool is_append_of(dstd::PathView path, std::uint64_t size,
                   const SourceStat& stored);
 
 /// What a snapshot knows about a file or one of its extensions.
@@ -114,7 +115,7 @@ class Index {
    public:
     /// `root` is the index directory. Nothing is created until the first
     /// build.
-    static dstd::Expected<Index, dstd::Error> open(dstd::StringView root);
+    static dstd::Expected<Index, dstd::Error> open(dstd::PathView root);
 
     dstd::Expected<Snapshot, dstd::Error> snapshot() const;
 
@@ -147,7 +148,7 @@ class Index {
 
 /// Closes the kept handle of one index root so a later open sees a fresh
 /// root. Call it before the root is deleted or rebuilt.
-void release_root(dstd::StringView root);
+void release_root(dstd::PathView root);
 /// Closes every kept root, every cache folder and every store writer, for an
 /// exit while the runtime still runs. Each step is safe to repeat.
 void release_all_roots();

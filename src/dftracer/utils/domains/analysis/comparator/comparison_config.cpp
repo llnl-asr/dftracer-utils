@@ -126,8 +126,8 @@ bool ComparisonConfig::parse_node(simdjson::dom::element val,
 
 // static
 dstd::Optional<ComparisonConfig> ComparisonConfig::from_json_file(
-    dstd::StringView path, dstd::String& error) {
-    auto loaded = dstd::fs::read_file(dstd::PathView(path));
+    dstd::PathView path, dstd::String& error) {
+    auto loaded = dstd::fs::read_file(path);
     if (!loaded) {
         error = dstd::fmt<"failed to read or parse JSON file: {}">(path);
         return dstd::nullopt;
@@ -149,15 +149,19 @@ dstd::Optional<ComparisonConfig> ComparisonConfig::from_json_file(
 
     ComparisonConfig cfg;
 
-    if (!member_string(root, "baseline", cfg.baseline)) {
+    dstd::String baseline_text;
+    if (!member_string(root, "baseline", baseline_text)) {
         error = "missing required string field 'baseline'";
         return dstd::nullopt;
     }
 
-    if (!member_string(root, "variant", cfg.variant)) {
+    cfg.baseline = dstd::Path(baseline_text);
+    dstd::String variant_text;
+    if (!member_string(root, "variant", variant_text)) {
         error = "missing required string field 'variant'";
         return dstd::nullopt;
     }
+    cfg.variant = dstd::Path(variant_text);
 
     auto defaults_result = root["defaults"];
     if (!defaults_result.error() &&
@@ -191,8 +195,8 @@ dstd::Optional<ComparisonConfig> ComparisonConfig::from_json_file(
 }
 
 // static
-ComparisonConfig ComparisonConfig::from_cli(dstd::String baseline,
-                                            dstd::String variant,
+ComparisonConfig ComparisonConfig::from_cli(dstd::Path baseline,
+                                            dstd::Path variant,
                                             dstd::String query,
                                             dstd::StringView group_by_str) {
     ComparisonConfig cfg;
@@ -255,7 +259,7 @@ void ComparisonConfig::resolve() {
 
 // static
 dstd::Optional<ComparisonConfig> ComparisonConfig::from_preset(
-    dstd::StringView preset, dstd::String baseline, dstd::String variant) {
+    dstd::StringView preset, dstd::Path baseline, dstd::Path variant) {
     if (preset != "dlio") return dstd::nullopt;
 
     ComparisonConfig cfg;

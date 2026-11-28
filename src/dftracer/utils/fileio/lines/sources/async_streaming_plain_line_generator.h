@@ -28,9 +28,9 @@ namespace dftracer::utils::fileio::lines::sources {
  * first.
  */
 inline coro::AsyncGenerator<dstd::Result<Line>> async_streaming_plain_lines(
-    dstd::String file_path, std::size_t start_line = 0,
-    std::size_t end_line = 0, std::size_t chunk_size = std::size_t{1} << 20) {
-    auto chunks = read_binary_file(dstd::Path(file_path), chunk_size);
+    dstd::Path file_path, std::size_t start_line = 0, std::size_t end_line = 0,
+    std::size_t chunk_size = std::size_t{1} << 20) {
+    auto chunks = read_binary_file(file_path, chunk_size);
     dstd::String line_buffer;
     std::size_t current_line = 0;
 

@@ -85,9 +85,9 @@ plugins::host::ConfigTree config_of(dstd::StringView json) {
 dstd::Result<plugins::host::Plugins> load_reference(
     const dftu_utils_test::TestEnvironment& env, dstd::StringView extra = {}) {
     auto set = plugins::host::Plugins::builder()
-                   .add(REFERENCE_PLUGIN_PATH,
-                        config_of(R"({"workdir": ")" + env.dir() + "\"" +
-                                  dstd::String(extra) + "}"))
+                   .add(dstd::Path(REFERENCE_PLUGIN_PATH),
+                        config_of(dstd::fmt<R"({"workdir": "{}"{}})">(env.dir(),
+                                                                      extra)))
                    .build();
     INFO((set.has_value() ? dstd::String{}
                           : dstd::String(set.error().message())));

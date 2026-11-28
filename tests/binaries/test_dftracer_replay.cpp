@@ -125,7 +125,7 @@ ReplayRun replay_trace(dstd::CStringView binary, dstd::StringView tag,
                        dstd::StringView file, dstd::Vector<dstd::String> flags,
                        Make make) {
     dftu_utils_test::TempDir dir(tag);
-    const dstd::String trace_file = dir.file(file);
+    const dstd::String trace_file = dftu_utils_test::cli_arg(dir.file(file));
     make(trace_file);
     flags.push_back(trace_file);
     ReplayRun r;

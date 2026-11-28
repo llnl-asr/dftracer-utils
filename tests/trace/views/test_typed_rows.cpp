@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -44,8 +45,8 @@ struct Event {
 
 // Record i: op read on even i, lat i, io.off 10*i on multiples of 3, tags on
 // multiples of 5, and hosts on multiples of 7.
-dstd::String write_access(TestEnvironment& env, dstd::StringView extra) {
-    const dstd::String plain = env.dir() + "/access.ndjson";
+dstd::Path write_access(TestEnvironment& env, dstd::StringView extra) {
+    const dstd::Path plain = env.dir() / "access.ndjson";
     {
         dftu_utils_test::FileOut out(plain);
         for (int i = 0; i < RECORDS; ++i) {
@@ -130,7 +131,7 @@ TEST_SUITE("TypedRows") {
 
     TEST_CASE("dftracer metadata records are left out unless selected") {
         TestEnvironment env(10);
-        const dstd::String pfw = env.dir() + "/meta.pfw";
+        const dstd::Path pfw = env.dir() / "meta.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             ofs << R"({"ph":4,"name":"process_name","pid":1,"tid":1,)"
@@ -141,7 +142,7 @@ TEST_SUITE("TypedRows") {
                        R"("tid":1,"ts":)"
                     << 1000 + i << R"(,"dur":5,"args":{"size":)" << i << "}}\n";
         }
-        const dstd::String gz = test_view_common::gzip_pfw(pfw);
+        const dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
         const auto events = run(rows<Event>(view_of(gz)));
         REQUIRE(events.size() == 20);
         for (const Event& e : events) {
@@ -158,7 +159,7 @@ TEST_SUITE("TypedRows") {
 
     TEST_CASE("lines with a huge number, a bad escape or bad bytes are kept") {
         TestEnvironment env(10);
-        const dstd::String plain = env.dir() + "/wide.ndjson";
+        const dstd::Path plain = env.dir() / "wide.ndjson";
         {
             dftu_utils_test::FileOut out(plain);
             out << R"({"k":1,"inf":1e400,"s":"a"})" << "\n";
@@ -171,7 +172,7 @@ TEST_SUITE("TypedRows") {
             out << R"({"k":7,"big":123456789012345678901234567890,"s":"f"})"
                 << "\n";
         }
-        const dstd::String gz = gzip_and_index(plain, 1 << 20);
+        const dstd::Path gz = gzip_and_index(plain, 1 << 20);
         auto got = run(rows<Wide>(view_of(gz)));
         REQUIRE(got.size() == 7);
         std::sort(got.begin(), got.end(),

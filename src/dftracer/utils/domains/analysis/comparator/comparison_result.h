@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -105,8 +106,8 @@ struct TraceMetadata {
 
 /// Top-level output of the comparison pipeline.
 struct ComparisonOutput {
-    dstd::String baseline_path;
-    dstd::String variant_path;
+    dstd::Path baseline_path;
+    dstd::Path variant_path;
     std::size_t baseline_file_count = 0;
     std::size_t variant_file_count = 0;
     TraceMetadata baseline_meta;

@@ -246,7 +246,7 @@ Expected expected_durable(int round) {
     return out;
 }
 
-std::size_t count_data_files(dstd::StringView root) {
+std::size_t count_data_files(dstd::PathView root) {
     std::size_t count = 0;
     for (const auto& e : dftu_utils_test::list_dir(root)) {
         const dstd::String name(e.path.view().filename());
@@ -316,7 +316,7 @@ void check_exactly_once(const engine::Snapshot& snapshot,
                                       << dump.report(expected));
 }
 
-void check_root(dstd::StringView root, int round) {
+void check_root(dstd::PathView root, int round) {
     auto opened = open_snapshot(root);
     const engine::Snapshot& snapshot = *opened;
 
@@ -446,7 +446,7 @@ coro::CoroTask<int> run_workload(engine::Writer& writer, const Namespaces& ids,
     co_return 0;
 }
 
-void run_child(dstd::StringView root, int child, int round, int barrier_read) {
+void run_child(dstd::PathView root, int child, int round, int barrier_read) {
     // The runtime is built before the barrier so the create that follows the
     // barrier is the first store call this process makes.
     Runtime runtime(RUNTIME_THREADS);
@@ -566,7 +566,7 @@ void reap_children(dstd::Span<const pid_t> pids) {
     }
 }
 
-void run_round(dstd::StringView root, int round) {
+void run_round(dstd::PathView root, int round) {
     int barrier[2];
     if (::pipe(barrier) != 0) {
         FAIL("pipe failed: " << std::strerror(errno));
@@ -599,12 +599,12 @@ void run_round(dstd::StringView root, int round) {
     reap_children(pids);
 }
 
-void copy_files(dstd::StringView from, dstd::StringView to) {
+void copy_files(dstd::PathView from, dstd::PathView to) {
     for (const auto& entry : dftu_utils_test::list_dir(from)) {
         if (!(entry.kind == dstd::fs::FileKind::File)) continue;
-        REQUIRE(dstd::fs::copy_file(
-                    entry.path, dstd::Path(to) / entry.path.view().filename(),
-                    dstd::fs::CopyMode::Overwrite)
+        REQUIRE(dstd::fs::copy_file(entry.path,
+                                    to / entry.path.view().filename(),
+                                    dstd::fs::CopyMode::Overwrite)
                     .has_value());
     }
 }
@@ -619,12 +619,12 @@ TEST_CASE("processes: eight writers on one root read back once") {
     // starts the default runtime's workers, and ThreadSanitizer refuses a
     // fork after that. Data files never change once closed, so a copy taken
     // after round one is the root as round one left it.
-    run_round(dir.str(), 1);
-    copy_files(dir.str(), first.str());
-    run_round(dir.str(), 2);
+    run_round(dir.path(), 1);
+    copy_files(dir.path(), first.path());
+    run_round(dir.path(), 2);
 
-    check_root(first.str(), 1);
-    check_root(dir.str(), 2);
+    check_root(first.path(), 1);
+    check_root(dir.path(), 2);
 }
 
 TEST_CASE("processes: the exactly-once check rejects a duplicate row") {

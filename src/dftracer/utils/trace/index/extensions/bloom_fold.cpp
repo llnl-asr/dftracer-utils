@@ -503,14 +503,13 @@ dstd::Result<void> BloomFold::step(
 }
 
 BloomFold::Lane BloomFold::open(const trace::views::detail::FoldBatch& batch) {
-    const dstd::StringView file = batch.unit.file_path;
+    const dstd::StringView file = batch.unit.file_path.str();
     if (!last_state_ || last_file_ != file) {
         last_state_ = &files_[file];
         last_file_.assign(file);
     }
     FileState& fs = *last_state_;
-    if (fs.index_path.empty())
-        fs.index_path.assign(dstd::StringView(batch.unit.index_path));
+    if (fs.index_path.empty()) fs.index_path = batch.unit.index_path;
 
     const std::uint64_t cp = batch.unit.checkpoint_idx;
     auto it = fs.chunks.find(cp);
@@ -535,7 +534,7 @@ void BloomFold::observe(const Lane& lane,
 }
 
 void BloomFold::drop_unit(const trace::views::detail::ScanUnit& unit) {
-    auto it = files_.find(unit.file_path);
+    auto it = files_.find(unit.file_path.str());
     if (it == files_.end()) return;
     it->second.chunks.erase(unit.checkpoint_idx);
     it->second.auto_chunks.erase(unit.checkpoint_idx);

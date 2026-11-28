@@ -96,7 +96,7 @@ TEST_CASE("plugin host: trace write then read round-trips events") {
         host.get_service(host.h, DFTU_SVC_TRACE));
     REQUIRE(tr != nullptr);
 
-    dstd::String trace = env.dir() + "/out.pfw.gz";
+    dstd::Path trace = env.dir() / "out.pfw.gz";
     dftu_trace_writer* w = nullptr;
     REQUIRE(tr->trace_open_write(fx.ctx(), host.h, trace.c_str(), &w) ==
             DFTU_OK);
@@ -157,7 +157,7 @@ TEST_CASE(
         host.get_service(host.h, DFTU_SVC_TRACE));
     REQUIRE(tr != nullptr);
 
-    const dstd::String pfw = env.dir() + "/refused.pfw";
+    const dstd::Path pfw = env.dir() / "refused.pfw";
     {
         dftu_utils_test::FileOut ofs(pfw);
         ofs << R"({"ph":1,"name":"a","cat":"P","pid":1,"tid":1,"ts":100,"dur":5,"args":{"x":1e400}})"
@@ -174,8 +174,8 @@ TEST_CASE(
             << R"({"ph":1,"name":"e","cat":"P","pid":1,"tid":1,"ts":140,"dur":5})"
             << "\n";
     }
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
     dstd::fs::remove(pfw).discard();
 
     struct Sink {
@@ -210,9 +210,9 @@ TEST_CASE("plugin host: trace close writes line-ended members and the tail") {
         host.get_service(host.h, DFTU_SVC_TRACE));
     REQUIRE(tr != nullptr);
 
-    const dstd::String dir = env.dir() + "/tw";
+    const dstd::Path dir = env.dir() / "tw";
     ::mkdir(dir.c_str(), 0755);
-    const dstd::String trace = dir + "/big.pfw.gz";
+    const dstd::Path trace = dir / "big.pfw.gz";
     dftu_trace_writer* w = nullptr;
     REQUIRE(tr->trace_open_write(fx.ctx(), host.h, trace.c_str(), &w) ==
             DFTU_OK);
@@ -255,7 +255,7 @@ TEST_CASE("plugin host: trace write prints a float arg with 17 digits") {
 
     dftu_trace_writer* w = nullptr;
     REQUIRE(tr->trace_open_write(fx.ctx(), host.h,
-                                 (env.dir() + "/f.pfw.gz").c_str(),
+                                 (env.dir() / "f.pfw.gz").c_str(),
                                  &w) == DFTU_OK);
     REQUIRE(w != nullptr);
     const double values[3] = {0.1, 100.0, 1e20};
@@ -278,14 +278,14 @@ TEST_CASE(
     "plugin host: a trace_read callback that returns an error fails the read") {
     dftu_utils_test::TestEnvironment env(0);
     HostFixture fx;
-    const dstd::String pfw = env.dir() + "/throw.pfw";
+    const dstd::Path pfw = env.dir() / "throw.pfw";
     {
         dftu_utils_test::FileOut ofs(pfw);
         ofs << R"({"ph":1,"name":"a","cat":"P","pid":1,"tid":1,"ts":100,"dur":5})"
             << "\n";
     }
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
     dstd::fs::remove(pfw).discard();
 
     dftracer::utils::plugins::Host h =

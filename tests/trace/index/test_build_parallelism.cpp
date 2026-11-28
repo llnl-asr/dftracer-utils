@@ -29,7 +29,7 @@ constexpr int FILES = 64;
 constexpr std::size_t WORKERS = 8;
 
 trace::index::build::IndexBuildBatchResult build_with(
-    dstd::Span<const dstd::String> files, dstd::CStringView index_dir,
+    dstd::Span<const dstd::Path> files, dstd::PathView index_dir,
     std::size_t workers) {
     trace::index::build::IndexBuildBatchResult result;
     Runtime rt(workers);
@@ -37,7 +37,7 @@ trace::index::build::IndexBuildBatchResult build_with(
         auto config =
             dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
         config->file_paths.assign(files.begin(), files.end());
-        config->index_dir = index_dir;
+        config->index_dir = dstd::Path(index_dir.str());
         config->parallelism = workers;
         result = co_await trace::index::build::BatchBuilder::process(
             std::move(config));
@@ -52,12 +52,12 @@ trace::index::build::IndexBuildBatchResult build_with(
 TEST_SUITE("IndexBuildParallelism") {
     TEST_CASE("an index build of many files keeps every worker busy") {
         dftu_utils_test::TestEnvironment env(10);
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         for (int i = 0; i < FILES; ++i)
             files.emplace_back(write_small_trace(env.dir(), i));
 
-        const auto many = build_with(files, env.dir() + "/idx_many", WORKERS);
-        const auto one = build_with(files, env.dir() + "/idx_one", 1);
+        const auto many = build_with(files, env.dir() / "idx_many", WORKERS);
+        const auto one = build_with(files, env.dir() / "idx_one", 1);
 
         REQUIRE(many.indexed == FILES);
         REQUIRE(one.indexed == FILES);

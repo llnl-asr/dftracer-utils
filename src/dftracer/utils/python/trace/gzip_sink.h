@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/fileio/gzip_line_writer.h>
 #include <dftracer/utils/python/core/error_exception.h>
@@ -19,12 +20,12 @@ namespace dftracer::utils::python::trace {
 // the last newline wait for the next piece or the end of the stream.
 class GzipSink : public dftracer::utils::trace::views::ExportSink {
    public:
-    GzipSink(dstd::StringView path, int level) {
+    GzipSink(dstd::Path path, int level) {
         fileio::GzipWriterOptions opts;
         opts.member_size = 4 * 1024 * 1024;
         opts.level = level;
         writer_.emplace(dftracer::utils::python::core::py_unwrap(
-            fileio::GzipLineWriterBlocking::open(dstd::String(path),
+            fileio::GzipLineWriterBlocking::open(std::move(path),
                                                  std::move(opts))));
     }
     // Without close(), an export that failed part way still removes its

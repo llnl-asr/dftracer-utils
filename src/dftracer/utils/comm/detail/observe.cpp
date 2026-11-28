@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <unistd.h>
@@ -61,19 +62,19 @@ void add_rows(const KindTable& table, std::uint64_t group,
 
 }  // namespace
 
-dstd::SharedPtr<Tracer> Tracer::make(dstd::StringView directory) {
+dstd::SharedPtr<Tracer> Tracer::make(dstd::Path directory) {
     if (directory.empty()) return {};
-    const auto made = dstd::fs::create_directories(dstd::PathView(directory));
+    const auto made = dstd::fs::create_directories(directory);
     if (!made.has_value()) {
         DFTRACER_UTILS_LOG_WARN("comm trace: cannot make the directory {}: {}",
-                                directory, made.error().message());
+                                directory.str(), made.error().message());
         return {};
     }
-    return dstd::make_shared<Tracer>(dstd::String(directory),
+    return dstd::make_shared<Tracer>(std::move(directory),
                                      g_next_tracer.fetch_add(1, RELAXED));
 }
 
-Tracer::Tracer(dstd::String directory, std::uint64_t number)
+Tracer::Tracer(dstd::Path directory, std::uint64_t number)
     : directory_(std::move(directory)),
       pid_(static_cast<std::uint64_t>(::getpid())),
       number_(number) {}
@@ -91,8 +92,8 @@ void Tracer::event(std::uint32_t world_rank, CallKind kind, std::uint64_t group,
     std::lock_guard<std::mutex> lock(mutex_);
     Sink& sink = sinks_[world_rank];
     if (sink.path.empty()) {
-        sink.path = dstd::fmt<"{}/comm-{}-{}-{}.pfw">(directory_, world_rank,
-                                                      pid_, number_);
+        sink.path = directory_ /
+                    dstd::fmt<"comm-{}-{}-{}.pfw">(world_rank, pid_, number_);
     }
     dstd::fmt_append<
         R"({"id":{},"name":"{}","cat":"comm","pid":{},"tid":{},"ts":{},"dur":{},"ph":1,)">(
@@ -107,18 +108,17 @@ void Tracer::event(std::uint32_t world_rank, CallKind kind, std::uint64_t group,
         write_locked(sink);
 }
 
-void Tracer::warn_once(dstd::StringView path, const dstd::Error& why) {
+void Tracer::warn_once(dstd::PathView path, const dstd::Error& why) {
     if (warned_) return;
     warned_ = true;
-    DFTRACER_UTILS_LOG_WARN("comm trace: cannot write {}: {}", path,
+    DFTRACER_UTILS_LOG_WARN("comm trace: cannot write {}: {}", path.str(),
                             why.message());
 }
 
 void Tracer::write_locked(Sink& sink) {
     if (sink.buffer.empty() && sink.started) return;
     if (!sink.started) {
-        const auto first =
-            dstd::fs::write_file(dstd::PathView(sink.path), "[\n");
+        const auto first = dstd::fs::write_file(sink.path, "[\n");
         if (!first.has_value()) {
             warn_once(sink.path, first.error());
             sink.buffer.clear();
@@ -127,8 +127,7 @@ void Tracer::write_locked(Sink& sink) {
         sink.started = true;
     }
     if (!sink.buffer.empty()) {
-        const auto more =
-            dstd::fs::append_file(dstd::PathView(sink.path), sink.buffer);
+        const auto more = dstd::fs::append_file(sink.path, sink.buffer);
         if (!more.has_value()) warn_once(sink.path, more.error());
         sink.buffer.clear();
     }

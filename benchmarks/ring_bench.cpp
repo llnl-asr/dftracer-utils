@@ -5,6 +5,7 @@
 #ifdef DFTRACER_UTILS_HAVE_IO_URING
 
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/io/io_uring_prep.h>
@@ -138,8 +139,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const int rounds = argc > 2 ? std::atoi(argv[2]) : 7;
-    dstd::String path(argv[1]);
-    path += "/ring_bench.dat";
+    const dstd::Path path = dstd::PathView(argv[1]) / "ring_bench.dat";
     const int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
     if (fd < 0) return 1;
     {

@@ -94,8 +94,8 @@ static int CheckpointIndexer_init(CheckpointIndexerObject *self, PyObject *args,
     if (index_path) {
         self->index_path = PyUnicode_FromString(index_path);
     } else {
-        const dftracer::utils::dstd::String resolved_index_path =
-            dftracer::utils::trace::internal::determine_index_path(gz_path, "");
+        const dftracer::utils::dstd::Path resolved_index_path =
+            dftracer::utils::trace::internal::determine_index_path(gz_path);
         self->index_path = PyUnicode_FromString(resolved_index_path.c_str());
     }
 
@@ -154,16 +154,14 @@ bloom_build_config(CheckpointIndexerObject *self) {
     if (!gz || !idx) return nullptr;
 
     auto batch_config = dstd::make_shared<IndexBuildBatchConfig>();
-    batch_config->file_paths.emplace_back(gz);
+    batch_config->file_paths.emplace_back(dstd::StringView(gz));
     batch_config->checkpoint_size =
         static_cast<std::size_t>(self->checkpoint_size);
     batch_config->parallelism = 1;
 
-    const dstd::StringView idx_str(idx);
-    auto pos = idx_str.find_last_of('/');
-    if (pos != dstd::StringView::npos) {
-        batch_config->index_dir = idx_str.substr(0, pos);
-    }
+    const dstd::PathView idx_dir =
+        dstd::PathView(dstd::StringView(idx)).parent();
+    if (!idx_dir.empty()) batch_config->index_dir = dstd::Path(idx_dir);
     return batch_config;
 }
 

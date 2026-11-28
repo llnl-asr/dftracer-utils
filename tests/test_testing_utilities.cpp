@@ -98,12 +98,12 @@ TEST_SUITE("testing utilities") {
 
     TEST_CASE("gz_first_line returns the first non-empty line") {
         ScopedTestDir dir("gzline_probe");
-        const dstd::String plain = dir.file("in.txt");
+        const dstd::Path plain = dir.file("in.txt");
         {
             dftu_utils_test::FileOut ofs(plain);
             ofs << "\n\nfirst real line\nsecond\n";
         }
-        const dstd::String gz = dir.file("in.txt.gz");
+        const dstd::Path gz = dir.file("in.txt.gz");
         REQUIRE(compress_file_to_gzip(plain, gz));
         CHECK(gz_first_line(gz) == "first real line");
         CHECK(gz_first_line(dir.file("absent.gz")).empty());

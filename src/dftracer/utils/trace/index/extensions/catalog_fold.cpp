@@ -34,12 +34,11 @@ void add_path_stat(
 
 dstd::Result<void> CatalogFold::step(
     const trace::views::detail::FoldBatch& batch) {
-    const dstd::StringView file = batch.unit.file_path;
+    const dstd::StringView file = batch.unit.file_path.str();
     auto it = files_.find(file);
     if (it == files_.end()) it = files_.try_emplace(dstd::String(file)).first;
     FileState& fs = it->second;
-    if (fs.index_path.empty())
-        fs.index_path.assign(dstd::StringView(batch.unit.index_path));
+    if (fs.index_path.empty()) fs.index_path = batch.unit.index_path;
     for (const auto& e : batch.events) {
         if (e.phase == trace::RecordPhase::Metadata) continue;
         for (const auto& [leaf_id, tag] : e.schema_leaves)

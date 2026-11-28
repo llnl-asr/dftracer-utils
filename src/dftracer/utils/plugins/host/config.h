@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -34,7 +35,7 @@ class ConfigTree {
 
     // An error with code Io (unreadable file), Parse (bad JSON) or
     // InvalidArgument (a root that is not an object).
-    static dstd::Result<ConfigTree> from_json_file(dstd::StringView path);
+    static dstd::Result<ConfigTree> from_json_file(dstd::PathView path);
 
     // An error with code Parse (bad JSON) or InvalidArgument (a root that is
     // not an object).

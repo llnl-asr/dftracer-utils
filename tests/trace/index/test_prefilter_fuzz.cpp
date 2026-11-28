@@ -193,11 +193,11 @@ struct ViewCounts {
     std::uint64_t plain = 0;
 };
 
-ViewCounts view_counts(dstd::CStringView gz, const duql::Query& q) {
+ViewCounts view_counts(dstd::PathView gz, const duql::Query& q) {
     trace::views::detail::ViewPlan vp;
     vp.files.push_back(
-        {dstd::String(gz),
-         dftracer::utils::trace::internal::determine_index_path(gz, "")});
+        {dstd::Path(gz),
+         dftracer::utils::trace::internal::determine_index_path(gz)});
     vp.query = q;
     auto vdef = dftu_utils_test::ok(trace::views::detail::make_vdef(vp, false));
     auto run = [&]() -> dftracer::utils::coro::CoroTask<ViewCounts> {
@@ -227,9 +227,9 @@ ViewCounts view_counts(dstd::CStringView gz, const duql::Query& q) {
     return dftu_utils_test::ok(run().get());
 }
 
-std::size_t reader_count(dstd::CStringView gz, dstd::StringView text) {
+std::size_t reader_count(dstd::PathView gz, dstd::StringView text) {
     auto run = [&]() -> dftracer::utils::coro::CoroTask<std::size_t> {
-        trace::reader::TraceReader r({.file_path = dstd::String(gz)});
+        trace::reader::TraceReader r({.file_path = dstd::Path(gz)});
         trace::reader::ReadConfig cfg;
         cfg.query = text;
         cfg.buffer_size = READ_BUFFER_BYTES;
@@ -245,11 +245,11 @@ std::size_t reader_count(dstd::CStringView gz, dstd::StringView text) {
     return dftu_utils_test::ok(run().get());
 }
 
-dstd::String write_and_index(dstd::CStringView dir, dstd::StringView name,
-                             dstd::Span<const dstd::String> lines) {
+dstd::Path write_and_index(dstd::PathView dir, dstd::StringView name,
+                           dstd::Span<const dstd::String> lines) {
     dstd::String out;
     for (const auto& l : lines) dstd::fmt_append<"{}\n">(out, l);
-    const dstd::String gz =
+    const dstd::Path gz =
         trace_index_helpers::write_multimember_gz(dir, name, out, MEMBER_BYTES);
     REQUIRE(dftu_utils_test::build_index(gz));
     return gz;
@@ -261,7 +261,7 @@ TEST_CASE("the pre-filter never drops a match") {
     dftu_utils_test::TestEnvironment env(10);
     std::mt19937 rng(20260925);
     const auto lines = make_lines(rng, EVENT_LINES);
-    const dstd::String gz = write_and_index(env.dir(), "fuzz.pfw", lines);
+    const dstd::Path gz = write_and_index(env.dir(), "fuzz.pfw", lines);
 
     simdjson::dom::parser parser;
     dstd::Vector<simdjson::padded_string> padded;
@@ -302,7 +302,7 @@ TEST_CASE("the pre-filter never drops a match on generic records") {
             c + "[" + dstd::to_string(rng() % 50) + sep +
             dstd::to_string(pick(PIDS)) + "]}");
     }
-    const dstd::String gz = write_and_index(env.dir(), "fuzz.ndjson", lines);
+    const dstd::Path gz = write_and_index(env.dir(), "fuzz.ndjson", lines);
 
     auto leaf = [&]() -> dstd::String {
         switch (rng() % 9) {

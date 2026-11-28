@@ -31,7 +31,7 @@ using namespace dftracer::utils;
 namespace {
 
 dstd::String destroy_marks(dstd::StringView marker) {
-    auto text = dstd::fs::read_file(dstd::PathView(marker));
+    auto text = dstd::fs::read_file(marker);
     return text ? dstd::String(*text) : dstd::String();
 }
 
@@ -39,28 +39,28 @@ dstd::String destroy_marks(dstd::StringView marker) {
 
 TEST_CASE("a plugin the host rejects after its factory is destroyed") {
     dftu_utils_test::TestEnvironment env;
-    const dstd::String marker = env.dir() + "/reject_destroy.marker";
+    const dstd::Path marker = env.dir() / "reject_destroy.marker";
     ::setenv("REJECT_DESTROY_MARKER", marker.c_str(), 1);
 
     SUBCASE("a config violation") {
         ::unsetenv("REJECT_DESTROY_PLAN");
         auto set = plugins::host::Plugins::builder()
-                       .add(REJECT_DESTROY_PLUGIN_PATH)
+                       .add(dstd::Path(REJECT_DESTROY_PLUGIN_PATH))
                        .build();
         REQUIRE_FALSE(set.has_value());
-        CHECK(destroy_marks(marker) == "d");
+        CHECK(destroy_marks(marker.str()) == "d");
     }
 
     SUBCASE("a plan_duql that does not parse") {
         ::setenv("REJECT_DESTROY_PLAN", "this is ((( not a query", 1);
-        auto set =
-            plugins::host::Plugins::builder()
-                .add(REJECT_DESTROY_PLUGIN_PATH, dstd::String("{\"n\": 1}"))
-                .build();
+        auto set = plugins::host::Plugins::builder()
+                       .add(dstd::Path(REJECT_DESTROY_PLUGIN_PATH),
+                            dstd::String("{\"n\": 1}"))
+                       .build();
         REQUIRE_FALSE(set.has_value());
         CHECK(set.error().message().find("does not parse") !=
               dstd::String::npos);
-        CHECK(destroy_marks(marker) == "d");
+        CHECK(destroy_marks(marker.str()) == "d");
     }
     ::unsetenv("REJECT_DESTROY_PLAN");
     ::unsetenv("REJECT_DESTROY_MARKER");
@@ -95,7 +95,7 @@ ViewFile make_trace(dftu_utils_test::TestEnvironment& env,
 
 TEST_CASE("an op registered by the factory is live before the scan") {
     auto set = plugins::host::Plugins::builder()
-                   .add(FACTORY_REGISTERS_OP_PLUGIN_PATH)
+                   .add(dstd::Path(FACTORY_REGISTERS_OP_PLUGIN_PATH))
                    .build();
     INFO((set.has_value() ? dstd::String{}
                           : dstd::String(set.error().message())));
@@ -119,7 +119,7 @@ TEST_CASE("an op registered by the factory is live before the scan") {
 
 TEST_CASE("describe() lists the ops a plugin's factory registered") {
     auto set = plugins::host::Plugins::builder()
-                   .add(FACTORY_REGISTERS_OP_PLUGIN_PATH)
+                   .add(dstd::Path(FACTORY_REGISTERS_OP_PLUGIN_PATH))
                    .build();
     INFO((set.has_value() ? dstd::String{}
                           : dstd::String(set.error().message())));
@@ -141,7 +141,7 @@ TEST_CASE(
     "the plugin can be reloaded") {
     {
         auto set = plugins::host::Plugins::builder()
-                       .add(FACTORY_REGISTERS_OP_PLUGIN_PATH)
+                       .add(dstd::Path(FACTORY_REGISTERS_OP_PLUGIN_PATH))
                        .build();
         INFO((set.has_value() ? dstd::String{}
                               : dstd::String(set.error().message())));
@@ -157,7 +157,7 @@ TEST_CASE(
     // registration (a stale entry would otherwise trip "no silent
     // shadowing").
     auto set2 = plugins::host::Plugins::builder()
-                    .add(FACTORY_REGISTERS_OP_PLUGIN_PATH)
+                    .add(dstd::Path(FACTORY_REGISTERS_OP_PLUGIN_PATH))
                     .build();
     INFO((set2.has_value() ? dstd::String{}
                            : dstd::String(set2.error().message())));
@@ -167,7 +167,7 @@ TEST_CASE(
 
 TEST_CASE("the scan-time host refuses to register an op") {
     auto set = plugins::host::Plugins::builder()
-                   .add(SCAN_REGISTERS_OP_PLUGIN_PATH)
+                   .add(dstd::Path(SCAN_REGISTERS_OP_PLUGIN_PATH))
                    .build();
     plugins::host::PluginRun run = test_plugin_common::require_run(
         set, [](auto& env) { return make_trace(env, "scanreg"); },
@@ -183,8 +183,9 @@ TEST_CASE("the scan-time host refuses to register an op") {
 }
 
 TEST_CASE("the C++ builder registers a fold, an op and a state at once") {
-    auto set =
-        plugins::host::Plugins::builder().add(BUILDER_PLUGIN_PATH).build();
+    auto set = plugins::host::Plugins::builder()
+                   .add(dstd::Path(BUILDER_PLUGIN_PATH))
+                   .build();
     INFO((set.has_value() ? dstd::String{}
                           : dstd::String(set.error().message())));
     REQUIRE(set.has_value());
@@ -209,7 +210,7 @@ TEST_CASE("the C++ builder registers a fold, an op and a state at once") {
 
 TEST_CASE("a factory reaching past the registration surface fails the load") {
     auto set = plugins::host::Plugins::builder()
-                   .add(FACTORY_ESCAPES_PLUGIN_PATH)
+                   .add(dstd::Path(FACTORY_ESCAPES_PLUGIN_PATH))
                    .build();
 
     REQUIRE_FALSE(set.has_value());

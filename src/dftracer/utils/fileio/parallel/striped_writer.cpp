@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -21,7 +22,7 @@ namespace {
 
 class StripedWriter final : public ParallelWriter {
    public:
-    coro::CoroTask<int> open(dstd::String path, std::size_t worker_count,
+    coro::CoroTask<int> open(dstd::Path path, std::size_t worker_count,
                              bool /*gzip_extension*/,
                              coro::Scope* /*scope*/) override {
         path_ = std::move(path);
@@ -29,7 +30,7 @@ class StripedWriter final : public ParallelWriter {
             path_, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) {
             DFTRACER_UTILS_LOG_ERROR("Failed to open striped output: {}",
-                                     path_);
+                                     path_.str());
             co_return -1;
         }
         fd_ = static_cast<int>(fd);
@@ -59,8 +60,8 @@ class StripedWriter final : public ParallelWriter {
             fd_, reinterpret_cast<const std::uint8_t*>(data.data()),
             data.size(), static_cast<off_t>(base));
         if (rc != 0)
-            DFTRACER_UTILS_LOG_ERROR("pwrite failed on {} at offset {}", path_,
-                                     static_cast<long long>(base));
+            DFTRACER_UTILS_LOG_ERROR("pwrite failed on {} at offset {}",
+                                     path_.str(), static_cast<long long>(base));
         co_return rc;
     }
 
@@ -75,7 +76,7 @@ class StripedWriter final : public ParallelWriter {
         co_return static_cast<int>(rc);
     }
 
-    dstd::Vector<dstd::String> output_paths() const override { return {path_}; }
+    dstd::Vector<dstd::Path> output_paths() const override { return {path_}; }
 
     dstd::Optional<MemberSpan> last_member(
         std::size_t worker_idx) const override {
@@ -115,12 +116,12 @@ class StripedWriter final : public ParallelWriter {
             fd_, reinterpret_cast<const std::uint8_t*>(data.data()),
             data.size(), static_cast<off_t>(base));
         if (rc != 0)
-            DFTRACER_UTILS_LOG_ERROR("pwrite failed on {} at offset {}", path_,
-                                     static_cast<long long>(base));
+            DFTRACER_UTILS_LOG_ERROR("pwrite failed on {} at offset {}",
+                                     path_.str(), static_cast<long long>(base));
         co_return rc;
     }
 
-    dstd::String path_;
+    dstd::Path path_;
     int fd_ = -1;
     std::atomic<std::uint64_t> offset_{0};
     dstd::Vector<dstd::Vector<MemberSpan>> per_worker_layout_;

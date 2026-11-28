@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -457,8 +458,8 @@ class LazyFrame {
     /// row a filter keeps. The index is the one in `index_dir`, or the one
     /// beside the file when `index_dir` is empty. A file with no index, or one
     /// that changed since it was indexed, is read whole.
-    static LazyFrame scan_file(dstd::StringView path,
-                               dstd::StringView index_dir = {},
+    static LazyFrame scan_file(dstd::PathView path,
+                               dstd::PathView index_dir = {},
                                dstd::StringView format = {});
 
     LazyFrame select(dstd::Vector<dstd::String> names) const;

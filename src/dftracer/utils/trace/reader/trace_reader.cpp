@@ -58,7 +58,7 @@ thread_local dftracer::utils::json::RecordParser t_parser;
 /// that was never compressed fails at the reader instead of silently taking
 /// a path with no index, no pruning and no random access.
 dstd::Result<void> reject_unless_gzip(common::ArchiveFormat format,
-                                      dstd::StringView file_path) {
+                                      dstd::PathView file_path) {
     if (format == common::ArchiveFormat::Gzip) return {};
     return reader_error<ReaderErrorType::InvalidArgument,
                         "Not a gzip trace: {} (dftracer traces must be "
@@ -151,8 +151,9 @@ struct PrunedFile {
 };
 
 // The index snapshot of `file_path` and what `query` prunes of it.
-coro::CoroTask<dstd::Result<PrunedFile>> prune_with_index(
-    dstd::String index_path, dstd::String file_path, Query query) {
+coro::CoroTask<dstd::Result<PrunedFile>> prune_with_index(dstd::Path index_path,
+                                                          dstd::Path file_path,
+                                                          Query query) {
     auto opened = trace::index::plan::open_snapshot(index_path);
     if (!opened.has_value()) co_return opened.error();
     auto snapshot = std::move(*opened);
@@ -214,7 +215,7 @@ ReadWindow read_window(const ReadConfig& config) {
 // not hold the file.
 dstd::Result<dstd::Optional<dstd::Vector<trace::index::gzip::ChunkSpan>>>
 indexed_spans(const trace::index::Snapshot& snapshot,
-              dstd::StringView file_path) {
+              dstd::PathView file_path) {
     const auto file = snapshot.file(fileio::get_logical_path(file_path));
     if (!file)
         return dstd::Optional<dstd::Vector<trace::index::gzip::ChunkSpan>>{};
@@ -232,8 +233,9 @@ struct PrunedSpans {
 
 // What `query` prunes of `file_path`. `spans` is set when the prune leaves
 // fewer chunks than the file holds and the index has their checkpoints.
-coro::CoroTask<dstd::Result<PrunedSpans>> prune_to_spans(
-    dstd::String index_path, dstd::String file_path, Query query) {
+coro::CoroTask<dstd::Result<PrunedSpans>> prune_to_spans(dstd::Path index_path,
+                                                         dstd::Path file_path,
+                                                         Query query) {
     auto pruning =
         prune_with_index(std::move(index_path), file_path, std::move(query));
     auto pruned_file = co_await pruning;
@@ -335,8 +337,8 @@ yield_chunks_from_ranges(dstd::SharedPtr<internal::Reader> reader,
 }
 
 coro::AsyncGenerator<dstd::Result<Line>> read_lines_indexed(
-    dstd::SharedPtr<internal::Reader> reader, dstd::String index_path,
-    dstd::String file_path, ReadConfig config, dstd::Optional<Query> query,
+    dstd::SharedPtr<internal::Reader> reader, dstd::Path index_path,
+    dstd::Path file_path, ReadConfig config, dstd::Optional<Query> query,
     bool chunk_prune_only = false) {
     trace::index::plan::Prefilter prefilter = prefilter_of(query);
     auto [range_type, start, end] = read_window(config);
@@ -400,7 +402,7 @@ coro::AsyncGenerator<dstd::Result<Line>> read_lines_indexed(
 }
 
 coro::AsyncGenerator<dstd::Result<Line>> read_lines_gz(
-    dstd::String file_path, ReadConfig config, dstd::Optional<Query> query,
+    dstd::Path file_path, ReadConfig config, dstd::Optional<Query> query,
     bool chunk_prune_only = false) {
     std::size_t start = config.has_line_range() ? config.start_line : 0;
     std::size_t end = config.has_line_range() ? config.end_line : 0;
@@ -439,8 +441,8 @@ coro::AsyncGenerator<dstd::Result<Line>> read_lines_gz(
 namespace internal {
 
 coro::AsyncGenerator<dstd::Result<dstd::Span<const char>>> read_chunks_indexed(
-    dstd::SharedPtr<internal::Reader> reader, dstd::String index_path,
-    dstd::String file_path, ReadConfig config, dstd::Optional<Query> query,
+    dstd::SharedPtr<internal::Reader> reader, dstd::Path index_path,
+    dstd::Path file_path, ReadConfig config, dstd::Optional<Query> query,
     bool extend_to_line_boundary) {
     trace::index::plan::Prefilter prefilter = prefilter_of(query);
     auto [range_type, start, end] = read_window(config);

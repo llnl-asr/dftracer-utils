@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -65,15 +66,14 @@ static CoroTask<dstd::Vector<LineCopy>> collect_line_copies(
     co_return result;
 }
 
-static void build_test_index(dstd::CStringView gz_path,
+static void build_test_index(dstd::PathView gz_path,
                              std::size_t checkpoint_size) {
     auto indexer = built_indexer_helpers::built_indexer(gz_path, "",
                                                         checkpoint_size, true);
 }
 
 static dftracer::utils::trace::reader::IndexedFileLineIteratorConfig
-line_range_config(dstd::CStringView gz_path, std::size_t start,
-                  std::size_t end) {
+line_range_config(dstd::PathView gz_path, std::size_t start, std::size_t end) {
     return dftracer::utils::trace::reader::IndexedFileLineIteratorConfig()
         .with_file(gz_path, dstd::fmt<"{}.idx">(gz_path))
         .with_line_range(start, end);
@@ -97,10 +97,10 @@ static dstd::Vector<LineCopy> read_line_copies(
 
 struct IndexedTestFile {
     TestEnvironment env;
-    dstd::String gz_path;
+    dstd::Path gz_path;
 
     IndexedTestFile(std::size_t lines, std::size_t checkpoint_size)
-        : env(lines), gz_path(env.create_test_gzip_file()) {
+        : env(lines), gz_path(dstd::String(env.create_test_gzip_file().str())) {
         build_test_index(gz_path, checkpoint_size);
     }
 };
@@ -137,7 +137,7 @@ TEST_SUITE("AsyncIndexedFileLineGenerator") {
 
         SUBCASE("Read single line") {
             IndexedTestFile file(10, 1024);
-            const dstd::String& gz_path = file.gz_path;
+            const dstd::Path& gz_path = file.gz_path;
 
             auto config = line_range_config(gz_path, 7, 7);
 
@@ -157,7 +157,7 @@ TEST_SUITE("AsyncIndexedFileLineGenerator") {
     TEST_CASE("Configuration with Reader") {
         SUBCASE("Use existing reader") {
             IndexedTestFile file(5, 1024);
-            const dstd::String& gz_path = file.gz_path;
+            const dstd::Path& gz_path = file.gz_path;
 
             auto reader = dftu_utils_test::ok(
                 ReaderFactory::create(gz_path, dstd::fmt<"{}.idx">(gz_path)));
@@ -176,7 +176,7 @@ TEST_SUITE("AsyncIndexedFileLineGenerator") {
     TEST_CASE("Byte Range") {
         SUBCASE("Read with byte range") {
             IndexedTestFile file(10, 1024);
-            const dstd::String& gz_path = file.gz_path;
+            const dstd::Path& gz_path = file.gz_path;
 
             auto config =
                 dftracer::utils::trace::reader::IndexedFileLineIteratorConfig()
@@ -192,7 +192,7 @@ TEST_SUITE("AsyncIndexedFileLineGenerator") {
     TEST_CASE("Line Number Tracking") {
         SUBCASE("Line numbers match expected positions") {
             IndexedTestFile file(10, 1024);
-            const dstd::String& gz_path = file.gz_path;
+            const dstd::Path& gz_path = file.gz_path;
 
             auto config = line_range_config(gz_path, 3, 7);
 
@@ -237,7 +237,7 @@ TEST_SUITE("AsyncIndexedFileLineGenerator") {
     TEST_CASE("Large Files") {
         SUBCASE("Large line range") {
             TestEnvironment env(valgrind_scale(1000, 4));
-            dstd::String gz_path = env.create_test_gzip_file();
+            dstd::Path gz_path = env.create_test_gzip_file();
 
             build_test_index(gz_path, 4096);
 
@@ -258,7 +258,7 @@ TEST_SUITE("AsyncIndexedFileLineGenerator") {
     TEST_CASE("Generator Lifecycle" * doctest::test_suite("vg")) {
         SUBCASE("Generator done() after exhaustion") {
             IndexedTestFile file(3, 1024);
-            const dstd::String& gz_path = file.gz_path;
+            const dstd::Path& gz_path = file.gz_path;
 
             auto config = line_range_config(gz_path, 1, 3);
 
@@ -289,7 +289,7 @@ TEST_SUITE("AsyncIndexedFileLineGenerator") {
 
         SUBCASE("Move semantics") {
             IndexedTestFile file(5, 1024);
-            const dstd::String& gz_path = file.gz_path;
+            const dstd::Path& gz_path = file.gz_path;
 
             auto config = line_range_config(gz_path, 1, 5);
 

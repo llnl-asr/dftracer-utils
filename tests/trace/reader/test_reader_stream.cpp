@@ -27,14 +27,14 @@ namespace {
 
 struct ReaderFixture {
     TestEnvironment env;
-    dstd::String gz_file;
-    dstd::String idx_file;
+    dstd::Path gz_file;
+    dstd::Path idx_file;
     dstd::SharedPtr<Reader> reader;
 
     template <class... Args>
     explicit ReaderFixture(Args... args) : env(args...) {
         REQUIRE(env.is_valid());
-        gz_file = env.create_test_gzip_file();
+        gz_file = env.create_test_gzip_file().str();
         REQUIRE(!gz_file.empty());
         idx_file = env.get_index_path(gz_file);
         {

@@ -19,8 +19,8 @@ namespace dftu_utils_test {
 inline dftracer::utils::dstd::SharedPtr<
     dftracer::utils::trace::index::gzip::CheckpointIndexer>
 create_indexer(
-    dftracer::utils::dstd::CStringView archive_path,
-    dftracer::utils::dstd::CStringView index_path = "",
+    dftracer::utils::dstd::PathView archive_path,
+    dftracer::utils::dstd::PathView index_path = "",
     std::uint64_t checkpoint_size =
         dftracer::utils::common::constants::indexer::DEFAULT_CHECKPOINT_SIZE,
     bool force = false) {

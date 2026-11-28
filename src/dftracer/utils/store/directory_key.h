@@ -9,7 +9,7 @@ namespace dftracer::utils::store {
 
 /// The key a store directory is known by in this process: absolute and without
 /// a trailing separator, so two spellings of one directory share one store.
-dstd::Path directory_key(dstd::StringView dir);
+dstd::Path directory_key(dstd::PathView dir);
 
 }  // namespace dftracer::utils::store
 

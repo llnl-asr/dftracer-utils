@@ -65,29 +65,29 @@ Reference reference_of(dstd::Vector<dstd::Vector<TestEvent>> files) {
     return ref;
 }
 
-dstd::String write_trace(dftu_utils_test::TestEnvironment& env,
-                         dstd::CStringView name,
-                         dstd::Span<const TestEvent> events) {
-    const dstd::String dir = env.dir() + "/seed";
+dstd::Path write_trace(dftu_utils_test::TestEnvironment& env,
+                       dstd::CStringView name,
+                       dstd::Span<const TestEvent> events) {
+    const dstd::Path dir = env.dir() / "seed";
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw = dir + "/" + name.c_str() + ".pfw";
+    const dstd::Path pfw = dir / (dstd::String(name.c_str()) + ".pfw");
     const dstd::String lines = dftu_seed_test::trace_text(events);
-    dstd::fs::write_file(dstd::PathView(pfw), lines).discard();
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
+    dstd::fs::write_file(pfw, lines).discard();
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
     dstd::fs::remove(pfw).discard();
     return gz;
 }
 
-dstd::String write_raw_trace(dftu_utils_test::TestEnvironment& env,
-                             dstd::CStringView folder, dstd::CStringView name,
-                             dstd::StringView lines) {
-    const dstd::String dir = env.dir() + "/" + folder.c_str();
+dstd::Path write_raw_trace(dftu_utils_test::TestEnvironment& env,
+                           dstd::CStringView folder, dstd::CStringView name,
+                           dstd::StringView lines) {
+    const dstd::Path dir = env.dir() / folder.c_str();
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw = dir + "/" + name.c_str() + ".pfw";
-    dstd::fs::write_file(dstd::PathView(pfw), lines).discard();
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
+    const dstd::Path pfw = dir / (dstd::String(name.c_str()) + ".pfw");
+    dstd::fs::write_file(pfw, lines).discard();
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
     dstd::fs::remove(pfw).discard();
     return gz;
 }
@@ -224,7 +224,7 @@ dstd::Vector<TestEvent> second_events() {
 // A trace of first_events() named `tag` and the seeding set over it.
 struct Seeded {
     dftu_utils_test::TestEnvironment env{0};
-    dstd::String gz;
+    dstd::Path gz;
     dftu_plugin plugin = make_seed_plugin();
     dstd::Result<plugins::host::Plugins> set = seed_set(&plugin);
     explicit Seeded(dstd::CStringView tag) {
@@ -300,16 +300,18 @@ TEST_SUITE("phase seeds: sources") {
         "a file with no index is scanned once, and the next run takes the "
         "values from the cache") {
         Seeded s("plain");
-        const dstd::String& gz = s.gz;
+        const dstd::Path& gz = s.gz;
         const Reference ref = reference_of({first_events()});
 
         auto first_scans = dstd::make_shared<trace::views::ScanCounter>();
         g_contribute = false;
-        check_run(*s.set, View::from_file(gz).count_scans(first_scans),
+        check_run(*s.set,
+                  View::from_file(dstd::Path(gz)).count_scans(first_scans),
                   SeedSource::Pass, ref);
 
         auto second_scans = dstd::make_shared<trace::views::ScanCounter>();
-        check_run(*s.set, View::from_file(gz).count_scans(second_scans),
+        check_run(*s.set,
+                  View::from_file(dstd::Path(gz)).count_scans(second_scans),
                   SeedSource::Cache, ref);
         // The first run read the file twice, once for the seeds; the second
         // only for the plugin.
@@ -338,10 +340,10 @@ TEST_SUITE("phase seeds: sources") {
 
     TEST_CASE("a file rewritten after a run never gets the old values") {
         Seeded s("keyed");
-        const dstd::String& gz = s.gz;
+        const dstd::Path& gz = s.gz;
 
         g_contribute = false;
-        check_run(*s.set, View::from_file(gz), SeedSource::Pass,
+        check_run(*s.set, View::from_file(dstd::Path(gz)), SeedSource::Pass,
                   reference_of({first_events()}));
 
         dstd::Vector<TestEvent> grown = first_events();
@@ -349,7 +351,7 @@ TEST_SUITE("phase seeds: sources") {
         write_trace(s.env, "keyed", grown);
 
         g_seen.reset();
-        auto second = run_view(*s.set, View::from_file(gz));
+        auto second = run_view(*s.set, View::from_file(dstd::Path(gz)));
         REQUIRE(second.has_value());
         CHECK(second->seed_source != SeedSource::Cache);
         check_seen(reference_of({grown}));
@@ -405,11 +407,11 @@ TEST_SUITE("phase seeds: plugins") {
 
     TEST_CASE("an attached set over an unindexed file seeds from a pass") {
         Seeded s("attached_plain");
-        const dstd::String& gz = s.gz;
+        const dstd::Path& gz = s.gz;
 
         g_seen.reset();
         g_contribute = false;
-        const View base = View::from_file(gz);
+        const View base = View::from_file(dstd::Path(gz));
         const SeedSource source =
             attach_and_collect(*s.set, base, "phase-seed-attach-plain");
 
@@ -465,15 +467,17 @@ TEST_SUITE("phase seeds: records") {
         REQUIRE(set.has_value());
         g_contribute = false;
 
-        const dstd::String indexed_gz =
+        const dstd::Path indexed_gz =
             write_raw_trace(env, "raw_a", "indexed", mixed_phase_lines());
         const dstd::Vector<ViewFile> indexed = build_indexes({indexed_gz});
         check_run(*set, View::from_files(indexed), SeedSource::Index, ref);
 
-        const dstd::String plain_gz =
+        const dstd::Path plain_gz =
             write_raw_trace(env, "raw_b", "plain", mixed_phase_lines());
-        check_run(*set, View::from_file(plain_gz), SeedSource::Pass, ref);
-        check_run(*set, View::from_file(plain_gz), SeedSource::Cache, ref);
+        check_run(*set, View::from_file(dstd::Path(plain_gz)), SeedSource::Pass,
+                  ref);
+        check_run(*set, View::from_file(dstd::Path(plain_gz)),
+                  SeedSource::Cache, ref);
     }
 
     TEST_CASE("a file read by path gets no dftracer seeds from any route") {
@@ -519,13 +523,13 @@ TEST_SUITE("phase seeds: files that change during the pass") {
         "a file that changes once is read again and cached under its key") {
         Seeded s("moving");
         dstd::String name = "moving";
-        const dstd::String& gz = s.gz;
+        const dstd::Path& gz = s.gz;
         g_contribute = false;
 
         const auto old_plan = trace::views::detail::scan::from_file(
-            gz, dstd::String(trace::internal::determine_index_path(gz, "")));
+            dstd::Path(gz), trace::internal::determine_index_path(gz));
         const auto old_key = trace::index::cache::input_fingerprint(*old_plan);
-        const dstd::String cache_path =
+        const dstd::Path cache_path =
             trace::index::cache::phase_seed_cache_path(*old_plan);
         REQUIRE(old_key.has_value());
         REQUIRE_FALSE(cache_path.empty());
@@ -535,7 +539,7 @@ TEST_SUITE("phase seeds: files that change during the pass") {
         g_hook_env = &s.env;
         g_hook_name = &name;
         g_seen.reset();
-        auto run = run_view(*s.set, View::from_file(gz));
+        auto run = run_view(*s.set, View::from_file(dstd::Path(gz)));
         g_hook_mode = 0;
         plugins::host::g_phase_seed_pass_hook = nullptr;
         REQUIRE(run.has_value());
@@ -552,7 +556,7 @@ TEST_SUITE("phase seeds: files that change during the pass") {
         REQUIRE(old_entry.has_value());
         CHECK_FALSE(old_entry->has_value());
         const auto new_plan = trace::views::detail::scan::from_file(
-            gz, dstd::String(trace::internal::determine_index_path(gz, "")));
+            dstd::Path(gz), trace::internal::determine_index_path(gz));
         const auto new_key = trace::index::cache::input_fingerprint(*new_plan);
         REQUIRE(new_key.has_value());
         auto new_entry = trace::index::cache::read_input_stats(*db, *new_key);
@@ -564,19 +568,19 @@ TEST_SUITE("phase seeds: files that change during the pass") {
     TEST_CASE("a file that keeps changing fails the run, naming the file") {
         Seeded s("restless");
         dstd::String name = "restless";
-        const dstd::String& gz = s.gz;
+        const dstd::Path& gz = s.gz;
         g_contribute = false;
 
         const auto plan = trace::views::detail::scan::from_file(
-            gz, dstd::String(trace::internal::determine_index_path(gz, "")));
-        const dstd::String cache_path =
+            dstd::Path(gz), trace::internal::determine_index_path(gz));
+        const dstd::Path cache_path =
             trace::index::cache::phase_seed_cache_path(*plan);
 
         plugins::host::g_phase_seed_pass_hook = change_file_in_pass;
         g_hook_mode = 2;
         g_hook_env = &s.env;
         g_hook_name = &name;
-        auto run = run_view(*s.set, View::from_file(gz));
+        auto run = run_view(*s.set, View::from_file(dstd::Path(gz)));
         g_hook_mode = 0;
         plugins::host::g_phase_seed_pass_hook = nullptr;
         REQUIRE_FALSE(run.has_value());
@@ -599,9 +603,9 @@ TEST_SUITE("phase seeds: files that change during the pass") {
 namespace {
 
 // Every file under `dir` with its size, as text, to compare two states.
-dstd::String tree_listing(dstd::CStringView dir) {
+dstd::String tree_listing(dstd::PathView dir) {
     dstd::String out;
-    for (const auto& e : dftu_utils_test::walk_dir(dstd::PathView(dir))) {
+    for (const auto& e : dftu_utils_test::walk_dir(dir)) {
         out += e.path.c_str();
         out += ' ';
         out += dstd::to_string(e.size);
@@ -615,22 +619,22 @@ dstd::String tree_listing(dstd::CStringView dir) {
 TEST_SUITE("phase seeds: the cache") {
     TEST_CASE("a cache hit writes nothing to the cache store") {
         Seeded s("readonly");
-        const dstd::String& gz = s.gz;
+        const dstd::Path& gz = s.gz;
         g_contribute = false;
 
         const auto plan = trace::views::detail::scan::from_file(
-            gz, dstd::String(trace::internal::determine_index_path(gz, "")));
-        const dstd::String cache_path =
+            dstd::Path(gz), trace::internal::determine_index_path(gz));
+        const dstd::Path cache_path =
             trace::index::cache::phase_seed_cache_path(*plan);
         REQUIRE_FALSE(cache_path.empty());
 
-        auto first = run_view(*s.set, View::from_file(gz));
+        auto first = run_view(*s.set, View::from_file(dstd::Path(gz)));
         REQUIRE(first.has_value());
         CHECK(first->seed_source == SeedSource::Pass);
         const dstd::String before = tree_listing(cache_path);
         CHECK_FALSE(before.empty());
 
-        auto second = run_view(*s.set, View::from_file(gz));
+        auto second = run_view(*s.set, View::from_file(dstd::Path(gz)));
         REQUIRE(second.has_value());
         CHECK(second->seed_source == SeedSource::Cache);
         CHECK(tree_listing(cache_path) == before);
@@ -638,18 +642,18 @@ TEST_SUITE("phase seeds: the cache") {
 
     TEST_CASE("a corrupt cache entry is a miss and the pass repairs it") {
         Seeded s("corrupt");
-        const dstd::String& gz = s.gz;
+        const dstd::Path& gz = s.gz;
         g_contribute = false;
 
         g_seen.reset();
-        auto first = run_view(*s.set, View::from_file(gz));
+        auto first = run_view(*s.set, View::from_file(dstd::Path(gz)));
         REQUIRE(first.has_value());
         CHECK(first->seed_source == SeedSource::Pass);
 
         const auto plan = trace::views::detail::scan::from_file(
-            gz, dstd::String(trace::internal::determine_index_path(gz, "")));
+            dstd::Path(gz), trace::internal::determine_index_path(gz));
         const auto key = trace::index::cache::input_fingerprint(*plan);
-        const dstd::String cache_path =
+        const dstd::Path cache_path =
             trace::index::cache::phase_seed_cache_path(*plan);
         REQUIRE(key.has_value());
         auto db = trace::index::cache::CacheStore::open(
@@ -659,9 +663,9 @@ TEST_SUITE("phase seeds: the cache") {
         entries.emplace_back(dstd::String("\x01"), dstd::String("garbage"));
         REQUIRE(db->put(*key, entries, 64).has_value());
 
-        check_run(*s.set, View::from_file(gz), SeedSource::Pass,
+        check_run(*s.set, View::from_file(dstd::Path(gz)), SeedSource::Pass,
                   reference_of({first_events()}));
-        check_run(*s.set, View::from_file(gz), SeedSource::Cache,
+        check_run(*s.set, View::from_file(dstd::Path(gz)), SeedSource::Cache,
                   reference_of({first_events()}));
     }
 }

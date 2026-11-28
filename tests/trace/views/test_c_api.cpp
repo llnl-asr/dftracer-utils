@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/views/c_api.h>
@@ -76,13 +77,13 @@ dstd::String abi_str(dftu_dataframe* df, std::int64_t row,
     return s;
 }
 
-View view_over(dstd::CStringView gz, dstd::CStringView idx) {
-    return View::from_file(dstd::String(gz), dstd::String(idx));
+View view_over(dstd::PathView gz, dstd::PathView idx) {
+    return View::from_file(dstd::Path(gz), dstd::Path(idx));
 }
 
 // Exports `gz` once so its index exists; returns the index path.
-dstd::String export_and_index(dstd::CStringView gz) {
-    dstd::String idx = dstd::String(determine_index_path(gz, ""));
+dstd::Path export_and_index(dstd::PathView gz) {
+    dstd::Path idx = determine_index_path(gz);
     StringSink sink;
     dftu_utils_test::ok(view_over(gz, idx).sink_json(sink).get());
     return idx;
@@ -151,9 +152,9 @@ struct GroupedAgg {
     }
 };
 
-void c_group_agg(GroupedAgg& out, dstd::CStringView gz, dstd::CStringView idx,
+void c_group_agg(GroupedAgg& out, dstd::PathView gz, dstd::PathView idx,
                  dftu_group_key key, dftu_view_agg_spec agg) {
-    out.v = open_view(gz, idx);
+    out.v = open_view(dstd::String(gz.str()), dstd::String(idx.str()));
     out.grouped = dftu_view_group_by(out.v, &key, 1);
     REQUIRE(out.grouped != nullptr);
     out.agged = dftu_view_agg(out.grouped, &agg, 1);
@@ -168,10 +169,9 @@ dftu_group_key c_pid_key() {
 
 // The same grouped aggregate through the C ABI (`out.df`) and through C++
 // (`out.cpp_df`), with the two row counts checked against each other.
-void c_and_cpp_group_agg(GroupedAgg& out, dstd::CStringView gz,
-                         dstd::CStringView idx, dftu_group_key key,
-                         dftu_view_agg_spec agg, GroupKey cpp_key,
-                         AggSpec cpp_agg) {
+void c_and_cpp_group_agg(GroupedAgg& out, dstd::PathView gz, dstd::PathView idx,
+                         dftu_group_key key, dftu_view_agg_spec agg,
+                         GroupKey cpp_key, AggSpec cpp_agg) {
     c_group_agg(out, gz, idx, key, agg);
     out.cpp_df = run(view_over(gz, idx)
                          .group_by({std::move(cpp_key)})
@@ -183,8 +183,8 @@ void c_and_cpp_group_agg(GroupedAgg& out, dstd::CStringView gz,
 // A trace with two distinct (pid, name, dur) groups, for group_by/agg
 // coverage: pid 1 has two "read" events at dur=10, pid 2 has two "write"
 // events at dur=20.
-dstd::String write_group_trace(TestEnvironment& env) {
-    dstd::String pfw = env.dir() + "/grp.pfw";
+dstd::Path write_group_trace(TestEnvironment& env) {
+    dstd::Path pfw = env.dir() / "grp.pfw";
     dftu_utils_test::FileOut ofs(pfw);
     ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":10,"args":{}})"
         << "\n";
@@ -195,7 +195,7 @@ dstd::String write_group_trace(TestEnvironment& env) {
     ofs << R"({"ph":1,"name":"write","cat":"POSIX","pid":2,"tid":1,"ts":1100,"dur":20,"args":{}})"
         << "\n";
     ofs.close();
-    dstd::String gz = test_view_common::gzip_pfw(pfw);
+    dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
     return gz;
 }
 
@@ -206,8 +206,8 @@ dstd::String write_group_trace(TestEnvironment& env) {
 // event here is disjoint from its groupmates, it equals sum(dur)).
 // pid 1: "read" dur=10, "readv" dur=50, "pread" dur=20 (total 80).
 // pid 2: "write" dur=5, "writev" dur=30, "pwrite" dur=15 (total 50).
-dstd::String write_argmax_trace(TestEnvironment& env) {
-    dstd::String pfw = env.dir() + "/argmax.pfw";
+dstd::Path write_argmax_trace(TestEnvironment& env) {
+    dstd::Path pfw = env.dir() / "argmax.pfw";
     dftu_utils_test::FileOut ofs(pfw);
     ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":10,"args":{}})"
         << "\n";
@@ -222,23 +222,23 @@ dstd::String write_argmax_trace(TestEnvironment& env) {
     ofs << R"({"ph":1,"name":"pwrite","cat":"POSIX","pid":2,"tid":1,"ts":1100,"dur":15,"args":{}})"
         << "\n";
     ofs.close();
-    dstd::String gz = test_view_common::gzip_pfw(pfw);
+    dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
     return gz;
 }
 
 // Writes a small trace of `n` "ev" events at `dir`/name.pfw.gz and builds its
 // index, for the directory-scan test.
-dstd::String write_and_index(dstd::CStringView dir, dstd::StringView name,
-                             int n, int pid) {
+dstd::Path write_and_index(dstd::PathView dir, dstd::StringView name, int n,
+                           int pid) {
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    dstd::String pfw = dstd::String(dir) + "/" + dstd::String(name) + ".pfw";
+    dstd::Path pfw = dir / (dstd::String(name) + ".pfw");
     dftu_utils_test::FileOut ofs(pfw);
     for (int i = 0; i < n; ++i)
         ofs << R"({"ph":1,"name":")" << name << R"(","cat":"POSIX","pid":)"
             << pid << R"(,"tid":1,"ts":)" << (1000 + i * 100) << R"(,"dur":)"
             << (10 + i) << R"(,"args":{}})" << "\n";
     ofs.close();
-    dstd::String gz = test_view_common::gzip_pfw(pfw);
+    dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
     export_and_index(gz);
     return gz;
 }
@@ -418,7 +418,7 @@ TEST_SUITE("View C ABI") {
         dftu_view_free(v);
 
         TestEnvironment env;
-        const dstd::String pfw = env.dir() + "/hosts.pfw";
+        const dstd::Path pfw = env.dir() / "hosts.pfw";
         {
             dftu_utils_test::FileOut o(pfw);
             o << R"({"ph":1,"name":"op","cat":"io","pid":1,"tid":1,"ts":1,)"
@@ -428,9 +428,9 @@ TEST_SUITE("View C ABI") {
                  R"("dur":1,"args":{"hosts":[6]}})"
               << "\n";
         }
-        const dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
-        const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+        dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
+        const dstd::Path idx = determine_index_path(gz);
         dftu_view* w = open_view(gz, idx);
         dftu_lazyframe* e =
             dftu_view_duql(w, "expand hosts with_index k | select ts, hosts, k",
@@ -450,8 +450,8 @@ TEST_SUITE("View C ABI") {
 
     TEST_CASE("group_by + agg via the C ABI matches the C++ equivalent") {
         TestEnvironment env(50);
-        dstd::String gz = write_group_trace(env);
-        dstd::String idx = export_and_index(gz);
+        dstd::Path gz = write_group_trace(env);
+        dstd::Path idx = export_and_index(gz);
 
         SUBCASE("Kind::Name") {
             GroupedAgg c;
@@ -500,8 +500,8 @@ TEST_SUITE("View C ABI") {
         }
 
         SUBCASE("Kind::ArgMax with by") {
-            dstd::String am_gz = write_argmax_trace(env);
-            dstd::String am_idx = export_and_index(am_gz);
+            dstd::Path am_gz = write_argmax_trace(env);
+            dstd::Path am_idx = export_and_index(am_gz);
             GroupedAgg c;
             c_and_cpp_group_agg(
                 c, am_gz, am_idx, c_pid_key(),
@@ -519,8 +519,8 @@ TEST_SUITE("View C ABI") {
         }
 
         SUBCASE("Kind::Pct with q") {
-            dstd::String am_gz = write_argmax_trace(env);
-            dstd::String am_idx = export_and_index(am_gz);
+            dstd::Path am_gz = write_argmax_trace(env);
+            dstd::Path am_idx = export_and_index(am_gz);
             GroupedAgg c;
             c_and_cpp_group_agg(
                 c, am_gz, am_idx, c_pid_key(),
@@ -533,8 +533,8 @@ TEST_SUITE("View C ABI") {
         }
 
         SUBCASE("Kind::Busy occupancy") {
-            dstd::String am_gz = write_argmax_trace(env);
-            dstd::String am_idx = export_and_index(am_gz);
+            dstd::Path am_gz = write_argmax_trace(env);
+            dstd::Path am_idx = export_and_index(am_gz);
             GroupedAgg c;
             c_and_cpp_group_agg(
                 c, am_gz, am_idx, c_pid_key(),
@@ -553,7 +553,7 @@ TEST_SUITE("View C ABI") {
 
     TEST_CASE("phase any reads metadata records, the default does not") {
         TestEnvironment env(50);
-        dstd::String pfw = env.dir() + "/meta.pfw";
+        dstd::Path pfw = env.dir() / "meta.pfw";
         {
             dftu_utils_test::FileOut ofs(pfw);
             ofs << R"({"name":"EH","cat":"dftracer","type":1,"pid":1,"tid":1,"ph":4,"args":{"hhash":"ab"}})"
@@ -561,8 +561,8 @@ TEST_SUITE("View C ABI") {
             ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":10,"args":{}})"
                 << "\n";
         }
-        dstd::String gz = test_view_common::gzip_pfw(pfw);
-        dstd::String idx = export_and_index(gz);
+        dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+        dstd::Path idx = export_and_index(gz);
 
         dftu_view* base = open_view(gz, idx);
         dftu_view* any = dftu_view_phase(base, DFTU_VIEW_PHASE_ANY);
@@ -693,9 +693,9 @@ TEST_SUITE("View C ABI") {
         "from_directory scans recursively, matching an explicit "
         "from_files listing") {
         TestEnvironment env(10);
-        dstd::String root = env.dir() + "/root";
-        dstd::String gz_a = write_and_index(root + "/a", "eva", 3, 1);
-        dstd::String gz_b = write_and_index(root + "/b", "evb", 4, 2);
+        dstd::Path root = env.dir() / "root";
+        dstd::Path gz_a = write_and_index(root / "a", "eva", 3, 1);
+        dstd::Path gz_b = write_and_index(root / "b", "evb", 4, 2);
 
         dftu_view* dirv =
             dftu_view_from_directory(root.c_str(), nullptr, nullptr);

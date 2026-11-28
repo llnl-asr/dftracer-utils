@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
@@ -138,9 +139,9 @@ dstd::Optional<std::uint64_t> input_fingerprint(
     return fingerprint_of_keys(std::move(*keys));
 }
 
-dstd::String phase_seed_cache_path(const trace::views::detail::ViewPlan& plan) {
+dstd::Path phase_seed_cache_path(const trace::views::detail::ViewPlan& plan) {
     if (trace::views::detail::has_pin(plan)) return {};
-    const dstd::String dir = cache_dir(plan);
+    const dstd::Path dir = cache_dir(plan);
     return dir.empty() ? dir : trace::index::phase_seeds_dir(dir);
 }
 

@@ -7,6 +7,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/chunk_writer.h>
@@ -25,11 +26,11 @@ namespace dftracer::utils::trace {
  */
 struct ChunkExtractorUtilityInput {
     int chunk_index = 0;  ///< Group number, part of the output file names
-    dstd::Vector<dstd::String> files;
+    dstd::Vector<dstd::Path> files;
     /// If not empty, parallel to `files`: an open descriptor of each file, read
     /// instead of opening it. A null entry opens the file.
     dstd::Vector<dstd::SharedPtr<dstd::File>> open_files;
-    dstd::String output_dir;
+    dstd::Path output_dir;
     dstd::String app_name;
     bool compress = false;
     bool compute_hash = true;
@@ -43,7 +44,7 @@ struct ChunkExtractorUtilityInput {
     std::uint64_t memory_budget = 0;
 
     static ChunkExtractorUtilityInput from_files(int index,
-                                                 dstd::Vector<dstd::String> f) {
+                                                 dstd::Vector<dstd::Path> f) {
         ChunkExtractorUtilityInput input;
         input.chunk_index = index;
         input.files = std::move(f);
@@ -56,7 +57,7 @@ struct ChunkExtractorUtilityInput {
         return *this;
     }
 
-    ChunkExtractorUtilityInput& with_output_dir(dstd::String dir) {
+    ChunkExtractorUtilityInput& with_output_dir(dstd::Path dir) {
         output_dir = std::move(dir);
         return *this;
     }

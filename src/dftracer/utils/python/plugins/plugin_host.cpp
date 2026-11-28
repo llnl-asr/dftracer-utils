@@ -103,13 +103,12 @@ const Plugins* built_set(PluginHostObject* self) {
 // disabled), then drive every loaded plugin as a fold over one fused scan.
 coro::CoroTask<void> run_host_scan(
     dftracer::utils::coro::Scope& scope,
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> inputs,
-    dftracer::utils::dstd::String index_dir, const Plugins* plugins,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> inputs,
+    dftracer::utils::dstd::Path index_dir, const Plugins* plugins,
     bool auto_index, PluginRun* out) {
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> files;
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> files;
     for (const auto& p : inputs) {
-        const auto is_dir = dftracer::utils::dstd::fs::is_directory(
-            dftracer::utils::dstd::PathView(p));
+        const auto is_dir = dftracer::utils::dstd::fs::is_directory(p);
         if (is_dir.has_value() && *is_dir) {
             dftracer::utils::runtime::fs::FindOptions options;
             options.patterns = dftracer::utils::runtime::fs::names_of(
@@ -120,9 +119,9 @@ coro::CoroTask<void> run_host_scan(
             options.with_stat = false;
             options.skip_unreadable = true;
             auto found = co_await dftracer::utils::runtime::fs::find_all(
-                scope, dftracer::utils::dstd::PathView(p), std::move(options));
+                scope, p, std::move(options));
             auto entries = co_await std::move(found);
-            for (auto& e : entries) files.emplace_back(e.path.str());
+            for (auto& e : entries) files.push_back(std::move(e.path));
         } else {
             files.push_back(p);
         }
@@ -137,15 +136,9 @@ coro::CoroTask<void> run_host_scan(
     }
 
     if (auto_index) {
-        dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> to_check;
-        to_check.reserve(files.size());
-        for (const auto& file : files)
-            to_check.emplace_back(dftracer::utils::dstd::StringView(file));
-        dftracer::utils::dstd::String index_dir_arg{
-            dftracer::utils::dstd::StringView(index_dir)};
         auto fresh =
             co_await dftracer::utils::trace::index::build::ensure_indexes_fresh(
-                "", std::move(to_check), std::move(index_dir_arg));
+                {}, files, index_dir);
         co_await std::move(fresh);
     }
 
@@ -153,7 +146,7 @@ coro::CoroTask<void> run_host_scan(
     view_files.reserve(files.size());
     for (const auto& f : files) {
         trace::views::ViewFile vf;
-        vf.file_path.assign(f.data(), f.size());
+        vf.file_path = f;
         vf.index_path = trace::internal::determine_index_path(f, index_dir);
         view_files.push_back(std::move(vf));
     }
@@ -165,14 +158,15 @@ coro::CoroTask<void> run_host_scan(
 
 bool collect_inputs(
     PyObject* traces,
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String>& out) {
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path>& out) {
     if (PyUnicode_Check(traces)) {
         const char* s = PyUnicode_AsUTF8(traces);
         if (!s) return false;
-        out.emplace_back(s);
+        out.emplace_back(dftracer::utils::dstd::StringView(s));
         return true;
     }
-    return parse_string_seq(traces, "traces must be a str or list[str]", out);
+    return dftracer::utils::python::core::parse_path_seq(
+        traces, "traces must be a str or list[str]", out);
 }
 
 // Convert one emitted result to Python: an opaque blob to bytes, a native
@@ -302,7 +296,9 @@ int ph_init(PluginHostObject* self, PyObject* args, PyObject* kwds) {
             if (config_json) {
                 auto tree = ConfigTree::from_json_string(config_json);
                 if (tree) {
-                    builder.add(path, std::move(*tree));
+                    builder.add(dftracer::utils::dstd::Path(
+                                    dftracer::utils::dstd::StringView(path)),
+                                std::move(*tree));
                 } else {
                     PyErr_SetString(
                         dftracer::utils::python::core::g_dft_value_error
@@ -312,7 +308,8 @@ int ph_init(PluginHostObject* self, PyObject* args, PyObject* kwds) {
                     ok = false;
                 }
             } else {
-                builder.add(path);
+                builder.add(dftracer::utils::dstd::Path(
+                    dftracer::utils::dstd::StringView(path)));
             }
         }
         Py_DECREF(item);
@@ -345,13 +342,14 @@ PyObject* ph_run(PluginHostObject* self, PyObject* args, PyObject* kwds) {
                           &traces, &index_dir, &auto_index))
         return nullptr;
 
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> inputs;
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> inputs;
     if (!collect_inputs(traces, inputs)) return nullptr;
 
     Runtime* rt = resolve_runtime(self);
     const Plugins* plugins = built_set(self);
     if (!plugins) return nullptr;
-    dftracer::utils::dstd::String index_dir_s = index_dir ? index_dir : "";
+    dftracer::utils::dstd::Path index_dir_s{
+        dftracer::utils::dstd::StringView(index_dir ? index_dir : "")};
     PluginRun run;
     if (!run_blocking([&] {
             dftracer::utils::python::core::py_unwrap(

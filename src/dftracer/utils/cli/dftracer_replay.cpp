@@ -61,7 +61,7 @@ class ReplayArgParse : public cli::ArgParse {
     cli::RuntimeArgs runtime_args;
     cli::CommArgs comm_args;
 
-    dstd::Vector<dstd::StringView> inputs;
+    dstd::Vector<dstd::PathView> inputs;
     bool no_timing = false;
     bool dry_run = false;
     bool dftracer_mode = false;
@@ -238,7 +238,7 @@ struct RunCtx {
     bool is_root = true;
 
     ReplayConfig config;
-    dstd::Vector<dstd::String> trace_files;
+    dstd::Vector<dstd::Path> trace_files;
     ReplayResult result;
     int exit_code = 0;
     bool failed = false;
@@ -251,9 +251,9 @@ coro::CoroTask<void> task_scan(RunCtx* ctx, coro::Scope& scope) {
     const auto t0 = dstd::steady_now();
 
     auto collected = co_await cli::collect_input_trace_files(
-        scope, ctx->cli->inputs, /*recursive=*/true, [](dstd::StringView in) {
+        scope, ctx->cli->inputs, /*recursive=*/true, [](dstd::PathView in) {
             DFTRACER_UTILS_LOG_ERROR("Input not found or not accessible: {}",
-                                     cli::c_str(in));
+                                     in);
         });
     if (!collected) {
         DFTRACER_UTILS_LOG_ERROR("Run failed: {}", collected.error().c_str());
@@ -381,8 +381,7 @@ coro::CoroTask<void> task_execute(RunCtx* ctx, coro::Scope* scope) {
         // channel. We just call it from inside this task.
         bool single_directory = false;
         if (ctx->cli->inputs.size() == 1) {
-            auto is_dir =
-                dstd::fs::is_directory(dstd::PathView(ctx->cli->inputs[0]));
+            auto is_dir = dstd::fs::is_directory(ctx->cli->inputs[0]);
             if (!is_dir.has_value()) {
                 DFTRACER_UTILS_LOG_ERROR("Run failed: {}",
                                          is_dir.error().c_str());

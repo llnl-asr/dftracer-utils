@@ -36,17 +36,17 @@ namespace {
 constexpr std::size_t PROBE_HEAD_BYTES = 4096;
 
 /// The leading PROBE_HEAD_BYTES of `path`, shorter when the file is.
-dstd::Result<dstd::Vector<std::uint8_t>> read_head(dstd::StringView path) {
-    auto opened = dstd::File::open(dstd::PathView(path), {});
+dstd::Result<dstd::Vector<std::uint8_t>> read_head(dstd::PathView path) {
+    auto opened = dstd::File::open(path, {});
     if (!opened)
         return common::make_error<"file format probe: cannot open '{}': {}">(
-            common::ErrorCode::Io, path, opened.error().message());
+            common::ErrorCode::Io, path.str(), opened.error().message());
     dstd::Vector<std::uint8_t> head(PROBE_HEAD_BYTES);
     auto read =
         opened->read_at(0, dstd::Span<std::uint8_t>(head.data(), head.size()));
     if (!read)
         return common::make_error<"file format probe: cannot read '{}': {}">(
-            common::ErrorCode::Io, path, read.error().message());
+            common::ErrorCode::Io, path.str(), read.error().message());
     head.resize(*read);
     return head;
 }
@@ -163,7 +163,7 @@ dstd::Vector<dstd::String> reader_names() {
     return names;
 }
 
-dstd::Result<Reader> claim_reader(dstd::StringView path,
+dstd::Result<Reader> claim_reader(dstd::PathView path,
                                   dstd::StringView forced) {
     if (!forced.empty()) {
         if (forced == BUILTIN_READER) return Reader{dstd::String(forced), {}};
@@ -197,14 +197,14 @@ dstd::Result<Reader> claim_reader(dstd::StringView path,
     }
     if (best_score == 0)
         return common::make_error<"no format claims {}">(
-            common::ErrorCode::NotFound, path);
+            common::ErrorCode::NotFound, path.str());
     if (!rival.empty())
         return common::make_error<"file formats '{}' and '{}' both claim {}">(
-            common::ErrorCode::InvalidArgument, best.name, rival, path);
+            common::ErrorCode::InvalidArgument, best.name, rival, path.str());
     return best;
 }
 
-dstd::Result<Reader> claim_trace_reader(dstd::StringView path,
+dstd::Result<Reader> claim_trace_reader(dstd::PathView path,
                                         dstd::StringView forced) {
     if (forced.empty() && !has_file_formats())
         return Reader{dstd::String(BUILTIN_READER), {}};
@@ -233,10 +233,12 @@ int dftu_format_unregister(const char* name) {
 int dftu_lazyframe_scan_file(const char* path, const char* index_dir,
                              std::size_t index_dir_len, dftu_lazyframe** out) {
     if (!path || !out || (!index_dir && index_dir_len != 0)) return 1;
-    const dftracer::utils::dstd::StringView dir =
-        index_dir ? dftracer::utils::dstd::StringView(index_dir, index_dir_len)
-                  : dftracer::utils::dstd::StringView();
+    using dftracer::utils::dstd::PathView;
+    using dftracer::utils::dstd::StringView;
+    const PathView dir(index_dir ? StringView(index_dir, index_dir_len)
+                                 : StringView());
     *out = dftracer::utils::dataframe::lazyframe_handle_wrap(
-        dftracer::utils::dataframe::LazyFrame::scan_file(path, dir));
+        dftracer::utils::dataframe::LazyFrame::scan_file(
+            PathView(StringView(path)), dir));
     return 0;
 }

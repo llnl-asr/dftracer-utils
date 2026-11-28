@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -369,9 +370,9 @@ inline bool store_referenced_nested(duql::ValueMap& fields,
 // Chunk generator with index-driven pruning. Defined in trace_reader.cpp;
 // used by read_json.
 coro::AsyncGenerator<dstd::Result<dstd::Span<const char>>> read_chunks_indexed(
-    dstd::SharedPtr<Reader> reader, dstd::String index_path,
-    dstd::String file_path, ReadConfig config,
-    dstd::Optional<duql::Query> query, bool extend_to_line_boundary = false);
+    dstd::SharedPtr<Reader> reader, dstd::Path index_path, dstd::Path file_path,
+    ReadConfig config, dstd::Optional<duql::Query> query,
+    bool extend_to_line_boundary = false);
 
 }  // namespace dftracer::utils::trace::reader::internal
 

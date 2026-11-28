@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -108,7 +109,7 @@ void add_rest_fields(dstd::String& sig,
             "rollup signature: the plan's record schema is not resolved");
     add(dstd::to_string(plan.record_schema->params_hash()));
     for (auto* f : files_by_path(plan)) {
-        add(f->file_path);
+        add(f->file_path.str());
         dftracer::utils::common::InputFileStat st;
         const bool ok = dftracer::utils::common::stat_input(f->file_path, st);
         add(dstd::to_string(ok ? st.size : 0));
@@ -163,7 +164,7 @@ void add_rest_fields(dstd::String& sig,
 
 }  // namespace
 
-dstd::SharedPtr<CacheStore> open_rollup_db(dstd::StringView path,
+dstd::SharedPtr<CacheStore> open_rollup_db(dstd::PathView path,
                                            CacheStore::Mode mode) {
     return CacheStore::open(path, mode);
 }
@@ -382,7 +383,7 @@ dstd::Result<dstd::Optional<dataframe::DataFrame>> find_subsuming_rollup(
     return dstd::Optional<dataframe::DataFrame>(std::move(*finalized));
 }
 
-dstd::String cache_dir(const trace::views::detail::ViewPlan& plan) {
+dstd::Path cache_dir(const trace::views::detail::ViewPlan& plan) {
     // A Rank group key resolves pid -> rank from PR metadata harvested during
     // the scan; a rollup read-back never scans, so a rank plan cannot use a
     // rollup.
@@ -391,23 +392,22 @@ dstd::String cache_dir(const trace::views::detail::ViewPlan& plan) {
     // A lookup's rows are not part of the plan's identity.
     if (plan.build_step) return {};
     if (plan.files.empty()) return {};
-    const dstd::StringView p = plan.files.front().index_path;
+    const dstd::PathView p = plan.files.front().index_path;
     if (p.empty()) return {};
     for (const auto& f : plan.files)
-        if (f.index_path != p) return {};
+        if (f.index_path.str() != p.str()) return {};
     // The index root holds every durable artifact, so the caches go inside it.
     return normalize_index_root(p);
 }
 
-dstd::String rollup_cache_path(const trace::views::detail::ViewPlan& plan) {
+dstd::Path rollup_cache_path(const trace::views::detail::ViewPlan& plan) {
     for (const auto& gk : plan.group_by)
         if (gk.kind == trace::views::GroupKey::Kind::Rank) return {};
     // A caller-set root anchors a cross-file rollup (dask sets it for a
     // multi-file query, whose per-file index paths differ).
     if (plan.build_step || trace::views::detail::has_pin(plan)) return {};
-    if (!plan.rollup_root.empty())
-        return dstd::String(dstd::StringView(plan.rollup_root));
-    const dstd::String dir = cache_dir(plan);
+    if (!plan.rollup_root.empty()) return plan.rollup_root;
+    const dstd::Path dir = cache_dir(plan);
     return dir.empty() ? dir : trace::index::rollups_dir(dir);
 }
 

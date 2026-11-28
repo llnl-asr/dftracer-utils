@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -36,9 +37,9 @@ extensions::ChunkDimensionStats dim(dstd::String name,
 // A file of three chunks (two lines each): chunk 0 has cat {a}, chunk 1 has
 // cat {b} and chunk 2's cat counts went over the cap (no counts record);
 // dur spans [10, 20], [30, 40], [50, 60].
-dstd::String build_index(dstd::CStringView dir, dstd::CStringView trace) {
-    const auto path = dstd::String(dir) + "/.dftindex";
-    auto opened = dftu_utils_test::open_test_index(path);
+dstd::Path build_index(dstd::PathView dir, dstd::PathView trace) {
+    const auto path = dir / ".dftindex";
+    auto opened = dftu_utils_test::open_test_index(path.str());
     auto w = dftu_utils_test::register_test_file(opened, trace, 1);
     const dstd::Vector<dstd::Vector<dstd::String>> cats = {{"a", "a"},
                                                            {"b", "b"}};
@@ -57,15 +58,13 @@ dstd::String build_index(dstd::CStringView dir, dstd::CStringView trace) {
     return path;
 }
 
-dstd::Vector<std::uint64_t> prune(dstd::CStringView index,
-                                  dstd::CStringView trace,
+dstd::Vector<std::uint64_t> prune(dstd::PathView index, dstd::PathView trace,
                                   dstd::StringView text) {
     auto q = duql::Query::from_string(text);
     REQUIRE(q.has_value());
     trace::index::plan::ChunkPruner pruner;
     auto out = dftu_utils_test::ok(
-        pruner({dstd::String(index), dstd::String(trace), std::move(*q)})
-            .get());
+        pruner({dstd::Path(index), dstd::Path(trace), std::move(*q)}).get());
     REQUIRE(out.success);
     if (out.candidate_checkpoints.empty() && out.file_may_match)
         return {0, 1, 2};
@@ -84,7 +83,7 @@ void commit_dur_zone(Writer& w, dstd::StringView payload) {
 
 struct FakeIndex {
     dstd::String trace;
-    dstd::String path;
+    dstd::Path path;
 };
 
 FakeIndex make_fake_index(dstd::StringView stem) {
@@ -92,7 +91,7 @@ FakeIndex make_fake_index(dstd::StringView stem) {
                                                       dstd::String(stem));
     REQUIRE(dstd::fs::create_directories(dir).has_value());
     return {dstd::String("/fake/") + dstd::String(stem) + ".pfw.gz",
-            dstd::String((dir / ".dftindex").str())};
+            (dir / ".dftindex")};
 }
 
 template <class Fill>
@@ -200,10 +199,11 @@ TEST_SUITE("index kinds") {
             dftu_utils_test::mark_built(w);
             dftu_utils_test::commit_test_build(w);
         });
-        auto result = trace::index::plan::prune_file(
-                          {fake.path, fake.trace, nullptr, nullptr,
-                           dstd::Pair<double, double>{50.0, 0.0}, 2})
-                          .get();
+        auto result =
+            trace::index::plan::prune_file(
+                {dstd::Path(fake.path), dstd::Path(fake.trace), nullptr,
+                 nullptr, dstd::Pair<double, double>{50.0, 0.0}, 2})
+                .get();
         REQUIRE(result.has_value());
         CHECK(result->candidates == dstd::Vector<std::uint64_t>{1});
     }
@@ -230,8 +230,9 @@ TEST_SUITE("index kinds") {
                          .build();
             REQUIRE(q.has_value());
             const auto pruned =
-                trace::index::plan::prune_file(
-                    {fake.path, fake.trace, &*q, nullptr, dstd::nullopt})
+                trace::index::plan::prune_file({dstd::Path(fake.path),
+                                                dstd::Path(fake.trace), &*q,
+                                                nullptr, dstd::nullopt})
                     .get();
             REQUIRE(pruned.has_value());
             dstd::Vector<std::uint64_t> chunks = pruned->candidates;
@@ -304,9 +305,10 @@ TEST_SUITE("index kinds") {
 
         auto bad = duql::Query::from_string(R"(ts > "abc")");
         REQUIRE(bad.has_value());
-        const auto refused = trace::index::plan::prune_file(
-                                 {index, trace, &*bad, nullptr, dstd::nullopt})
-                                 .get();
+        const auto refused =
+            trace::index::plan::prune_file(
+                {index, dstd::Path(trace), &*bad, nullptr, dstd::nullopt})
+                .get();
         REQUIRE_FALSE(refused.has_value());
         CHECK(common::errorcode_of(refused.error()) ==
               common::ErrorCode::InvalidArgument);
@@ -315,8 +317,9 @@ TEST_SUITE("index kinds") {
 
         auto fraction = duql::Query::from_string("ts > 1.5");
         REQUIRE(fraction.has_value());
-        CHECK(trace::index::plan::prune_file(
-                  {index, trace, &*fraction, nullptr, dstd::nullopt})
-                  .get());
+        CHECK(
+            trace::index::plan::prune_file(
+                {index, dstd::Path(trace), &*fraction, nullptr, dstd::nullopt})
+                .get());
     }
 }

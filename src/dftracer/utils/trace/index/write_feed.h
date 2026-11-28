@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -55,7 +56,7 @@ class WriteFeed {
 
     /// A file that the writer renames to `final_path`. The pointer is valid
     /// while this feed lives.
-    dstd::Result<File*> add_file(dstd::StringView final_path);
+    dstd::Result<File*> add_file(dstd::Path final_path);
 
     /// `text` is whole lines of the member being fed. It is copied, and parsed
     /// and folded on a task of `scope` that holds at most a share of the

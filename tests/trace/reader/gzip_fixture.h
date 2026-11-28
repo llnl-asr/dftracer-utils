@@ -21,8 +21,8 @@ namespace reader_fixture {
 
 inline dftracer::utils::dstd::SharedPtr<
     dftracer::utils::trace::reader::internal::Reader>
-open_reader(dftracer::utils::dstd::CStringView gz_file,
-            dftracer::utils::dstd::CStringView idx_file,
+open_reader(dftracer::utils::dstd::PathView gz_file,
+            dftracer::utils::dstd::PathView idx_file,
             std::size_t index_ckpt_size = dftracer::utils::trace::index::gzip::
                 CheckpointIndexer::DEFAULT_CHECKPOINT_SIZE) {
     auto reader = dftu_utils_test::ok(
@@ -81,12 +81,12 @@ inline void check_invalid_byte_ranges(
 // A scratch environment with its gzip trace file and the path of its index.
 struct GzipFixture {
     dftu_utils_test::TestEnvironment env;
-    dftracer::utils::dstd::String gz_file;
-    dftracer::utils::dstd::String idx_file;
+    dftracer::utils::dstd::Path gz_file;
+    dftracer::utils::dstd::Path idx_file;
 
     explicit GzipFixture(std::size_t lines = 100) : env(lines) {
         REQUIRE(env.is_valid());
-        gz_file = env.create_test_gzip_file();
+        gz_file = env.create_test_gzip_file().str();
         REQUIRE(!gz_file.empty());
         idx_file = env.get_index_path(gz_file);
     }

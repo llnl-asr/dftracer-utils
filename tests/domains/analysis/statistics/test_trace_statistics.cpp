@@ -55,8 +55,8 @@ TEST_SUITE("TraceStatistics") {
 
     TEST_CASE("TraceStatistics - to_json produces valid JSON") {
         TraceStatistics ts;
-        ts.file_path = "/test/file.pfw.gz";
-        ts.index_path = "/test/file.pfw.gz.idx";
+        ts.file_path = dstd::Path("/test/file.pfw.gz");
+        ts.index_path = dstd::Path("/test/file.pfw.gz.idx");
         ts.success = true;
         ts.chunk_count = 2;
 
@@ -97,8 +97,8 @@ TEST_SUITE("TraceStatistics") {
 
     TEST_CASE("TraceStatistics - to_json with error") {
         TraceStatistics ts;
-        ts.file_path = "/test/missing.pfw.gz";
-        ts.index_path = "/test/missing.pfw.gz.idx";
+        ts.file_path = dstd::Path("/test/missing.pfw.gz");
+        ts.index_path = dstd::Path("/test/missing.pfw.gz.idx");
         ts.success = false;
         ts.error_message = "File not found";
 

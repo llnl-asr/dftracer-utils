@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
@@ -66,10 +67,10 @@ class Reads {
     dstd::Optional<trace::index::Snapshot> owned_;
 };
 
-dstd::Unexpected<dstd::Error> read_failed(dstd::StringView file_path,
+dstd::Unexpected<dstd::Error> read_failed(dstd::PathView file_path,
                                           const dstd::Error& error) {
     return common::make_error<"prune_file: index read failed for {}: {}">(
-        common::ErrorCode::Indexer, file_path, error.message());
+        common::ErrorCode::Indexer, file_path.str(), error.message());
 }
 
 coro::CoroTask<dstd::Result<PruneResult>> prune_data(
@@ -157,8 +158,7 @@ coro::CoroTask<dstd::Result<PruneResult>> prune_data(
 
 }  // namespace
 
-dstd::Result<trace::index::Snapshot> open_snapshot(
-    dstd::StringView index_path) {
+dstd::Result<trace::index::Snapshot> open_snapshot(dstd::PathView index_path) {
     auto opened = Index::open(normalize_index_root(index_path));
     if (!opened) return dstd::Unexpected(std::move(opened).error());
     return opened->snapshot();

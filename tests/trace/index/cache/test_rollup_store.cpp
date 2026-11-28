@@ -68,9 +68,8 @@ TEST_SUITE("RollupStore") {
     // agg_merge, persisted as per-group blobs, and read back through a real
     // store into an equivalent state.
     TEST_CASE("agg_merge of rank partials persists and reads back") {
-        const dstd::String dir = dstd::String(
-            dftu_utils_test::make_unique_test_path("dftu_rollup_store_test")
-                .str());
+        const dstd::Path dir =
+            dftu_utils_test::make_unique_test_path("dftu_rollup_store_test");
         dstd::fs::remove_all(dir).discard();
 
         auto db = open_rollup_db(dir, CacheStore::Mode::ReadWrite);
@@ -95,10 +94,8 @@ TEST_SUITE("RollupStore") {
     // Two ranks' partials over three distinct groups round-trip: every group's
     // per-group blob persists and reads back into an equivalent merged state.
     TEST_CASE("multiple groups persist and read back") {
-        const dstd::String dir =
-            dstd::String(dftu_utils_test::make_unique_test_path(
-                             "dftu_rollup_store_multi_test")
-                             .str());
+        const dstd::Path dir = dftu_utils_test::make_unique_test_path(
+            "dftu_rollup_store_multi_test");
         dstd::fs::remove_all(dir).discard();
 
         auto db = open_rollup_db(dir, CacheStore::Mode::ReadWrite);

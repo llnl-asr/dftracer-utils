@@ -27,15 +27,15 @@ inline dftracer::utils::dstd::String make_trace(int n) {
 }
 
 // The lines a reader returns for `gz` over the index at `idx`.
-inline std::int64_t read_line_count(dftracer::utils::dstd::CStringView gz,
-                                    dftracer::utils::dstd::CStringView idx) {
+inline std::int64_t read_line_count(dftracer::utils::dstd::PathView gz,
+                                    dftracer::utils::dstd::PathView idx) {
     std::int64_t count = 0;
     dftu_utils_test::run_coro([&](dftracer::utils::coro::Scope&)
                                   -> dftracer::utils::coro::CoroTask<void> {
         dftracer::utils::trace::reader::TraceReader reader(
             dftracer::utils::trace::reader::TraceReaderConfig{
-                dftracer::utils::dstd::String(gz),
-                dftracer::utils::dstd::String(idx)});
+                dftracer::utils::dstd::Path(gz),
+                dftracer::utils::dstd::Path(idx)});
         auto gen = dftu_utils_test::ok_items(
             reader.read_lines(dftracer::utils::trace::reader::ReadConfig{}));
         while (true) {

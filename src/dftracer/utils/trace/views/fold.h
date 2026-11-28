@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -146,12 +147,12 @@ class UnitlessFold : public Fold {
 class DynamicPrune {
    public:
     /// Excludes every checkpoint of `file_path` from the remaining scan.
-    void exclude_file(dstd::StringView file_path);
+    void exclude_file(dstd::PathView file_path);
     /// Excludes `checkpoints` of `file_path`; merges into any prior
     /// exclusion for the same file.
-    void exclude_checkpoints(dstd::StringView file_path,
+    void exclude_checkpoints(dstd::PathView file_path,
                              dstd::Vector<std::uint64_t> checkpoints);
-    bool is_excluded(dstd::StringView file_path,
+    bool is_excluded(dstd::PathView file_path,
                      std::uint64_t checkpoint_idx) const;
     /// Called by a fuse worker for each unit it skips because of this prune.
     void record_skip() { skipped_.fetch_add(1, std::memory_order_relaxed); }

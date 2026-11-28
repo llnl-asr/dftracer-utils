@@ -2,7 +2,6 @@
 #ifndef DFTRACER_UTILS_COMMON_FILESYSTEM_INFO_H
 #define DFTRACER_UTILS_COMMON_FILESYSTEM_INFO_H
 
-#include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -42,12 +41,12 @@ inline bool is_memory_filesystem(FilesystemKind kind) noexcept {
 /// exist yet its nearest existing parent is probed instead (a file inherits its
 /// directory's filesystem on creation). Never throws; returns UNKNOWN only when
 /// statfs itself fails or the platform is unsupported.
-FilesystemKind filesystem_kind(dstd::CStringView path) noexcept;
+FilesystemKind filesystem_kind(dstd::PathView path) noexcept;
 
 /// The mount point that backs `path` (the longest mounted prefix), or "" when
 /// it cannot be determined. `path` need not exist; its nearest existing parent
 /// is used. Never throws.
-dstd::Path find_mountpoint(dstd::CStringView path) noexcept;
+dstd::Path find_mountpoint(dstd::PathView path) noexcept;
 
 struct MountInfo {
     dstd::Path mountpoint;
@@ -68,7 +67,7 @@ struct StripeInfo {
 /// stripe size over the layout components and that component's stripe count.
 /// Returns an all-zero @ref StripeInfo off Lustre or when the query is
 /// unavailable.
-StripeInfo lustre_stripe(dstd::CStringView path) noexcept;
+StripeInfo lustre_stripe(dstd::PathView path) noexcept;
 
 }  // namespace dftracer::utils::common
 

@@ -84,7 +84,7 @@ static build::ChunkIndexerConfig make_bloom_config(
 }
 
 struct Indexer::Impl {
-    dstd::Vector<dstd::String> paths;
+    dstd::Vector<dstd::Path> paths;
     /// The scan from open_scanned(), used by the first call that needs sizes
     /// and mtimes. Empty for open(), whose calls stat the files.
     mutable std::mutex opened_mutex;
@@ -101,9 +101,8 @@ struct Indexer::Impl {
     }
 
     // The traces grouped by index root, in open order within a root.
-    dstd::HashMap<dstd::String, dstd::Vector<const dstd::String*>> by_index()
-        const {
-        dstd::HashMap<dstd::String, dstd::Vector<const dstd::String*>> out;
+    dstd::Map<dstd::Path, dstd::Vector<const dstd::Path*>> by_index() const {
+        dstd::Map<dstd::Path, dstd::Vector<const dstd::Path*>> out;
         for (const auto& p : paths)
             out[trace::internal::determine_index_path(p, options.index_dir)]
                 .push_back(&p);
@@ -119,7 +118,7 @@ struct Indexer::Impl {
         out.reserve(paths.size());
         for (const auto& p : paths) {
             runtime::fs::FoundFile entry;
-            entry.path = dstd::Path(p);
+            entry.path = p;
             common::InputFileStat stat;
             if (common::stat_input(entry.path, stat) && stat.is_regular_file) {
                 entry.size = stat.size;
@@ -133,9 +132,11 @@ struct Indexer::Impl {
     /// Drops the table files from `paths` (and `opened`) when they sit
     /// among traces, so every call reads the same files.
     dstd::Result<void> drop_tables() {
-        dstd::Vector<dstd::StringView> names(paths.begin(), paths.end());
+        dstd::Vector<dstd::PathView> names;
+        names.reserve(paths.size());
+        for (const auto& p : paths) names.push_back(p);
         auto skip = table::tables_among_traces(
-            dstd::Span<const dstd::StringView>(names.data(), names.size()));
+            dstd::Span<const dstd::PathView>(names.data(), names.size()));
         if (!skip) return skip.error();
         const bool scanned = !opened.empty();
         std::size_t kept = 0;
@@ -237,7 +238,7 @@ IndexStatus to_status(const build::ResolverResult& r) {
     for (const auto* list :
          {&r.needs_checkpoint, &r.needs_bloom, &r.needs_aggregation}) {
         for (const auto& item : *list) {
-            if (seen.insert(item.file_path).second)
+            if (seen.insert(item.file_path.str()).second)
                 s.needs_work.push_back(item.file_path);
         }
     }
@@ -260,7 +261,7 @@ dstd::Unexpected<dstd::Error> failed(dstd::StringView what,
 /// The logical paths of some traces, and views of them.
 class LogicalPaths {
    public:
-    explicit LogicalPaths(dstd::Span<const dstd::String* const> traces) {
+    explicit LogicalPaths(dstd::Span<const dstd::Path* const> traces) {
         paths_.reserve(traces.size());
         for (const auto* p : traces)
             paths_.push_back(fileio::get_logical_path(*p));
@@ -279,8 +280,8 @@ class LogicalPaths {
 
 /// Clears plugin extension `name` of every file in `traces`.
 coro::CoroTask<dstd::Result<void>> drop_plugin_extension(
-    dstd::String index_path, dstd::String name,
-    dstd::Vector<const dstd::String*> traces) {
+    dstd::PathView index_path, dstd::String name,
+    dstd::Vector<const dstd::Path*> traces) {
     auto opened = Index::open(normalize_index_root(index_path));
     if (!opened)
         co_return failed(dstd::fmt<"drop extension {}">(name), opened.error());
@@ -321,15 +322,15 @@ coro::CoroTask<dstd::Result<void>> build_traces(
     co_return check_failures(*built);
 }
 
-coro::CoroTask<dstd::Result<bool>> has_store(dstd::String index_path) {
-    const dstd::String store_path = store_of(index_path);
-    auto checking = runtime::fs::exists(dstd::PathView(store_path));
+coro::CoroTask<dstd::Result<bool>> has_store(dstd::PathView index_path) {
+    const dstd::Path store_path = store_of(index_path);
+    auto checking = runtime::fs::exists(store_path);
     co_return co_await std::move(checking);
 }
 
 /// The snapshot of the index at `index_path`; nullopt when it has no store.
 coro::CoroTask<dstd::Result<dstd::Optional<Snapshot>>> present_snapshot(
-    dstd::String index_path) {
+    dstd::PathView index_path) {
     auto checking = has_store(index_path);
     const auto store_present = co_await std::move(checking);
     if (!store_present.has_value()) co_return store_present.error();
@@ -341,9 +342,9 @@ coro::CoroTask<dstd::Result<dstd::Optional<Snapshot>>> present_snapshot(
 
 /// The size and mtime the index records for the file at `path`; nullopt when
 /// it cannot be stat'ed.
-dstd::Optional<SourceStat> source_stat(dstd::StringView path) {
+dstd::Optional<SourceStat> source_stat(dstd::PathView path) {
     common::InputFileStat stat;
-    if (!common::stat_input(dstd::String(path), stat)) return dstd::nullopt;
+    if (!common::stat_input(path, stat)) return dstd::nullopt;
     return SourceStat{static_cast<std::uint64_t>(stat.mtime), stat.size, 0};
 }
 
@@ -352,14 +353,13 @@ dstd::Result<dstd::Vector<bool>> format_files_current(
     dstd::Span<const FormatEntry> formats, const IndexerOptions& options,
     const FormatIndexSettings& settings) {
     dstd::Vector<bool> current(formats.size(), false);
-    dstd::Map<dstd::String, dstd::Vector<std::size_t>> by_root;
+    dstd::Map<dstd::Path, dstd::Vector<std::size_t>> by_root;
     for (std::size_t i = 0; i < formats.size(); ++i)
-        by_root[trace::internal::determine_index_path(
-                    dstd::String(formats[i].entry.path.str()),
-                    options.index_dir)]
+        by_root[trace::internal::determine_index_path(formats[i].entry.path,
+                                                      options.index_dir)]
             .push_back(i);
     for (const auto& [root, at] : by_root) {
-        const auto present = dstd::fs::exists(dstd::PathView(store_of(root)));
+        const auto present = dstd::fs::exists(store_of(root));
         if (!present.has_value()) return present.error();
         if (!*present) continue;
         const auto opened = plan::open_snapshot(root);
@@ -368,7 +368,7 @@ dstd::Result<dstd::Vector<bool>> format_files_current(
             const auto& f = formats[i];
             const SourceStat now{f.entry.mtime_seconds(), f.entry.size, 0};
             const auto fresh = format_file_current(
-                *opened, fileio::get_logical_path(f.entry.path.str()), now,
+                *opened, fileio::get_logical_path(f.entry.path), now,
                 f.factory->name(), f.factory->version(), settings);
             if (!fresh.has_value()) return fresh.error();
             current[i] = *fresh;
@@ -390,21 +390,21 @@ coro::CoroTask<dstd::Result<void>> build_format_files(
     }
     for (std::size_t i = 0; i < formats.size(); ++i) {
         if (current[i]) continue;
-        const dstd::String path(formats[i].entry.path.str());
+        const dstd::PathView path = formats[i].entry.path;
         const auto stat = source_stat(path);
         if (!stat)
             co_return common::make_error<"failed to index {}: cannot stat it">(
-                common::ErrorCode::Io, path);
+                common::ErrorCode::Io, path.str());
         auto opened = formats[i].factory->open(path, "");
         if (!opened)
             co_return common::make_error<"failed to index {}: {}">(
-                common::ErrorCode::Io, path, opened.error().message());
-        const dstd::String root =
+                common::ErrorCode::Io, path.str(), opened.error().message());
+        const dstd::Path root =
             trace::internal::determine_index_path(path, options.index_dir);
         auto index = Index::open(normalize_index_root(root));
         if (!index)
             co_return common::make_error<"failed to index {}: {}">(
-                common::ErrorCode::Io, path, index.error().message());
+                common::ErrorCode::Io, path.str(), index.error().message());
         SourceStat recorded = *stat;
         recorded.hash = fileio::calculate_file_hash(path);
         auto building =
@@ -413,7 +413,7 @@ coro::CoroTask<dstd::Result<void>> build_format_files(
         auto built = co_await std::move(building);
         if (!built)
             co_return common::make_error<"failed to index {}: {}">(
-                common::ErrorCode::Io, path, built.error().message());
+                common::ErrorCode::Io, path.str(), built.error().message());
     }
     co_return dstd::Result<void>{};
 }
@@ -586,7 +586,7 @@ dstd::Result<Indexer> Indexer::open(dstd::Vector<dstd::String> paths,
     if (!expanded) return expanded.error();
     if (!expanded->missing.empty())
         return common::make_error<"Indexer::open: no such path: {}">(
-            common::ErrorCode::NotFound, expanded->missing.front());
+            common::ErrorCode::NotFound, expanded->missing.front().str());
     impl->paths = std::move(expanded->files);
     return finish_open(std::move(impl));
 }
@@ -601,7 +601,7 @@ dstd::Result<Indexer> detail::open_scanned(
     const auto valid = Indexer::validate_options(*impl);
     if (!valid) return valid.error();
     for (auto& e : files) {
-        impl->paths.emplace_back(e.path.str());
+        impl->paths.push_back(e.path);
         impl->opened.push_back(std::move(e));
     }
     return Indexer::finish_open(std::move(impl));
@@ -634,7 +634,7 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::status_of(
         if (!current) co_return current.error();
         status.total += readers->formats.size();
         for (std::size_t i = 0; i < readers->formats.size(); ++i) {
-            dstd::String path(readers->formats[i].entry.path.str());
+            dstd::Path path = readers->formats[i].entry.path;
             if (status.index_path.empty())
                 status.index_path = trace::internal::determine_index_path(
                     path, impl_->options.index_dir);
@@ -644,8 +644,7 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::status_of(
                 status.needs_work.push_back(std::move(path));
         }
     }
-    dstd::HashMap<dstd::String, dstd::Vector<const build::ResolvedFile*>>
-        by_index;
+    dstd::Map<dstd::Path, dstd::Vector<const build::ResolvedFile*>> by_index;
     for (const auto& f : result.cached)
         by_index[trace::internal::determine_index_path(
                      f.file_path, impl_->options.index_dir)]
@@ -1035,9 +1034,9 @@ dstd::String to_json(dstd::Span<const FileManifest> manifest) {
     dstd::String out;
     append_array(out, manifest, [&](const FileManifest& m) {
         out.append("{\"path\":");
-        append_string(out, m.path);
+        append_string(out, m.path.str());
         out.append(",\"index_dir\":");
-        append_string(out, m.index_path);
+        append_string(out, m.index_path.str());
         out.append(",\"extensions\":");
         append_array(out, m.extensions, [&](const auto& e) {
             out.append("{\"name\":");
@@ -1060,7 +1059,7 @@ dstd::String to_json(dstd::Span<const FileExplain> explain) {
     dstd::String out;
     append_array(out, explain, [&](const FileExplain& f) {
         out.append("{\"path\":");
-        append_string(out, f.path);
+        append_string(out, f.path.str());
         out.append(",\"indexed\":").append(json_bool(f.indexed));
         out.append(",\"may_match\":").append(json_bool(f.may_match));
         out.append(",\"chunks\":" + dstd::to_string(f.chunks));
@@ -1102,8 +1101,9 @@ dstd::String to_text(dstd::Span<const FileExplain> explain) {
     return out;
 }
 
-const dstd::Vector<dstd::String>& Indexer::paths() const {
-    return impl_->paths;
+dstd::Span<const dstd::Path> Indexer::paths() const {
+    return dstd::Span<const dstd::Path>(impl_->paths.data(),
+                                        impl_->paths.size());
 }
 
 const IndexerOptions& Indexer::options() const { return impl_->options; }

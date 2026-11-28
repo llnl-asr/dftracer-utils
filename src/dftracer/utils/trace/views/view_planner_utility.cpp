@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -22,13 +23,13 @@ ViewPlannerInput& ViewPlannerInput::with_view(const ViewDefinition& v) {
     return *this;
 }
 
-ViewPlannerInput& ViewPlannerInput::with_file_path(dstd::StringView path) {
-    file_path = path;
+ViewPlannerInput& ViewPlannerInput::with_file_path(dstd::Path path) {
+    file_path = std::move(path);
     return *this;
 }
 
-ViewPlannerInput& ViewPlannerInput::with_index_path(dstd::StringView path) {
-    index_path = path;
+ViewPlannerInput& ViewPlannerInput::with_index_path(dstd::Path path) {
+    index_path = std::move(path);
     return *this;
 }
 
@@ -101,8 +102,8 @@ coro::CoroTask<dstd::Result<ViewPlannerOutput>> ViewPlannerUtility::operator()(
             // Named, not built inside co_await: GCC 12 destroys such a
             // temporary twice.
             trace::index::plan::PruneRequest request{
-                dstd::String(dstd::StringView(input.index_path)),
-                dstd::String(dstd::StringView(input.file_path)),
+                input.index_path,
+                input.file_path,
                 input.view.query ? &*input.view.query : nullptr,
                 &snapshot,
                 input.time_range,
@@ -173,14 +174,14 @@ coro::CoroTask<dstd::Result<ViewPlannerOutput>> ViewPlannerUtility::operator()(
             // One chunk is the whole file, so no byte cut can misplace it.
             DFTRACER_UTILS_LOG_DEBUG(
                 "ViewPlanner: {} has no chunk table entry; read it whole",
-                input.file_path);
+                input.file_path.str());
             candidate.start_byte = 0;
             candidate.end_byte = input.uncompressed_size;
         } else {
             co_return common::make_error(
                 common::ErrorCode::Indexer,
                 dstd::String("ViewPlanner: the chunk table of ") +
-                    input.file_path + " has " +
+                    dstd::String(input.file_path.str()) + " has " +
                     dstd::to_string(chunk_spans.size()) +
                     " chunks and cannot place chunk " +
                     dstd::to_string(ckpt_idx));

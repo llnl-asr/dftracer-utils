@@ -36,7 +36,7 @@ constexpr int NUM_EVENTS = 20;
 // more events each add one more distinct arg key (y, z, w, v), so an
 // undeclared plugin's frame has five arg columns, not one.
 ViewFile make_trace(dftu_utils_test::TestEnvironment& env) {
-    const dstd::String pfw = env.dir() + "/reads_projection.pfw";
+    const dstd::Path pfw = env.dir() / "reads_projection.pfw";
     dstd::String ofs;
     for (int i = 0; i < NUM_EVENTS; ++i) {
         dstd::fmt_append<
@@ -49,10 +49,10 @@ ViewFile make_trace(dftu_utils_test::TestEnvironment& env) {
         if (i == 3) ofs += R"(,"v":1)";
         ofs += "}}\n";
     }
-    dstd::fs::write_file(dstd::PathView(pfw), ofs).discard();
+    dstd::fs::write_file(pfw, ofs).discard();
 
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
     dstd::fs::remove(pfw).discard();
 
     return test_plugin_common::index_trace(gz);
@@ -69,9 +69,10 @@ plugins::host::ConfigTree config_of(dstd::StringView json) {
 void check_probe(dstd::StringView config, dstd::StringView num_columns,
                  dstd::StringView columns) {
     INFO("config: ", config);
-    auto set = plugins::host::Plugins::builder()
-                   .add(READS_PROJECTION_PLUGIN_PATH, config_of(config))
-                   .build();
+    auto set =
+        plugins::host::Plugins::builder()
+            .add(dstd::Path(READS_PROJECTION_PLUGIN_PATH), config_of(config))
+            .build();
     plugins::host::PluginRun run =
         test_plugin_common::require_run(set, make_trace, "reads-projection");
 
@@ -103,31 +104,29 @@ TEST_CASE(
 
 TEST_CASE("a path-decoded file hands the plugin its own columns") {
     auto set = plugins::host::Plugins::builder()
-                   .add(READS_PROJECTION_PLUGIN_PATH,
+                   .add(dstd::Path(READS_PROJECTION_PLUGIN_PATH),
                         config_of(R"({"declare_reads": false})"))
                    .build();
     REQUIRE(set.has_value());
 
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
-    const dstd::String plain = env.dir() + "/generic.jsonl";
+    const dstd::Path plain = env.dir() / "generic.jsonl";
     {
         dstd::String ofs;
         for (int i = 0; i < NUM_EVENTS; ++i)
             dstd::fmt_append<"{\"x\":{},\"k\":\"a\"}\n">(ofs, i);
-        dstd::fs::write_file(dstd::PathView(plain), ofs).discard();
+        dstd::fs::write_file(plain, ofs).discard();
     }
-    const dstd::String gz = plain + ".gz";
-    dftu_utils_test::compress_file_to_gzip(plain, gz);
+    const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
+    dftu_utils_test::compress_file_to_gzip(plain.str(), gz);
     dstd::fs::remove(plain).discard();
     dftu_utils_test::ok(
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}))
+                                {dstd::String(gz.str())}))
             .build());
     View view = View::from_files(
-        {ViewFile{dstd::String(gz),
-                  dstd::String(dstd::String(
-                      trace::internal::determine_index_path(gz, "")))}});
+        {ViewFile{dstd::Path(gz), trace::internal::determine_index_path(gz)}});
     plugins::host::PluginRun run =
         test_plugin_common::run_set(*set, view, "reads-projection");
 
@@ -138,16 +137,14 @@ TEST_CASE("a path-decoded file hands the plugin its own columns") {
     // A projection of the View decodes only its paths for the scan; the
     // plugin still reads every field.
     auto narrowed = plugins::host::Plugins::builder()
-                        .add(READS_PROJECTION_PLUGIN_PATH,
+                        .add(dstd::Path(READS_PROJECTION_PLUGIN_PATH),
                              config_of(R"({"declare_reads": false})"))
                         .build();
     REQUIRE(narrowed.has_value());
     plugins::host::PluginRun projected = test_plugin_common::run_set(
         *narrowed,
-        View::from_files(
-            {ViewFile{dstd::String(gz),
-                      dstd::String(dstd::String(
-                          trace::internal::determine_index_path(gz, "")))}})
+        View::from_files({ViewFile{dstd::Path(gz),
+                                   trace::internal::determine_index_path(gz)}})
             .select({"k"}),
         "reads-projection");
     CHECK(test_plugin_common::result_text(

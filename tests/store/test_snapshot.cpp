@@ -146,17 +146,16 @@ bool is_data_file(const dstd::Path& path) {
     return path.view().extension() == ".dfs";
 }
 
-dstd::String only_data_file(dstd::StringView dir) {
-    dstd::Vector<dstd::String> found;
+dstd::Path only_data_file(dstd::PathView dir) {
+    dstd::Vector<dstd::Path> found;
     for (const auto& entry : dftu_utils_test::list_dir(dir)) {
-        if (is_data_file(entry.path))
-            found.push_back(dstd::String(entry.path.str()));
+        if (is_data_file(entry.path)) found.push_back(entry.path);
     }
     REQUIRE(found.size() == 1);
     return found.front();
 }
 
-void drop_summary(dstd::StringView dir) {
+void drop_summary(dstd::PathView dir) {
     dstd::fs::remove(dstd::Path(dir) /
                      dstd::String(store::engine::SUMMARY_FILE_NAME))
         .discard();
@@ -202,28 +201,28 @@ void rewrite_header_crc(dstd::Vector<std::uint8_t>& bytes) {
 /// Copies `source` into `target` under `name`, with the header writer id and
 /// the header crc rewritten so the copy verifies, and without its footer, so
 /// the reader takes the writer id from the header.
-dstd::String forge_copy(dstd::StringView source,
-                        const dftu_utils_test::ScopedTestDir& target,
-                        dstd::StringView name, std::uint64_t writer_random) {
+dstd::Path forge_copy(dstd::StringView source,
+                      const dftu_utils_test::ScopedTestDir& target,
+                      dstd::StringView name, std::uint64_t writer_random) {
     dstd::Vector<std::uint8_t> bytes = read_file(source);
     REQUIRE(bytes.size() > store::engine::FILE_HEADER_BYTES);
     dstd::write_u64_le(bytes.data() + HEADER_WRITER_RANDOM_AT, writer_random);
     rewrite_header_crc(bytes);
-    const dstd::String path = target.file(name);
+    const dstd::Path path = target.file(name);
     write_file(path, without_footer(bytes));
     return path;
 }
 
-std::uint64_t header_writer_random(dstd::StringView path) {
-    auto reader = engine::DataFileReader::open(path);
+std::uint64_t header_writer_random(dstd::PathView path) {
+    auto reader = engine::DataFileReader::open(dstd::Path(path));
     REQUIRE(reader.has_value());
     return reader->index().writer_random;
 }
 
 template <typename ItemsOf>
-dstd::Vector<std::uint64_t> sorted_generations(dstd::StringView path,
+dstd::Vector<std::uint64_t> sorted_generations(dstd::PathView path,
                                                ItemsOf items_of) {
-    auto reader = engine::DataFileReader::open(path);
+    auto reader = engine::DataFileReader::open(dstd::Path(path.str()));
     REQUIRE(reader.has_value());
     dstd::Vector<std::uint64_t> out;
     for (const auto& item : items_of(reader->index())) {
@@ -233,18 +232,18 @@ dstd::Vector<std::uint64_t> sorted_generations(dstd::StringView path,
     return out;
 }
 
-dstd::Vector<std::uint64_t> copy_generations(dstd::StringView path) {
+dstd::Vector<std::uint64_t> copy_generations(dstd::PathView path) {
     return sorted_generations(
         path, [](const auto& index) -> const auto& { return index.copies; });
 }
 
-dstd::Vector<std::uint64_t> drop_generations(dstd::StringView path) {
+dstd::Vector<std::uint64_t> drop_generations(dstd::PathView path) {
     return sorted_generations(
         path, [](const auto& index) -> const auto& { return index.drops; });
 }
 
-std::uint64_t only_copy_generation(dstd::StringView path) {
-    auto reader = engine::DataFileReader::open(path);
+std::uint64_t only_copy_generation(dstd::PathView path) {
+    auto reader = engine::DataFileReader::open(dstd::Path(path));
     REQUIRE(reader.has_value());
     REQUIRE(reader->index().copies.size() == 1);
     return reader->index().copies[0].generation;
@@ -312,7 +311,7 @@ struct OpenDump {
 OpenDump dump_open(const dftu_utils_test::ScopedTestDir& root,
                    const NamespaceSpec& spec,
                    dstd::Span<const ScopeKey> scopes) {
-    auto snapshot = open_snapshot(root.str());
+    auto snapshot = open_snapshot(root.path());
     CHECK(snapshot->skipped().empty());
     OpenDump dump;
     dump.files = snapshot->open_stats().files;
@@ -365,10 +364,10 @@ void write_copy(
 }
 
 template <class Fill>
-dstd::String write_one_batch_file(const dftu_utils_test::ScopedTestDir& dir,
-                                  std::uint32_t extent_size,
-                                  const NamespaceSpec& spec,
-                                  const ScopeKey& scope, Fill fill) {
+dstd::Path write_one_batch_file(const dftu_utils_test::ScopedTestDir& dir,
+                                std::uint32_t extent_size,
+                                const NamespaceSpec& spec,
+                                const ScopeKey& scope, Fill fill) {
     engine::WriterOptions options = small_extents();
     options.extent_size = extent_size;
     auto writer = make_writer(dir, options);
@@ -377,7 +376,7 @@ dstd::String write_one_batch_file(const dftu_utils_test::ScopedTestDir& dir,
     fill(batch);
     commit_ok(*writer, std::move(batch));
     flush_ok(*writer);
-    dstd::String path(writer->path());
+    dstd::Path path(writer->path());
     close_ok(*writer);
     return path;
 }
@@ -387,10 +386,9 @@ dstd::String granule_key(std::size_t index) {
     return dstd::fmt<"key-{}{}">(dstd::String(6 - digits.size(), '0'), digits);
 }
 
-dstd::String write_granule_file(const dftu_utils_test::ScopedTestDir& dir,
-                                const NamespaceSpec& spec,
-                                const ScopeKey& scope, std::size_t key_count,
-                                dstd::StringView value) {
+dstd::Path write_granule_file(const dftu_utils_test::ScopedTestDir& dir,
+                              const NamespaceSpec& spec, const ScopeKey& scope,
+                              std::size_t key_count, dstd::StringView value) {
     return write_one_batch_file(
         dir, 8U * 1024U * 1024U, spec, scope, [&](Batch& batch) {
             for (std::size_t index = 0; index < key_count; ++index) {
@@ -403,7 +401,7 @@ dstd::String write_granule_file(const dftu_utils_test::ScopedTestDir& dir,
 /// `segment_count` segments.
 class PagedExtent {
    public:
-    PagedExtent(dstd::StringView path, std::size_t segment_count)
+    PagedExtent(dstd::PathView path, std::size_t segment_count)
         : reader_(open_reader(path)),
           stored_(read_extent(*reader_, segment_count)),
           pages_(open_pages(*stored_)) {}
@@ -412,8 +410,8 @@ class PagedExtent {
 
    private:
     static dstd::Expected<engine::DataFileReader, dstd::Error> open_reader(
-        dstd::StringView path) {
-        auto reader = engine::DataFileReader::open(path);
+        dstd::PathView path) {
+        auto reader = engine::DataFileReader::open(dstd::Path(path));
         REQUIRE(reader.has_value());
         return reader;
     }
@@ -566,14 +564,14 @@ struct ThreeScopeFile {
     dstd::Vector<ScopeKey> scopes = {file_scope("/traces/a.pfw"),
                                      file_scope("/traces/b.pfw"),
                                      file_scope("/traces/c.pfw")};
-    dstd::String path;
+    dstd::Path path;
     store::engine::ExtentRefItem middle;
 
     ThreeScopeFile(const dftu_utils_test::ScopedTestDir& dir,
                    const NamespaceSpec& spec) {
         write_scopes_file(dir, spec, scopes, 1000, true);
-        path = only_data_file(dir.str());
-        auto reader = engine::DataFileReader::open(path);
+        path = only_data_file(dir.path());
+        auto reader = engine::DataFileReader::open(dstd::Path(path));
         REQUIRE(reader.has_value());
         REQUIRE(extent_refs_of(*reader).size() == 3);
         middle = extent_refs_of(*reader)[1].ref;
@@ -623,7 +621,7 @@ TEST_SUITE("index store snapshot") {
         }
         close_ok(*writer);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->skipped().empty());
         CHECK(snapshot->state(spec, scope) == ScopeState::Ready);
 
@@ -711,7 +709,7 @@ TEST_SUITE("index store snapshot") {
         flush_ok(*writer);
 
         {
-            auto open = open_snapshot(dir.str());
+            auto open = open_snapshot(dir.path());
             for (int i = 0; i < KEYS; i += 997) {
                 const dstd::String key = dict_key(i);
                 check_text(*open, spec, scope, key, value(i));
@@ -719,8 +717,8 @@ TEST_SUITE("index store snapshot") {
         }
         close_ok(*writer);
 
-        const dstd::String path = only_data_file(dir.str());
-        auto report = store::engine::space_report(path);
+        const dstd::Path path = only_data_file(dir.path());
+        auto report = store::engine::space_report(dstd::Path(path));
         REQUIRE(report.has_value());
         CHECK(report->dicts == 2);
         CHECK(report->pages_dict > report->pages / 2);
@@ -734,7 +732,7 @@ TEST_SUITE("index store snapshot") {
               report->file_bytes);
 
         {
-            auto snapshot = open_snapshot(dir.str());
+            auto snapshot = open_snapshot(dir.path());
             CHECK(snapshot->skipped().empty());
             const auto rows = scan_all(*snapshot, spec, scope);
             REQUIRE(rows.size() == static_cast<std::size_t>(KEYS));
@@ -751,7 +749,7 @@ TEST_SUITE("index store snapshot") {
         // Damaged dictionaries fail the reads of the pages that need them.
         // Every dictionary is damaged, so the check does not depend on which
         // one a page's extent took.
-        auto opened = engine::DataFileReader::open(path);
+        auto opened = engine::DataFileReader::open(dstd::Path(path));
         REQUIRE(opened.has_value());
         dstd::Vector<std::uint8_t> bytes = read_file(path);
         dstd::Set<std::uint64_t> dict_offsets;
@@ -772,7 +770,7 @@ TEST_SUITE("index store snapshot") {
             bytes[static_cast<std::size_t>(offset) + 100U] ^= 0xFFU;
         }
         write_file(path, bytes);
-        auto damaged = open_snapshot(dir.str());
+        auto damaged = open_snapshot(dir.path());
         std::size_t failed = 0;
         std::size_t read = 0;
         for (int i = 0; i < KEYS; i += 499) {
@@ -817,7 +815,7 @@ TEST_SUITE("index store snapshot") {
         commit_ok(*writer, std::move(first));
         flush_ok(*writer);
         {
-            auto snapshot = open_snapshot(dir.str());
+            auto snapshot = open_snapshot(dir.path());
             CHECK(get(*snapshot, "k1") == dstd::Optional<dstd::String>("old1"));
             CHECK(get(*snapshot, "k2") == dstd::Optional<dstd::String>("old2"));
             CHECK_FALSE(get(*snapshot, "k3").has_value());
@@ -853,13 +851,13 @@ TEST_SUITE("index store snapshot") {
             CHECK(info.sources[0].mtime == 4);
         };
         {
-            auto snapshot = open_snapshot(dir.str());
+            auto snapshot = open_snapshot(dir.path());
             check_published(*snapshot);
         }
         CHECK_FALSE(writer->apply({&target, 1}).has_value());
 
         close_ok(*writer);
-        auto closed = open_snapshot(dir.str());
+        auto closed = open_snapshot(dir.path());
         check_published(*closed);
     }
 
@@ -878,7 +876,7 @@ TEST_SUITE("index store snapshot") {
         commit_ok(*writer, std::move(building));
         close_ok(*writer);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         check_text(*snapshot, spec, scope, "k1", "old1");
         CHECK(snapshot->copy_info(spec, scope).params_hash == 5);
     }
@@ -903,7 +901,7 @@ TEST_SUITE("index store snapshot") {
         commit_ok(*writer, std::move(second));
         close_ok(*writer);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
 
         const dstd::Vector<dstd::Pair<dstd::String, dstd::String>> expected = {
             {"key-a", "a1"}, {"key-b", "b3"}, {"key-c", "c1"}};
@@ -953,8 +951,7 @@ TEST_SUITE("index store snapshot") {
 
         // The batch that came first is written last, so neither the records nor
         // the extents of the file are in the order of the batches.
-        auto reader =
-            engine::DataFileReader::open(dstd::String(writer->path()));
+        auto reader = engine::DataFileReader::open(dstd::Path(writer->path()));
         REQUIRE(reader.has_value());
         const dstd::Vector<store::engine::IndexedExtentRef> refs =
             extent_refs_of(*reader);
@@ -977,7 +974,7 @@ TEST_SUITE("index store snapshot") {
             REQUIRE(older.ref.offset > newer.ref.offset);
         }
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         const auto newest = [&](const NamespaceSpec& spec) {
             auto found = snapshot->get(spec, scope, view_of(key));
             REQUIRE(found.has_value());
@@ -1069,7 +1066,7 @@ TEST_SUITE("index store snapshot") {
         }
         close_ok(*writer);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         for (const FoldCase& fold_case : cases) {
             const NamespaceSpec spec = fold_spec(
                 dstd::fmt<"dftu.test.{}">(fold_case.name), fold_case.kind);
@@ -1113,7 +1110,7 @@ TEST_SUITE("index store snapshot") {
         commit_refused_invalid(*writer, std::move(wrong_put));
         close_ok(*writer);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->state(spec, scope) == ScopeState::Absent);
         check_missing(*snapshot, spec, scope, "good");
         check_missing(*snapshot, spec, scope, "short");
@@ -1141,7 +1138,7 @@ TEST_SUITE("index store snapshot") {
         close_ok(*writer);
 
         CHECK(read_file(dstd::String(writer->path())).size() > big.size());
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         check_text(*snapshot, spec, scope, "big", big);
     }
 
@@ -1164,11 +1161,10 @@ TEST_SUITE("index store snapshot") {
         commit_ok(*writer, std::move(batch));
         close_ok(*writer);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         check_text(*snapshot, spec, scope, "big", big);
 
-        auto reader =
-            engine::DataFileReader::open(dstd::String(writer->path()));
+        auto reader = engine::DataFileReader::open(dstd::Path(writer->path()));
         REQUIRE(reader.has_value());
         store::engine::BigRef ref{};
         bool found_ref = false;
@@ -1204,11 +1200,11 @@ TEST_SUITE("index store snapshot") {
             read_file(dstd::String(writer->path()));
         REQUIRE(ref.offset + ref.length <= bytes.size());
         bytes[static_cast<std::size_t>(ref.offset + ref.length / 2)] ^= 0xFFU;
-        const dstd::String corrupt_path = corrupt_dir.file("w-corrupt.dfs");
+        const dstd::Path corrupt_path = corrupt_dir.file("w-corrupt.dfs");
         write_file(corrupt_path, bytes);
 
         {
-            auto corrupt = open_snapshot(corrupt_dir.str());
+            auto corrupt = open_snapshot(corrupt_dir.path());
             CHECK(corrupt->state(spec, scope) == ScopeState::Ready);
             auto bad = corrupt->get(spec, scope, view_of(dstd::String("big")));
             REQUIRE_FALSE(bad.has_value());
@@ -1226,7 +1222,7 @@ TEST_SUITE("index store snapshot") {
             CHECK(report->bad_commits[0].sequence == 1);
         }
         {
-            auto sound = open_snapshot(dir.str());
+            auto sound = open_snapshot(dir.path());
             auto report = sound->check();
             REQUIRE(report.has_value());
             CHECK(report->blocks == 2);
@@ -1237,7 +1233,7 @@ TEST_SUITE("index store snapshot") {
         // is a block of it: when it does not verify, the whole commit reads as
         // bad, so neither key is returned.
         write_file(corrupt_path, without_footer(bytes));
-        auto corrupt = open_snapshot(corrupt_dir.str());
+        auto corrupt = open_snapshot(corrupt_dir.path());
         CHECK(corrupt->state(spec, scope) == ScopeState::Bad);
         check_missing(*corrupt, spec, scope, "big");
         check_missing(*corrupt, spec, scope, "small");
@@ -1261,8 +1257,7 @@ TEST_SUITE("index store snapshot") {
         commit_ok(*writer, std::move(batch));
         close_ok(*writer);
 
-        auto reader =
-            engine::DataFileReader::open(dstd::String(writer->path()));
+        auto reader = engine::DataFileReader::open(dstd::Path(writer->path()));
         REQUIRE(reader.has_value());
         REQUIRE(extent_refs_of(*reader).size() == 1);
         const store::engine::ExtentRefItem run = extent_refs_of(*reader)[0].ref;
@@ -1271,7 +1266,7 @@ TEST_SUITE("index store snapshot") {
         CHECK(run.length > SMALL_EXTENT);
         CHECK(run.length % store::engine::EXTENT_ALIGN_BYTES == 0);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         const auto rows = scan_all(*snapshot, spec, scope);
         REQUIRE(rows.size() == COUNT);
         for (int i = 0; i < COUNT; ++i) {
@@ -1311,7 +1306,7 @@ TEST_SUITE("index store snapshot") {
             close_ok(*second);
         }
 
-        auto newest = open_snapshot(dir.str());
+        auto newest = open_snapshot(dir.path());
         check_text(*newest, spec, scope, key, "from-second");
 
         // A writer in an empty directory starts its scope at generation 1, so
@@ -1323,26 +1318,26 @@ TEST_SUITE("index store snapshot") {
         CHECK(only_copy_generation(left_path) == 1);
         CHECK(only_copy_generation(right_path) == 1);
 
-        const dstd::String tied_low =
+        const dstd::Path tied_low =
             forge_copy(left_path, by_writer, "w-z.dfs", 100);
-        const dstd::String tied_high =
+        const dstd::Path tied_high =
             forge_copy(right_path, by_writer, "w-a.dfs", 200);
         CHECK(header_writer_random(tied_low) == 100);
         CHECK(header_writer_random(tied_high) == 200);
         CHECK(only_copy_generation(tied_low) == 1);
         CHECK(only_copy_generation(tied_high) == 1);
-        auto tie = open_snapshot(by_writer.str());
+        auto tie = open_snapshot(by_writer.path());
         check_text(*tie, spec, scope, key, "from-right");
 
-        const dstd::String named_low =
+        const dstd::Path named_low =
             forge_copy(right_path, by_name, "w-a.dfs", 300);
-        const dstd::String named_high =
+        const dstd::Path named_high =
             forge_copy(left_path, by_name, "w-b.dfs", 300);
         CHECK(header_writer_random(named_low) == 300);
         CHECK(header_writer_random(named_high) == 300);
         CHECK(only_copy_generation(named_low) == 1);
         CHECK(only_copy_generation(named_high) == 1);
-        auto name_tie = open_snapshot(by_name.str());
+        auto name_tie = open_snapshot(by_name.path());
         check_text(*name_tie, spec, scope, key, "from-left");
     }
 
@@ -1361,7 +1356,7 @@ TEST_SUITE("index store snapshot") {
         }
 
         {
-            auto dropped = open_snapshot(dir.str());
+            auto dropped = open_snapshot(dir.path());
             CHECK(dropped->state(spec, scope) == ScopeState::Absent);
             check_missing(*dropped, spec, scope, "key-a");
             auto cursor =
@@ -1371,7 +1366,7 @@ TEST_SUITE("index store snapshot") {
 
         write_copy(dir, spec, scope, {{"key-z", "z"}});
 
-        auto rewritten = open_snapshot(dir.str());
+        auto rewritten = open_snapshot(dir.path());
         CHECK(rewritten->state(spec, scope) == ScopeState::Ready);
         check_missing(*rewritten, spec, scope, "key-a");
         const auto rows = scan_all(*rewritten, spec, scope);
@@ -1407,7 +1402,7 @@ TEST_SUITE("index store snapshot") {
             close_ok(*writer);
         }
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->state(spec, scope) == ScopeState::Ready);
         for (const dstd::String key : {"key-b", "key-c"}) {
             check_missing(*snapshot, spec, scope, key);
@@ -1500,13 +1495,13 @@ TEST_SUITE("index store snapshot") {
             CHECK(all_rows[1].second == "v2-key-c");
         };
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         check_rows(*snapshot);
 
         dftu_utils_test::ScopedTestDir chain_dir("snapshot_erase_range_chain");
         write_file(chain_dir.file("data.dfs"),
-                   without_footer(read_file(only_data_file(dir.str()))));
-        auto chain = open_snapshot(chain_dir.str());
+                   without_footer(read_file(only_data_file(dir.path()))));
+        auto chain = open_snapshot(chain_dir.path());
         check_rows(*chain);
     }
 
@@ -1524,7 +1519,7 @@ TEST_SUITE("index store snapshot") {
                     .has_value());
         close_ok(*writer);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         const auto rows = scan_all(*snapshot, spec, scope);
         REQUIRE(rows.size() == 1);
         CHECK(rows[0].first == "key-a");
@@ -1556,7 +1551,7 @@ TEST_SUITE("index store snapshot") {
         fold("key-z", "z2");
         close_ok(*writer);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         check_text(*snapshot, spec, scope, "key-x", "x2");
         check_text(*snapshot, spec, scope, "key-z", "z1z2");
 
@@ -1585,7 +1580,7 @@ TEST_SUITE("index store snapshot") {
             close_ok(*writer);
         }
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         for (const dstd::String key : {"key-a", "key-b"}) {
             check_text(*snapshot, spec, scope, key, key.substr(key.size() - 1));
         }
@@ -1614,7 +1609,7 @@ TEST_SUITE("index store snapshot") {
 
         dftu_utils_test::ScopedTestDir cut("snapshot_erase_crash_cut");
         write_file(cut.file("data.dfs"), before);
-        auto recovered = open_snapshot(cut.str());
+        auto recovered = open_snapshot(cut.path());
         const auto recovered_rows = scan_all(*recovered, spec, scope);
         REQUIRE(recovered_rows.size() == 3);
         auto visible =
@@ -1622,7 +1617,7 @@ TEST_SUITE("index store snapshot") {
         REQUIRE(visible.has_value());
         REQUIRE(visible->has_value());
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         const auto rows = scan_all(*snapshot, spec, scope);
         REQUIRE(rows.size() == 2);
         CHECK(rows[0].first == "key-a");
@@ -1640,7 +1635,7 @@ TEST_SUITE("index store snapshot") {
         REQUIRE(writer->fail(*id, scope, 17).has_value());
         close_ok(*writer);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->state(spec, scope) == ScopeState::Failed);
         check_missing(*snapshot, spec, scope, "key-a");
         auto cursor =
@@ -1701,7 +1696,7 @@ TEST_SUITE("index store snapshot") {
         };
 
         {
-            auto snapshot = open_snapshot(dir.str());
+            auto snapshot = open_snapshot(dir.path());
             check_one(snapshot->copy_info(spec, one));
             check_two(snapshot->copy_info(spec, two));
 
@@ -1713,10 +1708,10 @@ TEST_SUITE("index store snapshot") {
             CHECK(absent.sources.empty());
         }
 
-        drop_summary(dir.str());
-        const dstd::String path = only_data_file(dir.str());
+        drop_summary(dir.path());
+        const dstd::Path path = only_data_file(dir.path());
         write_file(path, without_footer(read_file(path)));
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         check_one(snapshot->copy_info(spec, one));
         check_two(snapshot->copy_info(spec, two));
     }
@@ -1742,7 +1737,7 @@ TEST_SUITE("index store snapshot") {
         write(std::move(old_sources));
         write(std::move(new_sources));
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         const CopyInfo info = snapshot->copy_info(spec, scope);
         CHECK(info.state == ScopeState::Ready);
         CHECK(info.generation == 2);
@@ -1784,7 +1779,7 @@ TEST_SUITE("index store snapshot") {
             close_ok(*writer);
         }
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
 
         auto listed = snapshot->scopes(spec);
         REQUIRE(listed.has_value());
@@ -1841,7 +1836,7 @@ TEST_SUITE("index store snapshot") {
             close_ok(*writer);
         }
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         auto listed = snapshot->namespaces();
         REQUIRE(listed.has_value());
         REQUIRE(listed->size() == 3);
@@ -1882,7 +1877,7 @@ TEST_SUITE("index store snapshot") {
         commit_ok(*writer, std::move(again));
         close_ok(*writer);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         const CopyInfo info = snapshot->copy_info(spec, scope);
         CHECK(info.state == ScopeState::Ready);
         CHECK(info.generation == 1);
@@ -1905,7 +1900,7 @@ TEST_SUITE("index store snapshot") {
         REQUIRE(writer->fail(*id, scope, 17).has_value());
         close_ok(*writer);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         const CopyInfo info = snapshot->copy_info(spec, scope);
         CHECK(info.state == ScopeState::Failed);
         CHECK(info.generation == 1);
@@ -1942,8 +1937,7 @@ TEST_SUITE("index store snapshot") {
         }
         close_ok(*writer);
 
-        auto reader =
-            engine::DataFileReader::open(dstd::String(writer->path()));
+        auto reader = engine::DataFileReader::open(dstd::Path(writer->path()));
         REQUIRE(reader.has_value());
         REQUIRE(extent_refs_of(*reader).size() == 2);
         store::engine::ExtentRef broken_extent{};
@@ -1955,10 +1949,10 @@ TEST_SUITE("index store snapshot") {
             read_file(dstd::String(writer->path()));
         REQUIRE(broken_extent.offset + broken_extent.length <= bytes.size());
         bytes[static_cast<std::size_t>(broken_extent.offset) + 4U] ^= 0xFFU;
-        const dstd::String copy_path = copy_dir.file("w-bad.dfs");
+        const dstd::Path copy_path = copy_dir.file("w-bad.dfs");
         write_file(copy_path, without_footer(bytes));
 
-        auto snapshot = open_snapshot(copy_dir.str());
+        auto snapshot = open_snapshot(copy_dir.path());
         CHECK(snapshot->state(spec, broken) == ScopeState::Bad);
         check_missing(*snapshot, spec, broken, "broken-1");
         auto broken_cursor =
@@ -1997,7 +1991,7 @@ TEST_SUITE("index store snapshot") {
             }
         }
 
-        auto snapshot = open_snapshot(copy_dir.str());
+        auto snapshot = open_snapshot(copy_dir.path());
         CHECK(snapshot->state(spec, scope) == ScopeState::Ready);
         for (int batch = 1; batch <= 3; ++batch) {
             const dstd::String key = dstd::fmt<"commit-{}">(batch);
@@ -2029,7 +2023,7 @@ TEST_SUITE("index store snapshot") {
         write_file(dir.file("w-newborn-part.dfs"),
                    dstd::Vector<std::uint8_t>(100, 0));
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->skipped().empty());
         auto cursor =
             snapshot->scan(spec, scope, dstd::ByteView{}, dstd::ByteView{});
@@ -2056,7 +2050,7 @@ TEST_SUITE("index store snapshot") {
         write_file(dir.file("w-header-two.dfs"), without_footer(header_two));
         write_file(dir.file("w-tail-two.dfs"), with_tail_version(bytes, 2));
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         REQUIRE(snapshot->skipped().size() == 2);
         CHECK(dstd::String(snapshot->skipped()[0].name) == "w-header-two.dfs");
         CHECK(snapshot->skipped()[0].error.is(dstd::Condition::Unsupported));
@@ -2091,7 +2085,7 @@ TEST_SUITE("index store snapshot") {
         commit_ok(*writer, std::move(second_sum));
         close_ok(*writer);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
 
         {
             dstd::Vector<ScopeKey> order;
@@ -2149,7 +2143,7 @@ TEST_SUITE("index store snapshot") {
         commit_ok(*writer, std::move(batch));
         close_ok(*writer);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->state(writer_spec, scope) == ScopeState::Ready);
         CHECK(snapshot->state(other_spec, scope) == ScopeState::Absent);
         check_missing(*snapshot, other_spec, scope, "key-a");
@@ -2179,7 +2173,7 @@ TEST_SUITE("index store snapshot") {
         CHECK((drop_generations(replaced_path) ==
                dstd::Vector<std::uint64_t>{2}));
         {
-            auto snapshot = open_snapshot(replaced.str());
+            auto snapshot = open_snapshot(replaced.path());
             CHECK(snapshot->state(spec, scope) == ScopeState::Ready);
             check_missing(*snapshot, spec, scope, "key-one");
             check_text(*snapshot, spec, scope, "key-two", "two");
@@ -2205,7 +2199,7 @@ TEST_SUITE("index store snapshot") {
                dstd::Vector<std::uint64_t>{1, 2}));
         CHECK(drop_generations(failed_path).empty());
         {
-            auto snapshot = open_snapshot(failed.str());
+            auto snapshot = open_snapshot(failed.path());
             CHECK(snapshot->state(spec, scope) == ScopeState::Ready);
             check_text(*snapshot, spec, scope, "key", "v");
             check_generation(*snapshot, "dftu.test.put", scope, 2);
@@ -2229,7 +2223,7 @@ TEST_SUITE("index store snapshot") {
         }
         CHECK((copy_generations(next_path) == dstd::Vector<std::uint64_t>{4}));
         {
-            auto snapshot = open_snapshot(next.str());
+            auto snapshot = open_snapshot(next.path());
             CHECK(snapshot->state(spec, scope) == ScopeState::Ready);
             check_text(*snapshot, spec, scope, "key-three", "three");
             check_missing(*snapshot, spec, scope, "key-two");
@@ -2272,7 +2266,7 @@ TEST_SUITE("index store snapshot") {
         fold_concat(second, "b2");
         close_ok(*writer);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         const auto expect_one = [&key](store::engine::ScanCursor& cursor,
                                        dstd::StringView expected) {
             const auto rows = collect(cursor);
@@ -2366,7 +2360,7 @@ TEST_SUITE("index store snapshot") {
         forge_copy(second_path, merged, "w-second.dfs", 30);
         forge_copy(drop_path, merged, "w-drop.dfs", 10);
 
-        auto snapshot = open_snapshot(merged.str());
+        auto snapshot = open_snapshot(merged.path());
         CHECK(snapshot->state(spec, scope) == ScopeState::Ready);
         check_text(*snapshot, spec, scope, key, "kept");
         const auto rows = scan_all(*snapshot, spec, scope);
@@ -2392,7 +2386,7 @@ TEST_SUITE("index store snapshot") {
             return std::move(*sealed);
         };
         const auto add_scope = [](store::engine::DataFileWriter& file,
-                                  std::uint32_t id, dstd::StringView path) {
+                                  std::uint32_t id, dstd::PathView path) {
             store::engine::ScopeItem item;
             item.local_id = id;
             item.kind = store::ScopeKind::File;
@@ -2436,7 +2430,7 @@ TEST_SUITE("index store snapshot") {
                 return item;
             };
 
-        const dstd::String path = built.file("w-built.dfs");
+        const dstd::Path path = built.file("w-built.dfs");
         store::engine::ExtentRefItem shared{};
         {
             auto file = store::engine::DataFileWriter::create(
@@ -2494,7 +2488,7 @@ TEST_SUITE("index store snapshot") {
         bytes[static_cast<std::size_t>(shared.offset) + 4U] ^= 0xFFU;
         write_file(corrupt.file("w-bad.dfs"), without_footer(bytes));
 
-        auto snapshot = open_snapshot(corrupt.str());
+        auto snapshot = open_snapshot(corrupt.path());
         CHECK(snapshot->state(spec, first) == ScopeState::Bad);
         CHECK(snapshot->state(spec, second) == ScopeState::Bad);
         CHECK(snapshot->state(spec, third) == ScopeState::Ready);
@@ -2546,7 +2540,7 @@ TEST_SUITE("index store snapshot") {
             flush_ok(*writer);
 
             auto reader =
-                engine::DataFileReader::open(dstd::String(writer->path()));
+                engine::DataFileReader::open(dstd::Path(writer->path()));
             REQUIRE(reader.has_value());
             REQUIRE(extent_refs_of(*reader).size() == std::size(lengths));
             for (const store::engine::IndexedExtentRef& extent :
@@ -2560,7 +2554,7 @@ TEST_SUITE("index store snapshot") {
             close_ok(*writer);
         }
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->state(spec, scope) == ScopeState::Ready);
         for (std::size_t index = 0; index < std::size(lengths); ++index) {
             check_text(*snapshot, spec, scope, large_key(index), "value");
@@ -2601,7 +2595,7 @@ TEST_SUITE("index store snapshot") {
             close_ok(*writer);
         }
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->state(spec, scope) == ScopeState::Ready);
         for (const dstd::String& key : keys) {
             check_text(*snapshot, spec, scope, key, expected);
@@ -2641,8 +2635,7 @@ TEST_SUITE("index store snapshot") {
         commit_ok(*writer, std::move(batch));
         close_ok(*writer);
 
-        auto reader =
-            engine::DataFileReader::open(dstd::String(writer->path()));
+        auto reader = engine::DataFileReader::open(dstd::Path(writer->path()));
         REQUIRE(reader.has_value());
         REQUIRE(extent_refs_of(*reader).size() == 1);
         REQUIRE(extent_refs_of(*reader)[0].ref.segments.size() == 1);
@@ -2650,7 +2643,7 @@ TEST_SUITE("index store snapshot") {
               BIG_COUNT + 1);
         CHECK(extent_refs_of(*reader)[0].ref.segments[0].length == EXTENT);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         const auto rows = scan_all(*snapshot, spec, scope);
         REQUIRE(rows.size() == BIG_COUNT + 1);
         CHECK(rows[0].first == small_key);
@@ -2722,7 +2715,7 @@ TEST_SUITE("index store snapshot") {
         const NamespaceSpec spec = put_spec("dftu.test.put");
         const ThreeScopeFile file(dir, spec);
         const dstd::Vector<ScopeKey>& scopes = file.scopes;
-        const dstd::String& path = file.path;
+        const dstd::Path& path = file.path;
         const store::engine::ExtentRefItem& middle = file.middle;
         std::uint64_t middle_raw = 0;
         for (const store::engine::ExtentSegment& segment : middle.segments) {
@@ -2741,7 +2734,7 @@ TEST_SUITE("index store snapshot") {
 
         const auto check = [&](std::size_t threads) {
             ScopedDefaultRuntime runtime(threads);
-            auto snapshot = open_snapshot(copy_dir.str());
+            auto snapshot = open_snapshot(copy_dir.path());
             CHECK(snapshot->skipped().empty());
             CHECK(snapshot->state(spec, scopes[1]) == ScopeState::Bad);
             CHECK(snapshot->state(spec, scopes[0]) == ScopeState::Ready);
@@ -2772,10 +2765,10 @@ TEST_SUITE("index store snapshot") {
                 CHECK(collect(cursor).size() == 1000);
             }
         };
-        auto first = open_snapshot(copy_dir.str(), verified);
+        auto first = open_snapshot(copy_dir.path(), verified);
         read_all(*first);
         CHECK(first->read_stats().commits_verified == 3);
-        auto second = open_snapshot(copy_dir.str(), verified);
+        auto second = open_snapshot(copy_dir.path(), verified);
         read_all(*second);
         CHECK(second->read_stats().commits_verified == 1);
     }
@@ -2787,14 +2780,14 @@ TEST_SUITE("index store snapshot") {
             file_scope("/traces/a.pfw"), file_scope("/traces/b.pfw"),
             file_scope("/traces/c.pfw"), file_scope("/traces/d.pfw")};
         write_scopes_file(dir, spec, scopes, 1000, true);
-        const dstd::String path = only_data_file(dir.str());
+        const dstd::Path path = only_data_file(dir.path());
         write_file(path, without_footer(read_file(path)));
-        drop_summary(dir.str());
+        drop_summary(dir.path());
         const dstd::String key_text = "b0-key-0000";
         const dstd::ByteView key = view_of(key_text);
 
         ScopedDefaultRuntime runtime(1);
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
 
         // A directory put in place of the snapshot's descriptor makes every
         // read of the file fail with EISDIR, an error that is not a bad crc.
@@ -2802,7 +2795,7 @@ TEST_SUITE("index store snapshot") {
         REQUIRE(data_fd >= 0);
         const int saved_fd = ::dup(data_fd);
         REQUIRE(saved_fd >= 0);
-        const int dir_fd = ::open(dir.str().c_str(), O_RDONLY);
+        const int dir_fd = ::open(dir.path().c_str(), O_RDONLY);
         REQUIRE(dir_fd >= 0);
         REQUIRE(::dup2(dir_fd, data_fd) == data_fd);
 
@@ -2849,7 +2842,7 @@ TEST_SUITE("index store snapshot") {
             flush_ok(*writer);
             close_ok(*writer);
         }
-        const dstd::String path = only_data_file(dir.str());
+        const dstd::Path path = only_data_file(dir.path());
         auto reader = engine::DataFileReader::open(path);
         REQUIRE(reader.has_value());
         CHECK(reader->index().closed);
@@ -2872,11 +2865,11 @@ TEST_SUITE("index store snapshot") {
             dstd::ByteView{bytes.data() + late_at, late_extent->length});
         REQUIRE(late_pages.has_value());
         bytes[late_at + late_pages->entry(0).stored_offset] ^= 0xFFU;
-        const dstd::String copy_path = copy_dir.file("w-synced-bad.dfs");
+        const dstd::Path copy_path = copy_dir.file("w-synced-bad.dfs");
         write_file(copy_path, bytes);
 
         ScopedDefaultRuntime runtime(1);
-        auto snapshot = open_snapshot(copy_dir.str());
+        auto snapshot = open_snapshot(copy_dir.path());
         CHECK(snapshot->state(spec, late) == ScopeState::Ready);
         CHECK(snapshot->read_stats().extents_read == 0);
 
@@ -2898,7 +2891,7 @@ TEST_SUITE("index store snapshot") {
         REQUIRE(data_fd >= 0);
         const int saved_fd = ::dup(data_fd);
         REQUIRE(saved_fd >= 0);
-        const int dir_fd = ::open(copy_dir.str().c_str(), O_RDONLY);
+        const int dir_fd = ::open(copy_dir.path().c_str(), O_RDONLY);
         REQUIRE(dir_fd >= 0);
         REQUIRE(::dup2(dir_fd, data_fd) == data_fd);
         const dstd::String first_key = dstd::fmt<"b0-{}">(key_of(0));
@@ -2943,7 +2936,7 @@ TEST_SUITE("index store snapshot") {
         };
         put(*durable_id);
         put(*loose_id);
-        const dstd::String path = dstd::String(writer->path());
+        const dstd::Path path(writer->path());
         {
             auto open_file = engine::DataFileReader::open(path);
             REQUIRE(open_file.has_value());
@@ -2964,7 +2957,7 @@ TEST_SUITE("index store snapshot") {
 
         write_file(cut_dir.file("w-mark.dfs"), without_footer(read_file(path)));
         ScopedDefaultRuntime runtime(1);
-        auto snapshot = open_snapshot(cut_dir.str());
+        auto snapshot = open_snapshot(cut_dir.path());
         auto durable_found =
             snapshot->get(durable_spec, scope, view_of(key_text));
         REQUIRE(durable_found.has_value());
@@ -2985,7 +2978,7 @@ TEST_SUITE("index store snapshot") {
                                                file_scope("/traces/c.pfw")};
         write_scopes_file(dir, spec, scopes, 1000, true);
         ScopedDefaultRuntime runtime(1);
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
 
         // The begin bound is a temporary: the scan keeps its own copy, and
         // reads it each time a segment's extent loads.
@@ -3063,23 +3056,23 @@ TEST_SUITE("index store snapshot") {
             }
             close_ok(*writer);
         }
-        for (const auto& entry : dftu_utils_test::list_dir(dir.str())) {
+        for (const auto& entry : dftu_utils_test::list_dir(dir.path())) {
             if (!is_data_file(entry.path)) continue;
             const dstd::String path(entry.path.str());
             auto light = engine::DataFileReader::open(
-                path, store::engine::FooterItems::Directory);
+                dstd::Path(path), store::engine::FooterItems::Directory);
             REQUIRE(light.has_value());
             CHECK(light->index().tail.has_value());
             CHECK(light->index().scopes.empty());
             CHECK(light->index().copies.empty());
-            auto full = engine::DataFileReader::open(path);
+            auto full = engine::DataFileReader::open(dstd::Path(path));
             REQUIRE(full.has_value());
             CHECK_FALSE(full->index().scopes.empty());
             write_file(cut_dir.file(entry.path.view().filename()),
                        without_footer(read_file(path)));
         }
 
-        const auto dump = [&](dstd::StringView root) {
+        const auto dump = [&](dstd::PathView root) {
             auto snapshot = open_snapshot(root);
             CHECK(snapshot->skipped().empty());
             dstd::String text;
@@ -3103,13 +3096,13 @@ TEST_SUITE("index store snapshot") {
             }
             return text;
         };
-        const dstd::String closed = dump(dir.str());
-        CHECK(closed == dump(cut_dir.str()));
+        const dstd::String closed = dump(dir.path());
+        CHECK(closed == dump(cut_dir.path()));
         CHECK(closed.find(dstd::fmt<"/traces/m1.pfw many-{}">(key_of(149))) !=
               dstd::String::npos);
         CHECK(closed.find(dstd::fmt<"/traces/m1.pfw many-big={}">(
                   dstd::String(3 * SMALL_EXTENT, 'b'))) != dstd::String::npos);
-        const auto checked = [](dstd::StringView root) {
+        const auto checked = [](dstd::PathView root) {
             auto snapshot = open_snapshot(root);
             auto report = snapshot->check();
             REQUIRE(report.has_value());
@@ -3118,7 +3111,7 @@ TEST_SUITE("index store snapshot") {
             return dstd::fmt<"{} {} {}">(report->commits, report->blocks,
                                          report->segments);
         };
-        CHECK(checked(dir.str()) == checked(cut_dir.str()));
+        CHECK(checked(dir.path()) == checked(cut_dir.path()));
         CHECK(closed.find(dstd::fmt<"/traces/a.pfw key-{}=second-">(
                   key_of(0))) != dstd::String::npos);
         CHECK(closed.find("/traces/b.pfw key-") == dstd::String::npos);
@@ -3154,7 +3147,7 @@ TEST_SUITE("index store snapshot") {
             flush_ok(*writer);
             close_ok(*writer);
         }
-        const dstd::String path = only_data_file(dir.str());
+        const dstd::Path path = only_data_file(dir.path());
         auto reader = engine::DataFileReader::open(path);
         REQUIRE(reader.has_value());
         const auto& refs = extent_refs_of(*reader);
@@ -3176,11 +3169,11 @@ TEST_SUITE("index store snapshot") {
         REQUIRE(newer.offset + newer.length <= bytes.size());
         bytes[static_cast<std::size_t>(newer.offset) + newer.length - 1U] ^=
             0xFFU;
-        const dstd::String copy_path = copy_dir.file("w-bad-over-failed.dfs");
+        const dstd::Path copy_path = copy_dir.file("w-bad-over-failed.dfs");
         write_file(copy_path, without_footer(bytes));
 
         ScopedDefaultRuntime runtime(1);
-        auto snapshot = open_snapshot(copy_dir.str());
+        auto snapshot = open_snapshot(copy_dir.path());
         CHECK(snapshot->state(spec, late) == ScopeState::Bad);
         CHECK(snapshot->read_stats().commits_verified == 1);
 
@@ -3188,7 +3181,7 @@ TEST_SUITE("index store snapshot") {
         REQUIRE(data_fd >= 0);
         const int saved_fd = ::dup(data_fd);
         REQUIRE(saved_fd >= 0);
-        const int dir_fd = ::open(copy_dir.str().c_str(), O_RDONLY);
+        const int dir_fd = ::open(copy_dir.path().c_str(), O_RDONLY);
         REQUIRE(dir_fd >= 0);
         REQUIRE(::dup2(dir_fd, data_fd) == data_fd);
 
@@ -3211,7 +3204,7 @@ TEST_SUITE("index store snapshot") {
         const NamespaceSpec spec = put_spec("dftu.test.put");
         const ThreeScopeFile file(dir, spec);
         const dstd::Vector<ScopeKey>& scopes = file.scopes;
-        const dstd::String& path = file.path;
+        const dstd::Path& path = file.path;
         const store::engine::ExtentRefItem& middle = file.middle;
 
         dstd::Vector<std::uint8_t> bytes = read_file(path);
@@ -3225,7 +3218,7 @@ TEST_SUITE("index store snapshot") {
 
         const auto check = [&](std::size_t threads) {
             ScopedDefaultRuntime runtime(threads);
-            auto snapshot = open_snapshot(cut_dir.str());
+            auto snapshot = open_snapshot(cut_dir.path());
             CHECK(snapshot->skipped().empty());
             CHECK(snapshot->state(spec, scopes[0]) == ScopeState::Ready);
             CHECK(snapshot->state(spec, scopes[1]) == ScopeState::Absent);
@@ -3249,9 +3242,9 @@ TEST_SUITE("index store snapshot") {
         const ScopeKey scope = file_scope("/traces/a.pfw");
         const ScopeKey cut_scopes[] = {scope};
         write_scopes_file(cut_dir, spec, cut_scopes, 4000, false);
-        const dstd::String copied = only_data_file(cut_dir.str());
+        const dstd::Path copied = only_data_file(cut_dir.path());
         dstd::Vector<std::uint8_t> bytes = read_file(copied);
-        auto copied_reader = engine::DataFileReader::open(copied);
+        auto copied_reader = engine::DataFileReader::open(dstd::Path(copied));
         REQUIRE(copied_reader.has_value());
         REQUIRE(extent_refs_of(*copied_reader).size() == 1);
         const store::engine::ExtentRefItem run =
@@ -3262,7 +3255,7 @@ TEST_SUITE("index store snapshot") {
                    dstd::Vector<std::uint8_t>(
                        bytes.begin(),
                        bytes.begin() + static_cast<std::ptrdiff_t>(cut)));
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         REQUIRE(snapshot->skipped().size() == 1);
         CHECK(dstd::String(snapshot->skipped()[0].name) == "w-cut.dfs");
         CHECK(snapshot->open_stats().files == 0);
@@ -3276,7 +3269,7 @@ TEST_SUITE("index store snapshot") {
         const NamespaceSpec spec = put_spec("dftu.test.put");
         engine::WriterOptions options = small_extents();
         options.extent_size = 1U << 20U;
-        dstd::String path;
+        dstd::Path path;
         {
             auto writer = make_writer(dir, options);
             auto id = add_ns(*writer, spec);
@@ -3287,7 +3280,7 @@ TEST_SUITE("index store snapshot") {
                 commit_ok(*writer, std::move(batch));
                 flush_ok(*writer);
             }
-            path = dstd::String(writer->path());
+            path = dstd::Path(writer->path());
             close_ok(*writer);
         }
         auto light = engine::DataFileReader::open(
@@ -3308,11 +3301,11 @@ TEST_SUITE("index store snapshot") {
             scopes.push_back(file_scope(dstd::fmt<"/traces/s{}.pfw">(f)));
             write_scoped_file(dir, spec, scopes.back(), 2, 40, true);
         }
-        auto listed = store::engine::read_summary(dir.str());
+        auto listed = store::engine::read_summary(dir.path());
         REQUIRE(listed.has_value());
         CHECK(listed->size() == FILES);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->open_stats().files == FILES);
         CHECK(snapshot->open_stats().files_summarized == FILES);
         CHECK(snapshot->read_stats().read_calls == 0);
@@ -3338,17 +3331,16 @@ TEST_SUITE("index store snapshot") {
             scopes.push_back(file_scope(dstd::fmt<"/traces/p{}.pfw">(f)));
             write_scoped_file(dir, spec, scopes.back(), 1, 30, true);
         }
-        const dstd::String summary =
-            dstd::String((dstd::Path(dir.str()) /
-                          dstd::String(store::engine::SUMMARY_FILE_NAME))
-                             .str());
+        const dstd::Path summary =
+            (dstd::Path(dir.path()) /
+             dstd::String(store::engine::SUMMARY_FILE_NAME));
         dstd::Vector<std::uint8_t> bytes = read_file(summary);
-        auto listed = store::engine::read_summary(dir.str());
+        auto listed = store::engine::read_summary(dir.path());
         REQUIRE(listed.has_value());
         REQUIRE(listed->size() == 4);
 
         const auto reads_all = [&](std::size_t summarized) {
-            auto snapshot = open_snapshot(dir.str());
+            auto snapshot = open_snapshot(dir.path());
             CHECK(snapshot->open_stats().files == 4);
             CHECK(snapshot->open_stats().files_summarized == summarized);
             for (const ScopeKey& scope : scopes) {
@@ -3369,7 +3361,7 @@ TEST_SUITE("index store snapshot") {
             reads_all(3);
         }
         SUBCASE("no summary") {
-            drop_summary(dir.str());
+            drop_summary(dir.path());
             reads_all(0);
         }
     }
@@ -3381,15 +3373,15 @@ TEST_SUITE("index store snapshot") {
         const ScopeKey gone = file_scope("/traces/gone.pfw");
         write_scoped_file(dir, spec, kept, 1, 20, true);
         write_scoped_file(dir, spec, gone, 1, 20, true);
-        auto listed = store::engine::read_summary(dir.str());
+        auto listed = store::engine::read_summary(dir.path());
         REQUIRE(listed.has_value());
         REQUIRE(listed->size() == 2);
-        dstd::fs::remove(dstd::Path(dir.str()) /
+        dstd::fs::remove(dstd::Path(dir.path()) /
                          dstd::String(listed->back().name.data(),
                                       listed->back().name.size()))
             .discard();
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->open_stats().files == 1);
         CHECK(snapshot->open_stats().files_summarized == 1);
         CHECK(snapshot->skipped().empty());
@@ -3404,12 +3396,12 @@ TEST_SUITE("index store snapshot") {
         const NamespaceSpec spec = put_spec("dftu.test.put");
         const ScopeKey scope = file_scope("/traces/short.pfw");
         write_scoped_file(dir, spec, scope, 1, 20, true);
-        const dstd::String path = only_data_file(dir.str());
+        const dstd::Path path = only_data_file(dir.path());
         dstd::Vector<std::uint8_t> bytes = read_file(path);
         bytes.resize(store::engine::FILE_HEADER_BYTES);
         write_file(path, bytes);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->open_stats().files_summarized == 1);
         auto failed =
             snapshot->get(spec, scope, view_of(dstd::fmt<"b0-{}">(key_of(3))));
@@ -3422,10 +3414,10 @@ TEST_SUITE("index store snapshot") {
         const NamespaceSpec spec = put_spec("dftu.test.put");
         const ScopeKey scope = file_scope("/traces/lost.pfw");
         write_scoped_file(dir, spec, scope, 3, 60, true);
-        const dstd::String path = only_data_file(dir.str());
+        const dstd::Path path = only_data_file(dir.path());
         write_file(path, without_footer(read_file(path)));
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->open_stats().files_summarized == 1);
         auto cursor =
             snapshot->scan(spec, scope, dstd::ByteView{}, dstd::ByteView{});
@@ -3447,10 +3439,10 @@ TEST_SUITE("index store snapshot") {
             });
         }
         for (dstd::Thread& thread : threads) thread.join();
-        auto listed = store::engine::read_summary(dir.str());
+        auto listed = store::engine::read_summary(dir.path());
         REQUIRE(listed.has_value());
         CHECK(listed->size() == WRITERS);
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->open_stats().files_summarized == WRITERS);
     }
 
@@ -3464,7 +3456,7 @@ TEST_SUITE("index store snapshot") {
             write_scoped_file(dir, spec, scopes.back(), 1, 50, true);
         }
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         REQUIRE(snapshot->open_stats().files == FILES);
         auto found = snapshot->get(spec, scopes[FILES / 2],
                                    view_of(dstd::fmt<"b0-{}">(key_of(7))));
@@ -3496,13 +3488,13 @@ TEST_SUITE("index store snapshot") {
             STORE_PAGE_CACHE_BYTES_ENV;
 
         ::setenv(name, "many", 1);
-        auto refused = engine::Snapshot::open(dir.str());
+        auto refused = engine::Snapshot::open(dir.path());
         ::unsetenv(name);
         REQUIRE_FALSE(refused.has_value());
         CHECK(refused.error().is(dstd::Condition::InvalidArgument));
 
         ::setenv(name, "0", 1);
-        auto tiny = engine::Snapshot::open(dir.str());
+        auto tiny = engine::Snapshot::open(dir.path());
         ::unsetenv(name);
         REQUIRE(tiny.has_value());
         for (int k = 0; k < 500; k += 37) {
@@ -3523,7 +3515,7 @@ TEST_SUITE("index store snapshot") {
         write_scoped_file(dir, spec, first, 3, 500, true);
         write_scoped_file(dir, spec, second, 2, 500, true);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         REQUIRE(snapshot->open_stats().files == 2);
         const store::engine::ReadStats cold = snapshot->read_stats();
         CHECK(cold.commits_verified == 0);
@@ -3562,7 +3554,7 @@ TEST_SUITE("index store snapshot") {
         constexpr int KEYS = 8000;
         engine::WriterOptions options = small_extents();
         options.extent_size = 1U << 20U;
-        dstd::String path;
+        dstd::Path path;
         {
             auto writer = make_writer(dir, options);
             auto id = add_ns(*writer, spec);
@@ -3581,13 +3573,13 @@ TEST_SUITE("index store snapshot") {
                 commit_ok(*writer, std::move(entries));
                 flush_ok(*writer);
             }
-            path = dstd::String(writer->path());
+            path = dstd::Path(writer->path());
             close_ok(*writer);
         }
         const std::uint64_t file_bytes = dstd::fs::file_size(path).value();
         REQUIRE(file_bytes > (std::uint64_t{1} << 20U));
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         for (const int k : {0, KEYS - 1}) {
             auto found = snapshot->get(spec, scope, view_of(key_of(k)));
             REQUIRE(found.has_value());
@@ -3626,8 +3618,7 @@ TEST_SUITE("index store snapshot") {
         }
         close_ok(*writer);
 
-        auto reader =
-            engine::DataFileReader::open(dstd::String(writer->path()));
+        auto reader = engine::DataFileReader::open(dstd::Path(writer->path()));
         REQUIRE(reader.has_value());
         REQUIRE(extent_refs_of(*reader).size() == 2);
         const store::engine::ExtentRef dead{
@@ -3641,7 +3632,7 @@ TEST_SUITE("index store snapshot") {
         bytes[static_cast<std::size_t>(dead.offset) + 4U] ^= 0xFFU;
         write_file(copy_dir.file("w-bad.dfs"), without_footer(bytes));
 
-        auto snapshot = open_snapshot(copy_dir.str());
+        auto snapshot = open_snapshot(copy_dir.path());
         CHECK(snapshot->state(spec, broken) == ScopeState::Bad);
         CHECK(snapshot->state(spec, shared) == ScopeState::Bad);
         CHECK(snapshot->read_stats().commits_verified == 1);
@@ -3675,8 +3666,7 @@ TEST_SUITE("index store snapshot") {
         close_ok(*writer);
         write_scoped_file(copy_dir, spec, sound_scope, 1, 20, true);
 
-        auto reader =
-            engine::DataFileReader::open(dstd::String(writer->path()));
+        auto reader = engine::DataFileReader::open(dstd::Path(writer->path()));
         REQUIRE(reader.has_value());
         bool found_run = false;
         store::engine::ExtentRef run{};
@@ -3699,7 +3689,7 @@ TEST_SUITE("index store snapshot") {
                   std::uint8_t{0});
         write_file(copy_dir.file("w-big.dfs"), without_footer(bytes));
 
-        auto snapshot = open_snapshot(copy_dir.str());
+        auto snapshot = open_snapshot(copy_dir.path());
         CHECK(snapshot->read_stats().extents_read == 0);
         CHECK(snapshot->state(spec, big_scope) == ScopeState::Bad);
         check_missing(*snapshot, spec, big_scope, "big");
@@ -3723,12 +3713,12 @@ TEST_SUITE("index store snapshot") {
         }
 
         dftu_utils_test::ScopedTestDir cut_dir("snapshot_lazy_threads_cut");
-        for (const auto& entry : dftu_utils_test::list_dir(dir.str())) {
+        for (const auto& entry : dftu_utils_test::list_dir(dir.path())) {
             if (!is_data_file(entry.path)) continue;
             write_file(cut_dir.file(entry.path.view().filename()),
                        without_footer(read_file(entry.path)));
         }
-        const auto touch_all = [&](dstd::StringView root, bool synced) {
+        const auto touch_all = [&](dstd::PathView root, bool synced) {
             auto opened = open_snapshot(root);
             const engine::Snapshot& snapshot = *opened;
             CHECK(snapshot.open_stats().files == FILES);
@@ -3781,15 +3771,15 @@ TEST_SUITE("index store snapshot") {
             REQUIRE(report.has_value());
             CHECK(reads.extents_read == report->blocks);
         };
-        touch_all(dir.str(), true);
-        touch_all(cut_dir.str(), false);
+        touch_all(dir.path(), true);
+        touch_all(cut_dir.path(), false);
     }
 
     TEST_CASE("check reports every commit and segment that does not verify") {
         dftu_utils_test::ScopedTestDir built("snapshot_check_built");
         const ScopeKey scope = file_scope("/traces/check.pfw");
         const NamespaceSpec spec = put_spec("dftu.test.put");
-        const dstd::String path = built.file("w-check.dfs");
+        const dstd::Path path = built.file("w-check.dfs");
 
         // A segment of two entries of equal size, with the two of them swapped:
         // every offset, length and count in it stays valid, its first key in
@@ -3856,7 +3846,7 @@ TEST_SUITE("index store snapshot") {
             offset_in_extent = 0;
         }
 
-        auto snapshot = open_snapshot(built.str());
+        auto snapshot = open_snapshot(built.path());
         CHECK(snapshot->read_stats().extents_read == 0);
 
         check_text(*snapshot, spec, scope, "k2", "v2");
@@ -3885,7 +3875,7 @@ TEST_SUITE("index store snapshot") {
         const NamespaceSpec spec = put_spec("dftu.test.put");
         write_scoped_file(dir, spec, scope, 3, 20, true);
 
-        const dstd::String path = only_data_file(dir.str());
+        const dstd::Path path = only_data_file(dir.path());
         auto reader = engine::DataFileReader::open(path);
         REQUIRE(reader.has_value());
         REQUIRE(extent_refs_of(*reader).size() == 3);
@@ -3899,7 +3889,7 @@ TEST_SUITE("index store snapshot") {
         bytes[static_cast<std::size_t>(dead.offset) + 8U] ^= 0x01U;
         write_file(copy_dir.file("w-check-bad.dfs"), without_footer(bytes));
 
-        auto snapshot = open_snapshot(copy_dir.str());
+        auto snapshot = open_snapshot(copy_dir.path());
         CHECK(snapshot->read_stats().extents_read == 0);
 
         auto report = snapshot->check();
@@ -3920,7 +3910,7 @@ TEST_SUITE("index store snapshot") {
     TEST_CASE("a directory too large for the footer reads through its levels") {
         dftu_utils_test::ScopedTestDir dir("snapshot_directory_levels");
         const NamespaceSpec spec = put_spec("dftu.test.put");
-        const dstd::String path = dir.file("w-levels.dfs");
+        const dstd::Path path = dir.file("w-levels.dfs");
         constexpr std::uint32_t SCOPES = 12000;
         const auto scope_path = [](std::uint32_t index) {
             dstd::String digits = dstd::to_string(index);
@@ -3963,7 +3953,7 @@ TEST_SUITE("index store snapshot") {
         CHECK(light->index().tail->top_table.size() <=
               store::engine::DIRECTORY_TOP_BYTES);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->read_stats().read_calls == 0);
         CHECK(snapshot->state(spec, file_scope(scope_path(SCOPES / 2))) ==
               ScopeState::Ready);
@@ -4007,7 +3997,7 @@ TEST_SUITE("index store snapshot") {
         dftu_utils_test::ScopedTestDir dir("snapshot_extent_pages");
         engine::WriterOptions options = small_extents();
         options.extent_size = 8U * 1024U * 1024U;
-        dstd::String path;
+        dstd::Path path;
         {
             auto writer = make_writer(dir, options);
             auto id = add_ns(*writer, spec);
@@ -4019,7 +4009,7 @@ TEST_SUITE("index store snapshot") {
                 }
             }
             flush_ok(*writer);
-            path = dstd::String(writer->path());
+            path = dstd::Path(writer->path());
             close_ok(*writer);
         }
 
@@ -4035,7 +4025,7 @@ TEST_SUITE("index store snapshot") {
         REQUIRE(pages.has_value());
         REQUIRE(pages->size() >= 8);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         check_text(*snapshot, spec, scopes[1], key_at(1, 7), value);
         CHECK(snapshot->read_stats().extents_read == 1);
         CHECK(snapshot->read_stats().pages_decoded == 1);
@@ -4062,7 +4052,7 @@ TEST_SUITE("index store snapshot") {
             dftu_utils_test::ScopedTestDir dir("snapshot_namespace_codec");
             engine::WriterOptions options = small_extents();
             options.extent_size = 8U * 1024U * 1024U;
-            dstd::String path;
+            dstd::Path path;
             {
                 auto writer = make_writer(dir, options);
                 auto id = add_ns(*writer, spec);
@@ -4072,7 +4062,7 @@ TEST_SUITE("index store snapshot") {
                     commit_ok(*writer, std::move(batch));
                 }
                 flush_ok(*writer);
-                path = dstd::String(writer->path());
+                path = dstd::Path(writer->path());
                 close_ok(*writer);
             }
 
@@ -4090,7 +4080,7 @@ TEST_SUITE("index store snapshot") {
                 }
             }
 
-            auto snapshot = open_snapshot(dir.str());
+            auto snapshot = open_snapshot(dir.path());
             check_text(*snapshot, put_spec("dftu.test.codec"), scope,
                        key_at(KEY_COUNT / 2), value);
             return seen;
@@ -4114,13 +4104,13 @@ TEST_SUITE("index store snapshot") {
         const dstd::String value(400, 'v');
 
         dftu_utils_test::ScopedTestDir dir("snapshot_segment_granules");
-        const dstd::String path =
+        const dstd::Path path =
             write_granule_file(dir, spec, scope, KEY_COUNT, value);
 
         PagedExtent pages(path, 1);
         REQUIRE(pages->size() > 4);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         check_text(*snapshot, spec, scope, granule_key(KEY_COUNT / 2), value);
         CHECK(snapshot->read_stats().extents_read == 1);
         CHECK(snapshot->read_stats().pages_decoded == 2);
@@ -4151,7 +4141,7 @@ TEST_SUITE("index store snapshot") {
         const dstd::String value(400, 'v');
 
         dftu_utils_test::ScopedTestDir dir("snapshot_range_granules");
-        const dstd::String path =
+        const dstd::Path path =
             write_granule_file(dir, spec, scope, KEY_COUNT, value);
 
         PagedExtent pages(path, 1);
@@ -4159,7 +4149,7 @@ TEST_SUITE("index store snapshot") {
 
         const auto scan_range = [&](std::size_t from, std::size_t to,
                                     bool bounded) {
-            auto snapshot = open_snapshot(dir.str());
+            auto snapshot = open_snapshot(dir.path());
             const dstd::String begin = granule_key(from);
             const dstd::String end = bounded ? granule_key(to) : dstd::String();
             auto cursor =
@@ -4216,7 +4206,7 @@ TEST_SUITE("index store snapshot") {
             close_ok(*writer);
         }
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         const dstd::String begin = granule_key(300);
         const dstd::String end = granule_key(330);
         auto cursor = snapshot->scan(spec, scope, view_of(begin), view_of(end));
@@ -4247,7 +4237,7 @@ TEST_SUITE("index store snapshot") {
         };
 
         dftu_utils_test::ScopedTestDir dir("snapshot_wide_head");
-        const dstd::String path = write_one_batch_file(
+        const dstd::Path path = write_one_batch_file(
             dir, 16U * 1024U * 1024U, spec, scope, [&](Batch& batch) {
                 for (std::size_t index = 0; index < KEY_COUNT; ++index) {
                     batch.put(view_of(key_at(index)), view_of(value));
@@ -4258,7 +4248,7 @@ TEST_SUITE("index store snapshot") {
         REQUIRE(pages->size() > 100);
         REQUIRE(pages->entry(0).raw_size == store::engine::PAGE_BYTES);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         check_text(*snapshot, spec, scope, key_at(KEY_COUNT / 2), value);
         CHECK(snapshot->read_stats().pages_decoded <= 6);
 
@@ -4275,7 +4265,7 @@ TEST_SUITE("index store snapshot") {
         const dstd::String value(2 * store::engine::PAGE_BYTES, 'w');
 
         dftu_utils_test::ScopedTestDir dir("snapshot_wide_granule");
-        const dstd::String path = write_one_batch_file(
+        const dstd::Path path = write_one_batch_file(
             dir, 8U * 1024U * 1024U, spec, scope, [&](Batch& batch) {
                 put_text(batch, "a", "small");
                 batch.put(view_of(dstd::String("m")), view_of(value));
@@ -4285,7 +4275,7 @@ TEST_SUITE("index store snapshot") {
         PagedExtent pages(path, 1);
         REQUIRE(pages->size() > 2);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         check_text(*snapshot, spec, scope, "a", "small");
         CHECK(snapshot->read_stats().pages_decoded == 2);
 
@@ -4309,7 +4299,7 @@ TEST_SUITE("index store snapshot") {
             REQUIRE_FALSE(scope_model.empty());
         }
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->skipped().empty());
         CHECK(snapshot->read_stats().metadata_blocks_read == 0);
 
@@ -4340,14 +4330,14 @@ TEST_SUITE("index store snapshot") {
         const dstd::Vector<ScopeKey> scopes = {file_scope("/traces/one.pfw")};
         write_many_commits(dir, spec, scopes, COMMITS);
 
-        const dstd::String path = only_data_file(dir.str());
+        const dstd::Path path = only_data_file(dir.path());
         auto reader = engine::DataFileReader::open(path);
         REQUIRE(reader.has_value());
         const ClosedSegments closed = closed_segments(*reader);
         REQUIRE(closed.blocks.size() == 1);
         CHECK(closed.blocks[0].length < store::engine::SEGMENT_BLOCK_BYTES);
 
-        auto snapshot = open_snapshot(dir.str());
+        auto snapshot = open_snapshot(dir.path());
         auto report = snapshot->check();
         REQUIRE(report.has_value());
         CHECK(report->bad_commits.empty());
@@ -4365,7 +4355,7 @@ TEST_SUITE("index store snapshot") {
         bytes[last] ^= 0xFFU;
         write_file(damaged_dir.file("shared.dfs"), bytes);
 
-        auto damaged = open_snapshot(damaged_dir.str());
+        auto damaged = open_snapshot(damaged_dir.path());
         auto broken = damaged->check();
         REQUIRE(broken.has_value());
         CHECK(broken->bad_segments.empty());

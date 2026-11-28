@@ -71,9 +71,8 @@ ViewFile make_trace(dftu_utils_test::TestEnvironment& env,
 }
 
 // The message of loading the library at `path`, which must be refused.
-dstd::String refusal(dstd::StringView path) {
-    auto set =
-        plugins::host::Plugins::builder().add(dstd::String(path)).build();
+dstd::String refusal(dstd::PathView path) {
+    auto set = plugins::host::Plugins::builder().add(dstd::Path(path)).build();
     REQUIRE_FALSE(set.has_value());
     return dstd::String(set.error().message());
 }
@@ -113,7 +112,9 @@ TEST_CASE("a plugin descriptor below the first published size is refused") {
 }
 
 TEST_CASE("a plugin whose descriptor omits the last optional callback runs") {
-    auto set = plugins::host::Plugins::builder().add(SHORT_PLUGIN_PATH).build();
+    auto set = plugins::host::Plugins::builder()
+                   .add(dstd::Path(SHORT_PLUGIN_PATH))
+                   .build();
     plugins::host::PluginRun run = test_plugin_common::require_run(
         set, [](auto& env) { return make_trace(env, "short"); },
         "short-plugin");
@@ -128,8 +129,9 @@ TEST_CASE("a plugin whose descriptor omits the last optional callback runs") {
 }
 
 TEST_CASE("a plugin whose info record omits the version field loads") {
-    auto set =
-        plugins::host::Plugins::builder().add(SHORT_INFO_PLUGIN_PATH).build();
+    auto set = plugins::host::Plugins::builder()
+                   .add(dstd::Path(SHORT_INFO_PLUGIN_PATH))
+                   .build();
     INFO((set.has_value() ? dstd::String{}
                           : dstd::String(set.error().message())));
     CHECK(set.has_value());

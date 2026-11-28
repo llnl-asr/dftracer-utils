@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/build/batch_builder.h>
@@ -22,27 +23,26 @@ using namespace dftu_utils_test;
 
 // `success` == indexed; the batch builder has no skip (a caller concern).
 struct BuildResult {
-    dstd::String file_path;
-    dstd::String index_path;
+    dstd::Path file_path;
+    dstd::Path index_path;
     bool success = false;
     bool index_created = false;
 };
 
-static BuildResult run_builder(dstd::CStringView gz,
-                               dstd::CStringView index_dir = "",
+static BuildResult run_builder(dstd::PathView gz, dstd::PathView index_dir = "",
                                bool force = false,
                                std::size_t checkpoint_size = 0) {
     Runtime rt(4);
     BuildResult out;
-    out.file_path = gz;
+    out.file_path = dstd::Path(gz);
     auto* out_ptr = &out;
 
     auto task =
         coro::with_scope([gz, index_dir, force, checkpoint_size,
                           out_ptr](coro::Scope&) -> coro::CoroTask<void> {
             auto cfg = dstd::make_shared<IndexBuildBatchConfig>();
-            cfg->file_paths = {dstd::String(dstd::StringView(gz))};
-            cfg->index_dir = index_dir;
+            cfg->file_paths = {dstd::Path(gz)};
+            cfg->index_dir = dstd::Path(index_dir);
             cfg->force_rebuild = force;
             if (checkpoint_size > 0) cfg->checkpoint_size = checkpoint_size;
             auto settled =
@@ -69,14 +69,13 @@ TEST_SUITE("IndexBuilder") {
         TestEnvironment env(100);
 
         SUBCASE("Build index for gzip file") {
-            dstd::String gz_file = env.create_dft_test_gzip_file(50);
-            dstd::String db_root =
-                dstd::String(determine_index_path(gz_file, ""));
+            dstd::Path gz_file = env.create_dft_test_gzip_file(50);
+            dstd::Path db_root = determine_index_path(gz_file);
 
             auto output = run_builder(gz_file, /*index_dir=*/"",
                                       /*force=*/false, /*checkpoint_size=*/10);
 
-            CHECK(output.file_path == gz_file);
+            CHECK(output.file_path == gz_file.str());
             CHECK(output.index_path == db_root);
             CHECK(output.success == true);
 
@@ -84,7 +83,7 @@ TEST_SUITE("IndexBuilder") {
         }
 
         SUBCASE("Repeat build re-indexes") {
-            dstd::String gz_file = env.create_dft_test_gzip_file(20);
+            dstd::Path gz_file = env.create_dft_test_gzip_file(20);
 
             auto output1 = run_builder(gz_file);
             CHECK(output1.success == true);
@@ -97,7 +96,7 @@ TEST_SUITE("IndexBuilder") {
     TEST_CASE("IndexBuilder - Force rebuild") {
         TestEnvironment env(100);
 
-        dstd::String gz_file = env.create_dft_test_gzip_file(30);
+        dstd::Path gz_file = env.create_dft_test_gzip_file(30);
 
         auto output1 = run_builder(gz_file, /*index_dir=*/"", /*force=*/true);
         CHECK(output1.success == true);

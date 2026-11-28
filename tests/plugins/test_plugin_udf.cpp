@@ -21,6 +21,7 @@
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -87,10 +88,9 @@ dstd::Vector<dstd::String> lines_of(int rows) {
 View view_of_lines(dftu_utils_test::TestEnvironment& env,
                    dstd::Span<const dstd::String> lines,
                    dstd::CStringView name) {
-    const dstd::String pfw = env.dir() + "/" + name.c_str() + ".pfw";
+    const dstd::Path pfw = env.dir() / (dstd::String(name.c_str()) + ".pfw");
     const ViewFile f = plugin_test::indexed_trace(pfw, lines);
-    return View::from_file(dstd::String(f.file_path),
-                           dstd::String(f.index_path));
+    return View::from_file(f.file_path, f.index_path);
 }
 
 dstd::Vector<dstd::String> run(const View& v, dstd::CStringView name,
@@ -254,12 +254,15 @@ TEST_CASE("the host masks null rows unless the UDF is null aware") {
 }
 
 TEST_CASE("a name that a built-in or another UDF holds fails the load") {
-    auto clash =
-        plugins::host::Plugins::builder().add(UDF_CLASH_PLUGIN_PATH).build();
+    auto clash = plugins::host::Plugins::builder()
+                     .add(dstd::Path(UDF_CLASH_PLUGIN_PATH))
+                     .build();
     check_refused(clash, "abs", "built-in");
 
     auto first = require_load(UDF_PLUGIN_PATH);
-    auto again = plugins::host::Plugins::builder().add(UDF_PLUGIN_PATH).build();
+    auto again = plugins::host::Plugins::builder()
+                     .add(dstd::Path(UDF_PLUGIN_PATH))
+                     .build();
     check_refused(again, "uadd", "already");
     // The refused load removed nothing of the first.
     CHECK(dataframe::find_udf("uadd") != nullptr);

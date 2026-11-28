@@ -36,7 +36,7 @@ dstd::String make_valid_pfw(dftu_utils_test::TestEnvironment& env,
 }
 
 // Write a gzip .pfw.gz whose second event line is not valid JSON.
-dstd::String make_bad_pfw(const dstd::Path& dir, int id) {
+dstd::Path make_bad_pfw(const dstd::Path& dir, int id) {
     REQUIRE(dstd::fs::create_directories(dir).has_value());
     dstd::Path p = dir / ("bad_" + dstd::to_string(id) + ".pfw.gz");
     dstd::String content = "[\n";
@@ -110,7 +110,8 @@ TEST_SUITE("dftracer_validate") {
         REQUIRE(!make_valid_pfw(env, root / "a", 10, 0).empty());
         REQUIRE(!make_valid_pfw(env, root / "b" / "c", 10, 1).empty());
 
-        expect_validate(binary, {dstd::String(root.str())}, 0, "2 passed");
+        expect_validate(binary, {dftu_utils_test::cli_arg(root)}, 0,
+                        "2 passed");
     }
 
     TEST_CASE("malformed file fails") {
@@ -121,7 +122,7 @@ TEST_SUITE("dftracer_validate") {
         auto bad = make_bad_pfw(dstd::Path(env.dir()) / "bad", 0);
         REQUIRE(!bad.empty());
 
-        expect_validate(binary, {bad}, 1, "1 failed");
+        expect_validate(binary, {dftu_utils_test::cli_arg(bad)}, 1, "1 failed");
     }
 
     TEST_CASE("a plain file named on the command line is reported") {

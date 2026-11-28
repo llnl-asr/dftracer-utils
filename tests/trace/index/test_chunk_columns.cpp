@@ -371,27 +371,27 @@ dstd::String make_trace(int n) {
     return text;
 }
 
-dstd::String write_gzip(dstd::CStringView dir, dstd::StringView name,
-                        dstd::StringView text);
+dstd::Path write_gzip(dstd::PathView dir, dstd::StringView name,
+                      dstd::StringView text);
 
 // Each trace gets its own name, so each sidecar index is distinct.
-dstd::String write_trace(dstd::CStringView dir, dstd::StringView name,
-                         dstd::String& text) {
+dstd::Path write_trace(dstd::PathView dir, dstd::StringView name,
+                       dstd::String& text) {
     text = make_trace(RECORDS);
     return write_gzip(dir, name, text);
 }
 
-dstd::String write_gzip(dstd::CStringView dir, dstd::StringView name,
-                        dstd::StringView text) {
-    const dstd::String sub = dstd::String(dir) + "/" + dstd::String(name);
+dstd::Path write_gzip(dstd::PathView dir, dstd::StringView name,
+                      dstd::StringView text) {
+    const dstd::Path sub = dir / name;
     REQUIRE(dstd::fs::create_directories(sub).has_value());
     return trace_index_helpers::write_multimember_gz(sub, "trace.pfw", text,
                                                      CHECKPOINT_SIZE);
 }
 
-IndexerOptions options(dstd::CStringView index_dir) {
+IndexerOptions options(dstd::PathView index_dir) {
     IndexerOptions o;
-    o.index_dir = index_dir;
+    o.index_dir = dstd::Path(index_dir);
     o.checkpoint_size = CHECKPOINT_SIZE;
     o.parallelism = 4;
     schemas::dft::agg::AggregationConfig c;
@@ -400,9 +400,10 @@ IndexerOptions options(dstd::CStringView index_dir) {
     return o;
 }
 
-void build(dstd::Vector<dstd::String> files, dstd::CStringView index_dir) {
+void build(std::initializer_list<dstd::PathView> files,
+           dstd::PathView index_dir) {
     dstd::Vector<dstd::String> paths;
-    for (const auto& file : files) paths.emplace_back(file);
+    for (const auto& file : files) paths.emplace_back(file.str());
     dftu_utils_test::ok(
         dftu_utils_test::ok(Indexer::open(std::move(paths), options(index_dir)))
             .build());
@@ -517,22 +518,20 @@ Decoded read_and_check(const trace::index::Snapshot& snapshot,
     return out;
 }
 
-trace::index::Snapshot open_index(dstd::CStringView index_path) {
+trace::index::Snapshot open_index(dstd::PathView index_path) {
     auto snapshot = trace::index::plan::open_snapshot(index_path);
     REQUIRE_MESSAGE(snapshot.has_value(), "the index opens");
     return std::move(*snapshot);
 }
 
-trace::index::Snapshot build_and_open(dstd::CStringView dir,
-                                      dstd::CStringView gz) {
-    const dstd::String index_dir = dstd::String(dir) + "/idx";
-    build({dstd::String(gz)}, index_dir);
-    return open_index(
-        dstd::String(trace::internal::determine_index_path(gz, index_dir)));
+trace::index::Snapshot build_and_open(dstd::PathView dir, dstd::PathView gz) {
+    const dstd::Path index_dir = dir / "idx";
+    build({gz}, index_dir);
+    return open_index(trace::internal::determine_index_path(gz, index_dir));
 }
 
 trace::index::FileRef file_of(const trace::index::Snapshot& snapshot,
-                              dstd::CStringView path) {
+                              dstd::PathView path) {
     auto file = snapshot.file(fileio::get_logical_path(path));
     REQUIRE_MESSAGE(file.has_value(), "the file is in the index");
     return std::move(*file);
@@ -603,8 +602,7 @@ dstd::Map<std::uint64_t, dstd::Vector<ColumnShape>> columns_of(
         [&](std::uint64_t chunk, const schemas::dft::agg::ChunkColumns& block) {
             dstd::Vector<ColumnShape> shapes;
             for (const schemas::dft::agg::ChunkColumn& column : block.columns)
-                shapes.push_back({dstd::String(block.texts[column.path]),
-                                  column.kind,
+                shapes.push_back({block.texts[column.path], column.kind,
                                   dstd::Vector<std::uint64_t>(
                                       column.rows.begin(), column.rows.end()),
                                   dstd::Vector<std::uint64_t>(
@@ -852,7 +850,7 @@ TEST_SUITE("ChunkColumns") {
         dftu_utils_test::TestEnvironment env(60);
         REQUIRE(env.is_valid());
         dstd::String text;
-        const dstd::String gz = write_trace(env.dir(), "trace", text);
+        const dstd::Path gz = write_trace(env.dir(), "trace", text);
         const auto all = parse_trace(text);
         const auto rows = system_counters(all);
         REQUIRE(rows.size() > 0);
@@ -882,7 +880,7 @@ TEST_SUITE("ChunkColumns") {
         }
         text += "]\n";
         const dstd::String body = text;
-        const dstd::String gz = write_gzip(env.dir(), "file_column", body);
+        const dstd::Path gz = write_gzip(env.dir(), "file_column", body);
         const auto snapshot = build_and_open(env.dir(), gz);
         const auto file = file_of(snapshot, gz);
         const auto rows = parse_trace(body);
@@ -938,14 +936,12 @@ TEST_SUITE("ChunkColumns") {
         REQUIRE(env.is_valid());
         dstd::String text_a;
         dstd::String text_b;
-        const dstd::String a = write_trace(env.dir(), "alpha", text_a);
-        const dstd::String b = write_trace(env.dir(), "beta", text_b);
+        const dstd::Path a = write_trace(env.dir(), "alpha", text_a);
+        const dstd::Path b = write_trace(env.dir(), "beta", text_b);
         const auto rows_a = system_counters(parse_trace(text_a));
         const auto rows_b = system_counters(parse_trace(text_b));
-        const dstd::String ia =
-            dstd::String(trace::internal::determine_index_path(a, ""));
-        const dstd::String ib =
-            dstd::String(trace::internal::determine_index_path(b, ""));
+        const dstd::Path ia = trace::internal::determine_index_path(a);
+        const dstd::Path ib = trace::internal::determine_index_path(b);
         build({a}, "");
         build({b}, "");
 
@@ -962,16 +958,15 @@ TEST_SUITE("ChunkColumns") {
         for (const auto& [chunk, columns] : before_a)
             CHECK_FALSE(columns.empty());
 
-        const dstd::String root = env.dir() + "/set";
-        const dstd::String shard_indexes[] = {ia, ib};
-        REQUIRE(trace::views::write_shard_set(dstd::String(root), shard_indexes)
-                    .has_value());
-        const dstd::String out = env.dir() + "/merged";
+        const dstd::Path root = env.dir() / "set";
+        const dstd::Path shard_indexes[] = {ia, ib};
+        REQUIRE(trace::views::write_shard_set(root, shard_indexes).has_value());
+        const dstd::Path out = env.dir() / "merged";
         CHECK(dftu_utils_test::ok(trace::views::merge_shard_set(
-                  dstd::String(root), dstd::String(out))) == 2);
+                  dstd::String(root.str()), dstd::String(out.str()))) == 2);
 
-        const dstd::String merged =
-            dstd::String(trace::internal::determine_index_path("x", out));
+        const dstd::Path merged =
+            trace::internal::determine_index_path("x", out.str());
         const auto snapshot = open_index(merged);
         const auto file_a = file_of(snapshot, a);
         const auto file_b = file_of(snapshot, b);
@@ -987,7 +982,7 @@ TEST_SUITE("ChunkColumns") {
         dftu_utils_test::TestEnvironment env(60);
         REQUIRE(env.is_valid());
         const dstd::String text = repeated_key_trace();
-        const dstd::String gz = write_gzip(env.dir(), "repeat", text);
+        const dstd::Path gz = write_gzip(env.dir(), "repeat", text);
         const auto snapshot = build_and_open(env.dir(), gz);
         const auto file = file_of(snapshot, gz);
         std::size_t at = 0;
@@ -1018,12 +1013,12 @@ TEST_SUITE("ChunkColumns") {
         dftu_utils_test::TestEnvironment env(60);
         REQUIRE(env.is_valid());
         dstd::String text;
-        const dstd::String gz = write_trace(env.dir(), "trace", text);
-        const dstd::String index_dir = env.dir() + "/idx";
+        const dstd::Path gz = write_trace(env.dir(), "trace", text);
+        const dstd::Path index_dir = env.dir() / "idx";
         build({gz}, index_dir);
 
         const auto index_path =
-            dstd::String(trace::internal::determine_index_path(gz, index_dir));
+            trace::internal::determine_index_path(gz, index_dir);
         std::size_t blocks = 0;
         std::size_t partials = 0;
         for (const auto& record : dftu_utils_test::dump_index(index_path)) {

@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/views/view.h>
@@ -17,7 +18,7 @@ struct ViewPlan;
 /// Root directory holding materialized filtered-trace views: `<index
 /// root>/views`, overridable via plan.views_root. Empty when the plan has no
 /// single index root.
-dstd::String views_root(const trace::views::detail::ViewPlan& plan);
+dstd::Path views_root(const trace::views::detail::ViewPlan& plan);
 
 /// Human-readable, collision-safe directory name for this row query's MV:
 /// a sanitized rendering of the predicate/phase/window plus an 8-hex identity
@@ -31,19 +32,19 @@ bool view_is_fresh(const trace::views::detail::ViewPlan& plan);
 
 /// The view root `<views_root>/<slug>` a materialize() writes into, created on
 /// demand with its parts directory. Empty if there is no views_root.
-dstd::String materialize_view_dir(const trace::views::detail::ViewPlan& plan);
+dstd::Path materialize_view_dir(const trace::views::detail::ViewPlan& plan);
 
 /// Single-flight guard for one view root: an advisory, non-blocking exclusive
 /// lock on `<view root>/.lock`. Returns the open lock file to pass to
 /// unlock_view_dir on success, or a closed File if another builder holds it
 /// (the caller should skip and let the winner finish). The lock is released on
 /// unlock and, on a crash, by the OS.
-dstd::File lock_view_dir(dstd::StringView dir);
+dstd::File lock_view_dir(dstd::PathView dir);
 void unlock_view_dir(dstd::File& lock);
 
 /// Record the manifest (predicate, phase, window, base-file identities) for an
 /// MV materialized at `dir`, so a later query can match and reuse it.
-void register_view(dstd::StringView dir,
+void register_view(dstd::PathView dir,
                    const trace::views::detail::ViewPlan& plan);
 
 /// Find a materialized view that subsumes `plan` - same base files (unchanged),

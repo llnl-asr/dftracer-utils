@@ -22,8 +22,8 @@ dstd::ByteView view_of(dstd::Span<const std::uint8_t> bytes) {
     return {reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()};
 }
 
-std::uint64_t file_hash(dstd::StringView path) {
-    const dstd::String held(path.data(), path.size());
+std::uint64_t file_hash(dstd::PathView path) {
+    const dstd::String held(path.str().data(), path.str().size());
     return store::engine::scope_hash("dftu.test", 1, ScopeKind::File,
                                      dstd::Span<const dstd::String>(&held, 1));
 }

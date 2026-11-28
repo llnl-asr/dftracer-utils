@@ -30,8 +30,8 @@ counts(const dftracer::utils::dataframe::DataFrame& df) {
 
 inline dftracer::utils::dstd::Vector<dftracer::utils::trace::views::ViewFile>
 view_files_of(
-    dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> files,
-    dftracer::utils::dstd::CStringView index_dir) {
+    dftracer::utils::dstd::Span<const dftracer::utils::dstd::Path> files,
+    dftracer::utils::dstd::PathView index_dir) {
     dftracer::utils::dstd::Vector<dftracer::utils::trace::views::ViewFile>
         view_files;
     for (const auto& f : files) {
@@ -45,8 +45,8 @@ view_files_of(
 }
 
 inline dftracer::utils::dataframe::DataFrame count_by_name(
-    dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> files,
-    dftracer::utils::dstd::CStringView index_dir) {
+    dftracer::utils::dstd::Span<const dftracer::utils::dstd::Path> files,
+    dftracer::utils::dstd::PathView index_dir) {
     const auto view =
         dftracer::utils::trace::views::View::from_files(
             view_files_of(files, index_dir))

@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/store.h>
@@ -55,8 +56,9 @@ NamespaceSpec shared_spec() {
     return made;
 }
 
-ScopeKey scope_of(dstd::StringView path) {
-    return ScopeKey::file(dstd::StringView(path.data(), path.size()));
+ScopeKey scope_of(dstd::PathView path) {
+    return ScopeKey::file(
+        dstd::StringView(path.str().data(), path.str().size()));
 }
 
 dstd::Expected<void, dstd::Error> run(
@@ -104,16 +106,17 @@ int check_inherited(Store& inherited, const Namespace& ns,
 }
 
 int child_writes_own_copy(Store& inherited, const Namespace& ns,
-                          dstd::StringView dir) {
+                          dstd::PathView dir) {
     const ScopeKey parent_scope = scope_of("/traces/parent.pfw");
     if (const int failed = check_inherited(inherited, ns, parent_scope)) {
         return failed;
     }
-    const dstd::String empty = dstd::fmt<"{}/nothing_to_adopt">(dir);
-    auto adopted = Store::adopt(dstd::StringView(empty.data(), empty.size()),
-                                dstd::StringView(dir.data(), dir.size()));
+    const dstd::Path empty = dstd::PathView(dir) / "nothing_to_adopt";
+    auto adopted = Store::adopt(
+        empty.str(), dstd::StringView(dir.str().data(), dir.str().size()));
     if (adopted && *adopted != 0) return 28;
-    auto opened = Store::open(dstd::StringView(dir.data(), dir.size()));
+    auto opened =
+        Store::open(dstd::StringView(dir.str().data(), dir.str().size()));
     if (!opened) return 20;
     auto own_ns = opened->ns(spec());
     if (!own_ns) return 21;
@@ -141,9 +144,10 @@ int wait_for(pid_t pid) {
 dstd::String key_of(int index) { return dstd::fmt<"artifact-{}">(index); }
 
 /// Writes its own share of the keys and each key that all processes share.
-int child_writes_keys(dstd::StringView dir, const NamespaceSpec& made,
+int child_writes_keys(dstd::PathView dir, const NamespaceSpec& made,
                       int process, int process_count, int key_count) {
-    auto opened = Store::open(dstd::StringView(dir.data(), dir.size()));
+    auto opened =
+        Store::open(dstd::StringView(dir.str().data(), dir.str().size()));
     if (!opened) return 30;
     auto own_ns = opened->ns(made);
     if (!own_ns) return 31;
@@ -158,7 +162,7 @@ int child_writes_keys(dstd::StringView dir, const NamespaceSpec& made,
 constexpr int PROCESSES = 4;
 constexpr int KEYS = 100;
 
-void write_from_processes(dstd::StringView dir, const NamespaceSpec& made) {
+void write_from_processes(dstd::PathView dir, const NamespaceSpec& made) {
     pid_t children[PROCESSES];
     for (int p = 0; p < PROCESSES; ++p) {
         children[p] = ::fork();
@@ -173,12 +177,13 @@ void write_from_processes(dstd::StringView dir, const NamespaceSpec& made) {
 
 /// Reads with a handle of its own in a child. The exit code is the number of
 /// keys found, or above KEYS on a failure.
-int count_keys_in_child(dstd::StringView dir, const NamespaceSpec& made) {
+int count_keys_in_child(dstd::PathView dir, const NamespaceSpec& made) {
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid != 0) return wait_for(pid);
     ::alarm(CHILD_LIMIT_SECONDS);
-    auto opened = Store::open(dstd::StringView(dir.data(), dir.size()));
+    auto opened =
+        Store::open(dstd::StringView(dir.str().data(), dir.str().size()));
     if (!opened) ::_exit(KEYS + 1);
     auto ns = opened->ns(made);
     if (!ns) ::_exit(KEYS + 2);
@@ -222,7 +227,7 @@ auto register_in(dstd::Expected<Store, dstd::Error>& opened,
 /// The store at @p path with the namespace @p wanted registered; both are
 /// checked.
 struct Opened {
-    Opened(dstd::StringView path, const NamespaceSpec& wanted)
+    Opened(dstd::PathView path, const NamespaceSpec& wanted)
         : opened(Store::open(path)), ns(register_in(opened, wanted)) {
         REQUIRE(ns.has_value());
     }
@@ -245,7 +250,7 @@ TEST_CASE(
     "an inherited handle refuses every call and the child opens its own") {
     if (TSAN_BUILD) return;
     dftu_utils_test::ScopedTestDir dir("store_fork_own");
-    Opened store(dir.str(), spec());
+    Opened store(dir.path(), spec());
     auto& [opened, ns] = store;
     const ScopeKey parent_scope = scope_of("/traces/parent.pfw");
     REQUIRE(put(*opened, *ns, parent_scope, "k", "parent").has_value());
@@ -255,7 +260,7 @@ TEST_CASE(
     REQUIRE(pid >= 0);
     if (pid == 0) {
         ::alarm(CHILD_LIMIT_SECONDS);
-        ::_exit(child_writes_own_copy(*opened, *ns, dir.str()));
+        ::_exit(child_writes_own_copy(*opened, *ns, dir.path()));
     }
     CHECK(wait_for(pid) == 0);
 
@@ -273,7 +278,7 @@ TEST_CASE(
 TEST_CASE("a child skips an inherited handle at close and when it drops it") {
     if (TSAN_BUILD) return;
     dftu_utils_test::ScopedTestDir dir("store_fork_exit");
-    Opened store(dir.str(), spec());
+    Opened store(dir.path(), spec());
     auto& [opened, ns] = store;
     REQUIRE(put(*opened, *ns, scope_of("/traces/parent.pfw"), "k", "v")
                 .has_value());
@@ -309,28 +314,28 @@ TEST_CASE("a child skips an inherited handle at close and when it drops it") {
 TEST_CASE("a shared namespace keeps the keys of every process") {
     if (TSAN_BUILD) return;
     dftu_utils_test::ScopedTestDir dir("store_fork_shared");
-    write_from_processes(dir.str(), shared_spec());
-    CHECK(count_keys_in_child(dir.str(), shared_spec()) == KEYS);
+    write_from_processes(dir.path(), shared_spec());
+    CHECK(count_keys_in_child(dir.path(), shared_spec()) == KEYS);
 }
 
 TEST_CASE("a plain namespace keeps the newest writer of a scope") {
     if (TSAN_BUILD) return;
     dftu_utils_test::ScopedTestDir dir("store_fork_plain");
-    write_from_processes(dir.str(), spec());
-    CHECK(count_keys_in_child(dir.str(), spec()) < KEYS);
+    write_from_processes(dir.path(), spec());
+    CHECK(count_keys_in_child(dir.path(), spec()) < KEYS);
 }
 
 TEST_CASE("pack keeps a shared scope whole and a later writer adds to it") {
     if (TSAN_BUILD) return;
     dftu_utils_test::ScopedTestDir dir("store_fork_shared_pack");
-    write_from_processes(dir.str(), shared_spec());
+    write_from_processes(dir.path(), shared_spec());
 
     const pid_t packer = ::fork();
     REQUIRE(packer >= 0);
     if (packer == 0) {
         ::alarm(CHILD_LIMIT_SECONDS);
-        auto opened =
-            Store::open(dstd::StringView(dir.str().data(), dir.str().size()));
+        auto opened = Store::open(
+            dstd::StringView(dir.path().str().data(), dir.path().str().size()));
         if (!opened) ::_exit(40);
         if (!opened->ns(shared_spec())) ::_exit(41);
         PackOptions options;
@@ -342,14 +347,14 @@ TEST_CASE("pack keeps a shared scope whole and a later writer adds to it") {
         ::_exit(run(opened->close()) ? 0 : 45);
     }
     CHECK(wait_for(packer) == 0);
-    CHECK(count_keys_in_child(dir.str(), shared_spec()) == KEYS);
+    CHECK(count_keys_in_child(dir.path(), shared_spec()) == KEYS);
 
     const pid_t later = ::fork();
     REQUIRE(later >= 0);
     if (later == 0) {
         ::alarm(CHILD_LIMIT_SECONDS);
-        auto opened =
-            Store::open(dstd::StringView(dir.str().data(), dir.str().size()));
+        auto opened = Store::open(
+            dstd::StringView(dir.path().str().data(), dir.path().str().size()));
         if (!opened) ::_exit(50);
         auto ns = opened->ns(shared_spec());
         if (!ns) ::_exit(51);
@@ -369,8 +374,8 @@ TEST_CASE("pack keeps a shared scope whole and a later writer adds to it") {
 
 TEST_CASE("a shared namespace refuses a fold, and a drop clears it") {
     dftu_utils_test::ScopedTestDir dir("store_shared_rules");
-    auto opened =
-        Store::open(dstd::StringView(dir.str().data(), dir.str().size()));
+    auto opened = Store::open(
+        dstd::StringView(dir.path().str().data(), dir.path().str().size()));
     REQUIRE(opened.has_value());
     NamespaceSpec folded = shared_spec();
     folded.name = "dftu.test.shared_fold";
@@ -391,7 +396,7 @@ TEST_CASE("a shared namespace refuses a fold, and a drop clears it") {
 
 TEST_CASE("a shared namespace erase hides only the keys of this copy") {
     dftu_utils_test::ScopedTestDir dir("store_shared_erase");
-    const dstd::String path = dir.str();
+    const dstd::Path path = dir.path();
     const dstd::String old_key = "old", own_key = "own", kept_key = "kept";
     {
         Opened store(path, shared_spec());
@@ -415,7 +420,7 @@ TEST_CASE("a shared namespace erase hides only the keys of this copy") {
 
 TEST_CASE("publish with replaces_older hides the older copies of a scope") {
     dftu_utils_test::ScopedTestDir dir("store_shared_replace");
-    const dstd::String path = dir.str();
+    const dstd::Path path = dir.path();
     const dstd::String old_key = "old", new_key = "new", other_key = "other";
     const ScopeKey other = ScopeKey::file(dstd::StringView("other"));
     {
@@ -447,13 +452,14 @@ TEST_CASE("publish with replaces_older hides the older copies of a scope") {
 namespace {
 
 /// One writer process, which closes its handle before it ends.
-void write_in_child(dstd::StringView dir, const ScopeKey& scope,
+void write_in_child(dstd::PathView dir, const ScopeKey& scope,
                     dstd::StringView key, dstd::StringView value) {
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
         ::alarm(CHILD_LIMIT_SECONDS);
-        auto opened = Store::open(dstd::StringView(dir.data(), dir.size()));
+        auto opened =
+            Store::open(dstd::StringView(dir.str().data(), dir.str().size()));
         if (!opened) ::_exit(60);
         auto ns = opened->ns(shared_spec());
         if (!ns) ::_exit(61);
@@ -489,8 +495,9 @@ dstd::String rows_of(Cursor cursor) {
 
 /// The newest of three writers wins for `k` in S1, S2 keeps its own `k`, and
 /// `x` of the oldest writer stays. Exit code 0 when all that holds.
-int check_newest_wins(dstd::StringView dir) {
-    auto opened = Store::open(dstd::StringView(dir.data(), dir.size()));
+int check_newest_wins(dstd::PathView dir) {
+    auto opened =
+        Store::open(dstd::StringView(dir.str().data(), dir.str().size()));
     if (!opened) return 70;
     auto ns = opened->ns(shared_spec());
     if (!ns) return 71;
@@ -519,7 +526,7 @@ int check_newest_wins(dstd::StringView dir) {
 TEST_CASE("refresh shows what another process just wrote") {
     if (TSAN_BUILD) return;
     dftu_utils_test::ScopedTestDir dir("store_fork_refresh");
-    Opened store(dir.str(), shared_spec());
+    Opened store(dir.path(), shared_spec());
     auto& [opened, ns] = store;
     const ScopeKey scope = scope_of("/s");
     const dstd::String key = "k";
@@ -529,7 +536,7 @@ TEST_CASE("refresh shows what another process just wrote") {
     REQUIRE(missing.has_value());
     CHECK_FALSE(missing->has_value());
 
-    write_in_child(dir.str(), scope, "k", "from the child");
+    write_in_child(dir.path(), scope, "k", "from the child");
 
     REQUIRE(opened->refresh().has_value());
     auto after = opened->snapshot();
@@ -543,10 +550,10 @@ TEST_CASE("the newest copy wins and pack and a drop keep that order") {
     if (TSAN_BUILD) return;
     dftu_utils_test::ScopedTestDir dir("store_fork_shared_order");
     const ScopeKey s1 = scope_of("/s1");
-    write_in_child(dir.str(), s1, "k", "old");
-    write_in_child(dir.str(), s1, "x", "kept");
-    write_in_child(dir.str(), s1, "k", "new");
-    write_in_child(dir.str(), scope_of("/s2"), "k", "other");
+    write_in_child(dir.path(), s1, "k", "old");
+    write_in_child(dir.path(), s1, "x", "kept");
+    write_in_child(dir.path(), s1, "k", "new");
+    write_in_child(dir.path(), scope_of("/s2"), "k", "other");
 
     const auto in_child = [&](auto&& body) {
         const pid_t pid = ::fork();
@@ -557,11 +564,11 @@ TEST_CASE("the newest copy wins and pack and a drop keep that order") {
         }
         return wait_for(pid);
     };
-    CHECK(in_child([&] { return check_newest_wins(dir.str()); }) == 0);
+    CHECK(in_child([&] { return check_newest_wins(dir.path()); }) == 0);
 
     CHECK(in_child([&] {
-              auto opened = Store::open(
-                  dstd::StringView(dir.str().data(), dir.str().size()));
+              auto opened = Store::open(dstd::StringView(
+                  dir.path().str().data(), dir.path().str().size()));
               if (!opened || !opened->ns(shared_spec())) return 80;
               PackOptions options;
               options.keep_seconds = 0;
@@ -570,20 +577,20 @@ TEST_CASE("the newest copy wins and pack and a drop keep that order") {
               if (!report || report->files_packed == 0) return 81;
               return run(opened->close()) ? 0 : 82;
           }) == 0);
-    CHECK(in_child([&] { return check_newest_wins(dir.str()); }) == 0);
+    CHECK(in_child([&] { return check_newest_wins(dir.path()); }) == 0);
 
     CHECK(in_child([&] {
-              auto opened = Store::open(
-                  dstd::StringView(dir.str().data(), dir.str().size()));
+              auto opened = Store::open(dstd::StringView(
+                  dir.path().str().data(), dir.path().str().size()));
               if (!opened) return 90;
               auto ns = opened->ns(shared_spec());
               if (!ns || !opened->drop(*ns, s1)) return 91;
               return run(opened->close()) ? 0 : 92;
           }) == 0);
-    write_in_child(dir.str(), s1, "y", "after");
+    write_in_child(dir.path(), s1, "y", "after");
     CHECK(in_child([&] {
-              auto opened = Store::open(
-                  dstd::StringView(dir.str().data(), dir.str().size()));
+              auto opened = Store::open(dstd::StringView(
+                  dir.path().str().data(), dir.path().str().size()));
               if (!opened) return 100;
               auto ns = opened->ns(shared_spec());
               if (!ns) return 101;

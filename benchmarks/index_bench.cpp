@@ -125,10 +125,10 @@ std::uint64_t peak_rss_bytes() {
 #endif
 }
 
-dstd::Vector<dstd::String> trace_files(dstd::StringView input) {
-    dstd::Vector<dstd::String> files;
+dstd::Vector<dstd::Path> trace_files(dstd::PathView input) {
+    dstd::Vector<dstd::Path> files;
     if (dstd::fs::is_regular_file(input).value()) {
-        files.emplace_back(input);
+        files.emplace_back(input.str());
         return files;
     }
     require_ok(
@@ -137,7 +137,7 @@ dstd::Vector<dstd::String> trace_files(dstd::StringView input) {
                            const dstd::StringView p = path.str();
                            if (kind == dstd::fs::FileKind::File &&
                                p.size() > 7 && p.ends_with(".pfw.gz"))
-                               files.emplace_back(p);
+                               files.emplace_back(path.str());
                            return dstd::fs::WalkAction::Continue;
                        }),
         "walk");
@@ -175,7 +175,7 @@ bool is_metadata(simdjson::dom::object o) {
 
 // Calls `line(text)` for each line of a gzip file until it returns false.
 template <class Line>
-coro::CoroTask<void> for_each_gz_line(dstd::String file, Line line) {
+coro::CoroTask<void> for_each_gz_line(dstd::Path file, Line line) {
     auto gen =
         fileio::lines::sources::async_streaming_gz_lines(std::move(file));
     while (true) {
@@ -186,7 +186,7 @@ coro::CoroTask<void> for_each_gz_line(dstd::String file, Line line) {
     }
 }
 
-coro::CoroTask<QuerySet> sample_queries(dstd::String file) {
+coro::CoroTask<QuerySet> sample_queries(dstd::Path file) {
     dstd::Map<dstd::String, int> names, cats, args;
     dstd::Vector<std::int64_t> stamps;
     simdjson::dom::parser parser;
@@ -261,7 +261,7 @@ dstd::String number_text(double d) {
 // A metric with a zero median is passed over while another exists, so the
 // filter selects some rows. Empty when the first line is neither shape.
 coro::CoroTask<dstd::Map<dstd::String, dstd::String>> sample_genesis(
-    dstd::String file) {
+    dstd::Path file) {
     dstd::Map<dstd::String, dstd::String> out;
     dstd::String app, run_id;
     dstd::Vector<double> durs;
@@ -365,55 +365,59 @@ struct Result {
     dstd::Map<dstd::String, std::int64_t> rows;
 };
 
-View open_view(dstd::StringView input, dstd::StringView index_dir) {
+View open_view(dstd::PathView input, dstd::PathView index_dir) {
     View v = dstd::fs::is_regular_file(input).value()
-                 ? View::from_file(dstd::String(input), dstd::String(index_dir))
-                 : run(View::from_directory(dstd::String(input),
-                                            dstd::String(index_dir)));
+                 ? View::from_file(dstd::Path(input), dstd::Path(index_dir))
+                 : run(View::from_directory(dstd::Path(input),
+                                            dstd::Path(index_dir)));
     return v;
 }
 
-Result measure(const Options& opt, dstd::StringView input,
-               dstd::StringView index_dir) {
+Result measure(const Options& opt, dstd::PathView input,
+               dstd::PathView index_dir) {
     Result r;
     const auto files = trace_files(input);
     r.files = files.size();
     for (const auto& f : files)
         r.compressed_bytes += dstd::fs::file_size(f).value();
 
+    dstd::Vector<dstd::String> text_files;
+    for (const auto& f : files) text_files.emplace_back(f.str());
     for (int i = 0; i < opt.build_runs; ++i) {
         dstd::fs::remove_all(index_dir).discard();
         require_ok(dstd::fs::create_directories(index_dir),
                    "create_directories");
         r.build_s.push_back(seconds([&] {
             dftracer::utils::trace::index::IndexerOptions options;
-            options.index_dir = index_dir;
+            options.index_dir = dstd::Path(index_dir);
             options.bloom->required = false;
             options.memory_budget = opt.memory_budget;
             if (opt.aggregation_interval_us > 0)
                 options.aggregation.time_interval_us =
                     opt.aggregation_interval_us;
-            auto indexer = dftu::bench::ok(
-                dftracer::utils::trace::index::Indexer::open(files, options));
+            auto indexer =
+                dftu::bench::ok(dftracer::utils::trace::index::Indexer::open(
+                    text_files, options));
             run_scoped([&](coro::Scope& scope) -> coro::CoroTask<void> {
                 dftu::bench::ok(co_await indexer.rebuild(scope));
             });
         }));
     }
     r.build_peak_rss = peak_rss_bytes();
-    dstd::String index_path;
+    dstd::Path index_path;
     require_ok(
         dstd::fs::walk(index_dir,
                        [&](dstd::PathView path, dstd::fs::FileKind kind) {
                            if (kind == dstd::fs::FileKind::Directory &&
                                path.filename() == ".dftindex")
-                               index_path = dstd::String(path.str());
+                               index_path = dstd::Path(path);
                            return dstd::fs::WalkAction::Continue;
                        }),
         "walk");
-    if (index_path.empty()) {
+    if (index_path.str().empty()) {
         std::fprintf(stderr, "no index built under %.*s\n",
-                     static_cast<int>(index_dir.size()), index_dir.data());
+                     static_cast<int>(index_dir.str().size()),
+                     index_dir.str().data());
         std::exit(1);
     }
     r.index_bytes = dir_bytes(index_dir);
@@ -686,10 +690,10 @@ bool compare(simdjson::dom::object base, simdjson::dom::object cur) {
     return regressed;
 }
 
-dstd::String write_smoke_trace(dstd::StringView dir) {
+dstd::Path write_smoke_trace(dstd::PathView dir) {
     require_ok(dstd::fs::create_directories(dir), "create_directories");
-    const dstd::String gz = dstd::String(dir) + "/smoke.pfw.gz";
-    dftu::bench::GzMembers out(gz);
+    const dstd::Path gz = dir / "smoke.pfw.gz";
+    dftu::bench::GzMembers out(gz.str());
     out.chunk() = dftu::bench::smoke_trace_text(2000);
     out.flush();
     return gz;
@@ -709,11 +713,11 @@ Options parse_args(int argc, char** argv) {
     Options o;
     if (argc == 2 && dstd::StringView(argv[1]) == "--smoke") {
         o.workdir = (dstd::fs::temp_directory() / "index_bench_smoke").str();
-        o.out = o.workdir + "/index_bench.json";
+        o.out = (dstd::PathView(o.workdir) / "index_bench.json").str();
         o.build_runs = 1;
         o.runs = 1;
         o.warmups = 0;
-        o.inputs.push_back(write_smoke_trace(o.workdir));
+        o.inputs.push_back(dstd::String(write_smoke_trace(o.workdir).str()));
         return o;
     }
     for (int i = 1; i < argc; ++i) {
@@ -768,10 +772,12 @@ int main(int argc, char** argv) {
     for (std::size_t i = 0; i < opt.inputs.size(); ++i) {
         const dstd::String input(
             dstd::fs::absolute(opt.inputs[i]).value().str());
-        const dstd::String part =
-            opt.workdir + "/input_" + dstd::to_string(i) + ".json";
-        const dstd::String index_dir =
-            opt.workdir + "/index_" + dstd::to_string(i);
+        const dstd::Path part =
+            dstd::PathView(opt.workdir) /
+            (dstd::String("input_") + dstd::to_string(i) + ".json");
+        const dstd::Path index_dir =
+            dstd::PathView(opt.workdir) /
+            (dstd::String("index_") + dstd::to_string(i));
         // No runtime threads exist before this fork; the child starts its own.
         const pid_t pid = fork();
         if (pid == 0) {

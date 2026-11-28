@@ -109,27 +109,27 @@ dstd::Expected<void, dstd::Error> commit_waiting(engine::Writer& writer,
     }
 }
 
-dstd::String copy_out(dstd::StringView source,
-                      const dftu_utils_test::ScopedTestDir& target,
-                      dstd::StringView name) {
+dstd::Path copy_out(dstd::StringView source,
+                    const dftu_utils_test::ScopedTestDir& target,
+                    dstd::StringView name) {
     const dstd::Vector<std::uint8_t> bytes = read_file(source);
     dftu_utils_test::FileOut output(target.file(name));
     output.write(reinterpret_cast<const char*>(bytes.data()),
                  static_cast<std::streamsize>(bytes.size()));
     output.close();
-    return target.str();
+    return target.path();
 }
 
-std::size_t record_count(dstd::StringView path) {
-    auto reader = engine::DataFileReader::open(dstd::String(path));
+std::size_t record_count(dstd::PathView path) {
+    auto reader = engine::DataFileReader::open(dstd::Path(path));
     if (!reader) return 0;
     return reader->records_read();
 }
 
 /// Every extent ref a file holds names a copy the same file announces, so a
 /// byte copy of it never holds an extent whose items are still to come.
-void check_extent_refs_announced(dstd::StringView path) {
-    auto reader = engine::DataFileReader::open(dstd::String(path));
+void check_extent_refs_announced(dstd::PathView path) {
+    auto reader = engine::DataFileReader::open(dstd::Path(path));
     REQUIRE(reader.has_value());
     dstd::Vector<std::uint32_t> copies;
     for (const store::engine::CopyItem& copy : reader->index().copies) {
@@ -145,8 +145,8 @@ void check_extent_refs_announced(dstd::StringView path) {
     }
 }
 
-dstd::Vector<std::uint64_t> copy_generations(dstd::StringView path) {
-    auto reader = engine::DataFileReader::open(dstd::String(path));
+dstd::Vector<std::uint64_t> copy_generations(dstd::PathView path) {
+    auto reader = engine::DataFileReader::open(dstd::Path(path.str()));
     REQUIRE(reader.has_value());
     dstd::Vector<std::uint64_t> out;
     for (const store::engine::CopyItem& copy : reader->index().copies) {
@@ -155,8 +155,8 @@ dstd::Vector<std::uint64_t> copy_generations(dstd::StringView path) {
     return out;
 }
 
-dstd::Vector<std::uint64_t> drop_generations(dstd::StringView path) {
-    auto reader = engine::DataFileReader::open(dstd::String(path));
+dstd::Vector<std::uint64_t> drop_generations(dstd::PathView path) {
+    auto reader = engine::DataFileReader::open(dstd::Path(path.str()));
     REQUIRE(reader.has_value());
     dstd::Vector<std::uint64_t> out;
     for (const store::engine::DropItem& drop : reader->index().drops) {
@@ -253,7 +253,7 @@ TEST_CASE("many threads commit and one close keeps every key and every sum") {
     auto closed = close_writer(*writer);
     REQUIRE(closed.has_value());
 
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
 
     check_rows(*snapshot, put_spec("raw-a", 0), expected_a);
 
@@ -304,7 +304,7 @@ TEST_CASE("a batch appears whole or not at all in a snapshot taken mid-write") {
     std::size_t ready_samples = 0;
     std::size_t visible_samples = 0;
     const auto sample = [&] {
-        const dstd::String copy =
+        const dstd::Path copy =
             copy_out(dstd::String(writer->path()), copies, file_name);
         check_extent_refs_announced(copies.file(file_name));
         auto snapshot = engine::Snapshot::open(copy);
@@ -340,7 +340,7 @@ TEST_CASE("a batch appears whole or not at all in a snapshot taken mid-write") {
     auto closed = close_writer(*writer);
     REQUIRE(closed.has_value());
 
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
     REQUIRE(snapshot->state(spec, scope) == ScopeState::Ready);
     auto cursor = snapshot->scan_all(spec, {}, {});
     dstd::Map<int, std::size_t> per_batch;
@@ -377,8 +377,8 @@ TEST_CASE("flush makes a committed batch visible in a byte copy") {
     auto flushed = flush_writer(*writer);
     REQUIRE(flushed.has_value());
 
-    const dstd::String copy = copy_out(dstd::String(writer->path()), copies,
-                                       dstd::String(writer->name()));
+    const dstd::Path copy = copy_out(dstd::String(writer->path()), copies,
+                                     dstd::String(writer->name()));
     auto snapshot = open_snapshot(copy);
     REQUIRE(snapshot->state(spec, scope) == ScopeState::Ready);
     for (int k = 0; k < 5; ++k) {
@@ -391,7 +391,7 @@ TEST_CASE("flush makes a committed batch visible in a byte copy") {
     REQUIRE(closed.has_value());
 }
 
-static dstd::Vector<std::uint8_t> read_range(dstd::StringView path,
+static dstd::Vector<std::uint8_t> read_range(dstd::PathView path,
                                              std::uint64_t offset,
                                              std::size_t length) {
     const dstd::String text = dftu_utils_test::read_text(path);
@@ -406,7 +406,7 @@ static dstd::Vector<std::uint8_t> read_range(dstd::StringView path,
 /// True when the record the file's header names as its tail holds an extent ref
 /// with a segment whose key range is exactly `key`. Reading the tail record
 /// alone keeps the check off the rest of the file, which grows while it runs.
-static bool marker_recorded(dstd::StringView path, dstd::StringView key) {
+static bool marker_recorded(dstd::PathView path, dstd::StringView key) {
     const dstd::Vector<std::uint8_t> header =
         read_range(path, 0, store::engine::FILE_HEADER_BYTES);
     if (header.size() < store::engine::FILE_HEADER_BYTES) return false;
@@ -555,7 +555,7 @@ TEST_CASE("every extent ref carries the sequence of the record that holds it") {
     }
     CHECK(refs >= ROUNDS);
 
-    auto reader = engine::DataFileReader::open(dstd::String(path));
+    auto reader = engine::DataFileReader::open(dstd::Path(path));
     REQUIRE(reader.has_value());
     CHECK(reader->index().last_sequence ==
           static_cast<std::uint64_t>(ROUNDS) + 1U);
@@ -711,7 +711,7 @@ TEST_CASE("one publish of several building copies writes one record") {
     flush_ok(*writer);
     CHECK(engine::CommitterTestHook::syncs() - before == 2);
 
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
     CHECK(snapshot->copy_info(durable_spec("first", true), scope).state ==
           ScopeState::Ready);
     CHECK(
@@ -745,7 +745,7 @@ TEST_CASE("one apply of a drop, a fail and a publish writes one record") {
     REQUIRE(commit_waiting(*writer, std::move(entries)).has_value());
     flush_ok(*writer);
 
-    auto before = open_snapshot(dir.str());
+    auto before = open_snapshot(dir.path());
     const std::uint64_t syncs = engine::CommitterTestHook::syncs();
 
     const engine::CopyChange changes[] = {
@@ -756,7 +756,7 @@ TEST_CASE("one apply of a drop, a fail and a publish writes one record") {
     flush_ok(*writer);
     CHECK(engine::CommitterTestHook::syncs() - syncs == 2);
 
-    auto after = open_snapshot(dir.str());
+    auto after = open_snapshot(dir.path());
     CHECK(after->copy_info(durable_spec("dropped", true), scope).state ==
           ScopeState::Absent);
     const auto failed_info =
@@ -811,7 +811,7 @@ TEST_CASE("an apply with one bad change applies nothing") {
     CHECK_FALSE(writer->apply(unknown).has_value());
     flush_ok(*writer);
 
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
     CHECK(snapshot->copy_info(durable_spec("space", true), scope).state ==
           ScopeState::Ready);
     CHECK(snapshot->copy_info(durable_spec("other", true), unbuilt).state ==
@@ -846,7 +846,7 @@ TEST_CASE("a publish with one bad target publishes nothing") {
     CHECK_FALSE(writer->apply(twice).has_value());
     flush_ok(*writer);
 
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
     CHECK(snapshot->copy_info(durable_spec("space", true), building).state !=
           ScopeState::Ready);
     REQUIRE(writer->apply({targets, 1}).has_value());
@@ -927,7 +927,7 @@ TEST_CASE("drops and failures from many threads keep the generation rules") {
     }
     CHECK(generations == distinct_expected);
 
-    auto snapshot = open_snapshot(dir.str());
+    auto snapshot = open_snapshot(dir.path());
     for (int t = 0; t < THREADS; ++t) {
         const ScopeKey scope = file_scope(scope_of(t));
         REQUIRE(snapshot->state(spec, scope) == ScopeState::Ready);

@@ -55,6 +55,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -4995,8 +4996,7 @@ class FailedSource final : public Source {
 
 }  // namespace
 
-LazyFrame LazyFrame::scan_file(dstd::StringView path,
-                               dstd::StringView index_dir,
+LazyFrame LazyFrame::scan_file(dstd::PathView path, dstd::PathView index_dir,
                                dstd::StringView format) {
     const auto failed_plan = [](dstd::Error error) {
         return LazyFrame(dstd::make_shared<FailedSource>(error), {})

@@ -90,7 +90,7 @@ TEST_CASE("processes and threads that make one store at once agree") {
             if (children[c] == 0) {
                 ::alarm(60);
                 const std::uint64_t id = ensure_store_id(dir.path());
-                const dstd::String out =
+                const dstd::Path out =
                     dir.file(dstd::String("child") + dstd::to_string(c));
                 if (id == 0 || !dstd::fs::write_file(dstd::PathView(out),
                                                      marker_file_name(id))

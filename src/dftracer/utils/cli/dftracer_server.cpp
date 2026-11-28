@@ -13,6 +13,7 @@
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/domains/server/viz_api.h>
 #include <dftracer/utils/domains/server/viz_ui.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -36,7 +37,7 @@ class ServerArgParse : public cli::ArgParse {
                           "Folder of trace files to serve"};
     cli::RuntimeArgs runtime_args;
 
-    dstd::StringView index_dir;
+    dstd::PathView index_dir;
     dstd::StringView bind_addr = "127.0.0.1";
     dstd::StringView auth_token;
     std::uint16_t port = 8080;
@@ -106,8 +107,8 @@ class ServerArgParse : public cli::ArgParse {
 static coro::CoroTask<int> run_server(const ServerArgParse* cli) {
     const dstd::String bind_addr(cli->bind_addr);
     auto port = cli->port;
-    const dstd::String dir(cli->inputs.directory);
-    dstd::String index_dir(cli->index_dir);
+    const dstd::Path dir(cli->inputs.directory);
+    dstd::Path index_dir(cli->index_dir);
     auto executor_threads = cli->runtime_args.executor_threads;
 
     if (index_dir.empty()) {
@@ -115,7 +116,7 @@ static coro::CoroTask<int> run_server(const ServerArgParse* cli) {
         std::fprintf(stderr, "Using trace directory for indexes: %s\n",
                      index_dir.c_str());
     } else {
-        auto created = dstd::fs::create_directories(dstd::PathView(index_dir));
+        auto created = dstd::fs::create_directories(index_dir);
         if (!created.has_value()) co_return cli::report_error(created.error());
     }
 
@@ -144,7 +145,7 @@ static coro::CoroTask<int> run_server(const ServerArgParse* cli) {
                            cli->checkpoint_size);
     auto initialized = co_await trace_index.initialize();
     if (!initialized) {
-        DFTRACER_UTILS_LOG_ERROR("Failed to index {}: {}", dir,
+        DFTRACER_UTILS_LOG_ERROR("Failed to index {}: {}", dir.str(),
                                  initialized.error().message());
         co_return 1;
     }

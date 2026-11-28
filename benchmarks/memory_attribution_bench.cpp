@@ -30,6 +30,7 @@
 #include <dftracer/utils/domains/workload/genesis/genesis.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
@@ -147,9 +148,9 @@ struct Peaks {
 };
 
 struct Paths {
-    dstd::String trace;
-    dstd::String genesis_root;
-    dstd::String index_dir;
+    dstd::Path trace;
+    dstd::Path genesis_root;
+    dstd::Path index_dir;
 };
 
 class Sampler {
@@ -268,16 +269,17 @@ void index_build(const Paths& p) {
     trace::index::IndexerOptions options;
     options.index_dir = p.index_dir;
     options.bloom->required = false;
-    auto indexer = dftu::bench::ok(trace::index::Indexer::open(
-        {dstd::String(p.trace.data(), p.trace.size())}, options));
+    auto indexer = dftu::bench::ok(
+        trace::index::Indexer::open({dstd::String(p.trace.str())}, options));
     run_scoped([&](coro::Scope& scope) -> coro::CoroTask<void> {
         dftu::bench::ok(co_await indexer.rebuild(scope));
     });
 }
 
-coro::CoroTask<void> read_lines(dstd::String file) {
+coro::CoroTask<void> read_lines(dstd::Path file) {
     simdjson::dom::parser parser;
-    auto gen = fileio::lines::sources::async_streaming_gz_lines(file);
+    auto gen =
+        fileio::lines::sources::async_streaming_gz_lines(std::move(file));
     std::uint64_t parsed = 0;
     while (true) {
         auto next = co_await gen.next();
@@ -304,24 +306,24 @@ void genesis(const Paths& p) {
         [&](coro::Scope& ctx) { return genesis_run(ctx, p.genesis_root); });
 }
 
-Paths prepare(dstd::StringView dir, const Sizes& s) {
+Paths prepare(dstd::PathView dir, const Sizes& s) {
     dstd::fs::remove_all(dir).discard();
     Paths p;
-    p.trace = dstd::String(dir) + "/trace/smoke.pfw.gz";
+    p.trace = dir / "trace" / "smoke.pfw.gz";
     write_gz(p.trace, dftu::bench::smoke_trace_text(s.trace_lines));
-    p.index_dir = dstd::String(dir) + "/index";
-    const dstd::String run =
-        dstd::String(dir) + "/genesis/app1/sys1/in1/nodes_1/ppn_1";
+    p.index_dir = dir / "index";
+    const dstd::Path run =
+        dir / "genesis" / "app1" / "sys1" / "in1" / "nodes_1" / "ppn_1";
     require_ok(dstd::fs::create_directories(run), "create_directories");
     require_ok(
         dstd::fs::write_file(
-            run + "/summary.json",
+            run / "summary.json",
             dstd::fmt<
                 "{\"ok\":true,\"app\":\"app1\",\"system\":\"sys1\",\"input\":"
                 "\"in1\",\"nodes\":1,\"ppn\":{},\"sets\":[\"set1\"]}">(RANKS)),
         "write summary.json");
-    write_gz(run + "/compacted/set1.pfw.gz", genesis_text(s.genesis_calls));
-    p.genesis_root = dstd::String(dir) + "/genesis";
+    write_gz(run / "compacted" / "set1.pfw.gz", genesis_text(s.genesis_calls));
+    p.genesis_root = dir / "genesis";
     return p;
 }
 

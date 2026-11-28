@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -139,7 +140,8 @@ dftu_status dftu_indexer_open(const char* const* paths, std::uint64_t n,
             return invalid_argument(
                 err, "options struct_size does not reach the first field");
         }
-        if (in.index_dir) opts.index_dir = in.index_dir;
+        if (in.index_dir)
+            opts.index_dir = dstd::Path(dstd::StringView(in.index_dir));
         if (in.checkpoint_size) opts.checkpoint_size = in.checkpoint_size;
         opts.parallelism = in.parallelism;
         opts.memory_budget = in.memory_budget;

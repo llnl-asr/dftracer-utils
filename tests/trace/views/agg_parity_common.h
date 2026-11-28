@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -200,8 +201,7 @@ inline void frames_equal(
 // `pids`, each ending in `args`, 100 apart from ts 1000, with a duration of 5 +
 // i % dur_mod.
 inline void write_cycling_trace(
-    dftracer::utils::dstd::CStringView pfw,
-    dftracer::utils::dstd::CStringView gz,
+    dftracer::utils::dstd::PathView pfw, dftracer::utils::dstd::CStringView gz,
     dftracer::utils::dstd::StringView preamble,
     dftracer::utils::dstd::Span<const char* const> names,
     dftracer::utils::dstd::Span<const char* const> cats,
@@ -225,11 +225,11 @@ inline void write_cycling_trace(
 }
 
 // The agg-engine parity trace, written once per directory.
-inline dftracer::utils::dstd::String write_agg_engine_trace(
-    dftracer::utils::dstd::CStringView dir) {
-    const dftracer::utils::dstd::String pfw =
-        dftracer::utils::dstd::String(dir) + "/agg_engine.pfw";
-    const dftracer::utils::dstd::String gz = pfw + ".gz";
+inline dftracer::utils::dstd::Path write_agg_engine_trace(
+    dftracer::utils::dstd::PathView dir) {
+    const dftracer::utils::dstd::Path pfw = dir / "agg_engine.pfw";
+    const dftracer::utils::dstd::Path gz =
+        dftu_utils_test::with_suffix(pfw, ".gz");
     if (dftracer::utils::dstd::fs::exists(gz).value()) return gz;
     {
         dftu_utils_test::FileOut ofs(pfw);
@@ -246,19 +246,18 @@ inline dftracer::utils::dstd::String write_agg_engine_trace(
             ts += 100;
         }
     }
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
+    dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
     dftracer::utils::dstd::fs::remove(pfw).discard();
     return gz;
 }
 
 // The plan over `gz`, with a memory budget when `mem_budget` is not 0.
 inline dftracer::utils::trace::views::detail::scan::ScanPlan budgeted_plan(
-    dftracer::utils::dstd::StringView gz, dftracer::utils::dstd::StringView idx,
+    dftracer::utils::dstd::PathView gz, dftracer::utils::dstd::PathView idx,
     std::uint64_t mem_budget) {
     dftracer::utils::trace::views::detail::scan::ScanPlan v =
         dftracer::utils::trace::views::detail::scan::from_file(
-            dftracer::utils::dstd::String(gz),
-            dftracer::utils::dstd::String(idx));
+            dftracer::utils::dstd::Path(gz), dftracer::utils::dstd::Path(idx));
     if (mem_budget)
         v = dftracer::utils::trace::views::detail::scan::memory_budget(
             v, mem_budget);
@@ -339,8 +338,8 @@ multi_agg_specs() {
     return specs;
 }
 
-inline void run_both_file(dftracer::utils::dstd::CStringView file,
-                          dftracer::utils::dstd::StringView file_idx,
+inline void run_both_file(dftracer::utils::dstd::PathView file,
+                          dftracer::utils::dstd::PathView file_idx,
                           const dftracer::utils::trace::views::GroupKey& gk,
                           dftracer::utils::dstd::StringView key_col,
                           std::uint64_t mem_budget) {
@@ -387,10 +386,9 @@ inline dftu_utils_test::TestEnvironment& parity_env() {
 }
 
 // One index root per trace set, so each set is one first touch.
-inline dftracer::utils::dstd::String parity_sub(
+inline dftracer::utils::dstd::Path parity_sub(
     dftracer::utils::dstd::StringView name) {
-    const dftracer::utils::dstd::String d =
-        parity_env().dir() + "/" + dftracer::utils::dstd::String(name);
+    const dftracer::utils::dstd::Path d = parity_env().dir() / name;
     REQUIRE(dftracer::utils::dstd::fs::create_directories(d).has_value());
     return d;
 }

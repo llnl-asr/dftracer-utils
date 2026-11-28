@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/cache/cache_store.h>
@@ -18,7 +19,7 @@ namespace dftracer::utils::trace::index::cache {
 /// Open (or reuse) the rollup store at `path` (see rollup_cache_path). A
 /// ReadWrite open creates the folder. Null when the store cannot be opened, or
 /// for a ReadOnly open of a folder with no store. Never throws.
-dstd::SharedPtr<CacheStore> open_rollup_db(dstd::StringView path,
+dstd::SharedPtr<CacheStore> open_rollup_db(dstd::PathView path,
                                            CacheStore::Mode mode);
 
 /// Persist the engine partial `state` as the rollup identified by `sig`, in
@@ -73,11 +74,11 @@ find_subsuming_rollup(CacheStore& db,
 
 /// The index root `plan`'s files share; empty when they share none, or for a
 /// plan a cached result cannot serve (a rank key).
-dstd::String cache_dir(const trace::views::detail::ViewPlan& plan);
+dstd::Path cache_dir(const trace::views::detail::ViewPlan& plan);
 
 /// Where `plan`'s rollups live: plan.rollup_root, else `cache_dir/rollups`.
 /// Empty when there is none.
-dstd::String rollup_cache_path(const trace::views::detail::ViewPlan& plan);
+dstd::Path rollup_cache_path(const trace::views::detail::ViewPlan& plan);
 
 }  // namespace dftracer::utils::trace::index::cache
 

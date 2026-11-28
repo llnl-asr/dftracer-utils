@@ -21,12 +21,9 @@
 
 namespace writer_test {
 
-inline dftracer::utils::dstd::String tmp_path(
+inline dftracer::utils::dstd::Path tmp_path(
     dftracer::utils::dstd::StringView name) {
-    return dftracer::utils::dstd::String(
-        dftu_utils_test::make_unique_test_path(
-            dftracer::utils::dstd::String(name))
-            .str());
+    return dftu_utils_test::make_unique_test_path(name);
 }
 
 inline dftracer::utils::dstd::ByteView sv(dftracer::utils::dstd::StringView s) {
@@ -60,15 +57,14 @@ struct Run {
     /// Whether open() gets the scope the run is in.
     bool scoped = false;
     /// When set, receives output_paths() before the close.
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String>* paths =
-        nullptr;
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path>* paths = nullptr;
 };
 
 /// Opens the writer that @p make gives at @p path, makes each of @p writes and
 /// closes it, on a runtime of two threads. Gives 0, or the number of the step
 /// that failed: 1 for the open, then one for each write and for the close.
 template <class Make>
-int run_writes(Make make, dftracer::utils::dstd::StringView path, Run run,
+int run_writes(Make make, dftracer::utils::dstd::PathView path, Run run,
                dftracer::utils::dstd::Span<const Write> writes,
                dftracer::utils::dstd::StringView name) {
     dftracer::utils::Runtime runtime(2);
@@ -76,9 +72,9 @@ int run_writes(Make make, dftracer::utils::dstd::StringView path, Run run,
     auto body = [&](dftracer::utils::coro::Scope& s)
         -> dftracer::utils::coro::CoroTask<void> {
         auto w = make();
-        auto open_result =
-            co_await w->open(dftracer::utils::dstd::String(path), run.workers,
-                             run.gzip, run.scoped ? &s : nullptr);
+        auto opening = w->open(dftracer::utils::dstd::Path(path), run.workers,
+                               run.gzip, run.scoped ? &s : nullptr);
+        auto open_result = co_await opening;
         if (open_result != 0) {
             result = 1;
             co_return;

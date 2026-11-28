@@ -28,7 +28,7 @@ void line(dstd::String& out, dstd::StringView key, dstd::StringView value) {
 dstd::String describe_plugin(const plugins::host::Plugins::PluginInfo& info) {
     dstd::String out;
     out += "plugin: ";
-    out.append(info.path.data(), info.path.size());
+    out.append(info.path.str());
     out += '\n';
     line(out, "name", info.name.empty() ? "(unnamed)" : info.name);
     line(out, "version", info.version.empty() ? "(none)" : info.version);

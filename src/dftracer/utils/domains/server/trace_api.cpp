@@ -37,7 +37,7 @@ using namespace dftracer::utils::trace::views;
 
 static void append_file_flags(simdjson::builder::string_builder& b,
                               const TraceIndex::FileInfo& f) {
-    append_members(b, "path", f.path, "has_bloom_data", f.has_bloom_data,
+    append_members(b, "path", f.path.str(), "has_bloom_data", f.has_bloom_data,
                    "has_checkpoint_index", f.has_checkpoint_index);
 }
 

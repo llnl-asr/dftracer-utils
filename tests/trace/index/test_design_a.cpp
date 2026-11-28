@@ -44,7 +44,7 @@ constexpr std::size_t SLACK = std::size_t{24} << 20;
 constexpr int SMALL_FILES = 96;
 constexpr int SMALL_EVENTS = 3000;
 
-dstd::String small_trace(dstd::CStringView dir, int n) {
+dstd::Path small_trace(dstd::PathView dir, int n) {
     return build_batch_helpers::write_synthetic_trace(dir, "s", n,
                                                       SMALL_EVENTS);
 }
@@ -54,8 +54,8 @@ dstd::String small_trace(dstd::CStringView dir, int n) {
 constexpr int SEGMENT_LINES = 4096;
 constexpr int NAMES = 61;
 
-dstd::String big_trace(dstd::CStringView dir, dstd::StringView stem, int lines,
-                       int variant) {
+dstd::Path big_trace(dstd::PathView dir, dstd::StringView stem, int lines,
+                     int variant) {
     dstd::String out;
     out += "[\n";
     for (int i = 0; i < lines; ++i) {
@@ -73,11 +73,11 @@ dstd::String big_trace(dstd::CStringView dir, dstd::StringView stem, int lines,
     }
     out += "]\n";
     return dftu_utils_test::write_gz_trace(
-        dstd::String(dir) + "/" + dstd::String(stem) + ".pfw.gz", out);
+        dir / (dstd::String(stem) + ".pfw.gz"), out);
 }
 
 trace::index::build::IndexBuildBatchResult build_with(
-    dstd::Span<const dstd::String> files, dstd::CStringView index_dir,
+    dstd::Span<const dstd::Path> files, dstd::PathView index_dir,
     std::size_t workers, std::uint64_t budget) {
     return build_batch_helpers::run_batch_build(
         workers, "design-a", files, index_dir,
@@ -92,9 +92,8 @@ struct Peak {
     std::size_t in_flight = 0;
 };
 
-Peak peak_of_build(dstd::Span<const dstd::String> files,
-                   dstd::CStringView index_dir, std::size_t workers,
-                   std::uint64_t budget) {
+Peak peak_of_build(dstd::Span<const dstd::Path> files, dstd::PathView index_dir,
+                   std::size_t workers, std::uint64_t budget) {
     trace::index::build::IndexBuildBatchResult result;
     const auto bytes = build_batch_helpers::peak_live_above_start(
         [&] { result = build_with(files, index_dir, workers, budget); });
@@ -105,9 +104,9 @@ Peak peak_of_build(dstd::Span<const dstd::String> files,
 using Family = dstd::Vector<dstd::Pair<dstd::String, dstd::String>>;
 using Dump = dstd::Map<dstd::String, Family>;
 
-Dump dump_index(dstd::CStringView first_file, dstd::CStringView index_dir) {
-    const auto path = dstd::String(
-        trace::internal::determine_index_path(first_file, index_dir));
+Dump dump_index(dstd::CStringView first_file, dstd::PathView index_dir) {
+    const auto path =
+        trace::internal::determine_index_path(first_file, index_dir);
     Dump out;
     for (auto& record : dftu_utils_test::dump_index(path))
         out[record.name].emplace_back(record.scope + record.key,
@@ -136,15 +135,14 @@ void check_same(const Dump& a, const Dump& b, dstd::StringView what) {
 TEST_SUITE("DesignA") {
     TEST_CASE("the peak stays under the budget at 2 and at 16 workers") {
         dftu_utils_test::TestEnvironment env(10);
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         for (int i = 0; i < SMALL_FILES; ++i)
             files.push_back(small_trace(env.dir(), i));
 
         const auto limit =
             trace::index::build::g_max_sink_bytes.exchange(SINK_LIMIT);
-        const auto few = peak_of_build(files, env.dir() + "/idx2", 2, BUDGET);
-        const auto many =
-            peak_of_build(files, env.dir() + "/idx16", 16, BUDGET);
+        const auto few = peak_of_build(files, env.dir() / "idx2", 2, BUDGET);
+        const auto many = peak_of_build(files, env.dir() / "idx16", 16, BUDGET);
         trace::index::build::g_max_sink_bytes.store(limit);
         MESSAGE("peak live bytes: 2 workers "
                 << few.bytes << " (" << few.in_flight
@@ -191,17 +189,17 @@ TEST_SUITE("DesignA") {
     TEST_CASE("the parse probes cost nothing and count only when enabled") {
         constexpr int BIG_LINES = SEGMENT_LINES * 8;
         dftu_utils_test::TestEnvironment env(10);
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         files.push_back(big_trace(env.dir(), "big", BIG_LINES, 0));
 
         trace::index::build::g_probe_parse.store(false);
         trace::index::build::g_max_parse_in_flight.store(0);
-        const auto off = build_with(files, env.dir() + "/off", 4, 0);
+        const auto off = build_with(files, env.dir() / "off", 4, 0);
         REQUIRE(off.indexed == 1);
         CHECK(trace::index::build::g_max_parse_in_flight.load() == 0);
 
         trace::index::build::g_probe_parse.store(true);
-        const auto on = build_with(files, env.dir() + "/on", 4, 0);
+        const auto on = build_with(files, env.dir() / "on", 4, 0);
         trace::index::build::g_probe_parse.store(false);
         REQUIRE(on.indexed == 1);
         CHECK(trace::index::build::g_max_parse_in_flight.load() >= 1);
@@ -212,18 +210,19 @@ TEST_SUITE("DesignA") {
         constexpr std::size_t WORKERS = 8;
         constexpr int LINES = SEGMENT_LINES * 12;
         dftu_utils_test::TestEnvironment env(10);
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         files.push_back(big_trace(env.dir(), "a", LINES, 1));
         files.push_back(small_trace(env.dir(), 0));
 
         trace::index::build::g_probe_intern_order.store(true);
         trace::index::build::g_intern_order_digest.store(0);
-        const auto one = build_with(files, env.dir() + "/idx1", 1, 0);
+        const auto one = build_with(files, env.dir() / "idx1", 1, 0);
         REQUIRE(one.indexed == files.size());
         const auto order = trace::index::build::g_intern_order_digest.load();
-        const auto expect = dump_index(files[0], env.dir() + "/idx1");
+        const auto expect = dump_index(files[0], env.dir() / "idx1");
         for (int run = 0; run < 3; ++run) {
-            const auto dir = env.dir() + "/idx_par" + dstd::to_string(run);
+            const auto dir =
+                env.dir() / (dstd::String("idx_par") + dstd::to_string(run));
             trace::index::build::g_intern_order_digest.store(0);
             const auto many = build_with(files, dir, WORKERS, 0);
             REQUIRE(many.indexed == files.size());

@@ -263,14 +263,13 @@ enum class CatalogKind { None, Numbers, Mixed };
 // Four chunks of one path "size": chunk 0 holds the int 42, chunk 1 the
 // doubles 42.5, -0.0 and NaN, chunk 2 the string "42", chunk 3 the uint64
 // maximum.
-dstd::String build_typed_index(CatalogKind kind, dstd::CStringView name) {
-    const dstd::String dir =
-        dstd::String(dftu_utils_test::make_unique_test_path(name).str());
+dstd::Path build_typed_index(CatalogKind kind, dstd::CStringView name) {
+    const dstd::Path dir = dftu_utils_test::make_unique_test_path(name);
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String index_path = dir + "/test.pfw.gz.idx";
+    const dstd::Path index_path = dstd::PathView(dir) / "test.pfw.gz.idx";
     const dstd::String file_path = "/fake/test.pfw.gz";
 
-    auto index = dftu_utils_test::open_test_index(index_path);
+    auto index = dftu_utils_test::open_test_index(index_path.str());
     auto writer = dftu_utils_test::register_test_file(
         index, dftu_utils_test::index_key(file_path), 12345);
 
@@ -337,12 +336,13 @@ dstd::String build_typed_index(CatalogKind kind, dstd::CStringView name) {
     return index_path;
 }
 
-dstd::Vector<std::uint64_t> candidates(dstd::StringView index_path,
+dstd::Vector<std::uint64_t> candidates(dstd::PathView index_path,
                                        dstd::StringView query_text) {
     auto q = duql::Query::from_string(query_text);
     REQUIRE(q.has_value());
-    trace::index::plan::ChunkPrunerInput input{
-        dstd::String(index_path), "/fake/test.pfw.gz", std::move(*q), nullptr};
+    trace::index::plan::ChunkPrunerInput input{dstd::Path(index_path),
+                                               dstd::Path("/fake/test.pfw.gz"),
+                                               std::move(*q), nullptr};
     trace::index::plan::ChunkPruner pruner;
     auto out = dftu_utils_test::ok(pruner(input).get());
     CHECK(out.success);
@@ -356,48 +356,50 @@ using Chunks = dstd::Vector<std::uint64_t>;
 TEST_SUITE("typed pruning") {
     TEST_CASE("an int column matches a double literal and the reverse") {
         const auto idx = build_typed_index(CatalogKind::Numbers, "vh_numbers");
-        CHECK(candidates(idx, "args.size == 42") == Chunks{0});
-        CHECK(candidates(idx, "args.size == 42.0") == Chunks{0});
-        CHECK(candidates(idx, "args.size == 42.5") == Chunks{1});
-        CHECK(candidates(idx, "args.size in [42.0, 42.5]") == Chunks{0, 1});
+        CHECK(candidates(idx.str(), "args.size == 42") == Chunks{0});
+        CHECK(candidates(idx.str(), "args.size == 42.0") == Chunks{0});
+        CHECK(candidates(idx.str(), "args.size == 42.5") == Chunks{1});
+        CHECK(candidates(idx.str(), "args.size in [42.0, 42.5]") ==
+              Chunks{0, 1});
     }
 
     TEST_CASE("42.5 never matches 42") {
         const auto idx = build_typed_index(CatalogKind::Numbers, "vh_fraction");
-        CHECK(candidates(idx, "args.size == 42").size() == 1);
-        CHECK(candidates(idx, "args.size == 43.5").empty());
-        CHECK(candidates(idx, "args.size == 41.5").empty());
+        CHECK(candidates(idx.str(), "args.size == 42").size() == 1);
+        CHECK(candidates(idx.str(), "args.size == 43.5").empty());
+        CHECK(candidates(idx.str(), "args.size == 41.5").empty());
     }
 
     TEST_CASE("negative zero equals zero") {
         const auto idx = build_typed_index(CatalogKind::Numbers, "vh_zero");
-        CHECK(candidates(idx, "args.size == 0") == Chunks{1});
-        CHECK(candidates(idx, "args.size == 0.0") == Chunks{1});
-        CHECK(candidates(idx, "args.size == -0.0") == Chunks{1});
+        CHECK(candidates(idx.str(), "args.size == 0") == Chunks{1});
+        CHECK(candidates(idx.str(), "args.size == 0.0") == Chunks{1});
+        CHECK(candidates(idx.str(), "args.size == -0.0") == Chunks{1});
     }
 
     TEST_CASE("a uint64 above int64 max is found") {
         const auto idx = build_typed_index(CatalogKind::Numbers, "vh_uint64");
         // The duql parser reads an integer literal as an int64, so the
         // uint64 maximum is probed at the filter level above.
-        CHECK(candidates(idx, "args.size == 9223372036854775807").empty());
-        CHECK(candidates(idx, "args.size == -1").empty());
+        CHECK(
+            candidates(idx.str(), "args.size == 9223372036854775807").empty());
+        CHECK(candidates(idx.str(), "args.size == -1").empty());
     }
 
     TEST_CASE("a number does not match a string unless the path is a string") {
         const auto numbers =
             build_typed_index(CatalogKind::Numbers, "vh_not_string");
-        CHECK(candidates(numbers, "args.size == 42") == Chunks{0});
-        CHECK(candidates(numbers, R"(args.size == "42")") == Chunks{2});
+        CHECK(candidates(numbers.str(), "args.size == 42") == Chunks{0});
+        CHECK(candidates(numbers.str(), R"(args.size == "42")") == Chunks{2});
 
         const auto mixed = build_typed_index(CatalogKind::Mixed, "vh_string");
-        CHECK(candidates(mixed, "args.size == 42") == Chunks{0, 2});
-        CHECK(candidates(mixed, R"(args.size == "42")") == Chunks{2});
+        CHECK(candidates(mixed.str(), "args.size == 42") == Chunks{0, 2});
+        CHECK(candidates(mixed.str(), R"(args.size == "42")") == Chunks{2});
     }
 
     TEST_CASE("without a catalog a number probes both forms") {
         const auto idx = build_typed_index(CatalogKind::None, "vh_no_catalog");
-        CHECK(candidates(idx, "args.size == 42") == Chunks{0, 2});
+        CHECK(candidates(idx.str(), "args.size == 42") == Chunks{0, 2});
     }
 }
 
@@ -408,8 +410,8 @@ namespace {
 void check_older_copy_is_not_current(IndexExtension ext) {
     dftu_utils_test::TestEnvironment env;
     REQUIRE(env.is_valid());
-    const dstd::String root = env.dir() + "/.dftindex";
-    auto opened = trace::index::Index::open(root);
+    const dstd::Path root = env.dir() / ".dftindex";
+    auto opened = trace::index::Index::open(root.str());
     REQUIRE(opened.has_value());
     const dstd::String path = "/traces/old.pfw.gz";
     auto build = dftu_utils_test::register_test_file(*opened, path, 5);
@@ -417,7 +419,7 @@ void check_older_copy_is_not_current(IndexExtension ext) {
 
     const std::uint32_t current = trace::index::store::layout::ext_version(ext);
     REQUIRE(current >= 1);
-    auto store = dftracer::utils::store::Store::open(root + "/store");
+    auto store = dftracer::utils::store::Store::open((root / "store").str());
     REQUIRE(store.has_value());
     dftracer::utils::store::NamespaceSpec spec;
     const dstd::String name =

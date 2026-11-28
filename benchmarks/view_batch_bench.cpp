@@ -29,6 +29,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/constants.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -83,9 +84,10 @@ View open_view(const Setup& s) {
     for (int i = 0; i < s.files; ++i) {
         ViewFile f;
         f.file_path =
-            dstd::String(s.dir.c_str()) + "/t" + dstd::to_string(i) + ".pfw.gz";
-        f.index_path = dstd::String(s.dir.c_str()) + "/index/t" +
-                       dstd::to_string(i) + ".idx";
+            (dstd::PathView(s.dir.c_str()) / dstd::fmt<"t{}.pfw.gz">(i)).str();
+        f.index_path =
+            (dstd::PathView(s.dir.c_str()) / "index" / dstd::fmt<"t{}.idx">(i))
+                .str();
         files.push_back(std::move(f));
     }
     return View::from_files(std::move(files));
@@ -314,17 +316,17 @@ int main(int argc, char** argv) {
         s.rounds = 1;
     }
     if (s.dir.empty())
-        s.dir = dstd::String(
-                    dstd::String(dstd::fs::temp_directory().str()).c_str()) +
-                (smoke ? "/view_batch_smoke" : "/view_batch");
+        s.dir = dstd::String((dstd::fs::temp_directory() /
+                              (smoke ? "view_batch_smoke" : "view_batch"))
+                                 .str());
     if (!child_route.empty()) return child(s, child_route);
 
     require_ok(
-        dstd::fs::create_directories(dstd::String(s.dir.c_str()) + "/index"),
+        dstd::fs::create_directories(dstd::PathView(s.dir.c_str()) / "index"),
         "create_directories");
     for (int i = 0; i < s.files; ++i)
         dftu::bench::write_posix_trace(
-            dstd::String(s.dir.c_str()) + "/t" + dstd::to_string(i) + ".pfw.gz",
+            (dstd::PathView(s.dir.c_str()) / dstd::fmt<"t{}.pfw.gz">(i)).str(),
             s.events, 7 + static_cast<std::uint64_t>(i));
     std::printf("files: %d x %lld events in %s, shape %s\n", s.files,
                 static_cast<long long>(s.events), s.dir.c_str(),

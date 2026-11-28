@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/trace/table/table_codec.h>
@@ -11,7 +12,7 @@
 
 namespace dftracer::utils::trace::table {
 
-dstd::Result<Table> read_table(dstd::StringView path,
+dstd::Result<Table> read_table(dstd::PathView path,
                                const ReadOptions& options) {
     using common::ErrorCode;
     Table table;

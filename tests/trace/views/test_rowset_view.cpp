@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/trace/index/indexer.h>
@@ -27,8 +28,8 @@ dstd::String path_of(int f) { return "/data/f" + dstd::to_string(f); }
 
 // FH/HH/SH metadata records, a start event keyed to its executable, then
 // two reads per file in file order, so each chunk holds its own files.
-dstd::String write_trace(TestEnvironment& env) {
-    const dstd::String plain = env.dir() + "/r.pfw";
+dstd::Path write_trace(TestEnvironment& env) {
+    const dstd::Path plain = env.dir() / "r.pfw";
     {
         dftu_utils_test::FileOut out(plain);
         for (int f = 0; f < FILES; ++f)

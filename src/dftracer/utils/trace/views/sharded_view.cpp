@@ -79,25 +79,24 @@ coro::CoroTask<dstd::Result<T>> merge_shard_partials(
 
 dstd::Result<
     dstd::Optional<dftracer::utils::trace::index::store::IndexShardManifest>>
-manifest_at(dstd::StringView root) {
+manifest_at(dstd::PathView root) {
     return dftracer::utils::trace::index::store::read_shard_manifest(root);
 }
 
 }  // namespace
 
-ShardedView ShardedView::from_shard_dirs(
-    dstd::Vector<dstd::String> shard_dirs) {
+ShardedView ShardedView::from_shard_dirs(dstd::Vector<dstd::Path> shard_dirs) {
     return ShardedView(std::move(shard_dirs));
 }
 
-dstd::Result<ShardedView> ShardedView::from_manifest(dstd::StringView root) {
+dstd::Result<ShardedView> ShardedView::from_manifest(dstd::PathView root) {
     auto read = manifest_at(root);
     if (!read) return read.error();
     const auto& manifest = *read;
     if (!manifest) {
         return common::make_error<"no shard manifest at {}">(
             common::ErrorCode::Io,
-            dftracer::utils::trace::index::shard_manifest_path(root));
+            dftracer::utils::trace::index::shard_manifest_path(root).str());
     }
     constexpr std::uint32_t INDEX_FORMAT_VERSION =
         static_cast<std::uint32_t>(DFTRACER_UTILS_INDEX_FORMAT_VERSION);
@@ -112,17 +111,17 @@ dstd::Result<ShardedView> ShardedView::from_manifest(dstd::StringView root) {
             common::ErrorCode::InvalidArgument, found, INDEX_FORMAT_VERSION);
     }
 
-    dstd::Vector<dstd::String> dirs;
+    dstd::Vector<dstd::Path> dirs;
     dirs.reserve(manifest->shards.size());
     for (const auto& shard : manifest->shards) {
         if (shard.empty()) continue;
-        dirs.push_back(dstd::String((dstd::PathView(root) / shard.path).str()));
+        dirs.push_back(root / shard.path);
     }
     return ShardedView(std::move(dirs));
 }
 
 dstd::Result<dstd::Vector<ViewFile>> ShardedView::shard_view_files(
-    dstd::StringView shard_dir) const {
+    dstd::PathView shard_dir) const {
     // A shard's Members scopes store each file's full canonical path, so it
     // locates the trace directly and the index may live apart from it.
     auto snapshot =
@@ -134,8 +133,8 @@ dstd::Result<dstd::Vector<ViewFile>> ShardedView::shard_view_files(
     files.reserve(indexed->size());
     for (const auto& file : *indexed) {
         ViewFile vf;
-        vf.file_path = dstd::String(file.path());
-        vf.index_path = shard_dir;
+        vf.file_path = dstd::Path(file.path());
+        vf.index_path = dstd::Path(shard_dir);
         files.push_back(std::move(vf));
     }
     return files;
@@ -172,8 +171,8 @@ coro::CoroTask<dstd::Result<ExportStats>> ShardedView::aggregate_counters(
         });
 }
 
-dstd::Result<void> write_shard_set(dstd::StringView root,
-                                   dstd::Span<const dstd::String> shard_dirs) {
+dstd::Result<void> write_shard_set(dstd::PathView root,
+                                   dstd::Span<const dstd::Path> shard_dirs) {
     dftracer::utils::trace::index::store::IndexShardManifest manifest;
     manifest.format_version =
         static_cast<std::uint32_t>(DFTRACER_UTILS_INDEX_FORMAT_VERSION);
@@ -187,34 +186,32 @@ dstd::Result<void> write_shard_set(dstd::StringView root,
         dftracer::utils::trace::index::store::IndexShardEntry entry;
         entry.file_count = static_cast<std::uint64_t>(indexed->size());
 
-        const dstd::Path rel =
-            dstd::relative(dstd::PathView(dir), dstd::PathView(root));
-        entry.path = (rel.empty() || rel.str().rfind("..", 0) == 0)
-                         ? dir
-                         : dstd::String(rel.str());
+        const dstd::Path rel = dstd::relative(dir, root);
+        entry.path = dstd::String((rel.empty() || rel.str().rfind("..", 0) == 0)
+                                      ? dir.str()
+                                      : rel.str());
         manifest.shards.push_back(std::move(entry));
     }
     return dftracer::utils::trace::index::store::write_shard_manifest(root,
                                                                       manifest);
 }
 
-dstd::Result<std::size_t> consolidate_shard_set(dstd::StringView root) {
+dstd::Result<std::size_t> consolidate_shard_set(dstd::PathView root) {
     auto read = manifest_at(root);
     if (!read) return read.error();
     const auto& manifest = *read;
     if (!manifest) {
         return common::make_error<"no shard manifest at {}">(
             common::ErrorCode::Io,
-            dftracer::utils::trace::index::shard_manifest_path(root));
+            dftracer::utils::trace::index::shard_manifest_path(root).str());
     }
 
-    dstd::Vector<dstd::String> shard_roots;
+    dstd::Vector<dstd::Path> shard_roots;
     shard_roots.reserve(manifest->shards.size());
     std::size_t files = 0;
     for (const auto& shard : manifest->shards) {
         if (shard.empty()) continue;
-        shard_roots.push_back(
-            dstd::String((dstd::PathView(root) / shard.path).str()));
+        shard_roots.push_back(root / shard.path);
         files += shard.file_count;
     }
 
@@ -222,7 +219,7 @@ dstd::Result<std::size_t> consolidate_shard_set(dstd::StringView root) {
     for (const auto& shard_root : shard_roots)
         dftracer::utils::trace::index::release_root(shard_root);
 
-    const dstd::String target = dftracer::utils::trace::index::store_dir(root);
+    const dstd::Path target = dftracer::utils::trace::index::store_dir(root);
     for (const auto& shard_root : shard_roots) {
         auto adopted = dftracer::utils::store::Store::adopt(
             dftracer::utils::trace::index::store_dir(shard_root), target);
@@ -231,16 +228,11 @@ dstd::Result<std::size_t> consolidate_shard_set(dstd::StringView root) {
     dftracer::utils::trace::index::release_root(root);
 
     // Cleanup after the merge, so a failed removal leaves only stray files.
-    dstd::fs::remove(
-        dstd::PathView(
-            dftracer::utils::trace::index::shard_manifest_path(root)))
+    dstd::fs::remove(dftracer::utils::trace::index::shard_manifest_path(root))
         .discard();
     for (const auto& shard : manifest->shards)
-        dstd::fs::remove_all((dstd::PathView(root) / shard.path).view())
-            .discard();
-    dstd::fs::remove(
-        dstd::PathView(dftracer::utils::trace::index::shards_dir(root)))
-        .discard();
+        dstd::fs::remove_all(root / shard.path).discard();
+    dstd::fs::remove(dftracer::utils::trace::index::shards_dir(root)).discard();
     return files;
 }
 
@@ -338,18 +330,18 @@ dstd::Result<void> copy_agg_data(
 
 }  // namespace
 
-dstd::Result<std::size_t> merge_shard_set(dstd::StringView root,
-                                          dstd::StringView out_root) {
+dstd::Result<std::size_t> merge_shard_set(dstd::PathView root,
+                                          dstd::PathView out_root) {
     auto read = manifest_at(root);
     if (!read) return read.error();
     const auto& manifest = *read;
     if (!manifest) {
         return common::make_error<"no shard manifest at {}">(
             common::ErrorCode::Io,
-            dftracer::utils::trace::index::shard_manifest_path(root));
+            dftracer::utils::trace::index::shard_manifest_path(root).str());
     }
 
-    const dstd::String out_idx = internal::determine_index_path("x", out_root);
+    const dstd::Path out_idx = internal::determine_index_path("x", out_root);
 
     trace::index::schemas::dft::agg::AggInternTable out_intern;
     std::size_t files = 0;
@@ -363,8 +355,7 @@ dstd::Result<std::size_t> merge_shard_set(dstd::StringView root,
 
             for (const auto& shard : manifest->shards) {
                 if (shard.empty()) continue;
-                const dstd::String idx(
-                    (dstd::PathView(root) / shard.path).str());
+                const dstd::Path idx = root / shard.path;
                 auto snapshot = trace::index::plan::open_snapshot(idx);
                 if (!snapshot) co_return snapshot.error();
                 trace::index::schemas::dft::agg::AggInternTable shard_intern;

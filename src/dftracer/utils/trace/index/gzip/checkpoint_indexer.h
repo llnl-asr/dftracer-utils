@@ -6,6 +6,7 @@
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -52,8 +53,8 @@ class CheckpointIndexer {
     virtual dstd::Result<void> load() const = 0;
 
     // Metadata accessors
-    virtual const dstd::String &index_path() const = 0;
-    virtual const dstd::String &archive_path() const = 0;
+    virtual dstd::PathView index_path() const = 0;
+    virtual dstd::PathView archive_path() const = 0;
     virtual std::uint64_t checkpoint_size() const = 0;
     virtual std::uint64_t max_bytes() const = 0;
     virtual std::uint64_t line_count() const = 0;

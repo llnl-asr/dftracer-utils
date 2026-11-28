@@ -65,7 +65,7 @@ void wait_until_held(const std::atomic<bool>& held) {
 /// does, and closes the writer once every task ended.
 template <typename Body>
 coro::CoroTask<dstd::Result<WriteSummary>> run_producers(
-    coro::Scope& scope, dstd::String path, GzipWriterOptions options,
+    coro::Scope& scope, dstd::Path path, GzipWriterOptions options,
     std::size_t count, Body body) {
     auto wr =
         co_await GzipLineWriter::open(std::move(path), std::move(options));
@@ -86,10 +86,10 @@ coro::CoroTask<dstd::Result<WriteSummary>> run_producers(
 
 // True while a file the writer made for `path` is on disk. The layout may name
 // it `path` or add a suffix, so this matches the file name as a prefix.
-bool has_output(dstd::StringView path) {
-    const auto slash = path.rfind('/');
-    const dstd::String dir(path.substr(0, slash));
-    const dstd::String base(path.substr(slash + 1));
+bool has_output(dstd::PathView path) {
+    const auto slash = path.str().rfind('/');
+    const dstd::String dir(path.str().substr(0, slash));
+    const dstd::String base(path.str().substr(slash + 1));
     DIR* d = opendir(dir.c_str());
     if (!d) return false;
     bool found = false;
@@ -110,12 +110,12 @@ struct Written {
     dstd::Result<void> err = {};
 };
 
-Written write_all(dstd::StringView path, GzipWriterOptions o,
+Written write_all(dstd::PathView path, GzipWriterOptions o,
                   dstd::Span<const dstd::String> pieces,
                   bool cut_after_each = false) {
     Written w;
     std::mutex mu;
-    dstd::String owned_path(path);
+    dstd::Path owned_path(path);
     o.on_member = [&](const MemberInfo& m) { w.members.push_back(m); };
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
         auto wr =
@@ -137,7 +137,7 @@ Written write_all(dstd::StringView path, GzipWriterOptions o,
 }
 
 dstd::Vector<trace::index::gzip::GzipMemberRecord> index_of(
-    dstd::StringView path) {
+    dstd::PathView path) {
     const dstd::String path_std(path);
     dstd::Optional<trace::index::gzip::GzipBuildArtifacts> arts;
     dftu_utils_test::run_coro([&](coro::Scope& scope) -> coro::CoroTask<void> {
@@ -386,8 +386,7 @@ TEST_CASE("GzipLineWriter - errors") {
         };
         dstd::Optional<dstd::Error> seen;
         dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
-            auto wr = co_await GzipLineWriter::open(dstd::String(path.str()),
-                                                    std::move(o));
+            auto wr = co_await GzipLineWriter::open(path, std::move(o));
             REQUIRE(wr.has_value());
             for (std::size_t i = 0; i < 2000 && !seen; ++i) {
                 auto r = co_await wr->append(line(i, 100));
@@ -415,8 +414,9 @@ TEST_CASE("GzipLineWriter - errors") {
         dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
             // Named: GCC 12 destroys a temporary built inside co_await twice.
             GzipWriterOptions defaults;
-            auto wr = co_await GzipLineWriter::open(dstd::String(path),
-                                                    std::move(defaults));
+            auto opening =
+                GzipLineWriter::open(dstd::Path(path), std::move(defaults));
+            auto wr = co_await opening;
             failed = !wr.has_value();
         });
         chmod(dir.c_str(), 0755);
@@ -433,8 +433,7 @@ TEST_CASE("GzipLineWriterBlocking - round trip") {
     o.workers = 2;
     dstd::Vector<MemberInfo> members;
     o.on_member = [&](const MemberInfo& m) { members.push_back(m); };
-    auto w =
-        GzipLineWriterBlocking::open(dstd::String(path.str()), std::move(o));
+    auto w = GzipLineWriterBlocking::open(path, std::move(o));
     REQUIRE(w.has_value());
     dstd::String all;
     for (std::size_t i = 0; i < 100; ++i) {
@@ -462,8 +461,8 @@ TEST_CASE("GzipLineWriter - destroying without close aborts") {
     o.workers = 3;
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
         {
-            auto wr =
-                co_await GzipLineWriter::open(dstd::String(base), std::move(o));
+            auto opening = GzipLineWriter::open(dstd::Path(base), std::move(o));
+            auto wr = co_await opening;
             REQUIRE(wr.has_value());
             for (std::size_t i = 0; i < 300; ++i)
                 REQUIRE(co_await wr->append(line(i, 100)));
@@ -489,8 +488,7 @@ TEST_CASE("GzipLineWriter - a moved writer closes once") {
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
         GzipWriterOptions o;
         o.member_size = 300;
-        auto wr = co_await GzipLineWriter::open(dstd::String(path.str()),
-                                                std::move(o));
+        auto wr = co_await GzipLineWriter::open(path, std::move(o));
         REQUIRE(wr.has_value());
         GzipLineWriter a = std::move(*wr);
         GzipLineWriter b = std::move(a);
@@ -548,8 +546,7 @@ TEST_CASE("GzipLineWriter - close(tail) without a newline") {
     o.workers = 2;
     dstd::String all;
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
-        auto wr = co_await GzipLineWriter::open(dstd::String(path.str()),
-                                                std::move(o));
+        auto wr = co_await GzipLineWriter::open(path, std::move(o));
         REQUIRE(wr.has_value());
         for (std::size_t i = 0; i < 50; ++i) {
             all += line(i, 30);
@@ -570,8 +567,7 @@ TEST_CASE("GzipLineWriter - close(tail) without a newline") {
     GzipWriterOptions o2;
     o2.member_size = 1000;
     o2.workers = 2;
-    auto w =
-        GzipLineWriterBlocking::open(dstd::String(only.str()), std::move(o2));
+    auto w = GzipLineWriterBlocking::open(only, std::move(o2));
     REQUIRE(w.has_value());
     auto s = w->close("abc");
     REQUIRE(s.has_value());
@@ -588,7 +584,7 @@ TEST_CASE("GzipLineWriter - named parts, header, footer, on_part") {
 
     struct Part {
         std::size_t part;
-        dstd::String path;
+        dstd::Path path;
         std::uint64_t uc, lines;
     };
     dstd::Vector<Part> parts;
@@ -599,15 +595,14 @@ TEST_CASE("GzipLineWriter - named parts, header, footer, on_part") {
     o.part_header = "[\n";
     o.part_footer = "\n]\n";
     o.part_name = [&](std::size_t i) {
-        return dstd::String((dir / (dstd::fmt<"chunk{}.pfw.gz">(i))).str());
+        return dir / dstd::fmt<"chunk{}.pfw.gz">(i);
     };
-    o.on_part = [&](std::size_t p, dstd::StringView path, std::uint64_t uc,
+    o.on_part = [&](std::size_t p, dstd::PathView path, std::uint64_t uc,
                     std::uint64_t lines) {
         CHECK(dstd::fs::exists(path).value());
-        parts.push_back({p, dstd::String(path), uc, lines});
+        parts.push_back({p, dstd::Path(path), uc, lines});
     };
-    auto w = write_all(dstd::String((dir / "ignored.pfw.gz").str()),
-                       std::move(o), pieces);
+    auto w = write_all(dir / "ignored.pfw.gz", std::move(o), pieces);
     REQUIRE(w.summary.parts > 2);
     REQUIRE(parts.size() == w.summary.parts);
     CHECK(!dstd::fs::exists(dir / "ignored.pfw.gz").value());
@@ -732,8 +727,7 @@ TEST_CASE("GzipLineWriter - append_with equals append") {
     o2.workers = 2;
     write_all(dstd::String(a.str()), std::move(o), pieces);
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
-        auto wr =
-            co_await GzipLineWriter::open(dstd::String(b.str()), std::move(o2));
+        auto wr = co_await GzipLineWriter::open(b, std::move(o2));
         REQUIRE(wr.has_value());
         for (auto& p : pieces) {
             const auto r = co_await wr->append_with(
@@ -763,15 +757,13 @@ TEST_CASE("GzipLineWriter - unordered mode") {
     bad.ordered = false;
     bad.on_member = [](const MemberInfo&) {};
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
-        auto r = co_await GzipLineWriter::open(dstd::String(path.str()),
-                                               std::move(bad));
+        auto r = co_await GzipLineWriter::open(path, std::move(bad));
         CHECK(!r.has_value());
         GzipWriterOptions b2;
         b2.ordered = false;
         b2.part_size = 10;
-        CHECK(!(co_await GzipLineWriter::open(dstd::String(path.str()),
-                                              std::move(b2)))
-                   .has_value());
+        CHECK(
+            !(co_await GzipLineWriter::open(path, std::move(b2))).has_value());
     });
 
     GzipWriterOptions o;
@@ -786,8 +778,7 @@ TEST_CASE("GzipLineWriter - unordered mode") {
             expect.insert(line(p * 1000 + i, i % 30));
     WriteSummary sum;
     dftu_utils_test::run_coro([&](coro::Scope& scope) -> coro::CoroTask<void> {
-        auto wr = co_await GzipLineWriter::open(dstd::String(path.str()),
-                                                std::move(o));
+        auto wr = co_await GzipLineWriter::open(path, std::move(o));
         REQUIRE(wr.has_value());
         GzipLineWriter& w = *wr;
         coro::AsyncSemaphore done(PRODUCERS);
@@ -874,8 +865,7 @@ TEST_CASE("GzipLineWriter - producers fill their own members") {
             }
             REQUIRE(co_await producer.flush());
         };
-        auto closed = run_producers(scope, dstd::String(path.str()),
-                                    std::move(o), PRODUCERS, body);
+        auto closed = run_producers(scope, path, std::move(o), PRODUCERS, body);
         REQUIRE(co_await closed);
     });
     const dstd::String text = gunzip_all(dstd::String(path.str()));
@@ -900,15 +890,13 @@ TEST_CASE("GzipLineWriter - producer refused when ordered, close needs flush") {
     auto path = dftu_utils_test::make_unique_test_path("glw_prod2.pfw.gz");
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
         GzipWriterOptions o;
-        auto wr = co_await GzipLineWriter::open(dstd::String(path.str()),
-                                                std::move(o));
+        auto wr = co_await GzipLineWriter::open(path, std::move(o));
         REQUIRE(wr.has_value());
         CHECK(!wr->producer().has_value());
         REQUIRE(co_await wr->close());
         GzipWriterOptions unordered;
         unordered.ordered = false;
-        auto w2 = co_await GzipLineWriter::open(dstd::String(path.str()),
-                                                std::move(unordered));
+        auto w2 = co_await GzipLineWriter::open(path, std::move(unordered));
         REQUIRE(w2.has_value());
         auto pr = w2->producer();
         REQUIRE(pr.has_value());
@@ -928,8 +916,8 @@ TEST_CASE("GzipLineWriter - a drop without close on an executor joins") {
     dftu_utils_test::ok(
         rt.submit(coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
                       {
-                          auto wr = co_await GzipLineWriter::open(
-                              dstd::String(path.str()), std::move(o));
+                          auto wr =
+                              co_await GzipLineWriter::open(path, std::move(o));
                           REQUIRE(wr.has_value());
                           for (std::size_t i = 0; i < 100; ++i)
                               REQUIRE(co_await wr->append(line(i, 40)));
@@ -969,8 +957,7 @@ TEST_CASE("GzipLineWriter - producers stay within the memory budget") {
                 REQUIRE(co_await producer.append(line(p * PER + i, 40)));
             REQUIRE(co_await producer.flush());
         };
-        auto closed = run_producers(scope, dstd::String(path.str()),
-                                    std::move(o), PRODUCERS, body);
+        auto closed = run_producers(scope, path, std::move(o), PRODUCERS, body);
         auto s = co_await closed;
         REQUIRE(s.has_value());
         sum = *s;
@@ -997,12 +984,12 @@ struct StopRun {
     bool existed = false;
 };
 
-StopRun write_until_stopped(dstd::StringView path, GzipWriterOptions options,
+StopRun write_until_stopped(dstd::PathView path, GzipWriterOptions options,
                             dstd::Function<void()> before_stop = {},
                             dstd::Function<void()> after_stop = {},
                             std::size_t close_after = 0) {
     StopRun run;
-    dstd::String owned_path(path);
+    dstd::Path owned_path(path);
     Runtime rt(4);
     coro::StopSource source;
     std::atomic<bool> closing{false};

@@ -5,6 +5,7 @@
 // callback's ctx message.
 #include <dftracer/utils/common/c_api_error.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/plugins/abi.h>
 #include <dftracer/utils/plugins/abi_context.h>
@@ -119,18 +120,18 @@ std::atomic<int> g_flush_failures_for_test{0};
 // store's namespace id; the directory names the store, since every fold over
 // one index root opens the same per-directory state.
 struct Owned : dstd::HeapObject {
-    Owned(dstd::StringView owner, void* handle)
-        : store(owner.data(), owner.size()), inner(handle) {}
-    dstd::String store;
+    Owned(dstd::PathView owner, void* handle)
+        : store(owner.str()), inner(handle) {}
+    dstd::Path store;
     void* inner;
 };
 
 template <class T>
-T* own(dstd::StringView store, T* inner) {
+T* own(dstd::PathView store, T* inner) {
     return reinterpret_cast<T*>(new Owned(store, static_cast<void*>(inner)));
 }
 
-dstd::StringView owner_of(const void* handle) {
+dstd::PathView owner_of(const void* handle) {
     return static_cast<const Owned*>(handle)->store;
 }
 
@@ -164,7 +165,7 @@ dftu_status checked_store(dftu_ctx* ctx, void* h, const void* handle,
                           dstd::StringView what, dftu_store_t** out) {
     if (const dftu_status st = fold_store(ctx, h, out); st < 0) return st;
     if (handle == nullptr) return handle_null(ctx, what);
-    if (owner_of(handle) != fold_of(h)->store_identity())
+    if (owner_of(handle).str() != fold_of(h)->store_identity().str())
         return host_fail(
             ctx, DFTU_E_INVALID,
             dstd::fmt<"dftu.svc.store: the {} handle was made by another "
@@ -180,7 +181,7 @@ dftu_status checked_pair(dftu_ctx* ctx, const dftu_store_snapshot_t* snapshot,
         return host_fail(ctx, DFTU_E_INVALID,
                          "dftu.svc.store: the snapshot handle is NULL");
     if (ns == nullptr) return handle_null(ctx, "namespace");
-    if (owner_of(snapshot) != owner_of(ns))
+    if (owner_of(snapshot).str() != owner_of(ns).str())
         return host_fail(ctx, DFTU_E_INVALID,
                          "dftu.svc.store: the namespace handle was made by "
                          "another host's store");
@@ -437,15 +438,14 @@ const dftu_svc_store STORE_VTABLE = {
 
 }  // namespace
 
-const dstd::String& PluginFold::store_identity() { return store_dir_; }
-
 dftu_status PluginFold::store_for(::dftu_ctx* ctx, ::dftu_store_t** out) {
     *out = nullptr;
     if (!store_conflict_.empty())
         return host_fail(
             ctx, DFTU_E_INVALID,
             dstd::String("dftu.svc.store: the scan covers two index roots ('") +
-                store_root_ + "' and '" + store_conflict_ +
+                dstd::String(store_root_.str()) + "' and '" +
+                dstd::String(store_conflict_.str()) +
                 "'); one store cannot serve both");
     if (store_root_.empty())
         return host_fail(
@@ -461,7 +461,7 @@ dftu_status PluginFold::store_for(::dftu_ctx* ctx, ::dftu_store_t** out) {
     }
     dftu_error err = DFTU_ERROR_INIT;
     const dftu_status opened =
-        ::dftu_store_open(store_identity().c_str(), &store_, &err);
+        ::dftu_store_open(store_dir_.c_str(), &store_, &err);
     if (const dftu_status st = reported(ctx, opened, err); st < 0) {
         store_ = nullptr;
         return st;

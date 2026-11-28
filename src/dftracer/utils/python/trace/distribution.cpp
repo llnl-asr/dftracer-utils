@@ -58,12 +58,12 @@ static PyObject *tables_among_traces_fn(PyObject * /*self*/, PyObject *arg) {
         return NULL;
     dftracer::utils::dstd::Vector<std::uint8_t> skip;
     if (!run_blocking([&] {
-            dftracer::utils::dstd::Vector<dftracer::utils::dstd::StringView>
+            dftracer::utils::dstd::Vector<dftracer::utils::dstd::PathView>
                 views(paths.begin(), paths.end());
             auto found = dftracer::utils::trace::table::tables_among_traces(
                 dftracer::utils::dstd::Span<
-                    const dftracer::utils::dstd::StringView>(views.data(),
-                                                             views.size()));
+                    const dftracer::utils::dstd::PathView>(views.data(),
+                                                           views.size()));
             if (!found)
                 throw dftracer::utils::python::core::PyErrorException(
                     found.error());
@@ -230,9 +230,10 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
     }
 
     // Unpack files.
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> files;
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> files;
     {
-        if (!parse_string_seq(files_obj, "files must be a sequence", files))
+        if (!dftracer::utils::python::core::parse_path_seq(
+                files_obj, "files must be a sequence", files))
             return NULL;
     }
     if (files.empty()) Py_RETURN_NONE;
@@ -285,18 +286,19 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
 
     // A fresh build of the whole root stages on node-local scratch when the
     // destination is a slow filesystem, then publishes the store across.
-    const dftracer::utils::dstd::String final_root =
+    const dftracer::utils::dstd::Path final_root =
         dftracer::utils::trace::index::normalize_index_root(index_dir);
     dftracer::utils::dstd::Optional<dftracer::utils::common::ScratchSession>
         scratch;
-    dftracer::utils::dstd::String build_dir = index_dir;
+    dftracer::utils::dstd::Path build_dir{
+        dftracer::utils::dstd::StringView(index_dir)};
     if (!dftracer::utils::python::core::py_unwrap(
-            dftracer::utils::dstd::fs::exists(dftracer::utils::dstd::PathView(
-                dftracer::utils::trace::index::store_dir(final_root)))) &&
+            dftracer::utils::dstd::fs::exists(
+                dftracer::utils::trace::index::store_dir(final_root))) &&
         dftracer::utils::common::should_stage(final_root)) {
         auto staged = dftracer::utils::common::staged_build_scratch(files);
         if (staged) {
-            build_dir = dftracer::utils::dstd::String(staged->dir().str());
+            build_dir = dftracer::utils::dstd::Path(staged->dir());
             scratch.emplace(std::move(*staged));
         }
     }
@@ -398,12 +400,9 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
             dftracer::utils::trace::index::normalize_index_root(build_dir));
         dftracer::utils::trace::index::release_root(final_root);
         const auto published = dftracer::utils::common::publish_path(
-            dftracer::utils::dstd::PathView(
-                dftracer::utils::trace::index::store_dir(
-                    dftracer::utils::trace::index::normalize_index_root(
-                        build_dir))),
-            dftracer::utils::dstd::PathView(
-                dftracer::utils::trace::index::store_dir(final_root)));
+            dftracer::utils::trace::index::store_dir(
+                dftracer::utils::trace::index::normalize_index_root(build_dir)),
+            dftracer::utils::trace::index::store_dir(final_root));
         if (!published) {
             dftracer::utils::python::core::set_py_error(published.error());
             return NULL;
@@ -417,20 +416,16 @@ static PyObject *write_shard_set_fn(PyObject * /*self*/, PyObject *args) {
     const char *root;
     PyObject *shard_dirs_obj;
     if (!PyArg_ParseTuple(args, "sO", &root, &shard_dirs_obj)) return NULL;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> shard_dirs;
-    if (!parse_string_seq(shard_dirs_obj, "shard_dirs must be a sequence",
-                          shard_dirs))
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> shard_dirs;
+    if (!dftracer::utils::python::core::parse_path_seq(
+            shard_dirs_obj, "shard_dirs must be a sequence", shard_dirs))
         return NULL;
     return guard([&]() -> PyObject * {
         const auto normalized_root =
             dftracer::utils::trace::index::normalize_index_root(root);
-        dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> dirs;
-        dirs.reserve(shard_dirs.size());
-        for (const auto &d : shard_dirs)
-            dirs.emplace_back(dftracer::utils::dstd::StringView(d));
         dftracer::utils::python::core::py_unwrap(
-            dftracer::utils::trace::views::write_shard_set(
-                dftracer::utils::dstd::String(normalized_root), dirs));
+            dftracer::utils::trace::views::write_shard_set(normalized_root,
+                                                           shard_dirs));
         Py_RETURN_NONE;
     });
 }
@@ -443,7 +438,7 @@ static PyObject *consolidate_shard_set_fn(PyObject * /*self*/, PyObject *args) {
             dftracer::utils::trace::index::normalize_index_root(root);
         const std::size_t files = dftracer::utils::python::core::py_unwrap(
             dftracer::utils::trace::views::consolidate_shard_set(
-                dftracer::utils::dstd::String(normalized_root)));
+                normalized_root));
         return PyLong_FromSize_t(files);
     });
 }

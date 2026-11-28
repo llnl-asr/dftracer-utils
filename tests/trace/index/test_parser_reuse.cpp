@@ -22,7 +22,7 @@ using namespace dftracer::utils;
 
 namespace {
 
-dstd::String write_small_trace(dstd::CStringView dir, int n) {
+dstd::Path write_small_trace(dstd::PathView dir, int n) {
     dstd::String out;
     out += "[\n";
     for (int i = 0; i < 40; ++i) {
@@ -33,11 +33,12 @@ dstd::String write_small_trace(dstd::CStringView dir, int n) {
     }
     out += "]\n";
     return dftu_utils_test::write_gz_trace(
-        dstd::String(dir) + "/t" + dstd::String(dstd::to_string(n)) + ".pfw.gz",
+        dir /
+            (dstd::String("t") + dstd::String(dstd::to_string(n)) + ".pfw.gz"),
         out);
 }
 
-dstd::String write_long_line_trace(dstd::CStringView dir, std::size_t bytes) {
+dstd::Path write_long_line_trace(dstd::PathView dir, std::size_t bytes) {
     dstd::String out;
     out += "[\n";
     for (int i = 0; i < 40; ++i) {
@@ -51,8 +52,7 @@ dstd::String write_long_line_trace(dstd::CStringView dir, std::size_t bytes) {
         out += "}}\n";
     }
     out += "]\n";
-    return dftu_utils_test::write_gz_trace(dstd::String(dir) + "/long.pfw.gz",
-                                           out);
+    return dftu_utils_test::write_gz_trace(dir / "long.pfw.gz", out);
 }
 
 }  // namespace
@@ -62,7 +62,7 @@ TEST_SUITE("IndexParserReuse") {
         constexpr int FILES = 240;
         constexpr int WORKERS = 2;
         dftu_utils_test::TestEnvironment env(10);
-        dstd::Vector<dstd::String> files;
+        dstd::Vector<dstd::Path> files;
         for (int i = 0; i < FILES; ++i)
             files.emplace_back(write_small_trace(env.dir(), i));
         constexpr std::size_t RETAIN =
@@ -79,7 +79,7 @@ TEST_SUITE("IndexParserReuse") {
             auto config =
                 dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
             config->file_paths = files;
-            config->index_dir = env.dir() + "/idx";
+            config->index_dir = env.dir() / "idx";
             config->parallelism = WORKERS;
             result = co_await trace::index::build::BatchBuilder::process(
                 std::move(config));

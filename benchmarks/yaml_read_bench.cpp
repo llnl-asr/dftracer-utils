@@ -477,8 +477,9 @@ int main(int argc, char** argv) {
     }
     Runtime runtime(threads);
 
-    const dstd::Path file(dstd::fmt<"{}/yaml_read_bench_{}.yaml">(
-        dir, static_cast<long>(getpid())));
+    const dstd::Path file =
+        dstd::PathView(dir) /
+        dstd::fmt<"yaml_read_bench_{}.yaml">(static_cast<long>(getpid()));
     int failures = 0;
     std::printf("%-9s %-9s %9s %10s %9s\n", "shape", "case", "MB/s", "extra MB",
                 "x input");

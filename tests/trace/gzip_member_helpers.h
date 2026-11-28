@@ -55,22 +55,21 @@ inline void write_single_member(dftracer::utils::dstd::PathView path,
 // `gz` and `index_dir` name the rechunked trace and its index.
 struct RechunkCase {
     dftracer::utils::dstd::Path dir;
-    dftracer::utils::dstd::String src;
-    dftracer::utils::dstd::String gz;
-    dftracer::utils::dstd::String index_dir;
+    dftracer::utils::dstd::Path src;
+    dftracer::utils::dstd::Path gz;
+    dftracer::utils::dstd::Path index_dir;
 };
 
 inline RechunkCase make_rechunk_case(
     dftracer::utils::dstd::StringView tag,
     dftracer::utils::dstd::StringView src_name,
     dftracer::utils::dstd::StringView content) {
-    using dftracer::utils::dstd::String;
     RechunkCase out;
     out.dir = dftu_utils_test::make_unique_test_path(tag);
     REQUIRE(dftracer::utils::dstd::fs::create_directories(out.dir).has_value());
-    out.src = String((out.dir / src_name).str());
-    out.gz = String((out.dir / "trace.pfw.gz").str());
-    out.index_dir = String((out.dir / "idx").str());
+    out.src = out.dir / src_name;
+    out.gz = out.dir / "trace.pfw.gz";
+    out.index_dir = out.dir / "idx";
     write_single_member(out.src, content);
     return out;
 }

@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/string.h>
@@ -19,10 +20,10 @@
 namespace dftracer::utils::trace::index::build {
 
 struct ResolveAndBuildInput {
-    dstd::String directory;
-    dstd::Vector<dstd::String> files;
+    dstd::Path directory;
+    dstd::Vector<dstd::Path> files;
     dstd::Vector<runtime::fs::FoundFile> entries;
-    dstd::String index_dir;
+    dstd::Path index_dir;
 
     std::size_t checkpoint_size =
         common::constants::indexer::DEFAULT_CHECKPOINT_SIZE;
@@ -76,7 +77,7 @@ struct IndexWork {
     dstd::Vector<runtime::fs::FoundFile> files;
     /// Roots whose aggregation tier was built with other settings. The build
     /// clears each before it aggregates into it.
-    dstd::Vector<dstd::String> stale_aggregation_roots;
+    dstd::Vector<dstd::Path> stale_aggregation_roots;
 };
 coro::CoroTask<dstd::Result<IndexWork>> files_needing_index(
     ResolverInput input);
@@ -86,12 +87,12 @@ coro::CoroTask<dstd::Result<IndexWork>> files_needing_index(
 /// with by-value params (CP.53) so callers, especially coroutine lambdas, hold
 /// no vector on their own frame (GCC 12/13 frame bug).
 coro::CoroTask<dstd::Result<void>> ensure_indexes_fresh(
-    dstd::String directory, dstd::Vector<dstd::String> files,
-    dstd::String index_dir, bool force_rebuild = false);
+    dstd::Path directory, dstd::Vector<dstd::Path> files, dstd::Path index_dir,
+    bool force_rebuild = false);
 
 /// Single directory-or-file convenience; builds the vector inside this frame.
 coro::CoroTask<dstd::Result<void>> ensure_index_fresh(
-    dstd::String directory, dstd::String file, dstd::String index_dir,
+    dstd::Path directory, dstd::Path file, dstd::Path index_dir,
     bool force_rebuild = false);
 
 }  // namespace dftracer::utils::trace::index::build

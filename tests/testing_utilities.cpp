@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/path.h>
@@ -78,7 +79,7 @@ std::size_t mb_to_b(double mb) {
 }  // extern "C"
 
 namespace dftu_utils_test {
-bool build_index(dstd::StringView gz, dstd::StringView index_dir,
+bool build_index(dstd::PathView gz, dstd::PathView index_dir,
                  std::size_t checkpoint_size) {
     bool ok = false;
     Runtime rt(4);
@@ -87,8 +88,8 @@ bool build_index(dstd::StringView gz, dstd::StringView index_dir,
             -> dftracer::utils::coro::CoroTask<void> {
             auto config = dstd::make_shared<
                 dftracer::utils::trace::index::build::IndexBuildBatchConfig>();
-            config->file_paths = {dstd::String(gz)};
-            config->index_dir = index_dir;
+            config->file_paths = {dstd::Path(gz)};
+            config->index_dir = dstd::Path(index_dir);
             if (checkpoint_size > 0) config->checkpoint_size = checkpoint_size;
             auto r = co_await dftracer::utils::trace::index::build::
                 BatchBuilder::process(std::move(config));
@@ -101,18 +102,18 @@ bool build_index(dstd::StringView gz, dstd::StringView index_dir,
     return ok;
 }
 
-dstd::String write_gz_trace(dstd::CStringView path, dstd::StringView content) {
+dstd::Path write_gz_trace(dstd::CStringView path, dstd::StringView content) {
     gzFile f = gzopen(path.c_str(), "wb");
-    if (f == nullptr) return "";
+    if (f == nullptr) return {};
     if (!content.empty()) {
         gzwrite(f, content.data(), static_cast<unsigned>(content.size()));
     }
     gzclose(f);
-    return dstd::String(path);
+    return dstd::Path(dstd::StringView(path));
 }
 
-dstd::String write_stored_gz_trace(dstd::StringView path,
-                                   dstd::StringView content) {
+dstd::Path write_stored_gz_trace(dstd::PathView path,
+                                 dstd::StringView content) {
     constexpr std::size_t STORED_MAX = 65535;
     dstd::String out = {'\x1f', '\x8b', '\x08', '\x00', '\x00',
                         '\x00', '\x00', '\x00', '\x00', '\xff'};
@@ -139,11 +140,11 @@ dstd::String write_stored_gz_trace(dstd::StringView path,
     put32(static_cast<std::uint32_t>(content.size()));
     dftu_utils_test::FileOut file(path);
     if (!file.write(out.data(), static_cast<std::streamsize>(out.size())))
-        return "";
-    return dstd::String(path);
+        return {};
+    return dstd::Path(path);
 }
 
-bool compress_file_to_gzip(dstd::StringView input_file,
+bool compress_file_to_gzip(dstd::PathView input_file,
                            dstd::CStringView output_file) {
     auto input = dstd::fs::read_file(input_file);
     if (!input.has_value()) {
@@ -170,8 +171,8 @@ bool compress_file_to_gzip(dstd::StringView input_file,
     return true;
 }
 
-bool compress_file_to_gzip_multimember(dstd::StringView input_file,
-                                       dstd::StringView output_file,
+bool compress_file_to_gzip_multimember(dstd::PathView input_file,
+                                       dstd::PathView output_file,
                                        std::size_t member_bytes) {
     if (member_bytes == 0) member_bytes = 4 * 1024 * 1024;
 
@@ -216,45 +217,44 @@ TestEnvironment::TestEnvironment(std::size_t lines, Format format)
     // Leave test_dir empty to indicate failure
     const bool made = dstd::fs::create_directories(test_path).has_value();
     const auto is_dir = dstd::fs::is_directory(test_path);
-    if (made && is_dir.has_value() && *is_dir)
-        test_dir_ = dstd::String(test_path.str());
+    if (made && is_dir.has_value() && *is_dir) test_dir_ = test_path;
 }
 
 TestEnvironment::~TestEnvironment() {
     if (!test_dir_.empty()) {
-        (void)dstd::fs::remove_all(dstd::PathView(test_dir_)).has_value();
+        (void)dstd::fs::remove_all(test_dir_).has_value();
     }
 }
 
-const dstd::String& TestEnvironment::dir() const { return test_dir_; }
+const dstd::Path& TestEnvironment::dir() const { return test_dir_; }
 bool TestEnvironment::is_valid() const { return !test_dir_.empty(); }
 
-dstd::String TestEnvironment::create_test_file() {
+dstd::Path TestEnvironment::create_test_file() {
     switch (format_) {
         case Format::Gzip:
             return create_test_gzip_file_impl();
         default:
-            return "";
+            return {};
     }
 }
 
-dstd::String TestEnvironment::create_test_gzip_file() {
+dstd::Path TestEnvironment::create_test_gzip_file() {
     return create_test_gzip_file_impl();
 }
 
-dstd::String TestEnvironment::create_test_gzip_file_impl() {
+dstd::Path TestEnvironment::create_test_gzip_file_impl() {
     if (test_dir_.empty()) {
-        return "";
+        return {};
     }
 
     // Create test file in the unique directory
-    dstd::String gz_file = test_dir_ + "/test_data.gz";
-    dstd::String txt_file = test_dir_ + "/test_data.txt";
+    dstd::Path gz_file = test_dir_ / "test_data.gz";
+    dstd::Path txt_file = test_dir_ / "test_data.txt";
 
     // Write test data to text file
     dftu_utils_test::FileOut f(txt_file);
     if (!f.is_open()) {
-        return "";
+        return {};
     }
 
     for (std::size_t i = 1; i <= line_count_; ++i) {
@@ -271,22 +271,22 @@ dstd::String TestEnvironment::create_test_gzip_file_impl() {
         return gz_file;
     }
 
-    return "";
+    return {};
 }
 
-dstd::String TestEnvironment::get_index_path(dstd::CStringView gz_file) {
-    return dstd::String(
-        dftracer::utils::trace::internal::determine_index_path(gz_file, ""));
+dstd::Path TestEnvironment::get_index_path(dstd::PathView gz_file) {
+    return dftracer::utils::trace::internal::determine_index_path(gz_file);
 }
 
-dstd::String TestEnvironment::create_dft_test_file(int event_count) {
+dstd::Path TestEnvironment::create_dft_test_file(int event_count) {
     static std::size_t file_counter = 0;
-    dstd::String file_path =
-        test_dir_ + "/dftu_trace_" + dstd::to_string(file_counter++) + ".trace";
+    dstd::Path file_path =
+        test_dir_ / (dstd::String("dftu_trace_") +
+                     dstd::to_string(file_counter++) + ".trace");
 
     dftu_utils_test::FileOut ofs(file_path);
     if (!ofs.is_open()) {
-        return "";
+        return {};
     }
 
     const char* io_names[] = {"pread", "pwrite", "read", "write",
@@ -317,13 +317,14 @@ dstd::String TestEnvironment::create_dft_test_file(int event_count) {
     return file_path;
 }
 
-dstd::String TestEnvironment::create_dft_multirun_gzip_file(
+dstd::Path TestEnvironment::create_dft_multirun_gzip_file(
     int run_count, std::uint64_t run_us, std::uint64_t gap_us) {
     static std::size_t multirun_counter = 0;
-    dstd::String plain_file = test_dir_ + "/dftu_multirun_" +
-                              dstd::to_string(multirun_counter++) + ".trace";
+    dstd::Path plain_file =
+        test_dir_ / (dstd::String("dftu_multirun_") +
+                     dstd::to_string(multirun_counter++) + ".trace");
     dftu_utils_test::FileOut ofs(plain_file);
-    if (!ofs.is_open()) return "";
+    if (!ofs.is_open()) return {};
 
     const std::uint64_t base = 1000000000ULL;
     ofs << "[\n";
@@ -352,27 +353,27 @@ dstd::String TestEnvironment::create_dft_multirun_gzip_file(
     ofs << "]\n";
     ofs.close();
 
-    dstd::String gz_file = plain_file + ".gz";
+    const dstd::Path gz_file(dstd::fmt<"{}.gz">(plain_file));
     if (!compress_file_to_gzip(plain_file, gz_file)) {
         (void)dstd::fs::remove(plain_file).has_value();
-        return "";
+        return {};
     }
     (void)dstd::fs::remove(plain_file).has_value();
     return gz_file;
 }
 
-dstd::String TestEnvironment::create_dft_test_gzip_file(int event_count) {
+dstd::Path TestEnvironment::create_dft_test_gzip_file(int event_count) {
     // First create a plain DFTracer trace file
-    dstd::String plain_file = create_dft_test_file(event_count);
+    const dstd::Path plain_file = create_dft_test_file(event_count);
     if (plain_file.empty()) {
-        return "";
+        return {};
     }
 
     // Compress to gzip
-    dstd::String gz_file = plain_file + ".gz";
+    const dstd::Path gz_file(dstd::fmt<"{}.gz">(plain_file));
     if (!compress_file_to_gzip(plain_file, gz_file)) {
         (void)dstd::fs::remove(plain_file).has_value();
-        return "";
+        return {};
     }
 
     // Remove the plain file after compression
@@ -388,7 +389,7 @@ void set_test_library_path(dstd::StringView binary) {
         return;
     }
     const dstd::PathView parent = resolved->view().parent();
-    const dstd::String libs = dstd::String((parent.parent() / "lib").str());
+    const dstd::Path libs = parent.parent() / "lib";
     ::setenv("LD_LIBRARY_PATH", libs.c_str(), 1);
 }
 
@@ -458,11 +459,10 @@ const char* test_environment_get_dir(test_environment_handle_t env) {
 
 char* test_make_unique_test_path(const char* name) {
     if (!name) return nullptr;
-    dstd::String path =
-        dstd::String(dftu_utils_test::make_unique_test_path(name).str());
-    char* result = static_cast<char*>(malloc(path.length() + 1));
+    dstd::Path path = dftu_utils_test::make_unique_test_path(name);
+    char* result = static_cast<char*>(malloc(path.str().length() + 1));
     if (result) {
-        std::memcpy(result, path.c_str(), path.length() + 1);
+        std::memcpy(result, path.c_str(), path.str().length() + 1);
     }
     return result;
 }
@@ -471,9 +471,9 @@ char* test_environment_create_dft_gzip_file(test_environment_handle_t env,
                                             int event_count) {
     if (!env) return nullptr;
     auto* cpp_env = reinterpret_cast<dftu_utils_test::TestEnvironment*>(env);
-    dstd::String gz_file = cpp_env->create_dft_test_gzip_file(event_count);
+    dstd::Path gz_file = cpp_env->create_dft_test_gzip_file(event_count);
     if (gz_file.empty()) return nullptr;
-    char* result = static_cast<char*>(malloc(gz_file.length() + 1));
+    char* result = static_cast<char*>(malloc(gz_file.str().size() + 1));
     if (result) strcpy(result, gz_file.c_str());
     return result;
 }
@@ -481,11 +481,11 @@ char* test_environment_create_dft_gzip_file(test_environment_handle_t env,
 char* test_environment_create_test_gzip_file(test_environment_handle_t env) {
     if (!env) return nullptr;
     auto* cpp_env = reinterpret_cast<dftu_utils_test::TestEnvironment*>(env);
-    dstd::String gz_file = cpp_env->create_test_gzip_file();
+    dstd::Path gz_file = cpp_env->create_test_gzip_file();
     if (gz_file.empty()) {
         return nullptr;
     }
-    char* result = static_cast<char*>(malloc(gz_file.length() + 1));
+    char* result = static_cast<char*>(malloc(gz_file.str().size() + 1));
     if (result) {
         strcpy(result, gz_file.c_str());
     }
@@ -496,8 +496,8 @@ char* test_environment_get_index_path(test_environment_handle_t env,
                                       const char* gz_file) {
     if (!env || !gz_file) return nullptr;
     auto* cpp_env = reinterpret_cast<dftu_utils_test::TestEnvironment*>(env);
-    dstd::String index_path = cpp_env->get_index_path(gz_file);
-    char* result = static_cast<char*>(malloc(index_path.length() + 1));
+    dstd::Path index_path = cpp_env->get_index_path(gz_file);
+    char* result = static_cast<char*>(malloc(index_path.str().length() + 1));
     if (result) {
         strcpy(result, index_path.c_str());
     }
@@ -512,15 +512,15 @@ char* test_environment_create_test_file_with_format(
     dftu_utils_test::Format cpp_format = dftu_utils_test::Format::Gzip;
 
     dftu_utils_test::TestEnvironment temp_env(100, cpp_format);
-    dstd::String file_path;
+    dstd::Path file_path;
 
-    file_path = cpp_env->create_test_gzip_file();
+    file_path = cpp_env->create_test_gzip_file().str();
 
     if (file_path.empty()) {
         return nullptr;
     }
 
-    char* result = static_cast<char*>(malloc(file_path.length() + 1));
+    char* result = static_cast<char*>(malloc(file_path.str().length() + 1));
     if (result) {
         strcpy(result, file_path.c_str());
     }

@@ -24,11 +24,12 @@
 // back through a snapshot.
 namespace dftu_utils_test {
 
+/// `paths` as the text inputs of an Indexer.
 inline dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> dstd_paths(
-    dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> paths) {
+    dftracer::utils::dstd::Span<const dftracer::utils::dstd::Path> paths) {
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> out;
     out.reserve(paths.size());
-    for (const auto& path : paths) out.emplace_back(path);
+    for (const auto& path : paths) out.emplace_back(path.str());
     return out;
 }
 
@@ -43,25 +44,25 @@ T index_take(
 }
 
 inline dftracer::utils::trace::index::Index open_test_index(
-    dftracer::utils::dstd::StringView index_path) {
+    dftracer::utils::dstd::PathView index_path) {
     return index_take(dftracer::utils::trace::index::Index::open(
         dftracer::utils::trace::index::normalize_index_root(index_path)));
 }
 
 inline dftracer::utils::trace::index::Snapshot index_snapshot(
-    dftracer::utils::dstd::StringView index_path) {
+    dftracer::utils::dstd::PathView index_path) {
     return index_take(open_test_index(index_path).snapshot());
 }
 
 inline dftracer::utils::dstd::String index_key(
-    dftracer::utils::dstd::StringView trace_path) {
+    dftracer::utils::dstd::PathView trace_path) {
     return dftracer::utils::fileio::get_logical_path(trace_path);
 }
 
 /// The file of `trace_path`, found under the key the indexer files it by.
 inline dftracer::utils::dstd::Optional<dftracer::utils::trace::index::FileRef>
 find_indexed_file(const dftracer::utils::trace::index::Snapshot& snapshot,
-                  dftracer::utils::dstd::StringView trace_path) {
+                  dftracer::utils::dstd::PathView trace_path) {
     const dftracer::utils::dstd::String key = index_key(trace_path);
     auto found = snapshot.file(dftracer::utils::dstd::StringView(key));
     if (!found) return dftracer::utils::dstd::nullopt;
@@ -70,7 +71,7 @@ find_indexed_file(const dftracer::utils::trace::index::Snapshot& snapshot,
 
 inline dftracer::utils::trace::index::FileRef require_indexed_file(
     const dftracer::utils::trace::index::Snapshot& snapshot,
-    dftracer::utils::dstd::StringView trace_path) {
+    dftracer::utils::dstd::PathView trace_path) {
     auto found = find_indexed_file(snapshot, trace_path);
     if (!found) {
         dftracer::utils::dstd::fatal("index test: the file is not indexed");
@@ -91,10 +92,10 @@ struct IndexRecord {
 /// Every live record of every namespace of the index at `index_path`, in
 /// namespace, scope and key order. `scope` joins the scope paths with NUL.
 inline dftracer::utils::dstd::Vector<IndexRecord> dump_index(
-    dftracer::utils::dstd::StringView index_path) {
+    dftracer::utils::dstd::PathView index_path) {
     auto store = index_take(dftracer::utils::store::Store::open(
-        dftracer::utils::trace::index::normalize_index_root(index_path) +
-        "/store"));
+        dftracer::utils::trace::index::normalize_index_root(index_path) /
+        "store"));
     auto snapshot = index_take(store.snapshot());
     auto declared = index_take(snapshot.namespaces());
     dftracer::utils::dstd::Vector<IndexRecord> out;
@@ -126,8 +127,8 @@ inline dftracer::utils::dstd::Vector<IndexRecord> dump_index(
 /// The members the index at `index_path` holds for `trace_path`.
 inline dftracer::utils::dstd::Vector<
     dftracer::utils::trace::index::gzip::GzipMemberRecord>
-indexed_members(dftracer::utils::dstd::StringView index_path,
-                dftracer::utils::dstd::StringView trace_path) {
+indexed_members(dftracer::utils::dstd::PathView index_path,
+                dftracer::utils::dstd::PathView trace_path) {
     const auto snapshot = index_snapshot(index_path);
     return index_take(dftracer::utils::trace::index::members(
         snapshot, require_indexed_file(snapshot, trace_path)));
@@ -164,7 +165,7 @@ inline dftracer::utils::trace::index::FileBuild register_test_file(
 /// Starts a rebuild of an indexed file, with the stat it was indexed with.
 inline dftracer::utils::trace::index::FileBuild rebuild_test_file(
     const dftracer::utils::trace::index::Index& index,
-    dftracer::utils::dstd::StringView trace_path) {
+    dftracer::utils::dstd::PathView trace_path) {
     const dftracer::utils::dstd::String key = index_key(trace_path);
     return index_take(dftracer::utils::trace::index::rebuild(
         index, dftracer::utils::dstd::StringView(key)));

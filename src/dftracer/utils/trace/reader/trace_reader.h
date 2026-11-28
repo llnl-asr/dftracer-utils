@@ -9,6 +9,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -35,8 +36,8 @@ struct JsonLine {
 
 /// File-level configuration for @ref TraceReader.
 struct TraceReaderConfig {
-    dstd::String file_path;  ///< Path to trace file (.pfw.gz or plain).
-    dstd::String index_dir;  ///< Directory containing `.dftindex` roots.
+    dstd::Path file_path;  ///< Path to trace file (.pfw.gz or plain).
+    dstd::Path index_dir;  ///< Directory containing `.dftindex` roots.
     std::size_t checkpoint_size =
         common::constants::indexer::DEFAULT_CHECKPOINT_SIZE;  ///< Checkpoint
                                                               ///< interval.
@@ -138,7 +139,7 @@ class TraceReader {
     bool has_index_ = false;
     /// The failure of the index probe at construction; every read gives it.
     dstd::Optional<dstd::Error> probe_error_;
-    dstd::String index_path_;
+    dstd::Path index_path_;
     common::ArchiveFormat format_ = common::ArchiveFormat::Unknown;
     std::size_t cached_max_bytes_ = 0;
     std::size_t cached_line_count_ = 0;

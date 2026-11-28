@@ -52,8 +52,9 @@ TEST_CASE("a plan keeps the plugin library loaded after the plugin unloads") {
 
     dstd::Optional<plugins::host::Plugins> loaded;
     {
-        auto built =
-            plugins::host::Plugins::Builder().add(LIFETIME_PLUGIN_PATH).build();
+        auto built = plugins::host::Plugins::Builder()
+                         .add(dstd::Path(LIFETIME_PLUGIN_PATH))
+                         .build();
         REQUIRE(built.has_value());
         loaded = std::move(built).value();
     }
@@ -97,8 +98,9 @@ TEST_CASE("an unloaded plugin with no plan left closes its library at once") {
     Marker marker;
     REQUIRE(marker.ok());
     {
-        auto built =
-            plugins::host::Plugins::Builder().add(LIFETIME_PLUGIN_PATH).build();
+        auto built = plugins::host::Plugins::Builder()
+                         .add(dstd::Path(LIFETIME_PLUGIN_PATH))
+                         .build();
         REQUIRE(built.has_value());
         CHECK(library_mapped());
     }
@@ -112,8 +114,9 @@ TEST_CASE("a plan keeps a plugin op and its library after the plugin unloads") {
 
     dstd::Optional<plugins::host::Plugins> loaded;
     {
-        auto built =
-            plugins::host::Plugins::Builder().add(LIFETIME_PLUGIN_PATH).build();
+        auto built = plugins::host::Plugins::Builder()
+                         .add(dstd::Path(LIFETIME_PLUGIN_PATH))
+                         .build();
         REQUIRE(built.has_value());
         loaded = std::move(built).value();
     }

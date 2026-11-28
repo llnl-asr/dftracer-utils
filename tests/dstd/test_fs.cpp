@@ -63,7 +63,7 @@ TEST_CASE("stat reports size, kind and mtime") {
     REQUIRE(sub.has_value());
     CHECK(sub->kind == dstd::fs::FileKind::Directory);
 
-    const dstd::String link = dir.file("link");
+    const dstd::Path link = dir.file("link");
     REQUIRE(::symlink("a.txt", link.c_str()) == 0);
     const auto via_lstat = dstd::fs::lstat(dstd::Path(link).view());
     REQUIRE(via_lstat.has_value());
@@ -174,7 +174,7 @@ TEST_CASE("remove_all counts what it removed and never follows a link") {
     dir.create_file("root/b.txt", "x");
     dir.create_file("root/sub/nested/c.txt", "x");
     dir.create_file("keep/d.txt", "x");
-    const dstd::String link = dir.file("root/link");
+    const dstd::Path link = dir.file("root/link");
     REQUIRE(::symlink(dir.file("keep").c_str(), link.c_str()) == 0);
 
     const auto removed = dstd::fs::remove_all(in(dir, "root").view());
@@ -326,13 +326,13 @@ TEST_CASE("walk is depth first and visits a parent before its children") {
     dir.create_file("root/sub/b.txt", "x");
     dir.create_file("root/sub/nested/c.txt", "x");
 
-    dstd::Vector<dstd::String> visited;
-    dstd::Map<dstd::String, dstd::fs::FileKind> kinds;
+    dstd::Vector<dstd::Path> visited;
+    dstd::Map<dstd::Path, dstd::fs::FileKind> kinds;
     const auto walked =
         dstd::fs::walk(in(dir, "root").view(),
                        [&](dstd::PathView path, dstd::fs::FileKind kind) {
                            visited.emplace_back(path.str());
-                           kinds[dstd::String(path.str())] = kind;
+                           kinds[dstd::Path(path)] = kind;
                            return dstd::fs::WalkAction::Continue;
                        });
     REQUIRE(walked.has_value());
@@ -340,16 +340,16 @@ TEST_CASE("walk is depth first and visits a parent before its children") {
     CHECK(visited.size() == 6);
     REQUIRE_FALSE(visited.empty());
     CHECK(visited.front() == dir.file("root"));
-    CHECK(dstd::Set<dstd::String>(visited.begin(), visited.end()).size() == 6);
+    CHECK(dstd::Set<dstd::Path>(visited.begin(), visited.end()).size() == 6);
     CHECK(kinds[dir.file("root/sub/nested/c.txt")] == dstd::fs::FileKind::File);
     CHECK(kinds[dir.file("root/sub")] == dstd::fs::FileKind::Directory);
 
-    dstd::Map<dstd::String, std::size_t> position;
+    dstd::Map<dstd::Path, std::size_t> position;
     for (std::size_t at = 0; at < visited.size(); ++at) {
         position[visited[at]] = at;
     }
-    for (const dstd::String& path : visited) {
-        const dstd::String parent(dstd::PathView(path).parent().str());
+    for (const dstd::Path& path : visited) {
+        const dstd::Path parent(path.view().parent());
         if (position.count(parent) != 0) {
             CHECK(position[parent] < position[path]);
         }
@@ -438,11 +438,10 @@ TEST_CASE("absolute and canonical") {
     dir.create_file("target.txt", "x");
     REQUIRE(::symlink("target.txt", dir.file("link.txt").c_str()) == 0);
 
-    const dstd::String expected =
-        dstd::fmt<"{}/child">(dstd::fs::current_path().value().str());
+    const dstd::Path expected = dstd::fs::current_path().value() / "child";
     const auto relative_to_cwd = dstd::fs::absolute(dstd::PathView("child"));
     REQUIRE(relative_to_cwd.has_value());
-    CHECK(relative_to_cwd->str() == expected);
+    CHECK(relative_to_cwd->str() == expected.str());
 
     const auto absolute_path = dstd::fs::absolute(in(dir, "target.txt").view());
     REQUIRE(absolute_path.has_value());
@@ -455,7 +454,7 @@ TEST_CASE("absolute and canonical") {
 
     const auto dot = dstd::fs::canonical(in(dir, ".").view());
     REQUIRE(dot.has_value());
-    CHECK(dot->str() == dstd::fs::canonical(dir.str()).value().str());
+    CHECK(dot->str() == dstd::fs::canonical(dir.path()).value().str());
 
     const auto missing = dstd::fs::canonical(in(dir, "nope").view());
     REQUIRE_FALSE(missing.has_value());
@@ -473,7 +472,7 @@ TEST_CASE("space and temp_directory") {
 
     const dstd::Path temp = dstd::fs::temp_directory();
     CHECK_FALSE(temp.empty());
-    CHECK(dstd::PathView(temp).is_absolute());
+    CHECK(temp.view().is_absolute());
     CHECK(dstd::fs::exists(temp.view()).value());
     if (const auto given = common::Env::get("TMPDIR")) {
         CHECK(temp.str() == *given);
@@ -604,9 +603,10 @@ TEST_CASE("a failed copy leaves no target this call created") {
 
 TEST_CASE("walk and remove_all hold one descriptor per level") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_deep");
-    dstd::String relative = "root";
-    for (int level = 0; level < 200; ++level) relative += "/d";
-    REQUIRE(dstd::fs::create_directories(in(dir, relative).view()).has_value());
+    dstd::Path relative("root");
+    for (int level = 0; level < 200; ++level) relative /= "d";
+    REQUIRE(dstd::fs::create_directories(in(dir, relative.str()).view())
+                .has_value());
 
     struct rlimit saved;
     if (::getrlimit(RLIMIT_NOFILE, &saved) != 0) return;
@@ -663,31 +663,30 @@ TEST_CASE(
     dftu_utils_test::ScopedTestDir dir("dstd_fs_weak");
     dir.create_dir("real");
     REQUIRE(::symlink("real", dir.file("link").c_str()) == 0);
-    const dstd::String base =
-        dstd::String(dstd::fs::canonical(dir.str()).value().str());
+    const dstd::Path base = dstd::fs::canonical(dir.path()).value();
 
     const auto existing = dstd::fs::weakly_canonical(in(dir, "link").view());
     REQUIRE(existing.has_value());
-    CHECK(existing->str() == dstd::fmt<"{}/real">(base));
+    CHECK(existing->str() == (base / "real").str());
 
     const auto partial = dstd::fs::weakly_canonical(in(dir, "link/a/b").view());
     REQUIRE(partial.has_value());
-    CHECK(partial->str() == dstd::fmt<"{}/real/a/b">(base));
+    CHECK(partial->str() == (base / "real" / "a" / "b").str());
 
     const auto dotdot =
         dstd::fs::weakly_canonical(in(dir, "link/a/../b").view());
     REQUIRE(dotdot.has_value());
-    CHECK(dotdot->str() == dstd::fmt<"{}/real/b">(base));
+    CHECK(dotdot->str() == (base / "real" / "b").str());
 
     const auto trailing = dstd::fs::weakly_canonical(in(dir, "link/a/").view());
     REQUIRE(trailing.has_value());
-    CHECK(trailing->str() == dstd::fmt<"{}/real/a">(base));
+    CHECK(trailing->str() == (base / "real" / "a").str());
 
     const auto relative =
         dstd::fs::weakly_canonical(dstd::PathView("no_such_dir/x"));
     REQUIRE(relative.has_value());
-    CHECK(relative->str() == dstd::fmt<"{}/no_such_dir/x">(
-                                 dstd::fs::canonical(".").value().str()));
+    CHECK(relative->str() ==
+          (dstd::fs::canonical(".").value() / "no_such_dir" / "x").str());
 
     const auto empty = dstd::fs::weakly_canonical(dstd::PathView());
     REQUIRE(empty.has_value());
@@ -770,11 +769,11 @@ TEST_CASE("read_file returns the whole file") {
 TEST_CASE("absolute only joins the current directory") {
     char cwd[4096];
     REQUIRE(::getcwd(cwd, sizeof cwd) != nullptr);
-    const dstd::String base(cwd);
+    const dstd::Path base(cwd);
 
     const auto dotted = dstd::fs::absolute(dstd::PathView("a/../b"));
     REQUIRE(dotted.has_value());
-    CHECK(dotted->str() == dstd::fmt<"{}/a/../b">(base));
+    CHECK(dotted->str() == (base / "a" / ".." / "b").str());
 
     const auto trailing = dstd::fs::absolute(dstd::PathView("x/"));
     REQUIRE(trailing.has_value());
@@ -886,7 +885,7 @@ TEST_CASE("current_path names the working directory") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_current_path");
     const auto resolved = dstd::fs::canonical(in(dir, ".").view());
     REQUIRE(resolved.has_value());
-    REQUIRE(::chdir(dir.str().c_str()) == 0);
+    REQUIRE(::chdir(dir.path().c_str()) == 0);
     const auto moved = dstd::fs::current_path();
     REQUIRE(::chdir(base.c_str()) == 0);
     REQUIRE(moved.has_value());

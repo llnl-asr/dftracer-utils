@@ -618,7 +618,9 @@ def test_a_zone_file_in_the_given_directory_is_found(tmp_path):
 
     folder = tmp_path / "zones"
     folder.mkdir()
-    shutil.copy(next(iter(tzdata.__path__)) + "/zoneinfo/Europe/Paris", folder / "MyParis")
+    shutil.copy(
+        os.path.join(next(iter(tzdata.__path__)), "zoneinfo", "Europe", "Paris"), folder / "MyParis"
+    )
     naive = Series.from_pandas(pd.Series(pd.to_datetime(["2024-07-01 12:00"])).dt.as_unit("us"))
     ext._tz_set_search_path(str(folder))
     try:
@@ -640,7 +642,9 @@ def test_the_search_path_is_split_at_the_platform_separator(tmp_path):
     empty, held = tmp_path / "empty", tmp_path / "held"
     empty.mkdir()
     held.mkdir()
-    shutil.copy(next(iter(tzdata.__path__)) + "/zoneinfo/Asia/Tokyo", held / "MyTokyo")
+    shutil.copy(
+        os.path.join(next(iter(tzdata.__path__)), "zoneinfo", "Asia", "Tokyo"), held / "MyTokyo"
+    )
     naive = Series.from_pandas(pd.Series(pd.to_datetime(["2024-07-01 12:00"])).dt.as_unit("us"))
     ext._tz_set_search_path(os.pathsep.join([str(empty), str(held)]))
     try:

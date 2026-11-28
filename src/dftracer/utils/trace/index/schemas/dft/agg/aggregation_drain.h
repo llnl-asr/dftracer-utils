@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_TRACE_INDEX_SCHEMAS_DFT_AGG_AGGREGATION_DRAIN_H
 #define DFTRACER_UTILS_TRACE_INDEX_SCHEMAS_DFT_AGG_AGGREGATION_DRAIN_H
 
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -17,7 +18,7 @@ namespace dftracer::utils::trace::index::schemas::dft::agg {
 /// The out-of-band outputs of an AggregationFold per file. The partials and
 /// column blocks go through AggregationFold::write.
 struct AggFoldOutput {
-    dstd::String file_path;
+    dstd::Path file_path;
     std::uint64_t min_time_bucket = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t max_time_bucket = 0;
     std::size_t events_processed = 0;

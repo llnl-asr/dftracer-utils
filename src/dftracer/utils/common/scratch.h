@@ -70,7 +70,7 @@ class ScratchSession {
 /// times $DFTRACER_UTILS_INDEX_SIZE_FACTOR, or nullopt when no scratch mount
 /// has room. The caller publishes the store it builds there with publish_path.
 dstd::Optional<ScratchSession> staged_build_scratch(
-    dstd::Span<const dstd::String> files);
+    dstd::Span<const dstd::Path> files);
 
 /// Move `src` (a directory or file built on scratch) to `dst`, replacing any
 /// existing `dst`. Renames when both live on one filesystem, else recursively

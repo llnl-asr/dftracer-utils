@@ -34,7 +34,7 @@ const char* OPS[] = {"read", "write", "open", "close"};
 
 // Generic NDJSON over small gzip members: `op` is constant for runs of 400
 // records, so chunks hold disjoint ops; `io.off` grows with the record.
-dstd::String write_ndjson(dstd::CStringView dir, int records) {
+dstd::Path write_ndjson(dstd::PathView dir, int records) {
     dstd::String out;
     for (int i = 0; i < records; ++i)
         dstd::fmt_append<
@@ -46,10 +46,10 @@ dstd::String write_ndjson(dstd::CStringView dir, int records) {
                                                      8 * 1024);
 }
 
-trace::index::IndexerOptions options(dstd::CStringView dir,
+trace::index::IndexerOptions options(dstd::PathView dir,
                                      dstd::String schema = "") {
     trace::index::IndexerOptions o;
-    o.index_dir = dir;
+    o.index_dir = dstd::Path(dir);
     o.schema = std::move(schema);
     return o;
 }
@@ -111,9 +111,9 @@ TEST_SUITE("Schemas") {
     TEST_CASE("generic NDJSON is indexed and pruned by path") {
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = write_ndjson(env.dir(), 4000);
-        const auto dir = env.dir() + "/idx";
+        const auto dir = env.dir() / "idx";
         auto ix = dftu_utils_test::ok(trace::index::Indexer::open(
-            {dstd::String(dstd::StringView(trace))}, options(dir)));
+            {dstd::String(trace.str())}, options(dir)));
         CHECK(dftu_utils_test::ok(ix.build()).indexed == 1);
         const auto files = dftu_utils_test::ok(ix.files());
         REQUIRE(files.size() == 1);
@@ -167,34 +167,31 @@ TEST_SUITE("Schemas") {
     TEST_CASE("a forced schema rebuilds a file indexed under another") {
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = env.create_dft_test_gzip_file(200);
-        const auto dir = env.dir() + "/idx";
+        const auto dir = env.dir() / "idx";
         dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                trace::index::Indexer::open(
-                    {dstd::String(dstd::StringView(trace))}, options(dir)))
+            dftu_utils_test::ok(trace::index::Indexer::open(
+                                    {dstd::String(trace.str())}, options(dir)))
                 .build());
-        CHECK(
-            dftu_utils_test::ok(
-                dftu_utils_test::ok(
-                    trace::index::Indexer::open(
-                        {dstd::String(dstd::StringView(trace))}, options(dir)))
-                    .files())[0]
-                .schema == "dftracer");
+        CHECK(dftu_utils_test::ok(
+                  dftu_utils_test::ok(
+                      trace::index::Indexer::open({dstd::String(trace.str())},
+                                                  options(dir)))
+                      .files())[0]
+                  .schema == "dftracer");
         auto forced = dftu_utils_test::ok(trace::index::Indexer::open(
-            {dstd::String(dstd::StringView(trace))}, options(dir, "generic")));
+            {dstd::String(trace.str())}, options(dir, "generic")));
         CHECK(dftu_utils_test::ok(forced.status()).needs_work.size() == 1);
         CHECK(dftu_utils_test::ok(forced.build()).indexed == 1);
         CHECK(dftu_utils_test::ok(forced.files())[0].schema == "generic");
         // Detection accepts the recorded schema rather than rebuilding.
-        CHECK(
-            dftu_utils_test::ok(
-                dftu_utils_test::ok(
-                    trace::index::Indexer::open(
-                        {dstd::String(dstd::StringView(trace))}, options(dir)))
-                    .status())
-                .needs_work.empty());
+        CHECK(dftu_utils_test::ok(
+                  dftu_utils_test::ok(
+                      trace::index::Indexer::open({dstd::String(trace.str())},
+                                                  options(dir)))
+                      .status())
+                  .needs_work.empty());
         dftu_utils_test::expect_error(
-            trace::index::Indexer::open({dstd::String(dstd::StringView(trace))},
+            trace::index::Indexer::open({dstd::String(trace.str())},
                                         options(dir, "nope")),
             common::ErrorCode::InvalidArgument);
     }

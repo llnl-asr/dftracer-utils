@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -112,7 +113,7 @@ dstd::Vector<dstd::Vector<double>> flatten_per_rank(
 }  // namespace
 
 dstd::Result<AggregatedTraces> load_aggregated_traces(
-    dstd::StringView index_path, dstd::Span<const dstd::String> files,
+    dstd::PathView index_path, dstd::Span<const dstd::Path> files,
     const trace::index::schemas::dft::agg::AggregationConfig& config,
     const TraceLoaderOptions& options) {
     AggregatedTraces out;
@@ -123,7 +124,7 @@ dstd::Result<AggregatedTraces> load_aggregated_traces(
         &options.item};
     trace::AggQuery query;
     trace::AggQuerySource source;
-    source.index_path = dstd::String(index_path);
+    source.index_path = dstd::Path(index_path);
     source.files.assign(files.begin(), files.end());
     query.sources.push_back(std::move(source));
     query.config = config;

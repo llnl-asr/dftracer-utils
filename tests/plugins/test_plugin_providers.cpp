@@ -31,7 +31,7 @@ namespace {
 
 dstd::Optional<plugins::host::Plugins> load_fixture() {
     auto result = plugins::host::Plugins::Builder()
-                      .add(PROVIDER_FIXTURE_PLUGIN_PATH)
+                      .add(dstd::Path(PROVIDER_FIXTURE_PLUGIN_PATH))
                       .build();
     REQUIRE(result.has_value());
     return std::move(result).value();

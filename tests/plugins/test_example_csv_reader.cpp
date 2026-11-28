@@ -25,7 +25,7 @@ namespace {
 
 dstd::Result<plugins::host::Plugins> load() {
     return plugins::host::Plugins::Builder()
-        .add(CSV_READER_PLUGIN_PATH)
+        .add(dstd::Path(CSV_READER_PLUGIN_PATH))
         .build();
 }
 

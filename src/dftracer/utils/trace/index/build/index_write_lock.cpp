@@ -2,6 +2,7 @@
 #include <dftracer/utils/coro/async_mutex.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
@@ -32,7 +33,7 @@ IndexLocks& locks() {
 
 }  // namespace
 
-dstd::String index_write_key(dstd::StringView index_path) {
+dstd::String index_write_key(dstd::PathView index_path) {
     return dstd::String(
         store::directory_key(trace::index::store_dir(index_path)).str());
 }

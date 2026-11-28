@@ -80,7 +80,9 @@ class TestDaskIntegration:
             # Create multiple test files
             gz_files = []
             for i in range(3):
-                gz_file = env.create_test_gzip_file(f"file_{i}/test_{i}.pfw.gz", bytes_per_line=512)
+                gz_file = env.create_test_gzip_file(
+                    os.path.join(f"file_{i}", f"test_{i}.pfw.gz"), bytes_per_line=512
+                )
                 gz_files.append(gz_file)
 
             def create_and_build_indexer(gz_file):
@@ -192,7 +194,9 @@ class TestDistributedIndex:
         from dftracer.utils.dask import distributed_index
 
         with Environment(lines=100) as env:
-            files = [env.create_test_gzip_file(f"g{k}/t{k}.pfw.gz") for k in range(4)]
+            files = [
+                env.create_test_gzip_file(os.path.join(f"g{k}", f"t{k}.pfw.gz")) for k in range(4)
+            ]
             index_path = determine_index_path(files[0], env.temp_dir)
             result = distributed_index(files=files, index_dir=index_path)
 
@@ -207,7 +211,9 @@ class TestDistributedIndex:
         from dftracer.utils.dftracer_utils_ext import Index
 
         with Environment(lines=100) as env:
-            files = [env.create_test_gzip_file(f"f{k}/t{k}.pfw.gz") for k in range(4)]
+            files = [
+                env.create_test_gzip_file(os.path.join(f"f{k}", f"t{k}.pfw.gz")) for k in range(4)
+            ]
             index_path = determine_index_path(files[0], env.temp_dir)
 
             cluster = LocalCluster(processes=True, n_workers=2, threads_per_worker=1)
@@ -241,7 +247,9 @@ class TestDistributedWriteTrace:
         from dftracer.utils.dask import distributed_write_trace
 
         with Environment(lines=200) as env:
-            files = [env.create_test_gzip_file(f"f{k}/t{k}.pfw.gz") for k in range(3)]
+            files = [
+                env.create_test_gzip_file(os.path.join(f"f{k}", f"t{k}.pfw.gz")) for k in range(3)
+            ]
             with dftu_utils.index.Indexer(files=files, index_dir=env.temp_dir) as ix:
                 ix.ensure()
 
@@ -272,7 +280,7 @@ class TestDaskTraceViewer:
     """Distributed TraceViewer: collect via partials, cursor pages, write."""
 
     def _cluster_files(self, env):
-        files = [env.create_test_gzip_file(f"f{k}/t{k}.pfw.gz") for k in range(4)]
+        files = [env.create_test_gzip_file(os.path.join(f"f{k}", f"t{k}.pfw.gz")) for k in range(4)]
         with dftu_utils.index.Indexer(files=files, index_dir=env.temp_dir) as ix:
             ix.ensure()
         return files
@@ -582,7 +590,9 @@ class TestIndexRecordFutures:
         from dftracer.utils.dask import DaskTraceViewer, ProgressAggregator
 
         with Environment(lines=300) as env:
-            files = [env.create_test_gzip_file(f"f{k}/t{k}.pfw.gz") for k in range(3)]
+            files = [
+                env.create_test_gzip_file(os.path.join(f"f{k}", f"t{k}.pfw.gz")) for k in range(3)
+            ]
             with dftu_utils.index.Indexer(
                 files=files,
                 index_dir=env.temp_dir,

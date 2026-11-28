@@ -9,7 +9,6 @@ an Arrow table [k0:int64, k1:string, value:int64] whose value column sums to the
 event count.
 """
 
-import builtins
 import gzip
 
 import pytest
@@ -18,19 +17,30 @@ from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 
 from .jit_common import (
-    HAS_CXX,
+    DUR_EVENTS,
+    SEQ_EVENTS,
+    STD_PIDS,
+    check_count_dur,
     kv_of,
+    min_max_by_pid,
+    pairs_of,
+    requires_cxx,
+    run_edges,
+    run_plugin,
     sets_of,
+    string_lists_by_pid,
     trace_dir,
+    value_table,
     write_dur_trace,
     write_homog_trace,
+    write_seq_trace,
     write_trace,
 )
 
 pa = pytest.importorskip("pyarrow")
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_plan_duql_narrows_scan(tmp_path):
     posix_dir = tmp_path / "posix"
     stdio_dir = tmp_path / "stdio"
@@ -86,7 +96,7 @@ def _write_mixed_trace(path: str, n: int, cats) -> None:
             )
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_string_literal_guard_counts_matching():
     @jit.plugin
     class OnlyPosix:
@@ -109,7 +119,7 @@ def test_jit_string_literal_guard_counts_matching():
     assert int(val.sum()) == expected
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_string_literal_ne_guard():
     @jit.plugin
     class NotPosix:
@@ -158,7 +168,7 @@ def test_jit_rejects_string_literal_on_numeric_field():
                     self.hits[(e.pid,)] += 1
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_name_edges_matches_handwritten():
     @jit.plugin
     class NameEdges:
@@ -170,11 +180,7 @@ def test_jit_name_edges_matches_handwritten():
                 self.edges[(e.pid, e.name)] += 1
 
     n = 60
-    pids = [1, 2]
-    files = ["fileA", "fileB", "fileC"]
-    d = trace_dir(write_trace, n, pids, files)
-    plugins = Plugins([NameEdges])
-    run = plugins.run(d)
+    run = run_edges(NameEdges, n)
 
     assert "edges" in run.results
     tbl = pa.table(run.results["edges"])
@@ -188,7 +194,7 @@ def test_jit_name_edges_matches_handwritten():
     assert int(val.sum()) == n
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_wide_edges_matches_handwritten():
     @jit.plugin
     class WideEdges:
@@ -201,11 +207,7 @@ def test_jit_wide_edges_matches_handwritten():
                 self.edges[(e.pid, e.name)][1] += e.dur
 
     n = 60
-    pids = [1, 2]
-    files = ["fileA", "fileB", "fileC"]
-    d = trace_dir(write_trace, n, pids, files)
-    plugins = Plugins([WideEdges])
-    run = plugins.run(d)
+    run = run_edges(WideEdges, n)
 
     assert "edges" in run.results
     tbl = pa.table(run.results["edges"])
@@ -221,14 +223,18 @@ def test_jit_wide_edges_matches_handwritten():
     assert float(v1.sum()) == float(sum(10 + i for i in range(n)))
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+def _count_dur_edges():
+    return jit.map(
+        key=(jit.i64, jit.str_),
+        value=dict(count=jit.count(), dur=jit.sum()),
+    )
+
+
+@requires_cxx
 def test_jit_dict_value_names_columns():
     @jit.plugin
     class Wide:
-        edges = jit.map(
-            key=(jit.i64, jit.str_),
-            value=dict(count=jit.count(), dur=jit.sum()),
-        )
+        edges = _count_dur_edges()
 
         @jit.each_event
         def step(self, e):
@@ -237,30 +243,18 @@ def test_jit_dict_value_names_columns():
                 self.edges[(e.pid, e.name)].dur += e.dur
 
     n = 60
-    pids = [1, 2]
-    files = ["fileA", "fileB", "fileC"]
-    d = trace_dir(write_trace, n, pids, files)
-    plugins = Plugins([Wide])
-    run = plugins.run(d)
+    run = run_edges(Wide, n)
 
-    tbl = pa.table(run.results["edges"])
-    assert tbl.column_names == ["k0", "k1", "count", "dur"]
+    tbl = check_count_dur(run, n)
     assert pa.types.is_int64(tbl.schema.field("count").type)
     assert pa.types.is_float64(tbl.schema.field("dur").type)
-    assert int(tbl.column("count").to_numpy(zero_copy_only=False).sum()) == n
-    assert float(tbl.column("dur").to_numpy(zero_copy_only=False).sum()) == float(
-        sum(10 + i for i in range(n))
-    )
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_dict_value_positional_and_named():
     @jit.plugin
     class Wide:
-        edges = jit.map(
-            key=(jit.i64, jit.str_),
-            value=dict(count=jit.count(), dur=jit.sum()),
-        )
+        edges = _count_dur_edges()
 
         @jit.each_event
         def step(self, e):
@@ -269,21 +263,12 @@ def test_jit_dict_value_positional_and_named():
                 self.edges[(e.pid, e.name)].dur += e.dur
 
     n = 60
-    pids = [1, 2]
-    files = ["fileA", "fileB", "fileC"]
-    d = trace_dir(write_trace, n, pids, files)
-    plugins = Plugins([Wide])
-    run = plugins.run(d)
+    run = run_edges(Wide, n)
 
-    tbl = pa.table(run.results["edges"])
-    assert tbl.column_names == ["k0", "k1", "count", "dur"]
-    assert int(tbl.column("count").to_numpy(zero_copy_only=False).sum()) == n
-    assert float(tbl.column("dur").to_numpy(zero_copy_only=False).sum()) == float(
-        sum(10 + i for i in range(n))
-    )
+    check_count_dur(run, n)
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_record_value_form():
     @jit.record
     class Stats:
@@ -301,18 +286,9 @@ def test_jit_record_value_form():
                 self.edges[(e.pid, e.name)].dur += e.dur
 
     n = 60
-    pids = [1, 2]
-    files = ["fileA", "fileB", "fileC"]
-    d = trace_dir(write_trace, n, pids, files)
-    plugins = Plugins([Wide])
-    run = plugins.run(d)
+    run = run_edges(Wide, n)
 
-    tbl = pa.table(run.results["edges"])
-    assert tbl.column_names == ["k0", "k1", "count", "dur"]
-    assert int(tbl.column("count").to_numpy(zero_copy_only=False).sum()) == n
-    assert float(tbl.column("dur").to_numpy(zero_copy_only=False).sum()) == float(
-        sum(10 + i for i in range(n))
-    )
+    check_count_dur(run, n)
 
 
 def test_jit_rejects_unknown_named_component():
@@ -327,7 +303,7 @@ def test_jit_rejects_unknown_named_component():
                 self.edges[(e.pid,)].nope += 1
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_single_sum_map():
     @jit.plugin
     class DurSum:
@@ -338,20 +314,14 @@ def test_jit_single_sum_map():
             self.tot[(e.pid,)] += e.dur
 
     n = 60
-    pids = [1, 2]
-    files = ["fileA", "fileB", "fileC"]
-    d = trace_dir(write_trace, n, pids, files)
-    plugins = Plugins([DurSum])
-    run = plugins.run(d)
+    run = run_edges(DurSum, n)
 
-    tbl = pa.table(run.results["tot"])
-    assert tbl.column_names == ["k0", "value"]
-    assert pa.types.is_float64(tbl.schema.field("value").type)
+    tbl = value_table(run, "tot", "float64")
     val = tbl.column("value").to_numpy(zero_copy_only=False)
     assert float(val.sum()) == float(sum(10 + i for i in range(n)))
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_arithmetic_doubles_sum():
     @jit.plugin
     class DurSumX2:
@@ -362,17 +332,13 @@ def test_jit_arithmetic_doubles_sum():
             self.tot[(e.pid,)] += e.dur * 2
 
     n = 60
-    pids = [1, 2]
-    files = ["fileA", "fileB", "fileC"]
-    d = trace_dir(write_trace, n, pids, files)
-    plugins = Plugins([DurSumX2])
-    run = plugins.run(d)
+    run = run_edges(DurSumX2, n)
 
     val = pa.table(run.results["tot"]).column("value").to_numpy(zero_copy_only=False)
     assert float(val.sum()) == float(2 * sum(10 + i for i in range(n)))
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_primitive_ilog2_buckets_duration():
     @jit.plugin
     class DurHist:
@@ -383,12 +349,10 @@ def test_jit_primitive_ilog2_buckets_duration():
             self.hist[(jit.ilog2(e.dur),)] += 1
 
     n = 60
-    d = trace_dir(write_trace, n, [1, 2], ["fileA", "fileB"])
-    plugins = Plugins([DurHist])
-    run = plugins.run(d)
+    run = run_plugin(DurHist, write_trace, n, [1, 2], ["fileA", "fileB"])
 
     tbl = pa.table(run.results["hist"])
-    got = dict(zip(tbl.column("k0").to_pylist(), tbl.column("value").to_pylist()))
+    got = pairs_of(tbl)
 
     expected: dict = {}
     for i in range(n):
@@ -397,7 +361,7 @@ def test_jit_primitive_ilog2_buckets_duration():
     assert got == expected
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_float_primitives_sum():
     @jit.plugin
     class SqrtSum:
@@ -408,9 +372,7 @@ def test_jit_float_primitives_sum():
             self.tot[(0,)] += jit.sqrt(jit.log2(jit.fma(e.dur, 1.0, 0.0)))
 
     n = 60
-    d = trace_dir(write_trace, n, [1, 2], ["fileA", "fileB"])
-    plugins = Plugins([SqrtSum])
-    run = plugins.run(d)
+    run = run_plugin(SqrtSum, write_trace, n, [1, 2], ["fileA", "fileB"])
 
     val = pa.table(run.results["tot"]).column("value").to_numpy(zero_copy_only=False)
     import math
@@ -426,18 +388,19 @@ def test_jit_primitive_marker_not_callable_in_python():
         jit.sqrt(2.0)
 
 
+@jit.plugin
+class Buckets:
+    n = jit.map(key=(jit.i64,), value=jit.count())
+    tot = jit.map(key=(jit.i64,), value=jit.sum())
+
+    @jit.each_event
+    def step(self, e):
+        self.n[(jit.ilog2(e.dur),)] += 1
+        self.tot[(jit.ilog2(e.dur),)] += e.dur
+
+
 def test_jit_cse_hoists_repeated_subexpression():
-    @jit.plugin
-    class Hoist:
-        a = jit.map(key=(jit.i64,), value=jit.count())
-        b = jit.map(key=(jit.i64,), value=jit.sum())
-
-        @jit.each_event
-        def step(self, e):
-            self.a[(jit.ilog2(e.dur),)] += 1
-            self.b[(jit.ilog2(e.dur),)] += e.dur
-
-    src = Hoist._jit_plugin.source
+    src = Buckets._jit_plugin.source
     # ilog2(e.dur) is used by both maps, so it is computed once into a local.
     assert src.count("dftu_ilog2_u64(") == 1
     assert "_cse0" in src
@@ -559,29 +522,12 @@ def test_jit_cse_stays_inside_a_guard():
     assert cse > guard
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_cse_result_matches_unfused():
-    @jit.plugin
-    class Buckets:
-        n = jit.map(key=(jit.i64,), value=jit.count())
-        tot = jit.map(key=(jit.i64,), value=jit.sum())
-
-        @jit.each_event
-        def step(self, e):
-            self.n[(jit.ilog2(e.dur),)] += 1
-            self.tot[(jit.ilog2(e.dur),)] += e.dur
-
     n = 60
-    d = trace_dir(write_trace, n, [1, 2], ["fileA"])
-    plugins = Plugins([Buckets])
-    run = plugins.run(d)
+    run = run_plugin(Buckets, write_trace, n, [1, 2], ["fileA"])
 
-    counts = dict(
-        zip(
-            pa.table(run.results["n"]).column("k0").to_pylist(),
-            pa.table(run.results["n"]).column("value").to_pylist(),
-        )
-    )
+    counts = pairs_of(pa.table(run.results["n"]))
     exp: dict = {}
     for i in range(n):
         b = (10 + i).bit_length() - 1
@@ -629,7 +575,7 @@ def test_jit_different_keys_stay_separate():
     assert "_k0_by_tid[_r] = (int64_t)(dftu_jit_u64(&_col_tid, i));" in b
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_same_key_maps_match_separately_computed():
     @jit.plugin
     class Stats:
@@ -642,23 +588,11 @@ def test_jit_same_key_maps_match_separately_computed():
             self.tot[(e.pid,)] += e.dur
 
     m = 60
-    d = trace_dir(write_trace, m, [1, 2], ["fileA"])
-    plugins = Plugins([Stats])
-    run = plugins.run(d)
+    run = run_plugin(Stats, write_trace, m, [1, 2], ["fileA"])
 
     # Two same-key maps surface as the two separate declared tables.
-    ncount = dict(
-        zip(
-            pa.table(run.results["n"]).column("k0").to_pylist(),
-            pa.table(run.results["n"]).column("value").to_pylist(),
-        )
-    )
-    tot = dict(
-        zip(
-            pa.table(run.results["tot"]).column("k0").to_pylist(),
-            pa.table(run.results["tot"]).column("value").to_pylist(),
-        )
-    )
+    ncount = pairs_of(pa.table(run.results["n"]))
+    tot = pairs_of(pa.table(run.results["tot"]))
     assert sum(ncount.values()) == m
     assert sum(tot.values()) == sum(10 + i for i in range(m))
 
@@ -677,7 +611,7 @@ def test_jit_rejects_out_of_range_integer_literal():
                 self.m[(18446744073709551616,)] += 1
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_accepts_large_in_range_literal():
     # 1099511627776 == 2**40 fits in 64 bits and routes as an ordinary key.
     @jit.plugin
@@ -689,15 +623,13 @@ def test_jit_accepts_large_in_range_literal():
             self.m[(1099511627776,)] += 1
 
     n = 5
-    d = trace_dir(write_trace, n, [1], ["fileA"])
-    plugins = Plugins([BigKey])
-    run = plugins.run(d)
+    run = run_plugin(BigKey, write_trace, n, [1], ["fileA"])
     tbl = pa.table(run.results["m"])
     assert tbl.column("k0").to_pylist() == [1099511627776]
     assert int(tbl.column("value")[0].as_py()) == n
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_raw_body_reproduces_name_edges():
     @jit.plugin
     class RawEdges:
@@ -714,11 +646,7 @@ def test_jit_raw_body_reproduces_name_edges():
             """
 
     n = 60
-    pids = [1, 2]
-    files = ["fileA", "fileB", "fileC"]
-    d = trace_dir(write_trace, n, pids, files)
-    plugins = Plugins([RawEdges])
-    run = plugins.run(d)
+    run = run_edges(RawEdges, n)
 
     tbl = pa.table(run.results["edges"])
     assert tbl.column_names == ["k0", "k1", "value"]
@@ -750,7 +678,7 @@ def test_jit_non_raw_return_still_rejects():
                 return "_v0_edges[_n_edges++] = 1;"
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_quantiles_per_key(tmp_path):
     @jit.plugin
     class Lat:
@@ -792,7 +720,7 @@ def test_jit_quantiles_rejected_as_product_component():
                 self.m[(e.pid,)].observe(e.dur)
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_distinct_count_per_key():
     @jit.plugin
     class OutDeg:
@@ -804,21 +732,15 @@ def test_jit_distinct_count_per_key():
                 self.outdeg[(e.pid,)].observe(e.fhash)
 
     n = 60
-    pids = [1, 2]
-    files = ["fileA", "fileB", "fileC"]
-    d = trace_dir(write_trace, n, pids, files)
-    plugins = Plugins([OutDeg])
-    run = plugins.run(d)
+    run = run_edges(OutDeg, n)
 
-    tbl = pa.table(run.results["outdeg"])
-    assert tbl.column_names == ["k0", "value"]
-    assert pa.types.is_int64(tbl.schema.field("value").type)
+    tbl = value_table(run, "outdeg", "int64")
     kv = kv_of(tbl)
     assert kv[1] == 3
     assert kv[2] == 3
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_min_max_observe():
     @jit.plugin
     class Lat:
@@ -831,19 +753,9 @@ def test_jit_min_max_observe():
             self.hi[(e.pid,)].observe(e.dur)
 
     n = 60
-    pids = [1, 2]
-    files = ["fileA", "fileB", "fileC"]
-    d = trace_dir(write_trace, n, pids, files)
-    plugins = Plugins([Lat])
-    run = plugins.run(d)
+    run = run_edges(Lat, n)
 
-    exp_min: dict = {}
-    exp_max: dict = {}
-    for i in range(n):
-        pid = pids[i % len(pids)]
-        dur = 10 + i
-        exp_min[pid] = builtins.min(exp_min.get(pid, dur), dur)
-        exp_max[pid] = builtins.max(exp_max.get(pid, dur), dur)
+    exp_min, exp_max = min_max_by_pid(n, STD_PIDS)
 
     lo = kv_of(pa.table(run.results["lo"]))
     hi = kv_of(pa.table(run.results["hi"]))
@@ -851,7 +763,7 @@ def test_jit_min_max_observe():
     assert {k: int(v) for k, v in hi.items()} == exp_max
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_product_mixed_add_and_observe():
     @jit.plugin
     class Mixed:
@@ -863,11 +775,7 @@ def test_jit_product_mixed_add_and_observe():
             self.m[(e.pid,)].lo.observe(e.dur)
 
     n = 60
-    pids = [1, 2]
-    files = ["fileA", "fileB", "fileC"]
-    d = trace_dir(write_trace, n, pids, files)
-    plugins = Plugins([Mixed])
-    run = plugins.run(d)
+    run = run_edges(Mixed, n)
 
     tbl = pa.table(run.results["m"])
     assert tbl.column_names == ["k0", "cnt", "lo"]
@@ -875,16 +783,12 @@ def test_jit_product_mixed_add_and_observe():
     assert pa.types.is_int64(tbl.schema.field("lo").type)
     assert int(tbl.column("cnt").to_numpy(zero_copy_only=False).sum()) == n
 
-    exp_min: dict = {}
-    for i in range(n):
-        pid = pids[i % len(pids)]
-        dur = 10 + i
-        exp_min[pid] = builtins.min(exp_min.get(pid, dur), dur)
+    exp_min, _ = min_max_by_pid(n, STD_PIDS)
     lo = kv_of(tbl, "lo")
     assert {k: int(v) for k, v in lo.items()} == exp_min
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_minf_maxf_observe():
     @jit.plugin
     class LatF:
@@ -897,19 +801,9 @@ def test_jit_minf_maxf_observe():
             self.hi[(e.pid,)].observe(e.dur)
 
     n = 60
-    pids = [1, 2]
-    files = ["fileA", "fileB", "fileC"]
-    d = trace_dir(write_trace, n, pids, files)
-    plugins = Plugins([LatF])
-    run = plugins.run(d)
+    run = run_edges(LatF, n)
 
-    exp_min: dict = {}
-    exp_max: dict = {}
-    for i in range(n):
-        pid = pids[i % len(pids)]
-        dur = 10 + i
-        exp_min[pid] = builtins.min(exp_min.get(pid, dur), dur)
-        exp_max[pid] = builtins.max(exp_max.get(pid, dur), dur)
+    exp_min, exp_max = min_max_by_pid(n, STD_PIDS)
 
     assert pa.types.is_float64(pa.table(run.results["lo"]).schema.field("value").type)
     lo = kv_of(pa.table(run.results["lo"]))
@@ -929,7 +823,7 @@ def _write_named_trace(path: str, n: int, pids, names) -> None:
             )
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_set_collects_distinct_names_per_pid():
     @jit.plugin
     class Files:
@@ -942,29 +836,16 @@ def test_jit_set_collects_distinct_names_per_pid():
     n = 60
     pids = [1, 2]
     names = ["read", "write", "open"]
-    d = trace_dir(_write_named_trace, n, pids, names)
-    plugins = Plugins([Files])
-    run = plugins.run(d)
+    run = run_plugin(Files, _write_named_trace, n, pids, names)
 
-    tbl = pa.table(run.results["files"])
-    assert tbl.column_names == ["k0", "value"]
-    assert pa.types.is_string(tbl.schema.field("value").type)
+    tbl = value_table(run, "files", "string")
 
     by_pid = sets_of(tbl)
     assert by_pid[1] == sorted(names)
     assert by_pid[2] == sorted(names)
 
 
-def _write_seq_trace(path: str, events) -> None:
-    with gzip.open(path, "wt", encoding="utf-8") as f:
-        for pid, name, ts in events:
-            f.write(
-                f'{{"name":"{name}","cat":"POSIX","pid":{pid},"tid":1,'
-                f'"ts":{ts},"dur":1,"ph":1,"args":{{}}}}\n'
-            )
-
-
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_list_collects_ts_ordered_names_per_pid():
     @jit.plugin
     class Seq:
@@ -975,24 +856,10 @@ def test_jit_list_collects_ts_ordered_names_per_pid():
             self.seq[(e.pid,)].append(e.name, order_by=e.ts)
 
     # File (insertion) order differs from ts order: pid 1 -> [a,b,c] by ts.
-    events = [
-        (1, "c", 30),
-        (1, "a", 10),
-        (1, "b", 20),
-        (2, "y", 5),
-        (2, "x", 1),
-    ]
-    d = trace_dir(_write_seq_trace, events)
-    plugins = Plugins([Seq])
-    run = plugins.run(d)
+    events = SEQ_EVENTS
+    run = run_plugin(Seq, write_seq_trace, events)
 
-    tbl = pa.table(run.results["seq"])
-    assert tbl.column_names == ["k0", "value"]
-    vtype = tbl.schema.field("value").type
-    assert pa.types.is_list(vtype)
-    assert pa.types.is_string(vtype.value_type)
-
-    by_pid = {k: v for k, v in zip(tbl.column("k0").to_pylist(), tbl.column("value").to_pylist())}
+    by_pid = string_lists_by_pid(run, "seq")
     assert by_pid[1] == ["a", "b", "c"]
     assert by_pid[2] == ["x", "y"]
 
@@ -1130,7 +997,7 @@ def test_jit_rejects_float_arithmetic():
                 self.edges[(e.pid,)] += e.dur * 2.0
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_set_i64_collects_distinct_durs_sorted():
     @jit.plugin
     class Durs:
@@ -1140,21 +1007,10 @@ def test_jit_set_i64_collects_distinct_durs_sorted():
         def step(self, e):
             self.durs[(e.pid,)].observe(e.dur)
 
-    events = [
-        (1, 20, 10),
-        (1, 5, 20),
-        (1, 20, 30),
-        (1, 8, 40),
-        (2, 3, 1),
-        (2, 7, 5),
-    ]
-    d = trace_dir(write_dur_trace, events)
-    plugins = Plugins([Durs])
-    run = plugins.run(d)
+    events = DUR_EVENTS
+    run = run_plugin(Durs, write_dur_trace, events)
 
-    tbl = pa.table(run.results["durs"])
-    assert tbl.column_names == ["k0", "value"]
-    assert pa.types.is_string(tbl.schema.field("value").type)
+    tbl = value_table(run, "durs", "string")
 
     # The distinct durs as reprs, sorted as strings.
     by_pid = sets_of(tbl)
@@ -1162,7 +1018,7 @@ def test_jit_set_i64_collects_distinct_durs_sorted():
     assert by_pid[2] == ["3", "7"]
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_list_i64_collects_ts_ordered_durs():
     @jit.plugin
     class Durs:
@@ -1172,25 +1028,10 @@ def test_jit_list_i64_collects_ts_ordered_durs():
         def step(self, e):
             self.durs[(e.pid,)].append(e.dur, order_by=e.ts)
 
-    events = [
-        (1, 20, 10),
-        (1, 5, 20),
-        (1, 20, 30),
-        (1, 8, 40),
-        (2, 3, 1),
-        (2, 7, 5),
-    ]
-    d = trace_dir(write_dur_trace, events)
-    plugins = Plugins([Durs])
-    run = plugins.run(d)
+    events = DUR_EVENTS
+    run = run_plugin(Durs, write_dur_trace, events)
 
-    tbl = pa.table(run.results["durs"])
-    assert tbl.column_names == ["k0", "value"]
-    vtype = tbl.schema.field("value").type
-    assert pa.types.is_list(vtype)
-    assert pa.types.is_string(vtype.value_type)
-
-    by_pid = {k: v for k, v in zip(tbl.column("k0").to_pylist(), tbl.column("value").to_pylist())}
+    by_pid = string_lists_by_pid(run, "durs")
     assert by_pid[1] == ["20", "5", "20", "8"]
     assert by_pid[2] == ["3", "7"]
 

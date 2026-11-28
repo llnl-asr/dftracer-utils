@@ -8,41 +8,16 @@ The format is ``tests/plugins/sdk_chunked_format_plugin.cpp``: 4 rows per chunk,
 one ``id`` column, an explain hook and a ``chunks`` counter.
 """
 
-from pathlib import Path
-
-import pytest
-
 import dftracer.utils as dft
-from dftracer.utils import dftracer_utils_ext as _ext
 from dftracer.utils.plugins import Plugins
 
-from .common import newest_test_plugin
+from .common import sdk_plugin, sdk_rows_and_index
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-_PLUGIN = newest_test_plugin("sdk_chunked_format_plugin", _REPO_ROOT)
-
-pytestmark = [
-    pytest.mark.skipif(
-        not hasattr(_ext, "LazyFrame"), reason="extension built without Arrow support"
-    ),
-    pytest.mark.skipif(not _PLUGIN, reason="no built sdk_chunked_format_plugin"),
-]
-
-
-def _rows(tmp_path: Path) -> Path:
-    data = tmp_path / "data"
-    data.mkdir()
-    rows = data / "rows.sdk"
-    rows.write_text("SDKC\n" + "".join(f"{i}\n" for i in range(1, 17)))
-    return rows
+_PLUGIN, pytestmark = sdk_plugin("sdk_chunked_format_plugin")
 
 
 def test_explain_shows_the_format_lines(tmp_path):
-    rows = _rows(tmp_path)
-    index_dir = tmp_path / "index"
-    index_dir.mkdir()
+    rows, index_dir = sdk_rows_and_index(tmp_path, "sdk", "SDKC", 16)
     plugins = Plugins([_PLUGIN])
     try:
         with dft.index.Indexer([str(rows)], index_dir=str(index_dir)) as indexer:
@@ -54,9 +29,7 @@ def test_explain_shows_the_format_lines(tmp_path):
 
 
 def test_explain_analyze_counts_what_the_run_did(tmp_path):
-    rows = _rows(tmp_path)
-    index_dir = tmp_path / "index"
-    index_dir.mkdir()
+    rows, index_dir = sdk_rows_and_index(tmp_path, "sdk", "SDKC", 16)
     plugins = Plugins([_PLUGIN])
     try:
         with dft.index.Indexer([str(rows)], index_dir=str(index_dir)) as indexer:

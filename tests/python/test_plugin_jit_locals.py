@@ -3,9 +3,6 @@
 updated with ``+=``, and kept across the statements of an ``@jit.each_event``
 body, a ``@jit.finalize`` body and a task frame."""
 
-import gzip
-import os
-import shutil
 from dataclasses import dataclass
 
 import pytest
@@ -13,25 +10,20 @@ import pytest
 from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 
+from .jit_common import requires_cxx, write_flat_trace
+
 pa = pytest.importorskip("pyarrow")
 
-pytestmark = pytest.mark.skipif(
-    not (shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")),
-    reason="no C++ compiler available for the jit backend",
-)
+pytestmark = requires_cxx
 
 
 @pytest.fixture(scope="module")
 def trace(tmp_path_factory):
-    d = tmp_path_factory.mktemp("local_trace")
-    with gzip.open(os.path.join(d, "t.pfw.gz"), "wt", encoding="utf-8") as fh:
-        for i in range(20):
-            name = "read" if i % 2 else "write"
-            fh.write(
-                f'{{"name":"{name}","cat":"POSIX","pid":{1 + i % 3},"tid":1,"ts":{1000 + i},'
-                f'"dur":{10 + i},"ph":1,"args":{{}}}}\n'
-            )
-    return str(d)
+    return write_flat_trace(
+        tmp_path_factory.mktemp("local_trace"),
+        20,
+        lambda i: ("read" if i % 2 else "write", 1 + i % 3, 10 + i),
+    )
 
 
 def _total(results, name):

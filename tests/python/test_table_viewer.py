@@ -23,7 +23,14 @@ from dftracer.utils import dftracer_utils_ext as ext  # noqa: E402
 from dftracer.utils.index import Indexer  # noqa: E402
 from dftracer.utils.trace import TraceViewer, discover_trace_files  # noqa: E402
 
-from .test_table_io import EQUAL, load_table, matrix, save_table, sets_equal_nan  # noqa: E402
+from .test_table_io import (  # noqa: E402
+    EQUAL,
+    assert_matrix_equal,
+    load_table,
+    matrix,
+    multi_index_frame,
+    save_table,
+)
 
 REFUSED = [
     ("phase", ("any",)),
@@ -78,10 +85,7 @@ def test_a_table_reads_back_equal_on_the_full_matrix(tmp_path):
     frame = tv.collect()
     assert isinstance(frame, DataFrame)
     exact = frame.to_pandas()
-    keep = [c for c in df.columns if c not in ("sets", "lists")]
-    pd.testing.assert_frame_equal(exact[keep], df[keep], **EQUAL)
-    sets_equal_nan(exact["sets"].tolist(), df["sets"].tolist())
-    sets_equal_nan(exact["lists"].tolist(), df["lists"].tolist())
+    assert_matrix_equal(exact, df)
     assert list(exact.dtypes.astype(str)) == list(df.dtypes.astype(str))
     assert list(load_table(path).to_pandas().columns) == list(df.columns)
     assert tv.columns == list(df.columns)
@@ -89,10 +93,7 @@ def test_a_table_reads_back_equal_on_the_full_matrix(tmp_path):
 
 
 def test_a_table_with_an_index_keeps_it(tmp_path):
-    df = pd.DataFrame(
-        {"v": [1, 2, 3]},
-        index=pd.MultiIndex.from_arrays([[0, 1, 2], ["a", "b", "c"]], names=[None, "lvl"]),
-    )
+    df = multi_index_frame([1, 2, 3])
     path = str(tmp_path / "t.pfw.gz")
     save_table(df, path, name="t")
     frame = TraceViewer(path).collect()
@@ -518,8 +519,8 @@ def test_an_empty_result_keeps_its_typed_columns_on_every_terminal(tmp_path):
     assert mem.filter(col("a") > 100).collect_async().get().columns == ["a", "s"]
 
 
-def _write_lines(path, header_rows, lines):
-    head = {
+def _table_head(nrows):
+    return {
         "name": "dftu.table",
         "cat": "dftu",
         "pid": 0,
@@ -530,13 +531,17 @@ def _write_lines(path, header_rows, lines):
             "format": "dftu.table",
             "format_version": 1,
             "table": "t",
-            "nrows": header_rows,
+            "nrows": nrows,
             "index": [],
             "index_names": [],
             "fields": [{"name": "i", "dtype": "int64"}, {"name": "s", "dtype": "object"}],
             "meta": {},
         },
     }
+
+
+def _write_lines(path, header_rows, lines):
+    head = _table_head(header_rows)
     body = [json.dumps(head)] + lines
     with gzip.open(path, "wt") as f:
         f.write("\n".join(body) + "\n")
@@ -592,24 +597,7 @@ def test_a_whole_read_counts_rows_against_the_header(tmp_path, indexed):
 
 def _compressible_table(path, rows, member_rows=50_000):
     row = _row(1) + "\n"
-    head = {
-        "name": "dftu.table",
-        "cat": "dftu",
-        "pid": 0,
-        "tid": 0,
-        "ts": 0,
-        "ph": 4,
-        "args": {
-            "format": "dftu.table",
-            "format_version": 1,
-            "table": "t",
-            "nrows": rows,
-            "index": [],
-            "index_names": [],
-            "fields": [{"name": "i", "dtype": "int64"}, {"name": "s", "dtype": "object"}],
-            "meta": {},
-        },
-    }
+    head = _table_head(rows)
     import zlib
 
     def member(text):

@@ -257,33 +257,6 @@ class LazyOps(_ext.TraceViewer):
         ``group_by(keys).reduce(agg)``."""
         return self.lazy().reduce(agg)
 
-    def sum(self) -> LazyFrame:
-        return self.lazy().sum()
-
-    def mean(self) -> LazyFrame:
-        return self.lazy().mean()
-
-    def min(self) -> LazyFrame:
-        return self.lazy().min()
-
-    def max(self) -> LazyFrame:
-        return self.lazy().max()
-
-    def count(self) -> LazyFrame:
-        return self.lazy().count()
-
-    def var(self) -> LazyFrame:
-        return self.lazy().var()
-
-    def std(self) -> LazyFrame:
-        return self.lazy().std()
-
-    def skew(self) -> LazyFrame:
-        return self.lazy().skew()
-
-    def kurt(self) -> LazyFrame:
-        return self.lazy().kurt()
-
     def gather(self, indices: Sequence[int]) -> LazyFrame:
         """Keep the rows at ``indices`` (any order, repeats allowed); ``take``
         is the pandas name. Not streaming: the whole frame is resident before
@@ -423,3 +396,30 @@ class LazyOps(_ext.TraceViewer):
         ``get_next``, run on the native pool, so ``pa.RecordBatchReader.from_stream``
         and ``pl.DataFrame`` read it without a full collect."""
         return self.lazy().__arrow_c_stream__(requested_schema)
+
+    def sum(self) -> LazyFrame:
+        return self.lazy().sum()
+
+    def mean(self) -> LazyFrame:
+        return self.lazy().mean()
+
+    def min(self) -> LazyFrame:
+        return self.lazy().min()
+
+    def max(self) -> LazyFrame:
+        return self.lazy().max()
+
+    def count(self) -> LazyFrame:
+        return self.lazy().count()
+
+    def var(self) -> LazyFrame:
+        return self.lazy().var()
+
+    def std(self) -> LazyFrame:
+        return self.lazy().std()
+
+    def skew(self) -> LazyFrame:
+        return self.lazy().skew()
+
+    def kurt(self) -> LazyFrame:
+        return self.lazy().kurt()

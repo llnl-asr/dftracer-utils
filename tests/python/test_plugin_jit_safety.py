@@ -3,9 +3,6 @@
 fills, JSON documents that are parsed again, the store in a task, the tag of a
 failure with a long path, and awaits in nested blocks of a task."""
 
-import gzip
-import os
-import shutil
 import time
 
 import pytest
@@ -13,26 +10,16 @@ import pytest
 from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 
-from .jit_common import compile_error, load_module, plugin_stats
+from .jit_common import compile_error, load_module, plugin_stats, requires_cxx, write_flat_trace
 
 pa = pytest.importorskip("pyarrow")
 
-pytestmark = pytest.mark.skipif(
-    not (shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")),
-    reason="no C++ compiler available for the jit backend",
-)
+pytestmark = requires_cxx
 
 
 @pytest.fixture(scope="module")
 def trace(tmp_path_factory):
-    d = tmp_path_factory.mktemp("safety_trace")
-    with gzip.open(os.path.join(d, "t.pfw.gz"), "wt", encoding="utf-8") as fh:
-        for i in range(3):
-            fh.write(
-                f'{{"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":{1000 + i},'
-                f'"dur":10,"ph":1,"args":{{}}}}\n'
-            )
-    return str(d)
+    return write_flat_trace(tmp_path_factory.mktemp("safety_trace"), 3, lambda i: ("read", 1, 10))
 
 
 def _total(results, name):

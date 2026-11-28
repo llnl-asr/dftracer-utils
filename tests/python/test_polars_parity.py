@@ -21,7 +21,14 @@ pl = pytest.importorskip("polars")
 import dftracer.utils as dft  # noqa: E402
 from dftracer.utils import DataFrame, Series  # noqa: E402
 
-from .parity_common import R, compare, load_findings, norm_polars, resolve  # noqa: E402
+from .parity_common import (  # noqa: E402
+    R,
+    build_params,
+    compare,
+    load_findings,
+    norm_polars,
+    resolve,
+)
 
 NAN = float("nan")
 
@@ -167,6 +174,49 @@ DT_CASES = [
     ("max", "T", (), {}),
 ]  # fmt: skip
 
+_SERIES_TAIL_CASES = [
+    ("ewm_mean", "F", (), {"alpha": 0.5}),
+    ("ewm_std", "F", (), {"alpha": 0.5}),
+    ("rolling_sum", "IF", (2,), {}),
+    ("rolling_mean", "IF", (2,), {}),
+    ("rolling_min", "IF", (2,), {}),
+    ("rolling_max", "IF", (2,), {}),
+    ("rolling_var", "F", (2,), {}),
+    ("rolling_std", "F", (2,), {}),
+    ("rolling_median", "F", (2,), {}),
+    ("rolling_quantile", "F", (0.5, "nearest", 2), {}),
+]
+
+_FILL_CASES = [
+    ("backward_fill", "IF", (), {}),
+    ("interpolate", "F", (), {}),
+    ("is_null", "IFS", (), {}),
+    ("is_not_null", "IFS", (), {}),
+    ("is_nan", "F", (), {}),
+    ("is_finite", "F", (), {}),
+    ("is_infinite", "F", (), {}),
+]
+
+_MATH_CASES = [
+    ("sqrt", "IFZ", (), {}),
+    ("exp", "FZ", (), {}),
+    ("log", "FZ", (), {}),
+    ("sin", "IFZ", (), {}),
+    ("cos", "IFZ", (), {}),
+    ("tan", "IFZ", (), {}),
+    ("cot", "IFZ", (), {}),
+    ("arcsin", "IFZ", (), {}),
+    ("arccos", "IFZ", (), {}),
+    ("arctan", "IFZ", (), {}),
+    ("sinh", "IFZ", (), {}),
+    ("cosh", "IFZ", (), {}),
+    ("tanh", "IFZ", (), {}),
+    ("arcsinh", "IFZ", (), {}),
+    ("arccosh", "IFZ", (), {}),
+    ("arctanh", "IFZ", (), {}),
+    ("cbrt", "IFZ", (), {}),
+]
+
 SERIES_CASES = [
     # reductions and statistics
     *[(m, "IFE", (), {}) for m in ("sum", "mean", "median", "min", "max", "std", "var", "product")],
@@ -206,23 +256,7 @@ SERIES_CASES = [
     ("round", "FZ", (), {"decimals": 0}),
     ("ceil", "FZ", (), {}),
     ("floor", "FZ", (), {}),
-    ("sqrt", "IFZ", (), {}),
-    ("exp", "FZ", (), {}),
-    ("log", "FZ", (), {}),
-    ("sin", "IFZ", (), {}),
-    ("cos", "IFZ", (), {}),
-    ("tan", "IFZ", (), {}),
-    ("cot", "IFZ", (), {}),
-    ("arcsin", "IFZ", (), {}),
-    ("arccos", "IFZ", (), {}),
-    ("arctan", "IFZ", (), {}),
-    ("sinh", "IFZ", (), {}),
-    ("cosh", "IFZ", (), {}),
-    ("tanh", "IFZ", (), {}),
-    ("arcsinh", "IFZ", (), {}),
-    ("arccosh", "IFZ", (), {}),
-    ("arctanh", "IFZ", (), {}),
-    ("cbrt", "IFZ", (), {}),
+    *_MATH_CASES,
     ("log10", "IFZ", (), {}),
     ("erf", "IFZ", (), {}),
     ("erfc", "IFZ", (), {}),
@@ -254,13 +288,7 @@ SERIES_CASES = [
     ("fill_null", "IF", (), {"strategy": "mean"}),
     ("forward_fill", "IF", (), {}),
     ("forward_fill", "IF", (), {"limit": 1}),
-    ("backward_fill", "IF", (), {}),
-    ("interpolate", "F", (), {}),
-    ("is_null", "IFS", (), {}),
-    ("is_not_null", "IFS", (), {}),
-    ("is_nan", "F", (), {}),
-    ("is_finite", "F", (), {}),
-    ("is_infinite", "F", (), {}),
+    *_FILL_CASES,
     ("drop_nulls", "IFS", (), {}),
     ("is_in", "IS", ([1, 2],), {}),
     ("is_in", "S", (["a", "b"],), {}),
@@ -312,16 +340,7 @@ SERIES_CASES = [
     ("map", "IF", (R(lambda r: lambda x: x + 1),), {}),
     ("truncate", "IF", (2,), {}),
     ("interpolate", "I", (), {}),
-    ("ewm_mean", "F", (), {"alpha": 0.5}),
-    ("ewm_std", "F", (), {"alpha": 0.5}),
-    ("rolling_sum", "IF", (2,), {}),
-    ("rolling_mean", "IF", (2,), {}),
-    ("rolling_min", "IF", (2,), {}),
-    ("rolling_max", "IF", (2,), {}),
-    ("rolling_var", "F", (2,), {}),
-    ("rolling_std", "F", (2,), {}),
-    ("rolling_median", "F", (2,), {}),
-    ("rolling_quantile", "F", (0.5, "nearest", 2), {}),
+    *_SERIES_TAIL_CASES,
     ("rolling_sum", "IF", (), {"window_size": 3, "min_samples": 1}),
     ("rolling_mean", "IF", (), {"window_size": 3, "min_samples": 1}),
     ("rolling_mean", "IF", (), {"window_size": 3, "center": True}),
@@ -497,23 +516,7 @@ EXPR_CASES = [
     ("radians", "IFZ", (), {}),
     ("degrees", "IFZ", (), {}),
     ("pipe", "IF", (lambda e: e + 1,), {}),
-    ("sqrt", "IFZ", (), {}),
-    ("exp", "FZ", (), {}),
-    ("log", "FZ", (), {}),
-    ("sin", "IFZ", (), {}),
-    ("cos", "IFZ", (), {}),
-    ("tan", "IFZ", (), {}),
-    ("cot", "IFZ", (), {}),
-    ("arcsin", "IFZ", (), {}),
-    ("arccos", "IFZ", (), {}),
-    ("arctan", "IFZ", (), {}),
-    ("sinh", "IFZ", (), {}),
-    ("cosh", "IFZ", (), {}),
-    ("tanh", "IFZ", (), {}),
-    ("arcsinh", "IFZ", (), {}),
-    ("arccosh", "IFZ", (), {}),
-    ("arctanh", "IFZ", (), {}),
-    ("cbrt", "IFZ", (), {}),
+    *_MATH_CASES,
     ("erf", "IFZ", (), {}),
     ("erfc", "IFZ", (), {}),
     ("log10", "FZ", (), {}),
@@ -556,13 +559,7 @@ EXPR_CASES = [
     ("fill_null", "IFS", (0,), {}),
     ("fill_null", "IF", (), {"strategy": "forward"}),
     ("forward_fill", "IF", (), {}),
-    ("backward_fill", "IF", (), {}),
-    ("interpolate", "F", (), {}),
-    ("is_null", "IFS", (), {}),
-    ("is_not_null", "IFS", (), {}),
-    ("is_nan", "F", (), {}),
-    ("is_finite", "F", (), {}),
-    ("is_infinite", "F", (), {}),
+    *_FILL_CASES,
     ("is_in", "IS", ([1, 2],), {}),
     ("is_between", "IF", (1, 3), {}),
     ("is_duplicated", "IFSW", (), {}),
@@ -577,16 +574,7 @@ EXPR_CASES = [
     ("hash", "IS", (), {}),
     ("slice", "IFS", (1, 2), {}),
     ("get", "IFS", (1,), {}),
-    ("ewm_mean", "F", (), {"alpha": 0.5}),
-    ("ewm_std", "F", (), {"alpha": 0.5}),
-    ("rolling_sum", "IF", (2,), {}),
-    ("rolling_mean", "IF", (2,), {}),
-    ("rolling_min", "IF", (2,), {}),
-    ("rolling_max", "IF", (2,), {}),
-    ("rolling_var", "F", (2,), {}),
-    ("rolling_std", "F", (2,), {}),
-    ("rolling_median", "F", (2,), {}),
-    ("rolling_quantile", "F", (0.5, "nearest", 2), {}),
+    *_SERIES_TAIL_CASES,
     ("sample", "IF", (), {"n": 3, "seed": 1}),
     ("eq", "IF", (2,), {}),
     ("ne", "IF", (2,), {}),
@@ -631,10 +619,8 @@ STR_CASES = [
 FINDINGS = load_findings("parity_findings_polars.txt")
 
 
-def _build_params():
-    params = []
-    count = {}
-    for kind, cases in (
+PARAMS = build_params(
+    (
         ("series", SERIES_CASES),
         ("frame", FRAME_CASES),
         ("lazy", LAZY_CASES),
@@ -642,22 +628,9 @@ def _build_params():
         ("expr", EXPR_CASES),
         ("str", STR_CASES),
         ("dt", DT_CASES),
-    ):
-        for method, letters, args, kwargs in cases:
-            key = f"{kind}.{method}"
-            count[key] = count.get(key, 0) + 1
-            for letter in letters:
-                name = f"{key}#{count[key]}[{letter}]"
-                marks = []
-                if name in FINDINGS:
-                    marks.append(pytest.mark.xfail(reason=FINDINGS[name], strict=True))
-                params.append(
-                    pytest.param(kind, method, letter, args, kwargs, marks=marks, id=name)
-                )
-    return params
-
-
-PARAMS = _build_params()
+    ),
+    FINDINGS,
+)
 
 
 def _receiver(kind, letter, side):

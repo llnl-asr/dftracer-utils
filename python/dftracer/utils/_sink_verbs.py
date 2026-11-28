@@ -28,10 +28,47 @@ if TYPE_CHECKING:
     from .trace._viewer import Handle, TraceViewer
 
 
-def _lazy_result(run: Any) -> LazyResult[SinkSummary]:  # noqa: ANN401
-    from ._lazyframe import LazyResult
+def _run_or_lazy(
+    target: tuple[LazyFrame, dict[str, Any], Runtime | None],
+    path: PathLike,
+    lazy: bool,
+    *,
+    kind: str | None = None,
+    format: str | None = None,
+    options: TraceWriteOptions | Mapping[str, SinkOption] | None,
+    name: str | None = None,
+    meta: Mapping[str, JsonValue] | None = None,
+    mode: Literal["error", "overwrite"],
+    part_size: int,
+    partition_by: Sequence[str] | None,
+    max_open_files: int,
+    max_partitions: int = DEFAULT_MAX_PARTITIONS,
+) -> SinkSummary | LazyResult[SinkSummary]:
+    plan, extra, runtime = target
 
-    return LazyResult([], lambda _frames: run())
+    def run() -> SinkSummary:
+        return run_sink(
+            plan,
+            path,
+            kind=kind,
+            format=format,
+            options=options,
+            name=name,
+            meta=meta,
+            mode=mode,
+            part_size=part_size,
+            partition_by=partition_by,
+            max_open_files=max_open_files,
+            max_partitions=max_partitions,
+            **extra,
+            runtime=runtime,
+        )
+
+    if lazy:
+        from ._lazyframe import LazyResult
+
+        return LazyResult([], lambda _frames: run())
+    return run()
 
 
 class SinkVerbs:
@@ -105,26 +142,18 @@ class SinkVerbs:
         ``lazy=True`` returns a :class:`LazyResult` for :func:`collect_all` that
         writes when it runs.
         """
-        plan, extra, runtime = self._sink_target()
-
-        def run() -> SinkSummary:
-            return run_sink(
-                plan,
-                path,
-                kind="events",
-                options=options,
-                mode=mode,
-                part_size=part_size,
-                partition_by=partition_by,
-                max_open_files=max_open_files,
-                max_partitions=max_partitions,
-                **extra,
-                runtime=runtime,
-            )
-
-        if lazy:
-            return _lazy_result(run)
-        return run()
+        return _run_or_lazy(
+            self._sink_target(),
+            path,
+            lazy,
+            kind="events",
+            options=options,
+            mode=mode,
+            part_size=part_size,
+            partition_by=partition_by,
+            max_open_files=max_open_files,
+            max_partitions=max_partitions,
+        )
 
     @overload
     def sink_table(
@@ -194,28 +223,20 @@ class SinkVerbs:
         ``lazy=True`` returns a :class:`LazyResult` for :func:`collect_all` that
         writes when it runs.
         """
-        plan, extra, runtime = self._sink_target()
-
-        def run() -> SinkSummary:
-            return run_sink(
-                plan,
-                path,
-                kind="records",
-                options=options,
-                name=name,
-                meta=meta,
-                mode=mode,
-                part_size=part_size,
-                partition_by=partition_by,
-                max_open_files=max_open_files,
-                max_partitions=max_partitions,
-                **extra,
-                runtime=runtime,
-            )
-
-        if lazy:
-            return _lazy_result(run)
-        return run()
+        return _run_or_lazy(
+            self._sink_target(),
+            path,
+            lazy,
+            kind="records",
+            options=options,
+            name=name,
+            meta=meta,
+            mode=mode,
+            part_size=part_size,
+            partition_by=partition_by,
+            max_open_files=max_open_files,
+            max_partitions=max_partitions,
+        )
 
     @overload
     def sink(
@@ -270,27 +291,19 @@ class SinkVerbs:
         given. ``lazy=True`` returns a :class:`LazyResult` for
         :func:`collect_all` that writes when it runs.
         """
-        plan, extra, runtime = self._sink_target()
-
-        def run() -> SinkSummary:
-            return run_sink(
-                plan,
-                path,
-                format=format,
-                options=options,
-                name=name,
-                meta=meta,
-                mode=mode,
-                part_size=part_size,
-                partition_by=partition_by,
-                max_open_files=max_open_files,
-                **extra,
-                runtime=runtime,
-            )
-
-        if lazy:
-            return _lazy_result(run)
-        return run()
+        return _run_or_lazy(
+            self._sink_target(),
+            path,
+            lazy,
+            format=format,
+            options=options,
+            name=name,
+            meta=meta,
+            mode=mode,
+            part_size=part_size,
+            partition_by=partition_by,
+            max_open_files=max_open_files,
+        )
 
 
 class SessionSinkVerbs:

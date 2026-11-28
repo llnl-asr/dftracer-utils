@@ -56,6 +56,32 @@ def newest_test_plugin(name: str, repo_root) -> str:
     return str(max(found, key=os.path.getmtime)) if found else ""
 
 
+def sdk_plugin(name: str):
+    """The newest built test plugin ``name``, with the marks that skip a module
+    that needs it and the Arrow-enabled extension."""
+    plugin = newest_test_plugin(name, Path(__file__).resolve().parents[2])
+    marks = [
+        pytest.mark.skipif(
+            not hasattr(_dftracer_utils_ext, "LazyFrame"),
+            reason="extension built without Arrow support",
+        ),
+        pytest.mark.skipif(not plugin, reason=f"no built {name}"),
+    ]
+    return plugin, marks
+
+
+def sdk_rows_and_index(tmp_path, ext: str, magic: str, count: int):
+    """A ``rows.<ext>`` file of the sdk plugin formats, headed by ``magic`` and
+    holding the integers 1..count, and an empty index directory beside it."""
+    data = tmp_path / "data"
+    data.mkdir()
+    rows = data / f"rows.{ext}"
+    rows.write_text(f"{magic}\n" + "".join(f"{i}\n" for i in range(1, count + 1)))
+    index_dir = tmp_path / "index"
+    index_dir.mkdir()
+    return rows, index_dir
+
+
 def find_example_plugin(name: str, env_var: str, repo_root) -> str:
     """Locate a built example plugin `.so` that matches the currently-loaded
     dftracer_utils_ext: env var override; else the plugin installed alongside
@@ -107,6 +133,20 @@ def find_installed_example_plugin(name: str) -> str:
     return ""
 
 
+def installed_plugin(name: str):
+    """The installed example plugin ``name``, with the marks that skip a module
+    that needs it and the Arrow-enabled extension."""
+    plugin = find_installed_example_plugin(name)
+    marks = [
+        pytest.mark.skipif(
+            not hasattr(_dftracer_utils_ext, "LazyFrame"),
+            reason="extension built without Arrow support",
+        ),
+        pytest.mark.skipif(not plugin, reason=f"no {name} plugin installed next to the extension"),
+    ]
+    return plugin, marks
+
+
 # Valgrind on arm64 emulates FRINTA, the instruction std::round compiles to, as
 # round to nearest even, so round(2.5) gives 2. A check that rounds an exact tie
 # runs everywhere else.
@@ -134,6 +174,10 @@ def determine_index_path(file_path: str, index_dir: str = "") -> str:
     if index_dir:
         return os.path.join(index_dir, ".dftindex")
     return os.path.join(os.path.dirname(file_path), ".dftindex")
+
+
+_IO_NAMES = ["read", "write", "open", "close", "pread", "pwrite", "fread", "fwrite"]
+_IO_CATS = ["POSIX", "POSIX", "POSIX", "POSIX", "POSIX", "POSIX", "STDIO", "STDIO"]
 
 
 class Environment:
@@ -175,20 +219,21 @@ class Environment:
                 pass
         gc.collect()
 
-    def create_test_gzip_file(self, filename="test_data.pfw.gz", bytes_per_line=1024):
-        """Create a test gzip file with valid DFTracer trace events"""
+    def _start_trace(self, filename, num_events):
         file_path = os.path.join(self.temp_dir, filename)
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
+        return file_path, num_events if num_events is not None else self.lines
 
-        io_names = ["read", "write", "open", "close", "pread", "pwrite", "fread", "fwrite"]
-        cats = ["POSIX", "POSIX", "POSIX", "POSIX", "POSIX", "POSIX", "STDIO", "STDIO"]
+    def create_test_gzip_file(self, filename="test_data.pfw.gz", bytes_per_line=1024):
+        """Create a test gzip file with valid DFTracer trace events"""
+        file_path, _ = self._start_trace(filename, None)
 
         # Generate test data
         lines = []
         closing_len = 3  # len('"}\n')
         for i in range(1, self.lines + 1):
-            name = io_names[i % len(io_names)]
-            cat = cats[i % len(cats)]
+            name = _IO_NAMES[i % len(_IO_NAMES)]
+            cat = _IO_CATS[i % len(_IO_CATS)]
             # Build the JSON line with proper DFTracer fields + padding in args.data
             line = (
                 f'{{"name":"{name}","cat":"{cat}",'
@@ -221,15 +266,11 @@ class Environment:
 
     def create_dft_trace_file(self, filename="dftu_trace.pfw.gz", num_events=None):
         """Create a gzip file with valid DFTracer trace events."""
-        file_path = os.path.join(self.temp_dir, filename)
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        n = num_events if num_events is not None else self.lines
-        io_names = ["read", "write", "open", "close", "pread", "pwrite", "fread", "fwrite"]
-        cats = ["POSIX", "POSIX", "POSIX", "POSIX", "POSIX", "POSIX", "STDIO", "STDIO"]
+        file_path, n = self._start_trace(filename, num_events)
         with gzip.open(file_path, "wt", encoding="utf-8") as f:
             for i in range(n):
-                name = io_names[i % len(io_names)]
-                cat = cats[i % len(cats)]
+                name = _IO_NAMES[i % len(_IO_NAMES)]
+                cat = _IO_CATS[i % len(_IO_CATS)]
                 f.write(
                     f'{{"name":"{name}","cat":"{cat}","pid":1,"tid":{1 + i % 3},'
                     f'"ts":{1000000 + i * 1000},"dur":{100 + i * 10},'
@@ -377,11 +418,7 @@ class Environment:
 
     def create_dft_trace_file_with_pid(self, filename, pid, num_events=None):
         """Create a DFTracer trace with a specific PID, hash metadata, and proper aggregation fields."""
-        file_path = os.path.join(self.temp_dir, filename)
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        n = num_events if num_events is not None else self.lines
-        io_names = ["read", "write", "open", "close", "pread", "pwrite", "fread", "fwrite"]
-        cats = ["POSIX", "POSIX", "POSIX", "POSIX", "POSIX", "POSIX", "STDIO", "STDIO"]
+        file_path, n = self._start_trace(filename, num_events)
         hhash = f"h{pid}"
         fhash = f"f{pid}"
         with gzip.open(file_path, "wt", encoding="utf-8") as f:
@@ -392,8 +429,8 @@ class Environment:
                 f'{{"name":"FH","ph":4,"pid":{pid},"tid":1,"args":{{"name":"/data/file{pid}.dat","value":"{fhash}"}}}}\n'
             )
             for i in range(n):
-                name = io_names[i % len(io_names)]
-                cat = cats[i % len(cats)]
+                name = _IO_NAMES[i % len(_IO_NAMES)]
+                cat = _IO_CATS[i % len(_IO_CATS)]
                 f.write(
                     f'{{"name":"{name}","cat":"{cat}","pid":{pid},"tid":{1 + i % 3},'
                     f'"ts":{1000000 + i * 1000},"dur":{100 + i * 10},'

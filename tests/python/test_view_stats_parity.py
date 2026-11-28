@@ -29,6 +29,16 @@ def _make_trace(path):
             )
 
 
+def _indexed_tier(tmp_path, config):
+    files = [str(tmp_path / f"t{k}.pfw.gz") for k in range(2)]
+    for p in files:
+        _make_trace(p)
+    agg = str(tmp_path / "agg")
+    with dftu_utils.index.Indexer(files=files, index_dir=agg, aggregation_config=config) as ix:
+        ix.ensure()
+    return files, agg
+
+
 def _viewer(tv, scan):
     # The tier cannot evaluate a filter on ts, so this one makes the view scan
     # every record.
@@ -44,16 +54,7 @@ def test_view_agg_tier_matches_raw_scan(tmp_path):
     from dftracer.utils.index import AggregationConfig
     from dftracer.utils.trace import TraceViewer
 
-    files = [str(tmp_path / f"t{k}.pfw.gz") for k in range(2)]
-    for p in files:
-        _make_trace(p)
-    agg = str(tmp_path / "agg")
-    with dftu_utils.index.Indexer(
-        files=files,
-        index_dir=agg,
-        aggregation_config=AggregationConfig(time_interval_ms=100000),
-    ) as ix:
-        ix.ensure()
+    files, agg = _indexed_tier(tmp_path, AggregationConfig(time_interval_ms=100000))
 
     keys = ["name", "io_cat", "pid", "tid"]
     metrics = [
@@ -133,16 +134,9 @@ def test_view_agg_tier_skew_kurt_pct_match_raw_scan(tmp_path):
     from dftracer.utils.index import AggregationConfig
     from dftracer.utils.trace import TraceViewer
 
-    files = [str(tmp_path / f"t{k}.pfw.gz") for k in range(2)]
-    for p in files:
-        _make_trace(p)
-    agg = str(tmp_path / "agg")
-    with dftu_utils.index.Indexer(
-        files=files,
-        index_dir=agg,
-        aggregation_config=AggregationConfig(time_interval_ms=100000, compute_percentiles=True),
-    ) as ix:
-        ix.ensure()
+    files, agg = _indexed_tier(
+        tmp_path, AggregationConfig(time_interval_ms=100000, compute_percentiles=True)
+    )
 
     metrics = ["skew:dur", "kurt:dur", "p50:dur", "p90:dur"]
 
@@ -170,16 +164,9 @@ def test_view_histogram_tier_matches_raw_scan(tmp_path):
     from dftracer.utils.index import AggregationConfig
     from dftracer.utils.trace import TraceViewer
 
-    files = [str(tmp_path / f"t{k}.pfw.gz") for k in range(2)]
-    for p in files:
-        _make_trace(p)
-    agg = str(tmp_path / "agg")
-    with dftu_utils.index.Indexer(
-        files=files,
-        index_dir=agg,
-        aggregation_config=AggregationConfig(time_interval_ms=100000, compute_percentiles=True),
-    ) as ix:
-        ix.ensure()
+    files, agg = _indexed_tier(
+        tmp_path, AggregationConfig(time_interval_ms=100000, compute_percentiles=True)
+    )
 
     def collect(idx, scan=False):
         tv = (

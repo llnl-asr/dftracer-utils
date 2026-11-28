@@ -39,8 +39,16 @@ def generate() -> str:
     def want(n):
         return n not in tvn and (not n.startswith("_") or n in keep_priv)
 
+    local = {n.name: n for n in lt.body if isinstance(n, ast.ClassDef)}
+    own = {n.name for n in lc.body if isinstance(n, ast.FunctionDef)}
+    body = list(lc.body)
+    for b in lc.bases:
+        if isinstance(b, ast.Name) and b.id in local:
+            body += [
+                n for n in local[b.id].body if isinstance(n, ast.FunctionDef) and n.name not in own
+            ]
     out = []
-    for node in lc.body:
+    for node in body:
         if not isinstance(node, ast.FunctionDef) or not want(node.name):
             continue
         decos = [ast.unparse(d) for d in node.decorator_list]

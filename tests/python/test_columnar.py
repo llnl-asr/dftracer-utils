@@ -22,6 +22,23 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _cat_batch(lines, *aggs):
+    import dftracer.utils as dft
+    from dftracer.utils.trace import TraceViewer
+
+    from .common import Environment
+
+    with Environment(lines=lines) as env:
+        gz = env.create_test_gzip_file()
+        with dft.index.Indexer(files=[gz]) as ix:
+            ix.ensure()
+        return TraceViewer(gz).group_by("cat").agg(*aggs).collect()
+
+
+def _frame(**cols):
+    return _dataframe_from_arrow(pa.table({k: pa.array(v) for k, v in cols.items()}))
+
+
 def _table():
     return pa.table(
         {
@@ -219,114 +236,81 @@ def test_columnar_where_filters_arrow_table():
 def test_columnar_over_view_batch_stays_in_vec():
     # collect() returns a native VecBatch; the DSL operates on it directly and
     # Arrow appears only at the explicit .to_arrow() edge, never as an input.
-    import dftracer.utils as dft
     from dftracer.utils import DataFrame
-    from dftracer.utils.trace import TraceViewer
 
-    from .common import Environment
+    batch = _cat_batch(100, "count", "sum:dur", "mean:dur")
+    assert isinstance(batch, DataFrame)
+    assert set(["cat", "count", "sum_dur", "mean_dur"]).issubset(batch.keys())
 
-    with Environment(lines=100) as env:
-        gz = env.create_test_gzip_file()
-        with dft.index.Indexer(files=[gz]) as ix:
-            ix.ensure()
+    # A derived metric computed on the vec batch: sum/count == mean.
+    avg = Columnar(F.sum_dur / F.count).apply(batch)
+    mean = batch["mean_dur"].to_arrow()
+    for a, m in zip(avg.to_arrow().to_pylist(), mean.to_pylist()):
+        assert abs(a - m) <= 1e-6 * max(1.0, abs(m))
 
-        batch = TraceViewer(gz).group_by("cat").agg("count", "sum:dur", "mean:dur").collect()
-        assert isinstance(batch, DataFrame)
-        assert set(["cat", "count", "sum_dur", "mean_dur"]).issubset(batch.keys())
-
-        # A derived metric computed on the vec batch: sum/count == mean.
-        avg = Columnar(F.sum_dur / F.count).apply(batch)
-        mean = batch["mean_dur"].to_arrow()
-        for a, m in zip(avg.to_arrow().to_pylist(), mean.to_pylist()):
-            assert abs(a - m) <= 1e-6 * max(1.0, abs(m))
-
-        # where() on a VecBatch keeps everything in vec.
-        hot = where(batch, F.count > lit(0))
-        assert isinstance(hot, DataFrame)
-        assert hot.to_arrow().num_rows == batch.num_rows
+    # where() on a VecBatch keeps everything in vec.
+    hot = where(batch, F.count > lit(0))
+    assert isinstance(hot, DataFrame)
+    assert hot.to_arrow().num_rows == batch.num_rows
 
 
 def test_columnar_batch_to_arrow_and_pandas_roundtrip():
-    import dftracer.utils as dft
-    from dftracer.utils.trace import TraceViewer
 
-    from .common import Environment
-
-    with Environment(lines=100) as env:
-        gz = env.create_test_gzip_file()
-        with dft.index.Indexer(files=[gz]) as ix:
-            ix.ensure()
-        batch = TraceViewer(gz).group_by("cat").agg("count").collect()
-        tbl = batch.to_arrow()
-        assert tbl.num_rows == batch.num_rows
-        df = batch.to_pandas()
-        assert list(df.columns) == list(batch.keys())
-        assert len(df) == batch.num_rows
+    batch = _cat_batch(100, "count")
+    tbl = batch.to_arrow()
+    assert tbl.num_rows == batch.num_rows
+    df = batch.to_pandas()
+    assert list(df.columns) == list(batch.keys())
+    assert len(df) == batch.num_rows
 
 
 def test_columnar_batch_and_column_pickle_roundtrip():
     import pickle
 
-    import dftracer.utils as dft
     from dftracer.utils import DataFrame, Series
-    from dftracer.utils.trace import TraceViewer
 
-    from .common import Environment
+    batch = _cat_batch(100, "count", "sum:dur")
 
-    with Environment(lines=100) as env:
-        gz = env.create_test_gzip_file()
-        with dft.index.Indexer(files=[gz]) as ix:
-            ix.ensure()
-        batch = TraceViewer(gz).group_by("cat").agg("count", "sum:dur").collect()
+    b2 = pickle.loads(pickle.dumps(batch))
+    assert isinstance(b2, DataFrame)
+    assert b2.keys() == batch.keys()
+    assert b2.num_rows == batch.num_rows
+    assert b2.to_arrow().to_pydict() == batch.to_arrow().to_pydict()
 
-        b2 = pickle.loads(pickle.dumps(batch))
-        assert isinstance(b2, DataFrame)
-        assert b2.keys() == batch.keys()
-        assert b2.num_rows == batch.num_rows
-        assert b2.to_arrow().to_pydict() == batch.to_arrow().to_pydict()
-
-        col = batch["count"]
-        c2 = pickle.loads(pickle.dumps(col))
-        assert isinstance(c2, Series)
-        assert c2.to_arrow().to_pylist() == col.to_arrow().to_pylist()
+    col = batch["count"]
+    c2 = pickle.loads(pickle.dumps(col))
+    assert isinstance(c2, Series)
+    assert c2.to_arrow().to_pylist() == col.to_arrow().to_pylist()
 
 
 def test_vecbatch_native_frame_ops():
     # select / rename / with_column / sort_by / head stay entirely in vec.
-    import dftracer.utils as dft
     from dftracer.utils import DataFrame
-    from dftracer.utils.trace import TraceViewer
 
-    from .common import Environment
+    batch = _cat_batch(200, "count", "sum:dur")
 
-    with Environment(lines=200) as env:
-        gz = env.create_test_gzip_file()
-        with dft.index.Indexer(files=[gz]) as ix:
-            ix.ensure()
-        batch = TraceViewer(gz).group_by("cat").agg("count", "sum:dur").collect()
+    proj = batch.select("cat", "count")
+    assert isinstance(proj, DataFrame)
+    assert proj.keys() == ["cat", "count"]
 
-        proj = batch.select("cat", "count")
-        assert isinstance(proj, DataFrame)
-        assert proj.keys() == ["cat", "count"]
+    rn = batch.rename({"count": "n"})
+    assert "n" in rn.keys() and "count" not in rn.keys()
+    assert rn.num_rows == batch.num_rows
 
-        rn = batch.rename({"count": "n"})
-        assert "n" in rn.keys() and "count" not in rn.keys()
-        assert rn.num_rows == batch.num_rows
+    avg = Columnar(F.sum_dur / F.count).apply(batch)
+    wc = batch.with_column("avg_dur", avg)
+    assert "avg_dur" in wc.keys()
+    assert wc["avg_dur"].to_arrow().to_pylist() == avg.to_arrow().to_pylist()
 
-        avg = Columnar(F.sum_dur / F.count).apply(batch)
-        wc = batch.with_column("avg_dur", avg)
-        assert "avg_dur" in wc.keys()
-        assert wc["avg_dur"].to_arrow().to_pylist() == avg.to_arrow().to_pylist()
+    asc = batch.sort_by("count")
+    desc = batch.sort_by("count", descending=True)
+    acol = asc["count"].to_arrow().to_pylist()
+    dcol = desc["count"].to_arrow().to_pylist()
+    assert acol == sorted(acol)
+    assert dcol == sorted(dcol, reverse=True)
 
-        asc = batch.sort_by("count")
-        desc = batch.sort_by("count", descending=True)
-        acol = asc["count"].to_arrow().to_pylist()
-        dcol = desc["count"].to_arrow().to_pylist()
-        assert acol == sorted(acol)
-        assert dcol == sorted(dcol, reverse=True)
-
-        h = batch.head(1)
-        assert h.num_rows == min(1, batch.num_rows)
+    h = batch.head(1)
+    assert h.num_rows == min(1, batch.num_rows)
 
 
 def test_veccolumn_stats_and_elementwise():
@@ -588,42 +572,34 @@ def test_series_a2_shift_topk_sample():
 
 
 def test_vecbatch_topk_and_concat():
-    import dftracer.utils as dft
     from dftracer.utils import DataFrame
-    from dftracer.utils.trace import TraceViewer
 
-    from .common import Environment
+    batch = _cat_batch(200, "count", "sum:dur")
 
-    with Environment(lines=200) as env:
-        gz = env.create_test_gzip_file()
-        with dft.index.Indexer(files=[gz]) as ix:
-            ix.ensure()
-        batch = TraceViewer(gz).group_by("cat").agg("count", "sum:dur").collect()
+    top1 = batch.topk("count", 1, largest=True)
+    assert isinstance(top1, DataFrame)
+    assert top1.num_rows == min(1, batch.num_rows)
+    counts = pa.array(batch["count"]).to_pylist()
+    assert pa.array(top1["count"]).to_pylist()[0] == max(counts)
 
-        top1 = batch.topk("count", 1, largest=True)
-        assert isinstance(top1, DataFrame)
-        assert top1.num_rows == min(1, batch.num_rows)
-        counts = pa.array(batch["count"]).to_pylist()
-        assert pa.array(top1["count"]).to_pylist()[0] == max(counts)
+    # concat a batch with itself doubles the rows.
+    doubled = batch.concat(batch)
+    assert doubled.num_rows == 2 * batch.num_rows
 
-        # concat a batch with itself doubles the rows.
-        doubled = batch.concat(batch)
-        assert doubled.num_rows == 2 * batch.num_rows
-
-        # re-aggregate the doubled batch back by cat: summing the partial counts
-        # recovers 2x the original per-cat count (the partial-merge pattern).
-        regrouped = doubled.group_by("cat", "sum:count", "sum:sum_dur")
-        assert set(regrouped.keys()) == {"cat", "sum_count", "sum_sum_dur"}
-        assert regrouped.num_rows == batch.num_rows
-        base = dict(zip(pa.array(batch["cat"]).to_pylist(), pa.array(batch["count"]).to_pylist()))
-        got = dict(
-            zip(
-                pa.array(regrouped["cat"]).to_pylist(),
-                pa.array(regrouped["sum_count"]).to_pylist(),
-            )
+    # re-aggregate the doubled batch back by cat: summing the partial counts
+    # recovers 2x the original per-cat count (the partial-merge pattern).
+    regrouped = doubled.group_by("cat", "sum:count", "sum:sum_dur")
+    assert set(regrouped.keys()) == {"cat", "sum_count", "sum_sum_dur"}
+    assert regrouped.num_rows == batch.num_rows
+    base = dict(zip(pa.array(batch["cat"]).to_pylist(), pa.array(batch["count"]).to_pylist()))
+    got = dict(
+        zip(
+            pa.array(regrouped["cat"]).to_pylist(),
+            pa.array(regrouped["sum_count"]).to_pylist(),
         )
-        for k, c in base.items():
-            assert got[k] == 2 * c
+    )
+    for k, c in base.items():
+        assert got[k] == 2 * c
 
 
 def test_vecbatch_hash_partition_shuffle():
@@ -1253,13 +1229,7 @@ def test_columnar_null_aware():
 
 
 def test_dataframe_tail_reverse_row_index_sample():
-    tbl = pa.table(
-        {
-            "id": pa.array([1, 2, 3, 4, 5], pa.int64()),
-            "val": pa.array([10, 20, 30, 40, 50], pa.int64()),
-        }
-    )
-    batch = _dataframe_from_arrow(tbl)
+    batch = _frame(id=[1, 2, 3, 4, 5], val=[10, 20, 30, 40, 50])
 
     tail = batch.tail(2)
     assert pa.array(tail["id"]).to_pylist() == [4, 5]
@@ -1281,13 +1251,7 @@ def test_dataframe_tail_reverse_row_index_sample():
 
 
 def test_dataframe_sort_by_multi():
-    tbl = pa.table(
-        {
-            "a": pa.array([2, 1, 2, 1], pa.int64()),
-            "b": pa.array([9, 8, 7, 6], pa.int64()),
-        }
-    )
-    batch = _dataframe_from_arrow(tbl)
+    batch = _frame(a=[2, 1, 2, 1], b=[9, 8, 7, 6])
     s = batch.sort_by_multi(["a", "b"])
     assert pa.array(s["a"]).to_pylist() == [1, 1, 2, 2]
     assert pa.array(s["b"]).to_pylist() == [6, 8, 7, 9]
@@ -1297,13 +1261,7 @@ def test_dataframe_sort_by_multi():
 
 
 def test_dataframe_unique_and_row_masks():
-    tbl = pa.table(
-        {
-            "k": pa.array([1, 2, 1, 3, 2], pa.int64()),
-            "v": pa.array([7, 8, 7, 9, 8], pa.int64()),
-        }
-    )
-    batch = _dataframe_from_arrow(tbl)
+    batch = _frame(k=[1, 2, 1, 3, 2], v=[7, 8, 7, 9, 8])
     u = batch.unique()
     assert u.num_rows == 3
     assert pa.array(u["k"]).to_pylist() == [1, 2, 3]
@@ -1316,13 +1274,7 @@ def test_dataframe_unique_and_row_masks():
 
 
 def test_dataframe_drop_fill_null_count():
-    tbl = pa.table(
-        {
-            "a": pa.array([1, None, 3, 4], pa.int64()),
-            "b": pa.array([5, 6, 7, None], pa.int64()),
-        }
-    )
-    batch = _dataframe_from_arrow(tbl)
+    batch = _frame(a=[1, None, 3, 4], b=[5, 6, 7, None])
 
     nc = batch.null_count()
     assert nc.num_rows == 1
@@ -1353,14 +1305,7 @@ def test_dataframe_describe():
 
 
 def test_dataframe_unpivot_melt():
-    tbl = pa.table(
-        {
-            "id": pa.array([1, 2], pa.int64()),
-            "a": pa.array([10, 20], pa.int64()),
-            "b": pa.array([30, 40], pa.int64()),
-        }
-    )
-    batch = _dataframe_from_arrow(tbl)
+    batch = _frame(id=[1, 2], a=[10, 20], b=[30, 40])
     long = batch.unpivot(["id"], ["a", "b"])
     assert long.column_names == ["id", "variable", "value"]
     assert long.num_rows == 4
@@ -1375,14 +1320,7 @@ def test_dataframe_unpivot_melt():
 
 
 def test_dataframe_unpivot_mixed_numeric_promotes():
-    tbl = pa.table(
-        {
-            "id": pa.array([1, 2], pa.int64()),
-            "i": pa.array([10, 20], pa.int64()),
-            "f": pa.array([1.5, 2.5], pa.float64()),
-        }
-    )
-    batch = _dataframe_from_arrow(tbl)
+    batch = _frame(id=[1, 2], i=[10, 20], f=[1.5, 2.5])
     long = batch.unpivot(["id"], ["i", "f"])
     v = long["value"].to_arrow()
     assert v.type == pa.float64()
@@ -1447,13 +1385,7 @@ def test_dataframe_pivot():
 
 
 def test_dataframe_group_by_dynamic():
-    tbl = pa.table(
-        {
-            "t": pa.array([0, 1, 2, 3, 4, 5], pa.int64()),
-            "v": pa.array([10, 20, 30, 40, 50, 60], pa.int64()),
-        }
-    )
-    batch = _dataframe_from_arrow(tbl)
+    batch = _frame(t=[0, 1, 2, 3, 4, 5], v=[10, 20, 30, 40, 50, 60])
     # tumbling: every=2, period defaults to every.
     g = batch.group_by_dynamic("t", 2, aggs=["sum:v", "count"]).to_arrow().to_pydict()
     assert g["t"] == [0, 2, 4]

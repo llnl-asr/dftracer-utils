@@ -4,10 +4,6 @@
 iteration, lowered to the value tree of the format service (dftu.svc.json and
 dftu.svc.yaml)."""
 
-import gzip
-import os
-import shutil
-import tempfile
 from dataclasses import dataclass
 from typing import Dict, Set
 
@@ -16,26 +12,18 @@ import pytest
 from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 
-from .jit_common import assert_located, load_module
+from .jit_common import BAD_EVENT_HEAD, load_module, requires_cxx, source_error, write_flat_trace
 
 pa = pytest.importorskip("pyarrow")
 
-pytestmark = pytest.mark.skipif(
-    not (shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")),
-    reason="no C++ compiler available for the jit backend",
-)
+pytestmark = requires_cxx
 
 
 @pytest.fixture(scope="module")
 def trace(tmp_path_factory):
-    d = tmp_path_factory.mktemp("value_trace")
-    with gzip.open(os.path.join(d, "t.pfw.gz"), "wt", encoding="utf-8") as fh:
-        for i in range(3):
-            fh.write(
-                f'{{"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":{1000 + i},'
-                f'"dur":{10 + i},"ph":1,"args":{{}}}}\n'
-            )
-    return str(d)
+    return write_flat_trace(
+        tmp_path_factory.mktemp("value_trace"), 3, lambda i: ("read", 1, 10 + i)
+    )
 
 
 def _bytes(results):
@@ -386,23 +374,10 @@ def test_a_value_is_reassigned_in_a_loop_without_leaking(trace, tmp_path):
 
 
 def _err(source):
-    with tempfile.TemporaryDirectory() as tmp:
-        with pytest.raises(jit.JitError) as info:
-            load_module(tmp, "bad_value", source)
-    assert_located(info.value)
-    return info.value
+    return source_error("bad_value", source)
 
 
-_HEAD = """
-from dftracer.utils import jit
-
-@jit.plugin
-class Bad:
-    n: int = 0
-
-    @jit.each_event
-    def step(self, e):
-"""
+_HEAD = BAD_EVENT_HEAD
 
 
 def test_a_json_value_is_not_a_number_or_a_string():

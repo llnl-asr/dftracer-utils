@@ -4,10 +4,7 @@
 ``@jit.finalize`` body. Closed await set: ``jit.sleep``, ``jit.all``, ``jit.any``,
 a task call and a store get."""
 
-import gzip
 import os
-import shutil
-import tempfile
 import time
 from pathlib import Path
 
@@ -16,24 +13,23 @@ import pytest
 from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 
-from .jit_common import assert_located, load_module, plugin_stats
-
-pytestmark = pytest.mark.skipif(
-    not (shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")),
-    reason="no C++ compiler available for the jit backend",
+from .jit_common import (
+    BAD_EVENT_HEAD,
+    load_module,
+    plugin_stats,
+    requires_cxx,
+    source_error,
+    write_flat_trace,
 )
+
+pytestmark = requires_cxx
 
 
 @pytest.fixture(scope="module")
 def trace(tmp_path_factory):
-    d = tmp_path_factory.mktemp("task_trace")
-    with gzip.open(os.path.join(d, "t.pfw.gz"), "wt", encoding="utf-8") as fh:
-        for i in range(12):
-            fh.write(
-                f'{{"name":"read","cat":"POSIX","pid":{1 + i % 3},"tid":1,"ts":{1000 + i},'
-                f'"dur":{10 + i},"ph":1,"args":{{}}}}\n'
-            )
-    return str(d)
+    return write_flat_trace(
+        tmp_path_factory.mktemp("task_trace"), 12, lambda i: ("read", 1 + i % 3, 10 + i)
+    )
 
 
 def _bytes(results):
@@ -577,24 +573,10 @@ def test_a_store_get_after_tasks_that_ran_at_once(trace, tmp_path):
 
 
 def _err(source):
-    with tempfile.TemporaryDirectory() as tmp:
-        with pytest.raises(jit.JitError) as info:
-            load_module(tmp, "bad_flow", source)
-    assert_located(info.value)
-    return info.value
+    return source_error("bad_flow", source)
 
 
-_HEAD = """
-from dftracer.utils import jit
-
-@jit.plugin
-class Bad:
-    n: int = 0
-
-    @jit.each_event
-    def step(self, e):
-        self.n += 1
-"""
+_HEAD = BAD_EVENT_HEAD + "        self.n += 1\n"
 
 
 def test_await_in_a_condition_is_a_compile_error_with_the_location():

@@ -1,19 +1,25 @@
 # SPDX-License-Identifier: MIT
 """The YAML reader and writer of dftracer.utils.formats."""
 
-import gc
 import gzip
 import os
 import subprocess
 import sys
 import textwrap
-from collections.abc import Mapping
 
 import pytest
 
 from dftracer.utils.errors import DFTUtilsReaderError
 from dftracer.utils.formats import json as fjson
 from dftracer.utils.formats import yaml as fyaml
+
+from .formats_common import (
+    assert_dropped_writer_removes_output,
+    assert_non_pair_items_raise_type_error,
+    assert_read_records_holds_about_one_batch,
+    parse_large_array,
+    read_back,
+)
 
 TEXT = """\
 name: demo
@@ -47,13 +53,6 @@ DATA = {
     "items": ["a", "2", {"nested": {"deep": ["1", "2", "3"], "map": {"x": "y"}}}],
     "mapping": {"key": "value", "other": ["p", "q"]},
 }
-
-
-def read_back(path):
-    data = open(path, "rb").read()
-    if data[:2] == b"\x1f\x8b":
-        data = gzip.decompress(data)
-    return data.decode("utf-8")
 
 
 def records_of(path, **kwargs):
@@ -266,27 +265,6 @@ def test_a_value_holds_its_batch_and_a_dropped_one_does_not(tmp_path):
     assert sys.getrefcount(batch) == base
 
 
-_PEAK_SCRIPT = textwrap.dedent(
-    """
-    import resource, sys
-    from dftracer.utils.formats import yaml
-    path, batch_bytes = sys.argv[1], int(sys.argv[2])
-    def peak():
-        if sys.platform == "darwin":
-            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        with open("/proc/self/status") as status:
-            return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
-    for _ in yaml.read_records(path, batch_bytes=1 << 20):
-        break
-    before = peak()
-    count = 0
-    for batch in yaml.read_records(path, batch_bytes=batch_bytes):
-        count += len(batch)
-    print(count, before, peak())
-    """
-)
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_read_records_holds_about_one_batch(tmp_path):
     path = tmp_path / "big.yaml.gz"
@@ -297,19 +275,7 @@ def test_read_records_holds_about_one_batch(tmp_path):
         for _ in range(count // 100_000):
             f.write(chunk)
     size = count * len(text)
-    batch_bytes = 4 << 20
-    got = subprocess.run(
-        [sys.executable, "-I", "-c", _PEAK_SCRIPT, str(path), str(batch_bytes)],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.split()
-    seen, before, after = int(got[0]), int(got[1]), int(got[2])
-    assert seen == count
-    assert size > 30 * batch_bytes
-    # The peak is the process RSS high water: Python has no tracked-bytes API.
-    assert after - before < 3 * batch_bytes
-    assert after - before < size // 3
+    assert_read_records_holds_about_one_batch("yaml", path, count, size)
 
 
 RECORDS = [
@@ -586,55 +552,13 @@ def test_an_unchanged_mutable_record_writes_the_source_bytes(tmp_path):
 
 def test_every_element_of_a_large_array_is_indexed():
     count = 100_000
-    value = fyaml.parse("[" + ",".join(str(i) for i in range(count)) + "]")
-    total = 0
-    for i in range(len(value)):
-        total += value[i].as_int()
-    assert total == count * (count - 1) // 2
-    assert value[-1].as_int() == count - 1
-
-
-class _BadItems(Mapping):
-    """A Mapping whose items() does not give pairs."""
-
-    def __init__(self, items):
-        self._items = items
-
-    def __getitem__(self, key):
-        return 1
-
-    def __iter__(self):
-        return iter(["a"])
-
-    def __len__(self):
-        return 1
-
-    def items(self):
-        return self._items
+    parse_large_array(fyaml, count)
 
 
 @pytest.mark.parametrize("items", [[["a", 1]], [("a",)], [("a", 1, 2)], ["ab"], [1], [()]])
 def test_a_mapping_whose_items_are_not_pairs_raises_type_error(tmp_path, items):
-    bad = _BadItems(items)
-    with fyaml.Writer(tmp_path / "o.yaml") as w:
-        with pytest.raises(TypeError):
-            w.write(bad)
-        with pytest.raises(TypeError):
-            w.write({"k": [bad]})
-        w.write({"ok": 1})
-    m = fyaml.parse("a: 1").mutable()
-    m["x"] = bad
-    with pytest.raises(TypeError):
-        m.to_python()
-    with fyaml.Writer(tmp_path / "p.yaml") as w:
-        with pytest.raises(TypeError):
-            w.write(m)
+    assert_non_pair_items_raise_type_error(fyaml, tmp_path, items, ".yaml", "a: 1")
 
 
 def test_a_writer_dropped_without_close_removes_its_output(tmp_path):
-    path = tmp_path / "dropped.yaml.gz"
-    w = fyaml.Writer(path)
-    w.write({"a": 1})
-    del w
-    gc.collect()
-    assert not path.exists()
+    assert_dropped_writer_removes_output(fyaml, tmp_path / "dropped.yaml.gz")

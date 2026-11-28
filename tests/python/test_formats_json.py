@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 """The JSON reader and writer of dftracer.utils.formats."""
 
-import gc
 import gzip
 import json
 import os
@@ -10,13 +9,20 @@ import sys
 import textwrap
 import threading
 import time
-from collections.abc import Mapping
 
 import pytest
 
 from dftracer.utils.errors import DFTUtilsIOError, DFTUtilsReaderError
 from dftracer.utils.formats import json as fjson
 from dftracer.utils.formats import yaml as fyaml
+
+from .formats_common import (
+    assert_dropped_writer_removes_output,
+    assert_non_pair_items_raise_type_error,
+    assert_read_records_holds_about_one_batch,
+    parse_large_array,
+    read_back,
+)
 
 DOC = {
     "name": "demo",
@@ -45,13 +51,6 @@ def write_lines(path, records, gz=False):
     else:
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
-
-
-def read_back(path):
-    data = open(path, "rb").read()
-    if data[:2] == b"\x1f\x8b":
-        data = gzip.decompress(data)
-    return data.decode("utf-8")
 
 
 @pytest.mark.valgrind
@@ -267,27 +266,6 @@ def test_a_value_holds_its_batch_and_a_dropped_one_does_not(tmp_path):
     assert sys.getrefcount(batch) == base
 
 
-_PEAK_SCRIPT = textwrap.dedent(
-    """
-    import resource, sys
-    from dftracer.utils.formats import json
-    path, batch_bytes = sys.argv[1], int(sys.argv[2])
-    def peak():
-        if sys.platform == "darwin":
-            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        with open("/proc/self/status") as status:
-            return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
-    for _ in json.read_records(path, batch_bytes=1 << 20):
-        break
-    before = peak()
-    count = 0
-    for batch in json.read_records(path, batch_bytes=batch_bytes):
-        count += len(batch)
-    print(count, before, peak())
-    """
-)
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_read_records_holds_about_one_batch(tmp_path):
     path = tmp_path / "big.jsonl.gz"
@@ -298,21 +276,7 @@ def test_read_records_holds_about_one_batch(tmp_path):
         for _ in range(count // 100_000):
             f.write(chunk)
     size = count * (len(line) + 1)
-    batch_bytes = 4 << 20
-    got = subprocess.run(
-        [sys.executable, "-I", "-c", _PEAK_SCRIPT, str(path), str(batch_bytes)],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.split()
-    seen, before, after = int(got[0]), int(got[1]), int(got[2])
-    assert seen == count
-    assert size > 30 * batch_bytes
-    # The peak is the process RSS high water: Python has no tracked-bytes API.
-    # One live batch is about batch_bytes; the loop holds the previous batch
-    # while it reads the next.
-    assert after - before < 3 * batch_bytes
-    assert after - before < size // 3
+    assert_read_records_holds_about_one_batch("json", path, count, size)
 
 
 @pytest.mark.parametrize("name", ["out.jsonl", "out.jsonl.gz"])
@@ -709,61 +673,19 @@ def test_an_unchanged_mutable_value_writes_the_source_bytes(tmp_path):
 
 def test_every_element_of_a_large_array_is_indexed(tmp_path):
     count = 150_000
-    value = fjson.parse("[" + ",".join(str(i) for i in range(count)) + "]")
-    total = 0
-    for i in range(len(value)):
-        total += value[i].as_int()
-    assert total == count * (count - 1) // 2
-    assert value[-1].as_int() == count - 1
+    value = parse_large_array(fjson, count)
     assert value[-count].as_int() == 0
     with pytest.raises(IndexError):
         value[count]
 
 
-class _BadItems(Mapping):
-    """A Mapping whose items() does not give pairs."""
-
-    def __init__(self, items):
-        self._items = items
-
-    def __getitem__(self, key):
-        return 1
-
-    def __iter__(self):
-        return iter(["a"])
-
-    def __len__(self):
-        return 1
-
-    def items(self):
-        return self._items
-
-
 @pytest.mark.parametrize("items", [[["a", 1]], [("a",)], [("a", 1, 2)], ["ab"], [1], [()]])
 def test_a_mapping_whose_items_are_not_pairs_raises_type_error(tmp_path, items):
-    bad = _BadItems(items)
-    with fjson.Writer(tmp_path / "o.jsonl") as w:
-        with pytest.raises(TypeError):
-            w.write(bad)
-        with pytest.raises(TypeError):
-            w.write({"k": [bad]})
-        w.write({"ok": 1})
-    m = fjson.parse("{}").mutable()
-    m["x"] = bad
-    with pytest.raises(TypeError):
-        m.to_python()
-    with fjson.Writer(tmp_path / "p.jsonl") as w:
-        with pytest.raises(TypeError):
-            w.write(m)
+    assert_non_pair_items_raise_type_error(fjson, tmp_path, items, ".jsonl", "{}")
 
 
 def test_a_writer_dropped_without_close_removes_its_output(tmp_path):
-    path = tmp_path / "dropped.jsonl.gz"
-    w = fjson.Writer(path)
-    w.write({"a": 1})
-    del w
-    gc.collect()
-    assert not path.exists()
+    assert_dropped_writer_removes_output(fjson, tmp_path / "dropped.jsonl.gz")
 
 
 def test_two_threads_on_one_record_iterator_do_not_race(tmp_path):

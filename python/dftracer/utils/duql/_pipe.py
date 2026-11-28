@@ -324,28 +324,25 @@ class Pipe:
         reads them as text. A sink is the last stage of a pipeline, so a stage
         after it does not parse. :meth:`sink_trace` and :meth:`sink_table` write
         DFTracer files."""
-        if not isinstance(name, str):
-            raise TypeError(f"a sink name must be a str, not {type(name).__name__}")
-        return self._sink_text("sink " + duql_string(name), options)
+        return self._sink_text("sink ", "name", name, options)
 
     def sink_trace(self, path: str, **options: str) -> Pipe:
         """Ends the pipeline by writing its rows as a DFTracer trace at
         ``path``, e.g. ``sink_trace("out", partition_by="cat")``. The options
         are the arguments of ``LazyFrame.sink_trace`` as strings, with
         ``partition_by`` a comma separated list."""
-        if not isinstance(path, str):
-            raise TypeError(f"a sink path must be a str, not {type(path).__name__}")
-        return self._sink_text("sink trace " + duql_string(path), options)
+        return self._sink_text("sink trace ", "path", path, options)
 
     def sink_table(self, path: str, **options: str) -> Pipe:
         """Ends the pipeline by writing its rows as a ``dftu.table`` file at
         ``path``; the options are those of :meth:`sink_trace` and ``name`` and
         ``meta``."""
-        if not isinstance(path, str):
-            raise TypeError(f"a sink path must be a str, not {type(path).__name__}")
-        return self._sink_text("sink table " + duql_string(path), options)
+        return self._sink_text("sink table ", "path", path, options)
 
-    def _sink_text(self, text: str, options: Mapping[str, str]) -> Pipe:
+    def _sink_text(self, head: str, what: str, target: str, options: Mapping[str, str]) -> Pipe:
+        if not isinstance(target, str):
+            raise TypeError(f"a sink {what} must be a str, not {type(target).__name__}")
+        text = head + duql_string(target)
         for key, value in options.items():
             if not isinstance(value, str):
                 raise TypeError(f"sink option {key!r} must be a str, not {type(value).__name__}")

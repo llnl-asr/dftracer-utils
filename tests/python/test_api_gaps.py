@@ -24,26 +24,24 @@ def _ours(df, expr):
     return df.select(expr.alias("r"))["r"].to_list()
 
 
+def _assert_method_matches_polars(name, scalar):
+    pl = pytest.importorskip("polars")
+    df, data = _expr_frame()
+    pdf = pl.DataFrame(data)
+    for other in (scalar, "b"):
+        ours = getattr(col("a"), name)(col(other) if other == "b" else other)
+        theirs = getattr(pl.col("a"), name)(pl.col(other) if other == "b" else other)
+        assert _ours(df, ours) == pdf.select(theirs.alias("r"))["r"].to_list()
+
+
 class TestExprMethods:
     @pytest.mark.parametrize("name", ["lt", "le", "gt", "ge"])
     def test_comparisons_match_polars(self, name):
-        pl = pytest.importorskip("polars")
-        df, data = _expr_frame()
-        pdf = pl.DataFrame(data)
-        for other in (2, "b"):
-            ours = getattr(col("a"), name)(col(other) if other == "b" else other)
-            theirs = getattr(pl.col("a"), name)(pl.col(other) if other == "b" else other)
-            assert _ours(df, ours) == pdf.select(theirs.alias("r"))["r"].to_list()
+        _assert_method_matches_polars(name, 2)
 
     @pytest.mark.parametrize("name", ["add", "sub", "mul"])
     def test_arithmetic_matches_polars(self, name):
-        pl = pytest.importorskip("polars")
-        df, data = _expr_frame()
-        pdf = pl.DataFrame(data)
-        for other in (3, "b"):
-            ours = getattr(col("a"), name)(col(other) if other == "b" else other)
-            theirs = getattr(pl.col("a"), name)(pl.col(other) if other == "b" else other)
-            assert _ours(df, ours) == pdf.select(theirs.alias("r"))["r"].to_list()
+        _assert_method_matches_polars(name, 3)
 
     def test_truediv_and_neg_match_polars(self):
         pl = pytest.importorskip("polars")

@@ -19,7 +19,8 @@ from dftracer.utils.store import (
     decode,
     encode,
 )
-from dftracer.utils.store import _codec as store_codec
+
+from .store_common import restore_codec_registry
 
 FILE_A = "/traces/a.pfw"
 FILE_B = "/traces/b.pfw"
@@ -27,16 +28,7 @@ FILE_B = "/traces/b.pfw"
 
 @pytest.fixture(autouse=True)
 def clean_registry():
-    by_class = dict(store_codec._by_class)
-    by_id = dict(store_codec._by_id)
-    unaware = set(store_codec._unaware)
-    yield
-    store_codec._by_class.clear()
-    store_codec._by_class.update(by_class)
-    store_codec._by_id.clear()
-    store_codec._by_id.update(by_id)
-    store_codec._unaware.clear()
-    store_codec._unaware.update(unaware)
+    yield from restore_codec_registry()
 
 
 @pytest.fixture
@@ -367,20 +359,24 @@ class TestFork:
         assert snapshot_of(store).get(ns, FILE_A, b"k") == b"parent"
 
 
-def test_shared_namespace_keeps_keys_of_every_writer(tmp_path):
-    path = str(tmp_path / "shared")
+def _put_from_fresh_processes(path, put):
     script = (
         "import sys\n"
         "from dftracer.utils.store import Store\n"
         "store = Store.open(sys.argv[1])\n"
         "ns = store.namespace('artifacts', shared=True)\n"
         "batch = store.batch(ns, None)\n"
-        "batch.put(sys.argv[2].encode(), b'value')\n"
+        f"batch.put({put})\n"
         "batch.commit()\n"
         "store.close()\n"
     )
     for key in ("first", "second", "third"):
         subprocess.run([sys.executable, "-c", script, path, key], check=True)
+
+
+def test_shared_namespace_keeps_keys_of_every_writer(tmp_path):
+    path = str(tmp_path / "shared")
+    _put_from_fresh_processes(path, "sys.argv[2].encode(), b'value'")
     store = Store.open(path)
     ns = store.namespace("artifacts", shared=True)
     assert ns.shared
@@ -574,18 +570,7 @@ class TestModes:
 
     def test_shared_across_writers(self, tmp_path):
         path = str(tmp_path / "typed-shared")
-        script = (
-            "import sys\n"
-            "from dftracer.utils.store import Store\n"
-            "store = Store.open(sys.argv[1])\n"
-            "ns = store.namespace('artifacts', shared=True)\n"
-            "batch = store.batch(ns, None)\n"
-            "batch.put((sys.argv[2], 1), {'writer': sys.argv[2]})\n"
-            "batch.commit()\n"
-            "store.close()\n"
-        )
-        for key in ("first", "second", "third"):
-            subprocess.run([sys.executable, "-c", script, path, key], check=True)
+        _put_from_fresh_processes(path, "(sys.argv[2], 1), {'writer': sys.argv[2]}")
         store = Store.open(path)
         ns = store.namespace("artifacts", shared=True)
         assert ns.shared

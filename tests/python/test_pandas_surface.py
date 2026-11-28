@@ -442,10 +442,13 @@ def test_str_batch_matches_pandas():
         exp = [None if v is None else e for v, e in zip(vals, exp)]
         assert got == exp
 
-    same(s.str.capitalize(), p.str.capitalize())
-    same(s.str.title(), p.str.title())
-    same(s.str.swapcase(), p.str.swapcase())
-    same(s.str.casefold(), p.str.casefold())
+    def both(name, *args, **kwargs):
+        same(getattr(s.str, name)(*args, **kwargs), getattr(p.str, name)(*args, **kwargs))
+
+    both("capitalize")
+    both("title")
+    both("swapcase")
+    both("casefold")
     for m in (
         "isalnum",
         "isalpha",
@@ -458,33 +461,33 @@ def test_str_batch_matches_pandas():
         "istitle",
     ):
         same(getattr(s.str, m)(), getattr(p.str, m)())
-    same(s.str.count("a"), p.str.count("a"))
-    same(s.str.count(""), p.str.count(""))
-    same(s.str.rfind("a"), p.str.rfind("a"))
-    same(s.str.removeprefix("he"), p.str.removeprefix("he"))
-    same(s.str.removesuffix("a"), p.str.removesuffix("a"))
-    same(s.str.repeat(2), p.str.repeat(2))
-    same(s.str.repeat(0), p.str.repeat(0))
+    both("count", "a")
+    both("count", "")
+    both("rfind", "a")
+    both("removeprefix", "he")
+    both("removesuffix", "a")
+    both("repeat", 2)
+    both("repeat", 0)
     for width in (6, 7, 8):
-        same(s.str.center(width, "*"), p.str.center(width, "*"))
-    same(s.str.ljust(5, "."), p.str.ljust(5, "."))
-    same(s.str.rjust(5, "."), p.str.rjust(5, "."))
+        both("center", width, "*")
+    both("ljust", 5, ".")
+    both("rjust", 5, ".")
     same(s.str.cat(s, sep="|"), p.str.cat(p, sep="|"))
     same(s.str.cat("!"), p.str.cat(["!"] * len(p)))
     assert s.str.cat(sep=",") == p.str.cat(sep=",")
-    same(s.str.findall("[a-z]+"), p.str.findall("[a-z]+"))
+    both("findall", "[a-z]+")
     for part in range(3):
         same(s.str.partition("-")[str(part)], p.str.partition("-")[part])
         same(s.str.rpartition("-")[str(part)], p.str.rpartition("-")[part])
     assert s.str.partition("-", expand=False).to_list()[7] == ["a", "-", "b-a"]
     same(s.str.split("-").str.join("+"), p.str.split("-").str.join("+"))
-    same(s.str.get(0), p.str.get(0))
-    same(s.str.get(20), p.str.get(20))
+    both("get", 0)
+    both("get", 20)
     same(s.str.split("-").str.get(1), p.str.split("-").str.get(1))
     same(s.str.split("-").str.get(-1), p.str.split("-").str.get(-1))
-    same(s.str.slice_replace(1, 3, "X"), p.str.slice_replace(1, 3, "X"))
-    same(s.str.slice_replace(2, None, "X"), p.str.slice_replace(2, None, "X"))
-    same(s.str.rsplit("-"), p.str.rsplit("-"))
+    both("slice_replace", 1, 3, "X")
+    both("slice_replace", 2, None, "X")
+    both("rsplit", "-")
     same(Series(["ab", "cab"]).str.index("b"), pd.Series(["ab", "cab"]).str.index("b"))
     same(Series(["ab", "bab"]).str.rindex("b"), pd.Series(["ab", "bab"]).str.rindex("b"))
     with pytest.raises(ValueError):
@@ -1467,14 +1470,17 @@ _UNICODE_ROWS = [
 ]
 
 
+def _same_on_every_path(rows, op, want):
+    assert op(Series.from_list(rows)).to_list() == want
+    df = DataFrame.from_dict({"a": rows})
+    assert df.with_columns(b=op(col("a")))["b"].to_list() == want
+    assert df.lazy().with_columns(b=op(col("a"))).collect()["b"].to_list() == want
+
+
 @pytest.mark.parametrize("form", ["NFC", "NFKC", "NFD", "NFKD"])
 def test_str_normalize_matches_pandas(form):
-    s = Series.from_list(_UNICODE_ROWS)
     want = _clean(pd.Series(_UNICODE_ROWS).str.normalize(form).tolist())
-    assert s.str.normalize(form).to_list() == want
-    df = DataFrame.from_dict({"a": _UNICODE_ROWS})
-    assert df.with_columns(b=col("a").str.normalize(form))["b"].to_list() == want
-    assert df.lazy().with_columns(b=col("a").str.normalize(form)).collect()["b"].to_list() == want
+    _same_on_every_path(_UNICODE_ROWS, lambda x: x.str.normalize(form), want)
 
 
 def test_str_normalize_rejects_a_bad_form():
@@ -1513,10 +1519,7 @@ def test_str_translate_matches_pandas(table):
     rows = _translate_rows()
     ref = {(ord(k) if isinstance(k, str) else k): v for k, v in table.items()}
     want = _clean(pd.Series(rows).str.translate(ref).tolist())
-    assert Series.from_list(rows).str.translate(table).to_list() == want
-    df = DataFrame.from_dict({"a": rows})
-    assert df.with_columns(b=col("a").str.translate(table))["b"].to_list() == want
-    assert df.lazy().with_columns(b=col("a").str.translate(table)).collect()["b"].to_list() == want
+    _same_on_every_path(rows, lambda x: x.str.translate(table), want)
 
 
 def test_str_translate_rejects_a_bad_table():

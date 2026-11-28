@@ -247,7 +247,7 @@ def decorator_error(fn: Callable[..., Any], decorator: str, reason: str) -> JitE
     return err
 
 
-class _Located:
+class _Located(BaseException):
     """The parts a runtime failure of a compiled plugin carries: the message
     and the ``file:line:col`` of the ``raise`` (or the call that failed)."""
 
@@ -256,7 +256,15 @@ class _Located:
     line: Optional[int]
     col: Optional[int]
 
-    def _locate(self, message: str, file: str | None, line: int | None, col: int | None) -> None:
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        file: str | None = None,
+        line: int | None = None,
+        col: int | None = None,
+    ) -> None:
+        super().__init__(_runtime_text(message, file, line, col))
         self.message = message
         self.file = file
         self.line = line
@@ -277,17 +285,6 @@ class Error(_Located, Exception):
     parse error, a store read). ``message`` is the text of the failure, ``file``,
     ``line`` and ``col`` the place of the call in the plugin source. A body
     catches it with ``except jit.Error`` or one of its subclasses."""
-
-    def __init__(
-        self,
-        message: str = "",
-        *,
-        file: str | None = None,
-        line: int | None = None,
-        col: int | None = None,
-    ) -> None:
-        Exception.__init__(self, _runtime_text(message, file, line, col))
-        self._locate(message, file, line, col)
 
 
 class NotFound(Error):
@@ -314,50 +311,17 @@ class Fatal(_Located, Exception):
     and the caller of the run gets this exception with the message and the
     location of the ``raise``. A body cannot catch it."""
 
-    def __init__(
-        self,
-        message: str = "",
-        *,
-        file: str | None = None,
-        line: int | None = None,
-        col: int | None = None,
-    ) -> None:
-        Exception.__init__(self, _runtime_text(message, file, line, col))
-        self._locate(message, file, line, col)
-
 
 class SkipRest(_Located, Exception):
     """``raise jit.SkipRest()`` in a compiled body stops the rest of the current
     batch (or the rest of a task) without an error: the work done so far is kept.
     It never reaches the caller of a run."""
 
-    def __init__(
-        self,
-        message: str = "",
-        *,
-        file: str | None = None,
-        line: int | None = None,
-        col: int | None = None,
-    ) -> None:
-        Exception.__init__(self, _runtime_text(message, file, line, col))
-        self._locate(message, file, line, col)
 
-
-class Cancelled(_Located, BaseException):
+class Cancelled(_Located):
     """``raise jit.Cancelled()`` in a compiled body ends the run with status
     ``DFTU_E_CANCELLED``. It derives from ``BaseException``, so ``except
     Exception`` in the caller does not swallow it; a body cannot catch it."""
-
-    def __init__(
-        self,
-        message: str = "",
-        *,
-        file: str | None = None,
-        line: int | None = None,
-        col: int | None = None,
-    ) -> None:
-        BaseException.__init__(self, _runtime_text(message, file, line, col))
-        self._locate(message, file, line, col)
 
 
 def _rebuild_runtime(

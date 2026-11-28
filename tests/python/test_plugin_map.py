@@ -10,34 +10,28 @@ Python.
 """
 
 import gzip
-import shutil
 
 import pytest
 
 from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins, unnest
 
+from .jit_common import (
+    DUR_EVENTS,
+    SEQ_EVENTS,
+    requires_cxx,
+    string_lists_by_pid,
+    write_dur_trace,
+    write_seq_trace,
+    write_trace,
+)
+
 np = pytest.importorskip("numpy")
 sparse = pytest.importorskip("scipy.sparse")
 pa = pytest.importorskip("pyarrow")
 
-_HAS_CXX = bool(shutil.which("c++") or shutil.which("clang++") or shutil.which("g++"))
-_needs_cxx = pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler for the jit backend")
 
-
-def _write_trace(path: str, n: int, pids, files) -> None:
-    with gzip.open(path, "wt", encoding="utf-8") as f:
-        for i in range(n):
-            pid = pids[i % len(pids)]
-            fhash = files[i % len(files)]
-            f.write(
-                f'{{"name":"read","cat":"POSIX","pid":{pid},"tid":1,'
-                f'"ts":{1000 + i},"dur":{10 + i},"ph":1,'
-                f'"args":{{"fhash":"{fhash}","ret":{i}}}}}\n'
-            )
-
-
-@_needs_cxx
+@requires_cxx
 def test_process_file_edges_builds_adjacency(tmp_path):
     @jit.plugin
     class ProcessFileEdges:
@@ -51,7 +45,7 @@ def test_process_file_edges_builds_adjacency(tmp_path):
     n = 60
     pids = [1, 2]
     files = ["fileA", "fileB", "fileC"]
-    _write_trace(str(tmp_path / "trace.pfw.gz"), n, pids, files)
+    write_trace(str(tmp_path / "trace.pfw.gz"), n, pids, files)
 
     plugins = Plugins([ProcessFileEdges])
     run = plugins.run(str(tmp_path))
@@ -75,7 +69,7 @@ def test_process_file_edges_builds_adjacency(tmp_path):
     assert int(adj.sum()) == n
 
 
-@_needs_cxx
+@requires_cxx
 def test_process_file_edges_wide_builds_product_columns(tmp_path):
     @jit.plugin
     class Wide:
@@ -93,7 +87,7 @@ def test_process_file_edges_wide_builds_product_columns(tmp_path):
     n = 60
     pids = [1, 2]
     files = ["fileA", "fileB", "fileC"]
-    _write_trace(str(tmp_path / "trace.pfw.gz"), n, pids, files)
+    write_trace(str(tmp_path / "trace.pfw.gz"), n, pids, files)
 
     plugins = Plugins([Wide])
     run = plugins.run(str(tmp_path))
@@ -109,7 +103,7 @@ def test_process_file_edges_wide_builds_product_columns(tmp_path):
     assert float(v1.sum()) == float(sum(10 + i for i in range(n)))
 
 
-@_needs_cxx
+@requires_cxx
 def test_name_edges_resolves_str_key_column(tmp_path):
     @jit.plugin
     class NameEdges:
@@ -122,7 +116,7 @@ def test_name_edges_resolves_str_key_column(tmp_path):
     n = 60
     pids = [1, 2]
     files = ["fileA", "fileB", "fileC"]
-    _write_trace(str(tmp_path / "trace.pfw.gz"), n, pids, files)
+    write_trace(str(tmp_path / "trace.pfw.gz"), n, pids, files)
 
     plugins = Plugins([NameEdges])
     run = plugins.run(str(tmp_path))
@@ -138,7 +132,7 @@ def test_name_edges_resolves_str_key_column(tmp_path):
     assert int(val.sum()) == n
 
 
-@_needs_cxx
+@requires_cxx
 def test_process_file_set_builds_list_string_column(tmp_path):
     @jit.plugin
     class FileSet:
@@ -152,7 +146,7 @@ def test_process_file_set_builds_list_string_column(tmp_path):
     n = 60
     pids = [1, 2]
     files = ["fileA", "fileB", "fileC"]
-    _write_trace(str(tmp_path / "trace.pfw.gz"), n, pids, files)
+    write_trace(str(tmp_path / "trace.pfw.gz"), n, pids, files)
 
     plugins = Plugins([FileSet])
     run = plugins.run(str(tmp_path))
@@ -172,16 +166,12 @@ def test_process_file_set_builds_list_string_column(tmp_path):
     assert by_pid[2] == sorted(files)
 
 
-def _write_seq_trace(path: str, events) -> None:
-    with gzip.open(path, "wt", encoding="utf-8") as f:
-        for pid, name, ts in events:
-            f.write(
-                f'{{"name":"{name}","cat":"POSIX","pid":{pid},"tid":1,'
-                f'"ts":{ts},"dur":1,"ph":1,"args":{{}}}}\n'
-            )
+def _list_by_pid(tmp_path, plugin, write, events, result):
+    write(str(tmp_path / "trace.pfw.gz"), events)
+    return string_lists_by_pid(Plugins([plugin]).run(str(tmp_path)), result)
 
 
-@_needs_cxx
+@requires_cxx
 def test_process_event_seq_builds_ts_ordered_list(tmp_path):
     @jit.plugin
     class EventSeq:
@@ -192,31 +182,12 @@ def test_process_event_seq_builds_ts_ordered_list(tmp_path):
             self.process_event_seq[(e.pid,)].append(e.name, order_by=e.ts)
 
     # File order differs from ts order: pid 1 -> [a,b,c] by ts.
-    events = [
-        (1, "c", 30),
-        (1, "a", 10),
-        (1, "b", 20),
-        (2, "y", 5),
-        (2, "x", 1),
-    ]
-    _write_seq_trace(str(tmp_path / "trace.pfw.gz"), events)
-
-    plugins = Plugins([EventSeq])
-    run = plugins.run(str(tmp_path))
-
-    tbl = pa.table(run.results["process_event_seq"])
-    assert tbl.column_names == ["k0", "value"]
-
-    vtype = tbl.schema.field("value").type
-    assert pa.types.is_list(vtype)
-    assert pa.types.is_string(vtype.value_type)
-
-    by_pid = {k: v for k, v in zip(tbl.column("k0").to_pylist(), tbl.column("value").to_pylist())}
+    by_pid = _list_by_pid(tmp_path, EventSeq, write_seq_trace, SEQ_EVENTS, "process_event_seq")
     assert by_pid[1] == ["a", "b", "c"]
     assert by_pid[2] == ["x", "y"]
 
 
-@_needs_cxx
+@requires_cxx
 def test_many_keys_stay_one_accumulator(tmp_path):
     # One accumulator per name regardless of key cardinality: 300 distinct
     # (pid, file) keys all land in the same finalized frame.
@@ -248,16 +219,7 @@ def test_many_keys_stay_one_accumulator(tmp_path):
     assert len(set(int(x) for x in k0)) == keys
 
 
-def _write_dur_trace(path: str, events) -> None:
-    with gzip.open(path, "wt", encoding="utf-8") as f:
-        for pid, dur, ts in events:
-            f.write(
-                f'{{"name":"read","cat":"POSIX","pid":{pid},"tid":1,'
-                f'"ts":{ts},"dur":{dur},"ph":1,"args":{{}}}}\n'
-            )
-
-
-@_needs_cxx
+@requires_cxx
 def test_process_pid_durs_builds_ts_ordered_int64_list(tmp_path):
     @jit.plugin
     class PidDurs:
@@ -268,27 +230,7 @@ def test_process_pid_durs_builds_ts_ordered_int64_list(tmp_path):
             self.process_pid_durs[(e.pid,)].append(e.dur, order_by=e.ts)
 
     # File order differs from ts order: pid 1 durations by ts -> [20,5,20,8].
-    events = [
-        (1, 20, 10),
-        (1, 5, 20),
-        (1, 20, 30),
-        (1, 8, 40),
-        (2, 3, 1),
-        (2, 7, 5),
-    ]
-    _write_dur_trace(str(tmp_path / "trace.pfw.gz"), events)
-
-    plugins = Plugins([PidDurs])
-    run = plugins.run(str(tmp_path))
-
-    tbl = pa.table(run.results["process_pid_durs"])
-    assert tbl.column_names == ["k0", "value"]
-
-    vtype = tbl.schema.field("value").type
-    assert pa.types.is_list(vtype)
-    assert pa.types.is_string(vtype.value_type)
-
-    by_pid = {k: v for k, v in zip(tbl.column("k0").to_pylist(), tbl.column("value").to_pylist())}
+    by_pid = _list_by_pid(tmp_path, PidDurs, write_dur_trace, DUR_EVENTS, "process_pid_durs")
     assert by_pid[1] == ["20", "5", "20", "8"]
     assert by_pid[2] == ["3", "7"]
 
@@ -350,7 +292,7 @@ def test_unnest_empty_list_drop_vs_keep_empty():
     assert kept.column("files").to_pylist() == ["a", None, "b"]
 
 
-@_needs_cxx
+@requires_cxx
 def test_unnest_aggregated_set_recovers_edges(tmp_path):
     # jit.list is the list-producing verb (jit.set joins its distinct values
     # into one String cell), so it is what unnest explodes back into rows.
@@ -366,7 +308,7 @@ def test_unnest_aggregated_set_recovers_edges(tmp_path):
     n = 60
     pids = [1, 2]
     files = ["fileA", "fileB", "fileC"]
-    _write_trace(str(tmp_path / "trace.pfw.gz"), n, pids, files)
+    write_trace(str(tmp_path / "trace.pfw.gz"), n, pids, files)
 
     plugins = Plugins([FileSet])
     run = plugins.run(str(tmp_path))

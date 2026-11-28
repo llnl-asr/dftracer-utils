@@ -34,6 +34,17 @@ def _agg_event_count(files, index_dir):
     return int(pc.sum(pa.table(tbl)["count"]).as_py() or 0)
 
 
+def _serial_event_count(env, files):
+    serial_dir = os.path.join(env.temp_dir, "idx_serial")
+    os.makedirs(serial_dir, exist_ok=True)
+    Indexer(
+        files=files,
+        index_dir=serial_dir,
+        aggregation_config=AGG_CFG,
+    ).build(force=True)
+    return _agg_event_count(files, serial_dir)
+
+
 def _build_distributed(env, pids, num_events=100):
     files = [env.create_dft_trace_file_with_pid(f"trace_p{p}.pfw.gz", p, num_events) for p in pids]
     index_dir = os.path.join(env.temp_dir, "idx")
@@ -146,14 +157,7 @@ class TestDistributedWithDask:
                 assert len(status.ready) == len(files)
                 assert len(status.needs_work) == 0
 
-                serial_dir = os.path.join(env.temp_dir, "idx_serial")
-                os.makedirs(serial_dir, exist_ok=True)
-                Indexer(
-                    files=files,
-                    index_dir=serial_dir,
-                    aggregation_config=AGG_CFG,
-                ).build(force=True)
-                serial_count = _agg_event_count(files, serial_dir)
+                serial_count = _serial_event_count(env, files)
                 assert serial_count > 0
                 assert _agg_event_count(files, index_dir) == serial_count
 
@@ -192,14 +196,7 @@ class TestDistributedWholeFiles:
                 )
                 assert sorted(result["per_worker"]) == [1, 1]
 
-                serial_dir = os.path.join(env.temp_dir, "idx_serial")
-                os.makedirs(serial_dir, exist_ok=True)
-                Indexer(
-                    files=files,
-                    index_dir=serial_dir,
-                    aggregation_config=AGG_CFG,
-                ).build(force=True)
-                serial_count = _agg_event_count(files, serial_dir)
+                serial_count = _serial_event_count(env, files)
                 assert serial_count > 1600
                 assert _agg_event_count(files, index_dir) == serial_count
 

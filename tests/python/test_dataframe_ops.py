@@ -11,6 +11,7 @@ blocked.
 """
 
 import builtins
+import contextlib
 import sys
 
 import pytest
@@ -32,6 +33,38 @@ def _df(mapping):
 
 def _dict(df):
     return df.to_arrow().to_pydict()
+
+
+def _tk_frame():
+    tk_type = pa.list_(pa.struct([("value", pa.string()), ("count", pa.int64())]))
+    return _df(
+        {
+            "pid": [1, 2],
+            "tk": pa.array(
+                [[{"value": "read", "count": 5}, {"value": "write", "count": 7}], []], tk_type
+            ),
+        }
+    )
+
+
+@contextlib.contextmanager
+def _pyarrow_blocked():
+    real_import = builtins.__import__
+
+    def blocked(name, *args, **kwargs):
+        if name == "pyarrow" or name.startswith("pyarrow."):
+            raise ImportError("pyarrow blocked for this test")
+        return real_import(name, *args, **kwargs)
+
+    saved = {k: v for k, v in sys.modules.items() if k == "pyarrow" or k.startswith("pyarrow.")}
+    for k in saved:
+        del sys.modules[k]
+    builtins.__import__ = blocked
+    try:
+        yield
+    finally:
+        builtins.__import__ = real_import
+        sys.modules.update(saved)
 
 
 def _col(df, name):
@@ -124,9 +157,9 @@ def test_to_ipc_roundtrips_via_arrow_reader():
 def test_window_row_number_running_sum_lag():
     df = _df({"pid": [1, 1, 1, 2], "ts": [10, 20, 30, 5], "dur": [1, 2, 3, 4]})
     out = df.window(
-        partition_by=["pid"],
-        order_by=["ts"],
-        specs=[
+        ["pid"],
+        ["ts"],
+        [
             ("row_number", "rn"),
             ("running_sum", "dur", "cum"),
             ("lag", "dur", 1, "prev"),
@@ -142,13 +175,9 @@ def test_window_row_number_running_sum_lag():
 def test_window_frame_ntile_first_value():
     df = _df({"g": [1, 1, 1, 1], "ts": [1, 2, 3, 4], "x": [10, 20, 30, 40]})
     out = df.window(
-        partition_by=["g"],
-        order_by=["ts"],
-        specs=[
-            ("frame_sum", "x", 1, 1, "fs"),
-            ("ntile", 2, "nt"),
-            ("first_value", "x", "fv"),
-        ],
+        ["g"],
+        ["ts"],
+        [("frame_sum", "x", 1, 1, "fs"), ("ntile", 2, "nt"), ("first_value", "x", "fv")],
     )
     assert _col(out, "fs") == [30, 60, 90, 70]
     assert _col(out, "nt") == [1, 1, 2, 2]
@@ -158,9 +187,9 @@ def test_window_frame_ntile_first_value():
 def test_window_fill_forward_and_frame_min_periods():
     df = _df({"g": [1, 1, 1, 2, 2], "ts": [1, 2, 3, 1, 2], "x": [None, 10, None, 5, None]})
     out = df.window(
-        partition_by=["g"],
-        order_by=["ts"],
-        specs=[
+        ["g"],
+        ["ts"],
+        [
             ("fill_forward", "x", "ff"),
             ("frame_sum", "x", 1, 0, "fs"),
             ("frame_sum", "x", 1, 0, "fs2", 2),
@@ -175,9 +204,7 @@ def test_window_fill_forward_and_frame_min_periods():
     assert _col(out, "fm2") == [None, None, None, None, None]
     assert _col(out, "avg") == [None, None, None, None, None]
     two = _df({"g": [1, 1, 1], "ts": [1, 2, 3], "x": [4, 6, None]}).window(
-        partition_by=["g"],
-        order_by=["ts"],
-        specs=[("frame_mean", "x", 1, 0, "avg", 2), ("frame_min", "x", 1, 0, "lo", 2)],
+        ["g"], ["ts"], [("frame_mean", "x", 1, 0, "avg", 2), ("frame_min", "x", 1, 0, "lo", 2)]
     )
     assert _col(two, "avg") == [None, 5.0, None]
     assert _col(two, "lo") == [None, 4, None]
@@ -186,9 +213,9 @@ def test_window_fill_forward_and_frame_min_periods():
 def test_window_range_frame_includes_peers_within_width():
     df = _df({"g": [1, 1, 1, 1, 1], "k": [1, 2, 2, 4, 7], "x": [1, 10, 100, 1000, 10000]})
     out = df.window(
-        partition_by=["g"],
-        order_by=["k"],
-        specs=[
+        ["g"],
+        ["k"],
+        [
             ("frame_sum", "x", 2, 0, "rng", 0, "range"),
             ("frame_sum", "x", 2, 0, "rws", 0, "rows"),
             ("frame_count", "x", 2, 0, "n", 0, "range"),
@@ -204,13 +231,7 @@ def test_window_range_frame_includes_peers_within_width():
 def test_window_rank_dense_rank_sessionize():
     df = _df({"g": [1, 1, 1, 1], "ts": [10, 10, 20, 100]})
     out = df.window(
-        partition_by=["g"],
-        order_by=["ts"],
-        specs=[
-            ("rank", "rk"),
-            ("dense_rank", "dr"),
-            ("sessionize", "ts", 15, "sess"),
-        ],
+        ["g"], ["ts"], [("rank", "rk"), ("dense_rank", "dr"), ("sessionize", "ts", 15, "sess")]
     )
     assert _col(out, "rk") == [1, 1, 3, 4]
     assert _col(out, "dr") == [1, 1, 2, 3]
@@ -230,8 +251,8 @@ def test_sessionize_end_span_and_null_time():
         ("sessionize", "ts", 50, "by_start"),
         ("sessionize", "ts", 500, "capped", None, 200),
     ]
-    out = df.window(partition_by=["k"], order_by=["ts"], specs=specs)
-    lazy = df.lazy().window(partition_by=["k"], order_by=["ts"], specs=specs).collect()
+    out = df.window(["k"], ["ts"], specs)
+    lazy = df.lazy().window(["k"], ["ts"], specs).collect()
     for name in ("by_end", "by_start", "capped"):
         assert _col(lazy, name) == _col(out, name)
     rows = sorted(
@@ -241,7 +262,7 @@ def test_sessionize_end_span_and_null_time():
     assert [r[2] for r in rows] == [1, 1, 2, 2, 3, 1, None]
     assert [r[3] for r in rows] == [1, 1, 2, 2, 2, 1, None]
     with pytest.raises(Exception):
-        df.window(partition_by=["k"], order_by=["ts"], specs=[("sessionize", "ts", -1, "s")])
+        df.window(["k"], ["ts"], [("sessionize", "ts", -1, "s")])
 
 
 def test_gap_fill_modes():
@@ -569,15 +590,7 @@ def test_lazy_relational_ops_match_eager():
     with pytest.raises(ValueError):
         base.lazy().compare_agg(variant.lazy(), 0)
 
-    tk_type = pa.list_(pa.struct([("value", pa.string()), ("count", pa.int64())]))
-    nested = _df(
-        {
-            "pid": [1, 2],
-            "tk": pa.array(
-                [[{"value": "read", "count": 5}, {"value": "write", "count": 7}], []], tk_type
-            ),
-        }
-    )
+    nested = _tk_frame()
     un = nested.lazy().unnest("tk")
     assert un.columns == ["pid", "value", "count"]
     assert "unnest tk" in un.explain()
@@ -706,15 +719,7 @@ def test_unnest_keep_empty():
 
 
 def test_unnest_struct_list_flattens_fields():
-    tk_type = pa.list_(pa.struct([("value", pa.string()), ("count", pa.int64())]))
-    df = _df(
-        {
-            "pid": [1, 2],
-            "tk": pa.array(
-                [[{"value": "read", "count": 5}, {"value": "write", "count": 7}], []], tk_type
-            ),
-        }
-    )
+    df = _tk_frame()
     out = df.unnest("tk")
     assert out.to_arrow().column_names == ["pid", "value", "count"]
     assert _col(out, "pid") == [1, 1]
@@ -829,18 +834,7 @@ def test_series_analytical_ops_are_native():
     asc = Series.from_arrow(pa.array([10, 20, 30]))
     needles = Series.from_arrow(pa.array([15, 25]))
 
-    real_import = builtins.__import__
-
-    def blocked(name, *args, **kwargs):
-        if name == "pyarrow" or name.startswith("pyarrow."):
-            raise ImportError("pyarrow blocked for this test")
-        return real_import(name, *args, **kwargs)
-
-    saved = {k: v for k, v in sys.modules.items() if k == "pyarrow" or k.startswith("pyarrow.")}
-    for k in saved:
-        del sys.modules[k]
-    builtins.__import__ = blocked
-    try:
+    with _pyarrow_blocked():
         srt = col.sort()
         assert isinstance(srt, Series)
         assert list(srt.to_numpy()) == [10, 10, 20, 30]
@@ -865,9 +859,6 @@ def test_series_analytical_ops_are_native():
 
         assert col.is_sorted() is False
         assert asc.is_sorted() is True
-    finally:
-        builtins.__import__ = real_import
-        sys.modules.update(saved)
 
 
 def test_methods_need_no_pyarrow():
@@ -876,18 +867,7 @@ def test_methods_need_no_pyarrow():
     left = _df({"pid": [1, 1, 2], "ts": [10, 20, 5], "dur": [1, 2, 4]})
     right = _df({"pid": [1, 2], "rv": [100, 200]})
 
-    real_import = builtins.__import__
-
-    def blocked(name, *args, **kwargs):
-        if name == "pyarrow" or name.startswith("pyarrow."):
-            raise ImportError("pyarrow blocked for this test")
-        return real_import(name, *args, **kwargs)
-
-    saved = {k: v for k, v in sys.modules.items() if k == "pyarrow" or k.startswith("pyarrow.")}
-    for k in saved:
-        del sys.modules[k]
-    builtins.__import__ = blocked
-    try:
+    with _pyarrow_blocked():
         with pytest.raises(ImportError):
             __import__("pyarrow")
 
@@ -907,9 +887,6 @@ def test_methods_need_no_pyarrow():
         # a per-column primitive is equally pyarrow-free.
         assert left["dur"].is_sorted() is True  # dur == [1, 2, 4]
         assert left["ts"].is_sorted() is False  # ts == [10, 20, 5]
-    finally:
-        builtins.__import__ = real_import
-        sys.modules.update(saved)
 
 
 def test_sort_nulls_first_select_expr_and_with_columns():

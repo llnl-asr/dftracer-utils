@@ -178,6 +178,16 @@ class TestDistributedIndex:
         )
         return {k: sorted(v) for k, v in table.items()}
 
+    def _assert_one_store_then_index_locally(self, env, files, index_path):
+        assert os.path.isdir(os.path.join(index_path, "store"))
+        assert not os.path.exists(os.path.join(index_path, "shards"))
+        assert not os.path.exists(os.path.join(index_path, "shards.json"))
+
+        local = determine_index_path(files[0], os.path.join(env.temp_dir, "local"))
+        with dftu_utils.index.Indexer(files=files, index_dir=os.path.dirname(local)) as ix:
+            ix.ensure()
+        return os.path.dirname(local)
+
     def test_inline_build_merges_into_the_index_root(self):
         from dftracer.utils.dask import distributed_index
 
@@ -187,14 +197,8 @@ class TestDistributedIndex:
             result = distributed_index(files=files, index_dir=index_path)
 
             assert result["total_files"] == 4
-            assert os.path.isdir(os.path.join(index_path, "store"))
-            assert not os.path.exists(os.path.join(index_path, "shards"))
-            assert not os.path.exists(os.path.join(index_path, "shards.json"))
-
-            local = determine_index_path(files[0], os.path.join(env.temp_dir, "local"))
-            with dftu_utils.index.Indexer(files=files, index_dir=os.path.dirname(local)) as ix:
-                ix.ensure()
-            assert self._query(files, index_path) == self._query(files, os.path.dirname(local))
+            local_dir = self._assert_one_store_then_index_locally(env, files, index_path)
+            assert self._query(files, index_path) == self._query(files, local_dir)
 
     def test_merges_worker_shards_into_the_index_root(self):
         from dask.distributed import Client, LocalCluster
@@ -217,20 +221,14 @@ class TestDistributedIndex:
             assert result["total_files"] == 4
             assert sum(result["per_worker"]) == 4
             # Every shard arrived, so the merge left one store and no bookkeeping.
-            assert os.path.isdir(os.path.join(index_path, "store"))
-            assert not os.path.exists(os.path.join(index_path, "shards"))
-            assert not os.path.exists(os.path.join(index_path, "shards.json"))
-
-            local = determine_index_path(files[0], os.path.join(env.temp_dir, "local"))
-            with dftu_utils.index.Indexer(files=files, index_dir=os.path.dirname(local)) as ix:
-                ix.ensure()
+            local_dir = self._assert_one_store_then_index_locally(env, files, index_path)
 
             with dftu_utils.index.Indexer(files=files, index_dir=env.temp_dir) as ix:
                 status = ix.status()
             assert sorted(status.ready) == sorted(files)
             assert status.needs_work == []
             assert Index(index_path).find_stale_files(files)["stale"] is False
-            assert self._query(files, index_path) == self._query(files, os.path.dirname(local))
+            assert self._query(files, index_path) == self._query(files, local_dir)
 
 
 @pytest.mark.skipif(not DASK_AVAILABLE, reason="Dask not available")

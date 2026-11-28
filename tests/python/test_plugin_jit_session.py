@@ -12,7 +12,14 @@ import pytest
 from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 
-from .jit_common import HAS_CXX, trace_dir, write_homog_trace, write_trace
+from .jit_common import (
+    indexed_viewer,
+    pairs_of,
+    requires_cxx,
+    run_plugin,
+    write_homog_trace,
+    write_trace,
+)
 
 pa = pytest.importorskip("pyarrow")
 
@@ -26,16 +33,13 @@ class _SessionCounts:
         self.hits[(e.pid,)] += 1
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_plugin_fused_in_session(tmp_path):
     import dftracer.utils as dftu
 
     gz = str(tmp_path / "t.pfw.gz")
     write_trace(gz, 10, [100, 200, 300], ["f0"])
-    with dftu.index.Indexer(files=[gz], index_dir=str(tmp_path)) as ix:
-        ix.ensure()
-
-    tv = dftu.trace.TraceViewer(gz, index_dir=str(tmp_path))
+    tv = indexed_viewer(tmp_path, [gz], gz)
     with tv.session() as s:
         by_cat = s.collect(tv.group_by("cat").agg("count"))
         counts = s.attach(Plugins([_SessionCounts]))
@@ -60,17 +64,13 @@ class _SessionDurs:
         self.total[(e.pid,)] += e.dur
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_session_attach_built_plugin_set(tmp_path):
-    import dftracer.utils as dftu
 
     gz = str(tmp_path / "t.pfw.gz")
     write_trace(gz, 10, [100, 200, 300], ["f0"])
-    with dftu.index.Indexer(files=[gz], index_dir=str(tmp_path)) as ix:
-        ix.ensure()
-
     plugins = Plugins([_SessionCounts, _SessionDurs])
-    tv = dftu.trace.TraceViewer(gz, index_dir=str(tmp_path))
+    tv = indexed_viewer(tmp_path, [gz], gz)
     with tv.session() as s:
         by_cat = s.collect(tv.group_by("cat").agg("count"))
         attached = s.attach(plugins)
@@ -88,17 +88,13 @@ def test_session_attach_built_plugin_set(tmp_path):
     assert total["value"].sum() == pytest.approx(sum(10 + i for i in range(10)))
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_session_attach_same_set_twice_folds_it_once_each(tmp_path):
-    import dftracer.utils as dftu
 
     gz = str(tmp_path / "t.pfw.gz")
     write_trace(gz, 4, [100], ["f0"])
-    with dftu.index.Indexer(files=[gz], index_dir=str(tmp_path)) as ix:
-        ix.ensure()
-
     plugins = Plugins([_SessionCounts])
-    tv = dftu.trace.TraceViewer(gz, index_dir=str(tmp_path))
+    tv = indexed_viewer(tmp_path, [gz], gz)
     s = tv.session()
     first = s.attach(plugins)
     second = s.attach(plugins)
@@ -108,21 +104,17 @@ def test_session_attach_same_set_twice_folds_it_once_each(tmp_path):
         assert int(hits["value"].sum()) == 4
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_session_attach_handle_read_before_execute_triggers_it(tmp_path):
     # Session Handles (collect/sink/.../attach) all share one contract: a
     # read before an explicit execute() triggers it rather than raising, so
     # `attached.result()` alone - with no `with` block and no s.execute() call
     # - still resolves correctly.
-    import dftracer.utils as dftu
 
     gz = str(tmp_path / "t.pfw.gz")
     write_trace(gz, 6, [100], ["f0"])
-    with dftu.index.Indexer(files=[gz], index_dir=str(tmp_path)) as ix:
-        ix.ensure()
-
     plugins = Plugins([_SessionCounts])
-    tv = dftu.trace.TraceViewer(gz, index_dir=str(tmp_path))
+    tv = indexed_viewer(tmp_path, [gz], gz)
     s = tv.session()
     attached = s.attach(plugins)
 
@@ -151,17 +143,13 @@ def _write_two_category_traces(tmp_path, n: int):
     return [str(posix_dir / "trace.pfw.gz"), str(stdio_dir / "trace.pfw.gz")]
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_session_attach_alone_applies_the_plugin_filter(tmp_path):
-    import dftracer.utils as dftu
 
     n = 200
     files = _write_two_category_traces(tmp_path, n)
-    with dftu.index.Indexer(files=files, index_dir=str(tmp_path)) as ix:
-        ix.ensure()
-
     plugins = Plugins([_SessionCountsPosix])
-    tv = dftu.trace.TraceViewer(files, index_dir=str(tmp_path))
+    tv = indexed_viewer(tmp_path, files)
     with tv.session() as s:
         attached = s.attach(plugins)
 
@@ -170,17 +158,13 @@ def test_session_attach_alone_applies_the_plugin_filter(tmp_path):
     assert int(hits["value"].sum()) == n  # the plugin's own filter still applies
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_session_attach_coscan_keeps_every_file(tmp_path):
-    import dftracer.utils as dftu
 
     n = 200
     files = _write_two_category_traces(tmp_path, n)
-    with dftu.index.Indexer(files=files, index_dir=str(tmp_path)) as ix:
-        ix.ensure()
-
     plugins = Plugins([_SessionCountsPosix])
-    tv = dftu.trace.TraceViewer(files, index_dir=str(tmp_path))
+    tv = indexed_viewer(tmp_path, files)
     with tv.session() as s:
         all_events = s.collect(tv.group_by().agg("count"))
         attached = s.attach(plugins)
@@ -288,7 +272,7 @@ def _write_multi_arg_trace(path: str, rows) -> None:
             )
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_projected_plugin_matches_expected_over_many_arg_keys():
     # The batch carries four arg columns (size, rank, mode, tag); the plugin's
     # g_reads lists only "pid" and "args.size", so the projection must not drop
@@ -314,12 +298,10 @@ def test_jit_projected_plugin_matches_expected_over_many_arg_keys():
         (2, 40, 400, 4),
         (1, 50, 500, 5),
     ]
-    d = trace_dir(_write_multi_arg_trace, rows)
-    plugins = Plugins([SizeSum])
-    run = plugins.run(d)
+    run = run_plugin(SizeSum, _write_multi_arg_trace, rows)
 
     tbl = pa.table(run.results["tot"])
-    by_pid = {k: v for k, v in zip(tbl.column("k0").to_pylist(), tbl.column("value").to_pylist())}
+    by_pid = pairs_of(tbl)
     expected: dict = {}
     for pid, _dur, size, _rank in rows:
         expected[pid] = expected.get(pid, 0) + size

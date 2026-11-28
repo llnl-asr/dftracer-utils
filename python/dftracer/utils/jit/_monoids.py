@@ -6,7 +6,9 @@ from __future__ import annotations
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Generic,
+    TypeVar,
     overload,
 )
 
@@ -15,6 +17,9 @@ from ._types import DFT_DTYPES, Str, T, TypeTag, i64, str_, u64
 
 if TYPE_CHECKING:
     pass
+
+
+M = TypeVar("M", bound="Monoid")
 
 
 class Monoid:
@@ -54,16 +59,18 @@ class Sum(Monoid):
     def observe(self, x: float) -> None: ...
 
 
-class Min(Monoid, Generic[T]):
+class _ObserveValue(Monoid, Generic[T]):
     __slots__ = ()
 
     def observe(self, x: T) -> None: ...
 
 
-class Max(Monoid, Generic[T]):
+class Min(_ObserveValue[T]):
     __slots__ = ()
 
-    def observe(self, x: T) -> None: ...
+
+class Max(_ObserveValue[T]):
+    __slots__ = ()
 
 
 class Distinct(Monoid):
@@ -72,10 +79,9 @@ class Distinct(Monoid):
     def observe(self, x: object) -> None: ...
 
 
-class SetV(Monoid, Generic[T]):
+class SetV(_ObserveValue[T]):
     __slots__ = ()
 
-    def observe(self, x: T) -> None: ...
     def add(self, x: T) -> None: ...
 
 
@@ -85,22 +91,22 @@ class ListV(Monoid, Generic[T]):
     def append(self, x: T, *, order_by: int) -> None: ...
 
 
-class Mean(Monoid):
+class _ObserveFloat(Monoid):
     __slots__ = ()
 
     def observe(self, v: float) -> None: ...
 
 
-class Variance(Monoid):
+class Mean(_ObserveFloat):
     __slots__ = ()
 
-    def observe(self, v: float) -> None: ...
 
-
-class Stddev(Monoid):
+class Variance(_ObserveFloat):
     __slots__ = ()
 
-    def observe(self, v: float) -> None: ...
+
+class Stddev(_ObserveFloat):
+    __slots__ = ()
 
 
 class AggReduce(Monoid):
@@ -110,7 +116,7 @@ class AggReduce(Monoid):
     __slots__ = ()
 
 
-class Quantiles(Monoid):
+class Quantiles(_ObserveFloat):
     """A DDSketch quantile aggregate; ``qs`` materializes one ``p<q*100>``
     column per quantile alongside a ``count`` column."""
 
@@ -120,43 +126,35 @@ class Quantiles(Monoid):
         super().__init__("DFTU_AGG_PCT", param=qs[0], elem="f64")
         self.qs = qs
 
-    def observe(self, v: float) -> None: ...
 
-
-class ArgMin(Monoid, Generic[T]):
+class _ObserveBy(Monoid, Generic[T]):
     __slots__ = ()
 
     def observe(self, payload: T, *, by: float) -> None: ...
 
 
-class ArgMax(Monoid, Generic[T]):
+class ArgMin(_ObserveBy[T]):
     __slots__ = ()
 
-    def observe(self, payload: T, *, by: float) -> None: ...
 
-
-class TopK(Monoid, Generic[T]):
+class ArgMax(_ObserveBy[T]):
     __slots__ = ()
 
-    def observe(self, payload: T, *, by: float) -> None: ...
 
-
-class BottomK(Monoid, Generic[T]):
+class TopK(_ObserveBy[T]):
     __slots__ = ()
 
-    def observe(self, payload: T, *, by: float) -> None: ...
 
-
-class ApproxTopK(Monoid, Generic[T]):
+class BottomK(_ObserveBy[T]):
     __slots__ = ()
 
-    def observe(self, x: T) -> None: ...
 
-
-class Sample(Monoid, Generic[T]):
+class ApproxTopK(_ObserveValue[T]):
     __slots__ = ()
 
-    def observe(self, x: T) -> None: ...
+
+class Sample(_ObserveValue[T]):
+    __slots__ = ()
 
 
 class _Accum(Monoid):
@@ -259,6 +257,25 @@ def _elem_of(fn: str, of: TypeTag[object]) -> str:
     raise JitError(f"jit.{fn}(of=...) must be jit.str_ or jit.i64")
 
 
+def _check_k(op: str, k: int) -> float:
+    if not isinstance(k, int) or isinstance(k, bool) or k <= 0:
+        raise JitError(f"jit.{op}(k, ...) k must be a positive integer")
+    return float(k)
+
+
+def _typed(
+    cls: Callable[..., M],
+    dft: str,
+    name: str,
+    of: TypeTag[object],
+    *,
+    k: int | None = None,
+    needs_by: bool = False,
+) -> M:
+    param = 0.0 if k is None else _check_k(name, k)
+    return cls(dft, param=param, needs_by=needs_by, elem=_elem_of(name, of))
+
+
 @overload
 def set() -> SetV[Str]: ...
 @overload
@@ -269,7 +286,7 @@ def set(of: TypeTag[Any] = str_) -> SetV[Any]:
     ``of=jit.str_`` (default) observes strings, ``of=jit.i64`` int64 values.
     The result is one String cell per group: the distinct values as reprs,
     sorted and joined by ``\\x1e``. Use ``jit.list`` for a list column."""
-    return SetV("DFTU_AGG_SET_UNION", elem=_elem_of("set", of))
+    return _typed(SetV, "DFTU_AGG_SET_UNION", "set", of)
 
 
 @overload
@@ -281,7 +298,7 @@ def list(of: TypeTag[Any] = str_) -> ListV[Any]:
 
     ``of=jit.str_`` (default) collects strings, ``of=jit.i64`` int64 values;
     both materialize as a list<string> of reprs sorted by ``order_by``."""
-    return ListV("DFTU_AGG_LIST_SORTED", needs_by=True, elem=_elem_of("list", of))
+    return _typed(ListV, "DFTU_AGG_LIST_SORTED", "list", of, needs_by=True)
 
 
 def mean() -> Mean:
@@ -418,7 +435,7 @@ def argmin(of: TypeTag[Any] = str_) -> ArgMin[Any]:
     ``of=jit.str_`` (default) observes a string payload, ``of=jit.i64`` an
     int64 one; the result is the payload's String repr. Contribute with
     ``.observe(payload, by=<expr>)``."""
-    return ArgMin("DFTU_AGG_ARGMIN", needs_by=True, elem=_elem_of("argmin", of))
+    return _typed(ArgMin, "DFTU_AGG_ARGMIN", "argmin", of, needs_by=True)
 
 
 @overload
@@ -431,13 +448,7 @@ def argmax(of: TypeTag[Any] = str_) -> ArgMax[Any]:
     ``of=jit.str_`` (default) observes a string payload, ``of=jit.i64`` an
     int64 one; the result is the payload's String repr. Contribute with
     ``.observe(payload, by=<expr>)``."""
-    return ArgMax("DFTU_AGG_ARGMAX", needs_by=True, elem=_elem_of("argmax", of))
-
-
-def _check_k(op: str, k: int) -> float:
-    if not isinstance(k, int) or isinstance(k, bool) or k <= 0:
-        raise JitError(f"jit.{op}(k, ...) k must be a positive integer")
-    return float(k)
+    return _typed(ArgMax, "DFTU_AGG_ARGMAX", "argmax", of, needs_by=True)
 
 
 @overload
@@ -450,9 +461,7 @@ def topk(k: int, of: TypeTag[Any] = str_) -> TopK[Any]:
     ``of=jit.str_`` (default) observes string payloads, ``of=jit.i64`` int64
     ones; the result is a list<string> of their reprs. Contribute with
     ``.observe(payload, by=<expr>)``."""
-    return TopK(
-        "DFTU_AGG_TOPK", param=_check_k("topk", k), needs_by=True, elem=_elem_of("topk", of)
-    )
+    return _typed(TopK, "DFTU_AGG_TOPK", "topk", of, k=k, needs_by=True)
 
 
 @overload
@@ -462,12 +471,7 @@ def bottomk(k: int, of: TypeTag[T]) -> BottomK[T]: ...
 def bottomk(k: int, of: TypeTag[Any] = str_) -> BottomK[Any]:
     """A bounded bottom-k value: keep the k payloads at the k smallest ``by=``
     keys, mirroring :func:`topk`."""
-    return BottomK(
-        "DFTU_AGG_BOTTOMK",
-        param=_check_k("bottomk", k),
-        needs_by=True,
-        elem=_elem_of("bottomk", of),
-    )
+    return _typed(BottomK, "DFTU_AGG_BOTTOMK", "bottomk", of, k=k, needs_by=True)
 
 
 @overload
@@ -477,11 +481,7 @@ def approx_topk(k: int, of: TypeTag[T]) -> ApproxTopK[T]: ...
 def approx_topk(k: int, of: TypeTag[Any] = str_) -> ApproxTopK[Any]:
     """An approximate heavy-hitters value: the k most FREQUENT observed values
     (SpaceSaving), in bounded memory. Contribute with ``.observe(value)``."""
-    return ApproxTopK(
-        "DFTU_AGG_APPROX_TOPK",
-        param=_check_k("approx_topk", k),
-        elem=_elem_of("approx_topk", of),
-    )
+    return _typed(ApproxTopK, "DFTU_AGG_APPROX_TOPK", "approx_topk", of, k=k)
 
 
 @overload
@@ -491,4 +491,4 @@ def sample(k: int, of: TypeTag[T]) -> Sample[T]: ...
 def sample(k: int, of: TypeTag[Any] = str_) -> Sample[Any]:
     """A deterministic mergeable sample of k items, a list<string> of their
     reprs; contribute with ``.observe(item)``."""
-    return Sample("DFTU_AGG_SAMPLE", param=_check_k("sample", k), elem=_elem_of("sample", of))
+    return _typed(Sample, "DFTU_AGG_SAMPLE", "sample", of, k=k)

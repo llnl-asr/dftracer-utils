@@ -13,10 +13,18 @@ from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 
 from .jit_common import (
-    HAS_CXX,
+    DUR_EVENTS,
+    STD_FILES,
+    STD_PIDS,
+    durs_by_pid,
     kv_of,
+    pairs_of,
+    requires_cxx,
+    run_edges,
+    run_plugin,
     sets_of,
     trace_dir,
+    value_table,
     write_dur_trace,
     write_pid_tid_trace,
     write_trace,
@@ -25,7 +33,7 @@ from .jit_common import (
 pa = pytest.importorskip("pyarrow")
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_multikey_counts_group_by_both_columns():
     @jit.plugin
     class Two:
@@ -39,9 +47,7 @@ def test_jit_multikey_counts_group_by_both_columns():
 
     # File order is deliberately not ascending by (pid, tid).
     rows = [(3, 7), (1, 2), (3, 1), (1, 9), (2, 5), (1, 2), (3, 7), (2, 5)]
-    d = trace_dir(write_pid_tid_trace, rows)
-    plugins = Plugins([Two])
-    run = plugins.run(d)
+    run = run_plugin(Two, write_pid_tid_trace, rows)
 
     asc = pa.table(run.results["asc"])
     plain = pa.table(run.results["plain"])
@@ -57,7 +63,7 @@ def test_jit_multikey_counts_group_by_both_columns():
     assert asc_vals == {(3, 7): 2, (1, 2): 2, (3, 1): 1, (1, 9): 1, (2, 5): 2}
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_integer_key_columns():
     @jit.plugin
     class Typed:
@@ -68,9 +74,7 @@ def test_jit_integer_key_columns():
             self.m[(e.pid, e.tid)] += 1
 
     rows = [(1000, 7), (1000, 7), (2000, 9), (2000, 9), (2000, 9)]
-    d = trace_dir(write_pid_tid_trace, rows)
-    plugins = Plugins([Typed])
-    run = plugins.run(d)
+    run = run_plugin(Typed, write_pid_tid_trace, rows)
 
     tbl = pa.table(run.results["m"])
     assert tbl.column_names == ["k0", "k1", "value"]
@@ -89,7 +93,7 @@ def test_jit_integer_key_columns():
     assert kv[(2000, 9)] == 3
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_f64_key_column():
     @jit.plugin
     class ByDur:
@@ -101,20 +105,18 @@ def test_jit_f64_key_column():
 
     # dur repeats so bit-identical float keys merge: 10.0 -> 2, 20.0 -> 3.
     events = [(1, 10, 1), (1, 10, 2), (1, 20, 3), (1, 20, 4), (1, 20, 5)]
-    d = trace_dir(write_dur_trace, events)
-    plugins = Plugins([ByDur])
-    run = plugins.run(d)
+    run = run_plugin(ByDur, write_dur_trace, events)
 
     tbl = pa.table(run.results["m"])
     assert tbl.column_names == ["k0", "value"]
     assert pa.types.is_float64(tbl.schema.field("k0").type)
 
-    kv = {k: v for k, v in zip(tbl.column("k0").to_pylist(), tbl.column("value").to_pylist())}
+    kv = pairs_of(tbl)
     assert kv[10.0] == 2
     assert kv[20.0] == 3
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_min_max_value_columns():
     @jit.plugin
     class Vals:
@@ -131,9 +133,7 @@ def test_jit_min_max_value_columns():
     # dur-8 spans a negative min (3-8=-5); dur holds a max above INT32_MAX;
     # dur*0.5 a float min of 1.5.
     events = [(1, 3, 10), (1, 11, 20), (1, 4000000000, 30)]
-    d = trace_dir(write_dur_trace, events)
-    plugins = Plugins([Vals])
-    run = plugins.run(d)
+    run = run_plugin(Vals, write_dur_trace, events)
 
     mn = pa.table(run.results["mn"])
     assert pa.types.is_integer(mn.schema.field("value").type)
@@ -170,7 +170,7 @@ def _write_arg_trace(path: str, n: int, pids, tags) -> None:
             )
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_arg_f64_as_value_sums():
     @jit.plugin
     class Bw:
@@ -189,9 +189,7 @@ def test_jit_arg_f64_as_value_sums():
     n = 60
     pids = [1, 2]
     tags = ["ta", "tb", "tc"]
-    d = trace_dir(_write_arg_trace, n, pids, tags)
-    plugins = Plugins([Bw])
-    run = plugins.run(d)
+    run = run_plugin(Bw, _write_arg_trace, n, pids, tags)
 
     tbl = pa.table(run.results["bw"])
     assert pa.types.is_float64(tbl.schema.field("value").type)
@@ -199,7 +197,7 @@ def test_jit_arg_f64_as_value_sums():
     assert float(val.sum()) == float(builtins.sum(i * 0.5 for i in range(n)))
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_arg_i64_into_counter_sums():
     @jit.plugin
     class Sizes:
@@ -212,15 +210,13 @@ def test_jit_arg_i64_into_counter_sums():
     n = 60
     pids = [1, 2]
     tags = ["ta", "tb", "tc"]
-    d = trace_dir(_write_arg_trace, n, pids, tags)
-    plugins = Plugins([Sizes])
-    run = plugins.run(d)
+    run = run_plugin(Sizes, _write_arg_trace, n, pids, tags)
 
     val = pa.table(run.results["tot"]).column("value").to_numpy(zero_copy_only=False)
     assert int(val.sum()) == builtins.sum(100 + i for i in range(n))
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_arg_i64_as_key():
     @jit.plugin
     class ByRank:
@@ -233,9 +229,7 @@ def test_jit_arg_i64_as_key():
     n = 60
     pids = [1, 2]
     tags = ["ta", "tb", "tc"]
-    d = trace_dir(_write_arg_trace, n, pids, tags)
-    plugins = Plugins([ByRank])
-    run = plugins.run(d)
+    run = run_plugin(ByRank, _write_arg_trace, n, pids, tags)
 
     tbl = pa.table(run.results["cnt"])
     kv = kv_of(tbl)
@@ -245,7 +239,7 @@ def test_jit_arg_i64_as_key():
     assert {int(k): int(v) for k, v in kv.items()} == expected
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_arg_str_set_element():
     @jit.plugin
     class Tags:
@@ -258,9 +252,7 @@ def test_jit_arg_str_set_element():
     n = 60
     pids = [1, 2]
     tags = ["ta", "tb", "tc"]
-    d = trace_dir(_write_arg_trace, n, pids, tags)
-    plugins = Plugins([Tags])
-    run = plugins.run(d)
+    run = run_plugin(Tags, _write_arg_trace, n, pids, tags)
 
     tbl = pa.table(run.results["tags"])
     assert pa.types.is_string(tbl.schema.field("value").type)
@@ -317,7 +309,7 @@ def _two_key_entries(tbl, value="value"):
     return out
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_two_key_counter_per_pid_file():
     @jit.plugin
     class PidFileCounts:
@@ -329,11 +321,7 @@ def test_jit_two_key_counter_per_pid_file():
                 self.m[(e.pid, e.fhash)] += 1
 
     n = 60
-    pids = [1, 2]
-    files = ["fileA", "fileB", "fileC"]
-    d = trace_dir(write_trace, n, pids, files)
-    plugins = Plugins([PidFileCounts])
-    run = plugins.run(d)
+    run = run_edges(PidFileCounts, n)
 
     tbl = pa.table(run.results["m"])
     assert tbl.column_names == ["k0", "k1", "value"]
@@ -344,8 +332,8 @@ def test_jit_two_key_counter_per_pid_file():
     # One row per (pid, file), each with its own count.
     expected: dict = {}
     for i in range(n):
-        pid = pids[i % len(pids)]
-        f = files[i % len(files)]
+        pid = STD_PIDS[i % len(STD_PIDS)]
+        f = STD_FILES[i % len(STD_FILES)]
         expected.setdefault(pid, {})
         expected[pid][f] = expected[pid].get(f, 0) + 1
 
@@ -354,7 +342,7 @@ def test_jit_two_key_counter_per_pid_file():
     assert builtins.sum(v for inner in by_pid.values() for v in inner.values()) == n
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_two_key_product_count_and_sum():
     @jit.plugin
     class PidFileStats:
@@ -370,11 +358,7 @@ def test_jit_two_key_product_count_and_sum():
                 self.m[(e.pid, e.fhash)].dur += e.dur
 
     n = 60
-    pids = [1, 2]
-    files = ["fileA", "fileB", "fileC"]
-    d = trace_dir(write_trace, n, pids, files)
-    plugins = Plugins([PidFileStats])
-    run = plugins.run(d)
+    run = run_edges(PidFileStats, n)
 
     tbl = pa.table(run.results["m"])
     assert tbl.column_names == ["k0", "k1", "cnt", "dur"]
@@ -384,8 +368,8 @@ def test_jit_two_key_product_count_and_sum():
     exp_cnt: dict = {}
     exp_dur: dict = {}
     for i in range(n):
-        pid = pids[i % len(pids)]
-        f = files[i % len(files)]
+        pid = STD_PIDS[i % len(STD_PIDS)]
+        f = STD_FILES[i % len(STD_FILES)]
         exp_cnt[(pid, f)] = exp_cnt.get((pid, f), 0) + 1
         exp_dur[(pid, f)] = exp_dur.get((pid, f), 0.0) + (10 + i)
 
@@ -424,7 +408,7 @@ def test_jit_rejects_string_collection_as_product_component():
                 self.m[(e.pid,)].cnt += 1
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_flat_multikey_chained_subscript_sugar():
     @jit.plugin
     class Chained:
@@ -435,9 +419,7 @@ def test_jit_flat_multikey_chained_subscript_sugar():
             self.m[e.pid][e.tid] += 1
 
     rows = [(1, 7), (1, 7), (2, 9), (2, 9), (2, 9)]
-    d = trace_dir(write_pid_tid_trace, rows)
-    plugins = Plugins([Chained])
-    run = plugins.run(d)
+    run = run_plugin(Chained, write_pid_tid_trace, rows)
 
     tbl = pa.table(run.results["m"])
     assert tbl.column_names == ["k0", "k1", "value"]
@@ -453,7 +435,7 @@ def test_jit_flat_multikey_chained_subscript_sugar():
     assert kv[(2, 9)] == 3
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_bare_single_key_matches_tuple_form():
     @jit.plugin
     class Bare:
@@ -514,7 +496,7 @@ def test_jit_rejects_bytes_map_key():
         jit.map(key=jit.bytes, value=jit.count())
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_str_key_map_groups_by_label():
     @jit.plugin
     class ByName:
@@ -526,9 +508,7 @@ def test_jit_str_key_map_groups_by_label():
 
     # Names emitted out of alphabetical order: apple x2, banana x1, cat x3.
     names = ["cat", "apple", "cat", "banana", "apple", "cat"]
-    d = trace_dir(_write_name_only_trace, names)
-    plugins = Plugins([ByName])
-    run = plugins.run(d)
+    run = run_plugin(ByName, _write_name_only_trace, names)
 
     tbl = pa.table(run.results["by_name"])
     keys = tbl.column("k0").to_pylist()
@@ -539,7 +519,7 @@ def test_jit_str_key_map_groups_by_label():
     assert dict(zip(keys, vals)) == {"apple": 2, "banana": 1, "cat": 3}
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_variance_matches_handcomputed():
     @jit.plugin
     class DurVar:
@@ -549,24 +529,18 @@ def test_jit_variance_matches_handcomputed():
         def step(self, e):
             self.dv[(e.pid,)].observe(e.dur)
 
-    events = [(1, 20, 10), (1, 5, 20), (1, 20, 30), (1, 8, 40), (2, 3, 1), (2, 7, 5)]
-    d = trace_dir(write_dur_trace, events)
-    plugins = Plugins([DurVar])
-    run = plugins.run(d)
+    events = DUR_EVENTS
+    run = run_plugin(DurVar, write_dur_trace, events)
 
-    tbl = pa.table(run.results["dv"])
-    assert tbl.column_names == ["k0", "value"]
-    assert pa.types.is_float64(tbl.schema.field("value").type)
+    tbl = value_table(run, "dv", "float64")
 
-    durs: dict = {}
-    for pid, dur, _ts in events:
-        durs.setdefault(pid, []).append(dur)
+    durs = durs_by_pid(events)
     got = kv_of(tbl)
     assert float(got[1]) == pytest.approx(statistics.variance(durs[1]))
     assert float(got[2]) == pytest.approx(statistics.variance(durs[2]))
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_mean_and_stddev_columns():
     @jit.plugin
     class DurStats:
@@ -578,17 +552,13 @@ def test_jit_mean_and_stddev_columns():
             self.mu[(e.pid,)].observe(e.dur)
             self.sd[(e.pid,)].observe(e.dur)
 
-    events = [(1, 20, 10), (1, 5, 20), (1, 20, 30), (1, 8, 40), (2, 3, 1), (2, 7, 5)]
-    d = trace_dir(write_dur_trace, events)
-    plugins = Plugins([DurStats])
-    run = plugins.run(d)
+    events = DUR_EVENTS
+    run = run_plugin(DurStats, write_dur_trace, events)
 
     assert pa.types.is_float64(pa.table(run.results["mu"]).schema.field("value").type)
     assert pa.types.is_float64(pa.table(run.results["sd"]).schema.field("value").type)
 
-    durs: dict = {}
-    for pid, dur, _ts in events:
-        durs.setdefault(pid, []).append(dur)
+    durs = durs_by_pid(events)
     mu = kv_of(pa.table(run.results["mu"]))
     sd = kv_of(pa.table(run.results["sd"]))
     for pid, vs in durs.items():
@@ -606,7 +576,7 @@ def _write_file_dur_trace(path: str, rows) -> None:
             )
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_argmax_argmin_str_payload():
     @jit.plugin
     class HotCold:
@@ -621,19 +591,13 @@ def test_jit_argmax_argmin_str_payload():
 
     # pid 1: max dur 30 -> "b", min dur 5 -> "a"; pid 2: max 7 -> "x", min 2 -> "y".
     rows = [(1, "a", 5), (1, "b", 30), (1, "c", 10), (2, "x", 7), (2, "y", 2)]
-    d = trace_dir(_write_file_dur_trace, rows)
-    plugins = Plugins([HotCold])
-    run = plugins.run(d)
+    run = run_plugin(HotCold, _write_file_dur_trace, rows)
 
     hot = pa.table(run.results["hot"])
     cold = pa.table(run.results["cold"])
     assert pa.types.is_string(hot.schema.field("value").type)
-    hot_by_pid = {
-        k: v for k, v in zip(hot.column("k0").to_pylist(), hot.column("value").to_pylist())
-    }
-    cold_by_pid = {
-        k: v for k, v in zip(cold.column("k0").to_pylist(), cold.column("value").to_pylist())
-    }
+    hot_by_pid = pairs_of(hot)
+    cold_by_pid = pairs_of(cold)
     assert hot_by_pid == {1: "b", 2: "x"}
     assert cold_by_pid == {1: "a", 2: "y"}
 
@@ -647,7 +611,7 @@ def _write_tid_dur_trace(path: str, rows) -> None:
             )
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_argmax_i64_payload():
     @jit.plugin
     class SlowTid:
@@ -659,14 +623,12 @@ def test_jit_argmax_i64_payload():
 
     # pid 1: max dur 30 at tid 8; pid 2: max dur 40 at tid 5.
     rows = [(1, 7, 10), (1, 8, 30), (1, 9, 20), (2, 5, 40), (2, 6, 15)]
-    d = trace_dir(_write_tid_dur_trace, rows)
-    plugins = Plugins([SlowTid])
-    run = plugins.run(d)
+    run = run_plugin(SlowTid, _write_tid_dur_trace, rows)
 
     tbl = pa.table(run.results["tid_at_max"])
     # argmax reports the String repr of the payload whatever its column type.
     assert pa.types.is_string(tbl.schema.field("value").type)
-    got = dict(zip(tbl.column("k0").to_pylist(), tbl.column("value").to_pylist()))
+    got = pairs_of(tbl)
     assert got == {1: "8", 2: "5"}
 
 
@@ -740,7 +702,7 @@ _ROWS = [
 ]
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_topk_keeps_extreme_payloads_in_order():
     @jit.plugin
     class Hot:
@@ -753,32 +715,26 @@ def test_jit_topk_keeps_extreme_payloads_in_order():
                 self.hot[e.pid].observe(e.fhash, by=e.dur)
                 self.low[e.pid].observe(e.dur, by=e.dur)
 
-    d = trace_dir(_write_row_trace, _ROWS)
-    plugins = Plugins([Hot])
-    run = plugins.run(d)
+    run = run_plugin(Hot, _write_row_trace, _ROWS)
 
     hot = pa.table(run.results["hot"])
     vtype = hot.schema.field("value").type
     assert pa.types.is_list(vtype)
     assert pa.types.is_string(vtype.value_type)
-    hot_by_pid = {
-        k: v for k, v in zip(hot.column("k0").to_pylist(), hot.column("value").to_pylist())
-    }
+    hot_by_pid = pairs_of(hot)
     # Top 2 payloads by dur, largest first.
     assert hot_by_pid[1] == ["b", "c"]
     assert hot_by_pid[2] == ["y", "x"]
 
     low = pa.table(run.results["low"])
     assert pa.types.is_string(low.schema.field("value").type.value_type)
-    low_by_pid = {
-        k: v for k, v in zip(low.column("k0").to_pylist(), low.column("value").to_pylist())
-    }
+    low_by_pid = pairs_of(low)
     # Bottom 2 dur payloads (String reprs), smallest `by` first.
     assert low_by_pid[1] == ["50", "100"]
     assert low_by_pid[2] == ["40", "70"]
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_approx_topk_exact_when_k_ge_distinct():
     @jit.plugin
     class Freq:
@@ -789,9 +745,7 @@ def test_jit_approx_topk_exact_when_k_ge_distinct():
             if e.fhash != jit.NONE:
                 self.freq[e.pid].observe(e.fhash)
 
-    d = trace_dir(_write_row_trace, _ROWS)
-    plugins = Plugins([Freq])
-    run = plugins.run(d)
+    run = run_plugin(Freq, _write_row_trace, _ROWS)
 
     tbl = pa.table(run.results["freq"])
     vtype = tbl.schema.field("value").type
@@ -799,7 +753,7 @@ def test_jit_approx_topk_exact_when_k_ge_distinct():
     assert pa.types.is_struct(vtype.value_type)
     assert [f.name for f in vtype.value_type] == ["value", "count"]
 
-    by_pid = {k: v for k, v in zip(tbl.column("k0").to_pylist(), tbl.column("value").to_pylist())}
+    by_pid = pairs_of(tbl)
     # k >= distinct so counts are exact: pid 1 sees a twice, b and c once.
     counts1 = {e["value"]: e["count"] for e in by_pid[1]}
     assert counts1 == {"a": 2, "b": 1, "c": 1}
@@ -807,7 +761,7 @@ def test_jit_approx_topk_exact_when_k_ge_distinct():
     assert counts2 == {"x": 1, "y": 1}
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_sample_keeps_items_from_input():
     @jit.plugin
     class Samp:
@@ -819,30 +773,26 @@ def test_jit_sample_keeps_items_from_input():
             self.samp[e.pid].observe(e.ts)
             self.small[e.pid].observe(e.ts)
 
-    d = trace_dir(_write_row_trace, _ROWS)
-    plugins = Plugins([Samp])
-    run = plugins.run(d)
+    run = run_plugin(Samp, _write_row_trace, _ROWS)
 
     # The sample keeps String reprs of the distinct values.
     ts_by_pid = {1: {"1000", "1001", "1002", "1003"}, 2: {"2000", "2001"}}
 
     tbl = pa.table(run.results["samp"])
     assert pa.types.is_string(tbl.schema.field("value").type.value_type)
-    by_pid = {k: v for k, v in zip(tbl.column("k0").to_pylist(), tbl.column("value").to_pylist())}
+    by_pid = pairs_of(tbl)
     # k >= distinct: the full distinct set, sorted.
     assert by_pid[1] == sorted(ts_by_pid[1])
     assert by_pid[2] == sorted(ts_by_pid[2])
 
     small = pa.table(run.results["small"])
-    sm_by_pid = {
-        k: v for k, v in zip(small.column("k0").to_pylist(), small.column("value").to_pylist())
-    }
+    sm_by_pid = pairs_of(small)
     for pid, items in sm_by_pid.items():
         assert len(items) <= 2
         assert set(items) <= ts_by_pid[pid]
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_argmax_keeps_each_winning_field():
     @jit.plugin
     class Slow:
@@ -857,14 +807,12 @@ def test_jit_argmax_keeps_each_winning_field():
                 self.tid[e.pid].observe(e.tid, by=e.dur)
                 self.ts[e.pid].observe(e.ts, by=e.dur)
 
-    d = trace_dir(_write_row_trace, _ROWS)
-    plugins = Plugins([Slow])
-    run = plugins.run(d)
+    run = run_plugin(Slow, _write_row_trace, _ROWS)
 
     def col(name):
         tbl = pa.table(run.results[name])
         assert tbl.column_names == ["k0", "value"]
-        return dict(zip(tbl.column("k0").to_pylist(), tbl.column("value").to_pylist()))
+        return pairs_of(tbl)
 
     who, tid, ts = col("who"), col("tid"), col("ts")
     for name in ("who", "tid", "ts"):
@@ -942,7 +890,7 @@ _JOIN_ROWS = [
 ]
 
 
-@pytest.mark.skipif(not HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_guarded_accumulator_keys_are_independent():
     # Two accumulators over the same key: one unconditional, one guarded. This is
     # the AggState form of what the deleted map-to-map join computed.
@@ -957,9 +905,7 @@ def test_jit_guarded_accumulator_keys_are_independent():
             if e.cat == "POSIX":
                 self.durs[e.pid] += e.dur
 
-    d = trace_dir(_write_join_trace, _JOIN_ROWS)
-    plugins = Plugins([PidStats])
-    run = plugins.run(d)
+    run = run_plugin(PidStats, _write_join_trace, _JOIN_ROWS)
 
     assert kv_of(pa.table(run.results["counts"])) == {1: 2, 2: 3}
     # Only pid 1 ever fed the guarded accumulator, so pid 2 has no row there.

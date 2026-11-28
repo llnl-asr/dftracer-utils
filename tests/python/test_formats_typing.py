@@ -6,82 +6,35 @@ it) and ty on the fixtures under tests/python/typing/: the sample must check
 clean, and the wrong fixture must be flagged on every deliberate mistake.
 """
 
-import re
-import shutil
-import subprocess
-import sys
-from pathlib import Path
+from . import typing_common as tc
 
-import pytest
+_SAMPLE = tc.TYPING_DIR / "formats_typed_sample.py"
+_WRONG = tc.TYPING_DIR / "formats_typed_wrong.py"
+_WRONG_LINES = tc.wrong_lines(_WRONG, "  # ")
 
-_ROOT = Path(__file__).resolve().parents[2]
-_TYPING_DIR = Path(__file__).parent / "typing"
-_SAMPLE = _TYPING_DIR / "formats_typed_sample.py"
-_WRONG = _TYPING_DIR / "formats_typed_wrong.py"
-_WRONG_LINES = len(
-    [
-        line
-        for line in _WRONG.read_text(encoding="utf-8").splitlines()
-        if "  # " in line and not line.startswith(("#", '"""'))
-    ]
-)
-
-pytestmark = pytest.mark.skipif(
-    shutil.which("uvx") is None, reason="uvx not available to run the type checkers"
-)
-
-
-def _mypy(tmp_path: Path, path: Path, *extra: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [
-            "uvx",
-            *(extra or ("--python", sys.executable)),
-            "mypy",
-            "--strict",
-            "--cache-dir",
-            str(tmp_path / "mypy_cache"),
-            str(path),
-        ],
-        capture_output=True,
-        text=True,
-        cwd=_ROOT,
-    )
-
-
-def _ty(path: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["uvx", "ty", "check", str(path)], capture_output=True, text=True, cwd=_ROOT
-    )
+pytestmark = tc.requires_uvx
 
 
 def test_mypy_sample_checks_clean(tmp_path):
-    r = _mypy(tmp_path, _SAMPLE)
-    assert r.returncode == 0, f"expected clean, got:\n{r.stdout}\n{r.stderr}"
+    tc.assert_clean(tc.run_mypy(tmp_path, _SAMPLE))
 
 
 def test_mypy_sample_checks_clean_on_python_38(tmp_path):
-    r = _mypy(tmp_path, _SAMPLE, "--python", "3.8", "--from", "mypy==1.14.1")
-    assert r.returncode == 0, f"expected clean, got:\n{r.stdout}\n{r.stderr}"
+    tc.assert_clean(
+        tc.run_mypy(tmp_path, _SAMPLE, extra=("--python", "3.8", "--from", "mypy==1.14.1"))
+    )
 
 
 def test_ty_sample_checks_clean():
-    r = _ty(_SAMPLE)
-    assert r.returncode == 0, f"expected clean, got:\n{r.stdout}\n{r.stderr}"
+    tc.assert_clean(tc.run_ty(_SAMPLE))
 
 
 def test_mypy_flags_the_wrong_fixture(tmp_path):
-    r = _mypy(tmp_path, _WRONG)
-    assert r.returncode != 0, "mypy accepted code with known errors"
-    out = r.stdout + r.stderr
-    for code in ("arg-type", "attr-defined"):
-        assert f"[{code}]" in out, f"expected [{code}] diagnostic, got:\n{out}"
-    flagged = set(re.findall(r"formats_typed_wrong\.py:(\d+): error", out))
-    assert len(flagged) >= _WRONG_LINES, f"expected a diagnostic per wrong line:\n{out}"
+    out = tc.rejected_output(tc.run_mypy(tmp_path, _WRONG), "mypy")
+    tc.assert_diagnostics(out, ("arg-type", "attr-defined"), "[{}]")
+    tc.assert_line_per_mistake(out, _WRONG, _WRONG_LINES, ": error")
 
 
 def test_ty_flags_the_wrong_fixture():
-    r = _ty(_WRONG)
-    assert r.returncode != 0, "ty accepted code with known errors"
-    out = r.stdout + r.stderr
-    flagged = set(re.findall(r"formats_typed_wrong\.py:(\d+)", out))
-    assert len(flagged) >= _WRONG_LINES, f"expected a diagnostic per wrong line:\n{out}"
+    out = tc.rejected_output(tc.run_ty(_WRONG), "ty")
+    tc.assert_line_per_mistake(out, _WRONG, _WRONG_LINES)

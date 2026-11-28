@@ -338,8 +338,9 @@ def test_without_an_index_the_data_still_reads(tmp_path):
     assert TraceViewer(path).filter(col("i") > 25).collect().num_rows == 4
 
 
-def test_a_killed_write_leaves_nothing_at_the_target(tmp_path):
-    target = tmp_path / "big.pfw.gz"
+def _kill_a_write(tmp_path, name, frame_line, sink_line, staging_prefix, has_data):
+    """Run a child that writes `name`, kill it once its staging path holds data."""
+    target = tmp_path / name
     script = tmp_path / "child.py"
     script.write_text(
         textwrap.dedent(
@@ -347,17 +348,18 @@ def test_a_killed_write_leaves_nothing_at_the_target(tmp_path):
             import sys
             from dftracer.utils import DataFrame
             n = 6_000_000
-            f = DataFrame.from_dict({"i": list(range(n)), "s": ["x"] * n})
-            f.lazy().sink_table(sys.argv[1])
+            %s
+            %s
             """
         )
+        % (frame_line, sink_line)
     )
     child = subprocess.Popen([sys.executable, str(script), str(target)], cwd=str(tmp_path))
     staging = None
     deadline = time.time() + 120
     while time.time() < deadline and child.poll() is None:
-        found = [n for n in os.listdir(tmp_path) if n.startswith(".big.pfw.gz.tmp-")]
-        if found and os.path.getsize(tmp_path / found[0]) > 0:
+        found = [n for n in os.listdir(tmp_path) if n.startswith(staging_prefix)]
+        if found and has_data(tmp_path / found[0]):
             staging = found[0]
             break
         time.sleep(0.01)
@@ -366,6 +368,18 @@ def test_a_killed_write_leaves_nothing_at_the_target(tmp_path):
         pytest.skip("the write ended before it could be killed")
     child.send_signal(signal.SIGKILL)
     child.wait()
+    return target, staging
+
+
+def test_a_killed_write_leaves_nothing_at_the_target(tmp_path):
+    target, staging = _kill_a_write(
+        tmp_path,
+        "big.pfw.gz",
+        'f = DataFrame.from_dict({"i": list(range(n)), "s": ["x"] * n})',
+        "f.lazy().sink_table(sys.argv[1])",
+        ".big.pfw.gz.tmp-",
+        lambda path: os.path.getsize(path) > 0,
+    )
     assert not target.exists()
     frame(2).write_table(str(target))
     assert not (tmp_path / staging).exists()
@@ -1078,33 +1092,14 @@ def test_overwrite_replaces_a_partitioned_folder_atomically(tmp_path):
 
 
 def test_a_killed_partitioned_write_leaves_nothing_at_the_target(tmp_path):
-    target = tmp_path / "big"
-    script = tmp_path / "child.py"
-    script.write_text(
-        textwrap.dedent(
-            """
-            import sys
-            from dftracer.utils import DataFrame
-            n = 6_000_000
-            f = DataFrame.from_dict({"k": [i % 8 for i in range(n)], "s": ["x"] * n})
-            f.lazy().sink_table(sys.argv[1], partition_by=["k"])
-            """
-        )
+    target, staging = _kill_a_write(
+        tmp_path,
+        "big",
+        'f = DataFrame.from_dict({"k": [i % 8 for i in range(n)], "s": ["x"] * n})',
+        'f.lazy().sink_table(sys.argv[1], partition_by=["k"])',
+        ".big.tmp-",
+        lambda path: any(f for _, _, fs in os.walk(path) for f in fs),
     )
-    child = subprocess.Popen([sys.executable, str(script), str(target)], cwd=str(tmp_path))
-    staging = None
-    deadline = time.time() + 120
-    while time.time() < deadline and child.poll() is None:
-        found = [n for n in os.listdir(tmp_path) if n.startswith(".big.tmp-")]
-        if found and any(f for _, _, fs in os.walk(tmp_path / found[0]) for f in fs):
-            staging = found[0]
-            break
-        time.sleep(0.01)
-    if staging is None:
-        child.wait()
-        pytest.skip("the write ended before it could be killed")
-    child.send_signal(signal.SIGKILL)
-    child.wait()
     assert not target.exists()
     DataFrame.from_dict({"k": ["a"], "v": [1]}).write_table(str(target), partition_by=["k"])
     assert not (tmp_path / staging).exists()

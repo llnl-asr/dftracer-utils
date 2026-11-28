@@ -9,6 +9,20 @@ import pytest
 from dftracer.utils import Expr, col
 
 
+def _indexed_trace(tmp_path, write):
+    from dftracer.utils.index import AggregationConfig, Indexer
+
+    write(os.path.join(tmp_path, "t.pfw.gz"))
+    idx = os.path.join(tmp_path, "idx")
+    with Indexer(
+        str(tmp_path),
+        index_dir=idx,
+        aggregation_config=AggregationConfig(time_interval_ms=100000),
+    ) as ix:
+        ix.ensure()
+    return idx
+
+
 def test_comparisons():
     assert str(col("cat") == "POSIX") == 'cat == "POSIX"'
     assert str(col("dur") > 1000) == "dur > 1000"
@@ -90,18 +104,9 @@ def test_flat_dotted_arg_key_resolves_at_runtime(tmp_path):
     """A flat arg key that contains dots resolves through the native query and
     group-by paths, bare or args.-prefixed, identically."""
     pa = pytest.importorskip("pyarrow")
-    from dftracer.utils.index import AggregationConfig, Indexer
     from dftracer.utils.trace import TraceViewer
 
-    trace = os.path.join(tmp_path, "t.pfw.gz")
-    _write_dotted_arg_trace(trace)
-    idx = os.path.join(tmp_path, "idx")
-    with Indexer(
-        str(tmp_path),
-        index_dir=idx,
-        aggregation_config=AggregationConfig(time_interval_ms=100000),
-    ) as ix:
-        ix.ensure()
+    idx = _indexed_trace(tmp_path, _write_dotted_arg_trace)
 
     def count(pred):
         tbl = (
@@ -126,18 +131,9 @@ def test_flat_dotted_arg_key_resolves_at_runtime(tmp_path):
 def test_traceviewer_filter_accepts_expr(tmp_path):
     """filter()/query() accept an Expr, producing the same result as its str()."""
     pa = pytest.importorskip("pyarrow")
-    from dftracer.utils.index import AggregationConfig, Indexer
     from dftracer.utils.trace import TraceViewer
 
-    trace = os.path.join(tmp_path, "t.pfw.gz")
-    _write_trace(trace)
-    idx = os.path.join(tmp_path, "idx")
-    with Indexer(
-        str(tmp_path),
-        index_dir=idx,
-        aggregation_config=AggregationConfig(time_interval_ms=100000),
-    ) as ix:
-        ix.ensure()
+    idx = _indexed_trace(tmp_path, _write_trace)
 
     expr = col("cat") == "POSIX"
     assert isinstance(expr, Expr)
@@ -271,18 +267,9 @@ def test_traceviewer_filter_unified_predicates(tmp_path):
     a non-pushable one filters the plan's rows instead."""
     pa = pytest.importorskip("pyarrow")
     from dftracer.utils import F
-    from dftracer.utils.index import AggregationConfig, Indexer
     from dftracer.utils.trace import TraceViewer
 
-    trace = os.path.join(tmp_path, "t.pfw.gz")
-    _write_trace(trace)
-    idx = os.path.join(tmp_path, "idx")
-    with Indexer(
-        str(tmp_path),
-        index_dir=idx,
-        aggregation_config=AggregationConfig(time_interval_ms=100000),
-    ) as ix:
-        ix.ensure()
+    idx = _indexed_trace(tmp_path, _write_trace)
 
     def count(pred):
         tbl = (

@@ -5,8 +5,6 @@ file, raw chunks, and the close of the file on every way out of the block."""
 
 import gzip
 import os
-import shutil
-import tempfile
 from dataclasses import dataclass
 from typing import Set
 
@@ -15,28 +13,27 @@ import pytest
 from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 
-from .jit_common import assert_located, load_module, plugin_stats
+from .jit_common import (
+    BAD_EVENT_HEAD,
+    load_module,
+    plugin_stats,
+    requires_cxx,
+    source_error,
+    write_flat_trace,
+)
 
 pa = pytest.importorskip("pyarrow")
 
-pytestmark = pytest.mark.skipif(
-    not (shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")),
-    reason="no C++ compiler available for the jit backend",
-)
+pytestmark = requires_cxx
 
 _EVENTS = 3
 
 
 @pytest.fixture(scope="module")
 def trace(tmp_path_factory):
-    d = tmp_path_factory.mktemp("file_trace")
-    with gzip.open(os.path.join(d, "t.pfw.gz"), "wt", encoding="utf-8") as fh:
-        for i in range(_EVENTS):
-            fh.write(
-                f'{{"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":{1000 + i},'
-                f'"dur":{10 + i},"ph":1,"args":{{}}}}\n'
-            )
-    return str(d)
+    return write_flat_trace(
+        tmp_path_factory.mktemp("file_trace"), _EVENTS, lambda i: ("read", 1, 10 + i)
+    )
 
 
 @pytest.fixture()
@@ -299,23 +296,10 @@ def test_a_catch_inside_the_with_keeps_the_file_open_until_the_block_ends(trace,
 
 
 def _err(source):
-    with tempfile.TemporaryDirectory() as tmp:
-        with pytest.raises(jit.JitError) as info:
-            load_module(tmp, "bad_file", source)
-    assert_located(info.value)
-    return info.value
+    return source_error("bad_file", source)
 
 
-_HEAD = """
-from dftracer.utils import jit
-
-@jit.plugin
-class Bad:
-    n: int = 0
-
-    @jit.each_event
-    def step(self, e):
-"""
+_HEAD = BAD_EVENT_HEAD
 
 
 def test_the_builtin_open_is_a_compile_error():

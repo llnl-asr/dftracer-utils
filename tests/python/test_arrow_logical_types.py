@@ -23,6 +23,14 @@ from dftracer.utils._dataframe import DataFrame  # noqa: E402
 from dftracer.utils._enums import DType  # noqa: E402
 from dftracer.utils._series import Series  # noqa: E402
 
+
+def _case(values, arrow_type, dtype, expected=None):
+    return pa.array(values, type=arrow_type), dtype, values if expected is None else expected
+
+
+_DATES = [datetime.date(2021, 1, 1), datetime.date(2022, 6, 15)]
+_DATETIMES = [datetime.datetime(2021, 1, 1), datetime.datetime(2022, 1, 1)]
+
 # name -> (pyarrow array, expected DType, expected pylist).
 _TYPE_CASES = {
     "float16": (
@@ -30,36 +38,16 @@ _TYPE_CASES = {
         DType.FLOAT16,
         [1.0, 2.5, 3.0],
     ),
-    "date32": (
-        pa.array([datetime.date(2021, 1, 1), datetime.date(2022, 6, 15)], type=pa.date32()),
-        DType.DATE32,
-        [datetime.date(2021, 1, 1), datetime.date(2022, 6, 15)],
+    "date32": _case(_DATES, pa.date32(), DType.DATE32),
+    "date64": _case(_DATES, pa.date64(), DType.DATE64),
+    "time32": _case([datetime.time(1, 2, 3), datetime.time(4, 5, 6)], pa.time32("s"), DType.TIME32),
+    "time64": _case(
+        [datetime.time(1, 2, 3, 4), datetime.time(5, 6, 7, 8)], pa.time64("us"), DType.TIME64
     ),
-    "date64": (
-        pa.array([datetime.date(2021, 1, 1), datetime.date(2022, 6, 15)], type=pa.date64()),
-        DType.DATE64,
-        [datetime.date(2021, 1, 1), datetime.date(2022, 6, 15)],
-    ),
-    "time32": (
-        pa.array([datetime.time(1, 2, 3), datetime.time(4, 5, 6)], type=pa.time32("s")),
-        DType.TIME32,
-        [datetime.time(1, 2, 3), datetime.time(4, 5, 6)],
-    ),
-    "time64": (
-        pa.array([datetime.time(1, 2, 3, 4), datetime.time(5, 6, 7, 8)], type=pa.time64("us")),
-        DType.TIME64,
-        [datetime.time(1, 2, 3, 4), datetime.time(5, 6, 7, 8)],
-    ),
-    "timestamp": (
-        pa.array(
-            [datetime.datetime(2021, 1, 1), datetime.datetime(2022, 1, 1)],
-            type=pa.timestamp("us"),
-        ),
-        DType.TIMESTAMP,
-        [datetime.datetime(2021, 1, 1), datetime.datetime(2022, 1, 1)],
-    ),
-    "duration": (
-        pa.array([1, 2, 3], type=pa.duration("us")),
+    "timestamp": _case(_DATETIMES, pa.timestamp("us"), DType.TIMESTAMP),
+    "duration": _case(
+        [1, 2, 3],
+        pa.duration("us"),
         DType.DURATION,
         [
             datetime.timedelta(microseconds=1),
@@ -67,49 +55,27 @@ _TYPE_CASES = {
             datetime.timedelta(microseconds=3),
         ],
     ),
-    "decimal128": (
-        pa.array([Decimal("1.23"), Decimal("4.56")], type=pa.decimal128(10, 2)),
-        DType.DECIMAL128,
+    "decimal128": _case([Decimal("1.23"), Decimal("4.56")], pa.decimal128(10, 2), DType.DECIMAL128),
+    "decimal256": _case(
         [Decimal("1.23"), Decimal("4.56")],
-    ),
-    "decimal256": (
-        pa.array([Decimal("1.23"), Decimal("4.56")], type=pa.decimal256(20, 4)),
+        pa.decimal256(20, 4),
         DType.DECIMAL256,
         [Decimal("1.2300"), Decimal("4.5600")],
     ),
-    "fixed_size_binary": (
-        pa.array([b"ab", b"cd"], type=pa.binary(2)),
-        DType.FIXED_SIZE_BINARY,
-        [b"ab", b"cd"],
-    ),
-    "large_string": (
-        pa.array(["hello", "world"], type=pa.large_string()),
-        DType.LARGE_STRING,
-        ["hello", "world"],
-    ),
-    "large_binary": (
-        pa.array([b"x", b"y"], type=pa.large_binary()),
-        DType.LARGE_BINARY,
-        [b"x", b"y"],
-    ),
-    "large_list": (
-        pa.array([[1, 2], [3]], type=pa.large_list(pa.int64())),
-        DType.LARGE_LIST,
-        [[1, 2], [3]],
-    ),
-    "fixed_size_list": (
-        pa.array([[1, 2], [3, 4]], type=pa.list_(pa.int64(), 2)),
-        DType.FIXED_SIZE_LIST,
-        [[1, 2], [3, 4]],
-    ),
-    "map": (
-        pa.array([[(1, "a"), (2, "b")], [(3, "c")]], type=pa.map_(pa.int64(), pa.string())),
-        DType.MAP,
-        [[(1, "a"), (2, "b")], [(3, "c")]],
-    ),
+    "fixed_size_binary": _case([b"ab", b"cd"], pa.binary(2), DType.FIXED_SIZE_BINARY),
+    "large_string": _case(["hello", "world"], pa.large_string(), DType.LARGE_STRING),
+    "large_binary": _case([b"x", b"y"], pa.large_binary(), DType.LARGE_BINARY),
+    "large_list": _case([[1, 2], [3]], pa.large_list(pa.int64()), DType.LARGE_LIST),
+    "fixed_size_list": _case([[1, 2], [3, 4]], pa.list_(pa.int64(), 2), DType.FIXED_SIZE_LIST),
+    "map": _case([[(1, "a"), (2, "b")], [(3, "c")]], pa.map_(pa.int64(), pa.string()), DType.MAP),
 }
 
 _TYPE_NAMES = sorted(_TYPE_CASES)
+
+
+def _case_series(name):
+    arr, dtype, expected = _TYPE_CASES[name]
+    return arr, dtype, expected, Series.from_arrow(arr)
 
 
 # ---------------------------------------------------------------------------
@@ -170,8 +136,7 @@ def test_dtype_covers_every_new_logical_type_case():
 
 @pytest.mark.parametrize("name", _TYPE_NAMES)
 def test_series_from_arrow_type_and_roundtrip(name):
-    arr, dtype, expected = _TYPE_CASES[name]
-    s = Series.from_arrow(arr)
+    arr, dtype, expected, s = _case_series(name)
     assert s.type == int(dtype), f"{name}: Series.type does not name {dtype.name}"
     assert len(s) == len(arr)
     rt = s.to_arrow().to_pylist()
@@ -180,32 +145,28 @@ def test_series_from_arrow_type_and_roundtrip(name):
 
 @pytest.mark.parametrize("name", _TYPE_NAMES)
 def test_series_to_pandas(name):
-    arr, _, expected = _TYPE_CASES[name]
-    s = Series.from_arrow(arr)
+    arr, _, expected, s = _case_series(name)
     pdser = s.to_pandas()
     assert len(pdser) == len(expected)
 
 
 @pytest.mark.parametrize("name", _TYPE_NAMES)
 def test_series_to_numpy_does_not_crash(name):
-    arr, _, _ = _TYPE_CASES[name]
-    s = Series.from_arrow(arr)
+    arr, _, _, s = _case_series(name)
     arr_np = s.to_numpy()
     assert len(arr_np) == len(s)
 
 
 @pytest.mark.parametrize("name", _TYPE_NAMES)
 def test_series_repr_does_not_crash(name):
-    arr, _, _ = _TYPE_CASES[name]
-    s = Series.from_arrow(arr)
+    arr, _, _, s = _case_series(name)
     assert isinstance(repr(s), str)
     assert isinstance(str(s), str)
 
 
 @pytest.mark.parametrize("name", _TYPE_NAMES)
 def test_series_head_and_filter(name):
-    arr, _, expected = _TYPE_CASES[name]
-    s = Series.from_arrow(arr)
+    arr, _, expected, s = _case_series(name)
     h = s.head(1)
     assert h.to_arrow().to_pylist() == expected[:1]
 
@@ -228,8 +189,7 @@ def test_head_preserves_time_unit_on_non_default_unit():
 def test_series_sort_or_clear_error(name):
     # Nested container types have no per-row orderable value and must
     # refuse loudly, not silently drop/garble rows.
-    arr, _, _ = _TYPE_CASES[name]
-    s = Series.from_arrow(arr)
+    arr, _, _, s = _case_series(name)
     nested = name in ("large_list", "fixed_size_list", "map")
     if nested:
         with pytest.raises(Exception):

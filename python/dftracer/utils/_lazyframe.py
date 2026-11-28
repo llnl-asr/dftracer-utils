@@ -109,7 +109,43 @@ def _as_plan(other: object) -> LazyFrame:
     raise TypeError(f"expected a LazyFrame, got {type(other).__name__}")
 
 
-class LazyFrame(SinkVerbs, _ext.LazyFrame):
+class _LazyReduceVerbs:
+    """The named reductions of a plan and of a lazy group-by, over ``reduce``."""
+
+    __slots__ = ()
+
+    def reduce(self, agg: str) -> LazyFrame:
+        raise NotImplementedError
+
+    def sum(self) -> LazyFrame:
+        return self.reduce("sum")
+
+    def mean(self) -> LazyFrame:
+        return self.reduce("mean")
+
+    def min(self) -> LazyFrame:
+        return self.reduce("min")
+
+    def max(self) -> LazyFrame:
+        return self.reduce("max")
+
+    def count(self) -> LazyFrame:
+        return self.reduce("count_valid")
+
+    def var(self) -> LazyFrame:
+        return self.reduce("var")
+
+    def std(self) -> LazyFrame:
+        return self.reduce("std")
+
+    def skew(self) -> LazyFrame:
+        return self.reduce("skew_unbiased")
+
+    def kurt(self) -> LazyFrame:
+        return self.reduce("kurt_unbiased")
+
+
+class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
     """A deferred query over a native batch; :meth:`collect` runs it."""
 
     __slots__ = ("_rt", "_open")
@@ -603,33 +639,6 @@ class LazyFrame(SinkVerbs, _ext.LazyFrame):
             raise NotImplementedError("agg(axis=1): no per-row reduction across columns")
         return LazyGroupBy(self, []).agg(*([] if func is None else [func]), **named)
 
-    def sum(self) -> LazyFrame:
-        return self.reduce("sum")
-
-    def mean(self) -> LazyFrame:
-        return self.reduce("mean")
-
-    def min(self) -> LazyFrame:
-        return self.reduce("min")
-
-    def max(self) -> LazyFrame:
-        return self.reduce("max")
-
-    def count(self) -> LazyFrame:
-        return self.reduce("count_valid")
-
-    def var(self) -> LazyFrame:
-        return self.reduce("var")
-
-    def std(self) -> LazyFrame:
-        return self.reduce("std")
-
-    def skew(self) -> LazyFrame:
-        return self.reduce("skew_unbiased")
-
-    def kurt(self) -> LazyFrame:
-        return self.reduce("kurt_unbiased")
-
     def sort_by(self, name: str, descending: bool = False, nulls_last: bool = True) -> LazyFrame:
         """Sort by one column (external merge sort, bounded memory)."""
         return self._new(_ext.LazyFrame.sort_by(self, name, descending, nulls_last))
@@ -973,7 +982,7 @@ def _drop_null_key_groups(grouped: LazyFrame, keys: Sequence[str]) -> LazyFrame:
     return out
 
 
-class LazyGroupBy(GroupTransforms[LazyFrame]):
+class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
     """The two-step lazy group-by: a plan and its key columns (none makes the
     whole plan one group). Every method appends one streaming group-by step.
     ``.agg(...)`` takes ``"op:column[:out]"`` strings, the pandas forms (a
@@ -1013,33 +1022,6 @@ class LazyGroupBy(GroupTransforms[LazyFrame]):
             return self._source._new(_ext.LazyFrame.reduce(native, agg))
         specs = _ext.LazyFrame._reduce_specs(native, agg, self._keys)
         return self._grouped(_ext.LazyFrame.group_by(native, self._keys, specs))
-
-    def sum(self) -> LazyFrame:
-        return self.reduce("sum")
-
-    def mean(self) -> LazyFrame:
-        return self.reduce("mean")
-
-    def min(self) -> LazyFrame:
-        return self.reduce("min")
-
-    def max(self) -> LazyFrame:
-        return self.reduce("max")
-
-    def count(self) -> LazyFrame:
-        return self.reduce("count_valid")
-
-    def var(self) -> LazyFrame:
-        return self.reduce("var")
-
-    def std(self) -> LazyFrame:
-        return self.reduce("std")
-
-    def skew(self) -> LazyFrame:
-        return self.reduce("skew_unbiased")
-
-    def kurt(self) -> LazyFrame:
-        return self.reduce("kurt_unbiased")
 
     def first(self) -> LazyFrame:
         return self.reduce("first")

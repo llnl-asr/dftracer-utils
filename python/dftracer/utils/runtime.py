@@ -19,20 +19,14 @@ from typing import (
 )
 
 from ._enums import coerce_duration as _coerce_duration
-from ._memory_advice import MemoryBudgetAdvice as MemoryBudgetAdvice
-from ._memory_advice import memory_budget_advice as memory_budget_advice
+from ._memory_advice import MemoryBudgetAdvice, memory_budget_advice
 from ._public import set_home as _set_home
-from ._workers import WorkerShare as WorkerShare
-from ._workers import apply_worker_share as apply_worker_share
-from ._workers import worker_share as worker_share
+from ._workers import WorkerShare, apply_worker_share, worker_share
 from .dftracer_utils_ext import Runtime as _NativeRuntime
 from .dftracer_utils_ext import TaskHandle as _NativeTaskHandle
-from .dftracer_utils_ext import _close_task_callbacks
+from .dftracer_utils_ext import _close_task_callbacks, get_log_level, set_log_color, set_log_level
 from .dftracer_utils_ext import get_default_runtime as _get_default_native_runtime
-from .dftracer_utils_ext import get_log_level as get_log_level
 from .dftracer_utils_ext import peek_default_runtime as _peek_default_native_runtime
-from .dftracer_utils_ext import set_log_color as set_log_color
-from .dftracer_utils_ext import set_log_level as set_log_level
 
 if TYPE_CHECKING:
     import asyncio

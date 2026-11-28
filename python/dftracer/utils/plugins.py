@@ -201,28 +201,7 @@ class Plugins:
         Static: nothing is scanned and no plugin callback runs.
         """
         raw: list[PluginRecord] = self._native.describe()
-        return [
-            PluginInfo(
-                path=info["path"],
-                abi_version=info["abi_version"],
-                has_plan_duql=info["has_plan_duql"],
-                has_fold=info["has_fold"],
-                provides=info["provides"],
-                consumes=info["consumes"],
-                ops=info["ops"],
-                udfs=info["udfs"],
-                udafs=info["udafs"],
-                states=info["states"],
-                providers=info["providers"],
-                nodes=info["nodes"],
-                index_extensions=info["index_extensions"],
-                file_formats=info["file_formats"],
-                sinks=info["sinks"],
-                reads=info["reads"],
-                config_keys=info["config_keys"],
-            )
-            for info in raw
-        ]
+        return [PluginInfo(**info) for info in raw]
 
     def run(
         self,

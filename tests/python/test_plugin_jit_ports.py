@@ -14,16 +14,15 @@ absent-producer build error - with one.
 
 import gzip
 import re
-import shutil
 
 import pytest
 
 from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 
-pa = pytest.importorskip("pyarrow")
+from .jit_common import pairs_of, requires_cxx
 
-_HAS_CXX = bool(shutil.which("c++") or shutil.which("clang++") or shutil.which("g++"))
+pa = pytest.importorskip("pyarrow")
 
 
 def _write_trace(path: str, n: int, pids) -> None:
@@ -360,49 +359,37 @@ def _consumer(producer):
     return Consumer
 
 
-def _pid_counts(tbl):
-    return {k: v for k, v in zip(tbl.column("k0").to_pylist(), tbl.column("value").to_pylist())}
+_PORT_EVENTS = 80
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available for the jit backend")
-def test_jit_ports_data_crosses_producer_to_consumer(tmp_path):
-    n = 80
-    pids = [1, 2, 3]
-    _write_trace(str(tmp_path / "trace.pfw.gz"), n, pids)
-
+def _run_ports(tmp_path, consumer_first):
+    _write_trace(str(tmp_path / "trace.pfw.gz"), _PORT_EVENTS, [1, 2, 3])
     producer = _producer()
     consumer = _consumer(producer)
-    plugins = Plugins([producer, consumer])
+    plugins = Plugins([consumer, producer] if consumer_first else [producer, consumer])
     results = plugins.run(str(tmp_path)).results
+    return pairs_of(pa.table(results["seen"])), pairs_of(pa.table(results["got"]))
 
-    seen = _pid_counts(pa.table(results["seen"]))
-    got = _pid_counts(pa.table(results["got"]))
+
+@requires_cxx
+def test_jit_ports_data_crosses_producer_to_consumer(tmp_path):
+    seen, got = _run_ports(tmp_path, consumer_first=False)
     # The producer published a nonzero value every batch, so the consumer counted
     # every event: its per-pid distribution matches the producer's own.
     assert got == seen
-    assert sum(got.values()) == n
+    assert sum(got.values()) == _PORT_EVENTS
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_ports_cross_in_either_load_order(tmp_path):
     # The consumer is listed first; the publish/consume names the JIT derives
     # decide the fold order, not the Plugins([...]) list order.
-    n = 80
-    pids = [1, 2, 3]
-    _write_trace(str(tmp_path / "trace.pfw.gz"), n, pids)
-
-    producer = _producer()
-    consumer = _consumer(producer)
-    plugins = Plugins([consumer, producer])
-    results = plugins.run(str(tmp_path)).results
-
-    seen = _pid_counts(pa.table(results["seen"]))
-    got = _pid_counts(pa.table(results["got"]))
+    seen, got = _run_ports(tmp_path, consumer_first=True)
     assert got == seen
-    assert sum(got.values()) == n
+    assert sum(got.values()) == _PORT_EVENTS
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_jit_consume_without_a_producer_fails_the_build():
     # A consume port no loaded plugin publishes is a load error, not a whole
     # scan that quietly reads zero.
@@ -412,7 +399,7 @@ def test_jit_consume_without_a_producer_fails_the_build():
         Plugins([consumer])
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available for the jit backend")
+@requires_cxx
 def test_results_key_stays_the_attr_name_with_and_without_jit_package(tmp_path):
     # The wire id a jit.map sends the host is package-qualified, but a caller
     # still indexes run()'s results by the plain attribute name.

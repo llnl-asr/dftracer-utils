@@ -47,6 +47,14 @@ void expect_error(
     if (text) CHECK(std::string_view(result.error().c_str()) == *text);
 }
 
+// Checks that a Result is an error of the given dstd condition.
+template <typename R>
+void expect_condition(const R& result,
+                      dftracer::utils::dstd::Condition condition) {
+    REQUIRE_MESSAGE(!result.has_value(), "expected an error result");
+    CHECK(result.error().is(condition));
+}
+
 }  // namespace dftu_utils_test
 
 #endif  // DFTRACER_UTILS_TESTS_TASK_RESULT_H

@@ -17,6 +17,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <task_result.h>
 
 #include <atomic>
 #include <cstddef>
@@ -675,8 +676,8 @@ TEST_SUITE("CommChannel") {
                 auto message_op =
                     awaited.recv_from(0, deadline_in(100'000'000ull));
                 auto message = co_await message_op;
-                REQUIRE_FALSE(message.has_value());
-                CHECK(message.error().is(dstd::Condition::Timeout));
+                dftu_utils_test::expect_condition(message,
+                                                  dstd::Condition::Timeout);
                 CHECK(
                     dftu_comm_test::has_text(message.error(), "did not open"));
                 CHECK(dftu_comm_test::has_text(message.error(), "rank 0"));
@@ -721,13 +722,13 @@ TEST_SUITE("CommChannel") {
                 CHECK(channel.id() == 0);
                 auto sent_op = channel.send(0, 1u);
                 auto sent = co_await sent_op;
-                REQUIRE_FALSE(sent.has_value());
-                CHECK(sent.error().is(dstd::Condition::InvalidArgument));
+                dftu_utils_test::expect_condition(
+                    sent, dstd::Condition::InvalidArgument);
                 CHECK(dftu_comm_test::has_text(sent.error(), "two ranks"));
                 auto message_op = channel.recv();
                 auto message = co_await message_op;
-                REQUIRE_FALSE(message.has_value());
-                CHECK(message.error().is(dstd::Condition::InvalidArgument));
+                dftu_utils_test::expect_condition(
+                    message, dstd::Condition::InvalidArgument);
                 co_return {};
             });
     }
@@ -918,8 +919,8 @@ TEST_SUITE("CommChannel") {
                     auto never_op =
                         channel.recv_from(1, deadline_in(100'000'000ull));
                     auto never = co_await never_op;
-                    REQUIRE_FALSE(never.has_value());
-                    CHECK(never.error().is(dstd::Condition::Timeout));
+                    dftu_utils_test::expect_condition(never,
+                                                      dstd::Condition::Timeout);
                     co_return {};
                 }
                 co_await dftu_comm_test::wait_flag(receive_cancelled);
@@ -1072,8 +1073,8 @@ TEST_SUITE("CommChannel") {
                 auto awaited = group.channel<std::uint32_t>("awaited");
                 auto message_op = awaited.recv(deadline_in(100'000'000ull));
                 auto message = co_await message_op;
-                REQUIRE_FALSE(message.has_value());
-                CHECK(message.error().is(dstd::Condition::Timeout));
+                dftu_utils_test::expect_condition(message,
+                                                  dstd::Condition::Timeout);
                 CHECK(
                     dftu_comm_test::has_text(message.error(), "did not open"));
                 CHECK(dftu_comm_test::has_text(message.error(), "rank 1"));
@@ -1100,8 +1101,8 @@ TEST_SUITE("CommChannel") {
                     dstd::Span<std::byte>(buffer.data(), buffer.size()),
                     deadline_in(100'000'000ull));
                 auto taken = co_await taken_op;
-                REQUIRE_FALSE(taken.has_value());
-                CHECK(taken.error().is(dstd::Condition::Timeout));
+                dftu_utils_test::expect_condition(taken,
+                                                  dstd::Condition::Timeout);
                 CHECK(dftu_comm_test::has_text(taken.error(), "did not open"));
                 co_return {};
             });
@@ -1226,8 +1227,8 @@ TEST_SUITE("CommChannel") {
         comm::Op<comm::Message<std::uint32_t>> missing = channel.recv_from(5);
         CHECK(missing.status() == comm::OpStatus::Failed);
         auto ended = missing.wait();
-        REQUIRE_FALSE(ended.has_value());
-        CHECK(ended.error().is(dstd::Condition::InvalidArgument));
+        dftu_utils_test::expect_condition(ended,
+                                          dstd::Condition::InvalidArgument);
     }
 
     TEST_CASE("a close of a channel a peer never opened leaves the others") {

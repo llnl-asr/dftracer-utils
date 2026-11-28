@@ -91,10 +91,16 @@ struct Tree {
         return out;
     }
 
-    Names expand_rel(std::initializer_list<const char*> inputs) const {
+    /// `rels` as paths inside the tree.
+    Names paths(std::initializer_list<dstd::StringView> rels) const {
         Names in;
-        for (const char* i : inputs) in.push_back(dstd::String(at(i).str()));
-        return rel(expand(in));
+        for (dstd::StringView rel : rels)
+            in.push_back(dstd::String(at(rel).str()));
+        return in;
+    }
+
+    Names expand_rel(std::initializer_list<dstd::StringView> inputs) const {
+        return rel(expand(paths(inputs)));
     }
 };
 
@@ -123,11 +129,8 @@ TEST_CASE("files keep the order of the inputs and any name is taken") {
 
 TEST_CASE("a missing path with no wildcard stays and is reported") {
     Tree t;
-    Names in;
-    in.push_back(dstd::String(t.at("nope.pfw.gz").str()));
-    in.push_back(dstd::String(t.at("a.pfw.gz").str()));
-    in.push_back(dstd::String(t.at("nope.pfw.gz").str()));
-    const auto out = expand(in);
+    const auto out =
+        expand(t.paths({"nope.pfw.gz", "a.pfw.gz", "nope.pfw.gz"}));
     CHECK(t.rel(out) == names({"nope.pfw.gz", "a.pfw.gz"}));
     REQUIRE(out.missing.size() == 1);
     CHECK(out.missing[0] == t.at("nope.pfw.gz").str());
@@ -273,11 +276,7 @@ TEST_CASE("an existing file whose name has a wildcard is taken literally") {
 
 TEST_CASE("a glob that matches nothing adds nothing and is not missing") {
     Tree t;
-    Names in;
-    in.push_back(dstd::String(t.at("*.nothing").str()));
-    in.push_back(dstd::String(t.at("nodir/**/*.gz").str()));
-    in.push_back(dstd::String(t.at("b.txt/*").str()));
-    const auto out = expand(in);
+    const auto out = expand(t.paths({"*.nothing", "nodir/**/*.gz", "b.txt/*"}));
     CHECK(out.files.empty());
     CHECK(out.missing.empty());
 }

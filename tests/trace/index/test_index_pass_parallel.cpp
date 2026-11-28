@@ -74,35 +74,13 @@ void append_members(dstd::String& text, dstd::Vector<std::uint8_t>& comp,
     }
 }
 
-void check_same(const trace::index::gzip::GzipBuildArtifacts& a,
-                const trace::index::gzip::GzipBuildArtifacts& b) {
-    CHECK(a.total_lines == b.total_lines);
-    CHECK(a.total_uc_size == b.total_uc_size);
-    CHECK(a.truncated == b.truncated);
-    CHECK(a.restart_windows == b.restart_windows);
-    REQUIRE(a.members.size() == b.members.size());
-    for (std::size_t i = 0; i < a.members.size(); ++i) {
-        CAPTURE(i);
-        const trace::index::gzip::GzipMemberRecord& x = a.members[i];
-        const trace::index::gzip::GzipMemberRecord& y = b.members[i];
-        CHECK(x.c_offset == y.c_offset);
-        CHECK(x.c_size == y.c_size);
-        CHECK(x.uc_offset == y.uc_offset);
-        CHECK(x.uc_size == y.uc_size);
-        CHECK(x.first_line_num == y.first_line_num);
-        CHECK(x.last_line_num == y.last_line_num);
-        CHECK(x.kind == y.kind);
-        CHECK(x.bits == y.bits);
-    }
-}
-
 void check_file(dstd::Span<const std::uint8_t> comp,
                 dstd::StringView expected) {
     TempFile f(comp);
     const auto bare = build(f.path, nullptr);
     Recorder rec;
     const auto seen = build(f.path, &rec);
-    check_same(bare, seen);
+    gzip_member_helpers::check_same_artifacts(bare, seen);
     CHECK(rec.bytes == expected);
     CHECK(rec.checkpoints.size() == seen.members.size());
 }
@@ -211,7 +189,7 @@ TEST_SUITE("index pass without visitors") {
         const auto bare = build(f.path, nullptr);
         Recorder rec;
         const auto seen = build(f.path, &rec);
-        check_same(bare, seen);
+        gzip_member_helpers::check_same_artifacts(bare, seen);
         CHECK(bare.truncated);
         CHECK(rec.bytes == text.substr(0, rec.bytes.size()));
     }

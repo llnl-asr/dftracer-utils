@@ -68,15 +68,9 @@ dstd::Path run_small_checked(dstd::StringView binary,
 
 TEST_SUITE("DFTracerGenFakeTrace") {
     TEST_CASE("binary exists") {
-        auto binary = find_gen_fake_trace_binary();
-        if (binary.empty()) {
-            MESSAGE(
-                "dftracer_gen_fake_trace binary not found, skipping. "
-                "Set DFTRACER_UTILS_GEN_FAKE_TRACE_PATH env to specify "
-                "location.");
-            return;
-        }
-        CHECK(!binary.empty());
+        dftu_utils_test::check_binary_exists(
+            find_gen_fake_trace_binary(), "dftracer_gen_fake_trace",
+            "DFTRACER_UTILS_GEN_FAKE_TRACE_PATH");
     }
 
     TEST_CASE("generate single rank") {

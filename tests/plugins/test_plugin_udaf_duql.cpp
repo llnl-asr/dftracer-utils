@@ -66,6 +66,21 @@ View view_of(dftu_utils_test::TestEnvironment& env, int files,
     return View::from_files(std::move(list));
 }
 
+// A test environment, a view of `files` trace files of `rows_per_file` rows
+// and the plugin set at `plugin` (none when empty). The members die in
+// reverse order, so the set and view go before the files of the environment.
+struct Setup {
+    dftu_utils_test::TestEnvironment env{0};
+    View view;
+    dstd::Optional<plugins::host::Plugins> set;
+
+    Setup(int files, int rows_per_file, dstd::StringView plugin = {}) {
+        REQUIRE(env.is_valid());
+        view = view_of(env, files, rows_per_file);
+        if (!plugin.empty()) set = require_load(plugin);
+    }
+};
+
 dstd::String joined(dstd::Span<const dstd::String> list) {
     dstd::String out;
     for (const auto& s : list) out += s + " ";
@@ -94,10 +109,8 @@ void reset_active() {
 }  // namespace
 
 TEST_CASE("a group block calls a UDAF like the built-in aggregate it mirrors") {
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = view_of(env, 1, 40);
-    auto set = require_load(UDAF_PLUGIN_PATH);
+    const Setup setup(1, 40, UDAF_PLUGIN_PATH);
+    const View& v = setup.view;
 
     // Both aggregates the engine runs.
     const auto engine =
@@ -130,10 +143,8 @@ TEST_CASE("a group block calls a UDAF like the built-in aggregate it mirrors") {
 }
 
 TEST_CASE("a UDAF reads several files the same as one") {
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = view_of(env, 5, 600);
-    auto set = require_load(UDAF_PLUGIN_PATH);
+    const Setup setup(5, 600, UDAF_PLUGIN_PATH);
+    const View& v = setup.view;
 
     for (const char* extra : {"", ", d = count_distinct(dur)"}) {
         const auto out =
@@ -148,10 +159,8 @@ TEST_CASE("a UDAF reads several files the same as one") {
 
 #ifdef STATS_UDAFS_PLUGIN_PATH
 TEST_CASE("p50 of the stats plugin gives the element at n / 2 of each group") {
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = view_of(env, 1, 40);
-    auto set = require_load(STATS_UDAFS_PLUGIN_PATH);
+    const Setup setup(1, 40, STATS_UDAFS_PLUGIN_PATH);
+    const View& v = setup.view;
 
     dstd::Vector<dstd::String> want;
     for (int k = 0; k < KEYS; ++k) {
@@ -172,10 +181,8 @@ TEST_CASE("p50 of the stats plugin gives the element at n / 2 of each group") {
 #endif
 
 TEST_CASE("a UDAF call is checked when the query compiles") {
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = view_of(env, 1, 40);
-    auto set = require_load(UDAF_PLUGIN_PATH);
+    const Setup setup(1, 40, UDAF_PLUGIN_PATH);
+    const View& v = setup.view;
 
     check_has_all(failure(v, "group name { u = usum(dur, ts) }"), "usum",
                   "argument");
@@ -198,18 +205,15 @@ TEST_CASE("a UDAF call is checked when the query compiles") {
 }
 
 TEST_CASE("without the plugin loaded the UDAF name is unknown") {
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = view_of(env, 1, 40);
+    const Setup setup(1, 40);
+    const View& v = setup.view;
     check_has_all(failure(v, "group name { u = usum(dur) }"),
                   "Unknown function", "usum");
 }
 
 TEST_CASE("a failing UDAF reaches the query error with its message") {
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = view_of(env, 1, 40);
-    auto set = require_load(UDAF_PLUGIN_PATH);
+    const Setup setup(1, 40, UDAF_PLUGIN_PATH);
+    const View& v = setup.view;
 
     for (const char* extra : {"", ", d = count_distinct(dur)"}) {
         check_has_all(failure(v, dstd::String("group name { f = ufail(dur)") +
@@ -221,10 +225,8 @@ TEST_CASE("a failing UDAF reaches the query error with its message") {
 }
 
 TEST_CASE("a UDAF without the parallel flag is never entered by two threads") {
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = view_of(env, 6, 3000);
-    auto set = require_load(UDAF_PLUGIN_PATH);
+    const Setup setup(6, 3000, UDAF_PLUGIN_PATH);
+    const View& v = setup.view;
 
     for (const char* extra : {"", ", d = count_distinct(dur)"}) {
         reset_active();
@@ -238,10 +240,8 @@ TEST_CASE("a UDAF without the parallel flag is never entered by two threads") {
 
 TEST_CASE(
     "a lookup side that calls a UDAF is never stored in the lookup cache") {
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = view_of(env, 1, 40);
-    auto set = require_load(UDAF_PLUGIN_PATH);
+    const Setup setup(1, 40, UDAF_PLUGIN_PATH);
+    const View& v = setup.view;
 
     const auto side = [](dstd::CStringView fn) {
         return dstd::String("let g = group name { u = ") + fn.c_str() +
@@ -268,10 +268,8 @@ TEST_CASE(
 }
 
 TEST_CASE("a UDAF of two arguments and one of none run in a group block") {
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = view_of(env, 3, 200);
-    auto set = require_load(UDAF_PLUGIN_PATH);
+    const Setup setup(3, 200, UDAF_PLUGIN_PATH);
+    const View& v = setup.view;
 
     for (const char* extra : {"", ", d = count_distinct(dur)"}) {
         INFO("block extra: " << extra);
@@ -302,10 +300,8 @@ TEST_CASE("a UDAF of two arguments and one of none run in a group block") {
 
 TEST_CASE(
     "a window block calls a UDAF over a rows frame, a range frame or all") {
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = view_of(env, 1, 40);
-    auto set = require_load(UDAF_PLUGIN_PATH);
+    const Setup setup(1, 40, UDAF_PLUGIN_PATH);
+    const View& v = setup.view;
 
     // usumr slides its frame, usum recomputes it; both equal the built-in sum.
     const auto rows =
@@ -338,10 +334,8 @@ TEST_CASE(
 
 #ifdef STATS_UDAFS_PLUGIN_PATH
 TEST_CASE("p50 over a rows frame recomputes each frame") {
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = view_of(env, 1, 40);
-    auto set = require_load(STATS_UDAFS_PLUGIN_PATH);
+    const Setup setup(1, 40, STATS_UDAFS_PLUGIN_PATH);
+    const View& v = setup.view;
 
     // Each name's durations rise, so a frame of up to three holds the element
     // at n / 2: the row itself for one or two rows, the row before for three.
@@ -361,10 +355,8 @@ TEST_CASE("p50 over a rows frame recomputes each frame") {
 #endif
 
 TEST_CASE("a window UDAF reads the column only its second argument names") {
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = view_of(env, 1, 40);
-    auto set = require_load(UDAF_PLUGIN_PATH);
+    const Setup setup(1, 40, UDAF_PLUGIN_PATH);
+    const View& v = setup.view;
 
     // The select closes the pipeline, so the scan reads only the fields the
     // stages name; pid is named only as the second argument and is 1 in every
@@ -379,10 +371,8 @@ TEST_CASE("a window UDAF reads the column only its second argument names") {
 }
 
 TEST_CASE("a UDAF window call is checked when the query compiles") {
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = view_of(env, 1, 40);
-    auto set = require_load(UDAF_PLUGIN_PATH);
+    const Setup setup(1, 40, UDAF_PLUGIN_PATH);
+    const View& v = setup.view;
 
     check_has_all(
         failure(v, "window name sort ts { u = usum(dur, ts) over 3 rows }"),
@@ -399,10 +389,8 @@ TEST_CASE("a UDAF window call is checked when the query compiles") {
 }
 
 TEST_CASE("a UDAF window over several files equals the built-in sum") {
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = view_of(env, 5, 600);
-    auto set = require_load(UDAF_PLUGIN_PATH);
+    const Setup setup(5, 600, UDAF_PLUGIN_PATH);
+    const View& v = setup.view;
 
     const auto out =
         run(v,

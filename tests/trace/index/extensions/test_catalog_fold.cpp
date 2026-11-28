@@ -17,6 +17,7 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/extension_rewrite.h>
 #include <trace/views/test_view_common.h>
 
 #include <tuple>
@@ -151,22 +152,16 @@ void expect_scan_catalog_equals_build(dstd::Span<const dstd::String> lines,
 
 // Rewrites the file's catalog with one more path, as the build wrote it.
 void plant_sentinel(dstd::PathView gz) {
-    const auto index =
-        dftu_utils_test::open_test_index(determine_index_path(gz));
-    const auto snapshot = dftu_utils_test::index_take(index.snapshot());
-    const auto file = dftu_utils_test::require_indexed_file(snapshot, gz);
-    const auto state = trace::index::extension_state(
-        snapshot, file, trace::index::store::IndexExtension::Catalog);
-    REQUIRE(state.has_value());
-    auto build = dftu_utils_test::rebuild_test_file(index, gz);
-    for (const auto& [path, stat] :
-         dftu_utils_test::index_take(trace::index::catalog(snapshot, file)))
-        trace::index::put_catalog_path(build, path, stat);
-    trace::index::put_catalog_path(build, "zz.sentinel",
-                                   trace::index::store::PathStat{});
-    build.finish(trace::index::store::IndexExtension::Catalog,
-                 state->params_hash);
-    dftu_utils_test::commit_test_build(build);
+    extension_rewrite_helpers::rewrite_extension(
+        gz, determine_index_path(gz),
+        trace::index::store::IndexExtension::Catalog,
+        [](auto& build, const auto& snapshot, const auto& file) {
+            for (const auto& [path, stat] : dftu_utils_test::index_take(
+                     trace::index::catalog(snapshot, file)))
+                trace::index::put_catalog_path(build, path, stat);
+            trace::index::put_catalog_path(build, "zz.sentinel",
+                                           trace::index::store::PathStat{});
+        });
 }
 
 bool has_sentinel(dstd::PathView gz) {

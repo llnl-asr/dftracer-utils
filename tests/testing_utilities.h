@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <type_traits>
@@ -542,6 +543,21 @@ class ScopedTestDir {
    private:
     dftracer::utils::dstd::Path path_;
 };
+
+/// The template `folder / stem` written to `buf` and NUL-terminated, for
+/// mkstemp or mkdtemp to number: a folder short enough leaves `stem`'s six
+/// X's in place, and one that fills `buf` is cut to `N - 1` characters, which
+/// cuts the X's too and makes the call fail.
+template <std::size_t N>
+char* temp_template(char (&buf)[N], dftracer::utils::dstd::PathView folder,
+                    dftracer::utils::dstd::StringView stem) {
+    const dftracer::utils::dstd::Path path = folder / stem;
+    const std::size_t size =
+        path.str().size() < N - 1 ? path.str().size() : N - 1;
+    std::memcpy(buf, path.str().data(), size);
+    buf[size] = '\0';
+    return buf;
+}
 
 /// One entry of a listing, with the kind and size of the entry itself.
 struct ListedEntry {

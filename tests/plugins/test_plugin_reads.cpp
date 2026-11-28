@@ -121,12 +121,7 @@ TEST_CASE("a path-decoded file hands the plugin its own columns") {
     const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
     dftu_utils_test::compress_file_to_gzip(plain.str(), gz);
     dstd::fs::remove(plain).discard();
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(gz.str())}))
-            .build());
-    View view = View::from_files(
-        {ViewFile{dstd::Path(gz), trace::internal::determine_index_path(gz)}});
+    View view = View::from_files({test_plugin_common::build_index(gz)});
     plugins::host::PluginRun run =
         test_plugin_common::run_set(*set, view, "reads-projection");
 

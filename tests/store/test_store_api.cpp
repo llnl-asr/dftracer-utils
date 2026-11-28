@@ -72,6 +72,38 @@ dstd::Optional<dstd::String> get_value(Store& store, const Namespace& ns,
     return to_std((*found)->bytes());
 }
 
+// Flushed and visible to the next snapshot, or the case fails.
+void flush_store(Store& store) { REQUIRE(run(store.flush()).has_value()); }
+
+// `key` reads back as exactly `value`.
+void check_get(Store& store, const Namespace& ns, const ScopeKey& scope,
+               dstd::StringView key, dstd::StringView value) {
+    CHECK(get_value(store, ns, scope, key) ==
+          dstd::Optional<dstd::String>(dstd::String(value)));
+}
+
+// `key` has no value.
+void check_absent(Store& store, const Namespace& ns, const ScopeKey& scope,
+                  dstd::StringView key) {
+    CHECK_FALSE(get_value(store, ns, scope, key).has_value());
+}
+
+// The names a case works with: its own directory, the store opened in it, the
+// namespace it registers and the scope its keys land in.
+struct StoreCase {
+    StoreCase(dstd::StringView dir_name, dstd::StringView ns_name,
+              dstd::StringView scope_path)
+        : dir(dir_name),
+          store(open_store(dir)),
+          ns(register_ns(store, spec_of(ns_name))),
+          scope(scope_of(scope_path)) {}
+
+    dftu_utils_test::ScopedTestDir dir;
+    Store store;
+    Namespace ns;
+    ScopeKey scope;
+};
+
 dstd::Vector<dstd::Pair<dstd::String, dstd::String>> collect(Cursor cursor) {
     dstd::Vector<dstd::Pair<dstd::String, dstd::String>> rows;
     while (!cursor.at_end()) {
@@ -166,8 +198,7 @@ TEST_SUITE("store api") {
         const ScopeKey scope = scope_of("/traces/a.pfw");
         put_all(first, a, scope, {{"k", "v"}});
         REQUIRE(run(first.flush()).has_value());
-        CHECK(get_value(second, b, scope, "k") ==
-              dstd::Optional<dstd::String>("v"));
+        check_get(second, b, scope, "k", "v");
     }
 
     TEST_CASE("a namespace registered twice gives one handle") {
@@ -186,19 +217,15 @@ TEST_SUITE("store api") {
     }
 
     TEST_CASE("a commit is visible to the next snapshot after a flush") {
-        dftu_utils_test::ScopedTestDir dir("store_api_commit");
-        Store store = open_store(dir);
-        const Namespace ns = register_ns(store, spec_of("dftu.test.put"));
-        const ScopeKey scope = scope_of("/traces/a.pfw");
+        StoreCase c("store_api_commit", "dftu.test.put", "/traces/a.pfw");
+        auto& [dir, store, ns, scope] = c;
 
-        CHECK_FALSE(get_value(store, ns, scope, "k").has_value());
+        check_absent(store, ns, scope, "k");
         put_all(store, ns, scope, {{"k", "v1"}, {"j", "v2"}});
-        REQUIRE(run(store.flush()).has_value());
-        CHECK(get_value(store, ns, scope, "k") ==
-              dstd::Optional<dstd::String>("v1"));
-        CHECK(get_value(store, ns, scope, "j") ==
-              dstd::Optional<dstd::String>("v2"));
-        CHECK_FALSE(get_value(store, ns, scope, "x").has_value());
+        flush_store(store);
+        check_get(store, ns, scope, "k", "v1");
+        check_get(store, ns, scope, "j", "v2");
+        check_absent(store, ns, scope, "x");
 
         auto snapshot = store.snapshot();
         REQUIRE(snapshot.has_value());
@@ -206,16 +233,14 @@ TEST_SUITE("store api") {
     }
 
     TEST_CASE("multi_get answers in key order and leaves a hole for a miss") {
-        dftu_utils_test::ScopedTestDir dir("store_api_multi");
-        Store store = open_store(dir);
-        const Namespace ns = register_ns(store, spec_of("dftu.test.multi"));
-        const ScopeKey scope = scope_of("/traces/a.pfw");
+        StoreCase c("store_api_multi", "dftu.test.multi", "/traces/a.pfw");
+        auto& [dir, store, ns, scope] = c;
         put_all(store, ns, scope, {{"a", "1"}, {"b", "2"}, {"c", "3"}});
-        REQUIRE(run(store.flush()).has_value());
+        flush_store(store);
 
-        const dstd::String c = "c", missing = "zz", a = "a";
-        const dstd::Vector<dstd::ByteView> keys{view_of(c), view_of(missing),
-                                                view_of(a)};
+        const dstd::String key_c = "c", missing = "zz", key_a = "a";
+        const dstd::Vector<dstd::ByteView> keys{
+            view_of(key_c), view_of(missing), view_of(key_a)};
         auto snapshot = store.snapshot();
         REQUIRE(snapshot.has_value());
         auto values = snapshot->multi_get(
@@ -239,7 +264,7 @@ TEST_SUITE("store api") {
         put_all(store, ns, first,
                 {{"ab1", "x"}, {"ab2", "y"}, {"ac1", "z"}, {"b1", "w"}});
         put_all(store, ns, second, {{"ab9", "q"}});
-        REQUIRE(run(store.flush()).has_value());
+        flush_store(store);
 
         auto snapshot = store.snapshot();
         REQUIRE(snapshot.has_value());
@@ -278,12 +303,10 @@ TEST_SUITE("store api") {
     }
 
     TEST_CASE("a cursor keeps its snapshot alive") {
-        dftu_utils_test::ScopedTestDir dir("store_api_cursor");
-        Store store = open_store(dir);
-        const Namespace ns = register_ns(store, spec_of("dftu.test.cursor"));
-        const ScopeKey scope = scope_of("/traces/a.pfw");
+        StoreCase c("store_api_cursor", "dftu.test.cursor", "/traces/a.pfw");
+        auto& [dir, store, ns, scope] = c;
         put_all(store, ns, scope, {{"k1", "v1"}, {"k2", "v2"}});
-        REQUIRE(run(store.flush()).has_value());
+        flush_store(store);
 
         const dstd::String low, high;
         Cursor cursor = [&] {
@@ -292,30 +315,26 @@ TEST_SUITE("store api") {
             return snapshot->scan(ns, scope, view_of(low), view_of(high));
         }();
         put_all(store, ns, scope, {{"k3", "v3"}});
-        REQUIRE(run(store.flush()).has_value());
+        flush_store(store);
         CHECK(collect(std::move(cursor)) == Rows{{"k1", "v1"}, {"k2", "v2"}});
     }
 
     TEST_CASE("a building copy stays hidden until publish") {
-        dftu_utils_test::ScopedTestDir dir("store_api_building");
-        Store store = open_store(dir);
-        const Namespace ns = register_ns(store, spec_of("dftu.test.building"));
-        const ScopeKey scope = scope_of("/traces/a.pfw");
+        StoreCase c("store_api_building", "dftu.test.building",
+                    "/traces/a.pfw");
+        auto& [dir, store, ns, scope] = c;
 
         put_all(store, ns, scope, {{"k", "old"}});
         put_all(store, ns, scope, {{"k", "new"}, {"n", "added"}}, true);
-        REQUIRE(run(store.flush()).has_value());
-        CHECK(get_value(store, ns, scope, "k") ==
-              dstd::Optional<dstd::String>("old"));
-        CHECK_FALSE(get_value(store, ns, scope, "n").has_value());
+        flush_store(store);
+        check_get(store, ns, scope, "k", "old");
+        check_absent(store, ns, scope, "n");
 
         const dstd::Vector<SourceStat> sources{SourceStat{1, 2, 3}};
         const Publish target{&ns, &scope, 7, &sources};
         REQUIRE(run(store.publish({&target, 1})).has_value());
-        CHECK(get_value(store, ns, scope, "k") ==
-              dstd::Optional<dstd::String>("new"));
-        CHECK(get_value(store, ns, scope, "n") ==
-              dstd::Optional<dstd::String>("added"));
+        check_get(store, ns, scope, "k", "new");
+        check_get(store, ns, scope, "n", "added");
         auto snapshot = store.snapshot();
         REQUIRE(snapshot.has_value());
         const store::CopyInfo info = snapshot->copy_info(ns, scope);
@@ -334,13 +353,13 @@ TEST_SUITE("store api") {
 
         put_all(store, left, scope, {{"k", "l"}}, true);
         put_all(store, right, scope, {{"k", "r"}}, true);
-        REQUIRE(run(store.flush()).has_value());
+        flush_store(store);
 
         const Publish bad[] = {{&left, &scope, 0, nullptr},
                                {&right, &unbuilt, 0, nullptr}};
         CHECK_FALSE(run(store.publish(bad)).has_value());
-        CHECK_FALSE(get_value(store, left, scope, "k").has_value());
-        CHECK_FALSE(get_value(store, right, scope, "k").has_value());
+        check_absent(store, left, scope, "k");
+        check_absent(store, right, scope, "k");
 
         const Publish null_target[] = {{&left, nullptr, 0, nullptr}};
         CHECK_FALSE(run(store.publish(null_target)).has_value());
@@ -348,10 +367,8 @@ TEST_SUITE("store api") {
         const Publish good[] = {{&left, &scope, 0, nullptr},
                                 {&right, &scope, 0, nullptr}};
         REQUIRE(run(store.publish(good)).has_value());
-        CHECK(get_value(store, left, scope, "k") ==
-              dstd::Optional<dstd::String>("l"));
-        CHECK(get_value(store, right, scope, "k") ==
-              dstd::Optional<dstd::String>("r"));
+        check_get(store, left, scope, "k", "l");
+        check_get(store, right, scope, "k", "r");
     }
 
     TEST_CASE("a publish applies a drop, a fail and a new copy together") {
@@ -366,7 +383,7 @@ TEST_SUITE("store api") {
         put_all(store, gone, scope, {{"k", "old"}});
         put_all(store, bad, scope, {{"k", "old"}});
         put_all(store, fresh, scope, {{"k", "new"}}, true);
-        REQUIRE(run(store.flush()).has_value());
+        flush_store(store);
         auto before = store.snapshot();
         REQUIRE(before.has_value());
 
@@ -374,8 +391,7 @@ TEST_SUITE("store api") {
             {&gone, &scope, 0, nullptr, Publish::Change::Dropped},
             {&fresh, &unbuilt, 0, nullptr, Publish::Change::Ready}};
         CHECK_FALSE(run(store.publish(refused)).has_value());
-        CHECK(get_value(store, gone, scope, "k") ==
-              dstd::Optional<dstd::String>("old"));
+        check_get(store, gone, scope, "k", "old");
 
         const Publish changes[] = {
             {&gone, &scope, 0, nullptr, Publish::Change::Dropped},
@@ -390,9 +406,8 @@ TEST_SUITE("store api") {
         CHECK(after->copy_info(bad, scope).params_hash == 5);
         CHECK(after->copy_info(fresh, scope).state == ScopeState::Ready);
         CHECK(after->copy_info(fresh, scope).params_hash == 9);
-        CHECK(get_value(store, fresh, scope, "k") ==
-              dstd::Optional<dstd::String>("new"));
-        CHECK_FALSE(get_value(store, gone, scope, "k").has_value());
+        check_get(store, fresh, scope, "k", "new");
+        check_absent(store, gone, scope, "k");
 
         CHECK(before->copy_info(gone, scope).state == ScopeState::Ready);
         CHECK(before->copy_info(bad, scope).state == ScopeState::Ready);
@@ -400,10 +415,8 @@ TEST_SUITE("store api") {
     }
 
     TEST_CASE("a copy failed while building takes plain batches again") {
-        dftu_utils_test::ScopedTestDir dir("store_api_fail_building");
-        Store store = open_store(dir);
-        const Namespace ns = register_ns(store, spec_of("dftu.test.fb"));
-        const ScopeKey scope = scope_of("/traces/a.pfw");
+        StoreCase c("store_api_fail_building", "dftu.test.fb", "/traces/a.pfw");
+        auto& [dir, store, ns, scope] = c;
 
         put_all(store, ns, scope, {{"k", "half"}}, true);
         const Publish failed[] = {
@@ -412,12 +425,11 @@ TEST_SUITE("store api") {
         auto snapshot = store.snapshot();
         REQUIRE(snapshot.has_value());
         CHECK(snapshot->copy_info(ns, scope).state == ScopeState::Failed);
-        CHECK_FALSE(get_value(store, ns, scope, "k").has_value());
+        check_absent(store, ns, scope, "k");
 
         put_all(store, ns, scope, {{"k", "whole"}});
-        REQUIRE(run(store.flush()).has_value());
-        CHECK(get_value(store, ns, scope, "k") ==
-              dstd::Optional<dstd::String>("whole"));
+        flush_store(store);
+        check_get(store, ns, scope, "k", "whole");
     }
 
     TEST_CASE("fold namespaces fold, and a plain put on one is refused") {
@@ -438,7 +450,7 @@ TEST_SUITE("store api") {
             batch.fold(view_of("k"), view_of(eight(amount)));
             REQUIRE(run(store.commit(std::move(batch))).has_value());
         }
-        REQUIRE(run(store.flush()).has_value());
+        flush_store(store);
         CHECK(get_value(store, ns, scope, "k") ==
               dstd::Optional<dstd::String>(eight(7)));
 
@@ -456,7 +468,7 @@ TEST_SUITE("store api") {
         const ScopeKey failed = scope_of("/traces/fail.pfw");
         put_all(store, ns, erased, {{"a", "1"}, {"b", "2"}, {"c", "3"}});
         put_all(store, ns, dropped, {{"a", "1"}});
-        REQUIRE(run(store.flush()).has_value());
+        flush_store(store);
         CHECK(get_value(store, ns, dropped, "a").has_value());
 
         const dstd::String begin = "b", end = "c";
@@ -464,12 +476,12 @@ TEST_SUITE("store api") {
             store.erase(ns, erased, view_of(begin), view_of(end)).has_value());
         REQUIRE(store.drop(ns, dropped).has_value());
         REQUIRE(store.fail(ns, failed, 11).has_value());
-        REQUIRE(run(store.flush()).has_value());
+        flush_store(store);
 
         CHECK(get_value(store, ns, erased, "a").has_value());
-        CHECK_FALSE(get_value(store, ns, erased, "b").has_value());
+        check_absent(store, ns, erased, "b");
         CHECK(get_value(store, ns, erased, "c").has_value());
-        CHECK_FALSE(get_value(store, ns, dropped, "a").has_value());
+        check_absent(store, ns, dropped, "a");
 
         auto snapshot = store.snapshot();
         REQUIRE(snapshot.has_value());
@@ -496,21 +508,18 @@ TEST_SUITE("store api") {
         CHECK(refused.error().condition() == dstd::Condition::Unsupported);
         CHECK(store.erase(again, absent, view_of(begin), view_of(end))
                   .has_value());
-        REQUIRE(run(store.flush()).has_value());
-        CHECK(get_value(store, again, written, "a") ==
-              dstd::Optional<dstd::String>("1"));
-        CHECK(get_value(store, again, written, "b") ==
-              dstd::Optional<dstd::String>("2"));
+        flush_store(store);
+        check_get(store, again, written, "a", "1");
+        check_get(store, again, written, "b", "2");
     }
 
     TEST_CASE("a batch erases keys and range, and its own puts stay") {
-        dftu_utils_test::ScopedTestDir dir("store_api_batch_erase");
-        Store store = open_store(dir);
-        const Namespace ns = register_ns(store, spec_of("dftu.test.berase"));
-        const ScopeKey scope = scope_of("/traces/erase.pfw");
+        StoreCase c("store_api_batch_erase", "dftu.test.berase",
+                    "/traces/erase.pfw");
+        auto& [dir, store, ns, scope] = c;
         put_all(store, ns, scope,
                 {{"a", "1"}, {"b", "2"}, {"c", "3"}, {"d", "4"}, {"e", "5"}});
-        REQUIRE(run(store.flush()).has_value());
+        flush_store(store);
 
         Batch batch = store.batch(ns, scope);
         const dstd::String a = "a", b = "b", d = "d", none, renewed = "new";
@@ -519,16 +528,14 @@ TEST_SUITE("store api") {
         batch.erase(view_of(b));
         batch.erase_range(view_of(d), view_of(none));
         REQUIRE(run(store.commit(std::move(batch))).has_value());
-        REQUIRE(run(store.flush()).has_value());
+        flush_store(store);
 
         const auto check = [&](const Namespace& handle) {
-            CHECK(get_value(store, handle, scope, "a") ==
-                  dstd::Optional<dstd::String>("new"));
-            CHECK_FALSE(get_value(store, handle, scope, "b").has_value());
-            CHECK(get_value(store, handle, scope, "c") ==
-                  dstd::Optional<dstd::String>("3"));
-            CHECK_FALSE(get_value(store, handle, scope, "d").has_value());
-            CHECK_FALSE(get_value(store, handle, scope, "e").has_value());
+            check_get(store, handle, scope, "a", "new");
+            check_absent(store, handle, scope, "b");
+            check_get(store, handle, scope, "c", "3");
+            check_absent(store, handle, scope, "d");
+            check_absent(store, handle, scope, "e");
         };
         check(ns);
         REQUIRE(run(store.close()).has_value());
@@ -536,33 +543,30 @@ TEST_SUITE("store api") {
     }
 
     TEST_CASE("a later batch shows an erased key again") {
-        dftu_utils_test::ScopedTestDir dir("store_api_batch_erase_only");
-        Store store = open_store(dir);
-        const Namespace ns = register_ns(store, spec_of("dftu.test.eonly"));
-        const ScopeKey scope = scope_of("/traces/erase.pfw");
+        StoreCase c("store_api_batch_erase_only", "dftu.test.eonly",
+                    "/traces/erase.pfw");
+        auto& [dir, store, ns, scope] = c;
         put_all(store, ns, scope, {{"a", "1"}, {"b", "2"}});
 
         Batch erase_only = store.batch(ns, scope);
         const dstd::String a = "a";
         erase_only.erase(view_of(a));
         REQUIRE(run(store.commit(std::move(erase_only))).has_value());
-        REQUIRE(run(store.flush()).has_value());
-        CHECK_FALSE(get_value(store, ns, scope, "a").has_value());
+        flush_store(store);
+        check_absent(store, ns, scope, "a");
         CHECK(get_value(store, ns, scope, "b").has_value());
 
         put_all(store, ns, scope, {{"a", "again"}});
-        REQUIRE(run(store.flush()).has_value());
-        CHECK(get_value(store, ns, scope, "a") ==
-              dstd::Optional<dstd::String>("again"));
+        flush_store(store);
+        check_get(store, ns, scope, "a", "again");
     }
 
     TEST_CASE("a reader sees the erases and the puts of a batch together") {
-        dftu_utils_test::ScopedTestDir dir("store_api_batch_erase_atomic");
-        Store store = open_store(dir);
-        const Namespace ns = register_ns(store, spec_of("dftu.test.eatomic"));
-        const ScopeKey scope = scope_of("/traces/erase.pfw");
+        StoreCase c("store_api_batch_erase_atomic", "dftu.test.eatomic",
+                    "/traces/erase.pfw");
+        auto& [dir, store, ns, scope] = c;
         put_all(store, ns, scope, {{"old", "1"}});
-        REQUIRE(run(store.flush()).has_value());
+        flush_store(store);
 
         Batch batch = store.batch(ns, scope);
         const dstd::String old_key = "old", new_key = "new", value = "2";
@@ -576,8 +580,8 @@ TEST_SUITE("store api") {
             CHECK(has_old != has_new);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        REQUIRE(run(store.flush()).has_value());
-        CHECK_FALSE(get_value(store, ns, scope, "old").has_value());
+        flush_store(store);
+        check_absent(store, ns, scope, "old");
         CHECK(get_value(store, ns, scope, "new").has_value());
     }
 
@@ -602,7 +606,7 @@ TEST_SUITE("store api") {
         Batch nothing_to_hide = store.batch(again, absent);
         nothing_to_hide.erase(view_of(a));
         REQUIRE(run(store.commit(std::move(nothing_to_hide))).has_value());
-        REQUIRE(run(store.flush()).has_value());
+        flush_store(store);
         auto no_copy = store.snapshot();
         REQUIRE(no_copy.has_value());
         CHECK(no_copy->copy_info(again, absent).state == ScopeState::Absent);
@@ -611,52 +615,42 @@ TEST_SUITE("store api") {
         with_put.erase(view_of(a));
         with_put.put(view_of(b), view_of(a));
         REQUIRE(run(store.commit(std::move(with_put))).has_value());
-        REQUIRE(run(store.flush()).has_value());
-        CHECK(get_value(store, again, written, "a") ==
-              dstd::Optional<dstd::String>("1"));
-        CHECK(get_value(store, again, absent, "b") ==
-              dstd::Optional<dstd::String>("a"));
+        flush_store(store);
+        check_get(store, again, written, "a", "1");
+        check_get(store, again, absent, "b", "a");
     }
 
     TEST_CASE("a write after close opens a new writer") {
-        dftu_utils_test::ScopedTestDir dir("store_api_close");
-        Store store = open_store(dir);
-        const Namespace ns = register_ns(store, spec_of("dftu.test.close"));
-        const ScopeKey scope = scope_of("/traces/a.pfw");
+        StoreCase c("store_api_close", "dftu.test.close", "/traces/a.pfw");
+        auto& [dir, store, ns, scope] = c;
 
         const ScopeKey kept = scope_of("/traces/kept.pfw");
 
         put_all(store, ns, kept, {{"before", "1"}});
         REQUIRE(run(store.close()).has_value());
-        CHECK(get_value(store, ns, kept, "before") ==
-              dstd::Optional<dstd::String>("1"));
+        check_get(store, ns, kept, "before", "1");
 
         put_all(store, ns, scope, {{"after", "2"}});
-        REQUIRE(run(store.flush()).has_value());
-        CHECK(get_value(store, ns, kept, "before") ==
-              dstd::Optional<dstd::String>("1"));
-        CHECK(get_value(store, ns, scope, "after") ==
-              dstd::Optional<dstd::String>("2"));
+        flush_store(store);
+        check_get(store, ns, kept, "before", "1");
+        check_get(store, ns, scope, "after", "2");
 
         const Namespace later = register_ns(store, spec_of("dftu.test.later"));
         put_all(store, later, scope, {{"x", "y"}});
-        REQUIRE(run(store.flush()).has_value());
-        CHECK(get_value(store, later, scope, "x") ==
-              dstd::Optional<dstd::String>("y"));
+        flush_store(store);
+        check_get(store, later, scope, "x", "y");
 
         REQUIRE(Store::close_all().has_value());
         put_all(store, ns, scope, {{"again", "3"}});
-        REQUIRE(run(store.flush()).has_value());
-        CHECK(get_value(store, ns, scope, "again") ==
-              dstd::Optional<dstd::String>("3"));
+        flush_store(store);
+        check_get(store, ns, scope, "again", "3");
         REQUIRE(run(store.close()).has_value());
     }
 
     TEST_CASE("a snapshot follows the group commit of the commit interval") {
-        dftu_utils_test::ScopedTestDir dir("store_api_interval");
-        Store store = open_store(dir);
-        const Namespace ns = register_ns(store, spec_of("dftu.test.interval"));
-        const ScopeKey scope = scope_of("/traces/a.pfw");
+        StoreCase c("store_api_interval", "dftu.test.interval",
+                    "/traces/a.pfw");
+        auto& [dir, store, ns, scope] = c;
 
         // Enough bytes to seal extents on their own, so the committer records
         // them at its interval with no flush.
@@ -679,10 +673,9 @@ TEST_SUITE("store api") {
     }
 
     TEST_CASE("a batch made before a close is refused after it") {
-        dftu_utils_test::ScopedTestDir dir("store_api_stale_batch");
-        Store store = open_store(dir);
-        const Namespace ns = register_ns(store, spec_of("dftu.test.stale"));
-        const ScopeKey scope = scope_of("/traces/a.pfw");
+        StoreCase c("store_api_stale_batch", "dftu.test.stale",
+                    "/traces/a.pfw");
+        auto& [dir, store, ns, scope] = c;
 
         Batch stale = store.batch(ns, scope);
         stale.put(view_of("k"), view_of("v"));
@@ -690,9 +683,8 @@ TEST_SUITE("store api") {
         CHECK_FALSE(run(store.commit(std::move(stale))).has_value());
 
         put_all(store, ns, scope, {{"k", "fresh"}});
-        REQUIRE(run(store.flush()).has_value());
-        CHECK(get_value(store, ns, scope, "k") ==
-              dstd::Optional<dstd::String>("fresh"));
+        flush_store(store);
+        check_get(store, ns, scope, "k", "fresh");
     }
 
     TEST_CASE("a directory reopens after every handle is gone") {
@@ -703,16 +695,14 @@ TEST_SUITE("store api") {
             Store store = open_store(dir);
             const Namespace ns = register_ns(store, spec);
             put_all(store, ns, scope, {{"k", "v"}});
-            REQUIRE(run(store.flush()).has_value());
+            flush_store(store);
         }
         Store again = open_store(dir);
         const Namespace ns = register_ns(again, spec);
-        CHECK(get_value(again, ns, scope, "k") ==
-              dstd::Optional<dstd::String>("v"));
+        check_get(again, ns, scope, "k", "v");
         put_all(again, ns, scope, {{"k2", "v2"}});
         REQUIRE(run(again.flush()).has_value());
-        CHECK(get_value(again, ns, scope, "k2") ==
-              dstd::Optional<dstd::String>("v2"));
+        check_get(again, ns, scope, "k2", "v2");
     }
 
     TEST_CASE("a data file another writer adds is picked up") {
@@ -724,8 +714,8 @@ TEST_SUITE("store api") {
         const ScopeKey other = scope_of("/traces/other.pfw");
 
         put_all(store, ns, own, {{"k", "own"}});
-        REQUIRE(run(store.flush()).has_value());
-        CHECK_FALSE(get_value(store, ns, other, "k").has_value());
+        flush_store(store);
+        check_absent(store, ns, other, "k");
 
         auto created = store::engine::Writer::create(
             dstd::StringView(dir.path().str().data(), dir.path().str().size()),
@@ -742,10 +732,8 @@ TEST_SUITE("store api") {
                     .get()
                     .has_value());
 
-        CHECK(get_value(store, ns, other, "k") ==
-              dstd::Optional<dstd::String>("foreign"));
-        CHECK(get_value(store, ns, own, "k") ==
-              dstd::Optional<dstd::String>("own"));
+        check_get(store, ns, other, "k", "foreign");
+        check_get(store, ns, own, "k", "own");
     }
 
     TEST_CASE("flush and close finish when the caller drives them itself") {
@@ -820,8 +808,7 @@ TEST_SUITE("store api") {
 
         put_all(second, own, scope_of("/a"), {{"k", "fresh"}});
         REQUIRE(run(second.flush()).has_value());
-        CHECK(get_value(second, own, scope_of("/a"), "k") ==
-              dstd::Optional<dstd::String>("fresh"));
+        check_get(second, own, scope_of("/a"), "k", "fresh");
 
         auto opened = dstd::fs::Dir::open(dir.path().view());
         REQUIRE(opened.has_value());

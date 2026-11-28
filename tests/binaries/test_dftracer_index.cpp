@@ -45,6 +45,18 @@ void write_plain_pfw(dstd::StringView path) {
              "\"pid\":1,\"tid\":1,\"ts\":1,\"dur\":1}\n";
 }
 
+/// The index of `trace` exists, under `index_dir` when one is given. Returns
+/// whether it does, so a caller that needs it there can REQUIRE the result.
+bool check_index_built(dstd::StringView trace,
+                       dstd::StringView index_dir = "") {
+    const bool built =
+        dstd::fs::exists(dftracer::utils::trace::internal::determine_index_path(
+                             trace, index_dir))
+            .value();
+    CHECK(built);
+    return built;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -53,14 +65,8 @@ void write_plain_pfw(dstd::StringView path) {
 
 TEST_SUITE("DFTracerIndex") {
     TEST_CASE("binary exists") {
-        auto binary = find_index_binary();
-        if (binary.empty()) {
-            MESSAGE(
-                "dftracer_index binary not found, skipping. "
-                "Set DFTRACER_UTILS_INDEX_PATH env to specify location.");
-            return;
-        }
-        CHECK(!binary.empty());
+        dftu_utils_test::check_binary_exists(
+            find_index_binary(), "dftracer_index", "DFTRACER_UTILS_INDEX_PATH");
     }
 
     TEST_CASE("build bloom index") {
@@ -73,10 +79,7 @@ TEST_SUITE("DFTracerIndex") {
             binary, {dstd::String(one.env.dir().str()), "--force"});
         CHECK(rc == 0);
 
-        CHECK(dstd::fs::exists(
-                  dftracer::utils::trace::internal::determine_index_path(
-                      one.trace))
-                  .value());
+        check_index_built(one.trace);
     }
 
     TEST_CASE("build index with custom index-dir") {
@@ -94,10 +97,7 @@ TEST_SUITE("DFTracerIndex") {
                      "--index-dir", dftu_utils_test::cli_arg(idx_dir)});
         CHECK(rc == 0);
 
-        CHECK(dstd::fs::exists(
-                  dftracer::utils::trace::internal::determine_index_path(
-                      one.trace, idx_dir.str()))
-                  .value());
+        check_index_built(one.trace, idx_dir.str());
     }
 
     TEST_CASE("force rebuild runs twice without error") {
@@ -109,19 +109,13 @@ TEST_SUITE("DFTracerIndex") {
         int rc1 = dftu_utils_test::run_tool(
             binary, {dstd::String(one.env.dir().str()), "--force"});
         CHECK(rc1 == 0);
-        REQUIRE(dstd::fs::exists(
-                    dftracer::utils::trace::internal::determine_index_path(
-                        one.trace))
-                    .value());
+        REQUIRE(check_index_built(one.trace));
 
         // Second run with --force must overwrite successfully.
         int rc2 = dftu_utils_test::run_tool(
             binary, {dstd::String(one.env.dir().str()), "--force"});
         CHECK(rc2 == 0);
-        CHECK(dstd::fs::exists(
-                  dftracer::utils::trace::internal::determine_index_path(
-                      one.trace))
-                  .value());
+        check_index_built(one.trace);
     }
     TEST_CASE("stats share and path budget flags") {
         auto binary = find_index_binary();
@@ -132,10 +126,7 @@ TEST_SUITE("DFTracerIndex") {
         CHECK(dftu_utils_test::run_tool(
                   binary, {dstd::String(one.env.dir().str()), "--force",
                            "--stats-share", "0.2", "--path-budget", "5"}) == 0);
-        CHECK(dstd::fs::exists(
-                  dftracer::utils::trace::internal::determine_index_path(
-                      one.trace))
-                  .value());
+        check_index_built(one.trace);
         CHECK(dftu_utils_test::run_tool(
                   binary, {dstd::String(one.env.dir().str()), "--force",
                            "--stats-share", "0"}) != 0);
@@ -153,15 +144,11 @@ TEST_SUITE("DFTracerIndex") {
         REQUIRE(!dftu_utils_test::create_pfw_gz(env, 100, 0).empty());
         REQUIRE(!dftu_utils_test::create_pfw_gz(env, 150, 1).empty());
 
-        dftu_utils_test::set_test_library_path(binary);
         const auto run = [&binary, &env](std::size_t processed,
                                          std::size_t skipped) {
             int rc = -1;
-            const dstd::String out = dftu_utils_test::run_process_capture(
-                binary,
-                dftu_utils_test::span_of<dstd::String>(
-                    {dstd::String(env.dir().str())}),
-                true, &rc);
+            const dstd::String out = dftu_utils_test::run_tool_capture(
+                binary, {dstd::String(env.dir().str())}, &rc);
             INFO(out);
             CHECK(rc == 0);
             CHECK(out.find("Files processed: " + dstd::to_string(processed) +
@@ -185,13 +172,10 @@ TEST_SUITE("DFTracerIndex") {
         REQUIRE(env.is_valid());
         REQUIRE(!dftu_utils_test::create_pfw_gz(env, 100, 0).empty());
 
-        dftu_utils_test::set_test_library_path(binary);
         int rc = -1;
-        const dstd::String out = dftu_utils_test::run_process_capture(
-            binary,
-            dftu_utils_test::span_of<dstd::String>(
-                {dstd::String(env.dir().str()), "--read-batch-size", "4"}),
-            true, &rc);
+        const dstd::String out = dftu_utils_test::run_tool_capture(
+            binary, {dstd::String(env.dir().str()), "--read-batch-size", "4"},
+            &rc);
         INFO(out);
         CHECK(rc != 0);
         CHECK(out.find("--read-batch-size") != dstd::String::npos);
@@ -216,13 +200,9 @@ TEST_SUITE("DFTracerIndex") {
 
         const auto index_path =
             dftracer::utils::trace::internal::determine_index_path(f);
-        dftu_utils_test::set_test_library_path(binary);
         int rc = -1;
-        const dstd::String out = dftu_utils_test::run_process_capture(
-            binary,
-            dftu_utils_test::span_of<dstd::String>(
-                {dstd::String(env.dir().str())}),
-            true, &rc);
+        const dstd::String out = dftu_utils_test::run_tool_capture(
+            binary, {dstd::String(env.dir().str())}, &rc);
         INFO(out);
         CHECK(rc == 0);
         CHECK(out.find("Clearing the aggregation tier of " +
@@ -250,13 +230,9 @@ TEST_SUITE("DFTracerIndex") {
         const dstd::Path plain = env.dir() / "plain.pfw.gz";
         write_plain_pfw(plain.str());
 
-        dftu_utils_test::set_test_library_path(binary);
         int rc = 0;
-        const dstd::String out = dftu_utils_test::run_process_capture(
-            binary,
-            dftu_utils_test::span_of<dstd::String>(
-                {dstd::String(env.dir().str()), "--force"}),
-            true, &rc);
+        const dstd::String out = dftu_utils_test::run_tool_capture(
+            binary, {dstd::String(env.dir().str()), "--force"}, &rc);
         CHECK(rc != 0);
         CHECK(out.find("plain.pfw.gz") != dstd::String::npos);
         CHECK(out.find("is not gzip") != dstd::String::npos);
@@ -271,9 +247,6 @@ TEST_SUITE("DFTracerIndex") {
 
         CHECK(dftu_utils_test::run_tool(
                   binary, {dstd::String(one.env.dir().str()), "--force"}) != 0);
-        CHECK(dstd::fs::exists(
-                  dftracer::utils::trace::internal::determine_index_path(
-                      one.trace))
-                  .value());
+        check_index_built(one.trace);
     }
 }

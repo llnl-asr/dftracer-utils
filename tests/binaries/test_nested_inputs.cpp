@@ -57,6 +57,14 @@ int run(dstd::String binary, dstd::Vector<dstd::String> args,
     return rc;
 }
 
+// Runs the tool `name` over `in`, its index under `idx`.
+int run_indexed(dstd::CStringView var, dstd::String name, dstd::PathView in,
+                dstd::PathView idx, dstd::String* out = nullptr) {
+    return run(tool(var, name),
+               {dstd::String(in.str()), "--index-dir", dstd::String(idx.str())},
+               out);
+}
+
 }  // namespace
 
 TEST_SUITE("NestedInputs") {
@@ -85,32 +93,26 @@ TEST_SUITE("NestedInputs") {
 
         dstd::String out;
         SUBCASE("dftracer_index") {
-            CHECK(run(tool("DFTRACER_UTILS_INDEX_PATH", "dftracer_index"),
-                      {dstd::String(in.str()), "--index-dir",
-                       dstd::String((work / "idx").str())}) == 0);
+            CHECK(run_indexed("DFTRACER_UTILS_INDEX_PATH", "dftracer_index", in,
+                              work / "idx") == 0);
         }
         SUBCASE("dftracer_event_count") {
-            CHECK(run(tool("DFTRACER_UTILS_EVENT_COUNT_PATH",
-                           "dftracer_event_count"),
-                      {dstd::String(in.str()), "--index-dir",
-                       dstd::String((work / "idx").str())},
-                      &out) == 0);
+            CHECK(run_indexed("DFTRACER_UTILS_EVENT_COUNT_PATH",
+                              "dftracer_event_count", in, work / "idx",
+                              &out) == 0);
             CHECK(out.find(total) != dstd::String::npos);
         }
         SUBCASE("dftracer_info") {
-            CHECK(run(tool("DFTRACER_UTILS_INFO_PATH", "dftracer_info"),
-                      {dstd::String(in.str()), "--index-dir",
-                       dstd::String((work / "idx").str())},
-                      &out) == 0);
+            CHECK(run_indexed("DFTRACER_UTILS_INFO_PATH", "dftracer_info", in,
+                              work / "idx", &out) == 0);
             CHECK(out.find("Total Files:        " +
                            dstd::to_string(dirs.size())) != dstd::String::npos);
             CHECK(out.find("Valid Events:       " + total) !=
                   dstd::String::npos);
         }
         SUBCASE("dftracer_stats") {
-            CHECK(run(tool("DFTRACER_UTILS_STATS_PATH", "dftracer_stats"),
-                      {dstd::String(in.str()), "--index-dir",
-                       dstd::String((work / "idx").str())}) == 0);
+            CHECK(run_indexed("DFTRACER_UTILS_STATS_PATH", "dftracer_stats", in,
+                              work / "idx") == 0);
         }
         SUBCASE("dftracer_split") {
             CHECK(run(tool("DFTRACER_UTILS_SPLIT_PATH", "dftracer_split"),

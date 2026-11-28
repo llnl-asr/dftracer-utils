@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Test cases for Runtime Python bindings."""
 
+from contextlib import contextmanager
+
 import pytest
 
 import dftracer.utils as dftu_utils
@@ -102,64 +104,61 @@ class TestRuntimeProgress:
             ix.ensure()
         return gz
 
-    def test_progress_after_stream(self):
+    @contextmanager
+    def _streaming(self):
+        """The path and index of a fresh trace and the runtime to stream it with;
+        the runtime is shut down when the block ends, so the progress read after
+        it is the progress of the finished run. The viewer is built inside the
+        block, because building it submits work to the shared runtime."""
         from .common import Environment
 
         with Environment(lines=10) as env:
             gz = self._indexed(env)
             rt = dftu_utils.runtime.Runtime(threads=2)
-            list(dftu_utils.trace.TraceViewer(gz, index_dir=env.temp_dir, runtime=rt).stream())
-            rt.shutdown()
-            p = rt.get_progress()
-            assert p["total"] >= 1
-            assert p["completed"] >= 1
+            try:
+                yield gz, env.temp_dir, rt
+            finally:
+                rt.shutdown()
+
+    def test_progress_after_stream(self):
+        with self._streaming() as (gz, index_dir, rt):
+            list(dftu_utils.trace.TraceViewer(gz, index_dir=index_dir, runtime=rt).stream())
+        p = rt.get_progress()
+        assert p["total"] >= 1
+        assert p["completed"] >= 1
 
     def test_progress_task_details(self):
-        from .common import Environment
-
-        with Environment(lines=10) as env:
-            gz = self._indexed(env)
-            rt = dftu_utils.runtime.Runtime(threads=2)
-            list(dftu_utils.trace.TraceViewer(gz, index_dir=env.temp_dir, runtime=rt).stream())
-            rt.shutdown()
-            p = rt.get_progress()
-            assert len(p["tasks"]) >= 1
-            task = p["tasks"][0]
-            assert "name" in task and "state" in task
-            assert task["state"] == "completed"
-            assert task["execution_duration_ms"] >= 0
-            assert task["queued_duration_ms"] >= 0
+        with self._streaming() as (gz, index_dir, rt):
+            list(dftu_utils.trace.TraceViewer(gz, index_dir=index_dir, runtime=rt).stream())
+        p = rt.get_progress()
+        assert len(p["tasks"]) >= 1
+        task = p["tasks"][0]
+        assert "name" in task and "state" in task
+        assert task["state"] == "completed"
+        assert task["execution_duration_ms"] >= 0
+        assert task["queued_duration_ms"] >= 0
 
     def test_progress_after_multiple_ops(self):
-        from .common import Environment
-
-        with Environment(lines=10) as env:
-            gz = self._indexed(env)
-            rt = dftu_utils.runtime.Runtime(threads=2)
-            tv = dftu_utils.trace.TraceViewer(gz, index_dir=env.temp_dir, runtime=rt)
-            list(tv.stream())
-            list(tv.stream())
-            tv.statistics()
-            rt.shutdown()
-            p = rt.get_progress()
-            assert p["total"] >= 3
-            assert p["completed"] >= 3
-            assert len(p["tasks"]) >= 3
+        with self._streaming() as (gz, index_dir, rt):
+            viewer = dftu_utils.trace.TraceViewer(gz, index_dir=index_dir, runtime=rt)
+            list(viewer.stream())
+            list(viewer.stream())
+            viewer.statistics()
+        p = rt.get_progress()
+        assert p["total"] >= 3
+        assert p["completed"] >= 3
+        assert len(p["tasks"]) >= 3
 
     def test_progress_no_failures_on_success(self):
-        from .common import Environment
-
-        with Environment(lines=10) as env:
-            gz = self._indexed(env)
+        with self._streaming() as (gz, index_dir, rt):
             # The process runtime is shared, so earlier tests may have failed
-            # tasks in it. This stream must add no failure of its own.
-            rt = dftu_utils.runtime.Runtime(threads=2)
+            # tasks in it. This stream must add no failure of its own. The
+            # snapshot comes first: building the viewer already submits work.
             before = rt.get_progress()
-            list(dftu_utils.trace.TraceViewer(gz, index_dir=env.temp_dir, runtime=rt).stream())
-            rt.shutdown()
-            p = rt.get_progress()
-            assert p["failed"] == before["failed"]
-            assert isinstance(p["errors"], list)
+            list(dftu_utils.trace.TraceViewer(gz, index_dir=index_dir, runtime=rt).stream())
+        p = rt.get_progress()
+        assert p["failed"] == before["failed"]
+        assert isinstance(p["errors"], list)
 
 
 if __name__ == "__main__":

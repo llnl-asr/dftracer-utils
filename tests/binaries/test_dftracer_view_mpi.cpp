@@ -126,38 +126,60 @@ dstd::String read_sorted_gz(dstd::CStringView path) {
     return out;
 }
 
+// One case's environment, the input dir under it and the view tool: every case
+// writes its shards there and runs the tool over that dir.
+struct ViewMpiCase {
+    ViewMpi view;
+    dftu_utils_test::TestEnvironment env{1};
+    dstd::Path in;
+
+    ViewMpiCase() : in(make_in_dir(env)) { REQUIRE(env.is_valid()); }
+
+    bool ready() const { return view.available(); }
+
+    // Runs the tool on two ranks over `in` with `extra` flags, its output going
+    // to `<env>/<out_name>`. Returns that path.
+    dstd::Path run(dstd::StringView out_name,
+                   dstd::Vector<dstd::String> extra) const {
+        const dstd::Path o = env.dir() / out_name;
+        dstd::Vector<dstd::String> args = {dstd::String(in.str())};
+        args.insert(args.end(), extra.begin(), extra.end());
+        args.emplace_back("--output");
+        args.emplace_back(o.str());
+        REQUIRE(view.run_on_two_ranks(args) == 0);
+        return o;
+    }
+
+    // What `run` wrote, its lines sorted.
+    dstd::String run_into(dstd::StringView out_name,
+                          dstd::Vector<dstd::String> extra) const {
+        return read_sorted(run(out_name, std::move(extra)).str());
+    }
+
+    // The output path `<env>/<out_name>`, run or not.
+    dstd::Path out(dstd::StringView out_name) const {
+        return env.dir() / out_name;
+    }
+};
+
 }  // namespace
 
 TEST_SUITE("dftracer_view_mpi") {
     // dftracer_view built with MPI runs distributed counter aggregation under
     // mpirun; n=2 must match n=1 (single-node), same one binary.
     TEST_CASE("distributed counters match single-rank") {
-        const ViewMpi view;
-        if (!view.available()) return;
-
-        dftu_utils_test::TestEnvironment env(1);
-        REQUIRE(env.is_valid());
-        // Inputs live in their own dir so the .pfw outputs are not rescanned.
-        const dstd::Path in = make_in_dir(env);
+        const ViewMpiCase c;
+        if (!c.ready()) return;
         // Two shards, cpu util means 40 and 80 -> combined mean 60 over 4.
-        write_two_shards(in.str());
+        write_two_shards(c.in.str());
 
         // Distributed run (2 ranks) exercising the full auto-index + query
         // path. Single-rank parity is covered by the non-MPI
         // test_dftracer_view; here we assert the distributed result against the
         // known-correct value.
-        const dstd::Path o = env.dir() / "o.pfw";
-        const dstd::Vector<dstd::String> args = {dstd::String(in.str()),
-                                                 "--counters",
-                                                 "--group-by",
-                                                 "name",
-                                                 "--agg",
-                                                 "mean:util",
-                                                 "--output",
-                                                 dstd::String(o.str())};
-        REQUIRE(view.run_on_two_ranks(args) == 0);
-
-        const dstd::String s = read_sorted(o.str());
+        const dstd::String s = c.run_into(
+            "o.pfw",
+            {"--counters", "--group-by", "name", "--agg", "mean:util"});
         CHECK(!s.empty());
         // util means 40 and 80 over 4 samples -> combined mean 60.
         CHECK(s.find("60") != dstd::String::npos);
@@ -166,27 +188,14 @@ TEST_SUITE("dftracer_view_mpi") {
     // Distributed collect() (aggregate table, not counters): merge_partials_to
     // _table across ranks must equal the single-rank collect.
     TEST_CASE("distributed aggregate table matches single-rank") {
-        const ViewMpi view;
-        if (!view.available()) return;
-
-        dftu_utils_test::TestEnvironment env(1);
-        REQUIRE(env.is_valid());
-        const dstd::Path in = make_in_dir(env);
-        write_two_shards(in.str());
+        const ViewMpiCase c;
+        if (!c.ready()) return;
+        write_two_shards(c.in.str());
 
         // No --counters: aggregate mode -> collect() table via print_table.
         // Distributed run only; the merged table must carry the correct mean.
-        const dstd::Path o = env.dir() / "a.json";
-        const dstd::Vector<dstd::String> args = {dstd::String(in.str()),
-                                                 "--group-by",
-                                                 "name",
-                                                 "--agg",
-                                                 "mean:util",
-                                                 "--output",
-                                                 dstd::String(o.str())};
-        REQUIRE(view.run_on_two_ranks(args) == 0);
-
-        const dstd::String s = read_sorted(o.str());
+        const dstd::String s =
+            c.run_into("a.json", {"--group-by", "name", "--agg", "mean:util"});
         CHECK(!s.empty());
         CHECK(s.find("cpu") != dstd::String::npos);  // group key
         CHECK(s.find("60") != dstd::String::npos);   // mean util across ranks
@@ -196,19 +205,15 @@ TEST_SUITE("dftracer_view_mpi") {
     // rank 1 gets the file that is not a trace, and both ranks must end with
     // an error instead of hanging in the gather.
     TEST_CASE("a rank that fails before the gather fails every rank") {
-        const ViewMpi view;
-        if (!view.available()) return;
-
-        dftu_utils_test::TestEnvironment env(1);
-        REQUIRE(env.is_valid());
-        const dstd::Path in = make_in_dir(env);
-        write_counter_file(in / "r0.pfw.gz", "cpu", {40, 40});
-        REQUIRE(dstd::fs::write_file(dstd::PathView(in / "r1.pfw.gz"),
+        const ViewMpiCase c;
+        if (!c.ready()) return;
+        write_counter_file(c.in / "r0.pfw.gz", "cpu", {40, 40});
+        REQUIRE(dstd::fs::write_file(dstd::PathView(c.in / "r1.pfw.gz"),
                                      "this is not gzip data, only text")
                     .has_value());
 
-        const dstd::Path o = env.dir() / "f.json";
-        const dstd::Vector<dstd::String> args = {dstd::String(in.str()),
+        const dstd::Path o = c.out("f.json");
+        const dstd::Vector<dstd::String> args = {dstd::String(c.in.str()),
                                                  "--group-by",
                                                  "name",
                                                  "--agg",
@@ -217,11 +222,11 @@ TEST_SUITE("dftracer_view_mpi") {
                                                  dstd::String(o.str())};
         ::setenv("OMPI_ALLOW_RUN_AS_ROOT", "1", 1);
         ::setenv("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1", 1);
-        dstd::Vector<dstd::String> launch = {"-n", "2", view.bin};
+        dstd::Vector<dstd::String> launch = {"-n", "2", c.view.bin};
         for (const auto& a : args) launch.push_back(a);
         int code = 0;
         const dstd::String out = dftu_utils_test::run_process_capture(
-            view.launcher, launch, true, &code);
+            c.view.launcher, launch, true, &code);
         CHECK(code != 0);
         // Rank 1 reports its own error, and rank 0 the abort it caused.
         CHECK(out.find("its rebuild failed") != dstd::String::npos);
@@ -235,27 +240,14 @@ TEST_SUITE("dftracer_view_mpi") {
     // the partial serialization the ranks ship. Guards the distributed
     // transport end to end.
     TEST_CASE("distributed occupancy merges across ranks") {
-        const ViewMpi view;
-        if (!view.available()) return;
-
-        dftu_utils_test::TestEnvironment env(1);
-        REQUIRE(env.is_valid());
-        const dstd::Path in = make_in_dir(env);
-        write_event_file(in / "r0.pfw.gz", "io", 0, 500000);
-        write_event_file(in / "r1.pfw.gz", "io", 0,
+        const ViewMpiCase c;
+        if (!c.ready()) return;
+        write_event_file(c.in / "r0.pfw.gz", "io", 0, 500000);
+        write_event_file(c.in / "r1.pfw.gz", "io", 0,
                          500000);  // overlaps r0
 
-        const dstd::Path o = env.dir() / "occ.json";
-        const dstd::Vector<dstd::String> args = {dstd::String(in.str()),
-                                                 "--group-by",
-                                                 "name",
-                                                 "--agg",
-                                                 "busy",
-                                                 "--output",
-                                                 dstd::String(o.str())};
-        REQUIRE(view.run_on_two_ranks(args) == 0);
-
-        const dstd::String s = read_sorted(o.str());
+        const dstd::String s =
+            c.run_into("occ.json", {"--group-by", "name", "--agg", "busy"});
         CHECK(!s.empty());
         CHECK(s.find("io") != dstd::String::npos);
         // busy is the union across ranks (500000), not the sum (1000000).
@@ -267,23 +259,14 @@ TEST_SUITE("dftracer_view_mpi") {
     // merged event set must equal the single-rank merge (plain output so the
     // NDJSON lines sort/compare directly).
     TEST_CASE("distributed merge matches single-rank") {
-        const ViewMpi view;
-        if (!view.available()) return;
-
-        dftu_utils_test::TestEnvironment env(1);
-        REQUIRE(env.is_valid());
-        const dstd::Path in = make_in_dir(env);
-        write_two_shards(in.str());
+        const ViewMpiCase c;
+        if (!c.ready()) return;
+        write_two_shards(c.in.str());
 
         // Distributed --merge: each rank writes its shard, rank 0 concatenates.
-        const dstd::Path o = env.dir() / "m.pfw";
-        const dstd::Vector<dstd::String> args = {dstd::String(in.str()),
-                                                 "--merge", "--output",
-                                                 dstd::String(o.str())};
-        REQUIRE(view.run_on_two_ranks(args) == 0);
-
         // Output is always a compressed trace (.gz).
-        const dstd::String s = read_sorted_gz(dstd::String(o.str()) + ".gz");
+        const dstd::String s = read_sorted_gz(
+            dstd::String(c.run("m.pfw", {"--merge"}).str()) + ".gz");
         CHECK(!s.empty());
         // All 4 source events (util 40,40,80,80) survive the shard->merge path.
         CHECK(std::count(s.begin(), s.end(), '\n') == 4);

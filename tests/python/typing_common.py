@@ -65,6 +65,20 @@ def assert_diagnostics(out: str, names, form: str = "{}") -> None:
         assert form.format(name) in out, f"expected {name} diagnostic, got:\n{out}"
 
 
+def assert_ty_flags(wrong: Path, kinds) -> None:
+    """ty rejects the wrong fixture with every one of `kinds` at a wrong line."""
+    out = rejected_output(run_ty(wrong), "ty")
+    assert_diagnostics(out, kinds)
+    assert_line_per_mistake(out, wrong, wrong_lines(wrong))
+
+
+def assert_mypy_flags(tmp_path: Path, wrong: Path, kinds) -> None:
+    """mypy rejects the wrong fixture with every one of `kinds` at a wrong line."""
+    out = rejected_output(run_mypy(tmp_path, wrong), "mypy")
+    assert_diagnostics(out, kinds, "[{}]")
+    assert_line_per_mistake(out, wrong, wrong_lines(wrong), ": error")
+
+
 def assert_line_per_mistake(out: str, wrong: Path, lines: int, suffix: str = "") -> None:
     flagged = set(re.findall(rf"{re.escape(wrong.name)}:(\d+){suffix}", out))
     assert len(flagged) >= lines, f"expected a diagnostic per wrong line:\n{out}"

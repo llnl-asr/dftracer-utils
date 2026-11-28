@@ -13,6 +13,7 @@
 #include <dftracer/utils/plugins/host/plugins_internal.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/build/resolve_and_build.h>
+#include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
@@ -25,6 +26,20 @@
 #include <variant>
 
 namespace test_plugin_common {
+
+// Builds the index of an already-written gzip trace and returns its ViewFile,
+// reading no event of the trace.
+inline dftracer::utils::trace::views::ViewFile build_index(
+    dftracer::utils::dstd::PathView gz) {
+    using ViewFile = dftracer::utils::trace::views::ViewFile;
+
+    dftu_utils_test::ok(
+        dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
+                                {dftracer::utils::dstd::String(gz.str())}))
+            .build());
+    return ViewFile{dftracer::utils::dstd::Path(gz),
+                    dftracer::utils::trace::internal::determine_index_path(gz)};
+}
 
 // Indexes an already-written gzip trace, discarding the export output; the
 // caller only needs the resulting ViewFile.
@@ -39,11 +54,10 @@ inline dftracer::utils::trace::views::ViewFile index_trace(
     struct Sink : ExportSink {
         void write(dftracer::utils::dstd::StringView) override {}
     } sink;
-    dftu_utils_test::ok(
-        View::from_file(dftracer::utils::dstd::Path(gz.str()), idx)
-            .sink_json(sink)
-            .get());
-    return ViewFile{dftracer::utils::dstd::Path(gz.str()), idx};
+    dftu_utils_test::ok(View::from_file(dftracer::utils::dstd::Path(gz), idx)
+                            .sink_json(sink)
+                            .get());
+    return ViewFile{dftracer::utils::dstd::Path(gz), idx};
 }
 
 // Runs a built plugin set over `view` to completion and returns the result.

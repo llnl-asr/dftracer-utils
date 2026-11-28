@@ -118,6 +118,15 @@ void await_space(engine::Writer& writer) {
     await_handle(handle, WAIT_LIMIT);
 }
 
+/// Closes the writer and checks that it holds and reserves no byte after.
+void close_freed(engine::Writer& writer) {
+    close_ok(writer);
+    const engine::WriterExtentsCounters after =
+        engine::WriterTestHook::extents(writer);
+    CHECK(after.held == 0);
+    CHECK(after.reserved == 0);
+}
+
 template <class KeyFn, class ValueFn>
 Batch raw_batch(engine::Writer& writer, engine::NamespaceId space,
                 const ScopeKey& scope, std::size_t keys,
@@ -358,18 +367,10 @@ TEST_CASE("back pressure: a one extent quota holds one extent at a time") {
     CHECK(before.over_quota == 0);
     CHECK(before.peak_held <= before.quota);
 
-    close_ok(*writer);
-
-    const engine::WriterExtentsCounters after =
-        engine::WriterTestHook::extents(*writer);
-    CHECK(after.held == 0);
-    CHECK(after.reserved == 0);
+    close_freed(*writer);
 
     auto snapshot = open_snapshot(dir.path());
-    auto cursor = snapshot->scan_all(put_spec("quota", 0), {}, {});
-    const RowsByScope got = index_rows(collect_scoped(cursor));
-    CHECK(got.size() == expected.size());
-    CHECK(got == expected);
+    check_rows(*snapshot, put_spec("quota", 0), expected);
 
     dftu_utils_test::ScopedTestDir other("store_backpressure_zero_quota");
     auto refused = engine::Writer::create(
@@ -570,18 +571,10 @@ TEST_CASE("back pressure: the held extent bytes are reserved in the pool") {
     CHECK(held.over_quota == 0);
     CHECK(held.peak_held <= held.quota);
 
-    close_ok(*writer);
-
-    const engine::WriterExtentsCounters after =
-        engine::WriterTestHook::extents(*writer);
-    CHECK(after.held == 0);
-    CHECK(after.reserved == 0);
+    close_freed(*writer);
 
     auto snapshot = open_snapshot(dir.path());
-    auto cursor = snapshot->scan_all(put_spec("budget", 0), {}, {});
-    const RowsByScope got = index_rows(collect_scoped(cursor));
-    CHECK(got.size() == expected.size());
-    CHECK(got == expected);
+    check_rows(*snapshot, put_spec("budget", 0), expected);
 }
 
 TEST_CASE("back pressure: a pool that refuses every charge still completes") {
@@ -619,14 +612,10 @@ TEST_CASE("back pressure: a pool that refuses every charge still completes") {
     CHECK(counters.busy > 0);
     CHECK(counters.reserved == 0);
 
-    close_ok(*writer);
-    CHECK(engine::WriterTestHook::extents(*writer).held == 0);
+    close_freed(*writer);
 
     auto snapshot = open_snapshot(dir.path());
-    auto cursor = snapshot->scan_all(put_spec("refused", 0), {}, {});
-    const RowsByScope got = index_rows(collect_scoped(cursor));
-    CHECK(got.size() == expected.size());
-    CHECK(got == expected);
+    check_rows(*snapshot, put_spec("refused", 0), expected);
 }
 
 TEST_CASE("back pressure: a latched extent error ends space() and commit") {

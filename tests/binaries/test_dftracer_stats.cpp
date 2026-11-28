@@ -132,14 +132,8 @@ dstd::Map<dstd::String, std::uintmax_t> snapshot(dstd::String dir) {
 
 TEST_SUITE("DFTracerStats") {
     TEST_CASE("binary exists") {
-        auto binary = find_stats_binary();
-        if (binary.empty()) {
-            MESSAGE(
-                "dftracer_stats binary not found, skipping. "
-                "Set DFTRACER_UTILS_STATS_PATH env to specify location.");
-            return;
-        }
-        CHECK(!binary.empty());
+        dftu_utils_test::check_binary_exists(
+            find_stats_binary(), "dftracer_stats", "DFTRACER_UTILS_STATS_PATH");
     }
 
     TEST_CASE("basic stats from directory") {
@@ -195,20 +189,8 @@ TEST_SUITE("DFTracerStats") {
     }
 
     TEST_CASE("multiple files") {
-        auto binary = find_stats_binary();
-        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");
-
-        dftu_utils_test::TestEnvironment env(100);
-        REQUIRE(env.is_valid());
-
-        for (int i = 0; i < 3; ++i) {
-            auto f = dftu_utils_test::create_pfw_gz(env, 30, i);
-            REQUIRE(!f.empty());
-        }
-
-        int rc =
-            dftu_utils_test::run_tool(binary, {dstd::String(env.dir().str())});
-        CHECK(rc == 0);
+        dftu_utils_test::run_over_traces("DFTRACER_UTILS_STATS_PATH",
+                                         "dftracer_stats", 3, 30);
     }
 
     TEST_CASE("rebuilds stale index on changed source") {

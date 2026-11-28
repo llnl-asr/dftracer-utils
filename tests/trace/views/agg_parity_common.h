@@ -224,6 +224,26 @@ inline void write_cycling_trace(
     dftracer::utils::dstd::fs::remove(pfw).discard();
 }
 
+// `write_cycling_trace` over the read/write/open names, written as
+// `<dir>/<stem>.pfw.gz` once: a case that shares the trace does not rewrite it.
+inline dftracer::utils::dstd::Path cycling_trace(
+    dftracer::utils::dstd::PathView dir, dftracer::utils::dstd::StringView stem,
+    dftracer::utils::dstd::StringView preamble,
+    dftracer::utils::dstd::Span<const char* const> cats,
+    dftracer::utils::dstd::Span<const int> pids, int count, int dur_mod,
+    dftracer::utils::dstd::StringView args = "{}") {
+    const dftracer::utils::dstd::Path pfw =
+        dir / (dftracer::utils::dstd::String(stem) + ".pfw");
+    const dftracer::utils::dstd::Path gz =
+        dftu_utils_test::with_suffix(pfw, ".gz");
+    if (!dftracer::utils::dstd::fs::exists(gz).value()) {
+        const char* names[] = {"read", "write", "open"};
+        write_cycling_trace(pfw, gz, preamble, names, cats, pids, count,
+                            dur_mod, args);
+    }
+    return gz;
+}
+
 // The agg-engine parity trace, written once per directory.
 inline dftracer::utils::dstd::Path write_agg_engine_trace(
     dftracer::utils::dstd::PathView dir) {
@@ -243,6 +263,35 @@ inline dftracer::utils::dstd::Path write_agg_engine_trace(
                 << cats[i % 2] << R"(","pid":)" << pids[i % 3] << R"(,"tid":)"
                 << tids[i % 2] << R"(,"ts":)" << ts << R"(,"dur":)"
                 << (5 + (i % 17)) << R"(,"args":{}})" << "\n";
+            ts += 100;
+        }
+    }
+    dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
+    dftracer::utils::dstd::fs::remove(pfw).discard();
+    return gz;
+}
+
+// `<dir>/<stem>.pfw.gz`: `count` read and write events on one pid and tid,
+// each with whatever `args(i)` gives as its args object, written once per
+// directory.
+template <class F>
+inline dftracer::utils::dstd::Path write_arg_trace(
+    dftracer::utils::dstd::PathView dir, dftracer::utils::dstd::StringView stem,
+    F args, int count = 60) {
+    const dftracer::utils::dstd::Path pfw =
+        dir / (dftracer::utils::dstd::String(stem) + ".pfw");
+    const dftracer::utils::dstd::Path gz =
+        dftu_utils_test::with_suffix(pfw, ".gz");
+    if (dftracer::utils::dstd::fs::exists(gz).value()) return gz;
+    {
+        dftu_utils_test::FileOut ofs(pfw);
+        const char* names[] = {"read", "write"};
+        int ts = 1000;
+        for (int i = 0; i < count; ++i) {
+            ofs << R"({"ph":1,"name":")" << names[i % 2]
+                << R"(","cat":"POSIX","pid":1,"tid":10,"ts":)" << ts
+                << R"(,"dur":)" << (5 + (i % 13)) << R"(,"args":)" << args(i)
+                << "}\n";
             ts += 100;
         }
     }
@@ -307,6 +356,31 @@ inline void check_match_multi(
     for (std::size_t i = 0; i < ar.size(); ++i)
         for (const auto& name : a0.names)
             check_same_cell(a0, ar[i].second, b0, br[i].second, name);
+}
+
+// The GroupMap and engine paths must agree on the plan `plan` makes, grouped
+// by `key`.
+template <class F>
+inline void check_parity(F plan,
+                         dftracer::utils::dstd::StringView key = "name") {
+    check_match(collect_groupmap_plan(plan()), collect_engine_plan(plan()),
+                key);
+}
+
+// The two paths must agree on `aggs` over `keys`, reading `gz` with `idx` and
+// spilling at `budget` bytes when it is not 0.
+inline void check_agg_parity(
+    dftracer::utils::dstd::PathView gz, dftracer::utils::dstd::PathView idx,
+    dftracer::utils::dstd::Vector<dftracer::utils::trace::views::GroupKey> keys,
+    dftracer::utils::dstd::Vector<dftracer::utils::trace::views::AggSpec> aggs,
+    std::uint64_t budget = 0, dftracer::utils::dstd::StringView key = "name") {
+    auto plan = [&] {
+        return dftracer::utils::trace::views::detail::scan::agg(
+            dftracer::utils::trace::views::detail::scan::group_by(
+                budgeted_plan(gz, idx, budget), keys),
+            aggs);
+    };
+    check_parity(plan, key);
 }
 
 inline dftracer::utils::dstd::Vector<dftracer::utils::trace::views::AggSpec>

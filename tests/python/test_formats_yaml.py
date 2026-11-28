@@ -9,11 +9,12 @@ import textwrap
 
 import pytest
 
-from dftracer.utils.errors import DFTUtilsReaderError
 from dftracer.utils.formats import json as fjson
 from dftracer.utils.formats import yaml as fyaml
 
 from .formats_common import (
+    assert_a_syntax_error_names_the_line,
+    assert_both_readers_reject,
     assert_dropped_writer_removes_output,
     assert_non_pair_items_raise_type_error,
     assert_read_records_holds_about_one_batch,
@@ -150,21 +151,16 @@ def test_a_missing_file_raises_file_not_found(tmp_path):
     ["a: &x 1\n", "a: *x\n", "a: !!str 1\n", "a: 1\na: 2\n", "a: [1, 2\n", "a:\n\t- b\n"],
 )
 def test_a_syntax_error_or_an_unsupported_feature_raises_a_reader_error(text):
-    with pytest.raises(DFTUtilsReaderError):
-        fyaml.parse(text)
-    with pytest.raises(DFTUtilsReaderError):
-        fyaml.loads(text)
+    assert_both_readers_reject(fyaml, text)
 
 
 def test_a_syntax_error_names_the_line(tmp_path):
-    path = tmp_path / "bad.yaml"
-    path.write_text("a: 1\nb: 2\nc: [1, 2\n")
-    with pytest.raises(DFTUtilsReaderError, match=r"bad.yaml:\d+:\d+"):
-        fyaml.read(path)
-    seq = tmp_path / "bad_seq.yaml"
-    seq.write_text("- a: 1\n- b: 2\n- c: *x\n- d: 4\n")
-    with pytest.raises(DFTUtilsReaderError, match=r"bad_seq.yaml:3:"):
-        list(fyaml.read_records(seq))
+    assert_a_syntax_error_names_the_line(
+        fyaml,
+        tmp_path,
+        ("bad.yaml", "a: 1\nb: 2\nc: [1, 2\n", r"bad.yaml:\d+:\d+"),
+        ("bad_seq.yaml", "- a: 1\n- b: 2\n- c: *x\n- d: 4\n", r"bad_seq.yaml:3:"),
+    )
 
 
 def test_a_whole_file_over_the_memory_budget_is_refused(tmp_path):

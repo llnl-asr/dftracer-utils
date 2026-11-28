@@ -28,6 +28,7 @@ from .parity_common import (  # noqa: E402
     load_findings,
     norm_polars,
     resolve,
+    run_pair,
 )
 
 NAN = float("nan")
@@ -670,26 +671,14 @@ def _run(kind, method, letter, args, kwargs, side):
 
 @pytest.mark.parametrize("kind,method,letter,args,kwargs", PARAMS)
 def test_matches_polars(kind, method, letter, args, kwargs):
-    theirs_err = ours_err = None
-    try:
-        theirs = _run(kind, method, letter, args, kwargs, "polars")
-    except Exception as e:  # noqa: BLE001
-        theirs_err = e
-    try:
-        ours = _run(kind, method, letter, args, kwargs, "ours")
-    except Exception as e:  # noqa: BLE001
-        ours_err = e
-    if theirs_err is not None:
-        if ours_err is None:
-            pytest.fail(f"[raises] polars raised {type(theirs_err).__name__}, ours returned")
-        if not isinstance(ours_err, type(theirs_err)):
-            pytest.fail(
-                f"[raises] polars raised {type(theirs_err).__name__}, "
-                f"ours {type(ours_err).__name__}: {ours_err}"
-            )
+    pair = run_pair(
+        "polars",
+        lambda: _run(kind, method, letter, args, kwargs, "polars"),
+        lambda: _run(kind, method, letter, args, kwargs, "ours"),
+    )
+    if pair is None:
         return
-    if ours_err is not None:
-        pytest.fail(f"[error] ours raised {type(ours_err).__name__}: {ours_err}")
+    theirs, ours = pair
     diff = compare(ours, theirs, norm_polars(pl, theirs), kwargs.get("_unordered", False))
     assert diff is None, diff
 

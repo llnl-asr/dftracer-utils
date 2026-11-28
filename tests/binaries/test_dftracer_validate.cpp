@@ -82,9 +82,9 @@ dstd::String expect_validate(dstd::StringView binary,
 
 TEST_SUITE("dftracer_validate") {
     TEST_CASE("binary exists") {
-        auto binary = find_validate_binary();
-        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");
-        CHECK(!binary.empty());
+        dftu_utils_test::check_binary_exists(find_validate_binary(),
+                                             "dftracer_validate",
+                                             "DFTRACER_UTILS_VALIDATE_PATH");
     }
 
     TEST_CASE("valid files pass") {

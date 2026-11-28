@@ -12,11 +12,13 @@ import time
 
 import pytest
 
-from dftracer.utils.errors import DFTUtilsIOError, DFTUtilsReaderError
+from dftracer.utils.errors import DFTUtilsIOError
 from dftracer.utils.formats import json as fjson
 from dftracer.utils.formats import yaml as fyaml
 
 from .formats_common import (
+    assert_a_syntax_error_names_the_line,
+    assert_both_readers_reject,
     assert_dropped_writer_removes_output,
     assert_non_pair_items_raise_type_error,
     assert_read_records_holds_about_one_batch,
@@ -171,21 +173,16 @@ def test_a_missing_file_raises_file_not_found(tmp_path):
     ['{"a":1,}', '{"a":1} x', '{"a":1', "", "7", '{"a":01}', '{"a":"\\x"}'],
 )
 def test_a_syntax_error_raises_a_reader_error(text):
-    with pytest.raises(DFTUtilsReaderError):
-        fjson.parse(text)
-    with pytest.raises(DFTUtilsReaderError):
-        fjson.loads(text)
+    assert_both_readers_reject(fjson, text)
 
 
 def test_a_syntax_error_names_the_line(tmp_path):
-    path = tmp_path / "bad.json"
-    path.write_text('{\n  "a": 1,\n  "b": ,\n}\n')
-    with pytest.raises(DFTUtilsReaderError, match=r":3:"):
-        fjson.read(path)
-    records = tmp_path / "bad.jsonl"
-    records.write_text('{"a":1}\n\n{"a":2}\n{"a":\n{"a":4}\n')
-    with pytest.raises(DFTUtilsReaderError, match=r"bad.jsonl:4:"):
-        list(fjson.read_records(records))
+    assert_a_syntax_error_names_the_line(
+        fjson,
+        tmp_path,
+        ("bad.json", '{\n  "a": 1,\n  "b": ,\n}\n', r":3:"),
+        ("bad.jsonl", '{"a":1}\n\n{"a":2}\n{"a":\n{"a":4}\n', r"bad.jsonl:4:"),
+    )
 
 
 def test_a_whole_file_over_the_memory_budget_is_refused(tmp_path):

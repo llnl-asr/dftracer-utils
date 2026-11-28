@@ -18,6 +18,113 @@ using namespace dftracer::utils;
 
 using namespace dftracer::utils::domains::workload::replay;
 
+namespace {
+
+// Every replay below starts from this config: dftracer mode on, timing not
+// maintained. `tweak` then sets the one option the subcase is about.
+template <typename Tweak>
+ReplayConfig tuned_config(Tweak tweak) {
+    ReplayConfig config;
+    config.dftracer_mode = true;
+    config.maintain_timing = false;
+    tweak(config);
+    return config;
+}
+
+// Replay `path` once with `tweak` applied to the defaults above.
+template <typename Tweak>
+ReplayResult replay_with(dstd::PathView path, Tweak tweak) {
+    ReplayEngine engine(tuned_config(tweak));
+    return engine.replay(path);
+}
+
+// The one line a subcase prints: how much of the trace it replayed.
+void report_run(dstd::StringView label, const ReplayResult& result) {
+    std::cout << label << ": " << result.executed_events << "/"
+              << result.total_events << " executed, " << result.filtered_events
+              << " filtered" << std::endl;
+}
+
+enum class ReplayEntry { Directory, CallTree };
+
+// Replay `path` once, timed, with `tweak` on top of the defaults; `entry` picks
+// how the case reads it.
+template <typename Tweak>
+ReplayResult replay_timed(dstd::PathView path, ReplayEntry entry, Tweak tweak,
+                          std::chrono::microseconds& elapsed) {
+    ReplayConfig config = tuned_config(tweak);
+    ReplayEngine engine(std::move(config));
+    const auto start = dstd::steady_now();
+    ReplayResult result = entry == ReplayEntry::CallTree
+                              ? engine.replay_with_call_tree(path)
+                              : engine.replay(path);
+    elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+        dstd::steady_now() - start);
+    return result;
+}
+
+// The trace `events` written to `path`, replayed with `tweak` applied.
+template <std::size_t N, typename Tweak>
+ReplayResult replay_events(dstd::PathView path,
+                           const dftu_utils_test::ReplayEvent (&events)[N],
+                           Tweak tweak) {
+    dftu_utils_test::write_replay_trace(path, events);
+    return replay_with(path, tweak);
+}
+
+template <typename Tweak>
+ReplayResult replay_events(
+    dstd::PathView path, dstd::Span<const dftu_utils_test::ReplayEvent> events,
+    Tweak tweak) {
+    dftu_utils_test::write_replay_trace(path, events, true);
+    return replay_with(path, tweak);
+}
+
+// `count` read events, one millisecond apart.
+dstd::Vector<dftu_utils_test::ReplayEvent> reads(int count) {
+    dstd::Vector<dftu_utils_test::ReplayEvent> events;
+    for (int i = 0; i < count; ++i) {
+        events.push_back({i, "read", "POSIX", 1000000L + i * 1000L, 100, "{}"});
+    }
+    return events;
+}
+
+// The result of one timed replay and the whole milliseconds it took.
+struct TimedReplay {
+    ReplayResult result;
+    std::chrono::milliseconds elapsed;
+};
+
+template <typename Tweak>
+TimedReplay replay_timed_ms(dstd::PathView path, ReplayEntry entry,
+                            Tweak tweak) {
+    std::chrono::microseconds elapsed;
+    ReplayResult result = replay_timed(path, entry, tweak, elapsed);
+    return TimedReplay{
+        std::move(result),
+        std::chrono::duration_cast<std::chrono::milliseconds>(elapsed)};
+}
+
+// The fast-mode timed replay of the real trace at `path`, or nothing when this
+// checkout has no trace_short data for it.
+dstd::Optional<TimedReplay> fast_real_replay(dstd::PathView path,
+                                             ReplayEntry entry,
+                                             bool path_is_directory) {
+    const bool present = path_is_directory
+                             ? dstd::fs::is_directory(path).value()
+                             : dstd::fs::exists(path).value();
+    if (!present) return dstd::nullopt;
+    return replay_timed_ms(path, entry, [entry](ReplayConfig& config) {
+        config.no_sleep = true;
+        if (entry == ReplayEntry::CallTree) {
+            config.use_call_tree = true;
+            config.hierarchical_replay = false;
+        }
+    });
+}
+
+}  // namespace
+
 TEST_CASE("DFTracer Replay - Basic functionality") {
     dftracer::utils::common::logger::init();
 
@@ -52,18 +159,9 @@ TEST_CASE("DFTracer Replay - Basic functionality") {
              R"({"fhash":"def456","size":2048})"}};
         dftu_utils_test::write_replay_trace(trace_file, events);
 
-        ReplayConfig config;
-        config.dftracer_mode = true;
-        config.maintain_timing = false;
-
-        ReplayEngine engine(std::move(config));
-
-        auto start_time = dstd::steady_now();
-        ReplayResult result = engine.replay(trace_file);
-        auto end_time = dstd::steady_now();
-
-        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
-            end_time - start_time);
+        std::chrono::microseconds duration;
+        ReplayResult result = replay_timed(
+            trace_file, ReplayEntry::Directory, [](ReplayConfig&) {}, duration);
 
         CHECK(result.total_events > 0);
         CHECK(result.executed_events > 0);
@@ -78,22 +176,17 @@ TEST_CASE("DFTracer Replay - Basic functionality") {
         const dftu_utils_test::ReplayEvent events[] = {
             {1, "read", "POSIX", 1000000, 1500,
              R"({"fhash":"abc123","size":1024})"}};
-        dftu_utils_test::write_replay_trace(trace_file, events);
-
-        ReplayConfig config;
-        config.dftracer_mode = false;
-        config.dry_run = true;
-        config.maintain_timing = false;
-
-        ReplayEngine engine(std::move(config));
-        ReplayResult result = engine.replay(trace_file);
+        ReplayResult result =
+            replay_events(trace_file, events, [](ReplayConfig& config) {
+                config.dftracer_mode = false;
+                config.dry_run = true;
+            });
 
         CHECK(result.total_events > 0);
         CHECK(result.executed_events > 0);
         CHECK(result.failed_events == 0);
 
-        std::cout << "Dry run: " << result.executed_events << "/"
-                  << result.total_events << " executed" << std::endl;
+        report_run("Dry run", result);
     }
 
     SUBCASE("Test filter by category") {
@@ -101,23 +194,16 @@ TEST_CASE("DFTracer Replay - Basic functionality") {
             {1, "read", "POSIX", 1000000, 1500, "{}"},
             {2, "fopen", "STDIO", 1002000, 500, "{}"},
             {3, "write", "POSIX", 1003000, 2000, "{}"}};
-        dftu_utils_test::write_replay_trace(trace_file, events);
-
-        ReplayConfig config;
-        config.dftracer_mode = true;
-        config.maintain_timing = false;
-        config.filter_categories.insert("POSIX");
-
-        ReplayEngine engine(std::move(config));
-        ReplayResult result = engine.replay(trace_file);
+        ReplayResult result =
+            replay_events(trace_file, events, [](ReplayConfig& config) {
+                config.filter_categories.insert("POSIX");
+            });
 
         CHECK(result.total_events == 3);
         CHECK(result.executed_events == 2);  // Only POSIX events
         CHECK(result.filtered_events == 1);  // STDIO event filtered
 
-        std::cout << "Category filter: " << result.executed_events << "/"
-                  << result.total_events << " executed, "
-                  << result.filtered_events << " filtered" << std::endl;
+        report_run("Category filter", result);
     }
 
     SUBCASE("Test filter by function") {
@@ -125,69 +211,44 @@ TEST_CASE("DFTracer Replay - Basic functionality") {
             {1, "read", "POSIX", 1000000, 1500, "{}"},
             {2, "write", "POSIX", 1002000, 2500, "{}"},
             {3, "open", "POSIX", 1005000, 500, "{}"}};
-        dftu_utils_test::write_replay_trace(trace_file, events);
-
-        ReplayConfig config;
-        config.dftracer_mode = true;
-        config.maintain_timing = false;
-        config.filter_functions.insert("read");
-        config.filter_functions.insert("write");
-
-        ReplayEngine engine(std::move(config));
-        ReplayResult result = engine.replay(trace_file);
+        ReplayResult result =
+            replay_events(trace_file, events, [](ReplayConfig& config) {
+                config.filter_functions.insert("read");
+                config.filter_functions.insert("write");
+            });
 
         CHECK(result.total_events == 3);
         CHECK(result.executed_events == 2);  // Only read and write
         CHECK(result.filtered_events == 1);  // open filtered
 
-        std::cout << "Function filter: " << result.executed_events << "/"
-                  << result.total_events << " executed" << std::endl;
+        report_run("Function filter", result);
     }
 
     SUBCASE("Test max events limit") {
-        dstd::Vector<dftu_utils_test::ReplayEvent> events;
-        for (int i = 0; i < 10; i++)
-            events.push_back(
-                {i, "read", "POSIX", 1000000L + i * 1000L, 100, "{}"});
-        dftu_utils_test::write_replay_trace(trace_file, events, true);
-
-        ReplayConfig config;
-        config.dftracer_mode = true;
-        config.maintain_timing = false;
-        config.max_events = 5;
-
-        ReplayEngine engine(std::move(config));
-        ReplayResult result = engine.replay(trace_file);
+        const dstd::Vector<dftu_utils_test::ReplayEvent> events = reads(10);
+        ReplayResult result =
+            replay_events(trace_file, events,
+                          [](ReplayConfig& config) { config.max_events = 5; });
 
         CHECK(result.executed_events <= 5);
 
-        std::cout << "Max events limit: " << result.executed_events << "/"
-                  << result.total_events << " executed (limit: 5)" << std::endl;
+        report_run("Max events limit", result);
     }
 
     SUBCASE("Test sampling") {
-        dstd::Vector<dftu_utils_test::ReplayEvent> events;
-        for (int i = 0; i < 100; i++)
-            events.push_back(
-                {i, "read", "POSIX", 1000000L + i * 1000L, 100, "{}"});
-        dftu_utils_test::write_replay_trace(trace_file, events, true);
-
-        ReplayConfig config;
-        config.dftracer_mode = true;
-        config.maintain_timing = false;
-        config.sampling_rate = 0.5;  // 50% sampling
-        config.sample_deterministic = true;
-
-        ReplayEngine engine(std::move(config));
-        ReplayResult result = engine.replay(trace_file);
+        const dstd::Vector<dftu_utils_test::ReplayEvent> events = reads(100);
+        ReplayResult result =
+            replay_events(trace_file, events, [](ReplayConfig& config) {
+                config.sampling_rate = 0.5;  // 50% sampling
+                config.sample_deterministic = true;
+            });
 
         // With 50% sampling, we expect roughly half the events
         // Allow some variance
         CHECK(result.executed_events > 30);
         CHECK(result.executed_events < 70);
 
-        std::cout << "Sampling (50%): " << result.executed_events << "/"
-                  << result.total_events << " executed" << std::endl;
+        report_run("Sampling (50%)", result);
     }
 
     // Cleanup
@@ -252,24 +313,14 @@ TEST_CASE("DFTracer Replay - Real trace files") {
     dstd::String trace_dir = "trace_short/bert_v100-1.pfw";
 
     SUBCASE("Test with bert trace file") {
-        if (!dstd::fs::exists(trace_dir).value()) {
+        const dstd::Optional<TimedReplay> replay =
+            fast_real_replay(trace_dir, ReplayEntry::Directory, false);
+        if (!replay.has_value()) {
             MESSAGE("Skipping real trace test - file not found: ", trace_dir);
             return;
         }
-
-        ReplayConfig config;
-        config.dftracer_mode = true;
-        config.no_sleep = true;  // Fast mode for testing
-        config.maintain_timing = false;
-
-        ReplayEngine engine(std::move(config));
-
-        auto start_time = dstd::steady_now();
-        ReplayResult result = engine.replay(trace_dir);
-        auto end_time = dstd::steady_now();
-
-        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-            end_time - start_time);
+        const ReplayResult& result = replay->result;
+        const auto duration = replay->elapsed;
 
         CHECK(result.total_events > 0);
 
@@ -300,27 +351,15 @@ TEST_CASE("DFTracer Replay - Call tree integration") {
     dstd::String trace_dir = "trace_short/cosmoflow_h100/nodes-1";
 
     SUBCASE("Test call tree replay") {
-        if (!dstd::fs::is_directory(trace_dir).value()) {
+        const dstd::Optional<TimedReplay> replay =
+            fast_real_replay(trace_dir, ReplayEntry::CallTree, true);
+        if (!replay.has_value()) {
             MESSAGE("Skipping call tree test - directory not found: ",
                     trace_dir);
             return;
         }
-
-        ReplayConfig config;
-        config.dftracer_mode = true;
-        config.no_sleep = true;
-        config.maintain_timing = false;
-        config.use_call_tree = true;
-        config.hierarchical_replay = false;
-
-        ReplayEngine engine(std::move(config));
-
-        auto start_time = dstd::steady_now();
-        ReplayResult result = engine.replay_with_call_tree(trace_dir);
-        auto end_time = dstd::steady_now();
-
-        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-            end_time - start_time);
+        const ReplayResult& result = replay->result;
+        const auto duration = replay->elapsed;
 
         CHECK(result.total_events > 0);
         CHECK(result.total_nodes > 0);

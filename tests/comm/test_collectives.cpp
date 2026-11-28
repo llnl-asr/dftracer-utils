@@ -41,8 +41,6 @@ using dftu_comm_test::check_cancel_aborts_group;
 using dftu_comm_test::for_each_run;
 using dftu_comm_test::gather_all;
 using dftu_comm_test::has_text;
-using dftu_comm_test::PerRank;
-using dftu_comm_test::RANK_COUNTS;
 using dftu_comm_test::run_ranks;
 using dftu_comm_test::start;
 using dftu_comm_test::start_per_rank;

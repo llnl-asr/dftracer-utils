@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <task_result.h>
+#include <testing_utilities.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -58,13 +59,8 @@ class TempFile {
    public:
     TempFile() : TempFile(dstd::fs::temp_directory()) {}
     explicit TempFile(dstd::PathView folder) {
-        const dstd::Path tmpl = folder / "dftu_io_op_XXXXXX";
-        const std::size_t size = tmpl.str().size() < sizeof(path_)
-                                     ? tmpl.str().size()
-                                     : sizeof(path_) - 1;
-        std::memcpy(path_, tmpl.c_str(), size);
-        path_[size] = '\0';
-        fd_ = ::mkstemp(path_);
+        fd_ = ::mkstemp(
+            dftu_utils_test::temp_template(path_, folder, "dftu_io_op_XXXXXX"));
         REQUIRE(fd_ >= 0);
     }
     ~TempFile() {
@@ -82,13 +78,8 @@ class TempDir {
    public:
     TempDir() : TempDir(dstd::fs::temp_directory()) {}
     explicit TempDir(dstd::PathView folder) {
-        const dstd::Path tmpl = folder / "dftu_io_dir_XXXXXX";
-        const std::size_t size = tmpl.str().size() < sizeof(path_)
-                                     ? tmpl.str().size()
-                                     : sizeof(path_) - 1;
-        std::memcpy(path_, tmpl.c_str(), size);
-        path_[size] = '\0';
-        REQUIRE(::mkdtemp(path_) != nullptr);
+        REQUIRE(::mkdtemp(dftu_utils_test::temp_template(
+                    path_, folder, "dftu_io_dir_XXXXXX")) != nullptr);
     }
     ~TempDir() { dstd::fs::remove_all(dstd::PathView(path_)).discard(); }
     dstd::Path join(dstd::StringView name) const {

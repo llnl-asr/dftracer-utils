@@ -43,6 +43,17 @@ void check_level(dstd::StringView binary, dstd::StringView level) {
     CHECK(dstd::fs::exists(one.trace + ".gz").value());
 }
 
+// dftracer_pgzip over `one`'s plain trace: returns the `.gz` it wrote, which
+// must be there.
+dstd::String compress(dstd::CStringView binary,
+                      dftu_utils_test::OneTrace& one) {
+    CHECK(dftu_utils_test::run_tool(binary, {dstd::String(one.env.dir().str()),
+                                             "--disable-watchdog"}) == 0);
+    const dstd::String gz_path = one.trace + ".gz";
+    REQUIRE(dstd::fs::exists(gz_path).value());
+    return gz_path;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -51,14 +62,8 @@ void check_level(dstd::StringView binary, dstd::StringView level) {
 
 TEST_SUITE("DFTracerPgzip") {
     TEST_CASE("binary exists") {
-        auto binary = find_pgzip_binary();
-        if (binary.empty()) {
-            MESSAGE(
-                "dftracer_pgzip binary not found, skipping. "
-                "Set DFTRACER_UTILS_PGZIP_PATH env to specify location.");
-            return;
-        }
-        CHECK(!binary.empty());
+        dftu_utils_test::check_binary_exists(
+            find_pgzip_binary(), "dftracer_pgzip", "DFTRACER_UTILS_PGZIP_PATH");
     }
 
     TEST_CASE("compress single file") {
@@ -67,12 +72,7 @@ TEST_SUITE("DFTracerPgzip") {
 
         dftu_utils_test::OneTrace one(50, true);
 
-        int rc = dftu_utils_test::run_tool(
-            binary, {dstd::String(one.env.dir().str()), "--disable-watchdog"});
-        CHECK(rc == 0);
-
-        dstd::String gz_path = one.trace + ".gz";
-        CHECK(dstd::fs::exists(gz_path).value());
+        const dstd::String gz_path = compress(binary, one);
         // Original plain file must be removed after successful compression.
         CHECK(!dstd::fs::exists(one.trace).value());
     }
@@ -83,12 +83,7 @@ TEST_SUITE("DFTracerPgzip") {
 
         dftu_utils_test::OneTrace one(10, true);
 
-        int rc = dftu_utils_test::run_tool(
-            binary, {dstd::String(one.env.dir().str()), "--disable-watchdog"});
-        CHECK(rc == 0);
-
-        dstd::String gz_path = one.trace + ".gz";
-        REQUIRE(dstd::fs::exists(gz_path).value());
+        const dstd::String gz_path = compress(binary, one);
 
         auto first = dftu_utils_test::gz_first_line(gz_path);
         REQUIRE(!first.empty());

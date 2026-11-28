@@ -13,6 +13,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <task_result.h>
 #include <testing_utilities.h>
 #include <unistd.h>
 
@@ -33,6 +34,18 @@ dstd::String read_text(const dstd::Path& path) {
     std::ifstream stream(path.c_str(), std::ios::binary);
     return dstd::String(std::istreambuf_iterator<char>(stream),
                         std::istreambuf_iterator<char>());
+}
+
+dstd::Expected<void, dstd::Error> copy_in(
+    const dftu_utils_test::ScopedTestDir& dir, dstd::StringView from,
+    dstd::StringView to, dstd::fs::CopyMode mode) {
+    return dstd::fs::copy_file(in(dir, from).view(), in(dir, to).view(), mode);
+}
+
+dstd::Expected<void, dstd::Error> copy_tree_in(
+    const dftu_utils_test::ScopedTestDir& dir, dstd::StringView from,
+    dstd::StringView to, dstd::fs::CopyMode mode) {
+    return dstd::fs::copy_tree(in(dir, from).view(), in(dir, to).view(), mode);
 }
 
 bool running_as_root() { return ::geteuid() == 0; }
@@ -78,24 +91,22 @@ TEST_CASE("a failure carries the errno text and its condition") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_errors");
 
     const auto missing = dstd::fs::stat(in(dir, "nope").view());
-    REQUIRE_FALSE(missing.has_value());
-    CHECK(missing.error().is(dstd::Condition::NotFound));
+    dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
     CHECK(contains(missing.error().message(), "nope"));
     CHECK(contains(missing.error().message(), "No such file"));
 
     const auto too_long =
         dstd::fs::stat(in(dir, dstd::String(300, 'a')).view());
-    REQUIRE_FALSE(too_long.has_value());
-    CHECK(too_long.error().is(dstd::Condition::InvalidArgument));
+    dftu_utils_test::expect_condition(too_long,
+                                      dstd::Condition::InvalidArgument);
 
     const auto over_path_max =
         dstd::fs::stat(in(dir, dstd::String(5000, 'b')).view());
-    REQUIRE_FALSE(over_path_max.has_value());
-    CHECK(over_path_max.error().is(dstd::Condition::InvalidArgument));
+    dftu_utils_test::expect_condition(over_path_max,
+                                      dstd::Condition::InvalidArgument);
 
     const auto on_file = dstd::fs::Dir::open(in(dir, "nope").view());
-    REQUIRE_FALSE(on_file.has_value());
-    CHECK(on_file.error().is(dstd::Condition::NotFound));
+    dftu_utils_test::expect_condition(on_file, dstd::Condition::NotFound);
 }
 
 TEST_CASE("exists is false only for a missing entry") {
@@ -113,8 +124,7 @@ TEST_CASE("exists is false only for a missing entry") {
     REQUIRE(::chmod(locked.c_str(), 0) == 0);
     const auto denied = dstd::fs::exists(in(dir, "locked/inner.txt").view());
     ::chmod(locked.c_str(), 0700);
-    REQUIRE_FALSE(denied.has_value());
-    CHECK(denied.error().is(dstd::Condition::Io));
+    dftu_utils_test::expect_condition(denied, dstd::Condition::Io);
     CHECK(contains(denied.error().message(), "Permission denied"));
 }
 
@@ -123,32 +133,26 @@ TEST_CASE("create_directory and create_directories") {
 
     const dstd::Path nested = in(dir, "a/b/c");
     const auto made = dstd::fs::create_directories(nested.view());
-    REQUIRE(made.has_value());
-    CHECK(*made);
+    CHECK(dftu_utils_test::ok(made));
     CHECK(dstd::fs::stat(nested.view()).value().kind ==
           dstd::fs::FileKind::Directory);
 
     const auto again = dstd::fs::create_directories(nested.view());
-    REQUIRE(again.has_value());
-    CHECK_FALSE(*again);
+    CHECK_FALSE(dftu_utils_test::ok(again));
 
     const auto single = dstd::fs::create_directory(in(dir, "d").view());
-    REQUIRE(single.has_value());
-    CHECK(*single);
+    CHECK(dftu_utils_test::ok(single));
     const auto single_again = dstd::fs::create_directory(in(dir, "d").view());
-    REQUIRE(single_again.has_value());
-    CHECK_FALSE(*single_again);
+    CHECK_FALSE(dftu_utils_test::ok(single_again));
 
     dir.create_file("a/file.txt", "x");
     const auto over_file =
         dstd::fs::create_directories(in(dir, "a/file.txt/under").view());
-    REQUIRE_FALSE(over_file.has_value());
-    CHECK(over_file.error().is(dstd::Condition::Io));
+    dftu_utils_test::expect_condition(over_file, dstd::Condition::Io);
 
     const auto file_target =
         dstd::fs::create_directory(in(dir, "a/file.txt").view());
-    REQUIRE_FALSE(file_target.has_value());
-    CHECK(file_target.error().is(dstd::Condition::Io));
+    dftu_utils_test::expect_condition(file_target, dstd::Condition::Io);
 }
 
 TEST_CASE("remove takes a file, a link or an empty directory") {
@@ -163,8 +167,7 @@ TEST_CASE("remove takes a file, a link or an empty directory") {
     CHECK(*dstd::fs::remove(in(dir, "emptydir").view()));
 
     const auto busy = dstd::fs::remove(in(dir, "full").view());
-    REQUIRE_FALSE(busy.has_value());
-    CHECK(busy.error().is(dstd::Condition::Io));
+    dftu_utils_test::expect_condition(busy, dstd::Condition::Io);
     CHECK(dstd::fs::exists(in(dir, "full/b.txt").view()).value());
 }
 
@@ -204,8 +207,7 @@ TEST_CASE("rename") {
 
     const auto missing =
         dstd::fs::rename(in(dir, "nope").view(), in(dir, "c.txt").view());
-    REQUIRE_FALSE(missing.has_value());
-    CHECK(missing.error().is(dstd::Condition::NotFound));
+    dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
 }
 
 TEST_CASE("rename_no_replace never replaces") {
@@ -215,22 +217,19 @@ TEST_CASE("rename_no_replace never replaces") {
 
     auto refused = dstd::fs::rename_no_replace(in(dir, "a.txt").view(),
                                                in(dir, "b.txt").view());
-    REQUIRE(refused.has_value());
-    CHECK_FALSE(*refused);
+    CHECK_FALSE(dftu_utils_test::ok(refused));
     CHECK(read_text(in(dir, "a.txt")) == "new");
     CHECK(read_text(in(dir, "b.txt")) == "old");
 
     auto moved = dstd::fs::rename_no_replace(in(dir, "a.txt").view(),
                                              in(dir, "c.txt").view());
-    REQUIRE(moved.has_value());
-    CHECK(*moved);
+    CHECK(dftu_utils_test::ok(moved));
     CHECK_FALSE(dstd::fs::exists(in(dir, "a.txt").view()).value());
     CHECK(read_text(in(dir, "c.txt")) == "new");
 
     auto missing = dstd::fs::rename_no_replace(in(dir, "nope").view(),
                                                in(dir, "d.txt").view());
-    REQUIRE_FALSE(missing.has_value());
-    CHECK(missing.error().is(dstd::Condition::NotFound));
+    dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
 }
 
 TEST_CASE("copy_file honours the mode") {
@@ -238,30 +237,23 @@ TEST_CASE("copy_file honours the mode") {
     dir.create_file("from.txt", "hello");
     dir.create_file("target.txt", "old");
 
-    REQUIRE(dstd::fs::copy_file(in(dir, "from.txt").view(),
-                                in(dir, "copy").view(),
-                                dstd::fs::CopyMode::FailIfExists)
+    REQUIRE(copy_in(dir, "from.txt", "copy", dstd::fs::CopyMode::FailIfExists)
                 .has_value());
     CHECK(read_text(in(dir, "copy")) == "hello");
 
     const auto twice =
-        dstd::fs::copy_file(in(dir, "from.txt").view(), in(dir, "copy").view(),
-                            dstd::fs::CopyMode::FailIfExists);
-    REQUIRE_FALSE(twice.has_value());
-    CHECK(twice.error().is(dstd::Condition::Io));
+        copy_in(dir, "from.txt", "copy", dstd::fs::CopyMode::FailIfExists);
+    dftu_utils_test::expect_condition(twice, dstd::Condition::Io);
     CHECK(read_text(in(dir, "copy")) == "hello");
 
-    REQUIRE(dstd::fs::copy_file(in(dir, "from.txt").view(),
-                                in(dir, "target.txt").view(),
-                                dstd::fs::CopyMode::Overwrite)
-                .has_value());
+    REQUIRE(
+        copy_in(dir, "from.txt", "target.txt", dstd::fs::CopyMode::Overwrite)
+            .has_value());
     CHECK(read_text(in(dir, "target.txt")) == "hello");
 
     const auto from_missing =
-        dstd::fs::copy_file(in(dir, "nope").view(), in(dir, "other").view(),
-                            dstd::fs::CopyMode::FailIfExists);
-    REQUIRE_FALSE(from_missing.has_value());
-    CHECK(from_missing.error().is(dstd::Condition::NotFound));
+        copy_in(dir, "nope", "other", dstd::fs::CopyMode::FailIfExists);
+    dftu_utils_test::expect_condition(from_missing, dstd::Condition::NotFound);
 }
 
 TEST_CASE("Dir lists names and kinds without a stat") {
@@ -316,8 +308,7 @@ TEST_CASE("Dir lists names and kinds without a stat") {
     CHECK(dstd::String(buffer, 5) == "hello");
 
     const auto on_file = dstd::fs::Dir::open(in(dir, "root/a.txt").view());
-    REQUIRE_FALSE(on_file.has_value());
-    CHECK(on_file.error().is(dstd::Condition::NotFound));
+    dftu_utils_test::expect_condition(on_file, dstd::Condition::NotFound);
 }
 
 TEST_CASE("walk is depth first and visits a parent before its children") {
@@ -408,8 +399,7 @@ TEST_CASE("walk reports a file and refuses a missing root") {
         in(dir, "nope").view(), [](dstd::PathView, dstd::fs::FileKind) {
             return dstd::fs::WalkAction::Continue;
         });
-    REQUIRE_FALSE(missing.has_value());
-    CHECK(missing.error().is(dstd::Condition::NotFound));
+    dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
 }
 
 TEST_CASE("walk does not follow a symlinked directory") {
@@ -457,8 +447,7 @@ TEST_CASE("absolute and canonical") {
     CHECK(dot->str() == dstd::fs::canonical(dir.path()).value().str());
 
     const auto missing = dstd::fs::canonical(in(dir, "nope").view());
-    REQUIRE_FALSE(missing.has_value());
-    CHECK(missing.error().is(dstd::Condition::NotFound));
+    dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
 }
 
 TEST_CASE("space and temp_directory") {
@@ -563,25 +552,20 @@ TEST_CASE("copy_file refuses to copy a file onto itself") {
     REQUIRE(::symlink(dir.file("f").c_str(), dir.file("sl").c_str()) == 0);
     REQUIRE(::link(dir.file("f").c_str(), dir.file("hard").c_str()) == 0);
 
-    const auto same =
-        dstd::fs::copy_file(in(dir, "f").view(), in(dir, "f").view(),
-                            dstd::fs::CopyMode::Overwrite);
-    REQUIRE_FALSE(same.has_value());
-    CHECK(same.error().is(dstd::Condition::InvalidArgument));
+    const auto same = copy_in(dir, "f", "f", dstd::fs::CopyMode::Overwrite);
+    dftu_utils_test::expect_condition(same, dstd::Condition::InvalidArgument);
     CHECK(read_text(in(dir, "f")) == "hello");
 
     const auto via_link =
-        dstd::fs::copy_file(in(dir, "f").view(), in(dir, "sl").view(),
-                            dstd::fs::CopyMode::Overwrite);
-    REQUIRE_FALSE(via_link.has_value());
-    CHECK(via_link.error().is(dstd::Condition::InvalidArgument));
+        copy_in(dir, "f", "sl", dstd::fs::CopyMode::Overwrite);
+    dftu_utils_test::expect_condition(via_link,
+                                      dstd::Condition::InvalidArgument);
     CHECK(read_text(in(dir, "f")) == "hello");
 
     const auto via_hard =
-        dstd::fs::copy_file(in(dir, "hard").view(), in(dir, "f").view(),
-                            dstd::fs::CopyMode::Overwrite);
-    REQUIRE_FALSE(via_hard.has_value());
-    CHECK(via_hard.error().is(dstd::Condition::InvalidArgument));
+        copy_in(dir, "hard", "f", dstd::fs::CopyMode::Overwrite);
+    dftu_utils_test::expect_condition(via_hard,
+                                      dstd::Condition::InvalidArgument);
     CHECK(read_text(in(dir, "f")) == "hello");
 }
 
@@ -589,14 +573,12 @@ TEST_CASE("a failed copy leaves no target this call created") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_copy_cleanup");
     dir.create_dir("srcdir");
     const auto failed =
-        dstd::fs::copy_file(in(dir, "srcdir").view(), in(dir, "target").view(),
-                            dstd::fs::CopyMode::FailIfExists);
+        copy_in(dir, "srcdir", "target", dstd::fs::CopyMode::FailIfExists);
     CHECK_FALSE(failed.has_value());
     CHECK(::access(dir.file("target").c_str(), F_OK) != 0);
 
     const auto failed_overwrite =
-        dstd::fs::copy_file(in(dir, "srcdir").view(), in(dir, "target2").view(),
-                            dstd::fs::CopyMode::Overwrite);
+        copy_in(dir, "srcdir", "target2", dstd::fs::CopyMode::Overwrite);
     CHECK_FALSE(failed_overwrite.has_value());
     CHECK(::access(dir.file("target2").c_str(), F_OK) != 0);
 }
@@ -653,8 +635,7 @@ TEST_CASE("is_directory and is_regular_file are false for a missing entry") {
         const auto denied =
             dstd::fs::is_directory(in(dir, "locked/inner").view());
         ::chmod(dir.file("locked").c_str(), 0700);
-        REQUIRE_FALSE(denied.has_value());
-        CHECK(denied.error().is(dstd::Condition::Io));
+        dftu_utils_test::expect_condition(denied, dstd::Condition::Io);
     }
 }
 
@@ -701,8 +682,7 @@ TEST_CASE("copy_tree copies files, directories and symlinks") {
     dir.create_file("src/sub/b.txt", "beta");
     REQUIRE(::symlink("a.txt", dir.file("src/ln").c_str()) == 0);
 
-    REQUIRE(dstd::fs::copy_tree(in(dir, "src").view(), in(dir, "dst").view(),
-                                dstd::fs::CopyMode::FailIfExists)
+    REQUIRE(copy_tree_in(dir, "src", "dst", dstd::fs::CopyMode::FailIfExists)
                 .has_value());
     CHECK(read_text(in(dir, "dst/a.txt")) == "alpha");
     CHECK(read_text(in(dir, "dst/sub/b.txt")) == "beta");
@@ -715,28 +695,23 @@ TEST_CASE("copy_tree copies files, directories and symlinks") {
     CHECK(dstd::String(target, static_cast<std::size_t>(got)) == "a.txt");
 
     const auto again =
-        dstd::fs::copy_tree(in(dir, "src").view(), in(dir, "dst").view(),
-                            dstd::fs::CopyMode::FailIfExists);
+        copy_tree_in(dir, "src", "dst", dstd::fs::CopyMode::FailIfExists);
     CHECK_FALSE(again.has_value());
 
     dir.create_file("src/a.txt", "changed");
-    REQUIRE(dstd::fs::copy_tree(in(dir, "src").view(), in(dir, "dst").view(),
-                                dstd::fs::CopyMode::Overwrite)
+    REQUIRE(copy_tree_in(dir, "src", "dst", dstd::fs::CopyMode::Overwrite)
                 .has_value());
     CHECK(read_text(in(dir, "dst/a.txt")) == "changed");
     CHECK(read_text(in(dir, "dst/sub/b.txt")) == "beta");
 
-    REQUIRE(dstd::fs::copy_tree(in(dir, "src/a.txt").view(),
-                                in(dir, "single").view(),
-                                dstd::fs::CopyMode::FailIfExists)
+    REQUIRE(copy_tree_in(dir, "src/a.txt", "single",
+                         dstd::fs::CopyMode::FailIfExists)
                 .has_value());
     CHECK(read_text(in(dir, "single")) == "changed");
 
     const auto missing =
-        dstd::fs::copy_tree(in(dir, "nope").view(), in(dir, "out").view(),
-                            dstd::fs::CopyMode::FailIfExists);
-    REQUIRE_FALSE(missing.has_value());
-    CHECK(missing.error().is(dstd::Condition::NotFound));
+        copy_tree_in(dir, "nope", "out", dstd::fs::CopyMode::FailIfExists);
+    dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
 }
 
 TEST_CASE("read_file returns the whole file") {
@@ -759,8 +734,7 @@ TEST_CASE("read_file returns the whole file") {
     CHECK(large->size() == big.size());
 
     const auto missing = dstd::fs::read_file(in(dir, "nope").view());
-    REQUIRE_FALSE(missing.has_value());
-    CHECK(missing.error().is(dstd::Condition::NotFound));
+    dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
 
     const auto directory = dstd::fs::read_file(in(dir, ".").view());
     CHECK_FALSE(directory.has_value());
@@ -832,18 +806,16 @@ TEST_CASE("set_permissions replaces the mode bits it is given") {
         REQUIRE(dstd::fs::set_permissions(file.view(), 0).has_value());
         const auto denied = dstd::fs::read_file(file.view());
         REQUIRE(dstd::fs::set_permissions(file.view(), 0600).has_value());
-        REQUIRE_FALSE(denied.has_value());
-        CHECK(denied.error().is(dstd::Condition::Io));
+        dftu_utils_test::expect_condition(denied, dstd::Condition::Io);
     }
 
     const auto missing =
         dstd::fs::set_permissions(in(dir, "nope").view(), 0600);
-    REQUIRE_FALSE(missing.has_value());
-    CHECK(missing.error().is(dstd::Condition::NotFound));
+    dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
 
     const auto too_wide = dstd::fs::set_permissions(file.view(), 0100000);
-    REQUIRE_FALSE(too_wide.has_value());
-    CHECK(too_wide.error().is(dstd::Condition::InvalidArgument));
+    dftu_utils_test::expect_condition(too_wide,
+                                      dstd::Condition::InvalidArgument);
 }
 
 TEST_CASE("resize_file truncates and extends a file") {
@@ -863,12 +835,10 @@ TEST_CASE("resize_file truncates and extends a file") {
     CHECK(read_text(file).empty());
 
     const auto missing = dstd::fs::resize_file(in(dir, "nope").view(), 1);
-    REQUIRE_FALSE(missing.has_value());
-    CHECK(missing.error().is(dstd::Condition::NotFound));
+    dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
 
     const auto directory = dstd::fs::resize_file(in(dir, ".").view(), 1);
-    REQUIRE_FALSE(directory.has_value());
-    CHECK(directory.error().is(dstd::Condition::Io));
+    dftu_utils_test::expect_condition(directory, dstd::Condition::Io);
 }
 
 TEST_CASE("current_path names the working directory") {
@@ -913,8 +883,7 @@ TEST_CASE("set_mtime_ns sets the time that mtime_ns reports") {
     CHECK(dstd::fs::mtime_ns(in(dir, "sub").view()).value() == 123456789ULL);
 
     const auto missing = dstd::fs::set_mtime_ns(in(dir, "nope").view(), target);
-    REQUIRE_FALSE(missing.has_value());
-    CHECK(missing.error().is(dstd::Condition::NotFound));
+    dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
 }
 
 TEST_CASE("create_symlink makes a link to a target that need not exist") {
@@ -948,8 +917,7 @@ TEST_CASE("create_symlink makes a link to a target that need not exist") {
 
     const auto again =
         dstd::fs::create_symlink(dstd::PathView("a.txt"), link.view());
-    REQUIRE_FALSE(again.has_value());
-    CHECK(again.error().is(dstd::Condition::Io));
+    dftu_utils_test::expect_condition(again, dstd::Condition::Io);
 }
 
 TEST_CASE("copy_tree keeps file and directory modes") {
@@ -962,8 +930,7 @@ TEST_CASE("copy_tree keeps file and directory modes") {
     REQUIRE(::chmod(dir.file("src/private").c_str(), 0700) == 0);
     REQUIRE(::chmod(dir.file("src/private/inner.txt").c_str(), 0640) == 0);
 
-    REQUIRE(dstd::fs::copy_tree(in(dir, "src").view(), in(dir, "dst").view(),
-                                dstd::fs::CopyMode::FailIfExists)
+    REQUIRE(copy_tree_in(dir, "src", "dst", dstd::fs::CopyMode::FailIfExists)
                 .has_value());
     const auto mode_of = [&](dstd::StringView name) {
         return dstd::fs::stat(in(dir, name).view())->mode & 07777;

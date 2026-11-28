@@ -81,6 +81,17 @@ std::int64_t sum_i64(const dataframe::DataFrame& b, dstd::CStringView name) {
     return s;
 }
 
+// The fixture's events grouped by `keys`, one count column "n" per group.
+dataframe::DataFrame counts_by(const dftu_utils_test::MixedTraceFixture& f,
+                               dstd::Vector<GroupKey> keys) {
+    return dftu_utils_test::ok(
+        View::from_file(dstd::Path(f.gz), dstd::Path(f.idx))
+            .group_by(std::move(keys))
+            .agg(dstd::Vector<AggSpec>{{AggOp::Count, "", "n"}})
+            .collect()
+            .get());
+}
+
 }  // namespace
 
 // The stats dftracer_stats reports (category/name/pid_tid counts, duration
@@ -90,12 +101,7 @@ TEST_SUITE("stats via View") {
     TEST_CASE("category counts + total events") {
         dftu_utils_test::MixedTraceFixture f;
 
-        dataframe::DataFrame cats = dftu_utils_test::ok(
-            View::from_file(dstd::Path(f.gz), dstd::Path(f.idx))
-                .group_by({GroupKey::cat()})
-                .agg({{AggOp::Count, "", "n"}})
-                .collect()
-                .get());
+        dataframe::DataFrame cats = counts_by(f, {GroupKey::cat()});
 
         // category_count == distinct groups; total events == sum of counts.
         CHECK(cats.num_rows() == 2);      // posix, stdio
@@ -105,21 +111,12 @@ TEST_SUITE("stats via View") {
     TEST_CASE("name and pid/tid group counts") {
         dftu_utils_test::MixedTraceFixture f;
 
-        dataframe::DataFrame names = dftu_utils_test::ok(
-            View::from_file(dstd::Path(f.gz), dstd::Path(f.idx))
-                .group_by({GroupKey::name()})
-                .agg({{AggOp::Count, "", "n"}})
-                .collect()
-                .get());
+        dataframe::DataFrame names = counts_by(f, {GroupKey::name()});
         CHECK(names.num_rows() > 0);  // unique_name_count
         CHECK(sum_i64(names, "n") == 50);
 
-        dataframe::DataFrame pt = dftu_utils_test::ok(
-            View::from_file(dstd::Path(f.gz), dstd::Path(f.idx))
-                .group_by({GroupKey::pid(), GroupKey::tid()})
-                .agg({{AggOp::Count, "", "n"}})
-                .collect()
-                .get());
+        dataframe::DataFrame pt =
+            counts_by(f, {GroupKey::pid(), GroupKey::tid()});
         CHECK(pt.num_rows() > 0);  // pid_tid_count
         CHECK(sum_i64(pt, "n") == 50);
     }

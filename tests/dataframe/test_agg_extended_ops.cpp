@@ -193,6 +193,44 @@ struct ArgMinRows {
     dstd::Vector<AggSpec> specs;
 };
 
+// The two groups k = 0 (rows 0, 2, 4, 6) and k = 1 (rows 1, 3, 5, 7) over
+// `values`: `whole` folds every row and round-trips the state, `halves` merges
+// the two halves either way, so a case states only its specs and its checks.
+struct TwoColumnRows {
+    explicit TwoColumnRows(dstd::Vector<std::int64_t> values)
+        : sk(Series::flat_i64(
+              dstd::Vector<std::int64_t>{0, 1, 0, 1, 0, 1, 0, 1}.data(), 8)),
+          sv(Series::flat_i64(values.data(), 8)),
+          keys{&sk},
+          values_{&sv} {}
+    TwoColumnRows(const TwoColumnRows&) = delete;
+    TwoColumnRows& operator=(const TwoColumnRows&) = delete;
+
+    struct Whole {
+        dataframe::AggStatePtr state;
+        DataFrame want;
+    };
+
+    Whole whole(dstd::Vector<AggSpec> specs) const {
+        Whole out;
+        out.state = folded(std::move(specs), keys, values_);
+        out.want = dataframe::agg_finalize(*out.state, "k");
+        check_round_trips(*out.state, out.want);
+        return out;
+    }
+
+    // Rows [0, cut) and [cut, 8) merged, the second into the first when
+    // `into_low`.
+    dataframe::AggStatePtr halves(dstd::Vector<AggSpec> specs, std::int64_t cut,
+                                  bool into_low) const {
+        return merged(std::move(specs), keys, values_, cut, 8, into_low);
+    }
+
+    Series sk, sv;
+    dstd::Vector<const Series*> keys;
+    dstd::Vector<const Series*> values_;
+};
+
 }  // namespace
 
 TEST_CASE("extended aggregate ops produce the exact expected values") {
@@ -679,27 +717,20 @@ TEST_CASE(
 }
 
 TEST_CASE("ArgMaxPos and ArgMinPos round-trip and merge in row order") {
-    const std::int64_t k[8] = {0, 1, 0, 1, 0, 1, 0, 1};
-    const std::int64_t v[8] = {1, 4, 7, 4, 7, 9, 2, 0};
-    const Series sk = Series::flat_i64(k, 8);
-    const Series sv = Series::flat_i64(v, 8);
-    dstd::Vector<const Series*> keys{&sk};
-    dstd::Vector<const Series*> values{&sv};
-    auto specs = [] {
+    const TwoColumnRows rows(
+        dstd::Vector<std::int64_t>{1, 4, 7, 4, 7, 9, 2, 0});
+    const auto specs = [] {
         return dstd::Vector<AggSpec>{AggSpec{AggOp::ArgMaxPos, 0, "mx"},
                                      AggSpec{AggOp::ArgMinPos, 0, "mn"}};
     };
-    auto whole = folded(specs(), keys, values);
-    const DataFrame want = dataframe::agg_finalize(*whole, "k");
+    const TwoColumnRows::Whole whole = rows.whole(specs());
 
-    check_round_trips(*whole, want);
-
-    auto lo = merged(specs(), keys, values, 5, 8, true);
+    auto lo = rows.halves(specs(), 5, true);
     dftu_utils_test::ok(dataframe::agg_check(*lo));
-    check_same(want, dataframe::agg_finalize(*lo, "k"));
+    check_same(whole.want, dataframe::agg_finalize(*lo, "k"));
 
     // A partial that starts before the one it joins cannot be shifted.
-    auto hi2 = merged(specs(), keys, values, 5, 8, false);
+    auto hi2 = rows.halves(specs(), 5, false);
     CHECK_FALSE(dataframe::agg_check(*hi2).has_value());
 }
 
@@ -802,27 +833,20 @@ TEST_CASE("bitwise aggregates read every width and a Bool as the column does") {
 }
 
 TEST_CASE("bitwise aggregates merge in any order and round-trip") {
-    const std::int64_t k[8] = {0, 1, 0, 1, 0, 1, 0, 1};
-    const std::int64_t v[8] = {12, -4, 10, 7, 9, 5, 3, -1};
-    const Series sk = Series::flat_i64(k, 8);
-    const Series sv = Series::flat_i64(v, 8);
-    dstd::Vector<const Series*> keys{&sk};
-    dstd::Vector<const Series*> values{&sv};
-    auto specs = [] {
+    const TwoColumnRows rows(
+        dstd::Vector<std::int64_t>{12, -4, 10, 7, 9, 5, 3, -1});
+    const auto specs = [] {
         return dstd::Vector<AggSpec>{AggSpec{AggOp::BitwiseAnd, 0, "a"},
                                      AggSpec{AggOp::BitwiseOr, 0, "o"},
                                      AggSpec{AggOp::BitwiseXor, 0, "x"}};
     };
-    auto whole = folded(specs(), keys, values);
-    const DataFrame want = dataframe::agg_finalize(*whole, "k");
+    const TwoColumnRows::Whole whole = rows.whole(specs());
 
-    check_round_trips(*whole, want);
+    auto hi = rows.halves(specs(), 4, false);
+    check_same(whole.want, dataframe::agg_finalize(*hi, "k"));
 
-    auto hi = merged(specs(), keys, values, 4, 8, false);
-    check_same(want, dataframe::agg_finalize(*hi, "k"));
-
-    auto lo2 = merged(specs(), keys, values, 4, 8, true);
-    check_same(want, dataframe::agg_finalize(*lo2, "k"));
+    auto lo2 = rows.halves(specs(), 4, true);
+    check_same(whole.want, dataframe::agg_finalize(*lo2, "k"));
 }
 
 TEST_CASE("bitwise aggregates refuse a float and a text column") {

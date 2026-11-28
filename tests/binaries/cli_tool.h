@@ -39,6 +39,22 @@ inline void check_binary_exists(dftracer::utils::dstd::StringView binary,
     CHECK(!binary.empty());
 }
 
+/// `text` holds `needle`.
+inline bool has(dftracer::utils::dstd::StringView text,
+                dftracer::utils::dstd::StringView needle) {
+    return text.find(needle) != dftracer::utils::dstd::String::npos;
+}
+
+/// Each of `needles` appears in `text`; the one that does not names itself.
+inline void check_all(
+    dftracer::utils::dstd::StringView text,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> needles) {
+    for (const dftracer::utils::dstd::String& needle : needles) {
+        CAPTURE(needle);
+        CHECK(has(text, needle));
+    }
+}
+
 /// Moves `produced`, a trace the env just made, to `<dir>/trace_<id><ext>`,
 /// `dir` being the env folder when empty. Returns the new path, or an empty
 /// path when the env made no trace.
@@ -67,6 +83,12 @@ inline dftracer::utils::dstd::Path create_pfw_gz(
 inline dftracer::utils::dstd::Path create_plain_pfw(TestEnvironment& env,
                                                     int event_count, int id) {
     return place_trace(env, env.create_dft_test_file(event_count), id, ".pfw");
+}
+
+/// `count` fresh compressed traces of `events` events each in `env`.
+inline void fill_traces(TestEnvironment& env, int count, int events) {
+    for (int i = 0; i < count; ++i)
+        REQUIRE(!create_pfw_gz(env, events, i).empty());
 }
 
 /// The path of a built file: the one `var` names when it can be reached with
@@ -126,6 +148,25 @@ inline dftracer::utils::dstd::String run_tool_capture(
     int* exit_code = nullptr) {
     set_test_library_path(binary.c_str());
     return run_process_capture(binary, args, true, exit_code);
+}
+
+/// The tool `tool`, found through `var`, run over a fresh folder holding
+/// `count` traces of `events` events each: the run must succeed. A case whose
+/// tool is not built notes it and skips.
+inline void run_over_traces(dftracer::utils::dstd::CStringView var,
+                            dftracer::utils::dstd::StringView tool, int count,
+                            int events) {
+    const dftracer::utils::dstd::String binary = find_binary_by_name(var, tool);
+    if (binary.empty()) {
+        MESSAGE(tool << " binary not found, skipping.");
+        return;
+    }
+
+    TestEnvironment env(100);
+    REQUIRE(env.is_valid());
+    fill_traces(env, count, events);
+    CHECK(run_tool(binary, {dftracer::utils::dstd::String(env.dir().str())}) ==
+          0);
 }
 
 /// The tool must read a fresh index once its trace is rewritten with more

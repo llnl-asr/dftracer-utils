@@ -165,6 +165,36 @@ dftracer::utils::coro::CoroTask<bool> inflate_into(
     co_return true;
 }
 
+inline void check_same_artifacts(
+    const dftracer::utils::trace::index::gzip::GzipBuildArtifacts& x,
+    const dftracer::utils::trace::index::gzip::GzipBuildArtifacts& y) {
+    CHECK(x.total_lines == y.total_lines);
+    CHECK(x.total_uc_size == y.total_uc_size);
+    CHECK(x.truncated == y.truncated);
+    CHECK(x.recovered_bytes == y.recovered_bytes);
+    CHECK(x.has_open_line == y.has_open_line);
+    CHECK(x.checkpoint_size == y.checkpoint_size);
+    CHECK(x.has_mid_line_chunk == y.has_mid_line_chunk);
+    CHECK(x.table_rows_complete == y.table_rows_complete);
+    CHECK(x.restart_windows == y.restart_windows);
+    REQUIRE(x.members.size() == y.members.size());
+    for (std::size_t i = 0; i < x.members.size(); ++i) {
+        CAPTURE(i);
+        const auto& p = x.members[i];
+        const auto& q = y.members[i];
+        CHECK(p.member_idx == q.member_idx);
+        CHECK(p.c_offset == q.c_offset);
+        CHECK(p.c_size == q.c_size);
+        CHECK(p.uc_offset == q.uc_offset);
+        CHECK(p.uc_size == q.uc_size);
+        CHECK(p.first_line_num == q.first_line_num);
+        CHECK(p.last_line_num == q.last_line_num);
+        CHECK(p.kind == q.kind);
+        CHECK(p.bits == q.bits);
+        CHECK(p.opens_mid_line == q.opens_mid_line);
+    }
+}
+
 }  // namespace gzip_member_helpers
 
 #endif

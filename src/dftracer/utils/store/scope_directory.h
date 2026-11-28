@@ -143,7 +143,7 @@ class ScopeDirectory {
     static dstd::Expected<ScopeDirectory, dstd::Error> open(
         dstd::ByteView bytes);
 
-    std::size_t size() const { return count_; }
+    std::size_t size() const { return slots_.size(); }
 
     std::size_t find(dstd::StringView name, std::uint32_t format_version,
                      ScopeKind kind,
@@ -158,11 +158,7 @@ class ScopeDirectory {
     dstd::Expected<DirectoryEntry, dstd::Error> entry(std::size_t index) const;
 
    private:
-    dstd::ByteView key_bytes(std::size_t index) const;
-    dstd::ByteView payload_bytes(std::size_t index) const;
-
-    dstd::ByteView bytes_;
-    std::size_t count_ = 0;
+    SlotTable slots_;
 };
 
 }  // namespace dftracer::utils::store::engine

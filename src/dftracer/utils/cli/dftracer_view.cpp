@@ -351,9 +351,9 @@ template <class Configure>
 static coro::CoroTask<dstd::Result<void>> verify_output(
     dstd::Path final_output, dstd::Path index_dir, std::size_t checkpoint_size,
     Configure&& configure, std::uint64_t expected_events, bool& verify_failed) {
-    auto fresh =
-        co_await dftracer::utils::trace::index::build::ensure_index_fresh(
-            {}, final_output, index_dir);
+    auto refreshing = dftracer::utils::trace::index::build::ensure_index_fresh(
+        {}, final_output, index_dir);
+    auto fresh = co_await refreshing;
     if (!fresh) co_return fresh.error();
     ViewFile ovf = make_view_file(
         final_output, internal::determine_index_path(final_output, index_dir),
@@ -521,9 +521,10 @@ namespace {
 // Rebuilds the stale indexes of `files` under `index_dir`.
 static coro::CoroTask<dstd::Result<void>> refresh_indexes(
     dstd::Vector<dstd::Path> files, dstd::Path index_dir) {
-    auto fresh =
-        co_await dftracer::utils::trace::index::build::ensure_indexes_fresh(
+    auto refreshing =
+        dftracer::utils::trace::index::build::ensure_indexes_fresh(
             {}, std::move(files), std::move(index_dir));
+    auto fresh = co_await refreshing;
     if (!fresh) co_return fresh.error();
     co_return dstd::Result<void>{};
 }
@@ -1101,8 +1102,10 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_write(
             DFTRACER_UTILS_LOG_ERROR("merge_shards failed for {}",
                                      final_output);
         } else if (!no_index) {
-            auto fresh = co_await dftracer::utils::trace::index::build::
-                ensure_index_fresh({}, final_output, index_dir);
+            auto refreshing =
+                dftracer::utils::trace::index::build::ensure_index_fresh(
+                    {}, final_output, index_dir);
+            auto fresh = co_await refreshing;
             if (!fresh) co_return fresh.error();
         }
     }

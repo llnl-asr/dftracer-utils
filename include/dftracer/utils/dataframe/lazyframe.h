@@ -856,6 +856,7 @@ class LazyFrame {
         return LazyFrame(source_, std::move(ops), memory_budget_, error_,
                          index_);
     }
+    LazyFrame with_op(LazyOp op) const;
     // The ops over a resident frame, whole-column: an op with an eager form
     // runs it, any other runs its own cursor over the frame as one morsel.
     static coro::CoroTask<dstd::Result<DataFrame>> run_ops_in_memory(

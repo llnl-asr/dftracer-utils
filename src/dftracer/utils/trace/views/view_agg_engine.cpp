@@ -119,46 +119,52 @@ bool is_scaled_field(dstd::StringView f) {
     return f == "ts" || f == "dur" || f == "te";
 }
 
-dataframe::Agg to_engine_agg(AggOp op) {
+// One row per dialect AggOp, exhaustive so -Wswitch names a new op: the engine
+// code, which from_agg_op turns into the public selector.
+dataframe::AggOp to_engine_op(AggOp op) {
     switch (op) {
         case AggOp::Count:
-            return dataframe::Agg::Count;
+            return dataframe::AggOp::Count;
         case AggOp::Sum:
-            return dataframe::Agg::Sum;
+            return dataframe::AggOp::Sum;
         case AggOp::Min:
-            return dataframe::Agg::Min;
+            return dataframe::AggOp::Min;
         case AggOp::Max:
-            return dataframe::Agg::Max;
+            return dataframe::AggOp::Max;
         case AggOp::Mean:
-            return dataframe::Agg::Mean;
+            return dataframe::AggOp::Mean;
         case AggOp::Var:
-            return dataframe::Agg::Var;
+            return dataframe::AggOp::Var;
         case AggOp::Std:
-            return dataframe::Agg::Std;
+            return dataframe::AggOp::Std;
         case AggOp::Skew:
-            return dataframe::Agg::Skew;
+            return dataframe::AggOp::Skew;
         case AggOp::Kurt:
-            return dataframe::Agg::Kurt;
+            return dataframe::AggOp::Kurt;
         case AggOp::SumSq:
-            return dataframe::Agg::SumSq;
+            return dataframe::AggOp::SumSq;
         case AggOp::Pct:
-            return dataframe::Agg::Pct;
+            return dataframe::AggOp::Pct;
         case AggOp::Hist:
-            return dataframe::Agg::Hist;
+            return dataframe::AggOp::Hist;
         case AggOp::ArgMax:
-            return dataframe::Agg::ArgMax;
+            return dataframe::AggOp::ArgMax;
         case AggOp::SetUnion:
-            return dataframe::Agg::SetUnion;
+            return dataframe::AggOp::SetUnion;
         case AggOp::Busy:
-            return dataframe::Agg::Busy;
+            return dataframe::AggOp::Busy;
         case AggOp::Concurrency:
-            return dataframe::Agg::Concurrency;
+            return dataframe::AggOp::Concurrency;
         case AggOp::Utilization:
-            return dataframe::Agg::Utilization;
+            return dataframe::AggOp::Utilization;
         case AggOp::Active:
-            return dataframe::Agg::Active;
+            return dataframe::AggOp::Active;
     }
     dstd::fatal("agg engine: unknown aggregate op");
+}
+
+dataframe::Agg to_engine_agg(AggOp op) {
+    return dataframe::from_agg_op(to_engine_op(op));
 }
 
 dataframe::GroupAgg to_group_agg(const AggSpec& spec, bool by_path) {
@@ -367,39 +373,9 @@ dstd::String transform_key_base(
 }
 
 dataframe::AggOp to_dyn_op(AggOp op) {
-    switch (op) {
-        case AggOp::Count:
-            return dataframe::AggOp::Count;
-        case AggOp::Sum:
-            return dataframe::AggOp::Sum;
-        case AggOp::Min:
-            return dataframe::AggOp::Min;
-        case AggOp::Max:
-            return dataframe::AggOp::Max;
-        case AggOp::Mean:
-            return dataframe::AggOp::Mean;
-        case AggOp::Var:
-            return dataframe::AggOp::Var;
-        case AggOp::Std:
-            return dataframe::AggOp::Std;
-        case AggOp::SumSq:
-            return dataframe::AggOp::SumSq;
-        case AggOp::Skew:
-            return dataframe::AggOp::Skew;
-        case AggOp::Kurt:
-            return dataframe::AggOp::Kurt;
-        case AggOp::Pct:
-            return dataframe::AggOp::Pct;
-        case AggOp::ArgMax:
-        case AggOp::Hist:
-        case AggOp::SetUnion:
-        case AggOp::Busy:
-        case AggOp::Concurrency:
-        case AggOp::Utilization:
-        case AggOp::Active:
-            break;
-    }
-    dstd::fatal("agg engine: op has no per-arg dyn reduction");
+    if (!is_dyn_reduction(op))
+        dstd::fatal("agg engine: op has no per-arg dyn reduction");
+    return to_engine_op(op);
 }
 
 // The dyn reductions for an auto_numeric_metrics plan, matching the canonical

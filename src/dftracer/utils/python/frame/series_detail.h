@@ -46,6 +46,7 @@ struct SeriesObject {
 // What s.str, s.dt and s.list hold: the Series they read. Defined in
 // series/accessor.cpp.
 struct AccessorObject {
+    static constexpr const char* SERIES_DOC = "The Series this accessor reads.";
     PyObject_HEAD PyObject* weaklist;
     PyObject* series;
 };
@@ -68,6 +69,23 @@ PyObject* holder_series(PyObject* self, void*) {
 }
 
 template <class T>
+PyObject* holder_new(PyTypeObject* type, PyObject* series) {
+    auto* self = reinterpret_cast<T*>(type->tp_alloc(type, 0));
+    if (!self) return nullptr;
+    Py_INCREF(series);
+    self->series = series;
+    return reinterpret_cast<PyObject*>(self);
+}
+
+template <class T>
+PyGetSetDef* holder_getset() {
+    static PyGetSetDef defs[] = {
+        {"_s", holder_series<T>, nullptr, T::SERIES_DOC, nullptr},
+        {nullptr, nullptr, nullptr, nullptr, nullptr}};
+    return defs;
+}
+
+template <class T>
 void fill_holder_type(PyTypeObject& t, const char* name, const char* doc,
                       PyMethodDef* methods, unsigned long flags) {
     t = {};
@@ -79,6 +97,7 @@ void fill_holder_type(PyTypeObject& t, const char* name, const char* doc,
     t.tp_doc = doc;
     t.tp_dealloc = reinterpret_cast<destructor>(holder_dealloc<T>);
     t.tp_methods = methods;
+    t.tp_getset = holder_getset<T>();
 }
 
 int init_accessors(PyObject* m);

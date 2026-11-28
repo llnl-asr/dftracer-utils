@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
+#include <dftracer/utils/dataframe/internal/child_range.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/decimal_arith.h>
 #include <dftracer/utils/dataframe/internal/frame_buffers.h>
@@ -183,18 +184,9 @@ class Writer {
     // slice can.
     static dstd::Result<Series> range_of(Series child, std::int64_t base,
                                          std::int64_t count) {
-        if (base == 0 && count == child.length()) return child;
-        if (Series cut = child.slice(base, count); cut.valid()) return cut;
-        dstd::Vector<std::int64_t> rows(static_cast<std::size_t>(count));
-        for (std::int64_t i = 0; i < count; ++i)
-            rows[static_cast<std::size_t>(i)] = base + i;
-        Series out = child.take(rows);
-        if (!out.valid())
-            return common::make_error<
-                "frame buffers: cannot gather a {} list "
-                "child">(common::ErrorCode::InvalidArgument,
-                         type_name(child.type()));
-        return out;
+        return child_range<true,
+                           "frame buffers: cannot gather a {} list child">(
+            std::move(child), base, count);
     }
 
     static dstd::Unexpected<dstd::Error> short_buffer(TypeId t) {

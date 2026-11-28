@@ -50,71 +50,73 @@ inline void append_ordered(Buf& out, T v) {
 
 }  // namespace detail
 
-template <typename T>
-inline T read_le(const std::uint8_t* p) {
-    return detail::read_ordered<std::endian::little, T>(p);
-}
-
-template <typename T>
-inline void write_le(std::uint8_t* p, T v) {
-    detail::write_ordered<std::endian::little>(p, v);
-}
-
-template <typename T, typename Buf>
-inline void append_le(Buf& out, T v) {
-    detail::append_ordered<std::endian::little, T>(out, v);
-}
-
 inline std::uint64_t double_bits(double d) {
     return std::bit_cast<std::uint64_t>(d);
 }
 
 inline double bits_double(std::uint64_t u) { return std::bit_cast<double>(u); }
 
-inline std::uint16_t read_u16_le(const std::uint8_t* p) {
-    return read_le<std::uint16_t>(p);
-}
-inline std::uint32_t read_u32_le(const std::uint8_t* p) {
-    return read_le<std::uint32_t>(p);
-}
-inline std::uint64_t read_u64_le(const std::uint8_t* p) {
-    return read_le<std::uint64_t>(p);
-}
-/// Reads the bit pattern of a double, NaN payloads included.
-inline double read_f64_le(const std::uint8_t* p) {
-    return bits_double(read_u64_le(p));
-}
+/// Emits the byte codec of one byte order: read_SUFFIX, write_SUFFIX and
+/// append_SUFFIX over the fixed widths of ORDER, invoked as
+/// DFTRACER_UTILS_FIXED_WIDTH_CODEC(le, std::endian::little).
+/// A read or write does not check bounds and the caller owns the buffer; an
+/// append grows the byte vector it is given. Every value is read and written
+/// as its bit pattern, so a double keeps its NaN payload.
+#define DFTRACER_UTILS_FIXED_WIDTH_CODEC(SUFFIX, ORDER)                \
+    template <typename T>                                              \
+    inline T read_##SUFFIX(const std::uint8_t* p) {                    \
+        return detail::read_ordered<ORDER, T>(p);                      \
+    }                                                                  \
+    template <typename T>                                              \
+    inline void write_##SUFFIX(std::uint8_t* p, T v) {                 \
+        detail::write_ordered<ORDER>(p, v);                            \
+    }                                                                  \
+    template <typename T, typename Buf>                                \
+    inline void append_##SUFFIX(Buf& out, T v) {                       \
+        detail::append_ordered<ORDER, T>(out, v);                      \
+    }                                                                  \
+    inline std::uint16_t read_u16_##SUFFIX(const std::uint8_t* p) {    \
+        return read_##SUFFIX<std::uint16_t>(p);                        \
+    }                                                                  \
+    inline std::uint32_t read_u32_##SUFFIX(const std::uint8_t* p) {    \
+        return read_##SUFFIX<std::uint32_t>(p);                        \
+    }                                                                  \
+    inline std::uint64_t read_u64_##SUFFIX(const std::uint8_t* p) {    \
+        return read_##SUFFIX<std::uint64_t>(p);                        \
+    }                                                                  \
+    inline double read_f64_##SUFFIX(const std::uint8_t* p) {           \
+        return bits_double(read_u64_##SUFFIX(p));                      \
+    }                                                                  \
+    inline void write_u16_##SUFFIX(std::uint8_t* p, std::uint16_t v) { \
+        write_##SUFFIX<std::uint16_t>(p, v);                           \
+    }                                                                  \
+    inline void write_u32_##SUFFIX(std::uint8_t* p, std::uint32_t v) { \
+        write_##SUFFIX<std::uint32_t>(p, v);                           \
+    }                                                                  \
+    inline void write_u64_##SUFFIX(std::uint8_t* p, std::uint64_t v) { \
+        write_##SUFFIX<std::uint64_t>(p, v);                           \
+    }                                                                  \
+    inline void write_f64_##SUFFIX(std::uint8_t* p, double v) {        \
+        write_u64_##SUFFIX(p, double_bits(v));                         \
+    }                                                                  \
+    template <typename Buf>                                            \
+    inline void append_u16_##SUFFIX(Buf& out, std::uint16_t v) {       \
+        append_##SUFFIX<std::uint16_t>(out, v);                        \
+    }                                                                  \
+    template <typename Buf>                                            \
+    inline void append_u32_##SUFFIX(Buf& out, std::uint32_t v) {       \
+        append_##SUFFIX<std::uint32_t>(out, v);                        \
+    }                                                                  \
+    template <typename Buf>                                            \
+    inline void append_u64_##SUFFIX(Buf& out, std::uint64_t v) {       \
+        append_##SUFFIX<std::uint64_t>(out, v);                        \
+    }                                                                  \
+    template <typename Buf>                                            \
+    inline void append_f64_##SUFFIX(Buf& out, double v) {              \
+        append_##SUFFIX<std::uint64_t>(out, double_bits(v));           \
+    }
 
-inline void write_u16_le(std::uint8_t* p, std::uint16_t v) {
-    write_le<std::uint16_t>(p, v);
-}
-inline void write_u32_le(std::uint8_t* p, std::uint32_t v) {
-    write_le<std::uint32_t>(p, v);
-}
-inline void write_u64_le(std::uint8_t* p, std::uint64_t v) {
-    write_le<std::uint64_t>(p, v);
-}
-inline void write_f64_le(std::uint8_t* p, double v) {
-    write_u64_le(p, double_bits(v));
-}
-
-/// Appends to any byte vector (dstd::Vector<std::uint8_t> or std::vector).
-template <typename Buf>
-inline void append_u16_le(Buf& out, std::uint16_t v) {
-    append_le<std::uint16_t>(out, v);
-}
-template <typename Buf>
-inline void append_u32_le(Buf& out, std::uint32_t v) {
-    append_le<std::uint32_t>(out, v);
-}
-template <typename Buf>
-inline void append_u64_le(Buf& out, std::uint64_t v) {
-    append_le<std::uint64_t>(out, v);
-}
-template <typename Buf>
-inline void append_f64_le(Buf& out, double v) {
-    append_le<std::uint64_t>(out, double_bits(v));
-}
+DFTRACER_UTILS_FIXED_WIDTH_CODEC(le, std::endian::little)
 
 namespace detail {
 
@@ -176,15 +178,6 @@ class ByteCursor {
 class LeReader : public detail::ByteCursor<std::endian::little> {
    public:
     using ByteCursor::ByteCursor;
-
-    std::size_t remaining() const { return ByteCursor::remaining(); }
-    const std::uint8_t* position() const { return ByteCursor::position(); }
-    bool u8(std::uint8_t& out) { return ByteCursor::u8(out); }
-    bool u16(std::uint16_t& out) { return ByteCursor::u16(out); }
-    bool u32(std::uint32_t& out) { return ByteCursor::u32(out); }
-    bool u64(std::uint64_t& out) { return ByteCursor::u64(out); }
-    bool f64(double& out) { return ByteCursor::f64(out); }
-    const std::uint8_t* take(std::size_t n) { return ByteCursor::take(n); }
 
     bool i32(std::int32_t& out) {
         std::uint32_t bits;

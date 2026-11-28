@@ -64,6 +64,16 @@ inline void mark_completed(TaskExecutor& exec,
     exec.mark_coro_completed(id.load(std::memory_order_acquire));
 }
 
+/// Sets @p executor on @p task's promise, so an awaitable that captures
+/// `get_root_promise()->get_executor()` reschedules on it. The wrapping
+/// `coro::detail::Coro` does not extend PromiseBase, so without this the
+/// root-promise chain stops at the caller's task and an awaiter would see no
+/// executor.
+template <typename Task>
+void attach_executor(const Task& task, coro::Executor* executor) {
+    if (task.handle()) task.handle().promise().set_executor(executor);
+}
+
 /// Thread-local flag marking that the current thread is executing inside a
 /// parallel_for/parallel_reduce chunk, so a nested call runs serial (one level
 /// of data parallelism, no fork-join inside a fork-join). Defined out of line
@@ -400,14 +410,7 @@ TypedTaskHandle<T> Runtime::submit(coro::CoroTask<T> task,
         vp->set_value(dstd::Result<void>{});
     };
 
-    // Set the executor on the task's promise so awaitables (e.g. channels)
-    // that capture `get_root_promise()->get_executor()` can schedule
-    // resumption. Without this, awaiters end up with executor=nullptr because
-    // the wrapping `coro::detail::Coro` doesn't extend PromiseBase and the
-    // root-promise chain stops at the user's CoroTask.
-    if (task.handle()) {
-        task.handle().promise().set_executor(executor_.get());
-    }
+    detail::attach_executor(task, executor_.get());
     auto coro = wrapper(std::move(task), typed_promise, void_promise,
                         executor_.get(), tid);
     common::TaskIndex id =

@@ -161,14 +161,7 @@ TaskHandle Runtime::submit(coro::CoroTask<void> task, dstd::StringView name) {
         detail::fulfill(*p, f, dstd::Result<void>{});
     };
 
-    // Set the executor on the task's promise so awaitables (e.g. channels)
-    // that capture `get_root_promise()->get_executor()` can schedule
-    // resumption. Without this, awaiters end up with executor=nullptr because
-    // the wrapping `coro::detail::Coro` doesn't extend PromiseBase and the
-    // root-promise chain stops at the user's CoroTask.
-    if (task.handle()) {
-        task.handle().promise().set_executor(executor_.get());
-    }
+    detail::attach_executor(task, executor_.get());
     auto coro = wrapper(std::move(task), promise, future, executor_.get(), tid);
     common::TaskIndex id =
         executor_->enqueue_tracked(std::move(coro), task_name, tid);

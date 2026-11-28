@@ -246,16 +246,34 @@ Snapshot *snapshot_of(SnapshotObject *self) {
     return opened(self->snapshot, "the snapshot is not open");
 }
 
-// The ns and scope arguments of a call.
+// The ns and scope arguments of a call, and the open store or snapshot it runs
+// on. A method reads its arguments into ns_arg and scope_arg, then binds.
+template <class Handle>
 struct NsScope {
+    PyObject *ns_arg = NULL;
+    PyObject *scope_arg = NULL;
+    Handle *handle = nullptr;
     Namespace *ns = nullptr;
     ScopeKey scope;
 
-    bool parse(PyObject *ns_arg, PyObject *scope_arg) {
+    bool bind(Handle *opened_handle) {
+        handle = opened_handle;
+        if (!handle) return false;
         ns = namespace_of(ns_arg);
         return ns && parse_scope(scope_arg, scope);
     }
 };
+
+// parse_kw of a method whose first two keywords are ns and scope, then bind.
+template <python::core::detail::FormatString Fmt, class Handle, class Object,
+          std::size_t N, class... Out>
+bool parse_on(NsScope<Handle> &on, Object *self, Handle *(*open)(Object *),
+              PyObject *args, PyObject *kwds, const char *const (&names)[N],
+              Out *...out) {
+    return parse_kw<Fmt>(args, kwds, names, &on.ns_arg, &on.scope_arg,
+                         out...) &&
+           on.bind(open(self));
+}
 
 /* Store */
 
@@ -335,29 +353,24 @@ PyObject *Store_namespace(StoreObject *self, PyObject *args, PyObject *kwds) {
 }
 
 PyObject *Store_batch(StoreObject *self, PyObject *args, PyObject *kwds) {
-    PyObject *ns_arg = NULL;
-    PyObject *scope_arg = NULL;
+    NsScope<Store> on;
     PyObject *hash_arg = NULL;
     PyObject *sources_arg = Py_None;
     if (!parse_kw<"OO|OO">(args, kwds,
-                           {"ns", "scope", "params_hash", "sources"}, &ns_arg,
-                           &scope_arg, &hash_arg, &sources_arg)) {
+                           {"ns", "scope", "params_hash", "sources"},
+                           &on.ns_arg, &on.scope_arg, &hash_arg, &sources_arg))
         return NULL;
-    }
     std::uint64_t params_hash = 0;
     if (hash_arg && !as_u64(hash_arg, params_hash)) return NULL;
-    Store *store = store_of(self);
-    if (!store) return NULL;
-    NsScope target;
-    if (!target.parse(ns_arg, scope_arg)) return NULL;
+    if (!on.bind(store_of(self))) return NULL;
     dstd::Vector<SourceStat> sources;
     if (!parse_sources(sources_arg, sources)) return NULL;
     dstd::Optional<Batch> batch;
     if (!run_blocking_r(
             [&] {
                 return dstd::Optional<Batch>(
-                    store->batch(*target.ns, target.scope, params_hash,
-                                 sources.empty() ? nullptr : &sources));
+                    on.handle->batch(*on.ns, on.scope, params_hash,
+                                     sources.empty() ? nullptr : &sources));
             },
             batch)) {
         return NULL;
@@ -365,7 +378,7 @@ PyObject *Store_batch(StoreObject *self, PyObject *args, PyObject *kwds) {
     auto *obj =
         reinterpret_cast<BatchObject *>(BatchType.tp_alloc(&BatchType, 0));
     if (!obj) return NULL;
-    new (&obj->store) dstd::Optional<Store>(*store);
+    new (&obj->store) dstd::Optional<Store>(*on.handle);
     new (&obj->batch) dstd::Optional<Batch>(std::move(batch));
     return reinterpret_cast<PyObject *>(obj);
 }
@@ -395,16 +408,10 @@ PyObject *Store_close(StoreObject *self, PyObject *) {
 }
 
 PyObject *Store_drop(StoreObject *self, PyObject *args, PyObject *kwds) {
-    PyObject *ns_arg = NULL;
-    PyObject *scope_arg = NULL;
-    if (!parse_kw<"OO">(args, kwds, {"ns", "scope"}, &ns_arg, &scope_arg)) {
+    NsScope<Store> on;
+    if (!parse_on<"OO">(on, self, store_of, args, kwds, {"ns", "scope"}))
         return NULL;
-    }
-    Store *store = store_of(self);
-    if (!store) return NULL;
-    NsScope target;
-    if (!target.parse(ns_arg, scope_arg)) return NULL;
-    if (!run_blocking([&] { check(store->drop(*target.ns, target.scope)); }))
+    if (!run_blocking([&] { check(on.handle->drop(*on.ns, on.scope)); }))
         return NULL;
     Py_RETURN_NONE;
 }
@@ -647,25 +654,16 @@ void Snapshot_dealloc(SnapshotObject *self) {
 }
 
 PyObject *Snapshot_get(SnapshotObject *self, PyObject *args, PyObject *kwds) {
-    PyObject *ns_arg = NULL;
-    PyObject *scope_arg = NULL;
+    NsScope<Snapshot> on;
     PyObject *key_arg = NULL;
-    if (!parse_kw<"OOO">(args, kwds, {"ns", "scope", "key"}, &ns_arg,
-                         &scope_arg, &key_arg)) {
+    if (!parse_on<"OOO">(on, self, snapshot_of, args, kwds,
+                         {"ns", "scope", "key"}, &key_arg))
         return NULL;
-    }
-    Snapshot *snapshot = snapshot_of(self);
-    if (!snapshot) return NULL;
-    NsScope target;
-    if (!target.parse(ns_arg, scope_arg)) return NULL;
     Bytes key;
     if (!key.acquire(key_arg)) return NULL;
     dstd::Optional<Value> found;
     if (!run_blocking_r(
-            [&] {
-                return take(
-                    snapshot->get(*target.ns, target.scope, key.view()));
-            },
+            [&] { return take(on.handle->get(*on.ns, on.scope, key.view())); },
             found)) {
         return NULL;
     }
@@ -675,17 +673,11 @@ PyObject *Snapshot_get(SnapshotObject *self, PyObject *args, PyObject *kwds) {
 
 PyObject *Snapshot_multi_get(SnapshotObject *self, PyObject *args,
                              PyObject *kwds) {
-    PyObject *ns_arg = NULL;
-    PyObject *scope_arg = NULL;
+    NsScope<Snapshot> on;
     PyObject *keys_arg = NULL;
-    if (!parse_kw<"OOO">(args, kwds, {"ns", "scope", "keys"}, &ns_arg,
-                         &scope_arg, &keys_arg)) {
+    if (!parse_on<"OOO">(on, self, snapshot_of, args, kwds,
+                         {"ns", "scope", "keys"}, &keys_arg))
         return NULL;
-    }
-    Snapshot *snapshot = snapshot_of(self);
-    if (!snapshot) return NULL;
-    NsScope target;
-    if (!target.parse(ns_arg, scope_arg)) return NULL;
     dstd::Vector<Bytes> held;
     if (!parse_seq<Bytes>(keys_arg, "keys must be a sequence of bytes-like",
                           held, [](PyObject *item, dstd::Vector<Bytes> &o) {
@@ -702,9 +694,9 @@ PyObject *Snapshot_multi_get(SnapshotObject *self, PyObject *args,
     if (!run_blocking_r(
             [&] {
                 return take(
-                    snapshot->multi_get(*target.ns, target.scope,
-                                        dstd::Span<const dstd::ByteView>(
-                                            views.data(), views.size())));
+                    on.handle->multi_get(*on.ns, on.scope,
+                                         dstd::Span<const dstd::ByteView>(
+                                             views.data(), views.size())));
             },
             found)) {
         return NULL;
@@ -729,24 +721,18 @@ PyObject *Snapshot_multi_get(SnapshotObject *self, PyObject *args,
 }
 
 PyObject *Snapshot_scan(SnapshotObject *self, PyObject *args, PyObject *kwds) {
-    PyObject *ns_arg = NULL;
-    PyObject *scope_arg = NULL;
+    NsScope<Snapshot> on;
     PyObject *prefix_arg = NULL;
-    if (!parse_kw<"OO|O">(args, kwds, {"ns", "scope", "prefix"}, &ns_arg,
-                          &scope_arg, &prefix_arg)) {
+    if (!parse_on<"OO|O">(on, self, snapshot_of, args, kwds,
+                          {"ns", "scope", "prefix"}, &prefix_arg))
         return NULL;
-    }
-    Snapshot *snapshot = snapshot_of(self);
-    if (!snapshot) return NULL;
-    NsScope target;
-    if (!target.parse(ns_arg, scope_arg)) return NULL;
     Bytes prefix;
     if (prefix_arg && !prefix.acquire(prefix_arg)) return NULL;
     dstd::Optional<Cursor> cursor;
     if (!run_blocking_r(
             [&] {
                 return dstd::Optional<Cursor>(
-                    snapshot->scan(*target.ns, target.scope, prefix.view()));
+                    on.handle->scan(*on.ns, on.scope, prefix.view()));
             },
             cursor)) {
         return NULL;
@@ -762,19 +748,12 @@ PyObject *Snapshot_scan(SnapshotObject *self, PyObject *args, PyObject *kwds) {
 
 PyObject *Snapshot_copy_info(SnapshotObject *self, PyObject *args,
                              PyObject *kwds) {
-    PyObject *ns_arg = NULL;
-    PyObject *scope_arg = NULL;
-    if (!parse_kw<"OO">(args, kwds, {"ns", "scope"}, &ns_arg, &scope_arg)) {
+    NsScope<Snapshot> on;
+    if (!parse_on<"OO">(on, self, snapshot_of, args, kwds, {"ns", "scope"}))
         return NULL;
-    }
-    Snapshot *snapshot = snapshot_of(self);
-    if (!snapshot) return NULL;
-    NsScope target;
-    if (!target.parse(ns_arg, scope_arg)) return NULL;
     CopyInfo info;
-    if (!run_blocking_r(
-            [&] { return snapshot->copy_info(*target.ns, target.scope); },
-            info)) {
+    if (!run_blocking_r([&] { return on.handle->copy_info(*on.ns, on.scope); },
+                        info)) {
         return NULL;
     }
     PyObject *sources =

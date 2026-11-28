@@ -27,16 +27,8 @@ PyObject* Accessor_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
     else if (!parse_kw<"O">(args, kwds, {"series"}, &series))
         return nullptr;
     if (!as_native<Series>(series)) return nullptr;
-    auto* self = reinterpret_cast<AccessorObject*>(type->tp_alloc(type, 0));
-    if (!self) return nullptr;
-    Py_INCREF(series);
-    self->series = series;
-    return reinterpret_cast<PyObject*>(self);
+    return holder_new<AccessorObject>(type, series);
 }
-
-PyGetSetDef Accessor_getset[] = {{"_s", holder_series<AccessorObject>, nullptr,
-                                  "The Series this accessor reads.", nullptr},
-                                 {nullptr, nullptr, nullptr, nullptr, nullptr}};
 
 #undef API_PICK_Series
 #undef API_PICK_Str
@@ -80,7 +72,6 @@ void make_type(PyTypeObject& t, const char* name, const char* doc,
     fill_holder_type<AccessorObject>(t, name, doc, methods,
                                      Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE);
     t.tp_new = Accessor_new;
-    t.tp_getset = Accessor_getset;
 }
 
 }  // namespace

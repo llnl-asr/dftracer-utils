@@ -10,4 +10,9 @@
 #define DFTRACER_UTILS_PYCFUNCTION(...) \
     (reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(__VA_ARGS__)))
 
+#define DFTRACER_UTILS_PY_OP_METHOD(NAME, KERNEL, KIND) \
+    PyObject* NAME(PyObject* self, PyObject* other) {   \
+        return KERNEL(self, other, KIND);               \
+    }
+
 #endif  // DFTRACER_UTILS_PYTHON_CORE_METHOD_H

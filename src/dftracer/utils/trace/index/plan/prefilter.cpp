@@ -242,20 +242,16 @@ const PrefilterKernel* jcc_kernel() {
 
 }  // namespace
 
-const PrefilterKernel& resolve_prefilter_kernel(common::JccKernels request,
-                                                bool cpu_affected) {
-    return common::resolve_jcc_variant(request, cpu_affected, &plain::kernel,
-                                       &jcc_kernel, "prefilter kernel");
+const common::JccBuilds<PrefilterKernel>& prefilter_kernel_builds() {
+    static constexpr common::JccBuilds<PrefilterKernel> BUILDS{
+        &plain::kernel, &jcc_kernel, "prefilter kernel"};
+    return BUILDS;
 }
 
 const PrefilterKernel& prefilter_kernel() {
-    static const PrefilterKernel& chosen = resolve_prefilter_kernel(
-        common::jcc_kernels_request(), common::cpu_has_jcc_erratum());
+    static const PrefilterKernel& chosen =
+        common::resolve_process_jcc_variant(prefilter_kernel_builds());
     return chosen;
-}
-
-const PrefilterKernel* prefilter_kernel_variant(common::JccKernels kind) {
-    return common::jcc_variant(kind, &plain::kernel, &jcc_kernel);
 }
 
 Prefilter::Prefilter() : kernel_(&prefilter_kernel()) {}

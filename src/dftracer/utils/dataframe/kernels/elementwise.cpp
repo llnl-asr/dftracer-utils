@@ -303,30 +303,19 @@ void GuardedF64Impl(double* p, std::size_t n) {
 void ExpF64Impl(double* p, std::size_t n) { GuardedF64Impl<ExpOp>(p, n); }
 void LogF64Impl(double* p, std::size_t n) { GuardedF64Impl<LogOp>(p, n); }
 
-void AbsKernel(std::int32_t type, const void* a, void* out, std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), AbsImpl, a, out,
-                                    n)
-}
-void CeilKernel(std::int32_t type, const void* a, void* out, std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), CeilImpl, a, out,
-                                    n)
-}
-void FloorKernel(std::int32_t type, const void* a, void* out, std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), FloorImpl, a,
-                                    out, n)
-}
-void TruncKernel(std::int32_t type, const void* a, void* out, std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), TruncImpl, a,
-                                    out, n)
-}
-void SignKernel(std::int32_t type, const void* a, void* out, std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), SignImpl, a, out,
-                                    n)
-}
-void NegateKernel(std::int32_t type, const void* a, void* out, std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), NegateImpl, a,
-                                    out, n)
-}
+// One dispatch per kernel: the run-time type picks the T at compile time.
+#define DFTRACER_UTILS_NUMERIC_KERNEL(name, impl)                           \
+    void name(std::int32_t type, const void* a, void* out, std::size_t n) { \
+        DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), impl, a, \
+                                        out, n)                             \
+    }
+
+DFTRACER_UTILS_NUMERIC_KERNEL(AbsKernel, AbsImpl)
+DFTRACER_UTILS_NUMERIC_KERNEL(CeilKernel, CeilImpl)
+DFTRACER_UTILS_NUMERIC_KERNEL(FloorKernel, FloorImpl)
+DFTRACER_UTILS_NUMERIC_KERNEL(TruncKernel, TruncImpl)
+DFTRACER_UTILS_NUMERIC_KERNEL(SignKernel, SignImpl)
+DFTRACER_UTILS_NUMERIC_KERNEL(NegateKernel, NegateImpl)
 void SqrtKernel(double* p, std::size_t n) { SqrtF64Impl(p, n); }
 void ExpKernel(double* p, std::size_t n) { ExpF64Impl(p, n); }
 void LogKernel(double* p, std::size_t n) { LogF64Impl(p, n); }
@@ -410,74 +399,68 @@ HWY_INLINE V inclusive_scan(D d, V v, OpF op, V id) {
 // target.
 constexpr std::size_t SCAN_SIMD_MIN_LANES = 8;
 
+// The typed buffers and the scan vector that both in-vector scans below share.
+// The force is capped to 128 bits: ShiftLeftLanes is a per-128-bit-block shift
+// on x86, so a wider in-vector scan is silently wrong on AVX2 and fails to
+// compile on AVX-512 (ShiftLeftBytes asserts kBytes <= 16). The per-chunk carry
+// loops stitch the 128-bit chunks together.
 template <class T>
-void CumSumImpl(const void* av, void* ov, std::size_t n) {
-    const T* in = static_cast<const T*>(av);
-    T* out = static_cast<T*>(ov);
-    // Cap the scan vector to 128 bits: ShiftLeftLanes is a per-128-bit-block
-    // shift on x86, so a wider in-vector scan is silently wrong on AVX2 and
-    // fails to compile on AVX-512 (ShiftLeftBytes asserts kBytes <= 16). The
-    // per-chunk carry loop below stitches the 128-bit chunks together.
-    const hwy::HWY_NAMESPACE::CappedTag<T, 16 / sizeof(T)> d;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-    if (lanes < SCAN_SIMD_MIN_LANES) {
-        T carry = T{0};
-        for (std::size_t i = 0; i < n; ++i)
-            out[i] = carry = static_cast<T>(carry + in[i]);
-        return;
-    }
-    const auto add = [](auto a, auto b) {
-        return hwy::HWY_NAMESPACE::Add(a, b);
-    };
-    const auto vid = hwy::HWY_NAMESPACE::Zero(d);
-    T carry = T{0};
-    std::size_t i = 0;
-    for (; i + lanes <= n; i += lanes) {
-        auto v =
-            inclusive_scan(d, hwy::HWY_NAMESPACE::LoadU(d, in + i), add, vid);
-        v = hwy::HWY_NAMESPACE::Add(v, hwy::HWY_NAMESPACE::Set(d, carry));
-        hwy::HWY_NAMESPACE::StoreU(v, d, out + i);
-        carry = hwy::HWY_NAMESPACE::ExtractLane(v, lanes - 1);
-    }
-    for (; i < n; ++i) out[i] = carry = static_cast<T>(carry + in[i]);
-}
+struct ScanView {
+    const T* in;
+    T* out;
+    hwy::HWY_NAMESPACE::CappedTag<T, 16 / sizeof(T)> d;
+    std::size_t lanes;
+    ScanView(const void* av, void* ov)
+        : in(static_cast<const T*>(av)),
+          out(static_cast<T*>(ov)),
+          lanes(hwy::HWY_NAMESPACE::Lanes(d)) {}
+};
 
-template <class T>
-void CumProdImpl(const void* av, void* ov, std::size_t n) {
-    const T* in = static_cast<const T*>(av);
-    T* out = static_cast<T*>(ov);
-    // 128-bit cap: see CumSumImpl (ShiftLeftLanes is per-128-bit-block).
-    const hwy::HWY_NAMESPACE::CappedTag<T, 16 / sizeof(T)> d;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
+// The typed buffers and the scan vector, which both in-vector scans below take
+// from ScanView the same way.
+#define DFTRACER_UTILS_SCAN_PROLOGUE() \
+    const ScanView<T> s(av, ov);       \
+    const auto& d = s.d;               \
+    const std::size_t lanes = s.lanes; \
+    const T* in = s.in;                \
+    T* out = s.out
+
+// The in-vector scan of a running sum (`IsProduct` false) or product, which
+// differ only in the operator and its identity: Add/Zero against Mul/Set(1).
+template <class T, bool IsProduct>
+void CumScanImpl(const void* av, void* ov, std::size_t n) {
+    DFTRACER_UTILS_SCAN_PROLOGUE();
+    const T one = IsProduct ? T{1} : T{0};
+    const auto op = [](auto a, auto b) {
+        return IsProduct ? hwy::HWY_NAMESPACE::Mul(a, b)
+                         : hwy::HWY_NAMESPACE::Add(a, b);
+    };
     if (lanes < SCAN_SIMD_MIN_LANES) {
-        T carry = T{1};
+        T carry = one;
         for (std::size_t i = 0; i < n; ++i)
-            out[i] = carry = static_cast<T>(carry * in[i]);
+            out[i] = carry = IsProduct ? static_cast<T>(carry * in[i])
+                                       : static_cast<T>(carry + in[i]);
         return;
     }
-    const auto mul = [](auto a, auto b) {
-        return hwy::HWY_NAMESPACE::Mul(a, b);
-    };
-    const auto vid = hwy::HWY_NAMESPACE::Set(d, T{1});
-    T carry = T{1};
+    const auto vid = IsProduct ? hwy::HWY_NAMESPACE::Set(d, T{1})
+                               : hwy::HWY_NAMESPACE::Zero(d);
+    T carry = one;
     std::size_t i = 0;
     for (; i + lanes <= n; i += lanes) {
         auto v =
-            inclusive_scan(d, hwy::HWY_NAMESPACE::LoadU(d, in + i), mul, vid);
-        v = hwy::HWY_NAMESPACE::Mul(v, hwy::HWY_NAMESPACE::Set(d, carry));
+            inclusive_scan(d, hwy::HWY_NAMESPACE::LoadU(d, in + i), op, vid);
+        v = op(v, hwy::HWY_NAMESPACE::Set(d, carry));
         hwy::HWY_NAMESPACE::StoreU(v, d, out + i);
         carry = hwy::HWY_NAMESPACE::ExtractLane(v, lanes - 1);
     }
-    for (; i < n; ++i) out[i] = carry = static_cast<T>(carry * in[i]);
+    for (; i < n; ++i)
+        out[i] = carry = IsProduct ? static_cast<T>(carry * in[i])
+                                   : static_cast<T>(carry + in[i]);
 }
 
 template <class T, bool IsMax>
 void CumExtremeImpl(const void* av, void* ov, std::size_t n) {
-    const T* in = static_cast<const T*>(av);
-    T* out = static_cast<T*>(ov);
-    // 128-bit cap: see CumSumImpl (ShiftLeftLanes is per-128-bit-block).
-    const hwy::HWY_NAMESPACE::CappedTag<T, 16 / sizeof(T)> d;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
+    DFTRACER_UTILS_SCAN_PROLOGUE();
     const T ident = IsMax ? std::numeric_limits<T>::lowest()
                           : std::numeric_limits<T>::max();
     if (lanes < SCAN_SIMD_MIN_LANES) {
@@ -544,24 +527,29 @@ void CumParallel(const void* av, void* ov, std::size_t n, T ident, Chunk chunk,
         combine);
 }
 
+// Two-pass parallel sum or product: each chunk is scanned on its own by
+// CumScanImpl and its running total is carried into the next, so a long
+// column still uses every core.
+template <class T, bool IsProduct>
+void CumScanParallel(const void* av, void* ov, std::size_t n) {
+    CumParallel<T>(
+        av, ov, n, IsProduct ? T{1} : T{0},
+        [](const T* in, T* out, std::size_t len) {
+            CumScanImpl<T, IsProduct>(in, out, len);
+        },
+        [](T a, T b) {
+            return IsProduct ? static_cast<T>(a * b) : static_cast<T>(a + b);
+        });
+}
+
 template <class T>
 void CumSumParallel(const void* av, void* ov, std::size_t n) {
-    CumParallel<T>(
-        av, ov, n, T{0},
-        [](const T* in, T* out, std::size_t len) {
-            CumSumImpl<T>(in, out, len);
-        },
-        [](T a, T b) { return static_cast<T>(a + b); });
+    CumScanParallel<T, false>(av, ov, n);
 }
 
 template <class T>
 void CumProdParallel(const void* av, void* ov, std::size_t n) {
-    CumParallel<T>(
-        av, ov, n, T{1},
-        [](const T* in, T* out, std::size_t len) {
-            CumProdImpl<T>(in, out, len);
-        },
-        [](T a, T b) { return static_cast<T>(a * b); });
+    CumScanParallel<T, true>(av, ov, n);
 }
 
 template <class T, bool IsMax>
@@ -584,22 +572,12 @@ void CumMinParallel(const void* av, void* ov, std::size_t n) {
     CumExtremeParallel<T, false>(av, ov, n);
 }
 
-void CumSumKernel(std::int32_t type, const void* a, void* out, std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), CumSumParallel,
-                                    a, out, n)
-}
-void CumProdKernel(std::int32_t type, const void* a, void* out, std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), CumProdParallel,
-                                    a, out, n)
-}
-void CumMaxKernel(std::int32_t type, const void* a, void* out, std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), CumMaxParallel,
-                                    a, out, n)
-}
-void CumMinKernel(std::int32_t type, const void* a, void* out, std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), CumMinParallel,
-                                    a, out, n)
-}
+DFTRACER_UTILS_NUMERIC_KERNEL(CumSumKernel, CumSumParallel)
+DFTRACER_UTILS_NUMERIC_KERNEL(CumProdKernel, CumProdParallel)
+DFTRACER_UTILS_NUMERIC_KERNEL(CumMaxKernel, CumMaxParallel)
+DFTRACER_UTILS_NUMERIC_KERNEL(CumMinKernel, CumMinParallel)
+#undef DFTRACER_UTILS_NUMERIC_KERNEL
+#undef DFTRACER_UTILS_SCAN_PROLOGUE
 
 void FillKernel(std::int32_t type, const void* a, const std::uint8_t* valid,
                 dftu_scalar s, void* out, std::size_t n) {
@@ -948,87 +926,36 @@ dftu_series* dftu_series_clip(const dftu_series* a, dftu_scalar lo,
     return out;
 }
 
-dftu_series* dftu_series_round(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_round);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_round(flat_a));
+// round, ceil, floor, trunc, sign and negate keep the type and differ only in
+// the kernel and whether Bool is a valid input.
+#define DFTRACER_UTILS_FLAT_UNARY_ENTRY(entry, kernel, NOT_BOOL)     \
+    dftu_series* entry(const dftu_series* a) {                       \
+        DFTU_DICTIONARY_ELEMENTWISE(a, entry);                       \
+        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                 \
+                                                                     \
+        using namespace dftracer::utils::dataframe;                  \
+        if (a->encoding != Encoding::Flat || !is_numeric(a->type) || \
+            (NOT_BOOL && a->type == TypeId::Bool))                   \
+            return nullptr;                                          \
+        dftu_series* out = alloc_like(a, true);                      \
+        HWY_DYNAMIC_DISPATCH(kernel)                                 \
+        (static_cast<std::int32_t>(a->type), a->data.data(),         \
+         writable(out->data), static_cast<std::size_t>(a->length));  \
+        return out;                                                  \
+    }
 
-    using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type)) return nullptr;
-    dftu_series* out = alloc_like(a, true);
-    HWY_DYNAMIC_DISPATCH(RoundKernel)
-    (static_cast<std::int32_t>(a->type), a->data.data(), writable(out->data),
-     static_cast<std::size_t>(a->length));
-    return out;
-}
+DFTRACER_UTILS_FLAT_UNARY_ENTRY(dftu_series_round, RoundKernel, false)
 
-dftu_series* dftu_series_ceil(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_ceil);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_ceil(flat_a));
+DFTRACER_UTILS_FLAT_UNARY_ENTRY(dftu_series_ceil, CeilKernel, false)
 
-    using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type)) return nullptr;
-    dftu_series* out = alloc_like(a, true);
-    HWY_DYNAMIC_DISPATCH(CeilKernel)
-    (static_cast<std::int32_t>(a->type), a->data.data(), writable(out->data),
-     static_cast<std::size_t>(a->length));
-    return out;
-}
+DFTRACER_UTILS_FLAT_UNARY_ENTRY(dftu_series_floor, FloorKernel, false)
 
-dftu_series* dftu_series_floor(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_floor);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_floor(flat_a));
+DFTRACER_UTILS_FLAT_UNARY_ENTRY(dftu_series_trunc, TruncKernel, false)
 
-    using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type)) return nullptr;
-    dftu_series* out = alloc_like(a, true);
-    HWY_DYNAMIC_DISPATCH(FloorKernel)
-    (static_cast<std::int32_t>(a->type), a->data.data(), writable(out->data),
-     static_cast<std::size_t>(a->length));
-    return out;
-}
+DFTRACER_UTILS_FLAT_UNARY_ENTRY(dftu_series_sign, SignKernel, true)
 
-dftu_series* dftu_series_trunc(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_trunc);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_trunc(flat_a));
-
-    using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type)) return nullptr;
-    dftu_series* out = alloc_like(a, true);
-    HWY_DYNAMIC_DISPATCH(TruncKernel)
-    (static_cast<std::int32_t>(a->type), a->data.data(), writable(out->data),
-     static_cast<std::size_t>(a->length));
-    return out;
-}
-
-dftu_series* dftu_series_sign(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_sign);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_sign(flat_a));
-
-    using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
-        a->type == TypeId::Bool)
-        return nullptr;
-    dftu_series* out = alloc_like(a, true);
-    HWY_DYNAMIC_DISPATCH(SignKernel)
-    (static_cast<std::int32_t>(a->type), a->data.data(), writable(out->data),
-     static_cast<std::size_t>(a->length));
-    return out;
-}
-
-dftu_series* dftu_series_negate(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_negate);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_negate(flat_a));
-
-    using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
-        a->type == TypeId::Bool)
-        return nullptr;
-    dftu_series* out = alloc_like(a, true);
-    HWY_DYNAMIC_DISPATCH(NegateKernel)
-    (static_cast<std::int32_t>(a->type), a->data.data(), writable(out->data),
-     static_cast<std::size_t>(a->length));
-    return out;
-}
+DFTRACER_UTILS_FLAT_UNARY_ENTRY(dftu_series_negate, NegateKernel, true)
+#undef DFTRACER_UTILS_FLAT_UNARY_ENTRY
 
 dftu_series* dftu_series_fillna(const dftu_series* a, dftu_scalar fill) {
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_fillna(flat_a, fill));
@@ -1056,82 +983,36 @@ dftu_series* dftu_series_fillna(const dftu_series* a, dftu_scalar fill) {
 }
 
 // The running scans skip a null and keep the row null (pandas / polars): the
-// input's validity is the output's.
-dftu_series* dftu_series_cumsum(const dftu_series* a) {
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_cumsum(flat_a));
-
-    using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
-        a->type == TypeId::Bool)
-        return nullptr;
-    dftu_series* out = alloc_like(a, true);
-    if (!a->validity.block()) {
-        HWY_DYNAMIC_DISPATCH(CumSumKernel)
-        (static_cast<std::int32_t>(a->type), a->data.data(),
-         writable(out->data), static_cast<std::size_t>(a->length));
-    } else {
-        DFTRACER_UTILS_NUMERIC_DISPATCH(a->type, cumsum_one, *a,
-                                        writable(out->data))
+// input's validity is the output's. A dense column takes the SIMD scan and a
+// column with nulls the scalar one, which stamps the same validity bits.
+#define DFTRACER_UTILS_CUM_SCAN_ENTRY(entry, kernel, one)               \
+    dftu_series* entry(const dftu_series* a) {                          \
+        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                    \
+                                                                        \
+        using namespace dftracer::utils::dataframe;                     \
+        if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||    \
+            a->type == TypeId::Bool)                                    \
+            return nullptr;                                             \
+        dftu_series* out = alloc_like(a, true);                         \
+        if (!a->validity.block()) {                                     \
+            HWY_DYNAMIC_DISPATCH(kernel)                                \
+            (static_cast<std::int32_t>(a->type), a->data.data(),        \
+             writable(out->data), static_cast<std::size_t>(a->length)); \
+        } else {                                                        \
+            DFTRACER_UTILS_NUMERIC_DISPATCH(a->type, one, *a,           \
+                                            writable(out->data))        \
+        }                                                               \
+        return out;                                                     \
     }
-    return out;
-}
 
-dftu_series* dftu_series_cummax(const dftu_series* a) {
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_cummax(flat_a));
+DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cumsum, CumSumKernel, cumsum_one)
 
-    using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
-        a->type == TypeId::Bool)
-        return nullptr;
-    dftu_series* out = alloc_like(a, true);
-    if (!a->validity.block()) {
-        HWY_DYNAMIC_DISPATCH(CumMaxKernel)
-        (static_cast<std::int32_t>(a->type), a->data.data(),
-         writable(out->data), static_cast<std::size_t>(a->length));
-    } else {
-        DFTRACER_UTILS_NUMERIC_DISPATCH(a->type, cummax_one, *a,
-                                        writable(out->data))
-    }
-    return out;
-}
+DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cummax, CumMaxKernel, cummax_one)
 
-dftu_series* dftu_series_cummin(const dftu_series* a) {
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_cummin(flat_a));
+DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cummin, CumMinKernel, cummin_one)
 
-    using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
-        a->type == TypeId::Bool)
-        return nullptr;
-    dftu_series* out = alloc_like(a, true);
-    if (!a->validity.block()) {
-        HWY_DYNAMIC_DISPATCH(CumMinKernel)
-        (static_cast<std::int32_t>(a->type), a->data.data(),
-         writable(out->data), static_cast<std::size_t>(a->length));
-    } else {
-        DFTRACER_UTILS_NUMERIC_DISPATCH(a->type, cummin_one, *a,
-                                        writable(out->data))
-    }
-    return out;
-}
-
-dftu_series* dftu_series_cum_prod(const dftu_series* a) {
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_cum_prod(flat_a));
-
-    using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
-        a->type == TypeId::Bool)
-        return nullptr;
-    dftu_series* out = alloc_like(a, true);
-    if (!a->validity.block()) {
-        HWY_DYNAMIC_DISPATCH(CumProdKernel)
-        (static_cast<std::int32_t>(a->type), a->data.data(),
-         writable(out->data), static_cast<std::size_t>(a->length));
-    } else {
-        DFTRACER_UTILS_NUMERIC_DISPATCH(a->type, cumprod_one, *a,
-                                        writable(out->data))
-    }
-    return out;
-}
+DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cum_prod, CumProdKernel, cumprod_one)
+#undef DFTRACER_UTILS_CUM_SCAN_ENTRY
 
 constexpr std::int64_t CUM_ONE_SCAN_GRAIN = 1 << 20;
 
@@ -1228,70 +1109,48 @@ static dftu_series* widen_numeric_f64(const dftu_series* a) {
     return widen_to_f64(a);
 }
 
-dftu_series* dftu_series_sqrt(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_sqrt);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_sqrt(flat_a));
+// sqrt, exp and log widen to a Float64 buffer and run their kernel on it in
+// place, so one body spells all three.
+#define DFTRACER_UTILS_F64_KERNEL_ENTRY(entry, kernel)   \
+    dftu_series* entry(const dftu_series* a) {           \
+        DFTU_DICTIONARY_ELEMENTWISE(a, entry);           \
+        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));     \
+                                                         \
+        using namespace dftracer::utils::dataframe;      \
+        dftu_series* out = widen_numeric_f64(a);         \
+        if (!out) return nullptr;                        \
+        HWY_DYNAMIC_DISPATCH(kernel)                     \
+        (reinterpret_cast<double*>(writable(out->data)), \
+         static_cast<std::size_t>(a->length));           \
+        return out;                                      \
+    }
 
-    using namespace dftracer::utils::dataframe;
-    dftu_series* out = widen_numeric_f64(a);
-    if (!out) return nullptr;
-    HWY_DYNAMIC_DISPATCH(SqrtKernel)
-    (reinterpret_cast<double*>(writable(out->data)),
-     static_cast<std::size_t>(a->length));
-    return out;
-}
+DFTRACER_UTILS_F64_KERNEL_ENTRY(dftu_series_sqrt, SqrtKernel)
 
-dftu_series* dftu_series_exp(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_exp);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_exp(flat_a));
+DFTRACER_UTILS_F64_KERNEL_ENTRY(dftu_series_exp, ExpKernel)
 
-    using namespace dftracer::utils::dataframe;
-    dftu_series* out = widen_numeric_f64(a);
-    if (!out) return nullptr;
-    HWY_DYNAMIC_DISPATCH(ExpKernel)
-    (reinterpret_cast<double*>(writable(out->data)),
-     static_cast<std::size_t>(a->length));
-    return out;
-}
-
-dftu_series* dftu_series_log(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_log);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_log(flat_a));
-
-    using namespace dftracer::utils::dataframe;
-    dftu_series* out = widen_numeric_f64(a);
-    if (!out) return nullptr;
-    HWY_DYNAMIC_DISPATCH(LogKernel)
-    (reinterpret_cast<double*>(writable(out->data)),
-     static_cast<std::size_t>(a->length));
-    return out;
-}
+DFTRACER_UTILS_F64_KERNEL_ENTRY(dftu_series_log, LogKernel)
+#undef DFTRACER_UTILS_F64_KERNEL_ENTRY
 
 // log1p and expm1 stay precise for a tiny x, where log(1 + x) and exp(x) - 1
 // lose every digit; libm gives them, one value at a time.
-dftu_series* dftu_series_log1p(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_log1p);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_log1p(flat_a));
+#define DFTRACER_UTILS_F64_SCALAR_ENTRY(entry, fn)                    \
+    dftu_series* entry(const dftu_series* a) {                        \
+        DFTU_DICTIONARY_ELEMENTWISE(a, entry);                        \
+        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                  \
+                                                                      \
+        using namespace dftracer::utils::dataframe;                   \
+        dftu_series* out = widen_numeric_f64(a);                      \
+        if (!out) return nullptr;                                     \
+        double* p = reinterpret_cast<double*>(writable(out->data));   \
+        for (std::int64_t i = 0; i < a->length; ++i) p[i] = fn(p[i]); \
+        return out;                                                   \
+    }
 
-    using namespace dftracer::utils::dataframe;
-    dftu_series* out = widen_numeric_f64(a);
-    if (!out) return nullptr;
-    double* p = reinterpret_cast<double*>(writable(out->data));
-    for (std::int64_t i = 0; i < a->length; ++i) p[i] = std::log1p(p[i]);
-    return out;
-}
+DFTRACER_UTILS_F64_SCALAR_ENTRY(dftu_series_log1p, std::log1p)
 
-dftu_series* dftu_series_expm1(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_expm1);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_expm1(flat_a));
-
-    using namespace dftracer::utils::dataframe;
-    dftu_series* out = widen_numeric_f64(a);
-    if (!out) return nullptr;
-    double* p = reinterpret_cast<double*>(writable(out->data));
-    for (std::int64_t i = 0; i < a->length; ++i) p[i] = std::expm1(p[i]);
-    return out;
-}
+DFTRACER_UTILS_F64_SCALAR_ENTRY(dftu_series_expm1, std::expm1)
+#undef DFTRACER_UTILS_F64_SCALAR_ENTRY
 
 namespace {
 
@@ -1323,108 +1182,38 @@ dftu_series* math_unary(const dftu_series* a, F f) {
 
 }  // namespace
 
-dftu_series* dftu_series_sin(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_sin);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_sin(flat_a));
-    return math_unary(a, [](auto x) { return std::sin(x); });
-}
+// The libm unary ops differ only in the call they make on each value.
+#define DFTRACER_UTILS_MATH_UNARY(entry, expr)             \
+    dftu_series* entry(const dftu_series* a) {             \
+        DFTU_DICTIONARY_ELEMENTWISE(a, entry);             \
+        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));       \
+        return math_unary(a, [](auto x) { return expr; }); \
+    }
 
-dftu_series* dftu_series_cos(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_cos);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_cos(flat_a));
-    return math_unary(a, [](auto x) { return std::cos(x); });
-}
+// The ones whose body is `std::<fn>(x)`, the C name spelled as in the API.
+#define DFTRACER_UTILS_MATH_STD(c_name, fn) \
+    DFTRACER_UTILS_MATH_UNARY(dftu_series_##c_name, std::fn(x))
 
-dftu_series* dftu_series_tan(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_tan);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_tan(flat_a));
-    return math_unary(a, [](auto x) { return std::tan(x); });
-}
-
-dftu_series* dftu_series_cot(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_cot);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_cot(flat_a));
-    return math_unary(
-        a, [](auto x) { return static_cast<decltype(x)>(1) / std::tan(x); });
-}
-
-dftu_series* dftu_series_arcsin(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_arcsin);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_arcsin(flat_a));
-    return math_unary(a, [](auto x) { return std::asin(x); });
-}
-
-dftu_series* dftu_series_arccos(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_arccos);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_arccos(flat_a));
-    return math_unary(a, [](auto x) { return std::acos(x); });
-}
-
-dftu_series* dftu_series_arctan(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_arctan);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_arctan(flat_a));
-    return math_unary(a, [](auto x) { return std::atan(x); });
-}
-
-dftu_series* dftu_series_sinh(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_sinh);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_sinh(flat_a));
-    return math_unary(a, [](auto x) { return std::sinh(x); });
-}
-
-dftu_series* dftu_series_cosh(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_cosh);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_cosh(flat_a));
-    return math_unary(a, [](auto x) { return std::cosh(x); });
-}
-
-dftu_series* dftu_series_tanh(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_tanh);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_tanh(flat_a));
-    return math_unary(a, [](auto x) { return std::tanh(x); });
-}
-
-dftu_series* dftu_series_arcsinh(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_arcsinh);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_arcsinh(flat_a));
-    return math_unary(a, [](auto x) { return std::asinh(x); });
-}
-
-dftu_series* dftu_series_arccosh(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_arccosh);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_arccosh(flat_a));
-    return math_unary(a, [](auto x) { return std::acosh(x); });
-}
-
-dftu_series* dftu_series_arctanh(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_arctanh);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_arctanh(flat_a));
-    return math_unary(a, [](auto x) { return std::atanh(x); });
-}
-
-dftu_series* dftu_series_cbrt(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_cbrt);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_cbrt(flat_a));
-    return math_unary(a, [](auto x) { return std::cbrt(x); });
-}
-
-dftu_series* dftu_series_log10(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_log10);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_log10(flat_a));
-    return math_unary(a, [](auto x) { return std::log10(x); });
-}
-
-dftu_series* dftu_series_erf(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_erf);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_erf(flat_a));
-    return math_unary(a, [](auto x) { return std::erf(x); });
-}
-
-dftu_series* dftu_series_erfc(const dftu_series* a) {
-    DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_erfc);
-    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_erfc(flat_a));
-    return math_unary(a, [](auto x) { return std::erfc(x); });
-}
+DFTRACER_UTILS_MATH_STD(sin, sin)
+DFTRACER_UTILS_MATH_STD(cos, cos)
+DFTRACER_UTILS_MATH_STD(tan, tan)
+DFTRACER_UTILS_MATH_STD(arcsin, asin)
+DFTRACER_UTILS_MATH_STD(arccos, acos)
+DFTRACER_UTILS_MATH_STD(arctan, atan)
+DFTRACER_UTILS_MATH_STD(sinh, sinh)
+DFTRACER_UTILS_MATH_STD(cosh, cosh)
+DFTRACER_UTILS_MATH_STD(tanh, tanh)
+DFTRACER_UTILS_MATH_STD(arcsinh, asinh)
+DFTRACER_UTILS_MATH_STD(arccosh, acosh)
+DFTRACER_UTILS_MATH_STD(arctanh, atanh)
+DFTRACER_UTILS_MATH_STD(cbrt, cbrt)
+DFTRACER_UTILS_MATH_STD(log10, log10)
+DFTRACER_UTILS_MATH_STD(erf, erf)
+DFTRACER_UTILS_MATH_STD(erfc, erfc)
+DFTRACER_UTILS_MATH_UNARY(dftu_series_cot,
+                          static_cast<decltype(x)>(1) / std::tan(x))
+#undef DFTRACER_UTILS_MATH_STD
+#undef DFTRACER_UTILS_MATH_UNARY
 
 namespace {
 

@@ -704,8 +704,8 @@ constexpr std::size_t PAGE_BYTES = 4096;
 
 struct RingCase {
     IoOp op;
-    dstd::String from;
-    dstd::String to;
+    dstd::Path from;
+    dstd::Path to;
     runtime::io::Statx out{};
     alignas(4) std::uint32_t word = 0;
     int fds[2] = {-1, -1};
@@ -882,8 +882,8 @@ dstd::UniquePtr<runtime::io::IoBackend> make_sq_polled(void* context) {
 
 // Sleeps past the idle time each round, so the kernel thread must be woken.
 coro::CoroTask<int> run_after_idle(const TempDir& dir, int rounds) {
-    const dstd::String file = dir.join("polled");
-    const dstd::String sub = dir.join("polled_dir");
+    const dstd::Path file = dir.join("polled");
+    const dstd::Path sub = dir.join("polled_dir");
     write_text(file, "polled");
     int good = 0;
     for (int i = 0; i < rounds; ++i) {
@@ -932,7 +932,7 @@ TEST_CASE("io op: a polled ring runs ops after its kernel thread sleeps") {
     TempDir dir;
     CHECK(dftu_utils_test::ok(rt.block_on(run_after_idle(dir, 5))) == 5);
     // More requests at once than the SQ holds, to reach the wait for SQ room.
-    const dstd::String file = dir.join("polled");
+    const dstd::Path file = dir.join("polled");
     const int fd = ::open(file.c_str(), O_RDONLY);
     REQUIRE(fd >= 0);
     std::atomic<int> good{0};
@@ -1519,8 +1519,8 @@ TEST_CASE("io op: waitid waits for a forked child and reads its status") {
 TEST_CASE("io op: statx matches stat, and a missing path gives -ENOENT") {
     on_each_backend([](Runtime& rt) {
         TempDir dir;
-        const dstd::String path = dir.join("file");
-        const dstd::String missing = dir.join("missing");
+        const dstd::Path path = dir.join("file");
+        const dstd::Path missing = dir.join("missing");
         write_text(path, "five!");
         REQUIRE(::chmod(path.c_str(), 0640) == 0);
         struct stat expected;
@@ -1754,9 +1754,9 @@ constexpr std::uint64_t RESOLVE_NO_SYMLINKS = 0x04;
 TEST_CASE("io op: openat2 opens a file, and its resolve flags refuse a link") {
     on_each_backend([](Runtime& rt) {
         TempDir dir;
-        const dstd::String path = dir.join("file");
-        const dstd::String link = dir.join("link");
-        const dstd::String missing = dir.join("missing");
+        const dstd::Path path = dir.join("file");
+        const dstd::Path link = dir.join("link");
+        const dstd::Path missing = dir.join("missing");
         write_text(path, "opened");
         REQUIRE(::symlink(path.c_str(), link.c_str()) == 0);
         runtime::io::OpenHow plain{};
@@ -1798,7 +1798,7 @@ TEST_CASE("io op: openat2 opens a file, and its resolve flags refuse a link") {
 TEST_CASE("io op: an extended attribute is set, read back and missing") {
     on_each_backend([](Runtime& rt) {
         TempDir dir(attribute_folder().c_str());
-        const dstd::String path = dir.join("file");
+        const dstd::Path path = dir.join("file");
         write_text(path, "x");
         const int fd = ::open(path.c_str(), O_RDWR);
         REQUIRE(fd >= 0);

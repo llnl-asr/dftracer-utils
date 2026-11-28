@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/kernels/string_ops.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/scalar_helpers.h>
 #include <dftracer/utils/python/frame/series_detail.h>
 
@@ -183,27 +184,13 @@ static PyObject* extra_op(PyObject* self, PyObject* args, ExtraOp op) {
     return extra_apply(self, other, op, reverse != 0);
 }
 
-PyObject* Series_add_scalar(PyObject* self, PyObject* v) {
-    return scalar_op(self, v, ScalarOp::Add);
-}
-PyObject* Series_sub_scalar(PyObject* self, PyObject* v) {
-    return scalar_op(self, v, ScalarOp::Sub);
-}
-PyObject* Series_mul_scalar(PyObject* self, PyObject* v) {
-    return scalar_op(self, v, ScalarOp::Mul);
-}
-PyObject* Series_div_scalar(PyObject* self, PyObject* v) {
-    return scalar_op(self, v, ScalarOp::Div);
-}
-PyObject* Series_floordiv(PyObject* self, PyObject* args) {
-    return extra_op(self, args, ExtraOp::FloorDiv);
-}
-PyObject* Series_mod(PyObject* self, PyObject* args) {
-    return extra_op(self, args, ExtraOp::Mod);
-}
-PyObject* Series_pow(PyObject* self, PyObject* args) {
-    return extra_op(self, args, ExtraOp::Pow);
-}
+DFTRACER_UTILS_PY_OP_METHOD(Series_add_scalar, scalar_op, ScalarOp::Add)
+DFTRACER_UTILS_PY_OP_METHOD(Series_sub_scalar, scalar_op, ScalarOp::Sub)
+DFTRACER_UTILS_PY_OP_METHOD(Series_mul_scalar, scalar_op, ScalarOp::Mul)
+DFTRACER_UTILS_PY_OP_METHOD(Series_div_scalar, scalar_op, ScalarOp::Div)
+DFTRACER_UTILS_PY_OP_METHOD(Series_floordiv, extra_op, ExtraOp::FloorDiv)
+DFTRACER_UTILS_PY_OP_METHOD(Series_mod, extra_op, ExtraOp::Mod)
+DFTRACER_UTILS_PY_OP_METHOD(Series_pow, extra_op, ExtraOp::Pow)
 
 PyObject* Series_cast(PyObject* self, PyObject* target) {
     Held held_a(self);
@@ -224,17 +211,17 @@ PyObject* Series_cast(PyObject* self, PyObject* target) {
 }
 
 PyObject* Series_prim(PyObject* self, PyObject* code) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    long op = PyLong_AsLong(code);
-    if (op == -1 && PyErr_Occurred()) return nullptr;
-    return make_series(named_like(
-        kernel(*a,
-               [&] {
-                   return dataframe::prim(*a, static_cast<dataframe::Prim>(op));
-               }),
-        *a));
+    return with_held(self, [&](Series& a) -> PyObject* {
+        long op = PyLong_AsLong(code);
+        if (op == -1 && PyErr_Occurred()) return nullptr;
+        return make_series(
+            named_like(kernel(a,
+                              [&] {
+                                  return dataframe::prim(
+                                      a, static_cast<dataframe::Prim>(op));
+                              }),
+                       a));
+    });
 }
 
 // Compare a column against a scalar (op is a DFTU_CMP_* code) -> Bool
@@ -404,24 +391,12 @@ PyObject* binary(PyObject* left, PyObject* right, Bin op) {
 
 }  // namespace
 
-PyObject* Series_nb_add(PyObject* a, PyObject* b) {
-    return binary(a, b, Bin::Add);
-}
-PyObject* Series_nb_sub(PyObject* a, PyObject* b) {
-    return binary(a, b, Bin::Sub);
-}
-PyObject* Series_nb_mul(PyObject* a, PyObject* b) {
-    return binary(a, b, Bin::Mul);
-}
-PyObject* Series_nb_true_divide(PyObject* a, PyObject* b) {
-    return binary(a, b, Bin::TrueDiv);
-}
-PyObject* Series_nb_floor_divide(PyObject* a, PyObject* b) {
-    return binary(a, b, Bin::FloorDiv);
-}
-PyObject* Series_nb_remainder(PyObject* a, PyObject* b) {
-    return binary(a, b, Bin::Mod);
-}
+DFTRACER_UTILS_PY_OP_METHOD(Series_nb_add, binary, Bin::Add)
+DFTRACER_UTILS_PY_OP_METHOD(Series_nb_sub, binary, Bin::Sub)
+DFTRACER_UTILS_PY_OP_METHOD(Series_nb_mul, binary, Bin::Mul)
+DFTRACER_UTILS_PY_OP_METHOD(Series_nb_true_divide, binary, Bin::TrueDiv)
+DFTRACER_UTILS_PY_OP_METHOD(Series_nb_floor_divide, binary, Bin::FloorDiv)
+DFTRACER_UTILS_PY_OP_METHOD(Series_nb_remainder, binary, Bin::Mod)
 PyObject* Series_nb_power(PyObject* a, PyObject* b, PyObject* modulus) {
     if (modulus != Py_None) Py_RETURN_NOTIMPLEMENTED;
     return binary(a, b, Bin::Pow);

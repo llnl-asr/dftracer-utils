@@ -540,6 +540,36 @@ static TimeUnit read_time_unit(Reader& r) {
     return static_cast<TimeUnit>(u);
 }
 
+// `n` one-byte codes of a bounded enum, where a code past `last` is corrupt.
+template <class E>
+static bool read_enum_column(Reader& r, dstd::Vector<E>& out, std::uint32_t n,
+                             E last) {
+    if (!r.resized(out, n)) return false;
+    for (std::uint32_t k = 0; k < n; ++k) {
+        const std::uint8_t v = r.get<std::uint8_t>();
+        if (v > static_cast<std::uint8_t>(last)) return false;
+        out[k] = static_cast<E>(v);
+    }
+    return true;
+}
+
+// `n` fixed-width values read in blob order.
+template <class V>
+static bool read_i32_column(Reader& r, dstd::Vector<V>& out, std::uint32_t n) {
+    if (!r.resized(out, n)) return false;
+    for (std::uint32_t k = 0; k < n; ++k)
+        out[k] = static_cast<V>(r.get<std::int32_t>());
+    return true;
+}
+
+// A spec's op code; a code past the last known op is a corrupt blob.
+static bool read_op(Reader& r, AggOp& out) {
+    const std::int32_t op = r.get<std::int32_t>();
+    if (op < 0 || op > static_cast<std::int32_t>(AGG_OP_LAST)) return false;
+    out = static_cast<AggOp>(op);
+    return true;
+}
+
 dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
                                           const AggState* like) {
     Reader r{blob.data(), blob.data() + blob.size()};
@@ -558,19 +588,10 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     st->nkeys = nkeys;
     if (!r.resized(st->key_is_bytes, nkeys)) return corrupt_blob();
     r.get_all<std::uint8_t>(st->key_is_bytes);
-    if (!r.resized(st->key_domain, nkeys)) return corrupt_blob();
-    for (std::uint32_t k = 0; k < nkeys; ++k) {
-        const std::uint8_t d = r.get<std::uint8_t>();
-        if (d > static_cast<std::uint8_t>(FieldStatDomain::F64))
-            return corrupt_blob();
-        st->key_domain[k] = static_cast<FieldStatDomain>(d);
-    }
-    if (!r.resized(st->key_type, nkeys)) return corrupt_blob();
-    for (std::uint32_t k = 0; k < nkeys; ++k) {
-        const std::uint8_t t = r.get<std::uint8_t>();
-        if (t > static_cast<std::uint8_t>(TypeId::Map)) return corrupt_blob();
-        st->key_type[k] = static_cast<TypeId>(t);
-    }
+    if (!read_enum_column(r, st->key_domain, nkeys, FieldStatDomain::F64))
+        return corrupt_blob();
+    if (!read_enum_column(r, st->key_type, nkeys, TypeId::Map))
+        return corrupt_blob();
     if (!r.resized(st->key_json, nkeys)) return corrupt_blob();
     for (std::uint32_t k = 0; k < nkeys; ++k)
         st->key_json[k] = r.get<std::uint8_t>() != 0;
@@ -580,21 +601,14 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     if (!r.resized(st->key_timezone, nkeys)) return corrupt_blob();
     for (std::uint32_t k = 0; k < nkeys; ++k)
         st->key_timezone[k] = r.get_bytes();
-    if (!r.resized(st->key_byte_width, nkeys)) return corrupt_blob();
-    for (std::uint32_t k = 0; k < nkeys; ++k)
-        st->key_byte_width[k] = r.get<std::int32_t>();
-    if (!r.resized(st->key_decimal_precision, nkeys)) return corrupt_blob();
-    for (std::uint32_t k = 0; k < nkeys; ++k)
-        st->key_decimal_precision[k] = r.get<std::int32_t>();
-    if (!r.resized(st->key_decimal_scale, nkeys)) return corrupt_blob();
-    for (std::uint32_t k = 0; k < nkeys; ++k)
-        st->key_decimal_scale[k] = r.get<std::int32_t>();
+    if (!read_i32_column(r, st->key_byte_width, nkeys)) return corrupt_blob();
+    if (!read_i32_column(r, st->key_decimal_precision, nkeys))
+        return corrupt_blob();
+    if (!read_i32_column(r, st->key_decimal_scale, nkeys))
+        return corrupt_blob();
     if (!r.resized(st->specs, ns)) return corrupt_blob();
     for (std::uint32_t i = 0; i < ns; ++i) {
-        const std::int32_t op = r.get<std::int32_t>();
-        if (op < 0 || op > static_cast<std::int32_t>(AGG_OP_LAST))
-            return corrupt_blob();
-        st->specs[i].op = static_cast<AggOp>(op);
+        if (!read_op(r, st->specs[i].op)) return corrupt_blob();
         st->specs[i].value_col = r.get<std::int32_t>();
         st->specs[i].out = r.get_bytes();
         st->specs[i].param = r.get<double>();
@@ -739,10 +753,7 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
         if (nd == 0) return corrupt_blob();
         if (!r.resized(st->dyn_specs, nd)) return corrupt_blob();
         for (std::uint32_t i = 0; i < nd; ++i) {
-            const std::int32_t op = r.get<std::int32_t>();
-            if (op < 0 || op > static_cast<std::int32_t>(AGG_OP_LAST))
-                return corrupt_blob();
-            st->dyn_specs[i].op = static_cast<AggOp>(op);
+            if (!read_op(r, st->dyn_specs[i].op)) return corrupt_blob();
             st->dyn_specs[i].param = r.get<double>();
             st->dyn_specs[i].out_prefix = r.get_bytes();
         }

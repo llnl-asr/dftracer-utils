@@ -30,6 +30,7 @@
 #include <charconv>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -656,6 +657,36 @@ dstd::String number_text(const FoldEvent::ArgValue& v) {
     return dftracer::utils::dstd::double_text(std::get<double>(v));
 }
 
+// A numeric column of the per-row args: a zero-filled buffer the Series
+// borrows, with the validity bitmap the fold already built. The numeric kind
+// picks the element type, the TypeId and the conversion at compile time.
+template <ArgType::Kind K>
+dataframe::Series numeric_arg_column(
+    dstd::Span<const FoldEvent::ArgValue* const> vals, std::int64_t n,
+    const std::uint8_t* valid) {
+    using Elem =
+        std::conditional_t<K == ArgType::Kind::Dbl, double,
+                           std::conditional_t<K == ArgType::Kind::Uint,
+                                              std::uint64_t, std::int64_t>>;
+    constexpr dataframe::TypeId tid =
+        K == ArgType::Kind::Dbl    ? dataframe::TypeId::Float64
+        : K == ArgType::Kind::Uint ? dataframe::TypeId::Uint64
+                                   : dataframe::TypeId::Int64;
+    dstd::Vector<Elem> out(vals.size(), Elem{0});
+    for (std::size_t r = 0; r < vals.size(); ++r)
+        if (vals[r]) {
+            if constexpr (K == ArgType::Kind::Dbl)
+                out[r] = arg_double(*vals[r]);
+            else if constexpr (K == ArgType::Kind::Uint)
+                out[r] = arg_uint(*vals[r]);
+            else
+                out[r] = std::get<std::int64_t>(*vals[r]);
+        }
+    const void* data = out.data();
+    return dataframe::Series::from_borrowed(tid, data, n, std::move(out),
+                                            valid);
+}
+
 // The column of `vals` (one per row, null when absent) as `type`.
 dataframe::Series typed_arg_column(
     dstd::Span<const FoldEvent::ArgValue* const> vals, ArgType::Kind kind,
@@ -703,36 +734,12 @@ dataframe::Series typed_arg_column(
                                  : dftracer::utils::dstd::StringIntern::NO_ID;
             return interned_column(ids, intern);
         }
-        case Kind::Dbl: {
-            dstd::Vector<double> out(vals.size(), 0.0);
-            for (std::size_t r = 0; r < vals.size(); ++r)
-                if (vals[r]) out[r] = arg_double(*vals[r]);
-            {
-                const void* data = out.data();
-                return dataframe::Series::from_borrowed(
-                    dataframe::TypeId::Float64, data, n, std::move(out), valid);
-            }
-        }
-        case Kind::Uint: {
-            dstd::Vector<std::uint64_t> out(vals.size(), 0);
-            for (std::size_t r = 0; r < vals.size(); ++r)
-                if (vals[r]) out[r] = arg_uint(*vals[r]);
-            {
-                const void* data = out.data();
-                return dataframe::Series::from_borrowed(
-                    dataframe::TypeId::Uint64, data, n, std::move(out), valid);
-            }
-        }
-        case Kind::Int: {
-            dstd::Vector<std::int64_t> out(vals.size(), 0);
-            for (std::size_t r = 0; r < vals.size(); ++r)
-                if (vals[r]) out[r] = std::get<std::int64_t>(*vals[r]);
-            {
-                const void* data = out.data();
-                return dataframe::Series::from_borrowed(
-                    dataframe::TypeId::Int64, data, n, std::move(out), valid);
-            }
-        }
+        case Kind::Dbl:
+            return numeric_arg_column<Kind::Dbl>(vals, n, valid);
+        case Kind::Uint:
+            return numeric_arg_column<Kind::Uint>(vals, n, valid);
+        case Kind::Int:
+            return numeric_arg_column<Kind::Int>(vals, n, valid);
     }
     return dataframe::Series::nulls(dataframe::TypeId::Int64, n);
 }

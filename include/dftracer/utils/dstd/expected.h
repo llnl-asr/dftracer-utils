@@ -108,6 +108,33 @@ struct ExpectedAccess {
     }
 };
 
+/// The three ref-qualified @ref Expected::match overloads that both Expected
+/// specializations share.
+template <class Derived>
+class MatchOverloads {
+   public:
+    /// Calls `on_value` with the value or `on_error` with the error. Both are
+    /// required and must return the same type.
+    template <class OnValue, class OnError>
+    decltype(auto) match(OnValue&& on_value, OnError&& on_error) & {
+        return ExpectedAccess::match(static_cast<Derived&>(*this),
+                                     std::forward<OnValue>(on_value),
+                                     std::forward<OnError>(on_error));
+    }
+    template <class OnValue, class OnError>
+    decltype(auto) match(OnValue&& on_value, OnError&& on_error) const& {
+        return ExpectedAccess::match(static_cast<const Derived&>(*this),
+                                     std::forward<OnValue>(on_value),
+                                     std::forward<OnError>(on_error));
+    }
+    template <class OnValue, class OnError>
+    decltype(auto) match(OnValue&& on_value, OnError&& on_error) && {
+        return ExpectedAccess::match(static_cast<Derived&&>(*this),
+                                     std::forward<OnValue>(on_value),
+                                     std::forward<OnError>(on_error));
+    }
+};
+
 }  // namespace detail
 
 /**
@@ -126,7 +153,7 @@ struct ExpectedAccess {
  * from a bare `E`, so `if (!r) return r.error();` passes an error on.
  */
 template <class T, class E>
-class [[nodiscard]] Expected {
+class [[nodiscard]] Expected : public detail::MatchOverloads<Expected<T, E>> {
     static_assert(!std::is_reference_v<T> && !std::is_reference_v<E>);
     static_assert(!detail::is_unexpected_v<std::remove_cv_t<T>>);
 
@@ -311,27 +338,6 @@ class [[nodiscard]] Expected {
                            : static_cast<T>(std::forward<U>(fallback));
     }
 
-    /// Calls `on_value` with the value or `on_error` with the error. Both are
-    /// required and must return the same type.
-    template <class OnValue, class OnError>
-    decltype(auto) match(OnValue&& on_value, OnError&& on_error) & {
-        return detail::ExpectedAccess::match(*this,
-                                             std::forward<OnValue>(on_value),
-                                             std::forward<OnError>(on_error));
-    }
-    template <class OnValue, class OnError>
-    decltype(auto) match(OnValue&& on_value, OnError&& on_error) const& {
-        return detail::ExpectedAccess::match(*this,
-                                             std::forward<OnValue>(on_value),
-                                             std::forward<OnError>(on_error));
-    }
-    template <class OnValue, class OnError>
-    decltype(auto) match(OnValue&& on_value, OnError&& on_error) && {
-        return detail::ExpectedAccess::match(std::move(*this),
-                                             std::forward<OnValue>(on_value),
-                                             std::forward<OnError>(on_error));
-    }
-
     /// The result of `fn(value)` as an Expected with the same error.
     template <class F>
     auto transform(F&& fn) && {
@@ -411,7 +417,8 @@ class [[nodiscard]] Expected {
 
 /// An Expected with no value: success, or the error.
 template <class E>
-class [[nodiscard]] Expected<void, E> {
+class [[nodiscard]] Expected<void, E>
+    : public detail::MatchOverloads<Expected<void, E>> {
     static_assert(!std::is_reference_v<E>);
 
    public:
@@ -518,27 +525,6 @@ class [[nodiscard]] Expected<void, E> {
     E&& error() && noexcept {
         require_error();
         return std::move(storage_.error);
-    }
-
-    /// Calls `on_value` with the value or `on_error` with the error. Both are
-    /// required and must return the same type.
-    template <class OnValue, class OnError>
-    decltype(auto) match(OnValue&& on_value, OnError&& on_error) & {
-        return detail::ExpectedAccess::match(*this,
-                                             std::forward<OnValue>(on_value),
-                                             std::forward<OnError>(on_error));
-    }
-    template <class OnValue, class OnError>
-    decltype(auto) match(OnValue&& on_value, OnError&& on_error) const& {
-        return detail::ExpectedAccess::match(*this,
-                                             std::forward<OnValue>(on_value),
-                                             std::forward<OnError>(on_error));
-    }
-    template <class OnValue, class OnError>
-    decltype(auto) match(OnValue&& on_value, OnError&& on_error) && {
-        return detail::ExpectedAccess::match(std::move(*this),
-                                             std::forward<OnValue>(on_value),
-                                             std::forward<OnError>(on_error));
     }
 
     template <class F>

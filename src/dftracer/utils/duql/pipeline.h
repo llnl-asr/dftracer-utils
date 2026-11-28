@@ -131,6 +131,10 @@ inline bool is_occupancy(AggFn fn) {
            fn == AggFn::Utilization || fn == AggFn::Active;
 }
 
+/// The name an aggregate function of the parser's table is spelled with; empty
+/// for the extension functions, which spell their own label.
+dstd::StringView agg_fn_name(AggFn fn);
+
 /// One `name = fn(arg)` of a `group` or `agg` block. `arg` is null for
 /// `count()` and the occupancy aggregates; `by` is the second argument of
 /// `arg_max` and `arg_min`; `q` is the quantile level. `merged` marks

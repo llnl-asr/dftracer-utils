@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_KERNELS_STRING_MATCH_H
 
 #include <dftracer/utils/common/cpu_features.h>
+#include <dftracer/utils/common/jcc_variant.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dstd/string.h>
 
@@ -37,17 +38,13 @@ namespace jcc {
 const StringMatch& table();
 }
 
-/// The build @p request names on a CPU that has the erratum when
-/// @p cpu_affected. Jcc without that build logs a warning and gives plain.
-const StringMatch& resolve_string_match(common::JccKernels request,
-                                        bool cpu_affected);
+/// The two builds and the name a warning gives them. Pass it to
+/// @ref common::resolve_jcc_variant or @ref common::jcc_variant.
+const common::JccBuilds<StringMatch>& string_match_builds();
 
-/// The kernels this process uses: @ref resolve_string_match of
-/// @ref common::jcc_kernels_request and the CPU, chosen on first use.
+/// The build this process uses: @ref common::resolve_process_jcc_variant,
+/// decided on first use.
 const StringMatch& string_match();
-
-/// The build @p kind names, or null when it was not built (Jcc) or is Auto.
-const StringMatch* string_match_variant(common::JccKernels kind);
 
 }  // namespace dftracer::utils::dataframe::kernels
 

@@ -581,6 +581,17 @@ Status Applier::frame_group(
         }
         dataframe::GroupAgg spec{dataframe::Agg::Count, std_str(in),
                                  std_str(out)};
+        // Rows of the fold switch whose whole body names one engine field; the
+        // switch stays over duql::AggFn, so -Wswitch still names a new fold
+        // function. Count, quantile and the plugin rows keep their own body.
+#define DFTRACER_UTILS_DUQL_SPEC_OP(FN, OP) \
+    case duql::AggFn::FN:                   \
+        spec.op = dataframe::Agg::OP;       \
+        break;
+#define DFTRACER_UTILS_DUQL_FOLD_OP(FN, OP)        \
+    case duql::AggFn::FN:                          \
+        fold[i].op = dataframe::query::FoldOp::OP; \
+        break;
         switch (a.fn) {
             case duql::AggFn::Count:
                 spec.op = dataframe::Agg::CountValid;
@@ -595,33 +606,15 @@ Status Applier::frame_group(
                             return done;
                 }
                 break;
-            case duql::AggFn::CountIf:
-                spec.op = dataframe::Agg::CountValid;
-                break;
-            case duql::AggFn::Sum:
-                spec.op = dataframe::Agg::Sum;
-                break;
-            case duql::AggFn::Min:
-                spec.op = dataframe::Agg::Min;
-                break;
-            case duql::AggFn::Max:
-                spec.op = dataframe::Agg::Max;
-                break;
-            case duql::AggFn::Mean:
-                spec.op = dataframe::Agg::Mean;
-                break;
-            case duql::AggFn::Var:
-                spec.op = dataframe::Agg::Var;
-                break;
-            case duql::AggFn::Std:
-                spec.op = dataframe::Agg::Std;
-                break;
-            case duql::AggFn::First:
-                spec.op = dataframe::Agg::First;
-                break;
-            case duql::AggFn::Last:
-                spec.op = dataframe::Agg::Last;
-                break;
+                DFTRACER_UTILS_DUQL_SPEC_OP(CountIf, CountValid)
+                DFTRACER_UTILS_DUQL_SPEC_OP(Sum, Sum)
+                DFTRACER_UTILS_DUQL_SPEC_OP(Min, Min)
+                DFTRACER_UTILS_DUQL_SPEC_OP(Max, Max)
+                DFTRACER_UTILS_DUQL_SPEC_OP(Mean, Mean)
+                DFTRACER_UTILS_DUQL_SPEC_OP(Var, Var)
+                DFTRACER_UTILS_DUQL_SPEC_OP(Std, Std)
+                DFTRACER_UTILS_DUQL_SPEC_OP(First, First)
+                DFTRACER_UTILS_DUQL_SPEC_OP(Last, Last)
             case duql::AggFn::Quantile:
                 spec.op = dataframe::Agg::Pct;
                 spec.param = a.q;
@@ -637,24 +630,12 @@ Status Applier::frame_group(
             case duql::AggFn::Active:
                 return refuse<"'{}' needs the trace aggregation">(
                     agg_name(a.fn));
-            case duql::AggFn::CountDistinct:
-                fold[i].op = dataframe::query::FoldOp::CountDistinct;
-                break;
-            case duql::AggFn::Collect:
-                fold[i].op = dataframe::query::FoldOp::Collect;
-                break;
-            case duql::AggFn::Argmax:
-                fold[i].op = dataframe::query::FoldOp::Argmax;
-                break;
-            case duql::AggFn::Argmin:
-                fold[i].op = dataframe::query::FoldOp::Argmin;
-                break;
-            case duql::AggFn::Sketch:
-                fold[i].op = dataframe::query::FoldOp::Sketch;
-                break;
-            case duql::AggFn::Merge:
-                fold[i].op = dataframe::query::FoldOp::Merge;
-                break;
+                DFTRACER_UTILS_DUQL_FOLD_OP(CountDistinct, CountDistinct)
+                DFTRACER_UTILS_DUQL_FOLD_OP(Collect, Collect)
+                DFTRACER_UTILS_DUQL_FOLD_OP(Argmax, Argmax)
+                DFTRACER_UTILS_DUQL_FOLD_OP(Argmin, Argmin)
+                DFTRACER_UTILS_DUQL_FOLD_OP(Sketch, Sketch)
+                DFTRACER_UTILS_DUQL_FOLD_OP(Merge, Merge)
             case duql::AggFn::Udaf: {
                 spec.op = dataframe::Agg::Udaf;
                 spec.fn = a.plugin;
@@ -674,6 +655,8 @@ Status Applier::frame_group(
                 }
                 break;
         }
+#undef DFTRACER_UTILS_DUQL_SPEC_OP
+#undef DFTRACER_UTILS_DUQL_FOLD_OP
         folded = folded || fold[i].op != dataframe::query::FoldOp::Engine;
         fold[i].engine = dataframe::to_agg_op(spec.op);
         fold[i].param = spec.param;

@@ -478,50 +478,37 @@ class Printer {
             int left;
             int right;
         };
-        auto info = [](BinaryOp op) -> Info {
-            switch (op) {
-                case BinaryOp::Or:
-                    return {"or", Or, Or, And};
-                case BinaryOp::And:
-                    return {"and", And, And, Not};
-                case BinaryOp::Eq:
-                    return {"==", Cmp, Add, Add};
-                case BinaryOp::Ne:
-                    return {"!=", Cmp, Add, Add};
-                case BinaryOp::Lt:
-                    return {"<", Cmp, Add, Add};
-                case BinaryOp::Le:
-                    return {"<=", Cmp, Add, Add};
-                case BinaryOp::Gt:
-                    return {">", Cmp, Add, Add};
-                case BinaryOp::Ge:
-                    return {">=", Cmp, Add, Add};
-                case BinaryOp::Regex:
-                    return {"~", Cmp, Add, Add};
-                case BinaryOp::Iregex:
-                    return {"~*", Cmp, Add, Add};
-                case BinaryOp::Nregex:
-                    return {"!~", Cmp, Add, Add};
-                case BinaryOp::Niregex:
-                    return {"!~*", Cmp, Add, Add};
-                case BinaryOp::Add:
-                    return {"+", Add, Add, Mul};
-                case BinaryOp::Sub:
-                    return {"-", Add, Add, Mul};
-                case BinaryOp::Mul:
-                    return {"*", Mul, Mul, Neg};
-                case BinaryOp::Div:
-                    return {"/", Mul, Mul, Neg};
-                case BinaryOp::Idiv:
-                    return {"//", Mul, Mul, Neg};
-                case BinaryOp::Mod:
-                    return {"%", Mul, Mul, Neg};
-                case BinaryOp::Coalesce:
-                    return {"??", Coalesce, Coalesce, Postfix};
-            }
-            return {"?", Primary, Primary, Primary};
-        };
-        Info i = info(b.op);
+        // One case per BinaryOp: the spelling, its precedence and the
+        // precedence each side prints at. No default, so -Wswitch fails here
+        // when an operator has no case.
+        Info i{"?", Primary, Primary, Primary};
+#define DFTRACER_UTILS_BINARY_CASE(name, text, prec, left, right) \
+    case BinaryOp::name:                                          \
+        i = Info{text, prec, left, right};                        \
+        break;
+        switch (b.op) {
+            DFTRACER_UTILS_BINARY_CASE(Or, "or", Or, Or, And)
+            DFTRACER_UTILS_BINARY_CASE(And, "and", And, And, Not)
+            DFTRACER_UTILS_BINARY_CASE(Eq, "==", Cmp, Add, Add)
+            DFTRACER_UTILS_BINARY_CASE(Ne, "!=", Cmp, Add, Add)
+            DFTRACER_UTILS_BINARY_CASE(Lt, "<", Cmp, Add, Add)
+            DFTRACER_UTILS_BINARY_CASE(Le, "<=", Cmp, Add, Add)
+            DFTRACER_UTILS_BINARY_CASE(Gt, ">", Cmp, Add, Add)
+            DFTRACER_UTILS_BINARY_CASE(Ge, ">=", Cmp, Add, Add)
+            DFTRACER_UTILS_BINARY_CASE(Regex, "~", Cmp, Add, Add)
+            DFTRACER_UTILS_BINARY_CASE(Iregex, "~*", Cmp, Add, Add)
+            DFTRACER_UTILS_BINARY_CASE(Nregex, "!~", Cmp, Add, Add)
+            DFTRACER_UTILS_BINARY_CASE(Niregex, "!~*", Cmp, Add, Add)
+            DFTRACER_UTILS_BINARY_CASE(Add, "+", Add, Add, Mul)
+            DFTRACER_UTILS_BINARY_CASE(Sub, "-", Add, Add, Mul)
+            DFTRACER_UTILS_BINARY_CASE(Mul, "*", Mul, Mul, Neg)
+            DFTRACER_UTILS_BINARY_CASE(Div, "/", Mul, Mul, Neg)
+            DFTRACER_UTILS_BINARY_CASE(Idiv, "//", Mul, Mul, Neg)
+            DFTRACER_UTILS_BINARY_CASE(Mod, "%", Mul, Mul, Neg)
+            DFTRACER_UTILS_BINARY_CASE(Coalesce, "??", Coalesce, Coalesce,
+                                       Postfix)
+        }
+#undef DFTRACER_UTILS_BINARY_CASE
         expr(b.left, i.left);
         out += ' ';
         out += i.text;

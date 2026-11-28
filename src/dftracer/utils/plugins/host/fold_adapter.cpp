@@ -417,28 +417,32 @@ bool copy_sockaddr(::dftu_ctx* ctx, dstd::StringView op,
     return true;
 }
 
+// The socket-address calls: copy the address, then run the call as a task.
+template <class Call>
+dftu_status sockaddr_start(::dftu_ctx* ctx, std::int32_t fd,
+                           const struct sockaddr* addr, socklen_t addrlen,
+                           ::dftu_task** out, dstd::StringView op, Call call) {
+    struct sockaddr_storage ss;
+    if (!copy_sockaddr(ctx, op, addr, addrlen, &ss)) return DFTU_E_INVALID;
+    return io_start(
+        ctx, out, dstd::String(op), static_cast<std::int64_t*>(nullptr), [=] {
+            return call(fd, reinterpret_cast<const struct sockaddr*>(&ss),
+                        addrlen);
+        });
+}
+
 dftu_status io_connect(::dftu_ctx* ctx, void*, std::int32_t fd,
                        const struct sockaddr* addr, socklen_t addrlen,
                        ::dftu_task** out) {
-    struct sockaddr_storage ss;
-    if (!copy_sockaddr(ctx, "connect", addr, addrlen, &ss))
-        return DFTU_E_INVALID;
-    return io_start(
-        ctx, out, "connect", static_cast<std::int64_t*>(nullptr), [=] {
-            return runtime::io::connect(
-                fd, reinterpret_cast<const struct sockaddr*>(&ss), addrlen);
-        });
+    return sockaddr_start(ctx, fd, addr, addrlen, out, "connect",
+                          runtime::io::connect);
 }
 
 dftu_status io_bind(::dftu_ctx* ctx, void*, std::int32_t fd,
                     const struct sockaddr* addr, socklen_t addrlen,
                     ::dftu_task** out) {
-    struct sockaddr_storage ss;
-    if (!copy_sockaddr(ctx, "bind", addr, addrlen, &ss)) return DFTU_E_INVALID;
-    return io_start(ctx, out, "bind", static_cast<std::int64_t*>(nullptr), [=] {
-        return runtime::io::bind(
-            fd, reinterpret_cast<const struct sockaddr*>(&ss), addrlen);
-    });
+    return sockaddr_start(ctx, fd, addr, addrlen, out, "bind",
+                          runtime::io::bind);
 }
 
 dftu_status io_listen(::dftu_ctx* ctx, void*, std::int32_t fd,

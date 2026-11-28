@@ -67,6 +67,47 @@ void agg_sort_groups(AggState& st) {
     agg_permute_groups(st, perm);
 }
 
+// One row per group of optional state members: the flag that guards them,
+// the stride they share and the members themselves. The permute path and the
+// copy path both spell their work from this list, so a member is added here
+// once.
+#define DFTRACER_UTILS_AGG_MEMBER_ROWS(R)                                   \
+    R(has_fl, nf, &AggState::fl_first, &AggState::fl_last,                  \
+      &AggState::fl_first_s, &AggState::fl_last_s, &AggState::fl_first_idx, \
+      &AggState::fl_last_idx)                                               \
+    R(has_arg, n_arg, &AggState::arg_by, &AggState::arg_has)                \
+    R(has_arg, n_arg_repr, &AggState::arg_repr)                             \
+    R(has_apos, n_apos, &AggState::apos_bits, &AggState::apos_rank,         \
+      &AggState::apos_dom)                                                  \
+    R(has_bw, n_bw, &AggState::bw_acc, &AggState::bw_seen)                  \
+    R(has_sketch, n_sketch, &AggState::sketches)                            \
+    R(has_bitor, n_bitor, &AggState::bitor_acc)                             \
+    R(has_prod, n_prod, &AggState::prod_acc)                                \
+    R(has_qv, n_qv, &AggState::qv)                                          \
+    R(has_msk, n_msk, &AggState::msk)                                       \
+    R(has_kmv, n_kmv, &AggState::kmv)                                       \
+    R(has_lst, n_lst, &AggState::lst)                                       \
+    R(has_ss, n_ss, &AggState::ss_counters)                                 \
+    R(has_co, n_co, &AggState::co)                                          \
+    R(has_set, n_set, &AggState::sets)                                      \
+    R(has_occ, n_occ, &AggState::occ_deltas, &AggState::occ_total,          \
+      &AggState::occ_ts, &AggState::occ_te)
+
+// Moves the blocks of `stride` cells of every member to the order of `perm`.
+template <class... Vs>
+void permute_members(AggState& st, dstd::Span<const std::int64_t> perm,
+                     dstd::Span<const std::int64_t> heads, std::size_t stride,
+                     Vs AggState::*... members) {
+    (permute_blocks(st.*members, perm, heads, stride), ...);
+}
+
+// Copies the `stride` cells of every member of group `g` to group `o`.
+template <class... Vs>
+void copy_members(AggState& dst, const AggState& src, std::size_t stride,
+                  std::size_t o, std::size_t g, Vs AggState::*... members) {
+    (copy_group(dst.*members, src.*members, stride, o, g), ...);
+}
+
 void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm) {
     const std::int64_t ng = st.ngroups();
     dstd::Vector<std::int64_t> heads;
@@ -94,44 +135,10 @@ void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm) {
         permute_blocks(st.group_first_row, perm, heads, 1);
     permute_blocks(st.fstats, perm, heads, st.nf);
     permute_blocks(st.light, perm, heads, st.light_stride);
-    if (st.has_fl) {
-        permute_blocks(st.fl_first, perm, heads, st.nf);
-        permute_blocks(st.fl_last, perm, heads, st.nf);
-        permute_blocks(st.fl_first_s, perm, heads, st.nf);
-        permute_blocks(st.fl_last_s, perm, heads, st.nf);
-        permute_blocks(st.fl_first_idx, perm, heads, st.nf);
-        permute_blocks(st.fl_last_idx, perm, heads, st.nf);
-    }
-    if (st.has_sketch) permute_blocks(st.sketches, perm, heads, st.n_sketch);
-    if (st.has_arg) {
-        permute_blocks(st.arg_by, perm, heads, st.n_arg);
-        permute_blocks(st.arg_has, perm, heads, st.n_arg);
-        permute_blocks(st.arg_repr, perm, heads, st.n_arg_repr);
-    }
-    if (st.has_apos) {
-        permute_blocks(st.apos_bits, perm, heads, st.n_apos);
-        permute_blocks(st.apos_rank, perm, heads, st.n_apos);
-        permute_blocks(st.apos_dom, perm, heads, st.n_apos);
-    }
-    if (st.has_bw) {
-        permute_blocks(st.bw_acc, perm, heads, st.n_bw);
-        permute_blocks(st.bw_seen, perm, heads, st.n_bw);
-    }
-    if (st.has_bitor) permute_blocks(st.bitor_acc, perm, heads, st.n_bitor);
-    if (st.has_prod) permute_blocks(st.prod_acc, perm, heads, st.n_prod);
-    if (st.has_qv) permute_blocks(st.qv, perm, heads, st.n_qv);
-    if (st.has_msk) permute_blocks(st.msk, perm, heads, st.n_msk);
-    if (st.has_kmv) permute_blocks(st.kmv, perm, heads, st.n_kmv);
-    if (st.has_lst) permute_blocks(st.lst, perm, heads, st.n_lst);
-    if (st.has_ss) permute_blocks(st.ss_counters, perm, heads, st.n_ss);
-    if (st.has_co) permute_blocks(st.co, perm, heads, st.n_co);
-    if (st.has_set) permute_blocks(st.sets, perm, heads, st.n_set);
-    if (st.has_occ) {
-        permute_blocks(st.occ_deltas, perm, heads, st.n_occ);
-        permute_blocks(st.occ_total, perm, heads, st.n_occ);
-        permute_blocks(st.occ_ts, perm, heads, st.n_occ);
-        permute_blocks(st.occ_te, perm, heads, st.n_occ);
-    }
+#define DFTRACER_UTILS_PERMUTE_ROW(flag, stride, ...) \
+    if (st.flag) permute_members(st, perm, heads, st.stride, __VA_ARGS__);
+    DFTRACER_UTILS_AGG_MEMBER_ROWS(DFTRACER_UTILS_PERMUTE_ROW)
+#undef DFTRACER_UTILS_PERMUTE_ROW
     st.udaf_permute(perm);
     if (st.has_dyn) {
         if (st.dyn_light_on)
@@ -217,48 +224,11 @@ AggStatePtr agg_extract_groups(const AggState& st_in,
         const auto gi = static_cast<std::size_t>(g);
         out->counts[o] = st.counts[gi];
         copy_group(out->fstats, st.fstats, st.nf, o, gi);
-        if (st.has_fl) {
-            copy_group(out->fl_first, st.fl_first, st.nf, o, gi);
-            copy_group(out->fl_last, st.fl_last, st.nf, o, gi);
-            copy_group(out->fl_first_s, st.fl_first_s, st.nf, o, gi);
-            copy_group(out->fl_last_s, st.fl_last_s, st.nf, o, gi);
-            copy_group(out->fl_first_idx, st.fl_first_idx, st.nf, o, gi);
-            copy_group(out->fl_last_idx, st.fl_last_idx, st.nf, o, gi);
-        }
-        if (st.has_sketch)
-            copy_group(out->sketches, st.sketches, st.n_sketch, o, gi);
-        if (st.has_arg) {
-            copy_group(out->arg_by, st.arg_by, st.n_arg, o, gi);
-            copy_group(out->arg_has, st.arg_has, st.n_arg, o, gi);
-            copy_group(out->arg_repr, st.arg_repr, st.n_arg_repr, o, gi);
-        }
-        if (st.has_apos) {
-            copy_group(out->apos_bits, st.apos_bits, st.n_apos, o, gi);
-            copy_group(out->apos_rank, st.apos_rank, st.n_apos, o, gi);
-            copy_group(out->apos_dom, st.apos_dom, st.n_apos, o, gi);
-        }
-        if (st.has_bw) {
-            copy_group(out->bw_acc, st.bw_acc, st.n_bw, o, gi);
-            copy_group(out->bw_seen, st.bw_seen, st.n_bw, o, gi);
-        }
-        if (st.has_bitor)
-            copy_group(out->bitor_acc, st.bitor_acc, st.n_bitor, o, gi);
-        if (st.has_prod)
-            copy_group(out->prod_acc, st.prod_acc, st.n_prod, o, gi);
-        if (st.has_qv) copy_group(out->qv, st.qv, st.n_qv, o, gi);
-        if (st.has_msk) copy_group(out->msk, st.msk, st.n_msk, o, gi);
-        if (st.has_kmv) copy_group(out->kmv, st.kmv, st.n_kmv, o, gi);
-        if (st.has_lst) copy_group(out->lst, st.lst, st.n_lst, o, gi);
-        if (st.has_ss)
-            copy_group(out->ss_counters, st.ss_counters, st.n_ss, o, gi);
-        if (st.has_co) copy_group(out->co, st.co, st.n_co, o, gi);
-        if (st.has_set) copy_group(out->sets, st.sets, st.n_set, o, gi);
-        if (st.has_occ) {
-            copy_group(out->occ_deltas, st.occ_deltas, st.n_occ, o, gi);
-            copy_group(out->occ_total, st.occ_total, st.n_occ, o, gi);
-            copy_group(out->occ_ts, st.occ_ts, st.n_occ, o, gi);
-            copy_group(out->occ_te, st.occ_te, st.n_occ, o, gi);
-        }
+#define DFTRACER_UTILS_COPY_ROW(flag, stride, ...) \
+    if (st.flag) copy_members(*out, st, st.stride, o, gi, __VA_ARGS__);
+        DFTRACER_UTILS_AGG_MEMBER_ROWS(DFTRACER_UTILS_COPY_ROW)
+#undef DFTRACER_UTILS_COPY_ROW
+#undef DFTRACER_UTILS_AGG_MEMBER_ROWS
         if (st.has_dyn) {
             if (st.dyn_light_on)
                 out->dyn_light[o] = st.dyn_light[static_cast<std::size_t>(g)];

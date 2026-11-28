@@ -193,6 +193,19 @@ class TestBatch:
         with pytest.raises(OverflowError):
             store.batch(ns, FILE_A, params_hash=bad)
 
+    def test_bad_params_hash_is_refused_before_the_scope_is_read(self, store):
+        ns = store.namespace("dftu.test.hash_before_scope")
+        read = []
+
+        class Scope:
+            def __fspath__(self):
+                read.append(True)
+                return FILE_A
+
+        with pytest.raises(OverflowError):
+            store.batch(ns, Scope(), params_hash=-1)
+        assert read == []
+
     @pytest.mark.parametrize("bad", [-1, 2**32])
     def test_format_version_out_of_range_raises(self, store, bad):
         with pytest.raises(OverflowError):

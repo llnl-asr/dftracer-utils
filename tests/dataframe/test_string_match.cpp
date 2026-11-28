@@ -6,6 +6,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/cpu_features.h>
 #include <dftracer/utils/common/env.h>
+#include <dftracer/utils/common/jcc_variant.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/kernels/string_match.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -30,8 +31,7 @@ using common::jcc_erratum_affected;
 using common::JccKernels;
 using common::parse_jcc_kernels;
 using common::prefers_jcc_kernels;
-using dataframe::kernels::resolve_string_match;
-using dataframe::kernels::string_match_variant;
+using dataframe::kernels::string_match_builds;
 using dataframe::kernels::StringMatch;
 
 namespace {
@@ -208,7 +208,8 @@ TEST_SUITE("string match") {
     }
 
     TEST_CASE("the plain kernels match the per-row reference") {
-        const StringMatch* plain = string_match_variant(JccKernels::Plain);
+        const StringMatch* plain =
+            common::jcc_variant(JccKernels::Plain, string_match_builds());
         REQUIRE(plain != nullptr);
         check_variant(*plain, "plain");
     }
@@ -217,14 +218,16 @@ TEST_SUITE("string match") {
     // toolchain without the branch-padding flag would drop it silently.
     TEST_CASE("a Linux x86-64 build carries the jcc kernels") {
 #if defined(__linux__) && defined(__x86_64__)
-        CHECK(string_match_variant(JccKernels::Jcc) != nullptr);
+        CHECK(common::jcc_variant(JccKernels::Jcc, string_match_builds()) !=
+              nullptr);
 #else
         MESSAGE("only a Linux x86-64 build must carry the jcc kernels");
 #endif
     }
 
     TEST_CASE("the jcc kernels match the per-row reference when built") {
-        const StringMatch* jcc = string_match_variant(JccKernels::Jcc);
+        const StringMatch* jcc =
+            common::jcc_variant(JccKernels::Jcc, string_match_builds());
         if (!jcc) {
             MESSAGE("jcc variant not built in this configuration");
             return;
@@ -233,13 +236,21 @@ TEST_SUITE("string match") {
     }
 
     TEST_CASE("a request picks its variant") {
-        const StringMatch* plain = string_match_variant(JccKernels::Plain);
-        const StringMatch* jcc = string_match_variant(JccKernels::Jcc);
+        const StringMatch* plain =
+            common::jcc_variant(JccKernels::Plain, string_match_builds());
+        const StringMatch* jcc =
+            common::jcc_variant(JccKernels::Jcc, string_match_builds());
         const StringMatch* on_affected = jcc ? jcc : plain;
-        CHECK(&resolve_string_match(JccKernels::Plain, true) == plain);
-        CHECK(&resolve_string_match(JccKernels::Jcc, false) == on_affected);
-        CHECK(&resolve_string_match(JccKernels::Auto, true) == on_affected);
-        CHECK(&resolve_string_match(JccKernels::Auto, false) == plain);
+        CHECK(&common::resolve_jcc_variant(JccKernels::Plain, true,
+                                           string_match_builds()) == plain);
+        CHECK(&common::resolve_jcc_variant(JccKernels::Jcc, false,
+                                           string_match_builds()) ==
+              on_affected);
+        CHECK(&common::resolve_jcc_variant(JccKernels::Auto, true,
+                                           string_match_builds()) ==
+              on_affected);
+        CHECK(&common::resolve_jcc_variant(JccKernels::Auto, false,
+                                           string_match_builds()) == plain);
     }
 
     TEST_CASE("the request text names plain, jcc or auto") {
@@ -260,9 +271,12 @@ TEST_SUITE("string match") {
         fresh_process::announce();
         const auto request = common::Env::get("DFTRACER_UTILS_JCC_KERNELS");
         REQUIRE(request.has_value());
-        const StringMatch* want = string_match_variant(
-            *request == "jcc" ? JccKernels::Jcc : JccKernels::Plain);
-        if (!want) want = string_match_variant(JccKernels::Plain);
+        const StringMatch* want = common::jcc_variant(
+            *request == "jcc" ? JccKernels::Jcc : JccKernels::Plain,
+            string_match_builds());
+        if (!want)
+            want =
+                common::jcc_variant(JccKernels::Plain, string_match_builds());
         CHECK(&dataframe::kernels::string_match() == want);
     }
 

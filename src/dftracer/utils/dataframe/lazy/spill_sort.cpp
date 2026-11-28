@@ -270,12 +270,9 @@ class RunMerger {
                            out_at[j];
             out.columns.reserve(ncols);
             for (std::size_t c = 0; c < ncols; ++c) {
-                dstd::Vector<const Series*> parts;
-                parts.reserve(segments.size());
-                for (auto& seg : segments) parts.push_back(&seg[c]);
-                auto joined = concat_columns(parts);
-                if (!joined) co_return joined.error();
-                out.columns.push_back(joined->take(order));
+                auto col = gather_column(segments, c, order);
+                if (!col) co_return col.error();
+                out.columns.push_back(std::move(*col));
             }
         }
         // The merge always takes the globally smallest key across the whole

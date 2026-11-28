@@ -11,6 +11,7 @@
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/internal/child_range.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/types.h>
@@ -231,21 +232,6 @@ class SpoolReverseReader : public Cursor {
 
 namespace {
 
-// The `count` values of `child` from `base`: `child` itself when they are
-// all of it, else a gather (slice covers fixed-width types only).
-dstd::Result<Series> list_values(Series child, std::int64_t base,
-                                 std::int64_t count) {
-    if (base == 0 && count == child.length()) return child;
-    dstd::Vector<std::int64_t> rows(static_cast<std::size_t>(count));
-    for (std::int64_t i = 0; i < count; ++i)
-        rows[static_cast<std::size_t>(i)] = base + i;
-    Series out = child.take(rows);
-    if (!out.valid())
-        return common::make_error<"spill: cannot gather a {} list child">(
-            common::ErrorCode::InvalidArgument, type_name(child.type()));
-    return out;
-}
-
 // The first byte holds the JSON flag in bit 0 and, in bit 1, that a name
 // follows the time zone, so an unnamed column keeps its bytes.
 constexpr std::uint8_t TRAILER_JSON = 1;
@@ -298,7 +284,9 @@ dstd::Result<void> put_series(dstd::String& out, const Series& s_in) {
     if (t == TypeId::FixedSizeList) {
         const std::int32_t width = s.handle()->fixed_size();
         put_pod<std::int32_t>(out, width);
-        auto values = list_values(s.child(0), 0, n * width);
+        auto values =
+            child_range<false, "spill: cannot gather a {} list child">(
+                s.child(0), 0, n * width);
         if (!values) return values.error();
         auto put = put_series(out, *values);
         if (!put) return put;
@@ -318,7 +306,9 @@ dstd::Result<void> put_series(dstd::String& out, const Series& s_in) {
                 put_pod<std::int64_t>(out, o);
             else
                 put_pod<std::int32_t>(out, static_cast<std::int32_t>(o));
-        auto values = list_values(s.child(0), base, offs.back());
+        auto values =
+            child_range<false, "spill: cannot gather a {} list child">(
+                s.child(0), base, offs.back());
         if (!values) return values.error();
         auto put = put_series(out, *values);
         if (!put) return put;
@@ -758,6 +748,18 @@ std::FILE* open_file(dstd::CStringView path, dstd::CStringView mode) {
     return std::fopen(path.c_str(), mode.c_str());
 }
 
+// The messages are template arguments because make_error checks a format at
+// compile time.
+template <class R, dstd::FixedString OPEN_MSG, dstd::FixedString STAT_MSG>
+dstd::Result<dstd::UniquePtr<R>> open_run(dstd::CStringView path) {
+    dstd::ScopedFile is(open_file(path, "rb"));
+    if (!is) return common::make_error<OPEN_MSG>(common::ErrorCode::Io, path);
+    const auto sized = dstd::fs::file_size(path);
+    if (!sized)
+        return common::make_error<STAT_MSG>(common::ErrorCode::Io, path);
+    return dstd::make_unique<R>(std::move(is), *sized);
+}
+
 }  // namespace
 
 struct Writer::Codec {
@@ -891,15 +893,8 @@ Reader::Reader(dstd::ScopedFile is, std::uint64_t size)
     : is_(std::move(is)), size_(size) {}
 
 dstd::Result<dstd::UniquePtr<Reader>> Reader::open(dstd::CStringView path) {
-    dstd::ScopedFile is(open_file(path, "rb"));
-    if (!is)
-        return common::make_error<"spill: cannot open run file {}">(
-            common::ErrorCode::Io, path);
-    const auto sized = dstd::fs::file_size(path);
-    if (!sized)
-        return common::make_error<"spill: cannot stat run file {}">(
-            common::ErrorCode::Io, path);
-    return dstd::make_unique<Reader>(std::move(is), *sized);
+    return open_run<Reader, "spill: cannot open run file {}",
+                    "spill: cannot stat run file {}">(path);
 }
 
 Reader::~Reader() = default;
@@ -1098,16 +1093,10 @@ AggRunReader::AggRunReader(dstd::ScopedFile is, std::uint64_t size)
 
 dstd::Result<dstd::UniquePtr<AggRunReader>> AggRunReader::open(
     dstd::CStringView path) {
-    dstd::ScopedFile is(open_file(path, "rb"));
-    if (!is)
-        return common::make_error<"agg spill: cannot open run {}">(
-            common::ErrorCode::Io, path);
-    const auto sized = dstd::fs::file_size(path);
-    if (!sized)
-        return common::make_error<"agg spill: cannot stat run {}">(
-            common::ErrorCode::Io, path);
-    auto reader = dstd::make_unique<AggRunReader>(std::move(is), *sized);
-    auto first = reader->advance();
+    auto reader = open_run<AggRunReader, "agg spill: cannot open run {}",
+                           "agg spill: cannot stat run {}">(path);
+    if (!reader) return reader.error();
+    auto first = (*reader)->advance();
     if (!first) return first.error();
     return reader;
 }

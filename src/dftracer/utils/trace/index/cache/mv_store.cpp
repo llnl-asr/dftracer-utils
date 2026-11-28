@@ -76,21 +76,23 @@ void replace_all(dstd::String& s, dstd::StringView from, dstd::StringView to) {
 // and manifest carry the exact query.
 dstd::String sanitize_predicate(dstd::StringView canonical) {
     dstd::String s(canonical);
-    replace_all(s, " not in ", "-nin-");
-    replace_all(s, " not like ", "-notlike-");
-    replace_all(s, " not ilike ", "-notilike-");
-    replace_all(s, " ilike ", "-ilike-");
-    replace_all(s, " like ", "-like-");
-    replace_all(s, " >= ", "-ge-");
-    replace_all(s, " <= ", "-le-");
-    replace_all(s, " == ", "-eq-");
-    replace_all(s, " != ", "-ne-");
-    replace_all(s, " > ", "-gt-");
-    replace_all(s, " < ", "-lt-");
-    replace_all(s, " in ", "-in-");
-    replace_all(s, " and ", "__");
-    replace_all(s, " or ", "--or--");
-    replace_all(s, "not (", "not-");
+    static constexpr dstd::StringView WORDS[][2] = {
+        {" not in ", "-nin-"},
+        {" not like ", "-notlike-"},
+        {" not ilike ", "-notilike-"},
+        {" ilike ", "-ilike-"},
+        {" like ", "-like-"},
+        {" >= ", "-ge-"},
+        {" <= ", "-le-"},
+        {" == ", "-eq-"},
+        {" != ", "-ne-"},
+        {" > ", "-gt-"},
+        {" < ", "-lt-"},
+        {" in ", "-in-"},
+        {" and ", "__"},
+        {" or ", "--or--"},
+        {"not (", "not-"}};
+    for (const auto& word : WORDS) replace_all(s, word[0], word[1]);
 
     dstd::String out;
     out.reserve(s.size());

@@ -38,6 +38,48 @@ struct Budget {
 
 Pool& root() { return Manager::get().root(); }
 
+/// A budget of 64 MiB, a child of the root with the limit @p limit (zero for
+/// none) and a holder of @p reclaimable bytes attached to it.
+struct Attached {
+    explicit Attached(std::size_t reclaimable, std::size_t limit = 0)
+        : a(root().child("a", PoolKind::Scratch, Limits{limit})),
+          holder(reclaimable),
+          slot(PoolAccess::attach(*a, holder)) {}
+
+    /// Reserves @p first bytes in the pool, then @p second more, which must
+    /// wait for the holder.
+    void crowd(std::size_t first, std::size_t second) {
+        held = PoolAccess::reserve(*a, first);
+        over = PoolAccess::reserve(*a, second);
+        CHECK(over.status() == Status::Pending);
+    }
+
+    Budget budget{64 * MIB};
+    PoolHandle a;
+    Holder holder;
+    ReclaimSlot slot;
+    Reservation held;
+    Reservation over;
+};
+
+/// A budget of 64 MiB, children "a" and "b" of the root and a holder attached
+/// to each.
+struct TwoHolders {
+    TwoHolders(std::size_t first_bytes, std::size_t second_bytes)
+        : first(first_bytes),
+          second(second_bytes),
+          s_first(PoolAccess::attach(*a, first)),
+          s_second(PoolAccess::attach(*b, second)) {}
+
+    Budget budget{64 * MIB};
+    PoolHandle a = root().child("a");
+    PoolHandle b = root().child("b");
+    Holder first;
+    Holder second;
+    ReclaimSlot s_first;
+    ReclaimSlot s_second;
+};
+
 }  // namespace
 
 TEST_CASE("over budget posts to the largest reclaimable slot first") {
@@ -61,78 +103,53 @@ TEST_CASE("over budget posts to the largest reclaimable slot first") {
 }
 
 TEST_CASE("slots under the same child of the root come first") {
-    Budget budget(64 * MIB);
-    PoolHandle a = root().child("a");
-    PoolHandle inner = a->child("inner");
-    PoolHandle b = root().child("b");
-    Holder near(30 * MIB), far(50 * MIB);
-    ReclaimSlot s_near = PoolAccess::attach(*a, near);
-    ReclaimSlot s_far = PoolAccess::attach(*b, far);
+    TwoHolders two(30 * MIB, 50 * MIB);
+    PoolHandle inner = two.a->child("inner");
 
-    Reservation held = PoolAccess::reserve(*b, 40 * MIB);
+    Reservation held = PoolAccess::reserve(*two.b, 40 * MIB);
     REQUIRE(held);
     Reservation over = PoolAccess::reserve(*inner, 40 * MIB);
     CHECK(over.status() == Status::Pending);
-    CHECK(s_near.take_request() == 16 * MIB);
-    CHECK(s_far.take_request() == 0);
+    CHECK(two.s_first.take_request() == 16 * MIB);
+    CHECK(two.s_second.take_request() == 0);
 }
 
 TEST_CASE("a shortfall larger than one slot spills over to the next") {
-    Budget budget(64 * MIB);
-    PoolHandle a = root().child("a");
-    PoolHandle b = root().child("b");
-    Holder first(10 * MIB), second(30 * MIB);
-    ReclaimSlot s_first = PoolAccess::attach(*a, first);
-    ReclaimSlot s_second = PoolAccess::attach(*b, second);
+    TwoHolders two(10 * MIB, 30 * MIB);
 
-    Reservation held = PoolAccess::reserve(*b, 60 * MIB);
+    Reservation held = PoolAccess::reserve(*two.b, 60 * MIB);
     REQUIRE(held);
-    Reservation over = PoolAccess::reserve(*a, 20 * MIB);
+    Reservation over = PoolAccess::reserve(*two.a, 20 * MIB);
     CHECK(over.status() == Status::Pending);
-    CHECK(s_first.take_request() == 10 * MIB);
-    CHECK(s_second.take_request() == 6 * MIB);
+    CHECK(two.s_first.take_request() == 10 * MIB);
+    CHECK(two.s_second.take_request() == 6 * MIB);
 }
 
 TEST_CASE("a request is taken once") {
-    Budget budget(64 * MIB);
-    PoolHandle a = root().child("a");
-    Holder holder(30 * MIB);
-    ReclaimSlot slot = PoolAccess::attach(*a, holder);
-    Reservation held = PoolAccess::reserve(*a, 40 * MIB);
-    REQUIRE(held);
-    Reservation over = PoolAccess::reserve(*a, 40 * MIB);
-    CHECK(over.status() == Status::Pending);
-    CHECK(slot.take_request() == 16 * MIB);
-    CHECK(slot.take_request() == 0);
+    Attached attached(30 * MIB);
+    attached.crowd(40 * MIB, 40 * MIB);
+    REQUIRE(attached.held);
+    CHECK(attached.slot.take_request() == 16 * MIB);
+    CHECK(attached.slot.take_request() == 0);
 }
 
 TEST_CASE("the first reclaimable value is read at attach") {
-    Budget budget(64 * MIB);
-    PoolHandle a = root().child("a");
-    Holder holder(30 * MIB);
-    ReclaimSlot slot = PoolAccess::attach(*a, holder);
-    Reservation held = PoolAccess::reserve(*a, 40 * MIB);
-    Reservation over = PoolAccess::reserve(*a, 40 * MIB);
-    CHECK(over.status() == Status::Pending);
-    CHECK(slot.take_request() == 16 * MIB);
+    Attached attached(30 * MIB);
+    attached.crowd(40 * MIB, 40 * MIB);
+    CHECK(attached.slot.take_request() == 16 * MIB);
 
-    slot.set_reclaimable(0);
-    Reservation again = PoolAccess::reserve(*a, 40 * MIB);
+    attached.slot.set_reclaimable(0);
+    Reservation again = PoolAccess::reserve(*attached.a, 40 * MIB);
     CHECK(again.status() == Status::OverBudget);
-    CHECK(slot.take_request() == 0);
+    CHECK(attached.slot.take_request() == 0);
 }
 
 TEST_CASE("a pending request is not asked for twice") {
-    Budget budget(64 * MIB);
-    PoolHandle a = root().child("a");
-    Holder holder(16 * MIB);
-    ReclaimSlot slot = PoolAccess::attach(*a, holder);
-    Reservation held = PoolAccess::reserve(*a, 40 * MIB);
-    Reservation first = PoolAccess::reserve(*a, 40 * MIB);
-    CHECK(first.status() == Status::Pending);
-    Reservation second = PoolAccess::reserve(*a, 40 * MIB);
+    Attached attached(16 * MIB);
+    attached.crowd(40 * MIB, 40 * MIB);
+    Reservation second = PoolAccess::reserve(*attached.a, 40 * MIB);
     CHECK(second.status() == Status::OverBudget);
-    CHECK(slot.take_request() == 16 * MIB);
+    CHECK(attached.slot.take_request() == 16 * MIB);
 }
 
 TEST_CASE("a reclaiming pool reserves within the headroom") {
@@ -209,38 +226,25 @@ TEST_CASE("a detached slot is never posted to") {
 }
 
 TEST_CASE("a request larger than the budget posts nothing") {
-    Budget budget(64 * MIB);
-    PoolHandle a = root().child("a");
-    Holder holder(50 * MIB);
-    ReclaimSlot slot = PoolAccess::attach(*a, holder);
-    Reservation r = PoolAccess::reserve(*a, 65 * MIB);
+    Attached attached(50 * MIB);
+    Reservation r = PoolAccess::reserve(*attached.a, 65 * MIB);
     CHECK(!r);
     CHECK(r.status() == Status::OverBudget);
-    CHECK(slot.take_request() == 0);
+    CHECK(attached.slot.take_request() == 0);
 }
 
 TEST_CASE("a request larger than a pool limit posts nothing") {
-    Budget budget(64 * MIB);
-    PoolHandle limited =
-        root().child("limited", PoolKind::Scratch, Limits{8 * MIB});
-    Holder holder(50 * MIB);
-    ReclaimSlot slot = PoolAccess::attach(*limited, holder);
-    Reservation r = PoolAccess::reserve(*limited, 9 * MIB);
+    Attached attached(50 * MIB, 8 * MIB);
+    Reservation r = PoolAccess::reserve(*attached.a, 9 * MIB);
     CHECK(r.status() == Status::OverBudget);
-    CHECK(slot.take_request() == 0);
+    CHECK(attached.slot.take_request() == 0);
 }
 
 TEST_CASE("a pool at its limit asks the holders") {
-    Budget budget(64 * MIB);
-    PoolHandle limited =
-        root().child("limited", PoolKind::Scratch, Limits{8 * MIB});
-    Holder holder(6 * MIB);
-    ReclaimSlot slot = PoolAccess::attach(*limited, holder);
-    Reservation held = PoolAccess::reserve(*limited, 6 * MIB);
-    REQUIRE(held);
-    Reservation over = PoolAccess::reserve(*limited, 4 * MIB);
-    CHECK(over.status() == Status::Pending);
-    CHECK(slot.take_request() == 2 * MIB);
+    Attached attached(6 * MIB, 8 * MIB);
+    attached.crowd(6 * MIB, 4 * MIB);
+    REQUIRE(attached.held);
+    CHECK(attached.slot.take_request() == 2 * MIB);
 }
 
 TEST_CASE("the reclaimer table fills and frees") {

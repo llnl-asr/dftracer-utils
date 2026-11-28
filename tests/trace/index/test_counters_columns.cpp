@@ -27,6 +27,7 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/trace_index_helpers.h>
 
 #include <algorithm>
 #include <cmath>
@@ -50,43 +51,35 @@ constexpr std::size_t CHECKPOINT_SIZE = 2048;
 // counters skip. App counters and plain events share the trace and are not
 // counters at all.
 dstd::String write_trace(dstd::CStringView dir) {
-    const dstd::String pfw = dstd::String(dir) + "/counters.pfw";
-    {
-        dstd::String out;
-        for (int i = 0; i < 24; ++i) {
-            const dstd::String host = (i % 2 == 0) ? "h1" : "h2";
-            const std::uint64_t ts =
-                BASE_TS + static_cast<std::uint64_t>(i) * 130'000;
+    dstd::String out;
+    for (int i = 0; i < 24; ++i) {
+        const dstd::String host = (i % 2 == 0) ? "h1" : "h2";
+        const std::uint64_t ts =
+            BASE_TS + static_cast<std::uint64_t>(i) * 130'000;
+        dstd::fmt_append<
+            "{\"ph\":2,\"name\":\"cpu\",\"cat\":\"sys\",\"pid\":1,"
+            "\"tid\":1,\"ts\":{},\"args\":{\"hhash\":\"{}\",\"util\":{},"
+            "\"num\":{}}}\n">(out, ts, host, (i + 0.5), (10 + i));
+        if (i % 6 == 0)
+            dstd::fmt_append<
+                "{\"ph\":2,\"name\":\"mem\",\"cat\":\"sys\",\"pid\":1,"
+                "\"tid\":1,\"ts\":{},\"args\":{\"hhash\":\"{}\",\"used\":{}"
+                "}}\n">(out, ts + 7'000, host, (1000 + i));
+        if (i % 3 == 0)
             dstd::fmt_append<
                 "{\"ph\":2,\"name\":\"cpu\",\"cat\":\"sys\",\"pid\":1,"
-                "\"tid\":1,\"ts\":{},\"args\":{\"hhash\":\"{}\",\"util\":{},"
-                "\"num\":{}}}\n">(out, ts, host, (i + 0.5), (10 + i));
-            if (i % 6 == 0)
-                dstd::fmt_append<
-                    "{\"ph\":2,\"name\":\"mem\",\"cat\":\"sys\",\"pid\":1,"
-                    "\"tid\":1,\"ts\":{},\"args\":{\"hhash\":\"{}\",\"used\":{}"
-                    "}}\n">(out, ts + 7'000, host, (1000 + i));
-            if (i % 3 == 0)
-                dstd::fmt_append<
-                    "{\"ph\":2,\"name\":\"cpu\",\"cat\":\"sys\",\"pid\":1,"
-                    "\"tid\":1,\"ts\":{},\"args\":{\"hhash\":\"{}\",\"count\":"
-                    "5,\"util\":99.0}}\n">(out, ts + 11'000, host);
-            dstd::fmt_append<
-                "{\"ph\":2,\"name\":\"faults\",\"cat\":\"app\",\"pid\":1,"
-                "\"tid\":1,\"ts\":{},\"args\":{\"count\":2}}\n">(out,
-                                                                 ts + 3'000);
-            dstd::fmt_append<
-                "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,"
-                "\"tid\":1,\"ts\":{},\"dur\":10,\"args\":{\"size\":4096}}\n">(
-                out, ts + 5'000);
-        }
-        dstd::fs::write_file(dstd::PathView(pfw), out).discard();
+                "\"tid\":1,\"ts\":{},\"args\":{\"hhash\":\"{}\",\"count\":"
+                "5,\"util\":99.0}}\n">(out, ts + 11'000, host);
+        dstd::fmt_append<
+            "{\"ph\":2,\"name\":\"faults\",\"cat\":\"app\",\"pid\":1,"
+            "\"tid\":1,\"ts\":{},\"args\":{\"count\":2}}\n">(out, ts + 3'000);
+        dstd::fmt_append<
+            "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,"
+            "\"tid\":1,\"ts\":{},\"dur\":10,\"args\":{\"size\":4096}}\n">(
+            out, ts + 5'000);
     }
-    const dstd::String gz = pfw + ".gz";
-    REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(
-        pfw, gz, CHECKPOINT_SIZE));
-    dstd::fs::remove(pfw).discard();
-    return gz;
+    return trace_index_helpers::write_multimember_gz(dir, "counters.pfw", out,
+                                                     CHECKPOINT_SIZE);
 }
 
 IndexerOptions with_aggregation(dstd::CStringView index_dir) {
@@ -135,27 +128,31 @@ Expected expected_groups() {
     return out;
 }
 
-dstd::Vector<dstd::String> string_column(const dataframe::DataFrame& df,
-                                         dstd::StringView name) {
-    dstd::Vector<dstd::String> out;
+template <class OnCell>
+void each_cell(const dataframe::DataFrame& df, dstd::StringView name,
+               OnCell on_cell) {
     for (std::size_t i = 0; i < df.names.size(); ++i)
         if (dstd::StringView(df.names[i]) == dstd::StringView(name)) {
             const auto s = df.columns[i].materialize();
-            for (std::int64_t r = 0; r < df.num_rows(); ++r)
-                out.emplace_back(s.string_at(r));
+            for (std::int64_t r = 0; r < df.num_rows(); ++r) on_cell(s, r);
         }
+}
+
+dstd::Vector<dstd::String> string_column(const dataframe::DataFrame& df,
+                                         dstd::StringView name) {
+    dstd::Vector<dstd::String> out;
+    each_cell(df, name, [&](const dataframe::Series& s, std::int64_t r) {
+        out.emplace_back(s.string_at(r));
+    });
     return out;
 }
 
 dstd::Vector<double> f64_column(const dataframe::DataFrame& df,
                                 dstd::StringView name) {
     dstd::Vector<double> out;
-    for (std::size_t i = 0; i < df.names.size(); ++i)
-        if (dstd::StringView(df.names[i]) == dstd::StringView(name)) {
-            const auto s = df.columns[i].materialize();
-            for (std::int64_t r = 0; r < df.num_rows(); ++r)
-                out.push_back(s.data<double>()[r]);
-        }
+    each_cell(df, name, [&](const dataframe::Series& s, std::int64_t r) {
+        out.push_back(s.data<double>()[r]);
+    });
     return out;
 }
 
@@ -251,6 +248,17 @@ Blocks blocks_of(dstd::CStringView gz, dstd::CStringView idx) {
     return out;
 }
 
+auto build_and_collect(dstd::CStringView gz, dstd::CStringView idx) {
+    dftu_utils_test::ok(
+        dftu_utils_test::ok(
+            Indexer::open({dstd::String(gz)}, with_aggregation(idx)))
+            .build());
+    return dftu_utils_test::ok(
+        trace::views::View::from_files({{dstd::String(gz), dstd::String(idx)}})
+            .collect_index_records()
+            .get());
+}
+
 }  // namespace
 
 TEST_SUITE("CountersColumns") {
@@ -258,16 +266,7 @@ TEST_SUITE("CountersColumns") {
         dftu_utils_test::TestEnvironment env(10);
         const auto gz = write_trace(env.dir());
         const dstd::String idx = env.dir() + "/idx";
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                Indexer::open({dstd::String(dstd::StringView(gz))},
-                              with_aggregation(idx)))
-                .build());
-        const auto typed =
-            dftu_utils_test::ok(trace::views::View::from_files(
-                                    {{dstd::String(gz), dstd::String(idx)}})
-                                    .collect_index_records()
-                                    .get());
+        const auto typed = build_and_collect(gz, idx);
         check_against(typed.counters, expected_groups());
 
         // The trace spans several chunks, and the counters still come out as
@@ -282,16 +281,7 @@ TEST_SUITE("CountersColumns") {
         dftu_utils_test::TestEnvironment env(10);
         const auto gz = write_trace(env.dir());
         const dstd::String idx = env.dir() + "/idx";
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                Indexer::open({dstd::String(dstd::StringView(gz))},
-                              with_aggregation(idx)))
-                .build());
-        const auto whole =
-            dftu_utils_test::ok(trace::views::View::from_files(
-                                    {{dstd::String(gz), dstd::String(idx)}})
-                                    .collect_index_records()
-                                    .get());
+        const auto whole = build_and_collect(gz, idx);
         check_against(whole.counters, expected_groups());
 
         // The split falls on the second shard the groups name, so both halves

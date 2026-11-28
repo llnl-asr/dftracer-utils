@@ -42,6 +42,26 @@ concept Codec =
         { codec.deserialize(bytes) } -> std::same_as<dstd::Result<T>>;
     };
 
+namespace detail {
+
+/// The values of @p bytes as an owned vector, which is the one copy a typed
+/// result makes out of the shared buffer. Bytes that are not a whole number of
+/// values came from a peer that broke the protocol and give an error.
+template <class T>
+dstd::Result<dstd::Vector<T>> vector_of(dstd::Span<const std::byte> bytes) {
+    if (bytes.size() % sizeof(T) != 0) {
+        return dstd::Unexpected(dstd::Error::from_format<
+                                "{} bytes are not a whole number of {}-byte "
+                                "values">(dstd::Condition::InvalidArgument,
+                                          bytes.size(), sizeof(T)));
+    }
+    dstd::Vector<T> out(bytes.size() / sizeof(T));
+    if (!bytes.empty()) std::memcpy(out.data(), bytes.data(), bytes.size());
+    return dstd::Result<dstd::Vector<T>>(std::move(out));
+}
+
+}  // namespace detail
+
 /// The codec of a @ref dstd::String, its bytes, with no length head, since the
 /// block of a rank already has one.
 struct StringCodec {
@@ -75,16 +95,7 @@ struct VectorCodec {
 
     dstd::Result<dstd::Vector<T>> deserialize(
         dstd::Span<const std::byte> bytes) const {
-        if (bytes.size() % sizeof(T) != 0) {
-            return dstd::Unexpected(
-                dstd::Error::from_format<
-                    "{} bytes are not a whole number of {}-byte "
-                    "values">(dstd::Condition::InvalidArgument, bytes.size(),
-                              sizeof(T)));
-        }
-        dstd::Vector<T> out(bytes.size() / sizeof(T));
-        if (!bytes.empty()) std::memcpy(out.data(), bytes.data(), bytes.size());
-        return out;
+        return detail::vector_of<T>(bytes);
     }
 };
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/domains/analysis/provenance/provenance_graph.h>
+#include <dftracer/utils/domains/server/json_builder.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -136,15 +137,25 @@ void add_pid(dstd::Vector<std::int64_t>& v, std::int64_t pid) {
     if (std::find(v.begin(), v.end(), pid) == v.end()) v.push_back(pid);
 }
 
-void ingest(Acc& a, dstd::StringView line) {
+// Parses `line` into its object and the object under its `args`; false when
+// it has no such pair. The result stays valid until the thread's next parse.
+bool parse_record(dstd::StringView line, simdjson::dom::object& root,
+                  simdjson::dom::object& args) {
     thread_local simdjson::dom::parser parser;
     auto doc = parser.parse(line.data(), line.size());
     if (doc.error()) doc = json::parse_refused(parser, line);
-    if (doc.error() || !doc.value_unsafe().is_object()) return;
-    auto root = doc.value_unsafe().get_object().value_unsafe();
+    if (doc.error() || !doc.value_unsafe().is_object()) return false;
+    root = doc.value_unsafe().get_object().value_unsafe();
     auto args_r = root["args"];
-    if (args_r.error() || !args_r.is_object()) return;
-    auto args = args_r.get_object().value_unsafe();
+    if (args_r.error() || !args_r.is_object()) return false;
+    args = args_r.get_object().value_unsafe();
+    return true;
+}
+
+void ingest(Acc& a, dstd::StringView line) {
+    simdjson::dom::object root;
+    simdjson::dom::object args;
+    if (!parse_record(line, root, args)) return;
     std::int64_t pid = int_field(root, "pid", 0);
 
     auto key = str_field(args, "name");
@@ -327,13 +338,13 @@ Acc merge(Acc&& x, Acc&& y) {
             continue;
         }
         auto& t = it->second;
-        t.used.insert(t.used.end(), act.used.begin(), act.used.end());
-        t.generated.insert(t.generated.end(), act.generated.begin(),
-                           act.generated.end());
-        t.invalidated.insert(t.invalidated.end(), act.invalidated.begin(),
-                             act.invalidated.end());
-        t.updated.insert(t.updated.end(), act.updated.begin(),
-                         act.updated.end());
+        const auto append = [](auto& to, const auto& from) {
+            to.insert(to.end(), from.begin(), from.end());
+        };
+        append(t.used, act.used);
+        append(t.generated, act.generated);
+        append(t.invalidated, act.invalidated);
+        append(t.updated, act.updated);
         if (act.has_main) {
             t.has_main = true;
             t.name = std::move(act.name);
@@ -498,14 +509,9 @@ void add_io(IoAcc& a, dstd::StringView aid, dstd::StringView fhash,
 }
 
 void ingest_io(IoAcc& a, const SpanIndex& spans, dstd::StringView line) {
-    thread_local simdjson::dom::parser parser;
-    auto doc = parser.parse(line.data(), line.size());
-    if (doc.error()) doc = json::parse_refused(parser, line);
-    if (doc.error() || !doc.value_unsafe().is_object()) return;
-    auto root = doc.value_unsafe().get_object().value_unsafe();
-    auto args_r = root["args"];
-    if (args_r.error() || !args_r.is_object()) return;
-    auto args = args_r.get_object().value_unsafe();
+    simdjson::dom::object root;
+    simdjson::dom::object args;
+    if (!parse_record(line, root, args)) return;
     auto name = str_field(root, "name");
     // FH (file) and SH (string) hash records: args.name = text, .value = hash.
     if (name == "FH" || name == "SH") {
@@ -682,205 +688,83 @@ dstd::Pair<dstd::String, dstd::String> split_mount(
 }
 
 dstd::String ProvenanceGraph::to_json() const {
+    using server::append_each;
+    using server::append_key;
+    using server::append_members;
     simdjson::builder::string_builder b;
     b.start_object();
-    b.escape_and_append_with_quotes("entities");
-    b.append_colon();
-    b.start_array();
-    for (std::size_t i = 0; i < entities.size(); ++i) {
-        const auto& e = entities[i];
-        if (i) b.append_comma();
-        b.start_object();
-        b.append_key_value("hash", e.hash);
-        b.append_comma();
-        b.append_key_value("type", e.type);
-        b.append_comma();
-        b.append_key_value("id", e.id);
-        b.append_comma();
-        b.append_key_value("store", e.store);
-        b.append_comma();
-        b.append_key_value("uri", e.uri);
-        b.append_comma();
-        b.escape_and_append_with_quotes("pids");
-        b.append_colon();
+    bool first_section = true;
+    const auto section = [&](dstd::StringView key, const auto& items,
+                             auto&& write) {
+        if (!first_section) b.append_comma();
+        first_section = false;
+        append_key(b, key);
         b.start_array();
-        for (std::size_t k = 0; k < e.pids.size(); ++k) {
-            if (k) b.append_comma();
-            b.append(e.pids[k]);
-        }
+        append_each(b, items, [&](const auto& item) {
+            b.start_object();
+            write(item);
+            b.end_object();
+        });
         b.end_array();
-        b.end_object();
-    }
-    b.end_array();
+    };
+    section("entities", entities, [&](const auto& e) {
+        append_members(b, "hash", e.hash, "type", e.type, "id", e.id, "store",
+                       e.store, "uri", e.uri);
+        b.append_comma();
+        append_key(b, "pids");
+        b.start_array();
+        append_each(b, e.pids, [&](const auto& pid) { b.append(pid); });
+        b.end_array();
+    });
+    section("entity_relations", entity_relations, [&](const auto& r) {
+        append_members(b, "relation", r.relation, "subject", r.subject,
+                       "object", r.object);
+    });
+    section("types", types, [&](const auto& t) {
+        append_members(b, "name", t.name, "role", t.role, "description",
+                       t.description);
+    });
+    section("activities", activities, [&](const auto& a) {
+        append_members(b, "aid", a.aid, "name", a.name, "activity", a.activity,
+                       "pid", a.pid, "ts", a.ts, "dur", a.dur);
+        const auto list = [&](dstd::StringView key, const auto& values) {
+            b.append_comma();
+            append_key(b, key);
+            str_array(b, values);
+        };
+        list("used", a.used);
+        list("generated", a.generated);
+        list("invalidated", a.invalidated);
+        list("updated", a.updated);
+        b.append_comma();
+        append_members(b, "cat", a.cat);
+    });
+    section("files", files, [&](const auto& f) {
+        append_members(b, "fhash", f.fhash, "path", f.path, "mount", f.mount,
+                       "rel", f.rel);
+    });
+    section("mounts", mounts, [&](const auto& m) {
+        append_members(b, "path", m.path, "fstype", m.fstype);
+    });
+    section("accesses", accesses, [&](const auto& x) {
+        append_members(b, "aid", x.aid, "fhash", x.fhash, "path", x.path, "op",
+                       x.op, "calls", x.calls, "bytes", x.bytes);
+    });
+    section("entity_files", entity_files, [&](const auto& e) {
+        append_members(b, "entity", e.entity, "fhash", e.fhash, "path", e.path);
+    });
     b.append_comma();
-    b.escape_and_append_with_quotes("entity_relations");
-    b.append_colon();
-    b.start_array();
-    for (std::size_t i = 0; i < entity_relations.size(); ++i) {
-        if (i) b.append_comma();
-        b.start_object();
-        b.append_key_value("relation", entity_relations[i].relation);
-        b.append_comma();
-        b.append_key_value("subject", entity_relations[i].subject);
-        b.append_comma();
-        b.append_key_value("object", entity_relations[i].object);
-        b.end_object();
-    }
-    b.end_array();
-    b.append_comma();
-    b.escape_and_append_with_quotes("types");
-    b.append_colon();
-    b.start_array();
-    for (std::size_t i = 0; i < types.size(); ++i) {
-        if (i) b.append_comma();
-        b.start_object();
-        b.append_key_value("name", types[i].name);
-        b.append_comma();
-        b.append_key_value("role", types[i].role);
-        b.append_comma();
-        b.append_key_value("description", types[i].description);
-        b.end_object();
-    }
-    b.end_array();
-    b.append_comma();
-    b.escape_and_append_with_quotes("activities");
-    b.append_colon();
-    b.start_array();
-    for (std::size_t i = 0; i < activities.size(); ++i) {
-        const auto& a = activities[i];
-        if (i) b.append_comma();
-        b.start_object();
-        b.append_key_value("aid", a.aid);
-        b.append_comma();
-        b.append_key_value("name", a.name);
-        b.append_comma();
-        b.append_key_value("activity", a.activity);
-        b.append_comma();
-        b.append_key_value("pid", a.pid);
-        b.append_comma();
-        b.append_key_value("ts", a.ts);
-        b.append_comma();
-        b.append_key_value("dur", a.dur);
-        b.append_comma();
-        b.escape_and_append_with_quotes("used");
-        b.append_colon();
-        str_array(b, a.used);
-        b.append_comma();
-        b.escape_and_append_with_quotes("generated");
-        b.append_colon();
-        str_array(b, a.generated);
-        b.append_comma();
-        b.escape_and_append_with_quotes("invalidated");
-        b.append_colon();
-        str_array(b, a.invalidated);
-        b.append_comma();
-        b.escape_and_append_with_quotes("updated");
-        b.append_colon();
-        str_array(b, a.updated);
-        b.append_comma();
-        b.append_key_value("cat", a.cat);
-        b.end_object();
-    }
-    b.end_array();
-    b.append_comma();
-    b.escape_and_append_with_quotes("files");
-    b.append_colon();
-    b.start_array();
-    for (std::size_t i = 0; i < files.size(); ++i) {
-        const auto& f = files[i];
-        if (i) b.append_comma();
-        b.start_object();
-        b.append_key_value("fhash", f.fhash);
-        b.append_comma();
-        b.append_key_value("path", f.path);
-        b.append_comma();
-        b.append_key_value("mount", f.mount);
-        b.append_comma();
-        b.append_key_value("rel", f.rel);
-        b.end_object();
-    }
-    b.end_array();
-    b.append_comma();
-    b.escape_and_append_with_quotes("mounts");
-    b.append_colon();
-    b.start_array();
-    for (std::size_t i = 0; i < mounts.size(); ++i) {
-        if (i) b.append_comma();
-        b.start_object();
-        b.append_key_value("path", mounts[i].path);
-        b.append_comma();
-        b.append_key_value("fstype", mounts[i].fstype);
-        b.end_object();
-    }
-    b.end_array();
-    b.append_comma();
-    b.escape_and_append_with_quotes("accesses");
-    b.append_colon();
-    b.start_array();
-    for (std::size_t i = 0; i < accesses.size(); ++i) {
-        const auto& x = accesses[i];
-        if (i) b.append_comma();
-        b.start_object();
-        b.append_key_value("aid", x.aid);
-        b.append_comma();
-        b.append_key_value("fhash", x.fhash);
-        b.append_comma();
-        b.append_key_value("path", x.path);
-        b.append_comma();
-        b.append_key_value("op", x.op);
-        b.append_comma();
-        b.append_key_value("calls", x.calls);
-        b.append_comma();
-        b.append_key_value("bytes", x.bytes);
-        b.end_object();
-    }
-    b.end_array();
-    b.append_comma();
-    b.escape_and_append_with_quotes("entity_files");
-    b.append_colon();
-    b.start_array();
-    for (std::size_t i = 0; i < entity_files.size(); ++i) {
-        if (i) b.append_comma();
-        b.start_object();
-        b.append_key_value("entity", entity_files[i].entity);
-        b.append_comma();
-        b.append_key_value("fhash", entity_files[i].fhash);
-        b.append_comma();
-        b.append_key_value("path", entity_files[i].path);
-        b.end_object();
-    }
-    b.end_array();
-    b.append_comma();
-    b.escape_and_append_with_quotes("stats");
-    b.append_colon();
+    append_key(b, "stats");
     b.start_object();
-    b.append_key_value("entities", entities.size());
-    b.append_comma();
-    b.append_key_value("activities", activities.size());
-    b.append_comma();
-    b.append_key_value("entity_records", stats.entity_records);
-    b.append_comma();
-    b.append_key_value("prov_events", stats.prov_events);
-    b.append_comma();
-    b.append_key_value("cont_events", stats.cont_events);
-    b.append_comma();
-    b.append_key_value("dangling_hashes", stats.dangling_hashes);
-    b.append_comma();
-    b.append_key_value("isolated_entities", stats.isolated_entities);
-    b.append_comma();
-    b.append_key_value("truncated_activities", stats.truncated_activities);
-    b.append_comma();
-    b.append_key_value("orphan_chunks", stats.orphan_chunks);
-    b.append_comma();
-    b.append_key_value("files", files.size());
-    b.append_comma();
-    b.append_key_value("mounts", mounts.size());
-    b.append_comma();
-    b.append_key_value("io_events", stats.io_events);
-    b.append_comma();
-    b.append_key_value("io_attributed", stats.io_attributed);
-    b.append_comma();
-    b.append_key_value("files_excluded", stats.files_excluded);
+    append_members(
+        b, "entities", entities.size(), "activities", activities.size(),
+        "entity_records", stats.entity_records, "prov_events",
+        stats.prov_events, "cont_events", stats.cont_events, "dangling_hashes",
+        stats.dangling_hashes, "isolated_entities", stats.isolated_entities,
+        "truncated_activities", stats.truncated_activities, "orphan_chunks",
+        stats.orphan_chunks, "files", files.size(), "mounts", mounts.size(),
+        "io_events", stats.io_events, "io_attributed", stats.io_attributed,
+        "files_excluded", stats.files_excluded);
     b.end_object();
     b.end_object();
     dstd::StringView text;
@@ -1014,10 +898,11 @@ coro::CoroTask<dstd::Result<ProvenanceGraph>> extract_provenance_graph(
         g.files.push_back(std::move(f));
     }
     for (auto& [m, t] : mount_type) g.mounts.push_back(ProvenanceMount{m, t});
-    std::sort(g.files.begin(), g.files.end(),
-              [](const auto& x, const auto& y) { return x.path < y.path; });
-    std::sort(g.mounts.begin(), g.mounts.end(),
-              [](const auto& x, const auto& y) { return x.path < y.path; });
+    const auto by_path = [](const auto& x, const auto& y) {
+        return x.path < y.path;
+    };
+    std::sort(g.files.begin(), g.files.end(), by_path);
+    std::sort(g.mounts.begin(), g.mounts.end(), by_path);
     std::sort(g.accesses.begin(), g.accesses.end(),
               [](const auto& x, const auto& y) {
                   return std::tie(x.aid, x.path, x.op) <

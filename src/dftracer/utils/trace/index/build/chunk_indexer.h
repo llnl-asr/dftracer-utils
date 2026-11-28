@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -225,13 +226,12 @@ struct IndexedDimensions {
             }
         };
 
-        check_dim(dstd::String("name"), config.index_name);
-        check_dim(dstd::String("cat"), config.index_cat);
-        check_dim(dstd::String("pid"), config.index_pid);
-        check_dim(dstd::String("tid"), config.index_tid);
-        check_dim(dstd::String("hhash"), config.index_hhash);
-        check_dim(dstd::String("fhash"), config.index_fhash);
-        check_dim(dstd::String("shash"), config.index_shash);
+        const dstd::Pair<dstd::StringView, bool> indexed[] = {
+            {"name", config.index_name},   {"cat", config.index_cat},
+            {"pid", config.index_pid},     {"tid", config.index_tid},
+            {"hhash", config.index_hhash}, {"fhash", config.index_fhash},
+            {"shash", config.index_shash}};
+        for (const auto& [name, enabled] : indexed) check_dim(name, enabled);
 
         for (const auto& dim : config.extra_dimensions) {
             check_dim(dim, true);

@@ -4,45 +4,14 @@
 // call, and the plan keeps that node alive.
 
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/internal/cached_state.h>
 #include <dftracer/utils/dataframe/internal/node_registry.h>
 #include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/hash_map.h>
-#include <dftracer/utils/dstd/optional.h>
-#include <dftracer/utils/dstd/shutdown.h>
-#include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/dstd/string.h>
 
-#include <mutex>
+#include <utility>
 
 namespace dftracer::utils::dataframe {
-namespace {
-
-struct Nodes {
-    std::mutex mutex;
-    dstd::Optional<dstd::HashMap<dstd::String, dstd::SharedPtr<NodeImpl>>>
-        by_name;
-};
-
-Nodes& registry() {
-    Nodes& held = dstd::Singleton<Nodes>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            Nodes& dropped = dstd::Singleton<Nodes>::get();
-            const std::lock_guard<std::mutex> lock(dropped.mutex);
-            dropped.by_name.reset();
-        });
-        return true;
-    }();
-    return held;
-}
-
-dstd::HashMap<dstd::String, dstd::SharedPtr<NodeImpl>>& nodes() {
-    Nodes& n = registry();
-    if (!n.by_name) n.by_name.emplace();
-    return *n.by_name;
-}
-
-}  // namespace
 
 dstd::Result<void> register_node(dstd::StringView name,
                                  dstd::SharedPtr<NodeImpl> impl) {
@@ -51,28 +20,15 @@ dstd::Result<void> register_node(dstd::StringView name,
             "node register: the name and the node must be set">(
             dstd::Condition::InvalidArgument);
     }
-    std::lock_guard<std::mutex> lock(registry().mutex);
-    auto& reg = nodes();
-    if (reg.find(name) != reg.end()) {
+    if (!NameRegistry<NodeImpl>::add(name, std::move(impl))) {
         return dstd::Error::from_format<"node '{}' is already registered">(
             dstd::Condition::InvalidArgument, name);
     }
-    reg.emplace(dstd::String(name), std::move(impl));
     return {};
 }
 
 bool unregister_node(dstd::StringView name) {
-    dstd::SharedPtr<NodeImpl> removed;
-    {
-        std::lock_guard<std::mutex> lock(registry().mutex);
-        auto& reg = nodes();
-        auto it = reg.find(name);
-        if (it == reg.end()) return false;
-        removed = std::move(it->second);
-        reg.erase(it);
-    }
-    // Released outside the lock: the node's destructor may be plugin code.
-    return true;
+    return NameRegistry<NodeImpl>::remove(name);
 }
 
 dstd::String explain_line(dstd::StringView label,
@@ -90,10 +46,7 @@ dstd::String explain_line(dstd::StringView label,
 }
 
 dstd::SharedPtr<NodeImpl> find_node(dstd::StringView name) {
-    std::lock_guard<std::mutex> lock(registry().mutex);
-    auto it = nodes().find(name);
-    if (it == nodes().end()) return nullptr;
-    return it->second;
+    return NameRegistry<NodeImpl>::find(name);
 }
 
 }  // namespace dftracer::utils::dataframe

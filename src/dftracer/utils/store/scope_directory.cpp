@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/little_endian.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/store/scope_directory.h>
 #include <dftracer/utils/store/varint.h>
 
@@ -17,81 +19,69 @@ namespace {
 constexpr std::size_t COUNT_BYTES = 4;
 constexpr std::size_t SLOT_BYTES = 16;
 
-dstd::Unexpected<dstd::Error> parse_error() {
-    return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Parse));
-}
-
-dstd::Unexpected<dstd::Error> invalid_error() {
-    return dstd::Unexpected<dstd::Error>(
-        dstd::Error(dstd::Condition::InvalidArgument));
-}
-
-const std::uint8_t* data_of(dstd::ByteView bytes) {
-    return reinterpret_cast<const std::uint8_t*>(bytes.data());
-}
-
 int compare_views(dstd::StringView a, dstd::StringView b) {
     const int cmp = a.compare(b);
     return cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
 }
 
-class Cursor {
-   public:
-    explicit Cursor(dstd::ByteView bytes) : bytes_(bytes) {}
+void append_slot(dstd::Vector<std::uint8_t>& slots, std::size_t key_at,
+                 std::size_t payload_at, std::size_t end) {
+    dstd::append_u32_le(slots, static_cast<std::uint32_t>(key_at));
+    dstd::append_u32_le(slots, static_cast<std::uint32_t>(payload_at - key_at));
+    dstd::append_u32_le(slots, static_cast<std::uint32_t>(payload_at));
+    dstd::append_u32_le(slots, static_cast<std::uint32_t>(end - payload_at));
+}
 
-    bool varint(std::uint64_t& out) {
-        if (at_ >= bytes_.size()) return false;
-        const auto* begin = data_of(bytes_);
-        const std::uint8_t* p = begin + at_;
-        if (!dstd::read_varint(p, begin + bytes_.size(), out)) return false;
-        at_ = static_cast<std::size_t>(p - begin);
-        return true;
+/// The table bytes: the entry count, the slots, then the data. A table whose
+/// offsets do not fit 32 bits is refused.
+dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> finish_table(
+    std::size_t count, std::size_t data_start,
+    dstd::Span<const std::uint8_t> slots, dstd::Span<const std::uint8_t> data) {
+    if (data_start + data.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return invalid_error();
     }
+    dstd::Vector<std::uint8_t> out;
+    out.reserve(data_start + data.size());
+    dstd::append_u32_le(out, static_cast<std::uint32_t>(count));
+    out.insert(out.end(), slots.begin(), slots.end());
+    out.insert(out.end(), data.begin(), data.end());
+    return out;
+}
 
-    bool u8(std::uint8_t& out) {
-        if (bytes_.size() - at_ < 1) return false;
-        out = data_of(bytes_)[at_++];
-        return true;
+/// The slot count of a table, after every slot is checked to lie in `bytes`.
+dstd::Expected<std::size_t, dstd::Error> checked_slot_count(
+    dstd::ByteView bytes) {
+    if (bytes.size() < COUNT_BYTES) return parse_error();
+    const std::uint64_t count = dstd::read_u32_le(data_of(bytes));
+    if (count > (bytes.size() - COUNT_BYTES) / SLOT_BYTES) return parse_error();
+    for (std::uint64_t i = 0; i < count; ++i) {
+        const std::uint8_t* slot =
+            data_of(bytes) + COUNT_BYTES + i * SLOT_BYTES;
+        const std::uint64_t key_at = dstd::read_u32_le(slot);
+        const std::uint64_t key_size = dstd::read_u32_le(slot + 4);
+        const std::uint64_t payload_at = dstd::read_u32_le(slot + 8);
+        const std::uint64_t payload_size = dstd::read_u32_le(slot + 12);
+        if (key_at > bytes.size() || key_size > bytes.size() - key_at ||
+            payload_at > bytes.size() ||
+            payload_size > bytes.size() - payload_at) {
+            return parse_error();
+        }
     }
+    return static_cast<std::size_t>(count);
+}
 
-    bool u32(std::uint32_t& out) {
-        if (bytes_.size() - at_ < 4) return false;
-        out = dstd::read_u32_le(data_of(bytes_) + at_);
-        at_ += 4;
-        return true;
-    }
+dstd::ByteView slot_key(dstd::ByteView bytes, std::size_t index) {
+    const std::uint8_t* slot =
+        data_of(bytes) + COUNT_BYTES + index * SLOT_BYTES;
+    return bytes.subspan(dstd::read_u32_le(slot), dstd::read_u32_le(slot + 4));
+}
 
-    bool u64(std::uint64_t& out) {
-        if (bytes_.size() - at_ < 8) return false;
-        out = dstd::read_u64_le(data_of(bytes_) + at_);
-        at_ += 8;
-        return true;
-    }
-
-    bool bytes(dstd::ByteView& out) {
-        std::uint64_t length = 0;
-        if (!varint(length) || length > bytes_.size() - at_) return false;
-        out = bytes_.subspan(at_, static_cast<std::size_t>(length));
-        at_ += static_cast<std::size_t>(length);
-        return true;
-    }
-
-    bool text(dstd::StringView& out) {
-        dstd::ByteView view;
-        if (!bytes(view)) return false;
-        out = dstd::StringView(reinterpret_cast<const char*>(view.data()),
-                               view.size());
-        return true;
-    }
-
-    bool done() const { return at_ == bytes_.size(); }
-
-    std::size_t& position() { return at_; }
-
-   private:
-    dstd::ByteView bytes_;
-    std::size_t at_ = 0;
-};
+dstd::ByteView slot_payload(dstd::ByteView bytes, std::size_t index) {
+    const std::uint8_t* slot =
+        data_of(bytes) + COUNT_BYTES + index * SLOT_BYTES;
+    return bytes.subspan(dstd::read_u32_le(slot + 8),
+                         dstd::read_u32_le(slot + 12));
+}
 
 /// Compares a key with (name, version, kind, paths) in directory order,
 /// decoding only as far as it must. `prefix_only` stops after the version.
@@ -99,7 +89,7 @@ class Cursor {
 int compare_key(dstd::ByteView key, dstd::StringView name,
                 std::uint32_t version, ScopeKind kind,
                 dstd::Span<const dstd::String> paths, bool prefix_only) {
-    Cursor cursor(key);
+    ByteCursor cursor(key);
     dstd::StringView key_name;
     std::uint32_t key_version = 0;
     if (!cursor.text(key_name) || !cursor.u32(key_version)) return 1;
@@ -171,23 +161,6 @@ typename V::value_type find_local(const V& sorted, std::uint32_t id) {
     return at != sorted.end() && (*at)->local_id == id ? *at : nullptr;
 }
 
-void append_text(dstd::Vector<std::uint8_t>& out, dstd::StringView text) {
-    encode_varint(out, text.size());
-    const auto* begin = reinterpret_cast<const std::uint8_t*>(text.data());
-    out.insert(out.end(), begin, begin + text.size());
-}
-
-void append_view(dstd::Vector<std::uint8_t>& out, dstd::ByteView bytes) {
-    encode_varint(out, bytes.size());
-    out.insert(out.end(), data_of(bytes), data_of(bytes) + bytes.size());
-}
-
-void append_vector(dstd::Vector<std::uint8_t>& out,
-                   dstd::Span<const std::uint8_t> bytes) {
-    encode_varint(out, bytes.size());
-    out.insert(out.end(), bytes.begin(), bytes.end());
-}
-
 }  // namespace
 
 dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> build_scope_directory(
@@ -213,40 +186,35 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> build_scope_directory(
 
     dstd::Vector<Draft> drafts;
     drafts.reserve(copies.size() + drops.size() + erases.size());
-    for (const CopyItem& copy : copies) {
-        const NamespaceItem* namespace_item =
-            find_local(namespace_ids, copy.namespace_id);
-        const ScopeItem* scope = find_local(scope_ids, copy.scope_id);
-        if (namespace_item == nullptr || scope == nullptr) continue;
+    const auto draft_of = [&](std::uint32_t namespace_id,
+                              std::uint32_t scope_id) -> dstd::Optional<Draft> {
         Draft draft;
-        draft.namespace_item = namespace_item;
-        draft.scope = scope;
-        draft.copies.push_back(&copy);
-        drafts.push_back(std::move(draft));
+        draft.namespace_item = find_local(namespace_ids, namespace_id);
+        draft.scope = find_local(scope_ids, scope_id);
+        if (draft.namespace_item == nullptr || draft.scope == nullptr) {
+            return dstd::nullopt;
+        }
+        return draft;
+    };
+    for (const CopyItem& copy : copies) {
+        auto draft = draft_of(copy.namespace_id, copy.scope_id);
+        if (!draft) continue;
+        draft->copies.push_back(&copy);
+        drafts.push_back(std::move(*draft));
     }
     for (const DropItem& drop : drops) {
-        const NamespaceItem* namespace_item =
-            find_local(namespace_ids, drop.namespace_id);
-        const ScopeItem* scope = find_local(scope_ids, drop.scope_id);
-        if (namespace_item == nullptr || scope == nullptr) continue;
-        Draft draft;
-        draft.namespace_item = namespace_item;
-        draft.scope = scope;
-        draft.drops.push_back(&drop);
-        drafts.push_back(std::move(draft));
+        auto draft = draft_of(drop.namespace_id, drop.scope_id);
+        if (!draft) continue;
+        draft->drops.push_back(&drop);
+        drafts.push_back(std::move(*draft));
     }
     for (const EraseItem& erase : erases) {
         const CopyItem* copy = find_local(copy_ids, erase.copy_id);
         if (copy == nullptr) continue;
-        const NamespaceItem* namespace_item =
-            find_local(namespace_ids, copy->namespace_id);
-        const ScopeItem* scope = find_local(scope_ids, copy->scope_id);
-        if (namespace_item == nullptr || scope == nullptr) continue;
-        Draft draft;
-        draft.namespace_item = namespace_item;
-        draft.scope = scope;
-        draft.erases.push_back(&erase);
-        drafts.push_back(std::move(draft));
+        auto draft = draft_of(copy->namespace_id, copy->scope_id);
+        if (!draft) continue;
+        draft->erases.push_back(&erase);
+        drafts.push_back(std::move(*draft));
     }
     dstd::stable_sort(drafts.begin(), drafts.end(),
                       [](const Draft& a, const Draft& b) {
@@ -308,12 +276,12 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> build_scope_directory(
     const std::size_t data_start = COUNT_BYTES + entries.size() * SLOT_BYTES;
     for (const Draft& entry : entries) {
         const std::size_t key_at = data_start + data.size();
-        append_text(data, entry.namespace_item->name);
+        append_byte_string(data, entry.namespace_item->name);
         dstd::append_u32_le(data, entry.namespace_item->format_version);
         data.push_back(static_cast<std::uint8_t>(entry.scope->kind));
         encode_varint(data, entry.scope->paths.size());
         for (const dstd::String& path : entry.scope->paths) {
-            append_text(data, path);
+            append_byte_string(data, path);
         }
         const std::size_t payload_at = data_start + data.size();
 
@@ -355,8 +323,8 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> build_scope_directory(
             encode_varint(data, static_cast<std::uint64_t>(last - first));
             for (auto at = first; at != last; ++at) {
                 dstd::append_u64_le(data, at->sequence);
-                append_view(data, at->first_key);
-                append_view(data, at->last_key);
+                append_byte_view(data, at->first_key);
+                append_byte_view(data, at->last_key);
                 append_block_handle(data, at->segments);
             }
             std::uint64_t erase_count = 0;
@@ -367,72 +335,42 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> build_scope_directory(
             for (const EraseItem* erase : entry.erases) {
                 if (erase->copy_id != copy->local_id) continue;
                 dstd::append_u64_le(data, erase->ordinal);
-                append_vector(data, erase->begin_key);
-                append_vector(data, erase->end_key);
+                append_byte_vector(data, erase->begin_key);
+                append_byte_vector(data, erase->end_key);
             }
         }
         encode_varint(data, entry.drops.size());
         for (const DropItem* drop : entry.drops) {
             dstd::append_u64_le(data, drop->generation);
-            append_vector(data, drop->begin_key);
-            append_vector(data, drop->end_key);
+            append_byte_vector(data, drop->begin_key);
+            append_byte_vector(data, drop->end_key);
         }
         const std::size_t end = data_start + data.size();
         if (end > std::numeric_limits<std::uint32_t>::max()) {
             return invalid_error();
         }
-        dstd::append_u32_le(slots, static_cast<std::uint32_t>(key_at));
-        dstd::append_u32_le(slots,
-                            static_cast<std::uint32_t>(payload_at - key_at));
-        dstd::append_u32_le(slots, static_cast<std::uint32_t>(payload_at));
-        dstd::append_u32_le(slots,
-                            static_cast<std::uint32_t>(end - payload_at));
+        append_slot(slots, key_at, payload_at, end);
     }
-
-    dstd::Vector<std::uint8_t> out;
-    out.reserve(data_start + data.size());
-    dstd::append_u32_le(out, static_cast<std::uint32_t>(entries.size()));
-    out.insert(out.end(), slots.begin(), slots.end());
-    out.insert(out.end(), data.begin(), data.end());
-    return out;
+    return finish_table(entries.size(), data_start, slots, data);
 }
 
 dstd::Expected<ScopeDirectory, dstd::Error> ScopeDirectory::open(
     dstd::ByteView bytes) {
     ScopeDirectory directory;
     if (bytes.empty()) return directory;
-    if (bytes.size() < COUNT_BYTES) return parse_error();
-    const std::uint64_t count = dstd::read_u32_le(data_of(bytes));
-    if (count > (bytes.size() - COUNT_BYTES) / SLOT_BYTES) return parse_error();
-    for (std::uint64_t i = 0; i < count; ++i) {
-        const std::uint8_t* slot =
-            data_of(bytes) + COUNT_BYTES + i * SLOT_BYTES;
-        const std::uint64_t key_at = dstd::read_u32_le(slot);
-        const std::uint64_t key_size = dstd::read_u32_le(slot + 4);
-        const std::uint64_t payload_at = dstd::read_u32_le(slot + 8);
-        const std::uint64_t payload_size = dstd::read_u32_le(slot + 12);
-        if (key_at > bytes.size() || key_size > bytes.size() - key_at ||
-            payload_at > bytes.size() ||
-            payload_size > bytes.size() - payload_at) {
-            return parse_error();
-        }
-    }
+    const auto count = checked_slot_count(bytes);
+    if (!count) return dstd::Unexpected<dstd::Error>(count.error());
     directory.bytes_ = bytes;
-    directory.count_ = static_cast<std::size_t>(count);
+    directory.count_ = *count;
     return directory;
 }
 
 dstd::ByteView ScopeDirectory::key_bytes(std::size_t index) const {
-    const std::uint8_t* slot =
-        data_of(bytes_) + COUNT_BYTES + index * SLOT_BYTES;
-    return bytes_.subspan(dstd::read_u32_le(slot), dstd::read_u32_le(slot + 4));
+    return slot_key(bytes_, index);
 }
 
 dstd::ByteView ScopeDirectory::payload_bytes(std::size_t index) const {
-    const std::uint8_t* slot =
-        data_of(bytes_) + COUNT_BYTES + index * SLOT_BYTES;
-    return bytes_.subspan(dstd::read_u32_le(slot + 8),
-                          dstd::read_u32_le(slot + 12));
+    return slot_payload(bytes_, index);
 }
 
 std::size_t ScopeDirectory::find(dstd::StringView name,
@@ -480,7 +418,7 @@ dstd::Pair<std::size_t, std::size_t> ScopeDirectory::namespace_range(
 dstd::Expected<DirectoryKey, dstd::Error> ScopeDirectory::key(
     std::size_t index) const {
     if (index >= count_) return invalid_error();
-    Cursor cursor(key_bytes(index));
+    ByteCursor cursor(key_bytes(index));
     DirectoryKey key;
     std::uint8_t kind = 0;
     std::uint64_t count = 0;
@@ -504,7 +442,7 @@ dstd::Expected<DirectoryKey, dstd::Error> ScopeDirectory::key(
 dstd::Expected<std::uint64_t, dstd::Error> ScopeDirectory::highest_generation(
     std::size_t index) const {
     if (index >= count_) return invalid_error();
-    Cursor cursor(payload_bytes(index));
+    ByteCursor cursor(payload_bytes(index));
     std::uint64_t highest = 0;
     if (!cursor.u64(highest)) return parse_error();
     return highest;
@@ -518,7 +456,7 @@ dstd::Expected<DirectoryEntry, dstd::Error> ScopeDirectory::entry(
     entry.key = std::move(*key_result);
 
     const dstd::ByteView payload = payload_bytes(index);
-    Cursor cursor(payload);
+    ByteCursor cursor(payload);
     std::uint64_t copy_count = 0;
     if (!cursor.u64(entry.highest_generation) || !cursor.varint(copy_count) ||
         copy_count > payload.size()) {
@@ -598,10 +536,6 @@ dstd::Expected<DirectoryEntry, dstd::Error> ScopeDirectory::entry(
 
 namespace {
 
-dstd::ByteView bytes_of(dstd::Span<const std::uint8_t> bytes) {
-    return {reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()};
-}
-
 void append_block(dstd::Vector<std::uint8_t>& out,
                   dstd::Vector<std::uint8_t>& data, dstd::ByteView key,
                   dstd::ByteView payload, std::size_t data_start) {
@@ -610,11 +544,7 @@ void append_block(dstd::Vector<std::uint8_t>& out,
     const std::size_t payload_at = data_start + data.size();
     data.insert(data.end(), data_of(payload),
                 data_of(payload) + payload.size());
-    dstd::append_u32_le(out, static_cast<std::uint32_t>(key_at));
-    dstd::append_u32_le(out, static_cast<std::uint32_t>(payload_at - key_at));
-    dstd::append_u32_le(out, static_cast<std::uint32_t>(payload_at));
-    dstd::append_u32_le(
-        out, static_cast<std::uint32_t>(data_start + data.size() - payload_at));
+    append_slot(out, key_at, payload_at, data_start + data.size());
 }
 
 }  // namespace
@@ -630,15 +560,7 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> encode_slot_table(
         const dstd::ByteView payload = entry.payload;
         append_block(slots, data, key, payload, data_start);
     }
-    if (data_start + data.size() > std::numeric_limits<std::uint32_t>::max()) {
-        return invalid_error();
-    }
-    dstd::Vector<std::uint8_t> out;
-    out.reserve(data_start + data.size());
-    dstd::append_u32_le(out, static_cast<std::uint32_t>(entries.size()));
-    out.insert(out.end(), slots.begin(), slots.end());
-    out.insert(out.end(), data.begin(), data.end());
-    return out;
+    return finish_table(entries.size(), data_start, slots, data);
 }
 
 dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> encode_separator_table(
@@ -655,15 +577,7 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> encode_separator_table(
         append_block(slots, data, children[i].first_key(), bytes_of(payload),
                      data_start);
     }
-    if (data_start + data.size() > std::numeric_limits<std::uint32_t>::max()) {
-        return invalid_error();
-    }
-    dstd::Vector<std::uint8_t> out;
-    out.reserve(data_start + data.size());
-    dstd::append_u32_le(out, static_cast<std::uint32_t>(children.size()));
-    out.insert(out.end(), slots.begin(), slots.end());
-    out.insert(out.end(), data.begin(), data.end());
-    return out;
+    return finish_table(children.size(), data_start, slots, data);
 }
 
 dstd::ByteView TableBlock::first_key() const {
@@ -690,17 +604,11 @@ dstd::Expected<dstd::Vector<TableBlock>, dstd::Error> split_slot_table(
             append_block(slots, data, opened->key(at), opened->payload(at),
                          data_start);
         }
-        if (data_start + data.size() >
-            std::numeric_limits<std::uint32_t>::max()) {
-            return invalid_error();
-        }
+        auto bytes = finish_table(end - first, data_start, slots, data);
+        if (!bytes) return dstd::Unexpected<dstd::Error>(bytes.error());
         TableBlock block;
         block.entries = end - first;
-        block.bytes.reserve(data_start + data.size());
-        dstd::append_u32_le(block.bytes,
-                            static_cast<std::uint32_t>(end - first));
-        block.bytes.insert(block.bytes.end(), slots.begin(), slots.end());
-        block.bytes.insert(block.bytes.end(), data.begin(), data.end());
+        block.bytes = std::move(*bytes);
         blocks.push_back(std::move(block));
     }
     return blocks;
@@ -709,38 +617,19 @@ dstd::Expected<dstd::Vector<TableBlock>, dstd::Error> split_slot_table(
 dstd::Expected<SlotTable, dstd::Error> SlotTable::open(dstd::ByteView bytes) {
     SlotTable table;
     if (bytes.empty()) return table;
-    if (bytes.size() < COUNT_BYTES) return parse_error();
-    const std::uint64_t count = dstd::read_u32_le(data_of(bytes));
-    if (count > (bytes.size() - COUNT_BYTES) / SLOT_BYTES) return parse_error();
-    for (std::uint64_t i = 0; i < count; ++i) {
-        const std::uint8_t* slot =
-            data_of(bytes) + COUNT_BYTES + i * SLOT_BYTES;
-        const std::uint64_t key_at = dstd::read_u32_le(slot);
-        const std::uint64_t key_size = dstd::read_u32_le(slot + 4);
-        const std::uint64_t payload_at = dstd::read_u32_le(slot + 8);
-        const std::uint64_t payload_size = dstd::read_u32_le(slot + 12);
-        if (key_at > bytes.size() || key_size > bytes.size() - key_at ||
-            payload_at > bytes.size() ||
-            payload_size > bytes.size() - payload_at) {
-            return parse_error();
-        }
-    }
+    const auto count = checked_slot_count(bytes);
+    if (!count) return dstd::Unexpected<dstd::Error>(count.error());
     table.bytes_ = bytes;
-    table.count_ = static_cast<std::size_t>(count);
+    table.count_ = *count;
     return table;
 }
 
 dstd::ByteView SlotTable::key(std::size_t index) const {
-    const std::uint8_t* slot =
-        data_of(bytes_) + COUNT_BYTES + index * SLOT_BYTES;
-    return bytes_.subspan(dstd::read_u32_le(slot), dstd::read_u32_le(slot + 4));
+    return slot_key(bytes_, index);
 }
 
 dstd::ByteView SlotTable::payload(std::size_t index) const {
-    const std::uint8_t* slot =
-        data_of(bytes_) + COUNT_BYTES + index * SLOT_BYTES;
-    return bytes_.subspan(dstd::read_u32_le(slot + 8),
-                          dstd::read_u32_le(slot + 12));
+    return slot_payload(bytes_, index);
 }
 
 int compare_directory_key(dstd::ByteView key, dstd::StringView name,

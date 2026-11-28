@@ -88,10 +88,7 @@ View full_index(dstd::CStringView gz, dstd::StringView schema) {
         dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
                                 {dstd::String(dstd::StringView(gz))}))
             .build());
-    return View::from_file(
-               dstd::String(gz),
-               dstd::String(dstd::String(determine_index_path(gz, ""))))
-        .record_schema(dstd::String(schema));
+    return view_of(gz).record_schema(dstd::String(schema));
 }
 
 // The query's rows, or its error.

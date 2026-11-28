@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/varint.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/scheduler/task_executor.h>
+#include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/store/extent_size.h>
 #include <dftracer/utils/store/writer.h>
 #include <unistd.h>
@@ -51,17 +52,6 @@ std::uint64_t default_extent_quota(coro::Executor& executor,
     const std::uint64_t unit = std::max<std::uint64_t>(
         extent_size, common::constants::store::STORE_DEFAULT_EXTENT_BYTES);
     return std::max<std::uint64_t>(16, 4 * threads) * unit;
-}
-
-int compare_bytes(ByteView a, ByteView b) {
-    const std::size_t common = a.size() < b.size() ? a.size() : b.size();
-    if (common != 0) {
-        const int cmp = std::memcmp(a.data(), b.data(), common);
-        if (cmp != 0) return cmp;
-    }
-    if (a.size() < b.size()) return -1;
-    if (a.size() > b.size()) return 1;
-    return 0;
 }
 
 std::size_t encoded_entry_size(std::size_t key_size, std::uint64_t value_size) {
@@ -548,15 +538,10 @@ dstd::Expected<void, dstd::Error> Writer::apply(
 #if DFTRACER_UTILS_TEST_PROBES
                 g_hiding_publishes.fetch_add(1, std::memory_order_relaxed);
 #endif
-                auto* hides = new PendingBatch;
-                hides->namespace_id = namespaces[i]->id.value;
-                hides->namespace_item =
-                    namespace_item(namespaces[i]->spec, namespaces[i]->id);
-                hides->scope_id = scopes[i]->id;
-                hides->scope_item = scope_item(*change.scope, scopes[i]->id);
+                auto* hides =
+                    new_pending(*namespaces[i], *scopes[i], *change.scope);
                 hides->copy_item.local_id = 0;
                 hides->copy_item.generation = copies[i]->generation;
-                hides->durable = namespaces[i]->spec.durable;
                 queued.push_back(QueuedChange{hides, true});
             }
         }
@@ -564,6 +549,38 @@ dstd::Expected<void, dstd::Error> Writer::apply(
     committer_.on_changes(
         dstd::Span<const QueuedChange>(queued.data(), queued.size()));
     return {};
+}
+
+PendingBatch* Writer::new_pending(const NamespaceEntry& namespace_entry,
+                                  const ScopeEntry& scope_entry,
+                                  const ScopeKey& scope) {
+    auto* pending = new PendingBatch;
+    pending->namespace_id = namespace_entry.id.value;
+    pending->namespace_item =
+        namespace_item(namespace_entry.spec, namespace_entry.id);
+    pending->scope_id = scope_entry.id;
+    pending->scope_item = scope_item(scope, scope_entry.id);
+    pending->durable = namespace_entry.spec.durable;
+    return pending;
+}
+
+std::uint64_t Writer::retire_copy_locked(const NamespaceEntry& namespace_entry,
+                                         const ScopeEntry& scope_entry,
+                                         const ScopeKey& scope) {
+    CopyEntry* existing = find_copy(namespace_entry.id.value, scope_entry.id);
+    const std::uint64_t highest =
+        existing != nullptr ? existing->highest_generation
+                            : generation_of(namespace_entry.spec, scope);
+    const std::uint64_t generation = highest + 1U;
+    if (existing == nullptr) {
+        add_copy(namespace_entry.id, scope_entry.id, generation, false);
+    } else {
+        existing->live = false;
+        existing->building = false;
+        existing->generation = generation;
+        existing->highest_generation = generation;
+    }
+    return generation;
 }
 
 PendingBatch* Writer::publish_locked(const NamespaceEntry& namespace_entry,
@@ -576,18 +593,12 @@ PendingBatch* Writer::publish_locked(const NamespaceEntry& namespace_entry,
     copy_entry.sources.clear();
     if (change.sources != nullptr) copy_entry.sources = *change.sources;
 
-    auto* batch = new PendingBatch;
-    batch->namespace_id = namespace_entry.id.value;
-    batch->namespace_item =
-        namespace_item(namespace_entry.spec, namespace_entry.id);
-    batch->scope_id = scope_entry.id;
-    batch->scope_item = scope_item(scope, scope_entry.id);
+    auto* batch = new_pending(namespace_entry, scope_entry, scope);
     batch->copy_item =
         copy_item(copy_entry.copy_id, namespace_entry.id.value, scope_entry.id,
                   copy_entry.params_hash, copy_entry.generation,
                   CopyState::Ready, copy_entry.sources);
     batch->publish = true;
-    batch->durable = namespace_entry.spec.durable;
     return batch;
 }
 
@@ -595,63 +606,25 @@ PendingBatch* Writer::fail_locked(const NamespaceEntry& namespace_entry,
                                   const ScopeEntry& scope_entry,
                                   const ScopeKey& scope,
                                   std::uint64_t params_hash) {
-    CopyEntry* existing = find_copy(namespace_entry.id.value, scope_entry.id);
-    const std::uint64_t highest =
-        existing != nullptr ? existing->highest_generation
-                            : generation_of(namespace_entry.spec, scope);
-    const std::uint64_t generation = highest + 1U;
-    if (existing == nullptr) {
-        existing =
-            add_copy(namespace_entry.id, scope_entry.id, generation, false);
-    } else {
-        existing->live = false;
-        existing->building = false;
-        existing->generation = generation;
-        existing->highest_generation = generation;
-    }
-
-    auto* pending = new PendingBatch;
-    pending->namespace_id = namespace_entry.id.value;
-    pending->namespace_item =
-        namespace_item(namespace_entry.spec, namespace_entry.id);
-    pending->scope_id = scope_entry.id;
-    pending->scope_item = scope_item(scope, scope_entry.id);
+    const std::uint64_t generation =
+        retire_copy_locked(namespace_entry, scope_entry, scope);
+    auto* pending = new_pending(namespace_entry, scope_entry, scope);
     // A failed copy is a new copy id, so it is announced on its own.
     pending->copy_item =
         copy_item(next_copy_id_++, namespace_entry.id.value, scope_entry.id,
                   params_hash, generation, CopyState::Failed, {});
-    pending->durable = namespace_entry.spec.durable;
     return pending;
 }
 
 PendingBatch* Writer::drop_locked(const NamespaceEntry& namespace_entry,
                                   const ScopeEntry& scope_entry,
                                   const ScopeKey& scope) {
-    CopyEntry* existing = find_copy(namespace_entry.id.value, scope_entry.id);
-    const std::uint64_t highest =
-        existing != nullptr ? existing->highest_generation
-                            : generation_of(namespace_entry.spec, scope);
-    const std::uint64_t generation = highest + 1U;
-    if (existing == nullptr) {
-        existing =
-            add_copy(namespace_entry.id, scope_entry.id, generation, false);
-    } else {
-        existing->live = false;
-        existing->building = false;
-        existing->generation = generation;
-        existing->highest_generation = generation;
-    }
-
-    auto* pending = new PendingBatch;
-    pending->namespace_id = namespace_entry.id.value;
-    pending->namespace_item =
-        namespace_item(namespace_entry.spec, namespace_entry.id);
-    pending->scope_id = scope_entry.id;
-    pending->scope_item = scope_item(scope, scope_entry.id);
+    const std::uint64_t generation =
+        retire_copy_locked(namespace_entry, scope_entry, scope);
+    auto* pending = new_pending(namespace_entry, scope_entry, scope);
     // A drop announces no copy: its generation is all the committer needs.
     pending->copy_item.local_id = 0;
     pending->copy_item.generation = generation;
-    pending->durable = namespace_entry.spec.durable;
     return pending;
 }
 

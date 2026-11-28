@@ -118,25 +118,8 @@ void ClipImpl(const void* av, dftu_scalar lo, dftu_scalar hi, void* ov,
     for (; i < n; ++i) out[i] = a[i] < l ? l : (a[i] > h ? h : a[i]);
 }
 
-template <class T>
-void RoundImpl(const void* av, void* ov, std::size_t n) {
-    const T* a = static_cast<const T*>(av);
-    T* out = static_cast<T*>(ov);
-    if constexpr (std::is_floating_point_v<T>) {
-        const hwy::HWY_NAMESPACE::ScalableTag<T> d;
-        const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-        std::size_t i = 0;
-        for (; i + lanes <= n; i += lanes)
-            hwy::HWY_NAMESPACE::StoreU(
-                hwy::HWY_NAMESPACE::Round(hwy::HWY_NAMESPACE::LoadU(d, a + i)),
-                d, out + i);
-        for (; i < n; ++i) out[i] = static_cast<T>(std::nearbyint(a[i]));
-    } else {
-        for (std::size_t i = 0; i < n; ++i) out[i] = a[i];
-    }
-}
-
-// ceil/floor/trunc mirror RoundImpl: SIMD on floats, integers copied.
+// round/ceil/floor/trunc: SIMD on floats, integers copied. MODE 0 ceil, 1
+// floor, 2 trunc, 3 round (to nearest, ties to even).
 template <class T, int MODE>
 void RoundModeImpl(const void* av, void* ov, std::size_t n) {
     const T* a = static_cast<const T*>(av);
@@ -149,16 +132,22 @@ void RoundModeImpl(const void* av, void* ov, std::size_t n) {
             const auto v = hwy::HWY_NAMESPACE::LoadU(d, a + i);
             const auto r = MODE == 0   ? hwy::HWY_NAMESPACE::Ceil(v)
                            : MODE == 1 ? hwy::HWY_NAMESPACE::Floor(v)
-                                       : hwy::HWY_NAMESPACE::Trunc(v);
+                           : MODE == 2 ? hwy::HWY_NAMESPACE::Trunc(v)
+                                       : hwy::HWY_NAMESPACE::Round(v);
             hwy::HWY_NAMESPACE::StoreU(r, d, out + i);
         }
         for (; i < n; ++i)
             out[i] = static_cast<T>(MODE == 0   ? std::ceil(a[i])
                                     : MODE == 1 ? std::floor(a[i])
-                                                : std::trunc(a[i]));
+                                    : MODE == 2 ? std::trunc(a[i])
+                                                : std::nearbyint(a[i]));
     } else {
         for (std::size_t i = 0; i < n; ++i) out[i] = a[i];
     }
+}
+template <class T>
+void RoundImpl(const void* a, void* o, std::size_t n) {
+    RoundModeImpl<T, 3>(a, o, n);
 }
 template <class T>
 void CeilImpl(const void* a, void* o, std::size_t n) {
@@ -244,11 +233,40 @@ void SqrtF64Impl(double* p, std::size_t n) {
 // and on NaN, they return garbage. A vector with any lane outside a range that
 // is safe for both is computed with libm, so 0, negatives, infinities, NaN and
 // overflow follow IEEE.
-void ExpF64Impl(double* p, std::size_t n) {
+struct ExpOp {
+    template <class D>
+    static HWY_INLINE auto InRange(D d, hwy::HWY_NAMESPACE::VFromD<D> x) {
+        return hwy::HWY_NAMESPACE::And(
+            hwy::HWY_NAMESPACE::Ge(x, hwy::HWY_NAMESPACE::Set(d, -700.0)),
+            hwy::HWY_NAMESPACE::Le(x, hwy::HWY_NAMESPACE::Set(d, 700.0)));
+    }
+    template <class D>
+    static HWY_INLINE auto Apply(D d, hwy::HWY_NAMESPACE::VFromD<D> x) {
+        return hwy::HWY_NAMESPACE::Exp(d, x);
+    }
+    static double Scalar(double x) { return std::exp(x); }
+};
+
+struct LogOp {
+    template <class D>
+    static HWY_INLINE auto InRange(D d, hwy::HWY_NAMESPACE::VFromD<D> x) {
+        return hwy::HWY_NAMESPACE::And(
+            hwy::HWY_NAMESPACE::Gt(x, hwy::HWY_NAMESPACE::Zero(d)),
+            hwy::HWY_NAMESPACE::Le(x,
+                                   hwy::HWY_NAMESPACE::Set(
+                                       d, std::numeric_limits<double>::max())));
+    }
+    template <class D>
+    static HWY_INLINE auto Apply(D d, hwy::HWY_NAMESPACE::VFromD<D> x) {
+        return hwy::HWY_NAMESPACE::Log(d, x);
+    }
+    static double Scalar(double x) { return std::log(x); }
+};
+
+template <class Op>
+void GuardedF64Impl(double* p, std::size_t n) {
     const hwy::HWY_NAMESPACE::ScalableTag<double> d;
     const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-    const auto lo = hwy::HWY_NAMESPACE::Set(d, -700.0);
-    const auto hi = hwy::HWY_NAMESPACE::Set(d, 700.0);
     // Four vectors share one all-lanes test, so the horizontal reduction runs
     // a quarter as often.
     std::size_t i = 0;
@@ -258,97 +276,32 @@ void ExpF64Impl(double* p, std::size_t n) {
         const auto x2 = hwy::HWY_NAMESPACE::LoadU(d, p + i + 2 * lanes);
         const auto x3 = hwy::HWY_NAMESPACE::LoadU(d, p + i + 3 * lanes);
         const auto ok = hwy::HWY_NAMESPACE::And(
-            hwy::HWY_NAMESPACE::And(
-                hwy::HWY_NAMESPACE::And(hwy::HWY_NAMESPACE::Ge(x0, lo),
-                                        hwy::HWY_NAMESPACE::Le(x0, hi)),
-                hwy::HWY_NAMESPACE::And(hwy::HWY_NAMESPACE::Ge(x1, lo),
-                                        hwy::HWY_NAMESPACE::Le(x1, hi))),
-            hwy::HWY_NAMESPACE::And(
-                hwy::HWY_NAMESPACE::And(hwy::HWY_NAMESPACE::Ge(x2, lo),
-                                        hwy::HWY_NAMESPACE::Le(x2, hi)),
-                hwy::HWY_NAMESPACE::And(hwy::HWY_NAMESPACE::Ge(x3, lo),
-                                        hwy::HWY_NAMESPACE::Le(x3, hi))));
+            hwy::HWY_NAMESPACE::And(Op::InRange(d, x0), Op::InRange(d, x1)),
+            hwy::HWY_NAMESPACE::And(Op::InRange(d, x2), Op::InRange(d, x3)));
         if (hwy::HWY_NAMESPACE::AllTrue(d, ok)) {
-            hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::Exp(d, x0), d,
-                                       p + i);
-            hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::Exp(d, x1), d,
-                                       p + i + lanes);
-            hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::Exp(d, x2), d,
-                                       p + i + 2 * lanes);
-            hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::Exp(d, x3), d,
-                                       p + i + 3 * lanes);
+            hwy::HWY_NAMESPACE::StoreU(Op::Apply(d, x0), d, p + i);
+            hwy::HWY_NAMESPACE::StoreU(Op::Apply(d, x1), d, p + i + lanes);
+            hwy::HWY_NAMESPACE::StoreU(Op::Apply(d, x2), d, p + i + 2 * lanes);
+            hwy::HWY_NAMESPACE::StoreU(Op::Apply(d, x3), d, p + i + 3 * lanes);
         } else {
             // A bad value spoils only its own vector.
             for (std::size_t v = 0; v < 4; ++v) {
                 const std::size_t at = i + v * lanes;
                 const auto x = hwy::HWY_NAMESPACE::LoadU(d, p + at);
-                if (hwy::HWY_NAMESPACE::AllTrue(
-                        d, hwy::HWY_NAMESPACE::And(
-                               hwy::HWY_NAMESPACE::Ge(x, lo),
-                               hwy::HWY_NAMESPACE::Le(x, hi)))) {
-                    hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::Exp(d, x), d,
-                                               p + at);
+                if (hwy::HWY_NAMESPACE::AllTrue(d, Op::InRange(d, x))) {
+                    hwy::HWY_NAMESPACE::StoreU(Op::Apply(d, x), d, p + at);
                 } else {
                     for (std::size_t j = at; j < at + lanes; ++j)
-                        p[j] = std::exp(p[j]);
+                        p[j] = Op::Scalar(p[j]);
                 }
             }
         }
     }
-    for (; i < n; ++i) p[i] = std::exp(p[i]);
+    for (; i < n; ++i) p[i] = Op::Scalar(p[i]);
 }
 
-void LogF64Impl(double* p, std::size_t n) {
-    const hwy::HWY_NAMESPACE::ScalableTag<double> d;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-    const auto zero = hwy::HWY_NAMESPACE::Zero(d);
-    const auto max =
-        hwy::HWY_NAMESPACE::Set(d, std::numeric_limits<double>::max());
-    std::size_t i = 0;
-    for (; i + 4 * lanes <= n; i += 4 * lanes) {
-        const auto x0 = hwy::HWY_NAMESPACE::LoadU(d, p + i);
-        const auto x1 = hwy::HWY_NAMESPACE::LoadU(d, p + i + lanes);
-        const auto x2 = hwy::HWY_NAMESPACE::LoadU(d, p + i + 2 * lanes);
-        const auto x3 = hwy::HWY_NAMESPACE::LoadU(d, p + i + 3 * lanes);
-        const auto ok = hwy::HWY_NAMESPACE::And(
-            hwy::HWY_NAMESPACE::And(
-                hwy::HWY_NAMESPACE::And(hwy::HWY_NAMESPACE::Gt(x0, zero),
-                                        hwy::HWY_NAMESPACE::Le(x0, max)),
-                hwy::HWY_NAMESPACE::And(hwy::HWY_NAMESPACE::Gt(x1, zero),
-                                        hwy::HWY_NAMESPACE::Le(x1, max))),
-            hwy::HWY_NAMESPACE::And(
-                hwy::HWY_NAMESPACE::And(hwy::HWY_NAMESPACE::Gt(x2, zero),
-                                        hwy::HWY_NAMESPACE::Le(x2, max)),
-                hwy::HWY_NAMESPACE::And(hwy::HWY_NAMESPACE::Gt(x3, zero),
-                                        hwy::HWY_NAMESPACE::Le(x3, max))));
-        if (hwy::HWY_NAMESPACE::AllTrue(d, ok)) {
-            hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::Log(d, x0), d,
-                                       p + i);
-            hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::Log(d, x1), d,
-                                       p + i + lanes);
-            hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::Log(d, x2), d,
-                                       p + i + 2 * lanes);
-            hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::Log(d, x3), d,
-                                       p + i + 3 * lanes);
-        } else {
-            for (std::size_t v = 0; v < 4; ++v) {
-                const std::size_t at = i + v * lanes;
-                const auto x = hwy::HWY_NAMESPACE::LoadU(d, p + at);
-                if (hwy::HWY_NAMESPACE::AllTrue(
-                        d, hwy::HWY_NAMESPACE::And(
-                               hwy::HWY_NAMESPACE::Gt(x, zero),
-                               hwy::HWY_NAMESPACE::Le(x, max)))) {
-                    hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::Log(d, x), d,
-                                               p + at);
-                } else {
-                    for (std::size_t j = at; j < at + lanes; ++j)
-                        p[j] = std::log(p[j]);
-                }
-            }
-        }
-    }
-    for (; i < n; ++i) p[i] = std::log(p[i]);
-}
+void ExpF64Impl(double* p, std::size_t n) { GuardedF64Impl<ExpOp>(p, n); }
+void LogF64Impl(double* p, std::size_t n) { GuardedF64Impl<LogOp>(p, n); }
 
 void AbsKernel(std::int32_t type, const void* a, void* out, std::size_t n) {
     DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), AbsImpl, a, out,
@@ -572,57 +525,53 @@ void CumMinImpl(const void* av, void* ov, std::size_t n) {
 // per-chunk fan-out cost stays negligible.
 constexpr std::int64_t CUM_SCAN_GRAIN = 1 << 20;
 
-template <class T>
-void CumSumParallel(const void* av, void* ov, std::size_t n) {
+// Two-pass parallel scan: `chunk(in, out, len)` scans one chunk on its own and
+// `combine(a, b)` carries the running total of the chunks before it in.
+template <class T, class Chunk, class Combine>
+void CumParallel(const void* av, void* ov, std::size_t n, T ident, Chunk chunk,
+                 Combine combine) {
     const T* in = static_cast<const T*>(av);
     T* out = static_cast<T*>(ov);
     parallel_prefix_scan<T>(
-        static_cast<std::int64_t>(n), CUM_SCAN_GRAIN, T{0},
+        static_cast<std::int64_t>(n), CUM_SCAN_GRAIN, ident,
         [&](std::int64_t b, std::int64_t e) -> T {
-            CumSumImpl<T>(in + b, out + b, static_cast<std::size_t>(e - b));
+            chunk(in + b, out + b, static_cast<std::size_t>(e - b));
             return out[e - 1];
         },
         [&](std::int64_t b, std::int64_t e, T off) {
-            for (std::int64_t i = b; i < e; ++i)
-                out[i] = static_cast<T>(off + out[i]);
+            for (std::int64_t i = b; i < e; ++i) out[i] = combine(off, out[i]);
+        },
+        combine);
+}
+
+template <class T>
+void CumSumParallel(const void* av, void* ov, std::size_t n) {
+    CumParallel<T>(
+        av, ov, n, T{0},
+        [](const T* in, T* out, std::size_t len) {
+            CumSumImpl<T>(in, out, len);
         },
         [](T a, T b) { return static_cast<T>(a + b); });
 }
 
 template <class T>
 void CumProdParallel(const void* av, void* ov, std::size_t n) {
-    const T* in = static_cast<const T*>(av);
-    T* out = static_cast<T*>(ov);
-    parallel_prefix_scan<T>(
-        static_cast<std::int64_t>(n), CUM_SCAN_GRAIN, T{1},
-        [&](std::int64_t b, std::int64_t e) -> T {
-            CumProdImpl<T>(in + b, out + b, static_cast<std::size_t>(e - b));
-            return out[e - 1];
-        },
-        [&](std::int64_t b, std::int64_t e, T off) {
-            for (std::int64_t i = b; i < e; ++i)
-                out[i] = static_cast<T>(off * out[i]);
+    CumParallel<T>(
+        av, ov, n, T{1},
+        [](const T* in, T* out, std::size_t len) {
+            CumProdImpl<T>(in, out, len);
         },
         [](T a, T b) { return static_cast<T>(a * b); });
 }
 
 template <class T, bool IsMax>
 void CumExtremeParallel(const void* av, void* ov, std::size_t n) {
-    const T* in = static_cast<const T*>(av);
-    T* out = static_cast<T*>(ov);
-    const T ident = IsMax ? std::numeric_limits<T>::lowest()
-                          : std::numeric_limits<T>::max();
-    parallel_prefix_scan<T>(
-        static_cast<std::int64_t>(n), CUM_SCAN_GRAIN, ident,
-        [&](std::int64_t b, std::int64_t e) -> T {
-            CumExtremeImpl<T, IsMax>(in + b, out + b,
-                                     static_cast<std::size_t>(e - b));
-            return out[e - 1];
-        },
-        [&](std::int64_t b, std::int64_t e, T off) {
-            for (std::int64_t i = b; i < e; ++i)
-                out[i] = IsMax ? (off > out[i] ? off : out[i])
-                               : (off < out[i] ? off : out[i]);
+    CumParallel<T>(
+        av, ov, n,
+        IsMax ? std::numeric_limits<T>::lowest()
+              : std::numeric_limits<T>::max(),
+        [](const T* in, T* out, std::size_t len) {
+            CumExtremeImpl<T, IsMax>(in, out, len);
         },
         [](T a, T b) { return IsMax ? (a > b ? a : b) : (a < b ? a : b); });
 }
@@ -1270,15 +1219,22 @@ dftu_series* dftu_series_pct_change(const dftu_series* a) {
     return out;
 }
 
+// A Float64 copy of a flat numeric column, null for any other column.
+static dftu_series* widen_numeric_f64(const dftu_series* a) {
+    using namespace dftracer::utils::dataframe;
+    if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
+        a->type == TypeId::Bool)
+        return nullptr;
+    return widen_to_f64(a);
+}
+
 dftu_series* dftu_series_sqrt(const dftu_series* a) {
     DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_sqrt);
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_sqrt(flat_a));
 
     using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
-        a->type == TypeId::Bool)
-        return nullptr;
-    dftu_series* out = widen_to_f64(a);
+    dftu_series* out = widen_numeric_f64(a);
+    if (!out) return nullptr;
     HWY_DYNAMIC_DISPATCH(SqrtKernel)
     (reinterpret_cast<double*>(writable(out->data)),
      static_cast<std::size_t>(a->length));
@@ -1290,10 +1246,8 @@ dftu_series* dftu_series_exp(const dftu_series* a) {
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_exp(flat_a));
 
     using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
-        a->type == TypeId::Bool)
-        return nullptr;
-    dftu_series* out = widen_to_f64(a);
+    dftu_series* out = widen_numeric_f64(a);
+    if (!out) return nullptr;
     HWY_DYNAMIC_DISPATCH(ExpKernel)
     (reinterpret_cast<double*>(writable(out->data)),
      static_cast<std::size_t>(a->length));
@@ -1305,10 +1259,8 @@ dftu_series* dftu_series_log(const dftu_series* a) {
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_log(flat_a));
 
     using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
-        a->type == TypeId::Bool)
-        return nullptr;
-    dftu_series* out = widen_to_f64(a);
+    dftu_series* out = widen_numeric_f64(a);
+    if (!out) return nullptr;
     HWY_DYNAMIC_DISPATCH(LogKernel)
     (reinterpret_cast<double*>(writable(out->data)),
      static_cast<std::size_t>(a->length));
@@ -1322,10 +1274,8 @@ dftu_series* dftu_series_log1p(const dftu_series* a) {
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_log1p(flat_a));
 
     using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
-        a->type == TypeId::Bool)
-        return nullptr;
-    dftu_series* out = widen_to_f64(a);
+    dftu_series* out = widen_numeric_f64(a);
+    if (!out) return nullptr;
     double* p = reinterpret_cast<double*>(writable(out->data));
     for (std::int64_t i = 0; i < a->length; ++i) p[i] = std::log1p(p[i]);
     return out;
@@ -1336,10 +1286,8 @@ dftu_series* dftu_series_expm1(const dftu_series* a) {
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_expm1(flat_a));
 
     using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
-        a->type == TypeId::Bool)
-        return nullptr;
-    dftu_series* out = widen_to_f64(a);
+    dftu_series* out = widen_numeric_f64(a);
+    if (!out) return nullptr;
     double* p = reinterpret_cast<double*>(writable(out->data));
     for (std::int64_t i = 0; i < a->length; ++i) p[i] = std::expm1(p[i]);
     return out;

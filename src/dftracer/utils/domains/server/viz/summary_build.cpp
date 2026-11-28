@@ -55,25 +55,23 @@ using dftracer::utils::json::json_number;
 
 namespace {
 
-struct PidTid {
-    std::int64_t pid;
-    std::int64_t tid;
-    bool operator==(const PidTid& o) const {
-        return pid == o.pid && tid == o.tid;
-    }
-};
+template <class Parts, class Out>
+void merge_parts(Parts& parts, Out& out) {
+    dftracer::utils::dstd::StringViewMap<dstd::String> merged;
+    for (auto& part : parts)
+        for (auto& kv : part) merged.emplace(kv.first, kv.second);
+    out.reserve(merged.size());
+    for (auto& kv : merged) out.emplace_back(kv.first, kv.second);
+}
 
-struct PidTidHash {
-    std::uint64_t operator()(const PidTid& k) const noexcept {
-        std::uint64_t h =
-            dftracer::utils::dstd::hash::FNV1A_OFFSET_BASIS_LEGACY;
-        h = (h ^ static_cast<std::uint64_t>(k.pid)) *
-            dftracer::utils::dstd::hash::FNV1A_PRIME;
-        h = (h ^ static_cast<std::uint64_t>(k.tid)) *
-            dftracer::utils::dstd::hash::FNV1A_PRIME;
-        return h;
+void merge_cell(VizSummary::Cell& dst, const VizSummary::Cell& src) {
+    dst.count += src.count;
+    dst.total += src.total;
+    if (src.max_dur > dst.max_dur) {
+        dst.max_dur = src.max_dur;
+        dst.name_id = src.name_id;
     }
-};
+}
 
 // One worker's sparse cells at the finest level, keyed by lane and bucket.
 // `demote` coarsens the whole accumulator by 4x when it outgrows its budget;
@@ -129,14 +127,7 @@ struct FineAcc {
                 nk.push_back(k);
                 nc.push_back(cells[i]);
             } else {
-                auto& dst = nc[it->second];
-                const auto& src = cells[i];
-                dst.count += src.count;
-                dst.total += src.total;
-                if (src.max_dur > dst.max_dur) {
-                    dst.max_dur = src.max_dur;
-                    dst.name_id = src.name_id;
-                }
+                merge_cell(nc[it->second], cells[i]);
             }
         }
         slot = std::move(ns);
@@ -279,25 +270,48 @@ struct SumBuild {
     static constexpr std::uint32_t NO_LANE =
         std::numeric_limits<std::uint32_t>::max();
 
-    std::uint32_t get_lane(std::size_t w, std::int64_t pid, std::int64_t tid) {
-        PidTid key{pid, tid};
-        auto& cache = lane_cache[w];
+    static dstd::String owned_key(dstd::StringView k) {
+        return dstd::String(k);
+    }
+    static PidTid owned_key(const PidTid& k) { return k; }
+
+    // The id of `key` in the shared map `of`, through the worker's `cache`.
+    // `add` makes a new id, or gives NO_LANE when none is left.
+    template <class Cache, class Map, class Key, class Add>
+    static std::uint32_t shared_id(Cache& cache, std::mutex& mtx, Map& of,
+                                   const Key& key, Add&& add) {
         auto ci = cache.find(key);
         if (ci != cache.end()) return ci->second;
-        std::lock_guard<std::mutex> lk(lane_mtx);
-        auto it = lane_of.find(key);
-        std::uint32_t lane;
-        if (it != lane_of.end()) {
-            lane = it->second;
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = of.find(key);
+        std::uint32_t id;
+        if (it != of.end()) {
+            id = it->second;
         } else {
-            if (lane_keys.size() >= max_lanes)
-                return NO_LANE;  // budget reached; drop further lanes
-            lane = static_cast<std::uint32_t>(lane_keys.size());
-            lane_of.emplace(key, lane);
-            lane_keys.push_back(key);
+            id = add();
+            if (id == NO_LANE) return id;
+            of.emplace(owned_key(key), id);
         }
-        cache.emplace(key, lane);
-        return lane;
+        cache.emplace(owned_key(key), id);
+        return id;
+    }
+
+    std::uint32_t get_lane(std::size_t w, std::int64_t pid, std::int64_t tid) {
+        const PidTid key{pid, tid};
+        return shared_id(
+            lane_cache[w], lane_mtx, lane_of, key, [&]() -> std::uint32_t {
+                if (lane_keys.size() >= max_lanes) return NO_LANE;
+                lane_keys.push_back(key);
+                return static_cast<std::uint32_t>(lane_keys.size() - 1);
+            });
+    }
+
+    // The fine bucket of `ts`, clamped to the last one; -1 before the first.
+    std::int64_t fine_bucket_of(double ts) const {
+        const auto bucket = static_cast<std::int64_t>(
+            (ts - static_cast<double>(t0)) / fine_bucket_us);
+        if (bucket < 0) return -1;
+        return std::min(bucket, static_cast<std::int64_t>(nb_fine) - 1);
     }
 
     // Fold an event into the worker's cells, coarsening when over budget.
@@ -351,21 +365,11 @@ struct SumBuild {
     }
 
     std::uint32_t intern(std::size_t w, dstd::StringView name) {
-        auto& cache = name_cache[w];
-        auto ci = cache.find(name);
-        if (ci != cache.end()) return ci->second;
-        std::lock_guard<std::mutex> lk(name_mtx);
-        auto it = name_of.find(name);
-        std::uint32_t id;
-        if (it != name_of.end()) {
-            id = it->second;
-        } else {
-            id = static_cast<std::uint32_t>(names.size());
-            names.emplace_back(name);
-            name_of.emplace(dstd::String(name), id);
-        }
-        cache.emplace(dstd::String(name), id);
-        return id;
+        return shared_id(
+            name_cache[w], name_mtx, name_of, name, [&]() -> std::uint32_t {
+                names.emplace_back(name);
+                return static_cast<std::uint32_t>(names.size() - 1);
+            });
     }
 };
 
@@ -428,12 +432,9 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
             read_phase(phr.value_unsafe()) == RecordPhase::Counter) {
             auto tr = root["ts"];
             if (tr.error()) return;
-            double ts = json_number(tr.value_unsafe());
-            std::int64_t bucket = static_cast<std::int64_t>(
-                (ts - static_cast<double>(b.t0)) / b.fine_bucket_us);
+            const std::int64_t bucket =
+                b.fine_bucket_of(json_number(tr.value_unsafe()));
             if (bucket < 0) return;
-            if (bucket >= static_cast<std::int64_t>(b.nb_fine))
-                bucket = static_cast<std::int64_t>(b.nb_fine) - 1;
             dstd::StringView ccat;
             auto ccr = root["cat"];
             if (!ccr.error() && ccr.is_string())
@@ -534,37 +535,25 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
         }
         return;
     }
-    if (name0 == "PR") {
+    if (name0 == "PR" || name0 == "CM") {
         auto args = root["args"];
         auto pp = root["pid"];
         if (!args.error() && args.is_object() && !pp.error()) {
+            const dstd::StringView key = name0 == "PR" ? "rank" : "app";
             auto an = args["name"];
             auto av = args["value"];
             if (!an.error() && an.is_string() &&
-                an.get_string().value_unsafe() == "rank" && !av.error() &&
+                an.get_string().value_unsafe() == key && !av.error() &&
                 av.is_string()) {
                 auto pid =
                     static_cast<std::int64_t>(json_number(pp.value_unsafe()));
-                auto& row = b.proc_of(w, pid);
-                if (row.rank.empty())
-                    row.rank = dstd::String(av.get_string().value_unsafe());
-            }
-        }
-        return;
-    }
-    if (name0 == "CM") {
-        auto args = root["args"];
-        auto pp = root["pid"];
-        if (!args.error() && args.is_object() && !pp.error()) {
-            auto an = args["name"];
-            auto av = args["value"];
-            if (!an.error() && an.is_string() &&
-                an.get_string().value_unsafe() == "app" && !av.error() &&
-                av.is_string()) {
-                auto pid =
-                    static_cast<std::int64_t>(json_number(pp.value_unsafe()));
-                b.cm_app[w].emplace(
-                    pid, dstd::String(av.get_string().value_unsafe()));
+                dstd::String text(av.get_string().value_unsafe());
+                if (name0 == "PR") {
+                    auto& row = b.proc_of(w, pid);
+                    if (row.rank.empty()) row.rank = std::move(text);
+                } else {
+                    b.cm_app[w].emplace(pid, std::move(text));
+                }
             }
         }
         return;
@@ -705,10 +694,8 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     auto tr = root["ts"];
     if (tr.error()) return;  // bucketing/counters below need a timestamp
     double ts = json_number(tr.value_unsafe());
-    std::int64_t bucket = static_cast<std::int64_t>(
-        (ts - static_cast<double>(b.t0)) / b.fine_bucket_us);
+    const std::int64_t bucket = b.fine_bucket_of(ts);
     if (bucket < 0) return;
-    if (bucket >= static_cast<std::int64_t>(b.nb_fine)) bucket = b.nb_fine - 1;
     // Counters live at the finest resolution and are folded down to the coarser
     // levels afterwards, so a zoomed-in counter track needs no live scan.
     auto bi = static_cast<std::size_t>(bucket);
@@ -816,29 +803,12 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
     b.fine_cell_cap =
         std::max<std::size_t>(1, VizSummary::MAX_FINE_CELLS / slots);
     b.long_cap = std::max<std::size_t>(2, VizSummary::MAX_LONG_EVENTS / slots);
-    b.fine.resize(slots);
-    b.parsers.resize(slots);
-    b.parse_bufs.resize(slots);
-    b.lane_cache.resize(slots);
-    b.name_cache.resize(slots);
-    b.g_name.resize(slots);
-    b.g_cat.resize(slots);
-    b.g_pid.resize(slots);
-    b.g_fhash.resize(slots);
-    b.fh_parts.resize(slots);
-    b.sh_parts.resize(slots);
-    b.app_start.resize(slots);
-    b.app_end.resize(slots);
-    b.cm_app.resize(slots);
-    b.long_evs.resize(slots);
-    b.cols.resize(slots);
-    b.col_seen.resize(slots);
-    b.name_cat.resize(slots);
-    b.io_fh.resize(slots);
-    b.procs.resize(slots);
-    b.forks.resize(slots);
-    b.hh_parts.resize(slots);
-    b.c_series.resize(slots);
+    [&](auto&... v) {
+        (v.resize(slots), ...);
+    }(b.fine, b.parsers, b.parse_bufs, b.lane_cache, b.name_cache, b.g_name,
+      b.g_cat, b.g_pid, b.g_fhash, b.fh_parts, b.sh_parts, b.app_start,
+      b.app_end, b.cm_app, b.long_evs, b.cols, b.col_seen, b.name_cat, b.io_fh,
+      b.procs, b.forks, b.hh_parts, b.c_series);
 
     // The summary reads the metadata records (hosts, file paths, ranks, app
     // names) along with the data events.
@@ -994,14 +964,7 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
                     std::uint64_t k = (merged[i].first & ~0xFFFFFFFFULL) |
                                       ((merged[i].first & 0xFFFFFFFFULL) >> 2);
                     if (out > 0 && merged[out - 1].first == k) {
-                        auto& dst = merged[out - 1].second;
-                        const auto& src = merged[i].second;
-                        dst.count += src.count;
-                        dst.total += src.total;
-                        if (src.max_dur > dst.max_dur) {
-                            dst.max_dur = src.max_dur;
-                            dst.name_id = src.name_id;
-                        }
+                        merge_cell(merged[out - 1].second, merged[i].second);
                     } else {
                         merged[out] = merged[i];
                         merged[out].first = k;
@@ -1025,14 +988,7 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
                 std::size_t out = 0;
                 for (std::size_t i = 0; i < merged.size(); ++i) {
                     if (out > 0 && merged[out - 1].first == merged[i].first) {
-                        auto& dst = merged[out - 1].second;
-                        const auto& src = merged[i].second;
-                        dst.count += src.count;
-                        dst.total += src.total;
-                        if (src.max_dur > dst.max_dur) {
-                            dst.max_dur = src.max_dur;
-                            dst.name_id = src.name_id;
-                        }
+                        merge_cell(merged[out - 1].second, merged[i].second);
                     } else {
                         merged[out++] = merged[i];
                     }
@@ -1185,38 +1141,17 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
 
             auto& jb = scratch_json_builder();
             jb.start_object();
-            jb.append_key_value("name", app);
-            jb.append_comma();
-            jb.append_key_value("cat", "dftracer");
-            jb.append_comma();
-            jb.append_key_value("pid", pid);
-            jb.append_comma();
-            jb.append_key_value("tid", tid);
-            jb.append_comma();
-            jb.append_key_value("ts", start_ts);
-            jb.append_comma();
-            jb.append_key_value("dur", end_ts - start_ts);
-            jb.append_comma();
-            jb.append_key_value("ph", phase_to_int(RecordPhase::Complete));
-            jb.append_comma();
-            jb.append_key_value("type", event_type_to_int(EventType::Dftracer));
+            append_members(jb, "name", app, "cat", "dftracer", "pid", pid,
+                           "tid", tid, "ts", start_ts, "dur", end_ts - start_ts,
+                           "ph", phase_to_int(RecordPhase::Complete), "type",
+                           event_type_to_int(EventType::Dftracer));
             jb.append_comma();
             jb.escape_and_append_with_quotes("args");
             jb.append_colon();
             jb.start_object();
-            jb.append_key_value("app", app);
-            jb.append_comma();
-            jb.append_key_value("cmd", cmd);
-            jb.append_comma();
-            jb.append_key_value("cwd", cwd);
-            jb.append_comma();
-            jb.append_key_value("ppid", ppid);
-            jb.append_comma();
-            jb.append_key_value("version", version);
-            jb.append_comma();
-            jb.append_key_value("date", date);
-            jb.append_comma();
-            jb.append_key_value("num_events", event_count);
+            append_members(jb, "app", app, "cmd", cmd, "cwd", cwd, "ppid", ppid,
+                           "version", version, "date", date, "num_events",
+                           event_count);
             jb.end_object();
             jb.end_object();
             summary->app_spans.push_back(
@@ -1267,19 +1202,11 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
                   [](const VizSummary::ForkEdge& a,
                      const VizSummary::ForkEdge& x) { return a.ts < x.ts; });
 
-        dftracer::utils::dstd::StringViewMap<dstd::String> hh;
-        for (auto& part : b.hh_parts)
-            for (auto& kv : part) hh.emplace(kv.first, kv.second);
-        summary->hosts.reserve(hh.size());
-        for (auto& kv : hh) summary->hosts.emplace_back(kv.first, kv.second);
+        merge_parts(b.hh_parts, summary->hosts);
     }
 
     // Merge the per-worker name -> category maps (first writer wins).
-    dftracer::utils::dstd::StringViewMap<dstd::String> nc;
-    for (auto& part : b.name_cat)
-        for (auto& kv : part) nc.emplace(kv.first, kv.second);
-    summary->name_cats.reserve(nc.size());
-    for (auto& kv : nc) summary->name_cats.emplace_back(kv.first, kv.second);
+    merge_parts(b.name_cat, summary->name_cats);
 
     if (!summary->app_spans.empty()) {
         // Break = dead time between runs: merge app-spans into run clusters and

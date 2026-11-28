@@ -7,7 +7,12 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/python/core/call.h>
+#include <dftracer/utils/python/core/type_helpers.h>
+
+#include <cstddef>
+#include <cstdint>
 
 // Private seam shared by the Series extension translation units (series.cpp
 // plus series/{arith,math,window,stats,reduce,string,arrow}.cpp). series.cpp
@@ -44,6 +49,37 @@ struct AccessorObject {
     PyObject_HEAD PyObject* weaklist;
     PyObject* series;
 };
+
+// The type slots that Accessor and Window objects share: a Series reference
+// that dies with the object, and the weak-reference list.
+template <class T>
+void holder_dealloc(T* self) {
+    if (self->weaklist)
+        PyObject_ClearWeakRefs(reinterpret_cast<PyObject*>(self));
+    Py_XDECREF(self->series);
+    Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
+}
+
+template <class T>
+PyObject* holder_series(PyObject* self, void*) {
+    PyObject* series = reinterpret_cast<T*>(self)->series;
+    Py_INCREF(series);
+    return series;
+}
+
+template <class T>
+void fill_holder_type(PyTypeObject& t, const char* name, const char* doc,
+                      PyMethodDef* methods, unsigned long flags) {
+    t = {};
+    t.ob_base = {PyObject_HEAD_INIT(nullptr) 0};
+    t.tp_name = name;
+    t.tp_basicsize = sizeof(T);
+    t.tp_weaklistoffset = WEAKLIST_OFFSET;
+    t.tp_flags = flags;
+    t.tp_doc = doc;
+    t.tp_dealloc = reinterpret_cast<destructor>(holder_dealloc<T>);
+    t.tp_methods = methods;
+}
 
 int init_accessors(PyObject* m);
 
@@ -105,6 +141,110 @@ Series kernel(const Series& a, Fn&& fn) {
 
 // Defined in series.cpp (owns the SeriesType type object).
 PyObject* make_series(Series&& col);
+
+// The column behind `self`, held for a kernel (see Held), is the argument of
+// `fn`; null with the Python error set when `self` is no Series.
+template <class Fn>
+PyObject* with_held(PyObject* self, Fn fn) {
+    Held held(self);
+    Series* a = held.get();
+    if (!a) return nullptr;
+    return fn(*a);
+}
+
+// The Series behind `self`, read in place, is the argument of `fn`; null with
+// the Python error set when `self` is no Series.
+template <class Fn>
+PyObject* with_series(PyObject* self, Fn fn) {
+    Series* a = as_native<Series>(self);
+    if (!a) return nullptr;
+    return fn(*a);
+}
+
+// The result of a kernel as a Series object, or a ValueError with `message`
+// when the kernel refused its column.
+inline PyObject* series_or_error(Series&& out, const char* message) {
+    if (!out.valid()) {
+        PyErr_SetString(core::g_dft_value_error, message);
+        return nullptr;
+    }
+    return make_series(std::move(out));
+}
+
+// Read a Python str as a string_view; the buffer stays owned by `arg`.
+inline bool as_str_view(PyObject* arg, dstd::StringView* out) {
+    Py_ssize_t len = 0;
+    const char* data = PyUnicode_AsUTF8AndSize(arg, &len);
+    if (!data) return false;
+    *out = dstd::StringView(data, static_cast<std::size_t>(len));
+    return true;
+}
+
+// A kernel of one str argument that has no refusal.
+template <Series (Series::*Method)(dstd::StringView) const>
+PyObject* str_kernel(PyObject* self, PyObject* arg) {
+    return with_held(self, [&](Series& a) -> PyObject* {
+        dstd::StringView s;
+        if (!as_str_view(arg, &s)) return nullptr;
+        return make_series(kernel(a, [&] { return (a.*Method)(s); }));
+    });
+}
+
+// A kernel of one str argument that refuses a column with `Refusal`.
+template <Series (Series::*Method)(dstd::StringView) const,
+          core::detail::FormatString Refusal>
+PyObject* str_checked_kernel(PyObject* self, PyObject* arg) {
+    return with_held(self, [&](Series& a) -> PyObject* {
+        dstd::StringView s;
+        if (!as_str_view(arg, &s)) return nullptr;
+        return series_or_error(kernel(a, [&] { return (a.*Method)(s); }),
+                               Refusal.text);
+    });
+}
+
+// A kernel of a (pattern, replacement) pair of str arguments.
+template <Series (Series::*Method)(dstd::StringView, dstd::StringView) const>
+PyObject* str_pair_kernel(PyObject* self, PyObject* args) {
+    return with_held(self, [&](Series& a) -> PyObject* {
+        PyObject* pat = nullptr;
+        PyObject* repl = nullptr;
+        if (!PyArg_ParseTuple(args, "OO", &pat, &repl)) return nullptr;
+        dstd::StringView p, r;
+        if (!as_str_view(pat, &p) || !as_str_view(repl, &r)) return nullptr;
+        return make_series(kernel(a, [&] { return (a.*Method)(p, r); }));
+    });
+}
+
+// A kernel of a width and a one-character fill, which refuses a column with
+// `Refusal` unless that is empty.
+template <Series (Series::*Method)(std::int64_t, char) const,
+          core::detail::FormatString Refusal>
+PyObject* str_pad(PyObject* self, PyObject* args, PyObject* kwds) {
+    return with_held(self, [&](Series& a) -> PyObject* {
+        long long width = 0;
+        PyObject* fill = nullptr;
+        if (!parse_kw<"L|O">(args, kwds, {"width", "fill"}, &width, &fill))
+            return nullptr;
+        char f = ' ';
+        if (fill) {
+            dstd::StringView text;
+            if (!as_str_view(fill, &text)) return nullptr;
+            if (text.empty()) {
+                PyErr_SetString(PyExc_ValueError,
+                                "fill must be a non-empty string");
+                return nullptr;
+            }
+            f = text[0];
+        }
+        Series out = kernel(a, [&] {
+            return (a.*Method)(static_cast<std::int64_t>(width), f);
+        });
+        if constexpr (Refusal.text[0] == '\0')
+            return make_series(std::move(out));
+        else
+            return series_or_error(std::move(out), Refusal.text);
+    });
+}
 
 // @p out under the name of @p source, as the Series methods give it; @p out
 // unchanged when it is invalid.
@@ -239,35 +379,15 @@ PyObject* Series_any(PyObject* self, PyObject*);
 PyObject* Series_dot(PyObject* self, PyObject* other);
 
 // series/string.cpp
-PyObject* Series_str_eq(PyObject* self, PyObject* arg);
-PyObject* Series_str_contains(PyObject* self, PyObject* arg);
-PyObject* Series_str_starts_with(PyObject* self, PyObject* arg);
-PyObject* Series_str_ends_with(PyObject* self, PyObject* arg);
-PyObject* Series_str_matches(PyObject* self, PyObject* arg);
-PyObject* Series_str_search(PyObject* self, PyObject* arg);
-PyObject* Series_str_like(PyObject* self, PyObject* arg);
-PyObject* Series_str_find(PyObject* self, PyObject* arg);
-PyObject* Series_str_replace(PyObject* self, PyObject* args);
-PyObject* Series_str_replace_all(PyObject* self, PyObject* args);
 PyObject* Series_str_slice(PyObject* self, PyObject* args);
-PyObject* Series_str_pad_start(PyObject* self, PyObject* args, PyObject* kwds);
-PyObject* Series_str_pad_end(PyObject* self, PyObject* args, PyObject* kwds);
 PyObject* Series_str_zfill(PyObject* self, PyObject* arg);
-PyObject* Series_str_split(PyObject* self, PyObject* arg);
 PyObject* Series_str_extract(PyObject* self, PyObject* args);
 PyObject* Series_str_regex_replace(PyObject* self, PyObject* args);
 PyObject* Series_list_get(PyObject* self, PyObject* arg);
-PyObject* Series_list_join(PyObject* self, PyObject* arg);
 PyObject* Series_str_case(PyObject* self, PyObject* arg);
 PyObject* Series_str_is(PyObject* self, PyObject* arg);
-PyObject* Series_str_count(PyObject* self, PyObject* arg);
-PyObject* Series_str_rfind(PyObject* self, PyObject* arg);
-PyObject* Series_str_remove_prefix(PyObject* self, PyObject* arg);
-PyObject* Series_str_remove_suffix(PyObject* self, PyObject* arg);
 PyObject* Series_str_repeat(PyObject* self, PyObject* arg);
-PyObject* Series_str_center(PyObject* self, PyObject* args, PyObject* kwds);
 PyObject* Series_str_cat(PyObject* self, PyObject* other);
-PyObject* Series_str_findall(PyObject* self, PyObject* arg);
 PyObject* Series_str_partition(PyObject* self, PyObject* args, PyObject* kwds);
 PyObject* Series_str_normalize(PyObject* self, PyObject* arg);
 PyObject* Series_str_translate(PyObject* self, PyObject* args);

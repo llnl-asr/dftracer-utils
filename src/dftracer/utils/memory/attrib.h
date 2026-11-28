@@ -132,21 +132,26 @@ inline void attrib_charge(AttribCache& cache, std::int64_t delta) noexcept {
         attrib_flush(e);
 }
 
+/// The entry that counts pool @p id: the hot one when it is the scope.
+inline AttribEntry& attrib_entry_for(AttribCache& cache,
+                                     std::uint16_t id) noexcept {
+    if (id == cache.scope) return cache.hot;
+    AttribEntry& e = cache.entries[id % ATTRIB_ENTRIES];
+    if (e.id.load(std::memory_order_relaxed) != id) [[unlikely]] {
+        attrib_switch(e, id);
+    }
+    return e;
+}
+
 /// Credit one block to pool @p id, which is not always the scope; @p delta is
 /// as for attrib_charge.
 inline void attrib_credit(AttribCache& cache, std::uint16_t id,
                           std::int64_t delta) noexcept {
-    AttribEntry* e = &cache.hot;
-    if (id != cache.scope) {
-        e = &cache.entries[id % ATTRIB_ENTRIES];
-        if (e->id.load(std::memory_order_relaxed) != id) [[unlikely]] {
-            attrib_switch(*e, id);
-        }
-    }
-    std::int64_t word = e->word.load(std::memory_order_relaxed) - delta;
-    e->word.store(word, std::memory_order_relaxed);
+    AttribEntry& e = attrib_entry_for(cache, id);
+    std::int64_t word = e.word.load(std::memory_order_relaxed) - delta;
+    e.word.store(word, std::memory_order_relaxed);
     if (attrib_bytes(word) <= -ATTRIB_FLUSH_BYTES) [[unlikely]] {
-        attrib_flush(*e);
+        attrib_flush(e);
     }
 }
 
@@ -154,17 +159,11 @@ inline void attrib_credit(AttribCache& cache, std::uint16_t id,
 /// changing the scope; @p delta is as for attrib_charge.
 inline void attrib_charge_to(AttribCache& cache, std::uint16_t id,
                              std::int64_t delta) noexcept {
-    AttribEntry* e = &cache.hot;
-    if (id != cache.scope) {
-        e = &cache.entries[id % ATTRIB_ENTRIES];
-        if (e->id.load(std::memory_order_relaxed) != id) [[unlikely]] {
-            attrib_switch(*e, id);
-        }
-    }
-    std::int64_t word = e->word.load(std::memory_order_relaxed) + delta;
-    e->word.store(word, std::memory_order_relaxed);
+    AttribEntry& e = attrib_entry_for(cache, id);
+    std::int64_t word = e.word.load(std::memory_order_relaxed) + delta;
+    e.word.store(word, std::memory_order_relaxed);
     if (attrib_bytes(word) >= ATTRIB_FLUSH_BYTES) [[unlikely]] {
-        attrib_flush(*e);
+        attrib_flush(e);
     }
 }
 

@@ -1,41 +1,8 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/field_ref.h>
-#include <dftracer/utils/common/logging.h>
-#include <dftracer/utils/coro/channel.h>
-#include <dftracer/utils/domains/server/http_request.h>
-#include <dftracer/utils/domains/server/http_response.h>
-#include <dftracer/utils/domains/server/json_builder.h>
 #include <dftracer/utils/domains/server/router.h>
-#include <dftracer/utils/domains/server/signal_handler.h>
-#include <dftracer/utils/domains/server/trace_index.h>
-#include <dftracer/utils/domains/server/viz/calltree.h>
-#include <dftracer/utils/domains/server/viz/density.h>
 #include <dftracer/utils/domains/server/viz/handlers.h>
 #include <dftracer/utils/domains/server/viz/internal.h>
-#include <dftracer/utils/domains/server/viz/record_event.h>
-#include <dftracer/utils/domains/server/viz/scan.h>
 #include <dftracer/utils/domains/server/viz/summary_build.h>
-#include <dftracer/utils/domains/server/viz_api.h>
-#include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/to_chars.h>
-#include <dftracer/utils/dstd/transparent_string_hash.h>
-#include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/duql/query.h>
-#include <dftracer/utils/json/json_doc_guard.h>
-#include <dftracer/utils/json/json_value.h>
-#include <dftracer/utils/trace/views/view.h>
-#include <dftracer/utils/trace/views/view_aggregate.h>
-#include <dftracer/utils/trace/views/view_definition.h>
-#include <dftracer/utils/trace/views/view_planner_utility.h>
-#include <dftracer/utils/trace/views/view_scanner_utility.h>
-#include <simdjson.h>
-
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
-#include <cstdlib>
-#include <limits>
-#include <numeric>
 
 namespace dftracer::utils::domains::server {
 
@@ -54,18 +21,13 @@ coro::CoroTask<HttpResponse> handle_viz_layers(const HttpRequest& /*req*/,
     const VizSummary* s = *ensured;
     auto& b = scratch_json_builder();
     b.start_object();
-    b.escape_and_append_with_quotes("layers");
-    b.append_colon();
+    append_key(b, "layers");
     b.start_object();
     if (s) {
-        bool first = true;
-        for (const auto& kv : s->name_cats) {
-            if (!first) b.append_comma();
-            first = false;
-            b.escape_and_append_with_quotes(kv.first);
-            b.append_colon();
+        append_each(b, s->name_cats, [&b](const auto& kv) {
+            append_key(b, kv.first);
             b.escape_and_append_with_quotes(kv.second);
-        }
+        });
     }
     b.end_object();
     b.append_comma();
@@ -113,29 +75,20 @@ coro::CoroTask<HttpResponse> handle_viz_columns(const HttpRequest& /*req*/,
 
     auto& b = scratch_json_builder();
     b.start_object();
-    b.escape_and_append_with_quotes("columns");
-    b.append_colon();
+    append_key(b, "columns");
     b.start_array();
-    bool first = true;
-    for (const auto& c : schema) {
-        if (!first) b.append_comma();
-        first = false;
+    append_each(b, schema, [&b](const auto& c) {
         b.escape_and_append_with_quotes(c.name);
-    }
+    });
     b.end_array();
     // types: {column -> "int64"/"float64"/"string"}, additive to columns.
     b.append_comma();
-    b.escape_and_append_with_quotes("types");
-    b.append_colon();
+    append_key(b, "types");
     b.start_object();
-    first = true;
-    for (const auto& c : schema) {
-        if (!first) b.append_comma();
-        first = false;
-        b.escape_and_append_with_quotes(c.name);
-        b.append_colon();
+    append_each(b, schema, [&b](const auto& c) {
+        append_key(b, c.name);
         b.escape_and_append_with_quotes(c.type);
-    }
+    });
     b.end_object();
     b.append_comma();
     b.append_key_value("ready", true);
@@ -159,22 +112,15 @@ coro::CoroTask<HttpResponse> handle_viz_breaks(const HttpRequest& /*req*/,
     const VizSummary* s = *ensured;
     auto& b = scratch_json_builder();
     b.start_object();
-    b.escape_and_append_with_quotes("gaps");
-    b.append_colon();
+    append_key(b, "gaps");
     b.start_array();
     if (s) {
-        bool first = true;
-        for (const auto& g : s->idle_gaps) {
-            if (!first) b.append_comma();
-            first = false;
+        append_each(b, s->idle_gaps, [&](const auto& g) {
             b.start_object();
-            b.append_key_value("begin",
-                               index.native_to_us(g.first - global_min));
-            b.append_comma();
-            b.append_key_value("end",
-                               index.native_to_us(g.second - global_min));
+            append_members(b, "begin", index.native_to_us(g.first - global_min),
+                           "end", index.native_to_us(g.second - global_min));
             b.end_object();
-        }
+        });
     }
     b.end_array();
     b.append_comma();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -59,25 +60,26 @@ std::int64_t kept_rows(dstd::StringView q, const DataFrame& b) {
 DataFrame nullable_x() {
     dstd::Vector<std::int64_t> x{1, 0, 3, 2};
     std::uint8_t valid = 0b1101;
-    DataFrame b;
-    b.names = dstd::make_shared_strings({"x", "cat"});
-    b.columns.push_back(Series::flat_i64(x.data(), 4, &valid));
-    b.columns.push_back(
+    DataFrame b = test_types::frame(
+        {"x", "cat"}, Series::flat_i64(x.data(), 4, &valid),
         Series::strings(dftu_utils_test::span_of<dstd::StringView>(
             {"io", "io", "cpu", "net"})));
     return b;
 }
+DataFrame dur_cat() {
+    dstd::Vector<std::int64_t> dur{50, 150, 200, 80, 300};
+    DataFrame b = test_types::frame(
+        {"dur", "cat"}, Series::flat_i64(dur.data(), 5),
+        Series::strings(dftu_utils_test::span_of<dstd::StringView>(
+            {"io", "cpu", "io", "io", "net"})));
+    return b;
+}
+
 }  // namespace
 
 TEST_SUITE("query vec_mask") {
     TEST_CASE("numeric + string predicate lowers to a SIMD mask") {
-        dstd::Vector<std::int64_t> dur{50, 150, 200, 80, 300};
-        DataFrame b;
-        b.names = dstd::make_shared_strings({"dur", "cat"});
-        b.columns.push_back(Series::flat_i64(dur.data(), 5));
-        b.columns.push_back(
-            Series::strings(dftu_utils_test::span_of<dstd::StringView>(
-                {"io", "cpu", "io", "io", "net"})));
+        DataFrame b = dur_cat();
 
         auto q = duql::Query::from_string("dur > 100 and cat == \"io\"");
         REQUIRE(q.has_value());
@@ -95,9 +97,7 @@ TEST_SUITE("query vec_mask") {
 
     TEST_CASE("in-list lowers to OR-of-equals") {
         dstd::Vector<std::int64_t> x{1, 2, 3, 4};
-        DataFrame b;
-        b.names = dstd::make_shared_strings({"x"});
-        b.columns.push_back(Series::flat_i64(x.data(), 4));
+        DataFrame b = test_types::frame({"x"}, Series::flat_i64(x.data(), 4));
 
         auto q = duql::Query::from_string("x in [2, 4]");
         REQUIRE(q.has_value());
@@ -125,9 +125,8 @@ TEST_SUITE("query vec_mask") {
 
     TEST_CASE("unsupported predicate gives DuqlErrc::Unsupported") {
         dstd::Vector<std::int64_t> v{1};
-        DataFrame b;
-        b.names = dstd::make_shared_strings({"name"});
-        b.columns.push_back(Series::flat_i64(v.data(), 1));
+        DataFrame b =
+            test_types::frame({"name"}, Series::flat_i64(v.data(), 1));
 
         CHECK(truth(mask_of("name ~ \"^p\"", b)) == "N");
         auto q = duql::Query::from_string("any(name) == \"p\"");
@@ -189,13 +188,7 @@ TEST_SUITE("query vec_mask") {
     }
 
     TEST_CASE("query plan: where + select + order by + limit") {
-        dstd::Vector<std::int64_t> dur{50, 150, 200, 80, 300};
-        DataFrame b;
-        b.names = dstd::make_shared_strings({"dur", "cat"});
-        b.columns.push_back(Series::flat_i64(dur.data(), 5));
-        b.columns.push_back(
-            Series::strings(dftu_utils_test::span_of<dstd::StringView>(
-                {"io", "cpu", "io", "io", "net"})));
+        DataFrame b = dur_cat();
 
         auto q = duql::Query::from_string("dur > 60");
         REQUIRE(q.has_value());
@@ -217,12 +210,11 @@ TEST_SUITE("query vec_mask") {
 
     TEST_CASE("query plan: where + group by/agg + order by + limit") {
         dstd::Vector<std::int64_t> dur{10, 5, 20, 15, 30};
-        DataFrame b;
-        b.names = dstd::make_shared_strings({"cat", "dur"});
-        b.columns.push_back(
+        DataFrame b = test_types::frame(
+            {"cat", "dur"},
             Series::strings(dftu_utils_test::span_of<dstd::StringView>(
-                {"io", "cpu", "io", "io", "net"})));
-        b.columns.push_back(Series::flat_i64(dur.data(), 5));
+                {"io", "cpu", "io", "io", "net"})),
+            Series::flat_i64(dur.data(), 5));
 
         dataframe::QueryPlan plan;
         plan.group_by = "cat";

@@ -6,21 +6,12 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dataframe/c_api.h>
-#include <dftracer/utils/dstd/cstring_view.h>
-#include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/fs.h>
-#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/abi.h>
-#include <dftracer/utils/plugins/host/plugins_internal.h>
-#include <dftracer/utils/runtime/runtime.h>
-#include <dftracer/utils/trace/internal/utils.h>
-#include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
+#include <plugins/slice_callbacks.h>
 #include <plugins/test_plugin_common.h>
-#include <task_result.h>
-#include <testing_utilities.h>
 
 #include <atomic>
 #include <cstdint>
@@ -32,31 +23,9 @@ using ViewFile = dftracer::utils::trace::views::ViewFile;
 
 namespace {
 
+using plugin_test::make_bare_plugin;
+
 constexpr const char* STATS_NAME = "com.example.order_stats";
-
-dftu_status make_empty_slice(dftu_ctx*, void*, void** out) {
-    *out = new int(0);
-    return DFTU_OK;
-}
-void destroy_empty_slice(void* slice) { delete static_cast<int*>(slice); }
-dftu_status no_merge(dftu_ctx*, void*, void*) { return DFTU_OK; }
-void no_destroy(void*) {}
-dftu_status no_finalize(dftu_ctx*, void*, const dftu_plugin_host*,
-                        dftu_task**) {
-    return DFTU_OK;
-}
-
-dftu_plugin make_bare_plugin(void* self) {
-    dftu_plugin p{};
-    p.struct_size = sizeof(p);
-    p.self = self;
-    p.make_slice = make_empty_slice;
-    p.merge = no_merge;
-    p.on_finalize = no_finalize;
-    p.destroy_slice = destroy_empty_slice;
-    p.destroy = no_destroy;
-    return p;
-}
 
 // A plugin whose provides/consumes come from `self`, for the graph checks.
 struct NameLists {
@@ -98,7 +67,7 @@ const char* const g_produced[2] = {STATS_NAME, nullptr};
 const char* const* producer_provides(void*) { return g_produced; }
 
 dftu_plugin make_producer() {
-    dftu_plugin p = make_bare_plugin(nullptr);
+    dftu_plugin p = make_bare_plugin();
     p.on_batch = producer_on_batch;
     p.provides = producer_provides;
     return p;
@@ -132,44 +101,36 @@ const char* const g_consumed[2] = {STATS_NAME, nullptr};
 const char* const* consumer_consumes(void*) { return g_consumed; }
 
 dftu_plugin make_consumer() {
-    dftu_plugin p = make_bare_plugin(nullptr);
+    dftu_plugin p = make_bare_plugin();
     p.on_batch = consumer_on_batch;
     p.on_finalize = consumer_on_finalize;
     p.consumes = consumer_consumes;
     return p;
 }
 
-dstd::String make_trace(dftu_utils_test::TestEnvironment& env,
-                        dstd::CStringView tag, int n) {
-    dstd::String dir = env.dir() + "/" + tag.c_str();
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    dstd::String pfw = dir + "/trace.pfw";
-    dstd::String ofs;
-    for (int i = 0; i < n; ++i)
-        dstd::fmt_append<
-            "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,"
-            "\"tid\":1,\"ts\":{},\"dur\":{}{}\n">(ofs, (1000 + i * 100),
-                                                  (10 + i), R"(,"args":{}})");
-    dstd::fs::write_file(dstd::PathView(pfw), ofs).discard();
-    dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
-    return gz;
-}
-
 void run_host(dstd::Vector<dftu_plugin*> plugins,
               dstd::Vector<ViewFile> files) {
+    test_plugin_common::run_injected(std::move(plugins), std::move(files),
+                                     "plugin-order");
+}
+
+void check_fold_order(dstd::Vector<dftu_plugin*> plugins, std::size_t first,
+                      std::size_t second) {
     auto set = plugins::host::build_injected_plugins(std::move(plugins));
     REQUIRE(set.has_value());
-    View view = View::from_files(std::move(files));
-    Runtime rt(4);
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        auto run = co_await set->run(view);
-        REQUIRE(run.has_value());
-        co_return;
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), "plugin-order").wait());
-    rt.shutdown();
+    dstd::Vector<std::size_t> order = plugins::host::fold_order(*set);
+    REQUIRE(order.size() == 2);
+    CHECK(order[0] == first);
+    CHECK(order[1] == second);
+}
+
+void check_build_refused(dstd::Vector<dftu_plugin*> plugins,
+                         dstd::StringView named, dstd::StringView reason) {
+    INFO("named: ", named);
+    auto set = plugins::host::build_injected_plugins(std::move(plugins));
+    REQUIRE_FALSE(set.has_value());
+    CHECK(set.error().message().find(named) != dstd::StringView::npos);
+    CHECK(set.error().message().find(reason) != dstd::StringView::npos);
 }
 
 }  // namespace
@@ -177,8 +138,8 @@ void run_host(dstd::Vector<dftu_plugin*> plugins,
 TEST_SUITE("PluginFoldOrder") {
     TEST_CASE("a consumer registered first still reads its producer") {
         dftu_utils_test::TestEnvironment env(40);
-        ViewFile file =
-            test_plugin_common::index_trace(make_trace(env, "t", 40));
+        ViewFile file = test_plugin_common::index_trace(
+            test_plugin_common::write_events_trace(env, "t", 40));
 
         dftu_plugin consumer = make_consumer();
         dftu_plugin producer = make_producer();
@@ -198,37 +159,22 @@ TEST_SUITE("PluginFoldOrder") {
     TEST_CASE("the provider is ordered before its consumer") {
         dftu_plugin consumer = make_consumer();
         dftu_plugin producer = make_producer();
-        auto set =
-            plugins::host::build_injected_plugins({&consumer, &producer});
-        REQUIRE(set.has_value());
-        dstd::Vector<std::size_t> order = plugins::host::fold_order(*set);
-        REQUIRE(order.size() == 2);
-        CHECK(order[0] == 1);
-        CHECK(order[1] == 0);
+        check_fold_order({&consumer, &producer}, 1, 0);
     }
 
     TEST_CASE("independent plugins keep their registration order") {
         NameLists a, b;
         dftu_plugin pa = make_graph_plugin(&a);
         dftu_plugin pb = make_graph_plugin(&b);
-        auto set = plugins::host::build_injected_plugins({&pa, &pb});
-        REQUIRE(set.has_value());
-        dstd::Vector<std::size_t> order = plugins::host::fold_order(*set);
-        REQUIRE(order.size() == 2);
-        CHECK(order[0] == 0);
-        CHECK(order[1] == 1);
+        check_fold_order({&pa, &pb}, 0, 1);
     }
 
     TEST_CASE("a consumed name no plugin provides fails the build") {
         NameLists consumer;
         consumer.consumes = {"com.example.absent", nullptr};
         dftu_plugin p = make_graph_plugin(&consumer);
-        auto set = plugins::host::build_injected_plugins({&p});
-        REQUIRE_FALSE(set.has_value());
-        CHECK(set.error().message().find("com.example.absent") !=
-              dstd::String::npos);
-        CHECK(set.error().message().find("no loaded plugin provides") !=
-              dstd::String::npos);
+        check_build_refused({&p}, "com.example.absent",
+                            "no loaded plugin provides");
     }
 
     TEST_CASE("two plugins providing the same name fail the build") {
@@ -237,11 +183,7 @@ TEST_SUITE("PluginFoldOrder") {
         b.provides = {"com.example.dup", nullptr};
         dftu_plugin pa = make_graph_plugin(&a);
         dftu_plugin pb = make_graph_plugin(&b);
-        auto set = plugins::host::build_injected_plugins({&pa, &pb});
-        REQUIRE_FALSE(set.has_value());
-        CHECK(set.error().message().find("com.example.dup") !=
-              dstd::String::npos);
-        CHECK(set.error().message().find("both provide") != dstd::String::npos);
+        check_build_refused({&pa, &pb}, "com.example.dup", "both provide");
     }
 
     TEST_CASE("a provides/consumes cycle fails the build") {
@@ -252,36 +194,24 @@ TEST_SUITE("PluginFoldOrder") {
         b.consumes = {"com.example.a", nullptr};
         dftu_plugin pa = make_graph_plugin(&a);
         dftu_plugin pb = make_graph_plugin(&b);
-        auto set = plugins::host::build_injected_plugins({&pa, &pb});
-        REQUIRE_FALSE(set.has_value());
-        CHECK(set.error().message().find("cycle") != dstd::String::npos);
         // The message names each plugin and the name that links it to the next.
-        CHECK(set.error().message().find("plugin 1 -[com.example.b]-> plugin "
-                                         "0 -[com.example.a]-> plugin 1") !=
-              dstd::String::npos);
+        check_build_refused({&pa, &pb}, "cycle",
+                            "plugin 1 -[com.example.b]-> plugin "
+                            "0 -[com.example.a]-> plugin 1");
     }
 
     TEST_CASE("a dftu.-prefixed provided name fails the build") {
         NameLists a;
         a.provides = {"dftu.hash.fnv1a", nullptr};
         dftu_plugin pa = make_graph_plugin(&a);
-        auto set = plugins::host::build_injected_plugins({&pa});
-        REQUIRE_FALSE(set.has_value());
-        CHECK(set.error().message().find("dftu.hash.fnv1a") !=
-              dstd::String::npos);
-        CHECK(set.error().message().find("belongs to the host") !=
-              dstd::String::npos);
+        check_build_refused({&pa}, "dftu.hash.fnv1a", "belongs to the host");
     }
 
     TEST_CASE("a dftu.-prefixed consumed name fails the build") {
         NameLists a;
         a.consumes = {"dftu.svc.agg", nullptr};
         dftu_plugin pa = make_graph_plugin(&a);
-        auto set = plugins::host::build_injected_plugins({&pa});
-        REQUIRE_FALSE(set.has_value());
-        CHECK(set.error().message().find("dftu.svc.agg") != dstd::String::npos);
-        CHECK(set.error().message().find("belongs to the host") !=
-              dstd::String::npos);
+        check_build_refused({&pa}, "dftu.svc.agg", "belongs to the host");
     }
 
     TEST_CASE("a plugin consuming its own name is not a cycle") {

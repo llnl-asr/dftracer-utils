@@ -9,6 +9,7 @@
 #include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/dict_helpers.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/list_helpers.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/runtime_mixin.h>
 #include <dftracer/utils/python/core/type_helpers.h>
@@ -68,6 +69,12 @@ static int Runtime_init(RuntimeObject *self, PyObject *args, PyObject *kwds) {
     });
 }
 
+static bool runtime_ready(RuntimeObject *self) {
+    if (self->runtime) return true;
+    PyErr_SetString(PyExc_RuntimeError, "Runtime not initialized");
+    return false;
+}
+
 static bool set_size(PyObject *d, const char *key, std::size_t val) {
     return dict_set_size(d, key, val) == 0;
 }
@@ -83,6 +90,16 @@ static bool set_str(PyObject *d, const char *key,
 
 static bool set_bool(PyObject *d, const char *key, bool val) {
     return dict_set_bool(d, key, val) == 0;
+}
+
+template <class Items, class Make>
+static bool set_list(PyObject *d, const char *key, const Items &items,
+                     Make make) {
+    PyObject *list = list_from(items, make);
+    if (!list) return false;
+    const int status = PyDict_SetItemString(d, key, list);
+    Py_DECREF(list);
+    return status == 0;
 }
 
 static dftracer::utils::dstd::String task_location_text(
@@ -123,10 +140,7 @@ static PyObject *build_task_progress(const dftracer::utils::TaskProgress &tp) {
 
 static PyObject *Runtime_get_progress(RuntimeObject *self,
                                       PyObject *Py_UNUSED(ignored)) {
-    if (!self->runtime) {
-        PyErr_SetString(PyExc_RuntimeError, "Runtime not initialized");
-        return NULL;
-    }
+    if (!runtime_ready(self)) return NULL;
 
     dftracer::utils::ExecutorProgress prog;
     Py_BEGIN_ALLOW_THREADS prog = self->runtime->progress();
@@ -144,134 +158,61 @@ static PyObject *Runtime_get_progress(RuntimeObject *self,
         return NULL;
     }
 
-    PyObject *workers =
-        PyList_New(static_cast<Py_ssize_t>(prog.workers.size()));
-    if (!workers) {
+    if (!set_list(d, "workers", prog.workers,
+                  [](const dftracer::utils::ExecutorProgress::WorkerStatus &w) {
+                      PyObject *wd = PyDict_New();
+                      if (!wd || !set_size(wd, "id", w.worker_id) ||
+                          !set_bool(wd, "idle", w.is_idle) ||
+                          !set_str(wd, "task", w.current_task_name) ||
+                          !set_size(wd, "queue_depth", w.local_queue_depth)) {
+                          Py_XDECREF(wd);
+                          return static_cast<PyObject *>(NULL);
+                      }
+                      return wd;
+                  }) ||
+        !set_list(d, "tasks", prog.root_tasks, build_task_progress) ||
+        !set_list(d, "errors", prog.recent_errors, [](const auto &error) {
+            const auto &[tid, msg] = error;
+            PyObject *ed = PyDict_New();
+            if (!ed ||
+                !set_size(ed, "task_id", static_cast<std::size_t>(tid)) ||
+                !set_str(ed, "message", msg)) {
+                Py_XDECREF(ed);
+                return static_cast<PyObject *>(NULL);
+            }
+            return ed;
+        })) {
         Py_DECREF(d);
         return NULL;
     }
-    for (std::size_t i = 0; i < prog.workers.size(); ++i) {
-        const auto &w = prog.workers[i];
-        PyObject *wd = PyDict_New();
-        if (!wd || !set_size(wd, "id", w.worker_id) ||
-            !set_bool(wd, "idle", w.is_idle) ||
-            !set_str(wd, "task", w.current_task_name) ||
-            !set_size(wd, "queue_depth", w.local_queue_depth)) {
-            Py_XDECREF(wd);
-            Py_DECREF(workers);
-            Py_DECREF(d);
-            return NULL;
-        }
-        PyList_SET_ITEM(workers, static_cast<Py_ssize_t>(i), wd);
-    }
-    if (PyDict_SetItemString(d, "workers", workers) < 0) {
-        Py_DECREF(workers);
-        Py_DECREF(d);
-        return NULL;
-    }
-    Py_DECREF(workers);
-
-    PyObject *tasks =
-        PyList_New(static_cast<Py_ssize_t>(prog.root_tasks.size()));
-    if (!tasks) {
-        Py_DECREF(d);
-        return NULL;
-    }
-    for (std::size_t i = 0; i < prog.root_tasks.size(); ++i) {
-        PyObject *tp = build_task_progress(prog.root_tasks[i]);
-        if (!tp) {
-            Py_DECREF(tasks);
-            Py_DECREF(d);
-            return NULL;
-        }
-        PyList_SET_ITEM(tasks, static_cast<Py_ssize_t>(i), tp);
-    }
-    if (PyDict_SetItemString(d, "tasks", tasks) < 0) {
-        Py_DECREF(tasks);
-        Py_DECREF(d);
-        return NULL;
-    }
-    Py_DECREF(tasks);
-
-    PyObject *errors =
-        PyList_New(static_cast<Py_ssize_t>(prog.recent_errors.size()));
-    if (!errors) {
-        Py_DECREF(d);
-        return NULL;
-    }
-    for (std::size_t i = 0; i < prog.recent_errors.size(); ++i) {
-        const auto &[tid, msg] = prog.recent_errors[i];
-        PyObject *ed = PyDict_New();
-        if (!ed || !set_size(ed, "task_id", static_cast<std::size_t>(tid)) ||
-            !set_str(ed, "message", msg)) {
-            Py_XDECREF(ed);
-            Py_DECREF(errors);
-            Py_DECREF(d);
-            return NULL;
-        }
-        PyList_SET_ITEM(errors, static_cast<Py_ssize_t>(i), ed);
-    }
-    if (PyDict_SetItemString(d, "errors", errors) < 0) {
-        Py_DECREF(errors);
-        Py_DECREF(d);
-        return NULL;
-    }
-    Py_DECREF(errors);
 
     return d;
 }
 
 static PyObject *Runtime_is_responsive(RuntimeObject *self,
                                        PyObject *Py_UNUSED(ignored)) {
-    if (!self->runtime) {
-        PyErr_SetString(PyExc_RuntimeError, "Runtime not initialized");
-        return NULL;
-    }
+    if (!runtime_ready(self)) return NULL;
     bool resp;
     Py_BEGIN_ALLOW_THREADS resp = self->runtime->is_responsive();
     Py_END_ALLOW_THREADS return PyBool_FromLong(resp ? 1 : 0);
 }
 
-static PyObject *Runtime_set_timeout(RuntimeObject *self, PyObject *args,
-                                     PyObject *kwds) {
+template <dftracer::utils::dstd::Result<void> (dftracer::utils::Runtime::*Set)(
+              std::chrono::milliseconds),
+          dftracer::utils::python::core::detail::FormatString Keyword>
+static PyObject *Runtime_set_ms(RuntimeObject *self, PyObject *args,
+                                PyObject *kwds) {
     Py_ssize_t ms = 0;
 
-    if (!parse_kw<"|n">(args, kwds, {"global_ms"}, &ms)) {
+    if (!parse_kw<"|n">(args, kwds, {Keyword.text}, &ms)) {
         return NULL;
     }
 
-    if (!self->runtime) {
-        PyErr_SetString(PyExc_RuntimeError, "Runtime not initialized");
-        return NULL;
-    }
+    if (!runtime_ready(self)) return NULL;
 
     dftracer::utils::dstd::Result<void> set;
     Py_BEGIN_ALLOW_THREADS set =
-        self->runtime->set_global_timeout(std::chrono::milliseconds(ms));
-    Py_END_ALLOW_THREADS if (!set) {
-        dftracer::utils::python::core::set_py_error(set.error());
-        return NULL;
-    }
-    Py_RETURN_NONE;
-}
-
-static PyObject *Runtime_set_default_task_timeout(RuntimeObject *self,
-                                                  PyObject *args,
-                                                  PyObject *kwds) {
-    Py_ssize_t ms = 0;
-
-    if (!parse_kw<"|n">(args, kwds, {"ms"}, &ms)) {
-        return NULL;
-    }
-
-    if (!self->runtime) {
-        PyErr_SetString(PyExc_RuntimeError, "Runtime not initialized");
-        return NULL;
-    }
-
-    dftracer::utils::dstd::Result<void> set;
-    Py_BEGIN_ALLOW_THREADS set =
-        self->runtime->set_default_task_timeout(std::chrono::milliseconds(ms));
+        ((*self->runtime).*Set)(std::chrono::milliseconds(ms));
     Py_END_ALLOW_THREADS if (!set) {
         dftracer::utils::python::core::set_py_error(set.error());
         return NULL;
@@ -281,10 +222,7 @@ static PyObject *Runtime_set_default_task_timeout(RuntimeObject *self,
 
 static PyObject *Runtime_wait_all(RuntimeObject *self,
                                   PyObject *Py_UNUSED(ignored)) {
-    if (!self->runtime) {
-        PyErr_SetString(PyExc_RuntimeError, "Runtime not initialized");
-        return NULL;
-    }
+    if (!runtime_ready(self)) return NULL;
     if (!run_blocking([&] { self->runtime->wait_all(); })) return NULL;
     Py_RETURN_NONE;
 }
@@ -300,10 +238,7 @@ static PyObject *Runtime_exit(RuntimeObject *Py_UNUSED(self), PyObject *) {
 }
 
 static PyObject *Runtime_get_threads(RuntimeObject *self, void *) {
-    if (!self->runtime) {
-        PyErr_SetString(PyExc_RuntimeError, "Runtime not initialized");
-        return NULL;
-    }
+    if (!runtime_ready(self)) return NULL;
     return PyLong_FromSize_t(self->runtime->threads());
 }
 
@@ -344,37 +279,40 @@ static PyObject *peek_default_runtime_py(PyObject *Py_UNUSED(module),
 }
 
 static PyMethodDef Runtime_methods[] = {
-    {"get_progress", DFTU_PYCFUNCTION(Runtime_get_progress), METH_NOARGS,
+    {"get_progress", DFTRACER_UTILS_PYCFUNCTION(Runtime_get_progress),
+     METH_NOARGS,
      "Return progress dict with keys: total, completed, running,\n"
      "queued, failed."},
-    {"is_responsive", DFTU_PYCFUNCTION(Runtime_is_responsive), METH_NOARGS,
-     "Return True if the runtime is making progress."},
-    {"set_timeout", DFTU_PYCFUNCTION(Runtime_set_timeout),
+    {"is_responsive", DFTRACER_UTILS_PYCFUNCTION(Runtime_is_responsive),
+     METH_NOARGS, "Return True if the runtime is making progress."},
+    {"set_timeout",
+     DFTRACER_UTILS_PYCFUNCTION(
+         Runtime_set_ms<&dftracer::utils::Runtime::set_global_timeout,
+                        "global_ms">),
      METH_VARARGS | METH_KEYWORDS,
      "Set global timeout in milliseconds.\n"
      "\n"
      "Args:\n"
      "    global_ms (int): Timeout in milliseconds (0 = no timeout).\n"},
     {"set_default_task_timeout",
-     DFTU_PYCFUNCTION(Runtime_set_default_task_timeout),
+     DFTRACER_UTILS_PYCFUNCTION(
+         Runtime_set_ms<&dftracer::utils::Runtime::set_default_task_timeout,
+                        "ms">),
      METH_VARARGS | METH_KEYWORDS,
      "Set default per-task timeout in milliseconds.\n"
      "\n"
      "Args:\n"
      "    ms (int): Timeout in milliseconds (0 = no timeout).\n"},
-    {"wait_all", DFTU_PYCFUNCTION(Runtime_wait_all), METH_NOARGS,
+    {"wait_all", DFTRACER_UTILS_PYCFUNCTION(Runtime_wait_all), METH_NOARGS,
      "Wait for all outstanding submitted tasks to complete."},
-    {"__enter__", DFTU_PYCFUNCTION(Runtime_enter), METH_NOARGS,
+    {"__enter__", DFTRACER_UTILS_PYCFUNCTION(Runtime_enter), METH_NOARGS,
      "Enter context manager."},
-    {"__exit__", DFTU_PYCFUNCTION(Runtime_exit), METH_VARARGS,
+    {"__exit__", DFTRACER_UTILS_PYCFUNCTION(Runtime_exit), METH_VARARGS,
      "Exit context manager. The process runtime keeps running."},
     {NULL, NULL, 0, NULL}};
 
 static PyObject *Runtime_get_io_threads(RuntimeObject *self, void *) {
-    if (!self->runtime) {
-        PyErr_SetString(PyExc_RuntimeError, "Runtime not initialized");
-        return NULL;
-    }
+    if (!runtime_ready(self)) return NULL;
     return PyLong_FromSize_t(self->runtime->io_threads());
 }
 

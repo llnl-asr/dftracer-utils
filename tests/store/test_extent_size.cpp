@@ -3,15 +3,12 @@
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/filesystem_info.h>
 #include <dftracer/utils/dstd/cstring_view.h>
-#include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
-#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/store/extent_size.h>
 #include <doctest/doctest.h>
-#include <unistd.h>
+#include <testing_utilities.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -40,19 +37,6 @@ struct ExtentBytesOverride {
         ::unsetenv(
             dftracer::utils::common::constants::store::STORE_EXTENT_BYTES_ENV);
     }
-};
-
-struct TempDir {
-    dstd::Path path;
-    TempDir() {
-        path = dstd::fs::temp_directory() /
-               (dstd::fmt<"dftu_store_extent_size_{}">(::getpid()));
-        REQUIRE(dstd::fs::remove_all(path).has_value());
-        REQUIRE(dstd::fs::create_directories(path).has_value());
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-    ~TempDir() { dstd::fs::remove_all(path).discard(); }
 };
 
 std::uint32_t chosen(std::size_t stripe_size,
@@ -122,11 +106,11 @@ TEST_CASE(
 TEST_CASE(
     "store extent size: a directory without a Lustre stripe uses the "
     "default") {
-    TempDir dir;
+    dftu_utils_test::ScopedTestDir dir("dftu_store_extent_size");
     const std::size_t stripe =
-        dftracer::utils::common::lustre_stripe(dstd::String(dir.path.str()))
+        dftracer::utils::common::lustre_stripe(dstd::String(dir.path().str()))
             .size;
-    auto result = store::engine::extent_size_for(dir.path.str());
+    auto result = store::engine::extent_size_for(dir.path().str());
     REQUIRE(result.has_value());
     if (stripe == 0) {
         CHECK(*result == ONE_MIB);
@@ -138,18 +122,18 @@ TEST_CASE(
 TEST_CASE(
     "store extent size: DFTRACER_UTILS_STORE_EXTENT_BYTES overrides the "
     "directory") {
-    TempDir dir;
+    dftu_utils_test::ScopedTestDir dir("dftu_store_extent_size");
     {
         ExtentBytesOverride override_value("262144");
-        auto result = store::engine::extent_size_for(dir.path.str());
+        auto result = store::engine::extent_size_for(dir.path().str());
         REQUIRE(result.has_value());
         CHECK(*result == 262144);
     }
     {
-        auto result = store::engine::extent_size_for(dir.path.str());
+        auto result = store::engine::extent_size_for(dir.path().str());
         REQUIRE(result.has_value());
         CHECK(*result == chosen(dftracer::utils::common::lustre_stripe(
-                                    dstd::String(dir.path.str()))
+                                    dstd::String(dir.path().str()))
                                     .size));
     }
 }
@@ -157,13 +141,13 @@ TEST_CASE(
 TEST_CASE(
     "store extent size: an unparsable or out-of-range override is an "
     "error") {
-    TempDir dir;
+    dftu_utils_test::ScopedTestDir dir("dftu_store_extent_size");
     {
         ExtentBytesOverride override_value("abc");
-        check_override_error(store::engine::extent_size_for(dir.path.str()));
+        check_override_error(store::engine::extent_size_for(dir.path().str()));
     }
     {
         ExtentBytesOverride override_value("5000");
-        check_override_error(store::engine::extent_size_for(dir.path.str()));
+        check_override_error(store::engine::extent_size_for(dir.path().str()));
     }
 }

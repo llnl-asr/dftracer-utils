@@ -126,6 +126,28 @@ dstd::String create_grouped_trace(TestEnvironment& env, int per_name = 40) {
     return gz;
 }
 
+struct GroupedIndex {
+    dstd::String gz;
+    dstd::String idx;
+
+    views::detail::scan::ScanPlan plan() const {
+        return views::detail::scan::from_file(dstd::String(gz),
+                                              dstd::String(idx));
+    }
+};
+
+GroupedIndex index_grouped_trace(TestEnvironment& env, dstd::StringView stem,
+                                 int per_name = 40) {
+    GroupedIndex g;
+    g.gz = create_grouped_trace(env, per_name);
+    const dstd::String idx_dir =
+        env.dir() + "/" + dstd::String(stem) + ".dftindex";
+    REQUIRE(dftu_utils_test::build_index(g.gz, idx_dir,
+                                         /*checkpoint_size=*/256));
+    g.idx = dstd::String(determine_index_path(g.gz, idx_dir));
+    return g;
+}
+
 // Wraps a Source so a test can count the rows its cursor actually produced
 // and see whether a narrow() reached it; everything else passes through.
 struct CountingCursor : dataframe::Cursor {
@@ -187,15 +209,8 @@ TEST_SUITE("Dynamic filter pushdown") {
     TEST_CASE(
         "a narrow() prune reads strictly fewer chunks and the same rows") {
         TestEnvironment env(200);
-        dstd::String gz = create_grouped_trace(env);
-        const dstd::String idx_dir = env.dir() + "/grouped.dftindex";
-        REQUIRE(dftu_utils_test::build_index(gz, idx_dir,
-                                             /*checkpoint_size=*/256));
-        const dstd::String idx =
-            dstd::String(determine_index_path(gz, idx_dir));
-
-        views::detail::scan::ScanPlan plan_ptr =
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx));
+        const auto grouped = index_grouped_trace(env, "grouped");
+        views::detail::scan::ScanPlan plan_ptr = grouped.plan();
         const ViewPlan& plan = *plan_ptr;
         ViewDefinition vdef =
             dftu_utils_test::ok(make_vdef(plan, /*for_aggregation=*/false));
@@ -269,15 +284,8 @@ TEST_SUITE("Dynamic filter pushdown") {
         "ViewSource's streaming cursor narrow() drives DynamicPrune and "
         "keeps results correct") {
         TestEnvironment env(200);
-        dstd::String gz = create_grouped_trace(env, /*per_name=*/200);
-        const dstd::String idx_dir = env.dir() + "/grouped2.dftindex";
-        REQUIRE(dftu_utils_test::build_index(gz, idx_dir,
-                                             /*checkpoint_size=*/256));
-        const dstd::String idx =
-            dstd::String(determine_index_path(gz, idx_dir));
-
-        views::detail::scan::ScanPlan plan_ptr =
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx));
+        const auto grouped = index_grouped_trace(env, "grouped2", 200);
+        views::detail::scan::ScanPlan plan_ptr = grouped.plan();
         ViewSource src(plan_ptr);
         // A pushed projection fixes every morsel's columns to exactly this
         // list, in this order (see ScanRequest::projection); the unselected
@@ -381,14 +389,8 @@ TEST_SUITE("Dynamic filter pushdown") {
     TEST_CASE(
         "a lazy join over a trace scan narrows the scan to its build keys") {
         TestEnvironment env(200);
-        dstd::String gz = create_grouped_trace(env, /*per_name=*/200);
-        const dstd::String idx_dir = env.dir() + "/grouped3.dftindex";
-        REQUIRE(dftu_utils_test::build_index(gz, idx_dir,
-                                             /*checkpoint_size=*/256));
-        const dstd::String idx =
-            dstd::String(determine_index_path(gz, idx_dir));
-        views::detail::scan::ScanPlan plan_ptr =
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx));
+        const auto grouped = index_grouped_trace(env, "grouped3", 200);
+        views::detail::scan::ScanPlan plan_ptr = grouped.plan();
 
         // The build side: one key, pid 3, the last of the three groups, in
         // the scan's own key type.
@@ -435,19 +437,11 @@ TEST_SUITE("Dynamic filter pushdown") {
 
     TEST_CASE("threads planning and scanning on their own never stall") {
         TestEnvironment env(200);
-        dstd::String gz = create_grouped_trace(env, /*per_name=*/200);
-        const dstd::String idx_dir = env.dir() + "/stall.dftindex";
-        REQUIRE(dftu_utils_test::build_index(gz, idx_dir,
-                                             /*checkpoint_size=*/256));
-        const dstd::String idx =
-            dstd::String(determine_index_path(gz, idx_dir));
-
+        const auto grouped = index_grouped_trace(env, "stall", 200);
         // Each call plans over its own ViewPlan, so threads share the index
         // and nothing else.
         auto scan_all = [&]() -> dstd::Result<std::uint64_t> {
-            views::detail::scan::ScanPlan plan_ptr =
-                views::detail::scan::from_file(dstd::String(gz),
-                                               dstd::String(idx));
+            views::detail::scan::ScanPlan plan_ptr = grouped.plan();
             const ViewPlan& plan = *plan_ptr;
             auto vdef = make_vdef(plan, /*for_aggregation=*/false);
             if (!vdef) return dstd::Unexpected<dstd::Error>(vdef.error());

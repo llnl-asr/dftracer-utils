@@ -13,6 +13,7 @@
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/store/writer.h>
 #include <doctest/doctest.h>
+#include <store/test_support.h>
 #include <testing_utilities.h>
 
 #include <cstdint>
@@ -23,49 +24,11 @@ using namespace dftracer::utils;
 namespace {
 
 using namespace dftracer::utils::store;
+using namespace dftracer::utils::store::test_support;
 
 using Rows = dstd::Vector<dstd::Pair<dstd::String, dstd::String>>;
 
 constexpr std::size_t BIG_VALUE_BYTES = 2 * 1024 * 1024;
-
-dstd::ByteView view_of(dstd::StringView bytes) {
-    return {bytes.data(), bytes.size()};
-}
-
-dstd::String to_string(dstd::ByteView bytes) {
-    return dstd::String(reinterpret_cast<const char*>(bytes.data()),
-                        bytes.size());
-}
-
-NamespaceSpec spec_of(dstd::StringView name, FoldKind fold = FoldKind::None) {
-    NamespaceSpec spec;
-    spec.name = name;
-    spec.fold = fold;
-    return spec;
-}
-
-ScopeKey scope_of(dstd::StringView path) {
-    return ScopeKey::file(dstd::StringView(path.data(), path.size()));
-}
-
-Store open_store(const dftu_utils_test::ScopedTestDir& dir) {
-    auto opened =
-        Store::open(dstd::StringView(dir.str().data(), dir.str().size()));
-    REQUIRE(opened.has_value());
-    return std::move(*opened);
-}
-
-Namespace register_ns(Store& store, const NamespaceSpec& spec) {
-    auto added = store.ns(spec);
-    REQUIRE(added.has_value());
-    return *added;
-}
-
-template <typename T>
-dstd::Expected<T, dstd::Error> run(
-    coro::CoroTask<dstd::Expected<T, dstd::Error>> task) {
-    return default_runtime().submit(std::move(task)).get();
-}
 
 void put_all(Store& store, const Namespace& ns, const ScopeKey& scope,
              const Rows& rows, std::uint64_t params = 0,
@@ -79,6 +42,30 @@ void put_all(Store& store, const Namespace& ns, const ScopeKey& scope,
 
 void close_writer(Store& store) { REQUIRE(run(store.close()).has_value()); }
 
+/// A second writer on @p dir that stays open, with @p spec registered.
+struct OpenWriter {
+    OpenWriter(const dftu_utils_test::ScopedTestDir& dir,
+               const NamespaceSpec& spec)
+        : writer(engine::Writer::create(dir.str(),
+                                        *default_runtime().executor())) {
+        REQUIRE(writer.has_value());
+        auto added = (*writer)->add_namespace(spec);
+        REQUIRE(added.has_value());
+        id = *added;
+    }
+
+    /// Commits `value` for the key "k" in @p scope and flushes it.
+    void put_k(const ScopeKey& scope, dstd::StringView value) {
+        Batch batch = (*writer)->batch(id, scope, 0, nullptr);
+        batch.put(view_of(dstd::StringView("k")), view_of(value));
+        REQUIRE((*writer)->commit(std::move(batch)).has_value());
+        REQUIRE(run((*writer)->flush()).has_value());
+    }
+
+    dstd::Expected<dstd::UniquePtr<engine::Writer>, dstd::Error> writer;
+    engine::NamespaceId id{};
+};
+
 Rows rows_of(Store& store, const Namespace& ns, const ScopeKey& scope) {
     auto snapshot = store.snapshot();
     REQUIRE(snapshot.has_value());
@@ -88,7 +75,7 @@ Rows rows_of(Store& store, const Namespace& ns, const ScopeKey& scope) {
     while (!cursor.at_end()) {
         auto value = cursor.value();
         REQUIRE(value.has_value());
-        rows.emplace_back(to_string(cursor.key()), to_string(*value));
+        rows.emplace_back(to_std(cursor.key()), to_std(*value));
         cursor.next();
     }
     REQUIRE_FALSE(cursor.error().has_value());
@@ -271,7 +258,7 @@ TEST_SUITE("store pack") {
         auto old_read = held->get(ns, a, view_of(key));
         REQUIRE(old_read.has_value());
         REQUIRE(old_read->has_value());
-        CHECK(to_string((*old_read)->bytes()) == "1");
+        CHECK(to_std((*old_read)->bytes()) == "1");
         CHECK(rows_of(store, ns, a) == Rows{{"k", "1"}});
 
         auto second = run(store.pack(no_keep()));
@@ -310,16 +297,8 @@ TEST_SUITE("store pack") {
         put_all(store, ns, closed_b, {{"k", "2"}});
         close_writer(store);
 
-        auto other =
-            engine::Writer::create(dir.str(), *default_runtime().executor());
-        REQUIRE(other.has_value());
-        auto id = (*other)->add_namespace(spec);
-        REQUIRE(id.has_value());
-        Batch batch = (*other)->batch(*id, still_open, 0, nullptr);
-        const dstd::String key = "k", value = "live";
-        batch.put(view_of(key), view_of(value));
-        REQUIRE((*other)->commit(std::move(batch)).has_value());
-        REQUIRE(run((*other)->flush()).has_value());
+        OpenWriter other(dir, spec);
+        other.put_k(still_open, "live");
         const std::size_t before = data_files(dir);
 
         auto report = run(store.pack(no_keep()));
@@ -330,7 +309,7 @@ TEST_SUITE("store pack") {
         CHECK(rows_of(store, ns, still_open) == Rows{{"k", "live"}});
         CHECK(rows_of(store, ns, closed_a) == Rows{{"k", "1"}});
 
-        REQUIRE(run((*other)->close()).has_value());
+        REQUIRE(run((*other.writer)->close()).has_value());
     }
 
     TEST_CASE("a file without a footer does not replace a closed file") {
@@ -342,17 +321,9 @@ TEST_SUITE("store pack") {
         put_all(store, ns, scope, {{"k", "complete"}});
         close_writer(store);
 
-        auto other =
-            engine::Writer::create(dir.str(), *default_runtime().executor());
-        REQUIRE(other.has_value());
-        auto id = (*other)->add_namespace(spec);
-        REQUIRE(id.has_value());
-        REQUIRE((*other)->drop(*id, scope).has_value());
-        Batch newer = (*other)->batch(*id, scope, 0, nullptr);
-        const dstd::String key = "k", value = "newer";
-        newer.put(view_of(key), view_of(value));
-        REQUIRE((*other)->commit(std::move(newer)).has_value());
-        REQUIRE(run((*other)->flush()).has_value());
+        OpenWriter other(dir, spec);
+        REQUIRE((*other.writer)->drop(other.id, scope).has_value());
+        other.put_k(scope, "newer");
         const std::size_t before = data_files(dir);
 
         auto held = run(store.pack(no_keep()));
@@ -361,7 +332,7 @@ TEST_SUITE("store pack") {
         CHECK(data_files(dir) == before);
         CHECK(rows_of(store, ns, scope) == Rows{{"k", "newer"}});
 
-        REQUIRE(run((*other)->close()).has_value());
+        REQUIRE(run((*other.writer)->close()).has_value());
         auto freed = run(store.pack(no_keep()));
         REQUIRE(freed.has_value());
         CHECK(freed->files_deleted == 1);
@@ -400,7 +371,7 @@ TEST_SUITE("store pack") {
         auto kept = view->get(old_handle, old_scope, view_of(key));
         REQUIRE(kept.has_value());
         REQUIRE(kept->has_value());
-        CHECK(to_string((*kept)->bytes()) == "v1");
+        CHECK(to_std((*kept)->bytes()) == "v1");
     }
 
     TEST_CASE("a large file is rewritten only once it is mostly dead") {

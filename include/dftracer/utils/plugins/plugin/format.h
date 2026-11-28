@@ -20,28 +20,23 @@ namespace dftracer::utils::plugins {
 /// every value below @ref root, when destroyed.
 class Doc {
    public:
-    Doc(Doc&& other) noexcept : e_(other.e_), doc_(other.doc_) {
-        other.doc_ = nullptr;
-    }
+    Doc(Doc&&) noexcept = default;
     Doc(const Doc&) = delete;
     Doc& operator=(const Doc&) = delete;
     Doc& operator=(Doc&&) = delete;
-    ~Doc() {
-        if (doc_) e_->doc_free(doc_);
-    }
 
     /// The root of the tree, valid until this document is destroyed; read it
     /// with @ref ConfigValue.
     ConfigValue root() const noexcept {
-        return detail::config_value_from_raw(e_->root(doc_));
+        return detail::config_value_from_raw(doc_.service()->root(doc_.get()));
     }
 
    private:
     friend class Format;
-    Doc(const dftu_svc_format* e, dftu_doc* doc) noexcept : e_(e), doc_(doc) {}
+    Doc(const dftu_svc_format* e, dftu_doc* doc) noexcept : doc_(e, doc) {}
 
-    const dftu_svc_format* e_;
-    dftu_doc* doc_;
+    detail::OwnedHandle<dftu_svc_format, dftu_doc, &dftu_svc_format::doc_free>
+        doc_;
 };
 
 /// A streaming writer of one document. Move only. A call that breaks the
@@ -49,40 +44,34 @@ class Doc {
 /// was; see abi/format.h.
 class FormatWriter {
    public:
-    FormatWriter(FormatWriter&& other) noexcept
-        : e_(other.e_), ctx_(other.ctx_), w_(other.w_) {
-        other.w_ = nullptr;
-    }
+    FormatWriter(FormatWriter&&) noexcept = default;
     FormatWriter(const FormatWriter&) = delete;
     FormatWriter& operator=(const FormatWriter&) = delete;
     FormatWriter& operator=(FormatWriter&&) = delete;
-    ~FormatWriter() {
-        if (w_) e_->writer_free(w_);
-    }
 
     dstd::Result<void> begin_object() const {
-        return detail::reported(e_->begin_object(ctx_, w_));
+        return call(&dftu_svc_format::begin_object);
     }
     dstd::Result<void> end_object() const {
-        return detail::reported(e_->end_object(ctx_, w_));
+        return call(&dftu_svc_format::end_object);
     }
     dstd::Result<void> begin_array() const {
-        return detail::reported(e_->begin_array(ctx_, w_));
+        return call(&dftu_svc_format::begin_array);
     }
     dstd::Result<void> end_array() const {
-        return detail::reported(e_->end_array(ctx_, w_));
+        return call(&dftu_svc_format::end_array);
     }
     dstd::Result<void> key(dstd::StringView k) const {
-        return detail::reported(e_->key(ctx_, w_, k.data(), k.size()));
+        return call(&dftu_svc_format::key, k.data(), k.size());
     }
     dstd::Result<void> value(std::int64_t v) const {
-        return detail::reported(e_->i64(ctx_, w_, v));
+        return call(&dftu_svc_format::i64, v);
     }
     dstd::Result<void> value(double v) const {
-        return detail::reported(e_->f64(ctx_, w_, v));
+        return call(&dftu_svc_format::f64, v);
     }
     dstd::Result<void> value(dstd::StringView v) const {
-        return detail::reported(e_->str(ctx_, w_, v.data(), v.size()));
+        return call(&dftu_svc_format::str, v.data(), v.size());
     }
     /// The text of a literal or a `char` array, up to its NUL terminator; a
     /// buffer writes what it holds, not `N - 1` bytes.
@@ -99,20 +88,18 @@ class FormatWriter {
     dstd::Result<void> value(T&&) const = delete;
     dstd::Result<void> value(std::nullptr_t) const = delete;
     dstd::Result<void> value(bool v) const {
-        return detail::reported(e_->boolean(ctx_, w_, v ? 1 : 0));
+        return call(&dftu_svc_format::boolean, v ? 1 : 0);
     }
-    dstd::Result<void> null() const {
-        return detail::reported(e_->null(ctx_, w_));
-    }
+    dstd::Result<void> null() const { return call(&dftu_svc_format::null); }
     /// One scalar token written as is; the caller guarantees it is valid.
     dstd::Result<void> raw(dstd::StringView token) const {
-        return detail::reported(e_->raw(ctx_, w_, token.data(), token.size()));
+        return call(&dftu_svc_format::raw, token.data(), token.size());
     }
 
     /// The text of the finished document. The writer takes no more calls.
     dstd::Result<dstd::String> finish() const {
         dftu_bytes out{};
-        DFTRACER_UTILS_TRY_VOID(detail::reported(e_->finish(ctx_, w_, &out)));
+        DFTRACER_UTILS_TRY_VOID(call(&dftu_svc_format::finish, &out));
         dstd::String text(static_cast<const char*>(out.data),
                           static_cast<std::size_t>(out.len));
         if (out.free_fn) out.free_fn(const_cast<void*>(out.data), out.ud);
@@ -123,11 +110,17 @@ class FormatWriter {
     friend class Format;
     FormatWriter(const dftu_svc_format* e, dftu_ctx* ctx,
                  dftu_format_writer* w) noexcept
-        : e_(e), ctx_(ctx), w_(w) {}
+        : ctx_(ctx), w_(e, w) {}
 
-    const dftu_svc_format* e_;
+    template <class Slot, class... Args>
+    dstd::Result<void> call(Slot slot, Args... args) const {
+        return detail::reported((w_.service()->*slot)(ctx_, w_.get(), args...));
+    }
+
     dftu_ctx* ctx_;
-    dftu_format_writer* w_;
+    detail::OwnedHandle<dftu_svc_format, dftu_format_writer,
+                        &dftu_svc_format::writer_free>
+        w_;
 };
 
 /// Typed wrapper over one dftu_svc_format (see abi/format.h). A call the host

@@ -100,20 +100,42 @@ std::size_t mv_dir_count(dstd::CStringView gz) {
     return n;
 }
 
+View reads_view(dstd::CStringView gz, dstd::CStringView idx) {
+    return View::from_file(dstd::String(gz), dstd::String(idx))
+        .duql(R"(name == "read")");
+}
+
+void materialize_reads(dstd::CStringView gz, dstd::CStringView idx) {
+    dftu_utils_test::ok(reads_view(gz, idx).materialize().get());
+}
+
+// A trace of `reads` read events and `writes` fwrite events, with its index
+// directory. `read_rows()` is the row query the MV tests materialize.
+struct MixedTrace {
+    TestEnvironment env{200};
+    dstd::String gz;
+    dstd::String idx;
+
+    MixedTrace(int reads, int writes) {
+        REQUIRE(env.is_valid());
+        gz = create_mixed_trace(env, reads, writes);
+        idx = determine_index_path(gz, "");
+    }
+
+    View read_rows() const {
+        return View::from_file(dstd::String(gz), dstd::String(idx))
+            .duql(R"(name == "read")");
+    }
+};
+
 }  // namespace
 
 TEST_SUITE("ViewMV") {
     TEST_CASE("MV - materialize a row query then serve it on repeat") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz =
-            create_mixed_trace(env, 30, 20);  // 30 read, 20 fwrite
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const MixedTrace mixed(30, 20);
+        const dstd::String& gz = mixed.gz;
 
-        auto reads = [&]() {
-            return View::from_file(dstd::String(gz), dstd::String(idx))
-                .duql(R"(name == "read")");
-        };
+        auto reads = [&]() { return mixed.read_rows(); };
 
         StringSink base;
         ExportStats bstats = dftu_utils_test::ok(reads().sink_json(base).get());
@@ -133,10 +155,9 @@ TEST_SUITE("ViewMV") {
     }
 
     TEST_CASE("MV - a narrower query is served by re-filtering the MV") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 30, 20);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const MixedTrace mixed(30, 20);
+        const dstd::String& gz = mixed.gz;
+        const dstd::String& idx = mixed.idx;
 
         // Baseline for the narrow query, before any MV exists.
         StringSink base;
@@ -148,10 +169,7 @@ TEST_SUITE("ViewMV") {
         REQUIRE(!want.empty());
 
         // Materialize the broad query, then ask the narrow one.
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
-                                .duql(R"(name == "read")")
-                                .materialize()
-                                .get());
+        materialize_reads(gz, idx);
 
         StringSink narrow;
         ExportStats st = dftu_utils_test::ok(
@@ -164,15 +182,11 @@ TEST_SUITE("ViewMV") {
     }
 
     TEST_CASE("MV - a non-subsuming query still reads the base") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 30, 20);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const MixedTrace mixed(30, 20);
+        const dstd::String& gz = mixed.gz;
+        const dstd::String& idx = mixed.idx;
 
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
-                                .duql(R"(name == "read")")
-                                .materialize()
-                                .get());
+        materialize_reads(gz, idx);
 
         // fwrite is not in the read-only MV, so this must fall back to the
         // base.
@@ -187,10 +201,9 @@ TEST_SUITE("ViewMV") {
     }
 
     TEST_CASE("MV - true split rolls into multiple part files") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 300, 0);  // ~300 read events
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const MixedTrace mixed(300, 0);
+        const dstd::String& gz = mixed.gz;
+        const dstd::String& idx = mixed.idx;
 
         // Tiny checkpoint + part size so the write rolls to many parts.
         dftu_utils_test::ok(
@@ -202,35 +215,25 @@ TEST_SUITE("ViewMV") {
 
         // All events remain readable across the parts via the shared index.
         StringSink all;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
-                                .duql(R"(name == "read")")
-                                .sink_json(all)
-                                .get());
+        dftu_utils_test::ok(reads_view(gz, idx).sink_json(all).get());
         CHECK(all.lines().size() == 300);
     }
 
     TEST_CASE("MV - a stale view is evicted on read") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 30, 20);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        MixedTrace mixed(30, 20);
+        const dstd::String& gz = mixed.gz;
+        const dstd::String& idx = mixed.idx;
 
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
-                                .duql(R"(name == "read")")
-                                .materialize()
-                                .get());
+        materialize_reads(gz, idx);
         REQUIRE(mv_dir_count(gz) == 1);
 
         // Rewrite the base with clearly different content (new size), so the
         // MV's recorded base identity no longer matches.
-        create_mixed_trace(env, 100, 0);
+        create_mixed_trace(mixed.env, 100, 0);
 
         // A read triggers discovery, which GCs the now-unservable MV.
         StringSink s;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
-                                .duql(R"(name == "read")")
-                                .sink_json(s)
-                                .get());
+        dftu_utils_test::ok(reads_view(gz, idx).sink_json(s).get());
         CHECK(mv_dir_count(gz) == 0);
     }
 
@@ -253,9 +256,7 @@ TEST_SUITE("ViewMV") {
                        R"("tid":1,"ts":)"
                     << (ts0 + 1000 + i) << R"(,"dur":10,"args":{}})" << "\n";
             ofs.close();
-            dstd::String gz = pfw + ".gz";
-            dftu_utils_test::compress_file_to_gzip(pfw, gz);
-            dstd::fs::remove(pfw).discard();
+            dstd::String gz = test_view_common::gzip_pfw(pfw);
             return gz;
         };
         dstd::String a = write_mixed("da", 1000);
@@ -325,15 +326,11 @@ TEST_SUITE("ViewMV") {
     }
 
     TEST_CASE("MV - a view is its own index root and a repeat query is no-op") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 30, 20);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        const MixedTrace mixed(30, 20);
+        const dstd::String& gz = mixed.gz;
+        const dstd::String& idx = mixed.idx;
 
-        auto reads = [&]() {
-            return View::from_file(dstd::String(gz), dstd::String(idx))
-                .duql(R"(name == "read")");
-        };
+        auto reads = [&]() { return mixed.read_rows(); };
         dftu_utils_test::ok(reads().materialize().get());
 
         const dstd::String root = mv_root(gz);

@@ -228,16 +228,29 @@ PyObject* run_op(std::size_t id, PyObject* self, PyObject* args, PyObject* kw) {
     if (!a) return nullptr;
     dftu_op_generic_fn op = bound_fn(id);
     if (!op) return nullptr;
+    auto one_arg = [&](PyObject*& value) {
+        if (!kw && PyTuple_GET_SIZE(args) == 1) {
+            value = PyTuple_GET_ITEM(args, 0);
+            return true;
+        }
+        const char* const names[1] = {row.kw[0]};
+        return parse_kw_for<"O">(row.name, args, kw, names, &value);
+    };
+    auto two_args = [&](PyObject*& first, PyObject*& second) {
+        if (!kw && PyTuple_GET_SIZE(args) == 2) {
+            first = PyTuple_GET_ITEM(args, 0);
+            second = PyTuple_GET_ITEM(args, 1);
+            return true;
+        }
+        const char* const names[2] = {row.kw[0], row.kw[1]};
+        return parse_kw_for<"OO">(row.name, args, kw, names, &first, &second);
+    };
     switch (row.args) {
         case Args::None:
             return run_op_noargs(id, self);
         case Args::Scalar: {
             PyObject* value = nullptr;
-            const char* const names[1] = {row.kw[0]};
-            if (!kw && PyTuple_GET_SIZE(args) == 1)
-                value = PyTuple_GET_ITEM(args, 0);
-            else if (!parse_kw_for<"O">(row.name, args, kw, names, &value))
-                return nullptr;
+            if (!one_arg(value)) return nullptr;
             dftu_scalar s{};
             if (!py_to_op_scalar(row.op, value, &s)) return nullptr;
             auto fn = reinterpret_cast<dftu_series* (*)(const dftu_series*,
@@ -249,14 +262,7 @@ PyObject* run_op(std::size_t id, PyObject* self, PyObject* args, PyObject* kw) {
         case Args::Number2: {
             PyObject* lo = nullptr;
             PyObject* hi = nullptr;
-            const char* const names[2] = {row.kw[0], row.kw[1]};
-            if (!kw && PyTuple_GET_SIZE(args) == 2) {
-                lo = PyTuple_GET_ITEM(args, 0);
-                hi = PyTuple_GET_ITEM(args, 1);
-            } else if (!parse_kw_for<"OO">(row.name, args, kw, names, &lo,
-                                           &hi)) {
-                return nullptr;
-            }
+            if (!two_args(lo, hi)) return nullptr;
             dftu_scalar slo{}, shi{};
             if (!py_to_scalar(lo, &slo) || !py_to_scalar(hi, &shi))
                 return nullptr;
@@ -271,11 +277,7 @@ PyObject* run_op(std::size_t id, PyObject* self, PyObject* args, PyObject* kw) {
         }
         case Args::Str: {
             PyObject* value = nullptr;
-            const char* const names[1] = {row.kw[0]};
-            if (!kw && PyTuple_GET_SIZE(args) == 1)
-                value = PyTuple_GET_ITEM(args, 0);
-            else if (!parse_kw_for<"O">(row.name, args, kw, names, &value))
-                return nullptr;
+            if (!one_arg(value)) return nullptr;
             StrArg s;
             if (!s.set(value)) return nullptr;
             auto fn =
@@ -291,14 +293,7 @@ PyObject* run_op(std::size_t id, PyObject* self, PyObject* args, PyObject* kw) {
         case Args::Str2: {
             PyObject* first = nullptr;
             PyObject* second = nullptr;
-            const char* const names[2] = {row.kw[0], row.kw[1]};
-            if (!kw && PyTuple_GET_SIZE(args) == 2) {
-                first = PyTuple_GET_ITEM(args, 0);
-                second = PyTuple_GET_ITEM(args, 1);
-            } else if (!parse_kw_for<"OO">(row.name, args, kw, names, &first,
-                                           &second)) {
-                return nullptr;
-            }
+            if (!two_args(first, second)) return nullptr;
             StrArg s1, s2;
             if (!s1.set(first) || !s2.set(second)) return nullptr;
             auto fn = reinterpret_cast<
@@ -315,11 +310,7 @@ PyObject* run_op(std::size_t id, PyObject* self, PyObject* args, PyObject* kw) {
         }
         case Args::Int: {
             PyObject* value = nullptr;
-            const char* const names[1] = {row.kw[0]};
-            if (!kw && PyTuple_GET_SIZE(args) == 1)
-                value = PyTuple_GET_ITEM(args, 0);
-            else if (!parse_kw_for<"O">(row.name, args, kw, names, &value))
-                return nullptr;
+            if (!one_arg(value)) return nullptr;
             const long long n = PyLong_AsLongLong(value);
             if (n == -1 && PyErr_Occurred()) return nullptr;
             auto fn = reinterpret_cast<dftu_series* (*)(const dftu_series*,

@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/store/segment.h>
 #include <doctest/doctest.h>
 
@@ -24,20 +25,9 @@ using namespace dftracer::utils::store;
 constexpr std::uint64_t RANDOM_SEED = 0x5EC7105EED1234C0ULL;
 constexpr std::size_t PAIR_COUNT = 10000;
 
-int compare_strings(dstd::StringView a, dstd::StringView b) {
-    const std::size_t common = a.size() < b.size() ? a.size() : b.size();
-    if (common != 0) {
-        const int cmp = std::memcmp(a.data(), b.data(), common);
-        if (cmp != 0) return cmp;
-    }
-    if (a.size() < b.size()) return -1;
-    if (a.size() > b.size()) return 1;
-    return 0;
-}
-
 struct BytewiseLess {
     bool operator()(dstd::StringView a, dstd::StringView b) const {
-        return compare_strings(a, b) < 0;
+        return engine::compare_bytes(a, b) < 0;
     }
 };
 
@@ -115,6 +105,82 @@ engine::BigRef fixed_placer(void* context, dstd::ByteView) {
     return {ctx->offset, ctx->length, ctx->crc};
 }
 
+/// Seals @p values, added in order under "key", with @p fold, and gives the
+/// value the segment holds for it.
+dstd::String sealed_value(dstd::Span<const dstd::StringView> values,
+                          decltype(&append_fold) fold) {
+    engine::SegmentBuilder builder;
+    for (const dstd::StringView value : values)
+        builder.add(view_of(dstd::String("key")), view_of(dstd::String(value)));
+
+    const auto sealed = builder.seal(fold, nullptr, nullptr);
+    REQUIRE(sealed.has_value());
+    const auto opened = engine::SegmentView::open(view_of(*sealed));
+    REQUIRE(opened.has_value());
+    CHECK(opened->entry_count() == 1);
+
+    const auto entry = opened->find(view_of(dstd::String("key")));
+    REQUIRE(entry.has_value());
+    return as_string(entry->value());
+}
+
+/// Checks that @p entry refers to @p value as the big ref placer of @p context
+/// places it.
+template <class Entry>
+void check_big_ref(const Entry& entry, PlacerContext& context,
+                   dstd::StringView value) {
+    CAPTURE(value.size());
+    REQUIRE(entry.has_value());
+    CHECK(entry->is_big());
+    const engine::BigRef want = make_big_ref(&context, view_of(value));
+    CHECK(entry->big_ref().offset == want.offset);
+    CHECK(entry->big_ref().length == want.length);
+    CHECK(entry->big_ref().crc == want.crc);
+}
+
+/// The segment of "a" -> "1" and "b" -> "2".
+auto sealed_pair() {
+    engine::SegmentBuilder builder;
+    builder.add(view_of(dstd::String("a")), view_of(dstd::String("1")));
+    builder.add(view_of(dstd::String("b")), view_of(dstd::String("2")));
+    auto sealed = builder.seal(nullptr, nullptr, nullptr);
+    REQUIRE(sealed.has_value());
+    return sealed;
+}
+
+/// A segment of @p count keys "key-<i>" whose values fill half a granule each.
+auto sealed_half_granules(std::size_t count) {
+    engine::SegmentBuilder builder;
+    const dstd::String value(engine::GRANULE_BYTES / 2 - 32, 'v');
+    for (std::size_t i = 0; i < count; ++i) {
+        const dstd::String key = dstd::fmt<"key-{}">(i);
+        builder.add(view_of(key), view_of(value));
+    }
+    auto sealed = builder.seal(nullptr, nullptr, nullptr);
+    REQUIRE(sealed.has_value());
+    return sealed;
+}
+
+/// A segment of 300 sorted keys "key-NNNN" that all hold @p value.
+struct SealedKeys {
+    explicit SealedKeys(dstd::StringView value) {
+        engine::SegmentBuilder builder;
+        for (std::size_t i = 0; i < 300; ++i) {
+            const dstd::String digits = dstd::to_string(i);
+            const dstd::String key = dstd::fmt<"key-{}{}">(
+                dstd::String(4 - digits.size(), '0'), digits);
+            keys.push_back(key);
+            builder.add(view_of(key), view_of(value));
+        }
+        auto made = builder.seal(nullptr, nullptr, nullptr);
+        REQUIRE(made.has_value());
+        sealed = std::move(*made);
+    }
+
+    dstd::Vector<dstd::String> keys;
+    dstd::Vector<std::uint8_t> sealed;
+};
+
 }  // namespace
 
 TEST_SUITE("index store segment") {
@@ -175,40 +241,13 @@ TEST_SUITE("index store segment") {
     }
 
     TEST_CASE("equal keys keep the last added value") {
-        engine::SegmentBuilder builder;
-        builder.add(view_of(dstd::String("key")),
-                    view_of(dstd::String("first")));
-        builder.add(view_of(dstd::String("key")),
-                    view_of(dstd::String("second")));
-        builder.add(view_of(dstd::String("key")),
-                    view_of(dstd::String("third")));
-
-        const auto sealed = builder.seal(nullptr, nullptr, nullptr);
-        REQUIRE(sealed.has_value());
-        const auto opened = engine::SegmentView::open(view_of(*sealed));
-        REQUIRE(opened.has_value());
-        CHECK(opened->entry_count() == 1);
-
-        const auto entry = opened->find(view_of(dstd::String("key")));
-        REQUIRE(entry.has_value());
-        CHECK(as_string(entry->value()) == "third");
+        const dstd::StringView values[] = {"first", "second", "third"};
+        CHECK(sealed_value(values, nullptr) == "third");
     }
 
     TEST_CASE("a fold combines equal keys in add order") {
-        engine::SegmentBuilder builder;
-        builder.add(view_of(dstd::String("key")), view_of(dstd::String("A")));
-        builder.add(view_of(dstd::String("key")), view_of(dstd::String("B")));
-        builder.add(view_of(dstd::String("key")), view_of(dstd::String("C")));
-        builder.add(view_of(dstd::String("key")), view_of(dstd::String("D")));
-
-        const auto sealed = builder.seal(append_fold, nullptr, nullptr);
-        REQUIRE(sealed.has_value());
-        const auto opened = engine::SegmentView::open(view_of(*sealed));
-        REQUIRE(opened.has_value());
-
-        const auto entry = opened->find(view_of(dstd::String("key")));
-        REQUIRE(entry.has_value());
-        CHECK(as_string(entry->value()) == "ABCD");
+        const dstd::StringView values[] = {"A", "B", "C", "D"};
+        CHECK(sealed_value(values, append_fold) == "ABCD");
     }
 
     TEST_CASE("values above the threshold come back as big refs") {
@@ -232,25 +271,10 @@ TEST_SUITE("index store segment") {
         CHECK_FALSE(inline_entry->is_big());
         CHECK(inline_entry->value().size() == engine::BIG_VALUE_BYTES);
 
-        const auto big_entry = opened->find(view_of(dstd::String("big")));
-        REQUIRE(big_entry.has_value());
-        CHECK(big_entry->is_big());
-        CHECK(big_entry->big_ref().offset ==
-              make_big_ref(&context, view_of(big_value)).offset);
-        CHECK(big_entry->big_ref().length ==
-              make_big_ref(&context, view_of(big_value)).length);
-        CHECK(big_entry->big_ref().crc ==
-              make_big_ref(&context, view_of(big_value)).crc);
-
-        const auto other_entry = opened->find(view_of(dstd::String("other")));
-        REQUIRE(other_entry.has_value());
-        CHECK(other_entry->is_big());
-        CHECK(other_entry->big_ref().offset ==
-              make_big_ref(&context, view_of(other_big_value)).offset);
-        CHECK(other_entry->big_ref().length ==
-              make_big_ref(&context, view_of(other_big_value)).length);
-        CHECK(other_entry->big_ref().crc ==
-              make_big_ref(&context, view_of(other_big_value)).crc);
+        check_big_ref(opened->find(view_of(dstd::String("big"))), context,
+                      big_value);
+        check_big_ref(opened->find(view_of(dstd::String("other"))), context,
+                      other_big_value);
     }
 
     TEST_CASE("a tiny segment matches its exact bytes") {
@@ -347,15 +371,8 @@ TEST_SUITE("index store segment") {
     }
 
     TEST_CASE("targeted field corruption returns Parse") {
-        const auto make_base = [] {
-            engine::SegmentBuilder builder;
-            builder.add(view_of(dstd::String("a")), view_of(dstd::String("1")));
-            builder.add(view_of(dstd::String("b")), view_of(dstd::String("2")));
-            const auto sealed = builder.seal(nullptr, nullptr, nullptr);
-            REQUIRE(sealed.has_value());
-            return dstd::Vector<std::uint8_t>(sealed->begin(), sealed->end());
-        };
-        const dstd::Vector<std::uint8_t> base = make_base();
+        const auto pair = sealed_pair();
+        const dstd::Vector<std::uint8_t> base(pair->begin(), pair->end());
         REQUIRE(base.size() == 40U);
 
         const auto check_parse = [&](std::size_t offset, std::uint8_t value) {
@@ -397,14 +414,7 @@ TEST_SUITE("index store segment") {
     }
 
     TEST_CASE("the spans of a sealed segment cut its pages at its granules") {
-        engine::SegmentBuilder builder;
-        const dstd::String value(engine::GRANULE_BYTES / 2 - 32, 'v');
-        for (std::size_t i = 0; i < 12; ++i) {
-            const dstd::String key = dstd::fmt<"key-{}">(i);
-            builder.add(view_of(key), view_of(value));
-        }
-        const auto sealed = builder.seal(nullptr, nullptr, nullptr);
-        REQUIRE(sealed.has_value());
+        const auto sealed = sealed_half_granules(12);
         REQUIRE(sealed->size() > 4 * engine::PAGE_BYTES);
         const auto opened = engine::SegmentView::open_index(view_of(*sealed));
         REQUIRE(opened.has_value());
@@ -433,11 +443,7 @@ TEST_SUITE("index store segment") {
     }
 
     TEST_CASE("a segment of at most one page is one span") {
-        engine::SegmentBuilder builder;
-        builder.add(view_of(dstd::String("a")), view_of(dstd::String("1")));
-        builder.add(view_of(dstd::String("b")), view_of(dstd::String("2")));
-        const auto sealed = builder.seal(nullptr, nullptr, nullptr);
-        REQUIRE(sealed.has_value());
+        const auto sealed = sealed_pair();
         REQUIRE(sealed->size() <= engine::PAGE_BYTES);
 
         dstd::Vector<engine::SegmentSpan> spans;
@@ -455,18 +461,10 @@ TEST_SUITE("index store segment") {
     }
 
     TEST_CASE("the head and the granule walk agree with find") {
-        engine::SegmentBuilder builder;
-        dstd::Vector<dstd::String> keys;
         const dstd::String value(1000, 'v');
-        for (std::size_t i = 0; i < 300; ++i) {
-            const dstd::String digits = dstd::to_string(i);
-            const dstd::String key = dstd::fmt<"key-{}{}">(
-                dstd::String(4 - digits.size(), '0'), digits);
-            keys.push_back(key);
-            builder.add(view_of(key), view_of(value));
-        }
-        const auto sealed = builder.seal(nullptr, nullptr, nullptr);
-        REQUIRE(sealed.has_value());
+        const SealedKeys made(value);
+        const dstd::Vector<dstd::String>& keys = made.keys;
+        const dstd::Vector<std::uint8_t>* sealed = &made.sealed;
         const auto opened = engine::SegmentView::open(view_of(*sealed));
         REQUIRE(opened.has_value());
         const engine::SegmentView& view = *opened;
@@ -520,18 +518,10 @@ TEST_SUITE("index store segment") {
     }
 
     TEST_CASE("a window of the granules of a range holds every key of it") {
-        engine::SegmentBuilder builder;
-        dstd::Vector<dstd::String> keys;
         const dstd::String value(1000, 'v');
-        for (std::size_t i = 0; i < 300; ++i) {
-            const dstd::String digits = dstd::to_string(i);
-            const dstd::String key = dstd::fmt<"key-{}{}">(
-                dstd::String(4 - digits.size(), '0'), digits);
-            keys.push_back(key);
-            builder.add(view_of(key), view_of(value));
-        }
-        const auto sealed = builder.seal(nullptr, nullptr, nullptr);
-        REQUIRE(sealed.has_value());
+        const SealedKeys made(value);
+        const dstd::Vector<dstd::String>& keys = made.keys;
+        const dstd::Vector<std::uint8_t>* sealed = &made.sealed;
         const std::uint32_t length = static_cast<std::uint32_t>(sealed->size());
         const std::uint32_t head_bytes =
             engine::SegmentView::head_size(view_of(*sealed));
@@ -600,14 +590,7 @@ TEST_SUITE("index store segment") {
     }
 
     TEST_CASE("a damaged header or index leaves the head unusable") {
-        engine::SegmentBuilder builder;
-        const dstd::String value(engine::GRANULE_BYTES / 2 - 32, 'v');
-        for (std::size_t i = 0; i < 6; ++i) {
-            const dstd::String key = dstd::fmt<"key-{}">(i);
-            builder.add(view_of(key), view_of(value));
-        }
-        const auto sealed = builder.seal(nullptr, nullptr, nullptr);
-        REQUIRE(sealed.has_value());
+        const auto sealed = sealed_half_granules(6);
         const std::uint32_t length = static_cast<std::uint32_t>(sealed->size());
         const std::uint32_t head_bytes =
             engine::SegmentView::head_size(view_of(*sealed));

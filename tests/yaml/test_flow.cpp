@@ -7,6 +7,7 @@
 #include <dftracer/utils/yaml/document.h>
 #include <doctest/doctest.h>
 #include <yaml/yaml_dump.h>
+#include <yaml/yaml_parse.h>
 
 #include <cstddef>
 
@@ -15,13 +16,10 @@ using dftu_yaml_test::dump;
 using yaml::Document;
 using yaml::Value;
 
-namespace {
+using dftu_yaml_test::error_once_appended;
+using dftu_yaml_test::must_parse;
 
-Document must_parse(dstd::StringView text) {
-    auto doc = Document::parse(dstd::String(text), "");
-    REQUIRE(doc.has_value());
-    return std::move(*doc);
-}
+namespace {
 
 dstd::String error_of(dstd::StringView text) {
     auto doc = Document::parse(dstd::String(text), "t.yaml");
@@ -121,11 +119,8 @@ TEST_CASE("yaml flow: scalars that grow are held in the arena") {
 TEST_CASE("yaml flow: a grown key is a key, and its duplicate is found") {
     dstd::String text;
     for (int i = 0; i < 80; ++i) text += dstd::fmt<"\"key\\L{}\": {}\n">(i, i);
-    CHECK(Document::parse(text, "").has_value());
-    text += "\"key\\L7\": again\n";
-    auto doc = Document::parse(text, "grow.yaml");
-    REQUIRE_FALSE(doc.has_value());
-    const dstd::String message(doc.error().message());
+    const dstd::String message =
+        error_once_appended(text, "\"key\\L7\": again\n", "grow.yaml");
     CHECK(message.find("grow.yaml:81:") == 0);
     CHECK(has(message,
               "duplicate key 'key\xE2\x80\xA8"

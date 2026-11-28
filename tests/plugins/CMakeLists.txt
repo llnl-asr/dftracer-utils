@@ -191,7 +191,8 @@ foreach(gate_plugin bad_abi_version_plugin no_info_plugin short_plugin
                LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   target_include_directories(${gate_plugin}
                              PRIVATE ${CMAKE_SOURCE_DIR}/include
-                                     ${CMAKE_BINARY_DIR}/include)
+                                     ${CMAKE_BINARY_DIR}/include
+                                     ${CMAKE_CURRENT_SOURCE_DIR}/..)
 endforeach()
 
 if(APPLE)
@@ -251,7 +252,8 @@ foreach(fh_plugin toy_format_plugin toy_format_tie_plugin
                LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   target_include_directories(${fh_plugin}
                              PRIVATE ${CMAKE_SOURCE_DIR}/include
-                                     ${CMAKE_BINARY_DIR}/include)
+                                     ${CMAKE_BINARY_DIR}/include
+                                     ${CMAKE_CURRENT_SOURCE_DIR}/..)
 endforeach()
 
 # The same plugin built as another name, so a test can change a file's owner by
@@ -269,7 +271,8 @@ set_target_properties(
              LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(chunked_alt_plugin
                            PRIVATE ${CMAKE_SOURCE_DIR}/include
-                                   ${CMAKE_BINARY_DIR}/include)
+                                   ${CMAKE_BINARY_DIR}/include
+                                   ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_compile_definitions(chunked_alt_plugin PRIVATE CHUNKED_FORMAT_ALT)
 
 # The same plugin name at a newer version, so a test can upgrade a plugin.
@@ -286,7 +289,8 @@ set_target_properties(
              LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(chunked_v2_plugin
                            PRIVATE ${CMAKE_SOURCE_DIR}/include
-                                   ${CMAKE_BINARY_DIR}/include)
+                                   ${CMAKE_BINARY_DIR}/include
+                                   ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_compile_definitions(chunked_v2_plugin PRIVATE CHUNKED_FORMAT_V2)
 
 foreach(cxx_plugin builder_plugin config_keys_plugin reads_projection_plugin
@@ -310,7 +314,8 @@ foreach(cxx_plugin builder_plugin config_keys_plugin reads_projection_plugin
                LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   target_include_directories(${cxx_plugin}
                              PRIVATE ${CMAKE_SOURCE_DIR}/include
-                                     ${CMAKE_BINARY_DIR}/include)
+                                     ${CMAKE_BINARY_DIR}/include
+                                     ${CMAKE_CURRENT_SOURCE_DIR}/..)
   target_enable_coroutine(${cxx_plugin})
   # GCC binds the statics of inline functions and templates as GNU unique
   # symbols, which keep a plugin mapped after the host unloads it.
@@ -515,7 +520,8 @@ set_target_properties(
              LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(lifetime_plugin
                            PRIVATE ${CMAKE_SOURCE_DIR}/include
-                                   ${CMAKE_BINARY_DIR}/include)
+                                   ${CMAKE_BINARY_DIR}/include
+                                   ${CMAKE_CURRENT_SOURCE_DIR}/..)
 if(TARGET dftracer_utils_dataframe::shared)
   target_link_libraries(lifetime_plugin PRIVATE dftracer_utils_dataframe::shared)
 elseif(TARGET dftracer_utils_dataframe::static)

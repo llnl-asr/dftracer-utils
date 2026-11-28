@@ -71,6 +71,16 @@ void reseal(dstd::Vector<std::uint8_t>& stored) {
                              count * store::engine::EXTENT_TABLE_ENTRY_BYTES));
 }
 
+/// Checks that @p raw cannot be encoded cut at @p starts.
+void check_starts_refused(dstd::Span<const std::uint8_t> raw,
+                          dstd::Span<const std::uint32_t> starts) {
+    const std::uint32_t first = starts.empty() ? 0 : starts[0];
+    CAPTURE(starts.size());
+    CAPTURE(first);
+    CHECK_FALSE(
+        store::engine::encode_extent(view_of(raw), starts, ALIGN).has_value());
+}
+
 }  // namespace
 
 TEST_SUITE("store extent codec") {
@@ -361,37 +371,22 @@ TEST_SUITE("store extent codec") {
     TEST_CASE("encode refuses starts that do not cut the extent into pages") {
         const dstd::Vector<std::uint8_t> raw = text_bytes(60000);
         const dstd::Vector<std::uint32_t> empty;
-        CHECK_FALSE(
-            store::engine::encode_extent(
-                view_of(raw), dstd::Span<const std::uint32_t>(empty), ALIGN)
-                .has_value());
+        check_starts_refused(raw, empty);
 
         const std::uint32_t shifted[] = {1};
-        CHECK_FALSE(
-            store::engine::encode_extent(
-                view_of(raw), dstd::Span<const std::uint32_t>(shifted), ALIGN)
-                .has_value());
+        check_starts_refused(raw, shifted);
 
         const std::uint32_t unordered[] = {PAGE, 0};
-        CHECK_FALSE(
-            store::engine::encode_extent(
-                view_of(raw), dstd::Span<const std::uint32_t>(unordered), ALIGN)
-                .has_value());
+        check_starts_refused(raw, unordered);
 
         const std::uint32_t too_big[] = {0};
-        CHECK_FALSE(
-            store::engine::encode_extent(
-                view_of(raw), dstd::Span<const std::uint32_t>(too_big), ALIGN)
-                .has_value());
+        check_starts_refused(raw, too_big);
     }
 
     TEST_CASE("an empty extent is refused") {
         const dstd::Vector<std::uint8_t> raw;
         const std::uint32_t starts[] = {0};
-        CHECK_FALSE(
-            store::engine::encode_extent(
-                view_of(raw), dstd::Span<const std::uint32_t>(starts), ALIGN)
-                .has_value());
+        check_starts_refused(raw, starts);
         CHECK_FALSE(
             store::engine::encode_extent(
                 view_of(raw), dstd::Span<const std::uint32_t>(starts), 0)

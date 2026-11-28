@@ -6,12 +6,8 @@
  * holds them and checks that the library stays mapped until the plan is gone.
  */
 
-#include <dftracer/utils/dataframe/c_api.h>
-#include <dftracer/utils/plugins/abi.h>
-#include <stdint.h>
+#include <plugins/c_api_provider_plugin.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 static void mark(char c) {
     const char* path = getenv("LIFETIME_PLUGIN_MARKER");
@@ -90,53 +86,26 @@ static const dftu_source_vt SRC_VT = {sizeof(dftu_source_vt),
                                       NULL,
                                       NULL};
 
-typedef struct {
-    void* in_self;
-    const dftu_cursor_vt* in_vt;
-} NodeCursor;
-
 static dftu_status node_next(dftu_ctx* ctx, void* self, int64_t max_rows,
                              dftu_dataframe** out, dftu_task** pending) {
-    NodeCursor* nc = (NodeCursor*)self;
+    dftu_test_node_cursor* nc = (dftu_test_node_cursor*)self;
     return nc->in_vt->next(ctx, nc->in_self, max_rows, out, pending);
 }
 
-static void node_cursor_destroy(void* self) {
-    NodeCursor* nc = (NodeCursor*)self;
-    if (nc->in_vt->destroy) nc->in_vt->destroy(nc->in_self);
-    free(nc);
-}
-
-static const dftu_cursor_vt NODE_CURSOR_VT = {sizeof(dftu_cursor_vt), node_next,
-                                              node_cursor_destroy, NULL};
-
-static dftu_status node_schema(dftu_ctx* ctx, void* self, const dftu_schema* in,
-                               const dftu_op_arg* args, dftu_schema* out) {
-    int32_t i;
-    const int32_t n = dftu_schema_field_count(in);
-    (void)ctx;
-    (void)self;
-    (void)args;
-    for (i = 0; i < n; ++i) dftu_schema_copy_field(out, in, i);
-    return DFTU_OK;
-}
+static const dftu_cursor_vt NODE_CURSOR_VT = {
+    sizeof(dftu_cursor_vt), node_next, dftu_test_node_cursor_destroy, NULL};
 
 static dftu_status node_open(dftu_ctx* ctx, void* self,
                              const dftu_plugin_host* host, void* in_self,
                              const dftu_cursor_vt* in_vt,
                              const dftu_op_arg* args, uint64_t budget,
                              void** out_self, const dftu_cursor_vt** out_vt) {
-    NodeCursor* nc = (NodeCursor*)malloc(sizeof(NodeCursor));
     (void)self;
     (void)host;
     (void)args;
     (void)budget;
-    if (!nc) return dftu_fail(ctx, DFTU_E_INTERNAL, "no memory");
-    nc->in_self = in_self;
-    nc->in_vt = in_vt;
-    *out_self = nc;
-    *out_vt = &NODE_CURSOR_VT;
-    return DFTU_OK;
+    return dftu_test_open_node(ctx, sizeof(dftu_test_node_cursor), in_self,
+                               in_vt, &NODE_CURSOR_VT, out_self, out_vt);
 }
 
 static void node_destroy(void* self) {
@@ -144,8 +113,8 @@ static void node_destroy(void* self) {
     mark('n');
 }
 
-static const dftu_node_vt NODE_VT = {sizeof(dftu_node_vt), node_schema,
-                                     node_open, node_destroy, NULL};
+static const dftu_node_vt NODE_VT = {
+    sizeof(dftu_node_vt), dftu_test_same_schema, node_open, node_destroy, NULL};
 
 static dftu_dataframe* first_row(const dftu_dataframe* df) {
     return dftu_dataframe_head(df, 1);
@@ -187,9 +156,5 @@ DFTU_PLUGIN_EXPORT dftu_status dftracer_plugin(dftu_ctx* ctx,
     if (st < 0) return st;
     st = ops->register_op(ctx, h->h, &FIRST_ROW_OP);
     if (st < 0) return st;
-    memset(&g_plugin, 0, sizeof(g_plugin));
-    g_plugin.struct_size = sizeof(g_plugin);
-    g_plugin.destroy = destroy;
-    *out = &g_plugin;
-    return DFTU_OK;
+    return dftu_test_bare_plugin(&g_plugin, destroy, out);
 }

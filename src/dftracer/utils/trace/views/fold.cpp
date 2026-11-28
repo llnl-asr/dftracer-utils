@@ -916,6 +916,20 @@ bool read_phase_value(OnDemandValue& v, dstd::StringArena& arena,
 // The most positions of an args object or a record whose keys are remembered.
 constexpr std::size_t MAX_KEY_POSITIONS = 64;
 
+// Whether the first and last sizeof(T) bytes of two `n`-byte keys match.
+template <class T>
+bool same_ends(dstd::StringView first, dstd::StringView second) {
+    const char* const a = first.data();
+    const char* const b = second.data();
+    const std::size_t n = first.size();
+    T a0, a1, b0, b1;
+    std::memcpy(&a0, a, sizeof(T));
+    std::memcpy(&b0, b, sizeof(T));
+    std::memcpy(&a1, a + n - sizeof(T), sizeof(T));
+    std::memcpy(&b1, b + n - sizeof(T), sizeof(T));
+    return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+}
+
 // Two overlapping loads cover a key of up to 16 bytes without a library call.
 bool same_bytes(dstd::StringView first, dstd::StringView second) {
     const char* const a = first.data();
@@ -923,21 +937,9 @@ bool same_bytes(dstd::StringView first, dstd::StringView second) {
     const std::size_t n = first.size();
     if (n >= 8) {
         if (n > 16) return std::memcmp(a, b, n) == 0;
-        std::uint64_t a0, a1, b0, b1;
-        std::memcpy(&a0, a, 8);
-        std::memcpy(&b0, b, 8);
-        std::memcpy(&a1, a + n - 8, 8);
-        std::memcpy(&b1, b + n - 8, 8);
-        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+        return same_ends<std::uint64_t>(first, second);
     }
-    if (n >= 4) {
-        std::uint32_t a0, a1, b0, b1;
-        std::memcpy(&a0, a, 4);
-        std::memcpy(&b0, b, 4);
-        std::memcpy(&a1, a + n - 4, 4);
-        std::memcpy(&b1, b + n - 4, 4);
-        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
-    }
+    if (n >= 4) return same_ends<std::uint32_t>(first, second);
     for (std::size_t i = 0; i < n; ++i)
         if (a[i] != b[i]) return false;
     return true;
@@ -1355,6 +1357,19 @@ class OnDemandReader {
                std::memcmp(slot.path.c_str(), key.data(), key.size()) == 0;
     }
 
+    // The key and value of an object member; false when either cannot be read.
+    template <class Member>
+    bool read_member(Member& member, dstd::StringView& key,
+                     OnDemandValue& child) {
+        simdjson::ondemand::field field;
+        if (std::move(member).get(field)) return false;
+        const auto read = json::detail::read_key(field, arena_);
+        if (!read) return false;
+        key = *read;
+        child = field.value();
+        return true;
+    }
+
     // The members of args, for the slots that need it. A slot that cannot
     // settle here is left to resolve alone.
     bool walk_args(OnDemandValue& args, Slot* slots, std::size_t n) {
@@ -1378,15 +1393,13 @@ class OnDemandReader {
         simdjson::ondemand::object object;
         if (args.get_object().get(object)) return false;
         for (auto member : object) {
-            simdjson::ondemand::field field;
-            if (std::move(member).get(field)) return false;
-            const auto key = json::detail::read_key(field, arena_);
-            if (!key) return false;
-            OnDemandValue child = field.value();
+            dstd::StringView key;
+            OnDemandValue child;
+            if (!read_member(member, key, child)) return false;
             for (std::size_t i = 0; i < n; ++i) {
                 Slot& slot = slots[i];
                 if (!slot.in_args || slot.args_done) continue;
-                if (is_seg(slot, *key)) {
+                if (is_seg(slot, key)) {
                     slot.args_done = true;
                     --open;
                     OnDemandValue found;
@@ -1396,7 +1409,7 @@ class OnDemandReader {
                     if (step == Step::Found &&
                         !emit_chunk(found, slot, slot.args))
                         return false;
-                } else if (dotted_candidate(slot, *key)) {
+                } else if (dotted_candidate(slot, key)) {
                     slot.args_flat = true;
                 }
             }
@@ -1464,15 +1477,13 @@ class OnDemandReader {
             FoldEvent* const saved = out_;
             bool args_seen = false;
             for (auto member : object) {
-                simdjson::ondemand::field field;
-                if (std::move(member).get(field)) return false;
-                const auto key = json::detail::read_key(field, arena_);
-                if (!key) return false;
-                OnDemandValue child = field.value();
+                dstd::StringView key;
+                OnDemandValue child;
+                if (!read_member(member, key, child)) return false;
                 for (std::size_t i = 0; i < n; ++i) {
                     Slot& slot = slots[i];
                     if (!slot.merged || slot.root_done) continue;
-                    if (is_seg(slot, *key)) {
+                    if (is_seg(slot, key)) {
                         slot.root_done = true;
                         OnDemandValue found;
                         const Step step =
@@ -1483,12 +1494,12 @@ class OnDemandReader {
                             if (!emit_chunk(found, slot, slot.root))
                                 return false;
                         }
-                    } else if (dotted_candidate(slot, *key)) {
+                    } else if (dotted_candidate(slot, key)) {
                         slot.root_flat = true;
                     }
                 }
-                if (!args_seen && any_eligible && key->size() == 4 &&
-                    std::memcmp(key->data(), "args", 4) == 0) {
+                if (!args_seen && any_eligible && key.size() == 4 &&
+                    std::memcmp(key.data(), "args", 4) == 0) {
                     args_seen = true;
                     if (!walk_args(child, slots, n)) return false;
                 }
@@ -2092,6 +2103,22 @@ struct LeafDecode {
         }
         return hints->fields[id];
     }
+
+    // Whether `path` is a never_index path whose value is not decoded.
+    bool never_indexed(dstd::StringView path) const {
+        return skip_never && schema && record_schema &&
+               std::binary_search(record_schema->never_index.begin(),
+                                  record_schema->never_index.end(), path,
+                                  [](const auto& a, const auto& b) {
+                                      return dstd::StringView(a) <
+                                             dstd::StringView(b);
+                                  });
+    }
+
+    // The declared json field at `path`, counted off `left`; null when
+    // `path` is not one.
+    const dftracer::utils::trace::index::FieldSpec* json_field(
+        dstd::StringView path);
 };
 
 // The position of `path` in the sorted `paths`, or nullopt.
@@ -2100,6 +2127,21 @@ dstd::Optional<std::size_t> position(dstd::Span<const dstd::String> paths,
     const auto it = std::lower_bound(paths.begin(), paths.end(), path);
     if (it == paths.end() || *it != path) return dstd::nullopt;
     return static_cast<std::size_t>(it - paths.begin());
+}
+
+const dftracer::utils::trace::index::FieldSpec* LeafDecode::json_field(
+    dstd::StringView path) {
+    std::size_t pos = 0;
+    if (paths) {
+        const auto at = position(*paths, path);
+        if (!at) return nullptr;
+        pos = *at;
+    }
+    const auto* f = field(path, pos);
+    if (!f || f->type != dftracer::utils::trace::index::FieldType::Json)
+        return nullptr;
+    if (paths) --left;
+    return f;
 }
 
 Leaf leaf_of(simdjson::dom::element v) {
@@ -2324,15 +2366,7 @@ bool wanted_below(dstd::Span<const dstd::String> paths, dstd::StringView path) {
 // the field's path; the leaves below are decoded as well.
 void capture_json(dstd::StringView path, simdjson::dom::element v,
                   LeafDecode& d) {
-    std::size_t pos = 0;
-    if (d.paths) {
-        const auto at = position(*d.paths, path);
-        if (!at) return;
-        pos = *at;
-    }
-    const auto* f = d.field(path, pos);
-    if (!f || f->type != dftracer::utils::trace::index::FieldType::Json) return;
-    if (d.paths) --d.left;
+    if (!d.json_field(path)) return;
     dstd::String text;
     dftracer::utils::json::append_canonical_json(text, v);
     const std::uint32_t id = d.intern.get_or_insert(path);
@@ -2431,14 +2465,7 @@ void decode_leaves(dstd::String& path, simdjson::dom::element v,
         d.ev.specials.push_back({id, FoldEvent::Special::NullValue});
         return;
     }
-    if (d.skip_never && d.schema && d.record_schema &&
-        std::binary_search(d.record_schema->never_index.begin(),
-                           d.record_schema->never_index.end(),
-                           dstd::StringView(path),
-                           [](const auto& a, const auto& b) {
-                               return dstd::StringView(a) < dstd::StringView(b);
-                           }))
-        return;
+    if (d.never_indexed(path)) return;
     if (d.record_schema)
         if (const auto* f = d.field(path, pos, id)) {
             bind_leaf(*f, id, leaf_of(v), d);
@@ -2447,15 +2474,12 @@ void decode_leaves(dstd::String& path, simdjson::dom::element v,
     append_scalar_arg(d.ev.args, d.ev.specials, id, v, d.intern);
 }
 
-LeafDecode make_leaf_decode(
-    FoldEvent& ev, dftracer::utils::dstd::StringIntern& intern,
-    bool capture_schema, const dstd::Vector<dstd::String>* paths,
-    const dftracer::utils::trace::index::RecordSchema* record_schema,
-    const dstd::Vector<const dftracer::utils::trace::index::FieldSpec*>*
-        path_fields,
-    std::size_t max_children, DecodeHints* hints, bool skip_never_indexed,
-    dftracer::utils::dstd::InternCache* cache) {
-    const auto* fields = paths ? path_fields : nullptr;
+LeafDecode make_leaf_decode(FoldEvent& ev, dstd::StringIntern& intern,
+                            const DecodeOptions& options,
+                            dstd::InternCache* cache) {
+    const auto* paths = options.paths;
+    const auto* record_schema = options.record_schema;
+    const auto* fields = paths ? options.path_fields : nullptr;
     bool json = record_schema && record_schema->has_json;
     if (json && fields)
         json = std::any_of(fields->begin(), fields->end(),
@@ -2465,15 +2489,15 @@ LeafDecode make_leaf_decode(
                            });
     return LeafDecode{intern,
                       ev,
-                      capture_schema,
+                      options.capture_schema,
                       paths,
                       paths ? paths->size() : 0,
                       record_schema,
                       fields,
                       json,
-                      max_children,
-                      hints,
-                      skip_never_indexed,
+                      options.max_children,
+                      options.hints,
+                      options.skip_never_indexed,
                       cache};
 }
 
@@ -2606,16 +2630,7 @@ class PathReader {
     // A declared json field at an object or array: its canonical text, keyed
     // by the field's path; the leaves below are decoded as well.
     void capture_json(dstd::StringView start, bool is_array) {
-        std::size_t pos = 0;
-        if (d_.paths) {
-            const auto at = position(*d_.paths, path_);
-            if (!at) return;
-            pos = *at;
-        }
-        const auto* f = d_.field(path_, pos);
-        if (!f || f->type != dftracer::utils::trace::index::FieldType::Json)
-            return;
-        if (d_.paths) --d_.left;
+        if (!d_.json_field(path_)) return;
         const dstd::String text = canonical_text(start);
         const std::uint32_t id = ids_.get_or_insert(path_);
         d_.ev.args.emplace_back(id, ids_.get_or_insert(text));
@@ -2676,14 +2691,7 @@ class PathReader {
             d_.ev.specials.push_back({id, FoldEvent::Special::NullValue});
             return true;
         }
-        if (d_.skip_never && d_.schema && d_.record_schema &&
-            std::binary_search(
-                d_.record_schema->never_index.begin(),
-                d_.record_schema->never_index.end(), dstd::StringView(path_),
-                [](const auto& a, const auto& b) {
-                    return dstd::StringView(a) < dstd::StringView(b);
-                }))
-            return true;
+        if (d_.never_indexed(path_)) return true;
         if (d_.record_schema)
             if (const auto* f = d_.field(path_, pos, id)) {
                 bind_leaf(*f, id, scalar, d_);
@@ -2703,20 +2711,14 @@ class PathReader {
 
 }  // namespace
 
-void decode_record_into(
-    FoldEvent& ev, simdjson::dom::element root,
-    dftracer::utils::dstd::StringIntern& intern, bool capture_schema,
-    const dstd::Vector<dstd::String>* paths,
-    const dftracer::utils::trace::index::RecordSchema* record_schema,
-    const dstd::Vector<const dftracer::utils::trace::index::FieldSpec*>*
-        path_fields,
-    std::size_t max_children, DecodeHints* hints, bool skip_never_indexed) {
+void decode_record_into(FoldEvent& ev, simdjson::dom::element root,
+                        dftracer::utils::dstd::StringIntern& intern,
+                        const DecodeOptions& options) {
     reset_fold_event(ev);
     ev.phase = RecordPhase::Complete;
     ev.by_path = true;
-    LeafDecode d = make_leaf_decode(ev, intern, capture_schema, paths,
-                                    record_schema, path_fields, max_children,
-                                    hints, skip_never_indexed, nullptr);
+    LeafDecode d = make_leaf_decode(ev, intern, options, nullptr);
+    DecodeHints* const hints = options.hints;
     if (hints) ev.args.reserve(hints->args);
     dstd::String local_path;
     dstd::String& path = hints ? hints->path : local_path;
@@ -2725,23 +2727,17 @@ void decode_record_into(
     if (hints) hints->args = ev.args.size();
 }
 
-void decode_record_into(
-    FoldEvent& ev, json::Value& record,
-    dftracer::utils::dstd::StringIntern& intern, bool capture_schema,
-    const dstd::Vector<dstd::String>* paths,
-    const dftracer::utils::trace::index::RecordSchema* record_schema,
-    const dstd::Vector<const dftracer::utils::trace::index::FieldSpec*>*
-        path_fields,
-    std::size_t max_children, DecodeHints* hints, bool skip_never_indexed,
-    dftracer::utils::dstd::InternCache* cache) {
+void decode_record_into(FoldEvent& ev, json::Value& record,
+                        dftracer::utils::dstd::StringIntern& intern,
+                        const DecodeOptions& options,
+                        dftracer::utils::dstd::InternCache* cache) {
     reset_fold_event(ev);
     json::detail::ValueWalk walk;
     if (!json::detail::ValueAccess::begin_value(record, walk)) return;
     ev.phase = RecordPhase::Complete;
     ev.by_path = true;
-    LeafDecode d = make_leaf_decode(ev, intern, capture_schema, paths,
-                                    record_schema, path_fields, max_children,
-                                    hints, skip_never_indexed, cache);
+    LeafDecode d = make_leaf_decode(ev, intern, options, cache);
+    DecodeHints* const hints = options.hints;
     if (hints) ev.args.reserve(hints->args);
     dstd::String local_path;
     dstd::String& path = hints ? hints->path : local_path;
@@ -3355,17 +3351,7 @@ coro::CoroTask<dstd::Result<ExportStats>> fuse(
 
     // A file is whole only if nothing was pruned (statically or by a
     // narrow() call mid-scan) and every unit of it sealed.
-    if (skipped == 0 && dyn_skipped == 0) {
-        dstd::HashMap<dstd::StringView, dstd::Pair<std::size_t, std::size_t>>
-            per_file;
-        for (const auto& u : units) {
-            auto& c = per_file[u.file_path];
-            ++c.first;
-            if (scanned.covers(u.file_path, u.checkpoint_idx)) ++c.second;
-        }
-        for (const auto& [file, c] : per_file)
-            if (c.first == c.second) scanned.add_file(file);
-    }
+    if (skipped == 0 && dyn_skipped == 0) scanned.add_whole_files(units);
 
     for (auto* f : folds) {
         auto finished = co_await f->finalize(scanned);

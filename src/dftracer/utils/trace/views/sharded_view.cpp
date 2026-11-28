@@ -38,7 +38,9 @@ namespace {
 // Each shard's aggregate_partial, run concurrently in waves as wide as the
 // spill budget allows, the budget split evenly across a wave.
 coro::CoroTask<dstd::Result<dstd::Vector<dstd::String>>> collect_partials(
-    dstd::Vector<View> shards) {
+    dstd::Result<dstd::Vector<View>> found) {
+    if (!found) co_return found.error();
+    dstd::Vector<View>& shards = *found;
     dstd::Vector<dstd::String> partials;
     if (shards.empty()) co_return partials;
     const std::uint64_t configured = shards.front().memory_budget_bytes();
@@ -62,6 +64,17 @@ coro::CoroTask<dstd::Result<dstd::Vector<dstd::String>>> collect_partials(
         }
     }
     co_return partials;
+}
+
+// The shards' partials, merged by `merge` on `merger`.
+template <class T, class Merge>
+coro::CoroTask<dstd::Result<T>> merge_shard_partials(
+    dstd::Result<dstd::Vector<View>> found, View merger, Merge merge) {
+    auto collecting = collect_partials(std::move(found));
+    auto collected = co_await collecting;
+    if (!collected) co_return collected.error();
+    dstd::Vector<dstd::StringView> pv(collected->begin(), collected->end());
+    co_return merge(merger, dstd::Span<const dstd::StringView>(pv));
 }
 
 dstd::Result<
@@ -143,26 +156,20 @@ dstd::Result<dstd::Vector<View>> ShardedView::shards(
 
 coro::CoroTask<dstd::Result<dftracer::utils::dataframe::DataFrame>>
 ShardedView::aggregate(Configure configure) const {
-    auto views = shards(configure);
-    if (!views) co_return views.error();
-    auto collected = co_await collect_partials(std::move(*views));
-    if (!collected) co_return collected.error();
-    const dstd::Vector<dstd::String>& partials = *collected;
-
-    dstd::Vector<dstd::StringView> pv(partials.begin(), partials.end());
-    co_return configure(View::from_files({})).merge_partials(pv);
+    return merge_shard_partials<dftracer::utils::dataframe::DataFrame>(
+        shards(configure), configure(View::from_files({})),
+        [](const View& merger, dstd::Span<const dstd::StringView> pv) {
+            return merger.merge_partials(pv);
+        });
 }
 
 coro::CoroTask<dstd::Result<ExportStats>> ShardedView::aggregate_counters(
     Configure configure, ExportSink& sink) const {
-    auto views = shards(configure);
-    if (!views) co_return views.error();
-    auto collected = co_await collect_partials(std::move(*views));
-    if (!collected) co_return collected.error();
-    const dstd::Vector<dstd::String>& partials = *collected;
-
-    dstd::Vector<dstd::StringView> pv(partials.begin(), partials.end());
-    co_return configure(View::from_files({})).merge_counter_partials(pv, sink);
+    return merge_shard_partials<ExportStats>(
+        shards(configure), configure(View::from_files({})),
+        [&sink](const View& merger, dstd::Span<const dstd::StringView> pv) {
+            return merger.merge_counter_partials(pv, sink);
+        });
 }
 
 dstd::Result<void> write_shard_set(dstd::StringView root,
@@ -254,21 +261,21 @@ dstd::Result<void> copy_agg_data(
         return mapped;
     };
     dstd::Optional<dstd::Error> malformed;
+    const auto valid_partial = [&](dstd::Span<const std::uint8_t> body,
+                                   dstd::StringView what) {
+        if (trace::index::schemas::dft::agg::AggPartial::deserialize(body))
+            return true;
+        malformed = dstd::Error(common::ErrorCode::Parse, what);
+        return false;
+    };
     auto walked = trace::index::for_each_agg_partial(
         source_db, source_file,
         [&](std::uint64_t chunk, std::uint32_t cat, std::uint32_t name,
             std::uint32_t host, std::uint32_t extra,
             trace::index::schemas::dft::agg::PartialKind kind,
             dstd::Span<const std::uint8_t> body) {
-            auto parsed =
-                trace::index::schemas::dft::agg::AggPartial::deserialize(
-                    dstd::Span<const std::uint8_t>(body.data(), body.size()));
-            if (!parsed) {
-                malformed =
-                    dstd::Error(common::ErrorCode::Parse,
-                                "aggregation partial: malformed record");
+            if (!valid_partial(body, "aggregation partial: malformed record"))
                 return false;
-            }
             trace::index::put_agg_partial(
                 build, chunk, remap(cat), remap(name), remap(host),
                 remap(extra), static_cast<std::uint8_t>(kind),
@@ -284,15 +291,9 @@ dstd::Result<void> copy_agg_data(
         [&](std::uint64_t chunk, std::uint32_t file_id,
             trace::index::schemas::dft::agg::PartialKind kind,
             dstd::Span<const std::uint8_t> body) {
-            auto parsed =
-                trace::index::schemas::dft::agg::AggPartial::deserialize(
-                    dstd::Span<const std::uint8_t>(body.data(), body.size()));
-            if (!parsed) {
-                malformed =
-                    dstd::Error(common::ErrorCode::Parse,
-                                "aggregation file partial: malformed record");
+            if (!valid_partial(body,
+                               "aggregation file partial: malformed record"))
                 return false;
-            }
             trace::index::put_agg_file_partial(
                 build, chunk,
                 file_id == trace::index::store::layout::agg_kind::NO_FILE

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <binaries/process_result.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
@@ -394,44 +395,11 @@ void set_test_library_path(dstd::StringView binary) {
 dstd::String run_process_capture(dstd::CStringView binary,
                                  dstd::Span<const dstd::String> args,
                                  bool capture_stderr, int* exit_code) {
-    if (exit_code) *exit_code = -1;
-    int fds[2];
-    if (::pipe(fds) != 0) return "";
-
-    dstd::Vector<const char*> argv;
-    argv.push_back(binary.c_str());
-    for (const auto& a : args) argv.push_back(a.c_str());
-    argv.push_back(nullptr);
-
-    pid_t pid = ::fork();
-    if (pid < 0) {
-        ::close(fds[0]);
-        ::close(fds[1]);
-        return "";
-    }
-    if (pid == 0) {
-        ::close(fds[0]);
-        ::dup2(fds[1], STDOUT_FILENO);
-        if (capture_stderr) ::dup2(fds[1], STDERR_FILENO);
-        ::close(fds[1]);
-        ::execv(binary.c_str(), const_cast<char* const*>(argv.data()));
-        ::_exit(127);
-    }
-
-    ::close(fds[1]);
-    // Drain to EOF before waiting: a child writing more than one pipe buffer
-    // blocks until it is read, so waiting first would deadlock.
-    dstd::String out;
-    char buf[4096];
-    ssize_t n;
-    while ((n = ::read(fds[0], buf, sizeof(buf))) > 0)
-        out.append(buf, static_cast<std::size_t>(n));
-    ::close(fds[0]);
-
-    int status = 0;
-    ::waitpid(pid, &status, 0);
-    if (exit_code) *exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    return out;
+    ProcessResult result = run_process_result(
+        binary, args,
+        capture_stderr ? Capture::StdoutAndStderr : Capture::Stdout);
+    if (exit_code) *exit_code = result.exit_code;
+    return std::move(result.text);
 }
 
 dstd::String gz_first_line(dstd::CStringView gz_path) {

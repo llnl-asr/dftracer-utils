@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/json_root.h>
 #include <dftracer/utils/domains/analysis/statistics/detailed_statistics.h>
 #include <dftracer/utils/dstd/string.h>
 #include <doctest/doctest.h>
@@ -195,11 +196,8 @@ TEST_SUITE("DetailedStatistics") {
 
         dstd::String json = dstd::String(stats.to_json());
 
-        simdjson::dom::parser parser;
-        auto result = parser.parse(simdjson::padded_string(json));
-        REQUIRE(!result.error());
-
-        auto root = result.value_unsafe();
+        const dftu_utils_test::JsonRoot parsed(json);
+        const auto& root = parsed.root;
         REQUIRE(root.is_object());
 
         CHECK(root["events_scanned"].get_uint64().value() == 2);
@@ -233,11 +231,8 @@ TEST_SUITE("DetailedStatistics") {
 
         dstd::String json = dstd::String(stats.to_json());
 
-        simdjson::dom::parser parser;
-        auto result = parser.parse(simdjson::padded_string(json));
-        REQUIRE(!result.error());
-
-        auto root = result.value_unsafe();
+        const dftu_utils_test::JsonRoot parsed(json);
+        const auto& root = parsed.root;
         CHECK(root["grouped_duration"].error());
         CHECK(root["grouped_io"].error());
     }
@@ -247,11 +242,8 @@ TEST_SUITE("DetailedStatistics") {
         // Even with no events, duration section should be present
         dstd::String json = dstd::String(stats.to_json());
 
-        simdjson::dom::parser parser;
-        auto result = parser.parse(simdjson::padded_string(json));
-        REQUIRE(!result.error());
-
-        auto root = result.value_unsafe();
+        const dftu_utils_test::JsonRoot parsed(json);
+        const auto& root = parsed.root;
         auto dur = root["duration"];
         REQUIRE(!dur.error());
         REQUIRE(dur.is_object());

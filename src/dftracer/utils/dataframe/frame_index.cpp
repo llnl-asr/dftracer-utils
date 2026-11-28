@@ -25,6 +25,28 @@ void set_names(DataFrame& out, IndexNames names) {
         dstd::make_unique<RowIndex>(RowIndex::make(std::move(names)));
 }
 
+// Whether `name` is a label of the row index of `in` that `pred` accepts.
+template <class Pred>
+bool is_index_label(const DataFrame& in, dstd::StringView name, Pred pred) {
+    for (const dstd::SharedString& n : in.row_index->names)
+        if (dstd::StringView(n) == name && pred(n)) return true;
+    return false;
+}
+
+bool any_label(const dstd::SharedString&) { return true; }
+
+// The columns of `in` that `drop(i)` does not name, shared.
+template <class Drop>
+DataFrame columns_unless(const DataFrame& in, Drop drop) {
+    DataFrame out;
+    for (std::size_t i = 0; i < in.names.size(); ++i) {
+        if (drop(i)) continue;
+        out.names.push_back(in.names[i]);
+        out.columns.push_back(in.columns[i].share());
+    }
+    return out;
+}
+
 }  // namespace
 
 RowIndex RowIndex::make(IndexNames names) {
@@ -47,11 +69,7 @@ void apply_index_drop(const DataFrame& in, DataFrame& out) {
     if (in.row_index) {
         DataFrame kept;
         for (std::size_t i = 0; i < out.names.size(); ++i) {
-            bool is_label = false;
-            for (const dstd::SharedString& n : in.row_index->names)
-                if (dstd::StringView(n) == dstd::StringView(out.names[i]))
-                    is_label = true;
-            if (is_label) continue;
+            if (is_index_label(in, out.names[i], any_label)) continue;
             kept.names.push_back(out.names[i]);
             kept.columns.push_back(std::move(out.columns[i]));
         }
@@ -64,20 +82,13 @@ void apply_index_drop(const DataFrame& in, DataFrame& out) {
 DataFrame without_index_columns(const DataFrame& in,
                                 dstd::Span<const dstd::String> keep) {
     if (!in.row_index) return in.share();
-    DataFrame out;
-    for (std::size_t i = 0; i < in.names.size(); ++i) {
-        bool is_label = false;
-        for (const dstd::SharedString& n : in.row_index->names)
-            if (dstd::StringView(n) == dstd::StringView(in.names[i]))
-                is_label = true;
+    return columns_unless(in, [&](std::size_t i) {
+        if (!is_index_label(in, in.names[i], any_label)) return false;
         for (const dstd::String& k : keep)
             if (dstd::StringView(k) == dstd::StringView(in.names[i]))
-                is_label = false;
-        if (is_label) continue;
-        out.names.push_back(in.names[i]);
-        out.columns.push_back(in.columns[i].share());
-    }
-    return out;
+                return false;
+        return true;
+    });
 }
 
 bool is_hidden_index_name(dstd::StringView name) {
@@ -93,18 +104,11 @@ bool is_hidden_index_name(dstd::StringView name) {
 
 DataFrame without_hidden_index_columns(const DataFrame& in) {
     if (!in.row_index) return in.share();
-    DataFrame out;
-    for (std::size_t i = 0; i < in.names.size(); ++i) {
-        bool is_hidden = false;
-        for (const dstd::SharedString& n : in.row_index->names)
-            if (dstd::StringView(n) == dstd::StringView(in.names[i]) &&
-                is_hidden_index_name(n))
-                is_hidden = true;
-        if (is_hidden) continue;
-        out.names.push_back(in.names[i]);
-        out.columns.push_back(in.columns[i].share());
-    }
-    return out;
+    return columns_unless(in, [&](std::size_t i) {
+        return is_index_label(in, in.names[i], [](const dstd::SharedString& n) {
+            return is_hidden_index_name(n);
+        });
+    });
 }
 
 void apply_index_names(dstd::Span<const dstd::String> names, DataFrame& out) {
@@ -133,11 +137,7 @@ void apply_index_keys(const DataFrame& in, dstd::Span<const dstd::String> keys,
         out.row_index.reset();
         return;
     }
-    IndexNames names;
-    names.reserve(keys.size());
-    for (const dstd::String& k : keys)
-        if (out.column_index(k) >= 0) names.emplace_back(dstd::StringView(k));
-    set_names(out, std::move(names));
+    apply_index_names(keys, out);
 }
 
 void apply_index_renamed(const DataFrame& in, DataFrame& out) {

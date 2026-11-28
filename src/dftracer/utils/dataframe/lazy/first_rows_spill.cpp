@@ -21,6 +21,18 @@ using namespace lazy_internal;
 
 namespace {
 
+// Writes the pending ids as one morsel and empties `ids`.
+dstd::Result<void> write_ids(spill::Writer& out,
+                             dstd::Vector<std::int64_t>& ids) {
+    if (ids.empty()) return {};
+    const auto n = static_cast<std::int64_t>(ids.size());
+    dstd::Vector<Series> cols;
+    cols.push_back(Series::flat_i64(ids.data(), n));
+    auto wrote = out.write(cols, n);
+    ids.clear();
+    return wrote;
+}
+
 // Appends cell `i` to a head_by key. Numbers encode by value, so equal numbers
 // of different numeric types (1, 1u, 1.0, and 0.0 / -0.0) share one key and
 // every NaN is one key; any other cell uses append_cell's exact bytes.
@@ -286,15 +298,7 @@ class FirstRowsSpill {
         spill::Writer out = std::move(*opened);
         dstd::Vector<std::int64_t> ids;
         ids.reserve(SURVIVOR_CHUNK);
-        const auto flush = [&]() -> dstd::Result<void> {
-            if (ids.empty()) return {};
-            const auto n = static_cast<std::int64_t>(ids.size());
-            dstd::Vector<Series> cols;
-            cols.push_back(Series::flat_i64(ids.data(), n));
-            auto wrote = out.write(cols, n);
-            ids.clear();
-            return wrote;
-        };
+        const auto flush = [&]() { return write_ids(out, ids); };
         while (!heap.empty()) {
             const std::size_t k = heap.top().second;
             heap.pop();
@@ -374,13 +378,8 @@ class FirstRowsSpill {
         bool any = false;
         auto flush = [&]() -> dstd::Result<void> {
             if (ids.empty()) return {};
-            const auto n = static_cast<std::int64_t>(ids.size());
-            dstd::Vector<Series> cols;
-            cols.push_back(Series::flat_i64(ids.data(), n));
-            auto wrote = out.write(cols, n);
-            ids.clear();
             any = true;
-            return wrote;
+            return write_ids(out, ids);
         };
         auto in_opened = spill::Reader::open(path);
         if (!in_opened) co_return in_opened.error();

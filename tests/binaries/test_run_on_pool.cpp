@@ -22,6 +22,14 @@ cli::RuntimeArgs small_runtime() {
     return runtime;
 }
 
+// A body that sleeps for a minute, under `watchdog`.
+auto run_sleeping(dstd::StringView name, const cli::WatchdogArgs& watchdog) {
+    return cli::run_on_pool(name, small_runtime(), watchdog,
+                            [](coro::Scope&) -> coro::CoroTask<void> {
+                                co_await coro::sleep(std::chrono::seconds(60));
+                            });
+}
+
 }  // namespace
 
 TEST_CASE("run_on_pool returns the value of the body") {
@@ -67,11 +75,7 @@ TEST_CASE("a watchdog timeout stops the task and raises a timeout error") {
     watchdog.global_timeout = 1;
     watchdog.interval = 1;
     const auto start = dstd::steady_now();
-    auto result =
-        cli::run_on_pool("slow", small_runtime(), watchdog,
-                         [](coro::Scope&) -> coro::CoroTask<void> {
-                             co_await coro::sleep(std::chrono::seconds(60));
-                         });
+    auto result = run_sleeping("slow", watchdog);
     REQUIRE(!result.has_value());
     CHECK(result.error().is(dstd::Condition::Timeout));
     CHECK(dstd::StringView(result.error().c_str()).find("Global timeout") !=
@@ -84,11 +88,7 @@ TEST_CASE("a watchdog task timeout names the task and stops it") {
     watchdog.task_timeout = 1;
     watchdog.interval = 1;
     const auto start = dstd::steady_now();
-    auto result =
-        cli::run_on_pool("slow_task", small_runtime(), watchdog,
-                         [](coro::Scope&) -> coro::CoroTask<void> {
-                             co_await coro::sleep(std::chrono::seconds(60));
-                         });
+    auto result = run_sleeping("slow_task", watchdog);
     REQUIRE(!result.has_value());
     CHECK(result.error().is(dstd::Condition::Timeout));
     CHECK(dstd::StringView(result.error().c_str())

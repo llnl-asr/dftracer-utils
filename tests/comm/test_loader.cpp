@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <comm/clean_environment.h>
 #include <comm/support.h>
 #include <dftracer/utils/comm/backend/loader.h>
 #include <dftracer/utils/comm/group.h>
@@ -30,27 +31,21 @@ const char* const LAUNCHER_VARIABLES[] = {
     "DFTRACER_UTILS_COMM",
 };
 
-/// Clears every launcher variable for a test case, and puts them back.
-struct CleanEnvironment {
-    CleanEnvironment() {
-        for (const char* name : LAUNCHER_VARIABLES) {
-            const char* value = ::getenv(name);
-            saved.push_back(value != nullptr ? dstd::String(value)
-                                             : dstd::String());
-            was_set.push_back(value != nullptr);
-            ::unsetenv(name);
-        }
-    }
-    ~CleanEnvironment() {
-        std::size_t at = 0;
-        for (const char* name : LAUNCHER_VARIABLES) {
-            if (was_set[at]) ::setenv(name, saved[at].c_str(), 1);
-            ++at;
-        }
-    }
-    dstd::Vector<dstd::String> saved;
-    dstd::Vector<bool> was_set;
-};
+using CleanEnvironment = dftu_comm_test::CleanEnvironment<LAUNCHER_VARIABLES>;
+
+/// Starts the MPI backend from the folder that @p variable names, which must be
+/// refused with an error that holds @p text. Does nothing when the variable is
+/// not set.
+void check_fake_refused(dstd::CStringView variable, dstd::StringView text) {
+    CleanEnvironment env;
+    const char* fake = ::getenv(variable.c_str());
+    if (fake == nullptr) return;
+    ::setenv("DFTRACER_UTILS_COMM_PATH", fake, 1);
+    auto started = comm::Communicator::start(comm::BackendKind::Mpi);
+    REQUIRE_FALSE(started.has_value());
+    CHECK(started.error().is(dstd::Condition::Unsupported));
+    CHECK(dftu_comm_test::has_text(started.error(), text));
+}
 
 }  // namespace
 
@@ -134,25 +129,11 @@ TEST_SUITE("CommLoader") {
     }
 
     TEST_CASE("a library built for another comm is refused") {
-        CleanEnvironment env;
-        const char* fake = ::getenv("DFTU_TEST_FAKE_BACKEND_DIR");
-        if (fake == nullptr) return;
-        ::setenv("DFTRACER_UTILS_COMM_PATH", fake, 1);
-        auto started = comm::Communicator::start(comm::BackendKind::Mpi);
-        REQUIRE_FALSE(started.has_value());
-        CHECK(started.error().is(dstd::Condition::Unsupported));
-        CHECK(dftu_comm_test::has_text(started.error(),
-                                       "a-stamp-of-another-build"));
+        check_fake_refused("DFTU_TEST_FAKE_BACKEND_DIR",
+                           "a-stamp-of-another-build");
     }
 
     TEST_CASE("a library of another api version is refused") {
-        CleanEnvironment env;
-        const char* fake = ::getenv("DFTU_TEST_FAKE_API_BACKEND_DIR");
-        if (fake == nullptr) return;
-        ::setenv("DFTRACER_UTILS_COMM_PATH", fake, 1);
-        auto started = comm::Communicator::start(comm::BackendKind::Mpi);
-        REQUIRE_FALSE(started.has_value());
-        CHECK(started.error().is(dstd::Condition::Unsupported));
-        CHECK(dftu_comm_test::has_text(started.error(), "api 9.9.9"));
+        check_fake_refused("DFTU_TEST_FAKE_API_BACKEND_DIR", "api 9.9.9");
     }
 }

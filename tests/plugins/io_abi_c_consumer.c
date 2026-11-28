@@ -7,7 +7,7 @@
 #include <dftracer/utils/plugins/abi.h>
 #include <fcntl.h>
 #include <netinet/in.h>
-#include <plugins/abi_c_consumers.h>
+#include <plugins/c_api_scenario.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -57,37 +57,11 @@ dftu_status dftu_test_io_close(dftu_ctx* ctx, const dftu_plugin_host* h, int fd,
 /* The scenarios below start an op, ask the harness to run its task and check
  * the status and the message. A call that is refused up front (no task) is
  * checked the same way. */
-#define MSG_CAP 256
-
-typedef struct {
-    dftu_ctx* ctx;
-    const dftu_plugin_host* host;
-    const dftu_io* io;
-    const dftu_test_harness* hn;
-    char msg[MSG_CAP];
-} scn;
-
-/* Takes the task by address: C leaves the order of argument evaluation open,
- * so a plain `t` could be read before the op call sets it. */
-static dftu_status finish(scn* s, dftu_status st, dftu_task** t) {
-    s->msg[0] = 0;
-    if (st < 0) return st;
-    return s->hn->run(*t, s->msg, MSG_CAP);
-}
-
-static int expect_status(scn* s, const char* what, dftu_status got,
-                         dftu_status want, const char* in_message) {
-    s->hn->expect(what, got == want);
-    if (in_message && got == want && got != DFTU_OK)
-        s->hn->expect(what, strstr(s->msg, in_message) != NULL);
-    return got == want;
-}
-
 void dftu_test_io_fs_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
                          const dftu_test_harness* hn, const char* dir) {
-    scn sc = {ctx, h, io_of(h), hn, {0}};
+    scn sc = {ctx, h, hn, {0}};
     scn* s = &sc;
-    const dftu_io* io = s->io;
+    const dftu_io* io = io_of(h);
     char a[512], b[512], c[512], l[512], missing[512];
     dftu_task* t = NULL;
     snprintf(a, sizeof a, "%s/fs_a", dir);
@@ -167,9 +141,9 @@ void dftu_test_io_fs_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
 
 void dftu_test_io_socket_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
                              const dftu_test_harness* hn) {
-    scn sc = {ctx, h, io_of(h), hn, {0}};
+    scn sc = {ctx, h, hn, {0}};
     scn* s = &sc;
-    const dftu_io* io = s->io;
+    const dftu_io* io = io_of(h);
     dftu_task* t = NULL;
     int32_t srv = -1, cli = -1, conn = -1;
 
@@ -300,9 +274,9 @@ void dftu_test_io_socket_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
  * Linux. `dir` is a directory the test owns. */
 void dftu_test_io_linux_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
                             const dftu_test_harness* hn, const char* dir) {
-    scn sc = {ctx, h, io_of(h), hn, {0}};
+    scn sc = {ctx, h, hn, {0}};
     scn* s = &sc;
-    const dftu_io* io = s->io;
+    const dftu_io* io = io_of(h);
     dftu_task* t = NULL;
     char path[512], missing[512];
     snprintf(path, sizeof path, "%s/linux_file", dir);
@@ -319,7 +293,7 @@ void dftu_test_io_linux_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
     expect_status(s, "statx",
                   io->statx(ctx, h->h, AT_FDCWD, path, 0, 0xfff, &sx, &t),
                   DFTU_E_UNSUPPORTED, NULL);
-    hn->ctx_message(ctx, sc.msg, MSG_CAP);
+    hn->ctx_message(ctx, sc.msg, DFTRACER_UTILS_TEST_MSG_CAP);
     hn->expect("statx message",
                strstr(sc.msg, "statx: not supported on this platform") != NULL);
     expect_status(s, "fallocate", io->fallocate(ctx, h->h, 0, 0, 0, 1, &t),

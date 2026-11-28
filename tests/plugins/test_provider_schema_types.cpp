@@ -18,6 +18,8 @@
 #include <dftracer/utils/plugins/host/provider_source.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <plugins/fixture_cursor.h>
+#include <plugins/schema_checks.h>
 #include <task_result.h>
 
 #include <cstdint>
@@ -38,34 +40,6 @@ dftu_dataframe* empty_frame(dstd::Span<const dstd::String> names) {
                               static_cast<std::int32_t>(cols.size()));
 }
 
-struct CursorState {
-    dftu_dataframe* frame;
-    bool done = false;
-};
-
-dftu_status cursor_next(dftu_ctx*, void* self, std::int64_t,
-                        dftu_dataframe** out, dftu_task** pending) {
-    auto* cs = static_cast<CursorState*>(self);
-    *pending = nullptr;
-    if (cs->done) {
-        *out = nullptr;
-        return DFTU_END;
-    }
-    *out = cs->frame;
-    cs->frame = nullptr;
-    cs->done = true;
-    return DFTU_OK;
-}
-
-void cursor_destroy(void* self) {
-    auto* cs = static_cast<CursorState*>(self);
-    if (cs->frame) dftu_dataframe_free(cs->frame);
-    delete cs;
-}
-
-const dftu_cursor_vt CURSOR_VT = {sizeof(dftu_cursor_vt), cursor_next,
-                                  cursor_destroy, nullptr};
-
 // A source over the given names, whose scan() always returns one empty
 // morsel. `schema_types` is the vtable's optional type-declaration callback;
 // pass nullptr for a provider that declares nothing.
@@ -74,25 +48,12 @@ struct Fixture {
     dftu_status (*schema_types)(dftu_ctx*, void*, dftu_schema*);
 };
 
-dftu_status fixture_schema(dftu_ctx*, void* self, const char* const** out_names,
-                           std::int32_t* out_count) {
-    auto* fx = static_cast<Fixture*>(self);
-    static thread_local dstd::Vector<const char*> storage;
-    storage.clear();
-    for (const dstd::String& n : fx->names) storage.push_back(n.c_str());
-    *out_names = storage.data();
-    *out_count = static_cast<std::int32_t>(storage.size());
-    return DFTU_OK;
-}
-
 dftu_status fixture_scan(dftu_ctx*, void* self, const dftu_plugin_host*,
                          const dftu_scan_request*, std::int32_t*,
                          void** out_cursor_self,
                          const dftu_cursor_vt** out_vt) {
     auto* fx = static_cast<Fixture*>(self);
-    auto* cs = new CursorState{empty_frame(fx->names)};
-    *out_cursor_self = cs;
-    *out_vt = &CURSOR_VT;
+    plugin_test::give_frame(empty_frame(fx->names), out_cursor_self, out_vt);
     return DFTU_OK;
 }
 
@@ -101,7 +62,7 @@ void fixture_destroy(void*) {}
 dstd::SharedPtr<dataframe::Source> make_fixture(Fixture& fx) {
     dftu_source_vt vt{};
     vt.struct_size = sizeof(vt);
-    vt.schema = fixture_schema;
+    vt.schema = plugin_test::names_schema<Fixture>;
     vt.scan = fixture_scan;
     vt.destroy = fixture_destroy;
     vt.schema_types = fx.schema_types;
@@ -158,6 +119,13 @@ dftu_status malformed_list(dftu_ctx*, void*, dftu_schema* s) {
     return DFTU_OK;
 }
 
+void check_field(const dataframe::Field& field, dstd::StringView name,
+                 dataframe::TypeId id) {
+    INFO("field: ", name);
+    CHECK(field.name == name);
+    CHECK(field.type.id == id);
+}
+
 }  // namespace
 
 TEST_SUITE("provider schema types") {
@@ -165,11 +133,9 @@ TEST_SUITE("provider schema types") {
         Fixture fx{{"id", "val"}, plain_scalars};
         dataframe::Schema s = make_fixture(fx)->schema();
         REQUIRE(s.fields.size() == 2);
-        CHECK(s.fields[0].name == "id");
-        CHECK(s.fields[0].type.id == dataframe::TypeId::Int64);
+        check_field(s.fields[0], "id", dataframe::TypeId::Int64);
         CHECK(s.fields[0].nullable == false);
-        CHECK(s.fields[1].name == "val");
-        CHECK(s.fields[1].type.id == dataframe::TypeId::Float64);
+        check_field(s.fields[1], "val", dataframe::TypeId::Float64);
         CHECK(s.fields[1].nullable == true);
     }
 
@@ -207,10 +173,8 @@ TEST_SUITE("provider schema types") {
         const dataframe::DataType& point = s.fields[1].type;
         CHECK(point.id == dataframe::TypeId::Struct);
         REQUIRE(point.fields.size() == 2);
-        CHECK(point.fields[0].name == "x");
-        CHECK(point.fields[0].type.id == dataframe::TypeId::Int64);
-        CHECK(point.fields[1].name == "y");
-        CHECK(point.fields[1].type.id == dataframe::TypeId::String);
+        check_field(point.fields[0], "x", dataframe::TypeId::Int64);
+        check_field(point.fields[1], "y", dataframe::TypeId::String);
     }
 
     TEST_CASE("a second element under a List is refused at the call") {
@@ -230,10 +194,8 @@ TEST_SUITE("provider schema types") {
         Fixture fx{{"id", "val"}, nullptr};
         dataframe::Schema s = make_fixture(fx)->schema();
         REQUIRE(s.fields.size() == 2);
-        CHECK(s.fields[0].name == "id");
-        CHECK(s.fields[0].type.id == dataframe::TypeId::Unknown);
-        CHECK(s.fields[1].name == "val");
-        CHECK(s.fields[1].type.id == dataframe::TypeId::Unknown);
+        check_field(s.fields[0], "id", dataframe::TypeId::Unknown);
+        check_field(s.fields[1], "val", dataframe::TypeId::Unknown);
     }
 
     TEST_CASE(
@@ -255,12 +217,8 @@ TEST_SUITE("provider schema types") {
                 .select({"val", "ts"});
         dataframe::Schema s = lf.output_schema();
         REQUIRE(s.fields.size() == 2);
-        CHECK(s.fields[0].name == "val");
-        CHECK(s.fields[0].type.id == dataframe::TypeId::Float64);
-        CHECK(s.fields[1].name == "ts");
-        CHECK(s.fields[1].type.id == dataframe::TypeId::Timestamp);
-        CHECK(s.fields[1].type.time_unit() == dataframe::TimeUnit::Milli);
-        CHECK(s.fields[1].type.timezone() == "UTC");
+        check_field(s.fields[0], "val", dataframe::TypeId::Float64);
+        plugin_test::check_utc_milli_ts(s.fields[1]);
     }
 
     TEST_CASE("a frame whose column type differs from the declared one fails") {

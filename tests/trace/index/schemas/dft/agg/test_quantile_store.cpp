@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/quantile_reference.h>
 #include <dftracer/utils/dataframe/sketch.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -14,6 +15,7 @@
 #include <random>
 
 using namespace dftracer::utils;
+using quantile_reference::exact_rule;
 
 namespace {
 
@@ -25,18 +27,6 @@ constexpr double ACCURACY = 0.01;
 constexpr double TRUE_BOUND = 0.011;
 constexpr double DIRECT_BOUND = 0.021;
 constexpr double QS[] = {0.0, 0.01, 0.25, 0.5, 0.9, 0.99, 1.0};
-
-double exact_rule(dstd::Vector<double> v, double q) {
-    std::sort(v.begin(), v.end());
-    const std::size_t n = v.size();
-    if (q <= 0.0) return v.front();
-    if (q >= 1.0) return v.back();
-    const double pos = q * static_cast<double>(n - 1);
-    const auto lo = static_cast<std::size_t>(pos);
-    const double frac = pos - static_cast<double>(lo);
-    if (lo + 1 >= n) return v[lo];
-    return v[lo] * (1.0 - frac) + v[lo + 1] * frac;
-}
 
 double rel(double a, double b) {
     return std::abs(a - b) / std::max(std::abs(b), 1e-300);
@@ -101,6 +91,15 @@ dstd::Span<const double> dstd_span(dstd::Span<const double> v,
     return {v.data() + from, v.size() - from};
 }
 
+void check_merge_shape(dstd::Vector<double> v, std::size_t split,
+                       std::size_t end) {
+    trace::index::schemas::dft::agg::QuantileStore a = build(v, 0, split);
+    trace::index::schemas::dft::agg::QuantileStore b = build(v, split, end);
+    a.merge(b);
+    CHECK_FALSE(a.is_exact());
+    check_sketch_like(a, dstd::Span<const double>(v.data(), end));
+}
+
 }  // namespace
 
 TEST_CASE("empty store") {
@@ -159,48 +158,11 @@ TEST_CASE("every merge shape matches a sketch of all values") {
                        : dist == 1 ? bimodal(4000, 12)
                                    : log_uniform(4000, 13);
         SUBCASE("exact + exact over capacity") {
-            trace::index::schemas::dft::agg::QuantileStore a = build(v, 0, 40);
-            trace::index::schemas::dft::agg::QuantileStore b =
-                build(v, 40, 100);
-            a.merge(b);
-            CHECK_FALSE(a.is_exact());
-            check_sketch_like(a, [&] {
-                dstd::Vector<double> p(v.begin(), v.begin() + 100);
-                return p;
-            }());
+            check_merge_shape(v, 40, 100);
         }
-        SUBCASE("exact + sketch") {
-            trace::index::schemas::dft::agg::QuantileStore a = build(v, 0, 30);
-            trace::index::schemas::dft::agg::QuantileStore b =
-                build(v, 30, 2000);
-            a.merge(b);
-            CHECK_FALSE(a.is_exact());
-            check_sketch_like(a, [&] {
-                dstd::Vector<double> p(v.begin(), v.begin() + 2000);
-                return p;
-            }());
-        }
-        SUBCASE("sketch + exact") {
-            trace::index::schemas::dft::agg::QuantileStore a =
-                build(v, 0, 2000);
-            trace::index::schemas::dft::agg::QuantileStore b =
-                build(v, 2000, 2030);
-            a.merge(b);
-            CHECK_FALSE(a.is_exact());
-            check_sketch_like(a, [&] {
-                dstd::Vector<double> p(v.begin(), v.begin() + 2030);
-                return p;
-            }());
-        }
-        SUBCASE("sketch + sketch") {
-            trace::index::schemas::dft::agg::QuantileStore a =
-                build(v, 0, 1500);
-            trace::index::schemas::dft::agg::QuantileStore b =
-                build(v, 1500, 4000);
-            a.merge(b);
-            CHECK_FALSE(a.is_exact());
-            check_sketch_like(a, v);
-        }
+        SUBCASE("exact + sketch") { check_merge_shape(v, 30, 2000); }
+        SUBCASE("sketch + exact") { check_merge_shape(v, 2000, 2030); }
+        SUBCASE("sketch + sketch") { check_merge_shape(v, 1500, 4000); }
     }
 }
 

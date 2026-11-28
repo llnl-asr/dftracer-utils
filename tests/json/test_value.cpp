@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -36,6 +37,23 @@ Value field(Value& parent, dstd::StringView key) {
     auto found = parent.find(key);
     REQUIRE(found.has_value());
     return std::move(*found);
+}
+
+/// A line and the value its field "a" is repaired to.
+struct Repair {
+    dstd::String line;
+    dstd::String a;
+};
+
+/// Checks that each line keeps its field "b" and gives "a" repaired.
+void check_repairs(dstd::Span<const Repair> cases) {
+    Document doc;
+    for (const Repair& c : cases) {
+        INFO(c.line);
+        Value v = root(doc, c.line);
+        CHECK(field(v, "a").as_string() == c.a);
+        CHECK(field(v, "b").as_int() == 1);
+    }
 }
 
 }  // namespace
@@ -737,12 +755,7 @@ TEST_CASE("get_double_or_refused agrees with as_double on wide integers") {
 TEST_CASE(
     "a line with bad UTF-8 or a raw control byte in a string keeps its "
     "fields") {
-    Document doc;
-    struct Case {
-        dstd::String line;
-        dstd::String a;
-    };
-    const Case cases[] = {
+    const Repair cases[] = {
         {dstd::String("{\"a\":\"\xff\",\"b\":1}"), "?"},
         {dstd::String("{\"a\":\"x\xff\xfey\",\"b\":1}"), "x??y"},
         {dstd::String("{\"a\":\"ab\xff\",\"b\":1}"), "ab?"},
@@ -758,21 +771,11 @@ TEST_CASE(
         {dstd::String("{\"a\":\"ok\xc3\xa9\",\"b\":1}"),
          dstd::String("ok\xc3\xa9")},
     };
-    for (const Case& c : cases) {
-        INFO(c.line);
-        Value v = root(doc, c.line);
-        CHECK(field(v, "a").as_string() == c.a);
-        CHECK(field(v, "b").as_int() == 1);
-    }
+    check_repairs(cases);
 }
 
 TEST_CASE("a bad byte after a backslash replaces the backslash too") {
-    Document doc;
-    struct Case {
-        dstd::String line;
-        dstd::String a;
-    };
-    const Case cases[] = {
+    const Repair cases[] = {
         {dstd::String("{\"a\":\"x\\\xffy\",\"b\":1}"), "x??y"},
         {dstd::String("{\"a\":\"x\\\ty\",\"b\":1}"), "x??y"},
         {dstd::String("{\"a\":\"x\\\x01y\",\"b\":1}"), "x??y"},
@@ -784,12 +787,7 @@ TEST_CASE("a bad byte after a backslash replaces the backslash too") {
         {dstd::String("{\"a\":\"x\\ny\\\xff\",\"b\":1}"),
          dstd::String("x\ny??")},
     };
-    for (const Case& c : cases) {
-        INFO(c.line);
-        Value v = root(doc, c.line);
-        CHECK(field(v, "a").as_string() == c.a);
-        CHECK(field(v, "b").as_int() == 1);
-    }
+    check_repairs(cases);
 }
 
 TEST_CASE("bad bytes at the start, middle and end of a line are repaired") {

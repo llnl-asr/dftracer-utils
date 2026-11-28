@@ -7,43 +7,49 @@ using namespace dftracer::utils::trace::internal;
 
 TEST_SUITE("IsDataTransferOp") {
     TEST_CASE("POSIX read/write are data transfer") {
-        CHECK(is_data_transfer_op("POSIX", "read"));
-        CHECK(is_data_transfer_op("POSIX", "write"));
-        CHECK(is_data_transfer_op("POSIX", "pread"));
-        CHECK(is_data_transfer_op("POSIX", "pwrite"));
-        CHECK(is_data_transfer_op("POSIX", "pread64"));
-        CHECK(is_data_transfer_op("POSIX", "pwrite64"));
+        for (const char* op :
+             {"read", "write", "pread", "pwrite", "pread64", "pwrite64"}) {
+            CAPTURE(op);
+            CHECK(is_data_transfer_op("POSIX", op));
+        }
     }
 
     TEST_CASE("STDIO fread/fwrite are data transfer") {
-        CHECK(is_data_transfer_op("STDIO", "fread"));
-        CHECK(is_data_transfer_op("STDIO", "fwrite"));
+        for (const char* op : {"fread", "fwrite"}) {
+            CAPTURE(op);
+            CHECK(is_data_transfer_op("STDIO", op));
+        }
     }
 
     TEST_CASE("POSIX non-transfer ops") {
-        CHECK_FALSE(is_data_transfer_op("POSIX", "lseek64"));
-        CHECK_FALSE(is_data_transfer_op("POSIX", "open"));
-        CHECK_FALSE(is_data_transfer_op("POSIX", "close"));
-        CHECK_FALSE(is_data_transfer_op("POSIX", "fork"));
-        CHECK_FALSE(is_data_transfer_op("POSIX", "mkdir"));
-        CHECK_FALSE(is_data_transfer_op("POSIX", "__fxstat64"));
+        for (const char* op :
+             {"lseek64", "open", "close", "fork", "mkdir", "__fxstat64"}) {
+            CAPTURE(op);
+            CHECK_FALSE(is_data_transfer_op("POSIX", op));
+        }
     }
 
     TEST_CASE("non-POSIX/STDIO category") {
-        CHECK_FALSE(is_data_transfer_op("USER", "read"));
-        CHECK_FALSE(is_data_transfer_op("MPI", "write"));
-        CHECK_FALSE(is_data_transfer_op("HDF5", "fread"));
+        const char* const cases[][2] = {
+            {"USER", "read"}, {"MPI", "write"}, {"HDF5", "fread"}};
+        for (const auto& c : cases) {
+            CAPTURE(c[0]);
+            CAPTURE(c[1]);
+            CHECK_FALSE(is_data_transfer_op(c[0], c[1]));
+        }
     }
 
     TEST_CASE("empty category") {
-        CHECK_FALSE(is_data_transfer_op("", "read"));
-        CHECK_FALSE(is_data_transfer_op("", "write"));
+        for (const char* op : {"read", "write"}) {
+            CAPTURE(op);
+            CHECK_FALSE(is_data_transfer_op("", op));
+        }
     }
 
     TEST_CASE("network ops") {
-        CHECK(is_data_transfer_op("POSIX", "recv"));
-        CHECK(is_data_transfer_op("POSIX", "send"));
-        CHECK(is_data_transfer_op("POSIX", "recvfrom"));
-        CHECK(is_data_transfer_op("POSIX", "sendto"));
+        for (const char* op : {"recv", "send", "recvfrom", "sendto"}) {
+            CAPTURE(op);
+            CHECK(is_data_transfer_op("POSIX", op));
+        }
     }
 }

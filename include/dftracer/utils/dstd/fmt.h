@@ -59,6 +59,23 @@ struct Spec {
     constexpr bool plain() const { return type == 0 && width == 0; }
 };
 
+/// Reads the digits at `i` into `out`. False when there are none or the value
+/// is above `max`.
+constexpr bool parse_digits(StringView s, std::size_t& i, unsigned max,
+                            unsigned& out) {
+    const std::size_t n = s.size();
+    unsigned value = 0;
+    std::size_t digits = 0;
+    while (i < n && is_ascii_digit(s[i])) {
+        value = value * 10 + static_cast<unsigned>(s[i] - '0');
+        if (value > max) return false;
+        ++digits;
+        ++i;
+    }
+    out = value;
+    return digits != 0;
+}
+
 /// Parses the text between `{:` and `}`.
 constexpr bool parse_spec(StringView s, Spec& out) {
     const std::size_t n = s.size();
@@ -67,14 +84,7 @@ constexpr bool parse_spec(StringView s, Spec& out) {
     if (i < n && s[i] == '0') {
         ++i;
         unsigned width = 0;
-        std::size_t digits = 0;
-        while (i < n && is_ascii_digit(s[i])) {
-            width = width * 10 + static_cast<unsigned>(s[i] - '0');
-            if (width > 255) return false;
-            ++digits;
-            ++i;
-        }
-        if (digits == 0) return false;
+        if (!parse_digits(s, i, 255, width)) return false;
         r.width = static_cast<std::uint8_t>(width);
     } else if (i < n && is_ascii_digit(s[i])) {
         return false;
@@ -83,14 +93,7 @@ constexpr bool parse_spec(StringView s, Spec& out) {
     if (i < n && s[i] == '.') {
         ++i;
         unsigned prec = 0;
-        std::size_t digits = 0;
-        while (i < n && is_ascii_digit(s[i])) {
-            prec = prec * 10 + static_cast<unsigned>(s[i] - '0');
-            if (prec > 99) return false;
-            ++digits;
-            ++i;
-        }
-        if (digits == 0) return false;
+        if (!parse_digits(s, i, 99, prec)) return false;
         r.prec = static_cast<std::uint8_t>(prec);
         has_prec = true;
     }

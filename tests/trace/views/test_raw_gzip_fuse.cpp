@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -95,6 +96,75 @@ bool rows_equal(const dftracer::utils::dataframe::DataFrame& a,
     return sorted_row_keys(a, names) == sorted_row_keys(b, names);
 }
 
+dstd::Result<trace::index::gzip::GzipBuildArtifacts> run_gzip_build(
+    dstd::CStringView gz, IndexFoldDriver& driver, dstd::StringView name) {
+    dstd::Optional<dstd::Result<trace::index::gzip::GzipBuildArtifacts>> built;
+    dftu_utils_test::run_coro(
+        [&](coro::Scope& scope) -> dftracer::utils::coro::CoroTask<void> {
+            dftracer::utils::trace::index::gzip::CheckpointIndexer::VisitorList
+                vl;
+            vl.emplace_back(driver);
+            built = co_await trace::index::gzip::build_gzip_index_artifacts(
+                gz,
+                dftracer::utils::trace::index::gzip::CheckpointIndexer::
+                    DEFAULT_CHECKPOINT_SIZE,
+                vl, &scope);
+        },
+        name);
+    return std::move(*built);
+}
+
+trace::index::gzip::GzipBuildArtifacts drive_gzip_build(dstd::CStringView gz,
+                                                        IndexFoldDriver& driver,
+                                                        dstd::StringView name) {
+    auto built = run_gzip_build(gz, driver, name);
+    REQUIRE(built.has_value());
+    driver.seal();
+    return std::move(*built);
+}
+
+// The row count per category of `gz` through the index at `idx`, filtered by
+// `filter`.
+dataframe::DataFrame count_by_cat(dstd::CStringView gz, dstd::StringView idx,
+                                  dstd::StringView filter) {
+    return dftu_utils_test::ok(
+        View::from_file(dstd::String(gz), dstd::String(idx))
+            .duql(filter)
+            .group_by({GroupKey::cat()})
+            .agg({{AggOp::Count, "", "n"}})
+            .collect()
+            .get());
+}
+
+dstd::Vector<dstd::String> bootstrap_lines(dstd::CStringView gz,
+                                           dstd::String idx) {
+    StringSink boot;
+    dftu_utils_test::ok(
+        View::from_file(dstd::String(gz), idx).sink_json(boot).get());
+    return boot.lines();
+}
+
+dstd::String build_reference_index(TestEnvironment& env, dstd::CStringView gz,
+                                   dstd::StringView dir) {
+    dstd::String idx = dstd::String(
+        determine_index_path(gz, env.dir() + "/" + dstd::String(dir)));
+    StringSink s;
+    dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
+                            .sink_json(s)
+                            .get());
+    return idx;
+}
+
+dstd::Vector<dstd::String> bootstrap_lines_of(TestEnvironment& env,
+                                              dstd::CStringView pfw) {
+    dstd::String gz = dstd::String(pfw) + ".gz";
+    dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, 600);
+    dstd::fs::remove(pfw).discard();
+    dstd::String idx =
+        dstd::String(determine_index_path(gz, env.dir() + "/ei"));
+    return bootstrap_lines(gz, idx);
+}
+
 }  // namespace
 
 TEST_SUITE("RawGzipFuse") {
@@ -111,15 +181,7 @@ TEST_SUITE("RawGzipFuse") {
 
         // Reference: build the index eagerly, aggregate through the normal
         // fused scan.
-        dstd::String ref_idx =
-            dstd::String(determine_index_path(gz, env.dir() + "/refi"));
-        {
-            StringSink s;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(ref_idx))
-                    .sink_json(s)
-                    .get());
-        }
+        const dstd::String ref_idx = build_reference_index(env, gz, "refi");
         gmoracle::GroupMap ref;
         {
             ViewPlan rp = count_plan(gz, ref_idx);
@@ -153,24 +215,8 @@ TEST_SUITE("RawGzipFuse") {
                                dstd::String(dstd::StringView(gz)),
                                dstd::String(dstd::StringView(idx)));
 
-        trace::index::gzip::GzipBuildArtifacts arts;
-        dftu_utils_test::run_coro(
-            [&](coro::Scope& scope) -> dftracer::utils::coro::CoroTask<void> {
-                dftracer::utils::trace::index::gzip::CheckpointIndexer::
-                    VisitorList vl;
-                vl.emplace_back(driver);
-                auto a =
-                    co_await trace::index::gzip::build_gzip_index_artifacts(
-                        gz,
-                        dftracer::utils::trace::index::gzip::CheckpointIndexer::
-                            DEFAULT_CHECKPOINT_SIZE,
-                        vl, &scope);
-                REQUIRE(a.has_value());
-                arts = std::move(*a);
-                co_return;
-            },
-            "raw-gzip-fuse");
-        driver.seal();
+        trace::index::gzip::GzipBuildArtifacts arts =
+            drive_gzip_build(gz, driver, "raw-gzip-fuse");
 
         // Persist the index this one pass produced.
         {
@@ -222,15 +268,7 @@ TEST_SUITE("RawGzipFuse") {
         REQUIRE(env.is_valid());
         dstd::String gz = create_meta_trace(env);
 
-        dstd::String ref_idx =
-            dstd::String(determine_index_path(gz, env.dir() + "/ri"));
-        {
-            StringSink s;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(ref_idx))
-                    .sink_json(s)
-                    .get());
-        }
+        const dstd::String ref_idx = build_reference_index(env, gz, "ri");
         auto ref = dftu_utils_test::ok(
             View::from_file(dstd::String(gz), dstd::String(ref_idx))
                 .group_by({GroupKey::cat()})
@@ -319,17 +357,7 @@ TEST_SUITE("RawGzipFuse") {
                     << (100 + i) << R"(,"dur":2,"args":{"fhash":"fh1"}})"
                     << "\n";
         }
-        dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, 600);
-        dstd::fs::remove(pfw).discard();
-
-        dstd::String idx =
-            dstd::String(determine_index_path(gz, env.dir() + "/ei"));
-        StringSink boot;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
-                                .sink_json(boot)
-                                .get());
-        const auto lines = boot.lines();
+        const auto lines = bootstrap_lines_of(env, pfw);
         CHECK(lines.size() == 5);
         CHECK(count_containing(lines, R"("ph":4)") == 0);
     }
@@ -358,17 +386,7 @@ TEST_SUITE("RawGzipFuse") {
                 << R"({"ph":1,"name":"d","cat":"P","pid":1,"tid":1,"ts":130,"dur":5,"args":{"n":123456789012345678901234567890}})"
                 << "\n";
         }
-        dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip_multimember(pfw, gz, 600);
-        dstd::fs::remove(pfw).discard();
-
-        dstd::String idx =
-            dstd::String(determine_index_path(gz, env.dir() + "/ei"));
-        StringSink boot;
-        dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
-                                .sink_json(boot)
-                                .get());
-        const auto lines = boot.lines();
+        const auto lines = bootstrap_lines_of(env, pfw);
         CHECK(lines.size() == 4);
         CHECK(count_containing(lines, R"("ph":4)") == 0);
         CHECK(count_containing(lines, R"("name":"b\q")") == 1);
@@ -383,34 +401,14 @@ TEST_SUITE("RawGzipFuse") {
         REQUIRE(env.is_valid());
         dstd::String gz = create_meta_trace(env);  // cats POSIX + STDIO
 
-        dstd::String ref_idx =
-            dstd::String(determine_index_path(gz, env.dir() + "/fr"));
-        {
-            StringSink s;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(ref_idx))
-                    .sink_json(s)
-                    .get());
-        }
-        auto ref = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(ref_idx))
-                .duql(R"(cat == "POSIX")")
-                .group_by({GroupKey::cat()})
-                .agg({{AggOp::Count, "", "n"}})
-                .collect()
-                .get());
+        const dstd::String ref_idx = build_reference_index(env, gz, "fr");
+        auto ref = count_by_cat(gz, ref_idx, R"(cat == "POSIX")");
         REQUIRE(ref.num_rows() == 1);  // only POSIX
 
         dstd::String fresh =
             dstd::String(determine_index_path(gz, env.dir() + "/ff"));
         REQUIRE_FALSE(dstd::fs::exists(fresh).value());
-        auto got = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(fresh))
-                .duql(R"(cat == "POSIX")")
-                .group_by({GroupKey::cat()})
-                .agg({{AggOp::Count, "", "n"}})
-                .collect()
-                .get());
+        auto got = count_by_cat(gz, fresh, R"(cat == "POSIX")");
         CHECK(got.num_rows() == ref.num_rows());  // filter applied: 1 group
         CHECK(rows_equal(got, ref));              // same counts
 
@@ -428,32 +426,12 @@ TEST_SUITE("RawGzipFuse") {
         dstd::String gz =
             create_meta_trace(env);  // data events carry fhash=fh1
 
-        dstd::String ref_idx =
-            dstd::String(determine_index_path(gz, env.dir() + "/nr"));
-        {
-            StringSink s;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(ref_idx))
-                    .sink_json(s)
-                    .get());
-        }
-        auto ref = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(ref_idx))
-                .duql(R"(fhash == "fh1")")
-                .group_by({GroupKey::cat()})
-                .agg({{AggOp::Count, "", "n"}})
-                .collect()
-                .get());
+        const dstd::String ref_idx = build_reference_index(env, gz, "nr");
+        auto ref = count_by_cat(gz, ref_idx, R"(fhash == "fh1")");
 
         dstd::String fresh =
             dstd::String(determine_index_path(gz, env.dir() + "/nf"));
-        auto got = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(fresh))
-                .duql(R"(fhash == "fh1")")
-                .group_by({GroupKey::cat()})
-                .agg({{AggOp::Count, "", "n"}})
-                .collect()
-                .get());
+        auto got = count_by_cat(gz, fresh, R"(fhash == "fh1")");
         CHECK(rows_equal(got, ref));  // correctly filtered via the fallback
     }
 }
@@ -557,21 +535,7 @@ dstd::Vector<dstd::String> record_index_pass(dstd::CStringView gz,
                            dstd::String(dstd::StringView(idx)));
     dftracer::utils::trace::index::build::ParseGate gate(nullptr, workers);
     if (workers > 1) driver.set_parse_gate(gate);
-    dftu_utils_test::run_coro(
-        [&](coro::Scope& scope) -> dftracer::utils::coro::CoroTask<void> {
-            dftracer::utils::trace::index::gzip::CheckpointIndexer::VisitorList
-                vl;
-            vl.emplace_back(driver);
-            auto a = co_await trace::index::gzip::build_gzip_index_artifacts(
-                gz,
-                dftracer::utils::trace::index::gzip::CheckpointIndexer::
-                    DEFAULT_CHECKPOINT_SIZE,
-                vl, &scope);
-            REQUIRE(a.has_value());
-            co_return;
-        },
-        "parse-ahead");
-    driver.seal();
+    drive_gzip_build(gz, driver, "parse-ahead");
     return rec.log;
 }
 
@@ -628,22 +592,9 @@ TEST_CASE("a fold whose step fails ends the index pass with its error") {
                            dstd::String(dstd::StringView(env.dir() + "/idx")));
     dftracer::utils::trace::index::build::ParseGate gate(nullptr, 8);
     driver.set_parse_gate(gate);
-    bool failed = false;
-    dftu_utils_test::run_coro(
-        [&](coro::Scope& scope) -> dftracer::utils::coro::CoroTask<void> {
-            dftracer::utils::trace::index::gzip::CheckpointIndexer::VisitorList
-                vl;
-            vl.emplace_back(driver);
-            auto built =
-                co_await trace::index::gzip::build_gzip_index_artifacts(
-                    gz,
-                    dftracer::utils::trace::index::gzip::CheckpointIndexer::
-                        DEFAULT_CHECKPOINT_SIZE,
-                    vl, &scope);
-            failed =
-                !built.has_value() && built.error().message() == "bad batch";
-        },
-        "fold-fails");
+    const auto built = run_gzip_build(gz, driver, "fold-fails");
+    const bool failed =
+        !built.has_value() && built.error().message() == "bad batch";
     CHECK(failed);
     CHECK(failing.batches == 12);
 }

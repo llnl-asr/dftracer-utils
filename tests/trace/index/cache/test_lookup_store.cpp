@@ -87,6 +87,33 @@ std::uint64_t entry_bytes(std::size_t value_size) {
     return 9 + value_size + 9 + 16;
 }
 
+struct BudgetedStore {
+    dstd::SharedPtr<trace::index::cache::CacheStore> db;
+    dstd::String value;
+};
+
+BudgetedStore store_with_two_sides(TestEnvironment& env) {
+    BudgetedStore b{store_in(env), dstd::String(1000, 'v')};
+    REQUIRE(b.db);
+    ::setenv("DFTRACER_UTILS_CACHE_MAX_BYTES",
+             dstd::to_string(2 * entry_bytes(b.value.size())).c_str(), 1);
+    dftu_utils_test::ok(trace::index::cache::persist_lookup(*b.db, 1, b.value));
+    tick();
+    dftu_utils_test::ok(trace::index::cache::persist_lookup(*b.db, 2, b.value));
+    tick();
+    return b;
+}
+
+void expect_sides_kept(trace::index::cache::CacheStore& db, bool first,
+                       bool second, bool third) {
+    CHECK(dftu_utils_test::ok(trace::index::cache::lookup_exists(db, 1)) ==
+          first);
+    CHECK(dftu_utils_test::ok(trace::index::cache::lookup_exists(db, 2)) ==
+          second);
+    CHECK(dftu_utils_test::ok(trace::index::cache::lookup_exists(db, 3)) ==
+          third);
+}
+
 }  // namespace
 
 TEST_SUITE("LookupStore") {
@@ -133,44 +160,24 @@ TEST_SUITE("LookupStore") {
 
     TEST_CASE("the store evicts the least recently used side") {
         TestEnvironment env(200);
-        auto db = store_in(env);
-        REQUIRE(db);
-        const dstd::String value(1000, 'v');
-        ::setenv("DFTRACER_UTILS_CACHE_MAX_BYTES",
-                 dstd::to_string(2 * entry_bytes(value.size())).c_str(), 1);
-        dftu_utils_test::ok(trace::index::cache::persist_lookup(*db, 1, value));
-        tick();
-        dftu_utils_test::ok(trace::index::cache::persist_lookup(*db, 2, value));
-        tick();
+        const auto [db_owner, value] = store_with_two_sides(env);
+        auto* db = db_owner.get();
         CHECK(dftu_utils_test::ok(trace::index::cache::read_lookup(*db, 1)) ==
               dstd::String(dstd::StringView(value)));
         tick();
         dftu_utils_test::ok(trace::index::cache::persist_lookup(*db, 3, value));
         ::unsetenv("DFTRACER_UTILS_CACHE_MAX_BYTES");
-        CHECK(dftu_utils_test::ok(trace::index::cache::lookup_exists(*db, 1)));
-        CHECK_FALSE(
-            dftu_utils_test::ok(trace::index::cache::lookup_exists(*db, 2)));
-        CHECK(dftu_utils_test::ok(trace::index::cache::lookup_exists(*db, 3)));
+        expect_sides_kept(*db, true, false, true);
     }
 
     TEST_CASE("without a read the oldest side goes first") {
         TestEnvironment env(200);
-        auto db = store_in(env);
-        REQUIRE(db);
-        const dstd::String value(1000, 'v');
-        ::setenv("DFTRACER_UTILS_CACHE_MAX_BYTES",
-                 dstd::to_string(2 * entry_bytes(value.size())).c_str(), 1);
-        dftu_utils_test::ok(trace::index::cache::persist_lookup(*db, 1, value));
-        tick();
-        dftu_utils_test::ok(trace::index::cache::persist_lookup(*db, 2, value));
-        tick();
+        const auto [db_owner, value] = store_with_two_sides(env);
+        auto* db = db_owner.get();
         CHECK(dftu_utils_test::ok(trace::index::cache::lookup_exists(*db, 1)));
         dftu_utils_test::ok(trace::index::cache::persist_lookup(*db, 3, value));
         ::unsetenv("DFTRACER_UTILS_CACHE_MAX_BYTES");
-        CHECK_FALSE(
-            dftu_utils_test::ok(trace::index::cache::lookup_exists(*db, 1)));
-        CHECK(dftu_utils_test::ok(trace::index::cache::lookup_exists(*db, 2)));
-        CHECK(dftu_utils_test::ok(trace::index::cache::lookup_exists(*db, 3)));
+        expect_sides_kept(*db, false, true, true);
     }
 
     TEST_CASE("a side larger than the whole budget is not kept") {
@@ -239,9 +246,7 @@ TEST_SUITE("LookupStore") {
         const dstd::String gz = lookup_trace(env);
         const dstd::String q = lookup_query();
         for (int query = 0; query < 20; ++query) {
-            const View v = View::from_file(
-                dstd::String(gz),
-                dstd::String(dstd::String(determine_index_path(gz, ""))));
+            const View v = view_of(gz);
             const auto g = run(v.duql(q).lazy().collect());
             CHECK(g.num_rows() == 4);
         }

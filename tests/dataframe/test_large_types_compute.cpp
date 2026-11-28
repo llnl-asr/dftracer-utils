@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
+#include <dataframe/group_key_cases.h>
+#include <dataframe/series_bit.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -52,26 +54,20 @@ TEST_SUITE("dataframe_large_types_compute") {
         REQUIRE(eq.length() == 4);
         const std::uint8_t* bits = eq.data<std::uint8_t>();
         REQUIRE(bits != nullptr);
-        auto bit = [&](std::int64_t i) {
-            return ((bits[i >> 3] >> (i & 7)) & 1) != 0;
-        };
-        CHECK(bit(0) == true);
-        CHECK(bit(1) == false);
-        CHECK(bit(2) == true);
-        CHECK(bit(3) == false);
+        CHECK(bit(eq, 0) == true);
+        CHECK(bit(eq, 1) == false);
+        CHECK(bit(eq, 2) == true);
+        CHECK(bit(eq, 3) == false);
 
         dftu_series* ne = dftu_series_logical_not(eq.handle());
         REQUIRE(ne != nullptr);
         Series neq{ne};
         const std::uint8_t* nbits = neq.data<std::uint8_t>();
         REQUIRE(nbits != nullptr);
-        auto nbit = [&](std::int64_t i) {
-            return ((nbits[i >> 3] >> (i & 7)) & 1) != 0;
-        };
-        CHECK(nbit(0) == false);
-        CHECK(nbit(1) == true);
-        CHECK(nbit(2) == false);
-        CHECK(nbit(3) == true);
+        CHECK(bit(neq, 0) == false);
+        CHECK(bit(neq, 1) == true);
+        CHECK(bit(neq, 2) == false);
+        CHECK(bit(neq, 3) == true);
     }
 
     TEST_CASE(
@@ -84,12 +80,9 @@ TEST_SUITE("dataframe_large_types_compute") {
         REQUIRE(mask.length() == 3);
         const std::uint8_t* bits = mask.data<std::uint8_t>();
         REQUIRE(bits != nullptr);
-        auto bit = [&](std::int64_t i) {
-            return ((bits[i >> 3] >> (i & 7)) & 1) != 0;
-        };
-        CHECK(bit(0) == true);
-        CHECK(bit(1) == false);
-        CHECK(bit(2) == true);
+        CHECK(bit(mask, 0) == true);
+        CHECK(bit(mask, 1) == false);
+        CHECK(bit(mask, 2) == true);
     }
 
     TEST_CASE("LargeString: normalize, translate and wrap run on the column") {
@@ -127,13 +120,10 @@ TEST_SUITE("dataframe_large_types_compute") {
         REQUIRE(mask.length() == 4);
         const std::uint8_t* bits = mask.data<std::uint8_t>();
         REQUIRE(bits != nullptr);
-        auto bit = [&](std::int64_t i) {
-            return ((bits[i >> 3] >> (i & 7)) & 1) != 0;
-        };
-        CHECK(bit(0) == false);
-        CHECK(bit(1) == true);
-        CHECK(bit(2) == false);
-        CHECK(bit(3) == true);
+        CHECK(bit(mask, 0) == false);
+        CHECK(bit(mask, 1) == true);
+        CHECK(bit(mask, 2) == false);
+        CHECK(bit(mask, 3) == true);
     }
 
     TEST_CASE(
@@ -154,28 +144,7 @@ TEST_SUITE("dataframe_large_types_compute") {
 
     TEST_CASE("LargeString: dftu_series_group_by groups correctly") {
         Series keys = make_large_utf8({"x", "y", "x", "z", "y", "x"});
-        dstd::Vector<std::int64_t> ones(6, 1);
-        Series values = Series::flat_i64(ones.data(), 6);
-        REQUIRE(keys.valid());
-        REQUIRE(values.valid());
-
-        dftu_series* out_keys = nullptr;
-        dftu_series* out_values[5] = {};
-        std::int32_t n =
-            dftu_series_group_by(keys.handle(), values.handle(),
-                                 DFTU_REDUCE_COUNT, &out_keys, out_values, 5);
-        REQUIRE(n == 1);
-        REQUIRE(out_keys != nullptr);
-        CHECK(dftu_series_length(out_keys) == 3);  // x, y, z
-        Series counts{out_values[0]};
-        REQUIRE(counts.valid());
-        REQUIRE(counts.length() == 3);
-        const std::int64_t* c = counts.data<std::int64_t>();
-        REQUIRE(c != nullptr);
-        CHECK(c[0] == 3);  // x first-seen
-        CHECK(c[1] == 2);  // y
-        CHECK(c[2] == 1);  // z
-        dftu_series_free(out_keys);
+        check_abi_group_counts(keys, {3, 2, 1});
     }
 
     TEST_CASE(
@@ -268,32 +237,12 @@ TEST_SUITE("dataframe_large_types_compute") {
         "DataFrame::group_by groups a LargeString key by exact value, "
         "keeping the wide-offset layout") {
         Series keys = make_large_utf8({"x", "y", "x", "z", "y", "x"});
-        dstd::Vector<std::int64_t> ones(6, 1);
-        Series values = Series::flat_i64(ones.data(), 6);
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"k", "v"});
-        df.columns.push_back(keys.share());
-        df.columns.push_back(values.share());
-        DataFrame grouped = dftu_utils_test::ok(df.group_by(
-            "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
-                     {GroupAgg{Agg::Count, "v", "n"}})));
-        REQUIRE(grouped.num_rows() == 3);
+        DataFrame grouped = count_by_key(keys, 3);
         Series gk = grouped.column("k");
         REQUIRE(gk.type() == TypeId::LargeString);
         CHECK(is_wide_offset_type(gk.type()));
-        const std::int64_t* n = grouped.column("n").data<std::int64_t>();
-        REQUIRE(n != nullptr);
-        for (std::int64_t r = 0; r < 3; ++r) {
-            const dstd::String key(gk.string_at(r));
-            if (key == "x")
-                CHECK(n[r] == 3);
-            else if (key == "y")
-                CHECK(n[r] == 2);
-            else if (key == "z")
-                CHECK(n[r] == 1);
-            else
-                FAIL("unexpected LargeString group key: " << key);
-        }
+        check_text_group_counts(grouped, "LargeString",
+                                {{"x", 3}, {"y", 2}, {"z", 1}});
     }
 
     TEST_CASE(
@@ -301,44 +250,14 @@ TEST_SUITE("dataframe_large_types_compute") {
         "AggStates and survive a spill round trip") {
         Series k1 = make_large_utf8({"x", "y", "x"});
         Series k2 = make_large_utf8({"z", "y", "x"});
-        dstd::Vector<std::int64_t> ones3(3, 1);
-        Series v1 = Series::flat_i64(ones3.data(), 3);
-        Series v2 = Series::flat_i64(ones3.data(), 3);
-
-        AggStatePtr st1 = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}});
-        dftu_utils_test::ok(
-            dataframe::agg_accumulate(*st1, dstd::Vector<const Series*>{&k1},
-                                      dstd::Vector<const Series*>{&v1}));
-        AggStatePtr st2 = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}});
-        dftu_utils_test::ok(
-            dataframe::agg_accumulate(*st2, dstd::Vector<const Series*>{&k2},
-                                      dstd::Vector<const Series*>{&v2}));
-        dataframe::agg_merge(*st1, *st2);
-        REQUIRE(dataframe::agg_group_count(*st1) == 3);
+        AggStatePtr st1 = merged_count_state(k1, k2, 3);
 
         // Round-trip the merged partial through the spill blob before
         // finalizing, exercising the same path agg/serialize.cpp writes.
-        const dstd::String blob = dataframe::agg_serialize(*st1);
-        AggStatePtr back =
-            dftu_utils_test::ok(dataframe::agg_deserialize(blob));
-        REQUIRE(dataframe::agg_group_count(*back) == 3);
-
-        DataFrame out = dataframe::agg_finalize(*back, "k");
-        REQUIRE(out.num_rows() == 3);
+        AggStatePtr back = spill_round_trip(*st1, 3);
+        DataFrame out = finalized_counts(*back, 3);
         CHECK(out.column("k").type() == TypeId::LargeString);
-        const std::int64_t* n = out.column("n").data<std::int64_t>();
-        for (std::int64_t g = 0; g < dataframe::agg_group_count(*st1); ++g) {
-            const dstd::Vector<dstd::String> key =
-                dataframe::agg_group_key(*st1, g);
-            REQUIRE(key.size() == 1);
-            if (key[0] == "x")
-                CHECK(n[g] == 3);
-            else if (key[0] == "y")
-                CHECK(n[g] == 2);
-            else if (key[0] == "z")
-                CHECK(n[g] == 1);
-            else
-                FAIL("unexpected LargeString group key: " << key[0]);
-        }
+        check_state_key_counts(out, *st1, "LargeString",
+                               {{"x", 3}, {"y", 2}, {"z", 1}});
     }
 }

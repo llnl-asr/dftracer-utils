@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <comm/support.h>
+#include <coro/drive.h>
 #include <dftracer/utils/comm/group.h>
 #include <dftracer/utils/comm/op.h>
 #include <dftracer/utils/coro/detail/coro.h>
@@ -21,21 +22,8 @@ using namespace dftracer::utils;
 
 namespace {
 
-comm::Communicator make_communicator(std::uint32_t ranks,
-                                     coro::Executor& exec) {
-    auto started = comm::Communicator::start_local(ranks, exec);
-    REQUIRE(started.has_value());
-    return std::move(*started);
-}
-
-/// The frame a test drives by hand: awaiting the task is the only thing that
-/// keeps it alive, so the driver releases its handle once it is set up.
-coro::detail::Coro drive(coro::CoroTask<void> task, std::atomic<bool>& done,
-                         dstd::Optional<dstd::Error>& error) {
-    auto settled = co_await coro::settle(std::move(task));
-    error = std::move(settled.error);
-    done.store(true, std::memory_order_release);
-}
+using dftu_comm_test::make_communicator;
+using dftu_coro_test::drive;
 
 /// Waits on @p op and sets @p parked once the wait has suspended, so a stop
 /// sent after the flag finds the call parked. A stop that comes before the
@@ -53,6 +41,17 @@ struct ParkedWait {
         return suspended;
     }
     dstd::Result<void> await_resume() { return op.await_resume(); }
+};
+
+/// Two ranks on an executor that only queues, and what a barrier that parks on
+/// it leaves for the test to look at.
+struct ParkedPair {
+    dftu_comm_test::QueueExecutor exec;
+    comm::Communicator communicator = make_communicator(2, exec);
+    comm::Group world0 = communicator.world(0);
+    comm::Group world1 = communicator.world(1);
+    dstd::Optional<comm::Op<void>> parked;
+    std::atomic<bool> registered{false};
 };
 
 }  // namespace
@@ -87,13 +86,10 @@ TEST_SUITE("CommOp") {
     }
 
     TEST_CASE("a call awaited by both ranks ends once for both") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::World world(2);
+        auto errors =
+            world.run([](comm::Group group,
+                         std::uint32_t) -> coro::CoroTask<dstd::Result<void>> {
                 comm::Op<void> call = group.barrier();
                 auto awaited = co_await call;
                 if (!awaited) co_return std::move(awaited).error();
@@ -165,13 +161,10 @@ TEST_SUITE("CommOp") {
     }
 
     TEST_CASE("canceling a call that already ended keeps its outcome") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::World world(2);
+        auto errors = world.run(
+            [](comm::Group group,
+               std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
                 comm::Op<void> call = group.barrier();
                 auto first = co_await call;
                 if (!first) co_return std::move(first).error();
@@ -185,13 +178,8 @@ TEST_SUITE("CommOp") {
     }
 
     TEST_CASE("a cancel of the waiting task wakes it and aborts the group") {
-        dftu_comm_test::QueueExecutor exec;
-        comm::Communicator communicator = make_communicator(2, exec);
-        comm::Group world0 = communicator.world(0);
-        comm::Group world1 = communicator.world(1);
-
-        dstd::Optional<comm::Op<void>> parked;
-        std::atomic<bool> registered{false};
+        ParkedPair pair;
+        auto& [exec, communicator, world0, world1, parked, registered] = pair;
         std::atomic<bool> resumed{false};
         dstd::Optional<dstd::Error> woke_with;
 
@@ -232,13 +220,8 @@ TEST_SUITE("CommOp") {
     }
 
     TEST_CASE("a woken task that holds no wait never resumes") {
-        dftu_comm_test::QueueExecutor exec;
-        comm::Communicator communicator = make_communicator(2, exec);
-        comm::Group world0 = communicator.world(0);
-        comm::Group world1 = communicator.world(1);
-
-        dstd::Optional<comm::Op<void>> parked;
-        std::atomic<bool> registered{false};
+        ParkedPair pair;
+        auto& [exec, communicator, world0, world1, parked, registered] = pair;
         std::atomic<bool> body_end{false};
         std::atomic<bool> driver_done{false};
         dstd::Optional<dstd::Error> driver_error;

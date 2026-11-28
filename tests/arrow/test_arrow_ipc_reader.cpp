@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <arrow/arrow_helpers.h>
 #include <dftracer/utils/arrow/arrow.h>
 #include <dftracer/utils/arrow/batch.h>
 #include <dftracer/utils/arrow/internal.h>
@@ -29,67 +30,63 @@ using namespace dftracer::utils::dataframe;
 
 namespace {
 
-DataFrame sample_frame(std::int64_t rows) {
-    dstd::Vector<std::int64_t> a;
-    dstd::Vector<double> b;
-    for (std::int64_t i = 0; i < rows; ++i) {
-        a.push_back(i);
-        b.push_back(static_cast<double>(i) * 0.5);
-    }
-    DataFrame frame;
-    frame.names.push_back(dstd::SharedString{"a"});
-    frame.names.push_back(dstd::SharedString{"b"});
-    frame.columns.push_back(Series::flat_i64(a.data(), rows));
-    frame.columns.push_back(Series::flat_f64(b.data(), rows));
-    return frame;
+using test_types::frame_of;
+using test_types::sample_frame;
+using test_types::temp_path;
+using test_types::write_ipc_file;
+
+LazyFrame scan_files(dstd::Span<const dstd::Path> paths) {
+    auto lazy = scan_ipc(paths);
+    REQUIRE(lazy.has_value());
+    return std::move(*lazy);
 }
 
-dstd::Path temp_path(const dstd::StringView name) { return dstd::Path{name}; }
+dstd::Result<DataFrame> collect_files(dstd::Span<const dstd::Path> paths) {
+    return default_runtime().block_on(scan_files(paths).collect());
+}
+
+/// Only column `a` of every file, collected.
+dstd::Result<DataFrame> collect_a(dstd::Span<const dstd::Path> paths) {
+    dstd::Vector<dstd::String> projection;
+    projection.push_back(dstd::String("a"));
+    auto collected = default_runtime().block_on(
+        scan_files(paths).select(projection).collect());
+    REQUIRE(collected.has_value());
+    return collected;
+}
 
 /// Three files of two record batches each, returns their paths.
 dstd::Vector<dstd::Path> write_files() {
     dstd::Vector<dstd::Path> paths;
     const char* names[] = {"ipc_scan_0.arrow", "ipc_scan_1.arrow",
                            "ipc_scan_2.arrow"};
-    for (const char* name : names) {
-        dstd::Path path = temp_path(dstd::StringView(name));
-        auto writer = Writer::open(path);
-        REQUIRE(writer.has_value());
-        REQUIRE(writer->write(sample_frame(3)));
-        REQUIRE(writer->write(sample_frame(2)));
-        REQUIRE(writer->finish());
-        paths.push_back(path);
-    }
+    for (const char* name : names)
+        paths.push_back(
+            write_ipc_file(name, {sample_frame(3), sample_frame(2)}));
     return paths;
 }
 
-/// Four files of three record batches of two rows; row `i` of batch `b` of file
-/// `f` holds `f * 100 + b * 10 + i` in column `a`.
+/// Row `i` of batch `b` of file `f` holds `f * 100 + b * 10 + i` in column `a`.
+DataFrame ordered_batch(std::int64_t f, std::int64_t b) {
+    dstd::Vector<std::int64_t> a;
+    dstd::Vector<double> other;
+    for (std::int64_t i = 0; i < 2; ++i) {
+        a.push_back(f * 100 + b * 10 + i);
+        other.push_back(static_cast<double>(i));
+    }
+    return frame_of("a", Series::flat_i64(a.data(), 2), "b",
+                    Series::flat_f64(other.data(), 2));
+}
+
+/// Four files of three record batches of two rows.
 dstd::Vector<dstd::Path> write_ordered_files() {
     dstd::Vector<dstd::Path> paths;
     const char* names[] = {"ipc_order_0.arrow", "ipc_order_1.arrow",
                            "ipc_order_2.arrow", "ipc_order_3.arrow"};
-    for (std::int64_t f = 0; f < 4; ++f) {
-        dstd::Path path = temp_path(dstd::StringView(names[f]));
-        auto writer = Writer::open(path);
-        REQUIRE(writer.has_value());
-        for (std::int64_t b = 0; b < 3; ++b) {
-            dstd::Vector<std::int64_t> a;
-            dstd::Vector<double> other;
-            for (std::int64_t i = 0; i < 2; ++i) {
-                a.push_back(f * 100 + b * 10 + i);
-                other.push_back(static_cast<double>(i));
-            }
-            DataFrame frame;
-            frame.names.push_back(dstd::SharedString{"a"});
-            frame.names.push_back(dstd::SharedString{"b"});
-            frame.columns.push_back(Series::flat_i64(a.data(), 2));
-            frame.columns.push_back(Series::flat_f64(other.data(), 2));
-            REQUIRE(writer->write(frame));
-        }
-        REQUIRE(writer->finish());
-        paths.push_back(path);
-    }
+    for (std::int64_t f = 0; f < 4; ++f)
+        paths.push_back(write_ipc_file(
+            names[f],
+            {ordered_batch(f, 0), ordered_batch(f, 1), ordered_batch(f, 2)}));
     return paths;
 }
 
@@ -357,20 +354,13 @@ TEST_CASE("ipc: a bad batch in a later file fails the scan") {
     paths.push_back(bad);
 
     // Every footer is well formed, so the scan starts and fails on the decode.
-    auto lazy =
-        scan_ipc(dstd::Span<const dstd::Path>(paths.data(), paths.size()));
-    REQUIRE(lazy.has_value());
-    auto collected = default_runtime().block_on(lazy->collect());
+    auto collected = collect_files(paths);
     REQUIRE(!collected);
     CHECK(collected.error().is(dstd::Condition::Parse));
 }
 
 TEST_CASE("ipc: a typed frame round trips through a buffer") {
-    DataFrame frame = typed_frame();
-    Writer writer = Writer::to_buffer();
-    REQUIRE(writer.write(frame));
-    REQUIRE(writer.finish());
-    auto bytes = writer.take_bytes();
+    auto bytes = test_types::export_ipc(typed_frame());
 
     auto reader = Reader::from_bytes(
         dstd::Span<const std::uint8_t>(bytes.data(), bytes.size()));
@@ -385,13 +375,7 @@ TEST_CASE("ipc: a typed frame round trips through a buffer") {
 }
 
 TEST_CASE("ipc: a typed frame round trips through a file") {
-    dstd::Path path = temp_path(dstd::StringView("typed.arrow"));
-    {
-        auto writer = Writer::open(path);
-        REQUIRE(writer.has_value());
-        REQUIRE(writer->write(typed_frame()));
-        REQUIRE(writer->finish());
-    }
+    dstd::Path path = write_ipc_file("typed.arrow", {typed_frame()});
 
     auto reader = Reader::open(path);
     REQUIRE(reader.has_value());
@@ -403,15 +387,7 @@ TEST_CASE("ipc: a typed frame round trips through a file") {
 
 TEST_CASE("ipc: scan_ipc reads every file and honours a projection") {
     dstd::Vector<dstd::Path> paths = write_files();
-    auto lazy =
-        scan_ipc(dstd::Span<const dstd::Path>(paths.data(), paths.size()));
-    REQUIRE(lazy.has_value());
-
-    dstd::Vector<dstd::String> projection;
-    projection.push_back(dstd::String("a"));
-    auto collected =
-        default_runtime().block_on(lazy->select(projection).collect());
-    REQUIRE(collected.has_value());
+    auto collected = collect_a(paths);
     CHECK(collected->names.size() == 1);
     CHECK(dstd::StringView(collected->names[0].view()) == "a");
     CHECK(collected->num_rows() == 15);
@@ -419,15 +395,7 @@ TEST_CASE("ipc: scan_ipc reads every file and honours a projection") {
 
 TEST_CASE("ipc: scan_ipc gives every row in file order") {
     dstd::Vector<dstd::Path> paths = write_ordered_files();
-    auto lazy =
-        scan_ipc(dstd::Span<const dstd::Path>(paths.data(), paths.size()));
-    REQUIRE(lazy.has_value());
-
-    dstd::Vector<dstd::String> projection;
-    projection.push_back(dstd::String("a"));
-    auto collected =
-        default_runtime().block_on(lazy->select(projection).collect());
-    REQUIRE(collected.has_value());
+    auto collected = collect_a(paths);
     REQUIRE(collected->names.size() == 1);
     REQUIRE(collected->num_rows() == 24);
 
@@ -451,21 +419,10 @@ TEST_CASE("ipc: a read-ahead holds no more than the budget, or one big file") {
     dstd::Vector<dstd::Path> paths;
     const char* small_names[] = {"ipc_budget_0.arrow", "ipc_budget_1.arrow",
                                  "ipc_budget_2.arrow"};
-    for (const char* name : small_names) {
-        dstd::Path path = temp_path(dstd::StringView(name));
-        auto writer = Writer::open(path);
-        REQUIRE(writer.has_value());
-        REQUIRE(writer->write(sample_frame(2)));
-        REQUIRE(writer->finish());
-        paths.push_back(path);
-    }
-    dstd::Path big = temp_path(dstd::StringView("ipc_budget_big.arrow"));
-    {
-        auto writer = Writer::open(big);
-        REQUIRE(writer.has_value());
-        REQUIRE(writer->write(sample_frame(4000)));
-        REQUIRE(writer->finish());
-    }
+    for (const char* name : small_names)
+        paths.push_back(write_ipc_file(name, {sample_frame(2)}));
+    dstd::Path big =
+        write_ipc_file("ipc_budget_big.arrow", {sample_frame(4000)});
     paths.push_back(big);
 
     const std::uint64_t small = dstd::fs::file_size(paths[0].view()).value();
@@ -475,12 +432,10 @@ TEST_CASE("ipc: a read-ahead holds no more than the budget, or one big file") {
     // are done.
     const std::uint64_t budget = 3 * small;
 
-    auto lazy =
-        scan_ipc(dstd::Span<const dstd::Path>(paths.data(), paths.size()));
-    REQUIRE(lazy.has_value());
+    auto lazy = scan_files(paths);
     arrow::detail::reset_ipc_in_flight_bytes_for_test();
     auto collected =
-        default_runtime().block_on(lazy->memory_budget(budget).collect());
+        default_runtime().block_on(lazy.memory_budget(budget).collect());
     REQUIRE(collected.has_value());
     CHECK(collected->num_rows() == 3 * 2 + 4000);
 
@@ -493,24 +448,13 @@ TEST_CASE("ipc: a read-ahead holds no more than the budget, or one big file") {
 TEST_CASE("ipc: a file with other columns is an error") {
     dstd::Vector<dstd::Path> paths = write_files();
     {
-        dstd::Path path = temp_path(dstd::StringView("ipc_other.arrow"));
-        auto writer = Writer::open(path);
-        REQUIRE(writer.has_value());
         dstd::Vector<std::int64_t> c{1, 2};
-        DataFrame frame;
-        frame.names.push_back(dstd::SharedString{"a"});
-        frame.names.push_back(dstd::SharedString{"c"});
-        frame.columns.push_back(Series::flat_i64(c.data(), 2));
-        frame.columns.push_back(Series::flat_i64(c.data(), 2));
-        REQUIRE(writer->write(frame));
-        REQUIRE(writer->finish());
-        paths.push_back(path);
+        paths.push_back(write_ipc_file(
+            "ipc_other.arrow", {frame_of("a", Series::flat_i64(c.data(), 2),
+                                         "c", Series::flat_i64(c.data(), 2))}));
     }
 
-    auto lazy =
-        scan_ipc(dstd::Span<const dstd::Path>(paths.data(), paths.size()));
-    REQUIRE(lazy.has_value());
-    auto collected = default_runtime().block_on(lazy->collect());
+    auto collected = collect_files(paths);
     REQUIRE(!collected);
     CHECK(collected.error().is(dstd::Condition::InvalidArgument));
 }

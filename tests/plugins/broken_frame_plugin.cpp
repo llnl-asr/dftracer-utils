@@ -57,33 +57,40 @@ dftu_status bad_schema(dftu_ctx*, void*, const char* const** out_names,
     return DFTU_OK;
 }
 
-struct BadCursor {
+/* A cursor that gives one frame, then the end of the stream. */
+struct OnceCursor {
     int call = 0;
 };
 
-dftu_status bad_next(dftu_ctx*, void* self, std::int64_t,
-                     ::dftu_dataframe** out, dftu_task**) {
-    auto* cur = static_cast<BadCursor*>(self);
-    if (cur->call++ > 0) {
+/* The one frame holds the column `make` builds. */
+dftu_status frame_once(OnceCursor& cur, ::dftu_series* (*make)(),
+                       ::dftu_dataframe** out) {
+    if (cur.call++ > 0) {
         *out = nullptr;
         return DFTU_END;
     }
-    ::dftu_series* cols[1] = {broken_name_column()};
+    ::dftu_series* cols[1] = {make()};
     *out = ::dftu_dataframe_new(BAD_NAMES, cols, 1);
     return DFTU_OK;
 }
 
-void bad_cursor_destroy(void* self) { delete static_cast<BadCursor*>(self); }
+dftu_status bad_next(dftu_ctx*, void* self, std::int64_t,
+                     ::dftu_dataframe** out, dftu_task**) {
+    return frame_once(*static_cast<OnceCursor*>(self), broken_name_column, out);
+}
+
+void once_cursor_destroy(void* self) { delete static_cast<OnceCursor*>(self); }
 
 const ::dftu_cursor_vt BAD_CURSOR_VT = {.struct_size = sizeof(dftu_cursor_vt),
                                         .next = bad_next,
-                                        .destroy = bad_cursor_destroy};
+                                        .destroy = once_cursor_destroy};
 
-dftu_status bad_scan(dftu_ctx*, void*, const dftu_plugin_host*,
-                     const ::dftu_scan_request*, std::int32_t*,
-                     void** out_cursor_self, const ::dftu_cursor_vt** out_vt) {
-    *out_cursor_self = new BadCursor();
-    *out_vt = &BAD_CURSOR_VT;
+template <const ::dftu_cursor_vt* VT>
+dftu_status once_scan(dftu_ctx*, void*, const dftu_plugin_host*,
+                      const ::dftu_scan_request*, std::int32_t*,
+                      void** out_cursor_self, const ::dftu_cursor_vt** out_vt) {
+    *out_cursor_self = new OnceCursor();
+    *out_vt = VT;
     return DFTU_OK;
 }
 
@@ -91,7 +98,7 @@ void bad_source_destroy(void*) {}
 
 const ::dftu_source_vt BAD_SOURCE_VT = {.struct_size = sizeof(dftu_source_vt),
                                         .schema = bad_schema,
-                                        .scan = bad_scan,
+                                        .scan = once_scan<&BAD_CURSOR_VT>,
                                         .destroy = bad_source_destroy};
 
 /* ---- broken_frame.bad_udf(x): one Int64 column per batch ---- */
@@ -138,39 +145,18 @@ const ::dftu_udf_desc BAD_UDF = {sizeof(dftu_udf_desc),
                                     nullptr);
 }
 
-struct GoodCursor {
-    int call = 0;
-};
-
 dftu_status good_next(dftu_ctx*, void* self, std::int64_t,
                       ::dftu_dataframe** out, dftu_task**) {
-    auto* cur = static_cast<GoodCursor*>(self);
-    if (cur->call++ > 0) {
-        *out = nullptr;
-        return DFTU_END;
-    }
-    ::dftu_series* cols[1] = {good_name_column()};
-    *out = ::dftu_dataframe_new(BAD_NAMES, cols, 1);
-    return DFTU_OK;
+    return frame_once(*static_cast<OnceCursor*>(self), good_name_column, out);
 }
-
-void good_cursor_destroy(void* self) { delete static_cast<GoodCursor*>(self); }
 
 const ::dftu_cursor_vt GOOD_CURSOR_VT = {.struct_size = sizeof(dftu_cursor_vt),
                                          .next = good_next,
-                                         .destroy = good_cursor_destroy};
-
-dftu_status good_scan(dftu_ctx*, void*, const dftu_plugin_host*,
-                      const ::dftu_scan_request*, std::int32_t*,
-                      void** out_cursor_self, const ::dftu_cursor_vt** out_vt) {
-    *out_cursor_self = new GoodCursor();
-    *out_vt = &GOOD_CURSOR_VT;
-    return DFTU_OK;
-}
+                                         .destroy = once_cursor_destroy};
 
 const ::dftu_source_vt GOOD_SOURCE_VT = {.struct_size = sizeof(dftu_source_vt),
                                          .schema = bad_schema,
-                                         .scan = good_scan,
+                                         .scan = once_scan<&GOOD_CURSOR_VT>,
                                          .destroy = bad_source_destroy};
 
 /* ---- broken_frame.bad_node: the broken frame behind a node cursor ---- */
@@ -188,21 +174,15 @@ dftu_status node_schema(dftu_ctx* ctx, void*, const ::dftu_schema*,
 }
 
 struct NodeCursor {
+    OnceCursor once;
     const ::dftu_cursor_vt* in_vt;
     void* in_self;
-    int call = 0;
 };
 
 dftu_status node_next(dftu_ctx*, void* self, std::int64_t,
                       ::dftu_dataframe** out, dftu_task**) {
-    auto* cur = static_cast<NodeCursor*>(self);
-    if (cur->call++ > 0) {
-        *out = nullptr;
-        return DFTU_END;
-    }
-    ::dftu_series* cols[1] = {broken_name_column()};
-    *out = ::dftu_dataframe_new(BAD_NAMES, cols, 1);
-    return DFTU_OK;
+    return frame_once(static_cast<NodeCursor*>(self)->once, broken_name_column,
+                      out);
 }
 
 void node_cursor_destroy(void* self) {
@@ -220,7 +200,7 @@ dftu_status node_open(dftu_ctx*, void*, const ::dftu_plugin_host*,
                       void* in_self, const ::dftu_cursor_vt* in_vt,
                       const ::dftu_op_arg*, std::uint64_t, void** out_self,
                       const ::dftu_cursor_vt** out_vt) {
-    *out_self = new NodeCursor{in_vt, in_self};
+    *out_self = new NodeCursor{{}, in_vt, in_self};
     *out_vt = &NODE_CURSOR_VT;
     return DFTU_OK;
 }
@@ -254,13 +234,13 @@ dftu_status format_chunks(dftu_ctx*, void*, std::uint64_t* count) {
     return DFTU_OK;
 }
 
-dftu_status format_scan(dftu_ctx*, void*, std::uint64_t,
-                        const ::dftu_plugin_host*, const ::dftu_scan_request*,
-                        std::int32_t*, void** out_cursor_self,
+dftu_status format_scan(dftu_ctx* ctx, void*, std::uint64_t,
+                        const ::dftu_plugin_host* host,
+                        const ::dftu_scan_request* req, std::int32_t* pushed,
+                        void** out_cursor_self,
                         const ::dftu_cursor_vt** out_vt) {
-    *out_cursor_self = new BadCursor();
-    *out_vt = &BAD_CURSOR_VT;
-    return DFTU_OK;
+    return once_scan<&BAD_CURSOR_VT>(ctx, nullptr, host, req, pushed,
+                                     out_cursor_self, out_vt);
 }
 
 const ::dftu_file_format_vt BAD_FORMAT_VT = {

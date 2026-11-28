@@ -4,7 +4,10 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/frame_values.h>
+#include <dataframe/nullable_strings.h>
 #include <dataframe/selection_over.h>
+#include <dataframe/string_view_put.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -35,8 +38,6 @@ namespace {
 using Row = dstd::Optional<dstd::String>;
 using Rows = dstd::Vector<Row>;
 
-constexpr std::int32_t INLINE_MAX = 12;
-
 struct Owner {
     dstd::Vector<std::uint8_t> views;
     dstd::Vector<dstd::String> blobs;
@@ -48,20 +49,6 @@ void on_release(void* ctx) {
     auto* o = static_cast<Owner*>(ctx);
     ++*o->released;
     dstd::Delete<Owner>{}(o);
-}
-
-void put_view(std::uint8_t* v, dstd::StringView s, std::int32_t index,
-              std::int32_t offset) {
-    const auto size = static_cast<std::int32_t>(s.size());
-    std::memset(v, 0, 16);
-    std::memcpy(v, &size, 4);
-    if (size <= INLINE_MAX) {
-        std::memcpy(v + 4, s.data(), s.size());
-    } else {
-        std::memcpy(v + 4, s.data(), 4);
-        std::memcpy(v + 8, &index, 4);
-        std::memcpy(v + 12, &offset, 4);
-    }
 }
 
 // Long values go to blob (i % 2), so two buffers are in use.
@@ -81,11 +68,11 @@ dstd::UniquePtr<Owner> build_owner(const Rows& rows, int* released) {
         const dstd::String& s = *rows[i];
         std::int32_t offset = 0;
         const std::int32_t index = static_cast<std::int32_t>(i % 2);
-        if (s.size() > static_cast<std::size_t>(INLINE_MAX)) {
+        if (s.size() > static_cast<std::size_t>(STRING_VIEW_INLINE_MAX)) {
             offset = static_cast<std::int32_t>(o->blobs[index].size());
             o->blobs[index] += s;
         }
-        put_view(o->views.data() + i * 16, s, index, offset);
+        put_string_view(o->views.data() + i * 16, s, index, offset);
     }
     if (!any_null) o->validity.clear();
     return o;
@@ -110,21 +97,6 @@ Series make_view(const Rows& rows, int* released) {
     Series s{make_raw(rows, released)};
     REQUIRE(s.valid());
     return s;
-}
-
-Series make_flat(const Rows& rows) {
-    dstd::Vector<dstd::StringView> v;
-    dstd::Vector<std::uint8_t> valid((rows.size() + 7) / 8, 0);
-    bool any_null = false;
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        v.emplace_back(rows[i] ? dstd::StringView(*rows[i])
-                               : dstd::StringView());
-        if (rows[i])
-            valid[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-        else
-            any_null = true;
-    }
-    return Series::strings(v, any_null ? valid.data() : nullptr);
 }
 
 Rows rows_of(const Series& s) {
@@ -156,6 +128,19 @@ const Rows SAMPLE = {Row("short"),
                      Row(""),
                      Row("zz another long value here"),
                      Row("apple")};
+
+// A String Dictionary column of five rows over `values`, row r holding the
+// value that `codes[r]` names.
+Series dictionary_of(const Series& values, const std::int32_t (&codes)[5]) {
+    auto* d = new dftu_series();
+    d->type = TypeId::String;
+    d->encoding = Encoding::Dictionary;
+    d->length = 5;
+    d->data = new_buffer(sizeof(codes));
+    std::memcpy(writable(d->data), codes, sizeof(codes));
+    d->set_child(dstd::make_shared<dftu_series>(*values.handle()));
+    return Series{d};
+}
 
 }  // namespace
 
@@ -215,7 +200,7 @@ TEST_SUITE("string view") {
         };
         const auto S = static_cast<dftu_dtype>(TypeId::String);
 
-        put_view(view, blob.substr(0, 20), 0, 0);
+        put_string_view(view, blob.substr(0, 20), 0, 0);
         CHECK(run(S, 1, 1, sizes) == dstd::Pair<bool, int>{true, 1});
         CHECK(run(static_cast<dftu_dtype>(TypeId::Int64), 1, 1, sizes) ==
               dstd::Pair<bool, int>{false, 1});
@@ -225,16 +210,16 @@ TEST_SUITE("string view") {
         CHECK(run(S, 1, 1, negative) == dstd::Pair<bool, int>{false, 1});
         CHECK(run(S, 1, 0, sizes) == dstd::Pair<bool, int>{false, 1});
 
-        put_view(view, blob.substr(0, 20), 2, 0);
+        put_string_view(view, blob.substr(0, 20), 2, 0);
         CHECK(run(S, 1, 1, sizes) == dstd::Pair<bool, int>{false, 1});
-        put_view(view, blob.substr(0, 20), -1, 0);
+        put_string_view(view, blob.substr(0, 20), -1, 0);
         CHECK(run(S, 1, 1, sizes) == dstd::Pair<bool, int>{false, 1});
-        put_view(view, blob.substr(0, 20), 0, 21);
+        put_string_view(view, blob.substr(0, 20), 0, 21);
         CHECK(run(S, 1, 1, sizes) == dstd::Pair<bool, int>{false, 1});
-        put_view(view, blob.substr(0, 20), 0, -1);
+        put_string_view(view, blob.substr(0, 20), 0, -1);
         CHECK(run(S, 1, 1, sizes) == dstd::Pair<bool, int>{false, 1});
         const std::int32_t negative_size = -5;
-        put_view(view, blob.substr(0, 20), 0, 0);
+        put_string_view(view, blob.substr(0, 20), 0, 0);
         std::memcpy(view, &negative_size, 4);
         CHECK(run(S, 1, 1, sizes) == dstd::Pair<bool, int>{false, 1});
     }
@@ -295,14 +280,7 @@ TEST_SUITE("string view") {
                              Row("pear")};
         Series base = make_view(values, &released);
         const std::int32_t codes[5] = {1, 0, 2, 1, 1};
-        auto* d = new dftu_series();
-        d->type = TypeId::String;
-        d->encoding = Encoding::Dictionary;
-        d->length = 5;
-        d->data = new_buffer(sizeof(codes));
-        std::memcpy(writable(d->data), codes, sizeof(codes));
-        d->set_child(dstd::make_shared<dftu_series>(*base.handle()));
-        Series dict{d};
+        Series dict = dictionary_of(base, codes);
         const Rows expected = {values[1], values[0], values[2], values[1],
                                values[1]};
         CHECK(rows_of(dict) == expected);
@@ -319,20 +297,13 @@ TEST_SUITE("string view") {
             Row("\xEF\xAC\x81sh and chips"), Row("bad \xFF byte")};
         const Series view = make_view(values, &released);
         const std::int32_t codes[5] = {2, 0, 1, 3, 0};
-        auto* d = new dftu_series();
-        d->type = TypeId::String;
-        d->encoding = Encoding::Dictionary;
-        d->length = 5;
-        d->data = new_buffer(sizeof(codes));
-        std::memcpy(writable(d->data), codes, sizeof(codes));
-        d->set_child(dstd::make_shared<dftu_series>(*view.handle()));
-        const Series dict{d};
+        const Series dict = dictionary_of(view, codes);
         const Series from = Series::strings(
             dftu_utils_test::span_of<dstd::StringView>({"a", "\xC3\xA9"}));
         const Series to = Series::strings(
             dftu_utils_test::span_of<dstd::StringView>({"A", "e"}));
         for (const Series* in : {&view, &dict}) {
-            const Series ref = make_flat(rows_of(in->materialize()));
+            const Series ref = strings_with_nulls(rows_of(in->materialize()));
             CHECK(rows_of(in->str_normalize(DFTU_NORM_NFKC)) ==
                   rows_of(ref.str_normalize(DFTU_NORM_NFKC)));
             CHECK(rows_of(in->str_translate(from, to)) ==
@@ -362,7 +333,9 @@ TEST_SUITE("string view kernels match the flat column") {
         int released = 0;
         Series view;
         Series flat;
-        Pair() : view(make_view(SAMPLE, &released)), flat(make_flat(SAMPLE)) {}
+        Pair()
+            : view(make_view(SAMPLE, &released)),
+              flat(strings_with_nulls(SAMPLE)) {}
     };
 
     TEST_CASE("compare, string predicates, filter and take") {
@@ -370,7 +343,7 @@ TEST_SUITE("string view kernels match the flat column") {
         for (CmpOp op : {CmpOp::Eq, CmpOp::Ne})
             CHECK(bits_of(p.view.compare(op, str("pear"))) ==
                   bits_of(p.flat.compare(op, str("pear"))));
-        const Series pivot = make_flat(Rows(10, Row("pear")));
+        const Series pivot = strings_with_nulls(Rows(10, Row("pear")));
         for (CmpOp op : {CmpOp::Lt, CmpOp::Ge}) {
             const auto code = static_cast<dftu_cmp_op>(op);
             const Series on_view{dftu_series_compare_series(
@@ -437,9 +410,8 @@ TEST_SUITE("string view kernels match the flat column") {
         };
         CHECK(counts(p.view) == counts(p.flat));
 
-        DataFrame right;
-        right.names = dstd::make_shared_strings({"k", "w"});
-        right.columns.push_back(
+        DataFrame right = test_types::frame(
+            {"k", "w"},
             Series::strings(dftu_utils_test::span_of<dstd::StringView>(
                 {"pear", "short", "zz another long value here"})));
         const std::int64_t w[3] = {10, 20, 30};
@@ -458,12 +430,11 @@ TEST_SUITE("string view kernels match the flat column") {
         }
         int released = 0;
         DataFrame left_flat = frame(p.flat);
-        DataFrame right_view;
-        right_view.names = dstd::make_shared_strings({"k", "w"});
-        right_view.columns.push_back(
+        DataFrame right_view = test_types::frame(
+            {"k", "w"},
             Series::strings(dftu_utils_test::span_of<dstd::StringView>(
-                {"pear", "short", "zz another long value here"})));
-        right_view.columns.push_back(Series::flat_i64(w, 3));
+                {"pear", "short", "zz another long value here"})),
+            Series::flat_i64(w, 3));
         right_view.columns[0] = make_view(
             {Row("pear"), Row("short"), Row("zz another long value here")},
             &released);
@@ -478,7 +449,7 @@ TEST_SUITE("string view kernels match the flat column") {
         int released = 0;
         const Rows other = {Row("tail"), Row(), Row("a third long value here")};
         const Series other_view = make_view(other, &released);
-        const Series other_flat = make_flat(other);
+        const Series other_flat = strings_with_nulls(other);
         Rows both = SAMPLE;
         both.insert(both.end(), other.begin(), other.end());
 
@@ -520,9 +491,7 @@ TEST_SUITE("string view writers") {
 
     TEST_CASE("a native frame writes a view column as values") {
         int released = 0;
-        DataFrame f;
-        f.names = dstd::make_shared_strings({"s"});
-        f.columns.push_back(make_view(SAMPLE, &released));
+        DataFrame f = test_types::frame({"s"}, make_view(SAMPLE, &released));
         const auto back =
             frame_from_native(dftu_utils_test::ok(frame_to_native(f)));
         REQUIRE(back);
@@ -584,9 +553,9 @@ TEST_SUITE("string view concat") {
                                 Row("f")};
         const Rows dict_rows = {Row("a dictionary value over twelve"), Row("d"),
                                 Row("d")};
-        Series f = make_flat(flat_rows);
+        Series f = strings_with_nulls(flat_rows);
         Series v = make_view(SAMPLE, &released);
-        Series d = make_flat(dict_rows).dictionary_encode();
+        Series d = strings_with_nulls(dict_rows).dictionary_encode();
         REQUIRE(d.encoding() == Encoding::Dictionary);
         Series out = dftu_utils_test::ok(concat_columns(
             dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
@@ -622,7 +591,7 @@ TEST_SUITE("string view concat") {
         int released = 0;
         Series base = make_view(SAMPLE, &released);
         Series sel = selection_over(base, {8, -1, 3, 1});
-        Series f = make_flat({Row("tail")});
+        Series f = strings_with_nulls({Row("tail")});
         Series out = dftu_utils_test::ok(concat_columns(
             dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
                 {&sel, &f})));
@@ -636,9 +605,9 @@ TEST_SUITE("string view concat") {
         int released = 0;
         const Rows a = {Row(), Row("x"), Row("long value number one")};
         const Rows b = {Row("y"), Row(), Row()};
-        Series fa = make_flat(a);
+        Series fa = strings_with_nulls(a);
         Series vb = make_view(b, &released);
-        Series dc = make_flat({Row("p"), Row()}).dictionary_encode();
+        Series dc = strings_with_nulls({Row("p"), Row()}).dictionary_encode();
         Series out = dftu_utils_test::ok(concat_columns(
             dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
                 {&fa, &vb, &dc})));
@@ -653,9 +622,10 @@ TEST_SUITE("string view concat") {
                       &released);
         const std::int32_t c1[] = {0, 1, 2, 1};
         Series d1 = dictionary_from_codes(c1, Series(v1.share()), nullptr);
-        Series d2 = make_flat({Row("beta"), Row("a long distinct value"),
-                               Row("gamma"), Row("beta")})
-                        .dictionary_encode();
+        Series d2 =
+            strings_with_nulls({Row("beta"), Row("a long distinct value"),
+                                Row("gamma"), Row("beta")})
+                .dictionary_encode();
         Series out = dftu_utils_test::ok(concat_columns(
             dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
                 {&d1, &d2})));
@@ -672,9 +642,10 @@ TEST_SUITE("string view concat") {
         const std::int32_t codes[] = {0, 1, 0};
         const std::uint8_t valid = 0x05;
         Series a = dictionary_from_codes(
-            codes, make_flat({Row("p"), Row("a long value past twelve")}),
+            codes,
+            strings_with_nulls({Row("p"), Row("a long value past twelve")}),
             &valid);
-        Series v = make_flat({Row("q")}).dictionary_encode();
+        Series v = strings_with_nulls({Row("q")}).dictionary_encode();
         Series out = dftu_utils_test::ok(concat_columns(
             dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
                 {&a, &v})));
@@ -684,8 +655,9 @@ TEST_SUITE("string view concat") {
 
     TEST_CASE("JSON parts keep the flag") {
         int released = 0;
-        Series a = make_flat({Row("\"a long json string value\""), Row("1")})
-                       .as_json();
+        Series a =
+            strings_with_nulls({Row("\"a long json string value\""), Row("1")})
+                .as_json();
         Series b =
             make_view({Row("{\"k\":\"a long json object value\"}")}, &released)
                 .as_json();
@@ -704,7 +676,7 @@ TEST_SUITE("string view concat") {
         const Rows rows = {Row("wide value longer than twelve"), Row(),
                            Row("w")};
         Series w = make_large(rows);
-        Series f = make_flat({Row("narrow")});
+        Series f = strings_with_nulls({Row("narrow")});
         Series out = dftu_utils_test::ok(concat_columns(
             dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
                 {&w, &f})));
@@ -725,8 +697,9 @@ TEST_SUITE("string view concat") {
     }
 
     TEST_CASE("empty and single parts") {
-        Series e = make_flat({});
-        Series a = make_flat({Row("one"), Row("a value over twelve bytes")});
+        Series e = strings_with_nulls({});
+        Series a =
+            strings_with_nulls({Row("one"), Row("a value over twelve bytes")});
         Series out = dftu_utils_test::ok(concat_columns(
             dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
                 {&e, &a, &e})));
@@ -744,8 +717,9 @@ TEST_SUITE("string view concat") {
     }
 
     TEST_CASE("a concat result filters and concatenates again") {
-        Series a = make_flat({Row("keep this long value"), Row("drop")});
-        Series b = make_flat({Row("keep that long value")});
+        Series a =
+            strings_with_nulls({Row("keep this long value"), Row("drop")});
+        Series b = strings_with_nulls({Row("keep that long value")});
         Series once = dftu_utils_test::ok(concat_columns(
             dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
                 {&a, &b})));

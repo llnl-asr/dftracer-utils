@@ -4,6 +4,8 @@
 
 #include <Python.h>
 
+#include <cstddef>
+
 // Ready a type and add it to the module under `name`. Returns 0 on success,
 // -1 on failure with the Python error set.
 //
@@ -17,6 +19,25 @@ inline int register_type(PyObject *m, PyTypeObject *type, const char *name) {
         Py_DECREF(type);
         return -1;
     }
+    return 0;
+}
+
+// Add `def` to the module under its own name. Returns 0 on success, -1 on
+// failure with the Python error set. `def` must outlive the module.
+inline int add_function(PyObject *m, PyMethodDef &def) {
+    PyObject *fn = PyCFunction_NewEx(&def, nullptr, nullptr);
+    if (!fn) return -1;
+    if (PyModule_AddObject(m, def.ml_name, fn) < 0) {
+        Py_DECREF(fn);
+        return -1;
+    }
+    return 0;
+}
+
+template <std::size_t N>
+inline int add_functions(PyObject *m, PyMethodDef (&defs)[N]) {
+    for (PyMethodDef &def : defs)
+        if (add_function(m, def) < 0) return -1;
     return 0;
 }
 

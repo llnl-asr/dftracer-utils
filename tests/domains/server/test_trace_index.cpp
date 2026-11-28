@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/cli_tool.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -16,18 +17,19 @@
 using namespace dftracer::utils;
 using namespace dftracer::utils::domains::server;
 
-/// Helper: create a DFTracer gzip file with .pfw.gz extension
-/// (TraceIndex scans for .pfw and .pfw.gz patterns).
-static dstd::String create_pfw_gz(dftu_utils_test::TestEnvironment& env,
-                                  int event_count, int id) {
-    auto trace_gz = env.create_dft_test_gzip_file(event_count);
-    if (trace_gz.empty()) return "";
-
-    // Rename to .pfw.gz so TraceIndex discovers it
-    dstd::String pfw_path =
-        env.dir() + "/trace_" + dstd::to_string(id) + ".pfw.gz";
-    REQUIRE(dstd::fs::rename(trace_gz, pfw_path).has_value());
-    return pfw_path;
+// Initializes a TraceIndex over `dir` on a runtime, and calls `check` with it.
+template <class Check>
+static void with_index(dstd::StringView dir, Check check) {
+    Runtime rt(2);
+    auto body = [&]() -> coro::CoroTask<void> {
+        const dstd::String folder(dir);
+        TraceIndex index(folder, folder);
+        auto initialized = co_await index.initialize();
+        CHECK(initialized.has_value());
+        check(index);
+        co_return;
+    };
+    dftu_utils_test::ok(rt.block_on(body()));
 }
 
 // ============================================================================
@@ -38,29 +40,20 @@ TEST_CASE("TraceIndex - discovers .pfw.gz files") {
     dftu_utils_test::TestEnvironment env(100);
     REQUIRE(env.is_valid());
 
-    auto file1 = create_pfw_gz(env, 50, 1);
-    auto file2 = create_pfw_gz(env, 100, 2);
+    auto file1 = dftu_utils_test::create_pfw_gz(env, 50, 1);
+    auto file2 = dftu_utils_test::create_pfw_gz(env, 100, 2);
     REQUIRE(!file1.empty());
     REQUIRE(!file2.empty());
-
-    Runtime rt(2);
 
     std::atomic<bool> success{false};
     std::size_t file_count = 0;
 
-    auto body = [&]() -> coro::CoroTask<void> {
-        TraceIndex index(dstd::String(env.dir()), dstd::String(env.dir()));
-        auto initialized = co_await index.initialize();
-        CHECK(initialized.has_value());
-
+    with_index(env.dir(), [&](TraceIndex& index) {
         file_count = index.file_count();
         if (file_count >= 2) {
             success.store(true);
         }
-        co_return;
-    };
-
-    dftu_utils_test::ok(rt.block_on(body()));
+    });
     CHECK(success.load());
     CHECK(file_count >= 2);
 }
@@ -69,28 +62,19 @@ TEST_CASE("TraceIndex - find_file by path") {
     dftu_utils_test::TestEnvironment env(100);
     REQUIRE(env.is_valid());
 
-    auto file = create_pfw_gz(env, 50, 1);
+    auto file = dftu_utils_test::create_pfw_gz(env, 50, 1);
     REQUIRE(!file.empty());
-
-    Runtime rt(2);
 
     std::atomic<bool> found{false};
     dstd::String found_path;
 
-    auto body = [&]() -> coro::CoroTask<void> {
-        TraceIndex index(dstd::String(env.dir()), dstd::String(env.dir()));
-        auto initialized = co_await index.initialize();
-        CHECK(initialized.has_value());
-
+    with_index(env.dir(), [&](TraceIndex& index) {
         auto* info = index.find_file(dstd::String(file));
         if (info != nullptr) {
             found.store(true);
             found_path = info->path;
         }
-        co_return;
-    };
-
-    dftu_utils_test::ok(rt.block_on(body()));
+    });
     CHECK(found.load());
     CHECK(found_path == file);
 }
@@ -99,26 +83,17 @@ TEST_CASE("TraceIndex - find_file returns nullptr for missing file") {
     dftu_utils_test::TestEnvironment env(100);
     REQUIRE(env.is_valid());
 
-    auto file = create_pfw_gz(env, 50, 1);
+    auto file = dftu_utils_test::create_pfw_gz(env, 50, 1);
     REQUIRE(!file.empty());
-
-    Runtime rt(2);
 
     std::atomic<bool> is_null{false};
 
-    auto body = [&]() -> coro::CoroTask<void> {
-        TraceIndex index(dstd::String(env.dir()), dstd::String(env.dir()));
-        auto initialized = co_await index.initialize();
-        CHECK(initialized.has_value());
-
+    with_index(env.dir(), [&](TraceIndex& index) {
         auto* info = index.find_file("/nonexistent/path.pfw.gz");
         if (info == nullptr) {
             is_null.store(true);
         }
-        co_return;
-    };
-
-    dftu_utils_test::ok(rt.block_on(body()));
+    });
     CHECK(is_null.load());
 }
 
@@ -126,18 +101,12 @@ TEST_CASE("TraceIndex - file_at by index") {
     dftu_utils_test::TestEnvironment env(100);
     REQUIRE(env.is_valid());
 
-    auto file = create_pfw_gz(env, 50, 1);
+    auto file = dftu_utils_test::create_pfw_gz(env, 50, 1);
     REQUIRE(!file.empty());
-
-    Runtime rt(2);
 
     std::atomic<bool> success{false};
 
-    auto body = [&]() -> coro::CoroTask<void> {
-        TraceIndex index(dstd::String(env.dir()), dstd::String(env.dir()));
-        auto initialized = co_await index.initialize();
-        CHECK(initialized.has_value());
-
+    with_index(env.dir(), [&](TraceIndex& index) {
         REQUIRE(index.file_count() >= 1);
         auto* info = index.file_at(0);
         if (info != nullptr && !info->path.empty()) {
@@ -147,10 +116,7 @@ TEST_CASE("TraceIndex - file_at by index") {
         // Out of range returns nullptr
         auto* bad = index.file_at(999);
         REQUIRE(bad == nullptr);
-        co_return;
-    };
-
-    dftu_utils_test::ok(rt.block_on(body()));
+    });
     CHECK(success.load());
 }
 
@@ -158,20 +124,10 @@ TEST_CASE("TraceIndex - empty directory") {
     auto dir = dftu_utils_test::make_unique_test_path("trace_index_empty");
     REQUIRE(dstd::fs::create_directories(dir).has_value());
 
-    Runtime rt(2);
-
     std::atomic<std::size_t> count{999};
 
-    auto body = [&]() -> coro::CoroTask<void> {
-        TraceIndex index(dstd::String(dir.str()), dstd::String(dir.str()));
-        auto initialized = co_await index.initialize();
-        CHECK(initialized.has_value());
-
-        count.store(index.file_count());
-        co_return;
-    };
-
-    dftu_utils_test::ok(rt.block_on(body()));
+    with_index(dir.str(),
+               [&](TraceIndex& index) { count.store(index.file_count()); });
     CHECK(count.load() == 0);
 
     dstd::fs::remove_all(dir).discard();

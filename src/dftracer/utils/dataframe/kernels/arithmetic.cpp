@@ -24,33 +24,92 @@
 #define HWY_TARGET_INCLUDE "dftracer/utils/dataframe/kernels/arithmetic.cpp"
 #include <hwy/foreach_target.h>  // must precede highway.h
 #include <hwy/highway.h>
+// clang-format off
+#include <dftracer/utils/dataframe/internal/simd_loops-inl.h>
+// clang-format on
 
 HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
 namespace HWY_NAMESPACE {
 
-#define DFTRACER_UTILS_DEFINE_BINOP(NAME, HWYOP, SCALAROP)               \
-    template <class T>                                                   \
-    void NAME(const void* av, const void* bv, void* ov, std::size_t n) { \
-        const T* a = static_cast<const T*>(av);                          \
-        const T* b = static_cast<const T*>(bv);                          \
-        T* out = static_cast<T*>(ov);                                    \
-        const hwy::HWY_NAMESPACE::ScalableTag<T> d;                      \
-        const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);          \
-        std::size_t i = 0;                                               \
-        for (; i + lanes <= n; i += lanes)                               \
-            hwy::HWY_NAMESPACE::StoreU(                                  \
-                HWYOP(hwy::HWY_NAMESPACE::LoadU(d, a + i),               \
-                      hwy::HWY_NAMESPACE::LoadU(d, b + i)),              \
-                d, out + i);                                             \
-        for (; i < n; ++i) out[i] = SCALAROP;                            \
+struct AddOp {
+    template <class V>
+    static HWY_INLINE V Vec(V a, V b) {
+        return hwy::HWY_NAMESPACE::Add(a, b);
+    }
+    template <class T>
+    static T Scalar(T a, T b) {
+        return static_cast<T>(a + b);
+    }
+};
+struct SubOp {
+    template <class V>
+    static HWY_INLINE V Vec(V a, V b) {
+        return hwy::HWY_NAMESPACE::Sub(a, b);
+    }
+    template <class T>
+    static T Scalar(T a, T b) {
+        return static_cast<T>(a - b);
+    }
+};
+struct MulOp {
+    template <class V>
+    static HWY_INLINE V Vec(V a, V b) {
+        return hwy::HWY_NAMESPACE::Mul(a, b);
+    }
+    template <class T>
+    static T Scalar(T a, T b) {
+        return static_cast<T>(a * b);
+    }
+};
+struct DivOp {
+    template <class V>
+    static HWY_INLINE V Vec(V a, V b) {
+        return hwy::HWY_NAMESPACE::Div(a, b);
+    }
+    template <class T>
+    static T Scalar(T a, T b) {
+        return a / b;
+    }
+};
+
+template <class Op>
+struct Kernel {
+    template <class T>
+    static void Columns(const void* av, const void* bv, void* ov,
+                        std::size_t n) {
+        const T* a = static_cast<const T*>(av);
+        const T* b = static_cast<const T*>(bv);
+        T* out = static_cast<T*>(ov);
+        const hwy::HWY_NAMESPACE::ScalableTag<T> d;
+        std::size_t i = for_each_vector(d, n, [&](std::size_t k) HWY_ATTR {
+            hwy::HWY_NAMESPACE::StoreU(
+                Op::Vec(hwy::HWY_NAMESPACE::LoadU(d, a + k),
+                        hwy::HWY_NAMESPACE::LoadU(d, b + k)),
+                d, out + k);
+        });
+        for (; i < n; ++i) out[i] = Op::Scalar(a[i], b[i]);
     }
 
-DFTRACER_UTILS_DEFINE_BINOP(AddImpl, hwy::HWY_NAMESPACE::Add, a[i] + b[i])
-DFTRACER_UTILS_DEFINE_BINOP(SubImpl, hwy::HWY_NAMESPACE::Sub, a[i] - b[i])
-DFTRACER_UTILS_DEFINE_BINOP(MulImpl, hwy::HWY_NAMESPACE::Mul, a[i] * b[i])
-
-#undef DFTRACER_UTILS_DEFINE_BINOP
+    // Broadcast a scalar across the column. The scalar is converted to the
+    // column type T, so every numeric type is represented exactly (no double
+    // round-trip).
+    template <class T>
+    static void Scalar(const void* av, dftu_scalar sc, void* ov,
+                       std::size_t n) {
+        const T* a = static_cast<const T*>(av);
+        T* out = static_cast<T*>(ov);
+        const T s = scalar_as<T>(sc);
+        const hwy::HWY_NAMESPACE::ScalableTag<T> d;
+        std::size_t i = for_each_vector(d, n, [&](std::size_t k) HWY_ATTR {
+            hwy::HWY_NAMESPACE::StoreU(
+                Op::Vec(hwy::HWY_NAMESPACE::LoadU(d, a + k),
+                        hwy::HWY_NAMESPACE::Set(d, s)),
+                d, out + k);
+        });
+        for (; i < n; ++i) out[i] = Op::Scalar(a[i], s);
+    }
+};
 
 // Division: floats use the SIMD hwy::HWY_NAMESPACE::Div; integers have no SIMD
 // divide, so a scalar loop with a divide-by-zero guard (result 0). The DSL
@@ -58,67 +117,26 @@ DFTRACER_UTILS_DEFINE_BINOP(MulImpl, hwy::HWY_NAMESPACE::Mul, a[i] * b[i])
 // fallback.
 template <class T>
 void DivImpl(const void* av, const void* bv, void* ov, std::size_t n) {
-    const T* a = static_cast<const T*>(av);
-    const T* b = static_cast<const T*>(bv);
-    T* out = static_cast<T*>(ov);
     if constexpr (std::is_floating_point_v<T>) {
-        const hwy::HWY_NAMESPACE::ScalableTag<T> d;
-        const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-        std::size_t i = 0;
-        for (; i + lanes <= n; i += lanes)
-            hwy::HWY_NAMESPACE::StoreU(
-                hwy::HWY_NAMESPACE::Div(hwy::HWY_NAMESPACE::LoadU(d, a + i),
-                                        hwy::HWY_NAMESPACE::LoadU(d, b + i)),
-                d, out + i);
-        for (; i < n; ++i) out[i] = a[i] / b[i];
+        Kernel<DivOp>::template Columns<T>(av, bv, ov, n);
     } else {
+        const T* a = static_cast<const T*>(av);
+        const T* b = static_cast<const T*>(bv);
+        T* out = static_cast<T*>(ov);
         for (std::size_t i = 0; i < n; ++i)
             out[i] = b[i] != 0 ? static_cast<T>(a[i] / b[i]) : T{0};
     }
 }
 
-// Broadcast a scalar across the column. The scalar is converted to the column
-// type T, so every numeric type is represented exactly (no double round-trip).
-#define DFTRACER_UTILS_DEFINE_SCALAR(NAME, HWYOP, SCALAROP)                  \
-    template <class T>                                                       \
-    void NAME(const void* av, dftu_scalar sc, void* ov, std::size_t n) {     \
-        const T* a = static_cast<const T*>(av);                              \
-        T* out = static_cast<T*>(ov);                                        \
-        const T s = scalar_as<T>(sc);                                        \
-        const hwy::HWY_NAMESPACE::ScalableTag<T> d;                          \
-        const auto vs = hwy::HWY_NAMESPACE::Set(d, s);                       \
-        const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);              \
-        std::size_t i = 0;                                                   \
-        for (; i + lanes <= n; i += lanes)                                   \
-            hwy::HWY_NAMESPACE::StoreU(                                      \
-                HWYOP(hwy::HWY_NAMESPACE::LoadU(d, a + i), vs), d, out + i); \
-        for (; i < n; ++i) out[i] = SCALAROP;                                \
-    }
-
-DFTRACER_UTILS_DEFINE_SCALAR(AddSImpl, hwy::HWY_NAMESPACE::Add, a[i] + s)
-DFTRACER_UTILS_DEFINE_SCALAR(SubSImpl, hwy::HWY_NAMESPACE::Sub, a[i] - s)
-DFTRACER_UTILS_DEFINE_SCALAR(MulSImpl, hwy::HWY_NAMESPACE::Mul, a[i] * s)
-
-#undef DFTRACER_UTILS_DEFINE_SCALAR
-
 // Broadcast division: floats SIMD, integers scalar with a zero guard.
 template <class T>
 void DivSImpl(const void* av, dftu_scalar sc, void* ov, std::size_t n) {
-    const T* a = static_cast<const T*>(av);
-    T* out = static_cast<T*>(ov);
-    const T s = scalar_as<T>(sc);
     if constexpr (std::is_floating_point_v<T>) {
-        const hwy::HWY_NAMESPACE::ScalableTag<T> d;
-        const auto vs = hwy::HWY_NAMESPACE::Set(d, s);
-        const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-        std::size_t i = 0;
-        for (; i + lanes <= n; i += lanes)
-            hwy::HWY_NAMESPACE::StoreU(
-                hwy::HWY_NAMESPACE::Div(hwy::HWY_NAMESPACE::LoadU(d, a + i),
-                                        vs),
-                d, out + i);
-        for (; i < n; ++i) out[i] = a[i] / s;
+        Kernel<DivOp>::template Scalar<T>(av, sc, ov, n);
     } else {
+        const T* a = static_cast<const T*>(av);
+        T* out = static_cast<T*>(ov);
+        const T s = scalar_as<T>(sc);
         for (std::size_t i = 0; i < n; ++i)
             out[i] = s != 0 ? static_cast<T>(a[i] / s) : T{0};
     }
@@ -131,7 +149,7 @@ constexpr std::size_t ADD_PARALLEL_GRAIN = 1 << 20;
 template <class T>
 void AddParallelImpl(const void* av, const void* bv, void* ov, std::size_t n) {
     if (!parallel_backend_installed() || n < ADD_PARALLEL_GRAIN) {
-        AddImpl<T>(av, bv, ov, n);
+        Kernel<AddOp>::template Columns<T>(av, bv, ov, n);
         return;
     }
     const T* a = static_cast<const T*>(av);
@@ -140,9 +158,23 @@ void AddParallelImpl(const void* av, const void* bv, void* ov, std::size_t n) {
     parallel_for(static_cast<std::int64_t>(n),
                  static_cast<std::int64_t>(ADD_PARALLEL_GRAIN),
                  [&](std::int64_t beg, std::int64_t end) {
-                     AddImpl<T>(a + beg, b + beg, out + beg,
-                                static_cast<std::size_t>(end - beg));
+                     Kernel<AddOp>::template Columns<T>(
+                         a + beg, b + beg, out + beg,
+                         static_cast<std::size_t>(end - beg));
                  });
+}
+
+template <class Op>
+void DispatchColumns(std::int32_t type, const void* a, const void* b, void* out,
+                     std::size_t n) {
+    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type),
+                                    Kernel<Op>::template Columns, a, b, out, n)
+}
+template <class Op>
+void DispatchScalar(std::int32_t type, const void* a, dftu_scalar s, void* out,
+                    std::size_t n) {
+    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type),
+                                    Kernel<Op>::template Scalar, a, s, out, n)
 }
 
 void AddKernel(std::int32_t type, const void* a, const void* b, void* out,
@@ -152,33 +184,28 @@ void AddKernel(std::int32_t type, const void* a, const void* b, void* out,
 }
 void SubKernel(std::int32_t type, const void* a, const void* b, void* out,
                std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), SubImpl, a, b,
-                                    out, n)
+    DispatchColumns<SubOp>(type, a, b, out, n);
 }
 void MulKernel(std::int32_t type, const void* a, const void* b, void* out,
                std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), MulImpl, a, b,
-                                    out, n)
-}
-void AddScalarKernel(std::int32_t type, const void* a, dftu_scalar s, void* out,
-                     std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), AddSImpl, a, s,
-                                    out, n)
-}
-void SubScalarKernel(std::int32_t type, const void* a, dftu_scalar s, void* out,
-                     std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), SubSImpl, a, s,
-                                    out, n)
-}
-void MulScalarKernel(std::int32_t type, const void* a, dftu_scalar s, void* out,
-                     std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), MulSImpl, a, s,
-                                    out, n)
+    DispatchColumns<MulOp>(type, a, b, out, n);
 }
 void DivKernel(std::int32_t type, const void* a, const void* b, void* out,
                std::size_t n) {
     DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), DivImpl, a, b,
                                     out, n)
+}
+void AddScalarKernel(std::int32_t type, const void* a, dftu_scalar s, void* out,
+                     std::size_t n) {
+    DispatchScalar<AddOp>(type, a, s, out, n);
+}
+void SubScalarKernel(std::int32_t type, const void* a, dftu_scalar s, void* out,
+                     std::size_t n) {
+    DispatchScalar<SubOp>(type, a, s, out, n);
+}
+void MulScalarKernel(std::int32_t type, const void* a, dftu_scalar s, void* out,
+                     std::size_t n) {
+    DispatchScalar<MulOp>(type, a, s, out, n);
 }
 void DivScalarKernel(std::int32_t type, const void* a, dftu_scalar s, void* out,
                      std::size_t n) {
@@ -251,15 +278,10 @@ dftu_series* temporal_scalar_op(const dftu_series* a, dftu_scalar s, BinOp op) {
             type_name(a->type));
         return nullptr;
     }
-    auto* out = new dftu_series();
-    out->type = res->id;
-    out->encoding = Encoding::Flat;
-    out->length = a->length;
-    out->null_count = a->null_count;
-    out->validity = a->validity;
+    auto* out = new_flat_like(*a, res->id,
+                              static_cast<std::size_t>(a->length) *
+                                  byte_width(TypeId::Int64).value_or(0));
     out->set_time_unit(res->unit);
-    out->data = new_buffer(static_cast<std::size_t>(a->length) *
-                           byte_width(TypeId::Int64).value_or(0));
     const std::int32_t t = static_cast<std::int32_t>(TypeId::Int64);
     const void* pa = a->data.data();
     void* po = writable(out->data);
@@ -291,14 +313,9 @@ dftu_series* scalar_op(const dftu_series* a, dftu_scalar s, BinOp op) {
         src = casted;
     }
 
-    auto* out = new dftu_series();
-    out->type = src->type;
-    out->encoding = Encoding::Flat;
-    out->length = src->length;
-    out->null_count = src->null_count;
-    out->validity = src->validity;
-    out->data = new_buffer(static_cast<std::size_t>(src->length) *
-                           byte_width(src->type).value_or(0));
+    auto* out = new_flat_like(*src, src->type,
+                              static_cast<std::size_t>(src->length) *
+                                  byte_width(src->type).value_or(0));
 
     std::int32_t t = static_cast<std::int32_t>(src->type);
     const void* pa = src->data.data();
@@ -321,26 +338,6 @@ dftu_series* scalar_op(const dftu_series* a, dftu_scalar s, BinOp op) {
     if (casted) dftu_series_free(casted);
     if (promoted) dftu_series_free(promoted);
     return out;
-}
-
-// A column-column result is null where either input is: validity is the AND
-// of the two bitmaps (a missing bitmap means all valid), null_count recounted.
-void and_validity(const dftu_series* a, const dftu_series* b,
-                  dftu_series* out) {
-    if (!a->validity.block() && !b->validity.block()) return;
-    const std::size_t bytes = buffer_bytes(TypeId::Bool, out->length);
-    auto v = new_buffer(bytes);
-    std::uint8_t* dst = writable(v);
-    const std::uint8_t* va = a->validity.block() ? a->validity.data() : nullptr;
-    const std::uint8_t* vb = b->validity.block() ? b->validity.data() : nullptr;
-    for (std::size_t i = 0; i < bytes; ++i)
-        dst[i] = static_cast<std::uint8_t>((va ? va[i] : 0xFF) &
-                                           (vb ? vb[i] : 0xFF));
-    std::int64_t nulls = 0;
-    for (std::int64_t i = 0; i < out->length; ++i)
-        if (!((dst[i >> 3] >> (i & 7)) & 1)) ++nulls;
-    out->validity = std::move(v);
-    out->null_count = nulls;
 }
 
 // See temporal_binop_result (temporal_arith.h) for the rule table.

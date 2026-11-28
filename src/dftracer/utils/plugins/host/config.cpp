@@ -232,6 +232,12 @@ void ConfigTree::merge_from(const ConfigTree& other) {
 void ConfigTree::materialize_into(const Node& node, dftu_value* out) const {
     out->kind = node.kind;
     out->count = 0;
+    auto new_values = [this](std::size_t n) -> dstd::Vector<dftu_value>& {
+        value_arrays_.emplace_back();
+        dstd::Vector<dftu_value>& values = value_arrays_.back();
+        values.resize(n);
+        return values;
+    };
     switch (node.kind) {
         case DFTU_VAL_NULL:
             break;
@@ -252,9 +258,7 @@ void ConfigTree::materialize_into(const Node& node, dftu_value* out) const {
             break;
         }
         case DFTU_VAL_ARRAY: {
-            value_arrays_.emplace_back();
-            dstd::Vector<dftu_value>& arr = value_arrays_.back();
-            arr.resize(node.items.size());
+            dstd::Vector<dftu_value>& arr = new_values(node.items.size());
             out->count = static_cast<std::uint32_t>(node.items.size());
             out->as.items = arr.data();
             for (std::size_t i = 0; i < node.items.size(); ++i) {
@@ -263,9 +267,7 @@ void ConfigTree::materialize_into(const Node& node, dftu_value* out) const {
             break;
         }
         case DFTU_VAL_OBJECT: {
-            value_arrays_.emplace_back();
-            dstd::Vector<dftu_value>& vals = value_arrays_.back();
-            vals.resize(node.members.size());
+            dstd::Vector<dftu_value>& vals = new_values(node.members.size());
             member_arrays_.emplace_back();
             dstd::Vector<dftu_member>& mem = member_arrays_.back();
             mem.resize(node.members.size());

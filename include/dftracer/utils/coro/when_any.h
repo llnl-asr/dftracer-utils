@@ -188,11 +188,6 @@ class WhenAnyAwaitable {
     bool await_suspend(std::coroutine_handle<Promise> h) {
         state_->bind_awaiter(h);
 
-        if constexpr (std::is_base_of_v<PromiseBase, Promise>) {
-            auto* root = h.promise().get_root_promise();
-            state_->executor = root->get_executor();
-        }
-
         if (state_->awaitables.empty()) {
             return false;
         }
@@ -220,10 +215,7 @@ class WhenAnyAwaitable {
         // Set awaiting_async BEFORE mark_suspended_and_check_completion.
         // After that call, another thread may complete a task and destroy
         // this frame, so h.promise() must not be accessed afterward.
-        if constexpr (std::is_base_of_v<PromiseBase, Promise>) {
-            auto* root = h.promise().get_root_promise();
-            root->awaiting_async = true;
-        }
+        state_->mark_awaiting_async(h);
 
         state_->mark_suspended_and_check_completion();
 
@@ -606,11 +598,6 @@ class WhenAnyTupleAwaitable {
     bool await_suspend(std::coroutine_handle<Promise> h) {
         state_->bind_awaiter(h);
 
-        if constexpr (std::is_base_of_v<PromiseBase, Promise>) {
-            auto* root = h.promise().get_root_promise();
-            state_->executor = root->get_executor();
-        }
-
         // Before the first child starts, as the vector form does: a fired
         // timer reads a loser's executor in cancel() on the timer thread.
         Executor* executor = state_->executor != nullptr
@@ -638,10 +625,7 @@ class WhenAnyTupleAwaitable {
             return state_->end_early();
         }
 
-        if constexpr (std::is_base_of_v<PromiseBase, Promise>) {
-            auto* root = h.promise().get_root_promise();
-            root->awaiting_async = true;
-        }
+        state_->mark_awaiting_async(h);
 
         state_->mark_suspended_and_check_completion();
 

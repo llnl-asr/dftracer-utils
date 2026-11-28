@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/comm/backend/bulk.h>
 #include <dftracer/utils/comm/bulk.h>
+#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/map.h>
@@ -13,6 +14,7 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -213,6 +215,81 @@ std::uint64_t credit_from_budget(std::uint32_t members) noexcept;
 
 /// The error of a call that names an exposure the provider does not hold.
 dstd::Error unknown_exposure_error(std::uint32_t owner, std::uint64_t id);
+
+/// What a Bulk provider shares: the exposure table, the credit gate and the
+/// limits. A provider adds the transfers and the group release.
+class BulkBase : public Bulk {
+   public:
+    dstd::Result<BufferRef> expose(std::uint64_t group, std::uint32_t rank,
+                                   dstd::Span<std::byte> memory, Access access,
+                                   MemoryKind kind) override {
+        return table_.add(group, rank, memory, access, kind);
+    }
+
+    void unexpose(const BufferRef& ref, Drained done) override {
+        table_.close(ref, std::move(done));
+    }
+
+    void bind_group(std::uint64_t group,
+                    dstd::Span<const std::uint32_t> members) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        sizes_[group] = static_cast<std::uint32_t>(members.size());
+    }
+
+    void limit_range_bytes(std::uint64_t bytes) noexcept override {
+        range_.store(std::max<std::uint64_t>(bytes, 1),
+                     std::memory_order_relaxed);
+    }
+
+    void limit_credit_bytes(std::uint64_t bytes) noexcept override {
+        credit_.store(bytes, std::memory_order_relaxed);
+    }
+
+    std::uint64_t peak_in_flight() const noexcept override {
+        return gate_.peak();
+    }
+
+    std::uint64_t credit_in_flight() const noexcept override {
+        return gate_.in_flight();
+    }
+
+    dstd::SharedPtr<void> hold_credit(std::uint64_t group,
+                                      std::uint32_t receiver,
+                                      std::uint32_t peer,
+                                      std::uint64_t bytes) override {
+        return gate_.hold(CreditGate::Key{group, receiver, peer}, bytes,
+                          credit_of(group));
+    }
+
+   protected:
+    std::uint64_t range() const noexcept {
+        return std::min<std::uint64_t>(
+            range_.load(std::memory_order_relaxed),
+            common::constants::comm_settings::BULK_RANGE_BYTES);
+    }
+
+    std::uint64_t credit_of(std::uint64_t group) {
+        const std::uint64_t forced = credit_.load(std::memory_order_relaxed);
+        if (forced != 0) return forced;
+        std::uint32_t members = 2;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto at = sizes_.find(group);
+            if (at != sizes_.end()) members = at->second;
+        }
+        return credit_from_budget(members);
+    }
+
+    ExposureTable table_;
+    CreditGate gate_;
+    std::mutex mutex_;
+    dstd::Map<std::uint64_t, std::uint32_t> sizes_;
+
+   private:
+    std::atomic<std::uint64_t> range_{
+        common::constants::comm_settings::BULK_RANGE_BYTES};
+    std::atomic<std::uint64_t> credit_{0};
+};
 
 }  // namespace dftracer::utils::comm::backend::bulk_support
 

@@ -5,6 +5,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <checkpoint_indexer_helpers.h>
+#include <dataframe/quantile_reference.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/domains/analysis/comparator/comparison_aggregation.h>
 #include <dftracer/utils/dstd/ascii.h>
@@ -36,9 +37,9 @@
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <doctest/doctest.h>
-#include <mmix_lcg.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/schemas/dft/agg/agg_events.h>
 #include <trace/index/schemas/dft/agg/aggregation_oracle.h>
 
 #include <algorithm>
@@ -69,70 +70,18 @@ constexpr double MOMENT_TOL = 1e-9;
 // next to the rank, widened by twice its relative accuracy.
 constexpr double SKETCH_ACCURACY = 0.01;
 
-struct Ev {
-    bool counter = false;
-    dstd::String cat;
-    dstd::String name;
-    std::uint64_t pid = 0;
-    std::uint64_t tid = 0;
-    std::uint64_t ts = 0;
-    std::uint64_t dur = 0;
-    bool has_dur = true;
-    dstd::String fhash;
-    dstd::Vector<dstd::Pair<dstd::String, std::uint64_t>> args;
-};
-
-class Acc {
-   public:
-    explicit Acc(const Ev& e) : e_(e) {}
-
-    bool has_phase() const { return true; }
-    bool is_metadata() const { return false; }
-    bool is_counter() const { return e_.counter; }
-    bool is_profile() const { return e_.counter && e_.cat != "sys"; }
-    bool is_system() const { return e_.counter && e_.cat == "sys"; }
-    dstd::StringView name() const { return e_.name; }
-    dstd::StringView cat() const { return e_.cat; }
-    std::uint64_t pid() const { return e_.pid; }
-    std::uint64_t tid() const { return e_.tid; }
-    std::uint64_t ts() const { return e_.ts; }
-    std::uint64_t dur() const { return e_.dur; }
-    bool has_dur() const { return e_.has_dur; }
-
-    bool arg_is_number(dstd::StringView k) const {
-        return k != "fhash" && find(k) != nullptr;
-    }
-    dstd::StringView arg_string(dstd::StringView k) const {
-        return k == "fhash" ? dstd::StringView(e_.fhash) : dstd::StringView{};
-    }
-    void metric_args(trace::index::schemas::dft::agg::MetricArgs& m) const {
-        for (const auto& [name, v] : e_.args) {
-            for (std::size_t i = 0;
-                 i < trace::index::schemas::dft::agg::METRIC_ARG_COUNT; ++i)
-                if (name ==
-                    trace::index::schemas::dft::agg::METRIC_ARG_NAMES[i]) {
-                    m.add(
-                        static_cast<trace::index::schemas::dft::agg::MetricArg>(
-                            i),
-                        v);
-                    break;
-                }
-        }
-    }
-
-   private:
-    const std::uint64_t* find(dstd::StringView k) const {
-        for (const auto& [name, v] : e_.args)
-            if (name == k) return &v;
-        return nullptr;
-    }
-    const Ev& e_;
-};
-
-std::uint64_t next(std::uint64_t& s) {
-    s = mmix_lcg_step(s);
-    return s >> 17;
-}
+using agg_events::Acc;
+using agg_events::add_event_args;
+using agg_events::add_extent_and_values;
+using agg_events::check_pid_spans;
+using agg_events::Ev;
+using agg_events::file_hash_for;
+using agg_events::has_transfer_name;
+using agg_events::is_transfer;
+using agg_events::lower;
+using agg_events::near;
+using agg_events::next;
+using agg_events::set_kind;
 
 trace::index::schemas::dft::agg::AggregationConfig make_config(
     std::uint64_t interval_us) {
@@ -148,9 +97,6 @@ trace::index::schemas::dft::agg::AggregationConfig make_config(
 // numeric args only. "rare" has fewer than 64 events, so its quantiles stay
 // exact. Every 17th POSIX transfer is a pre-aggregated counter.
 dstd::Vector<Ev> make_events(std::uint64_t seed) {
-    static const char* const FILE_HASHES[] = {
-        "1a2b3c4d", "deadbeef", "0badf00d", "cafe1234",
-        "feed5678", "abcdef01", "13572468"};
     dstd::Vector<Ev> out;
     std::uint64_t s = seed;
     for (int i = 0; i < EVENTS; ++i) {
@@ -161,56 +107,10 @@ dstd::Vector<Ev> make_events(std::uint64_t seed) {
             BASE_TS + static_cast<std::uint64_t>(i) * 23'000 + next(s) % 3000;
         e.dur = 1 + next(s) % 10000;
         const std::uint64_t pick = next(s) % 10;
-        if (i % 75 == 0) {
-            e.cat = "app";
-            e.name = "rare";
-        } else if (pick < 3) {
-            e.cat = "POSIX";
-            e.name = "read";
-        } else if (pick < 5) {
-            e.cat = "POSIX";
-            e.name = "write";
-        } else if (pick < 6) {
-            e.cat = "POSIX";
-            e.name = "open";
-        } else if (pick < 7) {
-            e.cat = "STDIO";
-            e.name = "fread";
-        } else if (pick < 8) {
-            e.cat = "STDIO";
-            e.name = "fwrite";
-        } else {
-            e.cat = "app";
-            e.name = "compute";
-        }
-        const bool transfer = e.name == "read" || e.name == "write" ||
-                              e.name == "fread" || e.name == "fwrite";
-        if (e.cat != "app") e.fhash = FILE_HASHES[next(s) % 7];
-        if (transfer && e.cat == "POSIX" && i % 17 == 0) {
-            e.counter = true;
-            e.dur = 0;
-            const std::uint64_t cnt = 1 + next(s) % 20;
-            const std::uint64_t d = 50 + next(s) % 500;
-            e.args = {{"dftu_cnt", cnt},         {"dur_sum", d * cnt},
-                      {"dur_min", d / 2},        {"dur_max", d * 2},
-                      {"ret_sum", 4096 * cnt},   {"ret_min", 512},
-                      {"ret_max", 65536},        {"offset_sum", 8192 * cnt},
-                      {"offset_min", 0},         {"offset_max", 1 << 20},
-                      {"flops_sum", 1000 * cnt}, {"flops_min", 10},
-                      {"flops_max", 5000}};
-            out.push_back(std::move(e));
-            continue;
-        }
-        if (transfer) {
-            e.args.emplace_back("ret", 1 + next(s) % (1 << 20));
-            e.args.emplace_back("offset", next(s) % (1 << 20));
-            if (next(s) % 3 != 0) e.args.emplace_back("level", next(s) % 4);
-        } else if (e.name == "open") {
-            e.args.emplace_back("ret", 3 + next(s) % 100);
-        } else {
-            e.args.emplace_back("iter", static_cast<std::uint64_t>(i));
-        }
-        if (next(s) % 2 == 0) e.args.emplace_back("flops", next(s) % 100000);
+        set_kind(e, static_cast<std::size_t>(i), pick);
+        const bool transfer = has_transfer_name(e);
+        if (e.cat != "app") e.fhash = file_hash_for(next(s));
+        add_event_args(e, s, static_cast<std::size_t>(i), transfer, true);
         out.push_back(std::move(e));
     }
     return out;
@@ -264,18 +164,6 @@ dstd::String write_trace(dstd::CStringView dir, int n, dstd::Vector<Ev> events,
     }
     dstd::fs::remove(pfw).discard();
     return gz;
-}
-
-dstd::String lower(dstd::String s) {
-    for (char& c : s) c = dstd::to_ascii_lower(c);
-    return s;
-}
-
-bool is_transfer(const Ev& e) {
-    const dstd::String c = lower(e.cat);
-    return (c == "posix" || c == "stdio") &&
-           (e.name == "read" || e.name == "write" || e.name == "fread" ||
-            e.name == "fwrite");
 }
 
 struct Ask {
@@ -341,26 +229,9 @@ dstd::Map<Key, Truth> reference(
             t.pid_files.insert(trace::index::schemas::dft::agg::pid_file_id(
                 e.pid, file_of(e)));
         if (!e.fhash.empty()) t.files.insert(file_of(e));
-        const std::uint64_t end =
-            e.ts + (e.counter ? cfg.time_interval_us : e.dur);
-        auto [it, fresh] = t.spans.try_emplace(e.pid, e.ts, end);
-        if (!fresh) {
-            it->second.first = std::min(it->second.first, e.ts);
-            it->second.second = std::max(it->second.second, end);
-        }
-        if (e.counter) continue;
-        t.dur.push_back(static_cast<double>(e.dur));
-        for (const auto& [k, v] : e.args) {
-            if (k == "ret" && is_transfer(e))
-                t.size.push_back(static_cast<double>(v));
-            if (k == "offset") t.off.push_back(static_cast<double>(v));
-        }
+        add_extent_and_values(t, e, cfg.time_interval_us);
     }
     return out;
-}
-
-bool near(double a, double b, double scale, double tol) {
-    return std::abs(a - b) <= tol * std::max(scale, 1e-300);
 }
 
 void check_stat(const dataframe::FieldStat& a, const dataframe::FieldStat& b,
@@ -371,26 +242,12 @@ void check_stat(const dataframe::FieldStat& a, const dataframe::FieldStat& b,
     CHECK(a.sum == b.sum);
     CHECK(a.min == b.min);
     CHECK(a.max == b.max);
-    const double s2 = std::max(std::abs(a.cm2), std::abs(b.cm2));
-    CHECK(near(a.cm2, b.cm2, s2, MOMENT_TOL));
-    CHECK(near(a.cm3, b.cm3, std::pow(s2, 1.5), MOMENT_TOL));
-    CHECK(near(a.cm4, b.cm4, s2 * s2, MOMENT_TOL));
+    agg_events::check_central_moments(a, b, MOMENT_TOL);
     CHECK(near(a.moment_mean(), b.moment_mean(),
                std::max(std::abs(a.moment_mean()), 1.0), MOMENT_TOL));
 }
 
-double exact_rule(dstd::Span<const double> values, double q) {
-    dstd::Vector<double> v(values.begin(), values.end());
-    std::sort(v.begin(), v.end());
-    const std::size_t n = v.size();
-    if (q <= 0.0) return v.front();
-    if (q >= 1.0) return v.back();
-    const double pos = q * static_cast<double>(n - 1);
-    const auto lo = static_cast<std::size_t>(pos);
-    const double frac = pos - static_cast<double>(lo);
-    if (lo + 1 >= n) return v[lo];
-    return v[lo] * (1.0 - frac) + v[lo + 1] * frac;
-}
+using quantile_reference::exact_rule;
 
 void check_quantiles(const trace::index::schemas::dft::agg::QuantileStore& q,
                      dstd::Span<const double> truth, dstd::StringView what) {
@@ -443,14 +300,7 @@ void check_group(const trace::index::schemas::dft::agg::AggPartial& p,
     CHECK(p.pid_tids.count() == t.pid_tids.size());
     CHECK(p.pid_files.count() == t.pid_files.size());
     CHECK(p.files.count() == t.files.size());
-    REQUIRE(p.pid_spans.size() == t.spans.size());
-    std::size_t at = 0;
-    for (const auto& [pid, span] : t.spans) {
-        CHECK(p.pid_spans[at].pid == pid);
-        CHECK(p.pid_spans[at].first == span.first);
-        CHECK(p.pid_spans[at].last == span.second);
-        ++at;
-    }
+    check_pid_spans(p.pid_spans, t.spans);
 
     if (quantiles) {
         check_quantiles(p.duration_q, t.dur, "duration");
@@ -468,6 +318,21 @@ struct Fixture {
     dstd::String index_dir;
     dstd::String index_path;
 };
+
+void build_fixture_index(Fixture& fx, std::size_t checkpoint_size) {
+    trace::index::IndexerOptions o;
+    o.index_dir = fx.index_dir;
+    o.checkpoint_size = checkpoint_size;
+    o.aggregation = make_config(FIVE_SECONDS_US);
+    dftu_utils_test::ok(
+        dftu_utils_test::ok(
+            trace::index::Indexer::open(
+                dstd::Vector<dstd::String>(fx.files.begin(), fx.files.end()),
+                o))
+            .build());
+    fx.index_path = dstd::String(
+        trace::internal::determine_index_path(fx.files[0], fx.index_dir));
+}
 
 dstd::UniquePtr<Fixture> build(std::uint64_t interval_us, dstd::StringView tag,
                                bool cut_mid_line = false,
@@ -683,10 +548,7 @@ void check_same_stat(const dataframe::FieldStat& a,
                MOMENT_TOL));
     CHECK(a.min == b.min);
     CHECK(a.max == b.max);
-    const double s2 = std::max(std::abs(a.cm2), std::abs(b.cm2));
-    CHECK(near(a.cm2, b.cm2, s2, MOMENT_TOL));
-    CHECK(near(a.cm3, b.cm3, std::pow(s2, 1.5), MOMENT_TOL));
-    CHECK(near(a.cm4, b.cm4, s2 * s2, MOMENT_TOL));
+    agg_events::check_central_moments(a, b, MOMENT_TOL);
 }
 
 void check_same_quantiles(
@@ -1215,18 +1077,7 @@ TEST_SUITE("AggQuery") {
         fx->files.push_back(dftu_utils_test::write_gz_trace(
             fx->env.dir() + "/one.pfw.gz", text.str()));
         fx->index_dir = fx->env.dir() + "/idx_one";
-        trace::index::IndexerOptions o;
-        o.index_dir = fx->index_dir;
-        o.checkpoint_size = std::size_t{64} << 10;
-        o.aggregation = make_config(FIVE_SECONDS_US);
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(trace::index::Indexer::open(
-                                    dstd::Vector<dstd::String>(
-                                        fx->files.begin(), fx->files.end()),
-                                    o))
-                .build());
-        fx->index_path = dstd::String(
-            trace::internal::determine_index_path(fx->files[0], fx->index_dir));
+        build_fixture_index(*fx, std::size_t{64} << 10);
 
         auto indexer = dstd::make_shared<trace::index::gzip::GzipIndexer>(
             fx->files[0], fx->index_path, std::size_t{512} << 10, true);
@@ -1258,18 +1109,7 @@ TEST_SUITE("AggQuery") {
         fx->files.push_back(dftu_utils_test::write_gz_trace(
             fx->env.dir() + "/tiny.pfw.gz", text.str()));
         fx->index_dir = fx->env.dir() + "/idx_tiny";
-        trace::index::IndexerOptions o;
-        o.index_dir = fx->index_dir;
-        o.checkpoint_size = ONE_CHUNK;
-        o.aggregation = make_config(FIVE_SECONDS_US);
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(trace::index::Indexer::open(
-                                    dstd::Vector<dstd::String>(
-                                        fx->files.begin(), fx->files.end()),
-                                    o))
-                .build());
-        fx->index_path = dstd::String(
-            trace::internal::determine_index_path(fx->files[0], fx->index_dir));
+        build_fixture_index(*fx, ONE_CHUNK);
 
         AggQuery q = make_query(*fx, Ask{}, FIVE_SECONDS_US);
         q.config.compute_percentiles = false;
@@ -1314,18 +1154,7 @@ TEST_SUITE("AggQuery") {
         fx->files.push_back(dftu_utils_test::write_gz_trace(
             fx->env.dir() + "/odd.pfw.gz", text.str()));
         fx->index_dir = fx->env.dir() + "/idx_odd";
-        trace::index::IndexerOptions o;
-        o.index_dir = fx->index_dir;
-        o.checkpoint_size = std::size_t{64} << 20;
-        o.aggregation = make_config(FIVE_SECONDS_US);
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(trace::index::Indexer::open(
-                                    dstd::Vector<dstd::String>(
-                                        fx->files.begin(), fx->files.end()),
-                                    o))
-                .build());
-        fx->index_path = dstd::String(
-            trace::internal::determine_index_path(fx->files[0], fx->index_dir));
+        build_fixture_index(*fx, std::size_t{64} << 20);
 
         Ask ask;
         ask.by_pid = true;

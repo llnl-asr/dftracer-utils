@@ -1,43 +1,7 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/field_ref.h>
-#include <dftracer/utils/common/logging.h>
-#include <dftracer/utils/coro/channel.h>
-#include <dftracer/utils/domains/server/http_request.h>
-#include <dftracer/utils/domains/server/http_response.h>
-#include <dftracer/utils/domains/server/json_builder.h>
 #include <dftracer/utils/domains/server/router.h>
-#include <dftracer/utils/domains/server/signal_handler.h>
-#include <dftracer/utils/domains/server/trace_index.h>
-#include <dftracer/utils/domains/server/viz/calltree.h>
-#include <dftracer/utils/domains/server/viz/density.h>
 #include <dftracer/utils/domains/server/viz/handlers.h>
 #include <dftracer/utils/domains/server/viz/internal.h>
-#include <dftracer/utils/domains/server/viz/record_event.h>
-#include <dftracer/utils/domains/server/viz/scan.h>
-#include <dftracer/utils/domains/server/viz/summary_build.h>
-#include <dftracer/utils/domains/server/viz_api.h>
-#include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/span.h>
-#include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/to_chars.h>
-#include <dftracer/utils/dstd/transparent_string_hash.h>
-#include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/duql/query.h>
-#include <dftracer/utils/json/json_doc_guard.h>
-#include <dftracer/utils/json/json_value.h>
-#include <dftracer/utils/trace/views/view.h>
-#include <dftracer/utils/trace/views/view_aggregate.h>
-#include <dftracer/utils/trace/views/view_definition.h>
-#include <dftracer/utils/trace/views/view_planner_utility.h>
-#include <dftracer/utils/trace/views/view_scanner_utility.h>
-#include <simdjson.h>
-
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
-#include <cstdlib>
-#include <limits>
-#include <numeric>
 
 namespace dftracer::utils::domains::server {
 
@@ -55,11 +19,7 @@ struct HistBucket {
 template <typename BuilderType>
 void tag_invoke(simdjson::serialize_tag, BuilderType& b, const HistBucket& h) {
     b.start_object();
-    b.append_key_value("lo", h.lo);
-    b.append_comma();
-    b.append_key_value("hi", h.hi);
-    b.append_comma();
-    b.append_key_value("count", h.count);
+    append_members(b, "lo", h.lo, "hi", h.hi, "count", h.count);
     b.end_object();
 }
 
@@ -70,19 +30,13 @@ void tag_invoke(simdjson::serialize_tag, BuilderType& b, const HistBucket& h) {
 coro::CoroTask<HttpResponse> handle_viz_histogram(const HttpRequest& req,
                                                   const QueryParams& params,
                                                   TraceIndex& index) {
-    if (!params.has("begin") || !params.has("end"))
-        co_return HttpResponse::bad_request(
-            "Missing required parameters: begin, end");
-
-    auto win = parse_viz_window(params, index, req.path);
+    auto win = require_viz_window(params, index, req.path);
     if (!win) co_return std::move(win.error());
     double begin = win->begin;
     double end = win->end;
 
     const TraceFields fields(index.record_schema());
-    ViewDefinition view = build_viz_view(params, begin, end, 0, fields);
-    int limit = params.get_int("limit", 0);
-    if (limit < 0) limit = 0;
+    int limit = viz_limit(params);
     int nbuckets = params.get_int("buckets", 40);
     nbuckets = std::clamp(nbuckets, 4, 200);
 
@@ -94,17 +48,12 @@ coro::CoroTask<HttpResponse> handle_viz_histogram(const HttpRequest& req,
     dstd::Vector<const TraceIndex::FileInfo*> target_files =
         select_viz_target_files(index, params, begin, end);
     std::size_t slots = std::max<std::size_t>(1, index.max_concurrent());
-    bool single_file = !params.get("file").empty();
 
     struct DurAcc {
         dstd::Vector<double> durs;
     };
     views::View dv =
-        views::View::from_files(to_view_files(target_files))
-            .phase(views::Phase::Events)
-            .cancel_when([&req]() { return req.cancel_token.cancelled(); });
-    if (view.query) dv = dv.filter(*view.query);
-    if (!single_file || fields.by_path) dv = dv.time_range(begin, end);
+        viz_window_view(req, params, fields, target_files, begin, end);
     auto mapped = co_await dv.map_batches<DurAcc>(
         [&fields](DurAcc& a, dstd::Span<const dstd::StringView> events) {
             fields.for_each_event(events, [&a](dstd::StringView e) {
@@ -179,23 +128,9 @@ coro::CoroTask<HttpResponse> handle_viz_histogram(const HttpRequest& req,
     }
 
     sb.start_object();
-    sb.append_key_value("count", n);
-    sb.append_comma();
-    sb.append_key_value("min", vmin);
-    sb.append_comma();
-    sb.append_key_value("max", vmax);
-    sb.append_comma();
-    sb.append_key_value("mean", mean);
-    sb.append_comma();
-    sb.append_key_value("p50", pct(0.50));
-    sb.append_comma();
-    sb.append_key_value("p90", pct(0.90));
-    sb.append_comma();
-    sb.append_key_value("p95", pct(0.95));
-    sb.append_comma();
-    sb.append_key_value("p99", pct(0.99));
-    sb.append_comma();
-    sb.append_key_value("truncated", truncated);
+    append_members(sb, "count", n, "min", vmin, "max", vmax, "mean", mean,
+                   "p50", pct(0.50), "p90", pct(0.90), "p95", pct(0.95), "p99",
+                   pct(0.99), "truncated", truncated);
     sb.append_comma();
     dstd::Vector<HistBucket> buckets;
     buckets.reserve(static_cast<std::size_t>(nbuckets));

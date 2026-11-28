@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
@@ -123,15 +124,11 @@ struct KeyData {
     static std::int64_t int_cell(const Series& c, TypeId t, std::int64_t i) {
         switch (t) {
             case TypeId::Bool:
-                return (c.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1;
             case TypeId::Int8:
-                return c.data<std::int8_t>()[i];
             case TypeId::Int16:
-                return c.data<std::int16_t>()[i];
             case TypeId::Int32:
-                return c.data<std::int32_t>()[i];
             case TypeId::Int64:
-                return c.data<std::int64_t>()[i];
+                return read_signed_flat(c, t, i);
             case TypeId::Uint8:
                 return c.data<std::uint8_t>()[i];
             case TypeId::Uint16:

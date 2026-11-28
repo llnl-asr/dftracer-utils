@@ -3,6 +3,7 @@
 #include <dftracer/utils/dataframe/agg/computed.h>
 #include <dftracer/utils/dataframe/agg_expr.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/borrowed_inputs.h>
 #include <dftracer/utils/dataframe/internal/expr_handle.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
@@ -312,14 +313,8 @@ std::int32_t dftu_dataframe_group_agg_expr(
         if (specs[i].by) s.by = dataframe::expr_handle_unwrap(specs[i].by);
         cxx.push_back(std::move(s));
     }
-    dftracer::utils::dstd::Vector<dataframe::Series> owned;
-    dftracer::utils::dstd::Vector<const dataframe::Series*> cols;
-    owned.reserve(static_cast<std::size_t>(n_inputs));
-    cols.reserve(static_cast<std::size_t>(n_inputs));
-    for (std::int32_t i = 0; i < n_inputs; ++i) {
-        owned.emplace_back(const_cast<dftu_series*>(inputs[i]));
-        cols.push_back(&owned.back());
-    }
+    const dataframe::BorrowedInputs borrowed(inputs, n_inputs);
+    const auto& cols = borrowed.cols;
     std::int32_t written = -1;
     if (auto out = dataframe::group_agg_expr(dataframe::expr_handle_unwrap(key),
                                              cxx, cols, "key")) {
@@ -328,7 +323,5 @@ std::int32_t dftu_dataframe_group_agg_expr(
             out_values[i - 1] = out->columns[i].release();
         written = n_specs;
     }
-    for (dataframe::Series& c : owned)
-        c.release();  // borrowed inputs, do not free
     return written;
 }

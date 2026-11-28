@@ -12,6 +12,9 @@
 //   view_api_bench [events] [workdir] [case-substring]
 
 #include <bench_ok.h>
+#include <bench_run.h>
+#include <bench_stats.h>
+#include <bench_trace.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/expr.h>
@@ -27,7 +30,6 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/views/typed_rows.h>
 #include <dftracer/utils/trace/views/view.h>
@@ -52,74 +54,19 @@ duql::Query parsed_query(dstd::StringView text) {
     return std::move(*parsed);
 }
 
-/// Prints the error and exits with 1 when a setup call failed.
-template <class T>
-void require_ok(const dftracer::utils::dstd::Expected<
-                    T, dftracer::utils::dstd::Error>& result,
-                dftracer::utils::dstd::CStringView what) {
-    if (result.has_value()) return;
-    const auto& error = result.error();
-    std::fprintf(stderr, "%s failed: %.*s %.*s\n", what.c_str(),
-                 static_cast<int>(error.name().size()), error.name().data(),
-                 static_cast<int>(error.message().size()),
-                 error.message().data());
-    std::exit(1);
-}
+using dftu::bench::median;
+using dftu::bench::require_ok;
+using dftu::bench::run;
+using dftu::bench::seconds;
 
 constexpr int WARMUPS = 5;
 constexpr int RUNS = 20;
 constexpr double MAX_SLOWDOWN = 0.05;
 
-template <class T>
-T run(coro::CoroTask<T> t) {
-    return dftu::bench::ok(default_runtime().submit(std::move(t)).get());
-}
-
-template <class T>
-T run(coro::CoroTask<dstd::Result<T>> t) {
-    return dftu::bench::ok(default_runtime().submit(std::move(t)).get());
-}
-
-// A multi-member trace: POSIX/STDIO reads and writes across pids with a
-// string and a numeric arg, one gzip member per ~1 MB of lines.
+// A multi-member trace of dftu::bench::write_posix_trace.
 dstd::String write_trace(dstd::StringView dir, std::int64_t events) {
     const dstd::String gz = dstd::String(dir) + "/bench.pfw.gz";
-    require_ok(dstd::fs::write_file(gz, {}), "write_file");
-    fileio::compress::GzipMemberCompressor comp(6);
-    const char* names[] = {"read", "write", "open", "close", "fread", "fwrite"};
-    const char* cats[] = {"POSIX", "POSIX", "POSIX", "POSIX", "STDIO", "STDIO"};
-    std::mt19937_64 rng(7);
-    dstd::String chunk;
-    auto flush = [&] {
-        if (chunk.empty()) return;
-        auto m = comp.compress_member(
-            reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size());
-        if (!m) {
-            std::fprintf(stderr, "compress failed\n");
-            std::exit(1);
-        }
-        require_ok(
-            dstd::fs::append_file(
-                gz, dstd::StringView(reinterpret_cast<const char*>(m->data()),
-                                     m->size())),
-            "append_file");
-        chunk.clear();
-    };
-    for (std::int64_t i = 0; i < events; ++i) {
-        const std::size_t k = rng() % 6;
-        chunk += R"({"ph":1,"name":")";
-        chunk += names[k];
-        chunk += R"(","cat":")";
-        chunk += cats[k];
-        chunk += R"(","pid":)" + dstd::to_string(rng() % 16);
-        chunk += R"(,"tid":)" + dstd::to_string(rng() % 4);
-        chunk += R"(,"ts":)" + dstd::to_string(1000 + i * 10);
-        chunk += R"(,"dur":)" + dstd::to_string(1 + rng() % 500);
-        chunk += R"(,"args":{"fname":"/data/f)" + dstd::to_string(rng() % 64);
-        chunk += R"(","size":)" + dstd::to_string(rng() % 65536) + "}}\n";
-        if (chunk.size() > (1u << 20)) flush();
-    }
-    flush();
+    dftu::bench::write_posix_trace(gz, events, 7);
     return gz;
 }
 
@@ -127,67 +74,35 @@ dstd::String write_trace(dstd::StringView dir, std::int64_t events) {
 // few chunks.
 dstd::String write_clustered(dstd::StringView dir, std::int64_t events) {
     const dstd::String gz = dstd::String(dir) + "/clustered.pfw.gz";
-    require_ok(dstd::fs::write_file(gz, {}), "write_file");
-    fileio::compress::GzipMemberCompressor comp(6);
-    dstd::String chunk;
-    auto flush = [&] {
-        if (chunk.empty()) return;
-        auto m = comp.compress_member(
-            reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size());
-        if (!m) {
-            std::fprintf(stderr, "compress failed\n");
-            std::exit(1);
-        }
-        require_ok(
-            dstd::fs::append_file(
-                gz, dstd::StringView(reinterpret_cast<const char*>(m->data()),
-                                     m->size())),
-            "append_file");
-        chunk.clear();
-    };
+    dftu::bench::GzMembers out(gz);
+    dstd::String& chunk = out.chunk();
     for (std::int64_t i = 0; i < events; ++i) {
         chunk += R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1)";
         chunk += R"(,"ts":)" + dstd::to_string(1000 + i * 10);
         chunk += R"(,"dur":)" + dstd::to_string(1 + i % 500);
         chunk += R"(,"args":{"blk":)" + dstd::to_string(i / 10000) + "}}\n";
-        if (chunk.size() > (1u << 20)) flush();
+        out.end_line();
     }
-    flush();
+    out.flush();
     return gz;
 }
 
 // The same records without a ph, read by path.
 dstd::String write_generic(dstd::StringView dir, std::int64_t records) {
     const dstd::String gz = dstd::String(dir) + "/bench.ndjson.gz";
-    require_ok(dstd::fs::write_file(gz, {}), "write_file");
-    fileio::compress::GzipMemberCompressor comp(6);
+    dftu::bench::GzMembers out(gz);
     const char* ops[] = {"read", "write", "open", "close"};
     std::mt19937_64 rng(7);
-    dstd::String chunk;
-    auto flush = [&] {
-        if (chunk.empty()) return;
-        auto m = comp.compress_member(
-            reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size());
-        if (!m) {
-            std::fprintf(stderr, "compress failed\n");
-            std::exit(1);
-        }
-        require_ok(
-            dstd::fs::append_file(
-                gz, dstd::StringView(reinterpret_cast<const char*>(m->data()),
-                                     m->size())),
-            "append_file");
-        chunk.clear();
-    };
+    dstd::String& chunk = out.chunk();
     for (std::int64_t i = 0; i < records; ++i) {
         chunk += R"({"op":")";
         chunk += ops[rng() % 4];
         chunk += R"(","lat":)" + dstd::to_string(1 + rng() % 500);
         chunk += R"(,"io":{"file":"/data/f)" + dstd::to_string(rng() % 64);
         chunk += R"(","size":)" + dstd::to_string(rng() % 65536) + "}}\n";
-        if (chunk.size() > (1u << 20)) flush();
+        out.end_line();
     }
-    flush();
+    out.flush();
     return gz;
 }
 
@@ -232,17 +147,6 @@ dstd::Vector<Row> rows_via_collect(const View& v,
     for (std::int64_t r = 0; r < f.num_rows(); ++r)
         fill(f, at, r, out[static_cast<std::size_t>(r)]);
     return out;
-}
-
-double seconds(dstd::FunctionRef<void()> f) {
-    const auto t0 = dstd::steady_now();
-    f();
-    return std::chrono::duration<double>(dstd::steady_now() - t0).count();
-}
-
-double median(dstd::Vector<double> v) {
-    std::sort(v.begin(), v.end());
-    return v[v.size() / 2];
 }
 
 // 95% bootstrap interval of median(view) / median(base).
@@ -312,36 +216,32 @@ int main(int argc, char** argv) {
         cases.push_back(
             Case{name.c_str(), std::move(baseline), std::move(view)});
     };
-    add(
-        "typed rows vs collect + read",
-        [&] {
-            rows_via_collect<EventRow>(
-                tv, event_columns,
-                [](const dataframe::DataFrame& f,
-                   dstd::Span<const std::size_t> col_idx, std::int64_t r,
-                   EventRow& row) {
-                    row.name.value =
-                        dstd::String(f.columns[col_idx[0]].string_at(r));
-                    row.dur.value = int_at(f, col_idx[1], r);
-                    row.size.value = int_at(f, col_idx[2], r);
-                });
-        },
-        [&] { run(rows<EventRow>(tv)); });
-    add(
-        "generic typed rows vs collect + read",
-        [&] {
-            rows_via_collect<GenericRow>(
-                gv, generic_columns,
-                [](const dataframe::DataFrame& f,
-                   dstd::Span<const std::size_t> col_idx, std::int64_t r,
-                   GenericRow& row) {
-                    row.op.value =
-                        dstd::String(f.columns[col_idx[0]].string_at(r));
-                    row.lat.value = int_at(f, col_idx[1], r);
-                    row.size.value = int_at(f, col_idx[2], r);
-                });
-        },
-        [&] { run(rows<GenericRow>(gv)); });
+    // rows<Row>() against collect() followed by reading each row into the
+    // struct; `text` and `number` name its first two fields.
+    const auto add_typed = [&add]<class Row, class Text, class Number>(
+                               dstd::CStringView name, const View& view,
+                               dstd::Span<const dstd::String> columns,
+                               Text Row::* text, Number Row::* number) {
+        add(
+            name,
+            [&view, columns, text, number] {
+                rows_via_collect<Row>(
+                    view, columns,
+                    [text, number](const dataframe::DataFrame& f,
+                                   dstd::Span<const std::size_t> col_idx,
+                                   std::int64_t r, Row& row) {
+                        (row.*text).value =
+                            dstd::String(f.columns[col_idx[0]].string_at(r));
+                        (row.*number).value = int_at(f, col_idx[1], r);
+                        row.size.value = int_at(f, col_idx[2], r);
+                    });
+            },
+            [&view] { run(rows<Row>(view)); });
+    };
+    add_typed("typed rows vs collect + read", tv, event_columns,
+              &EventRow::name, &EventRow::dur);
+    add_typed("generic typed rows vs collect + read", gv, generic_columns,
+              &GenericRow::op, &GenericRow::lat);
     add(
         "agg name: count, sum dur",
         [&] {

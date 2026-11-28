@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/utf8.h>
 #include <dftracer/utils/yaml/flow_parser.h>
 #include <dftracer/utils/yaml/key_set.h>
 #include <dftracer/utils/yaml/line_index.h>
@@ -261,11 +262,12 @@ PlainScan scan_plain(dstd::StringView t, std::uint32_t from,
     return scan;
 }
 
-// The top-level node that follows `---` on the line, which starts at `k`.
-bool classify_root_doc(dstd::StringView t, std::uint32_t k, std::uint32_t end,
-                       LineParts& pt) {
-    pt.kind = LineKind::RootDoc;
-    pt.content = k;
+// The value that starts at `k` and runs to `end`. `dash_message` says why a
+// sequence entry cannot start there. Forced inline: as a call, it makes the
+// per-line classifier of both callers slower.
+DFTRACER_UTILS_ALWAYS_INLINE inline bool classify_value(
+    dstd::StringView t, std::uint32_t k, std::uint32_t end, LineParts& pt,
+    dstd::StringView dash_message) {
     const char c = t[k];
     if (c == '|' || c == '>') return classify_block_header(t, k, end, pt);
     if (c == '"' || c == '\'') {
@@ -290,10 +292,7 @@ bool classify_root_doc(dstd::StringView t, std::uint32_t k, std::uint32_t end,
         return true;
     }
     if (!check_lead(t, k, end, false, pt)) return false;
-    if (is_item_dash(t, k, end))
-        return refuse(pt, k,
-                      "a sequence entry cannot start on the line of a "
-                      "document marker");
+    if (is_item_dash(t, k, end)) return refuse(pt, k, dash_message);
     const PlainScan scan = scan_plain(t, k, end);
     if (scan.sep != NONE)
         return refuse(pt, scan.sep,
@@ -304,6 +303,16 @@ bool classify_root_doc(dstd::StringView t, std::uint32_t k, std::uint32_t end,
     pt.val_e = ve;
     if (scan.comment != NONE) pt.flags |= line_flag::COMMENT;
     return true;
+}
+
+// The top-level node that follows `---` on the line, which starts at `k`.
+bool classify_root_doc(dstd::StringView t, std::uint32_t k, std::uint32_t end,
+                       LineParts& pt) {
+    pt.kind = LineKind::RootDoc;
+    pt.content = k;
+    return classify_value(t, k, end, pt,
+                          "a sequence entry cannot start on the line of a "
+                          "document marker");
 }
 
 // The classifier of a line, which classify_line wraps. A TAB that follows the
@@ -473,42 +482,8 @@ bool classify_content(dstd::StringView t, std::uint32_t start,
         pt.flags |= line_flag::VAL_EMPTY | line_flag::COMMENT;
         return true;
     }
-    const char vc = t[v];
-    if (vc == '|' || vc == '>') return classify_block_header(t, v, end, pt);
-    if (vc == '"' || vc == '\'') {
-        Quoted q;
-        if (!scan_quoted(t, v, end, q)) {
-            open_quote(pt, v, end);
-            return true;
-        }
-        bool has_comment = false;
-        std::uint32_t stray = 0;
-        if (!ends_in_comment_or_nothing(t, q.after, end, has_comment, stray))
-            return refuse(pt, stray, "unexpected text after a quoted scalar");
-        pt.val_s = v + 1;
-        pt.val_e = q.inner_end;
-        pt.flags |= line_flag::VAL_QUOTED;
-        if (q.esc) pt.flags |= line_flag::VAL_ESC;
-        if (has_comment) pt.flags |= line_flag::COMMENT;
-        return true;
-    }
-    if (vc == '[' || vc == '{') {
-        open_flow(pt, v);
-        return true;
-    }
-    if (!check_lead(t, v, end, false, pt)) return false;
-    if (is_item_dash(t, v, end))
-        return refuse(pt, v, "a sequence entry is not allowed in this context");
-    const PlainScan scan = scan_plain(t, v, end);
-    if (scan.sep != NONE)
-        return refuse(pt, scan.sep,
-                      "mapping values are not allowed in this context");
-    std::uint32_t ve = scan.comment != NONE ? scan.comment : end;
-    while (ve > v && is_white(t[ve - 1])) --ve;
-    pt.val_s = v;
-    pt.val_e = ve;
-    if (scan.comment != NONE) pt.flags |= line_flag::COMMENT;
-    return true;
+    return classify_value(t, v, end, pt,
+                          "a sequence entry is not allowed in this context");
 }
 
 }  // namespace
@@ -542,32 +517,15 @@ std::uint32_t find_bad_utf8(dstd::StringView t, std::uint32_t from,
     for (; i < to; ++i) {
         const auto c = static_cast<unsigned char>(t[i]);
         if (c < 0x80) continue;
-        const auto n1 = i + 1 < size ? static_cast<unsigned char>(t[i + 1]) : 0;
-        const auto n2 = i + 2 < size ? static_cast<unsigned char>(t[i + 2]) : 0;
-        const auto n3 = i + 3 < size ? static_cast<unsigned char>(t[i + 3]) : 0;
-        std::uint32_t len = 0;
-        if (c >= 0xC2 && c <= 0xDF) {
-            len = 2;
-            if ((n1 & 0xC0) != 0x80) return i;
-            if (c == 0xC2 &&
-                ((n1 >= 0x80 && n1 <= 0x84) || (n1 >= 0x86 && n1 <= 0x9F)))
-                return i;
-        } else if (c >= 0xE0 && c <= 0xEF) {
-            len = 3;
-            if ((n1 & 0xC0) != 0x80 || (n2 & 0xC0) != 0x80) return i;
-            if (c == 0xE0 && n1 < 0xA0) return i;
-            if (c == 0xED && n1 > 0x9F) return i;
-            if (c == 0xEF && n1 == 0xBF && (n2 == 0xBE || n2 == 0xBF)) return i;
-        } else if (c >= 0xF0 && c <= 0xF4) {
-            len = 4;
-            if ((n1 & 0xC0) != 0x80 || (n2 & 0xC0) != 0x80 ||
-                (n3 & 0xC0) != 0x80)
-                return i;
-            if (c == 0xF0 && n1 < 0x90) return i;
-            if (c == 0xF4 && n1 > 0x8F) return i;
-        } else {
+        const auto* const p = reinterpret_cast<const unsigned char*>(&t[i]);
+        const auto len =
+            static_cast<std::uint32_t>(dstd::utf8_sequence_size(p, size - i));
+        if (len == 0) return i;
+        if (c == 0xC2 &&
+            ((p[1] >= 0x80 && p[1] <= 0x84) || (p[1] >= 0x86 && p[1] <= 0x9F)))
             return i;
-        }
+        if (c == 0xEF && p[1] == 0xBF && (p[2] == 0xBE || p[2] == 0xBF))
+            return i;
         // The bytes of the sequence past the end of this range are checked
         // above, so only the count that lies beyond `to` is left open.
         if (i + len > to) {

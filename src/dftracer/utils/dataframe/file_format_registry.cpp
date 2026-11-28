@@ -5,6 +5,7 @@
 
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/internal/cached_state.h>
 #include <dftracer/utils/dataframe/internal/file_format_registry.h>
 #include <dftracer/utils/dataframe/internal/lazyframe_handle.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -34,41 +35,6 @@ namespace {
 /// How many leading bytes of a file a format sees when it is probed.
 constexpr std::size_t PROBE_HEAD_BYTES = 4096;
 
-struct Registries {
-    std::mutex mutex;
-    dstd::Optional<
-        dstd::HashMap<dstd::String, dstd::SharedPtr<FileFormatFactory>>>
-        formats;
-    dstd::Optional<dstd::HashMap<dstd::String, dstd::SharedPtr<SinkFactory>>>
-        sinks;
-};
-
-Registries& registries() {
-    Registries& held = dstd::Singleton<Registries>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            Registries& dropped = dstd::Singleton<Registries>::get();
-            const std::lock_guard<std::mutex> lock(dropped.mutex);
-            dropped.formats.reset();
-            dropped.sinks.reset();
-        });
-        return true;
-    }();
-    return held;
-}
-
-dstd::HashMap<dstd::String, dstd::SharedPtr<FileFormatFactory>>& formats() {
-    Registries& r = registries();
-    if (!r.formats) r.formats.emplace();
-    return *r.formats;
-}
-
-dstd::HashMap<dstd::String, dstd::SharedPtr<SinkFactory>>& sinks() {
-    Registries& r = registries();
-    if (!r.sinks) r.sinks.emplace();
-    return *r.sinks;
-}
-
 /// The leading PROBE_HEAD_BYTES of `path`, shorter when the file is.
 dstd::Result<dstd::Vector<std::uint8_t>> read_head(dstd::StringView path) {
     auto opened = dstd::File::open(dstd::PathView(path), {});
@@ -91,100 +57,59 @@ int clamped_score(int score) {
     return score;
 }
 
+// Registers `factory` under its own name; `kind` and `noun` word the errors.
+template <class Factory>
+dstd::Result<void> register_factory(dstd::StringView kind,
+                                    dstd::StringView noun,
+                                    dstd::SharedPtr<Factory> factory) {
+    if (!factory)
+        return common::make_error<"{} register: the {} must be set">(
+            common::ErrorCode::InvalidArgument, kind, noun);
+    const dstd::StringView name = factory->name();
+    if (name.empty())
+        return common::make_error<"{} register: the name must be set">(
+            common::ErrorCode::InvalidArgument, kind);
+    if (!NameRegistry<Factory>::add(name, std::move(factory)))
+        return common::make_error<"{} '{}' is already registered">(
+            common::ErrorCode::InvalidArgument, kind, name);
+    return {};
+}
+
 }  // namespace
 
 dstd::Result<void> register_file_format(
     dstd::SharedPtr<FileFormatFactory> format) {
-    if (!format)
-        return common::make_error<
-            "file format register: the format must be set">(
-            common::ErrorCode::InvalidArgument);
-    const dstd::StringView name = format->name();
-    if (name.empty())
-        return common::make_error<"file format register: the name must be set">(
-            common::ErrorCode::InvalidArgument);
-    std::lock_guard<std::mutex> lock(registries().mutex);
-    auto& reg = formats();
-    if (reg.find(name) != reg.end())
-        return common::make_error<"file format '{}' is already registered">(
-            common::ErrorCode::InvalidArgument, name);
-    reg.emplace(dstd::String(name), std::move(format));
-    return {};
+    return register_factory("file format", "format", std::move(format));
 }
 
 bool unregister_file_format(dstd::StringView name) {
-    dstd::SharedPtr<FileFormatFactory> removed;
-    {
-        std::lock_guard<std::mutex> lock(registries().mutex);
-        auto& reg = formats();
-        auto it = reg.find(name);
-        if (it == reg.end()) return false;
-        removed = std::move(it->second);
-        reg.erase(it);
-    }
-    // Released outside the lock: the format's destructor may be plugin code.
-    return true;
+    return NameRegistry<FileFormatFactory>::remove(name);
 }
 
 dstd::SharedPtr<FileFormatFactory> find_file_format(dstd::StringView name) {
-    std::lock_guard<std::mutex> lock(registries().mutex);
-    auto& reg = formats();
-    auto it = reg.find(name);
-    if (it == reg.end()) return nullptr;
-    return it->second;
+    return NameRegistry<FileFormatFactory>::find(name);
 }
 
 dstd::Result<void> register_sink(dstd::SharedPtr<SinkFactory> sink) {
-    if (!sink)
-        return common::make_error<"sink register: the sink must be set">(
-            common::ErrorCode::InvalidArgument);
-    const dstd::StringView name = sink->name();
-    if (name.empty())
-        return common::make_error<"sink register: the name must be set">(
-            common::ErrorCode::InvalidArgument);
-    std::lock_guard<std::mutex> lock(registries().mutex);
-    auto& reg = sinks();
-    if (reg.find(name) != reg.end())
-        return common::make_error<"sink '{}' is already registered">(
-            common::ErrorCode::InvalidArgument, name);
-    reg.emplace(dstd::String(name), std::move(sink));
-    return {};
+    return register_factory("sink", "sink", std::move(sink));
 }
 
 bool unregister_sink(dstd::StringView name) {
-    dstd::SharedPtr<SinkFactory> removed;
-    {
-        std::lock_guard<std::mutex> lock(registries().mutex);
-        auto& reg = sinks();
-        auto it = reg.find(name);
-        if (it == reg.end()) return false;
-        removed = std::move(it->second);
-        reg.erase(it);
-    }
-    return true;
+    return NameRegistry<SinkFactory>::remove(name);
 }
 
 dstd::SharedPtr<SinkFactory> find_sink(dstd::StringView name) {
-    std::lock_guard<std::mutex> lock(registries().mutex);
-    auto& reg = sinks();
-    auto it = reg.find(name);
-    if (it == reg.end()) return nullptr;
-    return it->second;
+    return NameRegistry<SinkFactory>::find(name);
 }
 
 dstd::Vector<dstd::String> registered_sink_names() {
-    dstd::Vector<dstd::String> names;
-    std::lock_guard<std::mutex> lock(registries().mutex);
-    auto& reg = sinks();
-    names.reserve(reg.size());
-    for (const auto& entry : reg) names.push_back(entry.first);
+    dstd::Vector<dstd::String> names = NameRegistry<SinkFactory>::names();
     std::sort(names.begin(), names.end());
     return names;
 }
 
 bool has_file_formats() {
-    std::lock_guard<std::mutex> lock(registries().mutex);
-    return registries().formats && !registries().formats->empty();
+    return !NameRegistry<FileFormatFactory>::names().empty();
 }
 
 namespace {
@@ -232,14 +157,8 @@ TraceHook& trace_hook() { return dstd::Singleton<TraceHook>::get(); }
 }  // namespace
 
 dstd::Vector<dstd::String> reader_names() {
-    dstd::Vector<dstd::String> names;
+    dstd::Vector<dstd::String> names = NameRegistry<FileFormatFactory>::names();
     names.push_back(dstd::String(BUILTIN_READER));
-    {
-        std::lock_guard<std::mutex> lock(registries().mutex);
-        if (registries().formats)
-            for (const auto& entry : *registries().formats)
-                names.push_back(entry.first);
-    }
     std::sort(names.begin(), names.end());
     return names;
 }
@@ -256,15 +175,7 @@ dstd::Result<Reader> claim_reader(dstd::StringView path,
             common::ErrorCode::InvalidArgument, forced, known);
     }
     // A snapshot, so the plugins' probe() runs without the registry lock.
-    dstd::Vector<dstd::SharedPtr<FileFormatFactory>> candidates;
-    {
-        std::lock_guard<std::mutex> lock(registries().mutex);
-        if (registries().formats) {
-            candidates.reserve(registries().formats->size());
-            for (const auto& entry : *registries().formats)
-                candidates.push_back(entry.second);
-        }
-    }
+    const auto candidates = NameRegistry<FileFormatFactory>::snapshot();
     auto head = read_head(path);
     if (!head) return head.error();
 

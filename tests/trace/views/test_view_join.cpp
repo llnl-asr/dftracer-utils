@@ -14,20 +14,10 @@ using namespace test_view_common;
 
 namespace {
 
-std::int64_t col_of(const dataframe::DataFrame& b, dstd::StringView name) {
-    for (std::size_t i = 0; i < b.names.size(); ++i)
-        if (b.names[i] == name) return static_cast<std::int64_t>(i);
-    return -1;
-}
-std::int64_t row_of(const dataframe::DataFrame& b, dstd::StringView key) {
-    for (std::int64_t i = 0; i < b.num_rows(); ++i)
-        if (b.columns[0].string_at(i) == key) return i;
-    return -1;
-}
 double num(const dataframe::DataFrame& b, dstd::StringView col,
            std::int64_t row) {
     const dataframe::Series& c =
-        b.columns[static_cast<std::size_t>(col_of(b, col))];
+        b.columns[static_cast<std::size_t>(bcol(b, col))];
     switch (c.type()) {
         case dataframe::TypeId::Int64:
             return static_cast<double>(c.data<std::int64_t>()[row]);
@@ -39,7 +29,7 @@ double num(const dataframe::DataFrame& b, dstd::StringView col,
 }
 bool is_null(const dataframe::DataFrame& b, dstd::StringView col,
              std::int64_t row) {
-    return b.columns[static_cast<std::size_t>(col_of(b, col))].is_null(row);
+    return b.columns[static_cast<std::size_t>(bcol(b, col))].is_null(row);
 }
 
 }  // namespace
@@ -65,12 +55,12 @@ TEST_SUITE("ViewJoin") {
                 run(left.join(right.lazy(), {"cat"}, dataframe::JoinHow::Inner)
                         .collect());
             REQUIRE(j.num_rows() == 1);
-            const std::int64_t p = row_of(j, "posix");
+            const std::int64_t p = brow(j, "posix");
             REQUIRE(p >= 0);
             CHECK(num(j, "n", p) == doctest::Approx(30.0));
             // dur = 10 + i for i in [0,30): sum(10..39) = 735.
             CHECK(num(j, "s", p) == doctest::Approx(735.0));
-            CHECK(row_of(j, "stdio") == -1);
+            CHECK(brow(j, "stdio") == -1);
         }
 
         SUBCASE("Left keeps all left keys; unmatched null the right side") {
@@ -81,7 +71,7 @@ TEST_SUITE("ViewJoin") {
             REQUIRE(j.num_rows() == 2);
             CHECK(j.columns[0].string_at(0) == "posix");
             CHECK(j.columns[0].string_at(1) == "stdio");
-            const std::int64_t s = row_of(j, "stdio");
+            const std::int64_t s = brow(j, "stdio");
             REQUIRE(s >= 0);
             CHECK(num(j, "n", s) == doctest::Approx(20.0));
             CHECK(is_null(j, "s", s));

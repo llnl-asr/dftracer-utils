@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/internal/cached_state.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -18,36 +19,15 @@ struct Tables {
     dstd::StringViewMap<std::uint32_t> ids;
 };
 
-struct Zones {
-    std::mutex mutex;
-    dstd::Optional<Tables> tables;
-};
-
-Zones& zones() {
-    Zones& held = dstd::Singleton<Zones>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            Zones& dropped = dstd::Singleton<Zones>::get();
-            const std::lock_guard<std::mutex> lock(dropped.mutex);
-            dropped.tables.reset();
-        });
-        return true;
-    }();
-    return held;
-}
-
-Tables& tables(Zones& z) {
-    if (!z.tables) z.tables.emplace();
-    return *z.tables;
-}
+using Zones = CachedState<Tables>;
 
 }  // namespace
 
 std::uint32_t intern_timezone(dstd::StringView name) {
     if (name.empty()) return 0;
-    Zones& z = zones();
+    Zones& z = Zones::get();
     const std::lock_guard<std::mutex> lock(z.mutex);
-    Tables& t = tables(z);
+    Tables& t = z.locked();
     if (const auto it = t.ids.find(name); it != t.ids.end()) return it->second;
     const auto id = static_cast<std::uint32_t>(t.names.size());
     t.names.emplace_back(name);
@@ -56,9 +36,9 @@ std::uint32_t intern_timezone(dstd::StringView name) {
 }
 
 dstd::StringView timezone_name(std::uint32_t id) {
-    Zones& z = zones();
+    Zones& z = Zones::get();
     const std::lock_guard<std::mutex> lock(z.mutex);
-    return tables(z).names.at(id);
+    return z.locked().names.at(id);
 }
 
 }  // namespace dftracer::utils::dataframe

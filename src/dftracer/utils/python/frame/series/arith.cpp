@@ -72,41 +72,43 @@ bool align_operands(Series*& a, Series*& b, dataframe::AlignedSeries& store) {
 // and the column is not (numpy's weak-scalar rule).
 enum class ScalarOp { Add, Sub, Mul, Div };
 
+// `fn(v, type)` with a Python number as an f64 (a float) or an i64 (an int),
+// and the result type of that choice; null with the error set when it is
+// neither.
+template <class Fn>
+PyObject* with_number(PyObject* value, Fn fn) {
+    if (PyFloat_Check(value)) {
+        const double v = PyFloat_AsDouble(value);
+        if (v == -1.0 && PyErr_Occurred()) return nullptr;
+        return fn(v, TypeId::Float64);
+    }
+    const long long v = PyLong_AsLongLong(value);
+    if (v == -1 && PyErr_Occurred()) return nullptr;
+    return fn(static_cast<std::int64_t>(v), TypeId::Int64);
+}
+
 template <class T>
 PyObject* scalar_apply(Series* a, ScalarOp op, T v, TypeId out_type) {
-    const TypeId a_type = a->type();
+    auto run = [&](auto kernel_fn) {
+        return make_arith_series(named_like(kernel(*a, kernel_fn), *a),
+                                 a->type(), out_type);
+    };
     if (op == ScalarOp::Mul)
-        return make_arith_series(
-            named_like(kernel(*a, [&] { return dataframe::mul_scalar(*a, v); }),
-                       *a),
-            a_type, out_type);
+        return run([&] { return dataframe::mul_scalar(*a, v); });
     if (op == ScalarOp::Div)
-        return make_arith_series(
-            named_like(kernel(*a, [&] { return dataframe::div_scalar(*a, v); }),
-                       *a),
-            a_type, out_type);
-    return make_arith_series(
-        named_like(kernel(*a,
-                          [&] {
-                              return dataframe::add_scalar(
-                                  *a, op == ScalarOp::Sub ? -v : v);
-                          }),
-                   *a),
-        a_type, out_type);
+        return run([&] { return dataframe::div_scalar(*a, v); });
+    return run([&] {
+        return dataframe::add_scalar(*a, op == ScalarOp::Sub ? -v : v);
+    });
 }
 
 PyObject* scalar_op(PyObject* self, PyObject* value, ScalarOp op) {
     Held held_a(self);
     Series* a = held_a.get();
     if (!a) return nullptr;
-    if (PyFloat_Check(value)) {
-        double v = PyFloat_AsDouble(value);
-        if (v == -1.0 && PyErr_Occurred()) return nullptr;
-        return scalar_apply(a, op, v, TypeId::Float64);
-    }
-    long long v = PyLong_AsLongLong(value);
-    if (v == -1 && PyErr_Occurred()) return nullptr;
-    return scalar_apply(a, op, static_cast<std::int64_t>(v), TypeId::Int64);
+    return with_number(value, [&](auto v, TypeId out_type) {
+        return scalar_apply(a, op, v, out_type);
+    });
 }
 
 Series add_or_concat(const Series& a, const Series& b) {
@@ -162,9 +164,7 @@ static PyObject* extra_apply(PyObject* self, PyObject* other, ExtraOp op,
                                  b->type());
     }
     const bool rev = reverse;
-    if (PyFloat_Check(other)) {
-        const double v = PyFloat_AsDouble(other);
-        if (v == -1.0 && PyErr_Occurred()) return nullptr;
+    return with_number(other, [&](auto v, TypeId out_type) {
         Series out = kernel(*a, [&] {
             return op == ExtraOp::FloorDiv
                        ? dataframe::floordiv_scalar(*a, v, rev)
@@ -172,18 +172,8 @@ static PyObject* extra_apply(PyObject* self, PyObject* other, ExtraOp op,
                                         : dataframe::pow_scalar(*a, v, rev);
         });
         return make_arith_series(named_like(std::move(out), *a), a->type(),
-                                 TypeId::Float64);
-    }
-    const long long v = PyLong_AsLongLong(other);
-    if (v == -1 && PyErr_Occurred()) return nullptr;
-    const auto iv = static_cast<std::int64_t>(v);
-    Series out = kernel(*a, [&] {
-        return op == ExtraOp::FloorDiv ? dataframe::floordiv_scalar(*a, iv, rev)
-               : op == ExtraOp::Mod    ? dataframe::mod_scalar(*a, iv, rev)
-                                       : dataframe::pow_scalar(*a, iv, rev);
+                                 out_type);
     });
-    return make_arith_series(named_like(std::move(out), *a), a->type(),
-                             TypeId::Int64);
 }
 
 static PyObject* extra_op(PyObject* self, PyObject* args, ExtraOp op) {

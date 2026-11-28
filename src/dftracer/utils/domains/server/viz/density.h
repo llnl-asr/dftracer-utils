@@ -381,24 +381,7 @@ inline dstd::Vector<std::uint32_t> assign_view_depths(
         DensityAgg* block;  // set for a density query, null for a big event
         bool est = false;   // extrapolated aggregate event: peek, do not occupy
     };
-    struct LaneKey {
-        std::int64_t pid, tid;
-        bool operator==(const LaneKey& o) const {
-            return pid == o.pid && tid == o.tid;
-        }
-    };
-    struct LaneHash {
-        std::uint64_t operator()(const LaneKey& k) const noexcept {
-            std::uint64_t h =
-                dftracer::utils::dstd::hash::FNV1A_OFFSET_BASIS_LEGACY;
-            h = (h ^ static_cast<std::uint64_t>(k.pid)) *
-                dftracer::utils::dstd::hash::FNV1A_PRIME;
-            h = (h ^ static_cast<std::uint64_t>(k.tid)) *
-                dftracer::utils::dstd::hash::FNV1A_PRIME;
-            return h;
-        }
-    };
-    dstd::HashMap<LaneKey, dstd::Vector<Item>, LaneHash> lanes;
+    dstd::HashMap<PidTid, dstd::Vector<Item>, PidTidHash> lanes;
 
     for (std::size_t i = 0; i < big.size(); ++i) {
         std::int64_t pid = 0, tid = 0;
@@ -406,13 +389,13 @@ inline dstd::Vector<std::uint32_t> assign_view_depths(
         if (!parse_lane_ts_dur(big[i], pid, tid, ts, dur)) continue;
         double end = ts + (dur > 0 ? dur : 0);
         bool est = big[i].find("\"est\":true") != dstd::String::npos;
-        lanes[LaneKey{pid, tid}].push_back(
+        lanes[PidTid{pid, tid}].push_back(
             Item{ts, end, static_cast<int>(i), nullptr, est});
     }
     if (threshold > 0) {
         for (auto& kv : dens) {
             double lo = begin + static_cast<double>(kv.first.col) * threshold;
-            lanes[LaneKey{kv.first.pid, kv.first.tid}].push_back(
+            lanes[PidTid{kv.first.pid, kv.first.tid}].push_back(
                 Item{lo, lo + threshold, -1, &kv.second});
         }
     }

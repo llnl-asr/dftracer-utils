@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -31,33 +32,19 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using namespace dftracer::utils::dataframe::test_types;
 
 namespace {
 
-DataFrame run(coro::CoroTask<dstd::Result<DataFrame>> t) {
-    return dftu_utils_test::ok(
-        dftracer::utils::default_runtime().submit(std::move(t)).get());
-}
-
-Series i64s(dstd::Vector<std::int64_t> v) {
-    return Series::flat_i64(v.data(), static_cast<std::int64_t>(v.size()));
-}
-
-using I = dstd::Optional<std::int64_t>;
-const I NI = dstd::nullopt;
-
-dstd::Vector<I> i64_col(const DataFrame& df, dstd::StringView name) {
-    Series c = df.column(name);
-    REQUIRE(c.valid());
-    c = c.materialize();
-    dstd::Vector<I> out;
-    for (std::int64_t i = 0; i < c.length(); ++i) {
-        if (c.is_null(i))
-            out.emplace_back(dstd::nullopt);
-        else
-            out.emplace_back(c.data<std::int64_t>()[i]);
+void check_pct_same(const DataFrame& got, const DataFrame& want) {
+    const Series pct = got.column("pct_n").materialize();
+    const Series expected = want.column("pct_n").materialize();
+    REQUIRE(pct.length() == expected.length());
+    for (std::int64_t r = 0; r < pct.length(); ++r) {
+        REQUIRE(pct.is_null(r) == expected.is_null(r));
+        if (!pct.is_null(r))
+            CHECK(pct.data<double>()[r] == expected.data<double>()[r]);
     }
-    return out;
 }
 
 // pid = [1, 2, 3], tk = [[{read, 5}, {write, 7}], [], [{open, 9}]]
@@ -67,29 +54,34 @@ DataFrame make_nested() {
     fields.push_back(Series::strings(
         dftu_utils_test::span_of<dstd::StringView>({"read", "write", "open"})));
     fields.push_back(Series::flat_i64(counts, 3));
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"pid", "tk"});
-    df.columns.push_back(i64s({1, 2, 3}));
-    df.columns.push_back(
+    DataFrame df = test_types::frame(
+        {"pid", "tk"}, i64s({1, 2, 3}),
         Series::list(dftu_utils_test::span_of<std::int32_t>({0, 2, 2, 3}),
                      Series::structs({"value", "count"}, std::move(fields))));
     return df;
 }
 
 DataFrame make_base() {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k", "n"});
-    df.columns.push_back(i64s({2, 1}));
-    df.columns.push_back(i64s({10, 20}));
+    DataFrame df = test_types::frame({"k", "n"}, i64s({2, 1}), i64s({10, 20}));
     return df;
 }
 
 DataFrame make_variant() {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k", "n"});
-    df.columns.push_back(i64s({1, 3}));
-    df.columns.push_back(i64s({15, 7}));
+    DataFrame df = test_types::frame({"k", "n"}, i64s({1, 3}), i64s({15, 7}));
     return df;
+}
+
+std::int64_t rows_via_lazy_op(const dftu_op_desc* op,
+                              const dftu_lazyframe* const* in, std::uint32_t n,
+                              const OpArgs& args) {
+    dftu_lazyframe* via = dftu_op_run_lazy(op, in, n, args);
+    REQUIRE(via);
+    dftu_dataframe* out = dftu_lazyframe_collect(via, 0);
+    REQUIRE(out);
+    const std::int64_t rows = dftu_dataframe_num_rows(out);
+    dftu_dataframe_free(out);
+    dftu_lazyframe_free(via);
+    return rows;
 }
 
 LazyFrame scan(DataFrame df) {
@@ -117,17 +109,6 @@ DataFrame row_numbered_eager(const DataFrame& df) {
         df, {}, {},
         dftu_utils_test::span_of<dftracer::utils::dataframe::WindowColumn>(
             {w})));
-}
-
-dftu_dataframe* to_abi(const DataFrame& df) {
-    dstd::Vector<const char*> names;
-    dstd::Vector<dftu_series*> cols;
-    for (std::size_t i = 0; i < df.names.size(); ++i) {
-        names.push_back(df.names[i].c_str());
-        cols.push_back(df.columns[i].share().release());
-    }
-    return dftu_dataframe_new(names.data(), cols.data(),
-                              static_cast<std::int32_t>(names.size()));
 }
 
 int g_keep_alive_destroyed = 0;
@@ -200,14 +181,7 @@ TEST_SUITE("lazy frame ops") {
             CHECK(out.names == eager.names);
             CHECK(i64_col(out, "k") == dstd::Vector<I>{1, 2, 3});
             CHECK(i64_col(out, "delta_n") == dstd::Vector<I>{-5, NI, NI});
-            const Series pct = out.column("pct_n").materialize();
-            const Series want = eager.column("pct_n").materialize();
-            REQUIRE(pct.length() == want.length());
-            for (std::int64_t r = 0; r < pct.length(); ++r) {
-                REQUIRE(pct.is_null(r) == want.is_null(r));
-                if (!pct.is_null(r))
-                    CHECK(pct.data<double>()[r] == want.data<double>()[r]);
-            }
+            check_pct_same(out, eager);
         }
         DataFrame spilled = run(plan.memory_budget(1).collect(1));
         CHECK(spilled.names == eager.names);
@@ -247,14 +221,7 @@ TEST_SUITE("lazy frame ops") {
         CHECK(i64_col(spilled, "l_n") == i64_col(eager, "l_n"));
         CHECK(i64_col(spilled, "r_n") == i64_col(eager, "r_n"));
         CHECK(i64_col(spilled, "delta_n") == i64_col(eager, "delta_n"));
-        const Series pct = spilled.column("pct_n").materialize();
-        const Series want = eager.column("pct_n").materialize();
-        REQUIRE(pct.length() == want.length());
-        for (std::int64_t r = 0; r < pct.length(); ++r) {
-            REQUIRE(pct.is_null(r) == want.is_null(r));
-            if (!pct.is_null(r))
-                CHECK(pct.data<double>()[r] == want.data<double>()[r]);
-        }
+        check_pct_same(spilled, eager);
     }
 
     TEST_CASE(
@@ -433,11 +400,11 @@ TEST_SUITE("lazy frame ops") {
         // k = [x, y, x], a = [1, null, 3]: group y has no value of a.
         const std::int64_t av[3] = {1, 0, 3};
         const std::uint8_t valid[1] = {0x05};
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"k", "a"});
-        df.columns.push_back(Series::strings(
-            dftu_utils_test::span_of<dstd::StringView>({"x", "y", "x"})));
-        df.columns.push_back(Series::flat_i64(av, 3, valid));
+        DataFrame df = test_types::frame(
+            {"k", "a"},
+            Series::strings(
+                dftu_utils_test::span_of<dstd::StringView>({"x", "y", "x"})),
+            Series::flat_i64(av, 3, valid));
         CHECK(i64_col(dftu_utils_test::ok(df.group_by({"k"}).min()), "a") ==
               dstd::Vector<I>{1, NI});
         CHECK(i64_col(dftu_utils_test::ok(df.group_by({"k"}).max()), "a") ==
@@ -472,10 +439,8 @@ TEST_SUITE("lazy frame ops") {
     }
 
     TEST_CASE("unique(subset): keyed on the named columns, first row kept") {
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"k", "v"});
-        df.columns.push_back(i64s({1, 1, 2, 2, 3}));
-        df.columns.push_back(i64s({1, 2, 3, 3, 4}));
+        DataFrame df = test_types::frame({"k", "v"}, i64s({1, 1, 2, 2, 3}),
+                                         i64s({1, 2, 3, 3, 4}));
         DataFrame all = dftu_utils_test::ok(df.unique());
         CHECK(i64_col(all, "v") == dstd::Vector<I>{1, 2, 3, 4});
         DataFrame by_k = dftu_utils_test::ok(
@@ -548,12 +513,11 @@ TEST_SUITE("lazy frame ops") {
         // its sum fits.
         const std::int64_t v[7] = {BIG, 1, -BIG, -2, BIG, 1, -1};
         auto frame = [&] {
-            DataFrame df;
-            df.names = dstd::make_shared_strings({"k", "v"});
-            df.columns.push_back(
+            DataFrame df = test_types::frame(
+                {"k", "v"},
                 Series::strings(dftu_utils_test::span_of<dstd::StringView>(
-                    {"x", "x", "y", "y", "z", "z", "z"})));
-            df.columns.push_back(Series::flat_i64(v, 7));
+                    {"x", "x", "y", "y", "z", "z", "z"})),
+                Series::flat_i64(v, 7));
             return df;
         };
         const dstd::Vector<I> want{NI, NI, BIG};
@@ -593,11 +557,9 @@ TEST_SUITE("lazy frame ops") {
                 valid[i / 8] &= static_cast<std::uint8_t>(~(1u << (i % 8)));
         }
         auto frame = [&] {
-            DataFrame df;
-            df.names = dstd::make_shared_strings({"k", "j", "v"});
-            df.columns.push_back(Series::flat_i64(k.data(), N, valid.data()));
-            df.columns.push_back(Series::flat_i64(j.data(), N));
-            df.columns.push_back(Series::flat_i64(v.data(), N));
+            DataFrame df = test_types::frame(
+                {"k", "j", "v"}, Series::flat_i64(k.data(), N, valid.data()),
+                Series::flat_i64(j.data(), N), Series::flat_i64(v.data(), N));
             return df;
         };
         auto reference = [&](bool use_j, int keep) {
@@ -639,11 +601,9 @@ TEST_SUITE("lazy frame ops") {
         const std::int64_t kv[8] = {1, 2, 1, 0, 1, 2, 0, 3};
         const std::uint8_t kvalid[1] = {0xB7};
         auto frame = [&] {
-            DataFrame df;
-            df.names = dstd::make_shared_strings({"k", "j", "v"});
-            df.columns.push_back(Series::flat_i64(kv, 8, kvalid));
-            df.columns.push_back(i64s({0, 0, 1, 0, 0, 1, 0, 0}));
-            df.columns.push_back(i64s({0, 1, 2, 3, 4, 5, 6, 7}));
+            DataFrame df = test_types::frame(
+                {"k", "j", "v"}, Series::flat_i64(kv, 8, kvalid),
+                i64s({0, 0, 1, 0, 0, 1, 0, 0}), i64s({0, 1, 2, 3, 4, 5, 6, 7}));
             return df;
         };
         CHECK(scan(frame()).head_by({"k"}, 2).explain().find("head_by [k] 2") !=
@@ -671,10 +631,8 @@ TEST_SUITE("lazy frame ops") {
 
         // Equal numbers are one key: 0.0 and -0.0, and every NaN.
         const double fv[5] = {0.0, -0.0, std::nan(""), -std::nan(""), 1.5};
-        DataFrame fdf;
-        fdf.names = dstd::make_shared_strings({"f", "v"});
-        fdf.columns.push_back(Series::flat_f64(fv, 5));
-        fdf.columns.push_back(i64s({0, 1, 2, 3, 4}));
+        DataFrame fdf = test_types::frame({"f", "v"}, Series::flat_f64(fv, 5),
+                                          i64s({0, 1, 2, 3, 4}));
         CHECK(i64_col(run(scan(std::move(fdf)).head_by({"f"}, 1).collect(1)),
                       "v") == dstd::Vector<I>{0, 2, 4});
 
@@ -695,14 +653,8 @@ TEST_SUITE("lazy frame ops") {
         OpArgs arg;
         arg.strlist(1, {keys, 1});
         arg.i64(2, 1);
-        dftu_lazyframe* via_op =
-            dftu_op_run_lazy(dftu_op_find("dftu.lazy.head_by"), in1, 1, arg);
-        REQUIRE(via_op);
-        dftu_dataframe* op_out = dftu_lazyframe_collect(via_op, 0);
-        REQUIRE(op_out);
-        CHECK(dftu_dataframe_num_rows(op_out) == 4);
-        dftu_dataframe_free(op_out);
-        dftu_lazyframe_free(via_op);
+        CHECK(rows_via_lazy_op(dftu_op_find("dftu.lazy.head_by"), in1, 1,
+                               arg) == 4);
         dftu_dataframe_free(lazy_out);
         dftu_lazyframe_free(lazy);
         dftu_lazyframe_free(lh);
@@ -764,26 +716,14 @@ TEST_SUITE("lazy frame ops") {
         const dftu_lazyframe* in1[1] = {ln};
         OpArgs uarg;
         uarg.str(1, "tk").i32(2, 0);
-        dftu_lazyframe* via_op =
-            dftu_op_run_lazy(dftu_op_find("dftu.lazy.unnest"), in1, 1, uarg);
-        REQUIRE(via_op);
-        dftu_dataframe* via_out = dftu_lazyframe_collect(via_op, 0);
-        REQUIRE(via_out);
-        CHECK(dftu_dataframe_num_rows(via_out) == 3);
-        dftu_dataframe_free(via_out);
-        dftu_lazyframe_free(via_op);
+        CHECK(rows_via_lazy_op(dftu_op_find("dftu.lazy.unnest"), in1, 1,
+                               uarg) == 3);
 
         const dftu_lazyframe* in2[2] = {lb, lv};
         OpArgs carg;
         carg.i64(2, 1);
-        dftu_lazyframe* via_ca = dftu_op_run_lazy(
-            dftu_op_find("dftu.lazy.compare_agg"), in2, 2, carg);
-        REQUIRE(via_ca);
-        dftu_dataframe* via_ca_out = dftu_lazyframe_collect(via_ca, 0);
-        REQUIRE(via_ca_out);
-        CHECK(dftu_dataframe_num_rows(via_ca_out) == 3);
-        dftu_dataframe_free(via_ca_out);
-        dftu_lazyframe_free(via_ca);
+        CHECK(rows_via_lazy_op(dftu_op_find("dftu.lazy.compare_agg"), in2, 2,
+                               carg) == 3);
 
         dftu_lazyframe_free(ln);
         dftu_lazyframe_free(lv);
@@ -800,33 +740,16 @@ TEST_SUITE("lazy frame ops") {
         const std::int64_t av[5] = {3, 1, 0, 2, 3};
         const std::uint8_t valid[1] = {0x1b};
         const double bv[5] = {1.0, 5.0, 2.0, 5.0, 0.5};
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"k", "a", "b"});
-        df.columns.push_back(
+        DataFrame df = test_types::frame(
+            {"k", "a", "b"},
             Series::strings(dftu_utils_test::span_of<dstd::StringView>(
-                {"x", "y", "x", "y", "x"})));
-        df.columns.push_back(Series::flat_i64(av, 5, valid));
-        df.columns.push_back(Series::flat_f64(bv, 5));
+                {"x", "y", "x", "y", "x"})),
+            Series::flat_i64(av, 5, valid), Series::flat_f64(bv, 5));
         return df;
     }
 
     using D = dstd::Optional<double>;
     const D ND = dstd::nullopt;
-
-    static dstd::Vector<D> f64_col(const DataFrame& df, dstd::StringView name) {
-        Series c = df.column(name);
-        REQUIRE(c.valid());
-        c = c.materialize();
-        REQUIRE(c.type() == TypeId::Float64);
-        dstd::Vector<D> out;
-        for (std::int64_t i = 0; i < c.length(); ++i) {
-            if (c.is_null(i))
-                out.emplace_back(dstd::nullopt);
-            else
-                out.emplace_back(c.data<double>()[i]);
-        }
-        return out;
-    }
 
     TEST_CASE("group-wise transforms: eager and lazy, pandas values") {
         const DataFrame df = make_groups();
@@ -920,9 +843,8 @@ TEST_SUITE("lazy frame ops") {
 
         // The group-wise fills: a null before the group's first present value
         // stays null under ffill, after its last under bfill.
-        DataFrame holes;
-        holes.names = dstd::make_shared_strings({"k", "a"});
-        holes.columns.push_back(
+        DataFrame holes = test_types::frame(
+            {"k", "a"},
             Series::strings(dftu_utils_test::span_of<dstd::StringView>(
                 {"x", "y", "x", "x", "y"})));
         const std::int64_t hv[5] = {0, 1, 2, 0, 0};
@@ -958,10 +880,9 @@ TEST_SUITE("lazy frame ops") {
         dftu_utils_test::expect_error(
             df.group_by({}).ngroup(),
             dftracer::utils::common::ErrorCode::InvalidArgument);
-        DataFrame keys_only;
-        keys_only.names = dstd::make_shared_strings({"k"});
-        keys_only.columns.push_back(Series::strings(
-            dftu_utils_test::span_of<dstd::StringView>({"x", "y"})));
+        DataFrame keys_only = test_types::frame(
+            {"k"}, Series::strings(
+                       dftu_utils_test::span_of<dstd::StringView>({"x", "y"})));
         dftu_utils_test::expect_error(
             keys_only.group_by({"k"}).cumsum(),
             dftracer::utils::common::ErrorCode::InvalidArgument);
@@ -1079,13 +1000,7 @@ TEST_SUITE("lazy frame ops") {
         CHECK(dftu_dataframe_num_rows(via_f) == 2);
         dftu_dataframe_free(via_f);
         const dftu_lazyframe* lin[1] = {lf};
-        dftu_lazyframe* via_l = dftu_op_run_lazy(lop, lin, 1, a);
-        REQUIRE(via_l);
-        dftu_dataframe* via_l_out = dftu_lazyframe_collect(via_l, 0);
-        REQUIRE(via_l_out);
-        CHECK(dftu_dataframe_num_rows(via_l_out) == 2);
-        dftu_dataframe_free(via_l_out);
-        dftu_lazyframe_free(via_l);
+        CHECK(rows_via_lazy_op(lop, lin, 1, a) == 2);
         dftu_lazyframe_free(lf);
         dftu_dataframe_free(h);
     }

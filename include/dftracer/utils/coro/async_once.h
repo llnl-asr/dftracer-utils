@@ -95,7 +95,8 @@ class AsyncOnce {
             next_ = self_->waiters_;
             self_->waiters_ = this;
             if (executor_) {
-                park_ = executor_->park(this, &Awaiter::cancel_thunk);
+                park_ = executor_->park(this,
+                                        &detail::cancel_parked_thunk<Awaiter>);
             }
             return true;
         }
@@ -106,10 +107,6 @@ class AsyncOnce {
                 park_ = nullptr;
             }
             if (cancelled_) detail::cancelled_unstoppable("once wait");
-        }
-
-        static void cancel_thunk(void* self) noexcept {
-            static_cast<Awaiter*>(self)->cancel_parked();
         }
 
         void cancel_parked() noexcept {

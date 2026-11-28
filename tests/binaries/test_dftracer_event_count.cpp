@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/span.h>
@@ -25,17 +26,6 @@ using namespace dftracer::utils;
 // ============================================================================
 
 namespace {
-
-dstd::String create_pfw_gz(dftu_utils_test::TestEnvironment& env,
-                           int event_count, int id) {
-    auto trace_gz = env.create_dft_test_gzip_file(event_count);
-    if (trace_gz.empty()) return "";
-
-    dstd::String pfw_path =
-        env.dir() + "/trace_" + dstd::to_string(id) + ".pfw.gz";
-    REQUIRE(dstd::fs::rename(trace_gz, pfw_path).has_value());
-    return pfw_path;
-}
 
 dstd::String find_event_count_binary() {
     return dftu_utils_test::find_binary_by_name(
@@ -138,35 +128,25 @@ TEST_SUITE("DFTracerEventCount") {
 
     TEST_CASE("count events single file") {
         auto binary = find_event_count_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_event_count binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_event_count");
 
-        dftu_utils_test::TestEnvironment env(100);
-        REQUIRE(env.is_valid());
+        dftu_utils_test::OneTrace one(50);
 
-        auto f = create_pfw_gz(env, 50, 0);
-        REQUIRE(!f.empty());
-
-        auto output = run_event_count_capture(binary, {env.dir(), "-f"});
+        auto output = run_event_count_capture(binary, {one.env.dir(), "-f"});
         int count = parse_event_count(output);
         CHECK(count == 50);
     }
 
     TEST_CASE("count events multiple files") {
         auto binary = find_event_count_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_event_count binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_event_count");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        REQUIRE(!create_pfw_gz(env, 10, 0).empty());
-        REQUIRE(!create_pfw_gz(env, 20, 1).empty());
-        REQUIRE(!create_pfw_gz(env, 30, 2).empty());
+        REQUIRE(!dftu_utils_test::create_pfw_gz(env, 10, 0).empty());
+        REQUIRE(!dftu_utils_test::create_pfw_gz(env, 20, 1).empty());
+        REQUIRE(!dftu_utils_test::create_pfw_gz(env, 30, 2).empty());
 
         auto output = run_event_count_capture(binary, {env.dir(), "-f"});
         int count = parse_event_count(output);
@@ -175,10 +155,7 @@ TEST_SUITE("DFTracerEventCount") {
 
     TEST_CASE("empty directory returns zero or non-zero") {
         auto binary = find_event_count_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_event_count binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_event_count");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
@@ -192,64 +169,43 @@ TEST_SUITE("DFTracerEventCount") {
 
     TEST_CASE("force flag rebuilds index") {
         auto binary = find_event_count_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_event_count binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_event_count");
 
-        dftu_utils_test::TestEnvironment env(100);
-        REQUIRE(env.is_valid());
-
-        auto f = create_pfw_gz(env, 25, 0);
-        REQUIRE(!f.empty());
+        dftu_utils_test::OneTrace one(25);
 
         // Both runs stream, since --force ignores any index.
-        auto out1 = run_event_count_capture(binary, {env.dir(), "-f"});
+        auto out1 = run_event_count_capture(binary, {one.env.dir(), "-f"});
         int count1 = parse_event_count(out1);
         CHECK(count1 == 25);
 
-        auto out2 = run_event_count_capture(binary, {env.dir(), "-f"});
+        auto out2 = run_event_count_capture(binary, {one.env.dir(), "-f"});
         int count2 = parse_event_count(out2);
         CHECK(count2 == 25);
     }
 
     TEST_CASE("executor threads flag accepted") {
         auto binary = find_event_count_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_event_count binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_event_count");
 
-        dftu_utils_test::TestEnvironment env(100);
-        REQUIRE(env.is_valid());
-
-        auto f = create_pfw_gz(env, 15, 0);
-        REQUIRE(!f.empty());
+        dftu_utils_test::OneTrace one(15);
 
         auto output = run_event_count_capture(
-            binary, {env.dir(), "-f", "--executor-threads", "2"});
+            binary, {one.env.dir(), "-f", "--executor-threads", "2"});
         int count = parse_event_count(output);
         CHECK(count == 15);
     }
 
     TEST_CASE("custom index dir") {
         auto binary = find_event_count_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_event_count binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_event_count");
 
-        dftu_utils_test::TestEnvironment env(100);
-        REQUIRE(env.is_valid());
+        dftu_utils_test::OneTrace one(20);
 
-        auto f = create_pfw_gz(env, 20, 0);
-        REQUIRE(!f.empty());
-
-        dstd::String idx_dir = env.dir() + "/idx";
+        dstd::String idx_dir = one.env.dir() + "/idx";
         REQUIRE(dstd::fs::create_directories(idx_dir).has_value());
 
         auto output = run_event_count_capture(
-            binary, {env.dir(), "-f", "--index-dir", idx_dir});
+            binary, {one.env.dir(), "-f", "--index-dir", idx_dir});
         int count = parse_event_count(output);
         CHECK(count == 20);
     }
@@ -304,10 +260,7 @@ TEST_SUITE("DFTracerEventCount") {
 
     TEST_CASE("cold count without an index dir leaves no index beside inputs") {
         auto binary = find_event_count_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_event_count binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_event_count");
 
         dftu_utils_test::ScopedTestDir dir("event_count_cold");
         dftu_utils_test::write_gz_trace(dir.file("mixed.pfw.gz"),

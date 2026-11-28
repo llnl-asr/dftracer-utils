@@ -518,51 +518,6 @@ constexpr bool is_numeric_dispatchable(TypeId t) noexcept {
     return false;
 }
 
-/// True for the temporal family (Date32/64, Time32/64, Timestamp, Duration):
-/// physical_type() maps each to Int32 or Int64, so compare/sort/min/max/
-/// group_by/hash work on the exact value via that mapping. Arithmetic among
-/// Timestamp/Duration/Time64 follows the rule table in temporal_arith.h (see
-/// Timestamp's and Duration's doc comments above); Date32/Date64/Time32
-/// arithmetic stays refused (see arithmetic.cpp).
-constexpr bool is_temporal_type(TypeId t) noexcept {
-    switch (t) {
-        case TypeId::Date32:
-        case TypeId::Date64:
-        case TypeId::Time32:
-        case TypeId::Time64:
-        case TypeId::Timestamp:
-        case TypeId::Duration:
-            return true;
-        case TypeId::Unknown:
-        case TypeId::Bool:
-        case TypeId::Int8:
-        case TypeId::Int16:
-        case TypeId::Int32:
-        case TypeId::Int64:
-        case TypeId::Uint8:
-        case TypeId::Uint16:
-        case TypeId::Uint32:
-        case TypeId::Uint64:
-        case TypeId::Float32:
-        case TypeId::Float64:
-        case TypeId::String:
-        case TypeId::Binary:
-        case TypeId::List:
-        case TypeId::Struct:
-        case TypeId::Float16:
-        case TypeId::Decimal128:
-        case TypeId::Decimal256:
-        case TypeId::FixedSizeBinary:
-        case TypeId::LargeString:
-        case TypeId::LargeBinary:
-        case TypeId::LargeList:
-        case TypeId::FixedSizeList:
-        case TypeId::Map:
-            return false;
-    }
-    return false;
-}
-
 /// How a column's rows compare, hash and count as values. Numeric: one number
 /// per row, read by read_f64. Bytes: an opaque byte string per row, compared
 /// by memcmp (read_bytes); Decimal128/256 belong here because two distinct
@@ -662,6 +617,16 @@ constexpr TypeId physical_type(TypeId t) noexcept {
             return t;
     }
     return t;
+}
+
+/// True for the temporal family (Date32/64, Time32/64, Timestamp, Duration):
+/// physical_type() maps each to Int32 or Int64, so compare/sort/min/max/
+/// group_by/hash work on the exact value via that mapping. Arithmetic among
+/// Timestamp/Duration/Time64 follows the rule table in temporal_arith.h (see
+/// Timestamp's and Duration's doc comments above); Date32/Date64/Time32
+/// arithmetic stays refused (see arithmetic.cpp).
+constexpr bool is_temporal_type(TypeId t) noexcept {
+    return t != TypeId::Map && physical_type(t) != t;
 }
 
 /// The 32-bit-offset TypeId sharing `t`'s buffer shape: LargeString ->

@@ -5,6 +5,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <coro/failing.h>
 #include <dataframe/expr_ok.h>
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -29,6 +30,8 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using test_types::frame;
+using test_types::i64s;
 
 namespace {
 
@@ -55,15 +58,8 @@ DataFrame share(const DataFrame& df) {
 }
 
 DataFrame make_df() {
-    dstd::Vector<std::int64_t> a{1, 2, 3, 4, 5, 6};
-    dstd::Vector<std::int64_t> b{60, 50, 40, 30, 20, 10};
-    dstd::Vector<std::int64_t> g{1, 1, 2, 2, 3, 3};
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"a", "b", "g"});
-    df.columns.push_back(Series::flat_i64(a.data(), 6));
-    df.columns.push_back(Series::flat_i64(b.data(), 6));
-    df.columns.push_back(Series::flat_i64(g.data(), 6));
-    return df;
+    return frame({"a", "b", "g"}, i64s({1, 2, 3, 4, 5, 6}),
+                 i64s({60, 50, 40, 30, 20, 10}), i64s({1, 1, 2, 2, 3, 3}));
 }
 
 dstd::Vector<std::int64_t> ints(const DataFrame& df, dstd::StringView name) {

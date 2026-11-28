@@ -15,6 +15,7 @@
 #include <dftracer/utils/plugins/plugin.h>
 #include <dftracer/utils/plugins/result_registry.h>
 #include <doctest/doctest.h>
+#include <plugins/host_fixture.h>
 
 #include <cstdint>
 
@@ -22,25 +23,7 @@ using namespace dftracer::utils;
 
 namespace {
 
-struct TrivialSlice {
-    explicit TrivialSlice(const dftracer::utils::plugins::Config&) {}
-    void step(dataframe::FrameView, dftracer::utils::plugins::Host) {}
-    void merge(TrivialSlice&) {}
-    void finalize(dftracer::utils::plugins::Host) {}
-};
-
-struct HostFixture {
-    dstd::StringIntern intern;
-    dftu_plugin* plugin =
-        dftracer::utils::plugins::make_plugin<TrivialSlice>(nullptr);
-    dstd::UniquePtr<plugins::host::PluginFold> fold =
-        dstd::make_unique<plugins::host::PluginFold>(plugin, intern);
-    dftu_plugin_host& host() { return fold->host(); }
-    ~HostFixture() {
-        fold.reset();
-        if (plugin && plugin->destroy) plugin->destroy(plugin->self);
-    }
-};
+using plugin_test::HostFixture;
 
 /// Builds a 5-row (id, dur) frame and wraps it as an OwnedLazyFrame wired to
 /// the fixture's real op registry, mirroring how a plugin would construct

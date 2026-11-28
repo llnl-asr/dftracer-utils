@@ -9,6 +9,7 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/reader/built_indexer.h>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::trace::internal;
@@ -35,10 +36,8 @@ TEST_CASE("Factory Pattern - Basic GZIP functionality") {
     }
 
     SUBCASE("ReaderFactory creates valid reader") {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, 1024 * 1024);
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
+        auto indexer = built_indexer_helpers::built_indexer(gz_file, idx_file,
+                                                            1024 * 1024);
 
         auto reader = dftu_utils_test::ok(ReaderFactory::create(indexer));
         REQUIRE(reader != nullptr);
@@ -49,10 +48,8 @@ TEST_CASE("Factory Pattern - Basic GZIP functionality") {
 
     SUBCASE("Reader factory from files") {
         // First create index
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, 1024 * 1024);
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
+        auto indexer = built_indexer_helpers::built_indexer(gz_file, idx_file,
+                                                            1024 * 1024);
 
         // Then create reader from files
         auto reader = dftu_utils_test::ok(
@@ -72,9 +69,7 @@ TEST_CASE("Basic Reading Operations") {
     dstd::String idx_file = env.get_index_path(gz_file);
 
     auto indexer =
-        dftu_utils_test::create_indexer(gz_file, idx_file, 512 * 1024);
-    REQUIRE(indexer != nullptr);
-    dftu_utils_test::build_indexer(*indexer);
+        built_indexer_helpers::built_indexer(gz_file, idx_file, 512 * 1024);
 
     auto reader = dftu_utils_test::ok(ReaderFactory::create(indexer));
     REQUIRE(reader != nullptr);

@@ -82,6 +82,31 @@ FindOptions trace_options() {
     return options;
 }
 
+/// What find_all gives for @p root under @p options.
+dstd::Vector<FoundFile> find_files(const dstd::Path& root,
+                                   FindOptions options) {
+    dstd::Vector<FoundFile> files;
+    run_in_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
+        auto found = co_await find_all(scope, root, std::move(options));
+        REQUIRE(found.has_value());
+        files = std::move(*found);
+    });
+    return files;
+}
+
+/// Creates @p files files in each of @p folders folders under @p name in
+/// @p dir.
+dstd::Path wide_tree(dftu_utils_test::ScopedTestDir& dir, dstd::StringView name,
+                     int folders, int files) {
+    const dstd::Path root = dir.path() / name;
+    for (int d = 0; d < folders; ++d) {
+        for (int f = 0; f < files; ++f) {
+            write_file_at(root / dstd::to_string(d) / dstd::to_string(f), "x");
+        }
+    }
+    return root;
+}
+
 dstd::Vector<dstd::String> find_names(
     const dstd::Path& root, std::initializer_list<const char*> patterns,
     bool recursive = false) {
@@ -90,13 +115,7 @@ dstd::Vector<dstd::String> find_names(
         options.patterns.push_back(dstd::String(pattern));
     }
     options.recursive = recursive;
-    dstd::Vector<FoundFile> files;
-    run_in_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
-        auto found = co_await find_all(scope, root, std::move(options));
-        REQUIRE(found.has_value());
-        files = std::move(*found);
-    });
-    return names_below(root, files);
+    return names_below(root, find_files(root, std::move(options)));
 }
 
 }  // namespace
@@ -104,13 +123,7 @@ dstd::Vector<dstd::String> find_names(
 TEST_CASE("find_all - filter and skip and sort and stat fields") {
     dftu_utils_test::ScopedTestDir dir("dftu_test_runtime_fs");
     const dstd::Path root = make_tree(dir);
-    dstd::Vector<FoundFile> files;
-    run_in_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
-        FindOptions options_found = trace_options();
-        auto found = co_await find_all(scope, root, std::move(options_found));
-        REQUIRE(found.has_value());
-        files = std::move(*found);
-    });
+    const dstd::Vector<FoundFile> files = find_files(root, trace_options());
     CHECK(names_below(root, files) ==
           expected_names({"a.pfw.gz", "sub/c.pfw.gz", "sub/deep/d.pfw.gz"}));
     REQUIRE(files.size() == 3);
@@ -122,12 +135,7 @@ TEST_CASE("find_all - filter and skip and sort and stat fields") {
 
 TEST_CASE("find_all - same files as a serial walk on a wide tree") {
     dftu_utils_test::ScopedTestDir dir("dftu_test_runtime_fs");
-    const dstd::Path root = dir.path() / "wide";
-    for (int d = 0; d < 20; ++d) {
-        for (int f = 0; f < 40; ++f) {
-            write_file_at(root / dstd::to_string(d) / dstd::to_string(f), "x");
-        }
-    }
+    const dstd::Path root = wide_tree(dir, "wide", 20, 40);
     dstd::Vector<dstd::String> serial;
     const auto walked =
         dstd::fs::walk(root, [&](dstd::PathView path, FileKind kind) {
@@ -153,28 +161,18 @@ TEST_CASE("find_all - same files as a serial walk on a wide tree") {
 TEST_CASE("find_all - recursive false stays in the root") {
     dftu_utils_test::ScopedTestDir dir("dftu_test_runtime_fs");
     const dstd::Path root = make_tree(dir);
-    dstd::Vector<FoundFile> files;
-    run_in_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
-        FindOptions options = trace_options();
-        options.recursive = false;
-        auto found = co_await find_all(scope, root, std::move(options));
-        REQUIRE(found.has_value());
-        files = std::move(*found);
-    });
+    FindOptions options = trace_options();
+    options.recursive = false;
+    const dstd::Vector<FoundFile> files = find_files(root, std::move(options));
     CHECK(names_below(root, files) == expected_names({"a.pfw.gz"}));
 }
 
 TEST_CASE("find_all - with_stat false leaves the fields at zero") {
     dftu_utils_test::ScopedTestDir dir("dftu_test_runtime_fs");
     const dstd::Path root = make_tree(dir);
-    dstd::Vector<FoundFile> files;
-    run_in_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
-        FindOptions options = trace_options();
-        options.with_stat = false;
-        auto found = co_await find_all(scope, root, std::move(options));
-        REQUIRE(found.has_value());
-        files = std::move(*found);
-    });
+    FindOptions options = trace_options();
+    options.with_stat = false;
+    const dstd::Vector<FoundFile> files = find_files(root, std::move(options));
     REQUIRE(files.size() == 3);
     CHECK(files[0].size == 0);
     CHECK(files[0].mtime_ns == 0);
@@ -254,12 +252,7 @@ TEST_CASE("find_all - an unreadable folder ends it or is left out") {
 
 TEST_CASE("find - a stream gives each file once and can be dropped") {
     dftu_utils_test::ScopedTestDir dir("dftu_test_runtime_fs");
-    const dstd::Path root = dir.path() / "many";
-    for (int d = 0; d < 30; ++d) {
-        for (int f = 0; f < 200; ++f) {
-            write_file_at(root / dstd::to_string(d) / dstd::to_string(f), "x");
-        }
-    }
+    const dstd::Path root = wide_tree(dir, "many", 30, 200);
     std::size_t total = 0;
     std::size_t before_drop = 0;
     run_in_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {

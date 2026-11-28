@@ -44,23 +44,34 @@ inline char* to_chars_nonfinite(char* first, char* last, double v) noexcept {
     return first + n;
 }
 
-/// Format a double into [first, last). Returns past-the-end pointer on
-/// success, nullptr on overflow/error. Uses std::to_chars where available
-/// for shortest round-trip; falls back to snprintf("%.17g", ...) on
-/// platforms where libc++ availability-gates the floating-point overload.
-inline char* to_chars_double(char* first, char* last, double v) noexcept {
+namespace detail {
+
+/// The shortest form of `v` that reads back as `v`, into [first, last). Returns
+/// past-the-end pointer on success, nullptr on overflow/error. Uses
+/// std::to_chars where available; falls back to snprintf("%.*g") from
+/// `MinDigits` to `MaxDigits` on platforms where libc++ availability-gates the
+/// floating-point overload.
+template <class T, int MinDigits, int MaxDigits>
+inline char* to_chars_round_trip(char* first, char* last, T v) noexcept {
     if (last <= first) return nullptr;
     if (!std::isfinite(v))
         return to_chars_nonfinite(first, last, static_cast<double>(v));
 #ifdef DFTRACER_UTILS_FP_TO_CHARS_UNAVAILABLE
-    // The shortest of %.15g, %.16g and %.17g that reads back as `v`: the
-    // same digits std::to_chars gives.
     const std::size_t cap = static_cast<std::size_t>(last - first);
-    for (int digits = 15; digits <= 17; ++digits) {
+    for (int digits = MinDigits; digits <= MaxDigits; ++digits) {
         char buf[32];
-        const int n = std::snprintf(buf, sizeof(buf), "%.*g", digits, v);
+        const int n = std::snprintf(buf, sizeof(buf), "%.*g", digits,
+                                    static_cast<double>(v));
         if (n <= 0 || static_cast<std::size_t>(n) >= cap) return nullptr;
-        if (digits == 17 || std::strtod(buf, nullptr) == v) {
+        bool exact = digits == MaxDigits;
+        if (!exact) {
+            if constexpr (std::is_same_v<T, double>) {
+                exact = std::strtod(buf, nullptr) == v;
+            } else {
+                exact = std::strtof(buf, nullptr) == v;
+            }
+        }
+        if (exact) {
             std::memcpy(first, buf, static_cast<std::size_t>(n));
             return first + n;
         }
@@ -70,6 +81,14 @@ inline char* to_chars_double(char* first, char* last, double v) noexcept {
     auto [p, ec] = std::to_chars(first, last, v);
     return ec == std::errc{} ? p : nullptr;
 #endif
+}
+
+}  // namespace detail
+
+/// Format a double into [first, last), the shortest form that reads back as
+/// `v`. Returns past-the-end pointer on success, nullptr on overflow/error.
+inline char* to_chars_double(char* first, char* last, double v) noexcept {
+    return detail::to_chars_round_trip<double, 15, 17>(first, last, v);
 }
 
 /// `v` in shortest round-trip form ("2.5", not "2.500000").
@@ -81,28 +100,8 @@ inline String double_text(double v) {
 
 /// Format a float into [first, last), the shortest form that reads back as
 /// `v`. Returns past-the-end pointer on success, nullptr on overflow/error.
-/// Falls back to snprintf where libc++ gates the floating-point overload.
 inline char* to_chars_float(char* first, char* last, float v) noexcept {
-    if (last <= first) return nullptr;
-    if (!std::isfinite(v))
-        return to_chars_nonfinite(first, last, static_cast<double>(v));
-#ifdef DFTRACER_UTILS_FP_TO_CHARS_UNAVAILABLE
-    const std::size_t cap = static_cast<std::size_t>(last - first);
-    for (int digits = 6; digits <= 9; ++digits) {
-        char buf[32];
-        const int n = std::snprintf(buf, sizeof(buf), "%.*g", digits,
-                                    static_cast<double>(v));
-        if (n <= 0 || static_cast<std::size_t>(n) >= cap) return nullptr;
-        if (digits == 9 || std::strtof(buf, nullptr) == v) {
-            std::memcpy(first, buf, static_cast<std::size_t>(n));
-            return first + n;
-        }
-    }
-    return nullptr;
-#else
-    auto [p, ec] = std::to_chars(first, last, v);
-    return ec == std::errc{} ? p : nullptr;
-#endif
+    return detail::to_chars_round_trip<float, 6, 9>(first, last, v);
 }
 
 /// `v` in shortest round-trip form for a float ("0.1", not "0.100000001").
@@ -195,24 +194,38 @@ inline ToCharsResult to_chars(char* first, char* last, T v, int base) noexcept {
     return std::to_chars(first, last, v, base);
 }
 
-/// `v` in fixed notation with `precision` decimals, exact as printf("%.*f")
-/// is. Returns past-the-end pointer on success, nullptr when [first, last) is
-/// too short. Falls back to snprintf where libc++ gates the floating-point
-/// overload.
-inline char* to_chars_fixed(char* first, char* last, double v,
-                            int precision) noexcept {
+namespace detail {
+
+/// `v` with `precision` digits in the given notation, as printf("%.*f") or
+/// printf("%.*g") gives it. Returns past-the-end pointer on success, nullptr
+/// when [first, last) is too short. Falls back to snprintf where libc++ gates
+/// the floating-point overload.
+template <std::chars_format Format>
+inline char* to_chars_precision(char* first, char* last, double v,
+                                int precision) noexcept {
     if (last <= first) return nullptr;
     if (!std::isfinite(v))
         return to_chars_nonfinite(first, last, static_cast<double>(v));
 #ifdef DFTRACER_UTILS_FP_TO_CHARS_UNAVAILABLE
     const std::size_t cap = static_cast<std::size_t>(last - first);
-    const int n = std::snprintf(first, cap, "%.*f", precision, v);
+    const int n = std::snprintf(
+        first, cap, Format == std::chars_format::fixed ? "%.*f" : "%.*g",
+        precision, v);
     return n > 0 && static_cast<std::size_t>(n) < cap ? first + n : nullptr;
 #else
-    auto [p, ec] =
-        std::to_chars(first, last, v, std::chars_format::fixed, precision);
+    auto [p, ec] = std::to_chars(first, last, v, Format, precision);
     return ec == std::errc{} ? p : nullptr;
 #endif
+}
+
+}  // namespace detail
+
+/// `v` in fixed notation with `precision` decimals, exact as printf("%.*f")
+/// is.
+inline char* to_chars_fixed(char* first, char* last, double v,
+                            int precision) noexcept {
+    return detail::to_chars_precision<std::chars_format::fixed>(first, last, v,
+                                                                precision);
 }
 
 /// `v` as std::to_string gives it: fixed notation with six decimals.
@@ -224,23 +237,11 @@ inline String fixed_text(double v) {
 }
 
 /// `v` with `precision` significant digits, as printf("%.*g") gives it: the
-/// shorter of fixed and scientific notation, trailing zeros removed. Returns
-/// past-the-end pointer on success, nullptr when [first, last) is too short.
-/// Falls back to snprintf where libc++ gates the floating-point overload.
+/// shorter of fixed and scientific notation, trailing zeros removed.
 inline char* to_chars_general(char* first, char* last, double v,
                               int precision) noexcept {
-    if (last <= first) return nullptr;
-    if (!std::isfinite(v))
-        return to_chars_nonfinite(first, last, static_cast<double>(v));
-#ifdef DFTRACER_UTILS_FP_TO_CHARS_UNAVAILABLE
-    const std::size_t cap = static_cast<std::size_t>(last - first);
-    const int n = std::snprintf(first, cap, "%.*g", precision, v);
-    return n > 0 && static_cast<std::size_t>(n) < cap ? first + n : nullptr;
-#else
-    auto [p, ec] =
-        std::to_chars(first, last, v, std::chars_format::general, precision);
-    return ec == std::errc{} ? p : nullptr;
-#endif
+    return detail::to_chars_precision<std::chars_format::general>(first, last,
+                                                                  v, precision);
 }
 
 /// std::from_chars for integers, float and double on every platform: no

@@ -92,12 +92,10 @@ dstd::Optional<TimeBounds> decode_time_bounds(dstd::StringView value) {
                       trace::index::store::layout::read_u64(value.substr(8))};
 }
 
-}  // namespace
-
-Config make_config(const AggregationConfig& config) {
-    Config c;
+template <class To, class From>
+To copy_config_fields(const From& config) {
+    To c;
     c.time_interval_us = config.time_interval_us;
-    c.params_hash = config.params_hash();
     c.group_by_file = config.group_by_file;
     c.extra_group_keys = config.extra_group_keys;
     c.use_relative_time = config.use_relative_time;
@@ -107,30 +105,34 @@ Config make_config(const AggregationConfig& config) {
     c.reference_timestamp = config.reference_timestamp;
     c.sketch_accuracy = config.sketch_accuracy;
     c.percentiles = config.percentiles;
+    return c;
+}
+
+// The stored meta value `name` decoded by `decode`; no value gives nullopt.
+template <class T, class Decode>
+dstd::Expected<dstd::Optional<T>, dstd::Error> read_meta(
+    const Snapshot& snapshot, dstd::StringView name, Decode decode) {
+    auto value = agg_meta(snapshot, name);
+    if (!value) return dstd::Unexpected<dstd::Error>(value.error());
+    if (!*value) return dstd::Optional<T>{};
+    return decode(dstd::StringView((*value)->data(), (*value)->size()));
+}
+
+}  // namespace
+
+Config make_config(const AggregationConfig& config) {
+    Config c = copy_config_fields<Config>(config);
+    c.params_hash = config.params_hash();
     return c;
 }
 
 AggregationConfig aggregation_config_of(const Config& config) {
-    AggregationConfig c;
-    c.time_interval_us = config.time_interval_us;
-    c.group_by_file = config.group_by_file;
-    c.extra_group_keys = config.extra_group_keys;
-    c.use_relative_time = config.use_relative_time;
-    c.normalize_time = config.normalize_time;
-    c.compute_statistics = config.compute_statistics;
-    c.compute_percentiles = config.compute_percentiles;
-    c.reference_timestamp = config.reference_timestamp;
-    c.sketch_accuracy = config.sketch_accuracy;
-    c.percentiles = config.percentiles;
-    return c;
+    return copy_config_fields<AggregationConfig>(config);
 }
 
 dstd::Expected<dstd::Optional<Config>, dstd::Error> read_config(
     const Snapshot& snapshot) {
-    auto value = agg_meta(snapshot, CONFIG_NAME);
-    if (!value) return dstd::Unexpected<dstd::Error>(value.error());
-    if (!*value) return dstd::Optional<Config>{};
-    return decode_config(dstd::StringView((*value)->data(), (*value)->size()));
+    return read_meta<Config>(snapshot, CONFIG_NAME, decode_config);
 }
 
 dstd::Result<AggregationConfig> serving_config(const Snapshot& snapshot,
@@ -180,11 +182,8 @@ dstd::Result<void> write_config(const Index& index, const Config& config) {
 
 dstd::Expected<dstd::Optional<TimeBounds>, dstd::Error> read_time_bounds(
     const Snapshot& snapshot) {
-    auto value = agg_meta(snapshot, TIME_BOUNDS_NAME);
-    if (!value) return dstd::Unexpected<dstd::Error>(value.error());
-    if (!*value) return dstd::Optional<TimeBounds>{};
-    return decode_time_bounds(
-        dstd::StringView((*value)->data(), (*value)->size()));
+    return read_meta<TimeBounds>(snapshot, TIME_BOUNDS_NAME,
+                                 decode_time_bounds);
 }
 
 dstd::Result<void> write_time_bounds(const Index& index, TimeBounds bounds) {

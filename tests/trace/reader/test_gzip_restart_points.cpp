@@ -14,6 +14,7 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_runtime.h>
+#include <trace/gzip_member_helpers.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -22,32 +23,12 @@
 #include <random>
 
 using namespace dftracer::utils;
+using gzip_member_helpers::gzip_member;
+using gzip_member_helpers::hex_lines;
 
 namespace {
 
 constexpr std::uint64_t CKPT = 128u << 10;
-
-dstd::String hex_lines(std::size_t bytes, std::uint32_t seed) {
-    std::mt19937 rng(seed);
-    static const char HEX[] = "0123456789abcdef";
-    dstd::String s;
-    s.reserve(bytes + 128);
-    while (s.size() < bytes) {
-        s += "{\"id\":\"";
-        for (int i = 0; i < 64; ++i) s += HEX[rng() & 15];
-        s += "\"}\n";
-    }
-    return s;
-}
-
-dstd::Vector<std::uint8_t> gzip(dstd::StringView text) {
-    fileio::compress::GzipMemberCompressor c;
-    dstd::Vector<std::uint8_t> out(c.bound(text.size()));
-    auto n = c.compress(text.data(), text.size(), out.data(), out.size());
-    REQUIRE(n.has_value());
-    out.resize(*n);
-    return out;
-}
 
 struct Fixture {
     dstd::String dir;
@@ -75,34 +56,12 @@ struct Fixture {
     ~Fixture() { dstd::fs::remove_all(dir).discard(); }
 
     dstd::String read_from(std::size_t start) {
-        trace::reader::internal::GzipReader reader(indexer);
-        auto stream = dftu_utils_test::ok(reader.stream(
-            trace::reader::internal::StreamConfig()
-                .stream_type(trace::reader::internal::StreamType::Bytes)
-                .range_type(trace::reader::internal::RangeType::ByteRange)
-                .from(start)
-                .to(reader.max_bytes())));
-        dstd::String out;
-        dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
-            dstd::Vector<char> buf(1u << 20);
-            while (true) {
-                const auto n = dftu_utils_test::ok(
-                    co_await stream->read_async(buf.data(), buf.size()));
-                if (n == 0) break;
-                out.append(buf.data(), n);
-            }
-        });
-        return out;
+        return gzip_member_helpers::read_stream_from(
+            indexer, trace::reader::internal::StreamType::Bytes, start);
     }
 
     dstd::String read_lines(std::size_t first, std::size_t last) {
-        trace::reader::internal::GzipReader reader(indexer);
-        dstd::String out;
-        dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
-            out = dftu_utils_test::ok(
-                co_await reader.read_lines_async(first, last));
-        });
-        return out;
+        return gzip_member_helpers::read_lines_of(indexer, first, last);
     }
 };
 
@@ -129,7 +88,7 @@ void check_reads_from_every_piece(Fixture& fx, dstd::StringView text) {
 TEST_SUITE("gzip_restart_points") {
     TEST_CASE("a one-member file splits into a head and restart pieces") {
         const auto text = hex_lines(2u << 20, 1);
-        Fixture fx(gzip(text));
+        Fixture fx(gzip_member(text));
         const auto pieces = fx.indexer->members();
         REQUIRE(pieces.size() >= 6);
         CHECK(pieces[0].kind == trace::index::gzip::GzipRecordKind::Head);
@@ -149,7 +108,7 @@ TEST_SUITE("gzip_restart_points") {
 
     TEST_CASE("a built indexer lists its head pieces like a loaded one") {
         const auto text = hex_lines(2u << 20, 1);
-        Fixture fx(gzip(text));
+        Fixture fx(gzip_member(text));
         const auto built = fx.indexer->piece_heads();
         REQUIRE(built.size() == 1);
         CHECK(built[0] == 0);
@@ -170,9 +129,9 @@ TEST_SUITE("gzip_restart_points") {
     TEST_CASE("a read from a piece runs into the members after it") {
         const auto text = hex_lines(2u << 20, 2);
         const auto tail = hex_lines(1000, 3) + hex_lines(2000, 4);
-        auto comp = gzip(text);
+        auto comp = gzip_member(text);
         for (const auto& t : {hex_lines(1000, 3), hex_lines(2000, 4)}) {
-            const auto m = gzip(t);
+            const auto m = gzip_member(t);
             comp.insert(comp.end(), m.begin(), m.end());
         }
         Fixture fx(comp);
@@ -190,7 +149,7 @@ TEST_SUITE("gzip_restart_points") {
         dstd::String all;
         for (std::uint32_t i = 0; i < 5; ++i) {
             const auto t = hex_lines(i % 2 ? 100u << 10 : 3000, 10 + i);
-            const auto m = gzip(t);
+            const auto m = gzip_member(t);
             comp.insert(comp.end(), m.begin(), m.end());
             sizes.push_back(t.size());
             all += t;
@@ -209,7 +168,7 @@ TEST_SUITE("gzip_restart_points") {
 
     TEST_CASE("a cut one-member file keeps its complete lines") {
         const auto text = hex_lines(2u << 20, 5);
-        auto comp = gzip(text);
+        auto comp = gzip_member(text);
         comp.resize(comp.size() * 7 / 10);
         Fixture fx(comp);
         const auto pieces = fx.indexer->members();
@@ -227,7 +186,7 @@ TEST_SUITE("gzip_restart_points") {
         for (auto& c : long_line) c = static_cast<char>('a' + rng() % 26);
         const auto head = hex_lines(512u << 10, 8);
         const auto text = head + long_line + "\n" + hex_lines(128u << 10, 10);
-        auto comp = gzip(text);
+        auto comp = gzip_member(text);
         // Cut inside the long line, past at least one restart point in it.
         comp.resize(comp.size() * (head.size() + long_line.size() * 3 / 4) /
                     text.size());
@@ -241,7 +200,7 @@ TEST_SUITE("gzip_restart_points") {
 
     TEST_CASE("a line range from the split file equals the lines") {
         const auto text = hex_lines(2u << 20, 6);
-        Fixture fx(gzip(text));
+        Fixture fx(gzip_member(text));
         dstd::Vector<std::size_t> starts;
         std::size_t pos = 0;
         starts.push_back(0);

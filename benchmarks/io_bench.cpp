@@ -20,10 +20,10 @@
 //
 // Each row prints the median ns per op. DFTRACER_UTILS_IO_BACKEND picks the
 // backend.
+#include <bench_threads.h>
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
-#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/string.h>
@@ -35,40 +35,27 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 
 using namespace dftracer::utils;
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
+using dftu::bench::scaled;
+using Config = dftu::bench::ThreadsConfig;
 
 constexpr std::size_t BLOCK = 4096;
 constexpr std::size_t FILE_BLOCKS = 4096;
-
-struct Config {
-    std::size_t threads = 4;
-    std::size_t scale_percent = 100;
-    int reps = 5;
-    const char* only = nullptr;
-};
 
 struct Shared {
     int fd = -1;
     const char* path = nullptr;
     std::atomic<std::uint64_t> failures{0};
 };
-
-std::size_t scaled(const Config& config, std::size_t n) {
-    return std::max<std::size_t>(n * config.scale_percent / 100, 1);
-}
 
 coro::CoroTask<void> reader(Shared& shared, std::size_t rounds,
                             std::size_t seed) {
@@ -97,7 +84,7 @@ coro::CoroTask<void> writer(Shared& shared, std::size_t rounds,
     }
 }
 
-coro::CoroTask<void> opener(Shared& shared, std::size_t rounds) {
+coro::CoroTask<void> opener(Shared& shared, std::size_t rounds, std::size_t) {
     for (std::size_t i = 0; i < rounds; ++i) {
         const ssize_t fd = co_await runtime::io::open(shared.path, O_RDONLY);
         if (fd < 0) {
@@ -113,7 +100,8 @@ coro::CoroTask<void> opener(Shared& shared, std::size_t rounds) {
 }
 
 #ifdef __linux__
-coro::CoroTask<void> stat_op_task(Shared& shared, std::size_t rounds) {
+coro::CoroTask<void> stat_op_task(Shared& shared, std::size_t rounds,
+                                  std::size_t) {
     runtime::io::Statx info;
     for (std::size_t i = 0; i < rounds; ++i) {
         const ssize_t got = co_await runtime::io::statx(
@@ -128,7 +116,8 @@ ssize_t blocking_stat(void* context) noexcept {
     return ::stat(static_cast<const char*>(context), &info);
 }
 
-coro::CoroTask<void> stat_call_task(Shared& shared, std::size_t rounds) {
+coro::CoroTask<void> stat_call_task(Shared& shared, std::size_t rounds,
+                                    std::size_t) {
     for (std::size_t i = 0; i < rounds; ++i) {
         const ssize_t got = co_await runtime::io::call(
             blocking_stat, const_cast<char*>(shared.path));
@@ -224,23 +213,14 @@ std::uint64_t fan_out(Runtime& rt, std::size_t tasks, std::size_t rounds,
     return tasks * rounds;
 }
 
-std::uint64_t pread_4k(const Config& config, Runtime& rt, Shared& shared) {
-    const std::size_t rounds = scaled(config, 20000);
+// 4x threads tasks, each `Task` of ROUNDS rounds at the scale of the config.
+// A round is OPS operations.
+template <auto Task, std::size_t ROUNDS, std::uint64_t OPS = 1>
+std::uint64_t per_task_case(const Config& config, Runtime& rt, Shared& shared) {
+    const std::size_t rounds = scaled(config, ROUNDS);
     return fan_out(rt, 4 * config.threads, rounds,
-                   [&](std::size_t i) { return reader(shared, rounds, i); });
-}
-
-std::uint64_t pwrite_4k(const Config& config, Runtime& rt, Shared& shared) {
-    const std::size_t rounds = scaled(config, 5000);
-    return fan_out(rt, 4 * config.threads, rounds,
-                   [&](std::size_t i) { return writer(shared, rounds, i); });
-}
-
-std::uint64_t open_close(const Config& config, Runtime& rt, Shared& shared) {
-    const std::size_t rounds = scaled(config, 2000);
-    return fan_out(rt, 4 * config.threads, rounds,
-                   [&](std::size_t) { return opener(shared, rounds); }) *
-           2;
+                   [&](std::size_t i) { return Task(shared, rounds, i); }) *
+           OPS;
 }
 
 std::uint64_t lone_pread(const Config& config, Runtime& rt, Shared& shared) {
@@ -257,76 +237,29 @@ std::uint64_t busy_fsync(const Config& config, Runtime& rt, Shared& shared) {
     });
 }
 
-#ifdef __linux__
-std::uint64_t stat_op(const Config& config, Runtime& rt, Shared& shared) {
-    const std::size_t rounds = scaled(config, 5000);
-    return fan_out(rt, 4 * config.threads, rounds,
-                   [&](std::size_t) { return stat_op_task(shared, rounds); });
-}
-#endif
-
-std::uint64_t stat_call(const Config& config, Runtime& rt, Shared& shared) {
-    const std::size_t rounds = scaled(config, 5000);
-    return fan_out(rt, 4 * config.threads, rounds,
-                   [&](std::size_t) { return stat_call_task(shared, rounds); });
-}
-
-std::uint64_t mkdir_op(const Config& config, Runtime& rt, Shared& shared) {
-    const std::size_t rounds = scaled(config, 2000);
-    return fan_out(rt, 4 * config.threads, rounds,
-                   [&](std::size_t i) {
-                       return mkdir_op_task(shared, rounds, i);
-                   }) *
-           2;
-}
-
-std::uint64_t mkdir_call(const Config& config, Runtime& rt, Shared& shared) {
-    const std::size_t rounds = scaled(config, 2000);
-    return fan_out(rt, 4 * config.threads, rounds,
-                   [&](std::size_t i) {
-                       return mkdir_call_task(shared, rounds, i);
-                   }) *
-           2;
-}
-
 struct Case {
     const char* name;
     Run run;
 };
 
 constexpr Case CASES[] = {
-    {"pread_4k", pread_4k},     {"pwrite_4k", pwrite_4k},
-    {"open_close", open_close}, {"lone_pread", lone_pread},
+    {"pread_4k", per_task_case<reader, 20000>},
+    {"pwrite_4k", per_task_case<writer, 5000>},
+    {"open_close", per_task_case<opener, 2000, 2>},
+    {"lone_pread", lone_pread},
     {"busy_fsync", busy_fsync},
 #ifdef __linux__
-    {"stat_op", stat_op},
+    {"stat_op", per_task_case<stat_op_task, 5000>},
 #endif
-    {"stat_call", stat_call},   {"mkdir_op", mkdir_op},
-    {"mkdir_call", mkdir_call}};
+    {"stat_call", per_task_case<stat_call_task, 5000>},
+    {"mkdir_op", per_task_case<mkdir_op_task, 2000, 2>},
+    {"mkdir_call", per_task_case<mkdir_call_task, 2000, 2>}};
 
 }  // namespace
 
 int main(int argc, char** argv) {
     Config config;
-    for (int i = 1; i < argc; ++i) {
-        const dstd::StringView arg = argv[i];
-        if (arg == "--smoke") {
-            config.reps = 1;
-            config.scale_percent = 1;
-        } else if (arg == "--threads" && i + 1 < argc) {
-            config.threads = static_cast<std::size_t>(std::atoi(argv[++i]));
-        } else if (arg == "--reps" && i + 1 < argc) {
-            config.reps = std::atoi(argv[++i]);
-        } else if (arg == "--scale" && i + 1 < argc) {
-            config.scale_percent =
-                static_cast<std::size_t>(std::atoi(argv[++i]));
-        } else if (arg == "--case" && i + 1 < argc) {
-            config.only = argv[++i];
-        } else {
-            std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
-            return 2;
-        }
-    }
+    if (!dftu::bench::parse_threads_args(argc, argv, 1, config)) return 2;
     char path[] = "/tmp/dftu_io_bench_XXXXXX";
     Shared shared;
     shared.fd = ::mkstemp(path);
@@ -339,25 +272,12 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    for (const Case& item : CASES) {
-        if (config.only != nullptr &&
-            std::strcmp(config.only, item.name) != 0) {
-            continue;
-        }
-        dstd::Vector<double> times;
-        for (int rep = 0; rep < config.reps; ++rep) {
-            Runtime rt(ExecutorConfig{.thread_count = config.threads}, false);
-            const auto start = dstd::steady_now();
-            const std::uint64_t ops = item.run(config, rt, shared);
-            const std::chrono::duration<double, std::nano> took =
-                dstd::steady_now() - start;
-            times.push_back(took.count() / static_cast<double>(ops));
-        }
-        std::sort(times.begin(), times.end());
-        std::printf("%-12s threads=%zu ns_per_op=%.1f\n", item.name,
-                    config.threads, times[times.size() / 2]);
-        std::fflush(stdout);
-    }
+    dftu::bench::time_cases(
+        config, CASES,
+        [&](const Case& item, Runtime& rt) {
+            return item.run(config, rt, shared);
+        },
+        [](const Case&, std::uint64_t ops) { return ops; });
     ::close(shared.fd);
     ::unlink(path);
     return shared.failures.load() == 0 ? 0 : 1;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
@@ -17,6 +18,8 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using test_types::frame;
+using test_types::i64s;
 
 namespace {
 
@@ -26,15 +29,8 @@ DataFrame run(coro::CoroTask<dstd::Result<DataFrame>> t) {
 }
 
 DataFrame make_df() {
-    dstd::Vector<std::int64_t> a{1, 2, 3, 4, 5, 6};
-    dstd::Vector<std::int64_t> b{10, 20, 30, 40, 50, 60};
-    dstd::Vector<std::int64_t> c{7, 7, 8, 8, 9, 9};
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"a", "b", "c"});
-    df.columns.push_back(Series::flat_i64(a.data(), 6));
-    df.columns.push_back(Series::flat_i64(b.data(), 6));
-    df.columns.push_back(Series::flat_i64(c.data(), 6));
-    return df;
+    return frame({"a", "b", "c"}, i64s({1, 2, 3, 4, 5, 6}),
+                 i64s({10, 20, 30, 40, 50, 60}), i64s({7, 7, 8, 8, 9, 9}));
 }
 
 dstd::Vector<LazyFrame> sample_plans(const LazyFrame& base) {

@@ -46,22 +46,30 @@ dftu_series* paths_column(dstd::Span<const dstd::Path> paths) {
     return Series::strings(views).release();
 }
 
-dftu_series* scan_dir(const char* root, std::int32_t root_size) {
-    const dstd::String dir = to_string(root, root_size);
+// `body(scope, paths)` collects the listing a scan op returns as a column.
+template <class Fn>
+dftu_series* run_paths(const char* name, Fn body) {
     dstd::Vector<dstd::Path> paths;
-    if (!run_sync("dftu.fs.scan_dir",
-                  [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
-                      auto listing_task =
-                          runtime::fs::list_dir(dstd::PathView(dir));
-                      auto listing = co_await std::move(listing_task);
-                      if (!listing) co_return listing.error();
-                      for (auto& entry : *listing)
-                          paths.push_back(std::move(entry.path));
-                      co_return dstd::Result<void>{};
-                  })) {
+    if (!run_sync(name,
+                  [&](coro::Scope& scope) { return body(scope, paths); })) {
         return nullptr;
     }
     return paths_column(paths);
+}
+
+dftu_series* scan_dir(const char* root, std::int32_t root_size) {
+    const dstd::String dir = to_string(root, root_size);
+    return run_paths("dftu.fs.scan_dir",
+                     [&](coro::Scope&, dstd::Vector<dstd::Path>& paths)
+                         -> coro::CoroTask<dstd::Result<void>> {
+                         auto listing_task =
+                             runtime::fs::list_dir(dstd::PathView(dir));
+                         auto listing = co_await std::move(listing_task);
+                         if (!listing) co_return listing.error();
+                         for (auto& entry : *listing)
+                             paths.push_back(std::move(entry.path));
+                         co_return dstd::Result<void>{};
+                     });
 }
 
 dftu_series* scan_dir_pattern(const char* root, std::int32_t root_size,
@@ -75,20 +83,34 @@ dftu_series* scan_dir_pattern(const char* root, std::int32_t root_size,
         if (name.front() == '.') name.insert(0, 1, '*');
         options.patterns.push_back(std::move(name));
     }
-    dstd::Vector<dstd::Path> paths;
-    if (!run_sync(
-            "dftu.fs.scan_dir_pattern",
-            [&](coro::Scope& scope) -> coro::CoroTask<dstd::Result<void>> {
-                auto found_task =
-                    runtime::fs::find_all(scope, dstd::PathView(dir), options);
-                auto found = co_await std::move(found_task);
-                if (!found) co_return found.error();
-                for (auto& file : *found) paths.push_back(std::move(file.path));
-                co_return dstd::Result<void>{};
-            })) {
-        return nullptr;
+    return run_paths("dftu.fs.scan_dir_pattern",
+                     [&](coro::Scope& scope, dstd::Vector<dstd::Path>& paths)
+                         -> coro::CoroTask<dstd::Result<void>> {
+                         auto found_task = runtime::fs::find_all(
+                             scope, dstd::PathView(dir), options);
+                         auto found = co_await std::move(found_task);
+                         if (!found) co_return found.error();
+                         for (auto& file : *found)
+                             paths.push_back(std::move(file.path));
+                         co_return dstd::Result<void>{};
+                     });
+}
+
+// Runs the codec utility `Utility` on `input`; 1 when it succeeded.
+template <class Utility, class Input>
+std::int32_t run_codec(const char* name, Input& input) {
+    bool ok = false;
+    if (!run_sync(name,
+                  [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
+                      Utility utility;
+                      auto run = utility(input);
+                      auto result = co_await std::move(run);
+                      ok = result.has_value();
+                      co_return dstd::Result<void>{};
+                  })) {
+        return 0;
     }
-    return paths_column(paths);
+    return ok ? 1 : 0;
 }
 
 std::int32_t compress(const char* in, std::int32_t in_size, const char* out,
@@ -96,16 +118,8 @@ std::int32_t compress(const char* in, std::int32_t in_size, const char* out,
     fileio::FileCompressionUtilityInput input =
         fileio::FileCompressionUtilityInput::from_file(to_string(in, in_size))
             .with_output(to_string(out, out_size));
-    bool ok = false;
-    if (!run_sync("dftu.file.compress",
-                  [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
-                      fileio::FileCompressorUtility compressor;
-                      ok = (co_await compressor(input)).has_value();
-                      co_return dstd::Result<void>{};
-                  })) {
-        return 0;
-    }
-    return ok ? 1 : 0;
+    return run_codec<fileio::FileCompressorUtility>("dftu.file.compress",
+                                                    input);
 }
 
 std::int32_t decompress(const char* in, std::int32_t in_size, const char* out,
@@ -113,16 +127,8 @@ std::int32_t decompress(const char* in, std::int32_t in_size, const char* out,
     fileio::FileDecompressionUtilityInput input =
         fileio::FileDecompressionUtilityInput::from_file(to_string(in, in_size))
             .with_output(to_string(out, out_size));
-    bool ok = false;
-    if (!run_sync("dftu.file.decompress",
-                  [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
-                      fileio::FileDecompressorUtility decompressor;
-                      ok = (co_await decompressor(input)).has_value();
-                      co_return dstd::Result<void>{};
-                  })) {
-        return 0;
-    }
-    return ok ? 1 : 0;
+    return run_codec<fileio::FileDecompressorUtility>("dftu.file.decompress",
+                                                      input);
 }
 
 dftu_series* line_filter(const dftu_series* lines, const char* needle,

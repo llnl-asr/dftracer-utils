@@ -18,6 +18,7 @@
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <doctest/doctest.h>
+#include <domains/server/viz_serve.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <unistd.h>
@@ -26,30 +27,9 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::domains::server;
+using namespace dftracer::utils::domains::server::viz_test;
 
 namespace {
-
-dstd::String make_trace(int n) {
-    const char* names[] = {"read", "write", "open"};
-    const char* cats[] = {"POSIX", "STDIO", "MPI"};
-    const int durs[] = {100, 250, 40};
-    dstd::String s = "[\n";
-    for (int i = 0; i < n; ++i) {
-        int k = i % 3;
-        s += "{\"id\":" + dstd::to_string(i) + ",\"name\":\"" + names[k] +
-             "\",\"cat\":\"" + cats[k] +
-             "\",\"pid\":" + dstd::to_string(1 + k) +
-             ",\"tid\":1,\"ts\":" + dstd::to_string(1000 + i) +
-             ",\"dur\":" + dstd::to_string(durs[k]) + ",\"ph\":1}\n";
-        if (i % 50 == 0) {
-            s += "{\"id\":" + dstd::to_string(i) +
-                 ",\"name\":\"cpu\",\"cat\":\"sys\",\"pid\":9,\"tid\":1,"
-                 "\"ts\":" +
-                 dstd::to_string(1000 + i) + ",\"dur\":0,\"ph\":2}\n";
-        }
-    }
-    return s;
-}
 
 std::uint64_t summary_events(const VizSummary& summary) {
     std::uint64_t total = 0;
@@ -297,6 +277,51 @@ class WorkingDirectory {
     dstd::String here_;
 };
 
+// A fresh folder with `events` events in one trace, and its index dir.
+struct Folder {
+    dstd::Path dir;
+    dstd::String directory;
+    dstd::String index_dir;
+    dstd::String trace;
+};
+
+Folder make_folder(dstd::StringView tag,
+                   dstd::StringView trace_name = "trace.pfw.gz") {
+    Folder f;
+    f.dir = dftu_utils_test::make_unique_test_path(tag);
+    REQUIRE(dstd::fs::create_directories(f.dir).has_value());
+    f.directory = dstd::String(f.dir.str());
+    f.index_dir = dstd::String((f.dir / "idx").str());
+    f.trace = dstd::String((f.dir / trace_name).str());
+    write_trace(f.trace, 12);
+    return f;
+}
+
+// Two folders a and b under one index dir, each with one trace.
+struct TwoFolders {
+    dstd::String dir_a;
+    dstd::String dir_b;
+    dstd::String index_dir;
+    dstd::String trace_a;
+    dstd::String trace_b;
+};
+
+TwoFolders make_two_folders(dstd::StringView tag) {
+    const dstd::Path base = dftu_utils_test::make_unique_test_path(tag);
+    REQUIRE(dstd::fs::create_directories(base).has_value());
+    TwoFolders f;
+    f.dir_a = dstd::String((base / "a").str());
+    f.dir_b = dstd::String((base / "b").str());
+    REQUIRE(dstd::fs::create_directories(dstd::PathView(f.dir_a)).has_value());
+    REQUIRE(dstd::fs::create_directories(dstd::PathView(f.dir_b)).has_value());
+    f.index_dir = dstd::String((base / "idx").str());
+    f.trace_a = dstd::String((dstd::PathView(f.dir_a) / "trace.pfw.gz").str());
+    f.trace_b = dstd::String((dstd::PathView(f.dir_b) / "trace.pfw.gz").str());
+    write_trace(f.trace_a, 12);
+    write_trace(f.trace_b, 12);
+    return f;
+}
+
 struct RemovalCase {
     dstd::Path base;
     dstd::Path folder;
@@ -354,40 +379,28 @@ void check_removal(const RemovalCase& c, dstd::StringView directory) {
 
 TEST_SUITE("viz_store_cache") {
     TEST_CASE("summary is served from the store on restart without compute") {
-        auto dir = dftu_utils_test::make_unique_test_path("viz_store_restart");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String index_dir = dstd::String((dir / "idx").str());
-        const dstd::String trace = dstd::String((dir / "trace.pfw.gz").str());
-        write_trace(trace, 12);
+        const Folder f = make_folder("viz_store_restart");
 
-        const BuiltSummary first =
-            build_and_ensure(dstd::String(dir.str()), index_dir);
+        const BuiltSummary first = build_and_ensure(f.directory, f.index_dir);
         REQUIRE(first.computes == 1);
         REQUIRE(first.events > 0);
 
-        const BuiltSummary second =
-            build_and_ensure(dstd::String(dir.str()), index_dir);
+        const BuiltSummary second = build_and_ensure(f.directory, f.index_dir);
         CHECK(second.computes == 0);
         CHECK(second.events == first.events);
     }
 
     TEST_CASE("a touched trace file invalidates the stored summary") {
-        auto dir = dftu_utils_test::make_unique_test_path("viz_store_touch");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String index_dir = dstd::String((dir / "idx").str());
-        const dstd::String trace = dstd::String((dir / "trace.pfw.gz").str());
-        write_trace(trace, 12);
+        const Folder f = make_folder("viz_store_touch");
 
-        const BuiltSummary first =
-            build_and_ensure(dstd::String(dir.str()), index_dir);
+        const BuiltSummary first = build_and_ensure(f.directory, f.index_dir);
         REQUIRE(first.computes == 1);
 
         // The rewrite changes the file size, and the size alone makes the
         // folder stale.
-        write_trace(trace, 13);
+        write_trace(f.trace, 13);
 
-        const BuiltSummary second =
-            build_and_ensure(dstd::String(dir.str()), index_dir);
+        const BuiltSummary second = build_and_ensure(f.directory, f.index_dir);
         CHECK(second.computes == 1);
         CHECK(second.events > first.events);
     }
@@ -405,45 +418,30 @@ TEST_SUITE("viz_store_cache") {
     }
 
     TEST_CASE("one folder stale keeps another folder's summary") {
-        auto base =
-            dftu_utils_test::make_unique_test_path("viz_store_two_folders");
-        REQUIRE(dstd::fs::create_directories(base).has_value());
-        const dstd::String dir_a = dstd::String((base / "a").str());
-        const dstd::String dir_b = dstd::String((base / "b").str());
-        REQUIRE(
-            dstd::fs::create_directories(dstd::PathView(dir_a)).has_value());
-        REQUIRE(
-            dstd::fs::create_directories(dstd::PathView(dir_b)).has_value());
-        const dstd::String index_dir = dstd::String((base / "idx").str());
-        const dstd::String trace_a =
-            dstd::String((dstd::PathView(dir_a) / "trace.pfw.gz").str());
-        const dstd::String trace_b =
-            dstd::String((dstd::PathView(dir_b) / "trace.pfw.gz").str());
-        write_trace(trace_a, 12);
-        write_trace(trace_b, 12);
+        const TwoFolders f = make_two_folders("viz_store_two_folders");
 
         trace::index::IndexerOptions options;
-        options.index_dir = index_dir;
+        options.index_dir = f.index_dir;
         auto indexer = dftu_utils_test::ok(
-            trace::index::Indexer::open({trace_a, trace_b}, options));
+            trace::index::Indexer::open({f.trace_a, f.trace_b}, options));
         dftu_utils_test::ok(indexer.build());
         trace::index::release_all_roots();
 
-        const BuiltSummary first_a = build_and_ensure(dir_a, index_dir);
-        const BuiltSummary first_b = build_and_ensure(dir_b, index_dir);
+        const BuiltSummary first_a = build_and_ensure(f.dir_a, f.index_dir);
+        const BuiltSummary first_b = build_and_ensure(f.dir_b, f.index_dir);
         REQUIRE(first_a.computes == 1);
         REQUIRE(first_b.computes == 1);
         REQUIRE(first_a.events == first_b.events);
 
         // The rewrite changes the file size, and the size alone makes folder
         // a stale.
-        write_trace(trace_a, 13);
+        write_trace(f.trace_a, 13);
 
-        const BuiltSummary second_a = build_and_ensure(dir_a, index_dir);
+        const BuiltSummary second_a = build_and_ensure(f.dir_a, f.index_dir);
         CHECK(second_a.computes == 1);
         CHECK(second_a.events > first_a.events);
 
-        const BuiltSummary second_b = build_and_ensure(dir_b, index_dir);
+        const BuiltSummary second_b = build_and_ensure(f.dir_b, f.index_dir);
         CHECK(second_b.computes == 0);
         CHECK(second_b.events == first_b.events);
     }
@@ -486,21 +484,17 @@ TEST_SUITE("viz_store_cache") {
     }
 
     TEST_CASE("a stored viz result is served by a new index") {
-        auto dir = dftu_utils_test::make_unique_test_path("viz_result_restart");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String directory = dstd::String(dir.str());
-        const dstd::String index_dir = dstd::String((dir / "idx").str());
-        write_trace(dstd::String((dir / "trace.pfw.gz").str()), 12);
+        const Folder f = make_folder("viz_result_restart");
 
         dstd::String first;
         {
-            FolderServer server(directory, index_dir);
+            FolderServer server(f.directory, f.index_dir);
             first = server.request(VIZ_RESULT_TARGET);
             REQUIRE(!first.empty());
             REQUIRE(server.computes() == 1);
         }
 
-        FolderServer server(directory, index_dir);
+        FolderServer server(f.directory, f.index_dir);
         const dstd::String second = server.request(VIZ_RESULT_TARGET);
         CHECK(second == first);
         CHECK(server.computes() == 0);
@@ -508,82 +502,58 @@ TEST_SUITE("viz_store_cache") {
     }
 
     TEST_CASE("a touched trace file invalidates its stored viz results") {
-        auto dir = dftu_utils_test::make_unique_test_path("viz_result_touch");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String directory = dstd::String(dir.str());
-        const dstd::String index_dir = dstd::String((dir / "idx").str());
-        const dstd::String trace = dstd::String((dir / "trace.pfw.gz").str());
-        write_trace(trace, 12);
+        const Folder f = make_folder("viz_result_touch");
 
         dstd::String first;
         {
-            FolderServer server(directory, index_dir);
+            FolderServer server(f.directory, f.index_dir);
             first = server.request(VIZ_RESULT_TARGET);
             REQUIRE(server.computes() == 1);
         }
 
         // The rewrite changes the file size, so the folder is stale and its
         // stored results belong to another fingerprint.
-        write_trace(trace, 13);
+        write_trace(f.trace, 13);
 
-        FolderServer server(directory, index_dir);
+        FolderServer server(f.directory, f.index_dir);
         const dstd::String second = server.request(VIZ_RESULT_TARGET);
         CHECK(second != first);
         CHECK(server.computes() == 1);
     }
 
     TEST_CASE("one folder stale keeps another folder's stored results") {
-        auto base =
-            dftu_utils_test::make_unique_test_path("viz_result_two_folders");
-        REQUIRE(dstd::fs::create_directories(base).has_value());
-        const dstd::String dir_a = dstd::String((base / "a").str());
-        const dstd::String dir_b = dstd::String((base / "b").str());
-        REQUIRE(
-            dstd::fs::create_directories(dstd::PathView(dir_a)).has_value());
-        REQUIRE(
-            dstd::fs::create_directories(dstd::PathView(dir_b)).has_value());
-        const dstd::String index_dir = dstd::String((base / "idx").str());
-        const dstd::String trace_a =
-            dstd::String((dstd::PathView(dir_a) / "trace.pfw.gz").str());
-        const dstd::String trace_b =
-            dstd::String((dstd::PathView(dir_b) / "trace.pfw.gz").str());
-        write_trace(trace_a, 12);
-        write_trace(trace_b, 12);
+        const TwoFolders f = make_two_folders("viz_result_two_folders");
 
         dstd::String first_a;
         dstd::String first_b;
         {
-            FolderServer server_a(dir_a, index_dir);
+            FolderServer server_a(f.dir_a, f.index_dir);
             first_a = server_a.request(VIZ_RESULT_TARGET);
             REQUIRE(server_a.computes() == 1);
-            FolderServer server_b(dir_b, index_dir);
+            FolderServer server_b(f.dir_b, f.index_dir);
             first_b = server_b.request(VIZ_RESULT_TARGET);
             REQUIRE(server_b.computes() == 1);
         }
 
         // Folder a is stale, so its stored results go with its index entries.
-        write_trace(trace_a, 13);
+        write_trace(f.trace_a, 13);
         {
-            FolderServer server_a(dir_a, index_dir);
+            FolderServer server_a(f.dir_a, f.index_dir);
             const dstd::String second_a = server_a.request(VIZ_RESULT_TARGET);
             CHECK(second_a != first_a);
             CHECK(server_a.computes() == 1);
         }
 
-        FolderServer server_b(dir_b, index_dir);
+        FolderServer server_b(f.dir_b, f.index_dir);
         CHECK(server_b.request(VIZ_RESULT_TARGET) == first_b);
         CHECK(server_b.computes() == 0);
         CHECK(server_b.store_reads() == 1);
     }
 
     TEST_CASE("a second identical request reads no store") {
-        auto dir = dftu_utils_test::make_unique_test_path("viz_result_memory");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String directory = dstd::String(dir.str());
-        const dstd::String index_dir = dstd::String((dir / "idx").str());
-        write_trace(dstd::String((dir / "trace.pfw.gz").str()), 12);
+        const Folder f = make_folder("viz_result_memory");
 
-        FolderServer server(directory, index_dir);
+        FolderServer server(f.directory, f.index_dir);
         const dstd::String first = server.request(VIZ_RESULT_TARGET);
         REQUIRE(server.computes() == 1);
         const std::size_t reads = server.store_reads();
@@ -597,15 +567,10 @@ TEST_SUITE("viz_store_cache") {
 
     TEST_CASE(
         "a run after a stale rebuild serves the rebuilt summary and result") {
-        auto dir = dftu_utils_test::make_unique_test_path("viz_result_rebuilt");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String directory = dstd::String(dir.str());
-        const dstd::String index_dir = dstd::String((dir / "idx").str());
-        const dstd::String trace = dstd::String((dir / "trace.pfw.gz").str());
-        write_trace(trace, 12);
+        const Folder f = make_folder("viz_result_rebuilt");
 
         {
-            FolderServer server(directory, index_dir);
+            FolderServer server(f.directory, f.index_dir);
             CHECK(!server.request(VIZ_RESULT_TARGET).empty());
             REQUIRE(server.computes() == 1);
             REQUIRE(server.summary_computes() == 1);
@@ -613,16 +578,16 @@ TEST_SUITE("viz_store_cache") {
 
         // The rewrite makes the folder stale, so the second run re-indexes and
         // computes both again, and stores what it computed.
-        write_trace(trace, 13);
+        write_trace(f.trace, 13);
         dstd::String rebuilt;
         {
-            FolderServer server(directory, index_dir);
+            FolderServer server(f.directory, f.index_dir);
             rebuilt = server.request(VIZ_RESULT_TARGET);
             CHECK(server.computes() == 1);
             CHECK(server.summary_computes() == 1);
         }
 
-        FolderServer server(directory, index_dir);
+        FolderServer server(f.directory, f.index_dir);
         CHECK(server.request(VIZ_RESULT_TARGET) == rebuilt);
         CHECK(server.computes() == 0);
         CHECK(server.summary_computes() == 0);
@@ -631,41 +596,33 @@ TEST_SUITE("viz_store_cache") {
 
     TEST_CASE(
         "a file added to the folder drops its stored summary and results") {
-        auto dir = dftu_utils_test::make_unique_test_path("viz_store_added");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String directory = dstd::String(dir.str());
-        const dstd::String index_dir = dstd::String((dir / "idx").str());
-        write_trace(dstd::String((dir / "a.pfw.gz").str()), 12);
+        const Folder f = make_folder("viz_store_added", "a.pfw.gz");
 
         {
-            FolderServer server(directory, index_dir);
+            FolderServer server(f.directory, f.index_dir);
             CHECK(!server.request(VIZ_RESULT_TARGET).empty());
             REQUIRE(server.computes() == 1);
         }
-        REQUIRE(result_records(index_dir).size() == 1);
-        REQUIRE(stored_records(index_dir, VIZ_SUMMARY_NAMESPACE).size() == 1);
+        REQUIRE(result_records(f.index_dir).size() == 1);
+        REQUIRE(stored_records(f.index_dir, VIZ_SUMMARY_NAMESPACE).size() == 1);
 
         // A new file makes the folder stale, and the folder scope it drops is
         // the only one either namespace has.
-        write_trace(dstd::String((dir / "b.pfw.gz").str()), 12);
+        write_trace(dstd::String((f.dir / "b.pfw.gz").str()), 12);
         {
-            FolderServer server(directory, index_dir);
+            FolderServer server(f.directory, f.index_dir);
         }
-        CHECK(result_records(index_dir).empty());
-        CHECK(stored_records(index_dir, VIZ_SUMMARY_NAMESPACE).empty());
+        CHECK(result_records(f.index_dir).empty());
+        CHECK(stored_records(f.index_dir, VIZ_SUMMARY_NAMESPACE).empty());
     }
 
     TEST_CASE("parallel distinct requests are all stored") {
-        auto dir = dftu_utils_test::make_unique_test_path("viz_store_parallel");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String directory = dstd::String(dir.str());
-        const dstd::String index_dir = dstd::String((dir / "idx").str());
-        write_trace(dstd::String((dir / "trace.pfw.gz").str()), 12);
+        const Folder f = make_folder("viz_store_parallel");
         const auto targets = window_targets(0, 12);
 
         dstd::Vector<dstd::String> bodies;
         {
-            FolderServer server(directory, index_dir);
+            FolderServer server(f.directory, f.index_dir);
             bodies = server.request_all(targets);
             CHECK(server.computes() == targets.size());
             CHECK(server.flush_count() == 0);
@@ -673,8 +630,8 @@ TEST_SUITE("viz_store_cache") {
 
         // Every write the requests started is committed, so a restart serves
         // all of them, the summary with them.
-        REQUIRE(result_records(index_dir).size() == targets.size());
-        FolderServer server(directory, index_dir);
+        REQUIRE(result_records(f.index_dir).size() == targets.size());
+        FolderServer server(f.directory, f.index_dir);
         for (std::size_t i = 0; i < targets.size(); ++i)
             CHECK(server.request(targets[i]) == bodies[i]);
         CHECK(server.computes() == 0);
@@ -683,37 +640,29 @@ TEST_SUITE("viz_store_cache") {
 
     TEST_CASE(
         "a put does not flush the store and shutdown commits every write") {
-        auto dir = dftu_utils_test::make_unique_test_path("viz_store_flush");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String directory = dstd::String(dir.str());
-        const dstd::String index_dir = dstd::String((dir / "idx").str());
-        write_trace(dstd::String((dir / "trace.pfw.gz").str()), 12);
+        const Folder f = make_folder("viz_store_flush");
         const auto targets = window_targets(0, 4);
 
         {
-            FolderServer server(directory, index_dir);
+            FolderServer server(f.directory, f.index_dir);
             for (const auto& target : targets)
                 CHECK(!server.request(target).empty());
             REQUIRE(server.computes() == targets.size());
             // The requests waited for no store write and flushed none.
             CHECK(server.flush_count() == 0);
         }
-        CHECK(result_records(index_dir).size() == targets.size());
+        CHECK(result_records(f.index_dir).size() == targets.size());
     }
 
     TEST_CASE("the folder's stored results stay under the byte bound") {
-        auto dir = dftu_utils_test::make_unique_test_path("viz_store_bound");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String directory = dstd::String(dir.str());
-        const dstd::String index_dir = dstd::String((dir / "idx").str());
-        write_trace(dstd::String((dir / "trace.pfw.gz").str()), 12);
+        const Folder f = make_folder("viz_store_bound");
 
         // What ten windows cost to store, with no bound.
         {
-            FolderServer server(directory, index_dir);
+            FolderServer server(f.directory, f.index_dir);
             server.request_all(window_targets(0, 10));
         }
-        const auto full = result_records(index_dir);
+        const auto full = result_records(f.index_dir);
         REQUIRE(full.size() == 10);
         REQUIRE(stored_bytes(full) > 0);
 
@@ -726,17 +675,17 @@ TEST_SUITE("viz_store_cache") {
         {
             const EnvVar bound("DFTRACER_UTILS_VIZ_RESULT_STORE_BYTES",
                                dstd::to_string(limit));
-            FolderServer server(directory, index_dir);
+            FolderServer server(f.directory, f.index_dir);
             bodies = server.request_all(targets);
             CHECK(server.computes() == targets.size());
         }
-        const auto kept = result_records(index_dir);
+        const auto kept = result_records(f.index_dir);
         CHECK(kept.size() < targets.size());
         CHECK(stored_bytes(kept) <= limit);
 
         // What it kept still serves from the store, with no bound set so a miss
         // cannot drop the rest.
-        FolderServer server(directory, index_dir);
+        FolderServer server(f.directory, f.index_dir);
         std::size_t served = 0;
         for (std::size_t i = 0; i < targets.size(); ++i) {
             const std::size_t before = server.computes();
@@ -750,16 +699,12 @@ TEST_SUITE("viz_store_cache") {
     }
 
     TEST_CASE("an untimed events request reads the store once") {
-        auto dir = dftu_utils_test::make_unique_test_path("viz_store_events");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String directory = dstd::String(dir.str());
-        const dstd::String index_dir = dstd::String((dir / "idx").str());
-        write_trace(dstd::String((dir / "trace.pfw.gz").str()), 12);
+        const Folder f = make_folder("viz_store_events");
         const dstd::String target = "/api/viz/untimed?limit=5";
 
         dstd::String first;
         {
-            FolderServer server(directory, index_dir);
+            FolderServer server(f.directory, f.index_dir);
             first = server.request(target);
             REQUIRE(!first.empty());
             // The whole text and the page are two keys of one read.
@@ -767,7 +712,7 @@ TEST_SUITE("viz_store_cache") {
             REQUIRE(server.computes() == 1);
         }
 
-        FolderServer server(directory, index_dir);
+        FolderServer server(f.directory, f.index_dir);
         CHECK(server.request(target) == first);
         CHECK(server.store_reads() == 1);
     }

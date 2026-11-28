@@ -138,7 +138,7 @@ class PodAccessor {
 /// a fold on the fused scan. `build_intern` resolves the ids of the events.
 /// `agg_intern` is the per-index table whose ids the partial keys embed. The
 /// time-bound outputs are returned out-of-band.
-class AggregationFold : public trace::views::detail::Fold {
+class AggregationFold : public trace::views::detail::UnitlessFold {
    public:
     AggregationFold(dftracer::utils::dstd::StringIntern& build_intern,
                     trace::index::schemas::dft::agg::AggInternPtr agg_intern,
@@ -180,8 +180,6 @@ class AggregationFold : public trace::views::detail::Fold {
         return {};
     }
 
-    void seal_unit(const trace::views::detail::ScanUnit&) override {}
-    void drop_unit(const trace::views::detail::ScanUnit&) override {}
     dstd::Result<void> merge(trace::views::detail::Fold& other) override;
 
     coro::CoroTask<dstd::Result<bool>> finalize(

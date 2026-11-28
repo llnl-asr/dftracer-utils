@@ -29,10 +29,13 @@
 #define __has_feature(x) 0
 #endif
 
+#include <memory/block_mailbox.h>
 #include <memory/fresh_process.h>
 
 using namespace dftracer::utils::memory;
 using namespace dftracer::utils::memory::detail;
+using memory_test::Block;
+using Mailbox = memory_test::Mailbox<std::deque<Block>>;
 
 namespace {
 
@@ -311,31 +314,6 @@ TEST_CASE("trim of decayed memory keeps what is not yet idle long enough") {
 }
 
 namespace {
-
-struct Block {
-    void* p;
-    std::size_t size;
-    unsigned char tag;
-};
-
-class Mailbox {
-   public:
-    void push(const Block& b) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        queue_.push_back(b);
-    }
-    bool pop(Block& out) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (queue_.empty()) return false;
-        out = queue_.front();
-        queue_.pop_front();
-        return true;
-    }
-
-   private:
-    std::mutex mutex_;
-    std::deque<Block> queue_;
-};
 
 std::size_t random_size(std::mt19937_64& rng) {
     std::size_t roll = rng() % 100;

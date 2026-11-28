@@ -4,6 +4,7 @@
 // enough that the right-preserving flush runs after several probes.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -25,77 +26,27 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using namespace dftracer::utils::dataframe::test_types;
 
 namespace {
 
-DataFrame run(coro::CoroTask<dstd::Result<DataFrame>> t) {
-    return dftu_utils_test::ok(
-        dftracer::utils::default_runtime().submit(std::move(t)).get());
-}
-
-Series i64s(dstd::Vector<std::int64_t> v,
-            dstd::Vector<std::uint8_t> validity = {}) {
-    return Series::flat_i64(v.data(), static_cast<std::int64_t>(v.size()),
-                            validity.empty() ? nullptr : validity.data());
-}
-
-Series bools(dstd::Vector<bool> v) {
-    dstd::Vector<std::uint8_t> bits((v.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < v.size(); ++i)
-        if (v[i]) bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-    return Series::flat(TypeId::Bool, bits.data(),
-                        static_cast<std::int64_t>(v.size()));
-}
-
 // left: k = [1, 2, 3, 2, null], v = [10, 20, 30, 40, 50], flag = [t,f,t,f,t]
 DataFrame make_left() {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k", "v", "flag"});
-    df.columns.push_back(i64s({1, 2, 3, 2, 0}, {0x0f}));
-    df.columns.push_back(i64s({10, 20, 30, 40, 50}));
-    df.columns.push_back(bools({true, false, true, false, true}));
+    DataFrame df =
+        frame({"k", "v", "flag"}, i64s({1, 2, 3, 2, 0}, {0x0f}),
+              i64s({10, 20, 30, 40, 50}),
+              bool_column(dstd::Vector<bool>{true, false, true, false, true}));
     return df;
 }
 
 // right: k = [2, 4, 2, null], name = [b, d, bb, n], v = [200, 400, 220, 0]
 DataFrame make_right() {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k", "name", "v"});
-    df.columns.push_back(i64s({2, 4, 2, 0}, {0x07}));
-    df.columns.push_back(Series::strings(
-        dftu_utils_test::span_of<dstd::StringView>({"b", "d", "bb", "n"})));
-    df.columns.push_back(i64s({200, 400, 220, 0}));
+    DataFrame df = frame(
+        {"k", "name", "v"}, i64s({2, 4, 2, 0}, {0x07}),
+        Series::strings(
+            dftu_utils_test::span_of<dstd::StringView>({"b", "d", "bb", "n"})),
+        i64s({200, 400, 220, 0}));
     return df;
-}
-
-dstd::Vector<dstd::Optional<std::int64_t>> i64_col(const DataFrame& df,
-                                                   dstd::StringView name) {
-    Series c = df.column(name);
-    REQUIRE(c.valid());
-    c = c.materialize();
-    dstd::Vector<dstd::Optional<std::int64_t>> out;
-    for (std::int64_t i = 0; i < c.length(); ++i) {
-        if (c.is_null(i))
-            out.emplace_back(dstd::nullopt);
-        else
-            out.emplace_back(c.data<std::int64_t>()[i]);
-    }
-    return out;
-}
-
-dstd::Vector<dstd::Optional<dstd::String>> str_col(const DataFrame& df,
-                                                   dstd::StringView name) {
-    Series c = df.column(name);
-    REQUIRE(c.valid());
-    c = c.materialize();
-    dstd::Vector<dstd::Optional<dstd::String>> out;
-    for (std::int64_t i = 0; i < c.length(); ++i) {
-        if (c.is_null(i))
-            out.emplace_back(dstd::nullopt);
-        else
-            out.emplace_back(dstd::String(c.string_at(i)));
-    }
-    return out;
 }
 
 dstd::Vector<dstd::Optional<bool>> bool_col(const DataFrame& df,
@@ -115,10 +66,7 @@ dstd::Vector<dstd::Optional<bool>> bool_col(const DataFrame& df,
     return out;
 }
 
-using I = dstd::Optional<std::int64_t>;
-using S = dstd::Optional<dstd::String>;
 using B = dstd::Optional<bool>;
-const I NI = dstd::nullopt;
 const S NS = dstd::nullopt;
 const B NB = dstd::nullopt;
 
@@ -268,18 +216,16 @@ TEST_SUITE("dataframe join") {
     }
 
     TEST_CASE("composite key over int and string") {
-        DataFrame l;
-        l.names = dstd::make_shared_strings({"a", "s", "x"});
-        l.columns.push_back(i64s({1, 1, 2}));
-        l.columns.push_back(Series::strings(
-            dftu_utils_test::span_of<dstd::StringView>({"p", "q", "p"})));
-        l.columns.push_back(i64s({7, 8, 9}));
-        DataFrame r;
-        r.names = dstd::make_shared_strings({"a", "s", "y"});
-        r.columns.push_back(i64s({1, 2, 1}));
-        r.columns.push_back(Series::strings(
-            dftu_utils_test::span_of<dstd::StringView>({"q", "p", "zz"})));
-        r.columns.push_back(i64s({100, 200, 300}));
+        DataFrame l = frame(
+            {"a", "s", "x"}, i64s({1, 1, 2}),
+            Series::strings(
+                dftu_utils_test::span_of<dstd::StringView>({"p", "q", "p"})),
+            i64s({7, 8, 9}));
+        DataFrame r = frame(
+            {"a", "s", "y"}, i64s({1, 2, 1}),
+            Series::strings(
+                dftu_utils_test::span_of<dstd::StringView>({"q", "p", "zz"})),
+            i64s({100, 200, 300}));
         DataFrame out = dftu_utils_test::ok(
             l.join(r, dftu_utils_test::span_of<dstd::String>({"a", "s"})));
         CHECK(dstd::to_strings(out.names) ==
@@ -398,14 +344,8 @@ TEST_SUITE("dataframe join") {
     TEST_CASE(
         "compare_agg: outer join on the keys, l_/r_ metrics, delta and "
         "pct") {
-        DataFrame base;
-        base.names = dstd::make_shared_strings({"k", "n"});
-        base.columns.push_back(i64s({2, 1}));
-        base.columns.push_back(i64s({10, 20}));
-        DataFrame variant;
-        variant.names = dstd::make_shared_strings({"k", "n"});
-        variant.columns.push_back(i64s({1, 3}));
-        variant.columns.push_back(i64s({15, 7}));
+        DataFrame base = frame({"k", "n"}, i64s({2, 1}), i64s({10, 20}));
+        DataFrame variant = frame({"k", "n"}, i64s({1, 3}), i64s({15, 7}));
         DataFrame out = dftu_utils_test::ok(base.compare_agg(variant, 1));
         CHECK(
             dstd::to_strings(out.names) ==
@@ -436,10 +376,8 @@ TEST_SUITE("dataframe join") {
         "lookup: each left row once, keys by value, fills and conflicts") {
         // left: k = [1, 2, 3, 1, null] (Int64), a = null or `a`
         auto left = [](dstd::Vector<dstd::String> a = {}) {
-            DataFrame df;
-            df.names = dstd::make_shared_strings({"k", "a"});
-            df.columns.push_back(i64s({1, 2, 3, 1, 0}, {0x0f}));
-            df.columns.push_back(a.empty() ? Series::nulls(TypeId::String, 5)
+            DataFrame df = frame({"k", "a"}, i64s({1, 2, 3, 1, 0}, {0x0f}),
+                                 a.empty() ? Series::nulls(TypeId::String, 5)
                                            : Series::strings(a));
             return df;
         };
@@ -494,10 +432,9 @@ TEST_SUITE("dataframe join") {
               dstd::String::npos);
 
         // Strings never equal numbers.
-        DataFrame text;
-        text.names = dstd::make_shared_strings({"k"});
-        text.columns.push_back(Series::strings(
-            dftu_utils_test::span_of<dstd::StringView>({"1", "2"})));
+        DataFrame text = test_types::frame(
+            {"k"}, Series::strings(
+                       dftu_utils_test::span_of<dstd::StringView>({"1", "2"})));
         DataFrame none = dftu_utils_test::ok(text.join(
             right(xyy), dftu_utils_test::span_of<dstd::String>({"k"}),
             dftu_utils_test::span_of<dstd::String>({"k"}), JoinHow::Lookup));
@@ -506,9 +443,7 @@ TEST_SUITE("dataframe join") {
 
     TEST_CASE("nest: every match as a list of structs, empty when none") {
         auto keys = [] {
-            DataFrame df;
-            df.names = dstd::make_shared_strings({"k"});
-            df.columns.push_back(i64s({2, 5, 0}, {0x03}));
+            DataFrame df = test_types::frame({"k"}, i64s({2, 5, 0}, {0x03}));
             return df;
         };
         DataFrame left = keys();

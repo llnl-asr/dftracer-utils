@@ -197,6 +197,12 @@ class PosixExecutor : public TraceExecutor {
 
     /// Ensure io_buffer_ has at least `size` bytes; grow with 'A' fill.
     void ensure_io_buffer(std::size_t size);
+
+    /// The open file a read or write of `trace` goes to, with `size` set to
+    /// the bytes to move and io_buffer_ grown to hold them. Null when the file
+    /// is not open or the trace moves no bytes.
+    OpenFile* prepare_io(const Trace& trace, const ReplayConfig& config,
+                         std::size_t& size);
 };
 
 /**

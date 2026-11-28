@@ -37,6 +37,14 @@ std::uint64_t channel_index(std::uint64_t id) noexcept {
     return dstd::hash::fnv1a_mix(id);
 }
 
+backend::MessageKey channel_key(std::uint64_t group, std::uint32_t from,
+                                std::uint32_t to, std::uint64_t id) noexcept {
+    return backend::MessageKey{
+        group, from, to,
+        backend::message_tag(backend::TagPurpose::ChannelMessage,
+                             channel_index(id))};
+}
+
 }  // namespace
 
 ChannelHub::ChannelHub(dstd::SharedPtr<backend::Messaging> messaging,
@@ -258,18 +266,12 @@ ChannelState::ChannelState(dstd::SharedPtr<Backend> backend,
       declared_(size, 0) {}
 
 backend::MessageKey ChannelState::send_key(std::uint32_t peer) const noexcept {
-    return backend::MessageKey{
-        group_id_, rank_, peer,
-        backend::message_tag(backend::TagPurpose::ChannelMessage,
-                             channel_index(id_))};
+    return channel_key(group_id_, rank_, peer, id_);
 }
 
 backend::MessageKey ChannelState::recv_key(
     std::uint32_t source) const noexcept {
-    return backend::MessageKey{
-        group_id_, source, rank_,
-        backend::message_tag(backend::TagPurpose::ChannelMessage,
-                             channel_index(id_))};
+    return channel_key(group_id_, source, rank_, id_);
 }
 
 backend::MessageKey ChannelState::declare_key(

@@ -134,21 +134,14 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_collect_rows_distinct(
 /// ts/dur/name name the interval and label fields (any field, POD scalar or
 /// arg/nested).
 coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_call_tree(
-    const ViewPlan& plan, dstd::Vector<dstd::String> partition,
-    dstd::String ts_field, dstd::String dur_field, dstd::String name_field);
+    const ViewPlan& plan, ContainmentArgs args);
 coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_flamegraph(
-    const ViewPlan& plan, dstd::Vector<dstd::String> partition,
-    dstd::String ts_field, dstd::String dur_field, dstd::String name_field,
-    dstd::Vector<dstd::String> group = {});
+    const ViewPlan& plan, ContainmentArgs args);
 coro::CoroTask<
     dstd::Result<dstd::Pair<dataframe::DataFrame, dataframe::DataFrame>>>
-run_containment(const ViewPlan& plan, dstd::Vector<dstd::String> partition,
-                dstd::String ts_field, dstd::String dur_field,
-                dstd::String name_field, dstd::Vector<dstd::String> group = {});
+run_containment(const ViewPlan& plan, ContainmentArgs args);
 coro::CoroTask<dstd::Result<dstd::String>> run_flamegraph_partial(
-    const ViewPlan& plan, dstd::Vector<dstd::String> partition,
-    dstd::String ts_field, dstd::String dur_field, dstd::String name_field,
-    dstd::Vector<dstd::String> group = {});
+    const ViewPlan& plan, ContainmentArgs args);
 
 // Run caller-owned `folds` as one fused scan of `plan`, sharing `intern` so
 // their ids agree and per-worker slices merge. `dyn_prune` (optional) is

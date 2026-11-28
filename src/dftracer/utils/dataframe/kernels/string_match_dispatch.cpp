@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/cpu_features.h>
-#include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/common/jcc_variant.h>
 #include <dftracer/utils/dataframe/kernels/string_match.h>
 
 #ifndef DFTRACER_UTILS_HAS_JCC_VARIANT
@@ -24,14 +23,8 @@ const StringMatch* jcc_table() {
 
 const StringMatch& resolve_string_match(common::JccKernels request,
                                         bool cpu_affected) {
-    if (!common::prefers_jcc_kernels(request, cpu_affected))
-        return plain::table();
-    if (const StringMatch* jcc = jcc_table()) return *jcc;
-    if (request == common::JccKernels::Jcc)
-        DFTRACER_UTILS_LOG_WARN(
-            "{}=jcc, but this build has no jcc string kernels; using plain",
-            common::constants::jcc_kernel_settings::KERNELS_ENV);
-    return plain::table();
+    return common::resolve_jcc_variant(request, cpu_affected, &plain::table,
+                                       &jcc_table, "string kernels");
 }
 
 const StringMatch& string_match() {
@@ -41,15 +34,7 @@ const StringMatch& string_match() {
 }
 
 const StringMatch* string_match_variant(common::JccKernels kind) {
-    switch (kind) {
-        case common::JccKernels::Plain:
-            return &plain::table();
-        case common::JccKernels::Jcc:
-            return jcc_table();
-        case common::JccKernels::Auto:
-            break;
-    }
-    return nullptr;
+    return common::jcc_variant(kind, &plain::table, &jcc_table);
 }
 
 }  // namespace dftracer::utils::dataframe::kernels

@@ -2553,14 +2553,7 @@ class WindowStreamCursor : public Cursor {
             range_context(fcols, ctx_n, emit, n, refusal);
         } else {
             const std::int64_t total = ctx_n + emit;
-            const std::int64_t keep = std::min(before_, total);
-            ctx_rows_ = keep;
-            if (keep > 0) {
-                dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(keep));
-                std::iota(idx.begin(), idx.end(), total - keep);
-                for (const Series& c : fcols)
-                    ctx_.push_back(c.take(idx).materialize());
-            }
+            keep_tail(fcols, total, std::min(before_, total));
         }
 
         const dstd::String new_last = key(emit - 1);
@@ -2604,13 +2597,17 @@ class WindowStreamCursor : public Cursor {
         }
         // Row frames in the same window read the rows behind the cut by count.
         keep = std::max(keep, std::min(before_, total));
+        keep_tail(fcols, total, keep);
+    }
+
+    // Keeps the last `keep` of the `total` rows of `fcols` as the context.
+    void keep_tail(dstd::Span<const Series> fcols, std::int64_t total,
+                   std::int64_t keep) {
         ctx_rows_ = keep;
-        if (keep > 0) {
-            dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(keep));
-            std::iota(idx.begin(), idx.end(), total - keep);
-            for (const Series& c : fcols)
-                ctx_.push_back(c.take(idx).materialize());
-        }
+        if (keep <= 0) return;
+        dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(keep));
+        std::iota(idx.begin(), idx.end(), total - keep);
+        for (const Series& c : fcols) ctx_.push_back(c.take(idx).materialize());
     }
 
     dstd::UniquePtr<Cursor> in_;

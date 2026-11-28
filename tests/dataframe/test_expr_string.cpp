@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/expr_ok.h>
+#include <dataframe/series_bit.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/kernels/kernels.h>
@@ -15,15 +16,6 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
-
-namespace {
-
-bool mask_bit(const Series& mask, int i) {
-    const std::uint8_t* b = mask.data<std::uint8_t>();
-    return ((b[i >> 3] >> (i & 7)) & 1) != 0;
-}
-
-}  // namespace
 
 TEST_SUITE("expr string comparisons") {
     static_assert(sizeof(dftu_scalar) == 16);
@@ -40,18 +32,17 @@ TEST_SUITE("expr string comparisons") {
                      dftracer::utils::dataframe::str("POSIX")),
             in);
         REQUIRE(eq_mask.valid());
-        CHECK(mask_bit(eq_mask, 0));
-        CHECK_FALSE(mask_bit(eq_mask, 1));
-        CHECK(mask_bit(eq_mask, 2));
-        CHECK_FALSE(mask_bit(eq_mask, 3));
+        CHECK(bit(eq_mask, 0));
+        CHECK_FALSE(bit(eq_mask, 1));
+        CHECK(bit(eq_mask, 2));
+        CHECK_FALSE(bit(eq_mask, 3));
 
         Series ne_mask = dftu_utils_test::eval_ok(
             expr_cmp(CmpOp::Ne, expr_col(0),
                      dftracer::utils::dataframe::str("POSIX")),
             in);
         REQUIRE(ne_mask.valid());
-        for (int i = 0; i < 4; ++i)
-            CHECK(mask_bit(ne_mask, i) == !mask_bit(eq_mask, i));
+        for (int i = 0; i < 4; ++i) CHECK(bit(ne_mask, i) == !bit(eq_mask, i));
     }
 
     TEST_CASE(
@@ -70,9 +61,9 @@ TEST_SUITE("expr string comparisons") {
 
         Series mask = dftu_utils_test::eval_ok(e, in);
         REQUIRE(mask.valid());
-        CHECK(mask_bit(mask, 0));
-        CHECK_FALSE(mask_bit(mask, 1));
-        CHECK(mask_bit(mask, 2));
+        CHECK(bit(mask, 0));
+        CHECK_FALSE(bit(mask, 1));
+        CHECK(bit(mask, 2));
     }
 
     TEST_CASE(
@@ -91,9 +82,9 @@ TEST_SUITE("expr string comparisons") {
 
         Series mask = dftu_utils_test::eval_ok(e, in);
         REQUIRE(mask.valid());
-        CHECK(mask_bit(mask, 0));
-        CHECK_FALSE(mask_bit(mask, 1));
-        CHECK(mask_bit(mask, 2));
+        CHECK(bit(mask, 0));
+        CHECK_FALSE(bit(mask, 1));
+        CHECK(bit(mask, 2));
     }
 
     TEST_CASE("dictionary-encoded column gives the same answer as flat") {
@@ -118,11 +109,11 @@ TEST_SUITE("expr string comparisons") {
         REQUIRE(flat_mask.valid());
         REQUIRE(dict_mask.valid());
         for (int i = 0; i < 4; ++i)
-            CHECK(mask_bit(flat_mask, i) == mask_bit(dict_mask, i));
-        CHECK(mask_bit(flat_mask, 0));
-        CHECK_FALSE(mask_bit(flat_mask, 1));
-        CHECK(mask_bit(flat_mask, 2));
-        CHECK_FALSE(mask_bit(flat_mask, 3));
+            CHECK(bit(flat_mask, i) == bit(dict_mask, i));
+        CHECK(bit(flat_mask, 0));
+        CHECK_FALSE(bit(flat_mask, 1));
+        CHECK(bit(flat_mask, 2));
+        CHECK_FALSE(bit(flat_mask, 3));
     }
 
     TEST_CASE("ordered comparison on a string scalar goes by byte order") {
@@ -140,8 +131,8 @@ TEST_SUITE("expr string comparisons") {
         for (const auto& w : want) {
             Series m{dftu_series_compare(cat.handle(), w.op, rhs)};
             REQUIRE(m.handle() != nullptr);
-            CHECK(mask_bit(m, 0) == w.first);
-            CHECK(mask_bit(m, 1) == w.second);
+            CHECK(bit(m, 0) == w.first);
+            CHECK(bit(m, 1) == w.second);
         }
     }
 
@@ -180,17 +171,17 @@ TEST_SUITE("expr string comparisons") {
         REQUIRE(outs[0].valid());
         REQUIRE(outs[1].valid());
 
-        CHECK(mask_bit(outs[0], 0));
-        CHECK_FALSE(mask_bit(outs[0], 1));
-        CHECK(mask_bit(outs[0], 2));
+        CHECK(bit(outs[0], 0));
+        CHECK_FALSE(bit(outs[0], 1));
+        CHECK(bit(outs[0], 2));
 
-        CHECK_FALSE(mask_bit(outs[1], 0));
-        CHECK(mask_bit(outs[1], 1));
-        CHECK_FALSE(mask_bit(outs[1], 2));
+        CHECK_FALSE(bit(outs[1], 0));
+        CHECK(bit(outs[1], 1));
+        CHECK_FALSE(bit(outs[1], 2));
 
         bool any_diff = false;
         for (int i = 0; i < 3; ++i) {
-            if (mask_bit(outs[0], i) != mask_bit(outs[1], i)) any_diff = true;
+            if (bit(outs[0], i) != bit(outs[1], i)) any_diff = true;
         }
         CHECK(any_diff);
     }

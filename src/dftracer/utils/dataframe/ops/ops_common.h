@@ -127,6 +127,145 @@ inline bool closer_or_equal(const ColumnReader& l, std::int64_t il,
     }
 }
 
+/// Checks that the equi columns `by` of `left` and `right` agree in type and
+/// adds the right ones to `skip`; an error names `who`.
+inline dstd::Result<void> add_equi_columns(const DataFrame& left,
+                                           const DataFrame& right,
+                                           dstd::Span<const dstd::String> by,
+                                           dstd::StringView who,
+                                           dstd::Vector<std::size_t>& skip) {
+    for (const dstd::String& n : by) {
+        const dstd::Result<std::size_t> lc = column_named(left, n, who);
+        if (!lc) return lc.error();
+        const dstd::Result<std::size_t> rc = column_named(right, n, who);
+        if (!rc) return rc.error();
+        if (left.columns[*lc].type() != right.columns[*rc].type())
+            return invalid_argument<"{}: equi column types differ">(who);
+        skip.push_back(*rc);
+    }
+    return {};
+}
+
+/// The equi columns of both sides, and the same followed by the ordering
+/// column of each side.
+struct EquiKeys {
+    dstd::Vector<ColumnReader> lequi;
+    dstd::Vector<ColumnReader> requi;
+    dstd::Vector<ColumnReader> lkeys;
+    dstd::Vector<ColumnReader> rkeys;
+};
+
+inline dstd::Result<EquiKeys> equi_keys(const DataFrame& left,
+                                        const DataFrame& right,
+                                        dstd::Span<const dstd::String> by,
+                                        std::size_t left_at,
+                                        std::size_t right_at,
+                                        dstd::StringView who) {
+    dstd::Result<dstd::Vector<ColumnReader>> lviews = views_of(left, by, who);
+    if (!lviews) return lviews.error();
+    dstd::Result<dstd::Vector<ColumnReader>> rviews = views_of(right, by, who);
+    if (!rviews) return rviews.error();
+    EquiKeys k;
+    k.lequi = std::move(*lviews);
+    k.requi = std::move(*rviews);
+    k.lkeys = k.lequi;
+    k.rkeys = k.requi;
+    k.lkeys.emplace_back(left.columns[left_at]);
+    k.rkeys.emplace_back(right.columns[right_at]);
+    return k;
+}
+
+/// A run of right rows with the same equi key: `rep` is its first row, the
+/// run is rorder[start, end) and `end` stops at the first row whose ordering
+/// column is null, which sorts last.
+struct RightPartition {
+    std::int64_t rep;
+    std::int64_t start;
+    std::int64_t end;
+};
+
+inline dstd::Vector<RightPartition> right_partitions(
+    dstd::Span<const ColumnReader> requi, dstd::Span<const std::int64_t> rorder,
+    const ColumnReader& ordering) {
+    dstd::Vector<RightPartition> parts;
+    const auto count = static_cast<std::int64_t>(rorder.size());
+    for (std::int64_t i = 0; i < count;) {
+        const std::int64_t j = run_end(requi, rorder, i);
+        std::int64_t end = i;
+        while (end < j &&
+               !ordering.is_missing(rorder[static_cast<std::size_t>(end)]))
+            ++end;
+        parts.push_back({rorder[static_cast<std::size_t>(i)], i, end});
+        i = j;
+    }
+    return parts;
+}
+
+/// Moves `rp` to the first partition whose key is not before the left key of
+/// row `lrep`; true when that partition holds the key.
+inline bool seek_partition(dstd::Span<const ColumnReader> lequi,
+                           std::int64_t lrep,
+                           dstd::Span<const ColumnReader> requi,
+                           dstd::Span<const RightPartition> parts,
+                           std::size_t& rp) {
+    while (rp < parts.size() &&
+           compare_keys(lequi, lrep, requi, parts[rp].rep) > 0)
+        ++rp;
+    return rp < parts.size() &&
+           compare_keys(lequi, lrep, requi, parts[rp].rep) == 0;
+}
+
+/// The equi keys of both sides, the row order of each by them and the
+/// ordering column, and the right runs of equal equi key.
+struct EquiPlan {
+    dstd::Vector<ColumnReader> lequi;
+    dstd::Vector<ColumnReader> requi;
+    dstd::Vector<ColumnReader> lkeys;
+    dstd::Vector<ColumnReader> rkeys;
+    dstd::Vector<std::int64_t> lorder;
+    dstd::Vector<std::int64_t> rorder;
+    dstd::Vector<RightPartition> rparts;
+};
+
+inline dstd::Result<EquiPlan> equi_plan(const DataFrame& left,
+                                        const DataFrame& right,
+                                        dstd::Span<const dstd::String> by,
+                                        std::size_t left_at,
+                                        std::size_t right_at,
+                                        dstd::StringView who) {
+    dstd::Result<EquiKeys> keys =
+        equi_keys(left, right, by, left_at, right_at, who);
+    if (!keys) return keys.error();
+    EquiPlan plan;
+    plan.lorder = order_rows(keys->lkeys, left.num_rows());
+    plan.rorder = order_rows(keys->rkeys, right.num_rows());
+    plan.rparts =
+        right_partitions(keys->requi, plan.rorder, keys->rkeys.back());
+    plan.lequi = std::move(keys->lequi);
+    plan.requi = std::move(keys->requi);
+    plan.lkeys = std::move(keys->lkeys);
+    plan.rkeys = std::move(keys->rkeys);
+    return plan;
+}
+
+/// Calls `body(li, lj, matched, rstart, rend)` for each run [li, lj) of left
+/// rows (positions in plan.lorder) that share an equi key; when `matched`, the
+/// right run of that key is plan.rorder[rstart, rend).
+template <class Body>
+void for_each_left_group(const EquiPlan& plan, Body body) {
+    const auto count = static_cast<std::int64_t>(plan.lorder.size());
+    std::size_t rp = 0;
+    for (std::int64_t li = 0; li < count;) {
+        const std::int64_t lrep = plan.lorder[static_cast<std::size_t>(li)];
+        const std::int64_t lj = run_end(plan.lequi, plan.lorder, li);
+        const bool matched =
+            seek_partition(plan.lequi, lrep, plan.requi, plan.rparts, rp);
+        body(li, lj, matched, matched ? plan.rparts[rp].start : 0,
+             matched ? plan.rparts[rp].end : 0);
+        li = lj;
+    }
+}
+
 /// A frame of `left`'s columns gathered at `left_rows` followed by the columns
 /// of `right` not in `skip`, gathered at `right_rows` (-1 gathers a null). A
 /// right name that a left name or an earlier right name holds gets "_right";

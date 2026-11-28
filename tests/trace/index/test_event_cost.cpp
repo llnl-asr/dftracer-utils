@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/build_batch_helpers.h>
 
 #include <cstdint>
 #include <ctime>
@@ -33,7 +34,6 @@ namespace {
 
 constexpr int EVENTS = 6000;
 constexpr int SHAPES = 3;
-constexpr std::time_t FIXED_MTIME = 1700000000;
 constexpr std::uint64_t LEAF_PATHS = 24;
 constexpr std::uint64_t MIN_REDUCTION = 20;
 dstd::String write_trace(dstd::CStringView dir) {
@@ -66,28 +66,20 @@ dstd::String write_trace(dstd::CStringView dir) {
         }
     }
     out += "]\n";
-    const dstd::String path = dftu_utils_test::write_stored_gz_trace(
-        dstd::String(dir) + "/trace.pfw.gz", out);
-    const timespec fixed[2] = {{FIXED_MTIME, 0}, {FIXED_MTIME, 0}};
-    REQUIRE(::utimensat(AT_FDCWD, path.c_str(), fixed, 0) == 0);
-    return path;
+    return build_batch_helpers::write_fixed_mtime_gz(dir, out);
 }
 
 void build_one(dstd::CStringView file, dstd::CStringView index_dir) {
-    Runtime rt(4);
-    trace::index::build::IndexBuildBatchResult result;
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        auto config =
-            dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
-        config->file_paths = {dstd::String(dstd::StringView(file))};
-        config->index_dir = index_dir;
-        config->parallelism = 4;
-        result = co_await trace::index::build::BatchBuilder::process(
-            std::move(config));
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), "event-cost").wait());
-    rt.shutdown();
-    REQUIRE(result.indexed == 1);
+    build_batch_helpers::build_one_file("event-cost", file, index_dir);
+}
+
+template <class Counter>
+std::uint64_t counted_during_build(const Counter& counter,
+                                   dstd::CStringView file,
+                                   dstd::CStringView index_dir) {
+    const std::uint64_t before = counter.load();
+    build_one(file, index_dir);
+    return counter.load() - before;
 }
 
 }  // namespace
@@ -97,9 +89,8 @@ TEST_SUITE("IndexEventCost") {
         "schema leaf paths are interned per record shape, not per event") {
         dftu_utils_test::TestEnvironment env(10);
         const dstd::String file = write_trace(env.dir());
-        const auto before = event_cost::g_leaf_path_interns.load();
-        build_one(file, env.dir() + "/idx");
-        const auto interns = event_cost::g_leaf_path_interns.load() - before;
+        const auto interns = counted_during_build(
+            event_cost::g_leaf_path_interns, file, env.dir() + "/idx");
         MESSAGE("leaf path interns: " << interns << " for " << EVENTS
                                       << " events");
         CHECK(interns > 0);
@@ -110,9 +101,8 @@ TEST_SUITE("IndexEventCost") {
     TEST_CASE("chunk statistics find known keys by interned id") {
         dftu_utils_test::TestEnvironment env(10);
         const dstd::String file = write_trace(env.dir());
-        const auto before = event_cost::g_stats_string_lookups.load();
-        build_one(file, env.dir() + "/idx");
-        const auto lookups = event_cost::g_stats_string_lookups.load() - before;
+        const auto lookups = counted_during_build(
+            event_cost::g_stats_string_lookups, file, env.dir() + "/idx");
         MESSAGE("statistics string lookups: " << lookups << " for " << EVENTS
                                               << " events");
         CHECK(lookups * MIN_REDUCTION < std::uint64_t{EVENTS});

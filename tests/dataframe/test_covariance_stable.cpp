@@ -3,6 +3,7 @@
 // to the spread, and any partitioning of the rows merges to the one-pass value.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/compensated_sum.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -31,18 +32,6 @@ const dstd::Vector<dstd::String> G{"g"};
 struct Ref {
     double cov_pop, cov_samp, corr, slope, intercept, r2;
 };
-
-// Neumaier-compensated sum: the reference must not lose digits to the very
-// cancellation under test (on some targets `long double` is a plain double).
-double compensated_sum(dstd::Span<const double> v) {
-    double sum = 0.0, c = 0.0;
-    for (double x : v) {
-        const double t = sum + x;
-        c += std::fabs(sum) >= std::fabs(x) ? (sum - t) + x : (x - t) + sum;
-        sum = t;
-    }
-    return sum + c;
-}
 
 // The corrected two-pass value over the pairs: deviations from the compensated
 // means, with the (sum dx)(sum dy) / n term removing the rounding error of the
@@ -113,18 +102,33 @@ void check_against(const DataFrame& r, const Ref& ref, std::int64_t row = 0) {
     CHECK(rel(at(r, "regr_r2", row), ref.r2) < 1e-9);
 }
 
+// The group key and the two value columns of a sample.
+struct Columns {
+    Columns(dstd::Span<const double> x, dstd::Span<const double> y,
+            dstd::Span<const std::int64_t> keys)
+        : k(Series::flat_i64(keys.data(),
+                             static_cast<std::int64_t>(keys.size()))),
+          sy(Series::flat_f64(y.data(), static_cast<std::int64_t>(y.size()))),
+          sx(Series::flat_f64(x.data(), static_cast<std::int64_t>(x.size()))) {}
+
+    // One group: every row has the same key.
+    Columns(dstd::Span<const double> x, dstd::Span<const double> y)
+        : Columns(x, y, dstd::Vector<std::int64_t>(x.size(), 7)) {}
+
+    DataFrame group() const {
+        return dftu_utils_test::ok(dataframe::group_agg(
+            dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
+                {&k}),
+            dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
+                {&sy, &sx}),
+            all_specs(), dstd::Vector<dstd::String>{"g"}));
+    }
+
+    Series k, sy, sx;
+};
+
 DataFrame one_group(dstd::Span<const double> x, dstd::Span<const double> y) {
-    const std::int64_t n = static_cast<std::int64_t>(x.size());
-    dstd::Vector<std::int64_t> keys(x.size(), 7);
-    Series k = Series::flat_i64(keys.data(), n);
-    Series sy = Series::flat_f64(y.data(), n);
-    Series sx = Series::flat_f64(x.data(), n);
-    return dftu_utils_test::ok(dataframe::group_agg(
-        dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
-            {&k}),
-        dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
-            {&sy, &sx}),
-        all_specs(), dstd::Vector<dstd::String>{"g"}));
+    return Columns(x, y).group();
 }
 
 }  // namespace
@@ -168,16 +172,7 @@ TEST_CASE("every group keeps its own accuracy at different offsets") {
         x.push_back(x1[i]);
         y.push_back(y1[i]);
     }
-    const std::int64_t n = static_cast<std::int64_t>(x.size());
-    Series k = Series::flat_i64(keys.data(), n);
-    Series sy = Series::flat_f64(y.data(), n);
-    Series sx = Series::flat_f64(x.data(), n);
-    DataFrame r = dftu_utils_test::ok(dataframe::group_agg(
-        dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
-            {&k}),
-        dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
-            {&sy, &sx}),
-        all_specs(), dstd::Vector<dstd::String>{"g"}));
+    DataFrame r = Columns(x, y, keys).group();
     REQUIRE(r.num_rows() == 2);
     const std::int64_t* g = r.column("g").data<std::int64_t>();
     check_against(r, two_pass(x0, y0), g[0] == 0 ? 0 : 1);
@@ -189,12 +184,9 @@ TEST_CASE("partitions merge to the one-pass value for any split") {
     pairs(1e9, 5e8, 1.0, 400000, 5, x, y);
     const Ref ref = two_pass(x, y);
     const std::int64_t n = static_cast<std::int64_t>(x.size());
-    dstd::Vector<std::int64_t> keys(x.size(), 7);
-    Series k = Series::flat_i64(keys.data(), n);
-    Series sy = Series::flat_f64(y.data(), n);
-    Series sx = Series::flat_f64(x.data(), n);
-    const dstd::Vector<const Series*> kc = {&k};
-    const dstd::Vector<const Series*> vc = {&sy, &sx};
+    const Columns cols(x, y);
+    const dstd::Vector<const Series*> kc = {&cols.k};
+    const dstd::Vector<const Series*> vc = {&cols.sy, &cols.sx};
     const std::int64_t cuts[] = {0, 90000, 90001, 250000, n};
     auto part = [&](int i) {
         auto st = dataframe::agg_new(all_specs());
@@ -217,13 +209,9 @@ TEST_CASE("partitions merge to the one-pass value for any split") {
 TEST_CASE("a serialized partial reads back to the same values") {
     dstd::Vector<double> x, y;
     pairs(1e9, 5e8, 1.0, 100000, 6, x, y);
-    const std::int64_t n = static_cast<std::int64_t>(x.size());
-    dstd::Vector<std::int64_t> keys(x.size(), 7);
-    Series k = Series::flat_i64(keys.data(), n);
-    Series sy = Series::flat_f64(y.data(), n);
-    Series sx = Series::flat_f64(x.data(), n);
-    const dstd::Vector<const Series*> kc = {&k};
-    const dstd::Vector<const Series*> vc = {&sy, &sx};
+    const Columns cols(x, y);
+    const dstd::Vector<const Series*> kc = {&cols.k};
+    const dstd::Vector<const Series*> vc = {&cols.sy, &cols.sx};
     auto st = dataframe::agg_new(all_specs());
     dftu_utils_test::ok(dataframe::agg_accumulate(*st, kc, vc));
     auto back = dftu_utils_test::ok(

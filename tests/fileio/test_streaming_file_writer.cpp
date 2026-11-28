@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -22,16 +23,40 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::fileio;
 using namespace dftu_utils_test;
 
+namespace {
+
+/// Opens a writer at @p path, writes each of @p chunks and closes it.
+auto write_chunks(const dstd::Path& path,
+                  dstd::Span<const dstd::ByteView> chunks,
+                  bool append = false) {
+    auto writer = dftu_utils_test::ok(
+        StreamingFileWriterUtility::open(dstd::PathView(path.str()), append));
+    for (const dstd::ByteView chunk : chunks)
+        dftu_utils_test::ok(writer.process(chunk).get());
+    writer.close();
+    return writer;
+}
+
+auto write_chunk(const dstd::Path& path, dstd::ByteView chunk,
+                 bool append = false) {
+    return write_chunks(path, dstd::Span<const dstd::ByteView>(&chunk, 1),
+                        append);
+}
+
+dstd::Vector<unsigned char> read_bytes(const dstd::Path& path) {
+    const dstd::String raw = dftu_utils_test::read_text(path);
+    return dstd::Vector<unsigned char>(raw.begin(), raw.end());
+}
+
+}  // namespace
+
 TEST_CASE("StreamingFileWriterUtility - Basic Operations") {
     dstd::Path test_file = make_unique_test_path("test_streaming_writer.txt");
 
     SUBCASE("Write single chunk") {
         {
-            auto writer = dftu_utils_test::ok(StreamingFileWriterUtility::open(
-                dstd::PathView(test_file.str())));
-            dstd::ByteView chunk("Hello, World!");
-            dftu_utils_test::ok(writer.process(chunk).get());
-            writer.close();
+            const auto writer =
+                write_chunk(test_file, dstd::ByteView("Hello, World!"));
 
             CHECK(writer.total_bytes() == 13);
             CHECK(writer.total_chunks() == 1);
@@ -39,8 +64,7 @@ TEST_CASE("StreamingFileWriterUtility - Basic Operations") {
         }
 
         // Verify file content
-        dstd::String content = dstd::fs::read_file(dstd::PathView(test_file))
-                                   .value_or(dstd::String());
+        dstd::String content = dftu_utils_test::read_text(test_file);
         CHECK(content == "Hello, World!");
 
         dstd::fs::remove(test_file).discard();
@@ -48,13 +72,10 @@ TEST_CASE("StreamingFileWriterUtility - Basic Operations") {
 
     SUBCASE("Write multiple chunks") {
         {
-            auto writer = dftu_utils_test::ok(StreamingFileWriterUtility::open(
-                dstd::PathView(test_file.str())));
-            dftu_utils_test::ok(writer.process(dstd::ByteView("First ")).get());
-            dftu_utils_test::ok(
-                writer.process(dstd::ByteView("Second ")).get());
-            dftu_utils_test::ok(writer.process(dstd::ByteView("Third")).get());
-            writer.close();
+            const dstd::ByteView chunks[] = {dstd::ByteView("First "),
+                                             dstd::ByteView("Second "),
+                                             dstd::ByteView("Third")};
+            const auto writer = write_chunks(test_file, chunks);
 
             CHECK(writer.total_bytes() ==
                   18);  // "First " (6) + "Second " (7) + "Third" (5)
@@ -62,8 +83,7 @@ TEST_CASE("StreamingFileWriterUtility - Basic Operations") {
         }
 
         // Verify file content
-        dstd::String content = dstd::fs::read_file(dstd::PathView(test_file))
-                                   .value_or(dstd::String());
+        dstd::String content = dftu_utils_test::read_text(test_file);
         CHECK(content == "First Second Third");
 
         dstd::fs::remove(test_file).discard();
@@ -71,21 +91,17 @@ TEST_CASE("StreamingFileWriterUtility - Basic Operations") {
 
     SUBCASE("Write empty chunk") {
         {
-            auto writer = dftu_utils_test::ok(StreamingFileWriterUtility::open(
-                dstd::PathView(test_file.str())));
-            dftu_utils_test::ok(writer.process(dstd::ByteView("Before")).get());
-            dftu_utils_test::ok(
-                writer.process(dstd::ByteView()).get());  // Empty chunk
-            dftu_utils_test::ok(writer.process(dstd::ByteView("After")).get());
-            writer.close();
+            const dstd::ByteView chunks[] = {dstd::ByteView("Before"),
+                                             dstd::ByteView(),
+                                             dstd::ByteView("After")};
+            const auto writer = write_chunks(test_file, chunks);
 
             CHECK(writer.total_bytes() == 11);
             CHECK(writer.total_chunks() == 2);  // Empty chunk not counted
         }
 
         // Verify file content
-        dstd::String content = dstd::fs::read_file(dstd::PathView(test_file))
-                                   .value_or(dstd::String());
+        dstd::String content = dftu_utils_test::read_text(test_file);
         CHECK(content == "BeforeAfter");
 
         dstd::fs::remove(test_file).discard();
@@ -97,22 +113,16 @@ TEST_CASE("StreamingFileWriterUtility - Binary Data") {
 
     SUBCASE("Write binary data") {
         {
-            auto writer = dftu_utils_test::ok(StreamingFileWriterUtility::open(
-                dstd::PathView(test_file.str())));
-            dstd::Vector<unsigned char> data = {0x00, 0x01, 0x02, 0xFF, 0xFE};
-            dftu_utils_test::ok(
-                writer.process(dstd::ByteView(data.data(), data.size())).get());
-            writer.close();
+            const dstd::Vector<unsigned char> data = {0x00, 0x01, 0x02, 0xFF,
+                                                      0xFE};
+            const auto writer = write_chunk(
+                test_file, dstd::ByteView(data.data(), data.size()));
 
             CHECK(writer.total_bytes() == 5);
         }
 
         // Verify binary data
-        const dstd::String content_raw =
-            dstd::fs::read_file(dstd::PathView(test_file))
-                .value_or(dstd::String());
-        dstd::Vector<unsigned char> content(content_raw.begin(),
-                                            content_raw.end());
+        const dstd::Vector<unsigned char> content = read_bytes(test_file);
         CHECK(content.size() == 5);
         CHECK(content[0] == 0x00);
         CHECK(content[4] == 0xFE);
@@ -122,22 +132,15 @@ TEST_CASE("StreamingFileWriterUtility - Binary Data") {
 
     SUBCASE("Write null bytes") {
         {
-            auto writer = dftu_utils_test::ok(StreamingFileWriterUtility::open(
-                dstd::PathView(test_file.str())));
-            dstd::Vector<unsigned char> data = {0x00, 0x00, 0x00};
-            dftu_utils_test::ok(
-                writer.process(dstd::ByteView(data.data(), data.size())).get());
-            writer.close();
+            const dstd::Vector<unsigned char> data = {0x00, 0x00, 0x00};
+            const auto writer = write_chunk(
+                test_file, dstd::ByteView(data.data(), data.size()));
 
             CHECK(writer.total_bytes() == 3);
         }
 
         // Verify null bytes
-        const dstd::String content_raw =
-            dstd::fs::read_file(dstd::PathView(test_file))
-                .value_or(dstd::String());
-        dstd::Vector<unsigned char> content(content_raw.begin(),
-                                            content_raw.end());
+        const dstd::Vector<unsigned char> content = read_bytes(test_file);
         CHECK(content.size() == 3);
         CHECK(content[0] == 0x00);
         CHECK(content[1] == 0x00);
@@ -151,27 +154,16 @@ TEST_CASE("StreamingFileWriterUtility - Append Mode") {
     dstd::Path test_file = make_unique_test_path("test_append_writer.txt");
 
     // Write initial content
-    {
-        auto writer = dftu_utils_test::ok(
-            StreamingFileWriterUtility::open(dstd::PathView(test_file.str())));
-        dftu_utils_test::ok(
-            writer.process(dstd::ByteView("Initial content\n")).get());
-        writer.close();
-    }
+    write_chunk(test_file, dstd::ByteView("Initial content\n"));
 
     // Append to file
     {
-        auto writer = dftu_utils_test::ok(
-            StreamingFileWriterUtility::open(dstd::PathView(test_file.str()),
-                                             true));  // append=true
-        dftu_utils_test::ok(
-            writer.process(dstd::ByteView("Appended content\n")).get());
-        writer.close();
+        write_chunk(test_file, dstd::ByteView("Appended content\n"),
+                    /*append=*/true);
     }
 
     // Verify both contents present
-    dstd::String content =
-        dstd::fs::read_file(dstd::PathView(test_file)).value_or(dstd::String());
+    dstd::String content = dftu_utils_test::read_text(test_file);
     CHECK(content == "Initial content\nAppended content\n");
 
     dstd::fs::remove(test_file).discard();
@@ -296,8 +288,7 @@ TEST_CASE("StreamingFileWriterUtility - Round Trip") {
         }
 
         // Read back
-        dstd::String read_data = dstd::fs::read_file(dstd::PathView(test_file))
-                                     .value_or(dstd::String());
+        dstd::String read_data = dftu_utils_test::read_text(test_file);
 
         CHECK(read_data == original_data);
         CHECK(read_data.size() == original_data.size());
@@ -320,8 +311,7 @@ TEST_CASE("StreamingFileWriterUtility - Automatic Closure") {
         // File should exist and be readable
         CHECK(dstd::fs::exists(test_file).value());
 
-        dstd::String content = dstd::fs::read_file(dstd::PathView(test_file))
-                                   .value_or(dstd::String());
+        dstd::String content = dftu_utils_test::read_text(test_file);
         CHECK(content == "Data");
 
         dstd::fs::remove(test_file).has_value();
@@ -333,17 +323,12 @@ TEST_CASE("StreamingFileWriterUtility - Different Data Types") {
 
     SUBCASE("Write text data") {
         {
-            auto writer = dftu_utils_test::ok(StreamingFileWriterUtility::open(
-                dstd::PathView(test_file.str())));
-            dftu_utils_test::ok(
-                writer.process(dstd::ByteView("Text line 1\n")).get());
-            dftu_utils_test::ok(
-                writer.process(dstd::ByteView("Text line 2\n")).get());
-            writer.close();
+            const dstd::ByteView chunks[] = {dstd::ByteView("Text line 1\n"),
+                                             dstd::ByteView("Text line 2\n")};
+            const auto writer = write_chunks(test_file, chunks);
         }
 
-        dstd::String content = dstd::fs::read_file(dstd::PathView(test_file))
-                                   .value_or(dstd::String());
+        dstd::String content = dftu_utils_test::read_text(test_file);
         CHECK(content.find("Text line 1") != dstd::String::npos);
         CHECK(content.find("Text line 2") != dstd::String::npos);
 
@@ -367,11 +352,7 @@ TEST_CASE("StreamingFileWriterUtility - Different Data Types") {
         }
 
         // Verify pattern
-        const dstd::String content_raw =
-            dstd::fs::read_file(dstd::PathView(test_file))
-                .value_or(dstd::String());
-        dstd::Vector<unsigned char> content(content_raw.begin(),
-                                            content_raw.end());
+        const dstd::Vector<unsigned char> content = read_bytes(test_file);
         CHECK(content.size() == 100);
         CHECK(content[0] == 0xAA);
         CHECK(content[1] == 0x55);
@@ -384,26 +365,13 @@ TEST_CASE("StreamingFileWriterUtility - Truncate vs Append") {
     dstd::Path test_file = make_unique_test_path("test_truncate_append.txt");
 
     // Write initial data
-    {
-        auto writer = dftu_utils_test::ok(
-            StreamingFileWriterUtility::open(dstd::PathView(test_file.str())));
-        dftu_utils_test::ok(
-            writer.process(dstd::ByteView("Initial data\n")).get());
-        writer.close();
-    }
+    write_chunk(test_file, dstd::ByteView("Initial data\n"));
 
     SUBCASE("Truncate mode overwrites") {
-        {
-            auto writer = dftu_utils_test::ok(StreamingFileWriterUtility::open(
-                dstd::PathView(test_file.str()),
-                false));  // append=false (truncate)
-            dftu_utils_test::ok(
-                writer.process(dstd::ByteView("New data\n")).get());
-            writer.close();
-        }
+        write_chunk(test_file, dstd::ByteView("New data\n"),
+                    /*append=*/false);
 
-        dstd::String content = dstd::fs::read_file(dstd::PathView(test_file))
-                                   .value_or(dstd::String());
+        dstd::String content = dftu_utils_test::read_text(test_file);
         CHECK(content == "New data\n");
         CHECK(content.find("Initial") == dstd::String::npos);
     }

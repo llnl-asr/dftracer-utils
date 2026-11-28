@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/python/core/arrow_helpers.h>
 #include <dftracer/utils/python/core/arrow_stream_capsule.h>
 #include <dftracer/utils/python/core/batch_byte_size.h>
 #include <dftracer/utils/python/core/method.h>
@@ -174,15 +175,6 @@ static void stream_release(struct ArrowArrayStream *s) {
     s->release = nullptr;
 }
 
-static void release_stream_capsule(PyObject *capsule) {
-    auto *stream = static_cast<ArrowArrayStream *>(
-        PyCapsule_GetPointer(capsule, "arrow_array_stream"));
-    if (stream && stream->release) {
-        stream->release(stream);
-    }
-    dftracer::utils::dstd::UniquePtr<ArrowArrayStream>(stream).reset();
-}
-
 static PyObject *ArrowBatchStream_arrow_c_stream(ArrowBatchStreamObject *self,
                                                  PyObject *args) {
     PyObject *requested_schema = Py_None;
@@ -222,14 +214,8 @@ static PyObject *ArrowBatchStream_arrow_c_stream(ArrowBatchStreamObject *self,
     stream->release = stream_release;
     stream->private_data = priv;
 
-    PyObject *capsule =
-        PyCapsule_New(stream, "arrow_array_stream", release_stream_capsule);
-    if (!capsule) {
-        stream->release(stream);
-        dftracer::utils::dstd::UniquePtr<ArrowArrayStream>(stream).reset();
-        return NULL;
-    }
-    return capsule;
+    return dftracer::utils::python::core::stream_capsule(
+        dftracer::utils::dstd::UniquePtr<ArrowArrayStream>(stream));
 }
 
 static void ArrowBatchStream_dealloc(ArrowBatchStreamObject *self) {
@@ -246,8 +232,9 @@ static void ArrowBatchStream_dealloc(ArrowBatchStreamObject *self) {
 }
 
 static PyMethodDef ArrowBatchStream_methods[] = {
-    {"__arrow_c_stream__", DFTU_PYCFUNCTION(ArrowBatchStream_arrow_c_stream),
-     METH_VARARGS, "Export as Arrow C Data Interface stream PyCapsule"},
+    {"__arrow_c_stream__",
+     DFTRACER_UTILS_PYCFUNCTION(ArrowBatchStream_arrow_c_stream), METH_VARARGS,
+     "Export as Arrow C Data Interface stream PyCapsule"},
     {NULL, NULL, 0, NULL}};
 
 }  // namespace

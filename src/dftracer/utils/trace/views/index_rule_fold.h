@@ -16,7 +16,7 @@
 
 namespace dftracer::utils::trace::views::detail {
 
-class IndexRuleFold : public Fold {
+class IndexRuleFold : public UnitlessFold {
    public:
     /// Folds every event of `plan` by the rules of the index fold, in the ids
     /// of `scan_intern`. nullptr when the plan stays on the frame path; the
@@ -38,8 +38,6 @@ class IndexRuleFold : public Fold {
     dstd::UniquePtr<Fold> slice() const override;
 
     dstd::Result<void> step(const FoldBatch& batch) override;
-    void seal_unit(const ScanUnit&) override {}
-    void drop_unit(const ScanUnit&) override {}
 
     dstd::Result<void> merge(Fold& other) override;
 

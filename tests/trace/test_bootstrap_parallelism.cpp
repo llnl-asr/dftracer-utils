@@ -54,6 +54,12 @@ dstd::String write_trace(dstd::CStringView dir, int n, int events = EVENTS) {
         dstd::String(dir) + dstd::fmt<"/t{:04}.pfw.gz">(n), out.str());
 }
 
+dstd::Vector<dstd::String> write_traces(dstd::CStringView dir) {
+    dstd::Vector<dstd::String> files;
+    for (int i = 0; i < FILES; ++i) files.push_back(write_trace(dir, i));
+    return files;
+}
+
 class LineSink : public ExportSink {
    public:
     void write(dstd::StringView data) override { text.append(data); }
@@ -88,9 +94,7 @@ dstd::Vector<dstd::String> export_lines(dstd::Span<const dstd::String> files,
 TEST_SUITE("BootstrapParallelism") {
     TEST_CASE("a cold bootstrap keeps a file in flight per worker") {
         dftu_utils_test::TestEnvironment env(10);
-        dstd::Vector<dstd::String> files;
-        for (int i = 0; i < FILES; ++i)
-            files.push_back(write_trace(env.dir(), i));
+        const auto files = write_traces(env.dir());
         const auto index_dir = env.dir() + "/idx";
 
         configure_default_runtime({.threads = WORKERS, .eager = true});
@@ -145,9 +149,7 @@ TEST_SUITE("BootstrapParallelism") {
     TEST_CASE(
         "an export bootstrap opens the store once and equals a warm one") {
         dftu_utils_test::TestEnvironment env(10);
-        dstd::Vector<dstd::String> files;
-        for (int i = 0; i < FILES; ++i)
-            files.push_back(write_trace(env.dir(), i));
+        const auto files = write_traces(env.dir());
         const auto index_dir = env.dir() + "/idx";
 
         configure_default_runtime({.threads = WORKERS, .eager = true});

@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MIT
+#ifndef DFTRACER_UTILS_TRACE_INDEX_CACHE_PLAN_INPUTS_H
+#define DFTRACER_UTILS_TRACE_INDEX_CACHE_PLAN_INPUTS_H
+
+// How a cache signature reads the inputs of a view plan. Internal to the
+// cache stores; not installed.
+
+#include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/trace/index/index.h>
+#include <dftracer/utils/trace/index/plan/prune.h>
+
+#include <algorithm>
+#include <functional>
+#include <type_traits>
+
+namespace dftracer::utils::trace::index::cache {
+
+/// The files of a view plan in path order, so a signature does not depend on
+/// the order the files were given. The pointers borrow @p plan.
+template <class Plan>
+auto files_by_path(const Plan& plan) {
+    using File = std::decay_t<decltype(plan.files.front())>;
+    dstd::Vector<const File*> files;
+    files.reserve(plan.files.size());
+    for (const auto& f : plan.files) files.push_back(&f);
+    std::sort(files.begin(), files.end(),
+              [](auto* a, auto* b) { return a->file_path < b->file_path; });
+    return files;
+}
+
+/// Index snapshots opened once per index root.
+class PlanSnapshots {
+   public:
+    /// The snapshot of the index that holds @p file; null when the file has no
+    /// index path or its snapshot cannot be opened. Valid while this object
+    /// lives.
+    template <class File>
+    const trace::index::Snapshot* open(const File& file) {
+        if (file.index_path.empty()) return nullptr;
+        auto [it, fresh] =
+            snaps_.try_emplace(dstd::String(dstd::StringView(file.index_path)));
+        if (fresh) {
+            auto opened = trace::index::plan::open_snapshot(it->first);
+            if (opened) it->second.emplace(std::move(*opened));
+        }
+        return it->second ? &*it->second : nullptr;
+    }
+
+   private:
+    dstd::Map<dstd::String, dstd::Optional<trace::index::Snapshot>, std::less<>>
+        snaps_;
+};
+
+}  // namespace dftracer::utils::trace::index::cache
+
+#endif  // DFTRACER_UTILS_TRACE_INDEX_CACHE_PLAN_INPUTS_H

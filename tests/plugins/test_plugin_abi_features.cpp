@@ -26,6 +26,7 @@
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <dftracer/utils/trace/views/view_scan.h>
 #include <doctest/doctest.h>
+#include <plugins/c_test_frame.h>
 #include <plugins/test_abi_ctx.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -404,6 +405,93 @@ struct FoldFixture {
     }
 };
 
+struct FhashHhash {
+    const char* fhash;
+    const char* hhash;
+};
+
+// Steps the fold once over one batch with an event per entry of `events`.
+void step_events(FoldFixture<CountSlice>& fx,
+                 dstd::Span<const FhashHhash> events) {
+    dstd::Vector<trace::views::detail::FoldEvent> evs;
+    for (const FhashHhash& e : events)
+        evs.push_back(make_event(fx.intern, e.fhash, e.hhash));
+    trace::views::detail::ScanUnit unit{};
+    trace::views::detail::FoldBatch batch{
+        dstd::Span<const trace::views::detail::FoldEvent>(evs), unit};
+    dftu_utils_test::ok(fx.fold->step(batch));
+}
+
+// Drives a task made by `make` against a fresh host.
+template <class MakeTask>
+dftu_status drive_fresh(MakeTask make, dstd::String* message = nullptr) {
+    FoldFixture<CountSlice> fx(nullptr);
+    return drive_task(fx.host(), make, message);
+}
+
+// Drives `task(host, out)` against a fresh host and requires it to succeed.
+template <class Task, class Out>
+void drive_ok(Task task, Out* out) {
+    CHECK(drive_fresh([&](plugins::Host h) { return task(h, out); }) ==
+          DFTU_OK);
+}
+
+// As drive_fresh, over a host that refuses its `refuse_call`-th spawn.
+template <class MakeTask>
+dftu_status drive_refusing(int refuse_call, MakeTask make,
+                           dstd::String* message = nullptr) {
+    FoldFixture<CountSlice> fx(nullptr);
+    RefusingHost refusing(fx.host(), refuse_call);
+    return drive_task(refusing.wrapped, make, message);
+}
+
+// Drives `task(host, &ran, &reached)` over a host that refuses its
+// `refuse_call`-th spawn and requires the task to fail with that refusal.
+template <class Task>
+void check_refused_start(int refuse_call, Task task, std::atomic<int>* ran,
+                         bool* reached) {
+    dstd::String message;
+    CHECK(drive_refusing(
+              refuse_call,
+              [&](plugins::Host h) { return task(h, ran, reached); },
+              &message) == DFTU_E_TIMEOUT);
+    CHECK(message.find("host refused the start") != dstd::String::npos);
+    CHECK_FALSE(*reached);
+}
+
+// A host fixture with a Host handle over it, for the calls a plugin makes
+// outside a callback.
+struct JobHost {
+    FoldFixture<CountSlice> fx{nullptr};
+    test_plugin_common::Ctx c;
+    plugins::Host h{plugins::detail::host_from_raw(&fx.host(), c.get())};
+};
+
+dftu_job* require_raw_job(JobHost& jh, dftu_type in_ty, dftu_type out_ty) {
+    dftu_job* job = nullptr;
+    REQUIRE(make_raw_job(jh.h, in_ty, out_ty, &job) == DFTU_OK);
+    return job;
+}
+
+dftu_status job_then(JobHost& jh, dftu_job* out_job, dftu_job* in_job) {
+    dftu_job* piped = nullptr;
+    return plugins::detail::task_service(jh.h).value()->then(
+        jh.c.get(), plugins::detail::host_raw(jh.h)->h, out_job, in_job,
+        &piped);
+}
+
+// The uint64 values of a column an op returned.
+template <class Result>
+const std::uint64_t* u64_values(Result& result) {
+    REQUIRE(result.has_value());
+    dftu_series* col = result->get();
+    REQUIRE(col != nullptr);
+    const auto* values =
+        static_cast<const std::uint64_t*>(dftu_series_data(col));
+    REQUIRE(values != nullptr);
+    return values;
+}
+
 // A raw columnar plugin: on_batch gets the batch as a dftu_dataframe and
 // SIMD-reduces its `dur` column. Mirrors the slice total into a global so the
 // test can read it.
@@ -443,38 +531,15 @@ dftu_status col_on_batch(dftu_ctx*, void* slice, const dftu_dataframe* df,
     return DFTU_OK;
 }
 
-// Owning wrapper for a hand-built [cat, name] test dataframe (freed on scope
-// exit), for dftu_svc_duql::duql_matches tests outside an on_batch call.
-struct QueryFrame {
-    dftu_dataframe* df = nullptr;
-    ~QueryFrame() {
-        if (df) dftu_dataframe_free(df);
-    }
-    QueryFrame(const QueryFrame&) = delete;
-    QueryFrame& operator=(const QueryFrame&) = delete;
-    QueryFrame() = default;
-    QueryFrame(QueryFrame&& o) noexcept : df(o.df) { o.df = nullptr; }
-};
+using plugin_test::cat_name_frame;
+using plugin_test::string_column;
+using plugin_test::TestFrame;
 
-dftu_series* string_column(dstd::Vector<dstd::String> vals) {
-    dstd::Vector<std::int32_t> offsets(vals.size() + 1, 0);
-    dstd::String data;
-    for (std::size_t i = 0; i < vals.size(); ++i) {
-        data += vals[i];
-        offsets[i + 1] = static_cast<std::int32_t>(data.size());
-    }
-    return dftu_series_new_string(DFTU_TYPE_STRING, offsets.data(), data.data(),
-                                  static_cast<std::int64_t>(vals.size()),
-                                  nullptr);
-}
-
-QueryFrame cat_name_frame(dstd::Vector<dstd::String> cats,
-                          dstd::Vector<dstd::String> names) {
-    const char* col_names[2] = {"cat", "name"};
-    dftu_series* cols[2] = {string_column(cats), string_column(names)};
-    QueryFrame f;
-    f.df = dftu_dataframe_new(col_names, cols, 2);
-    return f;
+const dftu_svc_duql* duql_service(dftu_plugin_host& host) {
+    const auto* qx = static_cast<const dftu_svc_duql*>(
+        host.get_service(host.h, DFTU_SVC_DUQL));
+    REQUIRE(qx != nullptr);
+    return qx;
 }
 
 dftu_duql* compile_query(const dftu_svc_duql* qx, void* h, dstd::StringView src,
@@ -555,9 +620,7 @@ TEST_CASE("plugin ABI: duql_compile then duql_matches on known events") {
     FoldFixture<CountSlice> fx(nullptr);
     dftu_plugin_host& host = fx.host();
 
-    const auto* qx = static_cast<const dftu_svc_duql*>(
-        host.get_service(host.h, DFTU_SVC_DUQL));
-    REQUIRE(qx != nullptr);
+    const auto* qx = duql_service(host);
 
     dstd::String src = "cat == \"POSIX\"";
     dftu_duql* q = compile_query(qx, host.h, src);
@@ -565,7 +628,7 @@ TEST_CASE("plugin ABI: duql_compile then duql_matches on known events") {
 
     // Row 0 is the hit (cat=POSIX), row 1 the miss (cat=STDIO); both name
     // "read".
-    QueryFrame frame = cat_name_frame({"POSIX", "STDIO"}, {"read", "read"});
+    TestFrame frame = cat_name_frame({"POSIX", "STDIO"}, {"read", "read"});
     CHECK(qx->duql_matches(host.h, q, frame.df, 0) == 1);
     CHECK(qx->duql_matches(host.h, q, frame.df, 1) == 0);
 
@@ -585,9 +648,7 @@ TEST_CASE("plugin ABI: duql_compile then duql_matches on known events") {
 TEST_CASE("plugin ABI: duql_matches sees each new frame, not cached columns") {
     FoldFixture<CountSlice> fx(nullptr);
     dftu_plugin_host& host = fx.host();
-    const auto* qx = static_cast<const dftu_svc_duql*>(
-        host.get_service(host.h, DFTU_SVC_DUQL));
-    REQUIRE(qx != nullptr);
+    const auto* qx = duql_service(host);
 
     dstd::String cat_src = "cat == \"POSIX\"";
     dstd::String name_src = "name == \"write\"";
@@ -596,7 +657,7 @@ TEST_CASE("plugin ABI: duql_matches sees each new frame, not cached columns") {
     REQUIRE(by_cat != nullptr);
     REQUIRE(by_name != nullptr);
 
-    QueryFrame first = cat_name_frame({"POSIX", "STDIO"}, {"read", "write"});
+    TestFrame first = cat_name_frame({"POSIX", "STDIO"}, {"read", "write"});
     for (std::int64_t row = 0; row < 2; ++row) {
         CHECK(qx->duql_matches(host.h, by_cat, first.df, row) == (row == 0));
         CHECK(qx->duql_matches(host.h, by_name, first.df, row) == (row == 1));
@@ -607,7 +668,7 @@ TEST_CASE("plugin ABI: duql_matches sees each new frame, not cached columns") {
     const dftu_dataframe* old_address = first.df;
     dftu_dataframe_free(first.df);
     first.df = nullptr;
-    QueryFrame second = cat_name_frame({"STDIO", "POSIX"}, {"write", "read"});
+    TestFrame second = cat_name_frame({"STDIO", "POSIX"}, {"write", "read"});
     MESSAGE("frame address reused: ", second.df == old_address);
     for (std::int64_t row = 0; row < 2; ++row) {
         CHECK(qx->duql_matches(host.h, by_cat, second.df, row) == (row == 1));
@@ -618,9 +679,7 @@ TEST_CASE("plugin ABI: duql_matches sees each new frame, not cached columns") {
 TEST_CASE("plugin ABI: duql_matches reads a non-flat number column") {
     FoldFixture<CountSlice> fx(nullptr);
     dftu_plugin_host& host = fx.host();
-    const auto* qx = static_cast<const dftu_svc_duql*>(
-        host.get_service(host.h, DFTU_SVC_DUQL));
-    REQUIRE(qx != nullptr);
+    const auto* qx = duql_service(host);
     dstd::String src = "dur > 600";
     dftu_duql* q = compile_query(qx, host.h, src);
     REQUIRE(q != nullptr);
@@ -635,8 +694,9 @@ TEST_CASE("plugin ABI: duql_matches reads a non-flat number column") {
             static_cast<std::int32_t>(dataframe::Encoding::Flat));
 
     const char* col_names[2] = {"cat", "dur"};
-    dftu_series* cols[2] = {string_column({"POSIX", "POSIX", "POSIX"}), dur};
-    QueryFrame frame;
+    const dstd::String posix3[3] = {"POSIX", "POSIX", "POSIX"};
+    dftu_series* cols[2] = {string_column(posix3), dur};
+    TestFrame frame;
     frame.df = dftu_dataframe_new(col_names, cols, 2);
     CHECK(qx->duql_matches(host.h, q, frame.df, 0) == 0);
     CHECK(qx->duql_matches(host.h, q, frame.df, 1) == 1);
@@ -655,17 +715,12 @@ TEST_CASE("plugin ABI: plan_duql on fhash delivers only matching events") {
         tree.set("duql", "fhash == \"fhAAA\"");
         FoldFixture<CountSlice> fx(tree.root());
 
-        dstd::Vector<trace::views::detail::FoldEvent> evs;
-        evs.push_back(make_event(fx.intern, "fhAAA", "hh1"));
-        evs.push_back(make_event(fx.intern, "fhBBB", "hh1"));
-        evs.push_back(make_event(fx.intern, "fhAAA", "hh2"));
-        evs.push_back(make_event(fx.intern, "fhCCC", "hh2"));
-        evs.push_back(make_event(fx.intern, "fhAAA", "hh3"));
-        trace::views::detail::ScanUnit unit{};
-        trace::views::detail::FoldBatch batch{
-            dstd::Span<const trace::views::detail::FoldEvent>(evs), unit};
-
-        dftu_utils_test::ok(fx.fold->step(batch));
+        const FhashHhash events[] = {{"fhAAA", "hh1"},
+                                     {"fhBBB", "hh1"},
+                                     {"fhAAA", "hh2"},
+                                     {"fhCCC", "hh2"},
+                                     {"fhAAA", "hh3"}};
+        step_events(fx, events);
         CHECK(fx.fold->take_pending() == nullptr);
 
         // The regression: a plan_duql on fhash must not silently drop matches.
@@ -679,46 +734,36 @@ TEST_CASE("plugin ABI: plan_duql on fhash delivers only matching events") {
         tree.set("duql", "hhash == \"hhZ\"");
         FoldFixture<CountSlice> fx(tree.root());
 
-        dstd::Vector<trace::views::detail::FoldEvent> evs;
-        evs.push_back(make_event(fx.intern, "fh1", "hhZ"));
-        evs.push_back(make_event(fx.intern, "fh2", "hhY"));
-        evs.push_back(make_event(fx.intern, "fh3", "hhZ"));
-        trace::views::detail::ScanUnit unit{};
-        trace::views::detail::FoldBatch batch{
-            dstd::Span<const trace::views::detail::FoldEvent>(evs), unit};
-
-        dftu_utils_test::ok(fx.fold->step(batch));
+        const FhashHhash events[] = {
+            {"fh1", "hhZ"}, {"fh2", "hhY"}, {"fh3", "hhZ"}};
+        step_events(fx, events);
         CHECK(g_count.seen == 2);
         for (const auto& h : g_count.hhashes) CHECK(h == "hhZ");
     }
 }
 
 TEST_CASE("plugin ABI: spawn fan-out joined by all runs every child") {
-    FoldFixture<CountSlice> fx(nullptr);
     std::atomic<int> ran{0};
-    CHECK(drive_task(fx.host(), [&](plugins::Host h) {
+    CHECK(drive_fresh([&](plugins::Host h) {
               return fanout_all(h, &ran, 4);
           }) == DFTU_OK);
     CHECK(ran.load() == 4);
 }
 
 TEST_CASE("plugin ABI: a started task dropped on a returned error never runs") {
-    FoldFixture<CountSlice> fx(nullptr);
     std::atomic<int> ran{0};
-    CHECK(drive_task(fx.host(), [&](plugins::Host h) {
+    CHECK(drive_fresh([&](plugins::Host h) {
               return drop_then_fail(h, &ran);
           }) == DFTU_E_IO);
     CHECK(ran.load() == 0);
 }
 
 TEST_CASE("plugin ABI: a failed awaited task ends the task with its error") {
-    FoldFixture<CountSlice> fx(nullptr);
     std::atomic<int> child{0};
     bool reached = false;
     FrameCounter::destroyed = 0;
     dstd::String message;
-    CHECK(drive_task(
-              fx.host(),
+    CHECK(drive_fresh(
               [&](plugins::Host h) {
                   return await_failed_op(h, &child, &reached);
               },
@@ -761,12 +806,10 @@ TEST_CASE("plugin ABI: a started child is discarded when the task ends early") {
 }
 
 TEST_CASE("plugin ABI: co_await on an error Result ends the task with it") {
-    FoldFixture<CountSlice> fx(nullptr);
     bool reached = false;
     FrameCounter::destroyed = 0;
     dstd::String message;
-    CHECK(drive_task(
-              fx.host(),
+    CHECK(drive_fresh(
               [&](plugins::Host h) { return await_error_result(h, &reached); },
               &message) == DFTU_E_NOT_FOUND);
     CHECK(message.find("dftu.test.nonexistent_op") != dstd::String::npos);
@@ -775,10 +818,9 @@ TEST_CASE("plugin ABI: co_await on an error Result ends the task with it") {
 }
 
 TEST_CASE("plugin ABI: expected() hands a failure back and the task goes on") {
-    FoldFixture<CountSlice> fx(nullptr);
     dstd::Optional<dftu_status> seen;
     bool reached = false;
-    CHECK(drive_task(fx.host(), [&](plugins::Host h) {
+    CHECK(drive_fresh([&](plugins::Host h) {
               return await_expected(h, &seen, &reached);
           }) == DFTU_OK);
     CHECK(reached);
@@ -787,47 +829,29 @@ TEST_CASE("plugin ABI: expected() hands a failure back and the task goes on") {
 }
 
 TEST_CASE("plugin ABI: co_await fail(error) fails the task with its status") {
-    FoldFixture<CountSlice> fx(nullptr);
     bool reached = false;
     FrameCounter::destroyed = 0;
     dstd::String message;
-    CHECK(drive_task(
-              fx.host(),
-              [&](plugins::Host h) { return return_error(h, &reached); },
-              &message) == DFTU_E_PARSE);
+    CHECK(
+        drive_fresh([&](plugins::Host h) { return return_error(h, &reached); },
+                    &message) == DFTU_E_PARSE);
     CHECK(message == "gave up with a parse error");
     CHECK(reached);
     CHECK(FrameCounter::destroyed == 1);
 }
 
 TEST_CASE("plugin ABI: an op the host refuses fails the task with its error") {
-    FoldFixture<CountSlice> fx(nullptr);
-    RefusingHost refusing(fx.host(), 1);
     std::atomic<int> ran{0};
     bool reached = false;
-    dstd::String message;
-    CHECK(drive_task(
-              refusing.wrapped,
-              [&](plugins::Host h) { return await_refused(h, &ran, &reached); },
-              &message) == DFTU_E_TIMEOUT);
-    CHECK(message.find("host refused the start") != dstd::String::npos);
-    CHECK_FALSE(reached);
+    check_refused_start(1, await_refused, &ran, &reached);
     CHECK(ran.load() == 0);
 }
 
 TEST_CASE("plugin ABI: a refused op in all() keeps its status and message") {
-    FoldFixture<CountSlice> fx(nullptr);
-    RefusingHost refusing(fx.host(), 2);
     std::atomic<int> ran{0};
     bool reached = false;
     FrameCounter::destroyed = 0;
-    dstd::String message;
-    CHECK(drive_task(
-              refusing.wrapped,
-              [&](plugins::Host h) { return all_refused(h, &ran, &reached); },
-              &message) == DFTU_E_TIMEOUT);
-    CHECK(message.find("host refused the start") != dstd::String::npos);
-    CHECK_FALSE(reached);
+    check_refused_start(2, all_refused, &ran, &reached);
     // The child that did start is given back once and never runs.
     CHECK(RefusingHost::discards == 1);
     CHECK(ran.load() == 0);
@@ -835,29 +859,16 @@ TEST_CASE("plugin ABI: a refused op in all() keeps its status and message") {
 }
 
 TEST_CASE("plugin ABI: a refused op through Host::await keeps its error") {
-    FoldFixture<CountSlice> fx(nullptr);
-    RefusingHost refusing(fx.host(), 1);
     std::atomic<int> ran{0};
     bool reached = false;
-    dstd::String message;
-    CHECK(drive_task(
-              refusing.wrapped,
-              [&](plugins::Host h) {
-                  return await_released_refused(h, &ran, &reached);
-              },
-              &message) == DFTU_E_TIMEOUT);
-    CHECK(message.find("host refused the start") != dstd::String::npos);
-    CHECK_FALSE(reached);
+    check_refused_start(1, await_released_refused, &ran, &reached);
 }
 
 TEST_CASE("plugin ABI: all() with one failing child fails and awaits both") {
-    FoldFixture<CountSlice> fx(nullptr);
-    RefusingHost refusing(fx.host(), 0);
     std::atomic<int> ran{0};
     dstd::String message;
-    CHECK(drive_task(
-              refusing.wrapped,
-              [&](plugins::Host h) { return all_one_fails(h, &ran); },
+    CHECK(drive_refusing(
+              0, [&](plugins::Host h) { return all_one_fails(h, &ran); },
               &message) == DFTU_E_IO);
     CHECK(message.find("spawned work failed") != dstd::String::npos);
     CHECK(ran.load() == 1);
@@ -866,21 +877,17 @@ TEST_CASE("plugin ABI: all() with one failing child fails and awaits both") {
 
 TEST_CASE(
     "plugin ABI: a failure on entry reports once and destroys the frame") {
-    FoldFixture<CountSlice> fx(nullptr);
     FrameCounter::destroyed = 0;
     dstd::String message;
-    CHECK(drive_task(
-              fx.host(), [&](plugins::Host) { return fail_on_entry(); },
-              &message) == DFTU_E_PARSE);
+    CHECK(drive_fresh([&](plugins::Host) { return fail_on_entry(); },
+                      &message) == DFTU_E_PARSE);
     CHECK(message == "failed on entry");
     CHECK(FrameCounter::destroyed == 1);
 }
 
 TEST_CASE("plugin ABI: a task that ends in success destroys its frame once") {
-    FoldFixture<CountSlice> fx(nullptr);
     FrameCounter::destroyed = 0;
-    CHECK(drive_task(fx.host(), [&](plugins::Host) { return return_ok(); }) ==
-          DFTU_OK);
+    CHECK(drive_fresh([&](plugins::Host) { return return_ok(); }) == DFTU_OK);
     CHECK(FrameCounter::destroyed == 1);
 }
 
@@ -913,50 +920,35 @@ TEST_CASE("plugin SDK: an AsyncOp dropped unawaited discards its task") {
 }
 
 TEST_CASE("plugin ABI: awaited spawns run in order") {
-    FoldFixture<CountSlice> fx(nullptr);
     dstd::Vector<int> order;
-    CHECK(drive_task(fx.host(), [&](plugins::Host h) {
-              return chain(h, &order);
-          }) == DFTU_OK);
+    drive_ok(chain, &order);
     REQUIRE(order.size() == 2);
     CHECK(order[0] == 1);
     CHECK(order[1] == 2);
 }
 
 TEST_CASE("plugin ABI: job then threads a value through the pipe") {
-    FoldFixture<CountSlice> fx(nullptr);
     I64 result = 0;
-    CHECK(drive_task(fx.host(), [&](plugins::Host h) {
-              return typed_pipe(h, &result);
-          }) == DFTU_OK);
+    drive_ok(typed_pipe, &result);
     CHECK(result == 20);  // (5*2)+10
 }
 
 TEST_CASE("plugin ABI: job all concatenates outputs") {
-    FoldFixture<CountSlice> fx(nullptr);
     std::array<I64, 2> out{0, 0};
-    CHECK(drive_task(fx.host(), [&](plugins::Host h) {
-              return jobs_all(h, &out);
-          }) == DFTU_OK);
+    drive_ok(jobs_all, &out);
     CHECK(out[0] == 10);  // 5*2
     CHECK(out[1] == 15);  // 5+10
 }
 
 TEST_CASE("plugin ABI: job any yields the winner's value") {
-    FoldFixture<CountSlice> fx(nullptr);
     I64 result = 0;
-    CHECK(drive_task(fx.host(), [&](plugins::Host h) {
-              return jobs_any(h, &result);
-          }) == DFTU_OK);
+    drive_ok(jobs_any, &result);
     CHECK(result == 15);  // both racers compute 5+10
 }
 
 TEST_CASE("plugin ABI: job map runs the body once per item in order") {
-    FoldFixture<CountSlice> fx(nullptr);
     dstd::Vector<I64> out;
-    CHECK(drive_task(fx.host(), [&](plugins::Host h) {
-              return jobs_map(h, &out);
-          }) == DFTU_OK);
+    drive_ok(jobs_map, &out);
     REQUIRE(out.size() == 4);
     CHECK(out[0] == 1);
     CHECK(out[1] == 4);
@@ -969,11 +961,8 @@ TEST_CASE("plugin ABI: a column rides the job pipe as a DFTU_T_SERIES value") {
                   "a dftu_series* handle tags as DFTU_T_SERIES");
     static_assert(plugins::type_tag<dftu_dataframe*>() == DFTU_T_TABLE,
                   "a dftu_dataframe* handle tags as DFTU_T_TABLE");
-    FoldFixture<CountSlice> fx(nullptr);
     dftu_series* out = nullptr;
-    CHECK(drive_task(fx.host(), [&](plugins::Host h) {
-              return series_pipe(h, &out);
-          }) == DFTU_OK);
+    drive_ok(series_pipe, &out);
 
     REQUIRE(out != nullptr);
     REQUIRE(dftu_series_length(out) == 4);
@@ -988,49 +977,32 @@ TEST_CASE("plugin ABI: a column rides the job pipe as a DFTU_T_SERIES value") {
 
 TEST_CASE(
     "plugin ABI: DFTU_T_SERIES and DFTU_T_TABLE are distinct handle tags") {
-    FoldFixture<CountSlice> fx(nullptr);
-    test_plugin_common::Ctx c;
-    plugins::Host h = plugins::detail::host_from_raw(&fx.host(), c.get());
+    JobHost jh;
     // Both are 8-byte handle values; as opaque DFTU_T_BYTES they would have
     // piped. A distinct tag makes a column-out reject a table-in, and accept a
     // column-in. (Bodies never run; `then` only checks the type + size seam.)
-    dftu_job *col_out = nullptr, *tbl_in = nullptr, *col_in = nullptr,
-             *piped = nullptr;
-    REQUIRE(make_raw_job(h, DFTU_T_I64, DFTU_T_SERIES, &col_out) == DFTU_OK);
-    REQUIRE(make_raw_job(h, DFTU_T_TABLE, DFTU_T_I64, &tbl_in) == DFTU_OK);
-    REQUIRE(make_raw_job(h, DFTU_T_SERIES, DFTU_T_I64, &col_in) == DFTU_OK);
-    CHECK(plugins::detail::task_service(h).value()->then(
-              c.get(), plugins::detail::host_raw(h)->h, col_out, tbl_in,
-              &piped) == DFTU_E_INVALID);  // SERIES out != TABLE in
-    CHECK(plugins::detail::task_service(h).value()->then(
-              c.get(), plugins::detail::host_raw(h)->h, col_out, col_in,
-              &piped) == DFTU_OK);         // SERIES out -> SERIES in
+    dftu_job* col_out = require_raw_job(jh, DFTU_T_I64, DFTU_T_SERIES);
+    dftu_job* tbl_in = require_raw_job(jh, DFTU_T_TABLE, DFTU_T_I64);
+    dftu_job* col_in = require_raw_job(jh, DFTU_T_SERIES, DFTU_T_I64);
+    CHECK(job_then(jh, col_out, tbl_in) ==
+          DFTU_E_INVALID);                            // SERIES out != TABLE in
+    CHECK(job_then(jh, col_out, col_in) == DFTU_OK);  // SERIES out -> SERIES in
 }
 
 TEST_CASE("plugin ABI: job then rejects a type mismatch") {
-    FoldFixture<CountSlice> fx(nullptr);
-    test_plugin_common::Ctx c;
-    plugins::Host h = plugins::detail::host_from_raw(&fx.host(), c.get());
-    dftu_job *a = nullptr, *f = nullptr, *i = nullptr, *piped = nullptr;
-    REQUIRE(make_raw_job(h, DFTU_T_I64, DFTU_T_I64, &a) == DFTU_OK);
+    JobHost jh;
+    dftu_job* a = require_raw_job(jh, DFTU_T_I64, DFTU_T_I64);
     // Same byte size (8) but a different type must not pipe.
-    REQUIRE(make_raw_job(h, DFTU_T_F64, DFTU_T_F64, &f) == DFTU_OK);
-    REQUIRE(make_raw_job(h, DFTU_T_I64, DFTU_T_I64, &i) == DFTU_OK);
-    CHECK(plugins::detail::task_service(h).value()->then(
-              c.get(), plugins::detail::host_raw(h)->h, a, f, &piped) ==
-          DFTU_E_INVALID);
-    CHECK_FALSE(c.message().empty());
-    CHECK(plugins::detail::task_service(h).value()->then(
-              c.get(), plugins::detail::host_raw(h)->h, a, i, &piped) ==
-          DFTU_OK);
+    dftu_job* f = require_raw_job(jh, DFTU_T_F64, DFTU_T_F64);
+    dftu_job* i = require_raw_job(jh, DFTU_T_I64, DFTU_T_I64);
+    CHECK(job_then(jh, a, f) == DFTU_E_INVALID);
+    CHECK_FALSE(jh.c.message().empty());
+    CHECK(job_then(jh, a, i) == DFTU_OK);
 }
 
 TEST_CASE("plugin ABI: host utility ops fnv1a and hex64_parse") {
-    FoldFixture<CountSlice> fx(nullptr);
-    dftu_plugin_host& host = fx.host();
-    test_plugin_common::Ctx c;
-    dftracer::utils::plugins::Host h =
-        dftracer::utils::plugins::detail::host_from_raw(&host, c.get());
+    JobHost jh;
+    plugins::Host& h = jh.h;
 
     const char data[] = "POSIXabc0123456789abcdefnothexnothex1234";
     const std::int32_t offsets[] = {0, 5, 8, 24, 40};
@@ -1040,22 +1012,13 @@ TEST_CASE("plugin ABI: host utility ops fnv1a and hex64_parse") {
 
     auto hashed_result =
         h.run_op("dftu.hash.fnv1a", {dataframe::ColumnView{in}});
-    REQUIRE(hashed_result.has_value());
-    dftu_series* hashed = hashed_result->get();
-    REQUIRE(hashed != nullptr);
-    const auto* hv =
-        static_cast<const std::uint64_t*>(dftu_series_data(hashed));
-    REQUIRE(hv != nullptr);
+    const std::uint64_t* hv = u64_values(hashed_result);
     CHECK(hv[0] == 5527563327133061832ULL);  // fnv1a("POSIX")
 
     auto parsed_result =
         h.run_op("dftu.hex.parse64", {dataframe::ColumnView{in}});
-    REQUIRE(parsed_result.has_value());
+    const std::uint64_t* pv = u64_values(parsed_result);
     dftu_series* parsed = parsed_result->get();
-    REQUIRE(parsed != nullptr);
-    const auto* pv =
-        static_cast<const std::uint64_t*>(dftu_series_data(parsed));
-    REQUIRE(pv != nullptr);
     CHECK(pv[2] == 0x0123456789abcdefULL);
     CHECK(dftu_series_is_null(parsed, 0));  // "POSIX" is not 16 hex digits
     CHECK(dftu_series_is_null(parsed, 1));  // "abc" is too short

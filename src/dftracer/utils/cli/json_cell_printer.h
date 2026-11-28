@@ -156,26 +156,20 @@ inline void append_cell_json(dstd::String& s, const dataframe::Series& c,
             s += dataframe::read_i64(c, i) != 0 ? "true" : "false";
             break;
         case TypeId::Int8:
-            s += dstd::int_text(dataframe::read_i64(c, i));
-            break;
         case TypeId::Int16:
-            s += dstd::int_text(dataframe::read_i64(c, i));
-            break;
         case TypeId::Int32:
-            s += dstd::int_text(dataframe::read_i64(c, i));
-            break;
         case TypeId::Int64:
+        case TypeId::Date32:
+        case TypeId::Date64:
+        case TypeId::Time32:
+        case TypeId::Time64:
+        case TypeId::Timestamp:
+        case TypeId::Duration:
             s += dstd::int_text(dataframe::read_i64(c, i));
             break;
         case TypeId::Uint8:
-            s += dstd::int_text(dataframe::read_u64(c, i));
-            break;
         case TypeId::Uint16:
-            s += dstd::int_text(dataframe::read_u64(c, i));
-            break;
         case TypeId::Uint32:
-            s += dstd::int_text(dataframe::read_u64(c, i));
-            break;
         case TypeId::Uint64:
             s += dstd::int_text(dataframe::read_u64(c, i));
             break;
@@ -188,28 +182,14 @@ inline void append_cell_json(dstd::String& s, const dataframe::Series& c,
                      : dstd::fixed_text(v);
             break;
         }
-        case TypeId::Date32:
-        case TypeId::Date64:
-        case TypeId::Time32:
-        case TypeId::Time64:
-        case TypeId::Timestamp:
-        case TypeId::Duration:
-            s += dstd::int_text(dataframe::read_i64(c, i));
-            break;
         case TypeId::Decimal128:
-            s += '"';
-            s += detail::decimal_to_exact_string(
-                reinterpret_cast<const std::uint8_t*>(
-                    dataframe::read_bytes(c, i).data()),
-                16, c.data_type().decimal_scale());
-            s += '"';
-            break;
         case TypeId::Decimal256:
             s += '"';
             s += detail::decimal_to_exact_string(
                 reinterpret_cast<const std::uint8_t*>(
                     dataframe::read_bytes(c, i).data()),
-                32, c.data_type().decimal_scale());
+                c.type() == TypeId::Decimal128 ? 16 : 32,
+                c.data_type().decimal_scale());
             s += '"';
             break;
         case TypeId::List:

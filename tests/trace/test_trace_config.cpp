@@ -29,6 +29,10 @@ dstd::String complete(int i) {
            R"(,"dur":5,"ph":1,"args":{"hhash":"h"}})";
 }
 
+void add_completes(dstd::String& body, int from, int to) {
+    for (int i = from; i < to; ++i) body += complete(i) + "\n";
+}
+
 dstd::String end_event(std::uint64_t pid, bool with_args) {
     dstd::String s =
         R"({"id":99,"name":"end","cat":"dftracer","type":1,"pid":)" +
@@ -60,7 +64,7 @@ TEST_SUITE("trace-config") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         dstd::String body;
-        for (int i = 0; i < 40; ++i) body += complete(i) + "\n";
+        add_completes(body, 0, 40);
         body += end_event(1, true) + "\n";
 
         auto cfgs = read_trace_config(dstd::String(make_gz(env, body)));
@@ -76,7 +80,7 @@ TEST_SUITE("trace-config") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         dstd::String body;
-        for (int i = 0; i < 20; ++i) body += complete(i) + "\n";
+        add_completes(body, 0, 20);
         body += end_event(1, true) + "\n";
         body += end_event(2, true) + "\n";
 
@@ -90,7 +94,7 @@ TEST_SUITE("trace-config") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         dstd::String body;
-        for (int i = 0; i < 20; ++i) body += complete(i) + "\n";
+        add_completes(body, 0, 20);
         body += end_event(7, false) + "\n";
 
         auto cfgs = read_trace_config(dstd::String(make_gz(env, body)));
@@ -103,7 +107,7 @@ TEST_SUITE("trace-config") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         dstd::String body;
-        for (int i = 0; i < 40; ++i) body += complete(i) + "\n";
+        add_completes(body, 0, 40);
 
         CHECK(read_trace_config(dstd::String(make_gz(env, body))).empty());
     }
@@ -113,7 +117,7 @@ TEST_SUITE("trace-config") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         dstd::String body;
-        for (int i = 0; i < 40; ++i) body += complete(i) + "\n";
+        add_completes(body, 0, 40);
         body += end_event(1, true) + "\n";
         dstd::String gz = make_gz(env, body);
 
@@ -132,9 +136,9 @@ TEST_SUITE("trace-config") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         dstd::String body;
-        for (int i = 0; i < 20; ++i) body += complete(i) + "\n";
+        add_completes(body, 0, 20);
         body += end_event(5, true) + "\n";
-        for (int i = 20; i < 60; ++i) body += complete(i) + "\n";  // end buried
+        add_completes(body, 20, 60);  // end buried
         dstd::String gz = make_gz(env, body);
         dstd::String idx = dstd::String(determine_index_path(gz, ""));
 
@@ -157,7 +161,7 @@ TEST_SUITE("trace-config") {
             body += R"({"name":"CM","cat":"dftracer","pid":1,"tid":1,"ts":1,)"
                     R"("ph":4,"args":{"name":"time_metric","value":"NS",)" +
                     member + "}}\n";
-            for (int i = 0; i < 20; ++i) body += complete(i) + "\n";
+            add_completes(body, 0, 20);
             body += R"({"id":99,"name":"end","cat":"dftracer","pid":1,)"
                     R"("tid":1,"ts":9000,"dur":0,"ph":1,"args":{"hhash":"h",)"
                     R"("num_events":41,"cfg":{"compression":1},)" +

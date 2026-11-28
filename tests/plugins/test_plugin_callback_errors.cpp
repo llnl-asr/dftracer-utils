@@ -158,6 +158,38 @@ bool names(dstd::StringView error, dstd::StringView callback,
            error.find(detail) != dstd::String::npos;
 }
 
+// A step of `p`, in a fold of its own, is refused with NotFound.
+void check_step_not_found(dftu_plugin* p) {
+    dstd::StringIntern intern;
+    plugins::NamedResultRegistry named;
+    plugins::host::PluginFold master(p, intern, nullptr, &named, "cb_errors", 0,
+                                     nullptr);
+    dstd::Vector<trace::views::detail::FoldEvent> evs{evt(intern)};
+    auto slice = master.slice();
+    trace::views::detail::ScanUnit unit{};
+    auto stepped = slice->step(trace::views::detail::FoldBatch{
+        dstd::Span<const trace::views::detail::FoldEvent>(evs), unit, {}});
+    REQUIRE_FALSE(stepped.has_value());
+    CHECK(stepped.error().is(dstd::Condition::NotFound));
+}
+
+// A fold of the C plugin, failing at `at`, reports the plugin and the callback.
+void check_c_failure(At at, dstd::StringView callback) {
+    g_at = at;
+    dftu_plugin p = make_c_plugin();
+    const dstd::String e = first_error(p, nullptr);
+    dstd::String detail = "refused in ";
+    detail += callback;
+    CHECK(names(e, callback, detail));
+}
+
+// One stage that fails, the callback the error names and the text it carries.
+struct FailCase {
+    At at;
+    const char* callback;
+    const char* detail;
+};
+
 }  // namespace
 
 TEST_CASE("a clean run reports no error") {
@@ -169,45 +201,30 @@ TEST_CASE("a clean run reports no error") {
 }
 
 TEST_CASE("a failing make_slice names the plugin and callback") {
-    g_at = At::MakeSlice;
-    dftu_plugin p = make_c_plugin();
-    const dstd::String e = first_error(p, nullptr);
-    CHECK(names(e, "make_slice", "refused in make_slice"));
+    check_c_failure(At::MakeSlice, "make_slice");
 }
 
 TEST_CASE("a failing on_batch names the plugin and callback") {
-    g_at = At::OnBatch;
-    dftu_plugin p = make_c_plugin();
-    const dstd::String e = first_error(p, nullptr);
-    CHECK(names(e, "on_batch", "refused in on_batch"));
+    check_c_failure(At::OnBatch, "on_batch");
 }
 
 TEST_CASE("a failing merge names the plugin and callback") {
-    g_at = At::Merge;
-    dftu_plugin p = make_c_plugin();
-    const dstd::String e = first_error(p, nullptr);
-    CHECK(names(e, "merge", "refused in merge"));
+    check_c_failure(At::Merge, "merge");
 }
 
 TEST_CASE("a failing on_finalize names the plugin and callback") {
-    g_at = At::OnFinalize;
-    dftu_plugin p = make_c_plugin();
-    const dstd::String e = first_error(p, nullptr);
-    CHECK(names(e, "on_finalize", "refused in on_finalize"));
+    check_c_failure(At::OnFinalize, "on_finalize");
 }
 
 TEST_CASE("a failing registered-state callback names the state and callback") {
     plugins::host::StateRegistry registry{plugins::host::RegisteredState{
         "cb_errors.state", make_state_desc(), nullptr}};
     dftu_plugin p = make_c_plugin();
-    const struct {
-        At at;
-        const char* callback;
-        const char* detail;
-    } cases[] = {{At::StateInit, "init", "refused in state init"},
-                 {At::StateUpdate, "update", "refused in state update"},
-                 {At::StateMerge, "merge", "refused in state merge"},
-                 {At::StateFinalize, "finalize", "refused in state finalize"}};
+    const FailCase cases[] = {
+        {At::StateInit, "init", "refused in state init"},
+        {At::StateUpdate, "update", "refused in state update"},
+        {At::StateMerge, "merge", "refused in state merge"},
+        {At::StateFinalize, "finalize", "refused in state finalize"}};
     for (const auto& c : cases) {
         CAPTURE(c.callback);
         g_at = c.at;
@@ -250,14 +267,11 @@ struct SdkPlugin {
 }  // namespace
 
 TEST_CASE("the SDK turns a returned error into an error with its text") {
-    const struct {
-        At at;
-        const char* callback;
-        const char* detail;
-    } cases[] = {{At::MakeSlice, "make_slice", "sdk failed in make"},
-                 {At::OnBatch, "on_batch", "sdk failed in step"},
-                 {At::Merge, "merge", "sdk failed in merge"},
-                 {At::OnFinalize, "on_finalize", "sdk failed in finalize"}};
+    const FailCase cases[] = {
+        {At::MakeSlice, "make_slice", "sdk failed in make"},
+        {At::OnBatch, "on_batch", "sdk failed in step"},
+        {At::Merge, "merge", "sdk failed in merge"},
+        {At::OnFinalize, "on_finalize", "sdk failed in finalize"}};
     for (const auto& c : cases) {
         CAPTURE(c.callback);
         g_at = c.at;
@@ -282,19 +296,7 @@ TEST_CASE("DFTRACER_UTILS_TRY in a step returns a failed service call") {
     dftu_plugin* p = plugins::make_plugin<TrySlice>(nullptr);
     const dstd::String e = first_error(*p, nullptr);
     CHECK(names(e, "on_batch", "dftu.test.nonexistent_op"));
-    {
-        dstd::StringIntern intern;
-        plugins::NamedResultRegistry named;
-        plugins::host::PluginFold master(p, intern, nullptr, &named,
-                                         "cb_errors", 0, nullptr);
-        dstd::Vector<trace::views::detail::FoldEvent> evs{evt(intern)};
-        auto slice = master.slice();
-        trace::views::detail::ScanUnit unit{};
-        auto stepped = slice->step(trace::views::detail::FoldBatch{
-            dstd::Span<const trace::views::detail::FoldEvent>(evs), unit, {}});
-        REQUIRE_FALSE(stepped.has_value());
-        CHECK(stepped.error().is(dstd::Condition::NotFound));
-    }
+    check_step_not_found(p);
     p->destroy(p->self);
 }
 
@@ -310,18 +312,6 @@ TEST_CASE("an Error returned from a Slice keeps its status") {
     dftu_plugin* p = plugins::make_plugin<CodedSlice>(nullptr);
     const dstd::String e = first_error(*p, nullptr);
     CHECK(names(e, "on_batch", "no such column"));
-    {
-        dstd::StringIntern intern;
-        plugins::NamedResultRegistry named;
-        plugins::host::PluginFold master(p, intern, nullptr, &named,
-                                         "cb_errors", 0, nullptr);
-        dstd::Vector<trace::views::detail::FoldEvent> evs{evt(intern)};
-        auto slice = master.slice();
-        trace::views::detail::ScanUnit unit{};
-        auto stepped = slice->step(trace::views::detail::FoldBatch{
-            dstd::Span<const trace::views::detail::FoldEvent>(evs), unit, {}});
-        REQUIRE_FALSE(stepped.has_value());
-        CHECK(stepped.error().is(dstd::Condition::NotFound));
-    }
+    check_step_not_found(p);
     p->destroy(p->self);
 }

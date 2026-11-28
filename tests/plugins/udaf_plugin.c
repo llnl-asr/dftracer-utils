@@ -21,12 +21,8 @@
  *                 inside the plugin at once
  * It counts binds, frees, inits and destroys, which the test reads by dlsym. */
 
-#include <dftracer/utils/dataframe/c_api.h>
-#include <dftracer/utils/plugins/abi.h>
+#include <plugins/c_api_ops_plugin.h>
 #include <stdatomic.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 
 DFTU_PLUGIN_EXPORT int64_t udaf_plugin_binds(void);
@@ -135,23 +131,35 @@ static void count_inits(void* bound, void* const* states, uint64_t n) {
     g_inits += (int64_t)n;
 }
 
-static dftu_status usum_update(dftu_ctx* ctx, void* bound, void* const* states,
-                               const dftu_series* const* args, uint32_t nargs,
-                               uint64_t rows) {
-    const Bound* b = (const Bound*)bound;
+/* Adds each argument value to its row's state, or takes it back. */
+static dftu_status usum_rows(const Bound* b, void* const* states,
+                             const dftu_series* x, uint64_t rows, int retract) {
     uint64_t i;
-    (void)ctx;
-    (void)nargs;
     for (i = 0; i < rows; ++i) {
         Sum* s = (Sum*)states[i];
         if (!s) continue;
-        if (b->in == DFTU_TYPE_FLOAT64)
-            s->d += ((const double*)dftu_series_data(args[0]))[i];
-        else
-            s->i += int_at(args[0], b->in, i);
+        if (b->in == DFTU_TYPE_FLOAT64) {
+            const double v = ((const double*)dftu_series_data(x))[i];
+            s->d = retract ? s->d - v : s->d + v;
+        } else {
+            const int64_t v = int_at(x, b->in, i);
+            s->i = retract ? s->i - v : s->i + v;
+        }
     }
     return DFTU_OK;
 }
+
+#define DFTRACER_UTILS_TEST_USUM_ROWS(NAME, RETRACT)                           \
+    static dftu_status NAME(dftu_ctx* ctx, void* bound, void* const* states,   \
+                            const dftu_series* const* args, uint32_t nargs,    \
+                            uint64_t rows) {                                   \
+        (void)ctx;                                                             \
+        (void)nargs;                                                           \
+        return usum_rows((const Bound*)bound, states, args[0], rows, RETRACT); \
+    }
+
+DFTRACER_UTILS_TEST_USUM_ROWS(usum_update, 0)
+DFTRACER_UTILS_TEST_USUM_ROWS(usumr_retract, 1)
 
 static dftu_status usum_combine(dftu_ctx* ctx, void* bound, void* const* into,
                                 void* const* from, uint64_t n) {
@@ -185,36 +193,36 @@ static dftu_status usum_finalize(dftu_ctx* ctx, void* bound,
     return DFTU_OK;
 }
 
-static dftu_status usumr_retract(dftu_ctx* ctx, void* bound,
-                                 void* const* states,
-                                 const dftu_series* const* args, uint32_t nargs,
-                                 uint64_t rows) {
-    const Bound* b = (const Bound*)bound;
-    uint64_t i;
-    (void)ctx;
-    (void)nargs;
-    for (i = 0; i < rows; ++i) {
-        Sum* s = (Sum*)states[i];
-        if (!s) continue;
-        if (b->in == DFTU_TYPE_FLOAT64)
-            s->d -= ((const double*)dftu_series_data(args[0]))[i];
-        else
-            s->i -= int_at(args[0], b->in, i);
+/* An update or retract that refuses with TEXT. */
+#define DFTRACER_UTILS_TEST_REFUSE_ROWS(NAME, TEXT)                          \
+    static dftu_status NAME(dftu_ctx* ctx, void* bound, void* const* states, \
+                            const dftu_series* const* args, uint32_t nargs,  \
+                            uint64_t rows) {                                 \
+        (void)bound;                                                         \
+        (void)states;                                                        \
+        (void)args;                                                          \
+        (void)nargs;                                                         \
+        (void)rows;                                                          \
+        return dftu_fail(ctx, DFTU_E_INVALID, TEXT);                         \
     }
-    return DFTU_OK;
-}
 
-static dftu_status uretfail_retract(dftu_ctx* ctx, void* bound,
-                                    void* const* states,
-                                    const dftu_series* const* args,
-                                    uint32_t nargs, uint64_t rows) {
-    (void)bound;
-    (void)states;
-    (void)args;
-    (void)nargs;
-    (void)rows;
-    return dftu_fail(ctx, DFTU_E_INVALID, "uretfail: retract refused");
-}
+DFTRACER_UTILS_TEST_REFUSE_ROWS(uretfail_retract, "uretfail: retract refused")
+DFTRACER_UTILS_TEST_REFUSE_ROWS(ufail_update, "ufail: refused on purpose")
+
+/* A bind of one argument through bind_as. */
+#define DFTRACER_UTILS_TEST_BIND_ONE(NAME, RESULT, INTS_ONLY, I64_ONLY)        \
+    static dftu_status NAME(                                                   \
+        dftu_ctx* ctx, void* self, const dftu_type_info* args, uint32_t n,     \
+        const dftu_scalar* const* consts, dftu_type_info* out, void** bound) { \
+        (void)self;                                                            \
+        (void)consts;                                                          \
+        return bind_as(ctx, args, n, out, bound, RESULT, INTS_ONLY, I64_ONLY); \
+    }
+
+DFTRACER_UTILS_TEST_BIND_ONE(uwneg_bind, DFTU_TYPE_UINT64, 1, 0)
+DFTRACER_UTILS_TEST_BIND_ONE(uwbig_bind, DFTU_TYPE_INT64, 1, 0)
+DFTRACER_UTILS_TEST_BIND_ONE(i64_only_bind, DFTU_TYPE_INT64, 0, 1)
+DFTRACER_UTILS_TEST_BIND_ONE(ucountall_bind, DFTU_TYPE_INT64, 0, 0)
 
 static dftu_status usumr_value(dftu_ctx* ctx, void* bound, const void* state,
                                dftu_scalar* out) {
@@ -231,43 +239,21 @@ static dftu_status usumr_value(dftu_ctx* ctx, void* bound, const void* state,
     return DFTU_OK;
 }
 
-static dftu_status uwneg_bind(dftu_ctx* ctx, void* self,
-                              const dftu_type_info* args, uint32_t n,
-                              const dftu_scalar* const* consts,
-                              dftu_type_info* out, void** bound) {
-    (void)self;
-    (void)consts;
-    return bind_as(ctx, args, n, out, bound, DFTU_TYPE_UINT64, 1, 0);
-}
-
-static dftu_status uwneg_value(dftu_ctx* ctx, void* bound, const void* state,
-                               dftu_scalar* out) {
+/* A value that does not fit the result type: -1 for uwneg's UInt64 and
+ * UINT64_MAX for uwbig's Int64. */
+static dftu_status uwrong_value(dftu_ctx* ctx, void* bound, const void* state,
+                                dftu_scalar* out) {
+    const Bound* b = (const Bound*)bound;
     (void)ctx;
-    (void)bound;
     (void)state;
     memset(out, 0, sizeof(*out));
-    out->kind = DFTU_SCALAR_TAG_I64;
-    out->value.i = -1;
-    return DFTU_OK;
-}
-
-static dftu_status uwbig_bind(dftu_ctx* ctx, void* self,
-                              const dftu_type_info* args, uint32_t n,
-                              const dftu_scalar* const* consts,
-                              dftu_type_info* out, void** bound) {
-    (void)self;
-    (void)consts;
-    return bind_as(ctx, args, n, out, bound, DFTU_TYPE_INT64, 1, 0);
-}
-
-static dftu_status uwbig_value(dftu_ctx* ctx, void* bound, const void* state,
-                               dftu_scalar* out) {
-    (void)ctx;
-    (void)bound;
-    (void)state;
-    memset(out, 0, sizeof(*out));
-    out->kind = DFTU_SCALAR_TAG_U64;
-    out->value.u = UINT64_MAX;
+    if (b->out == DFTU_TYPE_UINT64) {
+        out->kind = DFTU_SCALAR_TAG_I64;
+        out->value.i = -1;
+    } else {
+        out->kind = DFTU_SCALAR_TAG_U64;
+        out->value.u = UINT64_MAX;
+    }
     return DFTU_OK;
 }
 
@@ -395,15 +381,6 @@ static int set_add(Set* s, int64_t x) {
     return 1;
 }
 
-static dftu_status udistinct_bind(dftu_ctx* ctx, void* self,
-                                  const dftu_type_info* args, uint32_t n,
-                                  const dftu_scalar* const* consts,
-                                  dftu_type_info* out, void** bound) {
-    (void)self;
-    (void)consts;
-    return bind_as(ctx, args, n, out, bound, DFTU_TYPE_INT64, 0, 1);
-}
-
 static dftu_status udistinct_update(dftu_ctx* ctx, void* bound,
                                     void* const* states,
                                     const dftu_series* const* args,
@@ -435,18 +412,24 @@ static dftu_status udistinct_combine(dftu_ctx* ctx, void* bound,
     return DFTU_OK;
 }
 
-static dftu_status udistinct_finalize(dftu_ctx* ctx, void* bound,
-                                      void* const* states, uint64_t n,
-                                      dftu_series** out) {
-    int64_t* v = (int64_t*)malloc(n * sizeof(int64_t) + 1);
-    uint64_t i;
-    (void)ctx;
-    (void)bound;
-    for (i = 0; i < n; ++i) v[i] = (int64_t)((const Set*)states[i])->n;
-    *out = dftu_series_new_flat(DFTU_TYPE_INT64, v, (int64_t)n, NULL);
-    free(v);
-    return DFTU_OK;
-}
+/* An Int64 per state, VALUE of the `const TYPE* s` of that state. */
+#define DFTRACER_UTILS_TEST_FINALIZE_I64(NAME, TYPE, VALUE)                  \
+    static dftu_status NAME(dftu_ctx* ctx, void* bound, void* const* states, \
+                            uint64_t n, dftu_series** out) {                 \
+        int64_t* v = (int64_t*)malloc(n * sizeof(int64_t) + 1);              \
+        uint64_t i;                                                          \
+        (void)ctx;                                                           \
+        (void)bound;                                                         \
+        for (i = 0; i < n; ++i) {                                            \
+            const TYPE* s = (const TYPE*)states[i];                          \
+            v[i] = (int64_t)(VALUE);                                         \
+        }                                                                    \
+        *out = dftu_series_new_flat(DFTU_TYPE_INT64, v, (int64_t)n, NULL);   \
+        free(v);                                                             \
+        return DFTU_OK;                                                      \
+    }
+
+DFTRACER_UTILS_TEST_FINALIZE_I64(udistinct_finalize, Set, s->n)
 
 static void udistinct_destroy(void* bound, void* const* states, uint64_t n) {
     uint64_t i;
@@ -487,15 +470,6 @@ static dftu_status udistinct_deserialize(dftu_ctx* ctx, void* bound,
 
 /* ucountall */
 
-static dftu_status ucountall_bind(dftu_ctx* ctx, void* self,
-                                  const dftu_type_info* args, uint32_t n,
-                                  const dftu_scalar* const* consts,
-                                  dftu_type_info* out, void** bound) {
-    (void)self;
-    (void)consts;
-    return bind_as(ctx, args, n, out, bound, DFTU_TYPE_INT64, 0, 0);
-}
-
 static dftu_status ucountall_update(dftu_ctx* ctx, void* bound,
                                     void* const* states,
                                     const dftu_series* const* args,
@@ -520,31 +494,9 @@ static dftu_status ucountall_combine(dftu_ctx* ctx, void* bound,
     return DFTU_OK;
 }
 
-static dftu_status ucountall_finalize(dftu_ctx* ctx, void* bound,
-                                      void* const* states, uint64_t n,
-                                      dftu_series** out) {
-    int64_t* v = (int64_t*)malloc(n * sizeof(int64_t) + 1);
-    uint64_t i;
-    (void)ctx;
-    (void)bound;
-    for (i = 0; i < n; ++i) v[i] = *(const int64_t*)states[i];
-    *out = dftu_series_new_flat(DFTU_TYPE_INT64, v, (int64_t)n, NULL);
-    free(v);
-    return DFTU_OK;
-}
+DFTRACER_UTILS_TEST_FINALIZE_I64(ucountall_finalize, int64_t, *s)
 
-/* ufail, ubadrows */
-
-static dftu_status ufail_update(dftu_ctx* ctx, void* bound, void* const* states,
-                                const dftu_series* const* args, uint32_t nargs,
-                                uint64_t rows) {
-    (void)bound;
-    (void)states;
-    (void)args;
-    (void)nargs;
-    (void)rows;
-    return dftu_fail(ctx, DFTU_E_INVALID, "ufail: refused on purpose");
-}
+/* ubadrows */
 
 static dftu_status ubadrows_finalize(dftu_ctx* ctx, void* bound,
                                      void* const* states, uint64_t n,
@@ -591,15 +543,6 @@ typedef struct {
     uint64_t count;
 } Hash;
 
-static dftu_status uhash_bind(dftu_ctx* ctx, void* self,
-                              const dftu_type_info* args, uint32_t n,
-                              const dftu_scalar* const* consts,
-                              dftu_type_info* out, void** bound) {
-    (void)self;
-    (void)consts;
-    return bind_as(ctx, args, n, out, bound, DFTU_TYPE_INT64, 0, 1);
-}
-
 static dftu_status uhash_update(dftu_ctx* ctx, void* bound, void* const* states,
                                 const dftu_series* const* args, uint32_t nargs,
                                 uint64_t rows) {
@@ -637,18 +580,7 @@ static dftu_status uhash_combine(dftu_ctx* ctx, void* bound, void* const* into,
     return DFTU_OK;
 }
 
-static dftu_status uhash_finalize(dftu_ctx* ctx, void* bound,
-                                  void* const* states, uint64_t n,
-                                  dftu_series** out) {
-    int64_t* v = (int64_t*)malloc(n * sizeof(int64_t) + 1);
-    uint64_t i;
-    (void)ctx;
-    (void)bound;
-    for (i = 0; i < n; ++i) v[i] = (int64_t)((const Hash*)states[i])->h;
-    *out = dftu_series_new_flat(DFTU_TYPE_INT64, v, (int64_t)n, NULL);
-    free(v);
-    return DFTU_OK;
-}
+DFTRACER_UTILS_TEST_FINALIZE_I64(uhash_finalize, Hash, s->h)
 
 /* uwsum, ucount: a UDAF of two arguments and one of none */
 
@@ -719,11 +651,32 @@ static dftu_status ucount_bind(dftu_ctx* ctx, void* self,
      NULL,                                                                    \
      free_bound}
 
+/* A usum-shaped POD aggregate with retract and value. */
+#define DFTRACER_UTILS_TEST_RETRACT_FIELDS(NAME, FLAGS, BIND, RETRACT, VALUE) \
+    {sizeof(dftu_udaf_desc),                                                  \
+     NAME,                                                                    \
+     DFTU_AGG_STATE_POD | DFTU_AGG_HAS_RETRACT | (FLAGS),                     \
+     1,                                                                       \
+     1,                                                                       \
+     sizeof(Sum),                                                             \
+     8,                                                                       \
+     BIND,                                                                    \
+     count_inits,                                                             \
+     usum_update,                                                             \
+     usum_combine,                                                            \
+     usum_finalize,                                                           \
+     NULL,                                                                    \
+     NULL,                                                                    \
+     NULL,                                                                    \
+     RETRACT,                                                                 \
+     VALUE,                                                                   \
+     free_bound}
+
 static const dftu_udaf_desc UDAFS[] = {
     POD_FIELDS("usum", DFTU_AGG_STATE_POD | DFTU_AGG_PARALLEL_SAFE, sizeof(Sum),
                8, usum_bind, usum_update, usum_combine, usum_finalize),
     {sizeof(dftu_udaf_desc), "udistinct", DFTU_AGG_PARALLEL_SAFE, 1, 1,
-     sizeof(Set), 8, udistinct_bind, count_inits, udistinct_update,
+     sizeof(Set), 8, i64_only_bind, count_inits, udistinct_update,
      udistinct_combine, udistinct_finalize, udistinct_destroy,
      udistinct_serialize, udistinct_deserialize, NULL, NULL, free_bound},
     POD_FIELDS("ucountall", DFTU_AGG_STATE_POD | DFTU_AGG_NULL_AWARE,
@@ -751,22 +704,16 @@ static const dftu_udaf_desc UDAFS[] = {
      DFTU_AGG_STATE_POD | DFTU_AGG_PARALLEL_SAFE, 2, 2, sizeof(Sum), 8,
      uwsum_bind, count_inits, uwsum_update, usum_combine, usum_finalize, NULL,
      NULL, NULL, NULL, NULL, free_bound},
-    {sizeof(dftu_udaf_desc), "usumr",
-     DFTU_AGG_STATE_POD | DFTU_AGG_PARALLEL_SAFE | DFTU_AGG_HAS_RETRACT, 1, 1,
-     sizeof(Sum), 8, usum_bind, count_inits, usum_update, usum_combine,
-     usum_finalize, NULL, NULL, NULL, usumr_retract, usumr_value, free_bound},
-    {sizeof(dftu_udaf_desc), "uretfail",
-     DFTU_AGG_STATE_POD | DFTU_AGG_HAS_RETRACT, 1, 1, sizeof(Sum), 8, usum_bind,
-     count_inits, usum_update, usum_combine, usum_finalize, NULL, NULL, NULL,
-     uretfail_retract, usumr_value, free_bound},
-    {sizeof(dftu_udaf_desc), "uwneg", DFTU_AGG_STATE_POD | DFTU_AGG_HAS_RETRACT,
-     1, 1, sizeof(Sum), 8, uwneg_bind, count_inits, usum_update, usum_combine,
-     usum_finalize, NULL, NULL, NULL, usumr_retract, uwneg_value, free_bound},
-    {sizeof(dftu_udaf_desc), "uwbig", DFTU_AGG_STATE_POD | DFTU_AGG_HAS_RETRACT,
-     1, 1, sizeof(Sum), 8, uwbig_bind, count_inits, usum_update, usum_combine,
-     usum_finalize, NULL, NULL, NULL, usumr_retract, uwbig_value, free_bound},
+    DFTRACER_UTILS_TEST_RETRACT_FIELDS("usumr", DFTU_AGG_PARALLEL_SAFE,
+                                       usum_bind, usumr_retract, usumr_value),
+    DFTRACER_UTILS_TEST_RETRACT_FIELDS("uretfail", 0, usum_bind,
+                                       uretfail_retract, usumr_value),
+    DFTRACER_UTILS_TEST_RETRACT_FIELDS("uwneg", 0, uwneg_bind, usumr_retract,
+                                       uwrong_value),
+    DFTRACER_UTILS_TEST_RETRACT_FIELDS("uwbig", 0, uwbig_bind, usumr_retract,
+                                       uwrong_value),
     POD_FIELDS("uhash", DFTU_AGG_STATE_POD | DFTU_AGG_PARALLEL_SAFE,
-               sizeof(Hash), 8, uhash_bind, uhash_update, uhash_combine,
+               sizeof(Hash), 8, i64_only_bind, uhash_update, uhash_combine,
                uhash_finalize),
     {sizeof(dftu_udaf_desc), "ucount",
      DFTU_AGG_STATE_POD | DFTU_AGG_PARALLEL_SAFE, 0, 0, sizeof(int64_t), 8,
@@ -774,26 +721,5 @@ static const dftu_udaf_desc UDAFS[] = {
      ucountall_finalize, NULL, NULL, NULL, NULL, NULL, free_bound},
 };
 
-static dftu_plugin g_plugin;
-
-DFTU_PLUGIN_INFO("udaf_plugin", "1.0")
-
-DFTU_PLUGIN_EXPORT dftu_status dftracer_plugin(dftu_ctx* ctx,
-                                               dftu_plugin_host* h,
-                                               const dftu_value* config,
-                                               dftu_plugin** out) {
-    const dftu_svc_ops* ops;
-    size_t i;
-    (void)config;
-    ops = (const dftu_svc_ops*)h->get_service(h->h, DFTU_SVC_OPS);
-    if (!ops || !ops->register_udaf)
-        return dftu_fail(ctx, DFTU_E_UNSUPPORTED, "no udaf registry at load");
-    for (i = 0; i < sizeof(UDAFS) / sizeof(UDAFS[0]); ++i) {
-        const dftu_status st = ops->register_udaf(ctx, h->h, &UDAFS[i], NULL);
-        if (st < 0) return st;
-    }
-    memset(&g_plugin, 0, sizeof(g_plugin));
-    g_plugin.struct_size = sizeof(g_plugin);
-    *out = &g_plugin;
-    return DFTU_OK;
-}
+DFTRACER_UTILS_TEST_OPS_PLUGIN("udaf_plugin", dftu_test_register_udafs, UDAFS,
+                               sizeof(UDAFS) / sizeof(UDAFS[0]), NULL)

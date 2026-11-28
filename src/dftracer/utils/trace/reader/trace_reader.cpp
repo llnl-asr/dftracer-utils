@@ -130,18 +130,145 @@ coro::AsyncGenerator<dstd::Result<Line>> yield_lines_from_stream(
     }
 }
 
+// Whether [start, end] holds anything once `end` is clamped to the size of
+// `reader`; a zero line start is the first line.
+bool clamp_range(internal::Reader& reader, internal::RangeType type,
+                 std::size_t& start, std::size_t& end) {
+    if (type == internal::RangeType::LineRange) {
+        const auto total_lines = reader.line_count();
+        if (start == 0) start = 1;
+        if (end == 0 || end > total_lines) end = total_lines;
+        return start <= total_lines;
+    }
+    const auto max_bytes = reader.max_bytes();
+    if (end == 0 || end > max_bytes) end = max_bytes;
+    return start < max_bytes;
+}
+
+struct PrunedFile {
+    trace::index::Snapshot snapshot;
+    trace::index::plan::PruneResult result;
+};
+
+// The index snapshot of `file_path` and what `query` prunes of it.
+coro::CoroTask<dstd::Result<PrunedFile>> prune_with_index(
+    dstd::String index_path, dstd::String file_path, Query query) {
+    auto opened = trace::index::plan::open_snapshot(index_path);
+    if (!opened.has_value()) co_return opened.error();
+    auto snapshot = std::move(*opened);
+    // GCC 12 destroys a temporary built inside co_await twice.
+    trace::index::plan::PruneRequest prune_req{
+        .index_path = std::move(index_path),
+        .file_path = std::move(file_path),
+        .query = &query,
+        .snapshot = &snapshot,
+        .metadata = trace::index::plan::MetadataUse::All};
+    auto pruning = trace::index::plan::prune_file(std::move(prune_req));
+    auto pruned = co_await pruning;
+    if (!pruned.has_value()) co_return pruned.error();
+    co_return PrunedFile{std::move(snapshot), std::move(*pruned)};
+}
+
+trace::index::plan::Prefilter prefilter_of(const dstd::Optional<Query>& query) {
+    return query ? trace::index::plan::Prefilter(*query)
+                 : trace::index::plan::Prefilter{};
+}
+
+// The line ranges of the candidate checkpoints that `keep` accepts, with
+// neighbors joined.
+template <class Candidates, class Keep>
+dstd::Vector<LineRange> candidate_ranges(
+    dstd::Span<const trace::index::gzip::ChunkSpan> spans,
+    const Candidates& candidates, Keep&& keep) {
+    dstd::Vector<LineRange> ranges;
+    std::uint64_t prev_idx = UINT64_MAX;
+    for (auto ckpt_idx : candidates) {
+        if (ckpt_idx >= spans.size()) continue;
+        const auto& ckpt = spans[ckpt_idx];
+        if (!keep(ckpt)) continue;
+        if (ranges.empty() || ckpt_idx != prev_idx + 1) {
+            ranges.push_back({ckpt.first_line_num, ckpt.last_line_num});
+        } else {
+            ranges.back().end_line = ckpt.last_line_num;
+        }
+        prev_idx = ckpt_idx;
+    }
+    return ranges;
+}
+
+struct ReadWindow {
+    internal::RangeType range_type;
+    std::size_t start;
+    std::size_t end;
+};
+
+// The range of `config`: lines when it names a line range, else bytes.
+ReadWindow read_window(const ReadConfig& config) {
+    if (config.has_line_range())
+        return {internal::RangeType::LineRange, config.start_line,
+                config.end_line};
+    return {internal::RangeType::ByteRange, config.start_byte, config.end_byte};
+}
+
+// The checkpoint spans of `file_path` in `snapshot`; none when the index does
+// not hold the file.
+dstd::Result<dstd::Optional<dstd::Vector<trace::index::gzip::ChunkSpan>>>
+indexed_spans(const trace::index::Snapshot& snapshot,
+              dstd::StringView file_path) {
+    const auto file = snapshot.file(fileio::get_logical_path(file_path));
+    if (!file)
+        return dstd::Optional<dstd::Vector<trace::index::gzip::ChunkSpan>>{};
+    auto spans = trace::index::spans(snapshot, *file);
+    if (!spans) return spans.error();
+    return dstd::Optional<dstd::Vector<trace::index::gzip::ChunkSpan>>(
+        std::move(*spans));
+}
+
+struct PrunedSpans {
+    trace::index::plan::PruneResult result;
+    dstd::Optional<dstd::Vector<trace::index::gzip::ChunkSpan>> spans;
+    bool may_match;
+};
+
+// What `query` prunes of `file_path`. `spans` is set when the prune leaves
+// fewer chunks than the file holds and the index has their checkpoints.
+coro::CoroTask<dstd::Result<PrunedSpans>> prune_to_spans(
+    dstd::String index_path, dstd::String file_path, Query query) {
+    auto pruning =
+        prune_with_index(std::move(index_path), file_path, std::move(query));
+    auto pruned_file = co_await pruning;
+    if (!pruned_file.has_value()) co_return pruned_file.error();
+    PrunedSpans out{std::move(pruned_file->result), {}, true};
+    if (!out.result.file_may_match) {
+        out.may_match = false;
+        co_return out;
+    }
+    if (!out.result.all_chunks &&
+        out.result.candidates.size() < out.result.total_chunks) {
+        auto spans = indexed_spans(pruned_file->snapshot, file_path);
+        if (!spans.has_value()) co_return spans.error();
+        out.spans = std::move(*spans);
+    }
+    co_return out;
+}
+
+// The stream of the lines of `range`.
+auto open_line_range(internal::Reader& reader, const LineRange& range,
+                     std::size_t buffer_size) {
+    return reader.stream(internal::StreamConfig()
+                             .stream_type(internal::StreamType::MultiLines)
+                             .range_type(internal::RangeType::LineRange)
+                             .from(range.start_line)
+                             .to(range.end_line)
+                             .buffer_size(buffer_size));
+}
+
 coro::AsyncGenerator<dstd::Result<Line>> yield_lines_from_ranges(
     dstd::SharedPtr<internal::Reader> reader, dstd::Vector<LineRange> ranges,
     std::size_t buffer_size, Query query, bool chunk_prune_only = false,
     trace::index::plan::Prefilter prefilter = {}) {
     for (const auto& range : ranges) {
-        auto stream =
-            reader->stream(internal::StreamConfig()
-                               .stream_type(internal::StreamType::MultiLines)
-                               .range_type(internal::RangeType::LineRange)
-                               .from(range.start_line)
-                               .to(range.end_line)
-                               .buffer_size(buffer_size));
+        auto stream = open_line_range(*reader, range, buffer_size);
         if (!stream.has_value()) {
             co_yield dstd::Result<Line>(stream.error());
             co_return;
@@ -165,8 +292,13 @@ coro::AsyncGenerator<dstd::Result<Line>> yield_lines_from_ranges(
 // parse each line of a chunk in place instead of reading line by line.
 coro::AsyncGenerator<dstd::Result<dstd::Span<const char>>>
 yield_chunks_from_stream(
-    dstd::UniquePtr<internal::ReaderStream> stream,
+    dstd::Result<dstd::UniquePtr<internal::ReaderStream>> opened,
     const trace::index::plan::Prefilter* prefilter = nullptr) {
+    if (!opened.has_value()) {
+        co_yield dstd::Result<dstd::Span<const char>>(opened.error());
+        co_return;
+    }
+    auto stream = std::move(*opened);
     while (!stream->done()) {
         auto read = co_await stream->read_async();
         if (!read.has_value()) {
@@ -190,18 +322,8 @@ yield_chunks_from_ranges(dstd::SharedPtr<internal::Reader> reader,
                          std::size_t buffer_size,
                          trace::index::plan::Prefilter prefilter = {}) {
     for (const auto& range : ranges) {
-        auto stream =
-            reader->stream(internal::StreamConfig()
-                               .stream_type(internal::StreamType::MultiLines)
-                               .range_type(internal::RangeType::LineRange)
-                               .from(range.start_line)
-                               .to(range.end_line)
-                               .buffer_size(buffer_size));
-        if (!stream.has_value()) {
-            co_yield dstd::Result<dstd::Span<const char>>(stream.error());
-            co_return;
-        }
-        auto gen = yield_chunks_from_stream(std::move(*stream), &prefilter);
+        auto gen = yield_chunks_from_stream(
+            open_line_range(*reader, range, buffer_size), &prefilter);
         for (;;) {
             auto chunk = co_await gen.next();
             if (!chunk) break;
@@ -216,93 +338,40 @@ coro::AsyncGenerator<dstd::Result<Line>> read_lines_indexed(
     dstd::SharedPtr<internal::Reader> reader, dstd::String index_path,
     dstd::String file_path, ReadConfig config, dstd::Optional<Query> query,
     bool chunk_prune_only = false) {
-    trace::index::plan::Prefilter prefilter =
-        query ? trace::index::plan::Prefilter(*query)
-              : trace::index::plan::Prefilter{};
-    auto range_type = config.has_line_range() ? internal::RangeType::LineRange
-                                              : internal::RangeType::ByteRange;
-    std::size_t start =
-        config.has_line_range() ? config.start_line : config.start_byte;
-    std::size_t end =
-        config.has_line_range() ? config.end_line : config.end_byte;
+    trace::index::plan::Prefilter prefilter = prefilter_of(query);
+    auto [range_type, start, end] = read_window(config);
 
-    if (range_type == internal::RangeType::LineRange) {
-        auto total_lines = reader->line_count();
-        if (start == 0) start = 1;
-        if (end == 0 || end > total_lines) end = total_lines;
-        if (start > total_lines) co_return;
-    } else {
-        auto max_bytes = reader->max_bytes();
-        if (end == 0 || end > max_bytes) end = max_bytes;
-        if (start >= max_bytes) co_return;
-    }
+    if (!clamp_range(*reader, range_type, start, end)) co_return;
 
     if (query && !index_path.empty() &&
         range_type == internal::RangeType::ByteRange) {
-        auto opened =
-            dftracer::utils::trace::index::plan::open_snapshot(index_path);
-        if (!opened.has_value()) {
-            co_yield dstd::Result<Line>(opened.error());
+        auto pruning = prune_to_spans(index_path, file_path, *query);
+        auto pruned_spans = co_await pruning;
+        if (!pruned_spans.has_value()) {
+            co_yield dstd::Result<Line>(pruned_spans.error());
             co_return;
         }
-        auto snapshot = std::move(*opened);
-        // GCC 12 destroys a temporary built inside co_await twice.
-        dftracer::utils::trace::index::plan::PruneRequest prune_req{
-            .index_path = index_path,
-            .file_path = file_path,
-            .query = &*query,
-            .snapshot = &snapshot,
-            .metadata = dftracer::utils::trace::index::plan::MetadataUse::All};
-        auto pruned = co_await dftracer::utils::trace::index::plan::prune_file(
-            std::move(prune_req));
-        if (!pruned.has_value()) {
-            co_yield dstd::Result<Line>(pruned.error());
-            co_return;
-        }
-        if (!pruned->file_may_match) co_return;
+        const auto* pruned = &pruned_spans->result;
+        if (!pruned_spans->may_match) co_return;
 
-        if (!pruned->all_chunks &&
-            pruned->candidates.size() < pruned->total_chunks) {
-            auto logical = fileio::get_logical_path(file_path);
-            const auto file = snapshot.file(logical);
+        if (pruned_spans->spans) {
+            const auto& spans = *pruned_spans->spans;
 
-            if (file) {
-                auto spans_result =
-                    dftracer::utils::trace::index::spans(snapshot, *file);
-                if (!spans_result.has_value()) {
-                    co_yield dstd::Result<Line>(spans_result.error());
-                    co_return;
-                }
-                const auto& spans = *spans_result;
+            auto ranges = candidate_ranges(
+                spans, pruned->candidates,
+                [](const trace::index::gzip::ChunkSpan&) { return true; });
 
-                dstd::Vector<LineRange> ranges;
-                std::uint64_t prev_idx = UINT64_MAX;
-
-                for (auto ckpt_idx : pruned->candidates) {
-                    if (ckpt_idx >= spans.size()) continue;
-                    const auto& ckpt = spans[ckpt_idx];
-
-                    if (ranges.empty() || ckpt_idx != prev_idx + 1) {
-                        ranges.push_back(
-                            {ckpt.first_line_num, ckpt.last_line_num});
-                    } else {
-                        ranges.back().end_line = ckpt.last_line_num;
-                    }
-                    prev_idx = ckpt_idx;
-                }
-
-                auto gen = yield_lines_from_ranges(reader, std::move(ranges),
-                                                   config.buffer_size, *query,
-                                                   chunk_prune_only, prefilter);
-                for (;;) {
-                    auto line = co_await gen.next();
-                    if (!line) break;
-                    const bool failed = !line->has_value();
-                    co_yield std::move(*line);
-                    if (failed) co_return;
-                }
-                co_return;
+            auto gen = yield_lines_from_ranges(reader, std::move(ranges),
+                                               config.buffer_size, *query,
+                                               chunk_prune_only, prefilter);
+            for (;;) {
+                auto line = co_await gen.next();
+                if (!line) break;
+                const bool failed = !line->has_value();
+                co_yield std::move(*line);
+                if (failed) co_return;
             }
+            co_return;
         }
     }
 
@@ -373,105 +442,50 @@ coro::AsyncGenerator<dstd::Result<dstd::Span<const char>>> read_chunks_indexed(
     dstd::SharedPtr<internal::Reader> reader, dstd::String index_path,
     dstd::String file_path, ReadConfig config, dstd::Optional<Query> query,
     bool extend_to_line_boundary) {
-    trace::index::plan::Prefilter prefilter =
-        query ? trace::index::plan::Prefilter(*query)
-              : trace::index::plan::Prefilter{};
-    auto range_type = config.has_line_range() ? internal::RangeType::LineRange
-                                              : internal::RangeType::ByteRange;
-    std::size_t start =
-        config.has_line_range() ? config.start_line : config.start_byte;
-    std::size_t end =
-        config.has_line_range() ? config.end_line : config.end_byte;
+    trace::index::plan::Prefilter prefilter = prefilter_of(query);
+    auto [range_type, start, end] = read_window(config);
 
-    if (range_type == internal::RangeType::LineRange) {
-        auto total_lines = reader->line_count();
-        if (start == 0) start = 1;
-        if (end == 0 || end > total_lines) end = total_lines;
-        if (start > total_lines) co_return;
-    } else {
-        auto max_bytes = reader->max_bytes();
-        if (end == 0 || end > max_bytes) end = max_bytes;
-        if (start >= max_bytes) co_return;
-    }
+    if (!clamp_range(*reader, range_type, start, end)) co_return;
 
     if (query && !index_path.empty() && !config.skip_pruning) {
-        auto opened =
-            dftracer::utils::trace::index::plan::open_snapshot(index_path);
-        if (!opened.has_value()) {
-            co_yield dstd::Result<dstd::Span<const char>>(opened.error());
+        auto pruning = prune_to_spans(index_path, file_path, *query);
+        auto pruned_spans = co_await pruning;
+        if (!pruned_spans.has_value()) {
+            co_yield dstd::Result<dstd::Span<const char>>(pruned_spans.error());
             co_return;
         }
-        auto snapshot = std::move(*opened);
-        // GCC 12 destroys a temporary built inside co_await twice.
-        dftracer::utils::trace::index::plan::PruneRequest prune_req{
-            .index_path = index_path,
-            .file_path = file_path,
-            .query = &*query,
-            .snapshot = &snapshot,
-            .metadata = dftracer::utils::trace::index::plan::MetadataUse::All};
-        auto pruned = co_await dftracer::utils::trace::index::plan::prune_file(
-            std::move(prune_req));
-        if (!pruned.has_value()) {
-            co_yield dstd::Result<dstd::Span<const char>>(pruned.error());
-            co_return;
-        }
-        if (!pruned->file_may_match) co_return;
+        const auto* pruned = &pruned_spans->result;
+        if (!pruned_spans->may_match) co_return;
 
-        if (!pruned->all_chunks &&
-            pruned->candidates.size() < pruned->total_chunks) {
-            auto logical = fileio::get_logical_path(file_path);
-            const auto file = snapshot.file(logical);
+        if (pruned_spans->spans) {
+            const auto& spans = *pruned_spans->spans;
 
-            if (file) {
-                auto spans_result =
-                    dftracer::utils::trace::index::spans(snapshot, *file);
-                if (!spans_result.has_value()) {
-                    co_yield dstd::Result<dstd::Span<const char>>(
-                        spans_result.error());
-                    co_return;
-                }
-                const auto& spans = *spans_result;
+            // Intersect with the caller's window (byte or line) so
+            // chunk-level parallel work items stay disjoint.
+            auto ranges = candidate_ranges(
+                spans, pruned->candidates,
+                [&](const trace::index::gzip::ChunkSpan& ckpt) {
+                    if (range_type == internal::RangeType::ByteRange)
+                        return ckpt.uc_offset + ckpt.uc_size > start &&
+                               ckpt.uc_offset < end;
+                    return ckpt.last_line_num >= start &&
+                           ckpt.first_line_num <= end;
+                });
 
-                dstd::Vector<LineRange> ranges;
-                std::uint64_t prev_idx = UINT64_MAX;
-                for (auto ckpt_idx : pruned->candidates) {
-                    if (ckpt_idx >= spans.size()) continue;
-                    const auto& ckpt = spans[ckpt_idx];
-                    // Intersect with the caller's window (byte or line) so
-                    // chunk-level parallel work items stay disjoint.
-                    if (range_type == internal::RangeType::ByteRange) {
-                        std::size_t ckpt_start = ckpt.uc_offset;
-                        std::size_t ckpt_end = ckpt.uc_offset + ckpt.uc_size;
-                        if (ckpt_end <= start) continue;
-                        if (ckpt_start >= end) continue;
-                    } else {
-                        if (ckpt.last_line_num < start) continue;
-                        if (ckpt.first_line_num > end) continue;
-                    }
-                    if (ranges.empty() || ckpt_idx != prev_idx + 1) {
-                        ranges.push_back(
-                            {ckpt.first_line_num, ckpt.last_line_num});
-                    } else {
-                        ranges.back().end_line = ckpt.last_line_num;
-                    }
-                    prev_idx = ckpt_idx;
-                }
-
-                if (ranges.empty()) {
-                    co_return;
-                }
-
-                auto gen = yield_chunks_from_ranges(
-                    reader, std::move(ranges), config.buffer_size, prefilter);
-                for (;;) {
-                    auto chunk = co_await gen.next();
-                    if (!chunk) break;
-                    const bool failed = !chunk->has_value();
-                    co_yield std::move(*chunk);
-                    if (failed) co_return;
-                }
+            if (ranges.empty()) {
                 co_return;
             }
+
+            auto gen = yield_chunks_from_ranges(reader, std::move(ranges),
+                                                config.buffer_size, prefilter);
+            for (;;) {
+                auto chunk = co_await gen.next();
+                if (!chunk) break;
+                const bool failed = !chunk->has_value();
+                co_yield std::move(*chunk);
+                if (failed) co_return;
+            }
+            co_return;
         }
     }
 
@@ -488,12 +502,8 @@ coro::AsyncGenerator<dstd::Result<dstd::Span<const char>>> read_chunks_indexed(
                            .extend_to_line_boundary(
                                extend_to_line_boundary &&
                                range_type == internal::RangeType::ByteRange));
-    if (!stream.has_value()) {
-        co_yield dstd::Result<dstd::Span<const char>>(stream.error());
-        co_return;
-    }
 
-    auto gen = yield_chunks_from_stream(std::move(*stream), &prefilter);
+    auto gen = yield_chunks_from_stream(std::move(stream), &prefilter);
     for (;;) {
         auto chunk = co_await gen.next();
         if (!chunk) break;
@@ -966,16 +976,7 @@ TraceReader::read_raw(ReadConfig config) {
         std::size_t end =
             config.has_line_range() ? config.end_line : config.end_byte;
 
-        if (range_type == internal::RangeType::LineRange) {
-            auto total_lines = reader->line_count();
-            if (start == 0) start = 1;
-            if (end == 0 || end > total_lines) end = total_lines;
-            if (start > total_lines) co_return;
-        } else {
-            auto max_bytes = reader->max_bytes();
-            if (end == 0 || end > max_bytes) end = max_bytes;
-            if (start >= max_bytes) co_return;
-        }
+        if (!clamp_range(*reader, range_type, start, end)) co_return;
 
         if (!config.query.empty() && !index_path_.empty() &&
             range_type == internal::RangeType::ByteRange) {
@@ -984,29 +985,14 @@ TraceReader::read_raw(ReadConfig config) {
                 co_yield Chunk(internal::query_parse_error(parsed.error()));
                 co_return;
             }
-            auto opened =
-                dftracer::utils::trace::index::plan::open_snapshot(index_path_);
-            if (!opened.has_value()) {
-                co_yield Chunk(opened.error());
+            auto pruning = prune_with_index(index_path_, config_.file_path,
+                                            std::move(*parsed));
+            auto pruned_file = co_await pruning;
+            if (!pruned_file.has_value()) {
+                co_yield Chunk(pruned_file.error());
                 co_return;
             }
-            auto snapshot = std::move(*opened);
-            // GCC 12 destroys a temporary built inside co_await twice.
-            dftracer::utils::trace::index::plan::PruneRequest prune_req{
-                .index_path = index_path_,
-                .file_path = config_.file_path,
-                .query = &*parsed,
-                .snapshot = &snapshot,
-                .metadata =
-                    dftracer::utils::trace::index::plan::MetadataUse::All};
-            auto pruned =
-                co_await dftracer::utils::trace::index::plan::prune_file(
-                    std::move(prune_req));
-            if (!pruned.has_value()) {
-                co_yield Chunk(pruned.error());
-                co_return;
-            }
-            if (!pruned->file_may_match) co_return;
+            if (!pruned_file->result.file_may_match) co_return;
         }
 
         auto stream = reader->stream(internal::StreamConfig()

@@ -32,6 +32,7 @@
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
+#include <trace/index/trace_index_helpers.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -81,16 +82,9 @@ dstd::String write_trace(dstd::CStringView dir, int n,
         durations[{lower, name}].push_back(dur);
     }
     out += "]\n";
-    const dstd::String pfw =
-        dstd::String(dir) + "/t" + dstd::String(dstd::to_string(n)) + ".pfw";
-    {
-        dstd::fs::write_file(dstd::PathView(pfw), out).discard();
-    }
-    const dstd::String gz = pfw + ".gz";
-    REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(
-        pfw, gz, CHECKPOINT_SIZE));
-    dstd::fs::remove(pfw).discard();
-    return gz;
+    return trace_index_helpers::write_multimember_gz(
+        dir, "t" + dstd::String(dstd::to_string(n)) + ".pfw", out,
+        CHECKPOINT_SIZE);
 }
 
 IndexerOptions options(dstd::StringView index_dir) {
@@ -284,6 +278,80 @@ dstd::Vector<dstd::String> crash_files(dstd::CStringView dir) {
     return files;
 }
 
+// The partial count of each file in the index at `index_path`.
+dstd::Vector<std::size_t> partial_counts(dstd::CStringView index_path,
+                                         dstd::Span<const dstd::String> files,
+                                         bool require_positive) {
+    dstd::Vector<std::size_t> counts;
+    const auto snapshot = open_index(index_path);
+    auto dictionary = schemas::dft::agg::make_intern_table();
+    dftu_utils_test::ok(trace::index::agg_dictionary(snapshot, *dictionary));
+    for (const auto& f : files) {
+        counts.push_back(
+            read_partials(snapshot, file_of(snapshot, f), *dictionary).count);
+        if (require_positive) REQUIRE(counts.back() > 0);
+    }
+    return counts;
+}
+
+// Three files indexed once, with the partial count of each.
+struct BuiltFiles {
+    dstd::Vector<dstd::String> files;
+    dstd::Map<Key, dstd::Vector<double>> durations;
+    dstd::String index_dir;
+    dstd::String index_path;
+    dstd::Vector<std::size_t> before;
+
+    BuiltFiles(const dftu_utils_test::TestEnvironment& env,
+               bool require_positive) {
+        for (int i = 0; i < 3; ++i)
+            files.emplace_back(write_trace(env.dir(), i, durations));
+        index_dir = index_dir_of(env);
+        build_seconds(files, index_dir);
+        index_path = dstd::String(
+            trace::internal::determine_index_path(files[0], index_dir));
+        before = partial_counts(index_path, files, require_positive);
+    }
+};
+
+void expect_partial_counts(const trace::index::Snapshot& snapshot,
+                           dstd::Span<const dstd::String> files,
+                           dstd::Span<const std::size_t> want) {
+    auto dictionary = schemas::dft::agg::make_intern_table();
+    dftu_utils_test::ok(trace::index::agg_dictionary(snapshot, *dictionary));
+    for (std::size_t i = 0; i < files.size(); ++i)
+        CHECK(read_partials(snapshot, file_of(snapshot, files[i]), *dictionary)
+                  .count == want[i]);
+}
+
+// Stores `value` under the raw `key` in the `ext` namespace of `file`, as the
+// current writer of that file would.
+void put_raw_record(dstd::CStringView index_path, dstd::StringView file_path,
+                    trace::index::store::IndexExtension ext,
+                    dstd::StringView key, dstd::StringView value) {
+    auto store = dftracer::utils::store::Store::open(dstd::String(index_path) +
+                                                     "/store");
+    REQUIRE(store.has_value());
+    auto ns = store->ns(trace::index::ext_spec(ext));
+    REQUIRE(ns.has_value());
+    const auto snapshot = open_index(index_path);
+    const auto file = file_of(snapshot, file_path);
+    const auto state = trace::index::extension_state(snapshot, file, ext);
+    REQUIRE(state.has_value());
+    const dstd::Vector<trace::index::SourceStat> sources{file.stat()};
+    dftracer::utils::store::Batch batch =
+        store->batch(*ns,
+                     dftracer::utils::store::ScopeKey::file(
+                         fileio::get_logical_path(file_path)),
+                     state->params_hash, &sources);
+    batch.put(dstd::ByteView(key), dstd::ByteView(value));
+    REQUIRE(default_runtime()
+                .submit(store->commit(std::move(batch)))
+                .get()
+                .has_value());
+    REQUIRE(default_runtime().submit(store->flush()).get().has_value());
+}
+
 }  // namespace
 
 TEST_SUITE("AggPartialsStore") {
@@ -409,28 +477,11 @@ TEST_SUITE("AggPartialsStore") {
 
     TEST_CASE("an index without partials is built again") {
         dftu_utils_test::TestEnvironment env(10);
-        dstd::Vector<dstd::String> files;
-        dstd::Map<Key, dstd::Vector<double>> durations;
-        for (int i = 0; i < 3; ++i)
-            files.emplace_back(write_trace(env.dir(), i, durations));
-        const auto index_dir = index_dir_of(env);
-        build_seconds(files, index_dir);
-
-        const auto index_path = dstd::String(
-            trace::internal::determine_index_path(files[0], index_dir));
-        dstd::Vector<std::size_t> before;
-        {
-            const auto snapshot = open_index(index_path);
-            auto dictionary = schemas::dft::agg::make_intern_table();
-            dftu_utils_test::ok(
-                trace::index::agg_dictionary(snapshot, *dictionary));
-            for (const auto& f : files) {
-                before.push_back(
-                    read_partials(snapshot, file_of(snapshot, f), *dictionary)
-                        .count);
-                REQUIRE(before.back() > 0);
-            }
-        }
+        BuiltFiles built(env, true);
+        const auto& files = built.files;
+        const auto& index_dir = built.index_dir;
+        const auto& index_path = built.index_path;
+        const auto& before = built.before;
 
         // An index of an earlier build: another params hash and no partials.
         // The empty copy of each file replaces its whole tier.
@@ -485,37 +536,16 @@ TEST_SUITE("AggPartialsStore") {
         build_seconds(files, index_dir);
 
         const auto rebuilt = open_index(index_path);
-        auto dictionary = schemas::dft::agg::make_intern_table();
-        dftu_utils_test::ok(trace::index::agg_dictionary(rebuilt, *dictionary));
-        for (std::size_t i = 0; i < files.size(); ++i)
-            CHECK(
-                read_partials(rebuilt, file_of(rebuilt, files[i]), *dictionary)
-                    .count == before[i]);
+        expect_partial_counts(rebuilt, files, before);
     }
 
     TEST_CASE("partials of an older key layout are built again, not read") {
         dftu_utils_test::TestEnvironment env(10);
-        dstd::Vector<dstd::String> files;
-        dstd::Map<Key, dstd::Vector<double>> durations;
-        for (int i = 0; i < 3; ++i)
-            files.emplace_back(write_trace(env.dir(), i, durations));
-        const auto index_dir = index_dir_of(env);
-        build_seconds(files, index_dir);
-
-        const auto index_path = dstd::String(
-            trace::internal::determine_index_path(files[0], index_dir));
-        dstd::Vector<std::size_t> before;
-        {
-            const auto snapshot = open_index(index_path);
-            auto dictionary = schemas::dft::agg::make_intern_table();
-            dftu_utils_test::ok(
-                trace::index::agg_dictionary(snapshot, *dictionary));
-            for (const auto& f : files) {
-                before.push_back(
-                    read_partials(snapshot, file_of(snapshot, f), *dictionary)
-                        .count);
-            }
-        }
+        BuiltFiles built(env, false);
+        const auto& files = built.files;
+        const auto& index_dir = built.index_dir;
+        const auto& index_path = built.index_path;
+        const auto& before = built.before;
 
         // An index of an earlier build: no config record where it is kept now
         // and a partial whose key tail is the older 12 bytes.
@@ -527,34 +557,13 @@ TEST_SUITE("AggPartialsStore") {
                         .get()
                         .has_value());
 
-            auto store =
-                dftracer::utils::store::Store::open(index_path + "/store");
-            REQUIRE(store.has_value());
-            auto ns = store->ns(trace::index::ext_spec(
-                trace::index::store::IndexExtension::Agg));
-            REQUIRE(ns.has_value());
             dstd::String old_key(
                 1, static_cast<char>(
                        trace::index::store::layout::agg_kind::PARTIAL));
             old_key.append(12, '\0');
-            const dstd::String old_value = "old";
-            const auto snapshot = open_index(index_path);
-            const auto file = file_of(snapshot, files[0]);
-            const auto state = trace::index::extension_state(
-                snapshot, file, trace::index::store::IndexExtension::Agg);
-            REQUIRE(state.has_value());
-            const dstd::Vector<trace::index::SourceStat> sources{file.stat()};
-            dftracer::utils::store::Batch batch =
-                store->batch(*ns,
-                             dftracer::utils::store::ScopeKey::file(
-                                 fileio::get_logical_path(files[0])),
-                             state->params_hash, &sources);
-            batch.put(dstd::ByteView(old_key), dstd::ByteView(old_value));
-            REQUIRE(default_runtime()
-                        .submit(store->commit(std::move(batch)))
-                        .get()
-                        .has_value());
-            REQUIRE(default_runtime().submit(store->flush()).get().has_value());
+            put_raw_record(index_path, files[0],
+                           trace::index::store::IndexExtension::Agg, old_key,
+                           "old");
         }
         {
             const auto snapshot = open_index(index_path);
@@ -573,12 +582,7 @@ TEST_SUITE("AggPartialsStore") {
         const auto rebuilt = open_index(index_path);
         CHECK(
             dftu_utils_test::ok(schemas::dft::agg::tier::read_config(rebuilt)));
-        auto dictionary = schemas::dft::agg::make_intern_table();
-        dftu_utils_test::ok(trace::index::agg_dictionary(rebuilt, *dictionary));
-        for (std::size_t i = 0; i < files.size(); ++i)
-            CHECK(
-                read_partials(rebuilt, file_of(rebuilt, files[i]), *dictionary)
-                    .count == before[i]);
+        expect_partial_counts(rebuilt, files, before);
     }
 
     TEST_CASE("a chunk record with a malformed key is a Parse error") {
@@ -593,31 +597,9 @@ TEST_SUITE("AggPartialsStore") {
 
         const auto put_bad_key = [&](trace::index::store::IndexExtension ext,
                                      std::uint8_t kind) {
-            auto store =
-                dftracer::utils::store::Store::open(index_path + "/store");
-            REQUIRE(store.has_value());
-            auto ns = store->ns(trace::index::ext_spec(ext));
-            REQUIRE(ns.has_value());
             dstd::String bad_key(1, static_cast<char>(kind));
             bad_key.append(5, '\0');
-            const dstd::String value = "x";
-            const auto snapshot = open_index(index_path);
-            const auto file = file_of(snapshot, files[0]);
-            const auto state =
-                trace::index::extension_state(snapshot, file, ext);
-            REQUIRE(state.has_value());
-            const dstd::Vector<trace::index::SourceStat> sources{file.stat()};
-            dftracer::utils::store::Batch batch =
-                store->batch(*ns,
-                             dftracer::utils::store::ScopeKey::file(
-                                 fileio::get_logical_path(files[0])),
-                             state->params_hash, &sources);
-            batch.put(dstd::ByteView(bad_key), dstd::ByteView(value));
-            REQUIRE(default_runtime()
-                        .submit(store->commit(std::move(batch)))
-                        .get()
-                        .has_value());
-            REQUIRE(default_runtime().submit(store->flush()).get().has_value());
+            put_raw_record(index_path, files[0], ext, bad_key, "x");
         };
         put_bad_key(trace::index::store::IndexExtension::Members,
                     trace::index::store::layout::members::MEMBER);
@@ -628,15 +610,13 @@ TEST_SUITE("AggPartialsStore") {
 
         const auto snapshot = open_index(index_path);
         const auto file = file_of(snapshot, files[0]);
-        const auto members = trace::index::members(snapshot, file);
-        REQUIRE_FALSE(members.has_value());
-        CHECK(members.error().is(dstd::Condition::Parse));
-        const auto stats = trace::index::chunk_stats(snapshot, file);
-        REQUIRE_FALSE(stats.has_value());
-        CHECK(stats.error().is(dstd::Condition::Parse));
-        const auto meta = trace::index::chunk_meta(snapshot, file);
-        REQUIRE_FALSE(meta.has_value());
-        CHECK(meta.error().is(dstd::Condition::Parse));
+        const auto expect_parse_error = [](const auto& result) {
+            REQUIRE_FALSE(result.has_value());
+            CHECK(result.error().is(dstd::Condition::Parse));
+        };
+        expect_parse_error(trace::index::members(snapshot, file));
+        expect_parse_error(trace::index::chunk_stats(snapshot, file));
+        expect_parse_error(trace::index::chunk_meta(snapshot, file));
     }
 
     TEST_CASE("rows written through equal the rows held in memory") {

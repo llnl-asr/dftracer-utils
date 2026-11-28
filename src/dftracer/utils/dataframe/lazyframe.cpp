@@ -163,25 +163,10 @@ class PartHolder {
 // in memory for that column only. At least two parts.
 coro::CoroTask<dstd::Result<DataFrame>> join_parts(
     dstd::Vector<DataFrame> parts) {
-    bool uniform = true;
-    for (std::size_t i = 1; i < parts.size() && uniform; ++i) {
-        if (parts[i].names != parts[0].names ||
-            parts[i].columns.size() != parts[0].columns.size()) {
-            uniform = false;
-            break;
-        }
-        for (std::size_t c = 0; c < parts[0].columns.size(); ++c) {
-            if (parts[i].columns[c].type() != parts[0].columns[c].type()) {
-                uniform = false;
-                break;
-            }
-        }
-    }
     dstd::Vector<const DataFrame*> ptrs;
     ptrs.reserve(parts.size());
     for (const DataFrame& p : parts) ptrs.push_back(&p);
-    auto made = ConcatPlan::make(
-        ptrs, uniform ? ConcatHow::Vertical : ConcatHow::Diagonal);
+    auto made = ConcatPlan::make(ptrs, concat_how_for(parts));
     if (!made) co_return made.error();
     const ConcatPlan& plan = *made;
     DataFrame out;
@@ -311,44 +296,32 @@ dstd::Result<DataFrame> frame_from_morsel(
     return out;
 }
 
-class FilterCursor : public Cursor {
+// The rows of `m` where `mask` is true. Dropping rows can only shrink the
+// surviving set of an already-ordered column - it cannot move one kept row
+// before another - so the ordering claim on the input survives unchanged.
+MorselResult keep_masked_rows(Morsel&& m, const Series& mask) {
+    DataFrame tmp;
+    tmp.names.assign(m.columns.size(), dstd::SharedString());
+    for (Series& c : m.columns) tmp.columns.push_back(c.share());
+    DataFrame kept = tmp.filter(mask);
+    Morsel out;
+    out.columns.reserve(kept.columns.size());
+    for (const Series& c : kept.columns) out.columns.push_back(c.materialize());
+    out.rows = out.columns.empty() ? 0 : out.columns.front().length();
+    if (out.rows == 0) return dstd::Optional<Morsel>{};
+    out.ordering = m.ordering;
+    out.ordered_column = m.ordered_column;
+    out.ordered_descending = m.ordered_descending;
+    return out;
+}
+
+class FilterCursor : public RowFilterCursor<FilterCursor> {
+    friend class RowFilterCursor<FilterCursor>;
+
    public:
     FilterCursor(dstd::UniquePtr<Cursor> in, Expr pred)
-        : in_(std::move(in)), pred_(std::move(pred)) {}
-
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        for (;;) {
-            auto task = in_->next(max_rows);
-            auto m = co_await std::move(task).or_fail();
-            if (!m) break;
-            MorselResult filtered = apply(std::move(*m));
-            if (!filtered || *filtered) co_return filtered;
-        }
-        co_return dstd::nullopt;
-    }
-
-    // Loops on the upstream's own try_next, exactly as next() loops on
-    // next(): a morsel that filters to zero rows contributed nothing to the
-    // output, so consuming it synchronously and moving on is observationally
-    // identical to consuming it via next() - the row it produced (none)
-    // does not depend on which path pulled it. Returns false the moment
-    // upstream cannot answer synchronously, leaving nothing consumed-but-
-    // unaccounted-for behind.
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        for (;;) {
-            MorselResult m;
-            if (!in_->try_next(max_rows, m)) return false;
-            if (!m || !*m) {
-                out = std::move(m);
-                return true;
-            }
-            MorselResult filtered = apply(std::move(**m));
-            if (!filtered || *filtered) {
-                out = std::move(filtered);
-                return true;
-            }
-        }
-    }
+        : RowFilterCursor<FilterCursor>(std::move(in)),
+          pred_(std::move(pred)) {}
 
    private:
     // Dropping rows can only shrink the surviving set of an already-ordered
@@ -358,20 +331,7 @@ class FilterCursor : public Cursor {
         auto evaluated = eval(pred_, column_ptrs(m.columns));
         if (!evaluated) return evaluated.error();
         Series mask = std::move(*evaluated);
-        DataFrame tmp;
-        tmp.names.assign(m.columns.size(), dstd::SharedString());
-        for (Series& c : m.columns) tmp.columns.push_back(c.share());
-        DataFrame kept = tmp.filter(mask);
-        Morsel out;
-        out.columns.reserve(kept.columns.size());
-        for (const Series& c : kept.columns)
-            out.columns.push_back(c.materialize());
-        out.rows = out.columns.empty() ? 0 : out.columns.front().length();
-        if (out.rows == 0) return dstd::Optional<Morsel>{};
-        out.ordering = m.ordering;
-        out.ordered_column = m.ordered_column;
-        out.ordered_descending = m.ordered_descending;
-        return out;
+        return keep_masked_rows(std::move(m), mask);
     }
 
    public:
@@ -382,47 +342,19 @@ class FilterCursor : public Cursor {
     }
 
    private:
-    dstd::UniquePtr<Cursor> in_;
     Expr pred_;
 };
 
 // Keeps rows where a precomputed mask is true. The mask is fixed against this
 // op's own input stream, one flag per row in order, so each morsel consumes
 // the matching slice as it goes by - streams like FilterCursor.
-class FilterMaskCursor : public Cursor {
+class FilterMaskCursor : public RowFilterCursor<FilterMaskCursor> {
+    friend class RowFilterCursor<FilterMaskCursor>;
+
    public:
     FilterMaskCursor(dstd::UniquePtr<Cursor> in, Series mask)
-        : in_(std::move(in)), mask_(std::move(mask)) {}
-
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        for (;;) {
-            auto task = in_->next(max_rows);
-            auto m = co_await std::move(task).or_fail();
-            if (!m) break;
-            MorselResult filtered = apply(std::move(*m));
-            if (!filtered || *filtered) co_return filtered;
-        }
-        co_return dstd::nullopt;
-    }
-
-    // Same argument as FilterCursor::try_next: `off_` advances in lockstep
-    // with whichever morsels were actually consumed, sync or async, and an
-    // empty-after-mask morsel contributes nothing either way.
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        for (;;) {
-            MorselResult m;
-            if (!in_->try_next(max_rows, m)) return false;
-            if (!m || !*m) {
-                out = std::move(m);
-                return true;
-            }
-            MorselResult filtered = apply(std::move(**m));
-            if (!filtered || *filtered) {
-                out = std::move(filtered);
-                return true;
-            }
-        }
-    }
+        : RowFilterCursor<FilterMaskCursor>(std::move(in)),
+          mask_(std::move(mask)) {}
 
    private:
     MorselResult apply(Morsel&& m) {
@@ -439,57 +371,28 @@ class FilterMaskCursor : public Cursor {
         dftracer::utils::dataframe::mask_row_bits(*mk, off_, n, sub.data());
         off_ += n;
         Series sub_mask = Series::flat(TypeId::Bool, sub.data(), n);
-        DataFrame tmp;
-        tmp.names.assign(m.columns.size(), dstd::SharedString());
-        for (Series& c : m.columns) tmp.columns.push_back(c.share());
-        DataFrame kept = tmp.filter(sub_mask);
-        Morsel out;
-        out.columns.reserve(kept.columns.size());
-        for (const Series& c : kept.columns)
-            out.columns.push_back(c.materialize());
-        out.rows = out.columns.empty() ? 0 : out.columns.front().length();
-        if (out.rows == 0) return dstd::Optional<Morsel>{};
-        // Same argument as FilterCursor::apply: dropping rows cannot break a
-        // sortedness claim on the survivors.
-        out.ordering = m.ordering;
-        out.ordered_column = m.ordered_column;
-        out.ordered_descending = m.ordered_descending;
-        return out;
+        return keep_masked_rows(std::move(m), sub_mask);
     }
 
-    dstd::UniquePtr<Cursor> in_;
     Series mask_;
     std::int64_t off_ = 0;
 };
 
 // Projects columns by index (share, no copy).
-class SelectCursor : public Cursor {
+class SelectCursor : public MapCursor<SelectCursor> {
+    friend class MapCursor<SelectCursor>;
+
    public:
     SelectCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<int> idx)
-        : in_(std::move(in)), idx_(std::move(idx)) {}
+        : MapCursor<SelectCursor>(std::move(in)), idx_(std::move(idx)) {}
 
     // Drop mode: the last selected column is the rest column, and its fields
     // survive except the named ones.
     SelectCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<int> idx,
                  dstd::HashSet<dstd::String> rest_drop)
-        : in_(std::move(in)),
+        : MapCursor<SelectCursor>(std::move(in)),
           idx_(std::move(idx)),
           rest_drop_(std::move(rest_drop)) {}
-
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto task = in_->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (!m) co_return dstd::nullopt;
-        co_return apply(std::move(*m));
-    }
-
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        MorselResult m;
-        if (!in_->try_next(max_rows, m)) return false;
-        out = map_morsel(std::move(m),
-                         [&](Morsel&& x) { return apply(std::move(x)); });
-        return true;
-    }
 
    private:
     // Selection keeps rows and their order, but renumbers columns; a
@@ -537,7 +440,6 @@ class SelectCursor : public Cursor {
     }
 
    private:
-    dstd::UniquePtr<Cursor> in_;
     mutable NameCache names_;
     dstd::Vector<int> idx_;
     dstd::Optional<dstd::HashSet<dstd::String>> rest_drop_;
@@ -606,26 +508,15 @@ class RenameRestCursor : public Cursor {
 // columns the schema does not declare follow as one rest column, a Struct of
 // them in batch order (no fields for a morsel without any); without it they
 // are dropped. A morsel without name_ids is already aligned.
-class AlignCursor : public Cursor {
+class AlignCursor : public MapCursor<AlignCursor> {
+    friend class MapCursor<AlignCursor>;
+
    public:
     AlignCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<Field> fields,
                 bool rest)
-        : in_(std::move(in)), fields_(std::move(fields)), rest_(rest) {}
-
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto task = in_->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (!m) co_return dstd::nullopt;
-        co_return apply(std::move(*m));
-    }
-
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        MorselResult m;
-        if (!in_->try_next(max_rows, m)) return false;
-        out = map_morsel(std::move(m),
-                         [&](Morsel&& x) { return apply(std::move(x)); });
-        return true;
-    }
+        : MapCursor<AlignCursor>(std::move(in)),
+          fields_(std::move(fields)),
+          rest_(rest) {}
 
     coro::CoroTask<bool> narrow(const Expr& predicate) override {
         co_return co_await in_->narrow(predicate);
@@ -690,38 +581,24 @@ class AlignCursor : public Cursor {
         return out;
     }
 
-    dstd::UniquePtr<Cursor> in_;
     dstd::Vector<Field> fields_;
     bool rest_;
 };
 
 // Adds or replaces one column from an expr.
-class WithColumnCursor : public Cursor {
+class WithColumnCursor : public MapCursor<WithColumnCursor> {
+    friend class MapCursor<WithColumnCursor>;
+
    public:
     // With `rest`, the input's last column is the rest column and a new
     // column goes before it; `width` counts the columns before it.
     WithColumnCursor(dstd::UniquePtr<Cursor> in, Expr e, int replace,
                      std::size_t width, bool rest)
-        : in_(std::move(in)),
+        : MapCursor<WithColumnCursor>(std::move(in)),
           expr_(std::move(e)),
           replace_(replace),
           width_(width),
           rest_(rest) {}
-
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto task = in_->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (!m) co_return dstd::nullopt;
-        co_return apply(std::move(*m));
-    }
-
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        MorselResult m;
-        if (!in_->try_next(max_rows, m)) return false;
-        out = map_morsel(std::move(m),
-                         [&](Morsel&& x) { return apply(std::move(x)); });
-        return true;
-    }
 
    private:
     // Adding a column, or replacing one other than the ordered column,
@@ -764,7 +641,6 @@ class WithColumnCursor : public Cursor {
     }
 
    private:
-    dstd::UniquePtr<Cursor> in_;
     Expr expr_;
     int replace_;
     std::size_t width_;
@@ -1019,25 +895,16 @@ class DropNullsCursor : public Cursor {
 
 // Fills nulls per morsel, or with `nan` the NaN of the float columns; with
 // `rest`, in the fields of the last column too.
-class FillNullCursor : public Cursor {
+class FillNullCursor : public MapCursor<FillNullCursor> {
+    friend class MapCursor<FillNullCursor>;
+
    public:
     FillNullCursor(dstd::UniquePtr<Cursor> in, dftu_scalar value, bool rest,
                    bool nan)
-        : in_(std::move(in)), value_(value), rest_(rest), nan_(nan) {}
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto task = in_->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (!m) co_return dstd::nullopt;
-        co_return apply(std::move(*m));
-    }
-
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        MorselResult m;
-        if (!in_->try_next(max_rows, m)) return false;
-        out = map_morsel(std::move(m),
-                         [&](Morsel&& x) { return apply(std::move(x)); });
-        return true;
-    }
+        : MapCursor<FillNullCursor>(std::move(in)),
+          value_(value),
+          rest_(rest),
+          nan_(nan) {}
 
    private:
     // Filling nulls keeps rows and columns in place, but nulls sort last
@@ -1082,7 +949,6 @@ class FillNullCursor : public Cursor {
         return out;
     }
 
-    dstd::UniquePtr<Cursor> in_;
     mutable NameCache names_;
     dftu_scalar value_;
     bool rest_;
@@ -1090,24 +956,12 @@ class FillNullCursor : public Cursor {
 };
 
 // Prepends a global Int64 row-index column.
-class WithRowIndexCursor : public Cursor {
+class WithRowIndexCursor : public MapCursor<WithRowIndexCursor> {
+    friend class MapCursor<WithRowIndexCursor>;
+
    public:
     explicit WithRowIndexCursor(dstd::UniquePtr<Cursor> in)
-        : in_(std::move(in)) {}
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto task = in_->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (!m) co_return dstd::nullopt;
-        co_return apply(std::move(*m));
-    }
-
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        MorselResult m;
-        if (!in_->try_next(max_rows, m)) return false;
-        out = map_morsel(std::move(m),
-                         [&](Morsel&& x) { return apply(std::move(x)); });
-        return true;
-    }
+        : MapCursor<WithRowIndexCursor>(std::move(in)) {}
 
    private:
     // This cursor pulls upstream strictly sequentially (one next() at a
@@ -1144,7 +998,6 @@ class WithRowIndexCursor : public Cursor {
     }
 
    private:
-    dstd::UniquePtr<Cursor> in_;
     std::int64_t pos_ = 0;
 };
 
@@ -1198,28 +1051,16 @@ MorselResult frame_op(Morsel&& m, dstd::Span<const dstd::SharedString> names,
 
 // Unnests a List column per morsel (streaming): DataFrame::unnest, with the
 // flattened names reported for a plan whose schema could not say them.
-class UnnestCursor : public Cursor {
+class UnnestCursor : public MapCursor<UnnestCursor> {
+    friend class MapCursor<UnnestCursor>;
+
    public:
     UnnestCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
                  dstd::String column, bool keep_empty)
-        : in_(std::move(in)),
+        : MapCursor<UnnestCursor>(std::move(in)),
           sch_(std::move(sch)),
           column_(std::move(column)),
           keep_empty_(keep_empty) {}
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto task = in_->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (!m) co_return dstd::nullopt;
-        co_return apply(std::move(*m));
-    }
-
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        MorselResult m;
-        if (!in_->try_next(max_rows, m)) return false;
-        out = map_morsel(std::move(m),
-                         [&](Morsel&& x) { return apply(std::move(x)); });
-        return true;
-    }
     dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
         return out_names_;
     }
@@ -1232,7 +1073,6 @@ class UnnestCursor : public Cursor {
         out_names_ = dstd::to_strings(r->names);
         return morsel_of(std::move(*r));
     }
-    dstd::UniquePtr<Cursor> in_;
     dstd::Vector<dstd::String> sch_;
     dstd::Vector<dstd::SharedString> sch_names_ =
         dstd::make_shared_strings(sch_);
@@ -1241,42 +1081,68 @@ class UnnestCursor : public Cursor {
     dstd::Optional<dstd::Vector<dstd::String>> out_names_;
 };
 
-// Explodes a List column per morsel (streaming), taking as many input rows at
-// a time as make the output share.
-class ExplodeCursor : public Cursor {
+// A streaming wide/long reshape that takes as many input rows at a time as
+// make the output share. `Derived::rows_to_take(max_rows)` counts them and
+// `Derived::reshape(frame)` reshapes the taken rows.
+template <class Derived>
+class ReshapeCursor : public Cursor {
    public:
-    ExplodeCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
-                  dstd::String column, std::uint64_t budget)
-        : in_(std::move(in)),
-          sch_(std::move(sch)),
-          column_(std::move(column)),
-          budget_(budget),
-          ci_(column_index_of(sch_, column_)) {}
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         auto fill_task = feed_.fill(*in_, max_rows);
         const auto filled = co_await std::move(fill_task).or_fail();
         if (!filled) co_return dstd::nullopt;
-        co_return frame_op(feed_.take(rows_to_explode(max_rows)), sch_names_,
-                           [&](DataFrame f) { return f.explode(column_); });
+        co_return frame_op(
+            feed_.take(static_cast<Derived*>(this)->rows_to_take(max_rows)),
+            sch_names_, [&](DataFrame f) {
+                return static_cast<Derived*>(this)->reshape(std::move(f));
+            });
     }
 
-    // Without a budget a morsel is exploded whole, as before.
+    // Without a budget a morsel is reshaped whole.
     bool try_next(std::int64_t max_rows, MorselResult& out) override {
         if (has_cap(budget_) || feed_.remaining() > 0) return false;
         MorselResult m;
         if (!in_->try_next(max_rows, m)) return false;
         out = map_morsel(std::move(m), [&](Morsel&& x) {
-            return frame_op(std::move(x), sch_names_,
-                            [&](DataFrame f) { return f.explode(column_); });
+            return frame_op(std::move(x), sch_names_, [&](DataFrame f) {
+                return static_cast<Derived*>(this)->reshape(std::move(f));
+            });
         });
         return true;
     }
 
+   protected:
+    ReshapeCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
+                  std::uint64_t budget)
+        : in_(std::move(in)), sch_(std::move(sch)), budget_(budget) {}
+
+    dstd::UniquePtr<Cursor> in_;
+    dstd::Vector<dstd::String> sch_;
+    dstd::Vector<dstd::SharedString> sch_names_ =
+        dstd::make_shared_strings(sch_);
+    std::uint64_t budget_;
+    MorselFeed feed_;
+};
+
+// Explodes a List column per morsel (streaming), taking as many input rows at
+// a time as make the output share.
+class ExplodeCursor : public ReshapeCursor<ExplodeCursor> {
+    friend class ReshapeCursor<ExplodeCursor>;
+
+   public:
+    ExplodeCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
+                  dstd::String column, std::uint64_t budget)
+        : ReshapeCursor<ExplodeCursor>(std::move(in), std::move(sch), budget),
+          column_(std::move(column)),
+          ci_(column_index_of(sch_, column_)) {}
+
    private:
+    dstd::Result<DataFrame> reshape(DataFrame f) { return f.explode(column_); }
+
     // The leading input rows whose lists make at most the output share: the
     // list lengths are the offsets, so the count is exact, and one row with a
     // longer list is still taken alone.
-    std::int64_t rows_to_explode(std::int64_t max_rows) const {
+    std::int64_t rows_to_take(std::int64_t max_rows) const {
         const std::int64_t left = feed_.remaining();
         if (!has_cap(budget_)) return left;
         const Morsel& m = feed_.current();
@@ -1334,55 +1200,34 @@ class ExplodeCursor : public Cursor {
         return std::max<std::int64_t>(k, 1);
     }
 
-    dstd::UniquePtr<Cursor> in_;
-    dstd::Vector<dstd::String> sch_;
-    dstd::Vector<dstd::SharedString> sch_names_ =
-        dstd::make_shared_strings(sch_);
     dstd::String column_;
-    std::uint64_t budget_;
     int ci_;  // the list column's place in sch_, or -1 for one only the data
               // names
-    MorselFeed feed_;
-    // The list column's pieces for the current morsel (see rows_to_explode).
+    // The list column's pieces for the current morsel (see rows_to_take).
     mutable dstd::Optional<dstd::Vector<NestedPiece>> pieces_;
 };
 
 // Reshapes wide->long per morsel (streaming), taking as many input rows at a
 // time as make the output share.
-class UnpivotCursor : public Cursor {
+class UnpivotCursor : public ReshapeCursor<UnpivotCursor> {
+    friend class ReshapeCursor<UnpivotCursor>;
+
    public:
     UnpivotCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
                   dstd::Vector<dstd::String> id, dstd::Vector<dstd::String> val,
                   std::uint64_t budget)
-        : in_(std::move(in)),
-          sch_(std::move(sch)),
+        : ReshapeCursor<UnpivotCursor>(std::move(in), std::move(sch), budget),
           id_(std::move(id)),
-          val_(std::move(val)),
-          budget_(budget) {}
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto fill_task = feed_.fill(*in_, max_rows);
-        const auto filled = co_await std::move(fill_task).or_fail();
-        if (!filled) co_return dstd::nullopt;
-        co_return frame_op(feed_.take(rows_to_unpivot(max_rows)), sch_names_,
-                           [&](DataFrame f) { return f.unpivot(id_, val_); });
-    }
-
-    // Without a budget a morsel is unpivoted whole, as before.
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        if (has_cap(budget_) || feed_.remaining() > 0) return false;
-        MorselResult m;
-        if (!in_->try_next(max_rows, m)) return false;
-        out = map_morsel(std::move(m), [&](Morsel&& x) {
-            return frame_op(std::move(x), sch_names_,
-                            [&](DataFrame f) { return f.unpivot(id_, val_); });
-        });
-        return true;
-    }
+          val_(std::move(val)) {}
 
    private:
+    dstd::Result<DataFrame> reshape(DataFrame f) {
+        return f.unpivot(id_, val_);
+    }
+
     // Each input row makes one output row per value column, of the id columns,
     // the variable name and one value.
-    std::int64_t rows_to_unpivot(std::int64_t max_rows) const {
+    std::int64_t rows_to_take(std::int64_t max_rows) const {
         const std::int64_t left = feed_.remaining();
         if (!has_cap(budget_)) return left;
         const Morsel& m = feed_.current();
@@ -1404,12 +1249,7 @@ class UnpivotCursor : public Cursor {
             1, std::min(left, max_rows));
     }
 
-    dstd::UniquePtr<Cursor> in_;
-    dstd::Vector<dstd::String> sch_, id_, val_;
-    dstd::Vector<dstd::SharedString> sch_names_ =
-        dstd::make_shared_strings(sch_);
-    std::uint64_t budget_;
-    MorselFeed feed_;
+    dstd::Vector<dstd::String> id_, val_;
 };
 
 // One held morsel, then the rest of `in`.
@@ -2477,6 +2317,21 @@ class JoinCursor : public Cursor {
         return rest_to_back(std::move(f));
     }
 
+    // The right side held in memory as `parts`, or of no rows when there are
+    // none.
+    coro::CoroTask<dstd::Result<void>> start_from_parts(
+        dstd::Vector<DataFrame> parts) {
+        if (parts.empty()) {
+            auto empty = empty_right();
+            if (!empty) co_return empty.error();
+            parts.push_back(std::move(*empty));
+        }
+        auto merged = merge_morsels(parts);
+        if (!merged) co_return merged.error();
+        auto starting = start_in_memory(std::move(*merged));
+        co_return co_await std::move(starting);
+    }
+
     coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) {
         if (how_ == JoinHow::Cross && has_cap(budget_) && !right_rest_) {
             auto crossing = build_cross(max_rows);
@@ -2521,14 +2376,7 @@ class JoinCursor : public Cursor {
             governor_.spilled(0);
         }
         if (grace_) co_return dstd::Result<void>{};
-        if (parts.empty()) {
-            auto empty = empty_right();
-            if (!empty) co_return empty.error();
-            parts.push_back(std::move(*empty));
-        }
-        auto merged = merge_morsels(parts);
-        if (!merged) co_return merged.error();
-        auto starting = start_in_memory(std::move(*merged));
+        auto starting = start_from_parts(std::move(parts));
         co_return co_await std::move(starting);
     }
 
@@ -2605,14 +2453,7 @@ class JoinCursor : public Cursor {
             if (!added) co_return added;
         }
         if (!cross_) {
-            if (parts.empty()) {
-                auto empty = empty_right();
-                if (!empty) co_return empty.error();
-                parts.push_back(std::move(*empty));
-            }
-            auto merged = merge_morsels(parts);
-            if (!merged) co_return merged.error();
-            auto starting = start_in_memory(std::move(*merged));
+            auto starting = start_from_parts(std::move(parts));
             co_return co_await std::move(starting);
         }
         const std::uint64_t right_row =

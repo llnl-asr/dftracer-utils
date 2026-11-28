@@ -75,6 +75,18 @@ IndexerOptions with_aggregation(std::uint64_t interval_us) {
     return o;
 }
 
+Indexer open_agg(dstd::Vector<dstd::String> files,
+                 IndexerOptions options = with_aggregation(1'000'000)) {
+    return dftu_utils_test::ok(
+        Indexer::open(std::move(files), std::move(options)));
+}
+
+void build_agg(dstd::Vector<dstd::String> files,
+               IndexerOptions options = with_aggregation(1'000'000)) {
+    auto ix = open_agg(std::move(files), std::move(options));
+    dftu_utils_test::ok(ix.build());
+}
+
 dstd::String index_of(dstd::CStringView trace) {
     return dstd::String(trace::internal::determine_index_path(trace, ""));
 }
@@ -197,29 +209,19 @@ TEST_SUITE("AggExtension") {
     TEST_CASE("an aggregated file lists a current dftracer.agg entry") {
         dftu_utils_test::TestEnvironment env(10);
         const auto gz = write_trace(env.dir(), "a", 50, 1000);
-        auto ix = dftu_utils_test::ok(Indexer::open(
-            {dstd::String(dstd::StringView(gz))}, with_aggregation(1'000'000)));
+        auto ix = open_agg({gz});
         dftu_utils_test::ok(ix.build());
         const auto e = agg_entry(ix, gz);
         REQUIRE(e);
         CHECK(e->ready);
         CHECK(e->current);
-        CHECK(dftu_utils_test::ok(
-                  dftu_utils_test::ok(
-                      Indexer::open({dstd::String(dstd::StringView(gz))},
-                                    with_aggregation(1'000'000)))
-                      .status())
-                  .needs_work.empty());
+        CHECK(dftu_utils_test::ok(open_agg({gz}).status()).needs_work.empty());
     }
 
     TEST_CASE("an unreadable aggregation config is built again") {
         dftu_utils_test::TestEnvironment env(10);
         const auto gz = write_trace(env.dir(), "fix", 50, 1000);
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                Indexer::open({dstd::String(dstd::StringView(gz))},
-                              with_aggregation(1'000'000)))
-                .build());
+        build_agg({gz});
         CHECK(count_reads({gz}) == 50);
         {
             // A value that does not decode as a config reads as absent.
@@ -262,8 +264,7 @@ TEST_SUITE("AggExtension") {
             CHECK_FALSE(dftu_utils_test::ok(
                 trace::index::schemas::dft::agg::tier::read_config(snapshot)));
         }
-        auto ix = dftu_utils_test::ok(Indexer::open(
-            {dstd::String(dstd::StringView(gz))}, with_aggregation(1'000'000)));
+        auto ix = open_agg({gz});
         dftu_utils_test::ok(ix.build());
         const auto entry = agg_entry(ix, gz);
         REQUIRE(entry);
@@ -291,15 +292,10 @@ TEST_SUITE("AggExtension") {
     TEST_CASE("an interval change rebuilds only the tier") {
         dftu_utils_test::TestEnvironment env(10);
         const auto gz = write_trace(env.dir(), "a", 50, 1000);
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                Indexer::open({dstd::String(dstd::StringView(gz))},
-                              with_aggregation(1'000'000)))
-                .build());
+        build_agg({gz});
         plant_sentinel(gz);
 
-        auto ix = dftu_utils_test::ok(Indexer::open(
-            {dstd::String(dstd::StringView(gz))}, with_aggregation(100'000)));
+        auto ix = open_agg({gz}, with_aggregation(100'000));
         const auto before = dftu_utils_test::ok(ix.status());
         CHECK(before.aggregation_needs_rebuild);
         CHECK(before.aggregation_interval_us == 1'000'000);
@@ -317,12 +313,7 @@ TEST_SUITE("AggExtension") {
         dftu_utils_test::TestEnvironment env(10);
         const auto a = write_trace(env.dir(), "a", 30, 1000, true);
         const auto b = write_trace(env.dir(), "b", 20, 500'000, true);
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                Indexer::open({dstd::String(dstd::StringView(a)),
-                               dstd::String(dstd::StringView(b))},
-                              with_aggregation(1'000'000)))
-                .build());
+        build_agg({a, b});
         CHECK(count_reads({a, b}) == 50);
         plant_sentinel(a);
 
@@ -331,10 +322,7 @@ TEST_SUITE("AggExtension") {
                     b, dstd::fs::mtime_ns(b).value() + 10'000'000'000ULL)
                     .has_value());
 
-        auto ix = dftu_utils_test::ok(
-            Indexer::open({dstd::String(dstd::StringView(a)),
-                           dstd::String(dstd::StringView(b))},
-                          with_aggregation(1'000'000)));
+        auto ix = open_agg({a, b});
         // Rebuilding `b` replaces its own partials and column blocks, so no
         // whole-tier rebuild is due.
         CHECK_FALSE(dftu_utils_test::ok(ix.status()).aggregation_needs_rebuild);
@@ -354,12 +342,7 @@ TEST_SUITE("AggExtension") {
                     .has_value());
         REQUIRE(dstd::fs::copy_file(b, fb, dstd::fs::CopyMode::FailIfExists)
                     .has_value());
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                Indexer::open({dstd::String(dstd::StringView(fa)),
-                               dstd::String(dstd::StringView(fb))},
-                              with_aggregation(1'000'000)))
-                .build());
+        build_agg({fa, fb});
         CHECK(count_reads({fa, fb}) == 75);
         const auto rebuilt = counters_of({a, b});
         CHECK(rebuilt.num_rows() > 0);
@@ -369,19 +352,12 @@ TEST_SUITE("AggExtension") {
     TEST_CASE("a file without a current entry makes readers scan") {
         dftu_utils_test::TestEnvironment env(10);
         const auto a = write_trace(env.dir(), "a", 30, 1000);
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                Indexer::open({dstd::String(dstd::StringView(a))},
-                              with_aggregation(1'000'000)))
-                .build());
+        build_agg({a});
         // The tier answers this, and its cache keeps the index open, which a
         // later build must still be able to open for writing.
         CHECK(count_reads({a}) == 30);
         const auto b = write_trace(env.dir(), "b", 20, 500'000);
-        auto ix = dftu_utils_test::ok(
-            Indexer::open({dstd::String(dstd::StringView(a)),
-                           dstd::String(dstd::StringView(b))},
-                          with_aggregation(1'000'000)));
+        auto ix = open_agg({a, b});
         dftu_utils_test::ok(ix.build());
         {
             const auto opened = dftu_utils_test::open_test_index(index_of(b));
@@ -403,17 +379,13 @@ TEST_SUITE("AggExtension") {
         dftu_utils_test::TestEnvironment env(10);
         const auto a = write_trace(env.dir(), "a", 30, 1000, true);
         const auto b = write_trace(env.dir(), "b", 20, 500'000, true);
-        const dstd::Vector<dstd::String> both = {
-            dstd::String(dstd::StringView(a)),
-            dstd::String(dstd::StringView(b))};
+        const dstd::Vector<dstd::String> both = {a, b};
         auto with_pct = with_aggregation(1'000'000);
         with_pct.aggregation.compute_percentiles = true;
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(Indexer::open(both, with_pct)).build());
+        build_agg(both, with_pct);
         plant_sentinel(a);
 
-        auto ix = dftu_utils_test::ok(
-            Indexer::open(both, with_aggregation(1'000'000)));
+        auto ix = open_agg(both);
         const auto status = dftu_utils_test::ok(ix.status());
         CHECK_FALSE(status.aggregation_needs_rebuild);
         CHECK(status.needs_work.empty());
@@ -439,7 +411,7 @@ TEST_SUITE("AggExtension") {
         CHECK(stored->compute_percentiles);
         CHECK(stored->params_hash == with_pct.aggregation.params_hash());
 
-        auto again = dftu_utils_test::ok(Indexer::open(both, with_pct));
+        auto again = open_agg(both, with_pct);
         CHECK(dftu_utils_test::ok(again.status()).needs_work.empty());
         CHECK(agg_entry(again, b)->current);
     }
@@ -447,15 +419,10 @@ TEST_SUITE("AggExtension") {
     TEST_CASE("a tier without percentiles is rebuilt for a request with them") {
         dftu_utils_test::TestEnvironment env(10);
         const auto gz = write_trace(env.dir(), "a", 50, 1000);
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                Indexer::open({dstd::String(dstd::StringView(gz))},
-                              with_aggregation(1'000'000)))
-                .build());
+        build_agg({gz});
         auto with_pct = with_aggregation(1'000'000);
         with_pct.aggregation.compute_percentiles = true;
-        auto ix = dftu_utils_test::ok(
-            Indexer::open({dstd::String(dstd::StringView(gz))}, with_pct));
+        auto ix = open_agg({gz}, with_pct);
         CHECK(dftu_utils_test::ok(ix.status()).aggregation_needs_rebuild);
     }
 }

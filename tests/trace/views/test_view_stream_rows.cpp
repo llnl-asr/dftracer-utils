@@ -146,6 +146,91 @@ dstd::String create_distinct_trace(TestEnvironment& env,
     return gz;
 }
 
+void check_run_metric_rows(
+    const dataframe::DataFrame& df,
+    dstd::Span<const dstd::Pair<dstd::String, dstd::String>> want) {
+    REQUIRE(df.num_rows() == static_cast<std::int64_t>(want.size()));
+    for (std::int64_t i = 0; i < df.num_rows(); ++i) {
+        CHECK(bstr(df, i, "args.run") ==
+              want[static_cast<std::size_t>(i)].first);
+        CHECK(bstr(df, i, "args.metric") ==
+              want[static_cast<std::size_t>(i)].second);
+    }
+}
+
+void check_name_and_args_x_schema(const dataframe::Schema& schema,
+                                  dataframe::TypeId args_x_type) {
+    REQUIRE(schema.fields.size() == 2);
+    CHECK(schema.fields[0].name == "name");
+    CHECK(schema.fields[1].name == "args.x");
+    CHECK(schema.fields[0].type.id == dataframe::TypeId::String);
+    CHECK(schema.fields[1].type.id == args_x_type);
+}
+
+struct DistinctTrace {
+    dstd::String gz;
+    dstd::String idx;
+
+    views::detail::scan::ScanPlan select(
+        dstd::Vector<dstd::String> columns) const {
+        return views::detail::scan::select(
+            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx)),
+            std::move(columns));
+    }
+};
+
+DistinctTrace make_distinct_trace(TestEnvironment& env) {
+    const dstd::String idx_dir = env.dir() + "/distinct.dftindex";
+    DistinctTrace d;
+    d.gz = create_distinct_trace(env, idx_dir);
+    d.idx = dstd::String(determine_index_path(d.gz, idx_dir));
+    return d;
+}
+
+views::detail::scan::ScanPlan mixed_args_scan(TestEnvironment& env) {
+    const dstd::String gz = create_mixed_arg_trace(env);
+    const dstd::String idx = dstd::String(determine_index_path(gz, ""));
+    return views::detail::scan::from_file(dstd::String(gz), dstd::String(idx));
+}
+
+// The chunk count and total rows of a stream of `v` in chunks of `chunk_rows`.
+dstd::Pair<std::size_t, std::int64_t> stream_counts(
+    const views::detail::scan::ScanPlan& v, std::size_t chunk_rows) {
+    return dftu_utils_test::ok(
+        dftracer::utils::default_runtime()
+            .submit(
+                [](views::detail::scan::ScanPlan vv, std::size_t rows_per)
+                    -> coro::CoroTask<dstd::Pair<std::size_t, std::int64_t>> {
+                    std::size_t n = 0;
+                    std::int64_t nrows = 0;
+                    auto gen = dftu_utils_test::ok_items(
+                        views::detail::scan::stream(vv, rows_per));
+                    while (true) {
+                        auto chunk = co_await gen.next();
+                        if (!chunk) break;
+                        ++n;
+                        nrows += chunk->num_rows();
+                    }
+                    co_return dstd::make_pair(n, nrows);
+                }(v, chunk_rows))
+            .get());
+}
+
+views::detail::scan::ScanPlan shared_plan() {
+    const auto& s = shared_trace();
+    return views::detail::scan::from_file(dstd::String(s.gz),
+                                          dstd::String(s.idx));
+}
+
+int column_index(const ViewSource& src, dstd::StringView name) {
+    const dstd::Vector<dstd::String> names = src.names();
+    int found = -1;
+    for (int i = 0; i < static_cast<int>(names.size()); ++i)
+        if (names[i] == name) found = i;
+    REQUIRE(found >= 0);
+    return found;
+}
+
 }  // namespace
 
 TEST_SUITE("trace scan - streaming row query") {
@@ -298,24 +383,7 @@ TEST_SUITE("trace scan - streaming row query") {
                                            dstd::String(s.idx)),
             {"cat", "name"});
 
-        auto [chunks, rows] = dftu_utils_test::ok(
-            dftracer::utils::default_runtime()
-                .submit([](views::detail::scan::ScanPlan vv)
-                            -> coro::CoroTask<
-                                dstd::Pair<std::size_t, std::int64_t>> {
-                    std::size_t n = 0;
-                    std::int64_t nrows = 0;
-                    auto gen = dftu_utils_test::ok_items(
-                        views::detail::scan::stream(vv, 10));
-                    while (true) {
-                        auto chunk = co_await gen.next();
-                        if (!chunk) break;
-                        ++n;
-                        nrows += chunk->num_rows();
-                    }
-                    co_return dstd::make_pair(n, nrows);
-                }(v))
-                .get());
+        auto [chunks, rows] = stream_counts(v, 10);
 
         dataframe::DataFrame via_collect =
             run(views::detail::scan::collect(v).collect());
@@ -336,24 +404,7 @@ TEST_SUITE("trace scan - streaming row query") {
                 "dur", /*descending=*/true),
             20);
 
-        auto [chunks, rows] = dftu_utils_test::ok(
-            dftracer::utils::default_runtime()
-                .submit([](views::detail::scan::ScanPlan vv)
-                            -> coro::CoroTask<
-                                dstd::Pair<std::size_t, std::int64_t>> {
-                    std::size_t n = 0;
-                    std::int64_t nrows = 0;
-                    auto gen = dftu_utils_test::ok_items(
-                        views::detail::scan::stream(vv, 5));
-                    while (true) {
-                        auto chunk = co_await gen.next();
-                        if (!chunk) break;
-                        ++n;
-                        nrows += chunk->num_rows();
-                    }
-                    co_return dstd::make_pair(n, nrows);
-                }(v))
-                .get());
+        auto [chunks, rows] = stream_counts(v, 5);
 
         dataframe::DataFrame via_collect =
             run(views::detail::scan::collect(v).collect());
@@ -399,13 +450,9 @@ TEST_SUITE("trace scan - streaming row query") {
 
     TEST_CASE("a ViewSource whose scan fails returns the error, not a throw") {
         TestEnvironment env(200);
-        dstd::String gz = create_mixed_arg_trace(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
         views::detail::scan::ScanPlan v = views::detail::scan::agg(
-            views::detail::scan::group_by(
-                views::detail::scan::from_file(dstd::String(gz),
-                                               dstd::String(idx)),
-                {GroupKey::name()}),
+            views::detail::scan::group_by(mixed_args_scan(env),
+                                          {GroupKey::name()}),
             {{AggOp::Count, "", "n"}});
         auto src = dstd::make_shared<ViewSource>(v);
 
@@ -419,16 +466,9 @@ TEST_SUITE("trace scan - streaming row query") {
     }
 
     TEST_CASE("ViewSource pushdown: col filter -> Query (Exact), matches") {
-        const auto& s = shared_trace();
-        views::detail::scan::ScanPlan v = views::detail::scan::from_file(
-            dstd::String(s.gz), dstd::String(s.idx));
+        const views::detail::scan::ScanPlan v = shared_plan();
         auto src = dstd::make_shared<ViewSource>(v);
-
-        const dstd::Vector<dstd::String> names = src->names();
-        int di = -1;
-        for (int i = 0; i < static_cast<int>(names.size()); ++i)
-            if (names[i] == "dur") di = i;
-        REQUIRE(di >= 0);
+        const int di = column_index(*src, "dur");
 
         // Direct scan(): the predicate is translatable and fully applied by the
         // trace scan, so it comes back Exact.
@@ -456,16 +496,9 @@ TEST_SUITE("trace scan - streaming row query") {
     }
 
     TEST_CASE("ViewSource pushdown: non-translatable filter falls back (No)") {
-        const auto& s = shared_trace();
-        views::detail::scan::ScanPlan v = views::detail::scan::from_file(
-            dstd::String(s.gz), dstd::String(s.idx));
+        const views::detail::scan::ScanPlan v = shared_plan();
         auto src = dstd::make_shared<ViewSource>(v);
-
-        const dstd::Vector<dstd::String> names = src->names();
-        int di = -1;
-        for (int i = 0; i < static_cast<int>(names.size()); ++i)
-            if (names[i] == "dur") di = i;
-        REQUIRE(di >= 0);
+        const int di = column_index(*src, "dur");
 
         // (dur + dur) > 50 is not a bare col-cmp-scalar, so it cannot be
         // translated to a Query; the engine applies it instead.
@@ -491,16 +524,9 @@ TEST_SUITE("trace scan - streaming row query") {
     }
 
     TEST_CASE("ViewSource pushdown: string predicates and is_in") {
-        const auto& s = shared_trace();  // 30 "read" + 20 "fwrite"
-        views::detail::scan::ScanPlan v = views::detail::scan::from_file(
-            dstd::String(s.gz), dstd::String(s.idx));
-        auto src = dstd::make_shared<ViewSource>(v);
+        auto src = dstd::make_shared<ViewSource>(shared_plan());
 
-        const dstd::Vector<dstd::String> names = src->names();
-        int ni = -1;
-        for (int i = 0; i < static_cast<int>(names.size()); ++i)
-            if (names[i] == "name") ni = i;
-        REQUIRE(ni >= 0);
+        const int ni = column_index(*src, "name");
 
         auto pushed_as = [&](const dataframe::Expr& pred) {
             dataframe::ScanRequest req;
@@ -519,44 +545,38 @@ TEST_SUITE("trace scan - streaming row query") {
         };
         using M = dstd::Map<dstd::String, std::int64_t>;
 
+        auto check_str = [&](dataframe::StrPredOp op, dstd::StringView lit,
+                             dataframe::Pushed want_push, const M& want_scan) {
+            dataframe::Expr pred =
+                dataframe::expr_str_pred(op, dataframe::col(ni), lit);
+            CHECK(pushed_as(pred) == want_push);
+            CHECK(scanned(pred) == want_scan);
+        };
+
         SUBCASE("like pushes exactly") {
-            dataframe::Expr pred = dataframe::expr_str_pred(
-                dataframe::StrPredOp::Like, dataframe::col(ni), "fw%");
-            CHECK(pushed_as(pred) == dataframe::Pushed::Exact);
-            CHECK(scanned(pred) == M{{"fwrite", 20}});
+            check_str(dataframe::StrPredOp::Like, "fw%",
+                      dataframe::Pushed::Exact, M{{"fwrite", 20}});
         }
         SUBCASE("starts_with and ends_with push as an escaped like") {
-            dataframe::Expr pre = dataframe::expr_str_pred(
-                dataframe::StrPredOp::StartsWith, dataframe::col(ni), "re");
-            CHECK(pushed_as(pre) == dataframe::Pushed::Exact);
-            CHECK(scanned(pre) == M{{"read", 30}});
-            dataframe::Expr suf = dataframe::expr_str_pred(
-                dataframe::StrPredOp::EndsWith, dataframe::col(ni), "ite");
-            CHECK(pushed_as(suf) == dataframe::Pushed::Exact);
-            CHECK(scanned(suf) == M{{"fwrite", 20}});
+            check_str(dataframe::StrPredOp::StartsWith, "re",
+                      dataframe::Pushed::Exact, M{{"read", 30}});
+            check_str(dataframe::StrPredOp::EndsWith, "ite",
+                      dataframe::Pushed::Exact, M{{"fwrite", 20}});
             // A wildcard in the literal is escaped, so it matches nothing here
             // rather than everything.
-            dataframe::Expr lit = dataframe::expr_str_pred(
-                dataframe::StrPredOp::StartsWith, dataframe::col(ni), "%");
-            CHECK(pushed_as(lit) == dataframe::Pushed::Exact);
-            CHECK(scanned(lit).empty());
+            check_str(dataframe::StrPredOp::StartsWith, "%",
+                      dataframe::Pushed::Exact, M{});
         }
         SUBCASE("contains pushes as a case-insensitive superset, Inexact") {
-            dataframe::Expr pred = dataframe::expr_str_pred(
-                dataframe::StrPredOp::Contains, dataframe::col(ni), "ea");
-            CHECK(pushed_as(pred) == dataframe::Pushed::Inexact);
-            CHECK(scanned(pred) == M{{"read", 30}});
+            check_str(dataframe::StrPredOp::Contains, "ea",
+                      dataframe::Pushed::Inexact, M{{"read", 30}});
             // The engine re-applies the case-sensitive form over the superset.
-            dataframe::Expr upper = dataframe::expr_str_pred(
-                dataframe::StrPredOp::Contains, dataframe::col(ni), "EA");
-            CHECK(pushed_as(upper) == dataframe::Pushed::Inexact);
-            CHECK(scanned(upper).empty());
+            check_str(dataframe::StrPredOp::Contains, "EA",
+                      dataframe::Pushed::Inexact, M{});
         }
         SUBCASE("regex stays with the engine") {
-            dataframe::Expr pred = dataframe::expr_str_pred(
-                dataframe::StrPredOp::Search, dataframe::col(ni), "^f");
-            CHECK(pushed_as(pred) == dataframe::Pushed::No);
-            CHECK(scanned(pred) == M{{"fwrite", 20}});
+            check_str(dataframe::StrPredOp::Search, "^f", dataframe::Pushed::No,
+                      M{{"fwrite", 20}});
         }
         SUBCASE("is_in pushes exactly") {
             dataframe::Expr pred = dataframe::expr_is_in(
@@ -571,18 +591,10 @@ TEST_SUITE("trace scan - streaming row query") {
     }
 
     TEST_CASE("ViewSource pushdown: AND/OR/NOT of col filters") {
-        const auto& s = shared_trace();
-        views::detail::scan::ScanPlan v = views::detail::scan::from_file(
-            dstd::String(s.gz), dstd::String(s.idx));
+        const views::detail::scan::ScanPlan v = shared_plan();
         auto src = dstd::make_shared<ViewSource>(v);
-
-        const dstd::Vector<dstd::String> names = src->names();
-        int di = -1, ti = -1;
-        for (int i = 0; i < static_cast<int>(names.size()); ++i) {
-            if (names[i] == "dur") di = i;
-            if (names[i] == "ts") ti = i;
-        }
-        REQUIRE(di >= 0);
+        const int di = column_index(*src, "dur");
+        const int ti = column_index(*src, "ts");
         REQUIRE(ti >= 0);
 
         dataframe::DataFrame all =
@@ -692,10 +704,7 @@ TEST_SUITE("trace scan - streaming row query") {
 
     TEST_CASE(
         "ViewSource pushdown: projection harvests only selected columns") {
-        const auto& s = shared_trace();
-        views::detail::scan::ScanPlan v = views::detail::scan::from_file(
-            dstd::String(s.gz), dstd::String(s.idx));
-        auto src = dstd::make_shared<ViewSource>(v);
+        auto src = dstd::make_shared<ViewSource>(shared_plan());
 
         dataframe::DataFrame proj = run(
             dataframe::LazyFrame::scan(src).select({"cat", "name"}).collect());
@@ -710,10 +719,7 @@ TEST_SUITE("trace scan - streaming row query") {
     }
 
     TEST_CASE("ViewSource head(10) early-stops the scan (cancellation)") {
-        const auto& s = shared_trace();  // 50 events
-        views::detail::scan::ScanPlan v = views::detail::scan::from_file(
-            dstd::String(s.gz), dstd::String(s.idx));
-        auto src = dstd::make_shared<ViewSource>(v);
+        auto src = dstd::make_shared<ViewSource>(shared_plan());
 
         dataframe::DataFrame h =
             run(dataframe::LazyFrame::scan(src).head(10).collect());
@@ -748,21 +754,14 @@ TEST_SUITE("trace scan - streaming row query") {
         "ViewSource schema() reports every column, marking a data-dependent "
         "args.* value Unknown") {
         TestEnvironment env(200);
-        dstd::String gz = create_mixed_arg_trace(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
         views::detail::scan::ScanPlan v = views::detail::scan::select(
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx)),
-            {"name", "args.x"});
+            mixed_args_scan(env), {"name", "args.x"});
         auto src = dstd::make_shared<ViewSource>(v);
 
         dataframe::Schema schema = src->schema();
-        REQUIRE(schema.fields.size() == 2);
-        CHECK(schema.fields[0].name == "name");
-        CHECK(schema.fields[1].name == "args.x");
         // A column whose type the scan infers per batch says so rather than
         // silencing the whole schema.
-        CHECK(schema.fields[0].type.id == dataframe::TypeId::String);
-        CHECK(schema.fields[1].type.id == dataframe::TypeId::Unknown);
+        check_name_and_args_x_schema(schema, dataframe::TypeId::Unknown);
 
         // schema() may report Unknown for a data-dependent column, but the
         // collected frame always resolves to a concrete type.
@@ -776,13 +775,9 @@ TEST_SUITE("trace scan - streaming row query") {
         "ViewSource schema() types match the buffered frame for an "
         "aggregated view") {
         TestEnvironment env(200);
-        dstd::String gz = create_mixed_arg_trace(env);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
         views::detail::scan::ScanPlan v = views::detail::scan::agg(
-            views::detail::scan::group_by(
-                views::detail::scan::from_file(dstd::String(gz),
-                                               dstd::String(idx)),
-                {GroupKey::name()}),
+            views::detail::scan::group_by(mixed_args_scan(env),
+                                          {GroupKey::name()}),
             {{AggOp::Count, "", "n"}});
         auto src = dstd::make_shared<ViewSource>(v);
 
@@ -850,24 +845,15 @@ TEST_SUITE("trace scan - streaming row query") {
         auto src = dstd::make_shared<ViewSource>(v);
 
         dataframe::Schema schema = src->schema();
-        REQUIRE(schema.fields.size() == 2);
-        CHECK(schema.fields[0].name == "name");
-        CHECK(schema.fields[1].name == "args.x");
-        CHECK(schema.fields[0].type.id == dataframe::TypeId::String);
         // The index harvested "x" as an integer column; schema() must report
         // that concretely instead of falling back to Unknown.
-        CHECK(schema.fields[1].type.id == dataframe::TypeId::Int64);
+        check_name_and_args_x_schema(schema, dataframe::TypeId::Int64);
     }
 
     TEST_CASE("ViewSource distinct pushdown is absorbed and matches the host") {
         TestEnvironment env(200);
-        const dstd::String idx_dir = env.dir() + "/distinct.dftindex";
-        dstd::String gz = create_distinct_trace(env, idx_dir);
-        dstd::String idx = dstd::String(determine_index_path(gz, idx_dir));
-
-        views::detail::scan::ScanPlan v = views::detail::scan::select(
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx)),
-            {"run", "metric"});
+        const DistinctTrace d = make_distinct_trace(env);
+        views::detail::scan::ScanPlan v = d.select({"run", "metric"});
         {
             const auto& plan = *v;
             auto vdef = ok(dftracer::utils::trace::views::detail::make_vdef(
@@ -897,22 +883,12 @@ TEST_SUITE("trace scan - streaming row query") {
 
         for (int round = 0; round < 3; ++round) {
             dataframe::DataFrame pushed = run(lf.unique().collect());
-            REQUIRE(pushed.num_rows() ==
-                    static_cast<std::int64_t>(want.size()));
-            for (std::int64_t i = 0; i < pushed.num_rows(); ++i) {
-                CHECK(bstr(pushed, i, "args.run") ==
-                      want[static_cast<std::size_t>(i)].first);
-                CHECK(bstr(pushed, i, "args.metric") ==
-                      want[static_cast<std::size_t>(i)].second);
-            }
+            check_run_metric_rows(pushed, want);
         }
 
         // A subset keys only that column and keeps the first row per key.
         dataframe::LazyFrame lf2 =
-            views::detail::scan::collect(views::detail::scan::select(
-                views::detail::scan::from_file(dstd::String(gz),
-                                               dstd::String(idx)),
-                {"run", "metric"}));
+            views::detail::scan::collect(d.select({"run", "metric"}));
         CHECK(lf2.unique({"args.run"}).explain().find("unique") ==
               dstd::String::npos);
         dataframe::DataFrame sub = run(lf2.unique({"args.run"}).collect());
@@ -921,23 +897,15 @@ TEST_SUITE("trace scan - streaming row query") {
         for (int i = 0; i < DISTINCT_EVENTS; ++i)
             if (seen_run.insert(distinct_run(i)).second)
                 want_sub.emplace_back(distinct_run(i), distinct_metric(i));
-        REQUIRE(sub.num_rows() == static_cast<std::int64_t>(want_sub.size()));
-        for (std::int64_t i = 0; i < sub.num_rows(); ++i) {
-            CHECK(bstr(sub, i, "args.run") ==
-                  want_sub[static_cast<std::size_t>(i)].first);
-            CHECK(bstr(sub, i, "args.metric") ==
-                  want_sub[static_cast<std::size_t>(i)].second);
-        }
+        check_run_metric_rows(sub, want_sub);
     }
 
     TEST_CASE("ViewSource refuses a distinct over a computed column") {
         TestEnvironment env(200);
-        const dstd::String idx_dir = env.dir() + "/distinct.dftindex";
-        dstd::String gz = create_distinct_trace(env, idx_dir);
-        dstd::String idx = dstd::String(determine_index_path(gz, idx_dir));
-        views::detail::scan::ScanPlan v = views::detail::scan::select(
-            views::detail::scan::from_file(dstd::String(gz), dstd::String(idx)),
-            {"io_cat"});
+        const DistinctTrace d = make_distinct_trace(env);
+        const dstd::String& gz = d.gz;
+        const dstd::String& idx = d.idx;
+        views::detail::scan::ScanPlan v = d.select({"io_cat"});
         dataframe::LazyFrame lf = views::detail::scan::collect(v);
         CHECK(lf.unique().explain().find("unique") != dstd::String::npos);
         // io_cat comes from the event name, which a scan key cannot read as

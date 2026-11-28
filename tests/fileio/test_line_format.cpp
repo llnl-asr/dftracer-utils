@@ -10,6 +10,7 @@
 #include <dftracer/utils/fileio/gzip_line_writer.h>
 #include <dftracer/utils/fileio/json_line_format.h>
 #include <doctest/doctest.h>
+#include <fileio/gunzip.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <zlib.h>
@@ -18,6 +19,7 @@
 #include <limits>
 
 using namespace dftracer::utils;
+using dftu_fileio_test::gunzip_all;
 using namespace dftracer::utils::fileio;
 
 namespace {
@@ -38,17 +40,6 @@ dstd::String fmt_rt(dstd::StringView f, const A&... a) {
     REQUIRE(v.holes == sizeof...(A));
     dstd::String out(line_format::max_line_bytes<E>(v, a...), '\0');
     out.resize(line_format::format_line<E>(v, out.data(), a...));
-    return out;
-}
-
-dstd::String gunzip_all(dstd::CStringView path) {
-    gzFile g = gzopen(path.c_str(), "rb");
-    REQUIRE(g != nullptr);
-    dstd::String out;
-    char b[4096];
-    int n;
-    while ((n = gzread(g, b, sizeof(b))) > 0) out.append(b, n);
-    gzclose(g);
     return out;
 }
 

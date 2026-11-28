@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
@@ -11,6 +12,7 @@
 #include <task_result.h>
 
 #include <cstdint>
+#include <functional>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
@@ -20,9 +22,7 @@ namespace {
 DataFrame make_df(std::int64_t n) {
     dstd::Vector<std::int64_t> a(static_cast<std::size_t>(n));
     for (std::int64_t i = 0; i < n; ++i) a[static_cast<std::size_t>(i)] = i;
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"a"});
-    df.columns.push_back(Series::flat_i64(a.data(), n));
+    DataFrame df = test_types::frame({"a"}, Series::flat_i64(a.data(), n));
     return df;
 }
 
@@ -67,6 +67,29 @@ DrainResult run_drain(dstd::Result<dstd::UniquePtr<Cursor>> opened,
             .get());
 }
 
+// Every morsel is Sequence-ordered, with a contiguous batch_index.
+void check_sequence(const DrainResult& r) {
+    REQUIRE(r.batch_indices.size() > 1);
+    for (std::size_t i = 0; i < r.orderings.size(); ++i)
+        CHECK(r.orderings[i] == Ordering::Sequence);
+    for (std::size_t i = 0; i < r.batch_indices.size(); ++i)
+        CHECK(r.batch_indices[i] == static_cast<std::int64_t>(i));
+}
+
+// Every morsel claims ByColumn ordering by column 0, in the direction given,
+// and its values hold to it: `in_order(previous, next)` is true for each pair.
+template <class InOrder>
+void check_by_column(const DrainResult& r, bool descending, InOrder in_order) {
+    for (std::size_t i = 0; i < r.orderings.size(); ++i) {
+        CHECK(r.orderings[i] == Ordering::ByColumn);
+        CHECK(r.ordered_columns[i] == 0);
+        CHECK(r.ordered_descendings[i] == descending);
+        for (std::size_t j = 1; j < r.ordered_column_values[i].size(); ++j)
+            CHECK(in_order(r.ordered_column_values[i][j - 1],
+                           r.ordered_column_values[i][j]));
+    }
+}
+
 }  // namespace
 
 TEST_CASE(
@@ -76,11 +99,7 @@ TEST_CASE(
     LazyFrame lf = LazyFrame::scan(source);
     DrainResult r = run_drain(lf.open_cursor(), 3);
 
-    REQUIRE(r.batch_indices.size() > 1);
-    for (std::size_t i = 0; i < r.orderings.size(); ++i)
-        CHECK(r.orderings[i] == Ordering::Sequence);
-    for (std::size_t i = 0; i < r.batch_indices.size(); ++i)
-        CHECK(r.batch_indices[i] == static_cast<std::int64_t>(i));
+    check_sequence(r);
     CHECK(r.total_rows == 10);
 }
 
@@ -95,11 +114,7 @@ TEST_CASE("select/with_column/fill_null preserve Sequence ordering") {
             .fill_null(0);
     DrainResult r = run_drain(lf.open_cursor(), 3);
 
-    REQUIRE(r.batch_indices.size() > 1);
-    for (std::size_t i = 0; i < r.orderings.size(); ++i)
-        CHECK(r.orderings[i] == Ordering::Sequence);
-    for (std::size_t i = 0; i < r.batch_indices.size(); ++i)
-        CHECK(r.batch_indices[i] == static_cast<std::int64_t>(i));
+    check_sequence(r);
 }
 
 TEST_CASE("sort_by claims ByColumn ordering by the sort key, and it holds") {
@@ -108,14 +123,7 @@ TEST_CASE("sort_by claims ByColumn ordering by the sort key, and it holds") {
     DrainResult r = run_drain(lf.open_cursor(), 1 << 20);
 
     REQUIRE(!r.orderings.empty());
-    for (std::size_t i = 0; i < r.orderings.size(); ++i) {
-        CHECK(r.orderings[i] == Ordering::ByColumn);
-        CHECK(r.ordered_columns[i] == 0);
-        CHECK(r.ordered_descendings[i] == true);
-        for (std::size_t j = 1; j < r.ordered_column_values[i].size(); ++j)
-            CHECK(r.ordered_column_values[i][j - 1] >=
-                  r.ordered_column_values[i][j]);
-    }
+    check_by_column(r, true, std::greater_equal<>());
 }
 
 TEST_CASE("filter downstream of sort_by still claims and holds the ordering") {
@@ -127,14 +135,7 @@ TEST_CASE("filter downstream of sort_by still claims and holds the ordering") {
     DrainResult r = run_drain(lf.open_cursor(), 1 << 20);
 
     REQUIRE(!r.orderings.empty());
-    for (std::size_t i = 0; i < r.orderings.size(); ++i) {
-        CHECK(r.orderings[i] == Ordering::ByColumn);
-        CHECK(r.ordered_columns[i] == 0);
-        CHECK(r.ordered_descendings[i] == false);
-        for (std::size_t j = 1; j < r.ordered_column_values[i].size(); ++j)
-            CHECK(r.ordered_column_values[i][j - 1] <=
-                  r.ordered_column_values[i][j]);
-    }
+    check_by_column(r, false, std::less_equal<>());
 }
 
 TEST_CASE("with_row_index claims ByColumn ordering by the new index column") {
@@ -143,14 +144,7 @@ TEST_CASE("with_row_index claims ByColumn ordering by the new index column") {
     DrainResult r = run_drain(lf.open_cursor(), 3);
 
     REQUIRE(!r.orderings.empty());
-    for (std::size_t i = 0; i < r.orderings.size(); ++i) {
-        CHECK(r.orderings[i] == Ordering::ByColumn);
-        CHECK(r.ordered_columns[i] == 0);
-        CHECK(r.ordered_descendings[i] == false);
-        for (std::size_t j = 1; j < r.ordered_column_values[i].size(); ++j)
-            CHECK(r.ordered_column_values[i][j - 1] <
-                  r.ordered_column_values[i][j]);
-    }
+    check_by_column(r, false, std::less<>());
 }
 
 TEST_CASE(

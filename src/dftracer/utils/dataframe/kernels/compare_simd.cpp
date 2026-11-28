@@ -12,6 +12,9 @@
 #define HWY_TARGET_INCLUDE "dftracer/utils/dataframe/kernels/compare_simd.cpp"
 #include <hwy/foreach_target.h>  // must precede highway.h
 #include <hwy/highway.h>
+// clang-format off
+#include <dftracer/utils/dataframe/internal/simd_loops-inl.h>
+// clang-format on
 
 HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
@@ -65,24 +68,12 @@ template <class T>
 void compare_bits(const T* p, std::int64_t n, T r, std::int32_t op,
                   std::uint8_t* out) {
     const hwy::HWY_NAMESPACE::ScalableTag<T> d;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
     const auto vr = hwy::HWY_NAMESPACE::Set(d, r);
-    const std::uint64_t lane_mask =
-        lanes >= 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << lanes) - 1);
-    std::int64_t i = 0;
-    for (; i + 64 <= n; i += 64) {
-        std::uint64_t bits = 0;
-        for (std::size_t c = 0; c < 64; c += lanes) {
-            const auto v = hwy::HWY_NAMESPACE::LoadU(
-                d, p + i + static_cast<std::int64_t>(c));
-            const auto m = compare_mask(d, v, vr, op);
-            std::uint64_t cb = 0;
-            hwy::HWY_NAMESPACE::StoreMaskBits(
-                d, m, reinterpret_cast<std::uint8_t*>(&cb));
-            bits |= (cb & lane_mask) << c;
-        }
-        std::memcpy(out + (i >> 3), &bits, 8);
-    }
+    std::int64_t i =
+        pack_mask_blocks(d, n, out, [&](std::int64_t row) HWY_ATTR {
+            return compare_mask(d, hwy::HWY_NAMESPACE::LoadU(d, p + row), vr,
+                                op);
+        });
     for (; i < n; ++i)
         if (compare_scalar(p[i], r, op))
             out[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
@@ -141,25 +132,12 @@ void PackFlags(dftracer::utils::dstd::Span<const char> flags,
     const std::int64_t n = static_cast<std::int64_t>(flags.size());
     const std::uint8_t* f = reinterpret_cast<const std::uint8_t*>(flags.data());
     const hwy::HWY_NAMESPACE::ScalableTag<std::uint8_t> d;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
     const auto zero = hwy::HWY_NAMESPACE::Zero(d);
-    const std::uint64_t lane_mask =
-        lanes >= 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << lanes) - 1);
-    std::int64_t i = 0;
-    for (; i + 64 <= n; i += 64) {
-        std::uint64_t bits = 0;
-        for (std::size_t c = 0; c < 64; c += lanes) {
-            const auto m = hwy::HWY_NAMESPACE::Ne(
-                hwy::HWY_NAMESPACE::LoadU(d,
-                                          f + i + static_cast<std::int64_t>(c)),
-                zero);
-            std::uint64_t cb = 0;
-            hwy::HWY_NAMESPACE::StoreMaskBits(
-                d, m, reinterpret_cast<std::uint8_t*>(&cb));
-            bits |= (cb & lane_mask) << c;
-        }
-        std::memcpy(out + (i >> 3), &bits, 8);
-    }
+    std::int64_t i =
+        pack_mask_blocks(d, n, out, [&](std::int64_t row) HWY_ATTR {
+            return hwy::HWY_NAMESPACE::Ne(hwy::HWY_NAMESPACE::LoadU(d, f + row),
+                                          zero);
+        });
     for (; i < n; ++i)
         if (f[i]) out[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
 }
@@ -232,28 +210,17 @@ std::int32_t SortedU8(const void* p, std::int64_t n, std::int32_t desc) {
 void is_in_f64(const double* p, std::int64_t n, const double* needles, int nn,
                std::uint8_t* out) {
     const hwy::HWY_NAMESPACE::ScalableTag<double> d;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-    const std::uint64_t lane_mask =
-        lanes >= 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << lanes) - 1);
-    std::int64_t i = 0;
-    for (; i + 64 <= n; i += 64) {
-        std::uint64_t bits = 0;
-        for (std::size_t c = 0; c < 64; c += lanes) {
-            const auto v = hwy::HWY_NAMESPACE::LoadU(
-                d, p + i + static_cast<std::int64_t>(c));
+    std::int64_t i =
+        pack_mask_blocks(d, n, out, [&](std::int64_t row) HWY_ATTR {
+            const auto v = hwy::HWY_NAMESPACE::LoadU(d, p + row);
             auto m = hwy::HWY_NAMESPACE::Eq(
                 v, hwy::HWY_NAMESPACE::Set(d, needles[0]));
             for (int k = 1; k < nn; ++k)
                 m = hwy::HWY_NAMESPACE::Or(
                     m, hwy::HWY_NAMESPACE::Eq(
                            v, hwy::HWY_NAMESPACE::Set(d, needles[k])));
-            std::uint64_t cb = 0;
-            hwy::HWY_NAMESPACE::StoreMaskBits(
-                d, m, reinterpret_cast<std::uint8_t*>(&cb));
-            bits |= (cb & lane_mask) << c;
-        }
-        std::memcpy(out + (i >> 3), &bits, 8);
-    }
+            return m;
+        });
     for (; i < n; ++i) {
         for (int k = 0; k < nn; ++k)
             if (p[i] == needles[k]) {

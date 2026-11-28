@@ -7,7 +7,7 @@
 // Cast a typed C-API callback to the generic PyCFunction slot in PyMethodDef,
 // routing through void(*)() so -Wcast-function-type stays quiet. Replaces the
 // private CPython _PyCFunction_CAST, which is not defined on every toolchain.
-#define DFTU_PYCFUNCTION(f) \
-    (reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(f)))
+#define DFTRACER_UTILS_PYCFUNCTION(...) \
+    (reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(__VA_ARGS__)))
 
 #endif  // DFTRACER_UTILS_PYTHON_CORE_METHOD_H

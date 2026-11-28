@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/ints_series.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
@@ -22,17 +23,6 @@
 using namespace dftracer::utils;
 
 namespace {
-
-dataframe::Series ints(dstd::Vector<std::int64_t> v,
-                       dstd::Vector<std::uint8_t> valid = {}) {
-    dstd::Vector<std::uint8_t> bits((v.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < v.size(); ++i)
-        if (valid.empty() || valid[i])
-            bits[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
-    return dataframe::Series::flat_i64(v.data(),
-                                       static_cast<std::int64_t>(v.size()),
-                                       valid.empty() ? nullptr : bits.data());
-}
 
 dstd::Vector<dataframe::ColumnReader> views(
     std::initializer_list<const dataframe::Series*> s) {

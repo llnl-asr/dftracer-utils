@@ -8,6 +8,7 @@
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -33,19 +34,9 @@ using namespace dftracer::utils;
 
 namespace {
 
-constexpr std::uint64_t LONG_NS = 20'000'000'000ull;
-
-comm::CallOpts within(std::uint64_t ns) {
-    comm::CallOpts opts;
-    opts.deadline_ns = dftu_comm_test::deadline_after(ns);
-    return opts;
-}
-
-comm::Communicator start(std::uint32_t ranks, coro::Executor& executor) {
-    auto started = comm::Communicator::start_local(ranks, executor);
-    REQUIRE(started.has_value());
-    return std::move(*started);
-}
+using dftu_comm_test::LONG_NS;
+using dftu_comm_test::make_communicator;
+using dftu_comm_test::within;
 
 /// The counters of one kind of call of one group, zero when none was made.
 comm::CallStats row(dstd::Span<const comm::CallStats> rows, std::uint64_t group,
@@ -98,12 +89,48 @@ dstd::Vector<dstd::String> trace_files(
     return found;
 }
 
+/// Makes @p call on both groups, as two ranks make one call, and waits for
+/// both.
+template <class Call>
+void both_ranks(comm::Group& first, comm::Group& second, Call call) {
+    auto a = call(first);
+    auto b = call(second);
+    CHECK(a.wait().has_value());
+    CHECK(b.wait().has_value());
+}
+
+/// Three barriers of both ranks, then @p gathers gathers of @p value.
+void run_collectives(comm::Group& first, comm::Group& second,
+                     std::uint64_t value, int gathers) {
+    for (int round = 0; round < 3; ++round) {
+        INFO("barrier round " << round);
+        both_ranks(first, second,
+                   [](comm::Group& group) { return group.barrier(); });
+    }
+    const dstd::Span<const std::uint64_t> mine(&value, 1);
+    for (int round = 0; round < gathers; ++round) {
+        INFO("gather round " << round);
+        both_ranks(first, second, [mine](comm::Group& group) {
+            return group.all_gather(mine);
+        });
+    }
+}
+
+/// What a finished call of one kind counts; an unset byte count is not
+/// checked.
+struct RowCheck {
+    dstd::StringView kind;
+    std::uint64_t calls;
+    dstd::Optional<std::uint64_t> sent;
+    dstd::Optional<std::uint64_t> received;
+};
+
 }  // namespace
 
 TEST_SUITE("comm observation") {
     TEST_CASE("a deadline names the group, the call, the age and who arrived") {
         Runtime rt(4);
-        comm::Communicator communicator = start(3, *rt.executor());
+        comm::Communicator communicator = make_communicator(3, *rt.executor());
         comm::Group group = communicator.world(0);
         const std::uint64_t value = 7;
         auto op = group.all_gather(dstd::Span<const std::uint64_t>(&value, 1),
@@ -123,7 +150,7 @@ TEST_SUITE("comm observation") {
 
     TEST_CASE("pending shows a parked call and nothing once it ended") {
         Runtime rt(4);
-        comm::Communicator communicator = start(3, *rt.executor());
+        comm::Communicator communicator = make_communicator(3, *rt.executor());
         comm::Group first = communicator.world(0);
         comm::Group second = communicator.world(1);
         comm::Group third = communicator.world(2);
@@ -151,31 +178,17 @@ TEST_SUITE("comm observation") {
 
     TEST_CASE("the counters of a scripted run are exact") {
         Runtime rt(4);
-        comm::Communicator communicator = start(2, *rt.executor());
+        comm::Communicator communicator = make_communicator(2, *rt.executor());
         comm::Group first = communicator.world(0);
         comm::Group second = communicator.world(1);
         const std::uint64_t world = first.id();
         const std::uint64_t value = 5;
-        const dstd::Span<const std::uint64_t> mine(&value, 1);
 
-        for (int round = 0; round < 3; ++round) {
-            auto a = first.barrier();
-            auto b = second.barrier();
-            CHECK(a.wait().has_value());
-            CHECK(b.wait().has_value());
-        }
-        for (int round = 0; round < 2; ++round) {
-            auto a = first.all_gather(mine);
-            auto b = second.all_gather(mine);
-            CHECK(a.wait().has_value());
-            CHECK(b.wait().has_value());
-        }
-        {
-            auto a = first.all_reduce(value, comm::ReduceOp::Sum);
-            auto b = second.all_reduce(value, comm::ReduceOp::Sum);
-            CHECK(a.wait().has_value());
-            CHECK(b.wait().has_value());
-        }
+        run_collectives(first, second, value, 2);
+        INFO("after the barriers and gathers: all_reduce");
+        both_ranks(first, second, [value](comm::Group& group) {
+            return group.all_reduce(value, comm::ReduceOp::Sum);
+        });
 
         auto sender = first.channel<std::uint32_t>("counted");
         auto receiver = second.channel<std::uint32_t>("counted");
@@ -200,37 +213,21 @@ TEST_SUITE("comm observation") {
         CHECK(first.unexpose(*ref).wait().has_value());
 
         const auto rows = communicator.stats();
-        const comm::CallStats barrier = row(rows, world, "barrier");
-        CHECK(barrier.started == 6);
-        CHECK(barrier.ok == 6);
-        CHECK(barrier.failed == 0);
-        CHECK(barrier.bytes_sent == 0);
-        const comm::CallStats gather = row(rows, world, "all_gather");
-        CHECK(gather.started == 4);
-        CHECK(gather.ok == 4);
-        CHECK(gather.bytes_sent == 32);
-        CHECK(gather.bytes_received == 64);
-        const comm::CallStats reduce = row(rows, world, "all_reduce");
-        CHECK(reduce.started == 2);
-        CHECK(reduce.ok == 2);
-        CHECK(reduce.bytes_sent == 16);
-        CHECK(reduce.bytes_received == 16);
-        const comm::CallStats sends = row(rows, world, "channel_send");
-        CHECK(sends.started == 5);
-        CHECK(sends.ok == 5);
-        CHECK(sends.bytes_sent == 20);
-        const comm::CallStats receives = row(rows, world, "channel_recv");
-        CHECK(receives.started == 5);
-        CHECK(receives.ok == 5);
-        CHECK(receives.bytes_received == 20);
-        const comm::CallStats pull = row(rows, world, "pull");
-        CHECK(pull.started == 1);
-        CHECK(pull.ok == 1);
-        CHECK(pull.bytes_received == 100);
-        const comm::CallStats push = row(rows, world, "push");
-        CHECK(push.started == 1);
-        CHECK(push.ok == 1);
-        CHECK(push.bytes_sent == 40);
+        const RowCheck expected[] = {
+            {"barrier", 6, 0, {}},       {"all_gather", 4, 32, 64},
+            {"all_reduce", 2, 16, 16},   {"channel_send", 5, 20, {}},
+            {"channel_recv", 5, {}, 20}, {"pull", 1, {}, 100},
+            {"push", 1, 40, {}},
+        };
+        for (const RowCheck& want : expected) {
+            INFO(dstd::String(want.kind));
+            const comm::CallStats found = row(rows, world, want.kind);
+            CHECK(found.started == want.calls);
+            CHECK(found.ok == want.calls);
+            if (want.sent) CHECK(found.bytes_sent == *want.sent);
+            if (want.received) CHECK(found.bytes_received == *want.received);
+        }
+        CHECK(row(rows, world, "barrier").failed == 0);
 
         // A cancel and a deadline end a call as cancelled and as failed, and a
         // group nothing names any more is counted in the row of group 0.
@@ -273,21 +270,11 @@ TEST_SUITE("comm observation") {
                  dir.str().c_str(), 1);
         {
             Runtime rt(4);
-            comm::Communicator communicator = start(2, *rt.executor());
+            comm::Communicator communicator =
+                make_communicator(2, *rt.executor());
             comm::Group first = communicator.world(0);
             comm::Group second = communicator.world(1);
-            const std::uint64_t value = 5;
-            const dstd::Span<const std::uint64_t> mine(&value, 1);
-            for (int round = 0; round < 3; ++round) {
-                auto a = first.barrier();
-                auto b = second.barrier();
-                CHECK(a.wait().has_value());
-                CHECK(b.wait().has_value());
-            }
-            auto a = first.all_gather(mine);
-            auto b = second.all_gather(mine);
-            CHECK(a.wait().has_value());
-            CHECK(b.wait().has_value());
+            run_collectives(first, second, 5, 1);
         }
         ::unsetenv(common::constants::comm_settings::COMM_TRACE_ENV);
 
@@ -324,7 +311,8 @@ TEST_SUITE("comm observation") {
         // Off by default: no variable, no file.
         {
             Runtime rt(2);
-            comm::Communicator communicator = start(2, *rt.executor());
+            comm::Communicator communicator =
+                make_communicator(2, *rt.executor());
             comm::Group first = communicator.world(0);
             comm::Group second = communicator.world(1);
             auto a = first.barrier();
@@ -346,7 +334,8 @@ TEST_SUITE("comm observation") {
                  dir.str().c_str(), 1);
         for (int which = 0; which < 2; ++which) {
             Runtime rt(4);
-            comm::Communicator communicator = start(2, *rt.executor());
+            comm::Communicator communicator =
+                make_communicator(2, *rt.executor());
             comm::Group first = communicator.world(0);
             comm::Group second = communicator.world(1);
             for (int round = 0; round < 2 + which; ++round) {
@@ -371,7 +360,8 @@ TEST_SUITE("comm observation") {
         constexpr std::uint32_t RANKS = 4;
         constexpr int ROUNDS = 3000;
         Runtime rt(4);
-        comm::Communicator communicator = start(RANKS, *rt.executor());
+        comm::Communicator communicator =
+            make_communicator(RANKS, *rt.executor());
         const std::uint64_t world = communicator.world(0).id();
         std::atomic<int> failures{0};
         std::vector<std::thread> threads;

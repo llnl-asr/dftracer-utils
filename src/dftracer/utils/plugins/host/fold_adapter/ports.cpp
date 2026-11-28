@@ -45,6 +45,14 @@ PortNames::Entry* named(::dftu_ctx* ctx, PluginFold& fold,
     return *entry;
 }
 
+// The hub check and the name lookup of a call that takes a port name.
+PortNames::Entry* hub_entry(::dftu_ctx* ctx, PluginFold& fold,
+                            dstd::StringView what, dstd::StringView name,
+                            dftu_status* failed) {
+    if (hub_of(ctx, fold, what, failed) == nullptr) return nullptr;
+    return named(ctx, fold, name, failed);
+}
+
 std::uint64_t host_port_key(void*, const char* cap_id) {
     return cap_id ? dstd::hash::fnv1a_hash(cap_id) : 0;
 }
@@ -111,15 +119,7 @@ dftu_status host_channel_open(::dftu_ctx* ctx, void* h,
         return host_fail(ctx, DFTU_E_INVALID,
                          "channel_open: NULL descriptor, name or out");
     }
-    if (!plugin_struct_size_ok(
-            PluginStruct::ChannelDesc, desc->struct_size,
-            static_cast<std::uint32_t>(sizeof(::dftu_channel_desc)))) {
-        return host_fail(
-            ctx, DFTU_E_INVALID,
-            dstd::fmt<"channel_open: struct_size {} is not {}">(
-                desc->struct_size,
-                static_cast<std::uint32_t>(sizeof(::dftu_channel_desc))));
-    }
+    if (const dftu_status st = check_channel_desc(ctx, desc); st < 0) return st;
     PluginFold& fold = fold_of(h);
     dftu_status failed = DFTU_OK;
     PortHub* hub = hub_of(ctx, fold, "channel_open", &failed);
@@ -265,10 +265,8 @@ dftu_status host_latest_set(::dftu_ctx* ctx, void* h, const char* name,
     }
     PluginFold& fold = fold_of(h);
     dftu_status failed = DFTU_OK;
-    if (hub_of(ctx, fold, "latest_set", &failed) == nullptr) return failed;
-    PortNames::Entry* entry = named(
-        ctx, fold,
-        name != nullptr ? dstd::StringView(name) : dstd::StringView(), &failed);
+    PortNames::Entry* entry =
+        hub_entry(ctx, fold, "latest_set", view_of(name), &failed);
     if (entry == nullptr) return failed;
     *out_generation = fold.port_names()->latest(entry)->set(data, len);
     return DFTU_OK;
@@ -287,10 +285,8 @@ dftu_status host_latest_get(::dftu_ctx* ctx, void* h, const char* name,
     }
     PluginFold& fold = fold_of(h);
     dftu_status failed = DFTU_OK;
-    if (hub_of(ctx, fold, "latest_get", &failed) == nullptr) return failed;
-    PortNames::Entry* entry = named(
-        ctx, fold,
-        name != nullptr ? dstd::StringView(name) : dstd::StringView(), &failed);
+    PortNames::Entry* entry =
+        hub_entry(ctx, fold, "latest_get", view_of(name), &failed);
     if (entry == nullptr) return failed;
     *out_status = fold.port_names()->latest(entry)->get(buf, cap, out_len,
                                                         out_generation);
@@ -303,6 +299,34 @@ dftu_status undeclared_phase(::dftu_ctx* ctx, const PortNames::Entry* entry,
         ctx, DFTU_E_NOT_FOUND,
         dstd::fmt<"phase result '{}' generation {} was not declared">(
             entry->full, generation));
+}
+
+// The entry of a phase result the plugin declared in its factory.
+PortNames::Entry* phase_entry(::dftu_ctx* ctx, PluginFold& fold,
+                              dstd::StringView what, dstd::StringView name,
+                              std::uint64_t generation, dftu_status* failed) {
+    PortNames::Entry* entry = hub_entry(ctx, fold, what, name, failed);
+    if (entry != nullptr && entry->phase == nullptr) {
+        *failed = undeclared_phase(ctx, entry, generation);
+        return nullptr;
+    }
+    return entry;
+}
+
+// Runs `call(phase)` on the declared phase result `name` and gives the port
+// status it returns.
+template <class Call>
+dftu_status phase_call(::dftu_ctx* ctx, PluginFold& fold, dstd::StringView what,
+                       dstd::StringView name, std::uint64_t generation,
+                       ::dftu_port_status* out_status, Call call) {
+    dftu_status failed = DFTU_OK;
+    PortNames::Entry* entry =
+        phase_entry(ctx, fold, what, name, generation, &failed);
+    if (entry == nullptr) return failed;
+    auto result = call(*entry->phase);
+    if (!result) return host_fail(ctx, result.error());
+    *out_status = *result;
+    return DFTU_OK;
 }
 
 dftu_status host_phase_declare(::dftu_ctx* ctx, void*, const char*,
@@ -322,33 +346,20 @@ dftu_status host_phase_contribute(::dftu_ctx* ctx, void* h, const char* name,
         return host_fail(ctx, DFTU_E_INVALID,
                          "phase_contribute: NULL out_status or data");
     }
-    PluginFold& fold = fold_of(h);
-    dftu_status failed = DFTU_OK;
-    if (hub_of(ctx, fold, "phase_contribute", &failed) == nullptr)
-        return failed;
-    PortNames::Entry* entry = named(
-        ctx, fold,
-        name != nullptr ? dstd::StringView(name) : dstd::StringView(), &failed);
-    if (entry == nullptr) return failed;
-    if (entry->phase == nullptr)
-        return undeclared_phase(ctx, entry, generation);
-    auto merged = entry->phase->contribute(generation, op, type, data, len);
-    if (!merged) return host_fail(ctx, merged.error());
-    *out_status = *merged;
-    return DFTU_OK;
+    return phase_call(ctx, fold_of(h), "phase_contribute", view_of(name),
+                      generation, out_status, [&](PortPhase& phase) {
+                          return phase.contribute(generation, op, type, data,
+                                                  len);
+                      });
 }
 
 dftu_status host_phase_seal(::dftu_ctx* ctx, void* h, const char* name,
                             std::uint64_t generation) {
     PluginFold& fold = fold_of(h);
     dftu_status failed = DFTU_OK;
-    if (hub_of(ctx, fold, "phase_seal", &failed) == nullptr) return failed;
-    PortNames::Entry* entry = named(
-        ctx, fold,
-        name != nullptr ? dstd::StringView(name) : dstd::StringView(), &failed);
+    PortNames::Entry* entry = phase_entry(ctx, fold, "phase_seal",
+                                          view_of(name), generation, &failed);
     if (entry == nullptr) return failed;
-    if (entry->phase == nullptr)
-        return undeclared_phase(ctx, entry, generation);
     auto sealed = entry->phase->seal(generation);
     if (!sealed) return host_fail(ctx, sealed.error());
     return DFTU_OK;
@@ -363,19 +374,10 @@ dftu_status host_phase_result(::dftu_ctx* ctx, void* h, const char* name,
         return host_fail(ctx, DFTU_E_INVALID,
                          "phase_result: NULL out_len, out_status or buf");
     }
-    PluginFold& fold = fold_of(h);
-    dftu_status failed = DFTU_OK;
-    if (hub_of(ctx, fold, "phase_result", &failed) == nullptr) return failed;
-    PortNames::Entry* entry = named(
-        ctx, fold,
-        name != nullptr ? dstd::StringView(name) : dstd::StringView(), &failed);
-    if (entry == nullptr) return failed;
-    if (entry->phase == nullptr)
-        return undeclared_phase(ctx, entry, generation);
-    auto got = entry->phase->result(generation, buf, cap, out_len);
-    if (!got) return host_fail(ctx, got.error());
-    *out_status = *got;
-    return DFTU_OK;
+    return phase_call(ctx, fold_of(h), "phase_result", view_of(name),
+                      generation, out_status, [&](PortPhase& phase) {
+                          return phase.result(generation, buf, cap, out_len);
+                      });
 }
 
 dftu_status host_phase_seed(::dftu_ctx* ctx, void*, const char*, std::uint64_t,

@@ -98,22 +98,7 @@ dftu_plugin make_count_plugin(CountState* st) {
 dstd::String make_homog_trace(dftu_utils_test::TestEnvironment& env,
                               dstd::CStringView tag, dstd::StringView name,
                               dstd::StringView cat, int n) {
-    // Own subdir per trace: the index root is keyed off the parent directory,
-    // so same-dir traces would share (and clobber) one index.
-    dstd::String dir = env.dir() + "/" + tag.c_str();
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    dstd::String pfw = dir + "/trace.pfw";
-    dstd::String ofs;
-    for (int i = 0; i < n; ++i)
-        dstd::fmt_append<
-            "{\"ph\":1,\"name\":\"{}\",\"cat\":\"{}\",\"pid\":1,\"tid\":1,"
-            "\"ts\":{},\"dur\":{}{}\n">(ofs, name, cat, (1000 + i * 100),
-                                        (10 + i), R"(,"args":{}})");
-    dstd::fs::write_file(dstd::PathView(pfw), ofs).discard();
-    dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
-    return gz;
+    return test_plugin_common::write_events_trace(env, tag, n, name, cat);
 }
 
 ExportStats run_host(dstd::Vector<dftu_plugin*> plugins,
@@ -132,6 +117,58 @@ ExportStats run_host(dstd::Vector<dftu_plugin*> plugins,
     rt.shutdown();
     return stats;
 }
+
+// A branch that attaches `set` and keeps the stats of its scan.
+auto attach_branch(plugins::host::Plugins& set, ExportStats& scan) {
+    return [&](trace::views::ViewSession& s) {
+        trace::views::Deferred<plugins::host::PluginRun> h = set.attach(s);
+        return dstd::Function<void(const ExportStats&)>(
+            [&scan, h](const ExportStats& stats) mutable {
+                h.get();
+                scan = stats;
+            });
+    };
+}
+
+// The trace of make_homog_trace, indexed.
+ViewFile homog_file(dftu_utils_test::TestEnvironment& env,
+                    dstd::CStringView tag, dstd::StringView name,
+                    dstd::StringView cat, int n) {
+    return test_plugin_common::index_trace(
+        make_homog_trace(env, tag, name, cat, n));
+}
+
+// Homogeneous trace files of `n` events each, indexed, in a fresh environment.
+struct HomogFiles {
+    dftu_utils_test::TestEnvironment env{0};
+    int n;
+    dstd::Vector<ViewFile> files;
+
+    explicit HomogFiles(int count) : n(count) { REQUIRE(env.is_valid()); }
+
+    void add(dstd::CStringView tag, dstd::StringView name,
+             dstd::StringView cat) {
+        files.push_back(homog_file(env, tag, name, cat, n));
+    }
+};
+
+// One count plugin filtering by `query`, injected into a set that attach()
+// can feed, over a View of `files`.
+struct AttachedPlugin {
+    CountState st;
+    dftu_plugin plugin;
+    dstd::Result<plugins::host::Plugins> set;
+    View base;
+    ExportStats scan{};
+
+    AttachedPlugin(dstd::CStringView query, dstd::Vector<ViewFile> files)
+        : st{query.c_str()},
+          plugin(make_count_plugin(&st)),
+          set(plugins::host::build_injected_plugins({&plugin})),
+          base(View::from_files(std::move(files))) {
+        REQUIRE(set.has_value());
+    }
+};
 
 }  // namespace
 
@@ -194,14 +231,11 @@ TEST_SUITE("PluginPlannerScan") {
     // must prune the POSIX file (fewer events scanned) while every plugin's
     // filtered count stays identical to an unpruned run.
     TEST_CASE("union prune skips unwanted files without changing results") {
-        dftu_utils_test::TestEnvironment env(0);
-        REQUIRE(env.is_valid());
         const int N = 40;
-        ViewFile stdio = test_plugin_common::index_trace(
-            make_homog_trace(env, "stdio", "fwrite", "STDIO", N));
-        ViewFile posix = test_plugin_common::index_trace(
-            make_homog_trace(env, "posix", "read", "POSIX", N));
-        dstd::Vector<ViewFile> files{stdio, posix};
+        HomogFiles homog(N);
+        homog.add("stdio", "fwrite", "STDIO");
+        homog.add("posix", "read", "POSIX");
+        const dstd::Vector<ViewFile>& files = homog.files;
 
         const char* stdio_q = R"(cat == "STDIO")";
 
@@ -234,16 +268,12 @@ TEST_SUITE("PluginPlannerScan") {
     // and filters afterwards returns exactly the same rows. Only the chunk
     // counter distinguishes them, so the prune is asserted on that.
     TEST_CASE("the prune skips index chunks, not just rows") {
-        dftu_utils_test::TestEnvironment env(0);
-        REQUIRE(env.is_valid());
         const int N = 200;
-        dstd::Vector<ViewFile> files{
-            test_plugin_common::index_trace(
-                make_homog_trace(env, "s1", "fwrite", "STDIO", N)),
-            test_plugin_common::index_trace(
-                make_homog_trace(env, "p1", "read", "POSIX", N)),
-            test_plugin_common::index_trace(
-                make_homog_trace(env, "p2", "write", "POSIX", N))};
+        HomogFiles homog(N);
+        homog.add("s1", "fwrite", "STDIO");
+        homog.add("p1", "read", "POSIX");
+        homog.add("p2", "write", "POSIX");
+        const dstd::Vector<ViewFile>& files = homog.files;
 
         CountState keeps_stdio{R"(cat == "STDIO")"};
         dftu_plugin a = make_count_plugin(&keeps_stdio);
@@ -285,8 +315,8 @@ TEST_SUITE("PluginAttachHandle") {
         fresh_process::announce_abort();
         dftu_utils_test::TestEnvironment env(0);
         REQUIRE(env.is_valid());
-        dstd::Vector<ViewFile> files{test_plugin_common::index_trace(
-            make_homog_trace(env, "early", "read", "POSIX", 5))};
+        dstd::Vector<ViewFile> files{
+            homog_file(env, "early", "read", "POSIX", 5)};
         CountState st{nullptr};
         dftu_plugin p = make_count_plugin(&st);
         auto set = plugins::host::build_injected_plugins({&p});
@@ -314,50 +344,26 @@ TEST_SUITE("PluginAttachHandle") {
     TEST_CASE(
         "attach on a sole plugin branch resolves without narrowing the "
         "shared scan") {
-        dftu_utils_test::TestEnvironment env(0);
-        REQUIRE(env.is_valid());
         const int N = 200;
-        dstd::Vector<ViewFile> files{
-            test_plugin_common::index_trace(
-                make_homog_trace(env, "solo1", "fwrite", "STDIO", N)),
-            test_plugin_common::index_trace(
-                make_homog_trace(env, "solo2", "read", "POSIX", N)),
-            test_plugin_common::index_trace(
-                make_homog_trace(env, "solo3", "write", "POSIX", N))};
+        HomogFiles homog(N);
+        homog.add("solo1", "fwrite", "STDIO");
+        homog.add("solo2", "read", "POSIX");
+        homog.add("solo3", "write", "POSIX");
+        AttachedPlugin a(R"(cat == "STDIO")", std::move(homog.files));
 
-        CountState st{R"(cat == "STDIO")"};
-        dftu_plugin p = make_count_plugin(&st);
-        auto set = plugins::host::build_injected_plugins({&p});
-        REQUIRE(set.has_value());
+        auto plugin_branch = attach_branch(*a.set, a.scan);
+        dftracer::utils::dataframe::LazyFrame plan =
+            a.base.branch(plugin_branch);
 
-        View base = View::from_files(files);
-        ExportStats scan{};
-        auto plugin_branch = [&](trace::views::ViewSession& s) {
-            trace::views::Deferred<plugins::host::PluginRun> h = set->attach(s);
-            return dstd::Function<void(const ExportStats&)>(
-                [&, h](const ExportStats& stats) mutable {
-                    h.get();
-                    scan = stats;
-                });
-        };
-        dftracer::utils::dataframe::LazyFrame plan = base.branch(plugin_branch);
+        test_plugin_common::collect_on_runtime(plan, "plugin-attach-solo");
 
-        Runtime rt(4);
-        auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-            dftu_utils_test::ok(co_await plan.collect());
-            co_return;
-        });
-        dftu_utils_test::ok(
-            rt.submit(std::move(task), "plugin-attach-solo").wait());
-        rt.shutdown();
-
-        CHECK(st.total.load() == N);  // the plugin's own filter still applies
+        CHECK(a.st.total.load() == N);  // the plugin's own filter still applies
         // Sole branch, so execute() applies the narrowing attach() offered and
         // the index skips whole chunks. Read it from the branch's own
         // ExportStats: PluginRun::stats is not populated on the attach path,
         // so asserting through the handle would pass whether or not the
         // prune ran.
-        CHECK(scan.chunks_skipped > 0);
+        CHECK(a.scan.chunks_skipped > 0);
     }
 
     // The regression that matters: a plugin with a narrow plan_duql must not
@@ -365,35 +371,19 @@ TEST_SUITE("PluginAttachHandle") {
     TEST_CASE(
         "attach co-scanning with a collect branch never narrows the "
         "shared scan") {
-        dftu_utils_test::TestEnvironment env(0);
-        REQUIRE(env.is_valid());
         const int N = 50;
-        dstd::Vector<ViewFile> files{
-            test_plugin_common::index_trace(
-                make_homog_trace(env, "mix1", "fwrite", "STDIO", N)),
-            test_plugin_common::index_trace(
-                make_homog_trace(env, "mix2", "read", "POSIX", N))};
+        HomogFiles homog(N);
+        homog.add("mix1", "fwrite", "STDIO");
+        homog.add("mix2", "read", "POSIX");
+        // the plugin only wants STDIO
+        AttachedPlugin a(R"(cat == "STDIO")", std::move(homog.files));
 
-        CountState st{R"(cat == "STDIO")"};  // the plugin only wants STDIO
-        dftu_plugin p = make_count_plugin(&st);
-        auto set = plugins::host::build_injected_plugins({&p});
-        REQUIRE(set.has_value());
-
-        View base = View::from_files(files);
-        ExportStats scan{};
-        auto plugin_branch = [&](trace::views::ViewSession& s) {
-            trace::views::Deferred<plugins::host::PluginRun> h = set->attach(s);
-            return dstd::Function<void(const ExportStats&)>(
-                [&, h](const ExportStats& stats) mutable {
-                    h.get();
-                    scan = stats;
-                });
-        };
+        auto plugin_branch = attach_branch(*a.set, a.scan);
         dftracer::utils::dataframe::LazyFrame plugin_plan =
-            base.branch(plugin_branch);
+            a.base.branch(plugin_branch);
         dftracer::utils::dataframe::LazyResult<
             dftracer::utils::dataframe::DataFrame>
-            all_plan = base.branch<dftracer::utils::dataframe::DataFrame>(
+            all_plan = a.base.branch<dftracer::utils::dataframe::DataFrame>(
                 [](trace::views::ViewSession& s) {
                     return s.collect({},
                                      {{trace::views::AggOp::Count, "", "n"}});
@@ -411,11 +401,11 @@ TEST_SUITE("PluginAttachHandle") {
             rt.submit(std::move(task), "plugin-attach-coscan").wait());
         rt.shutdown();
 
-        CHECK(st.total.load() == N);  // plugin's own filter is unaffected
+        CHECK(a.st.total.load() == N);  // plugin's own filter is unaffected
         // The collect branch joined, so execute() drops the narrowing attach()
         // offered: nothing is skipped, and the branch sees both files. Had the
         // prune applied, it would have missed the POSIX file entirely.
-        CHECK(scan.chunks_skipped == 0);
+        CHECK(a.scan.chunks_skipped == 0);
         REQUIRE(all.num_rows() == 1);
         CHECK(col_sum(all, "n") == 2 * N);
     }

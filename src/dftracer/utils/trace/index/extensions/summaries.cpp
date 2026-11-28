@@ -303,21 +303,6 @@ bool ZonemapBuilder::finish_granule(ExtensionOut& out) {
     return !out.over;
 }
 
-void BloomBuilder::add_i64(dstd::Span<const std::int64_t> values) {
-    for (const auto v : values)
-        filter_.add_hashed(dstd::hash::value_hash_int64(v));
-}
-
-void BloomBuilder::add_u64(dstd::Span<const std::uint64_t> values) {
-    for (const auto v : values)
-        filter_.add_hashed(dstd::hash::value_hash_uint64(v));
-}
-
-void BloomBuilder::add_f64(dstd::Span<const double> values) {
-    for (const auto v : values)
-        filter_.add_hashed(dstd::hash::value_hash_double(v));
-}
-
 void BloomBuilder::add_str(dstd::Span<const dstd::StringView> values) {
     for (const auto v : values) filter_.add(v);
 }
@@ -338,13 +323,13 @@ bool BloomBuilder::finish_granule(ExtensionOut& out) { return write(out); }
 bool BloomBuilder::finish_file(ExtensionOut& out) { return write(out); }
 
 CountsBuilder::CountsBuilder(const CountsBuilder& other)
-    : SummaryBuilder(other),
+    : GranuleOnlyBuilder(other),
       counts_(other.counts_),
       observed_(other.observed_),
       cap_(other.cap_) {}
 
 CountsBuilder::CountsBuilder(CountsBuilder&& other) noexcept
-    : SummaryBuilder(other),
+    : GranuleOnlyBuilder(other),
       counts_(std::move(other.counts_)),
       observed_(other.observed_),
       cap_(other.cap_) {
@@ -502,20 +487,6 @@ CountsBuilder::Map CountsBuilder::decompress(const std::uint8_t* data,
     return deserialize(decompressed.data(), res->out_bytes);
 }
 
-void PostingsBuilder::add_i64(dstd::Span<const std::int64_t> values) {
-    for (const auto v : values) hashes_.insert(dstd::hash::value_hash_int64(v));
-}
-
-void PostingsBuilder::add_u64(dstd::Span<const std::uint64_t> values) {
-    for (const auto v : values)
-        hashes_.insert(dstd::hash::value_hash_uint64(v));
-}
-
-void PostingsBuilder::add_f64(dstd::Span<const double> values) {
-    for (const auto v : values)
-        hashes_.insert(dstd::hash::value_hash_double(v));
-}
-
 void PostingsBuilder::add_str(dstd::Span<const dstd::StringView> values) {
     for (const auto v : values)
         hashes_.insert(dstd::hash::value_hash_string(v));
@@ -648,28 +619,35 @@ dstd::UniquePtr<PostingsQuery> PostingsSummary::compile_postings(
     return dstd::make_unique<PostingsQuery>(std::move(hashes));
 }
 
+namespace {
+
+template <class Query>
+dstd::Result<dstd::UniquePtr<ExtensionQuery>> as_extension_query(
+    dstd::UniquePtr<Query> q) {
+    dstd::UniquePtr<ExtensionQuery> out = std::move(q);
+    return out;
+}
+
+}  // namespace
+
 dstd::Result<dstd::UniquePtr<ExtensionQuery>> ZonemapSummary::compile(
     const ExtensionLeaf& leaf, TypeId) const {
-    dstd::UniquePtr<ExtensionQuery> q = compile_zone(leaf);
-    return q;
+    return as_extension_query(compile_zone(leaf));
 }
 
 dstd::Result<dstd::UniquePtr<ExtensionQuery>> BloomSummary::compile(
     const ExtensionLeaf& leaf, TypeId type) const {
-    dstd::UniquePtr<ExtensionQuery> q = compile_bloom(leaf, type);
-    return q;
+    return as_extension_query(compile_bloom(leaf, type));
 }
 
 dstd::Result<dstd::UniquePtr<ExtensionQuery>> CountsSummary::compile(
     const ExtensionLeaf& leaf, TypeId) const {
-    dstd::UniquePtr<ExtensionQuery> q = compile_counts(leaf);
-    return q;
+    return as_extension_query(compile_counts(leaf));
 }
 
 dstd::Result<dstd::UniquePtr<ExtensionQuery>> PostingsSummary::compile(
     const ExtensionLeaf& leaf, TypeId type) const {
-    dstd::UniquePtr<ExtensionQuery> q = compile_postings(leaf, type);
-    return q;
+    return as_extension_query(compile_postings(leaf, type));
 }
 
 }  // namespace dftracer::utils::trace::index::extensions

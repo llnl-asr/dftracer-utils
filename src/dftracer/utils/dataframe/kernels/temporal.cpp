@@ -68,18 +68,29 @@ std::int64_t value_at(const dftu_series& v, std::int64_t i, bool days) {
 }
 
 dftu_series* alloc_i64_like(const dftu_series* v) {
-    auto* out = new dftu_series();
-    out->type = TypeId::Int64;
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
-    out->null_count = v->null_count;
-    out->validity = v->validity;
-    out->data = new_buffer(buffer_bytes(TypeId::Int64, v->length));
-    return out;
+    return new_flat_like(*v, TypeId::Int64,
+                         buffer_bytes(TypeId::Int64, v->length));
 }
 
 bool valid_row(const dftu_series& v, std::int64_t i) {
     return !v.validity.block() || ((v.validity.data()[i >> 3] >> (i & 7)) & 1);
+}
+
+// Sets po[i] for every row of `v`: 0 for a null row, else what `row(i, po[i])`
+// gives. False when `row` refuses a row.
+template <class Out, class Row>
+bool fill_rows(const dftu_series& v, Out* po, Row row) {
+    const bool has_nulls = static_cast<bool>(v.validity.block());
+    for (std::int64_t i = 0; i < v.length; ++i) {
+        const bool valid =
+            !has_nulls || ((v.validity.data()[i >> 3] >> (i & 7)) & 1);
+        if (!valid) {
+            po[i] = 0;
+            continue;
+        }
+        if (!row(i, po[i])) return false;
+    }
+    return true;
 }
 
 void out_of_range() {
@@ -460,13 +471,9 @@ dftu_series* dftu_series_dt_round(const dftu_series* in, std::int64_t every,
         dftu_series_free(v);
         return nullptr;
     }
-    auto* out = new dftu_series();
+    auto* out =
+        new_flat_like(*v, v->type, buffer_bytes(TypeId::Int64, v->length));
     adopt_type_from(*out, *v);
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
-    out->null_count = v->null_count;
-    out->validity = v->validity;
-    out->data = new_buffer(buffer_bytes(TypeId::Int64, v->length));
     const auto* pi = reinterpret_cast<const std::int64_t*>(v->data.data());
     auto* po = reinterpret_cast<std::int64_t*>(writable(out->data));
     const auto round_tick = [&](std::int64_t t) {
@@ -545,36 +552,30 @@ dftu_series* dftu_series_dt_as_unit(const dftu_series* in, std::int32_t unit,
     const TimeUnit to = static_cast<TimeUnit>(unit);
     const std::int64_t per_from = unit_per_second(from);
     const std::int64_t per_to = unit_per_second(to);
-    auto* out = new dftu_series();
+    auto* out =
+        new_flat_like(*v, v->type, buffer_bytes(TypeId::Int64, v->length));
     adopt_type_from(*out, *v);
     out->set_time_unit(to);
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
-    out->null_count = v->null_count;
-    out->validity = v->validity;
-    out->data = new_buffer(buffer_bytes(TypeId::Int64, v->length));
     const auto* pi = reinterpret_cast<const std::int64_t*>(v->data.data());
     auto* po = reinterpret_cast<std::int64_t*>(writable(out->data));
     const bool up = per_to > per_from;
     const std::int64_t ratio = up ? per_to / per_from : per_from / per_to;
     const std::int64_t hi = std::numeric_limits<std::int64_t>::max() / ratio;
     const std::int64_t lo = std::numeric_limits<std::int64_t>::min() / ratio;
-    const bool has_nulls = static_cast<bool>(v->validity.block());
-    for (std::int64_t i = 0; i < v->length; ++i) {
-        const bool valid =
-            !has_nulls || ((v->validity.data()[i >> 3] >> (i & 7)) & 1);
-        if (!valid) {
-            po[i] = 0;
-        } else if (!up) {
-            po[i] = truncate ? pi[i] / ratio
-                             : dftracer::utils::common::floor_div(pi[i], ratio);
-        } else if (pi[i] > hi || pi[i] < lo) {
-            dftu_series_free(v);
-            dftu_series_free(out);
-            return nullptr;
-        } else {
-            po[i] = pi[i] * ratio;
+    const bool filled = fill_rows(*v, po, [&](std::int64_t i, std::int64_t& r) {
+        if (!up) {
+            r = truncate ? pi[i] / ratio
+                         : dftracer::utils::common::floor_div(pi[i], ratio);
+            return true;
         }
+        if (pi[i] > hi || pi[i] < lo) return false;
+        r = pi[i] * ratio;
+        return true;
+    });
+    if (!filled) {
+        dftu_series_free(v);
+        dftu_series_free(out);
+        return nullptr;
     }
     dftu_series_free(v);
     return out;
@@ -600,39 +601,28 @@ dftu_series* dftu_series_dt_date(const dftu_series* in) {
         86400;
     dstd::Optional<tz::OffsetCursor> cursor;
     if (zone) cursor.emplace(*zone, per_day / 86400);
-    auto* out = new dftu_series();
-    out->type = TypeId::Date32;
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
-    out->null_count = v->null_count;
-    out->validity = v->validity;
-    out->data = new_buffer(buffer_bytes(TypeId::Date32, v->length));
+    auto* out = new_flat_like(*v, TypeId::Date32,
+                              buffer_bytes(TypeId::Date32, v->length));
     const auto* pi = reinterpret_cast<const std::int64_t*>(v->data.data());
     auto* po = reinterpret_cast<std::int32_t*>(writable(out->data));
-    const bool has_nulls = static_cast<bool>(v->validity.block());
-    for (std::int64_t i = 0; i < v->length; ++i) {
-        const bool valid =
-            !has_nulls || ((v->validity.data()[i >> 3] >> (i & 7)) & 1);
-        if (!valid) {
-            po[i] = 0;
-            continue;
-        }
+    const bool filled = fill_rows(*v, po, [&](std::int64_t i, std::int32_t& r) {
         std::int64_t instant = pi[i];
         if (zone && !cursor->local(instant, &instant)) {
             out_of_range();
-            dftu_series_free(v);
-            dftu_series_free(out);
-            return nullptr;
+            return false;
         }
         const std::int64_t day =
             dftracer::utils::common::floor_div(instant, per_day);
         if (day < std::numeric_limits<std::int32_t>::min() ||
-            day > std::numeric_limits<std::int32_t>::max()) {
-            dftu_series_free(v);
-            dftu_series_free(out);
-            return nullptr;
-        }
-        po[i] = static_cast<std::int32_t>(day);
+            day > std::numeric_limits<std::int32_t>::max())
+            return false;
+        r = static_cast<std::int32_t>(day);
+        return true;
+    });
+    if (!filled) {
+        dftu_series_free(v);
+        dftu_series_free(out);
+        return nullptr;
     }
     dftu_series_free(v);
     return out;
@@ -664,14 +654,9 @@ dftu_series* dftu_series_dt_time(const dftu_series* in) {
         return dftracer::utils::common::floor_mod(t, per_day);
     };
     const bool narrow = unit == TimeUnit::Second || unit == TimeUnit::Milli;
-    auto* out = new dftu_series();
-    out->type = narrow ? TypeId::Time32 : TypeId::Time64;
+    const TypeId type = narrow ? TypeId::Time32 : TypeId::Time64;
+    auto* out = new_flat_like(*v, type, buffer_bytes(type, v->length));
     out->set_time_unit(unit);
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
-    out->null_count = v->null_count;
-    out->validity = v->validity;
-    out->data = new_buffer(buffer_bytes(out->type, v->length));
     const auto* pi = reinterpret_cast<const std::int64_t*>(v->data.data());
     const bool has_nulls = static_cast<bool>(v->validity.block());
     auto valid_at = [&](std::int64_t i) {

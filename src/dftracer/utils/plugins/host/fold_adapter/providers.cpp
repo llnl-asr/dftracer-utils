@@ -13,12 +13,7 @@ namespace {
 // providers.
 dftu_status host_providers_register(::dftu_ctx* ctx, void*, const char* name,
                                     const ::dftu_source_vt*, void*) {
-    return host_fail(
-        ctx, DFTU_E_UNSUPPORTED,
-        dstd::fmt<"provider '{}' refused: register from the plugin factory, "
-                  "which runs before the scan; the scan-time host does not "
-                  "register providers">(
-            dstd::StringView(name ? name : "(null)")));
+    return refuse_scan_time_register(ctx, "provider", view_of(name));
 }
 
 const ::dftu_svc_providers g_providers = {sizeof(::dftu_svc_providers),
@@ -31,21 +26,10 @@ dftu_status detail::register_plugin_provider(
     const ::dftu_source_vt* vt, void* self,
     dstd::SharedPtr<PluginLibrary> library,
     dstd::SharedPtr<PluginMemory> memory) {
-    if (!name_in_plugin_namespace(name, plugin)) {
-        return host_fail(
-            ctx, DFTU_E_INVALID,
-            dstd::fmt<"provider '{}' refused: a provider name must be '{}' or "
-                      "'{}.<name>'; the bare and 'dftu.' namespaces belong to "
-                      "the host">(name, plugin, plugin));
-    }
-    auto registered = register_provider_vtable(
-        name, vt, self, std::move(library), std::move(memory));
-    if (!registered) {
-        return host_fail(ctx, common::to_status(registered.error().condition()),
-                         dstd::fmt<"provider '{}' refused: {}">(
-                             name, registered.error().message()));
-    }
-    return DFTU_OK;
+    return register_in_plugin_namespace(ctx, "provider", plugin, name, [&] {
+        return register_provider_vtable(name, vt, self, std::move(library),
+                                        std::move(memory));
+    });
 }
 
 const void* detail::providers_ext_vtable() { return &g_providers; }

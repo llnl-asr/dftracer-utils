@@ -10,6 +10,7 @@
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/fs/fs_probes.h>
 #include <dftracer/utils/runtime/fs/local_stat.h>
+#include <dftracer/utils/runtime/fs/on_io.h>
 #include <dftracer/utils/runtime/io/ops.h>
 
 #include <atomic>
@@ -64,28 +65,6 @@ dstd::Expected<dstd::fs::FileStat, dstd::Error> stat_and_keep(
     auto found = dstd::fs::stat(path);
     if (found) keep_input(path, *found);
     return found;
-}
-
-template <typename Fn>
-struct IoCall {
-    Fn* fn;
-    dstd::Optional<std::invoke_result_t<Fn&>> result;
-
-    static ssize_t run(void* context) noexcept {
-        auto* call = static_cast<IoCall*>(context);
-        call->result.emplace((*call->fn)());
-        return 0;
-    }
-};
-
-// A call with no I/O thread free stays queued and holds no worker.
-template <typename Fn>
-coro::CoroTask<std::invoke_result_t<Fn&>> on_io(Fn fn) {
-    IoCall<Fn> call{&fn, dstd::nullopt};
-    runtime::io::IoAwaitable op =
-        runtime::io::call(&IoCall<Fn>::run, static_cast<void*>(&call));
-    co_await op;
-    co_return std::move(*call.result);
 }
 
 dstd::Expected<dstd::Vector<Entry>, dstd::Error> list_sync(
@@ -187,7 +166,7 @@ class LocalFileSystem final : public FileSystem {
         co_return found;
 #else
         auto fn = [local]() noexcept { return stat_and_keep(local); };
-        auto call = on_io(fn);
+        auto call = detail::on_io(fn);
         co_return co_await std::move(call);
 #endif
     }
@@ -196,7 +175,7 @@ class LocalFileSystem final : public FileSystem {
         dstd::PathView path) override {
         const dstd::PathView local = local_path(path);
         auto fn = [local]() noexcept { return list_sync(local); };
-        auto call = on_io(fn);
+        auto call = detail::on_io(fn);
         co_return co_await std::move(call);
     }
 
@@ -213,7 +192,7 @@ class LocalFileSystem final : public FileSystem {
             }
             return true;
         };
-        auto call = on_io(fn);
+        auto call = detail::on_io(fn);
         co_await std::move(call);
     }
 };

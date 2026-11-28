@@ -296,59 +296,66 @@ constexpr std::uint64_t DYN_LIGHT_PRESENT = std::uint64_t{1} << 31;
 constexpr std::uint64_t DYN_LIGHT_ID = DYN_LIGHT_PRESENT - 1;
 constexpr std::uint8_t DYN_LIGHT_PRESENT_BIT = 31;
 
-inline bool dyn_stat_before(const DynCell& c, std::uint32_t id) {
-    return c.id < id;
-}
-
-inline bool dyn_sketch_before(const DynSketchCell& c, std::uint32_t id) {
+template <class Cell>
+inline bool dyn_cell_before(const Cell& c, std::uint32_t id) {
     return c.id < id;
 }
 
 /// The cell of `cells` (sorted by id) for `id`, adding a zero cell in place
 /// when the group has not seen that name yet.
-inline FieldStat& dyn_cell_of(dstd::Vector<DynCell>& cells, std::uint32_t id) {
+template <class Cell>
+inline Cell& dyn_slot_of(dstd::Vector<Cell>& cells, std::uint32_t id) {
     // A call's dyn inputs come in the same order in every row, so the id
     // usually extends the vector.
     if (cells.empty() || cells.back().id < id) {
         cells.emplace_back();
         cells.back().id = id;
-        return cells.back().stat;
+        return cells.back();
     }
-    auto it = std::lower_bound(cells.begin(), cells.end(), id, dyn_stat_before);
-    if (it != cells.end() && it->id == id) return it->stat;
-    it = cells.insert(it, DynCell{});
+    auto it =
+        std::lower_bound(cells.begin(), cells.end(), id, dyn_cell_before<Cell>);
+    if (it != cells.end() && it->id == id) return *it;
+    it = cells.insert(it, Cell{});
     it->id = id;
-    return it->stat;
+    return *it;
+}
+
+template <class Cell>
+inline const Cell* dyn_slot_find(dstd::Span<const Cell> cells,
+                                 std::uint32_t id) {
+    const auto it =
+        std::lower_bound(cells.begin(), cells.end(), id, dyn_cell_before<Cell>);
+    return it != cells.end() && it->id == id ? &*it : nullptr;
+}
+
+inline FieldStat& dyn_cell_of(dstd::Vector<DynCell>& cells, std::uint32_t id) {
+    return dyn_slot_of(cells, id).stat;
 }
 
 inline DDSketch& dyn_sketch_cell_of(dstd::Vector<DynSketchCell>& cells,
                                     std::uint32_t id) {
-    if (cells.empty() || cells.back().id < id) {
-        cells.emplace_back();
-        cells.back().id = id;
-        return cells.back().sketch;
-    }
-    auto it =
-        std::lower_bound(cells.begin(), cells.end(), id, dyn_sketch_before);
-    if (it != cells.end() && it->id == id) return it->sketch;
-    it = cells.insert(it, DynSketchCell{});
-    it->id = id;
-    return it->sketch;
+    return dyn_slot_of(cells, id).sketch;
 }
 
 /// The stat of `id` in `cells`, or null when the group has not seen the name.
 inline const FieldStat* dyn_find_cell(dstd::Span<const DynCell> cells,
                                       std::uint32_t id) {
-    const auto it =
-        std::lower_bound(cells.begin(), cells.end(), id, dyn_stat_before);
-    return it != cells.end() && it->id == id ? &it->stat : nullptr;
+    const DynCell* c = dyn_slot_find(cells, id);
+    return c ? &c->stat : nullptr;
 }
 
 inline const DDSketch* dyn_find_sketch(dstd::Span<const DynSketchCell> cells,
                                        std::uint32_t id) {
-    const auto it =
-        std::lower_bound(cells.begin(), cells.end(), id, dyn_sketch_before);
-    return it != cells.end() && it->id == id ? &it->sketch : nullptr;
+    const DynSketchCell* c = dyn_slot_find(cells, id);
+    return c ? &c->sketch : nullptr;
+}
+
+/// The first slot in [0, n) for which `match(slot)` holds, or -1.
+template <class Match>
+inline int find_slot(std::size_t n, Match&& match) {
+    for (std::size_t k = 0; k < n; ++k)
+        if (match(k)) return static_cast<int>(k);
+    return -1;
 }
 
 // Groups fold by distinct value column, not by spec: sum(dur), mean(dur) and
@@ -918,25 +925,25 @@ class AggState : public dstd::HeapObject {
         return lo * dyn_light_stride;
     }
 
-    /// The net wrap of `id`'s sum in group `g`, 0 when it never overflowed.
-    std::int64_t dyn_light_carry_of(std::int64_t g, std::uint32_t id) const {
-        const dstd::Vector<dstd::Pair<std::uint32_t, std::int64_t>>& c =
-            dyn_light[static_cast<std::size_t>(g)].carry;
-        const auto it = std::lower_bound(
+    template <class Carry>
+    static auto dyn_light_carry_find(Carry& c, std::uint32_t id) {
+        return std::lower_bound(
             c.begin(), c.end(), id,
             [](const dstd::Pair<std::uint32_t, std::int64_t>& p,
                std::uint32_t v) { return p.first < v; });
+    }
+
+    /// The net wrap of `id`'s sum in group `g`, 0 when it never overflowed.
+    std::int64_t dyn_light_carry_of(std::int64_t g, std::uint32_t id) const {
+        const auto& c = dyn_light[static_cast<std::size_t>(g)].carry;
+        const auto it = dyn_light_carry_find(c, id);
         return it != c.end() && it->first == id ? it->second : 0;
     }
 
     void dyn_light_carry_add(std::int64_t g, std::uint32_t id,
                              std::int64_t wrap) {
-        dstd::Vector<dstd::Pair<std::uint32_t, std::int64_t>>& c =
-            dyn_light[static_cast<std::size_t>(g)].carry;
-        const auto it = std::lower_bound(
-            c.begin(), c.end(), id,
-            [](const dstd::Pair<std::uint32_t, std::int64_t>& p,
-               std::uint32_t v) { return p.first < v; });
+        auto& c = dyn_light[static_cast<std::size_t>(g)].carry;
+        const auto it = dyn_light_carry_find(c, id);
         if (it != c.end() && it->first == id)
             it->second += wrap;
         else
@@ -946,12 +953,8 @@ class AggState : public dstd::HeapObject {
     /// Set `id`'s wrap in group `g`, dropping the entry at zero.
     void dyn_light_carry_set(std::int64_t g, std::uint32_t id,
                              std::int64_t wrap) {
-        dstd::Vector<dstd::Pair<std::uint32_t, std::int64_t>>& c =
-            dyn_light[static_cast<std::size_t>(g)].carry;
-        const auto it = std::lower_bound(
-            c.begin(), c.end(), id,
-            [](const dstd::Pair<std::uint32_t, std::int64_t>& p,
-               std::uint32_t v) { return p.first < v; });
+        auto& c = dyn_light[static_cast<std::size_t>(g)].carry;
+        const auto it = dyn_light_carry_find(c, id);
         if (it != c.end() && it->first == id) {
             if (wrap == 0)
                 c.erase(it);
@@ -1180,12 +1183,9 @@ class AggState : public dstd::HeapObject {
             if (sp.op != AggOp::ArgMax && sp.op != AggOp::ArgMin) continue;
             const ArgDir dir =
                 sp.op == AggOp::ArgMax ? ArgDir::Max : ArgDir::Min;
-            int slot = -1;
-            for (std::size_t k = 0; k < n_arg; ++k)
-                if (arg_by_col[k] == sp.by_col && arg_dir[k] == dir) {
-                    slot = static_cast<int>(k);
-                    break;
-                }
+            int slot = find_slot(n_arg, [&](std::size_t k) {
+                return arg_by_col[k] == sp.by_col && arg_dir[k] == dir;
+            });
             if (slot < 0) {
                 slot = static_cast<int>(n_arg++);
                 arg_by_col.push_back(sp.by_col);
@@ -1235,12 +1235,9 @@ class AggState : public dstd::HeapObject {
         n_bitor = 0;
         for (std::size_t s = 0; s < specs.size(); ++s) {
             if (specs[s].op != AggOp::BitOr) continue;
-            int slot = -1;
-            for (std::size_t k = 0; k < n_bitor; ++k)
-                if (bitor_val_col[k] == specs[s].value_col) {
-                    slot = static_cast<int>(k);
-                    break;
-                }
+            int slot = find_slot(n_bitor, [&](std::size_t k) {
+                return bitor_val_col[k] == specs[s].value_col;
+            });
             if (slot < 0) {
                 slot = static_cast<int>(n_bitor++);
                 bitor_val_col.push_back(specs[s].value_col);
@@ -1254,12 +1251,9 @@ class AggState : public dstd::HeapObject {
         n_prod = 0;
         for (std::size_t s = 0; s < specs.size(); ++s) {
             if (specs[s].op != AggOp::Prod) continue;
-            int slot = -1;
-            for (std::size_t k = 0; k < n_prod; ++k)
-                if (prod_val_col[k] == specs[s].value_col) {
-                    slot = static_cast<int>(k);
-                    break;
-                }
+            int slot = find_slot(n_prod, [&](std::size_t k) {
+                return prod_val_col[k] == specs[s].value_col;
+            });
             if (slot < 0) {
                 slot = static_cast<int>(n_prod++);
                 prod_val_col.push_back(specs[s].value_col);
@@ -1284,12 +1278,9 @@ class AggState : public dstd::HeapObject {
                 init_error = dstd::fmt<
                     "group_by: the quantile interpolation of '{}' is "
                     "unknown">(specs[s].out);
-            int slot = -1;
-            for (std::size_t k = 0; k < n_qv; ++k)
-                if (qv_val_col[k] == specs[s].value_col) {
-                    slot = static_cast<int>(k);
-                    break;
-                }
+            int slot = find_slot(n_qv, [&](std::size_t k) {
+                return qv_val_col[k] == specs[s].value_col;
+            });
             if (slot < 0) {
                 slot = static_cast<int>(n_qv++);
                 qv_val_col.push_back(specs[s].value_col);
@@ -1303,12 +1294,9 @@ class AggState : public dstd::HeapObject {
         n_msk = 0;
         for (std::size_t s = 0; s < specs.size(); ++s) {
             if (specs[s].op != AggOp::SketchQuantile) continue;
-            int slot = -1;
-            for (std::size_t k = 0; k < n_msk; ++k)
-                if (msk_val_col[k] == specs[s].value_col) {
-                    slot = static_cast<int>(k);
-                    break;
-                }
+            int slot = find_slot(n_msk, [&](std::size_t k) {
+                return msk_val_col[k] == specs[s].value_col;
+            });
             if (slot < 0) {
                 slot = static_cast<int>(n_msk++);
                 msk_val_col.push_back(specs[s].value_col);
@@ -1329,12 +1317,9 @@ class AggState : public dstd::HeapObject {
             const std::size_t k = agg_param_k(
                 sp.param, sp.op == AggOp::Distinct ? AGG_DISTINCT_DEFAULT_K
                                                    : AGG_LIST_DEFAULT_K);
-            int slot = -1;
-            for (std::size_t j = 0; j < n_kmv; ++j)
-                if (kmv_val_col[j] == sp.value_col && kmv_k[j] == k) {
-                    slot = static_cast<int>(j);
-                    break;
-                }
+            int slot = find_slot(n_kmv, [&](std::size_t j) {
+                return kmv_val_col[j] == sp.value_col && kmv_k[j] == k;
+            });
             if (slot < 0) {
                 slot = static_cast<int>(n_kmv++);
                 kmv_val_col.push_back(sp.value_col);
@@ -1362,14 +1347,11 @@ class AggState : public dstd::HeapObject {
                 sp.op == AggOp::ListSorted
                     ? 0
                     : agg_param_k(sp.param, AGG_LIST_DEFAULT_K);
-            int slot = -1;
-            for (std::size_t j = 0; j < n_lst; ++j)
-                if (lst_val_col[j] == sp.value_col &&
-                    lst_by_col[j] == sp.by_col && lst_kind[j] == kind &&
-                    lst_k[j] == k) {
-                    slot = static_cast<int>(j);
-                    break;
-                }
+            int slot = find_slot(n_lst, [&](std::size_t j) {
+                return lst_val_col[j] == sp.value_col &&
+                       lst_by_col[j] == sp.by_col && lst_kind[j] == kind &&
+                       lst_k[j] == k;
+            });
             if (slot < 0) {
                 slot = static_cast<int>(n_lst++);
                 lst_val_col.push_back(sp.value_col);
@@ -1389,12 +1371,9 @@ class AggState : public dstd::HeapObject {
             const AggSpec& sp = specs[s];
             if (sp.op != AggOp::ApproxTopK) continue;
             const std::size_t k = agg_param_k(sp.param, AGG_LIST_DEFAULT_K);
-            int slot = -1;
-            for (std::size_t j = 0; j < n_ss; ++j)
-                if (ss_val_col[j] == sp.value_col && ss_k[j] == k) {
-                    slot = static_cast<int>(j);
-                    break;
-                }
+            int slot = find_slot(n_ss, [&](std::size_t j) {
+                return ss_val_col[j] == sp.value_col && ss_k[j] == k;
+            });
             if (slot < 0) {
                 slot = static_cast<int>(n_ss++);
                 ss_val_col.push_back(sp.value_col);
@@ -1414,13 +1393,10 @@ class AggState : public dstd::HeapObject {
                 sp.op != AggOp::CovarSamp && sp.op != AggOp::RegrSlope &&
                 sp.op != AggOp::RegrIntercept && sp.op != AggOp::RegrR2)
                 continue;
-            int slot = -1;
-            for (std::size_t j = 0; j < n_co; ++j)
-                if (co_val_col[j] == sp.value_col &&
-                    co_by_col[j] == sp.by_col) {
-                    slot = static_cast<int>(j);
-                    break;
-                }
+            int slot = find_slot(n_co, [&](std::size_t j) {
+                return co_val_col[j] == sp.value_col &&
+                       co_by_col[j] == sp.by_col;
+            });
             if (slot < 0) {
                 slot = static_cast<int>(n_co++);
                 co_val_col.push_back(sp.value_col);
@@ -1451,13 +1427,10 @@ class AggState : public dstd::HeapObject {
                 sp.op != AggOp::Utilization && sp.op != AggOp::Active)
                 continue;
             const std::uint64_t cell = static_cast<std::uint64_t>(sp.param);
-            int slot = -1;
-            for (std::size_t k = 0; k < n_occ; ++k)
-                if (occ_val_col[k] == sp.value_col &&
-                    occ_by_col[k] == sp.by_col && occ_cell[k] == cell) {
-                    slot = static_cast<int>(k);
-                    break;
-                }
+            int slot = find_slot(n_occ, [&](std::size_t k) {
+                return occ_val_col[k] == sp.value_col &&
+                       occ_by_col[k] == sp.by_col && occ_cell[k] == cell;
+            });
             if (slot < 0) {
                 slot = static_cast<int>(n_occ++);
                 occ_val_col.push_back(sp.value_col);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <comm/support.h>
+#include <coro/drive.h>
 #include <dftracer/utils/comm/detail/group_state.h>
 #include <dftracer/utils/comm/group.h>
 #include <dftracer/utils/comm/op.h>
@@ -31,21 +32,8 @@ namespace {
 
 constexpr std::uint64_t SOON_NS = 40'000'000;
 
-comm::Communicator make_communicator(std::uint32_t ranks,
-                                     coro::Executor& exec) {
-    auto started = comm::Communicator::start_local(ranks, exec);
-    REQUIRE(started.has_value());
-    return std::move(*started);
-}
-
-/// The frame a test drives by hand: awaiting the task is the only thing that
-/// keeps it alive, so the driver releases its handle once it is set up.
-coro::detail::Coro drive(coro::CoroTask<void> task, std::atomic<bool>& done,
-                         dstd::Optional<dstd::Error>& error) {
-    auto settled = co_await coro::settle(std::move(task));
-    error = std::move(settled.error);
-    done.store(true, std::memory_order_release);
-}
+using dftu_comm_test::make_communicator;
+using dftu_coro_test::drive;
 
 std::atomic<bool> g_gate_hit{false};
 std::atomic<bool> g_gate_release{false};
@@ -55,6 +43,37 @@ void test_gate() noexcept {
     g_gate_hit.store(true, std::memory_order_release);
     while (!g_gate_release.load(std::memory_order_acquire))
         std::this_thread::yield();
+}
+
+/// Runs @p call on rank 0, whose end every other rank waits for before its
+/// own barrier.
+template <class Call>
+dstd::Vector<dstd::Optional<dstd::Error>> run_rank0_first(
+    dftu_comm_test::World& world, Call call) {
+    std::atomic<bool> finished{false};
+    return world.run([&finished, &call](comm::Group group, std::uint32_t rank)
+                         -> coro::CoroTask<dstd::Result<void>> {
+        if (rank == 0) {
+            auto op = call(group);
+            auto late = co_await op;
+            finished.store(true, std::memory_order_release);
+            co_return late;
+        }
+        co_await dftu_comm_test::wait_flag(finished);
+        auto later = co_await group.barrier();
+        co_return later;
+    });
+}
+
+/// Call options that time out soon.
+comm::CallOpts soon() { return dftu_comm_test::within(SOON_NS); }
+
+/// Rank 0 ended with a timeout, and rank 1 with the same error.
+void check_timed_out(dstd::Span<const dstd::Optional<dstd::Error>> errors) {
+    REQUIRE(errors[0].has_value());
+    CHECK(errors[0]->is(dstd::Condition::Timeout));
+    REQUIRE(errors[1].has_value());
+    CHECK(errors[1]->message() == errors[0]->message());
 }
 
 /// Clears the gate on every path out of a test case.
@@ -69,21 +88,14 @@ struct GateGuard {
 
 TEST_SUITE("CommGroup") {
     TEST_CASE("a barrier of two ranks ends for both") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        CHECK(communicator.world(0).rank() == 0);
-        CHECK(communicator.world(1).rank() == 1);
-        CHECK(communicator.world(0).size() == 2);
-        CHECK(communicator.world(1).id() == communicator.world(0).id());
+        dftu_comm_test::World world(2);
+        CHECK(world.communicator.world(0).rank() == 0);
+        CHECK(world.communicator.world(1).rank() == 1);
+        CHECK(world.communicator.world(0).size() == 2);
+        CHECK(world.communicator.world(1).id() ==
+              world.communicator.world(0).id());
 
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
-                auto outcome = co_await group.barrier();
-                co_return outcome;
-            });
+        auto errors = world.run(dftu_comm_test::barrier_once);
         CHECK_FALSE(errors[0].has_value());
         CHECK_FALSE(errors[1].has_value());
     }
@@ -128,21 +140,8 @@ TEST_SUITE("CommGroup") {
     }
 
     TEST_CASE("a rank that calls another collective is an error, not a wait") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
-                if (rank == 0) {
-                    auto outcome = co_await group.barrier();
-                    co_return outcome;
-                }
-                auto child = co_await group.split(1, 0);
-                if (!child) co_return std::move(child).error();
-                co_return {};
-            });
+        dftu_comm_test::World world(2);
+        auto errors = world.run(dftu_comm_test::barrier_or_split);
         REQUIRE(errors[0].has_value());
         REQUIRE(errors[1].has_value());
         CHECK(errors[0]->is(dstd::Condition::InvalidArgument));
@@ -155,14 +154,11 @@ TEST_SUITE("CommGroup") {
     }
 
     TEST_CASE("an abort fails the pending and the later calls of every rank") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(3, *rt.executor());
+        dftu_comm_test::World world(3);
         std::atomic<int> arrived{0};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 3,
-            [&communicator, &arrived](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        auto errors =
+            world.run([&arrived](comm::Group group, std::uint32_t rank)
+                          -> coro::CoroTask<dstd::Result<void>> {
                 if (rank == 2) {
                     comm::Op<void> call = group.barrier();
                     arrived.fetch_add(1, std::memory_order_release);
@@ -189,67 +185,29 @@ TEST_SUITE("CommGroup") {
     }
 
     TEST_CASE("a deadline that passes on one rank aborts the group") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        std::atomic<bool> finished{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &finished](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
-                if (rank == 0) {
-                    comm::CallOpts opts;
-                    opts.deadline_ns = dftu_comm_test::deadline_after(SOON_NS);
-                    auto late = co_await group.barrier(opts);
-                    finished.store(true, std::memory_order_release);
-                    co_return late;
-                }
-                co_await dftu_comm_test::wait_flag(finished);
-                auto later = co_await group.barrier();
-                co_return later;
-            });
-        REQUIRE(errors[0].has_value());
-        CHECK(errors[0]->is(dstd::Condition::Timeout));
-        CHECK(dftu_comm_test::has_text(*errors[0], "deadline"));
-        CHECK(dftu_comm_test::count_text(*errors[0], "group ") == 1);
-        REQUIRE(errors[1].has_value());
-        CHECK(errors[1]->message() == errors[0]->message());
+        dftu_comm_test::World world(2);
+        auto errors = run_rank0_first(
+            world, [](comm::Group& group) { return group.barrier(soon()); });
+        check_timed_out(errors);
+        const dstd::StringView named[] = {"deadline"};
+        dftu_comm_test::check_group_error(*errors[0], named);
     }
 
     TEST_CASE(
         "the default deadline of a group applies to a call that names none") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        std::atomic<bool> finished{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &finished](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
-                if (rank == 0) {
-                    group.set_default_deadline(SOON_NS);
-                    auto late = co_await group.barrier();
-                    finished.store(true, std::memory_order_release);
-                    co_return late;
-                }
-                co_await dftu_comm_test::wait_flag(finished);
-                auto later = co_await group.barrier();
-                co_return later;
-            });
-        REQUIRE(errors[0].has_value());
-        CHECK(errors[0]->is(dstd::Condition::Timeout));
-        REQUIRE(errors[1].has_value());
-        CHECK(errors[1]->message() == errors[0]->message());
+        dftu_comm_test::World world(2);
+        auto errors = run_rank0_first(world, [](comm::Group& group) {
+            group.set_default_deadline(SOON_NS);
+            return group.barrier();
+        });
+        check_timed_out(errors);
     }
 
     TEST_CASE("the default deadline counts from each call, not from the set") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::World world(2);
+        auto errors = world.run(
+            [](comm::Group group,
+               std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
                 group.set_default_deadline(250'000'000);
                 // Five rounds of about 100 ms: each round is inside the 250 ms
                 // timeout of its call, and the five are not. A timeout counted
@@ -268,43 +226,23 @@ TEST_SUITE("CommGroup") {
     }
 
     TEST_CASE("a monitored barrier names the ranks that did not arrive") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(3, *rt.executor());
-        std::atomic<bool> finished{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 3,
-            [&communicator, &finished](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
-                if (rank == 0) {
-                    comm::CallOpts opts;
-                    opts.deadline_ns = dftu_comm_test::deadline_after(SOON_NS);
-                    auto late = co_await group.monitored_barrier(opts);
-                    finished.store(true, std::memory_order_release);
-                    co_return late;
-                }
-                co_await dftu_comm_test::wait_flag(finished);
-                auto later = co_await group.barrier();
-                co_return later;
-            });
-        REQUIRE(errors[0].has_value());
-        CHECK(errors[0]->is(dstd::Condition::Timeout));
+        dftu_comm_test::World world(3);
+        auto errors = run_rank0_first(world, [](comm::Group& group) {
+            return group.monitored_barrier(soon());
+        });
+        check_timed_out(errors);
         CHECK(dftu_comm_test::has_text(*errors[0], "missing ranks: 1, 2"));
-        REQUIRE(errors[1].has_value());
-        CHECK(errors[1]->message() == errors[0]->message());
         CHECK(errors[2]->message() == errors[0]->message());
     }
 
     TEST_CASE("canceling a collective aborts the group") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(3, *rt.executor());
+        dftu_comm_test::World world(3);
         std::atomic<int> arrived{0};
         std::atomic<bool> canceled{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 3,
-            [&communicator, &arrived, &canceled](
+        auto errors = world.run(
+            [&arrived, &canceled](
+                comm::Group group,
                 std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
                 if (rank == 2) {
                     // A call made after the cancel carries the same error.
                     co_await dftu_comm_test::wait_flag(canceled);
@@ -506,24 +444,16 @@ TEST_SUITE("CommGroup") {
     }
 
     TEST_CASE("a protocol version mismatch fails the handshake") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        comm::detail::Hooks::set_protocol_version(communicator, 1, 99);
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
-                auto outcome = co_await group.barrier();
-                co_return outcome;
-            });
+        dftu_comm_test::World world(2);
+        comm::detail::Hooks::set_protocol_version(world.communicator, 1, 99);
+        auto errors = world.run(dftu_comm_test::barrier_once);
         REQUIRE(errors[0].has_value());
         REQUIRE(errors[1].has_value());
         CHECK(errors[0]->is(dstd::Condition::Unsupported));
-        CHECK(dftu_comm_test::has_text(*errors[0], "speaks protocol 1"));
-        CHECK(dftu_comm_test::has_text(*errors[0], "rank 1 speaks 99"));
         // One error, one group prefix, and no rank blamed for an abort.
-        CHECK(dftu_comm_test::count_text(*errors[0], "group ") == 1);
+        const dstd::StringView named[] = {"speaks protocol 1",
+                                          "rank 1 speaks 99"};
+        dftu_comm_test::check_group_error(*errors[0], named);
         CHECK_FALSE(dftu_comm_test::has_text(*errors[0], "aborted by"));
         CHECK(errors[0]->message() == errors[1]->message());
     }

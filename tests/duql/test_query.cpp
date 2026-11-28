@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/query.h>
@@ -9,6 +10,8 @@
 #include <doctest/doctest.h>
 #include <duql/eval_json.h>
 #include <duql/filter_corpus.h>
+#include <duql/golden.h>
+#include <duql/json_doc.h>
 #include <simdjson.h>
 #include <testing_utilities.h>
 
@@ -18,26 +21,18 @@ using namespace dftracer::utils;
 
 using namespace dftracer::utils::duql;
 
-namespace {
-
-struct JsonDoc {
-    simdjson::dom::parser parser;
-    simdjson::dom::element elem;
-    bool valid = false;
-
-    JsonDoc(dstd::StringView json) {
-        auto result = parser.parse(json.data(), json.size());
-        if (!result.error()) {
-            elem = result.value_unsafe();
-            valid = true;
-        }
+/// Checks that the query @p text parses and reads exactly the fields @p want.
+static void check_fields(dstd::StringView text,
+                         dstd::Span<const dstd::StringView> want) {
+    auto q = Query::from_string(text);
+    REQUIRE(q.has_value());
+    auto& f = q->fields();
+    CHECK(f.size() == want.size());
+    for (const dstd::StringView name : want) {
+        INFO(dstd::String(name));
+        CHECK(f.count(dstd::String(name)) == 1);
     }
-    json::JsonValue root() {
-        return valid ? json::JsonValue(elem) : json::JsonValue();
-    }
-};
-
-}  // namespace
+}
 
 TEST_CASE("Query::from_string - valid") {
     auto q = Query::from_string(R"(cat == "POSIX" and dur > 100)");
@@ -214,37 +209,23 @@ TEST_CASE("Query::fields - simple equality") {
 }
 
 TEST_CASE("Query::fields - compound OR") {
-    auto q = Query::from_string(R"(pid == 1 or tid == 2)");
-    REQUIRE(q.has_value());
-    auto& f = q->fields();
-    CHECK(f.size() == 2);
-    CHECK(f.count("pid") == 1);
-    CHECK(f.count("tid") == 1);
+    const dstd::StringView want[] = {"pid", "tid"};
+    check_fields(R"(pid == 1 or tid == 2)", want);
 }
 
 TEST_CASE("Query::fields - compound AND") {
-    auto q = Query::from_string(R"(cat == "POSIX" and dur > 100)");
-    REQUIRE(q.has_value());
-    auto& f = q->fields();
-    CHECK(f.size() == 2);
-    CHECK(f.count("cat") == 1);
-    CHECK(f.count("dur") == 1);
+    const dstd::StringView want[] = {"cat", "dur"};
+    check_fields(R"(cat == "POSIX" and dur > 100)", want);
 }
 
 TEST_CASE("Query::fields - NOT query") {
-    auto q = Query::from_string(R"(not cat == "STDIO")");
-    REQUIRE(q.has_value());
-    auto& f = q->fields();
-    CHECK(f.size() == 1);
-    CHECK(f.count("cat") == 1);
+    const dstd::StringView want[] = {"cat"};
+    check_fields(R"(not cat == "STDIO")", want);
 }
 
 TEST_CASE("Query::fields - IN query") {
-    auto q = Query::from_string(R"(cat in ["POSIX", "STDIO"])");
-    REQUIRE(q.has_value());
-    auto& f = q->fields();
-    CHECK(f.size() == 1);
-    CHECK(f.count("cat") == 1);
+    const dstd::StringView want[] = {"cat"};
+    check_fields(R"(cat in ["POSIX", "STDIO"])", want);
 }
 
 TEST_CASE("Query::references") {
@@ -325,23 +306,13 @@ TEST_CASE("Query::matches agrees with the engine on every filter and event") {
         for (const char* event : EVENTS) check(*q, event);
     }
 
-    const auto golden = dstd::fs::read_file(DUQL_GOLDEN_PATH);
-    REQUIRE(golden.has_value());
-    dftu_utils_test::LineStream in(*golden);
-    simdjson::dom::parser rows;
     std::size_t golden_filters = 0;
-    for (dstd::String line; in.next(line);) {
-        if (line.empty()) continue;
-        simdjson::dom::element row;
-        const simdjson::padded_string padded(line);
-        REQUIRE(rows.parse(padded).get(row) == simdjson::SUCCESS);
-        if (!row["ok"].get_bool().value()) continue;
-        const dstd::String text(row["q"].get_string().value());
+    duql_test::for_each_golden_filter([&](dstd::StringView text) {
         auto q = Query::from_string(text);
-        if (!q) continue;
+        if (!q) return;
         ++golden_filters;
         for (const char* event : EVENTS) check(*q, event);
-    }
+    });
 
     CHECK(golden_filters > 300);
     CHECK(pairs > 5000);

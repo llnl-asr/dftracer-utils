@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <arrow/arrow_helpers.h>
 #include <dftracer/utils/arrow/internal.h>
 #include <dftracer/utils/arrow/ipc.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -24,22 +25,8 @@ using namespace dftracer::utils::dataframe;
 
 namespace {
 
-DataFrame sample_frame(std::int64_t rows) {
-    dstd::Vector<std::int64_t> a;
-    dstd::Vector<double> b;
-    for (std::int64_t i = 0; i < rows; ++i) {
-        a.push_back(i);
-        b.push_back(static_cast<double>(i) * 0.5);
-    }
-    DataFrame frame;
-    frame.names.push_back(dstd::SharedString{"a"});
-    frame.names.push_back(dstd::SharedString{"b"});
-    frame.columns.push_back(Series::flat_i64(a.data(), rows));
-    frame.columns.push_back(Series::flat_f64(b.data(), rows));
-    return frame;
-}
-
-dstd::Path temp_path(dstd::StringView name) { return dstd::Path{name}; }
+using test_types::sample_frame;
+using test_types::temp_path;
 
 }  // namespace
 
@@ -160,11 +147,8 @@ TEST_CASE("ipc: a frame with other column types is an error") {
 
     dstd::Vector<double> a{1.0, 2.0};
     dstd::Vector<std::int64_t> b{1, 2};
-    DataFrame swapped;
-    swapped.names.push_back(dstd::SharedString{"a"});
-    swapped.names.push_back(dstd::SharedString{"b"});
-    swapped.columns.push_back(Series::flat_f64(a.data(), 2));
-    swapped.columns.push_back(Series::flat_i64(b.data(), 2));
+    DataFrame swapped = test_types::frame_of(
+        "a", Series::flat_f64(a.data(), 2), "b", Series::flat_i64(b.data(), 2));
 
     auto written = writer.write(swapped);
     REQUIRE(!written);
@@ -201,13 +185,9 @@ TEST_CASE("ipc: writing after finish is an error") {
 }
 
 TEST_CASE("ipc: zstd compression round trips") {
-    DataFrame frame = sample_frame(8);
     WriterOptions options;
     options.compression = Compression::Zstd;
-    Writer writer = Writer::to_buffer(options);
-    REQUIRE(writer.write(frame));
-    REQUIRE(writer.finish());
-    auto bytes = writer.take_bytes();
+    auto bytes = test_types::export_ipc(sample_frame(8), options);
 
     auto reader = Reader::from_bytes(
         dstd::Span<const std::uint8_t>(bytes.data(), bytes.size()));

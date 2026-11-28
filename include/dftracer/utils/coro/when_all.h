@@ -79,6 +79,12 @@ struct WhenAllVectorState : detail::WhenAllCompletionState {
     }
 };
 
+namespace detail {
+template <typename Awaitable>
+FireAndForget when_all_vector_wrapper(
+    dstd::SharedPtr<WhenAllVectorState<Awaitable>> s);
+}  // namespace detail
+
 /**
  * WhenAllVectorAwaitable - Lightweight awaitable that wraps shared state
  *
@@ -100,7 +106,9 @@ class WhenAllVectorAwaitable {
     dstd::SharedPtr<WhenAllVectorState<Awaitable>> state_;
 
    public:
-    using result_type = dstd::Vector<typename Awaitable::result_type>;
+    using result_type =
+        std::conditional_t<std::is_void_v<typename Awaitable::result_type>,
+                           void, dstd::Vector<typename Awaitable::result_type>>;
 
     explicit WhenAllVectorAwaitable(dstd::Vector<Awaitable> awaitables)
         : state_(dstd::make_shared<WhenAllVectorState<Awaitable>>(
@@ -115,11 +123,6 @@ class WhenAllVectorAwaitable {
     bool await_suspend(std::coroutine_handle<Promise> h) {
         state_->bind_awaiter(h);
 
-        if constexpr (std::is_base_of_v<PromiseBase, Promise>) {
-            auto* root = h.promise().get_root_promise();
-            state_->executor = root->get_executor();
-        }
-
         if (state_->total == 0) {
             return false;
         }
@@ -132,10 +135,7 @@ class WhenAllVectorAwaitable {
             return state_->end_early();  // Stays suspended only to stop
         }
 
-        if constexpr (std::is_base_of_v<PromiseBase, Promise>) {
-            auto* root = h.promise().get_root_promise();
-            root->awaiting_async = true;
-        }
+        state_->mark_awaiting_async(h);
 
         // We will suspend - mark it and double-check for completion.
         // Do this last: completion may schedule/resume and destroy this frame.
@@ -146,7 +146,10 @@ class WhenAllVectorAwaitable {
 
     result_type await_resume() {
         state_->finish_wait();
-        if constexpr (std::is_same_v<typename Awaitable::result_type, bool>) {
+        if constexpr (std::is_void_v<typename Awaitable::result_type>) {
+            return;
+        } else if constexpr (std::is_same_v<typename Awaitable::result_type,
+                                            bool>) {
             return result_type(state_->results.begin(), state_->results.end());
         } else {
             return std::move(state_->results);
@@ -154,23 +157,7 @@ class WhenAllVectorAwaitable {
     }
 
    private:
-    void launch_wrapper() {
-        [](dstd::SharedPtr<WhenAllVectorState<Awaitable>> s) -> FireAndForget {
-            for (;;) {
-                const std::size_t index = s->claims.claim();
-                if (index >= s->total) co_return;
-                auto outcome = co_await settle_in_place(s->awaitables[index]);
-                if (outcome.error) {
-                    s->on_error(std::move(*outcome.error));
-                } else if (outcome.stopped) {
-                    s->on_stopped();
-                } else {
-                    s->results[index] = std::move(*outcome.value);
-                    s->on_one_complete();
-                }
-            }
-        }(state_);
-    }
+    void launch_wrapper() { detail::when_all_vector_wrapper(state_); }
 };
 
 /**
@@ -229,77 +216,29 @@ struct WhenAllVectorState<Awaitable> : detail::WhenAllCompletionState {
     }
 };
 
+namespace detail {
+
 template <typename Awaitable>
-    requires(std::is_void_v<typename Awaitable::result_type>)
-class WhenAllVectorAwaitable<Awaitable> {
-   private:
-    dstd::SharedPtr<WhenAllVectorState<Awaitable>> state_;
-
-   public:
-    using result_type = void;
-
-    explicit WhenAllVectorAwaitable(dstd::Vector<Awaitable> awaitables)
-        : state_(dstd::make_shared<WhenAllVectorState<Awaitable>>(
-              std::move(awaitables))) {}
-
-    /// Always return false: wrapper coroutines are launched in
-    /// await_suspend, so we must always enter it.  If all sub-awaitables
-    /// complete synchronously, await_suspend returns false (no suspend).
-    bool await_ready() { return false; }
-
-    template <typename Promise>
-    bool await_suspend(std::coroutine_handle<Promise> h) {
-        state_->bind_awaiter(h);
-
-        if constexpr (std::is_base_of_v<PromiseBase, Promise>) {
-            auto* root = h.promise().get_root_promise();
-            state_->executor = root->get_executor();
-        }
-
-        if (state_->total == 0) {
-            return false;
-        }
-
-        while (!state_->claims.exhausted(state_->total)) launch_wrapper();
-
-        // Check if all tasks completed synchronously during launch_wrapper
-        if (state_->completed_count.load(std::memory_order_acquire) ==
-            state_->total) {
-            return state_->end_early();  // Stays suspended only to stop
-        }
-
-        if constexpr (std::is_base_of_v<PromiseBase, Promise>) {
-            auto* root = h.promise().get_root_promise();
-            root->awaiting_async = true;
-        }
-
-        // We will suspend - mark it and double-check for completion.
-        // Do this last: completion may schedule/resume and destroy this frame.
-        state_->mark_suspended_and_check_completion();
-
-        return true;
-    }
-
-    void await_resume() { state_->finish_wait(); }
-
-   private:
-    void launch_wrapper() {
-        [](dstd::SharedPtr<WhenAllVectorState<Awaitable>> s) -> FireAndForget {
-            for (;;) {
-                const std::size_t index = s->claims.claim();
-                if (index >= s->total) co_return;
-                auto outcome = co_await settle_in_place(s->awaitables[index]);
-                if (outcome.error) {
-                    s->on_error(std::move(*outcome.error));
-                } else if (outcome.stopped) {
-                    s->on_stopped();
-                } else {
-                    s->on_one_complete();
-                }
+FireAndForget when_all_vector_wrapper(
+    dstd::SharedPtr<WhenAllVectorState<Awaitable>> s) {
+    for (;;) {
+        const std::size_t index = s->claims.claim();
+        if (index >= s->total) co_return;
+        auto outcome = co_await settle_in_place(s->awaitables[index]);
+        if (outcome.error) {
+            s->on_error(std::move(*outcome.error));
+        } else if (outcome.stopped) {
+            s->on_stopped();
+        } else {
+            if constexpr (!std::is_void_v<typename Awaitable::result_type>) {
+                s->results[index] = std::move(*outcome.value);
             }
-        }(state_);
+            s->on_one_complete();
+        }
     }
-};
+}
+
+}  // namespace detail
 
 // ============================================================================
 // when_all_result_t - maps void result to dstd::Monostate for tuple storage
@@ -367,11 +306,6 @@ class WhenAllTupleAwaitable {
     bool await_suspend(std::coroutine_handle<Promise> h) {
         state_->bind_awaiter(h);
 
-        if constexpr (std::is_base_of_v<PromiseBase, Promise>) {
-            auto* root = h.promise().get_root_promise();
-            state_->executor = root->get_executor();
-        }
-
         if constexpr (sizeof...(Awaitables) == 0) {
             return false;
         }
@@ -384,10 +318,7 @@ class WhenAllTupleAwaitable {
             return state_->end_early();  // Stays suspended only to stop
         }
 
-        if constexpr (std::is_base_of_v<PromiseBase, Promise>) {
-            auto* root = h.promise().get_root_promise();
-            root->awaiting_async = true;
-        }
+        state_->mark_awaiting_async(h);
 
         // We will suspend - mark it and double-check for completion.
         // Do this last: completion may schedule/resume and destroy this frame.

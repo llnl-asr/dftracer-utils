@@ -87,20 +87,7 @@ PyObject* make_window(PyTypeObject* type, PyObject* series) {
     return reinterpret_cast<PyObject*>(self);
 }
 
-void Window_dealloc(WindowObject* self) {
-    if (self->weaklist)
-        PyObject_ClearWeakRefs(reinterpret_cast<PyObject*>(self));
-    Py_XDECREF(self->series);
-    Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
-}
-
-PyObject* Window_get_series(PyObject* self, void*) {
-    PyObject* series = reinterpret_cast<WindowObject*>(self)->series;
-    Py_INCREF(series);
-    return series;
-}
-
-PyGetSetDef Window_getset[] = {{"_s", Window_get_series, nullptr,
+PyGetSetDef Window_getset[] = {{"_s", holder_series<WindowObject>, nullptr,
                                 "The Series this window reads.", nullptr},
                                {nullptr, nullptr, nullptr, nullptr, nullptr}};
 
@@ -138,7 +125,7 @@ PyMethodDef Rolling_methods[] = {
      "std() -> Float64 Series of per-window sample std."},
     {"median", Rolling_reduce<Roll::Median>, METH_NOARGS,
      "median() -> Float64 Series of per-window median."},
-    {"quantile", DFTU_PYCFUNCTION(Rolling_quantile),
+    {"quantile", DFTRACER_UTILS_PYCFUNCTION(Rolling_quantile),
      METH_VARARGS | METH_KEYWORDS,
      "quantile(q) -> Float64 Series of per-window quantile q."},
     {nullptr, nullptr, 0, nullptr}};
@@ -152,15 +139,7 @@ PyMethodDef Ewm_methods[] = {
 
 void make_window_type(PyTypeObject& t, const char* name, const char* doc,
                       PyMethodDef* methods) {
-    t = {};
-    t.ob_base = {PyObject_HEAD_INIT(nullptr) 0};
-    t.tp_name = name;
-    t.tp_basicsize = sizeof(WindowObject);
-    t.tp_weaklistoffset = WEAKLIST_OFFSET;
-    t.tp_flags = Py_TPFLAGS_DEFAULT;
-    t.tp_doc = doc;
-    t.tp_dealloc = reinterpret_cast<destructor>(Window_dealloc);
-    t.tp_methods = methods;
+    fill_holder_type<WindowObject>(t, name, doc, methods, Py_TPFLAGS_DEFAULT);
     t.tp_getset = Window_getset;
 }
 
@@ -210,19 +189,26 @@ bool ewm_alpha(PyObject* const (&given)[4], double* out) {
     return false;
 }
 
-PyObject* ewm_alpha_fn(PyObject*, PyObject* args, PyObject* kwds) {
+// Reads `(alpha=None, *, span=None, com=None, halflife=None)` as one smoothing
+// factor; `Format` names the function in a TypeError.
+template <core::detail::FormatString Format>
+bool ewm_alpha_args(PyObject* args, PyObject* kwds, double* alpha) {
     PyObject* given[4] = {nullptr, nullptr, nullptr, nullptr};
-    if (!parse_kw<"|O$OOO:_ewm_alpha">(
-            args, kwds, {"alpha", "span", "com", "halflife"}, &given[0],
-            &given[1], &given[2], &given[3]))
-        return nullptr;
+    return parse_kw<Format>(args, kwds, {"alpha", "span", "com", "halflife"},
+                            &given[0], &given[1], &given[2], &given[3]) &&
+           ewm_alpha(given, alpha);
+}
+
+PyObject* ewm_alpha_fn(PyObject*, PyObject* args, PyObject* kwds) {
     double alpha = 0.0;
-    if (!ewm_alpha(given, &alpha)) return nullptr;
+    if (!ewm_alpha_args<"|O$OOO:_ewm_alpha">(args, kwds, &alpha))
+        return nullptr;
     return PyFloat_FromDouble(alpha);
 }
 
 PyMethodDef window_functions[] = {
-    {"_ewm_alpha", DFTU_PYCFUNCTION(ewm_alpha_fn), METH_VARARGS | METH_KEYWORDS,
+    {"_ewm_alpha", DFTRACER_UTILS_PYCFUNCTION(ewm_alpha_fn),
+     METH_VARARGS | METH_KEYWORDS,
      "_ewm_alpha(alpha=None, *, span=None, com=None, halflife=None) -> the "
      "smoothing factor of the one parameter given."},
     {nullptr, nullptr, 0, nullptr}};
@@ -313,13 +299,8 @@ PyObject* Series_ewm_std(PyObject* self, PyObject* arg) {
 }
 
 PyObject* Series_ewm(PyObject* self, PyObject* args, PyObject* kwds) {
-    PyObject* given[4] = {nullptr, nullptr, nullptr, nullptr};
-    if (!parse_kw<"|O$OOO:ewm">(args, kwds,
-                                {"alpha", "span", "com", "halflife"}, &given[0],
-                                &given[1], &given[2], &given[3]))
-        return nullptr;
     double alpha = 0.0;
-    if (!ewm_alpha(given, &alpha)) return nullptr;
+    if (!ewm_alpha_args<"|O$OOO:ewm">(args, kwds, &alpha)) return nullptr;
     if (!as_native<Series>(self)) return nullptr;
     PyObject* out = make_window(&EwmType, self);
     if (out) reinterpret_cast<WindowObject*>(out)->alpha = alpha;

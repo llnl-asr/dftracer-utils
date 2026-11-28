@@ -210,6 +210,15 @@ std::uint32_t tape_skip(const LineIndex& ix, std::uint32_t index) {
     return entry.is_container() ? entry.pos : index + 1;
 }
 
+// Calls `visit(i)` on the key entry `i` of each member of the tape map `map`,
+// until it returns false.
+template <class F>
+void each_tape_member(const LineIndex& ix, std::uint32_t map, F&& visit) {
+    const std::uint32_t end = ix.tape[map].pos;
+    for (std::uint32_t i = map + 1; i < end; i = tape_skip(ix, i + 1))
+        if (!visit(i)) return;
+}
+
 // The block under the Open line `line`.
 Value child_block(const DocumentStorage* storage, std::uint32_t line) {
     const LineIndex& ix = storage->lines;
@@ -382,14 +391,14 @@ dstd::Optional<Value> LineAccess::find(const Value& v, dstd::StringView key) {
     const DocumentStorage* storage = v.storage_;
     const LineIndex& ix = storage->lines;
     if ((v.tag_ & TAPE_BIT) != 0) {
-        const auto map = static_cast<std::uint32_t>(v.id_);
-        const std::uint32_t end = ix.tape[map].pos;
-        for (std::uint32_t i = map + 1; i < end;) {
-            if (tape_text(ix, ix.tape[i]) == key)
-                return tape_value(storage, i + 1);
-            i = tape_skip(ix, i + 1);
-        }
-        return dstd::nullopt;
+        dstd::Optional<Value> found;
+        each_tape_member(ix, static_cast<std::uint32_t>(v.id_),
+                         [&](std::uint32_t i) {
+                             if (tape_text(ix, ix.tape[i]) != key) return true;
+                             found = tape_value(storage, i + 1);
+                             return false;
+                         });
+        return found;
     }
     const char* t = ix.text;
     const auto first = static_cast<std::uint32_t>(v.id_);
@@ -441,12 +450,11 @@ void LineAccess::for_each_member(
     const DocumentStorage* storage = v.storage_;
     const LineIndex& ix = storage->lines;
     if ((v.tag_ & TAPE_BIT) != 0) {
-        const auto map = static_cast<std::uint32_t>(v.id_);
-        const std::uint32_t end = ix.tape[map].pos;
-        for (std::uint32_t i = map + 1; i < end;) {
-            fn(tape_text(ix, ix.tape[i]), tape_value(storage, i + 1));
-            i = tape_skip(ix, i + 1);
-        }
+        each_tape_member(
+            ix, static_cast<std::uint32_t>(v.id_), [&](std::uint32_t i) {
+                fn(tape_text(ix, ix.tape[i]), tape_value(storage, i + 1));
+                return true;
+            });
         return;
     }
     const auto first = static_cast<std::uint32_t>(v.id_);

@@ -28,7 +28,7 @@ namespace dftracer::utils::trace::views::detail {
 /// share one copy of `init`, `on_batch` and `merge` and call them at the same
 /// time, so they keep no state of their own.
 template <class State>
-class VectorizedFold : public Fold {
+class VectorizedFold : public UnitlessFold {
    public:
     using Init = dstd::Function<State()>;
     using OnBatch = dstd::Function<void(State&, const dataframe::DataFrame&)>;
@@ -81,9 +81,6 @@ class VectorizedFold : public Fold {
                                      *intern_, select_, time_scale_));
         return {};
     }
-
-    void seal_unit(const ScanUnit&) override {}
-    void drop_unit(const ScanUnit&) override {}
 
     dstd::Result<void> merge(Fold& other) override {
         (*merge_)(state_, static_cast<VectorizedFold&>(other).state_);

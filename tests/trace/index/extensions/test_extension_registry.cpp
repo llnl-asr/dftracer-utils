@@ -119,15 +119,12 @@ dstd::Expected<void, dstd::Error> run(
     return default_runtime().submit(std::move(task)).get();
 }
 
-// Feeds three chunks through the registered extensions into a file build and
-// reads back what the build stored.
-PluginData build_three_chunks(Registered& reg, dstd::String& dir) {
-    auto opened = Index::open(dir + "/.dftindex");
-    REQUIRE(opened.has_value());
+// A file build whose Members tier holds one gzip member.
+FileBuild begin_member_build(Index& index) {
     SourceStat stat;
     stat.mtime = 1;
     stat.size = 2;
-    auto build = std::move(*opened->build("/traces/a.pfw.gz", stat));
+    auto build = std::move(*index.build("/traces/a.pfw.gz", stat));
     put_file_metadata(build, 4096, 10, 100, false);
     gzip::GzipMemberRecord member;
     member.c_size = 50;
@@ -136,6 +133,15 @@ PluginData build_three_chunks(Registered& reg, dstd::String& dir) {
     member.last_line_num = 10;
     put_gzip_member(build, member);
     build.finish(trace::index::store::IndexExtension::Members, 11);
+    return build;
+}
+
+// Feeds three chunks through the registered extensions into a file build and
+// reads back what the build stored.
+PluginData build_three_chunks(Registered& reg, dstd::String& dir) {
+    auto opened = Index::open(dir + "/.dftindex");
+    REQUIRE(opened.has_value());
+    auto build = begin_member_build(*opened);
 
     ExtensionBuilders builders(
         trace::index::extensions::registered_extensions());
@@ -163,6 +169,19 @@ PluginData build_three_chunks(Registered& reg, dstd::String& dir) {
     REQUIRE(data.has_value());
     REQUIRE(data->has_value());
     return std::move(**data);
+}
+
+PluginData build_three_chunks_in_temp_dir(Registered& reg) {
+    dftu_utils_test::TestEnvironment env;
+    REQUIRE(env.is_valid());
+    dstd::String dir = env.dir();
+    return build_three_chunks(reg, dir);
+}
+
+void check_chunks_zero_and_two_stored(const PluginData& data) {
+    REQUIRE(data.granules.size() == 2);
+    CHECK(data.granules[0].first == 0);
+    CHECK(data.granules[1].first == 2);
 }
 
 }  // namespace
@@ -196,11 +215,8 @@ TEST_CASE("a second extension under a taken name is refused") {
 }
 
 TEST_CASE("the builders store one payload per chunk and one for the file") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
     Registered reg;
-    dstd::String dir = env.dir();
-    const auto data = build_three_chunks(reg, dir);
+    const auto data = build_three_chunks_in_temp_dir(reg);
     REQUIRE(data.granules.size() == 3);
     for (std::size_t i = 0; i < 3; ++i) {
         CHECK(data.granules[i].first == i);
@@ -210,38 +226,25 @@ TEST_CASE("the builders store one payload per chunk and one for the file") {
 }
 
 TEST_CASE("a payload over max_payload is stored as nothing") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
     Registered reg;
     reg.knobs.oversize_granule = 1;
-    dstd::String dir = env.dir();
-    const auto data = build_three_chunks(reg, dir);
-    REQUIRE(data.granules.size() == 2);
-    CHECK(data.granules[0].first == 0);
-    CHECK(data.granules[1].first == 2);
+    const auto data = build_three_chunks_in_temp_dir(reg);
+    check_chunks_zero_and_two_stored(data);
 }
 
 TEST_CASE("a payload past a custom max_payload is stored as nothing") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
     Registered reg;
     reg.knobs.max_payload = 1;
-    dstd::String dir = env.dir();
-    const auto data = build_three_chunks(reg, dir);
+    const auto data = build_three_chunks_in_temp_dir(reg);
     CHECK(data.granules.empty());
     CHECK_FALSE(data.file.has_value());
 }
 
 TEST_CASE("a failing step stores nothing for the chunk and skips the file") {
-    dftu_utils_test::TestEnvironment env;
-    REQUIRE(env.is_valid());
     Registered reg;
     reg.knobs.fail_step_granule = 1;
-    dstd::String dir = env.dir();
-    const auto data = build_three_chunks(reg, dir);
-    REQUIRE(data.granules.size() == 2);
-    CHECK(data.granules[0].first == 0);
-    CHECK(data.granules[1].first == 2);
+    const auto data = build_three_chunks_in_temp_dir(reg);
+    check_chunks_zero_and_two_stored(data);
     CHECK_FALSE(data.file.has_value());
     CHECK(reg.knobs.finish_file_calls == 0);
 }
@@ -384,18 +387,7 @@ PluginData build_columns(
     dftracer::utils::dstd::StringIntern& intern) {
     auto opened = Index::open(dir + "/.dftindex");
     REQUIRE(opened.has_value());
-    SourceStat stat;
-    stat.mtime = 1;
-    stat.size = 2;
-    auto build = std::move(*opened->build("/traces/a.pfw.gz", stat));
-    put_file_metadata(build, 4096, 10, 100, false);
-    gzip::GzipMemberRecord member;
-    member.c_size = 50;
-    member.uc_size = 100;
-    member.first_line_num = 1;
-    member.last_line_num = 10;
-    put_gzip_member(build, member);
-    build.finish(trace::index::store::IndexExtension::Members, 11);
+    auto build = begin_member_build(*opened);
 
     ExtensionBuilders builders(
         {ExtensionPtr(dstd::make_shared<ColumnsExtension>(log))});
@@ -419,6 +411,22 @@ PluginData build_columns(
     return std::move(**data);
 }
 
+PluginData build_columns_in(
+    dftu_utils_test::TestEnvironment& env, ColumnLog& log,
+    dstd::Span<const dstd::Vector<dstd::Vector<FoldEvent>>> chunks,
+    dftracer::utils::dstd::StringIntern& intern) {
+    dstd::String dir = env.dir();
+    return build_columns(log, dir, chunks, intern);
+}
+
+dstd::Vector<dstd::Vector<dstd::Vector<FoldEvent>>> one_event_chunks(
+    FoldEvent event) {
+    dstd::Vector<dstd::Vector<dstd::Vector<FoldEvent>>> chunks(1);
+    chunks[0].resize(1);
+    chunks[0][0].push_back(std::move(event));
+    return chunks;
+}
+
 }  // namespace
 
 TEST_CASE("a column extension gets one typed column per path and chunk") {
@@ -436,9 +444,7 @@ TEST_CASE("a column extension gets one typed column per path and chunk") {
     chunks[0][1].push_back(make_event(intern, "write", 7, "x"));
     chunks[1].resize(1);
     chunks[1][0].push_back(make_event(intern, "read", 9, "y"));
-    dstd::String dir = env.dir();
-    const auto data =
-        build_columns(log, dir, {chunks.data(), chunks.size()}, intern);
+    const auto data = build_columns_in(env, log, chunks, intern);
 
     // The extension did not take lines, so it saw none.
     CHECK(log.lines.empty());
@@ -479,12 +485,8 @@ TEST_CASE("an extension with columns and lines gets both") {
     ColumnLog log;
     log.wanted = {"*"};
     log.lines_too = true;
-    dstd::Vector<dstd::Vector<dstd::Vector<FoldEvent>>> chunks(1);
-    chunks[0].resize(1);
-    chunks[0][0].push_back(make_event(intern, "read", 5, "x"));
-    dstd::String dir = env.dir();
-    const auto data =
-        build_columns(log, dir, {chunks.data(), chunks.size()}, intern);
+    const auto chunks = one_event_chunks(make_event(intern, "read", 5, "x"));
+    const auto data = build_columns_in(env, log, chunks, intern);
     CHECK(log.lines.size() == 1);
     // name, pid, tid, ts, args.v, args.s
     CHECK(log.seen.size() == 6);
@@ -506,9 +508,7 @@ TEST_CASE("a path with two types in a chunk stores nothing for the chunk") {
     chunks[0][0].push_back(std::move(mixed));
     chunks[1].resize(1);
     chunks[1][0].push_back(make_event(intern, "read", 3, dstd::nullopt));
-    dstd::String dir = env.dir();
-    const auto data =
-        build_columns(log, dir, {chunks.data(), chunks.size()}, intern);
+    const auto data = build_columns_in(env, log, chunks, intern);
     // Chunk 0 is not stored, so it is never pruned; chunk 1 is stored. The
     // file payload is left out, since it would not cover chunk 0.
     REQUIRE(data.granules.size() == 1);
@@ -525,12 +525,9 @@ TEST_CASE("a failing step_column stores nothing for the chunk") {
     ColumnLog log;
     log.wanted = {"args.v"};
     log.fail_column = true;
-    dstd::Vector<dstd::Vector<dstd::Vector<FoldEvent>>> chunks(1);
-    chunks[0].resize(1);
-    chunks[0][0].push_back(make_event(intern, "read", 1, dstd::nullopt));
-    dstd::String dir = env.dir();
-    const auto data =
-        build_columns(log, dir, {chunks.data(), chunks.size()}, intern);
+    const auto chunks =
+        one_event_chunks(make_event(intern, "read", 1, dstd::nullopt));
+    const auto data = build_columns_in(env, log, chunks, intern);
     CHECK(data.granules.empty());
     CHECK_FALSE(data.file.has_value());
 }

@@ -42,7 +42,9 @@
 //                               the expected shape)
 //   slice_bench --case NAME    (one case in this process; prints RESULT)
 
+#include <bench_child.h>
 #include <bench_ok.h>
+#include <bench_stats.h>
 #include <dftracer/utils/arrow/arrow.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/error.h>
@@ -52,24 +54,20 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <iterator>
 #include <numeric>
 #include <random>
 #include <utility>
@@ -78,10 +76,11 @@ using namespace dftracer::utils;
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
 using dataframe::DataFrame;
 using dataframe::Series;
 using dataframe::TypeId;
+using dftu::bench::elapsed_ns;
+using dftu::bench::median;
 
 /// Column names of a frame under construction.
 dstd::Vector<dstd::SharedString> names_of(
@@ -91,7 +90,6 @@ dstd::Vector<dstd::SharedString> names_of(
     return out;
 }
 
-constexpr std::size_t MIB = std::size_t{1} << 20;
 constexpr std::uint64_t SEED = 42;
 constexpr int DEFAULT_ROUNDS = 3;
 constexpr std::size_t OFFSET_TABLE = 1 << 16;
@@ -152,10 +150,6 @@ void check(bool ok, dftracer::utils::dstd::CStringView what) {
     if (ok) return;
     std::fprintf(stderr, "check failed: %s\n", what.c_str());
     std::exit(1);
-}
-
-double elapsed_ns(Clock::time_point start, Clock::time_point end) {
-    return std::chrono::duration<double, std::nano>(end - start).count();
 }
 
 dftracer::utils::dstd::Vector<std::int64_t> random_i64(std::size_t n,
@@ -464,33 +458,30 @@ double join_inner(const Scale& s) {
 }
 
 struct Case {
-    dftracer::utils::dstd::String name;
-    dftracer::utils::dstd::Function<double(const Scale&)> run;
+    const char* name;
+    double (*run)(const Scale&);
 };
 
 dftracer::utils::dstd::Vector<Case> make_cases() {
-    dftracer::utils::dstd::Vector<Case> cases;
-    cases.push_back({"slice int64", slice_int64});
-    cases.push_back({"slice depth 4", slice_depth4});
-    cases.push_back({"slice string", slice_string});
-    cases.push_back({"slice nullable aligned",
-                     [](const Scale& s) { return slice_nullable(s, 0); }});
-    cases.push_back({"slice nullable unaligned",
-                     [](const Scale& s) { return slice_nullable(s, 3); }});
-    cases.push_back({"head tail", head_tail});
-    cases.push_back({"filter half", filter_half});
-    cases.push_back({"concat 1000 slices", concat_slices});
-    cases.push_back({"arrow round trip", arrow_round_trip});
-    cases.push_back({"sort_by", sort_by});
-    cases.push_back({"group_by sum", group_by_sum});
-    cases.push_back({"unique", unique_rows});
-    cases.push_back({"join inner", join_inner});
-    return cases;
-}
-
-double median(dftracer::utils::dstd::Vector<double> values) {
-    std::sort(values.begin(), values.end());
-    return values[values.size() / 2];
+    static constexpr Case CASES[] = {
+        {"slice int64", slice_int64},
+        {"slice depth 4", slice_depth4},
+        {"slice string", slice_string},
+        {"slice nullable aligned",
+         [](const Scale& s) { return slice_nullable(s, 0); }},
+        {"slice nullable unaligned",
+         [](const Scale& s) { return slice_nullable(s, 3); }},
+        {"head tail", head_tail},
+        {"filter half", filter_half},
+        {"concat 1000 slices", concat_slices},
+        {"arrow round trip", arrow_round_trip},
+        {"sort_by", sort_by},
+        {"group_by sum", group_by_sum},
+        {"unique", unique_rows},
+        {"join inner", join_inner},
+    };
+    return dftracer::utils::dstd::Vector<Case>(std::begin(CASES),
+                                               std::end(CASES));
 }
 
 struct ChildResult {
@@ -501,39 +492,14 @@ struct ChildResult {
 dftracer::utils::dstd::Optional<ChildResult> run_child(
     dftracer::utils::dstd::CStringView binary,
     dftracer::utils::dstd::CStringView name) {
-    int fds[2];
-    if (::pipe(fds) != 0) return dftracer::utils::dstd::nullopt;
-    pid_t pid = ::fork();
-    if (pid == 0) {
-        ::close(fds[0]);
-        ::dup2(fds[1], STDOUT_FILENO);
-        ::close(fds[1]);
-        ::execl(binary.c_str(), binary.c_str(), "--case", name.c_str(),
-                static_cast<char*>(nullptr));
-        ::_exit(127);
-    }
-    ::close(fds[1]);
-    dftracer::utils::dstd::String out;
-    char buffer[256];
-    ssize_t n;
-    while ((n = ::read(fds[0], buffer, sizeof(buffer))) > 0) {
-        out.append(buffer, static_cast<std::size_t>(n));
-    }
-    ::close(fds[0]);
-    int status = 0;
-    struct rusage usage{};
-    ::wait4(pid, &status, 0, &usage);
+    const dftracer::utils::dstd::CStringView args[] = {binary, "--case", name};
+    const auto child = dftu::bench::run_child_process(args);
+    if (!child) return dftracer::utils::dstd::nullopt;
     double ns = 0;
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
-        std::sscanf(out.c_str(), "RESULT %lf", &ns) != 1) {
+    if (std::sscanf(child->out.c_str(), "RESULT %lf", &ns) != 1) {
         return dftracer::utils::dstd::nullopt;
     }
-#if defined(__APPLE__)
-    double rss_bytes = static_cast<double>(usage.ru_maxrss);
-#else
-    double rss_bytes = static_cast<double>(usage.ru_maxrss) * 1024.0;
-#endif
-    return ChildResult{ns, rss_bytes / static_cast<double>(MIB)};
+    return ChildResult{ns, child->rss_mib};
 }
 
 int drive(dftracer::utils::dstd::CStringView self,
@@ -560,15 +526,14 @@ int drive(dftracer::utils::dstd::CStringView self,
                 auto result = run_child(sides[side], cases[c].name);
                 if (!result) {
                     std::fprintf(stderr, "case failed: %s (side %zu)\n",
-                                 cases[c].name.c_str(), side);
+                                 cases[c].name, side);
                     return 1;
                 }
                 ns[side][c].push_back(result->ns);
                 rss[side][c].push_back(result->rss_mib);
                 std::printf(
                     "raw round=%d case=\"%s\" side=%zu ns=%.1f rss_mib=%.1f\n",
-                    round, cases[c].name.c_str(), side, result->ns,
-                    result->rss_mib);
+                    round, cases[c].name, side, result->ns, result->rss_mib);
                 std::fflush(stdout);
             }
         }
@@ -577,7 +542,7 @@ int drive(dftracer::utils::dstd::CStringView self,
         std::printf(
             "\n| case | median ns per op | peak RSS MiB |\n|---|---|---|\n");
         for (std::size_t c = 0; c < cases.size(); ++c) {
-            std::printf("| %s | %.1f | %.1f |\n", cases[c].name.c_str(),
+            std::printf("| %s | %.1f | %.1f |\n", cases[c].name,
                         median(ns[0][c]), median(rss[0][c]));
         }
         return 0;
@@ -589,7 +554,7 @@ int drive(dftracer::utils::dstd::CStringView self,
         double a = median(ns[0][c]);
         double b = median(ns[1][c]);
         std::printf("| %s | %.1f | %.1f | %.3f | %.1f | %.1f |\n",
-                    cases[c].name.c_str(), a, b, b / a, median(rss[0][c]),
+                    cases[c].name, a, b, b / a, median(rss[0][c]),
                     median(rss[1][c]));
     }
     return 0;
@@ -599,7 +564,7 @@ int smoke() {
     int failures = 0;
     for (const Case& c : make_cases()) {
         const bool ok = c.run(SMOKE_SCALE) > 0.0;
-        std::printf("smoke %-26s %s\n", c.name.c_str(), ok ? "ok" : "FAILED");
+        std::printf("smoke %-26s %s\n", c.name, ok ? "ok" : "FAILED");
         if (!ok) ++failures;
     }
     return failures == 0 ? 0 : 1;
@@ -607,7 +572,7 @@ int smoke() {
 
 int run_one(dftracer::utils::dstd::CStringView name) {
     for (const Case& c : make_cases()) {
-        if (c.name != name.view()) continue;
+        if (name.view() != c.name) continue;
         std::printf("RESULT %.3f\n", c.run(FULL_SCALE));
         return 0;
     }

@@ -78,6 +78,19 @@ dstd::String joined(dstd::Span<const dstd::String> list) {
     return out.empty() ? dstd::String("(none)") : out;
 }
 
+void check_has(dstd::Span<const dstd::String> list,
+               dstd::Span<const dstd::StringView> names) {
+    for (const dstd::StringView name : names) {
+        INFO("name: " << name);
+        CHECK(has(list, name));
+    }
+}
+
+void check_only(dstd::Span<const dstd::String> list, dstd::StringView name) {
+    REQUIRE(list.size() == 1);
+    CHECK(list[0] == name);
+}
+
 // The one plugin a case loaded, or none when the load failed (the MESSAGE says
 // why).
 const Info* only(const Described& d) {
@@ -92,16 +105,24 @@ const Info* only(const Described& d) {
     return &d.info[0];
 }
 
+// A plugin that loaded and was the only one listed.
+struct Loaded {
+    Described d;
+    const Info* p;
+    explicit Loaded(dstd::StringView path) : d(describe_one(path)), p(only(d)) {
+        REQUIRE(p != nullptr);
+    }
+};
+
 }  // namespace
 
 TEST_CASE("describe() lists the file formats a plugin registered") {
-    const Described d = describe_one(TOY_FORMAT_PLUGIN_PATH);
-    const Info* p = only(d);
-    REQUIRE(p != nullptr);
+    const Loaded loaded(TOY_FORMAT_PLUGIN_PATH);
+    const Info* p = loaded.p;
     CHECK(p->path == TOY_FORMAT_PLUGIN_PATH);
     CHECK(p->file_formats.size() == 2);
-    CHECK(has(p->file_formats, "toy_format.rows"));
-    CHECK(has(p->file_formats, "toy_format.low"));
+    const dstd::StringView formats[] = {"toy_format.rows", "toy_format.low"};
+    check_has(p->file_formats, formats);
     CHECK(p->sinks.empty());
     CHECK(p->udfs.empty());
     CHECK(p->providers.empty());
@@ -109,84 +130,70 @@ TEST_CASE("describe() lists the file formats a plugin registered") {
 }
 
 TEST_CASE("describe() lists the sink a plugin registered") {
-    const Described d = describe_one(TOY_SINK_PLUGIN_PATH);
-    const Info* p = only(d);
-    REQUIRE(p != nullptr);
-    REQUIRE(p->sinks.size() == 1);
-    CHECK(p->sinks[0] == "toy_sink.out");
+    const Loaded loaded(TOY_SINK_PLUGIN_PATH);
+    const Info* p = loaded.p;
+    check_only(p->sinks, "toy_sink.out");
     CHECK(p->file_formats.empty());
     MESSAGE("sinks: " << joined(p->sinks));
 }
 
 TEST_CASE("describe() lists the udfs a plugin registered") {
-    const Described d = describe_one(UDF_PLUGIN_PATH);
-    const Info* p = only(d);
-    REQUIRE(p != nullptr);
+    const Loaded loaded(UDF_PLUGIN_PATH);
+    const Info* p = loaded.p;
     CHECK(p->udfs.size() == 10);
-    CHECK(has(p->udfs, "uadd"));
-    CHECK(has(p->udfs, "uplus1"));
-    CHECK(has(p->udfs, "ustr"));
+    const dstd::StringView udfs[] = {"uadd", "uplus1", "ustr"};
+    check_has(p->udfs, udfs);
     CHECK(p->udafs.empty());
     MESSAGE("udfs: " << joined(p->udfs));
 }
 
 TEST_CASE("describe() lists the udafs a plugin registered") {
-    const Described d = describe_one(UDAF_PLUGIN_PATH);
-    const Info* p = only(d);
-    REQUIRE(p != nullptr);
-    CHECK(has(p->udafs, "usum"));
-    CHECK(has(p->udafs, "udistinct"));
-    CHECK(has(p->udafs, "ucount"));
+    const Loaded loaded(UDAF_PLUGIN_PATH);
+    const Info* p = loaded.p;
+    const dstd::StringView udafs[] = {"usum", "udistinct", "ucount"};
+    check_has(p->udafs, udafs);
     CHECK(p->udfs.empty());
     MESSAGE("udafs: " << joined(p->udafs));
 }
 
 TEST_CASE("describe() lists the providers and nodes a plugin registered") {
-    const Described d = describe_one(PROVIDER_FIXTURE_PLUGIN_PATH);
-    const Info* p = only(d);
-    REQUIRE(p != nullptr);
+    const Loaded loaded(PROVIDER_FIXTURE_PLUGIN_PATH);
+    const Info* p = loaded.p;
     REQUIRE(p->providers.size() == 3);
-    CHECK(has(p->providers, "provider_fixture.rows"));
-    CHECK(has(p->providers, "provider_fixture.failing"));
-    CHECK(has(p->providers, "provider_fixture.sdk"));
-    REQUIRE(p->nodes.size() == 1);
-    CHECK(p->nodes[0] == "provider_fixture.double");
+    const dstd::StringView providers[] = {"provider_fixture.rows",
+                                          "provider_fixture.failing",
+                                          "provider_fixture.sdk"};
+    check_has(p->providers, providers);
+    check_only(p->nodes, "provider_fixture.double");
     MESSAGE("providers: " << joined(p->providers)
                           << "; nodes: " << joined(p->nodes));
 }
 
 TEST_CASE("describe() lists the ops and states of a plugin with a fold") {
-    const Described d = describe_one(BUILDER_PLUGIN_PATH);
-    const Info* p = only(d);
-    REQUIRE(p != nullptr);
+    const Loaded loaded(BUILDER_PLUGIN_PATH);
+    const Info* p = loaded.p;
     REQUIRE(p->ops.size() == 1);
     CHECK(p->ops[0].find("builder_plugin.double_rows") != dstd::String::npos);
-    REQUIRE(p->states.size() == 1);
-    CHECK(p->states[0] == "builder_plugin.total_dur");
+    check_only(p->states, "builder_plugin.total_dur");
     // The built plugin folds its own row count, so its descriptor carries one.
     CHECK(p->has_fold);
     MESSAGE("ops: " << joined(p->ops) << "; states: " << joined(p->states));
 }
 
 TEST_CASE("describe() lists the index extensions a plugin registered") {
-    const Described d = describe_one(INDEX_MINMAX_PLUGIN_PATH);
-    const Info* p = only(d);
-    REQUIRE(p != nullptr);
-    REQUIRE(p->index_extensions.size() == 1);
-    CHECK(p->index_extensions[0] == "index_minmax.range");
+    const Loaded loaded(INDEX_MINMAX_PLUGIN_PATH);
+    const Info* p = loaded.p;
+    check_only(p->index_extensions, "index_minmax.range");
     MESSAGE("index_extensions: " << joined(p->index_extensions));
 }
 
 TEST_CASE("a plugin whose descriptor has no fold reports has_fold false") {
     // Every kind it registers is a name; nothing it declares runs per batch.
-    const Described d = describe_one(LIFETIME_PLUGIN_PATH);
-    const Info* p = only(d);
-    REQUIRE(p != nullptr);
+    const Loaded loaded(LIFETIME_PLUGIN_PATH);
+    const Info* p = loaded.p;
     CHECK_FALSE(p->has_fold);
-    REQUIRE(p->providers.size() == 1);
-    CHECK(p->providers[0] == "lifetime_plugin.src");
-    REQUIRE(p->nodes.size() == 1);
-    CHECK(p->nodes[0] == "lifetime_plugin.pass");
+    check_only(p->providers, "lifetime_plugin.src");
+    check_only(p->nodes, "lifetime_plugin.pass");
     REQUIRE(p->ops.size() == 1);
     CHECK(p->ops[0].find("lifetime_plugin.first_row") != dstd::String::npos);
     CHECK(p->udfs.empty());

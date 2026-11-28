@@ -69,6 +69,19 @@ dstd::Result<E> choice_of(
                       dstd::fmt<"{} is {}; expected one of {}">(key, *v, all));
 }
 
+// Reads the member `member` of `n` into `out` through `read(node, key)` when
+// the member is there.
+template <class T, class Read>
+dstd::Result<void> read_member(const Value& n, dstd::StringView member,
+                               dstd::StringView where, T& out, Read read) {
+    const auto node = n.find(member);
+    if (!node) return {};
+    auto value = read(*node, dstd::fmt<"{}.{}">(where, member));
+    if (!value.has_value()) return value.error();
+    out = std::move(*value);
+    return {};
+}
+
 dstd::Result<FieldSpec> parse_field(dstd::StringView name, const Value& n,
                                     dstd::StringView source) {
     FieldSpec f;
@@ -86,35 +99,27 @@ dstd::Result<FieldSpec> parse_field(dstd::StringView name, const Value& n,
     const auto type = choice_of(*type_node, type_key, TYPE_NAMES, source);
     if (!type) return type.error();
     f.type = *type;
-    if (const auto path_node = n.find("path")) {
-        auto path = text_of(*path_node, dstd::fmt<"{}.path">(where), source);
-        if (!path) return path.error();
-        f.path = std::move(*path);
-    }
-    if (const auto optional_node = n.find("optional")) {
-        const auto optional =
-            flag_of(*optional_node, dstd::fmt<"{}.optional">(where), source);
-        if (!optional.has_value()) return optional.error();
-        f.optional = *optional;
-    }
-    if (const auto role_node = n.find("role")) {
-        const auto role = choice_of(*role_node, dstd::fmt<"{}.role">(where),
-                                    ROLE_NAMES, source);
-        if (!role) return role.error();
-        f.role = *role;
-    }
-    if (const auto unit_node = n.find("unit")) {
-        const auto unit = choice_of(*unit_node, dstd::fmt<"{}.unit">(where),
-                                    UNIT_NAMES, source);
-        if (!unit) return unit.error();
-        f.unit = *unit;
-    }
-    if (const auto always_node = n.find("always_index")) {
-        const auto always =
-            flag_of(*always_node, dstd::fmt<"{}.always_index">(where), source);
-        if (!always.has_value()) return always.error();
-        f.always_index = *always;
-    }
+    const auto as_text = [source](const Value& v, dstd::StringView key) {
+        return text_of(v, key, source);
+    };
+    const auto as_flag = [source](const Value& v, dstd::StringView key) {
+        return flag_of(v, key, source);
+    };
+    const auto as_role = [source](const Value& v, dstd::StringView key) {
+        return choice_of(v, key, ROLE_NAMES, source);
+    };
+    const auto as_unit = [source](const Value& v, dstd::StringView key) {
+        return choice_of(v, key, UNIT_NAMES, source);
+    };
+    const dstd::Result<void> members[] = {
+        read_member(n, "path", where, f.path, as_text),
+        read_member(n, "optional", where, f.optional, as_flag),
+        read_member(n, "role", where, f.role, as_role),
+        read_member(n, "unit", where, f.unit, as_unit),
+        read_member(n, "always_index", where, f.always_index, as_flag),
+    };
+    for (const auto& member : members)
+        if (!member) return member.error();
     return f;
 }
 

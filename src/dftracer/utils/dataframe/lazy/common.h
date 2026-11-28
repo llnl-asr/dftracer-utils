@@ -393,6 +393,73 @@ inline MorselResult map_morsel(MorselResult&& in, Fn&& fn) {
     return MorselResult(fn(std::move(**in)));
 }
 
+// A cursor that passes each morsel of `in_` through `Derived::apply`, which
+// returns a MorselResult. Derived befriends the base to keep apply private.
+template <class Derived>
+class MapCursor : public Cursor {
+   public:
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        auto task = in_->next(max_rows);
+        auto m = co_await std::move(task).or_fail();
+        if (!m) co_return dstd::nullopt;
+        co_return static_cast<Derived*>(this)->apply(std::move(*m));
+    }
+
+    bool try_next(std::int64_t max_rows, MorselResult& out) override {
+        MorselResult m;
+        if (!in_->try_next(max_rows, m)) return false;
+        out = map_morsel(std::move(m), [&](Morsel&& x) {
+            return static_cast<Derived*>(this)->apply(std::move(x));
+        });
+        return true;
+    }
+
+   protected:
+    explicit MapCursor(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
+    dstd::UniquePtr<Cursor> in_;
+};
+
+// As MapCursor for a step that drops rows: a morsel that `Derived::apply`
+// reduces to no rows contributed nothing, so both next and try_next go on to
+// the following morsel. try_next returns false the moment upstream cannot
+// answer synchronously, leaving nothing consumed-but-unaccounted-for behind.
+template <class Derived>
+class RowFilterCursor : public Cursor {
+   public:
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        for (;;) {
+            auto task = in_->next(max_rows);
+            auto m = co_await std::move(task).or_fail();
+            if (!m) break;
+            MorselResult filtered =
+                static_cast<Derived*>(this)->apply(std::move(*m));
+            if (!filtered || *filtered) co_return filtered;
+        }
+        co_return dstd::nullopt;
+    }
+
+    bool try_next(std::int64_t max_rows, MorselResult& out) override {
+        for (;;) {
+            MorselResult m;
+            if (!in_->try_next(max_rows, m)) return false;
+            if (!m || !*m) {
+                out = std::move(m);
+                return true;
+            }
+            MorselResult filtered =
+                static_cast<Derived*>(this)->apply(std::move(**m));
+            if (!filtered || *filtered) {
+                out = std::move(filtered);
+                return true;
+            }
+        }
+    }
+
+   protected:
+    explicit RowFilterCursor(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
+    dstd::UniquePtr<Cursor> in_;
+};
+
 // ---- cursors ----------------------------------------------------------------
 
 inline constexpr std::size_t MAX_ACCUMULATE_BATCH = 32;

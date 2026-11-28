@@ -488,34 +488,27 @@ std::chrono::microseconds ReplayEngine::timing_wait(const Trace& trace,
     return std::chrono::microseconds{0};
 }
 
-bool ReplayEngine::should_execute_trace(const Trace& trace) const {
-    // Check PID filters
-    if (!config_.filter_pids.empty()) {
-        if (config_.filter_pids.find(static_cast<std::uint32_t>(trace.pid)) ==
-            config_.filter_pids.end()) {
-            return false;
-        }
-    }
-    if (!config_.exclude_pids.empty()) {
-        if (config_.exclude_pids.find(static_cast<std::uint32_t>(trace.pid)) !=
-            config_.exclude_pids.end()) {
-            return false;
-        }
-    }
+namespace {
 
-    // Check TID filters
-    if (!config_.filter_tids.empty()) {
-        if (config_.filter_tids.find(static_cast<std::uint32_t>(trace.tid)) ==
-            config_.filter_tids.end()) {
-            return false;
-        }
-    }
-    if (!config_.exclude_tids.empty()) {
-        if (config_.exclude_tids.find(static_cast<std::uint32_t>(trace.tid)) !=
-            config_.exclude_tids.end()) {
-            return false;
-        }
-    }
+// An empty allow set allows everything and an empty deny set denies nothing.
+// `make_key` runs only when a set is in use.
+template <class Set, class MakeKey>
+bool passes_filters(const Set& allow, const Set& deny, MakeKey make_key) {
+    if (allow.empty() && deny.empty()) return true;
+    const auto key = make_key();
+    if (!allow.empty() && allow.find(key) == allow.end()) return false;
+    return deny.empty() || deny.find(key) == deny.end();
+}
+
+}  // namespace
+
+bool ReplayEngine::should_execute_trace(const Trace& trace) const {
+    if (!passes_filters(config_.filter_pids, config_.exclude_pids,
+                        [&] { return static_cast<std::uint32_t>(trace.pid); }))
+        return false;
+    if (!passes_filters(config_.filter_tids, config_.exclude_tids,
+                        [&] { return static_cast<std::uint32_t>(trace.tid); }))
+        return false;
 
     // Check timestamp filters
     if (config_.start_timestamp > 0 &&
@@ -537,36 +530,12 @@ bool ReplayEngine::should_execute_trace(const Trace& trace) const {
         return false;
     }
 
-    if (!config_.filter_functions.empty()) {
-        dstd::String key(trace.func_name);
-        if (config_.filter_functions.find(key) ==
-            config_.filter_functions.end()) {
-            return false;
-        }
-    }
-    if (!config_.exclude_functions.empty()) {
-        dstd::String key(trace.func_name);
-        if (config_.exclude_functions.find(key) !=
-            config_.exclude_functions.end()) {
-            return false;
-        }
-    }
-
-    // Check category filters
-    if (!config_.filter_categories.empty()) {
-        dstd::String key(trace.cat);
-        if (config_.filter_categories.find(key) ==
-            config_.filter_categories.end()) {
-            return false;
-        }
-    }
-    if (!config_.exclude_categories.empty()) {
-        dstd::String key(trace.cat);
-        if (config_.exclude_categories.find(key) !=
-            config_.exclude_categories.end()) {
-            return false;
-        }
-    }
+    if (!passes_filters(config_.filter_functions, config_.exclude_functions,
+                        [&] { return dstd::String(trace.func_name); }))
+        return false;
+    if (!passes_filters(config_.filter_categories, config_.exclude_categories,
+                        [&] { return dstd::String(trace.cat); }))
+        return false;
 
     // Apply sampling
     if (config_.sampling_rate < 1.0) {
@@ -705,10 +674,8 @@ ReplayResult ReplayEngine::replay_with_call_tree(
                                   return end(a) > end(b);
                               });
             dstd::Vector<dstd::Pair<std::int64_t, std::int64_t>> stack;
-            dataframe::containment_walk(
-                static_cast<std::int64_t>(rows.size()),
-                [&](std::int64_t k) { return start(rows[k]); },
-                [&](std::int64_t k) { return end(rows[k]); }, std::int64_t(-1),
+            dataframe::containment_walk_rows(
+                rows, start, end, std::int64_t(-1),
                 [&](std::int64_t k, std::int64_t lv,
                     std::int64_t par) -> std::int64_t {
                     const std::int64_t r = rows[k];

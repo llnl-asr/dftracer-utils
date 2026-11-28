@@ -30,6 +30,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/host/plugins_internal.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/frame/udf_python.h>
 #include <dlfcn.h>
 
@@ -601,15 +602,7 @@ int init_udf_python(PyObject* m) {
          "handler. A thread other than this one whose batch it cancels gets a "
          "bare SystemExit, which ends a daemon thread without a traceback."},
     };
-    for (PyMethodDef& def : defs) {
-        PyObject* fn = PyCFunction_NewEx(&def, nullptr, nullptr);
-        if (fn == nullptr) return -1;
-        if (PyModule_AddObject(m, def.ml_name, fn) < 0) {
-            Py_DECREF(fn);
-            return -1;
-        }
-    }
-    return 0;
+    return add_functions(m, defs);
 }
 
 }  // namespace dftracer::utils::python::frame

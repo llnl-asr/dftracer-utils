@@ -103,16 +103,19 @@ inline U256 umul128_256(U128 a, U128 b) noexcept {
     return {lo, hi};
 }
 
+/// |a| as unsigned, exact for the most negative value.
+inline U128 abs_u128(I128 a) noexcept {
+    return a < 0 ? static_cast<U128>(-(a + 1)) + 1 : static_cast<U128>(a);
+}
+
 /// Signed 128x128 multiply widened to 256 bits, checked against a target
 /// decimal precision. Returns dstd::nullopt if the exact product does not fit
 /// signed int128 at all, or does not fit `result_precision` digits.
 inline dstd::Optional<I128> mul_checked_i128(
     I128 a, I128 b, std::int32_t result_precision) noexcept {
     const bool neg = (a < 0) != (b < 0);
-    const U128 ua =
-        a < 0 ? static_cast<U128>(-(a + 1)) + 1 : static_cast<U128>(a);
-    const U128 ub =
-        b < 0 ? static_cast<U128>(-(b + 1)) + 1 : static_cast<U128>(b);
+    const U128 ua = abs_u128(a);
+    const U128 ub = abs_u128(b);
     const U256 prod = umul128_256(ua, ub);
     if (prod.hi != 0) return dstd::nullopt;
     // Signed int128 magnitude ceiling is 2^127; the unsigned product can sit
@@ -136,10 +139,8 @@ inline dstd::Optional<I128> muldiv_checked_i128(
     if (b == 0 || shift < 0 || shift > DECIMAL128_MAX_PRECISION)
         return dstd::nullopt;
     const bool neg = (a < 0) != (b < 0);
-    const U128 ua =
-        a < 0 ? static_cast<U128>(-(a + 1)) + 1 : static_cast<U128>(a);
-    const U128 ub =
-        b < 0 ? static_cast<U128>(-(b + 1)) + 1 : static_cast<U128>(b);
+    const U128 ua = abs_u128(a);
+    const U128 ub = abs_u128(b);
     const U256 prod = umul128_256(ua, pow10_u128(shift));
     if (prod.hi != 0 || (prod.lo >> 127) != 0) return dstd::nullopt;
     const U128 quotient = prod.lo / ub;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/double_with_point.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -6,7 +7,6 @@
 #include <dftracer/utils/json/writer.h>
 
 #include <cmath>
-#include <cstring>
 
 #ifdef DFTRACER_UTILS_EXPECTED_CHECKS
 #define DFTRACER_UTILS_JSON_CHECK(condition, what) \
@@ -18,35 +18,6 @@
 #endif
 
 namespace dftracer::utils::json {
-
-namespace {
-
-void append_double(dstd::String& out, double v) {
-    constexpr std::size_t CAPACITY = 40;
-    const std::size_t at = out.size();
-    out.resize(at + CAPACITY);
-    char* const begin = out.data() + at;
-    char* const end = dstd::to_chars_double(begin, begin + CAPACITY - 2, v);
-    std::size_t length = static_cast<std::size_t>(end - begin);
-    std::size_t exponent = length;
-    bool has_point = false;
-    for (std::size_t i = 0; i < length; ++i) {
-        if (begin[i] == '.') has_point = true;
-        if (begin[i] == 'e') {
-            exponent = i;
-            break;
-        }
-    }
-    if (!has_point) {
-        std::memmove(begin + exponent + 2, begin + exponent, length - exponent);
-        begin[exponent] = '.';
-        begin[exponent + 1] = '0';
-        length += 2;
-    }
-    out.resize(at + length);
-}
-
-}  // namespace
 
 Writer::Writer(dstd::String& out) : out_(out) {}
 
@@ -126,7 +97,7 @@ void Writer::value(double v) {
     DFTRACER_UTILS_JSON_CHECK(std::isfinite(v),
                               "json::Writer: a double that is not finite");
     start_value();
-    append_double(out_, v);
+    dstd::append_double_with_point(out_, v);
     value_done();
 }
 

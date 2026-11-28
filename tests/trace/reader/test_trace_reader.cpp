@@ -20,6 +20,7 @@
 #include <refused_lines.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/reader/built_indexer.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -142,6 +143,41 @@ static CoroTask<std::size_t> count_json_lines(AsyncGenerator<JsonLine> gen) {
     co_return n;
 }
 
+template <auto Read, auto Consume>
+auto read_through(TraceReader& reader, ReadConfig config) {
+    return dftu_utils_test::ok(
+        Consume(dftu_utils_test::ok_items((reader.*Read)(std::move(config))))
+            .get());
+}
+
+std::size_t lines_read(TraceReader& r, ReadConfig c = {}) {
+    return read_through<&TraceReader::read_lines, count_lines>(r, c);
+}
+
+std::size_t raw_bytes_read(TraceReader& r, ReadConfig c = {}) {
+    return read_through<&TraceReader::read_raw, count_raw_bytes>(r, c);
+}
+
+std::size_t raw_chunks_read(TraceReader& r, ReadConfig c = {}) {
+    return read_through<&TraceReader::read_raw, count_raw_chunks>(r, c);
+}
+
+dstd::Vector<dstd::String> line_texts_read(TraceReader& r, ReadConfig c = {}) {
+    return read_through<&TraceReader::read_lines, collect_lines>(r, c);
+}
+
+dstd::Vector<std::size_t> line_numbers_read(TraceReader& r, ReadConfig c = {}) {
+    return read_through<&TraceReader::read_lines, collect_line_numbers>(r, c);
+}
+
+std::size_t json_lines_read(TraceReader& r, ReadConfig c = {}) {
+    return read_through<&TraceReader::read_json, count_json_lines>(r, c);
+}
+
+dstd::Vector<ParsedEvent> json_events_read(TraceReader& r, ReadConfig c = {}) {
+    return read_through<&TraceReader::read_json, collect_json_events>(r, c);
+}
+
 }  // namespace
 
 namespace {
@@ -162,72 +198,171 @@ dstd::String gzip_fixture(dstd::StringView plain_path) {
     dstd::fs::remove(plain_path).discard();
     return gz_path;
 }
+
+dstd::String gzip_text(dstd::StringView tag, dstd::StringView content) {
+    const dstd::Path dir = make_unique_test_path(tag);
+    REQUIRE(dstd::fs::create_directories(dir).has_value());
+    const dstd::String pfw((dir / "trace.pfw").str());
+    REQUIRE(dstd::fs::write_file(dstd::PathView(pfw), content).has_value());
+    return gzip_fixture(pfw);
+}
+
+dstd::String gzip_lines(dstd::StringView tag,
+                        dstd::Span<const dstd::String> lines, bool indexed) {
+    dstd::String content;
+    for (const auto& l : lines) content += l + "\n";
+    const dstd::String gz = gzip_text(tag, content);
+    if (indexed) REQUIRE(dftu_utils_test::build_index(gz));
+    return gz;
+}
+
+void append_events(dstd::String& out, dstd::StringView name,
+                   dstd::StringView cat, int pid, int first_ts, int count,
+                   dstd::StringView tail) {
+    for (int i = 0; i < count; ++i) {
+        dstd::fmt_append<
+            "{\"ph\":1,\"name\":\"{}\",\"cat\":\"{}\",\"pid\":{},\"tid\":{},"
+            "\"ts\":{}{}\n">(out, name, cat, pid, pid, first_ts + i, tail);
+    }
+}
+
+void append_plain_events(dstd::String& out, int read_count, int train_count,
+                         int train_pid) {
+    append_events(out, "read", "POSIX", 1, 1000, read_count,
+                  R"(,"dur":10,"args":{}})");
+    append_events(out, "train", "COMPUTE", train_pid, 100000, train_count,
+                  R"(,"dur":500,"args":{}})");
+}
+
+dstd::String padded_events(dstd::StringView pad, int posix_before,
+                           int compute_count, int posix_after) {
+    const dstd::String read_tail =
+        dstd::fmt<",\"dur\":10,\"args\":{\"pad\":\"{}\"}}">(pad);
+    const dstd::String train_tail =
+        dstd::fmt<",\"dur\":500,\"args\":{\"pad\":\"{}\"}}">(pad);
+    dstd::String out;
+    append_events(out, "read", "POSIX", 1, 1000, posix_before, read_tail);
+    append_events(out, "train", "COMPUTE", 2, 100000, compute_count,
+                  train_tail);
+    append_events(out, "write", "POSIX", 1, 200000, posix_after, read_tail);
+    return out;
+}
+
+dstd::String gzip_and_index(dstd::StringView pfw,
+                            std::size_t checkpoint_size = 0) {
+    dstd::String gz = dstd::String(pfw) + ".gz";
+    REQUIRE(dftu_utils_test::compress_file_to_gzip(pfw, gz));
+    dstd::fs::remove(pfw).discard();
+    REQUIRE(dftu_utils_test::build_index(gz, "", checkpoint_size));
+    return gz;
+}
+
+dstd::String indexed_events_gz(const TestEnvironment& env,
+                               dstd::StringView stem, int read_count,
+                               int train_count, int train_pid) {
+    dstd::String pfw = env.dir() + "/" + dstd::String(stem) + ".pfw";
+    dstd::String out;
+    append_plain_events(out, read_count, train_count, train_pid);
+    dstd::fs::write_file(dstd::PathView(pfw), out).discard();
+    return gzip_and_index(pfw);
+}
+
+struct GzTrace {
+    dstd::String gz_file;
+    std::size_t uncompressed_size;
+};
+
+GzTrace gzip_trace(const dstd::Path& plain) {
+    const std::size_t size = dstd::fs::file_size(plain).value();
+    return {gzip_fixture(dstd::String(plain.str())), size};
+}
+
+dstd::Vector<dstd::String> query_lines(const GzTrace& trace,
+                                       dstd::StringView query) {
+    TraceReader reader({.file_path = dstd::String(trace.gz_file)});
+    ReadConfig rc;
+    rc.start_byte = 0;
+    rc.end_byte = trace.uncompressed_size;
+    rc.query = dstd::String(query);
+    return line_texts_read(reader, rc);
+}
+
+struct DftTrace {
+    TestEnvironment env;
+    dstd::String gz_file;
+    dstd::String index_dir;
+    dstd::String index_path;
+
+    explicit DftTrace(int lines)
+        : env(lines),
+          gz_file(env.create_dft_test_gzip_file(lines)),
+          index_dir(env.dir()),
+          index_path(env.get_index_path(gz_file)) {}
+
+    auto build_index() const {
+        auto indexer = built_indexer_helpers::built_indexer(
+            gz_file, index_path, 32 * 1024 * 1024, false);
+        REQUIRE(
+            dstd::fs::exists(determine_index_path(gz_file, index_dir)).value());
+        return indexer;
+    }
+
+    TraceReader plain_reader() const {
+        return TraceReader({.file_path = dstd::String(gz_file)});
+    }
+
+    TraceReader indexed_reader() const {
+        return TraceReader({.file_path = dstd::String(gz_file),
+                            .index_dir = dstd::String(index_dir)});
+    }
+};
 }  // namespace
 
 TEST_SUITE("TraceReader") {
     TEST_CASE("Read all lines without index") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
+        DftTrace dft(100);
 
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        auto reader = dft.plain_reader();
 
         CHECK_FALSE(reader.has_index());
 
-        auto n = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines())).get());
+        auto n = lines_read(reader);
         CHECK(n > 0);
         CHECK(n == 102);
     }
 
     TEST_CASE("Read all lines with pre-built index") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        dstd::String index_dir = env.dir();
-        dstd::String index_path = env.get_index_path(gz_file);
+        DftTrace dft(100);
 
-        auto indexer = dftu_utils_test::create_indexer(gz_file, index_path,
-                                                       32 * 1024 * 1024, false);
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-        REQUIRE(
-            dstd::fs::exists(determine_index_path(gz_file, index_dir)).value());
+        auto indexer = dft.build_index();
 
-        TraceReader reader({.file_path = dstd::String(gz_file),
-                            .index_dir = dstd::String(index_dir)});
+        auto reader = dft.indexed_reader();
 
         CHECK(reader.has_index());
 
-        auto n_indexed = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines())).get());
+        auto n_indexed = lines_read(reader);
         CHECK(n_indexed > 0);
         CHECK(n_indexed == 102);
 
         SUBCASE("Indexed and unindexed counts match") {
             // Remove the index and re-read to compare.
-            dstd::fs::remove_all(determine_index_path(gz_file, index_dir))
+            dstd::fs::remove_all(
+                determine_index_path(dft.gz_file, dft.index_dir))
                 .has_value();
-            TraceReader plain_reader({.file_path = dstd::String(gz_file)});
+            auto plain_reader = dft.plain_reader();
             CHECK_FALSE(plain_reader.has_index());
-            auto n_plain =
-                dftu_utils_test::ok(count_lines(dftu_utils_test::ok_items(
-                                                    plain_reader.read_lines()))
-                                        .get());
+            auto n_plain = lines_read(plain_reader);
             CHECK(n_plain == n_indexed);
         }
     }
 
     TEST_CASE("An index that cannot be read is an error, not an empty read") {
         if (geteuid() == 0) return;  // root reads every file
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        dstd::String index_dir = env.dir();
-        dstd::String index_path = env.get_index_path(gz_file);
+        DftTrace dft(100);
 
-        auto indexer = dftu_utils_test::create_indexer(gz_file, index_path,
-                                                       32 * 1024 * 1024, false);
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-        const dstd::String root = determine_index_path(gz_file, index_dir);
+        auto indexer = dft.build_index();
+        const dstd::String root =
+            determine_index_path(dft.gz_file, dft.index_dir);
         REQUIRE(dstd::fs::exists(root).value());
 
         // The build's open handle is gone and the store directory stops being
@@ -240,8 +375,7 @@ TEST_SUITE("TraceReader") {
         auto restore = dstd::defer(
             [&store] { (void)dstd::fs::set_permissions(store, 0755); });
 
-        TraceReader reader({.file_path = dstd::String(gz_file),
-                            .index_dir = dstd::String(index_dir)});
+        auto reader = dft.indexed_reader();
         auto counted = count_lines_until_error(reader.read_lines()).get();
         REQUIRE_FALSE(counted.has_value());
         CHECK_FALSE(counted.error().message().empty());
@@ -250,107 +384,77 @@ TEST_SUITE("TraceReader") {
     TEST_CASE("Query nested args field by bare and dotted name") {
         // Test data events carry args:{"ret":1024*i, ...}. Bare `ret` and
         // dotted `args.ret` must select the same events in the ValueMap path.
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        dstd::String index_dir = env.dir();
-        dstd::String index_path = env.get_index_path(gz_file);
-        auto indexer = dftu_utils_test::create_indexer(gz_file, index_path,
-                                                       32 * 1024 * 1024, false);
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-
-        TraceReader reader({.file_path = dstd::String(gz_file),
-                            .index_dir = dstd::String(index_dir)});
+        DftTrace dft(100);
+        auto indexer = dft.build_index();
+        auto reader = dft.indexed_reader();
         REQUIRE(reader.has_index());
 
         ReadConfig bare;
         bare.query = "ret >= 100000";
-        auto n_bare = dftu_utils_test::ok(
-            count_json_lines(dftu_utils_test::ok_items(reader.read_json(bare)))
-                .get());
+        auto n_bare = json_lines_read(reader, bare);
 
         ReadConfig dotted;
         dotted.query = "args.ret >= 100000";
-        auto n_dotted =
-            dftu_utils_test::ok(count_json_lines(dftu_utils_test::ok_items(
-                                                     reader.read_json(dotted)))
-                                    .get());
+        auto n_dotted = json_lines_read(reader, dotted);
 
         CHECK(n_bare > 0);
         CHECK(n_dotted == n_bare);
     }
 
     TEST_CASE("Read with start_line skip") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
+        DftTrace dft(100);
 
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        auto reader = dft.plain_reader();
 
-        auto n_full = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines())).get());
+        auto n_full = lines_read(reader);
         REQUIRE(n_full > 0);
 
         ReadConfig rc;
         rc.start_line = 50;
-        auto n_skipped = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines(rc)))
-                .get());
+        auto n_skipped = lines_read(reader, rc);
         CHECK(n_skipped < n_full);
         CHECK(n_skipped > 0);
     }
 
     TEST_CASE("Read with end_line limit") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
+        DftTrace dft(100);
 
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        auto reader = dft.plain_reader();
 
         ReadConfig rc;
         rc.start_line = 1;
         rc.end_line = 10;
-        auto nums =
-            dftu_utils_test::ok(collect_line_numbers(dftu_utils_test::ok_items(
-                                                         reader.read_lines(rc)))
-                                    .get());
+        auto nums = line_numbers_read(reader, rc);
         CHECK(nums.size() <= 10);
         CHECK(nums.size() > 0);
     }
 
     TEST_CASE("read_raw returns non-empty spans") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
+        DftTrace dft(100);
 
-        TraceReader reader({.file_path = dstd::String(gz_file)});
-        auto total = dftu_utils_test::ok(
-            count_raw_bytes(dftu_utils_test::ok_items(reader.read_raw()))
-                .get());
+        auto reader = dft.plain_reader();
+        auto total = raw_bytes_read(reader);
         CHECK(total > 0);
     }
 
     TEST_CASE("read_raw line_aligned=false returns raw bytes") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
+        DftTrace dft(100);
 
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        auto reader = dft.plain_reader();
         ReadConfig rc;
         rc.line_aligned = false;
-        auto total = dftu_utils_test::ok(
-            count_raw_bytes(dftu_utils_test::ok_items(reader.read_raw(rc)))
-                .get());
+        auto total = raw_bytes_read(reader, rc);
         CHECK(total > 0);
     }
 
     TEST_CASE("read_raw multi_line=false yields single lines") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
+        DftTrace dft(100);
 
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        auto reader = dft.plain_reader();
         ReadConfig rc;
         rc.line_aligned = true;
         rc.multi_line = false;
-        auto chunks = dftu_utils_test::ok(
-            count_raw_chunks(dftu_utils_test::ok_items(reader.read_raw(rc)))
-                .get());
+        auto chunks = raw_chunks_read(reader, rc);
         CHECK(chunks > 0);
     }
 
@@ -374,9 +478,8 @@ TEST_SUITE("TraceReader") {
     }
 
     TEST_CASE("A query that does not parse is an error item") {
-        TestEnvironment env(10);
-        dstd::String gz_file = env.create_dft_test_gzip_file(10);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(10);
+        auto reader = dft.plain_reader();
         ReadConfig rc;
         rc.query = "name ==";
         auto lines = count_lines_until_error(reader.read_lines(rc)).get();
@@ -384,53 +487,35 @@ TEST_SUITE("TraceReader") {
     }
 
     TEST_CASE("read_raw with byte range returns subset") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(100);
+        auto reader = dft.plain_reader();
 
-        auto total = dftu_utils_test::ok(
-            count_raw_bytes(dftu_utils_test::ok_items(reader.read_raw()))
-                .get());
+        auto total = raw_bytes_read(reader);
         REQUIRE(total > 0);
 
         ReadConfig rc;
         rc.start_byte = 100;
         rc.end_byte = total / 2;
-        auto subset = dftu_utils_test::ok(
-            count_raw_bytes(dftu_utils_test::ok_items(reader.read_raw(rc)))
-                .get());
+        auto subset = raw_bytes_read(reader, rc);
         CHECK(subset > 0);
         CHECK(subset < total);
     }
 
     TEST_CASE("read_raw byte range works with index") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        dstd::String index_dir = env.dir();
-        dstd::String index_path = env.get_index_path(gz_file);
+        DftTrace dft(100);
 
-        auto indexer = dftu_utils_test::create_indexer(gz_file, index_path,
-                                                       32 * 1024 * 1024, false);
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-        REQUIRE(
-            dstd::fs::exists(determine_index_path(gz_file, index_dir)).value());
+        auto indexer = dft.build_index();
 
-        TraceReader reader({.file_path = dstd::String(gz_file),
-                            .index_dir = dstd::String(index_dir)});
+        auto reader = dft.indexed_reader();
         CHECK(reader.has_index());
 
-        auto total = dftu_utils_test::ok(
-            count_raw_bytes(dftu_utils_test::ok_items(reader.read_raw()))
-                .get());
+        auto total = raw_bytes_read(reader);
         REQUIRE(total > 0);
 
         ReadConfig rc;
         rc.start_byte = 100;
         rc.end_byte = total / 2;
-        auto subset = dftu_utils_test::ok(
-            count_raw_bytes(dftu_utils_test::ok_items(reader.read_raw(rc)))
-                .get());
+        auto subset = raw_bytes_read(reader, rc);
         CHECK(subset > 0);
         CHECK(subset < total);
     }
@@ -459,9 +544,7 @@ TEST_SUITE("TraceReader") {
         rc.end_byte =
             first_line.size() + 1 + dstd::String(R"({"name":"write")").size();
 
-        auto lines = dftu_utils_test::ok(
-            collect_lines(dftu_utils_test::ok_items(reader.read_lines(rc)))
-                .get());
+        auto lines = line_texts_read(reader, rc);
 
         REQUIRE(lines.size() == 2);
         CHECK(lines[0].find(R"("name":"read")") != dstd::String::npos);
@@ -487,9 +570,7 @@ TEST_SUITE("TraceReader") {
         ReadConfig rc;
         rc.start_byte = 2;
         rc.end_byte = 100;
-        auto lines = dftu_utils_test::ok(
-            collect_lines(dftu_utils_test::ok_items(reader.read_lines(rc)))
-                .get());
+        auto lines = line_texts_read(reader, rc);
 
         REQUIRE(lines.size() == 2);
         CHECK(lines[0] == "beta");
@@ -499,56 +580,35 @@ TEST_SUITE("TraceReader") {
     }
 
     TEST_CASE("read_raw indexed and unindexed produce same chunk count") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        dstd::String index_dir = env.dir();
-        dstd::String index_path = env.get_index_path(gz_file);
+        DftTrace dft(100);
 
-        TraceReader plain_reader({.file_path = dstd::String(gz_file)});
+        auto plain_reader = dft.plain_reader();
         CHECK_FALSE(plain_reader.has_index());
         ReadConfig single_line;
         single_line.line_aligned = true;
         single_line.multi_line = false;
-        auto plain_chunks = dftu_utils_test::ok(
-            count_raw_chunks(
-                dftu_utils_test::ok_items(plain_reader.read_raw(single_line)))
-                .get());
+        auto plain_chunks = raw_chunks_read(plain_reader, single_line);
 
-        auto indexer = dftu_utils_test::create_indexer(gz_file, index_path,
-                                                       32 * 1024 * 1024, false);
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-
-        TraceReader indexed_reader({.file_path = dstd::String(gz_file),
-                                    .index_dir = dstd::String(index_dir)});
+        auto indexer = dft.build_index();
+        auto indexed_reader = dft.indexed_reader();
         CHECK(indexed_reader.has_index());
-        auto indexed_chunks = dftu_utils_test::ok(
-            count_raw_chunks(
-                dftu_utils_test::ok_items(indexed_reader.read_raw(single_line)))
-                .get());
+        auto indexed_chunks = raw_chunks_read(indexed_reader, single_line);
 
         CHECK(plain_chunks > 0);
         CHECK(plain_chunks == indexed_chunks);
     }
 
     TEST_CASE("read_raw small buffer_size produces more chunks") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(100);
+        auto reader = dft.plain_reader();
 
         ReadConfig large_buf;
         large_buf.buffer_size = 4 * 1024 * 1024;
-        auto large_chunks = dftu_utils_test::ok(
-            count_raw_chunks(
-                dftu_utils_test::ok_items(reader.read_raw(large_buf)))
-                .get());
+        auto large_chunks = raw_chunks_read(reader, large_buf);
 
         ReadConfig small_buf;
         small_buf.buffer_size = 256;
-        auto small_chunks = dftu_utils_test::ok(
-            count_raw_chunks(
-                dftu_utils_test::ok_items(reader.read_raw(small_buf)))
-                .get());
+        auto small_chunks = raw_chunks_read(reader, small_buf);
 
         CHECK(large_chunks > 0);
         CHECK(small_chunks > 0);
@@ -556,46 +616,36 @@ TEST_SUITE("TraceReader") {
     }
 
     TEST_CASE("Query filters matching events") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(100);
+        auto reader = dft.plain_reader();
 
-        auto all = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines())).get());
+        auto all = lines_read(reader);
         REQUIRE(all > 0);
 
         ReadConfig rc;
         rc.query = R"(cat == "POSIX")";
-        auto matched = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines(rc)))
-                .get());
+        auto matched = lines_read(reader, rc);
         CHECK(matched > 0);
         CHECK(matched <= all);
     }
 
     TEST_CASE("Query with no matches returns zero lines") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(100);
+        auto reader = dft.plain_reader();
 
         ReadConfig rc;
         rc.query = R"(cat == "NONEXISTENT")";
-        auto matched = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines(rc)))
-                .get());
+        auto matched = lines_read(reader, rc);
         CHECK(matched == 0);
     }
 
     TEST_CASE("Query filters by name") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(100);
+        auto reader = dft.plain_reader();
 
         ReadConfig rc;
         rc.query = R"(name == "read")";
-        auto lines = dftu_utils_test::ok(
-            collect_lines(dftu_utils_test::ok_items(reader.read_lines(rc)))
-                .get());
+        auto lines = line_texts_read(reader, rc);
         CHECK(lines.size() > 0);
         for (const auto& line : lines) {
             CHECK(line.find("\"name\":\"read\"") != dstd::String::npos);
@@ -616,23 +666,13 @@ TEST_SUITE("TraceReader") {
             dstd::fs::write_file(dstd::PathView(test_file), out).discard();
         }
 
-        const auto uncompressed_size = dstd::fs::file_size(test_file).value();
-        auto gz_file = gzip_fixture(dstd::String(test_file.str()));
-
-        TraceReader reader({.file_path = dstd::String(gz_file)});
-
-        ReadConfig rc;
-        rc.start_byte = 0;
-        rc.end_byte = uncompressed_size;
-        rc.query = R"(name == "write")";
-        auto lines = dftu_utils_test::ok(
-            collect_lines(dftu_utils_test::ok_items(reader.read_lines(rc)))
-                .get());
+        const GzTrace gz = gzip_trace(test_file);
+        auto lines = query_lines(gz, R"(name == "write")");
 
         REQUIRE(lines.size() == 1);
         CHECK(lines[0].find(R"("name":"write")") != dstd::String::npos);
 
-        dstd::fs::remove(gz_file).discard();
+        dstd::fs::remove(gz.gz_file).discard();
     }
 
     TEST_CASE("Query keeps the lines the DOM parser refuses") {
@@ -654,23 +694,14 @@ TEST_SUITE("TraceReader") {
                        "\n";
             dstd::fs::write_file(dstd::PathView(test_file), out).discard();
         }
-        const auto uncompressed_size = dstd::fs::file_size(test_file).value();
-        auto gz_file = gzip_fixture(dstd::String(test_file.str()));
-
-        TraceReader reader({.file_path = dstd::String(gz_file)});
-        ReadConfig rc;
-        rc.start_byte = 0;
-        rc.end_byte = uncompressed_size;
-        rc.query = R"(name == "write")";
-        auto lines = dftu_utils_test::ok(
-            collect_lines(dftu_utils_test::ok_items(reader.read_lines(rc)))
-                .get());
+        const GzTrace gz = gzip_trace(test_file);
+        auto lines = query_lines(gz, R"(name == "write")");
 
         REQUIRE(lines.size() == static_cast<std::size_t>(REFUSED_KINDS));
         for (const auto& line : lines)
             CHECK(line.find(R"("name":"write")") != dstd::String::npos);
 
-        dstd::fs::remove(gz_file).discard();
+        dstd::fs::remove(gz.gz_file).discard();
     }
 
     TEST_CASE("Query keeps a line nested 100000 deep") {
@@ -687,20 +718,12 @@ TEST_SUITE("TraceReader") {
             }
             dstd::fs::write_file(dstd::PathView(test_file), out).discard();
         }
-        const auto uncompressed_size = dstd::fs::file_size(test_file).value();
-        auto gz_file = gzip_fixture(dstd::String(test_file.str()));
-        TraceReader reader({.file_path = dstd::String(gz_file)});
-        ReadConfig rc;
-        rc.start_byte = 0;
-        rc.end_byte = uncompressed_size;
-        rc.query = R"(name == "write")";
-        auto lines = dftu_utils_test::ok(
-            collect_lines(dftu_utils_test::ok_items(reader.read_lines(rc)))
-                .get());
+        const GzTrace gz = gzip_trace(test_file);
+        auto lines = query_lines(gz, R"(name == "write")");
         REQUIRE(lines.size() == 1);
         CHECK(lines[0].find(R"("name":"write")") != dstd::String::npos);
         CHECK(lines[0].size() > 200000);
-        dstd::fs::remove(gz_file).discard();
+        dstd::fs::remove(gz.gz_file).discard();
     }
 
     TEST_CASE("The time metric is read from a line the DOM parser refuses") {
@@ -726,74 +749,51 @@ TEST_SUITE("TraceReader") {
     }
 
     TEST_CASE("Query with AND narrows results") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(100);
+        auto reader = dft.plain_reader();
 
         ReadConfig rc_cat;
         rc_cat.query = R"(cat == "POSIX")";
-        auto cat_count = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines(rc_cat)))
-                .get());
+        auto cat_count = lines_read(reader, rc_cat);
 
         ReadConfig rc_both;
         rc_both.query = R"(cat == "POSIX" and name == "read")";
-        auto both_count = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines(rc_both)))
-                .get());
+        auto both_count = lines_read(reader, rc_both);
 
         CHECK(both_count > 0);
         CHECK(both_count <= cat_count);
     }
 
     TEST_CASE("Query with OR widens results") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(100);
+        auto reader = dft.plain_reader();
 
         ReadConfig rc_read;
         rc_read.query = R"(name == "read")";
-        auto read_count = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines(rc_read)))
-                .get());
+        auto read_count = lines_read(reader, rc_read);
 
         ReadConfig rc_write;
         rc_write.query = R"(name == "write")";
-        auto write_count = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines(rc_write)))
-                .get());
+        auto write_count = lines_read(reader, rc_write);
 
         ReadConfig rc_or;
         rc_or.query = R"(name == "read" or name == "write")";
-        auto or_count = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines(rc_or)))
-                .get());
+        auto or_count = lines_read(reader, rc_or);
 
         CHECK(or_count == read_count + write_count);
     }
 
     TEST_CASE("Query works with index") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        dstd::String index_dir = env.dir();
-        dstd::String index_path = env.get_index_path(gz_file);
+        DftTrace dft(100);
 
-        auto indexer = dftu_utils_test::create_indexer(gz_file, index_path,
-                                                       32 * 1024 * 1024, false);
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-        REQUIRE(
-            dstd::fs::exists(determine_index_path(gz_file, index_dir)).value());
+        auto indexer = dft.build_index();
 
-        TraceReader reader({.file_path = dstd::String(gz_file),
-                            .index_dir = dstd::String(index_dir)});
+        auto reader = dft.indexed_reader();
         CHECK(reader.has_index());
 
         ReadConfig rc;
         rc.query = R"(name == "read")";
-        auto lines = dftu_utils_test::ok(
-            collect_lines(dftu_utils_test::ok_items(reader.read_lines(rc)))
-                .get());
+        auto lines = line_texts_read(reader, rc);
         CHECK(lines.size() > 0);
         for (const auto& line : lines) {
             CHECK(line.find("\"name\":\"read\"") != dstd::String::npos);
@@ -801,75 +801,43 @@ TEST_SUITE("TraceReader") {
     }
 
     TEST_CASE("Query combines with line range") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(100);
+        auto reader = dft.plain_reader();
 
         ReadConfig rc;
         rc.start_line = 1;
         rc.end_line = 20;
         rc.query = R"(cat == "POSIX")";
-        auto matched = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines(rc)))
-                .get());
+        auto matched = lines_read(reader, rc);
         CHECK(matched <= 20);
     }
 
     TEST_CASE("Empty query string reads all") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(100);
+        auto reader = dft.plain_reader();
 
-        auto all = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines())).get());
+        auto all = lines_read(reader);
 
         ReadConfig rc;
         rc.query = "";
-        auto with_empty = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines(rc)))
-                .get());
+        auto with_empty = lines_read(reader, rc);
 
         CHECK(all == with_empty);
     }
 
     TEST_CASE("Query with index filters events per-line") {
         TestEnvironment env(100);
-        dstd::String pfw = env.dir() + "/multi_cat.pfw";
-        {
-            dstd::String out;
-            for (int i = 0; i < 200; ++i) {
-                dstd::fmt_append<
-                    "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":"
-                    "1,\"tid\":1,\"ts\":{}{}\n">(out, (1000 + i),
-                                                 R"(,"dur":10,"args":{}})");
-            }
-            for (int i = 0; i < 200; ++i) {
-                dstd::fmt_append<
-                    "{\"ph\":1,\"name\":\"train\",\"cat\":\"COMPUTE\","
-                    "\"pid\":1,\"tid\":1,\"ts\":{}{}\n">(
-                    out, (100000 + i), R"(,"dur":500,"args":{}})");
-            }
-            dstd::fs::write_file(dstd::PathView(pfw), out).discard();
-        }
-        dstd::String gz = pfw + ".gz";
-        REQUIRE(dftu_utils_test::compress_file_to_gzip(pfw, gz));
-        dstd::fs::remove(pfw).discard();
-
-        REQUIRE(dftu_utils_test::build_index(gz));
+        dstd::String gz = indexed_events_gz(env, "multi_cat", 200, 200, 1);
 
         TraceReader reader({.file_path = dstd::String(gz)});
         REQUIRE(reader.has_index());
 
-        auto all = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines())).get());
+        auto all = lines_read(reader);
         REQUIRE(all == 400);
 
         ReadConfig rc_posix;
         rc_posix.query = R"(cat == "POSIX")";
-        auto posix_lines =
-            dftu_utils_test::ok(collect_lines(dftu_utils_test::ok_items(
-                                                  reader.read_lines(rc_posix)))
-                                    .get());
+        auto posix_lines = line_texts_read(reader, rc_posix);
         CHECK(posix_lines.size() == 200);
         for (const auto& line : posix_lines) {
             CHECK(line.find("\"cat\":\"POSIX\"") != dstd::String::npos);
@@ -877,62 +845,35 @@ TEST_SUITE("TraceReader") {
 
         ReadConfig rc_compute;
         rc_compute.query = R"(cat == "COMPUTE")";
-        auto compute_lines = dftu_utils_test::ok(
-            collect_lines(
-                dftu_utils_test::ok_items(reader.read_lines(rc_compute)))
-                .get());
+        auto compute_lines = line_texts_read(reader, rc_compute);
         CHECK(compute_lines.size() == 200);
 
         ReadConfig rc_none;
         rc_none.query = R"(cat == "NONEXISTENT")";
-        auto none_lines = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines(rc_none)))
-                .get());
+        auto none_lines = lines_read(reader, rc_none);
         CHECK(none_lines == 0);
     }
 
     TEST_CASE("Query file-level skip for raw bytes") {
         TestEnvironment env(100);
-        dstd::String pfw = env.dir() + "/raw_skip.pfw";
-        {
-            dstd::String out;
-            for (int i = 0; i < 100; ++i) {
-                dstd::fmt_append<
-                    "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":"
-                    "1,\"tid\":1,\"ts\":{}{}\n">(out, (1000 + i),
-                                                 R"(,"dur":10,"args":{}})");
-            }
-            dstd::fs::write_file(dstd::PathView(pfw), out).discard();
-        }
-        dstd::String gz = pfw + ".gz";
-        REQUIRE(dftu_utils_test::compress_file_to_gzip(pfw, gz));
-        dstd::fs::remove(pfw).discard();
-
-        REQUIRE(dftu_utils_test::build_index(gz));
+        dstd::String gz = indexed_events_gz(env, "raw_skip", 100, 0, 1);
 
         TraceReader reader({.file_path = dstd::String(gz)});
         REQUIRE(reader.has_index());
 
-        auto all_bytes = dftu_utils_test::ok(
-            count_raw_bytes(dftu_utils_test::ok_items(reader.read_raw()))
-                .get());
+        auto all_bytes = raw_bytes_read(reader);
         REQUIRE(all_bytes > 0);
 
         // No match → file-level skip → zero bytes
         ReadConfig rc_none;
         rc_none.query = R"(cat == "NONEXISTENT")";
-        auto none_bytes = dftu_utils_test::ok(
-            count_raw_bytes(dftu_utils_test::ok_items(reader.read_raw(rc_none)))
-                .get());
+        auto none_bytes = raw_bytes_read(reader, rc_none);
         CHECK(none_bytes == 0);
 
         // Match → all bytes (no per-event filtering for raw)
         ReadConfig rc_posix;
         rc_posix.query = R"(cat == "POSIX")";
-        auto posix_bytes =
-            dftu_utils_test::ok(count_raw_bytes(dftu_utils_test::ok_items(
-                                                    reader.read_raw(rc_posix)))
-                                    .get());
+        auto posix_bytes = raw_bytes_read(reader, rc_posix);
         CHECK(posix_bytes == all_bytes);
     }
 
@@ -948,49 +889,23 @@ TEST_SUITE("TraceReader") {
         // COMPUTE events cluster in one checkpoint in the middle.
         dstd::String pad(400, 'x');
         {
-            dstd::String out;
-            for (int i = 0; i < POSIX_BEFORE; ++i) {
-                dstd::fmt_append<
-                    "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":"
-                    "1,\"tid\":1,\"ts\":{},\"dur\":10,\"args\":{\"pad\":\"{}\"}"
-                    "}\n">(out, (1000 + i), pad);
-            }
-            for (int i = 0; i < COMPUTE_COUNT; ++i) {
-                dstd::fmt_append<
-                    "{\"ph\":1,\"name\":\"train\",\"cat\":\"COMPUTE\","
-                    "\"pid\":2,\"tid\":2,\"ts\":{},\"dur\":500,\"args\":{"
-                    "\"pad\":\"{}\"}}\n">(out, (100000 + i), pad);
-            }
-            for (int i = 0; i < POSIX_AFTER; ++i) {
-                dstd::fmt_append<
-                    "{\"ph\":1,\"name\":\"write\",\"cat\":\"POSIX\","
-                    "\"pid\":1,\"tid\":1,\"ts\":{},\"dur\":10,\"args\":{"
-                    "\"pad\":\"{}\"}}\n">(out, (200000 + i), pad);
-            }
+            dstd::String out =
+                padded_events(pad, POSIX_BEFORE, COMPUTE_COUNT, POSIX_AFTER);
             dstd::fs::write_file(dstd::PathView(pfw), out).discard();
         }
-        dstd::String gz = pfw + ".gz";
-        REQUIRE(dftu_utils_test::compress_file_to_gzip(pfw, gz));
-        dstd::fs::remove(pfw).discard();
-
-        REQUIRE(dftu_utils_test::build_index(gz, "",
-                                             /*checkpoint_size=*/32 * 1024));
+        dstd::String gz = gzip_and_index(pfw, 32 * 1024);
 
         TraceReader reader(
             {.file_path = dstd::String(gz), .checkpoint_size = 32 * 1024});
         REQUIRE(reader.has_index());
 
-        auto all = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines())).get());
+        auto all = lines_read(reader);
         REQUIRE(all == TOTAL);
 
         // Selective query: only COMPUTE events (5 out of 205)
         ReadConfig rc_compute;
         rc_compute.query = R"(cat == "COMPUTE")";
-        auto compute_lines = dftu_utils_test::ok(
-            collect_lines(
-                dftu_utils_test::ok_items(reader.read_lines(rc_compute)))
-                .get());
+        auto compute_lines = line_texts_read(reader, rc_compute);
         CHECK(compute_lines.size() == COMPUTE_COUNT);
         for (const auto& line : compute_lines) {
             CHECK(line.find("\"cat\":\"COMPUTE\"") != dstd::String::npos);
@@ -999,31 +914,23 @@ TEST_SUITE("TraceReader") {
         // Full category query should still return all POSIX
         ReadConfig rc_posix;
         rc_posix.query = R"(cat == "POSIX")";
-        auto posix_lines =
-            dftu_utils_test::ok(collect_lines(dftu_utils_test::ok_items(
-                                                  reader.read_lines(rc_posix)))
-                                    .get());
+        auto posix_lines = line_texts_read(reader, rc_posix);
         CHECK(posix_lines.size() == POSIX_BEFORE + POSIX_AFTER);
 
         // No match
         ReadConfig rc_none;
         rc_none.query = R"(cat == "NONEXISTENT")";
-        auto none_lines = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines(rc_none)))
-                .get());
+        auto none_lines = lines_read(reader, rc_none);
         CHECK(none_lines == 0);
     }
 }
 
 TEST_SUITE("TraceReader::read_json") {
     TEST_CASE("read_json returns parsed events") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(100);
+        auto reader = dft.plain_reader();
 
-        auto events = dftu_utils_test::ok(
-            collect_json_events(dftu_utils_test::ok_items(reader.read_json()))
-                .get());
+        auto events = json_events_read(reader);
         CHECK(events.size() > 0);
         for (const auto& ev : events) {
             CHECK(ev.ph != 0);
@@ -1031,34 +938,25 @@ TEST_SUITE("TraceReader::read_json") {
     }
 
     TEST_CASE("read_json count matches read_lines count") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(100);
+        auto reader = dft.plain_reader();
 
-        auto line_count = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines())).get());
-        auto json_count = dftu_utils_test::ok(
-            count_json_lines(dftu_utils_test::ok_items(reader.read_json()))
-                .get());
+        auto line_count = lines_read(reader);
+        auto json_count = json_lines_read(reader);
         CHECK(json_count <= line_count);
         CHECK(json_count > 0);
     }
 
     TEST_CASE("read_json query filters events") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(100);
+        auto reader = dft.plain_reader();
 
-        auto all = dftu_utils_test::ok(
-            count_json_lines(dftu_utils_test::ok_items(reader.read_json()))
-                .get());
+        auto all = json_lines_read(reader);
         REQUIRE(all > 0);
 
         ReadConfig rc;
         rc.query = R"(cat == "POSIX")";
-        auto events = dftu_utils_test::ok(
-            collect_json_events(dftu_utils_test::ok_items(reader.read_json(rc)))
-                .get());
+        auto events = json_events_read(reader, rc);
         CHECK(events.size() > 0);
         CHECK(events.size() <= all);
         for (const auto& ev : events) {
@@ -1067,28 +965,22 @@ TEST_SUITE("TraceReader::read_json") {
     }
 
     TEST_CASE("read_json query with no matches returns zero") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(100);
+        auto reader = dft.plain_reader();
 
         ReadConfig rc;
         rc.query = R"(cat == "NONEXISTENT")";
-        auto n = dftu_utils_test::ok(
-            count_json_lines(dftu_utils_test::ok_items(reader.read_json(rc)))
-                .get());
+        auto n = json_lines_read(reader, rc);
         CHECK(n == 0);
     }
 
     TEST_CASE("read_json with AND query") {
-        TestEnvironment env(100);
-        dstd::String gz_file = env.create_dft_test_gzip_file(100);
-        TraceReader reader({.file_path = dstd::String(gz_file)});
+        DftTrace dft(100);
+        auto reader = dft.plain_reader();
 
         ReadConfig rc;
         rc.query = R"(cat == "POSIX" and name == "read")";
-        auto events = dftu_utils_test::ok(
-            collect_json_events(dftu_utils_test::ok_items(reader.read_json(rc)))
-                .get());
+        auto events = json_events_read(reader, rc);
         CHECK(events.size() > 0);
         for (const auto& ev : events) {
             CHECK(ev.cat == "POSIX");
@@ -1101,18 +993,7 @@ TEST_SUITE("TraceReader::read_json") {
         dstd::String pfw = env.dir() + "/json_vs_lines.pfw";
         {
             dstd::String out;
-            for (int i = 0; i < 100; ++i) {
-                dstd::fmt_append<
-                    "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":"
-                    "1,\"tid\":1,\"ts\":{}{}\n">(out, (1000 + i),
-                                                 R"(,"dur":10,"args":{}})");
-            }
-            for (int i = 0; i < 50; ++i) {
-                dstd::fmt_append<
-                    "{\"ph\":1,\"name\":\"train\",\"cat\":\"COMPUTE\","
-                    "\"pid\":2,\"tid\":2,\"ts\":{}{}\n">(
-                    out, (100000 + i), R"(,"dur":500,"args":{}})");
-            }
+            append_plain_events(out, 100, 50, 2);
             dstd::fs::write_file(dstd::PathView(pfw), out).discard();
         }
 
@@ -1122,12 +1003,8 @@ TEST_SUITE("TraceReader::read_json") {
 
         ReadConfig rc;
         rc.query = R"(cat == "POSIX")";
-        auto line_count = dftu_utils_test::ok(
-            count_lines(dftu_utils_test::ok_items(reader.read_lines(rc)))
-                .get());
-        auto json_count = dftu_utils_test::ok(
-            count_json_lines(dftu_utils_test::ok_items(reader.read_json(rc)))
-                .get());
+        auto line_count = lines_read(reader, rc);
+        auto json_count = json_lines_read(reader, rc);
         CHECK(line_count == json_count);
         CHECK(json_count == 100);
 
@@ -1139,33 +1016,10 @@ TEST_SUITE("TraceReader::read_json") {
         dstd::String pfw = env.dir() + "/json_indexed.pfw";
         dstd::String pad(400, 'x');
         {
-            dstd::String out;
-            for (int i = 0; i < 100; ++i) {
-                dstd::fmt_append<
-                    "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":"
-                    "1,\"tid\":1,\"ts\":{},\"dur\":10,\"args\":{\"pad\":\"{}\"}"
-                    "}\n">(out, (1000 + i), pad);
-            }
-            for (int i = 0; i < 5; ++i) {
-                dstd::fmt_append<
-                    "{\"ph\":1,\"name\":\"train\",\"cat\":\"COMPUTE\","
-                    "\"pid\":2,\"tid\":2,\"ts\":{},\"dur\":500,\"args\":{"
-                    "\"pad\":\"{}\"}}\n">(out, (100000 + i), pad);
-            }
-            for (int i = 0; i < 100; ++i) {
-                dstd::fmt_append<
-                    "{\"ph\":1,\"name\":\"write\",\"cat\":\"POSIX\","
-                    "\"pid\":1,\"tid\":1,\"ts\":{},\"dur\":10,\"args\":{"
-                    "\"pad\":\"{}\"}}\n">(out, (200000 + i), pad);
-            }
+            dstd::String out = padded_events(pad, 100, 5, 100);
             dstd::fs::write_file(dstd::PathView(pfw), out).discard();
         }
-        dstd::String gz = pfw + ".gz";
-        REQUIRE(dftu_utils_test::compress_file_to_gzip(pfw, gz));
-        dstd::fs::remove(pfw).discard();
-
-        REQUIRE(dftu_utils_test::build_index(gz, "",
-                                             /*checkpoint_size=*/32 * 1024));
+        dstd::String gz = gzip_and_index(pfw, 32 * 1024);
 
         TraceReader reader(
             {.file_path = dstd::String(gz), .checkpoint_size = 32 * 1024});
@@ -1173,9 +1027,7 @@ TEST_SUITE("TraceReader::read_json") {
 
         ReadConfig rc;
         rc.query = R"(cat == "COMPUTE")";
-        auto events = dftu_utils_test::ok(
-            collect_json_events(dftu_utils_test::ok_items(reader.read_json(rc)))
-                .get());
+        auto events = json_events_read(reader, rc);
         CHECK(events.size() == 5);
         for (const auto& ev : events) {
             CHECK(ev.cat == "COMPUTE");
@@ -1183,18 +1035,12 @@ TEST_SUITE("TraceReader::read_json") {
 
         ReadConfig rc_posix;
         rc_posix.query = R"(cat == "POSIX")";
-        auto posix_count = dftu_utils_test::ok(
-            count_json_lines(
-                dftu_utils_test::ok_items(reader.read_json(rc_posix)))
-                .get());
+        auto posix_count = json_lines_read(reader, rc_posix);
         CHECK(posix_count == 200);
 
         ReadConfig rc_none;
         rc_none.query = R"(cat == "NONEXISTENT")";
-        auto none_count =
-            dftu_utils_test::ok(count_json_lines(dftu_utils_test::ok_items(
-                                                     reader.read_json(rc_none)))
-                                    .get());
+        auto none_count = json_lines_read(reader, rc_none);
         CHECK(none_count == 0);
     }
 
@@ -1212,9 +1058,7 @@ TEST_SUITE("TraceReader::read_json") {
         auto gz_file = gzip_fixture(dstd::String(test_file.str()));
 
         TraceReader reader({.file_path = dstd::String(gz_file)});
-        auto events = dftu_utils_test::ok(
-            collect_json_events(dftu_utils_test::ok_items(reader.read_json()))
-                .get());
+        auto events = json_events_read(reader);
         REQUIRE(events.size() == 1);
         CHECK(events[0].name == "read");
         CHECK(events[0].cat == "POSIX");
@@ -1230,21 +1074,12 @@ namespace {
 // an index. Returns the line count the reader keeps.
 std::size_t read_kept(dstd::Span<const dstd::String> lines,
                       dstd::StringView query, bool indexed) {
-    dstd::String content;
-    for (const auto& l : lines) content += l + "\n";
-    const dstd::Path dir = make_unique_test_path("malformed_reader");
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw((dir / "trace.pfw").str());
-    REQUIRE(dstd::fs::write_file(dstd::PathView(pfw), content).has_value());
-    const dstd::String gz = gzip_fixture(pfw);
-    if (indexed) REQUIRE(dftu_utils_test::build_index(gz));
+    const dstd::String gz = gzip_lines("malformed_reader", lines, indexed);
     TraceReader reader({.file_path = gz});
     REQUIRE(reader.has_index() == indexed);
     ReadConfig rc;
     rc.query = query;
-    return dftu_utils_test::ok(
-        count_json_lines(dftu_utils_test::ok_items(reader.read_json(rc)))
-            .get());
+    return json_lines_read(reader, rc);
 }
 
 }  // namespace
@@ -1417,6 +1252,25 @@ struct WindowFixture {
     dstd::Vector<dstd::String> lines;
     dstd::Vector<std::size_t> starts;
     std::size_t total = 0;
+
+    void add_hex_line(dstd::String& content, std::mt19937_64& rng,
+                      std::size_t size) {
+        static const char HEX[] = "0123456789abcdef";
+        dstd::String line =
+            dstd::fmt<"{\"name\":\"read\",\"ph\":1,\"id\":{},\"pad\":\"">(
+                lines.size());
+        for (std::size_t i = 0; i < size; ++i) line.push_back(HEX[rng() & 15]);
+        line += R"("})";
+        starts.push_back(content.size());
+        content += line;
+        content += "\n";
+        lines.push_back(std::move(line));
+    }
+
+    void write_gzip(dstd::StringView tag, dstd::StringView content) {
+        total = content.size();
+        gz = gzip_text(tag, content);
+    }
 };
 
 // Lines long and short around the sizes a line start search could assume.
@@ -1424,28 +1278,13 @@ WindowFixture window_fixture(std::size_t rounds, std::size_t checkpoint_size) {
     WindowFixture f;
     dstd::String content;
     const std::size_t sizes[] = {40, 400, 511, 512, 513, 600, 3000, 20000};
-    static const char HEX[] = "0123456789abcdef";
     std::mt19937_64 rng(7);
     for (std::size_t round = 0; round < rounds; ++round) {
         for (const std::size_t size : sizes) {
-            dstd::String line =
-                dstd::fmt<"{\"name\":\"read\",\"ph\":1,\"id\":{},\"pad\":\"">(
-                    f.lines.size());
-            for (std::size_t i = 0; i < size; ++i)
-                line.push_back(HEX[rng() & 15]);
-            line += R"("})";
-            f.starts.push_back(content.size());
-            content += line;
-            content += "\n";
-            f.lines.push_back(std::move(line));
+            f.add_hex_line(content, rng, size);
         }
     }
-    f.total = content.size();
-    const dstd::Path dir = make_unique_test_path("byte_windows");
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw((dir / "trace.pfw").str());
-    REQUIRE(dstd::fs::write_file(dstd::PathView(pfw), content).has_value());
-    f.gz = gzip_fixture(pfw);
+    f.write_gzip("byte_windows", content);
     REQUIRE(dftu_utils_test::build_index(f.gz, "", checkpoint_size));
     return f;
 }
@@ -1463,10 +1302,7 @@ void check_windows(const WindowFixture& f, dstd::Vector<std::size_t> cuts) {
         rc.end_byte = cuts[i + 1];
         TraceReader reader({.file_path = f.gz});
         REQUIRE(reader.has_index());
-        for (auto& l : dftu_utils_test::ok(
-                 collect_lines(dftu_utils_test::ok_items(reader.read_lines(rc)))
-                     .get()))
-            raw.push_back(std::move(l));
+        for (auto& l : line_texts_read(reader, rc)) raw.push_back(std::move(l));
         for (auto& l :
              dftu_utils_test::ok(collect_json_text(dftu_utils_test::ok_items(
                                                        reader.read_json(rc)))
@@ -1546,15 +1382,7 @@ static CoroTask<void> collect_odd_json(AsyncGenerator<JsonLine> gen,
 
 dstd::String write_odd_trace(dstd::Span<const dstd::String> lines,
                              bool indexed) {
-    dstd::String content;
-    for (const auto& l : lines) content += l + "\n";
-    const dstd::Path dir = make_unique_test_path("odd_reader");
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw((dir / "trace.pfw").str());
-    REQUIRE(dstd::fs::write_file(dstd::PathView(pfw), content).has_value());
-    const dstd::String gz = gzip_fixture(pfw);
-    if (indexed) REQUIRE(dftu_utils_test::build_index(gz));
-    return gz;
+    return gzip_lines("odd_reader", lines, indexed);
 }
 
 }  // namespace
@@ -1658,10 +1486,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                     TraceReader reader({.file_path = gz});
                     ReadConfig rc;
                     rc.query = query;
-                    CHECK(dftu_utils_test::ok(
-                              count_json_lines(dftu_utils_test::ok_items(
-                                                   reader.read_json(rc)))
-                                  .get()) == 2);
+                    CHECK(json_lines_read(reader, rc) == 2);
                 }
             }
         }
@@ -1749,19 +1574,14 @@ TEST_SUITE("TraceReader valid but odd values") {
                 rc.query = R"(x != "zzz" or name == "read")";
                 {
                     TraceReader reader({.file_path = gz});
-                    CHECK(dftu_utils_test::ok(
-                              count_json_lines(dftu_utils_test::ok_items(
-                                                   reader.read_json(rc)))
-                                  .get()) == 2);
+                    CHECK(json_lines_read(reader, rc) == 2);
                     CHECK(reader.dropped_line_count() == 1);
                 }
                 ReadConfig plain;
                 {
                     TraceReader reader({.file_path = gz});
-                    CHECK(dftu_utils_test::ok(
-                              count_json_lines(dftu_utils_test::ok_items(
-                                                   reader.read_json(plain)))
-                                  .get()) == drop.plain_json_kept);
+                    CHECK(json_lines_read(reader, plain) ==
+                          drop.plain_json_kept);
                     CHECK(reader.dropped_line_count() ==
                           drop.plain_json_dropped);
                 }
@@ -1808,11 +1628,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                         {
                             TraceReader reader({.file_path = gz});
                             CHECK(reader.dropped_line_count() == 0);
-                            CHECK(
-                                dftu_utils_test::ok(
-                                    count_json_lines(dftu_utils_test::ok_items(
-                                                         reader.read_json(rc)))
-                                        .get()) == 2);
+                            CHECK(json_lines_read(reader, rc) == 2);
                             CHECK(reader.dropped_line_count() == bad_count);
                         }
                         {
@@ -1860,10 +1676,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                 rc.query = query;
                 {
                     TraceReader reader({.file_path = gz});
-                    CHECK(dftu_utils_test::ok(
-                              count_json_lines(dftu_utils_test::ok_items(
-                                                   reader.read_json(rc)))
-                                  .get()) == 0);
+                    CHECK(json_lines_read(reader, rc) == 0);
                     CHECK(reader.dropped_line_count() == 2);
                 }
             }
@@ -1886,10 +1699,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                 ReadConfig rc;
                 {
                     TraceReader reader({.file_path = gz});
-                    CHECK(dftu_utils_test::ok(
-                              count_json_lines(dftu_utils_test::ok_items(
-                                                   reader.read_json(rc)))
-                                  .get()) == 3);
+                    CHECK(json_lines_read(reader, rc) == 3);
                     CHECK(reader.dropped_line_count() == bad.json_dropped);
                 }
             }
@@ -1904,10 +1714,7 @@ TEST_SUITE("TraceReader valid but odd values") {
             CAPTURE(indexed);
             const dstd::String gz = write_odd_trace(lines, indexed);
             TraceReader reader({.file_path = gz});
-            const auto events = dftu_utils_test::ok(
-                collect_json_events(
-                    dftu_utils_test::ok_items(reader.read_json()))
-                    .get());
+            const auto events = json_events_read(reader);
             REQUIRE(events.size() == lines.size());
             CHECK(events[0].name == "a");
             CHECK(events[2].name.empty());
@@ -1939,10 +1746,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                         std::strcmp(query, "x == 5") == 0 ||
                         std::strstr(query, "and x == 5");
                     const std::size_t expected = selects_one ? 1 : 2;
-                    CHECK(dftu_utils_test::ok(
-                              count_json_lines(dftu_utils_test::ok_items(
-                                                   reader.read_json(rc)))
-                                  .get()) == expected);
+                    CHECK(json_lines_read(reader, rc) == expected);
                 }
             }
         }
@@ -1961,10 +1765,7 @@ TEST_SUITE("TraceReader valid but odd values") {
                 TraceReader reader({.file_path = gz});
                 ReadConfig rc;
                 rc.query = R"(x == 1 or name == "read")";
-                const std::size_t bad_kept = dftu_utils_test::ok(
-                    count_json_lines(
-                        dftu_utils_test::ok_items(reader.read_json(rc)))
-                        .get());
+                const std::size_t bad_kept = json_lines_read(reader, rc);
                 CHECK(bad_kept <= 1);
             }
         }
@@ -1978,26 +1779,12 @@ constexpr std::size_t LONG_LINE_BYTES = 9 * 1024 * 1024;
 WindowFixture long_line_fixture(bool indexed) {
     WindowFixture f;
     dstd::String content;
-    static const char HEX[] = "0123456789abcdef";
     std::mt19937_64 rng(11);
     const std::size_t sizes[] = {40, 400, LONG_LINE_BYTES, 40, 4000};
     for (const std::size_t size : sizes) {
-        dstd::String line =
-            dstd::fmt<"{\"name\":\"read\",\"ph\":1,\"id\":{},\"pad\":\"">(
-                f.lines.size());
-        for (std::size_t i = 0; i < size; ++i) line.push_back(HEX[rng() & 15]);
-        line += R"("})";
-        f.starts.push_back(content.size());
-        content += line;
-        content += "\n";
-        f.lines.push_back(std::move(line));
+        f.add_hex_line(content, rng, size);
     }
-    f.total = content.size();
-    const dstd::Path dir = make_unique_test_path("long_line");
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw((dir / "trace.pfw").str());
-    REQUIRE(dstd::fs::write_file(dstd::PathView(pfw), content).has_value());
-    f.gz = gzip_fixture(pfw);
+    f.write_gzip("long_line", content);
     if (indexed) REQUIRE(dftu_utils_test::build_index(f.gz, "", 1024 * 1024));
     return f;
 }
@@ -2025,10 +1812,7 @@ TEST_SUITE("TraceReader long lines") {
             TraceReader reader({.file_path = f.gz});
             REQUIRE(reader.has_index() == indexed);
             const bool lines_same =
-                dftu_utils_test::ok(
-                    collect_lines(dftu_utils_test::ok_items(
-                                      reader.read_lines(ReadConfig{})))
-                        .get()) == f.lines;
+                line_texts_read(reader, ReadConfig{}) == f.lines;
             CHECK(lines_same);
             const bool json_same =
                 dftu_utils_test::ok(

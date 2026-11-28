@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 namespace dftracer::utils::plugins {
 
@@ -43,6 +44,44 @@ using dataframe::unsupported;
 inline dstd::Result<void> ok() noexcept { return {}; }
 
 namespace detail {
+
+/// Owns one handle of a service table `Table` and frees it through the slot
+/// `Free` of that table. Move only, and a moved-from handle holds nothing.
+template <class Table, class T, void (*Table::*Free)(T*)>
+class OwnedHandle {
+   public:
+    OwnedHandle() = default;
+    OwnedHandle(const Table* e, T* p) noexcept : e_(e), p_(p) {}
+    OwnedHandle(OwnedHandle&& other) noexcept
+        : e_(other.e_), p_(std::exchange(other.p_, nullptr)) {}
+    OwnedHandle& operator=(OwnedHandle&& other) noexcept {
+        if (this != &other) {
+            reset();
+            e_ = other.e_;
+            p_ = std::exchange(other.p_, nullptr);
+        }
+        return *this;
+    }
+    OwnedHandle(const OwnedHandle&) = delete;
+    OwnedHandle& operator=(const OwnedHandle&) = delete;
+    ~OwnedHandle() { reset(); }
+
+    T* get() const noexcept { return p_; }
+    T* release() noexcept { return std::exchange(p_, nullptr); }
+    /// The slot a call fills; it must outlive the call's task.
+    T** slot() noexcept { return &p_; }
+    const Table* service() const noexcept { return e_; }
+    explicit operator bool() const noexcept { return p_ != nullptr; }
+
+   private:
+    void reset() noexcept {
+        if (p_ != nullptr && e_ != nullptr) (e_->*Free)(p_);
+        p_ = nullptr;
+    }
+
+    const Table* e_ = nullptr;
+    T* p_ = nullptr;
+};
 
 /// The ctx of the SDK callback this thread is inside, or null.
 inline thread_local dftu_ctx* t_current_ctx = nullptr;
@@ -503,38 +542,39 @@ inline AggCol argmax(dstd::CStringView value, dstd::CStringView out,
     return AggCol(AggOp::Argmax).value(value).out(out).by(by);
 }
 
+namespace detail {
+
+inline AggCol occupancy(AggOp op, dstd::CStringView ts, dstd::CStringView dur,
+                        dstd::CStringView out, double occ_cell_us) noexcept {
+    return AggCol(op).value(ts).by(dur).out(out).param(occ_cell_us);
+}
+
+}  // namespace detail
+
 /// Occupancy reductions over a (ts, dur) interval pair per group: `ts` is the
 /// event start column, `dur` its duration column, and `occ_cell_us` an
 /// optional endpoint-snap tolerance (0 = exact). Busy is the exact
 /// interval-union length (us) where depth > 0.
 inline AggCol busy(dstd::CStringView ts, dstd::CStringView dur,
                    dstd::CStringView out, double occ_cell_us = 0.0) noexcept {
-    return AggCol(AggOp::Busy).value(ts).by(dur).out(out).param(occ_cell_us);
+    return detail::occupancy(AggOp::Busy, ts, dur, out, occ_cell_us);
 }
 /// sum(dur) / busy over the same (ts, dur) window; see busy().
 inline AggCol concurrency(dstd::CStringView ts, dstd::CStringView dur,
                           dstd::CStringView out,
                           double occ_cell_us = 0.0) noexcept {
-    return AggCol(AggOp::Concurrency)
-        .value(ts)
-        .by(dur)
-        .out(out)
-        .param(occ_cell_us);
+    return detail::occupancy(AggOp::Concurrency, ts, dur, out, occ_cell_us);
 }
 /// busy / (max_end - min_ts) over the same (ts, dur) window; see busy().
 inline AggCol utilization(dstd::CStringView ts, dstd::CStringView dur,
                           dstd::CStringView out,
                           double occ_cell_us = 0.0) noexcept {
-    return AggCol(AggOp::Utilization)
-        .value(ts)
-        .by(dur)
-        .out(out)
-        .param(occ_cell_us);
+    return detail::occupancy(AggOp::Utilization, ts, dur, out, occ_cell_us);
 }
 /// Peak overlap depth over the same (ts, dur) window; see busy().
 inline AggCol active(dstd::CStringView ts, dstd::CStringView dur,
                      dstd::CStringView out, double occ_cell_us = 0.0) noexcept {
-    return AggCol(AggOp::Active).value(ts).by(dur).out(out).param(occ_cell_us);
+    return detail::occupancy(AggOp::Active, ts, dur, out, occ_cell_us);
 }
 
 }  // namespace agg

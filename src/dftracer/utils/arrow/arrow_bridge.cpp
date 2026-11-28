@@ -44,71 +44,52 @@ TimeUnit from_arrow_time_unit(ArrowTimeUnit u) {
     return static_cast<TimeUnit>(u);
 }
 
+struct TypePair {
+    TypeId id;
+    ArrowType arrow;
+};
+
+// Leaf types first; the nested types (no per-leaf import) come last.
+constexpr TypePair TYPE_PAIRS[] = {
+    {TypeId::Bool, NANOARROW_TYPE_BOOL},
+    {TypeId::Int8, NANOARROW_TYPE_INT8},
+    {TypeId::Int16, NANOARROW_TYPE_INT16},
+    {TypeId::Int32, NANOARROW_TYPE_INT32},
+    {TypeId::Int64, NANOARROW_TYPE_INT64},
+    {TypeId::Uint8, NANOARROW_TYPE_UINT8},
+    {TypeId::Uint16, NANOARROW_TYPE_UINT16},
+    {TypeId::Uint32, NANOARROW_TYPE_UINT32},
+    {TypeId::Uint64, NANOARROW_TYPE_UINT64},
+    {TypeId::Float32, NANOARROW_TYPE_FLOAT},
+    {TypeId::Float64, NANOARROW_TYPE_DOUBLE},
+    {TypeId::String, NANOARROW_TYPE_STRING},
+    {TypeId::Binary, NANOARROW_TYPE_BINARY},
+    {TypeId::Float16, NANOARROW_TYPE_HALF_FLOAT},
+    {TypeId::Date32, NANOARROW_TYPE_DATE32},
+    {TypeId::Date64, NANOARROW_TYPE_DATE64},
+    {TypeId::Time32, NANOARROW_TYPE_TIME32},
+    {TypeId::Time64, NANOARROW_TYPE_TIME64},
+    {TypeId::Timestamp, NANOARROW_TYPE_TIMESTAMP},
+    {TypeId::Duration, NANOARROW_TYPE_DURATION},
+    {TypeId::Decimal128, NANOARROW_TYPE_DECIMAL128},
+    {TypeId::Decimal256, NANOARROW_TYPE_DECIMAL256},
+    {TypeId::FixedSizeBinary, NANOARROW_TYPE_FIXED_SIZE_BINARY},
+    {TypeId::LargeString, NANOARROW_TYPE_LARGE_STRING},
+    {TypeId::LargeBinary, NANOARROW_TYPE_LARGE_BINARY},
+    {TypeId::List, NANOARROW_TYPE_LIST},
+    {TypeId::Struct, NANOARROW_TYPE_STRUCT},
+    {TypeId::LargeList, NANOARROW_TYPE_LARGE_LIST},
+    {TypeId::FixedSizeList, NANOARROW_TYPE_FIXED_SIZE_LIST},
+    {TypeId::Map, NANOARROW_TYPE_MAP},
+};
+constexpr std::size_t NESTED_TYPE_COUNT = 5;
+constexpr std::size_t LEAF_TYPE_COUNT =
+    sizeof(TYPE_PAIRS) / sizeof(TYPE_PAIRS[0]) - NESTED_TYPE_COUNT;
+
+// TypeId::Unknown is a schema-only marker, never a real Series' type.
 ArrowType to_arrow_type(TypeId t) {
-    switch (t) {
-        case TypeId::Bool:
-            return NANOARROW_TYPE_BOOL;
-        case TypeId::Int8:
-            return NANOARROW_TYPE_INT8;
-        case TypeId::Int16:
-            return NANOARROW_TYPE_INT16;
-        case TypeId::Int32:
-            return NANOARROW_TYPE_INT32;
-        case TypeId::Int64:
-            return NANOARROW_TYPE_INT64;
-        case TypeId::Uint8:
-            return NANOARROW_TYPE_UINT8;
-        case TypeId::Uint16:
-            return NANOARROW_TYPE_UINT16;
-        case TypeId::Uint32:
-            return NANOARROW_TYPE_UINT32;
-        case TypeId::Uint64:
-            return NANOARROW_TYPE_UINT64;
-        case TypeId::Float32:
-            return NANOARROW_TYPE_FLOAT;
-        case TypeId::Float64:
-            return NANOARROW_TYPE_DOUBLE;
-        case TypeId::String:
-            return NANOARROW_TYPE_STRING;
-        case TypeId::Binary:
-            return NANOARROW_TYPE_BINARY;
-        case TypeId::List:
-            return NANOARROW_TYPE_LIST;
-        case TypeId::Struct:
-            return NANOARROW_TYPE_STRUCT;
-        case TypeId::Float16:
-            return NANOARROW_TYPE_HALF_FLOAT;
-        case TypeId::Date32:
-            return NANOARROW_TYPE_DATE32;
-        case TypeId::Date64:
-            return NANOARROW_TYPE_DATE64;
-        case TypeId::Time32:
-            return NANOARROW_TYPE_TIME32;
-        case TypeId::Time64:
-            return NANOARROW_TYPE_TIME64;
-        case TypeId::Timestamp:
-            return NANOARROW_TYPE_TIMESTAMP;
-        case TypeId::Duration:
-            return NANOARROW_TYPE_DURATION;
-        case TypeId::Decimal128:
-            return NANOARROW_TYPE_DECIMAL128;
-        case TypeId::Decimal256:
-            return NANOARROW_TYPE_DECIMAL256;
-        case TypeId::FixedSizeBinary:
-            return NANOARROW_TYPE_FIXED_SIZE_BINARY;
-        case TypeId::LargeString:
-            return NANOARROW_TYPE_LARGE_STRING;
-        case TypeId::LargeBinary:
-            return NANOARROW_TYPE_LARGE_BINARY;
-        case TypeId::LargeList:
-            return NANOARROW_TYPE_LARGE_LIST;
-        case TypeId::FixedSizeList:
-            return NANOARROW_TYPE_FIXED_SIZE_LIST;
-        case TypeId::Map:
-            return NANOARROW_TYPE_MAP;
-        case TypeId::Unknown:
-            break;  // schema-only marker, never a real Series' type
-    }
+    for (const auto& pair : TYPE_PAIRS)
+        if (pair.id == t) return pair.arrow;
     return NANOARROW_TYPE_UNINITIALIZED;
 }
 
@@ -117,90 +98,23 @@ ArrowType to_arrow_type(TypeId t) {
 // LargeList/FixedSizeList/Struct/Map/DICTIONARY are handled by their own
 // import_* functions before this is reached.
 bool from_arrow_type(const ArrowSchemaView& view, TypeId& out) {
-    switch (view.type) {
-        case NANOARROW_TYPE_BOOL:
-            out = TypeId::Bool;
-            return true;
-        case NANOARROW_TYPE_INT8:
-            out = TypeId::Int8;
-            return true;
-        case NANOARROW_TYPE_INT16:
-            out = TypeId::Int16;
-            return true;
-        case NANOARROW_TYPE_INT32:
-            out = TypeId::Int32;
-            return true;
-        case NANOARROW_TYPE_INT64:
-            out = TypeId::Int64;
-            return true;
-        case NANOARROW_TYPE_UINT8:
-            out = TypeId::Uint8;
-            return true;
-        case NANOARROW_TYPE_UINT16:
-            out = TypeId::Uint16;
-            return true;
-        case NANOARROW_TYPE_UINT32:
-            out = TypeId::Uint32;
-            return true;
-        case NANOARROW_TYPE_UINT64:
-            out = TypeId::Uint64;
-            return true;
-        case NANOARROW_TYPE_FLOAT:
-            out = TypeId::Float32;
-            return true;
-        case NANOARROW_TYPE_DOUBLE:
-            out = TypeId::Float64;
-            return true;
-        case NANOARROW_TYPE_STRING:
-        case NANOARROW_TYPE_STRING_VIEW:
-            out = TypeId::String;
-            return true;
-        case NANOARROW_TYPE_BINARY:
-        case NANOARROW_TYPE_BINARY_VIEW:
-            out = TypeId::Binary;
-            return true;
-        case NANOARROW_TYPE_HALF_FLOAT:
-            out = TypeId::Float16;
-            return true;
-        case NANOARROW_TYPE_DATE32:
-            out = TypeId::Date32;
-            return true;
-        case NANOARROW_TYPE_DATE64:
-            out = TypeId::Date64;
-            return true;
-        case NANOARROW_TYPE_TIME32:
-            out = TypeId::Time32;
-            return true;
-        case NANOARROW_TYPE_TIME64:
-            out = TypeId::Time64;
-            return true;
-        case NANOARROW_TYPE_TIMESTAMP:
-            out = TypeId::Timestamp;
-            return true;
-        case NANOARROW_TYPE_DURATION:
-            out = TypeId::Duration;
-            return true;
-        case NANOARROW_TYPE_DECIMAL128:
-            out = TypeId::Decimal128;
-            return true;
-        case NANOARROW_TYPE_DECIMAL256:
-            out = TypeId::Decimal256;
-            return true;
-        case NANOARROW_TYPE_FIXED_SIZE_BINARY:
-            out = TypeId::FixedSizeBinary;
-            return true;
-        case NANOARROW_TYPE_LARGE_STRING:
-            out = TypeId::LargeString;
-            return true;
-        case NANOARROW_TYPE_LARGE_BINARY:
-            out = TypeId::LargeBinary;
-            return true;
-        default:
-            DFTRACER_UTILS_LOG_ERROR(
-                "Arrow import: unsupported type '{}'",
-                ArrowTypeString(view.type) ? ArrowTypeString(view.type) : "?");
-            return false;
+    if (view.type == NANOARROW_TYPE_STRING_VIEW) {
+        out = TypeId::String;
+        return true;
     }
+    if (view.type == NANOARROW_TYPE_BINARY_VIEW) {
+        out = TypeId::Binary;
+        return true;
+    }
+    for (std::size_t i = 0; i < LEAF_TYPE_COUNT; ++i) {
+        if (TYPE_PAIRS[i].arrow != view.type) continue;
+        out = TYPE_PAIRS[i].id;
+        return true;
+    }
+    DFTRACER_UTILS_LOG_ERROR(
+        "Arrow import: unsupported type '{}'",
+        ArrowTypeString(view.type) ? ArrowTypeString(view.type) : "?");
+    return false;
 }
 
 /// Keeps a column's buffers (and, for a selection, its base) alive for as long
@@ -258,31 +172,41 @@ void release_exported(ArrowArray* array) {
 
 void export_array(const dftu_series& col, ArrowArray* array);
 
-void export_flat(const dftu_series& col, ArrowArray* array) {
+const void* buffer_or_null(const BufferView& b) {
+    return b.block() ? b.data() : nullptr;
+}
+
+// Allocates the handle, keeps the validity buffer and fills the fields every
+// export shares. The caller adds the buffers after the validity.
+ExportedArray* begin_export(const dftu_series& col, ArrowArray* array,
+                            std::int64_t n_buffers) {
     auto* h = new ExportedArray();
     h->keep.push_back(col.validity);
-    h->keep.push_back(col.data);
-    h->buffers[0] = col.validity.block() ? col.validity.data() : nullptr;
-    h->buffers[1] = col.data.block() ? col.data.data() : nullptr;
+    h->buffers[0] = buffer_or_null(col.validity);
     array->length = col.length;
     array->null_count = col.null_count;
     array->offset = 0;
-    array->n_buffers = 2;
+    array->n_buffers = n_buffers;
     array->buffers = h->buffers;
     array->private_data = h;
     array->release = release_exported;
+    return h;
+}
+
+void export_flat(const dftu_series& col, ArrowArray* array) {
+    auto* h = begin_export(col, array, 2);
+    h->keep.push_back(col.data);
+    h->buffers[1] = buffer_or_null(col.data);
 }
 
 // Buffers: validity, views, each data buffer, then the int64 sizes of the data
 // buffers that the C Data Interface requires last. All but the sizes alias the
 // column; the sizes live in `h`.
 void export_view(const dftu_series& col, ArrowArray* array) {
-    auto* h = new ExportedArray();
-    h->keep.push_back(col.validity);
+    auto* h = begin_export(col, array, 0);
     h->keep.push_back(col.data);
-    h->view_buffers.push_back(col.validity.block() ? col.validity.data()
-                                                   : nullptr);
-    h->view_buffers.push_back(col.data.block() ? col.data.data() : nullptr);
+    h->view_buffers.push_back(buffer_or_null(col.validity));
+    h->view_buffers.push_back(buffer_or_null(col.data));
     if (col.blobs)
         for (const auto& b : *col.blobs) {
             h->keep.push_back(b);
@@ -290,27 +214,18 @@ void export_view(const dftu_series& col, ArrowArray* array) {
             h->view_sizes.push_back(static_cast<std::int64_t>(b.size()));
         }
     h->view_buffers.push_back(h->view_sizes.data());
-    array->length = col.length;
-    array->null_count = col.null_count;
-    array->offset = 0;
     array->n_buffers = static_cast<std::int64_t>(h->view_buffers.size());
     array->buffers = h->view_buffers.data();
-    array->private_data = h;
-    array->release = release_exported;
 }
 
 // SELECTION and DICTIONARY both export as an Arrow dictionary array: int32
 // indices/codes with the base/dictionary as the child array. A SELECTION
 // outer-fill row (index -1) exports as a null row over index 0.
 void export_dict(const dftu_series& col, ArrowArray* array) {
-    auto* h = new ExportedArray();
-    h->keep.push_back(col.validity);
+    auto* h = begin_export(col, array, 2);
     h->keep.push_back(col.data);
     h->child_keep = col.child();
-    h->buffers[0] = col.validity.block() ? col.validity.data() : nullptr;
-    h->buffers[1] = col.data.block() ? col.data.data() : nullptr;
-    array->length = col.length;
-    array->null_count = col.null_count;
+    h->buffers[1] = buffer_or_null(col.data);
     if (col.encoding == Encoding::Selection && col.data.block()) {
         const auto* idx =
             reinterpret_cast<const std::int64_t*>(col.data.data());
@@ -342,126 +257,49 @@ void export_dict(const dftu_series& col, ArrowArray* array) {
             array->null_count = nulls;
         }
     }
-    array->offset = 0;
-    array->n_buffers = 2;
-    array->buffers = h->buffers;
-    array->private_data = h;
-    array->release = release_exported;
     array->dictionary = h->reserve_arrays(1);
     export_array(*col.child(), array->dictionary);
 }
 
 void export_varwidth(const dftu_series& col, ArrowArray* array) {
-    auto* h = new ExportedArray();
-    h->keep.push_back(col.validity);
+    auto* h = begin_export(col, array, 3);
     h->keep.push_back(col.offsets);
     h->keep.push_back(col.data);
-    h->buffers[0] = col.validity.block() ? col.validity.data() : nullptr;
-    h->buffers[1] = col.offsets.block() ? col.offsets.data() : nullptr;
-    h->buffers[2] = col.data.block() ? col.data.data() : nullptr;
-    array->length = col.length;
-    array->null_count = col.null_count;
-    array->offset = 0;
-    array->n_buffers = 3;
-    array->buffers = h->buffers;
-    array->private_data = h;
-    array->release = release_exported;
+    h->buffers[1] = buffer_or_null(col.offsets);
+    h->buffers[2] = buffer_or_null(col.data);
 }
 
-// LargeString/LargeBinary: same layout as export_varwidth but the offsets
-// buffer is int64 (offsets64), a distinct physical layout from String/Binary.
-void export_varwidth_large(const dftu_series& col, ArrowArray* array) {
-    auto* h = new ExportedArray();
-    h->keep.push_back(col.validity);
-    h->keep.push_back(col.offsets);
-    h->keep.push_back(col.data);
-    h->buffers[0] = col.validity.block() ? col.validity.data() : nullptr;
-    h->buffers[1] = col.offsets.block() ? col.offsets.data() : nullptr;
-    h->buffers[2] = col.data.block() ? col.data.data() : nullptr;
-    array->length = col.length;
-    array->null_count = col.null_count;
-    array->offset = 0;
-    array->n_buffers = 3;
-    array->buffers = h->buffers;
-    array->private_data = h;
-    array->release = release_exported;
+void export_child(ExportedArray* h, ArrowArray* array, const dftu_series& col) {
+    h->child_keep = col.child();
+    h->set_children(array, 1);
+    export_array(*col.child(), array->children[0]);
 }
 
 // STRUCT: one validity buffer, one child array per field.
 void export_struct(const dftu_series& col, ArrowArray* array) {
-    auto* h = new ExportedArray();
-    h->keep.push_back(col.validity);
-    h->buffers[0] = col.validity.block() ? col.validity.data() : nullptr;
-    array->length = col.length;
-    array->null_count = col.null_count;
-    array->offset = 0;
-    array->n_buffers = 1;
-    array->buffers = h->buffers;
+    auto* h = begin_export(col, array, 1);
     h->set_children(array, col.num_fields());
     for (std::size_t i = 0; i < col.num_fields(); ++i) {
         export_array(*col.nested[i].series, array->children[i]);
         h->children_keep.push_back(col.nested[i].series);
     }
-    array->private_data = h;
-    array->release = release_exported;
 }
 
-// LIST and MAP: validity + int32 offsets, one child array (the flattened
-// values for LIST, the Struct{key, value} entries for MAP). Both use the
-// same layout, so MAP reuses this verbatim.
+// LIST, MAP and LargeList: validity + offsets, one child array (the flattened
+// values for LIST, the Struct{key, value} entries for MAP). LargeList uses
+// int64 offsets in the same slot.
 void export_list(const dftu_series& col, ArrowArray* array) {
-    auto* h = new ExportedArray();
-    h->keep.push_back(col.validity);
+    auto* h = begin_export(col, array, 2);
     h->keep.push_back(col.offsets);
-    h->child_keep = col.child();
-    h->buffers[0] = col.validity.block() ? col.validity.data() : nullptr;
-    h->buffers[1] = col.offsets.block() ? col.offsets.data() : nullptr;
-    array->length = col.length;
-    array->null_count = col.null_count;
-    array->offset = 0;
-    array->n_buffers = 2;
-    array->buffers = h->buffers;
-    h->set_children(array, 1);
-    export_array(*col.child(), array->children[0]);
-    array->private_data = h;
-    array->release = release_exported;
-}
-
-// LargeList: same shape as export_list but with int64 offsets (offsets64).
-void export_list_large(const dftu_series& col, ArrowArray* array) {
-    auto* h = new ExportedArray();
-    h->keep.push_back(col.validity);
-    h->keep.push_back(col.offsets);
-    h->child_keep = col.child();
-    h->buffers[0] = col.validity.block() ? col.validity.data() : nullptr;
-    h->buffers[1] = col.offsets.block() ? col.offsets.data() : nullptr;
-    array->length = col.length;
-    array->null_count = col.null_count;
-    array->offset = 0;
-    array->n_buffers = 2;
-    array->buffers = h->buffers;
-    h->set_children(array, 1);
-    export_array(*col.child(), array->children[0]);
-    array->private_data = h;
-    array->release = release_exported;
+    h->buffers[1] = buffer_or_null(col.offsets);
+    export_child(h, array, col);
 }
 
 // FixedSizeList: validity only, no offsets - each row is `col.fixed_size`
 // elements of the flattened child.
 void export_fixed_size_list(const dftu_series& col, ArrowArray* array) {
-    auto* h = new ExportedArray();
-    h->keep.push_back(col.validity);
-    h->child_keep = col.child();
-    h->buffers[0] = col.validity.block() ? col.validity.data() : nullptr;
-    array->length = col.length;
-    array->null_count = col.null_count;
-    array->offset = 0;
-    array->n_buffers = 1;
-    array->buffers = h->buffers;
-    h->set_children(array, 1);
-    export_array(*col.child(), array->children[0]);
-    array->private_data = h;
-    array->release = release_exported;
+    auto* h = begin_export(col, array, 1);
+    export_child(h, array, col);
 }
 
 bool is_dict_encoded(const dftu_series& col) {
@@ -482,18 +320,14 @@ void export_array(const dftu_series& col, ArrowArray* array) {
         export_dict(col, array);
     else if (col.type == TypeId::Struct)
         export_struct(col, array);
-    else if (is_list_like(col.type))
+    else if (is_list_like(col.type) || col.type == TypeId::LargeList)
         export_list(col, array);
-    else if (col.type == TypeId::LargeList)
-        export_list_large(col, array);
     else if (col.type == TypeId::FixedSizeList)
         export_fixed_size_list(col, array);
     else if (col.encoding == Encoding::View)
         export_view(col, array);
-    else if (is_varwidth(col.type))
+    else if (is_varwidth(col.type) || is_varwidth_large(col.type))
         export_varwidth(col, array);
-    else if (is_varwidth_large(col.type))
-        export_varwidth_large(col, array);
     else
         export_flat(col, array);
 }
@@ -989,6 +823,15 @@ ArrowArray child_window(const ArrowArray* child, std::int64_t offset,
     return c;
 }
 
+dftu_series* begin_import(TypeId type, const ArrowArray* arr) {
+    auto* col = new dftu_series();
+    col->type = type;
+    col->encoding = Encoding::Flat;
+    col->length = arr->length;
+    col->null_count = arr->null_count < 0 ? 0 : arr->null_count;
+    return col;
+}
+
 // `owner` keeps the backing Arrow array alive for as long as any wrapped buffer
 // survives, so the imported buffers can alias `arr` zero copy.
 Series import_flat(const ArrowSchema* schema, const ArrowArray* arr,
@@ -1000,11 +843,7 @@ Series import_flat(const ArrowSchema* schema, const ArrowArray* arr,
     TypeId type;
     if (!from_arrow_type(view, type)) return Series{};
 
-    auto* col = new dftu_series();
-    col->type = type;
-    col->encoding = Encoding::Flat;
-    col->length = arr->length;
-    col->null_count = arr->null_count < 0 ? 0 : arr->null_count;
+    auto* col = begin_import(type, arr);
     std::int64_t n = arr->length;
     if (type == TypeId::Timestamp || type == TypeId::Time32 ||
         type == TypeId::Time64 || type == TypeId::Duration) {
@@ -1102,47 +941,20 @@ Series import_flat(const ArrowSchema* schema, const ArrowArray* arr,
 Series import_any(const ArrowSchema* schema, const ArrowArray* arr,
                   dstd::SharedPtr<void> owner);
 
-// LIST and MAP: validity + int32 offsets (n+1), one child array. `map_type`
-// selects which TypeId to tag the result with; both share the same wire
-// layout (int32 offsets over a child array - the Struct{key, value} entries,
-// for MAP), so only the tag differs. The child is imported recursively.
+// LIST, MAP and LargeList: validity + offsets (n+1), one child array.
+// `result_type` is the TypeId to tag the result with; `Offset` is int32 for
+// LIST and MAP (the child is the Struct{key, value} entries for MAP) and int64
+// for LargeList. The child is imported recursively.
+template <class Offset>
 Series import_list_like(TypeId result_type, const ArrowSchema* schema,
                         const ArrowArray* arr, dstd::SharedPtr<void> owner) {
     if (schema->n_children != 1 || arr->n_children != 1) return Series{};
-    auto* col = new dftu_series();
-    col->type = result_type;
-    col->encoding = Encoding::Flat;
-    col->length = arr->length;
-    col->null_count = arr->null_count < 0 ? 0 : arr->null_count;
+    auto* col = begin_import(result_type, arr);
     std::int64_t n = arr->length;
     col->offsets = borrow_buffer(
         static_cast<std::uint8_t*>(const_cast<void*>(arr->buffers[1])) +
-            static_cast<std::size_t>(arr->offset) * sizeof(std::int32_t),
-        static_cast<std::size_t>(n + 1) * sizeof(std::int32_t), owner);
-    import_validity(col, arr, owner);
-    Series child = import_any(schema->children[0], arr->children[0], owner);
-    if (!child.valid()) {
-        delete col;
-        return Series{};
-    }
-    col->set_child(adopt_series(child.release()));
-    return Series{col};
-}
-
-// LargeList: same shape as import_list_like but with int64 offsets.
-Series import_large_list(const ArrowSchema* schema, const ArrowArray* arr,
-                         dstd::SharedPtr<void> owner) {
-    if (schema->n_children != 1 || arr->n_children != 1) return Series{};
-    auto* col = new dftu_series();
-    col->type = TypeId::LargeList;
-    col->encoding = Encoding::Flat;
-    col->length = arr->length;
-    col->null_count = arr->null_count < 0 ? 0 : arr->null_count;
-    std::int64_t n = arr->length;
-    col->offsets = borrow_buffer(
-        static_cast<std::uint8_t*>(const_cast<void*>(arr->buffers[1])) +
-            static_cast<std::size_t>(arr->offset) * sizeof(std::int64_t),
-        static_cast<std::size_t>(n + 1) * sizeof(std::int64_t), owner);
+            static_cast<std::size_t>(arr->offset) * sizeof(Offset),
+        static_cast<std::size_t>(n + 1) * sizeof(Offset), owner);
     import_validity(col, arr, owner);
     Series child = import_any(schema->children[0], arr->children[0], owner);
     if (!child.valid()) {
@@ -1159,11 +971,7 @@ Series import_fixed_size_list(const ArrowSchemaView& view,
                               const ArrowSchema* schema, const ArrowArray* arr,
                               dstd::SharedPtr<void> owner) {
     if (schema->n_children != 1 || arr->n_children != 1) return Series{};
-    auto* col = new dftu_series();
-    col->type = TypeId::FixedSizeList;
-    col->encoding = Encoding::Flat;
-    col->length = arr->length;
-    col->null_count = arr->null_count < 0 ? 0 : arr->null_count;
+    auto* col = begin_import(TypeId::FixedSizeList, arr);
     col->set_fixed_size(view.fixed_size);
     std::int64_t n = arr->length;
     import_validity(col, arr, owner);
@@ -1184,11 +992,7 @@ Series import_fixed_size_list(const ArrowSchemaView& view,
 Series import_struct(const ArrowSchema* schema, const ArrowArray* arr,
                      dstd::SharedPtr<void> owner) {
     if (schema->n_children != arr->n_children) return Series{};
-    auto* col = new dftu_series();
-    col->type = TypeId::Struct;
-    col->encoding = Encoding::Flat;
-    col->length = arr->length;
-    col->null_count = arr->null_count < 0 ? 0 : arr->null_count;
+    auto* col = begin_import(TypeId::Struct, arr);
     const std::int64_t n = arr->length;
     import_validity(col, arr, owner);
     for (std::int64_t i = 0; i < arr->n_children; ++i) {
@@ -1290,9 +1094,10 @@ Series import_any(const ArrowSchema* schema, const ArrowArray* arr,
     if (ArrowSchemaViewInit(&view, schema, &error) != NANOARROW_OK)
         return Series{};
     if (view.type == NANOARROW_TYPE_LIST)
-        return import_list_like(TypeId::List, schema, arr, owner);
+        return import_list_like<std::int32_t>(TypeId::List, schema, arr, owner);
     if (view.type == NANOARROW_TYPE_LARGE_LIST)
-        return import_large_list(schema, arr, owner);
+        return import_list_like<std::int64_t>(TypeId::LargeList, schema, arr,
+                                              owner);
     if (view.type == NANOARROW_TYPE_FIXED_SIZE_LIST)
         return import_fixed_size_list(view, schema, arr, owner);
     if (view.type == NANOARROW_TYPE_STRUCT)
@@ -1301,7 +1106,7 @@ Series import_any(const ArrowSchema* schema, const ArrowArray* arr,
         // MAP's single child is the pre-built Struct{key, value} "entries"
         // array; reuse the List import path (same int32-offset + one-child
         // layout) and just tag the result Map.
-        return import_list_like(TypeId::Map, schema, arr, owner);
+        return import_list_like<std::int32_t>(TypeId::Map, schema, arr, owner);
     }
     // An Arrow null column has no buffers. The engine has no null type, so it
     // is a String column of nulls (polars and pandas give it for an all-null

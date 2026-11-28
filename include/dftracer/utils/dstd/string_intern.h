@@ -232,6 +232,10 @@ class StringIntern {
     T* make_array(std::size_t n) const;
     template <class T>
     static void free_array(T* a, std::size_t n) noexcept;
+    /// The array `slot` points to, made and published on first use. A racing
+    /// thread that loses frees its copy.
+    template <class T>
+    T* ensure_array(std::atomic<T*>& slot, std::size_t n);
     template <class T>
     Array<T> make_owned(std::size_t n) const;
     template <class Block, std::size_t N>

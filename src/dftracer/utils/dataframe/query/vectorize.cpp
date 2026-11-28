@@ -1213,6 +1213,22 @@ dataframe::Series make_list(dstd::Span<const std::int64_t> offsets,
     return out.take(rows);
 }
 
+// A LIST column of `n` rows over `child`: `fill(r, take)` appends the indices
+// of `child` that make row r and returns true, or returns false, appending
+// nothing, for a null row.
+template <class Fill>
+dataframe::Series list_by_take(const dataframe::Series& child, std::int64_t n,
+                               Fill&& fill) {
+    dstd::Vector<std::int64_t> offsets{0};
+    dstd::Vector<std::int64_t> take;
+    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>(n), 0);
+    for (std::int64_t r = 0; r < n; ++r) {
+        if (fill(r, take)) valid[static_cast<std::size_t>(r)] = true;
+        offsets.push_back(static_cast<std::int64_t>(take.size()));
+    }
+    return make_list(offsets, child.take(take), valid);
+}
+
 dataframe::Series flat_of(const dataframe::Series& s) {
     return s.is_flat() ? s.share() : s.materialize();
 }
@@ -1237,24 +1253,20 @@ dataframe::Series slice_column(dstd::Span<const dataframe::Series> args) {
     const dataframe::Series to =
         args.size() > 2 ? args[2].cast(TypeId::Int64)
                         : dataframe::Series::nulls(TypeId::Int64, n);
-    dstd::Vector<std::int64_t> offsets{0};
-    dstd::Vector<std::int64_t> take;
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>(n), 0);
-    for (std::int64_t r = 0; r < n; ++r) {
-        const auto b = int_at(from, r);
-        const auto e = int_at(to, r);
-        if (!p->list.is_null(r) && b && (e || args.size() < 3)) {
+    return list_by_take(
+        p->child, n, [&](std::int64_t r, dstd::Vector<std::int64_t>& take) {
+            const auto b = int_at(from, r);
+            const auto e = int_at(to, r);
+            if (p->list.is_null(r) || !b || !(e || args.size() < 3))
+                return false;
             const std::int64_t lo = p->off[static_cast<std::size_t>(r)];
             const std::int64_t size =
                 p->off[static_cast<std::size_t>(r) + 1] - lo;
             const std::int64_t first = clamp_at(*b, size);
             const std::int64_t last = e ? clamp_at(*e, size) : size;
             for (std::int64_t i = first; i < last; ++i) take.push_back(lo + i);
-            valid[static_cast<std::size_t>(r)] = true;
-        }
-        offsets.push_back(static_cast<std::int64_t>(take.size()));
-    }
-    return make_list(offsets, p->child.take(take), valid);
+            return true;
+        });
 }
 
 dataframe::Series flatten_column(const dataframe::Series& arg) {
@@ -1262,12 +1274,9 @@ dataframe::Series flatten_column(const dataframe::Series& arg) {
     const std::int64_t n = arg.length();
     auto inner = list_parts(p->child);
     if (!inner) return p->list.share();
-    dstd::Vector<std::int64_t> offsets{0};
-    dstd::Vector<std::int64_t> take;
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>(n), 0);
-    for (std::int64_t r = 0; r < n; ++r) {
-        if (!p->list.is_null(r)) {
-            valid[static_cast<std::size_t>(r)] = true;
+    return list_by_take(
+        inner->child, n, [&](std::int64_t r, dstd::Vector<std::int64_t>& take) {
+            if (p->list.is_null(r)) return false;
             for (std::int64_t e = p->off[static_cast<std::size_t>(r)];
                  e < p->off[static_cast<std::size_t>(r) + 1]; ++e) {
                 if (inner->list.is_null(e)) {
@@ -1278,10 +1287,8 @@ dataframe::Series flatten_column(const dataframe::Series& arg) {
                      x < inner->off[static_cast<std::size_t>(e) + 1]; ++x)
                     take.push_back(x);
             }
-        }
-        offsets.push_back(static_cast<std::int64_t>(take.size()));
-    }
-    return make_list(offsets, inner->child.take(take), valid);
+            return true;
+        });
 }
 
 // The object's fields as (key, column), in the byte order of the keys.
@@ -1512,37 +1519,30 @@ dataframe::Series sort_column(const dataframe::Series& arg) {
     auto p = list_parts(arg);
     const std::int64_t n = arg.length();
     const Cells cells(p->child);
-    dstd::Vector<std::int64_t> offsets{0};
-    dstd::Vector<std::int64_t> take;
     dstd::Vector<std::int64_t> present;
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>(n), 0);
-    for (std::int64_t r = 0; r < n; ++r) {
-        if (!p->list.is_null(r)) {
+    return list_by_take(
+        p->child, n, [&](std::int64_t r, dstd::Vector<std::int64_t>& take) {
+            if (p->list.is_null(r)) return false;
             const std::int64_t lo = p->off[static_cast<std::size_t>(r)];
             const std::int64_t hi = p->off[static_cast<std::size_t>(r) + 1];
             present.clear();
             for (std::int64_t e = lo; e < hi; ++e)
                 if (!cells.null(e)) present.push_back(e);
-            bool ok = true;
-            for (std::size_t i = 1; ok && i < present.size(); ++i)
-                ok = cmp_cell(cells.at(present[i]), cells.at(present[0]))
-                         .has_value();
-            if (ok) {
-                dstd::stable_sort(present.begin(), present.end(),
-                                  [&](std::int64_t a, std::int64_t b) {
-                                      return *cmp_cell(cells.at(a),
-                                                       cells.at(b)) < 0;
-                                  });
-                take.insert(take.end(), present.begin(), present.end());
-                take.insert(take.end(),
-                            static_cast<std::size_t>(hi - lo) - present.size(),
-                            std::int64_t{-1});
-                valid[static_cast<std::size_t>(r)] = true;
-            }
-        }
-        offsets.push_back(static_cast<std::int64_t>(take.size()));
-    }
-    return make_list(offsets, p->child.take(take), valid);
+            for (std::size_t i = 1; i < present.size(); ++i)
+                if (!cmp_cell(cells.at(present[i]), cells.at(present[0]))
+                         .has_value())
+                    return false;
+            dstd::stable_sort(present.begin(), present.end(),
+                              [&](std::int64_t a, std::int64_t b) {
+                                  return *cmp_cell(cells.at(a), cells.at(b)) <
+                                         0;
+                              });
+            take.insert(take.end(), present.begin(), present.end());
+            take.insert(take.end(),
+                        static_cast<std::size_t>(hi - lo) - present.size(),
+                        std::int64_t{-1});
+            return true;
+        });
 }
 
 // The first of each run of equal elements, in order; nulls are equal.
@@ -1556,12 +1556,9 @@ dataframe::Series unique_column(const dataframe::Series& arg) {
         const auto o = cmp_cell(cells.at(a), cells.at(b));
         return o && *o == 0;
     };
-    dstd::Vector<std::int64_t> offsets{0};
-    dstd::Vector<std::int64_t> take;
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>(n), 0);
-    for (std::int64_t r = 0; r < n; ++r) {
-        if (!p->list.is_null(r)) {
-            valid[static_cast<std::size_t>(r)] = true;
+    return list_by_take(
+        p->child, n, [&](std::int64_t r, dstd::Vector<std::int64_t>& take) {
+            if (p->list.is_null(r)) return false;
             const std::size_t first = take.size();
             for (std::int64_t e = p->off[static_cast<std::size_t>(r)];
                  e < p->off[static_cast<std::size_t>(r) + 1]; ++e) {
@@ -1570,10 +1567,8 @@ dataframe::Series unique_column(const dataframe::Series& arg) {
                     seen = same(take[k], e);
                 if (!seen) take.push_back(e);
             }
-        }
-        offsets.push_back(static_cast<std::int64_t>(take.size()));
-    }
-    return make_list(offsets, p->child.take(take), valid);
+            return true;
+        });
 }
 
 // The string elements joined by the separator, nulls skipped; null where an

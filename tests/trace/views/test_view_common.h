@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -14,14 +15,20 @@
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/json/json_value.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/schemas/dft/chunk_statistics.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view.h>
+#include <dftracer/utils/trace/views/view_agg_engine.h>
+#include <dftracer/utils/trace/views/view_aggregate.h>
+#include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <doctest/doctest.h>
 #include <index_test_helpers.h>
 #include <task_result.h>
+#include <testing_runtime.h>
 #include <testing_utilities.h>
+#include <trace/gzip_member_helpers.h>
 
 #include <algorithm>
 #include <array>
@@ -32,10 +39,68 @@
 
 namespace test_view_common {
 
+// `pfw` compressed to `<pfw>.gz`, which replaces it.
+inline dftracer::utils::dstd::String gzip_pfw(
+    dftracer::utils::dstd::StringView pfw) {
+    dftracer::utils::dstd::String gz =
+        dftracer::utils::dstd::String(pfw) + ".gz";
+    REQUIRE(dftu_utils_test::compress_file_to_gzip(pfw, gz));
+    dftracer::utils::dstd::fs::remove(pfw).discard();
+    return gz;
+}
+
+// Appends `text` to `out` as one gzip member.
+inline void append_gzip_member(dftracer::utils::dstd::Vector<std::uint8_t>& out,
+                               dftracer::utils::dstd::StringView text) {
+    const auto member = gzip_member_helpers::gzip_member(text);
+    out.insert(out.end(), member.begin(), member.end());
+}
+
+// `pfw` compressed to `<pfw>.gz`, which replaces it, and indexed.
+inline dftracer::utils::dstd::String gzip_pfw_and_index(
+    dftracer::utils::dstd::StringView pfw) {
+    const dftracer::utils::dstd::String gz = gzip_pfw(pfw);
+    dftu_utils_test::ok(
+        dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
+                                {dftracer::utils::dstd::String(gz)}))
+            .build());
+    return gz;
+}
+
+// The aggregation of `p` by a full scan, the tier bypassed.
+inline dftracer::utils::dataframe::DataFrame full_scan_frame(
+    const dftracer::utils::trace::views::detail::scan::ScanPlan& p) {
+    dftracer::utils::dataframe::DataFrame out;
+    dftu_utils_test::block_on_scope(
+        "scan-only",
+        [&](dftracer::utils::coro::Scope&)
+            -> dftracer::utils::coro::CoroTask<void> {
+            auto st =
+                dftu_utils_test::ok(co_await dftracer::utils::trace::views::
+                                        detail::build_engine_agg_state(*p));
+            out = dftu_utils_test::ok(
+                dftracer::utils::trace::views::detail::finalize_engine_result(
+                    *st, *p));
+        });
+    return dftu_utils_test::ok(
+        dftracer::utils::trace::views::detail::apply_agg_post_ops(
+            std::move(out), *p));
+}
+
 template <class T>
 T run(dftracer::utils::coro::CoroTask<T> task) {
     return dftu_utils_test::ok(
         dftracer::utils::default_runtime().submit(std::move(task)).get());
+}
+
+// `v` collected with every column flat.
+inline dftracer::utils::dataframe::DataFrame flat_frame(
+    const dftracer::utils::trace::views::View& v) {
+    dftracer::utils::dataframe::DataFrame f =
+        dftu_utils_test::ok(run(v.lazy().collect()));
+    for (auto& c : f.columns)
+        if (!c.is_flat()) c = c.materialize();
+    return f;
 }
 
 template <class T>
@@ -96,10 +161,7 @@ inline dftracer::utils::dstd::String create_mixed_trace(
             << "\n";
     }
     ofs.close();
-    dftracer::utils::dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dftracer::utils::dstd::fs::remove(pfw).discard();
-    return gz;
+    return gzip_pfw(pfw);
 }
 
 // A multi-member gzip trace: `n` events framed into gzip members of about
@@ -136,10 +198,7 @@ inline dftracer::utils::dstd::String create_trace_with_counters(
     ofs << R"({"ph":2,"name":"cpu","cat":"sys","pid":0,"tid":0,"ts":2000,"args":{"user_pct":80,"idle_pct":20}})"
         << "\n";
     ofs.close();
-    dftracer::utils::dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dftracer::utils::dstd::fs::remove(pfw).discard();
-    return gz;
+    return gzip_pfw(pfw);
 }
 
 // Many ph=2 counter events over two names (cpu, gpu), enough to span several
@@ -155,10 +214,7 @@ inline dftracer::utils::dstd::String create_bulk_counters(
             << R"(,"args":{"util":)" << (i % 100) << R"(}})" << "\n";
     }
     ofs.close();
-    dftracer::utils::dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dftracer::utils::dstd::fs::remove(pfw).discard();
-    return gz;
+    return gzip_pfw(pfw);
 }
 
 // A file of cpu counter events with the given user_pct readings (one per
@@ -181,9 +237,36 @@ inline dftracer::utils::dstd::String create_counter_file(
         ts += 1000;
     }
     ofs.close();
-    dftracer::utils::dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dftracer::utils::dstd::fs::remove(pfw).discard();
+    return gzip_pfw(pfw);
+}
+
+// A view over `gz` and the index next to it; a non-empty `schema` records it.
+inline dftracer::utils::trace::views::View view_of(
+    dftracer::utils::dstd::CStringView gz,
+    dftracer::utils::dstd::StringView schema = "") {
+    auto v = dftracer::utils::trace::views::View::from_file(
+        dftracer::utils::dstd::String(gz),
+        dftracer::utils::dstd::String(dftracer::utils::dstd::String(
+            dftracer::utils::trace::internal::determine_index_path(gz, ""))));
+    return schema.empty()
+               ? v
+               : v.record_schema(dftracer::utils::dstd::String(schema));
+}
+
+// Gzips `plain` into `<plain>.gz` over members of about `member_bytes`,
+// removes `plain`, builds the index of the gz and returns its path.
+inline dftracer::utils::dstd::String gzip_and_index(
+    dftracer::utils::dstd::CStringView plain, std::size_t member_bytes) {
+    const dftracer::utils::dstd::String gz =
+        dftracer::utils::dstd::String(plain) + ".gz";
+    REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
+                                                               member_bytes));
+    dftracer::utils::dstd::fs::remove(plain).discard();
+    dftu_utils_test::ok(
+        dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
+                                {dftracer::utils::dstd::String(
+                                    dftracer::utils::dstd::StringView(gz))}))
+            .build());
     return gz;
 }
 
@@ -207,6 +290,21 @@ struct StringSink : dftracer::utils::trace::views::ExportSink {
     }
 };
 
+// A view of `gz` whose index is built by a first pass over it.
+inline dftracer::utils::trace::views::View indexed_view(
+    dftracer::utils::dstd::StringView gz_path) {
+    using dftracer::utils::trace::views::View;
+    const dftracer::utils::dstd::String gz(gz_path);
+    const dftracer::utils::dstd::String idx(
+        dftracer::utils::trace::internal::determine_index_path(gz, ""));
+    {
+        StringSink index_build;
+        dftu_utils_test::ok(
+            View::from_file(gz, idx).sink_json(index_build).get());
+    }
+    return View::from_file(gz, idx);
+}
+
 inline std::size_t count_containing(
     dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> lines,
     dftracer::utils::dstd::StringView needle) {
@@ -223,6 +321,14 @@ inline std::int64_t bcol(const dftracer::utils::dataframe::DataFrame& b,
                          dftracer::utils::dstd::StringView name) {
     for (std::size_t i = 0; i < b.names.size(); ++i)
         if (b.names[i] == name) return static_cast<std::int64_t>(i);
+    return -1;
+}
+
+// Index of the first row whose first column is the text `key`, or -1.
+inline std::int64_t brow(const dftracer::utils::dataframe::DataFrame& b,
+                         dftracer::utils::dstd::StringView key) {
+    for (std::int64_t i = 0; i < b.num_rows(); ++i)
+        if (b.columns[0].string_at(i) == key) return i;
     return -1;
 }
 
@@ -255,6 +361,86 @@ inline dftracer::utils::dstd::String bstr(
     dftracer::utils::dstd::StringView name) {
     return dftracer::utils::dstd::String(
         b.columns[static_cast<std::size_t>(bcol(b, name))].string_at(row));
+}
+
+// Row `r` of column `name` as text: `null`, a string, or a number.
+inline dftracer::utils::dstd::String cell_text(
+    const dftracer::utils::dataframe::DataFrame& f, std::int64_t r,
+    dftracer::utils::dstd::StringView name) {
+    const auto i = bcol(f, name);
+    REQUIRE(i >= 0);
+    const auto& c = f.columns[static_cast<std::size_t>(i)];
+    if (c.is_null(r)) return "null";
+    if (c.type() == dftracer::utils::dataframe::TypeId::String)
+        return bstr(f, r, name);
+    const double d = bnum(f, r, name);
+    if (d == static_cast<double>(static_cast<long long>(d)))
+        return dftracer::utils::dstd::to_string(static_cast<long long>(d));
+    return dftracer::utils::dstd::to_string(d);
+}
+
+// The cells of column `name` as text, row by row.
+inline dftracer::utils::dstd::Vector<dftracer::utils::dstd::String>
+column_texts(const dftracer::utils::dataframe::DataFrame& f,
+             dftracer::utils::dstd::StringView name) {
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> out;
+    for (std::int64_t r = 0; r < f.num_rows(); ++r)
+        out.push_back(cell_text(f, r, name));
+    return out;
+}
+
+// Column `value_col` by the text of column `key_col`, per row.
+inline dftracer::utils::dstd::Map<dftracer::utils::dstd::String, double>
+number_by_key(const dftracer::utils::dataframe::DataFrame& f,
+              dftracer::utils::dstd::StringView key_col,
+              dftracer::utils::dstd::StringView value_col) {
+    dftracer::utils::dstd::Map<dftracer::utils::dstd::String, double> out;
+    for (std::int64_t r = 0; r < f.num_rows(); ++r)
+        out[bstr(f, r, key_col)] = bnum(f, r, value_col);
+    return out;
+}
+
+// Likewise with a text column as the value.
+inline dftracer::utils::dstd::Map<dftracer::utils::dstd::String,
+                                  dftracer::utils::dstd::String>
+text_by_key(const dftracer::utils::dataframe::DataFrame& f,
+            dftracer::utils::dstd::StringView key_col,
+            dftracer::utils::dstd::StringView value_col) {
+    dftracer::utils::dstd::Map<dftracer::utils::dstd::String,
+                               dftracer::utils::dstd::String>
+        out;
+    for (std::int64_t r = 0; r < f.num_rows(); ++r)
+        out[bstr(f, r, key_col)] = bstr(f, r, value_col);
+    return out;
+}
+
+// A DataFrame rendered row by row (String columns are the group keys, numeric
+// columns the values), sorted, for order-independent comparison.
+inline dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> canon_rows(
+    const dftracer::utils::dataframe::DataFrame& df) {
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> rows;
+    for (std::int64_t i = 0; i < df.num_rows(); ++i) {
+        dftracer::utils::dstd::String s;
+        for (const auto& c : df.columns) {
+            if (c.type() == dftracer::utils::dataframe::TypeId::String) {
+                s += dftracer::utils::dstd::String(c.string_at(i)) + "|";
+            } else if (c.type() == dftracer::utils::dataframe::TypeId::Int64) {
+                s += dftracer::utils::dstd::to_string(
+                         static_cast<double>(c.data<std::int64_t>()[i])) +
+                     "|";
+            } else if (c.type() == dftracer::utils::dataframe::TypeId::Uint64) {
+                s += dftracer::utils::dstd::to_string(
+                         static_cast<double>(c.data<std::uint64_t>()[i])) +
+                     "|";
+            } else {
+                s +=
+                    dftracer::utils::dstd::to_string(c.data<double>()[i]) + "|";
+            }
+        }
+        rows.push_back(std::move(s));
+    }
+    std::sort(rows.begin(), rows.end());
+    return rows;
 }
 
 // One text key per row over the named columns, in the order given, sorted, so
@@ -333,6 +519,18 @@ template <class... S>
 std::array<dftracer::utils::dstd::StringView, sizeof...(S)> partial_views(
     const S&... partials) {
     return {dftracer::utils::dstd::StringView(partials)...};
+}
+
+// The `n` of every row of `df`, keyed by the time bucket the row is in.
+inline dftracer::utils::dstd::Map<std::int64_t, std::int64_t> bucket_counts_of(
+    const dftracer::utils::dataframe::DataFrame& df) {
+    dftracer::utils::dstd::Map<std::int64_t, std::int64_t> out;
+    const auto& b = df.columns[df.column_index("time_bucket")];
+    const auto& n = df.columns[df.column_index("n")];
+    for (std::int64_t i = 0; i < n.length(); ++i)
+        out[dftu_utils_test::to_number<long long>(dftracer::utils::dstd::String(
+            b.string_at(i)))] += n.values<std::int64_t>()[i];
+    return out;
 }
 
 }  // namespace test_view_common

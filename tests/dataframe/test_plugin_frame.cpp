@@ -5,6 +5,7 @@
 // or by name.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/string_view_put.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/plugin_frame.h>
@@ -22,8 +23,6 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
 
 namespace {
-
-constexpr std::int32_t VIEW_INLINE = 12;
 
 dstd::Vector<dstd::String> words() {
     dstd::Vector<dstd::String> out;
@@ -64,23 +63,9 @@ struct ViewStrings {
     const void* buffers[1] = {blob.data()};
     std::int64_t sizes[1] = {static_cast<std::int64_t>(blob.size())};
 
-    static void put(std::uint8_t* view, dstd::StringView s,
-                    std::int32_t index) {
-        const auto size = static_cast<std::int32_t>(s.size());
-        std::memcpy(view, &size, sizeof(size));
-        if (size <= VIEW_INLINE) {
-            std::memcpy(view + 4, s.data(), s.size());
-            return;
-        }
-        const std::int32_t offset = 0;
-        std::memcpy(view + 4, s.data(), 4);
-        std::memcpy(view + 8, &index, sizeof(index));
-        std::memcpy(view + 12, &offset, sizeof(offset));
-    }
-
     Series make() {
-        put(views, "short", 0);
-        put(views + 16, blob, 0);
+        put_string_view(views, "short", 0, 0);
+        put_string_view(views + 16, blob, 0, 0);
         return Series{dftu_series_new_string_view(DFTU_TYPE_STRING, views, 3,
                                                   validity, buffers, sizes, 1,
                                                   nullptr, nullptr)};

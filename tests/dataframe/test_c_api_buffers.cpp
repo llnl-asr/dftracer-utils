@@ -5,6 +5,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/string_view_put.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
@@ -22,8 +23,6 @@ using namespace dftracer::utils::dataframe;
 
 namespace {
 
-constexpr std::int32_t INLINE_MAX = 12;
-
 int releases = 0;
 
 void count_release(void* /*ctx*/) { ++releases; }
@@ -40,39 +39,17 @@ dstd::Vector<dstd::String> words() {
 
 // A VIEW column over two buffers of the caller's storage: row 0 inline, row 1
 // out of `blob_a`, row 2 out of `blob_b`, row 3 null.
-struct ViewFixture {
-    dstd::String blob_a = "a value longer than twelve bytes";
-    dstd::String blob_b = "another one that is long too";
-    std::uint8_t views[4 * 16] = {};
+struct ViewFixture : ViewBlobs {
     std::uint8_t validity[1] = {0x07};
-    const void* buffers[2] = {blob_a.data(), blob_b.data()};
-    std::int64_t sizes[2] = {static_cast<std::int64_t>(blob_a.size()),
-                             static_cast<std::int64_t>(blob_b.size())};
 
-    static void put(std::uint8_t* view, dstd::StringView s,
-                    std::int32_t index) {
-        const auto size = static_cast<std::int32_t>(s.size());
-        std::memcpy(view, &size, sizeof(size));
-        if (size <= INLINE_MAX) {
-            std::memcpy(view + 4, s.data(), s.size());
-            return;
-        }
-        std::memcpy(view + 4, s.data(), 4);
-        std::memcpy(view + 8, &index, sizeof(index));
-        const std::int32_t offset = 0;
-        std::memcpy(view + 12, &offset, sizeof(offset));
-    }
-
-    ViewFixture() {
-        put(views, "short", 0);
-        put(views + 16, blob_a, 0);
-        put(views + 32, blob_b, 1);
-    }
+    ViewFixture()
+        : ViewBlobs("a value longer than twelve bytes",
+                    "another one that is long too") {}
 
     dftu_series* make(TypeId type = TypeId::String) {
         return dftu_series_new_string_view(static_cast<dftu_dtype>(type), views,
-                                           4, validity, buffers, sizes, 2,
-                                           nullptr, nullptr);
+                                           4, validity, bufs, sizes, 2, nullptr,
+                                           nullptr);
     }
 };
 
@@ -266,12 +243,12 @@ TEST_SUITE("c_api_buffers") {
             std::int64_t size = -1;
             const void* buffer =
                 dftu_series_view_buffer(view.handle(), i, &size);
-            CHECK(buffer == fixture.buffers[i]);
+            CHECK(buffer == fixture.bufs[i]);
             CHECK(size == fixture.sizes[i]);
         }
         // The size out-parameter is optional.
         CHECK(dftu_series_view_buffer(view.handle(), 0, nullptr) ==
-              fixture.buffers[0]);
+              fixture.bufs[0]);
 
         // A bad index is an error, not an empty buffer.
         std::int64_t size = -1;

@@ -451,12 +451,10 @@ struct ParkForForeign {
     void await_resume() const noexcept {}
 };
 
-}  // namespace
-
-TEST_CASE("a runtime can end as soon as a foreign thread resumes its frame") {
-    // The frame finishes while the foreign thread may still be inside the
-    // executor's enqueue, which must not touch the executor after it is gone.
-    // The thread outlives the runtime, as a store's I/O thread does.
+/// Many rounds in which a new runtime parks the frame of the task @p name, a
+/// foreign thread resumes it and the runtime ends once the frame finished. With
+/// @p thread_outlives, the thread exits only after the runtime is gone.
+void check_foreign_resume(dstd::StringView name, bool thread_outlives) {
     constexpr int ROUNDS = 50;
     int ended = 0;
     for (int round = 0; round < ROUNDS; ++round) {
@@ -470,7 +468,7 @@ TEST_CASE("a runtime can end as soon as a foreign thread resumes its frame") {
             co_await park;
             finished.store(true, std::memory_order_release);
         };
-        rt->submit(frame(), "ResumedByForeignThread");
+        rt->submit(frame(), name);
         dstd::Thread foreign([&] {
             void* handle = nullptr;
             while ((handle = handoff.handle.load(std::memory_order_acquire)) ==
@@ -479,7 +477,7 @@ TEST_CASE("a runtime can end as soon as a foreign thread resumes its frame") {
             coro::resume_continuation(
                 handoff.executor,
                 std::coroutine_handle<>::from_address(handle));
-            while (!released.load(std::memory_order_acquire))
+            while (thread_outlives && !released.load(std::memory_order_acquire))
                 std::this_thread::yield();
         });
         const auto deadline = dstd::steady_now() + HANG_LIMIT;
@@ -495,39 +493,17 @@ TEST_CASE("a runtime can end as soon as a foreign thread resumes its frame") {
     CHECK(ended == ROUNDS);
 }
 
+}  // namespace
+
+TEST_CASE("a runtime can end as soon as a foreign thread resumes its frame") {
+    // The frame finishes while the foreign thread may still be inside the
+    // executor's enqueue, which must not touch the executor after it is gone.
+    // The thread outlives the runtime, as a store's I/O thread does.
+    check_foreign_resume("ResumedByForeignThread", true);
+}
+
 TEST_CASE("a foreign thread can exit while the runtime it resumed ends") {
     // The thread leaves the run queue's producer list as the queue is
     // destroyed, so the two must not touch the same producer at once.
-    constexpr int ROUNDS = 50;
-    int ended = 0;
-    for (int round = 0; round < ROUNDS; ++round) {
-        auto rt = dstd::make_unique<Runtime>(ExecutorConfig{.thread_count = 2},
-                                             false);
-        ForeignHandoff handoff;
-        std::atomic<bool> finished{false};
-        auto frame = [&]() -> coro::CoroTask<void> {
-            ParkForForeign park{&handoff};
-            co_await park;
-            finished.store(true, std::memory_order_release);
-        };
-        rt->submit(frame(), "ResumedByExitingThread");
-        dstd::Thread foreign([&] {
-            void* handle = nullptr;
-            while ((handle = handoff.handle.load(std::memory_order_acquire)) ==
-                   nullptr)
-                std::this_thread::yield();
-            coro::resume_continuation(
-                handoff.executor,
-                std::coroutine_handle<>::from_address(handle));
-        });
-        const auto deadline = dstd::steady_now() + HANG_LIMIT;
-        while (!finished.load(std::memory_order_acquire)) {
-            if (dstd::steady_now() > deadline) fail_hung("foreign resume");
-            std::this_thread::yield();
-        }
-        rt.reset();
-        foreign.join();
-        ++ended;
-    }
-    CHECK(ended == ROUNDS);
+    check_foreign_resume("ResumedByExitingThread", false);
 }

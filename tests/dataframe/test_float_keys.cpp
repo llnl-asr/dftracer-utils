@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/kernels/group_by.h>
@@ -251,12 +252,11 @@ namespace {
 
 DataFrame float_keyed(dstd::StringView value_name, dstd::Vector<double> keys,
                       dstd::Vector<std::int64_t> values) {
-    DataFrame f;
-    f.names = dstd::make_shared_strings({"k", dstd::String(value_name)});
-    f.columns.push_back(
-        Series::flat_f64(keys.data(), static_cast<std::int64_t>(keys.size())));
-    f.columns.push_back(Series::flat_i64(
-        values.data(), static_cast<std::int64_t>(values.size())));
+    DataFrame f = test_types::frame(
+        {"k", dstd::String(value_name)},
+        Series::flat_f64(keys.data(), static_cast<std::int64_t>(keys.size())),
+        Series::flat_i64(values.data(),
+                         static_cast<std::int64_t>(values.size())));
     return f;
 }
 

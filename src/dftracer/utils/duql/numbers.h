@@ -117,9 +117,9 @@ inline bool may_start_double(char c) {
     }
 }
 
-/// `text` as a number when all of it is one: an integer as int64, or uint64
-/// above int64's range, anything else as a double.
-inline dstd::Optional<Number> parse_number(dstd::StringView text) {
+/// `text` as an integer when all of it is one: int64, or uint64 above int64's
+/// range.
+inline dstd::Optional<Number> parse_integer(dstd::StringView text) {
     const char* last = text.data() + text.size();
     if (std::int64_t i = 0;
         dstd::from_chars(text, i).ptr == last && !text.empty())
@@ -127,6 +127,13 @@ inline dstd::Optional<Number> parse_number(dstd::StringView text) {
     if (std::uint64_t u = 0;
         dstd::from_chars(text, u).ptr == last && !text.empty())
         return Number{u};
+    return dstd::nullopt;
+}
+
+/// `text` as a number when all of it is one: an integer as int64, or uint64
+/// above int64's range, anything else as a double.
+inline dstd::Optional<Number> parse_number(dstd::StringView text) {
+    if (const dstd::Optional<Number> whole = parse_integer(text)) return whole;
     if (text.empty() || !may_start_double(text.front())) return dstd::nullopt;
     // strtod, not from_chars: the double overload is not on older macOS.
     const dstd::String copy(text);

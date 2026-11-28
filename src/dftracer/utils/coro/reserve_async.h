@@ -128,7 +128,9 @@ class ReserveAsync {
         state_ = state;
         state->self = state;
         park_executor_ = exec;
-        if (exec) park_ = exec->park(this, &ReserveAsync::cancel_thunk);
+        if (exec)
+            park_ =
+                exec->park(this, &detail::cancel_parked_thunk<ReserveAsync>);
         // From the push on, a grant may resume the frame on another thread,
         // so only the local `state` is touched below.
         memory::Status pushed = state->node->push();
@@ -157,10 +159,6 @@ class ReserveAsync {
             state->cancel_timer();
         }
         return true;
-    }
-
-    static void cancel_thunk(void* self) noexcept {
-        static_cast<ReserveAsync*>(self)->cancel_parked();
     }
 
     void cancel_parked() noexcept {

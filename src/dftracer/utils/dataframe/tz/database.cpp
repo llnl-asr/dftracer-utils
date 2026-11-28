@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/dataframe/internal/cached_state.h>
 #include <dftracer/utils/dataframe/internal/tz.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/deque.h>
@@ -35,28 +36,7 @@ struct State {
     dstd::Vector<dstd::String> user_dirs;
 };
 
-struct Cache {
-    std::mutex mutex;
-    dstd::Optional<State> state;
-};
-
-Cache& cache() {
-    Cache& held = dstd::Singleton<Cache>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            Cache& dropped = dstd::Singleton<Cache>::get();
-            const std::lock_guard<std::mutex> lock(dropped.mutex);
-            dropped.state.reset();
-        });
-        return true;
-    }();
-    return held;
-}
-
-State& state(Cache& c) {
-    if (!c.state) c.state.emplace();
-    return *c.state;
-}
+using Cache = CachedState<State>;
 
 // The separator of a directory list, as PATH: ';' where a path may hold a
 // ':' after a drive letter.
@@ -218,17 +198,17 @@ bool is_valid_zone_name(dstd::StringView name) noexcept {
 }
 
 void set_search_path(dstd::StringView paths) {
-    Cache& c = cache();
+    Cache& c = Cache::get();
     const std::lock_guard<std::mutex> lock(c.mutex);
-    State& s = state(c);
+    State& s = c.locked();
     s.user_dirs.clear();
     split_dirs(paths, s.user_dirs);
 }
 
 dstd::Vector<dstd::String> search_dirs() {
-    Cache& c = cache();
+    Cache& c = Cache::get();
     const std::lock_guard<std::mutex> lock(c.mutex);
-    return dirs_of(state(c));
+    return dirs_of(c.locked());
 }
 
 dstd::Result<Zone> load_zone(dstd::StringView name,
@@ -271,9 +251,9 @@ dstd::Result<Zone> load_zone(dstd::StringView name,
 }
 
 dstd::Result<const Zone*> zone(dstd::StringView name) {
-    Cache& c = cache();
+    Cache& c = Cache::get();
     const std::lock_guard<std::mutex> lock(c.mutex);
-    State& s = state(c);
+    State& s = c.locked();
     if (const auto it = s.by_name.find(name); it != s.by_name.end())
         return it->second;
     const dstd::Vector<dstd::String> dirs = dirs_of(s);

@@ -21,7 +21,6 @@
 #include <plugins/test_plugin_common.h>
 #include <testing_utilities.h>
 
-using View = dftracer::utils::trace::views::View;
 using ViewFile = dftracer::utils::trace::views::ViewFile;
 
 #ifndef CONFIG_KEYS_PLUGIN_PATH
@@ -60,15 +59,8 @@ TEST_CASE(
                    .add(CONFIG_KEYS_PLUGIN_PATH,
                         dstd::String(R"({"label": "rows", "stride": 3})"))
                    .build();
-    INFO((set.has_value() ? dstd::String{}
-                          : dstd::String(set.error().message())));
-    REQUIRE(set.has_value());
-
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    View view = View::from_files({make_trace(env)});
     plugins::host::PluginRun run =
-        test_plugin_common::run_set(*set, view, "public-config");
+        test_plugin_common::require_run(set, make_trace, "public-config");
 
     // rows = NUM_EVENTS * stride; a wrong stride (the config default is 1)
     // would report NUM_EVENTS instead.

@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/plugin_error.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/abi.h>
@@ -472,6 +473,45 @@ inline AsyncOp async_op(dftu_task* task,
     return AsyncOpAccess::make(task, host);
 }
 
+/// The base of the typed wrappers over a service of task starting calls (see
+/// @ref Io and @ref Fs): the host, its call context and the service table,
+/// which is null when the host lacks the service `id`.
+template <class Table>
+class TaskService {
+   protected:
+    TaskService(const dftu_plugin_host* h, dftu_ctx* ctx, dstd::CStringView id)
+        : h_(h),
+          ctx_(ctx),
+          id_(id),
+          table_(h && h->get_service ? static_cast<const Table*>(
+                                           h->get_service(h->h, id.c_str()))
+                                     : nullptr) {}
+
+    // Starts the table slot `slot` with `args`; the task it writes is the op.
+    template <class Slot, class... Args>
+    AsyncOp start(Slot slot, Args... args) const {
+        if (!table_) return unsupported();
+        dftu_task* t = nullptr;
+        return done((table_->*slot)(ctx_, h_->h, args..., &t), t);
+    }
+
+    AsyncOp unsupported() const {
+        return AsyncOp{make_error(dstd::Condition::Unsupported,
+                                  dstd::fmt<"host lacks {}">(id_.view()))};
+    }
+    // `t` by reference: callers write done(call(..., &t), t), and the order of
+    // argument evaluation is unspecified, so a copy could predate the call.
+    AsyncOp done(dftu_status st, dftu_task* const& t) const {
+        if (st < 0) return AsyncOp{dataframe::error_of(st)};
+        return async_op(t, h_);
+    }
+
+    const dftu_plugin_host* h_;
+    dftu_ctx* ctx_;
+    dstd::CStringView id_;
+    const Table* table_;
+};
+
 /// The task inside `op`, which the caller then owns; see @ref AsyncOp.
 inline dstd::Result<dftu_task*> release_op(AsyncOp& op) noexcept {
     return AsyncOpAccess::release(op);
@@ -500,143 +540,85 @@ struct OpenHow {
 ///
 /// A path or a name is copied when the call is made. A buffer, a result slot or
 /// an out struct the call names must stay valid until the await ends.
-class Io {
+class Io : private detail::TaskService<dftu_io> {
    public:
     AsyncOp open(dstd::CStringView path, int flags, int mode,
                  int* out_fd) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(
-            io_->open(ctx_, h_->h, path.c_str(), flags, mode, out_fd, &t), t);
+        return start(&dftu_io::open, path.c_str(), flags, mode, out_fd);
     }
-    AsyncOp close(int fd) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->close(ctx_, h_->h, fd, &t), t);
-    }
+    AsyncOp close(int fd) const { return start(&dftu_io::close, fd); }
     AsyncOp read(int fd, dstd::MutableByteView buf, std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(
-            io_->read(ctx_, h_->h, fd, buf.data(), buf.size(), out_n, &t), t);
+        return start(&dftu_io::read, fd, buf.data(), buf.size(), out_n);
     }
     AsyncOp write(int fd, dstd::ByteView buf, std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(
-            io_->write(ctx_, h_->h, fd, buf.data(), buf.size(), out_n, &t), t);
+        return start(&dftu_io::write, fd, buf.data(), buf.size(), out_n);
     }
     AsyncOp pread(int fd, dstd::MutableByteView buf, std::uint64_t off,
                   std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(
-            io_->pread(ctx_, h_->h, fd, buf.data(), buf.size(), off, out_n, &t),
-            t);
+        return start(&dftu_io::pread, fd, buf.data(), buf.size(), off, out_n);
     }
     AsyncOp pwrite(int fd, dstd::ByteView buf, std::uint64_t off,
                    std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->pwrite(ctx_, h_->h, fd, buf.data(), buf.size(), off,
-                                out_n, &t),
-                    t);
+        return start(&dftu_io::pwrite, fd, buf.data(), buf.size(), off, out_n);
     }
-    AsyncOp fsync(int fd) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->fsync(ctx_, h_->h, fd, &t), t);
-    }
+    AsyncOp fsync(int fd) const { return start(&dftu_io::fsync, fd); }
     AsyncOp ftruncate(int fd, std::uint64_t len) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->ftruncate(ctx_, h_->h, fd, len, &t), t);
+        return start(&dftu_io::ftruncate, fd, len);
     }
     AsyncOp fstat(int fd, Stat& out) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(
-            io_->fstat(ctx_, h_->h, fd, detail::StatAccess::raw(out), &t), t);
+        return start(&dftu_io::fstat, fd, detail::StatAccess::raw(out));
     }
     /// Scatter-gather sequential read; `iov` is borrowed for the await.
     AsyncOp readv(int fd, dstd::Span<const struct iovec> iov,
                   std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->readv(ctx_, h_->h, fd, iov.data(),
-                               static_cast<int>(iov.size()), out_n, &t),
-                    t);
+        return start(&dftu_io::readv, fd, iov.data(),
+                     static_cast<int>(iov.size()), out_n);
     }
     /// Scatter-gather sequential write; `iov` is borrowed for the await.
     AsyncOp writev(int fd, dstd::Span<const struct iovec> iov,
                    std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->writev(ctx_, h_->h, fd, iov.data(),
-                                static_cast<int>(iov.size()), out_n, &t),
-                    t);
+        return start(&dftu_io::writev, fd, iov.data(),
+                     static_cast<int>(iov.size()), out_n);
     }
     /// Scatter-gather positional read (seekable fds only).
     AsyncOp preadv(int fd, dstd::Span<const struct iovec> iov,
                    std::uint64_t off, std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->preadv(ctx_, h_->h, fd, iov.data(),
-                                static_cast<int>(iov.size()), off, out_n, &t),
-                    t);
+        return start(&dftu_io::preadv, fd, iov.data(),
+                     static_cast<int>(iov.size()), off, out_n);
     }
     /// Scatter-gather positional write (seekable fds only).
     AsyncOp pwritev(int fd, dstd::Span<const struct iovec> iov,
                     std::uint64_t off, std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->pwritev(ctx_, h_->h, fd, iov.data(),
-                                 static_cast<int>(iov.size()), off, out_n, &t),
-                    t);
+        return start(&dftu_io::pwritev, fd, iov.data(),
+                     static_cast<int>(iov.size()), off, out_n);
     }
     /// Reposition the file offset; `whence` is SEEK_SET/CUR/END. `out_off`
     /// receives the resulting absolute offset.
     AsyncOp lseek(int fd, std::int64_t off, int whence,
                   std::int64_t* out_off) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->lseek(ctx_, h_->h, fd, off, whence, out_off, &t), t);
+        return start(&dftu_io::lseek, fd, off, whence, out_off);
     }
     /// Zero-copy transfer of `count` bytes from `in_fd` (a regular file) to
     /// `out_fd` starting at `off`; `out_n` receives the bytes sent.
     AsyncOp sendfile(int out_fd, int in_fd, std::uint64_t off,
                      std::uint64_t count, std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(
-            io_->sendfile(ctx_, h_->h, out_fd, in_fd, off, count, out_n, &t),
-            t);
+        return start(&dftu_io::sendfile, out_fd, in_fd, off, count, out_n);
     }
     /// Accept a connection on a listening socket; `addr`/`addrlen` may be null.
     /// `out_fd` receives the client fd.
     AsyncOp accept(int fd, struct sockaddr* addr, socklen_t* addrlen,
                    int* out_fd) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->accept(ctx_, h_->h, fd, addr, addrlen, out_fd, &t), t);
+        return start(&dftu_io::accept, fd, addr, addrlen, out_fd);
     }
     /// Socket receive; `flags` are the recv(2) flags.
     AsyncOp recv(int fd, dstd::MutableByteView buf, int flags,
                  std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->recv(ctx_, h_->h, fd, buf.data(), buf.size(), flags,
-                              out_n, &t),
-                    t);
+        return start(&dftu_io::recv, fd, buf.data(), buf.size(), flags, out_n);
     }
     /// Socket send; `flags` are the send(2) flags.
     AsyncOp send(int fd, dstd::ByteView buf, int flags,
                  std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->send(ctx_, h_->h, fd, buf.data(), buf.size(), flags,
-                              out_n, &t),
-                    t);
+        return start(&dftu_io::send, fd, buf.data(), buf.size(), flags, out_n);
     }
 
     /// The calls below follow the table in abi/io.h: paths, names and socket
@@ -645,200 +627,115 @@ class Io {
     /// openat2, the xattr calls, tee and pipe fail with DFTU_E_UNSUPPORTED off
     /// Linux.
     AsyncOp unlink(dstd::CStringView path) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->unlink(ctx_, h_->h, path.c_str(), &t), t);
+        return start(&dftu_io::unlink, path.c_str());
     }
     AsyncOp rmdir(dstd::CStringView path) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->rmdir(ctx_, h_->h, path.c_str(), &t), t);
+        return start(&dftu_io::rmdir, path.c_str());
     }
     AsyncOp rename(dstd::CStringView from, dstd::CStringView to) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->rename(ctx_, h_->h, from.c_str(), to.c_str(), &t), t);
+        return start(&dftu_io::rename, from.c_str(), to.c_str());
     }
     AsyncOp mkdir(dstd::CStringView path, int mode) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->mkdir(ctx_, h_->h, path.c_str(), mode, &t), t);
+        return start(&dftu_io::mkdir, path.c_str(), mode);
     }
     AsyncOp fadvise(int fd, std::uint64_t off, std::uint64_t len,
                     int advice) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->fadvise(ctx_, h_->h, fd, off, len, advice, &t), t);
+        return start(&dftu_io::fadvise, fd, off, len, advice);
     }
     AsyncOp linkat(int from_dirfd, dstd::CStringView from, int to_dirfd,
                    dstd::CStringView to, int flags) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->linkat(ctx_, h_->h, from_dirfd, from.c_str(), to_dirfd,
-                                to.c_str(), flags, &t),
-                    t);
+        return start(&dftu_io::linkat, from_dirfd, from.c_str(), to_dirfd,
+                     to.c_str(), flags);
     }
     AsyncOp symlinkat(dstd::CStringView target, int dirfd,
                       dstd::CStringView link) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->symlinkat(ctx_, h_->h, target.c_str(), dirfd,
-                                   link.c_str(), &t),
-                    t);
+        return start(&dftu_io::symlinkat, target.c_str(), dirfd, link.c_str());
     }
     AsyncOp socket(int domain, int type, int protocol, int* out_fd) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(
-            io_->socket(ctx_, h_->h, domain, type, protocol, out_fd, &t), t);
+        return start(&dftu_io::socket, domain, type, protocol, out_fd);
     }
     AsyncOp connect(int fd, const struct sockaddr* addr,
                     socklen_t addrlen) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->connect(ctx_, h_->h, fd, addr, addrlen, &t), t);
+        return start(&dftu_io::connect, fd, addr, addrlen);
     }
     AsyncOp bind(int fd, const struct sockaddr* addr, socklen_t addrlen) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->bind(ctx_, h_->h, fd, addr, addrlen, &t), t);
+        return start(&dftu_io::bind, fd, addr, addrlen);
     }
     AsyncOp listen(int fd, int backlog) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->listen(ctx_, h_->h, fd, backlog, &t), t);
+        return start(&dftu_io::listen, fd, backlog);
     }
     AsyncOp shutdown(int fd, int how) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->shutdown(ctx_, h_->h, fd, how, &t), t);
+        return start(&dftu_io::shutdown, fd, how);
     }
     AsyncOp sendmsg(int fd, const struct msghdr* msg, int flags,
                     std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->sendmsg(ctx_, h_->h, fd, msg, flags, out_n, &t), t);
+        return start(&dftu_io::sendmsg, fd, msg, flags, out_n);
     }
     AsyncOp recvmsg(int fd, struct msghdr* msg, int flags,
                     std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->recvmsg(ctx_, h_->h, fd, msg, flags, out_n, &t), t);
+        return start(&dftu_io::recvmsg, fd, msg, flags, out_n);
     }
     AsyncOp poll_add(int fd, std::uint32_t events,
                      std::uint32_t* out_events) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->poll_add(ctx_, h_->h, fd, events, out_events, &t), t);
+        return start(&dftu_io::poll_add, fd, events, out_events);
     }
     AsyncOp statx(int dirfd, dstd::CStringView path, int flags,
                   std::uint32_t mask, Statx& out) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->statx(ctx_, h_->h, dirfd, path.c_str(), flags, mask,
-                               detail::StatxAccess::raw(out), &t),
-                    t);
+        return start(&dftu_io::statx, dirfd, path.c_str(), flags, mask,
+                     detail::StatxAccess::raw(out));
     }
     AsyncOp fallocate(int fd, int mode, std::uint64_t off,
                       std::uint64_t len) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->fallocate(ctx_, h_->h, fd, mode, off, len, &t), t);
+        return start(&dftu_io::fallocate, fd, mode, off, len);
     }
     AsyncOp sync_file_range(int fd, std::uint64_t off, std::uint64_t len,
                             std::uint32_t flags) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->sync_file_range(ctx_, h_->h, fd, off, len, flags, &t),
-                    t);
+        return start(&dftu_io::sync_file_range, fd, off, len, flags);
     }
     AsyncOp splice(int in_fd, std::int64_t* in_off, int out_fd,
                    std::int64_t* out_off, std::uint64_t len,
                    std::uint32_t flags, std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->splice(ctx_, h_->h, in_fd, in_off, out_fd, out_off,
-                                len, flags, out_n, &t),
-                    t);
+        return start(&dftu_io::splice, in_fd, in_off, out_fd, out_off, len,
+                     flags, out_n);
     }
     AsyncOp openat2(int dirfd, dstd::CStringView path, const OpenHow& how,
                     int* out_fd) const {
-        if (!io_) return unsupported();
         const dftu_open_how raw{how.flags, how.mode, how.resolve};
-        dftu_task* t = nullptr;
-        return done(
-            io_->openat2(ctx_, h_->h, dirfd, path.c_str(), &raw, out_fd, &t),
-            t);
+        return start(&dftu_io::openat2, dirfd, path.c_str(), &raw, out_fd);
     }
     AsyncOp getxattr(dstd::CStringView path, dstd::CStringView name,
                      dstd::MutableByteView value, std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->getxattr(ctx_, h_->h, path.c_str(), name.c_str(),
-                                  value.data(), value.size(), out_n, &t),
-                    t);
+        return start(&dftu_io::getxattr, path.c_str(), name.c_str(),
+                     value.data(), value.size(), out_n);
     }
     AsyncOp setxattr(dstd::CStringView path, dstd::CStringView name,
                      dstd::ByteView value, int flags) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->setxattr(ctx_, h_->h, path.c_str(), name.c_str(),
-                                  value.data(), value.size(), flags, &t),
-                    t);
+        return start(&dftu_io::setxattr, path.c_str(), name.c_str(),
+                     value.data(), value.size(), flags);
     }
     AsyncOp fgetxattr(int fd, dstd::CStringView name,
                       dstd::MutableByteView value, std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->fgetxattr(ctx_, h_->h, fd, name.c_str(), value.data(),
-                                   value.size(), out_n, &t),
-                    t);
+        return start(&dftu_io::fgetxattr, fd, name.c_str(), value.data(),
+                     value.size(), out_n);
     }
     AsyncOp fsetxattr(int fd, dstd::CStringView name, dstd::ByteView value,
                       int flags) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->fsetxattr(ctx_, h_->h, fd, name.c_str(), value.data(),
-                                   value.size(), flags, &t),
-                    t);
+        return start(&dftu_io::fsetxattr, fd, name.c_str(), value.data(),
+                     value.size(), flags);
     }
     AsyncOp tee(int in_fd, int out_fd, std::uint64_t len, std::uint32_t flags,
                 std::int64_t* out_n) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->tee(ctx_, h_->h, in_fd, out_fd, len, flags, out_n, &t),
-                    t);
+        return start(&dftu_io::tee, in_fd, out_fd, len, flags, out_n);
     }
     AsyncOp pipe(int fds[2], int flags) const {
-        if (!io_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(io_->pipe(ctx_, h_->h, fds, flags, &t), t);
+        return start(&dftu_io::pipe, fds, flags);
     }
 
    private:
     friend class Host;
 
     Io(const dftu_plugin_host* h, dftu_ctx* ctx)
-        : h_(h),
-          ctx_(ctx),
-          io_(h && h->get_service ? static_cast<const dftu_io*>(
-                                        h->get_service(h->h, DFTU_SVC_IO))
-                                  : nullptr) {}
-
-    static AsyncOp unsupported() {
-        return AsyncOp{
-            make_error(dstd::Condition::Unsupported, "host lacks dftu.svc.io")};
-    }
-    // `t` by reference: callers write done(call(..., &t), t), and the order of
-    // argument evaluation is unspecified, so a copy could predate the call.
-    AsyncOp done(dftu_status st, dftu_task* const& t) const {
-        if (st < 0) return AsyncOp{dataframe::error_of(st)};
-        return detail::async_op(t, h_);
-    }
-
-    const dftu_plugin_host* h_;
-    dftu_ctx* ctx_;
-    const dftu_io* io_;
+        : TaskService(h, ctx, DFTU_SVC_IO) {}
 };
 
 }  // namespace dftracer::utils::plugins

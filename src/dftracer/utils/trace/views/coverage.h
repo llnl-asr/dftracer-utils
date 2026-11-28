@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_VIEWS_COVERAGE_H
 
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 
@@ -47,6 +48,21 @@ class CoverageSet {
 
     bool covers_file(dstd::StringView file) const {
         return units_.count(file_key(file)) != 0;
+    }
+
+    /// Marks as covered whole each file whose every unit of @p units is
+    /// covered. A unit has `file_path` and `checkpoint_idx`.
+    template <class Units>
+    void add_whole_files(const Units& units) {
+        dstd::HashMap<dstd::StringView, dstd::Pair<std::size_t, std::size_t>>
+            per_file;
+        for (const auto& u : units) {
+            auto& c = per_file[u.file_path];
+            ++c.first;
+            if (covers(u.file_path, u.checkpoint_idx)) ++c.second;
+        }
+        for (const auto& [file, c] : per_file)
+            if (c.first == c.second) add_file(file);
     }
 
     bool empty() const noexcept { return units_.empty(); }

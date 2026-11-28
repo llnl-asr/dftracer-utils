@@ -13,6 +13,7 @@
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <dlfcn.h>
 #include <doctest/doctest.h>
+#include <plugins/plugin_marker.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -27,51 +28,15 @@ using namespace dftracer::utils;
 
 namespace {
 
-// True while the plugin library is still mapped in this process.
 bool library_mapped() {
-    void* handle = dlopen(BORROWED_FRAME_PLUGIN_PATH, RTLD_NOW | RTLD_NOLOAD);
-    if (!handle) return false;
-    dlclose(handle);
-    return true;
+    return plugin_test::library_mapped(BORROWED_FRAME_PLUGIN_PATH);
 }
 
-// The marker file the plugin appends to ('r' per release, 'p' at its destroy),
-// in a directory of its own, removed when the scope ends.
-class Marker {
-   public:
-    Marker() {
-        char dir[] = "/tmp/dftu_borrowed_XXXXXX";
-        if (mkdtemp(dir) == nullptr) return;
-        dir_ = dir;
-        path_ = dstd::String(dir_) + "/marker";
-        setenv("BORROWED_FRAME_PLUGIN_MARKER", path_.c_str(), 1);
-    }
-    Marker(const Marker&) = delete;
-    Marker& operator=(const Marker&) = delete;
-    ~Marker() {
-        unsetenv("BORROWED_FRAME_PLUGIN_MARKER");
-        if (dir_.empty()) return;
-        std::remove(path_.c_str());
-        rmdir(dir_.c_str());
-    }
-
-    bool ok() const { return !dir_.empty(); }
-
-    dstd::String text() const {
-        dstd::String text;
-        std::FILE* f = std::fopen(path_.c_str(), "rb");
-        if (!f) return text;
-        char buf[64];
-        std::size_t n = 0;
-        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
-            text.append(buf, n);
-        std::fclose(f);
-        return text;
-    }
-
-   private:
-    dstd::String dir_;
-    dstd::String path_;
+// The marker file the plugin appends to ('r' per release, 'p' at its destroy).
+struct Marker : plugin_test::Marker {
+    Marker()
+        : plugin_test::Marker("/tmp/dftu_borrowed_XXXXXX",
+                              "BORROWED_FRAME_PLUGIN_MARKER") {}
 };
 
 dftu_dataframe* input_frame() {
@@ -89,20 +54,17 @@ dstd::Result<plugins::host::Plugins> load_plugin() {
         .build();
 }
 
-}  // namespace
+// The loaded plugin set.
+dstd::Optional<plugins::host::Plugins> require_loaded() {
+    auto built = load_plugin();
+    REQUIRE(built.has_value());
+    return std::move(built).value();
+}
 
-TEST_CASE("a column borrowed through the C ABI outlives the plugin library") {
-    Marker marker;
-    REQUIRE(marker.ok());
-
-    dstd::Optional<plugins::host::Plugins> loaded;
-    {
-        auto built = load_plugin();
-        REQUIRE(built.has_value());
-        loaded = std::move(built).value();
-    }
-
-    const dftu_op_desc* op = dftu_op_find("borrowed_frame_plugin.abi");
+// The frame the plugin op `name` gives for the input frame.
+dftu_dataframe* require_op_frame(dstd::CStringView name) {
+    INFO("op " << name.c_str());
+    const dftu_op_desc* op = dftu_op_find(name.c_str());
     REQUIRE(op != nullptr);
     dftu_dataframe* in = input_frame();
     REQUIRE(in != nullptr);
@@ -110,68 +72,55 @@ TEST_CASE("a column borrowed through the C ABI outlives the plugin library") {
     dftu_dataframe* out = dftu_op_run_frame(op, operands, 1, nullptr);
     dftu_dataframe_free(in);
     REQUIRE(out != nullptr);
+    return out;
+}
 
-    loaded.reset();
-    // The frame still borrows this library's bytes, so it stays mapped and the
-    // release callback has not run.
-    CHECK(marker.text().empty());
-    CHECK(library_mapped());
-
+// The "value" column of `out` reads as {a, a + 1, a + 2}.
+void check_values(const dftu_dataframe* out, std::int64_t a) {
     dftu_series* value = dftu_dataframe_column(out, "value");
     REQUIRE(value != nullptr);
     const auto* bytes =
         static_cast<const std::int64_t*>(dftu_series_data(value));
     REQUIRE(bytes != nullptr);
-    CHECK(bytes[0] == 7);
-    CHECK(bytes[1] == 8);
-    CHECK(bytes[2] == 9);
+    CHECK(bytes[0] == a);
+    CHECK(bytes[1] == a + 1);
+    CHECK(bytes[2] == a + 2);
     dftu_series_free(value);
+}
+
+// Drops the plugin set while the frame of op `name` is alive: the frame keeps
+// the library mapped, and freeing it runs the release callbacks that leave
+// `released` in the marker, then the plugin's destroy, then the close.
+void check_borrow_outlives_plugin(dstd::CStringView name, std::int64_t first,
+                                  dstd::StringView released) {
+    INFO("op " << name.c_str());
+    Marker marker;
+    REQUIRE(marker.ok());
+
+    dstd::Optional<plugins::host::Plugins> loaded = require_loaded();
+    dftu_dataframe* out = require_op_frame(name);
+
+    loaded.reset();
+    CHECK(marker.text().empty());
+    CHECK(library_mapped());
+
+    check_values(out, first);
 
     dftu_dataframe_free(out);
-    // Release ran exactly once, then the plugin's destroy, then the close.
-    CHECK(marker.text() == "rp");
+    CHECK(marker.text() == released);
     CHECK_FALSE(library_mapped());
 }
 
+}  // namespace
+
+TEST_CASE("a column borrowed through the C ABI outlives the plugin library") {
+    // The release callback runs once, then the plugin's destroy.
+    check_borrow_outlives_plugin("borrowed_frame_plugin.abi", 7, "rp");
+}
+
 TEST_CASE("a column the SDK builder borrows outlives the plugin library") {
-    Marker marker;
-    REQUIRE(marker.ok());
-
-    dstd::Optional<plugins::host::Plugins> loaded;
-    {
-        auto built = load_plugin();
-        REQUIRE(built.has_value());
-        loaded = std::move(built).value();
-    }
-
-    const dftu_op_desc* op = dftu_op_find("borrowed_frame_plugin.sdk");
-    REQUIRE(op != nullptr);
-    dftu_dataframe* in = input_frame();
-    REQUIRE(in != nullptr);
-    const dftu_dataframe* operands[] = {in};
-    dftu_dataframe* out = dftu_op_run_frame(op, operands, 1, nullptr);
-    dftu_dataframe_free(in);
-    REQUIRE(out != nullptr);
-
-    loaded.reset();
-    CHECK(marker.text().empty());
-    CHECK(library_mapped());
-
-    dftu_series* value = dftu_dataframe_column(out, "value");
-    REQUIRE(value != nullptr);
-    const auto* bytes =
-        static_cast<const std::int64_t*>(dftu_series_data(value));
-    REQUIRE(bytes != nullptr);
-    CHECK(bytes[0] == 4);
-    CHECK(bytes[1] == 5);
-    CHECK(bytes[2] == 6);
-    dftu_series_free(value);
-
-    dftu_dataframe_free(out);
-    // The SDK's release callback runs first (it keeps no marker), then the
-    // plugin's destroy, then the close.
-    CHECK(marker.text() == "p");
-    CHECK_FALSE(library_mapped());
+    // The SDK's release callback keeps no marker; only the destroy shows.
+    check_borrow_outlives_plugin("borrowed_frame_plugin.sdk", 4, "p");
 }
 
 TEST_CASE(
@@ -179,12 +128,7 @@ TEST_CASE(
     Marker marker;
     REQUIRE(marker.ok());
 
-    dstd::Optional<plugins::host::Plugins> loaded;
-    {
-        auto built = load_plugin();
-        REQUIRE(built.has_value());
-        loaded = std::move(built).value();
-    }
+    dstd::Optional<plugins::host::Plugins> loaded = require_loaded();
     {
         // The same file again: it maps at the same base and fails on the names
         // the first set already registered, so its library dies at once.
@@ -192,14 +136,7 @@ TEST_CASE(
         CHECK_FALSE(again.has_value());
     }
 
-    const dftu_op_desc* op = dftu_op_find("borrowed_frame_plugin.abi");
-    REQUIRE(op != nullptr);
-    dftu_dataframe* in = input_frame();
-    REQUIRE(in != nullptr);
-    const dftu_dataframe* operands[] = {in};
-    dftu_dataframe* out = dftu_op_run_frame(op, operands, 1, nullptr);
-    dftu_dataframe_free(in);
-    REQUIRE(out != nullptr);
+    dftu_dataframe* out = require_op_frame("borrowed_frame_plugin.abi");
 
     loaded.reset();
     CHECK(library_mapped());

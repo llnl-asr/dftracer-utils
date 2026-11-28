@@ -15,9 +15,11 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/python/core/api_methods.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/list_helpers.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/seq_helpers.h>
 #include <dftracer/utils/python/core/type_helpers.h>
+#include <dftracer/utils/python/frame/frame_args.h>
 #include <dftracer/utils/python/frame/series.h>
 #include <dftracer/utils/python/frame/series_detail.h>
 
@@ -83,64 +85,55 @@ Py_ssize_t Series_length_sq(PyObject* self) {
     return static_cast<Py_ssize_t>(a->length());
 }
 
-// Expose a FLAT, non-null, fixed-width numeric column as a 1-D read-only buffer
-// so numpy reads it (np.asarray) with no pyarrow. Bit-packed Bool, strings,
-// nulls, and non-FLAT encodings raise BufferError; the Python wrapper then
-// falls back to the Arrow path.
-// The buffer-protocol format and item size of a fixed-width numeric type;
-// false, with a BufferError set, for any other type.
 bool numeric_format(TypeId type, const char** fmt, Py_ssize_t* itemsize) {
     // numpy gives its fixed-width int64 types the C long code where long is 64
     // bits. With "q" and "Q" it makes longlong and ulonglong, which pandas
     // cannot factorize, so a merge on such a key fails.
     constexpr const char* INT64_FORMAT = sizeof(long) == 8 ? "l" : "q";
     constexpr const char* UINT64_FORMAT = sizeof(long) == 8 ? "L" : "Q";
+    const char* code = nullptr;
     switch (type) {
         case TypeId::Int8:
-            *fmt = "b";
-            *itemsize = 1;
-            return true;
+            code = "b";
+            break;
         case TypeId::Int16:
-            *fmt = "h";
-            *itemsize = 2;
-            return true;
+            code = "h";
+            break;
         case TypeId::Int32:
-            *fmt = "i";
-            *itemsize = 4;
-            return true;
+            code = "i";
+            break;
         case TypeId::Int64:
-            *fmt = INT64_FORMAT;
-            *itemsize = 8;
-            return true;
+            code = INT64_FORMAT;
+            break;
         case TypeId::Uint8:
-            *fmt = "B";
-            *itemsize = 1;
-            return true;
+            code = "B";
+            break;
         case TypeId::Uint16:
-            *fmt = "H";
-            *itemsize = 2;
-            return true;
+            code = "H";
+            break;
         case TypeId::Uint32:
-            *fmt = "I";
-            *itemsize = 4;
-            return true;
+            code = "I";
+            break;
         case TypeId::Uint64:
-            *fmt = UINT64_FORMAT;
-            *itemsize = 8;
-            return true;
+            code = UINT64_FORMAT;
+            break;
         case TypeId::Float32:
-            *fmt = "f";
-            *itemsize = 4;
-            return true;
+            code = "f";
+            break;
         case TypeId::Float64:
-            *fmt = "d";
-            *itemsize = 8;
-            return true;
+            code = "d";
+            break;
         default:
-            PyErr_SetString(PyExc_BufferError,
-                            "Series type has no plain numeric buffer");
-            return false;
+            break;
     }
+    if (!code) {
+        PyErr_SetString(PyExc_BufferError,
+                        "Series type has no plain numeric buffer");
+        return false;
+    }
+    *fmt = code;
+    *itemsize = static_cast<Py_ssize_t>(*dataframe::byte_width(type));
+    return true;
 }
 
 int Series_getbuffer(PyObject* self, Py_buffer* view, int flags) {
@@ -296,37 +289,28 @@ PyObject* Series_replace(PyObject* self, PyObject* other) {
 
 // ---- getters -------------------------------------------------------------
 
-PyObject* Series_get_type(PyObject* self, void*) {
+// A getter of a plain Series property, made into a Python value by `Make`.
+template <auto Get, auto Make>
+PyObject* series_get(PyObject* self, void*) {
     Series* a = as_native<Series>(self);
     if (!a) return nullptr;
-    return PyLong_FromLong(static_cast<long>(a->type()));
-}
-PyObject* Series_get_length(PyObject* self, void*) {
-    Series* a = as_native<Series>(self);
-    if (!a) return nullptr;
-    return PyLong_FromLongLong(a->length());
-}
-PyObject* Series_get_null_count(PyObject* self, void*) {
-    Series* a = as_native<Series>(self);
-    if (!a) return nullptr;
-    return PyLong_FromLongLong(a->null_count());
-}
-PyObject* Series_get_encoding(PyObject* self, void*) {
-    Series* a = as_native<Series>(self);
-    if (!a) return nullptr;
-    return PyLong_FromLong(static_cast<long>(a->encoding()));
-}
-PyObject* Series_get_time_unit(PyObject* self, void*) {
-    Series* a = as_native<Series>(self);
-    if (!a) return nullptr;
-    return PyLong_FromLong(
-        static_cast<long>(dftu_series_time_unit(a->handle())));
+    return Make((a->*Get)());
 }
 
-PyObject* Series_get_timezone(PyObject* self, void*) {
+// A getter of an enum-valued property, as its integer code.
+template <auto Get>
+PyObject* series_get_code(PyObject* self, void*) {
     Series* a = as_native<Series>(self);
     if (!a) return nullptr;
-    return PyUnicode_FromString(dftu_series_timezone(a->handle()));
+    return PyLong_FromLong(static_cast<long>((a->*Get)()));
+}
+
+// A getter that asks the C ABI about the Series handle.
+template <auto Get, auto Make>
+PyObject* series_get_handle(PyObject* self, void*) {
+    Series* a = as_native<Series>(self);
+    if (!a) return nullptr;
+    return Make(Get(a->handle()));
 }
 
 PyObject* Series_get_decimal(PyObject* self, void*) {
@@ -334,18 +318,6 @@ PyObject* Series_get_decimal(PyObject* self, void*) {
     if (!a) return nullptr;
     return Py_BuildValue("(ii)", dftu_series_decimal_precision(a->handle()),
                          dftu_series_decimal_scale(a->handle()));
-}
-
-PyObject* Series_get_fixed_size(PyObject* self, void*) {
-    Series* a = as_native<Series>(self);
-    if (!a) return nullptr;
-    return PyLong_FromLong(dftu_series_fixed_size(a->handle()));
-}
-
-PyObject* Series_get_is_json(PyObject* self, void*) {
-    Series* a = as_native<Series>(self);
-    if (!a) return nullptr;
-    return PyBool_FromLong(dftu_series_is_json(a->handle()));
 }
 
 PyObject* Series_get_name(PyObject* self, void*) {
@@ -498,36 +470,11 @@ PyObject* Series_locate_range(PyObject* self, PyObject* args) {
     Held held_a(self);
     Series* a = held_a.get();
     if (!a) return nullptr;
-    PyObject* start_obj = nullptr;
-    PyObject* stop_obj = nullptr;
-    if (!PyArg_ParseTuple(args, "OO", &start_obj, &stop_obj)) return nullptr;
-    dstd::Vector<Series> start;
-    dstd::Vector<Series> stop;
-    if (!frame::series_list_from_py(
-            start_obj, "_locate_range: bounds must be Series", start) ||
-        !frame::series_list_from_py(
-            stop_obj, "_locate_range: bounds must be Series", stop))
-        return nullptr;
-    return frame::label_span_to_py(core::without_gil(
-        a->length(), [&] { return a->locate_range(start, stop); }));
-}
-
-// The options of _reindex: method 0 none, 1 pad, 2 backfill, 3 nearest.
-bool reindex_options(int method, long long limit, double tolerance,
-                     PyObject* nanos, dataframe::ReindexOptions& out) {
-    if (method < 0 || method > 3) {
-        PyErr_SetString(PyExc_ValueError, "_reindex: method must be 0..3");
-        return false;
-    }
-    out.method = static_cast<dataframe::FillMethod>(method);
-    out.limit = limit;
-    out.tolerance = tolerance;
-    if (nanos != Py_None) {
-        out.tolerance_nanos = PyLong_AsLongLong(nanos);
-        if (out.tolerance_nanos == -1 && PyErr_Occurred()) return false;
-        out.tolerance_is_nanos = true;
-    }
-    return true;
+    frame::LocateRangeArgs bounds;
+    if (!bounds.parse(args)) return nullptr;
+    return frame::label_span_to_py(core::without_gil(a->length(), [&] {
+        return a->locate_range(bounds.start, bounds.stop);
+    }));
 }
 
 // _reindex(keys, method, limit, tolerance, fill) -> Series: the column on the
@@ -537,33 +484,11 @@ PyObject* Series_reindex(PyObject* self, PyObject* args) {
     Held held_a(self);
     Series* a = held_a.get();
     if (!a) return nullptr;
-    PyObject* keys_obj = nullptr;
-    PyObject* fill_obj = nullptr;
-    PyObject* nanos_obj = Py_None;
-    int method = 0;
-    long long limit = -1;
-    double tolerance = 0;
-    if (!PyArg_ParseTuple(args, "OiLdO|O", &keys_obj, &method, &limit,
-                          &tolerance, &fill_obj, &nanos_obj))
-        return nullptr;
-    dstd::Vector<Series> keys;
-    if (!frame::series_list_from_py(keys_obj, "_reindex: keys must be Series",
-                                    keys))
-        return nullptr;
-    dataframe::ReindexOptions options;
-    if (!reindex_options(method, limit, tolerance, nanos_obj, options))
-        return nullptr;
-    Series fill;
-    if (fill_obj != Py_None) {
-        const Series* f = as_native_or_null<Series>(fill_obj);
-        if (!f) {
-            PyErr_SetString(PyExc_TypeError, "_reindex: fill must be a Series");
-            return nullptr;
-        }
-        fill = f->share();
-    }
-    auto r = core::without_gil(a->length(),
-                               [&] { return a->reindex(keys, options, fill); });
+    frame::ReindexArgs parsed;
+    if (!parsed.parse(args)) return nullptr;
+    auto r = core::without_gil(a->length(), [&] {
+        return a->reindex(parsed.keys, parsed.options, parsed.fill);
+    });
     if (!r) {
         core::set_py_error(r.error());
         return nullptr;
@@ -629,61 +554,71 @@ PyObject* Series_class_getitem(PyObject* cls, [[maybe_unused]] PyObject* args) {
 }
 
 PyMethodDef Series_methods[] = {
-    {"add", DFTU_PYCFUNCTION((core::kw_one<"add", "other", Series_add>)),
+    {"add",
+     DFTRACER_UTILS_PYCFUNCTION((core::kw_one<"add", "other", Series_add>)),
      METH_VARARGS | METH_KEYWORDS,
      "Element-wise addition; mixed dtypes promote to a common type (numpy "
      "rules, e.g. uint64 + float64 -> float64)."},
-    {"sub", DFTU_PYCFUNCTION((core::kw_one<"sub", "other", Series_sub>)),
+    {"sub",
+     DFTRACER_UTILS_PYCFUNCTION((core::kw_one<"sub", "other", Series_sub>)),
      METH_VARARGS | METH_KEYWORDS,
      "Element-wise subtraction; mixed dtypes promote to a common type (numpy "
      "rules). Note: uint64 - uint64 wraps on underflow (like numpy); cast to "
      "a signed or float dtype first for interval/signed math."},
-    {"mul", DFTU_PYCFUNCTION((core::kw_one<"mul", "other", Series_mul>)),
+    {"mul",
+     DFTRACER_UTILS_PYCFUNCTION((core::kw_one<"mul", "other", Series_mul>)),
      METH_VARARGS | METH_KEYWORDS, "Elementwise a * b."},
     {"div", Series_div, METH_O, "Elementwise a / b."},
     {"add_scalar",
-     DFTU_PYCFUNCTION((core::kw_one<"add_scalar", "v", Series_add_scalar>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"add_scalar", "v", Series_add_scalar>)),
      METH_VARARGS | METH_KEYWORDS, "Broadcast a + scalar."},
     {"sub_scalar",
-     DFTU_PYCFUNCTION((core::kw_one<"sub_scalar", "v", Series_sub_scalar>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"sub_scalar", "v", Series_sub_scalar>)),
      METH_VARARGS | METH_KEYWORDS,
      "Broadcast a - scalar; a float scalar promotes an integer column to "
      "Float64 (numpy's weak-scalar rule). Note: uint64 - v wraps on "
      "underflow (like numpy); cast to a signed or float dtype first for "
      "interval/signed math."},
     {"mul_scalar",
-     DFTU_PYCFUNCTION((core::kw_one<"mul_scalar", "v", Series_mul_scalar>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"mul_scalar", "v", Series_mul_scalar>)),
      METH_VARARGS | METH_KEYWORDS, "Broadcast a * scalar."},
     {"div_scalar",
-     DFTU_PYCFUNCTION((core::kw_one<"div_scalar", "v", Series_div_scalar>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"div_scalar", "v", Series_div_scalar>)),
      METH_VARARGS | METH_KEYWORDS, "Broadcast a / scalar."},
     {"floordiv",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_pair<"floordiv", Series_floordiv, "other", "reverse">)),
      METH_VARARGS | METH_KEYWORDS,
      "floordiv(other, reverse=False) -> a // other (a Series or a number; "
      "reverse computes other // a), Python's floor rule; an integer zero "
      "divisor is null, a float zero gives inf or NaN as numpy."},
     {"mod",
-     DFTU_PYCFUNCTION((core::kw_pair<"mod", Series_mod, "other", "reverse">)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_pair<"mod", Series_mod, "other", "reverse">)),
      METH_VARARGS | METH_KEYWORDS,
      "mod(other, reverse=False) -> a % other with the divisor's sign; a zero "
      "divisor is null."},
     {"pow",
-     DFTU_PYCFUNCTION((core::kw_pair<"pow", Series_pow, "other", "reverse">)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_pair<"pow", Series_pow, "other", "reverse">)),
      METH_VARARGS | METH_KEYWORDS,
      "pow(other, reverse=False) -> a ** other; Int64 for two integers (a "
      "negative exponent is null), else Float64."},
     {"_cast", Series_cast, METH_O,
      "Cast to a TypeId code; TypeError names both types for a pair the engine "
      "refuses."},
-    {"prim", DFTU_PYCFUNCTION((core::kw_one<"prim", "op", Series_prim>)),
+    {"prim",
+     DFTRACER_UTILS_PYCFUNCTION((core::kw_one<"prim", "op", Series_prim>)),
      METH_VARARGS | METH_KEYWORDS,
      "Apply a unary numeric primitive by Prim code (i64 in, i64 out)."},
     {"compare", Series_compare, METH_VARARGS,
      "compare(op, scalar) -> Bool column (op is a DFTU_CMP_* code)."},
     {"logical",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_pair<"logical", Series_logical, "op", "other">)),
      METH_VARARGS | METH_KEYWORDS,
      "logical(op, other) -> Bool column (op is a DFTU_LOGICAL_* code)."},
@@ -691,101 +626,114 @@ PyMethodDef Series_methods[] = {
      "Stream the column: one Arrow array per chunk."},
     {"__arrow_c_array__", Series_arrow_c_array, METH_VARARGS,
      "Arrow PyCapsule export: (schema_capsule, array_capsule)."},
-    {"quantile", DFTU_PYCFUNCTION(Series_quantile),
+    {"quantile", DFTRACER_UTILS_PYCFUNCTION(Series_quantile),
      METH_VARARGS | METH_KEYWORDS,
      "quantile(q=0.5, interpolation='linear') -> float: the exact quantile of "
      "the valid values. interpolation is 'linear', 'nearest', 'lower', "
      "'higher' or 'midpoint'; a NaN value ranks above every number."},
     {"median", Series_median, METH_NOARGS, "Median (quantile 0.5)."},
-    {"variance", DFTU_PYCFUNCTION(Series_variance),
+    {"variance", DFTRACER_UTILS_PYCFUNCTION(Series_variance),
      METH_VARARGS | METH_KEYWORDS, "variance(sample=True) -> float."},
-    {"stddev", DFTU_PYCFUNCTION(Series_stddev), METH_VARARGS | METH_KEYWORDS,
-     "stddev(sample=True) -> float."},
+    {"stddev", DFTRACER_UTILS_PYCFUNCTION(Series_stddev),
+     METH_VARARGS | METH_KEYWORDS, "stddev(sample=True) -> float."},
     {"value_counts", Series_value_counts, METH_NOARGS,
      "value_counts() -> DataFrame of distinct values and counts, "
      "most-frequent first."},
-    {"is_sorted", DFTU_PYCFUNCTION(Series_is_sorted),
+    {"is_sorted", DFTRACER_UTILS_PYCFUNCTION(Series_is_sorted),
      METH_VARARGS | METH_KEYWORDS, "is_sorted(descending=False) -> bool."},
     {"is_in", Series_is_in, METH_O,
      "is_in(values) -> Bool mask where the value is in the values Series."},
-    {"sort", DFTU_PYCFUNCTION(Series_sort), METH_VARARGS | METH_KEYWORDS,
+    {"sort", DFTRACER_UTILS_PYCFUNCTION(Series_sort),
+     METH_VARARGS | METH_KEYWORDS,
      "sort(descending=False, nulls_last=False) -> sorted Series; nulls first "
      "unless nulls_last."},
-    {"head", DFTU_PYCFUNCTION(Series_head), METH_VARARGS | METH_KEYWORDS,
-     "head(n=5) -> first n rows Series."},
-    {"tail", DFTU_PYCFUNCTION(Series_tail), METH_VARARGS | METH_KEYWORDS,
-     "tail(n=5) -> last n rows Series."},
+    {"head", DFTRACER_UTILS_PYCFUNCTION(Series_head),
+     METH_VARARGS | METH_KEYWORDS, "head(n=5) -> first n rows Series."},
+    {"tail", DFTRACER_UTILS_PYCFUNCTION(Series_tail),
+     METH_VARARGS | METH_KEYWORDS, "tail(n=5) -> last n rows Series."},
     {"shift", Series_shift, METH_O,
      "shift(n) -> Series shifted by n (vacated rows null)."},
-    {"top_k", DFTU_PYCFUNCTION((core::kw_one<"top_k", "k", Series_top_k>)),
+    {"top_k",
+     DFTRACER_UTILS_PYCFUNCTION((core::kw_one<"top_k", "k", Series_top_k>)),
      METH_VARARGS | METH_KEYWORDS, "top_k(k) -> the k largest rows Series."},
     {"bottom_k",
-     DFTU_PYCFUNCTION((core::kw_one<"bottom_k", "k", Series_bottom_k>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"bottom_k", "k", Series_bottom_k>)),
      METH_VARARGS | METH_KEYWORDS,
      "bottom_k(k) -> the k smallest rows Series."},
-    {"sample", DFTU_PYCFUNCTION(Series_sample), METH_VARARGS | METH_KEYWORDS,
+    {"sample", DFTRACER_UTILS_PYCFUNCTION(Series_sample),
+     METH_VARARGS | METH_KEYWORDS,
      "sample(n, seed=0) -> deterministic sample of n rows Series."},
-    {"rank", DFTU_PYCFUNCTION(Series_rank), METH_VARARGS | METH_KEYWORDS,
+    {"rank", DFTRACER_UTILS_PYCFUNCTION(Series_rank),
+     METH_VARARGS | METH_KEYWORDS,
      "rank(method='average', descending=False) -> Float64 Series "
      "(method: average|min|dense|ordinal)."},
-    {"rolling", DFTU_PYCFUNCTION(Series_rolling), METH_VARARGS | METH_KEYWORDS,
+    {"rolling", DFTRACER_UTILS_PYCFUNCTION(Series_rolling),
+     METH_VARARGS | METH_KEYWORDS,
      "rolling(window, op=None) -> the Rolling window of window rows, or with "
      "op (sum|mean|min|max) the Float64 Series of that reduction."},
     {"rolling_sum",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"rolling_sum", "window", Series_rolling_sum>)),
      METH_VARARGS | METH_KEYWORDS,
      "rolling_sum(window) -> Float64 Series of per-window sums."},
     {"rolling_mean",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"rolling_mean", "window", Series_rolling_mean>)),
      METH_VARARGS | METH_KEYWORDS,
      "rolling_mean(window) -> Float64 Series of per-window means."},
     {"rolling_min",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"rolling_min", "window", Series_rolling_min>)),
      METH_VARARGS | METH_KEYWORDS,
      "rolling_min(window) -> Float64 Series of per-window minima."},
     {"rolling_max",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"rolling_max", "window", Series_rolling_max>)),
      METH_VARARGS | METH_KEYWORDS,
      "rolling_max(window) -> Float64 Series of per-window maxima."},
-    {"ewm", DFTU_PYCFUNCTION(Series_ewm), METH_VARARGS | METH_KEYWORDS,
+    {"ewm", DFTRACER_UTILS_PYCFUNCTION(Series_ewm),
+     METH_VARARGS | METH_KEYWORDS,
      "ewm(alpha=None, *, span=None, com=None, halflife=None) -> the Ewm "
      "window; pass exactly one parameter."},
     {"rolling_quantile",
-     DFTU_PYCFUNCTION((core::kw_pair<"rolling_quantile",
-                                     Series_rolling_quantile, "window", "q">)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_pair<"rolling_quantile", Series_rolling_quantile, "window",
+                        "q">)),
      METH_VARARGS | METH_KEYWORDS,
      "rolling_quantile(window, q) -> Float64 Series of per-window quantile q."},
     {"ewm_mean",
-     DFTU_PYCFUNCTION((core::kw_one<"ewm_mean", "alpha", Series_ewm_mean>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"ewm_mean", "alpha", Series_ewm_mean>)),
      METH_VARARGS | METH_KEYWORDS,
      "ewm_mean(alpha) -> Float64 Series, exponentially weighted mean."},
     {"ewm_std",
-     DFTU_PYCFUNCTION((core::kw_one<"ewm_std", "alpha", Series_ewm_std>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"ewm_std", "alpha", Series_ewm_std>)),
      METH_VARARGS | METH_KEYWORDS,
      "ewm_std(alpha) -> Float64 Series, exponentially weighted sample std."},
     {"cut", Series_cut, METH_VARARGS,
      "cut(breaks, flags=0) -> Int32 Series binning by the ascending breaks "
      "Series; flags 1 closes each interval on the right, 2 gives null outside "
      "the interior intervals and numbers them from 0."},
-    {"qcut", DFTU_PYCFUNCTION((core::kw_one<"qcut", "q", Series_qcut>)),
+    {"qcut",
+     DFTRACER_UTILS_PYCFUNCTION((core::kw_one<"qcut", "q", Series_qcut>)),
      METH_VARARGS | METH_KEYWORDS,
      "qcut(q) -> Int32 Series binning by the column's q-quantile edges."},
-    {"search_sorted", DFTU_PYCFUNCTION(Series_search_sorted),
+    {"search_sorted", DFTRACER_UTILS_PYCFUNCTION(Series_search_sorted),
      METH_VARARGS | METH_KEYWORDS,
      "search_sorted(element, side='left') -> Int64 Series of the insertion "
      "indices; side 'right' inserts after equal values ('any' is 'left')."},
-    {"unique", DFTU_PYCFUNCTION(Series_unique), METH_VARARGS | METH_KEYWORDS,
+    {"unique", DFTRACER_UTILS_PYCFUNCTION(Series_unique),
+     METH_VARARGS | METH_KEYWORDS,
      "unique(maintain_order=False) -> the distinct values, a null kept once: "
      "sorted with the null first, or in order of first occurrence."},
-    {"duplicated", DFTU_PYCFUNCTION(Series_duplicated),
+    {"duplicated", DFTRACER_UTILS_PYCFUNCTION(Series_duplicated),
      METH_VARARGS | METH_KEYWORDS,
      "duplicated(keep='first') -> Bool mask of the repeats; keep 'first' or "
      "'last' leaves that row unmarked, False marks every repeated row."},
-    {"dot", DFTU_PYCFUNCTION((core::kw_one<"dot", "other", Series_dot>)),
+    {"dot",
+     DFTRACER_UTILS_PYCFUNCTION((core::kw_one<"dot", "other", Series_dot>)),
      METH_VARARGS | METH_KEYWORDS,
      "dot(other) -> scalar sum of x[i]*y[i] over non-null pairs (SIMD)."},
     {"sum", series_reduce_scalar<&Series::sum>, METH_NOARGS,
@@ -813,13 +761,15 @@ PyMethodDef Series_methods[] = {
      "where(mask, other) -> Series: this value where the Bool mask is true, "
      "else other's (a null mask row takes other)."},
     {"filter",
-     DFTU_PYCFUNCTION((core::kw_one<"filter", "predicate", Series_filter>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"filter", "predicate", Series_filter>)),
      METH_VARARGS | METH_KEYWORDS,
      "filter(mask) -> Series keeping rows where the Bool mask is true."},
-    {"argsort", DFTU_PYCFUNCTION(Series_argsort), METH_VARARGS | METH_KEYWORDS,
+    {"argsort", DFTRACER_UTILS_PYCFUNCTION(Series_argsort),
+     METH_VARARGS | METH_KEYWORDS,
      "argsort(descending=False, nulls_last=True) -> Int64 Series of the "
      "sorted row order; nulls last unless nulls_last is False."},
-    {"arg_sort", DFTU_PYCFUNCTION(Series_arg_sort),
+    {"arg_sort", DFTRACER_UTILS_PYCFUNCTION(Series_arg_sort),
      METH_VARARGS | METH_KEYWORDS,
      "arg_sort(descending=False, nulls_last=False) -> Int64 Series of the "
      "sorted row order; nulls first unless nulls_last."},
@@ -900,88 +850,104 @@ PyMethodDef Series_methods[] = {
      "_with_index(names, levels) -> Series sharing this column's buffers "
      "whose row labels are the level Series; empty lists drop them."},
     {"slice",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_pair<"slice", Series_slice, "offset", "length">)),
      METH_VARARGS | METH_KEYWORDS,
      "slice(offset, length) -> view Series of a row range, sharing the "
      "value buffers and keeping the layout; raises for list, map and struct."},
-    {"str_eq", DFTU_PYCFUNCTION((core::kw_one<"str_eq", "rhs", Series_str_eq>)),
+    {"str_eq",
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_eq", "rhs", str_kernel<&Series::str_eq>>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_eq(rhs) -> Bool Series where the string equals rhs."},
     {"str_contains",
-     DFTU_PYCFUNCTION(
-         (core::kw_one<"str_contains", "needle", Series_str_contains>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_contains", "needle",
+                       str_kernel<&Series::str_contains>>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_contains(needle) -> Bool Series where the string contains needle."},
     {"str_starts_with",
-     DFTU_PYCFUNCTION(
-         (core::kw_one<"str_starts_with", "prefix", Series_str_starts_with>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_starts_with", "prefix",
+                       str_kernel<&Series::str_starts_with>>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_starts_with(prefix) -> Bool Series where the string starts with "
      "prefix."},
     {"str_ends_with",
-     DFTU_PYCFUNCTION(
-         (core::kw_one<"str_ends_with", "suffix", Series_str_ends_with>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_ends_with", "suffix",
+                       str_kernel<&Series::str_ends_with>>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_ends_with(suffix) -> Bool Series where the string ends with suffix."},
     {"str_like",
-     DFTU_PYCFUNCTION((core::kw_one<"str_like", "pattern", Series_str_like>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_like", "pattern", str_kernel<&Series::str_like>>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_like(pattern) -> Bool Series matching the SQL LIKE / glob pattern "
      "(% any run, _ one char, backslash escapes a literal %/_/backslash)."},
     {"str_matches",
-     DFTU_PYCFUNCTION(
-         (core::kw_one<"str_matches", "pattern", Series_str_matches>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_matches", "pattern",
+                       str_kernel<&Series::str_matches>>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_matches(pattern) -> Bool Series where the whole string matches the "
      "duql regex."},
     {"str_search",
-     DFTU_PYCFUNCTION(
-         (core::kw_one<"str_search", "pattern", Series_str_search>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_search", "pattern",
+                       str_kernel<&Series::str_search>>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_search(pattern) -> Bool Series where the duql regex matches "
      "anywhere in the string."},
     {"str_find",
-     DFTU_PYCFUNCTION((core::kw_one<"str_find", "needle", Series_str_find>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_find", "needle", str_kernel<&Series::str_find>>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_find(needle) -> Int64 Series of the first byte index, or -1."},
     {"str_replace",
-     DFTU_PYCFUNCTION(
-         (core::kw_pair<"str_replace", Series_str_replace, "pat", "repl">)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_pair<"str_replace", str_pair_kernel<&Series::str_replace>,
+                        "pat", "repl">)),
      METH_VARARGS | METH_KEYWORDS,
      "str_replace(pat, repl) -> String Series, first literal occurrence."},
     {"str_replace_all",
-     DFTU_PYCFUNCTION((core::kw_pair<"str_replace_all", Series_str_replace_all,
-                                     "pat", "repl">)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_pair<"str_replace_all",
+                        str_pair_kernel<&Series::str_replace_all>, "pat",
+                        "repl">)),
      METH_VARARGS | METH_KEYWORDS,
      "str_replace_all(pat, repl) -> String Series, all literal occurrences."},
     {"str_slice",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_pair<"str_slice", Series_str_slice, "start", "length">)),
      METH_VARARGS | METH_KEYWORDS,
      "str_slice(start, length=-1) -> String Series substring by byte offset."},
-    {"str_pad_start", DFTU_PYCFUNCTION(Series_str_pad_start),
+    {"str_pad_start",
+     DFTRACER_UTILS_PYCFUNCTION(str_pad<&Series::str_pad_start, "">),
      METH_VARARGS | METH_KEYWORDS,
      "str_pad_start(width, fill=' ') -> left-padded String Series."},
-    {"str_pad_end", DFTU_PYCFUNCTION(Series_str_pad_end),
+    {"str_pad_end",
+     DFTRACER_UTILS_PYCFUNCTION(str_pad<&Series::str_pad_end, "">),
      METH_VARARGS | METH_KEYWORDS,
      "str_pad_end(width, fill=' ') -> right-padded String Series."},
     {"str_zfill",
-     DFTU_PYCFUNCTION((core::kw_one<"str_zfill", "width", Series_str_zfill>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_zfill", "width", Series_str_zfill>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_zfill(width) -> String Series left-padded with '0' after any sign."},
     {"str_split",
-     DFTU_PYCFUNCTION((core::kw_one<"str_split", "sep", Series_str_split>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_split", "sep", str_kernel<&Series::str_split>>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_split(sep) -> List<String> Series split on the literal sep."},
     {"str_extract",
-     DFTU_PYCFUNCTION((
+     DFTRACER_UTILS_PYCFUNCTION((
          core::kw_pair<"str_extract", Series_str_extract, "pattern", "group">)),
      METH_VARARGS | METH_KEYWORDS,
      "str_extract(pattern, group=1) -> String Series of the regex capture "
      "group per row, null where there is no match."},
     {"str_regex_replace",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_pair<"str_regex_replace", Series_str_regex_replace,
                         "pattern", "to">)),
      METH_VARARGS | METH_KEYWORDS,
@@ -989,90 +955,116 @@ PyMethodDef Series_methods[] = {
      "replaced by to ($n, ${n}, ${name} insert a group, $$ a dollar sign). "
      "Raises ValueError for an invalid pattern or replacement."},
     {"list_get",
-     DFTU_PYCFUNCTION((core::kw_one<"list_get", "index", Series_list_get>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"list_get", "index", Series_list_get>)),
      METH_VARARGS | METH_KEYWORDS,
      "list_get(index) -> the element at index of each row's list (negative "
      "from the end), null where the list is too short."},
     {"list_join",
-     DFTU_PYCFUNCTION((core::kw_one<"list_join", "sep", Series_list_join>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<
+             "list_join", "sep",
+             str_checked_kernel<&Series::list_join,
+                                "list_join: not a List column of strings">>)),
      METH_VARARGS | METH_KEYWORDS,
      "list_join(sep) -> each row's list of strings joined with sep."},
     {"str_case",
-     DFTU_PYCFUNCTION((core::kw_one<"str_case", "code", Series_str_case>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_case", "code", Series_str_case>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_case(code) -> ASCII case form: 0 capitalize, 1 title, 2 swapcase."},
     {"str_is",
-     DFTU_PYCFUNCTION((core::kw_one<"str_is", "code", Series_str_is>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_is", "code", Series_str_is>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_is(code) -> Bool: 0 alnum, 1 alpha, 2 digit, 3 decimal, 4 numeric, "
      "5 space, 6 lower, 7 upper, 8 title (ASCII; an empty string is false)."},
     {"str_count",
-     DFTU_PYCFUNCTION((core::kw_one<"str_count", "pat", Series_str_count>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_count", "pat",
+                       str_checked_kernel<&Series::str_count,
+                                          "str_count: not a String column">>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_count(pat) -> Int64 non-overlapping occurrences of the literal."},
     {"str_rfind",
-     DFTU_PYCFUNCTION((core::kw_one<"str_rfind", "needle", Series_str_rfind>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_rfind", "needle",
+                       str_checked_kernel<&Series::str_rfind,
+                                          "str_rfind: not a String column">>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_rfind(needle) -> Int64 byte index of the last occurrence, or -1."},
     {"str_remove_prefix",
-     DFTU_PYCFUNCTION((core::kw_one<"str_remove_prefix", "prefix",
-                                    Series_str_remove_prefix>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<
+             "str_remove_prefix", "prefix",
+             str_checked_kernel<&Series::str_remove_prefix,
+                                "str_remove_prefix: not a String column">>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_remove_prefix(prefix) -> each row without a leading prefix."},
     {"str_remove_suffix",
-     DFTU_PYCFUNCTION((core::kw_one<"str_remove_suffix", "suffix",
-                                    Series_str_remove_suffix>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<
+             "str_remove_suffix", "suffix",
+             str_checked_kernel<&Series::str_remove_suffix,
+                                "str_remove_suffix: not a String column">>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_remove_suffix(suffix) -> each row without a trailing suffix."},
     {"str_repeat",
-     DFTU_PYCFUNCTION((core::kw_one<"str_repeat", "n", Series_str_repeat>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_repeat", "n", Series_str_repeat>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_repeat(n) -> each row repeated n times."},
-    {"str_center", DFTU_PYCFUNCTION(Series_str_center),
+    {"str_center",
+     DFTRACER_UTILS_PYCFUNCTION(
+         str_pad<&Series::str_center, "str_center: not a String column">),
      METH_VARARGS | METH_KEYWORDS,
      "str_center(width, fill=' ') -> each row centered in width bytes."},
     {"str_cat",
-     DFTU_PYCFUNCTION((core::kw_one<"str_cat", "other", Series_str_cat>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_cat", "other", Series_str_cat>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_cat(other) -> row-wise concatenation with another String Series."},
     {"str_findall",
-     DFTU_PYCFUNCTION(
-         (core::kw_one<"str_findall", "pattern", Series_str_findall>)),
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_one<"str_findall", "pattern",
+                       str_checked_kernel<&Series::str_findall,
+                                          "str_findall: not a String column, "
+                                          "or the pattern does not compile">>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_findall(pattern) -> List<String> of every regex match per row."},
-    {"str_partition", DFTU_PYCFUNCTION(Series_str_partition),
+    {"str_partition", DFTRACER_UTILS_PYCFUNCTION(Series_str_partition),
      METH_VARARGS | METH_KEYWORDS,
      "str_partition(sep, from_right=False) -> List<String> of (head, sep, "
      "tail) per row at the first (last) occurrence."},
     {"str_normalize",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"str_normalize", "form", Series_str_normalize>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_normalize(form) -> each row in the Unicode form (0 NFC, 1 NFKC, "
      "2 NFD, 3 NFKD); null for a row that is not valid UTF-8."},
     {"str_translate",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_pair<"str_translate", Series_str_translate, "from_", "to">)),
      METH_VARARGS | METH_KEYWORDS,
      "str_translate(from, to) -> each codepoint of every row replaced by the "
      "String Series pair: from holds one codepoint per row, to the "
      "replacement (null deletes)."},
     {"str_wrap",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_pair<"str_wrap", Series_str_wrap, "width", "flags">)),
      METH_VARARGS | METH_KEYWORDS,
      "str_wrap(width, flags) -> each row as textwrap.wrap lines joined by a "
      "newline; flags is an OR of 1 expand_tabs, 2 replace_whitespace, "
      "4 drop_whitespace, 8 break_long_words, 16 break_on_hyphens."},
     {"dt_part",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_pair<"dt_part", Series_dt_part, "code", "unit">)),
      METH_VARARGS | METH_KEYWORDS,
      "dt_part(code, unit=2) -> Int64 calendar part (0 year .. 16 epoch days) "
      "of a Timestamp / Date / Duration column, or an Int64 column read in "
      "unit (0 s, 1 ms, 2 us, 3 ns)."},
     {"dt_format",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_pair<"dt_format", Series_dt_format, "fmt", "unit">)),
      METH_VARARGS | METH_KEYWORDS,
      "dt_format(fmt, unit=2) -> String strftime of a Timestamp / Date column, "
@@ -1080,13 +1072,13 @@ PyMethodDef Series_methods[] = {
      "uses its own unit. Directives: %Y %y %m %d %H %I %M %S %f %j %a %A %b "
      "%B %p %F %T %s %z %Z %%. Raises ValueError for another directive."},
     {"dt_round",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_pair<"dt_round", Series_dt_round, "every", "mode">)),
      METH_VARARGS | METH_KEYWORDS,
      "dt_round(every, mode) -> each instant rounded to a multiple of every "
      "(the column's unit) by mode 0 floor, 1 ceil, 2 round (half to even)."},
     {"dt_as_unit",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_pair<"dt_as_unit", Series_dt_as_unit, "unit", "mode">)),
      METH_VARARGS | METH_KEYWORDS,
      "dt_as_unit(unit, mode=0) -> this Timestamp or Duration column in unit "
@@ -1094,12 +1086,12 @@ PyMethodDef Series_methods[] = {
      "(mode 0) or, for a Duration, truncated toward zero as polars (mode 1). "
      "Raises ValueError on overflow."},
     {"with_timezone",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"with_timezone", "tz", Series_with_timezone>)),
      METH_VARARGS | METH_KEYWORDS,
      "with_timezone(tz) -> this Timestamp column under zone tz ('' for "
      "naive), the same instants and buffers."},
-    {"dt_tz_localize", DFTU_PYCFUNCTION(Series_tz_localize),
+    {"dt_tz_localize", DFTRACER_UTILS_PYCFUNCTION(Series_tz_localize),
      METH_VARARGS | METH_KEYWORDS,
      "dt_tz_localize(tz, ambiguous=0, nonexistent=0, shift=0) -> naive "
      "Timestamp column read as wall times in zone tz, as UTC instants. "
@@ -1110,7 +1102,8 @@ PyMethodDef Series_methods[] = {
      "is_null_at(i) -> whether row i is null."},
     {"num_children", Series_num_children, METH_NOARGS,
      "Child count: 1 for a List, the field count for a Struct, else 0."},
-    {"child", DFTU_PYCFUNCTION((core::kw_one<"child", "i", Series_child>)),
+    {"child",
+     DFTRACER_UTILS_PYCFUNCTION((core::kw_one<"child", "i", Series_child>)),
      METH_VARARGS | METH_KEYWORDS,
      "child(i) -> child Series (List: 0=values; Struct: field i)."},
 #define API_PICK_Series(id, name, args, doc) API_ENTRY(id, name, args, doc)
@@ -1128,21 +1121,27 @@ PyNumberMethods Series_as_number = {};
 PyBufferProcs Series_as_buffer = {};
 
 PyGetSetDef Series_getset[] = {
-    {"type", Series_get_type, nullptr, "TypeId code.", nullptr},
-    {"length", Series_get_length, nullptr, "Row count.", nullptr},
-    {"null_count", Series_get_null_count, nullptr, "Null row count.", nullptr},
-    {"encoding", Series_get_encoding, nullptr, "Encoding code.", nullptr},
-    {"time_unit", Series_get_time_unit, nullptr,
+    {"type", series_get_code<&Series::type>, nullptr, "TypeId code.", nullptr},
+    {"length", series_get<&Series::length, PyLong_FromLongLong>, nullptr,
+     "Row count.", nullptr},
+    {"null_count", series_get<&Series::null_count, PyLong_FromLongLong>,
+     nullptr, "Null row count.", nullptr},
+    {"encoding", series_get_code<&Series::encoding>, nullptr, "Encoding code.",
+     nullptr},
+    {"time_unit", series_get_handle<dftu_series_time_unit, PyLong_FromLong>,
+     nullptr,
      "dftu_time_unit code of a Timestamp / Time / Duration column (0 s, 1 "
      "ms, 2 us, 3 ns).",
      nullptr},
-    {"timezone", Series_get_timezone, nullptr,
+    {"timezone", series_get_handle<dftu_series_timezone, PyUnicode_FromString>,
+     nullptr,
      "Zone name of a Timestamp column; '' for a naive one or another type.",
      nullptr},
     {"_decimal", Series_get_decimal, nullptr,
      "(precision, scale) of a Decimal column; (0, 0) for another type.",
      nullptr},
-    {"_fixed_size", Series_get_fixed_size, nullptr,
+    {"_fixed_size", series_get_handle<dftu_series_fixed_size, PyLong_FromLong>,
+     nullptr,
      "Width of a FixedSizeBinary column or items per row of a FixedSizeList; "
      "0 for another type.",
      nullptr},
@@ -1155,8 +1154,8 @@ PyGetSetDef Series_getset[] = {
      nullptr},
     {"nbytes", Series_get_nbytes, nullptr,
      "Bytes held by the column's buffers, children included.", nullptr},
-    {"is_json", Series_get_is_json, nullptr,
-     "Whether this String column holds canonical JSON text per value.",
+    {"is_json", series_get_handle<dftu_series_is_json, PyBool_FromLong>,
+     nullptr, "Whether this String column holds canonical JSON text per value.",
      nullptr},
     {nullptr, nullptr, nullptr, nullptr, nullptr}};
 
@@ -1225,17 +1224,7 @@ bool row_indices_from_py(PyObject* obj, const char* what,
 namespace {
 
 PyObject* int_list(dstd::Span<const std::int64_t> v) {
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(v.size()));
-    if (!list) return nullptr;
-    for (std::size_t i = 0; i < v.size(); ++i) {
-        PyObject* n = PyLong_FromLongLong(v[i]);
-        if (!n) {
-            Py_DECREF(list);
-            return nullptr;
-        }
-        PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), n);
-    }
-    return list;
+    return list_from(v, [](std::int64_t n) { return PyLong_FromLongLong(n); });
 }
 
 }  // namespace
@@ -1305,162 +1294,61 @@ int init_series(PyObject* m) {
     if (init_accessors(m) < 0) return -1;
     if (init_windows(m) < 0) return -1;
 
-    static PyMethodDef api_rows_def = {
-        "_api_rows",
-        [](PyObject*, PyObject*) { return core::api::rows_as_tuple(); },
-        METH_NOARGS,
-        "_api_rows() -> the rows of api.def: (class, name, op, args, result, "
-        "name_rule, on_expr, keywords, doc)."};
-    PyObject* api_rows_fn = PyCFunction_NewEx(&api_rows_def, nullptr, nullptr);
-    if (!api_rows_fn) return -1;
-    if (PyModule_AddObject(m, "_api_rows", api_rows_fn) < 0) {
-        Py_DECREF(api_rows_fn);
-        return -1;
-    }
-
-    static PyMethodDef from_arrow_def = {
-        "_series_from_arrow", vec_from_arrow, METH_O,
-        "_series_from_arrow(arrow_array) -> Series: import a pyarrow array "
-        "into a native columnar Series."};
-    PyObject* fn = PyCFunction_NewEx(&from_arrow_def, nullptr, nullptr);
-    if (!fn) return -1;
-    if (PyModule_AddObject(m, "_series_from_arrow", fn) < 0) {
-        Py_DECREF(fn);
-        return -1;
-    }
-
-    static PyMethodDef from_list_def = {
-        "_series_from_list", vec_from_list, METH_VARARGS,
-        "_series_from_list(values[, type_id]) -> Series: a column from a list "
-        "of bool, int, float, str, bytes, datetime, date, time, timedelta or "
-        "Decimal (None is null), typed `type_id` when given; TypeError "
-        "otherwise."};
-    PyObject* list_fn = PyCFunction_NewEx(&from_list_def, nullptr, nullptr);
-    if (!list_fn) return -1;
-    if (PyModule_AddObject(m, "_series_from_list", list_fn) < 0) {
-        Py_DECREF(list_fn);
-        return -1;
-    }
-
-    static PyMethodDef nulls_def = {
-        "_series_nulls", series_nulls, METH_VARARGS,
-        "_series_nulls(type_id, n) -> Series: a column of `n` nulls of that "
-        "type."};
-    PyObject* nulls_fn = PyCFunction_NewEx(&nulls_def, nullptr, nullptr);
-    if (!nulls_fn) return -1;
-    if (PyModule_AddObject(m, "_series_nulls", nulls_fn) < 0) {
-        Py_DECREF(nulls_fn);
-        return -1;
-    }
-
-    static PyMethodDef number_rows_def = {
-        "_number_rows", number_rows, METH_VARARGS,
-        "_number_rows(keys, sorted) -> (ids, first): the number of each row of "
-        "the key columns (a null equals a null) and the first row of each "
-        "number; by first appearance, or by ascending value with `sorted`."};
-    PyObject* number_rows_fn =
-        PyCFunction_NewEx(&number_rows_def, nullptr, nullptr);
-    if (!number_rows_fn) return -1;
-    if (PyModule_AddObject(m, "_number_rows", number_rows_fn) < 0) {
-        Py_DECREF(number_rows_fn);
-        return -1;
-    }
-
-    static PyMethodDef unstack_positions_def = {
-        "_unstack_positions", unstack_positions, METH_VARARGS,
-        "_unstack_positions(rows, cols, row_count, col_count) -> Series: the "
-        "row that fills each cell of an unstack, column by column, -1 for "
-        "none; "
-        "ValueError when two rows fill one cell."};
-    PyObject* unstack_positions_fn =
-        PyCFunction_NewEx(&unstack_positions_def, nullptr, nullptr);
-    if (!unstack_positions_fn) return -1;
-    if (PyModule_AddObject(m, "_unstack_positions", unstack_positions_fn) < 0) {
-        Py_DECREF(unstack_positions_fn);
-        return -1;
-    }
-
-    static PyMethodDef unstack_columns_def = {
-        "_unstack_columns", unstack_columns, METH_VARARGS,
-        "_unstack_columns(values, positions, row_count) -> list of Series: "
-        "the columns of an unstack, null where a cell has no row."};
-    PyObject* unstack_columns_fn =
-        PyCFunction_NewEx(&unstack_columns_def, nullptr, nullptr);
-    if (!unstack_columns_fn) return -1;
-    if (PyModule_AddObject(m, "_unstack_columns", unstack_columns_fn) < 0) {
-        Py_DECREF(unstack_columns_fn);
-        return -1;
-    }
-
-    static PyMethodDef tz_path_def = {
-        "_tz_set_search_path", tz_set_search_path, METH_O,
-        "_tz_set_search_path(paths) -> None: the directories (separated by "
-        "':') searched first for time zone files."};
-    PyObject* tz_path_fn = PyCFunction_NewEx(&tz_path_def, nullptr, nullptr);
-    if (!tz_path_fn) return -1;
-    if (PyModule_AddObject(m, "_tz_set_search_path", tz_path_fn) < 0) {
-        Py_DECREF(tz_path_fn);
-        return -1;
-    }
-
-    static PyMethodDef retype_def = {
-        "_series_retype", series_retype, METH_VARARGS,
-        "_series_retype(series, type_id[, unit, timezone, precision, scale, "
-        "width]) -> Series: the same buffers read as another type of the "
-        "same width."};
-    PyObject* retype_fn = PyCFunction_NewEx(&retype_def, nullptr, nullptr);
-    if (!retype_fn) return -1;
-    if (PyModule_AddObject(m, "_series_retype", retype_fn) < 0) {
-        Py_DECREF(retype_fn);
-        return -1;
-    }
-    static PyMethodDef list_of_def = {
-        "_series_list_of", series_list_of, METH_VARARGS,
-        "_series_list_of(values, ends) -> a List Series whose row i is "
-        "values[ends[i - 1]:ends[i]] (the first row starts at 0); ends is a "
-        "non-decreasing Int64 column."};
-    PyObject* list_of_fn = PyCFunction_NewEx(&list_of_def, nullptr, nullptr);
-    if (!list_of_fn) return -1;
-    if (PyModule_AddObject(m, "_series_list_of", list_of_fn) < 0) {
-        Py_DECREF(list_of_fn);
-        return -1;
-    }
-    static PyMethodDef from_bytes_def = {
-        "_series_from_bytes", series_from_bytes, METH_O,
-        "_series_from_bytes(bytes) -> Series written by Series.to_bytes."};
-    PyObject* bytes_fn = PyCFunction_NewEx(&from_bytes_def, nullptr, nullptr);
-    if (!bytes_fn) return -1;
-    if (PyModule_AddObject(m, "_series_from_bytes", bytes_fn) < 0) {
-        Py_DECREF(bytes_fn);
-        return -1;
-    }
-
-    static PyMethodDef from_dictionary_def = {
-        "_series_from_dictionary", series_from_dictionary, METH_VARARGS,
-        "_series_from_dictionary(codes, values) -> Series: a dictionary column "
-        "over a flat Int32 `codes` column (buffer shared; a null or negative "
-        "code is a null row) and `values` (shared); ValueError for a code "
-        "past the values."};
-    PyObject* dictionary_fn =
-        PyCFunction_NewEx(&from_dictionary_def, nullptr, nullptr);
-    if (!dictionary_fn) return -1;
-    if (PyModule_AddObject(m, "_series_from_dictionary", dictionary_fn) < 0) {
-        Py_DECREF(dictionary_fn);
-        return -1;
-    }
-
-    static PyMethodDef from_numpy_def = {
-        "_series_from_numpy", vec_from_numpy, METH_VARARGS,
-        "_series_from_numpy(array[, mask]) -> Series: import a 1-D "
-        "C-contiguous numeric, float16 or bool numpy array (buffer protocol; "
-        "numbers borrow the memory, no pyarrow); `mask` is a bool array, true "
-        "where null."};
-    PyObject* np_fn = PyCFunction_NewEx(&from_numpy_def, nullptr, nullptr);
-    if (!np_fn) return -1;
-    if (PyModule_AddObject(m, "_series_from_numpy", np_fn) < 0) {
-        Py_DECREF(np_fn);
-        return -1;
-    }
+    static PyMethodDef defs[] = {
+        {"_api_rows",
+         [](PyObject*, PyObject*) { return core::api::rows_as_tuple(); },
+         METH_NOARGS,
+         "_api_rows() -> the rows of api.def: (class, name, op, args, result, "
+         "name_rule, on_expr, keywords, doc)."},
+        {"_series_from_arrow", vec_from_arrow, METH_O,
+         "_series_from_arrow(arrow_array) -> Series: import a pyarrow array "
+         "into a native columnar Series."},
+        {"_series_from_list", vec_from_list, METH_VARARGS,
+         "_series_from_list(values[, type_id]) -> Series: a column from a list "
+         "of bool, int, float, str, bytes, datetime, date, time, timedelta or "
+         "Decimal (None is null), typed `type_id` when given; TypeError "
+         "otherwise."},
+        {"_series_nulls", series_nulls, METH_VARARGS,
+         "_series_nulls(type_id, n) -> Series: a column of `n` nulls of that "
+         "type."},
+        {"_number_rows", number_rows, METH_VARARGS,
+         "_number_rows(keys, sorted) -> (ids, first): the number of each row "
+         "of "
+         "the key columns (a null equals a null) and the first row of each "
+         "number; by first appearance, or by ascending value with `sorted`."},
+        {"_unstack_positions", unstack_positions, METH_VARARGS,
+         "_unstack_positions(rows, cols, row_count, col_count) -> Series: the "
+         "row that fills each cell of an unstack, column by column, -1 for "
+         "none; "
+         "ValueError when two rows fill one cell."},
+        {"_unstack_columns", unstack_columns, METH_VARARGS,
+         "_unstack_columns(values, positions, row_count) -> list of Series: "
+         "the columns of an unstack, null where a cell has no row."},
+        {"_tz_set_search_path", tz_set_search_path, METH_O,
+         "_tz_set_search_path(paths) -> None: the directories (separated by "
+         "':') searched first for time zone files."},
+        {"_series_retype", series_retype, METH_VARARGS,
+         "_series_retype(series, type_id[, unit, timezone, precision, scale, "
+         "width]) -> Series: the same buffers read as another type of the "
+         "same width."},
+        {"_series_list_of", series_list_of, METH_VARARGS,
+         "_series_list_of(values, ends) -> a List Series whose row i is "
+         "values[ends[i - 1]:ends[i]] (the first row starts at 0); ends is a "
+         "non-decreasing Int64 column."},
+        {"_series_from_bytes", series_from_bytes, METH_O,
+         "_series_from_bytes(bytes) -> Series written by Series.to_bytes."},
+        {"_series_from_dictionary", series_from_dictionary, METH_VARARGS,
+         "_series_from_dictionary(codes, values) -> Series: a dictionary "
+         "column "
+         "over a flat Int32 `codes` column (buffer shared; a null or negative "
+         "code is a null row) and `values` (shared); ValueError for a code "
+         "past the values."},
+        {"_series_from_numpy", vec_from_numpy, METH_VARARGS,
+         "_series_from_numpy(array[, mask]) -> Series: import a 1-D "
+         "C-contiguous numeric, float16 or bool numpy array (buffer protocol; "
+         "numbers borrow the memory, no pyarrow); `mask` is a bool array, true "
+         "where null."}};
+    if (add_functions(m, defs) < 0) return -1;
     return 0;
 }
 

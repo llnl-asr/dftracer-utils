@@ -11,74 +11,60 @@
 #define HWY_TARGET_INCLUDE "dftracer/utils/dataframe/kernels/cast_simd.cpp"
 #include <hwy/foreach_target.h>  // must precede highway.h
 #include <hwy/highway.h>
+// clang-format off
+#include <dftracer/utils/dataframe/internal/simd_loops-inl.h>
+// clang-format on
 
 HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
 namespace HWY_NAMESPACE {
 
-// Same-width lane conversion (int <-> float of equal byte width): Highway's
-// ConvertTo matches C++ static_cast (truncation toward zero for float->int).
-template <class S, class D>
-void ConvertSameWidth(const void* sv, void* dv, std::size_t n) {
+// Converts n elements S -> D, `lane` giving the lane count of a vector. `conv`
+// maps a vector of S to one of D (ConvertTo matches C++ static_cast, so a
+// float -> int truncates toward zero).
+template <class S, class D, class Lane, class Conv>
+void ConvertLanes(const void* sv, void* dv, std::size_t n, Conv conv) {
     const S* s = static_cast<const S*>(sv);
     D* d = static_cast<D*>(dv);
-    const hwy::HWY_NAMESPACE::ScalableTag<S> ds;
-    const hwy::HWY_NAMESPACE::Rebind<D, decltype(ds)> dd;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(ds);
-    std::size_t i = 0;
-    for (; i + lanes <= n; i += lanes)
+    const hwy::HWY_NAMESPACE::ScalableTag<Lane> dl;
+    const hwy::HWY_NAMESPACE::Rebind<S, decltype(dl)> ds;
+    const hwy::HWY_NAMESPACE::Rebind<D, decltype(dl)> dd;
+    std::size_t i = for_each_vector(dl, n, [&](std::size_t k) HWY_ATTR {
         hwy::HWY_NAMESPACE::StoreU(
-            hwy::HWY_NAMESPACE::ConvertTo(dd,
-                                          hwy::HWY_NAMESPACE::LoadU(ds, s + i)),
-            dd, d + i);
+            conv(dd, hwy::HWY_NAMESPACE::LoadU(ds, s + k)), dd, d + k);
+    });
     for (; i < n; ++i) d[i] = static_cast<D>(s[i]);
+}
+
+// Same-width lane conversion (int <-> float of equal byte width).
+template <class S, class D>
+void ConvertSameWidth(const void* sv, void* dv, std::size_t n) {
+    ConvertLanes<S, D, S>(sv, dv, n, [](auto dd, auto v) HWY_ATTR {
+        return hwy::HWY_NAMESPACE::ConvertTo(dd, v);
+    });
 }
 
 // float32 -> float64 (promote) and float64 -> float32 (demote).
 void PromoteF32F64(const void* sv, void* dv, std::size_t n) {
-    const float* s = static_cast<const float*>(sv);
-    double* d = static_cast<double*>(dv);
-    const hwy::HWY_NAMESPACE::ScalableTag<double> dd;
-    const hwy::HWY_NAMESPACE::Rebind<float, decltype(dd)> df;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(dd);
-    std::size_t i = 0;
-    for (; i + lanes <= n; i += lanes)
-        hwy::HWY_NAMESPACE::StoreU(
-            hwy::HWY_NAMESPACE::PromoteTo(dd,
-                                          hwy::HWY_NAMESPACE::LoadU(df, s + i)),
-            dd, d + i);
-    for (; i < n; ++i) d[i] = static_cast<double>(s[i]);
+    ConvertLanes<float, double, double>(
+        sv, dv, n, [](auto dd, auto v) HWY_ATTR {
+            return hwy::HWY_NAMESPACE::PromoteTo(dd, v);
+        });
 }
 
 void DemoteF64F32(const void* sv, void* dv, std::size_t n) {
-    const double* s = static_cast<const double*>(sv);
-    float* d = static_cast<float*>(dv);
-    const hwy::HWY_NAMESPACE::ScalableTag<double> dd;
-    const hwy::HWY_NAMESPACE::Rebind<float, decltype(dd)> df;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(dd);
-    std::size_t i = 0;
-    for (; i + lanes <= n; i += lanes)
-        hwy::HWY_NAMESPACE::StoreU(
-            hwy::HWY_NAMESPACE::DemoteTo(df,
-                                         hwy::HWY_NAMESPACE::LoadU(dd, s + i)),
-            df, d + i);
-    for (; i < n; ++i) d[i] = static_cast<float>(s[i]);
+    ConvertLanes<double, float, double>(
+        sv, dv, n, [](auto dd, auto v) HWY_ATTR {
+            return hwy::HWY_NAMESPACE::DemoteTo(dd, v);
+        });
 }
 
 // int32 -> float64 (promote: widen lanes, then exact convert).
 void CastI32F64(const void* sv, void* dv, std::size_t n) {
-    const std::int32_t* s = static_cast<const std::int32_t*>(sv);
-    double* d = static_cast<double*>(dv);
-    const hwy::HWY_NAMESPACE::ScalableTag<double> dd;
-    const hwy::HWY_NAMESPACE::Rebind<std::int32_t, decltype(dd)> di;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(dd);
-    std::size_t i = 0;
-    for (; i + lanes <= n; i += lanes)
-        hwy::HWY_NAMESPACE::StoreU(
-            hwy::HWY_NAMESPACE::PromoteTo(dd,
-                                          hwy::HWY_NAMESPACE::LoadU(di, s + i)),
-            dd, d + i);
-    for (; i < n; ++i) d[i] = static_cast<double>(s[i]);
+    ConvertLanes<std::int32_t, double, double>(
+        sv, dv, n, [](auto dd, auto v) HWY_ATTR {
+            return hwy::HWY_NAMESPACE::PromoteTo(dd, v);
+        });
 }
 
 void CastI32F32(const void* s, void* d, std::size_t n) {
@@ -105,8 +91,6 @@ void NonzeroBits(const void* sv, std::uint8_t* bits, std::uint8_t* valid,
     const hwy::HWY_NAMESPACE::CappedTag<T, 64> d;
     const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
     const auto zero = hwy::HWY_NAMESPACE::Zero(d);
-    const std::uint64_t lane_bits =
-        lanes == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << lanes) - 1;
     std::size_t i = 0;
     for (; i + 64 <= n; i += 64) {
         std::uint64_t data_word = 0;
@@ -116,18 +100,10 @@ void NonzeroBits(const void* sv, std::uint8_t* bits, std::uint8_t* valid,
             auto nonzero = hwy::HWY_NAMESPACE::Ne(v, zero);
             if constexpr (IsFloat) {
                 const auto ordered = hwy::HWY_NAMESPACE::Eq(v, v);
-                std::uint8_t vb[8] = {};
-                hwy::HWY_NAMESPACE::StoreMaskBits(d, ordered, vb);
-                std::uint64_t vw = 0;
-                std::memcpy(&vw, vb, 8);
-                valid_word |= (vw & lane_bits) << c;
+                valid_word |= lane_bits(d, ordered) << c;
                 nonzero = hwy::HWY_NAMESPACE::And(nonzero, ordered);
             }
-            std::uint8_t db[8] = {};
-            hwy::HWY_NAMESPACE::StoreMaskBits(d, nonzero, db);
-            std::uint64_t dw = 0;
-            std::memcpy(&dw, db, 8);
-            data_word |= (dw & lane_bits) << c;
+            data_word |= lane_bits(d, nonzero) << c;
         }
         std::memcpy(bits + (i >> 3), &data_word, 8);
         if constexpr (IsFloat) std::memcpy(valid + (i >> 3), &valid_word, 8);

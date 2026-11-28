@@ -270,14 +270,24 @@ dstd::String probe_in_fresh_process(dstd::StringView root,
     return dstd::String(at + 6, size);
 }
 
+// A new store root named by `tag` with a one-line trace file in it.
+struct StoreFile {
+    const dstd::String root;
+    const dstd::String trace = root + "/a.pfw";
+    explicit StoreFile(dstd::StringView tag)
+        : root(StoreRun::text(
+              dftu_utils_test::make_unique_test_path(tag).str())) {
+        REQUIRE(dstd::fs::create_directories(dstd::PathView(root)).has_value());
+        REQUIRE(dstd::fs::write_file(dstd::PathView(trace), "one").has_value());
+    }
+};
+
 }  // namespace
 
 TEST_CASE("store: a plugin's committed value survives into a later run") {
-    const dstd::String root = StoreRun::text(
-        dftu_utils_test::make_unique_test_path("plugin_store_run").str());
-    const dstd::String trace = root + "/a.pfw";
-    REQUIRE(dstd::fs::create_directories(dstd::PathView(root)).has_value());
-    REQUIRE(dstd::fs::write_file(dstd::PathView(trace), "one").has_value());
+    const StoreFile file("plugin_store_run");
+    const dstd::String& root = file.root;
+    const dstd::String& trace = file.trace;
     {
         StoreRun run("toy_store", root);
         const auto report = run.write("counters", trace, "first");
@@ -421,11 +431,9 @@ TEST_CASE("store: the C++ SDK writes and reads through Host::store()") {
 }
 
 TEST_CASE("store: a value a slice commits is flushed by the master") {
-    const dstd::String root = StoreRun::text(
-        dftu_utils_test::make_unique_test_path("plugin_store_slices").str());
-    const dstd::String trace = root + "/a.pfw";
-    REQUIRE(dstd::fs::create_directories(dstd::PathView(root)).has_value());
-    REQUIRE(dstd::fs::write_file(dstd::PathView(trace), "one").has_value());
+    const StoreFile file("plugin_store_slices");
+    const dstd::String& root = file.root;
+    const dstd::String& trace = file.trace;
 
     static const char* const KEYS[] = {"s0", "s1", "s2"};
     static const char* const VALUES[] = {"v0", "v1", "v2"};
@@ -602,11 +610,9 @@ TEST_CASE("store: a namespace name cannot escape the plugin's own names") {
 }
 
 TEST_CASE("store: a copy pinned to a file signature refuses a changed file") {
-    const dstd::String root = StoreRun::text(
-        dftu_utils_test::make_unique_test_path("plugin_store_sources").str());
-    const dstd::String trace = root + "/a.pfw";
-    REQUIRE(dstd::fs::create_directories(dstd::PathView(root)).has_value());
-    REQUIRE(dstd::fs::write_file(dstd::PathView(trace), "one").has_value());
+    const StoreFile file("plugin_store_sources");
+    const dstd::String& root = file.root;
+    const dstd::String& trace = file.trace;
     struct stat st{};
     REQUIRE(::stat(trace.c_str(), &st) == 0);
     const dftu_store_source_stat before{static_cast<std::uint64_t>(st.st_mtime),

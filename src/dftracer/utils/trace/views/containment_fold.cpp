@@ -122,17 +122,28 @@ std::uint32_t group_id_of(const FoldEvent& ev, const ContainmentSpec& spec,
     return intern.get_or_insert(key);
 }
 
+// The start and the end of the row at an index.
+struct RowStart {
+    dstd::Span<const ContainmentRow> rows;
+    auto operator()(std::int64_t i) const {
+        return rows[static_cast<std::size_t>(i)].start;
+    }
+};
+
+struct RowEnd {
+    dstd::Span<const ContainmentRow> rows;
+    auto operator()(std::int64_t i) const {
+        const ContainmentRow& r = rows[static_cast<std::size_t>(i)];
+        return r.start + r.dur;
+    }
+};
+
 }  // namespace
 
 dstd::Vector<dstd::Vector<std::int64_t>> sorted_lanes(
     dstd::Span<const ContainmentRow> rows) {
-    auto start = [&](std::int64_t i) {
-        return rows[static_cast<std::size_t>(i)].start;
-    };
-    auto end = [&](std::int64_t i) {
-        const ContainmentRow& r = rows[static_cast<std::size_t>(i)];
-        return r.start + r.dur;
-    };
+    const RowStart start{rows};
+    const RowEnd end{rows};
     dstd::HashMap<std::uint64_t, dstd::Vector<std::int64_t>> lane_map;
     const std::int64_t n = static_cast<std::int64_t>(rows.size());
     for (std::int64_t i = 0; i < n; ++i)
@@ -251,13 +262,8 @@ dataframe::DataFrame build_call_tree(
     const TimeOut& time_out) {
     const std::int64_t n = static_cast<std::int64_t>(rows.size());
     const std::int64_t nlanes = static_cast<std::int64_t>(lanes.size());
-    auto start = [&](std::int64_t i) {
-        return rows[static_cast<std::size_t>(i)].start;
-    };
-    auto end = [&](std::int64_t i) {
-        const ContainmentRow& r = rows[static_cast<std::size_t>(i)];
-        return r.start + r.dur;
-    };
+    const RowStart start{rows};
+    const RowEnd end{rows};
 
     // Rows arrive in worker order; emit them lane by lane in start order so
     // the rows, and the parent row numbers, do not depend on the workers.
@@ -290,10 +296,8 @@ dataframe::DataFrame build_call_tree(
             const dstd::Vector<std::int64_t>& lane =
                 lanes[lane_order[static_cast<std::size_t>(p)]];
             const std::int64_t base = offset[static_cast<std::size_t>(p)];
-            dataframe::containment_walk(
-                static_cast<std::int64_t>(lane.size()),
-                [&](std::int64_t k) { return start(lane[k]); },
-                [&](std::int64_t k) { return end(lane[k]); }, std::int64_t(-1),
+            dataframe::containment_walk_rows(
+                lane, start, end, std::int64_t(-1),
                 [&](std::int64_t k, std::int64_t lv,
                     std::int64_t par) -> std::int64_t {
                     const auto o = static_cast<std::size_t>(base + k);
@@ -341,13 +345,8 @@ static dstd::Vector<dataframe::FlameNode> fold_flame_arena(
     const dftracer::utils::dstd::StringIntern& intern,
     const TimeOut& time_out) {
     const std::int64_t nlanes = static_cast<std::int64_t>(lanes.size());
-    auto start = [&](std::int64_t i) {
-        return rows[static_cast<std::size_t>(i)].start;
-    };
-    auto end = [&](std::int64_t i) {
-        const ContainmentRow& r = rows[static_cast<std::size_t>(i)];
-        return r.start + r.dur;
-    };
+    const RowStart start{rows};
+    const RowEnd end{rows};
     auto name_of = [&](std::uint32_t id) -> dstd::StringView {
         return id == 0xFFFFFFFFu ? dstd::StringView{} : intern.resolve(id);
     };
@@ -363,11 +362,8 @@ static dstd::Vector<dataframe::FlameNode> fold_flame_arena(
                 arenas[static_cast<std::size_t>(li)];
             arena.emplace_back();
             arena[0].name = "all";
-            dataframe::containment_walk(
-                static_cast<std::int64_t>(lane.size()),
-                [&](std::int64_t k) { return start(lane[k]); },
-                [&](std::int64_t k) { return end(lane[k]); },
-                static_cast<std::uint32_t>(0),
+            dataframe::containment_walk_rows(
+                lane, start, end, static_cast<std::uint32_t>(0),
                 [&](std::int64_t k, std::int64_t, std::uint32_t par) {
                     const ContainmentRow& r =
                         rows[static_cast<std::size_t>(lane[k])];

@@ -74,6 +74,16 @@ std::int64_t count_nulls(const std::uint8_t* validity, std::int64_t n) {
     return nulls;
 }
 
+// Gives `col` its own copy of the `n`-bit validity bitmap, when there is one.
+void copy_validity(dftu_series& col, const std::uint8_t* validity,
+                   std::int64_t n) {
+    if (validity == nullptr) return;
+    const auto vbytes = static_cast<std::size_t>(validity_bytes(n));
+    col.validity = new_buffer(vbytes);
+    std::memcpy(writable(col.validity), validity, vbytes);
+    col.null_count = count_nulls(validity, n);
+}
+
 }  // namespace
 
 dftu_series* dftu_series_new_flat(dftu_dtype type, const void* data,
@@ -96,12 +106,7 @@ dftu_series* dftu_series_new_flat(dftu_dtype type, const void* data,
         std::memcpy(writable(col->data), data, bytes);
     }
 
-    if (validity != nullptr) {
-        std::size_t vbytes = static_cast<std::size_t>(validity_bytes(n));
-        col->validity = new_buffer(vbytes);
-        std::memcpy(writable(col->validity), validity, vbytes);
-        col->null_count = count_nulls(validity, n);
-    }
+    copy_validity(*col, validity, n);
     return col;
 }
 
@@ -220,12 +225,7 @@ dftu_series* dftu_series_new_string(dftu_dtype type,
         std::memcpy(writable(col->data), data,
                     static_cast<std::size_t>(data_size));
 
-    if (validity != nullptr) {
-        std::size_t vbytes = static_cast<std::size_t>(validity_bytes(n));
-        col->validity = new_buffer(vbytes);
-        std::memcpy(writable(col->validity), validity, vbytes);
-        col->null_count = count_nulls(validity, n);
-    }
+    copy_validity(*col, validity, n);
     return col;
 }
 

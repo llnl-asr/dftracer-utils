@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/domains/analysis/statistics/detailed_statistics.h>
+#include <dftracer/utils/domains/analysis/statistics/view_source.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -32,39 +33,13 @@ struct DetailNeeds {
 /// A detailed-statistics view over one or more trace files: the per-group
 /// duration/I/O distribution report expressed as a fold over a View's
 /// index-pruned parallel scan. Holds a source, not a materialized result.
-class DetailStatsView {
+class DetailStatsView : public ViewSource<DetailStatsView> {
    public:
-    static DetailStatsView from_file(dstd::String file,
-                                     dstd::String index = "") {
-        DetailStatsView s;
-        s.file_ = std::move(file);
-        s.index_ = std::move(index);
-        return s;
-    }
-    static DetailStatsView from_files(
-        dstd::Vector<trace::views::ViewFile> files) {
-        DetailStatsView s;
-        s.files_ = std::move(files);
-        s.multi_ = true;
-        return s;
-    }
-
-    /// A fresh View over this source.
-    trace::views::View view() const {
-        return multi_ ? trace::views::View::from_files(files_)
-                      : trace::views::View::from_file(file_, index_);
-    }
-
     /// Fold the scan into a @ref DetailedStatistics, honoring the group-by and
     /// name/category filters. chunks_scanned/chunks_skipped/events_scanned are
     /// filled from the scan stats.
     coro::CoroTask<dstd::Result<DetailedStatistics>> collect(
         const DetailNeeds& needs) const;
-
-   private:
-    dstd::String file_, index_;
-    dstd::Vector<trace::views::ViewFile> files_;
-    bool multi_ = false;
 };
 
 }  // namespace dftracer::utils::domains::analysis::statistics

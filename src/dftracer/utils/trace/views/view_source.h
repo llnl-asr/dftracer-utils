@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/views/view.h>
+#include <dftracer/utils/trace/views/view_plan.h>
 
 #include <cstdint>
 #include <mutex>
@@ -48,17 +49,6 @@ enum class TraceOutput : std::uint8_t {
     AggregatePartial,
     ExportJson,
     Branch
-};
-
-/// The lane, interval and label fields of a containment terminal (see
-/// View::flamegraph).
-struct ContainmentArgs {
-    dstd::Vector<dstd::String> partition{"pid", "tid"};
-    dstd::String ts = "ts";
-    dstd::String dur = "dur";
-    dstd::String name = "name";
-    dstd::Vector<dstd::String> group;
-    bool operator==(const ContainmentArgs&) const = default;
 };
 
 /// Adapts a scan plan as a LazyFrame Source, so a View can build a

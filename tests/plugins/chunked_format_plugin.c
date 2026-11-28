@@ -29,12 +29,7 @@
  * and chunked_format_open_count() the files open() was called on.
  */
 
-#include <dftracer/utils/dataframe/c_api.h>
-#include <dftracer/utils/plugins/abi.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include <plugins/c_api_row_format.h>
 
 #ifdef CHUNKED_FORMAT_ALT
 #define PLUGIN_NAME "chunked_alt"
@@ -48,12 +43,8 @@
 #define SCAN_LOG_CAP 256
 
 struct File {
-    int64_t* ids;
-    int32_t* offsets;   /* n_rows + 1 into names */
-    char* names;
+    dftu_test_rows rows;
     int64_t* row_start; /* byte offset of each row's line */
-    int64_t n_rows;
-    int64_t chunks;
 };
 
 static dftu_plugin plugin;
@@ -64,35 +55,9 @@ static int64_t open_count = 0;
 static void file_close(void* handle) {
     struct File* file = (struct File*)handle;
     if (!file) return;
-    free(file->ids);
-    free(file->offsets);
-    free(file->names);
+    dftu_test_rows_free(&file->rows);
     free(file->row_start);
     free(file);
-}
-
-static char* read_all(const char* path, int64_t* out_size) {
-    FILE* f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    const long size = ftell(f);
-    if (size < 0 || fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    char* buf = (char*)malloc((size_t)size + 1);
-    if (!buf) {
-        fclose(f);
-        return NULL;
-    }
-    const size_t got = fread(buf, 1, (size_t)size, f);
-    fclose(f);
-    buf[got] = '\0';
-    *out_size = (int64_t)got;
-    return buf;
 }
 
 /* Parses one row of `line` into `id` and `name` (NAME_BYTES room). */
@@ -108,7 +73,7 @@ static dftu_status file_open(dftu_ctx* ctx, void* unused_self, const char* path,
                              void** out) {
     (void)unused_self;
     int64_t size = 0;
-    char* buf = path ? read_all(path, &size) : NULL;
+    char* buf = path ? dftu_test_read_all(path, &size) : NULL;
     if (!buf)
         return dftu_fail(ctx, DFTU_E_IO,
                          "chunked_format: cannot read the file");
@@ -116,20 +81,17 @@ static dftu_status file_open(dftu_ctx* ctx, void* unused_self, const char* path,
 
     struct File* file = (struct File*)calloc(1, sizeof(*file));
     const size_t room = (size_t)size + 1;
+    int allocated = 0;
     if (file) {
-        file->ids = (int64_t*)malloc(sizeof(int64_t) * room);
-        file->offsets = (int32_t*)malloc(sizeof(int32_t) * (room + 1));
-        file->names = (char*)malloc(room);
         file->row_start = (int64_t*)malloc(sizeof(int64_t) * room);
+        allocated = dftu_test_rows_alloc(&file->rows, room);
     }
-    if (!file || !file->ids || !file->offsets || !file->names ||
-        !file->row_start) {
+    if (!file || !allocated || !file->row_start) {
         file_close(file);
         free(buf);
         return dftu_fail(ctx, DFTU_E_IO, "chunked_format: out of memory");
     }
 
-    int64_t names_len = 0;
     int64_t pos = 0;
     while (pos < size) {
         const int64_t start = pos;
@@ -148,18 +110,13 @@ static dftu_status file_open(dftu_ctx* ctx, void* unused_self, const char* path,
             return dftu_fail(ctx, DFTU_E_INVALID,
                              "chunked_format: a row is malformed");
         }
-        const size_t len = strlen(name);
-        file->ids[file->n_rows] = (int64_t)id;
-        file->row_start[file->n_rows] = start;
-        file->offsets[file->n_rows] = (int32_t)names_len;
-        memcpy(file->names + names_len, name, len);
-        names_len += (int64_t)len;
-        file->offsets[file->n_rows + 1] = (int32_t)names_len;
-        ++file->n_rows;
+        file->row_start[file->rows.n_rows] = start;
+        dftu_test_rows_add(&file->rows, (int64_t)id, name, strlen(name));
     }
     free(buf);
-    file->chunks =
-        file->n_rows == 0 ? 1 : (file->n_rows + CHUNK_ROWS - 1) / CHUNK_ROWS;
+    file->rows.chunks = file->rows.n_rows == 0
+                            ? 1
+                            : (file->rows.n_rows + CHUNK_ROWS - 1) / CHUNK_ROWS;
     *out = file;
     return DFTU_OK;
 }
@@ -167,22 +124,8 @@ static dftu_status file_open(dftu_ctx* ctx, void* unused_self, const char* path,
 static dftu_status file_schema(dftu_ctx* ctx, void* unused_file,
                                dftu_schema* out) {
     (void)unused_file;
-    if (dftu_schema_add_field(out, "id", DFTU_TYPE_INT64, 0, 0, NULL, 0, 0, 0) <
-            0 ||
-        dftu_schema_add_field(out, "name", DFTU_TYPE_STRING, 0, 0, NULL, 0, 0,
-                              0) < 0 ||
-        dftu_schema_add_field(out, "args.v", DFTU_TYPE_INT64, 0, 0, NULL, 0, 0,
-                              0) < 0)
-        return dftu_fail(ctx, DFTU_E_INVALID,
-                         "chunked_format: cannot declare its schema");
-    return DFTU_OK;
-}
-
-static dftu_status file_chunks(dftu_ctx* unused_ctx, void* handle,
-                               uint64_t* out) {
-    (void)unused_ctx;
-    *out = (uint64_t)((struct File*)handle)->chunks;
-    return DFTU_OK;
+    return dftu_test_rows_schema(ctx, out, 3,
+                                 "chunked_format: cannot declare its schema");
 }
 
 /* The byte offset of the chunk's first row: the same for the same bytes and
@@ -190,78 +133,38 @@ static dftu_status file_chunks(dftu_ctx* unused_ctx, void* handle,
 static dftu_status file_chunk_token(dftu_ctx* ctx, void* handle, uint64_t chunk,
                                     uint64_t* token) {
     const struct File* file = (const struct File*)handle;
-    if ((int64_t)chunk >= file->chunks)
+    if ((int64_t)chunk >= file->rows.chunks)
         return dftu_fail(ctx, DFTU_E_INVALID, "chunked_format: no such chunk");
-    *token = file->n_rows == 0
+    *token = file->rows.n_rows == 0
                  ? 0
                  : (uint64_t)file->row_start[(int64_t)chunk * CHUNK_ROWS];
     return DFTU_OK;
 }
 
-struct Cursor {
-    const struct File* file; /* borrowed: the file outlives its cursors */
-    int64_t pos;
-    int64_t end;
-    int n_columns;
-    int columns[3]; /* 0 = id, 1 = name, 2 = args.v */
-};
-
 static dftu_status cursor_next(dftu_ctx* ctx, void* self, int64_t max_rows,
                                dftu_dataframe** out, dftu_task** unused_task) {
     (void)unused_task;
-    struct Cursor* cursor = (struct Cursor*)self;
-    const struct File* file = cursor->file;
+    dftu_test_row_cursor* cursor = (dftu_test_row_cursor*)self;
 
     int64_t ids[FRAME_ROWS];
     int64_t values[FRAME_ROWS];
     int32_t offsets[FRAME_ROWS + 1];
     char names[FRAME_ROWS * NAME_BYTES];
-    const char* column_names[3];
-    dftu_series* columns[3];
+    dftu_test_frame frame = {ids, offsets, names, 0, 0};
+    const int64_t limit = dftu_test_frame_limit(cursor, max_rows, FRAME_ROWS);
 
-    int64_t limit = max_rows > 0 ? max_rows : cursor->end - cursor->pos;
-    if (limit > FRAME_ROWS) limit = FRAME_ROWS;
-
-    int64_t n = 0;
-    int64_t names_len = 0;
-    while (cursor->pos < cursor->end && n < limit) {
+    while (cursor->pos < cursor->end && frame.n < limit) {
         const int64_t i = cursor->pos++;
-        const int32_t from = file->offsets[i];
-        const int32_t len = file->offsets[i + 1] - from;
-        ids[n] = file->ids[i];
-        values[n] = file->ids[i] * 10;
-        offsets[n] = (int32_t)names_len;
-        memcpy(names + names_len, file->names + from, (size_t)len);
-        names_len += len;
-        offsets[n + 1] = (int32_t)names_len;
-        ++n;
+        values[frame.n] = cursor->file->ids[i] * 10;
+        dftu_test_frame_add(&frame, cursor->file, i);
     }
-    if (n == 0) {
+    if (frame.n == 0) {
         *out = NULL;
         return DFTU_END;
     }
-    dftu_counter(ctx, "rows", n);
-
-    int n_columns = 0;
-    for (int c = 0; c < cursor->n_columns; ++c) {
-        if (cursor->columns[c] == 0) {
-            column_names[n_columns] = "id";
-            columns[n_columns++] =
-                dftu_series_new_flat(DFTU_TYPE_INT64, ids, n, NULL);
-        } else if (cursor->columns[c] == 1) {
-            column_names[n_columns] = "name";
-            columns[n_columns++] = dftu_series_new_string(
-                DFTU_TYPE_STRING, offsets, names, n, NULL);
-        } else {
-            column_names[n_columns] = "args.v";
-            columns[n_columns++] =
-                dftu_series_new_flat(DFTU_TYPE_INT64, values, n, NULL);
-        }
-    }
-    *out = dftu_dataframe_new(column_names, columns, n_columns);
-    if (!*out)
-        return dftu_fail(ctx, DFTU_E_INTERNAL, "chunked_format: no frame");
-    return DFTU_OK;
+    dftu_counter(ctx, "rows", frame.n);
+    return dftu_test_frame_build(ctx, cursor, &frame, values,
+                                 "chunked_format: no frame", out);
 }
 
 static void cursor_destroy(void* self) { free(self); }
@@ -278,40 +181,20 @@ static dftu_status file_scan(dftu_ctx* ctx, void* handle, uint64_t chunk,
     (void)unused_host;
     (void)unused_pushed;
     const struct File* file = (const struct File*)handle;
-    if ((int64_t)chunk >= file->chunks)
-        return dftu_fail(ctx, DFTU_E_INVALID, "chunked_format: no such chunk");
-
-    struct Cursor* cursor = (struct Cursor*)calloc(1, sizeof(*cursor));
-    if (!cursor)
-        return dftu_fail(ctx, DFTU_E_IO, "chunked_format: out of memory");
-    cursor->file = file;
+    void* opened = NULL;
+    dftu_status st = dftu_test_rows_cursor(
+        ctx, &file->rows, chunk, sizeof(dftu_test_row_cursor),
+        "chunked_format: no such chunk", "chunked_format: out of memory",
+        &opened);
+    if (st < 0) return st;
+    dftu_test_row_cursor* cursor = (dftu_test_row_cursor*)opened;
     cursor->pos = (int64_t)chunk * CHUNK_ROWS;
     cursor->end = cursor->pos + CHUNK_ROWS;
-    if (cursor->end > file->n_rows) cursor->end = file->n_rows;
-    cursor->n_columns = req->n_projection <= 0 ? 3 : req->n_projection;
-    if (cursor->n_columns > 3) {
-        free(cursor);
-        return dftu_fail(ctx, DFTU_E_INVALID,
-                         "chunked_format: it has only three columns");
-    }
-    for (int c = 0; c < cursor->n_columns; ++c) {
-        const char* want = req->n_projection <= 0 ? (c == 0   ? "id"
-                                                     : c == 1 ? "name"
-                                                              : "args.v")
-                                                  : req->projection[c];
-        if (strcmp(want, "id") == 0) {
-            cursor->columns[c] = 0;
-        } else if (strcmp(want, "name") == 0) {
-            cursor->columns[c] = 1;
-        } else if (strcmp(want, "args.v") == 0) {
-            cursor->columns[c] = 2;
-        } else {
-            free(cursor);
-            return dftu_fail(
-                ctx, DFTU_E_INVALID,
-                "chunked_format: no column other than id, name and args.v");
-        }
-    }
+    if (cursor->end > file->rows.n_rows) cursor->end = file->rows.n_rows;
+    st = dftu_test_rows_project(
+        ctx, cursor, req, 3, "chunked_format: it has only three columns",
+        "chunked_format: no column other than id, name and args.v");
+    if (st < 0) return st;
     if (scan_count < SCAN_LOG_CAP) scan_log[scan_count] = (int64_t)chunk;
     ++scan_count;
     dftu_counter(ctx, "chunks", 1);
@@ -365,7 +248,7 @@ static const dftu_file_format_vt ROWS_VT = {
     .probe = rows_probe,
     .open = file_open,
     .schema = file_schema,
-    .chunks = file_chunks,
+    .chunks = dftu_test_rows_chunks,
     .scan = file_scan,
     .close = file_close,
     .destroy = format_destroy,
@@ -377,36 +260,11 @@ static const dftu_file_format_vt PLAIN_VT = {
     .probe = plain_probe,
     .open = file_open,
     .schema = file_schema,
-    .chunks = file_chunks,
+    .chunks = dftu_test_rows_chunks,
     .scan = file_scan,
     .close = file_close,
     .destroy = format_destroy,
     .chunk_token = NULL};
-
-static dftu_status make_slice(dftu_ctx* unused_ctx, void* unused_self,
-                              void** slice) {
-    (void)unused_ctx;
-    (void)unused_self;
-    *slice = NULL;
-    return DFTU_OK;
-}
-static dftu_status on_batch(dftu_ctx* unused_ctx, void* unused_self,
-                            const dftu_dataframe* unused_batch,
-                            const dftu_plugin_host* unused_host) {
-    (void)unused_ctx;
-    (void)unused_self;
-    (void)unused_batch;
-    (void)unused_host;
-    return DFTU_OK;
-}
-static dftu_status merge(dftu_ctx* unused_ctx, void* unused_a, void* unused_b) {
-    (void)unused_ctx;
-    (void)unused_a;
-    (void)unused_b;
-    return DFTU_OK;
-}
-static void destroy_slice(void* unused_self) { (void)unused_self; }
-static void destroy(void* unused_self) { (void)unused_self; }
 
 DFTU_PLUGIN_EXPORT void chunked_format_reset(void);
 DFTU_PLUGIN_EXPORT int64_t chunked_format_scan_log(int64_t* out, int64_t cap);
@@ -443,10 +301,8 @@ DFTU_PLUGIN_EXPORT dftu_status dftracer_plugin(dftu_ctx* ctx,
                                                const dftu_value* unused_config,
                                                dftu_plugin** out) {
     (void)unused_config;
-    const dftu_svc_file_formats* formats =
-        (const dftu_svc_file_formats*)h->get_service(h->h,
-                                                     DFTU_SVC_FILE_FORMATS);
-    if (!formats || !formats->register_format)
+    const dftu_svc_file_formats* formats = dftu_test_file_formats(h);
+    if (!formats)
         return dftu_fail(ctx, DFTU_E_UNSUPPORTED, "no file format registry");
 
     dftu_status registered = formats->register_format(
@@ -455,13 +311,6 @@ DFTU_PLUGIN_EXPORT dftu_status dftracer_plugin(dftu_ctx* ctx,
         registered = formats->register_format(ctx, h->h, PLUGIN_NAME ".plain",
                                               &PLAIN_VT, NULL);
 
-    memset(&plugin, 0, sizeof(plugin));
-    plugin.struct_size = sizeof(plugin);
-    plugin.make_slice = make_slice;
-    plugin.on_batch = on_batch;
-    plugin.merge = merge;
-    plugin.destroy_slice = destroy_slice;
-    plugin.destroy = destroy;
-    *out = &plugin;
+    dftu_test_format_plugin(&plugin, out);
     return registered;
 }

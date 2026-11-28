@@ -23,22 +23,6 @@ using namespace dftracer::utils::trace::index::cache;
 
 namespace {
 
-// A single-key AggState (group "grp") with Count + Sum(v) over `values`.
-dataframe::AggStatePtr make_state(dstd::Vector<double> values) {
-    dstd::Vector<dstd::String> keys(values.size(), "grp");
-    dstd::Vector<double> vd = values;
-    dataframe::Series key = dataframe::Series::strings(keys);
-    dataframe::Series val = dataframe::Series::flat_f64(
-        vd.data(), static_cast<std::int64_t>(vd.size()));
-    dstd::Vector<const dataframe::Series*> vals{&val};
-    return dftu_utils_test::ok(dataframe::group_agg_state(
-        dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
-            {&key}),
-        vals,
-        {dataframe::AggSpec{dataframe::AggOp::Count, -1, "n"},
-         dataframe::AggSpec{dataframe::AggOp::Sum, 0, "total"}}));
-}
-
 // A multi-group AggState: row i belongs to group gkeys[i] with value values[i].
 dataframe::AggStatePtr make_state_kv(dstd::Vector<dstd::String> gkeys,
                                      dstd::Vector<double> values) {
@@ -54,6 +38,27 @@ dataframe::AggStatePtr make_state_kv(dstd::Vector<dstd::String> gkeys,
         vals,
         {dataframe::AggSpec{dataframe::AggOp::Count, -1, "n"},
          dataframe::AggSpec{dataframe::AggOp::Sum, 0, "total"}}));
+}
+
+// A single-key AggState (group "grp") with Count + Sum(v) over `values`.
+dataframe::AggStatePtr make_state(dstd::Vector<double> values) {
+    dstd::Vector<dstd::String> keys(values.size(), "grp");
+    return make_state_kv(keys, values);
+}
+
+// Merges b into a, persists a, reads it back and finalizes the groups.
+dataframe::DataFrame merge_persist_finalize(CacheStore& db, std::uint64_t sig,
+                                            dataframe::AggState& a,
+                                            const dataframe::AggState& b) {
+    dataframe::agg_merge(a, b);
+    dftu_utils_test::ok(persist_rollup(db, sig, /*rest_sig=*/0,
+                                       /*time_bucket_us=*/0,
+                                       /*group_by=*/{}, a));
+
+    CHECK(dftu_utils_test::ok(rollup_exists(db, sig)));
+    auto got = dftu_utils_test::ok(read_rollup(db, sig));
+    REQUIRE(got);
+    return dataframe::agg_finalize(*got, "grp");
 }
 
 }  // namespace
@@ -74,15 +79,8 @@ TEST_SUITE("RollupStore") {
 
         auto a = make_state({10, 20, 30});         // grp: n=3 total=60
         auto b = make_state({5, 15, 25, 35, 45});  // grp: n=5 total=125
-        dataframe::agg_merge(*a, *b);              // grp: n=8 total=185
-        dftu_utils_test::ok(persist_rollup(*db, sig, /*rest_sig=*/0,
-                                           /*time_bucket_us=*/0,
-                                           /*group_by=*/{}, *a));
-
-        CHECK(dftu_utils_test::ok(rollup_exists(*db, sig)));
-        auto got = dftu_utils_test::ok(read_rollup(*db, sig));
-        REQUIRE(got);
-        dataframe::DataFrame r = dataframe::agg_finalize(*got, "grp");
+        // merged: grp n=8 total=185
+        dataframe::DataFrame r = merge_persist_finalize(*db, sig, *a, *b);
         REQUIRE(r.num_rows() == 1);
         CHECK(r.column("n").data<std::int64_t>()[0] == 8);
         CHECK(r.column("total").data<double>()[0] == doctest::Approx(185));
@@ -109,16 +107,8 @@ TEST_SUITE("RollupStore") {
 
         auto a = make_state_kv({"g1", "g1", "g2"}, {10, 20, 100});
         auto b = make_state_kv({"g2", "g3"}, {50, 7});
-        dataframe::agg_merge(*a,
-                             *b);  // g1: n=2 t=30; g2: n=2 t=150; g3: n=1 t=7
-        dftu_utils_test::ok(persist_rollup(*db, sig, /*rest_sig=*/0,
-                                           /*time_bucket_us=*/0,
-                                           /*group_by=*/{}, *a));
-
-        CHECK(dftu_utils_test::ok(rollup_exists(*db, sig)));
-        auto got = dftu_utils_test::ok(read_rollup(*db, sig));
-        REQUIRE(got);
-        dataframe::DataFrame r = dataframe::agg_finalize(*got, "grp");
+        // merged: g1: n=2 t=30; g2: n=2 t=150; g3: n=1 t=7
+        dataframe::DataFrame r = merge_persist_finalize(*db, sig, *a, *b);
         REQUIRE(r.num_rows() == 3);
 
         dstd::Map<dstd::String, dstd::Pair<std::int64_t, double>> by_group;

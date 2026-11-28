@@ -23,6 +23,7 @@
 #include <index_test_helpers.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/prune_candidates.h>
 
 #include <cmath>
 #include <cstdint>
@@ -49,6 +50,15 @@ dstd::String payload_of(SummaryBuilder& b, bool file = false) {
     const bool stored = file ? b.finish_file(out) : b.finish_granule(out);
     REQUIRE(stored);
     return out.bytes;
+}
+
+template <class S>
+dstd::String granule_payload(const S& summary, const Series& series,
+                             bool observed) {
+    auto b = summary.builder(TypeId::Int64);
+    if (observed) b->set_observed(3);
+    REQUIRE(b->add(series));
+    return payload_of(*b);
 }
 
 ExtensionLeaf leaf(ExtensionOp op, const ExtensionValue& v) {
@@ -79,6 +89,11 @@ bool may(const Summary& s, TypeId type, const ExtensionLeaf& l,
     REQUIRE(q.has_value());
     REQUIRE(*q);
     return file ? (*q)->file_may_match(payload) : (*q)->may_match(payload);
+}
+
+void expect_may(const Summary& s, dstd::StringView payload, ExtensionOp op,
+                const ExtensionValue& value, bool expected, bool file = false) {
+    CHECK(may(s, TypeId::Int64, leaf(op, value), payload, file) == expected);
 }
 
 }  // namespace
@@ -147,53 +162,33 @@ TEST_SUITE("summaries") {
         const auto series = Series::flat_i64(ints, 3);
 
         ZonemapSummary zonemap(0);
-        auto zb = zonemap.builder(TypeId::Int64);
-        zb->set_observed(3);
-        REQUIRE(zb->add(series));
-        const auto zp = payload_of(*zb);
-        CHECK(may(zonemap, TypeId::Int64, leaf(ExtensionOp::Gt, int_value(25)),
-                  zp));
-        CHECK_FALSE(may(zonemap, TypeId::Int64,
-                        leaf(ExtensionOp::Gt, int_value(30)), zp));
-        CHECK_FALSE(may(zonemap, TypeId::Int64,
-                        leaf(ExtensionOp::Eq, double_value(5.5)), zp));
-        CHECK(may(zonemap, TypeId::Int64,
-                  leaf(ExtensionOp::Eq, double_value(20.0)), zp));
+        const auto zp = granule_payload(zonemap, series, true);
+        expect_may(zonemap, zp, ExtensionOp::Gt, int_value(25), true);
+        expect_may(zonemap, zp, ExtensionOp::Gt, int_value(30), false);
+        expect_may(zonemap, zp, ExtensionOp::Eq, double_value(5.5), false);
+        expect_may(zonemap, zp, ExtensionOp::Eq, double_value(20.0), true);
 
         BloomSummary bloom({}, 0);
         auto bb = bloom.builder(TypeId::Int64);
         REQUIRE(bb->add(series));
         const auto bp = payload_of(*bb);
-        CHECK(may(bloom, TypeId::Int64, leaf(ExtensionOp::Eq, int_value(20)),
-                  bp));
+        expect_may(bloom, bp, ExtensionOp::Eq, int_value(20), true);
         // 20.0 is 20, whatever the type that built the filter.
-        CHECK(may(bloom, TypeId::Int64,
-                  leaf(ExtensionOp::Eq, double_value(20.0)), bp));
-        CHECK_FALSE(may(bloom, TypeId::Int64,
-                        leaf(ExtensionOp::Eq, int_value(21)), bp));
-        CHECK_FALSE(may(bloom, TypeId::Int64,
-                        leaf(ExtensionOp::Eq, double_value(20.5)), bp));
-        CHECK(may(bloom, TypeId::Int64, leaf(ExtensionOp::Eq, int_value(20)),
-                  payload_of(*bb, true), true));
+        expect_may(bloom, bp, ExtensionOp::Eq, double_value(20.0), true);
+        expect_may(bloom, bp, ExtensionOp::Eq, int_value(21), false);
+        expect_may(bloom, bp, ExtensionOp::Eq, double_value(20.5), false);
+        expect_may(bloom, payload_of(*bb, true), ExtensionOp::Eq, int_value(20),
+                   true, true);
 
         CountsSummary counts(4096, 0);
-        auto cb = counts.builder(TypeId::Int64);
-        cb->set_observed(3);
-        REQUIRE(cb->add(series));
-        const auto cp = payload_of(*cb);
-        CHECK(may(counts, TypeId::Int64, leaf(ExtensionOp::Eq, int_value(30)),
-                  cp));
-        CHECK_FALSE(may(counts, TypeId::Int64,
-                        leaf(ExtensionOp::Eq, int_value(31)), cp));
+        const auto cp = granule_payload(counts, series, true);
+        expect_may(counts, cp, ExtensionOp::Eq, int_value(30), true);
+        expect_may(counts, cp, ExtensionOp::Eq, int_value(31), false);
 
         PostingsSummary postings(0);
-        auto pb = postings.builder(TypeId::Int64);
-        REQUIRE(pb->add(series));
-        const auto pp = payload_of(*pb);
-        CHECK(may(postings, TypeId::Int64, leaf(ExtensionOp::Eq, int_value(10)),
-                  pp));
-        CHECK_FALSE(may(postings, TypeId::Int64,
-                        leaf(ExtensionOp::Eq, int_value(11)), pp));
+        const auto pp = granule_payload(postings, series, false);
+        expect_may(postings, pp, ExtensionOp::Eq, int_value(10), true);
+        expect_may(postings, pp, ExtensionOp::Eq, int_value(11), false);
         CHECK(PostingsBuilder::decode(pp).size() == 3);
     }
 
@@ -402,19 +397,9 @@ TEST_SUITE("feeders") {
             dftu_utils_test::mark_built(w);
             dftu_utils_test::commit_test_build(w);
         }
-        auto q = duql::Query::from_string("args.n > 50");
-        REQUIRE(q.has_value());
-        const auto pruned = trace::index::plan::prune_file(
-                                {path, trace, &*q, nullptr, dstd::nullopt})
-                                .get();
-        REQUIRE(pruned.has_value());
-        CHECK(pruned->candidates == dstd::Vector<std::uint64_t>{1});
-        auto eq = duql::Query::from_string("args.n == 500");
-        REQUIRE(eq.has_value());
-        const auto found = trace::index::plan::prune_file(
-                               {path, trace, &*eq, nullptr, dstd::nullopt})
-                               .get();
-        REQUIRE(found.has_value());
-        CHECK(found->candidates == dstd::Vector<std::uint64_t>{1});
+        const dstd::Vector<std::uint64_t> second_chunk{1};
+        CHECK(prune_candidates::of(path, trace, "args.n > 50") == second_chunk);
+        CHECK(prune_candidates::of(path, trace, "args.n == 500") ==
+              second_chunk);
     }
 }

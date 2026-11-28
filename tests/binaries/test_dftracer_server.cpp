@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <arpa/inet.h>
+#include <binaries/cli_tool.h>
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/clock.h>
@@ -42,19 +43,6 @@ int valgrind_timeout_scale() {
 #else
     return 1;
 #endif
-}
-
-/// Create a DFTracer gzip file with .pfw.gz extension
-/// (the server scans for .pfw and .pfw.gz patterns).
-dstd::String create_pfw_gz(dftu_utils_test::TestEnvironment& env,
-                           int event_count, int id) {
-    auto trace_gz = env.create_dft_test_gzip_file(event_count);
-    if (trace_gz.empty()) return "";
-
-    dstd::String pfw_path =
-        env.dir() + "/trace_" + dstd::to_string(id) + ".pfw.gz";
-    REQUIRE(dstd::fs::rename(trace_gz, pfw_path).has_value());
-    return pfw_path;
 }
 
 /// Write a gzipped .pfw trace declaring time_metric=NS into `dir`. Events span
@@ -277,6 +265,116 @@ bool wait_for_http(int port, int timeout_s = 30) {
     return false;
 }
 
+/// Send `method target` with extra header lines (each ending in CRLF).
+dstd::String http_send(int port, dstd::StringView method,
+                       dstd::StringView target, dstd::StringView headers = "") {
+    return http_request(
+        port, dstd::fmt<"{} {} HTTP/1.1\r\nHost: localhost\r\n{}"
+                        "Connection: close\r\n\r\n">(method, target, headers));
+}
+
+/// Send a request, require a reply, check its status and return the reply.
+dstd::String checked_response(int port, dstd::StringView method,
+                              dstd::StringView target, int status = 200,
+                              dstd::StringView headers = "") {
+    CAPTURE(method);
+    CAPTURE(target);
+    auto resp = http_send(port, method, target, headers);
+    REQUIRE(!resp.empty());
+    CHECK(extract_status_code(resp) == status);
+    return resp;
+}
+
+dstd::String get_body(int port, dstd::StringView target, int status = 200,
+                      dstd::StringView headers = "") {
+    return extract_body(checked_response(port, "GET", target, status, headers));
+}
+
+bool contains(dstd::StringView text, dstd::StringView needle) {
+    return text.find(needle) != dstd::StringView::npos;
+}
+
+void check_each(dstd::StringView text, dstd::Span<const dstd::StringView> list,
+                bool present) {
+    for (auto needle : list) {
+        CAPTURE(needle);
+        CHECK(contains(text, needle) == present);
+    }
+}
+
+template <class... Ts>
+void check_has(dstd::StringView text, Ts... needles) {
+    const dstd::StringView list[] = {needles...};
+    check_each(text, list, true);
+}
+
+template <class... Ts>
+void check_lacks(dstd::StringView text, Ts... needles) {
+    const dstd::StringView list[] = {needles...};
+    check_each(text, list, false);
+}
+
+void check_object(dstd::StringView body) {
+    CHECK(!body.empty());
+    CHECK(body.front() == '{');
+}
+
+/// GET `target` with status 200 and check that the body holds each needle.
+template <class... Ts>
+dstd::String get_has(int port, dstd::StringView target, Ts... needles) {
+    auto body = get_body(port, target);
+    check_has(body, needles...);
+    return body;
+}
+
+/// As get_has, and the body must be a JSON object.
+template <class... Ts>
+dstd::String get_object(int port, dstd::StringView target, Ts... needles) {
+    auto body = get_body(port, target);
+    check_object(body);
+    check_has(body, needles...);
+    return body;
+}
+
+/// One JSON trace event line; the args object is empty.
+dstd::String trace_event(dstd::StringView name, dstd::StringView cat, int pid,
+                         int tid, long long ts, int dur, int ph) {
+    return dstd::fmt<
+        "{\"name\":\"{}\",\"cat\":\"{}\",\"pid\":{},\"tid\":{},\"ts\":{},"
+        "\"dur\":{},\"ph\":{},\"args\":{{}}}\n">(name, cat, pid, tid, ts, dur,
+                                                 ph);
+}
+
+/// A gzipped trace under construction: the opening bracket is written on
+/// construction, the closing bracket and the close on scope exit.
+class GzTrace {
+   public:
+    explicit GzTrace(dstd::StringView path)
+        : file_(gzopen(dstd::String(path).c_str(), "wb")) {
+        REQUIRE(file_ != nullptr);
+        gzputs(file_, "[\n");
+    }
+    ~GzTrace() {
+        gzputs(file_, "]\n");
+        gzclose(file_);
+    }
+    GzTrace(const GzTrace&) = delete;
+    GzTrace& operator=(const GzTrace&) = delete;
+
+    /// `count` POSIX reads of duration 10, `step` apart from `first_ts`.
+    void add_reads(int count, long long first_ts, long long step) {
+        for (int i = 0; i < count; ++i)
+            add(trace_event("read", "POSIX", 1, 1, first_ts + i * step, 10, 1));
+    }
+
+    void add(dstd::StringView line) {
+        gzwrite(file_, line.data(), static_cast<unsigned>(line.size()));
+    }
+
+   private:
+    gzFile file_;
+};
+
 /// Ask the OS for a free loopback port, one per call.
 ///
 /// Deriving it from the pid collides across concurrently running test
@@ -365,6 +463,60 @@ struct ServerProcess {
     }
 };
 
+/// A test directory and a server over it. ready() says whether the binary
+/// exists and loopback sockets work.
+struct ServerFixture {
+    dstd::String binary;
+    dftu_utils_test::TestEnvironment env;
+    ServerProcess server;
+
+    explicit ServerFixture(int event_count) : env(event_count) {}
+
+    bool ready() {
+        binary = find_server_binary();
+        if (binary.empty()) {
+            MESSAGE("dftracer_server binary not found, skipping.");
+            return false;
+        }
+        if (!can_bind_local_tcp_socket()) {
+            MESSAGE(
+                "local TCP bind is unavailable in this environment, "
+                "skipping.");
+            return false;
+        }
+        REQUIRE(env.is_valid());
+        return true;
+    }
+
+    /// Start `proc` over the directory on a fresh port, optionally wait for
+    /// HTTP, and return the port it came up on.
+    int start_in(ServerProcess& proc, bool wait_http = true) {
+        int port = pick_port();
+        REQUIRE(proc.start(binary, env.dir(), port));
+        if (wait_http) REQUIRE(wait_for_http(port));
+        return port;
+    }
+
+    int start(bool wait_http = true) { return start_in(server, wait_http); }
+
+    /// Run a separate server just long enough to GET `target`.
+    dstd::String serve_get(dstd::StringView target) {
+        ServerProcess proc;
+        int port = start_in(proc);
+        return get_body(port, target);
+    }
+
+    /// Put a multi-run trace of `runs` runs at `name` in the directory, in
+    /// place of any file there.
+    void install_multirun(dstd::StringView name, int runs) {
+        auto raw = env.create_dft_multirun_gzip_file(runs, 1000000, 10000);
+        REQUIRE(!raw.empty());
+        dstd::String pfw = env.dir() + "/" + dstd::String(name);
+        dstd::fs::remove(pfw).discard();
+        REQUIRE(dstd::fs::rename(raw, pfw).has_value());
+    }
+};
+
 }  // namespace
 
 // ============================================================================
@@ -386,53 +538,22 @@ TEST_CASE("DFTracer Server - binary exists") {
 // Doctest SUBCASEs re-enter the TEST_CASE body once per SUBCASE,
 // which would fork+start+stop the server 8 times -- too slow for CI.
 TEST_CASE("DFTracer Server - start and respond to endpoints") {
-    auto binary = find_server_binary();
-    if (binary.empty()) {
-        MESSAGE("dftracer_server binary not found, skipping.");
-        return;
-    }
-    if (!can_bind_local_tcp_socket()) {
-        MESSAGE("local TCP bind is unavailable in this environment, skipping.");
-        return;
-    }
-
-    dftu_utils_test::TestEnvironment env(100);
-    REQUIRE(env.is_valid());
+    ServerFixture fx(100);
+    if (!fx.ready()) return;
 
     // Create test files with .pfw.gz extension
-    auto file1 = create_pfw_gz(env, 50, 1);
+    auto file1 = dftu_utils_test::create_pfw_gz(fx.env, 50, 1);
     REQUIRE(!file1.empty());
 
-    int port = pick_port();
-    ServerProcess server;
-    REQUIRE(server.start(binary, env.dir(), port));
+    int port = fx.start(false);
 
     // -- GET /api/files returns 200 with JSON object --
-    {
-        auto resp = http_request(port,
-                                 "GET /api/files HTTP/1.1\r\n"
-                                 "Host: localhost\r\n"
-                                 "Connection: close\r\n"
-                                 "\r\n");
-
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-
-        auto body = extract_body(resp);
-        CHECK(!body.empty());
-        CHECK(body.front() == '{');
-        CHECK(body.find("\"files\"") != dstd::String::npos);
-        CHECK(body.find("\"count\"") != dstd::String::npos);
-    }
+    get_object(port, "/api/files", "\"files\"", "\"count\"");
 
     // -- GET /api/files/info returns file metadata --
     {
         // First get the file list to find a valid path
-        auto list_resp = http_request(port,
-                                      "GET /api/files HTTP/1.1\r\n"
-                                      "Host: localhost\r\n"
-                                      "Connection: close\r\n"
-                                      "\r\n");
+        auto list_resp = http_send(port, "GET", "/api/files");
         REQUIRE(!list_resp.empty());
         REQUIRE(extract_status_code(list_resp) == 200);
 
@@ -446,345 +567,111 @@ TEST_CASE("DFTracer Server - start and respond to endpoints") {
         auto file_path = list_body.substr(path_start, path_end - path_start);
 
         // Now query file info
-        auto resp = http_request(port, "GET /api/files/info?file=" + file_path +
-                                           " HTTP/1.1\r\n"
-                                           "Host: localhost\r\n"
-                                           "Connection: close\r\n"
-                                           "\r\n");
-
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-
-        auto body = extract_body(resp);
-        CHECK(!body.empty());
-        CHECK(body.front() == '{');
-        CHECK(body.find("\"path\"") != dstd::String::npos);
-        CHECK(body.find("\"has_bloom_data\"") != dstd::String::npos);
+        get_object(port, "/api/files/info?file=" + file_path, "\"path\"",
+                   "\"has_bloom_data\"");
     }
 
     // -- GET /api/files/info returns 400 without file param --
-    {
-        auto resp = http_request(port,
-                                 "GET /api/files/info HTTP/1.1\r\n"
-                                 "Host: localhost\r\n"
-                                 "Connection: close\r\n"
-                                 "\r\n");
-
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 400);
-    }
+    get_body(port, "/api/files/info", 400);
 
     // -- GET /api/viz/events returns viz data --
-    {
-        auto resp =
-            http_request(port,
-                         "GET /api/viz/events?begin=0&end=999999999&summary=1"
-                         " HTTP/1.1\r\n"
-                         "Host: localhost\r\n"
-                         "Connection: close\r\n"
-                         "\r\n");
-
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-
-        auto body = extract_body(resp);
-        CHECK(!body.empty());
-        CHECK(body.front() == '{');
-        CHECK(body.find("\"events\"") != dstd::String::npos);
-        CHECK(body.find("\"metadata\"") != dstd::String::npos);
-    }
+    get_object(port, "/api/viz/events?begin=0&end=999999999&summary=1",
+               "\"events\"", "\"metadata\"");
 
     // -- GET /api/viz/events with lanes param (JSON array) --
-    {
-        auto resp = http_request(
-            port,
-            "GET /api/viz/events?begin=0&end=999999999&summary=1"
-            "&lanes=%5B%7B%22field%22%3A%22pid%22%2C%22value%22%3A%221%22%7D%5D"
-            " HTTP/1.1\r\n"
-            "Host: localhost\r\n"
-            "Connection: close\r\n"
-            "\r\n");
-
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-
-        auto body = extract_body(resp);
-        CHECK(!body.empty());
-        CHECK(body.front() == '{');
-        CHECK(body.find("\"events\"") != dstd::String::npos);
-    }
+    get_object(port,
+               "/api/viz/events?begin=0&end=999999999&summary=1"
+               "&lanes=%5B%7B%22field%22%3A%22pid%22%2C%22value%22%3A%221%22%7D"
+               "%5D",
+               "\"events\"");
 
     // -- GET /api/viz/events with filters param (JSON array) --
-    {
-        // filters=[{"field":"pid","op":"=","value":1}]
-        auto resp = http_request(
-            port,
-            "GET /api/viz/events?begin=0&end=999999999&summary=1"
-            "&filters=%5B%7B%22field%22%3A%22pid%22%2C%22op%22%3A%22%3D"
-            "%22%2C%22value%22%3A1%7D%5D"
-            " HTTP/1.1\r\n"
-            "Host: localhost\r\n"
-            "Connection: close\r\n"
-            "\r\n");
-
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-
-        auto body = extract_body(resp);
-        CHECK(!body.empty());
-        CHECK(body.front() == '{');
-        CHECK(body.find("\"events\"") != dstd::String::npos);
-    }
+    // filters=[{"field":"pid","op":"=","value":1}]
+    get_object(port,
+               "/api/viz/events?begin=0&end=999999999&summary=1"
+               "&filters=%5B%7B%22field%22%3A%22pid%22%2C%22op%22%3A%22%3D"
+               "%22%2C%22value%22%3A1%7D%5D",
+               "\"events\"");
 
     // -- GET /api/viz/events with duration filter --
-    {
-        // filters=[{"field":"dur","op":">=","value":0}]
-        auto resp = http_request(
-            port,
-            "GET /api/viz/events?begin=0&end=999999999&summary=1"
-            "&filters=%5B%7B%22field%22%3A%22dur%22%2C%22op%22%3A%22%3E%3D"
-            "%22%2C%22value%22%3A0%7D%5D"
-            " HTTP/1.1\r\n"
-            "Host: localhost\r\n"
-            "Connection: close\r\n"
-            "\r\n");
-
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-    }
+    // filters=[{"field":"dur","op":">=","value":0}]
+    get_body(port,
+             "/api/viz/events?begin=0&end=999999999&summary=1"
+             "&filters=%5B%7B%22field%22%3A%22dur%22%2C%22op%22%3A%22%3E%3D"
+             "%22%2C%22value%22%3A0%7D%5D");
 
     // -- GET /api/viz/events returns 400 without required params --
-    {
-        auto resp = http_request(port,
-                                 "GET /api/viz/events HTTP/1.1\r\n"
-                                 "Host: localhost\r\n"
-                                 "Connection: close\r\n"
-                                 "\r\n");
-
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 400);
-    }
+    get_body(port, "/api/viz/events", 400);
 
     // -- GET /api/info returns global time bounds --
-    {
-        auto resp = http_request(port,
-                                 "GET /api/info HTTP/1.1\r\n"
-                                 "Host: localhost\r\n"
-                                 "Connection: close\r\n"
-                                 "\r\n");
-
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-
-        auto body = extract_body(resp);
-        CHECK(!body.empty());
-        CHECK(body.front() == '{');
-        CHECK(body.find("\"file_count\"") != dstd::String::npos);
-        CHECK(body.find("\"files\"") != dstd::String::npos);
-    }
+    get_object(port, "/api/info", "\"file_count\"", "\"files\"");
 
     // -- GET /api/viz/breaks reports idle gaps + multi-run detection --
-    {
-        auto resp = http_request(port,
-                                 "GET /api/viz/breaks HTTP/1.1\r\n"
-                                 "Host: localhost\r\n"
-                                 "Connection: close\r\n"
-                                 "\r\n");
-
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-
-        auto body = extract_body(resp);
-        CHECK(body.front() == '{');
-        CHECK(body.find("\"gaps\"") != dstd::String::npos);
-        CHECK(body.find("\"multi_run\"") != dstd::String::npos);
-    }
+    get_object(port, "/api/viz/breaks", "\"gaps\"", "\"multi_run\"");
 
     // -- GET /api/viz/events returns normalized ts by default --
-    {
-        auto resp =
-            http_request(port,
-                         "GET /api/viz/events?begin=0&end=999999999&summary=1"
-                         " HTTP/1.1\r\n"
-                         "Host: localhost\r\n"
-                         "Connection: close\r\n"
-                         "\r\n");
-
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-
-        auto body = extract_body(resp);
-        CHECK(!body.empty());
-        // Default: ts_normalized should be true (when time bounds exist)
-        CHECK(body.find("\"ts_normalized\"") != dstd::String::npos);
-        CHECK(body.find("\"global_min_timestamp_us\"") != dstd::String::npos);
-    }
+    // Default: ts_normalized should be true (when time bounds exist)
+    get_has(port, "/api/viz/events?begin=0&end=999999999&summary=1",
+            "\"ts_normalized\"", "\"global_min_timestamp_us\"");
 
     // -- GET /api/viz/events?ts_normalize=0 returns raw timestamps --
-    {
-        auto resp =
-            http_request(port,
-                         "GET /api/viz/events?begin=0&end=999999999&summary=1"
-                         "&ts_normalize=0"
-                         " HTTP/1.1\r\n"
-                         "Host: localhost\r\n"
-                         "Connection: close\r\n"
-                         "\r\n");
-
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-
-        auto body = extract_body(resp);
-        CHECK(!body.empty());
-        // ts_normalize=0: should report ts_normalized:false
-        CHECK(body.find("\"ts_normalized\":false") != dstd::String::npos);
-        CHECK(body.find("\"global_min_timestamp_us\"") != dstd::String::npos);
-    }
+    // ts_normalize=0: should report ts_normalized:false
+    get_has(port,
+            "/api/viz/events?begin=0&end=999999999&summary=1&ts_normalize=0",
+            "\"ts_normalized\":false", "\"global_min_timestamp_us\"");
 
     // -- GET /api/viz/density returns aggregated density blocks --
-    {
-        auto resp = http_request(
-            port,
-            "GET /api/viz/density?begin=0&end=999999999&summary=2"
-            " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        auto body = extract_body(resp);
-        CHECK(body.front() == '{');
-        CHECK(body.find("\"density\"") != dstd::String::npos);
-    }
+    get_object(port, "/api/viz/density?begin=0&end=999999999&summary=2",
+               "\"density\"");
 
     // -- GET /api/viz/counters returns bandwidth/IOPS buckets --
-    {
-        auto resp = http_request(
-            port,
-            "GET /api/viz/counters?begin=0&end=999999999&summary=1"
-            " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        CHECK(extract_body(resp).find("\"buckets\"") != dstd::String::npos);
-    }
+    get_has(port, "/api/viz/counters?begin=0&end=999999999&summary=1",
+            "\"buckets\"");
 
     // -- /viz/counters live path (a cat filter makes it summary-ineligible, so
     // the request folds counters over the View scan) --
-    {
-        auto resp = http_request(
-            port,
-            "GET /api/viz/counters?begin=0&end=999999999&cat=POSIX"
-            " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        auto body = extract_body(resp);
-        CHECK(body.find("\"read_bytes\"") != dstd::String::npos);
-        CHECK(body.find("\"write_bytes\"") != dstd::String::npos);
-        CHECK(body.find("\"ops\"") != dstd::String::npos);
-    }
+    get_has(port, "/api/viz/counters?begin=0&end=999999999&cat=POSIX",
+            "\"read_bytes\"", "\"write_bytes\"", "\"ops\"");
 
     // -- GET /api/viz/stats returns per-name aggregation --
-    {
-        auto resp = http_request(
-            port,
-            "GET /api/viz/stats?begin=0&end=999999999&summary=1"
-            " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        CHECK(extract_body(resp).find("\"names\"") != dstd::String::npos);
-    }
+    get_has(port, "/api/viz/stats?begin=0&end=999999999&summary=1",
+            "\"names\"");
 
     // -- GET /api/viz/proctree returns the inferred process tree --
-    {
-        auto resp =
-            http_request(port,
-                         "GET /api/viz/proctree HTTP/1.1\r\n"
-                         "Host: localhost\r\nConnection: close\r\n\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        CHECK(extract_body(resp).find("\"nodes\"") != dstd::String::npos);
-    }
+    get_has(port, "/api/viz/proctree", "\"nodes\"");
 
     // -- GET /api/viz/calltree returns a merged flamegraph tree --
-    {
-        auto resp = http_request(
-            port,
-            "GET /api/viz/calltree?begin=0&end=999999999&summary=1"
-            " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        CHECK(extract_body(resp).find("\"children\"") != dstd::String::npos);
-    }
+    get_has(port, "/api/viz/calltree?begin=0&end=999999999&summary=1",
+            "\"children\"");
 
     // -- GET /api/viz/histogram returns a duration distribution --
-    {
-        auto resp = http_request(
-            port,
-            "GET /api/viz/histogram?begin=0&end=999999999&summary=1"
-            " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        CHECK(extract_body(resp).find("\"buckets\"") != dstd::String::npos);
-    }
+    get_has(port, "/api/viz/histogram?begin=0&end=999999999&summary=1",
+            "\"buckets\"");
 
     // -- GET /api/viz/layers returns name->category + file counts --
-    {
-        auto resp =
-            http_request(port,
-                         "GET /api/viz/layers HTTP/1.1\r\n"
-                         "Host: localhost\r\nConnection: close\r\n\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        auto body = extract_body(resp);
-        CHECK(body.find("\"layers\"") != dstd::String::npos);
-        CHECK(body.find("\"total_files\"") != dstd::String::npos);
-        CHECK(body.find("\"io_files\"") != dstd::String::npos);
-    }
+    get_has(port, "/api/viz/layers", "\"layers\"", "\"total_files\"",
+            "\"io_files\"");
 
     // -- GET / serves the embedded viewer page --
-    {
-        auto resp =
-            http_request(port,
-                         "GET / HTTP/1.1\r\n"
-                         "Host: localhost\r\nConnection: close\r\n\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        CHECK(resp.find("text/html") != dstd::String::npos);
-    }
+    check_has(checked_response(port, "GET", "/"), "text/html");
 
     // -- responses carry an open CORS header (for the webview client) --
-    {
-        auto resp =
-            http_request(port,
-                         "GET /api/viz/layers HTTP/1.1\r\n"
-                         "Host: localhost\r\nConnection: close\r\n\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(resp.find("Access-Control-Allow-Origin: *") !=
-              dstd::String::npos);
-    }
+    check_has(checked_response(port, "GET", "/api/viz/layers"),
+              "Access-Control-Allow-Origin: *");
 
     // -- CORS preflight is answered (browsers omit Authorization from it) --
-    {
-        auto resp = http_request(port,
-                                 "OPTIONS /api/info HTTP/1.1\r\n"
-                                 "Host: localhost\r\n"
-                                 "Origin: vscode-webview://x\r\n"
-                                 "Access-Control-Request-Method: GET\r\n"
-                                 "Connection: close\r\n\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 204);
-        CHECK(resp.find("Access-Control-Allow-Methods") != dstd::String::npos);
-        CHECK(resp.find("Access-Control-Allow-Headers") != dstd::String::npos);
-    }
+    check_has(checked_response(port, "OPTIONS", "/api/info", 204,
+                               "Origin: vscode-webview://x\r\n"
+                               "Access-Control-Request-Method: GET\r\n"),
+              "Access-Control-Allow-Methods", "Access-Control-Allow-Headers");
 
     // -- /viz/density honors `limit` (it used to overshoot by whole batches) --
     {
-        auto resp =
-            http_request(port,
-                         "GET /api/viz/density?begin=0&end="
-                         "999999999&summary=1&width=8192&limit=3 HTTP/1.1\r\n"
-                         "Host: localhost\r\nConnection: close\r\n\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        auto body = extract_body(resp);
-        CHECK(body.find("\"limit\":3") != dstd::String::npos);
+        auto body = get_has(
+            port,
+            "/api/viz/density?begin=0&end=999999999&summary=1&width=8192"
+            "&limit=3",
+            "\"limit\":3");
         // Only events carry "ph"; density blocks do not. This fixture's events
         // all fold, so the bound holds trivially here - it guards traces whose
         // events outlive the fold cutoff.
@@ -796,42 +683,21 @@ TEST_CASE("DFTracer Server - start and respond to endpoints") {
     }
 
     // -- GET unknown path returns 404 --
-    {
-        auto resp = http_request(port,
-                                 "GET /nonexistent HTTP/1.1\r\n"
-                                 "Host: localhost\r\n"
-                                 "Connection: close\r\n"
-                                 "\r\n");
-
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 404);
-    }
+    get_body(port, "/nonexistent", 404);
 }
 
 TEST_CASE("DFTracer Server - graceful shutdown via SIGTERM") {
-    auto binary = find_server_binary();
-    if (binary.empty()) {
-        MESSAGE("dftracer_server binary not found, skipping.");
-        return;
-    }
-    if (!can_bind_local_tcp_socket()) {
-        MESSAGE("local TCP bind is unavailable in this environment, skipping.");
-        return;
-    }
+    ServerFixture fx(100);
+    if (!fx.ready()) return;
 
-    dftu_utils_test::TestEnvironment env(100);
-    REQUIRE(env.is_valid());
-
-    auto file = create_pfw_gz(env, 50, 1);
+    auto file = dftu_utils_test::create_pfw_gz(fx.env, 50, 1);
     REQUIRE(!file.empty());
 
-    int port = pick_port();
-    ServerProcess server;
-    REQUIRE(server.start(binary, env.dir(), port));
+    int port = fx.start(false);
 
     CHECK(port_is_listening(port));
 
-    ::kill(server.pid, SIGTERM);
+    ::kill(fx.server.pid, SIGTERM);
 
     int status = 0;
     bool exited = false;
@@ -839,9 +705,9 @@ TEST_CASE("DFTracer Server - graceful shutdown via SIGTERM") {
     // async runtime + index store) can be CPU-starved when the full suite runs
     // many process-spawning tests unbounded-parallel.
     for (int i = 0; i < 600; ++i) {
-        if (::waitpid(server.pid, &status, WNOHANG) > 0) {
+        if (::waitpid(fx.server.pid, &status, WNOHANG) > 0) {
             exited = true;
-            server.pid = -1;
+            fx.server.pid = -1;
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -859,157 +725,61 @@ TEST_CASE("DFTracer Server - graceful shutdown via SIGTERM") {
 // Inter-run gaps must break at exact app-span boundaries even when far smaller
 // than the old 2%-of-span threshold that used to drop them.
 TEST_CASE("DFTracer Server - multi-run break detection") {
-    auto binary = find_server_binary();
-    if (binary.empty()) {
-        MESSAGE("dftracer_server binary not found, skipping.");
-        return;
-    }
-    if (!can_bind_local_tcp_socket()) {
-        MESSAGE("local TCP bind is unavailable in this environment, skipping.");
-        return;
-    }
-
-    dftu_utils_test::TestEnvironment env(1);
-    REQUIRE(env.is_valid());
+    ServerFixture fx(1);
+    if (!fx.ready()) return;
     // 3 runs of 1s, 10ms idle between: gap is ~0.33% of the span (under old
     // 2%).
-    auto raw = env.create_dft_multirun_gzip_file(3, 1000000, 10000);
-    REQUIRE(!raw.empty());
-    dstd::String pfw = env.dir() + "/multirun.pfw.gz";
-    REQUIRE(dstd::fs::rename(raw, pfw).has_value());
+    fx.install_multirun("multirun.pfw.gz", 3);
 
-    int port = pick_port();
-    ServerProcess server;
-    REQUIRE(server.start(binary, env.dir(), port));
-    REQUIRE(wait_for_http(port));
-
-    auto resp = http_request(port,
-                             "GET /api/viz/breaks HTTP/1.1\r\n"
-                             "Host: localhost\r\nConnection: close\r\n\r\n");
-    REQUIRE(!resp.empty());
-    CHECK(extract_status_code(resp) == 200);
-
-    auto body = extract_body(resp);
-    CHECK(body.find("\"multi_run\":true") != dstd::String::npos);
     // Two gaps, normalized to the global min timestamp.
-    CHECK(body.find("\"begin\":1000000,\"end\":1010000") != dstd::String::npos);
-    CHECK(body.find("\"begin\":2010000,\"end\":2020000") != dstd::String::npos);
+    check_has(fx.serve_get("/api/viz/breaks"), "\"multi_run\":true",
+              "\"begin\":1000000,\"end\":1010000",
+              "\"begin\":2010000,\"end\":2020000");
 }
 
 // A changed source under an existing index must be re-indexed on startup, not
 // served stale. The extra run (extra gap) after the change proves the rebuild.
 TEST_CASE("DFTracer Server - rebuilds stale index on changed source") {
-    auto binary = find_server_binary();
-    if (binary.empty()) {
-        MESSAGE("dftracer_server binary not found, skipping.");
-        return;
-    }
-    if (!can_bind_local_tcp_socket()) {
-        MESSAGE("local TCP bind is unavailable in this environment, skipping.");
-        return;
-    }
-
-    dftu_utils_test::TestEnvironment env(1);
-    REQUIRE(env.is_valid());
-    dstd::String pfw = env.dir() + "/mr.pfw.gz";
-
-    auto v1 = env.create_dft_multirun_gzip_file(2, 1000000, 10000);
-    REQUIRE(!v1.empty());
-    REQUIRE(dstd::fs::rename(v1, pfw).has_value());
+    ServerFixture fx(1);
+    if (!fx.ready()) return;
+    fx.install_multirun("mr.pfw.gz", 2);
     {
-        int port = pick_port();
-        ServerProcess server;
-        REQUIRE(server.start(binary, env.dir(), port));
-        REQUIRE(wait_for_http(port));
-        auto body = extract_body(
-            http_request(port,
-                         "GET /api/viz/breaks HTTP/1.1\r\n"
-                         "Host: localhost\r\nConnection: close\r\n\r\n"));
-        CHECK(body.find("\"begin\":1000000,\"end\":1010000") !=
-              dstd::String::npos);
-        CHECK(body.find("\"begin\":2010000") == dstd::String::npos);
+        auto body = fx.serve_get("/api/viz/breaks");
+        check_has(body, "\"begin\":1000000,\"end\":1010000");
+        check_lacks(body, "\"begin\":2010000");
     }
 
     // Third run added; the on-disk index is now stale.
-    auto v2 = env.create_dft_multirun_gzip_file(3, 1000000, 10000);
-    REQUIRE(!v2.empty());
-    dstd::fs::remove(pfw).discard();
-    REQUIRE(dstd::fs::rename(v2, pfw).has_value());
-    {
-        int port = pick_port();
-        ServerProcess server;
-        REQUIRE(server.start(binary, env.dir(), port));
-        REQUIRE(wait_for_http(port));
-        auto body = extract_body(
-            http_request(port,
-                         "GET /api/viz/breaks HTTP/1.1\r\n"
-                         "Host: localhost\r\nConnection: close\r\n\r\n"));
-        CHECK(body.find("\"begin\":1000000,\"end\":1010000") !=
-              dstd::String::npos);
-        CHECK(body.find("\"begin\":2010000,\"end\":2020000") !=
-              dstd::String::npos);
-    }
+    fx.install_multirun("mr.pfw.gz", 3);
+    check_has(fx.serve_get("/api/viz/breaks"),
+              "\"begin\":1000000,\"end\":1010000",
+              "\"begin\":2010000,\"end\":2020000");
 }
 
 // /viz/density folds real ph=2 counter events into a counter_series section
 // alongside the ph=1 density blocks - both from one scan. group_by forces the
 // live path (the summary path carries no counters) without filtering ph=2.
 TEST_CASE("DFTracer Server - density surfaces ph=2 counters as blocks") {
-    auto binary = find_server_binary();
-    if (binary.empty()) {
-        MESSAGE("dftracer_server binary not found, skipping.");
-        return;
-    }
-    if (!can_bind_local_tcp_socket()) {
-        MESSAGE("local TCP bind is unavailable in this environment, skipping.");
-        return;
+    ServerFixture fx(1);
+    if (!fx.ready()) return;
+    {
+        GzTrace trace(fx.env.dir() + "/ctr.pfw.gz");
+        trace.add_reads(10, 1000, 1000);
+        // Counter events: cpu utilization with two numeric args -> two series.
+        for (int i = 0; i < 5; ++i)
+            trace.add(dstd::fmt<
+                      "{\"name\":\"cpu\",\"cat\":\"sys\",\"pid\":0,\"tid\":0,"
+                      "\"ts\":{},\"ph\":2,\"args\":{\"user_pct\":{},"
+                      "\"idle_pct\":{}}}\n">(1000 + i * 2000, 40 + i, 60 - i));
     }
 
-    dftu_utils_test::TestEnvironment env(1);
-    REQUIRE(env.is_valid());
-    dstd::String path = env.dir() + "/ctr.pfw.gz";
-    gzFile f = gzopen(path.c_str(), "wb");
-    REQUIRE(f != nullptr);
-    gzputs(f, "[\n");
-    for (int i = 0; i < 10; ++i) {
-        dstd::String ev =
-            "{\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,\"tid\":1,\"ts\":" +
-            dstd::to_string(1000 + i * 1000) +
-            ",\"dur\":10,\"ph\":1,\"args\":{}}\n";
-        gzputs(f, ev.c_str());
-    }
-    // Counter events: cpu utilization with two numeric args -> two series.
-    for (int i = 0; i < 5; ++i) {
-        dstd::String ev =
-            "{\"name\":\"cpu\",\"cat\":\"sys\",\"pid\":0,\"tid\":0,\"ts\":" +
-            dstd::to_string(1000 + i * 2000) +
-            ",\"ph\":2,\"args\":{"
-            "\"user_pct\":" +
-            dstd::to_string(40 + i) +
-            ",\"idle_pct\":" + dstd::to_string(60 - i) + "}}\n";
-        gzputs(f, ev.c_str());
-    }
-    gzputs(f, "]\n");
-    gzclose(f);
+    int port = fx.start();
 
-    int port = pick_port();
-    ServerProcess server;
-    REQUIRE(server.start(binary, env.dir(), port));
-    REQUIRE(wait_for_http(port));
-
-    auto resp = http_request(
-        port,
-        "GET /api/viz/density?begin=0&end=100000&summary=1&group_by=name"
-        " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    REQUIRE(!resp.empty());
-    CHECK(extract_status_code(resp) == 200);
-    auto body = extract_body(resp);
     // ph=2 counters are aggregated into ordinary density blocks: one series
     // per (name.arg), flagged counter with the mean reading as value.
-    CHECK(body.find("\"cpu.user_pct\"") != dstd::String::npos);
-    CHECK(body.find("\"cpu.idle_pct\"") != dstd::String::npos);
-    CHECK(body.find("\"counter\":true") != dstd::String::npos);
-    CHECK(body.find("\"value\":") != dstd::String::npos);
+    get_has(port, "/api/viz/density?begin=0&end=100000&summary=1&group_by=name",
+            "\"cpu.user_pct\"", "\"cpu.idle_pct\"", "\"counter\":true",
+            "\"value\":");
 }
 
 // Events without a clock (ts 0, such as CUDA activity) must not pull the
@@ -1017,82 +787,34 @@ TEST_CASE("DFTracer Server - density surfaces ph=2 counters as blocks") {
 // on their own route.
 TEST_CASE(
     "DFTracer Server - events with ts 0 keep the timeline and are listed") {
-    auto binary = find_server_binary();
-    if (binary.empty()) {
-        MESSAGE("dftracer_server binary not found, skipping.");
-        return;
-    }
-    if (!can_bind_local_tcp_socket()) {
-        MESSAGE("local TCP bind is unavailable in this environment, skipping.");
-        return;
+    ServerFixture fx(1);
+    if (!fx.ready()) return;
+    {
+        GzTrace trace(fx.env.dir() + "/untimed.pfw.gz");
+        trace.add_reads(10, 5000, 1000);
+        for (int i = 0; i < 3; ++i)
+            trace.add(trace_event("cudaLaunchKernel", "CUDA", 1, 2, 0, 7, 1));
+        trace.add(trace_event("kernel", "CUDA_KERNEL", 1, 2, 0, 9, 3));
     }
 
-    dftu_utils_test::TestEnvironment env(1);
-    REQUIRE(env.is_valid());
-    dstd::String path = env.dir() + "/untimed.pfw.gz";
-    gzFile f = gzopen(path.c_str(), "wb");
-    REQUIRE(f != nullptr);
-    gzputs(f, "[\n");
-    for (int i = 0; i < 10; ++i) {
-        dstd::String ev =
-            "{\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,\"tid\":1,\"ts\":" +
-            dstd::to_string(5000 + i * 1000) +
-            ",\"dur\":10,\"ph\":1,\"args\":{}}\n";
-        gzputs(f, ev.c_str());
-    }
-    for (int i = 0; i < 3; ++i)
-        gzputs(f,
-               "{\"name\":\"cudaLaunchKernel\",\"cat\":\"CUDA\",\"pid\":1,"
-               "\"tid\":2,\"ts\":0,\"dur\":7,\"ph\":1,\"args\":{}}\n");
-    gzputs(f,
-           "{\"name\":\"kernel\",\"cat\":\"CUDA_KERNEL\",\"pid\":1,"
-           "\"tid\":2,\"ts\":0,\"dur\":9,\"ph\":3,\"args\":{}}\n");
-    gzputs(f, "]\n");
-    gzclose(f);
+    int port = fx.start();
 
-    int port = pick_port();
-    ServerProcess server;
-    REQUIRE(server.start(binary, env.dir(), port));
-    REQUIRE(wait_for_http(port));
-
-    auto get = [&](dstd::String target) {
-        auto resp = http_request(port, "GET " + target +
-                                           " HTTP/1.1\r\nHost: localhost\r\n"
-                                           "Connection: close\r\n\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        return extract_body(resp);
-    };
-    CHECK(get("/api/info").find("\"min_timestamp_us\":5000") !=
-          dstd::String::npos);
-    auto all = get("/api/viz/untimed");
-    CHECK(all.find("\"count\":4") != dstd::String::npos);
-    CHECK(all.find("cudaLaunchKernel") != dstd::String::npos);
-    CHECK(all.find("\"ph\":3") != dstd::String::npos);
-    CHECK(all.find("\"read\"") == dstd::String::npos);
+    get_has(port, "/api/info", "\"min_timestamp_us\":5000");
+    auto all = get_has(port, "/api/viz/untimed", "\"count\":4",
+                       "cudaLaunchKernel", "\"ph\":3");
+    check_lacks(all, "\"read\"");
     // Longest first: the aggregated kernel (dur 9) leads, so page 2 holds
     // only the dur 7 events.
-    auto page = get("/api/viz/untimed?limit=2&offset=2");
-    CHECK(page.find("\"offset\":2") != dstd::String::npos);
-    CHECK(page.find("\"dur\":7") != dstd::String::npos);
-    CHECK(page.find("\"dur\":9") == dstd::String::npos);
-    CHECK(get("/api/viz/untimed?duql=cat%20%3D%3D%20%22POSIX%22")
-              .find("\"count\":0") != dstd::String::npos);
+    auto page = get_has(port, "/api/viz/untimed?limit=2&offset=2",
+                        "\"offset\":2", "\"dur\":7");
+    check_lacks(page, "\"dur\":9");
+    get_has(port, "/api/viz/untimed?duql=cat%20%3D%3D%20%22POSIX%22",
+            "\"count\":0");
 }
 
 // A page of many untimed records is cut from the sorted stream: count stays
 // exact, each page holds its own rows in dur order, and a repeat is identical.
 TEST_CASE("DFTracer Server - untimed pages of many records") {
-    auto binary = find_server_binary();
-    if (binary.empty()) {
-        MESSAGE("dftracer_server binary not found, skipping.");
-        return;
-    }
-    if (!can_bind_local_tcp_socket()) {
-        MESSAGE("local TCP bind is unavailable in this environment, skipping.");
-        return;
-    }
-
     // 300 records stay in the cached text of every match. The other count is
     // the fewest whose rows, each at least NAME_BYTES long, pass its limit
     // (a sixteenth of the result cache), so each page is streamed and cached
@@ -1106,39 +828,17 @@ TEST_CASE("DFTracer Server - untimed pages of many records") {
         1;
     for (const int UNTIMED : {300, PAST_LIMIT}) {
         CAPTURE(UNTIMED);
-        dftu_utils_test::TestEnvironment env(1);
-        REQUIRE(env.is_valid());
-        dstd::String path = env.dir() + "/many_untimed.pfw.gz";
-        gzFile f = gzopen(path.c_str(), "wb");
-        REQUIRE(f != nullptr);
-        gzputs(f, "[\n");
-        gzputs(f,
-               "{\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,\"tid\":1,"
-               "\"ts\":5000,\"dur\":10,\"ph\":1,\"args\":{}}\n");
-        for (int i = 1; i <= UNTIMED; ++i) {
-            dstd::String ev = "{\"name\":\"" + name +
-                              "\",\"cat\":\"CUDA\",\"pid\":1,\"tid\":2,"
-                              "\"ts\":0,\"dur\":" +
-                              dstd::to_string(i) + ",\"ph\":1,\"args\":{}}\n";
-            gzputs(f, ev.c_str());
+        ServerFixture fx(1);
+        if (!fx.ready()) return;
+        {
+            GzTrace trace(fx.env.dir() + "/many_untimed.pfw.gz");
+            trace.add(trace_event("read", "POSIX", 1, 1, 5000, 10, 1));
+            for (int i = 1; i <= UNTIMED; ++i)
+                trace.add(trace_event(name, "CUDA", 1, 2, 0, i, 1));
         }
-        gzputs(f, "]\n");
-        gzclose(f);
 
-        int port = pick_port();
-        ServerProcess server;
-        REQUIRE(server.start(binary, env.dir(), port));
-        REQUIRE(wait_for_http(port));
+        int port = fx.start();
 
-        auto get = [&](dstd::String target) {
-            auto resp =
-                http_request(port, "GET " + target +
-                                       " HTTP/1.1\r\nHost: localhost\r\n"
-                                       "Connection: close\r\n\r\n");
-            REQUIRE(!resp.empty());
-            CHECK(extract_status_code(resp) == 200);
-            return extract_body(resp);
-        };
         const dstd::String count = "\"count\":" + dstd::to_string(UNTIMED);
         auto dur = [](int d) { return "\"dur\":" + dstd::to_string(d) + ","; };
 
@@ -1151,7 +851,7 @@ TEST_CASE("DFTracer Server - untimed pages of many records") {
             const auto url =
                 "/api/viz/untimed?offset=" + dstd::to_string(offset) +
                 "&limit=" + dstd::to_string(limit);
-            const auto page = get(url);
+            const auto page = get_body(port, url);
             CHECK(page.find(count) != dstd::String::npos);
             CHECK(page.find("\"offset\":" + dstd::to_string(offset)) !=
                   dstd::String::npos);
@@ -1168,10 +868,8 @@ TEST_CASE("DFTracer Server - untimed pages of many records") {
                  p = page.find("\"name\"", p + 1))
                 ++objects;
             CHECK(objects == static_cast<std::size_t>(rows));
-            CHECK(page.find(",,") == dstd::String::npos);
-            CHECK(page.find("[,") == dstd::String::npos);
-            CHECK(page.find(",]") == dstd::String::npos);
-            CHECK(get(url) == page);
+            check_lacks(page, ",,", "[,", ",]");
+            CHECK(get_body(port, url) == page);
         }
     }
 }
@@ -1179,67 +877,26 @@ TEST_CASE("DFTracer Server - untimed pages of many records") {
 // The viz summary is cached to disk so a restart skips the full rescan, and the
 // cache must invalidate when the source changes rather than serve stale data.
 TEST_CASE("DFTracer Server - viz summary cache persists and invalidates") {
-    auto binary = find_server_binary();
-    if (binary.empty()) {
-        MESSAGE("dftracer_server binary not found, skipping.");
-        return;
-    }
-    if (!can_bind_local_tcp_socket()) {
-        MESSAGE("local TCP bind is unavailable in this environment, skipping.");
-        return;
-    }
-
-    dftu_utils_test::TestEnvironment env(1);
-    REQUIRE(env.is_valid());
-    dstd::String pfw = env.dir() + "/mr.pfw.gz";
-    const dstd::String breaks_req =
-        "GET /api/viz/breaks HTTP/1.1\r\n"
-        "Host: localhost\r\nConnection: close\r\n\r\n";
-
-    auto v1 = env.create_dft_multirun_gzip_file(2, 1000000, 10000);
-    REQUIRE(!v1.empty());
-    REQUIRE(dstd::fs::rename(v1, pfw).has_value());
+    ServerFixture fx(1);
+    if (!fx.ready()) return;
+    fx.install_multirun("mr.pfw.gz", 2);
 
     // First run builds the summary (a /viz request) and stores it in the
     // folder's index store. That a restart serves it without a rebuild is
     // proven in tests/domains/server/test_viz_store_cache.cpp.
-    {
-        int port = pick_port();
-        ServerProcess server;
-        REQUIRE(server.start(binary, env.dir(), port));
-        REQUIRE(wait_for_http(port));
-        auto body = extract_body(http_request(port, breaks_req));
-        CHECK(body.find("\"begin\":1000000,\"end\":1010000") !=
-              dstd::String::npos);
-    }
-    CHECK_FALSE(dstd::fs::exists(env.dir() + "/.dftviz_summary").value());
+    check_has(fx.serve_get("/api/viz/breaks"),
+              "\"begin\":1000000,\"end\":1010000");
+    CHECK_FALSE(dstd::fs::exists(fx.env.dir() + "/.dftviz_summary").value());
 
     // Second run reads the stored summary; the result is unchanged.
-    {
-        int port = pick_port();
-        ServerProcess server;
-        REQUIRE(server.start(binary, env.dir(), port));
-        REQUIRE(wait_for_http(port));
-        auto body = extract_body(http_request(port, breaks_req));
-        CHECK(body.find("\"begin\":1000000,\"end\":1010000") !=
-              dstd::String::npos);
-        CHECK(body.find("\"begin\":2010000") == dstd::String::npos);
-    }
+    auto body = fx.serve_get("/api/viz/breaks");
+    check_has(body, "\"begin\":1000000,\"end\":1010000");
+    check_lacks(body, "\"begin\":2010000");
 
     // A changed source invalidates the cache: the new run's gap must appear.
-    auto v2 = env.create_dft_multirun_gzip_file(3, 1000000, 10000);
-    REQUIRE(!v2.empty());
-    dstd::fs::remove(pfw).discard();
-    REQUIRE(dstd::fs::rename(v2, pfw).has_value());
-    {
-        int port = pick_port();
-        ServerProcess server;
-        REQUIRE(server.start(binary, env.dir(), port));
-        REQUIRE(wait_for_http(port));
-        auto body = extract_body(http_request(port, breaks_req));
-        CHECK(body.find("\"begin\":2010000,\"end\":2020000") !=
-              dstd::String::npos);
-    }
+    fx.install_multirun("mr.pfw.gz", 3);
+    check_has(fx.serve_get("/api/viz/breaks"),
+              "\"begin\":2010000,\"end\":2020000");
 }
 
 // The calltree endpoint builds its tree with streaming per-file workers merged
@@ -1247,25 +904,12 @@ TEST_CASE("DFTracer Server - viz summary cache persists and invalidates") {
 // the merge, and the grouped P-node dedup. Grouped and flat trees must report
 // the same totals.
 TEST_CASE("DFTracer Server - calltree endpoint") {
-    auto binary = find_server_binary();
-    if (binary.empty()) {
-        MESSAGE("dftracer_server binary not found, skipping.");
-        return;
-    }
-    if (!can_bind_local_tcp_socket()) {
-        MESSAGE("local TCP bind is unavailable in this environment, skipping.");
-        return;
-    }
+    ServerFixture fx(1);
+    if (!fx.ready()) return;
+    REQUIRE(!dftu_utils_test::create_pfw_gz(fx.env, 40, 1).empty());
+    REQUIRE(!dftu_utils_test::create_pfw_gz(fx.env, 30, 2).empty());
 
-    dftu_utils_test::TestEnvironment env(1);
-    REQUIRE(env.is_valid());
-    REQUIRE(!create_pfw_gz(env, 40, 1).empty());
-    REQUIRE(!create_pfw_gz(env, 30, 2).empty());
-
-    int port = pick_port();
-    ServerProcess server;
-    REQUIRE(server.start(binary, env.dir(), port));
-    REQUIRE(wait_for_http(port));
+    int port = fx.start();
 
     // Root fields come right after `"tree":{` in serialization order.
     auto root_field = [](dstd::String body, dstd::String key) -> double {
@@ -1277,18 +921,9 @@ TEST_CASE("DFTracer Server - calltree endpoint") {
                            nullptr);
     };
 
-    auto flat = http_request(port,
-                             "GET /api/viz/calltree?begin=0&end=999999999"
-                             " HTTP/1.1\r\n"
-                             "Host: localhost\r\n"
-                             "X-Request-Id: e2e-calltree\r\n"
-                             "Connection: close\r\n"
-                             "\r\n");
-    REQUIRE(!flat.empty());
-    CHECK(extract_status_code(flat) == 200);
-    auto fbody = extract_body(flat);
-    CHECK(fbody.find("\"truncated\":false") != dstd::String::npos);
-    CHECK(fbody.find("\"name\":\"all\"") != dstd::String::npos);
+    auto fbody = get_body(port, "/api/viz/calltree?begin=0&end=999999999", 200,
+                          "X-Request-Id: e2e-calltree\r\n");
+    check_has(fbody, "\"truncated\":false", "\"name\":\"all\"");
     double f_total = root_field(fbody, "total");
     double f_count = root_field(fbody, "count");
     CHECK(f_total > 0);
@@ -1297,183 +932,83 @@ TEST_CASE("DFTracer Server - calltree endpoint") {
     // group=<field> roots the tree by an arbitrary key over the raw events
     // (not just pid); the synthetic node is named by that value. Grouping only
     // reparents subtrees, so the root total and frame count are unchanged.
-    auto grouped =
-        http_request(port,
-                     "GET /api/viz/calltree?begin=0&end=999999999&group=pid"
-                     " HTTP/1.1\r\n"
-                     "Host: localhost\r\n"
-                     "Connection: close\r\n"
-                     "\r\n");
-    REQUIRE(!grouped.empty());
-    CHECK(extract_status_code(grouped) == 200);
-    auto gbody = extract_body(grouped);
     // A process node named by its pid value (the generator uses pid 1000+i).
-    CHECK(gbody.find("\"name\":\"100") != dstd::String::npos);
+    auto gbody =
+        get_has(port, "/api/viz/calltree?begin=0&end=999999999&group=pid",
+                "\"name\":\"100");
     CHECK(root_field(gbody, "total") == doctest::Approx(f_total));
     CHECK(root_field(gbody, "count") == doctest::Approx(f_count));
 
     // group by a non-pid field (cat) also roots the tree - proving the general
     // key, not a hardcoded by-process path.
-    auto by_cat =
-        http_request(port,
-                     "GET /api/viz/calltree?begin=0&end=999999999&group=cat"
-                     " HTTP/1.1\r\n"
-                     "Host: localhost\r\n"
-                     "Connection: close\r\n"
-                     "\r\n");
-    REQUIRE(!by_cat.empty());
-    CHECK(extract_status_code(by_cat) == 200);
-    auto cbody = extract_body(by_cat);
+    auto cbody =
+        get_body(port, "/api/viz/calltree?begin=0&end=999999999&group=cat");
     CHECK(root_field(cbody, "total") == doctest::Approx(f_total));
 
     // -- POST /api/cancel: unknown id is a no-op, route is wired --
-    auto cancel = http_request(port,
-                               "POST /api/cancel?id=nope HTTP/1.1\r\n"
-                               "Host: localhost\r\n"
-                               "Connection: close\r\n"
-                               "\r\n");
-    REQUIRE(!cancel.empty());
-    CHECK(extract_status_code(cancel) == 200);
-    CHECK(extract_body(cancel).find("\"cancelled\":false") !=
-          dstd::String::npos);
+    check_has(
+        extract_body(checked_response(port, "POST", "/api/cancel?id=nope")),
+        "\"cancelled\":false");
 
     // -- GET /api/viz/columns lists groupable columns (incl. args keys) --
     {
-        auto resp = http_request(port,
-                                 "GET /api/viz/columns HTTP/1.1\r\n"
-                                 "Host: localhost\r\n"
-                                 "Connection: close\r\n"
-                                 "\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        auto body = extract_body(resp);
-        CHECK(body.find("\"columns\"") != dstd::String::npos);
-        CHECK(body.find("\"ready\":true") != dstd::String::npos);
-        // The test events carry cat/name and an args.ret key.
-        CHECK(body.find("\"cat\"") != dstd::String::npos);
-        CHECK(body.find("\"ret\"") != dstd::String::npos);
+        // The test events carry cat/name and an args.ret key. The response
+        // also carries a per-column type map (View::column_info()).
+        auto body =
+            get_has(port, "/api/viz/columns", "\"columns\"", "\"ready\":true",
+                    "\"cat\"", "\"ret\"", "\"types\"");
         // Lane-level / bookkeeping fields are not offered as columns.
-        CHECK(body.find("\"pid\"") == dstd::String::npos);
-        // The response also carries a per-column type map
-        // (View::column_info()).
-        CHECK(body.find("\"types\"") != dstd::String::npos);
+        check_lacks(body, "\"pid\"");
     }
 
     // -- GET /api/viz/density with group_by --
-    {
-        // summary=64 forces sub-pixel folding so density blocks exist.
-        auto resp =
-            http_request(port,
-                         "GET /api/viz/density?begin=0&end=999999999&summary=64"
-                         "&group_by=cat HTTP/1.1\r\n"
-                         "Host: localhost\r\n"
-                         "Connection: close\r\n"
-                         "\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        auto body = extract_body(resp);
-        CHECK(body.find("\"density\"") != dstd::String::npos);
-        // Every test event has a cat, so grouped blocks echo it.
-        CHECK(body.find("\"group\":\"") != dstd::String::npos);
-    }
-    {
-        // A column no event has: still 200, blocks just carry no group (the
-        // client renders them under "(none)").
-        auto resp =
-            http_request(port,
-                         "GET /api/viz/density?begin=0&end=999999999&summary=64"
-                         "&group_by=no_such_column HTTP/1.1\r\n"
-                         "Host: localhost\r\n"
-                         "Connection: close\r\n"
-                         "\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        auto body = extract_body(resp);
-        CHECK(body.find("\"density\"") != dstd::String::npos);
-        CHECK(body.find("\"group\":\"") == dstd::String::npos);
-    }
-    {
-        // Malformed column names are rejected.
-        auto resp =
-            http_request(port,
-                         "GET /api/viz/density?begin=0&end=999999999&summary=64"
-                         "&group_by=bad%20name! HTTP/1.1\r\n"
-                         "Host: localhost\r\n"
-                         "Connection: close\r\n"
-                         "\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 400);
-    }
+    // summary=64 forces sub-pixel folding so density blocks exist. Every test
+    // event has a cat, so grouped blocks echo it.
+    get_has(port,
+            "/api/viz/density?begin=0&end=999999999&summary=64&group_by=cat",
+            "\"density\"", "\"group\":\"");
+
+    // A column no event has: still 200, blocks just carry no group (the
+    // client renders them under "(none)").
+    auto none = get_has(
+        port,
+        "/api/viz/"
+        "density?begin=0&end=999999999&summary=64&group_by=no_such_column",
+        "\"density\"");
+    check_lacks(none, "\"group\":\"");
+
+    // Malformed column names are rejected.
+    get_body(port,
+             "/api/viz/density?begin=0&end=999999999&summary=64"
+             "&group_by=bad%20name!",
+             400);
 }
 
 // A trace declaring time_metric=NS must be presented in microseconds by the
 // viz/info APIs (native ns values divided by 1000), not the raw ns magnitudes.
 TEST_CASE("DFTracer Server - CM time_metric scales viz to microseconds") {
-    auto binary = find_server_binary();
-    if (binary.empty()) {
-        MESSAGE("dftracer_server binary not found, skipping.");
-        return;
-    }
-    if (!can_bind_local_tcp_socket()) {
-        MESSAGE("local TCP bind is unavailable in this environment, skipping.");
-        return;
-    }
-
-    dftu_utils_test::TestEnvironment env(1);
-    REQUIRE(env.is_valid());
-    auto ns_file = create_ns_pfw_gz(env.dir());
+    ServerFixture fx(1);
+    if (!fx.ready()) return;
+    auto ns_file = create_ns_pfw_gz(fx.env.dir());
     REQUIRE(!ns_file.empty());
 
-    int port = pick_port();
-    ServerProcess server;
-    REQUIRE(server.start(binary, env.dir(), port));
+    int port = fx.start(false);
 
     // /info bounds are microseconds (5000100..5020000), not native ns.
-    {
-        auto resp = http_request(port,
-                                 "GET /api/info HTTP/1.1\r\n"
-                                 "Host: localhost\r\n"
-                                 "Connection: close\r\n"
-                                 "\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        auto body = extract_body(resp);
-        CHECK(body.find("\"min_timestamp_us\":5000100") != dstd::String::npos);
-        // Max is max(ts+dur): event 199 ends at 5020150000 ns => 5020150 us.
-        CHECK(body.find("\"max_timestamp_us\":5020150") != dstd::String::npos);
-        // The unscaled native magnitude must not leak through.
-        CHECK(body.find("5000100000") == dstd::String::npos);
-    }
+    // Max is max(ts+dur): event 199 ends at 5020150000 ns => 5020150 us.
+    auto info = get_has(port, "/api/info", "\"min_timestamp_us\":5000100",
+                        "\"max_timestamp_us\":5020150");
+    // The unscaled native magnitude must not leak through.
+    check_lacks(info, "5000100000");
 
     // /viz/events durations are microseconds (50..250), not native ns.
-    {
-        auto resp = http_request(
-            port,
-            "GET /api/viz/events?begin=0&end=25000&summary=1 HTTP/1.1\r\n"
-            "Host: localhost\r\n"
-            "Connection: close\r\n"
-            "\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        auto body = extract_body(resp);
-        CHECK(body.find("\"dur\":250,") != dstd::String::npos);
-        CHECK(body.find("\"dur\":250000") == dstd::String::npos);
-        CHECK(body.find("\"global_min_timestamp_us\":5000100") !=
-              dstd::String::npos);
-    }
+    auto events =
+        get_has(port, "/api/viz/events?begin=0&end=25000&summary=1",
+                "\"dur\":250,", "\"global_min_timestamp_us\":5000100");
+    check_lacks(events, "\"dur\":250000");
 
     // /viz/stats aggregates durations in microseconds.
-    {
-        auto resp =
-            http_request(port,
-                         "GET /api/viz/stats?begin=0&end=25000 HTTP/1.1\r\n"
-                         "Host: localhost\r\n"
-                         "Connection: close\r\n"
-                         "\r\n");
-        REQUIRE(!resp.empty());
-        CHECK(extract_status_code(resp) == 200);
-        auto body = extract_body(resp);
-        CHECK(body.find("\"max\":250") != dstd::String::npos);
-        CHECK(body.find("\"max\":250000") == dstd::String::npos);
-    }
+    auto stats =
+        get_has(port, "/api/viz/stats?begin=0&end=25000", "\"max\":250");
+    check_lacks(stats, "\"max\":250000");
 }

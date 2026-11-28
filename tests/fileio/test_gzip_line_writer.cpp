@@ -22,6 +22,7 @@
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dirent.h>
 #include <doctest/doctest.h>
+#include <fileio/gunzip.h>
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_runtime.h>
@@ -37,19 +38,50 @@
 #include <thread>
 
 using namespace dftracer::utils;
+using dftu_fileio_test::gunzip_all;
 using namespace dftracer::utils::fileio;
 
 namespace {
 
-dstd::String gunzip_all(dstd::CStringView path) {
-    gzFile g = gzopen(path.c_str(), "rb");
-    REQUIRE(g != nullptr);
-    dstd::String out;
-    char b[65536];
-    int n;
-    while ((n = gzread(g, b, sizeof(b))) > 0) out.append(b, n);
-    gzclose(g);
-    return out;
+dstd::Vector<GzipLineWriter::Producer> make_producers(GzipLineWriter& writer,
+                                                      std::size_t count) {
+    dstd::Vector<GzipLineWriter::Producer> producers;
+    for (std::size_t p = 0; p < count; ++p) {
+        auto pr = writer.producer();
+        REQUIRE(pr.has_value());
+        producers.push_back(std::move(*pr));
+    }
+    return producers;
+}
+
+void wait_until_held(const std::atomic<bool>& held) {
+    const auto deadline = dstd::steady_now() + std::chrono::seconds(10);
+    while (!held && dstd::steady_now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+/// Opens a writer on @p path, gives each of @p count producers to
+/// `body(index, producer)` on its own task, flushes nothing more than the body
+/// does, and closes the writer once every task ended.
+template <typename Body>
+coro::CoroTask<dstd::Result<WriteSummary>> run_producers(
+    coro::Scope& scope, dstd::String path, GzipWriterOptions options,
+    std::size_t count, Body body) {
+    auto wr =
+        co_await GzipLineWriter::open(std::move(path), std::move(options));
+    REQUIRE(wr.has_value());
+    GzipLineWriter& w = *wr;
+    auto prods = make_producers(w, count);
+    coro::AsyncSemaphore done(count);
+    co_await done.acquire(count);
+    for (std::size_t p = 0; p < count; ++p) {
+        scope.spawn([&, p]() -> coro::CoroTask<void> {
+            co_await body(p, prods[p]);
+            done.release(1);
+        });
+    }
+    for (std::size_t p = 0; p < count; ++p) co_await done.acquire(1);
+    co_return co_await w.close();
 }
 
 // True while a file the writer made for `path` is on disk. The layout may name
@@ -825,38 +857,26 @@ TEST_CASE("GzipLineWriter - producers fill their own members") {
     for (std::size_t p = 0; p < PRODUCERS; ++p)
         for (std::size_t i = 0; i < PER; ++i) expect.insert(mk(p, i));
     dftu_utils_test::run_coro([&](coro::Scope& scope) -> coro::CoroTask<void> {
-        auto wr = co_await GzipLineWriter::open(dstd::String(path.str()),
-                                                std::move(o));
-        REQUIRE(wr.has_value());
-        GzipLineWriter& w = *wr;
-        dstd::Vector<GzipLineWriter::Producer> prods;
-        for (std::size_t p = 0; p < PRODUCERS; ++p) {
-            auto pr = w.producer();
-            REQUIRE(pr.has_value());
-            prods.push_back(std::move(*pr));
-        }
-        coro::AsyncSemaphore done(PRODUCERS);
-        co_await done.acquire(PRODUCERS);
-        for (std::size_t p = 0; p < PRODUCERS; ++p) {
-            scope.spawn([&, p]() -> coro::CoroTask<void> {
-                for (std::size_t i = 0; i < PER; ++i) {
-                    auto l = mk(p, i);
-                    if (p % 2 == 0) {
-                        REQUIRE(co_await prods[p].append(l));
-                    } else {
-                        REQUIRE(co_await prods[p].append_with(
-                            l.size(), [&](char* dst, std::size_t) {
-                                std::memcpy(dst, l.data(), l.size());
-                                return l.size();
-                            }));
-                    }
+        auto body =
+            [&](std::size_t p,
+                GzipLineWriter::Producer& producer) -> coro::CoroTask<void> {
+            for (std::size_t i = 0; i < PER; ++i) {
+                auto l = mk(p, i);
+                if (p % 2 == 0) {
+                    REQUIRE(co_await producer.append(l));
+                } else {
+                    REQUIRE(co_await producer.append_with(
+                        l.size(), [&](char* dst, std::size_t) {
+                            std::memcpy(dst, l.data(), l.size());
+                            return l.size();
+                        }));
                 }
-                REQUIRE(co_await prods[p].flush());
-                done.release(1);
-            });
-        }
-        for (std::size_t p = 0; p < PRODUCERS; ++p) co_await done.acquire(1);
-        REQUIRE(co_await w.close());
+            }
+            REQUIRE(co_await producer.flush());
+        };
+        auto closed = run_producers(scope, dstd::String(path.str()),
+                                    std::move(o), PRODUCERS, body);
+        REQUIRE(co_await closed);
     });
     const dstd::String text = gunzip_all(dstd::String(path.str()));
     dstd::MultiSet<dstd::String> got;
@@ -942,28 +962,16 @@ TEST_CASE("GzipLineWriter - producers stay within the memory budget") {
     const std::size_t memory_budget = o.memory_budget;
     WriteSummary sum;
     dftu_utils_test::run_coro([&](coro::Scope& scope) -> coro::CoroTask<void> {
-        auto wr = co_await GzipLineWriter::open(dstd::String(path.str()),
-                                                std::move(o));
-        REQUIRE(wr.has_value());
-        GzipLineWriter& w = *wr;
-        dstd::Vector<GzipLineWriter::Producer> prods;
-        for (std::size_t p = 0; p < PRODUCERS; ++p) {
-            auto pr = w.producer();
-            REQUIRE(pr.has_value());
-            prods.push_back(std::move(*pr));
-        }
-        coro::AsyncSemaphore done(PRODUCERS);
-        co_await done.acquire(PRODUCERS);
-        for (std::size_t p = 0; p < PRODUCERS; ++p) {
-            scope.spawn([&, p]() -> coro::CoroTask<void> {
-                for (std::size_t i = 0; i < PER; ++i)
-                    REQUIRE(co_await prods[p].append(line(p * PER + i, 40)));
-                REQUIRE(co_await prods[p].flush());
-                done.release(1);
-            });
-        }
-        for (std::size_t p = 0; p < PRODUCERS; ++p) co_await done.acquire(1);
-        auto s = co_await w.close();
+        auto body =
+            [&](std::size_t p,
+                GzipLineWriter::Producer& producer) -> coro::CoroTask<void> {
+            for (std::size_t i = 0; i < PER; ++i)
+                REQUIRE(co_await producer.append(line(p * PER + i, 40)));
+            REQUIRE(co_await producer.flush());
+        };
+        auto closed = run_producers(scope, dstd::String(path.str()),
+                                    std::move(o), PRODUCERS, body);
+        auto s = co_await closed;
         REQUIRE(s.has_value());
         sum = *s;
     });
@@ -1080,12 +1088,7 @@ TEST_CASE("GzipLineWriter - a fold error held across a stop still cleans up") {
         return common::make_error(common::ErrorCode::Io, "fold fail");
     };
     const StopRun run = write_until_stopped(
-        dstd::String(path.str()), std::move(o),
-        [&] {
-            const auto deadline = dstd::steady_now() + std::chrono::seconds(10);
-            while (!held && dstd::steady_now() < deadline)
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        },
+        dstd::String(path.str()), std::move(o), [&] { wait_until_held(held); },
         [&] { release = true; });
     CHECK(held.load());
     CHECK(failed.load());
@@ -1113,12 +1116,7 @@ TEST_CASE("GzipLineWriter - a stop during close ends the task stopped") {
     // Few lines, so every append returns at once and the task sits in close()
     // while the folds are held until the stop is sent.
     const StopRun run = write_until_stopped(
-        dstd::String(path.str()), std::move(o),
-        [&] {
-            const auto deadline = dstd::steady_now() + std::chrono::seconds(10);
-            while (!held && dstd::steady_now() < deadline)
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        },
+        dstd::String(path.str()), std::move(o), [&] { wait_until_held(held); },
         [&] { release = true; }, 7);
     CHECK(held.load());
     CHECK(run.existed);

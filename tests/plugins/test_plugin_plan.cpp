@@ -20,6 +20,9 @@
 #include <dftracer/utils/plugins/plugin.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <plugins/lazy_queries.h>
+#include <plugins/plugin_load.h>
+#include <plugins/scratch_dirs.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
@@ -37,52 +40,15 @@ using namespace dftracer::utils::dataframe;
 
 namespace {
 
-dstd::Optional<plugins::host::Plugins> load(
-    std::initializer_list<const char*> paths) {
-    plugins::host::Plugins::Builder builder;
-    for (const char* path : paths) builder.add(dstd::String(path));
-    auto built = builder.build();
-    const dstd::String failure = built.has_value()
-                                     ? dstd::String()
-                                     : dstd::String(built.error().message());
-    CAPTURE(failure);
-    REQUIRE(built.has_value());
-    return std::move(built).value();
-}
-
-LazyFrame provider(dstd::StringView name) {
-    auto factory = find_provider(name);
-    REQUIRE(factory != nullptr);
-    return LazyFrame::scan(factory->make_source());
-}
-
-Expr cmp_i64(CmpOp op, std::int32_t column, std::int64_t value) {
-    dftu_scalar s;
-    s.kind = DFTU_SCALAR_TAG_I64;
-    s.value.i = value;
-    return expr_cmp(op, col(column), s);
-}
-
-Expr id_above(std::int64_t value) { return cmp_i64(CmpOp::Gt, 0, value); }
-
-dstd::String analyze(const LazyFrame& lf) {
-    return dftu_utils_test::ok(
-        default_runtime().submit(lf.explain_analyze()).get());
-}
+using plugin_test::analyze;
+using plugin_test::cmp_i64;
+using plugin_test::id_above;
+using plugin_test::int64_values;
+using plugin_test::provider;
+using plugin_test::require_load_all;
 
 DataFrame run(const LazyFrame& lf) {
     return dftu_utils_test::ok(default_runtime().submit(lf.collect()).get());
-}
-
-dstd::Vector<std::int64_t> column_of(const DataFrame& df,
-                                     dstd::StringView name) {
-    if (df.num_rows() == 0) return {};
-    Series column = df.column(name);
-    REQUIRE(column.valid());
-    if (!column.is_flat()) column = column.materialize();
-    const std::int64_t* data = column.data<std::int64_t>();
-    return data ? dstd::Vector<std::int64_t>(data, data + column.length())
-                : dstd::Vector<std::int64_t>{};
 }
 
 bool has(dstd::StringView text, dstd::StringView piece) {
@@ -92,11 +58,12 @@ bool has(dstd::StringView text, dstd::StringView piece) {
 }  // namespace
 
 TEST_CASE("the votes of a plan decide which filters the engine keeps") {
-    auto plugins = load({PLAN_PLUGIN_PATH});
+    auto plugins = require_load_all({PLAN_PLUGIN_PATH});
     const LazyFrame lf = provider("plan_plugin.src").filter(id_above(2));
     // The plan voted EXACT while scan() wrote NO, so the engine dropped the
     // filter and the rows are the ones scan() applied by the token.
-    CHECK(column_of(run(lf), "id") == dstd::Vector<std::int64_t>{3, 4, 5, 6});
+    CHECK(int64_values(run(lf), "id") ==
+          dstd::Vector<std::int64_t>{3, 4, 5, 6});
     const dstd::String text = analyze(lf);
     CAPTURE(text);
     CHECK(has(text, "pushed filter 0: exact"));
@@ -104,15 +71,16 @@ TEST_CASE("the votes of a plan decide which filters the engine keeps") {
 }
 
 TEST_CASE("an out-of-range vote of a plan reads as no") {
-    auto plugins = load({PLAN_PLUGIN_PATH});
+    auto plugins = require_load_all({PLAN_PLUGIN_PATH});
     const LazyFrame lf =
         provider("plan_plugin.src").filter(cmp_i64(CmpOp::Gt, 1, 20));
-    CHECK(column_of(run(lf), "id") == dstd::Vector<std::int64_t>{3, 4, 5, 6});
+    CHECK(int64_values(run(lf), "id") ==
+          dstd::Vector<std::int64_t>{3, 4, 5, 6});
     CHECK(has(analyze(lf), "pushed filter 0: no"));
 }
 
 TEST_CASE("the token of a plan reaches scan, and the plan runs once per scan") {
-    auto plugins = load({PLAN_PLUGIN_PATH});
+    auto plugins = require_load_all({PLAN_PLUGIN_PATH});
     const dstd::String text =
         analyze(provider("plan_plugin.src").filter(id_above(4)));
     CAPTURE(text);
@@ -122,7 +90,7 @@ TEST_CASE("the token of a plan reaches scan, and the plan runs once per scan") {
 }
 
 TEST_CASE("explain prints the votes, the cost and the rows of a plan") {
-    auto plugins = load({PLAN_PLUGIN_PATH});
+    auto plugins = require_load_all({PLAN_PLUGIN_PATH});
     const dstd::String plan =
         provider("plan_plugin.src").filter(id_above(2)).explain();
     CAPTURE(plan);
@@ -134,16 +102,17 @@ TEST_CASE("explain prints the votes, the cost and the rows of a plan") {
 }
 
 TEST_CASE("a source without a plan hook is unchanged") {
-    auto plugins = load({PLAN_PLUGIN_PATH});
+    auto plugins = require_load_all({PLAN_PLUGIN_PATH});
     const LazyFrame lf = provider("plan_plugin.noplan").filter(id_above(2));
     CHECK(lf.explain() == "scan [id, v]\nfilter");
-    CHECK(column_of(run(lf), "id") == dstd::Vector<std::int64_t>{3, 4, 5, 6});
+    CHECK(int64_values(run(lf), "id") ==
+          dstd::Vector<std::int64_t>{3, 4, 5, 6});
     // The vote is the one scan() wrote.
     CHECK(has(analyze(lf), "pushed filter 0: inexact"));
 }
 
 TEST_CASE("a plan error fails the query with the message of the plugin") {
-    auto plugins = load({PLAN_PLUGIN_PATH});
+    auto plugins = require_load_all({PLAN_PLUGIN_PATH});
     const LazyFrame lf = provider("plan_plugin.fail").filter(id_above(2));
     auto collected = default_runtime().submit(lf.collect()).get();
     REQUIRE_FALSE(collected.has_value());
@@ -157,7 +126,7 @@ TEST_CASE("a plan error fails the query with the message of the plugin") {
 }
 
 TEST_CASE("plan_duql gets the filters it can read as one duql text") {
-    auto plugins = load({PLAN_PLUGIN_PATH});
+    auto plugins = require_load_all({PLAN_PLUGIN_PATH});
     const Expr search = expr_str_pred(StrPredOp::Search, col(1), "x");
     const dstd::String plan = provider("plan_plugin.dq")
                                   .filter(id_above(2))
@@ -175,7 +144,7 @@ TEST_CASE("plan_duql gets the filters it can read as one duql text") {
 }
 
 TEST_CASE("plan runs when no filter is expressible in duql") {
-    auto plugins = load({PLAN_PLUGIN_PATH});
+    auto plugins = require_load_all({PLAN_PLUGIN_PATH});
     const Expr search = expr_str_pred(StrPredOp::Search, col(1), "x");
     const dstd::String plan =
         provider("plan_plugin.dq").filter(search).explain();
@@ -188,7 +157,7 @@ TEST_CASE("plan runs when no filter is expressible in duql") {
 
 TEST_CASE(
     "a plugin with plan_duql only has no plan for inexpressible filters") {
-    auto plugins = load({PLAN_PLUGIN_PATH});
+    auto plugins = require_load_all({PLAN_PLUGIN_PATH});
     const Expr search = expr_str_pred(StrPredOp::Search, col(1), "x");
     CHECK_FALSE(has(provider("plan_plugin.dq_only").filter(search).explain(),
                     "plan_votes"));
@@ -202,19 +171,19 @@ TEST_CASE(
 }
 
 TEST_CASE("an SDK source plans and scan reads the token") {
-    auto plugins = load({SDK_PLAN_PLUGIN_PATH});
+    auto plugins = require_load_all({SDK_PLAN_PLUGIN_PATH});
     const LazyFrame lf = provider("sdk_plan.src").filter(id_above(1));
-    CHECK(column_of(run(lf), "tok") == dstd::Vector<std::int64_t>{42, 42});
+    CHECK(int64_values(run(lf), "tok") == dstd::Vector<std::int64_t>{42, 42});
     CHECK(has(lf.explain(),
               "provider 'sdk_plan.src': plan_votes=inexact; plan_cost=7.5; "
               "plan_est_rows=3"));
     const LazyFrame plain = provider("sdk_plan.plain");
-    CHECK(column_of(run(plain), "tok") ==
+    CHECK(int64_values(run(plain), "tok") ==
           dstd::Vector<std::int64_t>{-1, -1, -1});
 }
 
 TEST_CASE("an SDK source gets the duql text of its filters") {
-    auto plugins = load({SDK_PLAN_PLUGIN_PATH});
+    auto plugins = require_load_all({SDK_PLAN_PLUGIN_PATH});
     const LazyFrame lf =
         provider("sdk_plan.dq").filter(id_above(1)).filter(id_above(2));
     const dstd::String plan = lf.explain();
@@ -222,23 +191,13 @@ TEST_CASE("an SDK source gets the duql text of its filters") {
     CHECK(has(plan, "duql=id > 1 and id > 2; plan_votes=inexact,inexact"));
     // The token is the length of the duql text, and the engine re-applies the
     // inexact filters.
-    CHECK(column_of(run(lf), "tok") == dstd::Vector<std::int64_t>{17});
+    CHECK(int64_values(run(lf), "tok") == dstd::Vector<std::int64_t>{17});
 }
 
 namespace {
 
-struct Scratch {
-    dstd::Path root = dftu_utils_test::make_unique_test_path("plan");
-    dstd::String data;
-    dstd::String index;
-
-    Scratch() {
-        data = dstd::String((root / "data").str());
-        index = dstd::String((root / "index").str());
-        REQUIRE(dstd::fs::create_directories(dstd::PathView(data)).has_value());
-        REQUIRE(
-            dstd::fs::create_directories(dstd::PathView(index)).has_value());
-    }
+struct Scratch : plugin_test::Scratch {
+    Scratch() : plugin_test::Scratch("plan") {}
 };
 
 dstd::String write_rows(dstd::StringView dir, std::int64_t rows) {
@@ -253,7 +212,7 @@ dstd::String write_rows(dstd::StringView dir, std::int64_t rows) {
 
 TEST_CASE("a file format plans once per scan and gives every chunk the token") {
     Scratch s;
-    auto plugins = load({SDK_PLAN_PLUGIN_PATH});
+    auto plugins = require_load_all({SDK_PLAN_PLUGIN_PATH});
     const dstd::String path = write_rows(s.data, 5);
     const LazyFrame lf =
         LazyFrame::scan_file(path, s.index).filter(id_above(2));
@@ -265,5 +224,5 @@ TEST_CASE("a file format plans once per scan and gives every chunk the token") {
     const dstd::String text = analyze(lf);
     CAPTURE(text);
     CHECK(has(text, "counter sdk_plan.fmt.token: 7"));
-    CHECK(column_of(run(lf), "id") == dstd::Vector<std::int64_t>{3, 4, 5});
+    CHECK(int64_values(run(lf), "id") == dstd::Vector<std::int64_t>{3, 4, 5});
 }

@@ -21,6 +21,7 @@
 #include <index_test_helpers.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/views/indexed_files_helpers.h>
 #include <trace/views/test_view_common.h>
 
 #include <algorithm>
@@ -152,49 +153,19 @@ void write_trace(dftu_utils_test::FileOut& o, int i) {
     }
 }
 
-struct Fixture {
+struct Fixture : indexed_files_helpers::IndexedFiles {
     TestEnvironment env{200};
-    dstd::Vector<dstd::String> gz;
-    dstd::String index_path;
 
     Fixture() {
         REQUIRE(env.is_valid());
-        for (int i = 0; i < FILES; ++i) {
-            const dstd::String dir = env.dir() + "/f" + dstd::to_string(i);
-            REQUIRE(dstd::fs::create_directories(dir).has_value());
-            const dstd::String plain = dir + "/t.pfw";
-            {
-                dftu_utils_test::FileOut o(plain);
-                write_trace(o, i);
-            }
-            const dstd::String out = plain + ".gz";
-            REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(
-                plain, out, MEMBER_BYTES));
-            dstd::fs::remove(plain).discard();
-            gz.push_back(out);
-        }
+        for (int i = 0; i < FILES; ++i)
+            gz.push_back(indexed_files_helpers::write_gz_file(
+                env, i, MEMBER_BYTES,
+                [&](dftu_utils_test::FileOut& o) { write_trace(o, i); }));
         trace::index::IndexerOptions o;
         o.index_dir = env.dir() + "/idx";
         o.checkpoint_size = MEMBER_BYTES;
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                trace::index::Indexer::open(dftu_utils_test::dstd_paths(gz), o))
-                .build());
-        index_path =
-            dstd::String(determine_index_path(gz.front(), o.index_dir));
-    }
-
-    dstd::Vector<ViewFile> files() const {
-        dstd::Vector<ViewFile> out;
-        for (const auto& g : gz)
-            out.push_back({dstd::String(g), dstd::String(index_path)});
-        return out;
-    }
-
-    View view() const { return View::from_files(files()); }
-
-    void delete_traces() const {
-        for (const auto& g : gz) dstd::fs::remove(g).has_value();
+        index_path = indexed_files_helpers::index_files(gz, o);
     }
 };
 
@@ -235,6 +206,19 @@ dstd::Vector<Shape> shapes() {
         {"pid+tid", {K::pid(), K::tid()}, {"pid", "tid"}},
         {"cat+pid+tid", {K::cat(), K::pid(), K::tid()}, {"cat", "pid", "tid"}},
         {"name+1s", {K::name()}, {"time_bucket", "name"}, WINDOW_US}};
+}
+
+template <class Branch>
+void run_branch(Runtime& rt, dstd::Span<const ViewFile> files,
+                dstd::StringView name, Branch branch) {
+    dftu_utils_test::ok(rt.block_on(coro::named(
+        name, coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
+            dataframe::LazyFrame plan =
+                View::from_files(
+                    dstd::Vector<ViewFile>(files.begin(), files.end()))
+                    .branch(std::move(branch));
+            dftu_utils_test::ok(co_await plan.collect());
+        }))));
 }
 
 struct AggCase {
@@ -590,36 +574,23 @@ TEST_SUITE("ViewIndexParity") {
         TestEnvironment env{202};
         REQUIRE(env.is_valid());
         dstd::Vector<dstd::String> gz;
-        for (int i = 0; i < 2; ++i) {
-            const dstd::String dir = env.dir() + "/f" + dstd::to_string(i);
-            REQUIRE(dstd::fs::create_directories(dir).has_value());
-            const dstd::String plain = dir + "/t.pfw";
-            {
-                dftu_utils_test::FileOut o(plain);
-                for (int k = 0; k < 4; ++k)
-                    o << R"({"ph":2,"name":"ctr","cat":"sys","pid":7,)"
-                      << R"("tid":1,"ts":)"
-                      << (FILE_GAP * static_cast<std::uint64_t>(i + 1) +
-                          static_cast<std::uint64_t>(k) * 100)
-                      << R"(,"args":{"epoch":")" << (k % 2 == 0 ? "a" : "b")
-                      << R"(","count":4,"dur_sum":40,"dur_min":5,)"
-                      << R"("dur_max":20}})" << "\n";
-            }
-            const dstd::String out = plain + ".gz";
-            REQUIRE(compress_file_to_gzip(plain, out));
-            dstd::fs::remove(plain).discard();
-            gz.push_back(out);
-        }
+        for (int i = 0; i < 2; ++i)
+            gz.push_back(indexed_files_helpers::write_gz_file(
+                env, i, 0, [&](dftu_utils_test::FileOut& o) {
+                    for (int k = 0; k < 4; ++k)
+                        o << R"({"ph":2,"name":"ctr","cat":"sys","pid":7,)"
+                          << R"("tid":1,"ts":)"
+                          << (FILE_GAP * static_cast<std::uint64_t>(i + 1) +
+                              static_cast<std::uint64_t>(k) * 100)
+                          << R"(,"args":{"epoch":")" << (k % 2 == 0 ? "a" : "b")
+                          << R"(","count":4,"dur_sum":40,"dur_min":5,)"
+                          << R"("dur_max":20}})" << "\n";
+                }));
         trace::index::IndexerOptions opts;
         opts.index_dir = env.dir() + "/idx";
         opts.aggregation.time_interval_us = INTERVAL_US;
         opts.aggregation.extra_group_keys = {"epoch"};
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(trace::index::Indexer::open(
-                                    dftu_utils_test::dstd_paths(gz), opts))
-                .build());
-        const dstd::String index =
-            dstd::String(determine_index_path(gz.front(), opts.index_dir));
+        const dstd::String index = indexed_files_helpers::index_files(gz, opts);
 
         const dstd::Vector<ViewFile> mixed{
             {dstd::String(gz[0]), ""},
@@ -767,34 +738,17 @@ TEST_SUITE("ViewIndexParity") {
         TestEnvironment env{205};
         REQUIRE(env.is_valid());
         dstd::Vector<dstd::String> gz;
-        for (int i = 0; i < 2; ++i) {
-            const dstd::String dir = env.dir() + "/f" + dstd::to_string(i);
-            REQUIRE(dstd::fs::create_directories(dir).has_value());
-            const dstd::String plain = dir + "/t.pfw";
-            {
-                dftu_utils_test::FileOut o(plain);
-                write_trace(o, i);
-            }
-            const dstd::String out = plain + ".gz";
-            REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(
-                plain, out, MEMBER_BYTES));
-            dstd::fs::remove(plain).discard();
-            gz.push_back(out);
-        }
+        for (int i = 0; i < 2; ++i)
+            gz.push_back(indexed_files_helpers::write_gz_file(
+                env, i, MEMBER_BYTES,
+                [&](dftu_utils_test::FileOut& o) { write_trace(o, i); }));
         trace::index::IndexerOptions opts;
         opts.index_dir = env.dir() + "/idx";
         opts.checkpoint_size = MEMBER_BYTES;
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(trace::index::Indexer::open(
-                                    dftu_utils_test::dstd_paths(gz), opts))
-                .build());
+        const dstd::String index = indexed_files_helpers::index_files(gz, opts);
         const dstd::Vector<ViewFile> files{
-            {dstd::String(gz[0]),
-             dstd::String(
-                 dstd::String(determine_index_path(gz[0], opts.index_dir)))},
-            {dstd::String(gz[1]),
-             dstd::String(
-                 dstd::String(determine_index_path(gz[1], opts.index_dir)))}};
+            {dstd::String(gz[0]), dstd::String(index)},
+            {dstd::String(gz[1]), dstd::String(index)}};
         const Query stdio = Query::from_string(R"(cat == "STDIO")").value();
         const Query posix = Query::from_string(R"(cat == "POSIX")").value();
         const dstd::Vector<GroupKey> by_name{GroupKey::name()};
@@ -808,40 +762,26 @@ TEST_SUITE("ViewIndexParity") {
         ExportStats stats;
         auto alone = [&](const Query& q) {
             dataframe::DataFrame out;
-            dftu_utils_test::ok(rt.block_on(coro::named(
-                "alone",
-                coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-                    dataframe::LazyFrame plan =
-                        View::from_files(files).branch([&](ViewSession& s) {
-                            auto c = s.collect(q, by_name, aggs());
-                            return dstd::Function<void(const ExportStats&)>(
-                                [&, c](const ExportStats&) {
-                                    out = std::move(c.get());
-                                });
-                        });
-                    dftu_utils_test::ok(co_await plan.collect());
-                }))));
+            run_branch(rt, files, "alone", [&](ViewSession& s) {
+                auto c = s.collect(q, by_name, aggs());
+                return dstd::Function<void(const ExportStats&)>(
+                    [&, c](const ExportStats&) { out = std::move(c.get()); });
+            });
             return out;
         };
 
         dataframe::DataFrame fused_stdio;
         dataframe::DataFrame fused_posix;
-        dftu_utils_test::ok(rt.block_on(coro::named(
-            "fused",
-            coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-                dataframe::LazyFrame plan =
-                    View::from_files(files).branch([&](ViewSession& s) {
-                        auto a = s.collect(stdio, by_name, aggs());
-                        auto b = s.collect(posix, by_name, aggs());
-                        return dstd::Function<void(const ExportStats&)>(
-                            [&, a, b](const ExportStats& st) {
-                                stats = st;
-                                fused_stdio = std::move(a.get());
-                                fused_posix = std::move(b.get());
-                            });
-                    });
-                dftu_utils_test::ok(co_await plan.collect());
-            }))));
+        run_branch(rt, files, "fused", [&](ViewSession& s) {
+            auto a = s.collect(stdio, by_name, aggs());
+            auto b = s.collect(posix, by_name, aggs());
+            return dstd::Function<void(const ExportStats&)>(
+                [&, a, b](const ExportStats& st) {
+                    stats = st;
+                    fused_stdio = std::move(a.get());
+                    fused_posix = std::move(b.get());
+                });
+        });
 
         // Both branches scanned the traces: no rollup or tier answered them.
         CHECK(stats.events_scanned > 0);

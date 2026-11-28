@@ -2,9 +2,12 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_MASK_H
 #define DFTRACER_UTILS_DATAFRAME_MASK_H
 
+#include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/duql/detail/ast.h>
+#include <dftracer/utils/duql/types.h>
 
 // The post-materialization predicate backend: evaluate a query AST against an
 // in-memory columnar batch as a SIMD boolean mask. One of the query language's
@@ -25,6 +28,10 @@ namespace dftracer::utils::dataframe {
 dstd::Result<dftracer::utils::dataframe::Series> evaluate_mask(
     const dftracer::utils::duql::detail::QueryNode& node,
     const dftracer::utils::dataframe::DataFrame& batch);
+
+/// The scalar of an int, uint or double literal; nullopt for any other.
+dstd::Optional<dftu_scalar> number_scalar(
+    const dftracer::utils::duql::LiteralValue& v);
 
 }  // namespace dftracer::utils::dataframe
 

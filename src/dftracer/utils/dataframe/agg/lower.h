@@ -4,7 +4,9 @@
 
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -57,6 +59,31 @@ dstd::Result<AggSpec> lower_group_agg(const GroupAgg& a, Resolve&& resolve) {
         sp.by_col = *by;
     }
     return sp;
+}
+
+/// The specs of `aggs`, with each distinct value column named once, in first
+/// use order: `add(name)` registers a new column and returns its index (or a
+/// Result of it, whose error ends the lowering).
+template <class Add>
+dstd::Result<dstd::Vector<AggSpec>> lower_group_aggs_with(
+    dstd::Span<const GroupAgg> aggs, Add&& add) {
+    dstd::HashMap<dstd::String, std::int32_t> col_idx;
+    auto resolve = [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
+        auto it = col_idx.find(name);
+        if (it != col_idx.end()) return it->second;
+        const dstd::Result<std::int32_t> idx = add(name);
+        if (!idx) return idx.error();
+        col_idx.emplace(name, *idx);
+        return *idx;
+    };
+    dstd::Vector<AggSpec> specs;
+    specs.reserve(aggs.size());
+    for (const GroupAgg& a : aggs) {
+        dstd::Result<AggSpec> sp = lower_group_agg(a, resolve);
+        if (!sp) return sp.error();
+        specs.push_back(std::move(*sp));
+    }
+    return specs;
 }
 
 }  // namespace dftracer::utils::dataframe

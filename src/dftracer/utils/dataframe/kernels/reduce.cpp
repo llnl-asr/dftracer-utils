@@ -1168,7 +1168,7 @@ std::int32_t dftu_series_any(const dftu_series* v) {
     return 0;
 }
 
-std::int64_t dftu_series_arg_min(const dftu_series* v) {
+static std::int64_t arg_extreme(const dftu_series* v, bool is_min) {
     using dftracer::utils::dataframe::is_arithmetic_type;
     using dftracer::utils::dataframe::is_temporal_type;
     using dftracer::utils::dataframe::physical_type;
@@ -1176,13 +1176,14 @@ std::int64_t dftu_series_arg_min(const dftu_series* v) {
     using dftracer::utils::dataframe::type_name;
     if (is_temporal_type(v->type)) {
         std::int64_t idx = -1;
-        if (v->is_chunked()) return arg_by_chunk(*v, true);
+        if (v->is_chunked()) return arg_by_chunk(*v, is_min);
         DFTRACER_UTILS_NUMERIC_DISPATCH(physical_type(v->type), argextreme_one,
-                                        *v, true, idx)
+                                        *v, is_min, idx)
         return idx;
     }
     if (!is_arithmetic_type(v->type)) {
-        DFTRACER_UTILS_LOG_ERROR("arg_min: no meaning for type '{}'",
+        DFTRACER_UTILS_LOG_ERROR("{}: no meaning for type '{}'",
+                                 is_min ? "arg_min" : "arg_max",
                                  type_name(v->type));
         return -1;
     }
@@ -1194,72 +1195,34 @@ std::int64_t dftu_series_arg_min(const dftu_series* v) {
         if (serial_only_layout(v->type)) {
             dftu_series* flat = dftu_series_materialize(v);
             if (flat != nullptr) {
-                idx = dftu_series_arg_min(flat);
+                idx = arg_extreme(flat, is_min);
                 dftu_series_free(flat);
                 if (promoted) dftu_series_free(promoted);
                 return idx;
             }
         } else if (v->is_chunked()) {
-            idx = arg_by_chunk(*v, true);
+            idx = arg_by_chunk(*v, is_min);
             if (promoted) dftu_series_free(promoted);
             return idx;
-        } else if (arg_in_blocks(*v, true, idx)) {
+        } else if (arg_in_blocks(*v, is_min, idx)) {
             if (promoted) dftu_series_free(promoted);
             return idx;
         }
     }
     if (v->encoding != dftracer::utils::dataframe::Encoding::Flat ||
-        !dftracer::utils::dataframe::arg_extreme_simd(*v, true, idx))
-        DFTRACER_UTILS_NUMERIC_DISPATCH(v->type, argextreme_one, *v, true, idx)
+        !dftracer::utils::dataframe::arg_extreme_simd(*v, is_min, idx))
+        DFTRACER_UTILS_NUMERIC_DISPATCH(v->type, argextreme_one, *v, is_min,
+                                        idx)
     if (promoted) dftu_series_free(promoted);
     return idx;
 }
 
+std::int64_t dftu_series_arg_min(const dftu_series* v) {
+    return arg_extreme(v, true);
+}
+
 std::int64_t dftu_series_arg_max(const dftu_series* v) {
-    using dftracer::utils::dataframe::is_arithmetic_type;
-    using dftracer::utils::dataframe::is_temporal_type;
-    using dftracer::utils::dataframe::physical_type;
-    using dftracer::utils::dataframe::promote_for_arithmetic;
-    using dftracer::utils::dataframe::type_name;
-    if (is_temporal_type(v->type)) {
-        std::int64_t idx = -1;
-        if (v->is_chunked()) return arg_by_chunk(*v, false);
-        DFTRACER_UTILS_NUMERIC_DISPATCH(physical_type(v->type), argextreme_one,
-                                        *v, false, idx)
-        return idx;
-    }
-    if (!is_arithmetic_type(v->type)) {
-        DFTRACER_UTILS_LOG_ERROR("arg_max: no meaning for type '{}'",
-                                 type_name(v->type));
-        return -1;
-    }
-    dftu_series* promoted = nullptr;
-    v = promote_for_arithmetic(v, promoted);
-    std::int64_t idx = -1;
-    if (v->encoding != dftracer::utils::dataframe::Encoding::Flat) {
-        // Floats stay on the materialized column, as reduce does.
-        if (serial_only_layout(v->type)) {
-            dftu_series* flat = dftu_series_materialize(v);
-            if (flat != nullptr) {
-                idx = dftu_series_arg_max(flat);
-                dftu_series_free(flat);
-                if (promoted) dftu_series_free(promoted);
-                return idx;
-            }
-        } else if (v->is_chunked()) {
-            idx = arg_by_chunk(*v, false);
-            if (promoted) dftu_series_free(promoted);
-            return idx;
-        } else if (arg_in_blocks(*v, false, idx)) {
-            if (promoted) dftu_series_free(promoted);
-            return idx;
-        }
-    }
-    if (v->encoding != dftracer::utils::dataframe::Encoding::Flat ||
-        !dftracer::utils::dataframe::arg_extreme_simd(*v, false, idx))
-        DFTRACER_UTILS_NUMERIC_DISPATCH(v->type, argextreme_one, *v, false, idx)
-    if (promoted) dftu_series_free(promoted);
-    return idx;
+    return arg_extreme(v, false);
 }
 
 dftu_scalar dftu_series_mode(const dftu_series* v) {

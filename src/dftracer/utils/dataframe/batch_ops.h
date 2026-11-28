@@ -111,6 +111,10 @@ enum class ConcatHow : std::int32_t {
 dstd::Result<DataFrame> concat(dstd::Span<const DataFrame* const> parts,
                                ConcatHow how = ConcatHow::Vertical);
 
+/// Vertical when every part has the names and column types of the first part,
+/// Diagonal when the parts need aligning. At least one part.
+ConcatHow concat_how_for(dstd::Span<const DataFrame> parts);
+
 /// `concat` split by output column, so the columns of one concat can be built
 /// on different threads. @ref make does `concat`'s schema work and returns the
 /// error it returns; `column(c)` is const and safe to call concurrently for

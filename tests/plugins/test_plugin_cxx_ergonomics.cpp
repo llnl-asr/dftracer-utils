@@ -26,6 +26,8 @@
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <plugins/fold_harness.h>
+#include <plugins/host_fixture.h>
 #include <plugins/test_abi_ctx.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -39,30 +41,15 @@ using namespace dftracer::utils;
 
 namespace {
 
-struct TrivialSlice {
-    explicit TrivialSlice(const dftracer::utils::plugins::Config&) {}
-    void step(dataframe::FrameView, dftracer::utils::plugins::Host) {}
-    void merge(TrivialSlice&) {}
-    void finalize(dftracer::utils::plugins::Host) {}
-};
-
-struct HostFixture {
-    dstd::StringIntern intern;
-    dftu_plugin* plugin =
-        dftracer::utils::plugins::make_plugin<TrivialSlice>(nullptr);
-    dstd::UniquePtr<plugins::host::PluginFold> fold =
-        dstd::make_unique<plugins::host::PluginFold>(plugin, intern);
-    dftu_plugin_host& host() { return fold->host(); }
-    dftu_str intern_str(dstd::CStringView s) {
-        return host().intern(
-            host().h, s.c_str(),
-            static_cast<std::uint32_t>(std::strlen(s.c_str())));
-    }
-    ~HostFixture() {
-        fold.reset();
-        if (plugin && plugin->destroy) plugin->destroy(plugin->self);
-    }
-};
+using plugin_test::feed_agg;
+using plugin_test::finalize_now;
+using plugin_test::HostFixture;
+using plugin_test::num_at;
+using plugin_test::require_frame;
+using plugin_test::run_slices;
+using plugin_test::stateless_plugin;
+using plugin_test::str_at;
+using plugin_test::TrivialSlice;
 
 // Drives `make(host)` to completion through the host's task service and gives
 // the status it ends with.
@@ -419,65 +406,14 @@ dftu_status agg_facade_columns(dftu_ctx* ctx, void*, const dftu_dataframe* df,
     const auto acc = h.agg("by_pid", {"pid"},
                            {plugins::agg::count("hits"),
                             plugins::agg::argmax("tid", "tid_at_max", "dur")});
-    if (!acc.has_value()) return plugins::status_of(acc.error());
-    return test_plugin_common::as_status(
-        acc->accumulate(dataframe::FrameView{df}));
-}
-
-dftu_plugin make_agg_facade_plugin() {
-    dftu_plugin p{};
-    p.struct_size = sizeof(p);
-    p.plan_duql = [](void*) -> const char* { return nullptr; };
-    p.make_slice = [](dftu_ctx*, void*, void** out) -> dftu_status {
-        static int sentinel;
-        *out = &sentinel;
-        return DFTU_OK;
-    };
-    p.merge = [](dftu_ctx*, void*, void*) -> dftu_status { return DFTU_OK; };
-    p.on_finalize = [](dftu_ctx*, void*, const dftu_plugin_host*,
-                       dftu_task**) -> dftu_status { return DFTU_OK; };
-    p.destroy_slice = [](void*) {};
-    p.destroy = [](void*) {};
-    p.on_batch = agg_facade_columns;
-    return p;
-}
-
-dstd::String cell_str(const dftu_series* col, std::int64_t r) {
-    dftu_series* flat = dftu_series_materialize(col);
-    const std::int32_t* off = dftu_series_offsets(flat);
-    const char* data = static_cast<const char*>(dftu_series_data(flat));
-    dstd::String out(data + off[r],
-                     static_cast<std::size_t>(off[r + 1] - off[r]));
-    dftu_series_free(flat);
-    return out;
-}
-
-double cell_num(const dftu_series* col, std::int64_t r) {
-    dftu_series* flat = dftu_series_materialize(col);
-    const void* d = dftu_series_data(flat);
-    double out = 0.0;
-    switch (dftu_series_type(flat)) {
-        case DFTU_TYPE_INT64:
-            out = static_cast<double>(static_cast<const std::int64_t*>(d)[r]);
-            break;
-        case DFTU_TYPE_UINT64:
-            out = static_cast<double>(static_cast<const std::uint64_t*>(d)[r]);
-            break;
-        case DFTU_TYPE_FLOAT64:
-            out = static_cast<const double*>(d)[r];
-            break;
-        default:
-            break;
-    }
-    dftu_series_free(flat);
-    return out;
+    return feed_agg(acc, df);
 }
 
 }  // namespace
 
 TEST_CASE("plugin cxx: Host::agg merges a count and an argmax across slices") {
     dstd::StringIntern intern;
-    dftu_plugin p = make_agg_facade_plugin();
+    dftu_plugin p = stateless_plugin(agg_facade_columns);
     plugins::NamedResultRegistry named;
     plugins::host::PluginFold master(&p, intern, nullptr, &named);
 
@@ -486,30 +422,10 @@ TEST_CASE("plugin cxx: Host::agg merges a count and an argmax across slices") {
     const dstd::Vector<dstd::Vector<trace::views::detail::FoldEvent>> slices = {
         {evt(1, 10, 100), evt(1, 30, 300), evt(2, 5, 50)},
         {evt(1, 20, 200), evt(2, 50, 500)}};
-    for (const auto& evs : slices) {
-        auto slice = master.slice();
-        auto* pf = static_cast<plugins::host::PluginFold*>(slice.get());
-        trace::views::detail::ScanUnit unit;
-        dftu_utils_test::ok(pf->step(trace::views::detail::FoldBatch{
-            dstd::Span<const trace::views::detail::FoldEvent>(evs), unit, {}}));
-        dftu_utils_test::ok(master.merge(*pf));
-    }
-    Runtime rt(1);
-    dftu_utils_test::ok(
-        rt.submit(coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-                      const trace::views::detail::CoverageSet covered{};
-                      auto finalized = co_await master.finalize(covered);
-                      CHECK(finalized.has_value());
-                  }),
-                  "fin")
-            .wait());
-    rt.shutdown();
+    run_slices(master, slices);
+    finalize_now(master);
 
-    auto it = named.results().find("by_pid");
-    REQUIRE(it != named.results().end());
-    REQUIRE(std::holds_alternative<plugins::OwnedDataFrame>(it->second));
-    dftu_dataframe* out = std::get<plugins::OwnedDataFrame>(it->second).get();
-    REQUIRE(out != nullptr);
+    dftu_dataframe* out = require_frame(named, "by_pid");
     REQUIRE(dftu_dataframe_num_rows(out) == 2);
 
     dftu_series* pid = dftu_dataframe_column(out, "pid");
@@ -520,13 +436,13 @@ TEST_CASE("plugin cxx: Host::agg merges a count and an argmax across slices") {
     REQUIRE(tid_at_max);
 
     for (std::int64_t r = 0; r < dftu_dataframe_num_rows(out); ++r) {
-        if (cell_num(pid, r) == doctest::Approx(1.0)) {
-            CHECK(cell_num(hits, r) == doctest::Approx(3.0));
-            CHECK(cell_str(tid_at_max, r) == "300");
+        if (num_at(pid, r) == doctest::Approx(1.0)) {
+            CHECK(num_at(hits, r) == doctest::Approx(3.0));
+            CHECK(str_at(tid_at_max, r) == "300");
         } else {
-            CHECK(cell_num(pid, r) == doctest::Approx(2.0));
-            CHECK(cell_num(hits, r) == doctest::Approx(2.0));
-            CHECK(cell_str(tid_at_max, r) == "500");
+            CHECK(num_at(pid, r) == doctest::Approx(2.0));
+            CHECK(num_at(hits, r) == doctest::Approx(2.0));
+            CHECK(str_at(tid_at_max, r) == "500");
         }
     }
 

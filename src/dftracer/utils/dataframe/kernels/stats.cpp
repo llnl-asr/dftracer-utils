@@ -697,30 +697,33 @@ Scratch<double> window_values(const Series& v, std::int64_t& nulls) {
 
 }  // namespace
 
+// The validity bitmap of a rolling result over `n` rows: every full window
+// (rows [window-1, n)) is valid. The contiguous run is set in bulk, a byte
+// memset for the interior, instead of one bit per row.
+static dstd::Vector<std::uint8_t> full_window_mask(std::int64_t n,
+                                                   std::int64_t window) {
+    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>((n + 7) / 8), 0);
+    std::int64_t i = std::max<std::int64_t>(window - 1, 0);
+    for (; i < n && (i & 7); ++i)
+        valid[static_cast<std::size_t>(i >> 3)] |=
+            static_cast<std::uint8_t>(1u << (i & 7));
+    const std::int64_t full_end = n & ~std::int64_t{7};
+    if (i < full_end) {
+        std::memset(&valid[static_cast<std::size_t>(i >> 3)], 0xFF,
+                    static_cast<std::size_t>((full_end - i) / 8));
+        i = full_end;
+    }
+    for (; i < n; ++i)
+        valid[static_cast<std::size_t>(i >> 3)] |=
+            static_cast<std::uint8_t>(1u << (i & 7));
+    return valid;
+}
+
 Series rolling(const Series& v, std::int64_t window, RollingOp op) {
     if (refuse_non_numeric("rolling", v.type())) return Series{};
     const std::int64_t n = v.length();
     if (window < 1) window = 1;
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>((n + 7) / 8), 0);
-    // Every full window (rows [window-1, n)) is valid; set that contiguous run
-    // in bulk (byte memset for the interior) instead of one bit per row.
-    {
-        std::int64_t a = window - 1;
-        if (a < 0) a = 0;
-        std::int64_t i = a;
-        for (; i < n && (i & 7); ++i)
-            valid[static_cast<std::size_t>(i >> 3)] |=
-                static_cast<std::uint8_t>(1u << (i & 7));
-        const std::int64_t full_end = n & ~std::int64_t{7};
-        if (i < full_end) {
-            std::memset(&valid[static_cast<std::size_t>(i >> 3)], 0xFF,
-                        static_cast<std::size_t>((full_end - i) / 8));
-            i = full_end;
-        }
-        for (; i < n; ++i)
-            valid[static_cast<std::size_t>(i >> 3)] |=
-                static_cast<std::uint8_t>(1u << (i & 7));
-    }
+    dstd::Vector<std::uint8_t> valid = full_window_mask(n, window);
 
     // A dense FLAT Float64 column is read in place.
     std::int64_t nulls = 0;
@@ -848,23 +851,7 @@ Series rolling_window(const Series& v, std::int64_t window, Agg agg,
     const std::int64_t n = v.length();
     if (window < 1) window = 1;
     dstd::Vector<double> out(static_cast<std::size_t>(n), 0.0);
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>((n + 7) / 8), 0);
-    {
-        std::int64_t a = std::max<std::int64_t>(window - 1, 0);
-        std::int64_t i = a;
-        for (; i < n && (i & 7); ++i)
-            valid[static_cast<std::size_t>(i >> 3)] |=
-                static_cast<std::uint8_t>(1u << (i & 7));
-        const std::int64_t full_end = n & ~std::int64_t{7};
-        if (i < full_end) {
-            std::memset(&valid[static_cast<std::size_t>(i >> 3)], 0xFF,
-                        static_cast<std::size_t>((full_end - i) / 8));
-            i = full_end;
-        }
-        for (; i < n; ++i)
-            valid[static_cast<std::size_t>(i >> 3)] |=
-                static_cast<std::uint8_t>(1u << (i & 7));
-    }
+    dstd::Vector<std::uint8_t> valid = full_window_mask(n, window);
 
     std::int64_t nulls = 0;
     const Scratch<double> vals = window_values(v, nulls);
@@ -944,6 +931,28 @@ static AffineT affine_compose(AffineT lhs, AffineT rhs) {
     return AffineT{lhs.first * rhs.first, rhs.first * lhs.second + rhs.second};
 }
 
+// out[i] = a(i)*out[i-1] + c(i), out[0] = c(0), on one thread.
+template <class A, class C>
+void affine_serial(std::int64_t n, A&& a, C&& c, dstd::Vector<double>& out) {
+    double y = c(0);
+    out[0] = y;
+    for (std::int64_t i = 1; i < n; ++i) {
+        y = a(i) * y + c(i);
+        out[static_cast<std::size_t>(i)] = y;
+    }
+}
+
+// Starts the scan of the chunk that begins at `b`: `y` is c(0) in the first
+// chunk, which also writes out[0], and 0 in any other. Returns the first index
+// the chunk still has to scan.
+template <class C>
+std::int64_t affine_chunk_start(std::int64_t b, C&& c,
+                                dstd::Vector<double>& out, double& y) {
+    y = (b == 0) ? c(0) : 0.0;
+    if (b == 0) out[0] = y;
+    return (b == 0) ? 1 : b;
+}
+
 // Parallel prefix scan for out[i] = a*out[i-1] + c(i), out[0] = c(0), where
 // the coefficient `a` is the same at every step (ewm_mean's recurrence, and
 // ewm_std's variance recurrence). Chunks scan locally from seed 0, then a
@@ -955,20 +964,14 @@ void affine_scan_const_a(std::int64_t n, std::int64_t grain, double a, C&& c,
                          dstd::Vector<double>& out) {
     if (n == 0) return;
     if (!parallel_backend_installed() || n <= grain) {
-        double y = c(0);
-        out[0] = y;
-        for (std::int64_t i = 1; i < n; ++i) {
-            y = a * y + c(i);
-            out[static_cast<std::size_t>(i)] = y;
-        }
+        affine_serial(n, [a](std::int64_t) { return a; }, c, out);
         return;
     }
     parallel_prefix_scan<AffineT>(
         n, grain, AffineT{1.0, 0.0},
         [&](std::int64_t b, std::int64_t e) -> AffineT {
-            double y = (b == 0) ? c(0) : 0.0;
-            if (b == 0) out[0] = y;
-            std::int64_t i0 = (b == 0) ? 1 : b;
+            double y;
+            const std::int64_t i0 = affine_chunk_start(b, c, out, y);
             for (std::int64_t i = i0; i < e; ++i) {
                 y = a * y + c(i);
                 out[static_cast<std::size_t>(i)] = y;
@@ -1000,20 +1003,14 @@ void affine_scan_var_a(std::int64_t n, std::int64_t grain, A&& a, C&& c,
                        dstd::Vector<double>& out, dstd::Vector<double>& aprod) {
     if (n == 0) return;
     if (!parallel_backend_installed() || n <= grain) {
-        double y = c(0);
-        out[0] = y;
-        for (std::int64_t i = 1; i < n; ++i) {
-            y = a(i) * y + c(i);
-            out[static_cast<std::size_t>(i)] = y;
-        }
+        affine_serial(n, a, c, out);
         return;
     }
     parallel_prefix_scan<AffineT>(
         n, grain, AffineT{1.0, 0.0},
         [&](std::int64_t b, std::int64_t e) -> AffineT {
-            double y = (b == 0) ? c(0) : 0.0;
-            if (b == 0) out[0] = y;
-            std::int64_t i0 = (b == 0) ? 1 : b;
+            double y;
+            const std::int64_t i0 = affine_chunk_start(b, c, out, y);
             double aacc = 1.0;
             for (std::int64_t i = i0; i < e; ++i) {
                 const double ai = a(i);
@@ -1412,6 +1409,23 @@ Series interpolate(const Series& v) {
     }
     constexpr std::int64_t INTERPOLATE_GRAIN = 1 << 16;
     const std::int64_t npairs = static_cast<std::int64_t>(anchors.size()) - 1;
+    // Fills the null runs of the anchor pairs [b, e), calling mark_row(j) for
+    // each row it fills.
+    auto fill_pairs = [&](std::int64_t b, std::int64_t e, auto&& mark_row) {
+        for (std::int64_t k = b; k < e; ++k) {
+            const std::int64_t i0 = anchors[static_cast<std::size_t>(k)];
+            const std::int64_t i1 = anchors[static_cast<std::size_t>(k) + 1];
+            if (i1 - i0 <= 1) continue;
+            const double a = out[static_cast<std::size_t>(i0)];
+            const double cur = out[static_cast<std::size_t>(i1)];
+            const double span = static_cast<double>(i1 - i0);
+            for (std::int64_t j = i0 + 1; j < i1; ++j) {
+                const double t = static_cast<double>(j - i0) / span;
+                out[static_cast<std::size_t>(j)] = a + (cur - a) * t;
+                mark_row(j);
+            }
+        }
+    };
     if (parallel_backend_installed() && npairs > INTERPOLATE_GRAIN) {
         // Two threads filling adjacent runs can land bits in the same
         // validity byte, so bit-sets here must be atomic (a plain `|=` would
@@ -1424,39 +1438,12 @@ Series interpolate(const Series& v) {
                 std::memory_order_relaxed);
         };
         parallel_for(
-            npairs, INTERPOLATE_GRAIN, [&](std::int64_t b, std::int64_t e) {
-                for (std::int64_t k = b; k < e; ++k) {
-                    const std::int64_t i0 =
-                        anchors[static_cast<std::size_t>(k)];
-                    const std::int64_t i1 =
-                        anchors[static_cast<std::size_t>(k) + 1];
-                    if (i1 - i0 <= 1) continue;
-                    const double a = out[static_cast<std::size_t>(i0)];
-                    const double cur = out[static_cast<std::size_t>(i1)];
-                    const double span = static_cast<double>(i1 - i0);
-                    for (std::int64_t j = i0 + 1; j < i1; ++j) {
-                        const double t = static_cast<double>(j - i0) / span;
-                        out[static_cast<std::size_t>(j)] = a + (cur - a) * t;
-                        amark(j);
-                    }
-                }
-            });
+            npairs, INTERPOLATE_GRAIN,
+            [&](std::int64_t b, std::int64_t e) { fill_pairs(b, e, amark); });
         for (std::size_t i = 0; i < valid.size(); ++i)
             valid[i] = avalid[i].load(std::memory_order_relaxed);
     } else {
-        for (std::int64_t k = 0; k < npairs; ++k) {
-            const std::int64_t i0 = anchors[static_cast<std::size_t>(k)];
-            const std::int64_t i1 = anchors[static_cast<std::size_t>(k) + 1];
-            if (i1 - i0 <= 1) continue;
-            const double a = out[static_cast<std::size_t>(i0)];
-            const double cur = out[static_cast<std::size_t>(i1)];
-            const double span = static_cast<double>(i1 - i0);
-            for (std::int64_t j = i0 + 1; j < i1; ++j) {
-                const double t = static_cast<double>(j - i0) / span;
-                out[static_cast<std::size_t>(j)] = a + (cur - a) * t;
-                mark(j);
-            }
-        }
+        fill_pairs(0, npairs, mark);
     }
     return Series::flat(TypeId::Float64, out.data(), n, valid.data());
 }

@@ -83,6 +83,9 @@ class GroupFold {
              const dataframe::Series& by, dstd::Span<const std::int64_t> gid);
     void sketches(std::size_t a, const dataframe::Series& in,
                   dstd::Span<const std::int64_t> gid);
+    dstd::Vector<std::int64_t> collect_members(
+        std::size_t a, const dataframe::Series& in,
+        dstd::Span<const std::int64_t> gid, std::size_t groups);
 
     dstd::Vector<dataframe::DataType> key_types_;
     dstd::Vector<FoldAgg> aggs_;

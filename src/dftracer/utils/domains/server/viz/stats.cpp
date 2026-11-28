@@ -1,47 +1,10 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/field_ref.h>
-#include <dftracer/utils/common/logging.h>
-#include <dftracer/utils/coro/channel.h>
-#include <dftracer/utils/domains/server/http_request.h>
-#include <dftracer/utils/domains/server/http_response.h>
-#include <dftracer/utils/domains/server/json_builder.h>
 #include <dftracer/utils/domains/server/router.h>
-#include <dftracer/utils/domains/server/signal_handler.h>
-#include <dftracer/utils/domains/server/trace_index.h>
-#include <dftracer/utils/domains/server/viz/calltree.h>
 #include <dftracer/utils/domains/server/viz/density.h>
 #include <dftracer/utils/domains/server/viz/handlers.h>
 #include <dftracer/utils/domains/server/viz/internal.h>
-#include <dftracer/utils/domains/server/viz/record_event.h>
-#include <dftracer/utils/domains/server/viz/scan.h>
 #include <dftracer/utils/domains/server/viz/summary_build.h>
-#include <dftracer/utils/domains/server/viz_api.h>
-#include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/hash_map.h>
-#include <dftracer/utils/dstd/pair.h>
-#include <dftracer/utils/dstd/span.h>
-#include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/to_chars.h>
-#include <dftracer/utils/dstd/transparent_string_hash.h>
-#include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/evaluator.h>
-#include <dftracer/utils/duql/query.h>
-#include <dftracer/utils/json/json_doc_guard.h>
-#include <dftracer/utils/json/json_value.h>
-#include <dftracer/utils/json/record_parser.h>
-#include <dftracer/utils/trace/views/view.h>
-#include <dftracer/utils/trace/views/view_aggregate.h>
-#include <dftracer/utils/trace/views/view_definition.h>
-#include <dftracer/utils/trace/views/view_planner_utility.h>
-#include <dftracer/utils/trace/views/view_scanner_utility.h>
-#include <simdjson.h>
-
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
-#include <cstdlib>
-#include <limits>
-#include <numeric>
 
 namespace dftracer::utils::domains::server {
 
@@ -120,20 +83,12 @@ struct StatAgg {
 template <typename BuilderType>
 void tag_invoke(simdjson::serialize_tag, BuilderType& b, const StatRow& r) {
     b.start_object();
-    b.append_key_value("name", *r.key);
-    b.append_comma();
-    b.append_key_value("count", r.count);
-    b.append_comma();
-    b.append_key_value("total", r.total);
+    append_members(b, "name", *r.key, "count", r.count, "total", r.total);
     b.append_comma();
     b.append_key_value("avg",
                        r.count ? r.total / static_cast<double>(r.count) : 0.0);
     b.append_comma();
-    b.append_key_value("min", r.min);
-    b.append_comma();
-    b.append_key_value("max", r.max);
-    b.append_comma();
-    b.append_key_value("coverage", r.coverage);
+    append_members(b, "min", r.min, "max", r.max, "coverage", r.coverage);
     b.end_object();
 }
 
@@ -143,15 +98,8 @@ static dstd::String serialize_stats_body(std::uint64_t total_count,
                                          dstd::Span<const StatRow> rows) {
     auto& b = scratch_json_builder();
     b.start_object();
-    b.append_key_value("count", total_count);
-    b.append_comma();
-    b.append_key_value("total_dur", total_dur);
-    b.append_comma();
-    b.append_key_value("wall", wall);
-    b.append_comma();
-    b.append_key_value("truncated", truncated);
-    b.append_comma();
-    b.append_key_value("names", rows);
+    append_members(b, "count", total_count, "total_dur", total_dur, "wall",
+                   wall, "truncated", truncated, "names", rows);
     b.end_object();
     return json_string(b);
 }
@@ -209,12 +157,7 @@ static bool viz_stats_summary_eligible(const QueryParams& p, double begin_abs,
 coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
                                               const QueryParams& params,
                                               TraceIndex& index) {
-    if (!params.has("begin") || !params.has("end")) {
-        co_return HttpResponse::bad_request(
-            "Missing required parameters: begin, end");
-    }
-
-    auto win = parse_viz_window(params, index, req.path);
+    auto win = require_viz_window(params, index, req.path);
     if (!win) co_return std::move(win.error());
     double begin = win->begin;
     double end = win->end;

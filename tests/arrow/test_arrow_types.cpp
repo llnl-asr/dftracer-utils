@@ -16,43 +16,21 @@ using namespace dftracer::utils::dataframe;
 
 namespace {
 
-/// Owns a nanoarrow ArrowSchema+ArrowArray pair built through the low-level
-/// append API, releasing both on destruction.
-struct BuiltArrow {
-    ArrowSchema schema{};
-    ArrowArray array{};
-    ~BuiltArrow() {
-        if (array.release) array.release(&array);
-        if (schema.release) schema.release(&schema);
-    }
-};
-
-void append_i64(ArrowArray* a, std::int64_t v) {
-    REQUIRE(ArrowArrayAppendInt(a, v) == NANOARROW_OK);
-}
-void append_str(ArrowArray* a, dstd::StringView s) {
-    ArrowStringView sv{s.data(), static_cast<std::int64_t>(s.size())};
-    REQUIRE(ArrowArrayAppendString(a, sv) == NANOARROW_OK);
-}
-void finish(ArrowArray* a) {
-    ArrowError err;
-    REQUIRE(ArrowArrayFinishBuildingDefault(a, &err) == NANOARROW_OK);
-}
-
-}  // namespace
-
-namespace {
+using test_types::append_i64;
+using test_types::append_str;
+using test_types::bridge_round_trip;
+using test_types::BuiltArrow;
+using test_types::finish_building;
+using test_types::start_appending;
 
 Series import_large_utf8(dstd::Span<const dstd::String> values) {
     BuiltArrow b;
     ArrowSchemaInit(&b.schema);
     REQUIRE(ArrowSchemaSetType(&b.schema, NANOARROW_TYPE_LARGE_STRING) ==
             NANOARROW_OK);
-    REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-            NANOARROW_OK);
-    REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+    start_appending(b);
     for (const dstd::String& v : values) append_str(&b.array, v);
-    finish(&b.array);
+    finish_building(&b.array);
     return test_types::import_series(&b.schema, &b.array);
 }
 
@@ -65,12 +43,10 @@ TEST_SUITE("dataframe_arrow_types") {
         REQUIRE(ArrowSchemaSetTypeDateTime(&b.schema, NANOARROW_TYPE_TIMESTAMP,
                                            NANOARROW_TIME_UNIT_MICRO,
                                            "UTC") == NANOARROW_OK);
-        REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-                NANOARROW_OK);
-        REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+        start_appending(b);
         append_i64(&b.array, 1700000000000000LL);
         append_i64(&b.array, 1700000001000000LL);
-        finish(&b.array);
+        finish_building(&b.array);
 
         Series s = test_types::import_series(&b.schema, &b.array);
         REQUIRE(s.valid());
@@ -108,11 +84,9 @@ TEST_SUITE("dataframe_arrow_types") {
         REQUIRE(ArrowSchemaSetTypeDateTime(&b.schema, NANOARROW_TYPE_TIMESTAMP,
                                            NANOARROW_TIME_UNIT_NANO,
                                            nullptr) == NANOARROW_OK);
-        REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-                NANOARROW_OK);
-        REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+        start_appending(b);
         append_i64(&b.array, 42);
-        finish(&b.array);
+        finish_building(&b.array);
 
         Series s = test_types::import_series(&b.schema, &b.array);
         REQUIRE(s.valid());
@@ -125,11 +99,9 @@ TEST_SUITE("dataframe_arrow_types") {
         BuiltArrow b;
         REQUIRE(ArrowSchemaInitFromType(&b.schema, NANOARROW_TYPE_DATE32) ==
                 NANOARROW_OK);
-        REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-                NANOARROW_OK);
-        REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+        start_appending(b);
         append_i64(&b.array, 19000);
-        finish(&b.array);
+        finish_building(&b.array);
 
         Series s = test_types::import_series(&b.schema, &b.array);
         REQUIRE(s.valid());
@@ -140,9 +112,7 @@ TEST_SUITE("dataframe_arrow_types") {
         REQUIRE(d != nullptr);
         CHECK(d[0] == 19000);
 
-        arrow::Batch out = test_types::exported(s);
-        Series back = test_types::import_series(out.schema(), out.array());
-        REQUIRE(back.valid());
+        Series back = bridge_round_trip(s);
         CHECK(back.data_type() == scalar(TypeId::Date32));
     }
 
@@ -152,20 +122,16 @@ TEST_SUITE("dataframe_arrow_types") {
         REQUIRE(ArrowSchemaSetTypeDateTime(&b.schema, NANOARROW_TYPE_DURATION,
                                            NANOARROW_TIME_UNIT_SECOND,
                                            nullptr) == NANOARROW_OK);
-        REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-                NANOARROW_OK);
-        REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+        start_appending(b);
         append_i64(&b.array, 3600);
-        finish(&b.array);
+        finish_building(&b.array);
 
         Series s = test_types::import_series(&b.schema, &b.array);
         REQUIRE(s.valid());
         DataType expected = duration_of(TimeUnit::Second);
         CHECK(s.data_type() == expected);
 
-        arrow::Batch out = test_types::exported(s);
-        Series back = test_types::import_series(out.schema(), out.array());
-        REQUIRE(back.valid());
+        Series back = bridge_round_trip(s);
         CHECK(back.data_type() == expected);
     }
 
@@ -174,14 +140,12 @@ TEST_SUITE("dataframe_arrow_types") {
         ArrowSchemaInit(&b.schema);
         REQUIRE(ArrowSchemaSetTypeDecimal(&b.schema, NANOARROW_TYPE_DECIMAL128,
                                           38, 9) == NANOARROW_OK);
-        REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-                NANOARROW_OK);
-        REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+        start_appending(b);
         struct ArrowDecimal dec;
         ArrowDecimalInit(&dec, 128, 38, 9);
         ArrowDecimalSetInt(&dec, 123456789);
         REQUIRE(ArrowArrayAppendDecimal(&b.array, &dec) == NANOARROW_OK);
-        finish(&b.array);
+        finish_building(&b.array);
 
         Series s = test_types::import_series(&b.schema, &b.array);
         REQUIRE(s.valid());
@@ -191,9 +155,7 @@ TEST_SUITE("dataframe_arrow_types") {
         CHECK(s.data_type().decimal_scale() == 9);
         REQUIRE(s.length() == 1);
 
-        arrow::Batch out = test_types::exported(s);
-        Series back = test_types::import_series(out.schema(), out.array());
-        REQUIRE(back.valid());
+        Series back = bridge_round_trip(s);
         CHECK(back.data_type() == expected);
         REQUIRE(back.length() == 1);
     }
@@ -204,14 +166,12 @@ TEST_SUITE("dataframe_arrow_types") {
         REQUIRE(ArrowSchemaSetTypeFixedSize(&b.schema,
                                             NANOARROW_TYPE_FIXED_SIZE_BINARY,
                                             4) == NANOARROW_OK);
-        REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-                NANOARROW_OK);
-        REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+        start_appending(b);
         ArrowBufferView bv;
         bv.data.data = "abcd";
         bv.size_bytes = 4;
         REQUIRE(ArrowArrayAppendBytes(&b.array, bv) == NANOARROW_OK);
-        finish(&b.array);
+        finish_building(&b.array);
 
         Series s = test_types::import_series(&b.schema, &b.array);
         REQUIRE(s.valid());
@@ -222,9 +182,7 @@ TEST_SUITE("dataframe_arrow_types") {
         REQUIRE(d != nullptr);
         CHECK(dstd::String(d, 4) == "abcd");
 
-        arrow::Batch out = test_types::exported(s);
-        Series back = test_types::import_series(out.schema(), out.array());
-        REQUIRE(back.valid());
+        Series back = bridge_round_trip(s);
         CHECK(back.data_type() == expected);
     }
 
@@ -232,12 +190,10 @@ TEST_SUITE("dataframe_arrow_types") {
         BuiltArrow b;
         REQUIRE(ArrowSchemaInitFromType(
                     &b.schema, NANOARROW_TYPE_LARGE_STRING) == NANOARROW_OK);
-        REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-                NANOARROW_OK);
-        REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+        start_appending(b);
         append_str(&b.array, "hello");
         append_str(&b.array, "large string world");
-        finish(&b.array);
+        finish_building(&b.array);
 
         Series s = test_types::import_series(&b.schema, &b.array);
         REQUIRE(s.valid());
@@ -280,24 +236,20 @@ TEST_SUITE("dataframe_arrow_types") {
                 NANOARROW_OK);
         REQUIRE(ArrowSchemaSetType(b.schema.children[0],
                                    NANOARROW_TYPE_INT64) == NANOARROW_OK);
-        REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-                NANOARROW_OK);
-        REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+        start_appending(b);
         append_i64(b.array.children[0], 1);
         append_i64(b.array.children[0], 2);
         REQUIRE(ArrowArrayFinishElement(&b.array) == NANOARROW_OK);
         append_i64(b.array.children[0], 3);
         REQUIRE(ArrowArrayFinishElement(&b.array) == NANOARROW_OK);
-        finish(&b.array);
+        finish_building(&b.array);
 
         Series s = test_types::import_series(&b.schema, &b.array);
         REQUIRE(s.valid());
         CHECK(s.data_type() == large_list_of(scalar(TypeId::Int64)));
         REQUIRE(s.length() == 2);
 
-        arrow::Batch out = test_types::exported(s);
-        Series back = test_types::import_series(out.schema(), out.array());
-        REQUIRE(back.valid());
+        Series back = bridge_round_trip(s);
         CHECK(back.data_type() == large_list_of(scalar(TypeId::Int64)));
         REQUIRE(back.length() == 2);
     }
@@ -310,16 +262,14 @@ TEST_SUITE("dataframe_arrow_types") {
                                             2) == NANOARROW_OK);
         REQUIRE(ArrowSchemaSetType(b.schema.children[0],
                                    NANOARROW_TYPE_INT64) == NANOARROW_OK);
-        REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-                NANOARROW_OK);
-        REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+        start_appending(b);
         append_i64(b.array.children[0], 10);
         append_i64(b.array.children[0], 11);
         REQUIRE(ArrowArrayFinishElement(&b.array) == NANOARROW_OK);
         append_i64(b.array.children[0], 20);
         append_i64(b.array.children[0], 21);
         REQUIRE(ArrowArrayFinishElement(&b.array) == NANOARROW_OK);
-        finish(&b.array);
+        finish_building(&b.array);
 
         Series s = test_types::import_series(&b.schema, &b.array);
         REQUIRE(s.valid());
@@ -328,9 +278,7 @@ TEST_SUITE("dataframe_arrow_types") {
         CHECK(s.data_type().fixed_size() == 2);
         REQUIRE(s.length() == 2);
 
-        arrow::Batch out = test_types::exported(s);
-        Series back = test_types::import_series(out.schema(), out.array());
-        REQUIRE(back.valid());
+        Series back = bridge_round_trip(s);
         CHECK(back.data_type() == expected);
     }
 
@@ -343,9 +291,7 @@ TEST_SUITE("dataframe_arrow_types") {
                                    NANOARROW_TYPE_STRING) == NANOARROW_OK);
         REQUIRE(ArrowSchemaSetType(entries->children[1],
                                    NANOARROW_TYPE_INT64) == NANOARROW_OK);
-        REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-                NANOARROW_OK);
-        REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+        start_appending(b);
         ArrowArray* entries_arr = b.array.children[0];
         append_str(entries_arr->children[0], "a");
         append_i64(entries_arr->children[1], 1);
@@ -354,7 +300,7 @@ TEST_SUITE("dataframe_arrow_types") {
         append_i64(entries_arr->children[1], 2);
         REQUIRE(ArrowArrayFinishElement(entries_arr) == NANOARROW_OK);
         REQUIRE(ArrowArrayFinishElement(&b.array) == NANOARROW_OK);
-        finish(&b.array);
+        finish_building(&b.array);
 
         Series s = test_types::import_series(&b.schema, &b.array);
         REQUIRE(s.valid());
@@ -365,9 +311,7 @@ TEST_SUITE("dataframe_arrow_types") {
               TypeId::List);
         REQUIRE(s.length() == 1);
 
-        arrow::Batch out = test_types::exported(s);
-        Series back = test_types::import_series(out.schema(), out.array());
-        REQUIRE(back.valid());
+        Series back = bridge_round_trip(s);
         CHECK(back.data_type() == expected);
         REQUIRE(back.length() == 1);
     }
@@ -379,13 +323,11 @@ TEST_SUITE("dataframe_arrow_types") {
         REQUIRE(ArrowSchemaSetTypeDateTime(
                     b.schema.children[0], NANOARROW_TYPE_TIMESTAMP,
                     NANOARROW_TIME_UNIT_MICRO, "UTC") == NANOARROW_OK);
-        REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-                NANOARROW_OK);
-        REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+        start_appending(b);
         append_i64(b.array.children[0], 100);
         append_i64(b.array.children[0], 200);
         REQUIRE(ArrowArrayFinishElement(&b.array) == NANOARROW_OK);
-        finish(&b.array);
+        finish_building(&b.array);
 
         Series s = test_types::import_series(&b.schema, &b.array);
         REQUIRE(s.valid());
@@ -394,9 +336,7 @@ TEST_SUITE("dataframe_arrow_types") {
         CHECK(s.data_type().fields[0].type.time_unit() == TimeUnit::Micro);
         CHECK(s.data_type().fields[0].type.timezone() == "UTC");
 
-        arrow::Batch out = test_types::exported(s);
-        Series back = test_types::import_series(out.schema(), out.array());
-        REQUIRE(back.valid());
+        Series back = bridge_round_trip(s);
         CHECK(back.data_type() == expected);
     }
 
@@ -417,9 +357,7 @@ TEST_SUITE("dataframe_arrow_types") {
         REQUIRE(ArrowSchemaSetName(b.schema.children[1], "amount") ==
                 NANOARROW_OK);
 
-        REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-                NANOARROW_OK);
-        REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+        start_appending(b);
         append_i64(b.array.children[0], 1700000000000000LL);
         struct ArrowDecimal dec;
         ArrowDecimalInit(&dec, 128, 38, 9);
@@ -427,7 +365,7 @@ TEST_SUITE("dataframe_arrow_types") {
         REQUIRE(ArrowArrayAppendDecimal(b.array.children[1], &dec) ==
                 NANOARROW_OK);
         REQUIRE(ArrowArrayFinishElement(&b.array) == NANOARROW_OK);
-        finish(&b.array);
+        finish_building(&b.array);
 
         Series s = test_types::import_series(&b.schema, &b.array);
         REQUIRE(s.valid());
@@ -436,9 +374,7 @@ TEST_SUITE("dataframe_arrow_types") {
                        {"amount", decimal128(38, 9), true}});
         CHECK(s.data_type() == expected);
 
-        arrow::Batch out = test_types::exported(s);
-        Series back = test_types::import_series(out.schema(), out.array());
-        REQUIRE(back.valid());
+        Series back = bridge_round_trip(s);
         CHECK(back.data_type() == expected);
     }
 
@@ -447,13 +383,11 @@ TEST_SUITE("dataframe_arrow_types") {
         REQUIRE(ArrowSchemaInitFromType(
                     &b.schema, NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO) ==
                 NANOARROW_OK);
-        REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-                NANOARROW_OK);
-        REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+        start_appending(b);
         struct ArrowInterval iv;
         ArrowIntervalInit(&iv, NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO);
         REQUIRE(ArrowArrayAppendInterval(&b.array, &iv) == NANOARROW_OK);
-        finish(&b.array);
+        finish_building(&b.array);
 
         auto imported =
             arrow::series_from_arrow(arrow::Batch::adopt(&b.schema, &b.array));
@@ -466,11 +400,9 @@ TEST_SUITE("dataframe_arrow_types") {
         REQUIRE(ArrowSchemaSetTypeDateTime(&b.schema, NANOARROW_TYPE_TIMESTAMP,
                                            NANOARROW_TIME_UNIT_MICRO,
                                            nullptr) == NANOARROW_OK);
-        REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-                NANOARROW_OK);
-        REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+        start_appending(b);
         append_i64(&b.array, 7);
-        finish(&b.array);
+        finish_building(&b.array);
 
         Series s = test_types::import_series(&b.schema, &b.array);
         REQUIRE(s.valid());
@@ -516,12 +448,10 @@ Series import_all_valid(std::int64_t nulls) {
     ArrowSchemaInit(&b.schema);
     REQUIRE(ArrowSchemaSetType(&b.schema, NANOARROW_TYPE_INT64) ==
             NANOARROW_OK);
-    REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-            NANOARROW_OK);
-    REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+    start_appending(b);
     for (std::int64_t v = 0; v < 3; ++v) append_i64(&b.array, v);
     REQUIRE(ArrowArrayAppendNull(&b.array, 1) == NANOARROW_OK);
-    finish(&b.array);
+    finish_building(&b.array);
     REQUIRE(b.array.buffers[0] != nullptr);
     auto* bits =
         static_cast<std::uint8_t*>(const_cast<void*>(b.array.buffers[0]));
@@ -546,12 +476,10 @@ TEST_CASE("an imported column with a null keeps its validity bitmap") {
     ArrowSchemaInit(&b.schema);
     REQUIRE(ArrowSchemaSetType(&b.schema, NANOARROW_TYPE_INT64) ==
             NANOARROW_OK);
-    REQUIRE(ArrowArrayInitFromSchema(&b.array, &b.schema, nullptr) ==
-            NANOARROW_OK);
-    REQUIRE(ArrowArrayStartAppending(&b.array) == NANOARROW_OK);
+    start_appending(b);
     append_i64(&b.array, 1);
     REQUIRE(ArrowArrayAppendNull(&b.array, 1) == NANOARROW_OK);
-    finish(&b.array);
+    finish_building(&b.array);
     b.array.null_count = -1;
     Series s = test_types::import_series(&b.schema, &b.array);
     REQUIRE(s.valid());

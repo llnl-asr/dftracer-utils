@@ -23,11 +23,13 @@
 #include <index_test_helpers.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/trace_index_helpers.h>
 
 #include <algorithm>
 #include <random>
 
 using namespace dftracer::utils;
+using trace_index_helpers::count_rows;
 
 namespace {
 
@@ -71,17 +73,9 @@ dstd::String write_fixture(dstd::CStringView dir) {
 // `body` as `<name>.pfw.gz` over gzip members of about `member` bytes.
 dstd::String write_members(dstd::CStringView dir, dstd::StringView name,
                            dstd::StringView body, std::size_t member = 1024) {
-    const auto plain = dstd::String(dir) + "/" + dstd::String(name) + ".pfw";
-    {
-        dstd::fs::write_file(dstd::PathView(plain), body).discard();
-    }
-    const auto gz = plain + ".gz";
-    REQUIRE(
-        dftu_utils_test::compress_file_to_gzip_multimember(plain, gz, member));
-    dstd::fs::remove(plain).discard();
-    return gz;
+    return trace_index_helpers::write_multimember_gz(
+        dir, dstd::String(name) + ".pfw", body, member);
 }
-
 // 110 events over several members: `a` on 100 of them, `b` on 10.
 dstd::String write_budget_trace(dstd::CStringView dir) {
     dstd::String body = "[\n";
@@ -91,27 +85,6 @@ dstd::String write_budget_trace(dstd::CStringView dir) {
                               : R"({"b":)" + dstd::to_string(i) + "}");
     body += "]\n";
     return write_members(dir, "budget", body);
-}
-
-std::size_t count_rows(dstd::CStringView trace, dstd::CStringView index_dir,
-                       dstd::StringView query, bool skip_pruning) {
-    auto run = [&]() -> coro::CoroTask<std::size_t> {
-        trace::reader::TraceReader reader(
-            {.file_path = dstd::String(trace),
-             .index_dir = dstd::String(index_dir)});
-        trace::reader::ReadConfig cfg;
-        cfg.query = query;
-        cfg.skip_pruning = skip_pruning;
-        auto gen = dftu_utils_test::ok_items(reader.read_json(cfg));
-        std::size_t n = 0;
-        while (true) {
-            auto line = co_await gen.next();
-            if (!line) break;
-            ++n;
-        }
-        co_return n;
-    };
-    return dftu_utils_test::ok(run().get());
 }
 
 trace::index::IndexerOptions options(dstd::CStringView index_dir,
@@ -126,6 +99,42 @@ struct Indexed {
     dstd::String trace;
     dstd::String index_path;
 };
+
+trace::index::Indexer open_in(dstd::StringView trace, dstd::CStringView idx,
+                              std::size_t budget = 0) {
+    return dftu_utils_test::ok(trace::index::Indexer::open(
+        {dstd::String(trace)}, options(idx, budget)));
+}
+
+Indexed build_in(dstd::StringView trace, dstd::CStringView idx,
+                 std::size_t budget = 0) {
+    auto ix = open_in(trace, idx, budget);
+    return {dstd::String(trace), dftu_utils_test::ok(ix.build()).index_path};
+}
+
+struct BuiltBody {
+    dstd::String trace;
+    dstd::String idx;
+    trace::index::Indexer ix;
+    Indexed t;
+};
+
+BuiltBody build_body(dstd::CStringView dir, dstd::StringView name,
+                     dstd::StringView body) {
+    dstd::String trace = write_members(dir, name, body);
+    dstd::String idx = dstd::String(dir) + "/idx";
+    auto ix = open_in(trace, idx);
+    Indexed t{trace, dftu_utils_test::ok(ix.build()).index_path};
+    return {std::move(trace), std::move(idx), std::move(ix), std::move(t)};
+}
+
+void check_budget_evidence(const dstd::Map<dstd::String, std::uint64_t>& now,
+                           const dstd::Map<dstd::String, std::uint64_t>& then) {
+    for (const char* changed : {"zonemap", "bloom", "counts"})
+        CHECK(now.at(changed) != then.at(changed));
+    for (const char* same : {"postings", "dft.stats", "core.catalog"})
+        CHECK(now.at(same) == then.at(same));
+}
 
 dstd::Vector<dstd::String> zonemap_paths(const Indexed& t) {
     const auto snapshot = dftu_utils_test::index_snapshot(t.index_path);
@@ -248,8 +257,7 @@ TEST_SUITE("PathCatalog") {
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = write_fixture(env.dir());
         const auto idx = env.dir() + "/idx";
-        auto ix = dftu_utils_test::ok(trace::index::Indexer::open(
-            {dstd::String(dstd::StringView(trace))}, options(idx)));
+        auto ix = open_in(trace, idx);
         const auto st = dftu_utils_test::ok(ix.build());
         const auto cat = catalog_of(trace, st.index_path);
 
@@ -258,17 +266,24 @@ TEST_SUITE("PathCatalog") {
             REQUIRE_MESSAGE(cat.count(key), p);
             return cat.at(key).type;
         };
-        CHECK(type_of("args.size") == trace::index::store::PathType::Int);
-        CHECK(type_of("args.ratio") == trace::index::store::PathType::Double);
-        CHECK(type_of("args.flag") == trace::index::store::PathType::Bool);
-        CHECK(type_of("args.big") == trace::index::store::PathType::Uint);
-        CHECK(type_of("args.io.off") == trace::index::store::PathType::Int);
-        CHECK(type_of("args.io.mode") == trace::index::store::PathType::String);
-        CHECK(type_of("args.hosts.0") == trace::index::store::PathType::String);
-        CHECK(type_of("args.hosts.1") == trace::index::store::PathType::String);
-        CHECK(type_of("args.mix") == trace::index::store::PathType::Mixed);
-        CHECK(type_of("args.nul") == trace::index::store::PathType::NullValue);
-        CHECK(type_of("type") == trace::index::store::PathType::String);
+        using PathType = trace::index::store::PathType;
+        const dstd::Pair<dstd::StringView, PathType> expected[] = {
+            {"args.size", PathType::Int},
+            {"args.ratio", PathType::Double},
+            {"args.flag", PathType::Bool},
+            {"args.big", PathType::Uint},
+            {"args.io.off", PathType::Int},
+            {"args.io.mode", PathType::String},
+            {"args.hosts.0", PathType::String},
+            {"args.hosts.1", PathType::String},
+            {"args.mix", PathType::Mixed},
+            {"args.nul", PathType::NullValue},
+            {"type", PathType::String},
+        };
+        for (const auto& [path, type] : expected) {
+            CAPTURE(path);
+            CHECK(type_of(path) == type);
+        }
         CHECK(cat.at("args.size").count == 200);
         CHECK(cat.at("args.nul").count == 0);
         CHECK(cat.at("args.retry").count == 1);
@@ -291,11 +306,7 @@ TEST_SUITE("PathCatalog") {
         const auto trace =
             dftu_utils_test::write_gz_trace(env.dir() + "/empty.pfw.gz", body);
         const auto idx = env.dir() + "/idx";
-        const auto st = dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                trace::index::Indexer::open(
-                    {dstd::String(dstd::StringView(trace))}, options(idx)))
-                .build());
+        const auto st = build_in(trace, idx);
         const auto cat = catalog_of(trace, st.index_path);
         REQUIRE(cat.count("args.tags"));
         REQUIRE(cat.count("args.opts"));
@@ -314,21 +325,20 @@ TEST_SUITE("PathCatalog") {
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = write_fixture(env.dir());
         const auto idx = env.dir() + "/idx";
-        const auto st = dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                trace::index::Indexer::open(
-                    {dstd::String(dstd::StringView(trace))}, options(idx)))
-                .build());
+        const auto st = build_in(trace, idx);
         const auto cols = column_types(trace, st.index_path);
-        CHECK(cols.at("size") == trace::index::store::ColumnType::Int64);
-        CHECK(cols.at("flag") == trace::index::store::ColumnType::Int64);
-        CHECK(cols.at("ratio") == trace::index::store::ColumnType::Float64);
-        CHECK(cols.at("big") == trace::index::store::ColumnType::Float64);
-        CHECK(cols.at("io.off") == trace::index::store::ColumnType::Int64);
-        CHECK(cols.at("hosts.1") == trace::index::store::ColumnType::String);
-        CHECK(cols.at("mix") == trace::index::store::ColumnType::Json);
-        CHECK(cols.at("retry") == trace::index::store::ColumnType::Int64);
-        CHECK(cols.at("type") == trace::index::store::ColumnType::String);
+        using ColumnType = trace::index::store::ColumnType;
+        const dstd::Pair<dstd::StringView, ColumnType> expected[] = {
+            {"size", ColumnType::Int64},    {"flag", ColumnType::Int64},
+            {"ratio", ColumnType::Float64}, {"big", ColumnType::Float64},
+            {"io.off", ColumnType::Int64},  {"hosts.1", ColumnType::String},
+            {"mix", ColumnType::Json},      {"retry", ColumnType::Int64},
+            {"type", ColumnType::String},
+        };
+        for (const auto& [column, type] : expected) {
+            CAPTURE(column);
+            CHECK(cols.at(dstd::String(column)) == type);
+        }
         CHECK_FALSE(cols.count("nul"));
     }
 
@@ -336,11 +346,7 @@ TEST_SUITE("PathCatalog") {
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = write_budget_trace(env.dir());
         const auto idx = env.dir() + "/idx";
-        const auto st = dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                trace::index::Indexer::open(
-                    {dstd::String(dstd::StringView(trace))}, options(idx, 1)))
-                .build());
+        const auto st = build_in(trace, idx, 1);
         {
             const Indexed built{trace, st.index_path};
             const auto zones = zonemap_paths(built);
@@ -359,8 +365,7 @@ TEST_SUITE("PathCatalog") {
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = write_budget_trace(env.dir());
         const auto idx = env.dir() + "/idx";
-        auto before_ix = dftu_utils_test::ok(trace::index::Indexer::open(
-            {dstd::String(dstd::StringView(trace))}, options(idx, 1)));
+        auto before_ix = open_in(trace, idx, 1);
         dftu_utils_test::ok(before_ix.build());
         auto hashes = [&](const trace::index::Indexer& ix) {
             dstd::Map<dstd::String, std::uint64_t> out;
@@ -369,15 +374,11 @@ TEST_SUITE("PathCatalog") {
             return out;
         };
         const auto before = hashes(before_ix);
-        auto after_ix = dftu_utils_test::ok(trace::index::Indexer::open(
-            {dstd::String(dstd::StringView(trace))}, options(idx, 2)));
+        auto after_ix = open_in(trace, idx, 2);
         CHECK(dftu_utils_test::ok(after_ix.status()).needs_work.size() == 1);
         CHECK(dftu_utils_test::ok(after_ix.build()).indexed == 1);
         const auto after = hashes(after_ix);
-        for (const char* changed : {"zonemap", "bloom", "counts"})
-            CHECK(after.at(changed) != before.at(changed));
-        for (const char* same : {"postings", "dft.stats", "core.catalog"})
-            CHECK(after.at(same) == before.at(same));
+        check_budget_evidence(after, before);
         CHECK(dftu_utils_test::ok(after_ix.status()).needs_work.empty());
 
         auto share = options(idx, 2);
@@ -387,10 +388,7 @@ TEST_SUITE("PathCatalog") {
         CHECK(dftu_utils_test::ok(share_ix.status()).needs_work.size() == 1);
         CHECK(dftu_utils_test::ok(share_ix.build()).indexed == 1);
         const auto shared = hashes(share_ix);
-        for (const char* changed : {"zonemap", "bloom", "counts"})
-            CHECK(shared.at(changed) != after.at(changed));
-        for (const char* same : {"postings", "dft.stats", "core.catalog"})
-            CHECK(shared.at(same) == after.at(same));
+        check_budget_evidence(shared, after);
     }
 
     TEST_CASE("a stats share outside (0, 1] is an error naming it") {
@@ -424,11 +422,7 @@ TEST_SUITE("PathCatalog") {
             body += event(i, "read", args + "}");
         }
         body += "]\n";
-        const auto trace = write_members(env.dir(), "wide", body);
-        const auto idx = env.dir() + "/idx";
-        auto ix = dftu_utils_test::ok(trace::index::Indexer::open(
-            {dstd::String(dstd::StringView(trace))}, options(idx)));
-        const Indexed t{trace, dftu_utils_test::ok(ix.build()).index_path};
+        auto [trace, idx, ix, t] = build_body(env.dir(), "wide", body);
         const auto zones = zonemap_paths(t);
         for (int j = 0; j < 400; ++j)
             CHECK_MESSAGE(has(zones, "p" + dstd::to_string(1000 + j)), j);
@@ -502,8 +496,7 @@ TEST_SUITE("PathCatalog") {
         body += "]\n";
         const auto trace = write_members(env.dir(), "capped", body, 4096);
         auto build = [&](dstd::CStringView idx) {
-            auto ix = dftu_utils_test::ok(trace::index::Indexer::open(
-                {dstd::String(dstd::StringView(trace))}, options(idx)));
+            auto ix = open_in(trace, idx);
             return Indexed{trace, dftu_utils_test::ok(ix.build()).index_path};
         };
         const auto t = build(env.dir() + "/idx");
@@ -551,11 +544,7 @@ TEST_SUITE("Absence") {
             body += event(i, "read", args + "}");
         }
         body += "]\n";
-        const auto trace = write_members(env.dir(), "absent", body);
-        const auto idx = env.dir() + "/idx";
-        auto ix = dftu_utils_test::ok(trace::index::Indexer::open(
-            {dstd::String(dstd::StringView(trace))}, options(idx)));
-        const Indexed t{trace, dftu_utils_test::ok(ix.build()).index_path};
+        auto [trace, idx, ix, t] = build_body(env.dir(), "absent", body);
         const auto all = chunk_count(ix);
         dstd::Set<std::uint64_t> with_x;
         for (const auto& [chunk, zone] : zones_of(t, "x")) {
@@ -592,14 +581,7 @@ TEST_SUITE("Absence") {
         body += "]\n";
         const auto trace = write_members(env.dir(), "small", body);
         const auto idx = env.dir() + "/idx";
-        const Indexed t{
-            trace,
-            dftu_utils_test::ok(
-                dftu_utils_test::ok(
-                    trace::index::Indexer::open(
-                        {dstd::String(dstd::StringView(trace))}, options(idx)))
-                    .build())
-                .index_path};
+        const Indexed t = build_in(trace, idx);
         const auto snapshot = dftu_utils_test::index_snapshot(t.index_path);
         const auto file =
             dftu_utils_test::require_indexed_file(snapshot, trace);
@@ -649,14 +631,7 @@ TEST_SUITE("Absence") {
         body += "]\n";
         const auto trace = write_members(env.dir(), "random", body);
         const auto idx = env.dir() + "/idx";
-        const Indexed t{
-            trace,
-            dftu_utils_test::ok(
-                dftu_utils_test::ok(
-                    trace::index::Indexer::open(
-                        {dstd::String(dstd::StringView(trace))}, options(idx)))
-                    .build())
-                .index_path};
+        const Indexed t = build_in(trace, idx);
         dstd::Vector<dstd::String> queries;
         for (const char* p : {"x", "s", "n", "o", "e", "missing"}) {
             const dstd::String f(p);
@@ -698,11 +673,7 @@ TEST_SUITE("TopLevelShadow") {
             body += o;
         }
         body += "]\n";
-        const auto trace = write_members(env.dir(), "shadow", body);
-        const auto idx = env.dir() + "/idx";
-        auto ix = dftu_utils_test::ok(trace::index::Indexer::open(
-            {dstd::String(dstd::StringView(trace))}, options(idx)));
-        const Indexed t{trace, dftu_utils_test::ok(ix.build()).index_path};
+        auto [trace, idx, ix, t] = build_body(env.dir(), "shadow", body);
         check_full_scan(
             t, idx,
             {R"(cat == "POSIX")", "id == 5", "id > 150", "id < 50",

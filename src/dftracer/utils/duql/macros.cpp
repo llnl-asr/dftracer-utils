@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/fatal.h>
+#include <dftracer/utils/dstd/files_with_extension.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/function.h>
@@ -316,18 +317,9 @@ dstd::Result<void> load_locked(PathRegistry& r, dstd::StringView path_text) {
     auto is_dir = dstd::fs::is_directory(path);
     if (!is_dir.has_value()) return dstd::Unexpected(is_dir.error());
     if (!*is_dir) return load_file(r, path);
-    dstd::Vector<dstd::Path> files;
-    auto dir = dstd::fs::Dir::open(path);
-    if (!dir) return dstd::Unexpected(dir.error());
-    auto listing = dir->entries();
-    if (!listing) return dstd::Unexpected(listing.error());
-    for (const dstd::fs::DirEntry& e : *listing) {
-        if (dstd::PathView(e.name).extension() != ".duql") continue;
-        const auto st = dir->stat(e.name);
-        if (st && st->kind == dstd::fs::FileKind::File) {
-            files.push_back(path / e.name);
-        }
-    }
+    auto found = dstd::fs::files_with_extension(path, ".duql");
+    if (!found) return dstd::Unexpected(found.error());
+    dstd::Vector<dstd::Path>& files = *found;
     std::sort(files.begin(), files.end(),
               [](const dstd::Path& a, const dstd::Path& b) {
                   return a.str() < b.str();

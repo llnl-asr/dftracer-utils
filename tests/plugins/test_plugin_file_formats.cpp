@@ -155,6 +155,18 @@ dstd::StringView toy_sink_option(dstd::CStringView symbol) {
 
 void remove_file(dstd::CStringView name) { std::remove(name.c_str()); }
 
+dstd::String scan_error(const LazyFrame& lf) {
+    REQUIRE(!lf.status().has_value());
+    return lf.status().error().c_str();
+}
+
+void check_mentions(dstd::StringView message, dstd::StringView first,
+                    dstd::StringView second) {
+    INFO("message: ", message);
+    CHECK(message.find(first) != dstd::StringView::npos);
+    CHECK(message.find(second) != dstd::StringView::npos);
+}
+
 }  // namespace
 
 TEST_CASE("scan_file reads every chunk of a file its plugin's format claims") {
@@ -202,10 +214,8 @@ TEST_CASE("a file no format claims is an error naming the path") {
     const dstd::String path = write_temp("toy_unknown.bin", "NOPE\n1 x\n");
 
     LazyFrame lf = LazyFrame::scan_file(path);
-    REQUIRE(!lf.status().has_value());
-    const dstd::String message = lf.status().error().c_str();
-    CHECK(message.find("no format claims") != dstd::String::npos);
-    CHECK(message.find(path.c_str()) != dstd::String::npos);
+    const dstd::String message = scan_error(lf);
+    check_mentions(message, "no format claims", path);
     CHECK(!run(lf).has_value());
     remove_file(path.c_str());
 }
@@ -215,10 +225,8 @@ TEST_CASE("two formats claiming one file is an error naming both") {
     const dstd::String path = write_temp("toy_tie.toy", TOY_ROWS);
 
     LazyFrame lf = LazyFrame::scan_file(path);
-    REQUIRE(!lf.status().has_value());
-    const dstd::String message = lf.status().error().c_str();
-    CHECK(message.find("toy_format.rows") != dstd::String::npos);
-    CHECK(message.find("toy_format_tie.rows") != dstd::String::npos);
+    const dstd::String message = scan_error(lf);
+    check_mentions(message, "toy_format.rows", "toy_format_tie.rows");
     CHECK(!run(lf).has_value());
     remove_file(path.c_str());
 }
@@ -229,8 +237,7 @@ TEST_CASE("a format's open error reaches the caller with its message") {
     const dstd::String path = write_temp("toy_fail.toy", "FAIL\n1 x\n");
 
     LazyFrame lf = LazyFrame::scan_file(path);
-    REQUIRE(!lf.status().has_value());
-    const dstd::String message = lf.status().error().c_str();
+    const dstd::String message = scan_error(lf);
     CHECK(message.find("first line says FAIL") != dstd::String::npos);
     remove_file(path.c_str());
 }
@@ -430,8 +437,7 @@ TEST_CASE("a sink without write is refused and named") {
         plugins::host::Plugins::Builder().add(TOY_BAD_SINK_PLUGIN_PATH).build();
     REQUIRE(!built.has_value());
     const dstd::String message = built.error().c_str();
-    CHECK(message.find("toy_bad_sink.out") != dstd::String::npos);
-    CHECK(message.find("write") != dstd::String::npos);
+    check_mentions(message, "toy_bad_sink.out", "write");
 }
 
 TEST_CASE("LazyFrame::sink writes every row in order to the plugin sink") {
@@ -498,8 +504,7 @@ TEST_CASE("an unknown sink name names the registered sinks") {
     const auto failed = default_runtime().submit(lf.sink("no_such.sink")).get();
     REQUIRE(!failed.has_value());
     const dstd::String message = failed.error().c_str();
-    CHECK(message.find("no sink named 'no_such.sink'") != dstd::String::npos);
-    CHECK(message.find("toy_sink.out") != dstd::String::npos);
+    check_mentions(message, "no sink named 'no_such.sink'", "toy_sink.out");
 }
 
 TEST_CASE("the C ABI sink writes the same rows and reports the same totals") {

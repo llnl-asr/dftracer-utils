@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/python/core/arrow_batch_capsule.h>
 #include <dftracer/utils/python/core/arrow_helpers.h>
+#include <dftracer/utils/python/core/errors.h>
 
 namespace dftracer::utils::python::core {
 
@@ -22,18 +23,6 @@ PyObject *wrap_arrow_result(Batch result) {
     return (PyObject *)cap;
 }
 
-namespace {
-
-void stream_capsule_destructor(PyObject *cap) {
-    auto *s = static_cast<ArrowArrayStream *>(
-        PyCapsule_GetPointer(cap, "arrow_array_stream"));
-    if (s == nullptr) return;
-    if (s->release != nullptr) s->release(s);
-    dstd::UniquePtr<ArrowArrayStream>(s).reset();
-}
-
-}  // namespace
-
 bool no_requested_schema(PyObject *requested_schema) {
     if (requested_schema != nullptr && requested_schema != Py_None) {
         PyErr_SetString(PyExc_NotImplementedError,
@@ -44,15 +33,63 @@ bool no_requested_schema(PyObject *requested_schema) {
     return true;
 }
 
-PyObject *stream_capsule(dstd::UniquePtr<ArrowArrayStream> stream) {
-    PyObject *cap = PyCapsule_New(stream.get(), "arrow_array_stream",
-                                  stream_capsule_destructor);
+namespace {
+
+template <class T>
+PyObject *capsule_of(dstd::UniquePtr<T> object) {
+    PyObject *cap = PyCapsule_New(object.get(), ARROW_CAPSULE_NAME<T>,
+                                  release_arrow_capsule<T>);
     if (cap == nullptr) {
-        if (stream->release != nullptr) stream->release(stream.get());
+        if (object->release != nullptr) object->release(object.get());
         return nullptr;
     }
-    stream.release();
+    object.release();
     return cap;
+}
+
+}  // namespace
+
+PyObject *stream_capsule(dstd::UniquePtr<ArrowArrayStream> stream) {
+    return capsule_of(std::move(stream));
+}
+
+dstd::UniquePtr<ArrowArrayStream> take_arrow_stream(PyObject *obj) {
+    PyObject *cap = PyObject_CallMethod(obj, "__arrow_c_stream__", nullptr);
+    if (cap == nullptr) return nullptr;
+    auto *stream = static_cast<ArrowArrayStream *>(
+        PyCapsule_GetPointer(cap, ARROW_CAPSULE_NAME<ArrowArrayStream>));
+    if (stream == nullptr) {
+        Py_DECREF(cap);
+        return nullptr;
+    }
+    auto moved = dstd::make_unique<ArrowArrayStream>(*stream);
+    stream->release = nullptr;
+    Py_DECREF(cap);
+    return moved;
+}
+
+PyObject *array_capsules(dstd::Result<Batch> batch) {
+    if (!batch) {
+        set_py_error(batch.error());
+        return nullptr;
+    }
+    auto schema = dstd::make_unique<ArrowSchema>();
+    auto array = dstd::make_unique<ArrowArray>();
+    batch->release_into(schema.get(), array.get());
+    PyObject *scap = capsule_of(std::move(schema));
+    if (scap == nullptr) {
+        if (array->release != nullptr) array->release(array.get());
+        return nullptr;
+    }
+    PyObject *acap = capsule_of(std::move(array));
+    if (acap == nullptr) {
+        Py_DECREF(scap);
+        return nullptr;
+    }
+    PyObject *result = PyTuple_Pack(2, scap, acap);
+    Py_DECREF(scap);
+    Py_DECREF(acap);
+    return result;
 }
 
 }  // namespace dftracer::utils::python::core

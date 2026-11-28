@@ -20,6 +20,7 @@
 
 #define DFTRACER_UTILS_MEMORY_PROBE_DEFINE_NEW
 #include <bench_ok.h>
+#include <bench_trace.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/scope.h>
@@ -303,26 +304,11 @@ void genesis(const Paths& p) {
         [&](coro::Scope& ctx) { return genesis_run(ctx, p.genesis_root); });
 }
 
-dstd::String trace_text(std::int64_t lines) {
-    static const char* const NAMES[] = {"read", "write", "open", "close"};
-    dstd::String out;
-    for (std::int64_t i = 0; i < lines; ++i) {
-        out += R"({"ph":1,"name":")";
-        out += NAMES[i % 4];
-        out += R"(","cat":"POSIX","pid":)" + dstd::to_string(i % 4);
-        out += R"(,"tid":1,"ts":)" + dstd::to_string(1000 + i * 10);
-        out += R"(,"dur":)" + dstd::to_string(1 + i % 50);
-        out +=
-            R"(,"args":{"fname":"/data/f)" + dstd::to_string(i % 8) + "\"}}\n";
-    }
-    return out;
-}
-
 Paths prepare(dstd::StringView dir, const Sizes& s) {
     dstd::fs::remove_all(dir).discard();
     Paths p;
     p.trace = dstd::String(dir) + "/trace/smoke.pfw.gz";
-    write_gz(p.trace, trace_text(s.trace_lines));
+    write_gz(p.trace, dftu::bench::smoke_trace_text(s.trace_lines));
     p.index_dir = dstd::String(dir) + "/index";
     const dstd::String run =
         dstd::String(dir) + "/genesis/app1/sys1/in1/nodes_1/ppn_1";

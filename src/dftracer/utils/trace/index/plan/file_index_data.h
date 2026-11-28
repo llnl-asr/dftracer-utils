@@ -112,6 +112,13 @@ struct FileIndexData {
    private:
     bool current(IndexExtension ext);
 
+    /// The granules of the evidence of `ext` for `path`, decoded by
+    /// `fill(out, granule, bytes)` into the entry of `cache`. A failed read
+    /// leaves the entry empty and is kept as @ref error.
+    template <class Cache, class Fill>
+    const auto& evidence(Cache& cache, dstd::StringView path,
+                         IndexExtension ext, Fill fill);
+
     dstd::HashMap<std::uint16_t, bool> current_;
     dstd::Optional<Catalog> catalog_;
     dstd::StringViewMap<dstd::Optional<dstd::String>> evidence_names_;

@@ -190,6 +190,11 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> encode_record(
     RecordKind kind, std::uint64_t sequence, std::uint64_t prev_offset,
     std::uint64_t offset, std::initializer_list<RecordItem> items);
 
+/// The body size in a record header of at least RECORD_HEADER_BYTES bytes, once
+/// its magic and kind are checked. A Parse error when either is wrong.
+dstd::Expected<std::uint32_t, dstd::Error> record_body_size(
+    dstd::ByteView header);
+
 dstd::Expected<Record, dstd::Error> decode_record(dstd::ByteView bytes);
 
 /// Moves a record encode_record built to `offset`: rewrites the offset it

@@ -145,48 +145,41 @@ def make_strings(rows: int, lo: int, hi: int, seed: int, alphabet=ALPHABET) -> p
 # name -> (expression, eager Series.str call, pandas .str call)
 def methods() -> Dict[str, Tuple[Callable, Callable, Callable]]:
     c = col("s")
+
+    def same(name: str, *args: object):
+        """The method of that name with those arguments, the same on all three."""
+        return (
+            getattr(c, name)(*args),
+            lambda s: getattr(s.str, name)(*args),
+            lambda p: getattr(p.str, name)(*args),
+        )
+
     return {
-        "capitalize": (c.capitalize(), lambda s: s.str.capitalize(), lambda p: p.str.capitalize()),
-        "title": (c.title(), lambda s: s.str.title(), lambda p: p.str.title()),
-        "swapcase": (c.swapcase(), lambda s: s.str.swapcase(), lambda p: p.str.swapcase()),
-        "casefold": (c.casefold(), lambda s: s.str.casefold(), lambda p: p.str.casefold()),
-        "isalnum": (c.isalnum(), lambda s: s.str.isalnum(), lambda p: p.str.isalnum()),
-        "isalpha": (c.isalpha(), lambda s: s.str.isalpha(), lambda p: p.str.isalpha()),
-        "isdigit": (c.isdigit(), lambda s: s.str.isdigit(), lambda p: p.str.isdigit()),
-        "isspace": (c.isspace(), lambda s: s.str.isspace(), lambda p: p.str.isspace()),
-        "islower": (c.islower(), lambda s: s.str.islower(), lambda p: p.str.islower()),
-        "isupper": (c.isupper(), lambda s: s.str.isupper(), lambda p: p.str.isupper()),
-        "istitle": (c.istitle(), lambda s: s.str.istitle(), lambda p: p.str.istitle()),
-        "zfill": (c.zfill(26), lambda s: s.str.zfill(26), lambda p: p.str.zfill(26)),
+        "capitalize": same("capitalize"),
+        "title": same("title"),
+        "swapcase": same("swapcase"),
+        "casefold": same("casefold"),
+        "isalnum": same("isalnum"),
+        "isalpha": same("isalpha"),
+        "isdigit": same("isdigit"),
+        "isspace": same("isspace"),
+        "islower": same("islower"),
+        "isupper": same("isupper"),
+        "istitle": same("istitle"),
+        "zfill": same("zfill", 26),
         "pad_start": (
             c.pad_start(26, "*"),
             lambda s: s.str.pad_start(26, "*"),
             lambda p: p.str.pad(26, "left", "*"),
         ),
-        "center": (
-            c.center(27, "."),
-            lambda s: s.str.center(27, "."),
-            lambda p: p.str.center(27, "."),
-        ),
-        "removeprefix": (
-            c.removeprefix("ab"),
-            lambda s: s.str.removeprefix("ab"),
-            lambda p: p.str.removeprefix("ab"),
-        ),
-        "removesuffix": (
-            c.removesuffix("9"),
-            lambda s: s.str.removesuffix("9"),
-            lambda p: p.str.removesuffix("9"),
-        ),
-        "repeat": (c.repeat(2), lambda s: s.str.repeat(2), lambda p: p.str.repeat(2)),
-        "slice_replace": (
-            c.slice_replace(2, 5, "##"),
-            lambda s: s.str.slice_replace(2, 5, "##"),
-            lambda p: p.str.slice_replace(2, 5, "##"),
-        ),
-        "get": (c.get(3), lambda s: s.str.get(3), lambda p: p.str.get(3)),
-        "rfind": (c.rfind("a"), lambda s: s.str.rfind("a"), lambda p: p.str.rfind("a")),
-        "split": (c.split("-"), lambda s: s.str.split("-"), lambda p: p.str.split("-")),
+        "center": same("center", 27, "."),
+        "removeprefix": same("removeprefix", "ab"),
+        "removesuffix": same("removesuffix", "9"),
+        "repeat": same("repeat", 2),
+        "slice_replace": same("slice_replace", 2, 5, "##"),
+        "get": same("get", 3),
+        "rfind": same("rfind", "a"),
+        "split": same("split", "-"),
         "partition": (
             c.partition("-"),
             lambda s: s.str.partition("-", expand=False),
@@ -207,16 +200,8 @@ def methods() -> Dict[str, Tuple[Callable, Callable, Callable]]:
             lambda s: s.str.extract("([a-z]+)", 1),
             lambda p: p.str.extract("([a-z]+)", expand=False),
         ),
-        "findall": (
-            c.findall("[0-9]+"),
-            lambda s: s.str.findall("[0-9]+"),
-            lambda p: p.str.findall("[0-9]+"),
-        ),
-        "match": (
-            c.match("[a-z]+"),
-            lambda s: s.str.match("[a-z]+"),
-            lambda p: p.str.match("[a-z]+"),
-        ),
+        "findall": same("findall", "[0-9]+"),
+        "match": same("match", "[a-z]+"),
         "cat": (c.cat(col("t"), sep="/"), None, lambda p: p.str.cat(p, sep="/")),
     }
 

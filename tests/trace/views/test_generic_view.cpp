@@ -42,21 +42,7 @@ dstd::String write_ndjson(TestEnvironment& env, dstd::StringView name) {
                 << R"(,"io":{"off":)" << static_cast<std::int64_t>(i) * 4096
                 << R"(},"name":"x)" << i % 5 << R"("})" << "\n";
     }
-    const dstd::String gz = plain + ".gz";
-    REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
-                                                               16 * 1024));
-    dstd::fs::remove(plain).discard();
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}))
-            .build());
-    return gz;
-}
-
-View view_of(dstd::CStringView gz) {
-    return View::from_file(
-        dstd::String(gz),
-        dstd::String(dstd::String(determine_index_path(gz, ""))));
+    return gzip_and_index(plain, 16 * 1024);
 }
 
 dstd::Set<dstd::String> names_of(const dataframe::DataFrame& df) {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <coro/drive.h>
 #include <dftracer/utils/coro/async_mutex.h>
 #include <dftracer/utils/coro/detail/coro.h>
 #include <dftracer/utils/coro/executor.h>
@@ -118,14 +119,7 @@ coro::CoroTask<void> wait_beyond(std::atomic<bool>& timed_out) {
     timed_out.store(true, std::memory_order_release);
 }
 
-/// The frame the driver owns: awaiting the task is the only thing that keeps
-/// it alive, so the driver releases this handle once the coroutine is set up.
-coro::detail::Coro drive(coro::CoroTask<void> task, std::atomic<bool>& done,
-                         dstd::Optional<dstd::Error>& error) {
-    auto settled = co_await coro::settle(std::move(task));
-    error = std::move(settled.error);
-    done.store(true, std::memory_order_release);
-}
+using dftu_coro_test::drive;
 
 struct CompletionSpy {
     std::atomic<int>* calls;

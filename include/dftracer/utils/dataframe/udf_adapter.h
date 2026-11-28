@@ -205,6 +205,23 @@ concept NamedUdfType = UdfType<U> && requires {
 
 namespace detail {
 
+/// The bind callback of a descriptor for a function type `F`: its static bind
+/// makes the object that the other callbacks take as `bound`.
+template <class F>
+dftu_status bind_thunk(dftu_ctx* ctx, void*, const dftu_type_info* args,
+                       std::uint32_t n, const dftu_scalar* const* consts,
+                       dftu_type_info* out, void** bound) noexcept {
+    UdfBind bind(dstd::Span<const dftu_type_info>(args, n),
+                 consts != nullptr
+                     ? dstd::Span<const dftu_scalar* const>(consts, n)
+                     : dstd::Span<const dftu_scalar* const>(),
+                 out);
+    dstd::Result<dstd::UniquePtr<F>> made = F::bind(bind);
+    if (!made) return report(ctx, made.error());
+    *bound = made->release();
+    return DFTU_OK;
+}
+
 template <UdfType U>
 dftu_udf_desc udf_desc_of(dstd::CStringView name, UdfOptions options) noexcept {
     dftu_udf_desc d{};
@@ -213,19 +230,7 @@ dftu_udf_desc udf_desc_of(dstd::CStringView name, UdfOptions options) noexcept {
     d.flags = static_cast<std::uint32_t>(options.flags);
     d.min_args = options.min_args;
     d.max_args = options.max_args;
-    d.bind = [](dftu_ctx* ctx, void*, const dftu_type_info* args,
-                std::uint32_t n, const dftu_scalar* const* consts,
-                dftu_type_info* out, void** bound) noexcept -> dftu_status {
-        UdfBind bind(dstd::Span<const dftu_type_info>(args, n),
-                     consts != nullptr
-                         ? dstd::Span<const dftu_scalar* const>(consts, n)
-                         : dstd::Span<const dftu_scalar* const>(),
-                     out);
-        dstd::Result<dstd::UniquePtr<U>> made = U::bind(bind);
-        if (!made) return report(ctx, made.error());
-        *bound = made->release();
-        return DFTU_OK;
-    };
+    d.bind = &bind_thunk<U>;
     d.exec = [](dftu_ctx* ctx, void* bound, const dftu_series* const* args,
                 std::uint32_t n, std::uint64_t rows,
                 dftu_series** out) noexcept -> dftu_status {

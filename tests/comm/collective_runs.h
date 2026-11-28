@@ -22,8 +22,10 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <utility>
 
@@ -135,6 +137,70 @@ void for_each_run(Body body) {
     }
 }
 
+/// Runs @p body(runtime, communicator, ranks, binding) for every binding and
+/// every rank count of @p counts.
+template <class Body>
+void for_each_binding_run(std::initializer_list<std::uint32_t> counts,
+                          Body body) {
+    for (const Binding binding : BINDINGS) {
+        for (const std::uint32_t ranks : counts) {
+            CAPTURE(binding_name(binding));
+            CAPTURE(ranks);
+            dftracer::utils::Runtime rt(4);
+            dftracer::utils::comm::Communicator communicator =
+                start(ranks, *rt.executor(), binding);
+            body(rt, communicator, ranks, binding);
+        }
+    }
+}
+
+/// Runs @p body(runtime, communicator, one, binding) for every binding and
+/// every case of @p cases, on a fresh runtime of three ranks each time.
+template <class Case, std::size_t Count, class Body>
+void for_each_case_run(const Case (&cases)[Count], Body body) {
+    for (const Binding binding : BINDINGS) {
+        for (const Case& one : cases) {
+            CAPTURE(binding_name(binding));
+            CAPTURE(one.name);
+            dftracer::utils::Runtime rt(4);
+            dftracer::utils::comm::Communicator communicator =
+                start(3, *rt.executor(), binding);
+            body(rt, communicator, one, binding);
+        }
+    }
+}
+
+/// Rank 0 cancels the collective that `start_op(group, values)` starts, after
+/// rank 1 waited for it: both ranks must end cancelled, and rank 1 must name
+/// rank 0 as the one that aborted the group.
+template <class StartOp>
+void check_cancel_aborts_group(
+    dftracer::utils::Runtime& rt,
+    dftracer::utils::comm::Communicator& communicator,
+    dftracer::utils::dstd::Span<const std::int32_t> values, StartOp start_op) {
+    std::atomic<bool> cancelled{false};
+    auto errors = run_ranks(
+        rt, 2,
+        [&](std::uint32_t rank) -> dftracer::utils::coro::CoroTask<
+                                    dftracer::utils::dstd::Result<void>> {
+            dftracer::utils::comm::Group group = communicator.world(rank);
+            if (rank == 1) co_await wait_flag(cancelled);
+            auto op = start_op(group, values);
+            if (rank == 0) {
+                op.cancel();
+                cancelled.store(true, std::memory_order_release);
+            }
+            auto got = co_await op;
+            if (!got) co_return std::move(got).error();
+            co_return {};
+        });
+    REQUIRE(errors[0].has_value());
+    REQUIRE(errors[1].has_value());
+    CHECK(errors[0]->is(dftracer::utils::dstd::Condition::Cancelled));
+    CHECK(errors[1]->is(dftracer::utils::dstd::Condition::Cancelled));
+    CHECK(has_text(*errors[1], "aborted by rank 0"));
+}
+
 inline dftracer::utils::dstd::Span<const std::byte> bytes_of(
     dftracer::utils::dstd::StringView text) {
     return std::as_bytes(
@@ -213,6 +279,31 @@ inline bool all_ok(
         ok = false;
     }
     return ok;
+}
+
+/// Runs on every rank of @p communicator: `make_input(rank)` builds what the
+/// rank sends, `start(group, input)` starts the gather, and the gathered result
+/// of each rank is given back. A rank that fails is reported through all_ok.
+template <class MakeInput, class Start>
+dftracer::utils::dstd::Vector<dftracer::utils::comm::Gathered> gather_all(
+    dftracer::utils::Runtime& rt,
+    dftracer::utils::comm::Communicator& communicator, std::uint32_t ranks,
+    MakeInput make_input, Start start) {
+    dftracer::utils::dstd::Vector<dftracer::utils::comm::Gathered> got(ranks);
+    auto errors = run_ranks(
+        rt, ranks,
+        [&](std::uint32_t rank) -> dftracer::utils::coro::CoroTask<
+                                    dftracer::utils::dstd::Result<void>> {
+            dftracer::utils::comm::Group group = communicator.world(rank);
+            const auto input = make_input(rank);
+            auto op = start(group, input);
+            auto all = co_await op;
+            if (!all) co_return std::move(all).error();
+            got[rank] = *all;
+            co_return {};
+        });
+    CHECK(all_ok(errors));
+    return got;
 }
 
 }  // namespace dftu_comm_test

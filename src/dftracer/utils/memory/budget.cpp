@@ -36,29 +36,29 @@ static std::size_t read_size_at(std::string_view dir, std::string_view leaf) {
     return static_cast<std::size_t>(val);
 }
 
-static std::size_t cgroup_v2_limit_at(std::string_view cg_path) {
+static std::size_t cgroup_room_at(std::string_view root,
+                                  std::string_view cg_path,
+                                  std::string_view limit_leaf,
+                                  std::string_view usage_leaf) {
     std::size_t room = 0;
-    for_each_cgroup_dir("/sys/fs/cgroup", cg_path, [&](std::string_view dir) {
-        std::size_t max_mem = read_size_at(dir, "/memory.max");
-        if (max_mem == 0 || max_mem >= CGROUP_LIMIT_SENTINEL) return false;
-        std::size_t current = read_size_at(dir, "/memory.current");
-        room = current >= max_mem ? 0 : max_mem - current;
+    for_each_cgroup_dir(root, cg_path, [&](std::string_view dir) {
+        std::size_t limit = read_size_at(dir, limit_leaf);
+        if (limit == 0 || limit >= CGROUP_LIMIT_SENTINEL) return false;
+        std::size_t usage = read_size_at(dir, usage_leaf);
+        room = usage >= limit ? 0 : limit - usage;
         return true;
     });
     return room;
 }
 
+static std::size_t cgroup_v2_limit_at(std::string_view cg_path) {
+    return cgroup_room_at("/sys/fs/cgroup", cg_path, "/memory.max",
+                          "/memory.current");
+}
+
 static std::size_t cgroup_v1_limit_at(std::string_view cg_path) {
-    std::size_t room = 0;
-    for_each_cgroup_dir(
-        "/sys/fs/cgroup/memory", cg_path, [&](std::string_view dir) {
-            std::size_t limit = read_size_at(dir, "/memory.limit_in_bytes");
-            if (limit == 0 || limit >= CGROUP_LIMIT_SENTINEL) return false;
-            std::size_t usage = read_size_at(dir, "/memory.usage_in_bytes");
-            room = usage >= limit ? 0 : limit - usage;
-            return true;
-        });
-    return room;
+    return cgroup_room_at("/sys/fs/cgroup/memory", cg_path,
+                          "/memory.limit_in_bytes", "/memory.usage_in_bytes");
 }
 
 static std::size_t try_cgroups_v2() {

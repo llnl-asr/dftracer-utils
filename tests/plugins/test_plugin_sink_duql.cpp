@@ -17,6 +17,8 @@
 #include <dftracer/utils/trace/views/view.h>
 #include <dlfcn.h>
 #include <doctest/doctest.h>
+#include <plugins/duql_trace.h>
+#include <plugins/plugin_load.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
@@ -31,43 +33,11 @@ using namespace dftracer::utils::trace::views;
 
 namespace {
 
-dstd::String event(int i) {
-    return R"({"ph":1,"name":"op)" + dstd::to_string(i % 3) +
-           R"(","cat":"POSIX","pid":1,"tid":1,"ts":)" +
-           dstd::to_string(1000 + 100 * i) + R"(,"dur":)" +
-           dstd::to_string(10 + i) + R"(,"args":{}})";
-}
+using plugin_test::try_load;
 
 // A trace file of `rows` events, indexed, ready for a View.
 ViewFile file_of(dftu_utils_test::TestEnvironment& env, int rows) {
-    const dstd::String dir = env.dir() + "/f";
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw = dir + "/trace.pfw";
-    {
-        dftu_utils_test::FileOut o(pfw);
-        for (int i = 0; i < rows; ++i) o << event(i) << "\n";
-    }
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(
-            trace::index::Indexer::open({dstd::String(dstd::StringView(gz))}))
-            .build());
-    ViewFile f;
-    f.file_path = gz;
-    f.index_path = trace::internal::determine_index_path(gz, "");
-    return f;
-}
-
-dstd::Optional<plugins::host::Plugins> load(dstd::StringView path) {
-    auto loaded =
-        plugins::host::Plugins::Builder().add(dstd::String(path)).build();
-    if (!loaded) {
-        MESSAGE("cannot load ", path, ": ", loaded.error().c_str());
-        return dstd::nullopt;
-    }
-    return dstd::Optional<plugins::host::Plugins>(std::move(*loaded));
+    return plugin_test::op_trace(env.dir() + "/f", 0, rows, 3);
 }
 
 // The counters the toy sink plugin exports, read from the loaded library.
@@ -93,20 +63,43 @@ std::int64_t cell(const dataframe::DataFrame& df, dstd::StringView name) {
     return s->data<std::int64_t>()[0];
 }
 
+// `rows` toy events as a View over a fresh environment.
+struct Scan {
+    dftu_utils_test::TestEnvironment env{0};
+    View view;
+
+    explicit Scan(int rows) : view(make_view(env, rows)) {}
+
+    static View make_view(dftu_utils_test::TestEnvironment& env, int rows) {
+        REQUIRE(env.is_valid());
+        return View::from_files({file_of(env, rows)});
+    }
+};
+
+// The message a pipeline that must fail collects with.
+dstd::String failure_of(const View& q) {
+    auto got = default_runtime().submit(q.collect()).get();
+    REQUIRE_FALSE(got.has_value());
+    return dstd::String(got.error().c_str());
+}
+
+bool says(dstd::StringView message, dstd::StringView text) {
+    return message.find(text) != dstd::StringView::npos;
+}
+
 }  // namespace
 
 TEST_CASE(
     "a duql pipeline that ends in sink writes the rows and returns the "
     "totals") {
-    dstd::Optional<plugins::host::Plugins> plugins = load(TOY_SINK_PLUGIN_PATH);
+    dstd::Optional<plugins::host::Plugins> plugins =
+        try_load(TOY_SINK_PLUGIN_PATH);
     if (!plugins) return;
 
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = View::from_files({file_of(env, 12)});
+    const Scan scan(12);
 
     const View q =
-        v.duql(R"(where dur > 0 | sink "toy_sink.out" path "e2e.csv")");
+        scan.view.duql(R"(where dur > 0 | sink "toy_sink.out" path "e2e.csv")");
     auto got = default_runtime().submit(q.collect()).get();
     REQUIRE(got.has_value());
     const dataframe::DataFrame& totals = *got;
@@ -121,14 +114,13 @@ TEST_CASE(
 }
 
 TEST_CASE("a duql pipeline that ends in sink counts each run on its own") {
-    dstd::Optional<plugins::host::Plugins> plugins = load(TOY_SINK_PLUGIN_PATH);
+    dstd::Optional<plugins::host::Plugins> plugins =
+        try_load(TOY_SINK_PLUGIN_PATH);
     if (!plugins) return;
 
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = View::from_files({file_of(env, 6)});
-    const View q =
-        v.duql(R"(where dur > 0 | sink "toy_sink.out" path "again.csv")");
+    const Scan scan(6);
+    const View q = scan.view.duql(
+        R"(where dur > 0 | sink "toy_sink.out" path "again.csv")");
 
     void* handle = toy_handle();
     REQUIRE(handle != nullptr);
@@ -150,32 +142,27 @@ TEST_CASE("a duql pipeline that ends in sink counts each run on its own") {
 }
 
 TEST_CASE("duql refuses a stage after sink") {
-    dstd::Optional<plugins::host::Plugins> plugins = load(TOY_SINK_PLUGIN_PATH);
+    dstd::Optional<plugins::host::Plugins> plugins =
+        try_load(TOY_SINK_PLUGIN_PATH);
     if (!plugins) return;
 
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = View::from_files({file_of(env, 4)});
+    const Scan scan(4);
 
-    const View q = v.duql(R"(where dur > 0 | sink "toy_sink.out" | take 1)");
-    auto got = default_runtime().submit(q.collect()).get();
-    REQUIRE_FALSE(got.has_value());
-    CHECK(dstd::StringView(got.error().c_str()).find("sink") !=
-          dstd::StringView::npos);
+    const View q =
+        scan.view.duql(R"(where dur > 0 | sink "toy_sink.out" | take 1)");
+    CHECK(says(failure_of(q), "sink"));
 }
 
 TEST_CASE("a duql sink no plugin registered fails with the registered list") {
-    dstd::Optional<plugins::host::Plugins> plugins = load(TOY_SINK_PLUGIN_PATH);
+    dstd::Optional<plugins::host::Plugins> plugins =
+        try_load(TOY_SINK_PLUGIN_PATH);
     if (!plugins) return;
 
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    const View v = View::from_files({file_of(env, 4)});
+    const Scan scan(4);
 
-    const View q = v.duql(R"(where dur > 0 | sink "nope.out" path "x.csv")");
-    auto got = default_runtime().submit(q.collect()).get();
-    REQUIRE_FALSE(got.has_value());
-    const dstd::StringView message(got.error().c_str());
-    CHECK(message.find("no sink named 'nope.out'") != dstd::StringView::npos);
-    CHECK(message.find("toy_sink.out") != dstd::StringView::npos);
+    const View q =
+        scan.view.duql(R"(where dur > 0 | sink "nope.out" path "x.csv")");
+    const dstd::String message = failure_of(q);
+    CHECK(says(message, "no sink named 'nope.out'"));
+    CHECK(says(message, "toy_sink.out"));
 }

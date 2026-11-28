@@ -16,6 +16,13 @@ dstd::StringView text_of(dstd::StringView value) {
     return dstd::StringView(value);
 }
 
+// The message of the error `text` parses to; it must be an error.
+dstd::String golden_error(dstd::StringView text) {
+    auto parsed = cli::parse_golden_file(text, "bad.test");
+    REQUIRE(!parsed.has_value());
+    return dstd::String(parsed.error().message());
+}
+
 }  // namespace
 
 TEST_SUITE("PluginGolden") {
@@ -59,55 +66,38 @@ TEST_SUITE("PluginGolden") {
 
     TEST_CASE("a malformed file names the line it failed on") {
         SUBCASE("no ---- line") {
-            auto parsed =
-                cli::parse_golden_file("query\nselect 1\n", "bad.test");
-            REQUIRE(!parsed.has_value());
-            CHECK(parsed.error().message().find("no '----' line") !=
-                  dstd::String::npos);
-            CHECK(parsed.error().message().find("bad.test:1:") !=
-                  dstd::String::npos);
+            const dstd::String message = golden_error("query\nselect 1\n");
+            CHECK(message.find("no '----' line") != dstd::String::npos);
+            CHECK(message.find("bad.test:1:") != dstd::String::npos);
         }
         SUBCASE("an empty query block") {
-            auto parsed = cli::parse_golden_file("query\n----\n", "bad.test");
-            REQUIRE(!parsed.has_value());
-            CHECK(parsed.error().message().find("query block is empty") !=
-                  dstd::String::npos);
+            const dstd::String message = golden_error("query\n----\n");
+            CHECK(message.find("query block is empty") != dstd::String::npos);
         }
         SUBCASE("a block with no input line") {
-            auto parsed =
-                cli::parse_golden_file("query\nselect 1\n----\n", "bad.test");
-            REQUIRE(!parsed.has_value());
-            CHECK(parsed.error().message().find("no input") !=
-                  dstd::String::npos);
-            CHECK(parsed.error().message().find("bad.test:1:") !=
-                  dstd::String::npos);
+            const dstd::String message =
+                golden_error("query\nselect 1\n----\n");
+            CHECK(message.find("no input") != dstd::String::npos);
+            CHECK(message.find("bad.test:1:") != dstd::String::npos);
         }
         SUBCASE("a line that is neither input, query nor a comment") {
-            auto parsed =
-                cli::parse_golden_file("qury\nselect 1\n", "bad.test");
-            REQUIRE(!parsed.has_value());
-            CHECK(parsed.error().message().find("expected `input`, `query`") !=
+            const dstd::String message = golden_error("qury\nselect 1\n");
+            CHECK(message.find("expected `input`, `query`") !=
                   dstd::String::npos);
         }
         SUBCASE("input with no path") {
-            auto parsed = cli::parse_golden_file("input\n", "bad.test");
-            REQUIRE(!parsed.has_value());
-            CHECK(parsed.error().message().find("names no path") !=
-                  dstd::String::npos);
+            const dstd::String message = golden_error("input\n");
+            CHECK(message.find("names no path") != dstd::String::npos);
         }
         SUBCASE("query error with no text") {
-            auto parsed = cli::parse_golden_file(
-                "query error\nselect 1\n----\n", "bad.test");
-            REQUIRE(!parsed.has_value());
-            CHECK(parsed.error().message().find("names no message text") !=
-                  dstd::String::npos);
+            const dstd::String message =
+                golden_error("query error\nselect 1\n----\n");
+            CHECK(message.find("names no message text") != dstd::String::npos);
         }
         SUBCASE("an unknown query modifier") {
-            auto parsed = cli::parse_golden_file(
-                "query sorted\nselect 1\n----\n", "bad.test");
-            REQUIRE(!parsed.has_value());
-            CHECK(parsed.error().message().find("unknown query modifier") !=
-                  dstd::String::npos);
+            const dstd::String message =
+                golden_error("query sorted\nselect 1\n----\n");
+            CHECK(message.find("unknown query modifier") != dstd::String::npos);
         }
     }
 

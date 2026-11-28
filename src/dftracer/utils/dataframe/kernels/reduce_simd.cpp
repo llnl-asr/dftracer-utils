@@ -11,6 +11,9 @@
 #define HWY_TARGET_INCLUDE "dftracer/utils/dataframe/kernels/reduce_simd.cpp"
 #include <hwy/foreach_target.h>  // must precede highway.h
 #include <hwy/highway.h>
+// clang-format off
+#include <dftracer/utils/dataframe/internal/simd_loops-inl.h>
+// clang-format on
 
 HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
@@ -20,22 +23,11 @@ namespace HWY_NAMESPACE {
 // compiler will not do this for floating point without -ffast-math.
 double sum_f64(const double* p, std::int64_t n) {
     const hwy::HWY_NAMESPACE::ScalableTag<double> d;
-    const std::int64_t lanes =
-        static_cast<std::int64_t>(hwy::HWY_NAMESPACE::Lanes(d));
-    auto acc0 = hwy::HWY_NAMESPACE::Zero(d);
-    auto acc1 = hwy::HWY_NAMESPACE::Zero(d);
     std::int64_t i = 0;
-    for (; i + 2 * lanes <= n; i += 2 * lanes) {
-        acc0 =
-            hwy::HWY_NAMESPACE::Add(acc0, hwy::HWY_NAMESPACE::LoadU(d, p + i));
-        acc1 = hwy::HWY_NAMESPACE::Add(
-            acc1, hwy::HWY_NAMESPACE::LoadU(d, p + i + lanes));
-    }
-    for (; i + lanes <= n; i += lanes)
-        acc0 =
-            hwy::HWY_NAMESPACE::Add(acc0, hwy::HWY_NAMESPACE::LoadU(d, p + i));
-    double s =
-        hwy::HWY_NAMESPACE::ReduceSum(d, hwy::HWY_NAMESPACE::Add(acc0, acc1));
+    double s = sum_vectors(d, n, i, [&](auto acc, std::int64_t row) HWY_ATTR {
+        return hwy::HWY_NAMESPACE::Add(acc,
+                                       hwy::HWY_NAMESPACE::LoadU(d, p + row));
+    });
     for (; i < n; ++i) s += p[i];
     return s;
 }

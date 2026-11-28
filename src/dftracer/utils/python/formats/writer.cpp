@@ -372,16 +372,16 @@ PyObject *Writer_exit(PyObject *self, PyObject *args) {
 
 template <class F>
 PyMethodDef g_writer_methods[] = {
-    {"write", DFTU_PYCFUNCTION(Writer_write<F>), METH_O,
+    {"write", DFTRACER_UTILS_PYCFUNCTION(Writer_write<F>), METH_O,
      "write(value) -> None\n\nWrite one record."},
-    {"record", DFTU_PYCFUNCTION(Writer_record<F>), METH_NOARGS,
+    {"record", DFTRACER_UTILS_PYCFUNCTION(Writer_record<F>), METH_NOARGS,
      "record() -> ObjectBuilder\n\nStart one record that is built member by "
      "member."},
-    {"close", DFTU_PYCFUNCTION(Writer_close<F>), METH_NOARGS,
+    {"close", DFTRACER_UTILS_PYCFUNCTION(Writer_close<F>), METH_NOARGS,
      "close() -> None\n\nFinish the file. Safe to call twice."},
-    {"__enter__", DFTU_PYCFUNCTION(Writer_enter<F>), METH_NOARGS,
+    {"__enter__", DFTRACER_UTILS_PYCFUNCTION(Writer_enter<F>), METH_NOARGS,
      "Enter the context manager."},
-    {"__exit__", DFTU_PYCFUNCTION(Writer_exit<F>), METH_VARARGS,
+    {"__exit__", DFTRACER_UTILS_PYCFUNCTION(Writer_exit<F>), METH_VARARGS,
      "Close on success; remove the output when the block raised."},
     {nullptr, nullptr, 0, nullptr}};
 
@@ -469,22 +469,13 @@ PyObject *Object_member(PyObject *self, PyObject *args, PyObject *kwds) {
     return add_value<F>(impl, value);
 }
 
-template <class F>
-PyObject *Object_object(PyObject *self, PyObject *key) {
+template <class F, bool IsArray>
+PyObject *Object_child(PyObject *self, PyObject *key) {
     WriterImpl<F> *impl = live<F>(self);
     dstd::StringView name;
     if (!impl || !key_of<F>(key, name)) return nullptr;
     impl->emitter->key(name);
-    return open_child<F>(self, impl, false);
-}
-
-template <class F>
-PyObject *Object_array(PyObject *self, PyObject *key) {
-    WriterImpl<F> *impl = live<F>(self);
-    dstd::StringView name;
-    if (!impl || !key_of<F>(key, name)) return nullptr;
-    impl->emitter->key(name);
-    return open_child<F>(self, impl, true);
+    return open_child<F>(self, impl, IsArray);
 }
 
 template <class F>
@@ -544,29 +535,30 @@ PyObject *Builder_exit(PyObject *self, PyObject *args) {
 
 template <class F>
 PyMethodDef g_object_methods[] = {
-    {"member", DFTU_PYCFUNCTION(Object_member<F>), METH_VARARGS | METH_KEYWORDS,
+    {"member", DFTRACER_UTILS_PYCFUNCTION(Object_member<F>),
+     METH_VARARGS | METH_KEYWORDS,
      "member(key, value) -> None\n\nAdd a member."},
-    {"object", DFTU_PYCFUNCTION(Object_object<F>), METH_O,
+    {"object", DFTRACER_UTILS_PYCFUNCTION(Object_child<F, false>), METH_O,
      "object(key) -> ObjectBuilder\n\nAdd a member that is an object."},
-    {"array", DFTU_PYCFUNCTION(Object_array<F>), METH_O,
+    {"array", DFTRACER_UTILS_PYCFUNCTION(Object_child<F, true>), METH_O,
      "array(key) -> ArrayBuilder\n\nAdd a member that is an array."},
-    {"__enter__", DFTU_PYCFUNCTION(Builder_enter<F>), METH_NOARGS,
+    {"__enter__", DFTRACER_UTILS_PYCFUNCTION(Builder_enter<F>), METH_NOARGS,
      "Enter the context manager."},
-    {"__exit__", DFTU_PYCFUNCTION(Builder_exit<F>), METH_VARARGS,
+    {"__exit__", DFTRACER_UTILS_PYCFUNCTION(Builder_exit<F>), METH_VARARGS,
      "Close the object, or drop the record when the block raised."},
     {nullptr, nullptr, 0, nullptr}};
 
 template <class F>
 PyMethodDef g_array_methods[] = {
-    {"value", DFTU_PYCFUNCTION(Array_value<F>), METH_O,
+    {"value", DFTRACER_UTILS_PYCFUNCTION(Array_value<F>), METH_O,
      "value(value) -> None\n\nAdd an element."},
-    {"object", DFTU_PYCFUNCTION(Array_object<F>), METH_NOARGS,
+    {"object", DFTRACER_UTILS_PYCFUNCTION(Array_object<F>), METH_NOARGS,
      "object() -> ObjectBuilder\n\nAdd an element that is an object."},
-    {"array", DFTU_PYCFUNCTION(Array_array<F>), METH_NOARGS,
+    {"array", DFTRACER_UTILS_PYCFUNCTION(Array_array<F>), METH_NOARGS,
      "array() -> ArrayBuilder\n\nAdd an element that is an array."},
-    {"__enter__", DFTU_PYCFUNCTION(Builder_enter<F>), METH_NOARGS,
+    {"__enter__", DFTRACER_UTILS_PYCFUNCTION(Builder_enter<F>), METH_NOARGS,
      "Enter the context manager."},
-    {"__exit__", DFTU_PYCFUNCTION(Builder_exit<F>), METH_VARARGS,
+    {"__exit__", DFTRACER_UTILS_PYCFUNCTION(Builder_exit<F>), METH_VARARGS,
      "Close the array, or drop the record when the block raised."},
     {nullptr, nullptr, 0, nullptr}};
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -26,21 +27,19 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using test_types::cells;
+using test_types::frame;
+using test_types::I;
+using test_types::materialized;
+using test_types::NI;
+using test_types::S;
+using test_types::str_col;
+using test_types::str_list;
+using test_types::validity_of;
 
 namespace {
 
-using I = dstd::Optional<std::int64_t>;
-using S = dstd::Optional<dstd::String>;
-const I NI = dstd::nullopt;
 const S NS = dstd::nullopt;
-
-template <class T>
-dstd::Vector<std::uint8_t> validity(dstd::Vector<dstd::Optional<T>> v) {
-    dstd::Vector<std::uint8_t> bits((v.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < v.size(); ++i)
-        if (v[i]) bits[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
-    return bits;
-}
 
 template <class T>
 dstd::Vector<T> values_of(dstd::Vector<I> v) {
@@ -53,7 +52,7 @@ dstd::Vector<T> values_of(dstd::Vector<I> v) {
 // Float64 stores v * 0.5 so a double column holds fractional times.
 Series typed(TypeId type, dstd::Vector<I> v) {
     const auto n = static_cast<std::int64_t>(v.size());
-    const dstd::Vector<std::uint8_t> bits = validity(v);
+    const dstd::Vector<std::uint8_t> bits = validity_of(v);
     switch (type) {
         case TypeId::Int32: {
             const auto d = values_of<std::int32_t>(v);
@@ -96,61 +95,15 @@ Series strs(dstd::Vector<S> v) {
     views.reserve(v.size());
     for (const S& s : v)
         views.emplace_back(s ? dstd::StringView(*s) : dstd::StringView());
-    const dstd::Vector<std::uint8_t> bits = validity(v);
+    const dstd::Vector<std::uint8_t> bits = validity_of(v);
     return Series::strings(dstd::Span<const dstd::StringView>(views),
                            bits.data());
 }
 
-template <class... Cols>
-DataFrame frame(dstd::Vector<dstd::String> names, Cols&&... cols) {
-    DataFrame out;
-    out.names = dstd::make_shared_strings(names);
-    (out.columns.push_back(std::forward<Cols>(cols)), ...);
-    return out;
-}
-
-dstd::Vector<I> i64_col(const DataFrame& d, dstd::StringView name) {
-    Series c = d.column(name);
-    REQUIRE(c.valid());
-    c = c.materialize();
+dstd::Vector<I> i64_col_checked(const DataFrame& d, dstd::StringView name) {
+    Series c = materialized(d, name);
     REQUIRE(c.type() == TypeId::Int64);
-    dstd::Vector<I> out;
-    for (std::int64_t i = 0; i < c.length(); ++i) {
-        if (c.is_null(i))
-            out.emplace_back(dstd::nullopt);
-        else
-            out.emplace_back(c.data<std::int64_t>()[i]);
-    }
-    return out;
-}
-
-dstd::Vector<S> str_col(const DataFrame& d, dstd::StringView name) {
-    Series c = d.column(name);
-    REQUIRE(c.valid());
-    c = c.materialize();
-    dstd::Vector<S> out;
-    for (std::int64_t i = 0; i < c.length(); ++i) {
-        if (c.is_null(i))
-            out.emplace_back(dstd::nullopt);
-        else
-            out.emplace_back(dstd::String(c.string_at(i)));
-    }
-    return out;
-}
-
-dstd::Vector<dstd::String> str_list(const DataFrame& d, dstd::StringView name,
-                                    std::int64_t row) {
-    Series c = d.column(name);
-    REQUIRE(c.valid());
-    c = c.materialize();
-    REQUIRE(c.type() == TypeId::List);
-    const std::int32_t* off = c.offsets();
-    REQUIRE(off != nullptr);
-    const Series vals = c.child(0).materialize();
-    dstd::Vector<dstd::String> out;
-    for (std::int32_t p = off[row]; p < off[row + 1]; ++p)
-        out.emplace_back(vals.string_at(p));
-    return out;
+    return cells<std::int64_t>(c);
 }
 
 DataFrame ts_frame(dstd::Vector<I> ts) { return frame({"ts"}, i64s(ts)); }
@@ -183,7 +136,7 @@ TEST_CASE("asof - backward basic (no by keys)") {
                AsofDirection::Backward);
     CHECK(dstd::to_strings(out.names) ==
           dstd::Vector<dstd::String>{"ts", "val"});
-    CHECK(i64_col(out, "ts") == dstd::Vector<I>{3, 10, 20, 30});
+    CHECK(i64_col_checked(out, "ts") == dstd::Vector<I>{3, 10, 20, 30});
     CHECK(str_col(out, "val") == dstd::Vector<S>{NS, "a", "b", "c"});
 }
 
@@ -251,7 +204,7 @@ TEST_CASE("asof - by-key partitioning") {
         AsofDirection::Backward, dstd::nullopt));
     CHECK(dstd::to_strings(out.names) ==
           dstd::Vector<dstd::String>{"pid", "ts", "val"});
-    CHECK(i64_col(out, "pid") == dstd::Vector<I>{1, 2});
+    CHECK(i64_col_checked(out, "pid") == dstd::Vector<I>{1, 2});
     CHECK(str_col(out, "val") == dstd::Vector<S>{"a2", "b1"});
 }
 
@@ -262,7 +215,7 @@ TEST_CASE("asof - a null by key matches a null by key") {
     const DataFrame out = dftu_utils_test::ok(dataframe::asof(
         l, r, "ts", dftu_utils_test::span_of<dstd::String>({"k"}),
         AsofDirection::Backward, dstd::nullopt));
-    CHECK(i64_col(out, "k") == dstd::Vector<I>{1, NI});
+    CHECK(i64_col_checked(out, "k") == dstd::Vector<I>{1, NI});
     CHECK(str_col(out, "val") == dstd::Vector<S>{"a", "b"});
 }
 
@@ -357,7 +310,7 @@ TEST_CASE("asof - null ts semantics") {
                    ts_vals({5, 15}, {"a", "b"}), AsofDirection::Backward);
         CHECK(dstd::to_strings(out.names) ==
               dstd::Vector<dstd::String>{"ts", "val", "val_right"});
-        CHECK(i64_col(out, "ts") == dstd::Vector<I>{20, NI});
+        CHECK(i64_col_checked(out, "ts") == dstd::Vector<I>{20, NI});
         CHECK(str_col(out, "val") == dstd::Vector<S>{"L1", "L0"});
         CHECK(str_col(out, "val_right") == dstd::Vector<S>{"b", NS});
     }
@@ -376,8 +329,8 @@ TEST_CASE("asof - determinism across input order") {
     const DataFrame o2 =
         asof_g(ts_frame({30, 10, 20}), ts_vals({25, 5, 15}, {"c", "a", "b"}),
                AsofDirection::Backward);
-    CHECK(i64_col(o1, "ts") == dstd::Vector<I>{10, 20, 30});
-    CHECK(i64_col(o1, "ts") == i64_col(o2, "ts"));
+    CHECK(i64_col_checked(o1, "ts") == dstd::Vector<I>{10, 20, 30});
+    CHECK(i64_col_checked(o1, "ts") == i64_col_checked(o2, "ts"));
     CHECK(str_col(o1, "val") == str_col(o2, "val"));
 }
 
@@ -441,12 +394,12 @@ TEST_CASE("interval - point in a single interval") {
     }
     SUBCASE("inner drops the uncovered point") {
         const DataFrame out = interval_g(l, r, false);
-        CHECK(i64_col(out, "point") == dstd::Vector<I>{5, 25});
+        CHECK(i64_col_checked(out, "point") == dstd::Vector<I>{5, 25});
         CHECK(str_col(out, "val") == dstd::Vector<S>{"i0", "i1"});
     }
     SUBCASE("outer emits the uncovered point with null right") {
         const DataFrame out = interval_g(l, r, true);
-        CHECK(i64_col(out, "point") == dstd::Vector<I>{5, 15, 25});
+        CHECK(i64_col_checked(out, "point") == dstd::Vector<I>{5, 15, 25});
         CHECK(str_col(out, "val") == dstd::Vector<S>{"i0", NS, "i1"});
     }
 }
@@ -454,14 +407,14 @@ TEST_CASE("interval - point in a single interval") {
 TEST_CASE("interval - nested/overlapping emit one row per interval") {
     const DataFrame out = interval_g(
         points({5}), spans({0, 2}, {10, 8}, {"outer", "inner"}), false);
-    CHECK(i64_col(out, "point") == dstd::Vector<I>{5, 5});
+    CHECK(i64_col_checked(out, "point") == dstd::Vector<I>{5, 5});
     CHECK(str_col(out, "val") == dstd::Vector<S>{"outer", "inner"});
 }
 
 TEST_CASE("interval - closed boundaries match at lo and hi") {
     const DataFrame out =
         interval_g(points({0, 10}), spans({0}, {10}, {"span"}), false);
-    CHECK(i64_col(out, "point") == dstd::Vector<I>{0, 10});
+    CHECK(i64_col_checked(out, "point") == dstd::Vector<I>{0, 10});
     CHECK(str_col(out, "val") == dstd::Vector<S>{"span", "span"});
 }
 
@@ -474,7 +427,7 @@ TEST_CASE("interval - by-key partitioning") {
         dftu_utils_test::span_of<dstd::String>({"pid"}), false));
     CHECK(dstd::to_strings(out.names) ==
           dstd::Vector<dstd::String>{"pid", "point", "val"});
-    CHECK(i64_col(out, "pid") == dstd::Vector<I>{1, 2});
+    CHECK(i64_col_checked(out, "pid") == dstd::Vector<I>{1, 2});
     CHECK(str_col(out, "val") == dstd::Vector<S>{"p1", "p2"});
 }
 
@@ -485,7 +438,7 @@ TEST_CASE("interval - a null by key matches a null by key") {
     const DataFrame out = dftu_utils_test::ok(dataframe::interval(
         l, r, "point", "lo", "hi",
         dftu_utils_test::span_of<dstd::String>({"k"}), true));
-    CHECK(i64_col(out, "k") == dstd::Vector<I>{1, NI});
+    CHECK(i64_col_checked(out, "k") == dstd::Vector<I>{1, NI});
     CHECK(str_col(out, "val") == dstd::Vector<S>{NS, "n"});
 }
 
@@ -494,8 +447,8 @@ TEST_CASE("interval - determinism across input order") {
         points({5, 25}), spans({0, 20}, {10, 30}, {"i0", "i1"}), true);
     const DataFrame o2 = interval_g(
         points({25, 5}), spans({20, 0}, {30, 10}, {"i1", "i0"}), true);
-    CHECK(i64_col(o1, "point") == dstd::Vector<I>{5, 25});
-    CHECK(i64_col(o1, "point") == i64_col(o2, "point"));
+    CHECK(i64_col_checked(o1, "point") == dstd::Vector<I>{5, 25});
+    CHECK(i64_col_checked(o1, "point") == i64_col_checked(o2, "point"));
     CHECK(str_col(o1, "val") == str_col(o2, "val"));
 }
 
@@ -512,7 +465,7 @@ TEST_CASE("interval - list<utf8> value passthrough") {
 TEST_CASE("interval - an interval covering no point is dropped") {
     const DataFrame out = interval_g(
         points({5}), spans({0, 20}, {10, 30}, {"hit", "miss"}), false);
-    CHECK(i64_col(out, "point") == dstd::Vector<I>{5});
+    CHECK(i64_col_checked(out, "point") == dstd::Vector<I>{5});
     CHECK(str_col(out, "val") == dstd::Vector<S>{"hit"});
 }
 
@@ -524,7 +477,7 @@ TEST_CASE("interval - null semantics") {
             l, spans({0}, {10}, {"span"}), "ts", "lo", "hi", {}, true));
         CHECK(dstd::to_strings(out.names) ==
               dstd::Vector<dstd::String>{"ts", "val", "val_right"});
-        CHECK(i64_col(out, "ts") == dstd::Vector<I>{5, NI});
+        CHECK(i64_col_checked(out, "ts") == dstd::Vector<I>{5, NI});
         CHECK(str_col(out, "val_right") == dstd::Vector<S>{"span", NS});
     }
     SUBCASE("null lo interval is never active") {
@@ -733,8 +686,8 @@ TEST_CASE("asof matches a nested-loop reference") {
                             dftu_utils_test::ok(dataframe::asof(
                                 left, right, "t", by_names(by_mode), dir, tol));
                         CHECK(dstd::to_strings(out.names) == names);
-                        CHECK(i64_col(out, "lid") == lids);
-                        CHECK(i64_col(out, "rid") == rids);
+                        CHECK(i64_col_checked(out, "lid") == lids);
+                        CHECK(i64_col_checked(out, "rid") == rids);
                     }
 }
 
@@ -795,7 +748,7 @@ TEST_CASE("interval matches a nested-loop reference") {
                         dataframe::interval(left, right, "p", "lo", "hi",
                                             by_names(by_mode), outer));
                     CHECK(dstd::to_strings(out.names) == names);
-                    CHECK(i64_col(out, "lid") == lids);
-                    CHECK(i64_col(out, "rid") == rids);
+                    CHECK(i64_col_checked(out, "lid") == lids);
+                    CHECK(i64_col_checked(out, "rid") == rids);
                 }
 }

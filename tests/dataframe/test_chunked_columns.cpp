@@ -4,6 +4,8 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/frame_parts_cursor.h>
+#include <dataframe/series_reprs.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -150,29 +152,6 @@ Pair build(Kind kind, bool nulls) {
     return out;
 }
 
-dstd::String repr(const Series& in, std::int64_t i) {
-    if (in.is_null(i)) return "<null>";
-    switch (in.type()) {
-        case TypeId::Int64:
-            return dstd::to_string(in.data<std::int64_t>()[i]);
-        case TypeId::Float64:
-            return dstd::to_string(in.data<double>()[i]);
-        case TypeId::Bool:
-            return ((in.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1) ? "T"
-                                                                      : "F";
-        default:
-            return dstd::String(in.string_at(i));
-    }
-}
-
-dstd::Vector<dstd::String> flat_reprs(const Series& in) {
-    Series flat = in.is_flat() ? in.share() : in.materialize();
-    dstd::Vector<dstd::String> out;
-    for (std::int64_t i = 0; i < flat.length(); ++i)
-        out.push_back(repr(flat, i));
-    return out;
-}
-
 const Kind KINDS[] = {Kind::Int64,      Kind::Float64,    Kind::Bool,
                       Kind::StringFlat, Kind::StringView, Kind::StringDict,
                       Kind::StringMixed};
@@ -181,32 +160,6 @@ DataFrame run(dftracer::utils::coro::CoroTask<dstd::Result<DataFrame>> t) {
     return dftu_utils_test::ok(
         dftracer::utils::default_runtime().submit(std::move(t)).get());
 }
-
-class PartsCursor : public Cursor {
-   public:
-    explicit PartsCursor(dstd::SharedPtr<const dstd::Vector<DataFrame>> parts)
-        : parts_(std::move(parts)) {}
-
-    dftracer::utils::coro::CoroTask<MorselResult> next(std::int64_t) override {
-        if (next_ >= parts_->size()) co_return MorselResult(dstd::nullopt);
-        const DataFrame& df = (*parts_)[next_++];
-        Morsel m;
-        m.rows = df.num_rows();
-        auto& dyn = m.dyn_state();
-        dyn.intern = intern_;
-        for (std::size_t c = 0; c < df.columns.size(); ++c) {
-            dyn.name_ids.push_back(intern_->get_or_insert(df.names[c]));
-            m.columns.push_back(df.columns[c].share());
-        }
-        co_return MorselResult(std::move(m));
-    }
-
-   private:
-    dstd::SharedPtr<const dstd::Vector<DataFrame>> parts_;
-    dstd::SharedPtr<dstd::StringIntern> intern_ =
-        dstd::make_shared<dstd::StringIntern>();
-    std::size_t next_ = 0;
-};
 
 class PartsSource : public Source {
    public:
@@ -218,7 +171,7 @@ class PartsSource : public Source {
 
     dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
         ScanResult r;
-        r.cursor = dstd::make_unique<PartsCursor>(parts_);
+        r.cursor = dstd::make_unique<test_types::FramePartsCursor>(parts_);
         r.filters.assign(req.filters.size(), Pushed::No);
         return r;
     }
@@ -248,7 +201,7 @@ TEST_SUITE("chunked columns") {
                 Series m = p.chunked.materialize();
                 CHECK(m.is_flat());
                 CHECK(m.null_count() == p.joined.null_count());
-                CHECK(flat_reprs(m) == flat_reprs(p.joined));
+                CHECK(reprs(m) == reprs(p.joined));
             }
     }
 
@@ -258,7 +211,7 @@ TEST_SUITE("chunked columns") {
                 CAPTURE(static_cast<int>(kind));
                 CAPTURE(nulls);
                 Pair p = build(kind, nulls);
-                const dstd::Vector<dstd::String> all = flat_reprs(p.joined);
+                const dstd::Vector<dstd::String> all = reprs(p.joined);
                 for (std::int64_t off = 0; off <= N; ++off)
                     for (std::int64_t len = 0; off + len <= N; ++len) {
                         Series s{
@@ -267,7 +220,7 @@ TEST_SUITE("chunked columns") {
                         REQUIRE(s.length() == len);
                         const dstd::Vector<dstd::String> want(
                             all.begin() + off, all.begin() + off + len);
-                        REQUIRE(flat_reprs(s) == want);
+                        REQUIRE(reprs(s) == want);
                     }
             }
     }
@@ -308,7 +261,7 @@ TEST_SUITE("chunked columns") {
             CAPTURE(df.names[c]);
             CHECK(got.columns[c].encoding() == Encoding::Chunked);
             CHECK(got.columns[c].null_count() == df.columns[c].null_count());
-            CHECK(flat_reprs(got.columns[c]) == flat_reprs(df.columns[c]));
+            CHECK(reprs(got.columns[c]) == reprs(df.columns[c]));
         }
     }
 
@@ -336,7 +289,7 @@ TEST_SUITE("chunked columns") {
             CAPTURE(eager.names[k]);
             CHECK(got.columns[k].type() == eager.columns[k].type());
             CHECK(got.columns[k].null_count() == eager.columns[k].null_count());
-            CHECK(flat_reprs(got.columns[k]) == flat_reprs(eager.columns[k]));
+            CHECK(reprs(got.columns[k]) == reprs(eager.columns[k]));
         }
     }
 
@@ -349,27 +302,22 @@ TEST_SUITE("chunked columns") {
                 const Series& c = p.chunked;
                 const Series& j = p.joined;
                 const bool text = kind >= Kind::StringFlat;
-                CHECK(flat_reprs(c.null_mask()) == flat_reprs(j.null_mask()));
-                CHECK(flat_reprs(c.valid_mask()) == flat_reprs(j.valid_mask()));
+                CHECK(reprs(c.null_mask()) == reprs(j.null_mask()));
+                CHECK(reprs(c.valid_mask()) == reprs(j.valid_mask()));
 
                 if (text) {
-                    CHECK(flat_reprs(c.str_eq("read")) ==
-                          flat_reprs(j.str_eq("read")));
-                    CHECK(flat_reprs(c.str_len_bytes()) ==
-                          flat_reprs(j.str_len_bytes()));
+                    CHECK(reprs(c.str_eq("read")) == reprs(j.str_eq("read")));
+                    CHECK(reprs(c.str_len_bytes()) == reprs(j.str_len_bytes()));
                     ViewBuilder b;
                     b.append_column(*c.handle());
-                    CHECK(flat_reprs(b.finish(TypeId::String, false)) ==
-                          flat_reprs(j));
+                    CHECK(reprs(b.finish(TypeId::String, false)) == reprs(j));
                 }
 
                 if (kind != Kind::StringMixed) {
-                    CHECK(flat_reprs(argsort(c, false)) ==
-                          flat_reprs(argsort(j, false)));
-                    CHECK(flat_reprs(argsort(c, true)) ==
-                          flat_reprs(argsort(j, true)));
-                    CHECK(flat_reprs(topk_indices(c, 5, true)) ==
-                          flat_reprs(topk_indices(j, 5, true)));
+                    CHECK(reprs(argsort(c, false)) == reprs(argsort(j, false)));
+                    CHECK(reprs(argsort(c, true)) == reprs(argsort(j, true)));
+                    CHECK(reprs(topk_indices(c, 5, true)) ==
+                          reprs(topk_indices(j, 5, true)));
                 }
 
                 for (std::int64_t a = 0; a < N; ++a) {
@@ -440,10 +388,9 @@ TEST_SUITE("chunked columns") {
                 if (kind == Kind::Bool) {
                     const Series a = piece_of(Kind::Int64, 0, N, false, 0);
                     const Series b = piece_of(Kind::Float64, 0, N, false, 0);
-                    CHECK(flat_reprs(a.filter(c)) == flat_reprs(a.filter(j)));
+                    CHECK(reprs(a.filter(c)) == reprs(a.filter(j)));
                     const Series b64 = b.cast(TypeId::Int64);
-                    CHECK(flat_reprs(a.where(c, b64)) ==
-                          flat_reprs(a.where(j, b64)));
+                    CHECK(reprs(a.where(c, b64)) == reprs(a.where(j, b64)));
                 }
             }
     }
@@ -474,7 +421,7 @@ TEST_SUITE("chunked columns") {
                     REQUIRE(got.valid());
                     CHECK(got.length() == want.length());
                     CHECK(got.null_count() == want.null_count());
-                    CHECK(flat_reprs(got) == flat_reprs(want));
+                    CHECK(reprs(got) == reprs(want));
                 }
                 const Series spanning =
                     p.chunked.take(dftu_utils_test::span_of<std::int64_t>(
@@ -501,7 +448,7 @@ TEST_SUITE("chunked columns") {
                 auto same = [&](const Series& a, const Series& b) {
                     REQUIRE(a.valid());
                     CHECK(a.null_count() == b.null_count());
-                    CHECK(flat_reprs(a) == flat_reprs(b));
+                    CHECK(reprs(a) == reprs(b));
                 };
                 if (kind >= Kind::StringFlat) {
                     same(c.str_eq("read"), j.str_eq("read"));
@@ -538,10 +485,10 @@ TEST_SUITE("chunked columns") {
             Pair ints = build(Kind::Int64, nulls);
             const Series chunked_mask = strings.chunked.str_starts_with("re");
             const Series joined_mask = strings.joined.str_starts_with("re");
-            CHECK(flat_reprs(ints.chunked.filter(chunked_mask)) ==
-                  flat_reprs(ints.joined.filter(joined_mask)));
-            CHECK(flat_reprs(strings.chunked.filter(chunked_mask)) ==
-                  flat_reprs(strings.joined.filter(joined_mask)));
+            CHECK(reprs(ints.chunked.filter(chunked_mask)) ==
+                  reprs(ints.joined.filter(joined_mask)));
+            CHECK(reprs(strings.chunked.filter(chunked_mask)) ==
+                  reprs(strings.joined.filter(joined_mask)));
         }
     }
 
@@ -567,8 +514,7 @@ TEST_SUITE("chunked columns") {
                         CAPTURE(a.names[k]);
                         CHECK(a.columns[k].null_count() ==
                               b.columns[k].null_count());
-                        CHECK(flat_reprs(a.columns[k]) ==
-                              flat_reprs(b.columns[k]));
+                        CHECK(reprs(a.columns[k]) == reprs(b.columns[k]));
                     }
                 };
 

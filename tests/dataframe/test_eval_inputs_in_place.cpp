@@ -5,6 +5,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
 #include <dataframe/expr_ok.h>
+#include <dataframe/frame_values.h>
+#include <dataframe/series_reprs.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
@@ -98,29 +100,6 @@ Series chunk(const Series& flat, const Bounds& bounds) {
         parts.push_back(dstd::make_shared<dftu_series>(*p.handle()));
     }
     return Series{make_chunked(std::move(parts))};
-}
-
-dstd::String repr(const Series& s, std::int64_t i) {
-    if (s.is_null(i)) return "<null>";
-    switch (s.type()) {
-        case TypeId::Int64:
-            return dstd::to_string(s.data<std::int64_t>()[i]);
-        case TypeId::Float64:
-            return dstd::to_string(s.data<double>()[i]);
-        case TypeId::Bool:
-            return ((s.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1) ? "T"
-                                                                     : "F";
-        default:
-            return dstd::String(s.string_at(i));
-    }
-}
-
-dstd::Vector<dstd::String> reprs(const Series& in) {
-    Series flat = in.is_flat() ? in.share() : in.materialize();
-    dstd::Vector<dstd::String> out;
-    for (std::int64_t i = 0; i < flat.length(); ++i)
-        out.push_back(repr(flat, i));
-    return out;
 }
 
 void same(const Series& got, const Series& want) {
@@ -261,11 +240,8 @@ TEST_SUITE("eval inputs in place") {
 
     TEST_CASE("lazy filter and with_column over a collected chunked frame") {
         constexpr std::int64_t M = 200;
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"a", "b", "s"});
-        df.columns.push_back(ints(M, true));
-        df.columns.push_back(floats(M, true));
-        df.columns.push_back(strings(M, true));
+        DataFrame df = test_types::frame({"a", "b", "s"}, ints(M, true),
+                                         floats(M, true), strings(M, true));
         DataFrame ch = run(df.lazy().collect(30));
         REQUIRE(ch.columns[0].encoding() == Encoding::Chunked);
 

@@ -249,14 +249,8 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                     field(a->base, true);
         });
     };
-    auto items = [&](dstd::Span<const duql::PipelineItem> v) {
-        for (const auto& it : v) add(it.term);
-    };
     auto define = [&](dstd::Span<const duql::PipelineItem> v) {
         for (const auto& it : v) defined.push_back(dstd::String(it.name));
-    };
-    auto sort_keys = [&](dstd::Span<const duql::PipelineSortKey> v) {
-        for (const auto& k : v) add(k.key.term);
     };
     bool whole_rows = false;
     dstd::String bucket_name = "bucket";
@@ -275,13 +269,21 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                     else if (!whole_rows)
                         out.closed = true;
                 }
-                if constexpr (std::is_same_v<T, duql::PipelineWhere>) {
-                    add(s.condition);
-                } else if constexpr (std::is_same_v<T, duql::PipelineSelect> ||
-                                     std::is_same_v<T, duql::PipelineDerive> ||
-                                     std::is_same_v<T,
-                                                    duql::PipelineDistinct>) {
-                    items(s.items);
+                if constexpr (std::is_same_v<T, duql::PipelineWindow>) {
+                    duql::for_each_item_term(s.keys, add);
+                    duql::for_each_sort_term(s.order, add);
+                    for (const auto& c : s.calls) {
+                        duql::for_each_call_term(c, add);
+                        defined.push_back(dstd::String(c.column));
+                    }
+                    duql::for_each_item_term(s.items, add);
+                    define(s.items);
+                } else {
+                    duql::for_each_stage_term(s, add);
+                }
+                if constexpr (std::is_same_v<T, duql::PipelineSelect> ||
+                              std::is_same_v<T, duql::PipelineDerive> ||
+                              std::is_same_v<T, duql::PipelineDistinct>) {
                     define(s.items);
                 } else if constexpr (std::is_same_v<T, duql::PipelineRename>) {
                     for (const auto& pair : s.pairs) {
@@ -295,55 +297,24 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                         add(s.arg2->term);
                         defined.push_back(dstd::String(s.arg2->name));
                     }
-                } else if constexpr (std::is_same_v<T, duql::PipelineSort>) {
-                    sort_keys(s.keys);
-                } else if constexpr (std::is_same_v<T, duql::PipelineTakeBy>) {
-                    items(s.keys);
-                    sort_keys(s.order);
                 } else if constexpr (std::is_same_v<T, duql::PipelineGroup>) {
-                    items(s.keys);
-                    for (const auto& a : s.aggs) {
-                        add(a.arg);
-                        add(a.by);
-                        for (const auto& r : a.rest) add(r);
-                    }
                     define(s.keys);
                     for (const auto& a : s.aggs)
                         defined.push_back(dstd::String(a.name));
                     defined.push_back(bucket_name);
-                } else if constexpr (std::is_same_v<T,
-                                                    duql::PipelineTimeRange>) {
-                    add(s.condition);
                 } else if constexpr (std::is_same_v<T, duql::PipelineBucket>) {
-                    add(s.key);
                     bucket_name = s.name;
                 } else if constexpr (std::is_same_v<T, duql::PipelineSession>) {
-                    items(s.keys);
+                    duql::for_each_item_term(s.keys, add);
                     add(s.time);
                     add(s.end);
                     defined.push_back(dstd::String(s.name));
-                } else if constexpr (std::is_same_v<T, duql::PipelineWindow>) {
-                    items(s.keys);
-                    sort_keys(s.order);
-                    for (const auto& c : s.calls) {
-                        add(c.arg);
-                        add(c.by);
-                        for (const auto& r : c.rest) add(r);
-                        defined.push_back(dstd::String(c.column));
-                    }
-                    items(s.items);
-                    define(s.items);
                 } else if constexpr (std::is_same_v<T, duql::PipelineExpand>) {
                     field(s.path, true);
                     defined.push_back(dstd::String(s.name));
                     if (!s.index.empty())
                         defined.push_back(dstd::String(s.index));
                 } else if constexpr (std::is_same_v<T, duql::PipelinePivot>) {
-                    add(s.key.term);
-                    for (const auto& a : s.aggs) {
-                        add(a.arg);
-                        add(a.by);
-                    }
                     for (const auto& a : s.aggs)
                         for (const auto& v : s.values)
                             defined.push_back(dstd::String(a.name + ".") +
@@ -353,15 +324,6 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                     defined.push_back(dstd::String(s.key));
                     defined.push_back(dstd::String(s.value));
                 } else if constexpr (std::is_same_v<T, duql::PipelineLookup>) {
-                    for (const auto& k : s.keys) add(k.first.term);
-                    if (const auto* a =
-                            std::get_if<duql::PipelineAsof>(&s.mode))
-                        add(a->time.term);
-                    if (const auto* o =
-                            std::get_if<duql::PipelineOverlap>(&s.mode)) {
-                        add(o->time.term);
-                        add(o->duration.term);
-                    }
                     for (auto& n : adds(s)) defined.push_back(std::move(n));
                 }
             },
@@ -539,30 +501,16 @@ Status reject_resolved(const duql::Program& p) {
             "row set of the source, such as 'fhash -> files.path', "
             "'hhash -> hosts.name' or 'run -> runs.app'">(path);
     };
-    dstd::Function<void(const duql::detail::QueryNode&)> node =
-        [&](const duql::detail::QueryNode& n) {
-            std::visit(
-                [&](const auto& x) {
-                    using T = std::decay_t<decltype(x)>;
-                    if constexpr (std::is_same_v<T, duql::detail::AndNode> ||
-                                  std::is_same_v<T, duql::detail::OrNode>) {
-                        node(*x.left);
-                        node(*x.right);
-                    } else if constexpr (std::is_same_v<
-                                             T, duql::detail::NotNode>) {
-                        node(*x.operand);
-                    } else if constexpr (
-                        std::is_same_v<T, duql::detail::CompareNode> ||
-                        std::is_same_v<T, duql::detail::InNode> ||
-                        std::is_same_v<T, duql::detail::NotInNode> ||
-                        std::is_same_v<T, duql::detail::MatchNode>) {
-                        check(x.field.path);
-                    }
-                },
-                n.data);
-        };
     auto pipeline = [&](const duql::Pipeline& pl) {
-        if (pl.filter) node(*pl.filter);
+        if (pl.filter)
+            duql::for_each_leaf(*pl.filter, [&](const auto& x) {
+                using T = std::decay_t<decltype(x)>;
+                if constexpr (std::is_same_v<T, duql::detail::CompareNode> ||
+                              std::is_same_v<T, duql::detail::InNode> ||
+                              std::is_same_v<T, duql::detail::NotInNode> ||
+                              std::is_same_v<T, duql::detail::MatchNode>)
+                    check(x.field.path);
+            });
         dstd::Vector<dstd::StringView> bases;
         duql::for_each_pipeline_term(pl, [&](const duql::Term& t) {
             if (const auto* f = std::get_if<duql::TField>(&t.node))

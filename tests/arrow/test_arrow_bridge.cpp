@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <arrow/arrow_helpers.h>
 #include <dftracer/utils/arrow/arrow.h>
 #include <dftracer/utils/arrow/batch.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -18,24 +19,7 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::arrow;
 using namespace dftracer::utils::dataframe;
 
-namespace {
-
-DataFrame sample_frame(std::int64_t rows) {
-    dstd::Vector<std::int64_t> a;
-    dstd::Vector<double> b;
-    for (std::int64_t i = 0; i < rows; ++i) {
-        a.push_back(i);
-        b.push_back(static_cast<double>(i) * 0.5);
-    }
-    DataFrame frame;
-    frame.names.push_back(dstd::SharedString{"a"});
-    frame.names.push_back(dstd::SharedString{"b"});
-    frame.columns.push_back(Series::flat_i64(a.data(), rows));
-    frame.columns.push_back(Series::flat_f64(b.data(), rows));
-    return frame;
-}
-
-}  // namespace
+using test_types::sample_frame;
 
 TEST_CASE("arrow: a column round trips through the C data interface") {
     dstd::Vector<std::int64_t> values{1, 2, 3};

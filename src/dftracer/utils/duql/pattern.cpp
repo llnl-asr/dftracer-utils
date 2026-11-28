@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/utf8.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/pattern_engine.h>
 #include <dftracer/utils/duql/substr_simd.h>
@@ -711,24 +712,8 @@ bool scan_utf8(dstd::StringView s, bool& wide) {
             continue;
         }
         wide = true;
-        std::size_t len;
-        unsigned lo = 0x80, hi = 0xBF;
-        if (c >= 0xC2 && c <= 0xDF) {
-            len = 2;
-        } else if (c >= 0xE0 && c <= 0xEF) {
-            len = 3;
-            if (c == 0xE0) lo = 0xA0;
-            if (c == 0xED) hi = 0x9F;
-        } else if (c >= 0xF0 && c <= 0xF4) {
-            len = 4;
-            if (c == 0xF0) lo = 0x90;
-            if (c == 0xF4) hi = 0x8F;
-        } else {
-            return false;
-        }
-        if (i + len > n || d[i + 1] < lo || d[i + 1] > hi) return false;
-        for (std::size_t k = 2; k < len; ++k)
-            if ((d[i + k] & 0xC0) != 0x80) return false;
+        const std::size_t len = dstd::utf8_sequence_size(d + i, n - i);
+        if (len == 0) return false;
         i += len;
     }
     return true;

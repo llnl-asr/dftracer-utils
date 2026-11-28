@@ -27,6 +27,8 @@
 #include <index_test_helpers.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/build_batch_helpers.h>
+#include <trace/index/trace_index_helpers.h>
 
 #include <atomic>
 #include <chrono>
@@ -66,36 +68,21 @@ dstd::String write_trace(dstd::CStringView dir, dstd::StringView name,
         out += "}}\n";
     }
     out += "]\n";
-    const auto plain = dstd::String(dir) + "/" + dstd::String(name) + ".pfw";
-    {
-        dstd::fs::write_file(dstd::PathView(plain), out).discard();
-    }
-    const auto gz = plain + ".gz";
-    REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
-                                                               member_bytes));
-    dstd::fs::remove(plain).discard();
-    return gz;
+    return trace_index_helpers::write_multimember_gz(
+        dir, dstd::String(name) + ".pfw", out, member_bytes);
 }
 
 trace::index::build::IndexBuildBatchResult run_build(
     dstd::Vector<dstd::String> files, dstd::CStringView index_dir,
     std::uint64_t memory_budget, std::size_t path_budget = 0,
     std::size_t parallelism = 4) {
-    trace::index::build::IndexBuildBatchResult out;
-    Runtime rt(4);
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        auto config =
-            dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
-        for (const auto& file : files) config->file_paths.emplace_back(file);
-        config->index_dir = dstd::String(index_dir);
-        config->parallelism = parallelism;
-        config->memory_budget = memory_budget;
-        config->bloom_config.path_budget = path_budget;
-        out = co_await trace::index::build::BatchBuilder::process(
-            std::move(config));
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), "test-build-memory").wait());
-    rt.shutdown();
+    const auto out = build_batch_helpers::run_batch_build(
+        4, "test-build-memory", files, index_dir,
+        [&](trace::index::build::IndexBuildBatchConfig& config) {
+            config.parallelism = parallelism;
+            config.memory_budget = memory_budget;
+            config.bloom_config.path_budget = path_budget;
+        });
     for (const auto& file : out.results)
         if (!file.success) MESSAGE("build failed: " << file.error_message);
     return out;

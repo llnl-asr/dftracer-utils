@@ -67,6 +67,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <read_child.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -586,14 +587,9 @@ dftracer::utils::dstd::Optional<ChildResult> run_child(
         ::_exit(127);
     }
     ::close(fds[1]);
-    dftracer::utils::dstd::String out;
-    char buffer[256];
-    ssize_t n;
-    while ((n = ::read(fds[0], buffer, sizeof(buffer))) > 0)
-        out.append(buffer, static_cast<std::size_t>(n));
-    ::close(fds[0]);
     int status = 0;
-    ::waitpid(pid, &status, 0);
+    const dftracer::utils::dstd::String out =
+        dftu_utils_test::read_child(fds[0], pid, status);
     ChildResult r;
     unsigned long long base = 0;
     unsigned long long peak = 0;

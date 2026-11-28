@@ -128,19 +128,7 @@ dftu_udaf_desc udaf_desc_of(dstd::CStringView name,
     d.max_args = options.max_args;
     d.state_size = sizeof(State);
     d.state_align = alignof(State);
-    d.bind = [](dftu_ctx* ctx, void*, const dftu_type_info* args,
-                std::uint32_t n, const dftu_scalar* const* consts,
-                dftu_type_info* out, void** bound) noexcept -> dftu_status {
-        UdfBind bind(dstd::Span<const dftu_type_info>(args, n),
-                     consts != nullptr
-                         ? dstd::Span<const dftu_scalar* const>(consts, n)
-                         : dstd::Span<const dftu_scalar* const>(),
-                     out);
-        dstd::Result<dstd::UniquePtr<A>> made = A::bind(bind);
-        if (!made) return report(ctx, made.error());
-        *bound = made->release();
-        return DFTU_OK;
-    };
+    d.bind = &bind_thunk<A>;
     d.init = [](void*, void* const* states, std::uint64_t n) noexcept {
         for (std::uint64_t i = 0; i < n; ++i) ::new (states[i]) State();
     };

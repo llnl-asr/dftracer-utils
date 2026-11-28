@@ -35,6 +35,35 @@ class Watchdog;
 
 namespace detail {
 
+/// Reports a settled task that failed or stopped to @p exec and returns the
+/// error that ends its handle. Empty when the task succeeded.
+template <typename Settled>
+dstd::Optional<dstd::Error> settle_failure(
+    TaskExecutor& exec, const std::atomic<common::TaskIndex>& id,
+    Settled& settled) {
+    const common::TaskIndex task = id.load(std::memory_order_acquire);
+    if (settled.error) {
+        mark_coro_failed(exec, task, *settled.error);
+        return std::move(settled.error);
+    }
+    if (settled.stopped) {
+        dstd::Error error = coro::detail::stopped_error();
+        mark_coro_failed(exec, task, error);
+        return error;
+    }
+    return dstd::nullopt;
+}
+
+inline void mark_started(TaskExecutor& exec,
+                         const std::atomic<common::TaskIndex>& id) {
+    exec.mark_coro_started(id.load(std::memory_order_acquire));
+}
+
+inline void mark_completed(TaskExecutor& exec,
+                           const std::atomic<common::TaskIndex>& id) {
+    exec.mark_coro_completed(id.load(std::memory_order_acquire));
+}
+
 /// Thread-local flag marking that the current thread is executing inside a
 /// parallel_for/parallel_reduce chunk, so a nested call runs serial (one level
 /// of data parallelism, no fork-join inside a fork-join). Defined out of line
@@ -279,6 +308,12 @@ class Runtime {
 
     void cleanup_completed_futures();
 
+    /// @p name, or `task-N` for an empty one. Charged to the general pool.
+    dstd::String make_task_name(dstd::StringView name);
+
+    /// Keeps @p future until the task it belongs to ends.
+    void track_future(dstd::SharedFuture<dstd::Result<void>> future);
+
     friend dstd::SharedPtr<Runtime> default_runtime_shared();
     friend Runtime& configure_default_runtime(const RuntimeSettings& settings);
     void become_process_runtime();
@@ -319,7 +354,7 @@ TypedTaskHandle<T> Runtime::submit(coro::CoroTask<T> task,
     using R = coro::TaskResult<T>;
     // The handle, its shared state and the futures list outlive the
     // submitting thread's pool scope, so they charge the general pool.
-    dstd::String task_name;
+    dstd::String task_name = make_task_name(name);
     dstd::SharedPtr<dstd::Promise<dstd::SharedPtr<R>>> typed_promise;
     dstd::SharedFuture<dstd::SharedPtr<R>> typed_future;
     dstd::SharedPtr<dstd::Promise<dstd::Result<void>>> void_promise;
@@ -328,11 +363,6 @@ TypedTaskHandle<T> Runtime::submit(coro::CoroTask<T> task,
     {
         memory::detail::Scope bookkeeping_scope{
             memory::detail::Manager::get().general()};
-        if (name.empty()) {
-            task_name = dstd::fmt<"task-{}">(task_name_counter_++);
-        } else {
-            task_name.assign(name.data(), name.size());
-        }
         typed_promise = dstd::make_shared<dstd::Promise<dstd::SharedPtr<R>>>();
         typed_future = typed_promise->get_future().share();
         // void future for outstanding_futures_ tracking
@@ -355,30 +385,17 @@ TypedTaskHandle<T> Runtime::submit(coro::CoroTask<T> task,
                       TaskExecutor* exec,
                       dstd::SharedPtr<std::atomic<common::TaskIndex>> task_id)
         -> coro::detail::Coro {
-        exec->mark_coro_started(task_id->load(std::memory_order_acquire));
+        detail::mark_started(*exec, *task_id);
         auto settled = co_await coro::settle(std::move(t));
-        if (settled.error) {
-            mark_coro_failed(*exec, task_id->load(std::memory_order_acquire),
-                             *settled.error);
+        if (auto failure = detail::settle_failure(*exec, *task_id, settled)) {
             auto failed = dstd::make_shared<R>(
-                dstd::Unexpected<dstd::Error>(std::move(*settled.error)));
+                dstd::Unexpected<dstd::Error>(std::move(*failure)));
             failed->discard();
             tp->set_value(std::move(failed));
             vp->set_value(dstd::Result<void>{});
             co_return;
         }
-        if (settled.stopped) {
-            const dstd::Error error = coro::detail::stopped_error();
-            mark_coro_failed(*exec, task_id->load(std::memory_order_acquire),
-                             error);
-            auto stopped =
-                dstd::make_shared<R>(dstd::Unexpected<dstd::Error>(error));
-            stopped->discard();
-            tp->set_value(std::move(stopped));
-            vp->set_value(dstd::Result<void>{});
-            co_return;
-        }
-        exec->mark_coro_completed(task_id->load(std::memory_order_acquire));
+        detail::mark_completed(*exec, *task_id);
         tp->set_value(dstd::make_shared<R>(std::move(*settled.value)));
         vp->set_value(dstd::Result<void>{});
     };
@@ -396,13 +413,7 @@ TypedTaskHandle<T> Runtime::submit(coro::CoroTask<T> task,
     common::TaskIndex id =
         executor_->enqueue_tracked(std::move(coro), task_name, tid);
 
-    {
-        memory::detail::Scope bookkeeping_scope{
-            memory::detail::Manager::get().general()};
-        std::lock_guard<std::mutex> lock(futures_mutex_);
-        cleanup_completed_futures();
-        outstanding_futures_.push_back(void_future);
-    }
+    track_future(void_future);
 
     return TypedTaskHandle<T>{typed_future, id, std::move(task_name)};
 }

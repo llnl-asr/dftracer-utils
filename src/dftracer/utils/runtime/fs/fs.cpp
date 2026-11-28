@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/fs/local_stat.h>
+#include <dftracer/utils/runtime/fs/on_io.h>
 #include <dftracer/utils/runtime/io/ops.h>
 
 #include <algorithm>
@@ -271,47 +272,46 @@ dstd::SharedPtr<WalkPlan> start_find(coro::Scope& scope, dstd::PathView root,
     return plan;
 }
 
-coro::AsyncGenerator<dstd::Expected<Entry, dstd::Error>> entries_of(
-    StreamEnd stream) {
+template <typename T, typename Convert>
+coro::AsyncGenerator<dstd::Expected<T, dstd::Error>> items_of(StreamEnd stream,
+                                                              Convert convert) {
     for (;;) {
         auto item = co_await stream.channel().receive();
         if (!item) co_return;
         if (!*item) {
-            dstd::Expected<Entry, dstd::Error> failed =
+            dstd::Expected<T, dstd::Error> failed =
                 dstd::Unexpected(item->error());
             co_yield std::move(failed);
             co_return;
         }
         for (Found& found : **item) {
-            Entry entry;
-            entry.path = std::move(found.path);
-            entry.kind = found.kind;
-            dstd::Expected<Entry, dstd::Error> value(std::move(entry));
+            dstd::Expected<T, dstd::Error> value(convert(found));
             co_yield std::move(value);
         }
     }
 }
 
+coro::AsyncGenerator<dstd::Expected<Entry, dstd::Error>> entries_of(
+    StreamEnd stream) {
+    return items_of<Entry>(std::move(stream), [](Found& found) {
+        Entry entry;
+        entry.path = std::move(found.path);
+        entry.kind = found.kind;
+        return entry;
+    });
+}
+
+FoundFile found_file(Found& found) {
+    FoundFile file;
+    file.path = std::move(found.path);
+    file.size = found.size;
+    file.mtime_ns = found.mtime_ns;
+    return file;
+}
+
 coro::AsyncGenerator<dstd::Expected<FoundFile, dstd::Error>> files_of(
     StreamEnd stream) {
-    for (;;) {
-        auto item = co_await stream.channel().receive();
-        if (!item) co_return;
-        if (!*item) {
-            dstd::Expected<FoundFile, dstd::Error> failed =
-                dstd::Unexpected(item->error());
-            co_yield std::move(failed);
-            co_return;
-        }
-        for (Found& found : **item) {
-            FoundFile file;
-            file.path = std::move(found.path);
-            file.size = found.size;
-            file.mtime_ns = found.mtime_ns;
-            dstd::Expected<FoundFile, dstd::Error> value(std::move(file));
-            co_yield std::move(value);
-        }
-    }
+    return items_of<FoundFile>(std::move(stream), found_file);
 }
 
 coro::CoroTask<dstd::Expected<dstd::Vector<FoundFile>, dstd::Error>> drain(
@@ -321,13 +321,7 @@ coro::CoroTask<dstd::Expected<dstd::Vector<FoundFile>, dstd::Error>> drain(
         auto item = co_await stream.channel().receive();
         if (!item) break;
         if (!*item) co_return dstd::Unexpected(item->error());
-        for (Found& found : **item) {
-            FoundFile file;
-            file.path = std::move(found.path);
-            file.size = found.size;
-            file.mtime_ns = found.mtime_ns;
-            files.push_back(std::move(file));
-        }
+        for (Found& found : **item) files.push_back(found_file(found));
     }
     std::sort(files.begin(), files.end(),
               [](const FoundFile& a, const FoundFile& b) {
@@ -336,20 +330,28 @@ coro::CoroTask<dstd::Expected<dstd::Vector<FoundFile>, dstd::Error>> drain(
     co_return files;
 }
 
-coro::CoroTask<dstd::Expected<dstd::Vector<Entry>, dstd::Error>> list_owned(
-    dstd::Path path) {
+template <typename R, typename Op>
+coro::CoroTask<R> on_file_system(dstd::Path path, Op op) {
     auto file_system = file_system_for(path.view());
     if (!file_system) co_return dstd::Unexpected(file_system.error());
-    auto call = (*file_system)->list(path.view());
+    auto call = op(**file_system, path.view());
     co_return co_await std::move(call);
+}
+
+coro::CoroTask<dstd::Expected<dstd::Vector<Entry>, dstd::Error>> list_owned(
+    dstd::Path path) {
+    return on_file_system<dstd::Expected<dstd::Vector<Entry>, dstd::Error>>(
+        std::move(path), [](FileSystem& file_system, dstd::PathView at) {
+            return file_system.list(at);
+        });
 }
 
 coro::CoroTask<dstd::Expected<dstd::fs::FileStat, dstd::Error>> stat_owned(
     dstd::Path path) {
-    auto file_system = file_system_for(path.view());
-    if (!file_system) co_return dstd::Unexpected(file_system.error());
-    auto call = (*file_system)->stat(path.view());
-    co_return co_await std::move(call);
+    return on_file_system<dstd::Expected<dstd::fs::FileStat, dstd::Error>>(
+        std::move(path), [](FileSystem& file_system, dstd::PathView at) {
+            return file_system.stat(at);
+        });
 }
 
 coro::CoroTask<dstd::Expected<dstd::String, dstd::Error>> read_owned(
@@ -408,27 +410,6 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> write_owned(
     }
     auto closing = file.close();
     co_return co_await std::move(closing);
-}
-
-template <typename Fn>
-struct IoCall {
-    Fn* fn;
-    dstd::Optional<std::invoke_result_t<Fn&>> result;
-
-    static ssize_t run(void* context) noexcept {
-        auto* call = static_cast<IoCall*>(context);
-        call->result.emplace((*call->fn)());
-        return 0;
-    }
-};
-
-template <typename Fn>
-coro::CoroTask<std::invoke_result_t<Fn&>> on_io(Fn fn) {
-    IoCall<Fn> call{&fn, dstd::nullopt};
-    runtime::io::IoAwaitable op =
-        runtime::io::call(&IoCall<Fn>::run, static_cast<void*>(&call));
-    co_await op;
-    co_return std::move(*call.result);
 }
 
 #ifdef __linux__
@@ -531,27 +512,33 @@ coro::CoroTask<dstd::Expected<bool, dstd::Error>> remove_owned(
 
 #else
 
+template <typename Op>
+coro::CoroTask<dstd::Expected<bool, dstd::Error>> path_on_io(dstd::Path path,
+                                                             Op op) {
+    auto fn = [&path, &op]() noexcept { return op(path.view()); };
+    auto call = detail::on_io(fn);
+    co_return co_await std::move(call);
+}
+
 coro::CoroTask<dstd::Expected<bool, dstd::Error>> exists_owned(
     dstd::Path path) {
-    auto fn = [&path]() noexcept { return dstd::fs::exists(path.view()); };
-    auto call = on_io(fn);
-    co_return co_await std::move(call);
+    return path_on_io(std::move(path), [](dstd::PathView at) noexcept {
+        return dstd::fs::exists(at);
+    });
 }
 
 coro::CoroTask<dstd::Expected<bool, dstd::Error>> create_directories_owned(
     dstd::Path path) {
-    auto fn = [&path]() noexcept {
-        return dstd::fs::create_directories(path.view());
-    };
-    auto call = on_io(fn);
-    co_return co_await std::move(call);
+    return path_on_io(std::move(path), [](dstd::PathView at) noexcept {
+        return dstd::fs::create_directories(at);
+    });
 }
 
 coro::CoroTask<dstd::Expected<bool, dstd::Error>> remove_owned(
     dstd::Path path) {
-    auto fn = [&path]() noexcept { return dstd::fs::remove(path.view()); };
-    auto call = on_io(fn);
-    co_return co_await std::move(call);
+    return path_on_io(std::move(path), [](dstd::PathView at) noexcept {
+        return dstd::fs::remove(at);
+    });
 }
 
 #endif

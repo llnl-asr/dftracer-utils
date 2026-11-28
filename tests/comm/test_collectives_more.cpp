@@ -40,7 +40,11 @@ using dftu_comm_test::Binding;
 using dftu_comm_test::binding_name;
 using dftu_comm_test::BINDINGS;
 using dftu_comm_test::bytes_of;
+using dftu_comm_test::check_cancel_aborts_group;
+using dftu_comm_test::for_each_binding_run;
+using dftu_comm_test::for_each_case_run;
 using dftu_comm_test::for_each_run;
+using dftu_comm_test::gather_all;
 using dftu_comm_test::has_text;
 using dftu_comm_test::run_ranks;
 using dftu_comm_test::start;
@@ -232,6 +236,48 @@ struct Row {
     std::int64_t from;
 };
 
+/// The blocks of one rank for an all_to_all: block `d` is the text the rank
+/// sends rank `d`.
+struct PieceBlocks {
+    PieceBlocks(std::uint32_t rank, std::uint32_t ranks) {
+        for (std::uint32_t dest = 0; dest < ranks; ++dest)
+            texts.push_back(piece_of(rank, dest));
+        for (const std::string& text : texts) blocks.push_back(bytes_of(text));
+    }
+
+    PieceBlocks(const PieceBlocks&) = delete;
+    PieceBlocks& operator=(const PieceBlocks&) = delete;
+
+    dstd::Span<const dstd::Span<const std::byte>> view() const {
+        return dstd::Span<const dstd::Span<const std::byte>>(blocks.data(),
+                                                             blocks.size());
+    }
+
+    dstd::Vector<std::string> texts;
+    dstd::Vector<dstd::Span<const std::byte>> blocks;
+};
+
+/// Every rank exchanges @p rows by `key_of(rank, row)`, and every rank must
+/// end with the error that a key is not below the group size.
+template <typename KeyOf>
+void check_exchange_by_refused(Runtime& rt, comm::Communicator& communicator,
+                               std::uint32_t ranks, dstd::Span<const Row> rows,
+                               KeyOf key_of) {
+    auto errors = run_ranks(rt, ranks, [&](std::uint32_t rank) -> Task {
+        comm::Group group = communicator.world(rank);
+        auto out_op = group.exchange_by(rows, [&key_of, rank](const Row& row) {
+            return key_of(rank, row);
+        });
+        auto out = co_await out_op;
+        if (!out) co_return std::move(out).error();
+        co_return {};
+    });
+    for (std::uint32_t rank = 0; rank < ranks; ++rank) {
+        REQUIRE(errors[rank].has_value());
+        CHECK(has_text(*errors[rank], "is not below the group size"));
+    }
+}
+
 struct Person {
     std::string name;
     std::int32_t age = 0;
@@ -345,23 +391,20 @@ TEST_SUITE("CommCollectivesMore") {
             for (const std::size_t block :
                  {std::size_t{0}, std::size_t{1}, std::size_t{3}}) {
                 CAPTURE(block);
-                dstd::Vector<comm::Gathered> got(ranks);
-                auto errors =
-                    run_ranks(rt, ranks, [&](std::uint32_t rank) -> Task {
-                        comm::Group group = communicator.world(rank);
+                auto got = gather_all(
+                    rt, communicator, ranks,
+                    [&](std::uint32_t rank) {
                         dstd::Vector<std::int32_t> values;
                         for (std::uint32_t dest = 0; dest < ranks; ++dest)
                             for (std::size_t at = 0; at < block; ++at)
                                 values.push_back(static_cast<std::int32_t>(
                                     rank * 100 + dest * 10 + at));
-                        auto out_op = group.all_to_all(
-                            dstd::Span<const std::int32_t>(values));
-                        auto out = co_await out_op;
-                        if (!out) co_return std::move(out).error();
-                        got[rank] = *out;
-                        co_return {};
+                        return values;
+                    },
+                    [](comm::Group& group,
+                       dstd::Span<const std::int32_t> values) {
+                        return group.all_to_all(values);
                     });
-                CHECK(all_ok(errors));
                 for (std::uint32_t rank = 0; rank < ranks; ++rank) {
                     REQUIRE(got[rank].size() == ranks);
                     for (std::uint32_t from = 0; from < ranks; ++from) {
@@ -379,24 +422,14 @@ TEST_SUITE("CommCollectivesMore") {
     TEST_CASE("an all_to_all of uneven byte blocks keeps every block apart") {
         for_each_run([](Runtime& rt, comm::Communicator& communicator,
                         std::uint32_t ranks) {
-            dstd::Vector<comm::Gathered> got(ranks);
-            auto errors = run_ranks(rt, ranks, [&](std::uint32_t rank) -> Task {
-                comm::Group group = communicator.world(rank);
-                dstd::Vector<std::string> texts;
-                for (std::uint32_t dest = 0; dest < ranks; ++dest)
-                    texts.push_back(piece_of(rank, dest));
-                dstd::Vector<dstd::Span<const std::byte>> blocks;
-                for (const std::string& text : texts)
-                    blocks.push_back(bytes_of(text));
-                auto out_op = group.all_to_all(
-                    dstd::Span<const dstd::Span<const std::byte>>(
-                        blocks.data(), blocks.size()));
-                auto out = co_await out_op;
-                if (!out) co_return std::move(out).error();
-                got[rank] = *out;
-                co_return {};
-            });
-            CHECK(all_ok(errors));
+            auto got = gather_all(
+                rt, communicator, ranks,
+                [ranks](std::uint32_t rank) {
+                    return PieceBlocks(rank, ranks);
+                },
+                [](comm::Group& group, const PieceBlocks& pieces) {
+                    return group.all_to_all(pieces.view());
+                });
             for (std::uint32_t rank = 0; rank < ranks; ++rank) {
                 REQUIRE(got[rank].size() == ranks);
                 for (std::uint32_t from = 0; from < ranks; ++from)
@@ -416,76 +449,71 @@ TEST_SUITE("CommCollectivesMore") {
                               {"count", "count"},
                               {"layout", "element size"},
                               {"call", "called"}};
-        for (const Binding binding : BINDINGS) {
-            for (const Case& one : cases) {
-                CAPTURE(binding_name(binding));
-                CAPTURE(one.name);
-                Runtime rt(4);
-                comm::Communicator communicator =
-                    start(3, *rt.executor(), binding);
-                const std::string which = one.name;
-                auto errors = run_ranks(rt, 3, [&](std::uint32_t rank) -> Task {
-                    comm::Group group = communicator.world(rank);
-                    const dstd::Vector<std::int32_t> four = {1, 2, 3, 4};
-                    const dstd::Vector<std::int32_t> three = {1, 2, 3};
-                    const dstd::Vector<std::int32_t> six = {1, 2, 3, 4, 5, 6};
-                    const std::string text = "x";
-                    const dstd::Vector<dstd::Span<const std::byte>> two = {
-                        bytes_of(text), bytes_of(text)};
-                    const dstd::Vector<dstd::Span<const std::byte>> blocks = {
-                        bytes_of(text), bytes_of(text), bytes_of(text)};
-                    dstd::Result<void> outcome;
-                    if (which == "split") {
+        for_each_case_run(cases, [&](Runtime& rt,
+                                     comm::Communicator& communicator,
+                                     const Case& one, Binding) {
+            const std::string which = one.name;
+            auto errors = run_ranks(rt, 3, [&](std::uint32_t rank) -> Task {
+                comm::Group group = communicator.world(rank);
+                const dstd::Vector<std::int32_t> four = {1, 2, 3, 4};
+                const dstd::Vector<std::int32_t> three = {1, 2, 3};
+                const dstd::Vector<std::int32_t> six = {1, 2, 3, 4, 5, 6};
+                const std::string text = "x";
+                const dstd::Vector<dstd::Span<const std::byte>> two = {
+                    bytes_of(text), bytes_of(text)};
+                const dstd::Vector<dstd::Span<const std::byte>> blocks = {
+                    bytes_of(text), bytes_of(text), bytes_of(text)};
+                dstd::Result<void> outcome;
+                if (which == "split") {
+                    auto got_op =
+                        group.all_to_all(dstd::Span<const std::int32_t>(four));
+                    auto got = co_await got_op;
+                    if (!got) outcome = std::move(got).error();
+                } else if (which == "blocks") {
+                    auto got_op = group.all_to_all(
+                        dstd::Span<const dstd::Span<const std::byte>>(
+                            two.data(), two.size()));
+                    auto got = co_await got_op;
+                    if (!got) outcome = std::move(got).error();
+                } else if (which == "count") {
+                    auto got_op =
+                        group.all_to_all(dstd::Span<const std::int32_t>(
+                            rank == 0 ? three : six));
+                    auto got = co_await got_op;
+                    if (!got) outcome = std::move(got).error();
+                } else if (which == "layout") {
+                    if (rank == 0) {
                         auto got_op = group.all_to_all(
-                            dstd::Span<const std::int32_t>(four));
+                            dstd::Span<const std::int32_t>(three));
                         auto got = co_await got_op;
                         if (!got) outcome = std::move(got).error();
-                    } else if (which == "blocks") {
+                    } else {
                         auto got_op = group.all_to_all(
                             dstd::Span<const dstd::Span<const std::byte>>(
-                                two.data(), two.size()));
+                                blocks.data(), blocks.size()));
                         auto got = co_await got_op;
                         if (!got) outcome = std::move(got).error();
-                    } else if (which == "count") {
-                        auto got_op =
-                            group.all_to_all(dstd::Span<const std::int32_t>(
-                                rank == 0 ? three : six));
-                        auto got = co_await got_op;
-                        if (!got) outcome = std::move(got).error();
-                    } else if (which == "layout") {
-                        if (rank == 0) {
-                            auto got_op = group.all_to_all(
-                                dstd::Span<const std::int32_t>(three));
-                            auto got = co_await got_op;
-                            if (!got) outcome = std::move(got).error();
-                        } else {
-                            auto got_op = group.all_to_all(
-                                dstd::Span<const dstd::Span<const std::byte>>(
-                                    blocks.data(), blocks.size()));
-                            auto got = co_await got_op;
-                            if (!got) outcome = std::move(got).error();
-                        }
-                    } else {
-                        if (rank == 0) {
-                            auto got_op = group.all_to_all(
-                                dstd::Span<const std::int32_t>(three));
-                            auto got = co_await got_op;
-                            if (!got) outcome = std::move(got).error();
-                        } else {
-                            auto got_op = group.all_gather(
-                                dstd::Span<const std::int32_t>(three));
-                            auto got = co_await got_op;
-                            if (!got) outcome = std::move(got).error();
-                        }
                     }
-                    co_return outcome;
-                });
-                for (std::uint32_t rank = 0; rank < 3; ++rank) {
-                    REQUIRE(errors[rank].has_value());
-                    CHECK(has_text(*errors[rank], one.text));
+                } else {
+                    if (rank == 0) {
+                        auto got_op = group.all_to_all(
+                            dstd::Span<const std::int32_t>(three));
+                        auto got = co_await got_op;
+                        if (!got) outcome = std::move(got).error();
+                    } else {
+                        auto got_op = group.all_gather(
+                            dstd::Span<const std::int32_t>(three));
+                        auto got = co_await got_op;
+                        if (!got) outcome = std::move(got).error();
+                    }
                 }
+                co_return outcome;
+            });
+            for (std::uint32_t rank = 0; rank < 3; ++rank) {
+                REQUIRE(errors[rank].has_value());
+                CHECK(has_text(*errors[rank], one.text));
             }
-        }
+        });
     }
 
     TEST_CASE("exchange_by groups rows by source rank and keeps their order") {
@@ -498,20 +526,13 @@ TEST_SUITE("CommCollectivesMore") {
                                        static_cast<std::int64_t>(rank)});
                 return rows;
             };
-            dstd::Vector<comm::Gathered> got(ranks);
-            auto errors = run_ranks(rt, ranks, [&](std::uint32_t rank) -> Task {
-                comm::Group group = communicator.world(rank);
-                const dstd::Vector<Row> rows = rows_of(rank);
-                const std::uint32_t count = ranks;
-                auto out_op = group.exchange_by(
-                    dstd::Span<const Row>(rows),
-                    [count](const Row& row) { return row.key % count; });
-                auto out = co_await out_op;
-                if (!out) co_return std::move(out).error();
-                got[rank] = *out;
-                co_return {};
-            });
-            CHECK(all_ok(errors));
+            auto got = gather_all(
+                rt, communicator, ranks, rows_of,
+                [ranks](comm::Group& group, dstd::Span<const Row> rows) {
+                    return group.exchange_by(rows, [ranks](const Row& row) {
+                        return row.key % ranks;
+                    });
+                });
             for (std::uint32_t rank = 0; rank < ranks; ++rank) {
                 REQUIRE(got[rank].size() == ranks);
                 for (std::uint32_t from = 0; from < ranks; ++from) {
@@ -532,23 +553,12 @@ TEST_SUITE("CommCollectivesMore") {
     TEST_CASE("a row sent to a rank outside the group fails every rank") {
         for_each_run([](Runtime& rt, comm::Communicator& communicator,
                         std::uint32_t ranks) {
-            auto errors = run_ranks(rt, ranks, [&](std::uint32_t rank) -> Task {
-                comm::Group group = communicator.world(rank);
-                const dstd::Vector<Row> rows = {Row{0, 0, 0}, Row{1, 1, 0}};
-                const std::uint32_t count = ranks;
-                const std::uint32_t me = rank;
-                auto out_op = group.exchange_by(
-                    dstd::Span<const Row>(rows), [count, me](const Row& row) {
-                        return me == 0 && row.seq == 1 ? count : 0u;
-                    });
-                auto out = co_await out_op;
-                if (!out) co_return std::move(out).error();
-                co_return {};
-            });
-            for (std::uint32_t rank = 0; rank < ranks; ++rank) {
-                REQUIRE(errors[rank].has_value());
-                CHECK(has_text(*errors[rank], "is not below the group size"));
-            }
+            const dstd::Vector<Row> rows = {Row{0, 0, 0}, Row{1, 1, 0}};
+            check_exchange_by_refused(
+                rt, communicator, ranks, dstd::Span<const Row>(rows),
+                [ranks](std::uint32_t me, const Row& row) {
+                    return me == 0 && row.seq == 1 ? ranks : 0u;
+                });
         });
     }
 
@@ -683,78 +693,61 @@ TEST_SUITE("CommCollectivesMore") {
                               {"sum", "do not split"},
                               {"overflow", "do not split"},
                               {"equal", "do not split"}};
-        for (const Binding binding : BINDINGS) {
-            for (const comm::ReduceOrder order :
-                 {comm::ReduceOrder::Rank, comm::ReduceOrder::Any}) {
-                for (const Case& one : cases) {
-                    CAPTURE(binding_name(binding));
-                    CAPTURE(one.name);
-                    Runtime rt(4);
-                    comm::Communicator communicator =
-                        start(3, *rt.executor(), binding);
-                    const std::string which = one.name;
-                    auto errors =
-                        run_ranks(rt, 3, [&](std::uint32_t rank) -> Task {
-                            comm::Group group = communicator.world(rank);
-                            const dstd::Vector<std::int32_t> values = {1, 2, 3,
-                                                                       4};
-                            const dstd::Vector<std::size_t> first = {2, 1, 1};
-                            const dstd::Vector<std::size_t> second = {1, 2, 1};
-                            const dstd::Vector<std::size_t> wrong = {2, 2, 2};
-                            const std::size_t huge =
-                                std::numeric_limits<std::size_t>::max();
-                            const dstd::Vector<std::size_t> wrap = {huge, 2, 3};
-                            comm::CallOpts opts;
-                            opts.reduce_order = order;
-                            dstd::Result<void> outcome;
-                            if (which == "equal") {
-                                auto got_op = group.reduce_scatter(
-                                    dstd::Span<const std::int32_t>(values),
-                                    comm::ReduceOp::Sum, opts);
-                                auto got = co_await got_op;
-                                if (!got) outcome = std::move(got).error();
-                            } else {
-                                const auto& counts =
-                                    which == "sum" ? wrong
-                                    : which == "overflow"
-                                        ? wrap
-                                        : (rank == 1 ? second : first);
-                                auto got_op = group.reduce_scatter(
-                                    dstd::Span<const std::int32_t>(values),
-                                    dstd::Span<const std::size_t>(counts),
-                                    comm::ReduceOp::Sum, opts);
-                                auto got = co_await got_op;
-                                if (!got) outcome = std::move(got).error();
-                            }
-                            co_return outcome;
-                        });
-                    for (std::uint32_t rank = 0; rank < 3; ++rank) {
-                        REQUIRE(errors[rank].has_value());
-                        CHECK(has_text(*errors[rank], one.text));
+        for (const comm::ReduceOrder order :
+             {comm::ReduceOrder::Rank, comm::ReduceOrder::Any}) {
+            for_each_case_run(cases, [&](Runtime& rt,
+                                         comm::Communicator& communicator,
+                                         const Case& one, Binding) {
+                const std::string which = one.name;
+                auto errors = run_ranks(rt, 3, [&](std::uint32_t rank) -> Task {
+                    comm::Group group = communicator.world(rank);
+                    const dstd::Vector<std::int32_t> values = {1, 2, 3, 4};
+                    const dstd::Vector<std::size_t> first = {2, 1, 1};
+                    const dstd::Vector<std::size_t> second = {1, 2, 1};
+                    const dstd::Vector<std::size_t> wrong = {2, 2, 2};
+                    const std::size_t huge =
+                        std::numeric_limits<std::size_t>::max();
+                    const dstd::Vector<std::size_t> wrap = {huge, 2, 3};
+                    comm::CallOpts opts;
+                    opts.reduce_order = order;
+                    dstd::Result<void> outcome;
+                    if (which == "equal") {
+                        auto got_op = group.reduce_scatter(
+                            dstd::Span<const std::int32_t>(values),
+                            comm::ReduceOp::Sum, opts);
+                        auto got = co_await got_op;
+                        if (!got) outcome = std::move(got).error();
+                    } else {
+                        const auto& counts = which == "sum" ? wrong
+                                             : which == "overflow"
+                                                 ? wrap
+                                                 : (rank == 1 ? second : first);
+                        auto got_op = group.reduce_scatter(
+                            dstd::Span<const std::int32_t>(values),
+                            dstd::Span<const std::size_t>(counts),
+                            comm::ReduceOp::Sum, opts);
+                        auto got = co_await got_op;
+                        if (!got) outcome = std::move(got).error();
                     }
+                    co_return outcome;
+                });
+                for (std::uint32_t rank = 0; rank < 3; ++rank) {
+                    REQUIRE(errors[rank].has_value());
+                    CHECK(has_text(*errors[rank], one.text));
                 }
-            }
+            });
         }
     }
 
     TEST_CASE("a key that does not fit 32 bits is not a rank") {
         for_each_run([](Runtime& rt, comm::Communicator& communicator,
                         std::uint32_t ranks) {
-            auto errors = run_ranks(rt, ranks, [&](std::uint32_t rank) -> Task {
-                comm::Group group = communicator.world(rank);
-                const dstd::Vector<Row> rows = {Row{0, 0, 0}};
-                auto out_op = group.exchange_by(
-                    dstd::Span<const Row>(rows), [](const Row&) {
-                        return std::uint64_t{(std::uint64_t{1} << 32) + 1};
-                    });
-                auto out = co_await out_op;
-                if (!out) co_return std::move(out).error();
-                co_return {};
-            });
-            for (std::uint32_t rank = 0; rank < ranks; ++rank) {
-                REQUIRE(errors[rank].has_value());
-                CHECK(has_text(*errors[rank], "is not below the group size"));
-            }
+            const dstd::Vector<Row> rows = {Row{0, 0, 0}};
+            check_exchange_by_refused(
+                rt, communicator, ranks, dstd::Span<const Row>(rows),
+                [](std::uint32_t, const Row&) {
+                    return std::uint64_t{(std::uint64_t{1} << 32) + 1};
+                });
         });
     }
 
@@ -1115,13 +1108,9 @@ TEST_SUITE("CommCollectivesMore") {
     TEST_CASE(
         "an object that does not deserialize fails its rank and aborts the "
         "group") {
-        for (const Binding binding : BINDINGS) {
-            for (const std::uint32_t ranks : {2u, 3u, 4u}) {
-                CAPTURE(binding_name(binding));
-                CAPTURE(ranks);
-                Runtime rt(4);
-                comm::Communicator communicator =
-                    start(ranks, *rt.executor(), binding);
+        for_each_binding_run(
+            {2u, 3u, 4u}, [&](Runtime& rt, comm::Communicator& communicator,
+                              std::uint32_t ranks, Binding binding) {
                 auto errors =
                     run_ranks(rt, ranks, [&](std::uint32_t rank) -> Task {
                         comm::Group group = communicator.world(rank);
@@ -1141,7 +1130,7 @@ TEST_SUITE("CommCollectivesMore") {
                     });
                 if (binding == Binding::Local) {
                     CHECK(all_ok(errors));
-                    continue;
+                    return;
                 }
                 for (std::uint32_t rank = 0; rank < ranks; ++rank) {
                     REQUIRE(errors[rank].has_value());
@@ -1151,18 +1140,13 @@ TEST_SUITE("CommCollectivesMore") {
                     CHECK(has_text(*errors[rank], "unlucky age"));
                     CHECK(has_text(*errors[rank], "aborted by rank 0"));
                 }
-            }
-        }
+            });
     }
 
     TEST_CASE("an object that every rank cannot deserialize fails them all") {
-        for (const Binding binding : BINDINGS) {
-            for (const std::uint32_t ranks : {1u, 2u, 3u, 4u}) {
-                CAPTURE(binding_name(binding));
-                CAPTURE(ranks);
-                Runtime rt(4);
-                comm::Communicator communicator =
-                    start(ranks, *rt.executor(), binding);
+        for_each_binding_run(
+            {1u, 2u, 3u, 4u}, [&](Runtime& rt, comm::Communicator& communicator,
+                                  std::uint32_t ranks, Binding binding) {
                 auto errors =
                     run_ranks(rt, ranks, [&](std::uint32_t rank) -> Task {
                         comm::Group group = communicator.world(rank);
@@ -1175,14 +1159,13 @@ TEST_SUITE("CommCollectivesMore") {
                     });
                 if (binding == Binding::Local || ranks == 1) {
                     CHECK(all_ok(errors));
-                    continue;
+                    return;
                 }
                 for (std::uint32_t rank = 0; rank < ranks; ++rank) {
                     REQUIRE(errors[rank].has_value());
                     CHECK(has_text(*errors[rank], "unlucky age"));
                 }
-            }
-        }
+            });
     }
 
     TEST_CASE("a codec that cannot serialize aborts the group for every rank") {
@@ -1486,40 +1469,24 @@ TEST_SUITE("CommCollectivesMore") {
                 Runtime rt(4);
                 comm::Communicator communicator =
                     start(2, *rt.executor(), binding);
-                std::atomic<bool> cancelled{false};
-                auto errors = run_ranks(rt, 2, [&](std::uint32_t rank) -> Task {
-                    comm::Group group = communicator.world(rank);
-                    const dstd::Vector<std::int32_t> values = {1, 2};
-                    if (rank == 1)
-                        co_await dftu_comm_test::wait_flag(cancelled);
-                    dstd::Result<void> outcome;
-                    if (which == 0) {
-                        comm::Op<comm::Gathered> op = group.all_to_all(
-                            dstd::Span<const std::int32_t>(values));
-                        if (rank == 0) {
-                            op.cancel();
-                            cancelled.store(true, std::memory_order_release);
-                        }
-                        auto got = co_await op;
-                        if (!got) outcome = std::move(got).error();
-                    } else {
-                        comm::Op<dstd::Vector<std::int32_t>> op =
-                            group.scan(dstd::Span<const std::int32_t>(values),
-                                       comm::ReduceOp::Sum);
-                        if (rank == 0) {
-                            op.cancel();
-                            cancelled.store(true, std::memory_order_release);
-                        }
-                        auto got = co_await op;
-                        if (!got) outcome = std::move(got).error();
-                    }
-                    co_return outcome;
-                });
-                REQUIRE(errors[0].has_value());
-                REQUIRE(errors[1].has_value());
-                CHECK(errors[0]->is(dstd::Condition::Cancelled));
-                CHECK(errors[1]->is(dstd::Condition::Cancelled));
-                CHECK(has_text(*errors[1], "aborted by rank 0"));
+                const dstd::Vector<std::int32_t> values = {1, 2};
+                if (which == 0) {
+                    check_cancel_aborts_group(
+                        rt, communicator,
+                        dstd::Span<const std::int32_t>(values),
+                        [](comm::Group& group,
+                           dstd::Span<const std::int32_t> sent) {
+                            return group.all_to_all(sent);
+                        });
+                } else {
+                    check_cancel_aborts_group(
+                        rt, communicator,
+                        dstd::Span<const std::int32_t>(values),
+                        [](comm::Group& group,
+                           dstd::Span<const std::int32_t> sent) {
+                            return group.scan(sent, comm::ReduceOp::Sum);
+                        });
+                }
             }
         }
     }
@@ -1539,15 +1506,8 @@ TEST_SUITE("CommCollectivesMore") {
             dstd::Vector<dstd::Vector<std::int64_t>> scattered(ranks);
             auto errors = run_ranks(rt, ranks, [&](std::uint32_t rank) -> Task {
                 comm::Group group = communicator.world(rank);
-                dstd::Vector<std::string> texts;
-                for (std::uint32_t dest = 0; dest < ranks; ++dest)
-                    texts.push_back(piece_of(rank, dest));
-                dstd::Vector<dstd::Span<const std::byte>> blocks;
-                for (const std::string& text : texts)
-                    blocks.push_back(bytes_of(text));
-                auto a_op = group.all_to_all(
-                    dstd::Span<const dstd::Span<const std::byte>>(
-                        blocks.data(), blocks.size()));
+                const PieceBlocks pieces(rank, ranks);
+                auto a_op = group.all_to_all(pieces.view());
                 auto a = co_await a_op;
                 if (!a) co_return std::move(a).error();
                 swapped[rank] = *a;

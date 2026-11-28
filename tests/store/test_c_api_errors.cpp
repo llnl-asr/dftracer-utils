@@ -7,6 +7,7 @@
 #include <dftracer/utils/store/data_file.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <store/test_support.h>
 #include <sys/stat.h>
 #include <testing_utilities.h>
 #include <unistd.h>
@@ -47,16 +48,7 @@ void drop_footer(dstd::StringView dir) {
 
 int descriptor_of_data_file(dstd::StringView dir) {
     const dstd::String found = data_file_of(dir);
-    struct stat file_stat{};
-    if (found.empty() || ::stat(found.c_str(), &file_stat) != 0) return -1;
-    for (int fd = 0; fd < 4096; ++fd) {
-        struct stat fd_stat{};
-        if (::fstat(fd, &fd_stat) == 0 && fd_stat.st_dev == file_stat.st_dev &&
-            fd_stat.st_ino == file_stat.st_ino) {
-            return fd;
-        }
-    }
-    return -1;
+    return found.empty() ? -1 : store::test_support::descriptor_of(found);
 }
 
 }  // namespace

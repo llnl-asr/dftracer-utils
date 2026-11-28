@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/yaml/document.h>
 #include <doctest/doctest.h>
+#include <yaml/yaml_parse.h>
 
 #include <cmath>
 #include <cstdint>
@@ -14,13 +15,10 @@ using namespace dftracer::utils;
 using yaml::Document;
 using yaml::Value;
 
-namespace {
+using dftu_yaml_test::error_once_appended;
+using dftu_yaml_test::must_parse;
 
-Document must_parse(dstd::StringView text) {
-    auto doc = Document::parse(dstd::String(text), "");
-    REQUIRE(doc.has_value());
-    return std::move(*doc);
-}
+namespace {
 
 dstd::Optional<bool> bool_of(dstd::StringView spelling) {
     const Document doc =
@@ -137,11 +135,7 @@ TEST_CASE("yaml: a duplicate key is an error") {
 TEST_CASE("yaml: a duplicate key is found in a large map too") {
     dstd::String text;
     for (int i = 0; i < 100; ++i) text += dstd::fmt<"key{}: {}\n">(i, i);
-    CHECK(Document::parse(text, "").has_value());
-    text += "key57: again\n";
-    auto doc = Document::parse(text, "big.yaml");
-    REQUIRE_FALSE(doc.has_value());
-    CHECK(dstd::String(doc.error().message()) ==
+    CHECK(error_once_appended(text, "key57: again\n", "big.yaml") ==
           "big.yaml:101:1: duplicate key 'key57'");
 }
 

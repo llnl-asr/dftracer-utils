@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <doctest/doctest.h>
+#include <plugins/c_frame_values.h>
 
 #include <cstdint>
 
@@ -34,15 +35,7 @@ dstd::Result<plugins::host::Plugins> load() {
 
 dstd::Vector<std::int64_t> i64_column(const dftu_dataframe* df,
                                       dstd::CStringView name) {
-    dstd::Vector<std::int64_t> out;
-    dftu_series* column = dftu_dataframe_column(df, name.c_str());
-    REQUIRE(column);
-    const auto* data =
-        static_cast<const std::int64_t*>(dftu_series_data(column));
-    for (std::int64_t i = 0; i < dftu_series_length(column); ++i)
-        out.push_back(data[i]);
-    dftu_series_free(column);
-    return out;
+    return plugin_test::c_i64_column(df, name);
 }
 
 }  // namespace

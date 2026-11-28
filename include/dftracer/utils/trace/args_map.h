@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_TRACE_ARGS_MAP_H
 #define DFTRACER_UTILS_TRACE_ARGS_MAP_H
 
+#include <dftracer/utils/dstd/detail/narrow_get.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -53,21 +54,13 @@ class ArgsValueProxy {
         if (!val_ || std::holds_alternative<dstd::Monostate>(*val_))
             return default_val;
 
-        if constexpr (std::is_same_v<T, bool>) {
-            if (auto* p = std::get_if<bool>(val_)) return *p;
-            return default_val;
-        } else if constexpr (std::is_same_v<T, dstd::String>) {
-            if (auto* p = std::get_if<dstd::String>(val_)) return *p;
-            return default_val;
-        } else if constexpr (std::is_same_v<T, dstd::StringView>) {
-            if (auto* p = std::get_if<dstd::String>(val_))
-                return dstd::StringView(*p);
-            return default_val;
+        if constexpr (std::is_same_v<T, bool> ||
+                      std::is_same_v<T, dstd::String> ||
+                      std::is_same_v<T, dstd::StringView> ||
+                      std::is_same_v<T, double>) {
+            return get_optional<T>().value_or(default_val);
         } else if constexpr (std::is_same_v<T, std::uint64_t>) {
-            if (auto* p = std::get_if<std::uint64_t>(val_)) return *p;
-            if (auto* p = std::get_if<std::int64_t>(val_)) {
-                if (*p >= 0) return static_cast<std::uint64_t>(*p);
-            }
+            if (auto v = get_optional<std::uint64_t>()) return *v;
             if (auto* p = std::get_if<double>(val_)) {
                 if (*p >= 0 &&
                     *p <= static_cast<double>(
@@ -76,35 +69,13 @@ class ArgsValueProxy {
             }
             return default_val;
         } else if constexpr (std::is_same_v<T, std::int64_t>) {
-            if (auto* p = std::get_if<std::int64_t>(val_)) return *p;
-            if (auto* p = std::get_if<std::uint64_t>(val_)) {
-                if (*p <= static_cast<std::uint64_t>(
-                              std::numeric_limits<std::int64_t>::max()))
-                    return static_cast<std::int64_t>(*p);
-            }
+            if (auto v = get_optional<std::int64_t>()) return *v;
             if (auto* p = std::get_if<double>(val_)) {
                 return static_cast<std::int64_t>(*p);
             }
             return default_val;
-        } else if constexpr (std::is_same_v<T, double>) {
-            if (auto* p = std::get_if<double>(val_)) return *p;
-            if (auto* p = std::get_if<std::int64_t>(val_))
-                return static_cast<double>(*p);
-            if (auto* p = std::get_if<std::uint64_t>(val_))
-                return static_cast<double>(*p);
-            return default_val;
-        } else if constexpr (std::is_same_v<T, float>) {
-            return static_cast<float>(
-                get<double>(static_cast<double>(default_val)));
-        } else if constexpr (std::is_integral_v<T> && std::is_unsigned_v<T>) {
-            return static_cast<T>(
-                get<std::uint64_t>(static_cast<std::uint64_t>(default_val)));
-        } else if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
-            return static_cast<T>(
-                get<std::int64_t>(static_cast<std::int64_t>(default_val)));
         } else {
-            static_assert(!sizeof(T),
-                          "Unsupported type for ArgsValueProxy::get<T>()");
+            return dstd::detail::narrow_get<T>(*this, default_val);
         }
     }
 

@@ -87,6 +87,34 @@ dstd::Vector<AggSpec> all_specs() {
     };
 }
 
+// A fresh state over `specs` that has folded rows [begin, end) of the batch.
+dataframe::AggStatePtr folded(dstd::Vector<AggSpec> specs,
+                              dstd::Span<const Series* const> keys,
+                              dstd::Span<const Series* const> values,
+                              std::int64_t begin = 0, std::int64_t end = -1) {
+    auto st = dataframe::agg_new(std::move(specs));
+    dftu_utils_test::ok(
+        dataframe::agg_accumulate(*st, keys, values, begin, end));
+    return st;
+}
+
+// The state of rows [0, cut) and the state of rows [cut, end), merged: the
+// second into the first when `into_low`, else the first into the second.
+dataframe::AggStatePtr merged(dstd::Vector<AggSpec> specs,
+                              dstd::Span<const Series* const> keys,
+                              dstd::Span<const Series* const> values,
+                              std::int64_t cut, std::int64_t end,
+                              bool into_low) {
+    auto lo = folded(specs, keys, values, 0, cut);
+    auto hi = folded(specs, keys, values, cut, end);
+    if (into_low) {
+        dataframe::agg_merge(*lo, *hi);
+        return lo;
+    }
+    dataframe::agg_merge(*hi, *lo);
+    return hi;
+}
+
 // One cell as text, so a nested list/struct result is a single comparable
 // value. Strings are verbatim, a list is "[a,b]", a struct "{a,b}".
 dstd::String render(const Series& c, std::int64_t i) {
@@ -136,6 +164,34 @@ void check_same(const DataFrame& a, const DataFrame& b) {
         for (std::int64_t r = 0; r < a.num_rows(); ++r)
             CHECK(render(a.columns[c], r) == render(b.columns[c], r));
 }
+
+// `want` is what `st` finalizes to after it is serialized and read back.
+void check_round_trips(const dataframe::AggState& st, const DataFrame& want) {
+    auto back = dftu_utils_test::ok(
+        dataframe::agg_deserialize(dataframe::agg_serialize(st)));
+    check_same(want, dataframe::agg_finalize(*back, "k"));
+}
+
+// Three rows of one group with a `by` column and two ArgMin specs on it, one
+// for a string column `name` and one for `alt`.
+struct ArgMinRows {
+    explicit ArgMinRows(dstd::Vector<std::int64_t> by)
+        : sk(Series::flat_i64(dstd::Vector<std::int64_t>{0, 0, 0}.data(), 3)),
+          sby(Series::flat_i64(by.data(), 3)),
+          sname(Series::strings(dstd::Vector<dstd::String>{"b", "a", "c"})),
+          salt(Series::strings(dstd::Vector<dstd::String>{"B", "Z", "A"})),
+          keys{&sk},
+          values{&sname, &sby, &salt},
+          specs{
+              AggSpec{AggOp::ArgMin, 0, "min_name", 0.0, 1},
+              AggSpec{AggOp::ArgMin, 2, "min_alt", 0.0, 1},
+          } {}
+
+    Series sk, sby, sname, salt;
+    dstd::Vector<const Series*> keys;
+    dstd::Vector<const Series*> values;
+    dstd::Vector<AggSpec> specs;
+};
 
 }  // namespace
 
@@ -335,37 +391,23 @@ TEST_CASE("a keyless aggregate over no rows is one row") {
 
 TEST_CASE("extended aggregate ops round-trip through serialize/deserialize") {
     Sample s;
-    auto st = dataframe::agg_new(all_specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*st, s.keys, s.values));
+    auto st = folded(all_specs(), s.keys, s.values);
     const DataFrame direct = dataframe::agg_finalize(*st, "k");
-    auto back = dftu_utils_test::ok(
-        dataframe::agg_deserialize(dataframe::agg_serialize(*st)));
-    check_same(direct, dataframe::agg_finalize(*back, "k"));
+    check_round_trips(*st, direct);
 }
 
 TEST_CASE(
     "extended aggregate ops merge two partials into the one-pass result") {
     Sample s;
-    auto whole = dataframe::agg_new(all_specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*whole, s.keys, s.values));
+    auto whole = folded(all_specs(), s.keys, s.values);
 
-    auto lo = dataframe::agg_new(all_specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*lo, s.keys, s.values, 0, 4));
-    auto hi = dataframe::agg_new(all_specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*hi, s.keys, s.values, 4, 8));
-    dataframe::agg_merge(*lo, *hi);
+    auto lo = merged(all_specs(), s.keys, s.values, 4, 8, true);
 
     check_same(dataframe::agg_finalize(*whole, "k"),
                dataframe::agg_finalize(*lo, "k"));
 
     // Merging in the other order must land on the same state.
-    auto hi2 = dataframe::agg_new(all_specs());
-    dftu_utils_test::ok(
-        dataframe::agg_accumulate(*hi2, s.keys, s.values, 4, 8));
-    auto lo2 = dataframe::agg_new(all_specs());
-    dftu_utils_test::ok(
-        dataframe::agg_accumulate(*lo2, s.keys, s.values, 0, 4));
-    dataframe::agg_merge(*hi2, *lo2);
+    auto hi2 = merged(all_specs(), s.keys, s.values, 4, 8, false);
     check_same(dataframe::agg_finalize(*whole, "k"),
                dataframe::agg_finalize(*hi2, "k"));
 }
@@ -374,61 +416,32 @@ TEST_CASE(
 // value at the SAME winning row: `min_alt` must be the alt of the row that won
 // on `by`, not its own smallest repr. A tied `by` keeps the row seen first.
 TEST_CASE("ArgMin specs sharing a by column return one whole row") {
-    dstd::Vector<std::int64_t> k{0, 0, 0};
-    dstd::Vector<std::int64_t> by{3, 1, 2};
-    dstd::Vector<dstd::String> name{"b", "a", "c"};
-    dstd::Vector<dstd::String> alt{"B", "Z", "A"};
-    Series sk = Series::flat_i64(k.data(), 3);
-    Series sby = Series::flat_i64(by.data(), 3);
-    Series sname = Series::strings(name);
-    Series salt = Series::strings(alt);
-    const dstd::Vector<const Series*> keys{&sk};
-    const dstd::Vector<const Series*> values{&sname, &sby, &salt};
-    const dstd::Vector<AggSpec> specs{
-        AggSpec{AggOp::ArgMin, 0, "min_name", 0.0, 1},
-        AggSpec{AggOp::ArgMin, 2, "min_alt", 0.0, 1},
-    };
+    const ArgMinRows rows({3, 1, 2});
+    const auto& keys = rows.keys;
+    const auto& values = rows.values;
+    const auto& specs = rows.specs;
 
-    auto whole = dataframe::agg_new(specs);
-    dftu_utils_test::ok(dataframe::agg_accumulate(*whole, keys, values));
+    auto whole = folded(specs, keys, values);
     DataFrame r = dataframe::agg_finalize(*whole, "k");
     REQUIRE(r.num_rows() == 1);
     CHECK(dstd::String(r.column("min_name").string_at(0)) == "a");
     CHECK(dstd::String(r.column("min_alt").string_at(0)) == "Z");
 
     // The shared row survives a split accumulate + merge and a round-trip.
-    auto lo = dataframe::agg_new(specs);
-    dftu_utils_test::ok(dataframe::agg_accumulate(*lo, keys, values, 0, 1));
-    auto hi = dataframe::agg_new(specs);
-    dftu_utils_test::ok(dataframe::agg_accumulate(*hi, keys, values, 1, 3));
-    dataframe::agg_merge(*lo, *hi);
+    auto lo = merged(specs, keys, values, 1, 3, true);
     check_same(r, dataframe::agg_finalize(*lo, "k"));
-    check_same(r, dataframe::agg_finalize(
-                      *dftu_utils_test::ok(dataframe::agg_deserialize(
-                          dataframe::agg_serialize(*lo))),
-                      "k"));
+    check_round_trips(*lo, r);
 }
 
 // A tied `by` keeps the row seen first, matching the View fold the two engines
 // are compared against; both specs still report that one row.
 TEST_CASE("ArgMin breaks a by tie on the first row seen") {
-    dstd::Vector<std::int64_t> k{0, 0, 0};
-    dstd::Vector<std::int64_t> by{1, 1, 1};
-    dstd::Vector<dstd::String> name{"b", "a", "c"};
-    dstd::Vector<dstd::String> alt{"B", "Z", "A"};
-    Series sk = Series::flat_i64(k.data(), 3);
-    Series sby = Series::flat_i64(by.data(), 3);
-    Series sname = Series::strings(name);
-    Series salt = Series::strings(alt);
-    const dstd::Vector<const Series*> keys{&sk};
-    const dstd::Vector<const Series*> values{&sname, &sby, &salt};
-    const dstd::Vector<AggSpec> specs{
-        AggSpec{AggOp::ArgMin, 0, "min_name", 0.0, 1},
-        AggSpec{AggOp::ArgMin, 2, "min_alt", 0.0, 1},
-    };
+    const ArgMinRows rows({1, 1, 1});
+    const auto& keys = rows.keys;
+    const auto& values = rows.values;
+    const auto& specs = rows.specs;
 
-    auto st = dataframe::agg_new(specs);
-    dftu_utils_test::ok(dataframe::agg_accumulate(*st, keys, values));
+    auto st = folded(specs, keys, values);
     DataFrame r = dataframe::agg_finalize(*st, "k");
     REQUIRE(r.num_rows() == 1);
     CHECK(dstd::String(r.column("min_name").string_at(0)) == "b");
@@ -489,8 +502,7 @@ TEST_CASE("a null key is its own group and stays null in the result") {
     dstd::Vector<const Series*> values{&y};
     dstd::Vector<AggSpec> specs{AggSpec{AggOp::Sum, 0, "sum"}};
 
-    auto st = dataframe::agg_new(specs);
-    dftu_utils_test::ok(dataframe::agg_accumulate(*st, keys, values));
+    auto st = folded(specs, keys, values);
     DataFrame r = dataframe::agg_finalize(*st, "k");
     REQUIRE(r.num_rows() == 3);
     const Series rk = r.column("k");
@@ -509,14 +521,8 @@ TEST_CASE("a null key is its own group and stays null in the result") {
     CHECK(rs.data<double>()[present_row(0)] == doctest::Approx(7.0));
 
     // The null flag survives serialize, merge and the seed-side split.
-    auto back = dftu_utils_test::ok(
-        dataframe::agg_deserialize(dataframe::agg_serialize(*st)));
-    check_same(r, dataframe::agg_finalize(*back, "k"));
-    auto lo = dataframe::agg_new(specs);
-    dftu_utils_test::ok(dataframe::agg_accumulate(*lo, keys, values, 0, 2));
-    auto hi = dataframe::agg_new(specs);
-    dftu_utils_test::ok(dataframe::agg_accumulate(*hi, keys, values, 2, 4));
-    dataframe::agg_merge(*lo, *hi);
+    check_round_trips(*st, r);
+    auto lo = merged(specs, keys, values, 2, 4, true);
     check_same(r, dataframe::agg_finalize(*lo, "k"));
 }
 
@@ -552,8 +558,7 @@ TEST_CASE("agg_deserialize survives mutated and truncated blobs") {
     // mutation is either decoded or refused with an error, never read
     // past the blob or crashed on.
     Sample s;
-    auto st = dataframe::agg_new(all_specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*st, s.keys, s.values));
+    auto st = folded(all_specs(), s.keys, s.values);
     const dstd::String blob = dataframe::agg_serialize(*st);
     REQUIRE(blob.size() > 64);
     std::uint64_t x = dstd::hash::GOLDEN_RATIO;
@@ -684,28 +689,17 @@ TEST_CASE("ArgMaxPos and ArgMinPos round-trip and merge in row order") {
         return dstd::Vector<AggSpec>{AggSpec{AggOp::ArgMaxPos, 0, "mx"},
                                      AggSpec{AggOp::ArgMinPos, 0, "mn"}};
     };
-    auto whole = dataframe::agg_new(specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*whole, keys, values));
+    auto whole = folded(specs(), keys, values);
     const DataFrame want = dataframe::agg_finalize(*whole, "k");
 
-    auto back = dftu_utils_test::ok(
-        dataframe::agg_deserialize(dataframe::agg_serialize(*whole)));
-    check_same(want, dataframe::agg_finalize(*back, "k"));
+    check_round_trips(*whole, want);
 
-    auto lo = dataframe::agg_new(specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*lo, keys, values, 0, 5));
-    auto hi = dataframe::agg_new(specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*hi, keys, values, 5, 8));
-    dataframe::agg_merge(*lo, *hi);
+    auto lo = merged(specs(), keys, values, 5, 8, true);
     dftu_utils_test::ok(dataframe::agg_check(*lo));
     check_same(want, dataframe::agg_finalize(*lo, "k"));
 
     // A partial that starts before the one it joins cannot be shifted.
-    auto lo2 = dataframe::agg_new(specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*lo2, keys, values, 0, 5));
-    auto hi2 = dataframe::agg_new(specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*hi2, keys, values, 5, 8));
-    dataframe::agg_merge(*hi2, *lo2);
+    auto hi2 = merged(specs(), keys, values, 5, 8, false);
     CHECK_FALSE(dataframe::agg_check(*hi2).has_value());
 }
 
@@ -716,8 +710,7 @@ TEST_CASE("ArgMaxPos refuses a text column") {
     const Series sv = Series::strings(s);
     dstd::Vector<const Series*> keys{&sk};
     dstd::Vector<const Series*> values{&sv};
-    auto st = dataframe::agg_new({AggSpec{AggOp::ArgMaxPos, 0, "mx"}});
-    dftu_utils_test::ok(dataframe::agg_accumulate(*st, keys, values));
+    auto st = folded({AggSpec{AggOp::ArgMaxPos, 0, "mx"}}, keys, values);
     CHECK_FALSE(dataframe::agg_check(*st).has_value());
 }
 
@@ -820,27 +813,15 @@ TEST_CASE("bitwise aggregates merge in any order and round-trip") {
                                      AggSpec{AggOp::BitwiseOr, 0, "o"},
                                      AggSpec{AggOp::BitwiseXor, 0, "x"}};
     };
-    auto whole = dataframe::agg_new(specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*whole, keys, values));
+    auto whole = folded(specs(), keys, values);
     const DataFrame want = dataframe::agg_finalize(*whole, "k");
 
-    check_same(want, dataframe::agg_finalize(
-                         *dftu_utils_test::ok(dataframe::agg_deserialize(
-                             dataframe::agg_serialize(*whole))),
-                         "k"));
+    check_round_trips(*whole, want);
 
-    auto lo = dataframe::agg_new(specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*lo, keys, values, 0, 4));
-    auto hi = dataframe::agg_new(specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*hi, keys, values, 4, 8));
-    dataframe::agg_merge(*hi, *lo);
+    auto hi = merged(specs(), keys, values, 4, 8, false);
     check_same(want, dataframe::agg_finalize(*hi, "k"));
 
-    auto lo2 = dataframe::agg_new(specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*lo2, keys, values, 0, 4));
-    auto hi2 = dataframe::agg_new(specs());
-    dftu_utils_test::ok(dataframe::agg_accumulate(*hi2, keys, values, 4, 8));
-    dataframe::agg_merge(*lo2, *hi2);
+    auto lo2 = merged(specs(), keys, values, 4, 8, true);
     check_same(want, dataframe::agg_finalize(*lo2, "k"));
 }
 
@@ -851,8 +832,7 @@ TEST_CASE("bitwise aggregates refuse a float and a text column") {
     const Series sv = Series::flat_f64(f, 2);
     dstd::Vector<const Series*> keys{&sk};
     dstd::Vector<const Series*> values{&sv};
-    auto st = dataframe::agg_new({AggSpec{AggOp::BitwiseAnd, 0, "a"}});
-    dftu_utils_test::ok(dataframe::agg_accumulate(*st, keys, values));
+    auto st = folded({AggSpec{AggOp::BitwiseAnd, 0, "a"}}, keys, values);
     CHECK_FALSE(dataframe::agg_check(*st).has_value());
 }
 
@@ -867,8 +847,7 @@ TEST_CASE(
     dstd::Vector<const Series*> values{&sf};
     for (const AggOp op :
          {AggOp::BitwiseAnd, AggOp::BitwiseOr, AggOp::BitwiseXor}) {
-        auto st = dataframe::agg_new({AggSpec{op, 0, "a"}});
-        dftu_utils_test::ok(dataframe::agg_accumulate(*st, keys, values));
+        auto st = folded({AggSpec{op, 0, "a"}}, keys, values);
         CHECK_FALSE(dataframe::agg_check(*st).has_value());
     }
 }

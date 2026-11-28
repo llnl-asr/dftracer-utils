@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/genesis_dist_fixture.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
@@ -22,49 +23,23 @@ using namespace dftracer::utils;
 
 namespace {
 
-dstd::String binary() {
-    static const dstd::String path = dftu_utils_test::find_binary_by_name(
-        "DFTRACER_UTILS_GENESIS_GEN_DIST_PATH", "dftracer_genesis_gen_dist");
-    return path;
-}
-
-dstd::String call(dstd::StringView name, int ts, int dur,
-                  dstd::StringView cat = "CPP_APP") {
-    dftu_utils_test::TextOut o;
-    o << R"({"name":")" << name << R"(","cat":")" << cat
-      << R"(","pid":1,"tid":1,"ts":)" << ts << R"(,"dur":)" << dur
-      << R"(,"ph":1,"args":{"hhash":"h1"}})"
-      << "\n";
-    return o.str();
-}
+dstd::String binary() { return dftu_utils_test::genesis_gen_dist_binary(); }
 
 void write_run(const dstd::Path& root, dstd::StringView input, int calls) {
-    const dstd::Path dir = root / "app" / "sys" / input / "nodes_1" / "ppn_1";
-    REQUIRE(dstd::fs::create_directories(dir / "compacted").has_value());
-    dftu_utils_test::FileOut(dir / "summary.json")
-        << R"({"ok":true,"app":"app","system":"sys","input":")" << input
-        << R"(","nodes":1,"ppn":1,"sets":["set1"]})";
-    dstd::String t = "[\n" + call("start", 0, 0, "dftracer") +
-                     call("end", calls * 100 + 100, 0, "dftracer");
+    const dstd::Path dir = dftu_utils_test::genesis_run_dir(root, input);
+    REQUIRE(dstd::fs::is_directory(dir / "compacted").value());
+    dstd::String t =
+        "[\n" + dftu_utils_test::genesis_call(1, "start", 0, 0, "dftracer") +
+        dftu_utils_test::genesis_call(1, "end", calls * 100 + 100, 0,
+                                      "dftracer");
     for (int i = 0; i < calls; ++i)
-        t += call("f" + dstd::to_string(i % 7), i * 100, 50);
-    dftu_utils_test::write_gz_trace(
-        dstd::String((dir / "compacted" / "set1.pfw.gz").str()), t);
+        t += dftu_utils_test::genesis_call(1, "f" + dstd::to_string(i % 7),
+                                           i * 100, 50);
+    dftu_utils_test::write_genesis_set(dir, t);
 }
 
 dstd::Vector<dstd::String> sorted_gz_lines(dstd::CStringView path) {
-    dstd::Vector<dstd::String> out;
-    gzFile f = gzopen(path.c_str(), "rb");
-    REQUIRE(f != nullptr);
-    dstd::String text;
-    char buf[65536];
-    int n = 0;
-    while ((n = gzread(f, buf, sizeof(buf))) > 0) text.append(buf, n);
-    gzclose(f);
-    dftu_utils_test::LineStream in(text);
-    dstd::String l;
-    while (in.next(l))
-        if (!l.empty()) out.push_back(l);
+    auto out = dftu_utils_test::gz_lines(path);
     std::sort(out.begin(), out.end());
     return out;
 }

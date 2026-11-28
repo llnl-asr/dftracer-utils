@@ -93,26 +93,10 @@ DataType Series::data_type() const {
     return dt;
 }
 
-Series Series::add(const Series& o) const {
-    return paired(o, [](const dftu_series* a, const dftu_series* b) {
-        return dftu_series_add(a, b);
-    });
-}
-Series Series::sub(const Series& o) const {
-    return paired(o, [](const dftu_series* a, const dftu_series* b) {
-        return dftu_series_sub(a, b);
-    });
-}
-Series Series::mul(const Series& o) const {
-    return paired(o, [](const dftu_series* a, const dftu_series* b) {
-        return dftu_series_mul(a, b);
-    });
-}
-Series Series::div(const Series& o) const {
-    return paired(o, [](const dftu_series* a, const dftu_series* b) {
-        return dftu_series_div(a, b);
-    });
-}
+Series Series::add(const Series& o) const { return paired(o, dftu_series_add); }
+Series Series::sub(const Series& o) const { return paired(o, dftu_series_sub); }
+Series Series::mul(const Series& o) const { return paired(o, dftu_series_mul); }
+Series Series::div(const Series& o) const { return paired(o, dftu_series_div); }
 
 dstd::Result<Scalar> Series::sum() const {
     const dstd::Result<dftu_scalar> r =

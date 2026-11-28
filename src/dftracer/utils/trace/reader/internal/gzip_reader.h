@@ -58,6 +58,15 @@ class GzipReader : public Reader {
     dstd::String format_name() const override;
 
    private:
+    dstd::Result<void> use_stream(StreamType type, RangeType range,
+                                  std::size_t from, std::size_t to);
+
+    /// Feeds the stream of @p config to @p processor, which sees the range
+    /// first and the end last. A line stream loses each trailing newline and
+    /// stops when the processor refuses a line.
+    coro::CoroTask<dstd::Result<void>> process_range(StreamConfig config,
+                                                     LineProcessor &processor);
+
     dstd::String gz_path_;
     dstd::String index_path_;
     bool is_open_;

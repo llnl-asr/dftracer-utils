@@ -4,7 +4,12 @@
 
 #include <dftracer/utils/common/c_api.h>
 #include <dftracer/utils/common/c_api_error.h>
+#include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/internal/expr_handle.h>
+#include <dftracer/utils/dataframe/internal/run_counters.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
@@ -66,6 +71,41 @@ inline coro::CoroTask<dstd::Result<dftu_status>> await_plugin_task(
     }
     plugins::free_abi_task(t);
     co_return status;
+}
+
+/// The narrow callback of a plugin cursor: offers @p predicate to the plugin
+/// through `call(ctx, expr, &applied, &task)` and gives whether it applied it.
+/// A failed call or task only logs, since the engine then applies the
+/// predicate itself. @p what names the callback in the log; @p available says
+/// whether the plugin has one.
+template <class Call>
+coro::CoroTask<bool> narrow_plugin(const dataframe::Expr& predicate,
+                                   dstd::StringView owner,
+                                   dstd::StringView what,
+                                   dataframe::RunCounters* counters,
+                                   bool available, Call call) {
+    if (!available) co_return false;
+    std::int32_t applied = 0;
+    AbiHandle<::dftu_expr, ::dftu_expr_free> h(
+        dataframe::expr_handle_wrap(predicate));
+    const coro::CancelView cancel = co_await coro::this_coro::cancel_view;
+    plugins::AbiContext ctx(cancel, owner, counters);
+    ::dftu_task* t = nullptr;
+    const dftu_status status = call(ctx.get(), h.get(), &applied, &t);
+    bool awaited_ok = status >= 0;
+    if (status < 0) {
+        if (t) plugins::free_abi_task(t);
+        DFTRACER_UTILS_LOG_WARN("{}", plugin_error(ctx, status, what).format());
+    } else if (t) {
+        auto awaiting = await_plugin_task(t);
+        auto awaited = co_await std::move(awaiting);
+        awaited_ok = awaited.has_value();
+        if (!awaited_ok)
+            DFTRACER_UTILS_LOG_WARN("{} failed: {}", what,
+                                    awaited.error().c_str());
+    }
+    const bool narrowed = awaited_ok && applied != 0;
+    co_return narrowed;
 }
 
 }  // namespace dftracer::utils::plugins::host

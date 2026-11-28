@@ -7,11 +7,7 @@
  * than silently accepted.
  */
 
-#include <dftracer/utils/dataframe/c_api.h>
-#include <dftracer/utils/plugins/abi.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
+#include <plugins/c_api_plugin_parts.h>
 
 #define OP_NAME "scan_registers_op.late"
 
@@ -26,13 +22,6 @@ static const dftu_op_desc g_op = {OP_NAME, DFTU_OP_SIG(I64, SERIES, NONE, NONE),
                                   (dftu_op_generic_fn)&late};
 
 static int64_t g_refused;
-
-static dftu_status make_slice(dftu_ctx* ctx, void* self, void** out) {
-    (void)self;
-    *out = calloc(1, sizeof(int64_t));
-    if (!*out) return dftu_fail(ctx, DFTU_E_NO_MEMORY, "out of memory");
-    return DFTU_OK;
-}
 
 static dftu_status on_batch(dftu_ctx* ctx, void* slice,
                             const dftu_dataframe* df,
@@ -51,24 +40,7 @@ static dftu_status merge(dftu_ctx* ctx, void* into, void* other) {
     return DFTU_OK;
 }
 
-static dftu_status on_finalize(dftu_ctx* ctx, void* slice,
-                               const dftu_plugin_host* host,
-                               dftu_task** pending) {
-    const dftu_svc_result* res =
-        (const dftu_svc_result*)host->get_service(host->h, DFTU_SVC_RESULT);
-    dftu_result_value v;
-    (void)pending;
-    g_refused = *(int64_t*)slice;
-    if (!res) return DFTU_OK;
-    memset(&v, 0, sizeof(v));
-    v.kind = DFTU_RESULT_KIND_BYTES;
-    v.u.bytes.data = &g_refused;
-    v.u.bytes.len = sizeof(g_refused);
-    return res->emit(ctx, host->h, "scan_register_refused", &v);
-}
-
-static void destroy_slice(void* slice) { free(slice); }
-static void destroy(void* self) { (void)self; }
+DFTRACER_UTILS_TEST_FINALIZE_TOTAL("scan_register_refused", g_refused)
 
 static dftu_plugin g_plugin;
 
@@ -81,14 +53,6 @@ DFTU_PLUGIN_EXPORT dftu_status dftracer_plugin(dftu_ctx* ctx,
     (void)ctx;
     (void)h;
     (void)config;
-    memset(&g_plugin, 0, sizeof(g_plugin));
-    g_plugin.struct_size = sizeof(g_plugin);
-    g_plugin.make_slice = make_slice;
-    g_plugin.on_batch = on_batch;
-    g_plugin.merge = merge;
-    g_plugin.on_finalize = on_finalize;
-    g_plugin.destroy_slice = destroy_slice;
-    g_plugin.destroy = destroy;
-    *out = &g_plugin;
-    return DFTU_OK;
+    return dftu_test_fold_plugin(&g_plugin, dftu_test_count_slice, on_batch,
+                                 merge, on_finalize, dftu_test_free, out);
 }

@@ -2,6 +2,7 @@
 // The join build side ends the process when it is used against its contract.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/join.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -21,10 +22,8 @@ namespace {
 DataFrame keyed_frame() {
     const std::int64_t keys[] = {1, 2, 3};
     const std::int64_t values[] = {10, 20, 30};
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k", "v"});
-    df.columns.push_back(Series::flat_i64(keys, 3));
-    df.columns.push_back(Series::flat_i64(values, 3));
+    DataFrame df = test_types::frame({"k", "v"}, Series::flat_i64(keys, 3),
+                                     Series::flat_i64(values, 3));
     return df;
 }
 

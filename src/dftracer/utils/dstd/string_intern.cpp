@@ -257,16 +257,7 @@ std::uint32_t StringIntern::add_chunk(std::size_t bytes) {
         fatal("string intern: exhausted the chunk table");
     }
     auto& dir = entry(chunk_dir_, n >> CHUNK_BLOCK_BITS);
-    auto* block = dir.load(std::memory_order_acquire);
-    if (!block) {
-        auto* fresh = make_array<ChunkRef>(CHUNK_BLOCK_SIZE);
-        if (dir.compare_exchange_strong(block, fresh,
-                                        std::memory_order_acq_rel)) {
-            block = fresh;
-        } else {
-            free_array(fresh, CHUNK_BLOCK_SIZE);
-        }
-    }
+    auto* block = ensure_array(dir, CHUNK_BLOCK_SIZE);
     block[n & (CHUNK_BLOCK_SIZE - 1)] = make_chunk(bytes);
     return static_cast<std::uint32_t>(n);
 }
@@ -393,16 +384,7 @@ void StringIntern::advance_string_count(std::uint32_t id) {
 void StringIntern::log_entry(std::uint32_t id) {
     const auto n = log_next_.fetch_add(1, std::memory_order_relaxed);
     auto& dir = entry(log_, n >> BLOCK_BITS);
-    auto* block = dir.load(std::memory_order_acquire);
-    if (!block) {
-        auto* fresh = make_array<LogSlot>(BLOCK_SIZE);
-        if (dir.compare_exchange_strong(block, fresh,
-                                        std::memory_order_acq_rel)) {
-            block = fresh;
-        } else {
-            free_array(fresh, BLOCK_SIZE);
-        }
-    }
+    auto* block = ensure_array(dir, BLOCK_SIZE);
     block[n & (BLOCK_SIZE - 1)].store(id + 1, std::memory_order_release);
 }
 
@@ -412,16 +394,7 @@ bool StringIntern::bind_slot(std::uint32_t id, const void* record, bool cas) {
         fatal("string intern: exhausted the id space at", id_text(id).c_str());
     }
     auto& dir = entry(directory_, id >> BLOCK_BITS);
-    auto* block = dir.load(std::memory_order_acquire);
-    if (!block) {
-        auto* fresh = make_array<Slot>(BLOCK_SIZE);
-        if (dir.compare_exchange_strong(block, fresh,
-                                        std::memory_order_acq_rel)) {
-            block = fresh;
-        } else {
-            free_array(fresh, BLOCK_SIZE);
-        }
-    }
+    auto* block = ensure_array(dir, BLOCK_SIZE);
     auto& slot = block[id & (BLOCK_SIZE - 1)];
     if (cas) {
         const char* expected = nullptr;
@@ -457,6 +430,19 @@ void StringIntern::free_array(T* a, std::size_t n) noexcept {
 }
 
 template <class T>
+T* StringIntern::ensure_array(std::atomic<T*>& slot, std::size_t n) {
+    T* current = slot.load(std::memory_order_acquire);
+    if (current) return current;
+    T* fresh = make_array<T>(n);
+    if (slot.compare_exchange_strong(current, fresh,
+                                     std::memory_order_acq_rel)) {
+        return fresh;
+    }
+    free_array(fresh, n);
+    return current;
+}
+
+template <class T>
 StringIntern::Array<T> StringIntern::make_owned(std::size_t n) const {
     return Array<T>(make_array<T>(n), n);
 }
@@ -466,16 +452,7 @@ typename StringIntern::Directory<Block, N>::Entry& StringIntern::entry(
     Directory<Block, N>& dir, std::size_t i) {
     using D = Directory<Block, N>;
     auto& top = dir.top[i >> D::LEAF_BITS];
-    auto* leaf = top.load(std::memory_order_acquire);
-    if (!leaf) {
-        auto* fresh = make_array<typename D::Entry>(D::LEAF);
-        if (top.compare_exchange_strong(leaf, fresh,
-                                        std::memory_order_acq_rel)) {
-            leaf = fresh;
-        } else {
-            free_array(fresh, D::LEAF);
-        }
-    }
+    auto* leaf = ensure_array(top, D::LEAF);
     return leaf[i & (D::LEAF - 1)];
 }
 

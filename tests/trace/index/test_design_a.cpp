@@ -23,6 +23,7 @@
 #include <index_test_helpers.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/build_batch_helpers.h>
 
 #include <algorithm>
 #include <atomic>
@@ -44,19 +45,8 @@ constexpr int SMALL_FILES = 96;
 constexpr int SMALL_EVENTS = 3000;
 
 dstd::String small_trace(dstd::CStringView dir, int n) {
-    dstd::String out;
-    out += "[\n";
-    for (int i = 0; i < SMALL_EVENTS; ++i) {
-        dstd::fmt_append<
-            "{\"id\":{},\"name\":\"op{}\",\"cat\":\"POSIX\",\"pid\":{},\"tid\":"
-            "{},\"ph\":1,\"ts\":{},\"dur\":{},\"args\":{\"fname\":\"/data/"
-            "d{}/f{}\",\"size\":{},\"hhash\":\"h{}\"}}\n">(
-            out, i, (i + n) % 40, 1 + n % 7, 10 + i % 5, 1000 + i * 10 + n * 7,
-            3 + i % 50, n % 9, (i * 31 + n) % 700, (i * 17) % 4096, n);
-    }
-    out += "]\n";
-    return dftu_utils_test::write_gz_trace(
-        dstd::String(dir) + "/s" + dstd::to_string(n) + ".pfw.gz", out);
+    return build_batch_helpers::write_synthetic_trace(dir, "s", n,
+                                                      SMALL_EVENTS);
 }
 
 // Each segment walks the same names in another order, so the first appearance
@@ -89,23 +79,12 @@ dstd::String big_trace(dstd::CStringView dir, dstd::StringView stem, int lines,
 trace::index::build::IndexBuildBatchResult build_with(
     dstd::Span<const dstd::String> files, dstd::CStringView index_dir,
     std::size_t workers, std::uint64_t budget) {
-    trace::index::build::IndexBuildBatchResult result;
-    const dstd::String staging = dstd::String(index_dir) + ".staging";
-    auto counter = dstd::make_shared<std::atomic<std::size_t>>(0);
-    Runtime rt(workers);
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        auto config =
-            dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
-        for (const auto& file : files) config->file_paths.emplace_back(file);
-        config->index_dir = dstd::String(index_dir);
-        config->parallelism = workers;
-        config->memory_budget = budget;
-        result = co_await trace::index::build::BatchBuilder::process(
-            std::move(config));
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), "design-a").wait());
-    rt.shutdown();
-    return result;
+    return build_batch_helpers::run_batch_build(
+        workers, "design-a", files, index_dir,
+        [&](trace::index::build::IndexBuildBatchConfig& config) {
+            config.parallelism = workers;
+            config.memory_budget = budget;
+        });
 }
 
 struct Peak {
@@ -116,25 +95,11 @@ struct Peak {
 Peak peak_of_build(dstd::Span<const dstd::String> files,
                    dstd::CStringView index_dir, std::size_t workers,
                    std::uint64_t budget) {
-    std::atomic<bool> done{false};
-    std::atomic<std::size_t> peak{0};
-    dstd::Thread sampler([&] {
-        while (!done.load(std::memory_order_relaxed)) {
-            const auto live = memory::detail::Manager::get().stats().live;
-            auto seen = peak.load(std::memory_order_relaxed);
-            while (live > seen && !peak.compare_exchange_weak(
-                                      seen, live, std::memory_order_relaxed)) {
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-    });
-    const auto base = memory::detail::Manager::get().stats().live;
-    const auto result = build_with(files, index_dir, workers, budget);
-    done.store(true);
-    sampler.join();
+    trace::index::build::IndexBuildBatchResult result;
+    const auto bytes = build_batch_helpers::peak_live_above_start(
+        [&] { result = build_with(files, index_dir, workers, budget); });
     REQUIRE(result.indexed == files.size());
-    const auto top = peak.load();
-    return {top > base ? top - base : 0, result.metrics.max_files_in_flight};
+    return {bytes, result.metrics.max_files_in_flight};
 }
 
 using Family = dstd::Vector<dstd::Pair<dstd::String, dstd::String>>;

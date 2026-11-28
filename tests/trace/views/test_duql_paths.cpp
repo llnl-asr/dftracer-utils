@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -82,12 +83,13 @@ const dstd::Vector<Case>& cases() {
     return c;
 }
 
-dstd::String write_trace(TestEnvironment& env) {
-    const dstd::String plain = env.dir() + "/paths.pfw";
+dstd::String write_indexed_trace(TestEnvironment& env, dstd::StringView stem,
+                                 dstd::Span<const char* const> events) {
+    const dstd::String plain = env.dir() + "/" + dstd::String(stem) + ".pfw";
     {
         dftu_utils_test::FileOut out(plain);
         int ts = 1000;
-        for (const char* ev : EVENTS) {
+        for (const char* ev : events) {
             dstd::String line(ev);
             line.insert(1, R"("ph":1,"pid":1,"tid":1,"ts":)" +
                                dstd::to_string(ts) + R"(,"dur":10,)");
@@ -95,13 +97,7 @@ dstd::String write_trace(TestEnvironment& env) {
             ts += 100;
         }
     }
-    const dstd::String gz = plain + ".gz";
-    REQUIRE(dftu_utils_test::compress_file_to_gzip(plain, gz));
-    dstd::fs::remove(plain).discard();
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}))
-            .build());
+    const dstd::String gz = test_view_common::gzip_pfw_and_index(plain);
     return gz;
 }
 
@@ -122,11 +118,8 @@ Names names_of(const dataframe::DataFrame& df) {
     return out;
 }
 
-View view_of(dstd::CStringView gz, dstd::StringView filter) {
-    return View::from_file(
-               dstd::String(gz),
-               dstd::String(dstd::String(determine_index_path(gz, ""))))
-        .duql(filter);
+View filtered_view_of(dstd::CStringView gz, dstd::StringView filter) {
+    return view_of(gz).duql(filter);
 }
 
 coro::CoroTask<Names> reader_lines(
@@ -149,6 +142,22 @@ coro::CoroTask<Names> reader_json(
         if (auto v = opt->parser->get_string("name")) out.emplace(*v);
     }
     co_return out;
+}
+
+void check_sink_and_reader(dstd::CStringView gz, trace::reader::TraceReader& tr,
+                           dstd::StringView filter, const Names& expected) {
+    StringSink sink;
+    run(filtered_view_of(gz, filter).sink_json(sink));
+    Names sunk;
+    for (const auto& line : sink.lines()) sunk.insert(name_of(line));
+    CHECK(sunk == expected);
+
+    trace::reader::ReadConfig rc;
+    rc.query = dstd::String(filter);
+    CHECK(run(reader_lines(dftu_utils_test::ok_items(tr.read_lines(rc)))) ==
+          expected);
+    CHECK(run(reader_json(dftu_utils_test::ok_items(tr.read_json(rc)))) ==
+          expected);
 }
 
 // The DataFrame projection of the trace for one filter: a typed column holds
@@ -187,7 +196,7 @@ dataframe::DataFrame frame_of(bool numeric_x) {
 TEST_SUITE("duql paths") {
     TEST_CASE("every path selects the records the three-valued rule keeps") {
         TestEnvironment env(10);
-        const dstd::String gz = write_trace(env);
+        const dstd::String gz = write_indexed_trace(env, "paths", EVENTS);
         trace::reader::TraceReader tr({.file_path = dstd::String(gz),
                                        .index_dir = dstd::String(env.dir())});
         REQUIRE(tr.has_index());
@@ -195,33 +204,23 @@ TEST_SUITE("duql paths") {
         for (const auto& c : cases()) {
             CAPTURE(dstd::String(c.filter));
 
-            const auto rows = run(view_of(gz, c.filter).collect());
+            const auto rows = run(filtered_view_of(gz, c.filter).collect());
             CHECK(names_of(rows) == c.expected);
 
-            const auto grouped = run(view_of(gz, c.filter)
+            const auto grouped = run(filtered_view_of(gz, c.filter)
                                          .group_by({GroupKey::name()})
                                          .agg({{AggOp::Count, "", "n"}})
                                          .collect());
             CHECK(names_of(grouped) == c.expected);
 
-            const auto counted = run(
-                view_of(gz, c.filter).agg({{AggOp::Count, "", "n"}}).collect());
+            const auto counted = run(filtered_view_of(gz, c.filter)
+                                         .agg({{AggOp::Count, "", "n"}})
+                                         .collect());
             REQUIRE(counted.num_rows() == 1);
             CHECK(static_cast<std::size_t>(bnum(counted, 0, "n")) ==
                   c.expected.size());
 
-            StringSink sink;
-            run(view_of(gz, c.filter).sink_json(sink));
-            Names sunk;
-            for (const auto& line : sink.lines()) sunk.insert(name_of(line));
-            CHECK(sunk == c.expected);
-
-            trace::reader::ReadConfig rc;
-            rc.query = c.filter;
-            CHECK(run(reader_lines(dftu_utils_test::ok_items(
-                      tr.read_lines(rc)))) == c.expected);
-            CHECK(run(reader_json(dftu_utils_test::ok_items(
-                      tr.read_json(rc)))) == c.expected);
+            check_sink_and_reader(gz, tr, c.filter, c.expected);
 
             const dataframe::DataFrame df = frame_of(c.numeric_x);
             const auto q = duql::Query::from_string(c.filter);
@@ -273,25 +272,7 @@ TEST_SUITE("duql paths") {
         };
 
         TestEnvironment env(10);
-        const dstd::String plain = env.dir() + "/exprs.pfw";
-        {
-            dftu_utils_test::FileOut out(plain);
-            int ts = 1000;
-            for (const char* ev : RECORDS) {
-                dstd::String line(ev);
-                line.insert(1, R"("ph":1,"pid":1,"tid":1,"ts":)" +
-                                   dstd::to_string(ts) + R"(,"dur":10,)");
-                out << line << "\n";
-                ts += 100;
-            }
-        }
-        const dstd::String gz = plain + ".gz";
-        REQUIRE(dftu_utils_test::compress_file_to_gzip(plain, gz));
-        dstd::fs::remove(plain).discard();
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}))
-                .build());
+        const dstd::String gz = write_indexed_trace(env, "exprs", RECORDS);
         trace::reader::TraceReader tr({.file_path = dstd::String(gz),
                                        .index_dir = dstd::String(env.dir())});
         REQUIRE(tr.has_index());
@@ -309,22 +290,13 @@ TEST_SUITE("duql paths") {
 
         for (const auto& c : expr_cases) {
             CAPTURE(dstd::String(c.filter));
-            CHECK(names_of(run(view_of(gz, c.filter).collect())) == c.expected);
-            CHECK(names_of(run(view_of(gz, c.filter)
+            CHECK(names_of(run(filtered_view_of(gz, c.filter).collect())) ==
+                  c.expected);
+            CHECK(names_of(run(filtered_view_of(gz, c.filter)
                                    .group_by({GroupKey::name()})
                                    .agg({{AggOp::Count, "", "n"}})
                                    .collect())) == c.expected);
-            StringSink sink;
-            run(view_of(gz, c.filter).sink_json(sink));
-            Names sunk;
-            for (const auto& line : sink.lines()) sunk.insert(name_of(line));
-            CHECK(sunk == c.expected);
-            trace::reader::ReadConfig rc;
-            rc.query = c.filter;
-            CHECK(run(reader_lines(dftu_utils_test::ok_items(
-                      tr.read_lines(rc)))) == c.expected);
-            CHECK(run(reader_json(dftu_utils_test::ok_items(
-                      tr.read_json(rc)))) == c.expected);
+            check_sink_and_reader(gz, tr, c.filter, c.expected);
             if (c.frame) {
                 const auto q = duql::Query::from_string(c.filter);
                 REQUIRE(q.has_value());
@@ -342,17 +314,11 @@ TEST_SUITE("duql paths") {
             out << R"({"ph":1,"pid":1,"tid":1,"ts":1,"dur":1,"name":"e","args":{"tags":[]}})"
                 << "\n";
         }
-        const dstd::String gz = plain + ".gz";
-        REQUIRE(dftu_utils_test::compress_file_to_gzip(plain, gz));
-        dstd::fs::remove(plain).discard();
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                    {dstd::String(dstd::StringView(gz))}))
-                .build());
-        CHECK(names_of(run(view_of(gz, "exists(tags)").collect())) ==
+        const dstd::String gz = test_view_common::gzip_pfw_and_index(plain);
+        CHECK(names_of(run(filtered_view_of(gz, "exists(tags)").collect())) ==
               Names{"e"});
-        CHECK(run(view_of(gz, "exists(nothing_here)").collect()).num_rows() ==
-              0);
+        CHECK(run(filtered_view_of(gz, "exists(nothing_here)").collect())
+                  .num_rows() == 0);
     }
 
     TEST_CASE("a DataFrame without the column selects as if it were missing") {

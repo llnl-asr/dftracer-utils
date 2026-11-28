@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <comm/clean_environment.h>
 #include <dftracer/utils/cli/comm_args.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
@@ -28,30 +29,8 @@ const char* const VARIABLES[] = {"DFTRACER_UTILS_COMM",
                                  "FLUX_TASK_COUNT",
                                  "DFTRACER_UTILS_THREADS"};
 
-// Clears every variable that picks a backend, and puts them back.
-struct CleanEnvironment {
-    CleanEnvironment() {
-        for (const char* name : VARIABLES) {
-            const char* value = ::getenv(name);
-            saved.push_back(value != nullptr ? dstd::String(value)
-                                             : dstd::String());
-            was_set.push_back(value != nullptr);
-            ::unsetenv(name);
-        }
-    }
-    ~CleanEnvironment() {
-        std::size_t at = 0;
-        for (const char* name : VARIABLES) {
-            if (was_set[at])
-                ::setenv(name, saved[at].c_str(), 1);
-            else
-                ::unsetenv(name);
-            ++at;
-        }
-    }
-    dstd::Vector<dstd::String> saved;
-    dstd::Vector<bool> was_set;
-};
+// Every variable that picks a backend.
+using CleanEnvironment = dftu_comm_test::CleanEnvironment<VARIABLES>;
 
 struct Tool : cli::ArgParse {
     explicit Tool(cli::ArgParser& parser) : ArgParse(parser) {

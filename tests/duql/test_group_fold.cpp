@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/query/group_fold.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
@@ -22,13 +23,9 @@ namespace {
 
 dataframe::Series strs(const Cells& cells) {
     dstd::Vector<dstd::StringView> v;
-    dstd::Vector<std::uint8_t> valid((cells.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < cells.size(); ++i) {
-        v.emplace_back(cells[i] ? dstd::StringView(*cells[i])
-                                : dstd::StringView());
-        if (cells[i]) valid[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-    }
-    return dataframe::Series::strings(v, valid.data());
+    for (const auto& cell : cells)
+        v.emplace_back(cell ? dstd::StringView(*cell) : dstd::StringView());
+    return dataframe::Series::strings(v, dataframe::bitmap_of(cells).data());
 }
 
 dataframe::Series ints(std::initializer_list<std::int64_t> v) {

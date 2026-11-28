@@ -26,13 +26,8 @@ using namespace dftracer::utils;
 
 namespace {
 
-constexpr std::uint64_t LONG_NS = 20'000'000'000ull;
-
-comm::CallOpts within(std::uint64_t ns) {
-    comm::CallOpts opts;
-    opts.deadline_ns = dftu_comm_test::deadline_after(ns);
-    return opts;
-}
+using dftu_comm_test::LONG_NS;
+using dftu_comm_test::within;
 
 comm::backend::MessageKey key_of(std::uint32_t source,
                                  std::uint32_t destination,
@@ -200,12 +195,10 @@ TEST_SUITE("comm fault injection") {
         config.rules.push_back(lose_record);
         dftu_comm_test::Faulty run =
             dftu_comm_test::start_faulty(3, *rt.executor(), std::move(config));
-        comm::Communicator& communicator = run.communicator;
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 3,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        auto errors = dftu_comm_test::run_world(
+            rt, run.communicator,
+            [](comm::Group group,
+               std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
                 const std::uint64_t value = rank;
                 comm::CallOpts opts;
                 if (rank == 0) opts = within(200'000'000ull);
@@ -240,12 +233,10 @@ TEST_SUITE("comm fault injection") {
         config.rules.push_back(slow);
         dftu_comm_test::Faulty run =
             dftu_comm_test::start_faulty(3, *rt.executor(), std::move(config));
-        comm::Communicator& communicator = run.communicator;
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 3,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        auto errors = dftu_comm_test::run_world(
+            rt, run.communicator,
+            [](comm::Group group,
+               std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
                 if (rank == 1) {
                     const std::uint64_t value = 1;
                     auto op = group.all_gather(

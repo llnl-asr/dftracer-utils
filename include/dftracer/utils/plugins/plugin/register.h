@@ -536,10 +536,9 @@ class PluginBuilder {
 
     /// Register a dataframe op, which must be named `<plugin>.<name>`.
     PluginBuilder& op(const OpSpec& spec) {
-        const dftu_svc_ops* ops = ext<dftu_svc_ops>(DFTU_SVC_OPS);
-        if (!ops || !ops->register_op) return fail("no op registry at load");
-        return record(
-            ops->register_op(ctx_, host_->h, detail::op_spec_raw(spec)));
+        return register_in_ops(&dftu_svc_ops::register_op,
+                               "no op registry at load",
+                               detail::op_spec_raw(spec));
     }
 
     /// Register `U` as the scalar UDF duql calls `name`, which no built-in
@@ -549,10 +548,9 @@ class PluginBuilder {
     /// the name and unregisters the UDF before the plugin unloads.
     template <UdfType U>
     PluginBuilder& udf(const char* name, UdfOptions options = {}) {
-        const dftu_svc_ops* ops = ext<dftu_svc_ops>(DFTU_SVC_OPS);
-        if (!ops || !ops->register_udf) return fail("no udf registry at load");
         const dftu_udf_desc desc = detail::udf_desc_of<U>(name, options);
-        return record(ops->register_udf(ctx_, host_->h, &desc, nullptr));
+        return register_in_ops(&dftu_svc_ops::register_udf,
+                               "no udf registry at load", &desc, nullptr);
     }
 
     /// Register `A` as the user-defined aggregate `name`, which no built-in
@@ -563,11 +561,9 @@ class PluginBuilder {
     /// name and unregisters the UDAF before the plugin unloads.
     template <UdafType A>
     PluginBuilder& udaf(const char* name, UdafOptions options = {}) {
-        const dftu_svc_ops* ops = ext<dftu_svc_ops>(DFTU_SVC_OPS);
-        if (!ops || !ops->register_udaf)
-            return fail("no udaf registry at load");
         const dftu_udaf_desc desc = detail::udaf_desc_of<A>(name, options);
-        return record(ops->register_udaf(ctx_, host_->h, &desc, nullptr));
+        return register_in_ops(&dftu_svc_ops::register_udaf,
+                               "no udaf registry at load", &desc, nullptr);
     }
 
     /// Register `src` as the @ref dftracer::utils::dataframe::LazyFrame
@@ -576,16 +572,10 @@ class PluginBuilder {
     /// owns it once registered and destroys it when the provider goes away.
     template <class S>
     PluginBuilder& source(const char* name, dstd::UniquePtr<S> src) {
-        const dftu_svc_providers* p =
-            ext<dftu_svc_providers>(DFTU_SVC_PROVIDERS);
-        if (!p || !p->register_provider)
-            return fail("no provider registry at load");
-        const dftu_source_vt* vt = source_vtable<S>();
-        void* self = make_source_self(std::move(src));
-        const dftu_status st =
-            p->register_provider(ctx_, host_->h, name, vt, self);
-        if (st < 0) vt->destroy(self);
-        return record(st);
+        return register_owned(
+            DFTU_SVC_PROVIDERS, &dftu_svc_providers::register_provider,
+            "no provider registry at load", name, source_vtable<S>(),
+            [&] { return make_source_self(std::move(src)); });
     }
 
     /// Register `format` as the file format `name`, which must be
@@ -595,16 +585,10 @@ class PluginBuilder {
     /// unregistered and every file it opened is closed.
     template <class F>
     PluginBuilder& file_format(const char* name, dstd::UniquePtr<F> format) {
-        const dftu_svc_file_formats* p =
-            ext<dftu_svc_file_formats>(DFTU_SVC_FILE_FORMATS);
-        if (!p || !p->register_format)
-            return fail("no file format registry at load");
-        const dftu_file_format_vt* vt = file_format_vtable<F>();
-        void* self = make_file_format_self(std::move(format));
-        const dftu_status st =
-            p->register_format(ctx_, host_->h, name, vt, self);
-        if (st < 0) vt->destroy(self);
-        return record(st);
+        return register_owned(
+            DFTU_SVC_FILE_FORMATS, &dftu_svc_file_formats::register_format,
+            "no file format registry at load", name, file_format_vtable<F>(),
+            [&] { return make_file_format_self(std::move(format)); });
     }
 
     /// Register `sink` as the sink `name`, which must be `<plugin>.<name>`; see
@@ -613,14 +597,10 @@ class PluginBuilder {
     /// plugin unloads.
     template <class S>
     PluginBuilder& sink(const char* name, dstd::UniquePtr<S> sink) {
-        const dftu_svc_file_formats* p =
-            ext<dftu_svc_file_formats>(DFTU_SVC_FILE_FORMATS);
-        if (!p || !p->register_sink) return fail("no sink registry at load");
-        const dftu_sink_vt* vt = sink_vtable<S>();
-        void* self = make_sink_self(std::move(sink));
-        const dftu_status st = p->register_sink(ctx_, host_->h, name, vt, self);
-        if (st < 0) vt->destroy(self);
-        return record(st);
+        return register_owned(
+            DFTU_SVC_FILE_FORMATS, &dftu_svc_file_formats::register_sink,
+            "no sink registry at load", name, sink_vtable<S>(),
+            [&] { return make_sink_self(std::move(sink)); });
     }
 
     /// Register `node` as the plan node `name`, which must be
@@ -628,13 +608,10 @@ class PluginBuilder {
     /// owns it once registered and unregisters it before the plugin unloads.
     template <class N>
     PluginBuilder& node(const char* name, dstd::UniquePtr<N> node) {
-        const dftu_svc_nodes* p = ext<dftu_svc_nodes>(DFTU_SVC_NODES);
-        if (!p || !p->register_node) return fail("no node registry at load");
-        const dftu_node_vt* vt = node_vtable<N>();
-        void* self = make_node_self(std::move(node), host_);
-        const dftu_status st = p->register_node(ctx_, host_->h, name, vt, self);
-        if (st < 0) vt->destroy(self);
-        return record(st);
+        return register_owned(
+            DFTU_SVC_NODES, &dftu_svc_nodes::register_node,
+            "no node registry at load", name, node_vtable<N>(),
+            [&] { return make_node_self(std::move(node), host_); });
     }
 
     /// Register `State` as a mergeable state type under `name`, which must be
@@ -678,6 +655,30 @@ class PluginBuilder {
     const Ext* ext(const char* id) const {
         if (!host_ || !host_->get_service) return nullptr;
         return static_cast<const Ext*>(host_->get_service(host_->h, id));
+    }
+
+    // Calls the op registry slot `slot` with `args`.
+    template <class Slot, class... Args>
+    PluginBuilder& register_in_ops(Slot slot, const char* missing,
+                                   Args... args) {
+        const dftu_svc_ops* ops = ext<dftu_svc_ops>(DFTU_SVC_OPS);
+        if (!ops || !(ops->*slot)) return fail(missing);
+        return record((ops->*slot)(ctx_, host_->h, args...));
+    }
+
+    // Registers the object `make_self()` makes as `name` through the slot of
+    // the service `id`, which owns it once registered; `vt` destroys it when
+    // the host refuses it.
+    template <class Table, class Slot, class Vt, class MakeSelf>
+    PluginBuilder& register_owned(const char* id, Slot Table::* slot,
+                                  const char* missing, const char* name,
+                                  const Vt* vt, MakeSelf make_self) {
+        const Table* table = ext<Table>(id);
+        if (!table || !(table->*slot)) return fail(missing);
+        void* self = make_self();
+        const dftu_status st = (table->*slot)(ctx_, host_->h, name, vt, self);
+        if (st < 0) vt->destroy(self);
+        return record(st);
     }
 
     PluginBuilder& record(dftu_status st) {

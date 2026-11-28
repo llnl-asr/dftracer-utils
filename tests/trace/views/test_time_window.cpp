@@ -50,26 +50,30 @@ dstd::String write_trace(TestEnvironment& env, dstd::StringView name,
     {
         dftu_utils_test::FileOut(plain) << out.str();
     }
-    const auto gz = plain + ".gz";
-    REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
-                                                               member_bytes));
-    dstd::fs::remove(plain).discard();
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(dstd::StringView(gz))}))
-            .build());
-    return gz;
-}
-
-View view_of(dstd::CStringView gz) {
-    return View::from_file(
-        dstd::String(gz),
-        dstd::String(dstd::String(determine_index_path(gz, ""))));
+    return gzip_and_index(plain, member_bytes);
 }
 
 std::int64_t rows_in(dstd::CStringView gz, double b, double e) {
     return dftu_utils_test::ok(view_of(gz).time_range(b, e).collect().get())
         .num_rows();
+}
+
+void check_windows(dstd::CStringView gz, dstd::Span<const Event> events,
+                   dstd::Span<const dstd::Pair<double, double>> windows) {
+    auto expect = [&](double b, double e) {
+        std::int64_t n = 0;
+        for (const auto& ev : events)
+            n += (b <= static_cast<double>(ev.ts) &&
+                  static_cast<double>(ev.ts) < e)
+                     ? 1
+                     : 0;
+        return n;
+    };
+    for (const auto& [b, e] : windows) {
+        CAPTURE(b);
+        CAPTURE(e);
+        CHECK(rows_in(gz, b, e) == expect(b, e));
+    }
 }
 
 double agg_in(dstd::CStringView gz, double b, double e, AggOp op,
@@ -139,6 +143,15 @@ double union_in(dstd::Span<const Event> events, double b, double e) {
     return busy;
 }
 
+// 4000 events 50 us apart; every seventh runs 20000 us, the rest 30 us.
+dstd::Vector<Event> long_events() {
+    dstd::Vector<Event> events;
+    for (int i = 0; i < 4000; ++i)
+        events.push_back({1000000 + static_cast<std::uint64_t>(i) * 50,
+                          static_cast<std::uint64_t>(i % 7 == 0 ? 20000 : 30)});
+    return events;
+}
+
 }  // namespace
 
 TEST_SUITE("TimeWindow") {
@@ -189,32 +202,16 @@ TEST_SUITE("TimeWindow") {
         TestEnvironment env(10);
         // Long events: many start in one chunk and end several chunks later,
         // so start pruning and end pruning differ.
-        dstd::Vector<Event> events;
-        for (int i = 0; i < 4000; ++i)
-            events.push_back(
-                {1000000 + static_cast<std::uint64_t>(i) * 50,
-                 static_cast<std::uint64_t>(i % 7 == 0 ? 20000 : 30)});
+        const auto events = long_events();
         const auto gz = write_trace(env, "many", events, 4 * 1024);
 
-        auto expect = [&](double b, double e) {
-            std::int64_t n = 0;
-            for (const auto& ev : events)
-                n += (b <= static_cast<double>(ev.ts) &&
-                      static_cast<double>(ev.ts) < e)
-                         ? 1
-                         : 0;
-            return n;
-        };
-        for (auto [b, e] :
-             dstd::Vector<dstd::Pair<double, double>>{{1010000, 1060000},
-                                                      {1000000, 1000050},
-                                                      {1199950, 1300000},
-                                                      {0, 1000000},
-                                                      {1100025, 1100075}}) {
-            CAPTURE(b);
-            CAPTURE(e);
-            CHECK(rows_in(gz, b, e) == expect(b, e));
-        }
+        const dstd::Vector<dstd::Pair<double, double>> windows{
+            {1010000, 1060000},
+            {1000000, 1000050},
+            {1199950, 1300000},
+            {0, 1000000},
+            {1100025, 1100075}};
+        check_windows(gz, events, windows);
 
         const double a = 1000000, m = 1070000, c = 1150000;
         CHECK(agg_in(gz, a, m, AggOp::Count, "") +
@@ -237,21 +234,9 @@ TEST_SUITE("TimeWindow") {
                  30});
         const auto gz = write_trace(env, "zero", events, 4 * 1024);
 
-        auto expect = [&](double b, double e) {
-            std::int64_t n = 0;
-            for (const auto& ev : events)
-                n += (b <= static_cast<double>(ev.ts) &&
-                      static_cast<double>(ev.ts) < e)
-                         ? 1
-                         : 0;
-            return n;
-        };
-        for (auto [b, e] : dstd::Vector<dstd::Pair<double, double>>{
-                 {11000000, 12000000}, {0, 1}, {0, 2000000}, {19000000, 0}}) {
-            CAPTURE(b);
-            CAPTURE(e);
-            CHECK(rows_in(gz, b, e) == expect(b, e));
-        }
+        const dstd::Vector<dstd::Pair<double, double>> windows{
+            {11000000, 12000000}, {0, 1}, {0, 2000000}, {19000000, 0}};
+        check_windows(gz, events, windows);
         const auto stats =
             run(view_of(gz)
                     .time_range(11000000, 12000000)
@@ -287,11 +272,7 @@ TEST_SUITE("TimeWindow") {
 
     TEST_CASE("occupancy of adjacent windows tiles") {
         TestEnvironment env(10);
-        dstd::Vector<Event> events;
-        for (int i = 0; i < 4000; ++i)
-            events.push_back(
-                {1000000 + static_cast<std::uint64_t>(i) * 50,
-                 static_cast<std::uint64_t>(i % 7 == 0 ? 20000 : 30)});
+        const auto events = long_events();
         const auto gz = write_trace(env, "tile", events, 4 * 1024);
 
         const double a = 1000000, m = 1070000, c = 1150000;
@@ -337,11 +318,7 @@ TEST_SUITE("TimeWindow") {
 
     TEST_CASE("buckets of many events tile the window") {
         TestEnvironment env(10);
-        dstd::Vector<Event> events;
-        for (int i = 0; i < 4000; ++i)
-            events.push_back(
-                {1000000 + static_cast<std::uint64_t>(i) * 50,
-                 static_cast<std::uint64_t>(i % 7 == 0 ? 20000 : 30)});
+        const auto events = long_events();
         const auto gz = write_trace(env, "buckets", events, 4 * 1024);
         const double a = 1010000, c = 1150000;
         const auto m =

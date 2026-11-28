@@ -17,6 +17,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dlfcn.h>
 #include <doctest/doctest.h>
+#include <plugins/plugin_marker.h>
 #include <task_result.h>
 #include <unistd.h>
 
@@ -33,66 +34,14 @@ using namespace dftracer::utils;
 
 namespace {
 
-// True while the plugin library is still mapped in this process.
 bool library_mapped() {
-    void* h = dlopen(LIFETIME_PLUGIN_PATH, RTLD_NOW | RTLD_NOLOAD);
-    if (!h) return false;
-    dlclose(h);
-    return true;
+    return plugin_test::library_mapped(LIFETIME_PLUGIN_PATH);
 }
 
-// The marker file the plugin appends to, in a directory of its own. The file
-// and the directory are removed and the variable unset when the scope ends,
-// also when a REQUIRE fails.
-class Marker {
-   public:
-    Marker() {
-        char dir[] = "/tmp/dftu_lifetime_XXXXXX";
-        if (mkdtemp(dir) == nullptr) return;
-        dir_ = dir;
-        path_ = dstd::String(dir_) + "/marker";
-        setenv("LIFETIME_PLUGIN_MARKER", path_.c_str(), 1);
-    }
-    Marker(const Marker&) = delete;
-    Marker& operator=(const Marker&) = delete;
-    ~Marker() {
-        unsetenv("LIFETIME_PLUGIN_MARKER");
-        if (dir_.empty()) return;
-        std::remove(path_.c_str());
-        rmdir(dir_.c_str());
-    }
-
-    bool ok() const { return !dir_.empty(); }
-
-    dstd::String text() const {
-        dstd::String text;
-        std::FILE* f = std::fopen(path_.c_str(), "rb");
-        if (!f) return text;
-        char buf[64];
-        std::size_t n = 0;
-        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
-            text.append(buf, n);
-        std::fclose(f);
-        return text;
-    }
-
-    // collect() returns once its root task has completed, but the plan it was
-    // handed is a parameter of that task's frame, which the runtime may free
-    // a moment later on another thread, so the last reference to the node and
-    // the provider can drop after dftu_lazyframe_free returns. Waits, on the
-    // marker itself, until `size` bytes are there.
-    dstd::String wait_for(std::size_t size) const {
-        dstd::String seen = text();
-        for (int i = 0; i < 1000000 && seen.size() < size; ++i) {
-            std::this_thread::yield();
-            seen = text();
-        }
-        return seen;
-    }
-
-   private:
-    dstd::String dir_;
-    dstd::String path_;
+struct Marker : plugin_test::Marker {
+    Marker()
+        : plugin_test::Marker("/tmp/dftu_lifetime_XXXXXX",
+                              "LIFETIME_PLUGIN_MARKER") {}
 };
 
 }  // namespace

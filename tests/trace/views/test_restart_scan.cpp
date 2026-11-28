@@ -66,13 +66,7 @@ Trace make_trace() {
     return t;
 }
 
-void append_member(dstd::Vector<std::uint8_t>& out, dstd::StringView text) {
-    fileio::compress::GzipMemberCompressor c;
-    dstd::Vector<std::uint8_t> buf(c.bound(text.size()));
-    auto n = c.compress(text.data(), text.size(), buf.data(), buf.size());
-    REQUIRE(n.has_value());
-    out.insert(out.end(), buf.begin(), buf.begin() + *n);
-}
+using test_view_common::append_gzip_member;
 
 void write_file(dstd::CStringView path, dstd::Span<const std::uint8_t> b) {
     dftu_utils_test::FileOut f(path);
@@ -94,17 +88,17 @@ Indexed make_indexed(TestEnvironment& env, const Trace& t,
     if (one_member) {
         dstd::String all;
         for (const auto& l : t.lines) all += l;
-        append_member(bytes, all);
+        append_gzip_member(bytes, all);
     } else {
         dstd::String cur;
         for (const auto& l : t.lines) {
             cur += l;
             if (cur.size() >= MEMBER_BYTES) {
-                append_member(bytes, cur);
+                append_gzip_member(bytes, cur);
                 cur.clear();
             }
         }
-        if (!cur.empty()) append_member(bytes, cur);
+        if (!cur.empty()) append_gzip_member(bytes, cur);
     }
     Indexed r;
     r.gz = env.dir() + "/" + dstd::String(name) + ".pfw.gz";

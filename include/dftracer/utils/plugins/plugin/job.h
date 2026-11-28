@@ -124,6 +124,17 @@ void job_free(void* state) {
     delete static_cast<Fn*>(state);
 }
 
+/// The job the slot `join` (all or any) of the task service makes of `jobs`.
+template <class Slot, class... Jobs>
+dstd::Result<dftu_job*> join_jobs(Host host, Slot join, Jobs... jobs) {
+    DFTRACER_UTILS_TRY(const dftu_svc_task* svc, task_service(host));
+    dftu_job* raw[] = {job_raw(jobs)...};
+    dftu_job* out = nullptr;
+    DFTRACER_UTILS_TRY_VOID(reported((svc->*join)(
+        host_ctx(host), host_raw(host)->h, raw, sizeof...(Jobs), &out)));
+    return out;
+}
+
 }  // namespace detail
 
 /// A typed leaf from any callable `Out(const In&)`. In and Out must be
@@ -178,12 +189,9 @@ dstd::Result<Job<In, std::array<Out, 1 + sizeof...(Jobs)>>> when_all(
     static_assert((std::is_same_v<Jobs, Job<In, Out>> && ...),
                   "when_all jobs must share In and Out");
     Host host = first.host();
-    DFTRACER_UTILS_TRY(const dftu_svc_task* svc, detail::task_service(host));
-    dftu_job* jobs[] = {detail::job_raw(first), detail::job_raw(rest)...};
-    dftu_job* out = nullptr;
-    DFTRACER_UTILS_TRY_VOID(detail::reported(
-        svc->all(detail::host_ctx(host), detail::host_raw(host)->h, jobs,
-                 1 + sizeof...(Jobs), &out)));
+    DFTRACER_UTILS_TRY(
+        dftu_job * out,
+        detail::join_jobs(host, &dftu_svc_task::all, first, rest...));
     return detail::job_from_raw<In, std::array<Out, 1 + sizeof...(Jobs)>>(host,
                                                                           out);
 }
@@ -195,12 +203,9 @@ dstd::Result<Job<In, Out>> when_any(Job<In, Out> first, Jobs... rest) {
     static_assert((std::is_same_v<Jobs, Job<In, Out>> && ...),
                   "when_any jobs must share In and Out");
     Host host = first.host();
-    DFTRACER_UTILS_TRY(const dftu_svc_task* svc, detail::task_service(host));
-    dftu_job* jobs[] = {detail::job_raw(first), detail::job_raw(rest)...};
-    dftu_job* out = nullptr;
-    DFTRACER_UTILS_TRY_VOID(detail::reported(
-        svc->any(detail::host_ctx(host), detail::host_raw(host)->h, jobs,
-                 1 + sizeof...(Jobs), &out)));
+    DFTRACER_UTILS_TRY(
+        dftu_job * out,
+        detail::join_jobs(host, &dftu_svc_task::any, first, rest...));
     return detail::job_from_raw<In, Out>(host, out);
 }
 

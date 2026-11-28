@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/expr_ok.h>
+#include <dataframe/frame_values.h>
+#include <dataframe/series_bit.h>
+#include <dataframe/split_merge.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg_expr.h>
@@ -21,16 +24,25 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using dftracer::utils::dataframe::test_types::accumulated_whole;
+using dftracer::utils::dataframe::test_types::merged_across_blob;
 
 namespace {
 Series i64(dstd::Vector<std::int64_t> v) {
     return Series::flat_i64(v.data(), static_cast<std::int64_t>(v.size()));
+}
+
+DataFrame kv_frame() {
+    DataFrame df = test_types::frame({"k", "v"}, i64({1, 2, 1, 2, 1}),
+                                     i64({10, 5, 20, 7, 30}));
+    return df;
 }
 // An Int64 column with an Arrow validity bitmap; `valid[i]==0` marks a null.
 Series i64_nullable(dstd::Vector<std::int64_t> v, dstd::Vector<int> valid) {
@@ -41,6 +53,24 @@ Series i64_nullable(dstd::Vector<std::int64_t> v, dstd::Vector<int> valid) {
             bitmap[static_cast<std::size_t>(i >> 3)] |= (1u << (i & 7));
     return Series::flat_i64(v.data(), n, bitmap.data());
 }
+struct AbRow {
+    std::int64_t a;
+    std::int64_t b;
+};
+
+void check_ab_rows(const DataFrame& df, std::initializer_list<AbRow> rows) {
+    REQUIRE(df.num_rows() >= static_cast<std::int64_t>(rows.size()));
+    const std::int64_t* a = df.column("a").data<std::int64_t>();
+    const std::int64_t* b = df.column("b").data<std::int64_t>();
+    std::size_t r = 0;
+    for (const AbRow& want : rows) {
+        CAPTURE(r);
+        CHECK(a[r] == want.a);
+        CHECK(b[r] == want.b);
+        ++r;
+    }
+}
+
 }  // namespace
 
 TEST_CASE("Series reductions via methods") {
@@ -76,10 +106,8 @@ TEST_CASE("Series comparison + logical produce masks, drive filter") {
 }
 
 TEST_CASE("DataFrame select / filter / sort_by / column") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"id", "val"});
-    df.columns.push_back(i64({1, 2, 3, 4}));
-    df.columns.push_back(i64({40, 10, 30, 20}));
+    DataFrame df = test_types::frame({"id", "val"}, i64({1, 2, 3, 4}),
+                                     i64({40, 10, 30, 20}));
     CHECK(df.num_rows() == 4);
     CHECK(df.column_index("val") == 1);
     CHECK(df.column_index("missing") == -1);
@@ -163,10 +191,7 @@ TEST_CASE("column_index returns the first of a repeated name") {
 }
 
 TEST_CASE("DataFrame group_by aggregates") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k", "v"});
-    df.columns.push_back(i64({1, 2, 1, 2, 1}));
-    df.columns.push_back(i64({10, 5, 20, 7, 30}));
+    DataFrame df = kv_frame();
     DataFrame g = dftu_utils_test::ok(df.group_by(
         "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
                  {GroupAgg{Agg::Sum, "v", "total"},
@@ -184,10 +209,9 @@ TEST_CASE("DataFrame group_by aggregates") {
 TEST_CASE(
     "group_agg_expr over a String value column: count and count_valid "
     "work, a numeric reducer is refused") {
-    DataFrame b;
-    b.names = dstd::make_shared_strings({"name", "cycles"});
-    b.columns.push_back(Series::strings(
-        dstd::Vector<dstd::String>{"cpu", "gpu", "cpu", "gpu"}));
+    DataFrame b = test_types::frame({"name", "cycles"},
+                                    Series::strings(dstd::Vector<dstd::String>{
+                                        "cpu", "gpu", "cpu", "gpu"}));
     // "lots", "few", null, "few": row 2 is null.
     const std::int32_t offsets[5] = {0, 4, 7, 7, 10};
     const std::uint8_t valid[1] = {0x0b};
@@ -272,10 +296,9 @@ TEST_CASE("DataFrame group_by pct (DDSketch quantile) is close to exact") {
         k.push_back(1);
         v.push_back(10 * (i + 1));  // key 1: 10..10*per
     }
-    DataFrame b;
-    b.names = dstd::make_shared_strings({"k", "v"});
-    b.columns.push_back(Series::flat_i64(k.data(), 2 * per));
-    b.columns.push_back(Series::flat_i64(v.data(), 2 * per));
+    DataFrame b =
+        test_types::frame({"k", "v"}, Series::flat_i64(k.data(), 2 * per),
+                          Series::flat_i64(v.data(), 2 * per));
     DataFrame g = dftu_utils_test::ok(b.group_by(
         "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
                  {GroupAgg{dataframe::Agg::Pct, "v", "p50", 0.5},
@@ -421,10 +444,9 @@ TEST_CASE("DataFrame group_by hist emits a list<struct> per group") {
         k.push_back(i % 2);
         v.push_back((i % 2 == 0) ? 1 + i % 10 : 100 + i % 10);
     }
-    DataFrame b;
-    b.names = dstd::make_shared_strings({"k", "v"});
-    b.columns.push_back(Series::flat_i64(k.data(), 1000));
-    b.columns.push_back(Series::flat_i64(v.data(), 1000));
+    DataFrame b =
+        test_types::frame({"k", "v"}, Series::flat_i64(k.data(), 1000),
+                          Series::flat_i64(v.data(), 1000));
     DataFrame g = dftu_utils_test::ok(b.group_by(
         "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
                  {GroupAgg{dataframe::Agg::Hist, "v", "h"}})));
@@ -440,10 +462,7 @@ TEST_CASE("DataFrame group_by hist emits a list<struct> per group") {
 }
 
 TEST_CASE("DataFrame group_by first / last") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k", "v"});
-    df.columns.push_back(i64({1, 2, 1, 2, 1}));
-    df.columns.push_back(i64({10, 5, 20, 7, 30}));
+    DataFrame df = kv_frame();
     DataFrame g = dftu_utils_test::ok(df.group_by(
         "k",
         dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
@@ -468,10 +487,8 @@ TEST_CASE("group_agg first/last is exact across the parallel-chunk merge") {
         k[static_cast<std::size_t>(i)] = i % 3;
         v[static_cast<std::size_t>(i)] = i;  // strictly increasing
     }
-    DataFrame b;
-    b.names = dstd::make_shared_strings({"k", "v"});
-    b.columns.push_back(Series::flat_i64(k.data(), n));
-    b.columns.push_back(Series::flat_i64(v.data(), n));
+    DataFrame b = test_types::frame({"k", "v"}, Series::flat_i64(k.data(), n),
+                                    Series::flat_i64(v.data(), n));
     DataFrame g = dftu_utils_test::ok(b.group_by(
         "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
                  {GroupAgg{dataframe::Agg::First, "v", "f"},
@@ -488,10 +505,7 @@ TEST_CASE("group_agg first/last is exact across the parallel-chunk merge") {
 }
 
 TEST_CASE("DataFrame group_by sumsq matches FieldStat::sumsq") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k", "v"});
-    df.columns.push_back(i64({1, 2, 1, 2, 1}));
-    df.columns.push_back(i64({10, 5, 20, 7, 30}));
+    DataFrame df = kv_frame();
     DataFrame g = dftu_utils_test::ok(df.group_by(
         "k", dftu_utils_test::span_of<dftracer::utils::dataframe::GroupAgg>(
                  {GroupAgg{dataframe::Agg::SumSq, "v", "ssq"}})));
@@ -507,12 +521,11 @@ TEST_CASE("DataFrame group_by sumsq matches FieldStat::sumsq") {
 }
 
 TEST_CASE("DataFrame group_by argmax picks the repr at the max by-value") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k", "name", "dur"});
-    df.columns.push_back(i64({1, 1, 1, 2, 2}));
-    df.columns.push_back(Series::strings(
-        dftu_utils_test::span_of<dstd::StringView>({"a", "b", "c", "x", "y"})));
-    df.columns.push_back(i64({10, 30, 20, 5, 8}));
+    DataFrame df = test_types::frame(
+        {"k", "name", "dur"}, i64({1, 1, 1, 2, 2}),
+        Series::strings(dftu_utils_test::span_of<dstd::StringView>(
+            {"a", "b", "c", "x", "y"})),
+        i64({10, 30, 20, 5, 8}));
     GroupAgg spec{dataframe::Agg::ArgMax, "name", "argmax_name"};
     spec.by = "dur";
     DataFrame g = dftu_utils_test::ok(df.group_by(
@@ -531,10 +544,8 @@ TEST_CASE("DataFrame group_by argmax picks the repr at the max by-value") {
 }
 
 TEST_CASE("DataFrame group_by set_union sorts and joins distinct values") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k", "tag"});
-    df.columns.push_back(i64({1, 1, 1, 2}));
-    df.columns.push_back(
+    DataFrame df = test_types::frame(
+        {"k", "tag"}, i64({1, 1, 1, 2}),
         Series::strings(dftu_utils_test::span_of<dstd::StringView>(
             {"posix", "stdio", "posix", "mpi"})));
     DataFrame g = dftu_utils_test::ok(df.group_by(
@@ -575,19 +586,8 @@ TEST_CASE("group_agg argmax/sumsq/set_union merge and serialize round-trip") {
     dataframe::AggSpec sumsq_spec{dataframe::AggOp::SumSq, 1, "ssq"};
     dstd::Vector<dataframe::AggSpec> specs{argmax_spec, set_spec, sumsq_spec};
 
-    auto st1 = dataframe::agg_new(specs);
-    dftu_utils_test::ok(dataframe::agg_accumulate(*st1, key, vals, 0, 1000));
-    auto st2 = dataframe::agg_new(specs);
-    dftu_utils_test::ok(dataframe::agg_accumulate(*st2, key, vals, 1000, 2000));
-
-    dstd::String blob = dataframe::agg_serialize(*st2);
-    auto st2b = dftu_utils_test::ok(dataframe::agg_deserialize(blob));
-    dataframe::agg_merge(*st1, *st2b);
-    DataFrame merged = dataframe::agg_finalize(*st1, "k");
-
-    auto full = dataframe::agg_new(specs);
-    dftu_utils_test::ok(dataframe::agg_accumulate(*full, key, vals));
-    DataFrame direct = dataframe::agg_finalize(*full, "k");
+    DataFrame merged = merged_across_blob(specs, key, vals, 1000, 2000);
+    DataFrame direct = accumulated_whole(specs, key, vals);
 
     REQUIRE(merged.num_rows() == direct.num_rows());
     for (std::int64_t r = 0; r < merged.num_rows(); ++r) {
@@ -601,14 +601,13 @@ TEST_CASE("group_agg argmax/sumsq/set_union merge and serialize round-trip") {
 }
 
 TEST_CASE("group_agg_expr argmax/sumsq/set_union via the expression builders") {
-    DataFrame b;
-    b.names = dstd::make_shared_strings({"k", "name", "dur", "tag"});
-    b.columns.push_back(i64({1, 1, 1, 2, 2}));
-    b.columns.push_back(Series::strings(
-        dftu_utils_test::span_of<dstd::StringView>({"a", "b", "c", "x", "y"})));
-    b.columns.push_back(i64({10, 30, 20, 5, 8}));
-    b.columns.push_back(Series::strings(
-        dftu_utils_test::span_of<dstd::StringView>({"p", "q", "p", "r", "r"})));
+    DataFrame b = test_types::frame(
+        {"k", "name", "dur", "tag"}, i64({1, 1, 1, 2, 2}),
+        Series::strings(dftu_utils_test::span_of<dstd::StringView>(
+            {"a", "b", "c", "x", "y"})),
+        i64({10, 30, 20, 5, 8}),
+        Series::strings(dftu_utils_test::span_of<dstd::StringView>(
+            {"p", "q", "p", "r", "r"})));
     dstd::Vector<const Series*> inputs;
     for (const Series& c : b.columns) inputs.push_back(&c);
 
@@ -640,10 +639,8 @@ TEST_CASE("group_agg_expr argmax/sumsq/set_union via the expression builders") {
 
 TEST_CASE(
     "DataFrame::group_by(Expr, AggExprSpec) matches the string overload") {
-    DataFrame b;
-    b.names = dstd::make_shared_strings({"k", "v"});
-    b.columns.push_back(i64({0, 1, 0, 1, 0, 1}));
-    b.columns.push_back(i64({1, 2, 3, 4, 5, 6}));
+    DataFrame b = test_types::frame({"k", "v"}, i64({0, 1, 0, 1, 0, 1}),
+                                    i64({1, 2, 3, 4, 5, 6}));
 
     DataFrame expected = dftu_utils_test::ok(b.group_by(
         "k",
@@ -890,10 +887,8 @@ TEST_CASE("Expr engine is null-aware: fillna and null-preserving ops") {
 }
 
 TEST_CASE("DataFrame tail / reverse / with_row_index / sample") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"id", "val"});
-    df.columns.push_back(i64({1, 2, 3, 4, 5}));
-    df.columns.push_back(i64({10, 20, 30, 40, 50}));
+    DataFrame df = test_types::frame({"id", "val"}, i64({1, 2, 3, 4, 5}),
+                                     i64({10, 20, 30, 40, 50}));
 
     DataFrame t = df.tail(2);
     REQUIRE(t.num_rows() == 2);
@@ -923,23 +918,12 @@ TEST_CASE("DataFrame tail / reverse / with_row_index / sample") {
 }
 
 TEST_CASE("DataFrame sort_by_multi lexicographic") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"a", "b"});
-    df.columns.push_back(i64({2, 1, 2, 1}));
-    df.columns.push_back(i64({9, 8, 7, 6}));
+    DataFrame df =
+        test_types::frame({"a", "b"}, i64({2, 1, 2, 1}), i64({9, 8, 7, 6}));
     DataFrame s = dftu_utils_test::ok(df.sort_by_multi(
         dftu_utils_test::span_of<dstd::String>({"a", "b"}), false));
     // a asc then b asc: (1,6),(1,8),(2,7),(2,9)
-    const std::int64_t* a = s.column("a").data<std::int64_t>();
-    const std::int64_t* b = s.column("b").data<std::int64_t>();
-    CHECK(a[0] == 1);
-    CHECK(b[0] == 6);
-    CHECK(a[1] == 1);
-    CHECK(b[1] == 8);
-    CHECK(a[2] == 2);
-    CHECK(b[2] == 7);
-    CHECK(a[3] == 2);
-    CHECK(b[3] == 9);
+    check_ab_rows(s, {{1, 6}, {1, 8}, {2, 7}, {2, 9}});
 }
 
 namespace {
@@ -989,10 +973,8 @@ TEST_CASE("DataFrame sort_by_multi on a non-permutation key is stable") {
         {0, -1, 2, 1},  // negative
     };
     for (const auto& key : keys) {
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"k", "p"});
-        df.columns.push_back(i64(key));
-        df.columns.push_back(i64({10, 11, 12, 13}));
+        DataFrame df =
+            test_types::frame({"k", "p"}, i64(key), i64({10, 11, 12, 13}));
         const DataFrame s = dftu_utils_test::ok(df.sort_by_multi(
             dftu_utils_test::span_of<dstd::String>({"k"}), false));
         dstd::Vector<std::int64_t> want_order = {0, 1, 2, 3};
@@ -1007,10 +989,9 @@ TEST_CASE("DataFrame sort_by_multi on a non-permutation key is stable") {
 }
 
 TEST_CASE("DataFrame sort_by_multi puts a null key last") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k", "p"});
-    df.columns.push_back(i64_nullable({1, 0, 2, 0}, {1, 1, 0, 1}));
-    df.columns.push_back(i64({10, 11, 12, 13}));
+    DataFrame df =
+        test_types::frame({"k", "p"}, i64_nullable({1, 0, 2, 0}, {1, 1, 0, 1}),
+                          i64({10, 11, 12, 13}));
     const DataFrame s = dftu_utils_test::ok(
         df.sort_by_multi(dftu_utils_test::span_of<dstd::String>({"k"}), false));
     const std::int64_t* p = s.column("p").data<std::int64_t>();
@@ -1040,13 +1021,10 @@ TEST_CASE(
         if (is_valid[u])
             valid[u >> 3] |= static_cast<std::uint8_t>(1u << (u & 7));
     }
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"a", "w", "c", "id"});
-    df.columns.push_back(i64(a));
-    df.columns.push_back(Series::strings(views, valid.data()));
-    df.columns.push_back(
-        Series::flat(dftracer::utils::dataframe::TypeId::Int32, c.data(), n));
-    df.columns.push_back(i64(id));
+    DataFrame df = test_types::frame(
+        {"a", "w", "c", "id"}, i64(a), Series::strings(views, valid.data()),
+        Series::flat(dftracer::utils::dataframe::TypeId::Int32, c.data(), n),
+        i64(id));
     const dstd::Vector<std::uint8_t> desc{0, 1, 1};
     const DataFrame s = dftu_utils_test::ok(df.sort_by_multi(
         dftu_utils_test::span_of<dstd::String>({"a", "w", "c"}), desc));
@@ -1084,11 +1062,8 @@ TEST_CASE("float keys sort as one total order: NaN last, -0.0 equals 0.0") {
         g[z] = (i * 3) % 4;
         id[z] = i;
     }
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"f", "g", "id"});
-    df.columns.push_back(Series::flat_f64(f.data(), n));
-    df.columns.push_back(i64(g));
-    df.columns.push_back(i64(id));
+    DataFrame df = test_types::frame(
+        {"f", "g", "id"}, Series::flat_f64(f.data(), n), i64(g), i64(id));
     auto less = [&](double a, double b) {
         if (std::isnan(a) || std::isnan(b))
             return !std::isnan(a) && std::isnan(b);
@@ -1132,25 +1107,16 @@ TEST_CASE("float keys sort as one total order: NaN last, -0.0 equals 0.0") {
 }
 
 TEST_CASE("DataFrame sort_by_multi per-column direction") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"a", "b"});
-    df.columns.push_back(i64({2, 1, 2, 1}));
-    df.columns.push_back(i64({9, 8, 7, 6}));
+    DataFrame df =
+        test_types::frame({"a", "b"}, i64({2, 1, 2, 1}), i64({9, 8, 7, 6}));
 
     // [false, true]: a asc, b desc -> (1,8),(1,6),(2,9),(2,7).
     DataFrame mixed = dftu_utils_test::ok(
         df.sort_by_multi(dftu_utils_test::span_of<dstd::String>({"a", "b"}),
                          dstd::Vector<std::uint8_t>{0, 1}));
+    check_ab_rows(mixed, {{1, 8}, {1, 6}, {2, 9}, {2, 7}});
     const std::int64_t* a = mixed.column("a").data<std::int64_t>();
     const std::int64_t* b = mixed.column("b").data<std::int64_t>();
-    CHECK(a[0] == 1);
-    CHECK(b[0] == 8);
-    CHECK(a[1] == 1);
-    CHECK(b[1] == 6);
-    CHECK(a[2] == 2);
-    CHECK(b[2] == 9);
-    CHECK(a[3] == 2);
-    CHECK(b[3] == 7);
 
     // Distinct from [true, true] (both descending).
     DataFrame both = dftu_utils_test::ok(
@@ -1187,10 +1153,8 @@ TEST_CASE("DataFrame sort_by_multi per-column direction") {
 }
 
 TEST_CASE("DataFrame unique / is_duplicated / is_unique") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"k", "v"});
-    df.columns.push_back(i64({1, 2, 1, 3, 2}));
-    df.columns.push_back(i64({7, 8, 7, 9, 8}));
+    DataFrame df = test_types::frame({"k", "v"}, i64({1, 2, 1, 3, 2}),
+                                     i64({7, 8, 7, 9, 8}));
     // rows: (1,7) dup, (2,8) dup, (1,7) dup, (3,9) unique, (2,8) dup
     DataFrame u = dftu_utils_test::ok(df.drop_duplicates());
     REQUIRE(u.num_rows() == 3);  // (1,7),(2,8),(3,9) keep first
@@ -1198,23 +1162,17 @@ TEST_CASE("DataFrame unique / is_duplicated / is_unique") {
     CHECK(u.column("k").data<std::int64_t>()[2] == 3);
 
     Series dup = dftu_utils_test::ok(df.is_duplicated());
-    const std::uint8_t* db = dup.data<std::uint8_t>();
-    auto bit = [](const std::uint8_t* p, std::int64_t i) {
-        return (p[i >> 3] >> (i & 7)) & 1;
-    };
-    CHECK(bit(db, 0) == 1);
-    CHECK(bit(db, 3) == 0);  // (3,9) not duplicated
+    CHECK(bit(dup, 0) == 1);
+    CHECK(bit(dup, 3) == 0);  // (3,9) not duplicated
     Series uniq = dftu_utils_test::ok(df.is_unique());
-    const std::uint8_t* ub = uniq.data<std::uint8_t>();
-    CHECK(bit(ub, 3) == 1);
-    CHECK(bit(ub, 0) == 0);
+    CHECK(bit(uniq, 3) == 1);
+    CHECK(bit(uniq, 0) == 0);
 }
 
 TEST_CASE("DataFrame drop_nulls / fill_null / null_count") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"a", "b"});
-    df.columns.push_back(i64_nullable({1, 2, 3, 4}, {1, 0, 1, 1}));
-    df.columns.push_back(i64_nullable({5, 6, 7, 8}, {1, 1, 1, 0}));
+    DataFrame df =
+        test_types::frame({"a", "b"}, i64_nullable({1, 2, 3, 4}, {1, 0, 1, 1}),
+                          i64_nullable({5, 6, 7, 8}, {1, 1, 1, 0}));
 
     DataFrame nc = df.null_count();
     REQUIRE(nc.num_rows() == 1);
@@ -1235,9 +1193,8 @@ TEST_CASE("DataFrame drop_nulls / fill_null / null_count") {
 TEST_CASE("Ergonomic scalar API: no raw dftu_scalar at the call site") {
     // A bare literal 0 must resolve unambiguously against the dftu_scalar
     // overload.
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"a"});
-    df.columns.push_back(i64_nullable({1, 2, 3, 4}, {1, 0, 1, 1}));
+    DataFrame df =
+        test_types::frame({"a"}, i64_nullable({1, 2, 3, 4}, {1, 0, 1, 1}));
     DataFrame f = df.fill_null(0);
     CHECK(f.column("a").null_count() == 0);
     CHECK(f.column("a").data<std::int64_t>()[1] == 0);
@@ -1261,9 +1218,7 @@ TEST_CASE("Ergonomic scalar API: no raw dftu_scalar at the call site") {
 }
 
 TEST_CASE("DataFrame describe") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"x"});
-    df.columns.push_back(i64({2, 4, 6, 8}));
+    DataFrame df = test_types::frame({"x"}, i64({2, 4, 6, 8}));
     DataFrame d = df.describe();
     REQUIRE(d.num_rows() == 6);   // count,null_count,mean,std,min,max
     CHECK(d.num_columns() == 2);  // statistic + x
@@ -1321,11 +1276,8 @@ TEST_CASE("dftu_dataframe new frame ops via C ABI") {
 }
 
 TEST_CASE("DataFrame unpivot / melt wide -> long") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"id", "a", "b"});
-    df.columns.push_back(i64({1, 2}));
-    df.columns.push_back(i64({10, 20}));
-    df.columns.push_back(i64({30, 40}));
+    DataFrame df = test_types::frame({"id", "a", "b"}, i64({1, 2}),
+                                     i64({10, 20}), i64({30, 40}));
 
     DataFrame m = dftu_utils_test::ok(
         df.unpivot(dftu_utils_test::span_of<dstd::String>({"id"}),
@@ -1358,9 +1310,7 @@ TEST_CASE("DataFrame unpivot / melt wide -> long") {
 }
 
 TEST_CASE("DataFrame explode a List column") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"id", "vals"});
-    df.columns.push_back(i64({1, 2, 3}));
+    DataFrame df = test_types::frame({"id", "vals"}, i64({1, 2, 3}));
     // Lists: [10,20], [], [30]  (row 1 empty -> one null row)
     dstd::Vector<std::int32_t> offsets = {0, 2, 2, 3};
     Series child = i64({10, 20, 30});
@@ -1381,9 +1331,7 @@ TEST_CASE("DataFrame explode a List column") {
 }
 
 TEST_CASE("DataFrame to_dummies one-hot") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"id", "k"});
-    df.columns.push_back(i64({1, 2, 3, 4}));
+    DataFrame df = test_types::frame({"id", "k"}, i64({1, 2, 3, 4}));
     df.columns.push_back(i64({7, 8, 7, 9}));  // distinct sorted: 7,8,9
 
     DataFrame oh = dftu_utils_test::ok(df.to_dummies("k"));
@@ -1405,12 +1353,11 @@ TEST_CASE("DataFrame to_dummies one-hot") {
 }
 
 TEST_CASE("DataFrame pivot long->wide") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"idx", "col", "val"});
-    df.columns.push_back(i64({1, 1, 2, 1}));
-    df.columns.push_back(Series::strings(
-        dftu_utils_test::span_of<dstd::StringView>({"a", "b", "a", "a"})));
-    df.columns.push_back(i64({10, 20, 30, 40}));
+    DataFrame df = test_types::frame(
+        {"idx", "col", "val"}, i64({1, 1, 2, 1}),
+        Series::strings(
+            dftu_utils_test::span_of<dstd::StringView>({"a", "b", "a", "a"})),
+        i64({10, 20, 30, 40}));
     // (idx=1, col=a) collides across rows 0 (10) and 3 (40).
 
     SUBCASE("first keeps the earliest, null where a pair is absent") {
@@ -1446,10 +1393,8 @@ TEST_CASE("DataFrame pivot long->wide") {
 }
 
 TEST_CASE("DataFrame group_by_dynamic tumbling and sliding") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"t", "v"});
-    df.columns.push_back(i64({0, 1, 2, 3, 4, 5}));
-    df.columns.push_back(i64({10, 20, 30, 40, 50, 60}));
+    DataFrame df = test_types::frame({"t", "v"}, i64({0, 1, 2, 3, 4, 5}),
+                                     i64({10, 20, 30, 40, 50, 60}));
 
     SUBCASE("tumbling (period defaults to every)") {
         DataFrame g = dftu_utils_test::ok(df.group_by_dynamic(
@@ -1540,12 +1485,11 @@ TEST_CASE("dftu_dataframe reshaping ops via C ABI") {
 }
 
 TEST_CASE("DataFrame mask from a compiled query") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"cat", "dur"});
-    df.columns.push_back(
+    DataFrame df = test_types::frame(
+        {"cat", "dur"},
         Series::strings(dftu_utils_test::span_of<dstd::StringView>(
-            {"POSIX", "STDIO", "POSIX", "MPI", "POSIX"})));
-    df.columns.push_back(i64({10, 20, 30, 40, 50}));
+            {"POSIX", "STDIO", "POSIX", "MPI", "POSIX"})),
+        i64({10, 20, 30, 40, 50}));
 
     auto q = dftu_utils_test::ok(
         dftracer::utils::duql::Query::from_string("cat == \"POSIX\""));
@@ -1568,10 +1512,9 @@ TEST_CASE("DataFrame mask from a compiled query") {
 }
 
 TEST_CASE("DataFrame mask on a missing column selects no row") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"cat"});
-    df.columns.push_back(Series::strings(
-        dftu_utils_test::span_of<dstd::StringView>({"POSIX", "STDIO"})));
+    DataFrame df = test_types::frame(
+        {"cat"}, Series::strings(dftu_utils_test::span_of<dstd::StringView>(
+                     {"POSIX", "STDIO"})));
     Series m = dftu_utils_test::ok(df.mask(dftu_utils_test::ok(
         dftracer::utils::duql::Query::from_string("dur > 5"))));
     REQUIRE(m.length() == 2);
@@ -1580,10 +1523,9 @@ TEST_CASE("DataFrame mask on a missing column selects no row") {
 }
 
 TEST_CASE("DataFrame mask gives an error when a predicate cannot be lowered") {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"cat"});
-    df.columns.push_back(Series::strings(
-        dftu_utils_test::span_of<dstd::StringView>({"POSIX", "STDIO"})));
+    DataFrame df = test_types::frame(
+        {"cat"}, Series::strings(dftu_utils_test::span_of<dstd::StringView>(
+                     {"POSIX", "STDIO"})));
     auto q = dftu_utils_test::ok(
         dftracer::utils::duql::Query::from_string("any(cat) == \"P\""));
     const auto refused_mask = df.mask(q);
@@ -1595,38 +1537,32 @@ TEST_CASE("Bool column take / filter / reverse gather bits, not bytes") {
     // 12 rows so the gather crosses a byte boundary: bit i set iff i % 3 == 0.
     dstd::Vector<std::uint8_t> bits{0b01001001, 0b00000010};
     Series b = Series::flat(TypeId::Bool, bits.data(), 12);
-    auto bit_at = [](const Series& s, std::int64_t i) {
-        return ((s.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1) != 0;
-    };
 
     Series t = b.take(dftu_utils_test::span_of<std::int64_t>({9, 1, 6, 11}));
     REQUIRE(t.valid());
     REQUIRE(t.type() == TypeId::Bool);
     REQUIRE(t.length() == 4);
-    CHECK(bit_at(t, 0) == true);
-    CHECK(bit_at(t, 1) == false);
-    CHECK(bit_at(t, 2) == true);
-    CHECK(bit_at(t, 3) == false);
+    CHECK(bit(t, 0) == true);
+    CHECK(bit(t, 1) == false);
+    CHECK(bit(t, 2) == true);
+    CHECK(bit(t, 3) == false);
 
     Series r = b.reverse().materialize();
     REQUIRE(r.length() == 12);
     for (std::int64_t i = 0; i < 12; ++i)
-        CHECK(bit_at(r, i) == ((11 - i) % 3 == 0));
+        CHECK(bit(r, i) == ((11 - i) % 3 == 0));
 
     Series n = b.take(dftu_utils_test::span_of<std::int64_t>({-1, 3, -1}));
     REQUIRE(n.valid());
     CHECK(n.is_null(0));
     CHECK_FALSE(n.is_null(1));
-    CHECK(bit_at(n, 1) == true);
+    CHECK(bit(n, 1) == true);
     CHECK(n.is_null(2));
 }
 
 TEST_CASE("null_mask and valid_mask read the validity bitmap") {
     Series s = i64_nullable({1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
                             {1, 0, 1, 1, 0, 1, 1, 1, 0, 1});
-    auto bit_at = [](const Series& m, std::int64_t i) {
-        return ((m.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1) != 0;
-    };
     Series nulls = s.null_mask();
     Series valid = s.valid_mask();
     REQUIRE(nulls.valid());
@@ -1635,15 +1571,15 @@ TEST_CASE("null_mask and valid_mask read the validity bitmap") {
     CHECK(nulls.length() == 10);
     CHECK(nulls.null_count() == 0);
     for (std::int64_t i = 0; i < 10; ++i) {
-        CHECK(bit_at(nulls, i) == s.is_null(i));
-        CHECK(bit_at(valid, i) == !s.is_null(i));
+        CHECK(bit(nulls, i) == s.is_null(i));
+        CHECK(bit(valid, i) == !s.is_null(i));
     }
     Series dense = i64({1, 2, 3});
     Series no_nulls = dense.null_mask();
     Series all_valid = dense.valid_mask();
     for (std::int64_t i = 0; i < 3; ++i) {
-        CHECK_FALSE(bit_at(no_nulls, i));
-        CHECK(bit_at(all_valid, i));
+        CHECK_FALSE(bit(no_nulls, i));
+        CHECK(bit(all_valid, i));
     }
 }
 
@@ -1686,9 +1622,7 @@ TEST_CASE("concat keeps the bits at unaligned seams") {
             ok.push_back(next % 3 != 0);
             ++next;
         }
-        DataFrame d;
-        d.names = dstd::make_shared_strings({"x"});
-        d.columns.push_back(i64_nullable(pv, pok));
+        DataFrame d = test_types::frame({"x"}, i64_nullable(pv, pok));
         parts.push_back(std::move(d));
     }
     for (const DataFrame& d : parts) ptrs.push_back(&d);

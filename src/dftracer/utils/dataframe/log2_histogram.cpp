@@ -2,6 +2,7 @@
 #include <dftracer/utils/dataframe/log2_histogram.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <simdjson.h>
@@ -9,6 +10,33 @@
 #include <algorithm>
 
 namespace dftracer::utils::dataframe {
+
+namespace {
+
+std::uint64_t max_bin_count(dstd::Span<const std::uint64_t> bins) {
+    std::uint64_t max_count = 0;
+    for (const std::uint64_t c : bins)
+        if (c > max_count) max_count = c;
+    return max_count;
+}
+
+// A JSON array with one element per non-empty bin; `element(out, i)` writes it.
+template <class Element>
+dstd::String json_bins(dstd::Span<const std::uint64_t> bins, Element element) {
+    dstd::String ss;
+    ss += '[';
+    bool first = true;
+    for (std::size_t i = 0; i < bins.size(); ++i) {
+        if (bins[i] == 0) continue;
+        if (!first) ss += ',';
+        first = false;
+        element(ss, i);
+    }
+    ss += ']';
+    return ss;
+}
+
+}  // namespace
 
 std::size_t Log2Histogram::bin_index(std::uint64_t value) {
     // floor(log2(value)) + 1, and 0 for value 0.
@@ -104,11 +132,7 @@ dstd::String Log2Histogram::render_ascii(std::size_t max_width,
                                          dstd::StringView unit) const {
     if (total_count_ == 0) return "    (no data)\n";
 
-    // Find max count for scaling
-    std::uint64_t max_count = 0;
-    for (std::size_t i = 0; i < NUM_BINS; ++i) {
-        if (bins_[i] > max_count) max_count = bins_[i];
-    }
+    const std::uint64_t max_count = max_bin_count(bins_);
 
     dstd::String out;
     for (std::size_t i = 0; i < NUM_BINS; ++i) {
@@ -151,10 +175,7 @@ dstd::String Log2Histogram::render_blocks(std::size_t max_width,
         "\u2588"             // █
     };
 
-    std::uint64_t max_count = 0;
-    for (std::size_t i = 0; i < NUM_BINS; ++i) {
-        if (bins_[i] > max_count) max_count = bins_[i];
-    }
+    const std::uint64_t max_count = max_bin_count(bins_);
 
     dstd::String out;
     for (std::size_t i = 0; i < NUM_BINS; ++i) {
@@ -200,31 +221,17 @@ dstd::String Log2Histogram::render_blocks(std::size_t max_width,
 }
 
 dstd::String Log2Histogram::to_json() const {
-    dstd::String ss;
-    ss += '[';
-    bool first = true;
-    for (std::size_t i = 0; i < NUM_BINS; ++i) {
-        if (bins_[i] == 0) continue;
-        if (!first) ss += ',';
-        first = false;
+    return json_bins(bins_, [&](dstd::String& ss, std::size_t i) {
         ss += '[';
         ss += dstd::to_string(i);
         ss += ',';
         ss += dstd::to_string(bins_[i]);
         ss += ']';
-    }
-    ss += ']';
-    return ss;
+    });
 }
 
 dstd::String Log2Histogram::to_json_detailed() const {
-    dstd::String ss;
-    ss += '[';
-    bool first = true;
-    for (std::size_t i = 0; i < NUM_BINS; ++i) {
-        if (bins_[i] == 0) continue;
-        if (!first) ss += ',';
-        first = false;
+    return json_bins(bins_, [&](dstd::String& ss, std::size_t i) {
         ss += "{\"bin\":";
         ss += dstd::to_string(i);
         ss += ",\"lo\":";
@@ -239,9 +246,7 @@ dstd::String Log2Histogram::to_json_detailed() const {
         ss += ",\"count\":";
         ss += dstd::to_string(bins_[i]);
         ss += '}';
-    }
-    ss += ']';
-    return ss;
+    });
 }
 
 Log2Histogram Log2Histogram::from_json(dstd::StringView json) {

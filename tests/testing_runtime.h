@@ -7,6 +7,7 @@
 // pay for its headers.
 
 #include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/coro/run_loop.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
@@ -39,6 +40,15 @@ void run_coro(Fn&& fn, dftracer::utils::dstd::StringView tag = "test") {
     ok(rt.submit(dftracer::utils::coro::with_scope(std::forward<Fn>(fn)), tag)
            .wait());
     rt.shutdown();
+}
+
+/// Runs `fn` in a task scope as the task `name` on a private Runtime of the
+/// default width, blocks until it ends and ends the test when it failed.
+template <typename Fn>
+void block_on_scope(dftracer::utils::dstd::StringView name, Fn&& fn) {
+    dftracer::utils::Runtime rt;
+    ok(rt.block_on(dftracer::utils::coro::named(
+        name, dftracer::utils::coro::with_scope(std::forward<Fn>(fn)))));
 }
 
 /// Drives the task on the calling thread, as get() did before it used the

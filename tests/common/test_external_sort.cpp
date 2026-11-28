@@ -47,6 +47,15 @@ dstd::Vector<Rec> sorted_through(dstd::Span<const Rec> in, std::uint64_t budget,
     return out;
 }
 
+/// Checks that @p out holds the records of @p in in sorted order.
+void check_sorted_of(dstd::Span<const Rec> out, dstd::Span<const Rec> in) {
+    dstd::Vector<Rec> want(in.begin(), in.end());
+    std::sort(want.begin(), want.end(), Less{});
+    REQUIRE(out.size() == want.size());
+    for (std::size_t i = 0; i < out.size(); ++i)
+        CHECK(out[i].seq == want[i].seq);
+}
+
 }  // namespace
 
 TEST_CASE("input within the budget is sorted without a spill file") {
@@ -54,11 +63,7 @@ TEST_CASE("input within the budget is sorted without a spill file") {
     std::size_t runs = 99;
     auto out = sorted_through(in, 1 << 20, &runs);
     CHECK(runs == 0);
-    auto want = in;
-    std::sort(want.begin(), want.end(), Less{});
-    REQUIRE(out.size() == want.size());
-    for (std::size_t i = 0; i < out.size(); ++i)
-        CHECK(out[i].seq == want[i].seq);
+    check_sorted_of(out, in);
 }
 
 TEST_CASE("input above the budget spills runs and merges to the same order") {
@@ -113,9 +118,5 @@ TEST_CASE("runs added from several threads merge to the sorted order") {
     CHECK(s.runs() == 20);
     dstd::Vector<Rec> out;
     REQUIRE(s.drain([&](const Rec& r) { out.push_back(r); }).has_value());
-    auto want = in;
-    std::sort(want.begin(), want.end(), Less{});
-    REQUIRE(out.size() == want.size());
-    for (std::size_t i = 0; i < out.size(); ++i)
-        CHECK(out[i].seq == want[i].seq);
+    check_sorted_of(out, in);
 }

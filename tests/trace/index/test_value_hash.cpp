@@ -182,13 +182,15 @@ TEST_SUITE("bloom hash version") {
         bf.add_hashed(dstd::hash::value_hash_uint64(UINT64_TOP));
         bf.add("text");
 
-        CHECK(bf.possibly_contains_hashed(dstd::hash::value_hash_double(42.0)));
-        CHECK(bf.possibly_contains_hashed(dstd::hash::value_hash_int64(42)));
-        CHECK(bf.possibly_contains_hashed(dstd::hash::value_hash_double(42.5)));
-        CHECK(bf.possibly_contains_hashed(dstd::hash::value_hash_int64(0)));
-        CHECK(bf.possibly_contains_hashed(dstd::hash::value_hash_double(0.0)));
-        CHECK(bf.possibly_contains_hashed(
-            dstd::hash::value_hash_double(-std::nan(""))));
+        for (const double d : {42.0, 42.5, 0.0, -std::nan("")}) {
+            CAPTURE(d);
+            CHECK(
+                bf.possibly_contains_hashed(dstd::hash::value_hash_double(d)));
+        }
+        for (const std::int64_t i : {42, 0}) {
+            CAPTURE(i);
+            CHECK(bf.possibly_contains_hashed(dstd::hash::value_hash_int64(i)));
+        }
         CHECK(bf.possibly_contains_hashed(
             dstd::hash::value_hash_uint64(UINT64_TOP)));
         CHECK(bf.possibly_contains("text"));
@@ -399,88 +401,57 @@ TEST_SUITE("typed pruning") {
     }
 }
 
+namespace {
+
+// A copy of `ext` stored at an older format version is not current, and the
+// members copy beside it stays current.
+void check_older_copy_is_not_current(IndexExtension ext) {
+    dftu_utils_test::TestEnvironment env;
+    REQUIRE(env.is_valid());
+    const dstd::String root = env.dir() + "/.dftindex";
+    auto opened = trace::index::Index::open(root);
+    REQUIRE(opened.has_value());
+    const dstd::String path = "/traces/old.pfw.gz";
+    auto build = dftu_utils_test::register_test_file(*opened, path, 5);
+    dftu_utils_test::commit_test_build(build);
+
+    const std::uint32_t current = trace::index::store::layout::ext_version(ext);
+    REQUIRE(current >= 1);
+    auto store = dftracer::utils::store::Store::open(root + "/store");
+    REQUIRE(store.has_value());
+    dftracer::utils::store::NamespaceSpec spec;
+    const dstd::String name =
+        trace::index::store::store_layout::namespace_name(ext);
+    spec.name.assign(name.data(), name.size());
+    spec.format_version = current - 1;
+    auto ns = store->ns(spec);
+    REQUIRE(ns.has_value());
+    auto batch =
+        store->batch(*ns, dftracer::utils::store::ScopeKey::file(path));
+    batch.put(dstd::ByteView("\x02\x00", 2), dstd::ByteView());
+    auto committed = dftracer::utils::default_runtime()
+                         .submit(store->commit(std::move(batch)))
+                         .get();
+    REQUIRE(committed.has_value());
+
+    const auto snapshot = dftu_utils_test::index_take(opened->snapshot());
+    const auto file = snapshot.file(path);
+    REQUIRE(file.has_value());
+    CHECK_FALSE(trace::index::extension_current(snapshot, *file, ext));
+    CHECK(snapshot.extension(*file, ext, 0) !=
+          trace::index::Freshness::Current);
+    CHECK(trace::index::extension_current(snapshot, *file,
+                                          IndexExtension::Members));
+}
+
+}  // namespace
+
 TEST_SUITE("old index") {
     TEST_CASE("a bloom copy at an older format version is not current") {
-        dftu_utils_test::TestEnvironment env;
-        REQUIRE(env.is_valid());
-        const dstd::String root = env.dir() + "/.dftindex";
-        auto opened = trace::index::Index::open(root);
-        REQUIRE(opened.has_value());
-        const dstd::String path = "/traces/old.pfw.gz";
-        auto build = dftu_utils_test::register_test_file(*opened, path, 5);
-        dftu_utils_test::commit_test_build(build);
-
-        const std::uint32_t current =
-            trace::index::store::layout::ext_version(IndexExtension::Bloom);
-        REQUIRE(current >= 1);
-        auto store = dftracer::utils::store::Store::open(root + "/store");
-        REQUIRE(store.has_value());
-        dftracer::utils::store::NamespaceSpec spec;
-        const dstd::String name =
-            trace::index::store::store_layout::namespace_name(
-                IndexExtension::Bloom);
-        spec.name.assign(name.data(), name.size());
-        spec.format_version = current - 1;
-        auto ns = store->ns(spec);
-        REQUIRE(ns.has_value());
-        auto batch =
-            store->batch(*ns, dftracer::utils::store::ScopeKey::file(path));
-        batch.put(dstd::ByteView("\x02\x00", 2), dstd::ByteView());
-        auto committed = dftracer::utils::default_runtime()
-                             .submit(store->commit(std::move(batch)))
-                             .get();
-        REQUIRE(committed.has_value());
-
-        const auto snapshot = dftu_utils_test::index_take(opened->snapshot());
-        const auto file = snapshot.file(path);
-        REQUIRE(file.has_value());
-        CHECK_FALSE(trace::index::extension_current(snapshot, *file,
-                                                    IndexExtension::Bloom));
-        CHECK(snapshot.extension(*file, IndexExtension::Bloom, 0) !=
-              trace::index::Freshness::Current);
-        CHECK(trace::index::extension_current(snapshot, *file,
-                                              IndexExtension::Members));
+        check_older_copy_is_not_current(IndexExtension::Bloom);
     }
 
     TEST_CASE("a zonemap copy at an older format version is not current") {
-        dftu_utils_test::TestEnvironment env;
-        REQUIRE(env.is_valid());
-        const dstd::String root = env.dir() + "/.dftindex";
-        auto opened = trace::index::Index::open(root);
-        REQUIRE(opened.has_value());
-        const dstd::String path = "/traces/old.pfw.gz";
-        auto build = dftu_utils_test::register_test_file(*opened, path, 5);
-        dftu_utils_test::commit_test_build(build);
-
-        const std::uint32_t current =
-            trace::index::store::layout::ext_version(IndexExtension::Zonemap);
-        REQUIRE(current >= 1);
-        auto store = dftracer::utils::store::Store::open(root + "/store");
-        REQUIRE(store.has_value());
-        dftracer::utils::store::NamespaceSpec spec;
-        const dstd::String name =
-            trace::index::store::store_layout::namespace_name(
-                IndexExtension::Zonemap);
-        spec.name.assign(name.data(), name.size());
-        spec.format_version = current - 1;
-        auto ns = store->ns(spec);
-        REQUIRE(ns.has_value());
-        auto batch =
-            store->batch(*ns, dftracer::utils::store::ScopeKey::file(path));
-        batch.put(dstd::ByteView("\x02\x00", 2), dstd::ByteView());
-        auto committed = dftracer::utils::default_runtime()
-                             .submit(store->commit(std::move(batch)))
-                             .get();
-        REQUIRE(committed.has_value());
-
-        const auto snapshot = dftu_utils_test::index_take(opened->snapshot());
-        const auto file = snapshot.file(path);
-        REQUIRE(file.has_value());
-        CHECK_FALSE(trace::index::extension_current(snapshot, *file,
-                                                    IndexExtension::Zonemap));
-        CHECK(snapshot.extension(*file, IndexExtension::Zonemap, 0) !=
-              trace::index::Freshness::Current);
-        CHECK(trace::index::extension_current(snapshot, *file,
-                                              IndexExtension::Members));
+        check_older_copy_is_not_current(IndexExtension::Zonemap);
     }
 }

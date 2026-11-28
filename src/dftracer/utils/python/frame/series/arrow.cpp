@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/python/core/arrow_helpers.h>
 #include <dftracer/utils/python/frame/series_detail.h>
 #include <nanoarrow/nanoarrow.h>
 
@@ -14,60 +15,10 @@
 
 namespace dftracer::utils::python::frame::series_detail {
 
-namespace {
-
-void schema_capsule_destructor(PyObject* cap) {
-    auto* s =
-        static_cast<ArrowSchema*>(PyCapsule_GetPointer(cap, "arrow_schema"));
-    if (s) {
-        if (s->release) s->release(s);
-        dftracer::utils::dstd::UniquePtr<ArrowSchema>(s).reset();
-    }
-}
-void array_capsule_destructor(PyObject* cap) {
-    auto* a =
-        static_cast<ArrowArray*>(PyCapsule_GetPointer(cap, "arrow_array"));
-    if (a) {
-        if (a->release) a->release(a);
-        dftracer::utils::dstd::UniquePtr<ArrowArray>(a).reset();
-    }
-}
-
-}  // namespace
-
 PyObject* Series_arrow_c_array(PyObject* self, PyObject* /*args*/) {
     Series* a = as_native<Series>(self);
     if (!a) return nullptr;
-    dftracer::utils::dstd::UniquePtr<ArrowSchema> schema;
-    dftracer::utils::dstd::UniquePtr<ArrowArray> array;
-    schema = dftracer::utils::dstd::make_unique<ArrowSchema>();
-    array = dftracer::utils::dstd::make_unique<ArrowArray>();
-    auto batch = arrow::to_arrow(*a);
-    if (!batch) {
-        dftracer::utils::python::core::set_py_error(batch.error());
-        return nullptr;
-    }
-    batch->release_into(schema.get(), array.get());
-    PyObject* scap =
-        PyCapsule_New(schema.get(), "arrow_schema", schema_capsule_destructor);
-    if (!scap) {
-        if (schema->release) schema->release(schema.get());
-        if (array->release) array->release(array.get());
-        return nullptr;
-    }
-    schema.release();
-    PyObject* acap =
-        PyCapsule_New(array.get(), "arrow_array", array_capsule_destructor);
-    if (!acap) {
-        Py_DECREF(scap);  // releases + frees the schema
-        if (array->release) array->release(array.get());
-        return nullptr;
-    }
-    array.release();
-    PyObject* result = PyTuple_Pack(2, scap, acap);
-    Py_DECREF(scap);
-    Py_DECREF(acap);
-    return result;
+    return core::array_capsules(arrow::to_arrow(*a));
 }
 
 // Import one Arrow array (any object with __arrow_c_array__) into a
@@ -111,17 +62,8 @@ namespace {
 
 // A ChunkedArray has only __arrow_c_stream__: each batch becomes a chunk.
 Series import_arrow_stream(PyObject* obj) {
-    PyObject* cap = PyObject_CallMethod(obj, "__arrow_c_stream__", nullptr);
-    if (!cap) return Series{};
-    auto* stream = static_cast<ArrowArrayStream*>(
-        PyCapsule_GetPointer(cap, "arrow_array_stream"));
-    if (!stream) {
-        Py_DECREF(cap);
-        return Series{};
-    }
-    auto moved = dftracer::utils::dstd::make_unique<ArrowArrayStream>(*stream);
-    stream->release = nullptr;
-    Py_DECREF(cap);
+    auto moved = core::take_arrow_stream(obj);
+    if (!moved) return Series{};
     auto imported = arrow::series_from_arrow_stream(moved.get());
     if (!imported) {
         core::set_py_error(imported.error());
@@ -156,52 +98,27 @@ bool numpy_format_type(const char* fmt, Py_ssize_t itemsize, TypeId* out) {
         ++fmt;
     }
     if (fmt[0] == '\0' || fmt[1] != '\0') return false;  // one type code only
-    switch (fmt[0]) {
-        case 'b':
-            *out = TypeId::Int8;
-            return itemsize == 1;
-        case 'B':
-            *out = TypeId::Uint8;
-            return itemsize == 1;
-        case 'h':
-            *out = TypeId::Int16;
-            return itemsize == 2;
-        case 'H':
-            *out = TypeId::Uint16;
-            return itemsize == 2;
-        case 'i':
-            *out = TypeId::Int32;
-            return itemsize == 4;
-        case 'I':
-            *out = TypeId::Uint32;
-            return itemsize == 4;
-        case 'l':
-            *out = itemsize == 8 ? TypeId::Int64 : TypeId::Int32;
-            return itemsize == 8 || itemsize == 4;
-        case 'L':
-            *out = itemsize == 8 ? TypeId::Uint64 : TypeId::Uint32;
-            return itemsize == 8 || itemsize == 4;
-        case 'q':
-            *out = TypeId::Int64;
-            return itemsize == 8;
-        case 'Q':
-            *out = TypeId::Uint64;
-            return itemsize == 8;
-        case 'f':
-            *out = TypeId::Float32;
-            return itemsize == 4;
-        case 'd':
-            *out = TypeId::Float64;
-            return itemsize == 8;
-        case 'e':
-            *out = TypeId::Float16;
-            return itemsize == 2;
-        case '?':
-            *out = TypeId::Bool;
-            return itemsize == 1;
-        default:
-            return false;
+    struct Code {
+        char format;
+        Py_ssize_t size;
+        TypeId type;
+    };
+    static constexpr Code CODES[] = {
+        {'b', 1, TypeId::Int8},    {'B', 1, TypeId::Uint8},
+        {'h', 2, TypeId::Int16},   {'H', 2, TypeId::Uint16},
+        {'i', 4, TypeId::Int32},   {'I', 4, TypeId::Uint32},
+        {'l', 8, TypeId::Int64},   {'l', 4, TypeId::Int32},
+        {'L', 8, TypeId::Uint64},  {'L', 4, TypeId::Uint32},
+        {'q', 8, TypeId::Int64},   {'Q', 8, TypeId::Uint64},
+        {'f', 4, TypeId::Float32}, {'d', 8, TypeId::Float64},
+        {'e', 2, TypeId::Float16}, {'?', 1, TypeId::Bool}};
+    for (const Code& code : CODES) {
+        if (code.format == fmt[0] && code.size == itemsize) {
+            *out = code.type;
+            return true;
+        }
     }
+    return false;
 }
 
 // What a borrowed numpy column owns: the Py_buffer that keeps the data alive,

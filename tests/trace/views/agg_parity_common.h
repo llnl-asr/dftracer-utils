@@ -104,25 +104,69 @@ inline dftracer::utils::dstd::Vector<HistBin> hist_bins(
     return out;
 }
 
-// The engine collect path (run_collect_via_engine + post-ops), the production
-// aggregation path every aggregating View collect takes.
-inline dftracer::utils::dataframe::DataFrame engine_collect(
+// The engine collect path and the GroupMap oracle over the same built plan.
+inline dftracer::utils::dataframe::DataFrame collect_engine_plan(
     const dftracer::utils::trace::views::detail::scan::ScanPlan& v) {
-    // One pool for the whole binary: these cases each drive a collect, and a
-    // fresh pool per call dominates the run under valgrind.
+    // One pool for the whole binary: a fresh one per collect dominates the
+    // run under Valgrind.
     static dftracer::utils::Runtime rt;
     dftracer::utils::dataframe::DataFrame result;
     dftu_utils_test::ok(rt.block_on(dftracer::utils::coro::named(
-        "engine-collect", dftracer::utils::coro::with_scope(
-                              [&](dftracer::utils::coro::Scope&)
-                                  -> dftracer::utils::coro::CoroTask<void> {
-                                  result = dftu_utils_test::ok(
-                                      co_await dftracer::utils::trace::views::
-                                          detail::run_collect_via_engine(*v));
-                              }))));
+        "agg-engine", dftracer::utils::coro::with_scope(
+                          [&](dftracer::utils::coro::Scope&)
+                              -> dftracer::utils::coro::CoroTask<void> {
+                              result = dftu_utils_test::ok(
+                                  co_await dftracer::utils::trace::views::
+                                      detail::run_collect_via_engine(*v));
+                          }))));
     return dftu_utils_test::ok(
         dftracer::utils::trace::views::detail::apply_agg_post_ops(
             std::move(result), *v));
+}
+inline void check_hist_bins(dftracer::utils::dstd::Span<const HistBin> a,
+                            dftracer::utils::dstd::Span<const HistBin> b) {
+    REQUIRE(a.size() == b.size());
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        CHECK(a[i].lower == doctest::Approx(b[i].lower));
+        CHECK(a[i].upper == doctest::Approx(b[i].upper));
+        CHECK(a[i].count == b[i].count);
+    }
+}
+
+// The hist bins of column `name` at row `ra` of `a` equal those at row `rb` of
+// `b`.
+inline void check_hist_cell(const dftracer::utils::dataframe::DataFrame& a,
+                            std::int64_t ra,
+                            const dftracer::utils::dataframe::DataFrame& b,
+                            std::int64_t rb,
+                            dftracer::utils::dstd::StringView name) {
+    check_hist_bins(hist_bins(a, ra, name), hist_bins(b, rb, name));
+}
+
+// One cell of `name` equal across two frames, a null string included.
+inline void check_same_cell(const dftracer::utils::dataframe::DataFrame& a,
+                            std::int64_t ra,
+                            const dftracer::utils::dataframe::DataFrame& b,
+                            std::int64_t rb,
+                            dftracer::utils::dstd::StringView name) {
+    const auto c = static_cast<std::size_t>(test_view_common::bcol(a, name));
+    if (a.columns[c].type() == dftracer::utils::dataframe::TypeId::String) {
+        CHECK(a.columns[c].is_null(ra) == b.columns[c].is_null(rb));
+        CHECK(test_view_common::bstr(a, ra, name) ==
+              test_view_common::bstr(b, rb, name));
+    } else
+        CHECK(test_view_common::bnum(a, ra, name) ==
+              doctest::Approx(test_view_common::bnum(b, rb, name)));
+}
+
+inline void check_same_shape(const dftracer::utils::dataframe::DataFrame& a,
+                             const dftracer::utils::dataframe::DataFrame& b) {
+    REQUIRE(a.names.size() == b.names.size());
+    for (std::size_t i = 0; i < a.names.size(); ++i) {
+        CHECK(a.names[i] == b.names[i]);
+        CHECK(a.columns[i].type() == b.columns[i].type());
+    }
+    REQUIRE(a.num_rows() == b.num_rows());
 }
 
 // Two aggregation frames equal, pairing rows by their composite key text so a
@@ -131,12 +175,7 @@ inline void frames_equal(
     const dftracer::utils::dataframe::DataFrame& a,
     const dftracer::utils::dataframe::DataFrame& b,
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> keys) {
-    REQUIRE(a.names.size() == b.names.size());
-    for (std::size_t i = 0; i < a.names.size(); ++i) {
-        CHECK(a.names[i] == b.names[i]);
-        CHECK(a.columns[i].type() == b.columns[i].type());
-    }
-    REQUIRE(a.num_rows() == b.num_rows());
+    check_same_shape(a, b);
     auto keyed = [&](const dftracer::utils::dataframe::DataFrame& df) {
         dftracer::utils::dstd::Vector<dftracer::utils::dstd::Pair<
             dftracer::utils::dstd::String, std::int64_t>>
@@ -153,20 +192,36 @@ inline void frames_equal(
     const auto ar = keyed(a);
     const auto br = keyed(b);
     for (std::size_t i = 0; i < ar.size(); ++i)
-        for (const auto& name : a.names) {
-            const auto c =
-                static_cast<std::size_t>(test_view_common::bcol(a, name));
-            if (a.columns[c].type() ==
-                dftracer::utils::dataframe::TypeId::String) {
-                CHECK(a.columns[c].is_null(ar[i].second) ==
-                      b.columns[c].is_null(br[i].second));
-                CHECK(test_view_common::bstr(a, ar[i].second, name) ==
-                      test_view_common::bstr(b, br[i].second, name));
-            } else
-                CHECK(test_view_common::bnum(a, ar[i].second, name) ==
-                      doctest::Approx(
-                          test_view_common::bnum(b, br[i].second, name)));
+        for (const auto& name : a.names)
+            check_same_cell(a, ar[i].second, b, br[i].second, name);
+}
+
+// `gz` over `preamble` and `count` events that cycle `names`, `cats` and
+// `pids`, each ending in `args`, 100 apart from ts 1000, with a duration of 5 +
+// i % dur_mod.
+inline void write_cycling_trace(
+    dftracer::utils::dstd::CStringView pfw,
+    dftracer::utils::dstd::CStringView gz,
+    dftracer::utils::dstd::StringView preamble,
+    dftracer::utils::dstd::Span<const char* const> names,
+    dftracer::utils::dstd::Span<const char* const> cats,
+    dftracer::utils::dstd::Span<const int> pids, int count, int dur_mod,
+    dftracer::utils::dstd::StringView args) {
+    {
+        dftu_utils_test::FileOut ofs(pfw);
+        ofs << preamble;
+        int ts = 1000;
+        for (int i = 0; i < count; ++i) {
+            ofs << R"({"ph":1,"name":")" << names[i % names.size()]
+                << R"(","cat":")" << cats[i % cats.size()] << R"(","pid":)"
+                << pids[i % pids.size()] << R"(,"tid":10,"ts":)" << ts
+                << R"(,"dur":)" << (5 + (i % dur_mod)) << R"(,"args":)" << args
+                << "}\n";
+            ts += 100;
         }
+    }
+    dftu_utils_test::compress_file_to_gzip(pfw, gz);
+    dftracer::utils::dstd::fs::remove(pfw).discard();
 }
 
 // The agg-engine parity trace, written once per directory.
@@ -196,25 +251,20 @@ inline dftracer::utils::dstd::String write_agg_engine_trace(
     return gz;
 }
 
-// The engine collect path and the GroupMap oracle over the same built plan.
-inline dftracer::utils::dataframe::DataFrame collect_engine_plan(
-    const dftracer::utils::trace::views::detail::scan::ScanPlan& v) {
-    // One pool for the whole binary: a fresh one per collect dominates the
-    // run under Valgrind.
-    static dftracer::utils::Runtime rt;
-    dftracer::utils::dataframe::DataFrame result;
-    dftu_utils_test::ok(rt.block_on(dftracer::utils::coro::named(
-        "agg-engine", dftracer::utils::coro::with_scope(
-                          [&](dftracer::utils::coro::Scope&)
-                              -> dftracer::utils::coro::CoroTask<void> {
-                              result = dftu_utils_test::ok(
-                                  co_await dftracer::utils::trace::views::
-                                      detail::run_collect_via_engine(*v));
-                          }))));
-    return dftu_utils_test::ok(
-        dftracer::utils::trace::views::detail::apply_agg_post_ops(
-            std::move(result), *v));
+// The plan over `gz`, with a memory budget when `mem_budget` is not 0.
+inline dftracer::utils::trace::views::detail::scan::ScanPlan budgeted_plan(
+    dftracer::utils::dstd::StringView gz, dftracer::utils::dstd::StringView idx,
+    std::uint64_t mem_budget) {
+    dftracer::utils::trace::views::detail::scan::ScanPlan v =
+        dftracer::utils::trace::views::detail::scan::from_file(
+            dftracer::utils::dstd::String(gz),
+            dftracer::utils::dstd::String(idx));
+    if (mem_budget)
+        v = dftracer::utils::trace::views::detail::scan::memory_budget(
+            v, mem_budget);
+    return v;
 }
+
 inline dftracer::utils::dataframe::DataFrame collect_groupmap_plan(
     const dftracer::utils::trace::views::detail::scan::ScanPlan& v) {
     return gmoracle::groupmap_oracle(v);
@@ -227,37 +277,16 @@ inline void check_match(const dftracer::utils::dataframe::DataFrame& a0,
         a0.sort_by(dftracer::utils::dstd::String(key), false));
     dftracer::utils::dataframe::DataFrame b = dftu_utils_test::ok(
         b0.sort_by(dftracer::utils::dstd::String(key), false));
-    REQUIRE(a.names.size() == b.names.size());
-    for (std::size_t i = 0; i < a.names.size(); ++i) {
-        CHECK(a.names[i] == b.names[i]);
-        CHECK(a.columns[i].type() == b.columns[i].type());
-    }
-    REQUIRE(a.num_rows() == b.num_rows());
+    check_same_shape(a, b);
     for (std::int64_t r = 0; r < a.num_rows(); ++r)
-        for (const auto& name : a.names) {
-            const auto c =
-                static_cast<std::size_t>(test_view_common::bcol(a, name));
-            if (a.columns[c].type() ==
-                dftracer::utils::dataframe::TypeId::String) {
-                CHECK(a.columns[c].is_null(r) == b.columns[c].is_null(r));
-                CHECK(test_view_common::bstr(a, r, name) ==
-                      test_view_common::bstr(b, r, name));
-            } else
-                CHECK(test_view_common::bnum(a, r, name) ==
-                      doctest::Approx(test_view_common::bnum(b, r, name)));
-        }
+        for (const auto& name : a.names) check_same_cell(a, r, b, r, name);
 }
 
 inline void check_match_multi(
     const dftracer::utils::dataframe::DataFrame& a0,
     const dftracer::utils::dataframe::DataFrame& b0,
     dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> keys) {
-    REQUIRE(a0.names.size() == b0.names.size());
-    for (std::size_t i = 0; i < a0.names.size(); ++i) {
-        CHECK(a0.names[i] == b0.names[i]);
-        CHECK(a0.columns[i].type() == b0.columns[i].type());
-    }
-    REQUIRE(a0.num_rows() == b0.num_rows());
+    check_same_shape(a0, b0);
     auto sort_key = [&](const dftracer::utils::dataframe::DataFrame& df,
                         std::int64_t r) {
         dftracer::utils::dstd::String s;
@@ -277,20 +306,37 @@ inline void check_match_multi(
     std::sort(ar.begin(), ar.end());
     std::sort(br.begin(), br.end());
     for (std::size_t i = 0; i < ar.size(); ++i)
-        for (const auto& name : a0.names) {
-            const auto c =
-                static_cast<std::size_t>(test_view_common::bcol(a0, name));
-            if (a0.columns[c].type() ==
-                dftracer::utils::dataframe::TypeId::String) {
-                CHECK(a0.columns[c].is_null(ar[i].second) ==
-                      b0.columns[c].is_null(br[i].second));
-                CHECK(test_view_common::bstr(a0, ar[i].second, name) ==
-                      test_view_common::bstr(b0, br[i].second, name));
-            } else
-                CHECK(test_view_common::bnum(a0, ar[i].second, name) ==
-                      doctest::Approx(
-                          test_view_common::bnum(b0, br[i].second, name)));
-        }
+        for (const auto& name : a0.names)
+            check_same_cell(a0, ar[i].second, b0, br[i].second, name);
+}
+
+inline dftracer::utils::dstd::Vector<dftracer::utils::trace::views::AggSpec>
+standard_agg_specs() {
+    return {
+        {dftracer::utils::trace::views::AggOp::Count, "", "n"},
+        {dftracer::utils::trace::views::AggOp::Sum, "dur", "sum_dur"},
+        {dftracer::utils::trace::views::AggOp::Mean, "dur", "mean_dur"},
+        {dftracer::utils::trace::views::AggOp::Min, "dur", "min_dur"},
+        {dftracer::utils::trace::views::AggOp::Max, "dur", "max_dur"},
+        {dftracer::utils::trace::views::AggOp::Var, "dur", "var_dur"},
+        {dftracer::utils::trace::views::AggOp::Std, "dur", "std_dur"},
+        {dftracer::utils::trace::views::AggOp::Pct, "dur", "p90_dur", "", 0.9},
+        {dftracer::utils::trace::views::AggOp::ArgMax, "name", "top_name",
+         "dur"},
+        {dftracer::utils::trace::views::AggOp::SetUnion, "cat", "cats"},
+    };
+}
+
+// standard_agg_specs() without the aggregates the multi-file path leaves out.
+inline dftracer::utils::dstd::Vector<dftracer::utils::trace::views::AggSpec>
+multi_agg_specs() {
+    using dftracer::utils::trace::views::AggOp;
+    dftracer::utils::dstd::Vector<dftracer::utils::trace::views::AggSpec> specs;
+    for (auto& spec : standard_agg_specs())
+        if (spec.op != AggOp::Min && spec.op != AggOp::Max &&
+            spec.op != AggOp::Std && spec.op != AggOp::SetUnion)
+            specs.push_back(std::move(spec));
+    return specs;
 }
 
 inline void run_both_file(dftracer::utils::dstd::CStringView file,
@@ -300,28 +346,10 @@ inline void run_both_file(dftracer::utils::dstd::CStringView file,
                           std::uint64_t mem_budget) {
     auto build = [&] {
         dftracer::utils::trace::views::detail::scan::ScanPlan v =
-            dftracer::utils::trace::views::detail::scan::from_file(
-                dftracer::utils::dstd::String(file),
-                dftracer::utils::dstd::String(file_idx));
-        if (mem_budget)
-            v = dftracer::utils::trace::views::detail::scan::memory_budget(
-                v, mem_budget);
+            budgeted_plan(file, file_idx, mem_budget);
         return dftracer::utils::trace::views::detail::scan::agg(
             dftracer::utils::trace::views::detail::scan::group_by(v, {gk}),
-            {
-                {dftracer::utils::trace::views::AggOp::Count, "", "n"},
-                {dftracer::utils::trace::views::AggOp::Sum, "dur", "sum_dur"},
-                {dftracer::utils::trace::views::AggOp::Mean, "dur", "mean_dur"},
-                {dftracer::utils::trace::views::AggOp::Min, "dur", "min_dur"},
-                {dftracer::utils::trace::views::AggOp::Max, "dur", "max_dur"},
-                {dftracer::utils::trace::views::AggOp::Var, "dur", "var_dur"},
-                {dftracer::utils::trace::views::AggOp::Std, "dur", "std_dur"},
-                {dftracer::utils::trace::views::AggOp::Pct, "dur", "p90_dur",
-                 "", 0.9},
-                {dftracer::utils::trace::views::AggOp::ArgMax, "name",
-                 "top_name", "dur"},
-                {dftracer::utils::trace::views::AggOp::SetUnion, "cat", "cats"},
-            });
+            standard_agg_specs());
     };
     dftracer::utils::dataframe::DataFrame legacy =
         collect_groupmap_plan(build());
@@ -343,16 +371,7 @@ inline void run_both_multi(
                 v, mem_budget);
         return dftracer::utils::trace::views::detail::scan::agg(
             dftracer::utils::trace::views::detail::scan::group_by(v, gks),
-            {
-                {dftracer::utils::trace::views::AggOp::Count, "", "n"},
-                {dftracer::utils::trace::views::AggOp::Sum, "dur", "sum_dur"},
-                {dftracer::utils::trace::views::AggOp::Mean, "dur", "mean_dur"},
-                {dftracer::utils::trace::views::AggOp::Var, "dur", "var_dur"},
-                {dftracer::utils::trace::views::AggOp::Pct, "dur", "p90_dur",
-                 "", 0.9},
-                {dftracer::utils::trace::views::AggOp::ArgMax, "name",
-                 "top_name", "dur"},
-            });
+            multi_agg_specs());
     };
     dftracer::utils::dataframe::DataFrame legacy =
         collect_groupmap_plan(build());

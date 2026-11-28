@@ -31,6 +31,11 @@ struct Counts {
     std::atomic<std::size_t> off_worker{0};
 };
 
+template <std::atomic<std::size_t> Counts::* Member>
+void count(void* user, const void*) {
+    ++(static_cast<Counts*>(user)->*Member);
+}
+
 coro::CoroutineHooks counting_hooks(Counts& counts) {
     coro::CoroutineHooks hooks;
     hooks.user = &counts;
@@ -42,18 +47,10 @@ coro::CoroutineHooks counting_hooks(Counts& counts) {
         ++c->resume;
         if (coro::current_worker_index() < 0) ++c->off_worker;
     };
-    hooks.suspend = [](void* user, const void*) {
-        ++static_cast<Counts*>(user)->suspend;
-    };
-    hooks.finish = [](void* user, const void*) {
-        ++static_cast<Counts*>(user)->finish;
-    };
-    hooks.await_begin = [](void* user, const void*) {
-        ++static_cast<Counts*>(user)->await_begin;
-    };
-    hooks.await_end = [](void* user, const void*) {
-        ++static_cast<Counts*>(user)->await_end;
-    };
+    hooks.suspend = &count<&Counts::suspend>;
+    hooks.finish = &count<&Counts::finish>;
+    hooks.await_begin = &count<&Counts::await_begin>;
+    hooks.await_end = &count<&Counts::await_end>;
     return hooks;
 }
 
@@ -69,6 +66,19 @@ coro::CoroTask<void> await_inline(std::atomic<int>& sum) {
     sum.fetch_add(value);
 }
 
+coro::CoroTask<void> spawn_yielders(coro::Scope& scope, std::size_t children) {
+    for (std::size_t i = 0; i < children; ++i) scope.spawn(yield_twice());
+    co_return;
+}
+
+/// Runs @p children tasks that each yield twice, in one scope on @p rt.
+void run_yielders(Runtime& rt, std::size_t children) {
+    dftu_utils_test::ok(
+        rt.block_on(coro::with_scope([children](coro::Scope& scope) {
+            return spawn_yielders(scope, children);
+        })));
+}
+
 }  // namespace
 
 TEST_SUITE("CoroutineHooks") {
@@ -79,13 +89,7 @@ TEST_SUITE("CoroutineHooks") {
         {
             Runtime rt(2);
             constexpr std::size_t CHILDREN = 16;
-            dftu_utils_test::ok(rt.block_on(coro::with_scope(
-                [](coro::Scope& scope) -> coro::CoroTask<void> {
-                    for (std::size_t i = 0; i < CHILDREN; ++i) {
-                        scope.spawn(yield_twice());
-                    }
-                    co_return;
-                })));
+            run_yielders(rt, CHILDREN);
             rt.shutdown();
             coro::set_coroutine_hooks(nullptr);
             CHECK(counts.resume.load() == counts.suspend.load());
@@ -136,13 +140,7 @@ TEST_SUITE("CoroutineHooks") {
         {
             Runtime rt(4);
             constexpr std::size_t CHILDREN = 200;
-            dftu_utils_test::ok(rt.block_on(coro::with_scope(
-                [](coro::Scope& scope) -> coro::CoroTask<void> {
-                    for (std::size_t i = 0; i < CHILDREN; ++i) {
-                        scope.spawn(yield_twice());
-                    }
-                    co_return;
-                })));
+            run_yielders(rt, CHILDREN);
             rt.shutdown();
         }
         log.stop();

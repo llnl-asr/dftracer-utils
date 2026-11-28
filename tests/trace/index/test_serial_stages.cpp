@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/trace_index_helpers.h>
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +36,7 @@
 #include <utility>
 
 using namespace dftracer::utils;
+using trace_index_helpers::write_small_trace;
 
 namespace {
 
@@ -47,20 +49,6 @@ constexpr std::size_t VIEW_WORKERS = 4;
 void write_sized_file(dstd::CStringView path, std::size_t bytes) {
     dstd::fs::write_file(dstd::PathView(path), dstd::String(bytes, 'x'))
         .discard();
-}
-
-dstd::String write_small_trace(dstd::CStringView dir, int n) {
-    dstd::String out;
-    out += "[\n";
-    for (int i = 0; i < 40; ++i) {
-        dstd::fmt_append<
-            "{\"id\":{},\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,\"tid\":"
-            "1,\"ph\":1,\"ts\":{},\"dur\":3,\"args\":{\"fname\":\"/data/"
-            "f{}\"}}\n">(out, i, 1000 + i * 10, n);
-    }
-    out += "]\n";
-    return dftu_utils_test::write_gz_trace(
-        dstd::String(dir) + dstd::fmt<"/t{:04}.pfw.gz">(n), out);
 }
 
 runtime::fs::FindOptions input_options(bool with_stat) {

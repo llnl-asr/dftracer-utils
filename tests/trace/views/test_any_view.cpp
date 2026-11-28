@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/cstring_view.h>
-#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/to_chars.h>
-#include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
@@ -17,6 +13,7 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::trace::internal;
 using namespace dftracer::utils::trace::views;
 using namespace dftu_utils_test;
+using namespace test_view_common;
 
 namespace {
 
@@ -48,12 +45,6 @@ dstd::String write_tagged(TestEnvironment& env, std::size_t path_budget) {
                                 {dstd::String(dstd::StringView(gz))}, o))
             .build());
     return gz;
-}
-
-View view_of(dstd::CStringView gz) {
-    return View::from_file(
-        dstd::String(gz),
-        dstd::String(dstd::String(determine_index_path(gz, ""))));
 }
 
 std::size_t rows(const View& v) {

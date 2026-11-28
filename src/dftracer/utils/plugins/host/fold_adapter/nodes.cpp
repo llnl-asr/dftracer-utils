@@ -11,11 +11,7 @@ namespace {
 // it existed, so the scan-time host does not register nodes.
 dftu_status host_nodes_register(::dftu_ctx* ctx, void*, const char* name,
                                 const ::dftu_node_vt*, void*) {
-    return host_fail(
-        ctx, DFTU_E_UNSUPPORTED,
-        dstd::fmt<"node '{}' refused: register from the plugin factory, which "
-                  "runs before the scan; the scan-time host does not register "
-                  "nodes">(dstd::StringView(name ? name : "(null)")));
+    return refuse_scan_time_register(ctx, "node", view_of(name));
 }
 
 const ::dftu_svc_nodes g_nodes = {sizeof(::dftu_svc_nodes),
@@ -36,11 +32,8 @@ dftu_status detail::register_plugin_node(::dftu_ctx* ctx, dstd::StringView name,
     }
     auto registered = register_node_vtable(name, vt, self, std::move(library),
                                            std::move(memory));
-    if (!registered) {
-        return host_fail(ctx, common::to_status(registered.error().condition()),
-                         dstd::fmt<"node '{}' refused: {}">(
-                             name, registered.error().message()));
-    }
+    if (!registered)
+        return refuse_registration(ctx, "node", name, registered.error());
     return DFTU_OK;
 }
 

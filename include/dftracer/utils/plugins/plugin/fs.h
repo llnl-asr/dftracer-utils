@@ -135,26 +135,23 @@ struct StatStatusAccess {
 /// destroyed. Pass it to the call, `co_await` the call, then read it.
 class PathList {
    public:
-    PathList(PathList&& other) noexcept
-        : fs_(other.fs_), ctx_(other.ctx_), list_(other.list_) {
-        other.list_ = nullptr;
-    }
+    PathList(PathList&&) noexcept = default;
     PathList(const PathList&) = delete;
     PathList& operator=(const PathList&) = delete;
     PathList& operator=(PathList&&) = delete;
-    ~PathList() {
-        if (list_ && fs_) fs_->list_free(list_);
-    }
 
     std::uint64_t size() const noexcept {
-        return list_ && fs_ ? fs_->list_count(list_) : 0;
+        return list_ && list_.service()
+                   ? list_.service()->list_count(list_.get())
+                   : 0;
     }
     /// DFTU_E_INVALID for an index past the end.
     dstd::Result<PathEntry> entry(std::uint64_t i) const {
         dftu_path_entry raw{};
-        const dftu_status st = list_ && fs_
-                                   ? fs_->list_entry(ctx_, list_, i, &raw)
-                                   : DFTU_E_INVALID;
+        const dftu_status st =
+            list_ && list_.service()
+                ? list_.service()->list_entry(ctx_, list_.get(), i, &raw)
+                : DFTU_E_INVALID;
         if (st < 0) return dataframe::error_of(st);
         return PathEntry{dstd::StringView(raw.path, raw.path_len), raw.size,
                          raw.mtime_ns, static_cast<FileKind>(raw.kind)};
@@ -164,14 +161,14 @@ class PathList {
     friend class Fs;
 
     PathList(const dftu_svc_fs* fs, dftu_ctx* ctx) noexcept
-        : fs_(fs), ctx_(ctx) {}
+        : ctx_(ctx), list_(fs, nullptr) {}
 
     /// The slot a call fills; it must outlive the call's task.
-    dftu_path_list** slot() noexcept { return &list_; }
+    dftu_path_list** slot() noexcept { return list_.slot(); }
 
-    const dftu_svc_fs* fs_;
     dftu_ctx* ctx_;
-    dftu_path_list* list_ = nullptr;
+    detail::OwnedHandle<dftu_svc_fs, dftu_path_list, &dftu_svc_fs::list_free>
+        list_;
 };
 
 /// Owns the bytes `read_file` gives and frees them through their `free_fn`.
@@ -210,49 +207,34 @@ class FileBytes {
 /// failed operation, with the status of its error and the message
 /// "<op>: <text>". Paths are copied when called; buffers and result slots stay
 /// valid until the await ends.
-class Fs {
+class Fs : private detail::TaskService<dftu_svc_fs> {
    public:
-    PathList new_list() const { return PathList(fs_, ctx_); }
+    PathList new_list() const { return PathList(table_, ctx_); }
 
     AsyncOp read_file(dstd::CStringView path, FileBytes& out) const {
-        if (!fs_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(fs_->read_file(ctx_, h_->h, path.c_str(), out.slot(), &t),
-                    t);
+        return start(&dftu_svc_fs::read_file, path.c_str(), out.slot());
     }
     AsyncOp write_file(dstd::CStringView path, dstd::ByteView data) const {
-        if (!fs_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(fs_->write_file(ctx_, h_->h, path.c_str(), data.data(),
-                                    data.size(), &t),
-                    t);
+        return start(&dftu_svc_fs::write_file, path.c_str(), data.data(),
+                     data.size());
     }
     AsyncOp read_at(dstd::CStringView path, std::uint64_t off,
                     dstd::MutableByteView buf, std::int64_t* out_n) const {
-        if (!fs_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(fs_->read_at(ctx_, h_->h, path.c_str(), off, buf.data(),
-                                 buf.size(), out_n, &t),
-                    t);
+        return start(&dftu_svc_fs::read_at, path.c_str(), off, buf.data(),
+                     buf.size(), out_n);
     }
     AsyncOp write_at(dstd::CStringView path, std::uint64_t off,
                      dstd::ByteView buf, std::int64_t* out_n) const {
-        if (!fs_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(fs_->write_at(ctx_, h_->h, path.c_str(), off, buf.data(),
-                                  buf.size(), out_n, &t),
-                    t);
+        return start(&dftu_svc_fs::write_at, path.c_str(), off, buf.data(),
+                     buf.size(), out_n);
     }
     AsyncOp list_dir(dstd::CStringView path, PathList& out) const {
-        if (!fs_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(fs_->list_dir(ctx_, h_->h, path.c_str(), out.slot(), &t),
-                    t);
+        return start(&dftu_svc_fs::list_dir, path.c_str(), out.slot());
     }
     /// `options` may be null for every file, recursive, with stat.
     AsyncOp find_all(dstd::CStringView root, const FindOptions* options,
                      PathList& out) const {
-        if (!fs_) return unsupported();
+        if (!table_) return unsupported();
         dftu_find_options raw{};
         detail::CStrArray<16> patterns;
         detail::CStrArray<16> skip_dirs;
@@ -271,26 +253,16 @@ class Fs {
             raw.skip_unreadable = options->skip_unreadable ? 1 : 0;
             given = &raw;
         }
-        dftu_task* t = nullptr;
-        return done(
-            fs_->find_all(ctx_, h_->h, root.c_str(), given, out.slot(), &t), t);
+        return start(&dftu_svc_fs::find_all, root.c_str(), given, out.slot());
     }
     AsyncOp exists(dstd::CStringView path, Flag& out) const {
-        if (!fs_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(fs_->exists(ctx_, h_->h, path.c_str(), &out.raw_, &t), t);
+        return start(&dftu_svc_fs::exists, path.c_str(), &out.raw_);
     }
     AsyncOp create_directories(dstd::CStringView path, Flag& out) const {
-        if (!fs_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(
-            fs_->create_directories(ctx_, h_->h, path.c_str(), &out.raw_, &t),
-            t);
+        return start(&dftu_svc_fs::create_directories, path.c_str(), &out.raw_);
     }
     AsyncOp remove(dstd::CStringView path, Flag& out) const {
-        if (!fs_) return unsupported();
-        dftu_task* t = nullptr;
-        return done(fs_->remove(ctx_, h_->h, path.c_str(), &out.raw_, &t), t);
+        return start(&dftu_svc_fs::remove, path.c_str(), &out.raw_);
     }
     /// One stat and one status per path; a path that cannot be stat'ed fails
     /// only its own slot. `out` and `out_status` must hold `paths.size()`
@@ -299,7 +271,7 @@ class Fs {
     AsyncOp stat_batch(dstd::Span<const dstd::CStringView> paths,
                        dstd::Span<FileStat> out,
                        dstd::Span<StatStatus> out_status) const {
-        if (!fs_) return unsupported();
+        if (!table_) return unsupported();
         if (out.size() != paths.size() || out_status.size() != paths.size()) {
             return AsyncOp{make_error(
                 dstd::Condition::InvalidArgument,
@@ -309,38 +281,16 @@ class Fs {
         }
         detail::CStrArray<16> given;
         given.reset(paths);
-        dftu_task* t = nullptr;
-        return done(
-            fs_->stat_batch(ctx_, h_->h, given.data(), paths.size(),
-                            detail::FileStatAccess::raw(out),
-                            detail::StatStatusAccess::raw(out_status), &t),
-            t);
+        return start(&dftu_svc_fs::stat_batch, given.data(), paths.size(),
+                     detail::FileStatAccess::raw(out),
+                     detail::StatStatusAccess::raw(out_status));
     }
 
    private:
     friend class Host;
 
     Fs(const dftu_plugin_host* h, dftu_ctx* ctx)
-        : h_(h),
-          ctx_(ctx),
-          fs_(h && h->get_service ? static_cast<const dftu_svc_fs*>(
-                                        h->get_service(h->h, DFTU_SVC_FS))
-                                  : nullptr) {}
-
-    static AsyncOp unsupported() {
-        return AsyncOp{
-            make_error(dstd::Condition::Unsupported, "host lacks dftu.svc.fs")};
-    }
-    // `t` by reference: callers write done(call(..., &t), t), and the order of
-    // argument evaluation is unspecified, so a copy could predate the call.
-    AsyncOp done(dftu_status st, dftu_task* const& t) const {
-        if (st < 0) return AsyncOp{dataframe::error_of(st)};
-        return detail::async_op(t, h_);
-    }
-
-    const dftu_plugin_host* h_;
-    dftu_ctx* ctx_;
-    const dftu_svc_fs* fs_;
+        : TaskService(h, ctx, DFTU_SVC_FS) {}
 };
 
 }  // namespace dftracer::utils::plugins

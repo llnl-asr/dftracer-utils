@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/hooked_source.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -61,90 +62,18 @@ constexpr std::int64_t KEYS = 6553;
 
 std::int64_t key_of(std::int64_t i) { return (i * 7919) % KEYS; }
 
-// `morsels` morsels of `rows` rows: k, a scrambled key, and v = the row
-// number. `hook` runs before morsel i is made.
-class Hooked : public Source {
-   public:
-    using Hook = dstd::Function<void(std::int64_t)>;
+std::int64_t cell_of(std::int64_t column, std::int64_t row) {
+    return column == 0 ? key_of(row) : column == 1 ? row : row % 4;
+}
 
-    // An untyped source declares its columns with no type, as a plan whose
-    // types are only known once it runs.
+// `morsels` morsels of `rows` rows: k, a scrambled key, and v = the row
+// number, and p = v % 4.
+class Hooked : public test_types::HookedSource {
+   public:
     Hooked(std::int64_t morsels, std::int64_t rows, Hook hook,
            bool typed = true)
-        : morsels_(morsels),
-          rows_(rows),
-          hook_(dstd::make_shared<Hook>(std::move(hook))),
-          typed_(typed) {}
-
-    Schema schema() const override {
-        const std::int64_t zero = 0;
-        const DataType i =
-            typed_ ? Series::flat_i64(&zero, 1).data_type() : DataType{};
-        Schema out;
-        out.fields = {Field{"k", i, true}, Field{"v", i, true},
-                      Field{"p", i, true}};
-        return out;
-    }
-
-    dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
-        ScanResult r;
-        r.cursor = dstd::make_unique<Rows>(morsels_, rows_, hook_);
-        r.filters.assign(req.filters.size(), Pushed::No);
-        return r;
-    }
-
-    DataFrame whole() const {
-        DataFrame f;
-        f.names = dstd::make_shared_strings({"k", "v", "p"});
-        dstd::Vector<std::int64_t> k, v, p;
-        for (std::int64_t i = 0; i < morsels_ * rows_; ++i) {
-            k.push_back(key_of(i));
-            v.push_back(i);
-            p.push_back(i % 4);
-        }
-        const auto n = static_cast<std::int64_t>(k.size());
-        f.columns.push_back(Series::flat_i64(k.data(), n));
-        f.columns.push_back(Series::flat_i64(v.data(), n));
-        f.columns.push_back(Series::flat_i64(p.data(), n));
-        return f;
-    }
-
-   private:
-    class Rows : public Cursor {
-       public:
-        Rows(std::int64_t morsels, std::int64_t rows,
-             dstd::SharedPtr<Hook> hook)
-            : morsels_(morsels), rows_(rows), hook_(std::move(hook)) {}
-        coro::CoroTask<MorselResult> next(std::int64_t) override {
-            if (at_ >= morsels_) co_return MorselResult(dstd::nullopt);
-            if (*hook_) (*hook_)(at_);
-            dstd::Vector<std::int64_t> k(static_cast<std::size_t>(rows_)),
-                v(static_cast<std::size_t>(rows_)),
-                p(static_cast<std::size_t>(rows_));
-            for (std::int64_t i = 0; i < rows_; ++i) {
-                const std::int64_t row = at_ * rows_ + i;
-                k[static_cast<std::size_t>(i)] = key_of(row);
-                v[static_cast<std::size_t>(i)] = row;
-                p[static_cast<std::size_t>(i)] = row % 4;
-            }
-            ++at_;
-            Morsel m;
-            m.rows = rows_;
-            m.columns.push_back(Series::flat_i64(k.data(), rows_));
-            m.columns.push_back(Series::flat_i64(v.data(), rows_));
-            m.columns.push_back(Series::flat_i64(p.data(), rows_));
-            co_return MorselResult(std::move(m));
-        }
-
-       private:
-        std::int64_t morsels_, rows_;
-        dstd::SharedPtr<Hook> hook_;
-        std::int64_t at_ = 0;
-    };
-
-    std::int64_t morsels_, rows_;
-    dstd::SharedPtr<Hook> hook_;
-    bool typed_;
+        : HookedSource(morsels, rows, {"k", "v", "p"}, cell_of, std::move(hook),
+                       typed) {}
 };
 
 dstd::Vector<std::int64_t> ints(const DataFrame& f, dstd::StringView name) {

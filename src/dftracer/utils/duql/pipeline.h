@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/variant.h>
@@ -19,6 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -470,6 +472,64 @@ dftracer::utils::dstd::Expected<Program, DuqlError> compile_program(
 /// pipeline included.
 void for_each_pipeline_term(const Pipeline& p,
                             const dstd::Function<void(const Term&)>& fn);
+
+template <class F>
+void for_each_item_term(dstd::Span<const PipelineItem> items, F&& on) {
+    for (const auto& it : items) on(it.term);
+}
+
+template <class F>
+void for_each_sort_term(dstd::Span<const PipelineSortKey> keys, F&& on) {
+    for (const auto& k : keys) on(k.key.term);
+}
+
+/// The argument, the `by` argument and the other arguments of an aggregate or a
+/// window call.
+template <class Call, class F>
+void for_each_call_term(const Call& c, F&& on) {
+    on(c.arg);
+    on(c.by);
+    for (const auto& r : c.rest) on(r);
+}
+
+/// Calls `on` with the TermRefs a stage reads, in order, for a stage whose
+/// terms need no other bookkeeping: where, select, derive, distinct, sort, take
+/// by, group, time_range, bucket, pivot and lookup. Any other stage gives none.
+template <class Stage, class F>
+void for_each_stage_term(const Stage& s, F&& on) {
+    if constexpr (std::is_same_v<Stage, PipelineWhere> ||
+                  std::is_same_v<Stage, PipelineTimeRange>) {
+        on(s.condition);
+    } else if constexpr (std::is_same_v<Stage, PipelineSelect> ||
+                         std::is_same_v<Stage, PipelineDerive> ||
+                         std::is_same_v<Stage, PipelineDistinct>) {
+        for_each_item_term(s.items, on);
+    } else if constexpr (std::is_same_v<Stage, PipelineSort>) {
+        for_each_sort_term(s.keys, on);
+    } else if constexpr (std::is_same_v<Stage, PipelineTakeBy>) {
+        for_each_item_term(s.keys, on);
+        for_each_sort_term(s.order, on);
+    } else if constexpr (std::is_same_v<Stage, PipelineGroup>) {
+        for_each_item_term(s.keys, on);
+        for (const auto& a : s.aggs) for_each_call_term(a, on);
+    } else if constexpr (std::is_same_v<Stage, PipelineBucket>) {
+        on(s.key);
+    } else if constexpr (std::is_same_v<Stage, PipelinePivot>) {
+        on(s.key.term);
+        for (const auto& a : s.aggs) {
+            on(a.arg);
+            on(a.by);
+        }
+    } else if constexpr (std::is_same_v<Stage, PipelineLookup>) {
+        for (const auto& k : s.keys) on(k.first.term);
+        if (const auto* a = std::get_if<PipelineAsof>(&s.mode))
+            on(a->time.term);
+        if (const auto* o = std::get_if<PipelineOverlap>(&s.mode)) {
+            on(o->time.term);
+            on(o->duration.term);
+        }
+    }
+}
 
 /// The parameter value `text` spells as a duql literal: a number (with an
 /// optional `-`), a string, `true`, `false`, or a list of them such as

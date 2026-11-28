@@ -1150,26 +1150,16 @@ static dstd::Result<DataFrame> group_by_raw(const DataFrame& b,
     // Lower to the fused aggregation engine: value columns referenced by index
     // (deduped), all aggregates computed in one parallel pass over the batch.
     dstd::Vector<const Series*> values;
-    dstd::HashMap<dstd::String, std::int32_t> col_idx;
-    auto resolve = [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
-        auto it = col_idx.find(name);
-        if (it != col_idx.end()) return it->second;
-        const dstd::Result<std::int64_t> vi =
-            require_index(b, name, "group_by");
-        if (!vi) return vi.error();
-        const std::int32_t idx = static_cast<std::int32_t>(values.size());
-        values.push_back(&b.columns[static_cast<std::size_t>(*vi)]);
-        col_idx.emplace(name, idx);
-        return idx;
-    };
-    dstd::Vector<AggSpec> specs;
-    specs.reserve(aggs.size());
-    for (const GroupAgg& a : aggs) {
-        dstd::Result<AggSpec> sp = lower_group_agg(a, resolve);
-        if (!sp) return sp.error();
-        specs.push_back(std::move(*sp));
-    }
-    return group_agg(key_cols, values, std::move(specs), keys);
+    auto specs = lower_group_aggs_with(
+        aggs, [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
+            const dstd::Result<std::int64_t> vi =
+                require_index(b, name, "group_by");
+            if (!vi) return vi.error();
+            values.push_back(&b.columns[static_cast<std::size_t>(*vi)]);
+            return static_cast<std::int32_t>(values.size() - 1);
+        });
+    if (!specs) return specs.error();
+    return group_agg(key_cols, values, std::move(*specs), keys);
 }
 
 dstd::Result<DataFrame> group_by(const DataFrame& b, dstd::StringView key,
@@ -1339,28 +1329,39 @@ dstd::String scalar_cell_to_string(const Series& s, std::int64_t i) {
     return {};
 }
 
-// Render a scalar/bool column as a String column, preserving per-row validity.
-// Diagonal concat uses this where a column's type varies across parts and one
-// part is String: dftu_series_cast has no numeric->String path, so the numeric
-// parts are stringified here (numbers as text) to unify the column on String.
-Series to_string_series(const Series& s) {
-    const std::int64_t n = s.length();
+// A String column of `n` rows. `fill(i, cell)` writes row `i` into `cell` and
+// returns false for a null row.
+template <class Fill>
+Series build_string_series(std::int64_t n, Fill&& fill) {
     dstd::Vector<dstd::String> owned(static_cast<std::size_t>(n));
     dstd::Vector<dstd::StringView> vals(static_cast<std::size_t>(n));
     dstd::Vector<std::uint8_t> vbits(static_cast<std::size_t>((n + 7) / 8), 0);
     bool any_null = false;
     for (std::int64_t i = 0; i < n; ++i) {
-        if (s.is_null(i)) {
+        dstd::String& cell = owned[static_cast<std::size_t>(i)];
+        if (!fill(i, cell)) {
             any_null = true;
             continue;
         }
-        owned[static_cast<std::size_t>(i)] = scalar_cell_to_string(s, i);
-        vals[static_cast<std::size_t>(i)] = owned[static_cast<std::size_t>(i)];
+        vals[static_cast<std::size_t>(i)] = cell;
         vbits[static_cast<std::size_t>(i >> 3)] |=
             static_cast<std::uint8_t>(1u << (i & 7));
     }
     return Series::strings(dstd::Span<const dstd::StringView>(vals),
                            any_null ? vbits.data() : nullptr);
+}
+
+// Render a scalar/bool column as a String column, preserving per-row validity.
+// Diagonal concat uses this where a column's type varies across parts and one
+// part is String: dftu_series_cast has no numeric->String path, so the numeric
+// parts are stringified here (numbers as text) to unify the column on String.
+Series to_string_series(const Series& s) {
+    return build_string_series(s.length(),
+                               [&](std::int64_t i, dstd::String& cell) {
+                                   if (s.is_null(i)) return false;
+                                   cell = scalar_cell_to_string(s, i);
+                                   return true;
+                               });
 }
 
 }  // namespace
@@ -1376,38 +1377,27 @@ Series to_json_series(const Series& s) {
                         (t >= TypeId::Int8 && t <= TypeId::Float64) ||
                         t == TypeId::Float16;
     if (!scalar) return Series::nulls(TypeId::String, n).as_json();
-    dstd::Vector<dstd::String> owned(static_cast<std::size_t>(n));
-    dstd::Vector<dstd::StringView> vals(static_cast<std::size_t>(n));
-    dstd::Vector<std::uint8_t> vbits(static_cast<std::size_t>((n + 7) / 8), 0);
-    bool any_null = false;
-    for (std::int64_t i = 0; i < n; ++i) {
-        dstd::String& cell = owned[static_cast<std::size_t>(i)];
-        bool valid = !flat.is_null(i);
-        if (valid && t == TypeId::String) {
-            cell += '"';
-            json::append_json_escaped(cell, flat.string_at(i));
-            cell += '"';
-        } else if (valid) {
-            const bool real = t == TypeId::Float64 || t == TypeId::Float32;
-            // NaN and infinities have no JSON form.
-            if (real && !std::isfinite(
-                            t == TypeId::Float64
-                                ? flat.data<double>()[i]
-                                : static_cast<double>(flat.data<float>()[i])))
-                valid = false;
-            else
-                cell = scalar_cell_to_string(flat, i);
-        }
-        if (!valid) {
-            any_null = true;
-            continue;
-        }
-        vals[static_cast<std::size_t>(i)] = cell;
-        vbits[static_cast<std::size_t>(i >> 3)] |=
-            static_cast<std::uint8_t>(1u << (i & 7));
-    }
-    return Series::strings(dstd::Span<const dstd::StringView>(vals),
-                           any_null ? vbits.data() : nullptr)
+    return build_string_series(
+               n,
+               [&](std::int64_t i, dstd::String& cell) {
+                   if (flat.is_null(i)) return false;
+                   if (t == TypeId::String) {
+                       cell += '"';
+                       json::append_json_escaped(cell, flat.string_at(i));
+                       cell += '"';
+                       return true;
+                   }
+                   const bool real =
+                       t == TypeId::Float64 || t == TypeId::Float32;
+                   // NaN and infinities have no JSON form.
+                   if (real && !std::isfinite(t == TypeId::Float64
+                                                  ? flat.data<double>()[i]
+                                                  : static_cast<double>(
+                                                        flat.data<float>()[i])))
+                       return false;
+                   cell = scalar_cell_to_string(flat, i);
+                   return true;
+               })
         .as_json();
 }
 
@@ -1550,6 +1540,18 @@ dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats) {
         fields.push_back(std::move(*field));
     }
     return struct_of_length(std::move(schema.names), std::move(fields), total);
+}
+
+ConcatHow concat_how_for(dstd::Span<const DataFrame> parts) {
+    for (std::size_t i = 1; i < parts.size(); ++i) {
+        if (parts[i].names != parts[0].names ||
+            parts[i].columns.size() != parts[0].columns.size())
+            return ConcatHow::Diagonal;
+        for (std::size_t c = 0; c < parts[0].columns.size(); ++c)
+            if (parts[i].columns[c].type() != parts[0].columns[c].type())
+                return ConcatHow::Diagonal;
+    }
+    return ConcatHow::Vertical;
 }
 
 dstd::Result<ConcatPlan> ConcatPlan::make(
@@ -1751,16 +1753,7 @@ static dstd::Result<DataFrame> unique_raw(
         if (value_domain(col->type()) == ValueDomain::None)
             return cell_key_error(col->type());
     for (std::size_t c = 0; n > 0 && c < cols.size(); ++c) {
-        ValueIds ids;
-        value_ids(*cols[c]->handle(), ids);
-        // A column of values that all differ leaves nothing to tell apart.
-        if (c == 0 || static_cast<std::int64_t>(ids.first.size()) == n) {
-            comb = std::move(ids.ids);
-            first = std::move(ids.first);
-            if (static_cast<std::int64_t>(first.size()) == n) break;
-            continue;
-        }
-        combine_value_ids(comb, ids.ids, first);
+        if (add_value_ids_column(*cols[c]->handle(), c, n, comb, first)) break;
     }
     if (!first.empty()) idx = std::move(first);
     return take(b, idx);
@@ -2847,29 +2840,18 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
                              kd[i] = start0 + ((t[i] - start0) / every) * every;
                      });
         Series keyc{kc};
-        dstd::Vector<AggSpec> specs;
         dstd::Vector<const Series*> values;
-        dstd::HashMap<dstd::String, std::int32_t> col_idx;
-        auto resolve =
-            [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
-            auto it = col_idx.find(name);
-            if (it != col_idx.end()) return it->second;
-            const dstd::Result<std::int64_t> vidx =
-                require_index(b, name, "group_by_dynamic");
-            if (!vidx) return vidx.error();
-            const std::int32_t idx = static_cast<std::int32_t>(values.size());
-            values.push_back(&b.columns[static_cast<std::size_t>(*vidx)]);
-            col_idx.emplace(name, idx);
-            return idx;
-        };
-        specs.reserve(aggs.size());
-        for (const GroupAgg& a : aggs) {
-            dstd::Result<AggSpec> sp = lower_group_agg(a, resolve);
-            if (!sp) return sp.error();
-            specs.push_back(std::move(*sp));
-        }
+        auto specs = lower_group_aggs_with(
+            aggs, [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
+                const dstd::Result<std::int64_t> vidx =
+                    require_index(b, name, "group_by_dynamic");
+                if (!vidx) return vidx.error();
+                values.push_back(&b.columns[static_cast<std::size_t>(*vidx)]);
+                return static_cast<std::int32_t>(values.size() - 1);
+            });
+        if (!specs) return specs.error();
         dstd::Result<DataFrame> res =
-            group_agg(keyc, values, std::move(specs), time_col);
+            group_agg(keyc, values, std::move(*specs), time_col);
         if (!res) return res.error();
         return sort_by(*res, time_col, false);
     }
@@ -2898,32 +2880,22 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
     // Lower aggs to specs + deduped value columns, gathered at the emitted rows
     // (mirrors dfops::group_by's lowering).
     dstd::Vector<Series> gathered;
-    dstd::Vector<AggSpec> specs;
-    dstd::HashMap<dstd::String, std::int32_t> col_idx;
-    auto resolve = [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
-        auto it = col_idx.find(name);
-        if (it != col_idx.end()) return it->second;
-        const dstd::Result<std::int64_t> vidx =
-            require_index(b, name, "group_by_dynamic");
-        if (!vidx) return vidx.error();
-        const std::int32_t idx = static_cast<std::int32_t>(gathered.size());
-        gathered.push_back(
-            b.columns[static_cast<std::size_t>(*vidx)].take(rowsv));
-        col_idx.emplace(name, idx);
-        return idx;
-    };
-    specs.reserve(aggs.size());
-    for (const GroupAgg& a : aggs) {
-        dstd::Result<AggSpec> sp = lower_group_agg(a, resolve);
-        if (!sp) return sp.error();
-        specs.push_back(std::move(*sp));
-    }
+    auto specs = lower_group_aggs_with(
+        aggs, [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
+            const dstd::Result<std::int64_t> vidx =
+                require_index(b, name, "group_by_dynamic");
+            if (!vidx) return vidx.error();
+            gathered.push_back(
+                b.columns[static_cast<std::size_t>(*vidx)].take(rowsv));
+            return static_cast<std::int32_t>(gathered.size() - 1);
+        });
+    if (!specs) return specs.error();
     dstd::Vector<const Series*> values;
     values.reserve(gathered.size());
     for (const Series& g : gathered) values.push_back(&g);
 
     dstd::Result<DataFrame> res =
-        group_agg(keyc, values, std::move(specs), time_col);
+        group_agg(keyc, values, std::move(*specs), time_col);
     if (!res) return res.error();
     return sort_by(*res, time_col, false);
 }

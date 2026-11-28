@@ -50,6 +50,56 @@ class [[nodiscard]] AsyncValue {
     Finish finish_;
 };
 
+namespace detail {
+
+/// The open reader of the fileio service and the slot its batches land in,
+/// shared by @ref LineReader and @ref ChunkReader. Closes in the destructor.
+template <class Raw, class Slot, void (*dftu_svc_fileio::*Close)(void*, Raw*)>
+class ReaderState {
+   public:
+    ReaderState() = default;
+    ReaderState(ReaderState&& o) noexcept
+        : h_(o.h_),
+          ctx_(o.ctx_),
+          e_(o.e_),
+          r_(std::exchange(o.r_, nullptr)),
+          slot_(std::move(o.slot_)) {}
+    ReaderState& operator=(ReaderState&& o) noexcept {
+        if (this != &o) {
+            close();
+            h_ = o.h_;
+            ctx_ = o.ctx_;
+            e_ = o.e_;
+            r_ = std::exchange(o.r_, nullptr);
+            slot_ = std::move(o.slot_);
+        }
+        return *this;
+    }
+    ReaderState(const ReaderState&) = delete;
+    ReaderState& operator=(const ReaderState&) = delete;
+    ~ReaderState() { close(); }
+
+    void close() noexcept {
+        if (r_ != nullptr) (e_->*Close)(h_->h, r_);
+        r_ = nullptr;
+    }
+
+    explicit operator bool() const noexcept { return r_ != nullptr; }
+
+   protected:
+    ReaderState(const dftu_plugin_host* h, dftu_ctx* ctx,
+                const dftu_svc_fileio* e, Raw* r)
+        : h_(h), ctx_(ctx), e_(e), r_(r), slot_(dstd::make_unique<Slot>()) {}
+
+    const dftu_plugin_host* h_ = nullptr;
+    dftu_ctx* ctx_ = nullptr;
+    const dftu_svc_fileio* e_ = nullptr;
+    Raw* r_ = nullptr;
+    dstd::UniquePtr<Slot> slot_;
+};
+
+}  // namespace detail
+
 /// Up to `max_lines` lines of a @ref LineReader, borrowed from the host until
 /// the next `next()` or the close of that reader.
 class LineBatch {
@@ -94,29 +144,10 @@ class LineBatch {
 /// Reads the lines of a plain or gzip file in batches. `co_await next()` gives
 /// the next batch, or nullopt at the end of the file. Closes in the
 /// destructor. One `next()` at a time.
-class LineReader {
+class LineReader : public detail::ReaderState<dftu_line_reader, dftu_line_batch,
+                                              &dftu_svc_fileio::lines_close> {
    public:
     LineReader() = default;
-    LineReader(LineReader&& o) noexcept
-        : h_(o.h_),
-          ctx_(o.ctx_),
-          e_(o.e_),
-          r_(std::exchange(o.r_, nullptr)),
-          slot_(std::move(o.slot_)) {}
-    LineReader& operator=(LineReader&& o) noexcept {
-        if (this != &o) {
-            close();
-            h_ = o.h_;
-            ctx_ = o.ctx_;
-            e_ = o.e_;
-            r_ = std::exchange(o.r_, nullptr);
-            slot_ = std::move(o.slot_);
-        }
-        return *this;
-    }
-    LineReader(const LineReader&) = delete;
-    LineReader& operator=(const LineReader&) = delete;
-    ~LineReader() { close(); }
 
     /// The batch is valid until the next `next()` or `close()`. A read error
     /// fails the await.
@@ -134,56 +165,20 @@ class LineReader {
             detail::started(h_, st, t), finish);
     }
 
-    void close() noexcept {
-        if (r_ != nullptr) e_->lines_close(h_->h, r_);
-        r_ = nullptr;
-    }
-
-    explicit operator bool() const noexcept { return r_ != nullptr; }
-
    private:
     friend class Fileio;
     LineReader(const dftu_plugin_host* h, dftu_ctx* ctx,
                const dftu_svc_fileio* e, dftu_line_reader* r)
-        : h_(h),
-          ctx_(ctx),
-          e_(e),
-          r_(r),
-          slot_(dstd::make_unique<dftu_line_batch>()) {}
-
-    const dftu_plugin_host* h_ = nullptr;
-    dftu_ctx* ctx_ = nullptr;
-    const dftu_svc_fileio* e_ = nullptr;
-    dftu_line_reader* r_ = nullptr;
-    dstd::UniquePtr<dftu_line_batch> slot_;
+        : ReaderState(h, ctx, e, r) {}
 };
 
 /// Reads a file in chunks. `co_await next()` gives the next chunk, borrowed
 /// until the next `next()` or the close, or nullopt at the end of the file.
 /// Closes in the destructor. One `next()` at a time.
-class ChunkReader {
+class ChunkReader : public detail::ReaderState<dftu_chunk_reader, dftu_bytes,
+                                               &dftu_svc_fileio::chunks_close> {
    public:
     ChunkReader() = default;
-    ChunkReader(ChunkReader&& o) noexcept
-        : h_(o.h_),
-          ctx_(o.ctx_),
-          e_(o.e_),
-          r_(std::exchange(o.r_, nullptr)),
-          slot_(std::move(o.slot_)) {}
-    ChunkReader& operator=(ChunkReader&& o) noexcept {
-        if (this != &o) {
-            close();
-            h_ = o.h_;
-            ctx_ = o.ctx_;
-            e_ = o.e_;
-            r_ = std::exchange(o.r_, nullptr);
-            slot_ = std::move(o.slot_);
-        }
-        return *this;
-    }
-    ChunkReader(const ChunkReader&) = delete;
-    ChunkReader& operator=(const ChunkReader&) = delete;
-    ~ChunkReader() { close(); }
 
     auto next() {
         dftu_task* t = nullptr;
@@ -202,28 +197,11 @@ class ChunkReader {
             detail::started(h_, st, t), finish);
     }
 
-    void close() noexcept {
-        if (r_ != nullptr) e_->chunks_close(h_->h, r_);
-        r_ = nullptr;
-    }
-
-    explicit operator bool() const noexcept { return r_ != nullptr; }
-
    private:
     friend class Fileio;
     ChunkReader(const dftu_plugin_host* h, dftu_ctx* ctx,
                 const dftu_svc_fileio* e, dftu_chunk_reader* r)
-        : h_(h),
-          ctx_(ctx),
-          e_(e),
-          r_(r),
-          slot_(dstd::make_unique<dftu_bytes>()) {}
-
-    const dftu_plugin_host* h_ = nullptr;
-    dftu_ctx* ctx_ = nullptr;
-    const dftu_svc_fileio* e_ = nullptr;
-    dftu_chunk_reader* r_ = nullptr;
-    dstd::UniquePtr<dftu_bytes> slot_;
+        : ReaderState(h, ctx, e, r) {}
 };
 
 /// Options of @ref Fileio::gz; 0 is the library default.
@@ -368,22 +346,13 @@ class Fileio {
     AsyncOp compress(dstd::CStringView in_path, dstd::CStringView out_path,
                      std::uint64_t* out_size, std::int32_t level = 0,
                      std::uint64_t member_size = 0) const {
-        if (!e_) return AsyncOp{unsupported()};
-        dftu_task* t = nullptr;
-        return detail::started(
-            h_,
-            e_->compress(ctx_, h_->h, in_path.c_str(), out_path.c_str(), level,
-                         member_size, out_size, &t),
-            t);
+        return start(&dftu_svc_fileio::compress, in_path.c_str(),
+                     out_path.c_str(), level, member_size, out_size);
     }
     AsyncOp decompress(dstd::CStringView in_path, dstd::CStringView out_path,
                        std::uint64_t* out_size) const {
-        if (!e_) return AsyncOp{unsupported()};
-        dftu_task* t = nullptr;
-        return detail::started(h_,
-                               e_->decompress(ctx_, h_->h, in_path.c_str(),
-                                              out_path.c_str(), out_size, &t),
-                               t);
+        return start(&dftu_svc_fileio::decompress, in_path.c_str(),
+                     out_path.c_str(), out_size);
     }
 
     /// The absolute normalized path; DFTU_E_NOT_FOUND for a missing file.
@@ -398,25 +367,13 @@ class Fileio {
         return text;
     }
     dstd::Result<std::int64_t> mtime(dstd::CStringView path) const {
-        if (!e_) return unsupported();
-        std::int64_t seconds = 0;
-        DFTRACER_UTILS_TRY_VOID(
-            detail::reported(e_->mtime(ctx_, h_->h, path.c_str(), &seconds)));
-        return seconds;
+        return query<std::int64_t>(&dftu_svc_fileio::mtime, path);
     }
     dstd::Result<std::uint64_t> size(dstd::CStringView path) const {
-        if (!e_) return unsupported();
-        std::uint64_t bytes = 0;
-        DFTRACER_UTILS_TRY_VOID(
-            detail::reported(e_->size(ctx_, h_->h, path.c_str(), &bytes)));
-        return bytes;
+        return query<std::uint64_t>(&dftu_svc_fileio::size, path);
     }
     dstd::Result<std::uint64_t> sampled_hash(dstd::CStringView path) const {
-        if (!e_) return unsupported();
-        std::uint64_t hash = 0;
-        DFTRACER_UTILS_TRY_VOID(detail::reported(
-            e_->sampled_hash(ctx_, h_->h, path.c_str(), &hash)));
-        return hash;
+        return query<std::uint64_t>(&dftu_svc_fileio::sampled_hash, path);
     }
 
    private:
@@ -432,6 +389,24 @@ class Fileio {
     static dstd::Error unsupported() noexcept {
         return make_error(dstd::Condition::Unsupported,
                           "host lacks dftu.svc.fileio");
+    }
+
+    // Starts the table slot `slot` with `args`; the task it writes is the op.
+    template <class Slot, class... Args>
+    AsyncOp start(Slot slot, Args... args) const {
+        if (!e_) return AsyncOp{unsupported()};
+        dftu_task* t = nullptr;
+        return detail::started(h_, (e_->*slot)(ctx_, h_->h, args..., &t), t);
+    }
+
+    // The value `slot` writes for `path`.
+    template <class T, class Slot>
+    dstd::Result<T> query(Slot slot, dstd::CStringView path) const {
+        if (!e_) return unsupported();
+        T value{};
+        DFTRACER_UTILS_TRY_VOID(
+            detail::reported((e_->*slot)(ctx_, h_->h, path.c_str(), &value)));
+        return value;
     }
 
     const dftu_plugin_host* h_;

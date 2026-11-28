@@ -3,6 +3,8 @@
 // Arrow, and foreign bytes read as no frame.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
+#include <dataframe/native_sample.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/frame_native.h>
@@ -19,57 +21,10 @@
 using namespace dftracer::utils;
 
 using namespace dftracer::utils::dataframe;
+using test_types::native_sample;
+using test_types::strings;
 
 namespace {
-
-Series strings(dstd::Vector<dstd::String> v) { return Series::strings(v); }
-
-DataFrame sample() {
-    DataFrame f;
-    const std::int64_t ints[] = {1, 2, 3, 4};
-    const std::uint8_t valid[] = {0b1011};
-    const double doubles[] = {1.5, -2.25, 0, 1e300};
-    const std::uint8_t bools[] = {0b0101};
-    f.names = dstd::make_shared_strings(
-        {"i", "d", "s", "b", "j", "ts", "dec", "tags", "st", "nest"});
-    f.columns.push_back(Series::flat_i64(ints, 4, valid));
-    f.columns.push_back(Series::flat_f64(doubles, 4));
-    f.columns.push_back(strings({"", "alpha", "b\"eta", "\xc3\xa9"}));
-    f.columns.push_back(Series::flat(TypeId::Bool, bools, 4));
-    f.columns.push_back(strings({"1", "\"x\"", "true", "[1,2]"}).as_json());
-
-    Series ts = Series::flat_i64(ints, 4);
-    ts.handle()->type = TypeId::Timestamp;
-    ts.handle()->set_time_unit(TimeUnit::Milli);
-    ts.handle()->set_timezone("Europe/Paris");
-    f.columns.push_back(std::move(ts));
-
-    const std::uint8_t dec[64] = {
-        7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    Series d = Series::flat(TypeId::Decimal128, dec, 4);
-    d.handle()->set_decimal(20, 3);
-    f.columns.push_back(std::move(d));
-
-    // List<String>: ["a","b"], [], ["c"], ["d","e","f"]
-    f.columns.push_back(
-        Series::list(dftu_utils_test::span_of<std::int32_t>({0, 2, 2, 3, 6}),
-                     strings({"a", "b", "c", "d", "e", "f"})));
-
-    dstd::Vector<Series> fields;
-    fields.push_back(Series::flat_i64(ints, 4));
-    fields.push_back(strings({"w", "x", "y", "z"}));
-    f.columns.push_back(Series::structs({"n", "name"}, std::move(fields)));
-
-    // List<Struct{n}> with a list offset that does not start at zero.
-    dstd::Vector<Series> inner;
-    inner.push_back(Series::flat_i64(ints, 4));
-    f.columns.push_back(
-        Series::list(dftu_utils_test::span_of<std::int32_t>({0, 1, 3, 3, 4}),
-                     Series::structs({"n"}, std::move(inner))));
-    return f;
-}
 
 dstd::String bytes_of(const DataFrame& f) {
     return dftu_utils_test::ok(frame_to_native(f));
@@ -79,7 +34,7 @@ dstd::String bytes_of(const DataFrame& f) {
 
 TEST_SUITE("native frame") {
     TEST_CASE("every column type round-trips") {
-        const DataFrame f = sample();
+        const DataFrame f = native_sample();
         for (std::size_t c = 0; c < f.columns.size(); ++c) {
             CAPTURE(f.names[c]);
             REQUIRE(f.columns[c].valid());
@@ -118,9 +73,7 @@ TEST_SUITE("native frame") {
         const auto a = frame_from_native(bytes_of(none));
         REQUIRE(a);
         CHECK(a->columns.empty());
-        DataFrame empty;
-        empty.names = dstd::make_shared_strings({"x"});
-        empty.columns.push_back(strings({}));
+        DataFrame empty = test_types::frame({"x"}, strings({}));
         const auto b = frame_from_native(bytes_of(empty));
         REQUIRE(b);
         CHECK(b->num_rows() == 0);
@@ -128,7 +81,7 @@ TEST_SUITE("native frame") {
     }
 
     TEST_CASE("the row index round-trips") {
-        const DataFrame f = sample();
+        const DataFrame f = native_sample();
         const dstd::StringView index[] = {"s", "i"};
         auto indexed = f.with_index(index);
         REQUIRE(indexed);
@@ -143,7 +96,7 @@ TEST_SUITE("native frame") {
     }
 
     TEST_CASE("a slice writes its own rows") {
-        const DataFrame f = sample();
+        const DataFrame f = native_sample();
         DataFrame cut;
         cut.names = f.names;
         for (const Series& c : f.columns)
@@ -161,7 +114,7 @@ TEST_SUITE("native frame") {
         const dstd::String ipc("\xff\xff\xff\xff\x10\x00\x00\x00", 8);
         CHECK_FALSE(frame_from_native(ipc));
         CHECK_FALSE(frame_from_native(""));
-        const dstd::String good = bytes_of(sample());
+        const dstd::String good = bytes_of(native_sample());
         CHECK_FALSE(frame_from_native(good.substr(0, good.size() / 2)));
         CHECK_FALSE(frame_from_native(dstd::fmt<"{}x">(good)));
         dstd::String other_version = good;
@@ -200,9 +153,8 @@ TEST_SUITE("native frame") {
     }
 
     TEST_CASE("a group key keeps its JSON flag") {
-        DataFrame f;
-        f.names = dstd::make_shared_strings({"k", "v"});
-        f.columns.push_back(strings({"1", "\"1\"", "1", "\"1\""}).as_json());
+        DataFrame f = test_types::frame(
+            {"k", "v"}, strings({"1", "\"1\"", "1", "\"1\""}).as_json());
         const std::int64_t v[] = {1, 2, 3, 4};
         f.columns.push_back(Series::flat_i64(v, 4));
         const DataFrame g = dftu_utils_test::ok(f.group_by(

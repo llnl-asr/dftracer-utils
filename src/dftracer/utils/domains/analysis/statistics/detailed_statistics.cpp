@@ -57,13 +57,8 @@ void IOEventMetrics::merge(const IOEventMetrics& other) {
 void DetailedStatistics::merge(const DetailedStatistics& other) {
     duration.merge(other.duration);
 
-    for (const auto& [key, dist] : other.grouped_duration) {
-        grouped_duration[key].merge(dist);
-    }
-
-    for (const auto& [key, io] : other.grouped_io) {
-        grouped_io[key].merge(io);
-    }
+    trace::internal::merge_entries(grouped_duration, other.grouped_duration);
+    trace::internal::merge_entries(grouped_io, other.grouped_io);
 
     for (const auto& [key, cat] : other.group_key_category) {
         group_key_category.emplace(key, cat);
@@ -75,6 +70,15 @@ void DetailedStatistics::merge(const DetailedStatistics& other) {
 }
 
 namespace {
+struct Percentile {
+    const char* key;
+    double q;
+};
+
+constexpr Percentile PERCENTILES[] = {
+    {"p10", 0.1}, {"p25", 0.25}, {"p50", 0.5}, {"p75", 0.75},
+    {"p90", 0.9}, {"p95", 0.95}, {"p99", 0.99}};
+
 void write_distribution_json(dstd::String& ss, const DistributionStats& dist) {
     ss += "{\"count\":";
     trace::internal::append_value(ss, dist.count());
@@ -91,20 +95,13 @@ void write_distribution_json(dstd::String& ss, const DistributionStats& dist) {
         ss += ",\"max\":";
         trace::internal::append_value(ss, dist.sketch.max());
         ss += ",\"percentiles\":{";
-        ss += "\"p10\":";
-        trace::internal::append_value(ss, dist.sketch.quantile(0.1));
-        ss += ",\"p25\":";
-        trace::internal::append_value(ss, dist.sketch.quantile(0.25));
-        ss += ",\"p50\":";
-        trace::internal::append_value(ss, dist.sketch.quantile(0.5));
-        ss += ",\"p75\":";
-        trace::internal::append_value(ss, dist.sketch.quantile(0.75));
-        ss += ",\"p90\":";
-        trace::internal::append_value(ss, dist.sketch.quantile(0.9));
-        ss += ",\"p95\":";
-        trace::internal::append_value(ss, dist.sketch.quantile(0.95));
-        ss += ",\"p99\":";
-        trace::internal::append_value(ss, dist.sketch.quantile(0.99));
+        dstd::fmt_append_join<",">(
+            ss, PERCENTILES, [&dist](dstd::String& o, const Percentile& p) {
+                o += '"';
+                o += p.key;
+                o += "\":";
+                trace::internal::append_value(o, dist.sketch.quantile(p.q));
+            });
         ss += '}';
     }
 
@@ -128,6 +125,23 @@ void write_io_metrics_json(dstd::String& ss, const IOEventMetrics& io) {
     }
     ss += '}';
 }
+
+template <class Groups, class Write>
+void write_grouped_json(dstd::String& ss, dstd::StringView name,
+                        const Groups& groups, Write write) {
+    if (groups.empty()) return;
+    ss += ",\"";
+    ss += name;
+    ss += "\":{";
+    dstd::fmt_append_join<",">(ss, groups,
+                               [&write](dstd::String& o, const auto& kv) {
+                                   o += '"';
+                                   trace::internal::append_value(o, kv.first);
+                                   o += "\":";
+                                   write(o, kv.second);
+                               });
+    ss += '}';
+}
 }  // namespace
 
 dstd::String DetailedStatistics::to_json() const {
@@ -144,29 +158,9 @@ dstd::String DetailedStatistics::to_json() const {
     ss += ",\"duration\":";
     write_distribution_json(ss, duration);
 
-    if (!grouped_duration.empty()) {
-        ss += ",\"grouped_duration\":{";
-        dstd::fmt_append_join<",">(
-            ss, grouped_duration, [](dstd::String& o, const auto& kv) {
-                o += '"';
-                trace::internal::append_value(o, kv.first);
-                o += "\":";
-                write_distribution_json(o, kv.second);
-            });
-        ss += '}';
-    }
-
-    if (!grouped_io.empty()) {
-        ss += ",\"grouped_io\":{";
-        dstd::fmt_append_join<",">(
-            ss, grouped_io, [](dstd::String& o, const auto& kv) {
-                o += '"';
-                trace::internal::append_value(o, kv.first);
-                o += "\":";
-                write_io_metrics_json(o, kv.second);
-            });
-        ss += '}';
-    }
+    write_grouped_json(ss, "grouped_duration", grouped_duration,
+                       write_distribution_json);
+    write_grouped_json(ss, "grouped_io", grouped_io, write_io_metrics_json);
 
     ss += '}';
     return ss;

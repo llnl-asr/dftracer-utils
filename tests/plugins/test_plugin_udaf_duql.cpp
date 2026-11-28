@@ -22,6 +22,9 @@
 #include <dftracer/utils/trace/views/view.h>
 #include <dlfcn.h>
 #include <doctest/doctest.h>
+#include <plugins/duql_trace.h>
+#include <plugins/failure_check.h>
+#include <plugins/plugin_load.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
@@ -37,35 +40,21 @@ using namespace dftracer::utils::trace::views;
 
 namespace {
 
-constexpr int KEYS = 4;
+using plugin_test::cells;
+using plugin_test::check_has_all;
+using plugin_test::collect;
+using plugin_test::failure;
+using plugin_test::has;
+using plugin_test::read_counter;
+using plugin_test::require_load;
+using plugin_test::require_symbol;
 
-dstd::String event(int i) {
-    return R"({"ph":1,"name":"op)" + dstd::to_string(i % KEYS) +
-           R"(","cat":"POSIX","pid":1,"tid":1,"ts":)" +
-           dstd::to_string(1000 + 100 * i) + R"(,"dur":)" +
-           dstd::to_string(10 + i) + R"(,"args":{}})";
-}
+constexpr int KEYS = 4;
 
 // Events `first` to `first + rows - 1` in a trace file of their own.
 ViewFile file_of(dftu_utils_test::TestEnvironment& env, int first, int rows) {
-    const dstd::String dir = env.dir() + "/f" + dstd::to_string(first);
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw = dir + "/trace.pfw";
-    {
-        dftu_utils_test::FileOut o(pfw);
-        for (int i = first; i < first + rows; ++i) o << event(i) << "\n";
-    }
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(
-            trace::index::Indexer::open({dstd::String(dstd::StringView(gz))}))
-            .build());
-    ViewFile f;
-    f.file_path = gz;
-    f.index_path = trace::internal::determine_index_path(gz, "");
-    return f;
+    return plugin_test::op_trace(env.dir() + "/f" + dstd::to_string(first),
+                                 first, rows, KEYS);
 }
 
 View view_of(dftu_utils_test::TestEnvironment& env, int files,
@@ -74,39 +63,6 @@ View view_of(dftu_utils_test::TestEnvironment& env, int files,
     for (int f = 0; f < files; ++f)
         list.push_back(file_of(env, f * rows_per_file, rows_per_file));
     return View::from_files(std::move(list));
-}
-
-dstd::Result<dataframe::DataFrame> collect(const View& v) {
-    return default_runtime().submit(v.collect()).get();
-}
-
-dstd::Vector<dstd::String> cells(const dataframe::DataFrame& f,
-                                 dstd::CStringView name) {
-    std::size_t c = 0;
-    while (c < f.names.size() && f.names[c] != name) ++c;
-    REQUIRE(c < f.names.size());
-    const dataframe::Series col = f.columns[c].materialize();
-    dstd::Vector<dstd::String> out;
-    for (std::int64_t r = 0; r < f.num_rows(); ++r) {
-        if (col.is_null(r)) {
-            out.emplace_back("null");
-            continue;
-        }
-        switch (col.type()) {
-            case dataframe::TypeId::Int64:
-                out.push_back(dstd::to_string(col.data<std::int64_t>()[r]));
-                break;
-            case dataframe::TypeId::Uint64:
-                out.push_back(dstd::to_string(col.data<std::uint64_t>()[r]));
-                break;
-            case dataframe::TypeId::Float64:
-                out.push_back(dstd::to_string(col.data<double>()[r]));
-                break;
-            default:
-                out.emplace_back(col.string_at(r));
-        }
-    }
-    return out;
 }
 
 dstd::String joined(dstd::Span<const dstd::String> list) {
@@ -125,45 +81,13 @@ dataframe::DataFrame run(const View& v, dstd::StringView query) {
     return std::move(*got);
 }
 
-// The failure message of the query, from building the view or running it.
-dstd::String failure(const View& v, dstd::StringView query) {
-    const View q = v.duql(query);
-    if (const auto kept = q.status(); !kept.has_value())
-        return kept.error().c_str();
-    const auto got = collect(q);
-    if (!got.has_value()) return got.error().c_str();
-    return {};
-}
-
-bool has(dstd::StringView text, dstd::StringView word) {
-    return text.find(word) != dstd::String::npos;
-}
-
-dstd::Optional<plugins::host::Plugins> load(dstd::StringView path) {
-    auto built =
-        plugins::host::Plugins::builder().add(dstd::String(path)).build();
-    INFO((built.has_value() ? dstd::String{}
-                            : dstd::String(built.error().message())));
-    REQUIRE(built.has_value());
-    return std::move(*built);
-}
-
-void* plugin_symbol(dstd::CStringView symbol) {
-    void* h = dlopen(UDAF_PLUGIN_PATH, RTLD_NOW | RTLD_NOLOAD);
-    REQUIRE(h != nullptr);
-    void* fn = dlsym(h, symbol.c_str());
-    dlclose(h);
-    REQUIRE(fn != nullptr);
-    return fn;
-}
-
 std::int64_t max_active() {
-    return reinterpret_cast<std::int64_t (*)()>(
-        plugin_symbol("udaf_plugin_max_active"))();
+    return read_counter(UDAF_PLUGIN_PATH, "udaf_plugin_max_active");
 }
 
 void reset_active() {
-    reinterpret_cast<void (*)()>(plugin_symbol("udaf_plugin_reset_active"))();
+    reinterpret_cast<void (*)()>(
+        require_symbol(UDAF_PLUGIN_PATH, "udaf_plugin_reset_active"))();
 }
 
 }  // namespace
@@ -172,7 +96,7 @@ TEST_CASE("a group block calls a UDAF like the built-in aggregate it mirrors") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of(env, 1, 40);
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
 
     // Both aggregates the engine runs.
     const auto engine =
@@ -208,7 +132,7 @@ TEST_CASE("a UDAF reads several files the same as one") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of(env, 5, 600);
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
 
     for (const char* extra : {"", ", d = count_distinct(dur)"}) {
         const auto out =
@@ -226,7 +150,7 @@ TEST_CASE("p50 of the stats plugin gives the element at n / 2 of each group") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of(env, 1, 40);
-    auto set = load(STATS_UDAFS_PLUGIN_PATH);
+    auto set = require_load(STATS_UDAFS_PLUGIN_PATH);
 
     dstd::Vector<dstd::String> want;
     for (int k = 0; k < KEYS; ++k) {
@@ -250,58 +174,46 @@ TEST_CASE("a UDAF call is checked when the query compiles") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of(env, 1, 40);
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
 
-    const dstd::String many = failure(v, "group name { u = usum(dur, ts) }");
-    CHECK(has(many, "usum"));
-    CHECK(has(many, "argument"));
-    const dstd::String none = failure(v, "agg { u = usum() }");
-    CHECK(has(none, "usum"));
-    CHECK(has(none, "argument"));
+    check_has_all(failure(v, "group name { u = usum(dur, ts) }"), "usum",
+                  "argument");
+    check_has_all(failure(v, "agg { u = usum() }"), "usum", "argument");
 
     // udistinct takes Int64 only, and dur is not.
-    const dstd::String type = failure(v, "agg { u = udistinct(dur) }");
-    CHECK(has(type, "udistinct"));
-    CHECK(has(type, "not accepted"));
+    check_has_all(failure(v, "agg { u = udistinct(dur) }"), "udistinct",
+                  "not accepted");
 
-    const dstd::String constant = failure(v, "group name { u = usum(1) }");
-    CHECK(has(constant, "usum"));
-    CHECK(has(constant, "constant"));
+    check_has_all(failure(v, "group name { u = usum(1) }"), "usum", "constant");
 
-    const dstd::String unknown =
-        failure(v, "group name { u = nosuchagg(dur) }");
-    CHECK(has(unknown, "Unknown function"));
-    CHECK(has(unknown, "nosuchagg"));
+    check_has_all(failure(v, "group name { u = nosuchagg(dur) }"),
+                  "Unknown function", "nosuchagg");
 
-    const dstd::String outside = failure(v, "derive u = usum(dur) | select u");
-    CHECK(has(outside, "usum"));
-    CHECK(has(outside, "user-defined aggregate"));
+    check_has_all(failure(v, "derive u = usum(dur) | select u"), "usum",
+                  "user-defined aggregate");
 
-    const dstd::String pivot = failure(v, "pivot name { u = usum(dur) }");
-    CHECK(has(pivot, "usum"));
-    CHECK(has(pivot, "user-defined aggregate"));
+    check_has_all(failure(v, "pivot name { u = usum(dur) }"), "usum",
+                  "user-defined aggregate");
 }
 
 TEST_CASE("without the plugin loaded the UDAF name is unknown") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of(env, 1, 40);
-    const dstd::String why = failure(v, "group name { u = usum(dur) }");
-    CHECK(has(why, "Unknown function"));
-    CHECK(has(why, "usum"));
+    check_has_all(failure(v, "group name { u = usum(dur) }"),
+                  "Unknown function", "usum");
 }
 
 TEST_CASE("a failing UDAF reaches the query error with its message") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of(env, 1, 40);
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
 
     for (const char* extra : {"", ", d = count_distinct(dur)"}) {
-        const dstd::String why = failure(
-            v, dstd::String("group name { f = ufail(dur)") + extra + " }");
-        CHECK(has(why, "ufail"));
-        CHECK(has(why, "refused on purpose"));
+        check_has_all(failure(v, dstd::String("group name { f = ufail(dur)") +
+                                     extra + " }"),
+                      "ufail", "refused on purpose");
     }
     const dstd::String bad = failure(v, "agg { f = ubadrows(dur) }");
     CHECK_FALSE(bad.empty());
@@ -311,7 +223,7 @@ TEST_CASE("a UDAF without the parallel flag is never entered by two threads") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of(env, 6, 3000);
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
 
     for (const char* extra : {"", ", d = count_distinct(dur)"}) {
         reset_active();
@@ -328,7 +240,7 @@ TEST_CASE(
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of(env, 1, 40);
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
 
     const auto side = [](dstd::CStringView fn) {
         return dstd::String("let g = group name { u = ") + fn.c_str() +
@@ -358,7 +270,7 @@ TEST_CASE("a UDAF of two arguments and one of none run in a group block") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of(env, 3, 200);
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
 
     for (const char* extra : {"", ", d = count_distinct(dur)"}) {
         INFO("block extra: " << extra);
@@ -392,7 +304,7 @@ TEST_CASE(
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of(env, 1, 40);
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
 
     // usumr slides its frame, usum recomputes it; both equal the built-in sum.
     const auto rows =
@@ -428,7 +340,7 @@ TEST_CASE("p50 over a rows frame recomputes each frame") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of(env, 1, 40);
-    auto set = load(STATS_UDAFS_PLUGIN_PATH);
+    auto set = require_load(STATS_UDAFS_PLUGIN_PATH);
 
     // Each name's durations rise, so a frame of up to three holds the element
     // at n / 2: the row itself for one or two rows, the row before for three.
@@ -451,7 +363,7 @@ TEST_CASE("a window UDAF reads the column only its second argument names") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of(env, 1, 40);
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
 
     // The select closes the pipeline, so the scan reads only the fields the
     // stages name; pid is named only as the second argument and is 1 in every
@@ -469,32 +381,27 @@ TEST_CASE("a UDAF window call is checked when the query compiles") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of(env, 1, 40);
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
 
-    const dstd::String many =
-        failure(v, "window name sort ts { u = usum(dur, ts) over 3 rows }");
-    CHECK(has(many, "usum"));
-    CHECK(has(many, "argument"));
-    const dstd::String constant =
-        failure(v, "window name sort ts { u = usum(1) over 3 rows }");
-    CHECK(has(constant, "usum"));
-    CHECK(has(constant, "constant"));
-    const dstd::String no_sort =
-        failure(v, "window name { u = usum(dur) over 5 }");
-    CHECK(has(no_sort, "sort"));
-    const dstd::String fails =
-        failure(v, "window name sort ts { u = ufail(dur) over 3 rows }");
-    CHECK(has(fails, "refused on purpose"));
-    const dstd::String retract =
-        failure(v, "window name sort ts { u = uretfail(dur) over 3 rows }");
-    CHECK(has(retract, "retract refused"));
+    check_has_all(
+        failure(v, "window name sort ts { u = usum(dur, ts) over 3 rows }"),
+        "usum", "argument");
+    check_has_all(failure(v, "window name sort ts { u = usum(1) over 3 rows }"),
+                  "usum", "constant");
+    check_has_all(failure(v, "window name { u = usum(dur) over 5 }"), "sort");
+    check_has_all(
+        failure(v, "window name sort ts { u = ufail(dur) over 3 rows }"),
+        "refused on purpose");
+    check_has_all(
+        failure(v, "window name sort ts { u = uretfail(dur) over 3 rows }"),
+        "retract refused");
 }
 
 TEST_CASE("a UDAF window over several files equals the built-in sum") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
     const View v = view_of(env, 5, 600);
-    auto set = load(UDAF_PLUGIN_PATH);
+    auto set = require_load(UDAF_PLUGIN_PATH);
 
     const auto out =
         run(v,

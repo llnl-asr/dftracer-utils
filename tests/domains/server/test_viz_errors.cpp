@@ -19,65 +19,24 @@
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <domains/server/viz_serve.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::domains::server;
+using namespace dftracer::utils::domains::server::viz_test;
 
 namespace {
 
-struct Served {
-    explicit Served(dstd::StringView name) : dir(dstd::String(name)) {}
-    dftu_utils_test::ScopedTestDir dir;
-    dstd::UniquePtr<TraceIndex> index;
-    Router router;
-};
-
 dstd::UniquePtr<Served> serve(dstd::StringView name) {
-    auto s = dstd::make_unique<Served>(name);
     dstd::String content = "[\n";
     for (int i = 0; i < 6; ++i)
         content += R"({"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)" +
                    dstd::to_string(1000 + i * 10) +
                    R"(,"dur":100,"ph":1,"args":{"ret":4096}})" + "\n";
     content += "]\n";
-    fileio::compress::GzipMemberCompressor comp;
-    auto member = comp.compress_member(content.data(), content.size());
-    REQUIRE(member.has_value());
-    {
-        dftu_utils_test::FileOut ofs(s->dir.path() / "trace.pfw.gz");
-        ofs.write(reinterpret_cast<const char*>(member->data()),
-                  static_cast<std::streamsize>(member->size()));
-    }
-    s->index = dstd::make_unique<TraceIndex>(dstd::String(s->dir.str()),
-                                             dstd::String(s->dir.file("idx")));
-    Runtime rt(4);
-    auto task = coro::with_scope(
-        [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
-            co_return co_await s->index->initialize();
-        });
-    dftu_utils_test::ok(rt.submit(std::move(task), "setup").wait());
-    rt.shutdown();
-    REQUIRE(s->index->file_count() == 1);
-    register_viz_api(s->router, *s->index);
-    return s;
-}
-
-HttpResponse get(Served& s, dstd::StringView target,
-                 dstd::String method = "GET") {
-    HttpRequest req;
-    req.method = method;
-    req.path = target;
-    HttpResponse out;
-    Runtime rt(4);
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        out = co_await s.router.handle(req);
-        co_return;
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), "get").wait());
-    rt.shutdown();
-    return out;
+    return viz_test::serve(name, content);
 }
 
 // `text` as a query-string value: everything but an unreserved byte escaped.
@@ -134,7 +93,8 @@ TEST_SUITE("viz_errors") {
               "/api/viz/events?begin=0&end=100000&summary=0",
               "/api/viz/untimed?limit=10"}) {
             const auto resp =
-                get(*s, dstd::String(endpoint) + "&duql=name%20%3D%3D%20%28");
+                respond(s->router,
+                        dstd::String(endpoint) + "&duql=name%20%3D%3D%20%28");
             CHECK_MESSAGE(resp.status_code == 400, endpoint, ": ", resp.body);
             CHECK_MESSAGE(resp.body.find("Invalid duql") != dstd::String::npos,
                           endpoint, ": ", resp.body);
@@ -147,10 +107,10 @@ TEST_SUITE("viz_errors") {
         const dstd::String query =
             dstd::fmt<"cat == \"POSIX\" | sink \"csv.write\" path \"{}\"">(out);
         const auto resp =
-            get(*s,
-                "/api/viz/density?begin=0&end=100000&width=1000&summary=0"
-                "&duql=" +
-                    encode(query));
+            respond(s->router,
+                    "/api/viz/density?begin=0&end=100000&width=1000&summary=0"
+                    "&duql=" +
+                        encode(query));
         CHECK_MESSAGE(resp.status_code == 400, resp.body);
         // The refusal names the stage, so it is the sink guard that fired.
         CHECK(resp.body.find("stages such as 'sink'") != dstd::String::npos);
@@ -169,7 +129,7 @@ TEST_SUITE("viz_errors") {
               "/api/viz/stats?begin=0&end=100000&summary=0",
               "/api/viz/counters?begin=0&end=100000&summary=0",
               "/api/viz/histogram?begin=0&end=100000&summary=0"}) {
-            const auto resp = get(*s, endpoint);
+            const auto resp = respond(s->router, endpoint);
             INFO(endpoint, ": ", resp.body);
             CHECK(resp.status_code == 500);
             CHECK_FALSE(resp.body.empty());

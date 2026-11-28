@@ -19,13 +19,22 @@ Document::Document(Document&&) noexcept = default;
 Document& Document::operator=(Document&&) noexcept = default;
 Document::~Document() = default;
 
-dstd::Result<Document> Document::parse(dstd::String text,
-                                       dstd::StringView source_name) {
+namespace {
+
+dstd::UniquePtr<DocumentStorage> storage_of(dstd::String text) {
     auto storage = dstd::make_unique<DocumentStorage>();
     storage->text = std::move(text);
     const std::size_t bom = bom_size(storage->text);
     storage->base = storage->text.data() + bom;
     storage->size = storage->text.size() - bom;
+    return storage;
+}
+
+}  // namespace
+
+dstd::Result<Document> Document::parse(dstd::String text,
+                                       dstd::StringView source_name) {
+    auto storage = storage_of(std::move(text));
     if (storage->lines.build(dstd::StringView(storage->base, storage->size)) ==
         BuildResult::Invalid)
         return line_problem_error(storage->lines.problem, source_name, 1);
@@ -35,11 +44,7 @@ dstd::Result<Document> Document::parse(dstd::String text,
 dstd::Result<Document> Document::parse(dstd::String text,
                                        dstd::StringView source_name,
                                        RunJobs run_jobs) {
-    auto storage = dstd::make_unique<DocumentStorage>();
-    storage->text = std::move(text);
-    const std::size_t bom = bom_size(storage->text);
-    storage->base = storage->text.data() + bom;
-    storage->size = storage->text.size() - bom;
+    auto storage = storage_of(std::move(text));
     if (storage->lines.build_parallel(
             dstd::StringView(storage->base, storage->size), run_jobs) ==
         BuildResult::Invalid)

@@ -23,106 +23,113 @@
 #define HWY_TARGET_INCLUDE "dftracer/utils/dataframe/kernels/prims.cpp"
 #include <hwy/foreach_target.h>  // must precede highway.h
 #include <hwy/highway.h>
+// clang-format off
+#include <dftracer/utils/dataframe/internal/simd_loops-inl.h>
+// clang-format on
 
 HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
 namespace HWY_NAMESPACE {
 
+// out[k] = vec_op(a[k]) a vector at a time, then scalar_op(a[k]) for the tail.
+template <class VecOp, class ScalarOp>
+void MapU64(const std::uint64_t* a, std::uint64_t* out, std::size_t n,
+            VecOp vec_op, ScalarOp scalar_op) {
+    const hwy::HWY_NAMESPACE::ScalableTag<std::uint64_t> d;
+    std::size_t i = for_each_vector(d, n, [&](std::size_t k) HWY_ATTR {
+        hwy::HWY_NAMESPACE::StoreU(
+            vec_op(d, hwy::HWY_NAMESPACE::LoadU(d, a + k)), d, out + k);
+    });
+    for (; i < n; ++i) out[i] = static_cast<std::uint64_t>(scalar_op(a[i]));
+}
+
+// `top` minus the leading zero count, or 0 for a zero lane.
+template <class D, class V>
+HWY_INLINE V ZeroOrTopMinusClz(D d, V x, std::uint64_t top) {
+    const auto r =
+        hwy::HWY_NAMESPACE::Sub(hwy::HWY_NAMESPACE::Set(d, top),
+                                hwy::HWY_NAMESPACE::LeadingZeroCount(x));
+    return hwy::HWY_NAMESPACE::IfThenElseZero(
+        hwy::HWY_NAMESPACE::Ne(x, hwy::HWY_NAMESPACE::Zero(d)), r);
+}
+
 void PrimImpl(std::int32_t op, const std::uint64_t* a, std::int64_t* out_i64,
               std::size_t n) {
     auto* out = reinterpret_cast<std::uint64_t*>(out_i64);
-    const hwy::HWY_NAMESPACE::ScalableTag<std::uint64_t> d;
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-    const auto zero = hwy::HWY_NAMESPACE::Zero(d);
-    std::size_t i = 0;
-
     switch (static_cast<Prim>(op)) {
         case Prim::Ilog2:
-            for (; i + lanes <= n; i += lanes) {
-                const auto x = hwy::HWY_NAMESPACE::LoadU(d, a + i);
-                auto r = hwy::HWY_NAMESPACE::Sub(
-                    hwy::HWY_NAMESPACE::Set(d, 63),
-                    hwy::HWY_NAMESPACE::LeadingZeroCount(x));
-                r = hwy::HWY_NAMESPACE::IfThenElseZero(
-                    hwy::HWY_NAMESPACE::Ne(x, zero), r);
-                hwy::HWY_NAMESPACE::StoreU(r, d, out + i);
-            }
-            for (; i < n; ++i)
-                out[i] = static_cast<std::uint64_t>(
-                    dftracer::utils::dstd::bits::ilog2_u64(a[i]));
+            MapU64(
+                a, out, n,
+                [](auto d, auto x)
+                    HWY_ATTR { return ZeroOrTopMinusClz(d, x, 63); },
+                [](std::uint64_t x) {
+                    return dftracer::utils::dstd::bits::ilog2_u64(x);
+                });
             break;
         case Prim::BitWidth:
-            for (; i + lanes <= n; i += lanes) {
-                const auto x = hwy::HWY_NAMESPACE::LoadU(d, a + i);
-                auto r = hwy::HWY_NAMESPACE::Sub(
-                    hwy::HWY_NAMESPACE::Set(d, 64),
-                    hwy::HWY_NAMESPACE::LeadingZeroCount(x));
-                r = hwy::HWY_NAMESPACE::IfThenElseZero(
-                    hwy::HWY_NAMESPACE::Ne(x, zero), r);
-                hwy::HWY_NAMESPACE::StoreU(r, d, out + i);
-            }
-            for (; i < n; ++i)
-                out[i] = static_cast<std::uint64_t>(
-                    dftracer::utils::dstd::bits::bit_width_u64(a[i]));
+            MapU64(
+                a, out, n,
+                [](auto d, auto x)
+                    HWY_ATTR { return ZeroOrTopMinusClz(d, x, 64); },
+                [](std::uint64_t x) {
+                    return dftracer::utils::dstd::bits::bit_width_u64(x);
+                });
             break;
         case Prim::Popcount:
-            for (; i + lanes <= n; i += lanes)
-                hwy::HWY_NAMESPACE::StoreU(
-                    hwy::HWY_NAMESPACE::PopulationCount(
-                        hwy::HWY_NAMESPACE::LoadU(d, a + i)),
-                    d, out + i);
-            for (; i < n; ++i)
-                out[i] = static_cast<std::uint64_t>(
-                    dftracer::utils::dstd::bits::popcount_u64(a[i]));
+            MapU64(
+                a, out, n,
+                [](auto, auto x)
+                    HWY_ATTR { return hwy::HWY_NAMESPACE::PopulationCount(x); },
+                [](std::uint64_t x) {
+                    return dftracer::utils::dstd::bits::popcount_u64(x);
+                });
             break;
         case Prim::Clz:
-            for (; i + lanes <= n; i += lanes)
-                hwy::HWY_NAMESPACE::StoreU(
-                    hwy::HWY_NAMESPACE::LeadingZeroCount(
-                        hwy::HWY_NAMESPACE::LoadU(d, a + i)),
-                    d, out + i);
-            for (; i < n; ++i)
-                out[i] = static_cast<std::uint64_t>(
-                    dftracer::utils::dstd::bits::clz_u64(a[i]));
+            MapU64(
+                a, out, n,
+                [](auto, auto x) HWY_ATTR {
+                    return hwy::HWY_NAMESPACE::LeadingZeroCount(x);
+                },
+                [](std::uint64_t x) {
+                    return dftracer::utils::dstd::bits::clz_u64(x);
+                });
             break;
         case Prim::Ctz:
-            for (; i + lanes <= n; i += lanes)
-                hwy::HWY_NAMESPACE::StoreU(
-                    hwy::HWY_NAMESPACE::TrailingZeroCount(
-                        hwy::HWY_NAMESPACE::LoadU(d, a + i)),
-                    d, out + i);
-            for (; i < n; ++i)
-                out[i] = static_cast<std::uint64_t>(
-                    dftracer::utils::dstd::bits::ctz_u64(a[i]));
+            MapU64(
+                a, out, n,
+                [](auto, auto x) HWY_ATTR {
+                    return hwy::HWY_NAMESPACE::TrailingZeroCount(x);
+                },
+                [](std::uint64_t x) {
+                    return dftracer::utils::dstd::bits::ctz_u64(x);
+                });
             break;
-        case Prim::Mix64: {
-            const auto k1 = hwy::HWY_NAMESPACE::Set(
-                d, dftracer::utils::dstd::hash::GOLDEN_RATIO);
-            const auto m1 = hwy::HWY_NAMESPACE::Set(
-                d, dftracer::utils::dstd::hash::SPLITMIX64_MUL1);
-            const auto m2 = hwy::HWY_NAMESPACE::Set(
-                d, dftracer::utils::dstd::hash::SPLITMIX64_MUL2);
-            for (; i + lanes <= n; i += lanes) {
-                auto x = hwy::HWY_NAMESPACE::Add(
-                    hwy::HWY_NAMESPACE::LoadU(d, a + i), k1);
-                x = hwy::HWY_NAMESPACE::Mul(
-                    hwy::HWY_NAMESPACE::Xor(
-                        x, hwy::HWY_NAMESPACE::ShiftRight<30>(x)),
-                    m1);
-                x = hwy::HWY_NAMESPACE::Mul(
-                    hwy::HWY_NAMESPACE::Xor(
-                        x, hwy::HWY_NAMESPACE::ShiftRight<27>(x)),
-                    m2);
-                x = hwy::HWY_NAMESPACE::Xor(
-                    x, hwy::HWY_NAMESPACE::ShiftRight<31>(x));
-                hwy::HWY_NAMESPACE::StoreU(x, d, out + i);
-            }
-            for (; i < n; ++i)
-                out[i] = dftracer::utils::dstd::hash::splitmix64(a[i]);
+        case Prim::Mix64:
+            MapU64(
+                a, out, n,
+                [](auto d, auto v) HWY_ATTR {
+                    auto x = hwy::HWY_NAMESPACE::Add(
+                        v, hwy::HWY_NAMESPACE::Set(
+                               d, dftracer::utils::dstd::hash::GOLDEN_RATIO));
+                    x = hwy::HWY_NAMESPACE::Mul(
+                        hwy::HWY_NAMESPACE::Xor(
+                            x, hwy::HWY_NAMESPACE::ShiftRight<30>(x)),
+                        hwy::HWY_NAMESPACE::Set(
+                            d, dftracer::utils::dstd::hash::SPLITMIX64_MUL1));
+                    x = hwy::HWY_NAMESPACE::Mul(
+                        hwy::HWY_NAMESPACE::Xor(
+                            x, hwy::HWY_NAMESPACE::ShiftRight<27>(x)),
+                        hwy::HWY_NAMESPACE::Set(
+                            d, dftracer::utils::dstd::hash::SPLITMIX64_MUL2));
+                    return hwy::HWY_NAMESPACE::Xor(
+                        x, hwy::HWY_NAMESPACE::ShiftRight<31>(x));
+                },
+                [](std::uint64_t x) {
+                    return dftracer::utils::dstd::hash::splitmix64(x);
+                });
             break;
-        }
         default:
-            for (; i < n; ++i) out[i] = 0;
+            for (std::size_t i = 0; i < n; ++i) out[i] = 0;
     }
 }
 
@@ -141,14 +148,9 @@ dftu_series* prim_col(const dftu_series* a, std::int32_t op) {
     if (a == nullptr || a->encoding != Encoding::Flat) return nullptr;
     if (a->type != TypeId::Int64 && a->type != TypeId::Uint64) return nullptr;
 
-    auto* out = new dftu_series();
-    out->type = TypeId::Int64;
-    out->encoding = Encoding::Flat;
-    out->length = a->length;
-    out->null_count = a->null_count;
-    out->validity = a->validity;
-    out->data =
-        new_buffer(static_cast<std::size_t>(a->length) * sizeof(std::int64_t));
+    auto* out = new_flat_like(
+        *a, TypeId::Int64,
+        static_cast<std::size_t>(a->length) * sizeof(std::int64_t));
 
     const auto* in = reinterpret_cast<const std::uint64_t*>(a->data.data());
     auto* o = reinterpret_cast<std::int64_t*>(writable(out->data));

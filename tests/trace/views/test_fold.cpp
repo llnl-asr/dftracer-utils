@@ -14,6 +14,7 @@
 #include <simdjson.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/views/fold_event_helpers.h>
 #include <trace/views/test_view_common.h>
 
 #include <array>
@@ -31,22 +32,21 @@ using namespace dftu_utils_test;
 using namespace test_view_common;
 
 using namespace dftracer::utils::trace::views::detail;
+using namespace fold_event_helpers;
 
 namespace {
 
-FoldEvent extract_fold_event(simdjson::dom::element root,
-                             dstd::StringIntern& intern, bool needs_args,
-                             const dstd::Vector<dstd::String>* extra = nullptr,
-                             bool capture_schema = false) {
-    FoldEvent ev;
-    extract_fold_event_into(ev, root, intern, needs_args, extra,
-                            capture_schema);
-    return ev;
-}
-
-dstd::String padded(dstd::String s) {
-    s.resize(s.size() + simdjson::SIMDJSON_PADDING, '\0');
-    return s;
+void add_indexed_mixed_file(ViewPlan& plan, TestEnvironment& env) {
+    dstd::String gz = create_mixed_trace(env, 30, 20);
+    dstd::String idx = dstd::String(determine_index_path(gz, ""));
+    StringSink s;
+    dftu_utils_test::ok(View::from_file(dstd::String(gz), dstd::String(idx))
+                            .sink_json(s)
+                            .get());
+    ViewFile f;
+    f.file_path = gz;
+    f.index_path = idx;
+    plan.files.push_back(f);
 }
 
 // A minimal fold: counts events and sums ts, to validate the traversal
@@ -564,17 +564,7 @@ TEST_SUITE("Fold") {
         TestEnvironment env_a(200), env_b(200), env_c(200), env_d(200);
         ViewPlan plan;
         for (TestEnvironment* env : {&env_a, &env_b, &env_c, &env_d}) {
-            dstd::String gz = create_mixed_trace(*env, 30, 20);
-            dstd::String idx = dstd::String(determine_index_path(gz, ""));
-            StringSink s;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
-                    .sink_json(s)
-                    .get());
-            ViewFile f;
-            f.file_path = gz;
-            f.index_path = idx;
-            plan.files.push_back(f);
+            add_indexed_mixed_file(plan, *env);
         }
         ViewDefinition vdef;
         vdef.include_metadata = false;
@@ -615,17 +605,7 @@ TEST_SUITE("Fold") {
         ViewPlan plan;
         for (int i = 0; i < 8; ++i) {
             envs.push_back(dstd::make_unique<TestEnvironment>(200));
-            dstd::String gz = create_mixed_trace(*envs.back(), 30, 20);
-            dstd::String idx = dstd::String(determine_index_path(gz, ""));
-            StringSink s;
-            dftu_utils_test::ok(
-                View::from_file(dstd::String(gz), dstd::String(idx))
-                    .sink_json(s)
-                    .get());
-            ViewFile f;
-            f.file_path = gz;
-            f.index_path = idx;
-            plan.files.push_back(f);
+            add_indexed_mixed_file(plan, *envs.back());
         }
         ViewDefinition vdef;
         vdef.include_metadata = false;

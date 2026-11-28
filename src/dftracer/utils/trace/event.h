@@ -319,6 +319,18 @@ struct DFTracerEvent {
         return has_ph;
     }
 
+    static void read_uint64(simdjson::ondemand::value& val,
+                            std::uint64_t& out) {
+        auto r = val.get_uint64();
+        if (!r.error()) out = r.value_unsafe();
+    }
+
+    template <class Text>
+    static void read_string(simdjson::ondemand::value& val, Text& out) {
+        auto r = val.get_string();
+        if (!r.error()) out = r.value_unsafe();
+    }
+
     static bool parse_ondemand(json::JsonParser& parser, DFTracerEvent& out) {
         bool has_ph = false;
         parser.for_each_field([&](dstd::StringView key,
@@ -329,23 +341,17 @@ struct DFTracerEvent {
             } else if (key == "type") {
                 out.type = read_event_type(val);
             } else if (key == "id") {
-                auto r = val.get_uint64();
-                if (!r.error()) out.id = r.value_unsafe();
+                read_uint64(val, out.id);
             } else if (key == "name") {
-                auto r = val.get_string();
-                if (!r.error()) out.name = r.value_unsafe();
+                read_string(val, out.name);
             } else if (key == "cat") {
-                auto r = val.get_string();
-                if (!r.error()) out.cat = r.value_unsafe();
+                read_string(val, out.cat);
             } else if (key == "pid") {
-                auto r = val.get_uint64();
-                if (!r.error()) out.pid = r.value_unsafe();
+                read_uint64(val, out.pid);
             } else if (key == "tid") {
-                auto r = val.get_uint64();
-                if (!r.error()) out.tid = r.value_unsafe();
+                read_uint64(val, out.tid);
             } else if (key == "ts") {
-                auto r = val.get_uint64();
-                if (!r.error()) out.ts = r.value_unsafe();
+                read_uint64(val, out.ts);
             } else if (key == "dur") {
                 auto r = val.get_uint64();
                 if (!r.error()) {

@@ -187,13 +187,69 @@ dftu_status checked_pair(dftu_ctx* ctx, const dftu_store_snapshot_t* snapshot,
     return DFTU_OK;
 }
 
+template <class T>
+dftu_status clear_out(dftu_ctx* ctx, T** out, dstd::StringView what) {
+    if (out == nullptr)
+        return host_fail(ctx, DFTU_E_INVALID,
+                         dstd::fmt<"dftu.svc.store: {} out is NULL">(what));
+    *out = nullptr;
+    return DFTU_OK;
+}
+
+// Calls `make(&inner, err)` and hands the plugin the result in a handle that
+// names this fold's store.
+template <class T, class Make>
+dftu_status hand_out(dftu_ctx* ctx, void* h, T** out, Make&& make) {
+    T* made = nullptr;
+    const dftu_status status =
+        call(ctx, [&](dftu_error* err) { return make(&made, err); });
+    if (status < 0) return status;
+    *out = own(fold_of(h)->store_identity(), made);
+    return DFTU_OK;
+}
+
+template <class T, class Free>
+void release_handle(T* handle, Free&& free_inner) {
+    if (handle == nullptr) return;
+    free_inner(inner_of<T>(handle));
+    free_owned(handle);
+}
+
+// Each on_* forwards `ctx` and the host handles to the store C ABI function
+// `fn` as `fn(inner..., args..., err)`.
+template <class Fn, class... Args>
+dftu_status on_batch(dftu_ctx* ctx, dftu_store_batch_t* batch, Fn fn,
+                     Args... args) {
+    dftu_store_batch_t* inner = nullptr;
+    if (const dftu_status st = handle_inner(ctx, batch, "batch", &inner);
+        st < 0)
+        return st;
+    return call(ctx, [&](dftu_error* err) { return fn(inner, args..., err); });
+}
+
+template <class Fn, class... Args>
+dftu_status on_snapshot(dftu_ctx* ctx, const dftu_store_snapshot_t* snapshot,
+                        const dftu_store_ns_t* ns, Fn fn, Args... args) {
+    if (const dftu_status st = checked_pair(ctx, snapshot, ns); st < 0)
+        return st;
+    return call(ctx, [&](dftu_error* err) {
+        return fn(inner_of<dftu_store_snapshot_t>(snapshot),
+                  inner_of<dftu_store_ns_t>(ns), args..., err);
+    });
+}
+
+template <class Fn, class... Args>
+dftu_status on_cursor(dftu_ctx* ctx, dftu_store_cursor_t* cursor, Fn fn,
+                      Args... args) {
+    if (cursor == nullptr) return handle_null(ctx, "cursor");
+    return call(ctx, [&](dftu_error* err) { return fn(cursor, args..., err); });
+}
+
 dftu_status store_ns(dftu_ctx* ctx, void* h, const char* name,
                      std::uint32_t format_version, dftu_store_fold_kind fold,
                      std::int32_t durable, std::int32_t shared,
                      dftu_store_ns_t** out) {
-    if (out == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "dftu.svc.store: ns out is NULL");
-    *out = nullptr;
+    if (const dftu_status st = clear_out(ctx, out, "ns"); st < 0) return st;
     dftu_store_t* store = nullptr;
     if (const dftu_status st = fold_store(ctx, h, &store); st < 0) return st;
     dstd::String full;
@@ -203,20 +259,14 @@ dftu_status store_ns(dftu_ctx* ctx, void* h, const char* name,
             &full);
         st < 0)
         return st;
-    dftu_store_ns_t* made = nullptr;
-    const dftu_status status = call(ctx, [&](dftu_error* err) {
+    return hand_out(ctx, h, out, [&](dftu_store_ns_t** made, dftu_error* err) {
         return ::dftu_store_ns(store, full.c_str(), format_version, fold,
-                               durable, shared, &made, err);
+                               durable, shared, made, err);
     });
-    if (status < 0) return status;
-    *out = own(fold_of(h)->store_identity(), made);
-    return DFTU_OK;
 }
 
 void store_ns_free(::dftu_store_ns_t* ns) {
-    if (ns == nullptr) return;
-    ::dftu_store_ns_free(inner_of<::dftu_store_ns_t>(ns));
-    free_owned(ns);
+    release_handle(ns, ::dftu_store_ns_free);
 }
 
 dftu_status store_batch(dftu_ctx* ctx, void* h, const dftu_store_ns_t* ns,
@@ -224,80 +274,48 @@ dftu_status store_batch(dftu_ctx* ctx, void* h, const dftu_store_ns_t* ns,
                         std::uint64_t params_hash,
                         const dftu_store_source_stat* sources,
                         std::uint64_t source_count, dftu_store_batch_t** out) {
-    if (out == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID,
-                         "dftu.svc.store: batch out is NULL");
-    *out = nullptr;
+    if (const dftu_status st = clear_out(ctx, out, "batch"); st < 0) return st;
     dftu_store_t* store = nullptr;
     if (const dftu_status st = checked_store(ctx, h, ns, "namespace", &store);
         st < 0)
         return st;
-    dftu_store_batch_t* made = nullptr;
-    const dftu_status status = call(ctx, [&](dftu_error* err) {
-        return ::dftu_store_batch(store, inner_of<dftu_store_ns_t>(ns), scope,
-                                  params_hash, sources, source_count, &made,
-                                  err);
-    });
-    if (status < 0) return status;
-    *out = own(fold_of(h)->store_identity(), made);
-    return DFTU_OK;
+    return hand_out(
+        ctx, h, out, [&](dftu_store_batch_t** made, dftu_error* err) {
+            return ::dftu_store_batch(store, inner_of<dftu_store_ns_t>(ns),
+                                      scope, params_hash, sources, source_count,
+                                      made, err);
+        });
 }
 
 void store_batch_free(::dftu_store_batch_t* batch) {
-    if (batch == nullptr) return;
-    ::dftu_store_batch_free(inner_of<::dftu_store_batch_t>(batch));
-    free_owned(batch);
+    release_handle(batch, ::dftu_store_batch_free);
 }
 
 dftu_status store_put(dftu_ctx* ctx, dftu_store_batch_t* batch,
                       const std::uint8_t* key, std::uint64_t key_size,
                       const std::uint8_t* value, std::uint64_t value_size) {
-    dftu_store_batch_t* inner = nullptr;
-    if (const dftu_status st = handle_inner(ctx, batch, "batch", &inner);
-        st < 0)
-        return st;
-    return call(ctx, [&](dftu_error* err) {
-        return ::dftu_store_batch_put(inner, key, key_size, value, value_size,
-                                      err);
-    });
+    return on_batch(ctx, batch, ::dftu_store_batch_put, key, key_size, value,
+                    value_size);
 }
 
 dftu_status store_fold(dftu_ctx* ctx, dftu_store_batch_t* batch,
                        const std::uint8_t* key, std::uint64_t key_size,
                        const std::uint8_t* value, std::uint64_t value_size) {
-    dftu_store_batch_t* inner = nullptr;
-    if (const dftu_status st = handle_inner(ctx, batch, "batch", &inner);
-        st < 0)
-        return st;
-    return call(ctx, [&](dftu_error* err) {
-        return ::dftu_store_batch_fold(inner, key, key_size, value, value_size,
-                                       err);
-    });
+    return on_batch(ctx, batch, ::dftu_store_batch_fold, key, key_size, value,
+                    value_size);
 }
 
 dftu_status store_erase(dftu_ctx* ctx, dftu_store_batch_t* batch,
                         const std::uint8_t* key, std::uint64_t key_size) {
-    dftu_store_batch_t* inner = nullptr;
-    if (const dftu_status st = handle_inner(ctx, batch, "batch", &inner);
-        st < 0)
-        return st;
-    return call(ctx, [&](dftu_error* err) {
-        return ::dftu_store_batch_erase(inner, key, key_size, err);
-    });
+    return on_batch(ctx, batch, ::dftu_store_batch_erase, key, key_size);
 }
 
 dftu_status store_erase_range(dftu_ctx* ctx, dftu_store_batch_t* batch,
                               const std::uint8_t* begin,
                               std::uint64_t begin_size, const std::uint8_t* end,
                               std::uint64_t end_size) {
-    dftu_store_batch_t* inner = nullptr;
-    if (const dftu_status st = handle_inner(ctx, batch, "batch", &inner);
-        st < 0)
-        return st;
-    return call(ctx, [&](dftu_error* err) {
-        return ::dftu_store_batch_erase_range(inner, begin, begin_size, end,
-                                              end_size, err);
-    });
+    return on_batch(ctx, batch, ::dftu_store_batch_erase_range, begin,
+                    begin_size, end, end_size);
 }
 
 // Commit only. The plugin has no flush of its own, so the host flushes its one
@@ -311,10 +329,7 @@ dftu_status store_commit(dftu_ctx* ctx, void* h, dftu_store_batch_t* batch) {
         st < 0) {
         // The store C ABI frees a batch on commit whether it commits or fails,
         // so a refused commit frees it here too.
-        if (batch != nullptr) {
-            ::dftu_store_batch_free(inner_of<::dftu_store_batch_t>(batch));
-            free_owned(batch);
-        }
+        store_batch_free(batch);
         return st;
     }
     dftu_store_batch_t* const inner = inner_of<dftu_store_batch_t>(batch);
@@ -326,38 +341,26 @@ dftu_status store_commit(dftu_ctx* ctx, void* h, dftu_store_batch_t* batch) {
 
 dftu_status store_snapshot(dftu_ctx* ctx, void* h,
                            dftu_store_snapshot_t** out) {
-    if (out == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID,
-                         "dftu.svc.store: snapshot out is NULL");
-    *out = nullptr;
+    if (const dftu_status st = clear_out(ctx, out, "snapshot"); st < 0)
+        return st;
     dftu_store_t* store = nullptr;
     if (const dftu_status st = fold_store(ctx, h, &store); st < 0) return st;
-    dftu_store_snapshot_t* made = nullptr;
-    const dftu_status status = call(ctx, [&](dftu_error* err) {
-        return ::dftu_store_snapshot(store, &made, err);
-    });
-    if (status < 0) return status;
-    *out = own(fold_of(h)->store_identity(), made);
-    return DFTU_OK;
+    return hand_out(ctx, h, out,
+                    [&](dftu_store_snapshot_t** made, dftu_error* err) {
+                        return ::dftu_store_snapshot(store, made, err);
+                    });
 }
 
 void store_snapshot_free(::dftu_store_snapshot_t* snapshot) {
-    if (snapshot == nullptr) return;
-    ::dftu_store_snapshot_free(inner_of<::dftu_store_snapshot_t>(snapshot));
-    free_owned(snapshot);
+    release_handle(snapshot, ::dftu_store_snapshot_free);
 }
 
 dftu_status store_get(dftu_ctx* ctx, const dftu_store_snapshot_t* snapshot,
                       const dftu_store_ns_t* ns, const dftu_store_scope* scope,
                       const std::uint8_t* key, std::uint64_t key_size,
                       dftu_store_value_t** out) {
-    if (const dftu_status st = checked_pair(ctx, snapshot, ns); st < 0)
-        return st;
-    return call(ctx, [&](dftu_error* err) {
-        return ::dftu_store_snapshot_get(
-            inner_of<dftu_store_snapshot_t>(snapshot),
-            inner_of<dftu_store_ns_t>(ns), scope, key, key_size, out, err);
-    });
+    return on_snapshot(ctx, snapshot, ns, ::dftu_store_snapshot_get, scope, key,
+                       key_size, out);
 }
 
 dftu_status store_multi_get(dftu_ctx* ctx,
@@ -366,13 +369,8 @@ dftu_status store_multi_get(dftu_ctx* ctx,
                             const dftu_store_scope* scope,
                             const dftu_store_bytes* keys, std::uint64_t n,
                             dftu_store_value_list_t** out) {
-    if (const dftu_status st = checked_pair(ctx, snapshot, ns); st < 0)
-        return st;
-    return call(ctx, [&](dftu_error* err) {
-        return ::dftu_store_snapshot_multi_get(
-            inner_of<dftu_store_snapshot_t>(snapshot),
-            inner_of<dftu_store_ns_t>(ns), scope, keys, n, out, err);
-    });
+    return on_snapshot(ctx, snapshot, ns, ::dftu_store_snapshot_multi_get,
+                       scope, keys, n, out);
 }
 
 dftu_status store_scan_prefix(dftu_ctx* ctx,
@@ -382,14 +380,8 @@ dftu_status store_scan_prefix(dftu_ctx* ctx,
                               const std::uint8_t* prefix,
                               std::uint64_t prefix_size,
                               dftu_store_cursor_t** out) {
-    if (const dftu_status st = checked_pair(ctx, snapshot, ns); st < 0)
-        return st;
-    return call(ctx, [&](dftu_error* err) {
-        return ::dftu_store_snapshot_scan_prefix(
-            inner_of<dftu_store_snapshot_t>(snapshot),
-            inner_of<dftu_store_ns_t>(ns), scope, prefix, prefix_size, out,
-            err);
-    });
+    return on_snapshot(ctx, snapshot, ns, ::dftu_store_snapshot_scan_prefix,
+                       scope, prefix, prefix_size, out);
 }
 
 dftu_status store_scan_range(dftu_ctx* ctx,
@@ -400,31 +392,19 @@ dftu_status store_scan_range(dftu_ctx* ctx,
                              std::uint64_t begin_size, const std::uint8_t* end,
                              std::uint64_t end_size,
                              dftu_store_cursor_t** out) {
-    if (const dftu_status st = checked_pair(ctx, snapshot, ns); st < 0)
-        return st;
-    return call(ctx, [&](dftu_error* err) {
-        return ::dftu_store_snapshot_scan_range(
-            inner_of<dftu_store_snapshot_t>(snapshot),
-            inner_of<dftu_store_ns_t>(ns), scope, begin, begin_size, end,
-            end_size, out, err);
-    });
+    return on_snapshot(ctx, snapshot, ns, ::dftu_store_snapshot_scan_range,
+                       scope, begin, begin_size, end, end_size, out);
 }
 
 // A cursor comes from a snapshot and is the store's own pointer, so it carries
 // no owner: the store refuses it by its directory, through its snapshot.
 dftu_status store_cursor_next(dftu_ctx* ctx, dftu_store_cursor_t* cursor) {
-    if (cursor == nullptr) return handle_null(ctx, "cursor");
-    return call(ctx, [&](dftu_error* err) {
-        return ::dftu_store_cursor_next(cursor, err);
-    });
+    return on_cursor(ctx, cursor, ::dftu_store_cursor_next);
 }
 
 dftu_status store_cursor_value(dftu_ctx* ctx, dftu_store_cursor_t* cursor,
                                dftu_store_bytes* out) {
-    if (cursor == nullptr) return handle_null(ctx, "cursor");
-    return call(ctx, [&](dftu_error* err) {
-        return ::dftu_store_cursor_value(cursor, out, err);
-    });
+    return on_cursor(ctx, cursor, ::dftu_store_cursor_value, out);
 }
 
 const dftu_svc_store STORE_VTABLE = {

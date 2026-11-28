@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -23,49 +24,24 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using namespace dftracer::utils::dataframe::test_types;
 
 namespace {
 
-Series i64s(dstd::Vector<std::int64_t> v) {
-    return Series::flat_i64(v.data(), static_cast<std::int64_t>(v.size()));
-}
-
-using I = dstd::Optional<std::int64_t>;
-const I NI = dstd::nullopt;
-
-dstd::Vector<I> i64_col(const DataFrame& df, dstd::StringView name) {
-    Series c = df.column(name);
-    REQUIRE(c.valid());
-    c = c.materialize();
-    dstd::Vector<I> out;
-    for (std::int64_t i = 0; i < c.length(); ++i) {
-        if (c.is_null(i))
-            out.emplace_back(dstd::nullopt);
-        else
-            out.emplace_back(c.data<std::int64_t>()[i]);
-    }
-    return out;
-}
-
 // pid = [1, 1, 1, 2], ts = [10, 20, 30, 5], dur = [1, 2, 3, 4]
 DataFrame make_events() {
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"pid", "ts", "dur"});
-    df.columns.push_back(i64s({1, 1, 1, 2}));
-    df.columns.push_back(i64s({10, 20, 30, 5}));
-    df.columns.push_back(i64s({1, 2, 3, 4}));
+    DataFrame df = frame({"pid", "ts", "dur"}, i64s({1, 1, 1, 2}),
+                         i64s({10, 20, 30, 5}), i64s({1, 2, 3, 4}));
     return df;
 }
 
-dftu_dataframe* to_abi(const DataFrame& df) {
-    dstd::Vector<const char*> names;
-    dstd::Vector<dftu_series*> cols;
-    for (std::size_t i = 0; i < df.names.size(); ++i) {
-        names.push_back(df.names[i].c_str());
-        cols.push_back(df.columns[i].share().release());
-    }
-    return dftu_dataframe_new(names.data(), cols.data(),
-                              static_cast<std::int32_t>(names.size()));
+// A row number "rn" and a running sum "cum" of "dur", as C ABI window specs.
+void row_number_and_running_sum(dftu_window_spec (&specs)[2]) {
+    specs[0].func = DFTU_WINDOW_ROW_NUMBER;
+    specs[0].out = "rn";
+    specs[1].func = DFTU_WINDOW_RUNNING_SUM;
+    specs[1].value = "dur";
+    specs[1].out = "cum";
 }
 
 }  // namespace
@@ -100,11 +76,8 @@ TEST_SUITE("frame ops") {
     }
 
     TEST_CASE("gap_fill: locf over a grid, with and without a range") {
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"pid", "ts", "v"});
-        df.columns.push_back(i64s({1, 1, 1}));
-        df.columns.push_back(i64s({0, 10, 30}));
-        df.columns.push_back(i64s({100, 110, 130}));
+        DataFrame df = frame({"pid", "ts", "v"}, i64s({1, 1, 1}),
+                             i64s({0, 10, 30}), i64s({100, 110, 130}));
         DataFrame locf = dftu_utils_test::ok(dataframe::gap_fill(
             df, dftu_utils_test::span_of<dstd::String>({"pid"}), "ts", 10,
             dftu_utils_test::span_of<dstd::String>({"v"}),
@@ -123,16 +96,10 @@ TEST_SUITE("frame ops") {
     TEST_CASE(
         "asof: backward match within a partition, tolerance drops far "
         "rows") {
-        DataFrame left;
-        left.names = dstd::make_shared_strings({"pid", "ts", "x"});
-        left.columns.push_back(i64s({1, 1, 2}));
-        left.columns.push_back(i64s({10, 25, 10}));
-        left.columns.push_back(i64s({1, 2, 3}));
-        DataFrame right;
-        right.names = dstd::make_shared_strings({"pid", "ts", "y"});
-        right.columns.push_back(i64s({1, 1, 2}));
-        right.columns.push_back(i64s({5, 20, 50}));
-        right.columns.push_back(i64s({50, 200, 500}));
+        DataFrame left = frame({"pid", "ts", "x"}, i64s({1, 1, 2}),
+                               i64s({10, 25, 10}), i64s({1, 2, 3}));
+        DataFrame right = frame({"pid", "ts", "y"}, i64s({1, 1, 2}),
+                                i64s({5, 20, 50}), i64s({50, 200, 500}));
         DataFrame out = dftu_utils_test::ok(dataframe::asof(
             left, right, "ts", dftu_utils_test::span_of<dstd::String>({"pid"}),
             dataframe::AsofDirection::Backward, dstd::nullopt));
@@ -151,14 +118,9 @@ TEST_SUITE("frame ops") {
     }
 
     TEST_CASE("interval: point in [lo, hi], outer keeps the unmatched point") {
-        DataFrame left;
-        left.names = dstd::make_shared_strings({"p"});
-        left.columns.push_back(i64s({5, 15, 99}));
-        DataFrame right;
-        right.names = dstd::make_shared_strings({"lo", "hi", "tag"});
-        right.columns.push_back(i64s({0, 10}));
-        right.columns.push_back(i64s({10, 20}));
-        right.columns.push_back(i64s({1, 2}));
+        DataFrame left = test_types::frame({"p"}, i64s({5, 15, 99}));
+        DataFrame right = frame({"lo", "hi", "tag"}, i64s({0, 10}),
+                                i64s({10, 20}), i64s({1, 2}));
         DataFrame inner = dftu_utils_test::ok(
             dataframe::interval(left, right, "p", "lo", "hi", {}, false));
         CHECK(dstd::to_strings(inner.names) ==
@@ -185,11 +147,7 @@ TEST_SUITE("frame ops") {
         const char* pid[1] = {"pid"};
         const char* ts[1] = {"ts"};
         dftu_window_spec specs[2] = {};
-        specs[0].func = DFTU_WINDOW_ROW_NUMBER;
-        specs[0].out = "rn";
-        specs[1].func = DFTU_WINDOW_RUNNING_SUM;
-        specs[1].value = "dur";
-        specs[1].out = "cum";
+        row_number_and_running_sum(specs);
         OpArgs warg;
         warg.strlist(1, {pid, 1}).strlist(2, {ts, 1}).winlist(3, specs);
         dataframe::LazyFrame plan =
@@ -230,11 +188,7 @@ TEST_SUITE("frame ops") {
         const char* pid[1] = {"pid"};
         const char* ts[1] = {"ts"};
         dftu_window_spec specs[2] = {};
-        specs[0].func = DFTU_WINDOW_ROW_NUMBER;
-        specs[0].out = "rn";
-        specs[1].func = DFTU_WINDOW_RUNNING_SUM;
-        specs[1].value = "dur";
-        specs[1].out = "cum";
+        row_number_and_running_sum(specs);
         OpArgs warg;
         warg.strlist(1, {pid, 1}).strlist(2, {ts, 1}).winlist(3, specs);
         dftu_dataframe* w = dftu_op_run_frame(window_op, fin, 1, warg);

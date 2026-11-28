@@ -28,10 +28,22 @@ dstd::Error callback_failure(::dftu_status status, dstd::StringView message) {
         .error();
 }
 
+dstd::Result<void> callback_result(dftu_status status,
+                                   const plugins::AbiContext& ctx) {
+    if (status < 0)
+        return dstd::Unexpected<dstd::Error>(
+            callback_failure(status, ctx.message()));
+    return {};
+}
+
 void append_out(void* self, const void* data, std::uint64_t len) {
     if (!data) return;
     static_cast<trace::index::extensions::ExtensionOut*>(self)->append(
         dstd::StringView(static_cast<const char*>(data), len));
+}
+
+::dftu_index_out index_sink(trace::index::extensions::ExtensionOut& out) {
+    return {sizeof(::dftu_index_out), &out, append_out};
 }
 
 class PluginIndexBuilder final
@@ -53,10 +65,7 @@ class PluginIndexBuilder final
         plugins::AbiContext ctx;
         const dftu_status status =
             vt_.step(ctx.get(), builder_, lines_.data(), lines_.size());
-        if (status < 0)
-            return dstd::Unexpected<dstd::Error>(
-                callback_failure(status, ctx.message()));
-        return {};
+        return callback_result(status, ctx);
     }
 
     dstd::Result<void> step_column(dstd::StringView name,
@@ -67,36 +76,27 @@ class PluginIndexBuilder final
         const dftu_status status = vt_.step_column(
             ctx.get(), builder_, path.c_str(),
             static_cast<std::uint32_t>(path.size()), column.handle());
-        if (status < 0)
-            return dstd::Unexpected<dstd::Error>(
-                callback_failure(status, ctx.message()));
-        return {};
+        return callback_result(status, ctx);
     }
 
     dstd::Result<void> finish_granule(
         std::uint64_t granule,
         trace::index::extensions::ExtensionOut& out) override {
-        const ::dftu_index_out sink{sizeof(::dftu_index_out), &out, append_out};
+        const ::dftu_index_out sink = index_sink(out);
         plugins::AbiContext ctx;
         const dftu_status status =
             vt_.finish_granule(ctx.get(), builder_, granule, &sink);
-        if (status < 0)
-            return dstd::Unexpected<dstd::Error>(
-                callback_failure(status, ctx.message()));
-        return {};
+        return callback_result(status, ctx);
     }
 
     bool has_finish_file() const override { return vt_.finish_file != nullptr; }
 
     dstd::Result<void> finish_file(
         trace::index::extensions::ExtensionOut& out) override {
-        const ::dftu_index_out sink{sizeof(::dftu_index_out), &out, append_out};
+        const ::dftu_index_out sink = index_sink(out);
         plugins::AbiContext ctx;
         const dftu_status status = vt_.finish_file(ctx.get(), builder_, &sink);
-        if (status < 0)
-            return dstd::Unexpected<dstd::Error>(
-                callback_failure(status, ctx.message()));
-        return {};
+        return callback_result(status, ctx);
     }
 
    private:
@@ -206,10 +206,7 @@ class PluginIndexExtension final : public trace::index::extensions::Extension {
     static dstd::Result<trace::index::extensions::ExtensionPtr> make(
         dstd::StringView name, const ::dftu_index_extension* vt, void* self,
         dstd::SharedPtr<PluginLibrary> library) {
-        if (!vt ||
-            !plugin_struct_size_ok(
-                PluginStruct::IndexExtension, vt->struct_size,
-                static_cast<std::uint32_t>(sizeof(::dftu_index_extension)))) {
+        if (!vt || !plugin_struct_fits(PluginStruct::IndexExtension, vt)) {
             return common::make_error<
                 "index extension '{}' refused: struct_size {} is outside "
                 "[{}, {}]">(
@@ -218,10 +215,8 @@ class PluginIndexExtension final : public trace::index::extensions::Extension {
                 plugin_struct_min_size(PluginStruct::IndexExtension),
                 static_cast<std::uint32_t>(sizeof(::dftu_index_extension)));
         }
-        ::dftu_index_extension vt_copy{};
-        common::copy_struct(
-            &vt_copy, sizeof(vt_copy), vt, vt->struct_size,
-            plugin_struct_min_size(PluginStruct::IndexExtension));
+        const auto vt_copy =
+            copy_plugin_record(PluginStruct::IndexExtension, vt);
         if (!vt_copy.make_builder || !vt_copy.finish_granule ||
             !vt_copy.destroy_builder || !vt_copy.compile ||
             !vt_copy.may_match || !vt_copy.release) {

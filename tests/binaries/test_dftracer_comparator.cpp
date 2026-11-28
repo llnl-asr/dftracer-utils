@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/cli_tool.h>
+#include <binaries/json_root.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -34,8 +36,8 @@ dstd::String find_gen_binary() {
         "DFTRACER_UTILS_GEN_FAKE_TRACE_PATH", "dftracer_gen_fake_trace");
 }
 
-dstd::String create_pfw_gz(dftu_utils_test::TestEnvironment& env,
-                           int /* event_count */, int id) {
+dstd::String generate_pfw_gz(dftu_utils_test::TestEnvironment& env,
+                             int /* event_count */, int id) {
     auto gen = find_gen_binary();
     if (gen.empty()) return "";
 
@@ -91,6 +93,22 @@ dstd::String read_file(dstd::String path) {
 
 bool contains(dstd::StringView haystack, dstd::StringView needle) {
     return haystack.find(needle) != dstd::String::npos;
+}
+
+struct Compared {
+    int rc = 0;
+    dstd::String content;
+};
+
+// Runs the comparator with `flags`, its report going to `<env dir>/<out_name>`.
+Compared compare(dstd::CStringView binary,
+                 const dftu_utils_test::TestEnvironment& env,
+                 dstd::StringView out_name, dstd::Vector<dstd::String> flags) {
+    const dstd::String output = env.dir() + "/" + dstd::String(out_name);
+    Compared c;
+    c.rc = run_comparator(binary, flags, output);
+    c.content = read_file(output);
+    return c;
 }
 
 // Peak resident set of the child, from wait4. Returns 0 on a failed run.
@@ -245,11 +263,8 @@ std::uint64_t counted_events(dstd::String binary, dstd::StringView trace,
                             dstd::String(trace), "--format", "json", "-q",
                             dstd::String(query)},
                            out) == 0);
-    const dstd::String content = read_file(out);
-    simdjson::dom::parser parser;
-    auto doc = parser.parse(simdjson::padded_string(content));
-    REQUIRE(!doc.error());
-    for (auto m : doc["nodes"].at(0)["summary"]["metrics"]) {
+    const dftu_utils_test::JsonRoot doc(read_file(out));
+    for (auto m : doc.root["nodes"].at(0)["summary"]["metrics"]) {
         dstd::StringView name;
         if (m["name"].get(name) == simdjson::SUCCESS && name == "count") {
             double v = 0;
@@ -292,42 +307,28 @@ void count_changes(simdjson::dom::element e, std::size_t& metrics,
 
 TEST_SUITE("DFTracerComparator") {
     TEST_CASE("binary exists") {
-        auto binary = find_comparator_binary();
-        if (binary.empty()) {
-            MESSAGE(
-                "dftracer_comparator binary not found, skipping. "
-                "Set DFTRACER_UTILS_COMPARATOR_PATH env to specify location.");
-            return;
-        }
-        CHECK(!binary.empty());
+        dftu_utils_test::check_binary_exists(find_comparator_binary(),
+                                             "dftracer_comparator",
+                                             "DFTRACER_UTILS_COMPARATOR_PATH");
     }
 
     TEST_CASE("help flag") {
         auto binary = find_comparator_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_comparator binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
         int rc = run_comparator(binary, {"--help"});
         CHECK(rc == 0);
     }
 
     TEST_CASE("missing arguments") {
         auto binary = find_comparator_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_comparator binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
         int rc = run_comparator(binary, {});
         CHECK(rc != 0);
     }
 
     TEST_CASE("a trace compared with itself shows no change") {
         auto binary = find_comparator_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_comparator binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
         const dstd::String traces = env.dir() + "/traces";
@@ -366,12 +367,9 @@ TEST_SUITE("DFTracerComparator") {
                                 "--variant-index-dir", env.dir() + "/idx_var",
                                 "--format", "json", "--executor-threads", "16"},
                                out) == 0);
-        const dstd::String content = read_file(out);
-        simdjson::dom::parser parser;
-        auto doc = parser.parse(simdjson::padded_string(content));
-        REQUIRE(!doc.error());
+        const dftu_utils_test::JsonRoot doc(read_file(out));
         std::size_t metrics = 0, changed = 0, regressions = 0;
-        count_changes(doc.value(), metrics, changed, regressions);
+        count_changes(doc.root, metrics, changed, regressions);
         CHECK(metrics > 0);
         CHECK(changed == 0);
         CHECK(regressions == 0);
@@ -379,67 +377,51 @@ TEST_SUITE("DFTracerComparator") {
 
     TEST_CASE("basic comparison - same file") {
         auto binary = find_comparator_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_comparator binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        auto f = create_pfw_gz(env, 100, 0);
+        auto f = generate_pfw_gz(env, 100, 0);
         REQUIRE(!f.empty());
 
-        dstd::String output = env.dir() + "/cmp_output.txt";
-        int rc = run_comparator(binary,
-                                {"--baseline", f, "--variant", f, "--no-color",
-                                 "-q", R"(cat == "POSIX")"},
-                                output);
-        CHECK(rc == 0);
-
-        auto content = read_file(output);
-        REQUIRE(!content.empty());
-        CHECK(contains(content, "SUMMARY"));
-        CHECK(contains(content, "count"));
-        CHECK(contains(content, "Comparison:"));
-        CHECK(contains(content, "+0.0%"));
+        const Compared c = compare(binary, env, "cmp_output.txt",
+                                   {"--baseline", f, "--variant", f,
+                                    "--no-color", "-q", R"(cat == "POSIX")"});
+        CHECK(c.rc == 0);
+        REQUIRE(!c.content.empty());
+        CHECK(contains(c.content, "SUMMARY"));
+        CHECK(contains(c.content, "count"));
+        CHECK(contains(c.content, "Comparison:"));
+        CHECK(contains(c.content, "+0.0%"));
     }
 
     TEST_CASE("basic comparison - two different files") {
         auto binary = find_comparator_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_comparator binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        auto baseline = create_pfw_gz(env, 100, 0);
-        auto variant = create_pfw_gz(env, 200, 1);
+        auto baseline = generate_pfw_gz(env, 100, 0);
+        auto variant = generate_pfw_gz(env, 200, 1);
         REQUIRE(!baseline.empty());
         REQUIRE(!variant.empty());
 
-        dstd::String output = env.dir() + "/cmp_diff.txt";
-        int rc = run_comparator(binary,
-                                {"--baseline", baseline, "--variant", variant,
-                                 "--no-color", "-q", R"(cat == "POSIX")"},
-                                output);
-        CHECK(rc == 0);
-
-        auto content = read_file(output);
-        REQUIRE(!content.empty());
-        CHECK(contains(content, "SUMMARY"));
-        CHECK(contains(content, "count"));
-        CHECK(contains(content, "Comparison:"));
+        const Compared c =
+            compare(binary, env, "cmp_diff.txt",
+                    {"--baseline", baseline, "--variant", variant, "--no-color",
+                     "-q", R"(cat == "POSIX")"});
+        CHECK(c.rc == 0);
+        REQUIRE(!c.content.empty());
+        CHECK(contains(c.content, "SUMMARY"));
+        CHECK(contains(c.content, "count"));
+        CHECK(contains(c.content, "Comparison:"));
     }
 
     TEST_CASE("directory comparison") {
         auto binary = find_comparator_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_comparator binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
@@ -464,55 +446,46 @@ TEST_SUITE("DFTracerComparator") {
                 dstd::fs::rename(f, var_dir + "/trace_0.pfw.gz").has_value());
         }
 
-        dstd::String output = env.dir() + "/cmp_dir.txt";
-        int rc = run_comparator(binary,
-                                {"--baseline", base_dir, "--variant", var_dir,
-                                 "--no-color", "-q", R"(cat == "POSIX")"},
-                                output);
-        CHECK(rc == 0);
-
-        auto content = read_file(output);
-        REQUIRE(!content.empty());
-        CHECK(contains(content, "SUMMARY"));
-        CHECK(contains(content, "Comparison:"));
+        const Compared c =
+            compare(binary, env, "cmp_dir.txt",
+                    {"--baseline", base_dir, "--variant", var_dir, "--no-color",
+                     "-q", R"(cat == "POSIX")"});
+        CHECK(c.rc == 0);
+        REQUIRE(!c.content.empty());
+        CHECK(contains(c.content, "SUMMARY"));
+        CHECK(contains(c.content, "Comparison:"));
     }
 
     TEST_CASE("json output - valid structure") {
         auto binary = find_comparator_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_comparator binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        auto f = create_pfw_gz(env, 50, 0);
+        auto f = generate_pfw_gz(env, 50, 0);
         REQUIRE(!f.empty());
 
-        dstd::String output = env.dir() + "/cmp_json.txt";
-        int rc = run_comparator(binary,
-                                {"--baseline", f, "--variant", f, "--format",
-                                 "json", "-q", R"(cat == "POSIX")"},
-                                output);
-        CHECK(rc == 0);
-
-        auto content = read_file(output);
-        REQUIRE(!content.empty());
+        const Compared c = compare(binary, env, "cmp_json.txt",
+                                   {"--baseline", f, "--variant", f, "--format",
+                                    "json", "-q", R"(cat == "POSIX")"});
+        CHECK(c.rc == 0);
+        REQUIRE(!c.content.empty());
 
         // Parse JSON
-        simdjson::dom::parser parser;
-        auto result = parser.parse(simdjson::padded_string(content));
-        REQUIRE(!result.error());
-        auto root = result.value_unsafe();
+        const dftu_utils_test::JsonRoot parsed(c.content);
+        const auto& root = parsed.root;
         REQUIRE(root.is_object());
 
         // Top-level fields
-        CHECK(root["baseline"].is_string());
-        CHECK(root["variant"].is_string());
-        CHECK(root["baseline_meta"].is_object());
-        CHECK(root["variant_meta"].is_object());
-        CHECK(root["execution_time_ms"].is_number());
+        using dftu_utils_test::JsonKind;
+        using dftu_utils_test::JsonMember;
+        const JsonMember top[] = {{"baseline", JsonKind::String},
+                                  {"variant", JsonKind::String},
+                                  {"baseline_meta", JsonKind::Object},
+                                  {"variant_meta", JsonKind::Object},
+                                  {"execution_time_ms", JsonKind::Number}};
+        dftu_utils_test::check_json_members(root, top);
 
         // Nodes array
         auto nodes = root["nodes"];
@@ -524,8 +497,11 @@ TEST_SUITE("DFTracerComparator") {
         // First node structure
         auto node0 = nodes_arr.at(0);
         REQUIRE(node0.is_object());
-        CHECK(node0["name"].is_string());
-        CHECK(node0["duql"].is_string());
+        const JsonMember node[] = {{"name", JsonKind::String},
+                                   {"duql", JsonKind::String},
+                                   {"groups", JsonKind::Array},
+                                   {"children", JsonKind::Array}};
+        dftu_utils_test::check_json_members(node0, node);
 
         // Summary
         auto summary = node0["summary"];
@@ -540,65 +516,52 @@ TEST_SUITE("DFTracerComparator") {
         // First metric structure
         auto metric0 = sum_metrics_arr.at(0);
         REQUIRE(metric0.is_object());
-        CHECK(metric0["name"].is_string());
-        CHECK(metric0["baseline"].is_number());
-        CHECK(metric0["variant"].is_number());
-        CHECK(metric0["delta"].is_number());
-        CHECK(metric0["pct_change"].is_number());
-        CHECK(metric0["cohens_d"].is_number());
-        CHECK(metric0["significance"].is_string());
-        CHECK(metric0["is_regression"].is_bool());
-
-        // Groups array exists
-        CHECK(node0["groups"].is_array());
-
-        // Children array exists
-        CHECK(node0["children"].is_array());
+        const JsonMember metric[] = {{"name", JsonKind::String},
+                                     {"baseline", JsonKind::Number},
+                                     {"variant", JsonKind::Number},
+                                     {"delta", JsonKind::Number},
+                                     {"pct_change", JsonKind::Number},
+                                     {"cohens_d", JsonKind::Number},
+                                     {"significance", JsonKind::String},
+                                     {"is_regression", JsonKind::Bool}};
+        dftu_utils_test::check_json_members(metric0, metric);
 
         // Metadata objects
         auto base_meta = root["baseline_meta"];
         REQUIRE(!base_meta.error());
         REQUIRE(base_meta.is_object());
-        CHECK(base_meta["files"].is_number());
-        CHECK(base_meta["processes"].is_number());
-        CHECK(base_meta["threads"].is_number());
-        CHECK(base_meta["total_bytes"].is_number());
-        CHECK(base_meta["total_io_time_us"].is_number());
-        CHECK(base_meta["makespan_us"].is_number());
+        const JsonMember meta[] = {{"files", JsonKind::Number},
+                                   {"processes", JsonKind::Number},
+                                   {"threads", JsonKind::Number},
+                                   {"total_bytes", JsonKind::Number},
+                                   {"total_io_time_us", JsonKind::Number},
+                                   {"makespan_us", JsonKind::Number}};
+        dftu_utils_test::check_json_members(base_meta, meta);
 
         auto var_meta = root["variant_meta"];
         REQUIRE(!var_meta.error());
         REQUIRE(var_meta.is_object());
-        CHECK(var_meta["files"].is_number());
+        dftu_utils_test::check_json_members(var_meta, {meta, 1});
     }
 
     TEST_CASE("json output - same file deltas are zero") {
         auto binary = find_comparator_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_comparator binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        auto f = create_pfw_gz(env, 50, 0);
+        auto f = generate_pfw_gz(env, 50, 0);
         REQUIRE(!f.empty());
 
-        dstd::String output = env.dir() + "/cmp_json_zero.txt";
-        int rc = run_comparator(binary,
-                                {"--baseline", f, "--variant", f, "--format",
-                                 "json", "-q", R"(cat == "POSIX")"},
-                                output);
-        CHECK(rc == 0);
+        const Compared c = compare(binary, env, "cmp_json_zero.txt",
+                                   {"--baseline", f, "--variant", f, "--format",
+                                    "json", "-q", R"(cat == "POSIX")"});
+        CHECK(c.rc == 0);
+        REQUIRE(!c.content.empty());
 
-        auto content = read_file(output);
-        REQUIRE(!content.empty());
-
-        simdjson::dom::parser parser;
-        auto result = parser.parse(simdjson::padded_string(content));
-        REQUIRE(!result.error());
-        auto root = result.value_unsafe();
+        const dftu_utils_test::JsonRoot parsed(c.content);
+        const auto& root = parsed.root;
         auto nodes_arr = root["nodes"].get_array().value_unsafe();
         auto node0 = nodes_arr.at(0);
         auto metrics_arr =
@@ -614,15 +577,12 @@ TEST_SUITE("DFTracerComparator") {
 
     TEST_CASE("custom time interval") {
         auto binary = find_comparator_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_comparator binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        auto f = create_pfw_gz(env, 50, 0);
+        auto f = generate_pfw_gz(env, 50, 0);
         REQUIRE(!f.empty());
 
         dstd::String output = env.dir() + "/cmp_interval.txt";
@@ -635,15 +595,12 @@ TEST_SUITE("DFTracerComparator") {
 
     TEST_CASE("nonexistent baseline fails") {
         auto binary = find_comparator_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_comparator binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        auto f = create_pfw_gz(env, 50, 0);
+        auto f = generate_pfw_gz(env, 50, 0);
         REQUIRE(!f.empty());
 
         int rc = run_comparator(binary, {"--baseline", "/nonexistent/path",
@@ -653,10 +610,7 @@ TEST_SUITE("DFTracerComparator") {
 
     TEST_CASE("peak memory does not grow with the file count") {
         auto binary = find_comparator_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_comparator binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
         dftu_utils_test::ScopedTestDir dir("comparator_scale");
         const dstd::String work = dstd::String(dir.path().str());
 
@@ -680,10 +634,7 @@ TEST_SUITE("DFTracerComparator") {
 
     TEST_CASE("the report counts the processes, threads and files") {
         auto binary = find_comparator_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_comparator binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
         dftu_utils_test::ScopedTestDir dir("comparator_meta");
         const dstd::String work = dstd::String(dir.path().str());
         write_scale_set(work + "/base", 3, false);
@@ -693,20 +644,18 @@ TEST_SUITE("DFTracerComparator") {
                                {"--baseline", work + "/base", "--variant",
                                 work + "/var", "--format", "json"},
                                out) == 0);
-        simdjson::dom::parser parser;
-        auto doc = parser.parse(simdjson::padded_string(read_file(out)));
-        REQUIRE(!doc.error());
+        const dftu_utils_test::JsonRoot doc(read_file(out));
         for (const char* side : {"baseline_meta", "variant_meta"}) {
             INFO("side: ", dstd::String(side));
             // The four file hashes of the events, not the three trace files.
-            CHECK(doc[side]["files"].get_uint64().value() == 4);
-            CHECK(doc[side]["processes"].get_uint64().value() == 3);
-            CHECK(doc[side]["threads"].get_uint64().value() == 6);
+            CHECK(doc.root[side]["files"].get_uint64().value() == 4);
+            CHECK(doc.root[side]["processes"].get_uint64().value() == 3);
+            CHECK(doc.root[side]["threads"].get_uint64().value() == 6);
         }
         std::uint64_t base_count = 0;
         std::uint64_t var_count = 0;
         double dur_delta = 0;
-        for (auto m : doc["nodes"].at(0)["summary"]["metrics"]) {
+        for (auto m : doc.root["nodes"].at(0)["summary"]["metrics"]) {
             dstd::StringView name;
             if (m["name"].get(name) != simdjson::SUCCESS) continue;
             if (name == "count") {
@@ -725,10 +674,7 @@ TEST_SUITE("DFTracerComparator") {
 
     TEST_CASE("node queries count the events a hand count says") {
         auto binary = find_comparator_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_comparator binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
         dftu_utils_test::ScopedTestDir dir("comparator_filters");
         const dstd::String work = dstd::String(dir.path().str());
         const dstd::String trace = write_filter_trace(work + "/data");

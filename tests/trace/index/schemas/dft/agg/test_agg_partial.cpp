@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/quantile_reference.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -16,6 +17,7 @@
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_intern.h>
 #include <doctest/doctest.h>
 #include <mmix_lcg.h>
+#include <trace/index/schemas/dft/agg/agg_events.h>
 #include <trace/index/schemas/dft/agg/aggregation_oracle.h>
 
 #include <algorithm>
@@ -28,70 +30,24 @@
 using namespace dftracer::utils;
 
 using namespace dftracer::utils::trace::index::schemas::dft::agg;
+using quantile_reference::exact_rule;
 
 namespace {
 
-struct Ev {
-    bool counter = false;
-    dstd::String cat;
-    dstd::String name;
-    std::uint64_t pid = 0;
-    std::uint64_t tid = 0;
-    std::uint64_t ts = 0;
-    std::uint64_t dur = 0;
-    bool has_dur = true;
-    dstd::String fhash;
-    dstd::Vector<dstd::Pair<dstd::String, std::uint64_t>> args;
-};
-
-class Acc {
-   public:
-    explicit Acc(const Ev& e) : e_(e) {}
-
-    bool has_phase() const { return true; }
-    bool is_metadata() const { return false; }
-    bool is_counter() const { return e_.counter; }
-    bool is_profile() const { return e_.counter && e_.cat != "sys"; }
-    bool is_system() const { return e_.counter && e_.cat == "sys"; }
-    dstd::StringView name() const { return e_.name; }
-    dstd::StringView cat() const { return e_.cat; }
-    std::uint64_t pid() const { return e_.pid; }
-    std::uint64_t tid() const { return e_.tid; }
-    std::uint64_t ts() const { return e_.ts; }
-    std::uint64_t dur() const { return e_.dur; }
-    bool has_dur() const { return e_.has_dur; }
-
-    bool arg_is_number(dstd::StringView k) const {
-        return k != "fhash" && find(k) != nullptr;
-    }
-    dstd::StringView arg_string(dstd::StringView k) const {
-        return k == "fhash" ? dstd::StringView(e_.fhash) : dstd::StringView{};
-    }
-    void metric_args(MetricArgs& m) const {
-        for (const auto& [name, v] : e_.args) {
-            for (std::size_t i = 0; i < METRIC_ARG_COUNT; ++i)
-                if (name == METRIC_ARG_NAMES[i]) {
-                    m.add(static_cast<MetricArg>(i), v);
-                    break;
-                }
-        }
-    }
-
-   private:
-    const std::uint64_t* find(dstd::StringView k) const {
-        for (const auto& [name, v] : e_.args)
-            if (name == k) return &v;
-        return nullptr;
-    }
-    const Ev& e_;
-};
+using agg_events::Acc;
+using agg_events::add_event_args;
+using agg_events::add_extent_and_values;
+using agg_events::check_pid_spans;
+using agg_events::Ev;
+using agg_events::file_hash_for;
+using agg_events::has_transfer_name;
+using agg_events::is_transfer;
+using agg_events::lower;
+using agg_events::near;
+using agg_events::next;
+using agg_events::set_kind;
 
 using Key = dstd::Pair<dstd::String, dstd::String>;
-
-std::uint64_t next(std::uint64_t& s) {
-    s = mmix_lcg_step(s);
-    return s >> 17;
-}
 
 AggregationConfig make_config(bool percentiles) {
     AggregationConfig cfg;
@@ -104,10 +60,39 @@ AggregationConfig make_config(bool percentiles) {
 // ret that is a descriptor and must not count as a size. Compute carries
 // numeric args only. "rare" has fewer than 64 events, so its quantiles stay
 // exact. Every 17th POSIX transfer is a pre-aggregated counter.
+struct Totals {
+    std::uint64_t n;
+    double dur_sum, dur_min, dur_max;
+    double size_sum, size_min, size_max;
+    double offset_sum, offset_min, offset_max;
+};
+
+template <class Stat>
+void check_stat(const Stat& s, std::uint64_t n, double sum, double min,
+                double max) {
+    CHECK(s.n == n);
+    CHECK(s.sum == sum);
+    CHECK(s.min == min);
+    CHECK(s.max == max);
+}
+
+void check_totals(const AggPartial& p, const Totals& t) {
+    CHECK(p.count == t.n);
+    check_stat(p.duration, t.n, t.dur_sum, t.dur_min, t.dur_max);
+    check_stat(p.size, t.n, t.size_sum, t.size_min, t.size_max);
+    check_stat(p.offset, t.n, t.offset_sum, t.offset_min, t.offset_max);
+}
+
+void check_metric(const MetricArgs& m, MetricArg arg, std::uint64_t expected) {
+    CHECK(m.has(arg));
+    CHECK(m.get(arg) == expected);
+}
+
+void check_estimate_near(std::uint64_t count, double expected) {
+    CHECK(std::abs(static_cast<double>(count) - expected) <= 0.03 * expected);
+}
+
 dstd::Vector<Ev> make_events(std::size_t n, std::uint64_t seed) {
-    static const char* const FILES[] = {"1a2b3c4d", "deadbeef", "0badf00d",
-                                        "cafe1234", "feed5678", "abcdef01",
-                                        "13572468"};
     dstd::Vector<Ev> out;
     out.reserve(n);
     std::uint64_t s = seed;
@@ -118,73 +103,16 @@ dstd::Vector<Ev> make_events(std::size_t n, std::uint64_t seed) {
         e.ts = 1000 + i * 13 + next(s) % 50;
         e.dur = 1 + next(s) % 10000;
         const std::uint64_t pick = next(s) % 10;
-        if (i % 75 == 0) {
-            e.cat = "app";
-            e.name = "rare";
-        } else if (pick < 3) {
-            e.cat = "POSIX";
-            e.name = "read";
-        } else if (pick < 5) {
-            e.cat = "POSIX";
-            e.name = "write";
-        } else if (pick < 6) {
-            e.cat = "POSIX";
-            e.name = "open";
-        } else if (pick < 7) {
-            e.cat = "STDIO";
-            e.name = "fread";
-        } else if (pick < 8) {
-            e.cat = "STDIO";
-            e.name = "fwrite";
-        } else {
-            e.cat = "app";
-            e.name = "compute";
-        }
-        const bool transfer = e.name == "read" || e.name == "write" ||
-                              e.name == "fread" || e.name == "fwrite";
-        if (e.cat != "app") e.fhash = FILES[next(s) % 7];
-        if (transfer && e.cat == "POSIX" && i % 17 == 0) {
-            e.counter = true;
-            const std::uint64_t cnt = 1 + next(s) % 20;
-            const std::uint64_t d = 50 + next(s) % 500;
-            e.args = {{"dftu_cnt", cnt},         {"dur_sum", d * cnt},
-                      {"dur_min", d / 2},        {"dur_max", d * 2},
-                      {"ret_sum", 4096 * cnt},   {"ret_min", 512},
-                      {"ret_max", 65536},        {"offset_sum", 8192 * cnt},
-                      {"offset_min", 0},         {"offset_max", 1 << 20},
-                      {"flops_sum", 1000 * cnt}, {"flops_min", 10},
-                      {"flops_max", 5000}};
-            out.push_back(std::move(e));
-            continue;
-        }
-        if (transfer) {
-            e.args.emplace_back("ret", 1 + next(s) % (1 << 20));
-            e.args.emplace_back("offset", next(s) % (1 << 20));
-            if (next(s) % 3 != 0) e.args.emplace_back("level", next(s) % 4);
-        } else if (e.name == "open") {
-            e.args.emplace_back("ret", 3 + next(s) % 100);
-        } else {
-            e.args.emplace_back("iter", i);
-        }
-        if (next(s) % 2 == 0) e.args.emplace_back("flops", next(s) % 100000);
+        set_kind(e, i, pick);
+        const bool transfer = has_transfer_name(e);
+        if (e.cat != "app") e.fhash = file_hash_for(next(s));
+        add_event_args(e, s, i, transfer, false);
         out.push_back(std::move(e));
     }
     return out;
 }
 
-dstd::String lower(dstd::String s) {
-    for (char& c : s) c = dstd::to_ascii_lower(c);
-    return s;
-}
-
 Key key_of(const Ev& e) { return {lower(e.cat), e.name}; }
-
-bool is_transfer(const Ev& e) {
-    const dstd::String c = lower(e.cat);
-    return (c == "posix" || c == "stdio") &&
-           (e.name == "read" || e.name == "write" || e.name == "fread" ||
-            e.name == "fwrite");
-}
 
 struct Truth {
     dstd::Set<std::uint64_t> pids, tids, files;
@@ -200,20 +128,7 @@ dstd::Map<Key, Truth> truth_of(dstd::Span<const Ev> events,
         t.pids.insert(e.pid);
         t.tids.insert(e.tid);
         if (!e.fhash.empty()) t.files.insert(agg_hash_of_hex(e.fhash));
-        const std::uint64_t end =
-            e.ts + (e.counter ? cfg.time_interval_us : e.dur);
-        auto [it, fresh] = t.spans.try_emplace(e.pid, e.ts, end);
-        if (!fresh) {
-            it->second.first = std::min(it->second.first, e.ts);
-            it->second.second = std::max(it->second.second, end);
-        }
-        if (e.counter) continue;
-        t.dur.push_back(static_cast<double>(e.dur));
-        for (const auto& [k, v] : e.args) {
-            if (k == "ret" && is_transfer(e))
-                t.size.push_back(static_cast<double>(v));
-            if (k == "offset") t.off.push_back(static_cast<double>(v));
-        }
+        add_extent_and_values(t, e, cfg.time_interval_us);
     }
     return out;
 }
@@ -247,10 +162,6 @@ AggPartial round_trip(const AggPartial& p) {
     return std::move(*back);
 }
 
-bool near(double a, double b, double scale, double tol) {
-    return std::abs(a - b) <= tol * std::max(scale, 1e-300);
-}
-
 // tol 0 means bit-exact moments after a round trip. Otherwise it is a relative
 // bound for a different order of merges.
 void check_stat(const dataframe::FieldStat& a, const dataframe::FieldStat& b,
@@ -268,25 +179,9 @@ void check_stat(const dataframe::FieldStat& a, const dataframe::FieldStat& b,
         CHECK(a.emax == b.emax);
         CHECK(a.ecarry == b.ecarry);
     }
-    const double s2 = std::max(std::abs(a.cm2), std::abs(b.cm2));
-    CHECK(near(a.cm2, b.cm2, s2, tol));
-    CHECK(near(a.cm3, b.cm3, std::pow(s2, 1.5), tol));
-    CHECK(near(a.cm4, b.cm4, s2 * s2, tol));
+    agg_events::check_central_moments(a, b, tol);
     CHECK(near(a.moment_mean(), b.moment_mean(),
                std::max(std::abs(a.moment_mean()), 1.0), tol));
-}
-
-double exact_rule(dstd::Span<const double> values, double q) {
-    dstd::Vector<double> v(values.begin(), values.end());
-    std::sort(v.begin(), v.end());
-    const std::size_t n = v.size();
-    if (q <= 0.0) return v.front();
-    if (q >= 1.0) return v.back();
-    const double pos = q * static_cast<double>(n - 1);
-    const auto lo = static_cast<std::size_t>(pos);
-    const double frac = pos - static_cast<double>(lo);
-    if (lo + 1 >= n) return v[lo];
-    return v[lo] * (1.0 - frac) + v[lo + 1] * frac;
 }
 
 constexpr double QS[] = {0.1, 0.5, 0.9, 0.99};
@@ -326,14 +221,7 @@ void check_against_reference(const AggPartial& p, const AggregationMetrics& ref,
     REQUIRE(p.pids.ids().size() == t.pids.size());
     CHECK(std::equal(p.pids.ids().begin(), p.pids.ids().end(), t.pids.begin()));
 
-    REQUIRE(p.pid_spans.size() == t.spans.size());
-    std::size_t at = 0;
-    for (const auto& [pid, span] : t.spans) {
-        CHECK(p.pid_spans[at].pid == pid);
-        CHECK(p.pid_spans[at].first == span.first);
-        CHECK(p.pid_spans[at].last == span.second);
-        ++at;
-    }
+    check_pid_spans(p.pid_spans, t.spans);
 
     check_quantiles(p.duration_q, t.dur, "duration");
     check_quantiles(p.size_q, t.size, "size");
@@ -361,9 +249,11 @@ void check_same(const AggPartial& a, const AggPartial& b, double tol) {
     }
     REQUIRE(a.pid_spans.size() == b.pid_spans.size());
     for (std::size_t i = 0; i < a.pid_spans.size(); ++i) {
-        CHECK(a.pid_spans[i].pid == b.pid_spans[i].pid);
-        CHECK(a.pid_spans[i].first == b.pid_spans[i].first);
-        CHECK(a.pid_spans[i].last == b.pid_spans[i].last);
+        const auto& x = a.pid_spans[i];
+        const auto& y = b.pid_spans[i];
+        CHECK(x.pid == y.pid);
+        CHECK(x.first == y.first);
+        CHECK(x.last == y.last);
     }
 }
 
@@ -461,18 +351,13 @@ TEST_SUITE("AggPartial") {
         const PodAccessor acc(ev, intern, ids);
         MetricArgs m;
         acc.metric_args(m);
-        CHECK(m.has(MetricArg::DurSum));
-        CHECK(m.get(MetricArg::DurSum) == 12);
-        CHECK(m.has(MetricArg::DurMin));
-        CHECK(m.get(MetricArg::DurMin) == 0);
-        CHECK(m.has(MetricArg::DurMax));
-        CHECK(m.get(MetricArg::DurMax) == 0);
+        check_metric(m, MetricArg::DurSum, 12);
+        check_metric(m, MetricArg::DurMin, 0);
+        check_metric(m, MetricArg::DurMax, 0);
         CHECK(m.get(MetricArg::Dur) == 3);
-        CHECK(m.has(MetricArg::RetSum));
-        CHECK(m.get(MetricArg::RetSum) == 0);
+        check_metric(m, MetricArg::RetSum, 0);
         CHECK(m.get(MetricArg::RetMin) == 7);
-        CHECK(m.has(MetricArg::OffsetSum));
-        CHECK(m.get(MetricArg::OffsetSum) == 0);
+        check_metric(m, MetricArg::OffsetSum, 0);
         CHECK(m.get(MetricArg::OffsetMax) == (std::uint64_t{1} << 63));
         CHECK_FALSE(m.has(MetricArg::Count));
         CHECK_FALSE(m.has(MetricArg::DftCnt));
@@ -497,38 +382,16 @@ TEST_SUITE("AggPartial") {
                               {"ret_max", 4096},     {"offset_sum", 65536},
                               {"offset_min", 16384}, {"offset_max", 32768}};
         REQUIRE(update_partial(p, Acc(preaggregated), cfg));
-        CHECK(p.count == 4);
-        CHECK(p.duration.n == 4);
-        CHECK(p.duration.sum == 400.0);
-        CHECK(p.duration.min == 90.0);
-        CHECK(p.duration.max == 110.0);
-        CHECK(p.size.n == 4);
-        CHECK(p.size.sum == 8192.0);
-        CHECK(p.size.min == 2048.0);
-        CHECK(p.size.max == 4096.0);
-        CHECK(p.offset.n == 4);
-        CHECK(p.offset.sum == 65536.0);
-        CHECK(p.offset.min == 16384.0);
-        CHECK(p.offset.max == 32768.0);
+        check_totals(p, {4, 400.0, 90.0, 110.0, 8192.0, 2048.0, 4096.0, 65536.0,
+                         16384.0, 32768.0});
 
         // Without a sum, min and max of a field, its plain arg gives all three,
         // and an event without count args counts once.
         Ev plain = preaggregated;
         plain.args = {{"dur", 50}, {"ret", 100}, {"offset", 7}};
         REQUIRE(update_partial(p, Acc(plain), cfg));
-        CHECK(p.count == 5);
-        CHECK(p.duration.n == 5);
-        CHECK(p.duration.sum == 450.0);
-        CHECK(p.duration.min == 50.0);
-        CHECK(p.duration.max == 110.0);
-        CHECK(p.size.n == 5);
-        CHECK(p.size.sum == 8292.0);
-        CHECK(p.size.min == 100.0);
-        CHECK(p.size.max == 4096.0);
-        CHECK(p.offset.n == 5);
-        CHECK(p.offset.sum == 65543.0);
-        CHECK(p.offset.min == 7.0);
-        CHECK(p.offset.max == 32768.0);
+        check_totals(p, {5, 450.0, 50.0, 110.0, 8292.0, 100.0, 4096.0, 65543.0,
+                         7.0, 32768.0});
 
         // dftu_cnt wins over count, and neither touches the other fields.
         Ev counted = preaggregated;
@@ -661,11 +524,12 @@ TEST_SUITE("AggPartial") {
         p.count = 6;
         p.bin_interval = 1'000'000;
         // Out of order, with (7, 2, 4) twice.
-        p.bins.push_back(TimeBin{7, 2, 4, 1, 1, 10, 0, 0});
-        p.bins.push_back(TimeBin{3, 9, 1, 2, 1, 20, 2, 4096});
-        p.bins.push_back(TimeBin{7, 1, 9, 1, 1, 5, 1, 8});
-        p.bins.push_back(TimeBin{7, 2, 4, 1, 1, 30, 1, 16});
-        p.bins.push_back(TimeBin{7, 2, 2, 1, 0, 0, 0, 0});
+        const TimeBin rows[] = {
+            {7, 2, 4, 1, 1, 10, 0, 0}, {3, 9, 1, 2, 1, 20, 2, 4096},
+            {7, 1, 9, 1, 1, 5, 1, 8},  {7, 2, 4, 1, 1, 30, 1, 16},
+            {7, 2, 2, 1, 0, 0, 0, 0},
+        };
+        for (const TimeBin& row : rows) p.bins.push_back(row);
         p.normalize_bins();
         REQUIRE(p.bins.size() == 4);
         CHECK(p.bins[0].pid == 3);
@@ -687,14 +551,16 @@ TEST_SUITE("AggPartial") {
         CHECK(back.bin_interval == p.bin_interval);
         REQUIRE(back.bins.size() == p.bins.size());
         for (std::size_t i = 0; i < p.bins.size(); ++i) {
-            CHECK(back.bins[i].pid == p.bins[i].pid);
-            CHECK(back.bins[i].tid == p.bins[i].tid);
-            CHECK(back.bins[i].bin == p.bins[i].bin);
-            CHECK(back.bins[i].count == p.bins[i].count);
-            CHECK(back.bins[i].duration_n == p.bins[i].duration_n);
-            CHECK(back.bins[i].duration_sum == p.bins[i].duration_sum);
-            CHECK(back.bins[i].size_n == p.bins[i].size_n);
-            CHECK(back.bins[i].size_sum == p.bins[i].size_sum);
+            const TimeBin& x = back.bins[i];
+            const TimeBin& y = p.bins[i];
+            CHECK(x.pid == y.pid);
+            CHECK(x.tid == y.tid);
+            CHECK(x.bin == y.bin);
+            CHECK(x.count == y.count);
+            CHECK(x.duration_n == y.duration_n);
+            CHECK(x.duration_sum == y.duration_sum);
+            CHECK(x.size_n == y.size_n);
+            CHECK(x.size_sum == y.size_sum);
         }
 
         AggPartial::Fields no_bins;
@@ -766,8 +632,7 @@ TEST_SUITE("AggPartial") {
         CHECK_FALSE(over.tids.is_exact());
         CHECK(over.has_estimate());
         CHECK(over.pids.is_exact());
-        CHECK(std::abs(static_cast<double>(over.tids.count()) - 600.0) <=
-              0.03 * 600.0);
+        check_estimate_near(over.tids.count(), 600.0);
         AggPartial over_back = round_trip(over);
         CHECK_FALSE(over_back.tids.is_exact());
         CHECK(over_back.tids.count() == over.tids.count());
@@ -781,17 +646,14 @@ TEST_SUITE("AggPartial") {
         AggPartial b = build(0, 200);
         b.merge(build(100, 400));
         CHECK_FALSE(b.tids.is_exact());
-        CHECK(std::abs(static_cast<double>(b.tids.count()) - 400.0) <=
-              0.03 * 400.0);
+        check_estimate_near(b.tids.count(), 400.0);
         // A sketch merged with a list and a list merged with a sketch.
         AggPartial c = build(0, 600);
         c.merge(build(590, 650));
-        CHECK(std::abs(static_cast<double>(c.tids.count()) - 650.0) <=
-              0.03 * 650.0);
+        check_estimate_near(c.tids.count(), 650.0);
         AggPartial d = build(590, 650);
         d.merge(build(0, 600));
-        CHECK(std::abs(static_cast<double>(d.tids.count()) - 650.0) <=
-              0.03 * 650.0);
+        check_estimate_near(d.tids.count(), 650.0);
         CHECK(d.pids.count() == 1);
     }
 

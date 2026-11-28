@@ -95,8 +95,7 @@ DeepRead read_deep(StringView line, int where, StringView closing) {
         out.fields_ok = intern.resolve(ev.name_id) == "x" && ev.pid == 1 &&
                         ev.tid == 2 && ev.ts == 3 && ev.dur == 4;
     } else {
-        decode_record_into(ev, *value, intern, true, nullptr, nullptr, nullptr,
-                           0, nullptr, false, &cache);
+        decode_record_into(ev, *value, intern, {}, &cache);
         bool id = where == 3;
         for (const auto& [key, v] : ev.args)
             if (intern.resolve(key) == "id" && v.index() == 1 &&
@@ -196,7 +195,7 @@ DepthRead read_depth(int where, std::size_t levels, bool object = true) {
     if (where == 0)
         extract_fold_event_into(ev, *value, intern, true);
     else
-        decode_record_into(ev, *value, intern, true);
+        decode_record_into(ev, *value, intern);
     for (const auto& [key, v] : ev.args) {
         if (v.index() == 1 && std::get<1>(v) == 1) out.leaf = true;
         if (v.index() == 2) {
@@ -227,6 +226,26 @@ OnDemandRead read_on_demand(json::Document& doc, StringView line,
     out.broken = ValueAccess::broken(*value);
     out.text = describe(ev, intern);
     return out;
+}
+
+OnDemandRead check_on_demand_line(json::Document& doc, StringView line,
+                                  StringView expected, bool needs_args) {
+    const OnDemandRead got = read_on_demand(doc, line, needs_args);
+    REQUIRE(got.parsed);
+    CHECK_FALSE(got.broken);
+    if (needs_args || line.find("\"args\"") == StringView::npos)
+        CHECK(got.text == expected);
+    OnDemandRead next =
+        read_on_demand(doc, R"j({"ph":1,"ts":9,"name":"z"})j", needs_args);
+    CHECK_FALSE(next.broken);
+    return next;
+}
+
+// Whether the DOM parser takes `line`, with its root in `root`.
+bool dom_parses(StringView line, simdjson::dom::element& root) {
+    static thread_local json::RecordParser parser;
+    const simdjson::padded_string padded(line.data(), line.size());
+    return !parser.parse(padded).get(root);
 }
 
 // The two readers agree on `line`. A line the DOM parser rejects is one the
@@ -325,15 +344,9 @@ PathRead read_path_on_demand(json::Document& doc, StringView line,
     auto value = doc.parse(line);
     if (!value) return out;
     out.parsed = true;
-    const auto* schema = o.typed ? &path_schema() : nullptr;
     dstd::Vector<const trace::index::FieldSpec*> fields;
-    for (const String& path : o.paths)
-        fields.push_back(schema ? schema->field_at(path) : nullptr);
-    decode_record_into(ev, *value, intern, o.capture_schema,
-                       o.paths.empty() ? nullptr : &o.paths, schema,
-                       o.paths.empty() || !schema ? nullptr : &fields,
-                       o.max_children, o.with_hints ? &hints : nullptr,
-                       o.skip_never, cache);
+    decode_record_into(ev, *value, intern, decode_options(o, fields, hints),
+                       cache);
     out.broken = ValueAccess::broken(*value);
     out.text = describe_path(ev, intern);
     return out;
@@ -503,11 +516,8 @@ void check_schema_lines(dstd::Span<const StringView> lines) {
                 FoldEvent od_ev;
                 for (StringView line : lines) {
                     CAPTURE(line);
-                    static thread_local json::RecordParser parser;
-                    const simdjson::padded_string padded(line.data(),
-                                                         line.size());
                     simdjson::dom::element root;
-                    const bool dom_ok = !parser.parse(padded).get(root);
+                    const bool dom_ok = dom_parses(line, root);
                     auto value = doc.parse(line);
                     if (!value) {
                         CHECK_FALSE(dom_ok);
@@ -547,10 +557,8 @@ void check_append_lines(dstd::Span<const StringView> lines) {
             FoldEventBuffer od_batch;
             for (StringView line : lines) {
                 CAPTURE(line);
-                static thread_local json::RecordParser parser;
-                const simdjson::padded_string padded(line.data(), line.size());
                 simdjson::dom::element root;
-                const bool dom_ok = !parser.parse(padded).get(root);
+                const bool dom_ok = dom_parses(line, root);
                 auto value = doc.parse(line);
                 if (!value) {
                     CHECK_FALSE(dom_ok);
@@ -824,16 +832,8 @@ TEST_SUITE("FoldOnDemand") {
                 CHECK_FALSE(dom_ok);
             for (const bool needs_args : {true, false}) {
                 CAPTURE(needs_args);
-                const OnDemandRead got =
-                    read_on_demand(doc, shape.line, needs_args);
-                REQUIRE(got.parsed);
-                CHECK_FALSE(got.broken);
-                if (needs_args ||
-                    StringView(shape.line).find("\"args\"") == StringView::npos)
-                    CHECK(got.text == shape.expected);
-                const OnDemandRead next = read_on_demand(
-                    doc, R"j({"ph":1,"ts":9,"name":"z"})j", needs_args);
-                CHECK_FALSE(next.broken);
+                const OnDemandRead next = check_on_demand_line(
+                    doc, shape.line, shape.expected, needs_args);
                 CHECK(next.text ==
                       "ph=1 pid=0 tid=0 ts=9 dur=- cat=- name=\"z\" fh=- "
                       "hh=- args{} top{} sp{}");
@@ -906,16 +906,8 @@ TEST_SUITE("FoldOnDemand") {
             FoldEvent dom_ev;
             CHECK_FALSE(read_dom(shape.line, dom_ev, dom_intern, true));
             for (const bool needs_args : {true, false}) {
-                const OnDemandRead got =
-                    read_on_demand(doc, shape.line, needs_args);
-                REQUIRE(got.parsed);
-                CHECK_FALSE(got.broken);
-                if (needs_args ||
-                    StringView(shape.line).find("\"args\"") == StringView::npos)
-                    CHECK(got.text == shape.expected);
-                const OnDemandRead next = read_on_demand(
-                    doc, R"j({"ph":1,"ts":9,"name":"z"})j", needs_args);
-                CHECK_FALSE(next.broken);
+                const OnDemandRead next = check_on_demand_line(
+                    doc, shape.line, shape.expected, needs_args);
             }
         }
         for (const String& broken : {String("{\"ph\":1,\x01\"ts\":5}"),
@@ -1260,8 +1252,7 @@ TEST_SUITE("FoldOnDemand") {
             StringIntern intern;
             dstd::InternCache cache(intern);
             FoldEvent ev;
-            decode_record_into(ev, *value, intern, true, nullptr, nullptr,
-                               nullptr, 1, nullptr, false, &cache);
+            decode_record_into(ev, *value, intern, {.max_children = 1}, &cache);
             String text;
             for (const auto& [key, v] : ev.args)
                 if (v.index() == 2 && intern.resolve(std::get<2>(v))[0] == '{')

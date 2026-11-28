@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <coro/collect.h>
 #include <coro/failing.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/async_generator.h>
@@ -38,16 +39,7 @@ AsyncGenerator<int> numbers(int first, int count) {
     for (int i = 0; i < count; ++i) co_yield first + i;
 }
 
-template <typename T>
-CoroTask<dstd::Vector<T>> collect(AsyncGenerator<T> source) {
-    dstd::Vector<T> out;
-    for (;;) {
-        auto value = co_await source.next();
-        if (!value) break;
-        out.push_back(std::move(*value));
-    }
-    co_return out;
-}
+using coro_test::collect;
 
 CoroTask<int> value_task(int v) { co_return v; }
 

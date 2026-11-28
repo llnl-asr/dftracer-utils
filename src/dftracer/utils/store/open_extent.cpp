@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/spawn_detached.h>
 #include <dftracer/utils/store/crc.h>
+#include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/store/extent_codec.h>
 #include <dftracer/utils/store/open_extent.h>
 
@@ -89,11 +90,6 @@ void run_training(DictTraining& job) {
 coro::CoroTask<void> training_task(dstd::SharedPtr<DictTraining> job) {
     run_training(*job);
     co_return;
-}
-
-dstd::Unexpected<dstd::Error> invalid_error() {
-    return dstd::Unexpected<dstd::Error>(
-        dstd::Error(dstd::Condition::InvalidArgument));
 }
 
 }  // namespace

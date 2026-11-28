@@ -299,6 +299,15 @@ class Writer {
                                  const ScopeEntry& scope_entry,
                                  CopyEntry& copy_entry, const ScopeKey& scope,
                                  const CopyChange& change);
+    /// A PendingBatch that announces the namespace and the scope.
+    static PendingBatch* new_pending(const NamespaceEntry& namespace_entry,
+                                     const ScopeEntry& scope_entry,
+                                     const ScopeKey& scope);
+    /// Moves the copy of the scope to a new generation that is not live, and
+    /// adds the copy when there is none. Returns the generation.
+    std::uint64_t retire_copy_locked(const NamespaceEntry& namespace_entry,
+                                     const ScopeEntry& scope_entry,
+                                     const ScopeKey& scope);
     PendingBatch* fail_locked(const NamespaceEntry& namespace_entry,
                               const ScopeEntry& scope_entry,
                               const ScopeKey& scope, std::uint64_t params_hash);

@@ -27,6 +27,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
+#include <dftracer/utils/trace/internal/push_leaf.h>
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/stream_row_fold.h>
@@ -267,47 +268,11 @@ dstd::Optional<duql::Expr> translate_leaf(const dataframe::Expr& e,
     if (!pushed) return dstd::nullopt;
     const dstd::String field = std::move(*pushed);
 
-    duql::CompareOp qop;
-    switch (op) {
-        case dataframe::CmpOp::Gt:
-            qop = duql::CompareOp::Gt;
-            break;
-        case dataframe::CmpOp::Ge:
-            qop = duql::CompareOp::Ge;
-            break;
-        case dataframe::CmpOp::Lt:
-            qop = duql::CompareOp::Lt;
-            break;
-        case dataframe::CmpOp::Le:
-            qop = duql::CompareOp::Le;
-            break;
-        case dataframe::CmpOp::Eq:
-            qop = duql::CompareOp::Eq;
-            break;
-        case dataframe::CmpOp::Ne:
-            qop = duql::CompareOp::Ne;
-            break;
-    }
+    const duql::CompareOp qop = trace::internal::compare_of(op);
+    auto lit = trace::internal::literal_of(rhs, false);
+    if (!lit) return dstd::nullopt;
 
-    duql::LiteralNode lit;
-    switch (rhs.tag()) {
-        case DFTU_SCALAR_TAG_I64:
-            lit = duql::LiteralNode{rhs.i64()};
-            break;
-        case DFTU_SCALAR_TAG_U64:
-            lit = duql::LiteralNode{rhs.u64()};
-            break;
-        case DFTU_SCALAR_TAG_STR:
-            lit = duql::LiteralNode{dstd::String(rhs.str())};
-            break;
-        case DFTU_SCALAR_TAG_F64:
-            lit = duql::LiteralNode{rhs.f64()};
-            break;
-        default:
-            return dstd::nullopt;
-    }
-
-    return duql::field_cmp(field, qop, std::move(lit));
+    return duql::field_cmp(field, qop, std::move(*lit));
 }
 
 // The whole predicate tree, pushing as much of it as is sound:
@@ -1637,51 +1602,51 @@ dstd::String partial_of(const dataframe::DataFrame& frame) {
     return dstd::String(terminal_cell(frame, "partial").string_at(0));
 }
 
+struct StatCount {
+    dstd::StringView name;
+    std::uint64_t ExportStats::* member;
+};
+struct StatFlag {
+    dstd::StringView name;
+    bool ExportStats::* member;
+};
+
+constexpr StatCount STAT_COUNTS[] = {
+    {"events_matched", &ExportStats::events_matched},
+    {"events_scanned", &ExportStats::events_scanned},
+    {"lines_invalid", &ExportStats::lines_invalid},
+    {"values_unconverted", &ExportStats::values_unconverted},
+    {"chunks_scanned", &ExportStats::chunks_scanned},
+    {"chunks_skipped", &ExportStats::chunks_skipped},
+    {"chunks_covered", &ExportStats::chunks_covered}};
+constexpr StatFlag STAT_FLAGS[] = {
+    {"artifacts_committed", &ExportStats::artifacts_committed},
+    {"truncated", &ExportStats::truncated},
+    {"served_from_mv", &ExportStats::served_from_mv}};
+
 dataframe::DataFrame stats_frame(const ExportStats& stats) {
     dataframe::DataFrame f;
-    auto count = [&](dstd::StringView name, std::uint64_t v) {
-        const auto x = static_cast<std::int64_t>(v);
-        f.names.emplace_back(name);
+    for (const StatCount& c : STAT_COUNTS) {
+        const auto x = static_cast<std::int64_t>(stats.*c.member);
+        f.names.emplace_back(c.name);
         f.columns.push_back(dataframe::Series::flat_i64(&x, 1));
-    };
-    auto flag = [&](dstd::StringView name, bool v) {
-        const std::uint8_t bits = v ? 1 : 0;
-        f.names.emplace_back(name);
+    }
+    for (const StatFlag& c : STAT_FLAGS) {
+        const std::uint8_t bits = stats.*c.member ? 1 : 0;
+        f.names.emplace_back(c.name);
         f.columns.push_back(
             dataframe::Series::flat(dataframe::TypeId::Bool, &bits, 1));
-    };
-    count("events_matched", stats.events_matched);
-    count("events_scanned", stats.events_scanned);
-    count("lines_invalid", stats.lines_invalid);
-    count("values_unconverted", stats.values_unconverted);
-    count("chunks_scanned", stats.chunks_scanned);
-    count("chunks_skipped", stats.chunks_skipped);
-    count("chunks_covered", stats.chunks_covered);
-    flag("artifacts_committed", stats.artifacts_committed);
-    flag("truncated", stats.truncated);
-    flag("served_from_mv", stats.served_from_mv);
+    }
     return f;
 }
 
 ExportStats stats_of(const dataframe::DataFrame& frame) {
-    auto count = [&](dstd::StringView name) {
-        return static_cast<std::uint64_t>(
-            terminal_cell(frame, name).data<std::int64_t>()[0]);
-    };
-    auto flag = [&](dstd::StringView name) {
-        return terminal_cell(frame, name).any();
-    };
     ExportStats s;
-    s.events_matched = count("events_matched");
-    s.events_scanned = count("events_scanned");
-    s.lines_invalid = count("lines_invalid");
-    s.values_unconverted = count("values_unconverted");
-    s.chunks_scanned = count("chunks_scanned");
-    s.chunks_skipped = count("chunks_skipped");
-    s.chunks_covered = count("chunks_covered");
-    s.artifacts_committed = flag("artifacts_committed");
-    s.truncated = flag("truncated");
-    s.served_from_mv = flag("served_from_mv");
+    for (const StatCount& c : STAT_COUNTS)
+        s.*c.member = static_cast<std::uint64_t>(
+            terminal_cell(frame, c.name).data<std::int64_t>()[0]);
+    for (const StatFlag& c : STAT_FLAGS)
+        s.*c.member = terminal_cell(frame, c.name).any();
     return s;
 }
 

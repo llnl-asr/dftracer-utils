@@ -8,22 +8,14 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
 #include <dftracer/utils/dataframe/c_api.h>
-#include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/fs.h>
-#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/abi.h>
 #include <dftracer/utils/plugins/host/fold_adapter.h>
-#include <dftracer/utils/plugins/host/plugins_internal.h>
 #include <dftracer/utils/plugins/plugin.h>
-#include <dftracer/utils/runtime/runtime.h>
-#include <dftracer/utils/trace/internal/utils.h>
-#include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
+#include <plugins/slice_callbacks.h>
 #include <plugins/test_plugin_common.h>
-#include <task_result.h>
-#include <testing_utilities.h>
 
 #include <atomic>
 #include <cstdint>
@@ -35,30 +27,9 @@ using ViewFile = dftracer::utils::trace::views::ViewFile;
 
 namespace {
 
+using plugin_test::make_bare_plugin;
+
 constexpr int EVENTS = 40;  // pid 1 and 2 alternate; dur = 10 + i
-
-dftu_status make_empty_slice(dftu_ctx*, void*, void** out) {
-    *out = new int(0);
-    return DFTU_OK;
-}
-void destroy_empty_slice(void* slice) { delete static_cast<int*>(slice); }
-dftu_status no_merge(dftu_ctx*, void*, void*) { return DFTU_OK; }
-void no_destroy(void*) {}
-dftu_status no_finalize(dftu_ctx*, void*, const dftu_plugin_host*,
-                        dftu_task**) {
-    return DFTU_OK;
-}
-
-dftu_plugin make_bare_plugin() {
-    dftu_plugin p{};
-    p.struct_size = sizeof(p);
-    p.make_slice = make_empty_slice;
-    p.merge = no_merge;
-    p.on_finalize = no_finalize;
-    p.destroy_slice = destroy_empty_slice;
-    p.destroy = no_destroy;
-    return p;
-}
 
 // What a reading plugin saw over the whole scan.
 struct Seen {
@@ -197,35 +168,14 @@ dftu_plugin make_after_query() {
 }
 
 dstd::String make_trace(dftu_utils_test::TestEnvironment& env) {
-    dstd::String dir = env.dir() + "/t";
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    dstd::String pfw = dir + "/trace.pfw";
-    dstd::String ofs;
-    for (int i = 0; i < EVENTS; ++i)
-        dstd::fmt_append<
-            "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":{},"
-            "\"tid\":1,\"ts\":{},\"dur\":{}{}\n">(
-            ofs, (i % 2 + 1), (1000 + i * 100), (10 + i), R"(,"args":{}})");
-    dstd::fs::write_file(dstd::PathView(pfw), ofs).discard();
-    dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
-    return gz;
+    return test_plugin_common::write_events_trace(env, "t", EVENTS, "read",
+                                                  "POSIX", 2);
 }
 
 void run_host(dstd::Vector<dftu_plugin*> plugins,
               dstd::Vector<ViewFile> files) {
-    auto set = plugins::host::build_injected_plugins(std::move(plugins));
-    REQUIRE(set.has_value());
-    View view = View::from_files(std::move(files));
-    Runtime rt(4);
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        auto run = co_await set->run(view);
-        REQUIRE(run.has_value());
-        co_return;
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), "plugin-transform").wait());
-    rt.shutdown();
+    test_plugin_common::run_injected(std::move(plugins), std::move(files),
+                                     "plugin-transform");
 }
 
 // The scan's totals: every event, and the pid-1 half with dur doubled.

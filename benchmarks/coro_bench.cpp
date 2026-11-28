@@ -44,7 +44,10 @@
 //                                     result must be positive and correct)
 
 #define DFTRACER_UTILS_BENCH_COUNT_NEW
+#include <bench_cases.h>
 #include <bench_counters.h>
+#include <bench_record.h>
+#include <bench_stats.h>
 #include <dftracer/utils/coro/async_mutex.h>
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/parallel.h>
@@ -54,7 +57,6 @@
 #include <dftracer/utils/coro/yield.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
-#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -63,10 +65,6 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#ifdef __APPLE__
-#include <pthread/qos.h>
-#endif
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -74,21 +72,22 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
+#include <iterator>
 
 namespace {
 
 using namespace dftracer::utils;
 
-using Clock = std::chrono::steady_clock;
+using dftu::bench::CHECK_INSTR_PCT;
+using dftu::bench::Clock;
+using dftu::bench::Stats;
+using dftu::bench::summarize;
 
 constexpr std::size_t THREADS = 4;
 constexpr std::size_t KIB = 1024;
 constexpr std::size_t READ_BLOCK = 4 * KIB;
 constexpr std::size_t READ_FILE_BLOCKS = 16;
 constexpr std::size_t FANOUT = 8;
-constexpr int DEFAULT_REPS = 5;
-constexpr double SMOKE_FRACTION = 0.02;
 
 struct Result {
     double total_ns = 0;
@@ -97,10 +96,6 @@ struct Result {
     std::uint64_t peak_heap = 0;
     bool correct = true;
 };
-
-double elapsed_ns(Clock::time_point start, Clock::time_point end) {
-    return std::chrono::duration<double, std::nano>(end - start).count();
-}
 
 // The counts cover the timed part of a case, all threads of the process.
 struct Meter {
@@ -117,7 +112,7 @@ Meter begin_meter() {
 void finish_meter(const Meter &start, Result &r) {
     std::uint64_t instructions = dftu::bench::instructions_retired();
     std::uint64_t allocations = dftu::bench::allocations();
-    r.total_ns = elapsed_ns(start.time, dstd::steady_now());
+    r.total_ns = dftu::bench::elapsed_ns(start.time, dstd::steady_now());
     r.instructions = instructions - start.instructions;
     r.allocations = allocations - start.allocations;
     r.peak_heap = dftu::bench::peak_heap_bytes();
@@ -212,76 +207,46 @@ coro::CoroTask<int> yield_child(int value) {
     co_return value;
 }
 
-Result when_all_ready(std::size_t n) {
-    return run_on_executor([n](Result &r) -> coro::CoroTask<void> {
-        std::size_t sum = 0;
-        Meter start = begin_meter();
-        for (std::size_t i = 0; i < n; ++i) {
-            dstd::Vector<coro::CoroTask<int>> children;
-            children.reserve(FANOUT);
-            for (std::size_t k = 0; k < FANOUT; ++k) {
-                children.push_back(ready_child(1));
-            }
-            auto values = co_await coro::when_all(std::move(children));
-            for (int v : values) sum += static_cast<std::size_t>(v);
-        }
-        finish_meter(start, r);
-        r.correct = sum == n * FANOUT;
-    });
+// What child k of a fan-out does.
+coro::CoroTask<int> ready_one(std::size_t) { return ready_child(1); }
+
+coro::CoroTask<int> yield_one(std::size_t) { return yield_child(1); }
+
+coro::CoroTask<int> ready_index(std::size_t k) {
+    return ready_child(static_cast<int>(k));
 }
 
-Result when_all_yield(std::size_t n) {
-    return run_on_executor([n](Result &r) -> coro::CoroTask<void> {
-        std::size_t sum = 0;
-        Meter start = begin_meter();
-        for (std::size_t i = 0; i < n; ++i) {
-            dstd::Vector<coro::CoroTask<int>> children;
-            children.reserve(FANOUT);
-            for (std::size_t k = 0; k < FANOUT; ++k) {
-                children.push_back(yield_child(1));
-            }
-            auto values = co_await coro::when_all(std::move(children));
-            for (int v : values) sum += static_cast<std::size_t>(v);
-        }
-        finish_meter(start, r);
-        r.correct = sum == n * FANOUT;
-    });
+// Child 0 is ready, the others yield once.
+coro::CoroTask<int> ready_then_yield(std::size_t k) {
+    return k == 0 ? ready_child(0) : yield_child(static_cast<int>(k));
 }
 
-Result when_any_ready(std::size_t n) {
-    return run_on_executor([n](Result &r) -> coro::CoroTask<void> {
-        std::size_t completed = 0;
-        Meter start = begin_meter();
-        for (std::size_t i = 0; i < n; ++i) {
-            dstd::Vector<coro::CoroTask<int>> children;
-            children.reserve(FANOUT);
-            for (std::size_t k = 0; k < FANOUT; ++k) {
-                children.push_back(ready_child(static_cast<int>(k)));
-            }
-            auto winner = co_await coro::when_any(std::move(children));
-            if (winner.index < FANOUT) ++completed;
-        }
-        finish_meter(start, r);
-        r.correct = completed == n;
-    });
+template <auto Child>
+dstd::Vector<coro::CoroTask<int>> fan_out_children() {
+    dstd::Vector<coro::CoroTask<int>> children;
+    children.reserve(FANOUT);
+    for (std::size_t k = 0; k < FANOUT; ++k) children.push_back(Child(k));
+    return children;
 }
 
-Result when_any_loser_yield(std::size_t n) {
+// Every op runs one when_all, or one when_any when `ANY`, over the children.
+template <bool ANY, auto Child>
+Result fan_out_case(std::size_t n) {
     return run_on_executor([n](Result &r) -> coro::CoroTask<void> {
-        std::size_t completed = 0;
+        std::size_t seen = 0;
         Meter start = begin_meter();
         for (std::size_t i = 0; i < n; ++i) {
-            dstd::Vector<coro::CoroTask<int>> children;
-            children.reserve(FANOUT);
-            children.push_back(ready_child(0));
-            for (std::size_t k = 1; k < FANOUT; ++k) {
-                children.push_back(yield_child(static_cast<int>(k)));
+            auto children = fan_out_children<Child>();
+            if constexpr (ANY) {
+                auto winner = co_await coro::when_any(std::move(children));
+                if (winner.index < FANOUT) ++seen;
+            } else {
+                auto values = co_await coro::when_all(std::move(children));
+                for (int v : values) seen += static_cast<std::size_t>(v);
             }
-            auto winner = co_await coro::when_any(std::move(children));
-            if (winner.index < FANOUT) ++completed;
         }
         finish_meter(start, r);
-        r.correct = completed == n;
+        r.correct = seen == (ANY ? n : n * FANOUT);
     });
 }
 
@@ -331,69 +296,39 @@ Result read_loop(std::size_t n) {
     return result;
 }
 
-struct Case {
-    const char *name;
-    std::size_t full_ops;
-    dstd::Function<Result(std::size_t)> run;
-    // Ops a run does for a requested size; the contended cases round down.
-    dstd::Function<std::size_t(std::size_t)> ops;
-};
+using Case = dftu::bench::OpsCase<Result>;
 
-std::size_t exact(std::size_t n) { return n; }
 std::size_t per_worker(std::size_t n) {
     constexpr std::size_t workers = 2 * THREADS;
     return (n / workers) * workers;
 }
 
 dstd::Vector<Case> make_cases() {
-    dstd::Vector<Case> cases;
-    auto add = [&cases](dstd::CStringView name, std::size_t full_ops,
-                        dstd::Function<Result(std::size_t)> run,
-                        dstd::Function<std::size_t(std::size_t)> ops) {
-        cases.push_back(
-            Case{name.c_str(), full_ops, std::move(run), std::move(ops)});
+    using dftu::bench::exact_ops;
+    static constexpr Case CASES[] = {
+        {"semaphore_uncontended", 25000000, semaphore_uncontended, exact_ops},
+        {"semaphore_contended", 25000000, semaphore_contended, per_worker},
+        {"mutex_uncontended", 50000000, mutex_uncontended, exact_ops},
+        {"mutex_contended", 50000000, mutex_contended, per_worker},
+        {"when_all_ready", 1000000, fan_out_case<false, ready_one>, exact_ops},
+        {"when_all_yield", 200000, fan_out_case<false, yield_one>, exact_ops},
+        {"when_any_ready", 1000000, fan_out_case<true, ready_index>, exact_ops},
+        {"when_any_loser_yield", 4000, fan_out_case<true, ready_then_yield>,
+         exact_ops},
+        {"parallel_for_small", 200000, parallel_for_small, exact_ops},
+        {"read_loop", 40000, read_loop, exact_ops},
     };
-    add("semaphore_uncontended", 25000000, semaphore_uncontended, exact);
-    add("semaphore_contended", 25000000, semaphore_contended, per_worker);
-    add("mutex_uncontended", 50000000, mutex_uncontended, exact);
-    add("mutex_contended", 50000000, mutex_contended, per_worker);
-    add("when_all_ready", 1000000, when_all_ready, exact);
-    add("when_all_yield", 200000, when_all_yield, exact);
-    add("when_any_ready", 1000000, when_any_ready, exact);
-    add("when_any_loser_yield", 4000, when_any_loser_yield, exact);
-    add("parallel_for_small", 200000, parallel_for_small, exact);
-    add("read_loop", 40000, read_loop, exact);
-    return cases;
+    return dstd::Vector<Case>(std::begin(CASES), std::end(CASES));
 }
 
-struct Stats {
-    double median;
-    double min;
-    double max;
-    double spread_pct;
-};
-
-Stats summarize(dstd::Vector<double> values) {
-    std::sort(values.begin(), values.end());
-    Stats s{};
-    s.median = values[values.size() / 2];
-    s.min = values.front();
-    s.max = values.back();
-    s.spread_pct = s.median > 0 ? (s.max - s.min) / s.median * 100.0 : 0.0;
-    return s;
-}
-
-// A case passes --check when its instructions per op grow by at most
-// max(CHECK_INSTR_PCT, the spread of the record), its allocations per op do
-// not grow by more than
-// CHECK_ALLOC_SLACK (the few blocks that a contended run takes depend on
-// timing, a block per op or per rep is far above it), and its peak resident
-// set grows by at most CHECK_PEAK_PCT. Wall time is printed and never checked.
-constexpr double CHECK_INSTR_PCT = 2.0;
-constexpr double CHECK_ALLOC_SLACK = 0.001;
-constexpr double CHECK_PEAK_PCT = 5.0;
-// read_loop takes an I/O request from the page heap on every read, about 1,000
-// instructions per op more than the object pool it replaced; this allowance
+// A case passes --check when dftu::bench::counts_worse finds nothing: its
+// instructions per op grow by at most max(CHECK_INSTR_PCT, the spread of the
+// record), its allocations per op by at most CHECK_ALLOC_SLACK (the few blocks
+// that a contended run takes depend on timing, a block per op or per rep is far
+// above it) and its peak resident set by at most CHECK_MEMORY_PCT. Wall time is
+// printed and never checked.
+// read_loop takes an I/O request from the page heap on every read, which costs
+// more instructions per op than the object pool it replaced; this allowance
 // stays until the heap's small-allocation path is cheaper.
 constexpr double READ_LOOP_INSTR_PCT = 3.0;
 
@@ -404,214 +339,93 @@ struct Recorded {
     double allocs = 0.0;
     double peak = 0.0;
     double instr_spread_pct = 0.0;
+
+    static void print(std::FILE *f, const Recorded &r) {
+        std::fprintf(f,
+                     "\"instr_per_op\": %.3f, \"allocs_per_op\": "
+                     "%.4f, \"peak_heap_bytes\": %.0f, \"instr_spread_pct\": "
+                     "%.3f, \"ns_per_op\": %.3f",
+                     r.instr, r.allocs, r.peak, r.instr_spread_pct, r.ns);
+    }
+
+    static bool parse(dstd::CStringView line, char (&name)[128], Recorded &r) {
+        return std::sscanf(line.c_str(),
+                           " \"%127[^\"]\": {\"instr_per_op\": %lf, "
+                           "\"allocs_per_op\": %lf, \"peak_heap_bytes\": %lf, "
+                           "\"instr_spread_pct\": %lf, \"ns_per_op\": %lf",
+                           name, &r.instr, &r.allocs, &r.peak,
+                           &r.instr_spread_pct, &r.ns) == 6;
+    }
+
+    static bool is_worse(const Recorded &n, const Recorded &b) {
+        const double floor =
+            n.name == "read_loop"
+                ? std::max(CHECK_INSTR_PCT, READ_LOOP_INSTR_PCT)
+                : CHECK_INSTR_PCT;
+        return dftu::bench::counts_worse(
+            {24, 10, 7, "peak"}, n.name, {n.instr, n.allocs, n.peak},
+            {b.instr, b.allocs, b.peak}, b.instr_spread_pct, floor);
+    }
 };
 
-bool write_record(dstd::CStringView path, dstd::Span<const Recorded> rows) {
-    std::FILE *f = std::fopen(path.c_str(), "w");
-    if (f == nullptr) return false;
-    std::fprintf(f, "{\n");
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        const Recorded &r = rows[i];
-        std::fprintf(f,
-                     "  \"%s\": {\"instr_per_op\": %.3f, \"allocs_per_op\": "
-                     "%.4f, \"peak_heap_bytes\": %.0f, \"instr_spread_pct\": "
-                     "%.3f, \"ns_per_op\": %.3f}%s\n",
-                     r.name.c_str(), r.instr, r.allocs, r.peak,
-                     r.instr_spread_pct, r.ns, i + 1 < rows.size() ? "," : "");
-    }
-    std::fprintf(f, "}\n");
-    return std::fclose(f) == 0;
-}
+// The reps of one case.
+struct Reps {
+    dstd::Vector<double> per_op;
+    dstd::Vector<double> instr_per_op;
+    dstd::Vector<double> allocs_per_op;
+    double peak = 0.0;
 
-bool read_record(dstd::CStringView path, dstd::Vector<Recorded> &rows) {
-    std::FILE *f = std::fopen(path.c_str(), "r");
-    if (f == nullptr) return false;
-    char line[512];
-    while (std::fgets(line, sizeof(line), f) != nullptr) {
-        char name[128];
-        Recorded r;
-        if (std::sscanf(line,
-                        " \"%127[^\"]\": {\"instr_per_op\": %lf, "
-                        "\"allocs_per_op\": %lf, \"peak_heap_bytes\": %lf, "
-                        "\"instr_spread_pct\": %lf, \"ns_per_op\": %lf",
-                        name, &r.instr, &r.allocs, &r.peak, &r.instr_spread_pct,
-                        &r.ns) == 6) {
-            r.name = name;
-            rows.push_back(r);
-        }
+    void add(const Result &r, double ops) {
+        per_op.push_back(r.total_ns / ops);
+        instr_per_op.push_back(static_cast<double>(r.instructions) / ops);
+        allocs_per_op.push_back(static_cast<double>(r.allocations) / ops);
+        peak = std::max(peak, static_cast<double>(r.peak_heap));
     }
-    std::fclose(f);
-    return !rows.empty();
-}
+};
 
-double pct_change(double now, double base) {
-    return base > 0.0 ? (now / base - 1.0) * 100.0 : 0.0;
-}
-
-int check_record(dstd::CStringView path, dstd::Span<const Recorded> now) {
-    dstd::Vector<Recorded> base;
-    if (!read_record(path, base)) {
-        std::fprintf(stderr, "cannot read record: %s\n", path.c_str());
-        return 1;
-    }
-    int worse = 0;
-    for (const Recorded &n : now) {
-        for (const Recorded &b : base) {
-            if (b.name != n.name) continue;
-            bool have_instr = n.instr > 0.0 && b.instr > 0.0;
-            double instr_change = pct_change(n.instr, b.instr);
-            double peak_change = pct_change(n.peak, b.peak);
-            double allowed = std::max(CHECK_INSTR_PCT, b.instr_spread_pct);
-            if (n.name == "read_loop")
-                allowed = std::max(allowed, READ_LOOP_INSTR_PCT);
-            bool bad_instr = have_instr && instr_change > allowed;
-            bool bad_allocs = n.allocs > b.allocs + CHECK_ALLOC_SLACK;
-            bool bad_peak = peak_change > CHECK_PEAK_PCT;
-            std::fprintf(
-                stderr,
-                "check %-24s instr %10.1f vs %10.1f (%+.2f%%, allowed "
-                "%.1f%%)%s allocs "
-                "%7.3f vs %7.3f%s peak %.0f vs %.0f (%+.1f%%)%s\n",
-                n.name.c_str(), n.instr, b.instr, instr_change, allowed,
-                have_instr ? (bad_instr ? " WORSE" : " ok") : " unavailable",
-                n.allocs, b.allocs, bad_allocs ? " WORSE" : " ok", n.peak,
-                b.peak, peak_change, bad_peak ? " WORSE" : " ok");
-            if (bad_instr || bad_allocs || bad_peak) ++worse;
-        }
-    }
-    return worse == 0 ? 0 : 1;
-}
-
-int run(dstd::Span<const Case> cases, int reps, bool smoke, bool csv,
-        dstd::CStringView record, dstd::CStringView check) {
+int run(dstd::Span<const Case> cases, const dftu::bench::CaseArgs &args) {
     dstd::Vector<Recorded> rows;
-    if (csv) {
+    if (args.csv) {
         std::printf(
             "name,median_ns_per_op,min,max,spread_pct,instr_per_op,"
             "instr_spread_pct,allocs_per_op,peak_heap_bytes\n");
     } else {
         std::printf(
-            "coro_bench threads=%zu reps=%d%s instructions=%s\n", THREADS, reps,
-            smoke ? " smoke" : "",
+            "coro_bench threads=%zu reps=%d%s instructions=%s\n", THREADS,
+            args.reps, args.smoke ? " smoke" : "",
             dftu::bench::instructions_available() ? "yes" : "unavailable");
         std::printf(
             "| case | median ns/op | min | max | spread %% | instr/op | instr "
             "spread %% | allocs/op | peak heap bytes |\n"
             "|---|---|---|---|---|---|---|---|---|\n");
     }
-    int failures = 0;
-    for (const Case &c : cases) {
-        std::size_t requested =
-            smoke ? std::max<std::size_t>(
-                        static_cast<std::size_t>(
-                            static_cast<double>(c.full_ops) * SMOKE_FRACTION),
-                        64)
-                  : c.full_ops;
-        std::size_t ops = c.ops(requested);
-        dstd::Vector<double> per_op;
-        dstd::Vector<double> instr_per_op;
-        dstd::Vector<double> allocs_per_op;
-        double peak = 0.0;
-        bool ok = true;
-        for (int rep = 0; rep < reps; ++rep) {
-            Result r = c.run(requested);
-            ok = ok && r.correct && r.total_ns > 0.0;
-            auto per = [&](std::uint64_t v) {
-                return static_cast<double>(v) / static_cast<double>(ops);
-            };
-            per_op.push_back(r.total_ns / static_cast<double>(ops));
-            instr_per_op.push_back(per(r.instructions));
-            allocs_per_op.push_back(per(r.allocations));
-            peak = std::max(peak, static_cast<double>(r.peak_heap));
-        }
-        Stats s = summarize(per_op);
-        Stats si = summarize(instr_per_op);
-        Stats sa = summarize(allocs_per_op);
-        rows.push_back(
-            {c.name, s.median, si.median, sa.median, peak, si.spread_pct});
-        if (!ok) {
-            ++failures;
-            std::fprintf(stderr, "case failed: %s\n", c.name);
-        }
-        if (csv) {
-            std::printf("%s,%.1f,%.1f,%.1f,%.1f,%.1f,%.2f,%.4f,%.0f\n", c.name,
-                        s.median, s.min, s.max, s.spread_pct, si.median,
-                        si.spread_pct, sa.median, peak);
-        } else {
-            std::printf(
-                "| %s | %.1f | %.1f | %.1f | %.1f | %.1f | %.2f | %.4f "
-                "| %.0f |\n",
-                c.name, s.median, s.min, s.max, s.spread_pct, si.median,
-                si.spread_pct, sa.median, peak);
-        }
-        std::fflush(stdout);
-    }
-    int status = failures == 0 ? 0 : 1;
-    if (!record.empty() && !write_record(record, rows)) {
-        std::fprintf(stderr, "cannot write record: %s\n", record.c_str());
-        status = 1;
-    }
-    if (!check.empty() && check_record(check, rows) != 0) status = 1;
-    return status;
-}
-
-int usage() {
-    std::fprintf(stderr,
-                 "usage: coro_bench [--smoke] [--reps R] [--case NAME] "
-                 "[--format csv|table] [--record FILE] [--check FILE]\n");
-    return 2;
+    const int failures = dftu::bench::run_cases<Reps>(
+        cases, args, [&](const Case &c, const Reps &reps) {
+            Stats s = summarize(reps.per_op);
+            Stats si = summarize(reps.instr_per_op);
+            Stats sa = summarize(reps.allocs_per_op);
+            const double peak = reps.peak;
+            rows.push_back(
+                {c.name, s.median, si.median, sa.median, peak, si.spread_pct});
+            if (args.csv) {
+                std::printf("%s,%.1f,%.1f,%.1f,%.1f,%.1f,%.2f,%.4f,%.0f\n",
+                            c.name, s.median, s.min, s.max, s.spread_pct,
+                            si.median, si.spread_pct, sa.median, peak);
+            } else {
+                std::printf(
+                    "| %s | %.1f | %.1f | %.1f | %.1f | %.1f | %.2f | %.4f "
+                    "| %.0f |\n",
+                    c.name, s.median, s.min, s.max, s.spread_pct, si.median,
+                    si.spread_pct, sa.median, peak);
+            }
+        });
+    return dftu::bench::finish_record<Recorded>(failures == 0 ? 0 : 1,
+                                                args.record, args.check, rows);
 }
 
 }  // namespace
 
 int main(int argc, char **argv) {
-#ifdef __APPLE__
-    // Executor threads inherit this class, so they stay on performance
-    // cores and the timings do not depend on where the scheduler put a thread.
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-#endif
     dftu::bench::init_counters();
-    int reps = DEFAULT_REPS;
-    bool smoke = false;
-    bool csv = false;
-    dstd::String only;
-    dstd::CStringView record;
-    dstd::CStringView check;
-    for (int i = 1; i < argc; ++i) {
-        dstd::StringView arg = argv[i];
-        bool has_value = i + 1 < argc;
-        if (arg == "--smoke") {
-            smoke = true;
-        } else if (arg == "--reps" && has_value) {
-            reps = std::atoi(argv[++i]);
-        } else if (arg == "--case" && has_value) {
-            only = argv[++i];
-        } else if (arg == "--record" && has_value) {
-            record = argv[++i];
-        } else if (arg == "--check" && has_value) {
-            check = argv[++i];
-        } else if (arg == "--format" && has_value) {
-            dstd::StringView fmt = argv[++i];
-            if (fmt != "csv" && fmt != "table") return usage();
-            csv = fmt == "csv";
-        } else {
-            return usage();
-        }
-    }
-    if (smoke) reps = 1;
-    if (reps <= 0) return usage();
-
-    dstd::Vector<Case> cases = make_cases();
-    if (!only.empty()) {
-        dstd::Vector<Case> picked;
-        for (Case &c : cases) {
-            if (only == c.name) picked.push_back(std::move(c));
-        }
-        if (picked.empty()) {
-            std::fprintf(stderr, "unknown case: %s\n", only.c_str());
-            return 2;
-        }
-        cases = std::move(picked);
-    }
-    return run(cases, reps, smoke, csv, record, check);
+    return dftu::bench::case_main(argc, argv, "coro_bench", make_cases(), run);
 }

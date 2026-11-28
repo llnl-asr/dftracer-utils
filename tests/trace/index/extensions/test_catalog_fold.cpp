@@ -24,6 +24,7 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::trace::internal;
 using namespace dftracer::utils::trace::views;
 using namespace dftu_utils_test;
+using namespace test_view_common;
 
 namespace {
 
@@ -120,13 +121,6 @@ Catalog catalog_of(dstd::CStringView gz) {
         out[dstd::String(path.data(), path.size())] = {
             static_cast<int>(stat.type), stat.seen, stat.count};
     return out;
-}
-
-View view_of(dstd::CStringView gz, dstd::StringView schema = "") {
-    View v = View::from_file(
-        dstd::String(gz),
-        dstd::String(dstd::String(determine_index_path(gz, ""))));
-    return schema.empty() ? v : v.record_schema(dstd::String(schema));
 }
 
 void build_full(dstd::CStringView gz, dstd::StringView schema = "") {

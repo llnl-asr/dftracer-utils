@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
 #include <dataframe/expr_ok.h>
+#include <dataframe/frame_values.h>
+#include <dataframe/series_bit.h>
+#include <dataframe/split_merge.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
@@ -40,11 +44,30 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using dftracer::utils::dataframe::test_types::histogram_bins;
+using dftracer::utils::dataframe::test_types::merged_partials;
 
-static bool mask_bit(const Series& m, std::int64_t i) {
-    const std::uint8_t* b = m.data<std::uint8_t>();
-    return ((b[i >> 3] >> (i & 7)) & 1) != 0;
+namespace {
+
+// The category and duration columns of the five-row aggregate cases.
+Series io_cats() {
+    return Series::strings(dftu_utils_test::span_of<dstd::StringView>(
+        {"io", "cpu", "io", "cpu", "io"}));
 }
+
+Series io_durs() {
+    const std::int64_t durs[] = {10, 5, 20, 15, 30};
+    return Series::flat_i64(durs, 5);
+}
+
+void check_io_group_row(const DataFrame& df, dstd::StringView what) {
+    CAPTURE(what);
+    CHECK(df.columns[1].data<std::int64_t>()[0] == 3);   // io count
+    CHECK(df.columns[2].data<std::int64_t>()[0] == 60);  // io sum 10+20+30
+    CHECK(df.columns[3].data<double>()[0] == doctest::Approx(20.0));
+}
+
+}  // namespace
 
 TEST_SUITE("vec") {
     TEST_CASE("flat int64 add") {
@@ -885,13 +908,11 @@ TEST_SUITE("vec") {
         REQUIRE(b.valid());
         CHECK(b.type() == TypeId::Bool);
         REQUIRE(b.length() == 5);
-        const std::uint8_t* bits = b.data<std::uint8_t>();
-        auto bit = [&](int i) { return (bits[i >> 3] >> (i & 7)) & 1; };
-        CHECK(bit(0) == 1);
-        CHECK(bit(1) == 0);
-        CHECK(bit(2) == 1);
-        CHECK(bit(3) == 0);
-        CHECK(bit(4) == 1);
+        CHECK(bit(b, 0) == 1);
+        CHECK(bit(b, 1) == 0);
+        CHECK(bit(b, 2) == 1);
+        CHECK(bit(b, 3) == 0);
+        CHECK(bit(b, 4) == 1);
 
         Series e = eq(col, 9);  // only index 2
         const std::uint8_t* eb = e.data<std::uint8_t>();
@@ -926,9 +947,6 @@ TEST_SUITE("vec") {
         Series cd = Series::flat(TypeId::Float64, vd.data(), n);
         const std::int64_t thr = 3;
 
-        auto bit = [](const Series& c, std::int64_t i) {
-            return (c.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1;
-        };
         Series mi[6] = {gt(ci, thr), ge(ci, thr), lt(ci, thr),
                         le(ci, thr), eq(ci, thr), ne(ci, thr)};
         Series md[6] = {gt(cd, 3.5), ge(cd, 3.5), lt(cd, 3.5),
@@ -1157,19 +1175,15 @@ TEST_SUITE("vec") {
 
         Series both = logical_and(agt, alt);  // 1,0,0,0,1
         REQUIRE(both.valid());
-        const std::uint8_t* bb = both.data<std::uint8_t>();
-        auto bbit = [&](int i) { return (bb[i >> 3] >> (i & 7)) & 1; };
-        CHECK(bbit(0) == 1);
-        CHECK(bbit(1) == 0);
-        CHECK(bbit(2) == 0);
-        CHECK(bbit(4) == 1);
+        CHECK(bit(both, 0) == 1);
+        CHECK(bit(both, 1) == 0);
+        CHECK(bit(both, 2) == 0);
+        CHECK(bit(both, 4) == 1);
 
         Series n = logical_not(agt);  // 0,1,0,1,0
-        const std::uint8_t* nb = n.data<std::uint8_t>();
-        auto nbit = [&](int i) { return (nb[i >> 3] >> (i & 7)) & 1; };
-        CHECK(nbit(0) == 0);
-        CHECK(nbit(1) == 1);
-        CHECK(nbit(4) == 0);
+        CHECK(bit(n, 0) == 0);
+        CHECK(bit(n, 1) == 1);
+        CHECK(bit(n, 4) == 0);
     }
 
     TEST_CASE("string column build and read") {
@@ -1189,21 +1203,17 @@ TEST_SUITE("vec") {
         Series m = str_eq(s, "read");  // 1,0,1,0
         REQUIRE(m.valid());
         CHECK(m.type() == TypeId::Bool);
-        const std::uint8_t* mb = m.data<std::uint8_t>();
-        auto bit = [&](int i) { return (mb[i >> 3] >> (i & 7)) & 1; };
-        CHECK(bit(0) == 1);
-        CHECK(bit(1) == 0);
-        CHECK(bit(2) == 1);
-        CHECK(bit(3) == 0);
+        CHECK(bit(m, 0) == 1);
+        CHECK(bit(m, 1) == 0);
+        CHECK(bit(m, 2) == 1);
+        CHECK(bit(m, 3) == 0);
 
         // Dictionary path compares codes; same logical result.
         Series dm = str_eq(dictionary_encode(s), "read");
         REQUIRE(dm.valid());
-        const std::uint8_t* db = dm.data<std::uint8_t>();
-        auto dbit = [&](int i) { return (db[i >> 3] >> (i & 7)) & 1; };
-        CHECK(dbit(0) == 1);
-        CHECK(dbit(2) == 1);
-        CHECK(dbit(1) == 0);
+        CHECK(bit(dm, 0) == 1);
+        CHECK(bit(dm, 2) == 1);
+        CHECK(bit(dm, 1) == 0);
 
         // A value absent from the dictionary matches nothing.
         Series none = str_eq(dictionary_encode(s), "missing");
@@ -1232,9 +1242,6 @@ TEST_SUITE("vec") {
             {"the quick brown fox jumps over the lazy dog",  // 0
              "brownies for everyone in the room today okay", "no match here",
              "xxbrownxx", "", "brown"}));
-        auto bit = [](const Series& m, std::int64_t i) {
-            return (m.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1;
-        };
         Series has = s.str_contains("brown");
         REQUIRE(has.valid());
         CHECK(bit(has, 0) == 1);
@@ -1263,9 +1270,6 @@ TEST_SUITE("vec") {
     }
 
     TEST_CASE("str_like affix routes, general glob, and escapes") {
-        auto bit = [](const Series& m, std::int64_t i) {
-            return (m.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1;
-        };
         Series s = Series::strings(dftu_utils_test::span_of<dstd::StringView>(
             {"apple", "apricot", "banana", "grape", "pineapple", "50%_off",
              "a"}));
@@ -1324,10 +1328,6 @@ TEST_SUITE("vec") {
     }
 
     TEST_CASE("string column ops") {
-        auto mbit = [](const Series& m, std::int64_t i) {
-            return (m.data<std::uint8_t>()[i >> 3] >> (i & 7)) & 1;
-        };
-
         Series s = Series::strings(dftu_utils_test::span_of<dstd::StringView>(
             {"Read", "reader", "WRITE", "op"}));
 
@@ -1335,22 +1335,22 @@ TEST_SUITE("vec") {
         Series ends =
             s.str_ends_with("e");  // Read? no, reader no, WRITE no, op no
         REQUIRE(ends.valid());
-        CHECK(mbit(ends, 0) == 0);
+        CHECK(bit(ends, 0) == 0);
         Series ends2 =
             Series::strings(dftu_utils_test::span_of<dstd::StringView>(
                                 {"cat.h5", "dog.txt", "x.h5"}))
                 .str_ends_with(".h5");
-        CHECK(mbit(ends2, 0) == 1);
-        CHECK(mbit(ends2, 1) == 0);
-        CHECK(mbit(ends2, 2) == 1);
+        CHECK(bit(ends2, 0) == 1);
+        CHECK(bit(ends2, 1) == 0);
+        CHECK(bit(ends2, 2) == 1);
 
         Series rgx = Series::strings(dftu_utils_test::span_of<dstd::StringView>(
                                          {"abc123", "abc", "abc123x"}))
                          .str_matches("[a-z]+[0-9]+");
         REQUIRE(rgx.valid());
-        CHECK(mbit(rgx, 0) == 1);  // full match
-        CHECK(mbit(rgx, 1) == 0);  // no digits
-        CHECK(mbit(rgx, 2) == 0);  // trailing letter breaks the full match
+        CHECK(bit(rgx, 0) == 1);  // full match
+        CHECK(bit(rgx, 1) == 0);  // no digits
+        CHECK(bit(rgx, 2) == 0);  // trailing letter breaks the full match
 
         // numeric: len_bytes exercises the SIMD path with > lane-count rows
         Series lens = Series::strings(
@@ -1565,14 +1565,7 @@ TEST_SUITE("vec") {
     }
 
     TEST_CASE("nested list<struct> column (histogram shape)") {
-        dstd::Vector<double> lo{0.0, 1.0, 5.0};
-        dstd::Vector<double> hi{1.0, 2.0, 6.0};
-        dstd::Vector<std::int64_t> cnt{10, 20, 30};
-        dstd::Vector<Series> fields;
-        fields.push_back(Series::flat_f64(lo.data(), 3));
-        fields.push_back(Series::flat_f64(hi.data(), 3));
-        fields.push_back(Series::flat_i64(cnt.data(), 3));
-        Series st = Series::structs({"lo", "hi", "count"}, std::move(fields));
+        Series st = histogram_bins();
         REQUIRE(st.valid());
         CHECK(st.type() == TypeId::Struct);
         REQUIRE(st.length() == 3);
@@ -1617,10 +1610,8 @@ TEST_SUITE("vec") {
     }
 
     TEST_CASE("agg engine: fused multi-agg + mergeable partials") {
-        Series key = Series::strings(dftu_utils_test::span_of<dstd::StringView>(
-            {"io", "cpu", "io", "cpu", "io"}));
-        dstd::Vector<std::int64_t> durv{10, 5, 20, 15, 30};
-        Series dur = Series::flat_i64(durv.data(), 5);
+        Series key = io_cats();
+        Series dur = io_durs();
         dstd::Vector<const Series*> vals{&dur};
         dstd::Vector<dataframe::AggSpec> specs{
             {dataframe::AggOp::Count, -1, "n"},
@@ -1638,9 +1629,7 @@ TEST_SUITE("vec") {
                                            "max_dur"});
         // first-seen order: io then cpu; columns are key + specs in order.
         CHECK(one.columns[0].string_at(0) == "io");
-        CHECK(one.columns[1].data<std::int64_t>()[0] == 3);   // io count
-        CHECK(one.columns[2].data<std::int64_t>()[0] == 60);  // io sum 10+20+30
-        CHECK(one.columns[3].data<double>()[0] == doctest::Approx(20.0));
+        check_io_group_row(one, "one");
         CHECK(one.columns[4].data<std::int64_t>()[0] == 30);  // io max
         CHECK(one.columns[2].data<std::int64_t>()[1] == 20);  // cpu 5+15
 
@@ -1655,17 +1644,10 @@ TEST_SUITE("vec") {
         dstd::Vector<std::int64_t> d2{20, 15, 30};
         Series c2 = Series::flat_i64(d2.data(), 3);
 
-        auto s1 = dataframe::agg_new(specs);
-        auto s2 = dataframe::agg_new(specs);
-        dstd::Vector<const Series*> v1{&c1}, v2{&c2};
-        dftu_utils_test::ok(dataframe::agg_accumulate(*s1, k1, v1));
-        dftu_utils_test::ok(dataframe::agg_accumulate(*s2, k2, v2));
-        dataframe::agg_merge(*s1, *s2);
+        auto s1 = merged_partials(specs, k1, c1, k2, c2);
         DataFrame merged = dataframe::agg_finalize(*s1, "cat");
         REQUIRE(merged.num_rows() == 2);
-        CHECK(merged.columns[1].data<std::int64_t>()[0] == 3);
-        CHECK(merged.columns[2].data<std::int64_t>()[0] == 60);
-        CHECK(merged.columns[3].data<double>()[0] == doctest::Approx(20.0));
+        check_io_group_row(merged, "merged");
         CHECK(merged.columns[4].data<std::int64_t>()[0] == 30);
 
         // Serialize the merged partial, ship it (round-trip), finalize - must
@@ -1675,20 +1657,16 @@ TEST_SUITE("vec") {
         DataFrame rt = dataframe::agg_finalize(*s3, "cat");
         REQUIRE(rt.num_rows() == 2);
         CHECK(rt.columns[0].string_at(0) == "io");
-        CHECK(rt.columns[1].data<std::int64_t>()[0] == 3);
-        CHECK(rt.columns[2].data<std::int64_t>()[0] == 60);
-        CHECK(rt.columns[3].data<double>()[0] == doctest::Approx(20.0));
+        check_io_group_row(rt, "rt");
     }
 
     TEST_CASE("agg engine: native multi-key group_by (composite key, typed)") {
         // Two key columns of different types: String "cat" and Int64 "pid".
         // (cat, pid) = (io, 1), (cpu, 1), (io, 2), (cpu, 1), (io, 1)
-        Series cat = Series::strings(dftu_utils_test::span_of<dstd::StringView>(
-            {"io", "cpu", "io", "cpu", "io"}));
+        Series cat = io_cats();
         dstd::Vector<std::int64_t> pidv{1, 1, 2, 1, 1};
         Series pid = Series::flat_i64(pidv.data(), 5);
-        dstd::Vector<std::int64_t> durv{10, 5, 20, 15, 30};
-        Series dur = Series::flat_i64(durv.data(), 5);
+        Series dur = io_durs();
         dstd::Vector<const Series*> keys{&cat, &pid};
         dstd::Vector<const Series*> vals{&dur};
         dstd::Vector<dataframe::AggSpec> specs{
@@ -1798,12 +1776,7 @@ TEST_SUITE("vec") {
             dftu_utils_test::span_of<dstd::StringView>({"a", "b", "a", "b"}));
         dstd::Vector<double> d2{8, 25, 16, 200};
         Series c2 = Series::flat_f64(d2.data(), 4);
-        auto s1 = dataframe::agg_new(specs);
-        auto s2 = dataframe::agg_new(specs);
-        dstd::Vector<const Series*> v1{&c1}, v2{&c2};
-        dftu_utils_test::ok(dataframe::agg_accumulate(*s1, k1, v1));
-        dftu_utils_test::ok(dataframe::agg_accumulate(*s2, k2, v2));
-        dataframe::agg_merge(*s1, *s2);
+        auto s1 = merged_partials(specs, k1, c1, k2, c2);
         dstd::String blob = dataframe::agg_serialize(*s1);
         DataFrame m = dataframe::agg_finalize(
             *dftu_utils_test::ok(dataframe::agg_deserialize(blob)), "k");
@@ -2055,10 +2028,10 @@ TEST_SUITE("vec") {
     }
 
     TEST_CASE("batch take/filter/slice apply across every column") {
-        DataFrame b;
-        b.names = dstd::make_shared_strings({"name", "count"});
-        b.columns.push_back(Series::strings(
-            dftu_utils_test::span_of<dstd::StringView>({"a", "b", "c", "d"})));
+        DataFrame b = test_types::frame(
+            {"name", "count"},
+            Series::strings(dftu_utils_test::span_of<dstd::StringView>(
+                {"a", "b", "c", "d"})));
         dstd::Vector<std::int64_t> cnt{10, 20, 30, 40};
         b.columns.push_back(Series::flat_i64(cnt.data(), 4));
 
@@ -2081,10 +2054,10 @@ TEST_SUITE("vec") {
 
     TEST_CASE(
         "frame ops: select/rename/with_column zero-copy, argsort/sort_by") {
-        DataFrame b;
-        b.names = dstd::make_shared_strings({"name", "count"});
-        b.columns.push_back(Series::strings(
-            dftu_utils_test::span_of<dstd::StringView>({"a", "b", "c"})));
+        DataFrame b = test_types::frame(
+            {"name", "count"},
+            Series::strings(
+                dftu_utils_test::span_of<dstd::StringView>({"a", "b", "c"})));
         dstd::Vector<std::int64_t> cnt{30, 10, 20};
         b.columns.push_back(Series::flat_i64(cnt.data(), 3));
 
@@ -2604,13 +2577,11 @@ TEST_SUITE("vec") {
         Series mask =
             Series::flat_i64(v.data(), 5).is_between<std::int64_t>(5, 15);
         REQUIRE(mask.type() == TypeId::Bool);
-        const std::uint8_t* bits = mask.data<std::uint8_t>();
-        auto bit = [&](int i) { return (bits[i >> 3] >> (i & 7)) & 1; };
-        CHECK(bit(0) == 0);  // 1
-        CHECK(bit(1) == 1);  // 5
-        CHECK(bit(2) == 1);  // 10
-        CHECK(bit(3) == 1);  // 15
-        CHECK(bit(4) == 0);  // 20
+        CHECK(bit(mask, 0) == 0);  // 1
+        CHECK(bit(mask, 1) == 1);  // 5
+        CHECK(bit(mask, 2) == 1);  // 10
+        CHECK(bit(mask, 3) == 1);  // 15
+        CHECK(bit(mask, 4) == 0);  // 20
 
         dstd::Vector<double> a{1, 2, 3, 4};
         dstd::Vector<double> b{10, 20, 30, 40};
@@ -2626,19 +2597,16 @@ TEST_SUITE("vec") {
             w[i] = static_cast<std::int16_t>(i);
         Series c16 = Series::flat(TypeId::Int16, w.data(), 100);
         Series bm = c16.is_between<std::int16_t>(10, 20);
-        const std::uint8_t* bb = bm.data<std::uint8_t>();
-        auto b16 = [&](int i) { return (bb[i >> 3] >> (i & 7)) & 1; };
-        CHECK(b16(9) == 0);
-        CHECK(b16(10) == 1);
-        CHECK(b16(20) == 1);
-        CHECK(b16(21) == 0);
+        CHECK(bit(bm, 9) == 0);
+        CHECK(bit(bm, 10) == 1);
+        CHECK(bit(bm, 20) == 1);
+        CHECK(bit(bm, 21) == 0);
         CHECK(filter_gt(c16, static_cast<std::int16_t>(89)).length() == 10);
     }
 
     TEST_CASE("batch group_by re-aggregates a materialized batch") {
-        DataFrame b;
-        b.names = dstd::make_shared_strings({"cat", "dur"});
-        b.columns.push_back(
+        DataFrame b = test_types::frame(
+            {"cat", "dur"},
             Series::strings(dftu_utils_test::span_of<dstd::StringView>(
                 {"io", "io", "cpu", "io", "cpu"})));
         dstd::Vector<std::int64_t> dur{10, 20, 5, 30, 15};
@@ -2666,9 +2634,7 @@ TEST_SUITE("vec") {
         // Different values sit under the nulls, as a borrowed masked array has.
         const std::int64_t keys[] = {7, 8, 9, 10, 11, 12, 13, 14};
         const std::uint8_t none[] = {0};
-        DataFrame b;
-        b.names = dstd::make_shared_strings({"k"});
-        b.columns.push_back(Series::flat_i64(keys, 8, none));
+        DataFrame b = test_types::frame({"k"}, Series::flat_i64(keys, 8, none));
         REQUIRE(b.columns[0].null_count() == 8);
         Series ids = dftu_utils_test::ok(dataframe::partition_id(
             b, dftu_utils_test::span_of<dstd::String>({"k"}), 8));
@@ -2681,19 +2647,17 @@ TEST_SUITE("vec") {
         const dstd::Vector<dstd::StringView> vals{"", "a"};
         const std::uint8_t entry_valid = 0b10;
         const dstd::Vector<std::int32_t> codes{0, 1};
-        DataFrame dict;
-        dict.names = dstd::make_shared_strings({"k"});
-        dict.columns.push_back(dictionary_from_codes(
-            codes,
-            Series::strings(dstd::Span<const dstd::StringView>(vals),
-                            &entry_valid),
-            nullptr));
+        DataFrame dict = test_types::frame(
+            {"k"}, dictionary_from_codes(
+                       codes,
+                       Series::strings(dstd::Span<const dstd::StringView>(vals),
+                                       &entry_valid),
+                       nullptr));
         REQUIRE(dict.columns[0].is_null(0));
         const std::uint8_t row_valid = 0b10;
-        DataFrame flat;
-        flat.names = dstd::make_shared_strings({"k"});
-        flat.columns.push_back(Series::strings(
-            dstd::Span<const dstd::StringView>(vals), &row_valid));
+        DataFrame flat = test_types::frame(
+            {"k"}, Series::strings(dstd::Span<const dstd::StringView>(vals),
+                                   &row_valid));
         REQUIRE(flat.columns[0].is_null(0));
         const dstd::String key[] = {"k"};
         const dstd::Span<const dstd::String> keys(key, 1);
@@ -2706,9 +2670,8 @@ TEST_SUITE("vec") {
     }
 
     TEST_CASE("hash_partition co-locates equal keys and preserves rows") {
-        DataFrame b;
-        b.names = dstd::make_shared_strings({"cat", "dur"});
-        b.columns.push_back(
+        DataFrame b = test_types::frame(
+            {"cat", "dur"},
             Series::strings(dftu_utils_test::span_of<dstd::StringView>(
                 {"io", "cpu", "io", "net", "cpu", "io"})));
         dstd::Vector<std::int64_t> dur{1, 2, 3, 4, 5, 6};
@@ -2783,9 +2746,8 @@ TEST_SUITE("vec") {
     }
 
     TEST_CASE("topk: k largest/smallest via partial sort") {
-        DataFrame b;
-        b.names = dstd::make_shared_strings({"name", "dur"});
-        b.columns.push_back(
+        DataFrame b = test_types::frame(
+            {"name", "dur"},
             Series::strings(dftu_utils_test::span_of<dstd::StringView>(
                 {"a", "b", "c", "d", "e"})));
         dstd::Vector<std::int64_t> dur{50, 10, 90, 30, 70};
@@ -2805,15 +2767,14 @@ TEST_SUITE("vec") {
     }
 
     TEST_CASE("concat vertically merges batches (numeric + string)") {
-        DataFrame a;
-        a.names = dstd::make_shared_strings({"k", "n"});
-        a.columns.push_back(Series::strings(
-            dftu_utils_test::span_of<dstd::StringView>({"x", "y"})));
+        DataFrame a = test_types::frame(
+            {"k", "n"},
+            Series::strings(
+                dftu_utils_test::span_of<dstd::StringView>({"x", "y"})));
         dstd::Vector<std::int64_t> an{1, 2};
         a.columns.push_back(Series::flat_i64(an.data(), 2));
-        DataFrame b;
-        b.names = dstd::make_shared_strings({"k", "n"});
-        b.columns.push_back(
+        DataFrame b = test_types::frame(
+            {"k", "n"},
             Series::strings(dftu_utils_test::span_of<dstd::StringView>({"z"})));
         dstd::Vector<std::int64_t> bn{3};
         b.columns.push_back(Series::flat_i64(bn.data(), 1));
@@ -2829,17 +2790,16 @@ TEST_SUITE("vec") {
     TEST_CASE("concat diagonal unions columns, null-fills, promotes numeric") {
         // Part a: {k(str), n(i64)}; part b: {k(str), r(f64)} - disjoint n/r,
         // plus a shared numeric column m that is i64 in a and f64 in b.
-        DataFrame a;
-        a.names = dstd::make_shared_strings({"k", "n", "m"});
-        a.columns.push_back(Series::strings(
-            dftu_utils_test::span_of<dstd::StringView>({"x", "y"})));
+        DataFrame a = test_types::frame(
+            {"k", "n", "m"},
+            Series::strings(
+                dftu_utils_test::span_of<dstd::StringView>({"x", "y"})));
         dstd::Vector<std::int64_t> an{1, 2};
         a.columns.push_back(Series::flat_i64(an.data(), 2));
         dstd::Vector<std::int64_t> am{10, 20};
         a.columns.push_back(Series::flat_i64(am.data(), 2));
-        DataFrame b;
-        b.names = dstd::make_shared_strings({"k", "r", "m"});
-        b.columns.push_back(
+        DataFrame b = test_types::frame(
+            {"k", "r", "m"},
             Series::strings(dftu_utils_test::span_of<dstd::StringView>({"z"})));
         dstd::Vector<double> br{2.5};
         b.columns.push_back(Series::flat_f64(br.data(), 1));
@@ -2879,9 +2839,8 @@ TEST_SUITE("vec") {
         // A scalar column that is String in one part and numeric in another
         // (build_row_frame infers an arg column's type per batch) keeps each
         // value's JSON type, so the text "1" and the number 1 stay apart.
-        DataFrame a;
-        a.names = dstd::make_shared_strings({"v"});
-        a.columns.push_back(
+        DataFrame a = test_types::frame(
+            {"v"},
             Series::strings(dftu_utils_test::span_of<dstd::StringView>({"1"})));
         DataFrame b;
         b.names = dstd::make_shared_strings({"v"});
@@ -2973,14 +2932,7 @@ TEST_SUITE("vec") {
     }
 
     TEST_CASE("take gathers nested list<struct> rows") {
-        dstd::Vector<double> lo{0.0, 1.0, 5.0};
-        dstd::Vector<double> hi{1.0, 2.0, 6.0};
-        dstd::Vector<std::int64_t> cnt{10, 20, 30};
-        dstd::Vector<Series> fields;
-        fields.push_back(Series::flat_f64(lo.data(), 3));
-        fields.push_back(Series::flat_f64(hi.data(), 3));
-        fields.push_back(Series::flat_i64(cnt.data(), 3));
-        Series st = Series::structs({"lo", "hi", "count"}, std::move(fields));
+        Series st = histogram_bins();
         dstd::Vector<std::int32_t> offsets{0, 2,
                                            3};  // row0: 2 bins, row1: 1 bin
         Series hist = Series::list(offsets, std::move(st));
@@ -3302,28 +3254,28 @@ TEST_SUITE("vec") {
 
         Series nn = c.is_nan();
         CHECK(nn.type() == TypeId::Bool);
-        CHECK(mask_bit(nn, 1));
-        CHECK_FALSE(mask_bit(nn, 0));
-        CHECK_FALSE(mask_bit(nn, 2));
+        CHECK(bit(nn, 1));
+        CHECK_FALSE(bit(nn, 0));
+        CHECK_FALSE(bit(nn, 2));
 
         Series fin = c.is_finite();
-        CHECK(mask_bit(fin, 0));
-        CHECK(mask_bit(fin, 4));
-        CHECK_FALSE(mask_bit(fin, 1));
-        CHECK_FALSE(mask_bit(fin, 2));
+        CHECK(bit(fin, 0));
+        CHECK(bit(fin, 4));
+        CHECK_FALSE(bit(fin, 1));
+        CHECK_FALSE(bit(fin, 2));
 
         Series infm = c.is_infinite();
-        CHECK(mask_bit(infm, 2));
-        CHECK(mask_bit(infm, 3));
-        CHECK_FALSE(mask_bit(infm, 0));
+        CHECK(bit(infm, 2));
+        CHECK(bit(infm, 3));
+        CHECK_FALSE(bit(infm, 0));
 
         // Integer column: never NaN/Inf, always finite.
         dstd::Vector<std::int64_t> iv{1, 2, 3};
         Series ic = Series::flat_i64(iv.data(), 3);
         Series ifin = ic.is_finite();
-        for (std::int64_t i = 0; i < 3; ++i) CHECK(mask_bit(ifin, i));
+        for (std::int64_t i = 0; i < 3; ++i) CHECK(bit(ifin, i));
         Series inan = ic.is_nan();
-        for (std::int64_t i = 0; i < 3; ++i) CHECK_FALSE(mask_bit(inan, i));
+        for (std::int64_t i = 0; i < 3; ++i) CHECK_FALSE(bit(inan, i));
     }
 
     TEST_CASE("A2 is_unique / is_duplicated") {
@@ -3333,8 +3285,8 @@ TEST_SUITE("vec") {
         dstd::Vector<bool> exp_uq{false, false, false, true, false};
         dstd::Vector<bool> exp_dp{true, true, true, false, true};
         for (std::int64_t i = 0; i < 5; ++i) {
-            CHECK(mask_bit(uq, i) == exp_uq[static_cast<std::size_t>(i)]);
-            CHECK(mask_bit(c.is_duplicated(), i) ==
+            CHECK(bit(uq, i) == exp_uq[static_cast<std::size_t>(i)]);
+            CHECK(bit(c.is_duplicated(), i) ==
                   exp_dp[static_cast<std::size_t>(i)]);
         }
     }
@@ -3421,7 +3373,7 @@ TEST_SUITE("vec") {
         Series m = c.is_in(cv);
         dstd::Vector<bool> exp{false, true, false, true, false};
         for (std::int64_t i = 0; i < 5; ++i)
-            CHECK(mask_bit(m, i) == exp[static_cast<std::size_t>(i)]);
+            CHECK(bit(m, i) == exp[static_cast<std::size_t>(i)]);
 
         // FLAT Float64 + small needle set takes the SIMD broadcast path; check
         // parity against a scalar reference over >64 rows.
@@ -3434,7 +3386,7 @@ TEST_SUITE("vec") {
         for (std::int64_t i = 0; i < n; ++i) {
             const double x = fv[static_cast<std::size_t>(i)];
             const bool want = (x == 1.0 || x == 4.0 || x == 6.0);
-            CHECK(mask_bit(fm, i) == want);
+            CHECK(bit(fm, i) == want);
         }
     }
 
@@ -3445,21 +3397,21 @@ TEST_SUITE("vec") {
         Series c = Series::flat(TypeId::Uint64, v.data(), 4);
         dstd::Vector<std::uint64_t> needle{big + 1};
         Series m = c.is_in(Series::flat(TypeId::Uint64, needle.data(), 1));
-        CHECK_FALSE(mask_bit(m, 0));
-        CHECK(mask_bit(m, 1));
-        CHECK_FALSE(mask_bit(m, 2));
+        CHECK_FALSE(bit(m, 0));
+        CHECK(bit(m, 1));
+        CHECK_FALSE(bit(m, 2));
         // An Int64 needle -1 is not Uint64 2^64 - 1; 7 matches across types.
         dstd::Vector<std::int64_t> mixed{-1, 7};
         Series s = c.is_in(Series::flat_i64(mixed.data(), 2));
-        CHECK_FALSE(mask_bit(s, 0));
-        CHECK(mask_bit(s, 2));
+        CHECK_FALSE(bit(s, 0));
+        CHECK(bit(s, 2));
         dstd::Vector<std::uint64_t> top{~std::uint64_t{0}};
         dstd::Vector<std::int64_t> neg{-1, 3};
         Series signed_col = Series::flat_i64(neg.data(), 2);
         Series t =
             signed_col.is_in(Series::flat(TypeId::Uint64, top.data(), 1));
-        CHECK_FALSE(mask_bit(t, 0));
-        CHECK_FALSE(mask_bit(t, 1));
+        CHECK_FALSE(bit(t, 0));
+        CHECK_FALSE(bit(t, 1));
     }
 
     TEST_CASE("is_in across integers and floats matches only exact values") {
@@ -3469,16 +3421,16 @@ TEST_SUITE("vec") {
         Series uc = Series::flat(TypeId::Uint64, u.data(), 3);
         dstd::Vector<double> d{9007199254740992.0, 3.5, -1.0};
         Series m = uc.is_in(Series::flat_f64(d.data(), 3));
-        CHECK_FALSE(mask_bit(m, 0));
-        CHECK(mask_bit(m, 1));
-        CHECK_FALSE(mask_bit(m, 2));
+        CHECK_FALSE(bit(m, 0));
+        CHECK(bit(m, 1));
+        CHECK_FALSE(bit(m, 2));
         // A float column takes an integer needle only when a double holds it.
         dstd::Vector<double> f{9007199254740992.0, 2.0};
         Series fc = Series::flat_f64(f.data(), 2);
         dstd::Vector<std::int64_t> ints{9007199254740993LL, 2};
         Series k = fc.is_in(Series::flat_i64(ints.data(), 2));
-        CHECK_FALSE(mask_bit(k, 0));
-        CHECK(mask_bit(k, 1));
+        CHECK_FALSE(bit(k, 0));
+        CHECK(bit(k, 1));
     }
 
     TEST_CASE("A2 sort / head / tail / reverse") {

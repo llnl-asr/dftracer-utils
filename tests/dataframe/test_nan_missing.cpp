@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/expr_ok.h>
+#include <dataframe/frame_values.h>
+#include <dataframe/series_bit.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -30,12 +32,6 @@ using namespace dftracer::utils::dataframe;
 namespace {
 
 const double NAN_V = std::numeric_limits<double>::quiet_NaN();
-
-bool bit(const Series& s, std::int64_t i) {
-    return (static_cast<const std::uint8_t*>(s.data<void>())[i >> 3] >>
-            (i & 7)) &
-           1;
-}
 
 dftu_scalar f64_scalar(double v) {
     dftu_scalar s{};
@@ -349,22 +345,26 @@ TEST_CASE("drop_nans on a Float32 column") {
     CHECK(r.data<float>()[1] == 3.0f);
 }
 
-TEST_CASE("fill_nan and drop_nans share a column with no NaN") {
-    const double vals[3] = {1.0, 2.0, 3.0};
-    const std::uint8_t valid = 0b101;
-    const Series s = Series::flat_f64(vals, 3, &valid);
+// fill_nan and drop_nans of a column with no NaN to replace hand back its
+// own buffer.
+static void check_shares_buffer(const Series& s) {
     CHECK(s.fill_nan(9.0).data<double>() == s.data<double>());
     CHECK(s.fill_nan(Scalar{null_scalar()}).data<double>() == s.data<double>());
     CHECK(s.drop_nans().data<double>() == s.data<double>());
 }
 
+TEST_CASE("fill_nan and drop_nans share a column with no NaN") {
+    const double vals[3] = {1.0, 2.0, 3.0};
+    const std::uint8_t valid = 0b101;
+    const Series s = Series::flat_f64(vals, 3, &valid);
+    check_shares_buffer(s);
+}
+
 TEST_CASE("a frame with no NaN keeps its column buffers") {
     const double vals[3] = {1.0, 2.0, 3.0};
     const dstd::Vector<std::int64_t> ints{1, 2, 3};
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"f", "i"});
-    df.columns.push_back(Series::flat_f64(vals, 3));
-    df.columns.push_back(Series::flat_i64(ints.data(), 3));
+    DataFrame df = test_types::frame({"f", "i"}, Series::flat_f64(vals, 3),
+                                     Series::flat_i64(ints.data(), 3));
     const DataFrame filled = dftu_utils_test::ok(df.fill_nan(0.0));
     const DataFrame dropped = dftu_utils_test::ok(df.drop_nans());
     for (std::size_t c = 0; c < 2; ++c) {
@@ -525,9 +525,7 @@ Series chunked_f64(const double* a, std::int64_t na, const std::uint8_t* va,
 TEST_CASE("fill_nan and drop_nans share a column whose NaN sits under a null") {
     const NullSlotNan f;
     const Series s = f.series();
-    CHECK(s.fill_nan(9.0).data<double>() == s.data<double>());
-    CHECK(s.fill_nan(Scalar{null_scalar()}).data<double>() == s.data<double>());
-    CHECK(s.drop_nans().data<double>() == s.data<double>());
+    check_shares_buffer(s);
 }
 
 TEST_CASE("fill_nan and drop_nans share a chunked column with no NaN") {
@@ -642,10 +640,8 @@ TEST_CASE(
     const std::uint8_t va = 0b101;
     const double b[2] = {4.0, 5.0};
     const NullSlotNan sel;
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"c", "s"});
-    df.columns.push_back(chunked_f64(a, 3, &va, b, 2));
-    df.columns.push_back(
+    DataFrame df = test_types::frame(
+        {"c", "s"}, chunked_f64(a, 3, &va, b, 2),
         Series::flat_f64(sel.values, 4, &sel.valid).drop_nulls());
     REQUIRE(df.columns[0].encoding() == Encoding::Chunked);
     REQUIRE(df.columns[1].encoding() == Encoding::Selection);

@@ -122,69 +122,71 @@ dstd::Thread feed_winner_later(const dstd::SharedPtr<Race>& race,
     });
 }
 
-}  // namespace
-
-TEST_CASE("when_any - no loser runs after when_any returns") {
-    Runtime rt(4);
-
-    auto race = dstd::make_shared<Race>();
+/// What a race over the three channels of a Race gave.
+struct RaceRun {
+    dstd::SharedPtr<Race> race = dstd::make_shared<Race>();
     std::atomic<int> winner_index{-1};
-    std::atomic<int> winner_value{NO_VALUE};
     std::atomic<int> returned_at{NOT_STOPPED};
 
-    auto body = [&]() -> coro::CoroTask<void> {
-        auto result = co_await coro::when_any(
-            Racer<0>(race, 0), Racer<0>(race, 1), Racer<0>(race, 2));
+    /// Records the winner at the moment the race returned.
+    void record(std::size_t index) {
         returned_at.store(race->clock.fetch_add(1));
-        winner_index.store(static_cast<int>(result.index));
-        winner_value.store(result.result);
-        co_return;
-    };
+        winner_index.store(static_cast<int>(index));
+    }
+};
 
-    auto feeder = feed_winner_later(race, 1);
+/// Runs @p body, which races the tasks of @p run and records the result, while
+/// channel @p winner is fed. Then checks the winner, that every task stopped
+/// before the race returned and that each loser saw its token.
+template <class Body>
+void check_race(RaceRun& run, std::size_t winner, Body body) {
+    Runtime rt(4);
+    auto feeder = feed_winner_later(run.race, winner);
     dftu_utils_test::ok(rt.block_on(body()));
     feeder.join();
 
-    CHECK(winner_index.load() == 1);
-    CHECK(winner_value.load() == WINNER_VALUE);
-    for (std::size_t i = 0; i < race->stopped_at.size(); ++i) {
+    CHECK(run.winner_index.load() == static_cast<int>(winner));
+    for (std::size_t i = 0; i < run.race->stopped_at.size(); ++i) {
         CAPTURE(i);
-        CHECK(race->stopped_at[i].load() != NOT_STOPPED);
-        CHECK(race->stopped_at[i].load() < returned_at.load());
-        if (i != 1) {
-            // A loser blocked on its channel was woken by cancel(), not fed.
-            CHECK(race->saw_token[i].load());
-            CHECK(race->channels[i]->is_closed());
-        }
+        CHECK(run.race->stopped_at[i].load() != NOT_STOPPED);
+        CHECK(run.race->stopped_at[i].load() < run.returned_at.load());
+        if (i != winner) CHECK(run.race->saw_token[i].load());
+    }
+}
+
+}  // namespace
+
+TEST_CASE("when_any - no loser runs after when_any returns") {
+    RaceRun run;
+    std::atomic<int> winner_value{NO_VALUE};
+
+    check_race(run, 1, [&]() -> coro::CoroTask<void> {
+        auto result = co_await coro::when_any(Racer<0>(run.race, 0),
+                                              Racer<0>(run.race, 1),
+                                              Racer<0>(run.race, 2));
+        run.record(result.index);
+        winner_value.store(result.result);
+        co_return;
+    });
+
+    CHECK(winner_value.load() == WINNER_VALUE);
+    for (std::size_t i = 0; i < run.race->channels.size(); ++i) {
+        CAPTURE(i);
+        // A loser blocked on its channel was woken by cancel(), not fed.
+        if (i != 1) CHECK(run.race->channels[i]->is_closed());
     }
 }
 
 TEST_CASE("when_any - no loser runs after when_any returns (heterogeneous)") {
-    Runtime rt(4);
+    RaceRun run;
 
-    auto race = dstd::make_shared<Race>();
-    std::atomic<int> winner_index{-1};
-    std::atomic<int> returned_at{NOT_STOPPED};
-
-    auto body = [&]() -> coro::CoroTask<void> {
-        auto result = co_await coro::when_any(
-            Racer<0>(race, 0), Racer<1>(race, 1), Racer<2>(race, 2));
-        returned_at.store(race->clock.fetch_add(1));
-        winner_index.store(static_cast<int>(result.index));
+    check_race(run, 2, [&]() -> coro::CoroTask<void> {
+        auto result = co_await coro::when_any(Racer<0>(run.race, 0),
+                                              Racer<1>(run.race, 1),
+                                              Racer<2>(run.race, 2));
+        run.record(result.index);
         co_return;
-    };
-
-    auto feeder = feed_winner_later(race, 2);
-    dftu_utils_test::ok(rt.block_on(body()));
-    feeder.join();
-
-    CHECK(winner_index.load() == 2);
-    for (std::size_t i = 0; i < race->stopped_at.size(); ++i) {
-        CAPTURE(i);
-        CHECK(race->stopped_at[i].load() != NOT_STOPPED);
-        CHECK(race->stopped_at[i].load() < returned_at.load());
-        if (i != 2) CHECK(race->saw_token[i].load());
-    }
+    });
 }
 
 TEST_CASE("when_any - a spawned loser stops when cancelled") {

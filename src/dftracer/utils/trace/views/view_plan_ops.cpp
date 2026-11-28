@@ -14,8 +14,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
-#include <dftracer/utils/dstd/shutdown.h>
-#include <dftracer/utils/dstd/singleton.h>
+#include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -78,6 +77,20 @@ dstd::Result<trace::index::Snapshot> snapshot_of(const ViewPlan& plan,
     for (const auto& [path, snapshot] : plan.index_snapshots)
         if (path == index_path) return *snapshot;
     return trace::index::plan::open_snapshot(index_path);
+}
+
+dstd::Result<const trace::index::Snapshot*> held_snapshot(
+    const ViewPlan& plan,
+    dstd::Map<dstd::String, trace::index::Snapshot>& snapshots,
+    dstd::StringView index_path) {
+    auto at = snapshots.find(index_path);
+    if (at == snapshots.end()) {
+        auto taken = snapshot_of(plan, index_path);
+        if (!taken) return taken.error();
+        at = snapshots.emplace(dstd::String(index_path), std::move(*taken))
+                 .first;
+    }
+    return &at->second;
 }
 
 dstd::Result<bool> is_past_pin(const ViewPlan& plan) {
@@ -249,17 +262,14 @@ struct ConfirmedFiles {
     }
 };
 
+void drop_confirmed(ConfirmedFiles& confirmed) {
+    const std::lock_guard<std::mutex> lock(confirmed.mu);
+    confirmed.slot.reset();
+}
+
 ConfirmedFiles& confirmed_files() {
-    ConfirmedFiles& files = dstd::Singleton<ConfirmedFiles>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            ConfirmedFiles& confirmed = dstd::Singleton<ConfirmedFiles>::get();
-            const std::lock_guard<std::mutex> lock(confirmed.mu);
-            confirmed.slot.reset();
-        });
-        return true;
-    }();
-    return files;
+    return dstd::singleton_cleared_at_shutdown<ConfirmedFiles,
+                                               &drop_confirmed>();
 }
 
 // The aggregation settings a root was built with, so a rebuild of one file
@@ -1133,35 +1143,45 @@ ScanPlan agg(const ScanPlan& plan, dstd::Vector<AggSpec> specs) {
 
 namespace {
 
+dstd::Optional<AggOp> plain_agg_op(
+    dftracer::utils::dataframe::field::AggFn fn) {
+    using dftracer::utils::dataframe::field::AggFn;
+    switch (fn) {
+        case AggFn::Count:
+            return AggOp::Count;
+        case AggFn::Sum:
+            return AggOp::Sum;
+        case AggFn::Min:
+            return AggOp::Min;
+        case AggFn::Max:
+            return AggOp::Max;
+        case AggFn::Mean:
+            return AggOp::Mean;
+        case AggFn::Var:
+            return AggOp::Var;
+        case AggFn::Std:
+            return AggOp::Std;
+        case AggFn::Skew:
+            return AggOp::Skew;
+        case AggFn::Kurt:
+            return AggOp::Kurt;
+        case AggFn::ArgMax:
+            return dstd::nullopt;
+    }
+    dstd::fatal("unhandled aggregate function");
+}
+
 // Lower a named (non-wildcard) field aggregate to an AggSpec. The field is
 // carried through verbatim, so dotted args.* names resolve exactly like the
 // string / AggSpec forms.
 AggSpec lower_field_agg(const FieldAggExpr& e) {
     using dftracer::utils::dataframe::field::AggFn;
-    switch (e.fn()) {
-        case AggFn::Count:
-            return AggSpec(AggOp::Count, dstd::String(e.field()));
-        case AggFn::Sum:
-            return AggSpec(AggOp::Sum, dstd::String(e.field()));
-        case AggFn::Min:
-            return AggSpec(AggOp::Min, dstd::String(e.field()));
-        case AggFn::Max:
-            return AggSpec(AggOp::Max, dstd::String(e.field()));
-        case AggFn::Mean:
-            return AggSpec(AggOp::Mean, dstd::String(e.field()));
-        case AggFn::Var:
-            return AggSpec(AggOp::Var, dstd::String(e.field()));
-        case AggFn::Std:
-            return AggSpec(AggOp::Std, dstd::String(e.field()));
-        case AggFn::Skew:
-            return AggSpec(AggOp::Skew, dstd::String(e.field()));
-        case AggFn::Kurt:
-            return AggSpec(AggOp::Kurt, dstd::String(e.field()));
-        case AggFn::ArgMax:
-            return AggSpec(AggOp::ArgMax, dstd::String(e.field()), "",
-                           dstd::String(e.by()));
-    }
-    dstd::fatal("unhandled aggregate function");
+    if (e.fn() == AggFn::ArgMax)
+        return AggSpec(AggOp::ArgMax, dstd::String(e.field()), "",
+                       dstd::String(e.by()));
+    const auto op = plain_agg_op(e.fn());
+    if (!op) dstd::fatal("unhandled aggregate function");
+    return AggSpec(*op, dstd::String(e.field()));
 }
 
 }  // namespace
@@ -1177,43 +1197,21 @@ ScanPlan agg(const ScanPlan& plan, dstd::Vector<FieldAggExpr> exprs) {
     bool wildcard_mean = false;
     for (const auto& e : exprs) {
         if (e.wildcard()) {
-            switch (e.fn()) {
-                case AggFn::Mean:
-                    wildcard_mean = true;
-                    break;
-                case AggFn::Count:
-                    specs.push_back(AggSpec(AggOp::Count));
-                    break;
-                case AggFn::Sum:
-                    num_args.push_back(AggSpec(AggOp::Sum));
-                    break;
-                case AggFn::Min:
-                    num_args.push_back(AggSpec(AggOp::Min));
-                    break;
-                case AggFn::Max:
-                    num_args.push_back(AggSpec(AggOp::Max));
-                    break;
-                case AggFn::Var:
-                    num_args.push_back(AggSpec(AggOp::Var));
-                    break;
-                case AggFn::Std:
-                    num_args.push_back(AggSpec(AggOp::Std));
-                    break;
-                case AggFn::Skew:
-                    num_args.push_back(AggSpec(AggOp::Skew));
-                    break;
-                case AggFn::Kurt:
-                    num_args.push_back(AggSpec(AggOp::Kurt));
-                    break;
-                default:
-                    return failed_plan(
-                        plan,
-                        dstd::Error{
-                            common::ErrorCode::InvalidArgument,
-                            "F.any supports .count()/.mean()/.sum()/.min()/"
-                            ".max()/.var()/.std()/.skew()/.kurt(); name a "
-                            "field for argmax or percentile, e.g. "
-                            "F(\"args.level\").pct(0.9)"});
+            const auto op = plain_agg_op(e.fn());
+            if (e.fn() == AggFn::Mean) {
+                wildcard_mean = true;
+            } else if (e.fn() == AggFn::Count) {
+                specs.push_back(AggSpec(AggOp::Count));
+            } else if (op) {
+                num_args.push_back(AggSpec(*op));
+            } else {
+                return failed_plan(
+                    plan,
+                    dstd::Error{common::ErrorCode::InvalidArgument,
+                                "F.any supports .count()/.mean()/.sum()/.min()/"
+                                ".max()/.var()/.std()/.skew()/.kurt(); name a "
+                                "field for argmax or percentile, e.g. "
+                                "F(\"args.level\").pct(0.9)"});
             }
             continue;
         }
@@ -1519,24 +1517,41 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> collect_frame(
 
 bool is_row_query(const ScanPlan& plan) { return detail::is_row_query(*plan); }
 
+namespace {
+
+template <class R, class Run>
+coro::CoroTask<dstd::Result<R>> run_scan_containment(ScanPlan plan,
+                                                     ContainmentArgs args,
+                                                     Run run) {
+    if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
+        co_return resolved.error();
+    auto running = run(*plan, std::move(args));
+    co_return co_await running;
+}
+
+}  // namespace
+
 coro::CoroTask<dstd::Result<dataframe::DataFrame>> call_tree(
     ScanPlan plan, dstd::Vector<dstd::String> partition, dstd::String ts,
     dstd::String dur, dstd::String name) {
-    if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
-        co_return resolved.error();
-    co_return co_await detail::run_call_tree(*plan, std::move(partition),
-                                             std::move(ts), std::move(dur),
-                                             std::move(name));
+    return run_scan_containment<dataframe::DataFrame>(
+        std::move(plan),
+        ContainmentArgs{std::move(partition),
+                        std::move(ts),
+                        std::move(dur),
+                        std::move(name),
+                        {}},
+        detail::run_call_tree);
 }
 
 coro::CoroTask<dstd::Result<dataframe::DataFrame>> flamegraph(
     ScanPlan plan, dstd::Vector<dstd::String> partition, dstd::String ts,
     dstd::String dur, dstd::String name, dstd::Vector<dstd::String> group) {
-    if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
-        co_return resolved.error();
-    co_return co_await detail::run_flamegraph(
-        *plan, std::move(partition), std::move(ts), std::move(dur),
-        std::move(name), std::move(group));
+    return run_scan_containment<dataframe::DataFrame>(
+        std::move(plan),
+        ContainmentArgs{std::move(partition), std::move(ts), std::move(dur),
+                        std::move(name), std::move(group)},
+        detail::run_flamegraph);
 }
 
 coro::CoroTask<
@@ -1544,21 +1559,22 @@ coro::CoroTask<
 containment(ScanPlan plan, dstd::Vector<dstd::String> partition,
             dstd::String ts, dstd::String dur, dstd::String name,
             dstd::Vector<dstd::String> group) {
-    if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
-        co_return resolved.error();
-    co_return co_await detail::run_containment(
-        *plan, std::move(partition), std::move(ts), std::move(dur),
-        std::move(name), std::move(group));
+    return run_scan_containment<
+        dstd::Pair<dataframe::DataFrame, dataframe::DataFrame>>(
+        std::move(plan),
+        ContainmentArgs{std::move(partition), std::move(ts), std::move(dur),
+                        std::move(name), std::move(group)},
+        detail::run_containment);
 }
 
 coro::CoroTask<dstd::Result<dstd::String>> flamegraph_partial(
     ScanPlan plan, dstd::Vector<dstd::String> partition, dstd::String ts,
     dstd::String dur, dstd::String name, dstd::Vector<dstd::String> group) {
-    if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
-        co_return resolved.error();
-    co_return co_await detail::run_flamegraph_partial(
-        *plan, std::move(partition), std::move(ts), std::move(dur),
-        std::move(name), std::move(group));
+    return run_scan_containment<dstd::String>(
+        std::move(plan),
+        ContainmentArgs{std::move(partition), std::move(ts), std::move(dur),
+                        std::move(name), std::move(group)},
+        detail::run_flamegraph_partial);
 }
 
 dataframe::DataFrame merge_flamegraph_partials(

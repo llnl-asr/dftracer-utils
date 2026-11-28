@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/frame/frame_op_helpers.h>
 #include <dftracer/utils/python/frame/series_detail.h>
 
 #include <algorithm>
@@ -18,6 +19,20 @@
 #include <utility>
 
 namespace dftracer::utils::python::frame::series_detail {
+
+namespace {
+
+// Both objects as Series; a TypeError with `message` when one is not.
+bool series_pair(PyObject* a_obj, PyObject* b_obj, Series*& a, Series*& b,
+                 const char* message) {
+    a = as_native_or_null<Series>(a_obj);
+    b = as_native_or_null<Series>(b_obj);
+    if (a && b) return true;
+    PyErr_SetString(PyExc_TypeError, message);
+    return false;
+}
+
+}  // namespace
 
 namespace {
 
@@ -129,13 +144,10 @@ PyObject* series_from_dictionary(PyObject*, PyObject* args) {
     PyObject* codes_obj = nullptr;
     PyObject* values_obj = nullptr;
     if (!PyArg_ParseTuple(args, "OO", &codes_obj, &values_obj)) return nullptr;
-    Series* codes = as_native_or_null<Series>(codes_obj);
-    Series* values = as_native_or_null<Series>(values_obj);
-    if (!codes || !values) {
-        PyErr_SetString(PyExc_TypeError,
-                        "_series_from_dictionary: expected two Series");
+    Series *codes, *values;
+    if (!series_pair(codes_obj, values_obj, codes, values,
+                     "_series_from_dictionary: expected two Series"))
         return nullptr;
-    }
     if (!codes->is_flat() || codes->type() != TypeId::Int32) {
         PyErr_SetString(PyExc_TypeError,
                         "_series_from_dictionary: codes must be a flat Int32 "
@@ -366,12 +378,10 @@ PyObject* series_list_of(PyObject*, PyObject* args) {
     PyObject* offsets_obj = nullptr;
     if (!PyArg_ParseTuple(args, "OO", &values_obj, &offsets_obj))
         return nullptr;
-    Series* values = as_native_or_null<Series>(values_obj);
-    Series* ends = as_native_or_null<Series>(offsets_obj);
-    if (!values || !ends) {
-        PyErr_SetString(PyExc_TypeError, "list_of: expected two Series");
+    Series *values, *ends;
+    if (!series_pair(values_obj, offsets_obj, values, ends,
+                     "list_of: expected two Series"))
         return nullptr;
-    }
     const Series flat_ends = ends->materialize();
     if (flat_ends.type() != TypeId::Int64 || flat_ends.null_count() != 0) {
         PyErr_SetString(PyExc_ValueError,
@@ -409,14 +419,7 @@ PyObject* Series_to_bytes(PyObject* self, PyObject*) {
         dataframe::DataFrame f;
         f.names.emplace_back("v");
         f.columns.push_back(a->share());
-        const auto bytes = without_gil(
-            a->length(), [&] { return dataframe::frame_to_native(f); });
-        if (!bytes) {
-            PyErr_SetString(PyExc_TypeError, bytes.error().c_str());
-            return nullptr;
-        }
-        return PyBytes_FromStringAndSize(
-            bytes->data(), static_cast<Py_ssize_t>(bytes->size()));
+        return frame_bytes(f);
     });
 }
 
@@ -493,12 +496,10 @@ PyObject* unstack_positions(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "OOLL", &rows_obj, &cols_obj, &row_count,
                           &col_count))
         return nullptr;
-    Series* rows = as_native_or_null<Series>(rows_obj);
-    Series* cols = as_native_or_null<Series>(cols_obj);
-    if (!rows || !cols) {
-        PyErr_SetString(PyExc_TypeError, "_unstack_positions: expected Series");
+    Series *rows, *cols;
+    if (!series_pair(rows_obj, cols_obj, rows, cols,
+                     "_unstack_positions: expected Series"))
         return nullptr;
-    }
     const Series r = rows->share();
     const Series c = cols->share();
     auto out = without_gil(r.length(), [&] {
@@ -519,12 +520,10 @@ PyObject* unstack_columns(PyObject*, PyObject* args) {
     long long row_count = 0;
     if (!PyArg_ParseTuple(args, "OOL", &values_obj, &positions_obj, &row_count))
         return nullptr;
-    Series* values = as_native_or_null<Series>(values_obj);
-    Series* positions = as_native_or_null<Series>(positions_obj);
-    if (!values || !positions) {
-        PyErr_SetString(PyExc_TypeError, "_unstack_columns: expected Series");
+    Series *values, *positions;
+    if (!series_pair(values_obj, positions_obj, values, positions,
+                     "_unstack_columns: expected Series"))
         return nullptr;
-    }
     const Series v = values->share();
     const Series p = positions->share();
     auto out = without_gil(p.length(), [&] {
@@ -548,12 +547,8 @@ PyObject* unstack_columns(PyObject*, PyObject* args) {
 }
 
 PyObject* series_from_bytes(PyObject*, PyObject* obj) {
-    Py_buffer view;
-    if (PyObject_GetBuffer(obj, &view, PyBUF_SIMPLE) < 0) return nullptr;
-    auto f = dataframe::frame_from_native(
-        dftracer::utils::dstd::StringView(static_cast<const char*>(view.buf),
-                                          static_cast<std::size_t>(view.len)));
-    PyBuffer_Release(&view);
+    dftracer::utils::dstd::Optional<dataframe::DataFrame> f;
+    if (!frame_from_buffer(obj, f)) return nullptr;
     if (!f || f->columns.size() != 1) {
         PyErr_SetString(PyExc_ValueError,
                         "not a Series written by this version");

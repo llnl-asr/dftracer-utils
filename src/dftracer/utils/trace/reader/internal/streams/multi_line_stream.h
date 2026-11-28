@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/reader/internal/stream.h>
+#include <dftracer/utils/trace/reader/internal/streams/span_scan.h>
 
 #include <cstdio>
 #include <cstring>
@@ -215,14 +216,11 @@ class MultiLineStream : public ReaderStream {
     }
 
     const char* find_next_newline() const {
-        return static_cast<const char*>(
-            std::memchr(current_span_.data() + span_pos_, '\n',
-                        current_span_.size() - span_pos_));
+        return find_newline_from(current_span_, span_pos_);
     }
 
     void accumulate_remaining() {
-        line_accumulator_.append(current_span_.data() + span_pos_,
-                                 current_span_.size() - span_pos_);
+        append_from(line_accumulator_, current_span_, span_pos_);
         span_pos_ = current_span_.size();
     }
 

@@ -44,6 +44,16 @@ dstd::String event(dstd::StringView name) {
            R"(","cat":"POSIX","pid":1,"tid":1,"ts":1,"dur":1})";
 }
 
+// `count` events called `<prefix>0`, `<prefix>1`, ... appended to `data`; their
+// names go on `want`.
+void add_events(dstd::String& data, dstd::Vector<dstd::String>& want,
+                dstd::StringView prefix, int count) {
+    for (int i = 0; i < count; ++i) {
+        want.push_back(dstd::String(prefix) + dstd::to_string(i));
+        data += event(want.back()) + "\n";
+    }
+}
+
 dstd::String long_event(dstd::StringView name, std::size_t line_bytes) {
     const dstd::String head = R"({"ph":1,"name":")" + dstd::String(name) +
                               R"(","cat":"POSIX","pid":1,"tid":1,"ts":1,)" +
@@ -206,16 +216,10 @@ TEST_SUITE("parse_buffer") {
             INFO("line bytes: ", bytes);
             dstd::String data;
             dstd::Vector<dstd::String> want;
-            for (int i = 0; i < 1500; ++i) {
-                want.push_back("a" + dstd::to_string(i));
-                data += event(want.back()) + "\n";
-            }
+            add_events(data, want, "a", 1500);
             want.push_back("exact");
             data += long_event("exact", bytes) + "\n";
-            for (int i = 0; i < 1500; ++i) {
-                want.push_back("b" + dstd::to_string(i));
-                data += event(want.back()) + "\n";
-            }
+            add_events(data, want, "b", 1500);
             std::size_t carry = 0;
             const auto names = parse_names(data, carry);
             CHECK(carry == 0);
@@ -228,15 +232,9 @@ TEST_SUITE("parse_buffer") {
         bad.erase(bad.size() - 3);
         dstd::String data;
         dstd::Vector<dstd::String> want;
-        for (int i = 0; i < 2500; ++i) {
-            want.push_back("a" + dstd::to_string(i));
-            data += event(want.back()) + "\n";
-        }
+        add_events(data, want, "a", 2500);
         data += bad + "\n";
-        for (int i = 0; i < 2500; ++i) {
-            want.push_back("b" + dstd::to_string(i));
-            data += event(want.back()) + "\n";
-        }
+        add_events(data, want, "b", 2500);
         std::size_t carry = 0;
         const auto names = parse_names(data, carry);
         CHECK(carry == 0);

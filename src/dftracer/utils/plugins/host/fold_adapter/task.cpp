@@ -392,9 +392,7 @@ dftu_status host_job(::dftu_ctx* ctx, void* h, const ::dftu_job_desc* desc,
     if (desc == nullptr || out == nullptr) {
         return fail(ctx, DFTU_E_INVALID, "job: NULL descriptor or out");
     }
-    if (!plugin_struct_size_ok(
-            PluginStruct::JobDesc, desc->struct_size,
-            static_cast<std::uint32_t>(sizeof(::dftu_job_desc)))) {
+    if (!plugin_struct_fits(PluginStruct::JobDesc, desc)) {
         const dstd::String message =
             dstd::fmt<"job: struct_size {} is outside [{}, {}]">(
                 desc->struct_size,
@@ -402,9 +400,7 @@ dftu_status host_job(::dftu_ctx* ctx, void* h, const ::dftu_job_desc* desc,
                 static_cast<std::uint32_t>(sizeof(::dftu_job_desc)));
         return fail(ctx, DFTU_E_INVALID, message.c_str());
     }
-    ::dftu_job_desc desc_copy{};
-    common::copy_struct(&desc_copy, sizeof(desc_copy), desc, desc->struct_size,
-                        plugin_struct_min_size(PluginStruct::JobDesc));
+    const auto desc_copy = copy_plugin_record(PluginStruct::JobDesc, desc);
     if (desc_copy.fn == nullptr) {
         return fail(ctx, DFTU_E_INVALID, "job: NULL fn");
     }

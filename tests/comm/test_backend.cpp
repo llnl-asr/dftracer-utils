@@ -20,6 +20,7 @@
 #include <utility>
 
 using namespace dftracer::utils;
+using dftu_comm_test::ForwardingMessaging;
 
 namespace {
 
@@ -52,56 +53,28 @@ struct Traffic {
 
 /// Counts what it passes on, so a run proves the provider over it moved
 /// messages.
-class CountingMessaging : public comm::backend::Messaging {
+class CountingMessaging : public ForwardingMessaging {
    public:
     CountingMessaging(dstd::SharedPtr<comm::backend::Messaging> moved,
                       Traffic& traffic)
-        : moved_(std::move(moved)), traffic_(traffic) {}
+        : ForwardingMessaging(std::move(moved)), traffic_(traffic) {}
 
     comm::backend::OpId send(const comm::backend::MessageKey& key,
                              comm::backend::Payload payload,
                              comm::backend::StreamOpts opts,
                              SendDone done) override {
         traffic_.sends.fetch_add(1, std::memory_order_relaxed);
-        return moved_->send(key, std::move(payload), opts, std::move(done));
+        return ForwardingMessaging::send(key, std::move(payload), opts,
+                                         std::move(done));
     }
 
     comm::backend::OpId recv(const comm::backend::MessageKey& key,
                              RecvDone done) override {
         traffic_.recvs.fetch_add(1, std::memory_order_relaxed);
-        return moved_->recv(key, std::move(done));
+        return ForwardingMessaging::recv(key, std::move(done));
     }
-
-    comm::backend::OpId recv_any_source(const comm::backend::MessageKey& key,
-                                        std::uint32_t senders,
-                                        RecvFromDone done) override {
-        return moved_->recv_any_source(key, senders, std::move(done));
-    }
-
-    comm::backend::OpId recv_into(const comm::backend::MessageKey& key,
-                                  std::uint32_t senders,
-                                  dstd::Span<std::byte> buffer,
-                                  RecvIntoDone done) override {
-        return moved_->recv_into(key, senders, buffer, std::move(done));
-    }
-
-    bool cancel(const comm::backend::MessageKey& key, comm::backend::OpId op,
-                dstd::Error why) override {
-        return moved_->cancel(key, op, std::move(why));
-    }
-
-    void close(const comm::backend::MessageKey& key) override {
-        moved_->close(key);
-    }
-
-    void abort(std::uint64_t group, dstd::Error why) override {
-        moved_->abort(group, std::move(why));
-    }
-
-    void release(std::uint64_t group) override { moved_->release(group); }
 
    private:
-    dstd::SharedPtr<comm::backend::Messaging> moved_;
     Traffic& traffic_;
 };
 
@@ -123,6 +96,20 @@ comm::Communicator start(std::uint32_t ranks, coro::Executor& executor,
     }
     return communicator;
 }
+
+/// A runtime and a communicator of @p ranks ranks started with @p binding.
+struct BoundWorld {
+    BoundWorld(std::uint32_t ranks, Binding binding, Traffic* traffic = nullptr)
+        : communicator(start(ranks, *rt.executor(), binding, traffic)) {}
+
+    template <class Body>
+    dstd::Vector<dstd::Optional<dstd::Error>> run(Body body) {
+        return dftu_comm_test::run_world(rt, communicator, std::move(body));
+    }
+
+    Runtime rt{4};
+    comm::Communicator communicator;
+};
 
 /// What one rank got out of a split.
 struct Child {
@@ -178,14 +165,11 @@ void check_calls(Binding binding) {
 /// A deadline on one rank aborts the group for every rank, and a monitored
 /// barrier names the members that did not arrive.
 void check_timeout(Binding binding) {
-    Runtime rt(4);
-    comm::Communicator communicator = start(3, *rt.executor(), binding);
+    BoundWorld world(3, binding);
     std::atomic<bool> finished{false};
-    auto errors = dftu_comm_test::run_ranks(
-        rt, 3,
-        [&communicator,
-         &finished](std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(rank);
+    auto errors =
+        world.run([&finished](comm::Group group,
+                              std::uint32_t rank) -> dftu_comm_test::RankTask {
             if (rank != 0) {
                 co_await dftu_comm_test::wait_flag(finished);
                 auto late = co_await group.barrier();
@@ -210,14 +194,10 @@ void check_timeout(Binding binding) {
 
 /// A rank that speaks another protocol version fails the handshake of both.
 void check_handshake(Binding binding) {
-    Runtime rt(4);
-    comm::Communicator communicator = start(2, *rt.executor(), binding);
-    comm::detail::Hooks::set_protocol_version(communicator, 1, 99);
-    auto errors = dftu_comm_test::run_ranks(
-        rt, 2,
-        [&communicator](
-            std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(rank);
+    BoundWorld world(2, binding);
+    comm::detail::Hooks::set_protocol_version(world.communicator, 1, 99);
+    auto errors = world.run(
+        [](comm::Group group, std::uint32_t) -> dftu_comm_test::RankTask {
             auto ended = co_await group.barrier();
             co_return ended;
         });
@@ -233,21 +213,8 @@ void check_handshake(Binding binding) {
 
 /// A rank that calls another collective than its peer is an error, not a wait.
 void check_mismatch(Binding binding) {
-    Runtime rt(4);
-    comm::Communicator communicator = start(2, *rt.executor(), binding);
-    auto errors = dftu_comm_test::run_ranks(
-        rt, 2,
-        [&communicator](
-            std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(rank);
-            if (rank == 0) {
-                auto ended = co_await group.barrier();
-                co_return ended;
-            }
-            auto child = co_await group.split(1, 0);
-            if (!child) co_return std::move(child).error();
-            co_return {};
-        });
+    BoundWorld world(2, binding);
+    auto errors = world.run(dftu_comm_test::barrier_or_split);
     REQUIRE(errors[0].has_value());
     REQUIRE(errors[1].has_value());
     CHECK(errors[0]->is(dstd::Condition::InvalidArgument));
@@ -259,14 +226,11 @@ void check_mismatch(Binding binding) {
 
 /// A cancel aborts the group for every rank, with one error.
 void check_cancel(Binding binding) {
-    Runtime rt(4);
-    comm::Communicator communicator = start(2, *rt.executor(), binding);
+    BoundWorld world(2, binding);
     std::atomic<bool> finished{false};
-    auto errors = dftu_comm_test::run_ranks(
-        rt, 2,
-        [&communicator,
-         &finished](std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(rank);
+    auto errors =
+        world.run([&finished](comm::Group group,
+                              std::uint32_t rank) -> dftu_comm_test::RankTask {
             if (rank != 0) {
                 co_await dftu_comm_test::wait_flag(finished);
                 auto late = co_await group.barrier();
@@ -288,13 +252,9 @@ void check_cancel(Binding binding) {
 
 /// One call gives one outcome, and a group of one rank needs no peer.
 void check_once(Binding binding) {
-    Runtime rt(4);
-    comm::Communicator communicator = start(2, *rt.executor(), binding);
-    auto errors = dftu_comm_test::run_ranks(
-        rt, 2,
-        [&communicator](
-            std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(rank);
+    BoundWorld world(2, binding);
+    auto errors = world.run(
+        [](comm::Group group, std::uint32_t) -> dftu_comm_test::RankTask {
             comm::Op<void> call = group.barrier();
             auto first = co_await call;
             if (!first) co_return std::move(first).error();
@@ -306,35 +266,39 @@ void check_once(Binding binding) {
     CHECK_FALSE(errors[0].has_value());
     CHECK_FALSE(errors[1].has_value());
 
-    comm::Communicator alone = start(1, *rt.executor(), binding);
+    comm::Communicator alone = start(1, *world.rt.executor(), binding);
     comm::Group group = alone.world(0);
     comm::Op<void> call = group.barrier();
     CHECK(call.test());
     CHECK(call.status() == comm::OpStatus::Ok);
 }
 
-/// A deadline on the root of a group names the members that did not arrive, and
-/// every rank ends with that one error.
-void check_monitored_root(Binding binding) {
-    Runtime rt(4);
-    comm::Communicator communicator = start(3, *rt.executor(), binding);
+/// Rank @p absent never joins the monitored barrier and waits until rank
+/// @p timed, which has a deadline, gave up.
+dstd::Vector<dstd::Optional<dstd::Error>> run_monitored_barrier(
+    BoundWorld& world, std::uint32_t absent, std::uint32_t timed) {
     std::atomic<bool> finished{false};
-    auto errors = dftu_comm_test::run_ranks(
-        rt, 3,
-        [&communicator,
-         &finished](std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(rank);
-            if (rank == 2) {
+    return world.run(
+        [&finished, absent, timed](
+            comm::Group group, std::uint32_t rank) -> dftu_comm_test::RankTask {
+            if (rank == absent) {
                 co_await dftu_comm_test::wait_flag(finished);
                 co_return dstd::Result<void>{};
             }
             comm::CallOpts opts;
-            if (rank == 0)
+            if (rank == timed)
                 opts.deadline_ns = dftu_comm_test::deadline_after(40'000'000);
             auto late = co_await group.monitored_barrier(opts);
-            if (rank == 0) finished.store(true, std::memory_order_release);
+            if (rank == timed) finished.store(true, std::memory_order_release);
             co_return late;
         });
+}
+
+/// A deadline on the root of a group names the members that did not arrive, and
+/// every rank ends with that one error.
+void check_monitored_root(Binding binding) {
+    BoundWorld world(3, binding);
+    auto errors = run_monitored_barrier(world, 2, 0);
     REQUIRE(errors[0].has_value());
     CHECK(errors[0]->is(dstd::Condition::Timeout));
     CHECK(dftu_comm_test::has_text(*errors[0], "aborted by rank 0"));
@@ -347,25 +311,8 @@ void check_monitored_root(Binding binding) {
 /// A deadline on a member that is not the root names the missing members too,
 /// while the root of the group did arrive.
 void check_monitored_member(Binding binding) {
-    Runtime rt(4);
-    comm::Communicator communicator = start(3, *rt.executor(), binding);
-    std::atomic<bool> finished{false};
-    auto errors = dftu_comm_test::run_ranks(
-        rt, 3,
-        [&communicator,
-         &finished](std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(rank);
-            if (rank == 2) {
-                co_await dftu_comm_test::wait_flag(finished);
-                co_return dstd::Result<void>{};
-            }
-            comm::CallOpts opts;
-            if (rank == 1)
-                opts.deadline_ns = dftu_comm_test::deadline_after(40'000'000);
-            auto late = co_await group.monitored_barrier(opts);
-            if (rank == 1) finished.store(true, std::memory_order_release);
-            co_return late;
-        });
+    BoundWorld world(3, binding);
+    auto errors = run_monitored_barrier(world, 2, 1);
     REQUIRE(errors[1].has_value());
     CHECK(errors[1]->is(dstd::Condition::Timeout));
     CHECK(dftu_comm_test::has_text(*errors[1], "aborted by rank 1"));
@@ -377,25 +324,8 @@ void check_monitored_member(Binding binding) {
 /// A rank that only collects through another one reports the missing members it
 /// cannot see instead of a guess.
 void check_monitored_without_root(Binding binding) {
-    Runtime rt(4);
-    comm::Communicator communicator = start(3, *rt.executor(), binding);
-    std::atomic<bool> finished{false};
-    auto errors = dftu_comm_test::run_ranks(
-        rt, 3,
-        [&communicator,
-         &finished](std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(rank);
-            if (rank == 0) {
-                co_await dftu_comm_test::wait_flag(finished);
-                co_return dstd::Result<void>{};
-            }
-            comm::CallOpts opts;
-            if (rank == 1)
-                opts.deadline_ns = dftu_comm_test::deadline_after(40'000'000);
-            auto late = co_await group.monitored_barrier(opts);
-            if (rank == 1) finished.store(true, std::memory_order_release);
-            co_return late;
-        });
+    BoundWorld world(3, binding);
+    auto errors = run_monitored_barrier(world, 0, 1);
     REQUIRE(errors[1].has_value());
     CHECK(errors[1]->is(dstd::Condition::Timeout));
     CHECK(dftu_comm_test::has_text(*errors[1], "aborted by rank 1"));
@@ -407,17 +337,27 @@ void check_monitored_without_root(Binding binding) {
     }
 }
 
+/// Ranks 0 and 1 end with the one error that names their two calls, and rank 2
+/// ends with none.
+void check_barrier_split_mismatch(
+    dstd::Span<const dstd::Optional<dstd::Error>> errors) {
+    REQUIRE(errors[0].has_value());
+    REQUIRE(errors[1].has_value());
+    CHECK(errors[0]->is(dstd::Condition::InvalidArgument));
+    CHECK(dftu_comm_test::has_text(*errors[0], "rank 0 called barrier"));
+    CHECK(dftu_comm_test::has_text(*errors[0], "rank 1 called split"));
+    CHECK(errors[1]->message() == errors[0]->message());
+    CHECK_FALSE(errors[2].has_value());
+}
+
 /// The higher member of a disagreement arrives first, so the member that
 /// arrives later is the lower one: the mismatch is found anyway.
 void check_mismatch_after(Binding binding) {
-    Runtime rt(4);
-    comm::Communicator communicator = start(3, *rt.executor(), binding);
+    BoundWorld world(3, binding);
     std::atomic<bool> arrived{false};
-    auto errors = dftu_comm_test::run_ranks(
-        rt, 3,
-        [&communicator,
-         &arrived](std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(rank);
+    auto errors =
+        world.run([&arrived](comm::Group group,
+                             std::uint32_t rank) -> dftu_comm_test::RankTask {
             if (rank == 2) co_return dstd::Result<void>{};
             if (rank == 0) {
                 co_await dftu_comm_test::wait_flag(arrived);
@@ -430,49 +370,27 @@ void check_mismatch_after(Binding binding) {
             if (!child) co_return std::move(child).error();
             co_return dstd::Result<void>{};
         });
-    REQUIRE(errors[0].has_value());
-    REQUIRE(errors[1].has_value());
-    CHECK(errors[0]->is(dstd::Condition::InvalidArgument));
-    CHECK(dftu_comm_test::has_text(*errors[0], "rank 0 called barrier"));
-    CHECK(dftu_comm_test::has_text(*errors[0], "rank 1 called split"));
-    CHECK(errors[1]->message() == errors[0]->message());
-    CHECK_FALSE(errors[2].has_value());
+    check_barrier_split_mismatch(errors);
 }
 
 /// Members that disagree on the call they make end with an error even when
 /// another member never arrives, so a mismatch is never a wait.
 void check_mismatch_missing(Binding binding) {
-    Runtime rt(4);
-    comm::Communicator communicator = start(3, *rt.executor(), binding);
-    auto errors = dftu_comm_test::run_ranks(
-        rt, 3,
-        [&communicator](
-            std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(rank);
+    BoundWorld world(3, binding);
+    auto errors = world.run(
+        [](comm::Group group, std::uint32_t rank) -> dftu_comm_test::RankTask {
             if (rank == 2) co_return dstd::Result<void>{};
-            if (rank == 0) {
-                auto ended = co_await group.barrier();
-                co_return ended;
-            }
-            auto child = co_await group.split(1, 0);
-            if (!child) co_return std::move(child).error();
-            co_return dstd::Result<void>{};
+            auto ended = co_await dftu_comm_test::barrier_or_split(group, rank);
+            co_return ended;
         });
-    REQUIRE(errors[0].has_value());
-    REQUIRE(errors[1].has_value());
-    CHECK(errors[0]->is(dstd::Condition::InvalidArgument));
-    CHECK(dftu_comm_test::has_text(*errors[0], "rank 0 called barrier"));
-    CHECK(dftu_comm_test::has_text(*errors[0], "rank 1 called split"));
-    CHECK(errors[1]->message() == errors[0]->message());
-    CHECK_FALSE(errors[2].has_value());
+    check_barrier_split_mismatch(errors);
 }
 
 /// Fails the first record a member sends to the root of its group, as a lost
 /// message does.
-class FailingMessaging : public comm::backend::Messaging {
+class FailingMessaging : public ForwardingMessaging {
    public:
-    explicit FailingMessaging(dstd::SharedPtr<comm::backend::Messaging> moved)
-        : moved_(std::move(moved)) {}
+    using ForwardingMessaging::ForwardingMessaging;
 
     comm::backend::OpId send(const comm::backend::MessageKey& key,
                              comm::backend::Payload payload,
@@ -483,44 +401,11 @@ class FailingMessaging : public comm::backend::Messaging {
             done(&lost_);
             return comm::backend::NO_OP;
         }
-        return moved_->send(key, std::move(payload), opts, std::move(done));
+        return ForwardingMessaging::send(key, std::move(payload), opts,
+                                         std::move(done));
     }
-
-    comm::backend::OpId recv(const comm::backend::MessageKey& key,
-                             RecvDone done) override {
-        return moved_->recv(key, std::move(done));
-    }
-
-    comm::backend::OpId recv_any_source(const comm::backend::MessageKey& key,
-                                        std::uint32_t senders,
-                                        RecvFromDone done) override {
-        return moved_->recv_any_source(key, senders, std::move(done));
-    }
-
-    comm::backend::OpId recv_into(const comm::backend::MessageKey& key,
-                                  std::uint32_t senders,
-                                  dstd::Span<std::byte> buffer,
-                                  RecvIntoDone done) override {
-        return moved_->recv_into(key, senders, buffer, std::move(done));
-    }
-
-    bool cancel(const comm::backend::MessageKey& key, comm::backend::OpId op,
-                dstd::Error why) override {
-        return moved_->cancel(key, op, std::move(why));
-    }
-
-    void close(const comm::backend::MessageKey& key) override {
-        moved_->close(key);
-    }
-
-    void abort(std::uint64_t group, dstd::Error why) override {
-        moved_->abort(group, std::move(why));
-    }
-
-    void release(std::uint64_t group) override { moved_->release(group); }
 
    private:
-    dstd::SharedPtr<comm::backend::Messaging> moved_;
     std::atomic<bool> failed_{false};
     dstd::Error lost_;
 };
@@ -553,13 +438,9 @@ void check_messaging_error() {
 
 /// A group whose calls all ended leaves nothing in the messaging it used.
 void check_messaging_released(Binding binding) {
-    Runtime rt(4);
-    comm::Communicator communicator = start(4, *rt.executor(), binding);
-    auto errors = dftu_comm_test::run_ranks(
-        rt, 4,
-        [&communicator](
-            std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(rank);
+    BoundWorld world(4, binding);
+    auto errors = world.run(
+        [](comm::Group group, std::uint32_t) -> dftu_comm_test::RankTask {
             for (std::uint32_t round = 0; round < 3; ++round) {
                 auto ended = co_await group.barrier();
                 if (!ended) co_return std::move(ended).error();
@@ -568,9 +449,9 @@ void check_messaging_released(Binding binding) {
         });
     for (std::uint32_t rank = 0; rank < 4; ++rank)
         CHECK_FALSE(errors[rank].has_value());
-    comm::detail::Hooks::release_groups(communicator);
+    comm::detail::Hooks::release_groups(world.communicator);
     const comm::backend::LocalCounts counts = comm::backend::local_counts(
-        *comm::detail::Hooks::messaging(communicator));
+        *comm::detail::Hooks::messaging(world.communicator));
     CHECK(counts.streams == 0);
     CHECK(counts.parked == 0);
     CHECK(counts.ended == 0);

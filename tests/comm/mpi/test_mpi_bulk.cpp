@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <comm/mpi/mpi_support.h>
 #include <comm/support.h>
 #include <dftracer/utils/comm/backend/bulk.h>
 #include <dftracer/utils/comm/bulk.h>
@@ -29,40 +30,20 @@ using namespace dftracer::utils;
 
 namespace {
 
-using Bytes = dstd::Vector<std::byte>;
+using dftu_comm_test::Bytes;
+using dftu_comm_test::cview;
+using dftu_comm_test::run_here;
+using dftu_comm_test::run_in_world;
+using dftu_comm_test::same;
+using dftu_comm_test::start_mpi;
+using dftu_comm_test::view;
 using Task = coro::CoroTask<dstd::Result<void>>;
-
-comm::Communicator start_mpi() {
-    auto started = comm::Communicator::start(comm::BackendKind::Mpi);
-    if (!started) FAIL(std::string(started.error().c_str()));
-    return std::move(*started);
-}
-
-template <class Body>
-dstd::Optional<dstd::Error> run_here(Runtime& rt, Body body) {
-    auto errors = dftu_comm_test::run_ranks(
-        rt, 1, [&body](std::uint32_t) { return body(); });
-    return errors[0];
-}
 
 Bytes pattern(std::size_t size, std::uint32_t seed) {
     Bytes bytes(size);
     for (std::size_t at = 0; at < size; ++at)
         bytes[at] = static_cast<std::byte>((at * 31 + seed * 7 + 1) & 0xFF);
     return bytes;
-}
-
-dstd::Span<std::byte> view(Bytes& bytes) {
-    return dstd::Span<std::byte>(bytes.data(), bytes.size());
-}
-
-dstd::Span<const std::byte> cview(const Bytes& bytes) {
-    return dstd::Span<const std::byte>(bytes.data(), bytes.size());
-}
-
-bool same(dstd::Span<const std::byte> a, dstd::Span<const std::byte> b) {
-    return a.size() == b.size() &&
-           (a.empty() || std::memcmp(a.data(), b.data(), a.size()) == 0);
 }
 
 /// Every rank's ref, gathered, in rank order.
@@ -77,6 +58,20 @@ dstd::Result<dstd::Vector<comm::BufferRef>> gather_refs(
         std::memcpy(&refs[rank], (*gathered)[rank].data(),
                     sizeof(comm::BufferRef));
     return refs;
+}
+
+/// Exposes @p memory read only on rank @p owner, sets @p mine to its ref there,
+/// and gives every rank's ref.
+dstd::Result<dstd::Vector<comm::BufferRef>> expose_on(comm::Group& group,
+                                                      std::uint32_t owner,
+                                                      Bytes& memory,
+                                                      comm::BufferRef& mine) {
+    if (group.rank() == owner) {
+        auto ref = group.expose(view(memory), comm::Access::ReadOnly);
+        if (!ref) return dstd::Unexpected(ref.error());
+        mine = *ref;
+    }
+    return gather_refs(group, mine);
 }
 
 }  // namespace
@@ -153,9 +148,7 @@ TEST_SUITE("CommMpiBulk") {
         comm::Communicator communicator = start_mpi();
         auto bulk = comm::detail::Hooks::bulk(communicator);
         bulk->limit_range_bytes(32 << 10);
-        Runtime rt(2);
-        auto error = run_here(rt, [&]() -> Task {
-            comm::Group group = communicator.world(communicator.rank());
+        run_in_world(communicator, [&](comm::Group group) -> Task {
             const std::uint32_t n = group.size();
             const std::uint32_t me = group.rank();
             const std::uint32_t next = (me + 1) % n;
@@ -254,7 +247,6 @@ TEST_SUITE("CommMpiBulk") {
             if (!closed_writes) co_return closed_writes;
             co_return {};
         });
-        CHECK_FALSE(error.has_value());
     }
 
     TEST_CASE("an unexpose ends pulls from other processes cleanly") {
@@ -263,19 +255,12 @@ TEST_SUITE("CommMpiBulk") {
         auto bulk = comm::detail::Hooks::bulk(communicator);
         bulk->limit_range_bytes(16 << 10);
         bulk->limit_credit_bytes(32 << 10);
-        Runtime rt(2);
-        auto error = run_here(rt, [&]() -> Task {
-            comm::Group group = communicator.world(communicator.rank());
+        run_in_world(communicator, [&](comm::Group group) -> Task {
             constexpr std::size_t SIZE = std::size_t{8} << 20;
             const Bytes expected = pattern(SIZE, 0);
             Bytes memory = expected;
             comm::BufferRef mine{};
-            if (group.rank() == 0) {
-                auto ref = group.expose(view(memory), comm::Access::ReadOnly);
-                if (!ref) co_return std::move(ref).error();
-                mine = *ref;
-            }
-            auto refs = gather_refs(group, mine);
+            auto refs = expose_on(group, 0, memory, mine);
             if (!refs) co_return std::move(refs).error();
             auto started = group.channel<std::uint32_t>("started");
             if (group.rank() == 0) {
@@ -308,7 +293,6 @@ TEST_SUITE("CommMpiBulk") {
             auto joined = co_await group.barrier();
             co_return joined;
         });
-        CHECK_FALSE(error.has_value());
     }
 
     TEST_CASE("an abort during a pull fails it with the error of the group") {
@@ -317,19 +301,12 @@ TEST_SUITE("CommMpiBulk") {
         auto bulk = comm::detail::Hooks::bulk(communicator);
         bulk->limit_range_bytes(4096);
         bulk->limit_credit_bytes(8192);
-        Runtime rt(2);
-        auto error = run_here(rt, [&]() -> Task {
-            comm::Group group = communicator.world(communicator.rank());
+        run_in_world(communicator, [&](comm::Group group) -> Task {
             constexpr std::size_t SIZE = std::size_t{64} << 20;
             Bytes memory;
             comm::BufferRef mine{};
-            if (group.rank() == 1) {
-                memory = pattern(SIZE, 1);
-                auto ref = group.expose(view(memory), comm::Access::ReadOnly);
-                if (!ref) co_return std::move(ref).error();
-                mine = *ref;
-            }
-            auto refs = gather_refs(group, mine);
+            if (group.rank() == 1) memory = pattern(SIZE, 1);
+            auto refs = expose_on(group, 1, memory, mine);
             if (!refs) co_return std::move(refs).error();
             auto parked = group.channel<std::uint32_t>("parked");
             if (group.rank() == 1) {
@@ -360,6 +337,5 @@ TEST_SUITE("CommMpiBulk") {
             }
             co_return {};
         });
-        CHECK_FALSE(error.has_value());
     }
 }

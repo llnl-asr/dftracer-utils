@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
@@ -28,14 +29,51 @@ dstd::OpenOptions options(dstd::Access access, dstd::Creation creation) {
     return o;
 }
 
+/// Creates the file "a.bin" in @p dir, open with @p access.
+dstd::Result<dstd::File> new_file(const dftu_utils_test::ScopedTestDir& dir,
+                                  dstd::Access access) {
+    auto f = dstd::File::open(in(dir, "a.bin"),
+                              options(access, dstd::Creation::AlwaysNew));
+    REQUIRE(f);
+    return f;
+}
+
+/// Creates the file "a.bin" in @p dir for reading and writing, holding
+/// @p content.
+dstd::Result<dstd::File> new_file_with(
+    const dftu_utils_test::ScopedTestDir& dir, dstd::StringView content) {
+    auto f = new_file(dir, dstd::Access::ReadWrite);
+    REQUIRE(f->write_all_at(0, dstd::ByteView(content.data(), content.size())));
+    return f;
+}
+
+/// Checks that @p path, which does not exist, cannot be opened this way.
+void check_not_found(const dstd::Path& path, dstd::Access access,
+                     dstd::Creation creation) {
+    INFO(static_cast<int>(creation));
+    auto opened = dstd::File::open(path, options(access, creation));
+    REQUIRE_FALSE(opened);
+    CHECK(opened.error().is(dstd::Condition::NotFound));
+}
+
+/// Opens @p path twice with @p access, creating it when it is missing.
+struct TwoHandles {
+    TwoHandles(const dstd::Path& path, dstd::Access access)
+        : a(dstd::File::open(path, options(access, dstd::Creation::IfNeeded))),
+          b(dstd::File::open(path, options(access, dstd::Creation::IfNeeded))) {
+        REQUIRE(a);
+        REQUIRE(b);
+    }
+
+    dstd::Result<dstd::File> a;
+    dstd::Result<dstd::File> b;
+};
+
 }  // namespace
 
 TEST_CASE("bytes written at an offset read back at that offset") {
     dftu_utils_test::ScopedTestDir dir("dstd_file_roundtrip");
-    auto f = dstd::File::open(
-        in(dir, "a.bin"),
-        options(dstd::Access::ReadWrite, dstd::Creation::AlwaysNew));
-    REQUIRE(f);
+    auto f = new_file(dir, dstd::Access::ReadWrite);
     REQUIRE(f->write_all_at(0, dstd::ByteView("hello world", 11)));
     REQUIRE(f->write_all_at(6, dstd::ByteView("there", 5)));
     CHECK(f->size().value() == 11);
@@ -49,11 +87,7 @@ TEST_CASE("bytes written at an offset read back at that offset") {
 
 TEST_CASE("a read at the end returns 0 and an exact read fails") {
     dftu_utils_test::ScopedTestDir dir("dstd_file_eof");
-    auto f = dstd::File::open(
-        in(dir, "a.bin"),
-        options(dstd::Access::ReadWrite, dstd::Creation::AlwaysNew));
-    REQUIRE(f);
-    REQUIRE(f->write_all_at(0, dstd::ByteView("abc", 3)));
+    auto f = new_file_with(dir, "abc");
 
     dstd::Vector<std::uint8_t> out(8);
     auto n = f->read_at(1, out);
@@ -67,10 +101,7 @@ TEST_CASE("a read at the end returns 0 and an exact read fails") {
 
 TEST_CASE("a write past the end fills the gap with zeros") {
     dftu_utils_test::ScopedTestDir dir("dstd_file_gap");
-    auto f = dstd::File::open(
-        in(dir, "a.bin"),
-        options(dstd::Access::ReadWrite, dstd::Creation::AlwaysNew));
-    REQUIRE(f);
+    auto f = new_file(dir, dstd::Access::ReadWrite);
     REQUIRE(f->write_all_at(4, dstd::ByteView("x", 1)));
     dstd::Vector<std::uint8_t> out(5);
     REQUIRE(f->read_exact_at(0, out));
@@ -89,14 +120,9 @@ TEST_CASE("creation rules decide whether open succeeds") {
     dftu_utils_test::ScopedTestDir dir("dstd_file_creation");
     const auto path = in(dir, "a.bin");
 
-    auto missing = dstd::File::open(
-        path, options(dstd::Access::Read, dstd::Creation::OpenExisting));
-    REQUIRE_FALSE(missing);
-    CHECK(missing.error().is(dstd::Condition::NotFound));
-    auto truncate_missing = dstd::File::open(
-        path, options(dstd::Access::Write, dstd::Creation::TruncateExisting));
-    REQUIRE_FALSE(truncate_missing);
-    CHECK(truncate_missing.error().is(dstd::Condition::NotFound));
+    check_not_found(path, dstd::Access::Read, dstd::Creation::OpenExisting);
+    check_not_found(path, dstd::Access::Write,
+                    dstd::Creation::TruncateExisting);
 
     auto created = dstd::File::open(
         path, options(dstd::Access::Write, dstd::Creation::OnlyIfNew));
@@ -128,10 +154,7 @@ TEST_CASE("read access cannot create or truncate") {
 
 TEST_CASE("close is idempotent and a moved-from file is closed") {
     dftu_utils_test::ScopedTestDir dir("dstd_file_close");
-    auto f = dstd::File::open(
-        in(dir, "a.bin"),
-        options(dstd::Access::Write, dstd::Creation::AlwaysNew));
-    REQUIRE(f);
+    auto f = new_file(dir, dstd::Access::Write);
     dstd::File moved = std::move(*f);
     CHECK_FALSE(f->is_open());
     CHECK(moved.is_open());
@@ -143,12 +166,8 @@ TEST_CASE("close is idempotent and a moved-from file is closed") {
 TEST_CASE("append writes at the end whatever the other handles do") {
     dftu_utils_test::ScopedTestDir dir("dstd_file_append");
     const auto path = in(dir, "log.bin");
-    auto a = dstd::File::open(
-        path, options(dstd::Access::Append, dstd::Creation::IfNeeded));
-    auto b = dstd::File::open(
-        path, options(dstd::Access::Append, dstd::Creation::IfNeeded));
-    REQUIRE(a);
-    REQUIRE(b);
+    TwoHandles open(path, dstd::Access::Append);
+    auto& [a, b] = open;
     CHECK(a->append(dstd::ByteView("one,", 4)).value() == 4);
     CHECK(b->append(dstd::ByteView("two,", 4)).value() == 4);
     CHECK(a->append(dstd::ByteView("three", 5)).value() == 5);
@@ -162,11 +181,7 @@ TEST_CASE("append writes at the end whatever the other handles do") {
 
 TEST_CASE("a vectored read fills the buffers in order") {
     dftu_utils_test::ScopedTestDir dir("dstd_file_vectored");
-    auto f = dstd::File::open(
-        in(dir, "a.bin"),
-        options(dstd::Access::ReadWrite, dstd::Creation::AlwaysNew));
-    REQUIRE(f);
-    REQUIRE(f->write_all_at(0, dstd::ByteView("abcdefghij", 10)));
+    auto f = new_file_with(dir, "abcdefghij");
     dstd::Vector<std::uint8_t> first(3);
     dstd::Vector<std::uint8_t> second(4);
     const dstd::Span<std::uint8_t> parts[] = {first, second};
@@ -198,12 +213,8 @@ TEST_CASE("stat of an open file matches the path stat") {
 TEST_CASE("one open file holds the lock until it unlocks") {
     dftu_utils_test::ScopedTestDir dir("dstd_file_lock");
     const auto path = in(dir, ".lock");
-    auto a = dstd::File::open(
-        path, options(dstd::Access::ReadWrite, dstd::Creation::IfNeeded));
-    auto b = dstd::File::open(
-        path, options(dstd::Access::ReadWrite, dstd::Creation::IfNeeded));
-    REQUIRE(a);
-    REQUIRE(b);
+    TwoHandles open(path, dstd::Access::ReadWrite);
+    auto& [a, b] = open;
     CHECK(a->try_lock().value());
     CHECK_FALSE(b->try_lock().value());
     REQUIRE(a->unlock());

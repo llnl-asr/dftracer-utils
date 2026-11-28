@@ -36,6 +36,17 @@ void append_value(dstd::String& out, const T& v) {
     }
 }
 
+// Folds every entry of `src` into the entry of `dst` under the same key.
+template <class Map>
+void merge_entries(Map& dst, const Map& src) {
+    for (const auto& [k, v] : src) dst[k].merge(v);
+}
+
+template <class Map>
+void add_entries(Map& dst, const Map& src) {
+    for (const auto& [k, v] : src) dst[k] += v;
+}
+
 // Canonical POSIX/STDIO operation name groups.
 // Used by is_data_transfer_op() and by query builders (name_in_query).
 namespace posix_ops {

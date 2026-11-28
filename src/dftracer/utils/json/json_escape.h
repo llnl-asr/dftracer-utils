@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_JSON_JSON_ESCAPE_H
 #define DFTRACER_UTILS_JSON_JSON_ESCAPE_H
 
+#include <dftracer/utils/dstd/escape_letters.h>
 #include <dftracer/utils/dstd/hex.h>
 #include <dftracer/utils/dstd/string.h>
 
@@ -19,28 +20,12 @@ namespace detail {
 inline constexpr std::uint8_t ESCAPE_NONE = 0;
 inline constexpr std::uint8_t ESCAPE_UNICODE = 1;
 
-constexpr std::array<char, 256> make_escape_letters() {
-    std::array<char, 256> t{};
-    t[static_cast<unsigned char>('"')] = '"';
-    t[static_cast<unsigned char>('\\')] = '\\';
-    t[static_cast<unsigned char>('\b')] = 'b';
-    t[static_cast<unsigned char>('\f')] = 'f';
-    t[static_cast<unsigned char>('\n')] = 'n';
-    t[static_cast<unsigned char>('\r')] = 'r';
-    t[static_cast<unsigned char>('\t')] = 't';
-    return t;
-}
-
-/// The letter after the backslash for a byte with a short escape, 0 for any
-/// other byte.
-inline constexpr std::array<char, 256> ESCAPE_LETTER = make_escape_letters();
-
 /// Bytes an escaped byte adds to its own: 0 for a byte written as is, 1 for a
 /// short escape, 5 for `\u00XX`.
 constexpr std::array<std::uint8_t, 256> make_escape_extra() {
     std::array<std::uint8_t, 256> t{};
     for (std::size_t i = 0; i < 256; ++i) {
-        if (ESCAPE_LETTER[i] != 0)
+        if (dstd::ESCAPE_LETTER[i] != 0)
             t[i] = 1;
         else if (i < 0x20)
             t[i] = 5;
@@ -77,7 +62,7 @@ inline char* escape_json_to(char* dst, dstd::StringView s) {
         }
         run = p + 1;
         *dst++ = '\\';
-        if (const char letter = detail::ESCAPE_LETTER[u]; letter != 0) {
+        if (const char letter = dstd::ESCAPE_LETTER[u]; letter != 0) {
             *dst++ = letter;
         } else {
             *dst++ = 'u';
@@ -109,6 +94,38 @@ inline void append_json_escaped(dstd::String& out, dstd::StringView s) {
     const std::size_t at = out.size();
     out.resize(at + size);
     escape_json_to(out.data() + at, s);
+}
+
+/// Like @ref append_json_escaped, but backspace and form feed are written as
+/// `\u0008` and `\u000c`, not as their short escapes.
+inline void append_json_escaped_no_bf(dstd::String& out, dstd::StringView s) {
+    for (char c : s) {
+        switch (c) {
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            default:
+                if (const auto u = static_cast<unsigned char>(c); u < 0x20) {
+                    out += "\\u00";
+                    out += dstd::HEX_LOWER[u >> 4];
+                    out += dstd::HEX_LOWER[u & 15];
+                } else {
+                    out += c;
+                }
+        }
+    }
 }
 
 /// Escape a string for embedding in a JSON string literal.

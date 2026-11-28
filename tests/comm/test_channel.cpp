@@ -29,12 +29,7 @@ using namespace dftracer::utils;
 
 namespace {
 
-comm::Communicator make_communicator(std::uint32_t ranks,
-                                     coro::Executor& exec) {
-    auto started = comm::Communicator::start_local(ranks, exec);
-    REQUIRE(started.has_value());
-    return std::move(*started);
-}
+using dftu_comm_test::make_communicator;
 
 /// A channel of values of one type, named with its type and its name.
 struct Tokens {
@@ -65,6 +60,18 @@ comm::CallOpts deadline_in(std::uint64_t ns) {
     return opts;
 }
 
+dftu_comm_test::RankTask receive_turns_one_and_two(
+    comm::Channel<std::uint32_t>& channel) {
+    for (std::uint32_t expected = 1; expected <= 2; ++expected) {
+        auto message_op =
+            channel.recv_in_rank_order(deadline_in(5'000'000'000ull));
+        auto message = co_await message_op;
+        if (!message) co_return std::move(message).error();
+        CHECK(message->from() == expected);
+    }
+    co_return {};
+}
+
 /// The bytes of one message of the test.
 Bytes message_of(std::size_t size) {
     Bytes bytes(size);
@@ -77,13 +84,10 @@ Bytes message_of(std::size_t size) {
 
 TEST_SUITE("CommChannel") {
     TEST_CASE("a channel moves a value from one rank to another") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 comm::Channel<std::uint64_t> channel =
                     group.channel<std::uint64_t>("tokens");
                 CHECK(channel.name() == "tokens");
@@ -108,18 +112,13 @@ TEST_SUITE("CommChannel") {
                 CHECK_FALSE(again.has_value());
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a channel of a tag type names its channel and its value") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 comm::Channel<Tokens::value_type> channel =
                     group.channel<Tokens>();
                 CHECK(channel.name() == Tokens::name);
@@ -134,18 +133,13 @@ TEST_SUITE("CommChannel") {
                 CHECK(message->value() == 7u);
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a channel moves a plain struct of a fixed size") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<Pair>("pair");
                 if (rank == 0) {
                     auto returned_op = channel.send(1, Pair{7, 9});
@@ -158,18 +152,13 @@ TEST_SUITE("CommChannel") {
                 CHECK(message->value().second == 9);
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a receive of any source gives the rank that sent it") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(3, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 3,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            3,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>("any");
                 if (rank != 0) {
                     auto returned_op = channel.send(0, rank);
@@ -183,19 +172,14 @@ TEST_SUITE("CommChannel") {
                 }
                 co_return {};
             });
-        for (std::uint32_t rank = 0; rank < 3; ++rank)
-            CHECK_FALSE(errors[rank].has_value());
     }
 
     TEST_CASE("a byte channel receives into a caller buffer") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         const Bytes sent = message_of(5);
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator,
-             &sent](std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&sent](comm::Group group,
+                    std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<Bytes>("bytes");
                 if (rank == 0) {
                     auto returned_op = channel.send(
@@ -213,19 +197,14 @@ TEST_SUITE("CommChannel") {
                 CHECK(buffer[sent.size() - 1] == sent[sent.size() - 1]);
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a short buffer fails with TooBig and keeps the message") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         const Bytes sent = message_of(5);
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator,
-             &sent](std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&sent](comm::Group group,
+                    std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<Bytes>("too-big");
                 if (rank == 0) {
                     auto returned_op = channel.send(
@@ -252,19 +231,14 @@ TEST_SUITE("CommChannel") {
                 CHECK(big[0] == sent[0]);
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("the messages of one sender arrive in the order they were sent") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         constexpr std::uint32_t COUNT = 64;
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>(
                     "fifo", depth_of(4, comm::Overflow::Block));
                 if (rank == 0) {
@@ -286,19 +260,14 @@ TEST_SUITE("CommChannel") {
                 }
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("the messages of many senders keep the order of each") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(3, *rt.executor());
         constexpr std::uint32_t COUNT = 32;
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 3,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            3,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>(
                     "many", depth_of(2, comm::Overflow::Block));
                 if (rank != 0) {
@@ -323,20 +292,15 @@ TEST_SUITE("CommChannel") {
                 }
                 co_return {};
             });
-        for (std::uint32_t rank = 0; rank < 3; ++rank)
-            CHECK_FALSE(errors[rank].has_value());
     }
 
     TEST_CASE(
         "recv_in_rank_order gives one message from each rank in rank order") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(4, *rt.executor());
         constexpr std::uint32_t COUNT = 3;
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 4,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            4,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>("rank-order");
                 if (rank != 0) {
                     for (std::uint32_t value = 0; value < COUNT; ++value) {
@@ -359,19 +323,14 @@ TEST_SUITE("CommChannel") {
                 }
                 co_return {};
             });
-        for (std::uint32_t rank = 0; rank < 4; ++rank)
-            CHECK_FALSE(errors[rank].has_value());
     }
 
     TEST_CASE("a Full stream fails a send at once and leaves the group") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         std::atomic<bool> refused{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &refused](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&refused](comm::Group group,
+                       std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>(
                     "full", depth_of(1, comm::Overflow::Fail));
                 if (rank == 0) {
@@ -397,18 +356,13 @@ TEST_SUITE("CommChannel") {
                 auto returned_op = group.barrier();
                 co_return co_await returned_op;
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("two values of one sender both reach their receive") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>(
                     "two", depth_of(1, comm::Overflow::Block));
                 if (rank == 0) {
@@ -428,19 +382,14 @@ TEST_SUITE("CommChannel") {
                 }
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a Block stream makes a send wait for a receive") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         std::atomic<bool> posted{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &posted](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&posted](comm::Group group,
+                      std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>(
                     "block", depth_of(1, comm::Overflow::Block));
                 if (rank == 0) {
@@ -468,19 +417,14 @@ TEST_SUITE("CommChannel") {
                 }
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a DropOldest stream keeps the newest message") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         std::atomic<bool> sent_all{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &sent_all](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&sent_all](comm::Group group,
+                        std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>(
                     "newest", depth_of(1, comm::Overflow::DropOldest));
                 if (rank == 0) {
@@ -499,18 +443,13 @@ TEST_SUITE("CommChannel") {
                 CHECK(message->value() == 3u);
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a close drains every message and then fails the receive") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>("closing");
                 if (rank == 0) {
                     for (std::uint32_t value = 0; value < 3; ++value) {
@@ -548,19 +487,14 @@ TEST_SUITE("CommChannel") {
                 CHECK(again.error().is_code(comm::ChannelError::Closed));
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("cancelling a receive keeps its message") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         std::atomic<bool> cancelled{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &cancelled](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&cancelled](comm::Group group,
+                         std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>(
                     "cancel-recv", depth_of(1, comm::Overflow::Block));
                 if (rank == 0) {
@@ -582,19 +516,14 @@ TEST_SUITE("CommChannel") {
                 auto returned_op = channel.send(0, 9u);
                 co_return co_await returned_op;
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("cancelling a send ends that send alone") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         std::atomic<bool> cancelled{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &cancelled](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&cancelled](comm::Group group,
+                         std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>(
                     "cancel-send", depth_of(1, comm::Overflow::Block));
                 if (rank == 0) {
@@ -620,19 +549,14 @@ TEST_SUITE("CommChannel") {
                 if (!together) co_return together;
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("an abort fails every pending send and receive with one error") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         std::atomic<int> parked{0};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &parked](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&parked](comm::Group group,
+                      std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto receiving = group.channel<std::uint32_t>("abort-recv");
                 auto sending = group.channel<std::uint32_t>(
                     "abort-send", depth_of(1, comm::Overflow::Block));
@@ -667,19 +591,14 @@ TEST_SUITE("CommChannel") {
                 CHECK(later.error().message() == ended.error().message());
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a channel and a collective interleave without interference") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         constexpr std::uint32_t ROUNDS = 4;
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto left = group.channel<std::uint32_t>("left");
                 auto right = group.channel<std::uint32_t>("right");
                 for (std::uint32_t round = 0; round < ROUNDS; ++round) {
@@ -709,18 +628,13 @@ TEST_SUITE("CommChannel") {
                 }
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a value type mismatch names the channel and both ranks") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 if (rank == 0) {
                     auto wide = group.channel<std::uint64_t>("same");
                     comm::Op<void> sent = wide.send(1, 1ull);
@@ -742,19 +656,14 @@ TEST_SUITE("CommChannel") {
                 auto returned_op = group.barrier();
                 co_return co_await returned_op;
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE(
         "a name mismatch ends by its deadline and names what was declared") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 if (rank == 0) {
                     auto elsewhere = group.channel<std::uint32_t>("elsewhere");
                     comm::Op<void> sent = elsewhere.send(1, 1u);
@@ -774,18 +683,13 @@ TEST_SUITE("CommChannel") {
                 auto returned_op = group.barrier();
                 co_return co_await returned_op;
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("split gives two ends that move in both directions") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>("both");
                 comm::ChannelHalves<std::uint32_t> halves = channel.split();
                 // A half is a handle, so a copy names the same channel.
@@ -807,18 +711,12 @@ TEST_SUITE("CommChannel") {
                 auto returned_op = tx.send(0, 20u);
                 co_return co_await returned_op;
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a channel of a group of one rank fails its calls at once") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(1, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 1,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            1,
+            [](comm::Group group, std::uint32_t) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>("alone");
                 CHECK(channel.id() == 0);
                 auto sent_op = channel.send(0, 1u);
@@ -832,7 +730,6 @@ TEST_SUITE("CommChannel") {
                 CHECK(message.error().is(dstd::Condition::InvalidArgument));
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
     }
 
     TEST_CASE("a channel tag never meets a collective tag") {
@@ -867,16 +764,13 @@ TEST_SUITE("CommChannel") {
     }
 
     TEST_CASE("a channel call reports its cost per message") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         constexpr std::uint32_t ROUNDS = 2000;
         std::atomic<std::uint64_t> ping_pong_ns{0};
         std::atomic<std::uint64_t> stream_ns{0};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &ping_pong_ns, &stream_ns](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&ping_pong_ns, &stream_ns](comm::Group group, std::uint32_t rank)
+                -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint64_t>(
                     "cost", depth_of(64, comm::Overflow::Block));
                 if (rank == 0) {
@@ -916,8 +810,6 @@ TEST_SUITE("CommChannel") {
                 }
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
         const double ping = static_cast<double>(ping_pong_ns.load()) /
                             static_cast<double>(2 * ROUNDS);
         const double stream =
@@ -930,14 +822,11 @@ TEST_SUITE("CommChannel") {
         CHECK(stream > 0.0);
     }
     TEST_CASE("a cancel after a completed send takes nothing back") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         std::atomic<bool> cancelled{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &cancelled](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&cancelled](comm::Group group,
+                         std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>("late-cancel");
                 if (rank == 0) {
                     comm::Op<void> sent = channel.send(1, 7u);
@@ -956,19 +845,14 @@ TEST_SUITE("CommChannel") {
                 CHECK(message->value() == 7u);
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("receives cancelled at any moment lose no message") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         constexpr std::uint32_t COUNT = 3000;
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>(
                     "cancel-race", depth_of(4, comm::Overflow::Block));
                 if (rank == 1) {
@@ -1003,20 +887,16 @@ TEST_SUITE("CommChannel") {
                 }
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a call with a stopped token never reaches its stream") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         std::atomic<bool> receive_cancelled{false};
         std::atomic<bool> send_cancelled{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &receive_cancelled, &send_cancelled](
+        dftu_comm_test::check_world(
+            2,
+            [&receive_cancelled, &send_cancelled](
+                comm::Group group,
                 std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
                 auto channel = group.channel<std::uint32_t>("stopped");
                 coro::StopSource source;
                 source.request_stop();
@@ -1051,19 +931,14 @@ TEST_SUITE("CommChannel") {
                 send_cancelled.store(true, std::memory_order_release);
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a cancel while a receive waits for the open of its peer") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         std::atomic<bool> cancelled{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &cancelled](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&cancelled](comm::Group group,
+                         std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>("open-cancel");
                 if (rank == 0) {
                     comm::Op<comm::Message<std::uint32_t>> waiting =
@@ -1083,18 +958,13 @@ TEST_SUITE("CommChannel") {
                 auto returned_op = channel.send(0, 3u);
                 co_return co_await returned_op;
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a close without a send still ends the receive with Closed") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>("bare-close");
                 if (rank == 0) {
                     channel.close();
@@ -1107,20 +977,15 @@ TEST_SUITE("CommChannel") {
                 CHECK(closed.error().is_code(comm::ChannelError::Closed));
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a receive of any sender ends Closed after every peer closed") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(3, *rt.executor());
         std::atomic<bool> one_closed{false};
         std::atomic<bool> second_posted{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 3,
-            [&communicator, &one_closed, &second_posted](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            3,
+            [&one_closed, &second_posted](comm::Group group, std::uint32_t rank)
+                -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>("any-close");
                 if (rank == 1) {
                     auto sent_op = channel.send(0, 1u);
@@ -1161,19 +1026,14 @@ TEST_SUITE("CommChannel") {
                 CHECK_FALSE(dftu_comm_test::has_text(closed.error(), "rank 0"));
                 co_return {};
             });
-        for (std::uint32_t rank = 0; rank < 3; ++rank)
-            CHECK_FALSE(errors[rank].has_value());
     }
 
     TEST_CASE("two receives of two channels on one peer both get their open") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         std::atomic<bool> posted{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &posted](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&posted](comm::Group group,
+                      std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto first = group.channel<std::uint32_t>("open-first");
                 auto second = group.channel<std::uint32_t>("open-second");
                 if (rank == 1) {
@@ -1197,18 +1057,13 @@ TEST_SUITE("CommChannel") {
                 CHECK(got_first->value() == 4u);
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a receive of any sender names the channels its peer declared") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 if (rank == 1) {
                     auto elsewhere = group.channel<std::uint32_t>("elsewhere");
                     auto returned_op = elsewhere.send(0, 5u);
@@ -1224,18 +1079,13 @@ TEST_SUITE("CommChannel") {
                 CHECK(dftu_comm_test::has_text(message.error(), "rank 1"));
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a receive into a buffer names the channels its peer declared") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 if (rank == 1) {
                     auto elsewhere = group.channel<Bytes>("elsewhere-bytes");
                     const Bytes sent = message_of(4);
@@ -1255,19 +1105,14 @@ TEST_SUITE("CommChannel") {
                 CHECK(dftu_comm_test::has_text(taken.error(), "did not open"));
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a receive of any sender serves every sender in turn") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(3, *rt.executor());
         std::atomic<int> sent_all{0};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 3,
-            [&communicator, &sent_all](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            3,
+            [&sent_all](comm::Group group,
+                        std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>(
                     "turns", depth_of(8, comm::Overflow::Block));
                 if (rank != 0) {
@@ -1289,19 +1134,14 @@ TEST_SUITE("CommChannel") {
                 }
                 co_return {};
             });
-        for (std::uint32_t rank = 0; rank < 3; ++rank)
-            CHECK_FALSE(errors[rank].has_value());
     }
 
     TEST_CASE("a cancelled receive in rank order keeps the turn of its rank") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(3, *rt.executor());
         std::atomic<bool> cancelled{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 3,
-            [&communicator, &cancelled](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            3,
+            [&cancelled](comm::Group group,
+                         std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>("turn-order");
                 if (rank != 0) {
                     co_await dftu_comm_test::wait_flag(cancelled);
@@ -1314,17 +1154,8 @@ TEST_SUITE("CommChannel") {
                 skipped.cancel();
                 CHECK(skipped.status() == comm::OpStatus::Canceled);
                 cancelled.store(true, std::memory_order_release);
-                for (std::uint32_t expected = 1; expected <= 2; ++expected) {
-                    auto message_op = channel.recv_in_rank_order(
-                        deadline_in(5'000'000'000ull));
-                    auto message = co_await message_op;
-                    if (!message) co_return std::move(message).error();
-                    CHECK(message->from() == expected);
-                }
-                co_return {};
+                co_return co_await receive_turns_one_and_two(channel);
             });
-        for (std::uint32_t rank = 0; rank < 3; ++rank)
-            CHECK_FALSE(errors[rank].has_value());
     }
     TEST_CASE("a cancel of the waiting task ends a channel receive alone") {
         dftu_comm_test::QueueExecutor exec;
@@ -1363,14 +1194,11 @@ TEST_SUITE("CommChannel") {
     }
 
     TEST_CASE("a cancelled receive leaves the wait of another channel alone") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         std::atomic<bool> cancelled{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &cancelled](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&cancelled](comm::Group group,
+                         std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto first = group.channel<std::uint32_t>("wait-first");
                 auto second = group.channel<std::uint32_t>("wait-second");
                 if (rank == 0) {
@@ -1388,8 +1216,6 @@ TEST_SUITE("CommChannel") {
                 auto returned_op = first.send(0, 1u);
                 co_return co_await returned_op;
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a receive from a rank the group does not have fails at once") {
@@ -1405,13 +1231,10 @@ TEST_SUITE("CommChannel") {
     }
 
     TEST_CASE("a close of a channel a peer never opened leaves the others") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(3, *rt.executor());
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 3,
-            [&communicator](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            3,
+            [](comm::Group group,
+               std::uint32_t rank) -> dftu_comm_test::RankTask {
                 if (rank == 1) {
                     auto unrelated = group.channel<std::uint32_t>("unrelated");
                     auto shared = group.channel<std::uint32_t>("shared");
@@ -1429,20 +1252,15 @@ TEST_SUITE("CommChannel") {
                 }
                 co_return {};
             });
-        for (std::uint32_t rank = 0; rank < 3; ++rank)
-            CHECK_FALSE(errors[rank].has_value());
     }
 
     TEST_CASE("a value size mismatch fails every receive of the channel") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         std::atomic<bool> posted{false};
         std::atomic<bool> sent{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &posted,
-             &sent](std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&posted, &sent](comm::Group group,
+                             std::uint32_t rank) -> dftu_comm_test::RankTask {
                 if (rank == 1) {
                     auto wide = group.channel<std::uint64_t>("sized");
                     co_await dftu_comm_test::wait_flag(posted);
@@ -1469,19 +1287,14 @@ TEST_SUITE("CommChannel") {
                 CHECK(later.error().is_code(comm::ChannelError::WrongChannel));
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("a channel a peer declared before this rank opened it matches") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
         std::atomic<bool> declared{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 2,
-            [&communicator, &declared](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            2,
+            [&declared](comm::Group group,
+                        std::uint32_t rank) -> dftu_comm_test::RankTask {
                 if (rank == 1) {
                     auto early = group.channel<std::uint32_t>("early");
                     auto other = group.channel<std::uint32_t>("other");
@@ -1507,19 +1320,14 @@ TEST_SUITE("CommChannel") {
                 CHECK(second->value() == 2u);
                 co_return {};
             });
-        CHECK_FALSE(errors[0].has_value());
-        CHECK_FALSE(errors[1].has_value());
     }
 
     TEST_CASE("receives in rank order cancelled oldest first keep every turn") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(3, *rt.executor());
         std::atomic<bool> cancelled{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 3,
-            [&communicator, &cancelled](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            3,
+            [&cancelled](comm::Group group,
+                         std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>("turn-oldest");
                 if (rank != 0) {
                     co_await dftu_comm_test::wait_flag(cancelled);
@@ -1533,27 +1341,15 @@ TEST_SUITE("CommChannel") {
                 first.cancel();
                 second.cancel();
                 cancelled.store(true, std::memory_order_release);
-                for (std::uint32_t expected = 1; expected <= 2; ++expected) {
-                    auto message_op = channel.recv_in_rank_order(
-                        deadline_in(5'000'000'000ull));
-                    auto message = co_await message_op;
-                    if (!message) co_return std::move(message).error();
-                    CHECK(message->from() == expected);
-                }
-                co_return {};
+                co_return co_await receive_turns_one_and_two(channel);
             });
-        for (std::uint32_t rank = 0; rank < 3; ++rank)
-            CHECK_FALSE(errors[rank].has_value());
     }
     TEST_CASE("returned rank turns come back in the order they were handed") {
-        Runtime rt(4);
-        comm::Communicator communicator = make_communicator(3, *rt.executor());
         std::atomic<bool> cancelled{false};
-        auto errors = dftu_comm_test::run_ranks(
-            rt, 3,
-            [&communicator, &cancelled](
-                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                comm::Group group = communicator.world(rank);
+        dftu_comm_test::check_world(
+            3,
+            [&cancelled](comm::Group group,
+                         std::uint32_t rank) -> dftu_comm_test::RankTask {
                 auto channel = group.channel<std::uint32_t>("turn-stamps");
                 if (rank != 0) {
                     co_await dftu_comm_test::wait_flag(cancelled);
@@ -1583,7 +1379,5 @@ TEST_SUITE("CommChannel") {
                 }
                 co_return {};
             });
-        for (std::uint32_t rank = 0; rank < 3; ++rank)
-            CHECK_FALSE(errors[rank].has_value());
     }
 }

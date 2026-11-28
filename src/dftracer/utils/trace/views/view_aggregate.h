@@ -99,6 +99,13 @@ void project_columns(dftracer::utils::dataframe::DataFrame& batch,
 
 // The plan's sort_by/topk/offset+limit/select, applied in that order. Apply
 // once at the final result boundary, after all merges.
+// `batch` sorted by `plan.sort_col` as `sort_name`, cut to the top rows of
+// `plan.topk_col` as `topk_name`, then to the offset and limit of `plan`. A
+// name is read only when its column in `plan` is set.
+dstd::Result<dftracer::utils::dataframe::DataFrame> sort_topk_window(
+    dftracer::utils::dataframe::DataFrame batch, const ViewPlan& plan,
+    dstd::String sort_name, dstd::String topk_name);
+
 dstd::Result<dftracer::utils::dataframe::DataFrame> apply_agg_post_ops(
     dftracer::utils::dataframe::DataFrame batch, const ViewPlan& plan);
 

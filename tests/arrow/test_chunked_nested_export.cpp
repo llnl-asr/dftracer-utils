@@ -6,6 +6,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <arrow/arrow_helpers.h>
 #include <dataframe/builders_types.h>
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/arrow/stream.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
@@ -167,6 +168,51 @@ dstd::Vector<Series> read_batches(ArrowArrayStream* stream) {
     return out;
 }
 
+/// The batches that `frame` streams.
+dstd::Vector<Series> stream_frame(const DataFrame& frame) {
+    StreamGuard out;
+    REQUIRE(arrow::to_arrow_stream(frame, &out.stream).has_value());
+    return read_batches(&out.stream);
+}
+
+/// The batches that the lazy plan `plan` streams.
+dstd::Vector<Series> stream_lazy(LazyFrame plan) {
+    StreamGuard out;
+    REQUIRE(
+        arrow::to_arrow_stream(std::move(plan), default_runtime(), &out.stream)
+            .has_value());
+    return read_batches(&out.stream);
+}
+
+std::int64_t total_rows(dstd::Span<const Series> batches) {
+    std::int64_t total = 0;
+    for (const Series& b : batches) total += b.length();
+    return total;
+}
+
+/// A frame of the one column `name`.
+DataFrame framed(dstd::StringView name, Series column) {
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({name});
+    frame.columns.push_back(std::move(column));
+    return frame;
+}
+
+/// `col`, a chunked column, exported and described by its buffers.
+arrow::Batch export_chunked(const Series& col) {
+    REQUIRE(col.encoding() == Encoding::Chunked);
+    arrow::Batch batch = exported(col);
+    check_described(batch.schema(), batch.array());
+    return batch;
+}
+
+/// `holder` has a dictionary of the Arrow `format` (u for text, U for large).
+void check_dictionary_format(const ArrowSchema* holder,
+                             dstd::StringView format) {
+    REQUIRE(holder->dictionary != nullptr);
+    CHECK(dstd::StringView{holder->dictionary->format} == format);
+}
+
 }  // namespace
 
 TEST_SUITE("chunked nested export") {
@@ -246,11 +292,8 @@ TEST_SUITE("chunked nested export") {
             codes_of({1}),
             make_large_utf8(Cells{dstd::String("z"), dstd::String("x")})));
         Series col = chunked_of(std::move(a), std::move(b));
-        REQUIRE(col.encoding() == Encoding::Chunked);
-        arrow::Batch batch = exported(col);
-        check_described(batch.schema(), batch.array());
-        REQUIRE(batch.schema()->dictionary != nullptr);
-        CHECK(dstd::StringView{batch.schema()->dictionary->format} == "U");
+        arrow::Batch batch = export_chunked(col);
+        check_dictionary_format(batch.schema(), "U");
         Series back = import_series(batch.schema(), batch.array());
         REQUIRE(back.length() == 4);
         CHECK(back.type() == TypeId::LargeString);
@@ -263,11 +306,8 @@ TEST_SUITE("chunked nested export") {
         Series col =
             chunked_of(dict_of({0, 1}, Cells{dstd::String("x"), Opt{}}),
                        dict_of({0}, Cells{dstd::String("y")}));
-        REQUIRE(col.encoding() == Encoding::Chunked);
-        arrow::Batch batch = exported(col);
-        check_described(batch.schema(), batch.array());
-        REQUIRE(batch.schema()->dictionary != nullptr);
-        CHECK(dstd::StringView{batch.schema()->dictionary->format} == "u");
+        arrow::Batch batch = export_chunked(col);
+        check_dictionary_format(batch.schema(), "u");
         Series back = import_series(batch.schema(), batch.array());
         REQUIRE(back.length() == 3);
         CHECK(back.string_at(0) == "x");
@@ -311,12 +351,9 @@ TEST_SUITE("chunked nested export") {
         Series col = chunked_of(
             list_of(off_a, dict_of({0, 1}, Cells{dstd::String("p"), Opt{}})),
             list_of(off_b, dict_of({0, 0}, Cells{dstd::String("q")})));
-        REQUIRE(col.encoding() == Encoding::Chunked);
-        arrow::Batch batch = exported(col);
-        check_described(batch.schema(), batch.array());
+        arrow::Batch batch = export_chunked(col);
         const ArrowSchema* item = schema_at(batch.schema(), {0});
-        REQUIRE(item->dictionary != nullptr);
-        CHECK(dstd::StringView{item->dictionary->format} == "u");
+        check_dictionary_format(item, "u");
         Series kids = import_series(batch.schema(), batch.array()).child(0);
         REQUIRE(kids.length() == 4);
         CHECK(kids.string_at(0) == "p");
@@ -329,12 +366,9 @@ TEST_SUITE("chunked nested export") {
         Series col = chunked_of(
             struct_of("a", dict_of({0, 1}, Cells{dstd::String("p"), Opt{}})),
             struct_of("a", dict_of({0}, Cells{dstd::String("q")})));
-        REQUIRE(col.encoding() == Encoding::Chunked);
-        arrow::Batch batch = exported(col);
-        check_described(batch.schema(), batch.array());
+        arrow::Batch batch = export_chunked(col);
         const ArrowSchema* field = schema_at(batch.schema(), {0});
-        REQUIRE(field->dictionary != nullptr);
-        CHECK(dstd::StringView{field->dictionary->format} == "u");
+        check_dictionary_format(field, "u");
         Series back = import_series(batch.schema(), batch.array()).child(0);
         REQUIRE(back.length() == 3);
         CHECK(back.string_at(0) == "p");
@@ -368,11 +402,9 @@ TEST_SUITE("chunked nested export") {
     }
 
     TEST_CASE("a frame of two batches round trips string_view columns") {
-        DataFrame frame;
-        frame.names = dstd::make_shared_strings({"s", "st"});
-        frame.columns.push_back(
-            chunked_of(view_of({LONG_A, "short"}), view_of({LONG_B})));
-        frame.columns.push_back(
+        DataFrame frame = test_types::frame(
+            {"s", "st"},
+            chunked_of(view_of({LONG_A, "short"}), view_of({LONG_B})),
             chunked_of(struct_of("a", view_of({LONG_A, "short"})),
                        struct_of("a", view_of({LONG_B}))));
 
@@ -485,15 +517,9 @@ TEST_SUITE("chunked nested export") {
             list_of(tail_off, make_string(Cells{dstd::String(LONG_B),
                                                 dstd::String("short")})));
         REQUIRE(col.encoding() == Encoding::Chunked);
-        DataFrame frame;
-        frame.names = dstd::make_shared_strings({"l"});
-        frame.columns.push_back(std::move(col));
-        StreamGuard out;
-        REQUIRE(arrow::to_arrow_stream(frame, &out.stream).has_value());
-        dstd::Vector<Series> batches = read_batches(&out.stream);
-        std::int64_t total = 0;
-        for (const Series& b : batches) total += b.length();
-        REQUIRE(total == rows + 2);
+        dstd::Vector<Series> batches =
+            stream_frame(framed("l", std::move(col)));
+        REQUIRE(total_rows(batches) == rows + 2);
         const Series& last = batches.back();
         CHECK(last.child(0).child(0).string_at(last.length() - 2) == LONG_B);
         CHECK(last.child(0).child(0).string_at(last.length() - 1) == "short");
@@ -501,17 +527,14 @@ TEST_SUITE("chunked nested export") {
 
     TEST_CASE("a lazy concat of struct layouts streams under one schema") {
         auto views = [] {
-            DataFrame frame;
-            frame.names = dstd::make_shared_strings({"s"});
-            frame.columns.push_back(struct_of("a", view_of({LONG_A, "short"})));
+            DataFrame frame = test_types::frame(
+                {"s"}, struct_of("a", view_of({LONG_A, "short"})));
             return frame;
         };
         auto plain = [] {
-            DataFrame frame;
-            frame.names = dstd::make_shared_strings({"s"});
-            frame.columns.push_back(struct_of(
-                "a",
-                make_string(Cells{dstd::String(LONG_B), dstd::String("x")})));
+            DataFrame frame = test_types::frame(
+                {"s"}, struct_of("a", make_string(Cells{dstd::String(LONG_B),
+                                                        dstd::String("x")})));
             return frame;
         };
         for (bool views_first : {true, false}) {
@@ -521,11 +544,8 @@ TEST_SUITE("chunked nested export") {
             LazyFrame second =
                 LazyFrame::scan(dstd::make_shared<const InMemorySource>(
                     views_first ? plain() : views()));
-            StreamGuard out;
-            REQUIRE(arrow::to_arrow_stream(first.concat(std::move(second)),
-                                           default_runtime(), &out.stream)
-                        .has_value());
-            dstd::Vector<Series> batches = read_batches(&out.stream);
+            dstd::Vector<Series> batches =
+                stream_lazy(first.concat(std::move(second)));
             const Strings want = views_first
                                      ? Strings{LONG_A, "short", LONG_B, "x"}
                                      : Strings{LONG_B, "x", LONG_A, "short"};
@@ -553,15 +573,9 @@ TEST_SUITE("chunked nested export") {
                              ? chunked_of(std::move(wide), std::move(tail))
                              : chunked_of(std::move(tail), std::move(wide));
             REQUIRE(col.encoding() == Encoding::Chunked);
-            DataFrame frame;
-            frame.names = dstd::make_shared_strings({"l"});
-            frame.columns.push_back(std::move(col));
-            StreamGuard out;
-            REQUIRE(arrow::to_arrow_stream(frame, &out.stream).has_value());
-            dstd::Vector<Series> batches = read_batches(&out.stream);
-            std::int64_t total = 0;
-            for (const Series& b : batches) total += b.length();
-            REQUIRE(total == rows + 2);
+            dstd::Vector<Series> batches =
+                stream_frame(framed("l", std::move(col)));
+            REQUIRE(total_rows(batches) == rows + 2);
             const Series& last = batches.back();
             const Series kids = last.child(0).child(0);
             if (dictionary_first) {
@@ -589,26 +603,13 @@ TEST_SUITE("chunked nested export") {
                                              : std::move(tail));
             parts.push_back(dictionary_first ? std::move(tail)
                                              : std::move(wide));
-            DataFrame frame;
-            frame.names = dstd::make_shared_strings({"s"});
-            frame.columns.push_back(
-                dftu_utils_test::ok(chunked_column(std::move(parts))));
-            StreamGuard out;
-            REQUIRE(arrow::to_arrow_stream(frame, &out.stream).has_value());
-            dstd::Vector<Series> batches = read_batches(&out.stream);
-            std::int64_t total = 0;
-            for (const Series& b : batches) total += b.length();
-            CHECK(total == rows + 2);
+            dstd::Vector<Series> batches = stream_frame(framed(
+                "s", dftu_utils_test::ok(chunked_column(std::move(parts)))));
+            CHECK(total_rows(batches) == rows + 2);
         }
     }
 
     TEST_CASE("a lazy concat of dictionary and plain struct and list fields") {
-        auto framed = [](Series column) {
-            DataFrame frame;
-            frame.names = dstd::make_shared_strings({"c"});
-            frame.columns.push_back(std::move(column));
-            return frame;
-        };
         const dstd::Vector<std::int32_t> off{0, 1, 2};
         auto dictionary = [] {
             return dict_of({0, 1},
@@ -623,17 +624,16 @@ TEST_SUITE("chunked nested export") {
                                : struct_of("a", std::move(v));
             };
             for (bool dictionary_first : {true, false}) {
-                LazyFrame first = LazyFrame::scan(
-                    dstd::make_shared<const InMemorySource>(framed(
-                        shape(dictionary_first ? dictionary() : plain()))));
-                LazyFrame second = LazyFrame::scan(
-                    dstd::make_shared<const InMemorySource>(framed(
-                        shape(dictionary_first ? plain() : dictionary()))));
-                StreamGuard out;
-                REQUIRE(arrow::to_arrow_stream(first.concat(std::move(second)),
-                                               default_runtime(), &out.stream)
-                            .has_value());
-                dstd::Vector<Series> batches = read_batches(&out.stream);
+                LazyFrame first =
+                    LazyFrame::scan(dstd::make_shared<const InMemorySource>(
+                        framed("c", shape(dictionary_first ? dictionary()
+                                                           : plain()))));
+                LazyFrame second =
+                    LazyFrame::scan(dstd::make_shared<const InMemorySource>(
+                        framed("c", shape(dictionary_first ? plain()
+                                                           : dictionary()))));
+                dstd::Vector<Series> batches =
+                    stream_lazy(first.concat(std::move(second)));
                 const Strings want = dictionary_first
                                          ? Strings{LONG_A, "p", LONG_B, "x"}
                                          : Strings{LONG_B, "x", LONG_A, "p"};
@@ -647,9 +647,7 @@ TEST_SUITE("chunked nested export") {
             {0, 1, 1, 0, 1}, Cells{dstd::String(LONG_A), dstd::String(LONG_B)});
         const dftu_series* values = whole.handle()->child().get();
         Series col = chunked_of(whole.slice(0, 2), whole.slice(2, 3));
-        REQUIRE(col.encoding() == Encoding::Chunked);
-        arrow::Batch batch = exported(col);
-        check_described(batch.schema(), batch.array());
+        arrow::Batch batch = export_chunked(col);
         const ArrowArray* dictionary = batch.array()->dictionary;
         REQUIRE(dictionary != nullptr);
         CHECK(dictionary->length == values->length);
@@ -664,23 +662,16 @@ TEST_SUITE("chunked nested export") {
 
     TEST_CASE("a lazy concat of list layouts streams under one schema") {
         const dstd::Vector<std::int32_t> off{0, 1};
-        DataFrame views;
-        views.names = dstd::make_shared_strings({"l"});
-        views.columns.push_back(list_of(off, view_of({LONG_A})));
-        DataFrame plain;
-        plain.names = dstd::make_shared_strings({"l"});
-        plain.columns.push_back(
-            list_of(off, make_string(Cells{dstd::String(LONG_B)})));
+        DataFrame views =
+            test_types::frame({"l"}, list_of(off, view_of({LONG_A})));
+        DataFrame plain = test_types::frame(
+            {"l"}, list_of(off, make_string(Cells{dstd::String(LONG_B)})));
         LazyFrame first = LazyFrame::scan(
             dstd::make_shared<const InMemorySource>(std::move(views)));
         LazyFrame second = LazyFrame::scan(
             dstd::make_shared<const InMemorySource>(std::move(plain)));
         LazyFrame both = first.concat(std::move(second));
-        StreamGuard out;
-        REQUIRE(arrow::to_arrow_stream(std::move(both), default_runtime(),
-                                       &out.stream)
-                    .has_value());
-        dstd::Vector<Series> batches = read_batches(&out.stream);
+        dstd::Vector<Series> batches = stream_lazy(std::move(both));
         CHECK(child_text(batches) == Strings{LONG_A, LONG_B});
     }
 }

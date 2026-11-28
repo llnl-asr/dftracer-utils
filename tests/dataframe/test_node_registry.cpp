@@ -4,6 +4,7 @@
 // and dftu_lazyframe_from_provider builds a plan over the provider by name.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -37,9 +38,7 @@ DataFrame run(coro::CoroTask<dstd::Result<DataFrame>> t) {
 DataFrame ids(std::int64_t n) {
     dstd::Vector<std::int64_t> v;
     for (std::int64_t i = 0; i < n; ++i) v.push_back(i);
-    DataFrame df;
-    df.names = dstd::make_shared_strings({"id"});
-    df.columns.push_back(Series::flat_i64(v.data(), n));
+    DataFrame df = test_types::frame({"id"}, Series::flat_i64(v.data(), n));
     return df;
 }
 

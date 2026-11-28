@@ -392,34 +392,11 @@ dstd::Result<OpenedChunk> FormatSource::scan_chunk(
     const dstd::Vector<dataframe::Pushed>* expect) const {
     const ::dftu_file_format_vt& vt = file_->handle->vt;
 
-    dstd::Vector<const char*> projection;
-    projection.reserve(req.projection.size());
-    for (const dstd::String& name : req.projection)
-        projection.push_back(name.c_str());
-
-    dstd::Vector<dftu_expr*> owned_filters;
-    owned_filters.reserve(req.filters.size());
-    dstd::Vector<const dftu_expr*> filters;
-    filters.reserve(req.filters.size());
-    for (const dataframe::Expr& f : req.filters) {
-        dftu_expr* h = dataframe::expr_handle_wrap(f);
-        owned_filters.push_back(h);
-        filters.push_back(h);
-    }
-
-    ::dftu_scan_request creq{};
-    creq.projection = projection.empty() ? nullptr : projection.data();
-    creq.n_projection = static_cast<std::int32_t>(projection.size());
-    creq.filters = filters.empty() ? nullptr : filters.data();
-    creq.n_filters = static_cast<std::int32_t>(filters.size());
-    creq.limit = req.limit;
-    creq.memory_budget = req.memory_budget;
-    const AbiPlan planned(req.plan);
-    creq.plan = planned.get();
+    const AbiScanRequest creq(req);
 
     // Pre-filled DFTU_PUSHED_NO: a format that writes nothing, or writes only
     // some entries, degrades to "the engine re-applies", which is always sound.
-    dstd::Vector<std::int32_t> out_pushed(filters.size(), DFTU_PUSHED_NO);
+    dstd::Vector<std::int32_t> out_pushed(req.filters.size(), DFTU_PUSHED_NO);
 
     auto host = dstd::make_unique<CursorHost>(file_->handle->memory,
                                               "file format", req.memory_budget);
@@ -427,26 +404,19 @@ dstd::Result<OpenedChunk> FormatSource::scan_chunk(
     const ::dftu_cursor_vt* cursor_vt = nullptr;
     plugins::AbiContext ctx({}, file_->handle->name, req.counters.get());
     const dftu_status status =
-        vt.scan(ctx.get(), file_->file, chunk, host->host(), &creq,
+        vt.scan(ctx.get(), file_->file, chunk, host->host(), creq.get(),
                 out_pushed.data(), &cursor_self, &cursor_vt);
-
-    for (dftu_expr* h : owned_filters) dftu_expr_free(h);
 
     if (status < 0) return plugin_error(ctx, status, "file format scan");
 
     // A cursor trusts `host` until its destroy() returns, so every error after
     // a successful scan destroys the cursor first and releases the host after.
     const bool cursor_ok =
-        cursor_vt &&
-        plugin_struct_size_ok(
-            PluginStruct::CursorVt, cursor_vt->struct_size,
-            static_cast<std::uint32_t>(sizeof(::dftu_cursor_vt))) &&
+        cursor_vt && plugin_struct_fits(PluginStruct::CursorVt, cursor_vt) &&
         cursor_vt->next;
     auto discard_cursor = [&] {
         if (cursor_vt &&
-            plugin_struct_size_ok(
-                PluginStruct::CursorVt, cursor_vt->struct_size,
-                static_cast<std::uint32_t>(sizeof(::dftu_cursor_vt))) &&
+            plugin_struct_fits(PluginStruct::CursorVt, cursor_vt) &&
             cursor_vt->destroy)
             cursor_vt->destroy(cursor_self);
         host.reset();
@@ -737,21 +707,10 @@ dstd::Result<void> register_file_format_vtable(
     dstd::StringView name, const ::dftu_file_format_vt* vt, void* self,
     dstd::SharedPtr<PluginLibrary> library,
     dstd::SharedPtr<PluginMemory> memory) {
-    if (name.empty() || !vt)
-        return dstd::Error::from_format<
-            "file format register: the name and the vtable must be set">(
-            dstd::Condition::InvalidArgument);
-    if (!plugin_struct_size_ok(
-            PluginStruct::FileFormatVt, vt->struct_size,
-            static_cast<std::uint32_t>(sizeof(::dftu_file_format_vt))))
-        return dstd::Error::from_format<
-            "file format '{}': struct_size {} is outside [{}, {}]">(
-            dstd::Condition::InvalidArgument, name, vt->struct_size,
-            plugin_struct_min_size(PluginStruct::FileFormatVt),
-            static_cast<std::uint32_t>(sizeof(::dftu_file_format_vt)));
-    ::dftu_file_format_vt vt_copy{};
-    common::copy_struct(&vt_copy, sizeof(vt_copy), vt, vt->struct_size,
-                        plugin_struct_min_size(PluginStruct::FileFormatVt));
+    auto checked =
+        checked_vtable(PluginStruct::FileFormatVt, "file format", name, vt);
+    if (!checked) return checked.error();
+    const ::dftu_file_format_vt& vt_copy = *checked;
     if (!vt_copy.probe || !vt_copy.open || !vt_copy.schema || !vt_copy.chunks ||
         !vt_copy.scan)
         return dstd::Error::from_format<
@@ -784,21 +743,9 @@ dstd::Result<void> register_file_format_vtable(
 dstd::Result<void> register_sink_vtable(
     dstd::StringView name, const ::dftu_sink_vt* vt, void* self,
     dstd::SharedPtr<PluginLibrary> library) {
-    if (name.empty() || !vt)
-        return dstd::Error::from_format<
-            "sink register: the name and the vtable must be set">(
-            dstd::Condition::InvalidArgument);
-    if (!plugin_struct_size_ok(
-            PluginStruct::SinkVt, vt->struct_size,
-            static_cast<std::uint32_t>(sizeof(::dftu_sink_vt))))
-        return dstd::Error::from_format<
-            "sink '{}': struct_size {} is outside [{}, {}]">(
-            dstd::Condition::InvalidArgument, name, vt->struct_size,
-            plugin_struct_min_size(PluginStruct::SinkVt),
-            static_cast<std::uint32_t>(sizeof(::dftu_sink_vt)));
-    ::dftu_sink_vt vt_copy{};
-    common::copy_struct(&vt_copy, sizeof(vt_copy), vt, vt->struct_size,
-                        plugin_struct_min_size(PluginStruct::SinkVt));
+    auto checked = checked_vtable(PluginStruct::SinkVt, "sink", name, vt);
+    if (!checked) return checked.error();
+    const ::dftu_sink_vt& vt_copy = *checked;
     if (!vt_copy.bind || !vt_copy.write || !vt_copy.finalize) {
         const char* missing = !vt_copy.bind    ? "bind"
                               : !vt_copy.write ? "write"

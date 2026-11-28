@@ -67,6 +67,14 @@ static void commit_pairs(dftu_store_t* store, const dftu_store_ns_t* ns,
     check_ok(dftu_store_batch_commit(b, NULL));
 }
 
+/* A namespace without folds holding the pairs in the file scope. */
+static dftu_store_ns_t* ns_with_pairs(dftu_store_t* store, const char* name,
+                                      const char* const* pairs, int count) {
+    dftu_store_ns_t* ns = make_ns(store, name, DFTU_STORE_FOLD_NONE);
+    commit_pairs(store, ns, &FILE_SCOPE, pairs, count);
+    return ns;
+}
+
 static dftu_store_snapshot_t* take_snapshot(dftu_store_t* store) {
     check_ok(dftu_store_flush(store, NULL));
     dftu_store_snapshot_t* snap = NULL;
@@ -274,10 +282,8 @@ static void test_discarded_batch_writes_nothing(void) {
 
 static void test_erase_hides_a_key(void) {
     dftu_store_t* store = open_store();
-    dftu_store_ns_t* ns =
-        make_ns(store, "dftu.test.erase", DFTU_STORE_FOLD_NONE);
     const char* rows[] = {"a", "1", "b", "2", "c", "3", "d", "4"};
-    commit_pairs(store, ns, &FILE_SCOPE, rows, 8);
+    dftu_store_ns_t* ns = ns_with_pairs(store, "dftu.test.erase", rows, 8);
     check_ok(dftu_store_flush(store, NULL));
 
     dftu_store_batch_t* b = new_batch(store, ns, &FILE_SCOPE);
@@ -298,10 +304,8 @@ static void test_erase_hides_a_key(void) {
 
 static void test_scan_prefix_and_range_in_key_order(void) {
     dftu_store_t* store = open_store();
-    dftu_store_ns_t* ns =
-        make_ns(store, "dftu.test.scan", DFTU_STORE_FOLD_NONE);
     const char* rows[] = {"b2", "B2", "a1", "A1", "b1", "B1", "c1", "C1"};
-    commit_pairs(store, ns, &FILE_SCOPE, rows, 8);
+    dftu_store_ns_t* ns = ns_with_pairs(store, "dftu.test.scan", rows, 8);
     dftu_store_snapshot_t* snap = take_snapshot(store);
 
     dftu_store_cursor_t* cur = NULL;

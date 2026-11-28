@@ -67,20 +67,15 @@ std::uint32_t pack(std::uint32_t major, std::uint32_t minor,
 
 ViewFile make_trace(dftu_utils_test::TestEnvironment& env,
                     dstd::CStringView tag) {
-    const dstd::String dir = env.dir() + "/" + tag.c_str();
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw = dir + "/trace.pfw";
-    dstd::String ofs;
-    for (int i = 0; i < EVENTS; ++i)
-        dstd::fmt_append<
-            "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,"
-            "\"tid\":1,\"ts\":{},\"dur\":{}{}\n">(ofs, (1000 + i * 100),
-                                                  (10 + i), R"(,"args":{}})");
-    dstd::fs::write_file(dstd::PathView(pfw), ofs).discard();
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
-    return test_plugin_common::index_trace(gz);
+    return test_plugin_common::indexed_events(env, tag, EVENTS);
+}
+
+// The message of loading the library at `path`, which must be refused.
+dstd::String refusal(dstd::StringView path) {
+    auto set =
+        plugins::host::Plugins::builder().add(dstd::String(path)).build();
+    REQUIRE_FALSE(set.has_value());
+    return dstd::String(set.error().message());
 }
 
 }  // namespace
@@ -96,12 +91,7 @@ TEST_CASE("abi_compatible follows the major.minor rule") {
 }
 
 TEST_CASE("a plugin stamped with a mismatched ABI version is refused") {
-    auto set = plugins::host::Plugins::builder()
-                   .add(BAD_ABI_VERSION_PLUGIN_PATH)
-                   .build();
-
-    REQUIRE_FALSE(set.has_value());
-    const dstd::String message(set.error().message());
+    const dstd::String message = refusal(BAD_ABI_VERSION_PLUGIN_PATH);
     CHECK(contains(message, "plugin ABI version"));
     CHECK(contains(message, BAD_ABI_VERSION_PLUGIN_PATH));
     CHECK(contains(message, "major must match"));
@@ -109,22 +99,14 @@ TEST_CASE("a plugin stamped with a mismatched ABI version is refused") {
 }
 
 TEST_CASE("a plugin with no info symbol is refused") {
-    auto set =
-        plugins::host::Plugins::builder().add(NO_INFO_PLUGIN_PATH).build();
-
-    REQUIRE_FALSE(set.has_value());
-    const dstd::String message(set.error().message());
+    const dstd::String message = refusal(NO_INFO_PLUGIN_PATH);
     CHECK(contains(message, "dftracer_plugin_info"));
     CHECK(contains(message, NO_INFO_PLUGIN_PATH));
     CHECK_FALSE(contains(message, "the loader must not get here"));
 }
 
 TEST_CASE("a plugin descriptor below the first published size is refused") {
-    auto set =
-        plugins::host::Plugins::builder().add(TOO_SMALL_PLUGIN_PATH).build();
-
-    REQUIRE_FALSE(set.has_value());
-    const dstd::String message(set.error().message());
+    const dstd::String message = refusal(TOO_SMALL_PLUGIN_PATH);
     CHECK(contains(message, "dftu_plugin struct_size"));
     CHECK(contains(message, "outside"));
     CHECK(contains(message, TOO_SMALL_PLUGIN_PATH));
@@ -132,15 +114,9 @@ TEST_CASE("a plugin descriptor below the first published size is refused") {
 
 TEST_CASE("a plugin whose descriptor omits the last optional callback runs") {
     auto set = plugins::host::Plugins::builder().add(SHORT_PLUGIN_PATH).build();
-    INFO((set.has_value() ? dstd::String{}
-                          : dstd::String(set.error().message())));
-    REQUIRE(set.has_value());
-
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    View view = View::from_files({make_trace(env, "short")});
-    plugins::host::PluginRun run =
-        test_plugin_common::run_set(*set, view, "short-plugin");
+    plugins::host::PluginRun run = test_plugin_common::require_run(
+        set, [](auto& env) { return make_trace(env, "short"); },
+        "short-plugin");
 
     auto it = run.results.results().find("seen_rows");
     REQUIRE(it != run.results.results().end());
@@ -160,22 +136,14 @@ TEST_CASE("a plugin whose info record omits the version field loads") {
 }
 
 TEST_CASE("a plugin descriptor larger than the host's is refused") {
-    auto set =
-        plugins::host::Plugins::builder().add(OVERSIZE_PLUGIN_PATH).build();
-
-    REQUIRE_FALSE(set.has_value());
-    const dstd::String message(set.error().message());
+    const dstd::String message = refusal(OVERSIZE_PLUGIN_PATH);
     CHECK(contains(message, "dftu_plugin struct_size"));
     CHECK(contains(message, "outside"));
     CHECK(contains(message, OVERSIZE_PLUGIN_PATH));
 }
 
 TEST_CASE("a UDF descriptor larger than the host's is refused") {
-    auto set =
-        plugins::host::Plugins::builder().add(OVERSIZE_UDF_PLUGIN_PATH).build();
-
-    REQUIRE_FALSE(set.has_value());
-    const dstd::String message(set.error().message());
+    const dstd::String message = refusal(OVERSIZE_UDF_PLUGIN_PATH);
     CHECK(contains(message, "oversize_udf"));
     CHECK(contains(message, "struct_size"));
     CHECK(contains(message, "outside"));

@@ -20,9 +20,11 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/python/core/call.h>
+#include <dftracer/utils/python/core/list_helpers.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/scalar_helpers.h>
 #include <dftracer/utils/python/core/seq_helpers.h>
+#include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/frame/columnar_eval.h>
 #include <dftracer/utils/python/frame/series.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -208,6 +210,17 @@ bool build_expr(PyObject* ast, dataframe::Expr* out) {
             stack.pop_back();
             return e;
         };
+        auto code_of = [&](auto tag) {
+            return static_cast<decltype(tag)>(PyLong_AsLong(arg(1)));
+        };
+        auto binary = [&](auto make, auto code) {
+            dataframe::Expr b = pop(), a = pop();
+            stack.push_back(make(code, a, b));
+        };
+        auto unary = [&](auto make, auto code) {
+            dataframe::Expr a = pop();
+            stack.push_back(make(code, a));
+        };
         switch (op) {
             case AstCol:
                 stack.push_back(dataframe::expr_col(
@@ -243,19 +256,12 @@ bool build_expr(PyObject* ast, dataframe::Expr* out) {
                 stack.push_back((*udf)(operands));
                 break;
             }
-            case AstBin: {
-                dataframe::Expr b = pop(), a = pop();
-                stack.push_back(dataframe::expr_binary(
-                    static_cast<dataframe::BinaryOp>(PyLong_AsLong(arg(1))), a,
-                    b));
+            case AstBin:
+                binary(dataframe::expr_binary, code_of(dataframe::BinaryOp{}));
                 break;
-            }
-            case AstPrim: {
-                dataframe::Expr a = pop();
-                stack.push_back(dataframe::expr_prim(
-                    static_cast<dataframe::PrimOp>(PyLong_AsLong(arg(1))), a));
+            case AstPrim:
+                unary(dataframe::expr_prim, code_of(dataframe::PrimOp{}));
                 break;
-            }
             case AstCmp: {
                 dftu_scalar rhs{};
                 if (PyUnicode_Check(arg(2))) {
@@ -275,37 +281,24 @@ bool build_expr(PyObject* ast, dataframe::Expr* out) {
                     rhs));
                 break;
             }
-            case AstCmpExpr: {
-                dataframe::Expr b = pop(), a = pop();
-                stack.push_back(dataframe::expr_cmp_expr(
-                    static_cast<dataframe::CmpOp>(PyLong_AsLong(arg(1))), a,
-                    b));
+            case AstCmpExpr:
+                binary(dataframe::expr_cmp_expr, code_of(dataframe::CmpOp{}));
                 break;
-            }
-            case AstLogical: {
-                dataframe::Expr b = pop(), a = pop();
-                stack.push_back(dataframe::expr_logical(
-                    static_cast<dataframe::LogicalOp>(PyLong_AsLong(arg(1))), a,
-                    b));
+            case AstLogical:
+                binary(dataframe::expr_logical,
+                       code_of(dataframe::LogicalOp{}));
                 break;
-            }
             case AstNot: {
                 dataframe::Expr a = pop();
                 stack.push_back(dataframe::expr_not(a));
                 break;
             }
-            case AstCast: {
-                dataframe::Expr a = pop();
-                stack.push_back(dataframe::expr_cast(
-                    static_cast<dataframe::TypeId>(PyLong_AsLong(arg(1))), a));
+            case AstCast:
+                unary(dataframe::expr_cast, code_of(dataframe::TypeId{}));
                 break;
-            }
-            case AstUnary: {
-                dataframe::Expr a = pop();
-                stack.push_back(dataframe::expr_unary(
-                    static_cast<dataframe::UnaryOp>(PyLong_AsLong(arg(1))), a));
+            case AstUnary:
+                unary(dataframe::expr_unary, code_of(dataframe::UnaryOp{}));
                 break;
-            }
             case AstClip: {
                 dftu_scalar lo{}, hi{};
                 if (!py_to_scalar(arg(1), &lo) || !py_to_scalar(arg(2), &hi))
@@ -522,19 +515,7 @@ static PyObject* udf_lookup(PyObject* /*self*/, PyObject* arg) {
 }
 
 static PyObject* udf_names(PyObject* /*self*/, PyObject* /*unused*/) {
-    PyObject* list = PyList_New(0);
-    if (!list) return nullptr;
-    for (const auto& name : dataframe::udf_names()) {
-        PyObject* item = PyUnicode_FromStringAndSize(
-            name.data(), static_cast<Py_ssize_t>(name.size()));
-        if (!item || PyList_Append(list, item) < 0) {
-            Py_XDECREF(item);
-            Py_DECREF(list);
-            return nullptr;
-        }
-        Py_DECREF(item);
-    }
-    return list;
+    return str_list_from(dataframe::udf_names());
 }
 
 // udaf_lookup(name) -> (capsule, min_args, max_args, flags). The capsule holds
@@ -563,19 +544,7 @@ static PyObject* udaf_lookup(PyObject* /*self*/, PyObject* arg) {
 }
 
 static PyObject* udaf_names(PyObject* /*self*/, PyObject* /*unused*/) {
-    PyObject* list = PyList_New(0);
-    if (!list) return nullptr;
-    for (const auto& name : dataframe::udaf_names()) {
-        PyObject* item = PyUnicode_FromStringAndSize(
-            name.data(), static_cast<Py_ssize_t>(name.size()));
-        if (!item || PyList_Append(list, item) < 0) {
-            Py_XDECREF(item);
-            Py_DECREF(list);
-            return nullptr;
-        }
-        Py_DECREF(item);
-    }
-    return list;
+    return str_list_from(dataframe::udaf_names());
 }
 
 // A share of the Series behind each item of `obj`, as pointers into `copies`,
@@ -660,81 +629,33 @@ static PyObject* vec_eval_many(PyObject* /*self*/, PyObject* args) {
         return nullptr;
     }
     dftracer::utils::dstd::Vector<dataframe::Series>& outs = *res;
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(outs.size()));
-    if (!list) return nullptr;
-    for (std::size_t i = 0; i < outs.size(); ++i) {
-        PyObject* s = wrap_vec_column(std::move(outs[i]));
-        if (!s) {
-            Py_DECREF(list);
-            return nullptr;
-        }
-        PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), s);
-    }
-    return list;
+    return list_from(outs, [](dataframe::Series& out) {
+        return wrap_vec_column(std::move(out));
+    });
 }
 
 int init_columnar_eval(PyObject* m) {
     dataframe::set_parallel_backend(runtime_backend, nullptr);
-    static PyMethodDef def = {
-        "vec_eval", vec_eval, METH_VARARGS,
-        "vec_eval(ast, columns) -> Series: compile (type inference + CSE) "
-        "and fused chunked evaluation of a columnar expression."};
-    PyObject* fn = PyCFunction_NewEx(&def, nullptr, nullptr);
-    if (!fn) return -1;
-    if (PyModule_AddObject(m, "vec_eval", fn) < 0) {
-        Py_DECREF(fn);
-        return -1;
-    }
-    static PyMethodDef def_many = {
-        "vec_eval_many", vec_eval_many, METH_VARARGS,
-        "vec_eval_many(asts, columns) -> [Series]: compile several roots into "
-        "one CSE'd program over a shared input list and evaluate in one pass."};
-    PyObject* fn_many = PyCFunction_NewEx(&def_many, nullptr, nullptr);
-    if (!fn_many) return -1;
-    if (PyModule_AddObject(m, "vec_eval_many", fn_many) < 0) {
-        Py_DECREF(fn_many);
-        return -1;
-    }
-    static PyMethodDef def_udf = {
-        "udf_lookup", udf_lookup, METH_O,
-        "udf_lookup(name) -> capsule: the registered scalar UDF `name`, for "
-        "the udf node of a columnar ast. Raises LookupError for an unknown "
-        "name."};
-    PyObject* fn_udf = PyCFunction_NewEx(&def_udf, nullptr, nullptr);
-    if (!fn_udf) return -1;
-    if (PyModule_AddObject(m, "udf_lookup", fn_udf) < 0) {
-        Py_DECREF(fn_udf);
-        return -1;
-    }
-    static PyMethodDef def_names = {
-        "udf_names", udf_names, METH_NOARGS,
-        "udf_names() -> [str]: the names of the registered scalar UDFs."};
-    PyObject* fn_names = PyCFunction_NewEx(&def_names, nullptr, nullptr);
-    if (!fn_names) return -1;
-    if (PyModule_AddObject(m, "udf_names", fn_names) < 0) {
-        Py_DECREF(fn_names);
-        return -1;
-    }
-    static PyMethodDef def_udaf = {
-        "udaf_lookup", udaf_lookup, METH_O,
-        "udaf_lookup(name) -> (capsule, min_args, max_args, flags): the "
-        "registered UDAF `name`. Raises LookupError for an unknown name."};
-    PyObject* fn_udaf = PyCFunction_NewEx(&def_udaf, nullptr, nullptr);
-    if (!fn_udaf) return -1;
-    if (PyModule_AddObject(m, "udaf_lookup", fn_udaf) < 0) {
-        Py_DECREF(fn_udaf);
-        return -1;
-    }
-    static PyMethodDef def_udaf_names = {
-        "udaf_names", udaf_names, METH_NOARGS,
-        "udaf_names() -> [str]: the names of the registered UDAFs."};
-    PyObject* fn_udaf_names =
-        PyCFunction_NewEx(&def_udaf_names, nullptr, nullptr);
-    if (!fn_udaf_names) return -1;
-    if (PyModule_AddObject(m, "udaf_names", fn_udaf_names) < 0) {
-        Py_DECREF(fn_udaf_names);
-        return -1;
-    }
+    static PyMethodDef defs[] = {
+        {"vec_eval", vec_eval, METH_VARARGS,
+         "vec_eval(ast, columns) -> Series: compile (type inference + CSE) "
+         "and fused chunked evaluation of a columnar expression."},
+        {"vec_eval_many", vec_eval_many, METH_VARARGS,
+         "vec_eval_many(asts, columns) -> [Series]: compile several roots into "
+         "one CSE'd program over a shared input list and evaluate in one "
+         "pass."},
+        {"udf_lookup", udf_lookup, METH_O,
+         "udf_lookup(name) -> capsule: the registered scalar UDF `name`, for "
+         "the udf node of a columnar ast. Raises LookupError for an unknown "
+         "name."},
+        {"udf_names", udf_names, METH_NOARGS,
+         "udf_names() -> [str]: the names of the registered scalar UDFs."},
+        {"udaf_lookup", udaf_lookup, METH_O,
+         "udaf_lookup(name) -> (capsule, min_args, max_args, flags): the "
+         "registered UDAF `name`. Raises LookupError for an unknown name."},
+        {"udaf_names", udaf_names, METH_NOARGS,
+         "udaf_names() -> [str]: the names of the registered UDAFs."}};
+    if (add_functions(m, defs) < 0) return -1;
     return 0;
 }
 

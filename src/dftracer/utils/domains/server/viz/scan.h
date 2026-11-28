@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -175,6 +176,60 @@ parse_viz_window(const QueryParams& params, TraceIndex& index,
     }
     return VizWindow{begin,        end,        original_begin,
                      original_end, global_min, normalize};
+}
+
+/// parse_viz_window for an endpoint that needs both `begin` and `end`.
+inline dftracer::utils::dstd::Expected<VizWindow, HttpResponse>
+require_viz_window(const QueryParams& params, TraceIndex& index,
+                   dstd::StringView endpoint) {
+    if (!params.has("begin") || !params.has("end"))
+        return dftracer::utils::dstd::Unexpected(HttpResponse::bad_request(
+            "Missing required parameters: begin, end"));
+    return parse_viz_window(params, index, endpoint);
+}
+
+/// A process and thread, as a hash key.
+struct PidTid {
+    std::int64_t pid;
+    std::int64_t tid;
+    bool operator==(const PidTid& o) const {
+        return pid == o.pid && tid == o.tid;
+    }
+};
+
+struct PidTidHash {
+    std::uint64_t operator()(const PidTid& k) const noexcept {
+        std::uint64_t h =
+            dftracer::utils::dstd::hash::FNV1A_OFFSET_BASIS_LEGACY;
+        h = (h ^ static_cast<std::uint64_t>(k.pid)) *
+            dftracer::utils::dstd::hash::FNV1A_PRIME;
+        h = (h ^ static_cast<std::uint64_t>(k.tid)) *
+            dftracer::utils::dstd::hash::FNV1A_PRIME;
+        return h;
+    }
+};
+
+/// The `pid` and `tid` parameters: each is wanted only when it is present.
+struct PidTidFilter {
+    bool has_pid;
+    bool has_tid;
+    std::int64_t want_pid;
+    std::int64_t want_tid;
+};
+
+inline PidTidFilter pid_tid_filter(const QueryParams& params) {
+    const auto pid = params.get("pid");
+    const auto tid = params.get("tid");
+    const bool has_pid = !pid.empty();
+    const bool has_tid = !tid.empty();
+    return {has_pid, has_tid,
+            has_pid ? std::strtoll(pid.data(), nullptr, 10) : 0,
+            has_tid ? std::strtoll(tid.data(), nullptr, 10) : 0};
+}
+
+/// The `limit` parameter, with 0 for none; a negative value is none too.
+inline int viz_limit(const QueryParams& params) {
+    return std::max(0, params.get_int("limit", 0));
 }
 
 inline dstd::String extract_json_value(simdjson::dom::element val) {

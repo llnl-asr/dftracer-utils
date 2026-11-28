@@ -85,24 +85,27 @@ std::size_t hash_of(std::uintptr_t key, std::uint16_t extra = 0) noexcept {
     abort_with(message);
 }
 
-SiteTotal* totals() noexcept {
-    SiteTotal* t = g_totals.load(std::memory_order_acquire);
+template <typename T, std::size_t N>
+T* map_once(std::atomic<T*>& slot, std::size_t bytes,
+            const char (&failure)[N]) noexcept {
+    T* t = slot.load(std::memory_order_acquire);
     if (t != nullptr) [[likely]]
         return t;
-    constexpr std::size_t bytes = DEBUG_SITE_TOTALS * sizeof(SiteTotal);
     void* raw = os_mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    if (raw == MAP_FAILED) {
-        abort_with("dftracer-utils memory: cannot map the site totals\n");
-    }
-    SiteTotal* expected = nullptr;
-    if (!g_totals.compare_exchange_strong(expected,
-                                          static_cast<SiteTotal*>(raw),
-                                          std::memory_order_acq_rel)) {
+    if (raw == MAP_FAILED) abort_with(failure);
+    T* expected = nullptr;
+    if (!slot.compare_exchange_strong(expected, static_cast<T*>(raw),
+                                      std::memory_order_acq_rel)) {
         os_munmap(raw, bytes);
         return expected;
     }
-    return static_cast<SiteTotal*>(raw);
+    return static_cast<T*>(raw);
+}
+
+SiteTotal* totals() noexcept {
+    return map_once(g_totals, DEBUG_SITE_TOTALS * sizeof(SiteTotal),
+                    "dftracer-utils memory: cannot map the site totals\n");
 }
 
 // Null when the table is full, and that caller is left out of the totals.
@@ -197,22 +200,8 @@ void count_free(std::uintptr_t site, std::size_t size) noexcept {
 }
 
 Slot* table() noexcept {
-    Slot* t = g_table.load(std::memory_order_acquire);
-    if (t != nullptr) [[likely]]
-        return t;
-    constexpr std::size_t bytes = DEBUG_TABLE_SLOTS * sizeof(Slot);
-    void* raw = os_mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    if (raw == MAP_FAILED) {
-        abort_with("dftracer-utils memory: cannot map the debug table\n");
-    }
-    Slot* expected = nullptr;
-    if (!g_table.compare_exchange_strong(expected, static_cast<Slot*>(raw),
-                                         std::memory_order_acq_rel)) {
-        os_munmap(raw, bytes);
-        return expected;
-    }
-    return static_cast<Slot*>(raw);
+    return map_once(g_table, DEBUG_TABLE_SLOTS * sizeof(Slot),
+                    "dftracer-utils memory: cannot map the debug table\n");
 }
 
 Slot* lookup(const void* p, bool insert) noexcept {
@@ -419,6 +408,22 @@ void debug_drain() noexcept {
     }
 }
 
+namespace {
+
+// Keeps the `count` largest by key in `best`, in descending order.
+template <typename Key>
+void insert_ranked(DebugSiteTotal* best, std::size_t& have, std::size_t count,
+                   const DebugSiteTotal& v, Key key) noexcept {
+    std::size_t at = have;
+    while (at > 0 && key(best[at - 1]) < key(v)) --at;
+    if (at >= count) return;
+    if (have < count) ++have;
+    for (std::size_t j = have - 1; j > at; --j) best[j] = best[j - 1];
+    best[at] = v;
+}
+
+}  // namespace
+
 void debug_top_sites(std::size_t count, DebugRank rank, DebugTotalVisit visit,
                      void* context) noexcept {
     SiteTotal* t = g_totals.load(std::memory_order_acquire);
@@ -446,12 +451,7 @@ void debug_top_sites(std::size_t count, DebugRank rank, DebugTotalVisit visit,
                          t[i].peak.load(std::memory_order_relaxed),
                          t[i].allocations.load(std::memory_order_relaxed)};
         if (key(v) == 0) continue;
-        std::size_t at = have;
-        while (at > 0 && key(best[at - 1]) < key(v)) --at;
-        if (at >= count) continue;
-        if (have < count) ++have;
-        for (std::size_t j = have - 1; j > at; --j) best[j] = best[j - 1];
-        best[at] = v;
+        insert_ranked(best, have, count, v, key);
     }
     for (std::size_t i = 0; i < have; ++i) visit(context, best[i]);
 }
@@ -474,12 +474,8 @@ DebugPeak debug_top_sites_at_peak(std::size_t count, DebugTotalVisit visit,
         DebugSiteTotal v{site, static_cast<std::size_t>(live),
                          t[i].peak.load(std::memory_order_relaxed),
                          t[i].allocations.load(std::memory_order_relaxed)};
-        std::size_t at = have;
-        while (at > 0 && best[at - 1].live < v.live) --at;
-        if (at >= count) continue;
-        if (have < count) ++have;
-        for (std::size_t j = have - 1; j > at; --j) best[j] = best[j - 1];
-        best[at] = v;
+        insert_ranked(best, have, count, v,
+                      [](const DebugSiteTotal& total) { return total.live; });
     }
     for (std::size_t i = 0; i < have; ++i) visit(context, best[i]);
     return peak;

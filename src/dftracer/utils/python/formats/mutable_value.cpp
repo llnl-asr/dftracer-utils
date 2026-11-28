@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/formats/emit.h>
@@ -395,21 +396,9 @@ PyObject *scalar_as(PyObject *py_self, const char *method) {
     return nullptr;
 }
 
-template <class F>
-PyObject *Mutable_as_int(PyObject *self, PyObject *) {
-    return scalar_as<F>(self, "as_int");
-}
-template <class F>
-PyObject *Mutable_as_float(PyObject *self, PyObject *) {
-    return scalar_as<F>(self, "as_float");
-}
-template <class F>
-PyObject *Mutable_as_bool(PyObject *self, PyObject *) {
-    return scalar_as<F>(self, "as_bool");
-}
-template <class F>
-PyObject *Mutable_as_str(PyObject *self, PyObject *) {
-    return scalar_as<F>(self, "as_str");
+template <class F, core::detail::FormatString Method>
+PyObject *Mutable_as(PyObject *self, PyObject *) {
+    return scalar_as<F>(self, Method.text);
 }
 template <class F>
 PyObject *Mutable_to_python(PyObject *self, PyObject *) {
@@ -425,21 +414,21 @@ PyObject *Mutable_repr(PyObject *self) {
 
 template <class F>
 PyMethodDef g_mutable_methods[] = {
-    {"append", DFTU_PYCFUNCTION(Mutable_append<F>), METH_O,
+    {"append", DFTRACER_UTILS_PYCFUNCTION(Mutable_append<F>), METH_O,
      "append(value) -> None\n\nAdd an element at the end of an array."},
-    {"get", DFTU_PYCFUNCTION(Mutable_get<F>), METH_O,
+    {"get", DFTRACER_UTILS_PYCFUNCTION(Mutable_get<F>), METH_O,
      "get(key) -> MutableValue | None\n\nThe member of an object, or None."},
-    {"items", DFTU_PYCFUNCTION(Mutable_items<F>), METH_NOARGS,
+    {"items", DFTRACER_UTILS_PYCFUNCTION(Mutable_items<F>), METH_NOARGS,
      "items() -> Iterator[tuple[str, MutableValue]]"},
-    {"as_int", DFTU_PYCFUNCTION(Mutable_as_int<F>), METH_NOARGS,
+    {"as_int", DFTRACER_UTILS_PYCFUNCTION(Mutable_as<F, "as_int">), METH_NOARGS,
      "as_int() -> int"},
-    {"as_float", DFTU_PYCFUNCTION(Mutable_as_float<F>), METH_NOARGS,
-     "as_float() -> float"},
-    {"as_bool", DFTU_PYCFUNCTION(Mutable_as_bool<F>), METH_NOARGS,
-     "as_bool() -> bool"},
-    {"as_str", DFTU_PYCFUNCTION(Mutable_as_str<F>), METH_NOARGS,
+    {"as_float", DFTRACER_UTILS_PYCFUNCTION(Mutable_as<F, "as_float">),
+     METH_NOARGS, "as_float() -> float"},
+    {"as_bool", DFTRACER_UTILS_PYCFUNCTION(Mutable_as<F, "as_bool">),
+     METH_NOARGS, "as_bool() -> bool"},
+    {"as_str", DFTRACER_UTILS_PYCFUNCTION(Mutable_as<F, "as_str">), METH_NOARGS,
      "as_str() -> str"},
-    {"to_python", DFTU_PYCFUNCTION(Mutable_to_python<F>), METH_NOARGS,
+    {"to_python", DFTRACER_UTILS_PYCFUNCTION(Mutable_to_python<F>), METH_NOARGS,
      "to_python() -> Data\n\nThe plain data with the changes applied."},
     {nullptr, nullptr, 0, nullptr}};
 

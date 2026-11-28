@@ -115,6 +115,13 @@ PyObject *yaml_text_error(const YamlFormat::Val &v, const char *what) {
     return nullptr;
 }
 
+template <class T, class Make>
+PyObject *yaml_scalar(const YamlFormat::Val &v, const dstd::Optional<T> &n,
+                      Make make, const char *what) {
+    if (n) return make(*n);
+    return yaml_text_error(v, what);
+}
+
 }  // namespace
 
 PyObject *YamlFormat::as_int(const Val &v) {
@@ -124,13 +131,11 @@ PyObject *YamlFormat::as_int(const Val &v) {
 }
 
 PyObject *YamlFormat::as_float(const Val &v) {
-    if (const auto n = v.as_double()) return PyFloat_FromDouble(*n);
-    return yaml_text_error(v, "a number");
+    return yaml_scalar(v, v.as_double(), PyFloat_FromDouble, "a number");
 }
 
 PyObject *YamlFormat::as_bool(const Val &v) {
-    if (const auto b = v.as_bool()) return PyBool_FromLong(*b);
-    return yaml_text_error(v, "a bool");
+    return yaml_scalar(v, v.as_bool(), PyBool_FromLong, "a bool");
 }
 
 PyObject *YamlFormat::as_str(const Val &v) {
@@ -214,6 +219,16 @@ int Value_bool(PyObject *self) {
 }
 
 template <class F>
+bool find_member(const typename F::Val &v, PyObject *key,
+                 dstd::Optional<typename F::Val> &found) {
+    Py_ssize_t size = 0;
+    const char *text = PyUnicode_AsUTF8AndSize(key, &size);
+    if (!text) return false;
+    found = F::find(v, dstd::StringView(text, static_cast<std::size_t>(size)));
+    return true;
+}
+
+template <class F>
 PyObject *Value_getitem(PyObject *self, PyObject *key) {
     const auto &v = val_of<F>(self);
     if (PyUnicode_Check(key)) {
@@ -221,11 +236,8 @@ PyObject *Value_getitem(PyObject *self, PyObject *key) {
             PyErr_SetString(PyExc_TypeError, "only an object has string keys");
             return nullptr;
         }
-        Py_ssize_t size = 0;
-        const char *text = PyUnicode_AsUTF8AndSize(key, &size);
-        if (!text) return nullptr;
-        const auto found =
-            F::find(v, dstd::StringView(text, static_cast<std::size_t>(size)));
+        dstd::Optional<typename F::Val> found;
+        if (!find_member<F>(v, key, found)) return nullptr;
         if (!found) {
             PyErr_SetObject(PyExc_KeyError, key);
             return nullptr;
@@ -266,13 +278,9 @@ int Value_contains(PyObject *self, PyObject *key) {
                         "only an object holds str keys, and `in` takes a str");
         return -1;
     }
-    Py_ssize_t size = 0;
-    const char *text = PyUnicode_AsUTF8AndSize(key, &size);
-    if (!text) return -1;
-    return F::find(v, dstd::StringView(text, static_cast<std::size_t>(size)))
-                   .has_value()
-               ? 1
-               : 0;
+    dstd::Optional<typename F::Val> found;
+    if (!find_member<F>(v, key, found)) return -1;
+    return found.has_value() ? 1 : 0;
 }
 
 template <class F>
@@ -286,11 +294,8 @@ PyObject *Value_get(PyObject *self, PyObject *key) {
         PyErr_SetString(PyExc_TypeError, "only an object has members");
         return nullptr;
     }
-    Py_ssize_t size = 0;
-    const char *text = PyUnicode_AsUTF8AndSize(key, &size);
-    if (!text) return nullptr;
-    const auto found =
-        F::find(v, dstd::StringView(text, static_cast<std::size_t>(size)));
+    dstd::Optional<typename F::Val> found;
+    if (!find_member<F>(v, key, found)) return nullptr;
     if (!found) Py_RETURN_NONE;
     return child<F>(self, *found);
 }
@@ -342,21 +347,9 @@ PyObject *Value_iter(PyObject *self) {
     return it;
 }
 
-template <class F>
-PyObject *Value_as_int(PyObject *self, PyObject *) {
-    return F::as_int(val_of<F>(self));
-}
-template <class F>
-PyObject *Value_as_float(PyObject *self, PyObject *) {
-    return F::as_float(val_of<F>(self));
-}
-template <class F>
-PyObject *Value_as_bool(PyObject *self, PyObject *) {
-    return F::as_bool(val_of<F>(self));
-}
-template <class F>
-PyObject *Value_as_str(PyObject *self, PyObject *) {
-    return F::as_str(val_of<F>(self));
+template <class F, PyObject *(*Read)(const typename F::Val &)>
+PyObject *Value_as(PyObject *self, PyObject *) {
+    return Read(val_of<F>(self));
 }
 template <class F>
 PyObject *Value_to_python(PyObject *self, PyObject *) {
@@ -400,22 +393,22 @@ PyObject *Value_repr(PyObject *self) {
 
 template <class F>
 PyMethodDef g_value_methods[] = {
-    {"get", DFTU_PYCFUNCTION(Value_get<F>), METH_O,
+    {"get", DFTRACER_UTILS_PYCFUNCTION(Value_get<F>), METH_O,
      "get(key) -> Value | None\n\nThe member of an object, or None."},
-    {"items", DFTU_PYCFUNCTION(Value_items<F>), METH_NOARGS,
+    {"items", DFTRACER_UTILS_PYCFUNCTION(Value_items<F>), METH_NOARGS,
      "items() -> Iterator[tuple[str, Value]]\n\nThe members of an object."},
-    {"as_int", DFTU_PYCFUNCTION(Value_as_int<F>), METH_NOARGS,
+    {"as_int", DFTRACER_UTILS_PYCFUNCTION(Value_as<F, &F::as_int>), METH_NOARGS,
      "as_int() -> int"},
-    {"as_float", DFTU_PYCFUNCTION(Value_as_float<F>), METH_NOARGS,
-     "as_float() -> float"},
-    {"as_bool", DFTU_PYCFUNCTION(Value_as_bool<F>), METH_NOARGS,
-     "as_bool() -> bool"},
-    {"as_str", DFTU_PYCFUNCTION(Value_as_str<F>), METH_NOARGS,
+    {"as_float", DFTRACER_UTILS_PYCFUNCTION(Value_as<F, &F::as_float>),
+     METH_NOARGS, "as_float() -> float"},
+    {"as_bool", DFTRACER_UTILS_PYCFUNCTION(Value_as<F, &F::as_bool>),
+     METH_NOARGS, "as_bool() -> bool"},
+    {"as_str", DFTRACER_UTILS_PYCFUNCTION(Value_as<F, &F::as_str>), METH_NOARGS,
      "as_str() -> str"},
-    {"to_python", DFTU_PYCFUNCTION(Value_to_python<F>), METH_NOARGS,
+    {"to_python", DFTRACER_UTILS_PYCFUNCTION(Value_to_python<F>), METH_NOARGS,
      "to_python() -> Data\n\nThe plain dict, list, str, int, float, bool or "
      "None under the value."},
-    {"mutable", DFTU_PYCFUNCTION(Value_mutable<F>), METH_NOARGS,
+    {"mutable", DFTRACER_UTILS_PYCFUNCTION(Value_mutable<F>), METH_NOARGS,
      "mutable() -> MutableValue\n\nAn overlay of changes on this value; the "
      "value does not change."},
     {nullptr, nullptr, 0, nullptr}};

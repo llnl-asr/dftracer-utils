@@ -21,19 +21,9 @@ using bulk_support::Use;
 using dstd::Condition;
 using dstd::Error;
 
-class LocalBulk final : public Bulk,
+class LocalBulk final : public bulk_support::BulkBase,
                         public std::enable_shared_from_this<LocalBulk> {
    public:
-    dstd::Result<BufferRef> expose(std::uint64_t group, std::uint32_t rank,
-                                   dstd::Span<std::byte> memory, Access access,
-                                   MemoryKind kind) override {
-        return table_.add(group, rank, memory, access, kind);
-    }
-
-    void unexpose(const BufferRef& ref, Drained done) override {
-        table_.close(ref, std::move(done));
-    }
-
     OpId pull(std::uint32_t rank, const BufferRef& ref, std::uint64_t offset,
               dstd::Span<std::byte> dst, Done done) override {
         return start(rank, ref, offset, dst.data(), nullptr,
@@ -71,12 +61,6 @@ class LocalBulk final : public Bulk,
         for (const auto& transfer : stopping) transfer->stop(why);
     }
 
-    void bind_group(std::uint64_t group,
-                    dstd::Span<const std::uint32_t> members) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        sizes_[group] = static_cast<std::uint32_t>(members.size());
-    }
-
     void release(std::uint64_t group) override {
         table_.release(group);
         const Error gone = Error::from_format<"group {} was released">(
@@ -90,31 +74,6 @@ class LocalBulk final : public Bulk,
                     stopping.push_back(entry.second);
         }
         for (const auto& transfer : stopping) transfer->stop(gone);
-    }
-
-    void limit_range_bytes(std::uint64_t bytes) noexcept override {
-        range_.store(std::max<std::uint64_t>(bytes, 1),
-                     std::memory_order_relaxed);
-    }
-
-    void limit_credit_bytes(std::uint64_t bytes) noexcept override {
-        credit_.store(bytes, std::memory_order_relaxed);
-    }
-
-    std::uint64_t peak_in_flight() const noexcept override {
-        return gate_.peak();
-    }
-
-    std::uint64_t credit_in_flight() const noexcept override {
-        return gate_.in_flight();
-    }
-
-    dstd::SharedPtr<void> hold_credit(std::uint64_t group,
-                                      std::uint32_t receiver,
-                                      std::uint32_t peer,
-                                      std::uint64_t bytes) override {
-        return gate_.hold(CreditGate::Key{group, receiver, peer}, bytes,
-                          credit_of(group));
     }
 
    private:
@@ -274,33 +233,8 @@ class LocalBulk final : public Bulk,
         active_.erase(id);
     }
 
-    std::uint64_t range() const noexcept {
-        return std::min<std::uint64_t>(
-            range_.load(std::memory_order_relaxed),
-            common::constants::comm_settings::BULK_RANGE_BYTES);
-    }
-
-    std::uint64_t credit_of(std::uint64_t group) {
-        const std::uint64_t forced = credit_.load(std::memory_order_relaxed);
-        if (forced != 0) return forced;
-        std::uint32_t members = 2;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            const auto at = sizes_.find(group);
-            if (at != sizes_.end()) members = at->second;
-        }
-        return bulk_support::credit_from_budget(members);
-    }
-
-    ExposureTable table_;
-    CreditGate gate_;
-    std::mutex mutex_;
     std::uint64_t next_op_ = 1;
     dstd::Map<std::uint64_t, dstd::SharedPtr<Transfer>> active_;
-    dstd::Map<std::uint64_t, std::uint32_t> sizes_;
-    std::atomic<std::uint64_t> range_{
-        common::constants::comm_settings::BULK_RANGE_BYTES};
-    std::atomic<std::uint64_t> credit_{0};
 };
 
 }  // namespace

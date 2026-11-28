@@ -487,6 +487,22 @@ find_input_files(coro::Scope& scope, dstd::PathView directory) {
                                              std::move(options));
 }
 
+static ResolveGroupInput make_group_input(const ResolverInput& input,
+                                          dstd::StringView index_path,
+                                          dstd::Vector<PendingFile> files) {
+    ResolveGroupInput group_input;
+    group_input.index_path = index_path;
+    group_input.files = std::move(files);
+    group_input.tail_is_current = input.tail_is_current;
+    group_input.require_checkpoints = input.require_checkpoints;
+    group_input.require_bloom = input.require_bloom;
+    group_input.checkpoint_size = input.checkpoint_size;
+    group_input.bloom_config = input.bloom_config;
+    group_input.schema = input.schema;
+    group_input.aggregation_config = input.aggregation_config;
+    return group_input;
+}
+
 coro::CoroTask<dstd::Result<ResolverResult>> Resolver::operator()(
     coro::Scope& ctx, const ResolverInput& input) const {
     DFTRACER_UTILS_TRACE_SCOPE("resolve index");
@@ -571,16 +587,8 @@ coro::CoroTask<dstd::Result<ResolverResult>> Resolver::operator()(
         futures.reserve(groups.size());
 
         for (auto& [idx_path, files] : groups) {
-            ResolveGroupInput group_input;
-            group_input.index_path = idx_path;
-            group_input.files = std::move(files);
-            group_input.tail_is_current = input.tail_is_current;
-            group_input.require_checkpoints = input.require_checkpoints;
-            group_input.require_bloom = input.require_bloom;
-            group_input.checkpoint_size = input.checkpoint_size;
-            group_input.bloom_config = input.bloom_config;
-            group_input.schema = input.schema;
-            group_input.aggregation_config = input.aggregation_config;
+            ResolveGroupInput group_input =
+                make_group_input(input, idx_path, std::move(files));
 
             futures.push_back(ctx.spawn_future(
                 [gi = std::move(group_input)]() mutable
@@ -596,16 +604,8 @@ coro::CoroTask<dstd::Result<ResolverResult>> Resolver::operator()(
         }
     } else {
         for (auto& [idx_path, files] : groups) {
-            ResolveGroupInput group_input;
-            group_input.index_path = idx_path;
-            group_input.files = std::move(files);
-            group_input.tail_is_current = input.tail_is_current;
-            group_input.require_checkpoints = input.require_checkpoints;
-            group_input.require_bloom = input.require_bloom;
-            group_input.checkpoint_size = input.checkpoint_size;
-            group_input.bloom_config = input.bloom_config;
-            group_input.schema = input.schema;
-            group_input.aggregation_config = input.aggregation_config;
+            ResolveGroupInput group_input =
+                make_group_input(input, idx_path, std::move(files));
 
             auto resolved = resolve_group_sync(std::move(group_input));
             if (!resolved) co_return resolved.error();

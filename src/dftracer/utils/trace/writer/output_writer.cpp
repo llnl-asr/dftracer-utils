@@ -176,6 +176,25 @@ const char* element_dtype_name(TypeId t) {
     }
 }
 
+// The dtype name a table header gives a scalar column, or null for a type a
+// table cannot store.
+const char* header_dtype_name(TypeId t) {
+    struct Name {
+        TypeId type;
+        const char* name;
+    };
+    static constexpr Name NAMES[] = {
+        {TypeId::Bool, "boolean"},   {TypeId::Int8, "Int8"},
+        {TypeId::Int16, "Int16"},    {TypeId::Int32, "Int32"},
+        {TypeId::Int64, "Int64"},    {TypeId::Uint8, "UInt8"},
+        {TypeId::Uint16, "UInt16"},  {TypeId::Uint32, "UInt32"},
+        {TypeId::Uint64, "UInt64"},  {TypeId::Float32, "Float32"},
+        {TypeId::Float64, "Float64"}};
+    for (const Name& n : NAMES)
+        if (n.type == t) return n.name;
+    return nullptr;
+}
+
 // The element dtype name of a List or LargeList column, or null.
 const char* list_element_name(const dataframe::Series& column) {
     const TypeId t = column.type();
@@ -815,39 +834,6 @@ dstd::Result<void> OutputWriter::Impl::prepare_header_from(
         const char* dtype = nullptr;
         const char* list_elem = nullptr;
         switch (type) {
-            case TypeId::Bool:
-                dtype = "boolean";
-                break;
-            case TypeId::Int8:
-                dtype = "Int8";
-                break;
-            case TypeId::Int16:
-                dtype = "Int16";
-                break;
-            case TypeId::Int32:
-                dtype = "Int32";
-                break;
-            case TypeId::Int64:
-                dtype = "Int64";
-                break;
-            case TypeId::Uint8:
-                dtype = "UInt8";
-                break;
-            case TypeId::Uint16:
-                dtype = "UInt16";
-                break;
-            case TypeId::Uint32:
-                dtype = "UInt32";
-                break;
-            case TypeId::Uint64:
-                dtype = "UInt64";
-                break;
-            case TypeId::Float32:
-                dtype = "Float32";
-                break;
-            case TypeId::Float64:
-                dtype = "Float64";
-                break;
             case TypeId::String:
             case TypeId::LargeString:
                 dtype = "object";
@@ -863,10 +849,12 @@ dstd::Result<void> OutputWriter::Impl::prepare_header_from(
                                  dstd::StringView(batch->names[i]));
                 break;
             default:
-                return common::make_error<
-                    "column {} has a type a table cannot store">(
-                    ErrorCode::InvalidArgument,
-                    dstd::StringView(batch->names[i]));
+                dtype = header_dtype_name(type);
+                if (!dtype)
+                    return common::make_error<
+                        "column {} has a type a table cannot store">(
+                        ErrorCode::InvalidArgument,
+                        dstd::StringView(batch->names[i]));
         }
         if (i) fields += ',';
         fields += "{\"name\":\"";
@@ -984,6 +972,10 @@ dstd::Result<void> OutputWriter::Impl::prepare_batch(
     }
     EventColumns ec;
     bool has[6] = {false, false, false, false, false, false};
+    static constexpr dstd::StringView NEEDED[6] = {"name", "cat", "pid",
+                                                   "tid",  "ts",  "ph"};
+    std::size_t* const slot[6] = {&ec.name, &ec.cat, &ec.pid,
+                                  &ec.tid,  &ec.ts,  &ec.ph};
     columns.clear();
     columns.reserve(ncols);
     for (std::size_t i = 0; i < ncols; ++i) {
@@ -1003,30 +995,12 @@ dstd::Result<void> OutputWriter::Impl::prepare_batch(
             return {};
         };
         dstd::Result<void> ok;
-        if (name == "name") {
-            ec.name = i;
-            has[0] = true;
-            ok = need_text();
-        } else if (name == "cat") {
-            ec.cat = i;
-            has[1] = true;
-            ok = need_text();
-        } else if (name == "pid") {
-            ec.pid = i;
-            has[2] = true;
-            ok = need_int();
-        } else if (name == "tid") {
-            ec.tid = i;
-            has[3] = true;
-            ok = need_int();
-        } else if (name == "ts") {
-            ec.ts = i;
-            has[4] = true;
-            ok = need_int();
-        } else if (name == "ph") {
-            ec.ph = i;
-            has[5] = true;
-            ok = need_int();
+        std::size_t k = 0;
+        while (k < 6 && name != NEEDED[k]) ++k;
+        if (k < 6) {
+            *slot[k] = i;
+            has[k] = true;
+            ok = k < 2 ? need_text() : need_int();
         } else if (name == "dur") {
             ec.dur = i;
             ok = need_int();
@@ -1043,8 +1017,6 @@ dstd::Result<void> OutputWriter::Impl::prepare_batch(
         if (!ok) return ok.error();
         columns.push_back(std::move(*c));
     }
-    static constexpr dstd::StringView NEEDED[6] = {"name", "cat", "pid",
-                                                   "tid",  "ts",  "ph"};
     for (std::size_t k = 0; k < 6; ++k)
         if (!has[k])
             return common::make_error<"the events lack the column {}">(

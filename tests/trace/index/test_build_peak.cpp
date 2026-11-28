@@ -16,6 +16,7 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/build_batch_helpers.h>
 
 #include <algorithm>
 #include <atomic>
@@ -30,57 +31,21 @@ namespace {
 constexpr int EVENTS = 3000;
 
 dstd::String write_trace(dstd::CStringView dir, int n) {
-    dstd::String out;
-    out += "[\n";
-    for (int i = 0; i < EVENTS; ++i) {
-        dstd::fmt_append<
-            "{\"id\":{},\"name\":\"op{}\",\"cat\":\"POSIX\",\"pid\":{},\"tid\":"
-            "{},\"ph\":1,\"ts\":{},\"dur\":{},\"args\":{\"fname\":\"/data/"
-            "d{}/f{}\",\"size\":{},\"hhash\":\"h{}\"}}\n">(
-            out, i, (i + n) % 40, 1 + n % 7, 10 + i % 5, 1000 + i * 10 + n * 7,
-            3 + i % 50, n % 9, (i * 31 + n) % 700, (i * 17) % 4096, n);
-    }
-    out += "]\n";
-    return dftu_utils_test::write_gz_trace(
-        dstd::String(dir) + "/t" + dstd::String(dstd::to_string(n)) + ".pfw.gz",
-        out);
+    return build_batch_helpers::write_synthetic_trace(dir, "t", n, EVENTS);
 }
 
 std::size_t peak_live(dstd::Span<const dstd::String> files,
                       dstd::CStringView index_dir) {
-    std::atomic<bool> done{false};
-    std::atomic<std::size_t> peak{0};
-    dstd::Thread sampler([&] {
-        while (!done.load(std::memory_order_relaxed)) {
-            const auto live = memory::detail::Manager::get().stats().live;
-            auto seen = peak.load(std::memory_order_relaxed);
-            while (live > seen && !peak.compare_exchange_weak(
-                                      seen, live, std::memory_order_relaxed)) {
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-    });
-    const auto base = memory::detail::Manager::get().stats().live;
     trace::index::build::IndexBuildBatchResult result;
-    {
-        Runtime rt(1);
-        auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-            auto config =
-                dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
-            config->file_paths.assign(files.begin(), files.end());
-            config->index_dir = index_dir;
-            config->parallelism = 1;
-            result = co_await trace::index::build::BatchBuilder::process(
-                std::move(config));
-        });
-        dftu_utils_test::ok(rt.submit(std::move(task), "build-peak").wait());
-        rt.shutdown();
-    }
-    done.store(true);
-    sampler.join();
+    const auto bytes = build_batch_helpers::peak_live_above_start([&] {
+        result = build_batch_helpers::run_batch_build(
+            1, "build-peak", files, index_dir,
+            [](trace::index::build::IndexBuildBatchConfig& config) {
+                config.parallelism = 1;
+            });
+    });
     REQUIRE(result.indexed == files.size());
-    const auto top = peak.load();
-    return top > base ? top - base : 0;
+    return bytes;
 }
 
 }  // namespace

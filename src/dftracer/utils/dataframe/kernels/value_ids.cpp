@@ -153,22 +153,26 @@ struct Builder {
             lo = from + c * chunk_rows;
             hi = std::min(n, lo + chunk_rows);
         };
+        const auto for_each_chunk = [&](auto body) {
+            parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
+                for (std::int64_t c = c0; c < c1; ++c) {
+                    std::int64_t lo, hi;
+                    chunk_range(c, lo, hi);
+                    body(c, lo, hi);
+                }
+            });
+        };
         dstd::Vector<std::uint8_t> part_of(static_cast<std::size_t>(n));
         dstd::Vector<std::size_t> cursor(
             static_cast<std::size_t>(chunks) * PARTS, 0);
-        parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
-            for (std::int64_t c = c0; c < c1; ++c) {
-                std::int64_t lo, hi;
-                chunk_range(c, lo, hi);
-                std::size_t* hist =
-                    cursor.data() + static_cast<std::size_t>(c) * PARTS;
-                for (std::int64_t i = lo; i < hi; ++i) {
-                    const auto p = static_cast<std::uint8_t>(
-                        dstd::hash::splitmix64(key_of(d, i)) >>
-                        (64 - PART_BITS));
-                    part_of[static_cast<std::size_t>(i)] = p;
-                    ++hist[p];
-                }
+        for_each_chunk([&](std::int64_t c, std::int64_t lo, std::int64_t hi) {
+            std::size_t* hist =
+                cursor.data() + static_cast<std::size_t>(c) * PARTS;
+            for (std::int64_t i = lo; i < hi; ++i) {
+                const auto p = static_cast<std::uint8_t>(
+                    dstd::hash::splitmix64(key_of(d, i)) >> (64 - PART_BITS));
+                part_of[static_cast<std::size_t>(i)] = p;
+                ++hist[p];
             }
         });
         dstd::Vector<std::size_t> start(PARTS + 1, 0);
@@ -184,16 +188,12 @@ struct Builder {
             start[p + 1] = total;
         }
         dstd::Vector<std::uint32_t> rows(static_cast<std::size_t>(rest));
-        parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
-            for (std::int64_t c = c0; c < c1; ++c) {
-                std::int64_t lo, hi;
-                chunk_range(c, lo, hi);
-                std::size_t* at =
-                    cursor.data() + static_cast<std::size_t>(c) * PARTS;
-                for (std::int64_t i = lo; i < hi; ++i)
-                    rows[at[part_of[static_cast<std::size_t>(i)]]++] =
-                        static_cast<std::uint32_t>(i);
-            }
+        for_each_chunk([&](std::int64_t c, std::int64_t lo, std::int64_t hi) {
+            std::size_t* at =
+                cursor.data() + static_cast<std::size_t>(c) * PARTS;
+            for (std::int64_t i = lo; i < hi; ++i)
+                rows[at[part_of[static_cast<std::size_t>(i)]]++] =
+                    static_cast<std::uint32_t>(i);
         });
         struct Part {
             dstd::Vector<std::uint64_t> keys;
@@ -250,14 +250,10 @@ struct Builder {
                                 row_id[static_cast<std::size_t>(part.first[j])];
                 }
             });
-        parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
-            for (std::int64_t c = c0; c < c1; ++c) {
-                std::int64_t lo, hi;
-                chunk_range(c, lo, hi);
-                for (std::int64_t i = lo; i < hi; ++i)
-                    ids[i] = parts[part_of[static_cast<std::size_t>(i)]]
-                                 .global[static_cast<std::size_t>(ids[i])];
-            }
+        for_each_chunk([&](std::int64_t, std::int64_t lo, std::int64_t hi) {
+            for (std::int64_t i = lo; i < hi; ++i)
+                ids[i] = parts[part_of[static_cast<std::size_t>(i)]]
+                             .global[static_cast<std::size_t>(ids[i])];
         });
     }
 
@@ -456,6 +452,21 @@ bool value_ids(const dftu_series& v, ValueIds& out) {
     b.map.reserve(64);
     b.fill(&v, 0);
     return true;
+}
+
+bool add_value_ids_column(const dftu_series& col, std::size_t c, std::int64_t n,
+                          dstd::Vector<std::int32_t>& comb,
+                          dstd::Vector<std::int64_t>& first) {
+    ValueIds ids;
+    value_ids(col, ids);
+    // A column of values that all differ leaves nothing to tell apart.
+    if (c == 0 || static_cast<std::int64_t>(ids.first.size()) == n) {
+        comb = std::move(ids.ids);
+        first = std::move(ids.first);
+        return static_cast<std::int64_t>(first.size()) == n;
+    }
+    combine_value_ids(comb, ids.ids, first);
+    return false;
 }
 
 }  // namespace dftracer::utils::dataframe

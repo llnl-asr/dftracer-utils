@@ -8,6 +8,19 @@
 
 using namespace dftracer::utils::trace::index::schemas::dft::agg;
 
+namespace {
+
+void check_stats(const MetricStats& s, std::uint64_t count, double total,
+                 double min, double max, double mean) {
+    CHECK(s.count() == count);
+    CHECK(s.total() == doctest::Approx(total));
+    CHECK(s.min() == doctest::Approx(min));
+    CHECK(s.max() == doctest::Approx(max));
+    CHECK(s.mean() == doctest::Approx(mean));
+}
+
+}  // namespace
+
 TEST_SUITE("MetricStats double path") {
     TEST_CASE("default construction") {
         MetricStats stats;
@@ -22,11 +35,7 @@ TEST_SUITE("MetricStats double path") {
         MetricStats stats;
         stats.update(42.5);
 
-        CHECK(stats.count() == 1);
-        CHECK(stats.total() == doctest::Approx(42.5));
-        CHECK(stats.min() == doctest::Approx(42.5));
-        CHECK(stats.max() == doctest::Approx(42.5));
-        CHECK(stats.mean() == doctest::Approx(42.5));
+        check_stats(stats, 1, 42.5, 42.5, 42.5, 42.5);
         CHECK(stats.stddev() == doctest::Approx(0.0));
     }
 
@@ -36,11 +45,7 @@ TEST_SUITE("MetricStats double path") {
         stats.update(20.0);
         stats.update(30.0);
 
-        CHECK(stats.count() == 3);
-        CHECK(stats.total() == doctest::Approx(60.0));
-        CHECK(stats.min() == doctest::Approx(10.0));
-        CHECK(stats.max() == doctest::Approx(30.0));
-        CHECK(stats.mean() == doctest::Approx(20.0));
+        check_stats(stats, 3, 60.0, 10.0, 30.0, 20.0);
         CHECK(stats.stddev() == doctest::Approx(10.0));
     }
 
@@ -70,11 +75,7 @@ TEST_SUITE("MetricStats double path") {
 
         a.merge_from(b);
 
-        CHECK(a.count() == 2);
-        CHECK(a.total() == doctest::Approx(30.0));
-        CHECK(a.min() == doctest::Approx(10.0));
-        CHECK(a.max() == doctest::Approx(20.0));
-        CHECK(a.mean() == doctest::Approx(15.0));
+        check_stats(a, 2, 30.0, 10.0, 20.0, 15.0);
     }
 
     TEST_CASE("merge_from two populated stats") {
@@ -86,11 +87,7 @@ TEST_SUITE("MetricStats double path") {
 
         a.merge_from(b);
 
-        CHECK(a.count() == 4);
-        CHECK(a.total() == doctest::Approx(100.0));
-        CHECK(a.min() == doctest::Approx(10.0));
-        CHECK(a.max() == doctest::Approx(40.0));
-        CHECK(a.mean() == doctest::Approx(25.0));
+        check_stats(a, 4, 100.0, 10.0, 40.0, 25.0);
     }
 
     TEST_CASE("merge_from with sketches") {

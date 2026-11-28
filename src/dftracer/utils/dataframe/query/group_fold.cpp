@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dataframe/query/group_fold.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
@@ -84,13 +85,6 @@ dstd::Result<dataframe::Series> joined(
     dstd::Result<dataframe::DataFrame> all = dataframe::concat(ptrs);
     if (!all) return all.error();
     return std::move(all->columns.front());
-}
-
-dstd::Vector<std::uint8_t> validity(dstd::Span<const std::uint8_t> valid) {
-    dstd::Vector<std::uint8_t> bits((valid.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < valid.size(); ++i)
-        if (valid[i]) bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-    return bits;
 }
 
 dftu_op_arg plugin_arg(const dftu_op_desc& op,
@@ -341,17 +335,7 @@ dstd::Result<void> GroupFold::add(dataframe::DataFrame batch) {
                 break;
             }
             case FoldOp::Collect: {
-                auto& members = members_[a];
-                members.resize(groups);
-                dstd::Vector<std::int64_t> rows;
-                for (std::int64_t r = 0; r < n; ++r) {
-                    if (in.is_null(r)) continue;
-                    members[static_cast<std::size_t>(
-                                gid[static_cast<std::size_t>(r)])]
-                        .push_back(part_rows_[a] +
-                                   static_cast<std::int64_t>(rows.size()));
-                    rows.push_back(r);
-                }
+                const auto rows = collect_members(a, in, gid, groups);
                 if (rows.empty()) break;
                 parts_[a].push_back(
                     as_type(in, f.type.fields.front().type).take(rows));
@@ -359,19 +343,9 @@ dstd::Result<void> GroupFold::add(dataframe::DataFrame batch) {
                 break;
             }
             case FoldOp::Plugin: {
-                auto& members = members_[a];
-                members.resize(groups);
                 const dataframe::DataType want = dataframe::scalar(
                     parts_[a].empty() ? in.type() : parts_[a].front().type());
-                dstd::Vector<std::int64_t> rows;
-                for (std::int64_t r = 0; r < n; ++r) {
-                    if (in.is_null(r)) continue;
-                    members[static_cast<std::size_t>(
-                                gid[static_cast<std::size_t>(r)])]
-                        .push_back(part_rows_[a] +
-                                   static_cast<std::int64_t>(rows.size()));
-                    rows.push_back(r);
-                }
+                const auto rows = collect_members(a, in, gid, groups);
                 if (rows.empty()) break;
                 parts_[a].push_back(as_type(in, want).take(rows));
                 part_rows_[a] += static_cast<std::int64_t>(rows.size());
@@ -392,6 +366,23 @@ dstd::Result<void> GroupFold::add(dataframe::DataFrame batch) {
     }
     rows_ += n;
     return {};
+}
+
+// Records, per group, the position in the collected column of each non-null
+// row of `in`, and returns those rows.
+dstd::Vector<std::int64_t> GroupFold::collect_members(
+    std::size_t a, const dataframe::Series& in,
+    dstd::Span<const std::int64_t> gid, std::size_t groups) {
+    auto& members = members_[a];
+    members.resize(groups);
+    dstd::Vector<std::int64_t> rows;
+    for (std::int64_t r = 0; r < in.length(); ++r) {
+        if (in.is_null(r)) continue;
+        members[static_cast<std::size_t>(gid[static_cast<std::size_t>(r)])]
+            .push_back(part_rows_[a] + static_cast<std::int64_t>(rows.size()));
+        rows.push_back(r);
+    }
+    return rows;
 }
 
 void GroupFold::arg(std::size_t a, const dataframe::Series& in,
@@ -574,7 +565,7 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                                        : r.value.i;
                     }
                 }
-                const auto bits = validity(valid);
+                const auto bits = bitmap_of(valid);
                 if (real) {
                     out.columns.push_back(dataframe::Series::flat_f64(
                         d.data(), groups, bits.data()));
@@ -582,7 +573,7 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                     dstd::Vector<std::uint8_t> truth(count);
                     for (std::size_t g = 0; g < count; ++g)
                         truth[g] = i[g] != 0;
-                    const auto packed = validity(truth);
+                    const auto packed = bitmap_of(truth);
                     out.columns.push_back(dataframe::Series::flat(
                         TypeId::Bool, packed.data(), groups, bits.data()));
                 } else {
@@ -615,7 +606,7 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                                           state[g]->min(), state[g]->max());
                         valid[g] = true;
                     }
-                    const auto bits = validity(valid);
+                    const auto bits = bitmap_of(valid);
                     out.columns.push_back(dataframe::Series::flat_f64(
                         v.data(), groups, bits.data()));
                     break;
@@ -631,7 +622,7 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                 }
                 const dstd::Vector<dstd::StringView> views(text.begin(),
                                                            text.end());
-                const auto bits = validity(valid);
+                const auto bits = bitmap_of(valid);
                 out.columns.push_back(
                     dataframe::Series::strings(views, bits.data()));
                 break;

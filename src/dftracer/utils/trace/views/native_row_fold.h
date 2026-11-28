@@ -185,7 +185,7 @@ RowKeySource row_key_source(dstd::StringView sel, bool by_path = false);
 /// union is exact and no cross-slot schema reconciliation is needed. Types are
 /// inferred per arg column: int64 unless a real forces Float64, or a string
 /// value forces String (numbers stringified).
-class NativeRowFold : public Fold {
+class NativeRowFold : public UnitlessFold {
    public:
     NativeRowFold(const dftracer::utils::dstd::StringIntern& intern,
                   dstd::Vector<dstd::String> select, double time_scale = 1.0,
@@ -220,9 +220,6 @@ class NativeRowFold : public Fold {
         }
         return {};
     }
-
-    void seal_unit(const ScanUnit&) override {}
-    void drop_unit(const ScanUnit&) override {}
 
     dstd::Result<void> merge(Fold& other) override {
         auto& o = static_cast<NativeRowFold&>(other);

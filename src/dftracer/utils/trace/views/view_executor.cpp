@@ -98,6 +98,28 @@
 // only the shared scan setup is factored out.
 namespace dftracer::utils::trace::views::detail {
 
+namespace {
+
+// Persists `state` as the rollup of `plan` under `rdir`; a failure only warns.
+// `what` qualifies the warning.
+void persist_rollup_state(const ViewPlan& plan, dstd::StringView rdir,
+                          const dataframe::AggState& state,
+                          dstd::StringView what) {
+    auto db = dftracer::utils::trace::index::cache::open_rollup_db(
+        rdir,
+        dftracer::utils::trace::index::cache::CacheStore::Mode::ReadWrite);
+    if (!db) return;
+    const auto persisted = dftracer::utils::trace::index::cache::persist_rollup(
+        *db, dftracer::utils::trace::index::cache::plan_signature(plan),
+        dftracer::utils::trace::index::cache::rest_signature(plan),
+        plan.time_bucket_us, plan.group_by, state);
+    if (!persisted)
+        DFTRACER_UTILS_LOG_WARN("rollup materialize{} skipped: {}", what,
+                                persisted.error().message());
+}
+
+}  // namespace
+
 // Every file is a clean first touch: it has an index path with no store yet,
 // so a bootstrap can build it (and there is nothing to read instead).
 static bool all_files_fresh(const ViewPlan& plan) {
@@ -1267,22 +1289,7 @@ coro::CoroTask<dstd::Result<ExportStats>> run_materialize(
         if (!built) co_return built.error();
         state = std::move(*built);
     }
-    if (!rdir.empty()) {
-        auto db = dftracer::utils::trace::index::cache::open_rollup_db(
-            rdir,
-            dftracer::utils::trace::index::cache::CacheStore::Mode::ReadWrite);
-        if (db) {
-            const auto persisted =
-                dftracer::utils::trace::index::cache::persist_rollup(
-                    *db,
-                    dftracer::utils::trace::index::cache::plan_signature(plan),
-                    dftracer::utils::trace::index::cache::rest_signature(plan),
-                    plan.time_bucket_us, plan.group_by, *state);
-            if (!persisted)
-                DFTRACER_UTILS_LOG_WARN("rollup materialize skipped: {}",
-                                        persisted.error().message());
-        }
-    }
+    if (!rdir.empty()) persist_rollup_state(plan, rdir, *state, "");
     co_return ExportStats{};
 }
 
@@ -1345,13 +1352,9 @@ ViewPlan resolve_bucket_origin(const ViewPlan& plan) {
     // The least time of one file; a file whose index cannot be read is left
     // out, and the origin falls back to 0 if none resolve.
     auto file_minimum = [&](const ViewFile& f) -> dstd::Result<void> {
-        auto at = snapshots.find(f.index_path);
-        if (at == snapshots.end()) {
-            auto taken = snapshot_of(plan, f.index_path);
-            if (!taken) return taken.error();
-            at = snapshots.emplace(f.index_path, std::move(*taken)).first;
-        }
-        const trace::index::Snapshot& snapshot = at->second;
+        auto held = held_snapshot(plan, snapshots, f.index_path);
+        if (!held) return held.error();
+        const trace::index::Snapshot& snapshot = **held;
         const auto file = snapshot.file(fileio::get_logical_path(f.file_path));
         if (!file) return {};
         const bool is_past =
@@ -1485,7 +1488,7 @@ const FoldEvent::ArgValue* distinct_find_arg(const FoldEvent& ev,
 // superset of the host result, which still holds the first occurrence of every
 // host key. Where kinds mix in a column the key may be finer than the host's,
 // and needs_host_pass() says to dedup the built frame once more.
-class DistinctRowFold : public Fold {
+class DistinctRowFold : public UnitlessFold {
    public:
     struct Key {
         RowKeySource::Kind field = RowKeySource::Kind::Arg;
@@ -1543,9 +1546,6 @@ class DistinctRowFold : public Fold {
         }
         return {};
     }
-
-    void seal_unit(const ScanUnit&) override {}
-    void drop_unit(const ScanUnit&) override {}
 
     dstd::Result<void> merge(Fold& other) override {
         auto& o = static_cast<DistinctRowFold&>(other);
@@ -1736,6 +1736,25 @@ bool distinct_keyable(const ViewPlan& plan,
     return true;
 }
 
+namespace {
+
+// Runs `fold` over `plan`'s scan beside the catalog fold, when one is wanted.
+coro::CoroTask<dstd::Result<void>> run_row_fold(
+    const ViewPlan& plan, const ViewDefinition& vdef, Fold& fold,
+    dftracer::utils::dstd::StringIntern& intern) {
+    dstd::Vector<Fold*> folds{&fold};
+    auto selected = select_catalog_fold(plan, vdef, intern);
+    if (!selected) co_return selected.error();
+    auto catalog = std::move(*selected);
+    if (catalog) folds.push_back(catalog.get());
+    auto fused = execute(lower_fused_folds(plan, vdef, folds), intern);
+    auto fused_stats = co_await std::move(fused);
+    if (!fused_stats) co_return fused_stats.error();
+    co_return dstd::Result<void>{};
+}
+
+}  // namespace
+
 coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_collect_rows(
     const ViewPlan& plan) {
     auto made = make_vdef(plan, /*for_aggregation=*/false);
@@ -1745,37 +1764,21 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_collect_rows(
     const bool by_path = plan_by_path(plan);
     NativeRowFold fold(intern, plan.select, plan.time_scale,
                        metadata_rows(plan), by_path);
-    dstd::Vector<Fold*> folds{&fold};
-    auto selected = select_catalog_fold(plan, vdef, intern);
-    if (!selected) co_return selected.error();
-    auto catalog = std::move(*selected);
-    if (catalog) folds.push_back(catalog.get());
-    auto fused = execute(lower_fused_folds(plan, vdef, folds), intern);
-    auto fused_stats = co_await std::move(fused);
-    if (!fused_stats) co_return fused_stats.error();
+    auto ran = run_row_fold(plan, vdef, fold, intern);
+    auto ran_ok = co_await std::move(ran);
+    if (!ran_ok) co_return ran_ok.error();
     dataframe::DataFrame b = fold.build();
     // sort_col/topk_col name a column the way a caller would select it (bare
     // or "args."-prefixed); canonicalize to match build_row_frame's actual
     // output name before resolving against the built frame.
-    if (!plan.sort_col.empty()) {
-        auto sorted = b.sort_by(
-            canonical_row_column_name(plan.sort_col, by_path), plan.sort_desc);
-        if (!sorted) co_return sorted.error();
-        b = std::move(*sorted);
-    }
-    if (!plan.topk_col.empty()) {
-        auto top = b.topk(canonical_row_column_name(plan.topk_col, by_path),
-                          plan.topk_k, plan.topk_largest);
-        if (!top) co_return top.error();
-        b = std::move(*top);
-    }
-    if (plan.offset || plan.limit) {
-        const std::int64_t off = static_cast<std::int64_t>(plan.offset);
-        const std::int64_t len =
-            plan.limit ? static_cast<std::int64_t>(plan.limit) : b.num_rows();
-        b = b.slice(off, len);
-    }
-    co_return b;
+    co_return sort_topk_window(
+        std::move(b), plan,
+        plan.sort_col.empty()
+            ? dstd::String()
+            : canonical_row_column_name(plan.sort_col, by_path),
+        plan.topk_col.empty()
+            ? dstd::String()
+            : canonical_row_column_name(plan.topk_col, by_path));
 }
 
 coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_collect_rows_distinct(
@@ -1804,14 +1807,9 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_collect_rows_distinct(
     }
     DistinctRowFold fold(intern, plan.select, std::move(keys), plan.time_scale,
                          metadata_rows(plan), by_path);
-    dstd::Vector<Fold*> folds{&fold};
-    auto selected = select_catalog_fold(plan, vdef, intern);
-    if (!selected) co_return selected.error();
-    auto catalog = std::move(*selected);
-    if (catalog) folds.push_back(catalog.get());
-    auto fused = execute(lower_fused_folds(plan, vdef, folds), intern);
-    auto fused_stats = co_await std::move(fused);
-    if (!fused_stats) co_return fused_stats.error();
+    auto ran = run_row_fold(plan, vdef, fold, intern);
+    auto ran_ok = co_await std::move(ran);
+    if (!ran_ok) co_return ran_ok.error();
     const bool host_pass = fold.needs_host_pass();
     dataframe::DataFrame b = fold.build();
     if (!host_pass) co_return b;
@@ -1829,16 +1827,16 @@ namespace {
 
 template <class R>
 coro::CoroTask<dstd::Result<R>> run_containment_terminal(
-    const ViewPlan& plan, dstd::Vector<dstd::String> partition,
-    dstd::String ts_field, dstd::String dur_field, dstd::String name_field,
-    dstd::Vector<dstd::String> group, R (ContainmentFold::*build)() const) {
+    const ViewPlan& plan, ContainmentArgs args,
+    R (ContainmentFold::*build)() const) {
     auto made = make_vdef(plan, /*for_aggregation=*/false);
     if (!made) co_return made.error();
     ViewDefinition vdef = std::move(*made);
     dftracer::utils::dstd::StringIntern intern;
     ContainmentFold fold(
-        intern, std::move(partition), std::move(ts_field), std::move(dur_field),
-        std::move(name_field), plan.time_scale, std::move(group),
+        intern, std::move(args.partition), std::move(args.ts),
+        std::move(args.dur), std::move(args.name), plan.time_scale,
+        std::move(args.group),
         plan_by_path(plan) ? &plan_record_schema(plan) : nullptr);
     std::array<Fold*, 1> folds{&fold};
     auto fused = co_await fuse(plan, vdef, folds, intern);
@@ -1849,39 +1847,27 @@ coro::CoroTask<dstd::Result<R>> run_containment_terminal(
 }  // namespace
 
 coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_call_tree(
-    const ViewPlan& plan, dstd::Vector<dstd::String> partition,
-    dstd::String ts_field, dstd::String dur_field, dstd::String name_field) {
-    return run_containment_terminal(
-        plan, std::move(partition), std::move(ts_field), std::move(dur_field),
-        std::move(name_field), {}, &ContainmentFold::call_tree);
+    const ViewPlan& plan, ContainmentArgs args) {
+    return run_containment_terminal(plan, std::move(args),
+                                    &ContainmentFold::call_tree);
 }
 
 coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_flamegraph(
-    const ViewPlan& plan, dstd::Vector<dstd::String> partition,
-    dstd::String ts_field, dstd::String dur_field, dstd::String name_field,
-    dstd::Vector<dstd::String> group) {
-    return run_containment_terminal(
-        plan, std::move(partition), std::move(ts_field), std::move(dur_field),
-        std::move(name_field), std::move(group), &ContainmentFold::flamegraph);
+    const ViewPlan& plan, ContainmentArgs args) {
+    return run_containment_terminal(plan, std::move(args),
+                                    &ContainmentFold::flamegraph);
 }
 
 coro::CoroTask<
     dstd::Result<dstd::Pair<dataframe::DataFrame, dataframe::DataFrame>>>
-run_containment(const ViewPlan& plan, dstd::Vector<dstd::String> partition,
-                dstd::String ts_field, dstd::String dur_field,
-                dstd::String name_field, dstd::Vector<dstd::String> group) {
-    return run_containment_terminal(
-        plan, std::move(partition), std::move(ts_field), std::move(dur_field),
-        std::move(name_field), std::move(group), &ContainmentFold::containment);
+run_containment(const ViewPlan& plan, ContainmentArgs args) {
+    return run_containment_terminal(plan, std::move(args),
+                                    &ContainmentFold::containment);
 }
 
 coro::CoroTask<dstd::Result<dstd::String>> run_flamegraph_partial(
-    const ViewPlan& plan, dstd::Vector<dstd::String> partition,
-    dstd::String ts_field, dstd::String dur_field, dstd::String name_field,
-    dstd::Vector<dstd::String> group) {
-    return run_containment_terminal(plan, std::move(partition),
-                                    std::move(ts_field), std::move(dur_field),
-                                    std::move(name_field), std::move(group),
+    const ViewPlan& plan, ContainmentArgs args) {
+    return run_containment_terminal(plan, std::move(args),
                                     &ContainmentFold::flamegraph_partial);
 }
 
@@ -1961,19 +1947,7 @@ coro::CoroTask<dstd::Result<void>> run_materialize_partials(
     if (!decoded) co_return decoded.error();
     dataframe::AggStatePtr state = std::move(*decoded);
     if (!state) co_return dstd::Result<void>{};
-    auto db = dftracer::utils::trace::index::cache::open_rollup_db(
-        rdir,
-        dftracer::utils::trace::index::cache::CacheStore::Mode::ReadWrite);
-    if (db) {
-        const auto persisted =
-            dftracer::utils::trace::index::cache::persist_rollup(
-                *db, dftracer::utils::trace::index::cache::plan_signature(plan),
-                dftracer::utils::trace::index::cache::rest_signature(plan),
-                plan.time_bucket_us, plan.group_by, *state);
-        if (!persisted)
-            DFTRACER_UTILS_LOG_WARN("rollup materialize (partials) skipped: {}",
-                                    persisted.error().message());
-    }
+    persist_rollup_state(plan, rdir, *state, " (partials)");
     co_return dstd::Result<void>{};
 }
 
@@ -2204,7 +2178,7 @@ BranchHooks make_export_branch(ExportSink& sink,
 // Sharing one parse across the branches is why they ride one fold instead of
 // one fold each. Each slice owns its branches' consumers, so nothing is shared
 // between workers; the unsliced fold holds none and only runs finalize.
-class BranchDriverFold : public Fold {
+class BranchDriverFold : public UnitlessFold {
    public:
     // `gate_metadata`: the scan carries metadata records only for the
     // branches that read them, so the others must not see them.
@@ -2251,8 +2225,6 @@ class BranchDriverFold : public Fold {
         return {};
     }
 
-    void seal_unit(const ScanUnit&) override {}
-    void drop_unit(const ScanUnit&) override {}
     // Each slice's consumers hold their own state and the branch reduces them
     // in finalize, so there is nothing to fold slice-to-slice here.
     dstd::Result<void> merge(Fold&) override { return {}; }

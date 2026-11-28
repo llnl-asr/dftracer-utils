@@ -19,6 +19,8 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/reader/gzip_fixture.h>
+#include <trace/reader/stream_helpers.h>
 
 #include <algorithm>
 #include <atomic>
@@ -195,6 +197,23 @@ std::size_t extract_id_from_json(dstd::StringView line) {
     return dftu_utils_test::to_number<unsigned long long>(id_str);
 }
 
+static void push_id_range(
+    dstd::Vector<dstd::Pair<std::size_t, std::size_t>>& ranges,
+    dstd::StringView content) {
+    dftu_utils_test::LineStream ss(content);
+    dstd::String first_line, last_line, line;
+    if (ss.next(first_line)) {
+        while (ss.next(line)) {
+            last_line = line;
+        }
+        if (last_line.empty()) last_line = first_line;
+
+        std::size_t first_id = extract_id_from_json(first_line);
+        std::size_t last_id = extract_id_from_json(last_line);
+        ranges.push_back({first_id, last_id});
+    }
+}
+
 // A file and its index, built once per binary and shared by the cases that ask
 // for the same one: doctest runs a test case again for each of its sub cases,
 // and building a file of this size is much of the cost of the test.
@@ -220,6 +239,10 @@ struct Prepared {
         dftu_utils_test::build_indexer(*indexer);
         if (with_lines) total_lines = indexer->line_count();
     }
+
+    dstd::SharedPtr<Reader> open_reader() const {
+        return reader_fixture::open_reader(gz_file, idx_file, mb_to_b(1.0));
+    }
 };
 
 static Prepared& prepared(std::size_t size_mb, std::size_t bytes_per_line,
@@ -236,12 +259,8 @@ static Prepared& prepared(std::size_t size_mb, std::size_t bytes_per_line,
 
 TEST_CASE("Robustness - Large file continuous stride reading") {
     Prepared& fx = prepared(8, 1024, 4.0);
-    const dstd::String gz_file = fx.gz_file;
-    const dstd::String idx_file = fx.idx_file;
 
-    auto reader = dftu_utils_test::ok(
-        ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-    REQUIRE(reader != nullptr);
+    auto reader = fx.open_reader();
     std::size_t max_bytes = reader->max_bytes();
     REQUIRE(max_bytes > 0);
 
@@ -256,25 +275,14 @@ TEST_CASE("Robustness - Large file continuous stride reading") {
         dstd::Vector<dstd::Pair<std::size_t, std::size_t>>
             id_ranges;  // first and last ID in each chunk
 
-        dstd::Vector<char> buffer(buffer_size);
-
         // Read chunks with stride (each starts where previous ended +1)
         while (current_start < max_bytes) {
             std::size_t current_end =
                 std::min(current_start + chunk_size, max_bytes);
 
-            std::size_t bytes_written = 0;
-            dstd::String content;
-
             // Read this chunk
-            std::size_t offset = current_start;
-            while (offset < current_end &&
-                   (bytes_written = dftu_utils_test::ok(reader->read_line_bytes(
-                        offset, current_end, buffer.data(), buffer.size()))) >
-                       0) {
-                content.append(buffer.data(), bytes_written);
-                offset += bytes_written;
-            }
+            dstd::String content = reader_fixture::read_line_bytes_range(
+                *reader, current_start, current_end, buffer_size);
 
             if (!content.empty()) {
                 // Validate JSON completeness for each chunk
@@ -285,18 +293,7 @@ TEST_CASE("Robustness - Large file continuous stride reading") {
                 total_lines += lines_in_chunk;
 
                 // Extract first and last IDs
-                dftu_utils_test::LineStream ss(content);
-                dstd::String first_line, last_line, line;
-                if (ss.next(first_line)) {
-                    while (ss.next(line)) {
-                        last_line = line;
-                    }
-                    if (last_line.empty()) last_line = first_line;
-
-                    std::size_t first_id = extract_id_from_json(first_line);
-                    std::size_t last_id = extract_id_from_json(last_line);
-                    id_ranges.push_back({first_id, last_id});
-                }
+                push_id_range(id_ranges, content);
             }
 
             // Move to next chunk
@@ -327,18 +324,9 @@ TEST_CASE("Robustness - Large file continuous stride reading") {
         const std::size_t large_read_size = 3 * 1280 * 1024;
         const std::size_t buffer_size = 1024 * 1024;
 
-        dstd::Vector<char> buffer(buffer_size);
-        std::size_t bytes_written = 0;
-        dstd::String single_read_content;
-
-        std::size_t offset = 0;
-        while (offset < large_read_size &&
-               (bytes_written = dftu_utils_test::ok(reader->read_line_bytes(
-                    offset, large_read_size, buffer.data(), buffer.size()))) >
-                   0) {
-            single_read_content.append(buffer.data(), bytes_written);
-            offset += bytes_written;
-        }
+        dstd::String single_read_content =
+            reader_fixture::read_line_bytes_range(*reader, 0, large_read_size,
+                                                  buffer_size);
 
         // Validate JSON completeness for single large read
         CHECK(validate_json_lines(single_read_content));
@@ -347,9 +335,7 @@ TEST_CASE("Robustness - Large file continuous stride reading") {
             get_last_json_line(single_read_content);
 
         // Now read same range as three 1.25MB stride chunks with fresh reader
-        auto stride_reader = dftu_utils_test::ok(
-            ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-        REQUIRE(stride_reader != nullptr);
+        auto stride_reader = fx.open_reader();
         std::size_t stride_total_lines = 0;
         const std::size_t chunk_size = 1280 * 1024;
         dstd::String stride_combined_content;
@@ -358,18 +344,8 @@ TEST_CASE("Robustness - Large file continuous stride reading") {
             std::size_t start = i * chunk_size;
             std::size_t end = (i + 1) * chunk_size;
 
-            dstd::String chunk_content;
-            bytes_written = 0;
-
-            std::size_t chunk_offset = start;
-            while (chunk_offset < end &&
-                   (bytes_written =
-                        dftu_utils_test::ok(stride_reader->read_line_bytes(
-                            chunk_offset, end, buffer.data(), buffer.size()))) >
-                       0) {
-                chunk_content.append(buffer.data(), bytes_written);
-                chunk_offset += bytes_written;
-            }
+            dstd::String chunk_content = reader_fixture::read_line_bytes_range(
+                *stride_reader, start, end, buffer_size);
 
             // Validate JSON completeness for each stride chunk
             CHECK(validate_json_lines(chunk_content));
@@ -396,12 +372,8 @@ TEST_CASE("Robustness - Large file continuous stride reading") {
 
 TEST_CASE("Robustness - Different buffer sizes consistency") {
     Prepared& fx = prepared(8, 512, 4.0);
-    const dstd::String gz_file = fx.gz_file;
-    const dstd::String idx_file = fx.idx_file;
 
-    auto reader = dftu_utils_test::ok(
-        ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-    REQUIRE(reader != nullptr);
+    auto reader = fx.open_reader();
 
     SUBCASE("Multiple buffer sizes produce identical results") {
         const std::size_t start_pos = 1024 * 1024;    // 1MB
@@ -423,23 +395,10 @@ TEST_CASE("Robustness - Different buffer sizes consistency") {
         for (std::size_t buf_size : buffer_sizes) {
             // Create a fresh reader instance for each buffer size to avoid
             // state issues
-            auto test_reader = dftu_utils_test::ok(
-                ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-            REQUIRE(test_reader != nullptr);
+            auto test_reader = fx.open_reader();
 
-            dstd::Vector<char> buffer(buf_size);
-            std::size_t bytes_written = 0;
-            dstd::String content;
-
-            std::size_t offset = start_pos;
-            while (offset < end_pos &&
-                   (bytes_written =
-                        dftu_utils_test::ok(test_reader->read_line_bytes(
-                            offset, end_pos, buffer.data(), buffer.size()))) >
-                       0) {
-                content.append(buffer.data(), bytes_written);
-                offset += bytes_written;
-            }
+            dstd::String content = reader_fixture::read_line_bytes_range(
+                *test_reader, start_pos, end_pos, buf_size);
 
             // Validate JSON completeness
             CHECK(validate_json_lines(content));
@@ -468,13 +427,9 @@ TEST_CASE("Robustness - Different buffer sizes consistency") {
 
 TEST_CASE("Robustness - Boundary edge cases") {
     Prepared& fx = prepared(8, 256, 1.0);
-    const dstd::String gz_file = fx.gz_file;
-    const dstd::String idx_file = fx.idx_file;
     LargeTestEnvironment& env = fx.env;
 
-    auto reader = dftu_utils_test::ok(
-        ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-    REQUIRE(reader != nullptr);
+    auto reader = fx.open_reader();
     std::size_t max_bytes = reader->max_bytes();
 
     SUBCASE("Range less than bytes_per_line") {
@@ -489,23 +444,12 @@ TEST_CASE("Robustness - Boundary edge cases") {
         };
 
         const std::size_t buffer_size = 8 * 1024 * 1024;
-        dstd::Vector<char> buffer(buffer_size);
 
         for (std::size_t pos : test_positions) {
             if (pos + 100 <= max_bytes) {
-                std::size_t bytes_written = 0;
-                dstd::String content;
-
                 // Read 100 bytes starting at position
-                std::size_t offset = pos;
-                while (offset < pos + 100 &&
-                       (bytes_written =
-                            dftu_utils_test::ok(reader->read_line_bytes(
-                                offset, pos + 100, buffer.data(),
-                                buffer.size()))) > 0) {
-                    content.append(buffer.data(), bytes_written);
-                    offset += bytes_written;
-                }
+                dstd::String content = reader_fixture::read_line_bytes_range(
+                    *reader, pos, pos + 100, buffer_size);
 
                 // Should get 0 bytes since we cannot find single line
                 CHECK(content.size() == 0);
@@ -533,24 +477,13 @@ TEST_CASE("Robustness - Boundary edge cases") {
         };
 
         const std::size_t buffer_size = 8 * 1024 * 1024;
-        dstd::Vector<char> buffer(buffer_size);
 
         for (std::size_t pos : test_positions) {
             if (pos + 100 <= max_bytes) {
-                std::size_t bytes_written = 0;
-                dstd::String content;
-
                 // Read 100 bytes starting at position
                 std::size_t end_pos = pos + env.bytes_per_line();
-                std::size_t offset = pos;
-                while (
-                    offset < end_pos &&
-                    (bytes_written = dftu_utils_test::ok(
-                         reader->read_line_bytes(offset, end_pos, buffer.data(),
-                                                 buffer.size()))) > 0) {
-                    content.append(buffer.data(), bytes_written);
-                    offset += bytes_written;
-                }
+                dstd::String content = reader_fixture::read_line_bytes_range(
+                    *reader, pos, end_pos, buffer_size);
 
                 // Should get at least env.bytes_per_line() bytes due to
                 // JSON boundary extension
@@ -570,7 +503,6 @@ TEST_CASE("Robustness - Boundary edge cases") {
     SUBCASE("Adjacent ranges have proper continuation") {
         const std::size_t range_size = 1024 * 1024;  // 1MB ranges
         const std::size_t buffer_size = 8 * 1024 * 1024;
-        dstd::Vector<char> buffer(buffer_size);
 
         dstd::Vector<dstd::Pair<std::size_t, std::size_t>> id_ranges;
 
@@ -579,31 +511,12 @@ TEST_CASE("Robustness - Boundary edge cases") {
             std::size_t start = i * range_size;
             std::size_t end = std::min((i + 1) * range_size, max_bytes);
 
-            std::size_t bytes_written = 0;
-            dstd::String content;
-
-            std::size_t offset = start;
-            while (offset < end &&
-                   (bytes_written = dftu_utils_test::ok(reader->read_line_bytes(
-                        offset, end, buffer.data(), buffer.size()))) > 0) {
-                content.append(buffer.data(), bytes_written);
-                offset += bytes_written;
-            }
+            dstd::String content = reader_fixture::read_line_bytes_range(
+                *reader, start, end, buffer_size);
 
             if (!content.empty()) {
                 // Get first and last line
-                dftu_utils_test::LineStream ss(content);
-                dstd::String first_line, last_line, line;
-                if (ss.next(first_line)) {
-                    while (ss.next(line)) {
-                        last_line = line;
-                    }
-                    if (last_line.empty()) last_line = first_line;
-
-                    std::size_t first_id = extract_id_from_json(first_line);
-                    std::size_t last_id = extract_id_from_json(last_line);
-                    id_ranges.push_back({first_id, last_id});
-                }
+                push_id_range(id_ranges, content);
             }
         }
 
@@ -625,19 +538,14 @@ TEST_CASE("Robustness - Boundary edge cases") {
 
 TEST_CASE("Robustness - Complete file sequential read") {
     Prepared& fx = prepared(8, 128, 4.0);
-    const dstd::String gz_file = fx.gz_file;
-    const dstd::String idx_file = fx.idx_file;
     LargeTestEnvironment& env = fx.env;
 
-    auto reader = dftu_utils_test::ok(
-        ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-    REQUIRE(reader != nullptr);
+    auto reader = fx.open_reader();
     std::size_t max_bytes = reader->max_bytes();
 
     SUBCASE("Complete file read in chunks matches expected line count") {
         const std::size_t chunk_size = 1024 * 1024;  // 1MB chunks
         const std::size_t buffer_size = 8 * 1024 * 1024;
-        dstd::Vector<char> buffer(buffer_size);
 
         std::size_t total_lines = 0;
         std::size_t current_pos = 0;
@@ -646,16 +554,8 @@ TEST_CASE("Robustness - Complete file sequential read") {
         while (current_pos < max_bytes) {
             std::size_t end_pos = std::min(current_pos + chunk_size, max_bytes);
 
-            std::size_t bytes_written = 0;
-            dstd::String content;
-
-            std::size_t offset = current_pos;
-            while (offset < end_pos &&
-                   (bytes_written = dftu_utils_test::ok(reader->read_line_bytes(
-                        offset, end_pos, buffer.data(), buffer.size()))) > 0) {
-                content.append(buffer.data(), bytes_written);
-                offset += bytes_written;
-            }
+            dstd::String content = reader_fixture::read_line_bytes_range(
+                *reader, current_pos, end_pos, buffer_size);
 
             if (!content.empty()) {
                 std::size_t chunk_lines = count_json_lines(content);
@@ -704,19 +604,11 @@ TEST_CASE("Robustness - Complete file sequential read") {
 
     SUBCASE("Single large read vs chunked read comparison") {
         const std::size_t buffer_size = 8 * 1024 * 1024;
-        dstd::Vector<char> buffer(buffer_size);
 
         // Read entire file as single operation
-        std::size_t bytes_written = 0;
-        dstd::String complete_content;
 
-        std::size_t offset = 0;
-        while (offset < max_bytes &&
-               (bytes_written = dftu_utils_test::ok(reader->read_line_bytes(
-                    offset, max_bytes, buffer.data(), buffer.size()))) > 0) {
-            complete_content.append(buffer.data(), bytes_written);
-            offset += bytes_written;
-        }
+        dstd::String complete_content = reader_fixture::read_line_bytes_range(
+            *reader, 0, max_bytes, buffer_size);
 
         // Validate JSON completeness for single read
         CHECK(validate_json_lines(complete_content));
@@ -724,9 +616,7 @@ TEST_CASE("Robustness - Complete file sequential read") {
         dstd::String complete_last_line = get_last_json_line(complete_content);
 
         // Read same file in 2MB chunks with fresh reader
-        auto chunked_reader = dftu_utils_test::ok(
-            ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-        REQUIRE(chunked_reader != nullptr);
+        auto chunked_reader = fx.open_reader();
         const std::size_t chunk_size = 2 * 1024 * 1024;
         std::size_t chunked_total_lines = 0;
         std::size_t current_pos = 0;
@@ -735,18 +625,8 @@ TEST_CASE("Robustness - Complete file sequential read") {
         while (current_pos < max_bytes) {
             std::size_t end_pos = std::min(current_pos + chunk_size, max_bytes);
 
-            bytes_written = 0;
-            dstd::String chunk_content;
-
-            std::size_t chunk_offset = current_pos;
-            while (chunk_offset < end_pos &&
-                   (bytes_written =
-                        dftu_utils_test::ok(chunked_reader->read_line_bytes(
-                            chunk_offset, end_pos, buffer.data(),
-                            buffer.size()))) > 0) {
-                chunk_content.append(buffer.data(), bytes_written);
-                chunk_offset += bytes_written;
-            }
+            dstd::String chunk_content = reader_fixture::read_line_bytes_range(
+                *chunked_reader, current_pos, end_pos, buffer_size);
 
             // Validate JSON completeness for each chunk
             CHECK(validate_json_lines(chunk_content));
@@ -774,12 +654,8 @@ TEST_CASE("Robustness - Complete file sequential read") {
 
 TEST_CASE("Robustness - JSON validation and consistency") {
     Prepared& fx = prepared(8, 512, 4.0);
-    const dstd::String gz_file = fx.gz_file;
-    const dstd::String idx_file = fx.idx_file;
 
-    auto reader = dftu_utils_test::ok(
-        ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-    REQUIRE(reader != nullptr);
+    auto reader = fx.open_reader();
     std::size_t max_bytes = reader->max_bytes();
 
     SUBCASE("All JSON lines are valid and complete") {
@@ -794,22 +670,10 @@ TEST_CASE("Robustness - JSON validation and consistency") {
 
         for (std::size_t buf_size : buffer_sizes) {
             for (auto range : test_ranges) {
-                auto test_reader = dftu_utils_test::ok(
-                    ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-                REQUIRE(test_reader != nullptr);
-                dstd::Vector<char> buffer(buf_size);
-                std::size_t bytes_written = 0;
-                dstd::String content;
+                auto test_reader = fx.open_reader();
 
-                std::size_t offset = range.first;
-                while (offset < range.second &&
-                       (bytes_written =
-                            dftu_utils_test::ok(test_reader->read_line_bytes(
-                                offset, range.second, buffer.data(),
-                                buffer.size()))) > 0) {
-                    content.append(buffer.data(), bytes_written);
-                    offset += bytes_written;
-                }
+                dstd::String content = reader_fixture::read_line_bytes_range(
+                    *test_reader, range.first, range.second, buf_size);
 
                 // Every line must be valid JSON
                 REQUIRE(validate_json_lines(content));
@@ -835,22 +699,10 @@ TEST_CASE("Robustness - JSON validation and consistency") {
         dstd::Vector<std::size_t> line_counts;
 
         for (std::size_t buf_size : buffer_sizes) {
-            auto test_reader = dftu_utils_test::ok(
-                ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-            REQUIRE(test_reader != nullptr);
-            dstd::Vector<char> buffer(buf_size);
-            std::size_t bytes_written = 0;
-            dstd::String content;
+            auto test_reader = fx.open_reader();
 
-            std::size_t offset = start_pos;
-            while (offset < end_pos &&
-                   (bytes_written =
-                        dftu_utils_test::ok(test_reader->read_line_bytes(
-                            offset, end_pos, buffer.data(), buffer.size()))) >
-                       0) {
-                content.append(buffer.data(), bytes_written);
-                offset += bytes_written;
-            }
+            dstd::String content = reader_fixture::read_line_bytes_range(
+                *test_reader, start_pos, end_pos, buf_size);
 
             REQUIRE(validate_json_lines(content));
 
@@ -878,20 +730,10 @@ TEST_CASE("Robustness - JSON validation and consistency") {
         const std::size_t buffer_size = 4 * 1024 * 1024;
 
         // Sequential read
-        auto seq_reader = dftu_utils_test::ok(
-            ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-        REQUIRE(seq_reader != nullptr);
-        dstd::Vector<char> buffer(buffer_size);
-        std::size_t bytes_written = 0;
-        dstd::String sequential_content;
+        auto seq_reader = fx.open_reader();
 
-        std::size_t offset = 0;
-        while (offset < test_size &&
-               (bytes_written = dftu_utils_test::ok(seq_reader->read_line_bytes(
-                    offset, test_size, buffer.data(), buffer.size()))) > 0) {
-            sequential_content.append(buffer.data(), bytes_written);
-            offset += bytes_written;
-        }
+        dstd::String sequential_content = reader_fixture::read_line_bytes_range(
+            *seq_reader, 0, test_size, buffer_size);
 
         REQUIRE(validate_json_lines(sequential_content));
         std::size_t sequential_lines = count_json_lines(sequential_content);
@@ -903,9 +745,7 @@ TEST_CASE("Robustness - JSON validation and consistency") {
                                                  4 * 1024 * 1024};
 
         for (std::size_t chunk_size : chunk_sizes) {
-            auto chunked_reader = dftu_utils_test::ok(
-                ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-            REQUIRE(chunked_reader != nullptr);
+            auto chunked_reader = fx.open_reader();
             std::size_t chunked_total_lines = 0;
             std::size_t current_pos = 0;
             dstd::String chunked_last_line;
@@ -914,18 +754,9 @@ TEST_CASE("Robustness - JSON validation and consistency") {
                 std::size_t end_pos =
                     std::min(current_pos + chunk_size, test_size);
 
-                bytes_written = 0;
-                dstd::String chunk_content;
-
-                std::size_t chunk_offset = current_pos;
-                while (chunk_offset < end_pos &&
-                       (bytes_written =
-                            dftu_utils_test::ok(chunked_reader->read_line_bytes(
-                                chunk_offset, end_pos, buffer.data(),
-                                buffer.size()))) > 0) {
-                    chunk_content.append(buffer.data(), bytes_written);
-                    chunk_offset += bytes_written;
-                }
+                dstd::String chunk_content =
+                    reader_fixture::read_line_bytes_range(
+                        *chunked_reader, current_pos, end_pos, buffer_size);
 
                 REQUIRE(validate_json_lines(chunk_content));
 
@@ -978,28 +809,16 @@ TEST_CASE("Robustness - JSON validation and consistency") {
 
 TEST_CASE("Robustness - Complete file reading equivalence") {
     Prepared& fx = prepared(8, 512, 4.0);
-    const dstd::String gz_file = fx.gz_file;
-    const dstd::String idx_file = fx.idx_file;
 
-    auto reader = dftu_utils_test::ok(
-        ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-    REQUIRE(reader != nullptr);
+    auto reader = fx.open_reader();
     std::size_t max_bytes = reader->max_bytes();
     const std::size_t buffer_size = 4 * 1024 * 1024;
 
     SUBCASE("Single read (0, max_bytes) vs stride reading entire file") {
         // Read entire file as single operation
-        dstd::Vector<char> buffer(buffer_size);
-        std::size_t bytes_written = 0;
-        dstd::String complete_content;
 
-        std::size_t offset = 0;
-        while (offset < max_bytes &&
-               (bytes_written = dftu_utils_test::ok(reader->read_line_bytes(
-                    offset, max_bytes, buffer.data(), buffer.size()))) > 0) {
-            complete_content.append(buffer.data(), bytes_written);
-            offset += bytes_written;
-        }
+        dstd::String complete_content = reader_fixture::read_line_bytes_range(
+            *reader, 0, max_bytes, buffer_size);
 
         // Validate single read
         REQUIRE(validate_json_lines(complete_content));
@@ -1007,9 +826,7 @@ TEST_CASE("Robustness - Complete file reading equivalence") {
         dstd::String complete_last_line = get_last_json_line(complete_content);
 
         // Read same file using stride (chunked) approach covering entire file
-        auto stride_reader = dftu_utils_test::ok(
-            ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-        REQUIRE(stride_reader != nullptr);
+        auto stride_reader = fx.open_reader();
         dstd::Vector<std::size_t> chunk_sizes = {
             512 * 1024, 1024 * 1024, 2 * 1024 * 1024, 4 * 1024 * 1024};
 
@@ -1023,18 +840,9 @@ TEST_CASE("Robustness - Complete file reading equivalence") {
                 std::size_t end_pos =
                     std::min(current_pos + chunk_size, max_bytes);
 
-                bytes_written = 0;
-                dstd::String chunk_content;
-
-                std::size_t chunk_offset = current_pos;
-                while (chunk_offset < end_pos &&
-                       (bytes_written =
-                            dftu_utils_test::ok(stride_reader->read_line_bytes(
-                                chunk_offset, end_pos, buffer.data(),
-                                buffer.size()))) > 0) {
-                    chunk_content.append(buffer.data(), bytes_written);
-                    chunk_offset += bytes_written;
-                }
+                dstd::String chunk_content =
+                    reader_fixture::read_line_bytes_range(
+                        *stride_reader, current_pos, end_pos, buffer_size);
 
                 // Validate each chunk
                 REQUIRE(validate_json_lines(chunk_content));
@@ -1085,30 +893,17 @@ TEST_CASE("Robustness - Complete file reading equivalence") {
         dstd::Vector<std::size_t> total_line_counts;
 
         for (std::size_t stride_size : stride_sizes) {
-            auto test_reader = dftu_utils_test::ok(
-                ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-            REQUIRE(test_reader != nullptr);
+            auto test_reader = fx.open_reader();
             std::size_t total_lines = 0;
             std::size_t current_pos = 0;
             dstd::String last_line;
 
-            dstd::Vector<char> buffer(buffer_size);
             while (current_pos < max_bytes) {
                 std::size_t end_pos =
                     std::min(current_pos + stride_size, max_bytes);
 
-                std::size_t bytes_written = 0;
-                dstd::String content;
-
-                std::size_t offset = current_pos;
-                while (offset < end_pos &&
-                       (bytes_written =
-                            dftu_utils_test::ok(test_reader->read_line_bytes(
-                                offset, end_pos, buffer.data(),
-                                buffer.size()))) > 0) {
-                    content.append(buffer.data(), bytes_written);
-                    offset += bytes_written;
-                }
+                dstd::String content = reader_fixture::read_line_bytes_range(
+                    *test_reader, current_pos, end_pos, buffer_size);
 
                 REQUIRE(validate_json_lines(content));
                 total_lines += count_json_lines(content);
@@ -1151,9 +946,7 @@ TEST_CASE("Robustness - Memory and performance stress") {
                                                   65536};
 
         for (std::size_t buf_size : buffer_sizes) {
-            auto reader = dftu_utils_test::ok(
-                ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-            REQUIRE(reader != nullptr);
+            auto reader = fx.open_reader();
             std::size_t max_bytes = reader->max_bytes();
 
             dstd::Vector<char> buffer(buf_size);
@@ -1234,27 +1027,14 @@ TEST_CASE("Robustness - Memory and performance stress") {
         std::atomic<std::size_t> total_lines(0);
 
         for (std::size_t i = 0; i < thread_count; ++i) {
-            threads.emplace_back([&gz_file, &idx_file, &total_lines]() {
-                auto thread_reader = dftu_utils_test::ok(
-                    ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-                REQUIRE(thread_reader != nullptr);
+            threads.emplace_back([&fx, &total_lines]() {
+                auto thread_reader = fx.open_reader();
                 std::size_t max_bytes = thread_reader->max_bytes();
 
                 const std::size_t buffer_size = 4 * 1024 * 1024;
-                dstd::Vector<char> buffer(buffer_size);
 
-                std::size_t bytes_written = 0;
-                dstd::String content;
-
-                std::size_t offset = 0;
-                while (offset < max_bytes &&
-                       (bytes_written =
-                            dftu_utils_test::ok(thread_reader->read_line_bytes(
-                                offset, max_bytes, buffer.data(),
-                                buffer.size()))) > 0) {
-                    content.append(buffer.data(), bytes_written);
-                    offset += bytes_written;
-                }
+                dstd::String content = reader_fixture::read_line_bytes_range(
+                    *thread_reader, 0, max_bytes, buffer_size);
 
                 // Validate JSON completeness
                 if (validate_json_lines(content)) {
@@ -1279,28 +1059,14 @@ TEST_CASE("Robustness - Memory and performance stress") {
         dstd::Vector<dstd::Future<std::size_t>> futures;
 
         for (std::size_t i = 0; i < future_count; ++i) {
-            futures.push_back(std::async(std::launch::async, [&gz_file,
-                                                              &idx_file]() {
-                auto async_reader = dftu_utils_test::ok(
-                    ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-                REQUIRE(async_reader != nullptr);
+            futures.push_back(std::async(std::launch::async, [&fx]() {
+                auto async_reader = fx.open_reader();
                 std::size_t max_bytes = async_reader->max_bytes();
 
                 const std::size_t buffer_size = 4 * 1024 * 1024;
-                dstd::Vector<char> buffer(buffer_size);
 
-                std::size_t bytes_written = 0;
-                dstd::String content;
-
-                std::size_t offset = 0;
-                while (offset < max_bytes &&
-                       (bytes_written =
-                            dftu_utils_test::ok(async_reader->read_line_bytes(
-                                offset, max_bytes, buffer.data(),
-                                buffer.size()))) > 0) {
-                    content.append(buffer.data(), bytes_written);
-                    offset += bytes_written;
-                }
+                dstd::String content = reader_fixture::read_line_bytes_range(
+                    *async_reader, 0, max_bytes, buffer_size);
 
                 // Validate JSON completeness
                 if (validate_json_lines(content)) {
@@ -1348,9 +1114,7 @@ TEST_CASE("Robustness - Line-based reading stress tests") {
         return;
     }
 
-    auto reader = dftu_utils_test::ok(
-        ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-    REQUIRE(reader != nullptr);
+    auto reader = fx.open_reader();
 
     SUBCASE("Random line range reading consistency") {
         printf("Starting Random line range reading consistency test\n");
@@ -1384,10 +1148,7 @@ TEST_CASE("Robustness - Line-based reading stress tests") {
                     reader->read_lines(start_line, end_line));
 
                 // Count actual lines returned
-                std::size_t line_count = 0;
-                for (char c : result) {
-                    if (c == '\n') line_count++;
-                }
+                std::size_t line_count = stream_helpers::newline_count(result);
 
                 // Should have correct number of lines
                 CHECK(line_count == range_size);
@@ -1452,10 +1213,8 @@ TEST_CASE("Robustness - Line-based reading stress tests") {
                         reader->read_lines(range.first, range.second));
 
                     // Count lines
-                    std::size_t line_count = 0;
-                    for (char c : result) {
-                        if (c == '\n') line_count++;
-                    }
+                    std::size_t line_count =
+                        stream_helpers::newline_count(result);
 
                     std::size_t expected_lines = range.second - range.first + 1;
                     CHECK(line_count == expected_lines);
@@ -1516,10 +1275,8 @@ TEST_CASE("Robustness - Line-based reading stress tests") {
                         reader->read_lines(line_num, line_num));
 
                     // Should have exactly one line
-                    std::size_t line_count = 0;
-                    for (char c : result) {
-                        if (c == '\n') line_count++;
-                    }
+                    std::size_t line_count =
+                        stream_helpers::newline_count(result);
                     CHECK(line_count == 1);
 
                     // Should contain expected line number
@@ -1571,10 +1328,8 @@ TEST_CASE("Robustness - Line-based reading stress tests") {
             if (total_lines >= 5) {
                 dstd::String first_few =
                     dftu_utils_test::ok(reader->read_lines(1, 5));
-                std::size_t line_count = 0;
-                for (char c : first_few) {
-                    if (c == '\n') line_count++;
-                }
+                std::size_t line_count =
+                    stream_helpers::newline_count(first_few);
                 CHECK(line_count == 5);
             }
 
@@ -1583,10 +1338,8 @@ TEST_CASE("Robustness - Line-based reading stress tests") {
                 std::size_t start = total_lines - 4;
                 dstd::String last_few =
                     dftu_utils_test::ok(reader->read_lines(start, total_lines));
-                std::size_t line_count = 0;
-                for (char c : last_few) {
-                    if (c == '\n') line_count++;
-                }
+                std::size_t line_count =
+                    stream_helpers::newline_count(last_few);
                 CHECK(line_count == 5);
             }
         }
@@ -1695,11 +1448,9 @@ TEST_CASE("Robustness - Line reading consistency across multiple readers") {
         std::atomic<std::size_t> failed_reads(0);
 
         for (std::size_t i = 0; i < thread_count; ++i) {
-            threads.emplace_back([&gz_file, &idx_file, &total_lines,
-                                  &successful_reads, &failed_reads, i]() {
-                auto thread_reader = dftu_utils_test::ok(
-                    ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-                REQUIRE(thread_reader != nullptr);
+            threads.emplace_back([&fx, &total_lines, &successful_reads,
+                                  &failed_reads, i]() {
+                auto thread_reader = fx.open_reader();
 
                 // Each thread reads different ranges - smaller ranges for JSON
                 // data
@@ -1715,10 +1466,8 @@ TEST_CASE("Robustness - Line reading consistency across multiple readers") {
                                 thread_start, thread_end));
 
                         // Validate result
-                        std::size_t line_count = 0;
-                        for (char c : result) {
-                            if (c == '\n') line_count++;
-                        }
+                        std::size_t line_count =
+                            stream_helpers::newline_count(result);
 
                         if (line_count == (thread_end - thread_start + 1)) {
                             successful_reads++;
@@ -1750,9 +1499,7 @@ TEST_CASE("Robustness - Line reading consistency across multiple readers") {
 
     SUBCASE("Sequential vs random access pattern comparison") {
         // Create reader for sequential testing
-        auto reader = dftu_utils_test::ok(
-            ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-        REQUIRE(reader != nullptr);
+        auto reader = fx.open_reader();
         REQUIRE(reader->is_valid());
 
         // Sequential reading
@@ -1784,9 +1531,7 @@ TEST_CASE("Robustness - Line reading consistency across multiple readers") {
         std::mt19937 gen(rd());
         std::shuffle(indices.begin(), indices.end(), gen);
 
-        auto random_reader = dftu_utils_test::ok(
-            ReaderFactory::create(gz_file, idx_file, mb_to_b(1.0)));
-        REQUIRE(random_reader != nullptr);
+        auto random_reader = fx.open_reader();
         for (std::size_t idx : indices) {
             std::size_t start = (idx * chunk_size) + 1;
             std::size_t end = std::min(start + chunk_size - 1, total_lines);

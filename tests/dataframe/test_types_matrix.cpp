@@ -15,6 +15,7 @@
 // have an entry for every TypeId is_audited() marks true, and is_audited() has
 // no default case, so a newly added TypeId cannot slip through unclassified.
 #include <dataframe/builders_types.h>
+#include <dataframe/type_matrix_rows.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dstd/string.h>
@@ -26,14 +27,6 @@ using namespace dftracer::utils::dataframe;
 using namespace dftracer::utils::dataframe::test_types;
 
 namespace {
-
-/// What an op does with a column of this type. Computes: a real answer, which
-/// the case below asserts by value. Refuses: a named refusal, surfaced as an
-/// invalid Series, a sentinel scalar, or a thrown std::invalid_argument.
-enum class Support {
-    Computes,
-    Refuses,
-};
 
 enum Op {
     OpOrder,       // sort / argsort / is_sorted
@@ -65,75 +58,6 @@ struct TypeRow {
     double expect_max;
     double expect_sum;
 };
-
-Series build_float16() {
-    return make_float16(
-        dftu_utils_test::span_of<float>({3.0f, 1.0f, 2.0f, 1.0f}));
-}
-Series build_decimal128() {
-    return make_decimal128(
-        dftu_utils_test::span_of<std::int64_t>({300, 100, 200, 100}));
-}
-Series build_decimal256() {
-    return make_decimal256(
-        dftu_utils_test::span_of<std::int64_t>({300, 100, 200, 100}));
-}
-Series build_fixed_size_binary() {
-    return make_fixed_size_binary(dftu_utils_test::span_of<dstd::String>(
-                                      {"cccc", "aaaa", "bbbb", "aaaa"}),
-                                  4);
-}
-Series build_large_string() { return make_large_utf8({"c", "a", "b", "a"}); }
-Series build_large_binary() { return make_large_binary({"c", "a", "b", "a"}); }
-Series build_large_list() {
-    return make_large_list_i64(
-        dftu_utils_test::span_of<dstd::Vector<std::int64_t>>(
-            {{3}, {1}, {2}, {1}}));
-}
-Series build_fixed_size_list() {
-    return make_fixed_size_list_i64(
-        dftu_utils_test::span_of<dstd::Vector<std::int64_t>>(
-            {{3, 3}, {1, 1}, {2, 2}, {1, 1}}));
-}
-Series build_map() {
-    return make_map_string_i64(
-        dftu_utils_test::span_of<
-            dstd::Vector<dstd::Pair<dstd::String, std::int64_t>>>(
-            {{{"c", 3}}, {{"a", 1}}, {{"b", 2}}, {{"a", 1}}}));
-}
-
-Series needle_float16() {
-    return make_float16(dftu_utils_test::span_of<float>({1.0f}));
-}
-Series needle_decimal128() {
-    return make_decimal128(dftu_utils_test::span_of<std::int64_t>({100}));
-}
-Series needle_decimal256() {
-    return make_decimal256(dftu_utils_test::span_of<std::int64_t>({100}));
-}
-Series needle_fixed_size_binary() {
-    return make_fixed_size_binary(
-        dftu_utils_test::span_of<dstd::String>({"aaaa"}), 4);
-}
-Series needle_large_string() { return make_large_utf8({"a"}); }
-Series needle_large_binary() { return make_large_binary({"a"}); }
-Series needle_large_list() {
-    return make_large_list_i64(
-        dftu_utils_test::span_of<dstd::Vector<std::int64_t>>({{1}}));
-}
-Series needle_fixed_size_list() {
-    return make_fixed_size_list_i64(
-        dftu_utils_test::span_of<dstd::Vector<std::int64_t>>({{1, 1}}));
-}
-Series needle_map() {
-    return make_map_string_i64(
-        dftu_utils_test::span_of<
-            dstd::Vector<dstd::Pair<dstd::String, std::int64_t>>>(
-            {{{"a", 1}}}));
-}
-
-constexpr Support C = Support::Computes;
-constexpr Support R = Support::Refuses;
 
 const TypeRow TYPE_ROWS[] = {
     // id, build, needle, {order, reduce, distinct, is_in, gby_abi, gby_agg,
@@ -212,44 +136,6 @@ const TypeRow TYPE_ROWS[] = {
 /// The plain scalar and 32-bit-offset types are covered by test_series and
 /// test_methods, and the temporal family by test_types_compute. No
 /// default case, so adding a TypeId forces a decision here.
-constexpr bool is_audited(TypeId t) {
-    switch (t) {
-        case TypeId::Float16:
-        case TypeId::Decimal128:
-        case TypeId::Decimal256:
-        case TypeId::FixedSizeBinary:
-        case TypeId::LargeString:
-        case TypeId::LargeBinary:
-        case TypeId::LargeList:
-        case TypeId::FixedSizeList:
-        case TypeId::Map:
-            return true;
-        case TypeId::Unknown:
-        case TypeId::Bool:
-        case TypeId::Int8:
-        case TypeId::Int16:
-        case TypeId::Int32:
-        case TypeId::Int64:
-        case TypeId::Uint8:
-        case TypeId::Uint16:
-        case TypeId::Uint32:
-        case TypeId::Uint64:
-        case TypeId::Float32:
-        case TypeId::Float64:
-        case TypeId::String:
-        case TypeId::Binary:
-        case TypeId::List:
-        case TypeId::Struct:
-        case TypeId::Date32:
-        case TypeId::Date64:
-        case TypeId::Time32:
-        case TypeId::Time64:
-        case TypeId::Timestamp:
-        case TypeId::Duration:
-            return false;
-    }
-    return false;
-}
 
 bool mask_bit(const Series& mask, std::int64_t i) {
     const std::uint8_t* bits = mask.data<std::uint8_t>();
@@ -275,16 +161,7 @@ DataFrame keyed_frame(const Series& keys) {
 
 TEST_SUITE("dataframe_types_matrix") {
     TEST_CASE("every audited TypeId has a matrix row") {
-        for (std::int32_t code = 0;
-             code <= static_cast<std::int32_t>(TypeId::Map); ++code) {
-            const TypeId t = static_cast<TypeId>(code);
-            if (!is_audited(t)) continue;
-            bool found = false;
-            for (const TypeRow& row : TYPE_ROWS)
-                if (row.id == t) found = true;
-            INFO("no TYPE_ROWS entry for ", type_name(t));
-            CHECK(found);
-        }
+        check_every_audited_type_has_row(TYPE_ROWS);
     }
 
     TEST_CASE("sort, argsort and is_sorted") {
@@ -641,6 +518,19 @@ TEST_SUITE("dataframe_types_matrix") {
             // No kernel has a lane type for any of these, so fill_null
             // refuses rather than returning the column untouched.
             CHECK_FALSE(s.fillna(i64(0)).valid());
+        }
+    }
+
+    TEST_CASE("is_temporal_type holds for the six temporal types only") {
+        const TypeId temporal[] = {TypeId::Date32,    TypeId::Date64,
+                                   TypeId::Time32,    TypeId::Time64,
+                                   TypeId::Timestamp, TypeId::Duration};
+        for (int i = 0; i <= static_cast<int>(TypeId::Map); ++i) {
+            const TypeId t = static_cast<TypeId>(i);
+            bool want = false;
+            for (TypeId x : temporal) want = want || x == t;
+            CAPTURE(i);
+            CHECK(is_temporal_type(t) == want);
         }
     }
 }

@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/memory/heap_page.h>
 #include <doctest/doctest.h>
+#include <memory/block_mailbox.h>
 #include <pthread.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -20,18 +21,14 @@
 
 using namespace dftracer::utils::memory;
 using namespace dftracer::utils::memory::detail;
+using memory_test::Block;
+using Mailbox = memory_test::Mailbox<std::deque<Block>>;
 
 namespace {
 
 constexpr std::size_t KIB = 1024;
 constexpr std::size_t MIB = 1024 * KIB;
 constexpr std::size_t SAMPLE = 4 * KIB;
-
-struct Block {
-    void* p;
-    std::size_t size;
-    unsigned char tag;
-};
 
 void fill(const Block& b) {
     auto* c = static_cast<unsigned char*>(b.p);
@@ -71,25 +68,6 @@ Block make_block(std::mt19937_64& rng) {
     fill(b);
     return b;
 }
-
-class Mailbox {
-   public:
-    void push(const Block& b) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        queue_.push_back(b);
-    }
-    bool pop(Block& out) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (queue_.empty()) return false;
-        out = queue_.front();
-        queue_.pop_front();
-        return true;
-    }
-
-   private:
-    std::mutex mutex_;
-    std::deque<Block> queue_;
-};
 
 class Gate {
    public:

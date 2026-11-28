@@ -88,21 +88,7 @@ constexpr int EVENTS = 64;
 
 ViewFile make_trace(dftu_utils_test::TestEnvironment& env,
                     dstd::CStringView tag) {
-    const dstd::String dir = env.dir() + "/" + tag.c_str();
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    const dstd::String pfw = dir + "/trace.pfw";
-    dstd::String ofs;
-    for (int i = 0; i < EVENTS; ++i)
-        dstd::fmt_append<
-            "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,"
-            "\"tid\":1,\"ts\":{},\"dur\":{}{}\n">(ofs, (1000 + i * 100),
-                                                  (10 + i), R"(,"args":{}})");
-    dstd::fs::write_file(dstd::PathView(pfw), ofs).discard();
-    const dstd::String gz = pfw + ".gz";
-    dftu_utils_test::compress_file_to_gzip(pfw, gz);
-    dstd::fs::remove(pfw).discard();
-
-    return test_plugin_common::index_trace(gz);
+    return test_plugin_common::indexed_events(env, tag, EVENTS);
 }
 
 }  // namespace
@@ -126,12 +112,8 @@ TEST_CASE("an op registered by the factory is live before the scan") {
     plugins::host::PluginRun run =
         test_plugin_common::run_set(*set, view, "factory-host");
 
-    auto it = run.results.results().find("doubled_rows");
-    REQUIRE(it != run.results.results().end());
-    const auto& bytes = std::get<dstd::Vector<std::byte>>(it->second);
-    REQUIRE(bytes.size() == sizeof(std::int64_t));
-    std::int64_t total = 0;
-    std::memcpy(&total, bytes.data(), sizeof(total));
+    const auto total =
+        test_plugin_common::result_pod<std::int64_t>(run, "doubled_rows");
     CHECK(total == 2 * EVENTS);
 }
 
@@ -187,23 +169,13 @@ TEST_CASE("the scan-time host refuses to register an op") {
     auto set = plugins::host::Plugins::builder()
                    .add(SCAN_REGISTERS_OP_PLUGIN_PATH)
                    .build();
-    INFO((set.has_value() ? dstd::String{}
-                          : dstd::String(set.error().message())));
-    REQUIRE(set.has_value());
-
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    View view = View::from_files({make_trace(env, "scanreg")});
-    plugins::host::PluginRun run =
-        test_plugin_common::run_set(*set, view, "factory-host");
+    plugins::host::PluginRun run = test_plugin_common::require_run(
+        set, [](auto& env) { return make_trace(env, "scanreg"); },
+        "factory-host");
 
     // The plugin records whether register_op said no from on_batch.
-    auto it = run.results.results().find("scan_register_refused");
-    REQUIRE(it != run.results.results().end());
-    const auto& bytes = std::get<dstd::Vector<std::byte>>(it->second);
-    REQUIRE(bytes.size() == sizeof(std::int64_t));
-    std::int64_t refused = 0;
-    std::memcpy(&refused, bytes.data(), sizeof(refused));
+    const auto refused = test_plugin_common::result_pod<std::int64_t>(
+        run, "scan_register_refused");
     CHECK(refused == 1);
 
     // And nothing reached the registry, so no dangling entry survives the set.

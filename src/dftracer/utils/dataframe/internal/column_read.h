@@ -47,20 +47,13 @@ inline auto at_chunk(const Series& c, std::int64_t i, F&& f) {
     return r;
 }
 
-/// Cell `i` widened to int64 (Bool -> 0/1). Dispatches on physical_type(),
-/// so Date32/Time32 read as Int32 and Date64/Time64/Timestamp/Duration read
-/// as Int64: their exact on-disk value, not a lossy conversion. 0 for a
-/// column with no integer physical layout.
-inline std::int64_t read_i64(const Series& c, std::int64_t i) {
-    if (c.handle()->is_chunked())
-        return at_chunk(c, i, [](const Series& k, std::int64_t j) {
-            return read_i64(k, j);
-        });
-    switch (physical_type(c.type())) {
-        case TypeId::Bool: {
-            const std::uint8_t* b = c.data<std::uint8_t>();
-            return bit_at(b, i);
-        }
+/// Cell `i` of the flat Bool or signed integer column `c`, whose physical type
+/// is `t`, widened to int64 (Bool -> 0/1). 0 for any other type.
+inline std::int64_t read_signed_flat(const Series& c, TypeId t,
+                                     std::int64_t i) {
+    switch (t) {
+        case TypeId::Bool:
+            return bit_at(c.data<std::uint8_t>(), i);
         case TypeId::Int8:
             return c.data<std::int8_t>()[i];
         case TypeId::Int16:
@@ -72,6 +65,18 @@ inline std::int64_t read_i64(const Series& c, std::int64_t i) {
         default:
             return 0;
     }
+}
+
+/// Cell `i` widened to int64 (Bool -> 0/1). Dispatches on physical_type(),
+/// so Date32/Time32 read as Int32 and Date64/Time64/Timestamp/Duration read
+/// as Int64: their exact on-disk value, not a lossy conversion. 0 for a
+/// column with no integer physical layout.
+inline std::int64_t read_i64(const Series& c, std::int64_t i) {
+    if (c.handle()->is_chunked())
+        return at_chunk(c, i, [](const Series& k, std::int64_t j) {
+            return read_i64(k, j);
+        });
+    return read_signed_flat(c, physical_type(c.type()), i);
 }
 
 /// Cell `i` widened to uint64: unsigned columns keep their value; signed/Bool

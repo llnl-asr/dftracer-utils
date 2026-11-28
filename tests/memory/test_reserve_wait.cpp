@@ -57,6 +57,41 @@ struct Waiter {
 
 Pool& root() { return Manager::get().root(); }
 
+/// A budget of 64 MiB of which a child "h" of the root holds @p taken bytes,
+/// and a child "a" to wait in.
+struct Crowded {
+    explicit Crowded(std::size_t taken) : held(PoolAccess::reserve(*h, taken)) {
+        REQUIRE(held);
+    }
+
+    Budget budget{64 * MIB};
+    PoolHandle h = root().child("h");
+    PoolHandle a = root().child("a");
+    Reservation held;
+};
+
+/// A budget of 64 MiB that the children "h1" and "h2" of the root hold half
+/// each, and a log with room for the grants.
+struct Halves {
+    Halves() {
+        REQUIRE(r1);
+        REQUIRE(r2);
+        log.reserve(8);
+    }
+
+    Budget budget{64 * MIB};
+    PoolHandle h1 = root().child("h1");
+    PoolHandle h2 = root().child("h2");
+    Reservation r1 = PoolAccess::reserve(*h1, 32 * MIB);
+    Reservation r2 = PoolAccess::reserve(*h2, 32 * MIB);
+    std::vector<int> log;
+};
+
+void push_both(Waiter& first, Waiter& second) {
+    CHECK(first.node->push() == Status::Pending);
+    CHECK(second.node->push() == Status::Pending);
+}
+
 }  // namespace
 
 TEST_CASE("a waiter with room grants itself and is not resumed") {
@@ -93,21 +128,12 @@ TEST_CASE("a request larger than the budget or a limit fails at once") {
 }
 
 TEST_CASE("waiters are granted first in, first out") {
-    Budget budget(64 * MIB);
-    PoolHandle holds = root().child("holds");
+    Halves halves;
+    auto& [budget, h1, h2, r1, r2, log] = halves;
     PoolHandle wait = root().child("wait");
-    Reservation r1 = PoolAccess::reserve(*holds, 32 * MIB);
-    PoolHandle holds2 = root().child("holds2");
-    Reservation r2 = PoolAccess::reserve(*holds2, 32 * MIB);
-    REQUIRE(r1);
-    REQUIRE(r2);
-
-    std::vector<int> log;
-    log.reserve(8);
     Waiter w1(*wait, 32 * MIB, 1, &log);
     Waiter w2(*wait, 32 * MIB, 2, &log);
-    CHECK(w1.node->push() == Status::Pending);
-    CHECK(w2.node->push() == Status::Pending);
+    push_both(w1, w2);
 
     r1.release();
     CHECK(log == std::vector<int>{1});
@@ -144,11 +170,8 @@ void push_inside(void* context) noexcept {
 }  // namespace
 
 TEST_CASE("pushes that land while a grant runs are granted by arrival") {
-    Budget budget(64 * MIB);
-    PoolHandle h = root().child("h");
-    PoolHandle a = root().child("a");
-    Reservation held = PoolAccess::reserve(*h, 64 * MIB);
-    REQUIRE(held);
+    Crowded crowded(64 * MIB);
+    auto& [budget, h, a, held] = crowded;
 
     std::vector<int> log;
     log.reserve(8);
@@ -172,22 +195,13 @@ TEST_CASE("pushes that land while a grant runs are granted by arrival") {
 }
 
 TEST_CASE("the grant stops at the first waiter that does not fit") {
-    Budget budget(64 * MIB);
-    PoolHandle h1 = root().child("h1");
-    PoolHandle h2 = root().child("h2");
+    Halves halves;
+    auto& [budget, h1, h2, r1, r2, log] = halves;
     PoolHandle big = root().child("big");
     PoolHandle small = root().child("small");
-    Reservation r1 = PoolAccess::reserve(*h1, 32 * MIB);
-    Reservation r2 = PoolAccess::reserve(*h2, 32 * MIB);
-    REQUIRE(r1);
-    REQUIRE(r2);
-
-    std::vector<int> log;
-    log.reserve(8);
     Waiter w1(*big, 48 * MIB, 1, &log);
     Waiter w2(*small, 8 * MIB, 2, &log);
-    CHECK(w1.node->push() == Status::Pending);
-    CHECK(w2.node->push() == Status::Pending);
+    push_both(w1, w2);
 
     r1.release();
     CHECK(log.empty());
@@ -220,11 +234,8 @@ TEST_CASE("a limit on the waiter's pool is checked at grant") {
 }
 
 TEST_CASE("a cancel before the grant leaves no bytes and no resume") {
-    Budget budget(64 * MIB);
-    PoolHandle h = root().child("h");
-    PoolHandle a = root().child("a");
-    Reservation held = PoolAccess::reserve(*h, 64 * MIB);
-    REQUIRE(held);
+    Crowded crowded(64 * MIB);
+    auto& [budget, h, a, held] = crowded;
     Waiter w(*a, 16 * MIB);
     CHECK(w.node->push() == Status::Pending);
     CHECK(w.node->cancel());
@@ -238,11 +249,8 @@ TEST_CASE("a cancel before the grant leaves no bytes and no resume") {
 }
 
 TEST_CASE("a cancel at the head lets the waiters behind it through") {
-    Budget budget(64 * MIB);
-    PoolHandle h = root().child("h");
-    PoolHandle a = root().child("a");
-    Reservation held = PoolAccess::reserve(*h, 32 * MIB);
-    REQUIRE(held);
+    Crowded crowded(32 * MIB);
+    auto& [budget, h, a, held] = crowded;
     Waiter head(*a, 48 * MIB);
     Waiter next(*a, 16 * MIB);
     CHECK(head.node->push() == Status::Pending);
@@ -254,11 +262,8 @@ TEST_CASE("a cancel at the head lets the waiters behind it through") {
 }
 
 TEST_CASE("a cancel after the grant fails and the waiter keeps its bytes") {
-    Budget budget(64 * MIB);
-    PoolHandle h = root().child("h");
-    PoolHandle a = root().child("a");
-    Reservation held = PoolAccess::reserve(*h, 64 * MIB);
-    REQUIRE(held);
+    Crowded crowded(64 * MIB);
+    auto& [budget, h, a, held] = crowded;
     Waiter w(*a, 16 * MIB);
     CHECK(w.node->push() == Status::Pending);
     held.release();
@@ -271,11 +276,8 @@ TEST_CASE("a cancel after the grant fails and the waiter keeps its bytes") {
 }
 
 TEST_CASE("a granted waiter dropped without take gives its bytes back") {
-    Budget budget(64 * MIB);
-    PoolHandle h = root().child("h");
-    PoolHandle a = root().child("a");
-    Reservation held = PoolAccess::reserve(*h, 64 * MIB);
-    REQUIRE(held);
+    Crowded crowded(64 * MIB);
+    auto& [budget, h, a, held] = crowded;
     {
         Waiter w(*a, 16 * MIB);
         CHECK(w.node->push() == Status::Pending);

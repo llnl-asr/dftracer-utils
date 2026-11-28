@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_UDAF_REGISTRY_H
 
 #include <dftracer/utils/dataframe/c_api_udaf.h>
+#include <dftracer/utils/dataframe/function_registry.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/result.h>
@@ -17,69 +18,40 @@ namespace dftracer::utils::dataframe {
 /// A registered user-defined aggregate: an immutable record that every binding
 /// and state table of it shares, so the library behind its callbacks stays
 /// loaded until the last of them is gone, as for @ref UdfRecord.
-class UdafRecord {
+class UdafRecord : public FunctionRecord<dftu_udaf_desc> {
    public:
-    UdafRecord(const dftu_udaf_desc& desc, void* self,
-               dstd::SharedPtr<const void> keep_alive);
-    UdafRecord(const UdafRecord&) = delete;
-    UdafRecord& operator=(const UdafRecord&) = delete;
+    using FunctionRecord::FunctionRecord;
 
-    dstd::StringView name() const noexcept { return name_; }
-    const dftu_udaf_desc& desc() const noexcept { return desc_; }
-    void* self() const noexcept { return self_; }
     bool is_pod() const noexcept {
-        return (desc_.flags & DFTU_AGG_STATE_POD) != 0;
+        return (desc().flags & DFTU_AGG_STATE_POD) != 0;
     }
     bool is_null_aware() const noexcept {
-        return (desc_.flags & DFTU_AGG_NULL_AWARE) != 0;
+        return (desc().flags & DFTU_AGG_NULL_AWARE) != 0;
     }
     bool can_slide() const noexcept {
-        return (desc_.flags & DFTU_AGG_HAS_RETRACT) != 0 && desc_.retract &&
-               desc_.value;
+        return (desc().flags & DFTU_AGG_HAS_RETRACT) != 0 && desc().retract &&
+               desc().value;
     }
     bool is_parallel_safe() const noexcept {
-        return (desc_.flags & DFTU_AGG_PARALLEL_SAFE) != 0;
+        return (desc().flags & DFTU_AGG_PARALLEL_SAFE) != 0;
     }
-
-   private:
-    dftu_udaf_desc desc_;
-    dstd::String name_;
-    void* self_;
-    dstd::SharedPtr<const void> keep_alive_;
 };
 
 /// A UDAF bound to the argument types of one call site: the `bound` of its
 /// bind and the result type bind chose. Move-only; free_bound runs when it is
 /// destroyed, so it must outlive every state made for it.
-class UdafBinding {
+class UdafBinding : public FunctionBinding<UdafRecord> {
    public:
-    UdafBinding(UdafBinding&& other) noexcept;
-    UdafBinding& operator=(UdafBinding&&) = delete;
-    UdafBinding(const UdafBinding&) = delete;
-    UdafBinding& operator=(const UdafBinding&) = delete;
-    ~UdafBinding();
+    UdafBinding(UdafBinding&&) noexcept = default;
 
-    const DataType& result_type() const noexcept { return result_; }
-    const UdafRecord& udaf() const noexcept { return *udaf_; }
-    void* bound() const noexcept { return bound_; }
-    std::uint32_t arg_count() const noexcept { return arg_count_; }
+    const UdafRecord& udaf() const noexcept { return record(); }
 
    private:
     friend dstd::Result<UdafBinding> bind_udaf(
         dstd::SharedPtr<const UdafRecord> udaf, dstd::Span<const DataType> args,
         dstd::Span<const dftu_scalar* const> consts);
 
-    UdafBinding(dstd::SharedPtr<const UdafRecord> udaf, void* bound,
-                DataType result, std::uint32_t arg_count) noexcept
-        : udaf_(std::move(udaf)),
-          bound_(bound),
-          result_(std::move(result)),
-          arg_count_(arg_count) {}
-
-    dstd::SharedPtr<const UdafRecord> udaf_;
-    void* bound_;
-    DataType result_;
-    std::uint32_t arg_count_;
+    using FunctionBinding::FunctionBinding;
 };
 
 /// Calls bind of `udaf` for argument types `args` (each a type a UDAF takes)

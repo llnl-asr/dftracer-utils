@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/big_endian.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -65,9 +66,8 @@ dstd::Result<dataframe::DataFrame> collect_of(dstd::Vector<ViewFile> files) {
 
 dstd::Map<dstd::String, double> counts_of(dstd::Vector<ViewFile> files) {
     const dataframe::DataFrame got = dftu_utils_test::ok(collect_of(files));
-    dstd::Map<dstd::String, double> out;
-    for (std::int64_t r = 0; r < got.num_rows(); ++r)
-        out[bstr(got, r, "name")] = bnum(got, r, "n");
+    dstd::Map<dstd::String, double> out =
+        test_view_common::number_by_key(got, "name", "n");
     return out;
 }
 
@@ -84,10 +84,7 @@ dstd::Map<dstd::String, double> plus(dstd::Map<dstd::String, double> a,
     return a;
 }
 
-void rewritten_trace_keeps_the_root_config(
-    trace::index::schemas::dft::agg::AggregationConfig config) {
-    TestEnvironment env{10};
-    REQUIRE(env.is_valid());
+dstd::Vector<dstd::String> write_two_dirs(TestEnvironment& env) {
     dstd::Vector<dstd::String> gz;
     for (int i = 0; i < 2; ++i) {
         const dstd::String dir = env.dir() + "/d" + dstd::to_string(i);
@@ -96,17 +93,29 @@ void rewritten_trace_keeps_the_root_config(
     }
     write_trace(gz[0], 100, 60, 20);
     write_trace(gz[1], 101, 40, 30);
+    return gz;
+}
+
+dstd::String index_two_dirs(dstd::Span<const dstd::String> gz,
+                            const trace::index::IndexerOptions& o) {
+    dftu_utils_test::ok(
+        dftu_utils_test::ok(
+            trace::index::Indexer::open(dftu_utils_test::dstd_paths(gz), o))
+            .build());
+    return dstd::String(determine_index_path(gz.front(), o.index_dir));
+}
+
+void rewritten_trace_keeps_the_root_config(
+    trace::index::schemas::dft::agg::AggregationConfig config) {
+    TestEnvironment env{10};
+    REQUIRE(env.is_valid());
+    const dstd::Vector<dstd::String> gz = write_two_dirs(env);
 
     trace::index::IndexerOptions o;
     o.index_dir = env.dir() + "/idx";
     o.checkpoint_size = MEMBER_BYTES;
     o.aggregation = config;
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(
-            trace::index::Indexer::open(dftu_utils_test::dstd_paths(gz), o))
-            .build());
-    const dstd::String root =
-        dstd::String(determine_index_path(gz.front(), o.index_dir));
+    const dstd::String root = index_two_dirs(gz, o);
     const dstd::Vector<ViewFile> left{{gz[0], root}};
     const dstd::Vector<ViewFile> right{{gz[1], root}};
     const dstd::Vector<ViewFile> both{{gz[0], root}, {gz[1], root}};
@@ -136,23 +145,11 @@ template <class Record>
 void unreadable_config_clears_nothing(const Record& record) {
     TestEnvironment env{10};
     REQUIRE(env.is_valid());
-    dstd::Vector<dstd::String> gz;
-    for (int i = 0; i < 2; ++i) {
-        const dstd::String dir = env.dir() + "/d" + dstd::to_string(i);
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        gz.push_back(dir + "/t.pfw.gz");
-    }
-    write_trace(gz[0], 100, 60, 20);
-    write_trace(gz[1], 101, 40, 30);
+    const dstd::Vector<dstd::String> gz = write_two_dirs(env);
     trace::index::IndexerOptions o;
     o.index_dir = env.dir() + "/idx";
     o.checkpoint_size = MEMBER_BYTES;
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(
-            trace::index::Indexer::open(dftu_utils_test::dstd_paths(gz), o))
-            .build());
-    const dstd::String root =
-        dstd::String(determine_index_path(gz.front(), o.index_dir));
+    const dstd::String root = index_two_dirs(gz, o);
     auto index = dftu_utils_test::ok(trace::index::Index::open(root));
     if constexpr (std::is_same_v<Record, dstd::String>) {
         run(trace::index::put_agg_meta(index, "config", record));

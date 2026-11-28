@@ -20,6 +20,7 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/directory_key.h>
+#include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/store/fold.h>
 #include <dftracer/utils/store/open_count.h>
 #include <dftracer/utils/store/snapshot.h>
@@ -46,6 +47,7 @@ namespace dftracer::utils::store {
 namespace {
 
 using dstd::ByteView;
+using engine::invalid_error;
 
 /// Store::pack commits a rewritten copy in batches of about this size, which
 /// bounds what it holds in memory.
@@ -55,11 +57,6 @@ constexpr std::size_t PACK_BATCH_BYTES = std::size_t{16} * 1024 * 1024;
 constexpr std::size_t FIRST_ARENA_BLOCK = 4096;
 
 const std::array<std::uint8_t, 8> COUNT_VALUE = {1, 0, 0, 0, 0, 0, 0, 0};
-
-dstd::Unexpected<dstd::Error> invalid_error() {
-    return dstd::Unexpected<dstd::Error>(
-        dstd::Error(dstd::Condition::InvalidArgument));
-}
 
 /// Counts the forks this process came through. Each store call reads it, and
 /// getpid would be one more system call for every snapshot.

@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/internal/validate.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
@@ -92,6 +93,19 @@ void write_view(std::uint8_t* view, std::int32_t size, std::int32_t index,
     std::memcpy(view + 12, &offset, sizeof(offset));
 }
 
+// A chunked column of the two Int64 chunks `a` and `b`.
+Series two_chunks(dstd::Span<const std::int64_t> a,
+                  dstd::Span<const std::int64_t> b) {
+    dstd::Vector<Series> parts;
+    parts.push_back(
+        Series::flat_i64(a.data(), static_cast<std::int64_t>(a.size())));
+    parts.push_back(
+        Series::flat_i64(b.data(), static_cast<std::int64_t>(b.size())));
+    auto joined = chunked_column(std::move(parts));
+    REQUIRE(joined.has_value());
+    return std::move(*joined);
+}
+
 }  // namespace
 
 TEST_CASE("validate: a valid column of every encoding passes") {
@@ -161,12 +175,8 @@ TEST_CASE("validate: a valid column of every encoding passes") {
     SUBCASE("chunked") {
         const std::int64_t a[] = {1, 2};
         const std::int64_t b[] = {3};
-        dstd::Vector<Series> parts;
-        parts.push_back(Series::flat_i64(a, 2));
-        parts.push_back(Series::flat_i64(b, 1));
-        auto joined = chunked_column(std::move(parts));
-        REQUIRE(joined.has_value());
-        CHECK(passes(validate(*joined)));
+        Series joined = two_chunks(a, b);
+        CHECK(passes(validate(joined)));
     }
 
     SUBCASE("struct") {
@@ -317,28 +327,20 @@ TEST_CASE("validate: a broken column names the column and the rule") {
     SUBCASE("a chunk start that disagrees with its chunk") {
         const std::int64_t a[] = {1, 2};
         const std::int64_t b[] = {3, 4};
-        dstd::Vector<Series> parts;
-        parts.push_back(Series::flat_i64(a, 2));
-        parts.push_back(Series::flat_i64(b, 2));
-        auto joined = chunked_column(std::move(parts));
-        REQUIRE(joined.has_value());
-        auto* col = joined->handle();
+        Series joined = two_chunks(a, b);
+        auto* col = joined.handle();
         auto* starts = const_cast<std::int64_t*>(
             reinterpret_cast<const std::int64_t*>(col->data.data()));
         starts[1] = 1;
-        CHECK(names(validate(*joined), "chunk 0", "its start says"));
+        CHECK(names(validate(joined), "chunk 0", "its start says"));
     }
 
     SUBCASE("chunk lengths that do not sum to the column length") {
         const std::int64_t a[] = {1, 2};
         const std::int64_t b[] = {3, 4};
-        dstd::Vector<Series> parts;
-        parts.push_back(Series::flat_i64(a, 2));
-        parts.push_back(Series::flat_i64(b, 2));
-        auto joined = chunked_column(std::move(parts));
-        REQUIRE(joined.has_value());
-        joined->handle()->length = 5;
-        CHECK(names(validate(*joined), "rows in all", "its length is 5"));
+        Series joined = two_chunks(a, b);
+        joined.handle()->length = 5;
+        CHECK(names(validate(joined), "rows in all", "its length is 5"));
     }
 
     SUBCASE("a struct field of another length") {
@@ -425,13 +427,9 @@ TEST_CASE("validate: a zero-row column needs no offset buffer") {
 TEST_CASE("validate: a chunked column with an empty chunk is refused") {
     const std::int64_t a[] = {1, 2};
     const std::int64_t b[] = {3};
-    dstd::Vector<Series> parts;
-    parts.push_back(Series::flat_i64(a, 2));
-    parts.push_back(Series::flat_i64(b, 1));
-    auto joined = chunked_column(std::move(parts));
-    REQUIRE(joined.has_value());
-    joined->handle()->nested[1].series = {};
-    CHECK(names(validate(*joined), "chunk 1", "empty"));
+    Series joined = two_chunks(a, b);
+    joined.handle()->nested[1].series = {};
+    CHECK(names(validate(joined), "chunk 1", "empty"));
 }
 
 TEST_CASE("validate: frame names and column lengths") {

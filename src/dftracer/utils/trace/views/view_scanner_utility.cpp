@@ -91,18 +91,28 @@ std::size_t record_size(dstd::StringView text) {
     return record == "[" || record == "]" ? 0 : len;
 }
 
+// What a by-path view decodes of a record. With `schema` every leaf is needed,
+// so there is no projection.
+detail::DecodeOptions by_path_options(const ViewScannerInput& input,
+                                      bool schema, detail::DecodeHints& hints) {
+    return {.capture_schema = schema,
+            .paths = schema || input.view.paths.empty() ? nullptr
+                                                        : &input.view.paths,
+            .record_schema = input.view.record_schema,
+            .path_fields = &input.view.path_fields,
+            .max_children = schema ? detail::INDEX_MAX_CHILDREN : 0,
+            .hints = &hints,
+            .skip_never_indexed = schema && input.fold_skip_never_indexed};
+}
+
 // Decode a parsed record into `ev`, with the view's decoder. A fold that
 // captures schema needs every leaf, so it gets no projection.
 void decode_into(detail::FoldEvent& ev, simdjson::dom::element root,
                  const ViewScannerInput& input, bool schema,
                  detail::DecodeHints& hints) {
-    const bool skip_never = schema && input.fold_skip_never_indexed;
     if (input.view.by_path) {
-        detail::decode_record_into(
-            ev, root, *input.fold_intern, schema,
-            schema || input.view.paths.empty() ? nullptr : &input.view.paths,
-            input.view.record_schema, &input.view.path_fields,
-            schema ? detail::INDEX_MAX_CHILDREN : 0, &hints, skip_never);
+        detail::decode_record_into(ev, root, *input.fold_intern,
+                                   by_path_options(input, schema, hints));
         return;
     }
     detail::extract_fold_event_into(ev, root, *input.fold_intern,
@@ -117,15 +127,9 @@ void decode_into(detail::FoldEvent& ev, json::Value& record,
                  detail::DecodeHints& hints,
                  dftracer::utils::dstd::InternCache* cache) {
     if (input.view.by_path) {
-        const bool by_path_schema = input.fold_capture_schema;
-        const bool skip_never = by_path_schema && input.fold_skip_never_indexed;
         detail::decode_record_into(
-            ev, record, *input.fold_intern, by_path_schema,
-            by_path_schema || input.view.paths.empty() ? nullptr
-                                                       : &input.view.paths,
-            input.view.record_schema, &input.view.path_fields,
-            by_path_schema ? detail::INDEX_MAX_CHILDREN : 0, &hints, skip_never,
-            cache);
+            ev, record, *input.fold_intern,
+            by_path_options(input, input.fold_capture_schema, hints), cache);
         return;
     }
     detail::extract_fold_event_into(ev, record, *input.fold_intern,

@@ -52,6 +52,38 @@ using View = trace::views::View;
 using ExportStats = trace::views::ExportStats;
 using Fold = trace::views::detail::Fold;
 using Query = duql::Query;
+
+// Removes each of `names` from the registry `kind`, which outlives the plugin.
+void unregister_names(Registry kind, dstd::Span<const dstd::String> names) {
+    for (const dstd::String& name : names) {
+        switch (kind) {
+            case Registry::Op:
+                ::dftu_op_unregister(name.c_str());
+                break;
+            case Registry::Udf:
+                dataframe::unregister_udf(name);
+                break;
+            case Registry::Udaf:
+                dataframe::unregister_udaf(name);
+                break;
+            case Registry::Provider:
+                ::dftu_provider_unregister(name.c_str());
+                break;
+            case Registry::Node:
+                ::dftu_node_unregister(name.c_str());
+                break;
+            case Registry::FileFormat:
+                ::dftu_format_unregister(name.c_str());
+                break;
+            case Registry::Sink:
+                dataframe::unregister_sink(name);
+                break;
+            case Registry::IndexExtension:
+                trace::index::extensions::unregister_extension(name);
+                break;
+        }
+    }
+}
 }  // namespace
 
 struct Plugins::Impl {
@@ -67,34 +99,11 @@ struct Plugins::Impl {
                               plugins */
         /* State types the factory registered; one instance per fold slice. */
         StateRegistry states;
-        /* Op names the factory registered via dftu_op_register; the op
-           registry outlives the plugin, so these must be unregistered before
-           dlclose or a later lookup strcmps a name in unmapped memory. */
-        dstd::Vector<dstd::String> registered_ops;
-        /* UDF names registered via dftu_svc_ops::register_udf; same reason as
-           the ops. */
-        dstd::Vector<dstd::String> registered_udfs;
-        /* UDAF names registered via dftu_svc_ops::register_udaf; same reason
-           as the ops. */
-        dstd::Vector<dstd::String> registered_udafs;
-        /* Provider names the factory registered via
-           dftu_svc_providers::register_provider; the provider registry
-           outlives the plugin, so these must be unregistered before dlclose or
-           a later LazyFrame::scan calls into unmapped memory. */
-        dstd::Vector<dstd::String> registered_providers;
-        /* Node names registered via dftu_svc_nodes::register_node; same
-           reason as the providers. */
-        dstd::Vector<dstd::String> registered_nodes;
-        /* File format names registered via
-           dftu_svc_file_formats::register_format; same reason as the
-           providers. */
-        dstd::Vector<dstd::String> registered_file_formats;
-        /* Sink names registered via dftu_svc_file_formats::register_sink; same
-           reason as the providers. */
-        dstd::Vector<dstd::String> registered_sinks;
-        /* Index extension names registered via
-           dftu_svc_index::register_extension; same reason as the providers. */
-        dstd::Vector<dstd::String> registered_index_extensions;
+        /* The names the factory registered into each registry (ops, UDFs,
+           UDAFs, providers, nodes, file formats, sinks, index extensions);
+           the registries outlive the plugin, so these must be unregistered
+           before dlclose or a later lookup reads a name in unmapped memory. */
+        dstd::Vector<dstd::String> registered[REGISTRY_COUNT];
         /* The pool the plugin's blocks and reservations live in, named after
            the plugin. Closed after the plugin's destroy ran, which releases
            and reports any reservation the plugin left. */
@@ -123,22 +132,9 @@ struct Plugins::Impl {
                 p.memory.reset();
                 continue;
             }
-            for (const dstd::String& name : p.registered_ops)
-                ::dftu_op_unregister(name.c_str());
-            for (const dstd::String& name : p.registered_udfs)
-                dataframe::unregister_udf(name);
-            for (const dstd::String& name : p.registered_udafs)
-                dataframe::unregister_udaf(name);
-            for (const dstd::String& name : p.registered_providers)
-                ::dftu_provider_unregister(name.c_str());
-            for (const dstd::String& name : p.registered_nodes)
-                ::dftu_node_unregister(name.c_str());
-            for (const dstd::String& name : p.registered_file_formats)
-                ::dftu_format_unregister(name.c_str());
-            for (const dstd::String& name : p.registered_sinks)
-                dataframe::unregister_sink(name);
-            for (const dstd::String& name : p.registered_index_extensions)
-                trace::index::extensions::unregister_extension(name);
+            for (std::size_t kind = 0; kind < REGISTRY_COUNT; ++kind)
+                unregister_names(static_cast<Registry>(kind),
+                                 p.registered[kind]);
             p.library.reset();
             p.memory.reset();
         }
@@ -351,9 +347,7 @@ dstd::Result<Plugins::Impl::Loaded> load_plugin(dstd::CStringView path,
                                 DFTRACER_UTILS_PLUGIN_INFO_SYMBOL);
     }
     const dftu_plugin_info* info = info_fn();
-    if (!info || !plugin_struct_size_ok(
-                     PluginStruct::PluginInfo, info->struct_size,
-                     static_cast<std::uint32_t>(sizeof(dftu_plugin_info)))) {
+    if (!info || !plugin_struct_fits(PluginStruct::PluginInfo, info)) {
         return common::make_error<
             "plugin '{}' has no valid dftu_plugin_info (NULL or struct_size "
             "outside [{}, {}])">(
@@ -398,28 +392,15 @@ dstd::Result<Plugins::Impl::Loaded> load_plugin(dstd::CStringView path,
         factory(factory_ctx.get(), build_host.host(), config, &plugin);
 
     // A rejected load never reaches Loaded, so nothing will later walk
-    // registered_ops()/registered_providers() and unregister them: a factory
+    // registered() and unregister them: a factory
     // can register either before hitting any of the failures below, so undo
     // that registration here too or it dangles the instant dlclose unmaps the
     // plugin's fn/name.
     auto unregister_all = [&build_host]() {
-        for (const dstd::String& name : build_host.registered_ops())
-            ::dftu_op_unregister(name.c_str());
-        for (const dstd::String& name : build_host.registered_udfs())
-            dataframe::unregister_udf(name);
-        for (const dstd::String& name : build_host.registered_udafs())
-            dataframe::unregister_udaf(name);
-        for (const dstd::String& name : build_host.registered_providers())
-            ::dftu_provider_unregister(name.c_str());
-        for (const dstd::String& name : build_host.registered_nodes())
-            ::dftu_node_unregister(name.c_str());
-        for (const dstd::String& name : build_host.registered_file_formats())
-            ::dftu_format_unregister(name.c_str());
-        for (const dstd::String& name : build_host.registered_sinks())
-            dataframe::unregister_sink(name);
-        for (const dstd::String& name :
-             build_host.registered_index_extensions())
-            trace::index::extensions::unregister_extension(name);
+        for (std::size_t kind = 0; kind < REGISTRY_COUNT; ++kind)
+            unregister_names(
+                static_cast<Registry>(kind),
+                build_host.registered(static_cast<Registry>(kind)));
     };
 
     // A factory that reached outside the registration surface built itself on
@@ -441,9 +422,7 @@ dstd::Result<Plugins::Impl::Loaded> load_plugin(dstd::CStringView path,
             common::ErrorCode::InvalidArgument, path, why.message());
     }
 
-    if (!plugin || !plugin_struct_size_ok(
-                       PluginStruct::Plugin, plugin->struct_size,
-                       static_cast<std::uint32_t>(sizeof(dftu_plugin)))) {
+    if (!plugin || !plugin_struct_fits(PluginStruct::Plugin, plugin)) {
         const std::uint32_t got = plugin ? plugin->struct_size : 0;
         unregister_all();
         return common::make_error<
@@ -505,14 +484,14 @@ dstd::Result<Plugins::Impl::Loaded> load_plugin(dstd::CStringView path,
         plugin_name_from_path(path),
         dstd::String(path),
         build_host.take_states(),
-        build_host.take_registered_ops(),
-        build_host.take_registered_udfs(),
-        build_host.take_registered_udafs(),
-        build_host.take_registered_providers(),
-        build_host.take_registered_nodes(),
-        build_host.take_registered_file_formats(),
-        build_host.take_registered_sinks(),
-        build_host.take_registered_index_extensions(),
+        {build_host.take_registered(Registry::Op),
+         build_host.take_registered(Registry::Udf),
+         build_host.take_registered(Registry::Udaf),
+         build_host.take_registered(Registry::Provider),
+         build_host.take_registered(Registry::Node),
+         build_host.take_registered(Registry::FileFormat),
+         build_host.take_registered(Registry::Sink),
+         build_host.take_registered(Registry::IndexExtension)},
         build_host.memory(),
         build_host.declared_name(),
         dstd::String(info_copy.version ? info_copy.version : ""),
@@ -926,15 +905,17 @@ dstd::Vector<Plugins::PluginInfo> Plugins::describe() const {
         info.provides = name_list(p.plugin->provides, p.plugin->self);
         info.consumes = name_list(p.plugin->consumes, p.plugin->self);
         info.reads = name_list(p.plugin->reads, p.plugin->self);
-        for (const dstd::String& op : p.registered_ops)
+        for (const dstd::String& op :
+             p.registered[registry_index(Registry::Op)])
             info.ops.push_back(op_summary(op));
-        info.udfs = p.registered_udfs;
-        info.udafs = p.registered_udafs;
-        info.providers = p.registered_providers;
-        info.nodes = p.registered_nodes;
-        info.index_extensions = p.registered_index_extensions;
-        info.file_formats = p.registered_file_formats;
-        info.sinks = p.registered_sinks;
+        info.udfs = p.registered[registry_index(Registry::Udf)];
+        info.udafs = p.registered[registry_index(Registry::Udaf)];
+        info.providers = p.registered[registry_index(Registry::Provider)];
+        info.nodes = p.registered[registry_index(Registry::Node)];
+        info.index_extensions =
+            p.registered[registry_index(Registry::IndexExtension)];
+        info.file_formats = p.registered[registry_index(Registry::FileFormat)];
+        info.sinks = p.registered[registry_index(Registry::Sink)];
         for (const RegisteredState& state : p.states)
             info.states.push_back(state.name);
         if (p.plugin->config_keys) {
@@ -959,7 +940,8 @@ dstd::Vector<Plugins::PluginInfo> Plugins::describe() const {
 
 bool Plugins::in_use() const {
     for (const auto& p : impl_->plugins)
-        for (const dstd::String& name : p.registered_file_formats)
+        for (const dstd::String& name :
+             p.registered[registry_index(Registry::FileFormat)])
             if (auto format = dataframe::find_file_format(name);
                 format && format->open_file_count() > 0)
                 return true;
@@ -1088,25 +1070,12 @@ dstd::Result<Plugins> build_injected_plugins(
     dstd::Vector<dftu_plugin*> plugins) {
     auto impl = dstd::make_unique<Plugins::Impl>();
     impl->plugins.reserve(plugins.size());
-    for (dftu_plugin* pl : plugins)
-        impl->plugins.push_back({nullptr,
-                                 pl,
-                                 false,
-                                 {},
-                                 {},
-                                 {},
-                                 {},
-                                 {},
-                                 {},
-                                 {},
-                                 {},
-                                 {},
-                                 {},
-                                 {},
-                                 {},
-                                 {},
-                                 {},
-                                 {}});
+    for (dftu_plugin* pl : plugins) {
+        Plugins::Impl::Loaded injected;
+        injected.plugin = pl;
+        injected.owned = false;
+        impl->plugins.push_back(std::move(injected));
+    }
     auto ordered = settle_order(*impl);
     if (!ordered) return dstd::Unexpected(std::move(ordered).error());
     settle_prune(*impl);

@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/pipeline.h>
@@ -461,6 +462,17 @@ class Applier {
     void map_rows(FrameFn fn, dstd::Vector<dataframe::query::VectorColumn> next,
                   dstd::String line);
 
+    // `next` as the columns, each batch given the column `name`: what `run`
+    // makes of `node` over the batch's columns, which `in` describes.
+    template <class Node>
+    void map_query_column(
+        const duql::TermRef& t, const Node* node,
+        dstd::Result<dataframe::Series> (*run)(
+            const Node&, dstd::Span<const dataframe::Series* const>,
+            dstd::Span<const dataframe::query::VectorColumn>, bool),
+        dstd::String name, dstd::Vector<dataframe::query::VectorColumn> in,
+        dstd::Vector<dataframe::query::VectorColumn> next, dstd::String line);
+
     // A hidden column for each quantifier and each lookup in `t`, inner ones
     // first, which the vectorizer compiles them to. `t` stays alive with the
     // plan.
@@ -531,11 +543,24 @@ class Applier {
     dstd::Result<dstd::String> source(const duql::PipelineItem& it,
                                       dstd::String tmp);
 
+    // Appends the vectorized `a` to `args`; a parse_json() value, which only a
+    // scan filter evaluates, is refused. `text` names the call in the error.
+    Status push_arg(const duql::Term& a, dstd::StringView text,
+                    dstd::Vector<dataframe::Expr>& args);
+
+    // The key columns of `keys` as `source` names them, in order, and their
+    // text joined by commas.
+    Status key_parts(dstd::Span<const duql::PipelineItem> keys,
+                     dstd::Vector<dstd::String>& part, dstd::String& text);
+
     // The items as the only columns, in order, under their names. An item
     // that is its own column stays; the others are computed apart first so
     // no item reads another's result.
     Status project(dstd::Span<const duql::PipelineItem> items);
 
+    // `condition` as a filter over the rows the scan has already read.
+    Status filter_after_scan(const duql::TermRef& condition,
+                             dstd::StringView text);
     Status stage(const duql::PipelineWhere& w);
 
     Status stage(const duql::PipelineSelect& s);
@@ -635,9 +660,10 @@ class Applier {
     // whole partition.
     Status window_framed(WindowPasses& p, WinSpec s,
                          const duql::PipelineWinCall& c);
-    // The column call number `i` reads, computed when it is not a column.
-    dstd::Result<dstd::String> window_input(const duql::PipelineWinCall& c,
-                                            std::size_t i);
+    // The input column of call number `i`: the condition's 1 or null for a
+    // count_if, else the column of `arg`, computed when it is not one.
+    dstd::Result<dstd::String> call_input(bool count_if, duql::TermRef arg,
+                                          dstd::StringView text, std::size_t i);
     // An argmax or argmin over its frame, which also reads the `by` column.
     Status window_arg(WindowPasses& p, const duql::PipelineWinCall& c,
                       std::size_t i, dstd::StringView in);

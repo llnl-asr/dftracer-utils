@@ -17,6 +17,7 @@
 #include <dftracer/utils/store/writer.h>
 #include <doctest/doctest.h>
 #include <signal.h>
+#include <store/test_support.h>
 #include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -34,6 +35,7 @@ using namespace dftracer::utils;
 namespace {
 
 using namespace dftracer::utils::store;
+using namespace dftracer::utils::store::test_support;
 
 constexpr int CHILDREN = 8;
 constexpr int RUNTIME_THREADS = 4;
@@ -68,48 +70,6 @@ constexpr int FOLD_BATCHES_PER_SCOPE = SANITIZED ? 1 : 5;
 constexpr int FOLD_KEYS = 2;
 constexpr int DURABLE_BATCHES = SANITIZED ? 4 : 20;
 constexpr int SHARED_BATCHES = SANITIZED ? 2 : 5;
-
-dstd::ByteView view_of(dstd::StringView bytes) {
-    return {bytes.data(), bytes.size()};
-}
-
-dstd::String to_std(dstd::ByteView bytes) {
-    return dstd::String(reinterpret_cast<const char*>(bytes.data()),
-                        bytes.size());
-}
-
-dstd::String i64_bytes(std::int64_t value) {
-    dstd::String bytes(8, '\0');
-    dstd::write_u64_le(reinterpret_cast<std::uint8_t*>(bytes.data()),
-                       static_cast<std::uint64_t>(value));
-    return bytes;
-}
-
-NamespaceSpec put_spec(dstd::StringView name) {
-    NamespaceSpec spec;
-    spec.name = dstd::String(name);
-    spec.format_version = 0;
-    spec.fold = FoldKind::None;
-    return spec;
-}
-
-NamespaceSpec durable_spec(dstd::StringView name) {
-    NamespaceSpec spec = put_spec(name);
-    spec.durable = true;
-    return spec;
-}
-
-NamespaceSpec fold_spec(dstd::StringView name) {
-    NamespaceSpec spec;
-    spec.name = dstd::String(name);
-    spec.format_version = 0;
-    spec.fold = FoldKind::SumI64;
-    return spec;
-}
-
-ScopeKey file_scope(dstd::StringView path) {
-    return ScopeKey::file(dstd::String(path));
-}
 
 dstd::String own_scope_path(int child, int file) {
     return dstd::fmt<"/p{}/f{}.pfw">(child, file);
@@ -345,36 +305,32 @@ void check_states(const engine::Snapshot& snapshot, const NamespaceSpec& raw,
     CHECK(snapshot.state(sum, file_scope(SHARED_SCOPE)) == ScopeState::Ready);
 }
 
+/// Checks that the namespace @p spec of @p snapshot holds each row of
+/// @p expected once.
+void check_exactly_once(const engine::Snapshot& snapshot,
+                        const NamespaceSpec& spec, dstd::StringView label,
+                        const Expected& expected, int round) {
+    const ScanDump dump = dump_namespace(snapshot, spec);
+    CHECK_MESSAGE(dump.exactly_once(expected),
+                  dstd::String(label) << " round " << round << ":\n"
+                                      << dump.report(expected));
+}
+
 void check_root(dstd::StringView root, int round) {
-    auto opened = engine::Snapshot::open(root);
-    REQUIRE(opened.has_value());
+    auto opened = open_snapshot(root);
     const engine::Snapshot& snapshot = *opened;
 
     CHECK_MESSAGE(snapshot.skipped().size() == 0, skipped_report(snapshot));
     CHECK(count_data_files(root) == static_cast<std::size_t>(CHILDREN * round));
 
     const NamespaceSpec raw = put_spec("proc.raw");
-    const NamespaceSpec sum = fold_spec("proc.sum");
+    const NamespaceSpec sum = fold_spec("proc.sum", FoldKind::SumI64);
     const NamespaceSpec durable = durable_spec("proc.durable");
 
-    const ScanDump raw_dump = dump_namespace(snapshot, raw);
-    const Expected raw_expected = expected_raw(round);
-    CHECK_MESSAGE(raw_dump.exactly_once(raw_expected),
-                  "proc.raw round " << round << ":\n"
-                                    << raw_dump.report(raw_expected));
-
-    const ScanDump fold_dump = dump_namespace(snapshot, sum);
-    const Expected fold_expected = expected_fold(round);
-    CHECK_MESSAGE(fold_dump.exactly_once(fold_expected),
-                  "proc.sum round " << round << ":\n"
-                                    << fold_dump.report(fold_expected));
-
-    const ScanDump durable_dump = dump_namespace(snapshot, durable);
-    const Expected durable_expected = expected_durable(round);
-    CHECK_MESSAGE(durable_dump.exactly_once(durable_expected),
-                  "proc.durable round "
-                      << round << ":\n"
-                      << durable_dump.report(durable_expected));
+    check_exactly_once(snapshot, raw, "proc.raw", expected_raw(round), round);
+    check_exactly_once(snapshot, sum, "proc.sum", expected_fold(round), round);
+    check_exactly_once(snapshot, durable, "proc.durable",
+                       expected_durable(round), round);
 
     check_shared_scope(snapshot, sum, round);
     check_states(snapshot, raw, sum, durable);
@@ -413,6 +369,18 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> commit_retrying(
         dstd::Error(engine::WriterErrc::Busy, "the writer made no progress"));
 }
 
+/// Commits @p entries, retrying while the writer is busy. When that fails,
+/// notes "<what>: <error>" in @p failure and gives false.
+coro::CoroTask<bool> commit_noted(engine::Writer& writer, Batch entries,
+                                  dstd::String what, ChildFailure& failure) {
+    auto committing =
+        commit_retrying(writer, std::move(entries), RETRY_ATTEMPTS);
+    auto committed = co_await std::move(committing);
+    if (committed.has_value()) co_return true;
+    failure.message = dstd::fmt<"{}: {}">(what, committed.error().message());
+    co_return false;
+}
+
 coro::CoroTask<int> run_workload(engine::Writer& writer, const Namespaces& ids,
                                  int child, int round, ChildFailure& failure) {
     for (int batch = 0; batch < RAW_BATCHES; ++batch) {
@@ -423,13 +391,10 @@ coro::CoroTask<int> run_workload(engine::Writer& writer, const Namespaces& ids,
         Batch entries =
             writer.batch(ids.raw, file_scope(own_scope_path(child, file)), 0);
         entries.put(view_of(key), view_of(value));
-        auto committed = co_await commit_retrying(writer, std::move(entries),
-                                                  RETRY_ATTEMPTS);
-        if (!committed.has_value()) {
-            failure.message =
-                dstd::fmt<"raw {}: {}">(key, committed.error().message());
-            co_return 1;
-        }
+        auto commit = commit_noted(writer, std::move(entries),
+                                   dstd::fmt<"raw {}">(key), failure);
+        const bool committed = co_await std::move(commit);
+        if (!committed) co_return 1;
     }
 
     for (int batch = 0; batch < FOLD_SCOPES * FOLD_BATCHES_PER_SCOPE; ++batch) {
@@ -441,13 +406,10 @@ coro::CoroTask<int> run_workload(engine::Writer& writer, const Namespaces& ids,
             const dstd::String key = fold_key(child, file, k);
             entries.fold(view_of(key), view_of(value));
         }
-        auto committed = co_await commit_retrying(writer, std::move(entries),
-                                                  RETRY_ATTEMPTS);
-        if (!committed.has_value()) {
-            failure.message = dstd::fmt<"sum scope {}: {}">(
-                file, committed.error().message());
-            co_return 1;
-        }
+        auto commit = commit_noted(writer, std::move(entries),
+                                   dstd::fmt<"sum scope {}">(file), failure);
+        const bool committed = co_await std::move(commit);
+        if (!committed) co_return 1;
     }
 
     for (int batch = 0; batch < SHARED_BATCHES; ++batch) {
@@ -455,13 +417,10 @@ coro::CoroTask<int> run_workload(engine::Writer& writer, const Namespaces& ids,
         const dstd::String value = i64_bytes(shared_unit(round));
         Batch entries = writer.batch(ids.sum, file_scope(SHARED_SCOPE), 0);
         entries.fold(view_of(key), view_of(value));
-        auto committed = co_await commit_retrying(writer, std::move(entries),
-                                                  RETRY_ATTEMPTS);
-        if (!committed.has_value()) {
-            failure.message =
-                dstd::fmt<"shared {}: {}">(key, committed.error().message());
-            co_return 1;
-        }
+        auto commit = commit_noted(writer, std::move(entries),
+                                   dstd::fmt<"shared {}">(key), failure);
+        const bool committed = co_await std::move(commit);
+        if (!committed) co_return 1;
     }
 
     for (int batch = 0; batch < DURABLE_BATCHES; ++batch) {
@@ -470,13 +429,10 @@ coro::CoroTask<int> run_workload(engine::Writer& writer, const Namespaces& ids,
         Batch entries =
             writer.batch(ids.durable, file_scope(durable_scope_path(child)), 0);
         entries.put(view_of(key), view_of(value));
-        auto committed = co_await commit_retrying(writer, std::move(entries),
-                                                  RETRY_ATTEMPTS);
-        if (!committed.has_value()) {
-            failure.message =
-                dstd::fmt<"durable {}: {}">(key, committed.error().message());
-            co_return 1;
-        }
+        auto commit = commit_noted(writer, std::move(entries),
+                                   dstd::fmt<"durable {}">(key), failure);
+        const bool committed = co_await std::move(commit);
+        if (!committed) co_return 1;
         if (batch == DURABLE_BATCHES / 2 - 1) {
             auto flushed = co_await writer.flush();
             if (!flushed.has_value()) {
@@ -519,7 +475,7 @@ void run_child(dstd::StringView root, int child, int round, int barrier_read) {
 
     auto raw = writer->add_namespace(put_spec("proc.raw"));
     if (!raw.has_value()) child_fail("add proc.raw");
-    auto sum = writer->add_namespace(fold_spec("proc.sum"));
+    auto sum = writer->add_namespace(fold_spec("proc.sum", FoldKind::SumI64));
     if (!sum.has_value()) child_fail("add proc.sum");
     auto durable = writer->add_namespace(durable_spec("proc.durable"));
     if (!durable.has_value()) child_fail("add proc.durable");

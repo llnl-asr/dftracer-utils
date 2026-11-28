@@ -10,6 +10,17 @@ using namespace dftracer::utils;
 
 using namespace dftracer::utils::dataframe;
 
+namespace {
+
+// 1..33, 34..66 and 67..100, one range to each sketch.
+void fill_thirds(DDSketch& a, DDSketch& b, DDSketch& c) {
+    for (int i = 1; i <= 33; ++i) a.add(static_cast<double>(i));
+    for (int i = 34; i <= 66; ++i) b.add(static_cast<double>(i));
+    for (int i = 67; i <= 100; ++i) c.add(static_cast<double>(i));
+}
+
+}  // namespace
+
 TEST_SUITE("DDSketch") {
     TEST_CASE("DDSketch - Empty sketch") {
         DDSketch sketch;
@@ -133,9 +144,7 @@ TEST_SUITE("DDSketch") {
 
     TEST_CASE("DDSketch - Merge associativity") {
         DDSketch a, b, c;
-        for (int i = 1; i <= 33; ++i) a.add(static_cast<double>(i));
-        for (int i = 34; i <= 66; ++i) b.add(static_cast<double>(i));
-        for (int i = 67; i <= 100; ++i) c.add(static_cast<double>(i));
+        fill_thirds(a, b, c);
 
         // (A+B)+C
         DDSketch ab(a);
@@ -157,9 +166,7 @@ TEST_SUITE("DDSketch") {
     TEST_CASE("DDSketch - Merge determinism") {
         // Merging in different orders should produce identical bin vectors
         DDSketch a, b, c;
-        for (int i = 1; i <= 33; ++i) a.add(static_cast<double>(i));
-        for (int i = 34; i <= 66; ++i) b.add(static_cast<double>(i));
-        for (int i = 67; i <= 100; ++i) c.add(static_cast<double>(i));
+        fill_thirds(a, b, c);
 
         // Order 1: A+B+C
         DDSketch s1(a);

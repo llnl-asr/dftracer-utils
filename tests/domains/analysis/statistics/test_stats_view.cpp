@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/columns_match.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/domains/analysis/statistics/stats_view.h>
 #include <dftracer/utils/dstd/cstring_view.h>
@@ -10,6 +11,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <domains/analysis/statistics/mixed_trace_fixture.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
@@ -23,6 +25,7 @@ using namespace dftu_utils_test;
 
 using namespace test_view_common;
 using namespace dftracer::utils::trace;
+using dftracer::utils::dataframe::test_types::required_column;
 
 // Run a StatsView collection on a Runtime (StatsView is async - no blocking).
 static domains::analysis::statistics::ViewStats run_stats(
@@ -40,17 +43,39 @@ static domains::analysis::statistics::ViewStats run_stats(
     return result;
 }
 
-namespace {
-
-std::size_t col(const dataframe::DataFrame& b, dstd::CStringView name) {
-    for (std::size_t i = 0; i < b.names.size(); ++i)
-        if (b.names[i] == name) return i;
-    dstd::fatal("no column", name.c_str());
+static domains::analysis::statistics::ViewStats stats_of(dstd::StringView gz,
+                                                         dstd::StringView idx) {
+    return run_stats(domains::analysis::statistics::StatsView::from_file(
+        dstd::String(gz), dstd::String(idx)));
 }
+
+// One scan that materializes the category and the name rollups.
+static void materialize_cat_and_name(dftracer::utils::Runtime& rt,
+                                     dstd::StringView gz,
+                                     dstd::StringView idx) {
+    dftu_utils_test::ok(rt.block_on(coro::named(
+        "materialize",
+        coro::with_scope(
+            [&](coro::Scope&) -> dftracer::utils::coro::CoroTask<void> {
+                dataframe::LazyFrame plan =
+                    View::from_file(dstd::String(gz), dstd::String(idx))
+                        .branch([](ViewSession& s) {
+                            s.materialize({GroupKey::cat()},
+                                          {{AggOp::Count, "", "n"}});
+                            s.materialize({GroupKey::name()},
+                                          {{AggOp::Count, "", "n"}});
+                            return dstd::Function<void(const ExportStats&)>(
+                                [](const ExportStats&) {});
+                        });
+                dftu_utils_test::ok(co_await plan.collect());
+            }))));
+}
+
+namespace {
 
 // Sum an integer count column regardless of its stored width.
 std::int64_t sum_i64(const dataframe::DataFrame& b, dstd::CStringView name) {
-    const dataframe::Series& c = b.columns[col(b, name)];
+    const dataframe::Series& c = b.columns[required_column(b, name)];
     std::int64_t s = 0;
     const std::int64_t* p = c.data<std::int64_t>();
     for (std::int64_t i = 0; i < b.num_rows(); ++i) s += p[i];
@@ -64,18 +89,14 @@ std::int64_t sum_i64(const dataframe::DataFrame& b, dstd::CStringView name) {
 // produces them, so the bespoke stats readers can migrate onto StatsView.
 TEST_SUITE("stats via View") {
     TEST_CASE("category counts + total events") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz =
-            create_mixed_trace(env, 30, 20);  // posix=30, stdio=20
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dftu_utils_test::MixedTraceFixture f;
 
-        dataframe::DataFrame cats = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .group_by({GroupKey::cat()})
-                .agg({{AggOp::Count, "", "n"}})
-                .collect()
-                .get());
+        dataframe::DataFrame cats =
+            dftu_utils_test::ok(View::from_file(f.gz, f.idx)
+                                    .group_by({GroupKey::cat()})
+                                    .agg({{AggOp::Count, "", "n"}})
+                                    .collect()
+                                    .get());
 
         // category_count == distinct groups; total events == sum of counts.
         CHECK(cats.num_rows() == 2);      // posix, stdio
@@ -83,22 +104,19 @@ TEST_SUITE("stats via View") {
     }
 
     TEST_CASE("name and pid/tid group counts") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 30, 20);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dftu_utils_test::MixedTraceFixture f;
 
-        dataframe::DataFrame names = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .group_by({GroupKey::name()})
-                .agg({{AggOp::Count, "", "n"}})
-                .collect()
-                .get());
+        dataframe::DataFrame names =
+            dftu_utils_test::ok(View::from_file(f.gz, f.idx)
+                                    .group_by({GroupKey::name()})
+                                    .agg({{AggOp::Count, "", "n"}})
+                                    .collect()
+                                    .get());
         CHECK(names.num_rows() > 0);  // unique_name_count
         CHECK(sum_i64(names, "n") == 50);
 
         dataframe::DataFrame pt = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
+            View::from_file(f.gz, f.idx)
                 .group_by({GroupKey::pid(), GroupKey::tid()})
                 .agg({{AggOp::Count, "", "n"}})
                 .collect()
@@ -108,14 +126,9 @@ TEST_SUITE("stats via View") {
     }
 
     TEST_CASE("StatsView::stats fills the full stats struct") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 30, 20);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dftu_utils_test::MixedTraceFixture f;
 
-        domains::analysis::statistics::ViewStats s =
-            run_stats(domains::analysis::statistics::StatsView::from_file(
-                dstd::String(gz), dstd::String(idx)));
+        domains::analysis::statistics::ViewStats s = stats_of(f.gz, f.idx);
 
         CHECK(s.total_events == 50);
         CHECK(s.category_counts.size() == 2);
@@ -136,14 +149,9 @@ TEST_SUITE("stats via View") {
     }
 
     TEST_CASE("fill_chunk_statistics populates the report model") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 30, 20);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dftu_utils_test::MixedTraceFixture f;
 
-        domains::analysis::statistics::ViewStats s =
-            run_stats(domains::analysis::statistics::StatsView::from_file(
-                dstd::String(gz), dstd::String(idx)));
+        domains::analysis::statistics::ViewStats s = stats_of(f.gz, f.idx);
         dftracer::utils::trace::index::schemas::dft::ChunkStatistics cs;
         domains::analysis::statistics::fill_chunk_statistics(cs, s);
 
@@ -160,14 +168,9 @@ TEST_SUITE("stats via View") {
     }
 
     TEST_CASE("materialize then collect matches a cold collect") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 30, 20);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dftu_utils_test::MixedTraceFixture f;
 
-        domains::analysis::statistics::ViewStats cold =
-            run_stats(domains::analysis::statistics::StatsView::from_file(
-                dstd::String(gz), dstd::String(idx)));
+        domains::analysis::statistics::ViewStats cold = stats_of(f.gz, f.idx);
 
         // Persist the rollups, then read them back.
         dftracer::utils::Runtime rt;
@@ -175,15 +178,12 @@ TEST_SUITE("stats via View") {
             "materialize",
             coro::with_scope(
                 [&](coro::Scope&) -> dftracer::utils::coro::CoroTask<void> {
-                    auto done =
-                        co_await domains::analysis::statistics::StatsView::
-                            from_file(dstd::String(gz), dstd::String(idx))
-                                .materialize();
+                    auto done = co_await domains::analysis::statistics::
+                                    StatsView::from_file(f.gz, f.idx)
+                                        .materialize();
                     REQUIRE(done.has_value());
                 }))));
-        domains::analysis::statistics::ViewStats warm =
-            run_stats(domains::analysis::statistics::StatsView::from_file(
-                dstd::String(gz), dstd::String(idx)));
+        domains::analysis::statistics::ViewStats warm = stats_of(f.gz, f.idx);
 
         CHECK(warm.total_events == cold.total_events);
         CHECK(warm.category_counts.size() == cold.category_counts.size());
@@ -195,35 +195,17 @@ TEST_SUITE("stats via View") {
     }
 
     TEST_CASE("one partition scan materializes several rollups") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 30, 20);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dftu_utils_test::MixedTraceFixture f;
 
         dftracer::utils::Runtime rt;
-        dftu_utils_test::ok(rt.block_on(coro::named(
-            "materialize",
-            coro::with_scope(
-                [&](coro::Scope&) -> dftracer::utils::coro::CoroTask<void> {
-                    dataframe::LazyFrame plan =
-                        View::from_file(dstd::String(gz), dstd::String(idx))
-                            .branch([](ViewSession& s) {
-                                s.materialize({GroupKey::cat()},
-                                              {{AggOp::Count, "", "n"}});
-                                s.materialize({GroupKey::name()},
-                                              {{AggOp::Count, "", "n"}});
-                                return dstd::Function<void(const ExportStats&)>(
-                                    [](const ExportStats&) {});
-                            });
-                    dftu_utils_test::ok(co_await plan.collect());
-                }))));
+        materialize_cat_and_name(rt, f.gz, f.idx);
 
         // Both rollups are now reconstructable with no scan.
-        auto cat = View::from_file(dstd::String(gz), dstd::String(idx))
+        auto cat = View::from_file(f.gz, f.idx)
                        .group_by({GroupKey::cat()})
                        .agg({{AggOp::Count, "", "n"}})
                        .reconstruct_if_cached();
-        auto name = View::from_file(dstd::String(gz), dstd::String(idx))
+        auto name = View::from_file(f.gz, f.idx)
                         .group_by({GroupKey::name()})
                         .agg({{AggOp::Count, "", "n"}})
                         .reconstruct_if_cached();
@@ -236,51 +218,31 @@ TEST_SUITE("stats via View") {
     }
 
     TEST_CASE("execute() serves materialized branches without scanning") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 30, 20);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dftu_utils_test::MixedTraceFixture f;
 
         dftracer::utils::Runtime rt;
-        dftu_utils_test::ok(rt.block_on(coro::named(
-            "materialize",
-            coro::with_scope(
-                [&](coro::Scope&) -> dftracer::utils::coro::CoroTask<void> {
-                    dataframe::LazyFrame plan =
-                        View::from_file(dstd::String(gz), dstd::String(idx))
-                            .branch([](ViewSession& s) {
-                                s.materialize({GroupKey::cat()},
-                                              {{AggOp::Count, "", "n"}});
-                                s.materialize({GroupKey::name()},
-                                              {{AggOp::Count, "", "n"}});
-                                return dstd::Function<void(const ExportStats&)>(
-                                    [](const ExportStats&) {});
-                            });
-                    dftu_utils_test::ok(co_await plan.collect());
-                }))));
+        materialize_cat_and_name(rt, f.gz, f.idx);
 
         ExportStats stats;
         std::int64_t cat_sum = 0;
         dftu_utils_test::ok(rt.block_on(coro::named(
             "collect",
-            coro::with_scope(
-                [&](coro::Scope&) -> dftracer::utils::coro::CoroTask<void> {
-                    dataframe::LazyFrame plan =
-                        View::from_file(dstd::String(gz), dstd::String(idx))
-                            .branch([&](ViewSession& s) {
-                                auto cat = s.collect({GroupKey::cat()},
-                                                     {{AggOp::Count, "", "n"}});
-                                auto name =
-                                    s.collect({GroupKey::name()},
+            coro::with_scope([&](coro::Scope&)
+                                 -> dftracer::utils::coro::CoroTask<void> {
+                dataframe::LazyFrame plan =
+                    View::from_file(f.gz, f.idx).branch([&](ViewSession& s) {
+                        auto cat = s.collect({GroupKey::cat()},
+                                             {{AggOp::Count, "", "n"}});
+                        auto name = s.collect({GroupKey::name()},
                                               {{AggOp::Count, "", "n"}});
-                                return dstd::Function<void(const ExportStats&)>(
-                                    [&, cat](const ExportStats& st) {
-                                        stats = st;
-                                        cat_sum = sum_i64(cat.get(), "n");
-                                    });
+                        return dstd::Function<void(const ExportStats&)>(
+                            [&, cat](const ExportStats& st) {
+                                stats = st;
+                                cat_sum = sum_i64(cat.get(), "n");
                             });
-                    dftu_utils_test::ok(co_await plan.collect());
-                }))));
+                    });
+                dftu_utils_test::ok(co_await plan.collect());
+            }))));
 
         // Both branches were served from rollups, so nothing was scanned.
         CHECK(stats.chunks_scanned == 0);
@@ -289,10 +251,7 @@ TEST_SUITE("stats via View") {
     }
 
     TEST_CASE("session aggregation spills under a tiny memory budget") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 30, 20);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dftu_utils_test::MixedTraceFixture f;
 
         // A 1-byte budget forces the AggFold to spill every group to a sorted
         // run and k-way merge them back; the result must still be exact.
@@ -303,7 +262,7 @@ TEST_SUITE("stats via View") {
             coro::with_scope(
                 [&](coro::Scope&) -> dftracer::utils::coro::CoroTask<void> {
                     dataframe::LazyFrame plan =
-                        View::from_file(dstd::String(gz), dstd::String(idx))
+                        View::from_file(f.gz, f.idx)
                             .memory_budget(1)
                             .branch([&](ViewSession& s) {
                                 auto c = s.collect({GroupKey::cat()},
@@ -324,26 +283,20 @@ TEST_SUITE("stats via View") {
         REQUIRE(env.is_valid());
         // Distinct pid/tid groups: pid/tid are String group columns, so reading
         // them as int64 would yield garbage keys.
-        dstd::String pfw = env.dir() + "/pt.pfw";
-        {
-            dftu_utils_test::FileOut ofs(pfw);
-            for (int i = 0; i < 10; ++i)
-                ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1000,)"
-                       R"("tid":5000,"ts":)"
-                    << (1000 + i * 10) << R"(,"dur":10,"args":{}})" << "\n";
-            for (int i = 0; i < 6; ++i)
-                ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1001,)"
-                       R"("tid":5001,"ts":)"
-                    << (2000 + i * 10) << R"(,"dur":10,"args":{}})" << "\n";
-        }
-        dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
-        dstd::fs::remove(pfw).discard();
+        dstd::String gz = dftu_utils_test::gzip_events(
+            env, "pt.pfw", [](dftu_utils_test::FileOut& ofs) {
+                for (int i = 0; i < 10; ++i)
+                    ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1000,)"
+                           R"("tid":5000,"ts":)"
+                        << (1000 + i * 10) << R"(,"dur":10,"args":{}})" << "\n";
+                for (int i = 0; i < 6; ++i)
+                    ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1001,)"
+                           R"("tid":5001,"ts":)"
+                        << (2000 + i * 10) << R"(,"dur":10,"args":{}})" << "\n";
+            });
         dstd::String idx = dstd::String(determine_index_path(gz, ""));
 
-        domains::analysis::statistics::ViewStats s =
-            run_stats(domains::analysis::statistics::StatsView::from_file(
-                dstd::String(gz), dstd::String(idx)));
+        domains::analysis::statistics::ViewStats s = stats_of(gz, idx);
         dstd::Map<dstd::String, std::uint64_t> m;
         for (auto& [k, v] : s.pid_tid_counts) m[dstd::String(k)] = v;
         CHECK(m.count("1000:5000") == 1);
@@ -353,27 +306,25 @@ TEST_SUITE("stats via View") {
     }
 
     TEST_CASE("duration stats and time range") {
-        TestEnvironment env(200);
-        REQUIRE(env.is_valid());
-        dstd::String gz = create_mixed_trace(env, 30, 20);
-        dstd::String idx = dstd::String(determine_index_path(gz, ""));
+        dftu_utils_test::MixedTraceFixture f;
 
-        dataframe::DataFrame d = dftu_utils_test::ok(
-            View::from_file(dstd::String(gz), dstd::String(idx))
-                .group_by({GroupKey::cat()})
-                .agg({{AggOp::Mean, "dur", "mean"},
-                      {AggOp::Min, "dur", "dmin"},
-                      {AggOp::Max, "dur", "dmax"},
-                      {AggOp::Min, "ts", "tmin"},
-                      {AggOp::Max, "ts", "tmax"}})
-                .collect()
-                .get());
+        dataframe::DataFrame d =
+            dftu_utils_test::ok(View::from_file(f.gz, f.idx)
+                                    .group_by({GroupKey::cat()})
+                                    .agg({{AggOp::Mean, "dur", "mean"},
+                                          {AggOp::Min, "dur", "dmin"},
+                                          {AggOp::Max, "dur", "dmax"},
+                                          {AggOp::Min, "ts", "tmin"},
+                                          {AggOp::Max, "ts", "tmax"}})
+                                    .collect()
+                                    .get());
         REQUIRE(d.num_rows() == 2);
-        const double* mean = d.columns[col(d, "mean")].data<double>();
+        const double* mean =
+            d.columns[required_column(d, "mean")].data<double>();
         const std::int64_t* dmin =
-            d.columns[col(d, "dmin")].data<std::int64_t>();
+            d.columns[required_column(d, "dmin")].data<std::int64_t>();
         const std::int64_t* dmax =
-            d.columns[col(d, "dmax")].data<std::int64_t>();
+            d.columns[required_column(d, "dmax")].data<std::int64_t>();
         for (std::int64_t i = 0; i < d.num_rows(); ++i) {
             CHECK(dmax[i] >= dmin[i]);
             CHECK(mean[i] >= 0.0);

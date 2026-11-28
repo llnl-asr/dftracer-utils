@@ -131,44 +131,114 @@ class BasicChannel : public std::enable_shared_from_this<BasicChannel<Queue>> {
         SendWaiterNode* next{nullptr};
     };
 
-   public:
-    /// The awaiting task stops when the executor shuts down while it waits.
-    class ReceiveAwaitable {
-       private:
+    /// Parks a coroutine on a waiter node of this channel and unparks it on
+    /// resume, cancel or destruction. Derived provides remove_waiter_locked().
+    template <typename Waiter, typename Derived>
+    class WaitOp {
+       public:
+        WaitOp(const WaitOp&) = delete;
+        WaitOp& operator=(const WaitOp&) = delete;
+        WaitOp(WaitOp&&) = delete;
+        WaitOp& operator=(WaitOp&&) = delete;
+
+        static void cancel_thunk(void* self) noexcept {
+            static_cast<WaitOp*>(self)->cancel_parked();
+        }
+
+        void cancel_parked() noexcept {
+            {
+                std::unique_lock<std::mutex> lock(channel_->state_mutex_,
+                                                  std::try_to_lock);
+                if (!lock || !derived().remove_waiter_locked()) return;
+                cancelled_ = true;
+            }
+            detail::stop_or_resume(waiter_.executor, park_, waiter_.handle);
+        }
+
+       protected:
+        explicit WaitOp(BasicChannel* channel) : channel_(channel) {}
+        ~WaitOp() = default;
+
+        /// Runs @p locked_body under the state mutex. It returns true when it
+        /// parked the waiter.
+        template <typename Promise, typename Body>
+        bool suspend_with(std::coroutine_handle<Promise> h,
+                          Body&& locked_body) {
+            detail::set_awaiting_async(h, true);
+            waiter_.executor = detail::executor_for(h);
+
+            detail::WakeBatch wakes;
+            bool parked = false;
+            {
+                std::lock_guard<std::mutex> lock(channel_->state_mutex_);
+                parked = locked_body(wakes);
+            }
+            // A parked coroutine can run from here on, so only locals are safe.
+            wakes.post();
+            if (parked) return true;
+            detail::set_awaiting_async(h, false);
+            return false;
+        }
+
+        void park_waiter() {
+            suspended_ = true;
+            if (waiter_.executor) {
+                park_ = waiter_.executor->park(this, &WaitOp::cancel_thunk);
+            }
+        }
+
+        void end_wait(dstd::StringView what) {
+            if (park_) {
+                waiter_.executor->unpark(park_);
+                park_ = nullptr;
+            }
+            suspended_ = false;
+            if (cancelled_) detail::cancelled_unstoppable(what);
+        }
+
+        void detach() {
+            if (park_) waiter_.executor->unpark(park_);
+            if (!suspended_ || !channel_) return;
+
+            std::lock_guard<std::mutex> lock(channel_->state_mutex_);
+            if (derived().remove_waiter_locked()) suspended_ = false;
+        }
+
         BasicChannel* channel_;
-        dstd::Optional<T> result_;
-        ReceiveWaiterNode waiter_{};
+        Waiter waiter_{};
+
+       private:
+        Derived& derived() { return static_cast<Derived&>(*this); }
+
         bool suspended_{false};
         bool cancelled_{false};
         detail::ParkNode* park_{nullptr};
+    };
+
+   public:
+    /// The awaiting task stops when the executor shuts down while it waits.
+    class ReceiveAwaitable
+        : public WaitOp<ReceiveWaiterNode, ReceiveAwaitable> {
+        using Base = WaitOp<ReceiveWaiterNode, ReceiveAwaitable>;
+        dstd::Optional<T> result_;
 
        public:
-        explicit ReceiveAwaitable(BasicChannel* channel) : channel_(channel) {}
-
-        ReceiveAwaitable(const ReceiveAwaitable&) = delete;
-        ReceiveAwaitable& operator=(const ReceiveAwaitable&) = delete;
-        ReceiveAwaitable(ReceiveAwaitable&&) = delete;
-        ReceiveAwaitable& operator=(ReceiveAwaitable&&) = delete;
+        explicit ReceiveAwaitable(BasicChannel* channel) : Base(channel) {}
 
         bool await_ready() {
-            if (!channel_) return true;
-            if (channel_->queue_.try_pop(result_) != detail::PopStatus::Ok) {
+            if (!this->channel_) return true;
+            if (this->channel_->queue_.try_pop(result_) !=
+                detail::PopStatus::Ok) {
                 return false;
             }
-            channel_->after_pop();
+            this->channel_->after_pop();
             return true;
         }
 
         template <typename Promise>
         bool await_suspend(std::coroutine_handle<Promise> h) {
-            detail::set_awaiting_async(h, true);
-            waiter_.executor = detail::executor_for(h);
-
-            BasicChannel* channel = channel_;
-            detail::WakeBatch wakes;
-            bool parked = false;
-            {
-                std::lock_guard<std::mutex> lock(channel->state_mutex_);
+            return this->suspend_with(h, [&](detail::WakeBatch& wakes) {
+                BasicChannel* channel = this->channel_;
                 channel->recv_waiting_.fetch_add(1, std::memory_order_seq_cst);
                 if (channel->send_head_) channel->transfer_locked(wakes);
                 detail::PopStatus status = detail::PopStatus::Empty;
@@ -180,108 +250,61 @@ class BasicChannel : public std::enable_shared_from_this<BasicChannel<Queue>> {
                     channel->recv_waiting_.fetch_sub(1,
                                                      std::memory_order_relaxed);
                     if (channel->send_head_) channel->transfer_locked(wakes);
-                } else {
-                    waiter_.handle = h;
-                    waiter_.result = &result_;
-                    channel->enqueue_receive_waiter_locked(&waiter_);
-                    suspended_ = true;
-                    if (waiter_.executor) {
-                        park_ = waiter_.executor->park(
-                            this, &ReceiveAwaitable::cancel_thunk);
-                    }
-                    parked = true;
+                    return false;
                 }
-            }
-            // A parked coroutine can run from here on, so only locals are safe.
-            wakes.post();
-            if (parked) return true;
-            detail::set_awaiting_async(h, false);
-            return false;
+                this->waiter_.handle = h;
+                this->waiter_.result = &result_;
+                channel->enqueue_receive_waiter_locked(&this->waiter_);
+                this->park_waiter();
+                return true;
+            });
         }
 
         dstd::Optional<T> await_resume() {
-            if (park_) {
-                waiter_.executor->unpark(park_);
-                park_ = nullptr;
-            }
-            suspended_ = false;
-            if (cancelled_) detail::cancelled_unstoppable("channel receive");
+            this->end_wait("channel receive");
             return std::move(result_);
         }
 
-        static void cancel_thunk(void* self) noexcept {
-            static_cast<ReceiveAwaitable*>(self)->cancel_parked();
+        bool remove_waiter_locked() {
+            return this->channel_->remove_receive_waiter_locked(&this->waiter_);
         }
 
-        void cancel_parked() noexcept {
-            {
-                std::unique_lock<std::mutex> lock(channel_->state_mutex_,
-                                                  std::try_to_lock);
-                if (!lock || !channel_->remove_receive_waiter_locked(&waiter_))
-                    return;
-                cancelled_ = true;
-            }
-            detail::stop_or_resume(waiter_.executor, park_, waiter_.handle);
-        }
-
-        ~ReceiveAwaitable() {
-            if (park_) waiter_.executor->unpark(park_);
-            if (!suspended_ || !channel_) return;
-
-            std::lock_guard<std::mutex> lock(channel_->state_mutex_);
-            if (channel_->remove_receive_waiter_locked(&waiter_)) {
-                suspended_ = false;
-            }
-        }
+        ~ReceiveAwaitable() { this->detach(); }
     };
 
     /// co_await returns false when the channel is closed, and the item is then
     /// dropped with the awaitable. The awaiting task stops when the executor
     /// shuts down while it waits for room.
-    class SendAwaitable {
-       private:
-        BasicChannel* channel_;
+    class SendAwaitable : public WaitOp<SendWaiterNode, SendAwaitable> {
+        using Base = WaitOp<SendWaiterNode, SendAwaitable>;
         dstd::Optional<T> item_;
         bool sent_{false};
-        SendWaiterNode waiter_{};
-        bool suspended_{false};
-        bool cancelled_{false};
-        detail::ParkNode* park_{nullptr};
 
        public:
         SendAwaitable(BasicChannel* channel, const T& item)
-            : channel_(channel), item_(item) {}
+            : Base(channel), item_(item) {}
 
         SendAwaitable(BasicChannel* channel, T&& item)
-            : channel_(channel), item_(std::move(item)) {}
-
-        SendAwaitable(const SendAwaitable&) = delete;
-        SendAwaitable& operator=(const SendAwaitable&) = delete;
-        SendAwaitable(SendAwaitable&&) = delete;
-        SendAwaitable& operator=(SendAwaitable&&) = delete;
+            : Base(channel), item_(std::move(item)) {}
 
         bool await_ready() {
-            if (!channel_) return true;
-            if (channel_->send_waiting_.load(std::memory_order_relaxed) != 0) {
+            if (!this->channel_) return true;
+            if (this->channel_->send_waiting_.load(std::memory_order_relaxed) !=
+                0) {
                 return false;
             }
-            const detail::PushStatus status = channel_->queue_.try_push(*item_);
+            const detail::PushStatus status =
+                this->channel_->queue_.try_push(*item_);
             if (status == detail::PushStatus::Full) return false;
             sent_ = status == detail::PushStatus::Ok;
-            if (sent_) channel_->after_push();
+            if (sent_) this->channel_->after_push();
             return true;
         }
 
         template <typename Promise>
         bool await_suspend(std::coroutine_handle<Promise> h) {
-            detail::set_awaiting_async(h, true);
-            waiter_.executor = detail::executor_for(h);
-
-            BasicChannel* channel = channel_;
-            detail::WakeBatch wakes;
-            bool parked = false;
-            {
-                std::lock_guard<std::mutex> lock(channel->state_mutex_);
+            return this->suspend_with(h, [&](detail::WakeBatch& wakes) {
+                BasicChannel* channel = this->channel_;
                 channel->send_waiting_.fetch_add(1, std::memory_order_seq_cst);
                 if (channel->send_head_) channel->transfer_locked(wakes);
                 detail::PushStatus status = detail::PushStatus::Full;
@@ -289,66 +312,32 @@ class BasicChannel : public std::enable_shared_from_this<BasicChannel<Queue>> {
                     status = channel->queue_.try_push(*item_);
                 }
                 if (status == detail::PushStatus::Full) {
-                    waiter_.handle = h;
-                    waiter_.item = &item_;
-                    waiter_.sent = &sent_;
-                    channel->enqueue_send_waiter_locked(&waiter_);
-                    suspended_ = true;
-                    if (waiter_.executor) {
-                        park_ = waiter_.executor->park(
-                            this, &SendAwaitable::cancel_thunk);
-                    }
-                    parked = true;
-                } else {
-                    channel->send_waiting_.fetch_sub(1,
-                                                     std::memory_order_relaxed);
-                    sent_ = status == detail::PushStatus::Ok;
-                    if (channel->recv_head_ || channel->blocking_waiters_ > 0) {
-                        channel->transfer_locked(wakes);
-                    }
+                    this->waiter_.handle = h;
+                    this->waiter_.item = &item_;
+                    this->waiter_.sent = &sent_;
+                    channel->enqueue_send_waiter_locked(&this->waiter_);
+                    this->park_waiter();
+                    return true;
                 }
-            }
-            // A parked coroutine can run from here on, so only locals are safe.
-            wakes.post();
-            if (parked) return true;
-            detail::set_awaiting_async(h, false);
-            return false;
+                channel->send_waiting_.fetch_sub(1, std::memory_order_relaxed);
+                sent_ = status == detail::PushStatus::Ok;
+                if (channel->recv_head_ || channel->blocking_waiters_ > 0) {
+                    channel->transfer_locked(wakes);
+                }
+                return false;
+            });
         }
 
         bool await_resume() {
-            if (park_) {
-                waiter_.executor->unpark(park_);
-                park_ = nullptr;
-            }
-            suspended_ = false;
-            if (cancelled_) detail::cancelled_unstoppable("channel send");
+            this->end_wait("channel send");
             return sent_;
         }
 
-        static void cancel_thunk(void* self) noexcept {
-            static_cast<SendAwaitable*>(self)->cancel_parked();
+        bool remove_waiter_locked() {
+            return this->channel_->remove_send_waiter_locked(&this->waiter_);
         }
 
-        void cancel_parked() noexcept {
-            {
-                std::unique_lock<std::mutex> lock(channel_->state_mutex_,
-                                                  std::try_to_lock);
-                if (!lock || !channel_->remove_send_waiter_locked(&waiter_))
-                    return;
-                cancelled_ = true;
-            }
-            detail::stop_or_resume(waiter_.executor, park_, waiter_.handle);
-        }
-
-        ~SendAwaitable() {
-            if (park_) waiter_.executor->unpark(park_);
-            if (!suspended_ || !channel_) return;
-
-            std::lock_guard<std::mutex> lock(channel_->state_mutex_);
-            if (channel_->remove_send_waiter_locked(&waiter_)) {
-                suspended_ = false;
-            }
-        }
+        ~SendAwaitable() { this->detach(); }
     };
 
    private:
@@ -434,78 +423,43 @@ class BasicChannel : public std::enable_shared_from_this<BasicChannel<Queue>> {
     }
 
     void enqueue_receive_waiter_locked(ReceiveWaiterNode* node) {
-        node->next = nullptr;
-        if (recv_tail_) {
-            recv_tail_->next = node;
-        } else {
-            recv_head_ = node;
-        }
-        recv_tail_ = node;
+        detail::fifo_push<&ReceiveWaiterNode::next>(recv_head_, recv_tail_,
+                                                    node);
     }
 
     void enqueue_send_waiter_locked(SendWaiterNode* node) {
-        node->next = nullptr;
-        if (send_tail_) {
-            send_tail_->next = node;
-        } else {
-            send_head_ = node;
-        }
-        send_tail_ = node;
+        detail::fifo_push<&SendWaiterNode::next>(send_head_, send_tail_, node);
     }
 
     bool remove_receive_waiter_locked(ReceiveWaiterNode* node) {
-        ReceiveWaiterNode* prev = nullptr;
-        for (ReceiveWaiterNode* curr = recv_head_; curr;
-             prev = curr, curr = curr->next) {
-            if (curr != node) continue;
-            if (prev) {
-                prev->next = curr->next;
-            } else {
-                recv_head_ = curr->next;
-            }
-            if (recv_tail_ == curr) recv_tail_ = prev;
-            node->next = nullptr;
-            recv_waiting_.fetch_sub(1, std::memory_order_relaxed);
-            return true;
+        if (!detail::fifo_remove<&ReceiveWaiterNode::next>(recv_head_,
+                                                           recv_tail_, node)) {
+            return false;
         }
-        return false;
+        recv_waiting_.fetch_sub(1, std::memory_order_relaxed);
+        return true;
     }
 
     bool remove_send_waiter_locked(SendWaiterNode* node) {
-        SendWaiterNode* prev = nullptr;
-        for (SendWaiterNode* curr = send_head_; curr;
-             prev = curr, curr = curr->next) {
-            if (curr != node) continue;
-            if (prev) {
-                prev->next = curr->next;
-            } else {
-                send_head_ = curr->next;
-            }
-            if (send_tail_ == curr) send_tail_ = prev;
-            node->next = nullptr;
-            send_waiting_.fetch_sub(1, std::memory_order_relaxed);
-            return true;
+        if (!detail::fifo_remove<&SendWaiterNode::next>(send_head_, send_tail_,
+                                                        node)) {
+            return false;
         }
-        return false;
+        send_waiting_.fetch_sub(1, std::memory_order_relaxed);
+        return true;
     }
 
     SendWaiterNode* pop_send_waiter_locked() {
-        SendWaiterNode* node = send_head_;
-        if (!node) return nullptr;
-        send_head_ = node->next;
-        if (!send_head_) send_tail_ = nullptr;
-        node->next = nullptr;
-        send_waiting_.fetch_sub(1, std::memory_order_relaxed);
+        SendWaiterNode* node =
+            detail::fifo_pop<&SendWaiterNode::next>(send_head_, send_tail_);
+        if (node) send_waiting_.fetch_sub(1, std::memory_order_relaxed);
         return node;
     }
 
     ReceiveWaiterNode* pop_receive_waiter_locked() {
-        ReceiveWaiterNode* node = recv_head_;
-        if (!node) return nullptr;
-        recv_head_ = node->next;
-        if (!recv_head_) recv_tail_ = nullptr;
-        node->next = nullptr;
-        recv_waiting_.fetch_sub(1, std::memory_order_relaxed);
+        ReceiveWaiterNode* node =
+            detail::fifo_pop<&ReceiveWaiterNode::next>(recv_head_, recv_tail_);
+        if (node) recv_waiting_.fetch_sub(1, std::memory_order_relaxed);
         return node;
     }
 

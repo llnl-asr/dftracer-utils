@@ -187,9 +187,9 @@ struct Options {
     dstd::Vector<int> threads{1, 16, 96};
     dstd::Vector<dstd::String> modes{"shared", "per-thread"};
     std::uint64_t payload_mib = 256;
-    std::size_t value_bytes = 200;
+    std::uint64_t value_bytes = 200;
     bool trace_values = true;
-    std::size_t keys_per_batch = 256;
+    std::uint64_t keys_per_batch = 256;
     dstd::Vector<std::uint64_t> scopes{10, 1000, 100000};
     std::uint64_t commits = 20000;
     std::uint64_t gets = POINT_GETS;
@@ -238,6 +238,57 @@ dstd::Vector<std::uint64_t> parse_u64_list(dstd::StringView text) {
     return out;
 }
 
+// Flags that take one positive number, a list of positive numbers or a
+// non-empty text, and the option each one sets.
+struct NumberFlag {
+    const char* name;
+    std::uint64_t Options::* field;
+};
+constexpr NumberFlag NUMBER_FLAGS[] = {
+    {"--payload-mib", &Options::payload_mib},
+    {"--value-bytes", &Options::value_bytes},
+    {"--keys-per-batch", &Options::keys_per_batch},
+    {"--commits", &Options::commits},
+    {"--gets", &Options::gets},
+    {"--grow-keys", &Options::grow_keys}};
+
+struct ListFlag {
+    const char* name;
+    dstd::Vector<std::uint64_t> Options::* field;
+};
+constexpr ListFlag LIST_FLAGS[] = {{"--scopes", &Options::scopes},
+                                   {"--fold-scopes", &Options::fold_scopes},
+                                   {"--copies", &Options::copies}};
+
+struct TextFlag {
+    const char* name;
+    dstd::String Options::* field;
+};
+constexpr TextFlag TEXT_FLAGS[] = {{"--keep", &Options::keep},
+                                   {"--reuse", &Options::reuse},
+                                   {"--space", &Options::space}};
+
+template <class Flag, std::size_t N>
+const Flag* find_flag(const Flag (&flags)[N], dstd::StringView name) {
+    for (const Flag& flag : flags) {
+        if (name == flag.name) return &flag;
+    }
+    return nullptr;
+}
+
+bool parse_positive(dstd::StringView text, std::uint64_t& out) {
+    const dstd::Vector<std::uint64_t> parsed = parse_u64_list(text);
+    if (parsed.size() != 1 || parsed[0] == 0) return false;
+    out = parsed[0];
+    return true;
+}
+
+bool parse_positive_list(dstd::StringView text,
+                         dstd::Vector<std::uint64_t>& out) {
+    out = parse_u64_list(text);
+    return !out.empty() && std::find(out.begin(), out.end(), 0U) == out.end();
+}
+
 bool parse_args(int argc, char** argv, Options& opt) {
     for (int i = 1; i < argc; ++i) {
         const dftracer::utils::dstd::StringView arg = argv[i];
@@ -270,10 +321,6 @@ bool parse_args(int argc, char** argv, Options& opt) {
             } else {
                 return false;
             }
-        } else if (arg == "--payload-mib") {
-            const dstd::Vector<std::uint64_t> parsed = parse_u64_list(value());
-            if (parsed.size() != 1 || parsed[0] == 0) return false;
-            opt.payload_mib = parsed[0];
         } else if (arg == "--codec") {
             const dstd::String codec = value();
             if (codec == "zstd") {
@@ -292,60 +339,18 @@ bool parse_args(int argc, char** argv, Options& opt) {
             } else {
                 return false;
             }
-        } else if (arg == "--value-bytes") {
-            const dstd::Vector<std::uint64_t> parsed = parse_u64_list(value());
-            if (parsed.size() != 1 || parsed[0] == 0) return false;
-            opt.value_bytes = parsed[0];
-        } else if (arg == "--keys-per-batch") {
-            const dstd::Vector<std::uint64_t> parsed = parse_u64_list(value());
-            if (parsed.size() != 1 || parsed[0] == 0) return false;
-            opt.keys_per_batch = parsed[0];
-        } else if (arg == "--scopes") {
-            opt.scopes = parse_u64_list(value());
-            if (opt.scopes.empty()) return false;
-            for (std::uint64_t scopes : opt.scopes) {
-                if (scopes == 0) return false;
-            }
-        } else if (arg == "--commits") {
-            const dstd::Vector<std::uint64_t> parsed = parse_u64_list(value());
-            if (parsed.size() != 1 || parsed[0] == 0) return false;
-            opt.commits = parsed[0];
-        } else if (arg == "--gets") {
-            const dstd::Vector<std::uint64_t> parsed = parse_u64_list(value());
-            if (parsed.size() != 1 || parsed[0] == 0) return false;
-            opt.gets = parsed[0];
-        } else if (arg == "--fold-scopes") {
-            opt.fold_scopes = parse_u64_list(value());
-            if (opt.fold_scopes.empty()) return false;
-            for (std::uint64_t scopes : opt.fold_scopes) {
-                if (scopes == 0) return false;
-            }
         } else if (arg == "--fold-keys") {
-            const dstd::Vector<std::uint64_t> parsed = parse_u64_list(value());
-            if (parsed.size() != 1 || parsed[0] == 0 ||
-                parsed[0] >= FOLD_KEY_LIMIT) {
+            if (!parse_positive(value(), opt.fold_keys) ||
+                opt.fold_keys >= FOLD_KEY_LIMIT) {
                 return false;
             }
-            opt.fold_keys = parsed[0];
-        } else if (arg == "--grow-keys") {
-            const dstd::Vector<std::uint64_t> parsed = parse_u64_list(value());
-            if (parsed.size() != 1 || parsed[0] == 0) return false;
-            opt.grow_keys = parsed[0];
-        } else if (arg == "--copies") {
-            opt.copies = parse_u64_list(value());
-            if (opt.copies.empty()) return false;
-            for (std::uint64_t copies : opt.copies) {
-                if (copies == 0) return false;
-            }
-        } else if (arg == "--keep") {
-            opt.keep = value();
-            if (opt.keep.empty()) return false;
-        } else if (arg == "--reuse") {
-            opt.reuse = value();
-            if (opt.reuse.empty()) return false;
-        } else if (arg == "--space") {
-            opt.space = value();
-            if (opt.space.empty()) return false;
+        } else if (const NumberFlag* number = find_flag(NUMBER_FLAGS, arg)) {
+            if (!parse_positive(value(), opt.*number->field)) return false;
+        } else if (const ListFlag* list = find_flag(LIST_FLAGS, arg)) {
+            if (!parse_positive_list(value(), opt.*list->field)) return false;
+        } else if (const TextFlag* text = find_flag(TEXT_FLAGS, arg)) {
+            opt.*text->field = value();
+            if ((opt.*text->field).empty()) return false;
         } else if (arg == "--case") {
             const dstd::String which = value();
             if (which != "write" && which != "query" && which != "scopes" &&
@@ -895,6 +900,11 @@ bool print_space(dstd::StringView dir) {
     return true;
 }
 
+struct TimedSnapshot {
+    Snapshot snapshot;
+    std::uint64_t nanos;
+};
+
 struct Bench {
     Options opt;
     dstd::String root;
@@ -1090,6 +1100,12 @@ struct Bench {
                        std::atomic<int>& errors);
     bool report_single_thread_open(dstd::StringView dir,
                                    dstd::StringView prefix, bool print_now);
+    /// Opens `dir` and times the open; fails the run when it does not open.
+    dstd::Optional<TimedSnapshot> open_timed(dstd::StringView dir);
+    /// Closes `writer` in a task of that name; a failed close clears `ok`.
+    void close_writer(Runtime& runtime, Writer& writer,
+                      dstd::CStringView task_name, dstd::StringView dir,
+                      std::atomic<bool>& ok);
 };
 
 QueryRow query_row(dstd::String op, std::uint64_t count, std::uint64_t nanos,
@@ -1129,18 +1145,18 @@ void Bench::print_write_row(const WriteRow& row) {
     const auto writes_of = [&counts](store::engine::io_fault::WriteKind kind) {
         return counts.writes[static_cast<std::size_t>(kind)];
     };
+    // The write count and the bytes of one kind, as two columns.
+    const auto written = [&](store::engine::io_fault::WriteKind kind) {
+        return dstd::fmt<"{}\t{}">(writes_of(kind), indexed(counts, kind));
+    };
     const dstd::String line = dstd::fmt_join<"\t">(
         row.mode, row.threads, row.payload, fixed(seconds, 6),
         fixed(gib_per_s, 4), fixed(row.seconds_flushed, 6),
         fixed(row.seconds_compacted, 6),
-        writes_of(store::engine::io_fault::WriteKind::Extent),
-        indexed(counts, store::engine::io_fault::WriteKind::Extent),
-        writes_of(store::engine::io_fault::WriteKind::Big),
-        indexed(counts, store::engine::io_fault::WriteKind::Big),
-        writes_of(store::engine::io_fault::WriteKind::Record),
-        indexed(counts, store::engine::io_fault::WriteKind::Record),
-        writes_of(store::engine::io_fault::WriteKind::Header),
-        indexed(counts, store::engine::io_fault::WriteKind::Header),
+        written(store::engine::io_fault::WriteKind::Extent),
+        written(store::engine::io_fault::WriteKind::Big),
+        written(store::engine::io_fault::WriteKind::Record),
+        written(store::engine::io_fault::WriteKind::Header),
         indexed(counts, store::engine::io_fault::WriteKind::Footer),
         indexed(counts, store::engine::io_fault::WriteKind::Trailer),
         counts.syncs, total, fixed(write_amp, 4), row.disk_bytes,
@@ -1220,16 +1236,6 @@ bool Bench::report_single_thread_open(dstd::StringView dir,
 
 bool Bench::check_write_row(const WriteRow& row) {
     const auto& counts = row.counts;
-    const std::size_t extent =
-        static_cast<std::size_t>(store::engine::io_fault::WriteKind::Extent);
-    const std::size_t record =
-        static_cast<std::size_t>(store::engine::io_fault::WriteKind::Record);
-    const std::size_t header =
-        static_cast<std::size_t>(store::engine::io_fault::WriteKind::Header);
-    const std::size_t footer =
-        static_cast<std::size_t>(store::engine::io_fault::WriteKind::Footer);
-    const std::size_t trailer =
-        static_cast<std::size_t>(store::engine::io_fault::WriteKind::Trailer);
     bool ok = true;
     const auto require = [&](bool condition, dstd::StringView what) {
         if (!condition) {
@@ -1243,20 +1249,60 @@ bool Bench::check_write_row(const WriteRow& row) {
     require(row.keys > 0, "no keys");
     require(row.read_keys == row.keys, "the keys read back differ");
     require(row.disk_bytes > 0, "no bytes on disk");
-    require(counts.writes[extent] > 0, "no extent write");
-    require(counts.bytes[extent] > 0, "no extent bytes");
-    require(counts.writes[record] > 0, "no record write");
-    require(counts.bytes[record] > 0, "no record bytes");
-    require(counts.writes[header] > 0, "no header write");
-    require(counts.bytes[header] > 0, "no header bytes");
-    require(counts.bytes[footer] > 0, "no footer bytes");
-    require(counts.bytes[trailer] > 0, "no trailer bytes");
+    // A kind with no write count is checked by its bytes alone.
+    struct KindCheck {
+        store::engine::io_fault::WriteKind kind;
+        const char* no_writes;
+        const char* no_bytes;
+    };
+    constexpr KindCheck KIND_CHECKS[] = {
+        {store::engine::io_fault::WriteKind::Extent, "no extent write",
+         "no extent bytes"},
+        {store::engine::io_fault::WriteKind::Record, "no record write",
+         "no record bytes"},
+        {store::engine::io_fault::WriteKind::Header, "no header write",
+         "no header bytes"},
+        {store::engine::io_fault::WriteKind::Footer, nullptr,
+         "no footer bytes"},
+        {store::engine::io_fault::WriteKind::Trailer, nullptr,
+         "no trailer bytes"}};
+    for (const KindCheck& check : KIND_CHECKS) {
+        const auto slot = static_cast<std::size_t>(check.kind);
+        if (check.no_writes != nullptr) {
+            require(counts.writes[slot] > 0, check.no_writes);
+        }
+        require(counts.bytes[slot] > 0, check.no_bytes);
+    }
     require(counts.syncs > 0, "no sync");
     const std::uint64_t total = total_bytes(counts);
     // Extents are compressed, so the bytes written can be fewer than the
     // payload; the reads of each run check that every row is there.
     require(total > 0, "no bytes written");
     return ok;
+}
+
+dstd::Optional<TimedSnapshot> Bench::open_timed(dstd::StringView dir) {
+    const auto started = dstd::steady_now();
+    auto opened = Snapshot::open(dir);
+    const std::uint64_t nanos = nanos_between(started, dstd::steady_now());
+    if (!opened) {
+        fail(dstd::fmt<"snapshot of {}: {}">(dir, to_std(opened.error())));
+        return dstd::nullopt;
+    }
+    return TimedSnapshot{std::move(*opened), nanos};
+}
+
+void Bench::close_writer(Runtime& runtime, Writer& writer,
+                         dstd::CStringView task_name, dstd::StringView dir,
+                         std::atomic<bool>& ok) {
+    require_ran(runtime.block_on(
+        coro::named(task_name.c_str(), [&]() -> coro::CoroTask<void> {
+            auto closed = co_await writer.close();
+            if (!closed) {
+                fail(dstd::fmt<"close of {}: {}">(dir, to_std(closed.error())));
+                ok.store(false, std::memory_order_relaxed);
+            }
+        }())));
 }
 
 std::uint64_t Bench::count_keys(dstd::StringView dir) {
@@ -1471,17 +1517,11 @@ bool Bench::query_store(const Workload& workload, dstd::StringView dir,
         }
         cold = std::move(*opened_cold);
     }
-    const auto open_started = dstd::steady_now();
-    auto opened = Snapshot::open(dir);
-    const std::uint64_t open_nanos =
-        nanos_between(open_started, dstd::steady_now());
-    if (!opened) {
-        fail(dstd::fmt<"snapshot of {}: {}">(dir, to_std(opened.error())));
-        return false;
-    }
-    Snapshot snapshot = std::move(*opened);
+    auto warm = open_timed(dir);
+    if (!warm) return false;
+    Snapshot snapshot = std::move(warm->snapshot);
     query_rows.push_back(query_row(
-        "open", 1, open_nanos, cold_rss,
+        "open", 1, warm->nanos, cold_rss,
         dstd::fmt<"warm ms reported, cold={} ms (cold ms list={} files={} "
                   "tables={}), rss_growth of the cold open, {}">(
             format_ms(cold_nanos), format_ms_value(cold->open_stats().ms_list),
@@ -1514,10 +1554,15 @@ bool Bench::query_store(const Workload& workload, dstd::StringView dir,
 
     const ValuePool values(workload.value_bytes, opt.trace_values);
     std::uint64_t mismatches = 0;
-    {
+    // One row of point gets; `is_wrong` marks an answer the row counts as a
+    // mismatch.
+    const auto time_gets = [&](dstd::CStringView op,
+                               dstd::Span<const QueryItem> items,
+                               auto is_wrong) {
+        mismatches = 0;
         const std::uint64_t rss = dftu::bench::peak_heap_bytes();
         const auto started = dstd::steady_now();
-        for (const QueryItem& item : plan.hits) {
+        for (const QueryItem& item : items) {
             auto found =
                 snapshot.get(namespace_spec, plan.scopes[item.scope],
                              ByteView{item.key.data(), item.key.size()});
@@ -1525,44 +1570,35 @@ bool Bench::query_store(const Workload& workload, dstd::StringView dir,
                 fail(dstd::fmt<"get of {}: {}">(dir, to_std(found.error())));
                 return false;
             }
-            const auto& value = *found;
-            if (!value.has_value() ||
-                dftracer::utils::dstd::StringView(
-                    reinterpret_cast<const char*>(value->bytes().data()),
-                    value->bytes().size()) !=
-                    values.for_key(item.key.data(), item.key.size())) {
-                ++mismatches;
-            }
+            if (is_wrong(item, *found)) ++mismatches;
         }
         const std::uint64_t nanos = nanos_between(started, dstd::steady_now());
         query_rows.push_back(query_row(
-            "get_hit", plan.hits.size(), nanos, rss,
+            op.c_str(), items.size(), nanos, rss,
             dstd::fmt<"mismatches={} {}">(
                 mismatches, format_read_stats(snapshot.read_stats()))));
+        return true;
+    };
+    if (!time_gets(
+            "get_hit", plan.hits,
+            [&](const QueryItem& item, const auto& value) {
+                return !value.has_value() ||
+                       dftracer::utils::dstd::StringView(
+                           reinterpret_cast<const char*>(value->bytes().data()),
+                           value->bytes().size()) !=
+                           values.for_key(item.key.data(), item.key.size());
+            })) {
+        return false;
     }
     if (mismatches > 0) {
         fail(dstd::fmt<"{} point gets of {} did not return the value written">(
             mismatches, dir));
     }
-    mismatches = 0;
-    {
-        const std::uint64_t rss = dftu::bench::peak_heap_bytes();
-        const auto started = dstd::steady_now();
-        for (const QueryItem& item : plan.misses) {
-            auto found =
-                snapshot.get(namespace_spec, plan.scopes[item.scope],
-                             ByteView{item.key.data(), item.key.size()});
-            if (!found) {
-                fail(dstd::fmt<"get of {}: {}">(dir, to_std(found.error())));
-                return false;
-            }
-            if (found->has_value()) ++mismatches;
-        }
-        const std::uint64_t nanos = nanos_between(started, dstd::steady_now());
-        query_rows.push_back(query_row(
-            "get_miss", plan.misses.size(), nanos, rss,
-            dstd::fmt<"mismatches={} {}">(
-                mismatches, format_read_stats(snapshot.read_stats()))));
+    if (!time_gets("get_miss", plan.misses,
+                   [](const QueryItem&, const auto& value) {
+                       return value.has_value();
+                   })) {
+        return false;
     }
     if (mismatches > 0) {
         fail(dstd::fmt<"{} absent keys of {} were found">(mismatches, dir));
@@ -1667,21 +1703,26 @@ ScopeRow Bench::run_scope_case(Runtime& runtime, std::uint64_t scopes) {
     std::atomic<bool> ok{true};
     std::uint64_t new_scope_nanos = 0;
     std::uint64_t commit_nanos = 0;
+    // One commit of one key to one scope. The batch holds a copy of the key.
+    const auto commit_one = [&](std::uint64_t scope_index,
+                                std::uint32_t ordinal) {
+        const ScopeKey scope_key =
+            ScopeKey::file(dstd::fmt<"/bench/s{}.dft">(scope_index));
+        Batch batch = writer->batch(*namespace_id, scope_key, 0);
+        const auto key =
+            make_key(0, ordinal, static_cast<std::uint32_t>(scope_index));
+        batch.put(ByteView{key.data(), key.size()},
+                  ByteView{value.data(), value.size()});
+        return commit_retrying(*writer, std::move(batch), COMMIT_ATTEMPTS);
+    };
     require_ran(runtime.block_on(
         coro::named("store_bench scopes", [&]() -> coro::CoroTask<void> {
             std::uint32_t ordinal = 0;
             const auto new_started = dstd::steady_now();
             for (std::uint64_t at = 0; at < scopes; ++at) {
-                const ScopeKey scope_key =
-                    ScopeKey::file(dstd::fmt<"/bench/s{}.dft">(at));
-                Batch batch = writer->batch(*namespace_id, scope_key, 0);
-                const auto key =
-                    make_key(0, ordinal, static_cast<std::uint32_t>(at));
+                auto commit = commit_one(at, ordinal);
                 ordinal += 1;
-                batch.put(ByteView{key.data(), key.size()},
-                          ByteView{value.data(), value.size()});
-                const bool committed = co_await commit_retrying(
-                    *writer, std::move(batch), COMMIT_ATTEMPTS);
+                const bool committed = co_await std::move(commit);
                 if (!committed) {
                     ok.store(false, std::memory_order_relaxed);
                     co_return;
@@ -1693,17 +1734,9 @@ ScopeRow Bench::run_scope_case(Runtime& runtime, std::uint64_t scopes) {
             std::mt19937_64 random(0x5EEDBEEFULL);
             const auto commit_started = dstd::steady_now();
             for (std::uint64_t at = 0; at < opt.commits; ++at) {
-                const std::uint64_t scope_index = random() % scopes;
-                const ScopeKey scope_key =
-                    ScopeKey::file(dstd::fmt<"/bench/s{}.dft">(scope_index));
-                Batch batch = writer->batch(*namespace_id, scope_key, 0);
-                const auto key = make_key(
-                    0, ordinal, static_cast<std::uint32_t>(scope_index));
+                auto commit = commit_one(random() % scopes, ordinal);
                 ordinal += 1;
-                batch.put(ByteView{key.data(), key.size()},
-                          ByteView{value.data(), value.size()});
-                const bool committed = co_await commit_retrying(
-                    *writer, std::move(batch), COMMIT_ATTEMPTS);
+                const bool committed = co_await std::move(commit);
                 if (!committed) {
                     ok.store(false, std::memory_order_relaxed);
                     co_return;
@@ -1711,14 +1744,7 @@ ScopeRow Bench::run_scope_case(Runtime& runtime, std::uint64_t scopes) {
             }
             commit_nanos = nanos_between(commit_started, dstd::steady_now());
         }())));
-    require_ran(runtime.block_on(
-        coro::named("store_bench scopes close", [&]() -> coro::CoroTask<void> {
-            auto closed = co_await writer->close();
-            if (!closed) {
-                fail(dstd::fmt<"close of {}: {}">(dir, to_std(closed.error())));
-                ok.store(false, std::memory_order_relaxed);
-            }
-        }())));
+    close_writer(runtime, *writer, "store_bench scopes close", dir, ok);
     if (!ok.load()) fail(dstd::fmt<"scope case of {} scopes">(scopes));
     row.ns_new_scope =
         static_cast<double>(new_scope_nanos) / static_cast<double>(scopes);
@@ -1797,14 +1823,7 @@ bool Bench::write_fold(Runtime& runtime, dstd::StringView dir,
                 }
             }
         }())));
-    require_ran(runtime.block_on(
-        coro::named("store_bench fold close", [&]() -> coro::CoroTask<void> {
-            auto closed = co_await writer->close();
-            if (!closed) {
-                fail(dstd::fmt<"close of {}: {}">(dir, to_std(closed.error())));
-                ok.store(false, std::memory_order_relaxed);
-            }
-        }())));
+    close_writer(runtime, *writer, "store_bench fold close", dir, ok);
     if (!ok.load()) {
         fail(dstd::fmt<"fold write of {} failed">(dir));
         return false;
@@ -1963,17 +1982,11 @@ bool Bench::grow_reads(dstd::StringView label, dstd::StringView state,
                        const NamespaceSpec& namespace_spec,
                        const ScopeKey& scope, std::uint64_t total,
                        std::uint64_t last_refresh) {
-    const auto open_started = dstd::steady_now();
-    auto opened = Snapshot::open(dir);
-    const std::uint64_t open_nanos =
-        nanos_between(open_started, dstd::steady_now());
-    if (!opened) {
-        fail(dstd::fmt<"snapshot of {}: {}">(dir, to_std(opened.error())));
-        return false;
-    }
-    Snapshot snapshot = std::move(*opened);
+    auto opened = open_timed(dir);
+    if (!opened) return false;
+    Snapshot snapshot = std::move(opened->snapshot);
     print_grow_row(
-        grow_row(label, state, "open", 1, open_nanos,
+        grow_row(label, state, "open", 1, opened->nanos,
                  format_stats(snapshot.open_stats(), snapshot.read_stats())));
     const DiskUse use = disk_use(dir);
     print_grow_row(

@@ -64,60 +64,41 @@ plugins::host::ConfigTree config_of(dstd::StringView json) {
     return std::move(*tree);
 }
 
-}  // namespace
-
-TEST_CASE("a declared reads() narrows on_batch to exactly those columns") {
+// Runs the projection plugin under `config` and checks what its probe saw;
+// the args.x column is there in both shapes.
+void check_probe(dstd::StringView config, dstd::StringView num_columns,
+                 dstd::StringView columns) {
+    INFO("config: ", config);
     auto set = plugins::host::Plugins::builder()
-                   .add(READS_PROJECTION_PLUGIN_PATH,
-                        config_of(R"({"declare_reads": true})"))
+                   .add(READS_PROJECTION_PLUGIN_PATH, config_of(config))
                    .build();
-    INFO((set.has_value() ? dstd::String{}
-                          : dstd::String(set.error().message())));
-    REQUIRE(set.has_value());
-
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    View view = View::from_files({make_trace(env)});
     plugins::host::PluginRun run =
-        test_plugin_common::run_set(*set, view, "reads-projection");
+        test_plugin_common::require_run(set, make_trace, "reads-projection");
 
     CHECK(test_plugin_common::result_text(run, "reads_probe.num_columns") ==
-          "3");
+          num_columns);
     CHECK(test_plugin_common::result_text(run, "reads_probe.columns") ==
-          "args.x,cat,dur");
+          columns);
     CHECK(test_plugin_common::result_text(run, "reads_probe.has_args_x") ==
           "1");
     CHECK(test_plugin_common::result_text(run, "reads_probe.args_x_sum") ==
           "190.000000");
 }
 
+}  // namespace
+
+TEST_CASE("a declared reads() narrows on_batch to exactly those columns") {
+    check_probe(R"({"declare_reads": true})", "3", "args.x,cat,dur");
+}
+
 TEST_CASE(
     "no declared reads() materializes every fixed column plus one per arg "
     "key") {
-    auto set = plugins::host::Plugins::builder()
-                   .add(READS_PROJECTION_PLUGIN_PATH,
-                        config_of(R"({"declare_reads": false})"))
-                   .build();
-    INFO((set.has_value() ? dstd::String{}
-                          : dstd::String(set.error().message())));
-    REQUIRE(set.has_value());
-
-    dftu_utils_test::TestEnvironment env(0);
-    REQUIRE(env.is_valid());
-    View view = View::from_files({make_trace(env)});
-    plugins::host::PluginRun run =
-        test_plugin_common::run_set(*set, view, "reads-projection");
-
     // 7 fixed columns (name, cat, pid, tid, ts, dur, ph) plus 5 distinct arg
     // keys (x, y, z, w, v): strictly more than the declared case's 3.
-    CHECK(test_plugin_common::result_text(run, "reads_probe.num_columns") ==
-          "12");
-    CHECK(test_plugin_common::result_text(run, "reads_probe.columns") ==
-          "args.v,args.w,args.x,args.y,args.z,cat,dur,name,ph,pid,tid,ts");
-    CHECK(test_plugin_common::result_text(run, "reads_probe.has_args_x") ==
-          "1");
-    CHECK(test_plugin_common::result_text(run, "reads_probe.args_x_sum") ==
-          "190.000000");
+    check_probe(R"({"declare_reads": false})", "12",
+                "args.v,args.w,args.x,args.y,args.z,cat,dur,name,ph,pid,tid,"
+                "ts");
 }
 
 TEST_CASE("a path-decoded file hands the plugin its own columns") {

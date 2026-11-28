@@ -4,13 +4,12 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/memory/detail/constants.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <doctest/doctest.h>
 
 #include <cstdlib>
-#include <cstring>
 
 using namespace dftracer::utils;
 
@@ -38,63 +37,29 @@ void clear_memory_env() {
     }
 }
 
-}  // namespace
-
-TEST_CASE("the common and memory constant sets agree") {
-    CHECK(std::strcmp(dftracer::utils::common::constants::memory_settings::
-                          MEMORY_BACKEND_ENV,
-                      memory::detail::constants::MEMORY_BACKEND_ENV) == 0);
-    CHECK(std::strcmp(
-              dftracer::utils::common::constants::memory_settings::DECAY_MS_ENV,
-              memory::detail::constants::DECAY_MS_ENV) == 0);
-    CHECK(std::strcmp(
+/// The four memory variables, each set until this goes out of scope.
+struct MemoryEnv {
+    MemoryEnv(dstd::CStringView budget, dstd::CStringView cap,
+              dstd::CStringView limit, dstd::CStringView spill)
+        : budget_var(
               dftracer::utils::common::constants::memory_settings::BUDGET_ENV,
-              memory::detail::constants::BUDGET_ENV) == 0);
-    CHECK(
-        std::strcmp(
-            dftracer::utils::common::constants::memory_settings::HARD_LIMIT_ENV,
-            memory::detail::constants::HARD_LIMIT_ENV) == 0);
-    CHECK(std::strcmp(dftracer::utils::common::constants::memory_settings::
-                          LIMIT_HEADROOM_ENV,
-                      memory::detail::constants::LIMIT_HEADROOM_ENV) == 0);
-    CHECK(std::strcmp(dftracer::utils::common::constants::memory_settings::
-                          SPILL_HEADROOM_ENV,
-                      memory::detail::constants::SPILL_HEADROOM_ENV) == 0);
-    CHECK(std::strcmp(
-              dftracer::utils::common::constants::memory_settings::DEBUG_ENV,
-              memory::detail::constants::DEBUG_ENV) == 0);
-    CHECK(
-        std::strcmp(
-            dftracer::utils::common::constants::memory_settings::EXIT_CHECK_ENV,
-            memory::detail::constants::EXIT_CHECK_ENV) == 0);
+              budget),
+          cap_var(dftracer::utils::common::constants::memory_settings::
+                      HARD_LIMIT_ENV,
+                  cap),
+          limit_var(dftracer::utils::common::constants::memory_settings::
+                        LIMIT_HEADROOM_ENV,
+                    limit),
+          spill_var(dftracer::utils::common::constants::memory_settings::
+                        SPILL_HEADROOM_ENV,
+                    spill) {}
+    EnvVar budget_var;
+    EnvVar cap_var;
+    EnvVar limit_var;
+    EnvVar spill_var;
+};
 
-    CHECK(
-        dftracer::utils::common::constants::memory_settings::DEFAULT_DECAY_MS ==
-        memory::detail::constants::DEFAULT_DECAY_MS);
-    CHECK(dftracer::utils::common::constants::memory_settings::
-              DEFAULT_BUDGET_BYTES ==
-          memory::detail::constants::DEFAULT_BUDGET_BYTES);
-    CHECK(dftracer::utils::common::constants::memory_settings::
-              DEFAULT_HARD_LIMIT_BYTES ==
-          memory::detail::constants::DEFAULT_HARD_LIMIT_BYTES);
-    CHECK(dftracer::utils::common::constants::memory_settings::
-              LIMIT_HEADROOM_PERCENT ==
-          memory::detail::constants::LIMIT_HEADROOM_PERCENT);
-    CHECK(dftracer::utils::common::constants::memory_settings::
-              LIMIT_HEADROOM_MIN_BYTES ==
-          memory::detail::constants::LIMIT_HEADROOM_MIN_BYTES);
-    CHECK(dftracer::utils::common::constants::memory_settings::
-              SPILL_HEADROOM_PERCENT ==
-          memory::detail::constants::SPILL_HEADROOM_PERCENT);
-    CHECK(dftracer::utils::common::constants::memory_settings::
-              SPILL_HEADROOM_MIN_BYTES ==
-          memory::detail::constants::SPILL_HEADROOM_MIN_BYTES);
-    CHECK(dftracer::utils::common::constants::memory_settings::DEFAULT_DEBUG ==
-          memory::detail::constants::DEFAULT_DEBUG);
-    CHECK(dftracer::utils::common::constants::memory_settings::
-              DEFAULT_EXIT_CHECK ==
-          memory::detail::constants::DEFAULT_EXIT_CHECK);
-}
+}  // namespace
 
 TEST_CASE("unset variables leave every field at its default") {
     clear_memory_env();
@@ -108,18 +73,7 @@ TEST_CASE("unset variables leave every field at its default") {
 
 TEST_CASE("values read as bytes or with a unit") {
     clear_memory_env();
-    EnvVar budget(
-        dftracer::utils::common::constants::memory_settings::BUDGET_ENV,
-        "67108864");
-    EnvVar cap(
-        dftracer::utils::common::constants::memory_settings::HARD_LIMIT_ENV,
-        "1GiB");
-    EnvVar limit(
-        dftracer::utils::common::constants::memory_settings::LIMIT_HEADROOM_ENV,
-        "300MB");
-    EnvVar spill(
-        dftracer::utils::common::constants::memory_settings::SPILL_HEADROOM_ENV,
-        "5MB");
+    MemoryEnv env("67108864", "1GiB", "300MB", "5MB");
     auto config = common::memory_config_from_env();
     REQUIRE(config);
     CHECK(config->budget == 64 * MIB);
@@ -151,20 +105,19 @@ TEST_CASE("a bad value is refused and names its variable") {
 TEST_CASE("memory statuses map to error codes") {
     static_assert(common::error_code_of(memory::Status::OverBudget) ==
                   dftracer::utils::common::ErrorCode::MemoryBudgetExceeded);
-    CHECK(common::error_code_of(memory::Status::OverBudget) ==
-          dftracer::utils::common::ErrorCode::MemoryBudgetExceeded);
-    CHECK(common::error_code_of(memory::Status::OverCap) ==
-          dftracer::utils::common::ErrorCode::MemoryBudgetExceeded);
-    CHECK(common::error_code_of(memory::Status::Pending) ==
-          dftracer::utils::common::ErrorCode::MemoryBudgetExceeded);
-    CHECK(common::error_code_of(memory::Status::PoolTableFull) ==
-          dftracer::utils::common::ErrorCode::Internal);
-    CHECK(common::error_code_of(memory::Status::SlotTableFull) ==
-          dftracer::utils::common::ErrorCode::Internal);
-    CHECK(common::error_code_of(memory::Status::Ok) ==
-          dftracer::utils::common::ErrorCode::Unknown);
-    CHECK(common::error_code_of(memory::Status::Cancelled) ==
-          dftracer::utils::common::ErrorCode::Unknown);
+    const dstd::Pair<memory::Status, common::ErrorCode> cases[] = {
+        {memory::Status::OverBudget, common::ErrorCode::MemoryBudgetExceeded},
+        {memory::Status::OverCap, common::ErrorCode::MemoryBudgetExceeded},
+        {memory::Status::Pending, common::ErrorCode::MemoryBudgetExceeded},
+        {memory::Status::PoolTableFull, common::ErrorCode::Internal},
+        {memory::Status::SlotTableFull, common::ErrorCode::Internal},
+        {memory::Status::Ok, common::ErrorCode::Unknown},
+        {memory::Status::Cancelled, common::ErrorCode::Unknown},
+    };
+    for (const auto& [status, code] : cases) {
+        CAPTURE(static_cast<int>(status));
+        CHECK(common::error_code_of(status) == code);
+    }
 
     CHECK(dstd::String(common::error_code_name(
               dftracer::utils::common::ErrorCode::MemoryBudgetExceeded)) ==
@@ -192,18 +145,7 @@ TEST_CASE("a failed reservation maps to the budget error") {
 // per process.
 TEST_CASE("env values reach memory::configure once per process") {
     clear_memory_env();
-    EnvVar budget(
-        dftracer::utils::common::constants::memory_settings::BUDGET_ENV,
-        "512MB");
-    EnvVar cap(
-        dftracer::utils::common::constants::memory_settings::HARD_LIMIT_ENV,
-        "8GB");
-    EnvVar limit(
-        dftracer::utils::common::constants::memory_settings::LIMIT_HEADROOM_ENV,
-        "10MB");
-    EnvVar spill(
-        dftracer::utils::common::constants::memory_settings::SPILL_HEADROOM_ENV,
-        "5MB");
+    MemoryEnv env("512MB", "8GB", "10MB", "5MB");
     REQUIRE(common::configure_memory_from_env());
     memory::Config applied = memory::config();
     CHECK(applied.budget == 512 * MIB);

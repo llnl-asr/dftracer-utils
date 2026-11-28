@@ -10,6 +10,7 @@
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/fileio/lines/sources/async_streaming_gz_line_generator.h>
 #include <doctest/doctest.h>
+#include <fileio/lines/sources/collected.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
@@ -17,32 +18,10 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::fileio::lines::sources;
 using namespace dftracer::utils::fileio::lines;
 using namespace dftracer::utils::coro;
+using line_source_test::collect_lines;
+using line_source_test::Collected;
 
 namespace {
-
-struct Collected {
-    dstd::Vector<dstd::String> lines;
-    dstd::Optional<dstd::Error> error;
-
-    dstd::Result<int> status() const {
-        if (error) return dstd::Result<int>(*error);
-        return 0;
-    }
-};
-
-CoroTask<Collected> collect_lines(AsyncGenerator<dstd::Result<Line>> gen) {
-    Collected out;
-    while (true) {
-        auto next = co_await gen.next();
-        if (!next) break;
-        if (!*next) {
-            out.error = next->error();
-            break;
-        }
-        out.lines.push_back(dstd::String((*next)->content));
-    }
-    co_return out;
-}
 
 dstd::Vector<dstd::String> lines_of(dstd::Result<Collected> collected) {
     auto out = dftu_utils_test::ok(std::move(collected));

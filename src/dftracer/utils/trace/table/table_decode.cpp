@@ -1100,10 +1100,10 @@ dstd::Result<Decoded> decode_lines(const Header& header,
                     }
                     out.columns[i] = std::move(*list);
                 } else if (type == TypeId::String) {
-                    dstd::Vector<const StringPart*> parts;
+                    dstd::Vector<const StringPart*> string_parts;
                     for (const Chunk& ch : chunks)
-                        parts.push_back(&ch.parts[part_of[i]]);
-                    auto text = string_series(parts, c.valid, nrows);
+                        string_parts.push_back(&ch.parts[part_of[i]]);
+                    auto text = string_series(string_parts, c.valid, nrows);
                     if (!text) {
                         errors[i] = text.error();
                         continue;

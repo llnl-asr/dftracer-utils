@@ -11,9 +11,29 @@
 #include <dftracer/utils/plugins/host/port_plan.h>
 #include <dftracer/utils/plugins/host/state_registry.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <utility>
 
 namespace dftracer::utils::plugins::host {
+
+/// The registries a plugin factory adds names to.
+enum class Registry : std::uint8_t {
+    Op,
+    Udf,
+    Udaf,
+    Provider,
+    Node,
+    FileFormat,
+    Sink,
+    IndexExtension,
+};
+
+inline constexpr std::size_t REGISTRY_COUNT = 8;
+
+constexpr std::size_t registry_index(Registry kind) noexcept {
+    return static_cast<std::size_t>(kind);
+}
 
 /// The host a plugin factory receives. It answers only the registration
 /// groups - DFTU_SVC_OPS, DFTU_SVC_AGG, DFTU_SVC_PORTS, DFTU_SVC_PROVIDERS,
@@ -72,83 +92,15 @@ class BuildHost {
 
     StateRegistry& states() { return states_; }
 
-    /// The op names the factory registered with dftu_op_register, moved out
-    /// once it returns. The loader must unregister each of these before it
-    /// dlcloses the plugin, or the registry keeps a dangling name and fn.
-    dstd::Vector<dstd::String> take_registered_ops() {
-        return std::move(registered_ops_);
+    /// The names the factory registered into the registry `kind`, moved out
+    /// once it returns. The loader must unregister each of them before it
+    /// dlcloses the plugin, or the registry keeps a dangling name and vtable.
+    dstd::Vector<dstd::String> take_registered(Registry kind) {
+        return std::move(registered(kind));
     }
 
-    dstd::Vector<dstd::String>& registered_ops() { return registered_ops_; }
-
-    /// The UDF names the factory registered with
-    /// dftu_svc_ops::register_udf; unregistered before dlclose, as the ops
-    /// are.
-    dstd::Vector<dstd::String> take_registered_udfs() {
-        return std::move(registered_udfs_);
-    }
-
-    dstd::Vector<dstd::String>& registered_udfs() { return registered_udfs_; }
-
-    /// The UDAF names the factory registered with
-    /// dftu_svc_ops::register_udaf; unregistered before dlclose, as the UDFs
-    /// are.
-    dstd::Vector<dstd::String> take_registered_udafs() {
-        return std::move(registered_udafs_);
-    }
-
-    dstd::Vector<dstd::String>& registered_udafs() { return registered_udafs_; }
-
-    /// The provider names the factory registered with
-    /// dftu_svc_providers::register_provider, moved out once it returns. The
-    /// loader must unregister each of these before it dlcloses the plugin, or
-    /// the provider registry keeps a dangling vt/self.
-    dstd::Vector<dstd::String> take_registered_providers() {
-        return std::move(registered_providers_);
-    }
-
-    dstd::Vector<dstd::String>& registered_providers() {
-        return registered_providers_;
-    }
-
-    /// The node names the factory registered with
-    /// dftu_svc_nodes::register_node; unregistered before dlclose, as the
-    /// providers are.
-    dstd::Vector<dstd::String> take_registered_nodes() {
-        return std::move(registered_nodes_);
-    }
-
-    dstd::Vector<dstd::String>& registered_nodes() { return registered_nodes_; }
-
-    /// The file format names the factory registered with
-    /// dftu_svc_file_formats::register_format; unregistered before dlclose, as
-    /// the providers are.
-    dstd::Vector<dstd::String> take_registered_file_formats() {
-        return std::move(registered_file_formats_);
-    }
-
-    dstd::Vector<dstd::String>& registered_file_formats() {
-        return registered_file_formats_;
-    }
-
-    /// The sink names the factory registered with
-    /// dftu_svc_file_formats::register_sink; unregistered before dlclose, as
-    /// the formats are.
-    dstd::Vector<dstd::String> take_registered_sinks() {
-        return std::move(registered_sinks_);
-    }
-
-    dstd::Vector<dstd::String>& registered_sinks() { return registered_sinks_; }
-
-    /// The index extension names registered with
-    /// dftu_svc_index::register_extension; unregistered before dlclose, as the
-    /// providers are.
-    dstd::Vector<dstd::String> take_registered_index_extensions() {
-        return std::move(registered_index_extensions_);
-    }
-
-    dstd::Vector<dstd::String>& registered_index_extensions() {
-        return registered_index_extensions_;
+    dstd::Vector<dstd::String>& registered(Registry kind) {
+        return registered_[registry_index(kind)];
     }
 
     /// The channel ends and phase results the factory declared through
@@ -165,14 +117,7 @@ class BuildHost {
     dstd::SharedPtr<PluginMemory> memory_;
     dstd::String denied_;
     StateRegistry states_;
-    dstd::Vector<dstd::String> registered_ops_;
-    dstd::Vector<dstd::String> registered_udfs_;
-    dstd::Vector<dstd::String> registered_udafs_;
-    dstd::Vector<dstd::String> registered_providers_;
-    dstd::Vector<dstd::String> registered_nodes_;
-    dstd::Vector<dstd::String> registered_file_formats_;
-    dstd::Vector<dstd::String> registered_sinks_;
-    dstd::Vector<dstd::String> registered_index_extensions_;
+    dstd::Vector<dstd::String> registered_[REGISTRY_COUNT];
     dftu_plugin_host host_{};
 };
 

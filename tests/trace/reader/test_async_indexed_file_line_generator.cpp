@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer_factory.h>
@@ -13,6 +14,7 @@
 #include <generator_ok.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/reader/built_indexer.h>
 
 using namespace dftracer::utils::trace::reader;
 using namespace dftracer::utils::fileio::lines;
@@ -63,116 +65,99 @@ static CoroTask<dstd::Vector<LineCopy>> collect_line_copies(
     co_return result;
 }
 
+static void build_test_index(dstd::CStringView gz_path,
+                             std::size_t checkpoint_size) {
+    auto indexer = built_indexer_helpers::built_indexer(gz_path, "",
+                                                        checkpoint_size, true);
+}
+
+static dftracer::utils::trace::reader::IndexedFileLineIteratorConfig
+line_range_config(dstd::CStringView gz_path, std::size_t start,
+                  std::size_t end) {
+    return dftracer::utils::trace::reader::IndexedFileLineIteratorConfig()
+        .with_file(gz_path, dstd::fmt<"{}.idx">(gz_path))
+        .with_line_range(start, end);
+}
+
+static dstd::Vector<dstd::String> read_lines(
+    const dftracer::utils::trace::reader::IndexedFileLineIteratorConfig&
+        config) {
+    auto gen = dftu_utils_test::ok_items(async_indexed_file_lines(config));
+    auto task = collect_lines(std::move(gen));
+    return dftu_utils_test::ok(task.get());
+}
+
+static dstd::Vector<LineCopy> read_line_copies(
+    const dftracer::utils::trace::reader::IndexedFileLineIteratorConfig&
+        config) {
+    auto gen = dftu_utils_test::ok_items(async_indexed_file_lines(config));
+    auto task = collect_line_copies(std::move(gen));
+    return dftu_utils_test::ok(task.get());
+}
+
+struct IndexedTestFile {
+    TestEnvironment env;
+    dstd::String gz_path;
+
+    IndexedTestFile(std::size_t lines, std::size_t checkpoint_size)
+        : env(lines), gz_path(env.create_test_gzip_file()) {
+        build_test_index(gz_path, checkpoint_size);
+    }
+};
+
+static dstd::String test_line(int id) {
+    return dstd::fmt<"{\"id\": {}, \"message\": \"Test message {}\"}">(id, id);
+}
+
+// `lines` is `count` lines that run from test line `first` to `last`.
+static void check_lines(dstd::Span<const dstd::String> lines, std::size_t count,
+                        int first, int last) {
+    REQUIRE(lines.size() == count);
+    CHECK(lines[0] == test_line(first));
+    CHECK(lines[count - 1] == test_line(last));
+}
+
+static void check_line_range(std::size_t total, std::size_t start,
+                             std::size_t end, std::size_t count, int first,
+                             int last) {
+    IndexedTestFile file(total, 1024);
+    check_lines(read_lines(line_range_config(file.gz_path, start, end)), count,
+                first, last);
+}
+
 TEST_SUITE("AsyncIndexedFileLineGenerator") {
     TEST_CASE("Basic Operations with Line Range" * doctest::test_suite("vg")) {
         SUBCASE("Read entire indexed file") {
-            TestEnvironment env(10);
-            dstd::String gz_path = env.create_test_gzip_file();
-
-            auto indexer =
-                dftu_utils_test::create_indexer(gz_path, "", 1024, true);
-            REQUIRE(indexer != nullptr);
-            dftu_utils_test::build_indexer(*indexer);
-
-            auto config =
-                dftracer::utils::trace::reader::IndexedFileLineIteratorConfig()
-                    .with_file(gz_path, dstd::fmt<"{}.idx">(gz_path))
-                    .with_line_range(1, 10);
-
-            auto gen =
-                dftu_utils_test::ok_items(async_indexed_file_lines(config));
-            auto task = collect_lines(std::move(gen));
-            auto lines = dftu_utils_test::ok(task.get());
-
-            REQUIRE(lines.size() == 10);
-            CHECK(lines[0] == "{\"id\": 1, \"message\": \"Test message 1\"}");
-            CHECK(lines[9] == "{\"id\": 10, \"message\": \"Test message 10\"}");
+            check_line_range(10, 1, 10, 10, 1, 10);
         }
 
         SUBCASE("Read partial line range") {
-            TestEnvironment env(20);
-            dstd::String gz_path = env.create_test_gzip_file();
-
-            auto indexer =
-                dftu_utils_test::create_indexer(gz_path, "", 1024, true);
-            REQUIRE(indexer != nullptr);
-            dftu_utils_test::build_indexer(*indexer);
-
-            auto config =
-                dftracer::utils::trace::reader::IndexedFileLineIteratorConfig()
-                    .with_file(gz_path, dstd::fmt<"{}.idx">(gz_path))
-                    .with_line_range(5, 10);
-
-            auto gen =
-                dftu_utils_test::ok_items(async_indexed_file_lines(config));
-            auto task = collect_lines(std::move(gen));
-            auto lines = dftu_utils_test::ok(task.get());
-
-            REQUIRE(lines.size() == 6);
-            CHECK(lines[0] == "{\"id\": 5, \"message\": \"Test message 5\"}");
-            CHECK(lines[5] == "{\"id\": 10, \"message\": \"Test message 10\"}");
+            check_line_range(20, 5, 10, 6, 5, 10);
         }
 
         SUBCASE("Read single line") {
-            TestEnvironment env(10);
-            dstd::String gz_path = env.create_test_gzip_file();
+            IndexedTestFile file(10, 1024);
+            const dstd::String& gz_path = file.gz_path;
 
-            auto indexer =
-                dftu_utils_test::create_indexer(gz_path, "", 1024, true);
-            REQUIRE(indexer != nullptr);
-            dftu_utils_test::build_indexer(*indexer);
+            auto config = line_range_config(gz_path, 7, 7);
 
-            auto config =
-                dftracer::utils::trace::reader::IndexedFileLineIteratorConfig()
-                    .with_file(gz_path, dstd::fmt<"{}.idx">(gz_path))
-                    .with_line_range(7, 7);
-
-            auto gen =
-                dftu_utils_test::ok_items(async_indexed_file_lines(config));
-            auto task = collect_line_copies(std::move(gen));
-            auto lines = dftu_utils_test::ok(task.get());
+            auto lines = read_line_copies(config);
 
             REQUIRE(lines.size() == 1);
-            CHECK(lines[0].content ==
-                  "{\"id\": 7, \"message\": \"Test message 7\"}");
+            CHECK(lines[0].content == test_line(7));
             CHECK(lines[0].line_number == 7);
         }
 
         SUBCASE("Auto-detect end line") {
-            TestEnvironment env(15);
-            dstd::String gz_path = env.create_test_gzip_file();
-
-            auto indexer =
-                dftu_utils_test::create_indexer(gz_path, "", 1024, true);
-            REQUIRE(indexer != nullptr);
-            dftu_utils_test::build_indexer(*indexer);
-
-            // end=0 should auto-detect total lines
-            auto config =
-                dftracer::utils::trace::reader::IndexedFileLineIteratorConfig()
-                    .with_file(gz_path, dstd::fmt<"{}.idx">(gz_path))
-                    .with_line_range(10, 0);
-
-            auto gen =
-                dftu_utils_test::ok_items(async_indexed_file_lines(config));
-            auto task = collect_lines(std::move(gen));
-            auto lines = dftu_utils_test::ok(task.get());
-
-            REQUIRE(lines.size() == 6);  // Lines 10-15
-            CHECK(lines[0] == "{\"id\": 10, \"message\": \"Test message 10\"}");
-            CHECK(lines[5] == "{\"id\": 15, \"message\": \"Test message 15\"}");
+            // end=0 should auto-detect total lines: lines 10-15
+            check_line_range(15, 10, 0, 6, 10, 15);
         }
     }
 
     TEST_CASE("Configuration with Reader") {
         SUBCASE("Use existing reader") {
-            TestEnvironment env(5);
-            dstd::String gz_path = env.create_test_gzip_file();
-
-            auto indexer =
-                dftu_utils_test::create_indexer(gz_path, "", 1024, true);
-            REQUIRE(indexer != nullptr);
-            dftu_utils_test::build_indexer(*indexer);
+            IndexedTestFile file(5, 1024);
+            const dstd::String& gz_path = file.gz_path;
 
             auto reader = dftu_utils_test::ok(
                 ReaderFactory::create(gz_path, dstd::fmt<"{}.idx">(gz_path)));
@@ -184,36 +169,21 @@ TEST_SUITE("AsyncIndexedFileLineGenerator") {
                     .with_line_range(2, 4)
                     .with_buffer_size(4096);
 
-            auto gen =
-                dftu_utils_test::ok_items(async_indexed_file_lines(config));
-            auto task = collect_lines(std::move(gen));
-            auto lines = dftu_utils_test::ok(task.get());
-
-            REQUIRE(lines.size() == 3);  // Lines 2, 3, 4
-            CHECK(lines[0] == "{\"id\": 2, \"message\": \"Test message 2\"}");
-            CHECK(lines[2] == "{\"id\": 4, \"message\": \"Test message 4\"}");
+            check_lines(read_lines(config), 3, 2, 4);  // Lines 2, 3, 4
         }
     }
 
     TEST_CASE("Byte Range") {
         SUBCASE("Read with byte range") {
-            TestEnvironment env(10);
-            dstd::String gz_path = env.create_test_gzip_file();
-
-            auto indexer =
-                dftu_utils_test::create_indexer(gz_path, "", 1024, true);
-            REQUIRE(indexer != nullptr);
-            dftu_utils_test::build_indexer(*indexer);
+            IndexedTestFile file(10, 1024);
+            const dstd::String& gz_path = file.gz_path;
 
             auto config =
                 dftracer::utils::trace::reader::IndexedFileLineIteratorConfig()
                     .with_file(gz_path, dstd::fmt<"{}.idx">(gz_path))
                     .with_byte_range(0, 200);
 
-            auto gen =
-                dftu_utils_test::ok_items(async_indexed_file_lines(config));
-            auto task = collect_lines(std::move(gen));
-            auto lines = dftu_utils_test::ok(task.get());
+            auto lines = read_lines(config);
 
             CHECK(lines.size() > 0);
         }
@@ -221,23 +191,12 @@ TEST_SUITE("AsyncIndexedFileLineGenerator") {
 
     TEST_CASE("Line Number Tracking") {
         SUBCASE("Line numbers match expected positions") {
-            TestEnvironment env(10);
-            dstd::String gz_path = env.create_test_gzip_file();
+            IndexedTestFile file(10, 1024);
+            const dstd::String& gz_path = file.gz_path;
 
-            auto indexer =
-                dftu_utils_test::create_indexer(gz_path, "", 1024, true);
-            REQUIRE(indexer != nullptr);
-            dftu_utils_test::build_indexer(*indexer);
+            auto config = line_range_config(gz_path, 3, 7);
 
-            auto config =
-                dftracer::utils::trace::reader::IndexedFileLineIteratorConfig()
-                    .with_file(gz_path, dstd::fmt<"{}.idx">(gz_path))
-                    .with_line_range(3, 7);
-
-            auto gen =
-                dftu_utils_test::ok_items(async_indexed_file_lines(config));
-            auto task = collect_line_copies(std::move(gen));
-            auto lines = dftu_utils_test::ok(task.get());
+            auto lines = read_line_copies(config);
 
             REQUIRE(lines.size() == 5);
             CHECK(lines[0].line_number == 3);
@@ -280,10 +239,7 @@ TEST_SUITE("AsyncIndexedFileLineGenerator") {
             TestEnvironment env(valgrind_scale(1000, 4));
             dstd::String gz_path = env.create_test_gzip_file();
 
-            auto indexer =
-                dftu_utils_test::create_indexer(gz_path, "", 4096, true);
-            REQUIRE(indexer != nullptr);
-            dftu_utils_test::build_indexer(*indexer);
+            build_test_index(gz_path, 4096);
 
             auto config =
                 dftracer::utils::trace::reader::IndexedFileLineIteratorConfig()
@@ -291,33 +247,20 @@ TEST_SUITE("AsyncIndexedFileLineGenerator") {
                     .with_line_range(100, 200)
                     .with_buffer_size(16384);
 
-            auto gen =
-                dftu_utils_test::ok_items(async_indexed_file_lines(config));
-            auto task = collect_lines(std::move(gen));
-            auto lines = dftu_utils_test::ok(task.get());
+            auto lines = read_lines(config);
 
             REQUIRE(lines.size() == 101);  // Lines 100-200 inclusive
-            CHECK(lines[0] ==
-                  "{\"id\": 100, \"message\": \"Test message 100\"}");
-            CHECK(lines[100] ==
-                  "{\"id\": 200, \"message\": \"Test message 200\"}");
+            CHECK(lines[0] == test_line(100));
+            CHECK(lines[100] == test_line(200));
         }
     }
 
     TEST_CASE("Generator Lifecycle" * doctest::test_suite("vg")) {
         SUBCASE("Generator done() after exhaustion") {
-            TestEnvironment env(3);
-            dstd::String gz_path = env.create_test_gzip_file();
+            IndexedTestFile file(3, 1024);
+            const dstd::String& gz_path = file.gz_path;
 
-            auto indexer =
-                dftu_utils_test::create_indexer(gz_path, "", 1024, true);
-            REQUIRE(indexer != nullptr);
-            dftu_utils_test::build_indexer(*indexer);
-
-            auto config =
-                dftracer::utils::trace::reader::IndexedFileLineIteratorConfig()
-                    .with_file(gz_path, dstd::fmt<"{}.idx">(gz_path))
-                    .with_line_range(1, 3);
+            auto config = line_range_config(gz_path, 1, 3);
 
             auto gen =
                 dftu_utils_test::ok_items(async_indexed_file_lines(config));
@@ -345,18 +288,10 @@ TEST_SUITE("AsyncIndexedFileLineGenerator") {
         }
 
         SUBCASE("Move semantics") {
-            TestEnvironment env(5);
-            dstd::String gz_path = env.create_test_gzip_file();
+            IndexedTestFile file(5, 1024);
+            const dstd::String& gz_path = file.gz_path;
 
-            auto indexer =
-                dftu_utils_test::create_indexer(gz_path, "", 1024, true);
-            REQUIRE(indexer != nullptr);
-            dftu_utils_test::build_indexer(*indexer);
-
-            auto config =
-                dftracer::utils::trace::reader::IndexedFileLineIteratorConfig()
-                    .with_file(gz_path, dstd::fmt<"{}.idx">(gz_path))
-                    .with_line_range(1, 5);
+            auto config = line_range_config(gz_path, 1, 5);
 
             auto gen1 =
                 dftu_utils_test::ok_items(async_indexed_file_lines(config));

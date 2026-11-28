@@ -5,30 +5,23 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
-#include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_compressor_utility.h>
 #include <dftracer/utils/fileio/file_decompressor_utility.h>
 #include <doctest/doctest.h>
+#include <fileio/file_utility.h>
 #include <testing_utilities.h>
 
 #include <cstddef>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::fileio;
-
-static dstd::String read_file_content(dstd::StringView path) {
-    return dstd::fs::read_file(dstd::PathView(path)).value_or(dstd::String());
-}
-
-static dstd::Path create_test_dir() {
-    auto dir =
-        dftu_utils_test::make_unique_test_path("dftracer_test_decompressor");
-    REQUIRE(dstd::fs::create_directories(dir).has_value());
-    return dir;
-}
+using fileio_test::check_missing_input;
+using fileio_test::check_written_to;
+using fileio_test::compress_file;
+using fileio_test::write;
 
 static dftracer::utils::coro::CoroTask<
     dftracer::utils::dstd::Result<std::size_t>>
@@ -39,16 +32,26 @@ decompressed_size(FileDecompressorUtility& decompressor,
     co_return out->decompressed_size;
 }
 
+/// Compresses @p input, then removes its source file.
+static auto compress_and_remove(const FileCompressionUtilityInput& input) {
+    auto compressed = compress_file(input);
+    REQUIRE(compressed.has_value());
+    dstd::fs::remove(input.input_path).discard();
+    return compressed;
+}
+
+/// What a new decompressor gives for @p input.
+static auto decompress(const FileDecompressionUtilityInput& input) {
+    FileDecompressorUtility decompressor;
+    return decompressor(input).get();
+}
+
 TEST_SUITE("FileDecompressor") {
     TEST_CASE("FileDecompressor - Basic Decompression") {
-        auto test_dir = create_test_dir();
-        auto cleanup_dir = dstd::SharedPtr<void>(nullptr, [&](void*) {
-            dstd::fs::remove_all(test_dir).has_value();
-        });
+        const fileio_test::ScratchDir dir("dftracer_test_decompressor");
 
         SUBCASE("Decompress gzipped text file") {
-            dstd::String original_file =
-                dstd::String((test_dir / "test_original.txt").str());
+            dstd::String original_file = dir.file("test_original.txt");
             dstd::String compressed_file = dstd::fmt<"{}.gz">(original_file);
             dstd::String decompressed_file = original_file;
 
@@ -57,22 +60,13 @@ TEST_SUITE("FileDecompressor") {
                 "It has multiple lines.\n"
                 "We will compress and decompress it.\n";
 
-            dstd::String ofs;
-            ofs += dstd::fmt<"{}">(original_content);
-            dstd::fs::write_file(dstd::PathView(original_file), ofs).discard();
+            write(original_file, original_content);
 
-            FileCompressorUtility compressor;
-            auto compress_input =
-                FileCompressionUtilityInput::from_file(original_file);
-            auto compress_result = compressor(compress_input).get();
-            REQUIRE(compress_result.has_value());
+            const auto compress_result = compress_and_remove(
+                FileCompressionUtilityInput::from_file(original_file));
 
-            dstd::fs::remove(original_file).discard();
-
-            FileDecompressorUtility decompressor;
-            auto decompress_input =
-                FileDecompressionUtilityInput::from_file(compressed_file);
-            auto decompress_result = decompressor(decompress_input).get();
+            auto decompress_result = decompress(
+                FileDecompressionUtilityInput::from_file(compressed_file));
 
             REQUIRE(decompress_result.has_value());
             CHECK(decompress_result->input_path == compressed_file);
@@ -84,48 +78,34 @@ TEST_SUITE("FileDecompressor") {
             CHECK(dstd::fs::exists(decompressed_file).value());
 
             dstd::String decompressed_content =
-                read_file_content(decompressed_file);
+                dftu_utils_test::read_text(decompressed_file);
             CHECK(decompressed_content == original_content);
         }
 
         SUBCASE("Decompress with custom output path") {
-            dstd::String original_file =
-                dstd::String((test_dir / "source.txt").str());
+            dstd::String original_file = dir.file("source.txt");
             dstd::String compressed_file = dstd::fmt<"{}.gz">(original_file);
-            dstd::String custom_output =
-                dstd::String((test_dir / "custom_decompressed.txt").str());
+            dstd::String custom_output = dir.file("custom_decompressed.txt");
 
-            dstd::String ofs;
-            ofs += "Custom output path test";
-            dstd::fs::write_file(dstd::PathView(original_file), ofs).discard();
+            write(original_file, "Custom output path test");
 
-            FileCompressorUtility compressor;
-            auto compress_input =
-                FileCompressionUtilityInput::from_file(original_file);
-            REQUIRE(compressor(compress_input).get().has_value());
-            dstd::fs::remove(original_file).discard();
+            compress_and_remove(
+                FileCompressionUtilityInput::from_file(original_file))
+                .discard();
 
-            FileDecompressorUtility decompressor;
-            auto decompress_input =
+            auto result = decompress(
                 FileDecompressionUtilityInput::from_file(compressed_file)
-                    .with_output(custom_output);
-            auto result = decompressor(decompress_input).get();
+                    .with_output(custom_output));
 
-            REQUIRE(result.has_value());
-            CHECK(result->output_path == custom_output);
-            CHECK(dstd::fs::exists(custom_output).value());
+            check_written_to(result, custom_output);
         }
     }
 
     TEST_CASE("FileDecompressor - Round-trip Testing") {
-        auto test_dir = create_test_dir();
-        auto cleanup_dir = dstd::SharedPtr<void>(nullptr, [&](void*) {
-            dstd::fs::remove_all(test_dir).has_value();
-        });
+        const fileio_test::ScratchDir dir("dftracer_test_decompressor");
 
         SUBCASE("Compress and decompress preserves content") {
-            dstd::String original_file =
-                dstd::String((test_dir / "roundtrip.txt").str());
+            dstd::String original_file = dir.file("roundtrip.txt");
             dstd::String compressed_file = dstd::fmt<"{}.gz">(original_file);
 
             dstd::String original_content;
@@ -136,35 +116,24 @@ TEST_SUITE("FileDecompressor") {
             original_content += "\n\n";
             original_content += "Final line without newline";
 
-            dstd::String ofs;
-            ofs += dstd::fmt<"{}">(original_content);
-            dstd::fs::write_file(dstd::PathView(original_file), ofs).discard();
+            write(original_file, original_content);
 
-            FileCompressorUtility compressor;
-            auto compress_result =
-                compressor(
-                    FileCompressionUtilityInput::from_file(original_file))
-                    .get();
-            REQUIRE(compress_result.has_value());
+            compress_and_remove(
+                FileCompressionUtilityInput::from_file(original_file))
+                .discard();
 
-            dstd::fs::remove(original_file).discard();
-
-            FileDecompressorUtility decompressor;
-            auto decompress_result =
-                decompressor(
-                    FileDecompressionUtilityInput::from_file(compressed_file))
-                    .get();
+            auto decompress_result = decompress(
+                FileDecompressionUtilityInput::from_file(compressed_file));
             REQUIRE(decompress_result.has_value());
 
             dstd::String decompressed_content =
-                read_file_content(original_file);
+                dftu_utils_test::read_text(original_file);
             CHECK(decompressed_content == original_content);
             CHECK(decompressed_content.size() == original_content.size());
         }
 
         SUBCASE("Large file round-trip") {
-            dstd::String original_file =
-                dstd::String((test_dir / "large_roundtrip.txt").str());
+            dstd::String original_file = dir.file("large_roundtrip.txt");
             dstd::String compressed_file = dstd::fmt<"{}.gz">(original_file);
 
             dstd::String ofs;
@@ -174,24 +143,16 @@ TEST_SUITE("FileDecompressor") {
             for (int i = 0; i < 10000; ++i) {
                 ofs += dstd::fmt<"{}: {}">(i, line);
             }
-            dstd::fs::write_file(dstd::PathView(original_file), ofs).discard();
+            write(original_file, ofs);
 
             auto original_size = dstd::fs::file_size(original_file).value();
 
-            FileCompressorUtility compressor;
-            auto compress_result =
-                compressor(FileCompressionUtilityInput::from_file(original_file)
-                               .with_member_size(1024))
-                    .get();
-            REQUIRE(compress_result.has_value());
+            const auto compress_result = compress_and_remove(
+                FileCompressionUtilityInput::from_file(original_file)
+                    .with_member_size(1024));
 
-            dstd::fs::remove(original_file).discard();
-
-            FileDecompressorUtility decompressor;
-            auto decompress_result =
-                decompressor(
-                    FileDecompressionUtilityInput::from_file(compressed_file))
-                    .get();
+            auto decompress_result = decompress(
+                FileDecompressionUtilityInput::from_file(compressed_file));
             REQUIRE(decompress_result.has_value());
 
             CHECK(dstd::fs::file_size(original_file).value() == original_size);
@@ -200,37 +161,23 @@ TEST_SUITE("FileDecompressor") {
     }
 
     TEST_CASE("FileDecompressor - Error Handling") {
-        auto test_dir = create_test_dir();
-        auto cleanup_dir = dstd::SharedPtr<void>(nullptr, [&](void*) {
-            dstd::fs::remove_all(test_dir).has_value();
-        });
+        const fileio_test::ScratchDir dir("dftracer_test_decompressor");
 
         SUBCASE("Non-existent input file") {
-            FileDecompressorUtility decompressor;
+            dstd::String non_existent = dir.file("non_existent.gz");
+            auto result = decompress(
+                FileDecompressionUtilityInput::from_file(non_existent));
 
-            dstd::String non_existent =
-                dstd::String((test_dir / "non_existent.gz").str());
-            auto input = FileDecompressionUtilityInput::from_file(non_existent);
-            auto result = decompressor(input).get();
-
-            REQUIRE(!result);
-            CHECK(result.error().is_code(
-                dftracer::utils::common::ErrorCode::NotFound));
-            CHECK(result.error().message().find("does not exist") !=
-                  dstd::String::npos);
+            check_missing_input(result);
         }
 
         SUBCASE("Corrupt compressed file") {
-            dstd::String corrupt_file =
-                dstd::String((test_dir / "corrupt.gz").str());
+            dstd::String corrupt_file = dir.file("corrupt.gz");
 
-            dstd::String ofs;
-            ofs += "This is not valid gzip data!";
-            dstd::fs::write_file(dstd::PathView(corrupt_file), ofs).discard();
+            write(corrupt_file, "This is not valid gzip data!");
 
-            FileDecompressorUtility decompressor;
-            auto input = FileDecompressionUtilityInput::from_file(corrupt_file);
-            auto result = decompressor(input).get();
+            auto result = decompress(
+                FileDecompressionUtilityInput::from_file(corrupt_file));
 
             REQUIRE(!result);
             CHECK(result.error().is_code(
@@ -245,26 +192,16 @@ TEST_SUITE("FileDecompressor") {
         }
 
         SUBCASE("Empty compressed file") {
-            dstd::String empty_file =
-                dstd::String((test_dir / "empty.txt").str());
+            dstd::String empty_file = dir.file("empty.txt");
             dstd::String compressed_file = dstd::fmt<"{}.gz">(empty_file);
 
-            dstd::String ofs;
-            dstd::fs::write_file(dstd::PathView(empty_file), ofs).discard();
+            write(empty_file, "");
 
-            FileCompressorUtility compressor;
-            auto compress_result =
-                compressor(FileCompressionUtilityInput::from_file(empty_file))
-                    .get();
-            REQUIRE(compress_result.has_value());
+            const auto compress_result = compress_and_remove(
+                FileCompressionUtilityInput::from_file(empty_file));
 
-            dstd::fs::remove(empty_file).discard();
-
-            FileDecompressorUtility decompressor;
-            auto decompress_result =
-                decompressor(
-                    FileDecompressionUtilityInput::from_file(compressed_file))
-                    .get();
+            auto decompress_result = decompress(
+                FileDecompressionUtilityInput::from_file(compressed_file));
 
             REQUIRE(decompress_result.has_value());
             CHECK(decompress_result->decompressed_size == 0);
@@ -274,14 +211,10 @@ TEST_SUITE("FileDecompressor") {
     }
 
     TEST_CASE("FileDecompressor - Binary Files") {
-        auto test_dir = create_test_dir();
-        auto cleanup_dir = dstd::SharedPtr<void>(nullptr, [&](void*) {
-            dstd::fs::remove_all(test_dir).has_value();
-        });
+        const fileio_test::ScratchDir dir("dftracer_test_decompressor");
 
         SUBCASE("Decompress binary data") {
-            dstd::String binary_file =
-                dstd::String((test_dir / "binary.dat").str());
+            dstd::String binary_file = dir.file("binary.dat");
             dstd::String compressed_file = dstd::fmt<"{}.gz">(binary_file);
 
             dstd::String ofs;
@@ -293,21 +226,14 @@ TEST_SUITE("FileDecompressor") {
             }
             ofs.append(reinterpret_cast<const char*>(original_data.data()),
                        original_data.size());
-            dstd::fs::write_file(dstd::PathView(binary_file), ofs).discard();
+            write(binary_file, ofs);
 
-            FileCompressorUtility compressor;
-            auto compress_result =
-                compressor(FileCompressionUtilityInput::from_file(binary_file))
-                    .get();
-            REQUIRE(compress_result.has_value());
+            compress_and_remove(
+                FileCompressionUtilityInput::from_file(binary_file))
+                .discard();
 
-            dstd::fs::remove(binary_file).discard();
-
-            FileDecompressorUtility decompressor;
-            auto decompress_result =
-                decompressor(
-                    FileDecompressionUtilityInput::from_file(compressed_file))
-                    .get();
+            auto decompress_result = decompress(
+                FileDecompressionUtilityInput::from_file(compressed_file));
             REQUIRE(decompress_result.has_value());
 
             const dstd::String decompressed_data_raw =
@@ -323,28 +249,18 @@ TEST_SUITE("FileDecompressor") {
 
     TEST_CASE(
         "FileDecompressor - a calling coroutine gets the value or the error") {
-        auto test_dir = create_test_dir();
-        auto cleanup_dir = dstd::SharedPtr<void>(nullptr, [&](void*) {
-            dstd::fs::remove_all(test_dir).has_value();
-        });
+        const fileio_test::ScratchDir dir("dftracer_test_decompressor");
 
         SUBCASE("the value comes through on success") {
-            dstd::String original_file =
-                dstd::String((test_dir / "value.txt").str());
+            dstd::String original_file = dir.file("value.txt");
             dstd::String compressed_file = dstd::fmt<"{}.gz">(original_file);
             dstd::String original_content = "happy path content\n";
 
-            dstd::fs::write_file(dstd::PathView(original_file),
-                                 original_content)
-                .discard();
+            write(original_file, original_content);
 
-            FileCompressorUtility compressor;
-            auto compress_result =
-                compressor(
-                    FileCompressionUtilityInput::from_file(original_file))
-                    .get();
-            REQUIRE(compress_result.has_value());
-            dstd::fs::remove(original_file).discard();
+            compress_and_remove(
+                FileCompressionUtilityInput::from_file(original_file))
+                .discard();
 
             FileDecompressorUtility decompressor;
             auto input =
@@ -356,8 +272,7 @@ TEST_SUITE("FileDecompressor") {
         }
 
         SUBCASE("the error comes through on bad input") {
-            dstd::String non_existent =
-                dstd::String((test_dir / "missing.gz").str());
+            dstd::String non_existent = dir.file("missing.gz");
             FileDecompressorUtility decompressor;
             auto input = FileDecompressionUtilityInput::from_file(non_existent);
             auto r = decompressed_size(decompressor, input).get();

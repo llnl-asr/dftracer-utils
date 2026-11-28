@@ -411,6 +411,27 @@ bool dict_set_list(
     return dict_set_steal(d, key, list) == 0;
 }
 
+struct ListField {
+    const char* key;
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String>
+        Plugins::PluginInfo::* member;
+};
+
+constexpr ListField LIST_FIELDS[] = {
+    {"provides", &Plugins::PluginInfo::provides},
+    {"consumes", &Plugins::PluginInfo::consumes},
+    {"ops", &Plugins::PluginInfo::ops},
+    {"udfs", &Plugins::PluginInfo::udfs},
+    {"udafs", &Plugins::PluginInfo::udafs},
+    {"states", &Plugins::PluginInfo::states},
+    {"providers", &Plugins::PluginInfo::providers},
+    {"nodes", &Plugins::PluginInfo::nodes},
+    {"index_extensions", &Plugins::PluginInfo::index_extensions},
+    {"file_formats", &Plugins::PluginInfo::file_formats},
+    {"sinks", &Plugins::PluginInfo::sinks},
+    {"reads", &Plugins::PluginInfo::reads},
+    {"config_keys", &Plugins::PluginInfo::config_keys}};
+
 // describe() -> list[dict]: one plain dict per loaded plugin, in registration
 // order. The Python wrapper turns each into a typed PluginInfo record.
 PyObject* ph_describe(PluginHostObject* self, PyObject*) {
@@ -427,24 +448,14 @@ PyObject* ph_describe(PluginHostObject* self, PyObject*) {
             return nullptr;
         }
         // A failed insert leaves the Python error set; `ok` carries it out.
-        const bool ok =
-            dict_set_str(d, "path", info.path.c_str()) == 0 &&
-            dict_set_u64(d, "abi_version", info.abi_version) == 0 &&
-            dict_set_bool(d, "has_plan_duql", info.has_plan_duql) == 0 &&
-            dict_set_bool(d, "has_fold", info.has_fold) == 0 &&
-            dict_set_list(d, "provides", info.provides) &&
-            dict_set_list(d, "consumes", info.consumes) &&
-            dict_set_list(d, "ops", info.ops) &&
-            dict_set_list(d, "udfs", info.udfs) &&
-            dict_set_list(d, "udafs", info.udafs) &&
-            dict_set_list(d, "states", info.states) &&
-            dict_set_list(d, "providers", info.providers) &&
-            dict_set_list(d, "nodes", info.nodes) &&
-            dict_set_list(d, "index_extensions", info.index_extensions) &&
-            dict_set_list(d, "file_formats", info.file_formats) &&
-            dict_set_list(d, "sinks", info.sinks) &&
-            dict_set_list(d, "reads", info.reads) &&
-            dict_set_list(d, "config_keys", info.config_keys);
+        bool ok = dict_set_str(d, "path", info.path.c_str()) == 0 &&
+                  dict_set_u64(d, "abi_version", info.abi_version) == 0 &&
+                  dict_set_bool(d, "has_plan_duql", info.has_plan_duql) == 0 &&
+                  dict_set_bool(d, "has_fold", info.has_fold) == 0;
+        for (const ListField& field : LIST_FIELDS) {
+            if (!ok) break;
+            ok = dict_set_list(d, field.key, info.*field.member);
+        }
         if (!ok || PyList_Append(out, d) < 0) {
             Py_DECREF(d);
             Py_DECREF(out);
@@ -456,12 +467,12 @@ PyObject* ph_describe(PluginHostObject* self, PyObject*) {
 }
 
 PyMethodDef ph_methods[] = {
-    {"describe", DFTU_PYCFUNCTION(ph_describe), METH_NOARGS,
+    {"describe", DFTRACER_UTILS_PYCFUNCTION(ph_describe), METH_NOARGS,
      "describe() -> list[dict]: one record per loaded plugin, in registration "
      "order, naming every kind it registered (ops, udfs, udafs, states, "
      "providers, nodes, index_extensions, file_formats, sinks) and whether it "
      "carries a fold."},
-    {"run", DFTU_PYCFUNCTION(ph_run), METH_VARARGS | METH_KEYWORDS,
+    {"run", DFTRACER_UTILS_PYCFUNCTION(ph_run), METH_VARARGS | METH_KEYWORDS,
      "run(traces, index_dir=None, auto_index=True) -> (dict, dict): fold every "
      "plugin over one fused scan. Returns ({name: bytes | DataFrame | "
      "LazyFrame}, "

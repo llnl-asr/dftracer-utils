@@ -21,11 +21,13 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dlfcn.h>
 #include <doctest/doctest.h>
+#include <plugins/plugin_load.h>
 #include <span_list.h>
 #include <task_result.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <utility>
 
 using namespace dftracer::utils;
 using dataframe::DataFrame;
@@ -40,44 +42,57 @@ using dataframe::WindowFunc;
 
 namespace {
 
+using plugin_test::has;
+using plugin_test::read_counter;
+using plugin_test::require_load;
+
 constexpr std::int64_t ROWS = 90;
 constexpr std::int64_t UNBOUNDED = dataframe::WINDOW_UNBOUNDED;
 
 using Cells = dstd::Vector<dstd::Optional<std::int64_t>>;
 
 dstd::Optional<plugins::host::Plugins> load() {
-    auto built =
-        plugins::host::Plugins::builder().add(UDAF_PLUGIN_PATH).build();
-    INFO((built.has_value() ? dstd::String{}
-                            : dstd::String(built.error().message())));
-    REQUIRE(built.has_value());
-    return std::move(*built);
+    return require_load(UDAF_PLUGIN_PATH);
 }
 
-bool has(dstd::StringView text, dstd::StringView word) {
-    return text.find(word) != dstd::StringView::npos;
-}
-
-// Partition p = i % 3, order o = i, value v = i % 13; every fifth v is null.
-DataFrame make_frame() {
-    dstd::Vector<std::int64_t> p, o, v;
-    dstd::Vector<std::uint8_t> valid((ROWS + 7) / 8, 0);
-    for (std::int64_t i = 0; i < ROWS; ++i) {
-        p.push_back(i % 3);
-        o.push_back(i);
-        v.push_back(i % 13);
-        if ((i + 1) % 5 != 0)
-            valid[static_cast<std::size_t>(i >> 3)] |=
-                static_cast<std::uint8_t>(1u << (i & 7));
-    }
+// The columns p, o and v, with v null where its bit in `valid` is clear.
+DataFrame pov_frame(dstd::Span<const std::int64_t> p,
+                    dstd::Span<const std::int64_t> o,
+                    dstd::Span<const std::int64_t> v,
+                    dstd::Span<const std::uint8_t> valid) {
+    const auto rows = static_cast<std::int64_t>(p.size());
     DataFrame df;
     df.names.push_back(dstd::SharedString{"p"});
     df.names.push_back(dstd::SharedString{"o"});
     df.names.push_back(dstd::SharedString{"v"});
-    df.columns.push_back(Series::flat_i64(p.data(), ROWS, nullptr));
-    df.columns.push_back(Series::flat_i64(o.data(), ROWS, nullptr));
-    df.columns.push_back(Series::flat_i64(v.data(), ROWS, valid.data()));
+    df.columns.push_back(Series::flat_i64(p.data(), rows, nullptr));
+    df.columns.push_back(Series::flat_i64(o.data(), rows, nullptr));
+    df.columns.push_back(Series::flat_i64(v.data(), rows, valid.data()));
     return df;
+}
+
+// Partition p = i % parts, order o = i, value v = value(i); every fifth v is
+// null.
+template <class Value>
+DataFrame partitioned_frame(std::int64_t rows, std::int64_t parts,
+                            Value value) {
+    dstd::Vector<std::int64_t> p, o, v;
+    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>((rows + 7) / 8),
+                                     0);
+    for (std::int64_t i = 0; i < rows; ++i) {
+        p.push_back(i % parts);
+        o.push_back(i);
+        v.push_back(value(i));
+        if ((i + 1) % 5 != 0)
+            valid[static_cast<std::size_t>(i >> 3)] |=
+                static_cast<std::uint8_t>(1u << (i & 7));
+    }
+    return pov_frame(p, o, v, valid);
+}
+
+// Partition p = i % 3, order o = i, value v = i % 13.
+DataFrame make_frame() {
+    return partitioned_frame(ROWS, 3, [](std::int64_t i) { return i % 13; });
 }
 
 WindowColumn frame_of(WindowFunc func, dstd::StringView out,
@@ -108,35 +123,55 @@ WindowColumn sum_of(dstd::StringView out, std::int64_t min_count,
     return w;
 }
 
-Cells cells(const DataFrame& f, dstd::String name) {
+// The cells of column `name`, which has the type `type`.
+template <class T>
+dstd::Vector<dstd::Optional<T>> column_cells(const DataFrame& f,
+                                             dstd::StringView name,
+                                             dataframe::TypeId type) {
     std::size_t c = 0;
-    while (c < f.names.size() && f.names[c] != name) ++c;
+    while (c < f.names.size() && dstd::StringView(f.names[c]) != name) ++c;
     REQUIRE(c < f.names.size());
     const Series col = f.columns[c].materialize();
-    REQUIRE(col.type() == dataframe::TypeId::Int64);
-    Cells out;
+    REQUIRE(col.type() == type);
+    dstd::Vector<dstd::Optional<T>> out;
     for (std::int64_t r = 0; r < f.num_rows(); ++r)
-        out.push_back(col.is_null(r) ? dstd::Optional<std::int64_t>{}
-                                     : dstd::Optional<std::int64_t>{
-                                           col.data<std::int64_t>()[r]});
+        out.push_back(col.is_null(r)
+                          ? dstd::Optional<T>{}
+                          : dstd::Optional<T>{col.template data<T>()[r]});
     return out;
 }
 
-DataFrame run(dstd::Vector<WindowColumn> specs) {
-    auto got = dataframe::window(
-        make_frame(), dftu_utils_test::span_of<dstd::String>({"p"}),
-        dftu_utils_test::span_of<dstd::String>({"o"}), specs);
+Cells cells(const DataFrame& f, dstd::StringView name) {
+    return column_cells<std::int64_t>(f, name, dataframe::TypeId::Int64);
+}
+
+auto window_of(const DataFrame& df, dstd::Vector<WindowColumn> specs) {
+    return dataframe::window(df, dftu_utils_test::span_of<dstd::String>({"p"}),
+                             dftu_utils_test::span_of<dstd::String>({"o"}),
+                             specs);
+}
+
+DataFrame run_on(const DataFrame& df, dstd::Vector<WindowColumn> specs) {
+    auto got = window_of(df, std::move(specs));
     INFO(
         (got.has_value() ? dstd::String{} : dstd::String(got.error().c_str())));
     REQUIRE(got.has_value());
     return std::move(*got);
 }
 
+DataFrame run(dstd::Vector<WindowColumn> specs) {
+    return run_on(make_frame(), std::move(specs));
+}
+
 dstd::String failure(dstd::Vector<WindowColumn> specs) {
-    auto got = dataframe::window(
-        make_frame(), dftu_utils_test::span_of<dstd::String>({"p"}),
-        dftu_utils_test::span_of<dstd::String>({"o"}), specs);
+    auto got = window_of(make_frame(), std::move(specs));
     return got.has_value() ? dstd::String{} : dstd::String(got.error().c_str());
+}
+
+void check_fails(WindowColumn spec, dstd::StringView word) {
+    const dstd::String why = failure({std::move(spec)});
+    INFO(word);
+    CHECK(has(why, word));
 }
 
 struct Frame {
@@ -202,25 +237,21 @@ TEST_CASE("a window frame sum of known values") {
 
 TEST_CASE("the errors of a UDAF window reach the caller") {
     auto set = load();
-    const dstd::String unknown =
-        failure({udaf_of("nosuchagg", "x", 0, 1, 0, WindowFrameMode::Rows)});
-    CHECK(has(unknown, "nosuchagg"));
+    check_fails(udaf_of("nosuchagg", "x", 0, 1, 0, WindowFrameMode::Rows),
+                "nosuchagg");
 
     WindowColumn two = udaf_of("usum", "x", 0, 1, 0, WindowFrameMode::Rows);
     two.set_udaf("usum", {"v", "o"});
-    const dstd::String arity = failure({two});
-    CHECK(has(arity, "usum"));
+    check_fails(two, "usum");
 
     WindowColumn missing = udaf_of("usum", "x", 0, 1, 0, WindowFrameMode::Rows);
     missing.set_udaf("usum", {"nosuchcolumn"});
-    CHECK(has(failure({missing}), "nosuchcolumn"));
+    check_fails(missing, "nosuchcolumn");
 
-    const dstd::String update =
-        failure({udaf_of("ufail", "x", 0, 1, 0, WindowFrameMode::Rows)});
-    CHECK(has(update, "refused on purpose"));
-    const dstd::String retract =
-        failure({udaf_of("uretfail", "x", 0, 1, 0, WindowFrameMode::Rows)});
-    CHECK(has(retract, "retract refused"));
+    check_fails(udaf_of("ufail", "x", 0, 1, 0, WindowFrameMode::Rows),
+                "refused on purpose");
+    check_fails(udaf_of("uretfail", "x", 0, 1, 0, WindowFrameMode::Rows),
+                "retract refused");
 
     const dstd::String negative =
         failure({udaf_of("usumr", "x", 0, -2, 0, WindowFrameMode::Rows)});
@@ -229,14 +260,13 @@ TEST_CASE("the errors of a UDAF window reach the caller") {
 
 TEST_CASE("a UDAF value that does not fit its result type is an error") {
     auto set = load();
-    const dstd::String neg =
-        failure({udaf_of("uwneg", "x", 0, 1, 0, WindowFrameMode::Rows)});
-    CHECK(has(neg, "uwneg"));
-    CHECK(has(neg, "does not fit"));
-    const dstd::String big =
-        failure({udaf_of("uwbig", "x", 0, 1, 0, WindowFrameMode::Rows)});
-    CHECK(has(big, "uwbig"));
-    CHECK(has(big, "does not fit"));
+    for (const char* fn : {"uwneg", "uwbig"}) {
+        INFO(fn);
+        const dstd::String why =
+            failure({udaf_of(fn, "x", 0, 1, 0, WindowFrameMode::Rows)});
+        CHECK(has(why, fn));
+        CHECK(has(why, "does not fit"));
+    }
 }
 
 TEST_CASE("the window C ABI refuses a malformed UDAF spec") {
@@ -346,54 +376,47 @@ TEST_CASE(
 
 namespace {
 
-// Partition p = i % parts, order o = i, value v = (i * 37) % 101 - 50; every
-// fifth v is null.
+// Partition p = i % parts, order o = i, value v = (i * 37) % 101 - 50.
 DataFrame make_big(std::int64_t rows, std::int64_t parts) {
-    dstd::Vector<std::int64_t> p, o, v;
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>((rows + 7) / 8),
-                                     0);
-    for (std::int64_t i = 0; i < rows; ++i) {
-        p.push_back(i % parts);
-        o.push_back(i);
-        v.push_back((i * 37) % 101 - 50);
-        if ((i + 1) % 5 != 0)
-            valid[static_cast<std::size_t>(i >> 3)] |=
-                static_cast<std::uint8_t>(1u << (i & 7));
-    }
-    DataFrame df;
-    df.names.push_back(dstd::SharedString{"p"});
-    df.names.push_back(dstd::SharedString{"o"});
-    df.names.push_back(dstd::SharedString{"v"});
-    df.columns.push_back(Series::flat_i64(p.data(), rows, nullptr));
-    df.columns.push_back(Series::flat_i64(o.data(), rows, nullptr));
-    df.columns.push_back(Series::flat_i64(v.data(), rows, valid.data()));
-    return df;
-}
-
-DataFrame run_on(const DataFrame& df, dstd::Vector<WindowColumn> specs) {
-    auto got =
-        dataframe::window(df, dftu_utils_test::span_of<dstd::String>({"p"}),
-                          dftu_utils_test::span_of<dstd::String>({"o"}), specs);
-    INFO(
-        (got.has_value() ? dstd::String{} : dstd::String(got.error().c_str())));
-    REQUIRE(got.has_value());
-    return std::move(*got);
+    return partitioned_frame(
+        rows, parts, [](std::int64_t i) { return (i * 37) % 101 - 50; });
 }
 
 using DoubleCells = dstd::Vector<dstd::Optional<double>>;
 
-DoubleCells double_cells(const DataFrame& f, dstd::String name) {
-    std::size_t c = 0;
-    while (c < f.names.size() && f.names[c] != name) ++c;
-    REQUIRE(c < f.names.size());
-    const Series col = f.columns[c].materialize();
-    REQUIRE(col.type() == dataframe::TypeId::Float64);
-    DoubleCells out;
-    for (std::int64_t r = 0; r < f.num_rows(); ++r)
-        out.push_back(col.is_null(r)
-                          ? dstd::Optional<double>{}
-                          : dstd::Optional<double>{col.data<double>()[r]});
-    return out;
+DoubleCells double_cells(const DataFrame& f, dstd::StringView name) {
+    return column_cells<double>(f, name, dataframe::TypeId::Float64);
+}
+
+// The sizes match and no cell differs, counted so a long column reports once.
+template <class T>
+void check_same(dstd::Span<const T> got, dstd::Span<const T> want) {
+    REQUIRE(got.size() == want.size());
+    std::size_t wrong = 0;
+    for (std::size_t r = 0; r < want.size(); ++r)
+        if (got[r] != want[r]) ++wrong;
+    CHECK(wrong == 0);
+}
+
+// Calls fn(part, lo, hi) with the bounds, within its partition, of the rows
+// frame of every row, in (partition, order) order.
+template <class Fn>
+void for_each_rows_frame(std::int64_t rows, std::int64_t parts,
+                         std::int64_t preceding, std::int64_t following,
+                         Fn fn) {
+    for (std::int64_t part = 0; part < parts; ++part) {
+        const std::int64_t size = (rows - part + parts - 1) / parts;
+        for (std::int64_t j = 0; j < size; ++j) {
+            const std::int64_t lo =
+                preceding == UNBOUNDED
+                    ? 0
+                    : std::max<std::int64_t>(0, j - preceding);
+            const std::int64_t hi = following == UNBOUNDED
+                                        ? size - 1
+                                        : std::min(size - 1, j + following);
+            fn(part, lo, hi);
+        }
+    }
 }
 
 // What p50 gives over a rows frame, from the definition: the element at
@@ -405,16 +428,9 @@ DoubleCells p50_expected(const DataFrame& df, std::int64_t parts,
     const std::int64_t rows = df.num_rows();
     const Series v = df.columns[2].materialize();
     DoubleCells out;
-    for (std::int64_t part = 0; part < parts; ++part) {
-        const std::int64_t size = (rows - part + parts - 1) / parts;
-        for (std::int64_t j = 0; j < size; ++j) {
-            const std::int64_t lo =
-                preceding == UNBOUNDED
-                    ? 0
-                    : std::max<std::int64_t>(0, j - preceding);
-            const std::int64_t hi = following == UNBOUNDED
-                                        ? size - 1
-                                        : std::min(size - 1, j + following);
+    for_each_rows_frame(
+        rows, parts, preceding, following,
+        [&](std::int64_t part, std::int64_t lo, std::int64_t hi) {
             dstd::Vector<double> values;
             for (std::int64_t k = lo; k <= hi; ++k) {
                 const std::int64_t row = k * parts + part;
@@ -425,13 +441,12 @@ DoubleCells p50_expected(const DataFrame& df, std::int64_t parts,
             if (values.empty() ||
                 static_cast<std::int64_t>(values.size()) < min_count) {
                 out.push_back({});
-                continue;
+                return;
             }
             std::nth_element(values.begin(), values.begin() + values.size() / 2,
                              values.end());
             out.push_back(values[values.size() / 2]);
-        }
-    }
+        });
     return out;
 }
 
@@ -541,13 +556,7 @@ TEST_CASE("a combine failure of a tree window reaches the caller") {
 namespace {
 
 std::int64_t counter(dstd::CStringView symbol) {
-    void* h = dlopen(UDAF_PLUGIN_PATH, RTLD_NOW | RTLD_NOLOAD);
-    REQUIRE(h != nullptr);
-    auto* fn = reinterpret_cast<std::int64_t (*)()>(dlsym(h, symbol.c_str()));
-    REQUIRE(fn != nullptr);
-    const std::int64_t value = fn();
-    dlclose(h);
-    return value;
+    return read_counter(UDAF_PLUGIN_PATH, symbol);
 }
 
 // What uhash gives over a rows frame, from the definition: h = h * 31 + x over
@@ -558,16 +567,9 @@ Cells hash_expected(const DataFrame& df, std::int64_t parts,
     const std::int64_t rows = df.num_rows();
     const Series v = df.columns[2].materialize();
     Cells out;
-    for (std::int64_t part = 0; part < parts; ++part) {
-        const std::int64_t size = (rows - part + parts - 1) / parts;
-        for (std::int64_t j = 0; j < size; ++j) {
-            const std::int64_t lo =
-                preceding == UNBOUNDED
-                    ? 0
-                    : std::max<std::int64_t>(0, j - preceding);
-            const std::int64_t hi = following == UNBOUNDED
-                                        ? size - 1
-                                        : std::min(size - 1, j + following);
+    for_each_rows_frame(
+        rows, parts, preceding, following,
+        [&](std::int64_t part, std::int64_t lo, std::int64_t hi) {
             std::uint64_t h = 0;
             std::int64_t count = 0;
             for (std::int64_t k = lo; k <= hi; ++k) {
@@ -581,8 +583,7 @@ Cells hash_expected(const DataFrame& df, std::int64_t parts,
                 out.push_back({});
             else
                 out.push_back(static_cast<std::int64_t>(h));
-        }
-    }
+        });
     return out;
 }
 
@@ -615,49 +616,38 @@ TEST_CASE(
                                         f.following, f.mode)});
                 const Cells want = hash_expected(df, parts, f.preceding,
                                                  f.following, min_count);
-                const Cells got = cells(out, "h");
-                REQUIRE(got.size() == want.size());
-                std::size_t wrong = 0;
-                for (std::size_t r = 0; r < want.size(); ++r)
-                    if (got[r] != want[r]) ++wrong;
-                CHECK(wrong == 0);
+                check_same<Cells::value_type>(cells(out, "h"), want);
             }
         }
     }
 }
 
+namespace {
+
+// A UDAF that retracts and one that recomputes give null in every row of `df`.
+void check_all_null(const DataFrame& df, std::int64_t min_count) {
+    for (const char* name : {"usum", "uhash"}) {
+        INFO(name);
+        const DataFrame out = run_on(
+            df, {udaf_of(name, "x", min_count, 20, 0, WindowFrameMode::Rows)});
+        const Cells got = cells(out, "x");
+        REQUIRE(static_cast<std::int64_t>(got.size()) == df.num_rows());
+        for (const auto& cell : got) CHECK_FALSE(cell.has_value());
+    }
+}
+
+}  // namespace
+
 TEST_CASE("a tree window whose frames all fall short of min_count is null") {
     auto set = load();
     const std::int64_t rows = 300;
-    const DataFrame df = make_big(rows, 2);
-    for (const char* name : {"usum", "uhash"}) {
-        INFO(name);
-        const DataFrame out =
-            run_on(df, {udaf_of(name, "x", 50, 20, 0, WindowFrameMode::Rows)});
-        const Cells got = cells(out, "x");
-        REQUIRE(static_cast<std::int64_t>(got.size()) == rows);
-        for (const auto& cell : got) CHECK_FALSE(cell.has_value());
-    }
+    check_all_null(make_big(rows, 2), 50);
 
     dstd::Vector<std::int64_t> p(rows, 0), o, v(rows, 7);
     for (std::int64_t i = 0; i < rows; ++i) o.push_back(i);
     const dstd::Vector<std::uint8_t> none(
         static_cast<std::size_t>(rows + 7) / 8, 0);
-    DataFrame empty;
-    empty.names.push_back(dstd::SharedString{"p"});
-    empty.names.push_back(dstd::SharedString{"o"});
-    empty.names.push_back(dstd::SharedString{"v"});
-    empty.columns.push_back(Series::flat_i64(p.data(), rows, nullptr));
-    empty.columns.push_back(Series::flat_i64(o.data(), rows, nullptr));
-    empty.columns.push_back(Series::flat_i64(v.data(), rows, none.data()));
-    for (const char* name : {"usum", "uhash"}) {
-        INFO(name);
-        const DataFrame out = run_on(
-            empty, {udaf_of(name, "x", 0, 20, 0, WindowFrameMode::Rows)});
-        const Cells got = cells(out, "x");
-        REQUIRE(static_cast<std::int64_t>(got.size()) == rows);
-        for (const auto& cell : got) CHECK_FALSE(cell.has_value());
-    }
+    check_all_null(pov_frame(p, o, v, none), 0);
 }
 
 TEST_CASE("the tree of a window holds only the levels its frames can use") {
@@ -708,12 +698,7 @@ TEST_CASE("p50 over frames equals the element at count / 2 of the frame") {
                                     f.following, f.mode)});
             const DoubleCells want =
                 p50_expected(df, 2, f.preceding, f.following, min_count);
-            const DoubleCells got = double_cells(out, "m");
-            REQUIRE(got.size() == want.size());
-            std::size_t wrong = 0;
-            for (std::size_t r = 0; r < want.size(); ++r)
-                if (got[r] != want[r]) ++wrong;
-            CHECK(wrong == 0);
+            check_same<DoubleCells::value_type>(double_cells(out, "m"), want);
         }
     }
 }

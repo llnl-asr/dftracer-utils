@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/domains/analysis/statistics/view_source.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -59,25 +60,16 @@ struct ViewStats {
 /// that expresses each stat as a View group-by aggregate. Every accessor
 /// builds a fresh View (collect() consumes it), so a StatsView is cheap to
 /// hold and describes a source, not a materialized result.
-class StatsView {
+class StatsView : public ViewSource<StatsView> {
    public:
-    static StatsView from_file(dstd::String file, dstd::String index = "") {
-        StatsView s;
-        s.file_ = std::move(file);
-        s.index_ = std::move(index);
-        return s;
-    }
-    static StatsView from_files(dstd::Vector<trace::views::ViewFile> files) {
-        StatsView s;
-        s.files_ = std::move(files);
-        s.multi_ = true;
-        return s;
-    }
-
-    /// A fresh View over this source.
-    trace::views::View view() const {
-        return multi_ ? trace::views::View::from_files(files_)
-                      : trace::views::View::from_file(file_, index_);
+    /// The aggregates of the category rows, by category and by category, pid
+    /// and tid.
+    static dstd::Vector<trace::views::AggSpec> cat_specs() {
+        using trace::views::AggOp;
+        return {{AggOp::Count, "", "n"},       {AggOp::Sum, "dur", "dsum"},
+                {AggOp::Min, "dur", "dmin"},   {AggOp::Max, "dur", "dmax"},
+                {AggOp::Mean, "dur", "dmean"}, {AggOp::Var, "dur", "dvar"},
+                {AggOp::Min, "ts", "tmin"},    {AggOp::Max, "ts", "tmax"}};
     }
 
     /// The counting and collecting members give the error of the scan that
@@ -131,14 +123,17 @@ class StatsView {
         // The category pass also carries the global duration/timestamp
         // aggregates needed to combine into the summary.
         const dataframe::DataFrame& c = frames[0];
-        const dataframe::Series& cn = c.columns[col(c, "n")];
-        const dataframe::Series& cdsum = c.columns[col(c, "dsum")];
-        const dataframe::Series& cdmin = c.columns[col(c, "dmin")];
-        const dataframe::Series& cdmax = c.columns[col(c, "dmax")];
-        const dataframe::Series& cdmean = c.columns[col(c, "dmean")];
-        const dataframe::Series& cdvar = c.columns[col(c, "dvar")];
-        const dataframe::Series& ctmin = c.columns[col(c, "tmin")];
-        const dataframe::Series& ctmax = c.columns[col(c, "tmax")];
+        auto column = [&c](dstd::StringView name) -> const dataframe::Series& {
+            return c.columns[col(c, name)];
+        };
+        const dataframe::Series& cn = column("n");
+        const dataframe::Series& cdsum = column("dsum");
+        const dataframe::Series& cdmin = column("dmin");
+        const dataframe::Series& cdmax = column("dmax");
+        const dataframe::Series& cdmean = column("dmean");
+        const dataframe::Series& cdvar = column("dvar");
+        const dataframe::Series& ctmin = column("tmin");
+        const dataframe::Series& ctmax = column("tmax");
 
         dstd::HashMap<dstd::String, std::size_t> cat_at;
         for (std::int64_t i = 0; i < c.num_rows(); ++i) {
@@ -147,15 +142,8 @@ class StatsView {
                 st.category_counts.emplace_back(
                     dstd::String(c.columns[0].string_at(i)), ni);
             } else {
-                const dstd::StringView cat = c.columns[0].string_at(i);
-                const auto it = cat_at.find(cat);
-                if (it == cat_at.end()) {
-                    cat_at.emplace(dstd::String(cat),
-                                   st.category_counts.size());
-                    st.category_counts.emplace_back(dstd::String(cat), ni);
-                } else {
-                    st.category_counts[it->second].second += ni;
-                }
+                add_count(st.category_counts, cat_at, c.columns[0].string_at(i),
+                          ni);
             }
             st.total_events += ni;
             st.duration_count += ni;
@@ -163,18 +151,15 @@ class StatsView {
                 trace::index::schemas::dft::saturating_duration_sum(
                     st.duration_sum_us,
                     static_cast<std::uint64_t>(i64_at(cdsum, i)));
-            st.duration_min_us =
-                std::min(st.duration_min_us,
-                         static_cast<std::uint64_t>(i64_at(cdmin, i)));
-            st.duration_max_us =
-                std::max(st.duration_max_us,
-                         static_cast<std::uint64_t>(i64_at(cdmax, i)));
-            st.min_timestamp_us =
-                std::min(st.min_timestamp_us,
-                         static_cast<std::uint64_t>(i64_at(ctmin, i)));
-            st.max_timestamp_us =
-                std::max(st.max_timestamp_us,
-                         static_cast<std::uint64_t>(i64_at(ctmax, i)));
+            const std::uint64_t extremes[] = {
+                static_cast<std::uint64_t>(i64_at(cdmin, i)),
+                static_cast<std::uint64_t>(i64_at(cdmax, i)),
+                static_cast<std::uint64_t>(i64_at(ctmin, i)),
+                static_cast<std::uint64_t>(i64_at(ctmax, i))};
+            st.duration_min_us = std::min(st.duration_min_us, extremes[0]);
+            st.duration_max_us = std::max(st.duration_max_us, extremes[1]);
+            st.min_timestamp_us = std::min(st.min_timestamp_us, extremes[2]);
+            st.max_timestamp_us = std::max(st.max_timestamp_us, extremes[3]);
         }
 
         // Combine per-group M2 into a global Welford M2 (Chan et al., cited at
@@ -201,17 +186,10 @@ class StatsView {
             const dataframe::Series& tid_col = c.columns[2];
             dstd::HashMap<dstd::String, std::size_t> pid_tid_at;
             for (std::int64_t i = 0; i < c.num_rows(); ++i) {
-                dstd::String key = dstd::fmt<"{}:{}">(pid_col.string_at(i),
-                                                      tid_col.string_at(i));
-                const auto n = static_cast<std::uint64_t>(i64_at(cn, i));
-                const auto it = pid_tid_at.find(dstd::StringView(key));
-                if (it == pid_tid_at.end()) {
-                    pid_tid_at.emplace(dstd::String(key),
-                                       st.pid_tid_counts.size());
-                    st.pid_tid_counts.emplace_back(std::move(key), n);
-                } else {
-                    st.pid_tid_counts[it->second].second += n;
-                }
+                const dstd::String key = dstd::fmt<"{}:{}">(
+                    pid_col.string_at(i), tid_col.string_at(i));
+                add_count(st.pid_tid_counts, pid_tid_at, key,
+                          static_cast<std::uint64_t>(i64_at(cn, i)));
             }
         }
         co_return st;
@@ -241,9 +219,18 @@ class StatsView {
     }
 
    private:
-    dstd::String file_, index_;
-    dstd::Vector<trace::views::ViewFile> files_;
-    bool multi_ = false;
+    // Adds `n` to the row of `key`, appending the row when it is new.
+    static void add_count(dstd::Vector<StatCount>& counts,
+                          dstd::HashMap<dstd::String, std::size_t>& at,
+                          dstd::StringView key, std::uint64_t n) {
+        const auto it = at.find(key);
+        if (it == at.end()) {
+            at.emplace(dstd::String(key), counts.size());
+            counts.emplace_back(dstd::String(key), n);
+        } else {
+            counts[it->second].second += n;
+        }
+    }
 
     static std::size_t col(const dataframe::DataFrame& b,
                            dstd::StringView name) {
@@ -268,13 +255,6 @@ class StatsView {
     // share these so a rollup is reused only on an exact query-shape match.
     static dstd::Vector<trace::views::GroupKey> cat_keys() {
         return {trace::views::GroupKey::cat()};
-    }
-    static dstd::Vector<trace::views::AggSpec> cat_specs() {
-        using trace::views::AggOp;
-        return {{AggOp::Count, "", "n"},       {AggOp::Sum, "dur", "dsum"},
-                {AggOp::Min, "dur", "dmin"},   {AggOp::Max, "dur", "dmax"},
-                {AggOp::Mean, "dur", "dmean"}, {AggOp::Var, "dur", "dvar"},
-                {AggOp::Min, "ts", "tmin"},    {AggOp::Max, "ts", "tmax"}};
     }
     static dstd::Vector<trace::views::GroupKey> name_keys() {
         return {trace::views::GroupKey::name()};

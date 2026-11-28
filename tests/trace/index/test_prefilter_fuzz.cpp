@@ -18,6 +18,7 @@
 #include <simdjson.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/trace_index_helpers.h>
 
 #include <cstdint>
 #include <random>
@@ -244,23 +245,23 @@ std::size_t reader_count(dstd::CStringView gz, dstd::StringView text) {
     return dftu_utils_test::ok(run().get());
 }
 
+dstd::String write_and_index(dstd::CStringView dir, dstd::StringView name,
+                             dstd::Span<const dstd::String> lines) {
+    dstd::String out;
+    for (const auto& l : lines) dstd::fmt_append<"{}\n">(out, l);
+    const dstd::String gz =
+        trace_index_helpers::write_multimember_gz(dir, name, out, MEMBER_BYTES);
+    REQUIRE(dftu_utils_test::build_index(gz));
+    return gz;
+}
+
 }  // namespace
 
 TEST_CASE("the pre-filter never drops a match") {
     dftu_utils_test::TestEnvironment env(10);
     std::mt19937 rng(20260925);
     const auto lines = make_lines(rng, EVENT_LINES);
-    const dstd::String plain = env.dir() + "/fuzz.pfw";
-    {
-        dstd::String out;
-        for (const auto& l : lines) dstd::fmt_append<"{}\n">(out, l);
-        dstd::fs::write_file(dstd::PathView(plain), out).discard();
-    }
-    const dstd::String gz = plain + ".gz";
-    REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
-                                                               MEMBER_BYTES));
-    dstd::fs::remove(plain).discard();
-    REQUIRE(dftu_utils_test::build_index(gz));
+    const dstd::String gz = write_and_index(env.dir(), "fuzz.pfw", lines);
 
     simdjson::dom::parser parser;
     dstd::Vector<simdjson::padded_string> padded;
@@ -301,17 +302,7 @@ TEST_CASE("the pre-filter never drops a match on generic records") {
             c + "[" + dstd::to_string(rng() % 50) + sep +
             dstd::to_string(pick(PIDS)) + "]}");
     }
-    const dstd::String plain = env.dir() + "/fuzz.ndjson";
-    {
-        dstd::String out;
-        for (const auto& l : lines) dstd::fmt_append<"{}\n">(out, l);
-        dstd::fs::write_file(dstd::PathView(plain), out).discard();
-    }
-    const dstd::String gz = plain + ".gz";
-    REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
-                                                               MEMBER_BYTES));
-    dstd::fs::remove(plain).discard();
-    REQUIRE(dftu_utils_test::build_index(gz));
+    const dstd::String gz = write_and_index(env.dir(), "fuzz.ndjson", lines);
 
     auto leaf = [&]() -> dstd::String {
         switch (rng() % 9) {

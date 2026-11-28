@@ -32,21 +32,26 @@ dstd::Vector<MetricComparison> build_metadata_metrics(
         return mc;
     };
 
-    out.push_back(make("unique_files", static_cast<double>(baseline.file_count),
-                       static_cast<double>(variant.file_count)));
-    out.push_back(make("proc_files",
-                       static_cast<double>(baseline.proc_file_count),
-                       static_cast<double>(variant.proc_file_count)));
-    out.push_back(make("processes", static_cast<double>(baseline.process_count),
-                       static_cast<double>(variant.process_count)));
-    out.push_back(make("threads", static_cast<double>(baseline.thread_count),
-                       static_cast<double>(variant.thread_count)));
-    out.push_back(
-        make("time_pipeline", baseline.makespan_us, variant.makespan_us));
-    out.push_back(
-        make("time_io", baseline.total_io_time_us, variant.total_io_time_us));
-    out.push_back(
-        make("total_bytes", baseline.total_bytes, variant.total_bytes));
+    struct Row {
+        dstd::StringView name;
+        double baseline_value;
+        double variant_value;
+    };
+    const Row rows[] = {
+        {"unique_files", static_cast<double>(baseline.file_count),
+         static_cast<double>(variant.file_count)},
+        {"proc_files", static_cast<double>(baseline.proc_file_count),
+         static_cast<double>(variant.proc_file_count)},
+        {"processes", static_cast<double>(baseline.process_count),
+         static_cast<double>(variant.process_count)},
+        {"threads", static_cast<double>(baseline.thread_count),
+         static_cast<double>(variant.thread_count)},
+        {"time_pipeline", baseline.makespan_us, variant.makespan_us},
+        {"time_io", baseline.total_io_time_us, variant.total_io_time_us},
+        {"total_bytes", baseline.total_bytes, variant.total_bytes},
+    };
+    for (const auto& row : rows)
+        out.push_back(make(row.name, row.baseline_value, row.variant_value));
 
     return out;
 }
@@ -94,6 +99,64 @@ dstd::String percentile_label(dstd::StringView prefix, double p) {
     return dstd::fmt<"{}_p{}">(prefix, static_cast<int>(p * 100.0));
 }
 
+MetricComparison make_comparison(dstd::String name, double baseline_value,
+                                 double variant_value) {
+    MetricComparison cmp;
+    cmp.metric_name = std::move(name);
+    cmp.baseline_value = baseline_value;
+    cmp.variant_value = variant_value;
+    cmp.delta = variant_value - baseline_value;
+    cmp.pct_change = safe_pct_change(baseline_value, variant_value);
+    cmp.is_regression = cmp.delta > 0.0;
+    return cmp;
+}
+
+struct Distribution {
+    dstd::StringView prefix;
+    double baseline_mean;
+    double variant_mean;
+    double baseline_stdev;
+    double variant_stdev;
+    const dataframe::FieldStat& baseline_stat;
+    const dataframe::FieldStat& variant_stat;
+    const QuantileStore& baseline_q;
+    const QuantileStore& variant_q;
+};
+
+// The mean comparison of one measured field, then one row per percentile.
+void push_distribution(dstd::Vector<MetricComparison>& result,
+                       const Distribution& d, std::uint64_t baseline_count,
+                       std::uint64_t variant_count,
+                       dstd::Span<const double> percentiles) {
+    auto mean_cmp = make_comparison(dstd::fmt<"{}_mean">(d.prefix),
+                                    d.baseline_mean, d.variant_mean);
+    mean_cmp.baseline_stdev = d.baseline_stdev;
+    mean_cmp.variant_stdev = d.variant_stdev;
+    mean_cmp.cohens_d = compute_cohens_d(d.baseline_stat, baseline_count,
+                                         d.variant_stat, variant_count);
+    mean_cmp.significance = classify_significance(mean_cmp.cohens_d);
+    result.push_back(std::move(mean_cmp));
+
+    for (double p : percentiles) {
+        result.push_back(make_comparison(percentile_label(d.prefix, p),
+                                         safe_quantile(d.baseline_q, p),
+                                         safe_quantile(d.variant_q, p)));
+    }
+}
+
+// A rate that is reported only when either side has one.
+void push_rate(dstd::Vector<MetricComparison>& result, dstd::String name,
+               double baseline_value, double variant_value,
+               double baseline_stdev, double variant_stdev,
+               bool lower_is_worse) {
+    if (!(baseline_value > 0.0 || variant_value > 0.0)) return;
+    auto cmp = make_comparison(std::move(name), baseline_value, variant_value);
+    cmp.baseline_stdev = baseline_stdev;
+    cmp.variant_stdev = variant_stdev;
+    if (lower_is_worse) cmp.is_regression = cmp.delta < 0.0;
+    result.push_back(std::move(cmp));
+}
+
 }  // anonymous namespace
 
 dstd::Vector<MetricComparison> compare_metrics(
@@ -106,99 +169,31 @@ dstd::Vector<MetricComparison> compare_metrics(
 
     for (const auto& metric : metrics) {
         if (metric == "count") {
-            MetricComparison cmp;
-            cmp.metric_name = "count";
-            cmp.baseline_value = static_cast<double>(bm.count);
-            cmp.variant_value = static_cast<double>(vm.count);
-            cmp.delta = cmp.variant_value - cmp.baseline_value;
-            cmp.pct_change =
-                safe_pct_change(cmp.baseline_value, cmp.variant_value);
-            cmp.is_regression = cmp.delta > 0.0;
-            result.push_back(std::move(cmp));
+            result.push_back(make_comparison("count",
+                                             static_cast<double>(bm.count),
+                                             static_cast<double>(vm.count)));
         } else if (metric == "duration") {
-            MetricComparison mean_cmp;
-            mean_cmp.metric_name = "dur_mean";
-            mean_cmp.baseline_value = baseline.dur_mean_of_means;
-            mean_cmp.variant_value = variant.dur_mean_of_means;
-            mean_cmp.baseline_stdev = baseline.dur_stdev_of_means;
-            mean_cmp.variant_stdev = variant.dur_stdev_of_means;
-            mean_cmp.delta = mean_cmp.variant_value - mean_cmp.baseline_value;
-            mean_cmp.pct_change = safe_pct_change(mean_cmp.baseline_value,
-                                                  mean_cmp.variant_value);
-            mean_cmp.cohens_d =
-                compute_cohens_d(bm.duration, bm.count, vm.duration, vm.count);
-            mean_cmp.significance = classify_significance(mean_cmp.cohens_d);
-            mean_cmp.is_regression = mean_cmp.delta > 0.0;
-            result.push_back(std::move(mean_cmp));
-
-            for (double p : percentiles) {
-                MetricComparison pct_cmp;
-                pct_cmp.metric_name = percentile_label("dur", p);
-                pct_cmp.baseline_value = safe_quantile(bm.duration_q, p);
-                pct_cmp.variant_value = safe_quantile(vm.duration_q, p);
-                pct_cmp.delta = pct_cmp.variant_value - pct_cmp.baseline_value;
-                pct_cmp.pct_change = safe_pct_change(pct_cmp.baseline_value,
-                                                     pct_cmp.variant_value);
-                pct_cmp.is_regression = pct_cmp.delta > 0.0;
-                result.push_back(std::move(pct_cmp));
-            }
+            push_distribution(
+                result,
+                {"dur", baseline.dur_mean_of_means, variant.dur_mean_of_means,
+                 baseline.dur_stdev_of_means, variant.dur_stdev_of_means,
+                 bm.duration, vm.duration, bm.duration_q, vm.duration_q},
+                bm.count, vm.count, percentiles);
         } else if (metric == "size") {
-            MetricComparison mean_cmp;
-            mean_cmp.metric_name = "size_mean";
-            mean_cmp.baseline_value = baseline.size_mean_of_means;
-            mean_cmp.variant_value = variant.size_mean_of_means;
-            mean_cmp.baseline_stdev = baseline.size_stdev_of_means;
-            mean_cmp.variant_stdev = variant.size_stdev_of_means;
-            mean_cmp.delta = mean_cmp.variant_value - mean_cmp.baseline_value;
-            mean_cmp.pct_change = safe_pct_change(mean_cmp.baseline_value,
-                                                  mean_cmp.variant_value);
-            mean_cmp.cohens_d =
-                compute_cohens_d(bm.size, bm.count, vm.size, vm.count);
-            mean_cmp.significance = classify_significance(mean_cmp.cohens_d);
-            mean_cmp.is_regression = mean_cmp.delta > 0.0;
-            result.push_back(std::move(mean_cmp));
-
-            for (double p : percentiles) {
-                MetricComparison pct_cmp;
-                pct_cmp.metric_name = percentile_label("size", p);
-                pct_cmp.baseline_value = safe_quantile(bm.size_q, p);
-                pct_cmp.variant_value = safe_quantile(vm.size_q, p);
-                pct_cmp.delta = pct_cmp.variant_value - pct_cmp.baseline_value;
-                pct_cmp.pct_change = safe_pct_change(pct_cmp.baseline_value,
-                                                     pct_cmp.variant_value);
-                pct_cmp.is_regression = pct_cmp.delta > 0.0;
-                result.push_back(std::move(pct_cmp));
-            }
+            push_distribution(
+                result,
+                {"size", baseline.size_mean_of_means,
+                 variant.size_mean_of_means, baseline.size_stdev_of_means,
+                 variant.size_stdev_of_means, bm.size, vm.size, bm.size_q,
+                 vm.size_q},
+                bm.count, vm.count, percentiles);
         } else if (metric == "transfer_size") {
-            double bv = baseline.xfer_mean;
-            double vv = variant.xfer_mean;
-            if (bv > 0.0 || vv > 0.0) {
-                MetricComparison cmp;
-                cmp.metric_name = "transfer_size";
-                cmp.baseline_value = bv;
-                cmp.variant_value = vv;
-                cmp.baseline_stdev = baseline.xfer_stdev;
-                cmp.variant_stdev = variant.xfer_stdev;
-                cmp.delta = vv - bv;
-                cmp.pct_change = safe_pct_change(bv, vv);
-                cmp.is_regression = cmp.delta > 0.0;
-                result.push_back(std::move(cmp));
-            }
+            push_rate(result, "transfer_size", baseline.xfer_mean,
+                      variant.xfer_mean, baseline.xfer_stdev,
+                      variant.xfer_stdev, false);
         } else if (metric == "bandwidth") {
-            double bv = baseline.bw_mean;
-            double vv = variant.bw_mean;
-            if (bv > 0.0 || vv > 0.0) {
-                MetricComparison cmp;
-                cmp.metric_name = "bandwidth";
-                cmp.baseline_value = bv;
-                cmp.variant_value = vv;
-                cmp.baseline_stdev = baseline.bw_stdev;
-                cmp.variant_stdev = variant.bw_stdev;
-                cmp.delta = vv - bv;
-                cmp.pct_change = safe_pct_change(bv, vv);
-                cmp.is_regression = cmp.delta < 0.0;
-                result.push_back(std::move(cmp));
-            }
+            push_rate(result, "bandwidth", baseline.bw_mean, variant.bw_mean,
+                      baseline.bw_stdev, variant.bw_stdev, true);
         }
     }
 

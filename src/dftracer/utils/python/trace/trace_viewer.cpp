@@ -41,6 +41,7 @@
 #include <dftracer/utils/trace/table/table_source.h>
 #include <dftracer/utils/trace/time_metric.h>
 #include <dftracer/utils/trace/views/live_view.h>
+#include <dftracer/utils/trace/views/named_group_key.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_source.h>
 
@@ -55,22 +56,6 @@ using dftracer::utils::python::core::parse_kw;
 using namespace dftracer::utils;
 
 namespace {
-
-PyObject* str_list_dstd(
-    dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> v) {
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(v.size()));
-    if (!list) return nullptr;
-    for (std::size_t i = 0; i < v.size(); ++i) {
-        PyObject* item = PyUnicode_FromStringAndSize(
-            v[i].data(), static_cast<Py_ssize_t>(v[i].size()));
-        if (!item) {
-            Py_DECREF(list);
-            return nullptr;
-        }
-        PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
-    }
-    return list;
-}
 
 dftracer::utils::dstd::String DS(dftracer::utils::dstd::StringView v) {
     return dftracer::utils::dstd::String(v.data(), v.size());
@@ -118,28 +103,62 @@ PyObject* build(PyObject* self, Fn&& fn) {
     return guard([&] { return make_viewer(checked(fn(tv_of(self)))); });
 }
 
+template <class Fn>
+PyObject* build_str(PyObject* self, PyObject* arg, Fn fn) {
+    const char* text = as_utf8(arg);
+    if (!text) return nullptr;
+    return build(self, [&](const View& t) { return fn(t, text); });
+}
+
+template <class Fn>
+PyObject* build_nonneg(PyObject* self, PyObject* arg, const char* message,
+                       Fn fn) {
+    const long long value = PyLong_AsLongLong(arg);
+    if (value == -1 && PyErr_Occurred()) return nullptr;
+    if (value < 0) {
+        PyErr_SetString(PyExc_ValueError, message);
+        return nullptr;
+    }
+    return build(self, [&](const View& t) {
+        return fn(t, static_cast<std::uint64_t>(value));
+    });
+}
+
 PyObject* stats_dict(const ExportStats& s) {
+    struct Count {
+        const char* name;
+        std::uint64_t ExportStats::* field;
+    };
+    struct Flag {
+        const char* name;
+        bool ExportStats::* field;
+    };
+    static constexpr Count COUNTS[] = {
+        {"events_matched", &ExportStats::events_matched},
+        {"events_scanned", &ExportStats::events_scanned},
+        {"lines_invalid", &ExportStats::lines_invalid},
+        {"values_unconverted", &ExportStats::values_unconverted},
+        {"chunks_scanned", &ExportStats::chunks_scanned},
+        {"chunks_skipped", &ExportStats::chunks_skipped},
+        {"chunks_covered", &ExportStats::chunks_covered}};
+    static constexpr Flag FLAGS[] = {
+        {"artifacts_committed", &ExportStats::artifacts_committed},
+        {"truncated", &ExportStats::truncated},
+        {"served_from_mv", &ExportStats::served_from_mv}};
     PyObject* d = PyDict_New();
     if (!d) return nullptr;
-    if (dict_set_i64(d, "events_matched",
-                     static_cast<long long>(s.events_matched)) < 0 ||
-        dict_set_i64(d, "events_scanned",
-                     static_cast<long long>(s.events_scanned)) < 0 ||
-        dict_set_i64(d, "lines_invalid",
-                     static_cast<long long>(s.lines_invalid)) < 0 ||
-        dict_set_i64(d, "values_unconverted",
-                     static_cast<long long>(s.values_unconverted)) < 0 ||
-        dict_set_i64(d, "chunks_scanned",
-                     static_cast<long long>(s.chunks_scanned)) < 0 ||
-        dict_set_i64(d, "chunks_skipped",
-                     static_cast<long long>(s.chunks_skipped)) < 0 ||
-        dict_set_i64(d, "chunks_covered",
-                     static_cast<long long>(s.chunks_covered)) < 0 ||
-        dict_set_bool(d, "artifacts_committed", s.artifacts_committed) < 0 ||
-        dict_set_bool(d, "truncated", s.truncated) < 0 ||
-        dict_set_bool(d, "served_from_mv", s.served_from_mv) < 0) {
-        Py_DECREF(d);
-        return nullptr;
+    for (const Count& count : COUNTS) {
+        if (dict_set_i64(d, count.name,
+                         static_cast<long long>(s.*count.field)) < 0) {
+            Py_DECREF(d);
+            return nullptr;
+        }
+    }
+    for (const Flag& flag : FLAGS) {
+        if (dict_set_bool(d, flag.name, s.*flag.field) < 0) {
+            Py_DECREF(d);
+            return nullptr;
+        }
     }
     return d;
 }
@@ -221,30 +240,8 @@ GroupKey parse_group_key(dftracer::utils::dstd::StringView s) {
     dftracer::utils::dstd::String inner;
     if (split_transform(t, tf, targs, inner)) t = inner;
     GroupKey out;
-    if (t == "name")
-        out = GroupKey::name();
-    else if (t == "cat")
-        out = GroupKey::cat();
-    else if (t == "pid")
-        out = GroupKey::pid();
-    else if (t == "tid")
-        out = GroupKey::tid();
-    else if (t == "fhash")
-        out = GroupKey::fhash();
-    else if (t == "hhash")
-        out = GroupKey::hhash();
-    else if (t == "io_cat")
-        out = GroupKey::io_cat();
-    else if (t == "acc_pat")
-        out = GroupKey::acc_pat();
-    else if (t == "file_path")
-        out = GroupKey::file_path();
-    else if (t == "file_name")
-        out = GroupKey::file_name();
-    else if (t == "host_name")
-        out = GroupKey::host_name();
-    else if (t == "rank")
-        out = GroupKey::rank();
+    if (auto named = trace::views::named_group_key(t))
+        out = std::move(*named);
     else if (t.rfind("arg:", 0) == 0)
         out = GroupKey::of_arg(DS(t.substr(4)));
     else
@@ -271,23 +268,27 @@ dftracer::utils::dstd::Optional<AggSpec> parse_agg_spec(
     }
     const dftracer::utils::dstd::StringView occ = field.empty() ? "dur" : field;
     if (op == "count") return AggSpec(AggOp::Count, DS(field), "", "");
-    if (op == "sum") return AggSpec(AggOp::Sum, DS(field));
-    if (op == "sumsq") return AggSpec(AggOp::SumSq, DS(field));
-    if (op == "min") return AggSpec(AggOp::Min, DS(field));
-    if (op == "max") return AggSpec(AggOp::Max, DS(field));
-    if (op == "mean") return AggSpec(AggOp::Mean, DS(field));
-    if (op == "var") return AggSpec(AggOp::Var, DS(field));
-    if (op == "std") return AggSpec(AggOp::Std, DS(field));
-    if (op == "skew") return AggSpec(AggOp::Skew, DS(field));
-    if (op == "kurt") return AggSpec(AggOp::Kurt, DS(field));
-    if (op == "hist") return AggSpec(AggOp::Hist, DS(field));
+    struct Plain {
+        const char* name;
+        AggOp op;
+    };
+    static constexpr Plain OVER_FIELD[] = {
+        {"sum", AggOp::Sum},       {"sumsq", AggOp::SumSq},
+        {"min", AggOp::Min},       {"max", AggOp::Max},
+        {"mean", AggOp::Mean},     {"var", AggOp::Var},
+        {"std", AggOp::Std},       {"skew", AggOp::Skew},
+        {"kurt", AggOp::Kurt},     {"hist", AggOp::Hist},
+        {"uniq", AggOp::SetUnion}, {"set_union", AggOp::SetUnion}};
+    static constexpr Plain OVER_OCCUPANCY[] = {
+        {"busy", AggOp::Busy},
+        {"concurrency", AggOp::Concurrency},
+        {"utilization", AggOp::Utilization},
+        {"active", AggOp::Active}};
+    for (const Plain& row : OVER_FIELD)
+        if (op == row.name) return AggSpec(row.op, DS(field));
+    for (const Plain& row : OVER_OCCUPANCY)
+        if (op == row.name) return AggSpec(row.op, DS(occ));
     if (op == "argmax") return AggSpec(AggOp::ArgMax, DS(field), "", DS(by));
-    if (op == "set_union" || op == "uniq")
-        return AggSpec(AggOp::SetUnion, DS(field));
-    if (op == "busy") return AggSpec(AggOp::Busy, DS(occ));
-    if (op == "concurrency") return AggSpec(AggOp::Concurrency, DS(occ));
-    if (op == "utilization") return AggSpec(AggOp::Utilization, DS(occ));
-    if (op == "active") return AggSpec(AggOp::Active, DS(occ));
     if (op == "pct")
         return AggSpec(AggOp::Pct, DS(field), "", "",
                        by.empty() ? 0.0 : python::frame::parse_double(by));
@@ -647,15 +648,9 @@ PyObject* tv_time_bucket(PyObject* self, PyObject* args, PyObject* kwds) {
 }
 
 PyObject* tv_resolution(PyObject* self, PyObject* arg) {
-    const long long us = PyLong_AsLongLong(arg);
-    if (us == -1 && PyErr_Occurred()) return nullptr;
-    if (us < 0) {
-        PyErr_SetString(PyExc_ValueError, "resolution must be >= 0");
-        return nullptr;
-    }
-    return build(self, [&](const View& t) {
-        return t.resolution(static_cast<std::uint64_t>(us));
-    });
+    return build_nonneg(
+        self, arg, "resolution must be >= 0",
+        [](const View& t, std::uint64_t us) { return t.resolution(us); });
 }
 
 PyObject* tv_time_scale(PyObject* self, PyObject* arg) {
@@ -718,33 +713,27 @@ PyObject* tv_agg_numeric_args(PyObject* self, PyObject* args) {
 }
 
 PyObject* tv_record_schema(PyObject* self, PyObject* arg) {
-    const char* id = as_utf8(arg);
-    if (!id) return nullptr;
-    return build(self, [&](const View& t) { return t.record_schema(id); });
+    return build_str(self, arg, [](const View& t, const char* id) {
+        return t.record_schema(id);
+    });
 }
 
 PyObject* tv_rollup_root(PyObject* self, PyObject* arg) {
-    const char* dir = as_utf8(arg);
-    if (!dir) return nullptr;
-    return build(self, [&](const View& t) { return t.rollup_root(dir); });
+    return build_str(self, arg, [](const View& t, const char* dir) {
+        return t.rollup_root(dir);
+    });
 }
 
 PyObject* tv_views_root(PyObject* self, PyObject* arg) {
-    const char* dir = as_utf8(arg);
-    if (!dir) return nullptr;
-    return build(self, [&](const View& t) { return t.views_root(dir); });
+    return build_str(self, arg, [](const View& t, const char* dir) {
+        return t.views_root(dir);
+    });
 }
 
 PyObject* tv_memory_budget(PyObject* self, PyObject* arg) {
-    const long long b = PyLong_AsLongLong(arg);
-    if (b == -1 && PyErr_Occurred()) return nullptr;
-    if (b < 0) {
-        PyErr_SetString(PyExc_ValueError, "memory_budget must be >= 0");
-        return nullptr;
-    }
-    return build(self, [&](const View& t) {
-        return t.memory_budget(static_cast<std::uint64_t>(b));
-    });
+    return build_nonneg(
+        self, arg, "memory_budget must be >= 0",
+        [](const View& t, std::uint64_t b) { return t.memory_budget(b); });
 }
 
 PyObject* tv_columns(PyObject* self, PyObject*) {
@@ -756,7 +745,7 @@ PyObject* tv_columns(PyObject* self, PyObject*) {
                 dftracer::utils::python::core::py_unwrap(tv_of(self).columns());
         }))
         return nullptr;
-    return str_list_dstd(cols);
+    return str_list_from(cols);
 }
 
 PyObject* tv_column_info(PyObject* self, PyObject*) {
@@ -828,9 +817,9 @@ PyObject* tv_table_files(PyObject* self, PyObject*) {
     }
     const auto headers = trace::table::table_headers(*source);
     const auto paths = trace::table::table_paths(*source);
-    PyObject* h = str_list_dstd(headers);
+    PyObject* h = str_list_from(headers);
     if (!h) return nullptr;
-    PyObject* p = str_list_dstd(paths);
+    PyObject* p = str_list_from(paths);
     if (!p) {
         Py_DECREF(h);
         return nullptr;
@@ -1022,7 +1011,7 @@ PyObject* tv_mv_source(PyObject* self, PyObject*) {
                 tv_of(self).mv_source());
         }))
         return nullptr;
-    return str_list_dstd(out);
+    return str_list_from(out);
 }
 
 PyObject* tv_materialize_dir(PyObject* self, PyObject*) {
@@ -1117,7 +1106,7 @@ PyObject* plugin_results_py(PyObject*, PyObject* host) {
 
 PyMethodDef tv_methods[] = {
     {"lazy", tv_lazy, METH_NOARGS, "The plan as a LazyFrame."},
-    {"_collect_counted", DFTU_PYCFUNCTION(tv_collect_counted),
+    {"_collect_counted", DFTRACER_UTILS_PYCFUNCTION(tv_collect_counted),
      METH_VARARGS | METH_KEYWORDS,
      "The plan's rows and the counts of its scans (runs now)."},
     {"with_lazy", tv_with_lazy, METH_O,
@@ -1133,7 +1122,7 @@ PyMethodDef tv_methods[] = {
      "Select 'events', 'counters', 'aggregated', 'metadata', or 'any'."},
     {"time_range", tv_time_range, METH_VARARGS,
      "Restrict to a [begin, end) timestamp window."},
-    {"time_bucket", DFTU_PYCFUNCTION(tv_time_bucket),
+    {"time_bucket", DFTRACER_UTILS_PYCFUNCTION(tv_time_bucket),
      METH_VARARGS | METH_KEYWORDS,
      "time_bucket(interval_us, normalize_to=None); normalize_to is an int "
      "origin or 'min'."},
@@ -1166,25 +1155,26 @@ PyMethodDef tv_methods[] = {
      "True when the files are dftu.table files."},
     {"table_files", tv_table_files, METH_NOARGS,
      "(headers, paths) of the table files, in read order."},
-    {"call_tree", DFTU_PYCFUNCTION(tv_call_tree), METH_VARARGS | METH_KEYWORDS,
-     "Plan of the events plus level/parent_id."},
-    {"flamegraph", DFTU_PYCFUNCTION(tv_flamegraph),
+    {"call_tree", DFTRACER_UTILS_PYCFUNCTION(tv_call_tree),
+     METH_VARARGS | METH_KEYWORDS, "Plan of the events plus level/parent_id."},
+    {"flamegraph", DFTRACER_UTILS_PYCFUNCTION(tv_flamegraph),
      METH_VARARGS | METH_KEYWORDS, "Plan of the folded node frame."},
-    {"containment", DFTU_PYCFUNCTION(tv_containment),
+    {"containment", DFTRACER_UTILS_PYCFUNCTION(tv_containment),
      METH_VARARGS | METH_KEYWORDS,
      "(call_tree plan, flamegraph plan) sharing one buffered fold."},
-    {"flamegraph_partial", DFTU_PYCFUNCTION(tv_flamegraph_partial),
+    {"flamegraph_partial", DFTRACER_UTILS_PYCFUNCTION(tv_flamegraph_partial),
      METH_VARARGS | METH_KEYWORDS, "Plan of a one-row 'partial' frame."},
     {"aggregate_partial", tv_aggregate_partial, METH_NOARGS,
      "Plan of a one-row 'partial' frame."},
-    {"_index_records", DFTU_PYCFUNCTION(tv_index_records),
+    {"_index_records", DFTRACER_UTILS_PYCFUNCTION(tv_index_records),
      METH_VARARGS | METH_KEYWORDS,
      "The aggregation index's record families as a tuple (runs now)."},
-    {"materialize", DFTU_PYCFUNCTION(tv_materialize),
+    {"materialize", DFTRACER_UTILS_PYCFUNCTION(tv_materialize),
      METH_VARARGS | METH_KEYWORDS, "Persist this query (runs now)."},
     {"merge_partials", tv_merge_partials, METH_O,
      "Merge aggregate partials with this aggregation."},
-    {"materialize_partials", DFTU_PYCFUNCTION(tv_materialize_partials),
+    {"materialize_partials",
+     DFTRACER_UTILS_PYCFUNCTION(tv_materialize_partials),
      METH_VARARGS | METH_KEYWORDS, "Write the rollup from partials."},
     {"reconstruct_if_cached", tv_reconstruct_if_cached, METH_NOARGS,
      "The rollup as a DataFrame, or None on a miss."},
@@ -1193,7 +1183,7 @@ PyMethodDef tv_methods[] = {
     {"materialize_dir", tv_materialize_dir, METH_NOARGS,
      "Create and return the shared materialized-view directory."},
     {"register_materialized",
-     DFTU_PYCFUNCTION(
+     DFTRACER_UTILS_PYCFUNCTION(
          (dftracer::utils::python::core::kw_one<"register_materialized", "dir",
                                                 tv_register_materialized>)),
      METH_VARARGS | METH_KEYWORDS,

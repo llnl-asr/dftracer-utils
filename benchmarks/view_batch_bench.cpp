@@ -20,16 +20,19 @@
 //                    D]
 
 #include <bench_counters.h>
+#include <bench_ok.h>
+#include <bench_stats.h>
+#include <bench_trace.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/constants.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/views/view.h>
 
@@ -39,7 +42,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <random>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -51,17 +53,8 @@ constexpr int ROUTE_COUNT = 3;
 const char* const ROUTES[ROUTE_COUNT] = {"one_by_one", "collect_all",
                                          "session"};
 
-template <class T>
-void require_ok(const dstd::Expected<T, dstd::Error>& result,
-                dstd::CStringView what) {
-    if (result.has_value()) return;
-    const auto& error = result.error();
-    std::fprintf(stderr, "%s failed: %.*s %.*s\n", what.c_str(),
-                 static_cast<int>(error.name().size()), error.name().data(),
-                 static_cast<int>(error.message().size()),
-                 error.message().data());
-    std::exit(1);
-}
+using dftu::bench::median;
+using dftu::bench::require_ok;
 
 template <class T>
 T run(coro::CoroTask<T> t) {
@@ -75,47 +68,6 @@ T run(coro::CoroTask<dstd::Result<T>> t) {
     auto result = default_runtime().submit(std::move(t)).get();
     require_ok(result, "run");
     if constexpr (!std::is_void_v<T>) return std::move(*result);
-}
-
-// POSIX/STDIO reads and writes across pids with a string and a numeric arg,
-// one gzip member per ~1 MB of lines.
-void write_trace(dstd::StringView gz, std::int64_t events, std::uint64_t seed) {
-    require_ok(dstd::fs::write_file(gz, {}), "write_file");
-    fileio::compress::GzipMemberCompressor comp(6);
-    const char* names[] = {"read", "write", "open", "close", "fread", "fwrite"};
-    const char* cats[] = {"POSIX", "POSIX", "POSIX", "POSIX", "STDIO", "STDIO"};
-    std::mt19937_64 rng(seed);
-    dstd::String chunk;
-    auto flush = [&] {
-        if (chunk.empty()) return;
-        auto m = comp.compress_member(
-            reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size());
-        if (!m) {
-            std::fprintf(stderr, "compress failed\n");
-            std::exit(1);
-        }
-        require_ok(
-            dstd::fs::append_file(
-                gz, dstd::StringView(reinterpret_cast<const char*>(m->data()),
-                                     m->size())),
-            "append_file");
-        chunk.clear();
-    };
-    for (std::int64_t i = 0; i < events; ++i) {
-        const std::size_t k = rng() % 6;
-        chunk += R"({"ph":1,"name":")";
-        chunk += names[k];
-        chunk += R"(","cat":")";
-        chunk += cats[k];
-        chunk += R"(","pid":)" + dstd::to_string(rng() % 16);
-        chunk += R"(,"tid":)" + dstd::to_string(rng() % 4);
-        chunk += R"(,"ts":)" + dstd::to_string(1000 + i * 10);
-        chunk += R"(,"dur":)" + dstd::to_string(1 + rng() % 500);
-        chunk += R"(,"args":{"fname":"/data/f)" + dstd::to_string(rng() % 64);
-        chunk += R"(","size":)" + dstd::to_string(rng() % 65536) + "}}\n";
-        if (chunk.size() > (1u << 20)) flush();
-    }
-    flush();
 }
 
 struct Setup {
@@ -139,40 +91,38 @@ View open_view(const Setup& s) {
     return View::from_files(std::move(files));
 }
 
+constexpr const char* LEADING_SELECT_PLANS[] = {
+    "select ts, dur, name, cat",
+    R"(select name, cat, dur | where cat == "POSIX")",
+    "select name, dur | where dur > 400",
+    "select ts, dur, name, pid | where dur < 100",
+    R"(select name, ts | where name == "fwrite")"};
+constexpr const char* DERIVE_PLANS[] = {
+    "derive ms = dur / 1000",
+    R"(where cat == "POSIX" | derive ms = dur / 1000)",
+    "where dur > 400 | derive ms = dur / 1000",
+    "derive ms = dur / 1000 | where ms < 0.1 | select ts, ms",
+    R"(where name == "fwrite" | derive ms = dur / 1000)"};
+
+dstd::Vector<dataframe::LazyFrame> duql_plans(
+    const View& tv, dstd::Span<const char* const> queries) {
+    dstd::Vector<dataframe::LazyFrame> p;
+    for (const char* query : queries) p.push_back(tv.duql(query).lazy());
+    return p;
+}
+
 // Five row-heavy plans of different shapes. `shape` varies the same five.
 dstd::Vector<dataframe::LazyFrame> make_plans(const View& tv,
                                               dstd::StringView shape) {
+    if (shape == "leading_select") return duql_plans(tv, LEADING_SELECT_PLANS);
+    if (shape == "derive") return duql_plans(tv, DERIVE_PLANS);
     dstd::Vector<dataframe::LazyFrame> p;
-    if (shape == "leading_select") {
-        p.push_back(tv.duql("select ts, dur, name, cat").lazy());
-        p.push_back(
-            tv.duql(R"(select name, cat, dur | where cat == "POSIX")").lazy());
-        p.push_back(tv.duql("select name, dur | where dur > 400").lazy());
-        p.push_back(
-            tv.duql("select ts, dur, name, pid | where dur < 100").lazy());
-        p.push_back(
-            tv.duql(R"(select name, ts | where name == "fwrite")").lazy());
-        return p;
-    }
     if (shape == "mixed") {
         p.push_back(tv.lazy());
         p.push_back(tv.duql(R"(cat == "POSIX")").lazy());
         p.push_back(tv.duql("dur > 400").lazy());
         p.push_back(tv.duql("select name, dur, ts | where dur > 100").lazy());
         p.push_back(tv.duql("derive ms = dur / 1000 | where ms < 0.4").lazy());
-        return p;
-    }
-    if (shape == "derive") {
-        p.push_back(tv.duql("derive ms = dur / 1000").lazy());
-        p.push_back(
-            tv.duql(R"(where cat == "POSIX" | derive ms = dur / 1000)").lazy());
-        p.push_back(tv.duql("where dur > 400 | derive ms = dur / 1000").lazy());
-        p.push_back(
-            tv.duql("derive ms = dur / 1000 | where ms < 0.1 | select ts, ms")
-                .lazy());
-        p.push_back(
-            tv.duql(R"(where name == "fwrite" | derive ms = dur / 1000)")
-                .lazy());
         return p;
     }
     p.push_back(tv.lazy());
@@ -333,11 +283,6 @@ Sample spawn(dstd::StringView self, const Setup& s, dstd::StringView route) {
     return out;
 }
 
-double median(dstd::Vector<double> v) {
-    std::sort(v.begin(), v.end());
-    return v[v.size() / 2];
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -378,7 +323,7 @@ int main(int argc, char** argv) {
         dstd::fs::create_directories(dstd::String(s.dir.c_str()) + "/index"),
         "create_directories");
     for (int i = 0; i < s.files; ++i)
-        write_trace(
+        dftu::bench::write_posix_trace(
             dstd::String(s.dir.c_str()) + "/t" + dstd::to_string(i) + ".pfw.gz",
             s.events, 7 + static_cast<std::uint64_t>(i));
     std::printf("files: %d x %lld events in %s, shape %s\n", s.files,

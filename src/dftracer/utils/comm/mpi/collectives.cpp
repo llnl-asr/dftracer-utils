@@ -2,6 +2,7 @@
 #include <dftracer/utils/comm/backend/collectives.h>
 #include <dftracer/utils/comm/collective.h>
 #include <dftracer/utils/comm/mpi/collectives.h>
+#include <dftracer/utils/comm/mpi/detacher.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/dstd/error.h>
@@ -1275,23 +1276,13 @@ class Impl : public backend::Collectives,
     dstd::Map<std::uint64_t, GroupPtr> groups_;
 };
 
-/// Stops the provider from taking questions when its last handle goes. The
-/// state lives on while queued jobs hold it.
-struct Detacher {
-    explicit Detacher(dstd::SharedPtr<Impl> held) : impl(std::move(held)) {}
-    Detacher(const Detacher&) = delete;
-    Detacher& operator=(const Detacher&) = delete;
-    ~Detacher() { impl->detach(); }
-    dstd::SharedPtr<Impl> impl;
-};
-
 }  // namespace
 
 dstd::SharedPtr<backend::Collectives> make_collectives(
     dstd::SharedPtr<Context> context) {
     auto impl = dstd::make_shared<Impl>(std::move(context));
     impl->attach();
-    auto detacher = dstd::make_shared<Detacher>(impl);
+    auto detacher = dstd::make_shared<Detacher<Impl>>(impl);
     return dstd::SharedPtr<backend::Collectives>(detacher, impl.get());
 }
 

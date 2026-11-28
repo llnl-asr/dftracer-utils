@@ -245,14 +245,10 @@ struct FileFormatVt {
                 static_cast<FormatFileBox*>(file)->file->scan(chunk, view);
             if (!scanned.has_value()) return report(ctx, scanned.error());
             auto& result = *scanned;
-            if (!result.cursor)
-                return dftu_fail(ctx, DFTU_E_INTERNAL,
-                                 "scan returned no cursor");
-            const std::size_t n =
-                std::min<std::size_t>(result.filters.size(),
-                                      static_cast<std::size_t>(req->n_filters));
-            for (std::size_t i = 0; i < n; ++i)
-                out_pushed[i] = static_cast<std::int32_t>(result.filters[i]);
+            if (const dftu_status st =
+                    write_scan_votes(ctx, result, *req, out_pushed);
+                st < 0)
+                return st;
             *out_cursor_self =
                 new CursorBox<FormatCursor>{std::move(result.cursor), host};
             *out_vt = CursorVt<FormatCursor>::vt();
@@ -303,15 +299,10 @@ struct FileFormatVt {
                             const dftu_scan_request* req,
                             dftu_plan_result* out) noexcept {
         if constexpr (HasFilePlan<F>) {
-            return to_status(ctx, [&]() -> dftu_status {
-                auto planned =
-                    static_cast<typename F::File*>(
-                        static_cast<FormatFileBox*>(file)->file.get())
-                        ->plan(scan_view_of(*req));
-                if (!planned.has_value()) return report(ctx, planned.error());
-                write_plan(*planned, *req, out);
-                return DFTU_OK;
-            });
+            return plan_for(ctx,
+                            static_cast<typename F::File*>(
+                                static_cast<FormatFileBox*>(file)->file.get()),
+                            req, out);
         } else {
             (void)ctx;
             (void)file;
@@ -326,19 +317,11 @@ struct FileFormatVt {
                                  const dftu_plan_duql* q,
                                  dftu_plan_result* out) noexcept {
         if constexpr (HasFilePlanDuql<F>) {
-            return to_status(ctx, [&]() -> dftu_status {
-                auto planned =
-                    static_cast<typename F::File*>(
-                        static_cast<FormatFileBox*>(file)->file.get())
-                        ->plan_duql(
-                            scan_view_of(*req),
-                            dstd::StringView(q->text, q->text_len),
-                            dstd::Span<const std::int32_t>(
-                                q->filter_index, abi_count(q->n_filters)));
-                if (!planned.has_value()) return report(ctx, planned.error());
-                write_plan(*planned, *req, out);
-                return DFTU_OK;
-            });
+            return plan_duql_for(
+                ctx,
+                static_cast<typename F::File*>(
+                    static_cast<FormatFileBox*>(file)->file.get()),
+                req, q, out);
         } else {
             (void)ctx;
             (void)file;

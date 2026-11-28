@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/big_endian.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/value_hash.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -171,6 +172,26 @@ bool ready(const Snapshot& snapshot, const FileRef& file, Ext ext) {
            dftracer::utils::store::ScopeState::Ready;
 }
 
+/// Calls step(cursor) at each record under `prefix`. step returns false to
+/// stop, or a dstd::Result<bool> whose error ends the scan.
+template <class Step>
+dstd::Result<void> scan_cursor(const Snapshot& snapshot, const FileRef& file,
+                               const dftracer::utils::store::Namespace& ns,
+                               dstd::StringView prefix, Step&& step) {
+    const dftracer::utils::store::Snapshot* snap =
+        IndexAccess::store_snapshot(snapshot);
+    if (snap == nullptr) return {};
+    dftracer::utils::store::Cursor cursor =
+        snap->scan(ns, IndexAccess::scope(file), dstd::ByteView(prefix));
+    for (; !cursor.at_end(); cursor.next()) {
+        auto more = step(cursor);
+        if (!more.has_value()) return more.error();
+        if (!*more) break;
+    }
+    if (cursor.error()) return dstd::Unexpected<dstd::Error>(*cursor.error());
+    return {};
+}
+
 /// Calls fn(key, value) for each record under `prefix`. fn returns false to
 /// stop. fn returns either bool or a dstd::Result<bool>, whose error ends the
 /// scan.
@@ -178,27 +199,20 @@ template <class Fn>
 dstd::Result<void> scan_payloads(const Snapshot& snapshot, const FileRef& file,
                                  const dftracer::utils::store::Namespace& ns,
                                  dstd::StringView prefix, Fn&& fn) {
-    const dftracer::utils::store::Snapshot* snap =
-        IndexAccess::store_snapshot(snapshot);
-    if (snap == nullptr) return {};
-    dftracer::utils::store::Cursor cursor =
-        snap->scan(ns, IndexAccess::scope(file), dstd::ByteView(prefix));
-    for (; !cursor.at_end(); cursor.next()) {
-        auto value = cursor.value();
-        if (!value) return dstd::Unexpected<dstd::Error>(value.error());
-        const dstd::StringView body = as_text(*value);
-        auto step = fn(as_text(cursor.key()), body);
-        bool more = true;
-        if constexpr (IS_RESULT<decltype(step)>) {
-            if (!step.has_value()) return step.error();
-            more = *step;
-        } else {
-            more = step;
-        }
-        if (!more) break;
-    }
-    if (cursor.error()) return dstd::Unexpected<dstd::Error>(*cursor.error());
-    return {};
+    return scan_cursor(
+        snapshot, file, ns, prefix,
+        [&](dftracer::utils::store::Cursor& cursor) -> dstd::Result<bool> {
+            auto value = cursor.value();
+            if (!value) return dstd::Unexpected<dstd::Error>(value.error());
+            const dstd::StringView body = as_text(*value);
+            auto step = fn(as_text(cursor.key()), body);
+            if constexpr (IS_RESULT<decltype(step)>) {
+                if (!step.has_value()) return step.error();
+                return *step;
+            } else {
+                return step;
+            }
+        });
 }
 
 /// Calls fn(inner key) for each record under `prefix`, whatever its value. fn
@@ -207,16 +221,11 @@ template <class Fn>
 dstd::Result<void> scan_keys(const Snapshot& snapshot, const FileRef& file,
                              const dftracer::utils::store::Namespace& ns,
                              dstd::StringView prefix, Fn&& fn) {
-    const dftracer::utils::store::Snapshot* snap =
-        IndexAccess::store_snapshot(snapshot);
-    if (snap == nullptr) return {};
-    dftracer::utils::store::Cursor cursor =
-        snap->scan(ns, IndexAccess::scope(file), dstd::ByteView(prefix));
-    for (; !cursor.at_end(); cursor.next()) {
-        if (!fn(as_text(cursor.key()))) break;
-    }
-    if (cursor.error()) return dstd::Unexpected<dstd::Error>(*cursor.error());
-    return {};
+    return scan_cursor(
+        snapshot, file, ns, prefix,
+        [&](dftracer::utils::store::Cursor& cursor) -> dstd::Result<bool> {
+            return fn(as_text(cursor.key()));
+        });
 }
 
 /// fn(value) of the record at `key`, which returns the decoded value or a
@@ -346,6 +355,24 @@ void fill_texts(const dstd::HashMap<std::uint32_t, dstd::String>& texts,
         const auto at = texts.find(block.ids[i]);
         if (at != texts.end()) block.texts[i] = at->second;
     }
+}
+
+/// The payload of each granule record of `path` in `ns`, by granule id.
+dstd::Result<GranuleList> collect_granules(
+    const Snapshot& snapshot, const FileRef& file,
+    const dftracer::utils::store::Namespace& ns, dstd::StringView path) {
+    GranuleList out;
+    const dstd::String prefix =
+        path_prefix(store::layout::path_kind::DATA, path);
+    auto scanned = scan_payloads(
+        snapshot, file, ns, prefix,
+        [&](dstd::StringView key, dstd::StringView body) {
+            if (key.size() == prefix.size() + 4)
+                out.emplace_back(tail_u32(key, prefix.size()), own(body));
+            return true;
+        });
+    if (!scanned) return dstd::Unexpected<dstd::Error>(scanned.error());
+    return out;
 }
 
 }  // namespace
@@ -539,19 +566,8 @@ dstd::Result<GranuleList> granules(const Snapshot& snapshot,
                                    const FileRef& file,
                                    store::IndexExtension ext,
                                    dstd::StringView path) {
-    GranuleList out;
-    if (ext == Ext::Plugin) return out;
-    const dstd::String prefix =
-        path_prefix(store::layout::path_kind::DATA, path);
-    auto scanned = scan_payloads(
-        snapshot, file, read_ns(ext), prefix,
-        [&](dstd::StringView key, dstd::StringView body) {
-            if (key.size() == prefix.size() + 4)
-                out.emplace_back(tail_u32(key, prefix.size()), own(body));
-            return true;
-        });
-    if (!scanned) return dstd::Unexpected<dstd::Error>(scanned.error());
-    return out;
+    if (ext == Ext::Plugin) return GranuleList{};
+    return collect_granules(snapshot, file, read_ns(ext), path);
 }
 
 dstd::Result<dstd::Optional<dstd::String>> path_file(const Snapshot& snapshot,
@@ -763,18 +779,9 @@ dstd::Result<dstd::Optional<GranuleList>> plugin_granules(
     auto ns = plugin_namespace(snapshot, file, name);
     if (!ns) return dstd::Unexpected<dstd::Error>(ns.error());
     if (!*ns) return dstd::Optional<GranuleList>{};
-    GranuleList out;
-    const dstd::String prefix =
-        path_prefix(store::layout::path_kind::DATA, name);
-    auto scanned = scan_payloads(
-        snapshot, file, **ns, prefix,
-        [&](dstd::StringView key, dstd::StringView body) {
-            if (key.size() == prefix.size() + 4)
-                out.emplace_back(tail_u32(key, prefix.size()), own(body));
-            return true;
-        });
-    if (!scanned) return dstd::Unexpected<dstd::Error>(scanned.error());
-    return dstd::Optional<GranuleList>(std::move(out));
+    auto out = collect_granules(snapshot, file, **ns, name);
+    if (!out) return dstd::Unexpected<dstd::Error>(out.error());
+    return dstd::Optional<GranuleList>(std::move(*out));
 }
 
 dstd::Result<dstd::Optional<dstd::String>> plugin_file(const Snapshot& snapshot,
@@ -788,39 +795,60 @@ dstd::Result<dstd::Optional<dstd::String>> plugin_file(const Snapshot& snapshot,
                        [](dstd::StringView body) { return own(body); });
 }
 
-dstd::Result<void> for_each_agg_partial(const Snapshot& snapshot,
-                                        const FileRef& file,
-                                        const AggPartialFn& fn) {
-    constexpr std::size_t RECORD_BYTES =
-        5 * sizeof(std::uint32_t) + sizeof(std::uint8_t);
+namespace {
+
+// Calls fn(tail, kind, bytes) for each record under `prefix`: a key tail of
+// `record_bytes` ending in the partial's kind byte. `what` names the record in
+// an error.
+template <class Fn>
+dstd::Result<void> scan_agg_partials(const Snapshot& snapshot,
+                                     const FileRef& file,
+                                     dstd::StringView prefix,
+                                     std::size_t record_bytes,
+                                     dstd::StringView what, Fn&& fn) {
     dstd::Optional<dstd::Error> failed;
-    const dstd::String prefix = kind_key(store::layout::agg_kind::PARTIAL);
     auto scanned = scan_payloads(
         snapshot, file, read_ns(Ext::Agg), prefix,
         [&](dstd::StringView key, dstd::StringView body) {
             const dstd::StringView tail = key.substr(prefix.size());
-            if (tail.size() != RECORD_BYTES) {
+            if (tail.size() != record_bytes) {
                 failed = dstd::Error(dstd::Condition::Parse,
-                                     "aggregation partial: malformed record");
+                                     dstd::fmt<"{}: malformed record">(what));
                 return false;
             }
-            const auto kind = static_cast<std::uint8_t>(tail[RECORD_BYTES - 1]);
+            const auto kind = static_cast<std::uint8_t>(tail[record_bytes - 1]);
             if (kind > static_cast<std::uint8_t>(
                            schemas::dft::agg::PartialKind::Aggregated)) {
                 failed = dstd::Error(dstd::Condition::Parse,
-                                     "aggregation partial: unknown kind");
+                                     dstd::fmt<"{}: unknown kind">(what));
                 return false;
             }
             const dstd::Span<const std::uint8_t> bytes(
                 reinterpret_cast<const std::uint8_t*>(body.data()),
                 body.size());
-            return fn(tail_u32(tail, 0), tail_u32(tail, 4), tail_u32(tail, 8),
-                      tail_u32(tail, 12), tail_u32(tail, 16),
-                      static_cast<schemas::dft::agg::PartialKind>(kind), bytes);
+            return fn(tail, static_cast<schemas::dft::agg::PartialKind>(kind),
+                      bytes);
         });
     if (failed) return dstd::Unexpected<dstd::Error>(*failed);
     if (!scanned) return dstd::Unexpected<dstd::Error>(scanned.error());
     return {};
+}
+
+}  // namespace
+
+dstd::Result<void> for_each_agg_partial(const Snapshot& snapshot,
+                                        const FileRef& file,
+                                        const AggPartialFn& fn) {
+    constexpr std::size_t RECORD_BYTES =
+        5 * sizeof(std::uint32_t) + sizeof(std::uint8_t);
+    return scan_agg_partials(
+        snapshot, file, kind_key(store::layout::agg_kind::PARTIAL),
+        RECORD_BYTES, "aggregation partial",
+        [&](dstd::StringView tail, schemas::dft::agg::PartialKind kind,
+            dstd::Span<const std::uint8_t> bytes) {
+            return fn(tail_u32(tail, 0), tail_u32(tail, 4), tail_u32(tail, 8),
+                      tail_u32(tail, 12), tail_u32(tail, 16), kind, bytes);
+        });
 }
 
 dstd::Result<void> for_each_agg_file_partial(const Snapshot& snapshot,
@@ -828,34 +856,13 @@ dstd::Result<void> for_each_agg_file_partial(const Snapshot& snapshot,
                                              const AggFilePartialFn& fn) {
     constexpr std::size_t RECORD_BYTES =
         2 * sizeof(std::uint32_t) + sizeof(std::uint8_t);
-    dstd::Optional<dstd::Error> failed;
-    const dstd::String prefix = kind_key(store::layout::agg_kind::FILE_PARTIAL);
-    auto scanned = scan_payloads(
-        snapshot, file, read_ns(Ext::Agg), prefix,
-        [&](dstd::StringView key, dstd::StringView body) {
-            const dstd::StringView tail = key.substr(prefix.size());
-            if (tail.size() != RECORD_BYTES) {
-                failed = dstd::Error(dstd::Condition::Parse,
-                                     "aggregation file partial: malformed "
-                                     "record");
-                return false;
-            }
-            const auto kind = static_cast<std::uint8_t>(tail[RECORD_BYTES - 1]);
-            if (kind > static_cast<std::uint8_t>(
-                           schemas::dft::agg::PartialKind::Aggregated)) {
-                failed = dstd::Error(dstd::Condition::Parse,
-                                     "aggregation file partial: unknown kind");
-                return false;
-            }
-            const dstd::Span<const std::uint8_t> bytes(
-                reinterpret_cast<const std::uint8_t*>(body.data()),
-                body.size());
-            return fn(tail_u32(tail, 0), tail_u32(tail, 4),
-                      static_cast<schemas::dft::agg::PartialKind>(kind), bytes);
+    return scan_agg_partials(
+        snapshot, file, kind_key(store::layout::agg_kind::FILE_PARTIAL),
+        RECORD_BYTES, "aggregation file partial",
+        [&](dstd::StringView tail, schemas::dft::agg::PartialKind kind,
+            dstd::Span<const std::uint8_t> bytes) {
+            return fn(tail_u32(tail, 0), tail_u32(tail, 4), kind, bytes);
         });
-    if (failed) return dstd::Unexpected<dstd::Error>(*failed);
-    if (!scanned) return dstd::Unexpected<dstd::Error>(scanned.error());
-    return {};
 }
 
 dstd::Result<void> for_each_agg_chunk_columns(const Snapshot& snapshot,
@@ -1369,27 +1376,19 @@ coro::CoroTask<dstd::Result<void>> delete_agg_meta(const Index& index,
     co_return dstd::Result<void>{};
 }
 
-coro::CoroTask<dstd::Result<void>> remove_extension(
-    const Index& index, store::IndexExtension ext,
+namespace {
+
+// Drops, in one publish, the scope of each of `paths` that `ns` holds.
+coro::CoroTask<dstd::Result<void>> drop_file_scopes(
+    dftracer::utils::store::Store store, dftracer::utils::store::Namespace ns,
+    dftracer::utils::store::Snapshot taken,
     dstd::Span<const dstd::StringView> paths) {
-    if (!builtin_ext(ext))
-        co_return invalid_result("index: not a built-in extension");
-    auto found = IndexAccess::find_store(index);
-    if (!found) co_return dstd::Unexpected<dstd::Error>(found.error());
-    if (!*found) co_return dstd::Result<void>{};
-    dftracer::utils::store::Store store = **found;
-    auto registered = store.ns(ext_spec(ext));
-    if (!registered)
-        co_return dstd::Unexpected<dstd::Error>(registered.error());
-    const dftracer::utils::store::Namespace ns = *registered;
-    auto taken = store.snapshot();
-    if (!taken) co_return dstd::Unexpected<dstd::Error>(taken.error());
     dstd::Vector<dftracer::utils::store::ScopeKey> scopes;
     scopes.reserve(paths.size());
     for (const dstd::StringView path : paths) {
         dftracer::utils::store::ScopeKey scope =
             dftracer::utils::store::ScopeKey::file(path);
-        if (taken->copy_info(ns, scope).state ==
+        if (taken.copy_info(ns, scope).state ==
             dftracer::utils::store::ScopeState::Absent)
             continue;
         scopes.push_back(std::move(scope));
@@ -1409,6 +1408,27 @@ coro::CoroTask<dstd::Result<void>> remove_extension(
     co_return dstd::Result<void>{};
 }
 
+}  // namespace
+
+coro::CoroTask<dstd::Result<void>> remove_extension(
+    const Index& index, store::IndexExtension ext,
+    dstd::Span<const dstd::StringView> paths) {
+    if (!builtin_ext(ext))
+        co_return invalid_result("index: not a built-in extension");
+    auto found = IndexAccess::find_store(index);
+    if (!found) co_return dstd::Unexpected<dstd::Error>(found.error());
+    if (!*found) co_return dstd::Result<void>{};
+    dftracer::utils::store::Store store = **found;
+    auto registered = store.ns(ext_spec(ext));
+    if (!registered)
+        co_return dstd::Unexpected<dstd::Error>(registered.error());
+    const dftracer::utils::store::Namespace ns = *registered;
+    auto taken = store.snapshot();
+    if (!taken) co_return dstd::Unexpected<dstd::Error>(taken.error());
+    auto dropping = drop_file_scopes(store, ns, std::move(*taken), paths);
+    co_return co_await dropping;
+}
+
 coro::CoroTask<dstd::Result<void>> remove_plugin(
     const Index& index, dstd::StringView name,
     dstd::Span<const dstd::StringView> paths) {
@@ -1426,29 +1446,8 @@ coro::CoroTask<dstd::Result<void>> remove_plugin(
     if (!registered)
         co_return dstd::Unexpected<dstd::Error>(registered.error());
     const dftracer::utils::store::Namespace ns = *registered;
-    dstd::Vector<dftracer::utils::store::ScopeKey> scopes;
-    scopes.reserve(paths.size());
-    for (const dstd::StringView path : paths) {
-        dftracer::utils::store::ScopeKey scope =
-            dftracer::utils::store::ScopeKey::file(path);
-        if (taken->copy_info(ns, scope).state ==
-            dftracer::utils::store::ScopeState::Absent)
-            continue;
-        scopes.push_back(std::move(scope));
-    }
-    if (scopes.empty()) co_return dstd::Result<void>{};
-    dstd::Vector<dftracer::utils::store::Publish> targets;
-    targets.reserve(scopes.size());
-    for (const dftracer::utils::store::ScopeKey& scope : scopes) {
-        targets.push_back(dftracer::utils::store::Publish{
-            &ns, &scope, 0, nullptr,
-            dftracer::utils::store::Publish::Change::Dropped});
-    }
-    auto published = co_await store.publish(
-        dstd::Span<const dftracer::utils::store::Publish>(targets.data(),
-                                                          targets.size()));
-    if (!published) co_return dstd::Unexpected<dstd::Error>(published.error());
-    co_return dstd::Result<void>{};
+    auto dropping = drop_file_scopes(store, ns, std::move(*taken), paths);
+    co_return co_await dropping;
 }
 
 }  // namespace dftracer::utils::trace::index

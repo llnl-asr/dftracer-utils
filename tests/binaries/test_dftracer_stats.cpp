@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -31,30 +32,9 @@ using namespace dftracer::utils;
 
 namespace {
 
-dstd::String create_pfw_gz(dftu_utils_test::TestEnvironment& env,
-                           int event_count, int id) {
-    auto trace_gz = env.create_dft_test_gzip_file(event_count);
-    if (trace_gz.empty()) return "";
-
-    dstd::String pfw_path =
-        env.dir() + "/trace_" + dstd::to_string(id) + ".pfw.gz";
-    REQUIRE(dstd::fs::rename(trace_gz, pfw_path).has_value());
-    return pfw_path;
-}
-
 dstd::String find_stats_binary() {
     return dftu_utils_test::find_binary_by_name("DFTRACER_UTILS_STATS_PATH",
                                                 "dftracer_stats");
-}
-
-int run_stats(dstd::String binary, dstd::Vector<dstd::String> args) {
-    return dftu_utils_test::run_process(binary, args);
-}
-
-dstd::String run_stats_capture(dstd::String binary,
-                               dstd::Vector<dstd::String> args,
-                               int* exit_code = nullptr) {
-    return dftu_utils_test::run_process_capture(binary, args, true, exit_code);
 }
 
 struct Fixture {
@@ -162,20 +142,14 @@ TEST_SUITE("DFTracerStats") {
 
     TEST_CASE("basic stats from directory") {
         auto binary = find_stats_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_stats binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");
 
-        dftu_utils_test::TestEnvironment env(100);
-        REQUIRE(env.is_valid());
-
-        auto f = create_pfw_gz(env, 100, 0);
-        REQUIRE(!f.empty());
+        dftu_utils_test::OneTrace one(100);
 
         // dftracer_stats auto-builds the .bidx when missing.
         int rc = 0;
-        auto output = run_stats_capture(binary, {env.dir()}, &rc);
+        auto output =
+            dftu_utils_test::run_tool_capture(binary, {one.env.dir()}, &rc);
         CHECK(rc == 0);
         // Text summary always prints "Events Scanned:".
         CHECK(output.find("Events Scanned") != dstd::String::npos);
@@ -183,19 +157,13 @@ TEST_SUITE("DFTracerStats") {
 
     TEST_CASE("json output") {
         auto binary = find_stats_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_stats binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");
 
-        dftu_utils_test::TestEnvironment env(100);
-        REQUIRE(env.is_valid());
-
-        auto f = create_pfw_gz(env, 50, 0);
-        REQUIRE(!f.empty());
+        dftu_utils_test::OneTrace one(50);
 
         int rc = 0;
-        auto output = run_stats_capture(binary, {env.dir(), "--json"}, &rc);
+        auto output = dftu_utils_test::run_tool_capture(
+            binary, {one.env.dir(), "--json"}, &rc);
         CHECK(rc == 0);
         // JSON output is a JSON array; each element is an object.
         CHECK(output.find('{') != dstd::String::npos);
@@ -205,17 +173,10 @@ TEST_SUITE("DFTracerStats") {
 
     TEST_CASE("detailed report on an unreadable input exits 1") {
         auto binary = find_stats_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_stats binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");
 
-        dftu_utils_test::TestEnvironment env(100);
-        REQUIRE(env.is_valid());
-
-        auto good = create_pfw_gz(env, 30, 0);
-        REQUIRE(!good.empty());
-        const dstd::String bad = env.dir() + "/trace_1.pfw.gz";
+        dftu_utils_test::OneTrace one(30);
+        const dstd::String bad = one.env.dir() + "/trace_1.pfw.gz";
         {
             std::FILE* out = std::fopen(bad.c_str(), "wb");
             REQUIRE(out != nullptr);
@@ -224,81 +185,46 @@ TEST_SUITE("DFTracerStats") {
         }
 
         int rc = 0;
-        auto output =
-            run_stats_capture(binary, {env.dir(), "--report", "detailed"}, &rc);
+        auto output = dftu_utils_test::run_tool_capture(
+            binary, {one.env.dir(), "--report", "detailed"}, &rc);
         CHECK(rc == 1);
         CHECK(output.find("Error: ") != dstd::String::npos);
     }
 
     TEST_CASE("multiple files") {
         auto binary = find_stats_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_stats binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
         for (int i = 0; i < 3; ++i) {
-            auto f = create_pfw_gz(env, 30, i);
+            auto f = dftu_utils_test::create_pfw_gz(env, 30, i);
             REQUIRE(!f.empty());
         }
 
-        int rc = run_stats(binary, {env.dir()});
+        int rc = dftu_utils_test::run_tool(binary, {env.dir()});
         CHECK(rc == 0);
     }
 
     TEST_CASE("rebuilds stale index on changed source") {
         auto binary = find_stats_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_stats binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");
 
-        auto total_events = [](dstd::String json) -> long {
-            auto p = json.find("total_events");
-            if (p == dstd::String::npos) return -1;
-            p = json.find_first_of("0123456789", p);
-            return p == dstd::String::npos ? -1 : std::atol(json.c_str() + p);
-        };
-
-        dftu_utils_test::TestEnvironment env(100);
-        REQUIRE(env.is_valid());
-        auto f = create_pfw_gz(env, 100, 0);
-        REQUIRE(!f.empty());
-
-        int rc = 0;
-        long n1 =
-            total_events(run_stats_capture(binary, {env.dir(), "--json"}, &rc));
-        CHECK(rc == 0);
-        CHECK(n1 > 0);
-
-        // Rewrite the same file with more events; the index is now stale.
-        auto raw = env.create_dft_test_gzip_file(300);
-        REQUIRE(!raw.empty());
-        dstd::fs::remove(f).discard();
-        REQUIRE(dstd::fs::rename(raw, f).has_value());
-
-        long n2 =
-            total_events(run_stats_capture(binary, {env.dir(), "--json"}, &rc));
-        CHECK(rc == 0);
-        CHECK(n2 > n1);
+        dftu_utils_test::check_stale_index_rebuild(binary, "total_events",
+                                                   {"--json"});
     }
 
     TEST_CASE("unfiltered reports answer from the per-file index rows") {
         auto binary = find_stats_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_stats binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
         const Fixture fx = write_fixture(env.dir());
 
         int rc = 0;
-        run_stats_capture(binary, {env.dir()}, &rc);
+        dftu_utils_test::run_tool_capture(binary, {env.dir()}, &rc);
         REQUIRE(rc == 0);
         const auto before = snapshot(env.dir());
 
@@ -307,7 +233,7 @@ TEST_SUITE("DFTracerStats") {
             dstd::Vector<dstd::String> args{env.dir(), "--report",
                                             dstd::String(name)};
             args.insert(args.end(), extra.begin(), extra.end());
-            auto out = run_stats_capture(binary, args, &rc);
+            auto out = dftu_utils_test::run_tool_capture(binary, args, &rc);
             CHECK(rc == 0);
             return out;
         };
@@ -352,17 +278,14 @@ TEST_SUITE("DFTracerStats") {
 
     TEST_CASE("per-file json counts match the fixture") {
         auto binary = find_stats_binary();
-        if (binary.empty()) {
-            MESSAGE("dftracer_stats binary not found, skipping.");
-            return;
-        }
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
         write_fixture(env.dir());
 
         int rc = 0;
-        auto out = run_stats_capture(
+        auto out = dftu_utils_test::run_tool_capture(
             binary, {env.dir(), "--json", "--report", "categories"}, &rc);
         CHECK(rc == 0);
         for (const char* total :

@@ -9,6 +9,20 @@
 
 using namespace dftracer::utils::trace::index::schemas::dft;
 
+namespace {
+
+void check_extent(const ChunkStatistics& s, std::uint64_t min_ts,
+                  std::uint64_t max_ts, std::uint64_t duration_count,
+                  std::uint64_t duration_min, std::uint64_t duration_max) {
+    CHECK(s.min_timestamp_us == min_ts);
+    CHECK(s.max_timestamp_us == max_ts);
+    CHECK(s.duration_count == duration_count);
+    CHECK(s.duration_min_us == duration_min);
+    CHECK(s.duration_max_us == duration_max);
+}
+
+}  // namespace
+
 TEST_SUITE("ChunkStatistics") {
     TEST_CASE("ChunkStatistics - Single event update") {
         ChunkStatistics stats;
@@ -19,12 +33,9 @@ TEST_SUITE("ChunkStatistics") {
         CHECK(stats.category_counts["POSIX"] == 1);
         CHECK(stats.name_counts["read"] == 1);
         CHECK(stats.pid_tid_counts["1000:2000"] == 1);
-        CHECK(stats.min_timestamp_us == 5000000);
-        CHECK(stats.max_timestamp_us == 5000100);  // ts + dur
-        CHECK(stats.duration_count == 1);
+        // max timestamp is ts + dur
+        check_extent(stats, 5000000, 5000100, 1, 100, 100);
         CHECK(stats.duration_sum_us == 100);
-        CHECK(stats.duration_min_us == 100);
-        CHECK(stats.duration_max_us == 100);
     }
 
     TEST_CASE("ChunkStatistics - Multiple events") {
@@ -41,11 +52,7 @@ TEST_SUITE("ChunkStatistics") {
         CHECK(stats.name_counts["write"] == 1);
         CHECK(stats.pid_tid_counts["1000:2000"] == 2);
         CHECK(stats.pid_tid_counts["1001:2001"] == 1);
-        CHECK(stats.min_timestamp_us == 1000);
-        CHECK(stats.max_timestamp_us == 3300);  // 3000 + 300
-        CHECK(stats.duration_count == 3);
-        CHECK(stats.duration_min_us == 100);
-        CHECK(stats.duration_max_us == 300);
+        check_extent(stats, 1000, 3300, 3, 100, 300);  // 3000 + 300
     }
 
     TEST_CASE("ChunkStatistics - Duration stats (Welford's)") {
@@ -80,11 +87,7 @@ TEST_SUITE("ChunkStatistics") {
         CHECK(a.category_counts["POSIX"] == 3);
         CHECK(a.name_counts["read"] == 2);
         CHECK(a.name_counts["write"] == 1);
-        CHECK(a.min_timestamp_us == 1000);
-        CHECK(a.max_timestamp_us == 3300);
-        CHECK(a.duration_count == 3);
-        CHECK(a.duration_min_us == 100);
-        CHECK(a.duration_max_us == 300);
+        check_extent(a, 1000, 3300, 3, 100, 300);
         CHECK(a.duration_sum_us == 600);
     }
 

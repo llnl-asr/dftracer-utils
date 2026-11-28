@@ -242,20 +242,28 @@ bool get_count(dstd::LeReader& r, std::uint64_t limit, std::uint64_t& n) {
     return dstd::read_varint(r, n) && n <= limit && n <= r.remaining();
 }
 
+// Reads the k-th row of a strictly ascending row list stored as the first row
+// then the gaps, below `rows`.
+bool get_row(dstd::LeReader& r, std::uint64_t rows, std::size_t k,
+             std::uint64_t& prev) {
+    std::uint64_t gap = 0;
+    if (!dstd::read_varint(r, gap)) return false;
+    if (k == 0) {
+        if (gap >= rows) return false;
+        prev = gap;
+    } else {
+        if (gap == 0 || gap > rows - 1 - prev) return false;
+        prev += gap;
+    }
+    return true;
+}
+
 bool get_gaps(dstd::LeReader& r, std::uint64_t rows, std::size_t n,
               dstd::Vector<std::uint64_t>& out) {
     out.resize(n);
     std::uint64_t prev = 0;
     for (std::size_t k = 0; k < n; ++k) {
-        std::uint64_t gap = 0;
-        if (!dstd::read_varint(r, gap)) return false;
-        if (k == 0) {
-            if (gap >= rows) return false;
-            prev = gap;
-        } else {
-            if (gap == 0 || gap > rows - 1 - prev) return false;
-            prev += gap;
-        }
+        if (!get_row(r, rows, k, prev)) return false;
         out[k] = prev;
     }
     return true;
@@ -402,15 +410,7 @@ bool get_column(dstd::LeReader& r, std::uint64_t rows, std::size_t id_count,
     bits.resize(static_cast<std::size_t>(exceptions));
     std::uint64_t prev = 0;
     for (std::size_t k = 0; k < bits.size(); ++k) {
-        std::uint64_t gap = 0;
-        if (!dstd::read_varint(r, gap)) return false;
-        if (k == 0) {
-            if (gap >= rows) return false;
-            prev = gap;
-        } else {
-            if (gap == 0 || gap > rows - 1 - prev) return false;
-            prev += gap;
-        }
+        if (!get_row(r, rows, k, prev)) return false;
         rows_without[k] = prev;
         if (!r.u64(bits[k])) return false;
     }

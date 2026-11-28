@@ -35,27 +35,25 @@ using namespace dftracer::utils::trace;
 using namespace dftracer::utils::domains::analysis::statistics;
 using namespace dftracer::utils::trace::views;
 
+static void append_file_flags(simdjson::builder::string_builder& b,
+                              const TraceIndex::FileInfo& f) {
+    append_members(b, "path", f.path, "has_bloom_data", f.has_bloom_data,
+                   "has_checkpoint_index", f.has_checkpoint_index);
+}
+
 // --- GET /api/files ---
 static coro::CoroTask<HttpResponse> handle_files(const HttpRequest& /*req*/,
                                                  const QueryParams& /*params*/,
                                                  TraceIndex& index) {
     auto& b = scratch_json_builder();
     b.start_object();
-    b.escape_and_append_with_quotes("files");
-    b.append_colon();
+    append_key(b, "files");
     b.start_array();
-    bool first = true;
-    for (const auto& f : index.files()) {
-        if (!first) b.append_comma();
-        first = false;
+    append_each(b, index.files(), [&b](const auto& f) {
         b.start_object();
-        b.append_key_value("path", f.path);
-        b.append_comma();
-        b.append_key_value("has_bloom_data", f.has_bloom_data);
-        b.append_comma();
-        b.append_key_value("has_checkpoint_index", f.has_checkpoint_index);
+        append_file_flags(b, f);
         b.end_object();
-    }
+    });
     b.end_array();
     b.append_comma();
     b.append_key_value("count", static_cast<std::int64_t>(index.file_count()));
@@ -80,25 +78,14 @@ static coro::CoroTask<HttpResponse> handle_file_info(const HttpRequest& /*req*/,
 
     auto& b = scratch_json_builder();
     b.start_object();
-    b.append_key_value("path", info->path);
+    append_file_flags(b, *info);
     b.append_comma();
-    b.append_key_value("has_bloom_data", info->has_bloom_data);
-    b.append_comma();
-    b.append_key_value("has_checkpoint_index", info->has_checkpoint_index);
-    b.append_comma();
-    b.append_key_value("size_mb", info->size_mb);
-    b.append_comma();
-    b.append_key_value("compressed_size",
-                       static_cast<std::int64_t>(info->compressed_size));
-    b.append_comma();
-    b.append_key_value("num_lines",
-                       static_cast<std::int64_t>(info->line_count));
-    b.append_comma();
-    b.append_key_value("num_checkpoints",
-                       static_cast<std::int64_t>(info->checkpoint_count));
-    b.append_comma();
-    b.append_key_value("uncompressed_size",
-                       static_cast<std::int64_t>(info->uncompressed_size));
+    append_members(
+        b, "size_mb", info->size_mb, "compressed_size",
+        static_cast<std::int64_t>(info->compressed_size), "num_lines",
+        static_cast<std::int64_t>(info->line_count), "num_checkpoints",
+        static_cast<std::int64_t>(info->checkpoint_count), "uncompressed_size",
+        static_cast<std::int64_t>(info->uncompressed_size));
     b.end_object();
     co_return HttpResponse::ok(json_string(b));
 }
@@ -125,66 +112,50 @@ static coro::CoroTask<HttpResponse> handle_info(const HttpRequest& /*req*/,
     // record schema's roles and label; empty when the schema binds none.
     const TraceFields fields(index.record_schema());
     b.append_comma();
-    b.escape_and_append_with_quotes("schema");
-    b.append_colon();
+    append_key(b, "schema");
     b.start_object();
-    b.append_key_value("id", dstd::StringView(index.record_schema().id));
+    append_members(b, "id", dstd::StringView(index.record_schema().id),
+                   "decoder", fields.by_path ? "path" : "dftracer");
     b.append_comma();
-    b.append_key_value("decoder", fields.by_path ? "path" : "dftracer");
-    b.append_comma();
-    b.escape_and_append_with_quotes("fields");
-    b.append_colon();
+    append_key(b, "fields");
     b.start_object();
     const dstd::Pair<const char*, const dstd::String*> named[] = {
         {"time", &fields.time},     {"duration", &fields.duration},
         {"entity", &fields.entity}, {"lane", &fields.lane},
         {"label", &fields.label},   {"entity_name", &fields.entity_name}};
-    for (std::size_t i = 0; i < std::size(named); ++i) {
-        if (i > 0) b.append_comma();
-        b.append_key_value(named[i].first, dstd::StringView(*named[i].second));
-    }
+    append_each(b, named, [&b](const auto& field) {
+        b.append_key_value(field.first, dstd::StringView(*field.second));
+    });
     b.end_object();
     b.end_object();
 
     if (has_time_range) {
         b.append_comma();
-        b.escape_and_append_with_quotes("time_range");
-        b.append_colon();
+        append_key(b, "time_range");
         b.start_object();
-        b.append_key_value("min_timestamp_us",
-                           static_cast<std::int64_t>(global_min));
-        b.append_comma();
-        b.append_key_value("max_timestamp_us",
-                           static_cast<std::int64_t>(global_max));
+        append_members(
+            b, "min_timestamp_us", static_cast<std::int64_t>(global_min),
+            "max_timestamp_us", static_cast<std::int64_t>(global_max));
         b.end_object();
     }
 
     b.append_comma();
-    b.escape_and_append_with_quotes("files");
-    b.append_colon();
+    append_key(b, "files");
     b.start_array();
-    bool first = true;
-    for (const auto& f : index.files()) {
-        if (!first) b.append_comma();
-        first = false;
+    append_each(b, index.files(), [&](const auto& f) {
         b.start_object();
-        b.append_key_value("path", f.path);
-        b.append_comma();
-        b.append_key_value("has_bloom_data", f.has_bloom_data);
-        b.append_comma();
-        b.append_key_value("has_checkpoint_index", f.has_checkpoint_index);
+        append_file_flags(b, f);
         if (f.min_timestamp_us > 0 || f.max_timestamp_us > 0) {
             b.append_comma();
-            b.append_key_value("min_timestamp_us",
-                               static_cast<std::int64_t>(
-                                   index.native_to_us(f.min_timestamp_us)));
-            b.append_comma();
-            b.append_key_value("max_timestamp_us",
-                               static_cast<std::int64_t>(
-                                   index.native_to_us(f.max_timestamp_us)));
+            append_members(b, "min_timestamp_us",
+                           static_cast<std::int64_t>(
+                               index.native_to_us(f.min_timestamp_us)),
+                           "max_timestamp_us",
+                           static_cast<std::int64_t>(
+                               index.native_to_us(f.max_timestamp_us)));
         }
         b.end_object();
-    }
+    });
     b.end_array();
     b.end_object();
     co_return HttpResponse::ok(json_string(b));

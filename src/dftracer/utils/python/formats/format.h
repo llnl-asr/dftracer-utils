@@ -20,10 +20,25 @@
 
 namespace dftracer::utils::python::formats {
 
+/// The members of a format that read a parsed value the same way.
+template <class V>
+struct FormatAccess {
+    static dstd::Optional<V> find(const V &v, dstd::StringView key) {
+        return v.find(key);
+    }
+    static void members(const V &v,
+                        dstd::FunctionRef<void(dstd::StringView, V)> fn) {
+        v.for_each_member(fn);
+    }
+    static void elements(const V &v, dstd::FunctionRef<void(V)> fn) {
+        v.for_each_element(fn);
+    }
+};
+
 /// What the binding needs of a format: its parsed types, its writer and how a
 /// parsed value reads. The binding is one template on this, so the two formats
 /// have the same names and the same behavior.
-struct JsonFormat {
+struct JsonFormat : FormatAccess<json::DomValue> {
     using Doc = json::DomDocument;
     using Val = json::DomValue;
     using Writer = json::Writer;
@@ -50,16 +65,6 @@ struct JsonFormat {
     }
     static bool is_array(const Val &v) { return v.type() == Val::Type::Array; }
     static bool is_null(const Val &v) { return v.type() == Val::Type::Null; }
-    static dstd::Optional<Val> find(const Val &v, dstd::StringView key) {
-        return v.find(key);
-    }
-    static void members(const Val &v,
-                        dstd::FunctionRef<void(dstd::StringView, Val)> fn) {
-        v.for_each_member(fn);
-    }
-    static void elements(const Val &v, dstd::FunctionRef<void(Val)> fn) {
-        v.for_each_element(fn);
-    }
     /// A new reference to the Python scalar of a value that is not a container.
     static PyObject *scalar(const Val &v);
     static PyObject *as_int(const Val &v);
@@ -68,7 +73,7 @@ struct JsonFormat {
     static PyObject *as_str(const Val &v);
 };
 
-struct YamlFormat {
+struct YamlFormat : FormatAccess<yaml::Value> {
     using Doc = yaml::Document;
     using Val = yaml::Value;
     using Writer = yaml::Writer;
@@ -94,16 +99,6 @@ struct YamlFormat {
     static bool is_object(const Val &v) { return v.is_object(); }
     static bool is_array(const Val &v) { return v.is_array(); }
     static bool is_null(const Val &v) { return v.is_null(); }
-    static dstd::Optional<Val> find(const Val &v, dstd::StringView key) {
-        return v.find(key);
-    }
-    static void members(const Val &v,
-                        dstd::FunctionRef<void(dstd::StringView, Val)> fn) {
-        v.for_each_member(fn);
-    }
-    static void elements(const Val &v, dstd::FunctionRef<void(Val)> fn) {
-        v.for_each_element(fn);
-    }
     static PyObject *scalar(const Val &v);
     static PyObject *as_int(const Val &v);
     static PyObject *as_float(const Val &v);

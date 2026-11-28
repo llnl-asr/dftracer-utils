@@ -8,6 +8,21 @@ using namespace dftracer::utils;
 
 using namespace dftracer::utils::domains::server;
 
+namespace {
+
+// A plain-text answer: its status, its text, its body and one text/plain
+// header.
+void check_text_response(const HttpResponse& resp, int code,
+                         dstd::StringView status_text, dstd::StringView body) {
+    CHECK(resp.status_code == code);
+    CHECK(resp.status_text == status_text);
+    CHECK(resp.body == body);
+    REQUIRE(resp.headers.size() == 1);
+    CHECK(resp.headers[0].second == "text/plain");
+}
+
+}  // namespace
+
 // ============================================================================
 // Factory methods
 // ============================================================================
@@ -43,32 +58,21 @@ TEST_CASE("HttpResponse - ok() with custom content type") {
 TEST_CASE("HttpResponse - not_found()") {
     auto resp = HttpResponse::not_found();
 
-    CHECK(resp.status_code == 404);
-    CHECK(resp.status_text == "Not Found");
-    CHECK(resp.body == "Not Found");
-    REQUIRE(resp.headers.size() == 1);
+    check_text_response(resp, 404, "Not Found", "Not Found");
     CHECK(resp.headers[0].first == "Content-Type");
-    CHECK(resp.headers[0].second == "text/plain");
 }
 
 TEST_CASE("HttpResponse - bad_request()") {
     auto resp = HttpResponse::bad_request("missing 'file' parameter");
 
-    CHECK(resp.status_code == 400);
-    CHECK(resp.status_text == "Bad Request");
-    CHECK(resp.body == "missing 'file' parameter");
-    REQUIRE(resp.headers.size() == 1);
-    CHECK(resp.headers[0].second == "text/plain");
+    check_text_response(resp, 400, "Bad Request", "missing 'file' parameter");
 }
 
 TEST_CASE("HttpResponse - internal_error()") {
     auto resp = HttpResponse::internal_error("something went wrong");
 
-    CHECK(resp.status_code == 500);
-    CHECK(resp.status_text == "Internal Server Error");
-    CHECK(resp.body == "something went wrong");
-    REQUIRE(resp.headers.size() == 1);
-    CHECK(resp.headers[0].second == "text/plain");
+    check_text_response(resp, 500, "Internal Server Error",
+                        "something went wrong");
 }
 
 // ============================================================================

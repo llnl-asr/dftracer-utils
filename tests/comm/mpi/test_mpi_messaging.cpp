@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <comm/mpi/mpi_support.h>
 #include <comm/support.h>
 #include <dftracer/utils/comm/backend/messaging.h>
 #include <dftracer/utils/comm/channel.h>
@@ -24,17 +25,38 @@ using namespace dftracer::utils;
 
 namespace {
 
-comm::Communicator start_mpi() {
-    auto started = comm::Communicator::start(comm::BackendKind::Mpi);
-    REQUIRE_MESSAGE(started.has_value(), started.error().c_str());
-    return std::move(*started);
-}
+using dftu_comm_test::run_here;
+using dftu_comm_test::run_in_world;
+using dftu_comm_test::start_mpi;
 
-template <class Body>
-dstd::Optional<dstd::Error> run_here(Runtime& rt, Body body) {
-    auto errors = dftu_comm_test::run_ranks(
-        rt, 1, [&body](std::uint32_t) { return body(); });
-    return errors[0];
+/// Rank 0 sends @p bytes bytes, byte `at` holding at * factor + offset, over
+/// the channel @p name, and rank 1 receives them into its own buffer.
+coro::CoroTask<dstd::Result<void>> carry_payload(comm::Group group,
+                                                 dstd::StringView name,
+                                                 std::size_t bytes,
+                                                 std::size_t factor,
+                                                 std::size_t offset) {
+    auto channel = group.channel<dstd::Vector<std::byte>>(name);
+    if (group.rank() == 0) {
+        dstd::Vector<std::byte> source(bytes);
+        for (std::size_t at = 0; at < bytes; ++at)
+            source[at] = static_cast<std::byte>(at * factor + offset);
+        co_return co_await channel.send(
+            1, dstd::Span<const std::byte>(source.data(), bytes));
+    }
+    if (group.rank() == 1) {
+        dstd::Vector<std::byte> into(bytes);
+        auto taken = co_await channel.recv_into(
+            dstd::Span<std::byte>(into.data(), bytes));
+        if (!taken) co_return std::move(taken).error();
+        CHECK(*taken == bytes);
+        bool same = true;
+        for (std::size_t at = 0; at < bytes; ++at)
+            same = same &&
+                   into[at] == static_cast<std::byte>(at * factor + offset);
+        CHECK(same);
+    }
+    co_return {};
 }
 
 }  // namespace
@@ -54,129 +76,89 @@ TEST_SUITE("CommMpiMessaging") {
     TEST_CASE("a channel carries a value around the ring") {
         comm::Communicator communicator = start_mpi();
         if (communicator.size() < 2) return;
-        Runtime rt(2);
-        auto error = run_here(rt, [&]() -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(communicator.rank());
-            const std::uint32_t n = group.size();
-            const std::uint32_t me = group.rank();
-            auto channel = group.channel<std::uint64_t>("ring");
-            auto sent = co_await channel.send((me + 1) % n, 100 + me);
-            if (!sent) co_return sent;
-            auto message = co_await channel.recv_from((me + n - 1) % n);
-            if (!message) co_return std::move(message).error();
-            CHECK(message->value() == 100 + (me + n - 1) % n);
-            co_return {};
-        });
-        CHECK_FALSE(error.has_value());
+        run_in_world(communicator, dftu_comm_test::pass_around_ring);
     }
 
     TEST_CASE("a payload of several megabytes arrives whole") {
         comm::Communicator communicator = start_mpi();
         if (communicator.size() < 2) return;
-        Runtime rt(2);
-        auto error = run_here(rt, [&]() -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(communicator.rank());
-            auto channel = group.channel<dstd::Vector<std::byte>>("big");
-            constexpr std::size_t BYTES = std::size_t{6} << 20;
-            if (group.rank() == 0) {
-                dstd::Vector<std::byte> bytes(BYTES);
-                for (std::size_t at = 0; at < BYTES; ++at)
-                    bytes[at] = static_cast<std::byte>(at * 31 + 7);
-                co_return co_await channel.send(
-                    1, dstd::Span<const std::byte>(bytes.data(), BYTES));
-            }
-            if (group.rank() == 1) {
-                dstd::Vector<std::byte> into(BYTES);
-                auto taken = co_await channel.recv_into(
-                    dstd::Span<std::byte>(into.data(), BYTES));
-                if (!taken) co_return std::move(taken).error();
-                CHECK(*taken == BYTES);
-                bool same = true;
-                for (std::size_t at = 0; at < BYTES; ++at)
-                    same =
-                        same && into[at] == static_cast<std::byte>(at * 31 + 7);
-                CHECK(same);
-            }
-            co_return {};
+        run_in_world(communicator, [](comm::Group group) {
+            return carry_payload(group, "big", std::size_t{6} << 20, 31, 7);
         });
-        CHECK_FALSE(error.has_value());
     }
 
     TEST_CASE("a full stream refuses a send with the error of the receiver") {
         comm::Communicator communicator = start_mpi();
         if (communicator.size() < 2) return;
-        Runtime rt(2);
-        auto error = run_here(rt, [&]() -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(communicator.rank());
-            comm::ChannelOpts opts;
-            opts.depth = 1;
-            opts.overflow = comm::Overflow::Fail;
-            auto channel = group.channel<std::uint32_t>("full", opts);
-            if (group.rank() == 0) {
-                auto first = co_await channel.send(1, 1u);
-                CHECK(first.has_value());
-                auto second = co_await channel.send(1, 2u);
-                CHECK_FALSE(second.has_value());
-                if (!second)
-                    CHECK(second.error().is_code(comm::ChannelError::Full));
-            }
-            auto joined = co_await group.barrier();
-            if (!joined) co_return joined;
-            if (group.rank() == 1) {
-                auto message = co_await channel.recv_from(0);
-                if (!message) co_return std::move(message).error();
-                CHECK(message->value() == 1u);
-            }
-            co_return {};
-        });
-        CHECK_FALSE(error.has_value());
+        run_in_world(
+            communicator,
+            [](comm::Group group) -> coro::CoroTask<dstd::Result<void>> {
+                comm::ChannelOpts opts;
+                opts.depth = 1;
+                opts.overflow = comm::Overflow::Fail;
+                auto channel = group.channel<std::uint32_t>("full", opts);
+                if (group.rank() == 0) {
+                    auto first = co_await channel.send(1, 1u);
+                    CHECK(first.has_value());
+                    auto second = co_await channel.send(1, 2u);
+                    CHECK_FALSE(second.has_value());
+                    if (!second)
+                        CHECK(second.error().is_code(comm::ChannelError::Full));
+                }
+                auto joined = co_await group.barrier();
+                if (!joined) co_return joined;
+                if (group.rank() == 1) {
+                    auto message = co_await channel.recv_from(0);
+                    if (!message) co_return std::move(message).error();
+                    CHECK(message->value() == 1u);
+                }
+                co_return {};
+            });
     }
 
     TEST_CASE("collectives run over the messages") {
         comm::Communicator communicator = start_mpi();
-        Runtime rt(2);
-        auto error = run_here(rt, [&]() -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(communicator.rank());
-            auto joined = co_await group.barrier();
-            if (!joined) co_return joined;
-            const std::uint32_t mine = group.rank() * 3 + 1;
-            auto all = co_await group.all_gather(
-                dstd::Span<const std::uint32_t>(&mine, 1));
-            if (!all) co_return std::move(all).error();
-            for (std::uint32_t at = 0; at < group.size(); ++at)
-                CHECK(all->as<std::uint32_t>(at)[0] == at * 3 + 1);
-            co_return {};
-        });
-        CHECK_FALSE(error.has_value());
+        run_in_world(
+            communicator,
+            [](comm::Group group) -> coro::CoroTask<dstd::Result<void>> {
+                auto joined = co_await group.barrier();
+                if (!joined) co_return joined;
+                const std::uint32_t mine = group.rank() * 3 + 1;
+                auto all = co_await group.all_gather(
+                    dstd::Span<const std::uint32_t>(&mine, 1));
+                if (!all) co_return std::move(all).error();
+                for (std::uint32_t at = 0; at < group.size(); ++at)
+                    CHECK(all->as<std::uint32_t>(at)[0] == at * 3 + 1);
+                co_return {};
+            });
     }
 
     TEST_CASE("an abort of one rank fails the calls of every rank") {
         comm::Communicator communicator = start_mpi();
         if (communicator.size() < 2) return;
-        Runtime rt(2);
-        auto error = run_here(rt, [&]() -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(communicator.rank());
-            if (group.rank() == 0) {
-                group.abort(dstd::Error(dstd::Condition::Internal,
-                                        "rank zero gave up"));
+        run_in_world(
+            communicator,
+            [](comm::Group group) -> coro::CoroTask<dstd::Result<void>> {
+                if (group.rank() == 0) {
+                    group.abort(dstd::Error(dstd::Condition::Internal,
+                                            "rank zero gave up"));
+                    co_return {};
+                }
+                // A receive that waits for rank 0: unlike a native collective
+                // it can end with the abort and leave nothing pending.
+                auto channel = group.channel<std::uint64_t>("never sent");
+                auto message = co_await channel.recv_from(0);
+                CHECK_FALSE(message.has_value());
+                if (!message) {
+                    CHECK(dftu_comm_test::has_text(message.error(),
+                                                   "aborted by rank 0"));
+                    CHECK(dftu_comm_test::has_text(message.error(),
+                                                   "rank zero gave up"));
+                    CHECK(dftu_comm_test::count_text(message.error(),
+                                                     "aborted by") == 1);
+                }
                 co_return {};
-            }
-            // A receive that waits for rank 0: unlike a native collective it
-            // can end with the abort and leave nothing pending.
-            auto channel = group.channel<std::uint64_t>("never sent");
-            auto message = co_await channel.recv_from(0);
-            CHECK_FALSE(message.has_value());
-            if (!message) {
-                CHECK(dftu_comm_test::has_text(message.error(),
-                                               "aborted by rank 0"));
-                CHECK(dftu_comm_test::has_text(message.error(),
-                                               "rank zero gave up"));
-                CHECK(dftu_comm_test::count_text(message.error(),
-                                                 "aborted by") == 1);
-            }
-            co_return {};
-        });
-        CHECK_FALSE(error.has_value());
+            });
     }
 
     TEST_CASE("a payload longer than one chunk arrives whole") {
@@ -184,33 +166,9 @@ TEST_SUITE("CommMpiMessaging") {
         comm::Communicator communicator = start_mpi();
         ::unsetenv("DFTRACER_UTILS_COMM_MPI_CHUNK_BYTES");
         if (communicator.size() < 2) return;
-        Runtime rt(2);
-        auto error = run_here(rt, [&]() -> coro::CoroTask<dstd::Result<void>> {
-            comm::Group group = communicator.world(communicator.rank());
-            auto channel = group.channel<dstd::Vector<std::byte>>("cut");
-            constexpr std::size_t BYTES = 100 * 1024 + 17;
-            if (group.rank() == 0) {
-                dstd::Vector<std::byte> bytes(BYTES);
-                for (std::size_t at = 0; at < BYTES; ++at)
-                    bytes[at] = static_cast<std::byte>(at * 13 + 5);
-                co_return co_await channel.send(
-                    1, dstd::Span<const std::byte>(bytes.data(), BYTES));
-            }
-            if (group.rank() == 1) {
-                dstd::Vector<std::byte> into(BYTES);
-                auto taken = co_await channel.recv_into(
-                    dstd::Span<std::byte>(into.data(), BYTES));
-                if (!taken) co_return std::move(taken).error();
-                CHECK(*taken == BYTES);
-                bool same = true;
-                for (std::size_t at = 0; at < BYTES; ++at)
-                    same =
-                        same && into[at] == static_cast<std::byte>(at * 13 + 5);
-                CHECK(same);
-            }
-            co_return {};
+        run_in_world(communicator, [](comm::Group group) {
+            return carry_payload(group, "cut", 100 * 1024 + 17, 13, 5);
         });
-        CHECK_FALSE(error.has_value());
     }
 
     TEST_CASE(

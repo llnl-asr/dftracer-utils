@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/time_metric_event.h>
 #include <doctest/doctest.h>
@@ -8,17 +9,30 @@ using namespace dftracer::utils;
 
 using namespace dftracer::utils::trace;
 
+namespace {
+
+template <class Fn, class Row, std::size_t N>
+void check_each(Fn fn, const Row (&rows)[N]) {
+    for (const auto& [key, expected] : rows) {
+        CAPTURE(key);
+        CHECK(fn(key) == expected);
+    }
+}
+
+}  // namespace
+
 TEST_SUITE("TimeMetric") {
     TEST_CASE("parse and to_string round-trip") {
-        CHECK(parse_time_metric("NS") == TimeMetric::Ns);
-        CHECK(parse_time_metric("US") == TimeMetric::Us);
-        CHECK(parse_time_metric("MS") == TimeMetric::Ms);
-        CHECK(parse_time_metric("SEC") == TimeMetric::Sec);
-        CHECK(parse_time_metric("") == TimeMetric::Us);
-        CHECK(parse_time_metric("bogus") == TimeMetric::Us);
-        CHECK(time_metric_to_string(TimeMetric::Ns) == "NS");
-        CHECK(time_metric_to_string(TimeMetric::Sec) == "SEC");
-        CHECK(time_metric_to_string(TimeMetric::Us) == "US");
+        const dstd::Pair<const char*, TimeMetric> parsed[] = {
+            {"NS", TimeMetric::Ns}, {"US", TimeMetric::Us},
+            {"MS", TimeMetric::Ms}, {"SEC", TimeMetric::Sec},
+            {"", TimeMetric::Us},   {"bogus", TimeMetric::Us}};
+        check_each(parse_time_metric, parsed);
+        const dstd::Pair<TimeMetric, const char*> named[] = {
+            {TimeMetric::Ns, "NS"},
+            {TimeMetric::Sec, "SEC"},
+            {TimeMetric::Us, "US"}};
+        check_each(time_metric_to_string, named);
     }
 
     TEST_CASE("scale_to_us") {
@@ -29,14 +43,24 @@ TEST_SUITE("TimeMetric") {
     }
 
     TEST_CASE("scale_between arbitrary units") {
-        CHECK(scale_between(TimeMetric::Ns, TimeMetric::Us, 5000) == 5);
-        CHECK(scale_between(TimeMetric::Ns, TimeMetric::Ms, 5000000) == 5);
-        CHECK(scale_between(TimeMetric::Sec, TimeMetric::Ns, 2) ==
-              2000000000ULL);
-        CHECK(scale_between(TimeMetric::Ms, TimeMetric::Us, 3) == 3000);
-        CHECK(scale_between(TimeMetric::Us, TimeMetric::Us, 42) == 42);
-        // downscale truncates sub-unit precision
-        CHECK(scale_between(TimeMetric::Ns, TimeMetric::Us, 1500) == 1);
+        // The last row downscales and truncates sub-unit precision.
+        const struct {
+            TimeMetric from;
+            TimeMetric to;
+            std::uint64_t value;
+            std::uint64_t expected;
+        } rows[] = {
+            {TimeMetric::Ns, TimeMetric::Us, 5000, 5},
+            {TimeMetric::Ns, TimeMetric::Ms, 5000000, 5},
+            {TimeMetric::Sec, TimeMetric::Ns, 2, 2000000000ULL},
+            {TimeMetric::Ms, TimeMetric::Us, 3, 3000},
+            {TimeMetric::Us, TimeMetric::Us, 42, 42},
+            {TimeMetric::Ns, TimeMetric::Us, 1500, 1},
+        };
+        for (const auto& row : rows) {
+            CAPTURE(row.value);
+            CHECK(scale_between(row.from, row.to, row.value) == row.expected);
+        }
     }
 
     TEST_CASE("extract_time_metric from CM event") {

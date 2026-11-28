@@ -15,6 +15,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 #include <doctest/doctest.h>
+#include <runtime/scheduler/gated_tasks.h>
 #include <task_result.h>
 
 #include <algorithm>
@@ -27,22 +28,8 @@ using namespace dftracer::utils;
 
 namespace {
 
-// Non-capturing coroutine: the counter pointer is a by-value parameter copied
-// into the frame, so nothing dangles when the temporary lambda is gone (a
-// capturing coroutine-lambda temporary would - its closure outlives the call).
-coro::CoroTask<void> bump(std::atomic<int>* done) {
-    done->fetch_add(1, std::memory_order_relaxed);
-    co_return;
-}
-
-// Holds its worker until *go, so a burst is a real backlog. A short task let
-// one worker keep up with a submitter slowed by a loaded CI runner, and the
-// pool then rightly never grew.
-coro::CoroTask<void> gated(std::atomic<bool>* go, std::atomic<int>* done) {
-    while (!go->load(std::memory_order_acquire)) std::this_thread::yield();
-    done->fetch_add(1, std::memory_order_relaxed);
-    co_return;
-}
+using scheduler_test::bump;
+using scheduler_test::gated;
 
 constexpr std::size_t HALF_RUN = memory::detail::HEAP_PAGE_SIZE + 5000;
 constexpr int HALF_BLOCKS = 64;

@@ -20,6 +20,7 @@
 #include <dftracer/utils/store/store_id.h>
 #include <dftracer/utils/store/writer.h>
 #include <doctest/doctest.h>
+#include <store/test_support.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <testing_utilities.h>
@@ -38,44 +39,7 @@ using namespace dftracer::utils;
 namespace {
 
 using namespace dftracer::utils::store;
-
-dstd::ByteView view_of(dstd::StringView bytes) {
-    return {bytes.data(), bytes.size()};
-}
-
-dstd::String to_std(dstd::ByteView bytes) {
-    return dstd::String(reinterpret_cast<const char*>(bytes.data()),
-                        bytes.size());
-}
-
-NamespaceSpec spec_of(dstd::StringView name, FoldKind fold = FoldKind::None) {
-    NamespaceSpec spec;
-    spec.name = dstd::String(name.data(), name.size());
-    spec.fold = fold;
-    return spec;
-}
-
-ScopeKey scope_of(dstd::StringView path) {
-    return ScopeKey::file(dstd::StringView(path.data(), path.size()));
-}
-
-Store open_store(const dftu_utils_test::ScopedTestDir& dir) {
-    auto opened =
-        Store::open(dstd::StringView(dir.str().data(), dir.str().size()));
-    REQUIRE(opened.has_value());
-    return std::move(*opened);
-}
-
-Namespace register_ns(Store& store, const NamespaceSpec& spec) {
-    auto added = store.ns(spec);
-    REQUIRE(added.has_value());
-    return *added;
-}
-
-dstd::Expected<void, dstd::Error> run(
-    coro::CoroTask<dstd::Expected<void, dstd::Error>> task) {
-    return dftracer::utils::default_runtime().submit(std::move(task)).get();
-}
+using namespace dftracer::utils::store::test_support;
 
 void put_all(Store& store, const Namespace& ns, const ScopeKey& scope,
              dstd::Span<const dstd::Pair<dstd::String, dstd::String>> rows,
@@ -161,6 +125,21 @@ const int REFRESH_EVERY_SNAPSHOT = [] {
         "0", 1);
     return 0;
 }();
+
+/// A store of one write whose store.id and marker files are removed, as a
+/// store of an older version leaves it.
+void write_one_without_markers(const dftu_utils_test::ScopedTestDir& dir) {
+    {
+        Store first = open_store(dir);
+        write_one(first);
+    }
+    for (const dstd::String& name : names_in(dir)) {
+        if (name == "store.id" || dstd::PathView(name).extension() == ".mark") {
+            REQUIRE(
+                dstd::fs::remove(dstd::PathView(dir.file(name))).has_value());
+        }
+    }
+}
 
 }  // namespace
 
@@ -935,17 +914,7 @@ TEST_SUITE("store api") {
 
     TEST_CASE("a store with no marker gets one from its first writer") {
         dftu_utils_test::ScopedTestDir dir("store_api_marker_old");
-        {
-            Store first = open_store(dir);
-            write_one(first);
-        }
-        for (const dstd::String& name : names_in(dir)) {
-            if (name == "store.id" ||
-                dstd::PathView(name).extension() == ".mark") {
-                REQUIRE(dstd::fs::remove(dstd::PathView(dir.file(name)))
-                            .has_value());
-            }
-        }
+        write_one_without_markers(dir);
         Store reader = open_store(dir);
         CHECK(reader.is_current());
         CHECK(count_suffix(names_in(dir), ".mark") == 0);
@@ -1044,17 +1013,7 @@ TEST_SUITE("store api") {
 
     TEST_CASE("a reader of an older store takes the id a writer made later") {
         dftu_utils_test::ScopedTestDir dir("store_api_marker_reader");
-        {
-            Store first = open_store(dir);
-            write_one(first);
-        }
-        for (const dstd::String& name : names_in(dir)) {
-            if (name == "store.id" ||
-                dstd::PathView(name).extension() == ".mark") {
-                REQUIRE(dstd::fs::remove(dstd::PathView(dir.file(name)))
-                            .has_value());
-            }
-        }
+        write_one_without_markers(dir);
         Store reader = open_store(dir);
         REQUIRE(reader.snapshot().has_value());
         CHECK(count_suffix(names_in(dir), ".mark") == 0);
@@ -1094,17 +1053,7 @@ TEST_SUITE("store api") {
 
     TEST_CASE("a reader reads an invalid store.id once") {
         dftu_utils_test::ScopedTestDir dir("store_api_marker_junk");
-        {
-            Store first = open_store(dir);
-            write_one(first);
-        }
-        for (const dstd::String& name : names_in(dir)) {
-            if (name == "store.id" ||
-                dstd::PathView(name).extension() == ".mark") {
-                REQUIRE(dstd::fs::remove(dstd::PathView(dir.file(name)))
-                            .has_value());
-            }
-        }
+        write_one_without_markers(dir);
         REQUIRE(dstd::fs::write_file(dstd::PathView(dir.file("store.id")),
                                      "not an id")
                     .has_value());

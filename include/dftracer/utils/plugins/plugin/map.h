@@ -1062,6 +1062,13 @@ class Batch {
     static bool is_str(const detail::ColBuf& c) noexcept {
         return c.type == DFTU_TYPE_STRING;
     }
+    static std::uint64_t u64_at(const detail::ColBuf& c,
+                                std::int64_t row) noexcept {
+        return c.data ? static_cast<const std::uint64_t*>(c.data)[row] : 0;
+    }
+    static bool has_type(const detail::ColBuf* c, std::int32_t type) noexcept {
+        return c && c->type == type;
+    }
     static dstd::StringView str_at(const detail::ColBuf& c,
                                    std::int64_t row) noexcept {
         if (!c.data || !c.offsets) {
@@ -1104,23 +1111,16 @@ inline dataframe::FrameView Event::frame() const noexcept {
     return b_ != nullptr ? b_->frame() : dataframe::FrameView{};
 }
 inline std::uint64_t Event::pid() const noexcept {
-    return b_->pid_.data
-               ? static_cast<const std::uint64_t*>(b_->pid_.data)[row_]
-               : 0;
+    return Batch::u64_at(b_->pid_, row_);
 }
 inline std::uint64_t Event::tid() const noexcept {
-    return b_->tid_.data
-               ? static_cast<const std::uint64_t*>(b_->tid_.data)[row_]
-               : 0;
+    return Batch::u64_at(b_->tid_, row_);
 }
 inline std::uint64_t Event::ts() const noexcept {
-    return b_->ts_.data ? static_cast<const std::uint64_t*>(b_->ts_.data)[row_]
-                        : 0;
+    return Batch::u64_at(b_->ts_, row_);
 }
 inline std::uint64_t Event::dur() const noexcept {
-    return b_->dur_.data
-               ? static_cast<const std::uint64_t*>(b_->dur_.data)[row_]
-               : 0;
+    return Batch::u64_at(b_->dur_, row_);
 }
 inline Phase Event::phase() const noexcept {
     if (!b_->ph_.data) return Phase::Unknown;
@@ -1156,16 +1156,13 @@ inline bool Event::has_arg(dstd::StringView key) const noexcept {
     return b_->find_dyn(key) != nullptr;
 }
 inline bool Event::arg_is_i64(dstd::StringView key) const noexcept {
-    const detail::ColBuf* c = b_->find_dyn(key);
-    return c && c->type == DFTU_TYPE_INT64;
+    return Batch::has_type(b_->find_dyn(key), DFTU_TYPE_INT64);
 }
 inline bool Event::arg_is_f64(dstd::StringView key) const noexcept {
-    const detail::ColBuf* c = b_->find_dyn(key);
-    return c && c->type == DFTU_TYPE_FLOAT64;
+    return Batch::has_type(b_->find_dyn(key), DFTU_TYPE_FLOAT64);
 }
 inline bool Event::arg_is_str(dstd::StringView key) const noexcept {
-    const detail::ColBuf* c = b_->find_dyn(key);
-    return c && c->type == DFTU_TYPE_STRING;
+    return Batch::has_type(b_->find_dyn(key), DFTU_TYPE_STRING);
 }
 inline std::int64_t Event::arg_i64(dstd::StringView key) const noexcept {
     const detail::ColBuf* c = b_->find_dyn(key);
@@ -1223,15 +1220,9 @@ inline Batch::Batch(const dftu_dataframe* df) noexcept
 }
 
 inline void Batch::reset() noexcept {
-    if (cat_.handle) dftu_series_free(cat_.handle);
-    if (name_.handle) dftu_series_free(name_.handle);
-    if (fhash_.handle) dftu_series_free(fhash_.handle);
-    if (hhash_.handle) dftu_series_free(hhash_.handle);
-    if (pid_.handle) dftu_series_free(pid_.handle);
-    if (tid_.handle) dftu_series_free(tid_.handle);
-    if (ts_.handle) dftu_series_free(ts_.handle);
-    if (dur_.handle) dftu_series_free(dur_.handle);
-    if (ph_.handle) dftu_series_free(ph_.handle);
+    for (detail::ColBuf* c :
+         {&cat_, &name_, &fhash_, &hhash_, &pid_, &tid_, &ts_, &dur_, &ph_})
+        if (c->handle) dftu_series_free(c->handle);
     for (auto& [name, c] : dyn_)
         if (c.handle) dftu_series_free(c.handle);
     dyn_.clear();

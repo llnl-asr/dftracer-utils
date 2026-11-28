@@ -6,42 +6,15 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
+#include <domains/workload/replay/gz_trace_writer.h>
 #include <testing_utilities.h>
 
 #include <chrono>
 #include <sstream>
 
 using namespace dftracer::utils;
-
-namespace {
-/// Traces must be gzip. Drop-in for the std::ofstream these fixtures used:
-/// same `<<` and close(), but the bytes land compressed.
-class GzTraceWriter {
-   public:
-    explicit GzTraceWriter(dstd::StringView path) : path_(path) {}
-    ~GzTraceWriter() { close(); }
-
-    template <typename T>
-    GzTraceWriter& operator<<(const T& value) {
-        buffer_ << value;
-        return *this;
-    }
-
-    bool is_open() const { return true; }
-
-    void close() {
-        if (closed_) return;
-        closed_ = true;
-        dftu_utils_test::write_gz_trace(path_, buffer_.str());
-    }
-
-   private:
-    dstd::String path_;
-    dftu_utils_test::TextOut buffer_;
-    bool closed_ = false;
-};
-}  // namespace
 
 using namespace dftracer::utils::domains::workload::replay;
 
@@ -57,43 +30,28 @@ TEST_CASE("DFTracer Replay - Basic functionality") {
         dstd::String((temp_dir / "test_trace.pfw.gz").str());
 
     SUBCASE("Create sample trace file") {
-        GzTraceWriter file(trace_file);
-        REQUIRE(file.is_open());
-
-        // Write sample trace entries based on the DFTracer format
-        file << "[\n";
-        file
-            << R"({"id":1,"name":"opendir","cat":"POSIX","pid":12345,"tid":12345,"ts":1000000,"dur":1500,"ph":1,"args":{"fhash":"abc123","level":1}})"
-            << "\n";
-        file
-            << R"({"id":2,"name":"read","cat":"POSIX","pid":12345,"tid":12345,"ts":1002000,"dur":2500,"ph":1,"args":{"fhash":"def456","size":1024,"level":1}})"
-            << "\n";
-        file
-            << R"({"id":3,"name":"write","cat":"POSIX","pid":12345,"tid":12345,"ts":1005000,"dur":3000,"ph":1,"args":{"fhash":"ghi789","size":2048,"level":1}})"
-            << "\n";
-        file
-            << R"({"id":4,"name":"fopen","cat":"STDIO","pid":12345,"tid":12345,"ts":1009000,"dur":500,"ph":1,"args":{"fhash":"jkl012","level":1}})"
-            << "\n";
-        file << "]";
-        file.close();
+        // Sample trace entries based on the DFTracer format
+        const dftu_utils_test::ReplayEvent events[] = {
+            {1, "opendir", "POSIX", 1000000, 1500,
+             R"({"fhash":"abc123","level":1})"},
+            {2, "read", "POSIX", 1002000, 2500,
+             R"({"fhash":"def456","size":1024,"level":1})"},
+            {3, "write", "POSIX", 1005000, 3000,
+             R"({"fhash":"ghi789","size":2048,"level":1})"},
+            {4, "fopen", "STDIO", 1009000, 500,
+             R"({"fhash":"jkl012","level":1})"}};
+        REQUIRE(dftu_utils_test::write_replay_trace(trace_file, events));
 
         REQUIRE(dstd::fs::exists(trace_file).value());
     }
 
     SUBCASE("Test DFTracer sleep-based replay mode") {
-        // First create the trace file
-        {
-            GzTraceWriter file(trace_file);
-            file << "[\n";
-            file
-                << R"({"id":1,"name":"read","cat":"POSIX","pid":12345,"tid":12345,"ts":1000000,"dur":1500,"ph":1,"args":{"fhash":"abc123","size":1024}})"
-                << "\n";
-            file
-                << R"({"id":2,"name":"write","cat":"POSIX","pid":12345,"tid":12345,"ts":1002000,"dur":2500,"ph":1,"args":{"fhash":"def456","size":2048}})"
-                << "\n";
-            file << "]";
-            file.close();
-        }
+        const dftu_utils_test::ReplayEvent events[] = {
+            {1, "read", "POSIX", 1000000, 1500,
+             R"({"fhash":"abc123","size":1024})"},
+            {2, "write", "POSIX", 1002000, 2500,
+             R"({"fhash":"def456","size":2048})"}};
+        dftu_utils_test::write_replay_trace(trace_file, events);
 
         ReplayConfig config;
         config.dftracer_mode = true;
@@ -118,16 +76,10 @@ TEST_CASE("DFTracer Replay - Basic functionality") {
     }
 
     SUBCASE("Test dry run mode") {
-        // First create the trace file
-        {
-            GzTraceWriter file(trace_file);
-            file << "[\n";
-            file
-                << R"({"id":1,"name":"read","cat":"POSIX","pid":12345,"tid":12345,"ts":1000000,"dur":1500,"ph":1,"args":{"fhash":"abc123","size":1024}})"
-                << "\n";
-            file << "]";
-            file.close();
-        }
+        const dftu_utils_test::ReplayEvent events[] = {
+            {1, "read", "POSIX", 1000000, 1500,
+             R"({"fhash":"abc123","size":1024})"}};
+        dftu_utils_test::write_replay_trace(trace_file, events);
 
         ReplayConfig config;
         config.dftracer_mode = false;
@@ -146,22 +98,11 @@ TEST_CASE("DFTracer Replay - Basic functionality") {
     }
 
     SUBCASE("Test filter by category") {
-        // First create the trace file with multiple categories
-        {
-            GzTraceWriter file(trace_file);
-            file << "[\n";
-            file
-                << R"({"id":1,"name":"read","cat":"POSIX","pid":12345,"tid":12345,"ts":1000000,"dur":1500,"ph":1,"args":{}})"
-                << "\n";
-            file
-                << R"({"id":2,"name":"fopen","cat":"STDIO","pid":12345,"tid":12345,"ts":1002000,"dur":500,"ph":1,"args":{}})"
-                << "\n";
-            file
-                << R"({"id":3,"name":"write","cat":"POSIX","pid":12345,"tid":12345,"ts":1003000,"dur":2000,"ph":1,"args":{}})"
-                << "\n";
-            file << "]";
-            file.close();
-        }
+        const dftu_utils_test::ReplayEvent events[] = {
+            {1, "read", "POSIX", 1000000, 1500, "{}"},
+            {2, "fopen", "STDIO", 1002000, 500, "{}"},
+            {3, "write", "POSIX", 1003000, 2000, "{}"}};
+        dftu_utils_test::write_replay_trace(trace_file, events);
 
         ReplayConfig config;
         config.dftracer_mode = true;
@@ -181,22 +122,11 @@ TEST_CASE("DFTracer Replay - Basic functionality") {
     }
 
     SUBCASE("Test filter by function") {
-        // First create the trace file
-        {
-            GzTraceWriter file(trace_file);
-            file << "[\n";
-            file
-                << R"({"id":1,"name":"read","cat":"POSIX","pid":12345,"tid":12345,"ts":1000000,"dur":1500,"ph":1,"args":{}})"
-                << "\n";
-            file
-                << R"({"id":2,"name":"write","cat":"POSIX","pid":12345,"tid":12345,"ts":1002000,"dur":2500,"ph":1,"args":{}})"
-                << "\n";
-            file
-                << R"({"id":3,"name":"open","cat":"POSIX","pid":12345,"tid":12345,"ts":1005000,"dur":500,"ph":1,"args":{}})"
-                << "\n";
-            file << "]";
-            file.close();
-        }
+        const dftu_utils_test::ReplayEvent events[] = {
+            {1, "read", "POSIX", 1000000, 1500, "{}"},
+            {2, "write", "POSIX", 1002000, 2500, "{}"},
+            {3, "open", "POSIX", 1005000, 500, "{}"}};
+        dftu_utils_test::write_replay_trace(trace_file, events);
 
         ReplayConfig config;
         config.dftracer_mode = true;
@@ -216,22 +146,11 @@ TEST_CASE("DFTracer Replay - Basic functionality") {
     }
 
     SUBCASE("Test max events limit") {
-        // First create the trace file with many events
-        {
-            GzTraceWriter file(trace_file);
-            file << "[\n";
-            for (int i = 0; i < 10; i++) {
-                file
-                    << R"({"id":)" << i
-                    << R"(,"name":"read","cat":"POSIX","pid":12345,"tid":12345,"ts":)"
-                    << (1000000 + i * 1000)
-                    << R"(,"dur":100,"ph":1,"args":{}})";
-                if (i < 9) file << ",";
-                file << "\n";
-            }
-            file << "]";
-            file.close();
-        }
+        dstd::Vector<dftu_utils_test::ReplayEvent> events;
+        for (int i = 0; i < 10; i++)
+            events.push_back(
+                {i, "read", "POSIX", 1000000L + i * 1000L, 100, "{}"});
+        dftu_utils_test::write_replay_trace(trace_file, events, true);
 
         ReplayConfig config;
         config.dftracer_mode = true;
@@ -248,22 +167,11 @@ TEST_CASE("DFTracer Replay - Basic functionality") {
     }
 
     SUBCASE("Test sampling") {
-        // First create the trace file with many events
-        {
-            GzTraceWriter file(trace_file);
-            file << "[\n";
-            for (int i = 0; i < 100; i++) {
-                file
-                    << R"({"id":)" << i
-                    << R"(,"name":"read","cat":"POSIX","pid":12345,"tid":12345,"ts":)"
-                    << (1000000 + i * 1000)
-                    << R"(,"dur":100,"ph":1,"args":{}})";
-                if (i < 99) file << ",";
-                file << "\n";
-            }
-            file << "]";
-            file.close();
-        }
+        dstd::Vector<dftu_utils_test::ReplayEvent> events;
+        for (int i = 0; i < 100; i++)
+            events.push_back(
+                {i, "read", "POSIX", 1000000L + i * 1000L, 100, "{}"});
+        dftu_utils_test::write_replay_trace(trace_file, events, true);
 
         ReplayConfig config;
         config.dftracer_mode = true;

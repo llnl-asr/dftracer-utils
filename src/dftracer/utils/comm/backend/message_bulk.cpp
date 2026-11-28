@@ -107,27 +107,29 @@ Error protocol_error(std::uint32_t owner) {
         Condition::Internal, owner);
 }
 
+MessageKey bulk_key(std::uint64_t group, std::uint32_t from, std::uint32_t to,
+                    TagPurpose purpose, std::uint64_t index) {
+    return MessageKey{group, from, to, message_tag(purpose, index)};
+}
+
 MessageKey request_key(std::uint64_t group, std::uint32_t from,
                        std::uint32_t to) {
-    return MessageKey{group, from, to, message_tag(TagPurpose::BulkRequest, 0)};
+    return bulk_key(group, from, to, TagPurpose::BulkRequest, 0);
 }
 
 MessageKey reply_key(std::uint64_t group, std::uint32_t owner,
                      std::uint32_t asker, std::uint64_t xfer) {
-    return MessageKey{group, owner, asker,
-                      message_tag(TagPurpose::BulkReply, xfer)};
+    return bulk_key(group, owner, asker, TagPurpose::BulkReply, xfer);
 }
 
 MessageKey pull_data_key(std::uint64_t group, std::uint32_t owner,
                          std::uint32_t asker, std::uint64_t xfer) {
-    return MessageKey{group, owner, asker,
-                      message_tag(TagPurpose::BulkPullData, xfer)};
+    return bulk_key(group, owner, asker, TagPurpose::BulkPullData, xfer);
 }
 
 MessageKey data_key(std::uint64_t group, std::uint32_t pusher,
                     std::uint32_t owner, std::uint64_t xfer) {
-    return MessageKey{group, pusher, owner,
-                      message_tag(TagPurpose::BulkData, xfer)};
+    return bulk_key(group, pusher, owner, TagPurpose::BulkData, xfer);
 }
 
 /// Runs a step again whenever it is asked for while it runs, one run at a time,
@@ -162,7 +164,7 @@ class Trampoline {
     bool again_ = false;
 };
 
-class MessageBulk final : public Bulk,
+class MessageBulk final : public bulk_support::BulkBase,
                           public std::enable_shared_from_this<MessageBulk> {
    public:
     explicit MessageBulk(dstd::SharedPtr<Messaging> messaging)
@@ -171,13 +173,9 @@ class MessageBulk final : public Bulk,
     dstd::Result<BufferRef> expose(std::uint64_t group, std::uint32_t rank,
                                    dstd::Span<std::byte> memory, Access access,
                                    MemoryKind kind) override {
-        auto ref = table_.add(group, rank, memory, access, kind);
+        auto ref = BulkBase::expose(group, rank, memory, access, kind);
         if (ref) listen(group, rank);
         return ref;
-    }
-
-    void unexpose(const BufferRef& ref, Drained done) override {
-        table_.close(ref, std::move(done));
     }
 
     OpId pull(std::uint32_t rank, const BufferRef& ref, std::uint64_t offset,
@@ -210,12 +208,6 @@ class MessageBulk final : public Bulk,
         for (const auto& client : clients_of(group)) client->stop(why);
     }
 
-    void bind_group(std::uint64_t group,
-                    dstd::Span<const std::uint32_t> members) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        sizes_[group] = static_cast<std::uint32_t>(members.size());
-    }
-
     void release(std::uint64_t group) override {
         table_.release(group);
         const Error gone = Error::from_format<"group {} was released">(
@@ -244,31 +236,6 @@ class MessageBulk final : public Bulk,
             else
                 ++at;
         }
-    }
-
-    void limit_range_bytes(std::uint64_t bytes) noexcept override {
-        range_.store(std::max<std::uint64_t>(bytes, 1),
-                     std::memory_order_relaxed);
-    }
-
-    void limit_credit_bytes(std::uint64_t bytes) noexcept override {
-        credit_.store(bytes, std::memory_order_relaxed);
-    }
-
-    std::uint64_t peak_in_flight() const noexcept override {
-        return gate_.peak();
-    }
-
-    std::uint64_t credit_in_flight() const noexcept override {
-        return gate_.in_flight();
-    }
-
-    dstd::SharedPtr<void> hold_credit(std::uint64_t group,
-                                      std::uint32_t receiver,
-                                      std::uint32_t peer,
-                                      std::uint64_t bytes) override {
-        return gate_.hold(CreditGate::Key{group, receiver, peer}, bytes,
-                          credit_of(group));
     }
 
    private:
@@ -461,17 +428,22 @@ class MessageBulk final : public Bulk,
             settle();
         }
 
-        void on_header(dstd::Span<const std::byte> bytes, const Error* why) {
+        /// The header or grant message came. False when it carried a failure
+        /// that ended the transfer.
+        bool arrived(const Error* why) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 completed_[0] = true;
                 parked_[0].active = false;
             }
-            if (why != nullptr) {
-                stop(*why);
-                settle();
-                return;
-            }
+            if (why == nullptr) return true;
+            stop(*why);
+            settle();
+            return false;
+        }
+
+        void on_header(dstd::Span<const std::byte> bytes, const Error* why) {
+            if (!arrived(why)) return;
             Reply reply;
             dstd::Optional<Error> failure;
             if (!read_reply(bytes, reply, failure)) {
@@ -598,16 +570,7 @@ class MessageBulk final : public Bulk,
         }
 
         void on_grant(dstd::Span<const std::byte> bytes, const Error* why) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                completed_[0] = true;
-                parked_[0].active = false;
-            }
-            if (why != nullptr) {
-                stop(*why);
-                settle();
-                return;
-            }
+            if (!arrived(why)) return;
             Reply reply;
             dstd::Optional<Error> failure;
             if (!read_reply(bytes, reply, failure)) {
@@ -1256,28 +1219,7 @@ class MessageBulk final : public Bulk,
         receiving->begin();
     }
 
-    std::uint64_t range() const noexcept {
-        return std::min<std::uint64_t>(
-            range_.load(std::memory_order_relaxed),
-            common::constants::comm_settings::BULK_RANGE_BYTES);
-    }
-
-    std::uint64_t credit_of(std::uint64_t group) {
-        const std::uint64_t forced = credit_.load(std::memory_order_relaxed);
-        if (forced != 0) return forced;
-        std::uint32_t members = 2;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            const auto at = sizes_.find(group);
-            if (at != sizes_.end()) members = at->second;
-        }
-        return bulk_support::credit_from_budget(members);
-    }
-
     dstd::SharedPtr<Messaging> messaging_;
-    ExposureTable table_;
-    CreditGate gate_;
-    std::mutex mutex_;
     std::uint64_t next_op_ = 1;
     std::atomic<std::uint64_t> next_xfer_{1};
     dstd::Map<std::uint64_t, dstd::SharedPtr<Client>> active_;
@@ -1288,13 +1230,9 @@ class MessageBulk final : public Bulk,
     dstd::Map<std::tuple<std::uint64_t, std::uint32_t, std::uint64_t>,
               std::uint64_t>
         cancelled_writes_;
-    dstd::Map<std::uint64_t, std::uint32_t> sizes_;
     dstd::Map<std::pair<std::uint64_t, std::uint32_t>,
               dstd::SharedPtr<Listener>>
         listeners_;
-    std::atomic<std::uint64_t> range_{
-        common::constants::comm_settings::BULK_RANGE_BYTES};
-    std::atomic<std::uint64_t> credit_{0};
 };
 
 }  // namespace

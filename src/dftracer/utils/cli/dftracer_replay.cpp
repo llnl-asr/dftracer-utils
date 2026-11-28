@@ -489,14 +489,20 @@ int run(int argc, char** argv) {
         out = std::move(*parsed);
         return {};
     };
-    if (auto r = assign_csv(cli.filter_pid_csv, c.filter_pids); !r)
-        return cli::report_error(r.error());
-    if (auto r = assign_csv(cli.exclude_pid_csv, c.exclude_pids); !r)
-        return cli::report_error(r.error());
-    if (auto r = assign_csv(cli.filter_tid_csv, c.filter_tids); !r)
-        return cli::report_error(r.error());
-    if (auto r = assign_csv(cli.exclude_tid_csv, c.exclude_tids); !r)
-        return cli::report_error(r.error());
+    struct CsvIds {
+        dstd::StringView csv;
+        dstd::HashSet<std::uint32_t>& out;
+    };
+    const CsvIds id_lists[] = {
+        {cli.filter_pid_csv, c.filter_pids},
+        {cli.exclude_pid_csv, c.exclude_pids},
+        {cli.filter_tid_csv, c.filter_tids},
+        {cli.exclude_tid_csv, c.exclude_tids},
+    };
+    for (const auto& ids : id_lists) {
+        if (auto r = assign_csv(ids.csv, ids.out); !r)
+            return cli::report_error(r.error());
+    }
     c.filter_functions = parse_csv_string(cli.filter_function_csv);
     c.exclude_functions = parse_csv_string(cli.exclude_function_csv);
     c.filter_categories = parse_csv_string(cli.filter_category_csv);

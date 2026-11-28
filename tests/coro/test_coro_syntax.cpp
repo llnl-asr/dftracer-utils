@@ -15,6 +15,13 @@
 using namespace dftracer::utils;
 using namespace dftracer::utils::coro;
 
+/// Runs @p task on a runtime of two threads and gives its value.
+template <class T>
+static T run_on_two(CoroTask<T> task) {
+    Runtime rt(2);
+    return dftu_utils_test::ok(rt.block_on(std::move(task)));
+}
+
 // ============================================================================
 // CoroTask Combinator Tests
 // ============================================================================
@@ -22,8 +29,7 @@ using namespace dftracer::utils::coro;
 TEST_CASE("CoroTask - then() combinator") {
     auto task = []() -> CoroTask<int> { co_return 42; };
 
-    Runtime rt(2);
-    int result = dftu_utils_test::ok(rt.block_on(task()));
+    int result = run_on_two(task());
     CHECK(result == 42);
 }
 
@@ -39,8 +45,7 @@ TEST_CASE("CoroTask - then() with transformation inside coroutine") {
         co_return dstd::to_string(result);
     };
 
-    Runtime rt(2);
-    dstd::String result = dftu_utils_test::ok(rt.block_on(parent_task()));
+    dstd::String result = run_on_two(parent_task());
     CHECK(result == "42");
 }
 
@@ -56,8 +61,7 @@ TEST_CASE("CoroTask - operator> for chaining") {
         co_return result;
     };
 
-    Runtime rt(2);
-    int result = dftu_utils_test::ok(rt.block_on(parent_task()));
+    int result = run_on_two(parent_task());
     CHECK(result == 30);  // (10 + 5) * 2
 }
 
@@ -74,8 +78,7 @@ TEST_CASE("CoroTask - tap() for inspection without transformation") {
         co_return result;
     };
 
-    Runtime rt(2);
-    int result = dftu_utils_test::ok(rt.block_on(parent_task()));
+    int result = run_on_two(parent_task());
     CHECK(result == 99);
     CHECK(inspected_value.load() == 99);
 }
@@ -97,8 +100,7 @@ TEST_CASE("CoroTask - tap() chained with then()") {
         co_return result;
     };
 
-    Runtime rt(2);
-    dstd::String result = dftu_utils_test::ok(rt.block_on(parent_task()));
+    dstd::String result = run_on_two(parent_task());
     CHECK(result == "50");
     CHECK(log.size() == 2);
     CHECK(log[0] == 5);
@@ -120,8 +122,7 @@ TEST_CASE("CoroTask<void> - then() combinator") {
         co_return result;
     };
 
-    Runtime rt(2);
-    int result = dftu_utils_test::ok(rt.block_on(parent_task()));
+    int result = run_on_two(parent_task());
     CHECK(result == 42);
     CHECK(work_done.load() == true);
 }
@@ -140,8 +141,7 @@ TEST_CASE("CoroTask<void> - tap() for side effects") {
         co_return side_effect_count.load();
     };
 
-    Runtime rt(2);
-    int result = dftu_utils_test::ok(rt.block_on(parent_task()));
+    int result = run_on_two(parent_task());
     CHECK(result == 2);
     CHECK(side_effect_count.load() == 2);
 }
@@ -157,8 +157,7 @@ TEST_CASE("CoroTask - operator< reverse composition") {
         co_return result;
     };
 
-    Runtime rt(2);
-    dstd::String result = dftu_utils_test::ok(rt.block_on(parent_task()));
+    dstd::String result = run_on_two(parent_task());
     CHECK(result == "21");
 }
 
@@ -185,8 +184,7 @@ TEST_CASE("Mixed - CoroTask combinators with side effects") {
         co_return result;
     };
 
-    Runtime rt(2);
-    int result = dftu_utils_test::ok(rt.block_on(task()));
+    int result = run_on_two(task());
     CHECK(result == 40);  // (15 + 5) * 2
     CHECK(checkpoint.load() == 4);
 }
@@ -199,24 +197,25 @@ TEST_CASE("Performance - Long chain of then() operations") {
     auto task = []() -> CoroTask<int> {
         auto compute = []() -> CoroTask<int> { co_return 1; };
 
+        auto add_one = [](int x) { return x + 1; };
+
         // Long chain
         auto result = co_await (compute()
-                                    .then([](int x) { return x + 1; })
-                                    .then([](int x) { return x + 1; })
-                                    .then([](int x) { return x + 1; })
-                                    .then([](int x) { return x + 1; })
-                                    .then([](int x) { return x + 1; })
-                                    .then([](int x) { return x + 1; })
-                                    .then([](int x) { return x + 1; })
-                                    .then([](int x) { return x + 1; })
-                                    .then([](int x) { return x + 1; })
-                                    .then([](int x) { return x + 1; }));
+                                    .then(add_one)
+                                    .then(add_one)
+                                    .then(add_one)
+                                    .then(add_one)
+                                    .then(add_one)
+                                    .then(add_one)
+                                    .then(add_one)
+                                    .then(add_one)
+                                    .then(add_one)
+                                    .then(add_one));
 
         co_return result;
     };
 
-    Runtime rt(2);
-    int result = dftu_utils_test::ok(rt.block_on(task()));
+    int result = run_on_two(task());
     CHECK(result == 11);  // 1 + 10
 }
 
@@ -226,18 +225,19 @@ TEST_CASE("Performance - Multiple tap() operations") {
     auto task = [&tap_count]() -> CoroTask<int> {
         auto compute = []() -> CoroTask<int> { co_return 42; };
 
+        auto count_it = [&tap_count](int) { tap_count++; };
+
         auto result = co_await (compute()
-                                    .tap([&tap_count](int) { tap_count++; })
-                                    .tap([&tap_count](int) { tap_count++; })
-                                    .tap([&tap_count](int) { tap_count++; })
-                                    .tap([&tap_count](int) { tap_count++; })
-                                    .tap([&tap_count](int) { tap_count++; }));
+                                    .tap(count_it)
+                                    .tap(count_it)
+                                    .tap(count_it)
+                                    .tap(count_it)
+                                    .tap(count_it));
 
         co_return result;
     };
 
-    Runtime rt(2);
-    int result = dftu_utils_test::ok(rt.block_on(task()));
+    int result = run_on_two(task());
     CHECK(result == 42);
     CHECK(tap_count.load() == 5);
 }
@@ -260,8 +260,7 @@ TEST_CASE("CoroTask - operator& parallel composition") {
         co_return val1 + static_cast<int>(val2.length());
     };
 
-    Runtime rt(2);
-    int result = dftu_utils_test::ok(rt.block_on(task()));
+    int result = run_on_two(task());
     CHECK(result == 15);  // 10 + 5 (length of "hello")
 }
 
@@ -281,8 +280,7 @@ TEST_CASE("CoroTask<void> - operator& with value task") {
         co_return result;
     };
 
-    Runtime rt(2);
-    int result = dftu_utils_test::ok(rt.block_on(task()));
+    int result = run_on_two(task());
     CHECK(result == 42);
     CHECK(side_effect.load() == true);
 }
@@ -302,8 +300,7 @@ TEST_CASE("CoroTask - operator| fallback on success") {
         co_return result;
     };
 
-    Runtime rt(2);
-    int result = dftu_utils_test::ok(rt.block_on(task()));
+    int result = run_on_two(task());
     CHECK(result == 99);
 }
 
@@ -320,8 +317,7 @@ TEST_CASE("CoroTask - operator| fallback on failure") {
         co_return result;
     };
 
-    Runtime rt(2);
-    int result = dftu_utils_test::ok(rt.block_on(task()));
+    int result = run_on_two(task());
     CHECK(result == 42);
 }
 
@@ -370,7 +366,6 @@ TEST_CASE("CoroTask - Combining & and | operators") {
         co_return val1 + val2;
     };
 
-    Runtime rt(2);
-    int result = dftu_utils_test::ok(rt.block_on(task()));
+    int result = run_on_two(task());
     CHECK(result == 15);  // 10 + 5 (fallback)
 }

@@ -106,6 +106,64 @@ dstd::Vector<std::uint8_t> gzip_stored_member(dstd::StringView bytes);
 /// when `multi` is false.
 dstd::String gzip_part_path(dstd::StringView base, int idx, bool multi);
 
+namespace detail {
+
+/// append_with of one line; the call adds the '\n', so a format has none.
+/// `Fmt` is a compile-time format (a wrong argument count or type does not
+/// compile); `fmt` a parsed format (a wrong count returns INVALID_ARGUMENT).
+/// append_fmt copies string arguments, append_json JSON-escapes them; raw()
+/// bypasses both. A null `const char*` argument returns INVALID_ARGUMENT.
+/// Arguments are read until the call returns, so temporaries in the awaiting
+/// expression are fine.
+template <class Derived>
+class LineFormatAppend {
+   public:
+    template <dstd::FixedString Fmt, line_format::LineArg... A>
+        requires(line_format::detail::line_safe<Fmt>() &&
+                 sizeof...(A) == dstd::FMT_HOLES<Fmt>)
+    coro::CoroTask<dstd::Result<void>> append_fmt(const A&... args) {
+        co_return co_await append_view<line_format::PlainEscape>(
+            line_format::view<Fmt>(), args...);
+    }
+    template <line_format::LineArg... A>
+    coro::CoroTask<dstd::Result<void>> append_fmt(
+        const line_format::LineFormat& fmt, const A&... args) {
+        co_return co_await append_view<line_format::PlainEscape>(fmt.view(),
+                                                                 args...);
+    }
+    template <dstd::FixedString Fmt, line_format::LineArg... A>
+        requires(line_format::detail::line_safe<Fmt>() &&
+                 sizeof...(A) == dstd::FMT_HOLES<Fmt>)
+    coro::CoroTask<dstd::Result<void>> append_json(const A&... args) {
+        co_return co_await append_view<line_format::JsonEscape>(
+            line_format::view<Fmt>(), args...);
+    }
+    template <line_format::LineArg... A>
+    coro::CoroTask<dstd::Result<void>> append_json(
+        const line_format::JsonLineFormat& fmt, const A&... args) {
+        co_return co_await append_view<line_format::JsonEscape>(fmt.view(),
+                                                                args...);
+    }
+
+    template <class E, line_format::LineArg... A>
+    coro::CoroTask<dstd::Result<void>> append_view(line_format::detail::View f,
+                                                   const A&... args) {
+        if (f.holes != sizeof...(A))
+            co_return common::make_error(common::ErrorCode::InvalidArgument,
+                                         "line format argument count mismatch");
+        if (line_format::any_null(args...))
+            co_return common::make_error(common::ErrorCode::InvalidArgument,
+                                         "null string argument");
+        co_return co_await static_cast<Derived&>(*this).append_with(
+            line_format::max_line_bytes<E>(f, args...),
+            [&](char* dst, std::size_t) {
+                return line_format::format_line<E>(f, dst, args...);
+            });
+    }
+};
+
+}  // namespace detail
+
 /// Memory: the writer reserves bytes against `memory_budget` (see
 /// @ref GzipWriterOptions) and waits instead of growing past it. Reserved are
 /// one shared buffer of member_size, each producer's pending bytes, each
@@ -123,7 +181,7 @@ dstd::String gzip_part_path(dstd::StringView base, int idx, bool multi);
 /// without close() aborts it the same way (blocking until in-flight members
 /// end). Not thread-safe, except that in unordered mode append, append_with
 /// and cut may be called from several coroutines at once.
-class GzipLineWriter {
+class GzipLineWriter : public detail::LineFormatAppend<GzipLineWriter> {
    public:
     struct Impl;
 
@@ -137,7 +195,7 @@ class GzipLineWriter {
     /// the pending bytes rounded up to 1 KiB, and waits for one when the
     /// budget is spent. Its buffer stays under member_size + one line unless
     /// one call appends more.
-    class Producer {
+    class Producer : public detail::LineFormatAppend<Producer> {
        public:
         Producer(Producer&&) noexcept;
         Producer& operator=(Producer&&) noexcept;
@@ -151,57 +209,6 @@ class GzipLineWriter {
         coro::CoroTask<dstd::Result<void>> append_with(
             std::size_t max_bytes,
             dstd::Function<std::size_t(char*, std::size_t)> fill);
-
-        /// append_with of one line; the call adds the '\n', so a format has
-        /// none. `Fmt` is a compile-time format (a wrong argument count or type
-        /// does not compile); `fmt` a parsed format (a wrong count returns
-        /// INVALID_ARGUMENT). append_fmt copies string arguments, append_json
-        /// JSON-escapes them; raw() bypasses both. A null `const char*`
-        /// argument returns INVALID_ARGUMENT. Arguments are read until the call
-        /// returns, so temporaries in the awaiting expression are fine.
-        template <dstd::FixedString Fmt, line_format::LineArg... A>
-            requires(line_format::detail::line_safe<Fmt>() &&
-                     sizeof...(A) == dstd::FMT_HOLES<Fmt>)
-        coro::CoroTask<dstd::Result<void>> append_fmt(const A&... args) {
-            co_return co_await append_view<line_format::PlainEscape>(
-                line_format::view<Fmt>(), args...);
-        }
-        template <line_format::LineArg... A>
-        coro::CoroTask<dstd::Result<void>> append_fmt(
-            const line_format::LineFormat& fmt, const A&... args) {
-            co_return co_await append_view<line_format::PlainEscape>(fmt.view(),
-                                                                     args...);
-        }
-        template <dstd::FixedString Fmt, line_format::LineArg... A>
-            requires(line_format::detail::line_safe<Fmt>() &&
-                     sizeof...(A) == dstd::FMT_HOLES<Fmt>)
-        coro::CoroTask<dstd::Result<void>> append_json(const A&... args) {
-            co_return co_await append_view<line_format::JsonEscape>(
-                line_format::view<Fmt>(), args...);
-        }
-        template <line_format::LineArg... A>
-        coro::CoroTask<dstd::Result<void>> append_json(
-            const line_format::JsonLineFormat& fmt, const A&... args) {
-            co_return co_await append_view<line_format::JsonEscape>(fmt.view(),
-                                                                    args...);
-        }
-
-        template <class E, line_format::LineArg... A>
-        coro::CoroTask<dstd::Result<void>> append_view(
-            line_format::detail::View f, const A&... args) {
-            if (f.holes != sizeof...(A))
-                co_return common::make_error(
-                    common::ErrorCode::InvalidArgument,
-                    "line format argument count mismatch");
-            if (line_format::any_null(args...))
-                co_return common::make_error(common::ErrorCode::InvalidArgument,
-                                             "null string argument");
-            co_return co_await append_with(
-                line_format::max_line_bytes<E>(f, args...),
-                [&](char* dst, std::size_t) {
-                    return line_format::format_line<E>(f, dst, args...);
-                });
-        }
 
         /// Submits the pending bytes as a member; no-op when empty.
         coro::CoroTask<dstd::Result<void>> flush();
@@ -241,56 +248,6 @@ class GzipLineWriter {
     coro::CoroTask<dstd::Result<void>> append_with(
         std::size_t max_bytes,
         dstd::Function<std::size_t(char*, std::size_t)> fill);
-
-    /// append_with of one line; the call adds the '\n', so a format has none.
-    /// `Fmt` is a compile-time format (a wrong argument count or type does not
-    /// compile); `fmt` a parsed format (a wrong count returns
-    /// INVALID_ARGUMENT). append_fmt copies string arguments, append_json
-    /// JSON-escapes them; raw() bypasses both. A null `const char*` argument
-    /// returns INVALID_ARGUMENT. Arguments are read until the call returns, so
-    /// temporaries in the awaiting expression are fine.
-    template <dstd::FixedString Fmt, line_format::LineArg... A>
-        requires(line_format::detail::line_safe<Fmt>() &&
-                 sizeof...(A) == dstd::FMT_HOLES<Fmt>)
-    coro::CoroTask<dstd::Result<void>> append_fmt(const A&... args) {
-        co_return co_await append_view<line_format::PlainEscape>(
-            line_format::view<Fmt>(), args...);
-    }
-    template <line_format::LineArg... A>
-    coro::CoroTask<dstd::Result<void>> append_fmt(
-        const line_format::LineFormat& fmt, const A&... args) {
-        co_return co_await append_view<line_format::PlainEscape>(fmt.view(),
-                                                                 args...);
-    }
-    template <dstd::FixedString Fmt, line_format::LineArg... A>
-        requires(line_format::detail::line_safe<Fmt>() &&
-                 sizeof...(A) == dstd::FMT_HOLES<Fmt>)
-    coro::CoroTask<dstd::Result<void>> append_json(const A&... args) {
-        co_return co_await append_view<line_format::JsonEscape>(
-            line_format::view<Fmt>(), args...);
-    }
-    template <line_format::LineArg... A>
-    coro::CoroTask<dstd::Result<void>> append_json(
-        const line_format::JsonLineFormat& fmt, const A&... args) {
-        co_return co_await append_view<line_format::JsonEscape>(fmt.view(),
-                                                                args...);
-    }
-
-    template <class E, line_format::LineArg... A>
-    coro::CoroTask<dstd::Result<void>> append_view(line_format::detail::View f,
-                                                   const A&... args) {
-        if (f.holes != sizeof...(A))
-            co_return common::make_error(common::ErrorCode::InvalidArgument,
-                                         "line format argument count mismatch");
-        if (line_format::any_null(args...))
-            co_return common::make_error(common::ErrorCode::InvalidArgument,
-                                         "null string argument");
-        co_return co_await append_with(
-            line_format::max_line_bytes<E>(f, args...),
-            [&](char* dst, std::size_t) {
-                return line_format::format_line<E>(f, dst, args...);
-            });
-    }
 
     /// Ends the current member now; no-op when it is empty.
     coro::CoroTask<dstd::Result<void>> cut();

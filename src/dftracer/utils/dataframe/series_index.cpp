@@ -450,6 +450,24 @@ bool same_labels(const Series& a, const Series& b) {
            same_levels(la, lb);
 }
 
+namespace {
+
+// The label columns of both sides as the join keys l0, l1, ... of `left` and
+// `right`; `keys` gets their names.
+void add_label_keys(dstd::Span<const Level> la, dstd::Span<const Level> lb,
+                    dstd::Vector<dstd::String>& keys, DataFrame& left,
+                    DataFrame& right) {
+    for (std::size_t i = 0; i < la.size(); ++i) {
+        keys.push_back(dstd::fmt<"l{}">(i));
+        left.names.emplace_back(keys.back());
+        left.columns.push_back(la[i].column.share());
+        right.names.emplace_back(keys.back());
+        right.columns.push_back(lb[i].column.share());
+    }
+}
+
+}  // namespace
+
 dstd::Result<AlignedSeries> align_labels(const Series& a, const Series& b) {
     if (!a.has_index() && !b.has_index())
         return AlignedSeries{a.share(), b.share()};
@@ -480,13 +498,7 @@ dstd::Result<AlignedSeries> align_labels(const Series& a, const Series& b) {
     dstd::Vector<dstd::String> keys;
     DataFrame left;
     DataFrame right;
-    for (std::size_t i = 0; i < k; ++i) {
-        keys.push_back(dstd::fmt<"l{}">(i));
-        left.names.emplace_back(keys.back());
-        left.columns.push_back(la[i].column.share());
-        right.names.emplace_back(keys.back());
-        right.columns.push_back(lb[i].column.share());
-    }
+    add_label_keys(la, lb, keys, left, right);
     left.names.emplace_back("va");
     left.columns.push_back(a.without_index());
     if (a.type() == TypeId::Bool) {
@@ -774,13 +786,7 @@ dstd::Result<LabelJoin> join_rows(dstd::Span<const Level> la,
     dstd::Vector<dstd::String> keys;
     DataFrame left;
     DataFrame right;
-    for (std::size_t i = 0; i < k; ++i) {
-        keys.push_back(dstd::fmt<"l{}">(i));
-        left.names.emplace_back(keys.back());
-        left.columns.push_back(la[i].column.share());
-        right.names.emplace_back(keys.back());
-        right.columns.push_back(lb[i].column.share());
-    }
+    add_label_keys(la, lb, keys, left, right);
     left.names.emplace_back("pa");
     left.columns.push_back(positions(la.front().column.length()));
     right.names.emplace_back("pb");

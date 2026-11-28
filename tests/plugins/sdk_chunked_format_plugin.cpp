@@ -8,7 +8,6 @@
 // chunks a scan read.
 
 #include <dftracer/utils/dataframe/c_api.h>
-#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
@@ -16,6 +15,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/plugin.h>
 #include <dftracer/utils/plugins/plugin/file_format.h>
+#include <plugins/sdk_id_rows.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -27,27 +27,6 @@ using namespace dftracer::utils::plugins;
 namespace {
 
 constexpr std::int64_t ROWS_PER_CHUNK = 4;
-
-class SdkCursor : public FormatCursor {
-   public:
-    explicit SdkCursor(dstd::Vector<std::int64_t> ids) : ids_(std::move(ids)) {}
-
-    dstd::Result<dstd::Optional<OwnedDataFrame>> next(std::int64_t) override {
-        if (done_) return dstd::Optional<OwnedDataFrame>();
-        done_ = true;
-        FrameBuilder builder;
-        builder.add("id", Column::from_int64(std::move(ids_)));
-        auto built = builder.build();
-        if (!built)
-            return dstd::Unexpected(
-                invalid_argument("sdk_chunked: cannot build a frame"));
-        return dstd::Optional<OwnedDataFrame>(std::move(*built));
-    }
-
-   private:
-    dstd::Vector<std::int64_t> ids_;
-    bool done_ = false;
-};
 
 class SdkFile : public FormatFile {
    public:
@@ -102,7 +81,8 @@ class SdkFile : public FormatFile {
         ScanResult<FormatCursor> result;
         result.filters.assign(view.filters.size(), Pushed::No);
         result.cursor = dstd::UniquePtr<FormatCursor>(
-            dstd::make_unique<SdkCursor>(std::move(ids)));
+            dstd::make_unique<sdk_id_rows::IdCursor>(std::move(ids),
+                                                     "sdk_chunked"));
         return result;
     }
 
@@ -111,41 +91,19 @@ class SdkFile : public FormatFile {
     dstd::Vector<std::uint64_t> offsets_;
 };
 
-class SdkFormat : public FileFormat {
+class SdkFormat : public sdk_id_rows::MagicFormat {
    public:
     using File = SdkFile;
 
-    std::int32_t probe(dstd::ByteView head, dstd::CStringView) override {
-        const dstd::StringView text(reinterpret_cast<const char*>(head.data()),
-                                    head.size());
-        return text.starts_with("SDKC\n") ? 90 : 0;
-    }
+    SdkFormat() : MagicFormat("SDKC\n") {}
 
     dstd::Result<dstd::UniquePtr<FormatFile>> open(
         dstd::StringView path) override {
-        auto text = dstd::fs::read_file(dstd::PathView(path));
-        if (!text)
-            return dstd::Unexpected(io_error("sdk_chunked: cannot read file"));
-        const dstd::StringView body(*text);
-        dstd::Vector<std::int64_t> ids;
         dstd::Vector<std::uint64_t> offsets;
-        std::size_t at = 5;
-        while (at < body.size()) {
-            const std::size_t newline = body.find('\n', at);
-            const std::size_t end =
-                newline == dstd::StringView::npos ? body.size() : newline;
-            const dstd::Optional<std::int64_t> id =
-                dstd::from_chars<std::int64_t>(body.substr(at, end - at));
-            if (!id)
-                return dstd::Unexpected(
-                    invalid_argument("sdk_chunked: a row is not an integer"));
-            ids.push_back(*id);
-            offsets.push_back(at);
-            at = end + 1;
-        }
-        if (offsets.empty()) offsets.push_back(at);
+        auto ids = sdk_id_rows::read_ids(path, "sdk_chunked", &offsets);
+        if (!ids) return dstd::Unexpected(std::move(ids).error());
         dstd::UniquePtr<FormatFile> file =
-            dstd::make_unique<SdkFile>(std::move(ids), std::move(offsets));
+            dstd::make_unique<SdkFile>(std::move(*ids), std::move(offsets));
         return file;
     }
 };

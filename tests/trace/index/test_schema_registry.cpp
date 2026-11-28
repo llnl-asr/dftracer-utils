@@ -23,8 +23,10 @@
 #include <memory/fresh_process.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/trace_index_helpers.h>
 
 using namespace dftracer::utils;
+using trace_index_helpers::count_rows;
 
 namespace {
 
@@ -49,36 +51,8 @@ dstd::String write_nginx(dstd::CStringView dir, int records) {
             "{\"remote_addr\":\"10.0.0.{}\",\"status\":{},\"request_time\":{}."
             "25,\"upstream\":\"u{}\",\"path\":\"/p{}\"}\n">(
             out, i % 7, (i % 11 == 0 ? 404 : 200), i % 13, i / 300, i % 5);
-    const auto plain = dstd::String(dir) + "/access.ndjson";
-    {
-        dstd::fs::write_file(dstd::PathView(plain), out).discard();
-    }
-    const auto gz = plain + ".gz";
-    REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
-                                                               8 * 1024));
-    dstd::fs::remove(plain).discard();
-    return gz;
-}
-
-std::size_t count_rows(dstd::StringView trace, dstd::StringView index_dir,
-                       dstd::StringView query, bool skip_pruning) {
-    auto run = [&]() -> coro::CoroTask<std::size_t> {
-        trace::reader::TraceReader reader(
-            {.file_path = dstd::String(trace),
-             .index_dir = dstd::String(index_dir)});
-        trace::reader::ReadConfig cfg;
-        cfg.query = query;
-        cfg.skip_pruning = skip_pruning;
-        auto gen = dftu_utils_test::ok_items(reader.read_json(cfg));
-        std::size_t n = 0;
-        while (true) {
-            auto line = co_await gen.next();
-            if (!line) break;
-            ++n;
-        }
-        co_return n;
-    };
-    return dftu_utils_test::ok(run().get());
+    return trace_index_helpers::write_multimember_gz(dir, "access.ndjson", out,
+                                                     8 * 1024);
 }
 
 }  // namespace

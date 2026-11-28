@@ -659,15 +659,27 @@ dstd::Result<dstd::SharedPtr<const LabelIndex>> LabelIndex::in_units(
     return dstd::SharedPtr<const LabelIndex>(std::move(out));
 }
 
-dstd::Result<Located> LabelIndex::locate(dstd::Span<const Series> keys) const {
+template <class Fn>
+auto LabelIndex::with_key_cells(dstd::Span<const Series> keys, Fn&& fn) const {
+    using R =
+        decltype(fn(*this, dstd::Span<const CellColumn>{}, std::int64_t{0}));
     std::int64_t count = 0;
     auto cells = key_cells(keys, levels_.size(), count);
-    if (!cells) return dstd::Unexpected<dstd::Error>(cells.error());
+    if (!cells) return R(dstd::Unexpected<dstd::Error>(cells.error()));
     dstd::Vector<CellColumn>* sets[] = {&*cells};
     auto alt = in_units(sets);
-    if (!alt) return dstd::Unexpected<dstd::Error>(alt.error());
-    if (*alt) return (*alt)->locate_cells(*cells, count);
-    return locate_cells(*cells, count);
+    if (!alt) return R(dstd::Unexpected<dstd::Error>(alt.error()));
+    return fn(*alt ? **alt : *this, dstd::Span<const CellColumn>(*cells),
+              count);
+}
+
+dstd::Result<Located> LabelIndex::locate(dstd::Span<const Series> keys) const {
+    return with_key_cells(
+        keys,
+        [](const LabelIndex& index, dstd::Span<const CellColumn> cells,
+           std::int64_t count) -> dstd::Result<Located> {
+            return index.locate_cells(cells, count);
+        });
 }
 
 void LabelIndex::order() const {
@@ -1056,14 +1068,11 @@ dstd::Result<dstd::Vector<std::int64_t>> LabelIndex::reindex_fill(
 
 dstd::Result<dstd::Vector<std::int64_t>> LabelIndex::reindex(
     dstd::Span<const Series> keys, const ReindexOptions& options) const {
-    std::int64_t count = 0;
-    auto cells = key_cells(keys, levels_.size(), count);
-    if (!cells) return dstd::Unexpected<dstd::Error>(cells.error());
-    dstd::Vector<CellColumn>* sets[] = {&*cells};
-    auto alt = in_units(sets);
-    if (!alt) return dstd::Unexpected<dstd::Error>(alt.error());
-    if (*alt) return (*alt)->reindex_cells(*cells, count, options);
-    return reindex_cells(*cells, count, options);
+    return with_key_cells(
+        keys, [&](const LabelIndex& index, dstd::Span<const CellColumn> cells,
+                  std::int64_t count) {
+            return index.reindex_cells(cells, count, options);
+        });
 }
 
 // The row of each of the `count` keys in the table, -1 where a key is not a

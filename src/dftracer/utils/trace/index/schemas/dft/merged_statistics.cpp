@@ -38,15 +38,15 @@ dstd::Result<dstd::Optional<MergedStatisticsResult>> merged_statistics(
     }
     if (extension_current(snapshot, file,
                           trace::index::store::IndexExtension::Counts)) {
-        auto cats = add_path_counts(snapshot, file, "cat",
-                                    merged.stats.category_counts);
-        if (!cats) return dstd::Unexpected<dstd::Error>(cats.error());
-        auto names =
-            add_path_counts(snapshot, file, "name", merged.stats.name_counts);
-        if (!names) return dstd::Unexpected<dstd::Error>(names.error());
-        auto pid_tids = add_path_counts(snapshot, file, "pid_tid",
-                                        merged.stats.pid_tid_counts);
-        if (!pid_tids) return dstd::Unexpected<dstd::Error>(pid_tids.error());
+        const dstd::Pair<dstd::StringView,
+                         decltype(merged.stats.category_counts)*>
+            counted[] = {{"cat", &merged.stats.category_counts},
+                         {"name", &merged.stats.name_counts},
+                         {"pid_tid", &merged.stats.pid_tid_counts}};
+        for (const auto& [path, counts] : counted) {
+            auto added = add_path_counts(snapshot, file, path, *counts);
+            if (!added) return dstd::Unexpected<dstd::Error>(added.error());
+        }
     }
     return dstd::Optional<MergedStatisticsResult>(std::move(merged));
 }

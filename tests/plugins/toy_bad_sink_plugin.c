@@ -4,10 +4,7 @@
  * returns that refusal as it is, so the plugin fails to load with the host's
  * message, which names the sink and the missing callback. */
 
-#include <dftracer/utils/dataframe/c_api.h>
-#include <dftracer/utils/plugins/abi.h>
-#include <stdint.h>
-#include <string.h>
+#include <plugins/c_api_row_format.h>
 
 static dftu_plugin plugin;
 
@@ -40,31 +37,6 @@ static const dftu_sink_vt BAD_SINK_VT = {.struct_size = sizeof(dftu_sink_vt),
                                          .abort = s_abort,
                                          .destroy = s_destroy};
 
-static dftu_status make_slice(dftu_ctx* unused_ctx, void* unused_self,
-                              void** slice) {
-    (void)unused_ctx;
-    (void)unused_self;
-    *slice = NULL;
-    return DFTU_OK;
-}
-static dftu_status on_batch(dftu_ctx* unused_ctx, void* unused_self,
-                            const dftu_dataframe* unused_batch,
-                            const dftu_plugin_host* unused_host) {
-    (void)unused_ctx;
-    (void)unused_self;
-    (void)unused_batch;
-    (void)unused_host;
-    return DFTU_OK;
-}
-static dftu_status merge(dftu_ctx* unused_ctx, void* unused_a, void* unused_b) {
-    (void)unused_ctx;
-    (void)unused_a;
-    (void)unused_b;
-    return DFTU_OK;
-}
-static void destroy_slice(void* unused_self) { (void)unused_self; }
-static void destroy(void* unused_self) { (void)unused_self; }
-
 DFTU_PLUGIN_INFO("toy_bad_sink", "1.0")
 
 DFTU_PLUGIN_EXPORT dftu_status dftracer_plugin(dftu_ctx* ctx,
@@ -84,13 +56,5 @@ DFTU_PLUGIN_EXPORT dftu_status dftracer_plugin(dftu_ctx* ctx,
                                                   &BAD_SINK_VT, NULL);
     if (st < 0) return st;
 
-    memset(&plugin, 0, sizeof(plugin));
-    plugin.struct_size = sizeof(plugin);
-    plugin.make_slice = make_slice;
-    plugin.on_batch = on_batch;
-    plugin.merge = merge;
-    plugin.destroy_slice = destroy_slice;
-    plugin.destroy = destroy;
-    *out = &plugin;
-    return DFTU_OK;
+    return dftu_test_format_plugin(&plugin, out);
 }

@@ -295,17 +295,18 @@ void project_columns(dftracer::utils::dataframe::DataFrame& batch,
     batch.columns = std::move(columns);
 }
 
-dstd::Result<dataframe::DataFrame> apply_agg_post_ops(
-    dataframe::DataFrame batch, const ViewPlan& plan) {
+dstd::Result<dataframe::DataFrame> sort_topk_window(dataframe::DataFrame batch,
+                                                    const ViewPlan& plan,
+                                                    dstd::String sort_name,
+                                                    dstd::String topk_name) {
     if (!plan.sort_col.empty()) {
-        auto sorted =
-            batch.sort_by(dstd::String(plan.sort_col), plan.sort_desc);
+        auto sorted = batch.sort_by(std::move(sort_name), plan.sort_desc);
         if (!sorted) return sorted.error();
         batch = std::move(*sorted);
     }
     if (!plan.topk_col.empty()) {
-        auto top = batch.topk(dstd::String(plan.topk_col), plan.topk_k,
-                              plan.topk_largest);
+        auto top =
+            batch.topk(std::move(topk_name), plan.topk_k, plan.topk_largest);
         if (!top) return top.error();
         batch = std::move(*top);
     }
@@ -316,8 +317,17 @@ dstd::Result<dataframe::DataFrame> apply_agg_post_ops(
                                      : batch.num_rows();
         batch = batch.slice(off, len);
     }
-    project_columns(batch, plan.select);
     return batch;
+}
+
+dstd::Result<dataframe::DataFrame> apply_agg_post_ops(
+    dataframe::DataFrame batch, const ViewPlan& plan) {
+    auto done =
+        sort_topk_window(std::move(batch), plan, dstd::String(plan.sort_col),
+                         dstd::String(plan.topk_col));
+    if (!done) return done.error();
+    project_columns(*done, plan.select);
+    return done;
 }
 
 }  // namespace dftracer::utils::trace::views::detail

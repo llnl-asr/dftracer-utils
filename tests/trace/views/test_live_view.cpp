@@ -61,13 +61,7 @@ dstd::Map<dstd::String, std::uint64_t> leaf_counts(const View& v) {
 dstd::Map<std::int64_t, std::int64_t> bucket_counts(const View& v) {
     const auto df = dftu_utils_test::ok(
         v.time_bucket_min(100).agg({{AggOp::Count, "", "n"}}).collect().get());
-    dstd::Map<std::int64_t, std::int64_t> out;
-    const auto& b = df.columns[df.column_index("time_bucket")];
-    const auto& n = df.columns[df.column_index("n")];
-    for (std::int64_t i = 0; i < n.length(); ++i)
-        out[to_number<long long>(dstd::String(b.string_at(i)))] +=
-            n.values<std::int64_t>()[i];
-    return out;
+    return bucket_counts_of(df);
 }
 
 void put(dstd::CStringView path, dstd::StringView bytes) {

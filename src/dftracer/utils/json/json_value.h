@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_JSON_JSON_VALUE_H
 #define DFTRACER_UTILS_JSON_JSON_VALUE_H
 
+#include <dftracer/utils/dstd/detail/narrow_get.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <simdjson.h>
@@ -29,6 +30,25 @@ class JsonValue {
    private:
     simdjson::dom::element elem_;
     bool valid_ = false;
+
+    dstd::Optional<std::uint64_t> as_u64() const {
+        auto r = elem_.get_uint64();
+        if (!r.error()) return r.value_unsafe();
+        auto ri = elem_.get_int64();
+        if (!ri.error() && ri.value_unsafe() >= 0)
+            return static_cast<std::uint64_t>(ri.value_unsafe());
+        return dstd::nullopt;
+    }
+
+    dstd::Optional<double> as_f64() const {
+        auto r = elem_.get_double();
+        if (!r.error()) return r.value_unsafe();
+        auto ri = elem_.get_int64();
+        if (!ri.error()) return static_cast<double>(ri.value_unsafe());
+        auto ru = elem_.get_uint64();
+        if (!ru.error()) return static_cast<double>(ru.value_unsafe());
+        return dstd::nullopt;
+    }
 
    public:
     JsonValue() : valid_(false) {}
@@ -86,11 +106,7 @@ class JsonValue {
             auto r = elem_.get_string();
             return r.error() ? default_val : r.value_unsafe();
         } else if constexpr (std::is_same_v<T, std::uint64_t>) {
-            auto r = elem_.get_uint64();
-            if (!r.error()) return r.value_unsafe();
-            auto ri = elem_.get_int64();
-            if (!ri.error() && ri.value_unsafe() >= 0)
-                return static_cast<std::uint64_t>(ri.value_unsafe());
+            if (const auto v = as_u64()) return *v;
             return default_val;
         } else if constexpr (std::is_same_v<T, std::int64_t>) {
             auto r = elem_.get_int64();
@@ -103,26 +119,10 @@ class JsonValue {
                 return static_cast<std::int64_t>(ru.value_unsafe());
             return default_val;
         } else if constexpr (std::is_same_v<T, double>) {
-            auto r = elem_.get_double();
-            if (!r.error()) return r.value_unsafe();
-            auto ri = elem_.get_int64();
-            if (!ri.error()) return static_cast<double>(ri.value_unsafe());
-            auto ru = elem_.get_uint64();
-            if (!ru.error()) return static_cast<double>(ru.value_unsafe());
+            if (const auto v = as_f64()) return *v;
             return default_val;
-        } else if constexpr (std::is_same_v<T, float>) {
-            return static_cast<float>(
-                get<double>(static_cast<double>(default_val)));
-        } else if constexpr (std::is_integral_v<T> && std::is_unsigned_v<T>) {
-            return static_cast<T>(
-                get<std::uint64_t>(static_cast<std::uint64_t>(default_val)));
-        } else if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
-            return static_cast<T>(
-                get<std::int64_t>(static_cast<std::int64_t>(default_val)));
         } else {
-            static_assert(!sizeof(T),
-                          "Unsupported type for JsonValue::get<T>(). "
-                          "Supported: string, integral types, double, bool");
+            return dstd::detail::narrow_get<T>(*this, default_val);
         }
     }
 
@@ -140,24 +140,13 @@ class JsonValue {
             return r.error() ? dstd::nullopt
                              : dstd::Optional<T>(r.value_unsafe());
         } else if constexpr (std::is_same_v<T, std::uint64_t>) {
-            auto r = elem_.get_uint64();
-            if (!r.error()) return r.value_unsafe();
-            auto ri = elem_.get_int64();
-            if (!ri.error() && ri.value_unsafe() >= 0)
-                return static_cast<std::uint64_t>(ri.value_unsafe());
-            return dstd::nullopt;
+            return as_u64();
         } else if constexpr (std::is_same_v<T, std::int64_t>) {
             auto r = elem_.get_int64();
             return r.error() ? dstd::nullopt
                              : dstd::Optional<T>(r.value_unsafe());
         } else if constexpr (std::is_same_v<T, double>) {
-            auto r = elem_.get_double();
-            if (!r.error()) return r.value_unsafe();
-            auto ri = elem_.get_int64();
-            if (!ri.error()) return static_cast<double>(ri.value_unsafe());
-            auto ru = elem_.get_uint64();
-            if (!ru.error()) return static_cast<double>(ru.value_unsafe());
-            return dstd::nullopt;
+            return as_f64();
         } else if constexpr (std::is_same_v<T, bool>) {
             auto r = elem_.get_bool();
             return r.error() ? dstd::nullopt

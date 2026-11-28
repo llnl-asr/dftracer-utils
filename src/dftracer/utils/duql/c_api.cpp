@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/c_api_error.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
@@ -9,7 +10,6 @@
 #include <dftracer/utils/duql/query.h>
 
 #include <cstdlib>
-#include <cstring>
 
 struct dftu_duql : dftracer::utils::dstd::HeapObject {
     dftracer::utils::duql::Query q;
@@ -36,6 +36,20 @@ dftu_duql* wrap_string(dftracer::utils::dstd::StringView s) {
     auto q = Query::from_string(s);
     if (!q) return nullptr;
     return new dftu_duql{{}, std::move(*q)};
+}
+
+dftu_duql* join_queries(dftu_duql* a, dftu_duql* b,
+                        dftracer::utils::dstd::StringView op) {
+    if (!a || !b) {
+        dftu_duql_free(a);
+        dftu_duql_free(b);
+        return nullptr;
+    }
+    dftracer::utils::dstd::String s = dftracer::utils::dstd::fmt<"({} {} {})">(
+        a->q.to_string(), op, b->q.to_string());
+    dftu_duql_free(a);
+    dftu_duql_free(b);
+    return wrap_string(s);
 }
 
 dftu_duql* build_in_i64(const char* field, const std::int64_t* values,
@@ -76,11 +90,7 @@ void dftu_duql_free(dftu_duql* q) { delete q; }
 
 char* dftu_duql_to_string(const dftu_duql* q) {
     if (!q) return nullptr;
-    dftracer::utils::dstd::String s = q->q.to_string();
-    char* out = static_cast<char*>(std::malloc(s.size() + 1));
-    if (!out) return nullptr;
-    std::memcpy(out, s.c_str(), s.size() + 1);
-    return out;
+    return dftracer::utils::common::malloc_c_string(q->q.to_string());
 }
 
 void dftu_duql_string_free(char* s) { std::free(s); }
@@ -139,29 +149,11 @@ dftu_duql* dftu_duql_match(const char* field, dftu_duql_match_op match_op,
 }
 
 dftu_duql* dftu_duql_and(dftu_duql* a, dftu_duql* b) {
-    if (!a || !b) {
-        dftu_duql_free(a);
-        dftu_duql_free(b);
-        return nullptr;
-    }
-    dftracer::utils::dstd::String s = dftracer::utils::dstd::fmt<"({} and {})">(
-        a->q.to_string(), b->q.to_string());
-    dftu_duql_free(a);
-    dftu_duql_free(b);
-    return wrap_string(s);
+    return join_queries(a, b, "and");
 }
 
 dftu_duql* dftu_duql_or(dftu_duql* a, dftu_duql* b) {
-    if (!a || !b) {
-        dftu_duql_free(a);
-        dftu_duql_free(b);
-        return nullptr;
-    }
-    dftracer::utils::dstd::String s = dftracer::utils::dstd::fmt<"({} or {})">(
-        a->q.to_string(), b->q.to_string());
-    dftu_duql_free(a);
-    dftu_duql_free(b);
-    return wrap_string(s);
+    return join_queries(a, b, "or");
 }
 
 dftu_duql* dftu_duql_not(dftu_duql* a) {

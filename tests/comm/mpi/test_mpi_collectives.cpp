@@ -39,6 +39,8 @@ namespace {
 
 using Task = coro::CoroTask<dstd::Result<void>>;
 using comm::detail::CallKind;
+using dftu_comm_test::pass_around_ring;
+using dftu_comm_test::PickyCodec;
 
 comm::Communicator start_mpi() {
     auto started = comm::Communicator::start(comm::BackendKind::Mpi);
@@ -52,28 +54,6 @@ comm::Communicator start_mpi() {
                               comm::detail::Hooks::messaging(communicator)));
     return communicator;
 }
-
-/// The string codec, refusing to decode the text "bad".
-struct PickyCodec {
-    std::size_t serialized_size(dstd::StringView value) const noexcept {
-        return comm::StringCodec{}.serialized_size(value);
-    }
-
-    dstd::Result<std::size_t> serialize(dstd::StringView value,
-                                        dstd::Span<std::byte> out) const {
-        return comm::StringCodec{}.serialize(value, out);
-    }
-
-    dstd::Result<dstd::String> deserialize(
-        dstd::Span<const std::byte> bytes) const {
-        auto made = comm::StringCodec{}.deserialize(bytes);
-        if (made && *made == dstd::String("bad")) {
-            return dstd::Unexpected(dstd::Error::from_format<"refused bad">(
-                dstd::Condition::InvalidArgument));
-        }
-        return made;
-    }
-};
 
 std::string text_of(const dstd::Error& error) {
     const dstd::StringView message = error.message();
@@ -119,6 +99,24 @@ bool holds(dstd::Span<const std::byte> bytes, std::size_t size,
     for (const std::byte byte : bytes)
         if (byte != static_cast<std::byte>(value)) return false;
     return true;
+}
+
+/// An all_to_all in which rank `me` sends rank `dest` the block `filled(
+/// size_of(me + dest), me * 4 + dest)`.
+template <typename SizeOf>
+coro::CoroTask<dstd::Result<comm::Gathered>> all_to_all_filled(
+    comm::Group& group, SizeOf size_of) {
+    const std::uint32_t n = group.size();
+    const std::uint32_t me = group.rank();
+    dstd::Vector<dstd::Vector<std::byte>> blocks;
+    for (std::uint32_t dest = 0; dest < n; ++dest)
+        blocks.push_back(filled(size_of(me + dest), me * 4 + dest));
+    dstd::Vector<dstd::Span<const std::byte>> views;
+    for (const auto& block : blocks) views.push_back(view_of(block));
+    auto exchange =
+        group.all_to_all(dstd::Span<const dstd::Span<const std::byte>>(
+            views.data(), views.size()));
+    co_return co_await exchange;
 }
 
 }  // namespace
@@ -369,14 +367,8 @@ TEST_SUITE("CommMpiCollectives") {
             comm::Group group = communicator.world(communicator.rank());
             const std::uint32_t n = group.size();
             const std::uint32_t me = group.rank();
-            dstd::Vector<dstd::Vector<std::byte>> blocks;
-            for (std::uint32_t dest = 0; dest < n; ++dest)
-                blocks.push_back(filled((me + dest) % 3, me * 4 + dest));
-            dstd::Vector<dstd::Span<const std::byte>> views;
-            for (const auto& block : blocks) views.push_back(view_of(block));
-            auto exchanged = co_await group.all_to_all(
-                dstd::Span<const dstd::Span<const std::byte>>(views.data(),
-                                                              views.size()));
+            auto exchanged = co_await all_to_all_filled(
+                group, [](std::uint32_t sum) { return sum % 3; });
             if (!exchanged) co_return std::move(exchanged).error();
             for (std::uint32_t from = 0; from < n; ++from)
                 CHECK(
@@ -598,16 +590,8 @@ TEST_SUITE("CommMpiCollectives") {
         comm::Communicator communicator = start_mpi();
         if (communicator.size() < 2) return;
         run_one([&]() -> Task {
-            comm::Group group = communicator.world(communicator.rank());
-            const std::uint32_t n = group.size();
-            const std::uint32_t me = group.rank();
-            auto channel = group.channel<std::uint64_t>("ring");
-            auto sent = co_await channel.send((me + 1) % n, 100 + me);
-            if (!sent) co_return sent;
-            auto message = co_await channel.recv_from((me + n - 1) % n);
-            if (!message) co_return std::move(message).error();
-            CHECK(message->value() == 100 + (me + n - 1) % n);
-            co_return {};
+            co_return co_await pass_around_ring(
+                communicator.world(communicator.rank()));
         });
     }
 
@@ -933,14 +917,8 @@ TEST_SUITE("CommMpiCollectives") {
                 if (!mine) co_return std::move(mine).error();
                 CHECK(holds(mine->view, me * 11 + 1, me + 20));
             }
-            dstd::Vector<dstd::Vector<std::byte>> blocks;
-            for (std::uint32_t dest = 0; dest < n; ++dest)
-                blocks.push_back(filled((me + dest) * 9, me * 4 + dest));
-            dstd::Vector<dstd::Span<const std::byte>> views;
-            for (const auto& piece : blocks) views.push_back(view_of(piece));
-            auto exchanged = co_await group.all_to_all(
-                dstd::Span<const dstd::Span<const std::byte>>(views.data(),
-                                                              views.size()));
+            auto exchanged = co_await all_to_all_filled(
+                group, [](std::uint32_t sum) { return sum * 9; });
             if (!exchanged) co_return std::move(exchanged).error();
             for (std::uint32_t from = 0; from < n; ++from)
                 CHECK(

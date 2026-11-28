@@ -188,8 +188,8 @@ class SpawnFuture {
         // spawn may resume the frame on another thread at any moment.
         state_->waiter_executor = executor_;
         if (executor_) {
-            state_->waiter_park =
-                executor_->park(this, &SpawnFuture::cancel_thunk);
+            state_->waiter_park = executor_->park(
+                this, &detail::cancel_parked_thunk<SpawnFuture>);
         }
         auto addr = reinterpret_cast<std::uintptr_t>(awaiting.address());
         auto expected = SharedState<T>::EMPTY;
@@ -209,10 +209,6 @@ class SpawnFuture {
             return detail::stop_task(executor_, nullptr, state_->waiter_owner);
         }
         return false;
-    }
-
-    static void cancel_thunk(void* self) noexcept {
-        static_cast<SpawnFuture*>(self)->cancel_parked();
     }
 
     void cancel_parked() noexcept {

@@ -65,6 +65,47 @@ struct ExpectedAccess {
     static bool holds_value(const R& result) noexcept {
         return result.has_;
     }
+
+    template <class R>
+    static void mark_checked(const R& result) noexcept {
+        if (!result.checked_.load(std::memory_order_relaxed))
+            result.checked_.store(true, std::memory_order_relaxed);
+    }
+
+    /// The body of `match`: @p self is the result as the caller holds it, and
+    /// the handler of the side it is on gets the value or the error.
+    template <class Self, class OnValue, class OnError>
+    static decltype(auto) match(Self&& self, OnValue&& on_value,
+                                OnError&& on_error) {
+        using ErrorRef = decltype((std::forward<Self>(self).storage_.error));
+        static_assert(std::is_invocable_v<OnError, ErrorRef>,
+                      "match needs a handler for the error");
+        if constexpr (std::is_void_v<
+                          typename std::remove_cvref_t<Self>::value_type>) {
+            static_assert(std::is_invocable_v<OnValue>,
+                          "match needs a handler for success");
+            static_assert(
+                std::is_same_v<std::invoke_result_t<OnValue>,
+                               std::invoke_result_t<OnError, ErrorRef>>,
+                "both match handlers must return the same type");
+            if (self.has_value()) return std::forward<OnValue>(on_value)();
+        } else {
+            using ValueRef =
+                decltype((std::forward<Self>(self).storage_.value));
+            static_assert(std::is_invocable_v<OnValue, ValueRef>,
+                          "match needs a handler for the value");
+            static_assert(
+                std::is_same_v<std::invoke_result_t<OnValue, ValueRef>,
+                               std::invoke_result_t<OnError, ErrorRef>>,
+                "both match handlers must return the same type");
+            if (self.has_value()) {
+                return std::forward<OnValue>(on_value)(
+                    std::forward<Self>(self).storage_.value);
+            }
+        }
+        return std::forward<OnError>(on_error)(
+            std::forward<Self>(self).storage_.error);
+    }
 };
 
 }  // namespace detail
@@ -195,7 +236,7 @@ class [[nodiscard]] Expected {
     ~Expected() { release(); }
 
     bool has_value() const noexcept {
-        mark_checked();
+        detail::ExpectedAccess::mark_checked(*this);
         return has_;
     }
     /// Absent for a bool value, where `if (result)` would read as the value
@@ -208,7 +249,9 @@ class [[nodiscard]] Expected {
 
     /// Marks the result as handled with nothing to do, for a caller that may
     /// drop an error. Say why at the call.
-    void discard() const noexcept { mark_checked(); }
+    void discard() const noexcept {
+        detail::ExpectedAccess::mark_checked(*this);
+    }
 
     T& operator*() & noexcept {
         check_value_access();
@@ -272,18 +315,21 @@ class [[nodiscard]] Expected {
     /// required and must return the same type.
     template <class OnValue, class OnError>
     decltype(auto) match(OnValue&& on_value, OnError&& on_error) & {
-        return match_impl(*this, std::forward<OnValue>(on_value),
-                          std::forward<OnError>(on_error));
+        return detail::ExpectedAccess::match(*this,
+                                             std::forward<OnValue>(on_value),
+                                             std::forward<OnError>(on_error));
     }
     template <class OnValue, class OnError>
     decltype(auto) match(OnValue&& on_value, OnError&& on_error) const& {
-        return match_impl(*this, std::forward<OnValue>(on_value),
-                          std::forward<OnError>(on_error));
+        return detail::ExpectedAccess::match(*this,
+                                             std::forward<OnValue>(on_value),
+                                             std::forward<OnError>(on_error));
     }
     template <class OnValue, class OnError>
     decltype(auto) match(OnValue&& on_value, OnError&& on_error) && {
-        return match_impl(std::move(*this), std::forward<OnValue>(on_value),
-                          std::forward<OnError>(on_error));
+        return detail::ExpectedAccess::match(std::move(*this),
+                                             std::forward<OnValue>(on_value),
+                                             std::forward<OnError>(on_error));
     }
 
     /// The result of `fn(value)` as an Expected with the same error.
@@ -319,31 +365,6 @@ class [[nodiscard]] Expected {
    private:
     friend struct detail::ExpectedAccess;
 
-    void mark_checked() const noexcept {
-        if (!checked_.load(std::memory_order_relaxed))
-            checked_.store(true, std::memory_order_relaxed);
-    }
-
-    template <class Self, class OnValue, class OnError>
-    static decltype(auto) match_impl(Self&& self, OnValue&& on_value,
-                                     OnError&& on_error) {
-        using ValueRef = decltype((std::forward<Self>(self).storage_.value));
-        using ErrorRef = decltype((std::forward<Self>(self).storage_.error));
-        static_assert(std::is_invocable_v<OnValue, ValueRef>,
-                      "match needs a handler for the value");
-        static_assert(std::is_invocable_v<OnError, ErrorRef>,
-                      "match needs a handler for the error");
-        static_assert(std::is_same_v<std::invoke_result_t<OnValue, ValueRef>,
-                                     std::invoke_result_t<OnError, ErrorRef>>,
-                      "both match handlers must return the same type");
-        if (self.has_value()) {
-            return std::forward<OnValue>(on_value)(
-                std::forward<Self>(self).storage_.value);
-        }
-        return std::forward<OnError>(on_error)(
-            std::forward<Self>(self).storage_.error);
-    }
-
     void check_value_access() const noexcept {
 #ifdef DFTRACER_UTILS_EXPECTED_CHECKS
         if (!has_)
@@ -353,14 +374,14 @@ class [[nodiscard]] Expected {
     }
 
     void require_value() const noexcept {
-        mark_checked();
+        detail::ExpectedAccess::mark_checked(*this);
         if (!has_)
             detail::expected_fatal("value() on an error result",
                                    storage_.error);
     }
 
     void require_error() const noexcept {
-        mark_checked();
+        detail::ExpectedAccess::mark_checked(*this);
         if (has_) fatal("error() on a result that holds a value");
     }
 
@@ -461,14 +482,16 @@ class [[nodiscard]] Expected<void, E> {
     ~Expected() { release(); }
 
     bool has_value() const noexcept {
-        mark_checked();
+        detail::ExpectedAccess::mark_checked(*this);
         return has_;
     }
     explicit operator bool() const noexcept { return has_value(); }
 
     /// Marks the result as handled with nothing to do, for a caller that may
     /// drop an error. Say why at the call.
-    void discard() const noexcept { mark_checked(); }
+    void discard() const noexcept {
+        detail::ExpectedAccess::mark_checked(*this);
+    }
 
     void operator*() const noexcept {
 #ifdef DFTRACER_UTILS_EXPECTED_CHECKS
@@ -478,7 +501,7 @@ class [[nodiscard]] Expected<void, E> {
 #endif
     }
     void value() const noexcept {
-        mark_checked();
+        detail::ExpectedAccess::mark_checked(*this);
         if (!has_)
             detail::expected_fatal("value() on an error result",
                                    storage_.error);
@@ -497,20 +520,25 @@ class [[nodiscard]] Expected<void, E> {
         return std::move(storage_.error);
     }
 
+    /// Calls `on_value` with the value or `on_error` with the error. Both are
+    /// required and must return the same type.
     template <class OnValue, class OnError>
     decltype(auto) match(OnValue&& on_value, OnError&& on_error) & {
-        return match_impl(*this, std::forward<OnValue>(on_value),
-                          std::forward<OnError>(on_error));
+        return detail::ExpectedAccess::match(*this,
+                                             std::forward<OnValue>(on_value),
+                                             std::forward<OnError>(on_error));
     }
     template <class OnValue, class OnError>
     decltype(auto) match(OnValue&& on_value, OnError&& on_error) const& {
-        return match_impl(*this, std::forward<OnValue>(on_value),
-                          std::forward<OnError>(on_error));
+        return detail::ExpectedAccess::match(*this,
+                                             std::forward<OnValue>(on_value),
+                                             std::forward<OnError>(on_error));
     }
     template <class OnValue, class OnError>
     decltype(auto) match(OnValue&& on_value, OnError&& on_error) && {
-        return match_impl(std::move(*this), std::forward<OnValue>(on_value),
-                          std::forward<OnError>(on_error));
+        return detail::ExpectedAccess::match(std::move(*this),
+                                             std::forward<OnValue>(on_value),
+                                             std::forward<OnError>(on_error));
     }
 
     template <class F>
@@ -541,29 +569,8 @@ class [[nodiscard]] Expected<void, E> {
    private:
     friend struct detail::ExpectedAccess;
 
-    void mark_checked() const noexcept {
-        if (!checked_.load(std::memory_order_relaxed))
-            checked_.store(true, std::memory_order_relaxed);
-    }
-
-    template <class Self, class OnValue, class OnError>
-    static decltype(auto) match_impl(Self&& self, OnValue&& on_value,
-                                     OnError&& on_error) {
-        using ErrorRef = decltype((std::forward<Self>(self).storage_.error));
-        static_assert(std::is_invocable_v<OnValue>,
-                      "match needs a handler for success");
-        static_assert(std::is_invocable_v<OnError, ErrorRef>,
-                      "match needs a handler for the error");
-        static_assert(std::is_same_v<std::invoke_result_t<OnValue>,
-                                     std::invoke_result_t<OnError, ErrorRef>>,
-                      "both match handlers must return the same type");
-        if (self.has_value()) return std::forward<OnValue>(on_value)();
-        return std::forward<OnError>(on_error)(
-            std::forward<Self>(self).storage_.error);
-    }
-
     void require_error() const noexcept {
-        mark_checked();
+        detail::ExpectedAccess::mark_checked(*this);
         if (has_) fatal("error() on a result that holds no error");
     }
 

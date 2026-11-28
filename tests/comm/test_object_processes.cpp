@@ -28,6 +28,7 @@ using namespace dftracer::utils;
 namespace {
 
 using dftu_comm_test::all_ok;
+using dftu_comm_test::PickyCodec;
 using dftu_comm_test::run_ranks;
 using dftu_comm_test::start_processes;
 
@@ -63,30 +64,6 @@ struct CountingCodec {
 
 static_assert(comm::Codec<CountingCodec, dstd::String>);
 
-/// The string codec, refusing to deserialize the text "bad".
-struct PickyCodec {
-    std::size_t serialized_size(dstd::StringView value) const noexcept {
-        return comm::StringCodec{}.serialized_size(value);
-    }
-
-    dstd::Result<std::size_t> serialize(dstd::StringView value,
-                                        dstd::Span<std::byte> out) const {
-        return comm::StringCodec{}.serialize(value, out);
-    }
-
-    dstd::Result<dstd::String> deserialize(
-        dstd::Span<const std::byte> bytes) const {
-        auto made = comm::StringCodec{}.deserialize(bytes);
-        if (made && *made == dstd::String("bad")) {
-            return dstd::Unexpected(dstd::Error::from_format<"refused bad">(
-                dstd::Condition::InvalidArgument));
-        }
-        return made;
-    }
-};
-
-static_assert(comm::Codec<PickyCodec, dstd::String>);
-
 dstd::String word_of(std::uint32_t rank) {
     return dstd::String(("w" + dstd::to_string(rank)).c_str());
 }
@@ -106,6 +83,62 @@ comm::Communicator start_mixed(Runtime& rt, dstd::Vector<std::uint32_t> map) {
 dstd::Vector<std::uint32_t> processes(
     std::initializer_list<std::uint32_t> list) {
     return dstd::Vector<std::uint32_t>(list.begin(), list.end());
+}
+
+void check_codec_calls(int serialized, int deserialized) {
+    CHECK(CountingCodec::serialized.load() == serialized);
+    CHECK(CountingCodec::deserialized.load() == deserialized);
+}
+
+/// Checks that every rank holds one value from each of four ranks, the value
+/// of rank `from` at rank `rank` being @p expected(from, rank).
+template <class Expected>
+void check_pieces(dstd::Span<const dstd::Vector<Word>> got, Expected expected) {
+    for (std::uint32_t rank = 0; rank < 4; ++rank) {
+        REQUIRE(got[rank].size() == 4);
+        for (std::uint32_t from = 0; from < 4; ++from)
+            CHECK(*got[rank][from] == expected(from, rank));
+    }
+}
+
+/// A communicator over the processes of a map, on a runtime of its own.
+struct Mixed {
+    explicit Mixed(dstd::Vector<std::uint32_t> map)
+        : communicator(start_mixed(rt, std::move(map))) {}
+
+    /// Makes the collective @p call on every rank and checks that each ends
+    /// well, storing what each gets in @p out.
+    template <class T, class Call>
+    void collect(dstd::Vector<T>& out, Call call) {
+        auto errors = dftu_comm_test::run_world(
+            rt, communicator,
+            [&](comm::Group group, std::uint32_t rank) -> Task {
+                auto op = call(group, rank);
+                auto got = co_await op;
+                if (!got) co_return std::move(got).error();
+                out[rank] = *got;
+                co_return {};
+            });
+        CHECK(all_ok(errors));
+    }
+
+    Runtime rt{4};
+    comm::Communicator communicator;
+};
+
+/// A gather to @p root over two processes, checked at the root.
+dstd::Vector<dstd::Vector<Word>> gather_to(std::uint32_t root) {
+    CountingCodec::reset();
+    Mixed mixed(processes({0, 0, 1, 1}));
+    dstd::Vector<dstd::Vector<Word>> got(4);
+    mixed.collect(got, [root](comm::Group& group, std::uint32_t rank) {
+        return group.gather_object(root, word_of(rank), CountingCodec{});
+    });
+    check_codec_calls(2, 4);
+    REQUIRE(got[root].size() == 4);
+    for (std::uint32_t from = 0; from < 4; ++from)
+        CHECK(*got[root][from] == word_of(from));
+    return got;
 }
 
 }  // namespace
@@ -132,8 +165,7 @@ TEST_SUITE("CommObjectProcesses") {
             co_return {};
         });
         CHECK(all_ok(errors));
-        CHECK(CountingCodec::serialized.load() == 0);
-        CHECK(CountingCodec::deserialized.load() == 0);
+        check_codec_calls(0, 0);
         for (std::uint32_t rank = 0; rank < 4; ++rank) {
             CHECK(*cast[rank] == word_of(1));
             CHECK(cast[rank].get() == cast[0].get());
@@ -146,22 +178,13 @@ TEST_SUITE("CommObjectProcesses") {
         for (const std::uint32_t root : {0u, 1u, 2u, 3u}) {
             CAPTURE(root);
             CountingCodec::reset();
-            Runtime rt(4);
-            comm::Communicator communicator =
-                start_mixed(rt, processes({0, 0, 1, 1}));
+            Mixed mixed(processes({0, 0, 1, 1}));
             dstd::Vector<Word> cast(4);
-            auto errors = run_ranks(rt, 4, [&](std::uint32_t rank) -> Task {
-                comm::Group group = communicator.world(rank);
-                auto got_op = group.broadcast_object(root, word_of(rank),
-                                                     CountingCodec{});
-                auto got = co_await got_op;
-                if (!got) co_return std::move(got).error();
-                cast[rank] = *got;
-                co_return {};
+            mixed.collect(cast, [&](comm::Group& group, std::uint32_t rank) {
+                return group.broadcast_object(root, word_of(rank),
+                                              CountingCodec{});
             });
-            CHECK(all_ok(errors));
-            CHECK(CountingCodec::serialized.load() == 1);
-            CHECK(CountingCodec::deserialized.load() == 2);
+            check_codec_calls(1, 2);
             for (std::uint32_t rank = 0; rank < 4; ++rank)
                 CHECK(*cast[rank] == word_of(root));
             CHECK(cast[0].get() == cast[1].get());
@@ -172,22 +195,12 @@ TEST_SUITE("CommObjectProcesses") {
 
     TEST_CASE("a broadcast over three processes decodes once in each other") {
         CountingCodec::reset();
-        Runtime rt(4);
-        comm::Communicator communicator =
-            start_mixed(rt, processes({0, 1, 1, 2, 2}));
+        Mixed mixed(processes({0, 1, 1, 2, 2}));
         dstd::Vector<Word> cast(5);
-        auto errors = run_ranks(rt, 5, [&](std::uint32_t rank) -> Task {
-            comm::Group group = communicator.world(rank);
-            auto got_op =
-                group.broadcast_object(1, word_of(rank), CountingCodec{});
-            auto got = co_await got_op;
-            if (!got) co_return std::move(got).error();
-            cast[rank] = *got;
-            co_return {};
+        mixed.collect(cast, [](comm::Group& group, std::uint32_t rank) {
+            return group.broadcast_object(1, word_of(rank), CountingCodec{});
         });
-        CHECK(all_ok(errors));
-        CHECK(CountingCodec::serialized.load() == 1);
-        CHECK(CountingCodec::deserialized.load() == 3);
+        check_codec_calls(1, 3);
         for (std::uint32_t rank = 0; rank < 5; ++rank)
             CHECK(*cast[rank] == word_of(1));
         CHECK(cast[1].get() == cast[2].get());
@@ -198,75 +211,25 @@ TEST_SUITE("CommObjectProcesses") {
     }
 
     TEST_CASE("a gather serializes only the values of other processes") {
-        CountingCodec::reset();
-        Runtime rt(4);
-        comm::Communicator communicator =
-            start_mixed(rt, processes({0, 0, 1, 1}));
-        dstd::Vector<dstd::Vector<Word>> got(4);
-        auto errors = run_ranks(rt, 4, [&](std::uint32_t rank) -> Task {
-            comm::Group group = communicator.world(rank);
-            auto got_op =
-                group.gather_object(0, word_of(rank), CountingCodec{});
-            auto made = co_await got_op;
-            if (!made) co_return std::move(made).error();
-            got[rank] = *made;
-            co_return {};
-        });
-        CHECK(all_ok(errors));
-        CHECK(CountingCodec::serialized.load() == 2);
-        CHECK(CountingCodec::deserialized.load() == 4);
-        REQUIRE(got[0].size() == 4);
-        for (std::uint32_t from = 0; from < 4; ++from)
-            CHECK(*got[0][from] == word_of(from));
+        const auto got = gather_to(0);
         for (std::uint32_t rank = 1; rank < 4; ++rank) CHECK(got[rank].empty());
     }
 
     TEST_CASE("a gather at the root of the other side serializes the same") {
-        CountingCodec::reset();
-        Runtime rt(4);
-        comm::Communicator communicator =
-            start_mixed(rt, processes({0, 0, 1, 1}));
-        dstd::Vector<dstd::Vector<Word>> got(4);
-        auto errors = run_ranks(rt, 4, [&](std::uint32_t rank) -> Task {
-            comm::Group group = communicator.world(rank);
-            auto got_op =
-                group.gather_object(3, word_of(rank), CountingCodec{});
-            auto made = co_await got_op;
-            if (!made) co_return std::move(made).error();
-            got[rank] = *made;
-            co_return {};
-        });
-        CHECK(all_ok(errors));
-        CHECK(CountingCodec::serialized.load() == 2);
-        CHECK(CountingCodec::deserialized.load() == 4);
-        REQUIRE(got[3].size() == 4);
-        for (std::uint32_t from = 0; from < 4; ++from)
-            CHECK(*got[3][from] == word_of(from));
+        gather_to(3);
     }
 
     TEST_CASE("an all_gather decodes each value once per other process") {
         CountingCodec::reset();
-        Runtime rt(4);
-        comm::Communicator communicator =
-            start_mixed(rt, processes({0, 0, 1, 1}));
+        Mixed mixed(processes({0, 0, 1, 1}));
         dstd::Vector<dstd::Vector<Word>> everyone(4);
-        auto errors = run_ranks(rt, 4, [&](std::uint32_t rank) -> Task {
-            comm::Group group = communicator.world(rank);
-            auto got_op =
-                group.all_gather_object(word_of(rank), CountingCodec{});
-            auto got = co_await got_op;
-            if (!got) co_return std::move(got).error();
-            everyone[rank] = *got;
-            co_return {};
+        mixed.collect(everyone, [](comm::Group& group, std::uint32_t rank) {
+            return group.all_gather_object(word_of(rank), CountingCodec{});
         });
-        CHECK(all_ok(errors));
-        CHECK(CountingCodec::serialized.load() == 4);
-        CHECK(CountingCodec::deserialized.load() == 8);
-        for (std::uint32_t rank = 0; rank < 4; ++rank) {
-            REQUIRE(everyone[rank].size() == 4);
-            for (std::uint32_t from = 0; from < 4; ++from)
-                CHECK(*everyone[rank][from] == word_of(from));
-        }
+        check_codec_calls(4, 8);
+        check_pieces(everyone, [](std::uint32_t from, std::uint32_t) {
+            return word_of(from);
+        });
         for (std::uint32_t from = 0; from < 4; ++from) {
             CHECK(everyone[0][from].get() == everyone[1][from].get());
             CHECK(everyone[2][from].get() == everyone[3][from].get());
@@ -277,30 +240,16 @@ TEST_SUITE("CommObjectProcesses") {
 
     TEST_CASE("an all_to_all serializes only the pieces for other processes") {
         CountingCodec::reset();
-        Runtime rt(4);
-        comm::Communicator communicator =
-            start_mixed(rt, processes({0, 0, 1, 1}));
+        Mixed mixed(processes({0, 0, 1, 1}));
         dstd::Vector<dstd::Vector<Word>> swapped(4);
-        auto errors = run_ranks(rt, 4, [&](std::uint32_t rank) -> Task {
-            comm::Group group = communicator.world(rank);
+        mixed.collect(swapped, [](comm::Group& group, std::uint32_t rank) {
             dstd::Vector<dstd::String> sends;
             for (std::uint32_t dest = 0; dest < 4; ++dest)
                 sends.push_back(piece_of(rank, dest));
-            auto got_op =
-                group.all_to_all_object(std::move(sends), CountingCodec{});
-            auto got = co_await got_op;
-            if (!got) co_return std::move(got).error();
-            swapped[rank] = *got;
-            co_return {};
+            return group.all_to_all_object(std::move(sends), CountingCodec{});
         });
-        CHECK(all_ok(errors));
-        CHECK(CountingCodec::serialized.load() == 8);
-        CHECK(CountingCodec::deserialized.load() == 16);
-        for (std::uint32_t rank = 0; rank < 4; ++rank) {
-            REQUIRE(swapped[rank].size() == 4);
-            for (std::uint32_t from = 0; from < 4; ++from)
-                CHECK(*swapped[rank][from] == piece_of(from, rank));
-        }
+        check_codec_calls(8, 16);
+        check_pieces(swapped, piece_of);
     }
 
     TEST_CASE("a group with no other process in it never serializes") {
@@ -320,8 +269,7 @@ TEST_SUITE("CommObjectProcesses") {
             co_return {};
         });
         CHECK(all_ok(errors));
-        CHECK(CountingCodec::serialized.load() == 0);
-        CHECK(CountingCodec::deserialized.load() == 0);
+        check_codec_calls(0, 0);
     }
 
     TEST_CASE(

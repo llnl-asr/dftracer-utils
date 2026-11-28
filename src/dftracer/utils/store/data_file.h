@@ -205,6 +205,10 @@ class DataFileWriter {
     dstd::Expected<void, dstd::Error> write_record(RecordKind kind,
                                                    const RecordItems& items);
     void latch(const dstd::Error& error);
+    /// pwrite_all at `offset`, latching the writer when the write fails.
+    dstd::Expected<void, dstd::Error> pwrite_latched(const std::uint8_t* data,
+                                                     std::size_t size,
+                                                     std::uint64_t offset);
     bool latched() const noexcept {
         return latched_.load(std::memory_order_acquire);
     }

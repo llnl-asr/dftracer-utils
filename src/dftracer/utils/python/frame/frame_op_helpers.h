@@ -4,16 +4,46 @@
 
 #include <Python.h>
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/frame_native.h>
 #include <dftracer/utils/dstd/deque.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/seq_helpers.h>
+#include <dftracer/utils/python/core/str_helpers.h>
 
 #include <cstdint>
 #include <cstring>
 
 namespace dftracer::utils::python::frame {
+
+/// The native bytes of @p frame as a bytes object, or a TypeError.
+inline PyObject* frame_bytes(const dataframe::DataFrame& frame) {
+    const auto bytes = core::without_gil(
+        frame.num_rows(), [&] { return dataframe::frame_to_native(frame); });
+    if (!bytes) {
+        PyErr_SetString(PyExc_TypeError, bytes.error().c_str());
+        return nullptr;
+    }
+    return PyBytes_FromStringAndSize(bytes->data(),
+                                     static_cast<Py_ssize_t>(bytes->size()));
+}
+
+/// Reads the bytes-like @p obj as a native frame into @p out, which stays
+/// empty when they are not one. False with a Python error set when @p obj has
+/// no buffer.
+inline bool frame_from_buffer(
+    PyObject* obj, dftracer::utils::dstd::Optional<dataframe::DataFrame>& out) {
+    Py_buffer view;
+    if (PyObject_GetBuffer(obj, &view, PyBUF_SIMPLE) < 0) return false;
+    out = dataframe::frame_from_native(
+        dftracer::utils::dstd::StringView(static_cast<const char*>(view.buf),
+                                          static_cast<std::size_t>(view.len)));
+    PyBuffer_Release(&view);
+    return true;
+}
 
 /// The window specs of one window() call in their C ABI shape, with the
 /// column names they point at owned here (a deque keeps them stable).
@@ -48,11 +78,7 @@ inline bool descending_from_obj(
 }
 
 inline bool window_func_from_str(const char* name, dftu_window_func* out) {
-    struct Entry {
-        const char* name;
-        dftu_window_func func;
-    };
-    static const Entry table[] = {
+    static const NamedValue<dftu_window_func> TABLE[] = {
         {"row_number", DFTU_WINDOW_ROW_NUMBER},
         {"rank", DFTU_WINDOW_RANK},
         {"dense_rank", DFTU_WINDOW_DENSE_RANK},
@@ -83,11 +109,7 @@ inline bool window_func_from_str(const char* name, dftu_window_func* out) {
         {"nth_value", DFTU_WINDOW_NTH_VALUE},
         {"fill_forward", DFTU_WINDOW_FILL_FORWARD},
         {"running_prod", DFTU_WINDOW_RUNNING_PROD}};
-    for (const auto& e : table)
-        if (std::strcmp(e.name, name) == 0) {
-            *out = e.func;
-            return true;
-        }
+    if (find_named(TABLE, name, out)) return true;
     PyErr_Format(PyExc_ValueError, "window: unknown function '%s'", name);
     return false;
 }
@@ -178,41 +200,28 @@ inline bool parse_window_specs(PyObject* seq, WindowSpecs& out) {
 }
 
 inline bool gap_fill_mode_from_str(const char* mode, dftu_gap_fill_mode* out) {
-    if (std::strcmp(mode, "none") == 0)
-        *out = DFTU_GAP_FILL_NONE;
-    else if (std::strcmp(mode, "locf") == 0)
-        *out = DFTU_GAP_FILL_LOCF;
-    else if (std::strcmp(mode, "linear") == 0)
-        *out = DFTU_GAP_FILL_LINEAR;
-    else {
-        PyErr_Format(PyExc_ValueError, "gap_fill: unknown mode '%s'", mode);
-        return false;
-    }
-    return true;
+    static const NamedValue<dftu_gap_fill_mode> TABLE[] = {
+        {"none", DFTU_GAP_FILL_NONE},
+        {"locf", DFTU_GAP_FILL_LOCF},
+        {"linear", DFTU_GAP_FILL_LINEAR}};
+    if (find_named(TABLE, mode, out)) return true;
+    PyErr_Format(PyExc_ValueError, "gap_fill: unknown mode '%s'", mode);
+    return false;
 }
 
 inline bool asof_direction_from_str(const char* direction,
                                     dftu_asof_direction* out) {
-    if (std::strcmp(direction, "backward") == 0)
-        *out = DFTU_ASOF_BACKWARD;
-    else if (std::strcmp(direction, "forward") == 0)
-        *out = DFTU_ASOF_FORWARD;
-    else if (std::strcmp(direction, "nearest") == 0)
-        *out = DFTU_ASOF_NEAREST;
-    else {
-        PyErr_Format(PyExc_ValueError, "asof: unknown direction '%s'",
-                     direction);
-        return false;
-    }
-    return true;
+    static const NamedValue<dftu_asof_direction> TABLE[] = {
+        {"backward", DFTU_ASOF_BACKWARD},
+        {"forward", DFTU_ASOF_FORWARD},
+        {"nearest", DFTU_ASOF_NEAREST}};
+    if (find_named(TABLE, direction, out)) return true;
+    PyErr_Format(PyExc_ValueError, "asof: unknown direction '%s'", direction);
+    return false;
 }
 
 inline bool groupwise_op_from_str(const char* name, dftu_groupwise_op* out) {
-    struct Entry {
-        const char* name;
-        dftu_groupwise_op op;
-    };
-    static const Entry table[] = {
+    static const NamedValue<dftu_groupwise_op> TABLE[] = {
         {"cumsum", DFTU_GROUPWISE_CUMSUM},
         {"cummax", DFTU_GROUPWISE_CUMMAX},
         {"cummin", DFTU_GROUPWISE_CUMMIN},
@@ -233,35 +242,21 @@ inline bool groupwise_op_from_str(const char* name, dftu_groupwise_op* out) {
         {"rolling_max", DFTU_GROUPWISE_ROLLING_MAX},
         {"cumprod", DFTU_GROUPWISE_CUMPROD},
     };
-    for (const Entry& e : table)
-        if (std::strcmp(name, e.name) == 0) {
-            *out = e.op;
-            return true;
-        }
+    if (find_named(TABLE, name, out)) return true;
     PyErr_Format(PyExc_ValueError, "group_by: unknown transform '%s'", name);
     return false;
 }
 
 // The pandas rank methods; `first` is the engine's ordinal rank.
 inline bool rank_method_from_str(const char* name, dftu_rank_method* out) {
-    if (std::strcmp(name, "average") == 0)
-        *out = DFTU_RANK_AVERAGE;
-    else if (std::strcmp(name, "min") == 0)
-        *out = DFTU_RANK_MIN;
-    else if (std::strcmp(name, "dense") == 0)
-        *out = DFTU_RANK_DENSE;
-    else if (std::strcmp(name, "first") == 0 ||
-             std::strcmp(name, "ordinal") == 0)
-        *out = DFTU_RANK_ORDINAL;
-    else if (std::strcmp(name, "max") == 0)
-        *out = DFTU_RANK_MAX;
-    else {
-        PyErr_SetString(
-            PyExc_ValueError,
-            "rank: method must be average, min, max, dense or first");
-        return false;
-    }
-    return true;
+    static const NamedValue<dftu_rank_method> TABLE[] = {
+        {"average", DFTU_RANK_AVERAGE}, {"min", DFTU_RANK_MIN},
+        {"dense", DFTU_RANK_DENSE},     {"first", DFTU_RANK_ORDINAL},
+        {"ordinal", DFTU_RANK_ORDINAL}, {"max", DFTU_RANK_MAX}};
+    if (find_named(TABLE, name, out)) return true;
+    PyErr_SetString(PyExc_ValueError,
+                    "rank: method must be average, min, max, dense or first");
+    return false;
 }
 
 // group_transform(keys, kind, n=0, method="average", ascending=True): the

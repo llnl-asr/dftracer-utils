@@ -25,6 +25,9 @@
 #include <dftracer/utils/trace/index/tables.h>
 #include <dlfcn.h>
 #include <doctest/doctest.h>
+#include <plugins/lazy_queries.h>
+#include <plugins/plugin_load.h>
+#include <plugins/scratch_dirs.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <task_result.h>
@@ -54,6 +57,10 @@ using trace::index::IndexerOptions;
 #endif
 
 namespace {
+
+using plugin_test::cmp_i64;
+using plugin_test::int64_values;
+using plugin_test::require_load_all;
 
 constexpr std::int64_t CHUNK_ROWS = 4;
 
@@ -89,27 +96,8 @@ std::int64_t opened_files(dstd::CStringView plugin) {
                                              "chunked_format_open_count")();
 }
 
-dstd::Optional<plugins::host::Plugins> load(
-    std::initializer_list<const char*> paths) {
-    plugins::host::Plugins::Builder builder;
-    for (const char* path : paths) builder.add(dstd::String(path));
-    auto built = builder.build();
-    REQUIRE(built.has_value());
-    return std::move(built).value();
-}
-
-struct Scratch {
-    dstd::Path root = dftu_utils_test::make_unique_test_path("format_index");
-    dstd::String data;
-    dstd::String index;
-
-    Scratch() {
-        data = dstd::String((root / "data").str());
-        index = dstd::String((root / "index").str());
-        REQUIRE(dstd::fs::create_directories(dstd::PathView(data)).has_value());
-        REQUIRE(
-            dstd::fs::create_directories(dstd::PathView(index)).has_value());
-    }
+struct Scratch : plugin_test::Scratch {
+    Scratch() : plugin_test::Scratch("format_index") {}
 };
 
 // `rows` rows from id `first`, as the rows format reads them: a magic line,
@@ -161,20 +149,7 @@ DataFrame run(const LazyFrame& lf) {
 }
 
 dstd::Vector<std::int64_t> ids_of(const DataFrame& df) {
-    if (df.num_rows() == 0) return {};
-    Series column = df.column("id");
-    REQUIRE(column.valid());
-    if (!column.is_flat()) column = column.materialize();
-    const std::int64_t* data = column.data<std::int64_t>();
-    return data ? dstd::Vector<std::int64_t>(data, data + column.length())
-                : dstd::Vector<std::int64_t>{};
-}
-
-Expr cmp_i64(CmpOp op, std::int32_t column, std::int64_t value) {
-    dftu_scalar s;
-    s.kind = DFTU_SCALAR_TAG_I64;
-    s.value.i = value;
-    return expr_cmp(op, col(column), s);
+    return int64_values(df, "id");
 }
 
 dstd::String show(dstd::Span<const std::int64_t> v) {
@@ -203,23 +178,29 @@ const trace::index::ExtensionEntry* entry_named(
     return nullptr;
 }
 
+// Builds `count` files that all start out needing work, and checks each is
+// ready after the build.
+trace::index::IndexStatus build_all(Indexer& ix, std::size_t count) {
+    const auto before = dftu_utils_test::ok(ix.status());
+    CHECK(before.total == count);
+    CHECK(before.needs_work.size() == count);
+    auto built = dftu_utils_test::ok(ix.build());
+    CHECK(built.ready.size() == count);
+    CHECK(built.needs_work.empty());
+    return built;
+}
+
 }  // namespace
 
 TEST_CASE("the indexer indexes a plugin-format file, a granule per chunk") {
     Scratch s;
-    auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+    auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
     dstd::Vector<std::uint64_t> offsets;
     const dstd::String path =
         write_rows(s.data, "a.rows", 1, 16, "CHK1", &offsets);
     auto ix = open_indexer({path}, options_in(s));
 
-    const auto before = dftu_utils_test::ok(ix.status());
-    CHECK(before.total == 1);
-    CHECK(before.needs_work.size() == 1);
-
-    const auto built = dftu_utils_test::ok(ix.build());
-    CHECK(built.ready.size() == 1);
-    CHECK(built.needs_work.empty());
+    const auto built = build_all(ix, 1);
     CHECK(built.indexed == 1);
 
     const auto snapshot = snapshot_of(built);
@@ -256,7 +237,7 @@ TEST_CASE("the indexer indexes a plugin-format file, a granule per chunk") {
 TEST_CASE("a filter skips the chunks the index rules out, rows unchanged") {
     Scratch s;
     Scratch none;
-    auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+    auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
     const dstd::String path = write_rows(s.data, "a.rows", 1, 16);
     auto ix = open_indexer({path}, options_in(s));
     dftu_utils_test::ok(ix.build());
@@ -314,7 +295,7 @@ TEST_CASE("a filter skips the chunks the index rules out, rows unchanged") {
 
 TEST_CASE("a changed file is indexed again and no other file is touched") {
     Scratch s;
-    auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+    auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
     const dstd::String a = write_rows(s.data, "a.rows", 1, 16);
     const dstd::String b = write_rows(s.data, "b.rows", 101, 8);
     auto ix = open_indexer({a, b}, options_in(s));
@@ -363,7 +344,7 @@ TEST_CASE("another owner or other settings index the file again") {
     Scratch s;
     const dstd::String path = write_rows(s.data, "a.rows", 1, 16);
     {
-        auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+        auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
         auto ix = open_indexer({path}, options_in(s));
         dftu_utils_test::ok(ix.build());
         CHECK(dftu_utils_test::ok(ix.status()).needs_work.empty());
@@ -382,7 +363,7 @@ TEST_CASE("another owner or other settings index the file again") {
 
     // Another plugin's format claims the file: its index is the other
     // format's, so it is indexed again.
-    auto plugins = load({CHUNKED_ALT_PLUGIN_PATH});
+    auto plugins = require_load_all({CHUNKED_ALT_PLUGIN_PATH});
     auto ix = open_indexer({path}, options_in(s));
     const auto stale = dftu_utils_test::ok(ix.status());
     CHECK(stale.needs_work.size() == 1);
@@ -396,7 +377,7 @@ TEST_CASE("another owner or other settings index the file again") {
 
 TEST_CASE("rebuild_extension builds the summary a format file lacks") {
     Scratch s;
-    auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+    auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
     const dstd::String path = write_rows(s.data, "a.rows", 1, 16);
     IndexerOptions zonemap_only = options_in(s);
     zonemap_only.extensions = {"zonemap"};
@@ -429,7 +410,7 @@ TEST_CASE("a newer plugin of the same name indexes its files again") {
     const dstd::String path = write_rows(s.data, "a.rows", 1, 16);
     const Expr filter = cmp_i64(CmpOp::Gt, 0, 12);
     {
-        auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+        auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
         auto ix = open_indexer({path}, options_in(s));
         const auto built = dftu_utils_test::ok(ix.build());
         CHECK(record_of(snapshot_of(built), path).plugin_version == "1.0");
@@ -438,7 +419,7 @@ TEST_CASE("a newer plugin of the same name indexes its files again") {
 
     // The tokens and the format name are unchanged, but the plugin that wrote
     // the index is not the one that reads the file now.
-    auto plugins = load({CHUNKED_V2_PLUGIN_PATH});
+    auto plugins = require_load_all({CHUNKED_V2_PLUGIN_PATH});
     auto ix = open_indexer({path}, options_in(s));
     CHECK(dftu_utils_test::ok(ix.status()).needs_work.size() == 1);
     reset_counters(CHUNKED_V2_PLUGIN_PATH);
@@ -462,7 +443,7 @@ TEST_CASE("a newer plugin of the same name indexes its files again") {
 
 TEST_CASE("a stale check of one folder keeps the index of another") {
     Scratch s;
-    auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+    auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
     REQUIRE(dstd::fs::create_directories(dstd::PathView(s.data + "/d1"))
                 .has_value());
     REQUIRE(dstd::fs::create_directories(dstd::PathView(s.data + "/d2"))
@@ -504,7 +485,7 @@ TEST_CASE("a stale check of one folder keeps the index of another") {
 
 TEST_CASE("a format with no chunk tokens is one chunk to the index") {
     Scratch s;
-    auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+    auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
     const dstd::String path = write_rows(s.data, "p.rows", 1, 16, "PLN1");
     auto ix = open_indexer({path}, options_in(s));
     const auto built = dftu_utils_test::ok(ix.build());
@@ -553,7 +534,7 @@ TEST_CASE("a scan of a rewritten file ignores its stale index") {
         CAPTURE(magic);
         Scratch s;
         Scratch none;
-        auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+        auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
         const dstd::String path = write_rows(s.data, "r.rows", 10, 16, magic);
         auto ix = open_indexer({path}, options_in(s));
         dftu_utils_test::ok(ix.build());
@@ -590,7 +571,7 @@ TEST_CASE(
     "a scan the index rules out whole gives what a scan of no index does") {
     Scratch s;
     Scratch none;
-    auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+    auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
     const dstd::String path = write_rows(s.data, "e.rows", 1, 16);
     auto ix = open_indexer({path}, options_in(s));
     dftu_utils_test::ok(ix.build());
@@ -635,8 +616,8 @@ TEST_CASE(
 
 TEST_CASE("plugin column extensions get a granule per chunk") {
     Scratch s;
-    auto plugins =
-        load({CHUNKED_FORMAT_PLUGIN_PATH, INDEX_COLUMNS_PLUGIN_PATH});
+    auto plugins = require_load_all(
+        {CHUNKED_FORMAT_PLUGIN_PATH, INDEX_COLUMNS_PLUGIN_PATH});
     const dstd::String path = write_rows(s.data, "a.rows", 1, 16);
     auto ix = open_indexer({path}, options_in(s));
     const auto built = dftu_utils_test::ok(ix.build());
@@ -662,17 +643,12 @@ TEST_CASE("a trace the built-in reader indexes is not a format's index") {
     Scratch s;
     dftu_utils_test::TestEnvironment env(40);
     const dstd::String gz = env.create_dft_test_gzip_file(40);
-    auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+    auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
     const dstd::String path = write_rows(s.data, "a.rows", 1, 16);
 
     // One build indexes both kinds of file, each by its own reader.
     auto ix = open_indexer({gz, path}, options_in(s));
-    const auto before = dftu_utils_test::ok(ix.status());
-    CHECK(before.total == 2);
-    CHECK(before.needs_work.size() == 2);
-    const auto built = dftu_utils_test::ok(ix.build());
-    CHECK(built.ready.size() == 2);
-    CHECK(built.needs_work.empty());
+    const auto built = build_all(ix, 2);
 
     const auto snapshot = snapshot_of(built);
     const auto trace_file = snapshot.file(fileio::get_logical_path(gz));
@@ -697,7 +673,7 @@ TEST_CASE("a trace the built-in reader indexes is not a format's index") {
 
 TEST_CASE("the C ABI scan reads the index of index_dir and skips chunks") {
     Scratch s;
-    auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+    auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
     const dstd::String path = write_rows(s.data, "c.rows", 1, 16);
     auto ix = open_indexer({path}, options_in(s));
     dftu_utils_test::ok(ix.build());
@@ -744,7 +720,7 @@ TEST_CASE("the C ABI scan reads the index of index_dir and skips chunks") {
 
 TEST_CASE("an SDK format with a chunk_token hook is indexed and skipped") {
     Scratch s;
-    auto plugins = load({SDK_CHUNKED_PLUGIN_PATH});
+    auto plugins = require_load_all({SDK_CHUNKED_PLUGIN_PATH});
     dstd::String text("SDKC\n");
     for (int i = 1; i <= 16; ++i) text += dstd::to_string(i) + "\n";
     const dstd::String path = dstd::String(s.data) + "/s.sdk";
@@ -768,7 +744,7 @@ TEST_CASE("a summary choice applies to the columns of a format file") {
     for (const char* spelling : {"id", "args.id"}) {
         CAPTURE(spelling);
         Scratch s;
-        auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+        auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
         const dstd::String path = write_rows(s.data, "a.rows", 1, 16, "CHK1");
         IndexerOptions o = options_in(s);
         o.summaries = {{spelling, {"zonemap"}}};

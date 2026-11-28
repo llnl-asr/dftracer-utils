@@ -28,7 +28,7 @@ void add_path_stat(
 /// Writes each file's path catalog from the schema leaves of a full scan, so
 /// the first query on a trace leaves the catalog a full index build would.
 /// Needs no metadata records: they never enter the catalog.
-class CatalogFold : public trace::views::detail::Fold {
+class CatalogFold : public trace::views::detail::UnitlessFold {
    public:
     /// `params_hash` is the CATALOG hash of the config a full build uses.
     /// With `should_write` false, @ref finalize writes nothing and only
@@ -56,8 +56,6 @@ class CatalogFold : public trace::views::detail::Fold {
 
     dstd::Result<void> step(
         const trace::views::detail::FoldBatch& batch) override;
-    void seal_unit(const trace::views::detail::ScanUnit&) override {}
-    void drop_unit(const trace::views::detail::ScanUnit&) override {}
     dstd::Result<void> merge(trace::views::detail::Fold& slice) override;
     /// Writes the catalog of each covered file whose index has none current.
     /// A locked index logs a warning and writes nothing.

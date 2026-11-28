@@ -3,6 +3,9 @@
 // must hand it on in morsels that fit the memory budget, and the rows must be
 // the ones an unlimited run gives.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/columns_match.h>
+#include <dataframe/frame_values.h>
+#include <dataframe/morsel_stream.h>
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
@@ -31,22 +34,9 @@
 using namespace dftracer::utils;
 
 using namespace dftracer::utils::dataframe;
+using test_types::morsels;
 
 namespace {
-
-constexpr std::int64_t MAX_ROWS = 1'000'000;
-
-coro::CoroTask<dstd::Vector<DataFrame>> stream_all(LazyFrame lf,
-                                                   std::int64_t max_rows) {
-    dstd::Vector<DataFrame> out;
-    auto g = lf.stream(max_rows);
-    while (true) {
-        auto df = co_await g.next();
-        if (!df) break;
-        out.push_back(dftu_utils_test::ok(std::move(*df)));
-    }
-    co_return out;
-}
 
 dstd::String key_of(dstd::Span<const Series> cols, std::int64_t r) {
     KeyRefusal refusal;
@@ -64,13 +54,6 @@ coro::CoroTask<dstd::Result<void>> stream_status(LazyFrame lf,
         if (!*df) co_return df->error();
     }
     co_return dstd::Result<void>();
-}
-
-dstd::Vector<DataFrame> morsels(const LazyFrame& lf,
-                                std::int64_t max_rows = MAX_ROWS) {
-    return dftu_utils_test::ok(dftracer::utils::default_runtime()
-                                   .submit(stream_all(lf, max_rows))
-                                   .get());
 }
 
 std::int64_t most_rows(dstd::Span<const DataFrame> parts) {
@@ -111,15 +94,12 @@ DataFrame joined(dstd::Span<const DataFrame> parts) {
 // The same rows in the same order: for the ops that keep the order of their
 // input, a mix-up of rows between morsels must not pass.
 void expect_same_rows(const DataFrame& got, const DataFrame& want) {
-    REQUIRE(got.names == want.names);
-    REQUIRE(got.num_rows() == want.num_rows());
-    for (std::size_t c = 0; c < got.columns.size(); ++c) {
-        dstd::Vector<Series> x, y;
-        x.push_back(got.columns[c].materialize());
-        y.push_back(want.columns[c].materialize());
-        for (std::int64_t r = 0; r < got.num_rows(); ++r)
-            REQUIRE(key_of(x, r) == key_of(y, r));
-    }
+    test_types::for_each_column_pair(
+        got, want,
+        [&](std::size_t, dstd::Vector<Series>& x, dstd::Vector<Series>& y) {
+            for (std::int64_t r = 0; r < got.num_rows(); ++r)
+                REQUIRE(key_of(x, r) == key_of(y, r));
+        });
 }
 
 DataFrame ints(dstd::Span<const dstd::String> names, std::int64_t rows,
@@ -229,11 +209,10 @@ TEST_SUITE("output morsels") {
             items[i] = static_cast<std::int64_t>(i);
         for (std::int64_t i = 0; i < rows; ++i)
             id[static_cast<std::size_t>(i)] = i;
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"id", "xs"});
-        df.columns.push_back(Series::flat_i64(id.data(), rows));
-        df.columns.push_back(Series::list(
-            offs, Series::flat_i64(items.data(),
+        DataFrame df = test_types::frame(
+            {"id", "xs"}, Series::flat_i64(id.data(), rows),
+            Series::list(offs, Series::flat_i64(
+                                   items.data(),
                                    static_cast<std::int64_t>(items.size()))));
         const auto whole = morsels(df.lazy().explode("xs"));
         const auto cut =
@@ -344,10 +323,9 @@ TEST_SUITE("output morsels") {
     TEST_CASE("group_by_dynamic refuses a time that goes back") {
         dstd::Vector<std::int64_t> t{1, 5, 9, 4, 12};
         dstd::Vector<std::int64_t> v{1, 1, 1, 1, 1};
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"t", "v"});
-        df.columns.push_back(Series::flat_i64(t.data(), 5));
-        df.columns.push_back(Series::flat_i64(v.data(), 5));
+        DataFrame df =
+            test_types::frame({"t", "v"}, Series::flat_i64(t.data(), 5),
+                              Series::flat_i64(v.data(), 5));
         const dstd::Vector<GroupAgg> aggs = {GroupAgg{Agg::Count, "", "n"}};
         dftu_utils_test::expect_error(
             df.group_by_dynamic("t", 2, 4, aggs),
@@ -581,16 +559,14 @@ TEST_SUITE("output morsels") {
             if (i < 3 || (i >= 990 && i < 1010) || i % 250 == 7)
                 valid[k >> 3] &= static_cast<std::uint8_t>(~(1u << (k & 7)));
         }
-        DataFrame df;
-        df.names = dstd::make_shared_strings({"t", "a", "b", "c"});
-        df.columns.push_back(
+        DataFrame df = test_types::frame(
+            {"t", "a", "b", "c"},
             ints(dftu_utils_test::span_of<dstd::String>({"t"}), ROWS, 5000)
                 .columns[0]
-                .share());
-        df.columns.push_back(Series::flat_i64(a.data(), ROWS, valid.data()));
-        df.columns.push_back(
-            Series::flat(TypeId::Int32, b.data(), ROWS, valid.data()));
-        df.columns.push_back(Series::flat_f64(c.data(), ROWS, valid.data()));
+                .share(),
+            Series::flat_i64(a.data(), ROWS, valid.data()),
+            Series::flat(TypeId::Int32, b.data(), ROWS, valid.data()),
+            Series::flat_f64(c.data(), ROWS, valid.data()));
         dftu_scalar zero{};
         zero.kind = DFTU_SCALAR_TAG_I64;
         auto plan = [&](dstd::StringView col, dstd::StringView op,

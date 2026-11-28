@@ -451,62 +451,16 @@ class LinearCollectives final
             const MessageKey key{slot->key.group, member, 0,
                                  message_tag(TagPurpose::CollectiveRecord,
                                              record_index(slot->key.seq))};
-            Messaging::RecvDone took = [this, weak = weak_from_this(), slot,
-                                        member](
-                                           dstd::Span<const std::byte> bytes,
-                                           const dstd::Error* why) {
-                const auto alive = weak.lock();
-                if (!alive) return;
-                if (why != nullptr) {
-                    finish_slot(slot, Arrival{}, 0, why, Table{});
-                    return;
-                }
-                bool table = false;
-                Arrival broken;
-                dstd::Error bad;
-                bool is_bad = false;
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    if (slot->ended) return;
-                    Record record;
-                    if (bytes.size() != sizeof(Record)) {
-                        is_bad = true;
-                        bad = dstd::Error::from_format<
-                            "a collective record from rank {} has {} bytes">(
-                            dstd::Condition::InvalidArgument, member,
-                            bytes.size());
-                    } else {
-                        unpack_record(bytes, record);
-                        ++slot->records_in;
-                        if (arrive_locked(*slot, member, record)) {
-                            table = (record.flags & RECORD_TABLE) != 0;
-                            if (!table) slot->seen[member] |= LANDED;
-                        } else {
-                            broken = slot->seen;
-                        }
-                    }
-                }
-                if (is_bad) {
-                    finish_slot(slot, Arrival{}, member, &bad, Table{});
-                    return;
-                }
-                if (!broken.empty()) {
-                    finish_slot(slot, broken, member, nullptr, Table{});
-                    return;
-                }
-                if (table) take_payload(slot, member);
-                broadcast(slot);
-            };
-            messaging_->recv(key, std::move(took));
+            recv_for_slot<&LinearCollectives::on_record>(key, slot, member);
         }
         broadcast(slot);
     }
 
-    /// Receives the payload of @p member, as group rank 0.
-    void take_payload(const dstd::SharedPtr<Slot>& slot, std::uint32_t member) {
-        const MessageKey key{slot->key.group, member, 0,
-                             message_tag(TagPurpose::CollectiveRecord,
-                                         payload_index(slot->key.seq))};
+    /// Receives one message of @p key for @p slot. A failed receive ends the
+    /// slot, otherwise @p Handler runs with the bytes.
+    template <auto Handler>
+    void recv_for_slot(const MessageKey& key, const dstd::SharedPtr<Slot>& slot,
+                       std::uint32_t member) {
         Messaging::RecvDone took = [this, weak = weak_from_this(), slot,
                                     member](dstd::Span<const std::byte> bytes,
                                             const dstd::Error* why) {
@@ -516,31 +470,83 @@ class LinearCollectives final
                 finish_slot(slot, Arrival{}, 0, why, Table{});
                 return;
             }
-            // Outside the lock: the view is valid for this call only, so the
-            // copy of a large payload is made here and not under the mutex.
-            // The fold of a slot that combines may run on another thread, so
-            // it takes the copy too.
-            dstd::Vector<std::byte> copy(bytes.begin(), bytes.end());
-            bool folder = false;
-            ArrivalFold::Batch batch;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (slot->ended) return;
-                ++slot->payloads_in;
-                slot->seen[member] |= LANDED;
-                // Rank 0 decided whether the slot combines, so a member whose
-                // record says otherwise is staged, and the records report the
-                // mismatch.
-                if (slot->combines)
-                    folder = slot->fold->take_locked(
-                        ArrivalFold::Held::owning(std::move(copy)), batch);
-                else
-                    slot->staged[member] = std::move(copy);
-            }
-            if (folder) run_fold(slot, batch);
-            broadcast(slot);
+            (this->*Handler)(slot, member, bytes);
         };
         messaging_->recv(key, std::move(took));
+    }
+
+    void on_record(const dstd::SharedPtr<Slot>& slot, std::uint32_t member,
+                   dstd::Span<const std::byte> bytes) {
+        bool table = false;
+        Arrival broken;
+        dstd::Error bad;
+        bool is_bad = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (slot->ended) return;
+            Record record;
+            if (bytes.size() != sizeof(Record)) {
+                is_bad = true;
+                bad = dstd::Error::from_format<
+                    "a collective record from rank {} has {} "
+                    "bytes">(dstd::Condition::InvalidArgument, member,
+                             bytes.size());
+            } else {
+                unpack_record(bytes, record);
+                ++slot->records_in;
+                if (arrive_locked(*slot, member, record)) {
+                    table = (record.flags & RECORD_TABLE) != 0;
+                    if (!table) slot->seen[member] |= LANDED;
+                } else {
+                    broken = slot->seen;
+                }
+            }
+        }
+        if (is_bad) {
+            finish_slot(slot, Arrival{}, member, &bad, Table{});
+            return;
+        }
+        if (!broken.empty()) {
+            finish_slot(slot, broken, member, nullptr, Table{});
+            return;
+        }
+        if (table) take_payload(slot, member);
+        broadcast(slot);
+    }
+
+    /// Receives the payload of @p member, as group rank 0.
+    void take_payload(const dstd::SharedPtr<Slot>& slot, std::uint32_t member) {
+        const MessageKey key{slot->key.group, member, 0,
+                             message_tag(TagPurpose::CollectiveRecord,
+                                         payload_index(slot->key.seq))};
+        recv_for_slot<&LinearCollectives::on_payload>(key, slot, member);
+    }
+
+    void on_payload(const dstd::SharedPtr<Slot>& slot, std::uint32_t member,
+                    dstd::Span<const std::byte> bytes) {
+        // Outside the lock: the view is valid for this call only, so
+        // the copy of a large payload is made here and not under the
+        // mutex. The fold of a slot that combines may run on another
+        // thread, so it takes the copy too.
+        dstd::Vector<std::byte> copy(bytes.begin(), bytes.end());
+        bool folder = false;
+        ArrivalFold::Batch batch;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (slot->ended) return;
+            ++slot->payloads_in;
+            slot->seen[member] |= LANDED;
+            // Rank 0 decided whether the slot combines, so a member
+            // whose record says otherwise is staged, and the records
+            // report the mismatch.
+            if (slot->combines)
+                folder = slot->fold->take_locked(
+                    ArrivalFold::Held::owning(std::move(copy)), batch);
+            else
+                slot->staged[member] = std::move(copy);
+        }
+        if (folder) run_fold(slot, batch);
+        broadcast(slot);
     }
 
     /// Sends the table of @p slot to every other member, as group rank 0, once
@@ -577,17 +583,23 @@ class LinearCollectives final
         // only.
         const std::size_t head = header_size(slot->members, slot->has_table);
         for (std::uint32_t member = 1; member < slot->members; ++member) {
-            const std::size_t size =
-                wants[member] ? shared->bytes.size() : head;
-            const MessageKey key{
-                slot->key.group, 0, member,
-                message_tag(TagPurpose::CollectiveTable, slot->key.seq)};
-            messaging_->send(key,
-                             Payload::borrowed(dstd::Span<const std::byte>(
-                                                   shared->bytes.data(), size),
-                                               shared),
-                             HOLD_EVERYTHING, failed_send(slot, member));
+            send_wire(slot, member, shared,
+                      wants[member] ? shared->bytes.size() : head);
         }
+    }
+
+    /// Sends the first @p size bytes of @p wire to @p member, borrowing the
+    /// wire.
+    void send_wire(const dstd::SharedPtr<Slot>& slot, std::uint32_t member,
+                   const dstd::SharedPtr<const Wire>& wire, std::size_t size) {
+        const MessageKey key{
+            slot->key.group, 0, member,
+            message_tag(TagPurpose::CollectiveTable, slot->key.seq)};
+        messaging_->send(
+            key,
+            Payload::borrowed(
+                dstd::Span<const std::byte>(wire->bytes.data(), size), wire),
+            HOLD_EVERYTHING, failed_send(slot, member));
     }
 
     /// What the table message of a complete slot is built from, taken out of
@@ -641,15 +653,8 @@ class LinearCollectives final
         const std::size_t head = header_size(input.members, true);
         for (std::uint32_t member = 1; member < input.members; ++member) {
             const dstd::SharedPtr<const Wire> wire = wires[member];
-            const std::size_t size = wants[member] ? wire->bytes.size() : head;
-            const MessageKey key{
-                slot->key.group, 0, member,
-                message_tag(TagPurpose::CollectiveTable, slot->key.seq)};
-            messaging_->send(key,
-                             Payload::borrowed(dstd::Span<const std::byte>(
-                                                   wire->bytes.data(), size),
-                                               wire),
-                             HOLD_EVERYTHING, failed_send(slot, member));
+            send_wire(slot, member, wire,
+                      wants[member] ? wire->bytes.size() : head);
         }
     }
 

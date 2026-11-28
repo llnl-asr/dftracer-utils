@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <checkpoint_indexer_helpers.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer_factory.h>
@@ -11,7 +12,10 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/reader/built_indexer.h>
+#include <trace/reader/stream_helpers.h>
 
+#include <climits>
 #include <string>
 
 using namespace dftracer::utils;
@@ -19,60 +23,193 @@ using namespace dftracer::utils::trace::index::gzip;
 using namespace dftracer::utils::trace::reader::internal;
 using namespace dftu_utils_test;
 
-TEST_CASE("C++ Reader Streaming API - BYTES stream" *
-          doctest::test_suite("vg")) {
-    TestEnvironment env(valgrind_scale(1000, 10));
-    REQUIRE(env.is_valid());
+namespace {
 
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
+struct ReaderFixture {
+    TestEnvironment env;
+    dstd::String gz_file;
+    dstd::String idx_file;
+    dstd::SharedPtr<Reader> reader;
 
-    dstd::String idx_file = env.get_index_path(gz_file);
-
-    // Build index first
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
+    template <class... Args>
+    explicit ReaderFixture(Args... args) : env(args...) {
+        REQUIRE(env.is_valid());
+        gz_file = env.create_test_gzip_file();
+        REQUIRE(!gz_file.empty());
+        idx_file = env.get_index_path(gz_file);
+        {
+            auto indexer = built_indexer_helpers::built_indexer(
+                gz_file, idx_file, mb_to_b(0.5));
+        }
+        reader = dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
+        REQUIRE(reader != nullptr);
     }
 
-    auto reader = dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-    REQUIRE(reader != nullptr);
+    bool has_lines(dstd::StringView tests) const {
+        if (reader->line_count() != 0) return true;
+        MESSAGE("Skipping " << tests << " tests - no line data available");
+        return false;
+    }
+};
+
+using stream_helpers::open_stream;
+using stream_helpers::read_to_end;
+
+// Hands each non-empty read of `stream` to `on_read` until it is done, empty
+// or `on_read` returns false.
+template <class OnRead>
+void each_read(ReaderStream& stream, std::size_t chunk, OnRead on_read) {
+    dstd::Vector<char> buffer(chunk);
+    while (!stream.done()) {
+        const std::size_t bytes_read =
+            dftu_utils_test::ok(stream.read(buffer.data(), buffer.size()));
+        if (bytes_read == 0) break;
+        if (!on_read(dstd::StringView(buffer.data(), bytes_read))) break;
+    }
+}
+
+struct ReadTotals {
+    int read_count = 0;
+    std::size_t total = 0;
+};
+
+// The reads of the first thousand bytes of `type`, with `measure` of each read
+// summed.
+template <class Measure>
+ReadTotals first_kb_totals(Reader& reader, StreamType type, std::size_t chunk,
+                           Measure measure) {
+    auto stream = open_stream(reader, type, RangeType::ByteRange, 0, 1000);
+    REQUIRE(stream != nullptr);
+    ReadTotals totals;
+    each_read(*stream, chunk, [&](dstd::StringView data) {
+        totals.read_count++;
+        totals.total += measure(data);
+        return true;
+    });
+    return totals;
+}
+
+int count_reads(ReaderStream& stream, int max_reads) {
+    int reads = 0;
+    each_read(stream, 1024, [&](dstd::StringView) {
+        reads++;
+        return reads < max_reads;
+    });
+    return reads;
+}
+
+// A line range of about ten lines reads at most eleven times.
+void check_line_range_reads(Reader& reader, StreamType type, std::size_t from,
+                            std::size_t to, int max_reads) {
+    auto stream = open_stream(reader, type, RangeType::LineRange, from, to);
+    REQUIRE(stream != nullptr);
+    const int line_count = count_reads(*stream, max_reads);
+    CHECK(line_count > 0);
+    CHECK(line_count <= 11);
+}
+
+std::size_t newlines_read(Reader& reader, StreamType type, RangeType range,
+                          std::size_t from, std::size_t to) {
+    auto stream = open_stream(reader, type, range, from, to);
+    REQUIRE(stream != nullptr);
+    std::size_t total = 0;
+    each_read(*stream, 512, [&](dstd::StringView data) {
+        total += stream_helpers::newline_count(data);
+        return true;
+    });
+    return total;
+}
+
+dstd::String bytes_with_buffer(Reader& reader, std::size_t to,
+                               std::size_t buffer_size) {
+    auto stream =
+        dftu_utils_test::ok(reader.stream(StreamConfig()
+                                              .stream_type(StreamType::Bytes)
+                                              .range_type(RangeType::ByteRange)
+                                              .from(0)
+                                              .to(to)
+                                              .buffer_size(buffer_size)));
+    return read_to_end(*stream, 512 * 1024);
+}
+
+dstd::Vector<dstd::String> line_reads_with_buffer(Reader& reader,
+                                                  std::size_t buffer_size) {
+    auto stream =
+        dftu_utils_test::ok(reader.stream(StreamConfig()
+                                              .stream_type(StreamType::Line)
+                                              .range_type(RangeType::LineRange)
+                                              .from(1)
+                                              .to(50)
+                                              .buffer_size(buffer_size)));
+    dstd::Vector<dstd::String> lines;
+    char buffer[4096];
+    while (!stream->done()) {
+        std::size_t bytes_read =
+            dftu_utils_test::ok(stream->read(buffer, sizeof(buffer) - 1));
+        if (bytes_read > 0) {
+            buffer[bytes_read] = '\0';
+            lines.push_back(dstd::String(buffer, bytes_read));
+        }
+    }
+    return lines;
+}
+
+dstd::Vector<dstd::String> multi_lines_with_buffer(Reader& reader,
+                                                   std::size_t buffer_size) {
+    auto stream = dftu_utils_test::ok(
+        reader.stream(StreamConfig()
+                          .stream_type(StreamType::MultiLines)
+                          .range_type(RangeType::LineRange)
+                          .from(1)
+                          .to(50)
+                          .buffer_size(buffer_size)));
+    const dstd::String content = read_to_end(*stream, 64 * 1024);
+    dstd::Vector<dstd::String> lines;
+    dftu_utils_test::LineStream ss(content);
+    dstd::String line;
+    while (ss.next(line)) {
+        if (!line.empty()) {
+            lines.push_back(line);
+        }
+    }
+    return lines;
+}
+
+// The default buffer (0) gives the reference every buffer size must match.
+template <class Read>
+void check_buffer_sizes(dstd::StringView stream,
+                        dstd::Span<const std::size_t> buffer_sizes, Read read) {
+    const auto reference = read(std::size_t{0});
+    for (std::size_t buf_size : buffer_sizes) {
+        INFO("Testing ", stream, " stream with buffer size: ", buf_size);
+        const auto got = read(buf_size);
+        CHECK(got.size() == reference.size());
+        CHECK(got == reference);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("C++ Reader Streaming API - BYTES stream" *
+          doctest::test_suite("vg")) {
+    ReaderFixture fx(valgrind_scale(1000, 10));
+    auto& reader = fx.reader;
     REQUIRE(reader->is_valid());
 
     SUBCASE("BYTES + BYTE_RANGE - Raw bytes in exact range") {
-        auto stream = dftu_utils_test::ok(
-            reader->stream(StreamConfig()
-                               .stream_type(StreamType::Bytes)
-                               .range_type(RangeType::ByteRange)
-                               .from(0)
-                               .to(100)));
+        auto stream = open_stream(*reader, StreamType::Bytes,
+                                  RangeType::ByteRange, 0, 100);
         REQUIRE(stream != nullptr);
 
-        char buffer[1024];
-        dstd::String result;
-
-        // Read in chunks
-        while (!stream->done()) {
-            std::size_t bytes_read =
-                dftu_utils_test::ok(stream->read(buffer, sizeof(buffer)));
-            if (bytes_read > 0) {
-                result.append(buffer, bytes_read);
-            }
-        }
+        const dstd::String result = read_to_end(*stream, 1024);
 
         CHECK(result.size() <= 100);
         CHECK(!result.empty());
     }
 
     SUBCASE("BYTES + BYTE_RANGE - Multiple reads") {
-        auto stream = dftu_utils_test::ok(
-            reader->stream(StreamConfig()
-                               .stream_type(StreamType::Bytes)
-                               .range_type(RangeType::ByteRange)
-                               .from(0)
-                               .to(500)));
+        auto stream = open_stream(*reader, StreamType::Bytes,
+                                  RangeType::ByteRange, 0, 500);
         REQUIRE(stream != nullptr);
 
         char buffer[128];
@@ -100,24 +237,11 @@ TEST_CASE("C++ Reader Streaming API - BYTES stream" *
             return;
         }
 
-        auto stream = dftu_utils_test::ok(
-            reader->stream(StreamConfig()
-                               .stream_type(StreamType::Bytes)
-                               .range_type(RangeType::LineRange)
-                               .from(1)
-                               .to(10)));
+        auto stream = open_stream(*reader, StreamType::Bytes,
+                                  RangeType::LineRange, 1, 10);
         REQUIRE(stream != nullptr);
 
-        char buffer[1024];
-        dstd::String result;
-
-        while (!stream->done()) {
-            std::size_t bytes_read =
-                dftu_utils_test::ok(stream->read(buffer, sizeof(buffer)));
-            if (bytes_read > 0) {
-                result.append(buffer, bytes_read);
-            }
-        }
+        const dstd::String result = read_to_end(*stream, 1024);
 
         CHECK(!result.empty());
     }
@@ -132,12 +256,8 @@ TEST_CASE("C++ Reader Streaming API - BYTES stream" *
 
         // First stream
         {
-            auto stream1 = dftu_utils_test::ok(
-                reader->stream(StreamConfig()
-                                   .stream_type(StreamType::Bytes)
-                                   .range_type(RangeType::ByteRange)
-                                   .from(0)
-                                   .to(100)));
+            auto stream1 = open_stream(*reader, StreamType::Bytes,
+                                       RangeType::ByteRange, 0, 100);
             REQUIRE(stream1 != nullptr);
 
             std::size_t bytes =
@@ -149,12 +269,8 @@ TEST_CASE("C++ Reader Streaming API - BYTES stream" *
 
         // Second stream (equivalent to reset)
         {
-            auto stream2 = dftu_utils_test::ok(
-                reader->stream(StreamConfig()
-                                   .stream_type(StreamType::Bytes)
-                                   .range_type(RangeType::ByteRange)
-                                   .from(0)
-                                   .to(100)));
+            auto stream2 = open_stream(*reader, StreamType::Bytes,
+                                       RangeType::ByteRange, 0, 100);
             REQUIRE(stream2 != nullptr);
 
             dstd::String second_read;
@@ -171,170 +287,56 @@ TEST_CASE("C++ Reader Streaming API - BYTES stream" *
 }
 
 TEST_CASE("C++ Reader Streaming API - LINE_BYTES stream") {
-    TestEnvironment env(valgrind_scale(1000, 10));
-    REQUIRE(env.is_valid());
+    ReaderFixture fx(valgrind_scale(1000, 10));
+    auto& reader = fx.reader;
 
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
-
-    // Build index first
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-    }
-
-    auto reader = dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-    REQUIRE(reader != nullptr);
-
-    if (reader->line_count() == 0) {
-        MESSAGE("Skipping LINE_BYTES tests - no line data available");
-        return;
-    }
+    if (!fx.has_lines("LINE_BYTES")) return;
 
     SUBCASE("LINE_BYTES + BYTE_RANGE - Single line-aligned bytes per read") {
-        auto stream = dftu_utils_test::ok(
-            reader->stream(StreamConfig()
-                               .stream_type(StreamType::LineBytes)
-                               .range_type(RangeType::ByteRange)
-                               .from(0)
-                               .to(500)));
+        auto stream = open_stream(*reader, StreamType::LineBytes,
+                                  RangeType::ByteRange, 0, 500);
         REQUIRE(stream != nullptr);
 
-        char buffer[1024];
         int line_count = 0;
-
-        while (!stream->done()) {
-            std::size_t bytes_read =
-                dftu_utils_test::ok(stream->read(buffer, sizeof(buffer)));
-            if (bytes_read > 0) {
-                line_count++;
-                // Each read should end with newline (except possibly last)
-                if (!stream->done()) {
-                    CHECK(buffer[bytes_read - 1] == '\n');
-                }
-            } else {
-                break;
+        each_read(*stream, 1024, [&](dstd::StringView data) {
+            line_count++;
+            // Each read should end with newline (except possibly
+            // last)
+            if (!stream->done()) {
+                CHECK(data[data.size() - 1] == '\n');
             }
-        }
+            return true;
+        });
 
         CHECK(line_count > 0);
     }
 
     SUBCASE("LINE_BYTES + LINE_RANGE - Single line per read in line range") {
-        auto stream = dftu_utils_test::ok(
-            reader->stream(StreamConfig()
-                               .stream_type(StreamType::LineBytes)
-                               .range_type(RangeType::LineRange)
-                               .from(1)
-                               .to(10)));
-        REQUIRE(stream != nullptr);
-
-        char buffer[1024];
-        int line_count = 0;
-
-        while (!stream->done() && line_count < 20) {
-            std::size_t bytes_read =
-                dftu_utils_test::ok(stream->read(buffer, sizeof(buffer)));
-            if (bytes_read > 0) {
-                line_count++;
-            } else {
-                break;
-            }
-        }
-
-        // Should read approximately 10 lines
-        CHECK(line_count > 0);
-        CHECK(line_count <= 11);  // Allow slight overflow
+        check_line_range_reads(*reader, StreamType::LineBytes, 1, 10, 20);
     }
 }
 
 TEST_CASE("C++ Reader Streaming API - MULTI_LINES_BYTES stream" *
           doctest::test_suite("vg")) {
-    TestEnvironment env(valgrind_scale(1000, 10));
-    REQUIRE(env.is_valid());
+    ReaderFixture fx(valgrind_scale(1000, 10));
+    auto& reader = fx.reader;
 
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
-
-    // Build index first
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-    }
-
-    auto reader = dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-    REQUIRE(reader != nullptr);
-
-    if (reader->line_count() == 0) {
-        MESSAGE("Skipping MULTI_LINES_BYTES tests - no line data available");
-        return;
-    }
+    if (!fx.has_lines("MULTI_LINES_BYTES")) return;
 
     SUBCASE("MULTI_LINES_BYTES + BYTE_RANGE - Multiple lines per read") {
-        auto stream = dftu_utils_test::ok(
-            reader->stream(StreamConfig()
-                               .stream_type(StreamType::MultiLinesBytes)
-                               .range_type(RangeType::ByteRange)
-                               .from(0)
-                               .to(1000)));
-        REQUIRE(stream != nullptr);
+        const auto totals =
+            first_kb_totals(*reader, StreamType::MultiLinesBytes, 256,
+                            [](dstd::StringView data) { return data.size(); });
 
-        char buffer[256];
-        int read_count = 0;
-        std::size_t total_bytes = 0;
-
-        while (!stream->done()) {
-            std::size_t bytes_read =
-                dftu_utils_test::ok(stream->read(buffer, sizeof(buffer)));
-            if (bytes_read > 0) {
-                read_count++;
-                total_bytes += bytes_read;
-
-            } else {
-                break;
-            }
-        }
-
-        CHECK(total_bytes <= 1000);
-        CHECK(read_count > 0);
+        CHECK(totals.total <= 1000);
+        CHECK(totals.read_count > 0);
     }
 
     SUBCASE(
         "MULTI_LINES_BYTES + LINE_RANGE - Multiple lines per read in line "
         "range") {
-        auto stream = dftu_utils_test::ok(
-            reader->stream(StreamConfig()
-                               .stream_type(StreamType::MultiLinesBytes)
-                               .range_type(RangeType::LineRange)
-                               .from(1)
-                               .to(20)));
-        REQUIRE(stream != nullptr);
-
-        char buffer[512];
-        std::size_t total_lines = 0;
-
-        while (!stream->done()) {
-            std::size_t bytes_read =
-                dftu_utils_test::ok(stream->read(buffer, sizeof(buffer)));
-            if (bytes_read > 0) {
-                // Count newlines
-                for (std::size_t i = 0; i < bytes_read; i++) {
-                    if (buffer[i] == '\n') {
-                        total_lines++;
-                    }
-                }
-            } else {
-                break;
-            }
-        }
+        const std::size_t total_lines = newlines_read(
+            *reader, StreamType::MultiLinesBytes, RangeType::LineRange, 1, 20);
 
         CHECK(total_lines > 0);
         // Note: LINE_RANGE with MULTI_LINES_BYTES may read more lines than
@@ -344,53 +346,23 @@ TEST_CASE("C++ Reader Streaming API - MULTI_LINES_BYTES stream" *
 }
 
 TEST_CASE("C++ Reader Streaming API - LINE stream") {
-    TestEnvironment env(valgrind_scale(1000, 10));
-    REQUIRE(env.is_valid());
+    ReaderFixture fx(valgrind_scale(1000, 10));
+    auto& reader = fx.reader;
 
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
-
-    // Build index first
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-    }
-
-    auto reader = dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-    REQUIRE(reader != nullptr);
-
-    if (reader->line_count() == 0) {
-        MESSAGE("Skipping LINE tests - no line data available");
-        return;
-    }
+    if (!fx.has_lines("LINE")) return;
 
     SUBCASE("LINE + BYTE_RANGE - Single parsed line per read") {
-        auto stream = dftu_utils_test::ok(
-            reader->stream(StreamConfig()
-                               .stream_type(StreamType::Line)
-                               .range_type(RangeType::ByteRange)
-                               .from(0)
-                               .to(500)));
+        auto stream = open_stream(*reader, StreamType::Line,
+                                  RangeType::ByteRange, 0, 500);
         REQUIRE(stream != nullptr);
 
-        char buffer[1024];
         int line_count = 0;
         dstd::Vector<dstd::String> lines;
-
-        while (!stream->done()) {
-            std::size_t bytes_read =
-                dftu_utils_test::ok(stream->read(buffer, sizeof(buffer)));
-            if (bytes_read > 0) {
-                line_count++;
-                lines.emplace_back(buffer, bytes_read);
-            } else {
-                break;
-            }
-        }
+        each_read(*stream, 1024, [&](dstd::StringView data) {
+            line_count++;
+            lines.emplace_back(data);
+            return true;
+        });
 
         CHECK(line_count > 0);
         CHECK(!lines.empty());
@@ -402,122 +374,30 @@ TEST_CASE("C++ Reader Streaming API - LINE stream") {
     }
 
     SUBCASE("LINE + LINE_RANGE - Single parsed line per read in line range") {
-        auto stream = dftu_utils_test::ok(
-            reader->stream(StreamConfig()
-                               .stream_type(StreamType::Line)
-                               .range_type(RangeType::LineRange)
-                               .from(6)
-                               .to(15)));
-        REQUIRE(stream != nullptr);
-
-        char buffer[1024];
-        int line_count = 0;
-
-        while (!stream->done()) {
-            std::size_t bytes_read =
-                dftu_utils_test::ok(stream->read(buffer, sizeof(buffer)));
-            if (bytes_read > 0) {
-                line_count++;
-            } else {
-                break;
-            }
-        }
-
-        // Should read approximately 10 lines (15 - 5)
-        CHECK(line_count > 0);
-        CHECK(line_count <= 11);  // Allow slight overflow
+        check_line_range_reads(*reader, StreamType::Line, 6, 15, INT_MAX);
     }
 }
 
 TEST_CASE("C++ Reader Streaming API - MULTI_LINES stream" *
           doctest::test_suite("vg")) {
-    TestEnvironment env(valgrind_scale(1000, 10));
-    REQUIRE(env.is_valid());
+    ReaderFixture fx(valgrind_scale(1000, 10));
+    auto& reader = fx.reader;
 
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
-
-    // Build index first
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-    }
-
-    auto reader = dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-    REQUIRE(reader != nullptr);
-
-    if (reader->line_count() == 0) {
-        MESSAGE("Skipping MULTI_LINES tests - no line data available");
-        return;
-    }
+    if (!fx.has_lines("MULTI_LINES")) return;
 
     SUBCASE("MULTI_LINES + BYTE_RANGE - Multiple parsed lines per read") {
-        auto stream = dftu_utils_test::ok(
-            reader->stream(StreamConfig()
-                               .stream_type(StreamType::MultiLines)
-                               .range_type(RangeType::ByteRange)
-                               .from(0)
-                               .to(1000)));
-        REQUIRE(stream != nullptr);
+        const auto totals = first_kb_totals(*reader, StreamType::MultiLines,
+                                            512, stream_helpers::newline_count);
 
-        char buffer[512];
-        int read_count = 0;
-        std::size_t total_line_count = 0;
-
-        while (!stream->done()) {
-            std::size_t bytes_read =
-                dftu_utils_test::ok(stream->read(buffer, sizeof(buffer)));
-            if (bytes_read > 0) {
-                read_count++;
-                // Buffer contains multiple lines separated by newlines
-                std::size_t line_count_in_read = 0;
-                for (std::size_t i = 0; i < bytes_read; i++) {
-                    if (buffer[i] == '\n') {
-                        line_count_in_read++;
-                    }
-                }
-                total_line_count += line_count_in_read;
-            } else {
-                break;
-            }
-        }
-
-        CHECK(read_count > 0);
-        CHECK(total_line_count > 0);
+        CHECK(totals.read_count > 0);
+        CHECK(totals.total > 0);
     }
 
     SUBCASE(
         "MULTI_LINES + LINE_RANGE - Multiple parsed lines per read in line "
         "range") {
-        auto stream = dftu_utils_test::ok(
-            reader->stream(StreamConfig()
-                               .stream_type(StreamType::MultiLines)
-                               .range_type(RangeType::LineRange)
-                               .from(11)
-                               .to(30)));
-        REQUIRE(stream != nullptr);
-
-        char buffer[512];
-        std::size_t total_line_count = 0;
-
-        while (!stream->done()) {
-            std::size_t bytes_read =
-                dftu_utils_test::ok(stream->read(buffer, sizeof(buffer)));
-            if (bytes_read > 0) {
-                // Count newlines
-                for (std::size_t i = 0; i < bytes_read; i++) {
-                    if (buffer[i] == '\n') {
-                        total_line_count++;
-                    }
-                }
-            } else {
-                break;
-            }
-        }
+        const std::size_t total_line_count = newlines_read(
+            *reader, StreamType::MultiLines, RangeType::LineRange, 11, 30);
 
         CHECK(total_line_count > 0);
         CHECK(total_line_count <= 21);  // Allow slight overflow
@@ -525,32 +405,12 @@ TEST_CASE("C++ Reader Streaming API - MULTI_LINES stream" *
 }
 
 TEST_CASE("C++ Reader Streaming API - Edge cases") {
-    TestEnvironment env(100);
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
-
-    // Build index first
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-    }
-
-    auto reader = dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-    REQUIRE(reader != nullptr);
+    ReaderFixture fx(100);
+    auto& reader = fx.reader;
 
     SUBCASE("Empty range - start equals end") {
-        auto stream = dftu_utils_test::ok(
-            reader->stream(StreamConfig()
-                               .stream_type(StreamType::Bytes)
-                               .range_type(RangeType::ByteRange)
-                               .from(100)
-                               .to(100)));
+        auto stream = open_stream(*reader, StreamType::Bytes,
+                                  RangeType::ByteRange, 100, 100);
         REQUIRE(stream != nullptr);
 
         char buffer[128];
@@ -562,12 +422,9 @@ TEST_CASE("C++ Reader Streaming API - Edge cases") {
 
     SUBCASE("Range beyond file size") {
         std::size_t max_bytes = reader->max_bytes();
-        auto stream = dftu_utils_test::ok(
-            reader->stream(StreamConfig()
-                               .stream_type(StreamType::Bytes)
-                               .range_type(RangeType::ByteRange)
-                               .from(max_bytes + 1000)
-                               .to(max_bytes + 2000)));
+        auto stream =
+            open_stream(*reader, StreamType::Bytes, RangeType::ByteRange,
+                        max_bytes + 1000, max_bytes + 2000);
         REQUIRE(stream != nullptr);
 
         char buffer[128];
@@ -578,12 +435,8 @@ TEST_CASE("C++ Reader Streaming API - Edge cases") {
     }
 
     SUBCASE("Very small buffer") {
-        auto stream = dftu_utils_test::ok(
-            reader->stream(StreamConfig()
-                               .stream_type(StreamType::Bytes)
-                               .range_type(RangeType::ByteRange)
-                               .from(0)
-                               .to(100)));
+        auto stream = open_stream(*reader, StreamType::Bytes,
+                                  RangeType::ByteRange, 0, 100);
         REQUIRE(stream != nullptr);
 
         char buffer[1];
@@ -610,12 +463,8 @@ TEST_CASE("C++ Reader Streaming API - Edge cases") {
 
         // First stream to establish baseline
         {
-            auto stream = dftu_utils_test::ok(
-                reader->stream(StreamConfig()
-                                   .stream_type(StreamType::Bytes)
-                                   .range_type(RangeType::ByteRange)
-                                   .from(0)
-                                   .to(50)));
+            auto stream = open_stream(*reader, StreamType::Bytes,
+                                      RangeType::ByteRange, 0, 50);
             REQUIRE(stream != nullptr);
             first_bytes =
                 dftu_utils_test::ok(stream->read(buffer, sizeof(buffer)));
@@ -624,12 +473,8 @@ TEST_CASE("C++ Reader Streaming API - Edge cases") {
 
         // Recreate stream multiple times and verify consistency
         for (int i = 0; i < 5; i++) {
-            auto stream = dftu_utils_test::ok(
-                reader->stream(StreamConfig()
-                                   .stream_type(StreamType::Bytes)
-                                   .range_type(RangeType::ByteRange)
-                                   .from(0)
-                                   .to(50)));
+            auto stream = open_stream(*reader, StreamType::Bytes,
+                                      RangeType::ByteRange, 0, 50);
             REQUIRE(stream != nullptr);
             CHECK_FALSE(stream->done());
 
@@ -641,24 +486,8 @@ TEST_CASE("C++ Reader Streaming API - Edge cases") {
 }
 
 TEST_CASE("C++ Reader Streaming API - Format identification") {
-    TestEnvironment env;
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
-
-    // Build index first
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-    }
-
-    auto reader = dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-    REQUIRE(reader != nullptr);
+    ReaderFixture fx;
+    auto& reader = fx.reader;
 
     SUBCASE("Check format name") {
         dstd::String format = reader->format_name();
@@ -667,31 +496,15 @@ TEST_CASE("C++ Reader Streaming API - Format identification") {
     }
 
     SUBCASE("Verify metadata access") {
-        CHECK(dstd::StringView(reader->archive_path()) == gz_file);
-        CHECK(dstd::StringView(reader->index_path()) == idx_file);
+        CHECK(dstd::StringView(reader->archive_path()) == fx.gz_file);
+        CHECK(dstd::StringView(reader->index_path()) == fx.idx_file);
         CHECK(reader->max_bytes() > 0);
     }
 }
 
 TEST_CASE("C++ Reader Streaming API - Buffer Size Tests") {
-    TestEnvironment env;
-    REQUIRE(env.is_valid());
-
-    dstd::String gz_file = env.create_test_gzip_file();
-    REQUIRE(!gz_file.empty());
-
-    dstd::String idx_file = env.get_index_path(gz_file);
-
-    // Build index first
-    {
-        auto indexer =
-            dftu_utils_test::create_indexer(gz_file, idx_file, mb_to_b(0.5));
-        REQUIRE(indexer != nullptr);
-        dftu_utils_test::build_indexer(*indexer);
-    }
-
-    auto reader = dftu_utils_test::ok(ReaderFactory::create(gz_file, idx_file));
-    REQUIRE(reader != nullptr);
+    ReaderFixture fx;
+    auto& reader = fx.reader;
     std::size_t max_bytes = reader->max_bytes();
 
     dstd::Vector<std::size_t> buffer_sizes = {
@@ -704,166 +517,21 @@ TEST_CASE("C++ Reader Streaming API - Buffer Size Tests") {
     };
 
     SUBCASE("BYTES stream with different buffer sizes") {
-        // Get reference data with default buffer
-        dstd::String reference_data;
-        {
-            auto stream = dftu_utils_test::ok(
-                reader->stream(StreamConfig()
-                                   .stream_type(StreamType::Bytes)
-                                   .range_type(RangeType::ByteRange)
-                                   .from(0)
-                                   .to(max_bytes)
-                                   .buffer_size(0)));
-
-            dstd::Vector<char> buffer(512 * 1024);
-            while (!stream->done()) {
-                std::size_t bytes_read = dftu_utils_test::ok(
-                    stream->read(buffer.data(), buffer.size()));
-                if (bytes_read > 0) {
-                    reference_data.append(buffer.data(), bytes_read);
-                }
-            }
-        }
-
-        for (std::size_t buf_size : buffer_sizes) {
-            INFO("Testing BYTES stream with buffer size: ", buf_size);
-
-            auto stream = dftu_utils_test::ok(
-                reader->stream(StreamConfig()
-                                   .stream_type(StreamType::Bytes)
-                                   .range_type(RangeType::ByteRange)
-                                   .from(0)
-                                   .to(max_bytes)
-                                   .buffer_size(buf_size)));
-
-            dstd::String data;
-            dstd::Vector<char> buffer(512 * 1024);
-            while (!stream->done()) {
-                std::size_t bytes_read = dftu_utils_test::ok(
-                    stream->read(buffer.data(), buffer.size()));
-                if (bytes_read > 0) {
-                    data.append(buffer.data(), bytes_read);
-                }
-            }
-
-            CHECK(data.size() == reference_data.size());
-            CHECK(data == reference_data);
-        }
+        check_buffer_sizes("BYTES", buffer_sizes, [&](std::size_t buf_size) {
+            return bytes_with_buffer(*reader, max_bytes, buf_size);
+        });
     }
 
     SUBCASE("LINE stream with different buffer sizes") {
-        // Get reference lines with default buffer
-        dstd::Vector<dstd::String> reference_lines;
-        {
-            auto stream = dftu_utils_test::ok(
-                reader->stream(StreamConfig()
-                                   .stream_type(StreamType::Line)
-                                   .range_type(RangeType::LineRange)
-                                   .from(1)
-                                   .to(50)
-                                   .buffer_size(0)));
-
-            char buffer[4096];
-            while (!stream->done()) {
-                std::size_t bytes_read = dftu_utils_test::ok(
-                    stream->read(buffer, sizeof(buffer) - 1));
-                if (bytes_read > 0) {
-                    buffer[bytes_read] = '\0';
-                    reference_lines.push_back(dstd::String(buffer, bytes_read));
-                }
-            }
-        }
-
-        for (std::size_t buf_size : buffer_sizes) {
-            INFO("Testing LINE stream with buffer size: ", buf_size);
-
-            auto stream = dftu_utils_test::ok(
-                reader->stream(StreamConfig()
-                                   .stream_type(StreamType::Line)
-                                   .range_type(RangeType::LineRange)
-                                   .from(1)
-                                   .to(50)
-                                   .buffer_size(buf_size)));
-
-            dstd::Vector<dstd::String> lines;
-            char buffer[4096];
-            while (!stream->done()) {
-                std::size_t bytes_read = dftu_utils_test::ok(
-                    stream->read(buffer, sizeof(buffer) - 1));
-                if (bytes_read > 0) {
-                    buffer[bytes_read] = '\0';
-                    lines.push_back(dstd::String(buffer, bytes_read));
-                }
-            }
-
-            CHECK(lines.size() == reference_lines.size());
-            CHECK(lines == reference_lines);
-        }
+        check_buffer_sizes("LINE", buffer_sizes, [&](std::size_t buf_size) {
+            return line_reads_with_buffer(*reader, buf_size);
+        });
     }
 
     SUBCASE("MULTI_LINES stream with different buffer sizes") {
-        // Get reference lines with default buffer
-        dstd::Vector<dstd::String> reference_lines;
-        {
-            auto stream = dftu_utils_test::ok(
-                reader->stream(StreamConfig()
-                                   .stream_type(StreamType::MultiLines)
-                                   .range_type(RangeType::LineRange)
-                                   .from(1)
-                                   .to(50)
-                                   .buffer_size(0)));
-
-            dstd::Vector<char> buffer(64 * 1024);
-            dstd::String content;
-            while (!stream->done()) {
-                std::size_t bytes_read = dftu_utils_test::ok(
-                    stream->read(buffer.data(), buffer.size()));
-                if (bytes_read > 0) {
-                    content.append(buffer.data(), bytes_read);
-                }
-            }
-
-            dftu_utils_test::LineStream ss(content);
-            dstd::String line;
-            while (ss.next(line)) {
-                if (!line.empty()) {
-                    reference_lines.push_back(line);
-                }
-            }
-        }
-
-        for (std::size_t buf_size : buffer_sizes) {
-            INFO("Testing MULTI_LINES stream with buffer size: ", buf_size);
-
-            auto stream = dftu_utils_test::ok(
-                reader->stream(StreamConfig()
-                                   .stream_type(StreamType::MultiLines)
-                                   .range_type(RangeType::LineRange)
-                                   .from(1)
-                                   .to(50)
-                                   .buffer_size(buf_size)));
-
-            dstd::Vector<char> buffer(64 * 1024);
-            dstd::String content;
-            while (!stream->done()) {
-                std::size_t bytes_read = dftu_utils_test::ok(
-                    stream->read(buffer.data(), buffer.size()));
-                if (bytes_read > 0) {
-                    content.append(buffer.data(), bytes_read);
-                }
-            }
-
-            dstd::Vector<dstd::String> lines;
-            dftu_utils_test::LineStream ss(content);
-            dstd::String line;
-            while (ss.next(line)) {
-                if (!line.empty()) {
-                    lines.push_back(line);
-                }
-            }
-
-            CHECK(lines.size() == reference_lines.size());
-            CHECK(lines == reference_lines);
-        }
+        check_buffer_sizes(
+            "MULTI_LINES", buffer_sizes, [&](std::size_t buf_size) {
+                return multi_lines_with_buffer(*reader, buf_size);
+            });
     }
 }

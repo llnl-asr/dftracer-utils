@@ -14,6 +14,7 @@
 #include <simdjson.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/views/fold_event_helpers.h>
 #include <trace/views/test_view_common.h>
 
 #include <fstream>
@@ -26,36 +27,9 @@ using namespace test_view_common;
 
 using namespace dftracer::utils::trace::views::detail;
 using namespace dftracer::utils::trace::index::extensions;
+using namespace fold_event_helpers;
 
 namespace {
-
-FoldEvent extract_fold_event(simdjson::dom::element root,
-                             dstd::StringIntern& intern, bool needs_args,
-                             const dstd::Vector<dstd::String>* extra = nullptr,
-                             bool capture_schema = false) {
-    FoldEvent ev;
-    extract_fold_event_into(ev, root, intern, needs_args, extra,
-                            capture_schema);
-    return ev;
-}
-
-dstd::String padded(dstd::String s) {
-    s.resize(s.size() + simdjson::SIMDJSON_PADDING, '\0');
-    return s;
-}
-
-dstd::Vector<FoldEvent> fold_events_of(dstd::Span<const dstd::String> lines,
-                                       dstd::StringIntern& intern) {
-    dstd::Vector<FoldEvent> out;
-    simdjson::dom::parser parser;
-    for (const auto& l : lines) {
-        dstd::String buf = padded(l);
-        auto doc = parser.parse(buf.data(), l.size(), false);
-        REQUIRE_FALSE(doc.error());
-        out.push_back(extract_fold_event(doc.value_unsafe(), intern, true));
-    }
-    return out;
-}
 
 // Every kind of dftracer metadata, with `ph` written as a letter and as a
 // number, between data events.
@@ -162,9 +136,7 @@ TEST_SUITE("RowSetFold") {
         const dstd::String gz = write_trace(env, trace_lines());
         const auto ixr = dftu_utils_test::ok(
             trace::index::Indexer::open({dstd::String(dstd::StringView(gz))}));
-        const View v = View::from_file(
-            dstd::String(gz),
-            dstd::String(dstd::String(determine_index_path(gz, ""))));
+        const View v = view_of(gz);
         for (const char* name : {"files", "hosts", "strings", "ranks"}) {
             CAPTURE(name);
             const dataframe::DataFrame stored =
@@ -192,9 +164,7 @@ TEST_SUITE("RowSetFold") {
         const dstd::String gz = write_trace(env, lines);
         const auto ixr = dftu_utils_test::ok(
             trace::index::Indexer::open({dstd::String(dstd::StringView(gz))}));
-        const View v = View::from_file(
-            dstd::String(gz),
-            dstd::String(dstd::String(determine_index_path(gz, ""))));
+        const View v = view_of(gz);
         const dataframe::DataFrame stored =
             dftu_utils_test::ok(ixr.rowset("runs"));
         CHECK(rows_of(stored) ==
@@ -211,12 +181,9 @@ TEST_SUITE("RowSetFold") {
             lines.push_back(
                 R"({"gtype":"func","run":"ab","path":"main;f","ts":1,"depth":1,"count":2})");
         const dstd::String gz = write_trace(env, lines, /*build=*/false);
-        const View v =
-            View::from_file(
-                dstd::String(gz),
-                dstd::String(dstd::String(determine_index_path(gz, ""))))
-                .group_by({GroupKey::field("gtype")})
-                .agg({{AggOp::Count, "", "n"}});
+        const View v = view_of(gz)
+                           .group_by({GroupKey::field("gtype")})
+                           .agg({{AggOp::Count, "", "n"}});
         for (int touch = 0; touch < 2; ++touch) {
             CAPTURE(touch);
             const dataframe::DataFrame f =
@@ -229,7 +196,7 @@ TEST_SUITE("RowSetFold") {
         dstd::StringIntern intern;
         auto lines = trace_lines();
         lines.push_back(lines[0]);
-        auto events = fold_events_of(lines, intern);
+        auto events = events_of(lines, intern);
         RowSetFold fold(intern,
                         trace::index::indexed_rowsets(dftu_utils_test::ok_ref(
                             trace::index::get_schema("dftracer"))));
@@ -245,7 +212,7 @@ TEST_SUITE("RowSetFold") {
 
     TEST_CASE("a fold over budget keeps no rows") {
         dstd::StringIntern intern;
-        auto events = fold_events_of(trace_lines(), intern);
+        auto events = events_of(trace_lines(), intern);
         RowSetFold fold(intern,
                         trace::index::indexed_rowsets(dftu_utils_test::ok_ref(
                             trace::index::get_schema("dftracer"))),
@@ -261,7 +228,7 @@ TEST_SUITE("RowSetFold") {
 
     TEST_CASE("a dropped unit leaves no rows") {
         dstd::StringIntern intern;
-        auto events = fold_events_of(trace_lines(), intern);
+        auto events = events_of(trace_lines(), intern);
         RowSetFold fold(intern,
                         trace::index::indexed_rowsets(dftu_utils_test::ok_ref(
                             trace::index::get_schema("dftracer"))));
@@ -291,9 +258,10 @@ TEST_SUITE("RowSetFold") {
             auto doc = parser.parse(buf.data(), line.size(), false);
             REQUIRE_FALSE(doc.error());
             FoldEvent ev;
-            decode_record_into(ev, doc.value_unsafe(), intern, true, nullptr,
-                               &genesis, nullptr, INDEX_MAX_CHILDREN, nullptr,
-                               skip);
+            decode_record_into(ev, doc.value_unsafe(), intern,
+                               {.record_schema = &genesis,
+                                .max_children = INDEX_MAX_CHILDREN,
+                                .skip_never_indexed = skip});
             const std::uint32_t id = intern.get_or_insert("dur.sketch");
             bool cataloged = false;
             for (const auto& [leaf, tag] : ev.schema_leaves)
@@ -317,9 +285,7 @@ TEST_SUITE("RowSetFold") {
         const dstd::String gz = write_trace(env, lines);
         const auto ixr = dftu_utils_test::ok(
             trace::index::Indexer::open({dstd::String(dstd::StringView(gz))}));
-        const View v = View::from_file(
-            dstd::String(gz),
-            dstd::String(dstd::String(determine_index_path(gz, ""))));
+        const View v = view_of(gz);
         const dataframe::DataFrame f = dftu_utils_test::ok(
             v.duql("where dur.sketch == \"SK7\" | select path, dur.count")
                 .collect()

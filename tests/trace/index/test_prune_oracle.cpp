@@ -39,6 +39,7 @@
 #include <mmix_lcg.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/trace_index_helpers.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -140,15 +141,9 @@ dstd::String write_trace(dstd::CStringView dir, int seed, int events) {
             HHASH[host], SHASH[pid % 2]);
     }
     out += "]\n";
-    const auto plain =
-        dstd::String(dir) + "/trace" + dstd::to_string(seed) + ".pfw";
-    dstd::fs::write_file(dstd::PathView(plain), out).discard();
-    const auto gz = plain + ".gz";
     const std::size_t member = seed == 3 ? LARGE_MEMBER_BYTES : MEMBER_BYTES;
-    REQUIRE(
-        dftu_utils_test::compress_file_to_gzip_multimember(plain, gz, member));
-    dstd::fs::remove(plain).discard();
-    return gz;
+    return trace_index_helpers::write_multimember_gz(
+        dir, "trace" + dstd::to_string(seed) + ".pfw", out, member);
 }
 
 const dstd::Vector<dstd::String> QUERIES = {
@@ -319,26 +314,9 @@ dstd::String recording_path() {
 
 std::size_t count_json(dstd::CStringView trace, dstd::CStringView index_dir,
                        dstd::StringView text, bool skip_pruning) {
-    auto run = [&]() -> coro::CoroTask<std::size_t> {
-        trace::reader::TraceReader reader(
-            {.file_path = dstd::String(trace),
-             .index_dir = dstd::String(index_dir)});
-        trace::reader::ReadConfig cfg;
-        cfg.query = text;
-        cfg.skip_pruning = skip_pruning;
-        cfg.buffer_size = SCAN_BUFFER_BYTES;
-        auto gen = dftu_utils_test::ok_items(reader.read_json(cfg));
-        std::size_t n = 0;
-        while (true) {
-            auto line = co_await gen.next();
-            if (!line) break;
-            ++n;
-        }
-        co_return n;
-    };
-    return dftu_utils_test::ok(run().get());
+    return trace_index_helpers::count_rows(trace, index_dir, text, skip_pruning,
+                                           SCAN_BUFFER_BYTES);
 }
-
 coro::CoroTask<std::uint64_t> scan_unit(
     const trace::views::detail::ScanUnit& u,
     const trace::views::ViewDefinition& vdef) {

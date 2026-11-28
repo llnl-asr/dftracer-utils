@@ -245,6 +245,31 @@ LazyFrame gen(std::int64_t rows, std::int64_t keys, std::uint64_t seed = 1,
     return LazyFrame::scan(dstd::make_shared<GenSource>(rows, keys, seed, pad));
 }
 
+dftu_window_spec frame_spec(dftu_window_func func, dstd::CStringView value,
+                            dstd::CStringView out, std::int64_t pre,
+                            std::int64_t fol, bool range = false) {
+    dftu_window_spec w{};
+    w.func = func;
+    w.value = value.c_str();
+    w.out = out.c_str();
+    w.param.frame = {
+        0,   pre,
+        fol, range ? DFTU_WINDOW_FRAME_RANGE : DFTU_WINDOW_FRAME_ROWS,
+        0.5, nullptr};
+    return w;
+}
+
+// The window op over `specs`, ordered by "t" with no partition key.
+LazyFrame window_plan(const LazyFrame& b,
+                      dstd::Span<const dftu_window_spec> specs) {
+    const char* order[] = {"t"};
+    OpArgs args;
+    args.strlist(1, {}).strlist(2, {order, 1}).winlist(3, specs);
+    dstd::Vector<dstd::String> names = b.schema();
+    for (const dftu_window_spec& w : specs) names.emplace_back(w.out);
+    return b.frame_op("dftu.frame.window", args, {}, names);
+}
+
 using Recipe = LazyFrame (*)(const LazyFrame& base);
 
 // Keys are nearly unique (many groups) so a group-by or a distinct cannot fit
@@ -444,40 +469,19 @@ const dstd::Map<dstd::String, Recipe>& recipes() {
              last.value = "v";
              last.out = "last";
              const dstd::Vector<dftu_window_spec> specs{var, run, first, last};
-             const char* order[] = {"t"};
-             OpArgs args;
-             args.strlist(1, {}).strlist(2, {order, 1}).winlist(3, specs);
-             dstd::Vector<dstd::String> names = b.schema();
-             for (const dftu_window_spec& w : specs) names.emplace_back(w.out);
-             return b.frame_op("dftu.frame.window", args, {}, names);
+             return window_plan(b, specs);
          }},
         // One partition far past the budget, with the frames that read to its
         // end or over all of it, and a text minimum from its start.
         {"window_end",
          [](const LazyFrame& b) {
-             const auto frame =
-                 [](dftu_window_func func, dstd::CStringView value,
-                    dstd::CStringView out, std::int64_t pre, std::int64_t fol) {
-                     dftu_window_spec w{};
-                     w.func = func;
-                     w.value = value.c_str();
-                     w.out = out.c_str();
-                     w.param.frame = {0,   pre,    fol, DFTU_WINDOW_FRAME_ROWS,
-                                      0.5, nullptr};
-                     return w;
-                 };
              const std::int64_t ALL = DFTU_WINDOW_UNBOUNDED;
              const dstd::Vector<dftu_window_spec> specs{
-                 frame(DFTU_WINDOW_FRAME_VAR, "v", "var", ALL, ALL),
-                 frame(DFTU_WINDOW_FRAME_SUM, "v", "rest", 3, ALL),
-                 frame(DFTU_WINDOW_FRAME_COUNT, "v", "left", 0, ALL),
-                 frame(DFTU_WINDOW_FRAME_MIN, "s", "lo", ALL, 0)};
-             const char* order[] = {"t"};
-             OpArgs args;
-             args.strlist(1, {}).strlist(2, {order, 1}).winlist(3, specs);
-             dstd::Vector<dstd::String> names = b.schema();
-             for (const dftu_window_spec& w : specs) names.emplace_back(w.out);
-             return b.frame_op("dftu.frame.window", args, {}, names);
+                 frame_spec(DFTU_WINDOW_FRAME_VAR, "v", "var", ALL, ALL),
+                 frame_spec(DFTU_WINDOW_FRAME_SUM, "v", "rest", 3, ALL),
+                 frame_spec(DFTU_WINDOW_FRAME_COUNT, "v", "left", 0, ALL),
+                 frame_spec(DFTU_WINDOW_FRAME_MIN, "s", "lo", ALL, 0)};
+             return window_plan(b, specs);
          }},
         // One partition far past the budget, with the frames that read to its
         // end and need the rows ahead: a min and a max (text too) from each
@@ -485,37 +489,16 @@ const dstd::Map<dstd::String, Recipe>& recipes() {
         // kernel's steps, and a text maximum that reads rows ahead.
         {"window_suffix",
          [](const LazyFrame& b) {
-             const auto frame = [](dftu_window_func func,
-                                   dstd::CStringView value,
-                                   dstd::CStringView out, std::int64_t pre,
-                                   std::int64_t fol, bool range = false) {
-                 dftu_window_spec w{};
-                 w.func = func;
-                 w.value = value.c_str();
-                 w.out = out.c_str();
-                 w.param.frame = {
-                     0,
-                     pre,
-                     fol,
-                     range ? DFTU_WINDOW_FRAME_RANGE : DFTU_WINDOW_FRAME_ROWS,
-                     0.5,
-                     nullptr};
-                 return w;
-             };
              const std::int64_t ALL = DFTU_WINDOW_UNBOUNDED;
              const dstd::Vector<dftu_window_spec> specs{
-                 frame(DFTU_WINDOW_FRAME_MIN, "v", "lo", 3, ALL),
-                 frame(DFTU_WINDOW_FRAME_MAX, "s", "hi", 2, ALL),
-                 frame(DFTU_WINDOW_FRAME_VAR, "v", "var", 1, ALL),
-                 frame(DFTU_WINDOW_FRAME_COUNT, "v", "near", 50, ALL, true),
-                 frame(DFTU_WINDOW_FRAME_MEAN, "v", "avg", 10, ALL, true),
-                 frame(DFTU_WINDOW_FRAME_MAX, "s", "ahead", ALL, 2)};
-             const char* order[] = {"t"};
-             OpArgs args;
-             args.strlist(1, {}).strlist(2, {order, 1}).winlist(3, specs);
-             dstd::Vector<dstd::String> names = b.schema();
-             for (const dftu_window_spec& w : specs) names.emplace_back(w.out);
-             return b.frame_op("dftu.frame.window", args, {}, names);
+                 frame_spec(DFTU_WINDOW_FRAME_MIN, "v", "lo", 3, ALL),
+                 frame_spec(DFTU_WINDOW_FRAME_MAX, "s", "hi", 2, ALL),
+                 frame_spec(DFTU_WINDOW_FRAME_VAR, "v", "var", 1, ALL),
+                 frame_spec(DFTU_WINDOW_FRAME_COUNT, "v", "near", 50, ALL,
+                            true),
+                 frame_spec(DFTU_WINDOW_FRAME_MEAN, "v", "avg", 10, ALL, true),
+                 frame_spec(DFTU_WINDOW_FRAME_MAX, "s", "ahead", ALL, 2)};
+             return window_plan(b, specs);
          }},
         {"compare_agg",
          [](const LazyFrame& b) {

@@ -202,15 +202,22 @@ class StatsArgParse : public dftracer::utils::cli::ArgParse {
 
    private:
     static StatisticsQueryType parse_report_type_str(dstd::StringView s) {
-        if (s == "summary") return StatisticsQueryType::Summary;
-        if (s == "categories") return StatisticsQueryType::Categories;
-        if (s == "names") return StatisticsQueryType::Names;
-        if (s == "pid_tids") return StatisticsQueryType::PidTids;
-        if (s == "time_range") return StatisticsQueryType::TimeRange;
-        if (s == "duration") return StatisticsQueryType::DurationStats;
-        if (s == "top-names") return StatisticsQueryType::TopNNames;
-        if (s == "top-categories") return StatisticsQueryType::TopNCategories;
-        if (s == "detailed") return StatisticsQueryType::Detailed;
+        struct Named {
+            dstd::StringView name;
+            StatisticsQueryType type;
+        };
+        static constexpr Named TYPES[] = {
+            {"summary", StatisticsQueryType::Summary},
+            {"categories", StatisticsQueryType::Categories},
+            {"names", StatisticsQueryType::Names},
+            {"pid_tids", StatisticsQueryType::PidTids},
+            {"time_range", StatisticsQueryType::TimeRange},
+            {"duration", StatisticsQueryType::DurationStats},
+            {"top-names", StatisticsQueryType::TopNNames},
+            {"top-categories", StatisticsQueryType::TopNCategories},
+            {"detailed", StatisticsQueryType::Detailed}};
+        for (const Named& t : TYPES)
+            if (s == t.name) return t.type;
         return StatisticsQueryType::Summary;
     }
 };
@@ -334,6 +341,16 @@ static dstd::String resolve_display_key(
         }
     }
     return dstd::String(key);
+}
+
+// resolve_display_key cut to 30 columns.
+static dstd::String shortened_display_key(
+    dstd::StringView key,
+    const dstd::HashMap<dstd::String, dstd::String>& hash_resolutions) {
+    dstd::String display_key = resolve_display_key(key, hash_resolutions);
+    if (display_key.size() > 30)
+        display_key = dstd::fmt<"{}...">(display_key.substr(0, 27));
+    return display_key;
 }
 
 // Header plus the optional summary sections (time span, categories, PID:TID).
@@ -482,11 +499,8 @@ static void print_detailed_grouped_duration(
 
             for (std::size_t i = 0; i < show; ++i) {
                 const auto& [key, dist] = entries[i];
-                dstd::String display_key =
-                    resolve_display_key(key, hash_resolutions);
-                if (display_key.size() > 30) {
-                    display_key = dstd::fmt<"{}...">(display_key.substr(0, 27));
-                }
+                const dstd::String display_key =
+                    shortened_display_key(key, hash_resolutions);
 
                 bool has_sketch = !dist->sketch.empty();
                 double sk_min = has_sketch ? dist->sketch.min() : 0.0;
@@ -595,11 +609,8 @@ static void print_detailed_grouped_io(
 
             for (std::size_t i = 0; i < show; ++i) {
                 const auto& [key, io] = sorted_io[i];
-                dstd::String display_key =
-                    resolve_display_key(key, hash_resolutions);
-                if (display_key.size() > 30) {
-                    display_key = dstd::fmt<"{}...">(display_key.substr(0, 27));
-                }
+                const dstd::String display_key =
+                    shortened_display_key(key, hash_resolutions);
 
                 const dstd::String size_mean =
                     common::human_bytes(io->size.mean());

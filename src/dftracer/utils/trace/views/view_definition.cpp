@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/json/json_escape.h>
 #include <dftracer/utils/trace/internal/utils.h>
@@ -6,6 +7,7 @@
 #include <simdjson.h>
 
 #include <cstdlib>
+#include <utility>
 
 namespace dftracer::utils::trace::views {
 
@@ -71,23 +73,17 @@ ViewDefinition ViewDefinition::from_json(dstd::StringView json) {
         return view_def;
     }
 
-    auto name_result = root["name"];
-    if (!name_result.error() && name_result.value_unsafe().is_string()) {
-        view_def.name = dstd::String(
-            name_result.value_unsafe().get_string().value_unsafe());
-    }
-
-    auto desc_result = root["description"];
-    if (!desc_result.error() && desc_result.value_unsafe().is_string()) {
-        view_def.description = dstd::String(
-            desc_result.value_unsafe().get_string().value_unsafe());
-    }
-
-    auto query_result = root["duql"];
-    if (!query_result.error() && query_result.value_unsafe().is_string()) {
-        view_def.with_query(dstd::String(
-            query_result.value_unsafe().get_string().value_unsafe()));
-    }
+    const auto text_of =
+        [&](dstd::StringView key) -> dstd::Optional<dstd::String> {
+        auto member = root[key];
+        if (member.error() || !member.value_unsafe().is_string())
+            return dstd::nullopt;
+        return dstd::String(member.value_unsafe().get_string().value_unsafe());
+    };
+    if (auto name = text_of("name")) view_def.name = std::move(*name);
+    if (auto description = text_of("description"))
+        view_def.description = std::move(*description);
+    if (auto query = text_of("duql")) view_def.with_query(std::move(*query));
 
     auto all_result = root["all"];
     if (!all_result.error() && all_result.value_unsafe().is_bool()) {

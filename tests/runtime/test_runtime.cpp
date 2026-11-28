@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <runtime/sum_reduce.h>
 #include <task_result.h>
 
 #include <atomic>
@@ -67,17 +68,9 @@ TEST_CASE("Runtime - parallel_for covers the range exactly once") {
 TEST_CASE("Runtime - parallel_reduce matches a serial sum") {
     Runtime rt(4);
     const std::int64_t n = 200000;
-    std::int64_t expected = 0;
-    for (std::int64_t i = 0; i < n; ++i) expected += i;
-    std::int64_t got = dftu_utils_test::ok(rt.parallel_reduce(
-        n, 4096, std::int64_t{0},
-        [](std::int64_t b, std::int64_t e) {
-            std::int64_t s = 0;
-            for (std::int64_t i = b; i < e; ++i) s += i;
-            return s;
-        },
-        [](std::int64_t a, std::int64_t b) { return a + b; }));
-    CHECK(got == expected);
+    std::int64_t got =
+        dftu_utils_test::ok(runtime_test::parallel_sum(rt, n, 4096));
+    CHECK(got == runtime_test::serial_sum(n));
 }
 
 TEST_CASE("Runtime - parallel_for is serial for a single chunk") {

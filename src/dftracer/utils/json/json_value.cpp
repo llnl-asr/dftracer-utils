@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/json/json_value.h>
+#include <dftracer/utils/json/path_index.h>
 
 #include <cstddef>
 
@@ -21,13 +22,11 @@ JsonValue JsonValue::at(dstd::StringView path) const {
         if (*p == '[') {
             ++p;
             std::size_t idx = 0;
-            bool any = false;
-            while (p < pend && *p >= '0' && *p <= '9') {
-                idx = idx * 10 + static_cast<std::size_t>(*p - '0');
-                ++p;
-                any = true;
-            }
-            if (p < pend && *p == ']') ++p;
+            std::size_t used = 0;
+            const bool any = detail::read_bracket_index(
+                dstd::StringView(p, static_cast<std::size_t>(pend - p)), used,
+                idx);
+            p += used;
             if (!any) return JsonValue();
             current = current[idx];
             if (!current.exists()) return JsonValue();
@@ -43,16 +42,8 @@ JsonValue JsonValue::at(dstd::StringView path) const {
         // lookup found nothing and the current node is an array (e.g.
         // "tags.0.name").
         if (!next.exists() && current.is_array()) {
-            bool all_digits = !key_sv.empty();
             std::size_t idx = 0;
-            for (char c : key_sv) {
-                if (c < '0' || c > '9') {
-                    all_digits = false;
-                    break;
-                }
-                idx = idx * 10 + static_cast<std::size_t>(c - '0');
-            }
-            if (all_digits) next = current[idx];
+            if (detail::read_digit_key(key_sv, idx)) next = current[idx];
         }
         // Flat-key fallback: an object member name may itself contain dots
         // (e.g. the arg key "cqe.raw_ns" is one flat member, not a nested

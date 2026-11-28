@@ -28,6 +28,21 @@ static void take_message(dftu_ctx* ctx, const dftu_test_harness* hn,
     hn->ctx_message(ctx, report->message, sizeof(report->message));
 }
 
+/* Registers `ns` on the report; 0 when the host refused it. */
+static int open_ns(dftu_ctx* ctx, const dftu_plugin_host* host,
+                   const dftu_test_harness* hn, const dftu_svc_store* e,
+                   const char* ns, dftu_store_ns_t** out,
+                   dftu_store_report* report) {
+    report->status =
+        e->ns(ctx, host->h, ns, 1, DFTU_STORE_FOLD_NONE, 0, 0, out);
+    if (report->status < 0) {
+        take_message(ctx, hn, report);
+        return 0;
+    }
+    report->namespace_registered = 1;
+    return 1;
+}
+
 /* One copy of scope `path` in namespace `ns` at key `key`: put `value` and
  * commit. */
 void dftu_test_store_write_at(dftu_ctx* ctx, const dftu_plugin_host* host,
@@ -45,12 +60,7 @@ void dftu_test_store_write_at(dftu_ctx* ctx, const dftu_plugin_host* host,
     const char* paths[1] = {path};
     dftu_store_scope scope = {DFTU_STORE_SCOPE_FILE, paths, 1};
 
-    report->status = e->ns(ctx, host->h, ns, 1, DFTU_STORE_FOLD_NONE, 0, 0, &n);
-    if (report->status < 0) {
-        take_message(ctx, hn, report);
-        return;
-    }
-    report->namespace_registered = 1;
+    if (!open_ns(ctx, host, hn, e, ns, &n, report)) return;
     if (e->batch(ctx, host->h, n, &scope, 7, sources, sources ? 1 : 0, &b) <
         0) {
         take_message(ctx, hn, report);
@@ -100,12 +110,7 @@ void dftu_test_store_read(dftu_ctx* ctx, const dftu_plugin_host* host,
     const char* paths[1] = {path};
     dftu_store_scope scope = {DFTU_STORE_SCOPE_FILE, paths, 1};
 
-    report->status = e->ns(ctx, host->h, ns, 1, DFTU_STORE_FOLD_NONE, 0, 0, &n);
-    if (report->status < 0) {
-        take_message(ctx, hn, report);
-        return;
-    }
-    report->namespace_registered = 1;
+    if (!open_ns(ctx, host, hn, e, ns, &n, report)) return;
     if (e->snapshot(ctx, host->h, &s) < 0) {
         take_message(ctx, hn, report);
         e->ns_free(n);
@@ -130,12 +135,7 @@ void dftu_test_store_probe(dftu_ctx* ctx, const dftu_plugin_host* host,
     const dftu_svc_store* e = store_of(ctx, host, report);
     if (e == NULL) return;
     dftu_store_ns_t* n = NULL;
-    report->status = e->ns(ctx, host->h, ns, 1, DFTU_STORE_FOLD_NONE, 0, 0, &n);
-    if (report->status < 0) {
-        take_message(ctx, hn, report);
-        return;
-    }
-    report->namespace_registered = 1;
+    if (!open_ns(ctx, host, hn, e, ns, &n, report)) return;
     e->ns_free(n);
 }
 
@@ -257,12 +257,7 @@ dftu_status dftu_test_store_make_batch(dftu_ctx* ctx,
     const char* paths[1] = {path};
     dftu_store_scope scope = {DFTU_STORE_SCOPE_FILE, paths, 1};
     dftu_store_ns_t* n = NULL;
-    report->status = e->ns(ctx, host->h, ns, 1, DFTU_STORE_FOLD_NONE, 0, 0, &n);
-    if (report->status < 0) {
-        take_message(ctx, hn, report);
-        return report->status;
-    }
-    report->namespace_registered = 1;
+    if (!open_ns(ctx, host, hn, e, ns, &n, report)) return report->status;
     report->status = e->batch(ctx, host->h, n, &scope, 0, NULL, 0, out);
     e->ns_free(n);
     if (report->status < 0) take_message(ctx, hn, report);
@@ -296,13 +291,7 @@ void dftu_test_store_probe_ns(dftu_ctx* ctx, const dftu_plugin_host* host,
     *out = NULL;
     const dftu_svc_store* e = store_of(ctx, host, report);
     if (e == NULL) return;
-    report->status =
-        e->ns(ctx, host->h, ns, 1, DFTU_STORE_FOLD_NONE, 0, 0, out);
-    if (report->status < 0) {
-        take_message(ctx, hn, report);
-        return;
-    }
-    report->namespace_registered = 1;
+    open_ns(ctx, host, hn, e, ns, out, report);
 }
 
 /* Use a namespace handle the test holds with `host`: a batch over `path`. */

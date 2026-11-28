@@ -4,11 +4,22 @@
 
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/trace/index/store/internal/payload_codec.h>
 #include <dftracer/utils/trace/index/store/types.h>
 
 #include <cstdint>
 
 namespace dftracer::utils::trace::index::store::internal {
+
+/// Writes the scalar head every statistics value starts with: the counts,
+/// the duration moments, the duration sketch and its histogram.
+void append_stats_head(
+    dstd::String& value,
+    const trace::index::schemas::dft::ChunkStatistics& stats);
+
+/// Reads what @ref append_stats_head wrote into @p stats.
+void read_stats_head(Cursor& cursor,
+                     trace::index::schemas::dft::ChunkStatistics& stats);
 
 dstd::String encode_file_scalar_stats_value(
     const trace::index::schemas::dft::ChunkStatistics& stats,

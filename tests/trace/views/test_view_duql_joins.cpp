@@ -83,40 +83,9 @@ dstd::String write_records(TestEnvironment& env, dstd::StringView name,
     return gz;
 }
 
-View view_of(dstd::CStringView gz) {
-    return View::from_file(
-        dstd::String(gz),
-        dstd::String(dstd::String(determine_index_path(gz, ""))));
-}
+using test_view_common::flat_frame;
 
-dataframe::DataFrame frame(const View& v) {
-    dataframe::DataFrame f = run(v.lazy().collect());
-    for (auto& c : f.columns)
-        if (!c.is_flat()) c = c.materialize();
-    return f;
-}
-
-// Row `r` of column `name` as text: `null`, a string, or a number.
-dstd::String cell(const dataframe::DataFrame& f, std::int64_t r,
-                  dstd::StringView name) {
-    const auto i = bcol(f, name);
-    REQUIRE(i >= 0);
-    const auto& c = f.columns[static_cast<std::size_t>(i)];
-    if (c.is_null(r)) return "null";
-    if (c.type() == dataframe::TypeId::String) return bstr(f, r, name);
-    const double d = bnum(f, r, name);
-    if (d == static_cast<double>(static_cast<long long>(d)))
-        return dstd::to_string(static_cast<long long>(d));
-    return dstd::to_string(d);
-}
-
-dstd::Vector<dstd::String> column(const dataframe::DataFrame& f,
-                                  dstd::StringView name) {
-    dstd::Vector<dstd::String> out;
-    for (std::int64_t r = 0; r < f.num_rows(); ++r)
-        out.push_back(cell(f, r, name));
-    return out;
-}
+using test_view_common::column_texts;
 
 dstd::Vector<dstd::String> sorted(dstd::Vector<dstd::String> v) {
     std::sort(v.begin(), v.end());
@@ -179,19 +148,17 @@ TEST_SUITE("View duql joins") {
                 o << R"({"ph":4,"name":"FH","pid":1,"tid":1,"args":{"name":"/f)"
                   << i << R"(","value":")" << i << R"("}})" << "\n";
         }
-        const dstd::String gz = pfw + ".gz";
-        dftu_utils_test::compress_file_to_gzip(pfw, gz);
-        dstd::fs::remove(pfw).discard();
+        const dstd::String gz = test_view_common::gzip_pfw(pfw);
         const View v = view_of(gz);
-        const auto f = frame(v.duql(
+        const auto f = flat_frame(v.duql(
             R"(let fh = from all | where ph == 4 and name == "FH"; from fh | agg { n = count() })"));
         REQUIRE(f.num_rows() == 1);
         CHECK(bnum(f, 0, "n") == 2);
-        const auto d = frame(v.duql(
+        const auto d = flat_frame(v.duql(
             R"(let fh = where ph == 4 and name == "FH"; from fh | agg { n = count() })"));
         REQUIRE(d.num_rows() == 1);
         CHECK(bnum(d, 0, "n") == 0);
-        CHECK(frame(v.duql(R"(where ph == 4)")).num_rows() == 0);
+        CHECK(flat_frame(v.duql(R"(where ph == 4)")).num_rows() == 0);
     }
 
     TEST_CASE("a correlated sub-query on a trace with no index yet") {
@@ -219,9 +186,7 @@ TEST_SUITE("View duql joins") {
                       << i << R"(,"dur":)" << dur << R"(,"args":{}})" << "\n";
                 }
             }
-            const dstd::String gz = pfw + ".gz";
-            dftu_utils_test::compress_file_to_gzip(pfw, gz);
-            dstd::fs::remove(pfw).discard();
+            const dstd::String gz = test_view_common::gzip_pfw(pfw);
             REQUIRE_FALSE(
                 dstd::fs::exists(dstd::String(determine_index_path(gz, "")))
                     .value());
@@ -232,11 +197,11 @@ TEST_SUITE("View duql joins") {
                     want.push_back(dstd::to_string(i));
             }
             REQUIRE_FALSE(want.empty());
-            const auto f = frame(view_of(gz).duql(
+            const auto f = flat_frame(view_of(gz).duql(
                 "where " + outer +
                 "dur > (from data | where name == ^.name | agg { m = "
                 "mean(dur) }) | select tid"));
-            auto got = column(f, "tid");
+            auto got = column_texts(f, "tid");
             std::sort(got.begin(), got.end());
             std::sort(want.begin(), want.end());
             CHECK(got == want);
@@ -277,9 +242,9 @@ TEST_SUITE("View duql joins") {
                             dstd::to_string(i % 17) + R"(","dur":)" +
                             dstd::to_string((i * 37) % 101) + "}");
         const View v = view_of(write_records(env, "s", lines, 1024));
-        const auto got = frame(
+        const auto got = flat_frame(
             v.duql("where name in (from data | where dur > 90 | select name)"));
-        const auto names = frame(v.duql("where dur > 90 | select name"));
+        const auto names = flat_frame(v.duql("where dur > 90 | select name"));
         dstd::Set<dstd::String> keys;
         for (std::int64_t r = 0; r < names.num_rows(); ++r)
             keys.insert(bstr(names, r, "name"));
@@ -287,14 +252,16 @@ TEST_SUITE("View duql joins") {
         dstd::String list;
         for (const auto& k : keys)
             list += (list.empty() ? "" : ", ") + ("\"" + k + "\"");
-        const auto want = frame(v.duql("where name in [" + list + "]"));
-        CHECK(sorted(column(got, "i")) == sorted(column(want, "i")));
+        const auto want = flat_frame(v.duql("where name in [" + list + "]"));
+        CHECK(sorted(column_texts(got, "i")) ==
+              sorted(column_texts(want, "i")));
 
-        const auto anti = frame(v.duql(
+        const auto anti = flat_frame(v.duql(
             "where name not in (from data | where dur > 90 | select name)"));
         const auto anti_want =
-            frame(v.duql("where name not in [" + list + "]"));
-        CHECK(sorted(column(anti, "i")) == sorted(column(anti_want, "i")));
+            flat_frame(v.duql("where name not in [" + list + "]"));
+        CHECK(sorted(column_texts(anti, "i")) ==
+              sorted(column_texts(anti_want, "i")));
         CHECK(got.num_rows() + anti.num_rows() == 200);
     }
 
@@ -302,10 +269,11 @@ TEST_SUITE("View duql joins") {
         TestEnvironment env(10);
         const View v = view_of(
             write_records(env, "k", {R"({"k":1})", R"({"k":2})", R"({})"}));
-        const auto f = frame(
+        const auto f = flat_frame(
             v.duql("where k not in (from data | where k == 1 | select k)"));
-        CHECK(column(f, "k") == dstd::Vector<dstd::String>{"2"});
-        CHECK(frame(v.duql("where k in (from data | where k == 1 | select k)"))
+        CHECK(column_texts(f, "k") == dstd::Vector<dstd::String>{"2"});
+        CHECK(flat_frame(
+                  v.duql("where k in (from data | where k == 1 | select k)"))
                   .num_rows() == 1);
     }
 
@@ -315,16 +283,17 @@ TEST_SUITE("View duql joins") {
             env, "eq",
             {R"({"n":4})", R"({"s":"4"})", R"({"d":4.0})",
              R"({"big":9007199254740993})", R"({"near":9007199254740992.0})"}));
-        CHECK(
-            frame(v.duql("where n in (from data | where exists(s) | select s)"))
-                .num_rows() == 0);
-        CHECK(
-            frame(v.duql("where n in (from data | where exists(d) | select d)"))
-                .num_rows() == 1);
-        CHECK(frame(v.duql(
-                        "where big in (from data | where exists(near) | select "
-                        "near)"))
+        CHECK(flat_frame(
+                  v.duql("where n in (from data | where exists(s) | select s)"))
                   .num_rows() == 0);
+        CHECK(flat_frame(
+                  v.duql("where n in (from data | where exists(d) | select d)"))
+                  .num_rows() == 1);
+        CHECK(
+            flat_frame(
+                v.duql("where big in (from data | where exists(near) | select "
+                       "near)"))
+                .num_rows() == 0);
     }
 
     TEST_CASE("a sub-query must give the columns 'in' compares") {
@@ -335,37 +304,42 @@ TEST_SUITE("View duql joins") {
                           "where run in (from data | select run, app)");
                   }),
                   {"2 columns", "compares 1"}));
-        const auto t = frame(v.duql(
+        const auto t = flat_frame(v.duql(
             "where type == \"ev\" and (run, i) in (from data | where i < 3 | "
             "select run, i)"));
-        CHECK(column(t, "i") == dstd::Vector<dstd::String>{"0", "1", "2"});
+        CHECK(column_texts(t, "i") ==
+              dstd::Vector<dstd::String>{"0", "1", "2"});
     }
 
     TEST_CASE("an arrow in a filter, under not, and with several matches") {
         TestEnvironment env(10);
         const View v = view_of(write_records(env, "a", runs_and_events()));
         const dstd::String let = "let runs = where type == \"run\"; ";
-        const auto f = frame(v.duql(
+        const auto f = flat_frame(v.duql(
             let + "where type == \"ev\" and run -> runs.app == \"laghos\""));
-        CHECK(column(f, "i") == dstd::Vector<dstd::String>{"0", "3", "6"});
+        CHECK(column_texts(f, "i") ==
+              dstd::Vector<dstd::String>{"0", "3", "6"});
 
         // Joined by hand: run 1 is laghos, run 2 amg, run 3 has no row.
-        const auto n = frame(v.duql(
+        const auto n = flat_frame(v.duql(
             let +
             "where type == \"ev\" and not (run -> runs.app == \"laghos\")"));
-        CHECK(column(n, "i") == dstd::Vector<dstd::String>{"1", "4", "7"});
-        const auto o = frame(v.duql(
+        CHECK(column_texts(n, "i") ==
+              dstd::Vector<dstd::String>{"1", "4", "7"});
+        const auto o = flat_frame(v.duql(
             let +
             "where type == \"ev\" and (run -> runs.app == \"amg\" or i == 2)"));
-        CHECK(column(o, "i") == dstd::Vector<dstd::String>{"1", "2", "4", "7"});
+        CHECK(column_texts(o, "i") ==
+              dstd::Vector<dstd::String>{"1", "2", "4", "7"});
 
         const auto d =
-            frame(v.duql(
+            flat_frame(v.duql(
                 let + "where type == \"ev\" | derive app = run -> runs.app | "
                       "select i, app"));
-        CHECK(column(d, "app") == dstd::Vector<dstd::String>{
-                                      "laghos", "amg", "null", "laghos", "amg",
-                                      "null", "laghos", "amg", "null"});
+        CHECK(column_texts(d, "app") ==
+              dstd::Vector<dstd::String>{"laghos", "amg", "null", "laghos",
+                                         "amg", "null", "laghos", "amg",
+                                         "null"});
 
         auto lines = runs_and_events();
         lines.push_back(R"({"type":"run","run":1,"app":"amg"})");
@@ -385,9 +359,9 @@ TEST_SUITE("View duql joins") {
                       let + "where type == \"ev\" and ((run -> "
                             "runs.app) ?? \"\") == \"amg\"")),
                   {"scan filter:", "(pushed)"}));
-        const auto any = frame(dup.duql(
+        const auto any = flat_frame(dup.duql(
             let + "where type == \"ev\" and run -> runs.app == \"amg\""));
-        CHECK(column(any, "i") ==
+        CHECK(column_texts(any, "i") ==
               dstd::Vector<dstd::String>{"0", "1", "3", "4", "6", "7"});
     }
 
@@ -402,27 +376,29 @@ TEST_SUITE("View duql joins") {
         const dstd::String lets =
             "let runs = where type == \"run\"; let systems = where type == "
             "\"sys\"; ";
-        const auto a = frame(
+        const auto a = flat_frame(
             v.duql(lets +
                    "where type == \"ev\" | derive app = run -> runs(rid).app | "
                    "select i, app"));
-        CHECK(column(a, "app") == dstd::Vector<dstd::String>{"laghos", "null"});
-        const auto c = frame(v.duql(
+        CHECK(column_texts(a, "app") ==
+              dstd::Vector<dstd::String>{"laghos", "null"});
+        const auto c = flat_frame(v.duql(
             lets +
             "where type == \"ev\" | derive cpu = run -> runs(rid).sys -> "
             "systems.cpu | select i, cpu"));
-        CHECK(column(c, "cpu") == dstd::Vector<dstd::String>{"epyc", "null"});
-        const auto t = frame(v.duql(
+        CHECK(column_texts(c, "cpu") ==
+              dstd::Vector<dstd::String>{"epyc", "null"});
+        const auto t = flat_frame(v.duql(
             lets +
             "where type == \"run\" | derive app = (rid, sys) -> runs.app "
             "| select app"));
-        CHECK(column(t, "app") == dstd::Vector<dstd::String>{"laghos"});
+        CHECK(column_texts(t, "app") == dstd::Vector<dstd::String>{"laghos"});
     }
 
     TEST_CASE("a scalar sub-query") {
         TestEnvironment env(10);
         const View v = view_of(write_records(env, "sc", runs_and_events()));
-        const auto f = frame(v.duql(
+        const auto f = flat_frame(v.duql(
             "where type == \"ev\" | derive share = dur / (from data | where "
             "type == \"ev\" | agg { t = sum(dur) }) | select share"));
         double total = 0;
@@ -435,10 +411,11 @@ TEST_SUITE("View duql joins") {
                           "select dur)");
                   }),
                   {"__sub_0", "one row"}));
-        const auto none = frame(v.duql(
+        const auto none = flat_frame(v.duql(
             "where type == \"run\" | derive x = (from data | where type == "
             "\"none\" | agg { m = max(dur) }) | select x"));
-        CHECK(column(none, "x") == dstd::Vector<dstd::String>{"null", "null"});
+        CHECK(column_texts(none, "x") ==
+              dstd::Vector<dstd::String>{"null", "null"});
     }
 
     TEST_CASE("lookup attaches columns and into gathers every match") {
@@ -447,29 +424,31 @@ TEST_SUITE("View duql joins") {
         lines.push_back(R"({"type":"host","run":1,"host":"a"})");
         lines.push_back(R"({"type":"host","run":1,"host":"b"})");
         const View v = view_of(write_records(env, "l", lines));
-        const auto f = frame(v.duql(
+        const auto f = flat_frame(v.duql(
             "let runs = where type == \"run\" | select run, app; where type == "
             "\"ev\" | lookup runs on run | select i, app"));
-        CHECK(column(f, "i") == dstd::Vector<dstd::String>{"0", "1", "2", "3",
-                                                           "4", "5", "6", "7",
-                                                           "8"});
-        CHECK(column(f, "app") == dstd::Vector<dstd::String>{
-                                      "laghos", "amg", "null", "laghos", "amg",
-                                      "null", "laghos", "amg", "null"});
+        CHECK(column_texts(f, "i") ==
+              dstd::Vector<dstd::String>{"0", "1", "2", "3", "4", "5", "6", "7",
+                                         "8"});
+        CHECK(column_texts(f, "app") ==
+              dstd::Vector<dstd::String>{"laghos", "amg", "null", "laghos",
+                                         "amg", "null", "laghos", "amg",
+                                         "null"});
 
-        const auto e = frame(v.duql(
+        const auto e = flat_frame(v.duql(
             "let hosts = where type == \"host\" | select run, host; where type "
             "== \"ev\" and run == 1 | lookup hosts on run into hs | expand hs "
             "| select i, hs.host"));
-        CHECK(column(e, "i") ==
+        CHECK(column_texts(e, "i") ==
               dstd::Vector<dstd::String>{"0", "0", "3", "3", "6", "6"});
-        CHECK(column(e, "hs.host") ==
+        CHECK(column_texts(e, "hs.host") ==
               dstd::Vector<dstd::String>{"a", "b", "a", "b", "a", "b"});
-        const auto empty = frame(v.duql(
+        const auto empty = flat_frame(v.duql(
             "let hosts = where type == \"host\" | select run, host; where type "
             "== \"ev\" and run == 3 | lookup hosts on run into hs | derive n = "
             "len(hs) | select n"));
-        CHECK(column(empty, "n") == dstd::Vector<dstd::String>{"0", "0", "0"});
+        CHECK(column_texts(empty, "n") ==
+              dstd::Vector<dstd::String>{"0", "0", "0"});
 
         CHECK(has(error_of_frame([&] {
                       return v.duql(
@@ -490,11 +469,12 @@ TEST_SUITE("View duql joins") {
                           "lookup runs on run");
                   }),
                   {"'k'", "already"}));
-        const auto k2 = frame(v.duql(
+        const auto k2 = flat_frame(v.duql(
             "let runs = where type == \"run\" | select rid = run, app; where "
             "type == \"ev\" and i < 2 | lookup runs on run == rid | select "
             "app"));
-        CHECK(column(k2, "app") == dstd::Vector<dstd::String>{"laghos", "amg"});
+        CHECK(column_texts(k2, "app") ==
+              dstd::Vector<dstd::String>{"laghos", "amg"});
     }
 
     TEST_CASE("a lookup column is the needle of a string predicate") {
@@ -514,12 +494,12 @@ TEST_SUITE("View duql joins") {
             "let runs = where type == \"run\" | select run, prefix; where "
             "type == \"ev\" | lookup runs on run | derive p = "
             "starts_with(fname, prefix) | ";
-        CHECK(column(frame(v.duql(q + "where p | select i")), "i") ==
+        CHECK(column_texts(flat_frame(v.duql(q + "where p | select i")), "i") ==
               dstd::Vector<dstd::String>{"0", "1"});
-        CHECK(column(frame(v.duql(q + "where not p | select i")), "i") ==
-              dstd::Vector<dstd::String>{"3"});
-        CHECK(column(frame(v.duql(q + "where p is null | select i")), "i") ==
-              dstd::Vector<dstd::String>{"2", "4"});
+        CHECK(column_texts(flat_frame(v.duql(q + "where not p | select i")),
+                           "i") == dstd::Vector<dstd::String>{"3"});
+        CHECK(column_texts(flat_frame(v.duql(q + "where p is null | select i")),
+                           "i") == dstd::Vector<dstd::String>{"2", "4"});
     }
 
     TEST_CASE("lookup inner and anti keep or drop the rows with a match") {
@@ -534,41 +514,41 @@ TEST_SUITE("View duql joins") {
             "sapp = app; ";
         const dstd::String ev = "where type == \"ev\" | ";
 
-        const auto left =
-            frame(v.duql(let + ev +
-                         "lookup runs on run | where sapp == \"laghos\" or "
-                         "sapp == \"amg\" | select i, sapp"));
-        const auto inner = frame(
+        const auto left = flat_frame(
+            v.duql(let + ev +
+                   "lookup runs on run | where sapp == \"laghos\" or "
+                   "sapp == \"amg\" | select i, sapp"));
+        const auto inner = flat_frame(
             v.duql(let + ev + "lookup runs on run inner | select i, sapp"));
-        CHECK(column(inner, "i") == column(left, "i"));
-        CHECK(column(inner, "sapp") == column(left, "sapp"));
-        CHECK(column(inner, "i").size() == 6);
+        CHECK(column_texts(inner, "i") == column_texts(left, "i"));
+        CHECK(column_texts(inner, "sapp") == column_texts(left, "sapp"));
+        CHECK(column_texts(inner, "i").size() == 6);
 
-        const auto nullable = frame(v.duql(
+        const auto nullable = flat_frame(v.duql(
             "let runs = where type == \"run\" | select run, sapp = app; " + ev +
             "lookup runs on run inner | select i, sapp"));
-        CHECK(column(nullable, "i") ==
+        CHECK(column_texts(nullable, "i") ==
               dstd::Vector<dstd::String>{"0", "1", "2", "3", "4", "5", "6", "7",
                                          "8"});
-        CHECK(column(nullable, "sapp") ==
+        CHECK(column_texts(nullable, "sapp") ==
               dstd::Vector<dstd::String>{"laghos", "amg", "null", "laghos",
                                          "amg", "null", "laghos", "amg",
                                          "null"});
 
-        const auto into = frame(
+        const auto into = flat_frame(
             v.duql(let + ev + "lookup runs on run inner into m | select i, m"));
-        CHECK(column(into, "i") == column(inner, "i"));
+        CHECK(column_texts(into, "i") == column_texts(inner, "i"));
 
         const auto anti =
-            frame(v.duql(let + ev + "lookup runs on run anti | select i"));
-        CHECK(column(anti, "i") ==
+            flat_frame(v.duql(let + ev + "lookup runs on run anti | select i"));
+        CHECK(column_texts(anti, "i") ==
               dstd::Vector<dstd::String>{"2", "5", "8", "9", "10"});
-        const auto not_in = frame(v.duql(
+        const auto not_in = flat_frame(v.duql(
             let + ev + "where run not in (from runs | select run) | select i"));
-        CHECK(column(not_in, "i") ==
+        CHECK(column_texts(not_in, "i") ==
               dstd::Vector<dstd::String>{"2", "5", "8", "10"});
         const auto all_cols =
-            frame(v.duql(let + ev + "lookup runs on run anti"));
+            flat_frame(v.duql(let + ev + "lookup runs on run anti"));
         CHECK(all_cols.column_index("sapp") < 0);
 
         CHECK(has(error_of_frame([&] {
@@ -583,14 +563,14 @@ TEST_SUITE("View duql joins") {
     TEST_CASE("a lookup side may be inline but not correlated") {
         TestEnvironment env(10);
         const View v = view_of(write_records(env, "il", runs_and_events()));
-        const auto a = frame(v.duql(
+        const auto a = flat_frame(v.duql(
             "let runs = where type == \"run\" | select run, app; where type "
             "== \"ev\" | lookup runs on run | select i, app"));
-        const auto b = frame(
+        const auto b = flat_frame(
             v.duql("where type == \"ev\" | lookup (from data | where type == "
                    "\"run\" | select run, app) on run | select i, app"));
-        CHECK(column(b, "i") == column(a, "i"));
-        CHECK(column(b, "app") == column(a, "app"));
+        CHECK(column_texts(b, "i") == column_texts(a, "i"));
+        CHECK(column_texts(b, "app") == column_texts(a, "app"));
         CHECK(has(error_of([&] {
                       return v.duql(
                           "where type == \"ev\" | lookup (from data | where "
@@ -704,16 +684,16 @@ TEST_SUITE("View duql joins") {
             "within 4", "forward within 4", "nearest within 4"};
         for (std::size_t m = 0; m < 6; ++m) {
             CAPTURE(clauses[m]);
-            const auto f = frame(v.duql(
+            const auto f = flat_frame(v.duql(
                 dstd::String("let s = where type == \"s\" | select k, t, v; "
                              "where type == \"ev\" | lookup s on k asof ts == "
                              "t ") +
                 clauses[m] + " | select i, v"));
             REQUIRE(f.num_rows() == 300);
-            CHECK(first_diff(column(f, "v"), d.expect[m]) == "");
+            CHECK(first_diff(column_texts(f, "v"), d.expect[m]) == "");
             dstd::Vector<dstd::String> order;
             for (int i = 0; i < 300; ++i) order.push_back(dstd::to_string(i));
-            CHECK(text_of(column(f, "i")) == text_of(order));
+            CHECK(text_of(column_texts(f, "i")) == text_of(order));
         }
     }
 
@@ -732,7 +712,7 @@ TEST_SUITE("View duql joins") {
         };
         auto run_with = [&](dstd::StringView within,
                             const duql::Params& p = {}) {
-            return column(frame(query_with(within, p)), "v");
+            return column_texts(flat_frame(query_with(within, p)), "v");
         };
         duql::Params p;
         p.emplace("w", duql::LiteralValue{std::uint64_t{4}});
@@ -759,12 +739,12 @@ TEST_SUITE("View duql joins") {
             for (const char* where :
                  {"type == \"ev\"", "(type == \"ev\") or false"}) {
                 CAPTURE(where);
-                const auto f = frame(view_of(gz).duql(
+                const auto f = flat_frame(view_of(gz).duql(
                     dstd::String("let s = where type == \"s\" | select k, t, "
                                  "v; where ") +
                     where +
                     " | lookup s on k asof ts == t nearest | select i, v"));
-                const auto got = column(f, "v");
+                const auto got = column_texts(f, "v");
                 if (want.empty()) want = got;
                 CHECK(got == want);
             }
@@ -781,11 +761,11 @@ TEST_SUITE("View duql joins") {
             "forward within 3"));
         CHECK(has(plan, {"lookup runs on run == run asof i forward within 3",
                          "dftu.frame.asof"}));
-        const auto filled = frame(v.duql(
+        const auto filled = flat_frame(v.duql(
             "let runs = where type == \"run\" | select run, when = run, app; "
             "where type == \"ev\" | lookup runs on run asof i == when | "
             "select i, app"));
-        CHECK(column(filled, "app") ==
+        CHECK(column_texts(filled, "app") ==
               dstd::Vector<dstd::String>{"null", "null", "null", "laghos",
                                          "amg", "null", "laghos", "amg",
                                          "null"});
@@ -878,13 +858,14 @@ TEST_SUITE("View duql joins") {
                  {"name == \"call\"", "(name == \"call\") or false"}) {
                 CAPTURE(checkpoint);
                 CAPTURE(where);
-                const auto f = frame(view_of(gz).duql(
+                const auto f = flat_frame(view_of(gz).duql(
                     dstd::String("let ph = where name == \"phase\" | select "
                                  "pid, ts, dur, ptid = tid; where ") +
                     where + " | lookup ph on pid overlap | select tid, ptid"));
                 dstd::Vector<dstd::String> got;
                 for (std::int64_t r = 0; r < f.num_rows(); ++r)
-                    got.push_back(cell(f, r, "tid") + ":" + cell(f, r, "ptid"));
+                    got.push_back(cell_text(f, r, "tid") + ":" +
+                                  cell_text(f, r, "ptid"));
                 CHECK(text_of(got) == text_of(d.pairs));
             }
         }
@@ -894,7 +875,7 @@ TEST_SUITE("View duql joins") {
         TestEnvironment env(10);
         const OverlapData d = overlap_data(120, 40, 9);
         const View v = view_of(write_records(env, "n", d.lines, 4096, 4096));
-        const auto f = frame(v.duql(
+        const auto f = flat_frame(v.duql(
             "let ph = where name == \"phase\" | select pid, ts, dur, ptid = "
             "tid; where name == \"call\" | lookup ph on pid overlap into m "
             "| select tid, len(m) as n"));
@@ -905,7 +886,7 @@ TEST_SUITE("View duql joins") {
             for (const char c : l) n += c == ',';
             counts.push_back(dstd::to_string(n));
         }
-        CHECK(text_of(column(f, "n")) == text_of(counts));
+        CHECK(text_of(column_texts(f, "n")) == text_of(counts));
     }
 
     TEST_CASE("overlap lookup errors and explain") {
@@ -939,20 +920,22 @@ TEST_SUITE("View duql joins") {
             env, "ua", {R"({"x":1,"y":"p"})", R"({"x":2,"y":"q"})"});
         const dstd::String b =
             write_records(env, "ub", {R"({"x":2.5,"z":true})"});
-        const auto n = frame(view_of(a).duql("union (from \"" + b +
-                                             "\") | agg { n = count() }"));
+        const auto n = flat_frame(view_of(a).duql("union (from \"" + b +
+                                                  "\") | agg { n = count() }"));
         CHECK(bnum(n, 0, "n") == 3);
-        const auto u = frame(view_of(a).duql("select x, y | union (from \"" +
-                                             b + "\" | select x, z)"));
+        const auto u = flat_frame(view_of(a).duql(
+            "select x, y | union (from \"" + b + "\" | select x, z)"));
         CHECK(dstd::to_strings(u.names) ==
               dstd::Vector<dstd::String>{"x", "y", "z"});
-        CHECK(column(u, "x") ==
+        CHECK(column_texts(u, "x") ==
               dstd::Vector<dstd::String>{"1", "2", "2.500000"});
-        CHECK(column(u, "y") == dstd::Vector<dstd::String>{"p", "q", "null"});
-        const auto both =
-            frame(view_of(a).duql("let one = where x == 1; let two = from \"" +
-                                  b + "\"; from one, two | select x"));
-        CHECK(column(both, "x") == dstd::Vector<dstd::String>{"1", "2.500000"});
+        CHECK(column_texts(u, "y") ==
+              dstd::Vector<dstd::String>{"p", "q", "null"});
+        const auto both = flat_frame(
+            view_of(a).duql("let one = where x == 1; let two = from \"" + b +
+                            "\"; from one, two | select x"));
+        CHECK(column_texts(both, "x") ==
+              dstd::Vector<dstd::String>{"1", "2.500000"});
         CHECK(has(error_of([&] {
                       return view_of(a).duql("select y | union (from \"" + b +
                                              "\" | select y = z)");
@@ -981,10 +964,9 @@ TEST_SUITE("View duql joins") {
                       }),
                       {"__sub_0", "DUQL_LOOKUP_MAX_ROWS"}));
             // Sub-queries under 'in' and ones keyed by '==' have no cap.
-            CHECK(
-                frame(v.duql("where k in (from data | select k)")).num_rows() ==
-                11);
-            CHECK(frame(v.duql("where not (k in (from data | select k))"))
+            CHECK(flat_frame(v.duql("where k in (from data | select k)"))
+                      .num_rows() == 11);
+            CHECK(flat_frame(v.duql("where not (k in (from data | select k))"))
                       .num_rows() == 0);
             CHECK(has(dftu_utils_test::ok(
                           v.explain_duql("where not (k in (from data | select "
@@ -998,8 +980,9 @@ TEST_SUITE("View duql joins") {
                           "derive n = (from data | where k == ^.k "
                           "| agg { c = count() })")),
                       {"nest join __sub_0 on k"}));
-            CHECK(frame(v.duql("derive n = (from data | where k == ^.k | agg "
-                               "{ c = count() }) | where n == 1"))
+            CHECK(flat_frame(
+                      v.duql("derive n = (from data | where k == ^.k | agg "
+                             "{ c = count() }) | where n == 1"))
                       .num_rows() == 11);
         }
         {
@@ -1007,7 +990,7 @@ TEST_SUITE("View duql joins") {
             CHECK(has(error_of_frame([&] { return v.duql(q); }),
                       {"'ks'", "DUQL_LOOKUP_MAX_BYTES", "16"}));
         }
-        CHECK(frame(v.duql(q)).num_rows() == 11);
+        CHECK(flat_frame(v.duql(q)).num_rows() == 11);
     }
 
     TEST_CASE("key-set pushdown prunes chunks and keeps the rows") {
@@ -1030,9 +1013,9 @@ TEST_SUITE("View duql joins") {
         CHECK(kept.events_matched == 1600);
         CHECK(pushed.chunks_skipped > 0);
         CHECK(pushed.chunks_skipped > kept.chunks_skipped);
-        CHECK(
-            sorted(column(frame(v.duql("where " + sub)), "i")) ==
-            sorted(column(frame(v.duql("where (" + sub + ") or false")), "i")));
+        CHECK(sorted(column_texts(flat_frame(v.duql("where " + sub)), "i")) ==
+              sorted(column_texts(
+                  flat_frame(v.duql("where (" + sub + ") or false")), "i")));
 
         const dstd::String arrow =
             "let first = where i == 0 | select name, tag = name; where name -> "
@@ -1071,10 +1054,12 @@ TEST_SUITE("View duql joins") {
         for (int i = 0; i < 5000; ++i)
             lines.push_back(R"({"k":)" + dstd::to_string(i) + "}");
         const View v = view_of(write_records(env, "wide", lines, 8192));
-        CHECK(frame(v.duql("where k in (from data | where k >= 10 | select k)"))
+        CHECK(flat_frame(
+                  v.duql("where k in (from data | where k >= 10 | select k)"))
                   .num_rows() == 4990);
-        CHECK(frame(v.duql("where k not in (from data | where k >= 10 | select "
-                           "k)"))
+        CHECK(flat_frame(
+                  v.duql("where k not in (from data | where k >= 10 | select "
+                         "k)"))
                   .num_rows() == 10);
     }
 
@@ -1105,11 +1090,11 @@ TEST_SUITE("View duql joins") {
             "-> runs.app == \"laghos\"";
         CHECK(has(dftu_utils_test::ok(view_of(gz).explain_duql(q)),
                   {"side runs: from data; not cached"}));
-        const auto first = column(frame(view_of(gz).duql(q)), "i");
+        const auto first = column_texts(flat_frame(view_of(gz).duql(q)), "i");
         CHECK(first == dstd::Vector<dstd::String>{"0", "3", "6"});
         CHECK(has(dftu_utils_test::ok(view_of(gz).explain_duql(q)),
                   {"side runs: from data; cached, 2 rows"}));
-        CHECK(column(frame(view_of(gz).duql(q)), "i") == first);
+        CHECK(column_texts(flat_frame(view_of(gz).duql(q)), "i") == first);
 
         lines.push_back(R"({"type":"run","run":3,"app":"laghos"})");
         dstd::fs::remove(gz).has_value();
@@ -1117,14 +1102,14 @@ TEST_SUITE("View duql joins") {
         REQUIRE(again == gz);
         CHECK(has(dftu_utils_test::ok(view_of(gz).explain_duql(q)),
                   {"not cached"}));
-        CHECK(column(frame(view_of(gz).duql(q)), "i") ==
+        CHECK(column_texts(flat_frame(view_of(gz).duql(q)), "i") ==
               dstd::Vector<dstd::String>{"0", "2", "3", "5", "6", "8"});
 
         const dstd::String cache(dftracer::utils::trace::index::lookups_dir(
             dstd::String(determine_index_path(gz, ""))));
         REQUIRE(dstd::fs::exists(cache).value());
         dstd::fs::remove_all(cache).has_value();
-        CHECK(column(frame(view_of(gz).duql(q)), "i") ==
+        CHECK(column_texts(flat_frame(view_of(gz).duql(q)), "i") ==
               dstd::Vector<dstd::String>{"0", "2", "3", "5", "6", "8"});
     }
 
@@ -1167,8 +1152,8 @@ TEST_SUITE("View duql joins") {
                 if (pass == 2) dstd::fs::remove_all(cache).has_value();
                 for (std::size_t k = 0; k < queries.size(); ++k) {
                     CAPTURE(queries[k]);
-                    const auto f = frame(view_of(gz).duql(queries[k]));
-                    const auto got = sorted(column(f, f.names.front()));
+                    const auto f = flat_frame(view_of(gz).duql(queries[k]));
+                    const auto got = sorted(column_texts(f, f.names.front()));
                     if (want.size() <= k)
                         want.push_back(got);
                     else
@@ -1363,8 +1348,8 @@ TEST_SUITE("View duql joins") {
     static dstd::Vector<dstd::String> by_i(const dataframe::DataFrame& f,
                                            dstd::StringView name) {
         dstd::Vector<dstd::Pair<long, dstd::String>> rows;
-        const auto ids = column(f, "i");
-        const auto vals = column(f, name);
+        const auto ids = column_texts(f, "i");
+        const auto vals = column_texts(f, name);
         for (std::size_t r = 0; r < ids.size(); ++r)
             rows.emplace_back(dftu_utils_test::to_number<long>(ids[r]),
                               vals[r]);
@@ -1386,10 +1371,10 @@ TEST_SUITE("View duql joins") {
                             dstd::Span<const CorrelatedCase> cases) {
         for (const auto& c : cases) {
             CAPTURE(c.query);
-            const auto f = frame(v.duql(c.query));
+            const auto f = flat_frame(v.duql(c.query));
             dstd::Vector<dstd::String> got;
-            for (const auto& x :
-                 c.column == "i" ? sorted(column(f, "i")) : by_i(f, c.column))
+            for (const auto& x : c.column == "i" ? sorted(column_texts(f, "i"))
+                                                 : by_i(f, c.column))
                 got.push_back(as_number_text(x));
             dstd::Vector<dstd::String> want;
             for (const auto& x : c.want) want.push_back(as_number_text(x));
@@ -1411,10 +1396,10 @@ TEST_SUITE("View duql joins") {
                 view_of(write_records(env, "cl" + dstd::to_string(checkpoint),
                                       d.lines, 4096, checkpoint));
             if (empty_sum.empty()) {
-                const auto none = frame(
+                const auto none = flat_frame(
                     v.duql("from data | where false | agg { t = sum(dur) }"));
                 REQUIRE(none.num_rows() == 1);
-                empty_sum = as_number_text(cell(none, 0, "t"));
+                empty_sum = as_number_text(cell_text(none, 0, "t"));
             }
             for (const char* where : {"i >= 0", "(i >= 0) or false"}) {
                 CAPTURE(where);
@@ -1702,7 +1687,7 @@ TEST_SUITE("View duql joins") {
                               {"memory budget", "__sub_"}));
                     continue;
                 }
-                const auto f = frame(v.duql(c.query));
+                const auto f = flat_frame(v.duql(c.query));
                 dstd::Vector<dstd::String> got;
                 for (const auto& x : by_i(f, c.column))
                     got.push_back(as_number_text(x));
@@ -1782,23 +1767,23 @@ TEST_SUITE("View duql joins") {
                 const View b = budget ? v.memory_budget(budget) : v;
                 const dstd::String let =
                     "let s = where type == \"s\" | select k, sv; ";
-                const auto f = frame(b.duql(
+                const auto f = flat_frame(b.duql(
                     let +
                     "where type == \"ev\" | lookup s on k | select i, sv"));
                 REQUIRE(f.num_rows() == SPILL_EVENTS);
                 dstd::Vector<dstd::String> sv(SPILL_EVENTS);
-                const auto ids = column(f, "i");
-                const auto vals = column(f, "sv");
+                const auto ids = column_texts(f, "i");
+                const auto vals = column_texts(f, "sv");
                 for (std::size_t r = 0; r < ids.size(); ++r)
                     sv[static_cast<std::size_t>(
                         dftu_utils_test::to_number<long>(ids[r]))] = vals[r];
                 const auto n =
-                    frame(b.duql(
+                    flat_frame(b.duql(
                         let + "where type == \"ev\" | lookup s on k into m | "
                               "select i, len(m) as n"));
                 dstd::Vector<dstd::String> sizes(SPILL_EVENTS);
-                const auto nid = column(n, "i");
-                const auto nn = column(n, "n");
+                const auto nid = column_texts(n, "i");
+                const auto nn = column_texts(n, "n");
                 for (std::size_t r = 0; r < nid.size(); ++r)
                     sizes[static_cast<std::size_t>(
                         dftu_utils_test::to_number<long>(nid[r]))] = nn[r];

@@ -59,12 +59,6 @@ dstd::String write_counters(TestEnvironment& env, dstd::CStringView dir = "",
     return gz;
 }
 
-View view_of(dstd::CStringView gz) {
-    return View::from_file(
-        dstd::String(gz),
-        dstd::String(dstd::String(determine_index_path(gz, ""))));
-}
-
 dataframe::DataFrame frame(const View& v) {
     return dftu_utils_test::ok(v.collect().get());
 }
@@ -167,9 +161,7 @@ TEST_SUITE("DuqlWildcards") {
     TEST_CASE("a wildcard on a missing trace file reports the failed scan") {
         TestEnvironment env(10);
         const dstd::String gz = env.dir() + "/absent.ndjson.gz";
-        const auto v = View::from_file(
-            dstd::String(gz),
-            dstd::String(dstd::String(determine_index_path(gz, ""))));
+        const auto v = view_of(gz);
         const dstd::String e = error_of(v, "select args.counters.*.p50");
         CHECK(e.find("metadata read failed for " + gz) != dstd::String::npos);
         CHECK(e.find("cannot stat") != dstd::String::npos);
@@ -211,9 +203,7 @@ TEST_SUITE("DuqlWildcards") {
         const dstd::String gz = plain + ".gz";
         REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
                                                                    2048));
-        const View v = View::from_file(
-            dstd::String(gz),
-            dstd::String(dstd::String(determine_index_path(gz, ""))));
+        const View v = view_of(gz);
         CHECK(error_of(v, "select args.counters.*.p50").empty());
         same(v, "select name, args.counters.*.p50 | take 40",
              "select name, args.counters.a.p50, args.counters.b.p50 | "

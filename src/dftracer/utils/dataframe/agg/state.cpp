@@ -79,29 +79,7 @@ dstd::Error bw_refusal(AggOp op) {
 }
 
 bool apos_supported(TypeId t) {
-    switch (t) {
-        case TypeId::Bool:
-        case TypeId::Int8:
-        case TypeId::Int16:
-        case TypeId::Int32:
-        case TypeId::Int64:
-        case TypeId::Uint8:
-        case TypeId::Uint16:
-        case TypeId::Uint32:
-        case TypeId::Uint64:
-        case TypeId::Float16:
-        case TypeId::Float32:
-        case TypeId::Float64:
-        case TypeId::Date32:
-        case TypeId::Date64:
-        case TypeId::Time32:
-        case TypeId::Time64:
-        case TypeId::Timestamp:
-        case TypeId::Duration:
-            return true;
-        default:
-            return false;
-    }
+    return value_domain(t) == ValueDomain::Numeric;
 }
 }  // namespace
 
@@ -129,52 +107,12 @@ FieldStatDomain col_domain(TypeId t) {
 // read_f64's exact Float16 decode). Anything else would key every row on the
 // same zero and collapse the batch into one group. No default, so a new
 // TypeId lands here.
-static bool is_group_key_type(TypeId t) {
-    switch (t) {
-        case TypeId::Bool:
-        case TypeId::Int8:
-        case TypeId::Int16:
-        case TypeId::Int32:
-        case TypeId::Int64:
-        case TypeId::Uint8:
-        case TypeId::Uint16:
-        case TypeId::Uint32:
-        case TypeId::Uint64:
-        case TypeId::Float16:
-        case TypeId::Float32:
-        case TypeId::Float64:
-        case TypeId::Date32:
-        case TypeId::Date64:
-        case TypeId::Time32:
-        case TypeId::Time64:
-        case TypeId::Timestamp:
-        case TypeId::Duration:
-        case TypeId::String:
-        case TypeId::Binary:
-        case TypeId::LargeString:
-        case TypeId::LargeBinary:
-        case TypeId::FixedSizeBinary:
-        case TypeId::Decimal128:
-        case TypeId::Decimal256:
-            return true;
-        case TypeId::Unknown:
-        case TypeId::List:
-        case TypeId::Struct:
-        case TypeId::LargeList:
-        case TypeId::FixedSizeList:
-        case TypeId::Map:
-            return false;
-    }
-    return false;
-}
+static bool is_group_key_type(TypeId t) { return is_orderable_type(t); }
 
 // A group key's byte-domain storage kind: which of skey_cols (bytes) /
 // ikey_cols (int64 read_bits) it keys through.
 bool is_bytes_key_type(TypeId t) {
-    return t == TypeId::String || t == TypeId::Binary ||
-           t == TypeId::LargeString || t == TypeId::LargeBinary ||
-           t == TypeId::FixedSizeBinary || t == TypeId::Decimal128 ||
-           t == TypeId::Decimal256;
+    return value_domain(t) == ValueDomain::Bytes;
 }
 
 // Raw value bits for a fixed-width cell, reinterpreted on finalize by the

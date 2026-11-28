@@ -45,6 +45,15 @@ struct Layout {
     std::int64_t row(std::int64_t pos) const {
         return idx[static_cast<std::size_t>(pos)];
     }
+    // Calls fn(r, g, prev) for each position r of each partition: g is its
+    // source row, prev the source row before it in the partition, -1 for the
+    // first.
+    template <class Fn>
+    void for_each_with_prev(Fn&& fn) const {
+        for (const auto& [p, q] : parts)
+            for (std::int64_t r = p; r < q; ++r)
+                fn(r, row(r), r > p ? row(r - 1) : std::int64_t{-1});
+    }
 };
 
 // A nullable output column built by position.
@@ -247,6 +256,26 @@ Series positional(const Layout& lay, const Series& column,
     return pass_through(column, source);
 }
 
+// One pass per partition with a fresh `Step`: `feed(step, g)` takes the value
+// of each non-null source row `g`, and the running `step.acc` is written for
+// every row. True when a step overflowed.
+template <class Step, class T, class Feed>
+bool running_pass(const Layout& lay, const ColumnReader& v, Column<T>& out,
+                  Feed&& feed) {
+    bool overflowed = false;
+    for (const auto& [p, q] : lay.parts) {
+        Step step;
+        for (std::int64_t r = p; r < q; ++r) {
+            const std::int64_t g = lay.row(r);
+            if (!v.is_null(g)) feed(step, g);
+            out.set(r, step.acc);
+        }
+        if constexpr (requires { step.overflowed; })
+            overflowed |= step.overflowed;
+    }
+    return overflowed;
+}
+
 dstd::Result<Series> running(const Layout& lay, const Series& column,
                              const WindowColumn& w) {
     const dstd::Result<ColumnReader> view =
@@ -259,43 +288,27 @@ dstd::Result<Series> running(const Layout& lay, const Series& column,
                 return ok.error();
             if (v.kind() == Kind::Float) {
                 Column<double> out(lay.n);
-                for (const auto& [p, q] : lay.parts) {
-                    steps::SumF64 sum;
-                    for (std::int64_t r = p; r < q; ++r) {
-                        const std::int64_t g = lay.row(r);
-                        if (!v.is_null(g)) sum.add(v.get_double(g));
-                        out.set(r, sum.acc);
-                    }
-                }
+                running_pass<steps::SumF64>(
+                    lay, v, out, [&](steps::SumF64& s, std::int64_t g) {
+                        s.add(v.get_double(g));
+                    });
                 return out.series(TypeId::Float64);
             }
             if (v.kind() == Kind::Unsigned) {
                 Column<std::uint64_t> out(lay.n);
-                bool overflowed = false;
-                for (const auto& [p, q] : lay.parts) {
-                    steps::SumU64 sum;
-                    for (std::int64_t r = p; r < q; ++r) {
-                        const std::int64_t g = lay.row(r);
-                        if (!v.is_null(g)) sum.add(v.get_uint(g));
-                        out.set(r, sum.acc);
-                    }
-                    overflowed |= sum.overflowed;
-                }
-                if (overflowed) return overflow_error("RUNNING_SUM", "uint64");
+                if (running_pass<steps::SumU64>(
+                        lay, v, out, [&](steps::SumU64& s, std::int64_t g) {
+                            s.add(v.get_uint(g));
+                        }))
+                    return overflow_error("RUNNING_SUM", "uint64");
                 return out.series(TypeId::Uint64);
             }
             Column<std::int64_t> out(lay.n);
-            bool overflowed = false;
-            for (const auto& [p, q] : lay.parts) {
-                steps::SumI64 sum;
-                for (std::int64_t r = p; r < q; ++r) {
-                    const std::int64_t g = lay.row(r);
-                    if (!v.is_null(g)) sum.add(v.get_int(g));
-                    out.set(r, sum.acc);
-                }
-                overflowed |= sum.overflowed;
-            }
-            if (overflowed) return overflow_error("RUNNING_SUM", "int64");
+            if (running_pass<steps::SumI64>(
+                    lay, v, out, [&](steps::SumI64& s, std::int64_t g) {
+                        s.add(v.get_int(g));
+                    }))
+                return overflow_error("RUNNING_SUM", "int64");
             return out.series(TypeId::Int64);
         }
         case WindowFunc::RunningProd: {
@@ -303,41 +316,27 @@ dstd::Result<Series> running(const Layout& lay, const Series& column,
                 return ok.error();
             if (column.type() == TypeId::Uint64) {
                 Column<std::uint64_t> out(lay.n);
-                for (const auto& [p, q] : lay.parts) {
-                    steps::ProdU64 prod;
-                    for (std::int64_t r = p; r < q; ++r) {
-                        const std::int64_t g = lay.row(r);
-                        if (!v.is_null(g)) prod.mul(v.get_uint(g));
-                        out.set(r, prod.acc);
-                    }
-                }
+                running_pass<steps::ProdU64>(
+                    lay, v, out, [&](steps::ProdU64& s, std::int64_t g) {
+                        s.mul(v.get_uint(g));
+                    });
                 return out.series(TypeId::Uint64);
             }
             if (v.kind() != Kind::Float) {
                 Column<std::int64_t> out(lay.n);
-                for (const auto& [p, q] : lay.parts) {
-                    steps::ProdI64 prod;
-                    for (std::int64_t r = p; r < q; ++r) {
-                        const std::int64_t g = lay.row(r);
-                        if (!v.is_null(g))
-                            prod.mul(
-                                v.kind() == Kind::Unsigned
-                                    ? static_cast<std::int64_t>(v.get_uint(g))
-                                    : v.get_int(g));
-                        out.set(r, prod.acc);
-                    }
-                }
+                running_pass<steps::ProdI64>(
+                    lay, v, out, [&](steps::ProdI64& s, std::int64_t g) {
+                        s.mul(v.kind() == Kind::Unsigned
+                                  ? static_cast<std::int64_t>(v.get_uint(g))
+                                  : v.get_int(g));
+                    });
                 return out.series(TypeId::Int64);
             }
             Column<double> out(lay.n);
-            for (const auto& [p, q] : lay.parts) {
-                steps::Prod prod;
-                for (std::int64_t r = p; r < q; ++r) {
-                    const std::int64_t g = lay.row(r);
-                    if (!v.is_null(g)) prod.mul(v.get_double(g));
-                    out.set(r, prod.acc);
-                }
-            }
+            running_pass<steps::Prod>(lay, v, out,
+                                      [&](steps::Prod& s, std::int64_t g) {
+                                          s.mul(v.get_double(g));
+                                      });
             return out.series(TypeId::Float64);
         }
         default: {  // RunningMin, RunningMax
@@ -393,33 +392,37 @@ dstd::Result<Series> delta(const Layout& lay, const Series& column) {
     Column<double> fout(floating ? lay.n : 0);
     Column<std::int64_t> iout(floating ? 0 : lay.n);
     bool overflowed = false;
-    for (const auto& [p, q] : lay.parts) {
-        for (std::int64_t r = p; r < q; ++r) {
-            const std::int64_t g = lay.row(r);
-            const std::int64_t prev = r > p ? lay.row(r - 1) : -1;
-            if (prev < 0 || v.is_null(g) || v.is_null(prev)) {
-                if (floating)
-                    fout.null(r);
-                else
-                    iout.null(r);
-                continue;
-            }
-            if (floating) {
-                fout.set(r,
-                         steps::delta_f64(v.get_double(g), v.get_double(prev)));
-                continue;
-            }
-            std::int64_t diff = 0;
-            const bool fits =
-                v.kind() == Kind::Unsigned
-                    ? steps::delta_u64(v.get_uint(g), v.get_uint(prev), diff)
-                    : steps::delta_i64(v.get_int(g), v.get_int(prev), diff);
-            if (!fits) overflowed = true;
-            iout.set(r, diff);
+    lay.for_each_with_prev([&](std::int64_t r, std::int64_t g,
+                               std::int64_t prev) {
+        if (prev < 0 || v.is_null(g) || v.is_null(prev)) {
+            if (floating)
+                fout.null(r);
+            else
+                iout.null(r);
+            return;
         }
-    }
+        if (floating) {
+            fout.set(r, steps::delta_f64(v.get_double(g), v.get_double(prev)));
+            return;
+        }
+        std::int64_t diff = 0;
+        const bool fits =
+            v.kind() == Kind::Unsigned
+                ? steps::delta_u64(v.get_uint(g), v.get_uint(prev), diff)
+                : steps::delta_i64(v.get_int(g), v.get_int(prev), diff);
+        if (!fits) overflowed = true;
+        iout.set(r, diff);
+    });
     if (overflowed) return overflow_error("DELTA", "int64");
     return floating ? fout.series(TypeId::Float64) : iout.series(TypeId::Int64);
+}
+
+dstd::Result<ColumnReader> time_reader(const Series& time) {
+    dstd::Result<ColumnReader> view = view_of(time, "RATE/SESSIONIZE");
+    if (view && view->is_bytes())
+        return invalid_argument<
+            "window: RATE/SESSIONIZE over a non-numeric time column">();
+    return view;
 }
 
 dstd::Result<Series> rate(const Layout& lay, const Series& column,
@@ -428,34 +431,27 @@ dstd::Result<Series> rate(const Layout& lay, const Series& column,
     if (!value_view) return value_view.error();
     const ColumnReader& v = *value_view;
     if (auto ok = numeric(v, "DELTA/RATE"); !ok) return ok.error();
-    const dstd::Result<ColumnReader> time_view =
-        view_of(time, "RATE/SESSIONIZE");
+    const dstd::Result<ColumnReader> time_view = time_reader(time);
     if (!time_view) return time_view.error();
     const ColumnReader& t = *time_view;
-    if (t.is_bytes())
-        return invalid_argument<
-            "window: RATE/SESSIONIZE over a non-numeric time column">();
     Column<double> out(lay.n);
-    for (const auto& [p, q] : lay.parts) {
-        for (std::int64_t r = p; r < q; ++r) {
-            const std::int64_t g = lay.row(r);
-            const std::int64_t prev = r > p ? lay.row(r - 1) : -1;
+    lay.for_each_with_prev(
+        [&](std::int64_t r, std::int64_t g, std::int64_t prev) {
             if (prev < 0 || v.is_null(g) || v.is_null(prev) || t.is_null(g) ||
                 t.is_null(prev)) {
                 out.null(r);
-                continue;
+                return;
             }
             const double dt = t.get_double(g) - t.get_double(prev);
             if (dt == 0.0) {
                 out.null(r);
-                continue;
+                return;
             }
             const double cur = v.get_double(g);
             const double pv = v.get_double(prev);
             const double dv = (counter && cur < pv) ? cur : cur - pv;
             out.set(r, dv / dt);
-        }
-    }
+        });
     return out.series(TypeId::Float64);
 }
 
@@ -465,13 +461,9 @@ dstd::Result<Series> sessionize(const Layout& lay, const Series& time,
     if (!(gap >= 0.0) || !(span >= 0.0))
         return invalid_argument<
             "window: SESSIONIZE gap and span must not be negative">();
-    const dstd::Result<ColumnReader> time_view =
-        view_of(time, "RATE/SESSIONIZE");
+    const dstd::Result<ColumnReader> time_view = time_reader(time);
     if (!time_view) return time_view.error();
     const ColumnReader& t = *time_view;
-    if (t.is_bytes())
-        return invalid_argument<
-            "window: RATE/SESSIONIZE over a non-numeric time column">();
     dstd::Optional<ColumnReader> e;
     if (end_column != nullptr) {
         dstd::Result<ColumnReader> end_view =
@@ -509,186 +501,6 @@ dstd::Result<Series> sessionize(const Layout& lay, const Series& time,
     }
     return out.series(TypeId::Int64);
 }
-
-struct FrameBounds {
-    std::int64_t preceding;
-    std::int64_t following;
-    bool range;
-};
-
-dstd::Result<Series> frame(const Layout& lay, const Series& column,
-                           const WindowColumn& w) {
-    const WindowParams::Frame& f = w.params.frame;
-    if ((f.preceding < 0 && f.preceding != WINDOW_UNBOUNDED) ||
-        (f.following < 0 && f.following != WINDOW_UNBOUNDED) || f.min_count < 0)
-        return invalid_argument<
-            "window: frame bounds and min_count must not be negative">();
-    const bool range = f.mode == WindowFrameMode::Range;
-    const dstd::Vector<ColumnReader>& order = *lay.order_keys;
-    if (range && (order.size() != 1 || order[0].is_bytes()))
-        return invalid_argument<
-            "window: RANGE frame needs exactly one numeric order column">();
-
-    const bool counting = w.func == WindowFunc::FrameCount;
-    dstd::Optional<ColumnReader> vv;
-    if (!counting) {
-        dstd::Result<ColumnReader> value_view =
-            view_of(column, "frame aggregate");
-        if (!value_view) return value_view.error();
-        vv.emplace(std::move(*value_view));
-        if ((w.func == WindowFunc::FrameSum ||
-             w.func == WindowFunc::FrameMean) &&
-            vv->is_bytes())
-            return invalid_argument<
-                "window: FRAME_SUM/FRAME_MEAN over a non-numeric column">();
-    }
-    const bool min_max =
-        w.func == WindowFunc::FrameMin || w.func == WindowFunc::FrameMax;
-    const bool smallest = w.func == WindowFunc::FrameMin;
-    const bool sum_double =
-        w.func == WindowFunc::FrameSum && vv->kind() == Kind::Float;
-    const auto present = [&](std::int64_t g) {
-        return counting ? !column.is_null(g) : !vv->is_null(g);
-    };
-
-    Column<std::int64_t> ints(lay.n);
-    Column<double> doubles(lay.n);
-    dstd::Vector<std::int64_t> source(
-        min_max ? static_cast<std::size_t>(lay.n) : 0, -1);
-    const bool as_double = w.func == WindowFunc::FrameMean || sum_double;
-    const bool unsigned_sum =
-        w.func == WindowFunc::FrameSum && vv->kind() == Kind::Unsigned;
-    Column<std::uint64_t> uints(unsigned_sum ? lay.n : 0);
-    bool overflowed = false;
-
-    for (const auto& [p, q] : lay.parts) {
-        const std::int64_t sz = q - p;
-        std::int64_t win_lo = 0, win_hi = -1, count = 0, first_missing = -1;
-        steps::FrameSumInt sum_i;
-        steps::FrameSumF64 sum_d;
-        steps::SlidingExtreme dq;
-        const auto position_row = [&](std::int64_t pos) {
-            return lay.row(p + pos);
-        };
-        const auto enter = [&](std::int64_t pos) {
-            const std::int64_t g = position_row(pos);
-            if (!present(g)) return;
-            ++count;
-            if (counting) return;
-            if (min_max) {
-                dq.enter(pos, [&](std::int64_t back) {
-                    const int c = vv->compare(g, position_row(back));
-                    return smallest ? c <= 0 : c >= 0;
-                });
-            } else if (w.func == WindowFunc::FrameMean || sum_double) {
-                sum_d.enter(vv->get_double(g));
-            } else if (vv->kind() == Kind::Unsigned) {
-                sum_i.enter_u(vv->get_uint(g));
-            } else {
-                sum_i.enter_i(vv->get_int(g));
-            }
-        };
-        const auto leave = [&](std::int64_t pos) {
-            const std::int64_t g = position_row(pos);
-            if (!present(g)) return;
-            --count;
-            if (counting || min_max) return;
-            if (w.func == WindowFunc::FrameMean || sum_double)
-                sum_d.leave(vv->get_double(g));
-            else if (vv->kind() == Kind::Unsigned)
-                sum_i.leave_u(vv->get_uint(g));
-            else
-                sum_i.leave_i(vv->get_int(g));
-        };
-        for (std::int64_t r = p; r < q; ++r) {
-            const std::int64_t local = r - p;
-            std::int64_t lo, hi;
-            if (!range) {
-                lo = f.preceding == WINDOW_UNBOUNDED
-                         ? 0
-                         : std::max<std::int64_t>(0, local - f.preceding);
-                hi = f.following == WINDOW_UNBOUNDED
-                         ? sz - 1
-                         : std::min<std::int64_t>(sz - 1, local + f.following);
-            } else if (order[0].is_missing(lay.row(r))) {
-                // Null and NaN order values sort last and are peers only of
-                // each other.
-                if (first_missing < 0) {
-                    first_missing = r - p;
-                    while (first_missing > 0 &&
-                           order[0].is_missing(lay.row(p + first_missing - 1)))
-                        --first_missing;
-                }
-                lo = std::max(win_lo, first_missing);
-                hi = sz - 1;
-            } else {
-                const std::int64_t g = lay.row(r);
-                const double ov = order[0].get_double(g);
-                const double inf = std::numeric_limits<double>::infinity();
-                const double lo_val =
-                    f.preceding == WINDOW_UNBOUNDED
-                        ? -inf
-                        : ov - static_cast<double>(f.preceding);
-                const double hi_val =
-                    f.following == WINDOW_UNBOUNDED
-                        ? inf
-                        : ov + static_cast<double>(f.following);
-                const auto od = [&](std::int64_t pos) {
-                    return order[0].get_double(position_row(pos));
-                };
-                lo = win_lo;
-                while (lo < sz && !order[0].is_missing(position_row(lo)) &&
-                       od(lo) < lo_val)
-                    ++lo;
-                hi = std::max(win_hi, local);
-                while (hi + 1 < sz &&
-                       !order[0].is_missing(position_row(hi + 1)) &&
-                       od(hi + 1) <= hi_val)
-                    ++hi;
-            }
-            for (std::int64_t pos = win_hi + 1; pos <= hi; ++pos) enter(pos);
-            for (std::int64_t pos = win_lo; pos < lo; ++pos) leave(pos);
-            dq.drop_before(lo);
-            win_lo = lo;
-            win_hi = hi;
-
-            if (counting) {
-                ints.set(r, count);
-            } else if (min_max) {
-                if (dq.empty() || count < f.min_count)
-                    source[static_cast<std::size_t>(r)] = -1;
-                else
-                    source[static_cast<std::size_t>(r)] =
-                        position_row(dq.best());
-            } else if (count == 0 || count < f.min_count) {
-                if (as_double)
-                    doubles.null(r);
-                else if (unsigned_sum)
-                    uints.null(r);
-                else
-                    ints.null(r);
-            } else if (w.func == WindowFunc::FrameMean) {
-                doubles.set(r, sum_d.mean(count));
-            } else if (sum_double) {
-                doubles.set(r, sum_d.sum);
-            } else if (unsigned_sum) {
-                if (!sum_i.fits_u64()) overflowed = true;
-                uints.set(r, sum_i.u64());
-            } else {
-                if (!sum_i.fits_i64()) overflowed = true;
-                ints.set(r, sum_i.i64());
-            }
-        }
-    }
-    if (overflowed)
-        return overflow_error("FRAME_SUM", unsigned_sum ? "uint64" : "int64");
-    if (min_max) return pass_through(column, source);
-    if (unsigned_sum) return uints.series(TypeId::Uint64);
-    return as_double ? doubles.series(TypeId::Float64)
-                     : ints.series(TypeId::Int64);
-}
-
-constexpr std::int64_t WINDOW_COLLECT_MAX_ELEMENTS = std::int64_t{1} << 27;
 
 struct FrameCtx {
     const Layout& lay;
@@ -768,6 +580,124 @@ void walk_frame(const FrameCtx& c, std::int64_t p, std::int64_t q,
         emit(r, lo, hi);
     }
 }
+
+dstd::Result<Series> frame(const Layout& lay, const Series& column,
+                           const WindowColumn& w) {
+    const dstd::Result<FrameCtx> ctx = frame_context(lay, w);
+    if (!ctx) return ctx.error();
+    const WindowParams::Frame& f = ctx->f;
+
+    const bool counting = w.func == WindowFunc::FrameCount;
+    dstd::Optional<ColumnReader> vv;
+    if (!counting) {
+        dstd::Result<ColumnReader> value_view =
+            view_of(column, "frame aggregate");
+        if (!value_view) return value_view.error();
+        vv.emplace(std::move(*value_view));
+        if ((w.func == WindowFunc::FrameSum ||
+             w.func == WindowFunc::FrameMean) &&
+            vv->is_bytes())
+            return invalid_argument<
+                "window: FRAME_SUM/FRAME_MEAN over a non-numeric column">();
+    }
+    const bool min_max =
+        w.func == WindowFunc::FrameMin || w.func == WindowFunc::FrameMax;
+    const bool smallest = w.func == WindowFunc::FrameMin;
+    const bool sum_double =
+        w.func == WindowFunc::FrameSum && vv->kind() == Kind::Float;
+    const auto present = [&](std::int64_t g) {
+        return counting ? !column.is_null(g) : !vv->is_null(g);
+    };
+
+    Column<std::int64_t> ints(lay.n);
+    Column<double> doubles(lay.n);
+    dstd::Vector<std::int64_t> source(
+        min_max ? static_cast<std::size_t>(lay.n) : 0, -1);
+    const bool as_double = w.func == WindowFunc::FrameMean || sum_double;
+    const bool unsigned_sum =
+        w.func == WindowFunc::FrameSum && vv->kind() == Kind::Unsigned;
+    Column<std::uint64_t> uints(unsigned_sum ? lay.n : 0);
+    bool overflowed = false;
+
+    for (const auto& [p, q] : lay.parts) {
+        std::int64_t count = 0;
+        steps::FrameSumInt sum_i;
+        steps::FrameSumF64 sum_d;
+        steps::SlidingExtreme dq;
+        const auto position_row = [&](std::int64_t pos) {
+            return lay.row(p + pos);
+        };
+        const auto enter = [&](std::int64_t pos) {
+            const std::int64_t g = position_row(pos);
+            if (!present(g)) return;
+            ++count;
+            if (counting) return;
+            if (min_max) {
+                dq.enter(pos, [&](std::int64_t back) {
+                    const int c = vv->compare(g, position_row(back));
+                    return smallest ? c <= 0 : c >= 0;
+                });
+            } else if (w.func == WindowFunc::FrameMean || sum_double) {
+                sum_d.enter(vv->get_double(g));
+            } else if (vv->kind() == Kind::Unsigned) {
+                sum_i.enter_u(vv->get_uint(g));
+            } else {
+                sum_i.enter_i(vv->get_int(g));
+            }
+        };
+        const auto leave = [&](std::int64_t pos) {
+            const std::int64_t g = position_row(pos);
+            if (!present(g)) return;
+            --count;
+            if (counting || min_max) return;
+            if (w.func == WindowFunc::FrameMean || sum_double)
+                sum_d.leave(vv->get_double(g));
+            else if (vv->kind() == Kind::Unsigned)
+                sum_i.leave_u(vv->get_uint(g));
+            else
+                sum_i.leave_i(vv->get_int(g));
+        };
+        walk_frame(*ctx, p, q, enter, leave,
+                   [&](std::int64_t r, std::int64_t lo, std::int64_t) {
+                       dq.drop_before(lo);
+
+                       if (counting) {
+                           ints.set(r, count);
+                       } else if (min_max) {
+                           if (dq.empty() || count < f.min_count)
+                               source[static_cast<std::size_t>(r)] = -1;
+                           else
+                               source[static_cast<std::size_t>(r)] =
+                                   position_row(dq.best());
+                       } else if (count == 0 || count < f.min_count) {
+                           if (as_double)
+                               doubles.null(r);
+                           else if (unsigned_sum)
+                               uints.null(r);
+                           else
+                               ints.null(r);
+                       } else if (w.func == WindowFunc::FrameMean) {
+                           doubles.set(r, sum_d.mean(count));
+                       } else if (sum_double) {
+                           doubles.set(r, sum_d.sum);
+                       } else if (unsigned_sum) {
+                           if (!sum_i.fits_u64()) overflowed = true;
+                           uints.set(r, sum_i.u64());
+                       } else {
+                           if (!sum_i.fits_i64()) overflowed = true;
+                           ints.set(r, sum_i.i64());
+                       }
+                   });
+    }
+    if (overflowed)
+        return overflow_error("FRAME_SUM", unsigned_sum ? "uint64" : "int64");
+    if (min_max) return pass_through(column, source);
+    if (unsigned_sum) return uints.series(TypeId::Uint64);
+    return as_double ? doubles.series(TypeId::Float64)
+                     : ints.series(TypeId::Int64);
+}
+
+constexpr std::int64_t WINDOW_COLLECT_MAX_ELEMENTS = std::int64_t{1} << 27;
 
 // Dense ranks of a partition's present values: equal values share a rank.
 struct Ranks {

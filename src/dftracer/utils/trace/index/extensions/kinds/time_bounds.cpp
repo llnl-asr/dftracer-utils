@@ -17,27 +17,41 @@
 namespace dftracer::utils::trace::index::extensions::kinds {
 
 namespace {
+// Calls `visit(granule, zone)` for each zone of the zonemap of `path`. A
+// zonemap that is not current gives no zones.
+template <class Visit>
+dstd::Result<void> for_each_zone(const trace::index::Snapshot& snapshot,
+                                 const trace::index::FileRef& file,
+                                 dstd::StringView path, Visit visit) {
+    if (!trace::index::extension_current(
+            snapshot, file, trace::index::store::IndexExtension::Zonemap))
+        return {};
+    const auto stored = trace::index::granules(
+        snapshot, file, trace::index::store::IndexExtension::Zonemap, path);
+    if (!stored) return stored.error();
+    for (const auto& [granule, bytes] : *stored) {
+        const auto zone = decode_zone(bytes);
+        if (zone) visit(granule, *zone);
+    }
+    return {};
+}
+
 // Per chunk, the [min, max] of the zonemap of `path`.
 dstd::Result<
     dstd::HashMap<std::uint64_t, dstd::Pair<std::uint64_t, std::uint64_t>>>
 chunk_bounds(const trace::index::Snapshot& snapshot,
              const trace::index::FileRef& file, dstd::StringView path) {
     dstd::HashMap<std::uint64_t, dstd::Pair<std::uint64_t, std::uint64_t>> out;
-    if (!trace::index::extension_current(
-            snapshot, file, trace::index::store::IndexExtension::Zonemap))
-        return out;
-    const auto stored = trace::index::granules(
-        snapshot, file, trace::index::store::IndexExtension::Zonemap, path);
-    if (!stored) return stored.error();
-    for (const auto& [granule, bytes] : *stored) {
-        const auto zone = decode_zone(bytes);
-        if (!zone || !zone->exact()) continue;
-        const auto lo = zone->min_u64();
-        const auto hi = zone->max_u64();
-        if (lo && hi)
-            out.emplace(granule,
-                        dstd::Pair<std::uint64_t, std::uint64_t>{*lo, *hi});
-    }
+    const auto read = for_each_zone(
+        snapshot, file, path, [&out](std::uint64_t granule, const auto& zone) {
+            if (!zone.exact()) return;
+            const auto lo = zone.min_u64();
+            const auto hi = zone.max_u64();
+            if (lo && hi)
+                out.emplace(granule,
+                            dstd::Pair<std::uint64_t, std::uint64_t>{*lo, *hi});
+        });
+    if (!read) return read.error();
     return out;
 }
 
@@ -96,20 +110,14 @@ dstd::Result<dstd::HashMap<std::uint64_t, dstd::Pair<double, double>>>
 chunk_value_ranges(const trace::index::Snapshot& snapshot,
                    const trace::index::FileRef& file, dstd::StringView path) {
     dstd::HashMap<std::uint64_t, dstd::Pair<double, double>> out;
-    if (!trace::index::extension_current(
-            snapshot, file, trace::index::store::IndexExtension::Zonemap))
-        return out;
-    const auto stored = trace::index::granules(
-        snapshot, file, trace::index::store::IndexExtension::Zonemap, path);
-    if (!stored) return stored.error();
-    for (const auto& [granule, bytes] : *stored) {
-        const auto zone = decode_zone(bytes);
-        if (!zone) continue;
-        const auto lo = zone->min_double();
-        const auto hi = zone->max_double();
-        if (lo && hi && *lo <= *hi)
-            out.emplace(granule, dstd::Pair<double, double>{*lo, *hi});
-    }
+    const auto read = for_each_zone(
+        snapshot, file, path, [&out](std::uint64_t granule, const auto& zone) {
+            const auto lo = zone.min_double();
+            const auto hi = zone.max_double();
+            if (lo && hi && *lo <= *hi)
+                out.emplace(granule, dstd::Pair<double, double>{*lo, *hi});
+        });
+    if (!read) return read.error();
     return out;
 }
 

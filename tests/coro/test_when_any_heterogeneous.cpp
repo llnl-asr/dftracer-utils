@@ -13,118 +13,108 @@
 
 using namespace dftracer::utils;
 
-TEST_CASE("when_any - Two heterogeneous types (int, string)") {
-    Runtime rt(4);
+namespace {
 
+/// Runs @p body in a scope on four threads, and checks the two flags that it
+/// sets.
+template <class Body>
+void check_in_scope(Body body) {
+    Runtime rt(4);
     std::atomic<bool> index_valid{false};
     std::atomic<bool> value_valid{false};
-
-    dftu_utils_test::ok(rt.block_on(
-        coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
-            auto f1 = scope.spawn_future(
-                []() -> coro::CoroTask<int> { co_return 42; });
-            auto f2 = scope.spawn_future([]() -> coro::CoroTask<dstd::String> {
-                co_return dstd::String("hello");
-            });
-
-            auto result = co_await coro::when_any(std::move(f1), std::move(f2));
-
-            auto* iv = &index_valid;
-            auto* vv = &value_valid;
-
-            iv->store(result.index <= 1, std::memory_order_relaxed);
-
-            if (result.index == 0) {
-                vv->store(result.get<0>() == 42, std::memory_order_relaxed);
-            } else {
-                vv->store(result.get<1>() == "hello",
-                          std::memory_order_relaxed);
-            }
-
-            co_return;
-        })));
+    dftu_utils_test::ok(rt.block_on(coro::with_scope([&](coro::Scope& scope) {
+        return body(scope, index_valid, value_valid);
+    })));
     CHECK(index_valid.load());
     CHECK(value_valid.load());
 }
 
+/// Races a task of 42 against one of "hello", and sets each flag when the
+/// index is in range and when the winner holds its value.
+coro::CoroTask<void> race_int_and_text(coro::Scope& scope,
+                                       std::atomic<bool>& index_valid,
+                                       std::atomic<bool>& value_valid) {
+    auto f1 = scope.spawn_future([]() -> coro::CoroTask<int> { co_return 42; });
+    auto f2 = scope.spawn_future([]() -> coro::CoroTask<dstd::String> {
+        co_return dstd::String("hello");
+    });
+
+    auto result = co_await coro::when_any(std::move(f1), std::move(f2));
+
+    index_valid.store(result.index <= 1, std::memory_order_relaxed);
+
+    if (result.index == 0) {
+        value_valid.store(result.get<0>() == 42, std::memory_order_relaxed);
+    } else {
+        value_valid.store(result.get<1>() == "hello",
+                          std::memory_order_relaxed);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("when_any - Two heterogeneous types (int, string)") {
+    check_in_scope(race_int_and_text);
+}
+
 TEST_CASE("when_any - Three heterogeneous types") {
-    Runtime rt(4);
+    check_in_scope([](coro::Scope& scope, std::atomic<bool>& index_valid,
+                      std::atomic<bool>& type_valid) -> coro::CoroTask<void> {
+        auto f1 =
+            scope.spawn_future([]() -> coro::CoroTask<int> { co_return 1; });
+        auto f2 = scope.spawn_future(
+            []() -> coro::CoroTask<float> { co_return 2.0f; });
+        auto f3 = scope.spawn_future([]() -> coro::CoroTask<dstd::String> {
+            co_return dstd::String("three");
+        });
 
-    std::atomic<bool> index_valid{false};
-    std::atomic<bool> type_valid{false};
+        auto result = co_await coro::when_any(std::move(f1), std::move(f2),
+                                              std::move(f3));
 
-    dftu_utils_test::ok(rt.block_on(
-        coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
-            auto f1 = scope.spawn_future(
-                []() -> coro::CoroTask<int> { co_return 1; });
-            auto f2 = scope.spawn_future(
-                []() -> coro::CoroTask<float> { co_return 2.0f; });
-            auto f3 = scope.spawn_future([]() -> coro::CoroTask<dstd::String> {
-                co_return dstd::String("three");
-            });
+        index_valid.store(result.index <= 2, std::memory_order_relaxed);
 
-            auto result = co_await coro::when_any(std::move(f1), std::move(f2),
-                                                  std::move(f3));
+        bool correct_type = false;
+        switch (result.index) {
+            case 0:
+                correct_type = (result.get<0>() == 1);
+                break;
+            case 1:
+                correct_type = (result.get<1>() == 2.0f);
+                break;
+            case 2:
+                correct_type = (result.get<2>() == "three");
+                break;
+            default:
+                break;
+        }
+        type_valid.store(correct_type, std::memory_order_relaxed);
 
-            auto* iv = &index_valid;
-            auto* tv = &type_valid;
-
-            iv->store(result.index <= 2, std::memory_order_relaxed);
-
-            bool correct_type = false;
-            switch (result.index) {
-                case 0:
-                    correct_type = (result.get<0>() == 1);
-                    break;
-                case 1:
-                    correct_type = (result.get<1>() == 2.0f);
-                    break;
-                case 2:
-                    correct_type = (result.get<2>() == "three");
-                    break;
-                default:
-                    break;
-            }
-            tv->store(correct_type, std::memory_order_relaxed);
-
-            co_return;
-        })));
-    CHECK(index_valid.load());
-    CHECK(type_valid.load());
+        co_return;
+    });
 }
 
 TEST_CASE("when_any - Mixed void and non-void") {
-    Runtime rt(4);
+    check_in_scope([](coro::Scope& scope, std::atomic<bool>& index_valid,
+                      std::atomic<bool>& type_valid) -> coro::CoroTask<void> {
+        auto f1 =
+            scope.spawn_future([]() -> coro::CoroTask<void> { co_return; });
+        auto f2 =
+            scope.spawn_future([]() -> coro::CoroTask<int> { co_return 99; });
 
-    std::atomic<bool> index_valid{false};
-    std::atomic<bool> type_valid{false};
+        auto result = co_await coro::when_any(std::move(f1), std::move(f2));
 
-    dftu_utils_test::ok(rt.block_on(
-        coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
-            auto f1 =
-                scope.spawn_future([]() -> coro::CoroTask<void> { co_return; });
-            auto f2 = scope.spawn_future(
-                []() -> coro::CoroTask<int> { co_return 99; });
+        index_valid.store(result.index <= 1, std::memory_order_relaxed);
 
-            auto result = co_await coro::when_any(std::move(f1), std::move(f2));
+        bool correct_type = false;
+        if (result.index == 0) {
+            correct_type = (result.get<0>() == dstd::Monostate{});
+        } else {
+            correct_type = (result.get<1>() == 99);
+        }
+        type_valid.store(correct_type, std::memory_order_relaxed);
 
-            auto* iv = &index_valid;
-            auto* tv = &type_valid;
-
-            iv->store(result.index <= 1, std::memory_order_relaxed);
-
-            bool correct_type = false;
-            if (result.index == 0) {
-                correct_type = (result.get<0>() == dstd::Monostate{});
-            } else {
-                correct_type = (result.get<1>() == 99);
-            }
-            tv->store(correct_type, std::memory_order_relaxed);
-
-            co_return;
-        })));
-    CHECK(index_valid.load());
-    CHECK(type_valid.load());
+        co_return;
+    });
 }
 
 TEST_CASE("when_any - Error propagation") {
@@ -160,37 +150,7 @@ TEST_CASE("when_any - Error propagation") {
 }
 
 TEST_CASE("when_any - Index-based get<N>() access") {
-    Runtime rt(4);
-
-    std::atomic<bool> accessed{false};
-    std::atomic<bool> value_correct{false};
-
-    dftu_utils_test::ok(rt.block_on(
-        coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
-            auto f1 = scope.spawn_future(
-                []() -> coro::CoroTask<int> { co_return 42; });
-            auto f2 = scope.spawn_future([]() -> coro::CoroTask<dstd::String> {
-                co_return dstd::String("hello");
-            });
-
-            auto result = co_await coro::when_any(std::move(f1), std::move(f2));
-
-            auto* acc = &accessed;
-            auto* vc = &value_correct;
-
-            acc->store(true, std::memory_order_relaxed);
-
-            if (result.index == 0) {
-                vc->store(result.get<0>() == 42, std::memory_order_relaxed);
-            } else {
-                vc->store(result.get<1>() == "hello",
-                          std::memory_order_relaxed);
-            }
-
-            co_return;
-        })));
-    CHECK(accessed.load());
-    CHECK(value_correct.load());
+    check_in_scope(race_int_and_text);
 }
 
 TEST_CASE("when_any - Overload resolution (homogeneous uses vector version)") {

@@ -31,7 +31,7 @@ namespace dftracer::utils::trace::views::detail {
 // same derivation the streaming collect uses), merged with agg_merge. The
 // per-event phase/metadata/query filter mirrors the collect path so the same
 // events reach the aggregation.
-class EngineAggFold : public Fold {
+class EngineAggFold : public UnitlessFold {
    public:
     EngineAggFold(const ViewPlan& plan,
                   const dftracer::utils::dstd::StringIntern& intern,
@@ -95,9 +95,6 @@ class EngineAggFold : public Fold {
             *state_, *f, spec_.group_key_names, lowered_.value_names,
             spec_.emit_dyn ? spec_.dyn_prefix : dstd::String());
     }
-
-    void seal_unit(const ScanUnit&) override {}
-    void drop_unit(const ScanUnit&) override {}
 
     dstd::Result<void> merge(Fold& other) override {
         auto& o = static_cast<EngineAggFold&>(other);

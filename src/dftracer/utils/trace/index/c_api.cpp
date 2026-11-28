@@ -12,7 +12,6 @@
 
 #include <cstddef>
 #include <cstdlib>
-#include <cstring>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -48,10 +47,8 @@ dftu_indexer_report to_c(const IndexStatus& s) {
 }
 
 char* copy_c_string(dstd::StringView s) {
-    char* out = static_cast<char*>(std::malloc(s.size() + 1));
+    char* out = common::malloc_c_string(s);
     if (!out) dstd::fatal("out of memory copying a result string");
-    std::memcpy(out, s.data(), s.size());
-    out[s.size()] = '\0';
     return out;
 }
 

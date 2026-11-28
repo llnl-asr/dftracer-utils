@@ -21,37 +21,23 @@ namespace {
 // Characters valid in an HTTP token (RFC 9110 Section 5.6.2).
 // tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" /
 //         "." / "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
-constexpr bool is_token_char(unsigned char c) {
-    // clang-format off
-    constexpr bool table[256] = {
-        // 0-31: control
-        0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-        0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-        // 32-47: SP ! " # $ % & ' ( ) * + , - . /
-        0,1,0,1,1,1,1,1, 0,0,1,1,0,1,1,0,
-        // 48-63: 0-9 : ; < = > ?
-        1,1,1,1,1,1,1,1, 1,1,0,0,0,0,0,0,
-        // 64-79: @ A-O
-        0,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
-        // 80-95: P-Z [ \ ] ^ _
-        1,1,1,1,1,1,1,1, 1,1,1,0,0,0,1,1,
-        // 96-111: ` a-o
-        1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
-        // 112-127: p-z { | } ~ DEL
-        1,1,1,1,1,1,1,1, 1,1,1,0,1,0,1,0,
-        // 128-255: high bytes
-        0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-        0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-        0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-        0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-        0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-        0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-        0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-        0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-    };
-    // clang-format on
-    return table[c];
+struct TokenTable {
+    bool valid[256] = {};
+};
+
+constexpr TokenTable make_token_table() {
+    TokenTable t;
+    for (unsigned char c = '0'; c <= '9'; ++c) t.valid[c] = true;
+    for (unsigned char c = 'A'; c <= 'Z'; ++c) t.valid[c] = true;
+    for (unsigned char c = 'a'; c <= 'z'; ++c) t.valid[c] = true;
+    for (const char* p = "!#$%&'*+-.^_`|~"; *p; ++p)
+        t.valid[static_cast<unsigned char>(*p)] = true;
+    return t;
 }
+
+constexpr TokenTable TOKEN_TABLE = make_token_table();
+
+constexpr bool is_token_char(unsigned char c) { return TOKEN_TABLE.valid[c]; }
 
 constexpr bool is_printable(unsigned char c) { return c >= 0x20 && c != 0x7F; }
 

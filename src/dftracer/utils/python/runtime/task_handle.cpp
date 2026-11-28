@@ -204,24 +204,24 @@ PyObject *TaskHandle_get_task_id(TaskHandleObject *self, void *) {
 }
 
 PyMethodDef TaskHandle_methods[] = {
-    {"get", DFTU_PYCFUNCTION(TaskHandle_get), METH_NOARGS,
+    {"get", DFTRACER_UTILS_PYCFUNCTION(TaskHandle_get), METH_NOARGS,
      "get() -> result\n"
      "--\n"
      "\n"
      "Block, with the GIL released, until the task ends. Return its result\n"
      "or raise its error. A second call returns the same result.\n"},
-    {"wait", DFTU_PYCFUNCTION(TaskHandle_wait), METH_NOARGS,
+    {"wait", DFTRACER_UTILS_PYCFUNCTION(TaskHandle_wait), METH_NOARGS,
      "wait() -> None\n"
      "--\n"
      "\n"
      "Block until the task ends. Raise its error.\n"},
-    {"done", DFTU_PYCFUNCTION(TaskHandle_done), METH_NOARGS,
+    {"done", DFTRACER_UTILS_PYCFUNCTION(TaskHandle_done), METH_NOARGS,
      "done() -> bool\n"
      "--\n"
      "\n"
      "Return True if the task has ended, without blocking.\n"},
-    {"add_done_callback", DFTU_PYCFUNCTION(TaskHandle_add_done_callback),
-     METH_O,
+    {"add_done_callback",
+     DFTRACER_UTILS_PYCFUNCTION(TaskHandle_add_done_callback), METH_O,
      "add_done_callback(fn) -> None\n"
      "--\n"
      "\n"
@@ -229,7 +229,7 @@ PyMethodDef TaskHandle_methods[] = {
      "already has, otherwise on the pool worker that finished it, which\n"
      "takes the GIL for the call. A slow callback holds that worker. An\n"
      "exception of fn is reported as unraisable.\n"},
-    {"cancel", DFTU_PYCFUNCTION(TaskHandle_cancel), METH_NOARGS,
+    {"cancel", DFTRACER_UTILS_PYCFUNCTION(TaskHandle_cancel), METH_NOARGS,
      "cancel() -> None\n"
      "--\n"
      "\n"

@@ -194,6 +194,16 @@ void print_line(dstd::StringView prefix, dstd::StringView text) {
                 static_cast<int>(text.size()), text.data());
 }
 
+void print_each_line(dstd::StringView prefix, dstd::StringView text) {
+    std::size_t at = 0;
+    while (at < text.size()) {
+        const std::size_t nl = text.find('\n', at);
+        const std::size_t end = nl == dstd::StringView::npos ? text.size() : nl;
+        print_line(prefix, text.substr(at, end - at));
+        at = nl == dstd::StringView::npos ? text.size() : nl + 1;
+    }
+}
+
 int report_golden(dstd::StringView tests_dir, bool record,
                   const plugins::host::Plugins* folds) {
     auto files = cli::golden_test_files(tests_dir);
@@ -256,24 +266,8 @@ int report_golden(dstd::StringView tests_dir, bool record,
             if (!block.error_text.empty())
                 std::printf(" expected an error holding '%s'\n",
                             block.error_text.c_str());
-            const dstd::StringView expected(block.expected);
-            std::size_t at = 0;
-            while (at < expected.size()) {
-                const std::size_t nl = expected.find('\n', at);
-                const std::size_t end =
-                    nl == dstd::StringView::npos ? expected.size() : nl;
-                print_line("- ", expected.substr(at, end - at));
-                at = nl == dstd::StringView::npos ? expected.size() : nl + 1;
-            }
-            const dstd::StringView actual(outcome.actual);
-            at = 0;
-            while (at < actual.size()) {
-                const std::size_t nl = actual.find('\n', at);
-                const std::size_t end =
-                    nl == dstd::StringView::npos ? actual.size() : nl;
-                print_line("+ ", actual.substr(at, end - at));
-                at = nl == dstd::StringView::npos ? actual.size() : nl + 1;
-            }
+            print_each_line("- ", block.expected);
+            print_each_line("+ ", outcome.actual);
         }
     }
     std::printf("golden: %zu passed, %zu failed\n", passed, failed);

@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -53,6 +54,36 @@ void write_event_file(dstd::CStringView path, dstd::StringView name,
     gzclose(gz);
 }
 
+// The view tool and the MPI launcher that runs it.
+struct ViewMpi {
+    dstd::String bin = dftu_utils_test::find_binary_by_name(
+        "DFTRACER_UTILS_VIEW_PATH", "dftracer_view");
+    dstd::String launcher = dftu_utils_test::find_mpi_launcher();
+
+    bool available() const {
+        if (!bin.empty() && !launcher.empty()) return true;
+        MESSAGE("dftracer_view or MPI launcher unavailable, skipping.");
+        return false;
+    }
+
+    int run_on_two_ranks(dstd::Span<const dstd::String> args) const {
+        return dftu_utils_test::run_mpi(launcher, 2, bin, args);
+    }
+};
+
+// The input dir of a case: `env`/in.
+dstd::String make_in_dir(const dftu_utils_test::TestEnvironment& env) {
+    const dstd::String in = env.dir() + "/in";
+    REQUIRE(dstd::fs::create_directories(in).has_value());
+    return in;
+}
+
+// Two shards, cpu util means 40 and 80, so the combined mean is 60 over 4.
+void write_two_shards(dstd::StringView in) {
+    write_counter_file(dstd::String(in) + "/r0.pfw.gz", "cpu", {40, 40});
+    write_counter_file(dstd::String(in) + "/r1.pfw.gz", "cpu", {80, 80});
+}
+
 dstd::String read_sorted(dstd::StringView path) {
     dftu_utils_test::LineStream ifs(dftu_utils_test::read_text(path));
     dstd::Vector<dstd::String> lines;
@@ -100,22 +131,15 @@ TEST_SUITE("dftracer_view_mpi") {
     // dftracer_view built with MPI runs distributed counter aggregation under
     // mpirun; n=2 must match n=1 (single-node), same one binary.
     TEST_CASE("distributed counters match single-rank") {
-        dstd::String bin = dftu_utils_test::find_binary_by_name(
-            "DFTRACER_UTILS_VIEW_PATH", "dftracer_view");
-        dstd::String launcher = dftu_utils_test::find_mpi_launcher();
-        if (bin.empty() || launcher.empty()) {
-            MESSAGE("dftracer_view or MPI launcher unavailable, skipping.");
-            return;
-        }
+        const ViewMpi view;
+        if (!view.available()) return;
 
         dftu_utils_test::TestEnvironment env(1);
         REQUIRE(env.is_valid());
         // Inputs live in their own dir so the .pfw outputs are not rescanned.
-        const dstd::String in = env.dir() + "/in";
-        REQUIRE(dstd::fs::create_directories(in).has_value());
+        const dstd::String in = make_in_dir(env);
         // Two shards, cpu util means 40 and 80 -> combined mean 60 over 4.
-        write_counter_file(in + "/r0.pfw.gz", "cpu", {40, 40});
-        write_counter_file(in + "/r1.pfw.gz", "cpu", {80, 80});
+        write_two_shards(in);
 
         // Distributed run (2 ranks) exercising the full auto-index + query
         // path. Single-rank parity is covered by the non-MPI
@@ -125,7 +149,7 @@ TEST_SUITE("dftracer_view_mpi") {
         const dstd::Vector<dstd::String> args = {
             in,      "--counters", "--group-by", "name",
             "--agg", "mean:util",  "--output",   o};
-        REQUIRE(dftu_utils_test::run_mpi(launcher, 2, bin, args) == 0);
+        REQUIRE(view.run_on_two_ranks(args) == 0);
 
         const dstd::String s = read_sorted(o);
         CHECK(!s.empty());
@@ -136,27 +160,20 @@ TEST_SUITE("dftracer_view_mpi") {
     // Distributed collect() (aggregate table, not counters): merge_partials_to
     // _table across ranks must equal the single-rank collect.
     TEST_CASE("distributed aggregate table matches single-rank") {
-        dstd::String bin = dftu_utils_test::find_binary_by_name(
-            "DFTRACER_UTILS_VIEW_PATH", "dftracer_view");
-        dstd::String launcher = dftu_utils_test::find_mpi_launcher();
-        if (bin.empty() || launcher.empty()) {
-            MESSAGE("dftracer_view or MPI launcher unavailable, skipping.");
-            return;
-        }
+        const ViewMpi view;
+        if (!view.available()) return;
 
         dftu_utils_test::TestEnvironment env(1);
         REQUIRE(env.is_valid());
-        const dstd::String in = env.dir() + "/in";
-        REQUIRE(dstd::fs::create_directories(in).has_value());
-        write_counter_file(in + "/r0.pfw.gz", "cpu", {40, 40});
-        write_counter_file(in + "/r1.pfw.gz", "cpu", {80, 80});
+        const dstd::String in = make_in_dir(env);
+        write_two_shards(in);
 
         // No --counters: aggregate mode -> collect() table via print_table.
         // Distributed run only; the merged table must carry the correct mean.
         const dstd::String o = env.dir() + "/a.json";
         const dstd::Vector<dstd::String> args = {
             in, "--group-by", "name", "--agg", "mean:util", "--output", o};
-        REQUIRE(dftu_utils_test::run_mpi(launcher, 2, bin, args) == 0);
+        REQUIRE(view.run_on_two_ranks(args) == 0);
 
         const dstd::String s = read_sorted(o);
         CHECK(!s.empty());
@@ -168,18 +185,12 @@ TEST_SUITE("dftracer_view_mpi") {
     // rank 1 gets the file that is not a trace, and both ranks must end with
     // an error instead of hanging in the gather.
     TEST_CASE("a rank that fails before the gather fails every rank") {
-        dstd::String bin = dftu_utils_test::find_binary_by_name(
-            "DFTRACER_UTILS_VIEW_PATH", "dftracer_view");
-        dstd::String launcher = dftu_utils_test::find_mpi_launcher();
-        if (bin.empty() || launcher.empty()) {
-            MESSAGE("dftracer_view or MPI launcher unavailable, skipping.");
-            return;
-        }
+        const ViewMpi view;
+        if (!view.available()) return;
 
         dftu_utils_test::TestEnvironment env(1);
         REQUIRE(env.is_valid());
-        const dstd::String in = env.dir() + "/in";
-        REQUIRE(dstd::fs::create_directories(in).has_value());
+        const dstd::String in = make_in_dir(env);
         write_counter_file(in + "/r0.pfw.gz", "cpu", {40, 40});
         REQUIRE(dstd::fs::write_file(dstd::PathView(in + "/r1.pfw.gz"),
                                      "this is not gzip data, only text")
@@ -190,11 +201,11 @@ TEST_SUITE("dftracer_view_mpi") {
             in, "--group-by", "name", "--agg", "mean:util", "--output", o};
         ::setenv("OMPI_ALLOW_RUN_AS_ROOT", "1", 1);
         ::setenv("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1", 1);
-        dstd::Vector<dstd::String> launch = {"-n", "2", bin};
+        dstd::Vector<dstd::String> launch = {"-n", "2", view.bin};
         for (const auto& a : args) launch.push_back(a);
         int code = 0;
-        const dstd::String out =
-            dftu_utils_test::run_process_capture(launcher, launch, true, &code);
+        const dstd::String out = dftu_utils_test::run_process_capture(
+            view.launcher, launch, true, &code);
         CHECK(code != 0);
         // Rank 1 reports its own error, and rank 0 the abort it caused.
         CHECK(out.find("its rebuild failed") != dstd::String::npos);
@@ -208,25 +219,19 @@ TEST_SUITE("dftracer_view_mpi") {
     // the partial serialization the ranks ship. Guards the distributed
     // transport end to end.
     TEST_CASE("distributed occupancy merges across ranks") {
-        dstd::String bin = dftu_utils_test::find_binary_by_name(
-            "DFTRACER_UTILS_VIEW_PATH", "dftracer_view");
-        dstd::String launcher = dftu_utils_test::find_mpi_launcher();
-        if (bin.empty() || launcher.empty()) {
-            MESSAGE("dftracer_view or MPI launcher unavailable, skipping.");
-            return;
-        }
+        const ViewMpi view;
+        if (!view.available()) return;
 
         dftu_utils_test::TestEnvironment env(1);
         REQUIRE(env.is_valid());
-        const dstd::String in = env.dir() + "/in";
-        REQUIRE(dstd::fs::create_directories(in).has_value());
+        const dstd::String in = make_in_dir(env);
         write_event_file(in + "/r0.pfw.gz", "io", 0, 500000);
         write_event_file(in + "/r1.pfw.gz", "io", 0, 500000);  // overlaps r0
 
         const dstd::String o = env.dir() + "/occ.json";
         const dstd::Vector<dstd::String> args = {
             in, "--group-by", "name", "--agg", "busy", "--output", o};
-        REQUIRE(dftu_utils_test::run_mpi(launcher, 2, bin, args) == 0);
+        REQUIRE(view.run_on_two_ranks(args) == 0);
 
         const dstd::String s = read_sorted(o);
         CHECK(!s.empty());
@@ -240,25 +245,18 @@ TEST_SUITE("dftracer_view_mpi") {
     // merged event set must equal the single-rank merge (plain output so the
     // NDJSON lines sort/compare directly).
     TEST_CASE("distributed merge matches single-rank") {
-        dstd::String bin = dftu_utils_test::find_binary_by_name(
-            "DFTRACER_UTILS_VIEW_PATH", "dftracer_view");
-        dstd::String launcher = dftu_utils_test::find_mpi_launcher();
-        if (bin.empty() || launcher.empty()) {
-            MESSAGE("dftracer_view or MPI launcher unavailable, skipping.");
-            return;
-        }
+        const ViewMpi view;
+        if (!view.available()) return;
 
         dftu_utils_test::TestEnvironment env(1);
         REQUIRE(env.is_valid());
-        const dstd::String in = env.dir() + "/in";
-        REQUIRE(dstd::fs::create_directories(in).has_value());
-        write_counter_file(in + "/r0.pfw.gz", "cpu", {40, 40});
-        write_counter_file(in + "/r1.pfw.gz", "cpu", {80, 80});
+        const dstd::String in = make_in_dir(env);
+        write_two_shards(in);
 
         // Distributed --merge: each rank writes its shard, rank 0 concatenates.
         const dstd::String o = env.dir() + "/m.pfw";
         const dstd::Vector<dstd::String> args = {in, "--merge", "--output", o};
-        REQUIRE(dftu_utils_test::run_mpi(launcher, 2, bin, args) == 0);
+        REQUIRE(view.run_on_two_ranks(args) == 0);
 
         // Output is always a compressed trace (.gz).
         const dstd::String s = read_sorted_gz(o + ".gz");

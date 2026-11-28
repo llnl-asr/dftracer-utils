@@ -49,6 +49,7 @@
 //   fold_read_bench FILE [rounds] [max_lines] [row_mask]
 //   fold_read_bench --smoke
 
+#include <bench_stats.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/constants.h>
@@ -74,7 +75,7 @@ using trace::views::detail::FoldEvent;
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
+using dftu::bench::median;
 
 constexpr const char* SMOKE_LINES =
     R"({"id":1,"name":"read","cat":"POSIX","pid":1,"tid":2,"ts":10,"dur":5,"ph":1,"args":{"hhash":"a","fhash":"b","size":4096,"o":{"x":1.5}}}
@@ -200,47 +201,57 @@ void load(Input& in, dstd::String raw, std::size_t max_lines) {
     in.length = at;
 }
 
+// Parses a padded copy of one line with the DOM parser.
+class DomLine {
+   public:
+    DomLine() { buf_.resize(simdjson::SIMDJSON_PADDING); }
+    bool parse(dstd::StringView line, simdjson::dom::element& root) {
+        buf_.assign(line.data(), line.size());
+        buf_.resize(line.size() + simdjson::SIMDJSON_PADDING);
+        return !parser_.parse(buf_.data(), line.size(), false).get(root);
+    }
+
+   private:
+    json::RecordParser parser_;
+    dstd::String buf_;
+};
+
+// One event for each line the DOM parser accepts; `decode` fills it.
+template <class Decode>
 class DomRow {
    public:
-    DomRow(const Input& in, bool needs_args)
-        : in_(in), needs_args_(needs_args) {
-        buf_.resize(simdjson::SIMDJSON_PADDING);
-    }
+    DomRow(const Input& in, Decode decode) : in_(in), decode_(decode) {}
     template <bool Check>
     void run(Acc& acc) {
         for (dstd::StringView line : in_.lines) {
-            buf_.assign(line.data(), line.size());
-            buf_.resize(line.size() + simdjson::SIMDJSON_PADDING);
             simdjson::dom::element root;
-            if (parser_.parse(buf_.data(), line.size(), false).get(root))
-                continue;
-            trace::views::detail::extract_fold_event_into(ev_, root, intern_,
-                                                          needs_args_);
+            if (!dom_.parse(line, root)) continue;
+            decode_(ev_, root, intern_);
             account<Check>(acc, ev_, intern_);
         }
     }
 
    private:
     const Input& in_;
-    bool needs_args_;
-    json::RecordParser parser_;
-    dstd::String buf_;
+    Decode decode_;
+    DomLine dom_;
     dstd::StringIntern intern_;
     FoldEvent ev_;
 };
 
+// As DomRow with the on-demand reader; `decode` also gets the intern cache of
+// the row, or null when the row interns without one.
+template <class Decode>
 class OnDemandRow {
    public:
-    OnDemandRow(const Input& in, bool needs_args, bool use_cache = false)
-        : in_(in), needs_args_(needs_args), use_cache_(use_cache) {}
+    OnDemandRow(const Input& in, Decode decode, bool use_cache = false)
+        : in_(in), decode_(decode), use_cache_(use_cache) {}
     template <bool Check>
     void run(Acc& acc) {
         for (dstd::StringView line : in_.lines) {
             auto value = doc_.parse(line);
             if (!value) continue;
-            trace::views::detail::extract_fold_event_into(
-                ev_, *value, intern_, needs_args_,
-                use_cache_ ? &cache_ : nullptr);
+            decode_(ev_, *value, intern_, use_cache_ ? &cache_ : nullptr);
             if (json::detail::ValueAccess::broken(*value)) continue;
             account<Check>(acc, ev_, intern_);
         }
@@ -248,7 +259,7 @@ class OnDemandRow {
 
    private:
     const Input& in_;
-    bool needs_args_;
+    Decode decode_;
     bool use_cache_;
     json::Document doc_;
     dstd::StringIntern intern_;
@@ -262,111 +273,45 @@ const dstd::Vector<dstd::String>& capture_names() {
     return names;
 }
 
-class DomPathRow {
-   public:
-    explicit DomPathRow(const Input& in) : in_(in) {
-        buf_.resize(simdjson::SIMDJSON_PADDING);
-    }
-    template <bool Check>
-    void run(Acc& acc) {
-        for (dstd::StringView line : in_.lines) {
-            buf_.assign(line.data(), line.size());
-            buf_.resize(line.size() + simdjson::SIMDJSON_PADDING);
-            simdjson::dom::element root;
-            if (parser_.parse(buf_.data(), line.size(), false).get(root))
-                continue;
-            trace::views::detail::decode_record_into(ev_, root, intern_,
-                                                     /*capture_schema=*/false);
-            account<Check>(acc, ev_, intern_);
-        }
-    }
+auto dom_event(bool needs_args) {
+    return [needs_args](FoldEvent& ev, auto& root, dstd::StringIntern& intern) {
+        trace::views::detail::extract_fold_event_into(ev, root, intern,
+                                                      needs_args);
+    };
+}
 
-   private:
-    const Input& in_;
-    json::RecordParser parser_;
-    dstd::String buf_;
-    dstd::StringIntern intern_;
-    FoldEvent ev_;
+auto od_event(bool needs_args) {
+    return [needs_args](FoldEvent& ev, auto& value, dstd::StringIntern& intern,
+                        dstd::InternCache* cache) {
+        trace::views::detail::extract_fold_event_into(ev, value, intern,
+                                                      needs_args, cache);
+    };
+}
+
+const auto dom_by_path = [](FoldEvent& ev, auto& root,
+                            dstd::StringIntern& intern) {
+    trace::views::detail::decode_record_into(ev, root, intern,
+                                             {.capture_schema = false});
 };
 
-class OnDemandPathRow {
-   public:
-    explicit OnDemandPathRow(const Input& in, bool use_cache = false)
-        : in_(in), use_cache_(use_cache) {}
-    template <bool Check>
-    void run(Acc& acc) {
-        for (dstd::StringView line : in_.lines) {
-            auto value = doc_.parse(line);
-            if (!value) continue;
-            trace::views::detail::decode_record_into(
-                ev_, *value, intern_, /*capture_schema=*/false, nullptr,
-                nullptr, nullptr, 0, nullptr, false,
-                use_cache_ ? &cache_ : nullptr);
-            if (json::detail::ValueAccess::broken(*value)) continue;
-            account<Check>(acc, ev_, intern_);
-        }
-    }
-
-   private:
-    const Input& in_;
-    bool use_cache_;
-    json::Document doc_;
-    dstd::StringIntern intern_;
-    dstd::InternCache cache_{intern_};
-    FoldEvent ev_;
+const auto od_by_path = [](FoldEvent& ev, auto& value,
+                           dstd::StringIntern& intern,
+                           dstd::InternCache* cache) {
+    trace::views::detail::decode_record_into(ev, value, intern,
+                                             {.capture_schema = false}, cache);
 };
 
-class DomCaptureRow {
-   public:
-    explicit DomCaptureRow(const Input& in) : in_(in) {
-        buf_.resize(simdjson::SIMDJSON_PADDING);
-    }
-    template <bool Check>
-    void run(Acc& acc) {
-        for (dstd::StringView line : in_.lines) {
-            buf_.assign(line.data(), line.size());
-            buf_.resize(line.size() + simdjson::SIMDJSON_PADDING);
-            simdjson::dom::element root;
-            if (parser_.parse(buf_.data(), line.size(), false).get(root))
-                continue;
-            trace::views::detail::extract_fold_event_into(
-                ev_, root, intern_, false, &capture_names());
-            account<Check>(acc, ev_, intern_);
-        }
-    }
-
-   private:
-    const Input& in_;
-    json::RecordParser parser_;
-    dstd::String buf_;
-    dstd::StringIntern intern_;
-    FoldEvent ev_;
+const auto dom_captured = [](FoldEvent& ev, auto& root,
+                             dstd::StringIntern& intern) {
+    trace::views::detail::extract_fold_event_into(ev, root, intern, false,
+                                                  &capture_names());
 };
 
-class OnDemandCaptureRow {
-   public:
-    explicit OnDemandCaptureRow(const Input& in, bool use_cache = false)
-        : in_(in), use_cache_(use_cache) {}
-    template <bool Check>
-    void run(Acc& acc) {
-        for (dstd::StringView line : in_.lines) {
-            auto value = doc_.parse(line);
-            if (!value) continue;
-            trace::views::detail::extract_fold_event_into(
-                ev_, *value, intern_, false, use_cache_ ? &cache_ : nullptr,
-                &capture_names());
-            if (json::detail::ValueAccess::broken(*value)) continue;
-            account<Check>(acc, ev_, intern_);
-        }
-    }
-
-   private:
-    const Input& in_;
-    bool use_cache_;
-    json::Document doc_;
-    dstd::StringIntern intern_;
-    dstd::InternCache cache_{intern_};
-    FoldEvent ev_;
+const auto od_captured = [](FoldEvent& ev, auto& value,
+                            dstd::StringIntern& intern,
+                            dstd::InternCache* cache) {
+    trace::views::detail::extract_fold_event_into(ev, value, intern, false,
+                                                  cache, &capture_names());
 };
 
 class BatchRow {
@@ -394,31 +339,57 @@ class BatchRow {
 // reuse, and dropped at the size of a piece.
 constexpr std::size_t PIECE_EVENTS = 8192;
 
-class IndexDomRow {
-   public:
-    explicit IndexDomRow(const Input& in) : in_(in) {}
-    template <bool Check>
-    void run(Acc& acc) {
+// What the rows that parse as the index build does keep between records.
+class IndexState {
+   protected:
+    explicit IndexState(const Input& in) : in_(in) {}
+
+    // Appends the record to the batch and counts the event it makes.
+    template <bool Check, class Record>
+    void append(Acc& acc, Record& record,
+                trace::views::detail::DecodeHints& hints) {
+        if (!trace::views::detail::append_dftracer_record(
+                batch_, record, intern_, true, true, hints, &cache_))
+            return;
+        account<Check>(acc, batch_.back(), intern_);
+        if (batch_.size() == PIECE_EVENTS) batch_.clear();
+    }
+
+    // Parses the lines as one batch with the DOM parser. `refused`, when given,
+    // gets each line that the parser refuses.
+    template <bool Check, class Parser, class... Refused>
+    void parse_batch(Acc& acc, Parser& parser, Refused&&... refused) {
         trace::parse_lines(
-            parser_, dstd::StringView(in_.text.data(), in_.length),
+            parser, dstd::StringView(in_.text.data(), in_.length),
             [&](simdjson::dom::element root, dstd::StringView) {
-                if (!trace::views::detail::append_dftracer_record(
-                        batch_, root, intern_, true, true, hints_, &cache_))
-                    return;
-                account<Check>(acc, batch_.back(), intern_);
-                if (batch_.size() == PIECE_EVENTS) batch_.clear();
-            });
+                this->template append<Check>(acc, root, hints_);
+            },
+            refused...);
         batch_.clear();
     }
 
-   private:
     const Input& in_;
-    json::RecordParser parser_;
     dstd::StringIntern intern_;
     dstd::InternCache cache_{intern_};
     trace::views::detail::DecodeHints hints_;
     trace::views::detail::FoldEventBuffer batch_;
 };
+
+template <class Parser>
+class IndexParseRow : private IndexState {
+   public:
+    explicit IndexParseRow(const Input& in) : IndexState(in) {}
+    template <bool Check>
+    void run(Acc& acc) {
+        this->template parse_batch<Check>(acc, parser_);
+    }
+
+   private:
+    Parser parser_;
+};
+
+using IndexDomRow = IndexParseRow<json::RecordParser>;
+using IndexDroppedRow = IndexParseRow<simdjson::dom::parser>;
 
 constexpr std::size_t REFUSED_EVERY = 1000;
 
@@ -445,83 +416,34 @@ void load_refused(Input& out, const Input& in) {
     load(out, std::move(raw), static_cast<std::size_t>(-1));
 }
 
-class IndexRefusedRow {
+class IndexRefusedRow : private IndexState {
    public:
-    explicit IndexRefusedRow(const Input& in) : in_(in) {}
+    explicit IndexRefusedRow(const Input& in) : IndexState(in) {}
     template <bool Check>
     void run(Acc& acc) {
-        trace::parse_lines(
-            parser_, dstd::StringView(in_.text.data(), in_.length),
-            [&](simdjson::dom::element root, dstd::StringView) {
-                if (!trace::views::detail::append_dftracer_record(
-                        batch_, root, intern_, true, true, hints_, &cache_))
-                    return;
-                account<Check>(acc, batch_.back(), intern_);
-                if (batch_.size() == PIECE_EVENTS) batch_.clear();
-            },
-            [&](dstd::StringView line, std::size_t capacity) {
+        this->template parse_batch<Check>(
+            acc, parser_, [&](dstd::StringView line, std::size_t capacity) {
                 auto parsed = doc_.parse_in_place(line, capacity);
                 if (!parsed) return;
-                if (!trace::views::detail::append_dftracer_record(
-                        batch_, *parsed, intern_, true, true, refused_hints_,
-                        &cache_))
-                    return;
-                account<Check>(acc, batch_.back(), intern_);
-                if (batch_.size() == PIECE_EVENTS) batch_.clear();
+                this->template append<Check>(acc, *parsed, refused_hints_);
             });
-        batch_.clear();
     }
 
    private:
-    const Input& in_;
     simdjson::dom::parser parser_;
     json::Document doc_;
-    dstd::StringIntern intern_;
-    dstd::InternCache cache_{intern_};
-    trace::views::detail::DecodeHints hints_;
     trace::views::detail::DecodeHints refused_hints_;
-    trace::views::detail::FoldEventBuffer batch_;
-};
-
-class IndexDroppedRow {
-   public:
-    explicit IndexDroppedRow(const Input& in) : in_(in) {}
-    template <bool Check>
-    void run(Acc& acc) {
-        trace::parse_lines(
-            parser_, dstd::StringView(in_.text.data(), in_.length),
-            [&](simdjson::dom::element root, dstd::StringView) {
-                if (!trace::views::detail::append_dftracer_record(
-                        batch_, root, intern_, true, true, hints_, &cache_))
-                    return;
-                account<Check>(acc, batch_.back(), intern_);
-                if (batch_.size() == PIECE_EVENTS) batch_.clear();
-            });
-        batch_.clear();
-    }
-
-   private:
-    const Input& in_;
-    simdjson::dom::parser parser_;
-    dstd::StringIntern intern_;
-    dstd::InternCache cache_{intern_};
-    trace::views::detail::DecodeHints hints_;
-    trace::views::detail::FoldEventBuffer batch_;
 };
 
 class ScanSchemaRow {
    public:
     ScanSchemaRow(const Input& in, bool on_demand_fallback)
-        : in_(in), fallback_(on_demand_fallback) {
-        buf_.resize(simdjson::SIMDJSON_PADDING);
-    }
+        : in_(in), fallback_(on_demand_fallback) {}
     template <bool Check>
     void run(Acc& acc) {
         for (dstd::StringView line : in_.lines) {
-            buf_.assign(line.data(), line.size());
-            buf_.resize(line.size() + simdjson::SIMDJSON_PADDING);
             simdjson::dom::element root;
-            if (!parser_.parse(buf_.data(), line.size(), false).get(root)) {
+            if (dom_.parse(line, root)) {
                 trace::views::detail::extract_fold_event_into(
                     ev_, root, intern_, true, nullptr, true, &hints_);
                 account<Check>(acc, ev_, intern_);
@@ -540,39 +462,29 @@ class ScanSchemaRow {
    private:
     const Input& in_;
     bool fallback_;
-    json::RecordParser parser_;
+    DomLine dom_;
     json::Document doc_;
-    dstd::String buf_;
     dstd::StringIntern intern_;
     dstd::InternCache cache_{intern_};
     trace::views::detail::DecodeHints hints_;
     FoldEvent ev_;
 };
 
-class IndexRefOnDemandRow {
+class IndexRefOnDemandRow : private IndexState {
    public:
-    explicit IndexRefOnDemandRow(const Input& in) : in_(in) {}
+    explicit IndexRefOnDemandRow(const Input& in) : IndexState(in) {}
     template <bool Check>
     void run(Acc& acc) {
         for (dstd::StringView line : in_.lines) {
             auto parsed = doc_.parse(line);
             if (!parsed) continue;
-            if (!trace::views::detail::append_dftracer_record(
-                    batch_, *parsed, intern_, true, true, hints_, &cache_))
-                continue;
-            account<Check>(acc, batch_.back(), intern_);
-            if (batch_.size() == PIECE_EVENTS) batch_.clear();
+            this->template append<Check>(acc, *parsed, hints_);
         }
         batch_.clear();
     }
 
    private:
-    const Input& in_;
     json::Document doc_;
-    dstd::StringIntern intern_;
-    dstd::InternCache cache_{intern_};
-    trace::views::detail::DecodeHints hints_;
-    trace::views::detail::FoldEventBuffer batch_;
 };
 
 struct Result {
@@ -582,11 +494,6 @@ struct Result {
     std::uint64_t events = 0;
     std::uint64_t checksum = 0;
 };
-
-double median(dstd::Vector<double> v) {
-    std::sort(v.begin(), v.end());
-    return v[v.size() / 2];
-}
 
 template <class Row>
 double timed(Row& row, Acc& acc, std::size_t lines) {
@@ -632,19 +539,19 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    DomRow dom_args(in, true);
-    OnDemandRow od_args(in, true);
+    DomRow dom_args(in, dom_event(true));
+    OnDemandRow od_args(in, od_event(true));
     BatchRow batch_args(in);
-    DomRow dom_noargs(in, false);
-    OnDemandRow od_noargs(in, false);
-    OnDemandRow cached_args(in, true, true);
-    OnDemandRow cached_noargs(in, false, true);
-    DomPathRow dom_path(in);
-    OnDemandPathRow od_path(in);
-    DomCaptureRow dom_capture(in);
-    OnDemandCaptureRow od_capture(in);
-    OnDemandPathRow cached_path(in, true);
-    OnDemandCaptureRow cached_capture(in, true);
+    DomRow dom_noargs(in, dom_event(false));
+    OnDemandRow od_noargs(in, od_event(false));
+    OnDemandRow cached_args(in, od_event(true), true);
+    OnDemandRow cached_noargs(in, od_event(false), true);
+    DomRow dom_path(in, dom_by_path);
+    OnDemandRow od_path(in, od_by_path);
+    DomRow dom_capture(in, dom_captured);
+    OnDemandRow od_capture(in, od_captured);
+    OnDemandRow cached_path(in, od_by_path, true);
+    OnDemandRow cached_capture(in, od_captured, true);
     IndexDomRow index_dom(in);
     Input refused_in;
     load_refused(refused_in, in);
@@ -670,25 +577,20 @@ int main(int argc, char** argv) {
         results[row].checksum = acc.hash.value;
     };
     const auto wanted = [&](int row) { return (row_mask >> row & 1u) != 0; };
-    if (wanted(0)) check(0, dom_args);
-    if (wanted(1)) check(1, od_args);
-    if (wanted(2)) check(2, batch_args);
-    if (wanted(3)) check(3, dom_noargs);
-    if (wanted(4)) check(4, od_noargs);
-    if (wanted(5)) check(5, cached_args);
-    if (wanted(6)) check(6, cached_noargs);
-    if (wanted(7)) check(7, dom_path);
-    if (wanted(8)) check(8, od_path);
-    if (wanted(9)) check(9, dom_capture);
-    if (wanted(10)) check(10, od_capture);
-    if (wanted(11)) check(11, cached_path);
-    if (wanted(12)) check(12, cached_capture);
-    if (wanted(13)) check(13, index_dom);
-    if (wanted(14)) check(14, index_refused);
-    if (wanted(15)) check(15, index_refod);
-    if (wanted(16)) check(16, index_dropped);
-    if (wanted(17)) check(17, scan_schema);
-    if (wanted(18)) check(18, scan_refused);
+    // Calls fn with the row of that index, in the order of `results`.
+    const auto with_row = [&](int row, auto&& fn) {
+        int at = 0;
+        const auto pick = [&](auto&... rows) {
+            ((at++ == row ? fn(rows) : void()), ...);
+        };
+        pick(dom_args, od_args, batch_args, dom_noargs, od_noargs, cached_args,
+             cached_noargs, dom_path, od_path, dom_capture, od_capture,
+             cached_path, cached_capture, index_dom, index_refused, index_refod,
+             index_dropped, scan_schema, scan_refused);
+    };
+    for (int row = 0; row < ROWS; ++row) {
+        if (wanted(row)) with_row(row, [&](auto& r) { check(row, r); });
+    }
 
     dstd::Vector<double> samples[ROWS];
     Acc acc;
@@ -697,65 +599,8 @@ int main(int argc, char** argv) {
             const int row = round % 2 == 0 ? k : ROWS - 1 - k;
             if (!wanted(row)) continue;
             double ns = 0;
-            switch (row) {
-                case 0:
-                    ns = timed(dom_args, acc, in.lines.size());
-                    break;
-                case 1:
-                    ns = timed(od_args, acc, in.lines.size());
-                    break;
-                case 2:
-                    ns = timed(batch_args, acc, in.lines.size());
-                    break;
-                case 3:
-                    ns = timed(dom_noargs, acc, in.lines.size());
-                    break;
-                case 4:
-                    ns = timed(od_noargs, acc, in.lines.size());
-                    break;
-                case 5:
-                    ns = timed(cached_args, acc, in.lines.size());
-                    break;
-                case 6:
-                    ns = timed(cached_noargs, acc, in.lines.size());
-                    break;
-                case 7:
-                    ns = timed(dom_path, acc, in.lines.size());
-                    break;
-                case 8:
-                    ns = timed(od_path, acc, in.lines.size());
-                    break;
-                case 9:
-                    ns = timed(dom_capture, acc, in.lines.size());
-                    break;
-                case 10:
-                    ns = timed(od_capture, acc, in.lines.size());
-                    break;
-                case 11:
-                    ns = timed(cached_path, acc, in.lines.size());
-                    break;
-                case 12:
-                    ns = timed(cached_capture, acc, in.lines.size());
-                    break;
-                case 13:
-                    ns = timed(index_dom, acc, in.lines.size());
-                    break;
-                case 14:
-                    ns = timed(index_refused, acc, in.lines.size());
-                    break;
-                case 15:
-                    ns = timed(index_refod, acc, in.lines.size());
-                    break;
-                case 16:
-                    ns = timed(index_dropped, acc, in.lines.size());
-                    break;
-                case 17:
-                    ns = timed(scan_schema, acc, in.lines.size());
-                    break;
-                default:
-                    ns = timed(scan_refused, acc, in.lines.size());
-                    break;
-            }
+            with_row(row,
+                     [&](auto& r) { ns = timed(r, acc, in.lines.size()); });
             samples[row].push_back(ns);
         }
     }

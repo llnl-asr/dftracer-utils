@@ -23,6 +23,9 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <doctest/doctest.h>
+#include <plugins/lazy_queries.h>
+#include <plugins/plugin_load.h>
+#include <plugins/scratch_dirs.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
@@ -44,32 +47,10 @@ using namespace dftracer::utils::dataframe;
 
 namespace {
 
-dstd::Optional<plugins::host::Plugins> load(
-    std::initializer_list<const char*> paths) {
-    plugins::host::Plugins::Builder builder;
-    for (const char* path : paths) builder.add(dstd::String(path));
-    auto built = builder.build();
-    REQUIRE(built.has_value());
-    return std::move(built).value();
-}
-
-LazyFrame provider(dstd::StringView name) {
-    auto factory = find_provider(name);
-    REQUIRE(factory != nullptr);
-    return LazyFrame::scan(factory->make_source());
-}
-
-Expr id_above(std::int64_t value) {
-    dftu_scalar s;
-    s.kind = DFTU_SCALAR_TAG_I64;
-    s.value.i = value;
-    return expr_cmp(CmpOp::Gt, col(0), s);
-}
-
-dstd::String analyze(const LazyFrame& lf) {
-    return dftu_utils_test::ok(
-        default_runtime().submit(lf.explain_analyze()).get());
-}
+using plugin_test::analyze;
+using plugin_test::id_above;
+using plugin_test::provider;
+using plugin_test::require_load_all;
 
 bool has(dstd::StringView text, dstd::StringView piece) {
     return text.find(piece) != dstd::StringView::npos;
@@ -78,7 +59,7 @@ bool has(dstd::StringView text, dstd::StringView piece) {
 }  // namespace
 
 TEST_CASE("a source with an explain hook prints its lines") {
-    auto plugins = load({EXPLAIN_PLUGIN_PATH});
+    auto plugins = require_load_all({EXPLAIN_PLUGIN_PATH});
     const dstd::String plan =
         provider("explain_plugin.src").filter(id_above(2)).explain();
     CHECK(has(plan,
@@ -87,21 +68,21 @@ TEST_CASE("a source with an explain hook prints its lines") {
 }
 
 TEST_CASE("a source without the hook prints nothing extra") {
-    auto plugins = load({EXPLAIN_PLUGIN_PATH});
+    auto plugins = require_load_all({EXPLAIN_PLUGIN_PATH});
     const dstd::String plan =
         provider("explain_plugin.quiet").filter(id_above(2)).explain();
     CHECK(plan == "scan [id, v]\nfilter");
 }
 
 TEST_CASE("a node with an explain hook prints its lines") {
-    auto plugins = load({EXPLAIN_PLUGIN_PATH});
+    auto plugins = require_load_all({EXPLAIN_PLUGIN_PATH});
     const dstd::String plan =
         provider("explain_plugin.src").op("explain_plugin.pass", {}).explain();
     CHECK(has(plan, "node 'explain_plugin.pass': mode=pass"));
 }
 
 TEST_CASE("explain analyze shows the votes, the rows and the counters") {
-    auto plugins = load({EXPLAIN_PLUGIN_PATH});
+    auto plugins = require_load_all({EXPLAIN_PLUGIN_PATH});
     const dstd::String text = analyze(provider("explain_plugin.src")
                                           .filter(id_above(2))
                                           .op("explain_plugin.pass", {}));
@@ -120,7 +101,7 @@ TEST_CASE("explain analyze shows the votes, the rows and the counters") {
 }
 
 TEST_CASE("explain analyze of a plugin with no counters adds no counter line") {
-    auto plugins = load({EXPLAIN_PLUGIN_PATH});
+    auto plugins = require_load_all({EXPLAIN_PLUGIN_PATH});
     const dstd::String text =
         analyze(provider("explain_plugin.quiet").filter(id_above(2)));
     CHECK(has(text, "pushed filter 0: inexact"));
@@ -129,7 +110,7 @@ TEST_CASE("explain analyze of a plugin with no counters adds no counter line") {
 }
 
 TEST_CASE("the counters of one analysis do not carry into the next") {
-    auto plugins = load({EXPLAIN_PLUGIN_PATH});
+    auto plugins = require_load_all({EXPLAIN_PLUGIN_PATH});
     const LazyFrame lf = provider("explain_plugin.src");
     for (int run = 0; run < 2; ++run) {
         const dstd::String text = analyze(lf);
@@ -138,7 +119,7 @@ TEST_CASE("the counters of one analysis do not carry into the next") {
 }
 
 TEST_CASE("a counter call outside an analysis changes nothing") {
-    auto plugins = load({EXPLAIN_PLUGIN_PATH});
+    auto plugins = require_load_all({EXPLAIN_PLUGIN_PATH});
     const LazyFrame lf = provider("explain_plugin.src");
     const DataFrame out =
         dftu_utils_test::ok(default_runtime().submit(lf.collect()).get());
@@ -147,7 +128,7 @@ TEST_CASE("a counter call outside an analysis changes nothing") {
 }
 
 TEST_CASE("the C ABI explains and analyzes a plan") {
-    auto plugins = load({EXPLAIN_PLUGIN_PATH});
+    auto plugins = require_load_all({EXPLAIN_PLUGIN_PATH});
     dftu_lazyframe* lf = dftu_lazyframe_from_provider("explain_plugin.src");
     REQUIRE(lf != nullptr);
     char* plain = dftu_lazyframe_explain(lf);
@@ -172,7 +153,7 @@ dstd::Result<dstd::String> try_analyze(const LazyFrame& lf) {
 }  // namespace
 
 TEST_CASE("two analyses at once on two threads are each exact") {
-    auto plugins = load({EXPLAIN_PLUGIN_PATH});
+    auto plugins = require_load_all({EXPLAIN_PLUGIN_PATH});
     constexpr int ROUNDS = 40;
     const LazyFrame lf =
         provider("explain_plugin.src").op("explain_plugin.pass", {});
@@ -206,7 +187,7 @@ TEST_CASE("two analyses at once on two threads are each exact") {
 }
 
 TEST_CASE("an analysis beside a plain run counts only its own") {
-    auto plugins = load({EXPLAIN_PLUGIN_PATH});
+    auto plugins = require_load_all({EXPLAIN_PLUGIN_PATH});
     const LazyFrame lf = provider("explain_plugin.src");
     std::atomic<bool> stop{false};
     std::atomic<int> plain_runs{0};
@@ -232,7 +213,7 @@ TEST_CASE("an analysis beside a plain run counts only its own") {
 }
 
 TEST_CASE("a failed analysis is the error and the next one is exact") {
-    auto plugins = load({EXPLAIN_PLUGIN_PATH});
+    auto plugins = require_load_all({EXPLAIN_PLUGIN_PATH});
     const LazyFrame bad_scan = provider("explain_plugin.fail");
     const LazyFrame bad_node =
         provider("explain_plugin.src").op("explain_plugin.fail_next", {});
@@ -251,7 +232,7 @@ TEST_CASE("a failed analysis is the error and the next one is exact") {
 }
 
 TEST_CASE("the partner plan of a join, a cross join and a concat is counted") {
-    auto plugins = load({EXPLAIN_PLUGIN_PATH});
+    auto plugins = require_load_all({EXPLAIN_PLUGIN_PATH});
     const LazyFrame left = provider("explain_plugin.src");
     const LazyFrame right = provider("explain_plugin.src");
     const dstd::String joined = analyze(left.join(right, {"id"}));
@@ -272,18 +253,8 @@ TEST_CASE("the partner plan of a join, a cross join and a concat is counted") {
 
 namespace {
 
-struct Scratch {
-    dstd::Path root = dftu_utils_test::make_unique_test_path("explain");
-    dstd::String data;
-    dstd::String index;
-
-    Scratch() {
-        data = dstd::String((root / "data").str());
-        index = dstd::String((root / "index").str());
-        REQUIRE(dstd::fs::create_directories(dstd::PathView(data)).has_value());
-        REQUIRE(
-            dstd::fs::create_directories(dstd::PathView(index)).has_value());
-    }
+struct Scratch : plugin_test::Scratch {
+    Scratch() : plugin_test::Scratch("explain") {}
 };
 
 dstd::String write_rows(dstd::StringView dir, dstd::StringView name,
@@ -301,7 +272,7 @@ dstd::String write_rows(dstd::StringView dir, dstd::StringView name,
 
 TEST_CASE("a file format with an explain hook prints its lines") {
     Scratch s;
-    auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+    auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
     const dstd::String path = write_rows(s.data, "a.rows", "CHK1", 16);
     const dstd::String plan =
         LazyFrame::scan_file(path, s.index).filter(id_above(12)).explain();
@@ -313,7 +284,7 @@ TEST_CASE("a file format with an explain hook prints its lines") {
 
 TEST_CASE("a file format without the hook shows only the chunks it reads") {
     Scratch s;
-    auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+    auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
     const dstd::String path = write_rows(s.data, "a.plain", "PLN1", 16);
     const dstd::String plan = LazyFrame::scan_file(path, s.index).explain();
     CAPTURE(plan);
@@ -323,7 +294,7 @@ TEST_CASE("a file format without the hook shows only the chunks it reads") {
 
 TEST_CASE("explain analyze counts the chunks a format scan opened") {
     Scratch s;
-    auto plugins = load({CHUNKED_FORMAT_PLUGIN_PATH});
+    auto plugins = require_load_all({CHUNKED_FORMAT_PLUGIN_PATH});
     const dstd::String path = write_rows(s.data, "a.rows", "CHK1", 16);
     const dstd::String text =
         analyze(LazyFrame::scan_file(path, s.index).filter(id_above(12)));
@@ -334,7 +305,7 @@ TEST_CASE("explain analyze counts the chunks a format scan opened") {
 }
 
 TEST_CASE("an SDK source and node with explain hooks and counters") {
-    auto plugins = load({SDK_EXPLAIN_PLUGIN_PATH});
+    auto plugins = require_load_all({SDK_EXPLAIN_PLUGIN_PATH});
     const LazyFrame lf = provider("sdk_explain.src").op("sdk_explain.pass", {});
     const dstd::String plan = lf.explain();
     CHECK(has(plan, "provider 'sdk_explain.src': mode=sdk; filters_offered=0"));

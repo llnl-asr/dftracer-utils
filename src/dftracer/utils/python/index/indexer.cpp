@@ -84,22 +84,7 @@ static int CheckpointIndexer_init(CheckpointIndexerObject *self, PyObject *args,
         return -1;
     }
 
-    if (runtime_arg && runtime_arg != Py_None) {
-        if (PyObject_TypeCheck(runtime_arg, &RuntimeType)) {
-            Py_INCREF(runtime_arg);
-            self->runtime_obj = runtime_arg;
-        } else {
-            PyObject *native = PyObject_GetAttrString(runtime_arg, "_native");
-            if (native && PyObject_TypeCheck(native, &RuntimeType)) {
-                self->runtime_obj = native;
-            } else {
-                Py_XDECREF(native);
-                PyErr_SetString(PyExc_TypeError,
-                                "runtime must be a Runtime instance or None");
-                return -1;
-            }
-        }
-    }
+    if (bind_runtime_arg(self, runtime_arg) != 0) return -1;
 
     self->gz_path = PyUnicode_FromString(gz_path);
     if (!self->gz_path) {
@@ -287,53 +272,43 @@ static PyObject *CheckpointIndexer_build_async(CheckpointIndexerObject *self,
                                                "indexer-build", convert);
 }
 
-static PyObject *CheckpointIndexer_need_rebuild(CheckpointIndexerObject *self,
-                                                PyObject *Py_UNUSED(ignored)) {
+template <class Fn>
+static PyObject *with_handle(CheckpointIndexerObject *self, Fn fn) {
     if (!self->handle) {
         PyErr_SetString(PyExc_RuntimeError, "Indexer not initialized");
         return NULL;
     }
 
-    return guard([&]() -> PyObject * {
-        return PyBool_FromLong((*self->handle)->need_rebuild() ? 1 : 0);
+    return guard([&]() -> PyObject * { return fn(**self->handle); });
+}
+
+static PyObject *CheckpointIndexer_need_rebuild(CheckpointIndexerObject *self,
+                                                PyObject *Py_UNUSED(ignored)) {
+    return with_handle(self, [](auto &indexer) {
+        return PyBool_FromLong(indexer.need_rebuild() ? 1 : 0);
     });
 }
 
 static PyObject *CheckpointIndexer_exists(CheckpointIndexerObject *self,
                                           PyObject *Py_UNUSED(ignored)) {
-    if (!self->handle) {
-        PyErr_SetString(PyExc_RuntimeError, "Indexer not initialized");
-        return NULL;
-    }
-
-    return guard([&]() -> PyObject * {
-        return PyBool_FromLong((*self->handle)->exists() ? 1 : 0);
+    return with_handle(self, [](auto &indexer) {
+        return PyBool_FromLong(indexer.exists() ? 1 : 0);
     });
 }
 
 static PyObject *CheckpointIndexer_get_max_bytes(CheckpointIndexerObject *self,
                                                  PyObject *Py_UNUSED(ignored)) {
-    if (!self->handle) {
-        PyErr_SetString(PyExc_RuntimeError, "Indexer not initialized");
-        return NULL;
-    }
-
-    return guard([&]() -> PyObject * {
-        dftracer::utils::python::core::py_unwrap((*self->handle)->load());
-        return PyLong_FromUnsignedLongLong((*self->handle)->max_bytes());
+    return with_handle(self, [](auto &indexer) {
+        dftracer::utils::python::core::py_unwrap(indexer.load());
+        return PyLong_FromUnsignedLongLong(indexer.max_bytes());
     });
 }
 
 static PyObject *CheckpointIndexer_get_num_lines(CheckpointIndexerObject *self,
                                                  PyObject *Py_UNUSED(ignored)) {
-    if (!self->handle) {
-        PyErr_SetString(PyExc_RuntimeError, "Indexer not initialized");
-        return NULL;
-    }
-
-    return guard([&]() -> PyObject * {
-        dftracer::utils::python::core::py_unwrap((*self->handle)->load());
-        return PyLong_FromUnsignedLongLong((*self->handle)->line_count());
+    return with_handle(self, [](auto &indexer) {
+        dftracer::utils::python::core::py_unwrap(indexer.load());
+        return PyLong_FromUnsignedLongLong(indexer.line_count());
     });
 }
 
@@ -403,32 +378,34 @@ static PyObject *CheckpointIndexer_exit(CheckpointIndexerObject *self,
 }
 
 static PyMethodDef CheckpointIndexer_methods[] = {
-    {"build", DFTU_PYCFUNCTION(CheckpointIndexer_build), METH_NOARGS,
+    {"build", DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_build), METH_NOARGS,
      "build()\n"
      "--\n"
      "\n"
      "Build or rebuild the index.\n"},
-    {"build_async", DFTU_PYCFUNCTION(CheckpointIndexer_build_async),
+    {"build_async", DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_build_async),
      METH_NOARGS,
      "build_async() -> TaskHandle[None]\n"
      "--\n"
      "\n"
      "Start the same build on the Runtime and return at once. The handle's\n"
      "get() raises the error build() would.\n"},
-    {"need_rebuild", DFTU_PYCFUNCTION(CheckpointIndexer_need_rebuild),
+    {"need_rebuild", DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_need_rebuild),
      METH_NOARGS, "Check if a rebuild is needed."},
-    {"exists", DFTU_PYCFUNCTION(CheckpointIndexer_exists), METH_NOARGS,
-     "Check if the .dftindex store exists."},
-    {"get_max_bytes", DFTU_PYCFUNCTION(CheckpointIndexer_get_max_bytes),
-     METH_NOARGS, "Get the maximum uncompressed bytes in the indexed file."},
-    {"get_num_lines", DFTU_PYCFUNCTION(CheckpointIndexer_get_num_lines),
-     METH_NOARGS, "Get the total number of lines in the indexed file."},
-    {"close", DFTU_PYCFUNCTION(CheckpointIndexer_close), METH_NOARGS,
+    {"exists", DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_exists),
+     METH_NOARGS, "Check if the .dftindex store exists."},
+    {"get_max_bytes",
+     DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_get_max_bytes), METH_NOARGS,
+     "Get the maximum uncompressed bytes in the indexed file."},
+    {"get_num_lines",
+     DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_get_num_lines), METH_NOARGS,
+     "Get the total number of lines in the indexed file."},
+    {"close", DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_close), METH_NOARGS,
      "Release this Python wrapper's native indexer handle."},
-    {"__enter__", DFTU_PYCFUNCTION(CheckpointIndexer_enter), METH_NOARGS,
-     "Enter the runtime context for the with statement."},
-    {"__exit__", DFTU_PYCFUNCTION(CheckpointIndexer_exit), METH_VARARGS,
-     "Release this Python wrapper on context exit."},
+    {"__enter__", DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_enter),
+     METH_NOARGS, "Enter the runtime context for the with statement."},
+    {"__exit__", DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_exit),
+     METH_VARARGS, "Release this Python wrapper on context exit."},
     {NULL, NULL, 0, NULL} /* Sentinel */
 };
 

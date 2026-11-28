@@ -68,6 +68,7 @@ PyObject* ewm_of(PyObject* series, Ewma kind, double alpha) {
 // What s.rolling(n) and s.ewm(alpha) hold: the Series they read and the window
 // or the smoothing factor.
 struct WindowObject {
+    static constexpr const char* SERIES_DOC = "The Series this window reads.";
     PyObject_HEAD PyObject* weaklist;
     PyObject* series;
     union {
@@ -78,18 +79,6 @@ struct WindowObject {
 
 PyTypeObject RollingType;
 PyTypeObject EwmType;
-
-PyObject* make_window(PyTypeObject* type, PyObject* series) {
-    auto* self = reinterpret_cast<WindowObject*>(type->tp_alloc(type, 0));
-    if (!self) return nullptr;
-    Py_INCREF(series);
-    self->series = series;
-    return reinterpret_cast<PyObject*>(self);
-}
-
-PyGetSetDef Window_getset[] = {{"_s", holder_series<WindowObject>, nullptr,
-                                "The Series this window reads.", nullptr},
-                               {nullptr, nullptr, nullptr, nullptr, nullptr}};
 
 template <Roll Kind>
 PyObject* Rolling_reduce(PyObject* self, PyObject*) {
@@ -140,7 +129,6 @@ PyMethodDef Ewm_methods[] = {
 void make_window_type(PyTypeObject& t, const char* name, const char* doc,
                       PyMethodDef* methods) {
     fill_holder_type<WindowObject>(t, name, doc, methods, Py_TPFLAGS_DEFAULT);
-    t.tp_getset = Window_getset;
 }
 
 // The smoothing factor of the one of alpha, span, com and halflife that is
@@ -235,7 +223,7 @@ PyObject* Series_rolling(PyObject* self, PyObject* args, PyObject* kwds) {
         return nullptr;
     if (!op) {
         if (!as_native<Series>(self)) return nullptr;
-        PyObject* out = make_window(&RollingType, self);
+        PyObject* out = holder_new<WindowObject>(&RollingType, self);
         if (out) reinterpret_cast<WindowObject*>(out)->window = window;
         return out;
     }
@@ -273,71 +261,59 @@ PyObject* ewm_flat(PyObject* self, PyObject* arg, Ewma kind) {
 
 }  // namespace
 
-PyObject* Series_rolling_sum(PyObject* self, PyObject* arg) {
-    return rolling_flat(self, arg, Roll::Sum);
-}
-PyObject* Series_rolling_mean(PyObject* self, PyObject* arg) {
-    return rolling_flat(self, arg, Roll::Mean);
-}
-PyObject* Series_rolling_min(PyObject* self, PyObject* arg) {
-    return rolling_flat(self, arg, Roll::Min);
-}
-PyObject* Series_rolling_max(PyObject* self, PyObject* arg) {
-    return rolling_flat(self, arg, Roll::Max);
-}
+DFTRACER_UTILS_PY_OP_METHOD(Series_rolling_sum, rolling_flat, Roll::Sum)
+DFTRACER_UTILS_PY_OP_METHOD(Series_rolling_mean, rolling_flat, Roll::Mean)
+DFTRACER_UTILS_PY_OP_METHOD(Series_rolling_min, rolling_flat, Roll::Min)
+DFTRACER_UTILS_PY_OP_METHOD(Series_rolling_max, rolling_flat, Roll::Max)
+
 PyObject* Series_rolling_quantile(PyObject* self, PyObject* args) {
     long long window = 0;
     double q = 0.0;
     if (!PyArg_ParseTuple(args, "Ld", &window, &q)) return nullptr;
     return rolling_of(self, Roll::Quantile, window, q);
 }
-PyObject* Series_ewm_mean(PyObject* self, PyObject* arg) {
-    return ewm_flat(self, arg, Ewma::Mean);
-}
-PyObject* Series_ewm_std(PyObject* self, PyObject* arg) {
-    return ewm_flat(self, arg, Ewma::Std);
-}
+
+DFTRACER_UTILS_PY_OP_METHOD(Series_ewm_mean, ewm_flat, Ewma::Mean)
+DFTRACER_UTILS_PY_OP_METHOD(Series_ewm_std, ewm_flat, Ewma::Std)
 
 PyObject* Series_ewm(PyObject* self, PyObject* args, PyObject* kwds) {
     double alpha = 0.0;
     if (!ewm_alpha_args<"|O$OOO:ewm">(args, kwds, &alpha)) return nullptr;
     if (!as_native<Series>(self)) return nullptr;
-    PyObject* out = make_window(&EwmType, self);
+    PyObject* out = holder_new<WindowObject>(&EwmType, self);
     if (out) reinterpret_cast<WindowObject*>(out)->alpha = alpha;
     return out;
 }
 
 PyObject* Series_cut(PyObject* self, PyObject* args) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    PyObject* other = nullptr;
-    int flags = 0;
-    if (!PyArg_ParseTuple(args, "O|i", &other, &flags)) return nullptr;
-    Held held_breaks(other);
-    Series* breaks = held_breaks.get();
-    if (!breaks) return nullptr;
-    return make_series(
-        named_like(kernel(*a,
-                          [&] {
-                              return Series{dftu_series_cut(
-                                  a->handle(), breaks->handle(), flags)};
-                          }),
-                   *a));
+    return with_held(self, [&](Series& a) -> PyObject* {
+        PyObject* other = nullptr;
+        int flags = 0;
+        if (!PyArg_ParseTuple(args, "O|i", &other, &flags)) return nullptr;
+        Held held_breaks(other);
+        Series* breaks = held_breaks.get();
+        if (!breaks) return nullptr;
+        return make_series(
+            named_like(kernel(a,
+                              [&] {
+                                  return Series{dftu_series_cut(
+                                      a.handle(), breaks->handle(), flags)};
+                              }),
+                       a));
+    });
 }
 PyObject* Series_qcut(PyObject* self, PyObject* arg) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    long q = PyLong_AsLong(arg);
-    if (q == -1 && PyErr_Occurred()) return nullptr;
-    return make_series(
-        named_like(kernel(*a,
-                          [&] {
-                              return Series{dftu_series_qcut(
-                                  a->handle(), static_cast<std::int32_t>(q))};
-                          }),
-                   *a));
+    return with_held(self, [&](Series& a) -> PyObject* {
+        long q = PyLong_AsLong(arg);
+        if (q == -1 && PyErr_Occurred()) return nullptr;
+        return make_series(named_like(
+            kernel(a,
+                   [&] {
+                       return Series{dftu_series_qcut(
+                           a.handle(), static_cast<std::int32_t>(q))};
+                   }),
+            a));
+    });
 }
 
 }  // namespace dftracer::utils::python::frame::series_detail

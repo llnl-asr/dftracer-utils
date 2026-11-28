@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/cpu_features.h>
 #include <dftracer/utils/common/env.h>
+#include <dftracer/utils/common/jcc_variant.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -257,10 +258,10 @@ TEST_SUITE("Prefilter") {
             "104",
             "",
             "ts"};
-        const plan::PrefilterKernel* plain =
-            plan::prefilter_kernel_variant(common::JccKernels::Plain);
-        const plan::PrefilterKernel* jcc =
-            plan::prefilter_kernel_variant(common::JccKernels::Jcc);
+        const plan::PrefilterKernel* plain = common::jcc_variant(
+            common::JccKernels::Plain, plan::prefilter_kernel_builds());
+        const plan::PrefilterKernel* jcc = common::jcc_variant(
+            common::JccKernels::Jcc, plan::prefilter_kernel_builds());
         REQUIRE(plain != nullptr);
         if (!jcc) MESSAGE("jcc variant not built in this configuration");
         for (const char* q : queries) {
@@ -288,27 +289,31 @@ TEST_SUITE("Prefilter") {
     }
 
     TEST_CASE("a request picks its kernel") {
-        const plan::PrefilterKernel* plain =
-            plan::prefilter_kernel_variant(common::JccKernels::Plain);
-        const plan::PrefilterKernel* jcc =
-            plan::prefilter_kernel_variant(common::JccKernels::Jcc);
+        const plan::PrefilterKernel* plain = common::jcc_variant(
+            common::JccKernels::Plain, plan::prefilter_kernel_builds());
+        const plan::PrefilterKernel* jcc = common::jcc_variant(
+            common::JccKernels::Jcc, plan::prefilter_kernel_builds());
         const plan::PrefilterKernel* on_affected = jcc ? jcc : plain;
-        CHECK(&plan::resolve_prefilter_kernel(common::JccKernels::Plain,
-                                              true) == plain);
-        CHECK(&plan::resolve_prefilter_kernel(common::JccKernels::Jcc, false) ==
+        CHECK(&common::resolve_jcc_variant(common::JccKernels::Plain, true,
+                                           plan::prefilter_kernel_builds()) ==
+              plain);
+        CHECK(&common::resolve_jcc_variant(common::JccKernels::Jcc, false,
+                                           plan::prefilter_kernel_builds()) ==
               on_affected);
-        CHECK(&plan::resolve_prefilter_kernel(common::JccKernels::Auto, true) ==
+        CHECK(&common::resolve_jcc_variant(common::JccKernels::Auto, true,
+                                           plan::prefilter_kernel_builds()) ==
               on_affected);
-        CHECK(&plan::resolve_prefilter_kernel(common::JccKernels::Auto,
-                                              false) == plain);
+        CHECK(&common::resolve_jcc_variant(common::JccKernels::Auto, false,
+                                           plan::prefilter_kernel_builds()) ==
+              plain);
     }
 
     // A Linux x86-64 build (the wheels) must carry the padded copy; a
     // toolchain without the branch-padding flag would drop it silently.
     TEST_CASE("a Linux x86-64 build carries the jcc prefilter kernel") {
 #if defined(__linux__) && defined(__x86_64__)
-        CHECK(plan::prefilter_kernel_variant(common::JccKernels::Jcc) !=
-              nullptr);
+        CHECK(common::jcc_variant(common::JccKernels::Jcc,
+                                  plan::prefilter_kernel_builds()) != nullptr);
 #else
         MESSAGE("only a Linux x86-64 build must carry the jcc kernel");
 #endif
@@ -320,11 +325,13 @@ TEST_SUITE("Prefilter") {
         fresh_process::announce();
         const auto request = common::Env::get("DFTRACER_UTILS_JCC_KERNELS");
         REQUIRE(request.has_value());
-        const plan::PrefilterKernel* want = plan::prefilter_kernel_variant(
-            *request == "jcc" ? common::JccKernels::Jcc
-                              : common::JccKernels::Plain);
+        const plan::PrefilterKernel* want =
+            common::jcc_variant(*request == "jcc" ? common::JccKernels::Jcc
+                                                  : common::JccKernels::Plain,
+                                plan::prefilter_kernel_builds());
         if (!want)
-            want = plan::prefilter_kernel_variant(common::JccKernels::Plain);
+            want = common::jcc_variant(common::JccKernels::Plain,
+                                       plan::prefilter_kernel_builds());
         CHECK(&plan::prefilter_kernel() == want);
     }
 

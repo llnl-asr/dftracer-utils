@@ -128,12 +128,10 @@ duql::detail::QueryNodePtr expand(const duql::detail::QueryNode& node,
     return std::visit(
         [&](auto&& n) -> duql::detail::QueryNodePtr {
             using T = std::decay_t<decltype(n)>;
-            if constexpr (std::is_same_v<T, duql::detail::AndNode>) {
-                return duql::detail::make_node(duql::detail::AndNode{
-                    expand(*n.left, positions), expand(*n.right, positions)});
-            } else if constexpr (std::is_same_v<T, duql::detail::OrNode>) {
-                return duql::detail::make_node(duql::detail::OrNode{
-                    expand(*n.left, positions), expand(*n.right, positions)});
+            if constexpr (std::is_same_v<T, duql::detail::AndNode> ||
+                          std::is_same_v<T, duql::detail::OrNode>) {
+                return duql::detail::make_node(
+                    T{expand(*n.left, positions), expand(*n.right, positions)});
             } else if constexpr (std::is_same_v<T, duql::detail::NotNode>) {
                 return duql::detail::make_node(
                     duql::detail::NotNode{expand(*n.operand, positions)});

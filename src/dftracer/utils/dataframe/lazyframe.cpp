@@ -2117,12 +2117,9 @@ class TakeCursor : public Cursor {
         Morsel out;
         out.rows = static_cast<std::int64_t>(back.size());
         for (std::size_t c = 0; c < pieces.front().size(); ++c) {
-            dstd::Vector<const Series*> parts;
-            parts.reserve(pieces.size());
-            for (auto& pc : pieces) parts.push_back(&pc[c]);
-            auto joined = concat_columns(parts);
-            if (!joined) co_return joined.error();
-            out.columns.push_back(joined->take(back));
+            auto col = gather_column(pieces, c, back);
+            if (!col) co_return col.error();
+            out.columns.push_back(std::move(*col));
         }
         co_return std::move(out);
     }
@@ -3236,17 +3233,21 @@ dstd::Vector<dstd::String> without_rest(dstd::Vector<dstd::String> names) {
     return names;
 }
 
+// The ops that leave the frame's columns, its types and its index as they are.
+// Each of the three visitors below answers them with its own input, so the
+// seven are named here once instead of in every visitor.
+template <class T>
+concept FormPassthrough =
+    std::is_same_v<T, FilterOp> || std::is_same_v<T, SliceOp> ||
+    std::is_same_v<T, TailOp> || std::is_same_v<T, DropNullsOp> ||
+    std::is_same_v<T, FillNullOp> || std::is_same_v<T, DropNansOp> ||
+    std::is_same_v<T, FillNanOp>;
+
 dstd::Vector<dstd::String> out_schema(const LazyOp& op,
                                       dstd::Vector<dstd::String> in) {
     return std::visit(
         Overloaded{
-            [&](const FilterOp&) { return in; },
-            [&](const SliceOp&) { return in; },
-            [&](const TailOp&) { return in; },
-            [&](const DropNullsOp&) { return in; },
-            [&](const FillNullOp&) { return in; },
-            [&](const DropNansOp&) { return in; },
-            [&](const FillNanOp&) { return in; },
+            [&](const FormPassthrough auto&) { return in; },
             [&](const SelectOp& o) { return without_rest(o.names); },
             [&](const RenameOp& o) { return o.names; },
             [&](const DropOp& o) {
@@ -3326,16 +3327,6 @@ dstd::Vector<dstd::String> out_schema(const LazyOp& op,
 
 using IndexList = dstd::Vector<dstd::String>;
 
-IndexList index_without(IndexList index, dstd::Span<const dstd::String> gone) {
-    index.erase(std::remove_if(index.begin(), index.end(),
-                               [&](dstd::StringView n) {
-                                   return std::find(gone.begin(), gone.end(),
-                                                    n) != gone.end();
-                               }),
-                index.end());
-    return index;
-}
-
 IndexList index_present(IndexList index,
                         dstd::Span<const dstd::String> columns) {
     if (columns.empty()) return index;
@@ -3362,13 +3353,7 @@ IndexList index_through(const LazyOp& op, IndexList index,
     };
     return std::visit(
         Overloaded{
-            [&](const FilterOp&) { return index; },
-            [&](const SliceOp&) { return index; },
-            [&](const TailOp&) { return index; },
-            [&](const DropNullsOp&) { return index; },
-            [&](const FillNullOp&) { return index; },
-            [&](const DropNansOp&) { return index; },
-            [&](const FillNanOp&) { return index; },
+            [&](const FormPassthrough auto&) { return index; },
             [&](const WithColumnOp&) { return index; },
             [&](const ExplodeOp&) { return index; },
             [&](const TopkOp&) { return index; },
@@ -3382,14 +3367,18 @@ IndexList index_through(const LazyOp& op, IndexList index,
             [&](const FilterMaskOp&) { return index; },
             [&](const TapOp&) { return index; },
             [&](const SelectOp& o) { return index_present(index, o.names); },
-            [&](const DropOp& o) { return index_without(index, o.names); },
+            [&](const DropOp& o) {
+                return dropped_names(std::move(index), o.names);
+            },
             [&](const ToDummiesOp& o) {
-                return index_without(
-                    index, dstd::Span<const dstd::String>(&o.column, 1));
+                return dropped_names(
+                    std::move(index),
+                    dstd::Span<const dstd::String>(&o.column, 1));
             },
             [&](const UnnestOp& o) {
-                return index_without(
-                    index, dstd::Span<const dstd::String>(&o.column, 1));
+                return dropped_names(
+                    std::move(index),
+                    dstd::Span<const dstd::String>(&o.column, 1));
             },
             [&](const RenameOp& o) {
                 IndexList renamed;
@@ -3581,17 +3570,11 @@ DataType unpivot_value_type(const Schema& in,
 Schema out_types(const LazyOp& op, Schema in) {
     return std::visit(
         Overloaded{
-            [&](const FilterOp&) { return in; },
-            [&](const SliceOp&) { return in; },
-            [&](const TailOp&) { return in; },
-            [&](const DropNullsOp&) { return in; },
-            // dftu_series_fillna only runs on a numeric-dispatchable column
-            // (Int8-64/Uint8-64/Float32/64, none of which carry nested
-            // parameters) and leaves every other column untouched, so
-            // fill_null never changes a field's type.
-            [&](const FillNullOp&) { return in; },
-            [&](const DropNansOp&) { return in; },
-            [&](const FillNanOp&) { return in; },
+            // None of these ops change a field's type. fill_null among them:
+            // dftu_series_fillna runs only on a numeric-dispatchable column
+            // (Int8-64/Uint8-64/Float32/64, none with nested parameters) and
+            // leaves every other column untouched.
+            [&](const FormPassthrough auto&) { return in; },
             [&](const SelectOp& o) {
                 Schema out;
                 out.fields.reserve(o.names.size());
@@ -5019,38 +5002,30 @@ LazyFrame LazyFrame::scan_file(dstd::PathView path, dstd::PathView index_dir,
     return open(path, index_dir);
 }
 
-LazyFrame LazyFrame::select(dstd::Vector<dstd::String> names) const {
+LazyFrame LazyFrame::with_op(LazyOp op) const {
     auto ops = ops_;
-    ops.push_back(
-        dstd::make_shared<LazyOp>(LazyOp{SelectOp{std::move(names)}}));
+    ops.push_back(dstd::make_shared<LazyOp>(std::move(op)));
     return with_ops(std::move(ops));
+}
+
+LazyFrame LazyFrame::select(dstd::Vector<dstd::String> names) const {
+    return with_op(LazyOp{SelectOp{std::move(names)}});
 }
 
 LazyFrame LazyFrame::filter(Expr predicate) const {
-    auto ops = ops_;
-    ops.push_back(
-        dstd::make_shared<LazyOp>(LazyOp{FilterOp{std::move(predicate)}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{FilterOp{std::move(predicate)}});
 }
 
 LazyFrame LazyFrame::with_column(dstd::String name, Expr expr) const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(
-        LazyOp{WithColumnOp{std::move(name), std::move(expr)}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{WithColumnOp{std::move(name), std::move(expr)}});
 }
 
 LazyFrame LazyFrame::rename(dstd::Vector<dstd::String> names) const {
-    auto ops = ops_;
-    ops.push_back(
-        dstd::make_shared<LazyOp>(LazyOp{RenameOp{std::move(names)}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{RenameOp{std::move(names)}});
 }
 
 LazyFrame LazyFrame::drop(dstd::Vector<dstd::String> names) const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{DropOp{std::move(names)}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{DropOp{std::move(names)}});
 }
 
 LazyFrame LazyFrame::rename_columns(dstd::Vector<dstd::String> from,
@@ -5064,43 +5039,28 @@ LazyFrame LazyFrame::rename_columns(dstd::Vector<dstd::String> from,
                 renamed_names(std::move(names), rename_map(from, to));
             !renamed)
             return failed(renamed.error());
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(
-        LazyOp{RenameColumnsOp{std::move(from), std::move(to)}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{RenameColumnsOp{std::move(from), std::move(to)}});
 }
 
 LazyFrame LazyFrame::slice(std::int64_t offset, std::int64_t len) const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{SliceOp{offset, len}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{SliceOp{offset, len}});
 }
 
 LazyFrame LazyFrame::head(std::int64_t n) const { return slice(0, n); }
 
 LazyFrame LazyFrame::tail(std::int64_t n) const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{TailOp{n}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{TailOp{n}});
 }
 
 LazyFrame LazyFrame::drop_nulls() const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{DropNullsOp{}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{DropNullsOp{}});
 }
 
 LazyFrame LazyFrame::fill_null(Scalar value) const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{FillNullOp{value}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{FillNullOp{value}});
 }
 
-LazyFrame LazyFrame::drop_nans() const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{DropNansOp{}}));
-    return with_ops(std::move(ops));
-}
+LazyFrame LazyFrame::drop_nans() const { return with_op(LazyOp{DropNansOp{}}); }
 
 LazyFrame LazyFrame::fill_nan(Scalar value) const {
     const dftu_scalar raw = value;
@@ -5108,65 +5068,41 @@ LazyFrame LazyFrame::fill_nan(Scalar value) const {
         return failed(
             invalid_argument<"fill_nan: a NaN takes a number or null">()
                 .error());
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{FillNanOp{value}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{FillNanOp{value}});
 }
 
 LazyFrame LazyFrame::take(dstd::Vector<std::int64_t> indices) const {
-    auto ops = ops_;
-    ops.push_back(
-        dstd::make_shared<LazyOp>(LazyOp{TakeOp{std::move(indices)}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{TakeOp{std::move(indices)}});
 }
 
 LazyFrame LazyFrame::filter_mask(Series mask) const {
-    auto ops = ops_;
-    ops.push_back(
-        dstd::make_shared<LazyOp>(LazyOp{FilterMaskOp{std::move(mask)}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{FilterMaskOp{std::move(mask)}});
 }
 
-LazyFrame LazyFrame::reverse() const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{ReverseOp{}}));
-    return with_ops(std::move(ops));
-}
+LazyFrame LazyFrame::reverse() const { return with_op(LazyOp{ReverseOp{}}); }
 
 LazyFrame LazyFrame::with_row_index(dstd::String name) const {
-    auto ops = without_index_columns(*this, {}).ops_;
-    ops.push_back(
-        dstd::make_shared<LazyOp>(LazyOp{WithRowIndexOp{std::move(name)}}));
-    return with_ops(std::move(ops));
+    return without_index_columns(*this, {}).with_op(
+        LazyOp{WithRowIndexOp{std::move(name)}});
 }
 
 LazyFrame LazyFrame::null_count() const {
-    auto ops = without_index_columns(*this, {}).ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{NullCountOp{}}));
-    return with_ops(std::move(ops));
+    return without_index_columns(*this, {}).with_op(LazyOp{NullCountOp{}});
 }
 
 LazyFrame LazyFrame::explode(dstd::String column) const {
-    auto ops = ops_;
-    ops.push_back(
-        dstd::make_shared<LazyOp>(LazyOp{ExplodeOp{std::move(column)}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{ExplodeOp{std::move(column)}});
 }
 
 LazyFrame LazyFrame::unpivot(dstd::Vector<dstd::String> id_vars,
                              dstd::Vector<dstd::String> value_vars) const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(
-        LazyOp{UnpivotOp{std::move(id_vars), std::move(value_vars)}}));
-    return with_ops(std::move(ops));
+    return with_op(
+        LazyOp{UnpivotOp{std::move(id_vars), std::move(value_vars)}});
 }
 
 LazyFrame LazyFrame::topk(dstd::String name, std::int64_t k,
                           bool largest) const {
-    auto ops = ops_;
-    ops.push_back(
-        dstd::make_shared<LazyOp>(LazyOp{TopkOp{std::move(name), k, largest}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{TopkOp{std::move(name), k, largest}});
 }
 
 LazyFrame LazyFrame::group_by(dstd::String key,
@@ -5187,11 +5123,8 @@ LazyFrame LazyFrame::group_by(dstd::Vector<dstd::String> keys,
                                      "key; give the aggregate another name">(
                         a.out)
                         .error());
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(
-        LazyOp{GroupByOp{std::move(keys), std::move(aggs), std::move(dyn),
-                         std::move(dyn_prefix)}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{GroupByOp{std::move(keys), std::move(aggs),
+                                    std::move(dyn), std::move(dyn_prefix)}});
 }
 
 dstd::Result<dstd::Vector<GroupAgg>> LazyFrame::reduce_specs(
@@ -5205,10 +5138,7 @@ dstd::Result<dstd::Vector<GroupAgg>> LazyFrame::reduce_specs(
         names.push_back(f.name);
         types.push_back(f.type.id);
     }
-    for (const dstd::String& k : keys) {
-        auto at = require_col(names, k, "reduce");
-        if (!at) return at.error();
-    }
+    if (auto ok = require_cols(names, keys, "reduce"); !ok) return ok.error();
     return dataframe::reduce_specs(names, types, agg, keys);
 }
 
@@ -5225,14 +5155,9 @@ LazyGroupBy LazyFrame::group_by(dstd::Vector<dstd::String> keys) const {
 LazyGroupBy::LazyGroupBy(LazyFrame plan, dstd::Vector<dstd::String> keys)
     : plan_(std::move(plan)), keys_(std::move(keys)) {
     const dstd::Vector<dstd::String> names = plan_.schema();
-    if (!names.empty())
-        for (const dstd::String& k : keys_) {
-            auto at = require_col(names, k, "group_by");
-            if (!at) {
-                plan_ = detail::PlanAccess::failed(plan_, at.error());
-                break;
-            }
-        }
+    if (names.empty()) return;
+    if (auto bad = require_cols(names, keys_, "group_by"); !bad)
+        plan_ = detail::PlanAccess::failed(plan_, bad.error());
 }
 
 LazyFrame LazyGroupBy::agg(dstd::Vector<GroupAgg> aggs) const {
@@ -5321,10 +5246,7 @@ LazyFrame LazyFrame::group_by(dstd::Vector<Expr> keys,
 
 LazyFrame LazyFrame::sort_by(dstd::String name, bool descending,
                              bool nulls_last) const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(
-        LazyOp{SortByOp{std::move(name), descending, nulls_last}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{SortByOp{std::move(name), descending, nulls_last}});
 }
 
 LazyFrame LazyFrame::sort_by_multi(dstd::Vector<dstd::String> by,
@@ -5337,23 +5259,16 @@ LazyFrame LazyFrame::sort_by_multi(dstd::Vector<dstd::String> by,
 LazyFrame LazyFrame::sort_by_multi(dstd::Vector<dstd::String> by,
                                    dstd::Vector<bool> descending,
                                    dstd::Vector<bool> nulls_last) const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{SortByMultiOp{
-        std::move(by), std::move(descending), std::move(nulls_last)}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{SortByMultiOp{std::move(by), std::move(descending),
+                                        std::move(nulls_last)}});
 }
 
 LazyFrame LazyFrame::unique(dstd::Vector<dstd::String> subset) const {
     const dstd::Vector<dstd::String> names = schema();
     if (!names.empty())
-        for (const dstd::String& s : subset) {
-            auto at = require_col(names, s, "unique");
-            if (!at) return failed(at.error());
-        }
-    auto ops = ops_;
-    ops.push_back(
-        dstd::make_shared<LazyOp>(LazyOp{UniqueOp{std::move(subset)}}));
-    return with_ops(std::move(ops));
+        if (auto bad = require_cols(names, subset, "unique"); !bad)
+            return failed(bad.error());
+    return with_op(LazyOp{UniqueOp{std::move(subset)}});
 }
 
 LazyFrame LazyFrame::drop_duplicates(dstd::Vector<dstd::String> subset) const {
@@ -5361,35 +5276,24 @@ LazyFrame LazyFrame::drop_duplicates(dstd::Vector<dstd::String> subset) const {
 }
 
 LazyFrame LazyFrame::sample(std::int64_t n, std::uint64_t seed) const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{SampleOp{n, seed}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{SampleOp{n, seed}});
 }
 
 LazyFrame LazyFrame::head_by(dstd::Vector<dstd::String> keys,
                              std::int64_t n) const {
     const dstd::Vector<dstd::String> names = schema();
     if (!names.empty())
-        for (const dstd::String& k : keys) {
-            auto at = require_col(names, k, "head_by");
-            if (!at) return failed(at.error());
-        }
-    auto ops = ops_;
-    ops.push_back(
-        dstd::make_shared<LazyOp>(LazyOp{HeadByOp{std::move(keys), n}}));
-    return with_ops(std::move(ops));
+        if (auto bad = require_cols(names, keys, "head_by"); !bad)
+            return failed(bad.error());
+    return with_op(LazyOp{HeadByOp{std::move(keys), n}});
 }
 
 LazyFrame LazyFrame::is_duplicated() const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{IsDupOp{false}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{IsDupOp{false}});
 }
 
 LazyFrame LazyFrame::is_unique() const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{IsDupOp{true}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{IsDupOp{true}});
 }
 
 LazyFrame LazyFrame::group_by_dynamic(dstd::String time_col, std::int64_t every,
@@ -5397,11 +5301,9 @@ LazyFrame LazyFrame::group_by_dynamic(dstd::String time_col, std::int64_t every,
                                       dstd::Vector<GroupAgg> aggs,
                                       std::int64_t origin,
                                       bool origin_min) const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(
+    return with_op(
         LazyOp{GroupByDynamicOp{std::move(time_col), every, period,
-                                std::move(aggs), origin, origin_min}}));
-    return with_ops(std::move(ops));
+                                std::move(aggs), origin, origin_min}});
 }
 
 LazyFrame LazyFrame::melt(dstd::Vector<dstd::String> id_vars,
@@ -5458,12 +5360,10 @@ LazyFrame LazyFrame::join(LazyFrame other, dstd::Vector<dstd::String> left_on,
                 !names)
                 return failed(names.error());
     }
-    auto ops = ops_;
     dstd::Vector<Field> left_fields = output_schema().fields;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{
-        JoinOp{std::move(other), std::move(left_on), std::move(right_on), how,
-               std::move(suffix), std::move(left_fields), nulls_equal}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{JoinOp{std::move(other), std::move(left_on),
+                                 std::move(right_on), how, std::move(suffix),
+                                 std::move(left_fields), nulls_equal}});
 }
 
 LazyFrame LazyFrame::join(LazyFrame other, dstd::Vector<dstd::String> on,
@@ -5507,10 +5407,8 @@ LazyFrame LazyFrame::unnest(dstd::String column, bool keep_empty) const {
     if (!found && !in.fields.empty())
         return failed(not_found<"unnest: no column named {}">(column).error());
     if (!known || in.fields.empty()) names.clear();
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(
-        LazyOp{UnnestOp{std::move(column), keep_empty, std::move(names)}}));
-    return with_ops(std::move(ops));
+    return with_op(
+        LazyOp{UnnestOp{std::move(column), keep_empty, std::move(names)}});
 }
 
 namespace {
@@ -5642,15 +5540,12 @@ LazyFrame LazyFrame::frame_op(dstd::String name, OpArgs args,
     }
     auto owned = OwnedFrameOpArgs::make(*op, args, std::move(others));
     if (!owned) return failed(owned.error());
-    auto ops = ops_;
-    ops.push_back(
-        dstd::make_shared<LazyOp>(LazyOp{FrameOp{std::move(name),
-                                                 std::move(*found),
-                                                 std::move(*owned),
-                                                 std::move(out_names),
-                                                 {},
-                                                 output_schema().fields}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{FrameOp{std::move(name),
+                                  std::move(*found),
+                                  std::move(*owned),
+                                  std::move(out_names),
+                                  {},
+                                  output_schema().fields}});
 }
 
 // The type the composed window plan gives a transform of a column of type
@@ -5827,31 +5722,21 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
                               lhs[i].name)
                               .error());
     }
-    auto ops = ops_;
-    ops.push_back(
-        dstd::make_shared<LazyOp>(LazyOp{ConcatOp{std::move(other)}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{ConcatOp{std::move(other)}});
 }
 
 LazyFrame LazyFrame::pivot(dstd::String index, dstd::String on,
                            dstd::String values, dstd::String agg) const {
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{PivotOp{
-        std::move(index), std::move(on), std::move(values), std::move(agg)}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{PivotOp{std::move(index), std::move(on),
+                                  std::move(values), std::move(agg)}});
 }
 
 LazyFrame LazyFrame::to_dummies(dstd::String column) const {
-    auto ops = ops_;
-    ops.push_back(
-        dstd::make_shared<LazyOp>(LazyOp{ToDummiesOp{std::move(column)}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{ToDummiesOp{std::move(column)}});
 }
 
 LazyFrame LazyFrame::describe() const {
-    auto ops = without_index_columns(*this, {}).ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(LazyOp{DescribeOp{}}));
-    return with_ops(std::move(ops));
+    return without_index_columns(*this, {}).with_op(LazyOp{DescribeOp{}});
 }
 
 Schema LazyFrame::output_schema() const {
@@ -6040,10 +5925,7 @@ LazyFrame LazyFrame::op(dstd::String name, OpArgs args) const {
             invalid_argument<
                 "lazy op '{}': no node registered under this name">(name)
                 .error());
-    auto ops = ops_;
-    ops.push_back(dstd::make_shared<LazyOp>(
-        LazyOp{NodeOp{std::move(name), std::move(impl), args}}));
-    return with_ops(std::move(ops));
+    return with_op(LazyOp{NodeOp{std::move(name), std::move(impl), args}});
 }
 
 dstd::Result<DataFrame> morsel_to_frame(

@@ -900,17 +900,19 @@ dstd::Vector<Plugins::PluginInfo> Plugins::describe() const {
         info.provides = name_list(p.plugin->provides, p.plugin->self);
         info.consumes = name_list(p.plugin->consumes, p.plugin->self);
         info.reads = name_list(p.plugin->reads, p.plugin->self);
-        for (const dstd::String& op :
-             p.registered[registry_index(Registry::Op)])
+        const auto names =
+            [&p](Registry registry) -> const dstd::Vector<dstd::String>& {
+            return p.registered[registry_index(registry)];
+        };
+        for (const dstd::String& op : names(Registry::Op))
             info.ops.push_back(op_summary(op));
-        info.udfs = p.registered[registry_index(Registry::Udf)];
-        info.udafs = p.registered[registry_index(Registry::Udaf)];
-        info.providers = p.registered[registry_index(Registry::Provider)];
-        info.nodes = p.registered[registry_index(Registry::Node)];
-        info.index_extensions =
-            p.registered[registry_index(Registry::IndexExtension)];
-        info.file_formats = p.registered[registry_index(Registry::FileFormat)];
-        info.sinks = p.registered[registry_index(Registry::Sink)];
+        info.udfs = names(Registry::Udf);
+        info.udafs = names(Registry::Udaf);
+        info.providers = names(Registry::Provider);
+        info.nodes = names(Registry::Node);
+        info.index_extensions = names(Registry::IndexExtension);
+        info.file_formats = names(Registry::FileFormat);
+        info.sinks = names(Registry::Sink);
         for (const RegisteredState& state : p.states)
             info.states.push_back(state.name);
         if (p.plugin->config_keys) {

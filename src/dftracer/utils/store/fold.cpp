@@ -66,36 +66,27 @@ void fold_sum_f64(dstd::ByteView accumulated, dstd::ByteView value,
                  });
 }
 
-void fold_min_i64(dstd::ByteView accumulated, dstd::ByteView value,
-                  dstd::Vector<std::uint8_t>& out) {
-    fold_numeric(
-        accumulated, value, out, [](dstd::ByteView a, dstd::ByteView v) {
-            return signed_of(v) < signed_of(a) ? bits_of(v) : bits_of(a);
-        });
-}
+struct Less {
+    template <class T>
+    bool operator()(T a, T b) const {
+        return a < b;
+    }
+};
 
-void fold_max_i64(dstd::ByteView accumulated, dstd::ByteView value,
-                  dstd::Vector<std::uint8_t>& out) {
-    fold_numeric(
-        accumulated, value, out, [](dstd::ByteView a, dstd::ByteView v) {
-            return signed_of(v) > signed_of(a) ? bits_of(v) : bits_of(a);
-        });
-}
+struct Greater {
+    template <class T>
+    bool operator()(T a, T b) const {
+        return a > b;
+    }
+};
 
-void fold_min_f64(dstd::ByteView accumulated, dstd::ByteView value,
-                  dstd::Vector<std::uint8_t>& out) {
-    fold_numeric(
-        accumulated, value, out, [](dstd::ByteView a, dstd::ByteView v) {
-            return double_of(v) < double_of(a) ? bits_of(v) : bits_of(a);
-        });
-}
-
-void fold_max_f64(dstd::ByteView accumulated, dstd::ByteView value,
-                  dstd::Vector<std::uint8_t>& out) {
-    fold_numeric(
-        accumulated, value, out, [](dstd::ByteView a, dstd::ByteView v) {
-            return double_of(v) > double_of(a) ? bits_of(v) : bits_of(a);
-        });
+template <auto Of, class Better>
+void fold_pick(dstd::ByteView accumulated, dstd::ByteView value,
+               dstd::Vector<std::uint8_t>& out) {
+    fold_numeric(accumulated, value, out,
+                 [](dstd::ByteView a, dstd::ByteView v) {
+                     return Better{}(Of(v), Of(a)) ? bits_of(v) : bits_of(a);
+                 });
 }
 
 void fold_last(dstd::ByteView /*accumulated*/, dstd::ByteView value,
@@ -137,13 +128,13 @@ FoldFn fold_fn(FoldKind kind) {
         case FoldKind::SumF64:
             return fold_sum_f64;
         case FoldKind::MinI64:
-            return fold_min_i64;
+            return fold_pick<signed_of, Less>;
         case FoldKind::MaxI64:
-            return fold_max_i64;
+            return fold_pick<signed_of, Greater>;
         case FoldKind::MinF64:
-            return fold_min_f64;
+            return fold_pick<double_of, Less>;
         case FoldKind::MaxF64:
-            return fold_max_f64;
+            return fold_pick<double_of, Greater>;
         case FoldKind::Last:
             return fold_last;
         case FoldKind::Concat:

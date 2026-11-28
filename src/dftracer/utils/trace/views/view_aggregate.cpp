@@ -200,83 +200,83 @@ dstd::String group_col_name(const GroupKey& gk) {
     return {};
 }
 
+namespace {
+
+// `<prefix>_<tail>`: the row the per-arg and the named-field forms share.
+dstd::String prefixed(dstd::StringView prefix, dstd::StringView tail) {
+    dstd::String out(prefix);
+    out.push_back('_');
+    out.append(tail);
+    return out;
+}
+
+// The column name of `spec` in both forms: `tail` is the field for the
+// named-field form and the group key for the per-arg form, and `named` picks
+// the form. Count, Pct and the occupancy ops spell the forms differently; every
+// other op is one shared prefix row.
+dstd::String agg_col_name_of(const AggSpec& spec, dstd::StringView tail,
+                             bool named) {
+    switch (spec.op) {
+        case AggOp::Count:
+            return named ? dstd::String("count") : dstd::fmt<"count_{}">(tail);
+        case AggOp::Sum:
+            return prefixed("sum", tail);
+        case AggOp::Min:
+            return prefixed("min", tail);
+        case AggOp::Max:
+            return prefixed("max", tail);
+        case AggOp::SumSq:
+            return prefixed("sumsq", tail);
+        case AggOp::Mean:
+            return prefixed("mean", tail);
+        case AggOp::Var:
+            return prefixed("var", tail);
+        case AggOp::Std:
+            return prefixed("std", tail);
+        case AggOp::Skew:
+            return prefixed("skew", tail);
+        case AggOp::Kurt:
+            return prefixed("kurt", tail);
+        case AggOp::Pct:
+            // The named form is "pct_field"; Python sets a precise out_name.
+            if (named) return prefixed("pct", tail);
+            {
+                dstd::String pfx =
+                    spec.out_name.empty() ? "pct_" : spec.out_name;
+                if (pfx.back() != '_') pfx += '_';
+                return dstd::fmt<"{}{}">(pfx, tail);
+            }
+        case AggOp::Hist:
+            return named ? prefixed("hist", tail) : dstd::String(tail);
+        case AggOp::ArgMax:
+            return named ? prefixed("argmax", tail) : dstd::String(tail);
+        case AggOp::SetUnion:
+            return named ? prefixed("set", tail) : dstd::String(tail);
+        case AggOp::Busy:
+            return named ? dstd::String("busy") : dstd::String(tail);
+        case AggOp::Concurrency:
+            return named ? dstd::String("concurrency") : dstd::String(tail);
+        case AggOp::Utilization:
+            return named ? dstd::String("utilization") : dstd::String(tail);
+        case AggOp::Active:
+            return named ? dstd::String("active") : dstd::String(tail);
+    }
+    return named ? dstd::String() : dstd::String(tail);
+}
+
+}  // namespace
+
 // Column name for a per-arg reduction: `<op>_<arg>`, matching the named-field
 // convention (sum_field). The legacy mean path keeps the bare arg name. Pct
 // uses the spec's out_name prefix (e.g. "p90_" from the pNN shorthand) so the
 // quantile is legible; otherwise it falls back to "pct_".
 dstd::String dyn_col_name(const AggSpec& spec, dstd::StringView key) {
-    switch (spec.op) {
-        case AggOp::Count:
-            return dstd::fmt<"count_{}">(key);
-        case AggOp::Sum:
-            return dstd::fmt<"sum_{}">(key);
-        case AggOp::Min:
-            return dstd::fmt<"min_{}">(key);
-        case AggOp::Max:
-            return dstd::fmt<"max_{}">(key);
-        case AggOp::SumSq:
-            return dstd::fmt<"sumsq_{}">(key);
-        case AggOp::Mean:
-            return dstd::fmt<"mean_{}">(key);
-        case AggOp::Var:
-            return dstd::fmt<"var_{}">(key);
-        case AggOp::Std:
-            return dstd::fmt<"std_{}">(key);
-        case AggOp::Skew:
-            return dstd::fmt<"skew_{}">(key);
-        case AggOp::Kurt:
-            return dstd::fmt<"kurt_{}">(key);
-        case AggOp::Pct: {
-            dstd::String pfx = spec.out_name.empty() ? "pct_" : spec.out_name;
-            if (pfx.back() != '_') pfx += '_';
-            return dstd::fmt<"{}{}">(pfx, key);
-        }
-        default:
-            return dstd::String(key);
-    }
+    return agg_col_name_of(spec, key, false);
 }
 
 dstd::String agg_col_name(const AggSpec& spec) {
     if (!spec.out_name.empty()) return spec.out_name;
-    switch (spec.op) {
-        case AggOp::Count:
-            return "count";
-        case AggOp::Sum:
-            return "sum_" + spec.field;
-        case AggOp::SumSq:
-            return "sumsq_" + spec.field;
-        case AggOp::Min:
-            return "min_" + spec.field;
-        case AggOp::Max:
-            return "max_" + spec.field;
-        case AggOp::Mean:
-            return "mean_" + spec.field;
-        case AggOp::Var:
-            return "var_" + spec.field;
-        case AggOp::Std:
-            return "std_" + spec.field;
-        case AggOp::Pct:
-            return "pct_" + spec.field;  // Python sets a precise out_name
-        case AggOp::Skew:
-            return "skew_" + spec.field;
-        case AggOp::Kurt:
-            return "kurt_" + spec.field;
-        case AggOp::Hist:
-            return "hist_" + spec.field;
-        case AggOp::ArgMax:
-            return "argmax_" + spec.field;
-        case AggOp::SetUnion:
-            return "set_" + spec.field;
-        case AggOp::Busy:
-            return "busy";
-        case AggOp::Concurrency:
-            return "concurrency";
-        case AggOp::Utilization:
-            return "utilization";
-        case AggOp::Active:
-            return "active";
-    }
-    return {};
+    return agg_col_name_of(spec, spec.field, true);
 }
 
 void project_columns(dftracer::utils::dataframe::DataFrame& batch,

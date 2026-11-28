@@ -136,9 +136,10 @@ coro::CoroTask<void> run_host_scan(
     }
 
     if (auto_index) {
-        auto fresh =
-            co_await dftracer::utils::trace::index::build::ensure_indexes_fresh(
+        auto refreshing =
+            dftracer::utils::trace::index::build::ensure_indexes_fresh(
                 {}, files, index_dir);
+        auto fresh = co_await refreshing;
         co_await std::move(fresh);
     }
 

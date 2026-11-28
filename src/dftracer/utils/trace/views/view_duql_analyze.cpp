@@ -95,57 +95,10 @@ std::uint64_t fill_max_rows() {
 }
 
 dstd::String agg_name(duql::AggFn fn) {
-    switch (fn) {
-        case duql::AggFn::Count:
-            return "count";
-        case duql::AggFn::CountIf:
-            return "count_if";
-        case duql::AggFn::Sum:
-            return "sum";
-        case duql::AggFn::Min:
-            return "min";
-        case duql::AggFn::Max:
-            return "max";
-        case duql::AggFn::Mean:
-            return "mean";
-        case duql::AggFn::Var:
-            return "var";
-        case duql::AggFn::Std:
-            return "std";
-        case duql::AggFn::First:
-            return "first";
-        case duql::AggFn::Last:
-            return "last";
-        case duql::AggFn::Quantile:
-            return "quantile";
-        case duql::AggFn::Histogram:
-            return "histogram";
-        case duql::AggFn::Busy:
-            return "busy";
-        case duql::AggFn::Concurrency:
-            return "concurrency";
-        case duql::AggFn::Utilization:
-            return "utilization";
-        case duql::AggFn::Active:
-            return "active";
-        case duql::AggFn::CountDistinct:
-            return "count_distinct";
-        case duql::AggFn::Collect:
-            return "collect";
-        case duql::AggFn::Argmax:
-            return "arg_max";
-        case duql::AggFn::Argmin:
-            return "arg_min";
-        case duql::AggFn::Sketch:
-            return "sketch";
-        case duql::AggFn::Merge:
-            return "merge";
-        case duql::AggFn::Plugin:
-            return "plugin function";
-        case duql::AggFn::Udaf:
-            return "user-defined aggregate";
-    }
-    return {};
+    // The two extension functions are not rows of the parser's table.
+    if (fn == duql::AggFn::Plugin) return "plugin function";
+    if (fn == duql::AggFn::Udaf) return "user-defined aggregate";
+    return dstd::String(duql::agg_fn_name(fn));
 }
 
 dstd::Optional<AggOp> trace_op(const duql::PipelineAgg& a) {

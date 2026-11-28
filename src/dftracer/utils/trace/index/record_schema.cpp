@@ -414,32 +414,34 @@ void derive(RecordSchema& s) {
     for (const auto& f : s.fields) {
         if (!f.optional) add(s.require, f.path);
         if (f.always_index) add(s.always_index, f.path);
+        bool known = false;  // an unknown role indexes nothing
         switch (f.role) {
             case Role::None:
                 break;
             case Role::Time:
                 s.roles.time = f.path;
                 s.roles.time_unit = f.unit.value_or(TimeUnit::Us);
-                if (s.decoder == Decoder::Path) add(s.always_index, f.path);
+                known = true;
                 break;
             case Role::Duration:
                 s.roles.duration = f.path;
                 s.roles.duration_unit = f.unit.value_or(TimeUnit::Us);
-                if (s.decoder == Decoder::Path) add(s.always_index, f.path);
+                known = true;
                 break;
             case Role::Entity:
                 s.roles.entity = f.path;
-                if (s.decoder == Decoder::Path) add(s.always_index, f.path);
+                known = true;
                 break;
             case Role::Lane:
                 s.roles.lane = f.path;
-                if (s.decoder == Decoder::Path) add(s.always_index, f.path);
+                known = true;
                 break;
             case Role::Name:
                 s.roles.name = f.path;
-                if (s.decoder == Decoder::Path) add(s.always_index, f.path);
+                known = true;
                 break;
         }
+        if (known && s.decoder == Decoder::Path) add(s.always_index, f.path);
     }
 }
 

@@ -156,10 +156,29 @@ inline bool is_occupancy_op(AggOp op) {
 /// additionally collects a per-arg DDSketch. Hist, ArgMax, SetUnion and
 /// occupancy need per-event or per-field state, so those stay on a named field.
 inline bool is_dyn_reduction(AggOp op) {
-    return op == AggOp::Count || op == AggOp::Sum || op == AggOp::Min ||
-           op == AggOp::Max || op == AggOp::SumSq || op == AggOp::Mean ||
-           op == AggOp::Var || op == AggOp::Std || op == AggOp::Skew ||
-           op == AggOp::Kurt || op == AggOp::Pct;
+    switch (op) {
+        case AggOp::Count:
+        case AggOp::Sum:
+        case AggOp::Min:
+        case AggOp::Max:
+        case AggOp::Mean:
+        case AggOp::Var:
+        case AggOp::Std:
+        case AggOp::SumSq:
+        case AggOp::Pct:
+        case AggOp::Skew:
+        case AggOp::Kurt:
+            return true;
+        case AggOp::ArgMax:
+        case AggOp::Hist:
+        case AggOp::SetUnion:
+        case AggOp::Busy:
+        case AggOp::Concurrency:
+        case AggOp::Utilization:
+        case AggOp::Active:
+            return false;
+    }
+    return false;
 }
 
 /// `field` is the field to reduce (ignored for `Count()`; for `ArgMax` it is

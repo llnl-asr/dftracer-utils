@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/hasher.h>
 #include <dftracer/utils/dstd/string.h>
 
 #include <cstddef>
@@ -231,6 +232,15 @@ class Path {
     friend Path operator/(PathView base, StringView child);
 
     String path_;
+};
+
+/// Hashes the bytes that @ref Path compares for equality.
+template <>
+struct Hash<Path> {
+    using is_avalanching = void;
+    std::size_t operator()(const Path& p) const noexcept {
+        return StringHash{}(p.str());
+    }
 };
 
 /// Joins with the host separator, in one allocation. An absolute child

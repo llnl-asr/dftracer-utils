@@ -100,9 +100,11 @@ struct Indexer::Impl {
         return make_bloom_config(options, extensions);
     }
 
-    // The traces grouped by index root, in open order within a root.
-    dstd::Map<dstd::Path, dstd::Vector<const dstd::Path*>> by_index() const {
-        dstd::Map<dstd::Path, dstd::Vector<const dstd::Path*>> out;
+    // The traces grouped by index root, roots in first-seen order and traces in
+    // open order within a root.
+    dstd::HashMap<dstd::Path, dstd::Vector<const dstd::Path*>> by_index()
+        const {
+        dstd::HashMap<dstd::Path, dstd::Vector<const dstd::Path*>> out;
         for (const auto& p : paths)
             out[trace::internal::determine_index_path(p, options.index_dir)]
                 .push_back(&p);
@@ -187,18 +189,24 @@ struct Indexer::Impl {
         return settings;
     }
 
-    build::ResolverInput resolver_input(
-        dstd::Vector<runtime::fs::FoundFile> entries) const {
-        build::ResolverInput in;
+    template <class Input>
+    void fill_common(Input& in,
+                     dstd::Vector<runtime::fs::FoundFile> entries) const {
         in.files.reserve(entries.size());
         for (const auto& e : entries) in.files.emplace_back(e.path.str());
         in.entries = std::move(entries);
         in.index_dir = options.index_dir;
         in.require_checkpoints = options.checkpoints;
         in.require_bloom = options.bloom && options.bloom->required;
+        if (options.bloom) in.bloom_config = bloom_config();
+    }
+
+    build::ResolverInput resolver_input(
+        dstd::Vector<runtime::fs::FoundFile> entries) const {
+        build::ResolverInput in;
+        fill_common(in, std::move(entries));
         in.checkpoint_size = options.checkpoint_size;
         in.aggregation_config = options.aggregation;
-        if (options.bloom) in.bloom_config = bloom_config();
         in.schema = options.schema;
         return in;
     }
@@ -206,17 +214,11 @@ struct Indexer::Impl {
     build::ResolveAndBuildInput build_input(
         bool force, dstd::Vector<runtime::fs::FoundFile> entries) const {
         build::ResolveAndBuildInput in;
-        in.files.reserve(entries.size());
-        for (const auto& e : entries) in.files.emplace_back(e.path.str());
-        in.entries = std::move(entries);
-        in.index_dir = options.index_dir;
+        fill_common(in, std::move(entries));
         in.checkpoint_size = options.checkpoint_size;
         in.parallelism = options.parallelism;
         in.force_rebuild = force;
-        in.require_checkpoints = options.checkpoints;
-        in.require_bloom = options.bloom && options.bloom->required;
         in.build_bloom = options.bloom.has_value();
-        if (options.bloom) in.bloom_config = bloom_config();
         in.aggregation_config = options.aggregation;
         in.memory_budget = options.memory_budget;
         in.schema = options.schema;
@@ -644,7 +646,8 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::status_of(
                 status.needs_work.push_back(std::move(path));
         }
     }
-    dstd::Map<dstd::Path, dstd::Vector<const build::ResolvedFile*>> by_index;
+    dstd::HashMap<dstd::Path, dstd::Vector<const build::ResolvedFile*>>
+        by_index;
     for (const auto& f : result.cached)
         by_index[trace::internal::determine_index_path(
                      f.file_path, impl_->options.index_dir)]

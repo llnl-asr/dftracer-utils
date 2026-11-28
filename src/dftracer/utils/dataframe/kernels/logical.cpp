@@ -22,28 +22,34 @@ namespace HWY_NAMESPACE {
 // Bitwise AND/OR/NOT over the packed bool bitmap, one u8 vector at a time; the
 // trailing bytes are handled scalar. Output bytes are identical to the scalar
 // byte loop, so tail-bit handling stays with the caller (NOT still masks).
-void AndBytes(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* o,
-              std::size_t n) {
+// AND and OR differ only in the operator, so one template spells both.
+template <bool IsOr>
+void BytesOp(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* o,
+             std::size_t n) {
     const hwy::HWY_NAMESPACE::ScalableTag<std::uint8_t> d;
     std::size_t i = for_each_vector(d, n, [&](std::size_t k) HWY_ATTR {
-        hwy::HWY_NAMESPACE::StoreU(
-            hwy::HWY_NAMESPACE::And(hwy::HWY_NAMESPACE::LoadU(d, a + k),
-                                    hwy::HWY_NAMESPACE::LoadU(d, b + k)),
-            d, o + k);
+        const auto va = hwy::HWY_NAMESPACE::LoadU(d, a + k);
+        const auto vb = hwy::HWY_NAMESPACE::LoadU(d, b + k);
+        if constexpr (IsOr)
+            hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::Or(va, vb), d,
+                                       o + k);
+        else
+            hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::And(va, vb), d,
+                                       o + k);
     });
-    for (; i < n; ++i) o[i] = static_cast<std::uint8_t>(a[i] & b[i]);
+    for (; i < n; ++i)
+        o[i] = IsOr ? static_cast<std::uint8_t>(a[i] | b[i])
+                    : static_cast<std::uint8_t>(a[i] & b[i]);
+}
+
+void AndBytes(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* o,
+              std::size_t n) {
+    BytesOp<false>(a, b, o, n);
 }
 
 void OrBytes(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* o,
              std::size_t n) {
-    const hwy::HWY_NAMESPACE::ScalableTag<std::uint8_t> d;
-    std::size_t i = for_each_vector(d, n, [&](std::size_t k) HWY_ATTR {
-        hwy::HWY_NAMESPACE::StoreU(
-            hwy::HWY_NAMESPACE::Or(hwy::HWY_NAMESPACE::LoadU(d, a + k),
-                                   hwy::HWY_NAMESPACE::LoadU(d, b + k)),
-            d, o + k);
-    });
-    for (; i < n; ++i) o[i] = static_cast<std::uint8_t>(a[i] | b[i]);
+    BytesOp<true>(a, b, o, n);
 }
 
 void NotBytes(const std::uint8_t* a, std::uint8_t* o, std::size_t n) {

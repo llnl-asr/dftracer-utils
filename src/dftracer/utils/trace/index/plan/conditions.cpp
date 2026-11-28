@@ -844,18 +844,34 @@ ChunkSet eval_leaf(const duql::detail::QueryNode& leaf, const Conditions& cs,
     return acc ? std::move(*acc) : universe;
 }
 
-ChunkSet eval_all_match(const duql::detail::QueryNode& node,
-                        const Conditions& cs, const ChunkSet& universe);
+template <bool AllMatch>
+ChunkSet eval_mode(const duql::detail::QueryNode& node, const Conditions& cs,
+                   const ChunkSet& universe);
 
-ChunkSet eval_node(const duql::detail::QueryNode& node, const Conditions& cs,
+template <bool AllMatch>
+ChunkSet eval_leaf_mode(const duql::detail::QueryNode& node,
+                        const Conditions& cs, const ChunkSet& universe) {
+    if constexpr (!AllMatch) return eval_leaf(node, cs, universe);
+    ChunkSet out;
+    for (const auto& c : cs)
+        if (auto s = c->all_match(node)) out.insert(s->begin(), s->end());
+    return out;
+}
+
+// The may-match and the all-match walk differ only in the leaf call, in which
+// mode a negated operand runs, and in what a pattern match proves.
+template <bool AllMatch>
+ChunkSet eval_mode(const duql::detail::QueryNode& node, const Conditions& cs,
                    const ChunkSet& universe) {
-    if (is_leaf(node)) return eval_leaf(node, cs, universe);
+    if (is_leaf(node)) return eval_leaf_mode<AllMatch>(node, cs, universe);
     if (const auto* n = std::get_if<duql::detail::AndNode>(&node.data))
-        return intersect(eval_node(*n->left, cs, universe),
-                         eval_node(*n->right, cs, universe));
+        return intersect(eval_mode<AllMatch>(*n->left, cs, universe),
+                         eval_mode<AllMatch>(*n->right, cs, universe));
     if (const auto* n = std::get_if<duql::detail::OrNode>(&node.data)) {
-        auto left = eval_node(*n->left, cs, universe);
-        auto right = eval_node(*n->right, cs, universe);
+        // All-match is an under-approximation: a chunk where the two sides
+        // cover every event between them is left out.
+        auto left = eval_mode<AllMatch>(*n->left, cs, universe);
+        auto right = eval_mode<AllMatch>(*n->right, cs, universe);
         left.insert(right.begin(), right.end());
         return left;
     }
@@ -863,32 +879,17 @@ ChunkSet eval_node(const duql::detail::QueryNode& node, const Conditions& cs,
         // A chunk may hold an event matching `not p` unless every event in
         // it matches `p`; complementing the may-match set would drop chunks
         // holding events on both sides of `p`.
-        return difference(universe, eval_all_match(*n->operand, cs, universe));
-    return universe;  // a pattern match proves nothing
+        return difference(universe,
+                          eval_mode<!AllMatch>(*n->operand, cs, universe));
+    if constexpr (AllMatch)
+        return {};
+    else
+        return universe;  // a pattern match proves nothing
 }
 
-ChunkSet eval_all_match(const duql::detail::QueryNode& node,
-                        const Conditions& cs, const ChunkSet& universe) {
-    if (is_leaf(node)) {
-        ChunkSet out;
-        for (const auto& c : cs)
-            if (auto s = c->all_match(node)) out.insert(s->begin(), s->end());
-        return out;
-    }
-    if (const auto* n = std::get_if<duql::detail::AndNode>(&node.data))
-        return intersect(eval_all_match(*n->left, cs, universe),
-                         eval_all_match(*n->right, cs, universe));
-    if (const auto* n = std::get_if<duql::detail::OrNode>(&node.data)) {
-        // An under-approximation: a chunk where the two sides cover every
-        // event between them is left out.
-        auto left = eval_all_match(*n->left, cs, universe);
-        auto right = eval_all_match(*n->right, cs, universe);
-        left.insert(right.begin(), right.end());
-        return left;
-    }
-    if (const auto* n = std::get_if<duql::detail::NotNode>(&node.data))
-        return difference(universe, eval_node(*n->operand, cs, universe));
-    return {};
+ChunkSet eval_node(const duql::detail::QueryNode& node, const Conditions& cs,
+                   const ChunkSet& universe) {
+    return eval_mode<false>(node, cs, universe);
 }
 
 }  // namespace

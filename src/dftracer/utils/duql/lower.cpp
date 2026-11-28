@@ -76,6 +76,23 @@ constexpr AggInfo AGGREGATES[] = {
     {duql::AggFn::Merge, "merge", 1, 1},
 };
 
+constexpr std::size_t AGGREGATE_ROWS =
+    sizeof(AGGREGATES) / sizeof(AGGREGATES[0]);
+
+// One row per parser aggregate in enum order, so a new duql::AggFn stops the
+// build instead of reaching agg_fn_name with no row of its own.
+constexpr bool aggregates_in_enum_order() {
+    for (std::size_t i = 0; i < AGGREGATE_ROWS; ++i)
+        if (static_cast<std::size_t>(AGGREGATES[i].fn) != i) return false;
+    return true;
+}
+static_assert(aggregates_in_enum_order(),
+              "AGGREGATES holds one row per duql::AggFn, in enum order");
+static_assert(static_cast<std::size_t>(duql::AggFn::Plugin) == AGGREGATE_ROWS &&
+                  static_cast<std::size_t>(duql::AggFn::Udaf) ==
+                      AGGREGATE_ROWS + 1,
+              "the table covers every duql::AggFn except Plugin and Udaf");
+
 struct WinInfo {
     duql::WinFn fn;
     dstd::StringView name;
@@ -3766,6 +3783,11 @@ class Lowering {
 }  // namespace
 
 bool is_builtin_function(dstd::StringView name) { return builtin_name(name); }
+
+dstd::StringView agg_fn_name(AggFn fn) {
+    const auto row = static_cast<std::size_t>(fn);
+    return row < AGGREGATE_ROWS ? AGGREGATES[row].name : dstd::StringView{};
+}
 
 namespace {
 

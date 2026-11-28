@@ -450,60 +450,86 @@ dstd::Vector<std::int64_t> to_index_vector(const Series& idx) {
 using dftracer::utils::dataframe::borrow;
 using dftracer::utils::dataframe::Series;
 
+namespace {
+
+// Borrows the handle for the call and gives it back afterwards, so each entry
+// below pairs its borrow and release once instead of by hand.
+template <class Fn>
+auto with_borrowed(const dftu_series* v, Fn&& fn) {
+    Series c = borrow(v);
+    auto r = fn(c);
+    c.release();
+    return r;
+}
+
+// The two shapes the selection kernels come in: none takes the count and one
+// takes it.
+using UnaryFn = Series (*)(const Series&);
+using LengthFn = Series (*)(const Series&, std::int64_t);
+
+dftu_series* borrow_and_call(const dftu_series* v, UnaryFn fn) {
+    if (!v) return nullptr;
+    return with_borrowed(v, [fn](Series& c) { return fn(c).release(); });
+}
+dftu_series* borrow_and_call(const dftu_series* v, LengthFn fn,
+                             std::int64_t n) {
+    if (!v) return nullptr;
+    return with_borrowed(v, [fn, n](Series& c) { return fn(c, n).release(); });
+}
+
+}  // namespace
+
 dftu_series* dftu_series_is_unique(const dftu_series* v) {
     if (!v) return nullptr;
-    Series c = borrow(v);
-    Series r = dftracer::utils::dataframe::occurrence_mask(c, true);
-    c.release();
-    return r.release();
+    return with_borrowed(v, [](Series& c) {
+        return dftracer::utils::dataframe::occurrence_mask(c, true).release();
+    });
 }
 dftu_series* dftu_series_is_duplicated(const dftu_series* v) {
     if (!v) return nullptr;
-    Series c = borrow(v);
-    Series r = dftracer::utils::dataframe::occurrence_mask(c, false);
-    c.release();
-    return r.release();
+    return with_borrowed(v, [](Series& c) {
+        return dftracer::utils::dataframe::occurrence_mask(c, false).release();
+    });
 }
 dftu_series* dftu_series_duplicated(const dftu_series* v, std::int32_t keep) {
     if (!v) return nullptr;
-    Series c = borrow(v);
-    Series r = dftracer::utils::dataframe::duplicated_keep(c, keep);
-    c.release();
-    return r.release();
+    return with_borrowed(v, [&](Series& c) {
+        return dftracer::utils::dataframe::duplicated_keep(c, keep).release();
+    });
 }
 std::int32_t dftu_series_is_sorted(const dftu_series* v,
                                    std::int32_t descending) {
     if (!v) return 0;
     DFTU_FLAT_INPUT(v, dftu_series_is_sorted, descending);
-    Series c = borrow(v);
-    bool r = dftracer::utils::dataframe::is_sorted_impl(c, descending != 0);
-    c.release();
-    return r ? 1 : 0;
+    return with_borrowed(v, [&](Series& c) {
+        return dftracer::utils::dataframe::is_sorted_impl(c, descending != 0)
+                   ? 1
+                   : 0;
+    });
 }
 dftu_series* dftu_series_drop_nulls(const dftu_series* v) {
     if (!v) return nullptr;
-    Series c = borrow(v);
-    const std::int64_t n = c.length();
-    dftracer::utils::dstd::Vector<char> flags(static_cast<std::size_t>(n), 0);
-    const bool has_nulls = c.null_count() > 0 || v->rowwise_nulls();
-    for (std::int64_t i = 0; i < n; ++i)
-        flags[static_cast<std::size_t>(i)] =
-            (!has_nulls || !c.is_null(i)) ? 1 : 0;
-    Series mask = dftracer::utils::dataframe::bool_from_flags(flags);
-    Series r = c.filter(mask);
-    c.release();
-    return r.release();
+    return with_borrowed(v, [&](Series& c) {
+        const std::int64_t n = c.length();
+        dftracer::utils::dstd::Vector<char> flags(static_cast<std::size_t>(n),
+                                                  0);
+        const bool has_nulls = c.null_count() > 0 || v->rowwise_nulls();
+        for (std::int64_t i = 0; i < n; ++i)
+            flags[static_cast<std::size_t>(i)] =
+                (!has_nulls || !c.is_null(i)) ? 1 : 0;
+        Series mask = dftracer::utils::dataframe::bool_from_flags(flags);
+        return c.filter(mask).release();
+    });
 }
 dftu_series* dftu_series_is_in(const dftu_series* v,
                                const dftu_series* values) {
     if (!v || !values) return nullptr;
     DFTU_PER_CHUNK(v, dftu_series_is_in, values);
-    Series c = borrow(v);
-    Series cv = borrow(values);
-    Series r = dftracer::utils::dataframe::is_in_impl(c, cv);
-    c.release();
-    cv.release();
-    return r.release();
+    return with_borrowed(v, [&](Series& c) {
+        return with_borrowed(values, [&](Series& cv) {
+            return dftracer::utils::dataframe::is_in_impl(c, cv).release();
+        });
+    });
 }
 dftu_series* dftu_series_sort(const dftu_series* v, std::int32_t descending) {
     return dftu_series_sort_nulls(v, descending, 1);
@@ -513,77 +539,51 @@ dftu_series* dftu_series_sort_nulls(const dftu_series* v,
                                     std::int32_t nulls_last) {
     if (!v) return nullptr;
     DFTU_FLAT_INPUT(v, dftu_series_sort_nulls, descending, nulls_last);
-    Series c = borrow(v);
-    Series order = dftracer::utils::dataframe::argsort(c, descending != 0,
-                                                       nulls_last != 0);
-    if (!order.valid()) {
-        c.release();
-        return nullptr;
-    }
-    Series r = c.take(dftracer::utils::dataframe::to_index_vector(order));
-    c.release();
-    return r.release();
+    return with_borrowed(v, [&](Series& c) -> dftu_series* {
+        Series order = dftracer::utils::dataframe::argsort(c, descending != 0,
+                                                           nulls_last != 0);
+        if (!order.valid()) return nullptr;
+        return c.take(dftracer::utils::dataframe::to_index_vector(order))
+            .release();
+    });
 }
 dftu_series* dftu_series_head(const dftu_series* v, std::int64_t n) {
-    if (!v) return nullptr;
-    Series c = borrow(v);
-    Series r = dftracer::utils::dataframe::head_impl(c, n);
-    c.release();
-    return r.release();
+    return borrow_and_call(v, &dftracer::utils::dataframe::head_impl, n);
 }
 dftu_series* dftu_series_tail(const dftu_series* v, std::int64_t n) {
-    if (!v) return nullptr;
-    Series c = borrow(v);
-    Series r = dftracer::utils::dataframe::tail_impl(c, n);
-    c.release();
-    return r.release();
+    return borrow_and_call(v, &dftracer::utils::dataframe::tail_impl, n);
 }
 dftu_series* dftu_series_reverse(const dftu_series* v) {
-    if (!v) return nullptr;
-    Series c = borrow(v);
-    Series r = dftracer::utils::dataframe::reverse_impl(c);
-    c.release();
-    return r.release();
+    return borrow_and_call(v, &dftracer::utils::dataframe::reverse_impl);
 }
 dftu_series* dftu_series_shift(const dftu_series* v, std::int64_t n) {
-    if (!v) return nullptr;
-    Series c = borrow(v);
-    Series r = dftracer::utils::dataframe::shift_impl(c, n);
-    c.release();
-    return r.release();
+    return borrow_and_call(v, &dftracer::utils::dataframe::shift_impl, n);
 }
 dftu_series* dftu_series_top_k(const dftu_series* v, std::int64_t k) {
     if (!v) return nullptr;
     DFTU_FLAT_INPUT(v, dftu_series_top_k, k);
-    Series c = borrow(v);
-    Series idx = dftracer::utils::dataframe::topk_indices(c, k, true);
-    if (!idx.valid()) {
-        c.release();
-        return nullptr;
-    }
-    Series r = c.take(dftracer::utils::dataframe::to_index_vector(idx));
-    c.release();
-    return r.release();
+    return with_borrowed(v, [&](Series& c) -> dftu_series* {
+        Series idx = dftracer::utils::dataframe::topk_indices(c, k, true);
+        if (!idx.valid()) return nullptr;
+        return c.take(dftracer::utils::dataframe::to_index_vector(idx))
+            .release();
+    });
 }
 dftu_series* dftu_series_bottom_k(const dftu_series* v, std::int64_t k) {
     if (!v) return nullptr;
     DFTU_FLAT_INPUT(v, dftu_series_bottom_k, k);
-    Series c = borrow(v);
-    Series idx = dftracer::utils::dataframe::topk_indices(c, k, false);
-    if (!idx.valid()) {
-        c.release();
-        return nullptr;
-    }
-    Series r = c.take(dftracer::utils::dataframe::to_index_vector(idx));
-    c.release();
-    return r.release();
+    return with_borrowed(v, [&](Series& c) -> dftu_series* {
+        Series idx = dftracer::utils::dataframe::topk_indices(c, k, false);
+        if (!idx.valid()) return nullptr;
+        return c.take(dftracer::utils::dataframe::to_index_vector(idx))
+            .release();
+    });
 }
 dftu_series* dftu_series_sample(const dftu_series* v, std::int64_t n,
                                 std::uint64_t seed) {
     if (!v) return nullptr;
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_sample(flat_v, n, seed));
-    Series c = borrow(v);
-    Series r = dftracer::utils::dataframe::sample_impl(c, n, seed);
-    c.release();
-    return r.release();
+    return with_borrowed(v, [&](Series& c) {
+        return dftracer::utils::dataframe::sample_impl(c, n, seed).release();
+    });
 }

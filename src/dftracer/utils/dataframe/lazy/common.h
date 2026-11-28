@@ -119,6 +119,32 @@ inline dstd::Result<int> require_col(dstd::Span<const dstd::SharedString> sch,
     return require_col_at(column_index_of(sch, name), name, op);
 }
 
+// The first name of `cols` that `sch` lacks, as the error of the op `op`. Every
+// caller that allows an open schema (no names yet) checks for the empty schema
+// first, because an open schema has no column to match.
+inline dstd::Result<void> require_cols(dstd::Span<const dstd::String> sch,
+                                       dstd::Span<const dstd::String> cols,
+                                       dstd::StringView op) {
+    for (const dstd::String& c : cols) {
+        auto at = require_col(sch, c, op);
+        if (!at) return at.error();
+    }
+    return {};
+}
+
+// Column `c` of every frame in `frames`, rebuilt as one column and reordered by
+// `order`.
+template <class Frames>
+dstd::Result<Series> gather_column(const Frames& frames, std::size_t c,
+                                   dstd::Span<const std::int64_t> order) {
+    dstd::Vector<const Series*> parts;
+    parts.reserve(frames.size());
+    for (const auto& f : frames) parts.push_back(&f[c]);
+    auto joined = concat_columns(parts);
+    if (!joined) return joined.error();
+    return joined->take(order);
+}
+
 // An all-null column of `rows` rows of the type of `f`, with the type's
 // parameters. Refuses a type it cannot rebuild rather than emit a column that
 // has silently lost them; `why` says what has no rows to take the type from.

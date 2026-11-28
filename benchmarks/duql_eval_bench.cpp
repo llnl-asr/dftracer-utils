@@ -7,6 +7,7 @@
 //
 //   duql_eval_bench [records] [rounds]
 
+#include <dftracer/utils/common/jcc_variant.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/kernels/string_match.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -115,8 +116,9 @@ int main(int argc, char** argv) {
     const int rounds = smoke ? 1 : (argc > 2 ? std::atoi(argv[2]) : 7);
     std::printf("string kernel: %s\n",
                 &dataframe::kernels::string_match() ==
-                        dataframe::kernels::string_match_variant(
-                            dftracer::utils::common::JccKernels::Jcc)
+                        dftracer::utils::common::jcc_variant(
+                            dftracer::utils::common::JccKernels::Jcc,
+                            dataframe::kernels::string_match_builds())
                     ? "jcc"
                     : "plain");
 

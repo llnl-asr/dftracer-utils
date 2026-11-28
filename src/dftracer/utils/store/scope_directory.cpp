@@ -356,42 +356,33 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> build_scope_directory(
 
 dstd::Expected<ScopeDirectory, dstd::Error> ScopeDirectory::open(
     dstd::ByteView bytes) {
+    auto slots = SlotTable::open(bytes);
+    if (!slots) return dstd::Unexpected<dstd::Error>(slots.error());
     ScopeDirectory directory;
-    if (bytes.empty()) return directory;
-    const auto count = checked_slot_count(bytes);
-    if (!count) return dstd::Unexpected<dstd::Error>(count.error());
-    directory.bytes_ = bytes;
-    directory.count_ = *count;
+    directory.slots_ = *slots;
     return directory;
-}
-
-dstd::ByteView ScopeDirectory::key_bytes(std::size_t index) const {
-    return slot_key(bytes_, index);
-}
-
-dstd::ByteView ScopeDirectory::payload_bytes(std::size_t index) const {
-    return slot_payload(bytes_, index);
 }
 
 std::size_t ScopeDirectory::find(dstd::StringView name,
                                  std::uint32_t format_version, ScopeKind kind,
                                  dstd::Span<const dstd::String> paths) const {
     std::size_t low = 0;
-    std::size_t high = count_;
+    std::size_t high = slots_.size();
     while (low < high) {
         const std::size_t mid = low + (high - low) / 2;
-        if (compare_key(key_bytes(mid), name, format_version, kind, paths,
+        if (compare_key(slots_.key(mid), name, format_version, kind, paths,
                         false) < 0) {
             low = mid + 1;
         } else {
             high = mid;
         }
     }
-    if (low < count_ && compare_key(key_bytes(low), name, format_version, kind,
-                                    paths, false) == 0) {
+    if (low < slots_.size() &&
+        compare_key(slots_.key(low), name, format_version, kind, paths,
+                    false) == 0) {
         return low;
     }
-    return count_;
+    return slots_.size();
 }
 
 dstd::Pair<std::size_t, std::size_t> ScopeDirectory::namespace_range(
@@ -399,10 +390,10 @@ dstd::Pair<std::size_t, std::size_t> ScopeDirectory::namespace_range(
     const dstd::Span<const dstd::String> none;
     const auto bound = [&](bool upper) {
         std::size_t low = 0;
-        std::size_t high = count_;
+        std::size_t high = slots_.size();
         while (low < high) {
             const std::size_t mid = low + (high - low) / 2;
-            const int cmp = compare_key(key_bytes(mid), name, format_version,
+            const int cmp = compare_key(slots_.key(mid), name, format_version,
                                         ScopeKind::Root, none, true);
             if (upper ? cmp <= 0 : cmp < 0) {
                 low = mid + 1;
@@ -417,15 +408,15 @@ dstd::Pair<std::size_t, std::size_t> ScopeDirectory::namespace_range(
 
 dstd::Expected<DirectoryKey, dstd::Error> ScopeDirectory::key(
     std::size_t index) const {
-    if (index >= count_) return invalid_error();
-    ByteCursor cursor(key_bytes(index));
+    if (index >= slots_.size()) return invalid_error();
+    ByteCursor cursor(slots_.key(index));
     DirectoryKey key;
     std::uint8_t kind = 0;
     std::uint64_t count = 0;
     if (!cursor.text(key.name) || !cursor.u32(key.format_version) ||
         !cursor.u8(kind) ||
         kind > static_cast<std::uint8_t>(ScopeKind::Files) ||
-        !cursor.varint(count) || count > key_bytes(index).size()) {
+        !cursor.varint(count) || count > slots_.key(index).size()) {
         return parse_error();
     }
     key.kind = static_cast<ScopeKind>(kind);
@@ -441,8 +432,8 @@ dstd::Expected<DirectoryKey, dstd::Error> ScopeDirectory::key(
 
 dstd::Expected<std::uint64_t, dstd::Error> ScopeDirectory::highest_generation(
     std::size_t index) const {
-    if (index >= count_) return invalid_error();
-    ByteCursor cursor(payload_bytes(index));
+    if (index >= slots_.size()) return invalid_error();
+    ByteCursor cursor(slots_.payload(index));
     std::uint64_t highest = 0;
     if (!cursor.u64(highest)) return parse_error();
     return highest;
@@ -455,7 +446,7 @@ dstd::Expected<DirectoryEntry, dstd::Error> ScopeDirectory::entry(
     DirectoryEntry entry;
     entry.key = std::move(*key_result);
 
-    const dstd::ByteView payload = payload_bytes(index);
+    const dstd::ByteView payload = slots_.payload(index);
     ByteCursor cursor(payload);
     std::uint64_t copy_count = 0;
     if (!cursor.u64(entry.highest_generation) || !cursor.varint(copy_count) ||

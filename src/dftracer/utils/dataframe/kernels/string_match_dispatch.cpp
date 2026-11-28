@@ -21,20 +21,16 @@ const StringMatch* jcc_table() {
 
 }  // namespace
 
-const StringMatch& resolve_string_match(common::JccKernels request,
-                                        bool cpu_affected) {
-    return common::resolve_jcc_variant(request, cpu_affected, &plain::table,
-                                       &jcc_table, "string kernels");
+const common::JccBuilds<StringMatch>& string_match_builds() {
+    static constexpr common::JccBuilds<StringMatch> BUILDS{
+        &plain::table, &jcc_table, "string kernels"};
+    return BUILDS;
 }
 
 const StringMatch& string_match() {
-    static const StringMatch& chosen = resolve_string_match(
-        common::jcc_kernels_request(), common::cpu_has_jcc_erratum());
+    static const StringMatch& chosen =
+        common::resolve_process_jcc_variant(string_match_builds());
     return chosen;
-}
-
-const StringMatch* string_match_variant(common::JccKernels kind) {
-    return common::jcc_variant(kind, &plain::table, &jcc_table);
 }
 
 }  // namespace dftracer::utils::dataframe::kernels

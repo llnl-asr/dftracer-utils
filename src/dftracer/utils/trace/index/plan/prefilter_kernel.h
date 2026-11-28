@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_INDEX_PLAN_PREFILTER_KERNEL_H
 
 #include <dftracer/utils/common/cpu_features.h>
+#include <dftracer/utils/common/jcc_variant.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/plan/prefilter.h>
 
@@ -29,17 +30,13 @@ namespace jcc {
 const PrefilterKernel& kernel();
 }
 
-/// The build @p request names on a CPU that has the erratum when
-/// @p cpu_affected. Jcc without that build logs a warning and gives plain.
-const PrefilterKernel& resolve_prefilter_kernel(common::JccKernels request,
-                                                bool cpu_affected);
+/// The two builds and the name a warning gives them. Pass it to
+/// @ref common::resolve_jcc_variant or @ref common::jcc_variant.
+const common::JccBuilds<PrefilterKernel>& prefilter_kernel_builds();
 
-/// The build this process uses: @ref resolve_prefilter_kernel of
-/// @ref common::jcc_kernels_request and the CPU.
+/// The build this process uses: @ref common::resolve_process_jcc_variant,
+/// decided on first use.
 const PrefilterKernel& prefilter_kernel();
-
-/// The build of @p kind, or null when it was not built (Jcc) or is Auto.
-const PrefilterKernel* prefilter_kernel_variant(common::JccKernels kind);
 
 }  // namespace dftracer::utils::trace::index::plan
 

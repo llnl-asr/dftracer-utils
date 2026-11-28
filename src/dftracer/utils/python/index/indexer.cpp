@@ -280,33 +280,22 @@ static PyObject *with_handle(CheckpointIndexerObject *self, Fn fn) {
     return guard([&]() -> PyObject * { return fn(**self->handle); });
 }
 
-static PyObject *CheckpointIndexer_need_rebuild(CheckpointIndexerObject *self,
-                                                PyObject *Py_UNUSED(ignored)) {
+using dftracer::utils::trace::index::gzip::CheckpointIndexer;
+
+template <bool (CheckpointIndexer::*Flag)() const>
+static PyObject *CheckpointIndexer_flag(CheckpointIndexerObject *self,
+                                        PyObject *Py_UNUSED(ignored)) {
     return with_handle(self, [](auto &indexer) {
-        return PyBool_FromLong(indexer.need_rebuild() ? 1 : 0);
+        return PyBool_FromLong((indexer.*Flag)() ? 1 : 0);
     });
 }
 
-static PyObject *CheckpointIndexer_exists(CheckpointIndexerObject *self,
-                                          PyObject *Py_UNUSED(ignored)) {
-    return with_handle(self, [](auto &indexer) {
-        return PyBool_FromLong(indexer.exists() ? 1 : 0);
-    });
-}
-
-static PyObject *CheckpointIndexer_get_max_bytes(CheckpointIndexerObject *self,
-                                                 PyObject *Py_UNUSED(ignored)) {
+template <std::uint64_t (CheckpointIndexer::*Count)() const>
+static PyObject *CheckpointIndexer_count(CheckpointIndexerObject *self,
+                                         PyObject *Py_UNUSED(ignored)) {
     return with_handle(self, [](auto &indexer) {
         dftracer::utils::python::core::py_unwrap(indexer.load());
-        return PyLong_FromUnsignedLongLong(indexer.max_bytes());
-    });
-}
-
-static PyObject *CheckpointIndexer_get_num_lines(CheckpointIndexerObject *self,
-                                                 PyObject *Py_UNUSED(ignored)) {
-    return with_handle(self, [](auto &indexer) {
-        dftracer::utils::python::core::py_unwrap(indexer.load());
-        return PyLong_FromUnsignedLongLong(indexer.line_count());
+        return PyLong_FromUnsignedLongLong((indexer.*Count)());
     });
 }
 
@@ -388,16 +377,22 @@ static PyMethodDef CheckpointIndexer_methods[] = {
      "\n"
      "Start the same build on the Runtime and return at once. The handle's\n"
      "get() raises the error build() would.\n"},
-    {"need_rebuild", DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_need_rebuild),
+    {"need_rebuild",
+     DFTRACER_UTILS_PYCFUNCTION(
+         CheckpointIndexer_flag<&CheckpointIndexer::need_rebuild>),
      METH_NOARGS, "Check if a rebuild is needed."},
-    {"exists", DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_exists),
+    {"exists",
+     DFTRACER_UTILS_PYCFUNCTION(
+         CheckpointIndexer_flag<&CheckpointIndexer::exists>),
      METH_NOARGS, "Check if the .dftindex store exists."},
     {"get_max_bytes",
-     DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_get_max_bytes), METH_NOARGS,
-     "Get the maximum uncompressed bytes in the indexed file."},
+     DFTRACER_UTILS_PYCFUNCTION(
+         CheckpointIndexer_count<&CheckpointIndexer::max_bytes>),
+     METH_NOARGS, "Get the maximum uncompressed bytes in the indexed file."},
     {"get_num_lines",
-     DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_get_num_lines), METH_NOARGS,
-     "Get the total number of lines in the indexed file."},
+     DFTRACER_UTILS_PYCFUNCTION(
+         CheckpointIndexer_count<&CheckpointIndexer::line_count>),
+     METH_NOARGS, "Get the total number of lines in the indexed file."},
     {"close", DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_close), METH_NOARGS,
      "Release this Python wrapper's native indexer handle."},
     {"__enter__", DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_enter),

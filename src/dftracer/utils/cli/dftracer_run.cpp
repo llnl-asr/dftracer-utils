@@ -201,9 +201,9 @@ static dstd::Result<Plugins> build_plugins(const PluginArgs& plugin_args) {
                 return common::make_error<"plugin '{}' config error: {}">(
                     common::ErrorCode::InvalidArgument, block.path,
                     config.error().message());
-            builder.add(dstd::Path(block.path.str()), std::move(*config));
+            builder.add(dstd::Path(block.path), std::move(*config));
         } else {
-            builder.add(dstd::Path(block.path.str()));
+            builder.add(dstd::Path(block.path));
         }
     }
     return builder.build();
@@ -283,9 +283,10 @@ static coro::CoroTask<int> run_plugins(const RunArgParse* cli,
         "DFTracer Run", cli->runtime_args, cli->watchdog,
         [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
             if (!no_auto_index) {
-                auto fresh = co_await dftracer::utils::trace::index::build::
-                    ensure_indexes_fresh({}, files,
-                                         dstd::Path(index_dir.str()));
+                auto refreshing =
+                    dftracer::utils::trace::index::build::ensure_indexes_fresh(
+                        {}, files, dstd::Path(index_dir));
+                auto fresh = co_await refreshing;
                 if (!fresh) co_return fresh.error();
             }
             View view = View::from_files(view_files);

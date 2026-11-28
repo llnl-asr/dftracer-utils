@@ -198,6 +198,17 @@ void write_text(dstd::PathView path, dstd::StringView text) {
     REQUIRE(dstd::fs::write_file(path, text));
 }
 
+// The table at `path`, written as `text` and read back with the codec.
+auto read_written_result(dstd::PathView path, dstd::StringView text) {
+    write_text(path, text);
+    return read_table(path.str());
+}
+
+// The same, the read-back having to succeed.
+auto read_written(dstd::PathView path, dstd::StringView text) {
+    return dftu_utils_test::ok(read_written_result(path, text));
+}
+
 auto write_list_table(dstd::PathView path, dstd::StringView name, Series list,
                       int header_rows) {
     DataFrame frame;
@@ -211,6 +222,40 @@ auto write_list_table(dstd::PathView path, dstd::StringView name, Series list,
     options.compress = false;
     return write_table(frame, dstd::Path(path),
                        header_json(header_rows, fields), options);
+}
+
+// The cells the one List column `field` of the table at `path` reads back as,
+// the table written with `list` in it as `rows` rows.
+dstd::Vector<dstd::String> list_cells(dstd::PathView path,
+                                      dstd::StringView field, Series list,
+                                      int rows) {
+    dftu_utils_test::ok(write_list_table(path, field, std::move(list), rows));
+    auto t = dftu_utils_test::ok(read_table(path.str()));
+    const Series& back = t.frame.columns[0];
+    dstd::Vector<dstd::String> cells;
+    for (std::int64_t i = 0; i < back.length(); ++i)
+        cells.emplace_back(back.string_at(i));
+    return cells;
+}
+
+// `sample_frame()` written plain as `<env>/<name>`, with the bytes it wrote and
+// the table they read back as.
+struct PlainSample {
+    Sample sample;
+    dstd::Path path;
+    dstd::String text;
+    trace::table::Table table;
+};
+
+PlainSample write_plain_sample(TestEnvironment& env, dstd::StringView name) {
+    PlainSample out;
+    out.sample = sample_frame();
+    out.path = env.dir() / name;
+    REQUIRE(write_table(out.sample.frame, out.path.str(), out.sample.header,
+                        plain_options()));
+    out.text = read_text(out.path);
+    out.table = dftu_utils_test::ok(read_table(out.path.str()));
+    return out;
 }
 
 void write_gzip_members(dstd::PathView path, dstd::StringView text,
@@ -339,11 +384,8 @@ TEST_SUITE("trace::table codec") {
 
     TEST_CASE("the file lines are DFTracer records with integer ph") {
         TestEnvironment env(0);
-        auto sample = sample_frame();
-        const dstd::Path path = env.dir() / "l.pfw";
-        REQUIRE(write_table(sample.frame, path.str(), sample.header,
-                            plain_options()));
-        const dstd::String text = read_text(path);
+        const PlainSample s = write_plain_sample(env, "l.pfw");
+        const dstd::String& text = s.text;
         json::Document doc;
         std::size_t line_no = 0;
         std::size_t at = 0;
@@ -385,12 +427,10 @@ TEST_SUITE("trace::table codec") {
 
     TEST_CASE("single member, many members and members cut mid line agree") {
         TestEnvironment env(0);
-        auto sample = sample_frame();
-        const dstd::Path plain = env.dir() / "p.pfw";
-        REQUIRE(write_table(sample.frame, plain.str(), sample.header,
-                            plain_options()));
-        const dstd::String text = read_text(plain);
-        auto want = dftu_utils_test::ok(read_table(plain.str()));
+        const PlainSample s = write_plain_sample(env, "p.pfw");
+        const dstd::Path plain = s.path;
+        const dstd::String& text = s.text;
+        const auto& want = s.table;
         for (const std::size_t member : {text.size(), std::size_t{200},
                                          std::size_t{97}, std::size_t{16}}) {
             const dstd::Path path = env.dir() / "m.pfw.gz";
@@ -405,12 +445,9 @@ TEST_SUITE("trace::table codec") {
 
     TEST_CASE("a gzip header mark inside a member sends the file in order") {
         TestEnvironment env(0);
-        auto sample = sample_frame();
-        const dstd::Path plain = env.dir() / "p.pfw";
-        REQUIRE(write_table(sample.frame, plain.str(), sample.header,
-                            plain_options()));
-        const dstd::String text = read_text(plain);
-        auto want = dftu_utils_test::ok(read_table(plain.str()));
+        const PlainSample s = write_plain_sample(env, "p.pfw");
+        const dstd::String& text = s.text;
+        const auto& want = s.table;
         const dstd::String one = table_helpers::gzip_members(text, text.size());
         // An extra field holding a whole gzip header puts a false member start
         // in the file.
@@ -420,20 +457,15 @@ TEST_SUITE("trace::table codec") {
         forged.append("\x0a\x00\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03", 12);
         forged.append(one.data() + 10, one.size() - 10);
         const dstd::Path path = env.dir() / "forged.pfw.gz";
-        write_text(path.str(), forged);
-        auto got = dftu_utils_test::ok(read_table(path.str()));
+        auto got = read_written(path, forged);
         CHECK(got.inflated_in_order);
         CHECK(same_frame(want.frame, got.frame));
     }
 
     TEST_CASE("corrupt gzip data is refused") {
         TestEnvironment env(0);
-        auto sample = sample_frame();
-        const dstd::Path plain = env.dir() / "p.pfw";
-        REQUIRE(write_table(sample.frame, plain.str(), sample.header,
-                            plain_options()));
-        const dstd::String good =
-            table_helpers::gzip_members(read_text(plain), 1 << 20);
+        const PlainSample s = write_plain_sample(env, "p.pfw");
+        const dstd::String good = table_helpers::gzip_members(s.text, 1 << 20);
         const dstd::Path path = env.dir() / "bad.pfw.gz";
 
         dstd::String crc = good;
@@ -443,8 +475,7 @@ TEST_SUITE("trace::table codec") {
         REQUIRE_FALSE(bad_crc.has_value());
         CHECK(code_of(bad_crc.error()) == common::ErrorCode::Compression);
 
-        write_text(path.str(), good + "trailing garbage");
-        auto trailing = read_table(path.str());
+        auto trailing = read_written_result(path, good + "trailing garbage");
         REQUIRE_FALSE(trailing.has_value());
         CHECK(code_of(trailing.error()) == common::ErrorCode::Compression);
 
@@ -462,8 +493,7 @@ TEST_SUITE("trace::table codec") {
             table_helpers::gzip_members(read_text(plain), 1 << 20);
         for (std::size_t i = 1; i <= 4; ++i) forged[forged.size() - i] = '\xff';
         const dstd::Path path = env.dir() / "isize.pfw.gz";
-        write_text(path.str(), forged);
-        auto r = read_table(path.str());
+        auto r = read_written_result(path, forged);
         REQUIRE_FALSE(r.has_value());
         CHECK(code_of(r.error()) == common::ErrorCode::Compression);
     }
@@ -481,8 +511,7 @@ TEST_SUITE("trace::table codec") {
             crlf += c;
         }
         const dstd::Path path = env.dir() / "crlf.pfw";
-        write_text(path.str(), crlf);
-        auto got = dftu_utils_test::ok(read_table(path.str()));
+        auto got = read_written(path, crlf);
         auto want = dftu_utils_test::ok(read_table(plain.str()));
         CHECK(same_frame(want.frame, got.frame));
     }
@@ -523,15 +552,13 @@ TEST_SUITE("trace::table codec") {
                                    "{\"args\":{\"x\":\"NaN\"}}\n");
         CHECK_FALSE(read_table(path.str()).has_value());
         const dstd::String strs[] = {field_json("x", "string")};
-        write_text(path.str(), header_line(header_json(1, strs)) +
-                                   "{\"args\":{\"x\":\"NaN\"}}\n");
-        auto s = dftu_utils_test::ok(read_table(path.str()));
+        auto s = read_written(path, header_line(header_json(1, strs)) +
+                                        "{\"args\":{\"x\":\"NaN\"}}\n");
         CHECK(s.frame.columns[0].null_count() == 0);
         CHECK(s.frame.columns[0].string_at(0) == "NaN");
         const dstd::String floats[] = {field_json("x", "Float64")};
-        write_text(path.str(), header_line(header_json(1, floats)) +
-                                   "{\"args\":{\"x\":\"NaN\"}}\n");
-        auto f = dftu_utils_test::ok(read_table(path.str()));
+        auto f = read_written(path, header_line(header_json(1, floats)) +
+                                        "{\"args\":{\"x\":\"NaN\"}}\n");
         CHECK(f.frame.columns[0].null_count() == 0);
         CHECK(std::isnan(f.frame.columns[0].values<double>()[0]));
     }
@@ -586,8 +613,7 @@ TEST_SUITE("trace::table codec") {
         text += "{\"ph\": 3, \"args\": {\"x\": 1, \"y\": null}}\n";
         text += "{\"args\":{\"y\":\"-Infinity\",\"x\":-2}}";
         const dstd::Path path = env.dir() / "tol.pfw";
-        write_text(path.str(), text);
-        auto t = dftu_utils_test::ok(read_table(path.str()));
+        auto t = read_written(path, text);
         CHECK(t.frame.num_rows() == 2);
         CHECK(t.frame.columns[0].values<std::int64_t>()[1] == -2);
         CHECK(t.frame.columns[1].is_null(0));
@@ -606,8 +632,7 @@ TEST_SUITE("trace::table codec") {
         text += "{\"args\":{\"cs\":\"b\",\"ci\":3,\"cf\":2.5}}\n";
         text += "{\"args\":{\"cs\":null,\"ci\":4,\"cf\":null}}\n";
         const dstd::Path path = env.dir() / "cat.pfw";
-        write_text(path.str(), text);
-        auto t = dftu_utils_test::ok(read_table(path.str()));
+        auto t = read_written(path, text);
         CHECK(t.frame.columns[0].type() == TypeId::String);
         CHECK(t.frame.columns[0].string_at(0) == "b");
         CHECK(t.frame.columns[0].is_null(1));
@@ -678,8 +703,7 @@ TEST_SUITE("trace::table codec") {
         for (const Case& c : cases) {
             CAPTURE(dstd::StringView(c.name));
             const dstd::Path path = env.dir() / "bad.pfw";
-            write_text(path.str(), c.text);
-            auto r = read_table(path.str());
+            auto r = read_written_result(path, c.text);
             REQUIRE_FALSE(r.has_value());
             CHECK(code_of(r.error()) == c.code);
             CHECK_FALSE(r.error().message().empty());
@@ -710,8 +734,7 @@ TEST_SUITE("trace::table codec") {
                                   "{\"args\":{\"x\":1}}\n\n  \n"
                                   "{\"args\":{\"x\":2}}\n\n";
         const dstd::Path path = env.dir() / "blank.pfw";
-        write_text(path.str(), text);
-        auto t = dftu_utils_test::ok(read_table(path.str()));
+        auto t = read_written(path, text);
         CHECK(t.frame.num_rows() == 2);
         CHECK(t.frame.columns[0].values<std::int64_t>()[1] == 2);
     }
@@ -730,8 +753,7 @@ TEST_SUITE("trace::table codec") {
         CHECK_FALSE(read_table(path.str()).has_value());
         text = header_line(header_json(1, uns)) +
                "{\"args\":{\"x\":18446744073709551615}}\n";
-        write_text(path.str(), text);
-        auto ok_read = dftu_utils_test::ok(read_table(path.str()));
+        auto ok_read = read_written(path, text);
         CHECK(ok_read.frame.columns[0].values<std::uint64_t>()[0] == U64_MAX);
     }
 
@@ -744,13 +766,9 @@ TEST_SUITE("trace::table codec") {
         const std::int32_t offsets[] = {0, 2, 2, 4};
         Series list = Series::list(offsets, std::move(child));
         const dstd::Path path = env.dir() / "list.pfw";
-        dftu_utils_test::ok(
-            write_list_table(path.str(), "tags", std::move(list), 3));
-        auto t = dftu_utils_test::ok(read_table(path.str()));
-        const Series& back = t.frame.columns[0];
-        CHECK(back.string_at(0) == "[\"a\",\"b\"]");
-        CHECK(back.string_at(1) == "[]");
-        CHECK(back.string_at(2) == "[null,\"c\"]");
+        CHECK(
+            list_cells(path, "tags", std::move(list), 3) ==
+            dstd::Vector<dstd::String>{"[\"a\",\"b\"]", "[]", "[null,\"c\"]"});
     }
 
     TEST_CASE("a List column with a NaN element is refused, not aborted") {
@@ -774,12 +792,8 @@ TEST_SUITE("trace::table codec") {
         const std::int32_t offsets[] = {0, 2, 3};
         Series list = Series::list(offsets, std::move(child));
         const dstd::Path path = env.dir() / "dict_list.pfw";
-        dftu_utils_test::ok(
-            write_list_table(path.str(), "tags", std::move(list), 2));
-        auto t = dftu_utils_test::ok(read_table(path.str()));
-        const Series& back = t.frame.columns[0];
-        CHECK(back.string_at(0) == "[\"x\",\"y\"]");
-        CHECK(back.string_at(1) == "[\"x\"]");
+        CHECK(list_cells(path, "tags", std::move(list), 2) ==
+              dstd::Vector<dstd::String>{"[\"x\",\"y\"]", "[\"x\"]"});
     }
 
     TEST_CASE("the writer checks the header against the frame") {
@@ -986,10 +1000,10 @@ TEST_SUITE("trace::table codec") {
         const dstd::String fields[] = {
             field_json("v", "object", "\"elem\":\"list\"")};
         const dstd::Path path = env.dir() / "old.pfw";
-        write_text(path.str(), header_line(header_json(2, fields, "\"1.0\"")) +
+        auto t =
+            read_written(path, header_line(header_json(2, fields, "\"1.0\"")) +
                                    "{\"args\":{\"v\":[1,2]}}\n"
                                    "{\"args\":{\"v\":null}}\n");
-        auto t = dftu_utils_test::ok(read_table(path.str()));
         REQUIRE(t.frame.columns[0].type() == TypeId::String);
         CHECK(t.frame.columns[0].string_at(0) == "[1,2]");
         CHECK(t.frame.columns[0].is_null(1));
@@ -1045,8 +1059,7 @@ TEST_SUITE("trace::table codec") {
             text += "{\"args\":{\"v\":[]}}\n{\"args\":{\"v\":";
             text += c.cell;
             text += "}}\n";
-            write_text(path.str(), text);
-            auto r = read_table(path.str());
+            auto r = read_written_result(path, text);
             REQUIRE_FALSE(r.has_value());
             CHECK(code_of(r.error()) == common::ErrorCode::Parse);
             const dstd::StringView why(r.error().c_str());
@@ -1069,10 +1082,9 @@ TEST_SUITE("trace::table codec") {
             const dstd::String fields[] = {field_json(
                 "v", "object",
                 dstd::fmt<"\"elem\":\"list\",\"elem_dtype\":{}">(value))};
-            write_text(path.str(),
-                       header_line(header_json(1, fields, "\"1.0\"")) +
-                           "{\"args\":{\"v\":[1]}}\n");
-            auto r = read_table(path.str());
+            auto r = read_written_result(
+                path, header_line(header_json(1, fields, "\"1.0\"")) +
+                          "{\"args\":{\"v\":[1]}}\n");
             REQUIRE_FALSE(r.has_value());
             CHECK(code_of(r.error()) == common::ErrorCode::Parse);
             CHECK(dstd::StringView(r.error().c_str()).find("elem_dtype") !=

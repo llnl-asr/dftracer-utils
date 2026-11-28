@@ -185,14 +185,9 @@ ReplayRun replay_multi(dstd::CStringView binary, dstd::StringView tag,
 
 TEST_SUITE("DFTracerReplay") {
     TEST_CASE("binary exists") {
-        auto binary = find_replay_binary();
-        if (binary.empty()) {
-            MESSAGE(
-                "dftracer_replay binary not found, skipping. "
-                "Set DFTRACER_UTILS_REPLAY_PATH env to specify location.");
-            return;
-        }
-        CHECK(!binary.empty());
+        dftu_utils_test::check_binary_exists(find_replay_binary(),
+                                             "dftracer_replay",
+                                             "DFTRACER_UTILS_REPLAY_PATH");
     }
 
     TEST_CASE("help flag") {

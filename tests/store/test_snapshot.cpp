@@ -121,6 +121,22 @@ dstd::UniquePtr<engine::Writer> make_writer(
     return make_writer(dir, small_extents());
 }
 
+// `snapshot` reports `scope` as a ready copy of `generation` at `params_hash`,
+// holding exactly one source of the three numbers given.
+template <class Snapshot>
+void check_ready_copy(const Snapshot& snapshot, const NamespaceSpec& spec,
+                      const ScopeKey& scope, std::uint64_t generation,
+                      std::uint64_t params_hash, const SourceStat& source) {
+    const CopyInfo info = snapshot.copy_info(spec, scope);
+    CHECK(info.state == ScopeState::Ready);
+    CHECK(info.generation == generation);
+    CHECK(info.params_hash == params_hash);
+    REQUIRE(info.sources.size() == 1);
+    CHECK(info.sources[0].mtime == source.mtime);
+    CHECK(info.sources[0].size == source.size);
+    CHECK(info.sources[0].hash == source.hash);
+}
+
 dstd::Vector<store::engine::IndexedExtentRef> extent_refs_of(
     const engine::DataFileReader& reader) {
     auto refs = reader.all_extent_refs();
@@ -217,29 +233,6 @@ std::uint64_t header_writer_random(dstd::PathView path) {
     auto reader = engine::DataFileReader::open(dstd::Path(path));
     REQUIRE(reader.has_value());
     return reader->index().writer_random;
-}
-
-template <typename ItemsOf>
-dstd::Vector<std::uint64_t> sorted_generations(dstd::PathView path,
-                                               ItemsOf items_of) {
-    auto reader = engine::DataFileReader::open(dstd::Path(path.str()));
-    REQUIRE(reader.has_value());
-    dstd::Vector<std::uint64_t> out;
-    for (const auto& item : items_of(reader->index())) {
-        out.push_back(item.generation);
-    }
-    std::sort(out.begin(), out.end());
-    return out;
-}
-
-dstd::Vector<std::uint64_t> copy_generations(dstd::PathView path) {
-    return sorted_generations(
-        path, [](const auto& index) -> const auto& { return index.copies; });
-}
-
-dstd::Vector<std::uint64_t> drop_generations(dstd::PathView path) {
-    return sorted_generations(
-        path, [](const auto& index) -> const auto& { return index.drops; });
 }
 
 std::uint64_t only_copy_generation(dstd::PathView path) {
@@ -350,6 +343,44 @@ dstd::String write_one_put(const dftu_utils_test::ScopedTestDir& dir,
     return dstd::String(writer->path());
 }
 
+template <class Snapshot>
+void check_rows(
+    const Snapshot& snapshot, const NamespaceSpec& spec, const ScopeKey& scope,
+    std::initializer_list<dstd::Pair<dstd::StringView, dstd::StringView>>
+        expected) {
+    const auto actual = scan_all(snapshot, spec, scope);
+    REQUIRE(actual.size() == expected.size());
+    std::size_t index = 0;
+    for (const auto& entry : expected) {
+        CHECK(actual[index].first == entry.first);
+        CHECK(actual[index].second == entry.second);
+        ++index;
+    }
+}
+
+// A store of `dir` whose copy of `scope` failed with `params_hash`.
+void write_failed_copy(const dftu_utils_test::ScopedTestDir& dir,
+                       const NamespaceSpec& spec, const ScopeKey& scope,
+                       std::uint64_t params_hash) {
+    auto writer = make_writer(dir);
+    auto id = add_ns(*writer, spec);
+    REQUIRE(writer->fail(*id, scope, params_hash).has_value());
+    close_ok(*writer);
+}
+
+// `count` commits, each a batch of one numbered key and value of `scope`.
+void commit_numbered(engine::Writer& writer, engine::NamespaceId ns,
+                     const ScopeKey& scope, int count, dstd::StringView keys,
+                     dstd::StringView values) {
+    for (int batch = 1; batch <= count; ++batch) {
+        Batch entries = writer.batch(ns, scope, 0);
+        const dstd::String key = dstd::fmt<"{}-{}">(keys, batch);
+        const dstd::String value = dstd::fmt<"{}-{}">(values, batch);
+        put_text(entries, key, value);
+        commit_ok(writer, std::move(entries));
+    }
+}
+
 void write_copy(
     const dftu_utils_test::ScopedTestDir& dir, const NamespaceSpec& spec,
     const ScopeKey& scope,
@@ -438,6 +469,16 @@ class PagedExtent {
     dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> stored_;
     dstd::Expected<store::engine::ExtentPages, dstd::Error> pages_;
 };
+
+// The pages of the only extent of a store of `count` keys, all `value`.
+PagedExtent write_granules(const dftu_utils_test::ScopedTestDir& dir,
+                           const NamespaceSpec& spec, const ScopeKey& scope,
+                           std::size_t count, dstd::StringView value) {
+    const dstd::Path path = write_granule_file(dir, spec, scope, count, value);
+    PagedExtent pages(path, 1);
+    REQUIRE(pages->size() > 4);
+    return pages;
+}
 
 void commit_tagged(engine::Writer& writer, engine::NamespaceId id,
                    const ScopeKey& scope, dstd::StringView tag, int count) {
@@ -604,9 +645,8 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("put entries round trip through get and both scans") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_round_trip");
-        const ScopeKey scope = file_scope("/traces/a.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_round_trip", "/traces/a.pfw");
 
         auto writer = make_writer(dir);
         auto id = add_ns(*writer, spec);
@@ -655,9 +695,8 @@ TEST_SUITE("index store snapshot") {
 
     TEST_CASE(
         "a namespace trains two page dictionaries and reads through them") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_page_dict");
-        const ScopeKey scope = file_scope("/traces/dict.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.dict");
+        auto [dir, scope, spec] = snapshot_case(
+            "snapshot_page_dict", "/traces/dict.pfw", "dftu.test.dict");
         // The first dictionary trains on the first 1 MiB, the second on every
         // eighth page of the 8 MiB after it, and a seal waits for a training
         // after 2 MiB more. 20000 values of 1 KiB hold both; 24000 leave room.
@@ -788,9 +827,9 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a building copy stays hidden until it is published") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_building_copy");
-        const ScopeKey scope = file_scope("/traces/building.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.building");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_building_copy", "/traces/building.pfw",
+                          "dftu.test.building");
         const auto get =
             [&](const engine::Snapshot& snapshot,
                 dstd::StringView key) -> dstd::Optional<dstd::String> {
@@ -862,9 +901,9 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a building copy never published stays hidden after close") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_building_unpublished");
-        const ScopeKey scope = file_scope("/traces/unpublished.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.building");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_building_unpublished",
+                          "/traces/unpublished.pfw", "dftu.test.building");
 
         auto writer = make_writer(dir);
         auto id = add_ns(*writer, spec);
@@ -882,9 +921,8 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("the last put wins inside a batch and a later batch wins") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_last_wins");
-        const ScopeKey scope = file_scope("/traces/b.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_last_wins", "/traces/b.pfw");
 
         auto writer = make_writer(dir);
         auto id = add_ns(*writer, spec);
@@ -1117,9 +1155,8 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a big value that does not compress round trips") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_big_raw");
-        const ScopeKey scope = file_scope("/traces/big_raw.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_big_raw", "/traces/big_raw.pfw");
 
         dstd::String big(2 * 1024 * 1024, '\0');
         std::uint64_t state = dstd::hash::GOLDEN_RATIO;
@@ -1143,10 +1180,9 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a big value round trips and its crc is checked on read") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_big");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_big", "/traces/big.pfw");
         dftu_utils_test::ScopedTestDir corrupt_dir("snapshot_big_corrupt");
-        const ScopeKey scope = file_scope("/traces/big.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
 
         dstd::String big(3 * 1024 * 1024, 'x');
         for (std::size_t i = 0; i < big.size(); i += 4096) {
@@ -1241,9 +1277,8 @@ TEST_SUITE("index store snapshot") {
 
     TEST_CASE(
         "a batch larger than an extent is one segment in a run of its own") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_split");
-        const ScopeKey scope = file_scope("/traces/many.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_split", "/traces/many.pfw");
         constexpr int COUNT = 5000;
 
         auto writer = make_writer(dir);
@@ -1279,13 +1314,12 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("the newest generation wins, then the writer id, then the name") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_generation");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_generation", "/traces/g.pfw");
         dftu_utils_test::ScopedTestDir left("snapshot_generation_left");
         dftu_utils_test::ScopedTestDir right("snapshot_generation_right");
         dftu_utils_test::ScopedTestDir by_writer("snapshot_generation_writer");
         dftu_utils_test::ScopedTestDir by_name("snapshot_generation_name");
-        const ScopeKey scope = file_scope("/traces/g.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
         const dstd::String key = "shared";
 
         {
@@ -1342,9 +1376,8 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a whole drop hides the scope and a later copy is visible") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_drop_whole");
-        const ScopeKey scope = file_scope("/traces/d.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_drop_whole", "/traces/d.pfw");
 
         write_copy(dir, spec, scope, {{"key-a", "a"}, {"key-b", "b"}});
 
@@ -1376,9 +1409,8 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a range drop hides exactly the keys it names") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_drop_range");
-        const ScopeKey scope = file_scope("/traces/r.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_drop_range", "/traces/r.pfw");
 
         {
             auto writer = make_writer(dir);
@@ -1410,18 +1442,13 @@ TEST_SUITE("index store snapshot") {
         for (const dstd::String key : {"key-a", "key-d"}) {
             check_text(*snapshot, spec, scope, key, dstd::fmt<"v-{}">(key));
         }
-        const auto rows = scan_all(*snapshot, spec, scope);
-        REQUIRE(rows.size() == 2);
-        CHECK(rows[0].first == "key-a");
-        CHECK(rows[0].second == "v-key-a");
-        CHECK(rows[1].first == "key-d");
-        CHECK(rows[1].second == "v-key-d");
+        check_rows(*snapshot, spec, scope,
+                   {{"key-a", "v-key-a"}, {"key-d", "v-key-d"}});
     }
 
     TEST_CASE("an erase hides the earlier keys of a copy in its range") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_erase_range");
-        const ScopeKey scope = file_scope("/traces/e.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_erase_range", "/traces/e.pfw");
 
         dstd::Vector<SourceStat> sources;
         sources.push_back(SourceStat{11, 22, 33});
@@ -1442,7 +1469,7 @@ TEST_SUITE("index store snapshot") {
         commit_ok(*writer, std::move(second));
         close_ok(*writer);
 
-        const auto check_rows = [&](engine::Snapshot& snapshot) {
+        const auto check_snapshot_rows = [&](engine::Snapshot& snapshot) {
             const CopyInfo info = snapshot.copy_info(spec, scope);
             CHECK(info.state == ScopeState::Ready);
             CHECK(info.generation == 1);
@@ -1496,19 +1523,18 @@ TEST_SUITE("index store snapshot") {
         };
 
         auto snapshot = open_snapshot(dir.path());
-        check_rows(*snapshot);
+        check_snapshot_rows(*snapshot);
 
         dftu_utils_test::ScopedTestDir chain_dir("snapshot_erase_range_chain");
         write_file(chain_dir.file("data.dfs"),
                    without_footer(read_file(only_data_file(dir.path()))));
         auto chain = open_snapshot(chain_dir.path());
-        check_rows(*chain);
+        check_snapshot_rows(*chain);
     }
 
     TEST_CASE("an erase with an empty end hides to the last key") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_erase_open_end");
-        const ScopeKey scope = file_scope("/traces/o.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_erase_open_end", "/traces/o.pfw");
 
         auto writer = make_writer(dir);
         auto id = add_ns(*writer, spec);
@@ -1555,18 +1581,13 @@ TEST_SUITE("index store snapshot") {
         check_text(*snapshot, spec, scope, "key-x", "x2");
         check_text(*snapshot, spec, scope, "key-z", "z1z2");
 
-        const auto rows = scan_all(*snapshot, spec, scope);
-        REQUIRE(rows.size() == 2);
-        CHECK(rows[0].first == "key-x");
-        CHECK(rows[0].second == "x2");
-        CHECK(rows[1].first == "key-z");
-        CHECK(rows[1].second == "z1z2");
+        check_rows(*snapshot, spec, scope,
+                   {{"key-x", "x2"}, {"key-z", "z1z2"}});
     }
 
     TEST_CASE("an erase with no current copy of the scope does nothing") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_erase_absent");
-        const ScopeKey scope = file_scope("/traces/n.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_erase_absent", "/traces/n.pfw");
 
         write_copy(dir, spec, scope, {{"key-a", "a"}, {"key-b", "b"}});
 
@@ -1590,9 +1611,8 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("an erase is visible only once its commit record is") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_erase_crash");
-        const ScopeKey scope = file_scope("/traces/cr.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_erase_crash", "/traces/cr.pfw");
 
         auto writer = make_writer(dir);
         auto id = add_ns(*writer, spec);
@@ -1626,14 +1646,10 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a failed copy reads as Failed and returns nothing") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_failed");
-        const ScopeKey scope = file_scope("/traces/x.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_failed", "/traces/x.pfw");
 
-        auto writer = make_writer(dir);
-        auto id = add_ns(*writer, spec);
-        REQUIRE(writer->fail(*id, scope, 17).has_value());
-        close_ok(*writer);
+        write_failed_copy(dir, spec, scope, 17);
 
         auto snapshot = open_snapshot(dir.path());
         CHECK(snapshot->state(spec, scope) == ScopeState::Failed);
@@ -1717,9 +1733,8 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a rebuild with new sources replaces the copy") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_copy_sources_rebuilt");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
-        const ScopeKey scope = file_scope("/traces/a.pfw");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_copy_sources_rebuilt", "/traces/a.pfw");
 
         dstd::Vector<SourceStat> old_sources;
         old_sources.push_back(SourceStat{1, 2, 3});
@@ -1738,14 +1753,7 @@ TEST_SUITE("index store snapshot") {
         write(std::move(new_sources));
 
         auto snapshot = open_snapshot(dir.path());
-        const CopyInfo info = snapshot->copy_info(spec, scope);
-        CHECK(info.state == ScopeState::Ready);
-        CHECK(info.generation == 2);
-        CHECK(info.params_hash == 5);
-        REQUIRE(info.sources.size() == 1);
-        CHECK(info.sources[0].mtime == 7);
-        CHECK(info.sources[0].size == 8);
-        CHECK(info.sources[0].hash == 9);
+        check_ready_copy(*snapshot, spec, scope, 2, 5, SourceStat{7, 8, 9});
     }
 
     TEST_CASE(
@@ -1849,9 +1857,8 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a batch whose sources differ from its copy fails") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_copy_sources_differ");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
-        const ScopeKey scope = file_scope("/traces/a.pfw");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_copy_sources_differ", "/traces/a.pfw");
 
         dstd::Vector<SourceStat> kept_sources;
         kept_sources.push_back(SourceStat{1, 2, 3});
@@ -1878,27 +1885,16 @@ TEST_SUITE("index store snapshot") {
         close_ok(*writer);
 
         auto snapshot = open_snapshot(dir.path());
-        const CopyInfo info = snapshot->copy_info(spec, scope);
-        CHECK(info.state == ScopeState::Ready);
-        CHECK(info.generation == 1);
-        CHECK(info.params_hash == 9);
-        REQUIRE(info.sources.size() == 1);
-        CHECK(info.sources[0].mtime == 1);
-        CHECK(info.sources[0].size == 2);
-        CHECK(info.sources[0].hash == 3);
+        check_ready_copy(*snapshot, spec, scope, 1, 9, SourceStat{1, 2, 3});
         check_text(*snapshot, spec, scope, "key-d", "d");
         check_missing(*snapshot, spec, scope, "key-b");
     }
 
     TEST_CASE("a failed copy reads as Failed through copy_info") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_copy_failed_info");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
-        const ScopeKey scope = file_scope("/traces/x.pfw");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_copy_failed_info", "/traces/x.pfw");
 
-        auto writer = make_writer(dir);
-        auto id = add_ns(*writer, spec);
-        REQUIRE(writer->fail(*id, scope, 17).has_value());
-        close_ok(*writer);
+        write_failed_copy(dir, spec, scope, 17);
 
         auto snapshot = open_snapshot(dir.path());
         const CopyInfo info = snapshot->copy_info(spec, scope);
@@ -1917,24 +1913,12 @@ TEST_SUITE("index store snapshot") {
 
         auto writer = make_writer(dir);
         auto id = add_ns(*writer, spec);
-        for (int batch = 1; batch <= 3; ++batch) {
-            Batch entries = writer->batch(*id, broken, 0);
-            const dstd::String key = dstd::fmt<"broken-{}">(batch);
-            const dstd::String value = dstd::fmt<"broken-value-{}">(batch);
-            entries.put(view_of(key), view_of(value));
-            commit_ok(*writer, std::move(entries));
-        }
+        commit_numbered(*writer, *id, broken, 3, "broken", "broken-value");
         // One extent mixes the segments of every scope of a namespace, so the
         // broken scope is sealed into an extent of its own here, and the sound
         // scope writes into the next one.
         flush_ok(*writer);
-        for (int batch = 1; batch <= 2; ++batch) {
-            Batch entries = writer->batch(*id, sound, 0);
-            const dstd::String key = dstd::fmt<"sound-{}">(batch);
-            const dstd::String value = dstd::fmt<"sound-value-{}">(batch);
-            entries.put(view_of(key), view_of(value));
-            commit_ok(*writer, std::move(entries));
-        }
+        commit_numbered(*writer, *id, sound, 2, "sound", "sound-value");
         close_ok(*writer);
 
         auto reader = engine::DataFileReader::open(dstd::Path(writer->path()));
@@ -1968,10 +1952,9 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a copy taken before close shows exactly the commits it holds") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_crash");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_crash", "/traces/c.pfw");
         dftu_utils_test::ScopedTestDir copy_dir("snapshot_crash_copy");
-        const ScopeKey scope = file_scope("/traces/c.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
 
         auto writer = make_writer(dir);
         auto id = add_ns(*writer, spec);
@@ -2009,15 +1992,9 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a file shorter than its header holds nothing and is no skip") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_newborn");
-        const ScopeKey scope = file_scope("/traces/n.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
-        auto writer = make_writer(dir);
-        auto id = add_ns(*writer, spec);
-        Batch batch = writer->batch(*id, scope, 0);
-        put_text(batch, "key-a", "a");
-        commit_ok(*writer, std::move(batch));
-        close_ok(*writer);
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_newborn", "/traces/n.pfw");
+        write_copy(dir, spec, scope, {{"key-a", "a"}});
 
         write_file(dir.file("w-newborn-empty.dfs"), {});
         write_file(dir.file("w-newborn-part.dfs"),
@@ -2031,19 +2008,12 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a file of another format version is skipped and listed") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_unsupported");
-        const ScopeKey scope = file_scope("/traces/u.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_unsupported", "/traces/u.pfw");
 
-        auto writer = make_writer(dir);
-        auto id = add_ns(*writer, spec);
-        Batch batch = writer->batch(*id, scope, 0);
-        put_text(batch, "key-a", "a");
-        commit_ok(*writer, std::move(batch));
-        close_ok(*writer);
-
-        dstd::Vector<std::uint8_t> bytes =
-            read_file(dstd::String(writer->path()));
+        const dstd::String writer_path =
+            write_one_put(dir, spec, scope, "key-a", "a");
+        dstd::Vector<std::uint8_t> bytes = read_file(writer_path);
         dstd::Vector<std::uint8_t> header_two = bytes;
         dstd::write_u32_le(header_two.data() + 8, 2);
         rewrite_header_crc(header_two);
@@ -2177,10 +2147,7 @@ TEST_SUITE("index store snapshot") {
             CHECK(snapshot->state(spec, scope) == ScopeState::Ready);
             check_missing(*snapshot, spec, scope, "key-one");
             check_text(*snapshot, spec, scope, "key-two", "two");
-            const auto rows = scan_all(*snapshot, spec, scope);
-            REQUIRE(rows.size() == 1);
-            CHECK(rows[0].first == "key-two");
-            CHECK(rows[0].second == "two");
+            check_rows(*snapshot, spec, scope, {{"key-two", "two"}});
             check_generation(*snapshot, "dftu.test.put", scope, 3);
         }
 
@@ -2285,37 +2252,22 @@ TEST_SUITE("index store snapshot") {
                                          dstd::ByteView{});
             expect_one(cursor, "a1a2");
         }
-        {
-            dstd::Vector<ScopeKey> order;
-            order.push_back(first);
-            order.push_back(second);
-            auto cursor =
-                snapshot->scan(last, order, dstd::ByteView{}, dstd::ByteView{});
-            expect_one(cursor, "b2");
-        }
-        {
-            dstd::Vector<ScopeKey> order;
-            order.push_back(first);
-            order.push_back(second);
-            auto cursor = snapshot->scan(concat, order, dstd::ByteView{},
+        const dstd::Vector<ScopeKey> forward{first, second};
+        const dstd::Vector<ScopeKey> backward{second, first};
+        // The same two orders read under each namespace, in one table.
+        const struct {
+            const NamespaceSpec* ns;
+            const dstd::Vector<ScopeKey>* order;
+            const char* expected;
+        } ordered[] = {{&last, &forward, "b2"},
+                       {&concat, &forward, "a1a2b1b2"},
+                       {&last, &backward, "a2"},
+                       {&concat, &backward, "b1b2a1a2"}};
+        for (const auto& row : ordered) {
+            CAPTURE(row.expected);
+            auto cursor = snapshot->scan(*row.ns, *row.order, dstd::ByteView{},
                                          dstd::ByteView{});
-            expect_one(cursor, "a1a2b1b2");
-        }
-        {
-            dstd::Vector<ScopeKey> order;
-            order.push_back(second);
-            order.push_back(first);
-            auto cursor =
-                snapshot->scan(last, order, dstd::ByteView{}, dstd::ByteView{});
-            expect_one(cursor, "a2");
-        }
-        {
-            dstd::Vector<ScopeKey> order;
-            order.push_back(second);
-            order.push_back(first);
-            auto cursor = snapshot->scan(concat, order, dstd::ByteView{},
-                                         dstd::ByteView{});
-            expect_one(cursor, "b1b2a1a2");
+            expect_one(cursor, row.expected);
         }
         {
             auto cursor =
@@ -2609,9 +2561,8 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a batch that fills an extent exactly stays in one segment") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_extent_exact");
-        const ScopeKey scope = file_scope("/traces/exact.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_extent_exact", "/traces/exact.pfw");
         // 64 entries of 512 bytes and one of 451 bytes per granule make the
         // segment 131072 bytes, i.e. exactly one extent of the size named here.
         constexpr std::uint32_t EXTENT = 128U * 1024U;
@@ -3235,11 +3186,10 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a cut that loses every record skips the whole file") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_open_cut_records");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_open_cut_records", "/traces/a.pfw");
         dftu_utils_test::ScopedTestDir cut_dir(
             "snapshot_open_cut_records_copy");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
-        const ScopeKey scope = file_scope("/traces/a.pfw");
         const ScopeKey cut_scopes[] = {scope};
         write_scopes_file(cut_dir, spec, cut_scopes, 4000, false);
         const dstd::Path copied = only_data_file(cut_dir.path());
@@ -3264,9 +3214,8 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a closed file of many small extents opens through its end") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_small_extents_light");
-        const ScopeKey scope = file_scope("/traces/small.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_small_extents_light", "/traces/small.pfw");
         engine::WriterOptions options = small_extents();
         options.extent_size = 1U << 20U;
         dstd::Path path;
@@ -3392,9 +3341,8 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a file shorter than its summary entry fails its queries") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_summary_short");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
-        const ScopeKey scope = file_scope("/traces/short.pfw");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_summary_short", "/traces/short.pfw");
         write_scoped_file(dir, spec, scope, 1, 20, true);
         const dstd::Path path = only_data_file(dir.path());
         dstd::Vector<std::uint8_t> bytes = read_file(path);
@@ -3410,9 +3358,8 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a summary entry holds when a crash loses the footer") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_summary_footer_lost");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
-        const ScopeKey scope = file_scope("/traces/lost.pfw");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_summary_footer_lost", "/traces/lost.pfw");
         write_scoped_file(dir, spec, scope, 3, 60, true);
         const dstd::Path path = only_data_file(dir.path());
         write_file(path, without_footer(read_file(path)));
@@ -3480,9 +3427,8 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("the page cache size comes from its variable") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_page_cache_env");
-        const ScopeKey scope = file_scope("/traces/a.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_page_cache_env", "/traces/a.pfw");
         write_scoped_file(dir, spec, scope, 3, 500, true);
         const char* name = dftracer::utils::common::constants::store::
             STORE_PAGE_CACHE_BYTES_ENV;
@@ -3548,9 +3494,8 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a query reads the page tables and pages it needs, not extents") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_table_reads");
-        const ScopeKey scope = file_scope("/traces/a.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_table_reads", "/traces/a.pfw");
         constexpr int KEYS = 8000;
         engine::WriterOptions options = small_extents();
         options.extent_size = 1U << 20U;
@@ -3869,10 +3814,9 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("check reads every block and reports the commit that fails") {
-        dftu_utils_test::ScopedTestDir dir("snapshot_check_bad");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_check_bad", "/traces/a.pfw");
         dftu_utils_test::ScopedTestDir copy_dir("snapshot_check_bad_copy");
-        const ScopeKey scope = file_scope("/traces/a.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.put");
         write_scoped_file(dir, spec, scope, 3, 20, true);
 
         const dstd::Path path = only_data_file(dir.path());
@@ -4098,17 +4042,13 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a point read of a segment over pages decodes two of them") {
-        const ScopeKey scope = file_scope("/traces/granules.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.granules");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_segment_granules", "/traces/granules.pfw",
+                          "dftu.test.granules");
         constexpr std::size_t KEY_COUNT = 700;
         const dstd::String value(400, 'v');
 
-        dftu_utils_test::ScopedTestDir dir("snapshot_segment_granules");
-        const dstd::Path path =
-            write_granule_file(dir, spec, scope, KEY_COUNT, value);
-
-        PagedExtent pages(path, 1);
-        REQUIRE(pages->size() > 4);
+        PagedExtent pages = write_granules(dir, spec, scope, KEY_COUNT, value);
 
         auto snapshot = open_snapshot(dir.path());
         check_text(*snapshot, spec, scope, granule_key(KEY_COUNT / 2), value);
@@ -4135,17 +4075,13 @@ TEST_SUITE("index store snapshot") {
 
     TEST_CASE(
         "a range scan of a segment over pages decodes only its granules") {
-        const ScopeKey scope = file_scope("/traces/range_granules.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.range_granules");
+        auto [dir, scope, spec] = snapshot_case("snapshot_range_granules",
+                                                "/traces/range_granules.pfw",
+                                                "dftu.test.range_granules");
         constexpr std::size_t KEY_COUNT = 700;
         const dstd::String value(400, 'v');
 
-        dftu_utils_test::ScopedTestDir dir("snapshot_range_granules");
-        const dstd::Path path =
-            write_granule_file(dir, spec, scope, KEY_COUNT, value);
-
-        PagedExtent pages(path, 1);
-        REQUIRE(pages->size() > 4);
+        PagedExtent pages = write_granules(dir, spec, scope, KEY_COUNT, value);
 
         const auto scan_range = [&](std::size_t from, std::size_t to,
                                     bool bounded) {
@@ -4174,13 +4110,13 @@ TEST_SUITE("index store snapshot") {
 
     TEST_CASE(
         "a range scan merges later puts and an erase over a wide segment") {
-        const ScopeKey scope = file_scope("/traces/range_merge.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.range_merge");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_range_merge", "/traces/range_merge.pfw",
+                          "dftu.test.range_merge");
         constexpr std::size_t KEY_COUNT = 700;
         const dstd::String old_value(400, 'a');
         const dstd::String new_value(400, 'b');
 
-        dftu_utils_test::ScopedTestDir dir("snapshot_range_merge");
         engine::WriterOptions options = small_extents();
         options.extent_size = 8U * 1024U * 1024U;
         {
@@ -4258,13 +4194,13 @@ TEST_SUITE("index store snapshot") {
     }
 
     TEST_CASE("a point read of a granule over a page reads the whole segment") {
-        const ScopeKey scope = file_scope("/traces/wide_granule.pfw");
-        const NamespaceSpec spec = put_spec("dftu.test.wide_granule");
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_wide_granule", "/traces/wide_granule.pfw",
+                          "dftu.test.wide_granule");
         // Two pages of value, below BIG_VALUE_BYTES, so the entry stays in a
         // granule that no page holds alone.
         const dstd::String value(2 * store::engine::PAGE_BYTES, 'w');
 
-        dftu_utils_test::ScopedTestDir dir("snapshot_wide_granule");
         const dstd::Path path = write_one_batch_file(
             dir, 8U * 1024U * 1024U, spec, scope, [&](Batch& batch) {
                 put_text(batch, "a", "small");

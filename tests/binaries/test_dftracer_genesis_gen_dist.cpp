@@ -36,40 +36,68 @@ dstd::Vector<dstd::String> gz_lines(dstd::CStringView path) {
     return dftu_utils_test::gz_lines(path);
 }
 
-// One complete matrix-layout run under `root` with a single set.
-dstd::Path write_run(const dstd::Path& root, dstd::StringView input) {
+// The one set of the matrix-layout run under `root`/`input`: a start/end pair
+// ending at `end_ts`, then whatever `body` appends to the text. Returns the
+// trace the set was written as.
+template <class F>
+dstd::Path write_run_as(const dstd::Path& root, dstd::StringView input,
+                        int end_ts, F body) {
     const dstd::Path dir = dftu_utils_test::genesis_run_dir(root, input);
     REQUIRE(dstd::fs::is_directory(dir / "compacted").value());
     dstd::String t = "[\n" + call(1, "start", 0, 0, "dftracer") +
-                     call(1, "end", 100000, 0, "dftracer");
-    for (int i = 0; i < 500; ++i) t += call(1, "work", i * 100, 50);
+                     call(1, "end", end_ts, 0, "dftracer");
+    body(t);
     return dftu_utils_test::write_genesis_set(dir, t);
+}
+
+// One complete matrix-layout run under `root` with a single set.
+dstd::Path write_run(const dstd::Path& root, dstd::StringView input) {
+    return write_run_as(root, input, 100000, [](dstd::String& t) {
+        for (int i = 0; i < 500; ++i) t += call(1, "work", i * 100, 50);
+    });
 }
 
 // A run with `paths` distinct call names, so records outnumber its run record.
 void write_wide_run(const dstd::Path& root, dstd::StringView input, int paths) {
-    const dstd::Path dir = dftu_utils_test::genesis_run_dir(root, input);
-    REQUIRE(dstd::fs::is_directory(dir / "compacted").value());
-    dstd::String t = "[\n" + call(1, "start", 0, 0, "dftracer") +
-                     call(1, "end", 1000000, 0, "dftracer");
-    for (int i = 0; i < 400; ++i)
-        t += call(1, "f" + dstd::to_string(i % paths), i * 1000, 500);
-    dftu_utils_test::write_genesis_set(dir, t);
+    write_run_as(root, input, 1000000, [paths](dstd::String& t) {
+        for (int i = 0; i < 400; ++i)
+            t += call(1, "f" + dstd::to_string(i % paths), i * 1000, 500);
+    });
+}
+
+// The lines of `a` and `b` equal as a set: workers write their runs as they
+// finish, so only the set is fixed, not the order in the file.
+void check_same_lines(dstd::CStringView a, dstd::CStringView b) {
+    auto first = gz_lines(a);
+    auto second = gz_lines(b);
+    std::sort(first.begin(), first.end());
+    std::sort(second.begin(), second.end());
+    CHECK(first == second);
+}
+
+// Indexes `trace` under `index_dir` and checks the one file it holds reads as
+// `schema`.
+void check_indexed_schema(dstd::CStringView trace, const dstd::Path& index_dir,
+                          dstd::StringView schema) {
+    trace::index::IndexerOptions o;
+    o.index_dir = index_dir;
+    auto indexer = dftu_utils_test::ok(
+        trace::index::Indexer::open({dstd::String(trace)}, o));
+    dftu_utils_test::ok(indexer.build());
+    REQUIRE(dftu_utils_test::ok(indexer.files()).size() == 1);
+    CHECK(dftu_utils_test::ok(indexer.files())[0].schema == schema);
 }
 
 // A run of `depth` nested calls with long names: its path records hold about
 // depth * depth * 13 bytes of path text, from a small trace file.
 void write_deep_run(const dstd::Path& root, dstd::StringView input, int depth) {
-    const dstd::Path dir = dftu_utils_test::genesis_run_dir(root, input);
-    REQUIRE(dstd::fs::is_directory(dir / "compacted").value());
-    dstd::String t = "[\n" + call(1, "start", 0, 0, "dftracer") +
-                     call(1, "end", 1000000, 0, "dftracer");
-    for (int i = 0; i < depth; ++i) {
-        dstd::String name = "deep_call_" + dstd::to_string(i);
-        name.resize(24, '_');
-        t += call(1, name, i, 2 * (depth - i));
-    }
-    dftu_utils_test::write_genesis_set(dir, t);
+    write_run_as(root, input, 1000000, [depth](dstd::String& t) {
+        for (int i = 0; i < depth; ++i) {
+            dstd::String name = "deep_call_" + dstd::to_string(i);
+            name.resize(24, '_');
+            t += call(1, name, i, 2 * (depth - i));
+        }
+    });
 }
 
 dstd::Vector<std::size_t> member_sizes(dstd::CStringView path) {
@@ -150,23 +178,13 @@ TEST_CASE(
           0);
     CHECK(run({a, b, "-o", dftu_utils_test::cli_arg(d.file("ab2.pfw.gz"))}) ==
           0);
-    // Workers write their runs as they finish, so only the set of lines is
-    // fixed, not their order in the file.
-    auto first = gz_lines(d.file("ab1.pfw.gz"));
-    auto second = gz_lines(d.file("ab2.pfw.gz"));
-    std::sort(first.begin(), first.end());
-    std::sort(second.begin(), second.end());
-    CHECK(first == second);
+    check_same_lines(d.file("ab1.pfw.gz"), d.file("ab2.pfw.gz"));
 
     CHECK(run({a, "-o", dftu_utils_test::cli_arg(d.file("a.pfw.gz"))}) == 0);
     CHECK(run({b, "-o", dftu_utils_test::cli_arg(d.file("b.pfw.gz"))}) == 0);
     dftu_utils_test::FileOut(d.file("cat.pfw.gz"))
         << slurp(d.file("a.pfw.gz")) << slurp(d.file("b.pfw.gz"));
-    auto joined = gz_lines(d.file("cat.pfw.gz"));
-    auto together = gz_lines(d.file("ab1.pfw.gz"));
-    std::sort(joined.begin(), joined.end());
-    std::sort(together.begin(), together.end());
-    CHECK(joined == together);
+    check_same_lines(d.file("cat.pfw.gz"), d.file("ab1.pfw.gz"));
 }
 
 TEST_CASE("members follow the member size, not the run") {
@@ -181,11 +199,8 @@ TEST_CASE("members follow the member size, not the run") {
     CHECK(run({root, "-o", dftu_utils_test::cli_arg(d.file("big.pfw.gz"))}) ==
           0);
 
-    auto small = gz_lines(d.file("small.pfw.gz"));
-    auto big = gz_lines(d.file("big.pfw.gz"));
-    std::sort(small.begin(), small.end());
-    std::sort(big.begin(), big.end());
-    CHECK(small == big);
+    check_same_lines(d.file("small.pfw.gz"), d.file("big.pfw.gz"));
+    const auto small = gz_lines(d.file("small.pfw.gz"));
     std::size_t longest = 0;
     for (const auto& l : small) longest = std::max(longest, l.size() + 1);
     const auto sizes = member_sizes(d.file("small.pfw.gz"));
@@ -215,13 +230,7 @@ TEST_CASE("records carry the run id and resolve run keys through the index") {
     }
     REQUIRE(records > 0);
 
-    trace::index::IndexerOptions o;
-    o.index_dir = d.path();
-    auto indexer = dftu_utils_test::ok(
-        trace::index::Indexer::open({dstd::String(dstd::StringView(out))}, o));
-    dftu_utils_test::ok(indexer.build());
-    REQUIRE(dftu_utils_test::ok(indexer.files()).size() == 1);
-    CHECK(dftu_utils_test::ok(indexer.files())[0].schema == "genesis");
+    check_indexed_schema(out, d.path(), "genesis");
 
     const dstd::String index_path =
         dftu_utils_test::cli_arg(d.file(".dftindex"));
@@ -283,13 +292,7 @@ TEST_CASE("a dftracer trace is still detected as dftracer") {
         trace, R"({"id":1,"name":"read","cat":"POSIX","pid":1,"tid":1,)"
                R"("ts":1,"dur":5,"ph":1})"
                "\n");
-    trace::index::IndexerOptions o;
-    o.index_dir = d.path();
-    auto indexer = dftu_utils_test::ok(trace::index::Indexer::open(
-        {dstd::String(dstd::StringView(trace))}, o));
-    dftu_utils_test::ok(indexer.build());
-    REQUIRE(dftu_utils_test::ok(indexer.files()).size() == 1);
-    CHECK(dftu_utils_test::ok(indexer.files())[0].schema == "dftracer");
+    check_indexed_schema(trace, d.path(), "dftracer");
 }
 
 TEST_CASE("a run over its share is still written") {
@@ -322,20 +325,18 @@ TEST_CASE("the run and func records follow every counter record") {
     dftu_utils_test::set_test_library_path(binary());
     dftu_utils_test::ScopedTestDir d("gen_dist_layout");
     for (const dstd::String input : {"a", "b", "c"}) {
-        const dstd::Path dir =
-            dftu_utils_test::genesis_run_dir(d.path() / "root", input);
-        dstd::String t = "[\n" + call(1, "start", 0, 0, "dftracer") +
-                         call(1, "end", 100000, 0, "dftracer");
-        for (int i = 0; i < 200; ++i) {
-            dftu_utils_test::TextOut o;
-            o << R"({"name":"PAPI","cat":"papi","pid":1,"tid":1,"ts":)"
-              << i * 500
-              << R"(,"ph":2,"args":{"hhash":"h1","multiplex":0,"PAPI_TOT_CYC":1,)"
-                 R"("PAPI_TOT_CYC_delta":)"
-              << 10 * i << "}}\n";
-            t += o.str() + call(1, "f" + dstd::to_string(i % 40), i * 500, 200);
-        }
-        dftu_utils_test::write_genesis_set(dir, t);
+        write_run_as(d.path() / "root", input, 100000, [](dstd::String& t) {
+            for (int i = 0; i < 200; ++i) {
+                dftu_utils_test::TextOut o;
+                o << R"({"name":"PAPI","cat":"papi","pid":1,"tid":1,"ts":)"
+                  << i * 500
+                  << R"(,"ph":2,"args":{"hhash":"h1","multiplex":0,"PAPI_TOT_CYC":1,)"
+                     R"("PAPI_TOT_CYC_delta":)"
+                  << 10 * i << "}}\n";
+                t += o.str() +
+                     call(1, "f" + dstd::to_string(i % 40), i * 500, 200);
+            }
+        });
     }
     const dstd::String out = dftu_utils_test::cli_arg(d.file("out.pfw.gz"));
     REQUIRE(run({dftu_utils_test::cli_arg(d.file("root")), "-o", out,

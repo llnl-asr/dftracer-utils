@@ -200,77 +200,62 @@ ReplayConfig timed_config(DispatchRecorder& rec) {
     return config;
 }
 
+// One replay of an evenly spaced trace: the temporary dir, the trace in it,
+// the recorder of every dispatch and the engine that replays it.
+struct FidelityFixture {
+    FidelityFixture(dstd::StringView name, std::size_t events,
+                    std::uint64_t step_us = 5'000)
+        : dir(name),
+          trace(dir.path() / "fid.pfw.gz"),
+          count(events),
+          engine(timed_config(rec)) {
+        write_evenly_spaced_trace(trace, count, step_us);
+    }
+    FidelityFixture(const FidelityFixture&) = delete;
+    FidelityFixture& operator=(const FidelityFixture&) = delete;
+
+    dftu_utils_test::TempDir dir;
+    dstd::Path trace;
+    std::size_t count;
+    DispatchRecorder rec;
+    ReplayEngine engine;
+};
+
 }  // namespace
 
 TEST_CASE("Replay fidelity - sync path") {
     common::logger::init();
 
-    dftu_utils_test::TempDir dir("dftracer_replay_fid_sync");
-    const dstd::Path trace_file = dir.path() / "fid.pfw.gz";
+    FidelityFixture f("dftracer_replay_fid_sync", 40);
+    auto result = f.engine.replay(f.trace);
+    CHECK(result.total_events == f.count);
 
-    constexpr std::size_t N = 40;
-    constexpr std::uint64_t STEP_US = 5'000;
-    write_evenly_spaced_trace(trace_file, N, STEP_US);
-
-    DispatchRecorder rec;
-    ReplayConfig config = timed_config(rec);
-
-    ReplayEngine engine(std::move(config));
-    auto result = engine.replay(trace_file);
-    CHECK(result.total_events == N);
-
-    auto stats = analyze(rec.samples);
+    auto stats = analyze(f.rec.samples);
     check_fidelity(stats, "sync");
 }
 
 TEST_CASE("Replay fidelity - pipelined path") {
     common::logger::init();
 
-    dftu_utils_test::TempDir dir("dftracer_replay_fid_pipelined");
-    const dstd::Path trace_file = dir.path() / "fid.pfw.gz";
-
-    constexpr std::size_t N = 40;
-    constexpr std::uint64_t STEP_US = 5'000;
-    write_evenly_spaced_trace(trace_file, N, STEP_US);
-
-    DispatchRecorder rec;
-    ReplayConfig config = timed_config(rec);
-
-    ReplayEngine engine(std::move(config));
+    FidelityFixture f("dftracer_replay_fid_pipelined", 40);
     ReplayResult result;
-    dstd::Vector<dstd::Path> files = {trace_file};
+    run_pipelined(f.engine, {f.trace}, result, 4);
 
-    Runtime rt(4);
-    dftu_utils_test::ok(rt.block_on(coro::with_scope([&](coro::Scope& scope) {
-        return engine.run_pipelined(scope, files, result, /*cap=*/64);
-    })));
-
-    CHECK(result.total_events == N);
-    auto stats = analyze(rec.samples);
+    CHECK(result.total_events == f.count);
+    auto stats = analyze(f.rec.samples);
     check_fidelity(stats, "pipelined");
 }
 
 TEST_CASE("Replay fidelity - first-event anchor reset survives warmup gap") {
     common::logger::init();
 
-    dftu_utils_test::TempDir dir("dftracer_replay_fid_anchor");
-    const dstd::Path trace_file = dir.path() / "fid.pfw.gz";
-
-    constexpr std::size_t N = 20;
-    constexpr std::uint64_t STEP_US = 5'000;  // 95ms span
-    write_evenly_spaced_trace(trace_file, N, STEP_US);
-
-    DispatchRecorder rec;
-    ReplayConfig config = timed_config(rec);
-
-    ReplayEngine engine(std::move(config));
-
+    FidelityFixture f("dftracer_replay_fid_anchor", 20, 5'000);  // 95ms span
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-    auto result = engine.replay(trace_file);
-    CHECK(result.total_events == N);
+    auto result = f.engine.replay(f.trace);
+    CHECK(result.total_events == f.count);
 
-    auto stats = analyze(rec.samples);
+    auto stats = analyze(f.rec.samples);
     WARN_MESSAGE(stats.total_wall_span_us >= 70'000,
                  "wall span " << stats.total_wall_span_us
                               << "us < 70ms (wall-clock unreliable under "

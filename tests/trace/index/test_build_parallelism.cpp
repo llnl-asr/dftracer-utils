@@ -13,6 +13,7 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/batch_build_helpers.h>
 #include <trace/index/trace_index_helpers.h>
 
 #include <algorithm>
@@ -21,31 +22,13 @@
 #include <cstdio>
 
 using namespace dftracer::utils;
+using batch_build_helpers::build_batch;
 using trace_index_helpers::write_small_trace;
 
 namespace {
 
 constexpr int FILES = 64;
 constexpr std::size_t WORKERS = 8;
-
-trace::index::build::IndexBuildBatchResult build_with(
-    dstd::Span<const dstd::Path> files, dstd::PathView index_dir,
-    std::size_t workers) {
-    trace::index::build::IndexBuildBatchResult result;
-    Runtime rt(workers);
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        auto config =
-            dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
-        config->file_paths.assign(files.begin(), files.end());
-        config->index_dir = dstd::Path(index_dir.str());
-        config->parallelism = workers;
-        result = co_await trace::index::build::BatchBuilder::process(
-            std::move(config));
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), "build-parallelism").wait());
-    rt.shutdown();
-    return result;
-}
 
 }  // namespace
 
@@ -56,8 +39,10 @@ TEST_SUITE("IndexBuildParallelism") {
         for (int i = 0; i < FILES; ++i)
             files.emplace_back(write_small_trace(env.dir(), i));
 
-        const auto many = build_with(files, env.dir() / "idx_many", WORKERS);
-        const auto one = build_with(files, env.dir() / "idx_one", 1);
+        const auto many = build_batch(files, env.dir() / "idx_many", WORKERS,
+                                      "build-parallelism");
+        const auto one =
+            build_batch(files, env.dir() / "idx_one", 1, "build-parallelism");
 
         REQUIRE(many.indexed == FILES);
         REQUIRE(one.indexed == FILES);

@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <testing_utilities.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -112,6 +113,20 @@ inline NamespaceSpec fold_spec(dstd::StringView name, FoldKind kind) {
 
 inline ScopeKey file_scope(dstd::StringView path) {
     return ScopeKey::file(dstd::String(path));
+}
+
+/// A temp dir, one file scope in it and the put namespace a case writes into.
+struct SnapshotCase {
+    dftu_utils_test::ScopedTestDir dir;
+    ScopeKey scope;
+    NamespaceSpec spec;
+};
+
+inline SnapshotCase snapshot_case(dstd::StringView dir_name,
+                                  dstd::StringView scope_path,
+                                  dstd::StringView ns = "dftu.test.put") {
+    return SnapshotCase{dftu_utils_test::ScopedTestDir(dir_name),
+                        file_scope(scope_path), put_spec(ns)};
 }
 
 inline Runtime& store_runtime() {
@@ -303,14 +318,14 @@ inline void check_sums(const engine::Snapshot& snapshot,
 }
 
 inline dstd::Vector<std::uint8_t> read_file(dstd::PathView path) {
-    const dstd::Path owned(path.str());
+    const dstd::Path owned(path);
     const dstd::String text = dftu_utils_test::read_text(owned);
     return dstd::Vector<std::uint8_t>(text.begin(), text.end());
 }
 
 inline void write_file(dstd::PathView path,
                        dstd::Span<const std::uint8_t> bytes) {
-    const dstd::Path owned(path.str());
+    const dstd::Path owned(path);
     dftu_utils_test::FileOut output(owned);
     output.write(reinterpret_cast<const char*>(bytes.data()),
                  static_cast<std::streamsize>(bytes.size()));
@@ -374,6 +389,31 @@ template <typename T>
 dstd::Expected<T, dstd::Error> run(
     coro::CoroTask<dstd::Expected<T, dstd::Error>> task) {
     return default_runtime().submit(std::move(task)).get();
+}
+
+template <typename ItemsOf>
+dstd::Vector<std::uint64_t> sorted_generations(dstd::PathView path,
+                                               ItemsOf items_of) {
+    auto reader = engine::DataFileReader::open(dstd::Path(path));
+    REQUIRE(reader.has_value());
+    dstd::Vector<std::uint64_t> out;
+    for (const auto& item : items_of(reader->index())) {
+        out.push_back(item.generation);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+/// The commit generations of every copy in the file at `path`, ascending.
+inline dstd::Vector<std::uint64_t> copy_generations(dstd::PathView path) {
+    return sorted_generations(
+        path, [](const auto& index) -> const auto& { return index.copies; });
+}
+
+/// The commit generations of every drop in the file at `path`, ascending.
+inline dstd::Vector<std::uint64_t> drop_generations(dstd::PathView path) {
+    return sorted_generations(
+        path, [](const auto& index) -> const auto& { return index.drops; });
 }
 
 }  // namespace dftracer::utils::store::test_support

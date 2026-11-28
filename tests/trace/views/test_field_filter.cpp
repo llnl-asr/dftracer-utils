@@ -35,6 +35,32 @@ void check_event_rows(dstd::PathView gz, const QueryRows (&expected)[N]) {
     }
 }
 
+// A plain trace of read events, one per index the case writes, whose `key`
+// argument reads whatever the case gives it. index() returns the trace gzipped
+// and indexed at 16 KB, as the chunk pruner tests need.
+class ArgTrace {
+   public:
+    ArgTrace(TestEnvironment& env, dstd::StringView name, dstd::StringView key)
+        : key_(key), path_(env.dir() / name), out_(path_) {}
+
+    // Event `i`, its `key` argument reading `value`.
+    void value(int i, dstd::StringView value) {
+        out_ << R"({"name":"read","cat":"POSIX","pid":1,"tid":7,"ts":)"
+             << 1000 + i * 10 << R"(,"dur":10,"ph":1,"args":{")" << key_
+             << R"(":)" << value << "}}\n";
+    }
+
+    dstd::Path index() {
+        out_.close();
+        return gzip_and_index(path_, 16 * 1024);
+    }
+
+   private:
+    dstd::StringView key_;
+    dstd::Path path_;
+    dftu_utils_test::FileOut out_;
+};
+
 }  // namespace
 
 TEST_SUITE("View unified F filter") {
@@ -100,21 +126,13 @@ TEST_SUITE("View unified F filter") {
         // those of a scan: the evaluator compares ints and doubles as numbers
         // and never equates a string with a number.
         TestEnvironment env(10);
-        const dstd::Path plain = env.dir() / "typed.pfw";
-        {
-            dftu_utils_test::FileOut out(plain);
-            const auto rec = [&](int i, dstd::StringView size) {
-                out << R"({"name":"read","cat":"POSIX","pid":1,"tid":7,"ts":)"
-                    << 1000 + i * 10 << R"(,"dur":10,"ph":1,"args":{"size":)"
-                    << size << "}}\n";
-            };
-            for (int i = 0; i < 3000; ++i) rec(i, "5");
-            for (int i = 3000; i < 6000; ++i)
-                rec(i, i % 2 == 0 ? "5.5" : "7.0");
-            for (int i = 6000; i < 9000; ++i)
-                rec(i, i % 2 == 0 ? "\"5\"" : "\"7\"");
-        }
-        const dstd::Path gz = gzip_and_index(plain, 16 * 1024);
+        ArgTrace trace(env, "typed.pfw", "size");
+        for (int i = 0; i < 3000; ++i) trace.value(i, "5");
+        for (int i = 3000; i < 6000; ++i)
+            trace.value(i, i % 2 == 0 ? "5.5" : "7.0");
+        for (int i = 6000; i < 9000; ++i)
+            trace.value(i, i % 2 == 0 ? "\"5\"" : "\"7\"");
+        const dstd::Path gz = trace.index();
         const QueryRows expected[] = {
             {"args.size == 5", 3000},
             {"args.size == 5.0", 3000},
@@ -138,20 +156,12 @@ TEST_SUITE("View unified F filter") {
     TEST_CASE("a zone keeps the real value of a small double") {
         // A chunk of doubles near 1e-7 must not be pruned as if they were 0.
         TestEnvironment env(10);
-        const dstd::Path plain = env.dir() / "small.pfw";
-        {
-            dftu_utils_test::FileOut out(plain);
-            const auto rec = [&](int i, dstd::StringView lat) {
-                out << R"({"name":"read","cat":"POSIX","pid":1,"tid":7,"ts":)"
-                    << 1000 + i * 10 << R"(,"dur":10,"ph":1,"args":{"lat":)"
-                    << lat << "}}\n";
-            };
-            const char* small[] = {"1e-7", "2e-7", "3e-7"};
-            for (int i = 0; i < 3000; ++i) rec(i, small[i % 3]);
-            for (int i = 3000; i < 6000; ++i)
-                rec(i, i % 2 == 0 ? "5.0" : "6.5");
-        }
-        const dstd::Path gz = gzip_and_index(plain, 16 * 1024);
+        ArgTrace trace(env, "small.pfw", "lat");
+        const char* small[] = {"1e-7", "2e-7", "3e-7"};
+        for (int i = 0; i < 3000; ++i) trace.value(i, small[i % 3]);
+        for (int i = 3000; i < 6000; ++i)
+            trace.value(i, i % 2 == 0 ? "5.0" : "6.5");
+        const dstd::Path gz = trace.index();
         const QueryRows expected[] = {
             {"args.lat > 1.5e-7", 5000}, {"args.lat >= 3e-7", 4000},
             {"args.lat < 1.5e-7", 1000}, {"args.lat < 1e-7", 0},
@@ -163,19 +173,12 @@ TEST_SUITE("View unified F filter") {
     TEST_CASE("a zone over ints and doubles prunes by exact numbers") {
         // Chunk A holds ints, chunk B ints and doubles in one path.
         TestEnvironment env(10);
-        const dstd::Path plain = env.dir() / "mixed_num.pfw";
-        {
-            dftu_utils_test::FileOut out(plain);
-            const auto rec = [&](int i, dstd::StringView v) {
-                out << R"({"name":"read","cat":"POSIX","pid":1,"tid":7,"ts":)"
-                    << 1000 + i * 10 << R"(,"dur":10,"ph":1,"args":{"v":)" << v
-                    << "}}\n";
-            };
-            const char* ints[] = {"1", "2", "3"};
-            for (int i = 0; i < 3000; ++i) rec(i, ints[i % 3]);
-            for (int i = 3000; i < 6000; ++i) rec(i, i % 2 == 0 ? "2.5" : "7");
-        }
-        const dstd::Path gz = gzip_and_index(plain, 16 * 1024);
+        ArgTrace trace(env, "mixed_num.pfw", "v");
+        const char* ints[] = {"1", "2", "3"};
+        for (int i = 0; i < 3000; ++i) trace.value(i, ints[i % 3]);
+        for (int i = 3000; i < 6000; ++i)
+            trace.value(i, i % 2 == 0 ? "2.5" : "7");
+        const dstd::Path gz = trace.index();
         const QueryRows expected[] = {
             {"args.v > 3.5", 1500},  {"args.v < 2.5", 2000},
             {"args.v >= 3", 2500},   {"args.v == 2.5", 1500},

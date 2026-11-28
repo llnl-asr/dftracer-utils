@@ -40,102 +40,82 @@ TEST_SUITE("View") {
                            {"name", "pid", "tid"}, 128);
         }
         SUBCASE("group_by (cat, io_cat)") {
-            run_both_multi({{gz, idx}}, {GroupKey::cat(), GroupKey::io_cat()},
-                           {"cat", "io_cat"}, 0);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_both_multi({{gz, idx}},
+                               {GroupKey::cat(), GroupKey::io_cat()},
+                               {"cat", "io_cat"}, budget);
+            }
         }
-        SUBCASE("group_by (cat, io_cat), forced spill") {
-            run_both_multi({{gz, idx}}, {GroupKey::cat(), GroupKey::io_cat()},
-                           {"cat", "io_cat"}, 128);
-        }
-
         // Two files, so fhash genuinely varies across groups (not just pid).
-        const dstd::Path gz2 =
-            dstd::PathView(parity_sub("two")) / "agg_engine2.pfw.gz";
+        const char* const cats_two[] = {"POSIX"};
+        const int pids_two[] = {1, 2, 3};
+        const dstd::Path gz2 = cycling_trace(parity_sub("two"), "agg_engine2",
+                                             "", cats_two, pids_two, 60, 11);
         const dstd::Path idx2 = determine_index_path(gz2);
         const dstd::Path gz2a = write_agg_engine_trace(parity_sub("two"));
-        if (!dstd::fs::exists(gz2).value()) {
-            const char* const names[] = {"read", "write", "open"};
-            const char* const cats[] = {"POSIX"};
-            const int pids[] = {1, 2, 3};
-            write_cycling_trace(
-                dstd::PathView(parity_sub("two")) / "agg_engine2.pfw", gz2, "",
-                names, cats, pids, 60, 11, "{}");
-        }
         SUBCASE("group_by (pid, fhash) across two files") {
-            run_both_multi({{gz2a, idx2}, {gz2, idx2}},
-                           {GroupKey::pid(), GroupKey::fhash()},
-                           {"pid", "fhash"}, 0);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_both_multi({{gz2a, idx2}, {gz2, idx2}},
+                               {GroupKey::pid(), GroupKey::fhash()},
+                               {"pid", "fhash"}, budget);
+            }
         }
-        SUBCASE("group_by (pid, fhash) across two files, forced spill") {
-            run_both_multi({{gz2a, idx2}, {gz2, idx2}},
-                           {GroupKey::pid(), GroupKey::fhash()},
-                           {"pid", "fhash"}, 128);
-        }
-
         // Mixed-case cat values: the GroupMap path lowercases the group key
         // (str_format.h lower_ascii), so "POSIX"/"posix"/"Stdio"/"STDIO" must
         // merge into two groups ("posix", "stdio") in both paths.
+        const char* const cats_cat[] = {"POSIX", "posix", "Stdio", "STDIO"};
+        const int pids_cat[] = {1, 2};
         const dstd::Path gz3 =
-            dstd::PathView(parity_sub("cat")) / "agg_engine_cat.pfw.gz";
+            cycling_trace(parity_sub("cat"), "agg_engine_cat", "", cats_cat,
+                          pids_cat, 80, 13);
         const dstd::Path idx3 = determine_index_path(gz3);
-        if (!dstd::fs::exists(gz3).value()) {
-            const char* const names[] = {"read", "write", "open"};
-            const char* const cats[] = {"POSIX", "posix", "Stdio", "STDIO"};
-            const int pids[] = {1, 2};
-            write_cycling_trace(
-                dstd::PathView(parity_sub("cat")) / "agg_engine_cat.pfw", gz3,
-                "", names, cats, pids, 80, 13, "{}");
-        }
         SUBCASE("group_by cat, mixed case merges") {
-            run_both_file(gz3, idx3, GroupKey::cat(), "cat", 0);
-        }
-        SUBCASE("group_by cat, mixed case merges, forced spill") {
-            run_both_file(gz3, idx3, GroupKey::cat(), "cat", 128);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_both_file(gz3, idx3, GroupKey::cat(), "cat", budget);
+            }
         }
         SUBCASE("group_by (cat, pid), mixed case merges") {
-            run_both_multi({{gz3, idx3}}, {GroupKey::cat(), GroupKey::pid()},
-                           {"cat", "pid"}, 0);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_both_multi({{gz3, idx3}},
+                               {GroupKey::cat(), GroupKey::pid()},
+                               {"cat", "pid"}, budget);
+            }
         }
-        SUBCASE("group_by (cat, pid), mixed case merges, forced spill") {
-            run_both_multi({{gz3, idx3}}, {GroupKey::cat(), GroupKey::pid()},
-                           {"cat", "pid"}, 128);
-        }
-
         // Resolved-name keys (FilePath/FileName/HostName): each file declares
         // its own fhash/hhash via FH/HH metadata and every event references it,
         // so the two files genuinely resolve to different names (distinct
         // basenames, so FileName has no cross-file collision to merge).
         const dstd::Path rdir = parity_sub("resolved");
-        const dstd::Path gz4 = rdir / "agg_engine_resolved_a.pfw.gz";
+        const char* const cats_resolved[] = {"POSIX"};
+        const int pids_resolved[] = {1, 2};
+        const dstd::Path gz4 = cycling_trace(
+            rdir, "agg_engine_resolved_a",
+            R"({"name":"FH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"/data/dirA/a.h5","value":"FA1"}})"
+            "\n"
+            R"({"name":"HH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"nodeA","value":"HA1"}})"
+            "\n",
+            cats_resolved, pids_resolved, 30, 11,
+            R"({"fhash":"FA1","hhash":"HA1"})");
         const dstd::Path idx4 = determine_index_path(gz4);
-        const dstd::Path gz5 = rdir / "agg_engine_resolved_b.pfw.gz";
+        const dstd::Path gz5 = cycling_trace(
+            rdir, "agg_engine_resolved_b",
+            R"({"name":"FH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"/data/dirB/b.h5","value":"FB1"}})"
+            "\n"
+            R"({"name":"HH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"nodeB","value":"HB1"}})"
+            "\n",
+            cats_resolved, pids_resolved, 20, 7,
+            R"({"fhash":"FB1","hhash":"HB1"})");
         const dstd::Path idx5 = determine_index_path(gz5);
-        if (!dstd::fs::exists(gz4).value() || !dstd::fs::exists(gz5).value()) {
-            const char* const names[] = {"read", "write", "open"};
-            const char* const cats[] = {"POSIX"};
-            const int pids[] = {1, 2};
-            write_cycling_trace(
-                rdir / "agg_engine_resolved_a.pfw", gz4,
-                R"({"name":"FH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"/data/dirA/a.h5","value":"FA1"}})"
-                "\n"
-                R"({"name":"HH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"nodeA","value":"HA1"}})"
-                "\n",
-                names, cats, pids, 30, 11, R"({"fhash":"FA1","hhash":"HA1"})");
-            write_cycling_trace(
-                rdir / "agg_engine_resolved_b.pfw", gz5,
-                R"({"name":"FH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"/data/dirB/b.h5","value":"FB1"}})"
-                "\n"
-                R"({"name":"HH","cat":"dftracer","pid":1,"tid":1,"ph":4,"args":{"name":"nodeB","value":"HB1"}})"
-                "\n",
-                names, cats, pids, 20, 7, R"({"fhash":"FB1","hhash":"HB1"})");
-        }
         SUBCASE("group_by file_path across two files") {
-            run_both_multi({{gz4, idx4}, {gz5, idx5}}, {GroupKey::file_path()},
-                           {"file_path"}, 0);
-        }
-        SUBCASE("group_by file_path across two files, forced spill") {
-            run_both_multi({{gz4, idx4}, {gz5, idx5}}, {GroupKey::file_path()},
-                           {"file_path"}, 128);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_both_multi({{gz4, idx4}, {gz5, idx5}},
+                               {GroupKey::file_path()}, {"file_path"}, budget);
+            }
         }
         SUBCASE("group_by file_name across two files") {
             run_both_multi({{gz4, idx4}, {gz5, idx5}}, {GroupKey::file_name()},
@@ -146,43 +126,34 @@ TEST_SUITE("View") {
                            {"host_name"}, 0);
         }
         SUBCASE("group_by (file_path, pid) across two files") {
-            run_both_multi({{gz4, idx4}, {gz5, idx5}},
-                           {GroupKey::file_path(), GroupKey::pid()},
-                           {"file_path", "pid"}, 0);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_both_multi({{gz4, idx4}, {gz5, idx5}},
+                               {GroupKey::file_path(), GroupKey::pid()},
+                               {"file_path", "pid"}, budget);
+            }
         }
-        SUBCASE("group_by (file_path, pid) across two files, forced spill") {
-            run_both_multi({{gz4, idx4}, {gz5, idx5}},
-                           {GroupKey::file_path(), GroupKey::pid()},
-                           {"file_path", "pid"}, 128);
-        }
-
         // Rank is a resolved-like key harvested from PR metadata: each pid is
         // declared once (pid -> rank), events group on pid, and both paths must
         // relabel the pid groups to the same rank strings.
-        const dstd::Path gz6 =
-            dstd::PathView(parity_sub("rank")) / "agg_engine_rank.pfw.gz";
+        const char* const cats_rank[] = {"POSIX"};
+        const int pids_rank[] = {100, 200, 300};
+        const dstd::Path gz6 = cycling_trace(
+            parity_sub("rank"), "agg_engine_rank",
+            R"({"ph":4,"name":"PR","cat":"dftracer","pid":100,"tid":0,"args":{"name":"rank","value":"0"}})"
+            "\n"
+            R"({"ph":4,"name":"PR","cat":"dftracer","pid":200,"tid":0,"args":{"name":"rank","value":"1"}})"
+            "\n"
+            R"({"ph":4,"name":"PR","cat":"dftracer","pid":300,"tid":0,"args":{"name":"rank","value":"2"}})"
+            "\n",
+            cats_rank, pids_rank, 90, 17);
         const dstd::Path idx6 = determine_index_path(gz6);
-        if (!dstd::fs::exists(gz6).value()) {
-            const char* const names[] = {"read", "write", "open"};
-            const char* const cats[] = {"POSIX"};
-            const int pids[] = {100, 200, 300};
-            write_cycling_trace(
-                dstd::PathView(parity_sub("rank")) / "agg_engine_rank.pfw", gz6,
-                R"({"ph":4,"name":"PR","cat":"dftracer","pid":100,"tid":0,"args":{"name":"rank","value":"0"}})"
-                "\n"
-                R"({"ph":4,"name":"PR","cat":"dftracer","pid":200,"tid":0,"args":{"name":"rank","value":"1"}})"
-                "\n"
-                R"({"ph":4,"name":"PR","cat":"dftracer","pid":300,"tid":0,"args":{"name":"rank","value":"2"}})"
-                "\n",
-                names, cats, pids, 90, 17, "{}");
-        }
         SUBCASE("group_by rank") {
-            run_both_file(gz6, idx6, GroupKey::rank(), "rank", 0);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_both_file(gz6, idx6, GroupKey::rank(), "rank", budget);
+            }
         }
-        SUBCASE("group_by rank, forced spill") {
-            run_both_file(gz6, idx6, GroupKey::rank(), "rank", 128);
-        }
-
         // An Arg/Field key derives a group-key column from a flattened arg (or,
         // for Field, a top-level-then-arg lookup); both paths must render the
         // same key text, including a null key for the events missing the arg.
@@ -215,10 +186,10 @@ TEST_SUITE("View") {
             dstd::fs::remove(pfw7).discard();
         }
         SUBCASE("group_by arg x") {
-            run_both_file(gz7, idx7, GroupKey::of_arg("x"), "x", 0);
-        }
-        SUBCASE("group_by arg x, forced spill") {
-            run_both_file(gz7, idx7, GroupKey::of_arg("x"), "x", 128);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_both_file(gz7, idx7, GroupKey::of_arg("x"), "x", budget);
+            }
         }
         SUBCASE("group_by field name") {
             run_both_file(gz7, idx7, GroupKey::field("name"), "name", 0);
@@ -227,16 +198,13 @@ TEST_SUITE("View") {
             run_both_file(gz7, idx7, GroupKey::field("x"), "x", 0);
         }
         SUBCASE("group_by (name, arg x)") {
-            run_both_multi({{gz7, idx7}},
-                           {GroupKey::name(), GroupKey::of_arg("x")},
-                           {"name", "x"}, 0);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_both_multi({{gz7, idx7}},
+                               {GroupKey::name(), GroupKey::of_arg("x")},
+                               {"name", "x"}, budget);
+            }
         }
-        SUBCASE("group_by (name, arg x), forced spill") {
-            run_both_multi({{gz7, idx7}},
-                           {GroupKey::name(), GroupKey::of_arg("x")},
-                           {"name", "x"}, 128);
-        }
-
         // auto_numeric_metrics discovers the numeric args at scan (gz7's read
         // events carry x, write events carry y), so both the bare-mean legacy
         // path and explicit per-arg reductions must emit the same discovered
@@ -252,22 +220,17 @@ TEST_SUITE("View") {
                     return agg_of(
                         views::detail::scan::group_by(v, {GroupKey::name()}));
                 };
-                check_match(collect_groupmap_plan(build()),
-                            collect_engine_plan(build()), "name");
+                check_parity(build);
             };
         SUBCASE("group_by name + auto_numeric_metrics (legacy bare mean)") {
-            run_both_dyn(
-                [](views::detail::scan::ScanPlan v) {
-                    return views::detail::scan::agg_numeric_args(v);
-                },
-                0);
-        }
-        SUBCASE("group_by name + auto_numeric_metrics, forced spill") {
-            run_both_dyn(
-                [](views::detail::scan::ScanPlan v) {
-                    return views::detail::scan::agg_numeric_args(v);
-                },
-                128);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_both_dyn(
+                    [](views::detail::scan::ScanPlan v) {
+                        return views::detail::scan::agg_numeric_args(v);
+                    },
+                    budget);
+            }
         }
         SUBCASE("group_by name + explicit numeric_arg_aggs") {
             run_both_dyn(
@@ -310,8 +273,7 @@ TEST_SUITE("View") {
                         views::detail::scan::from_file(gz, idx),
                         {GroupKey::name()}));
             };
-            check_match(collect_groupmap_plan(build()),
-                        collect_engine_plan(build()), "name");
+            check_parity(build);
         }
         // Single-scan dyn: the engine (no name pre-scan) must byte-match the
         // GroupMap oracle for an auto_numeric_metrics plan, in-memory and
@@ -325,14 +287,13 @@ TEST_SUITE("View") {
                     {AggSpec(AggOp::Mean), AggSpec(AggOp::Sum),
                      AggSpec(AggOp::Min), AggSpec(AggOp::Max)});
             };
-            check_match(collect_groupmap_plan(build()),
-                        collect_engine_plan(build()), "name");
+            check_parity(build);
         };
         SUBCASE("group_by name + auto_numeric single scan") {
-            run_single_scan_dyn(0);
-        }
-        SUBCASE("group_by name + auto_numeric single scan, forced spill") {
-            run_single_scan_dyn(128);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_single_scan_dyn(budget);
+            }
         }
         // Dyn coexists with fixed value/text columns and occupancy in one scan:
         // explicit group key + auto-numeric args + an explicit value agg +
@@ -348,16 +309,13 @@ TEST_SUITE("View") {
                          {AggOp::Busy, "", "busy"}}),
                     {AggSpec(AggOp::Mean), AggSpec(AggOp::Sum)});
             };
-            check_match(collect_groupmap_plan(build()),
-                        collect_engine_plan(build()), "name");
+            check_parity(build);
         };
         SUBCASE("group_by name + value agg + occupancy + auto_numeric") {
-            run_mixed(0);
-        }
-        SUBCASE(
-            "group_by name + value agg + occupancy + auto_numeric, forced "
-            "spill") {
-            run_mixed(128);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_mixed(budget);
+            }
         }
 
         // time_bucket is a computed key too: the bucket column goes first
@@ -404,32 +362,24 @@ TEST_SUITE("View") {
             };
 
         SUBCASE("time_bucket alone") {
-            run_both_bucket(
-                [](views::detail::scan::ScanPlan v) {
-                    return views::detail::scan::time_bucket(v, 1000);
-                },
-                {}, {}, 0);
-        }
-        SUBCASE("time_bucket alone, forced spill") {
-            run_both_bucket(
-                [](views::detail::scan::ScanPlan v) {
-                    return views::detail::scan::time_bucket(v, 1000);
-                },
-                {}, {}, 128);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_both_bucket(
+                    [](views::detail::scan::ScanPlan v) {
+                        return views::detail::scan::time_bucket(v, 1000);
+                    },
+                    {}, {}, budget);
+            }
         }
         SUBCASE("time_bucket + name") {
-            run_both_bucket(
-                [](views::detail::scan::ScanPlan v) {
-                    return views::detail::scan::time_bucket(v, 1000);
-                },
-                {GroupKey::name()}, {"name"}, 0);
-        }
-        SUBCASE("time_bucket + name, forced spill") {
-            run_both_bucket(
-                [](views::detail::scan::ScanPlan v) {
-                    return views::detail::scan::time_bucket(v, 1000);
-                },
-                {GroupKey::name()}, {"name"}, 128);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_both_bucket(
+                    [](views::detail::scan::ScanPlan v) {
+                        return views::detail::scan::time_bucket(v, 1000);
+                    },
+                    {GroupKey::name()}, {"name"}, budget);
+            }
         }
         SUBCASE("time_bucket with an explicit origin") {
             run_both_bucket(
@@ -469,8 +419,7 @@ TEST_SUITE("View") {
                 return views::detail::scan::sort_by(build_postop_base(),
                                                     "sum_dur");
             };
-            check_match(collect_groupmap_plan(build()),
-                        collect_engine_plan(build()), "name");
+            check_parity(build);
         }
         SUBCASE("group_by name + topk") {
             auto build = [&] {
@@ -536,8 +485,12 @@ TEST_SUITE("View") {
                 check_hist_cell(legacy, lr, engine, er, "h");
             }
         };
-        SUBCASE("group_by cat + Hist") { run_both_hist(0); }
-        SUBCASE("group_by cat + Hist, forced spill") { run_both_hist(1); }
+        SUBCASE("group_by cat + Hist") {
+            for (const std::uint64_t budget : {0, 1}) {
+                CAPTURE(budget);
+                run_both_hist(budget);
+            }
+        }
 
         // materialize() through the engine's collect_frame path persists the
         // rollup (the side effect this phase added), so a later coarser query
@@ -583,10 +536,13 @@ TEST_SUITE("View") {
         // path (gz4 -> /data/dirA/a.h5, gz5 -> /data/dirB/b.h5), so both paths
         // must resolve then transform to the same key text.
         SUBCASE("group_by file_path + basename transform") {
-            run_both_multi(
-                {{gz4, idx4}, {gz5, idx5}},
-                {with_tf(GroupKey::file_path(), GroupKey::Transform::Basename)},
-                {"file_path"}, 0);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_both_multi({{gz4, idx4}, {gz5, idx5}},
+                               {with_tf(GroupKey::file_path(),
+                                        GroupKey::Transform::Basename)},
+                               {"file_path"}, budget);
+            }
         }
         SUBCASE("group_by file_path + dirname transform") {
             run_both_multi(
@@ -594,13 +550,6 @@ TEST_SUITE("View") {
                 {with_tf(GroupKey::file_path(), GroupKey::Transform::Dirname)},
                 {"file_path"}, 0);
         }
-        SUBCASE("group_by file_path + basename transform, forced spill") {
-            run_both_multi(
-                {{gz4, idx4}, {gz5, idx5}},
-                {with_tf(GroupKey::file_path(), GroupKey::Transform::Basename)},
-                {"file_path"}, 128);
-        }
-
         // A dirname transform coarsens: two distinct file hashes in the same
         // directory fold to one key, so both paths must MERGE their events into
         // a single group (a relabel-after-aggregate would leave two rows).
@@ -630,16 +579,13 @@ TEST_SUITE("View") {
         }
         SUBCASE(
             "group_by file_path + dirname transform merges same-dir files") {
-            run_both_file(
-                gz8, idx8,
-                with_tf(GroupKey::file_path(), GroupKey::Transform::Dirname),
-                "file_path", 0);
-        }
-        SUBCASE("group_by file_path + dirname merge, forced spill") {
-            run_both_file(
-                gz8, idx8,
-                with_tf(GroupKey::file_path(), GroupKey::Transform::Dirname),
-                "file_path", 128);
+            for (const std::uint64_t budget : {0, 128}) {
+                CAPTURE(budget);
+                run_both_file(gz8, idx8,
+                              with_tf(GroupKey::file_path(),
+                                      GroupKey::Transform::Dirname),
+                              "file_path", budget);
+            }
         }
 
         // A bucket transform maps a value to the first matching substring
@@ -662,90 +608,47 @@ TEST_SUITE("View") {
         // Count(field) counts only field-present rows (gz7: read carries x,
         // write carries y), unlike Count() which is the group row count.
         SUBCASE("group_by name + Count over a sometimes-absent field") {
-            auto build = [&] {
-                return views::detail::scan::agg(
-                    views::detail::scan::group_by(
-                        views::detail::scan::from_file(gz7, idx7),
-                        {GroupKey::name()}),
-                    {{AggOp::Count, "", "n"},
-                     {AggOp::Count, "x", "n_x"},
-                     {AggOp::Count, "y", "n_y"}});
-            };
-            check_match(collect_groupmap_plan(build()),
-                        collect_engine_plan(build()), "name");
+            check_agg_parity(gz7, idx7, {GroupKey::name()},
+                             {{AggOp::Count, "", "n"},
+                              {AggOp::Count, "x", "n_x"},
+                              {AggOp::Count, "y", "n_y"}});
         }
         SUBCASE("group_by name + Count(field), forced spill") {
-            auto build = [&] {
-                return views::detail::scan::agg(
-                    views::detail::scan::group_by(
-                        views::detail::scan::memory_budget(
-                            views::detail::scan::from_file(gz7, idx7), 128),
-                        {GroupKey::name()}),
-                    {{AggOp::Count, "", "n"}, {AggOp::Count, "x", "n_x"}});
-            };
-            check_match(collect_groupmap_plan(build()),
-                        collect_engine_plan(build()), "name");
+            check_agg_parity(
+                gz7, idx7, {GroupKey::name()},
+                {{AggOp::Count, "", "n"}, {AggOp::Count, "x", "n_x"}}, 128);
         }
         // dyn Count is the same per-arg present count (Float64 in both paths).
         SUBCASE("group_by name + dyn Count/Sum") {
-            auto build = [&] {
-                return views::detail::scan::agg_numeric_args(
-                    views::detail::scan::group_by(
-                        views::detail::scan::from_file(gz7, idx7),
-                        {GroupKey::name()}),
-                    {AggSpec(AggOp::Count), AggSpec(AggOp::Sum)});
-            };
-            check_match(collect_groupmap_plan(build()),
-                        collect_engine_plan(build()), "name");
+            check_parity(
+                [&] {
+                    return views::detail::scan::agg_numeric_args(
+                        views::detail::scan::group_by(
+                            views::detail::scan::from_file(gz7, idx7),
+                            {GroupKey::name()}),
+                        {AggSpec(AggOp::Count), AggSpec(AggOp::Sum)});
+                },
+                "name");
         }
 
         // Aggregates over an arbitrary arg value field. `v` is present in every
         // group so Sum keeps its exact integer domain in both paths; Mean is
         // Float64 and ArgMax reprs the arg's raw value.
-        const dstd::Path gz9 =
-            dstd::PathView(parity_sub("argval")) / "agg_engine_argval.pfw.gz";
-        dstd::Path idx9 = determine_index_path(gz9);
-        if (!dstd::fs::exists(gz9).value()) {
-            dstd::Path pfw9 =
-                dstd::PathView(parity_sub("argval")) / "agg_engine_argval.pfw";
-            dftu_utils_test::FileOut ofs(pfw9);
-            const char* names[] = {"read", "write"};
-            int ts = 1000;
-            for (int i = 0; i < 60; ++i) {
-                ofs << R"({"ph":1,"name":")" << names[i % 2]
-                    << R"(","cat":"POSIX","pid":1,"tid":10,"ts":)" << ts
-                    << R"(,"dur":)" << (5 + (i % 13)) << R"(,"args":{"v":)"
-                    << (i % 7) << R"(}})" << "\n";
-                ts += 100;
-            }
-            ofs.close();
-            dftu_utils_test::compress_file_to_gzip(pfw9.str(), gz9);
-            dstd::fs::remove(pfw9).has_value();
-        }
+        const dstd::Path gz9 = write_arg_trace(
+            parity_sub("argval"), "agg_engine_argval",
+            [](int i) { return dstd::fmt<"{\"v\":{}}">(i % 7); });
+        const dstd::Path idx9 = determine_index_path(gz9);
         SUBCASE("group_by name + Sum/Mean/ArgMax over an arg value field") {
-            auto build = [&] {
-                return views::detail::scan::agg(
-                    views::detail::scan::group_by(
-                        views::detail::scan::from_file(gz9, idx9),
-                        {GroupKey::name()}),
-                    {{AggOp::Sum, "v", "sum_v"},
-                     {AggOp::Mean, "v", "mean_v"},
-                     {AggOp::ArgMax, "v", "top_v", "dur"}});
-            };
-            check_match(collect_groupmap_plan(build()),
-                        collect_engine_plan(build()), "name");
+            check_agg_parity(gz9, idx9, {GroupKey::name()},
+                             {{AggOp::Sum, "v", "sum_v"},
+                              {AggOp::Mean, "v", "mean_v"},
+                              {AggOp::ArgMax, "v", "top_v", "dur"}});
         }
         SUBCASE("group_by name + arg value-field aggs, forced spill") {
-            auto build = [&] {
-                return views::detail::scan::agg(
-                    views::detail::scan::group_by(
-                        views::detail::scan::memory_budget(
-                            views::detail::scan::from_file(gz9, idx9), 128),
-                        {GroupKey::name()}),
-                    {{AggOp::Sum, "v", "sum_v"}, {AggOp::Mean, "v", "mean_v"}});
-            };
-            check_match(collect_groupmap_plan(build()),
-                        collect_engine_plan(build()), "name");
+            check_agg_parity(
+                gz9, idx9, {GroupKey::name()},
+                {{AggOp::Sum, "v", "sum_v"}, {AggOp::Mean, "v", "mean_v"}},
+                128);
         }
 
         // Fold-derived value fields as agg targets: "size" is the io-cat byte
@@ -754,25 +657,10 @@ TEST_SUITE("View") {
         // match GroupMap column-for-column. ret>0 on every event, so size is
         // present in both groups (no all-absent group to widen).
         const dstd::Path gz_sz =
-            dstd::PathView(parity_sub("size")) / "agg_engine_size.pfw.gz";
-        dstd::Path idx_sz = determine_index_path(gz_sz);
-        if (!dstd::fs::exists(gz_sz).value()) {
-            dstd::Path pfw_sz =
-                dstd::PathView(parity_sub("size")) / "agg_engine_size.pfw";
-            dftu_utils_test::FileOut ofs(pfw_sz);
-            const char* names[] = {"read", "write"};
-            int ts = 1000;
-            for (int i = 0; i < 60; ++i) {
-                ofs << R"({"ph":1,"name":")" << names[i % 2]
-                    << R"(","cat":"POSIX","pid":1,"tid":10,"ts":)" << ts
-                    << R"(,"dur":)" << (5 + (i % 13)) << R"(,"args":{"ret":)"
-                    << (100 + (i % 7) * 10) << R"(}})" << "\n";
-                ts += 100;
-            }
-            ofs.close();
-            dftu_utils_test::compress_file_to_gzip(pfw_sz.str(), gz_sz);
-            dstd::fs::remove(pfw_sz).has_value();
-        }
+            write_arg_trace(parity_sub("size"), "agg_engine_size", [](int i) {
+                return dstd::fmt<"{\"ret\":{}}">(100 + (i % 7) * 10);
+            });
+        const dstd::Path idx_sz = determine_index_path(gz_sz);
         SUBCASE("group_by name + Sum/Min/Max over derived size and te") {
             auto build = [&] {
                 return views::detail::scan::agg(
@@ -787,47 +675,23 @@ TEST_SUITE("View") {
                      {AggOp::Max, "te", "max_te"}});
             };
             REQUIRE(!views::detail::scan::is_row_query(build()));
-            check_match(collect_groupmap_plan(build()),
-                        collect_engine_plan(build()), "name");
+            check_parity(build);
         }
         SUBCASE("derived size/te aggs, forced spill") {
-            auto build = [&] {
-                return views::detail::scan::agg(
-                    views::detail::scan::group_by(
-                        views::detail::scan::memory_budget(
-                            views::detail::scan::from_file(gz_sz, idx_sz), 128),
-                        {GroupKey::name()}),
-                    {{AggOp::Sum, "size", "sum_size"},
-                     {AggOp::Sum, "te", "sum_te"}});
-            };
-            check_match(collect_groupmap_plan(build()),
-                        collect_engine_plan(build()), "name");
+            check_agg_parity(gz_sz, idx_sz, {GroupKey::name()},
+                             {{AggOp::Sum, "size", "sum_size"},
+                              {AggOp::Sum, "te", "sum_te"}},
+                             128);
         }
 
         // A nested value path (args.n.v) is resolved by the GroupMap fold via
         // number_typed; the engine projects it as a value column, resolving the
         // full-name-captured arg exactly like PodSource::find_arg. Present in
         // every event, so both paths keep the exact integer domain.
-        const dstd::Path gz_nv =
-            dstd::PathView(parity_sub("nested")) / "agg_engine_nested.pfw.gz";
-        dstd::Path idx_nv = determine_index_path(gz_nv);
-        if (!dstd::fs::exists(gz_nv).value()) {
-            dstd::Path pfw_nv =
-                dstd::PathView(parity_sub("nested")) / "agg_engine_nested.pfw";
-            dftu_utils_test::FileOut ofs(pfw_nv);
-            const char* names[] = {"read", "write"};
-            int ts = 1000;
-            for (int i = 0; i < 60; ++i) {
-                ofs << R"({"ph":1,"name":")" << names[i % 2]
-                    << R"(","cat":"POSIX","pid":1,"tid":10,"ts":)" << ts
-                    << R"(,"dur":)" << (5 + (i % 13)) << R"(,"args":{"n":{"v":)"
-                    << (i % 9) << R"(}}})" << "\n";
-                ts += 100;
-            }
-            ofs.close();
-            dftu_utils_test::compress_file_to_gzip(pfw_nv.str(), gz_nv);
-            dstd::fs::remove(pfw_nv).has_value();
-        }
+        const dstd::Path gz_nv = write_arg_trace(
+            parity_sub("nested"), "agg_engine_nested",
+            [](int i) { return dstd::fmt<"{\"n\":{\"v\":{}}}">(i % 9); });
+        const dstd::Path idx_nv = determine_index_path(gz_nv);
         SUBCASE("group_by name + Sum/Mean/ArgMax over a nested value path") {
             auto build = [&] {
                 return views::detail::scan::agg(
@@ -839,21 +703,13 @@ TEST_SUITE("View") {
                      {AggOp::ArgMax, "args.n.v", "top_nv", "dur"}});
             };
             REQUIRE(!views::detail::scan::is_row_query(build()));
-            check_match(collect_groupmap_plan(build()),
-                        collect_engine_plan(build()), "name");
+            check_parity(build);
         }
         SUBCASE("nested value path aggs, forced spill") {
-            auto build = [&] {
-                return views::detail::scan::agg(
-                    views::detail::scan::group_by(
-                        views::detail::scan::memory_budget(
-                            views::detail::scan::from_file(gz_nv, idx_nv), 128),
-                        {GroupKey::name()}),
-                    {{AggOp::Sum, "args.n.v", "sum_nv"},
-                     {AggOp::Mean, "args.n.v", "mean_nv"}});
-            };
-            check_match(collect_groupmap_plan(build()),
-                        collect_engine_plan(build()), "name");
+            check_agg_parity(gz_nv, idx_nv, {GroupKey::name()},
+                             {{AggOp::Sum, "args.n.v", "sum_nv"},
+                              {AggOp::Mean, "args.n.v", "mean_nv"}},
+                             128);
         }
 
         // Intentional divergence (the dropped GroupMap quirk): a domain-

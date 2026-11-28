@@ -117,14 +117,9 @@ int parse_event_count(dstd::StringView output) {
 
 TEST_SUITE("DFTracerEventCount") {
     TEST_CASE("binary exists") {
-        auto binary = find_event_count_binary();
-        if (binary.empty()) {
-            MESSAGE(
-                "dftracer_event_count binary not found, skipping. "
-                "Set DFTRACER_UTILS_EVENT_COUNT_PATH env to specify location.");
-            return;
-        }
-        CHECK(!binary.empty());
+        dftu_utils_test::check_binary_exists(find_event_count_binary(),
+                                             "dftracer_event_count",
+                                             "DFTRACER_UTILS_EVENT_COUNT_PATH");
     }
 
     TEST_CASE("count events single file") {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <binaries/cli_tool.h>
+#include <binaries/tool_fixture.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -21,19 +22,6 @@
 using namespace dftracer::utils;
 
 namespace {
-
-dstd::String env_or_probe(dstd::CStringView var, dstd::String name) {
-    return dftu_utils_test::env_or_probe(var, name, X_OK);
-}
-
-dstd::Path create_pfw_gz(dftu_utils_test::TestEnvironment& env,
-                         int event_count) {
-    auto trace_gz = env.create_dft_test_gzip_file(event_count);
-    if (trace_gz.empty()) return {};
-    dstd::Path pfw_path = env.dir() / "trace.pfw.gz";
-    REQUIRE(dstd::fs::rename(trace_gz, pfw_path).has_value());
-    return pfw_path;
-}
 
 // Run the binary and capture its stderr, where host->log and the run summary
 // land.
@@ -62,340 +50,259 @@ long first_capture(dstd::StringView text, dstd::CStringView pattern) {
     return -1;
 }
 
+// The run tool with the one plugin found through `var`, over a trace of
+// `events` events.
+dftu_utils_test::ToolFixture run_with_plugin(dstd::CStringView var,
+                                             dstd::StringView name,
+                                             int events) {
+    return dftu_utils_test::ToolFixture(
+        {{"DFTRACER_UTILS_RUN_PATH", "dftracer_run"}, {var, name}}, events);
+}
+
+// What the first group of `pattern` captured over `text` adds up to, and how
+// many captures there were.
+struct CaptureSum {
+    long total = 0;
+    int count = 0;
+};
+
+CaptureSum summed_captures(dstd::StringView text, const std::regex& pattern) {
+    CaptureSum out;
+    for (std::regex_iterator<dstd::StringView::const_iterator>
+             it(text.cbegin(), text.cend(), pattern),
+         end;
+         it != end; ++it) {
+        out.total += dftu_utils_test::to_number<long>(
+            dstd::String((*it)[1].first, (*it)[1].second));
+        ++out.count;
+    }
+    return out;
+}
+
+// The stderr of the case's tool run over its trace with its plugins, the run
+// having to succeed. `extra` goes last.
+dstd::String run_ok(dftu_utils_test::ToolFixture& f,
+                    dstd::Vector<dstd::String> extra = {}) {
+    dftu_utils_test::ProcessResult r = f.run_with_plugins(std::move(extra));
+    CHECK(r.exit_code == 0);
+    return r.text;
+}
+
+// run_ok of a producer/consumer pair, which must also report `wired`, the
+// consumer's line saying its port was filled.
+dstd::String run_wired(dftu_utils_test::ToolFixture& f,
+                       dstd::StringView wired) {
+    const dstd::String text = run_ok(f);
+    CHECK(dftu_utils_test::has(text, wired));
+    return text;
+}
+
+// A consumer plugin whose producer is not loaded must fail before it scans,
+// naming the value it consumes.
+void check_consumer_alone_fails(dstd::CStringView plugin_var,
+                                dstd::StringView plugin_name,
+                                dstd::StringView value_name) {
+    dftu_utils_test::ToolFixture f({{"DFTRACER_UTILS_RUN_PATH", "dftracer_run"},
+                                    {plugin_var, plugin_name}},
+                                   20);
+    if (!f.is_ready()) return;
+
+    dftu_utils_test::ProcessResult r = f.run_with_plugins();
+    CHECK(r.exit_code != 0);
+    CHECK(dftu_utils_test::has(r.text, value_name));
+    CHECK(dftu_utils_test::has(r.text, "no loaded plugin provides"));
+    MESSAGE("unmet: " << r.text);
+}
+
 }  // namespace
 
 TEST_SUITE("DFTracerRun") {
     TEST_CASE("event_counter plugin (C ABI) counts every scanned event") {
-        dstd::String run =
-            env_or_probe("DFTRACER_UTILS_RUN_PATH", "dftracer_run");
-        dstd::String plugin = env_or_probe(
-            "DFTRACER_UTILS_EVENT_COUNTER_PLUGIN_PATH", "event_counter.so");
-        if (run.empty() || plugin.empty()) {
-            MESSAGE(
-                "dftracer_run or event_counter plugin not found, skipping.");
-            return;
-        }
+        auto f = run_with_plugin("DFTRACER_UTILS_EVENT_COUNTER_PLUGIN_PATH",
+                                 "event_counter.so", 50);
+        if (!f.is_ready()) return;
 
-        dftu_utils_test::TestEnvironment env(50);
-        REQUIRE(env.is_valid());
-        REQUIRE(!create_pfw_gz(env, 50).empty());
-
-        const auto r = run_capture_stderr(
-            run, {dstd::String(env.dir().str()), "--plugin", plugin});
-        CHECK(r.exit_code == 0);
-        long events = first_capture(r.text, "events=([0-9]+)");
-        long with_dur = first_capture(r.text, "with_dur=([0-9]+)");
-        CHECK(events == 50);
-        CHECK(with_dur == 50);
-        MESSAGE("event_counter: " << r.text);
+        const dstd::String text = run_ok(f);
+        CHECK(first_capture(text, "events=([0-9]+)") == 50);
+        CHECK(first_capture(text, "with_dur=([0-9]+)") == 50);
+        MESSAGE("event_counter: " << text);
     }
 
     TEST_CASE("duration_histogram plugin (C++ ABI) bins every event") {
-        dstd::String run =
-            env_or_probe("DFTRACER_UTILS_RUN_PATH", "dftracer_run");
-        dstd::String plugin =
-            env_or_probe("DFTRACER_UTILS_DURATION_HISTOGRAM_PLUGIN_PATH",
-                         "duration_histogram.so");
-        if (run.empty() || plugin.empty()) {
-            MESSAGE("dftracer_run or duration_histogram plugin not found.");
-            return;
-        }
+        auto f =
+            run_with_plugin("DFTRACER_UTILS_DURATION_HISTOGRAM_PLUGIN_PATH",
+                            "duration_histogram.so", 40);
+        if (!f.is_ready()) return;
 
-        dftu_utils_test::TestEnvironment env(40);
-        REQUIRE(env.is_valid());
-        REQUIRE(!create_pfw_gz(env, 40).empty());
-
-        const auto r = run_capture_stderr(
-            run, {dstd::String(env.dir().str()), "--plugin", plugin});
-        CHECK(r.exit_code == 0);
-
-        long total = 0;
-        int lines = 0;
-        std::regex bin("2\\^[0-9]+ us: ([0-9]+)");
-        for (std::regex_iterator<dstd::String::const_iterator>
-                 it(r.text.cbegin(), r.text.cend(), bin),
-             end;
-             it != end; ++it) {
-            total += dftu_utils_test::to_number<long>(
-                dstd::String((*it)[1].first, (*it)[1].second));
-            ++lines;
-        }
-        CHECK(lines >= 1);
-        CHECK(total == 40);  // every generated event carries a duration
-        MESSAGE("duration_histogram: bins=" << lines << " total=" << total);
+        const CaptureSum bins =
+            summed_captures(run_ok(f), std::regex("2\\^[0-9]+ us: ([0-9]+)"));
+        CHECK(bins.count >= 1);
+        // Every generated event carries a duration.
+        CHECK(bins.total == 40);
+        MESSAGE("duration_histogram: bins=" << bins.count
+                                            << " total=" << bins.total);
     }
 
     TEST_CASE("duration_report plugin writes its report through fileio") {
-        dstd::String run =
-            env_or_probe("DFTRACER_UTILS_RUN_PATH", "dftracer_run");
-        dstd::String plugin = env_or_probe(
-            "DFTRACER_UTILS_DURATION_REPORT_PLUGIN_PATH", "duration_report.so");
-        if (run.empty() || plugin.empty()) {
-            MESSAGE("dftracer_run or duration_report plugin not found.");
-            return;
-        }
+        auto f = run_with_plugin("DFTRACER_UTILS_DURATION_REPORT_PLUGIN_PATH",
+                                 "duration_report.so", 40);
+        if (!f.is_ready()) return;
 
-        dftu_utils_test::TestEnvironment env(40);
-        REQUIRE(env.is_valid());
-        REQUIRE(!create_pfw_gz(env, 40).empty());
-        dstd::Path out_dir = env.dir() / "out";
+        dstd::Path out_dir = f.env().dir() / "out";
         REQUIRE(dstd::fs::create_directories(out_dir).has_value());
         dstd::Path report = out_dir / "report.jsonl.gz";
 
-        dftu_utils_test::ProcessResult r = run_capture_stderr(
-            run, {dstd::String(env.dir().str()), "--plugin", plugin, "--parg",
-                  "out=" + dstd::String(report.str())});
-        CHECK(r.exit_code == 0);
-        long lines = first_capture(r.text, "duration_report: lines=([0-9]+)");
+        const dstd::String text =
+            run_ok(f, {"--parg", "out=" + dstd::String(report.str())});
+        const long lines =
+            first_capture(text, "duration_report: lines=([0-9]+)");
         CHECK(lines >= 1);
 
-        dstd::String text;
-        REQUIRE(read_gzip_text(report, text));
-        long total = 0;
-        int rows = 0;
-        std::regex row("\\{\"log2_us\":[0-9]+,\"count\":([0-9]+)\\}\n");
-        for (std::regex_iterator<dstd::String::const_iterator>
-                 it(text.cbegin(), text.cend(), row),
-             end;
-             it != end; ++it) {
-            total += dftu_utils_test::to_number<long>(
-                dstd::String((*it)[1].first, (*it)[1].second));
-            ++rows;
-        }
-        CHECK(rows == lines);
-        CHECK(total == 40);
+        dstd::String report_text;
+        REQUIRE(read_gzip_text(report, report_text));
+        const CaptureSum rows = summed_captures(
+            report_text,
+            std::regex("\\{\"log2_us\":[0-9]+,\"count\":([0-9]+)\\}\\n"));
+        CHECK(rows.count == lines);
+        CHECK(rows.total == 40);
     }
 
     TEST_CASE("query_filter plugin (C++ SDK, F builder, no query-lib link)") {
-        dstd::String run =
-            env_or_probe("DFTRACER_UTILS_RUN_PATH", "dftracer_run");
-        dstd::String plugin = env_or_probe(
-            "DFTRACER_UTILS_QUERY_FILTER_PLUGIN_PATH", "query_filter.so");
-        if (run.empty() || plugin.empty()) {
-            MESSAGE("dftracer_run or query_filter plugin not found, skipping.");
-            return;
-        }
+        auto f = run_with_plugin("DFTRACER_UTILS_QUERY_FILTER_PLUGIN_PATH",
+                                 "query_filter.so", 50);
+        if (!f.is_ready()) return;
 
         // Generator durations are 100 + i*10 for i in 1..N, so `dur > 300`
         // matches i > 20. With N=50 that is 30 of 50 events: proof the plugin's
         // F("dur") > 300 predicate was rendered, parsed host-side, and applied.
-        dftu_utils_test::TestEnvironment env(50);
-        REQUIRE(env.is_valid());
-        REQUIRE(!create_pfw_gz(env, 50).empty());
-
-        const auto r = run_capture_stderr(
-            run, {dstd::String(env.dir().str()), "--plugin", plugin});
-        CHECK(r.exit_code == 0);
-        long matched = first_capture(r.text, "matched=([0-9]+)");
-        long total = first_capture(r.text, "total=([0-9]+)");
-        CHECK(total == 50);
-        CHECK(matched == 30);
-        MESSAGE("query_filter: " << r.text);
+        const dstd::String text = run_ok(f);
+        CHECK(first_capture(text, "total=([0-9]+)") == 50);
+        CHECK(first_capture(text, "matched=([0-9]+)") == 30);
+        MESSAGE("query_filter: " << text);
     }
 
     TEST_CASE("consumer reads the producer's per-batch value over a port") {
-        dstd::String run =
-            env_or_probe("DFTRACER_UTILS_RUN_PATH", "dftracer_run");
-        dstd::String producer =
-            env_or_probe("DFTRACER_UTILS_PERBATCH_PRODUCER_PLUGIN_PATH",
-                         "perbatch_producer.so");
-        dstd::String consumer =
-            env_or_probe("DFTRACER_UTILS_PERBATCH_CONSUMER_PLUGIN_PATH",
-                         "perbatch_consumer.so");
-        if (run.empty() || producer.empty() || consumer.empty()) {
-            MESSAGE("dftracer_run or perbatch plugins not found, skipping.");
-            return;
-        }
-
         const int N = 30;
-        dftu_utils_test::TestEnvironment env(N);
-        REQUIRE(env.is_valid());
-        REQUIRE(!create_pfw_gz(env, N).empty());
+        dftu_utils_test::ToolFixture f(
+            {{"DFTRACER_UTILS_RUN_PATH", "dftracer_run"},
+             {"DFTRACER_UTILS_PERBATCH_CONSUMER_PLUGIN_PATH",
+              "perbatch_consumer.so"},
+             {"DFTRACER_UTILS_PERBATCH_PRODUCER_PLUGIN_PATH",
+              "perbatch_producer.so"}},
+            N);
+        if (!f.is_ready()) return;
 
         // Consumer first on the command line: the fold order comes from the
         // declared provides/consumes, so the producer still runs first.
-        dftu_utils_test::ProcessResult r =
-            run_capture_stderr(run, {dstd::String(env.dir().str()), "--plugin",
-                                     consumer, "--plugin", producer});
-        CHECK(r.exit_code == 0);
-        CHECK(r.text.find("perbatch_consumer: WIRED") != dstd::String::npos);
+        const dstd::String text = run_wired(f, "perbatch_consumer: WIRED");
         // Every generated event carries a duration, so the producer's summed
         // per-batch counts equal the event total; a value only the producer's
         // publishes could have supplied.
-        long total = first_capture(r.text, "total=([0-9]+)");
-        CHECK(total == N);
-        MESSAGE("perbatch wired: " << r.text);
+        CHECK(first_capture(text, "total=([0-9]+)") == N);
+        MESSAGE("perbatch wired: " << text);
     }
 
     TEST_CASE("consumer alone fails before scanning (no producer)") {
-        dstd::String run =
-            env_or_probe("DFTRACER_UTILS_RUN_PATH", "dftracer_run");
-        dstd::String consumer =
-            env_or_probe("DFTRACER_UTILS_PERBATCH_CONSUMER_PLUGIN_PATH",
-                         "perbatch_consumer.so");
-        if (run.empty() || consumer.empty()) {
-            MESSAGE("dftracer_run or perbatch_consumer plugin not found.");
-            return;
-        }
-
-        dftu_utils_test::TestEnvironment env(20);
-        REQUIRE(env.is_valid());
-        REQUIRE(!create_pfw_gz(env, 20).empty());
-
-        dftu_utils_test::ProcessResult r = run_capture_stderr(
-            run, {dstd::String(env.dir().str()), "--plugin", consumer});
-        CHECK(r.exit_code != 0);
-        CHECK(r.text.find("com.example.perbatch_dur") != dstd::String::npos);
-        CHECK(r.text.find("no loaded plugin provides") != dstd::String::npos);
-        MESSAGE("perbatch unmet: " << r.text);
+        check_consumer_alone_fails(
+            "DFTRACER_UTILS_PERBATCH_CONSUMER_PLUGIN_PATH",
+            "perbatch_consumer.so", "com.example.perbatch_dur");
     }
 
     TEST_CASE("consumer reads producer's cross-worker-merged accumulator") {
-        dstd::String run =
-            env_or_probe("DFTRACER_UTILS_RUN_PATH", "dftracer_run");
-        dstd::String producer =
-            env_or_probe("DFTRACER_UTILS_DUR_STATS_PRODUCER_PLUGIN_PATH",
-                         "dur_stats_producer.so");
-        dstd::String consumer =
-            env_or_probe("DFTRACER_UTILS_DUR_STATS_CONSUMER_PLUGIN_PATH",
-                         "dur_stats_consumer.so");
-        if (run.empty() || producer.empty() || consumer.empty()) {
-            MESSAGE("dftracer_run or dur_stats plugins not found, skipping.");
-            return;
-        }
-
         const int N = 60;
-        dftu_utils_test::TestEnvironment env(N);
-        REQUIRE(env.is_valid());
-        REQUIRE(!create_pfw_gz(env, N).empty());
+        dftu_utils_test::ToolFixture f(
+            {{"DFTRACER_UTILS_RUN_PATH", "dftracer_run"},
+             {"DFTRACER_UTILS_DUR_STATS_CONSUMER_PLUGIN_PATH",
+              "dur_stats_consumer.so"},
+             {"DFTRACER_UTILS_DUR_STATS_PRODUCER_PLUGIN_PATH",
+              "dur_stats_producer.so"}},
+            N);
+        if (!f.is_ready()) return;
 
         // Consumer first on the command line: agg_result still finds the
         // producer's merged accumulator because the fold order is derived.
-        dftu_utils_test::ProcessResult r =
-            run_capture_stderr(run, {dstd::String(env.dir().str()), "--plugin",
-                                     consumer, "--plugin", producer});
-        CHECK(r.exit_code == 0);
-        CHECK(r.text.find("dur_stats_consumer: WIRED") != dstd::String::npos);
+        const dstd::String text = run_wired(f, "dur_stats_consumer: WIRED");
         // The merged count equals the whole-scan event count only if every
         // worker slice's accumulator was folded into one; a per-slice count
         // could not reach it. The max is the largest duration, so it is
         // positive.
-        long count = first_capture(r.text, "count=([0-9]+)");
-        CHECK(count == N);
+        CHECK(first_capture(text, "count=([0-9]+)") == N);
         std::match_results<dstd::String::const_iterator> m;
-        REQUIRE(std::regex_search(r.text, m, std::regex("max=([0-9.]+)")));
+        REQUIRE(std::regex_search(text, m, std::regex("max=([0-9.]+)")));
         CHECK(dftu_utils_test::to_number<double>(
                   dstd::String(m[1].first, m[1].second)) > 0.0);
-        MESSAGE("dur_stats wired: " << r.text);
+        MESSAGE("dur_stats wired: " << text);
     }
 
     TEST_CASE("dur_stats consumer alone fails before scanning") {
-        dstd::String run =
-            env_or_probe("DFTRACER_UTILS_RUN_PATH", "dftracer_run");
-        dstd::String consumer =
-            env_or_probe("DFTRACER_UTILS_DUR_STATS_CONSUMER_PLUGIN_PATH",
-                         "dur_stats_consumer.so");
-        if (run.empty() || consumer.empty()) {
-            MESSAGE("dftracer_run or dur_stats_consumer plugin not found.");
-            return;
-        }
-
-        dftu_utils_test::TestEnvironment env(20);
-        REQUIRE(env.is_valid());
-        REQUIRE(!create_pfw_gz(env, 20).empty());
-
-        dftu_utils_test::ProcessResult r = run_capture_stderr(
-            run, {dstd::String(env.dir().str()), "--plugin", consumer});
-        CHECK(r.exit_code != 0);
-        CHECK(r.text.find("com.example.dur_stats") != dstd::String::npos);
-        CHECK(r.text.find("no loaded plugin provides") != dstd::String::npos);
-        MESSAGE("dur_stats unmet: " << r.text);
+        check_consumer_alone_fails(
+            "DFTRACER_UTILS_DUR_STATS_CONSUMER_PLUGIN_PATH",
+            "dur_stats_consumer.so", "com.example.dur_stats");
     }
 
     TEST_CASE("--describe prints provides/consumes without a trace") {
-        dstd::String run =
-            env_or_probe("DFTRACER_UTILS_RUN_PATH", "dftracer_run");
-        dstd::String producer =
-            env_or_probe("DFTRACER_UTILS_DUR_STATS_PRODUCER_PLUGIN_PATH",
-                         "dur_stats_producer.so");
-        dstd::String consumer =
-            env_or_probe("DFTRACER_UTILS_DUR_STATS_CONSUMER_PLUGIN_PATH",
-                         "dur_stats_consumer.so");
-        if (run.empty() || producer.empty() || consumer.empty()) {
-            MESSAGE("dftracer_run or dur_stats plugins not found, skipping.");
-            return;
-        }
+        dftu_utils_test::ToolFixture f(
+            {{"DFTRACER_UTILS_RUN_PATH", "dftracer_run"},
+             {"DFTRACER_UTILS_DUR_STATS_PRODUCER_PLUGIN_PATH",
+              "dur_stats_producer.so"},
+             {"DFTRACER_UTILS_DUR_STATS_CONSUMER_PLUGIN_PATH",
+              "dur_stats_consumer.so"}},
+            0);
+        if (!f.is_ready()) return;
 
         // No input path at all: --describe must not require a trace, an
         // index, or a directory argument.
-        dftu_utils_test::ProcessResult r = run_capture_stderr(
-            run, {"--describe", "--plugin", producer, "--plugin", consumer});
+        dftu_utils_test::ProcessResult r = f.describe();
         CHECK(r.exit_code == 0);
-        CHECK(r.text.find("plugin: " + producer) != dstd::String::npos);
-        CHECK(r.text.find("plugin: " + consumer) != dstd::String::npos);
-        CHECK(r.text.find("provides: com.example.dur_stats") !=
-              dstd::String::npos);
-        CHECK(r.text.find("consumes: com.example.dur_stats") !=
-              dstd::String::npos);
-        // Neither dur_stats plugin registers an op, so the line is present
-        // and reads none rather than being omitted.
-        CHECK(r.text.find("ops: (none)") != dstd::String::npos);
-        // Neither declares its config keys, so describe says so rather than
-        // implying an empty but declared set.
-        CHECK(r.text.find("config: (undeclared)") != dstd::String::npos);
+        dftu_utils_test::check_all(
+            r.text, {"plugin: " + f.at(1), "plugin: " + f.at(2),
+                     "provides: com.example.dur_stats",
+                     "consumes: com.example.dur_stats",
+                     // Neither dur_stats plugin registers an op, so the line
+                     // is present and reads none rather than being omitted.
+                     "ops: (none)",
+                     // Neither declares its config keys, so describe says so
+                     // rather than implying an empty but declared set.
+                     "config: (undeclared)"});
         MESSAGE("describe: " << r.text);
     }
 
     TEST_CASE("--describe lists an example plugin's udfs and fold state") {
-        dstd::String run =
-            env_or_probe("DFTRACER_UTILS_RUN_PATH", "dftracer_run");
-        dstd::String udfs = env_or_probe(
-            "DFTRACER_UTILS_DURATION_UDFS_PLUGIN_PATH", "duration_udfs.so");
-        if (run.empty() || udfs.empty()) {
-            MESSAGE("dftracer_run or duration_udfs not found, skipping.");
-            return;
-        }
+        dftu_utils_test::ToolFixture f(
+            {{"DFTRACER_UTILS_RUN_PATH", "dftracer_run"},
+             {"DFTRACER_UTILS_DURATION_UDFS_PLUGIN_PATH", "duration_udfs.so"}},
+            0);
+        if (!f.is_ready()) return;
 
-        const auto r =
-            run_capture_stderr(run, {"--describe", "--plugin", udfs});
+        const auto r = f.describe();
         CHECK(r.exit_code == 0);
-        CHECK(r.text.find("udfs: ") != dstd::String::npos);
-        CHECK(r.text.find("to_ms") != dstd::String::npos);
-        // The kind lines exist for every kind, even the ones this plugin
-        // registers none of, so a reader sees the whole list.
-        CHECK(r.text.find("sinks: (none)") != dstd::String::npos);
-        CHECK(r.text.find("providers: (none)") != dstd::String::npos);
+        dftu_utils_test::check_all(r.text,
+                                   {"udfs: ", "to_ms",
+                                    // The kind lines exist for every kind, even
+                                    // the ones this plugin registers none of,
+                                    // so a reader sees the whole list.
+                                    "sinks: (none)", "providers: (none)"});
         MESSAGE("describe: " << r.text);
     }
 
     TEST_CASE("--describe on a plugin that fails to load reports the error") {
-        dstd::String run =
-            env_or_probe("DFTRACER_UTILS_RUN_PATH", "dftracer_run");
-        if (run.empty()) {
-            MESSAGE("dftracer_run not found, skipping.");
-            return;
-        }
+        dftu_utils_test::ToolFixture f(
+            {{"DFTRACER_UTILS_RUN_PATH", "dftracer_run"}}, 0);
+        if (!f.is_ready()) return;
 
         dftu_utils_test::ProcessResult r = run_capture_stderr(
-            run, {"--describe", "--plugin", "/no/such/plugin.so"});
+            f.tool(), {"--describe", "--plugin", "/no/such/plugin.so"});
         CHECK(r.exit_code != 0);
         CHECK(!r.text.empty());
     }
 
     TEST_CASE("missing plugin path fails cleanly") {
-        dstd::String run =
-            env_or_probe("DFTRACER_UTILS_RUN_PATH", "dftracer_run");
-        if (run.empty()) {
-            MESSAGE("dftracer_run not found, skipping.");
-            return;
-        }
-        dftu_utils_test::TestEnvironment env(10);
-        REQUIRE(env.is_valid());
-        REQUIRE(!create_pfw_gz(env, 10).empty());
+        dftu_utils_test::ToolFixture f(
+            {{"DFTRACER_UTILS_RUN_PATH", "dftracer_run"}}, 10);
+        if (!f.is_ready()) return;
 
-        dftu_utils_test::ProcessResult r = run_capture_stderr(
-            run,
-            {dstd::String(env.dir().str()), "--plugin", "/no/such/plugin.so"});
+        dftu_utils_test::ProcessResult r =
+            f.run_with_plugins({"--plugin", "/no/such/plugin.so"});
         CHECK(r.exit_code != 0);
     }
 }

@@ -213,8 +213,7 @@ TEST_CASE("file system: a missing file reports NotFound through the seam") {
     auto body = [&]() -> coro::CoroTask<void> {
         auto read =
             co_await runtime::fs::read_file(dstd::PathView("mem://bucket/no"));
-        REQUIRE_FALSE(read.has_value());
-        CHECK(read.error().is(dstd::Condition::NotFound));
+        dftu_utils_test::expect_condition(read, dstd::Condition::NotFound);
     };
     dftu_utils_test::ok(rt.block_on(body()));
 }
@@ -225,8 +224,8 @@ TEST_CASE("file system: an unknown scheme is an error everywhere") {
     CHECK_FALSE(runtime::fs::file_system_for(path).has_value());
     auto body = [&]() -> coro::CoroTask<void> {
         auto read = co_await runtime::fs::read_file(path);
-        REQUIRE_FALSE(read.has_value());
-        CHECK(read.error().is(dstd::Condition::InvalidArgument));
+        dftu_utils_test::expect_condition(read,
+                                          dstd::Condition::InvalidArgument);
         auto stat = co_await runtime::fs::stat(path);
         CHECK_FALSE(stat.has_value());
     };
@@ -234,8 +233,8 @@ TEST_CASE("file system: an unknown scheme is an error everywhere") {
     dftu_utils_test::ok(rt.block_on(
         coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
             auto found = co_await runtime::fs::find_all(scope, path);
-            REQUIRE_FALSE(found.has_value());
-            CHECK(found.error().is(dstd::Condition::InvalidArgument));
+            dftu_utils_test::expect_condition(found,
+                                              dstd::Condition::InvalidArgument);
         })));
 }
 
@@ -270,18 +269,14 @@ TEST_CASE(
     Runtime rt(ExecutorConfig{.thread_count = 2}, false);
     auto body = [&]() -> coro::CoroTask<void> {
         auto missing = co_await runtime::fs::exists(dir);
-        REQUIRE(missing.has_value());
-        CHECK_FALSE(*missing);
+        CHECK_FALSE(dftu_utils_test::ok(missing));
 
         auto made = co_await runtime::fs::create_directories(dir);
-        REQUIRE(made.has_value());
-        CHECK(*made);
+        CHECK(dftu_utils_test::ok(made));
         auto present = co_await runtime::fs::exists(dir);
-        REQUIRE(present.has_value());
-        CHECK(*present);
+        CHECK(dftu_utils_test::ok(present));
         auto again = co_await runtime::fs::create_directories(dir);
-        REQUIRE(again.has_value());
-        CHECK_FALSE(*again);
+        CHECK_FALSE(dftu_utils_test::ok(again));
 
         auto written = co_await runtime::fs::write_file(file, "x");
         REQUIRE(written.has_value());
@@ -290,11 +285,9 @@ TEST_CASE(
         CHECK_FALSE(under_file.has_value());
 
         auto removed = co_await runtime::fs::remove(file);
-        REQUIRE(removed.has_value());
-        CHECK(*removed);
+        CHECK(dftu_utils_test::ok(removed));
         auto gone = co_await runtime::fs::remove(file);
-        REQUIRE(gone.has_value());
-        CHECK_FALSE(*gone);
+        CHECK_FALSE(dftu_utils_test::ok(gone));
         auto not_empty = co_await runtime::fs::remove(inner_dir);
         CHECK_FALSE(not_empty.has_value());
     };

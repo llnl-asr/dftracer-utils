@@ -31,6 +31,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <testing_utilities.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -192,14 +193,8 @@ void fill_pattern(char* out, std::size_t size, int seed) {
 class TempFile {
    public:
     TempFile() {
-        const dstd::Path tmpl =
-            dstd::fs::temp_directory() / "dftu_uring_ring_XXXXXX";
-        const std::size_t size = tmpl.str().size() < sizeof(path_)
-                                     ? tmpl.str().size()
-                                     : sizeof(path_) - 1;
-        std::memcpy(path_, tmpl.c_str(), size);
-        path_[size] = '\0';
-        fd_ = ::mkstemp(path_);
+        fd_ = ::mkstemp(dftu_utils_test::temp_template(
+            path_, dstd::fs::temp_directory(), "dftu_uring_ring_XXXXXX"));
         REQUIRE(fd_ >= 0);
     }
     ~TempFile() {

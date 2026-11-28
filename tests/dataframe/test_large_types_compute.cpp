@@ -50,24 +50,14 @@ TEST_SUITE("dataframe_large_types_compute") {
         REQUIRE(s.valid());
 
         Series eq = s.str_eq("foo");
-        REQUIRE(eq.valid());
-        REQUIRE(eq.length() == 4);
-        const std::uint8_t* bits = eq.data<std::uint8_t>();
-        REQUIRE(bits != nullptr);
-        CHECK(bit(eq, 0) == true);
-        CHECK(bit(eq, 1) == false);
-        CHECK(bit(eq, 2) == true);
-        CHECK(bit(eq, 3) == false);
+        const bool WANT_EQ[] = {true, false, true, false};
+        check_bits(eq, WANT_EQ);
 
         dftu_series* ne = dftu_series_logical_not(eq.handle());
         REQUIRE(ne != nullptr);
         Series neq{ne};
-        const std::uint8_t* nbits = neq.data<std::uint8_t>();
-        REQUIRE(nbits != nullptr);
-        CHECK(bit(neq, 0) == false);
-        CHECK(bit(neq, 1) == true);
-        CHECK(bit(neq, 2) == false);
-        CHECK(bit(neq, 3) == true);
+        const bool WANT_NE[] = {false, true, false, true};
+        check_bits(neq, WANT_NE);
     }
 
     TEST_CASE(
@@ -76,13 +66,8 @@ TEST_SUITE("dataframe_large_types_compute") {
         Series s = make_large_utf8({"hello world", "goodbye", "worldly"});
         REQUIRE(s.valid());
         Series mask = s.str_contains("world");
-        REQUIRE(mask.valid());
-        REQUIRE(mask.length() == 3);
-        const std::uint8_t* bits = mask.data<std::uint8_t>();
-        REQUIRE(bits != nullptr);
-        CHECK(bit(mask, 0) == true);
-        CHECK(bit(mask, 1) == false);
-        CHECK(bit(mask, 2) == true);
+        const bool WANT[] = {true, false, true};
+        check_bits(mask, WANT);
     }
 
     TEST_CASE("LargeString: normalize, translate and wrap run on the column") {
@@ -116,14 +101,8 @@ TEST_SUITE("dataframe_large_types_compute") {
         REQUIRE(s.valid());
         REQUIRE(needles.valid());
         Series mask = s.is_in(needles);
-        REQUIRE(mask.valid());
-        REQUIRE(mask.length() == 4);
-        const std::uint8_t* bits = mask.data<std::uint8_t>();
-        REQUIRE(bits != nullptr);
-        CHECK(bit(mask, 0) == false);
-        CHECK(bit(mask, 1) == true);
-        CHECK(bit(mask, 2) == false);
-        CHECK(bit(mask, 3) == true);
+        const bool WANT[] = {false, true, false, true};
+        check_bits(mask, WANT);
     }
 
     TEST_CASE(

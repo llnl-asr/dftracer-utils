@@ -36,14 +36,8 @@ dstd::String find_info_binary() {
 
 TEST_SUITE("DFTracerInfo") {
     TEST_CASE("binary exists") {
-        auto binary = find_info_binary();
-        if (binary.empty()) {
-            MESSAGE(
-                "dftracer_info binary not found, skipping. "
-                "Set DFTRACER_UTILS_INFO_PATH env to specify location.");
-            return;
-        }
-        CHECK(!binary.empty());
+        dftu_utils_test::check_binary_exists(
+            find_info_binary(), "dftracer_info", "DFTRACER_UTILS_INFO_PATH");
     }
 
     TEST_CASE("info single file") {
@@ -61,20 +55,8 @@ TEST_SUITE("DFTracerInfo") {
     }
 
     TEST_CASE("info with directory") {
-        auto binary = find_info_binary();
-        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_info");
-
-        dftu_utils_test::TestEnvironment env(100);
-        REQUIRE(env.is_valid());
-
-        for (int i = 0; i < 2; ++i) {
-            auto f = dftu_utils_test::create_pfw_gz(env, 20, i);
-            REQUIRE(!f.empty());
-        }
-
-        int rc =
-            dftu_utils_test::run_tool(binary, {dstd::String(env.dir().str())});
-        CHECK(rc == 0);
+        dftu_utils_test::run_over_traces("DFTRACER_UTILS_INFO_PATH",
+                                         "dftracer_info", 2, 20);
     }
 
     TEST_CASE("info detailed query produces more output") {

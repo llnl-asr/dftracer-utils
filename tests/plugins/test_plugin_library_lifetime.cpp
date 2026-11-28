@@ -44,20 +44,24 @@ struct Marker : plugin_test::Marker {
                               "LIFETIME_PLUGIN_MARKER") {}
 };
 
+/// Loads the lifetime plugin and keeps it loaded until the value goes away.
+dstd::Optional<plugins::host::Plugins> load_lifetime_plugin() {
+    auto built = plugins::host::Plugins::Builder()
+                     .add(dstd::Path(LIFETIME_PLUGIN_PATH))
+                     .build();
+    REQUIRE(built.has_value());
+    dstd::Optional<plugins::host::Plugins> loaded;
+    loaded = std::move(built).value();
+    return loaded;
+}
+
 }  // namespace
 
 TEST_CASE("a plan keeps the plugin library loaded after the plugin unloads") {
     Marker marker;
     REQUIRE(marker.ok());
 
-    dstd::Optional<plugins::host::Plugins> loaded;
-    {
-        auto built = plugins::host::Plugins::Builder()
-                         .add(dstd::Path(LIFETIME_PLUGIN_PATH))
-                         .build();
-        REQUIRE(built.has_value());
-        loaded = std::move(built).value();
-    }
+    dstd::Optional<plugins::host::Plugins> loaded = load_lifetime_plugin();
     REQUIRE(library_mapped());
 
     dftu_lazyframe* source =
@@ -112,14 +116,7 @@ TEST_CASE("a plan keeps a plugin op and its library after the plugin unloads") {
     Marker marker;
     REQUIRE(marker.ok());
 
-    dstd::Optional<plugins::host::Plugins> loaded;
-    {
-        auto built = plugins::host::Plugins::Builder()
-                         .add(dstd::Path(LIFETIME_PLUGIN_PATH))
-                         .build();
-        REQUIRE(built.has_value());
-        loaded = std::move(built).value();
-    }
+    dstd::Optional<plugins::host::Plugins> loaded = load_lifetime_plugin();
 
     dataframe::DataFrame df;
     df.names = dstd::make_shared_strings({"id"});

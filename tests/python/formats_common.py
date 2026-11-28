@@ -10,6 +10,8 @@ from collections.abc import Mapping
 
 import pytest
 
+from dftracer.utils.errors import DFTUtilsReaderError
+
 _PEAK_SCRIPT = textwrap.dedent(
     """
     import resource, sys
@@ -54,6 +56,26 @@ def assert_read_records_holds_about_one_batch(fmt, path, count, size):
     # while it reads the next.
     assert after - before < 3 * batch_bytes
     assert after - before < size // 3
+
+
+def assert_both_readers_reject(fmt, text):
+    """``fmt.parse`` and ``fmt.loads`` both raise a reader error for ``text``."""
+    with pytest.raises(DFTUtilsReaderError):
+        fmt.parse(text)
+    with pytest.raises(DFTUtilsReaderError):
+        fmt.loads(text)
+
+
+def assert_a_syntax_error_names_the_line(fmt, tmp_path, whole, records):
+    """``whole`` and ``records`` are ``(name, text, match)``: the whole-file read
+    and the record read of ``fmt`` both raise a reader error that names the file
+    and the line of the mistake."""
+    reads = (fmt.read, lambda path: list(fmt.read_records(path)))
+    for read, (name, text, match) in zip(reads, (whole, records)):
+        path = tmp_path / name
+        path.write_text(text)
+        with pytest.raises(DFTUtilsReaderError, match=match):
+            read(path)
 
 
 def parse_large_array(module, count):

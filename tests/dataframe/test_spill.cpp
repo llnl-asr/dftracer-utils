@@ -52,6 +52,20 @@ dstd::UniquePtr<spill::Reader> open_reader(dstd::CStringView path) {
     return dftu_utils_test::ok(spill::Reader::open(path));
 }
 
+// `cols` as `count` morsels of `rows` rows in run file `run` of a fresh spill
+// directory, whose lifetime the caller keeps through the returned owner.
+dstd::SharedPtr<spill::Dir> write_morsels(std::int64_t rows,
+                                          dstd::Span<const Series> cols,
+                                          std::int64_t count, int run = 0) {
+    auto dir = make_dir();
+    const dstd::Path path = dir->run_path(run);
+    auto w = open_writer(path);
+    for (std::int64_t i = 0; i < count; ++i)
+        dftu_utils_test::ok(w.write(cols, rows));
+    dftu_utils_test::ok(w.close());
+    return dir;
+}
+
 dstd::Result<void> drain_run(dstd::CStringView path) {
     auto reader = spill::Reader::open(path);
     if (!reader) return reader.error();
@@ -117,15 +131,8 @@ TEST_SUITE("spill") {
         cols.push_back(Series::flat_f64(b.data(), 4));
         cols.push_back(Series::strings(s));
 
-        const auto dir_owner = make_dir();
-        spill::Dir& dir = *dir_owner;
-        const dstd::Path path = dir.run_path(0);
-        {
-            auto w = open_writer(path);
-            dftu_utils_test::ok(w.write(cols, 4));
-            dftu_utils_test::ok(w.write(cols, 4));  // two morsels in one run
-            dftu_utils_test::ok(w.close());
-        }
+        const auto dir_owner = write_morsels(4, cols, 2);
+        const dstd::Path path = dir_owner->run_path(0);
 
         auto r = open_reader(path);
         int morsels = 0;
@@ -175,15 +182,8 @@ TEST_SUITE("spill") {
 
         auto round_trip = [&](dstd::CStringView mode, std::uintmax_t* bytes) {
             Env env(mode);
-            const auto dir_owner = make_dir();
-            spill::Dir& dir = *dir_owner;
-            const dstd::Path path = dir.run_path(0);
-            {
-                auto w = open_writer(path);
-                dftu_utils_test::ok(w.write(cols, N));
-                dftu_utils_test::ok(w.write(cols, N));
-                dftu_utils_test::ok(w.close());
-            }
+            const auto dir_owner = write_morsels(N, cols, 2);
+            const dstd::Path path = dir_owner->run_path(0);
             *bytes = dstd::fs::file_size(path).value();
             auto r = open_reader(path);
             int morsels = 0;
@@ -222,14 +222,8 @@ TEST_SUITE("spill") {
         dstd::Vector<Series> cols;
         cols.push_back(text.as_json());
         cols.push_back(Series::strings(dstd::Vector<dstd::String>{"x", "y"}));
-        const auto dir_owner = make_dir();
-        spill::Dir& dir = *dir_owner;
-        const dstd::Path path = dir.run_path(0);
-        {
-            auto w = open_writer(path);
-            dftu_utils_test::ok(w.write(cols, 2));
-            dftu_utils_test::ok(w.close());
-        }
+        const auto dir_owner = write_morsels(2, cols, 1);
+        const dstd::Path path = dir_owner->run_path(0);
         auto r = open_reader(path);
         auto m = run(r->next(0));
         REQUIRE(m);
@@ -301,15 +295,8 @@ TEST_SUITE("spill errors") {
         dstd::Vector<std::int64_t> a{1, 2, 3, 4, 5, 6, 7, 8};
         dstd::Vector<Series> cols;
         cols.push_back(Series::flat_i64(a.data(), 8));
-        const auto dir_owner = make_dir();
-        spill::Dir& dir = *dir_owner;
-        const dstd::Path path = dir.run_path(0);
-        {
-            auto w = open_writer(path);
-            dftu_utils_test::ok(w.write(cols, 8));
-            dftu_utils_test::ok(w.write(cols, 8));
-            dftu_utils_test::ok(w.close());
-        }
+        const auto dir_owner = write_morsels(8, cols, 2);
+        const dstd::Path path = dir_owner->run_path(0);
         const std::uintmax_t full = dstd::fs::file_size(path).value();
         CHECK(drain_run(path).has_value());
         // Cut inside the second morsel's payload, then inside its header.

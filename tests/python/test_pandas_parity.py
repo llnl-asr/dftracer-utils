@@ -28,6 +28,7 @@ from .parity_common import (  # noqa: E402
     load_findings,
     norm_pandas,
     resolve,
+    run_pair,
 )
 
 # pandas 2 warns about behaviours it deprecates (argsort over NA, apply over
@@ -612,26 +613,14 @@ def _run(kind, method, letter, args, kwargs, side):
 @pytest.mark.parametrize("kind,method,letter,args,kwargs", PARAMS)
 def test_matches_pandas(kind, method, letter, args, kwargs):
     skip_below_pandas3()
-    theirs_err = ours_err = None
-    try:
-        theirs = _run(kind, method, letter, args, kwargs, "pandas")
-    except Exception as e:  # noqa: BLE001
-        theirs_err = e
-    try:
-        ours = _run(kind, method, letter, args, kwargs, "ours")
-    except Exception as e:  # noqa: BLE001
-        ours_err = e
-    if theirs_err is not None:
-        if ours_err is None:
-            pytest.fail(f"[raises] pandas raised {type(theirs_err).__name__}, ours returned")
-        if not isinstance(ours_err, type(theirs_err)):
-            pytest.fail(
-                f"[raises] pandas raised {type(theirs_err).__name__}, "
-                f"ours {type(ours_err).__name__}: {ours_err}"
-            )
+    pair = run_pair(
+        "pandas",
+        lambda: _run(kind, method, letter, args, kwargs, "pandas"),
+        lambda: _run(kind, method, letter, args, kwargs, "ours"),
+    )
+    if pair is None:
         return
-    if ours_err is not None:
-        pytest.fail(f"[error] ours raised {type(ours_err).__name__}: {ours_err}")
+    theirs, ours = pair
     if kind == "groupby" and isinstance(theirs, (pd.Series, pd.DataFrame)):
         # Both sides are indexed by the group keys (as_index=True); compare
         # the index names, then the keys as columns.

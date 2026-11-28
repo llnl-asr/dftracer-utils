@@ -23,14 +23,36 @@
 
 using namespace dftracer::utils;
 
+// Helper: a fresh temp file with `content` written at offset 0; the path goes
+// to `path` and the file's open fd comes back.
+static int temp_file(dstd::String& path, dstd::StringView content = "") {
+    char tmpl[] = "/tmp/dftracer_io_XXXXXX";
+    const int fd = ::mkstemp(tmpl);
+    REQUIRE(fd >= 0);
+    path = dstd::String(tmpl);
+    if (!content.empty()) {
+        REQUIRE(::write(fd, content.data(), content.size()) ==
+                static_cast<ssize_t>(content.size()));
+    }
+    return fd;
+}
+
 // Helper: create a temp file with known content, return path.
 static dstd::String create_temp_file(dstd::StringView content) {
-    char path[] = "/tmp/dftracer_io_test_XXXXXX";
-    int fd = ::mkstemp(path);
-    REQUIRE(fd >= 0);
-    ssize_t written = ::write(fd, content.data(), content.size());
-    REQUIRE(written == static_cast<ssize_t>(content.size()));
-    return dstd::String(path);
+    dstd::String path;
+    temp_file(path, content);
+    return path;
+}
+
+// Helper: the bytes of `fd` from its start, which must be the `want` bytes a
+// case wrote there.
+static dstd::String text_of(int fd, dstd::StringView want) {
+    char buf[256] = {};
+    ::lseek(fd, 0, SEEK_SET);
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    CHECK(n == static_cast<ssize_t>(want.size()));
+    REQUIRE(n >= 0);
+    return dstd::String(buf, static_cast<std::size_t>(n));
 }
 
 // Helper: open a path for reading and check that it opened.
@@ -50,6 +72,12 @@ struct IovecPair {
         iov[1].iov_base = second;
         iov[1].iov_len = second_size;
     }
+
+    // The two parts of the vector as written by writev and pwritev are the
+    // text of `first` and `second`, which this only borrows.
+    IovecPair(dstd::StringView first, dstd::StringView second)
+        : IovecPair(const_cast<char*>(first.data()), first.size(),
+                    const_cast<char*>(second.data()), second.size()) {}
 };
 
 static void check_pipe_holds_and_close(int (&pipefd)[2],
@@ -128,9 +156,8 @@ TEST_CASE("AsyncIO - sync fallback: read without executor") {
 }
 
 TEST_CASE("AsyncIO - sync fallback: write without executor") {
-    char path[] = "/tmp/dftracer_io_write_XXXXXX";
-    int fd = ::mkstemp(path);
-    REQUIRE(fd >= 0);
+    dstd::String path;
+    const int fd = temp_file(path);
 
     dstd::String data = "write test data";
     auto awaitable = runtime::io::write(fd, data.data(), data.size());
@@ -138,13 +165,9 @@ TEST_CASE("AsyncIO - sync fallback: write without executor") {
     CHECK(awaitable.result == static_cast<ssize_t>(data.size()));
 
     // Read back and verify
-    char buf[64] = {};
-    ::lseek(fd, 0, SEEK_SET);
-    ssize_t n = ::read(fd, buf, sizeof(buf));
-    CHECK(n == static_cast<ssize_t>(data.size()));
-    CHECK(dstd::String(buf, static_cast<std::size_t>(n)) == data);
+    CHECK(text_of(fd, data) == data);
 
-    ::unlink(path);
+    ::unlink(path.c_str());
 }
 
 TEST_CASE("AsyncIO - sync fallback: open/close without executor") {
@@ -185,14 +208,10 @@ TEST_CASE("AsyncIO - sync fallback: pread without executor") {
 }
 
 TEST_CASE("AsyncIO - sync fallback: pwrite without executor") {
-    char path[] = "/tmp/dftracer_io_pwrite_XXXXXX";
-    int fd = ::mkstemp(path);
-    REQUIRE(fd >= 0);
-
     // Write initial content
+    dstd::String path;
     dstd::String initial = "AAAAAAAAAA";
-    auto wr = ::write(fd, initial.data(), initial.size());
-    REQUIRE(wr == static_cast<ssize_t>(initial.size()));
+    const int fd = temp_file(path, initial);
 
     // Positional write at offset 3
     dstd::String patch = "BBB";
@@ -201,13 +220,9 @@ TEST_CASE("AsyncIO - sync fallback: pwrite without executor") {
     CHECK(awaitable.result == static_cast<ssize_t>(patch.size()));
 
     // Read back and verify
-    char buf[64] = {};
-    ::lseek(fd, 0, SEEK_SET);
-    ssize_t n = ::read(fd, buf, sizeof(buf));
-    CHECK(n == static_cast<ssize_t>(initial.size()));
-    CHECK(dstd::String(buf, static_cast<std::size_t>(n)) == "AAABBBAAAA");
+    CHECK(text_of(fd, "AAABBBAAAA") == "AAABBBAAAA");
 
-    ::unlink(path);
+    ::unlink(path.c_str());
 }
 
 // ============================================================================
@@ -282,9 +297,8 @@ TEST_CASE("AsyncIO - pread fails on pipe (expected ESPIPE)") {
 // ============================================================================
 
 TEST_CASE("AsyncIO - sequential writes advance file position") {
-    char path[] = "/tmp/dftracer_io_seq_write_XXXXXX";
-    int fd = ::mkstemp(path);
-    REQUIRE(fd >= 0);
+    dstd::String path;
+    const int fd = temp_file(path);
 
     // Two sequential writes should append
     dstd::String part1 = "Hello, ";
@@ -298,13 +312,9 @@ TEST_CASE("AsyncIO - sequential writes advance file position") {
     CHECK(a2.result == static_cast<ssize_t>(part2.size()));
 
     // Read back
-    char buf[64] = {};
-    ::lseek(fd, 0, SEEK_SET);
-    ssize_t n = ::read(fd, buf, sizeof(buf));
-    CHECK(n == static_cast<ssize_t>(part1.size() + part2.size()));
-    CHECK(dstd::String(buf, static_cast<std::size_t>(n)) == "Hello, World!");
+    CHECK(text_of(fd, "Hello, World!") == "Hello, World!");
 
-    ::unlink(path);
+    ::unlink(path.c_str());
 }
 
 TEST_CASE("AsyncIO - sequential reads advance file position") {
@@ -357,13 +367,9 @@ TEST_CASE("AsyncIO - pread does not change file position") {
 }
 
 TEST_CASE("AsyncIO - pwrite does not change file position") {
-    char path[] = "/tmp/dftracer_io_pwrite_pos_XXXXXX";
-    int fd = ::mkstemp(path);
-    REQUIRE(fd >= 0);
-
+    dstd::String path;
     dstd::String initial = "AAAAAAAAAA";
-    auto wr = ::write(fd, initial.data(), initial.size());
-    REQUIRE(wr == static_cast<ssize_t>(initial.size()));
+    const int fd = temp_file(path, initial);
 
     // Seek to position 0
     ::lseek(fd, 0, SEEK_SET);
@@ -379,13 +385,9 @@ TEST_CASE("AsyncIO - pwrite does not change file position") {
     CHECK(a2.result == static_cast<ssize_t>(seq.size()));
 
     // Read back; expect "CCAAABBBAA"
-    char buf[64] = {};
-    ::lseek(fd, 0, SEEK_SET);
-    ssize_t n = ::read(fd, buf, sizeof(buf));
-    CHECK(n == static_cast<ssize_t>(initial.size()));
-    CHECK(dstd::String(buf, static_cast<std::size_t>(n)) == "CCAAABBBAA");
+    CHECK(text_of(fd, "CCAAABBBAA") == "CCAAABBBAA");
 
-    ::unlink(path);
+    ::unlink(path.c_str());
 }
 
 // ============================================================================
@@ -423,10 +425,8 @@ TEST_CASE("AsyncIO - async read with executor") {
 }
 
 TEST_CASE("AsyncIO - async write with executor") {
-    char path[] = "/tmp/dftracer_io_async_write_XXXXXX";
-    int tmpfd = ::mkstemp(path);
-    REQUIRE(tmpfd >= 0);
-    ::close(tmpfd);
+    dstd::String path;
+    ::close(temp_file(path));
 
     dstd::String data = "executor async write test!";
 
@@ -453,14 +453,10 @@ TEST_CASE("AsyncIO - async write with executor") {
     CHECK(success.load());
 
     // Read back and verify
-    char buf[128] = {};
     auto rfd_file = open_for_read(path);
-    const int rfd = rfd_file.native_handle();
-    ssize_t n = ::read(rfd, buf, sizeof(buf));
-    CHECK(n == static_cast<ssize_t>(data.size()));
-    CHECK(dstd::String(buf, static_cast<std::size_t>(n)) == data);
+    CHECK(text_of(rfd_file.native_handle(), data) == data);
 
-    ::unlink(path);
+    ::unlink(path.c_str());
 }
 
 TEST_CASE("AsyncIO - async pread with executor") {
@@ -495,13 +491,9 @@ TEST_CASE("AsyncIO - async pread with executor") {
 }
 
 TEST_CASE("AsyncIO - async pwrite with executor") {
-    char path[] = "/tmp/dftracer_io_async_pwrite_XXXXXX";
-    int tmpfd = ::mkstemp(path);
-    REQUIRE(tmpfd >= 0);
+    dstd::String path;
     dstd::String initial = "AAAAAAAAAA";
-    auto wr = ::write(tmpfd, initial.data(), initial.size());
-    REQUIRE(wr == static_cast<ssize_t>(initial.size()));
-    ::close(tmpfd);
+    ::close(temp_file(path, initial));
 
     Runtime rt(2);
 
@@ -526,14 +518,10 @@ TEST_CASE("AsyncIO - async pwrite with executor") {
     CHECK(success.load());
 
     // Read back and verify
-    char buf[64] = {};
     auto rfd_file = open_for_read(path);
-    const int rfd = rfd_file.native_handle();
-    ssize_t n = ::read(rfd, buf, sizeof(buf));
-    CHECK(n == static_cast<ssize_t>(initial.size()));
-    CHECK(dstd::String(buf, static_cast<std::size_t>(n)) == "AAABBBAAAA");
+    CHECK(text_of(rfd_file.native_handle(), "AAABBBAAAA") == "AAABBBAAAA");
 
-    ::unlink(path);
+    ::unlink(path.c_str());
 }
 
 TEST_CASE("AsyncIO - async write to pipe with executor") {
@@ -808,14 +796,12 @@ TEST_CASE("AsyncIO - pipe write on kqueue+threadpool backend (forced)") {
 // ============================================================================
 
 TEST_CASE("AsyncIO - sync fallback: writev without executor") {
-    char path[] = "/tmp/dftracer_io_writev_XXXXXX";
-    int fd = ::mkstemp(path);
-    REQUIRE(fd >= 0);
+    dstd::String path;
+    const int fd = temp_file(path);
 
     dstd::String p1 = "Hello, ";
     dstd::String p2 = "World!";
-    IovecPair iov_pair(const_cast<char*>(p1.data()), p1.size(),
-                       const_cast<char*>(p2.data()), p2.size());
+    IovecPair iov_pair(p1, p2);
     struct iovec* iov = iov_pair.iov;
 
     auto awaitable = runtime::io::writev(fd, iov, 2);
@@ -823,12 +809,9 @@ TEST_CASE("AsyncIO - sync fallback: writev without executor") {
     CHECK(awaitable.result == static_cast<ssize_t>(p1.size() + p2.size()));
 
     // Read back
-    char buf[64] = {};
-    ::lseek(fd, 0, SEEK_SET);
-    ssize_t n = ::read(fd, buf, sizeof(buf));
-    CHECK(dstd::String(buf, static_cast<std::size_t>(n)) == "Hello, World!");
+    CHECK(text_of(fd, "Hello, World!") == "Hello, World!");
 
-    ::unlink(path);
+    ::unlink(path.c_str());
 }
 
 TEST_CASE("AsyncIO - sync fallback: readv without executor") {
@@ -857,30 +840,22 @@ TEST_CASE("AsyncIO - sync fallback: readv without executor") {
 // ============================================================================
 
 TEST_CASE("AsyncIO - sync fallback: pwritev without executor") {
-    char path[] = "/tmp/dftracer_io_pwritev_XXXXXX";
-    int fd = ::mkstemp(path);
-    REQUIRE(fd >= 0);
-
+    dstd::String path;
     dstd::String initial = "AAAAAAAAAA";
-    auto wr = ::write(fd, initial.data(), initial.size());
-    REQUIRE(wr == static_cast<ssize_t>(initial.size()));
+    const int fd = temp_file(path, initial);
 
     dstd::String p1 = "BB";
     dstd::String p2 = "CC";
-    IovecPair iov_pair(const_cast<char*>(p1.data()), p1.size(),
-                       const_cast<char*>(p2.data()), p2.size());
+    IovecPair iov_pair(p1, p2);
     struct iovec* iov = iov_pair.iov;
 
     auto awaitable = runtime::io::pwritev(fd, iov, 2, 3);
     CHECK(awaitable.await_ready());
     CHECK(awaitable.result == 4);
 
-    char buf[64] = {};
-    ::lseek(fd, 0, SEEK_SET);
-    ssize_t n = ::read(fd, buf, sizeof(buf));
-    CHECK(dstd::String(buf, static_cast<std::size_t>(n)) == "AAABBCCAAA");
+    CHECK(text_of(fd, "AAABBCCAAA") == "AAABBCCAAA");
 
-    ::unlink(path);
+    ::unlink(path.c_str());
 }
 
 TEST_CASE("AsyncIO - sync fallback: preadv without executor") {
@@ -915,8 +890,7 @@ TEST_CASE("AsyncIO - writev to pipe (non-seekable fd)") {
 
     dstd::String p1 = "pipe ";
     dstd::String p2 = "scatter";
-    IovecPair iov_pair(const_cast<char*>(p1.data()), p1.size(),
-                       const_cast<char*>(p2.data()), p2.size());
+    IovecPair iov_pair(p1, p2);
     struct iovec* iov = iov_pair.iov;
 
     auto awaitable = runtime::io::writev(pipefd[1], iov, 2);
@@ -1041,10 +1015,8 @@ TEST_CASE("AsyncIO - sendfile with offset") {
 // ============================================================================
 
 TEST_CASE("AsyncIO - async readv/writev with executor") {
-    char path[] = "/tmp/dftracer_io_async_iov_XXXXXX";
-    int tmpfd = ::mkstemp(path);
-    REQUIRE(tmpfd >= 0);
-    ::close(tmpfd);
+    dstd::String path;
+    ::close(temp_file(path));
 
     Runtime rt(2);
 
@@ -1090,7 +1062,7 @@ TEST_CASE("AsyncIO - async readv/writev with executor") {
     dftu_utils_test::ok(rt.block_on(body()));
     CHECK(success.load());
 
-    ::unlink(path);
+    ::unlink(path.c_str());
 }
 
 TEST_CASE("AsyncIO - async lseek + read with executor") {

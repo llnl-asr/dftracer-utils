@@ -377,6 +377,36 @@ def load_findings(name: str, pandas_version: str = "") -> Dict[str, str]:
     return out
 
 
+def run_pair(name: str, theirs_call, ours_call):
+    """The two results of a parity case, or None when both sides raised.
+
+    A case whose reference raises must raise the same exception type in ours, so
+    each call runs once and its failure is checked against the other's; a case
+    where only ours raised is a finding and fails here."""
+    theirs_err = ours_err = None
+    theirs = ours = None
+    try:
+        theirs = theirs_call()
+    except Exception as e:  # noqa: BLE001
+        theirs_err = e
+    try:
+        ours = ours_call()
+    except Exception as e:  # noqa: BLE001
+        ours_err = e
+    if theirs_err is not None:
+        if ours_err is None:
+            pytest.fail(f"[raises] {name} raised {type(theirs_err).__name__}, ours returned")
+        if not isinstance(ours_err, type(theirs_err)):
+            pytest.fail(
+                f"[raises] {name} raised {type(theirs_err).__name__}, "
+                f"ours {type(ours_err).__name__}: {ours_err}"
+            )
+        return None
+    if ours_err is not None:
+        pytest.fail(f"[error] ours raised {type(ours_err).__name__}: {ours_err}")
+    return theirs, ours
+
+
 def build_params(groups, findings):
     params = []
     count: Dict[str, int] = {}

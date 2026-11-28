@@ -11,7 +11,14 @@ from . import typing_common as tc
 
 _SAMPLE = tc.TYPING_DIR / "api_typed_sample.py"
 _WRONG = tc.TYPING_DIR / "api_typed_wrong.py"
-_WRONG_LINES = tc.wrong_lines(_WRONG)
+_TY_KINDS = ("type-assertion-failure", "invalid-argument-type", "missing-attribute")
+_MYPY_KINDS = (
+    "attr-defined",
+    "arg-type",
+    "assert-type",
+    "typeddict-item",
+    "call-overload",
+)
 
 pytestmark = tc.requires_uvx
 
@@ -25,18 +32,8 @@ def test_mypy_sample_checks_clean(tmp_path):
 
 
 def test_ty_flags_the_wrong_fixture():
-    out = tc.rejected_output(tc.run_ty(_WRONG), "ty")
-    tc.assert_diagnostics(
-        out, ("type-assertion-failure", "invalid-argument-type", "missing-attribute")
-    )
-    tc.assert_line_per_mistake(out, _WRONG, _WRONG_LINES)
+    tc.assert_ty_flags(_WRONG, _TY_KINDS)
 
 
 def test_mypy_flags_the_wrong_fixture(tmp_path):
-    out = tc.rejected_output(tc.run_mypy(tmp_path, _WRONG), "mypy")
-    tc.assert_diagnostics(
-        out,
-        ("attr-defined", "arg-type", "assert-type", "typeddict-item", "call-overload"),
-        "[{}]",
-    )
-    tc.assert_line_per_mistake(out, _WRONG, _WRONG_LINES, ": error")
+    tc.assert_mypy_flags(tmp_path, _WRONG, _MYPY_KINDS)

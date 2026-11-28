@@ -13,6 +13,7 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/batch_build_helpers.h>
 
 using namespace dftracer::utils;
 
@@ -51,16 +52,8 @@ PoolCount build_counting_pool(dstd::Span<const dstd::Path> files,
     Runtime rt(4);
     PoolCount out;
     const auto pool_before = memory::detail::debug_allocation_count();
-    auto task = coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
-        auto config =
-            dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
-        config->file_paths.assign(files.begin(), files.end());
-        config->index_dir = dstd::Path(index_dir.str());
-        config->parallelism = 4;
-        out.result = co_await trace::index::build::BatchBuilder::process(
-            std::move(config));
-    });
-    dftu_utils_test::ok(rt.submit(std::move(task), name).wait());
+    out.result =
+        batch_build_helpers::build_batch_in(rt, files, index_dir, 4, name);
     out.pool = memory::detail::debug_allocation_count() - pool_before;
     REQUIRE(out.pool > 0);
     rt.shutdown();

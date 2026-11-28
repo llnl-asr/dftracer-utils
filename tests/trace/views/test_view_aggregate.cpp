@@ -88,10 +88,24 @@ dstd::Path write_agg_trace(TestEnvironment& env) {
     return gz;
 }
 
+// The largest `busy` cell `f` holds. An occupancy answer taken from the tier
+// would be zero here.
+double max_busy(const dataframe::DataFrame& f) {
+    double m = 0;
+    for (std::int64_t r = 0; r < f.num_rows(); ++r)
+        m = std::max(m, bnum(f, r, "busy"));
+    return m;
+}
+
 struct MixedTrace {
     TestEnvironment env{200};
     dstd::Path gz;
     dstd::Path idx;
+
+    // A view over the trace at its index.
+    dftracer::utils::trace::views::View view() const {
+        return dftracer::utils::trace::views::View::from_file(gz, idx);
+    }
 
     MixedTrace(int posix_n, int stdio_n) {
         REQUIRE(env.is_valid());
@@ -486,12 +500,10 @@ TEST_SUITE("View") {
 
     TEST_CASE("View - set_union collects distinct field values per group") {
         MixedTrace mixed(30, 20);  // read/POSIX, fwrite/STDIO
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
         // Per-cat distinct names: each cat has exactly one name here.
         auto t =
-            dftu_utils_test::ok(View::from_file(gz, idx)
+            dftu_utils_test::ok(mixed.view()
                                     .group_by({GroupKey::cat()})
                                     .agg({{AggOp::Count, "", "n"},
                                           {AggOp::SetUnion, "name", "names"}})
@@ -505,7 +517,7 @@ TEST_SUITE("View") {
 
         // No grouping: one row unioning both names, sorted + SET_SEP-joined.
         auto whole =
-            dftu_utils_test::ok(View::from_file(gz, idx)
+            dftu_utils_test::ok(mixed.view()
                                     .agg({{AggOp::SetUnion, "name", "names"}})
                                     .collect()
                                     .get());
@@ -521,13 +533,13 @@ TEST_SUITE("View") {
 
         // Distributed partial + merge preserves the union.
         dstd::String p =
-            dftu_utils_test::ok((View::from_file(gz, idx)
+            dftu_utils_test::ok((mixed.view()
                                      .agg({{AggOp::SetUnion, "name", "names"}})
                                      .aggregate_partial()
                                      .collect()
                                      .get()));
         auto merged = dftu_utils_test::ok(
-            View::from_file(gz, idx)
+            mixed.view()
                 .agg({{AggOp::SetUnion, "name", "names"}})
                 .merge_partials(test_view_common::partial_views(p)));
         REQUIRE(merged.num_rows() == 1);
@@ -536,7 +548,7 @@ TEST_SUITE("View") {
         // Rollup round-trip: materialize persists the set, a repeat reads it
         // back.
         auto make = [&]() {
-            return View::from_file(gz, idx)
+            return mixed.view()
                 .group_by({GroupKey::cat()})
                 .agg({{AggOp::SetUnion, "name", "names"}});
         };
@@ -598,11 +610,9 @@ TEST_SUITE("View") {
         // SAMPLE convention (matches the dataframe engine and pandas): sample
         // variance of 200 consecutive ints is n(n+1)/12 = 200*201/12 = 3350;
         // mean 109.5.
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
         auto row = [&](std::uint64_t budget) {
-            auto t = dftu_utils_test::ok(View::from_file(gz, idx)
+            auto t = dftu_utils_test::ok(mixed.view()
                                              .group_by({GroupKey::cat()})
                                              .agg({{AggOp::Mean, "dur", "m"},
                                                    {AggOp::Var, "dur", "v"},
@@ -632,10 +642,8 @@ TEST_SUITE("View") {
     TEST_CASE("View - integer field Min/Max/Sum are exact integer columns") {
         MixedTrace mixed(200, 0);
         // 200 POSIX events, dur = 10..209 (one cat group).
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
-        auto t = dftu_utils_test::ok(View::from_file(gz, idx)
+        auto t = dftu_utils_test::ok(mixed.view()
                                          .group_by({GroupKey::cat()})
                                          .agg({{AggOp::Min, "dur", "mn"},
                                                {AggOp::Max, "dur", "mx"},
@@ -658,11 +666,9 @@ TEST_SUITE("View") {
         "View - partial/merge preserves the integer domain of the direct "
         "collect path") {
         MixedTrace mixed(200, 0);
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
         auto make = [&] {
-            return View::from_file(gz, idx)
+            return mixed.view()
                 .group_by({GroupKey::cat()})
                 .agg({{AggOp::Min, "dur", "mn"},
                       {AggOp::Max, "dur", "mx"},
@@ -703,12 +709,10 @@ TEST_SUITE("View") {
     TEST_CASE("View - percentiles survive spill (DDSketch round-trips)") {
         MixedTrace mixed(200, 0);
         // 200 POSIX events, dur = 10..209.
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
         auto p99 = [&](std::uint64_t budget) {
             auto t = dftu_utils_test::ok(
-                View::from_file(gz, idx)
+                mixed.view()
                     .group_by({GroupKey::cat()})
                     .agg({{AggOp::Pct, "dur", "p99", "", 0.99}})
                     .memory_budget(budget)
@@ -728,11 +732,9 @@ TEST_SUITE("View") {
     TEST_CASE("View - histogram buckets cover every event and survive spill") {
         MixedTrace mixed(200, 0);
         // 200 POSIX events, dur = 10..209.
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
         auto hist = [&](std::uint64_t budget) {
-            auto t = dftu_utils_test::ok(View::from_file(gz, idx)
+            auto t = dftu_utils_test::ok(mixed.view()
                                              .group_by({GroupKey::cat()})
                                              .agg({{AggOp::Hist, "dur", "h"}})
                                              .memory_budget(budget)
@@ -764,12 +766,10 @@ TEST_SUITE("View") {
         MixedTrace mixed(200, 0);
         // 200 POSIX events at ts 1000,1100,..; 100us buckets -> ~200 groups,
         // enough that a 1-byte budget spills after nearly every batch.
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
         auto run = [&](std::uint64_t budget) {
             auto t =
-                dftu_utils_test::ok(View::from_file(gz, idx)
+                dftu_utils_test::ok(mixed.view()
                                         .group_by({GroupKey::cat()})
                                         .time_bucket(100)
                                         .agg({{AggOp::Count, "", "n"},
@@ -802,7 +802,7 @@ TEST_SUITE("View") {
         const dstd::Path& gz = mixed.gz;
         const dstd::Path& idx = mixed.idx;
         StringSink sink;
-        dftu_utils_test::ok(View::from_file(gz, idx).sink_json(sink).get());
+        dftu_utils_test::ok(mixed.view().sink_json(sink).get());
         views::detail::scan::ScanPlan base = views::detail::scan::rollup_root(
             views::detail::scan::from_file(gz, idx), (env.dir() / "rollups"));
 
@@ -879,11 +879,10 @@ TEST_SUITE("View") {
 
     TEST_CASE("View - materialize() builds the rollup without a table") {
         MixedTrace mixed(200, 60);
-        const dstd::Path& gz = mixed.gz;
         const dstd::Path& idx = mixed.idx;
 
         auto make = [&]() {
-            return View::from_file(gz, idx)
+            return mixed.view()
                 .duql("dur >= 0")
                 .group_by({GroupKey::cat()})
                 .agg({{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "total"}});
@@ -911,19 +910,17 @@ TEST_SUITE("View") {
 
     TEST_CASE("View - a coarser query is served by rolling up a finer view") {
         MixedTrace mixed(200, 60);
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
         // Finer and coarser views differ only in grouping (same filter + aggs),
         // so the coarser is the finer rolled up over `name`.
         auto fine = [&]() {
-            return View::from_file(gz, idx)
+            return mixed.view()
                 .duql("dur >= 0")
                 .group_by({GroupKey::cat(), GroupKey::name()})
                 .agg({{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "total"}});
         };
         auto coarse = [&]() {
-            return View::from_file(gz, idx)
+            return mixed.view()
                 .duql("dur >= 0")
                 .group_by({GroupKey::cat()})
                 .agg({{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "total"}});
@@ -944,13 +941,11 @@ TEST_SUITE("View") {
     TEST_CASE(
         "View - a coarser time bucket is served by re-bucketing a finer one") {
         MixedTrace mixed(200, 60);
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
         // Same grouping and aggs, differing only in time grain. 1000 is a
         // multiple of 100, so the coarse view is the fine one re-bucketed.
         auto at_bucket = [&](std::uint64_t b) {
-            return View::from_file(gz, idx)
+            return mixed.view()
                 .duql("dur >= 0")
                 .time_bucket(b)
                 .group_by({GroupKey::cat()})
@@ -1172,10 +1167,8 @@ TEST_SUITE("View") {
         MixedTrace mixed(30, 0);
         // POSIX ts = 1000,1100,..,3900 (span 2900us). 1000us buckets -> 4
         // buckets.
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
-        auto table = dftu_utils_test::ok(View::from_file(gz, idx)
+        auto table = dftu_utils_test::ok(mixed.view()
                                              .group_by({GroupKey::cat()})
                                              .time_bucket(1000)
                                              .agg({{AggOp::Count, "", "n"}})
@@ -1199,8 +1192,6 @@ TEST_SUITE("View") {
         // POSIX ts = 1000,1100,..,3900; trace min ts = 1000. Width 700 does not
         // divide 1000, so absolute vs min alignment land the first bucket
         // differently.
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
         auto first_bucket = [&](View v) {
             auto t = dftu_utils_test::ok(
@@ -1214,28 +1205,24 @@ TEST_SUITE("View") {
         };
 
         // Absolute (aligned to 0): floor(1000/700)*700 = 700.
-        CHECK(first_bucket(View::from_file(gz, idx)
-                               .group_by({GroupKey::cat()})
-                               .time_bucket(700)) == 700);
+        CHECK(first_bucket(
+                  mixed.view().group_by({GroupKey::cat()}).time_bucket(700)) ==
+              700);
         // Min-aligned: first bucket starts at the trace min ts (1000).
-        CHECK(first_bucket(View::from_file(gz, idx)
+        CHECK(first_bucket(mixed.view()
                                .group_by({GroupKey::cat()})
                                .time_bucket_min(700)) == 1000);
         // Explicit origin 500: floor((1000-500)/700)*700 + 500 = 500.
-        CHECK(first_bucket(View::from_file(gz, idx)
+        CHECK(first_bucket(mixed.view()
                                .group_by({GroupKey::cat()})
                                .time_bucket(700, 500)) == 500);
     }
 
     TEST_CASE("View - collect with no group_by folds whole set into one row") {
         MixedTrace mixed(30, 20);
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
-        auto table = dftu_utils_test::ok(View::from_file(gz, idx)
-                                             .agg({{AggOp::Count, "", "n"}})
-                                             .collect()
-                                             .get());
+        auto table = dftu_utils_test::ok(
+            mixed.view().agg({{AggOp::Count, "", "n"}}).collect().get());
 
         REQUIRE(table.num_rows() == 1);
         CHECK(bnum(table, 0, "n") == doctest::Approx(50));
@@ -1315,8 +1302,6 @@ TEST_SUITE("View") {
         // POSIX dur 10..39 (30), STDIO dur 20..39 (20). The custom fold splits
         // small (dur < 25) from big and keeps the big lines aside - the density
         // shape the built-in agg cannot express in one pass.
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
         struct Acc {
             std::size_t small = 0;
@@ -1331,7 +1316,7 @@ TEST_SUITE("View") {
                                      nullptr);
         };
         auto res = dftu_utils_test::ok(
-            View::from_file(gz, idx)
+            mixed.view()
                 .map_batches<Acc>(
                     [&](Acc& a, dstd::Span<const dstd::StringView> evs) {
                         for (auto e : evs) {
@@ -1365,14 +1350,12 @@ TEST_SUITE("View") {
 
     TEST_CASE("View - map_batches honors the event limit (truncates)") {
         MixedTrace mixed(30, 20);
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
         struct Cnt {
             std::size_t n = 0;
         };
         auto res = dftu_utils_test::ok(
-            View::from_file(gz, idx)
+            mixed.view()
                 .map_batches<Cnt>(
                     [](Cnt& c, dstd::Span<const dstd::StringView> e) {
                         c.n += e.size();
@@ -1393,8 +1376,6 @@ TEST_SUITE("View") {
         "View - fused partition drives heterogeneous branches in one scan") {
         MixedTrace mixed(30, 20);
         // POSIX dur 10..39 (30), STDIO dur 20..39 (20).
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
         struct Small {
             std::size_t n = 0;
@@ -1406,33 +1387,32 @@ TEST_SUITE("View") {
         Deferred<ExportStats> big_stats;
         Deferred<dataframe::DataFrame> posix;
         ExportStats stats;
-        dataframe::LazyFrame plan =
-            View::from_file(gz, idx).branch([&](ViewSession& run) {
-                // custom fold: small events (dur < 25), reusing the parsed
-                // event.
-                small = run.fold<Small>(
-                    Query::from_string("dur < 25").value(),
-                    [](Small& s, json::Value& jv, dstd::StringView) {
-                        ++s.n;
-                        auto dur = jv.find("dur");
-                        s.sum += dur ? dur->as_double().value_or(0) : 0;
-                    },
-                    [](Small&& a, Small&& b) {
-                        a.n += b.n;
-                        a.sum += b.sum;
-                        return std::move(a);
-                    });
-                // raw passthrough: big events (dur >= 25).
-                big_stats = run.export_json(
-                    Query::from_string("dur >= 25").value(), big);
-                // built-in agg: POSIX count/sum over the same scan.
-                posix = run.collect(
-                    Query::from_string(R"(cat == "POSIX")").value(),
-                    {GroupKey::cat()},
-                    {{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "sum_dur"}});
-                return dstd::Function<void(const ExportStats&)>(
-                    [&stats](const ExportStats& st) { stats = st; });
-            });
+        dataframe::LazyFrame plan = mixed.view().branch([&](ViewSession& run) {
+            // custom fold: small events (dur < 25), reusing the parsed
+            // event.
+            small = run.fold<Small>(
+                Query::from_string("dur < 25").value(),
+                [](Small& s, json::Value& jv, dstd::StringView) {
+                    ++s.n;
+                    auto dur = jv.find("dur");
+                    s.sum += dur ? dur->as_double().value_or(0) : 0;
+                },
+                [](Small&& a, Small&& b) {
+                    a.n += b.n;
+                    a.sum += b.sum;
+                    return std::move(a);
+                });
+            // raw passthrough: big events (dur >= 25).
+            big_stats =
+                run.export_json(Query::from_string("dur >= 25").value(), big);
+            // built-in agg: POSIX count/sum over the same scan.
+            posix = run.collect(
+                Query::from_string(R"(cat == "POSIX")").value(),
+                {GroupKey::cat()},
+                {{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "sum_dur"}});
+            return dstd::Function<void(const ExportStats&)>(
+                [&stats](const ExportStats& st) { stats = st; });
+        });
         dftu_utils_test::ok(plan.collect().get());
 
         // small: POSIX 10..24 (15) + STDIO 20..24 (5) = 20; sum 255 + 110.
@@ -1489,11 +1469,9 @@ TEST_SUITE("View") {
         MixedTrace mixed(30, 0);
         // 30 POSIX reads, ts 1000..3900, dur 10..39.
         TestEnvironment& env = mixed.env;
-        const dstd::Path& gz = mixed.gz;
-        const dstd::Path& idx = mixed.idx;
 
         StringSink sink;
-        dftu_utils_test::ok(View::from_file(gz, idx)
+        dftu_utils_test::ok(mixed.view()
                                 .group_by({GroupKey::cat()})
                                 .time_bucket(1000)
                                 .agg({{AggOp::Count, "", "count"},
@@ -1767,10 +1745,7 @@ TEST_SUITE("View") {
         dataframe::DataFrame tier = collect_engine_plan(make());
         dataframe::DataFrame scanned = full_scan_frame(make());
         frames_equal(tier, scanned, {"cat"});
-        double max_busy = 0;
-        for (std::int64_t r = 0; r < tier.num_rows(); ++r)
-            max_busy = std::max(max_busy, bnum(tier, r, "busy"));
-        CHECK(max_busy > 0);  // a tier-zeroed answer would fail here
+        CHECK(max_busy(tier) > 0);  // a tier-zeroed answer would fail here
     }
 
     TEST_CASE(
@@ -1795,10 +1770,7 @@ TEST_SUITE("View") {
                 views::detail::scan::from_file(gz, idx), {GroupKey::cat()}),
             occ));
         frames_equal(*got, scanned, {"cat"});
-        double max_busy = 0;
-        for (std::int64_t r = 0; r < got->num_rows(); ++r)
-            max_busy = std::max(max_busy, bnum(*got, r, "busy"));
-        CHECK(max_busy > 0);
+        CHECK(max_busy(*got) > 0);
     }
 
     TEST_CASE(

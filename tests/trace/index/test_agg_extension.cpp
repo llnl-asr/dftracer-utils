@@ -29,6 +29,7 @@
 #include <index_test_helpers.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/extension_rewrite.h>
 
 #include <chrono>
 #include <cmath>
@@ -124,36 +125,35 @@ bool same_counters(const dataframe::DataFrame& a,
 // A bloom granule no build writes: it survives only while the file's bloom
 // data is not rewritten, so the rewrite keeps everything the file holds.
 void plant_sentinel(dstd::PathView trace) {
-    const auto opened = dftu_utils_test::open_test_index(index_of(trace));
-    const auto snapshot = dftu_utils_test::index_take(opened.snapshot());
-    const auto file = dftu_utils_test::require_indexed_file(snapshot, trace);
-    const auto state = trace::index::extension_state(
-        snapshot, file, trace::index::store::IndexExtension::Bloom);
-    REQUIRE(state.has_value());
-    auto build = dftu_utils_test::rebuild_test_file(opened, trace);
-    for (const auto& path : dftu_utils_test::index_take(trace::index::paths(
-             snapshot, file, trace::index::store::IndexExtension::Bloom))) {
-        trace::index::put_path(
-            build, trace::index::store::IndexExtension::Bloom, path);
-        for (const auto& [granule, payload] :
-             dftu_utils_test::index_take(trace::index::granules(
-                 snapshot, file, trace::index::store::IndexExtension::Bloom,
-                 path)))
+    extension_rewrite_helpers::rewrite_extension(
+        trace, index_of(trace), trace::index::store::IndexExtension::Bloom,
+        [](auto& build, const auto& snapshot, const auto& file) {
+            for (const auto& path :
+                 dftu_utils_test::index_take(trace::index::paths(
+                     snapshot, file,
+                     trace::index::store::IndexExtension::Bloom))) {
+                trace::index::put_path(
+                    build, trace::index::store::IndexExtension::Bloom, path);
+                for (const auto& [granule, payload] :
+                     dftu_utils_test::index_take(trace::index::granules(
+                         snapshot, file,
+                         trace::index::store::IndexExtension::Bloom, path)))
+                    trace::index::put_path_granule(
+                        build, trace::index::store::IndexExtension::Bloom, path,
+                        granule, payload);
+                const auto whole =
+                    dftu_utils_test::index_take(trace::index::path_file(
+                        snapshot, file,
+                        trace::index::store::IndexExtension::Bloom, path));
+                if (whole)
+                    trace::index::put_path_file(
+                        build, trace::index::store::IndexExtension::Bloom, path,
+                        *whole);
+            }
             trace::index::put_path_granule(
-                build, trace::index::store::IndexExtension::Bloom, path,
-                granule, payload);
-        const auto whole = dftu_utils_test::index_take(trace::index::path_file(
-            snapshot, file, trace::index::store::IndexExtension::Bloom, path));
-        if (whole)
-            trace::index::put_path_file(
-                build, trace::index::store::IndexExtension::Bloom, path,
-                *whole);
-    }
-    trace::index::put_path_granule(
-        build, trace::index::store::IndexExtension::Bloom, SENTINEL, 0, "x");
-    build.finish(trace::index::store::IndexExtension::Bloom,
-                 state->params_hash);
-    dftu_utils_test::commit_test_build(build);
+                build, trace::index::store::IndexExtension::Bloom, SENTINEL, 0,
+                "x");
+        });
 }
 
 bool has_sentinel(dstd::PathView trace) {

@@ -145,26 +145,6 @@ void check_extent_refs_announced(dstd::PathView path) {
     }
 }
 
-dstd::Vector<std::uint64_t> copy_generations(dstd::PathView path) {
-    auto reader = engine::DataFileReader::open(dstd::Path(path.str()));
-    REQUIRE(reader.has_value());
-    dstd::Vector<std::uint64_t> out;
-    for (const store::engine::CopyItem& copy : reader->index().copies) {
-        out.push_back(copy.generation);
-    }
-    return out;
-}
-
-dstd::Vector<std::uint64_t> drop_generations(dstd::PathView path) {
-    auto reader = engine::DataFileReader::open(dstd::Path(path.str()));
-    REQUIRE(reader.has_value());
-    dstd::Vector<std::uint64_t> out;
-    for (const store::engine::DropItem& drop : reader->index().drops) {
-        out.push_back(drop.generation);
-    }
-    return out;
-}
-
 dstd::String batch_key(int index) {
     const dstd::String digits = dstd::to_string(index);
     return dstd::fmt<"b{}{}-k">(dstd::String(3 - digits.size(), '0'), digits);

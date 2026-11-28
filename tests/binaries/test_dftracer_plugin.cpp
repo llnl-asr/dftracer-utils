@@ -3,6 +3,7 @@
 // runs.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <binaries/cli_tool.h>
+#include <binaries/tool_fixture.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -24,9 +25,7 @@ dstd::String env_or_probe(dstd::CStringView var, dstd::String name) {
     return dftu_utils_test::env_or_probe(var, name, R_OK);
 }
 
-bool has(dstd::StringView haystack, dstd::StringView needle) {
-    return haystack.find(needle) != dstd::String::npos;
-}
+using dftu_utils_test::has;
 
 bool write(dstd::PathView path, dstd::StringView text) {
     return dstd::fs::write_file(path, text).has_value();
@@ -84,6 +83,54 @@ dftu_utils_test::ProcessResult check_golden(
     args.insert(args.end(), extra.begin(), extra.end());
     return dftu_utils_test::run_tool_result(tool, args);
 }
+
+// `check` of the fixture's plugin over the golden tests in its folder, `extra`
+// last.
+dftu_utils_test::ProcessResult check_tests(
+    dftu_utils_test::ToolFixture& f, dstd::Vector<dstd::String> extra = {}) {
+    return check_golden(f.tool(), f.at(1), f.env().dir().str(),
+                        std::move(extra));
+}
+
+// The same over a golden folder holding `sample` as data/sample.<ext>.
+dftu_utils_test::ProcessResult check_sample(dftu_utils_test::ToolFixture& f,
+                                            dstd::StringView ext,
+                                            dstd::StringView sample) {
+    make_sample_golden(f.env(), ext, sample);
+    return check_tests(f);
+}
+
+// check_sample, whose run must fail: each of `found` names itself when the
+// tool did not print it.
+dftu_utils_test::ProcessResult check_failed(dftu_utils_test::ToolFixture& f,
+                                            dstd::StringView ext,
+                                            dstd::StringView sample,
+                                            dstd::Vector<dstd::String> found) {
+    dftu_utils_test::ProcessResult checked = check_sample(f, ext, sample);
+    CAPTURE(checked.text);
+    CHECK(checked.exit_code != 0);
+    dftu_utils_test::check_all(checked.text, std::move(found));
+    return checked;
+}
+
+// The plugin tool with its duration_udfs plugin over a fresh golden folder of
+// `events` events, so every golden case starts from the same state. `golden`
+// is the folder's basic.test.
+struct GoldenCase {
+    dftu_utils_test::ToolFixture f;
+    dstd::Path golden;
+
+    explicit GoldenCase(int events)
+        : f({{"DFTRACER_UTILS_PLUGIN_PATH", "dftracer_plugin"},
+             {"DFTRACER_UTILS_DURATION_UDFS_PLUGIN_PATH", "duration_udfs.so"}},
+            0) {
+        if (!f.is_ready()) return;
+        make_golden_folder(f.env(), events);
+        golden = f.env().dir() / "tests" / "basic.test";
+    }
+
+    bool is_ready() const { return f.is_ready(); }
+};
 
 }  // namespace
 
@@ -207,76 +254,43 @@ TEST_SUITE("DFTracerPlugin") {
             dftu_utils_test::run_tool_result(tool, {"check", plugin});
         CAPTURE(checked.text);
         CHECK(checked.exit_code == 0);
-        CHECK(has(checked.text, "name: duration_udfs"));
-        CHECK(has(checked.text, "version: 1.0"));
-        CHECK(has(checked.text, "abi_version:"));
-        CHECK(has(checked.text, "udfs: to_ms, is_slow"));
-        CHECK(has(checked.text, "file_formats: (none)"));
-        CHECK(has(checked.text, "sinks: (none)"));
-        CHECK(has(checked.text, "plugin unloaded"));
-        CHECK(has(checked.text, "no leaks"));
+        dftu_utils_test::check_all(
+            checked.text,
+            {"name: duration_udfs", "version: 1.0",
+             "abi_version:", "udfs: to_ms, is_slow", "file_formats: (none)",
+             "sinks: (none)", "plugin unloaded", "no leaks"});
     }
 
     TEST_CASE("check reports a leak and fails") {
-        dstd::String tool = plugin_tool();
-        dstd::String plugin =
-            env_or_probe("DFTRACER_UTILS_LEAKY_PLUGIN_PATH", "leaky_plugin.so");
-        if (tool.empty() || plugin.empty()) {
-            MESSAGE("dftracer_plugin or leaky_plugin not found, skipping.");
-            return;
-        }
-        dftu_utils_test::TestEnvironment env(4);
-        REQUIRE(env.is_valid());
-        make_sample_golden(env, "leaky", "1\n2\n");
+        dftu_utils_test::ToolFixture f(
+            {{"DFTRACER_UTILS_PLUGIN_PATH", "dftracer_plugin"},
+             {"DFTRACER_UTILS_LEAKY_PLUGIN_PATH", "leaky_plugin.so"}},
+            0);
+        if (!f.is_ready()) return;
 
-        dftu_utils_test::ProcessResult checked =
-            check_golden(tool, plugin, env.dir().str());
-        CAPTURE(checked.text);
-        CHECK(checked.exit_code != 0);
-        CHECK(has(checked.text, "name: leaky"));
-        CHECK(has(checked.text, "file_formats: leaky"));
-        CHECK(has(checked.text, "PASS"));
-        CHECK(has(checked.text, "leak"));
-        CHECK(has(checked.text, "exit check"));
-        CHECK(has(checked.text, "check: failed"));
+        check_failed(f, "leaky", "1\n2\n",
+                     {"name: leaky", "file_formats: leaky", "PASS", "leak",
+                      "exit check", "check: failed"});
     }
 
     TEST_CASE("check reports a crash by signal and fails") {
-        dstd::String tool = plugin_tool();
-        dstd::String plugin =
-            env_or_probe("DFTRACER_UTILS_CRASH_PLUGIN_PATH", "crash_plugin.so");
-        if (tool.empty() || plugin.empty()) {
-            MESSAGE("dftracer_plugin or crash_plugin not found, skipping.");
-            return;
-        }
-        dftu_utils_test::TestEnvironment env(4);
-        REQUIRE(env.is_valid());
-        make_sample_golden(env, "crash", "1\n");
+        dftu_utils_test::ToolFixture f(
+            {{"DFTRACER_UTILS_PLUGIN_PATH", "dftracer_plugin"},
+             {"DFTRACER_UTILS_CRASH_PLUGIN_PATH", "crash_plugin.so"}},
+            0);
+        if (!f.is_ready()) return;
 
         dftu_utils_test::ProcessResult checked =
-            check_golden(tool, plugin, env.dir().str());
-        CAPTURE(checked.text);
+            check_failed(f, "crash", "1\n", {"died from signal", "SIGABRT"});
         // The tool itself returns; only the child died.
         CHECK(checked.signal == 0);
-        CHECK(checked.exit_code != 0);
-        CHECK(has(checked.text, "died from signal"));
-        CHECK(has(checked.text, "SIGABRT"));
     }
 
     TEST_CASE("a golden test fails with a diff, and --record fixes it") {
-        dstd::String tool = plugin_tool();
-        dstd::String plugin = env_or_probe(
-            "DFTRACER_UTILS_DURATION_UDFS_PLUGIN_PATH", "duration_udfs.so");
-        if (tool.empty() || plugin.empty()) {
-            MESSAGE("dftracer_plugin or the duration_udfs plugin not found.");
-            return;
-        }
-        dftu_utils_test::TestEnvironment env(50);
-        REQUIRE(env.is_valid());
-        make_golden_folder(env, 50);
+        GoldenCase c(50);
+        if (!c.is_ready()) return;
 
-        const dstd::Path golden = env.dir() / "tests" / "basic.test";
-        REQUIRE(write(golden.str(),
+        REQUIRE(write(c.golden.str(),
                       "# a wrong expectation, recorded below\n"
                       "input ../data/trace.pfw.gz\n"
                       "query\n"
@@ -284,47 +298,35 @@ TEST_SUITE("DFTracerPlugin") {
                       "----\n"
                       "nope\n"));
 
-        dftu_utils_test::ProcessResult failed =
-            check_golden(tool, plugin, env.dir().str());
+        dftu_utils_test::ProcessResult failed = check_tests(c.f);
         CAPTURE(failed.text);
         CHECK(failed.exit_code != 0);
-        CHECK(has(failed.text, "FAIL"));
-        CHECK(has(failed.text, "- nope"));
-        CHECK(has(failed.text, "+ "));
-        CHECK(has(failed.text, "golden: 0 passed, 1 failed"));
+        dftu_utils_test::check_all(failed.text, {"FAIL", "- nope", "+ ",
+                                                 "golden: 0 passed, 1 failed"});
 
         dftu_utils_test::ProcessResult recorded =
-            check_golden(tool, plugin, env.dir().str(), {"--record"});
+            check_tests(c.f, {"--record"});
         CAPTURE(recorded.text);
         CHECK(recorded.exit_code == 0);
-        CHECK(has(recorded.text, "RECORDED"));
-        const dstd::String rewritten = read(golden.str());
-        CHECK(has(rewritten, "# a wrong expectation, recorded below"));
-        CHECK(has(rewritten, "input ../data/trace.pfw.gz"));
+        dftu_utils_test::check_all(recorded.text, {"RECORDED"});
+        const dstd::String rewritten = read(c.golden.str());
+        dftu_utils_test::check_all(rewritten,
+                                   {"# a wrong expectation, recorded below",
+                                    "input ../data/trace.pfw.gz"});
         CHECK(!has(rewritten, "nope"));
 
-        dftu_utils_test::ProcessResult passed =
-            check_golden(tool, plugin, env.dir().str());
+        dftu_utils_test::ProcessResult passed = check_tests(c.f);
         CAPTURE(passed.text);
         CHECK(passed.exit_code == 0);
-        CHECK(has(passed.text, "PASS"));
-        CHECK(has(passed.text, "golden: 1 passed, 0 failed"));
+        dftu_utils_test::check_all(passed.text,
+                                   {"PASS", "golden: 1 passed, 0 failed"});
     }
 
     TEST_CASE("--record leaves a block whose query failed alone and fails") {
-        dstd::String tool = plugin_tool();
-        dstd::String plugin = env_or_probe(
-            "DFTRACER_UTILS_DURATION_UDFS_PLUGIN_PATH", "duration_udfs.so");
-        if (tool.empty() || plugin.empty()) {
-            MESSAGE("dftracer_plugin or the duration_udfs plugin not found.");
-            return;
-        }
-        dftu_utils_test::TestEnvironment env(4);
-        REQUIRE(env.is_valid());
-        make_golden_folder(env, 4);
+        GoldenCase c(4);
+        if (!c.is_ready()) return;
 
-        const dstd::Path golden = env.dir() / "tests" / "basic.test";
-        REQUIRE(write(golden.str(),
+        REQUIRE(write(c.golden.str(),
                       "# a query that fails, then one that runs\n"
                       "input ../data/trace.pfw.gz\n"
                       "query\n"
@@ -338,47 +340,37 @@ TEST_SUITE("DFTracerPlugin") {
                       "wrong\n"));
 
         dftu_utils_test::ProcessResult recorded =
-            check_golden(tool, plugin, env.dir().str(), {"--record"});
+            check_tests(c.f, {"--record"});
         CAPTURE(recorded.text);
         CHECK(recorded.exit_code != 0);
-        CHECK(has(recorded.text, "FAIL"));
-        CHECK(has(recorded.text, "RECORDED"));
+        dftu_utils_test::check_all(recorded.text, {"FAIL", "RECORDED"});
 
-        const dstd::String rewritten = read(golden.str());
+        const dstd::String rewritten = read(c.golden.str());
         CAPTURE(rewritten);
         // The failed block kept its expected output and names the error; the
         // run that worked was recorded.
-        CHECK(has(rewritten, "kept"));
+        dftu_utils_test::check_all(rewritten,
+                                   {"kept", "select name | nonsense 2"});
         CHECK(!has(rewritten, "wrong"));
-        CHECK(has(rewritten, "select name | nonsense 2"));
     }
 
     TEST_CASE("a check writes no .dftindex beside the input trace") {
-        dstd::String tool = plugin_tool();
-        dstd::String plugin = env_or_probe(
-            "DFTRACER_UTILS_DURATION_UDFS_PLUGIN_PATH", "duration_udfs.so");
-        if (tool.empty() || plugin.empty()) {
-            MESSAGE("dftracer_plugin or the duration_udfs plugin not found.");
-            return;
-        }
-        dftu_utils_test::TestEnvironment env(4);
-        REQUIRE(env.is_valid());
-        make_golden_folder(env, 4);
-        REQUIRE(write((env.dir() / "tests" / "basic.test").str(),
+        GoldenCase c(4);
+        if (!c.is_ready()) return;
+        REQUIRE(write(c.golden.str(),
                       "input ../data/trace.pfw.gz\n"
                       "query error duql parse error\n"
                       "select name | nonsense 2\n"
                       "----\n"));
 
-        dftu_utils_test::ProcessResult checked =
-            check_golden(tool, plugin, env.dir().str());
+        dftu_utils_test::ProcessResult checked = check_tests(c.f);
         CAPTURE(checked.text);
         CHECK(checked.exit_code == 0);
-        CHECK(has(checked.text, "PASS"));
+        dftu_utils_test::check_all(checked.text, {"PASS"});
         // The index the query built went to a temporary folder, so the user's
         // trace folder holds nothing new.
-        auto index =
-            dstd::fs::exists(dstd::PathView(env.dir() / "data" / ".dftindex"));
+        auto index = dstd::fs::exists(
+            dstd::PathView(c.f.env().dir() / "data" / ".dftindex"));
         REQUIRE(index.has_value());
         CHECK(!*index);
     }

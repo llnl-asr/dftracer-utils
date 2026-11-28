@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <task_result.h>
 
 #include <atomic>
 #include <cstddef>
@@ -236,8 +237,8 @@ struct StalledPair : ExposedPair {
 template <class Outcome>
 void check_invalid(dstd::StringView call, const Outcome& outcome) {
     INFO(dstd::String(call));
-    REQUIRE_FALSE(outcome.has_value());
-    CHECK(outcome.error().is(dstd::Condition::InvalidArgument));
+    dftu_utils_test::expect_condition(outcome,
+                                      dstd::Condition::InvalidArgument);
 }
 
 /// Checks that the call named @p call failed because its range does not fit.
@@ -402,8 +403,8 @@ TEST_SUITE("CommBulk") {
             Bytes memory = pattern(64);
             auto device = owner.expose(view(memory), comm::Access::ReadWrite,
                                        comm::MemoryKind::Cuda);
-            REQUIRE_FALSE(device.has_value());
-            CHECK(device.error().is(dstd::Condition::Unsupported));
+            dftu_utils_test::expect_condition(device,
+                                              dstd::Condition::Unsupported);
 
             auto ref = owner.expose(view(memory));
             REQUIRE(ref.has_value());
@@ -411,8 +412,8 @@ TEST_SUITE("CommBulk") {
             forged.kind = comm::MemoryKind::Hip;
             Bytes got(64);
             auto pulled = peer.pull(forged, view(got)).wait();
-            REQUIRE_FALSE(pulled.has_value());
-            CHECK(pulled.error().is(dstd::Condition::Unsupported));
+            dftu_utils_test::expect_condition(pulled,
+                                              dstd::Condition::Unsupported);
             CHECK(owner.unexpose(*ref).wait().has_value());
         }
     }
@@ -438,8 +439,8 @@ TEST_SUITE("CommBulk") {
             comm::BufferRef other_group = *ref;
             other_group.group += 1;
             auto foreign = peer.pull(other_group, view(got)).wait();
-            REQUIRE_FALSE(foreign.has_value());
-            CHECK(foreign.error().is(dstd::Condition::InvalidArgument));
+            dftu_utils_test::expect_condition(foreign,
+                                              dstd::Condition::InvalidArgument);
 
             comm::BufferRef nobody = *ref;
             nobody.owner = 9;
@@ -447,13 +448,13 @@ TEST_SUITE("CommBulk") {
 
             // Only the owner closes its buffer.
             auto not_owner = peer.unexpose(*ref).wait();
-            REQUIRE_FALSE(not_owner.has_value());
-            CHECK(not_owner.error().is(dstd::Condition::InvalidArgument));
+            dftu_utils_test::expect_condition(not_owner,
+                                              dstd::Condition::InvalidArgument);
 
             CHECK(owner.unexpose(*ref).wait().has_value());
             auto closed = peer.pull(*ref, view(got)).wait();
-            REQUIRE_FALSE(closed.has_value());
-            CHECK(closed.error().is(dstd::Condition::NotFound));
+            dftu_utils_test::expect_condition(closed,
+                                              dstd::Condition::NotFound);
             // Closing a closed buffer completes at once.
             CHECK(owner.unexpose(*ref).wait().has_value());
         }
@@ -481,8 +482,8 @@ TEST_SUITE("CommBulk") {
             // at once and finds the exposure closed.
             Bytes late(StalledPair::SIZE);
             auto refused = other.pull(pair.ref, view(late)).wait();
-            REQUIRE_FALSE(refused.has_value());
-            CHECK(refused.error().is(dstd::Condition::NotFound));
+            dftu_utils_test::expect_condition(refused,
+                                              dstd::Condition::NotFound);
             CHECK_FALSE(closing.test());
             pair.held.reset();
             auto pulled = pull.wait();
@@ -549,8 +550,8 @@ TEST_SUITE("CommBulk") {
             CHECK_FALSE(pull.test());
             pull.cancel();
             auto outcome = pull.wait();
-            REQUIRE_FALSE(outcome.has_value());
-            CHECK(outcome.error().is(dstd::Condition::Cancelled));
+            dftu_utils_test::expect_condition(outcome,
+                                              dstd::Condition::Cancelled);
             CHECK(pull.status() == comm::OpStatus::Canceled);
             pull.cancel();
             CHECK(pull.wait().error().is(dstd::Condition::Cancelled));
@@ -578,8 +579,8 @@ TEST_SUITE("CommBulk") {
             CHECK_FALSE(push.test());
             push.cancel();
             auto outcome = push.wait();
-            REQUIRE_FALSE(outcome.has_value());
-            CHECK(outcome.error().is(dstd::Condition::Cancelled));
+            dftu_utils_test::expect_condition(outcome,
+                                              dstd::Condition::Cancelled);
             auto closing = pair.owner.unexpose(pair.ref);
             CHECK(dftu_comm_test::spin_until([&] { return closing.test(); }));
             CHECK(pair.bulk->credit_in_flight() == 4096);
@@ -610,8 +611,7 @@ TEST_SUITE("CommBulk") {
         // is what frees the memory of the pusher.
         pair.delay->release_held();
         auto outcome = push.wait();
-        REQUIRE_FALSE(outcome.has_value());
-        CHECK(outcome.error().is(dstd::Condition::Cancelled));
+        dftu_utils_test::expect_condition(outcome, dstd::Condition::Cancelled);
         CHECK(comm::backend::local_counts(*pair.delay->inner()).parked ==
               pair.standing);
 
@@ -627,8 +627,7 @@ TEST_SUITE("CommBulk") {
         REQUIRE(pair.delay->held() == 1);
         push.cancel();
         auto outcome = push.wait();
-        REQUIRE_FALSE(outcome.has_value());
-        CHECK(outcome.error().is(dstd::Condition::Cancelled));
+        dftu_utils_test::expect_condition(outcome, dstd::Condition::Cancelled);
         pair.delay->release_held();
         auto closing = pair.owner.unexpose(pair.ref);
         CHECK(dftu_comm_test::spin_until([&] { return closing.test(); }));
@@ -647,8 +646,7 @@ TEST_SUITE("CommBulk") {
         CHECK(pair.bulk->credit_in_flight() == 4096);
         pull.cancel();
         auto outcome = pull.wait();
-        REQUIRE_FALSE(outcome.has_value());
-        CHECK(outcome.error().is(dstd::Condition::Cancelled));
+        dftu_utils_test::expect_condition(outcome, dstd::Condition::Cancelled);
         CHECK(pair.bulk->credit_in_flight() == 0);
         // The range that was on the way is taken off the stream.
         pair.delay->release_held();
@@ -675,8 +673,8 @@ TEST_SUITE("CommBulk") {
             comm::CallOpts opts;
             opts.deadline_ns = dftu_comm_test::deadline_after(30'000'000);
             auto outcome = pair.peer.pull(pair.ref, view(got), 0, opts).wait();
-            REQUIRE_FALSE(outcome.has_value());
-            CHECK(outcome.error().is(dstd::Condition::Timeout));
+            dftu_utils_test::expect_condition(outcome,
+                                              dstd::Condition::Timeout);
             pair.held.reset();
             CHECK(pair.peer.pull(pair.ref, view(got)).wait().has_value());
 
@@ -685,8 +683,8 @@ TEST_SUITE("CommBulk") {
             source.request_stop();
             stopped.stop = source.token();
             auto never = pair.peer.pull(pair.ref, view(got), 0, stopped).wait();
-            REQUIRE_FALSE(never.has_value());
-            CHECK(never.error().is(dstd::Condition::Cancelled));
+            dftu_utils_test::expect_condition(never,
+                                              dstd::Condition::Cancelled);
             CHECK(pair.owner.unexpose(pair.ref).wait().has_value());
         }
     }

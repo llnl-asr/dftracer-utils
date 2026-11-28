@@ -21,6 +21,7 @@
 #include <simdjson.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
+#include <trace/gzip_member_helpers.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -658,34 +659,11 @@ void check_same(const Built& a, const Built& b, dstd::StringView what) {
     INFO(dstd::String(what));
     REQUIRE(a.ok == b.ok);
     if (!a.ok) return;
-    const auto& x = a.artifacts;
-    const auto& y = b.artifacts;
-    CHECK(x.total_lines == y.total_lines);
-    CHECK(x.total_uc_size == y.total_uc_size);
-    CHECK(x.truncated == y.truncated);
-    CHECK(x.recovered_bytes == y.recovered_bytes);
-    CHECK(x.has_open_line == y.has_open_line);
+    gzip_member_helpers::check_same_artifacts(a.artifacts, b.artifacts);
     CHECK(a.seen_bytes == b.seen_bytes);
     CHECK(a.seen_lines == b.seen_lines);
     CHECK(a.seen_hash == b.seen_hash);
     CHECK(a.checkpoints == b.checkpoints);
-    REQUIRE(x.members.size() == y.members.size());
-    for (std::size_t i = 0; i < x.members.size(); ++i) {
-        CAPTURE(i);
-        const auto& p = x.members[i];
-        const auto& q = y.members[i];
-        CHECK(p.member_idx == q.member_idx);
-        CHECK(p.c_offset == q.c_offset);
-        CHECK(p.c_size == q.c_size);
-        CHECK(p.uc_offset == q.uc_offset);
-        CHECK(p.uc_size == q.uc_size);
-        CHECK(p.first_line_num == q.first_line_num);
-        CHECK(p.last_line_num == q.last_line_num);
-        CHECK(p.kind == q.kind);
-        CHECK(p.bits == q.bits);
-        CHECK(p.opens_mid_line == q.opens_mid_line);
-    }
-    CHECK(x.restart_windows == y.restart_windows);
 }
 
 }  // namespace
@@ -892,6 +870,25 @@ LineTally tally_json_lines(dstd::StringView viewed) {
 
 }  // namespace
 
+// One `file` as the only trace of a fresh folder, indexed and read back under
+// the checkpoint size `ckpt`. The folder lives as long as the object.
+struct IndexedRead {
+    dftu_utils_test::ScopedTestDir dir;
+    ViewedEvents run;
+    LineTally tally;
+
+    IndexedRead(dstd::StringView tag, dstd::StringView name,
+                dstd::StringView ckpt, const Bytes& file)
+        : dir(dstd::String(tag)) {
+        const dstd::String in = dftu_utils_test::cli_arg(dir.file("in"));
+        REQUIRE(dstd::fs::create_directories(in).has_value());
+        write_bytes(dstd::PathView(in) / name, file);
+        const dstd::String idx = dftu_utils_test::cli_arg(dir.file("idx"));
+        run = index_then_view(ckpt, idx, in);
+        tally = tally_json_lines(run.viewed);
+    }
+};
+
 // What a damaged member leaves in the index is what a read returns: every
 // line read parses as JSON, the event count is the number of lines read but
 // for a garbled line the index reads only in part, each event of the intact
@@ -915,16 +912,12 @@ TEST_CASE("events read back after a damaged member match the index count") {
                 }
                 put(file, m);
             }
-            dftu_utils_test::ScopedTestDir dir("index_damaged_read");
-            const dstd::String in = dftu_utils_test::cli_arg(dir.file("in"));
-            REQUIRE(dstd::fs::create_directories(in).has_value());
-            write_bytes(dstd::PathView(in) / "damaged.pfw.gz", file);
-            const dstd::String idx = dftu_utils_test::cli_arg(dir.file("idx"));
-            const ViewedEvents run = index_then_view(ckpt, idx, in);
-            const LineTally tally = tally_json_lines(run.viewed);
-            const std::size_t events = tally.events;
-            const std::size_t unparsed = tally.unparsed;
-            const auto& seen = tally.seen;
+            const IndexedRead read("index_damaged_read", "damaged.pfw.gz", ckpt,
+                                   file);
+            const ViewedEvents& run = read.run;
+            const std::size_t events = read.tally.events;
+            const std::size_t unparsed = read.tally.unparsed;
+            const auto& seen = read.tally.seen;
             CHECK_MESSAGE(unparsed == 0,
                           unparsed << " printed lines are not JSON");
             std::size_t intact = 0;
@@ -999,15 +992,11 @@ TEST_CASE("the text before an early break in a member is read back") {
             std::size_t kept = 0;
             for (std::size_t i = 0; i < bad * 65535; ++i)
                 kept += damaged.bytes[i] == '\n';
-            dftu_utils_test::ScopedTestDir dir("index_early_break");
-            const dstd::String in = dftu_utils_test::cli_arg(dir.file("in"));
-            REQUIRE(dstd::fs::create_directories(in).has_value());
-            write_bytes(dstd::PathView(in) / "early.pfw.gz", file);
-            const dstd::String idx = dftu_utils_test::cli_arg(dir.file("idx"));
-            const ViewedEvents run = index_then_view(ckpt, idx, in);
-            const LineTally tally = tally_json_lines(run.viewed);
-            const std::size_t events = tally.events;
-            const std::size_t unparsed = tally.unparsed;
+            const IndexedRead read("index_early_break", "early.pfw.gz", ckpt,
+                                   file);
+            const ViewedEvents& run = read.run;
+            const std::size_t events = read.tally.events;
+            const std::size_t unparsed = read.tally.unparsed;
             INFO("bad block " << bad << " ckpt " << dstd::String(ckpt));
             CHECK(unparsed == 0);
             CHECK(run.count == before.lines + kept + after.lines);

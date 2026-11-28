@@ -114,6 +114,23 @@ Compared compare(dstd::CStringView binary,
     return c;
 }
 
+// One generated trace of `events` events in `env`, which must be there.
+dstd::Path one_trace(dftu_utils_test::TestEnvironment& env, int events,
+                     int id = 0) {
+    const dstd::Path f = generate_pfw_gz(env, events, id);
+    REQUIRE(!f.empty());
+    return f;
+}
+
+// The exit code and the sections every text report holds.
+void check_summary(const Compared& c) {
+    CHECK(c.rc == 0);
+    REQUIRE(!c.content.empty());
+    CHECK(contains(c.content, "SUMMARY"));
+    CHECK(contains(c.content, "count"));
+    CHECK(contains(c.content, "Comparison:"));
+}
+
 // Peak resident set of the child, from wait4. Returns 0 on a failed run.
 std::uint64_t run_comparator_peak_rss(dstd::String binary,
                                       dstd::Span<const dstd::String> args,
@@ -229,6 +246,20 @@ ScaleRss scale_run_rss(dstd::String binary, dstd::String work_dir, int files) {
     REQUIRE(rss.cold > 0);
     REQUIRE(rss.warm > 0);
     return rss;
+}
+
+// A json run of the comparator over `trace` against itself, which must succeed
+// and report something. The report goes to `<env dir>/<out_name>`.
+Compared compare_json_same(dstd::CStringView binary,
+                           const dftu_utils_test::TestEnvironment& env,
+                           dstd::StringView out_name, const dstd::Path& trace) {
+    const Compared c = compare(binary, env, out_name,
+                               {"--baseline", dstd::String(trace.str()),
+                                "--variant", dstd::String(trace.str()),
+                                "--format", "json", "-q", R"(cat == "POSIX")"});
+    CHECK(c.rc == 0);
+    REQUIRE(!c.content.empty());
+    return c;
 }
 
 // One trace with a known number of events per kind: 6 POSIX reads, 4 POSIX
@@ -398,19 +429,13 @@ TEST_SUITE("DFTracerComparator") {
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
-
-        auto f = generate_pfw_gz(env, 100, 0);
-        REQUIRE(!f.empty());
+        const dstd::Path f = one_trace(env, 100);
 
         const Compared c = compare(
             binary, env, "cmp_output.txt",
             {"--baseline", dstd::String(f.str()), "--variant",
              dstd::String(f.str()), "--no-color", "-q", R"(cat == "POSIX")"});
-        CHECK(c.rc == 0);
-        REQUIRE(!c.content.empty());
-        CHECK(contains(c.content, "SUMMARY"));
-        CHECK(contains(c.content, "count"));
-        CHECK(contains(c.content, "Comparison:"));
+        check_summary(c);
         CHECK(contains(c.content, "+0.0%"));
     }
 
@@ -420,21 +445,14 @@ TEST_SUITE("DFTracerComparator") {
 
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
-
-        auto baseline = generate_pfw_gz(env, 100, 0);
-        auto variant = generate_pfw_gz(env, 200, 1);
-        REQUIRE(!baseline.empty());
-        REQUIRE(!variant.empty());
+        const dstd::Path baseline = one_trace(env, 100, 0);
+        const dstd::Path variant = one_trace(env, 200, 1);
 
         const Compared c = compare(binary, env, "cmp_diff.txt",
                                    {"--baseline", dstd::String(baseline.str()),
                                     "--variant", dstd::String(variant.str()),
                                     "--no-color", "-q", R"(cat == "POSIX")"});
-        CHECK(c.rc == 0);
-        REQUIRE(!c.content.empty());
-        CHECK(contains(c.content, "SUMMARY"));
-        CHECK(contains(c.content, "count"));
-        CHECK(contains(c.content, "Comparison:"));
+        check_summary(c);
     }
 
     TEST_CASE("directory comparison") {
@@ -473,7 +491,6 @@ TEST_SUITE("DFTracerComparator") {
         CHECK(contains(c.content, "SUMMARY"));
         CHECK(contains(c.content, "Comparison:"));
     }
-
     TEST_CASE("json output - valid structure") {
         auto binary = find_comparator_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
@@ -481,16 +498,8 @@ TEST_SUITE("DFTracerComparator") {
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        auto f = generate_pfw_gz(env, 50, 0);
-        REQUIRE(!f.empty());
-
         const Compared c =
-            compare(binary, env, "cmp_json.txt",
-                    {"--baseline", dstd::String(f.str()), "--variant",
-                     dstd::String(f.str()), "--format", "json", "-q",
-                     R"(cat == "POSIX")"});
-        CHECK(c.rc == 0);
-        REQUIRE(!c.content.empty());
+            compare_json_same(binary, env, "cmp_json.txt", one_trace(env, 50));
 
         // Parse JSON
         const dftu_utils_test::JsonRoot parsed(c.content);
@@ -571,16 +580,8 @@ TEST_SUITE("DFTracerComparator") {
         dftu_utils_test::TestEnvironment env(100);
         REQUIRE(env.is_valid());
 
-        auto f = generate_pfw_gz(env, 50, 0);
-        REQUIRE(!f.empty());
-
-        const Compared c =
-            compare(binary, env, "cmp_json_zero.txt",
-                    {"--baseline", dstd::String(f.str()), "--variant",
-                     dstd::String(f.str()), "--format", "json", "-q",
-                     R"(cat == "POSIX")"});
-        CHECK(c.rc == 0);
-        REQUIRE(!c.content.empty());
+        const Compared c = compare_json_same(binary, env, "cmp_json_zero.txt",
+                                             one_trace(env, 50));
 
         const dftu_utils_test::JsonRoot parsed(c.content);
         const auto& root = parsed.root;

@@ -350,6 +350,27 @@ bool has_name(dstd::PathView dir, dstd::StringView name) {
     return false;
 }
 
+// Whether the last component of `path` is one of `dir`'s entries.
+bool has_entry(dstd::PathView dir, dstd::PathView path) {
+    return has_name(dir, path.filename());
+}
+
+// The rows every part in `files` holds together.
+std::int64_t rows_in(dstd::Span<const dstd::Path> files) {
+    std::int64_t total = 0;
+    for (const dstd::Path& f : files)
+        total += ok(trace::table::read_table(f)).frame.num_rows();
+    return total;
+}
+
+// `count` group keys, g0 to g<count-1>.
+dstd::Vector<dstd::String> group_keys(int count) {
+    dstd::Vector<dstd::String> keys;
+    keys.reserve(static_cast<std::size_t>(count));
+    for (int k = 0; k < count; ++k) keys.push_back(dstd::fmt<"g{}">(k));
+    return keys;
+}
+
 bool has_staging(dstd::PathView dir) {
     for (const dstd::String& n : names_in(dir))
         if (dstd::StringView(n).find(".tmp-") != dstd::StringView::npos)
@@ -460,10 +481,8 @@ TEST_SUITE("trace.writer.output_writer") {
         REQUIRE(dstd::fs::write_file(other, "x"));
         REQUIRE(run(records_to((env.dir() / "t.pfw.gz").str()), one(ints(0, 2)))
                     .has_value());
-        CHECK_FALSE(has_name(env.dir().str(),
-                             dstd::String(dstd::PathView(tmp).filename())));
-        CHECK_FALSE(has_name(env.dir().str(),
-                             dstd::String(dstd::PathView(old).filename())));
+        CHECK_FALSE(has_entry(env.dir(), tmp));
+        CHECK_FALSE(has_entry(env.dir(), old));
         CHECK(has_name(env.dir().str(), ".other.pfw.gz.tmp-9"));
         CHECK(has_name(env.dir().str(), "t.pfw.gz"));
     }
@@ -674,10 +693,8 @@ TEST_SUITE("trace.writer.output_writer") {
         REQUIRE(dstd::fs::create_directories(dstd::PathView(dead)).has_value());
         REQUIRE(run(records_to((env.dir() / "a").str()), one(ints(0, 2)))
                     .has_value());
-        CHECK(has_name(env.dir().str(),
-                       dstd::String(dstd::PathView(alive).filename())));
-        CHECK_FALSE(has_name(env.dir().str(),
-                             dstd::String(dstd::PathView(dead).filename())));
+        CHECK(has_entry(env.dir(), alive));
+        CHECK_FALSE(has_entry(env.dir(), dead));
     }
 
     TEST_CASE("a plain folder of parts is refused") {
@@ -776,16 +793,13 @@ TEST_SUITE("trace.writer.output_writer") {
              {"k=%3D%25", "k=%5F_HIVE_DEFAULT_PARTITION__", "k=%C3%A9",
               "k=a%2Fb", "k=c%20d"})
             CHECK(has_name(dir.str(), want));
-        std::int64_t total = 0;
-        for (const dstd::Path& f : summary->files)
-            total += ok(trace::table::read_table(f)).frame.num_rows();
+        const std::int64_t total = rows_in(summary->files);
         CHECK(total == 50);
     }
 
     TEST_CASE("a write past max_partitions fails at the first excess key") {
         TestEnvironment env(0);
-        dstd::Vector<dstd::String> keys;
-        for (int k = 0; k < 6; ++k) keys.push_back(dstd::fmt<"g{}">(k));
+        const dstd::Vector<dstd::String> keys = group_keys(6);
         OutputOptions o = keyed_to((env.dir() / "out").str());
         o.max_partitions = 5;
         auto summary = run(
@@ -801,8 +815,7 @@ TEST_SUITE("trace.writer.output_writer") {
     TEST_CASE("more partitions than open files reopen parts for append") {
         TestEnvironment env(0);
         const dstd::Path dir = env.dir() / "out";
-        dstd::Vector<dstd::String> keys;
-        for (int k = 0; k < 12; ++k) keys.push_back(dstd::fmt<"g{}">(k));
+        const dstd::Vector<dstd::String> keys = group_keys(12);
         OutputOptions o = keyed_to(dir.str());
         o.max_open_files = 2;
         o.member_size = 400;
@@ -812,16 +825,13 @@ TEST_SUITE("trace.writer.output_writer") {
                       1200)));
         REQUIRE(summary.has_value());
         CHECK(summary->files.size() == 12);
-        std::int64_t total = 0;
-        for (const dstd::Path& f : summary->files)
-            total += ok(trace::table::read_table(f)).frame.num_rows();
+        const std::int64_t total = rows_in(summary->files);
         CHECK(total == 1200);
     }
 
     TEST_CASE("partition buffers stay under their share of the budget") {
         TestEnvironment env(0);
-        dstd::Vector<dstd::String> keys;
-        for (int k = 0; k < 200; ++k) keys.push_back(dstd::fmt<"g{}">(k));
+        const dstd::Vector<dstd::String> keys = group_keys(200);
         OutputOptions o = keyed_to((env.dir() / "out").str());
         o.memory_budget = std::uint64_t{1} << 20;
         auto summary = run(

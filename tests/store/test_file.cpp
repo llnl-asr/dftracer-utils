@@ -154,6 +154,23 @@ const Item& single_item(const Decoded& decoded) {
     return *found;
 }
 
+// The first commit record of a file, holding `item` alone, as the reader sees
+// it.
+template <typename Item>
+dstd::Vector<std::uint8_t> encoded_commit(const Item& item) {
+    auto encoded =
+        store::engine::encode_record(store::engine::RecordKind::Commit, 1, 0,
+                                     store::engine::FILE_HEADER_BYTES, {item});
+    REQUIRE(encoded.has_value());
+    return std_bytes(*encoded);
+}
+
+// The record `encoded_commit` wrote, read back.
+auto decoded_commit(dstd::Span<const std::uint8_t> record) {
+    return store::engine::decode_record(
+        dstd::ByteView{record.data(), record.size()});
+}
+
 void corrupt_header(dstd::Vector<std::uint8_t>& bytes) {
     REQUIRE(bytes.size() > 16);
     bytes[1] ^= 1;
@@ -252,6 +269,27 @@ engine::ExtentRefItem make_extent_ref(const engine::ExtentRef& extent,
     extent_segment.last_key = segment.last_key;
     item.segments.push_back(std::move(extent_segment));
     return item;
+}
+
+// The extent `segment` was appended as.
+engine::ExtentRef append_segment(engine::DataFileWriter& writer,
+                                 const SegmentData& segment) {
+    REQUIRE_FALSE(segment.bytes.empty());
+    auto extent = writer.append_extent(view_of(segment.bytes));
+    REQUIRE(extent.has_value());
+    return *extent;
+}
+
+// `segment` appended as an extent of `copy_id` and committed as `sequence`.
+engine::ExtentRef add_segment(engine::DataFileWriter& writer,
+                              const SegmentData& segment, std::uint32_t copy_id,
+                              std::uint64_t sequence) {
+    const engine::ExtentRef extent = append_segment(writer, segment);
+    engine::ExtentRefItem item = make_extent_ref(extent, segment, copy_id);
+    item.sequence = sequence;
+    writer.add(std::move(item));
+    REQUIRE(writer.commit().has_value());
+    return extent;
 }
 
 SegmentData make_wide_segment(std::uint32_t seed, std::size_t key_bytes) {
@@ -415,33 +453,33 @@ void check_extent_ref(const engine::IndexedExtentRef& actual,
     }
 }
 
+// An index that saw no namespace, scope, copy, drop or extent record.
+void check_empty_index(const engine::FileIndex& index) {
+    CHECK(index.namespaces.size() == 0);
+    CHECK(index.scopes.size() == 0);
+    CHECK(index.copies.size() == 0);
+    CHECK(index.drops.size() == 0);
+    CHECK(index.extent_refs.size() == 0);
+}
+
+// Every item of `actual` checked against the one at the same index.
+template <typename Items, typename Check>
+void check_each(const Items& actual, const Items& expected, Check check) {
+    REQUIRE(actual.size() == expected.size());
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        check(actual[i], expected[i]);
+    }
+}
+
 void check_index_equal(const engine::FileIndex& actual,
                        const engine::FileIndex& expected) {
-    REQUIRE(actual.namespaces.size() == expected.namespaces.size());
-    REQUIRE(actual.scopes.size() == expected.scopes.size());
-    REQUIRE(actual.copies.size() == expected.copies.size());
-    REQUIRE(actual.drops.size() == expected.drops.size());
-    REQUIRE(actual.erases.size() == expected.erases.size());
-    REQUIRE(actual.extent_refs.size() == expected.extent_refs.size());
+    check_each(actual.namespaces, expected.namespaces, check_namespace);
+    check_each(actual.scopes, expected.scopes, check_scope);
+    check_each(actual.copies, expected.copies, check_copy);
+    check_each(actual.drops, expected.drops, check_drop);
+    check_each(actual.erases, expected.erases, check_erase);
+    check_each(actual.extent_refs, expected.extent_refs, check_extent_ref);
     CHECK(actual.last_sequence == expected.last_sequence);
-    for (std::size_t i = 0; i < actual.namespaces.size(); ++i) {
-        check_namespace(actual.namespaces[i], expected.namespaces[i]);
-    }
-    for (std::size_t i = 0; i < actual.scopes.size(); ++i) {
-        check_scope(actual.scopes[i], expected.scopes[i]);
-    }
-    for (std::size_t i = 0; i < actual.copies.size(); ++i) {
-        check_copy(actual.copies[i], expected.copies[i]);
-    }
-    for (std::size_t i = 0; i < actual.drops.size(); ++i) {
-        check_drop(actual.drops[i], expected.drops[i]);
-    }
-    for (std::size_t i = 0; i < actual.erases.size(); ++i) {
-        check_erase(actual.erases[i], expected.erases[i]);
-    }
-    for (std::size_t i = 0; i < actual.extent_refs.size(); ++i) {
-        check_extent_ref(actual.extent_refs[i], expected.extent_refs[i]);
-    }
 }
 
 void check_index_equal(const engine::DataFileReader& reader,
@@ -451,20 +489,6 @@ void check_index_equal(const engine::DataFileReader& reader,
     REQUIRE(refs.has_value());
     actual.extent_refs = std::move(*refs);
     check_index_equal(actual, expected);
-}
-
-engine::FileIndex prefix_state(const engine::FileIndex& full,
-                               std::size_t commit_count) {
-    engine::FileIndex prefix;
-    prefix.last_sequence = static_cast<std::uint64_t>(commit_count);
-    for (std::size_t i = 0; i < commit_count; ++i) {
-        prefix.namespaces.push_back(full.namespaces[i]);
-        prefix.scopes.push_back(full.scopes[i]);
-        prefix.copies.push_back(full.copies[i]);
-        prefix.drops.push_back(full.drops[i]);
-        prefix.extent_refs.push_back(full.extent_refs[i]);
-    }
-    return prefix;
 }
 
 engine::FileIndex state_after_sequence(const engine::FileIndex& full,
@@ -482,6 +506,12 @@ engine::FileIndex state_after_sequence(const engine::FileIndex& full,
         state.extent_refs.push_back(full.extent_refs[i]);
     }
     return state;
+}
+
+// The index `full` reaches after its first `commit_count` commits.
+engine::FileIndex prefix_state(const engine::FileIndex& full,
+                               std::size_t commit_count) {
+    return state_after_sequence(full, static_cast<std::uint64_t>(commit_count));
 }
 
 struct RecordMeta {
@@ -667,34 +697,66 @@ auto open_file(dstd::PathView path) {
     return opened;
 }
 
+/// A file at `path` with `count` numbered commits, read back as its bytes.
+dstd::Vector<std::uint8_t> numbered_commits_bytes(dstd::PathView path,
+                                                  std::uint32_t count) {
+    auto created = create_file(path);
+    auto& writer = *created;
+    for (std::uint32_t commit_id = 1; commit_id <= count; ++commit_id) {
+        commit_numbered(writer, commit_id);
+    }
+    return read_file(path);
+}
+
+/// A file at `path` with `count` commits in `expected`, read back as its
+/// bytes.
+dstd::Vector<std::uint8_t> five_commits_bytes(dstd::PathView path,
+                                              engine::FileIndex& expected,
+                                              std::uint32_t count) {
+    auto created = create_file(path);
+    auto& writer = *created;
+    add_five_commits(writer, expected, count);
+    expected.last_sequence = count;
+    return read_file(path);
+}
+
+/// A file of five numbered commits in its own temp dir, with a host and a
+/// label, the writer left open and the index those commits build.
+struct FiveCommitFile {
+    explicit FiveCommitFile(dstd::StringView name) : path(temp.file(name)) {}
+
+    engine::DataFileWriter& writer() { return *created; }
+
+    dftu_utils_test::ScopedTestDir temp{"dftu_store_file"};
+    dstd::Path path;
+    dstd::String host = "host.example";
+    dstd::String label = "rank-0";
+    decltype(create_file(dstd::PathView{})) created =
+        create_file(path, host, label);
+    engine::FileIndex expected = expected_index(host, label);
+};
+
 }  // namespace
 
 TEST_SUITE("index store file") {
     TEST_CASE("five commits round-trip through a footer") {
-        dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::Path path = temp.file("footer.dfs");
-        const dstd::String host = "host.example";
-        const dstd::String label = "rank-0";
+        FiveCommitFile file("footer.dfs");
 
-        auto created = create_file(path, host, label);
-        auto& writer = *created;
-
-        engine::FileIndex expected = expected_index(host, label);
         dstd::Vector<engine::ExtentRef> extents;
-        add_five_commits(writer, expected, 5, &extents);
-        expected.last_sequence = 6;
-        REQUIRE(writer.close().has_value());
+        add_five_commits(file.writer(), file.expected, 5, &extents);
+        file.expected.last_sequence = 6;
+        REQUIRE(file.writer().close().has_value());
 
-        auto opened = open_file(path);
+        auto opened = open_file(file.path);
         CHECK(opened->records_read() == 1);
         const engine::FileIndex& actual = opened->index();
         CHECK(actual.extent_size == EXTENT_SIZE);
-        CHECK(dstd::String(actual.host) == host);
-        CHECK(dstd::String(actual.label) == label);
+        CHECK(dstd::String(actual.host) == file.host);
+        CHECK(dstd::String(actual.label) == file.label);
         CHECK(actual.pid == static_cast<std::uint32_t>(::getpid()));
         CHECK(actual.writer_random != 0);
         CHECK(actual.creation_time != 0);
-        check_index_equal(*opened, expected);
+        check_index_equal(*opened, file.expected);
 
         for (std::size_t i = 0; i < extents.size(); ++i) {
             auto read = opened->read_extent(extents[i]);
@@ -708,21 +770,14 @@ TEST_SUITE("index store file") {
     }
 
     TEST_CASE("five commits recover from the tail without a footer") {
-        dftu_utils_test::ScopedTestDir temp("dftu_store_file");
-        const dstd::Path path = temp.file("tail.dfs");
-        const dstd::String host = "host.example";
-        const dstd::String label = "rank-0";
+        FiveCommitFile file("tail.dfs");
 
-        auto created = create_file(path, host, label);
-        auto& writer = *created;
+        add_five_commits(file.writer(), file.expected, 5);
+        file.expected.last_sequence = 5;
 
-        engine::FileIndex expected = expected_index(host, label);
-        add_five_commits(writer, expected, 5);
-        expected.last_sequence = 5;
-
-        auto opened = open_file(path);
+        auto opened = open_file(file.path);
         CHECK(opened->records_read() == 5);
-        check_index_equal(*opened, expected);
+        check_index_equal(*opened, file.expected);
     }
 
     TEST_CASE("200 commits recover through the newest checkpoint") {
@@ -895,11 +950,7 @@ TEST_SUITE("index store file") {
         auto opened_no_close = open_file(no_close_path);
         CHECK(opened_no_close->index().extent_size == EXTENT_SIZE);
         CHECK(opened_no_close->index().last_sequence == 0);
-        CHECK(opened_no_close->index().namespaces.size() == 0);
-        CHECK(opened_no_close->index().scopes.size() == 0);
-        CHECK(opened_no_close->index().copies.size() == 0);
-        CHECK(opened_no_close->index().drops.size() == 0);
-        CHECK(opened_no_close->index().extent_refs.size() == 0);
+        check_empty_index(opened_no_close->index());
 
         const dstd::Path close_path = temp.file("empty_close.dfs");
         auto close_created = engine::DataFileWriter::create(
@@ -910,11 +961,7 @@ TEST_SUITE("index store file") {
         auto opened_close = open_file(close_path);
         CHECK(opened_close->index().extent_size == EXTENT_SIZE);
         CHECK(opened_close->index().last_sequence == 1);
-        CHECK(opened_close->index().namespaces.size() == 0);
-        CHECK(opened_close->index().scopes.size() == 0);
-        CHECK(opened_close->index().copies.size() == 0);
-        CHECK(opened_close->index().drops.size() == 0);
-        CHECK(opened_close->index().extent_refs.size() == 0);
+        check_empty_index(opened_close->index());
     }
 
     TEST_CASE("a header with version 2 opens as unsupported") {
@@ -1062,13 +1109,7 @@ TEST_SUITE("index store file") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
         const dstd::Path path = temp.file("bad_header.dfs");
 
-        auto created = create_file(path);
-        auto& writer = *created;
-        for (std::uint32_t commit_id = 1; commit_id <= 5; ++commit_id) {
-            commit_numbered(writer, commit_id);
-        }
-
-        dstd::Vector<std::uint8_t> corrupted = read_file(path);
+        dstd::Vector<std::uint8_t> corrupted = numbered_commits_bytes(path, 5);
         corrupt_header(corrupted);
 
         const dstd::Path copy_path = temp.file("bad_header_copy.dfs");
@@ -1087,13 +1128,7 @@ TEST_SUITE("index store file") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
         const dstd::Path path = temp.file("bad_tail.dfs");
 
-        auto created = create_file(path);
-        auto& writer = *created;
-        for (std::uint32_t commit_id = 1; commit_id <= 5; ++commit_id) {
-            commit_numbered(writer, commit_id);
-        }
-
-        dstd::Vector<std::uint8_t> corrupted = read_file(path);
+        dstd::Vector<std::uint8_t> corrupted = numbered_commits_bytes(path, 5);
         const std::uint64_t tail = header_tail_offset(corrupted);
         REQUIRE(tail >= store::engine::FILE_HEADER_BYTES);
         REQUIRE(tail + 40 <= corrupted.size());
@@ -1124,11 +1159,7 @@ TEST_SUITE("index store file") {
         auto opened = open_file(path);
         CHECK(opened->index().extent_size == EXTENT_SIZE);
         CHECK(opened->index().last_sequence == 0);
-        CHECK(opened->index().namespaces.size() == 0);
-        CHECK(opened->index().scopes.size() == 0);
-        CHECK(opened->index().copies.size() == 0);
-        CHECK(opened->index().drops.size() == 0);
-        CHECK(opened->index().extent_refs.size() == 0);
+        check_empty_index(opened->index());
     }
 
     TEST_CASE("record item counts are bounded by the body size") {
@@ -1193,19 +1224,6 @@ TEST_SUITE("index store file") {
     }
 
     TEST_CASE("an erase record round-trips its range") {
-        const std::uint64_t record_offset = store::engine::FILE_HEADER_BYTES;
-        const auto encode = [&](const engine::EraseItem& erase) {
-            auto encoded =
-                store::engine::encode_record(store::engine::RecordKind::Commit,
-                                             1, 0, record_offset, {erase});
-            REQUIRE(encoded.has_value());
-            return std_bytes(*encoded);
-        };
-        const auto decode = [](dstd::Span<const std::uint8_t> record) {
-            return store::engine::decode_record(
-                dstd::ByteView{record.data(), record.size()});
-        };
-
         engine::EraseItem item;
         item.copy_id = 3;
         item.ordinal = 9;
@@ -1213,7 +1231,7 @@ TEST_SUITE("index store file") {
         item.end_key = bytes_of_string("key-d");
 
         {
-            auto decoded = decode(encode(item));
+            auto decoded = decoded_commit(encoded_commit(item));
             const auto* found = &single_item<engine::EraseItem>(decoded);
             check_erase(*found, item);
         }
@@ -1221,7 +1239,7 @@ TEST_SUITE("index store file") {
         {
             engine::EraseItem open_end = item;
             open_end.end_key.clear();
-            auto decoded = decode(encode(open_end));
+            auto decoded = decoded_commit(encoded_commit(open_end));
             const auto* found = &single_item<engine::EraseItem>(decoded);
             check_erase(*found, open_end);
             CHECK(found->end_key.empty());
@@ -1230,38 +1248,25 @@ TEST_SUITE("index store file") {
         // The begin length sits at payload offset 12 and does not fit, and the
         // record is the reader's only view of the range.
         {
-            dstd::Vector<std::uint8_t> record = encode(item);
+            dstd::Vector<std::uint8_t> record = encoded_commit(item);
             record[first_item_payload_offset(record) + 12U] = 0x7FU;
-            check_resealed_parse_error(decode, record);
+            check_resealed_parse_error(decoded_commit, record);
         }
 
         {
-            dstd::Vector<std::uint8_t> record = encode(item);
+            dstd::Vector<std::uint8_t> record = encoded_commit(item);
             write_u32_le_at(record, first_item_payload_offset(record), 0U);
-            check_resealed_parse_error(decode, record);
+            check_resealed_parse_error(decoded_commit, record);
         }
 
         {
-            dstd::Vector<std::uint8_t> record = encode(item);
+            dstd::Vector<std::uint8_t> record = encoded_commit(item);
             write_u64_le_at(record, first_item_payload_offset(record) + 4U, 0U);
-            check_resealed_parse_error(decode, record);
+            check_resealed_parse_error(decoded_commit, record);
         }
     }
 
     TEST_CASE("a copy record round-trips its sources") {
-        const std::uint64_t record_offset = store::engine::FILE_HEADER_BYTES;
-        const auto encode = [&](const engine::CopyItem& copy) {
-            auto encoded = store::engine::encode_record(
-                store::engine::RecordKind::Commit, 1, 0, record_offset, {copy});
-            REQUIRE(encoded.has_value());
-            return std_bytes(*encoded);
-        };
-        const auto decode = [](dstd::Span<const std::uint8_t> record) {
-            auto decoded = store::engine::decode_record(
-                dstd::ByteView{record.data(), record.size()});
-            return decoded;
-        };
-
         engine::CopyItem item;
         item.local_id = 3;
         item.namespace_id = 2;
@@ -1279,7 +1284,7 @@ TEST_SUITE("index store file") {
                                           0x37F6E80B5D2A9C41ULL});
 
         {
-            auto decoded = decode(encode(item));
+            auto decoded = decoded_commit(encoded_commit(item));
             const auto* found = &single_item<engine::CopyItem>(decoded);
             check_copy(*found, item);
         }
@@ -1287,7 +1292,7 @@ TEST_SUITE("index store file") {
         {
             engine::CopyItem bare = item;
             bare.sources.clear();
-            auto decoded = decode(encode(bare));
+            auto decoded = decoded_commit(encoded_commit(bare));
             const auto* found = &single_item<engine::CopyItem>(decoded);
             check_copy(*found, bare);
             CHECK(found->sources.empty());
@@ -1296,17 +1301,17 @@ TEST_SUITE("index store file") {
         // The source count is at payload offset 29: u32 id, namespace and
         // scope, two u64 and the state byte.
         {
-            dstd::Vector<std::uint8_t> record = encode(item);
+            dstd::Vector<std::uint8_t> record = encoded_commit(item);
             write_u32_le_at(record, first_item_payload_offset(record) + 29U,
                             3U);
-            check_resealed_parse_error(decode, record);
+            check_resealed_parse_error(decoded_commit, record);
         }
 
         {
-            dstd::Vector<std::uint8_t> record = encode(item);
+            dstd::Vector<std::uint8_t> record = encoded_commit(item);
             write_u32_le_at(record, first_item_payload_offset(record) + 29U,
                             0xFFFFFFF0U);
-            check_resealed_parse_error(decode, record);
+            check_resealed_parse_error(decoded_commit, record);
         }
     }
 
@@ -1360,14 +1365,9 @@ TEST_SUITE("index store file") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
         const dstd::Path path = temp.file("bit_flips.dfs");
 
-        auto created = create_file(path);
-        auto& writer = *created;
-
         engine::FileIndex expected = expected_index();
-        add_five_commits(writer, expected, 70);
-        expected.last_sequence = 70;
-
-        const dstd::Vector<std::uint8_t> original = read_file(path);
+        const dstd::Vector<std::uint8_t> original =
+            five_commits_bytes(path, expected, 70);
         const dstd::Vector<RecordMeta> records = scan_record_metas(original);
         REQUIRE(records.size() == 70);
 
@@ -1413,14 +1413,9 @@ TEST_SUITE("index store file") {
         dftu_utils_test::ScopedTestDir temp("dftu_store_file");
         const dstd::Path path = temp.file("torn_header.dfs");
 
-        auto created = create_file(path);
-        auto& writer = *created;
-
         engine::FileIndex expected = expected_index();
-        add_five_commits(writer, expected, 5);
-        expected.last_sequence = 5;
-
-        const dstd::Vector<std::uint8_t> current = read_file(path);
+        const dstd::Vector<std::uint8_t> current =
+            five_commits_bytes(path, expected, 5);
         REQUIRE(current.size() >= store::engine::FILE_HEADER_BYTES);
         const std::size_t tail_at = header_tail_field_offset(current);
         const std::uint64_t stale_tail = commit_record_offset(3);
@@ -1657,24 +1652,11 @@ TEST_SUITE("index store file") {
         writer.add(make_copy(other_copy, 1, 1));
 
         const SegmentData first = make_segment(1, 4);
-        REQUIRE_FALSE(first.bytes.empty());
-        auto first_extent = writer.append_extent(view_of(first.bytes));
-        REQUIRE(first_extent.has_value());
-        engine::ExtentRefItem first_item =
-            make_extent_ref(*first_extent, first, small_copy);
-        first_item.sequence = 1;
-        writer.add(std::move(first_item));
-        REQUIRE(writer.commit().has_value());
+        const engine::ExtentRef first_extent =
+            add_segment(writer, first, small_copy, 1);
 
         const SegmentData second = make_segment(2, 4);
-        REQUIRE_FALSE(second.bytes.empty());
-        auto second_extent = writer.append_extent(view_of(second.bytes));
-        REQUIRE(second_extent.has_value());
-        engine::ExtentRefItem second_item =
-            make_extent_ref(*second_extent, second, small_copy);
-        second_item.sequence = 2;
-        writer.add(std::move(second_item));
-        REQUIRE(writer.commit().has_value());
+        add_segment(writer, second, small_copy, 2);
 
         constexpr std::size_t WIDE_SEGMENTS = 640;
         constexpr std::size_t WIDE_KEY_BYTES = 200;
@@ -1700,14 +1682,8 @@ TEST_SUITE("index store file") {
         REQUIRE(writer.commit().has_value());
 
         const SegmentData last = make_segment(3, 4);
-        REQUIRE_FALSE(last.bytes.empty());
-        auto last_extent = writer.append_extent(view_of(last.bytes));
-        REQUIRE(last_extent.has_value());
-        engine::ExtentRefItem last_item =
-            make_extent_ref(*last_extent, last, other_copy);
-        last_item.sequence = 4;
-        writer.add(std::move(last_item));
-        REQUIRE(writer.commit().has_value());
+        const engine::ExtentRef last_extent =
+            add_segment(writer, last, other_copy, 4);
 
         REQUIRE(writer.close().has_value());
 
@@ -1745,9 +1721,9 @@ TEST_SUITE("index store file") {
         REQUIRE(small_block.entries.size() == 2);
         CHECK(small_block.entries[0].sequence == 1);
         CHECK(small_block.entries[1].sequence == 2);
-        CHECK(small_block.entries[0].extent_offset == first_extent->offset);
-        CHECK(small_block.entries[0].extent_size == first_extent->length);
-        CHECK(small_block.entries[0].extent_crc == first_extent->crc);
+        CHECK(small_block.entries[0].extent_offset == first_extent.offset);
+        CHECK(small_block.entries[0].extent_size == first_extent.length);
+        CHECK(small_block.entries[0].extent_crc == first_extent.crc);
         CHECK(small_block.entries[0].offset_in_extent == 0);
         CHECK(small_block.entries[0].length == first.bytes.size());
         CHECK(small_block.entries[0].entry_count == first.entry_count);
@@ -1771,7 +1747,7 @@ TEST_SUITE("index store file") {
             read_segment_block(*reader, other_handle);
         REQUIRE(other_block.entries.size() == 1);
         CHECK(other_block.entries[0].sequence == 4);
-        CHECK(other_block.entries[0].extent_offset == last_extent->offset);
+        CHECK(other_block.entries[0].extent_offset == last_extent.offset);
         CHECK(other_block.handle.length < store::engine::SEGMENT_BLOCK_BYTES);
     }
 

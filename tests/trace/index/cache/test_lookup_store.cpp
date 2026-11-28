@@ -7,7 +7,6 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/trace/index/cache/lookup_store.h>
-#include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <dftracer/utils/trace/views/view_scan.h>
 #include <memory/fresh_process.h>
@@ -32,10 +31,7 @@ using namespace dftracer::utils::trace;
 
 dstd::Path indexed_trace(TestEnvironment& env, int posix_n) {
     const dstd::Path gz = create_mixed_trace(env, posix_n, 20);
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(gz.str())}))
-            .build());
+    REQUIRE(dftu_utils_test::build_index(gz));
     return gz;
 }
 
@@ -66,10 +62,7 @@ dstd::Path lookup_trace(TestEnvironment& env) {
     const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
     dftu_utils_test::compress_file_to_gzip(plain.str(), gz);
     dstd::fs::remove(plain).discard();
-    dftu_utils_test::ok(
-        dftu_utils_test::ok(dftracer::utils::trace::index::Indexer::open(
-                                {dstd::String(gz.str())}))
-            .build());
+    REQUIRE(dftu_utils_test::build_index(gz));
     return gz;
 }
 

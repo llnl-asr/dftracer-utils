@@ -440,6 +440,7 @@ def _inject_copy_page(app, pagename, templatename, context, doctree):
         return
     # Sibling file, so a link relative to this page is just its basename.
     name = pagename.rsplit("/", 1)[-1] + ".md"
+    context["dftu_md_copy"] = name
     context["body"] = (
         f'<div class="dftu-copy-page" data-dftu-copy-page data-md="{name}">'
         '<div class="dftu-copy-page-bar">'

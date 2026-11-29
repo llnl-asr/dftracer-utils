@@ -63,9 +63,10 @@ What it does
 Use with an AI assistant
 ------------------------
 
-This site publishes ``llms.txt`` (a map of the docs) and ``llms-full.txt``
-(every page inlined), following the
-`llms.txt convention <https://llmstxt.org/>`_. Paste this into your AI assistant:
+This site publishes ``llms.txt``, a short map of the docs, following the
+`llms.txt convention <https://llmstxt.org/>`_. The map links each page as
+Markdown and lists one bundled file per section. ``llms-full.txt`` holds every
+hand-written page in one file. Paste this into your AI assistant:
 
 .. raw:: html
 
@@ -84,8 +85,8 @@ This site publishes ``llms.txt`` (a map of the docs) and ``llms-full.txt``
      var fullUrl = new URL("llms-full.txt", base).href;
      var prompt =
        "Read " + url + " to learn dftracer-utils and its documentation, then " +
-       "help me install it and work through my task step by step. For the full " +
-       "docs in one file, use " + fullUrl + ".";
+       "help me install it and work through my task step by step. Fetch only " +
+       "the pages or the section file your task needs.";
      var pre = document.getElementById("llm-prompt");
      if (pre) { pre.textContent = prompt; }
      var link = document.getElementById("llm-link");

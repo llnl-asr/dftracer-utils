@@ -598,6 +598,9 @@ def _broadcast(value: object, n: int, like: Series | None) -> Series:
         return Series.from_list(list(value))
     if like is not None:
         return _fill(value, n, like)
+    if n == 0:
+        # The value's own type, as on a frame with rows; no rows has no type.
+        return Series.from_list([value]).head(0)
     return Series.from_list([value] * n)
 
 

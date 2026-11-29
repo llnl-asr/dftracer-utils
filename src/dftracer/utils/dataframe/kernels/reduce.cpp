@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
+#include <dftracer/utils/dataframe/internal/pairwise_sum.h>
 #include <dftracer/utils/dataframe/internal/radix_dedup.h>  // parallel dedup
 #include <dftracer/utils/dataframe/internal/reduce_simd.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
@@ -86,30 +87,44 @@ void reduce_one(const dftu_series& v, std::int32_t op, dftu_scalar& out) {
     const std::int64_t n = v.length;
     // A validity bitmap forces a per-element branch that blocks the compiler
     // from vectorizing the reduction; the far more common no-null column runs a
-    // branch-free loop that auto-vectorizes (reduce_simd handles f64 sum before
-    // we get here, but integer sum and all min/max land on this path).
+    // branch-free loop that auto-vectorizes.
     const bool has_null = rows.maybe_null();
 
-    if (op == DFTU_REDUCE_SUM) {
-        sum_acc_t<T> acc = 0;
-        if (has_null) {
-            for (std::int64_t i = 0; i < n; ++i)
-                if (rows.valid(i)) acc += static_cast<sum_acc_t<T>>(rows.at(i));
-        } else {
-            for (std::int64_t i = 0; i < n; ++i)
-                acc += static_cast<sum_acc_t<T>>(rows.at(i));
-        }
-        if constexpr (std::is_floating_point_v<T>) {
+    if constexpr (std::is_floating_point_v<T>) {
+        if (op == DFTU_REDUCE_SUM) {
+            // A null counts as 0.0, as pandas sums a column with its NaNs
+            // filled by 0.
             out.kind = DFTU_SCALAR_TAG_F64;
-            out.value.d = acc;
-        } else if constexpr (std::is_unsigned_v<T>) {
-            out.kind = DFTU_SCALAR_TAG_U64;
-            out.value.u = acc;
-        } else {
-            out.kind = DFTU_SCALAR_TAG_I64;
-            out.value.i = acc;
+            out.value.d = dftracer::utils::dataframe::pairwise_sum(
+                [&](std::int64_t i) {
+                    return has_null && !rows.valid(i)
+                               ? 0.0
+                               : static_cast<double>(rows.at(i));
+                },
+                0, n);
+            return;
         }
-        return;
+    }
+    if constexpr (!std::is_floating_point_v<T>) {
+        if (op == DFTU_REDUCE_SUM) {
+            sum_acc_t<T> acc = 0;
+            if (has_null) {
+                for (std::int64_t i = 0; i < n; ++i)
+                    if (rows.valid(i))
+                        acc += static_cast<sum_acc_t<T>>(rows.at(i));
+            } else {
+                for (std::int64_t i = 0; i < n; ++i)
+                    acc += static_cast<sum_acc_t<T>>(rows.at(i));
+            }
+            if constexpr (std::is_unsigned_v<T>) {
+                out.kind = DFTU_SCALAR_TAG_U64;
+                out.value.u = acc;
+            } else {
+                out.kind = DFTU_SCALAR_TAG_I64;
+                out.value.i = acc;
+            }
+            return;
+        }
     }
 
     const bool is_min = (op == DFTU_REDUCE_MIN);

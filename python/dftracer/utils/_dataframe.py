@@ -2079,7 +2079,11 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         string, a bool or a list (a NumPy array or a Series too), read from ``local_dict``, then ``global_dict``; each
         one not given is the caller's locals or globals, as pandas. An unknown
         ``@name`` raises ``NameError``. Nulls propagate as the column operators
-        propagate them, as in pandas with nullable dtypes. ``&``,
+        propagate them, as in pandas with nullable dtypes, except in a
+        comparison with text: a missing text cell is unequal to every value, as
+        in a pandas ``str`` column. A ``None`` in an ``isin`` or ``in`` list
+        matches the missing rows, and a list value of another type than the
+        column's matches nothing. ``&``,
         ``|`` and ``~`` combine and negate masks (comparisons), as ``and``, ``or``
         and ``not`` do. An unknown column raises ``KeyError``; anything else raises
         ``DFTUtilsTranspileError`` naming the first unsupported construct (attribute

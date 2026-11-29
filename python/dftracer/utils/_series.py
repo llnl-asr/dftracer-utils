@@ -17,12 +17,14 @@ import datetime
 import json
 import math
 import numbers
+import re
 import struct
 from typing import (
     TYPE_CHECKING,
     Callable,
     Literal,
     Mapping,
+    NamedTuple,
     NoReturn,
     Optional,
     Sequence,
@@ -144,25 +146,130 @@ def _resolve_dtype(dtype: str | int | DType | type) -> int:
     )
 
 
-def _list_element(dtype: object) -> DType | None:
-    """The element type of a ``list<T>`` dtype name (``T`` an integer, float,
-    ``bool`` or ``string`` name), ``None`` for any other dtype. ``ValueError``
-    for a ``list<...>`` whose element is not one of those."""
+# Item types a list<T> name cannot hold: nested types and types whose
+# parameters a name does not give.
+_NO_LIST_ITEMS = frozenset(
+    {
+        DType.UNKNOWN,
+        DType.LIST,
+        DType.STRUCT,
+        DType.LARGE_LIST,
+        DType.FIXED_SIZE_LIST,
+        DType.MAP,
+        DType.FIXED_SIZE_BINARY,
+        DType.DECIMAL256,
+    }
+)
+_TIMED_ITEMS = frozenset({DType.TIMESTAMP, DType.DURATION, DType.TIME32, DType.TIME64})
+# time32 holds seconds or milliseconds only.
+_DEFAULT_ITEM_UNIT = {DType.TIME32: "ms"}
+_ITEM_UNIT = re.compile(r"^(\w+)\[\s*(s|ms|us|ns)\s*(?:,\s*tz\s*=\s*([^\]]+?))?\s*\]$")
+_ITEM_DECIMAL = re.compile(r"^(decimal128)\(\s*(\d+)\s*,\s*(-?\d+)\s*\)$", re.IGNORECASE)
+
+
+class _Item(NamedTuple):
+    """The item type of a list name, with its time unit and zone or its
+    decimal precision and scale (0 for the defaults)."""
+
+    dtype: DType
+    unit: str = ""
+    zone: str = ""
+    precision: int = 0
+    scale: int = 0
+
+
+def _list_element(dtype: object) -> _Item | None:
+    """The item type of a ``list<T>`` dtype name, ``None`` for any other
+    dtype. ``T`` is a scalar dtype name, with ``[unit]`` or ``[unit, tz=zone]``
+    after a timestamp, duration or time name (microseconds and no zone by
+    default) and ``(precision, scale)`` after ``decimal128``. ``ValueError``
+    for a ``list<...>`` whose item is nested or of a type a name cannot give."""
     if not isinstance(dtype, str):
         return None
     text = dtype.strip().lower()
     if not (text.startswith("list<") and text.endswith(">")):
         return None
-    elem = DType(_resolve_dtype(text[5:-1].strip()))
-    if not (elem.is_integer or elem.is_float or elem in (DType.BOOL, DType.STRING)):
+    item = _item_of(dtype.strip()[5:-1].strip())
+    if item is None:
         raise ValueError(f"unknown dtype name: {dtype!r}")
-    return elem
+    return item
 
 
-def _typed_list_like(elem: DType) -> Series:
-    """A one-row list column with no items whose items are of type ``elem``:
-    the model ``values_like`` builds a list column from."""
-    items = _ext._series_from_list([], int(elem))
+def _item_of(name: str) -> _Item | None:
+    """The list item type ``name`` spells (as in ``list<name>``), ``None`` for
+    a name that is not one."""
+    unit, zone, precision, scale = "", "", 0, 0
+    timed = _ITEM_UNIT.match(name)
+    fixed = _ITEM_DECIMAL.match(name)
+    if timed:
+        name, unit, zone = timed.group(1), timed.group(2), (timed.group(3) or "").strip()
+    elif fixed:
+        name, precision, scale = fixed.group(1), int(fixed.group(2)), int(fixed.group(3))
+    try:
+        elem = DType(_resolve_dtype(name))
+    except (TypeError, ValueError):
+        return None
+    if elem in _NO_LIST_ITEMS or (timed and elem not in _TIMED_ITEMS):
+        return None
+    if elem == DType.DECIMAL128 and not (fixed and 0 < precision <= 38):
+        return None
+    if elem in _TIMED_ITEMS and not unit:
+        unit = _DEFAULT_ITEM_UNIT.get(elem, "us")
+    return _Item(elem, unit, zone, precision, scale)
+
+
+def _same_family(items: list[object], dtype: DType) -> list[object]:
+    """``items`` without the values that cannot equal a value of ``dtype``
+    when they mix text with other values: the text ones of a text column, the
+    others of any other column."""
+    texts = [isinstance(v, str) for v in items if v is not None]
+    if all(texts) or not any(texts):
+        return items
+    text = dtype.is_text
+    return [v for v in items if v is None or isinstance(v, str) == text]
+
+
+def _is_list(s: Series) -> bool:
+    return int(s.dtype) in (int(DType.LIST), int(DType.LARGE_LIST))
+
+
+def _items_like(other: Series, like: Series) -> Series:
+    """``other`` with the item type of ``like`` when both are list columns and
+    ``other`` holds no item: its empty and null lists hold no value of their
+    own type, so they are the same lists of ``like``'s."""
+    if not (_is_list(other) and _is_list(like)) or int(other.dtype) != int(like.dtype):
+        return other
+    items = other.child(0)
+    model = like.child(0)
+    if len(items) or (
+        int(items.dtype) == int(model.dtype)
+        and items.time_unit == model.time_unit
+        and items.timezone == model.timezone
+    ):
+        return other
+    ends = cast("Series[int]", other.list.len().fill_null(0).cast("int64").cum_sum())
+    out = _ext._series_list_of(model.head(0), drop_levels(ends))
+    if other.null_count:
+        out = _ext.Series.where(out, other.is_not_null(), out._nulls_like(len(out)))
+    names = names_of(other)
+    return with_levels(out, names, levels_of(other)) if names else out
+
+
+def _typed_list_like(item: _Item) -> Series:
+    """A one-row list column with no items whose items are of the type
+    ``item`` (from :func:`_list_element`): the model ``values_like`` builds a
+    list column from."""
+    elem, unit, zone, precision, scale = item
+    if elem in (DType.LARGE_STRING, DType.LARGE_BINARY):
+        narrow = DType.STRING if elem == DType.LARGE_STRING else DType.BINARY
+        # No null or empty column of a large type builds; a cast of one row does.
+        items = _ext._series_from_list([None], int(narrow))._cast(int(elem)).head(0)
+    else:
+        items = _ext._series_from_list([], int(elem))
+    if unit:
+        items = _ext._series_retype(items, int(elem), UNIT_CODES[unit], zone)
+    elif precision:
+        items = _ext._series_retype(items, int(elem), 0, "", precision, scale)
     ends = cast("Series[int]", _ext._series_from_list([0]))
     return _ext._series_list_of(items, ends)
 
@@ -388,7 +495,16 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
         elif hasattr(data, "__arrow_c_array__"):
             out = _series_from_arrow(data)
         else:
-            out = Series.from_list(list(data), dtype)
+            values = list(data)
+            numpy_dtype = getattr(data, "dtype", None)
+            if (
+                dtype is None
+                and not values
+                and getattr(numpy_dtype, "kind", "") in ("b", "i", "u", "f")
+            ):
+                # An empty NumPy array of numbers or bools still names its type.
+                dtype = cast("builtins.type", numpy_dtype)
+            out = Series.from_list(values, dtype)
         if name is not None:
             out.name = name
         if index is not None:
@@ -861,11 +977,35 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
             ).capitalize()  # the engine says true/false; Python says True/False
         return out
 
-    def _cast_list(self, elem: DType, name: builtins.str) -> Series[Scalar]:
+    def _cast_list(self, elem: _Item, name: builtins.str) -> Series[Scalar]:
         if int(self.dtype) not in (int(DType.LIST), int(DType.LARGE_LIST)):
-            raise TypeError(f"cannot cast a {self.dtype.name.lower()} column to {name}")
+            return self._one_value_lists(elem, name)
         # The native cast has no list form, so the rows pass through Python lists.
         out = values_like(self.to_list(), _typed_list_like(elem))
+        out.name = self.name
+        names = names_of(self)
+        return with_levels(out, names, levels_of(self)) if names else out
+
+    def _one_value_lists(self, elem: _Item, name: builtins.str) -> Series[Scalar]:
+        """Each present value as a list of one item of type ``elem``, as
+        Polars casts a value to a list; a null value is a null list."""
+        if int(self.dtype) in _NO_LIST_ITEMS:
+            raise TypeError(f"cannot cast a {self.dtype.name.lower()} column to {name}")
+        model = _typed_list_like(elem).child(0)
+        present = self.is_not_null()
+        values = self if not self.null_count else self.filter(present)
+        items = values.cast(model.dtype) if int(values.dtype) != int(model.dtype) else values
+        if elem.unit and items.time_unit != model.time_unit:
+            if int(items.dtype) not in (int(DType.TIMESTAMP), int(DType.DURATION)):
+                raise TypeError(f"cannot cast a {self.dtype.name.lower()} column to {name}")
+            items = items.dt.as_unit(elem.unit)
+        if elem.unit and items.timezone != model.timezone:
+            # The same instants, read in the zone the name gives.
+            items = _ext._series_retype(items, int(model.dtype), model.time_unit, model.timezone)
+        ends = cast("Series[int]", present.cast("int64").cum_sum())
+        out = _ext._series_list_of(drop_levels(items), drop_levels(ends))
+        if self.null_count:
+            out = _ext.Series.where(out, present, out._nulls_like(len(out)))
         out.name = self.name
         names = names_of(self)
         return with_levels(out, names, levels_of(self)) if names else out
@@ -1100,9 +1240,9 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
 
     def _arms(self, other: Series | int | float | None) -> tuple[Series[Scalar], Series[Scalar]]:
         if isinstance(other, Series):
-            return self, other
+            return self, _items_like(other, self)
         if is_na(other):
-            return self, _ext._series_nulls(int(self.dtype), len(self))
+            return self, self._nulls_like(len(self))
         if isinstance(other, bool) or not isinstance(other, (int, float)):
             raise TypeError("other must be a Series, a number or null")
         me: Series[Scalar] = self
@@ -1166,9 +1306,10 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
 
     def is_in(self, values: Series | Sequence[object]) -> Series[bool]:
         """Bool mask: the value is one of ``values`` (a Series or a list; an
-        empty list matches nothing)."""
+        empty list matches nothing). In a list that mixes text with other
+        values, only those of this column's family can match, as in pandas."""
         if not isinstance(values, Series):
-            items = list(values)
+            items = _same_family(list(values), self.dtype)
             if not items:
                 # Present and null at once: false on every row.
                 return self.is_null().logical(0, self.is_not_null())

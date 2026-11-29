@@ -128,8 +128,8 @@ class DType(IntEnum):
 
     @property
     def is_float(self) -> bool:
-        """Whether this is ``FLOAT32`` or ``FLOAT64``."""
-        return self in _FLOATS
+        """Whether this is ``FLOAT16``, ``FLOAT32`` or ``FLOAT64``."""
+        return self in _FLOATS or self == DType.FLOAT16
 
     @property
     def is_text(self) -> bool:
@@ -138,7 +138,8 @@ class DType(IntEnum):
 
     @property
     def is_numeric(self) -> bool:
-        """Whether this is an integer or a float type."""
+        """Whether this is an integer type, ``FLOAT32`` or ``FLOAT64``: the
+        types the compute kernels take (a ``FLOAT16`` column is storage only)."""
         return self in _INTEGERS or self in _FLOATS
 
     @property

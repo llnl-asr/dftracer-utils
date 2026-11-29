@@ -4171,6 +4171,7 @@ dstd::Optional<AggregateSpec> aggregate_spec(
         e.op = a.op;
         e.param = a.param;
         e.interp = a.interp;
+        e.form = a.form;
         e.out = a.out;
         if (a.op != Agg::Count) {
             dstd::Optional<Expr> in = expr_of(a.column);
@@ -4829,6 +4830,10 @@ dstd::Result<ScanResult> InMemorySource::scan(const ScanRequest& req) const {
     return r;
 }
 
+namespace {
+dstd::Optional<DataFrame> empty_result_frame(const LazyFrame& lf);
+}  // namespace
+
 // Whole-column execution over a resident frame (map plans fuse via
 // try_fuse_map): an op with an eager form runs it; any other runs its own
 // cursor over the frame as one morsel, never spilling.
@@ -4949,6 +4954,11 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
             auto draining = drain_stream(whole.stream(rows));
             next = co_await std::move(draining);
             if (!next) co_return next.error();
+            // No morsel came out, so the op's declared schema names the
+            // columns.
+            if (next->names.empty())
+                if (auto typed = empty_result_frame(whole))
+                    next = std::move(*typed);
         }
         df = std::move(*next);
     }
@@ -5218,6 +5228,7 @@ LazyFrame desugar_expr_group_by(const LazyFrame& self, dstd::Vector<Expr> keys,
         g.out = a.out;
         g.param = a.param;
         g.interp = a.interp;
+        g.form = a.form;
         if (a.op == AggOp::Udaf) {
             g.fn = a.fn;
             if (a.value.valid()) g.column = resolve_val(a.value, "v");
@@ -6170,16 +6181,27 @@ dstd::Result<CursorChain> lower_cursor_chain(
     return chain;
 }
 
+// Whether a frame op names and types every output column.
+bool frame_op_declares_output(const FrameOp& f) {
+    if (f.out_names.empty() || f.out_types.size() != f.out_names.size())
+        return false;
+    return std::none_of(
+        f.out_types.begin(), f.out_types.end(),
+        [](const DataType& t) { return t.id == TypeId::Unknown; });
+}
+
 // A frame of no rows with the columns of the plan's output schema, or none when
 // the schema cannot vouch for every one: the source may return columns beyond
-// it, an op computes columns it does not type (a frame op, a plugin node), or a
-// column has no type that can be rebuilt.
+// it, an op computes columns it does not type (a frame op that does not declare
+// them, a plugin node), or a column has no type that can be rebuilt.
 dstd::Optional<DataFrame> empty_result_frame(const LazyFrame& lf) {
     if (lf.has_undeclared_columns()) return dstd::nullopt;
-    for (const auto& op : detail::PlanAccess::ops(lf))
-        if (std::holds_alternative<FrameOp>(op->node) ||
-            std::holds_alternative<NodeOp>(op->node))
+    for (const auto& op : detail::PlanAccess::ops(lf)) {
+        if (std::holds_alternative<NodeOp>(op->node)) return dstd::nullopt;
+        if (const auto* f = std::get_if<FrameOp>(&op->node);
+            f && !frame_op_declares_output(*f))
             return dstd::nullopt;
+    }
     const Schema schema = lf.output_schema();
     if (schema.fields.empty()) return dstd::nullopt;
     DataFrame frame;
@@ -6980,6 +7002,7 @@ void fingerprint_group_aggs(Fingerprint& fp, dstd::Span<const GroupAgg> aggs) {
         fp.str(a.out);
         fp.pod(a.param);
         fp.pod(a.interp);
+        fp.pod(a.form);
         fp.str(a.by);
         fp.str(a.fn);
         fp.strs(a.args);

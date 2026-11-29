@@ -163,6 +163,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Added
 
+- Add per-element counts to `Series.repeat`, as `np.repeat(values, counts)` takes.
+- Add a cast of a value column to a `list<T>` type, which gives one-value lists, and `list<T>` names for every scalar item type (`large_string`, `large_binary`, `float16`, dates, times, `timestamp[unit, tz=zone]`, `duration[unit]`, `decimal128`).
+- Make `Series.where` and `mask` take an arm of empty lists of another item type.
+- Make `DType.FLOAT16.is_float` true.
+- Add `native=True` to `DaskTraceViewer.index_record_futures`, which gives the records as native frames.
 - Add `isin`, `str.split(sep).str[i]`, `True` and `False` and `@name` variables to `DataFrame.eval` and `DataFrame.query`, with the pandas `local_dict=` and `global_dict=` keywords.
 - Add `abs(series)`, `+` on string Series, `Series(data, index=...)`, `Series.map` with a mapping, `cut(labels=..., include_lowest=...)` and `drop(errors="ignore")`.
   `Series(series, index=...)` looks the values up by the new labels and `Series.map` matches a key only when it equals the value exactly, as pandas does.
@@ -254,6 +259,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
+- Fix `Series.sum` and `mean` of a float column to add in numpy's pairwise order, so the result has the bits `np.sum` gives with numpy 2.3 and later (a null counts as 0, as pandas sums); an older numpy adds a long array in blocks of 8192 values and can differ in the last bits.
+- Fix `DataFrame.eval` and `query` to give false for `==` and true for `!=` on a missing text cell, as a pandas `str` column does, to match the missing rows for a `None` in an `isin` or `in` list and to match nothing for a list value of another type than the column's.
+- Fix the group-wise transforms (`cumcount`, `cumsum`, `cummax`, `cummin`, `diff`, `ffill`, `shift`) of a frame with no rows to keep their typed columns.
+- Fix a scalar assigned to a new column of a frame with no rows to keep the type of the value, and `Series` of an empty NumPy array to keep its type.
+- Fix `Series.isin` of a list that mixes text with other values to match the values of the column's own type, where it raised.
+- Fix the grouped `col(...).quantile` and `percentile` aggregates to give what `np.quantile` gives on each group, infinities included; `GroupBy.quantile` keeps pandas' group formula.
 - Fix `explode` of a null list cell whose offsets span items, which gave those items in place of one missing value.
 - Fix reductions, `group_by`, mask filters, fills, string ops, sorts and the `Series` kernels on a chunked, dictionary, constant or selection column, and read these columns without a full copy.
   A row that is null at any layer is null, a constant string column reads as its value in place of null, `nunique` does not count a null dictionary entry and `sum`, `min`, `max` and `product` of an empty or all-null column give 0 or 1 in place of None.

@@ -46,9 +46,10 @@ constexpr std::size_t DATA_TYPE_BUDGET = 40;
 constexpr std::size_t STR = sizeof(dstd::String);
 constexpr std::size_t FIELD_BUDGET = 48 + 1 * STR;
 constexpr std::size_t MORSEL_BUDGET = 56;
-// A UDAF spec adds its registered name and the columns after its first.
+// A UDAF spec adds its registered name and the columns after its first, and a
+// quantile its formula (8 B with padding; one spec per aggregate, not per row).
 constexpr std::size_t AGG_SPEC_BUDGET =
-    24 + 2 * STR + sizeof(dstd::Vector<std::int32_t>);
+    32 + 2 * STR + sizeof(dstd::Vector<std::int32_t>);
 constexpr std::size_t WINDOW_COLUMN_BUDGET = 48 + 3 * STR;
 constexpr std::size_t FOLD_EVENT_BUDGET = 152;
 constexpr std::size_t LOOKUP_BUDGET = 112 + 2 * STR;

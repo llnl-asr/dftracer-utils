@@ -34,13 +34,6 @@ double kurtosis_unbiased(const Series& v);
 /// above every number.
 double quantile(const Series& v, double q);
 
-/// Which formula places a quantile between two ranks. `Numpy` is numpy's
-/// `_lerp` (Series.quantile). `PandasGroup` is pandas' group quantile and
-/// median: a whole rank is the value itself, linear is `a + (b - a) * t` and
-/// midpoint is `(a + b) / 2`, so `[1, inf]` at 0.95 is inf and the median of
-/// `[-1e308, 1e308]` is 0. Only linear and midpoint differ between them.
-enum class QuantileForm { Numpy, PandasGroup };
-
 /// The q-th quantile with @p interp choosing the result between two ranks.
 double quantile(const Series& v, double q, Interpolation interp,
                 QuantileForm form = QuantileForm::Numpy);

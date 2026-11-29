@@ -716,6 +716,16 @@ enum class Interpolation : std::int32_t {
     Midpoint = 4,
 };
 
+/// Which formula places a quantile between two ranks. `Numpy` is numpy's
+/// `_lerp` (Series.quantile). `PandasGroup` is pandas' group quantile and
+/// median: a whole rank is the value itself, linear is `a + (b - a) * t` and
+/// midpoint is `(a + b) / 2`, so `[1, inf]` at 0.95 is inf and the median of
+/// `[-1e308, 1e308]` is 0. Only linear and midpoint differ between them.
+enum class QuantileForm : std::int32_t {
+    PandasGroup = 0,
+    Numpy = 1,
+};
+
 /// Mirrors dftu_groupwise_op: the group-wise transforms (one value per input
 /// row, in input order) a @ref GroupBy / @ref LazyGroupBy runs.
 enum class GroupwiseOp : std::int32_t {

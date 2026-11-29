@@ -217,8 +217,10 @@ struct AggSpec {
                          ///< SetUnion: nonzero asks for the typed list
     std::int32_t by_col = -1;  ///< the second input for the ops
                                ///< agg_uses_by_col() names; unused otherwise
-    Interpolation interp = Interpolation::Linear;  ///< Quantile: the result
-                                                   ///< between two ranks
+    Interpolation interp = Interpolation::Linear;   ///< Quantile: the result
+                                                    ///< between two ranks
+    QuantileForm form = QuantileForm::PandasGroup;  ///< Quantile: the formula
+                                                    ///< between two ranks
     dstd::String fn{};  ///< Udaf: the registered name of the aggregate
     dstd::Vector<std::int32_t> args{};  ///< Udaf: the arguments after
                                         ///< `value_col`, which is argument 0

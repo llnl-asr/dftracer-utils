@@ -235,7 +235,9 @@ def test_string_methods():
     s = DataFrame.from_dict({"s": ["x", "Yy", None]})
     assert _l(s.eval("s.upper()")) == ["X", "YY", None]
     assert _l(s.eval("s.lower()")) == ["x", "yy", None]
-    assert _l(s.eval("s == 'x'")) == [True, False, None]
+    # A missing text cell is unequal to every value, as in a pandas str column.
+    assert _l(s.eval("s == 'x'")) == [True, False, False]
+    assert _l(s.eval("s != 'x'")) == [False, True, True]
     assert _l(s.eval("len(s)")) == [1, 2, None]
     assert _l(s.eval("s.startswith('Y')")) == [False, True, None]
     assert _l(s.eval("s.replace('y', 'z')")) == ["x", "Yz", None]

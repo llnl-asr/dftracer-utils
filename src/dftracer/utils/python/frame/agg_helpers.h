@@ -35,11 +35,10 @@ inline double parse_double(dftracer::utils::dstd::StringView text) {
     return value;
 }
 
-// Parse an "op[:column[:out[:by[:param[:interp]]]]]" aggregate spec (the output
-// name defaults to "op" or "op_column"; `by` is the second input column of the
-// two-column aggregates, `param` the quantile / k of the parameterized ones,
-// `interp` the interpolation code of a quantile);
-// throws std::invalid_argument on a bad op or a bad param.
+// Parse an "op[:column[:out[:by[:param[:interp[:form]]]]]]" aggregate spec:
+// `out` defaults to "op" or "op_column", `by` is a two-column op's second
+// input, `param` a quantile or k, `interp` and `form` a quantile's codes.
+// Throws std::invalid_argument on a bad op or a bad param.
 inline dftracer::utils::dataframe::GroupAgg group_agg_from_spec(
     dftracer::utils::dstd::StringView spec) {
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::StringView> parts;
@@ -74,6 +73,12 @@ inline dftracer::utils::dataframe::GroupAgg group_agg_from_spec(
             throw std::invalid_argument("bad quantile interpolation code");
         a.interp = static_cast<dataframe::Interpolation>(
             static_cast<std::int32_t>(code));
+    }
+    if (parts.size() > 6 && !parts[6].empty()) {
+        if (parts[6] != "0" && parts[6] != "1")
+            throw std::invalid_argument("bad quantile form code");
+        a.form = parts[6] == "1" ? dataframe::QuantileForm::Numpy
+                                 : dataframe::QuantileForm::PandasGroup;
     }
     return a;
 }

@@ -36,6 +36,7 @@ dstd::Result<AggSpec> lower_group_agg(const GroupAgg& a, Resolve&& resolve) {
     sp.out = a.out;
     sp.param = a.param;
     sp.interp = a.interp;
+    sp.form = a.form;
     if (sp.op == AggOp::Udaf) {
         sp.fn = a.fn;
         if (!a.column.empty()) {

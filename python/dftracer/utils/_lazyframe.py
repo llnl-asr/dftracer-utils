@@ -953,7 +953,7 @@ def agg_spec_strings(
         tail = ""
         if spec.op == "quantile":
             code = check_quantile(spec.param, spec.interpolation)
-            tail = f"::{float(spec.param)!r}:{code}"
+            tail = f"::{float(spec.param)!r}:{code}:{int(spec.numpy_form)}"
         elif spec.by is not None or spec.param not in (None, 0.0):
             by = spec.by.name if isinstance(spec.by, Col) else ""
             tail = f":{by}"

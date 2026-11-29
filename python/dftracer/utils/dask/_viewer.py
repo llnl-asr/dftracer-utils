@@ -15,6 +15,7 @@ from typing import (
     Literal,
     NamedTuple,
     Optional,
+    Protocol,
     Sequence,
     Tuple,
     TypeVar,
@@ -25,7 +26,7 @@ from typing import (
 
 if TYPE_CHECKING:
     import pyarrow as pa
-    from dask.distributed import Client, Future
+    from dask.distributed import Client
 
 
 from .._dataframe import DataFrame, PhaseArg, TimeUnitArg
@@ -38,6 +39,17 @@ from ..trace._viewer import TraceViewer
 from ._workers import _require_workers
 
 _T = TypeVar("_T")
+_T_co = TypeVar("_T_co", covariant=True)
+
+
+class _Future(Protocol[_T_co]):
+    """A Dask future of a ``_T_co``. distributed 2024.8, the last release for
+    Python 3.9, has no generic ``Future``, so the futures are typed by shape."""
+
+    def result(self, timeout: Optional[float] = None) -> _T_co: ...
+
+
+_Futures = List[_Future[_T]]
 
 
 class QueryPage(NamedTuple):
@@ -196,15 +208,15 @@ def _dv_collect_index_records_task(
     plan: _Plan,
     shard_begin: int,
     shard_end: int,
-    map_fn: Optional[Callable[[IndexRecords[pa.Table]], object]],
+    map_fn: Optional[Callable[[Any], object]],
     progress: Optional[str],
     native: bool = False,
 ) -> object:
     """Worker: one CF shard range of the index records read. The tier is
     index-wide, so every worker sees all files but a distinct shard range of the
     aggregation CF - gives an ``IndexRecords`` of pyarrow Tables, or what
-    ``map_fn`` makes of it. With ``native`` (and no ``map_fn``) it gives the
-    native frames, which pickle their columns out of band."""
+    ``map_fn`` makes of it. With ``native`` the records are the native frames,
+    which pickle their columns out of band, and ``map_fn`` reads those."""
     from ._progress import worker_progress_forwarder
 
     forward = (
@@ -215,8 +227,8 @@ def _dv_collect_index_records_task(
     records = _make_viewer(files, index_dir, plan).collect_index_records(
         shard_begin, shard_end, forward
     )
-    if native and map_fn is None:
-        return records
+    if native:
+        return records if map_fn is None else map_fn(records)
     tables = IndexRecords(
         records.regular.to_arrow(),
         records.aggregated.to_arrow(),
@@ -411,23 +423,38 @@ class DaskTraceViewer:
         partials = [p for p in client.gather(futures) if p]
         return TraceViewer.merge_flamegraph_partials(partials)
 
-    # distributed 2024.8, the last release for Python 3.9, has no generic Future.
     @overload
     def index_record_futures(
-        self, map_fn: None = ..., progress: Optional[str] = ...
-    ) -> List[Future[IndexRecords[pa.Table]]]: ...  # type: ignore[type-arg, unused-ignore]  # ty: ignore[invalid-type-form]
+        self, map_fn: None = ..., progress: Optional[str] = ..., *, native: Literal[False] = ...
+    ) -> _Futures[IndexRecords[pa.Table]]: ...
     @overload
     def index_record_futures(
         self,
         map_fn: Callable[[IndexRecords[pa.Table]], _T],
         progress: Optional[str] = ...,
-    ) -> List[Future[_T]]: ...  # type: ignore[type-arg, unused-ignore]  # ty: ignore[invalid-type-form]
+        *,
+        native: Literal[False] = ...,
+    ) -> _Futures[_T]: ...
+    @overload
+    def index_record_futures(
+        self, map_fn: None = ..., progress: Optional[str] = ..., *, native: Literal[True]
+    ) -> _Futures[IndexRecords[DataFrame]]: ...
+    @overload
+    def index_record_futures(
+        self,
+        map_fn: Callable[[IndexRecords[DataFrame]], _T],
+        progress: Optional[str] = ...,
+        *,
+        native: Literal[True],
+    ) -> _Futures[_T]: ...
 
     def index_record_futures(
         self,
-        map_fn: Optional[Callable[[IndexRecords[pa.Table]], object]] = None,
+        map_fn: Optional[Callable[[Any], object]] = None,
         progress: Optional[str] = None,
-    ) -> List[Future[Any]]:  # type: ignore[type-arg, unused-ignore]  # ty: ignore[invalid-type-form]
+        *,
+        native: bool = False,
+    ) -> _Futures[Any]:
         """The index records read as one ungathered future per worker.
 
         The aggregation tier is index-wide, so each worker reads a disjoint range
@@ -439,21 +466,24 @@ class DaskTraceViewer:
         phase: each worker then publishes its ``(done, total)`` under it for a
         :class:`~dftracer.utils.dask.ProgressAggregator`. The worker count is
         ``client.nthreads()``, so an in-process client with one worker gives one
-        future.
+        future. With ``native`` the records are native
+        :class:`~dftracer.utils.DataFrame` frames, which skip the pyarrow
+        conversion and pickle their columns out of band; ``map_fn`` then reads
+        those.
         """
-        return self._index_record_futures(map_fn, progress, native=False)
+        return self._index_record_futures(map_fn, progress, native=native)
 
     def _index_record_futures(
         self,
-        map_fn: Optional[Callable[[IndexRecords[pa.Table]], object]],
+        map_fn: Optional[Callable[[Any], object]],
         progress: Optional[str],
         native: bool,
-    ) -> List[Future[Any]]:  # type: ignore[type-arg, unused-ignore]  # ty: ignore[invalid-type-form]
+    ) -> _Futures[Any]:
         client = self._resolve_client()
         workers = list((client.nthreads() or {}).keys())
         n = max(1, len(workers))
         span = (NUM_SHARDS + n - 1) // n
-        futures = []
+        futures: _Futures[Any] = []
         for i in range(n):
             sb, se = min(NUM_SHARDS, i * span), min(NUM_SHARDS, (i + 1) * span)
             if sb >= se:
@@ -479,7 +509,7 @@ class DaskTraceViewer:
         """Distributed one-pass index records read: :meth:`index_record_futures`
         gathered, each family concatenated into one pyarrow Table."""
         parts: List[IndexRecords[DataFrame]] = self._resolve_client().gather(
-            self._index_record_futures(None, None, native=True)
+            self.index_record_futures(native=True)
         )
 
         def cat(frames: List[DataFrame]) -> pa.Table:

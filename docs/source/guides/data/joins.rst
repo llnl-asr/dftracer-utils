@@ -242,12 +242,13 @@ result frames equi-join on the shared group key.
 
          #include <dftracer/utils/trace/views/view.h>
 
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
 
-         View base = View::from_file("baseline.pfw.gz")
+         View base = View::from_file(dstd::Path("baseline.pfw.gz"))
                          .group_by({GroupKey::cat()})
                          .agg({{AggOp::Count, "", "n"}});
-         View vary = View::from_file("variant.pfw.gz")
+         View vary = View::from_file(dstd::Path("variant.pfw.gz"))
                          .group_by({GroupKey::cat()})
                          .agg({{AggOp::Count, "", "n"}});
 

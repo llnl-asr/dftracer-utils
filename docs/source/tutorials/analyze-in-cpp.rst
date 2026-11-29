@@ -59,11 +59,12 @@ scan: its own ``collect()`` runs the scan and returns the
    #include <cstdint>
    #include <cstdio>
 
+   using namespace dftracer::utils;
    using namespace dftracer::utils::trace::views;
    using dftracer::utils::dataframe::field::F;
 
    int main() {
-       auto df = View::from_file("trace.pfw.gz")
+       auto df = View::from_file(dstd::Path("trace.pfw.gz"))
                      .filter(F("dur") < 300)
                      .group_by({GroupKey::cat()})
                      .agg({AggSpec(AggOp::Count), AggSpec(AggOp::Sum, "dur")})
@@ -114,10 +115,11 @@ back typed with ``.f64()`` or ``.i64()``:
 
    #include <cstdio>
 
+   using namespace dftracer::utils;
    using namespace dftracer::utils::trace::views;
 
    int main() {
-       auto df = View::from_file("trace.pfw.gz")
+       auto df = View::from_file(dstd::Path("trace.pfw.gz"))
                      .group_by({GroupKey::cat()})
                      .agg({AggSpec(AggOp::Sum, "dur")})
                      .collect()
@@ -150,6 +152,7 @@ read as one query. The ``duql::Pipe`` builder (header
    #include <cstdint>
    #include <cstdio>
 
+   using namespace dftracer::utils;
    using namespace dftracer::utils::trace::views;
    using namespace dftracer::utils::duql;
 
@@ -161,7 +164,7 @@ read as one query. The ``duql::Pipe`` builder (header
                                         {"total", fn("sum", {c("dur")})}})
                        .sort({c("cat")});
 
-       auto df = View::from_file("trace.pfw.gz").duql(pipe).collect().get();
+       auto df = View::from_file(dstd::Path("trace.pfw.gz")).duql(pipe).collect().get();
 
        auto cat = df.column("cat");
        const auto n = df.column("n").materialize();
@@ -205,13 +208,14 @@ wraps that into a ``dataframe::LazyResult<T>`` you drive like any other plan.
 
    #include <cstdio>
 
+   using namespace dftracer::utils;
    using namespace dftracer::utils::trace::views;
    using dftracer::utils::dataframe::field::F;
    using dftracer::utils::dataframe::LazyResult;
    using dftracer::utils::json::Value;
 
    int main() {
-       View view = View::from_file("trace.pfw.gz");
+       View view = View::from_file(dstd::Path("trace.pfw.gz"));
 
        LazyResult<double> posix_dur_sum_plan = view.branch<double>(
            [](ViewSession& session) {

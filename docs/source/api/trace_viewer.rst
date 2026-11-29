@@ -138,7 +138,7 @@ aggregated output.
    * - ``time_bucket(interval_us, normalize_to=None)``
      - Bucket ``ts`` into fixed ``interval_us`` windows (a group key for time series). A number is microseconds; a string such as ``"1ms"`` is converted. ``normalize_to`` sets the window anchor: an int origin, or ``"min"`` for the trace's first timestamp instead of ``0``. An event counts in the bucket of its start; the occupancy aggregates split it across every bucket it runs through.
    * - ``resolution(cell)``
-     - Grid the occupancy aggregates (``busy``, ``concurrency``, ``utilization``, ``active``) snap interval edges to; microseconds or a string such as ``"1ms"``. ``0`` is the exact union. Also set by ``F.dur.busy(resolution="1ms")`` inside ``agg``.
+     - Grid the occupancy aggregates (``busy``, ``concurrency``, ``utilization``, ``active``) snap interval edges to; microseconds or a string such as ``"1ms"``. ``0`` is the exact union. Also set by ``F.dur.busy(resolution="1ms")`` inside ``agg``. See :doc:`../guides/analysis/aggregation-busy-time`.
    * - ``time_unit(unit)`` / ``time_scale(ns_ratio)``
      - Interpret/scale the trace's native time unit (see the :doc:`quickstart <../quickstart>`).
    * - ``select(*cols)``

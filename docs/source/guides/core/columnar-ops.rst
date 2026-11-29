@@ -28,9 +28,10 @@ Get a DataFrame
       .. code-block:: cpp
 
          #include <dftracer/utils/trace/views/view.h>
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
 
-         auto df = View::from_file("trace.pfw.gz")
+         auto df = View::from_file(dstd::Path("trace.pfw.gz"))
                        .group_by({GroupKey::cat()})
                        .agg({{AggOp::Count, "", "count"},
                              {AggOp::Sum, "dur", "sum_dur"}})

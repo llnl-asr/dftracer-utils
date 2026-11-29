@@ -37,14 +37,15 @@ another registered record schema instead of the one detected from them.
 
          #include <dftracer/utils/dataframe/field.h>
          #include <dftracer/utils/trace/views/view.h>
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
          using namespace dftracer::utils::dataframe::field;
 
          // One file, with an explicit index path (empty = sidecar convention).
-         View v = View::from_file("trace.pfw.gz");
+         View v = View::from_file(dstd::Path("trace.pfw.gz"));
 
          // Or scan a directory recursively for .gz files (a coroutine).
-         View v = View::from_directory("traces/").get();
+         View v = View::from_directory(dstd::Path("traces/")).get().value();
 
          // The unified F: filter() takes the expression directly (pushdown).
          View filtered = v.filter((F("cat") == "POSIX") && (F("dur") >= 1000));
@@ -85,7 +86,7 @@ end)`` keeps the events that start in ``[begin, end)`` and
 start (``origin`` anchors the windows; Python's ``normalize_to="min"`` anchors
 on the first event's timestamp instead of ``0``); the occupancy aggregates
 clip events to the window and buckets instead (see
-:doc:`aggregation`);
+:doc:`aggregation-rules`);
 ``.select({...})`` projects columns; ``.head(n)`` takes the first ``n`` rows
 and ``.slice(offset, len)`` pages through the rest; ``.sort_by(column,
 descending)`` / ``.topk(column, k)`` order the result. All return a new
@@ -116,7 +117,7 @@ terminal that runs everything built so far is ``.collect()``:
 
       .. code-block:: cpp
 
-         auto df = View::from_file("trace.pfw.gz")
+         auto df = View::from_file(dstd::Path("trace.pfw.gz"))
                        .filter(Query::from_string(R"(cat == "POSIX")").value())
                        .group_by({GroupKey::name()})
                        .agg({{AggOp::Count, "", "count"},
@@ -152,9 +153,10 @@ only (no trace scan) and read the per-index metadata in parallel:
 
 .. code-block:: cpp
 
+   using namespace dftracer::utils;
    using namespace dftracer::utils::trace::views;
 
-   View v = View::from_file("trace.pfw.gz");
+   View v = View::from_file(dstd::Path("trace.pfw.gz"));
    std::vector<std::string> cols = v.columns();
    for (const ColumnInfo& c : v.column_info())
        std::printf("%s: %s\n", c.name.c_str(), c.type.c_str());
@@ -216,7 +218,7 @@ folder of ``part-NNNNN.pfw.gz`` files.
    };
 
    StringSink sink;
-   View::from_file("trace.pfw.gz")
+   View::from_file(dstd::Path("trace.pfw.gz"))
        .phase(Phase::Counters)
        .group_by({GroupKey::name()})
        .agg_numeric_args()
@@ -237,7 +239,8 @@ side output - ``map_batches`` runs your fold over the view's index-pruned
 parallel scan without forcing it into that vocabulary. It is C++-only (no
 Python binding): ``fold`` mutates one of ``slot_count`` per-worker partials
 from each decoded batch of raw event lines, and ``combine`` reduces the
-partials into one:
+partials into one. :doc:`aggregation-custom-fold` gives the steps.
+An example:
 
 .. code-block:: cpp
 
@@ -248,7 +251,7 @@ partials into one:
    };
 
    auto res =
-       View::from_file("trace.pfw.gz")
+       View::from_file(dstd::Path("trace.pfw.gz"))
            .map_batches<Acc>(
                [](Acc& a, const std::vector<std::string_view>& events) {
                    for (auto e : events) {
@@ -297,7 +300,7 @@ each call returns a ``Deferred<T>`` handle that resolves only once - then call
 
    namespace df = dftracer::utils::dataframe;
 
-   View base = View::from_file("trace.pfw.gz");
+   View base = View::from_file(dstd::Path("trace.pfw.gz"));
    TraceSession run;
 
    df::LazyFrame by_cat =

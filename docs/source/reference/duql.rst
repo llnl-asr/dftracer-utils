@@ -795,6 +795,7 @@ Every aggregate skips null inputs. Over a group with no non-null input,
 
 The occupancy aggregates (``busy``, ``concurrency``, ``utilization``,
 ``active``) need the time and duration roles.
+The guide :doc:`../guides/analysis/aggregation-busy-time` shows how to use them.
 
 Trace and frame plans
 ~~~~~~~~~~~~~~~~~~~~~

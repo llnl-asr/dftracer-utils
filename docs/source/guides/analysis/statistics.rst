@@ -23,9 +23,10 @@ field from a DDSketch; a histogram aggregate emits the raw sketch bins.
 
          #include <dftracer/utils/trace/views/view.h>
 
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
 
-         auto df = View::from_file("trace.pfw.gz")
+         auto df = View::from_file(dstd::Path("trace.pfw.gz"))
                        .group_by({GroupKey::cat()})
                        .agg({{AggOp::Pct, "dur", "p50", "", 0.50},
                              {AggOp::Pct, "dur", "p99", "", 0.99},
@@ -94,7 +95,7 @@ plus the timestamp range.
 
       .. code-block:: cpp
 
-         auto df = View::from_file("trace.pfw.gz")
+         auto df = View::from_file(dstd::Path("trace.pfw.gz"))
                        .group_by({})
                        .agg({{AggOp::Count, "", "duration_count"},
                              {AggOp::Mean, "dur", "duration_mean_us"},

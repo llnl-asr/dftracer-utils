@@ -76,6 +76,7 @@ based on where the rest of your code lives, not on features; anything one
 surface can do, the underlying engine can do from the other language too
 (with C++ exposing a few extra low-level escape hatches, like the
 ``map_batches`` custom fold, that have no Python binding).
+See :doc:`analysis/aggregation-custom-fold` for that fold.
 
 **Plugin vs duql** is about where the logic runs. The duql filter language and
 ``group_by``/``agg`` vocabulary (:doc:`core/duql`, :doc:`analysis/aggregation`)

@@ -39,9 +39,10 @@ an index reads gzip only (see :doc:`troubleshooting`).
       .. code-block:: cpp
 
          #include <dftracer/utils/trace/views/view.h>
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
 
-         View view = View::from_directory("traces/").get();  // coroutine; .get() blocks main()
+         View view = View::from_directory(dstd::Path("traces/")).get().value();  // coroutine; .get() blocks main()
 
 Full detail: :doc:`analysis/views`.
 

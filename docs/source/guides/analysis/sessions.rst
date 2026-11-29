@@ -88,10 +88,11 @@ view with ``collect()`` - each call returns a ``Deferred<T>`` handle - then
 .. code-block:: cpp
 
    #include <dftracer/utils/trace/views/view.h>
+   using namespace dftracer::utils;
    using namespace dftracer::utils::trace::views;
    namespace df = dftracer::utils::dataframe;
 
-   View base = View::from_file("trace.pfw.gz");
+   View base = View::from_file(dstd::Path("trace.pfw.gz"));
    TraceSession run;
 
    // A built-in aggregate branch.
@@ -162,7 +163,7 @@ inherits:
 
 .. code-block:: cpp
 
-   View trace = View::from_file("trace.pfw.gz");
+   View trace = View::from_file(dstd::Path("trace.pfw.gz"));
    View base = trace.filter(Query::from_string("rank == 0").value())
                    .group_by({GroupKey::name()})
                    .agg({{AggOp::Mean, "dur", "mean_dur"}});

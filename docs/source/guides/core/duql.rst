@@ -57,11 +57,12 @@ Start from a field, compare it, and combine.
          #include <dftracer/utils/dataframe/field.h>
          #include <dftracer/utils/trace/views/view.h>
          using namespace dftracer::utils::dataframe::field;
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
 
          // A predicate pushes down to the index at scan time. View::filter()
          // takes the F expression directly (it calls .to_duql() for you):
-         auto df = View::from_file("trace.pfw.gz")
+         auto df = View::from_file(dstd::Path("trace.pfw.gz"))
                        .filter((F("cat") == "POSIX") && (F("dur") > 1000))
                        .group_by({}).agg({{AggOp::Count, "", "n"}})
                        .collect().get();
@@ -314,11 +315,12 @@ instead of formatting values into the text.
 
       .. code-block:: cpp
 
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
          dftracer::utils::duql::Params p;
          p.emplace("cat", std::string("POSIX"));
          p.emplace("n", std::uint64_t{5});
-         View v = View::from_file("trace.pfw.gz").duql(
+         View v = View::from_file(dstd::Path("trace.pfw.gz")).duql(
              "where cat == $cat and dur > 250us"
              " | derive ms = dur / 1000 | sort -ms | take $n",
              p);
@@ -504,6 +506,7 @@ An expression key or input, or a stage such as ``derive`` before the
 ``group``, gives ``group (frame plan)``. Both plans give the same rows;
 ``busy``, ``concurrency``, ``utilization`` and ``active`` work only on the
 trace plan. See :doc:`../../reference/duql` for the full rules.
+For what they measure, see :doc:`../analysis/aggregation-busy-time`.
 
 Rank, compare and reshape
 -------------------------

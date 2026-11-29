@@ -80,10 +80,11 @@ by name so the output is stable.
          #include <cstdint>
          #include <cstdio>
 
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
 
          int main() {
-             auto df = View::from_file("app.pfw.gz")
+             auto df = View::from_file(dstd::Path("app.pfw.gz"))
                            .group_by({GroupKey::name()})
                            .agg({AggSpec(AggOp::Count),
                                  AggSpec(AggOp::Sum, "dur"),
@@ -204,13 +205,14 @@ duration is at least 100 microseconds.
          #include <cstdint>
          #include <cstdio>
 
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
          using dftracer::utils::duql::Field;
 
          int main() {
              auto q = Field("name").like("%r%") && (Field("dur") >= 100);
 
-             auto df = View::from_file("app.pfw.gz")
+             auto df = View::from_file(dstd::Path("app.pfw.gz"))
                            .duql(q.to_string())
                            .group_by({GroupKey::name()})
                            .agg({AggSpec(AggOp::Count),
@@ -316,12 +318,13 @@ see it match.
          #include <cstdint>
          #include <cstdio>
 
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
          using dftracer::utils::dataframe::Series;
          using dftracer::utils::dataframe::TypeId;
 
          int main() {
-             auto df = View::from_file("app.pfw.gz")
+             auto df = View::from_file(dstd::Path("app.pfw.gz"))
                            .group_by({GroupKey::name()})
                            .agg({AggSpec(AggOp::Count),
                                  AggSpec(AggOp::Sum, "dur")})
@@ -403,13 +406,14 @@ total duration in milliseconds.
          #include <cstdint>
          #include <cstdio>
 
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
          using dftracer::utils::dataframe::DataFrame;
          using dftracer::utils::dataframe::Series;
          using dftracer::utils::dataframe::TypeId;
 
          int main() {
-             auto df = View::from_file("app.pfw.gz")
+             auto df = View::from_file(dstd::Path("app.pfw.gz"))
                            .group_by({GroupKey::name()})
                            .agg({AggSpec(AggOp::Count),
                                  AggSpec(AggOp::Sum, "dur")})

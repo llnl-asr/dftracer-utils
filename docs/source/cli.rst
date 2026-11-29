@@ -461,13 +461,13 @@ dftracer_view
   ``file_path``, ``file_name``, ``host_name``, ``rank`` (pid resolved to MPI
   rank via ``PR`` metadata), or ``arg:KEY`` for an args
   field. Dotted/bracketed paths descend nested args (``args.meta.host``,
-  ``args.tags[0]``) - see :doc:`guides/analysis/aggregation`
+  ``args.tags[0]``) - see :doc:`guides/analysis/aggregation-rules`
 - ``--agg <reducers>`` - Aggregate: reducers, comma-separated (``count``,
   ``sum:FIELD``, ``min:FIELD``, ``max:FIELD``, ``mean:FIELD``, ``var:FIELD``,
   ``std:FIELD``, ``skew:FIELD``, ``kurt:FIELD``, ``pNN:FIELD`` e.g.
   ``p99:dur``, ``pct:FIELD:Q``, and the field-less occupancy reducers ``busy``,
   ``concurrency``, ``utilization``, ``active`` - see
-  :doc:`guides/analysis/aggregation`)
+  :doc:`guides/analysis/aggregation-busy-time`)
 - ``--time-bucket <us>`` - Aggregate into time buckets of N microseconds
 - ``--occ-cell <us>`` - Occupancy cell size (busy quantum) for
   ``busy``/``concurrency``/``utilization``; finer resolves overlap on short

@@ -223,11 +223,12 @@ index records the schema the file was decoded with:
 
          #include <dftracer/utils/trace/views/view.h>
 
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
 
          // .get() blocks a non-coroutine caller like main(); co_await
          // instead inside async code.
-         View view = View::from_directory("traces/").get();
+         View view = View::from_directory(dstd::Path("traces/")).get().value();
          auto df = view.group_by({GroupKey::cat()})
                        .agg({AggSpec(AggOp::Count)})
                        .collect()   // -> coro::CoroTask<DataFrame>

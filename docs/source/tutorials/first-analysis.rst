@@ -143,10 +143,11 @@ spec: ``count``, ``sum_dur``, ``mean_dur``.
          #include <cstdint>
          #include <cstdio>
 
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
 
          int main() {
-             auto df = View::from_file("trace.pfw.gz")
+             auto df = View::from_file(dstd::Path("trace.pfw.gz"))
                            .group_by({GroupKey::cat()})
                            .agg({AggSpec(AggOp::Count),
                                  AggSpec(AggOp::Sum, "dur"),
@@ -234,11 +235,12 @@ the same predicate reads almost identically in Python and C++. Keep only the
          #include <cstdint>
          #include <cstdio>
 
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
          using dftracer::utils::duql::Field;
 
          int main() {
-             auto df = View::from_file("trace.pfw.gz")
+             auto df = View::from_file(dstd::Path("trace.pfw.gz"))
                            .duql((Field("cat") == "POSIX").to_string())
                            .group_by({GroupKey::cat()})
                            .agg({AggSpec(AggOp::Count),
@@ -321,10 +323,11 @@ Now read the folder.
          #include <cstdint>
          #include <cstdio>
 
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
 
          int main() {
-             View view = View::from_directory("traces").get();
+             View view = View::from_directory(dstd::Path("traces")).get().value();
              auto df = view.group_by({GroupKey::cat()})
                            .agg({AggSpec(AggOp::Count)})
                            .sort_by("cat")

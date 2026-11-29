@@ -5,7 +5,7 @@ JIT Module
 
 .. seealso::
 
-   :doc:`../jit` for the JIT guide (the ``@jit.plugin`` / ``jit.map`` /
+   :doc:`../guides/plugins/jit-plugins` for the JIT guide (the ``@jit.plugin`` / ``jit.map`` /
    ``@jit.each_event`` model and the supported subset).
 
 Author a DFTracer plugin in Python: a class decorated with ``@jit.plugin`` is

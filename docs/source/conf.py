@@ -362,8 +362,7 @@ html_theme_options = {
     "show_ai_links": False,
     "nav_links": [
         {"title": "Get started", "url": "getting-started/index"},
-        {"title": "Tutorials", "url": "tutorials/index"},
-        {"title": "Guides", "url": "guides/index"},
+        {"title": "Common tasks", "url": "guides/index"},
         {"title": "Reference", "url": "reference/index"},
         {"title": "Concepts", "url": "concepts/index"},
     ],

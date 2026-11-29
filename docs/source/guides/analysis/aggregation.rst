@@ -29,12 +29,12 @@ Each row holds the counts and duration stats that you ask for.
          :end-before: [END group_by]
 
 The result is a ``DataFrame`` with one row per category.
-Its columns are ``count``, ``sum_dur`` and ``mean_dur``.
+Its columns are the key ``cat``, then ``count``, ``sum_dur`` and ``mean_dur``.
 
 Before you begin
 ----------------
 
-* A trace file (``.pfw`` or ``.pfw.gz``) or a folder of them, written by `DFTracer <https://dftracer.readthedocs.io/en/latest/>`_.
+* A gzip trace file (``.pfw.gz``) or a folder of them, written by `DFTracer <https://dftracer.readthedocs.io/en/latest/>`_.
 * The ``dftracer.utils`` Python package, or the C++ library and its headers. See :doc:`../../getting-started/installation`.
 
 Steps

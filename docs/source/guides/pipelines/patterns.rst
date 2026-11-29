@@ -5,7 +5,7 @@ Concurrency patterns
 
 The runtime is built on C++20 coroutines: a task is a ``CoroTask<T>`` that
 suspends on I/O instead of blocking a thread. This guide shows the patterns you
-reach for - fan-out/fan-in, racing, and streaming with channels. Read
+reach for: fan-out/fan-in, racing, and streaming with channels. Read
 :doc:`../../concepts/coroutine-caveats` first; the rules there are what keep
 these patterns safe.
 
@@ -99,6 +99,45 @@ To start a child inside a scope and await it later, ``scope.spawn_future(task)``
 returns a ``SpawnFuture`` you can ``co_await``; ``scope.spawn(fn)`` starts a
 ``void`` child that the scope joins.
 
+Spawn the children inside one scope and sum their futures:
+
+.. code-block:: cpp
+
+   #include <dftracer/utils/coro/scope.h>
+   #include <dftracer/utils/runtime/runtime.h>
+   #include <iostream>
+   #include <vector>
+
+   using namespace dftracer::utils;
+   using namespace dftracer::utils::coro;
+
+   CoroTask<int> total(Scope& scope) {
+       std::vector<SpawnFuture<int>> futures;
+
+       // Spawn 10 parallel workers
+       for (int i = 0; i < 10; ++i) {
+           futures.push_back(scope.spawn_future([i]() -> CoroTask<int> {
+               // Each worker processes item i
+               co_return compute(i);
+           }));
+       }
+
+       // Collect results
+       int sum = 0;
+       for (auto& fut : futures) {
+           sum += co_await fut;
+       }
+       co_return sum;
+   }
+
+   int run(Runtime& rt) {
+       return rt.block_on(with_scope([](Scope& scope) -> CoroTask<int> {
+           int sum = co_await total(scope);
+           std::cout << "Total: " << sum << std::endl;
+           co_return sum;
+       }));
+   }
+
 For the common numeric fan-out there is a shortcut: ``Runtime::parallel_for``
 and ``parallel_reduce`` run a chunked range across the pool and block until it
 finishes, no manual scope needed.
@@ -147,6 +186,39 @@ exits); a ``consumer()`` reads until close.
 
 See :doc:`../../cpp_api/coro` for the full channel, ``when_all``/``when_any``,
 and combinator API.
+
+Stream lazily with an async generator
+-------------------------------------
+
+An ``AsyncGenerator`` yields items on demand, so a reader never holds the whole
+file in memory:
+
+.. code-block:: cpp
+
+   #include <dftracer/utils/coro/async_generator.h>
+   #include <dftracer/utils/runtime/runtime.h>
+
+   using namespace dftracer::utils;
+   using namespace dftracer::utils::coro;
+
+   // Streaming data source (lazy evaluation)
+   AsyncGenerator<std::string> read_lines_async(
+       const std::string& file_path) {
+       // Opens file, yields lines on-demand
+       // ... streaming implementation ...
+   }
+
+   CoroTask<void> process_file() {
+       auto gen = read_lines_async("trace.pfw.gz");
+
+       // Iterate asynchronously; each call to next() yields one item
+       while (auto line = co_await gen.next()) {
+           // Process line lazily as it's read
+           parse_and_process(*line);
+       }
+   }
+
+   void run(Runtime& rt) { rt.block_on(process_file()); }
 
 Error handling
 --------------
@@ -380,3 +452,11 @@ Both give outcomes as they finish, with errors as values.
 
 ``stage | coro::ordered(n)`` and ``stage | coro::unordered(n)`` turn a batch stage into a stream stage that runs ``n`` items at once.
 The ordered form holds its output in input order, and ``n`` also bounds the results that wait for a slow item.
+
+What's next
+-----------
+
+- :doc:`../plugins/compose-ops` to write a reusable async transform and compose it with stages.
+- :doc:`../runtime/performance` to tune the worker thread count.
+- :doc:`../runtime/memory-budget` to keep a scan inside a memory ceiling.
+- :doc:`../runtime/communicator` to coordinate work across ranks.

@@ -68,16 +68,34 @@ the trace:
 
 ``--report`` selects the report: ``summary``, ``categories``, ``names``,
 ``pid_tids``, ``time_range``, ``duration``, ``top-names``, ``top-categories``,
-or ``detailed`` (per-operation duration and I/O distributions, grouped by
-``--group-by``). Other flags: ``--top-n`` caps top-N results (``0`` = all),
-``--top-n-pid-tid`` caps PID:TID pairs shown in the summary header,
-``--group-by`` (``detailed`` only) takes one or more of ``name``, ``cat``,
-``pid``, ``tid``, ``fhash``, ``hhash``, ``pid_tid`` for composite grouping,
-``--filter-names`` / ``--filter-cats`` restrict which events are scanned,
-``--json`` switches to machine-readable output, and ``--no-auto-index``
-refuses to build a missing index instead of doing it implicitly. It shares the
-directory/files, ``--index-dir``, ``--duql``, and executor-thread flags
-common to the other CLI tools; run ``dftracer_stats --help`` for the full list.
+or ``detailed``.
+The ``detailed`` report gives per-operation duration and I/O distributions,
+grouped by ``--group-by``.
+
+Other flags:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Flag
+     - What it does
+   * - ``--top-n``
+     - Caps top-N results (``0`` = all).
+   * - ``--top-n-pid-tid``
+     - Caps PID:TID pairs shown in the summary header.
+   * - ``--group-by``
+     - Takes one or more of ``name``, ``cat``, ``pid``, ``tid``, ``fhash``, ``hhash``, ``pid_tid`` for composite grouping (``detailed`` only).
+   * - ``--filter-names`` / ``--filter-cats``
+     - Restrict which events are scanned.
+   * - ``--json``
+     - Switches to machine-readable output.
+   * - ``--no-auto-index``
+     - Refuses to build a missing index instead of doing it implicitly.
+
+It shares the directory/files, ``--index-dir``, ``--duql``, and
+executor-thread flags common to the other CLI tools.
+Run ``dftracer_stats --help`` for the full list.
 
 Whole-trace summary
 -------------------
@@ -148,7 +166,9 @@ The sketches live in ``dftracer/utils/dataframe/`` (namespace
 ``dftracer::utils::dataframe``). Use them to accumulate a distribution
 incrementally or off a set of values.
 
-``DDSketch`` - relative-accuracy quantile sketch, mergeable across threads:
+``DDSketch`` is a relative-accuracy quantile sketch, mergeable across threads.
+Its percentile estimates are deterministic, do not depend on merge order and
+have a bounded relative error:
 
 .. code-block:: cpp
 

@@ -16,7 +16,7 @@ The fold runs on the same parallel scan as the built-in aggregates.
 Its ``value`` is the combined ``MyPartial`` and its ``stats`` are the scan stats.
 
 Python has no ``map_batches``.
-In Python, use :doc:`../../plugins`.
+In Python, use :doc:`../plugins/jit-plugins`.
 
 Before you begin
 ----------------

@@ -17,10 +17,11 @@ Why a session
 Every terminal you run on its own (``collect``, ``sink``,
 ``materialize``, ``call_tree(...).collect()``, ...) runs its own scan: it
 decompresses the gzip members and parses the JSON once, for that one result.
-When you want several results from the same base view - a couple of unrelated
-aggregations, a custom fold next to a built-in aggregate, an aggregate next to
-an export - running each terminal separately pays that decompression and parse
-once **per terminal**.
+Sometimes you want several results from the same base view.
+Examples are a couple of unrelated aggregations, a custom fold next to a
+built-in aggregate or an aggregate next to an export.
+Running each terminal separately pays that decompression and parse once
+**per terminal**.
 
 A session pays it **once** and splits the result across every branch. This is
 the user-facing capability built on the engine's :doc:`../../concepts/fused-scan`
@@ -41,8 +42,10 @@ The shape
 3. Execute the session once. Every branch resolves together; then read each
    handle.
 
-In C++, a handle read before execution throws - the value is not there yet.
+In C++, a handle read before execution throws, because the value is not there yet.
 In Python, the first ``handle.result()`` executes the session.
+A plan added after the session has executed is an error.
+Python raises ``RuntimeError``, and C++ ends the process.
 
 Python
 ------
@@ -82,7 +85,7 @@ C++
 
 ``View::session()`` returns a ``TraceSession``. Register a
 ``dataframe::LazyFrame`` (or ``dataframe::LazyResult<T>``) built from the base
-view with ``collect()`` - each call returns a ``Deferred<T>`` handle - then
+view with ``collect()`` (each call returns a ``Deferred<T>`` handle). Then
 ``execute()`` runs every registered plan over the one shared scan:
 
 .. code-block:: cpp
@@ -156,7 +159,7 @@ columns:
    diff = delta.result()
 
 In C++, ``View::compare(variant)`` applies this view's ``group_by`` / ``agg``
-to ``variant``'s events too and joins on the shared group key - both views
+to ``variant``'s events too and joins on the shared group key. Both views
 over the same files share one scan, no session needed. Two independently
 aggregated views join with the generic ``LazyOps`` ``join`` that ``View``
 inherits:
@@ -187,14 +190,14 @@ Notes
 - ``s.materialize(viewer)`` persists the query as a side effect; its handle
   resolves to the scan stats dict.
 - A session is the in-process form. Across nodes, the same one-pass-many-results
-  idea is the partial/reduce pattern - see :doc:`../scale/distributed-aggregation`.
+  idea is the partial/reduce pattern. See :doc:`../scale/distributed-aggregation`.
 
 See also
 --------
 
-- :doc:`../../concepts/fused-scan` - the one-scan-many-folds mechanism a session
+- :doc:`../../concepts/fused-scan`: the one-scan-many-folds mechanism a session
   drives.
-- :doc:`views` - the single-terminal TraceViewer API each branch is built from.
-- :doc:`aggregation` - the ``group_by`` / ``agg`` vocabulary branches use.
-- :doc:`../../api/trace_viewer` - the Python ``TraceViewer`` / ``Session`` /
+- :doc:`views`: the single-terminal TraceViewer API each branch is built from.
+- :doc:`aggregation`: the ``group_by`` / ``agg`` vocabulary branches use.
+- :doc:`../../api/trace_viewer`: the Python ``TraceViewer`` / ``Session`` /
   ``Handle`` reference.

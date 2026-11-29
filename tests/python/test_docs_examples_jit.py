@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""The runnable files of examples/jit that the JIT tutorial and docs/source/jit.rst
-include: each tutorial step prints what its expected file holds, and each reference
-file runs and checks its own results."""
+"""The runnable files of examples/jit that the JIT tutorial and
+docs/source/guides/plugins/jit-plugins.rst include: each tutorial step prints what
+its expected file holds, and each reference file runs and checks its own results."""
 
 import shutil
 import subprocess

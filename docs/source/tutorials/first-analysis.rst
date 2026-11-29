@@ -1,25 +1,21 @@
-:description: Lesson 1: create a DFTracer trace, index it, and run an aggregation query that prints a small table, in Python or C++.
+:description: Create a DFTracer trace, index it, and run an aggregation query that prints a small table, in Python or C++.
 
 Your first analysis
 ===================
 
-By the end of this lesson you will have created a DFTracer trace, indexed it,
-and run an aggregation query over it that prints a small table. Type every
-command in order; each one builds on the last, and the expected output is shown
-so you can confirm you are on track. It takes about five minutes.
+By the end you will have created a DFTracer trace, indexed it, and run an
+aggregation query over it that prints a small table. Type each command in
+order. The expected output is shown so you can check each step. It takes about
+five minutes.
 
-Each analysis step is shown in both **Python** and **C++**: pick the tab for
-your language and follow it top to bottom. The two paths read the same trace and
-produce the same numbers, so a C++ reader never has to switch to Python.
-
-This is the first of three lessons. Lesson 2, :doc:`analysis-in-depth`, builds a
-real analysis on top of what you do here; lesson 3,
-:doc:`extending-the-engine`, teaches you to add your own scan.
+Each analysis step is shown in both **Python** and **C++**. Pick the tab for
+your language and follow it top to bottom. Both paths read the same trace and
+give the same numbers.
 
 Before you start, install the package (see
 :doc:`../getting-started/installation`) so that ``import dftracer.utils`` works
-for the Python tabs. The C++ tabs compile against the installed headers and link
-``dftracer::utils`` (same page).
+for the Python tabs. The C++ tabs link ``dftracer::utils`` (see
+:doc:`../developers` to build it).
 
 Shared setup: create and index a trace
 --------------------------------------
@@ -35,7 +31,7 @@ DFTracer traces are line-delimited JSON, usually gzip-compressed
 (``.pfw.gz``). The Python ``Indexer`` and ``TraceViewer`` read gzip files only,
 whether the file has one member or many. A plain ``.pfw``, ``.jsonl`` or
 ``.ndjson`` file has to be gzipped first. Write a tiny
-gzip trace so the rest of the lesson has something to read:
+gzip trace so the rest of the page has something to read:
 
 .. code-block:: python
 
@@ -124,8 +120,8 @@ spec: ``count``, ``sum_dur``, ``mean_dur``.
          )
 
       The unnamed entries give the columns ``count``, ``sum_dur`` and
-      ``mean_dur``. Lesson 2 uses duql text and the Python duql builder in
-      more depth.
+      ``mean_dur``. :doc:`analysis-in-depth` uses duql text and the Python duql
+      builder in more depth.
 
    .. tab-item:: C++
 
@@ -351,19 +347,33 @@ Now read the folder.
          posix   250
          stdio   250
 
-What you learned
-----------------
+Read events, not aggregates
+---------------------------
 
-- A trace is JSON lines, gzip-compressed for the Python reader (``.pfw.gz``);
-  **index** it once
-  (``Indexer.ensure()`` or ``dftracer_index <dir>``) and both
-  languages read the same index.
-- **Query** it with ``TraceViewer`` (Python) or ``View`` (C++): ``group_by`` +
-  ``agg`` + ``collect``, with aggregate columns named ``count`` / ``sum_dur`` /
-  ``mean_dur``.
-- **Filter** with a ``col`` predicate (``Field`` in C++): ``str(...)`` in Python,
-  ``.to_string()`` in C++.
-- Point at a **directory** to scan a whole tree in parallel.
+A query with no ``group_by`` or ``agg`` returns the matching events, one row
+each. Nothing scans until ``collect()``. Use ``collect_index_records()`` to split
+events into the ``regular``, ``counters`` and ``aggregated`` phase families, and
+``stream()`` to read in chunks without holding the result:
 
-Next, :doc:`analysis-in-depth` turns these pieces into a real analysis: derived
-columns, a richer query, reshaping the result, and exporting it.
+.. code-block:: python
+
+   view = TraceViewer("traces/")
+
+   events = view.filter('cat == "POSIX"').collect()
+   regular = view.filter('cat == "POSIX"').collect_index_records().regular
+
+   for chunk in view.filter('cat == "POSIX"').stream(batch_size=10000):
+       process(chunk.to_arrow())
+
+By default ``ts`` and ``dur`` use the trace's native time unit, from its ``CM``
+``time_metric`` event (no event means microseconds). ``view.time_unit("us")``
+rescales them for display, and predicates always match the native unit. See
+:doc:`../api/trace_viewer` for the full builder.
+
+What's next
+-----------
+
+- :doc:`duql-first-steps` teaches duql, the query language, step by step.
+- :doc:`analysis-in-depth` turns these pieces into a real analysis: derived
+  columns, a richer query, reshaping the result, and exporting it.
+- :doc:`../guides/index` has one how-to page for each common task.

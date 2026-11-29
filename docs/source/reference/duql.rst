@@ -39,13 +39,16 @@ Tokens
        regex such as ``"\d+\.h5"`` keeps its escapes. Printed strings use
        double quotes and these escapes.
    * - Parameter
-     - ``$name``. A caller binds it to a value; it is never spliced into the
-       text. A value is a number, a string, ``true``, ``false``, or a list
-       of them, which only ``x [not] in $name`` reads; an integer also indexes an
-       array, as in ``a[$n]``, and any other value there is a compile error.
-       ``x [not] [i]like
-       $name`` reads a string. The C ABI and ``dftracer_view --param`` take
-       a value as duql text, such as ``--param 'names=["read", "write"]'``.
+     - ``$name``.
+       A caller binds it to a value.
+       It is never spliced into the text.
+
+       - A value is a number, a string, ``true``, ``false`` or a list of them.
+       - Only ``x [not] in $name`` reads a list.
+       - An integer also indexes an array, as in ``a[$n]``.
+         Any other value there is a compile error.
+       - ``x [not] [i]like $name`` reads a string.
+       - The C ABI and ``dftracer_view --param`` take a value as duql text, such as ``--param 'names=["read", "write"]'``.
    * - Comment
      - ``#`` to the end of the line.
 
@@ -62,15 +65,19 @@ written with backticks: ```null` == 1``.
 ``missing`` is a keyword only after ``is``, so ``missing == "x"`` reads a field
 named ``missing``.
 
-Stage names (``where``, ``derive``, ``select``, ``drop``, ``rename``,
-``distinct``, ``group``, ``agg``, ``window``, ``pivot``, ``unpivot``,
-``sort``, ``take``, ``skip``, ``sample``, ``expand``, ``parse``, ``lookup``, ``union``,
-``call``, ``time_range``, ``call_tree``, ``bucket``, ``session``, ``sink``) and ``from`` are
-keywords only at the start of a stage. Elsewhere they are field names:
-``where sample == 1`` compares the field ``sample``. A query that starts
-with a stage name is a stage, so a field with that name at the start is
-written with backticks: ```sample` == 1``. After a ``|``, a name followed
-by ``(`` that is not a stage name is a pipeline macro call (see `Macros`_).
+The stage names and ``from`` are keywords only at the start of a stage.
+The stage names are:
+
+- ``where``, ``derive``, ``select``, ``drop``, ``rename``, ``distinct``
+- ``group``, ``agg``, ``window``, ``pivot``, ``unpivot``
+- ``sort``, ``take``, ``skip``, ``sample``, ``expand``, ``parse``
+- ``lookup``, ``union``, ``call``, ``time_range``, ``call_tree``
+- ``bucket``, ``session`` and ``sink``
+
+Elsewhere they are field names.
+``where sample == 1`` compares the field ``sample``.
+A query that starts with a stage name is a stage, so a field with that name at the start is written with backticks: ```sample` == 1``.
+After a ``|``, a name followed by ``(`` that is not a stage name is a pipeline macro call (see `Macros`_).
 
 The first line may declare the language version, as ``duql 0.0`` or
 ``duql 0``. A query runs when its major version equals the engine's and its
@@ -95,8 +102,16 @@ range, or when ``xs`` is not an array. A computed index ends the path, so
 ``a[i].b`` and ``a[i][0]`` are parse errors. Indexing the result of a call,
 as in ``sort(a)[0]``, is not supported; derive the call first.
 
+.. _duql-paths-builder:
+
 ``.`` alone is the current row and ``.name`` a field of it;
 ``^.name`` is a field of the enclosing row.
+
+In a View filter, ``args.tags[0]`` and ``args.tags.0`` are the same element,
+and a bare name with no ``.`` or ``[`` resolves at the top level first, then
+under ``args``. An arg key whose name contains dots (such as ``cqe.raw_ns``) is
+one flat member, not a nested object. It resolves by that flat name, bare
+or prefixed with ``args``.
 
 Wildcard paths
 ~~~~~~~~~~~~~~
@@ -111,24 +126,27 @@ stands alone in one of these places and is a syntax error anywhere else:
 - a path of ``unpivot``;
 - the argument of ``any(...)`` and ``all(...)`` in a comparison.
 
-A pattern expands when the query is planned, to every scalar field path of
-the source with the same number of segments and the same text in each segment
-that is not ``*``. A View reads the paths from the merged index path catalog,
-which the full index holds (``dftracer_index`` or the ``BatchIndexer``) and
-the first unfiltered full scan of a trace writes. A file with no catalog yet
-is scanned once, for its catalog only, before the pattern expands (about
-0.25 s for a 53 MB trace); a file whose catalog cannot be written, because
-another process holds its index for writing, is refused with an error naming
-the file. Patterns expand against the record
-paths, so a column made by ``derive`` or ``group`` in an earlier stage is not
-matched.
-The query then runs as the same query with those paths spelled out, so pruning
-and the prefilter apply to each path. Array positions are segments: with the
-elements of ``args.pos`` indexed, ``args.pos.*`` matches ``args.pos.0``,
-``args.pos.1`` and so on. Matches are ordered segment by segment: numeric
-segments by value, so ``2`` comes before ``10``, and before the others, which go
-by bytes. A source that falls back to ``args`` also lets a pattern that does
-not start with ``args`` match the paths under it, written without ``args``.
+A pattern expands when the query is planned.
+It expands to every scalar field path of the source with the same number of segments and the same text in each segment that is not ``*``.
+Patterns expand against the record paths, so a column made by ``derive`` or ``group`` in an earlier stage is not matched.
+The query then runs as the same query with those paths spelled out, so pruning and the prefilter apply to each path.
+
+The path catalog:
+
+- A View reads the paths from the merged index path catalog.
+- The full index holds the catalog (``dftracer_index`` or the ``BatchIndexer``).
+  The first unfiltered full scan of a trace writes it.
+- A file with no catalog yet is scanned once, for its catalog only, before the pattern expands (about 0.25 s for a 53 MB trace).
+- A file whose catalog cannot be written is refused with an error naming the file.
+  This happens when another process holds its index for writing.
+
+Matching rules:
+
+- Array positions are segments.
+  With the elements of ``args.pos`` indexed, ``args.pos.*`` matches ``args.pos.0``, ``args.pos.1`` and so on.
+- Matches are ordered segment by segment.
+  Numeric segments go by value, so ``2`` comes before ``10``, and before the others, which go by bytes.
+- A source that falls back to ``args`` also lets a pattern that does not start with ``args`` match the paths under it, written without ``args``.
 
 .. list-table::
    :header-rows: 1
@@ -146,13 +164,14 @@ not start with ``args`` match the paths under it, written without ``args``.
    * - ``all(p) op v``
      - ``(m1 op v) and (m2 op v) and ...`` over the matches.
 
-A missing or null field is unknown for its comparison, as for a spelled-out
-path. With one match, ``any(p) op v`` is that comparison. Without a ``*``,
-``any(p) op v`` keeps its array meaning (see `Quantifiers`_). A pattern with
-no match fails the query and names the pattern:
-``no field matches the pattern 'args.nope.*'``. A pattern matches the paths of
-the index catalog, so it does not match a column made by ``derive`` or
-``group``. ``**`` and a partial segment such as ``p*`` are not patterns.
+Edge cases:
+
+- A missing or null field is unknown for its comparison, as for a spelled-out path.
+- With one match, ``any(p) op v`` is that comparison.
+- Without a ``*``, ``any(p) op v`` keeps its array meaning (see `Quantifiers`_).
+- A pattern with no match fails the query and names the pattern: ``no field matches the pattern 'args.nope.*'``.
+- A pattern matches the paths of the index catalog, so it does not match a column made by ``derive`` or ``group``.
+- ``**`` and a partial segment such as ``p*`` are not patterns.
 
 .. code-block:: text
 
@@ -163,10 +182,19 @@ the index catalog, so it does not match a column made by ``derive`` or
 Grammar
 -------
 
-Operators, from lowest to highest precedence: ``or``; ``and``; ``not``;
-comparisons (``==``, ``!=``, ``<``, ``<=``, ``>``, ``>=``, ``~``, ``~*``,
-``!~``, ``!~*``, ``in``, ``between``, ``like``, ``ilike``, ``is``); ``+``,
-``-``; ``*``, ``/``, ``//``, ``%``; unary ``-``; ``??``; the arrow ``->``.
+Operators, from lowest to highest precedence, are:
+
+#. ``or``
+#. ``and``
+#. ``not``
+#. comparisons (``==``, ``!=``, ``<``, ``<=``, ``>``, ``>=``, ``~``, ``~*``,
+   ``!~``, ``!~*``, ``in``, ``between``, ``like``, ``ilike``, ``is``)
+#. ``+``, ``-``
+#. ``*``, ``/``, ``//``, ``%``
+#. unary ``-``
+#. ``??``
+#. the arrow ``->``
+
 Comparisons do not chain.
 
 .. code-block:: text
@@ -201,12 +229,16 @@ Explain
 -------
 
 ``explain`` before a query gives the plan, one row per line in the column
-``plan``, and runs nothing: the steps of the pipeline, and under a plugin node
-the lines its explain hook adds. ``explain analyze`` also runs the plan to its
-end, drops the rows and adds what each stage measured: the rows it handed on and
-the time spent in it and its inputs, the votes of the source for each filter it
-was offered (``exact``, ``inexact`` or ``no``), and the named counters plugins
-added to during the run. ``View::explain_duql`` and ``TraceViewer.explain_duql``
+``plan``, and runs nothing.
+The plan has the steps of the pipeline, and under a plugin node the lines its explain hook adds.
+``explain analyze`` also runs the plan to its end and drops the rows.
+It adds what each stage measured:
+
+- the rows it handed on and the time spent in it and its inputs
+- the votes of the source for each filter it was offered (``exact``, ``inexact`` or ``no``)
+- the named counters plugins added to during the run
+
+``View::explain_duql`` and ``TraceViewer.explain_duql``
 return the same text as one string, and ``Pipe.explain(analyze=True)`` builds the
 prefix.
 
@@ -253,6 +285,44 @@ line pre-filter. A condition with any other expression is checked on every
 record the scan reads. ``exists(path)`` also skips a whole file whose index
 catalog has no ``path`` and nothing under it.
 
+.. _duql-builder-methods:
+
+The Python and C++ builders have a method for each predicate. In Python the
+comparisons are also operators. In C++ they are methods on
+``dftracer::utils::duql::Field`` and ``&&``, ``||`` and ``!`` combine.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 35 35
+
+   * - Predicate
+     - Python
+     - C++
+   * - equality / inequality
+     - ``F.cat == "POSIX"``, ``F.pid != 0``
+     - ``Field("cat") == "POSIX"``
+   * - ordering
+     - ``F.dur > 1000``, ``F.ts <= end``
+     - ``Field("dur") > 1000``
+   * - membership
+     - ``F.pid.is_in([1, 2, 3])``, ``F.cat.not_in([...])``
+     - ``Field("pid").in({1, 2, 3})``
+   * - SQL LIKE
+     - ``F.name.like("%read%")``, ``F.name.ilike("READ")``
+     - ``Field("name").like("%read%")``
+   * - regex
+     - ``F.name.regex("^p?read$")``, ``F.name.iregex(...)``
+     - ``Field("name").regex("^p?read$")``
+   * - substring
+     - ``F("args.file").contains("tmp")``
+     - ``Field("args.file").contains("tmp")``
+   * - any array element
+     - ``F.tags.any() == "gpu"``
+     - ``Field("tags").any() == "gpu"``
+   * - combine
+     - ``a & b``, ``a | b``, ``~a``
+     - ``a && b``, ``a || b``, ``!a``
+
 Patterns
 ~~~~~~~~
 
@@ -267,27 +337,26 @@ Patterns
 - ``x ~ re`` is true when the regex ``re`` matches anywhere in ``x``;
   ``~*`` ignores case (Unicode letters included); ``!~`` and ``!~*`` are
   their negations. ``.`` matches one UTF-8 character.
-- The regex dialect is the common subset of RE2, PCRE2 and Vectorscan:
-  literals, escapes, character classes (POSIX classes and ``\p{...}``
+- The regex dialect is the common subset of RE2, PCRE2 and Vectorscan.
+  It has literals, escapes, character classes (POSIX classes and ``\p{...}``
   included), anchors, alternation, capturing, named and non-capturing
   groups, greedy and lazy quantifiers, and the inline options ``(?i)``,
-  ``(?m)`` and ``(?s)``. Backreferences, lookahead and lookbehind, atomic
+  ``(?m)`` and ``(?s)``.
+  Backreferences, lookahead and lookbehind, atomic
   and possessive groups, recursion, callouts, ``\C``, ``\K`` and verbs
   such as ``(*UTF)`` are compile errors.
-- A yes/no regex match (``~``, ``~*``, ``!~``, ``!~*``, the DataFrame
-  ``str_search`` and ``str_matches``, and the pattern masks) runs on PCRE2
-  with a JIT, behind a SIMD check for the literals every match needs. A value
-  of 256 bytes or more whose pattern has an unbounded dot gap (``.*``,
-  ``.+``) runs on Vectorscan instead, where it is faster. Vectorscan needs
-  valid UTF-8, does not run ``\X`` or ``\R``, and leaves a non-ASCII value to
-  PCRE2 for a pattern whose non-ASCII results differ between the engines
-  (Unicode properties such as ``\p{L}``, and case-insensitive non-ASCII
-  letters). Captures (``extract``, ``findall``, ``parse`` and ``regex_replace``)
-  always run on PCRE2. The
-  results are the same on both engines.
-- Each PCRE2 match has a work limit. A value that reaches it runs again on
-  Vectorscan, which has no work limit, for the exact result; a value
-  Vectorscan cannot take (invalid UTF-8, or a build without Vectorscan)
+- A yes/no regex match runs on PCRE2 with a JIT, behind a SIMD check for the literals every match needs.
+  The yes/no forms are ``~``, ``~*``, ``!~``, ``!~*``, the DataFrame ``str_search`` and ``str_matches`` and the pattern masks.
+
+  - A value of 256 bytes or more whose pattern has an unbounded dot gap (``.*``, ``.+``) runs on Vectorscan instead, where it is faster.
+  - Vectorscan needs valid UTF-8 and does not run ``\X`` or ``\R``.
+  - It leaves a non-ASCII value to PCRE2 for a pattern whose non-ASCII results differ between the engines.
+    Such patterns use Unicode properties such as ``\p{L}``, or case-insensitive non-ASCII letters.
+  - Captures (``extract``, ``findall``, ``parse`` and ``regex_replace``) always run on PCRE2.
+  - The results are the same on both engines.
+- Each PCRE2 match has a work limit.
+  A value that reaches it runs again on Vectorscan, which has no work limit, for the exact result.
+  A value Vectorscan cannot take (invalid UTF-8, or a build without Vectorscan)
   gives unknown (null in a DataFrame kernel). So a pathological pattern such
   as ``^(a|aa)+$`` never hangs a scan. Where the regex JIT is not available
   the limit is counted differently, so a string at the edge of the limit may
@@ -371,13 +440,17 @@ gives unknown.
      - ``s`` with every ``from`` replaced by ``to``.
    * - ``regex_replace(s, re, to)``
      - ``s`` with every non-overlapping match of the regex ``re`` replaced by
-       ``to``, left to right. In ``to``, ``$n`` and ``${n}`` insert group
-       ``n``, ``${name}`` the named group and ``$$`` a dollar sign; a group
-       that took no part inserts nothing. An empty match inserts ``to`` and
-       advances one character: ``regex_replace("ab", "x*", "-")`` is
-       ``-a-b-``. Null gives null; no match leaves ``s`` as it is. ``re`` and
-       ``to`` are string literals or parameters. An invalid pattern, a missing
-       group and a stray ``$`` are compile errors.
+       ``to``, left to right.
+
+       - In ``to``, ``$n`` and ``${n}`` insert group ``n``.
+         ``${name}`` inserts the named group and ``$$`` a dollar sign.
+       - A group that took no part inserts nothing.
+       - An empty match inserts ``to`` and advances one character:
+         ``regex_replace("ab", "x*", "-")`` is ``-a-b-``.
+       - Null gives null.
+         No match leaves ``s`` as it is.
+       - ``re`` and ``to`` are string literals or parameters.
+       - An invalid pattern, a missing group and a stray ``$`` are compile errors.
    * - ``first(array)``, ``last(array)``, ``sum(array)``
      - The first or last element, or the sum of the numbers. In a ``group``
        or ``agg`` block these names are aggregates.
@@ -562,15 +635,18 @@ On a View, a query is a pipeline of stages joined by ``|``:
 ``| call ns.f(args)`` runs a function a loaded plugin registers (see
 `Plugin functions`_). It must be the last stage.
 
-The leading ``where`` stages filter events in the scan, so they use the
-index and the raw line pre-filter as a filter does. A ``select`` of plain
-fields that comes right after them is the scan's projection. The other
-stages run on the scanned columns, in order. The scan reads every field that
-a later stage names, a bare ``args`` name such as ``x`` for ``args.x``
-included when the source sets ``args_fallback`` (see `Sources`_). When a
-later ``group``, ``agg``, ``select``, ``pivot`` or keyed ``distinct`` sets
-the output columns, no bare ``distinct`` comes before it, and the index lists
-every field the stages name, the scan reads only those fields.
+The leading ``where`` stages filter events in the scan, so they use the index and the raw line pre-filter as a filter does.
+A ``select`` of plain fields that comes right after them is the scan's projection.
+The other stages run on the scanned columns, in order.
+
+The scan reads every field that a later stage names.
+This includes a bare ``args`` name such as ``x`` for ``args.x`` when the source sets ``args_fallback`` (see `Sources`_).
+
+The scan reads only those fields when all of these hold:
+
+- A later ``group``, ``agg``, ``select``, ``pivot`` or keyed ``distinct`` sets the output columns.
+- No bare ``distinct`` comes before it.
+- The index lists every field the stages name.
 
 A ``sample`` depends only on the query, the seed (0 when absent) and the
 files, not on the number of workers or the checkpoint size. ``sample n``
@@ -598,14 +674,24 @@ where the scan reads the records.
 Every expression after the scan runs on column kernels with the results
 given above, unknown as a null cell. A ``json`` field of the record schema
 is text in a column: ``json(x)`` reads it, and any other expression on it is
-an error. After the scan these arguments may be a column or any expression: the
-needle of ``starts_with``, ``ends_with`` and ``contains`` on a string, ``from``
-and ``to`` of ``replace``, ``start`` and ``length`` of ``substr``, ``digits``
-of ``round`` and the group of ``extract``, as in
-``lookup runs on run | derive p = starts_with(fname, prefix)``. Each row gives
-what the scan gives: null where an operand is null, true for an empty needle,
-the row unchanged for an empty ``from``, and null for a negative ``start``,
-``length`` or group and for a group past the groups of the pattern. A pattern
+an error.
+After the scan these arguments may be a column or any expression:
+
+- the needle of ``starts_with``, ``ends_with`` and ``contains`` on a string
+- ``from`` and ``to`` of ``replace``
+- ``start`` and ``length`` of ``substr``
+- ``digits`` of ``round``
+- the group of ``extract``
+
+An example is ``lookup runs on run | derive p = starts_with(fname, prefix)``.
+Each row gives what the scan gives:
+
+- null where an operand is null
+- true for an empty needle
+- the row unchanged for an empty ``from``
+- null for a negative ``start``, ``length`` or group, and for a group past the groups of the pattern
+
+A pattern
 (``~``, ``like``, the pattern of ``extract`` and ``regex_replace``) and the
 replacement of ``regex_replace`` stay a literal or a parameter. ``??``, ``coalesce``, ``if`` and
 ``case`` whose values have different types are an error; convert them with
@@ -614,29 +700,28 @@ replacement of ``regex_replace`` stay a literal or a parameter. ``??``, ``coales
 Durations and time
 ~~~~~~~~~~~~~~~~~~
 
-A duration (``5ns``, ``10us``, ``250ms``, ``1s``, ``5m``, ``1h``, ``1d``)
-takes the unit of the
-field it meets in a comparison, a ``between``, arithmetic or ``bin``. The
-field must have a time or duration role in the View's record schema:
-``dur > 250ms`` compares ``dur`` with 250000 when ``dur`` is in
-microseconds. A duration beside a field with no role is an error that names
-the field.
+A duration takes the unit of the field it meets.
+The duration forms are ``5ns``, ``10us``, ``250ms``, ``1s``, ``5m``, ``1h`` and ``1d``.
+
+This happens in a comparison, a ``between``, arithmetic or ``bin``.
+The field must have a time or duration role in the View's record schema.
+``dur > 250ms`` compares ``dur`` with 250000 when ``dur`` is in microseconds.
+A duration beside a field with no role is an error that names the field.
 
 The unit follows the expression the duration meets:
 
-- ``+``, ``-``, ``??``, negation, and the value arguments of ``coalesce``,
-  ``if``, ``case``, ``min``, ``max`` and ``abs`` keep the unit their timed
-  operands share: ``coalesce(dur, 0) > 1ms``, ``-dur < -1ms``. A negative
-  duration such as ``-1ms`` is allowed.
-- A product or quotient of a timed field (``dur / 1000``, ``dur * 2``) has no
-  clear unit, so a duration beside it is an error; compare the field itself,
-  or give the unit with ``as_time(dur / 1000, "ms")``.
-- A column keeps the unit of the value it holds: ``derive``, ``window`` and
-  ``select`` columns take the unit of their expression, ``rename`` moves it,
-  and ``group`` and ``agg`` keep it for ``sum``, ``min``, ``max``, ``mean``,
-  ``std``, ``first``, ``last`` and ``quantile`` of a timed value. Any other
-  column has none, even when it reuses a timed field's name:
-  ``group pid { dur = count() } | where dur > 1ms`` is an error.
+- ``+``, ``-``, ``??``, negation and the value arguments of ``coalesce``, ``if``, ``case``, ``min``, ``max`` and ``abs`` keep the unit their timed operands share.
+  Examples are ``coalesce(dur, 0) > 1ms`` and ``-dur < -1ms``.
+  A negative duration such as ``-1ms`` is allowed.
+- A product or quotient of a timed field (``dur / 1000``, ``dur * 2``) has no clear unit, so a duration beside it is an error.
+  Compare the field itself, or give the unit with ``as_time(dur / 1000, "ms")``.
+- A column keeps the unit of the value it holds.
+
+  - ``derive``, ``window`` and ``select`` columns take the unit of their expression.
+  - ``rename`` moves it.
+  - ``group`` and ``agg`` keep it for ``sum``, ``min``, ``max``, ``mean``, ``std``, ``first``, ``last`` and ``quantile`` of a timed value.
+  - Any other column has none, even when it reuses a timed field's name.
+    ``group pid { dur = count() } | where dur > 1ms`` is an error.
 
 .. list-table::
    :header-rows: 1
@@ -652,15 +737,19 @@ The unit follows the expression the duration meets:
    * - ``bin(t, d)``
      - ``t`` rounded down to a multiple of ``d``: ``(t // d) * d``.
    * - ``date_part(t, part)``
-     - The UTC calendar field of the time ``t`` as an integer. ``part`` is
-       one of ``"year"``, ``"month"``, ``"day"``, ``"hour"``, ``"minute"``,
-       ``"second"``, ``"millisecond"``, ``"microsecond"``, ``"nanosecond"``,
-       ``"day_of_week"`` (Monday is 0), ``"day_of_year"`` (from 1),
-       ``"quarter"``, ``"iso_week"`` or ``"iso_year"``, as a string literal
-       or parameter. The sub-second fields count within their whole:
-       ``"millisecond"`` 0 to 999 within the second, ``"microsecond"`` 0 to
-       999999 within the second, ``"nanosecond"`` 0 to 999 within the
-       microsecond, as pandas.
+     - The UTC calendar field of the time ``t`` as an integer.
+       ``part`` is a string literal or parameter, one of:
+
+       - ``"year"``, ``"month"``, ``"day"``, ``"hour"``, ``"minute"``, ``"second"``
+       - ``"millisecond"``, ``"microsecond"``, ``"nanosecond"``
+       - ``"day_of_week"`` (Monday is 0), ``"day_of_year"`` (from 1)
+       - ``"quarter"``, ``"iso_week"`` or ``"iso_year"``
+
+       The sub-second fields count within their whole, as pandas:
+
+       - ``"millisecond"`` is 0 to 999 within the second.
+       - ``"microsecond"`` is 0 to 999999 within the second.
+       - ``"nanosecond"`` is 0 to 999 within the microsecond.
    * - ``format_time(t, fmt)``
      - ``t`` as UTC text. ``fmt`` is a string literal or parameter with
        the directives ``%Y %y %m %d %H %I %M %S``, ``%f`` (six digit
@@ -702,21 +791,23 @@ Group and agg
 
 - A key is a field or a named expression (``name = expr`` or
   ``expr as name``). A field key is named by its path.
-- Each block entry is ``name = expr``, where ``expr`` holds one or more
-  aggregate calls and no field outside them, such as ``sum(dur) / 1000``,
-  ``sum(size) / count()`` or ``coalesce(max(dur), 0)``. An aggregate's
-  arguments are ordinary expressions, so ``sum(dur / 1000)`` is valid. A
-  field outside an aggregate, such as ``dur + count()``, and an entry with no
-  aggregate are compile errors. In an entry, ``sum``, ``min``, ``max``,
-  ``first`` and ``last`` with one argument are the aggregate, so
-  ``max(max(dur), 0)`` is the function over the aggregate. A ``pivot`` entry
-  is one aggregate call.
-- An entry without ``name =`` is named from its text: each run of
-  characters other than letters, digits and ``_`` becomes one ``_``, trimmed
-  at both ends. So ``count()`` is ``count``, ``sum(dur)`` is ``sum_dur`` and
-  ``quantile(dur, 0.99)`` is ``quantile_dur_0_99``. A name that starts with a
-  digit gets a leading ``_``. The same rule names the entries of a ``window``
-  and a ``pivot`` block. Two entries with one name are an error.
+- Each block entry is ``name = expr``, where ``expr`` holds one or more aggregate calls and no field outside them.
+  Examples are ``sum(dur) / 1000``, ``sum(size) / count()`` and ``coalesce(max(dur), 0)``.
+
+  - An aggregate's arguments are ordinary expressions, so ``sum(dur / 1000)`` is valid.
+  - A field outside an aggregate, such as ``dur + count()``, and an entry with no aggregate are compile errors.
+  - In an entry, ``sum``, ``min``, ``max``, ``first`` and ``last`` with one argument are the aggregate.
+    So ``max(max(dur), 0)`` is the function over the aggregate.
+  - A ``pivot`` entry is one aggregate call.
+- An entry without ``name =`` is named from its text.
+  Each run of characters other than letters, digits and ``_`` becomes one ``_``, trimmed at both ends.
+
+  - ``count()`` is ``count``.
+  - ``sum(dur)`` is ``sum_dur``.
+  - ``quantile(dur, 0.99)`` is ``quantile_dur_0_99``.
+  - A name that starts with a digit gets a leading ``_``.
+  - The same rule names the entries of a ``window`` and a ``pivot`` block.
+  - Two entries with one name are an error.
 - The result has the key columns, then one column per aggregate.
 - Rows are sorted by the key tuple, ascending, with null keys last. Equal
   numbers are one key. A null key is its own group, shown as null.
@@ -809,13 +900,12 @@ A ``group`` or ``agg`` runs on one of two plans. Both give the same rows.
      - Taken when
      - Runs as
    * - Trace
-     - The stage follows only scan stages (leading ``where``, a leading
-       ``time_range``, ``bucket`` without ``every``, a leading field
-       ``select``); every key is
-       a string or integer field; every input is a numeric field; every
-       aggregate is ``count()``, ``sum``, ``min``, ``max``, ``mean``,
-       ``var``, ``std``, ``quantile`` with ``0 < q < 1``, ``histogram`` or an
-       occupancy aggregate.
+     - All of these hold:
+
+       - The stage follows only scan stages (leading ``where``, a leading ``time_range``, ``bucket`` without ``every``, a leading field ``select``).
+       - Every key is a string or integer field.
+       - Every input is a numeric field.
+       - Every aggregate is ``count()``, ``sum``, ``min``, ``max``, ``mean``, ``var``, ``std``, ``quantile`` with ``0 < q < 1``, ``histogram`` or an occupancy aggregate.
      - The View's trace aggregation in the scan: index, rollups, occupancy
        clipped to buckets.
    * - Frame
@@ -848,45 +938,46 @@ parameters or durations.
    * - Stage
      - Result
    * - ``time_range lo .. hi``
-     - Rows whose start is in ``[lo, hi)``. As the first stage after the
-       leading ``where`` stages, it is the View's ``time_range``: the
-       occupancy aggregates then take every record that overlaps the
-       window, clipped to it. Elsewhere it is a filter on the columns.
-       ``lo ..`` and ``.. hi`` leave a side open; such a window is a filter
-       on the columns, with no clipping. A bound is a number, a parameter,
-       a duration, or ``+``, ``-``, ``*`` and ``/`` over them:
-       ``$t0 .. $t0 + 10s``.
+     - Rows whose start is in ``[lo, hi)``.
+
+       - As the first stage after the leading ``where`` stages, it is the View's ``time_range``.
+         The occupancy aggregates then take every record that overlaps the window, clipped to it.
+       - Elsewhere it is a filter on the columns.
+       - ``lo ..`` and ``.. hi`` leave a side open.
+         Such a window is a filter on the columns, with no clipping.
+       - A bound is a number, a parameter, a duration or ``+``, ``-``, ``*`` and ``/`` over them: ``$t0 .. $t0 + 10s``.
    * - ``time_range lo .. hi overlap``
      - Rows with ``ts < hi and ts + dur > lo``. As the first stage after
        the leading ``where`` stages, it is a scan filter.
    * - ``bucket d [as name]``
-     - The next ``group`` or ``agg`` gets the first key ``bucket`` (or
-       ``name``): the start
-       of the ``d``-wide bucket that holds the row's start, aligned to 0.
-       Occupancy aggregates clip each record to every bucket it overlaps.
-       ``bucket d at t`` aligns the bucket starts to ``t`` (default 0):
-       they are ``t + k * d``. A ``bucket`` with no ``group`` or ``agg`` after it is a compile
-       error.
+     - The next ``group`` or ``agg`` gets the first key ``bucket`` (or ``name``).
+       The key is the start of the ``d``-wide bucket that holds the row's start, aligned to 0.
+
+       - Occupancy aggregates clip each record to every bucket it overlaps.
+       - ``bucket d at t`` aligns the bucket starts to ``t`` (default 0).
+         They are ``t + k * d``.
+       - A ``bucket`` with no ``group`` or ``agg`` after it is a compile error.
    * - ``bucket w every e``
-     - Windows of width ``w`` that start every ``e``. A record at time
-       ``t`` belongs to every window ``[s, s + w)`` that holds it, and the
-       ``group`` or ``agg`` after the stage sees each window as a group, so
-       every aggregate is exact. With ``e`` smaller than ``w`` the windows
-       overlap, as in a moving rate: ``bucket 5s every 1s | agg { b =
-       sum(size) }``. With ``e`` larger than ``w`` some records fall in no
-       window. The starts are ``t + k * e``. ``w``, ``e`` and ``t`` read
-       like ``d``: numbers, durations, parameters and arithmetic. A
-       non-positive ``w`` or ``e`` is a compile error. Events of size 1, 2,
-       3, 4 at 0, 1000, 2000, 3000 microseconds with
-       ``bucket 2ms every 1ms | agg { b = sum(size), n = count() }`` give
-       windows starting at -1000, 0, 1000, 2000, 3000 with ``b`` 1, 3, 5, 7,
-       4 and ``n`` 1, 2, 2, 2, 1; ``bucket 2ms at 1ms | agg { n = count() }``
-       gives buckets at -1000, 1000, 3000 with ``n`` 1, 2, 1. A hopping
-       bucket runs on the frame plan and copies each row into each window
-       that holds it, so the cost grows with rows times ``w / e``. The
-       occupancy aggregates ``busy``, ``concurrency``, ``utilization`` and
-       ``active`` do not run after it (a compile error); ``at`` alone keeps
-       the trace plan and them.
+     - Windows of width ``w`` that start every ``e``.
+       A record at time ``t`` belongs to every window ``[s, s + w)`` that holds it.
+       The ``group`` or ``agg`` after the stage sees each window as a group, so every aggregate is exact.
+
+       - With ``e`` smaller than ``w`` the windows overlap, as in a moving rate: ``bucket 5s every 1s | agg { b = sum(size) }``.
+       - With ``e`` larger than ``w`` some records fall in no window.
+       - The starts are ``t + k * e``.
+       - ``w``, ``e`` and ``t`` read like ``d``: numbers, durations, parameters and arithmetic.
+       - A non-positive ``w`` or ``e`` is a compile error.
+
+       Examples, with events of size 1, 2, 3, 4 at 0, 1000, 2000, 3000 microseconds:
+
+       - ``bucket 2ms every 1ms | agg { b = sum(size), n = count() }`` gives windows starting at -1000, 0, 1000, 2000, 3000 with ``b`` 1, 3, 5, 7, 4 and ``n`` 1, 2, 2, 2, 1.
+       - ``bucket 2ms at 1ms | agg { n = count() }`` gives buckets at -1000, 1000, 3000 with ``n`` 1, 2, 1.
+
+       Cost and limits:
+
+       - A hopping bucket runs on the frame plan and copies each row into each window that holds it, so the cost grows with rows times ``w / e``.
+       - The occupancy aggregates ``busy``, ``concurrency``, ``utilization`` and ``active`` do not run after it (a compile error).
+       - ``at`` alone keeps the trace plan and them.
    * - ``bucket d fill``
      - As ``bucket d``, and each group also has a row for every bucket
        between the first and the last, with counts 0 and other aggregates
@@ -902,13 +993,13 @@ parameters or durations.
        numeric aggregates are filled; a bucket without both neighbours is
        null. A present null is not filled.
    * - ``bucket d fill [forward | linear] from lo to hi``
-     - The range runs from the bucket that holds ``lo`` to the bucket that
-       holds ``hi``, and ``lo`` and ``hi`` read like ``time_range`` bounds.
-       Buckets of the data outside the range stay. ``lo`` greater than
-       ``hi`` is a compile error. Without ``from .. to`` the range is the
-       result's first to last bucket, the same for every group. With
-       ``every``, the missing window starts are on the ``e`` grid and
-       ``lo`` and ``hi`` floor to it.
+     - The range runs from the bucket that holds ``lo`` to the bucket that holds ``hi``.
+       ``lo`` and ``hi`` read like ``time_range`` bounds.
+
+       - Buckets of the data outside the range stay.
+       - ``lo`` greater than ``hi`` is a compile error.
+       - Without ``from .. to`` the range is the result's first to last bucket, the same for every group.
+       - With ``every``, the missing window starts are on the ``e`` grid and ``lo`` and ``hi`` floor to it.
    * - ``call_tree``
      - For each event, per ``pid`` and ``tid``: its nesting ``depth`` and
        ``parent``, the output row number of the enclosing event (-1 for
@@ -1049,10 +1140,12 @@ Session
 order, and adds the Int64 column ``name`` (``session`` by default): the
 1-based number of the row's session within its key. The rows of a key are
 taken in the order of the record schema's time role, ties in input order.
-The first row with a time starts session 1. A later row starts the next
-session when its time is more than ``d`` after the latest end of the current
-session, or, with ``max``, more than ``m`` after the time of the session's
-first row. A row ends at its time plus its duration role, in the time role's
+The first row with a time starts session 1.
+A later row starts the next session when its time is more than ``d`` after the latest end of the current
+session.
+With ``max``, it also starts the next session when its time is more than ``m`` after the time of the session's
+first row.
+A row ends at its time plus its duration role, in the time role's
 unit, or at its time when the schema has no duration role or the row no
 duration. A row without a time has a null session and changes no session.
 
@@ -1065,9 +1158,10 @@ is not positive, or a ``name`` that is already a column is an error.
    session pid, tid gap 1ms | group pid, tid, session { n = count(), t = sum(dur) }
 
 gives one row per burst of each thread: bursts are separated by more than
-1 ms of idle time. The stage runs on the ``sessionize`` window kernel after
-the ordered scan and holds the columns it reads for every row in memory, as
-``window`` does; the scan reads only the fields the pipeline names when a
+1 ms of idle time. The stage runs on the ``sessionize`` window kernel after the ordered scan.
+It holds the columns it reads for every row in memory, as
+``window`` does.
+The scan reads only the fields the pipeline names when a
 later stage sets the output columns.
 
 Expand
@@ -1256,12 +1350,14 @@ released.
 - A scalar function (column to column) runs in a ``derive`` or ``select``
   entry, alone or anywhere inside the entry's expression, and gives one value
   per row. Later ``derive`` entries read the result.
-- The first argument is a column expression. Each later argument fills, in
-  order, the next operand of the function: a string literal is the text
-  operand, a number or bool literal or a parameter is a scalar operand (at
-  most two), and one other expression is the second column. More arguments
-  than that are a compile error. Arguments are positional; a duration literal
-  is not accepted.
+- The first argument is a column expression.
+  Each later argument fills, in order, the next operand of the function.
+  A string literal is the text operand.
+  A number or bool literal or a parameter is a scalar operand (at most two).
+  One other expression is the second column.
+  More arguments than that are a compile error.
+  Arguments are positional.
+  A duration literal is not accepted.
 - The result type is the function's own.
 - ``| call ns.f(args)`` runs a table function (table to table) over the rows
   so far. Its literal arguments fill the operands after the table, in order.
@@ -1317,7 +1413,7 @@ Plugin UDFs
    lookup flags on is_slow(dur, 1000) == slow
 
 A loaded plugin, or C++ code through ``dataframe::make_udf<T>()``, registers
-scalar UDFs by name (see :doc:`../plugins`). A UDF is callable by that name like
+scalar UDFs by name (see :doc:`../guides/plugins/plugin-ops-udfs`). A UDF is callable by that name like
 a built-in function, with no dotted prefix, and none can take a built-in's name.
 The name stays until the plugin set is released or the owning ``Udf`` is
 destroyed; a plan that already holds the UDF keeps running.
@@ -1350,7 +1446,7 @@ Plugin UDAFs
 
 A user-defined aggregate (UDAF) that a plugin registers, or C++ code through
 ``dataframe::make_udaf<A>()``, is callable by its name in a ``group`` or ``agg``
-block like a built-in aggregate (see :doc:`../plugins`). It takes no dotted
+block like a built-in aggregate (see :doc:`../guides/plugins/plugin-ops-udfs`). It takes no dotted
 prefix, and none can take a built-in's name.
 
 - Every argument is a column or an expression over columns; a constant fails
@@ -1467,13 +1563,19 @@ the query, before the main scan, unless the index stores its rows (see
    named ``all``, ``data`` or a row set of the source.
 
 ``from x`` and ``from a, b``
-   The records a pipeline starts from: a ``let``, a row set of the source,
-   ``all`` (every record of the View's files, metadata records included,
-   with none of the View's filters), ``data`` (the source's ``data`` row
-   set; the default of the main pipeline), a quoted file path, or a
-   parameter bound to one. A file is read with its own index. ``from a, b``
-   is the rows of ``a``, then the rows of ``b``. Any other name is a compile
-   error.
+   The records a pipeline starts from.
+   They are one of these:
+
+   - a ``let``
+   - a row set of the source
+   - ``all``, which is every record of the View's files, metadata records included, with none of the View's filters
+   - ``data``, which is the source's ``data`` row set and the default of the main pipeline
+   - a quoted file path
+   - a parameter bound to a path string
+
+   A file is read with its own index.
+   ``from a, b`` is the rows of ``a``, then the rows of ``b``.
+   Any other name is a compile error.
 
 ``k in (from ...)``, ``(a, b) in (from ...)``, ``k not in (from ...)``
    A semi-join: TRUE when some row of the sub-query equals the key, FALSE
@@ -1495,16 +1597,20 @@ the query, before the main scan, unless the index stores its rows (see
    sub-queries`_.
 
 ``lookup s on k [== c], ... [into m]``
-   Keeps every row once, in order, and adds each column of ``s`` but its
-   key columns; a row with no match gets nulls. ``c`` names the key column
-   of ``s`` when it is not named like ``k``. With ``into m`` it adds the
-   list ``m`` of every matching row as an object, ``[]`` when none. It runs
-   as the engine's ``lookup`` (or ``nest``) join: the rows stream, and when
-   ``s`` is not already in memory its plan joins in, so a side over the same
-   files shares their scan. The side has no size cap: when it outgrows the
-   View's memory budget the join partitions both sides on the key onto disk
-   and joins one partition at a time, giving the same rows and columns in an
-   unspecified order (see `Limits`_).
+   Keeps every row once, in order, and adds each column of ``s`` but its key columns.
+   A row with no match gets nulls.
+
+   - ``c`` names the key column of ``s`` when it is not named like ``k``.
+   - With ``into m`` it adds the list ``m`` of every matching row as an object, ``[]`` when none.
+
+   How it runs:
+
+   - It runs as the engine's ``lookup`` (or ``nest``) join.
+   - The rows stream.
+   - When ``s`` is not already in memory its plan joins in, so a side over the same files shares their scan.
+   - The side has no size cap.
+     When it outgrows the View's memory budget, the join partitions both sides on the key onto disk and joins one partition at a time.
+     It gives the same rows and columns in an unspecified order (see `Limits`_).
 
 ``lookup s on k [== c], ... inner [into m]``
    Keeps only the rows with a match in ``s``, in order, with the columns, the
@@ -1513,11 +1619,11 @@ the query, before the main scan, unless the index stores its rows (see
    empty. A row whose key is null has no match, so ``inner`` drops it.
 
 ``lookup s on k [== c], ... anti``
-   Keeps only the rows with no match in ``s``, in order, and adds no column,
-   so it takes no ``into``. A row whose key is null has no match, so ``anti``
-   keeps it. It gives the rows ``where k not in (from s | select k)`` gives,
-   except that a row with a null key is kept. ``inner`` and ``anti`` do not
-   combine with ``asof`` or ``overlap``.
+   Keeps only the rows with no match in ``s``, in order, and adds no column, so it takes no ``into``.
+
+   - A row whose key is null has no match, so ``anti`` keeps it.
+   - It gives the rows ``where k not in (from s | select k)`` gives, except that a row with a null key is kept.
+   - ``inner`` and ``anti`` do not combine with ``asof`` or ``overlap``.
 
 ``lookup (from ...) on k``
    The side may be an inline pipeline instead of a name, such as
@@ -1526,49 +1632,68 @@ the query, before the main scan, unless the index stores its rows (see
 
 ``lookup s on k [== c], ... asof t [== c2] [backward | forward | nearest] [within d]``
    Keeps every row once, in order, and adds each column of ``s`` but its
-   key columns and its time column ``c2`` (``t`` when it is not named). The
-   row it takes is the one of ``s`` with equal keys and the time nearest
-   ``t``: ``backward`` (the default) the largest time not after ``t``,
-   ``forward`` the smallest not before it, ``nearest`` the closest, an equal
-   distance going to the earlier time. Among rows of ``s`` with the same time
-   ``backward`` and ``nearest`` take the last and ``forward`` the first, in
-   the row order of ``s``. A row whose key or time is null or missing, or
-   that has no candidate, gets nulls; a row of ``s`` with a null key or time
-   never matches. ``within d`` also gives nulls when the taken time is more
-   than ``d`` away. ``d`` is a non-negative number in the units of ``t``
-   (a fraction bounds integer times by its floor), a parameter, or a
-   duration such as ``5ms``, which takes the unit of ``t``'s time or
-   duration role as in a comparison (a ``t`` with no role refuses it). It equals
-   pandas ``merge_asof`` with the same direction, tolerance and keys. Times
-   and keys of different number types compare as integers when both are
-   integers, else as doubles. It runs on the engine's ``asof`` op, which
-   collects the rows and ``s`` (``s`` is read in file order, before the
-   scan), so it does not combine with ``into``.
-   A column of ``s`` the rows already have is an error, except a record field
-   the rows lack: those rows keep their own value and take ``s`` where they
-   have none.
+   key columns and its time column ``c2`` (``t`` when it is not named).
+   The row it takes is the one of ``s`` with equal keys and the time nearest ``t``.
+   The direction picks the time:
+
+   - ``backward`` (the default) takes the largest time not after ``t``.
+   - ``forward`` takes the smallest time not before ``t``.
+   - ``nearest`` takes the closest time, and an equal distance goes to the earlier time.
+
+   Ties and nulls:
+
+   - Among rows of ``s`` with the same time, ``backward`` and ``nearest`` take the last and ``forward`` the first, in the row order of ``s``.
+   - A row whose key or time is null or missing, or that has no candidate, gets nulls.
+   - A row of ``s`` with a null key or time never matches.
+
+   ``within d``:
+
+   - It also gives nulls when the taken time is more than ``d`` away.
+   - ``d`` is a non-negative number in the units of ``t`` (a fraction bounds integer times by its floor), a parameter or a duration such as ``5ms``.
+   - A duration takes the unit of ``t``'s time or duration role as in a comparison.
+     A ``t`` with no role refuses it.
+
+   Other rules:
+
+   - It equals pandas ``merge_asof`` with the same direction, tolerance and keys.
+   - Times and keys of different number types compare as integers when both are integers, else as doubles.
+   - It runs on the engine's ``asof`` op, which collects the rows and ``s``.
+     ``s`` is read in file order, before the scan.
+     So it does not combine with ``into``.
+   - A column of ``s`` the rows already have is an error, except a record field the rows lack.
+     Those rows keep their own value and take ``s`` where they have none.
 
 ``lookup s on k [== c], ... overlap [into m]``
-   Matches each row to the rows of ``s`` with equal keys whose interval
-   overlaps its own. An interval is ``[time, time + duration)`` from the
-   record schema's time and duration roles (a schema without a duration role
-   is a compile error); ``s`` must carry those fields under their names
-   (``select pid, ts, dur, phase``), and they are its interval, not added
-   columns. Intervals ``[a, a + d)`` and ``[b, b + e)`` overlap when
-   ``b < a + d`` and ``a < b + e``, so intervals that only touch do not, and
-   an interval of length 0 overlaps only the intervals it lies strictly
-   inside. A null or negative time or duration, or a null key, on either
-   side never matches. Without ``into`` each match is an output row, the
-   matches of a row in the row order of ``s``, and a row with no match stays
-   once with nulls. With ``into m`` each row stays once and gets the list
-   ``m`` of its matches as objects, ``[]`` when none. It collects the rows
-   and reads ``s`` in file order before the scan, then sweeps: ``s`` is
-   sorted by start within each key with a tree of latest ends, and each row
-   takes the intervals that start at or before it and end after it, plus
-   those that start inside it, so the time is ``O((n + m) log m + k)`` for
-   ``n`` rows, ``m`` rows of ``s`` and ``k`` matches. Times and durations
-   that are integers of up to 32 bits, or int64, compare exactly; others
-   compare as doubles.
+   Matches each row to the rows of ``s`` with equal keys whose interval overlaps its own.
+
+   The interval:
+
+   - An interval is ``[time, time + duration)`` from the record schema's time and duration roles.
+   - A schema without a duration role is a compile error.
+   - ``s`` must carry those fields under their names (``select pid, ts, dur, phase``).
+     They are its interval, not added columns.
+
+   What overlaps:
+
+   - Intervals ``[a, a + d)`` and ``[b, b + e)`` overlap when ``b < a + d`` and ``a < b + e``.
+   - So intervals that only touch do not overlap.
+   - An interval of length 0 overlaps only the intervals it lies strictly inside.
+   - A null or negative time or duration, or a null key, on either side never matches.
+
+   Output:
+
+   - Without ``into`` each match is an output row, the matches of a row in the row order of ``s``.
+     A row with no match stays once with nulls.
+   - With ``into m`` each row stays once and gets the list ``m`` of its matches as objects, ``[]`` when none.
+
+   Cost:
+
+   - It collects the rows and reads ``s`` in file order before the scan, then sweeps.
+   - ``s`` is sorted by start within each key with a tree of latest ends.
+   - Each row takes the intervals that start at or before it and end after it, plus those that start inside it.
+   - So the time is ``O((n + m) log m + k)`` for ``n`` rows, ``m`` rows of ``s`` and ``k`` matches.
+   - Times and durations that are integers of up to 32 bits, or int64, compare exactly.
+     Others compare as doubles.
 
 ``union (from ...)``
    The rows so far, then the rows of the other pipeline. Columns match by
@@ -1581,13 +1706,14 @@ the query, before the main scan, unless the index stores its rows (see
 Sources
 ~~~~~~~
 
-A record schema's ``source`` (see :doc:`record-schema`) holds named row sets
-(``name = pipeline``) and macros (``def``), separated by ``;``. A source row
-set with no ``from`` reads ``all``. ``data`` is the row set a query with no
-``from`` reads and a View reads; it is one ``where``, and ``all`` when the
-source does not declare it. No row set may be named ``all``. A ``source``
-declaration inside a query is a compile error: a source belongs to a record
-schema.
+A record schema's ``source`` (see :doc:`record-schema`) holds named row sets (``name = pipeline``) and macros (``def``), separated by ``;``.
+
+- A source row set with no ``from`` reads ``all``.
+- ``data`` is the row set a query with no ``from`` reads and a View reads.
+  It is one ``where``, and ``all`` when the source does not declare it.
+- No row set may be named ``all``.
+- A ``source`` declaration inside a query is a compile error.
+  A source belongs to a record schema.
 
 The built-in sources:
 
@@ -1608,6 +1734,33 @@ The built-in sources:
                  method, sketch_accuracy, leaf
         | distinct
 
+.. _duql-dftracer-arrows:
+
+The dftracer source reads its row sets through these arrows:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Row set
+     - Columns
+     - Arrow
+   * - ``files``
+     - ``fhash``, ``path``
+     - ``fhash -> files.path``, ``cwd -> files(fhash).path``
+   * - ``hosts``
+     - ``hhash``, ``name``
+     - ``hhash -> hosts.name``
+   * - ``strings``
+     - ``shash``, ``value``
+     - ``exec_hash -> strings(shash).value``,
+       ``cmd_hash -> strings(shash).value``
+   * - ``ranks``
+     - ``pid``, ``rank``
+     - ``pid -> ranks.rank``
+
+When the event's field is not named like the row set's key column, name the
+key column in parentheses: ``files(fhash)``.
+
 ``ph`` 4 is the numeric metadata phase. The ``generic`` source is empty:
 ``data`` is every record.
 
@@ -1616,10 +1769,13 @@ that a record does not hold reads ``args.<name>``: ``x`` reads ``args.x``. A
 name present as ``null`` does not fall back. Without it (the ``generic``
 source), ``x`` reads only the field ``x``.
 
-A row set that is a ``where`` followed by at most one ``select`` of record
+A row set is built with the index and stored per file when it fits one shape.
+The shape is a ``where`` followed by at most one ``select`` of record
 paths and an optional bare ``distinct``, with no arrow, lookup or
-aggregate, is built with the index and stored per file (the ``core.rowset``
-extension); with ``distinct``, each row once per file. Reading it decodes no
+aggregate.
+The index extension is ``core.rowset``.
+With ``distinct``, each row is once per file.
+Reading it decodes no
 trace. Any other row set, and a file whose index holds no rows for it, runs
 as a lookup side over ``all`` when the query executes. Both give the same
 rows. Stored cells keep their JSON type: a number stays a number.
@@ -1633,7 +1789,7 @@ DFTracer trace and ``sink table "path" ...`` as a ``dftu.table`` file. A sink
 is the last stage: a stage after it is a parse
 error (``A stage cannot follow 'sink': 'sink' ends a pipeline``). The name and
 every value are double-quoted strings; a key is a bare name. The sink is a
-plugin's (see :doc:`../plugins`), so the run loads the plugin that registers it
+plugin's (see :doc:`../guides/plugins/write-a-sink`), so the run loads the plugin that registers it
 before the query executes.
 
 .. code-block:: text
@@ -1642,15 +1798,24 @@ before the query executes.
    from data | sink table "out" partition_by "cat,pid" mode "overwrite"
 
 A trace sink needs the event envelope (``name``, ``cat``, ``pid``, ``tid``,
-``ts``, ``ph``, with ``dur`` and ``args.<key>`` columns); a table sink writes
-any rows. The path is a folder of ``part-NNNNN.pfw.gz`` files unless it ends in
-``.pfw.gz`` or ``.pfw``. The options are the arguments of
-``LazyFrame.sink_trace`` and ``LazyFrame.sink_table``, each a quoted string:
-``mode`` (``error`` or ``overwrite``), ``part_size``, ``partition_by`` (column
-names separated by commas), ``max_open_files``, ``max_partitions``,
-``compress`` and
-``build_index`` (``true`` or ``false``), ``level``, ``member_size`` (bytes, or a
-size such as ``4MiB``) and, for a table, ``name`` and ``meta`` (a JSON object).
+``ts``, ``ph``, with ``dur`` and ``args.<key>`` columns).
+A table sink writes any rows.
+The path is a folder of ``part-NNNNN.pfw.gz`` files unless it ends in
+``.pfw.gz`` or ``.pfw``.
+The options are the arguments of ``LazyFrame.sink_trace`` and ``LazyFrame.sink_table``.
+Each option is a quoted string:
+
+- ``mode`` (``error`` or ``overwrite``)
+- ``part_size``
+- ``partition_by`` (column names separated by commas)
+- ``max_open_files``
+- ``max_partitions``
+- ``compress``
+- ``build_index`` (``true`` or ``false``)
+- ``level``
+- ``member_size`` (bytes, or a size such as ``4MiB``)
+- for a table, ``name`` and ``meta`` (a JSON object)
+
 An unknown option is an error. A plugin sink ignores none of its options: they
 reach the plugin as written.
 
@@ -1660,8 +1825,9 @@ and ``batches`` is how many frames it was given. That row is what the executor
 returns, so a run that writes a file still reports what it wrote, and
 ``dftracer_view --sink`` prints it to stderr instead of a table.
 
-duql does not call the sink registry itself: the name and the options reach the
-executor as data, so a duql library build without the plugins layer can still
+duql does not call the sink registry itself.
+The name and the options reach the executor as data.
+So a duql library build without the plugins layer can still
 plan a query that ends in ``sink``.
 
 Macros
@@ -1710,11 +1876,14 @@ name in a later one:
 
 A cycle, a wrong number of arguments, a named argument, a macro with the
 name of a built-in function or of a stage, and two macros of one name in one
-scope are compile errors. So are a pipeline macro inside an expression
-(``where io_rate(1ms)``: "macro 'io_rate' is a pipeline; call it as a
-stage"), an expression macro after ``|`` ("macro 'slow' is an expression;
-write 'where slow(...)'") and an unknown name after ``|`` ("Unknown stage or
-pipeline macro 'f'"). A body that starts with ``from`` is a parse error.
+scope are compile errors.
+These are compile errors too:
+
+- a pipeline macro inside an expression (``where io_rate(1ms)``: "macro 'io_rate' is a pipeline; call it as a stage")
+- an expression macro after ``|`` ("macro 'slow' is an expression; write 'where slow(...)'")
+- an unknown name after ``|`` ("Unknown stage or pipeline macro 'f'")
+
+A body that starts with ``from`` is a parse error.
 
 A parameter binds only where the body has an expression. A stage field that
 takes a literal or a ``$param`` (``take n``, an output name, ``as name``)
@@ -1756,11 +1925,16 @@ by ``and``, with ``^.`` naming the enclosing row on one side of ``==``:
 The result is what the sub-query gives when it runs for each row with ``^.``
 bound to that row. It runs once, over every key, and each row reads the
 rows of its own keys. Either side of ``==`` may hold the enclosing row, and
-both sides may be expressions; they match as keys do (see `Matching`_). A row
-whose key is missing or null has no matching rows: ``in`` gives FALSE and
-``not in`` TRUE (unknown only when the tested value is missing or null), a
-scalar over ``agg`` gives what the aggregate gives over no rows (``count()``
-is 0, ``mean`` is null), and a scalar over ``select`` gives null. A scalar
+both sides may be expressions.
+They match as keys do (see `Matching`_).
+A row whose key is missing or null has no matching rows.
+For such a row:
+
+- ``in`` gives FALSE and ``not in`` TRUE (unknown only when the tested value is missing or null).
+- A scalar over ``agg`` gives what the aggregate gives over no rows (``count()`` is 0, ``mean`` is null).
+- A scalar over ``select`` gives null.
+
+A scalar
 sub-query that gives several rows for the key of a row is a query error that
 names the sub-query and the key.
 
@@ -1778,28 +1952,40 @@ whose bounded expression lies in that range:
    where name == "read" and fd in (from data | where name == "write"
                                    and ts < ^.ts | select fd)
 
-Bounds compare as ``<`` does: numbers by value across integer and float
-types, strings by bytes, booleans apart. A null, missing or NaN value on
-either side, or two values of different kinds, selects no row. Such a
-sub-query ends, in an expression, in ``agg`` with one of ``count``,
-``count_if``, ``sum``, ``min``, ``max`` or ``mean``, or in a one-column
-``select``; under ``in``, in ``select`` or in ``group`` without aggregates.
-The types are those of ``agg``: counts are integers, ``sum`` of integers is
-an exact integer (a sum past int64 is a query error), ``sum`` of floats and
-``mean`` are floats, ``min`` and ``max`` keep the column's type. ``sum`` and
-``mean`` read a typed number column; cast an untyped (JSON) column with
-``int()`` or ``float()``. Each row's answer comes from a sorted index of the
-side found by binary search, never from a scan per row.
+Bounds compare as ``<`` does:
+
+- Numbers compare by value across integer and float types.
+- Strings compare by bytes.
+- Booleans compare apart.
+- A null, missing or NaN value on either side, or two values of different kinds, selects no row.
+
+How such a sub-query ends:
+
+- In an expression, it ends in ``agg`` with one of ``count``, ``count_if``, ``sum``, ``min``, ``max`` or ``mean``, or in a one-column ``select``.
+- Under ``in``, it ends in ``select`` or in ``group`` without aggregates.
+
+The types are those of ``agg``:
+
+- Counts are integers.
+- ``sum`` of integers is an exact integer, and a sum past int64 is a query error.
+- ``sum`` of floats and ``mean`` are floats.
+- ``min`` and ``max`` keep the column's type.
+- ``sum`` and ``mean`` read a typed number column.
+  Cast an untyped (JSON) column with ``int()`` or ``float()``.
+
+Each row's answer comes from a sorted index of the side found by binary search, never from a scan per row.
 
 After the first correlated ``where`` a sub-query holds only ``where`` and
 ``derive`` stages and a last ``select``, ``group`` (under ``in``) or
 ``agg``. These are compile errors that name what to write instead:
 
-- ``^.`` in a term that is neither a key nor a bound, a term that mixes the
-  enclosing row with the sub-query's own fields on one side, bounds on two
-  expressions (an interval: use ``lookup ... overlap``), a second lower or
-  upper bound, ``not between``, ``^.`` in a stage other than ``where``, and
-  a term comparing two enclosing fields;
+- ``^.`` in a term that is neither a key nor a bound
+- a term that mixes the enclosing row with the sub-query's own fields on one side
+- bounds on two expressions (an interval: use ``lookup ... overlap``)
+- a second lower or upper bound
+- ``not between``
+- ``^.`` in a stage other than ``where``
+- a term comparing two enclosing fields
 - over a range, an aggregate other than the six above, and ``agg`` or a
   ``group`` with aggregates under ``in``;
 - ``take``, ``sort``, ``distinct``, ``window`` or any other stage after the
@@ -1825,10 +2011,13 @@ The other sides have no such cap:
 
 - A top-level ``and`` term ``k in (...)`` of the leading ``where`` reads only
   the distinct rows of its side, before the scan, and filters the scan with
-  them, so export (``sink_json``), pruning and scan statistics work as for a
-  literal filter. The distinct rows must fit the View's memory budget
-  (``View::memory_budget``, about a third of the free memory by default);
-  past it the query fails naming the side and the budget. To join a larger
+  them.
+  So export (``sink_json``), pruning and scan statistics work as for a
+  literal filter.
+  The distinct rows must fit the View's memory budget
+  (``View::memory_budget``, about a third of the free memory by default).
+  Past it the query fails naming the side and the budget.
+  To join a larger
   side, write the test under ``not`` or in a later ``where``.
 - Any other ``in``, ``not in``, and a sub-query correlated by ``==`` keys,
   run after the scan through the engine's join, as does the side of a plain
@@ -1841,9 +2030,11 @@ The other sides have no such cap:
 
 A stage that needs all its input rows at once runs on one collected frame:
 ``pivot``, ``bucket ... fill``, the partition aggregates of ``group`` and the
-``overlap`` lookup. The plan below it spills past the memory budget, but the
-frame the stage reads is then whole in memory, so its size is bounded by the
-rows that reach the stage, not by the budget. Put a ``where``, a ``group`` or a
+``overlap`` lookup.
+The plan below it spills past the memory budget.
+The frame the stage reads is then whole in memory.
+So its size is bounded by the rows that reach the stage, not by the budget.
+Put a ``where``, a ``group`` or a
 ``select`` before such a stage to keep that small.
 
 A term that joins runs after the scan, so the query cannot be exported with
@@ -1852,24 +2043,30 @@ A term that joins runs after the scan, so the query cannot be exported with
 Key-set pushdown
 ~~~~~~~~~~~~~~~~
 
-A semi-join, or an arrow compared with a value, that is a top-level ``and``
-term of the leading ``where`` adds ``k in {keys of the side}`` to the scan
-filter when it runs, so bloom and min/max pruning apply to ``k``. A
-semi-join's term is replaced by its key set, which it equals there, so the
-scan keeps its fast paths for literal filters. For an arrow
-whose condition reads only the side's value, only the keys whose rows meet
-it are added. Nothing is added under ``not``, ``or``, ``is`` or ``??``, or
-for a key that is not a whole record field. Above 4096 keys nothing is
-added, since such a list prunes no chunk. Results are the same with
-pushdown and without.
+A semi-join, or an arrow compared with a value, that is a top-level ``and`` term of the leading ``where`` adds ``k in {keys of the side}`` to the scan filter when it runs.
+So bloom and min/max pruning apply to ``k``.
+A semi-join's term is replaced by its key set, which it equals there.
+So the scan keeps its fast paths for literal filters.
+
+For an arrow whose condition reads only the side's value, only the keys whose rows meet it are added.
+
+Nothing is added in these cases:
+
+- under ``not``, ``or``, ``is`` or ``??``
+- for a key that is not a whole record field
+- above 4096 keys, since such a list prunes no chunk
+
+Results are the same with pushdown and without.
 
 Lookup cache
 ~~~~~~~~~~~~
 
 A side is stored in the ``lookups/`` directory of the index root that holds
-the single index of the files it reads, keyed by its text with parameters
+the single index of the files it reads.
+The key is made of its text with parameters
 bound, the duql version, the record schema and the index record of each
-file. A file re-indexed with new records gives a new key. The store keeps
+file.
+A file re-indexed with new records gives a new key. The store keeps
 at most ``DFTRACER_UTILS_CACHE_MAX_BYTES``, evicting the least recently used
 sides. Deleting ``lookups/`` loses nothing but time. A side over
 files that share no index, or whose index is not fresh, is not cached.

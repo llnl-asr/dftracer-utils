@@ -8,9 +8,14 @@ Communicator
    :doc:`../guides/runtime/communicator` for how to use it, and
    :doc:`../concepts/architecture` for how it is built.
 
-The communicator in ``dftracer::utils::comm``: ``Communicator`` starts a run and makes ``Group`` handles, and every call of a group returns an ``Op`` that ends exactly once.
-``Channel`` carries values between ranks, the ``Codec`` concept moves objects that are not trivially copyable, and ``BufferRef`` names memory that a rank exposed for ``pull`` and ``push``.
-``CallStats`` and ``PendingCall`` report what the calls did.
+The communicator in ``dftracer::utils::comm``:
+
+- ``Communicator`` starts a run and makes ``Group`` handles.
+  Every call of a group returns an ``Op`` that ends exactly once.
+- ``Channel`` carries values between ranks.
+- The ``Codec`` concept moves objects that are not trivially copyable.
+- ``BufferRef`` names memory that a rank exposed for ``pull`` and ``push``.
+- ``CallStats`` and ``PendingCall`` report what the calls did.
 
 .. include:: /cpp_api/_generated/comm.rst.inc
 

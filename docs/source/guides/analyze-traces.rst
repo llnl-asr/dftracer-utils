@@ -1,9 +1,31 @@
-:description: Roll events up, measure distributions, compare runs and hand results to other tools.
+:description: Group events and compute stats, measure distributions, compare runs, work with frames and move results to other tools.
 
-Analyze traces
-==============
+Analyze and export
+==================
 
-Roll events up, measure distributions, compare runs and hand results to other tools.
+Group events and compute stats, measure distributions, compare runs, work with
+frames and move results to other tools.
+
+Lessons
+-------
+
+.. grid:: 1 1 2 2
+   :gutter: 3
+
+   .. grid-item-card:: Analysis in depth
+      :link: ../tutorials/analysis-in-depth
+      :link-type: doc
+
+      Derived columns, duql filters and frame operations in one real analysis.
+
+   .. grid-item-card:: Analyze a trace in C++
+      :link: ../tutorials/analyze-in-cpp
+      :link-type: doc
+
+      The core path in C++: View, predicates, group_by and a custom fold.
+
+Group and measure
+-----------------
 
 .. grid:: 1 1 2 2
    :gutter: 3
@@ -38,25 +60,95 @@ Roll events up, measure distributions, compare runs and hand results to other to
 
       Percentiles, histograms and fitted distributions from sketches.
 
+   .. grid-item-card:: Roll up over time windows
+      :link: data/time-windows
+      :link-type: doc
+
+      Bucket rows by time and aggregate each window.
+
    .. grid-item-card:: Compare two runs
       :link: analysis/comparison
       :link-type: doc
 
       Join a baseline and a variant and read the deltas.
 
+Work with frames
+----------------
+
+.. grid:: 1 1 2 2
+   :gutter: 3
+
+   .. grid-item-card:: Work with DataFrames
+      :link: data/dataframe
+      :link-type: doc
+
+      Build or import a frame, then project, filter, sort and reshape it.
+
+   .. grid-item-card:: Work with Series
+      :link: data/series
+      :link-type: doc
+
+      Reducers, element-wise math, scans and expressions on typed columns.
+
+   .. grid-item-card:: Join frames
+      :link: data/joins
+      :link-type: doc
+
+      Inner, outer, semi, anti, cross and as-of joins on keys.
+
+   .. grid-item-card:: Plans with LazyFrame
+      :link: data/lazyframe
+      :link-type: doc
+
+      Build a deferred plan and run it once.
+
+   .. grid-item-card:: Use pandas and polars code
+      :link: data/pandas-polars
+      :link-type: doc
+
+      Use pandas or polars habits on native frames.
+
+   .. grid-item-card:: Use the index, loc and iloc
+      :link: data/pandas-index
+      :link-type: doc
+
+      Label lookup, levels and Series labels, as in pandas.
+
+Export
+------
+
+.. grid:: 1 1 2 2
+   :gutter: 3
+
    .. grid-item-card:: Get data out
       :link: analysis/export
       :link-type: doc
 
-      Move results to pandas, polars, Arrow, NumPy or Parquet.
+      Move results to pandas, polars, Arrow or NumPy.
+
+   .. grid-item-card:: Save a frame as a table file
+      :link: data/save-tables
+      :link-type: doc
+
+      Store a frame as a typed JSON-lines file and read it back.
 
 .. toctree::
    :hidden:
 
+   ../tutorials/analysis-in-depth
+   ../tutorials/analyze-in-cpp
    analysis/aggregation
    analysis/aggregation-busy-time
    analysis/aggregation-custom-fold
    analysis/aggregation-rules
    analysis/statistics
+   data/time-windows
    analysis/comparison
+   data/dataframe
+   data/series
+   data/joins
+   data/lazyframe
+   data/pandas-polars
+   data/pandas-index
    analysis/export
+   data/save-tables

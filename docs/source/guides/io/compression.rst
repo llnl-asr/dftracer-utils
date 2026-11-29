@@ -7,9 +7,9 @@ Compress and split traces
    :class: goal
 
    Turn raw ``.pfw`` traces into parallel-friendly gzip, or cut a large
-   trace into equal chunks. DFTracer traces are gzip only (``.pfw.gz``). The key
-   idea throughout is the *multi-member* gzip file: a ``.pfw.gz`` made of several
-   independent gzip members so a reader (or indexer) can inflate the members in
+   trace into equal chunks. DFTracer traces are gzip only (``.pfw.gz``).
+   The key idea throughout is the *multi-member* gzip file.
+   A ``.pfw.gz`` made of several independent gzip members lets a reader (or indexer) inflate the members in
    parallel and seek into the middle without decompressing from the start.
 
 Two CLI binaries cover the common cases.
@@ -33,9 +33,9 @@ members.
    * - Flag
      - Default
      - Meaning
-   * - ``-d``, ``--directory``
+   * - ``PATH``
      - ``.``
-     - Directory of ``.pfw`` files to compress.
+     - Files or a folder of ``.pfw`` files to compress, as arguments.
    * - ``-l``, ``--compression-level``
      - ``6``
      - Compression level (0-12).
@@ -63,9 +63,9 @@ processing.
    * - Flag
      - Default
      - Meaning
-   * - ``-d``, ``--directory``
+   * - ``PATH``
      - ``.``
-     - Directory of trace files.
+     - Trace files or a folder of them, as arguments.
    * - ``-o``, ``--output``
      - ``./split``
      - Output directory for the chunks.
@@ -98,4 +98,4 @@ size, units allowed such as ``32MB``) for its output members.
 See also
 --------
 
-- :doc:`../../trace-viewer` - the member is also the indexing and pruning unit.
+- :doc:`../../concepts/indexing-and-pushdown`: the member is also the indexing and pruning unit.

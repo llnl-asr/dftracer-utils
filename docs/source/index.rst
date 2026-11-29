@@ -13,7 +13,7 @@
      the same capabilities from C, C++, and Python.</p>
    </div>
 
-.. grid:: 1 2 3 5
+.. grid:: 1 1 3 3
    :gutter: 3
    :class-container: sd-mb-4
 
@@ -21,35 +21,22 @@
       :link: getting-started/index
       :link-type: doc
 
-      Install it and run your first query, pipeline, and plugin. Start here if
-      you are new.
+      Install it and run your first analysis in about ten minutes. Start here
+      if you are new.
 
-   .. grid-item-card:: :octicon:`mortar-board` Tutorials
-      :link: tutorials/index
-      :link-type: doc
-
-      Guided, end-to-end lessons: your first analysis, C++, serving, scaling
-      out, and writing a plugin.
-
-   .. grid-item-card:: :octicon:`book` Guides
+   .. grid-item-card:: :octicon:`checklist` Common tasks
       :link: guides/index
       :link-type: doc
 
-      Task-oriented how-tos: columnar ops, duql filters, fan-out/fan-in,
-      channels, plugin authoring.
+      Filter events, compute stats per group, compare runs and get data out,
+      one card each.
 
    .. grid-item-card:: :octicon:`code` Reference
       :link: reference/index
       :link-type: doc
 
-      The complete API: Python, C++, and the C ABI, generated from the source.
-
-   .. grid-item-card:: :octicon:`light-bulb` Concepts
-      :link: concepts/index
-      :link-type: doc
-
-      How it works: the fold-fusion engine, the coroutine runtime, and the
-      plugin and compose models.
+      The complete API for Python, C++ and C, the duql syntax and the
+      command-line tools.
 
 What it does
 ------------
@@ -60,7 +47,7 @@ What it does
    .. grid-item-card:: Columnar, in three languages
 
       A SIMD ``DataFrame``/``Series`` engine (Highway kernels) with arithmetic,
-      reducers, strings, joins, and reshaping - reachable from C, C++, and
+      reducers, strings, joins, and reshaping, reachable from C, C++, and
       Python, zero-copy across Arrow and NumPy.
 
    .. grid-item-card:: Async by construction
@@ -147,21 +134,33 @@ See :doc:`citation` for the BibTeX entry.
 
 .. toctree::
    :hidden:
-   :caption: Tutorials
+   :caption: Query traces
 
-   tutorials/index
-
-.. toctree::
-   :hidden:
-   :caption: Guides
-
-   guides/index
+   guides/query-traces
 
 .. toctree::
    :hidden:
-   :caption: Reference
+   :caption: Analyze and export
 
-   reference/index
+   guides/analyze-traces
+
+.. toctree::
+   :hidden:
+   :caption: Scale and serve
+
+   guides/scale-and-serve
+
+.. toctree::
+   :hidden:
+   :caption: Tools
+
+   guides/standalone-tools
+
+.. toctree::
+   :hidden:
+   :caption: Extend
+
+   guides/extend-the-engine
 
 .. toctree::
    :hidden:
@@ -171,10 +170,14 @@ See :doc:`citation` for the BibTeX entry.
 
 .. toctree::
    :hidden:
+   :caption: Reference
+
+   reference/index
+
+.. toctree::
+   :hidden:
    :caption: More
 
-   cli
-   environment
    developers
    changelog
    citation

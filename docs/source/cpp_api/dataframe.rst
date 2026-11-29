@@ -5,7 +5,7 @@ DataFrame
 
 .. seealso::
 
-   :doc:`../columnar-engine` for the engine internals, the
+   :doc:`../concepts/columnar-engine` for the engine internals, the
    :doc:`../guides/data/dataframe` and :doc:`../guides/data/series` guides for
    task-oriented usage, and :doc:`../c_api/dataframe` for the flat C ABI that
    foreign languages and plugins build columns through.
@@ -14,7 +14,7 @@ The native columnar compute layer in ``dftracer::utils::dataframe``: typed
 columns (``Series``) in flat/dictionary/selection encodings, a ``DataFrame`` of
 such columns, SIMD (Highway) kernels, and a zero-copy Arrow C Data Interface
 bridge. Both ``Series`` and ``DataFrame`` are value types with a fluent, const
-method API - each operator returns a new frame or column, so calls chain.
+method API. Each operator returns a new frame or column, so calls chain.
 
 .. code-block:: cpp
 

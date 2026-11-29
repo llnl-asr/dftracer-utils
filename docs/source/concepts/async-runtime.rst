@@ -13,12 +13,12 @@ Why coroutines, not blocking threads
 
 Indexing and scanning a trace directory is I/O-bound: most of the wall-clock
 time is spent waiting on reads of many small compressed files, not on CPU
-work. Two conventional ways to get concurrency out of that are a thread per
-file (expensive once the file count runs into the thousands) or a callback
-pyramid (cheap but unreadable and easy to get wrong around cancellation and
-error propagation). Coroutines give a third option: code that reads like
-straight-line, sequential logic but suspends at an I/O call and gives the
-thread back to the runtime instead of blocking it.
+work.
+There are two conventional ways to get concurrency out of that.
+One is a thread per file, which is expensive once the file count runs into the thousands.
+The other is a callback pyramid, which is cheap but unreadable and easy to get wrong around cancellation and error propagation.
+Coroutines give a third option.
+The code reads like straight-line, sequential logic, but it suspends at an I/O call and gives the thread back to the runtime instead of blocking it.
 
 .. code-block:: cpp
 
@@ -35,15 +35,20 @@ sees a callback; it sees a function that looks like it blocked.
 ``CoroTask``: the unit of async work
 ---------------------------------------
 
-``coro::CoroTask<T>`` (``coro/task.h``) is the coroutine return type used
-throughout the codebase. It is lazy: a ``CoroTask`` does not start running
-until it is awaited or spawned, which is what lets composition operators
-(``&&`` for concurrent ``when_all``, ``||`` for ``when_any``) build a graph of
-work before anything executes. ``coro/channel.h`` adds a
-producer/consumer channel for streaming values between coroutines,
-and ``coro/async_mutex.h`` / ``async_generator.h`` round out the
-primitives a coroutine-based pipeline needs that a plain thread-based one
-would reach for a blocking mutex or an iterator to get.
+``coro::CoroTask<T>`` (``coro/task.h``) is the coroutine return type used throughout the codebase.
+It is lazy.
+A ``CoroTask`` does not start running until it is awaited or spawned.
+That is what lets composition operators build a graph of work before anything executes:
+
+- ``&&`` for concurrent ``when_all``.
+- ``||`` for ``when_any``.
+
+Other headers add the primitives a coroutine-based pipeline needs:
+
+- ``coro/channel.h`` adds a producer/consumer channel for streaming values between coroutines.
+- ``coro/async_mutex.h`` and ``async_generator.h`` round out the rest.
+
+A plain thread-based pipeline would reach for a blocking mutex or an iterator to get them.
 
 ``Scope``: structured concurrency
 ----------------------------------------
@@ -63,7 +68,7 @@ This is what makes concurrency structured rather than fire-and-forget:
 - ``dftracer::utils::runtime::io::read``/``write``/``open``/``close``
   are the async I/O surface: free functions that submit to the executor's io
   backend and suspend, rather than blocking. They need no ``Scope``
-  argument - inside an executor worker they suspend on the configured
+  argument. Inside an executor worker they suspend on the configured
   backend; outside one they fall back to a blocking syscall.
 - Cancellation propagates through the scope, so a cancelled parent can stop
   its children instead of leaving them running past the point anyone still
@@ -71,7 +76,7 @@ This is what makes concurrency structured rather than fire-and-forget:
 
 This is the same idea structured concurrency gives you in other coroutine
 runtimes: a scope's children cannot outlive the scope silently. That guarantee
-is also why the type exists at all - see :doc:`coroutine-caveats` for what
+is also why the type exists at all. See :doc:`coroutine-caveats` for what
 goes wrong when a coroutine's lifetime is not tracked this carefully.
 
 The io backend: one abstraction, several implementations
@@ -80,7 +85,7 @@ The io backend: one abstraction, several implementations
 ``IoBackend`` is the abstract surface async I/O suspends on, with a selectable
 concrete implementation (``IoBackendType`` in ``runtime/io/backend_type.h``):
 
-- **io_uring** on Linux, when available - the kernel does the async I/O and
+- **io_uring** on Linux, when available. The kernel does the async I/O and
   the coroutine resumes on completion, no worker thread blocks on it. One
   thread owns the ring, because the kernel cancels a request when the thread
   that submitted it exits. A call with no ring opcode, such as a directory
@@ -121,10 +126,9 @@ Two levels of "run this coroutine" exist, for different callers:
        Runtime --> Executor
        Executor --> IoBackend
 
-A caller that needs "run these coroutines concurrently" reaches for
-``Runtime``, which runs on the same ``Executor`` as the rest of the engine, so there
-is one thread pool and one io backend selection for the whole process, not
-one per subsystem.
+A caller that needs "run these coroutines concurrently" reaches for ``Runtime``.
+It runs on the same ``Executor`` as the rest of the engine.
+So there is one thread pool and one io backend selection for the whole process, not one per subsystem.
 
 See also
 --------

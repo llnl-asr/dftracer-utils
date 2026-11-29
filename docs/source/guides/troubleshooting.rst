@@ -19,7 +19,7 @@ or a query fails with ``Not a gzip trace``.
 
 **Cause**: a directory scan lists only gzip files (``*.gz``), so a
 directory of plain ``.pfw``, ``.jsonl`` or ``.ndjson`` files looks empty.
-An index reads gzip only, so a plain file passed by name (``--files``)
+An index reads gzip only, so a plain file passed by name as a PATH argument
 fails with ``Not a gzip trace`` rather than reading as empty. The other
 common cause is a typo'd or relative path resolved from the wrong working
 directory.
@@ -45,7 +45,7 @@ exactly which query shapes trigger it.
 **Fix**: nothing needed for a one-off script. For a server or batch job where
 you want the first *user-facing* query to be fast, warm the index ahead of
 time with ``Indexer.ensure()`` (Python) / ``Indexer::build`` (C++) /
-``dftracer_index`` - see :doc:`core/indexing`.
+``dftracer_index``. See :doc:`core/indexing`.
 
 Results look stale after re-running a trace or replacing files
 -------------------------------------------------------------------
@@ -83,7 +83,7 @@ knobs.
 (same on the Python ``TraceViewer``), and check a footprint ahead of time with
 ``memory_budget_advice`` before committing to a run. Full detail in
 :doc:`runtime/memory-budget`. If the advice says the peak does not fit on one
-node, spread it with the MPI tools (:doc:`scale/mpi`).
+node, spread it with the MPI tools (:doc:`scale/distributed-aggregation`).
 
 A non-pushable predicate is not pushed to the index
 -----------------------------------------------------------------------------
@@ -126,8 +126,8 @@ the arrow. See "Read names through row sets" in :doc:`core/duql`.
 See also
 --------
 
-- :doc:`choosing-an-api` for picking the right entry point before you hit one
+- :ref:`choose-an-api` for picking the right entry point before you hit one
   of these.
-- :doc:`end-to-end` for the full happy-path workflow these pitfalls interrupt.
-- :doc:`analysis/diagnosing-slow-queries` for a slow-but-correct query, as
+- :doc:`../tutorials/analysis-in-depth` for the full happy-path workflow these pitfalls interrupt.
+- :doc:`runtime/performance` for a slow-but-correct query, as
   opposed to the wrong-result problems above.

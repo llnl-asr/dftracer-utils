@@ -4,10 +4,12 @@ Filter traces with duql
 =======================
 
 A duql filter is a predicate over trace events. You write it as duql text or
-build it with a small typed builder, and the engine applies it as a SIMD mask
-(and pushes it down to the index at scan time). The same predicate reads the
-same in Python and C++, and the built predicate serializes to one canonical
-duql string that the C ABI parser also accepts.
+build it with a typed builder. The same predicate reads the same in Python and
+C++, and a built predicate serializes to one canonical duql string that the C
+ABI parser also accepts.
+
+New to duql? Start with :doc:`../../tutorials/duql-first-steps`, which teaches
+the language step by step on a small trace.
 
 Build a predicate
 -----------------
@@ -31,26 +33,19 @@ Start from a field, compare it, and combine.
 
       ``F.dur`` is shorthand for ``col("dur")``. For a nested or
       non-identifier field name, call or subscript it:
-      ``F("args.level")`` or ``F["args.io.size"]``. A path descends objects by
-      ``.`` and indexes arrays by ``[N]`` or a bare numeric segment
-      (``args.tags[0]`` and ``args.tags.0`` are the same); a bare name (no
-      ``.``/``[``) resolves top-level then under ``args``. An arg key whose name
-      itself contains dots (e.g. ``cqe.raw_ns``) is a single flat member, not a
-      nested object; it resolves by that flat name whether written bare
-      (``F("cqe.raw_ns")``) or prefixed (``F("args.cqe.raw_ns")``), so descent
-      and flat dotted keys both work. The same paths group and aggregate (see
-      :doc:`../analysis/aggregation`). This is the same ``F``
-      used for columnar value expressions (see :doc:`../../api/columnar`); a
-      pure predicate pushes down to the index, while a predicate that mixes in
-      value ops filters the scanned rows as a plan step (no index pruning).
+      ``F("args.level")`` or ``F["args.io.size"]``. The path rules are in
+      :ref:`the path rules <duql-paths-builder>`. The same paths group and aggregate (see
+      :doc:`../analysis/aggregation`). This is the same ``F`` used for
+      columnar value expressions (see :doc:`../../api/columnar`). A pure
+      predicate pushes down to the index. A predicate that mixes in value ops
+      filters the scanned rows as a plan step, with no index pruning.
 
    .. tab-item:: C++
 
-      The one ``F`` for both filtering and value/derived columns lives in the
-      dataframe layer (``dftracer::utils::dataframe::field``). ``F("name")`` is a
-      field leaf; comparisons/matches build a predicate, arithmetic and the
-      numeric prims build a value expression. C++ has no attribute form (no
-      ``F.dur``), only ``F("dur")``.
+      The one ``F`` for filtering and value columns lives in the dataframe
+      layer (``dftracer::utils::dataframe::field``). ``F("name")`` is a field
+      leaf. Comparisons build a predicate, and arithmetic builds a value
+      expression. C++ has no ``F.dur`` form.
 
       .. code-block:: cpp
 
@@ -61,29 +56,26 @@ Start from a field, compare it, and combine.
          using namespace dftracer::utils::trace::views;
 
          // A predicate pushes down to the index at scan time. View::filter()
-         // takes the F expression directly (it calls .to_duql() for you):
+         // takes the F expression directly:
          auto df = View::from_file(dstd::Path("trace.pfw.gz"))
                        .filter((F("cat") == "POSIX") && (F("dur") > 1000))
                        .group_by({}).agg({{AggOp::Count, "", "n"}})
                        .collect().get();
          // Or a duql string directly: View::from_file(...).duql(str)
 
-         // The SAME F builds a value/derived column, evaluated in memory on a
-         // DataFrame you already hold (resolves names -> columns, runs on the
-         // SIMD engine, returns a Series):
+         // The same F builds a value column, evaluated in memory on a
+         // DataFrame you already hold:
          #include <dftracer/utils/dataframe/dataframe.h>
          Series latency_us = (F("dur") / 1000).apply(frame);
          Series mask = (F("dur") > 1000).apply(frame);   // a comparison is a mask
 
-         // A predicate that mixes in value ops cannot push down; .to_duql()
-         // (and so View::filter) throws. Evaluate it with .apply() instead:
+         // A predicate that mixes in value ops cannot push down, so
+         // View::filter throws. Evaluate it with .apply() instead:
          Series m2 = ((F("a") + F("b")) > 3).apply(frame);
 
       Plugins link the duql layer only and use ``duql::F``
-      (``<dftracer/utils/duql/builder.h>``, ``dftracer::utils::duql``), the
-      predicate-only F that renders header-only with no dataframe link. It has
-      the same predicate meaning; the dataframe-layer ``F`` above is a superset
-      that adds the value ops.
+      (``<dftracer/utils/duql/builder.h>``), the predicate-only F with no
+      dataframe link. The dataframe-layer ``F`` above adds the value ops.
 
       .. code-block:: cpp
 
@@ -107,40 +99,12 @@ Start from a field, compare it, and combine.
 Operators
 ---------
 
-Every field supports the full set. In Python they are methods on ``col``/``F``
-(and operators for the comparisons); in C++ they are methods on
-``dftracer::utils::duql::Field`` (and ``&&`` / ``||`` / ``!``). The
-``dataframe::field`` ``F`` of the C++ tab above is a different type and has no
-``any()``.
-
-.. list-table::
-   :header-rows: 1
-   :widths: 30 35 35
-
-   * - Predicate
-     - Python
-     - C++
-   * - equality / inequality
-     - ``F.cat == "POSIX"``, ``F.pid != 0``
-     - ``Field("cat") == "POSIX"``
-   * - ordering
-     - ``F.dur > 1000``, ``F.ts <= end``
-     - ``Field("dur") > 1000``
-   * - membership
-     - ``F.pid.is_in([1, 2, 3])``, ``F.cat.not_in([...])``
-     - ``Field("pid").in({1, 2, 3})``
-   * - SQL LIKE (``%`` any run, ``_`` one character)
-     - ``F.name.like("%read%")``, ``F.name.ilike("READ")``
-     - ``Field("name").like("%read%")``
-   * - regex (duql dialect)
-     - ``F.name.regex("^p?read$")``, ``F.name.iregex(...)``
-     - ``Field("name").regex("^p?read$")``
-   * - substring
-     - ``F("args.file").contains("tmp")``
-     - ``Field("args.file").contains("tmp")``
-   * - combine
-     - ``a & b``, ``a | b``, ``~a``
-     - ``a && b``, ``a || b``, ``!a``
+Every field supports the comparisons, membership, ``like``, regex and
+substring tests, and ``&``, ``|`` and ``~`` to combine. In Python they are
+methods on ``col``/``F``. In C++ they are methods on
+``dftracer::utils::duql::Field``, which has ``any()``; the ``dataframe::field``
+``F`` does not. The method for each predicate is in
+:ref:`the builder methods <duql-builder-methods>`.
 
 Match any element of an array
 -----------------------------
@@ -175,21 +139,21 @@ operator above.
          // C ABI: dftu_duql_cmp_str("any(tags)", DFTU_DUQL_CMP_EQ, "gpu")
 
 A value that is not an array, an empty array, and elements that are objects or
-arrays match nothing. The index skips chunks through the evidence it keeps for
-each position (``tags.0``, ``tags.1``, ...), so a membership filter prunes like
-a filter on one position; an array wider than 256 positions is scanned. In
-memory, ``Expr.apply`` cannot evaluate ``any()``.
+arrays match nothing. The index prunes through the evidence it keeps for each
+position (``tags.0``, ``tags.1``, ...). An array wider than 256 positions is
+scanned. ``Expr.apply`` cannot evaluate ``any()``.
 
 Read names through row sets
 ---------------------------
 
-Traces store hashes, not the full strings, for host, file path and command.
-The record schema's source names row sets that map each hash to its string,
-and an arrow reads a value from one: ``fhash -> files.path`` is the ``path``
-of the ``files`` row whose ``fhash`` equals the event's ``fhash``. A filter on
-an arrow at the top of the leading ``where`` becomes ``fhash in (keys of
-files)`` on the scan, so the index still skips chunks. Arrows also work in
-``select``, ``derive`` and ``group``.
+Traces store hashes, not strings, for host, file path and command.
+The record schema's source names row sets that map each hash to its string.
+An arrow reads a value from one of them.
+
+For example, ``fhash -> files.path`` is the ``path`` of the ``files`` row whose ``fhash`` equals the event's ``fhash``.
+
+- A filter on an arrow at the top of the leading ``where`` still skips chunks through the index.
+- Arrows also work in ``select``, ``derive`` and ``group``.
 
 .. tab-set::
 
@@ -216,34 +180,15 @@ files)`` on the scan, so the index still skips chunks. Arrows also work in
          dftracer_view trace.pfw.gz \
              -q 'where fhash -> files.path like "%/scratch/%"'
 
-The dftracer source declares these row sets:
+The dftracer source declares the row sets ``files`` (``fhash``, ``path``),
+``hosts`` (``hhash``, ``name``), ``strings`` (``shash``, ``value``) and
+``ranks`` (``pid``, ``rank``). The arrow for each is in
+:ref:`the arrows of the dftracer source <duql-dftracer-arrows>`.
 
-.. list-table::
-   :header-rows: 1
-
-   * - Row set
-     - Columns
-     - Arrow
-   * - ``files``
-     - ``fhash``, ``path``
-     - ``fhash -> files.path``, ``cwd -> files(fhash).path``
-   * - ``hosts``
-     - ``hhash``, ``name``
-     - ``hhash -> hosts.name``
-   * - ``strings``
-     - ``shash``, ``value``
-     - ``exec_hash -> strings(shash).value``,
-       ``cmd_hash -> strings(shash).value``
-   * - ``ranks``
-     - ``pid``, ``rank``
-     - ``pid -> ranks.rank``
-
-When the event's field is not named like the row set's key column, name the
-key column in parentheses: ``files(fhash)``. ``from files`` reads a row set as
-the rows of a query. The index build stores these row sets, so reading them
-decodes no trace; ``explain_duql`` shows ``stored in the index``. From
-Python, ``Indexer(files=["trace.pfw.gz"]).rowset("files")`` returns the
-stored rows of an indexed trace as a DataFrame.
+``from files`` reads a row set as the rows of a query. The index build stores
+these row sets, so reading them decodes no trace. From Python,
+``Indexer(files=["trace.pfw.gz"]).rowset("files")`` returns the stored rows as a
+DataFrame.
 
 A query with no ``from`` reads the source's ``data``: for a dftracer trace,
 every record but the ``ph: 4`` metadata records. ``from all`` reads every
@@ -252,9 +197,9 @@ record.
 Name a condition with a macro
 -----------------------------
 
-``def`` names an expression with parameters. A call expands to the body, the
-arguments bound by position, before the query is planned, so a macro in a
-filter pushes down like the expression it stands for.
+``def`` names an expression with parameters. A call expands to the body before
+the query is planned, so a macro in a filter pushes down like the expression it
+stands for.
 
 .. code-block:: text
 
@@ -262,9 +207,9 @@ filter pushes down like the expression it stands for.
    def scratch(p) = p like "%/scratch/%";
    where slow(250us) and scratch(fhash -> files.path)
 
-To share macros, put ``def`` lines in ``.duql`` files and list the files or
-their directories in ``$DFTRACER_UTILS_DUQL_PATH``, separated by ``:``. The CLI
-tools also take ``--duql-path PATH`` (repeatable).
+To share macros, put ``def`` lines in ``.duql`` files and list them in
+``$DFTRACER_UTILS_DUQL_PATH`` (``:``-separated) or pass ``--duql-path PATH`` to
+the CLI tools.
 
 .. code-block:: bash
 
@@ -272,8 +217,7 @@ tools also take ``--duql-path PATH`` (repeatable).
    export DFTRACER_UTILS_DUQL_PATH=~/duql
    dftracer_view trace.pfw.gz -q 'where slow(250us)'
 
-A macro of the query hides one of the record schema's source, which hides one
-from a path file. The rules are in :doc:`../../reference/duql`.
+The scope rules are in :doc:`../../reference/duql`.
 
 Name a run of stages with a macro
 ---------------------------------
@@ -287,9 +231,7 @@ A body that starts with a stage word, or with an expression followed by
    from data | io_rate(1ms) | sort b
 
 The call expands before planning, so a leading call pushes its ``where`` into
-the scan. A pipeline macro goes in a query, a source or a ``.duql`` file on
-``$DFTRACER_UTILS_DUQL_PATH`` or ``--duql-path``, like an expression macro. Call it
-at a stage position: ``where io_rate(1ms)`` is an error.
+the scan. Call it at a stage position: ``where io_rate(1ms)`` is an error.
 
 Shape the result with a pipeline
 --------------------------------
@@ -333,11 +275,10 @@ instead of formatting values into the text.
              -q 'where cat == $cat and dur > 250us | derive ms = dur / 1000 | sort -ms | take $n' \
              --param cat='"POSIX"' --param n=5
 
-``250us`` takes the unit of ``dur`` from the record schema. Add
-``--explain`` (or call ``explain_duql``) to print the plan without scanning.
-The leading ``where`` still uses the index; the stages after it run on the
-scanned columns, where a missing field reads as null. The stages and their
-rules are in :doc:`../../reference/duql`.
+``250us`` takes the unit of ``dur`` from the schema. Add ```--explain``
+(or call ``explain_duql``) to print the plan without scanning. The leading
+``where`` uses the index; the stages after it run on the scanned columns. The
+stages are in :doc:`../../reference/duql`.
 
 Aggregate with a pipeline
 -------------------------
@@ -382,9 +323,8 @@ Time per function
              | group name { calls = count(), total = sum(dur), p99 = quantile(dur, 0.99) }
              | sort -total | take 10'
 
-To report milliseconds, divide inside the aggregate: ``sum(dur / 1000)``.
-A key can be an expression with a name: ``group name, dur > 1ms as slow
-{ n = count() }``.
+To report milliseconds, divide inside the aggregate: ``sum(dur / 1000)``. A
+key can be a named expression: ``group name, dur > 1ms as slow { n = count() }``.
 
 Busy time per 1 ms bucket
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -396,10 +336,9 @@ Busy time per 1 ms bucket
    | agg { busy = busy(), n = count() }
 
 Each row is one bucket: ``busy`` is the time in it during which at least
-one POSIX call ran, with long calls split across the buckets they cover;
-``n`` counts the calls that start in it. Add ``fill`` (``bucket 1ms fill``)
-to get a row for every bucket between the first and the last, empty ones
-included. Put ``time_range`` first to look at one window only:
+one POSIX call ran, and ``n`` counts the calls that start in it. Add ``fill``
+(``bucket 1ms fill``) to get a row for every bucket, empty ones included. Put
+``time_range`` first to look at one window only:
 
 .. code-block:: text
 
@@ -418,7 +357,6 @@ Moving rate
 
 Each row is a 5 s window that starts every 1 s, so a call is in five rows.
 ``b`` is the bytes in the window. ``at 500ms`` moves the window starts.
-Hopping runs on the frame plan, and ``busy()`` does not run after it.
 
 Top 3 slowest calls per file
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -429,8 +367,7 @@ Top 3 slowest calls per file
    | take 3 by fname sort -dur
    | select fname, name, dur
 
-``fname`` reads ``args.fname``. Without ``sort``, ``take 3 by fname``
-keeps the first three calls of each file in trace order.
+``fname`` reads ``args.fname``. Without ``sort``, it keeps the first three calls of each file in trace order.
 
 A repeatable sample
 ~~~~~~~~~~~~~~~~~~~
@@ -439,8 +376,7 @@ A repeatable sample
 
    where cat == "POSIX" | sample 1000 seed 7 | select name, ts, dur
 
-The same query, seed and files give the same rows, with any number of
-workers. ``sample 5%`` keeps about five percent instead.
+The same query, seed and files give the same rows. ``sample 5%`` keeps about 5%.
 
 Nesting of calls
 ~~~~~~~~~~~~~~~~
@@ -449,9 +385,8 @@ Nesting of calls
 
    where pid == 1 | call_tree | where depth == 0 | sort -dur | take 5
 
-``call_tree`` gives each event its ``depth`` and the row number of its
-``parent``, per ``pid`` and ``tid``; ``depth == 0`` keeps the outermost
-calls.
+``call_tree`` gives each event its ``depth`` and its ``parent`` row, per
+``pid`` and ``tid``; ``depth == 0`` keeps the outermost calls.
 
 Files and the slowest call of each process
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -463,8 +398,7 @@ Files and the slowest call of each process
                  calls = collect(name) }
 
 ``count_distinct`` counts each file once, ``arg_max`` gives the name of the
-longest call (the first one on a tie) and ``collect`` lists the calls in
-trace order.
+longest call and ``collect`` lists the calls in trace order.
 
 Median over stored sketches
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -475,8 +409,7 @@ Median over stored sketches
    | agg { p50 = quantile(merge(s), 0.5) }
 
 ``sketch`` stores each group's durations as a DDSketch; ``merge`` adds the
-sketches together, so the median covers every group. Sketches that a trace
-summary stored as base64 text merge the same way.
+sketches together, so the median covers every group.
 
 Split and slice text and arrays
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -487,15 +420,13 @@ Split and slice text and arrays
    | derive dir = first(slice(split(fname, "/"), -2)), fields = keys(args)
 
 ``split`` gives the parts of a string, ``slice`` a part of an array and
-``keys`` the field names of an object. They work in the scan filter and in
-every later stage.
+``keys`` the field names of an object.
 
 Check which plan a group took
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Run the query with ``--explain`` (or ``explain_duql``). A ``group`` right
-after the leading ``where`` stages, with field keys and field inputs, runs
-in the scan:
+after the leading ``where``, with field keys and inputs, runs in the scan:
 
 .. code-block:: text
 
@@ -503,17 +434,16 @@ in the scan:
    group (trace plan): keys name; aggs calls = count(), total = sum(dur), p99 = quantile(dur, 0.99)
 
 An expression key or input, or a stage such as ``derive`` before the
-``group``, gives ``group (frame plan)``. Both plans give the same rows;
-``busy``, ``concurrency``, ``utilization`` and ``active`` work only on the
-trace plan. See :doc:`../../reference/duql` for the full rules.
-For what they measure, see :doc:`../analysis/aggregation-busy-time`.
+``group``, gives ``group (frame plan)``. Both plans give the same rows, but
+``busy`` and its relatives work only on the trace plan (see
+:doc:`../../reference/duql`, and :doc:`../analysis/aggregation-busy-time` for
+what they measure).
 
 Rank, compare and reshape
 -------------------------
 
 ``window``, ``expand``, ``pivot`` and ``unpivot`` reshape the rows, and
-``any`` and ``all`` test the elements of an array. The rules are in
-:doc:`../../reference/duql`.
+``any`` and ``all`` test array elements. See :doc:`../../reference/duql`.
 
 Top 3 calls per file, with ranks
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -541,8 +471,7 @@ Gap to the previous call
    | select pid, tid, name, ts, gap
 
 ``lag(ts)`` is the start of the previous call of the same thread, so ``gap``
-is the time since it. The first call of a thread has a null ``gap``, and
-nulls sort last.
+is the time since it. The first call of a thread has a null ``gap``.
 
 Share of a partition
 ~~~~~~~~~~~~~~~~~~~~
@@ -553,8 +482,7 @@ Share of a partition
    | window fname { share = dur / sum(dur) }
    | select fname, name, dur, share
 
-Without ``sort``, ``sum(dur)`` is the total of the whole partition, here one
-file.
+Without ``sort``, ``sum(dur)`` is the total of the partition, here one file.
 
 One row per array element
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -565,8 +493,8 @@ One row per array element
    | expand sizes as size with_index i
    | group name { n = count(), biggest = max(size) }
 
-Each call becomes one row for each entry of ``sizes``, in order. Calls with
-no entries drop out; add ``keep_empty`` to keep them with a null ``size``.
+Each call becomes one row for each entry of ``sizes``. Calls with no entries
+drop out; add ``keep_empty`` to keep them with a null ``size``.
 
 Fields out of a name
 ~~~~~~~~~~~~~~~~~~~~
@@ -579,8 +507,8 @@ Fields out of a name
    | group op { n = count() }
 
 ``parse`` turns a name such as ``open64_17`` into the columns ``op`` (``open``)
-and ``fd`` (``17``); a row that does not match gets nulls. ``regex_replace``
-collapses every run of slashes in ``fname`` into one.
+and ``fd`` (``17``). ``regex_replace`` collapses each run of slashes in
+``fname`` into one.
 
 Metrics as columns
 ~~~~~~~~~~~~~~~~~~
@@ -593,8 +521,7 @@ Metrics as columns
 
 The result has one row for each ``name`` and the columns ``t.POSIX`` and
 ``t.STDIO``. A cell is null when the name has no call of that category.
-Leave out ``in`` to get every value, at most ``DUQL_PIVOT_MAX_COLUMNS``
-(default 1024); no stage may follow such a pivot.
+Without ``in`` you get every value (see the reference for the limit).
 
 Fields to rows
 ~~~~~~~~~~~~~~
@@ -606,8 +533,7 @@ Fields to rows
    | group kind { total = sum(bytes) }
 
 Each call gives one row for ``rbytes`` and one for ``wbytes``; ``kind`` holds
-the field name. The listed fields must have a common type (see the
-reference for the rules).
+the field name. The fields must have a common type.
 
 Find hosts that are down
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -619,8 +545,7 @@ Find hosts that are down
 The event matches when some element of ``hosts`` has ``state`` equal to
 ``"down"``. Use ``all(hosts, .state == "up")`` for the opposite test, and
 ``^.name`` to read a field of the event inside the test. In a leading
-``where`` the test runs on each record and does not skip chunks; after the
-scan it runs on list columns with the same result.
+``where`` the test does not skip chunks.
 
 Relate records to other records
 -------------------------------
@@ -639,7 +564,7 @@ Calls of the runs of one app
 
 The row set ``runs`` runs first. Its ``run`` values whose ``app`` is
 ``laghos`` become ``run in {...}`` on the scan, so chunks without them are
-skipped. ``explain_duql`` shows the side and the added filter.
+skipped.
 
 Files no call touched
 ~~~~~~~~~~~~~~~~~~~~~
@@ -649,8 +574,7 @@ Files no call touched
    where type == "file"
      and path not in (from data | where type == "call" | select path)
 
-A call without a ``path`` does not hide a file: a missing key matches
-nothing.
+A call with no ``path`` hides no file.
 
 Name each event's host
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -663,7 +587,7 @@ Name each event's host
    | group host { n = count() }
 
 Every event stays, once; an event whose ``hid`` has no host gets a null
-``host``. When one key can have several rows, read them all with
+``host``. For a key with several rows, use
 ``lookup hosts on hid into hs | expand hs``.
 
 Share of the whole trace
@@ -685,8 +609,8 @@ Slower than the average of its own kind
      and dur > (from data | where name == ^.name | agg { m = mean(dur) })
 
 ``^.name`` is the event around the sub-query. The sub-query scans once and
-groups by ``name``; every event reads the mean of its own name. The rules
-and limits are in :doc:`../../reference/duql`.
+groups by ``name``; every event reads the mean of its own name. See
+:doc:`../../reference/duql` for the limits.
 
 Two traces as one
 ~~~~~~~~~~~~~~~~~
@@ -703,8 +627,8 @@ Call a plugin function
 ~~~~~~~~~~~~~~~~~~~~~~
 
 A function a loaded plugin registers runs in a ``derive`` or ``select``
-entry. Build the plugin set with :class:`~dftracer.utils.plugins.Plugins` and
-keep it alive while the query runs.
+entry. Keep the :class:`~dftracer.utils.plugins.Plugins` set alive while the
+query runs.
 
 .. code-block:: python
 
@@ -723,9 +647,8 @@ Filter raw JSON events without an index
 ---------------------------------------
 
 Where there is no index, such as a live trace, a socket or a plugin, check one
-JSON line at a time with ``Query::matches``. ``json::Document`` reads a line on
-demand, and ``matches`` applies the same filter text that ``View`` and the CLI
-accept, with the same answer.
+JSON line at a time with ``Query::matches``. It applies the same filter text
+that ``View`` and the CLI accept.
 
 .. code-block:: cpp
 
@@ -749,23 +672,27 @@ Given these three lines::
    {"name":"write","cat":"POSIX","dur":10}
    {"name":"MPI_Send","cat":"MPI","dur":5000}
 
-the loop forwards only the first. Built against the installed headers and
-run with those lines on its input, the program prints::
+the loop forwards only the first.
 
-   {"name":"read","cat":"POSIX","dur":2000}
-
-``matches`` reads the line once, from the parse that ``Document::parse``
-made, and looks up only the fields the filter names. It does not build a tree.
-To read a few fields yourself, call ``find`` and ``as_int`` or ``as_double`` on
-the value, which decodes only what you read. For files on disk, use ``View``,
-the fast path, which reads through the index and never parses a line twice.
+``matches`` looks up only the fields the filter names and builds no tree. To
+read a few fields yourself, call ``find`` and ``as_int`` or ``as_double`` on the
+value. For files on disk, use ``View``, which reads through the index.
 
 
 How it runs
 -----------
 
 A predicate over indexed fields (``cat``, ``name``, ``pid``, ``ts``, ``dur``,
-arrows into row sets) is **pushed down to the index** at scan time, so only matching
-chunks are read. Anything else is evaluated as a **SIMD mask** over the columnar
-batch. Either way you write the predicate once; see
+arrows into row sets) is pushed down to the index, so only matching chunks are
+read. Anything else is a SIMD mask over the columnar batch. You write the
+predicate once; see
 :doc:`../../concepts/indexing-and-pushdown` for the pushdown model.
+
+What's next
+-----------
+
+- :doc:`../../reference/duql` to look up the full syntax and grammar.
+- :doc:`../../reference/duql-for-sql-and-pandas` to find the duql form of a SQL or pandas task.
+- :doc:`../analysis/views` to apply a predicate in a lazy View query.
+- :doc:`indexing` to build the index that makes pushdown skip chunks.
+- :doc:`../plugins/plugin-aggregation` to filter events with compiled duql in a plugin.

@@ -1,12 +1,12 @@
-:description: Lesson 2: turn one aggregation into a complete analysis with a richer query, a derived column, reshaping, a summary number, and an export.
+:description: Turn one aggregation into a complete analysis with a richer query, a derived column, reshaping, a summary number, and an export.
 
 Analysis in depth
 =================
 
-In :doc:`first-analysis` you ran a single aggregation. This lesson turns that
-into a small but complete analysis: a richer query, a derived column you compute
+In :doc:`first-analysis` you ran a single aggregation. This tutorial turns that
+into a complete analysis: a richer query, a derived column you compute
 yourself, a couple of reshaping steps, a summary number, and an export. Type
-each block in order; this lesson assumes you have finished lesson 1.
+each block in order.
 
 Every analysis step is shown in both **Python** and **C++**: pick your tab and
 follow it. The two paths read the same trace and produce the same numbers. Every
@@ -16,7 +16,7 @@ after each command.
 1. Build a richer trace
 -----------------------
 
-This is shared, language-agnostic setup. The lesson-1 trace had a single event
+This is shared, language-agnostic setup. The introductory trace had a single event
 name; here we want several, so grouping and filtering have something to
 separate. Write three event kinds, each with its own duration:
 
@@ -35,9 +35,38 @@ separate. Write three event kinds, each with its own duration:
                f'"ts":{1000 + i},"dur":{DURS[name]},"ph":1,"args":{{}}}}\n'
            )
 
-This is 300 events: 100 each of ``read`` (dur 100), ``write`` (dur 200), and
-``open`` (dur 50). The reader indexes it on first touch, so there is no separate
-index step.
+This produces 300 events. There are 100 events each of ``read`` with duration 100,
+``write`` with duration 200, and ``open`` with duration 50.
+The reader indexes the trace on first touch, so there is no required separate index step.
+
+When pointing at a full application run rather than a single file, ``TraceViewer`` and ``View`` accept a directory of traces (such as ``traces/``) or a list of files.
+A directory is scanned recursively for ``*.gz`` files.
+In C++, open a directory with ``View::from_directory(dstd::Path("traces/")).get().value()``.
+
+To warm the index ahead of queries, index explicitly with ``Indexer``:
+
+.. tab-set::
+
+   .. tab-item:: Python
+
+      .. code-block:: python
+
+         from dftracer.utils.index import Indexer
+
+         with Indexer("app.pfw.gz") as ix:
+             ix.ensure()
+
+   .. tab-item:: C++
+
+      .. code-block:: cpp
+
+         #include <dftracer/utils/trace/index/indexer.h>
+         using namespace dftracer::utils::trace::index;
+
+         Indexer indexer = Indexer::open({"app.pfw.gz"});
+         indexer.build();
+
+See :doc:`../guides/core/indexing` for full indexing details.
 
 2. Aggregate everything
 -----------------------
@@ -118,9 +147,9 @@ by name so the output is stable.
 3. Query with a predicate
 -------------------------
 
-Now narrow to the events that matter. Predicates compose with and/or/not and
-offer string matchers such as ``like`` (SQL wildcards) and ``contains``
-(substring). Keep the events whose name contains the letter ``r`` and whose
+Now narrow to the events that matter. Predicates compose with logical operators
+and offer string matchers. Use ``like`` for SQL wildcards and ``contains``
+for substring matching. Keep the events whose name contains the letter ``r`` and whose
 duration is at least 100 microseconds.
 
 .. tab-set::
@@ -189,7 +218,7 @@ duration is at least 100 microseconds.
       ``fhash -> files.path like "%/scratch/%"`` or
       ``hhash -> hosts.name == "node01"`` in ``TraceViewer.duql``. Those
       need traces that carry the matching metadata, so they are not part of
-      this lesson's path; see the :doc:`../guides/core/duql` guide.
+      this tutorial's path; see the :doc:`../guides/core/duql` guide.
 
    .. tab-item:: C++
 
@@ -555,20 +584,29 @@ columnar ``dataframe::DataFrame``. Result columns may be chunked, so call
 ``df.column(name).materialize()`` and read the buffer with ``data<T>()`` (as
 the tabs above do). No conversion is needed.
 
-What you learned
-----------------
+Serve queries over HTTP
+^^^^^^^^^^^^^^^^^^^^^^^
 
-- Compose query predicates with ``&`` / ``|`` / ``~`` in Python (``&&`` / ``||``
-  / ``!`` in C++) and matchers like ``like`` and ``contains``.
-- Build a derived column: ``df.apply(F...)`` in Python, ``Series`` arithmetic +
-  ``with_column`` in C++.
-- Reshape with ``sort_by`` and reduce a ``Series`` to a scalar.
-- Write the query as duql text or with the Python duql builder, and derive
-  columns inside the query.
-- Convert to pandas / Arrow at the edge in Python, or write the selected
-  events with ``sink``.
-  C++ already holds the native frame.
+Instead of exporting tables locally, you can serve queries over HTTP using ``dftracer_server``:
 
-For the full frame and column reference, see :doc:`../guides/data/dataframe` and
-:doc:`../guides/core/columnar-ops`. Next, :doc:`extending-the-engine` shows how
-to add your own scan when the built-in aggregates are not enough.
+.. code-block:: console
+
+   $ dftracer_server app.pfw.gz
+
+This exposes a REST API and an interactive UI at ``http://127.0.0.1:8080/`` over the same index.
+See :doc:`../guides/serving/http-server` and :doc:`../trace-viewer`.
+
+If something goes wrong along the way
+-------------------------------------
+
+- Empty results, a stale index, or a predicate the index cannot prune: see :doc:`../guides/troubleshooting`.
+- For query performance diagnostics, see :doc:`../guides/runtime/performance`.
+
+What's next
+-----------
+
+- For the full frame and column reference, see :doc:`../guides/data/dataframe`.
+- For SIMD and columnar operations, see :doc:`../guides/data/series`.
+- To pick a different entry point such as a plugin or the C ABI, see :doc:`../guides/index`.
+- To add your own scan when built-in aggregates are not enough, see :doc:`extending-the-engine`.
+- For the architectural design of execution stages, see :doc:`../concepts/architecture`.

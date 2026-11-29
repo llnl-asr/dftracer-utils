@@ -26,15 +26,30 @@ Grouping has no fixed schema.
 The key table in :doc:`aggregation` lists short names only.
 A group key resolves a field the same way that ``filter`` and ``select`` do.
 
-* A bare name that is a top-level field resolves to that field.
-  The top-level fields are ``name``, ``cat``, ``pid``, ``tid``, ``ts``, ``dur``, ``ph``, ``id`` and ``type``.
-  They always win over an ``args`` entry with the same name.
-* Any other bare name resolves to the ``args`` key with that name.
-* ``args.<name>`` and ``arg:<name>`` always reach the ``args`` key.
-* A dotted or bracketed path goes into nested values.
-  ``"args.tags[0]"`` and ``"args.tags.0"`` both index an array.
-* An ``args`` key with dots in its own name, such as ``cqe.raw_ns``, is one flat member.
-  It resolves by that flat name, with or without the ``args.`` prefix.
+The top-level fields are:
+
+- ``name``, ``cat``, ``pid`` and ``tid``
+- ``ts``, ``dur``, ``ph``, ``id`` and ``type``
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Name
+     - Resolves to
+   * - A bare name that is a top-level field
+     - That field.
+       A top-level field always wins over an ``args`` entry with the same name.
+   * - Any other bare name
+     - The ``args`` key with that name.
+   * - ``args.<name>`` and ``arg:<name>``
+     - Always the ``args`` key.
+   * - A dotted or bracketed path
+     - Into nested values.
+       Both ``"args.tags[0]"`` and ``"args.tags.0"`` index an array.
+   * - An ``args`` key with dots in its own name, such as ``cqe.raw_ns``
+     - One flat member.
+       It resolves by that flat name, with or without the ``args.`` prefix.
 
 How rank, host and file names resolve
 -------------------------------------
@@ -67,8 +82,14 @@ A ``DataFrame`` group-by can return a list column instead.
 In Python, use ``col("x").set_union(typed=True)``.
 In C++, use ``agg_set_union(value, out, true)``.
 The list holds the distinct non-null values in their own type, in ascending order.
-The types are ``string``, ``bool``, ``int64``, ``uint64`` and ``float64``.
 So ``10`` comes after ``9``.
+The types are:
+
+- ``string``
+- ``bool``
+- ``int64`` and ``uint64``
+- ``float64``
+
 A group of nulls gives an empty list.
 A string can hold any byte.
 

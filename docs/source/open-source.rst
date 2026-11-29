@@ -4,10 +4,11 @@ Open source
 ===========
 
 dftracer-utils is built on excellent open-source work. The components in
-``include/dftracer/utils/dstd/vendor/`` ship as source in this repository; every
-other one is fetched at configure time (via CPM; see
-``cmake/modules/Dependencies.cmake``, the source of truth for pinned versions)
-and linked into the libraries, CLI binaries, and the Python extension. Each
+``include/dftracer/utils/dstd/vendor/`` ship as source in this repository.
+Every other one is fetched at configure time via CPM.
+``cmake/modules/Dependencies.cmake`` is the source of truth for pinned versions.
+The fetched components are linked into the libraries, CLI binaries, and the
+Python extension. Each
 remains under its own license, reproduced in full in its source tree
 (``.cpmsource/<name>/.../LICENSE`` after a build, in the vendored header
 itself). dftracer-utils itself is under the terms in ``LICENSE``; this page
@@ -66,10 +67,12 @@ prefilters raw lines. Vectorscan is built unless you configure with
 time.
 
 Two of these rows are vendored single headers: moodycamel concurrentqueue and
-unordered_dense. Their full text, unchanged apart from one provenance line, is
-in ``include/dftracer/utils/dstd/vendor/`` as ``concurrentqueue.h`` and
-``unordered_dense.h``, and it installs with the rest of ``include/``, so a plugin built from a source checkout
-and a plugin built against an install prefix see the same headers. The vendored
+unordered_dense. Their full text, unchanged apart from one provenance line, is in
+``include/dftracer/utils/dstd/vendor/`` as ``concurrentqueue.h`` and
+``unordered_dense.h``.
+It installs with the rest of ``include/``.
+So a plugin built from a source checkout and a plugin built against an install
+prefix see the same headers. The vendored
 concurrentqueue carries the thread-exit unsubscribe fix upstream has not taken;
 its first line names the upstream commit.
 

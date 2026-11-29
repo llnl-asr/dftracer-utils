@@ -3,7 +3,7 @@
 Why JIT plugins look the way they do
 ====================================
 
-:doc:`../jit` is the reference for the rules.
+:doc:`../reference/jit` is the reference for the rules.
 This page gives the reasons.
 
 A small subset, checked at decoration

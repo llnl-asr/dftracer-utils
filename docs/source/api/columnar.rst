@@ -4,16 +4,17 @@ Columnar Expression DSL
 ========================
 
 A Polars-style value-expression DSL over the native SIMD ``DataFrame`` engine.
-Build an expression from ``col("dur")`` / ``F.dur`` and ``lit(...)``, combine it
-with ``+ - * /`` and comparisons, then evaluate it against a native
-``DataFrame`` (or a ``pyarrow.Table``, imported at the boundary) to get a
-native :class:`~dftracer.utils.Series`. The expression stays columnar
-throughout; Arrow appears only when the caller asks for it via
-``.to_arrow()`` / ``.to_pandas()``.
+
+1. Build an expression from ``col("dur")`` / ``F.dur`` and ``lit(...)``.
+2. Combine it with ``+ - * /`` and comparisons.
+3. Evaluate it against a native ``DataFrame`` (or a ``pyarrow.Table``, imported at the boundary) to get a native :class:`~dftracer.utils.Series`.
+
+The expression stays columnar throughout.
+Arrow appears only when the caller asks for it via ``.to_arrow()`` / ``.to_pandas()``.
 
 This is the value-expression half of the DSL. The same ``F`` also builds row
 filter predicates (the :doc:`duql` half); one unified :class:`Expr` covers
-both, and the two compose - see :func:`~dftracer.utils.where`.
+both, and the two compose (see :func:`~dftracer.utils.where`).
 
 .. code-block:: python
 
@@ -49,12 +50,15 @@ the same field leaf builds value expressions here and filter predicates in
 .. autoclass:: dftracer.utils.Expr
    :members: apply, to_duql
 
-Arithmetic (``+ - * /``, with scalar broadcast), comparisons (``> >= < <=
-== !=``), and the logical combinators (``& | ~``) are all operator overloads
-on :class:`~dftracer.utils.Expr`; combine expressions the way you would combine
-Python numbers. Numeric primitives (``ilog2``, ``bit_width``, ``popcount``,
-``clz``, ``ctz``, ``mix64``) are available as zero-argument methods on any
-integer-column expression, e.g. ``F.hhash.mix64()``.
+These are operator overloads on :class:`~dftracer.utils.Expr`:
+
+- Arithmetic (``+ - * /``, with scalar broadcast).
+- Comparisons (``> >= < <= == !=``).
+- The logical combinators (``& | ~``).
+
+Combine expressions the way you would combine Python numbers.
+
+Numeric primitives (``ilog2``, ``bit_width``, ``popcount``, ``clz``, ``ctz``, ``mix64``) are available as zero-argument methods on any integer-column expression, e.g. ``F.hhash.mix64()``.
 
 Evaluating
 -----------
@@ -91,7 +95,7 @@ UDF calls
 .. autofunction:: dftracer.utils.call
 
 ``call(name, *args)`` is ``udf[name](*args)``: the expression that calls a
-registered scalar UDF (see :doc:`../plugins`).
+registered scalar UDF (see :doc:`../guides/plugins/plugin-ops-udfs`).
 
 Row filtering
 --------------
@@ -110,7 +114,7 @@ Group-by aggregation
 .. autoclass:: dftracer.utils.Agg
    :members: alias, out
 
-An :class:`Agg` is an aggregate over a column expression - ``F.dur.mean()``,
+An :class:`Agg` is an aggregate over a column expression, such as ``F.dur.mean()``,
 ``(F.a + F.b).sum()``, or the bare row count from ``count()``. The reducer
 methods (``sum min max mean var std skew kurt``) are added to every
 ``Expr``; rename the output column with ``.alias(name)``.
@@ -121,11 +125,12 @@ methods (``sum min max mean var std skew kurt``) are added to every
 .. autoclass:: dftracer.utils.typing.SeriesGroupBy
    :members: agg
 
-A ``GroupBy`` is obtained from a native ``DataFrame``'s ``group_by(key)`` and
-consumed by ``.agg(*specs)``, where each spec is an ``Agg`` or a legacy
-``"op:column"`` string; value expressions across all the aggregates compile
-in one CSE'd, pruned pass. See :doc:`../guides/analysis/aggregation` and
-:doc:`../guides/core/columnar-ops` for group-by usage alongside
+A ``GroupBy`` is obtained from a native ``DataFrame``'s ``group_by(key)``.
+It is consumed by ``.agg(*specs)``, where each spec is an ``Agg`` or a legacy
+``"op:column"`` string.
+Value expressions across all the aggregates compile in one CSE'd, pruned pass.
+See :doc:`../guides/analysis/aggregation` and
+:doc:`../guides/data/series` for group-by usage alongside
 :class:`~dftracer.utils.trace.TraceViewer`.
 
 See also
@@ -133,7 +138,7 @@ See also
 
 - :doc:`dataframe`, :doc:`series` for the frame/column types these
   expressions evaluate against.
-- :doc:`../guides/core/columnar-ops` for a task-oriented walkthrough (derived
+- :doc:`../guides/data/series` for a task-oriented walkthrough (derived
   columns, group-by, reshaping).
-- :doc:`../columnar-engine` for the engine internals (type inference, CSE,
+- :doc:`../concepts/columnar-engine` for the engine internals (type inference, CSE,
   fused chunked/parallel evaluation).

@@ -9,7 +9,7 @@ against the stable ABI, built to a cached ``.so``, and loaded through
 A body is a deliberately small subset: conditions, locals, ``raise`` and ``try``,
 files and JSON values, then state updates. Anything outside it raises
 :class:`JitError` at decoration time, with the line and column, never a silent
-miscompile. The guide is ``docs/source/jit.rst``.
+miscompile. The guide is ``docs/source/guides/plugins/jit-plugins.rst``.
 
 Scan state is a :func:`map` descriptor or, with the merge inferred from the update
 code, an annotated plain field (``counts: Dict[int, int] = defaultdict(int)``,

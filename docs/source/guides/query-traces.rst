@@ -3,7 +3,8 @@
 Query traces
 ============
 
-Open traces, filter them with duql, keep an index fresh and run many reads over one scan.
+Open traces, filter them with duql, keep an index fresh and run many reads over
+one scan.
 
 .. grid:: 1 1 2 2
    :gutter: 3
@@ -14,17 +15,17 @@ Open traces, filter them with duql, keep an index fresh and run many reads over 
 
       Write filters and pipelines in duql from Python, C++ or text.
 
-   .. grid-item-card:: Build and use an index
-      :link: core/indexing
-      :link-type: doc
-
-      Build the .dftindex once so later queries skip decompression.
-
    .. grid-item-card:: Query with the View engine
       :link: analysis/views
       :link-type: doc
 
       Filter, aggregate, export or fold in one lazy pass.
+
+   .. grid-item-card:: Build and use an index
+      :link: core/indexing
+      :link-type: doc
+
+      Build the .dftindex once so later queries skip decompression.
 
    .. grid-item-card:: Many reads, one scan
       :link: analysis/sessions
@@ -32,24 +33,12 @@ Open traces, filter them with duql, keep an index fresh and run many reads over 
 
       Share one scan across several branches with a session.
 
-   .. grid-item-card:: Diagnose a slow query
-      :link: analysis/diagnosing-slow-queries
-      :link-type: doc
-
-      Find where the time goes and pick the knob that fixes it.
-
-   .. grid-item-card:: Explore in the web UI
-      :link: ../trace-viewer
-      :link-type: doc
-
-      Browse traces in the viewer that dftracer_server serves.
+A query that is slow: see :doc:`runtime/performance`.
 
 .. toctree::
    :hidden:
 
    core/duql
-   core/indexing
    analysis/views
+   core/indexing
    analysis/sessions
-   analysis/diagnosing-slow-queries
-   ../trace-viewer

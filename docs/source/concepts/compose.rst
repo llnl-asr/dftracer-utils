@@ -4,9 +4,9 @@ The compose model
 ==================
 
 What this explains: how async work is authored and combined in
-``dftracer_utils_coro`` - the stage concepts and the ``|`` adaptors in
-``coro/stage.h`` - and why they replaced the ``Op<F>`` wrapper with its
-``&&`` / ``||`` operators and, before that, the ``Utility`` base-class pattern.
+``dftracer_utils_coro`` (the stage concepts and the ``|`` adaptors in
+``coro/stage.h``).
+It also explains why they replaced the ``Op<F>`` wrapper with its ``&&`` / ``||`` operators and, before that, the ``Utility`` base-class pattern.
 
 The contract: a stage is a type with a ``run``
 ------------------------------------------------
@@ -117,13 +117,17 @@ No base-class hook injects it.
 Why this replaced ``Utility``
 -------------------------------
 
-The codebase previously organized domain logic as ``Utility<Input, Output, Tags...>`` subclasses: a base class with a ``process(const Input&)`` coroutine method, opt-in cross-cutting behavior via marker tags (``Parallelizable``, ``Cacheable``, ``Monitored``, ``Retryable``), and a behavior-chain wrapper (``UtilityExecutor``) that interpreted the tags at each call site.
+The codebase previously organized domain logic as ``Utility<Input, Output, Tags...>`` subclasses.
+It had a base class with a ``process(const Input&)`` coroutine method.
+It had opt-in cross-cutting behavior via marker tags (``Parallelizable``, ``Cacheable``, ``Monitored``, ``Retryable``).
+It also had a behavior-chain wrapper (``UtilityExecutor``) that interpreted the tags at each call site.
 That machinery has been deleted from the codebase.
 
 The reason it was removed:
 
 - **The tag/behavior chain was indirection with no matching payoff.**
-  Every cross-cutting concern (retry, caching, monitoring) had to be threaded through a shared executor that inspected tags at runtime, when the same concern is just another adaptor a caller wraps around the stage it modifies.
+  Every cross-cutting concern (retry, caching, monitoring) had to be threaded through a shared executor that inspected tags at runtime.
+  The same concern is just another adaptor a caller wraps around the stage it modifies.
 
 The ``Op<F>`` wrapper that followed it composed bare callables and used ``&&`` and ``||`` to run two ops at once or to race them.
 It is gone too.
@@ -133,7 +137,7 @@ A stage has all three, and the operators that hid a ``when_all`` or a ``when_any
 Static submission
 ------------------
 
-Because there is no virtual dispatch, a stage run (composed or not) can be submitted to the :doc:`Runtime <async-runtime>` directly - ``rt.submit(stage.run(x))`` - or awaited inline inside another coroutine.
+Because there is no virtual dispatch, a stage run (composed or not) can be submitted to the :doc:`Runtime <async-runtime>` directly (``rt.submit(stage.run(x))``) or awaited inline inside another coroutine.
 
 See also
 --------

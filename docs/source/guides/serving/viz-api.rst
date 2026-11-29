@@ -12,13 +12,15 @@ Query the visualization API
    ``dftracer_server`` is already running; see :doc:`http-server` for how to
    start it, the shared ``/api/*`` data routes, and the access token.
 
-Every route below returns one JSON response. Most take ``begin``/``end`` as a
-required microsecond time window (a request missing either one gets a
-``400 Bad Request``). ``breaks``, ``proctree``, ``columns``, ``layers`` and
-``untimed`` take none. Pass ``0``/``999999999`` to mean "the whole trace" in
-practice. ``summary`` is the level-of-detail knob: ``1`` is full detail, and
-higher values apply a coarser duration floor so a zoomed-out view returns
-fewer, larger events instead of every sub-pixel one.
+Every route below returns one JSON response.
+
+- Most take ``begin`` and ``end`` as a required microsecond time window.
+  A request missing either one gets a ``400 Bad Request``.
+- ``breaks``, ``proctree``, ``columns``, ``layers`` and ``untimed`` take none.
+- Pass ``0`` and ``999999999`` to mean "the whole trace" in practice.
+- ``summary`` is the level-of-detail knob.
+  ``1`` is full detail.
+  Higher values apply a coarser duration floor, so a zoomed-out view returns fewer, larger events instead of every sub-pixel one.
 
 Fetch events for a timeline
 ----------------------------
@@ -108,7 +110,7 @@ Other visualization routes
      - The set of groupable columns present in the trace (for populating a
        "group by" dropdown). No params.
    * - ``/api/viz/stats``
-     - Per-name (or per-``group``) aggregation over ``[begin, end]`` - count,
+     - Per-name (or per-``group``) aggregation over ``[begin, end]``: count,
        total/avg/min/max duration, and wall-time coverage. Extra: ``group``
        (``name`` default, or ``cat``/``pid``/``fhash``/``file``), plus the
        same ``duql``/``lanes``/``filters``/``file``/``pid``/``tid`` filters
@@ -125,13 +127,14 @@ Other visualization routes
      - The whole-trace operation-name to category map, plus declared vs.
        I/O-touched file counts. No params.
    * - ``/api/viz/untimed``
-     - Records written without a clock (``ts`` 0, such as CUDA activity), which
-       the timeline cannot place. Longest first, paged. Extra: ``duql``,
-       ``file``, ``offset`` (default ``0``) and ``limit`` (default ``1000``,
-       at most ``10000``). No time window. Each uncached page streams the
-       sorted matches and keeps only its own rows, so memory is bounded by
-       ``limit``; the page is then held in the result cache. The response carries
-       ``events``, ``count`` (every match), ``offset`` and ``limit``.
+     - Records written without a clock (``ts`` 0, such as CUDA activity), which the timeline cannot place.
+       Longest first, paged.
+       No time window.
+
+       - Extra: ``duql``, ``file``, ``offset`` (default ``0``) and ``limit`` (default ``1000``, at most ``10000``).
+       - Each uncached page streams the sorted matches and keeps only its own rows, so memory is bounded by ``limit``.
+         The page is then held in the result cache.
+       - The response carries ``events``, ``count`` (every match), ``offset`` and ``limit``.
 
 A couple of worked requests
 -----------------------------
@@ -215,8 +218,9 @@ Both sit in one scope per trace folder. Several folders under one
 another folder's caches.
 
 When a trace file in the folder changes, or a file is added or removed, the
-server finds the folder stale at startup and drops that folder's scope: the
-summary and every stored response are computed again on the next request.
+server finds the folder stale at startup.
+It drops that folder's scope.
+The summary and every stored response are computed again on the next request.
 
 A response is held in memory first and written to the store after the request
 returns, so no request waits for the store. The store copy becomes readable by
@@ -230,8 +234,8 @@ responses and starts again.
 See also
 --------
 
-- :doc:`http-server` - starting the server, the shared ``/api/*`` data
+- :doc:`http-server`: starting the server, the shared ``/api/*`` data
   routes, and request cancellation.
-- :doc:`../core/duql` - the predicate language accepted by ``duql``,
+- :doc:`../core/duql`: the predicate language accepted by ``duql``,
   and what ``lanes``/``filters`` compile into.
-- :doc:`../../trace-viewer` - the bundled web UI built on these routes.
+- :doc:`../../trace-viewer`: the bundled web UI built on these routes.

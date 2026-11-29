@@ -24,85 +24,96 @@ static variant (``src/CMakeLists.txt``), aggregated behind
   with ``-DDFTRACER_UTILS_ENABLE_MPI=ON`` and loaded at run time, so it is the
   only library that links MPI.
   A communicator is built from four providers behind small interfaces:
-  bootstrap (rank discovery and timers), messaging (ordered point to point),
-  collectives (the native ones of a backend, or linear ones over messaging)
-  and bulk (expose, pull and push, built on messaging when the backend has no
-  bulk of its own). The rules above them are the same for every backend:
-  every call is an ``Op``, a group aborts on a failed collective, a
-  continuation is posted to the executor and never runs on a progress thread,
-  and a call ends exactly once. ``Communicator::start`` takes ``local``,
-  ``mpi`` or ``auto``, so the tools have one code path: a run with no launcher
-  is a group of one rank. :doc:`../guides/runtime/communicator` shows the calls.
-  The MPI backend runs the collectives of a group on the nonblocking
-  collectives of MPI, each group on a communicator of its own: a barrier, a
-  reduction whose result is the same bit for bit as the fold in rank order
-  (an integer ``Sum``, ``Min`` or ``Max``, or any built-in operation when the
-  call allows any order), a broadcast, a gather and an all-gather, and an
-  all-to-all. Other reductions gather the contributions and fold them in rank
-  order. An MPI request cannot be cancelled, so a call that ends early (an
-  abort, a deadline or a cancel) fails at once with the error of its group
-  while the request stays with the context. If a context stops while a native
-  request is still pending after a short wait, because a peer never matched
-  the call, it prints one line on stderr and ends the job with ``MPI_Abort``
-  with a non-zero status instead of ``MPI_Finalize``, so the job never hangs.
-  A call moves its data in rounds of at most 1 GiB, so the size of a call has
-  no limit of the int count of MPI. The communicator of a group is made on a
-  thread of its own, and freed when the group is released.
-  The ``_object`` calls of a group (``all_gather_object``, ``gather_object``,
-  ``broadcast_object`` and ``all_to_all_object``) decide per pair of ranks
-  whether a value crosses a codec. A rank in the process of the sender gets the
-  sender's object itself, shared and read-only, with no codec call. A value is
-  serialized once, and only when a rank in another process reads it, and each
-  receiving process deserializes it once and shares that copy among its ranks.
-  A rank also exposes memory to its peers, which is the bulk capability
-  (``Group::expose``, ``pull``, ``push`` and ``unexpose``). ``expose`` gives a
-  small descriptor, ``BufferRef``, that the owner sends to a peer by any other
-  call; it holds the owner, an id, a 64-bit size, an access mode (read only,
-  write only or read write) and a memory kind, of which only host memory works
-  now. A peer copies the exposure into its own buffer with ``pull`` and writes
-  into it with ``push``; a buffer too short for the range is an error
-  (``ChannelError::TooBig``), never a silent cut, and the call gives the byte
-  count. The owner keeps the memory valid until the ``Op`` of ``unexpose`` has
-  completed, which happens when no transfer on it is left. In one process a
-  transfer is a copy in ranges. Between processes a range of at most 64 KiB
-  moves in one message, and a larger one is driven by its receiver: it asks for
-  one range at a time, and the bytes in flight toward it from one peer never
-  pass a credit that is a share of the memory budget of its process, so a
-  transfer of any size streams and is never refused for its size. A cancel, a
-  deadline or a stopped token ends one transfer and leaves the group alone; an
-  abort of the group or of the owner's process ends it with the error of the
-  group.
-  A deadline that passes on a collective ends the group with an error that
-  names the call, its sequence number, how long it waited, the ranks that
-  arrived and the ranks that did not, and the error of a channel or bulk call
-  names the group, the world rank and the age.
-  ``Communicator::pending()`` lists the calls of the collective sequence that
-  have not ended, each with its group, kind, sequence number, rank and age (a
-  call with a deadline or a trace is timed from its own start, and any other
-  from the start of its slot, so that a call reads no clock), and
-  ``Communicator::stats()`` gives, for each group and kind of call, how many
-  calls started, ended well, failed and were cancelled, and the bytes they sent
-  and received. A collective call is counted under the group mutex that it takes anyway, so
-  it adds no atomic read-modify-write, and a call is counted before any waiter
-  sees it end. A group that no handle names any more is counted in the row of
-  group 0. When ``DFTRACER_UTILS_COMM_TRACE`` names a directory, each rank
-  also writes one DFTracer event file there, ``comm-<rank>-<pid>-<n>.pfw`` (``n`` numbers the communicators of the
-  process), with one
-  complete event for each call that ended (``cat`` is ``comm``, ``name`` is the
-  kind of call, ``args`` hold the group, the sequence number, the bytes and the
-  status); the tools that read ``.pfw`` files read it, and when the variable is
-  unset a call pays one branch for it. A trace that cannot be made or written logs
-  one warning that names the path.
-  For tests and chaos runs, ``FaultMessaging`` wraps any messaging provider and,
-  by seeded rule, delays, reorders, drops or kills what passes through it. A
-  delay runs on the timers of the process and never sleeps a provider thread.
-  A reorder holds messages and releases them in a seeded order across streams
-  only, so each stream stays in order. A lost message is lost: the deadline of
-  the call that waited for it names the rank that never arrived. A killed rank
-  fails its sends and receives, and the groups that hold it abort with one error
-  that names it, so every pending collective, channel and bulk call ends with
-  that error on every rank. The same seed gives the same decisions for the same
-  messages, and the limit of a drop rule counts the messages of one stream.
+
+  - bootstrap (rank discovery and timers)
+  - messaging (ordered point to point)
+  - collectives (the native ones of a backend, or linear ones over messaging)
+  - bulk (expose, pull and push, built on messaging when the backend has no bulk of its own)
+
+  The rules above them are the same for every backend.
+  Every call is an ``Op``.
+  A group aborts on a failed collective.
+  A continuation is posted to the executor and never runs on a progress thread.
+  A call ends exactly once.
+  ``Communicator::start`` takes ``local``, ``mpi`` or ``auto``, so the tools have one code path.
+  A run with no launcher is a group of one rank.
+  :doc:`../guides/runtime/communicator` shows the calls.
+
+  The MPI backend runs the collectives of a group on the nonblocking collectives of MPI, each group on a communicator of its own.
+  These are a barrier, a broadcast, a gather, an all-gather, an all-to-all, and a reduction.
+  The reduction gives the same result bit for bit as the fold in rank order.
+  It does so for an integer ``Sum``, ``Min`` or ``Max``, or any built-in operation when the call allows any order.
+  Other reductions gather the contributions and fold them in rank order.
+
+  An MPI request cannot be cancelled.
+  So a call that ends early (an abort, a deadline or a cancel) fails at once with the error of its group, while the request stays with the context.
+
+  Suppose a context stops while a native request is still pending after a short wait, because a peer never matched the call.
+  Then it prints one line on stderr and ends the job with ``MPI_Abort`` with a non-zero status instead of ``MPI_Finalize``.
+  So the job never hangs.
+  A call moves its data in rounds of at most 1 GiB, so the size of a call has no limit of the int count of MPI.
+  The communicator of a group is made on a thread of its own, and freed when the group is released.
+
+  The ``_object`` calls of a group decide per pair of ranks whether a value crosses a codec.
+  These calls are ``all_gather_object``, ``gather_object``, ``broadcast_object`` and ``all_to_all_object``.
+  A rank in the process of the sender gets the sender's object itself, shared and read-only, with no codec call.
+  A value is serialized once, and only when a rank in another process reads it.
+  Each receiving process deserializes it once and shares that copy among its ranks.
+
+  A rank also exposes memory to its peers, which is the bulk capability (``Group::expose``, ``pull``, ``push`` and ``unexpose``).
+
+  - ``expose`` gives a small descriptor, ``BufferRef``, that the owner sends to a peer by any other call.
+    It holds the owner, an id, a 64-bit size, an access mode (read only, write only or read write) and a memory kind.
+    Only host memory works now.
+  - A peer copies the exposure into its own buffer with ``pull`` and writes into it with ``push``.
+    A buffer too short for the range is an error (``ChannelError::TooBig``), never a silent cut.
+    The call gives the byte count.
+
+  The owner keeps the memory valid until the ``Op`` of ``unexpose`` has completed, which happens when no transfer on it is left.
+
+  In one process a transfer is a copy in ranges.
+  Between processes a range of at most 64 KiB moves in one message.
+  A larger range is driven by its receiver, which asks for one range at a time.
+  The bytes in flight toward it from one peer never pass a credit that is a share of the memory budget of its process.
+  So a transfer of any size streams and is never refused for its size.
+  A cancel, a deadline or a stopped token ends one transfer and leaves the group alone.
+  An abort of the group or of the owner's process ends it with the error of the group.
+
+  A deadline that passes on a collective ends the group with an error.
+  The error names the call, its sequence number, how long it waited, the ranks that arrived and the ranks that did not.
+  The error of a channel or bulk call names the group, the world rank and the age.
+  ``Communicator::pending()`` lists the calls of the collective sequence that have not ended.
+  Each entry has its group, kind, sequence number, rank and age.
+  A call with a deadline or a trace is timed from its own start, and any other from the start of its slot, so that a call reads no clock.
+
+  ``Communicator::stats()`` gives, for each group and kind of call, how many calls started, ended well, failed and were cancelled.
+  It also gives the bytes they sent and received.
+  A collective call is counted under the group mutex that it takes anyway, so it adds no atomic read-modify-write.
+  A call is counted before any waiter sees it end.
+  A group that no handle names any more is counted in the row of group 0.
+
+  When ``DFTRACER_UTILS_COMM_TRACE`` names a directory, each rank also writes one DFTracer event file there.
+
+  - The file is ``comm-<rank>-<pid>-<n>.pfw`` (``n`` numbers the communicators of the process).
+  - It has one complete event for each call that ended.
+  - ``cat`` is ``comm`` and ``name`` is the kind of call.
+    ``args`` hold the group, the sequence number, the bytes and the status.
+  - The tools that read ``.pfw`` files read it.
+  - When the variable is unset a call pays one branch for it.
+  - A trace that cannot be made or written logs one warning that names the path.
+
+  For tests and chaos runs, ``FaultMessaging`` wraps any messaging provider.
+  By seeded rule, it delays, reorders, drops or kills what passes through it.
+  A delay runs on the timers of the process and never sleeps a provider thread.
+  A reorder holds messages and releases them in a seeded order across streams only, so each stream stays in order.
+
+  A lost message is lost.
+  The deadline of the call that waited for it names the rank that never arrived.
+  A killed rank fails its sends and receives.
+  The groups that hold it abort with one error that names it, so every pending collective, channel and bulk call ends with that error on every rank.
+  The same seed gives the same decisions for the same messages.
+  The limit of a drop rule counts the messages of one stream.
+
 - ``dftracer_utils_store`` is the key-value store engine: data files, the
   writer and its committer, and the snapshot that reads them. It links only
   the runtime and knows nothing about traces.
@@ -111,13 +122,14 @@ static variant (``src/CMakeLists.txt``), aggregated behind
   runtime and the JSON library and knows nothing about traces.
 - ``dftracer_utils_json`` is the simdjson-backed JSON layer: parsing and
   the JSON value type.
-- ``dftracer_utils_yaml`` is the YAML layer: a reader with a line index for
-  block YAML and a flow parser that keeps a flat tape of 12-byte entries and
-  no tree, reports errors without exceptions, refuses anchors, aliases, tags,
-  complex keys, directives and null keys, and reads a text too large for
-  memory in chunks (``Records``), and a block-style writer. It parses and writes
-  buffers and does no I/O. It links only memory, dstd and common, and the trace
-  and domains libraries link it.
+- ``dftracer_utils_yaml`` is the YAML layer.
+  It has a reader with a line index for block YAML, and a flow parser that keeps a flat tape of 12-byte entries and no tree.
+  It reports errors without exceptions.
+  It refuses anchors, aliases, tags, complex keys, directives and null keys.
+  It reads a text too large for memory in chunks (``Records``).
+  It also has a block-style writer.
+  It parses and writes buffers and does no I/O.
+  It links only memory, dstd and common, and the trace and domains libraries link it.
 - ``dftracer_utils_duql`` is the duql filter language: the predicate IR, the string
   codec, and the evaluator.
 - ``dftracer_utils_dataframe`` is the columnar SIMD engine: ``Series`` /
@@ -140,12 +152,11 @@ sits in ``domains/analysis/comparator/`` and in the namespace
 ``dftracer::utils::domains::analysis::comparator``. The CTest check
 ``library_folders`` fails when a source sits outside the folder of its library.
 
-The dependency runs one way, down this list. Nothing in ``runtime`` knows what
-a DFTracer event looks like; nothing in ``trace`` or ``domains`` reimplements scheduling,
-I/O, JSON parsing, or the columnar kernels. This split is why the coroutine
-runtime can be reasoned about (and tested) on its own, and why domain code
-never has to touch a raw file descriptor or worry about which io backend is
-active.
+The dependency runs one way, down this list.
+Nothing in ``runtime`` knows what a DFTracer event looks like.
+Nothing in ``trace`` or ``domains`` reimplements scheduling, I/O, JSON parsing, or the columnar kernels.
+This split is why the coroutine runtime can be reasoned about (and tested) on its own.
+It is also why domain code never has to touch a raw file descriptor or worry about which io backend is active.
 
 .. mermaid::
 
@@ -182,16 +193,21 @@ active.
        Util --> Trace
        Util --> Yaml
 
-The domain logic itself is grouped by what it does rather than by a shared
-base class: readers and the fused scan under ``trace/``, the index under
-``trace/index/`` (in layers: ``store`` for index storage, ``gzip`` for
-checkpoints, ``extensions`` for blooms, dimension stats and stored row sets,
-``schemas/dft`` for the dftracer-specific statistics and aggregation,
-then ``build``, ``plan`` for pruning and ``cache`` for rollups; a CTest check
-keeps each layer from including a higher one), comparison under
-``domains/analysis/comparator``, the columnar engine under
-``dataframe/``, the duql filter language under ``duql/``, and the plugin C ABI under
-``plugins/`` in ``include/`` and the plugin host under ``plugins/host/``. See :doc:`fused-scan`, :doc:`indexing-and-pushdown`, and
+The domain logic itself is grouped by what it does rather than by a shared base class:
+
+- Readers and the fused scan are under ``trace/``.
+- The index is under ``trace/index/``, in layers.
+  ``store`` is for index storage and ``gzip`` for checkpoints.
+  ``extensions`` is for blooms, dimension stats and stored row sets.
+  ``schemas/dft`` is for the dftracer-specific statistics and aggregation.
+  Then come ``build``, ``plan`` for pruning and ``cache`` for rollups.
+  A CTest check keeps each layer from including a higher one.
+- Comparison is under ``domains/analysis/comparator``.
+- The columnar engine is under ``dataframe/``.
+- The duql filter language is under ``duql/``.
+- The plugin C ABI is under ``plugins/`` in ``include/``, and the plugin host is under ``plugins/host/``.
+
+See :doc:`fused-scan`, :doc:`indexing-and-pushdown`, and
 :doc:`dataframe-model` for each of those in turn.
 
 From trace file to result
@@ -211,10 +227,11 @@ regardless of which entry point started it (a CLI binary, the Python
        DF --> Out["Arrow / pandas / CLI / plugin"]
 
 1. **Index.** ``dftracer_index`` (or an equivalent library call) builds a
-   per-file index in a ``.dftindex`` store: bloom filters over field
-   values (hashed by type, so ``42`` and ``42.0`` are one value), min/max
-   statistics per chunk, and checkpoints that mark where a compressed member
-   starts. See :doc:`indexing-and-pushdown`.
+   per-file index in a ``.dftindex`` store.
+   The index holds bloom filters over field values (hashed by type, so ``42`` and ``42.0`` are one value).
+   It holds min/max statistics per chunk.
+   It also holds checkpoints that mark where a compressed member starts.
+   See :doc:`indexing-and-pushdown`.
 2. **Prune.** Given a query, the chunk pruner consults the index to decide
    which chunks of which files can possibly match, before any decompression
    happens. A query that touches a narrow slice of a large trace set never
@@ -224,9 +241,8 @@ regardless of which entry point started it (a CLI binary, the Python
    comparison, or a loaded plugin) rides that single traversal instead of
    re-reading the trace per analytic. See :doc:`fused-scan`.
 4. **DataFrame.** The scan folds its output into the native columnar engine
-   (``dataframe::DataFrame``), which is what CLI tools print, what the HTTP
-   server serves, and what crosses zero-copy into Arrow, pandas, or NumPy at
-   the Python boundary. See :doc:`dataframe-model`.
+   (``dataframe::DataFrame``).
+   CLI tools print it, the HTTP server serves it, and it crosses zero-copy into Arrow, pandas, or NumPy at the Python boundary. See :doc:`dataframe-model`.
 
 Where C++, C, and Python sit
 ------------------------------
@@ -238,7 +254,7 @@ alongside it:
   function pointers. A plugin links nothing from the internal C++ library, so
   it stays compatible across releases; it sees interned string ids and
   Arrow-shaped batches, not internal C++ types. See the
-  :doc:`../plugins` guide.
+  :doc:`../c_api/plugins` guide.
 - The **Python extension** (``dftracer_utils_ext``) is a single CPython
   extension, raw C-API, that exposes the runtime, the DataFrame engine, the
   indexer, and ``TraceViewer``. Data crosses the boundary through the Arrow C

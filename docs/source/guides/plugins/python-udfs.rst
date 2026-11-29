@@ -23,29 +23,38 @@ Compiled form
 and registers it as a native UDF. It runs on the engine's workers and never
 takes the GIL.
 
-The body is a per-row subset in the style of ``@jit.each_event`` (see :ref:`jit-conditions`), with ``//``, ``%`` and ``**``: arithmetic
-(``+ - * / // % **``), comparisons (``a < x <= b``), ``and``, ``or``, ``not``,
-``a if c else b``, ``abs``, ``min``, ``max``, ``float``, ``int``, ``bool``, the
-``math`` functions that C has (``sqrt``, ``exp``, ``log``, ``sin``, ``floor`` and
-the rest), local variables, and ``if``, ``elif``, ``else`` and ``return``. A
-module level ``int``, ``float`` or ``bool`` is read as a constant when the
+The body is a per-row subset in the style of ``@jit.each_event`` (see :ref:`jit-conditions`), with ``//``, ``%`` and ``**``.
+It allows these parts:
+
+- Arithmetic (``+ - * / // % **``) and comparisons (``a < x <= b``).
+- ``and``, ``or``, ``not`` and ``a if c else b``.
+- ``abs``, ``min``, ``max``, ``float``, ``int`` and ``bool``.
+- The ``math`` functions that C has, such as ``sqrt``, ``exp``, ``log``, ``sin`` and ``floor``.
+- Local variables, and ``if``, ``elif``, ``else`` and ``return``.
+
+A module level ``int``, ``float`` or ``bool`` is read as a constant when the
 function is decorated.
 
-- A ``float`` argument takes any numeric column and an ``int`` argument any
-  integer column, widened per row. A ``Uint64`` column (the trace columns
-  ``pid``, ``tid``, ``ts`` and ``dur``) binds to an ``int`` argument too; each
-  batch is range checked once before the loop, and a value above ``2**63 - 1``
-  fails the call with the argument number, the row and the value. A ``bool``
-  argument takes a ``Bool`` column.
-  Another type is an error when the call is bound.
+- Argument binding:
+
+  - A ``float`` argument takes any numeric column and an ``int`` argument any integer column, widened per row.
+  - A ``Uint64`` column binds to an ``int`` argument too.
+    The trace columns ``pid``, ``tid``, ``ts`` and ``dur`` are ``Uint64`` columns.
+  - Each batch is range checked once before the loop.
+    A value above ``2**63 - 1`` fails the call with the argument number, the row and the value.
+  - A ``bool`` argument takes a ``Bool`` column.
+  - Another type is an error when the call is bound.
+
 - Nulls: a row with a null argument gives a null result, and the loop skips it.
 - A condition, and an operand of ``and``, ``or`` and ``not``, must be a ``bool``;
   compare explicitly (``x != 0``).
-- ``int`` wraps at 64 bits. ``/`` and ``**`` give a ``float``, and an
-  ``int ** int`` needs a non-negative literal exponent. ``/``, ``//`` and ``%``
-  by zero, on ints or floats, and an ``int()`` of a non-finite ``float``, fail the
-  call, as Python raises ``ZeroDivisionError`` and ``OverflowError``. A float
-  ``//`` and ``%`` use CPython's algorithm, so ``1.0 // 0.1`` is ``9.0``.
+- Integer and float arithmetic:
+
+  - ``int`` wraps at 64 bits.
+  - ``/`` and ``**`` give a ``float``, and an ``int ** int`` needs a non-negative literal exponent.
+  - ``/``, ``//`` and ``%`` by zero, on ints or floats, and an ``int()`` of a non-finite ``float``, fail the call, as Python raises ``ZeroDivisionError`` and ``OverflowError``.
+  - A float ``//`` and ``%`` use CPython's algorithm, so ``1.0 // 0.1`` is ``9.0``.
+
 - The ``math`` functions are the C ones: ``math.log(0)`` is ``-inf`` and
   ``math.sqrt(-1)`` is ``nan``, not an error.
 - ``volatile=True`` says the result can differ for the same arguments.
@@ -84,8 +93,9 @@ of the batch length.
 The GIL is held while the function runs. Every per-batch call runs on one
 dedicated lane thread, started with the first such UDF and stopped when the last
 is gone or at interpreter exit. A worker queues its batch and waits without the
-GIL, and the engine releases the GIL while it waits for its workers, so the
-workers never wait on the GIL themselves and another Python thread keeps
+GIL.
+The engine releases the GIL while it waits for its workers.
+So the workers never wait on the GIL themselves and another Python thread keeps
 running. Numpy releases the GIL in its own loops. Batches run one after another
 on the lane. A build of Python without the GIL could run several lane threads;
 the queue and the hand-off of a batch already allow it, and the lane is the one
@@ -123,5 +133,5 @@ After ``close`` the name is gone and ``score(...)`` raises ``RuntimeError``, but
 an expression or plan that was built before keeps the UDF and still runs. A scope
 is process wide, not per thread, and scopes nest.
 
-See also :doc:`../../jit` for the per-row subset, and :doc:`../../plugins` for a
+See also :doc:`jit-plugins` for the per-row subset, and :doc:`plugin-ops-udfs` for a
 UDF written in C or C++ that a plugin registers.

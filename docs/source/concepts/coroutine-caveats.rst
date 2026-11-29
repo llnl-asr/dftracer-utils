@@ -18,19 +18,21 @@ Why some of this code looks unusual
 -----------------------------------
 
 Read the coroutine-adjacent code and you will find patterns that look like they
-are asking to be "cleaned up": heavy locals wrapped in ``std::make_unique`` for
-no obvious reason, lambda bodies extracted into free ``static`` functions that
-are called once, ``shared_ptr`` arguments ``.reset()`` halfway through a
-function, raw pointers threaded into child coroutines, and version-guarded
-shapes that keep coroutine frames small on older compilers.
+are asking to be "cleaned up":
 
-None of that is carelessness, and it is not the house style leaking. **Each of
-those shapes is a deliberate mitigation for a coroutine lifetime rule or a known
-compiler bug.** Simplifying them back to the "obvious" version reintroduces a
-crash that is intermittent, compiler-specific, and painful to bisect - a
-segfault that moves when you add a local, or a double-free that only appears at
-``-O2`` on one GCC version. So before you flatten one of these patterns, check
-whether it is load-bearing; the sections below are the map.
+- Heavy locals wrapped in ``std::make_unique`` for no obvious reason.
+- Lambda bodies extracted into free ``static`` functions that are called once.
+- ``shared_ptr`` arguments ``.reset()`` halfway through a function.
+- Raw pointers threaded into child coroutines.
+- Version-guarded shapes that keep coroutine frames small on older compilers.
+
+None of that is carelessness, and it is not the house style leaking.
+**Each of those shapes is a deliberate mitigation.**
+It guards against a coroutine lifetime rule or a known compiler bug.
+Simplifying them back to the "obvious" version reintroduces a crash that is intermittent, compiler-specific, and painful to bisect.
+Examples are a segfault that moves when you add a local, or a double-free that only appears at ``-O2`` on one GCC version.
+So before you flatten one of these patterns, check whether it is load-bearing.
+The sections below are the map.
 
 The rest of this page is the reasoning behind those patterns.
 
@@ -39,7 +41,7 @@ Dangling references
 
 When a coroutine suspends, its stack frame is gone. A reference parameter or a
 reference-semantic type (``string_view``, ``span``) that points at caller-owned
-memory dangles after the first suspension point - and the first suspension point
+memory dangles after the first suspension point. The first suspension point
 is ``initial_suspend``, which runs *before* the body. With lazy coroutines
 (``suspend_always`` at ``initial_suspend``), a reference parameter is never safe
 unless the caller provably outlives the coroutine.
@@ -63,7 +65,7 @@ lives in the coroutine frame:
    }
 
 For read-only data shared across parallel children, use a **structural lifetime
-guarantee** - the parent's frame outlives the children, so a raw pointer is
+guarantee**. The parent's frame outlives the children, so a raw pointer is
 sound:
 
 .. code-block:: cpp
@@ -109,18 +111,19 @@ coroutine:
 GCC frame corruption
 --------------------
 
-GCC's coroutine frontend (versions 12-13 especially) has miscalculated the frame
-layout for locals, causing silent memory corruption: a segfault in
-``std::_Hash_bytes`` reading an ``unordered_map`` key, a crash in
-``shared_ptr::_M_release`` during coroutine destruction, a bug that appears or
-vanishes when you add or remove a single local. It can also show as
-``SIGILL`` (illegal instruction): for ``if (co_await try_collect_bootstrap(...))``
-GCC 12.1 on x86_64 compiled a path into a trap (``ud2``), so the first
-``dftracer_view`` aggregate of a file died, while GCC 12.3 on aarch64 ran the
-same code. Naming the awaited result first (``const bool served = co_await
-...; if (served)``) removed the trap. The codebase hit these bugs in
-``scope.spawn`` and bootstrap paths, which is the origin of several of the
-patterns above.
+GCC's coroutine frontend (versions 12-13 especially) has miscalculated the frame layout for locals, causing silent memory corruption.
+Examples:
+
+- A segfault in ``std::_Hash_bytes`` reading an ``unordered_map`` key.
+- A crash in ``shared_ptr::_M_release`` during coroutine destruction.
+- A bug that appears or vanishes when you add or remove a single local.
+- A ``SIGILL`` (illegal instruction).
+
+For ``if (co_await try_collect_bootstrap(...))``, GCC 12.1 on x86_64 compiled a path into a trap (``ud2``).
+So the first ``dftracer_view`` aggregate of a file died, while GCC 12.3 on aarch64 ran the same code.
+Naming the awaited result first (``const bool served = co_await
+...; if (served)``) removed the trap.
+The codebase hit these bugs in ``scope.spawn`` and bootstrap paths, which is the origin of several of the patterns above.
 
 What triggers it: non-trivial types (containers with destructors) on the frame,
 many locals alive across ``co_await``, lambda coroutines with many captures, and
@@ -193,19 +196,22 @@ Symmetric transfer and the stack
 Returning a coroutine handle from ``await_suspend`` (symmetric transfer) keeps
 the stack flat only when the compiler makes the resume a tail call. GCC does
 that only with sibling-call optimization, which ``-O0``, ``-Og`` and ``-O1``
-leave off (GCC 11 to 15, bug 100897). Without it, each awaited task that ends
-at once adds stack frames, and a loop of such awaits overflows the 8 MiB
-thread stack: a spilling join in a GCC Debug build did that after about
-50,000 frames.
+leave off (GCC 11 to 15, bug 100897).
+Without it, each awaited task that ends at once adds stack frames.
+A loop of such awaits overflows the 8 MiB thread stack.
+A spilling join in a GCC Debug build did that after about 50,000 frames.
 
-So ``CoroTask``, ``AsyncGenerator::next()`` and ``YieldCheckAwaitable`` do not
-return a handle to continue. The awaiter resumes the child on its own stack
-and returns ``bool``. The child's final suspend (or ``co_yield``) and the
-awaiter both exchange the promise's ``handoff_`` flag, and the second to arrive
-continues the awaiter: the awaiter, by not suspending, when the child ended at
-once, or the child, by resuming the awaiter, when it suspended first. Do not
-change these back to ``return handle``. ``tests/coro/test_async_generator.cpp``
-awaits a million tasks that end at once to catch it.
+So ``CoroTask``, ``AsyncGenerator::next()`` and ``YieldCheckAwaitable`` do not return a handle to continue.
+The awaiter resumes the child on its own stack and returns ``bool``.
+
+The final suspend of the child (or its ``co_yield``) and the awaiter both exchange the promise's ``handoff_`` flag.
+The second to arrive continues the awaiter:
+
+- When the child ended at once, the awaiter continues by not suspending.
+- When the child suspended first, the child continues by resuming the awaiter.
+
+Do not change these back to ``return handle``.
+``tests/coro/test_async_generator.cpp`` awaits a million tasks that end at once to catch it.
 
 Thread safety
 -------------
@@ -264,15 +270,15 @@ Practical rules for this codebase
 #. Pass coroutine parameters **by value** (move large objects in); never by
    reference to caller-owned memory.
 #. Use **named functions**, not lambda coroutines, for anything non-trivial.
-#. Keep frames small - few non-trivial locals alive across ``co_await``.
-#. Name an awaited result before you test it, and build arguments of an
-   awaited call as named locals, not inside the ``co_await``: GCC 12 destroys
-   such temporaries twice and has trapped on an awaited call in a condition.
+#. Keep frames small, with few non-trivial locals alive across ``co_await``.
+#. Name an awaited result before you test it.
+   Build arguments of an awaited call as named locals, not inside the ``co_await``.
+   GCC 12 destroys such temporaries twice and has trapped on an awaited call in a condition.
 #. **Heap-allocate** large containers that must live on a frame.
 #. For read-only data shared across parallel coroutines, rely on **structural
    lifetime** (parent outlives children) with raw pointers.
 #. Do not hold locks across suspension points; keep the mutex outside the frame.
-#. Test on more than one compiler - GCC and Clang have different bug profiles.
+#. Test on more than one compiler. GCC and Clang have different bug profiles.
 #. Keep the clang-tidy coroutine checks on
    (``cppcoreguidelines-avoid-capturing-lambda-coroutines``,
    ``-avoid-reference-coroutine-parameters``, ``-no-suspend-with-lock``).

@@ -261,12 +261,22 @@ The call that waits for it ends by its deadline, and the error names the missing
 Run the same code under MPI
 ---------------------------
 
-``Communicator::start(BackendKind)`` starts one rank for this process.
-``BackendKind::Local`` is one local rank.
-``Mpi`` loads ``libdftracer_utils_comm_mpi`` at run time and gives one rank for each MPI process.
-``Auto`` picks ``Mpi`` under an MPI or PMIx launcher and ``Local`` otherwise.
-If a launcher started the process and the library is missing, ``Auto`` fails.
-It does not run copies that cannot talk to each other.
+``Communicator::start(BackendKind)`` starts one rank for this process:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - ``BackendKind``
+     - Result
+   * - ``Local``
+     - One local rank.
+   * - ``Mpi``
+     - Loads ``libdftracer_utils_comm_mpi`` at run time and gives one rank for each MPI process.
+   * - ``Auto``
+     - Picks ``Mpi`` under an MPI or PMIx launcher and ``Local`` otherwise.
+       If a launcher started the process and the library is missing, ``Auto`` fails.
+       It does not run copies that cannot talk to each other.
 
 .. literalinclude:: ../../../../examples/comm/comm_rank_report.cpp
    :language: cpp
@@ -285,7 +295,7 @@ The tools take ``--comm local|mpi|auto``.
 Use ``DFTRACER_UTILS_COMM_PATH`` to name the one directory that holds the MPI library.
 The library must come from the same build as the comm library.
 Build it with ``-DDFTRACER_UTILS_ENABLE_MPI=ON``.
-:doc:`../scale/mpi` shows how to build and launch.
+:doc:`../scale/distributed-aggregation` shows how to build and launch.
 
 .. code-block:: bash
 
@@ -302,6 +312,6 @@ See also
 --------
 
 - :doc:`../../concepts/architecture` for how comm is built: the provider seams, the backends and the rules above them.
-- :doc:`../scale/mpi` to build and launch under MPI.
+- :doc:`../scale/distributed-aggregation` to build and launch under MPI.
 - :doc:`../../environment` for ``DFTRACER_UTILS_COMM``, ``DFTRACER_UTILS_COMM_PATH``, ``DFTRACER_UTILS_COMM_TRACE`` and ``DFTRACER_UTILS_COMM_MPI_CHUNK_BYTES``.
 - :doc:`../plugins/inter-plugin-comms` to share data between plugins in one scan.

@@ -22,7 +22,7 @@ build from other sources.
 
 For the full operation catalog (project, filter, reshape, join, windowed
 aggregation) with C++/Python tabs, see :doc:`../guides/data/dataframe` and
-:doc:`../guides/core/columnar-ops`. This page is the generated reference.
+:doc:`../guides/data/series`. This page is the generated reference.
 
 Type relationships
 ------------------

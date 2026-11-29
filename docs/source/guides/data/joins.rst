@@ -29,9 +29,10 @@ attaching a small reference table to a large stream:
 - ``nest`` adds one list column, named by ``suffix``, holding every matching
   right row as a struct of all its columns, empty when none.
 
-Both compare keys by value rather than exactly: integers equal floats of the
-same value (``1 == 1.0``), strings compare by their bytes and never equal a
-number (``"1" != 1``), and the key pair need not share a type.
+Both compare keys by value rather than exactly.
+Integers equal floats of the same value (``1 == 1.0``).
+Strings compare by their bytes and never equal a number (``"1" != 1``).
+The key pair need not share a type.
 
 Join two DataFrames
 -------------------
@@ -90,14 +91,21 @@ Join two DataFrames
 Null keys
 ---------
 
-A null key never matches another null key: that is the SQL rule, and it is the
-default for every kind and for the lazy join. pandas matches them, so a pandas
-``merge`` over keys with nulls gives more rows than this join does. Pass
-``nulls_equal`` to match them: a null key cell then matches another null key
-cell (in the same key column, so ``(x, null)`` matches ``(x, null)`` and never
-``(x, 1)``) and never matches a value. It applies to the inner, left, right,
-outer, semi and anti kinds, eager and lazy, and to a join that spills to disk;
-it is refused for cross, lookup and nest. Every null row on one side matches
+A null key never matches another null key.
+That is the SQL rule, and it is the
+default for every kind and for the lazy join.
+Pandas matches them, so a pandas
+``merge`` over keys with nulls gives more rows than this join does.
+
+Pass ``nulls_equal`` to match them.
+A null key cell then matches another null key
+cell in the same key column, so ``(x, null)`` matches ``(x, null)`` and never
+``(x, 1)``.
+A null key cell never matches a value.
+It applies to the inner, left, right, outer, semi and anti kinds, eager and lazy.
+It also applies to a join that spills to disk.
+It is refused for cross, lookup and nest.
+Every null row on one side matches
 every null row on the other, so a frame with many null keys on both sides
 returns their product.
 
@@ -124,9 +132,10 @@ returns their product.
          dftu_dataframe* like_pandas =
              dftu_dataframe_join(left, right, on, on, 1, DFTU_JOIN_INNER, NULL, 1);
 
-A join that matches nulls is run by the host: it is not offered to a source's
-join pushdown, and the build keys do not narrow the left scan (they leave out
-their nulls, which a left null key must still reach).
+A join that matches nulls is run by the host.
+It is not offered to a source's join pushdown.
+The build keys do not narrow the left scan, because they leave out
+their nulls, which a left null key must still reach.
 
 Join on row labels (pandas)
 ---------------------------
@@ -134,33 +143,59 @@ Join on row labels (pandas)
 A ``DataFrame.join`` with no ``on``, ``left_on`` or ``right_on`` is the pandas join on the row index.
 It matches the row labels of both frames, all levels of a MultiIndex.
 A frame with no index uses its row positions.
-``how`` is ``"left"`` by default, and can be ``"right"``, ``"inner"``, ``"outer"`` or ``"full"`` (the same as ``"outer"``).
 A keyless ``how="cross"`` is still the cross join.
+
+``how`` is ``"left"`` by default.
+It can also be:
+
+- ``"right"``
+- ``"inner"``
+- ``"outer"``
+- ``"full"`` (the same as ``"outer"``)
+
 The result keeps the joined index.
 Its names are the left frame's, and the right frame's for ``how="right"``.
 When one frame has several levels and the level names differ, the levels are matched by name, not by position.
 Names that no level shares raise ``ValueError``.
-The result levels are the left frame's levels, then the right frame's levels that are not shared (the right frame's first for ``how="right"``).
-A frame with one level against a frame with several walks the several-level frame in its own order and drops the unmatched rows of the one-level frame, as pandas does.
-Equal labels expand many-to-many: a label that repeats on both sides gives every pair of rows.
+The result levels are the left frame's levels, then the right frame's levels that are not shared.
+For ``how="right"`` the right frame's levels come first.
+
+A frame with one level against a frame with several walks the several-level frame in its own order.
+It drops the unmatched rows of the one-level frame, as pandas does.
+Equal labels expand many-to-many, so a label that repeats on both sides gives every pair of rows.
 Equal labels of different number types match by value, and the index takes the common type.
 ``how="outer"`` sorts the rows by label, even when the labels are equal.
 The left frame's columns come first, then the right frame's.
 
 A column name on both sides needs ``suffixes``.
-``suffixes=(left, right)`` is added to the names that both frames have.
-The default is ``("", "")``, so a repeated name raises ``ValueError``, as in pandas.
-A side that is ``None`` or empty keeps its names.
-At least one side must have a suffix when a name repeats.
-A name that only one frame has never gets a suffix.
-``suffixes`` is only for a join on row labels, and ``suffix`` is only for a keyed join.
-Passing the wrong one raises ``TypeError``.
-A keyed join keeps its defaults: ``how="inner"`` and ``suffix="_right"``.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Case
+     - Rule
+   * - ``suffixes=(left, right)``
+     - Added to the names that both frames have.
+   * - Default ``("", "")``
+     - A repeated name raises ``ValueError``, as in pandas.
+   * - A side that is ``None`` or empty
+     - Keeps its names.
+   * - A repeated name
+     - At least one side must have a suffix.
+   * - A name that only one frame has
+     - Never gets a suffix.
+   * - The wrong keyword
+     - ``suffixes`` is only for a join on row labels, and ``suffix`` is only for a keyed join.
+       Passing the wrong one raises ``TypeError``.
+   * - A keyed join
+     - Keeps its defaults, ``how="inner"`` and ``suffix="_right"``.
 
 ``merge`` takes ``left_index`` and ``right_index`` for the same job.
 With both set, it is the join on row labels, with the ``merge`` suffixes (``("_x", "_y")`` by default).
 With one set, the row labels of that frame are matched against the key columns of the other frame.
 Use ``left_index=True, right_on=...`` or ``left_on=..., right_index=True``.
+
 The result takes the index of the frame that gives the key columns.
 A row with no match in that frame has a null label.
 When the frame whose index is the key has several levels, such a row gets the last label of the frame that gives the key columns instead, as pandas does.
@@ -180,22 +215,29 @@ It has no row labels to join on.
 Join lazily
 -----------
 
-``LazyFrame::join`` takes another ``LazyFrame`` as the right side. When the plan
-runs, the right plan is collected in full (the hash build side, bounded by the
-right row count) and the left plan streams through it morsel by morsel: inner,
-left, semi, anti, cross, lookup and nest hold no left state, and right / outer
-add one match bit per right row. When both plans read the same trace files, one
-pass over the files feeds both sides. The join is an optimizer barrier: no filter or projection
+``LazyFrame::join`` takes another ``LazyFrame`` as the right side.
+When the plan runs, the right plan is collected in full.
+This is the hash build side, bounded by the right row count.
+The left plan streams through it morsel by morsel.
+Inner, left, semi, anti, cross, lookup and nest hold no left state.
+Right and outer add one match bit per right row.
+When both plans read the same trace files, one
+pass over the files feeds both sides.
+The join is an optimizer barrier, so no filter or projection
 moves across it.
 
 Once the build side is in hand, an inner, right or semi join narrows the
-left scan to the keys it will keep: the set of build keys (or their range,
-for a large numeric key) goes up the left chain as a ``Cursor::narrow``
-offer, through the streaming ops between (filter, select, with_column,
+left scan to the keys it will keep.
+The set of build keys (or their range, for a large numeric key) goes up the left chain as a ``Cursor::narrow``
+offer.
+It passes through the streaming ops between (filter, select, with_column,
 rename, sort, drop_nulls, with_row_index, a plugin node that forwards it)
-to the source. A trace scan turns it into an index prune of the chunks not
-yet read; any source may ignore it. The offer is advisory: the join still
-probes every row the source yields, so honouring it only changes how much
+to the source.
+A trace scan turns it into an index prune of the chunks not
+yet read.
+Any source may ignore it.
+The offer is advisory.
+The join still probes every row the source yields, so honouring it only changes how much
 is read, never the result.
 
 .. tab-set::
@@ -227,7 +269,7 @@ Join two aggregated trace queries
 ---------------------------------
 
 When both sides are trace queries with the same ``group_by``/``agg``, join their
-aggregated results directly - each side runs its own pruned scan, then the two
+aggregated results directly. Each side runs its own pruned scan, then the two
 result frames equi-join on the shared group key.
 
 .. tab-set::
@@ -278,10 +320,10 @@ For a ready-made baseline-vs-variant delta on top of this join, see
 Temporal and interval joins (Python)
 -------------------------------------
 
-For time-based matching that an equi-join cannot express - "attach the latest
-known state as of this event" or "which interval does this point fall in" -
-``DataFrame`` carries two more native joins, ``asof`` and ``interval``. Both take
-another ``DataFrame`` and return a ``DataFrame`` (no pyarrow), referencing
+An equi-join cannot express some time-based matches.
+Examples are "attach the latest known state as of this event" and "which interval does this point fall in".
+For these, ``DataFrame`` carries two more native joins, ``asof`` and ``interval``.
+Both take another ``DataFrame`` and return a ``DataFrame`` (no pyarrow), referencing
 columns by name:
 
 .. code-block:: python
@@ -294,13 +336,15 @@ columns by name:
    spans = events.interval(phases, point="ts", lo="start", hi="end", by="pid")
 
 ``asof`` matches each left row to the nearest right row by the time column
-``on`` (``direction`` ``backward`` / ``forward`` / ``nearest``; ``tolerance``,
-an int or float in the units of ``on``, bounds the allowed distance); unmatched
-left rows get null right values.
+``on``.
+``direction`` is ``backward``, ``forward`` or ``nearest``.
+``tolerance``, an int or float in the units of ``on``, bounds the allowed distance.
+Unmatched left rows get null right values.
+
 ``interval`` matches each left row's ``point`` to every right row whose closed
-span ``[lo, hi]`` contains it, one output row per match, and ``outer=True`` also
-emits an unmatched left row once with null right values. Neither is the same op
-as the equi-join above.
+span ``[lo, hi]`` contains it, one output row per match.
+``outer=True`` also emits an unmatched left row once with null right values.
+Neither is the same op as the equi-join above.
 
 See also
 --------

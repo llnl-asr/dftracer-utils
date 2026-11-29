@@ -406,9 +406,9 @@ def test_the_polars_aliases_give_what_polars_gives():
 
 
 def test_the_docs_page_lists_every_alias():
-    page = (_ROOT / "docs" / "source" / "guides" / "data" / "pandas-polars.rst").read_text(
+    page = (_ROOT / "docs" / "source" / "reference" / "pandas-polars-names.rst").read_text(
         encoding="utf-8"
     )
     for row in ROWS:
-        assert f"``{row.alias}``" in page, f"{row.cls}.{row.alias} is not in pandas-polars.rst"
-        assert f"``{row.target}``" in page, f"{row.cls}.{row.target} is not in pandas-polars.rst"
+        assert f"``{row.alias}``" in page, f"{row.cls}.{row.alias} is not in pandas-polars-names"
+        assert f"``{row.target}``" in page, f"{row.cls}.{row.target} is not in pandas-polars-names"

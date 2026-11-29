@@ -25,11 +25,11 @@ _API_DOCS = Path(__file__).resolve().parents[2] / "docs" / "source"
 # Public names with no autodoc entry in docs/source, and where they are
 # described instead.
 _NOT_IN_API_REFERENCE = {
-    "F": "field builder, in guides/analysis and columnar-engine.rst",
-    "Udf": "user-defined functions, in plugins.rst and guides/plugins/python-udfs.rst",
-    "Udaf": "user-defined functions, in plugins.rst and guides/plugins/python-udfs.rst",
-    "udf": "user-defined functions, in plugins.rst and guides/plugins/python-udfs.rst",
-    "udaf": "user-defined functions, in plugins.rst and guides/plugins/python-udfs.rst",
+    "F": "field builder, in guides/analysis and concepts/columnar-engine.rst",
+    "Udf": "user-defined functions, in guides/plugins/plugin-ops-udfs.rst and guides/plugins/python-udfs.rst",
+    "Udaf": "user-defined functions, in guides/plugins/plugin-ops-udfs.rst and guides/plugins/python-udfs.rst",
+    "udf": "user-defined functions, in guides/plugins/plugin-ops-udfs.rst and guides/plugins/python-udfs.rst",
+    "udaf": "user-defined functions, in guides/plugins/plugin-ops-udfs.rst and guides/plugins/python-udfs.rst",
 }
 
 # The same for the other public modules, by module.
@@ -50,7 +50,7 @@ _NOT_IN_API_REFERENCE_BY_MODULE: dict = {
         "DaskFrame": "in guides/scale/distributed-frame.rst",
     },
     "dftracer.utils.duql": {
-        "Named": "the aliased column of the builder, in plugins.rst",
+        "Named": "the aliased column of the builder, in guides/plugins",
         "SortKey": _NO_ENTRY,
         "case_": "in api/duql.rst",
         "load_path": "in api/duql.rst",
@@ -65,7 +65,7 @@ _NOT_IN_API_REFERENCE_BY_MODULE: dict = {
     "dftracer.utils.jit.ops": {"names": _NO_ENTRY, "info": _NO_ENTRY},
     "dftracer.utils.typing": {
         "LazyGroupBy": "returned by LazyFrame.group_by, in guides/data/pandas-polars.rst",
-        "Named": "the aliased expression, in plugins.rst",
+        "Named": "the aliased expression, in guides/plugins",
         "Value": "the scalar type a literal takes (a type alias)",
     },
     "dftracer.utils.schemas": {
@@ -75,9 +75,11 @@ _NOT_IN_API_REFERENCE_BY_MODULE: dict = {
         "merge": "pandas-named function, in guides/data/pandas-polars.rst",
         "read_parquet": "in guides/analysis/export.rst",
     },
-    "dftracer.utils.plugin_cli": {"main": "the dftracer_plugin command, in plugins.rst"},
+    "dftracer.utils.plugin_cli": {
+        "main": "the dftracer_plugin command, in guides/plugins/write-and-test-a-plugin.rst"
+    },
     "dftracer.utils.plugins": {
-        "unnest": "in guides/dataframes.rst",
+        "unnest": "in guides/data/dataframe.rst",
         "JSONValue": "type alias of a plugin config value (a JSON value tree)",
     },
     "dftracer.utils.polars": {
@@ -102,18 +104,37 @@ for _name in ("Snapshot", "SourceStat", "StoreAware"):
 # A module whose names are described in prose, not autodoc: the pages under
 # docs/source that name each of them as a literal (``name`` or ``prefix.name``).
 # The jit vocabulary (monoids, scalar types, channels) compiles a body and never
-# runs, so autodoc has nothing to show; docs/source/jit.rst describes the
+# runs, so autodoc has nothing to show; docs/source/reference/jit.rst describes the
 # decorators and its tables the prims, and each other name carries a docstring.
 _DOCUMENTED_BY_DOCSTRING = frozenset({"dftracer.utils.jit"})
 
 _DESCRIBED_IN: dict = {
-    "dftracer.utils.jit": ("jit.rst",),
-    "dftracer.utils.jit.ops": ("jit.rst",),
+    "dftracer.utils.jit": ("guides/plugins/jit-plugins.rst", "reference/jit.rst"),
+    "dftracer.utils.jit.ops": ("guides/plugins/jit-plugins.rst", "reference/jit.rst"),
     "dftracer.utils.store": ("guides/runtime/key-value-store.rst",),
     "dftracer.utils.duql": ("guides/core/duql.rst", "api/duql.rst"),
-    "dftracer.utils.pandas": ("guides/data/pandas-polars.rst",),
-    "dftracer.utils.polars": ("guides/data/pandas-polars.rst",),
-    "dftracer.utils.plugins": ("plugins.rst",),
+    "dftracer.utils.pandas": (
+        "guides/data/pandas-polars.rst",
+        "guides/data/pandas-index.rst",
+        "reference/pandas-polars-names.rst",
+    ),
+    "dftracer.utils.polars": (
+        "guides/data/pandas-polars.rst",
+        "guides/data/pandas-index.rst",
+        "reference/pandas-polars-names.rst",
+    ),
+    "dftracer.utils.plugins": (
+        "guides/plugins/plugin-basics.rst",
+        "guides/plugins/plugin-results.rst",
+        "guides/plugins/plugin-aggregation.rst",
+        "guides/plugins/plugin-async-io.rst",
+        "guides/plugins/plugin-ops-udfs.rst",
+        "guides/plugins/plugin-sources-nodes.rst",
+        "guides/plugins/plugin-index-extensions.rst",
+        "guides/plugins/plugin-file-formats.rst",
+        "guides/plugins/inter-plugin-comms.rst",
+        "guides/plugins/write-and-test-a-plugin.rst",
+    ),
     "dftracer.utils.dask": (
         "guides/scale/distributed-index.rst",
         "guides/scale/distributed-frame.rst",

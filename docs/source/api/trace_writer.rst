@@ -23,12 +23,31 @@ indexer read it in parallel. ``compress=False`` writes a plain ``.pfw`` file.
 Records
 -------
 
-``ph`` is written as its integer: 1 for an event, 2 for a counter, 3 for an
-aggregated row and 4 for metadata (with ``ts`` 0). ``args`` is a dict whose
-values are ``None``, ``bool``, ``int``, ``float``, ``str``, or a list or dict of
-those. A NaN is written as the string ``"NaN"``, and the infinities as
-``"Infinity"`` and ``"-Infinity"``, because JSON has no number for them; any
-other float is written in the shortest form that reads back to the same bits.
+``ph`` is written as its integer:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - ``ph``
+     - Record
+   * - 1
+     - Event
+   * - 2
+     - Counter
+   * - 3
+     - Aggregated row
+   * - 4
+     - Metadata (with ``ts`` 0)
+
+``args`` is a dict whose values are ``None``, ``bool``, ``int``, ``float``, ``str``, or a list or dict of those.
+
+Floats:
+
+- A NaN is written as the string ``"NaN"``.
+- The infinities are written as ``"Infinity"`` and ``"-Infinity"``.
+  JSON has no number for them.
+- Any other float is written in the shortest form that reads back to the same bits.
 
 ``write_raw`` appends whole lines as they are, for a caller that formats its
 own records; the data must end with a newline.

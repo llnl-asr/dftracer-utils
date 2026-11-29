@@ -7,10 +7,10 @@ Bound memory usage
    :class: goal
 
    Keep a scan or aggregation inside a memory ceiling instead of letting the
-   group map grow until the process is killed. Two tools do this: a builder setting
-   on the view that caps and spills intermediate memory, and a free advisory that
-   tells you whether a required footprint fits and how many nodes to spread it
-   across.
+   group map grow until the process is killed.
+   Two tools do this.
+   One is a builder setting on the view that caps and spills intermediate memory.
+   The other is a free advisory that tells you whether a required footprint fits and how many nodes to spread it across.
 
 Cap and spill a view
 --------------------
@@ -20,16 +20,18 @@ namespace ``dftracer::utils::trace::views``) sets one ceiling that bounds two
 things during a run, both intermediate memory, never the returned result:
 
 - **Scan decode.** The bytes decompressed concurrently across worker slices are
-  always held under the ceiling, so a large trace cannot OOM the box. This bound
-  is always on: with no explicit budget it defaults to a RAM fraction (about one
-  third of detected memory: the cgroup limit, ``/proc/meminfo``, or the free
-  and inactive pages on macOS; 1 GB where none can be read), and a single unit larger than the
-  whole ceiling still runs once the scan is otherwise idle rather than
-  deadlocking. A scan that cannot make progress fails loudly instead of hanging.
+  always held under the ceiling, so a large trace cannot OOM the box.
+  This bound is always on.
+  With no explicit budget it defaults to a RAM fraction.
+  That is about one third of detected memory.
+  Detected memory is the cgroup limit, ``/proc/meminfo``, or the free and inactive pages on macOS.
+  It is 1 GB where none can be read.
+  A single unit larger than the whole ceiling still runs once the scan is otherwise idle rather than deadlocking.
+  A scan that cannot make progress fails loudly instead of hanging.
 - **Group-map spill.** Set an explicit non-zero ``bytes`` and each worker's
-  aggregation group map spills to sorted temporary runs past that size. ``0``
-  (the default) keeps the group map purely in memory - no spilling - while the
-  scan-decode bound above still applies.
+  aggregation group map spills to sorted temporary runs past that size.
+  The default ``0`` keeps the group map purely in memory without spilling,
+  while the scan-decode bound above still applies.
 
 ``auto_spill()`` is the convenience form: it caps at roughly one third of
 available memory, enabling group-map spill at that size. Both are chainable and
@@ -104,6 +106,181 @@ Set the variable on a fast local disk. On an HPC node ``/tmp`` is often a
 tmpfs held in RAM, so spilling there only moves the data from one part of
 memory to another and gives no relief.
 
+Which ops stream under a budget
+-------------------------------
+
+These rules cover a ``LazyFrame`` plan that runs under ``memory_budget``.
+
+Window functions stream under a budget.
+A chunk of the sorted input may end inside a partition, so a partition larger than the budget is fine for these:
+
+- Running sum, product, min, max and forward fill.
+- ``row_number``, ``rank``, ``dense_rank``, ``lag``, ``lead``, ``delta`` and ``rate``.
+- Row frames and range frames of min, max, count, integer sum, quantile, distinct count and arg min and max.
+- Float sums and means of row frames.
+- ``sessionize``.
+
+``ntile``, ``percent_rank``, ``cume_dist`` and frames over a whole partition (count, min, max, integer sum) are answered from per-partition figures.
+The sort collects these figures while it reads its input.
+
+That covers these functions of a group-by, with or without partition columns:
+
+- ``cumsum``, ``cummax``, ``cummin``, ``cumcount`` and ``cumprod``.
+- ``shift``, ``diff``, ``ffill`` and ``bfill``.
+- ``rolling_*`` and ``rank``.
+- ``head``, ``tail`` and ``nth``.
+
+The simple cumulative functions are one native step.
+They are ``cumsum``, ``cummax``, ``cummin``, ``cumprod``, ``cumcount``, ``shift``, ``diff`` and ``ffill`` over numeric columns.
+The step is a hash pass in input order when their groups fit the budget.
+Otherwise it is a spilled sort by group and back by row.
+
+These frames stream too, from state carried across the cut:
+
+- Frames from the partition start: count, integer sum, min and max over a row or range frame, and float sums, means, variance and standard deviation over a row frame.
+- Variance and standard deviation frames.
+- Float sums and means over a range frame.
+- Collect frames.
+- ``first_value``, ``nth_value`` and ``last_value``.
+
+``last_value`` and the shift a variance centers on depend on the sorted order of the whole partition.
+A window with more partitions than the figures table holds (an eighth of the budget) has no table.
+For these, the sorted stream is written once to a spool (a quarter of the budget in memory, the rest on disk).
+The figures of each partition are collected in sorted order.
+The window then reads the spool and the figures back in step.
+``nth_value`` holds back the ``n - 1`` rows before the row it reads, so a large ``n`` needs that many rows.
+
+A frame that ends at the partition end starts each partition from its figures.
+The figures hold every row entered in the window's order.
+The frame drops the rows behind it one by one, and keeps at most the rows it reaches back.
+This covers count, sum and mean over a row frame or a range frame.
+It also covers min, max, variance and standard deviation over a row frame.
+The sum, mean, variance and standard deviation over a whole partition come from the figures too.
+A variance reads the spool a second time, because the Welford steps start from the shift the first pass ends with.
+
+A min or max to the end needs the best of the rows still ahead.
+A variance needs to know whether the rows left are all equal.
+So the sorted spool is also read backwards once.
+A column per function is written in the morsels of the rows and read back with them.
+The chunk keeps those values for the rows the frame reaches back.
+
+A range frame to the end gives the rows whose order value is missing (null or NaN, which sort last) one frame of their own.
+The float sum or mean of that frame depends on the order the kernel adds and subtracts in.
+So the second pass over the spool replays it once per partition.
+A min or max of a text column from the partition start to the row or a few rows after it carries its best value across the cut.
+Range and row frames, and running functions, may share a window as long as each stays within the limits below.
+
+Four limits remain.
+A window with any other function holds one whole partition in memory.
+So a single partition larger than the budget needs that much memory, and with no partition columns that is the whole input.
+These cases hold a whole partition:
+
+- A quantile, distinct count, arg min, arg max or collect frame from the partition start or to the partition end.
+  Their state or result grows with the partition.
+- A min, max, variance, standard deviation or order statistic over a range frame that ends at the partition end.
+- A float sum, mean or variance over a range frame from the partition start.
+  Rows with a null order value would drop the whole prefix, in float order.
+- Running functions that are mixed with ranks, ``lag``, ``lead``, ``delta``, ``rate`` or a frame the kernel answers from the rows around the cut.
+  The same holds for running functions that read one column twice (a running sum and a running min of the same column).
+  They are continued from one seed row that holds a single value per column.
+
+``nth_value`` holds back ``n - 1`` rows.
+A range frame needs one numeric order column.
+In a range frame that does not end at the partition end, the rows whose order value is missing sort last.
+They are held until their partition ends.
+``compare_agg`` over plans whose column types are only known after they run reads the types off the first morsel.
+So an empty side gets no ``delta_`` or ``pct_`` columns.
+
+An op that makes more rows than it reads hands them on in morsels that fit a quarter of the budget.
+These ops are:
+
+- ``join``: a left morsel that matches many right rows, and the unmatched right rows of a right or outer join.
+- ``explode``, ``unpivot`` and ``to_dummies``.
+- The results of ``take``, ``group_by_dynamic`` and a ``group_by`` with aggregates that name their own columns.
+
+One input row whose list or matches alone are larger than that share still comes out whole.
+``unpivot`` lists each slice of its input by value column, so the order of its rows follows the morsels.
+With a budget the slices are smaller.
+So the rows of one value column come out in input order but interleaved with the other columns differently.
+A cross join keeps a right side that fits a quarter of the budget in memory and spools a larger one.
+It joins the spooled side chunk by chunk against each slice of the left.
+So the rows of one left slice come out by right chunk, not by left row.
+
+A join whose right side passes the budget is split on the key into partitions on disk.
+A partition that one key fills cannot be split.
+So its right side is read in blocks that fit the budget, and the whole left partition is probed against each block:
+
+- A left or outer join emits a left row that no block matched once, at the end.
+- A semi join emits a matched left row once.
+- An anti join emits the rows that no block matched.
+
+A lookup join reads such a partition in blocks too.
+It keeps, per key, only its first right row and whether the rows of the key differ.
+Then it probes the left partition once.
+It gives the error the in-memory join gives.
+That per-key state (a row and the key text for each distinct key of the partition) is held in memory.
+
+A nest join packs the keys of such a partition into groups that fit a block.
+It joins one group per pass over the right side.
+A left row leaves with its list in the pass of its key.
+A left row with no match leaves at the end with an empty list.
+The list of a row holds its key's right rows in right order, as in memory.
+So one key whose rows pass the budget still makes one list that passes it.
+Each probe takes as many left rows as the output share allows from what the last probes made.
+
+``asof`` and ``interval`` stream under a budget.
+Both plans are sorted by (``by`` keys, time) with the spilling sort and merged.
+So the join holds only what the merge is on:
+
+- For ``asof``, the right rows around the current left time (the first and last row of the latest run of equal times).
+- For ``interval``, the ranges that are open at the current point.
+  They are copied out of their morsels, so a long range does not keep a whole morsel.
+
+The rows come out ordered by (``by``, time) with ties in input order, the order of the eager ops.
+They come out in morsels of a quarter of the budget.
+The pairs of one point that lies in more ranges than fit that share are cut into several morsels.
+A plan with no budget runs under the automatic one.
+When a plan's columns are only known after it runs (a ``pivot``, a ``to_dummies``), both plans are collected and the eager op runs.
+A range that is open at a point is held in memory whatever the budget.
+So ``interval`` over ranges that all contain one point needs that many rows.
+
+Some ops do not follow the budget.
+The registry frame ops (``gap_fill``, and a window with no budget) take their input as one frame.
+So the whole input and the whole result are in memory at once.
+
+A frame op that has a native lazy op of the same name runs as that op, so it follows the budget.
+Such ops are ``unique``, ``sort_by``, ``group_by``, ``join``, ``topk`` and the like.
+So do ``filter`` by a mask column (``filter_mask``), ``sort_by_multi_per_col`` (``sort_by_multi``) and ``group_by_dynamic``.
+
+A ``column_op`` runs one morsel at a time when its op gives each row from the same row of its operands.
+These are arithmetic, comparison, ``cast``, and the string and date ops.
+Under a budget, these also run one morsel at a time:
+
+- ``cumsum``, ``cum_prod``, ``cummax`` and ``cummin`` of an integer column.
+- ``ffill``, ``diff`` and ``shift`` (by 0 to 1024 rows) of a numeric column.
+
+The running value or the last rows of the morsel before are carried over.
+So the result is the op over the whole column, nulls and wrap-around included.
+The same ops over a float column need the whole column, because a float sum depends on its order.
+So do ``rolling_*`` and any other sorting, ranking or reducing column op.
+A ``with_column`` of a column takes the matching rows of the column one morsel at a time.
+
+Any other registry frame op (``union``, ``concat``, ``gap_fill``) holds its input in memory up to a quarter of the budget.
+It maps the rest from a spill file.
+The mapped part costs memory only while the op reads it.
+An op that needs one contiguous column (a sort, a rank, a running op) copies that column back into memory.
+The op also makes its whole result in memory, so such an op holds one column and its whole result.
+
+One group larger than the budget stays whole.
+A group is never split.
+A ``group_by`` that is still too large after three rounds of splitting its spill parts keeps the part in memory.
+``list_sorted`` and ``set_union`` keep every value of a group.
+Their result for the group is as large as the group, so the budget cannot bound them.
+``distinct`` and ``pct`` keep a sketch of fixed size.
+A ``group_by`` with dyn aggregates finalizes each spill part under the dyn column names of all of them.
+A plugin node gets the plan's budget, but the host can only ask it for bytes to give back.
+It cannot make the node stay under the budget.
+
 Hold a plugin to the budget
 ---------------------------
 
@@ -131,11 +308,10 @@ A plugin's fold slice reserves its bytes through the memory service
 
 A slice that reserves and sets no reclaimer is refused at the budget.
 
-A provider's cursor and a plan node's cursor reserve the same way. The host a
-provider's ``scan`` or a node's ``open`` receives serves the memory service,
-charges the reservations to the pool of the plugin, and runs a cursor's
-reclaimers between two of its ``next()`` calls when another holder of the
-process budget asked the pool for bytes. A reservation a cursor leaves when
+A provider's cursor and a plan node's cursor reserve the same way.
+The host that a provider's ``scan`` or a node's ``open`` receives serves the memory service.
+It charges the reservations to the pool of the plugin.
+It runs a cursor's reclaimers between two of its ``next()`` calls when another holder of the process budget asked the pool for bytes. A reservation a cursor leaves when
 it is destroyed is released and logged.
 
 Check a footprint before you run
@@ -155,10 +331,15 @@ would spread that peak under the available limit.
        print(advice.warning)
        print("spread across", advice.suggested_nodes, "nodes")
 
-The Python function returns a frozen ``MemoryBudgetAdvice`` with ``fits``
-(peak within available), ``required_bytes`` (what you passed), ``peak_bytes``
-(required times a peak factor), ``available_bytes`` (what it judged against),
-``suggested_nodes`` and ``warning`` (a ready message, empty when it fits).
+The Python function returns a frozen ``MemoryBudgetAdvice``.
+Its fields are:
+
+- ``fits``: the peak is within the available memory.
+- ``required_bytes``: what you passed.
+- ``peak_bytes``: required times a peak factor.
+- ``available_bytes``: what it judged against.
+- ``suggested_nodes``: how many nodes would spread the peak.
+- ``warning``: a ready message, empty when it fits.
 
 Count your own allocations
 --------------------------
@@ -217,6 +398,6 @@ To hold the whole process under a hard limit, run it in a job or a cgroup with t
 See also
 --------
 
-- :doc:`../../trace-viewer` - the viewer whose builder ``memory_budget`` tunes.
-- :doc:`../scale/mpi` - spread a job across ``suggested_nodes`` with the MPI
+- :doc:`../../api/trace_viewer` for the viewer whose builder ``memory_budget`` tunes.
+- :doc:`../scale/distributed-aggregation` to spread a job across ``suggested_nodes`` with the MPI
   binaries.

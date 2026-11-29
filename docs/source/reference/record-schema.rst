@@ -89,14 +89,18 @@ Field settings
        used only when named.
    * - ``role``
      - ``time``, ``duration``, ``entity``, ``lane``, ``name``
-     - The trace role the field plays; at most one field per role. Time and
-       duration fields are ``int`` or ``float``; a ``string`` time holds
-       ISO-8601 text and reads as microseconds since the epoch. Entity (the
-       process, dftracer ``pid``), lane (the thread, ``tid``) and name fields
-       are ``int`` or ``string``; a text entity or lane reads as a stable
-       31-bit id. ``call_tree``, ``flamegraph`` and the group keys ``pid``,
-       ``tid`` and ``name`` read these roles, and the group key ``rank`` the
-       entity role.
+     - The trace role the field plays.
+       At most one field per role.
+
+       - Time and duration fields are ``int`` or ``float``.
+         A ``string`` time holds ISO-8601 text and reads as microseconds
+         since the epoch.
+       - Entity (the process, dftracer ``pid``), lane (the thread,
+         ``tid``) and name fields are ``int`` or ``string``.
+         A text entity or lane reads as a stable 31-bit id.
+       - ``call_tree``, ``flamegraph`` and the group keys ``pid``,
+         ``tid`` and ``name`` read these roles.
+         The group key ``rank`` reads the entity role.
    * - ``unit``
      - ``ns``, ``us``, ``ms``, ``s``
      - The unit of a numeric time or duration field (``us`` when absent).
@@ -142,14 +146,33 @@ Python declares a record schema as a class in ``dftracer.utils.schemas``.
 Built-in schemas
 ----------------
 
-``dftracer`` reads DFTracer traces; its source declares ``data`` (every
-record but the ``ph: 4`` metadata records), the row sets ``files``,
-``hosts``, ``strings`` and ``ranks``, and ``args_fallback``. ``genesis`` is path-decoded: it requires
-``gtype`` and ``run``, binds ``ts`` as time in microseconds and declares
-``data`` (every record but the ``run`` records) and the row set ``runs``.
-It does not extend ``dftracer``. ``generic`` has no fields
-and no source: ``data`` is every record and a bare name never reads
-``args.<name>``. The source text is in :ref:`duql-sources`.
+Each built-in schema reads one kind of record:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Schema
+     - What it reads and declares
+   * - ``dftracer``
+     - Reads DFTracer traces.
+       Its source declares:
+
+       - ``data`` (every record but the ``ph: 4`` metadata records)
+       - the row sets ``files``, ``hosts``, ``strings`` and ``ranks``
+       - ``args_fallback``
+   * - ``genesis``
+     - Is path-decoded.
+       It does not extend ``dftracer``.
+       It requires ``gtype`` and ``run``.
+       It binds ``ts`` as time in microseconds.
+       It declares ``data`` (every record but the ``run`` records) and the row set ``runs``.
+   * - ``generic``
+     - Has no fields and no source.
+       ``data`` is every record.
+       A bare name never reads ``args.<name>``.
+
+The source text is in :ref:`duql-sources`.
 
 A spec that adds a row set:
 

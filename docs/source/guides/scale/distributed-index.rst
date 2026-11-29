@@ -23,7 +23,7 @@ package root):
 
    from dftracer.utils.dask import distributed_index
 
-The minimal call runs inline on the coordinator - no cluster needed. Two
+The minimal call runs inline on the coordinator, and no cluster is needed. Two
 arguments are required: a source (``directory`` or ``files``) and an
 ``index_dir``:
 
@@ -96,9 +96,10 @@ when ``index_dir`` is empty or ``files`` names no path, and ``ImportError`` when
 The build runs in four steps.
 
 1. Each worker builds its files as a complete index root at
-   ``<index_dir>/shards/<worker>``, staging the build on node-local disk when
-   ``<index_dir>`` is a network filesystem,
-   and falling back to building in place when there is no node-local scratch.
+   ``<index_dir>/shards/<worker>``.
+   It stages the build on node-local disk when ``<index_dir>`` is a network
+   filesystem.
+   It falls back to building in place when there is no node-local scratch.
 2. The coordinator writes ``<index_dir>/shards.json`` once every task
    finished.
 3. The coordinator merges the shards into ``<index_dir>/store`` by moving
@@ -125,14 +126,37 @@ It sends the files of one majority PID to the same worker.
 A file with no recorded PID goes to the worker its path hashes to with
 ``zlib.crc32``, so two runs of the same input give the same assignment.
 
-``DaskTraceViewer.flamegraph(partition=("pid", "tid"), ts, dur, name, group)``
-builds a flamegraph across the cluster: each file shard folds a serialized arena
-partial (``TraceViewer.flamegraph_partial``), and the client tree-reduces them
-with ``TraceViewer.merge_flamegraph_partials`` into the final node DataFrame, so
-a name folds across shards. Partition by ``pid`` so a lane lives on one shard.
-``group`` roots the tree by an arbitrary key (e.g. ``("cat",)``) over the raw
-events, as in ``TraceViewer.flamegraph``. It composes with the branch's filter /
-phase / time like ``collect``.
+``DaskTraceViewer.flamegraph(partition=("pid", "tid"), ts, dur, name, group)`` builds a flamegraph across the cluster:
+
+- Each file shard folds a serialized arena partial (``TraceViewer.flamegraph_partial``).
+- The client tree-reduces them with ``TraceViewer.merge_flamegraph_partials`` into the final node DataFrame, so a name folds across shards.
+- Partition by ``pid`` so a lane lives on one shard.
+- ``group`` roots the tree by an arbitrary key (e.g. ``("cat",)``) over the raw events, as in ``TraceViewer.flamegraph``.
+- It composes with the branch's filter, phase and time like ``collect``.
+
+Run your own function on each worker
+------------------------------------
+
+Register the worker plugin to give each dask worker its own runtime, then map
+a function of yours over the trace files:
+
+.. code-block:: python
+
+   from dask.distributed import Client
+   from dftracer.utils.dask import DFTracerUtilsDaskWorkerPlugin
+
+   client = Client("scheduler:8786")
+   client.register_plugin(DFTracerUtilsDaskWorkerPlugin(threads=48))
+
+   def count_events(path):
+       from dftracer.utils.trace import TraceViewer
+       return TraceViewer([path]).agg("count").collect().to_pandas()["count"].sum()
+
+   futures = client.map(count_events, file_paths)
+   results = client.gather(futures)
+
+To fan one query across the cluster, use
+:class:`~dftracer.utils.dask.DaskTraceViewer`.
 
 Query a shard set
 -----------------
@@ -142,13 +166,13 @@ no shard support. A producer that keeps its per-worker indexes unmerged can
 leave them as a set of immutable index shards in ``<root>/shards/<n>`` next to
 the ``<root>/shards.json`` manifest. ``dftracer_view`` queries that set as one
 logical index, without opening or rebuilding a merged store: it aggregates
-each shard independently and reduces the partials - the in-process form of the
+each shard independently and reduces the partials. This is the in-process form of the
 :doc:`distributed-aggregation` fan-in pattern.
 
 A shard set is read-only: a query never builds, rebuilds, or persists a
 rollup, so it takes no write lock and is safe against shards on a read-only
 mount or NFS. It only answers aggregate/counter queries (the query must set a
-group-by and aggregations) - there is no raw-event read across a shard set.
+group-by and aggregations). There is no raw-event read across a shard set.
 
 Build and query a shard set by hand
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -215,57 +239,61 @@ The shard-set format
 ~~~~~~~~~~~~~~~~~~~~~
 
 A shard set is a directory holding a ``shards.json`` manifest.
-``IndexShardManifest`` writes that manifest and is internal to the index
-module.
-The manifest holds a ``format_version`` and a list of ``IndexShardEntry``
-records.
-Each record names one shard's ``path``, which is relative to the manifest's
-directory, and gives the shard's ``num_files`` and ``num_events`` counts.
-Each shard is a self-contained read-only index, so a reader opens each shard
-independently.
-The ``index`` line of ``VERSION`` sets ``format_version``, and a reader
-rejects a manifest that holds another version.
+``IndexShardManifest`` writes that manifest and is internal to the index module.
+
+The manifest holds:
+
+- A ``format_version``.
+- A list of ``IndexShardEntry`` records.
+  Each record names one shard's ``path``, which is relative to the manifest's directory.
+  It also gives the shard's ``num_files`` and ``num_events`` counts.
+
+Each shard is a self-contained read-only index, so a reader opens each shard independently.
+The ``index`` line of ``VERSION`` sets ``format_version``, and a reader rejects a manifest that holds another version.
 
 Two free functions manage the set:
 
-- ``write_shard_set(root, shard_dirs)`` - catalog an existing set of shard
+- ``write_shard_set(root, shard_dirs)``: catalog an existing set of shard
   directories into a manifest at ``root``. Atomic (write-temp-then-rename), so
   a concurrent reader never sees a torn manifest.
-- ``consolidate_shard_set(root)`` - merge every shard into ``root``'s own
+- ``consolidate_shard_set(root)``: merge every shard into ``root``'s own
   store by moving each shard's store data files there, then remove the
   manifest and the emptied shard directories. A move that fails leaves the
   manifest and the remaining shards in place and throws, so a later call
   retries the merge without a rebuild.
 
-The shards of a root live in ``<root>/shards/<n>`` and the manifest is
-``<root>/shards.json`` (``shard_root`` and ``shard_manifest_path``), so the
-shard set is inside the index root that holds it and the directory scanner
-never picks it up as trace input.
+The shards of a root live in ``<root>/shards/<n>``.
+The manifest is ``<root>/shards.json`` (``shard_root`` and
+``shard_manifest_path``).
+So the shard set is inside the index root that holds it.
+The directory scanner never picks it up as trace input.
 
 CLI: dftracer_view autodetects a shard set
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 ``dftracer_view`` resolves a shard-set root from its folder input or
-``--index-dir`` (adding ``.dftindex`` to the path when the path is not an
-index root yet, then reading ``shards.json``) and, when found, routes the
-query through the shard set instead of scanning trace files directly. A
-shard set only supports aggregate/counter queries:
+``--index-dir``.
+It adds ``.dftindex`` to the path when the path is not an index root yet, then
+reads ``shards.json``.
+When it finds a shard set, it routes the query through the shard set instead of
+scanning trace files directly.
+A shard set only supports aggregate/counter queries:
 
 .. code-block:: bash
 
    dftracer_view /shared/traces --group-by name --agg count,sum:dur \
        > result.ndjson
 
-If ``-d``/``--index-dir`` does not resolve to a shard set (no ``shards.json``
+If the trace PATH or ``--index-dir`` does not resolve to a shard set (no ``shards.json``
 in the index root), ``dftracer_view`` falls back to its normal single-index
 path.
 
 See also
 --------
 
-- :doc:`../../trace-viewer` - query the index this builds.
-- :doc:`distributed-aggregation` - the partial-aggregate fan-in pattern
+- :doc:`../analysis/views`: query the index this builds.
+- :doc:`distributed-aggregation`: the partial-aggregate fan-in pattern
   a shard-set query runs in-process, and the pattern to use when reducing
   partials yourself (e.g. across MPI ranks).
-- :doc:`mpi` - the MPI modes of ``dftracer_view``, the other cross-node path.
-- :doc:`../io/compression` - ``checkpoint_size`` is the gzip member size.
+- :doc:`distributed-aggregation`: the MPI modes of ``dftracer_view``, the other cross-node path.
+- :doc:`../io/compression`: ``checkpoint_size`` is the gzip member size.

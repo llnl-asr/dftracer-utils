@@ -39,6 +39,7 @@ Join stages and wrap them with the ``|`` adaptors of ``dftracer/utils/coro/stage
 
 A callable works as the next step of ``then``, so a small step needs no type.
 ``then`` also takes a ``CoroTask`` or an ``AsyncGenerator`` on its left, to run a step on one value or on each item of a stream.
+
 Use ``coro::when_all`` to run two things at once and ``coro::when_any`` to race them.
 See :doc:`../../concepts/compose` for every adaptor, ``either`` and ``erase``.
 
@@ -47,15 +48,31 @@ In a plugin: a job over ``dftu.svc.task``
 
 A job is a typed recipe, an input value in and an output value out. A task is
 one run of a job. The plugin builds jobs through the task service
-(``dftu.svc.task``, ``abi/task.h``): ``job`` makes a leaf, ``then`` pipes two
-jobs (the output type and size of the first must match the input of the second,
-else ``DFTU_E_INVALID``), ``all`` runs several on the same input and
-concatenates their outputs, ``any`` races them and takes the first to finish,
-and ``map`` runs one body per item with a ceiling on how many run at once. A
-``sleep`` job beside the others under ``any`` is a deadline: it fails with
-``DFTU_E_TIMEOUT``. The first error in ``all`` or ``map`` cancels the rest, and
-a leaf polls to stop early: ``dftu_check(ctx)`` in C, ``h.check()`` in the SDK,
-which returns a ``dstd::Result<void>`` carrying a cancelled error once the call
+(``dftu.svc.task``, ``abi/task.h``):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Call
+     - What it does
+   * - ``job``
+     - Makes a leaf.
+   * - ``then``
+     - Pipes two jobs.
+       The output type and size of the first must match the input of the second, else ``DFTU_E_INVALID``.
+   * - ``all``
+     - Runs several jobs on the same input and concatenates their outputs.
+   * - ``any``
+     - Races jobs and takes the first to finish.
+   * - ``map``
+     - Runs one body per item with a ceiling on how many run at once.
+
+A ``sleep`` job beside the others under ``any`` is a deadline.
+It fails with ``DFTU_E_TIMEOUT``.
+The first error in ``all`` or ``map`` cancels the rest.
+A leaf polls to stop early with ``dftu_check(ctx)`` in C or ``h.check()`` in the SDK.
+``h.check()`` returns a ``dstd::Result<void>`` carrying a cancelled error once the call
 was cancelled.
 
 The C++ SDK (``dftracer/utils/plugins/plugin/job.h``) types this layer, so a
@@ -86,7 +103,7 @@ leaf with no input and no output.
 
 A host-provided utility is a named op instead: run it through
 ``DFTU_SVC_OPS`` (``Host::run_op("dftu.hash.fnv1a", {column})``) on a column the
-plugin already holds. See :doc:`../../plugins` for the plugin lifecycle.
+plugin already holds. See :doc:`plugin-basics` for the plugin lifecycle.
 
 In Python: ``@jit.op``
 ------------------------
@@ -111,24 +128,28 @@ argument; anything else raises :exc:`~dftracer.utils.jit.JitOpError` at decorati
    result = pipeline(5)             # 20
 
 Calling a piped op JIT-compiles it and runs it on a standalone task host
-(no plugin, no scan needed) - useful for testing the op's logic in isolation.
+(no plugin, no scan needed). This is useful for testing the op's logic in isolation.
 The same op referenced from inside a ``@jit.each_event`` body is inlined into
 the compiled plugin as a static C function instead, with no host round-trip;
-see :doc:`../../jit` for that authoring surface.
+see :doc:`jit-plugins` for that authoring surface.
 
 Applied to a whole column (``double(series)``), a ``@jit.op`` is lowered to
-the engine's expression IR rather than called per element: 2M values run
+the engine's expression IR rather than called per element.
+2M values run
 in a third of a second, where the per-element path through the host took
-hours. ``jit.can_fuse(op)`` says which path a call will take; a body
-the IR cannot express keeps the per-element path.
+hours.
+``jit.can_fuse(op)`` says which path a call will take.
+A body the IR cannot express keeps the per-element path.
 
 In Python: ``@jit.series``, a column op from an expression
 -------------------------------------------------------------
 
-For a reusable **column** op there is no compile step at all: ``@jit.series``
-takes a function whose body builds a column expression from its arguments
-(the expression DSL of :doc:`../../api/columnar`: arithmetic, comparisons, ``clip``
-/ ``cast`` / ``fillna``, the prims) and registers it as an engine op under
+For a reusable **column** op there is no compile step at all.
+``@jit.series``
+takes a function whose body builds a column expression from its arguments.
+The expression DSL is in :doc:`../../api/columnar`.
+It has arithmetic, comparisons, ``clip`` / ``cast`` / ``fillna`` and the prims.
+``@jit.series`` registers the function as an engine op under
 ``<module>.<name>``, next to the built-ins:
 
 .. code-block:: python
@@ -157,9 +178,9 @@ See also
 
 - :doc:`../../concepts/compose` for the stage contract and the full adaptor
   set (``then``, ``recover``, ``named``, ``timeout``, ``limit``, ``maybe``).
-- :doc:`../../plugins` for the plugin lifecycle (``step``/``merge``/``finalize``)
+- :doc:`plugin-basics` for the plugin lifecycle (``step``/``merge``/``finalize``)
   a job runs inside.
-- :doc:`../../jit` for ``@jit.plugin`` and ``@jit.each_event``, the Python
+- :doc:`jit-plugins` for ``@jit.plugin`` and ``@jit.each_event``, the Python
   plugin-authoring surface ``@jit.op`` complements.
 - :doc:`inter-plugin-comms` for the ports model when two plugins need to
   share a value, a different problem from composing one job with another.

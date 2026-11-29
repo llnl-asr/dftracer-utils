@@ -254,6 +254,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
+- Fix `explode` of a null list cell whose offsets span items, which gave those items in place of one missing value.
 - Fix reductions, `group_by`, mask filters, fills, string ops, sorts and the `Series` kernels on a chunked, dictionary, constant or selection column, and read these columns without a full copy.
   A row that is null at any layer is null, a constant string column reads as its value in place of null, `nunique` does not count a null dictionary entry and `sum`, `min`, `max` and `product` of an empty or all-null column give 0 or 1 in place of None.
   `rank`, `duplicated`, `is_in`, `take` and `materialize` work on a constant column at any depth, a variance of very large values in a long column is no longer inf and `describe` gives the right mean of an integer column whose sum passes the int64 range.

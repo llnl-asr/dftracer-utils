@@ -888,3 +888,17 @@ def test_lazy_group_by_refuses_an_aggregate_named_as_a_key():
     lf = DataFrame({"g": [1, 1, 2], "v": [1, 2, 4]}).lazy()
     with pytest.raises(DFTUtilsError, match="is a group key"):
         lf.group_by("g").agg(col("v").sum().alias("g")).collect()
+
+
+def test_explode_gives_one_missing_value_for_a_null_list_with_items_under_it():
+    pa = pytest.importorskip("pyarrow")
+    arr = pa.ListArray.from_arrays([0, 1, 2], [math.inf, 1.0], mask=pa.array([True, False]))
+    s = Series(arr)
+    assert s.to_list() == [None, [1.0]]
+    out = s.explode().to_list()
+    assert len(out) == 2
+    assert out[0] is None
+    assert out[1] == 1.0
+    frame = DataFrame({"k": [1, 2], "l": s})
+    assert frame.explode("l")["k"].to_list() == [1, 2]
+    assert frame.explode("l")["l"].to_list() == [None, 1.0]

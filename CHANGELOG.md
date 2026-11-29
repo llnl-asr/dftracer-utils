@@ -267,6 +267,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix `Series.isin` of a list that mixes text with other values to match the values of the column's own type, where it raised.
 - Fix the grouped `col(...).quantile` and `percentile` aggregates to give what `np.quantile` gives on each group, infinities included; `GroupBy.quantile` keeps pandas' group formula.
 - Fix `explode` of a null list cell whose offsets span items, which gave those items in place of one missing value.
+- Fix `group_by` on a machine with many threads to hold less memory per group: a partition now takes at least 1024 groups, so the fixed state of a few hundred tiny partitions no longer outweighs the groups.
 - Fix `write_table` of a float list column with a NaN or infinite item, which raised; the item is stored as the `"NaN"`, `"Infinity"` or `"-Infinity"` string a float cell uses.
 - Fix reductions, `group_by`, mask filters, fills, string ops, sorts and the `Series` kernels on a chunked, dictionary, constant or selection column, and read these columns without a full copy.
   A row that is null at any layer is null, a constant string column reads as its value in place of null, `nunique` does not count a null dictionary entry and `sum`, `min`, `max` and `product` of an empty or all-null column give 0 or 1 in place of None.

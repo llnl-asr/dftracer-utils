@@ -988,9 +988,15 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
         groups_hint = estimate_groups(*probe, n);
     }
 
-    const auto threads = static_cast<std::int64_t>(std::max<std::size_t>(
-        2, dftracer::utils::common::hardware_concurrency()));
-    const auto PARTITIONS = static_cast<std::size_t>(4 * threads);
+    // Four partitions per thread keep each table small, but each partition
+    // also holds its own specs and a reserve, which outweigh a few hundred
+    // groups: a partition takes at least MIN_PARTITION_GROUPS groups, and
+    // every thread still gets one.
+    constexpr std::size_t MIN_PARTITION_GROUPS = 1024;
+    const auto threads = std::max<std::size_t>(
+        2, dftracer::utils::common::hardware_concurrency());
+    const std::size_t PARTITIONS =
+        std::clamp(groups_hint / MIN_PARTITION_GROUPS, threads, 4 * threads);
     dstd::Vector<bool> nullable(keys.size());
     for (std::size_t j = 0; j < keys.size(); ++j)
         nullable[j] = keys[j]->null_count() > 0;

@@ -147,8 +147,10 @@ def test_isin_takes_floats_bools_empty_lists_and_uint64():
     assert u.eval(f"u.isin([{big}])").to_list() == [False, True, False]
     assert u["u"].isin([big, 1]).to_list() == [False, True, True]
     assert u.query("u in [1]")["u"].to_list() == [1]
-    with pytest.raises(TypeError, match="all numbers"):
-        df.eval("i.isin([1, 'a'])")
+    assert (
+        df.eval("i.isin([1, 'a'])").fill_null(False).to_list()
+        == p.eval("i.isin([1, 'a'])").tolist()
+    )
     with pytest.raises(OverflowError):
         df.eval(f"i.isin([-1, {big}])")
 
@@ -213,10 +215,13 @@ def test_write_table_stores_list_columns(tmp_path):
     restored = back.to_pandas()
     assert restored["tags"].tolist() == [["x", "y"], [], None]
     assert restored["n"].tolist() == [[1, 2], [3], [None]]
-    with pytest.raises(Exception, match="NaN"):
-        DataFrame({"f": [[math.nan]]}).write_table(
-            os.fspath(tmp_path / "bad"), name="b", options=TraceWriteOptions(build_index=False)
-        )
+    DataFrame({"f": [[math.nan, math.inf]]}).write_table(
+        os.fspath(tmp_path / "nan.pfw.gz"), name="b", options=TraceWriteOptions(build_index=False)
+    )
+    assert (
+        str(TraceViewer(os.fspath(tmp_path / "nan.pfw.gz")).collect()["f"].to_list())
+        == "[[nan, inf]]"
+    )
 
 
 _TYPED_LISTS = [
@@ -317,8 +322,7 @@ _BAD_CELLS = [
     ("int32", "[01]"),
     ("float32", "[3.5e38]"),
     ("float64", "[1e999]"),
-    ("float64", '["NaN"]'),
-    ("float64", '["Infinity","-Infinity"]'),
+    ("float64", '["nan"]'),
     ("string", '["a" "b"]'),
     ("bool", "[true false]"),
 ]
@@ -367,9 +371,7 @@ def test_elem_dtype_is_refused_on_a_field_that_is_not_a_list(tmp_path, fields):
         TraceViewer(os.fspath(path)).collect()
 
 
-def test_list_dtype_refuses_large_string_and_a_mapping_row():
-    with pytest.raises(ValueError, match="unknown dtype name"):
-        Series([["a"]], dtype="list<large_string>")
+def test_list_dtype_refuses_a_mapping_row():
     with pytest.raises(TypeError, match="not a list"):
         Series([{2: "a"}], dtype="list<int32>")
 
@@ -474,7 +476,7 @@ def test_list_dtype_refuses_what_it_cannot_hold():
     with pytest.raises(ValueError):
         Series([[300]], dtype="list<int8>")
     with pytest.raises(TypeError):
-        Series([1, 2]).astype("list<int32>")
+        Series([{"a": 1}]).astype("list<int32>")
     with pytest.raises(TypeError, match="not a list"):
         Series(["ab"], dtype="list<string>")
 
@@ -888,3 +890,202 @@ def test_lazy_group_by_refuses_an_aggregate_named_as_a_key():
     lf = DataFrame({"g": [1, 1, 2], "v": [1, 2, 4]}).lazy()
     with pytest.raises(DFTUtilsError, match="is a group key"):
         lf.group_by("g").agg(col("v").sum().alias("g")).collect()
+
+
+def test_explode_gives_one_missing_value_for_a_null_list_with_items_under_it():
+    pa = pytest.importorskip("pyarrow")
+    arr = pa.ListArray.from_arrays([0, 1, 2], [math.inf, 1.0], mask=pa.array([True, False]))
+    s = Series(arr)
+    assert s.to_list() == [None, [1.0]]
+    out = s.explode().to_list()
+    assert len(out) == 2
+    assert out[0] is None
+    assert out[1] == 1.0
+    frame = DataFrame({"k": [1, 2], "l": s})
+    assert frame.explode("l")["k"].to_list() == [1, 2]
+    assert frame.explode("l")["l"].to_list() == [None, 1.0]
+
+
+def test_grouped_expression_quantile_is_numpy_quantile_of_each_group():
+    from dftracer.utils import col
+
+    rng = np.random.default_rng(1)
+    keys, vals = [], []
+    for g in range(3000):
+        v = list(rng.uniform(0, 100, int(rng.integers(1, 6))))
+        r = rng.random()
+        if r < 0.1:
+            v.append(math.inf)
+        elif r < 0.2:
+            v.insert(0, -math.inf)
+        elif r < 0.25:
+            v += [math.inf, -math.inf]
+        keys += [g] * len(v)
+        vals += v
+    df = DataFrame({"k": keys, "v": vals})
+    groups = pd.Series(vals).groupby(keys)
+    for q, how in ((0.95, "linear"), (0.5, "linear"), (0.3, "midpoint")):
+        out = df.group_by(["k"]).agg(col("v").quantile(q, how).alias("v")).sort("k")
+        with np.errstate(invalid="ignore"):
+            want = [float(np.quantile(g.to_numpy(), q, method=how)) for _, g in groups]
+        assert _nan_eq(out["v"].to_list(), want)
+    p95 = df.lazy().group_by("k").agg(col("v").percentile(95)).collect().sort("k")
+    with np.errstate(invalid="ignore"):
+        want = [float(np.quantile(g.to_numpy(), 0.95)) for _, g in groups]
+    assert _nan_eq(p95["p95_v"].to_list(), want)
+    # GroupBy.quantile keeps pandas' group formula: [95.7, inf] is inf there.
+    two = DataFrame({"k": [1, 1], "v": [95.7, math.inf]})
+    assert two.groupby("k").quantile(0.95)["v"].to_list() == [math.inf]
+    assert math.isnan(two.group_by(["k"]).agg(col("v").quantile(0.95, "linear").alias("v"))["v"][0])
+
+
+def test_eval_text_compare_isin_none_and_mixed_lists_match_pandas():
+    data = {"a": ["x", None, "y"], "b": ["x", None, "z"], "n": [1, 2, 3]}
+    df, p = DataFrame(data), pd.DataFrame(data)
+    for expr in (
+        "a == 'x'",
+        "a != 'x'",
+        "a == b",
+        "a != b",
+        "a < 'y'",
+        "a.isin(['x', None])",
+        "~a.isin(['x', None])",
+        "a.isin(['x', 1])",
+        "n.isin([1, 'x'])",
+        "a in ['x', None]",
+        "a not in ['x', None]",
+    ):
+        assert df.eval(expr).to_list() == p.eval(expr).tolist(), expr
+    assert df.query("a != 'x'")["n"].to_list() == p.query("a != 'x'")["n"].tolist()
+    assert Series(["a", "1", "b"]).isin(["a", 1]).to_list() == [True, False, False]
+    assert Series([1, 2]).isin([2, "2"]).to_list() == [False, True]
+
+
+def test_repeat_takes_one_count_per_element_as_numpy():
+    counts = [2, 0, 1, 3]
+    s = Series([10, 20, 30, 40])
+    want = np.repeat([10, 20, 30, 40], counts).tolist()
+    assert s.repeat(Series(counts)).to_list() == want
+    assert s.repeat(counts).to_list() == want
+    labelled = pd.Series([1.5, None, 3.0], index=["x", "y", "z"])
+    ours = Series([1.5, None, 3.0], index=["x", "y", "z"]).repeat([1, 2, 0])
+    assert ours.to_list() == [1.5, None, None]
+    assert list(ours.index) == list(labelled.repeat([1, 2, 0]).index)
+    assert Series([], dtype="int64").repeat([]).to_list() == []
+    with pytest.raises(ValueError):
+        s.repeat([1, -1, 0, 0])
+    with pytest.raises(ValueError):
+        s.repeat([1, 2])
+
+
+def test_scalar_on_an_empty_frame_keeps_the_type_of_the_value():
+    f = DataFrame.from_dict({"a": Series([], dtype="int64")})
+    f["z"] = 0
+    f["f"] = 1.5
+    f["a"] = 0
+    p = pd.DataFrame({"a": pd.Series([], dtype="int64")})
+    p["z"] = 0
+    p["f"] = 1.5
+    assert (f["z"].dtype, f["f"].dtype, f["a"].dtype) == (DType.INT64, DType.FLOAT64, DType.INT64)
+    assert (str(p["z"].dtype), str(p["f"].dtype)) == ("int64", "float64")
+
+
+def test_group_transforms_of_an_empty_frame_keep_their_columns():
+    f = DataFrame.from_dict({"pid": Series([], dtype="int64"), "v": Series([], dtype="float64")})
+    g = f.groupby("pid")
+    counted = g.cumcount()
+    assert counted.columns == ["cumcount"] and counted.dtypes == [DType.INT64]
+    for name in ("cumsum", "cummax", "cummin", "diff", "ffill"):
+        out = getattr(g, name)()
+        assert out.columns == ["v"] and out.dtypes == [DType.FLOAT64], name
+    assert len(counted) == 0
+
+
+def test_cast_of_values_to_a_list_type_gives_one_value_lists():
+    assert Series([1, None, 3]).cast("list<int64>").to_list() == [[1], None, [3]]
+    got = Series([1.5, math.nan, None]).cast("list<float64>").to_list()
+    assert got[0] == [1.5] and math.isnan(got[1][0]) and got[2] is None
+    assert Series(["a", None]).cast("list<string>").to_list() == [["a"], None]
+    widened = Series([1, 2]).cast("list<float64>")
+    assert widened.to_list() == [[1.0], [2.0]] and widened.child(0).dtype == DType.FLOAT64
+
+
+def test_empty_lists_of_every_scalar_item_type():
+    for name, item in (
+        ("list<large_string>", DType.LARGE_STRING),
+        ("list<large_binary>", DType.LARGE_BINARY),
+        ("list<float16>", DType.FLOAT16),
+        ("list<date32>", DType.DATE32),
+        ("list<date64>", DType.DATE64),
+        ("list<time32>", DType.TIME32),
+        ("list<time64>", DType.TIME64),
+        ("list<timestamp>", DType.TIMESTAMP),
+        ("list<duration[ms]>", DType.DURATION),
+        ("list<decimal128(10, 2)>", DType.DECIMAL128),
+    ):
+        s = Series([[]] * 2, dtype=name)
+        assert s.to_list() == [[], []], name
+        assert s.child(0).dtype == item, name
+    zoned = Series([[]], dtype="list<timestamp[ns, tz=UTC]>").child(0)
+    assert (zoned.time_unit, zoned.timezone) == (3, "UTC")
+    assert Series([["a", None], [], None], dtype="list<large_string>").to_list() == [
+        ["a", None],
+        [],
+        None,
+    ]
+    with pytest.raises(ValueError, match="unknown dtype name"):
+        Series([[]], dtype="list<int64[us]>")
+
+
+def test_where_takes_empty_lists_of_another_item_type():
+    pa = pytest.importorskip("pyarrow")
+    big = Series(pa.array([["a"], None, []], type=pa.list_(pa.large_string())))
+    filled = big.where(big.is_not_null(), Series([[]] * 3))
+    assert filled.to_list() == [["a"], [], []]
+    assert filled.child(0).dtype == DType.LARGE_STRING
+    stamps = Series(pa.array([[1], None], type=pa.list_(pa.timestamp("ns", "UTC"))))
+    out = stamps.where(stamps.is_not_null(), Series([[]] * 2))
+    assert out.to_list()[1] == [] and out.child(0).timezone == "UTC"
+
+
+def test_float16_is_a_float():
+    assert DType.FLOAT16.is_float
+    assert not DType.FLOAT16.is_numeric
+
+
+# numpy before 2.3 adds a long array in blocks of 8192 values, one block after
+# the other, so its bits match the whole-array pairwise order only up to there.
+_WHOLE_ARRAY_PAIRWISE = tuple(int(x) for x in np.__version__.split(".")[:2]) >= (2, 3)
+
+
+def _check_numpy_sum(got: float, want: float, values: np.ndarray) -> None:
+    if _WHOLE_ARRAY_PAIRWISE or len(values) <= 8192:
+        assert got == want, len(values)
+    else:
+        assert abs(got - want) <= 1e-13 * float(np.nansum(np.abs(values))), len(values)
+
+
+def test_float_sum_has_the_bits_of_numpy_pairwise_sum():
+    rng = np.random.default_rng(0)
+    for n in [*range(0, 260), 1000, 8193, 100003, 1_000_001]:
+        a = rng.uniform(-1e3, 1e3, n) * rng.choice([1.0, 1e12, 1e-12], n)
+        _check_numpy_sum(Series(a).sum(), float(np.sum(a)), a)
+    assert Series(np.full(9, -0.0)).sum() == float(np.sum(np.full(9, -0.0)))
+    a = rng.uniform(0, 1000, 100003)
+    holes = a.copy()
+    holes[::7] = np.nan
+    with_nulls = Series(holes.tolist()).fill_nan(None)
+    assert with_nulls.null_count > 0
+    _check_numpy_sum(with_nulls.sum(), float(pd.Series(holes).sum()), holes)
+    _check_numpy_sum(with_nulls.mean() * len(a), float(pd.Series(holes).mean()) * len(a), holes)
+
+
+def test_series_of_an_empty_numpy_array_keeps_its_type():
+    assert Series(np.array([], dtype=np.float64)).dtype == DType.FLOAT64
+    assert Series(np.array([], dtype=np.int32)).dtype == DType.INT32
+    for empty in (
+        np.array([], dtype=object),
+        np.array([], dtype="datetime64[ns]"),
+        np.array([], dtype="U"),
+    ):
+        assert len(Series(empty)) == 0

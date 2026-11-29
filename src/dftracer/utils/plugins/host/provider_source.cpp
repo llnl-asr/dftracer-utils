@@ -350,9 +350,10 @@ class ProviderSource final
         dstd::Vector<::dftu_apply_agg> aggs;
         aggs.reserve(spec.aggs.size());
         for (const dataframe::AggregateExpr& a : spec.aggs) {
-            // dftu_apply_agg has no interpolation field.
+            // dftu_apply_agg has no interpolation or form field.
             if (a.op == dataframe::Agg::Quantile &&
-                a.interp != dataframe::Interpolation::Linear)
+                (a.interp != dataframe::Interpolation::Linear ||
+                 a.form != dataframe::QuantileForm::PandasGroup))
                 return dstd::nullopt;
             aggs.push_back({to_string(a.op), loans.lend(a.input),
                             loans.lend(a.by), a.param, a.out.c_str()});

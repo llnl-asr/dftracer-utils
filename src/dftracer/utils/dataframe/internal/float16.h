@@ -83,6 +83,21 @@ inline std::uint16_t float_to_half(float f) {
         sign | (static_cast<std::uint32_t>(exp) << 10) | half_mant);
 }
 
+/// Narrows a double to binary16 with one round-to-nearest-even. The step
+/// through float rounds to odd (toward zero, low bit set when inexact), so the
+/// second rounding cannot land on a false tie.
+inline std::uint16_t double_to_half(double d) {
+    float f = static_cast<float>(d);
+    if (f == f && f - f == 0.0f && static_cast<double>(f) != d) {
+        std::uint32_t bits;
+        std::memcpy(&bits, &f, sizeof(bits));
+        if ((static_cast<double>(f) > d) == (d > 0)) --bits;
+        bits |= 1u;
+        std::memcpy(&f, &bits, sizeof(f));
+    }
+    return float_to_half(f);
+}
+
 }  // namespace dftracer::utils::dataframe
 
 #endif  // DFTRACER_UTILS_DATAFRAME_INTERNAL_FLOAT16_H

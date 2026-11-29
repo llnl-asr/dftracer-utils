@@ -568,6 +568,11 @@ class TestDaskTraceViewer:
             assert isinstance(base.group_by("cat").time_range(0, 1), DaskAggregatedTraceViewer)
 
 
+def _native_row_count(records):
+    assert isinstance(records.regular, dftu_utils.DataFrame)
+    return len(records.regular)
+
+
 def _index_records_row_count(records):
     tables = (records.regular, records.aggregated, records.counters)
     return sum(t.num_rows for t in tables)
@@ -623,6 +628,17 @@ class TestIndexRecordFutures:
                 )
                 assert self._rows(regular) == self._rows(local)
                 assert self._rows(dv.collect_index_records().regular) == self._rows(local)
+                native = client.gather(dv.index_record_futures(native=True))
+                assert all(isinstance(p.regular, dftu_utils.DataFrame) for p in native)
+                assert self._rows(
+                    pa.concat_tables(
+                        [p.regular.to_arrow() for p in native], promote_options="permissive"
+                    )
+                ) == self._rows(local)
+                sizes = client.gather(
+                    dv.index_record_futures(map_fn=_native_row_count, native=True)
+                )
+                assert sum(sizes) == sum(len(p.regular) for p in native)
 
                 seen = []
                 with ProgressAggregator(

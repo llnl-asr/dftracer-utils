@@ -748,6 +748,10 @@ def values_like(values: Sequence[object], like: Series) -> Series:
         return _ext._series_retype(built, int(kind), 0, "", precision, scale)
     from ._series import Series as _Series
 
+    if kind in (DType.LARGE_STRING, DType.LARGE_BINARY):
+        # The builder makes the narrow type; the cast widens the offsets.
+        narrow = DType.STRING if kind == DType.LARGE_STRING else DType.BINARY
+        return _Series.from_list([*values, None], narrow)._cast(int(kind)).head(len(values))
     return _Series.from_list(list(values), kind)
 
 

@@ -32,8 +32,10 @@ struct AggExprSpec {
     dstd::String fn{};   ///< Udaf: the registered name of the aggregate
     dstd::Vector<Expr> args{};  ///< Udaf: the arguments after `value`, which
                                 ///< is argument 0 (unset for no argument)
-    Interpolation interp = Interpolation::Linear;  ///< Quantile: the result
-                                                   ///< between two ranks
+    Interpolation interp = Interpolation::Linear;   ///< Quantile: the result
+                                                    ///< between two ranks
+    QuantileForm form = QuantileForm::PandasGroup;  ///< Quantile: the formula
+                                                    ///< between two ranks
 
     /// Rename the output column (fluent), e.g. `agg_sum(a + b).as("sum_ab")`.
     AggExprSpec as(dstd::String name) const {

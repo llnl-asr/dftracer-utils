@@ -698,14 +698,14 @@ static DataFrame finalize_impl(const AggState& st_in,
             const auto n = static_cast<std::size_t>(ng);
             const double q = sp.param;
             const Interpolation interp = sp.interp;
+            const QuantileForm form = sp.form;
             dstd::Vector<double> v(n, 0.0);
             dstd::Vector<std::uint8_t> valid((n + 7) / 8, 0);
             for (std::size_t g = 0; g < n && slot >= 0; ++g) {
                 dstd::Vector<double> values =
                     st.qv[g * st.n_qv + static_cast<std::size_t>(slot)];
                 if (values.empty()) continue;
-                v[g] = quantile_of(values, q, interp, true,
-                                   QuantileForm::PandasGroup);
+                v[g] = quantile_of(values, q, interp, true, form);
                 valid[g >> 3] |= static_cast<std::uint8_t>(1u << (g & 7));
             }
             out.columns.push_back(Series::flat_f64(v.data(), ng, valid.data()));

@@ -44,6 +44,7 @@ from typing import (
     Literal,
     Mapping,
     NoReturn,
+    Protocol,
     Sequence,
     TypeVar,
     Union,
@@ -111,6 +112,14 @@ comparison.
 
 
 Scalar = Union[int, float]
+
+#: An occupancy grid: microseconds as a number, a duration string such as
+#: ``"1ms"``, or None for the exact union.
+Resolution = Union[int, float, str, None]
+
+
+class _OccupancyMethod(Protocol):
+    def __call__(self, resolution: Resolution = None) -> Agg: ...
 
 
 #: A scalar the filter DSL can compare a field against.
@@ -1219,18 +1228,22 @@ class Expr(_Namespaces):
     ) -> Agg:
         """The exact quantile at level ``quantile`` in [0, 1], per group (an
         :class:`Agg`); null for a group with no present value. ``interpolation``
-        picks the result between two ranks, ``"nearest"`` as in Polars. The
-        group state keeps every present value (8 bytes each), spilled across
+        picks the result between two ranks, ``"nearest"`` as in Polars, and
+        ``"linear"`` and ``"midpoint"`` give what ``np.quantile`` gives on the
+        group, infinities included (``GroupBy.quantile`` keeps pandas' group
+        formula). The group state keeps every present value (8 bytes each), spilled across
         groups under the memory budget; :meth:`approx_quantile` is the bounded
         memory sketch."""
         check_quantile(quantile, interpolation)
-        return Agg("quantile", self, param=float(quantile), interpolation=interpolation)
+        return Agg(
+            "quantile", self, param=float(quantile), interpolation=interpolation, numpy_form=True
+        )
 
     def median(self) -> Agg:
         """The exact median per group (an :class:`Agg`): the middle value or
         the mean of the two middle values, as pandas and numpy give it
         (:meth:`quantile` at 0.5 with ``midpoint``)."""
-        return self.quantile(0.5, "midpoint")
+        return Agg("quantile", self, param=0.5, interpolation="midpoint")
 
     def n_unique(self) -> Agg:
         """The number of distinct present values per group (an :class:`Agg`):
@@ -1275,29 +1288,7 @@ class Expr(_Namespaces):
         if not 0.0 <= p <= 100.0:
             raise ValueError(f"percentile: p must be in [0, 100], not {p!r}")
         check_quantile(p / 100.0, interpolation)
-        return Agg("quantile", self, param=p / 100.0, interpolation=interpolation)
-
-    def busy(self, resolution: int | float | str | None = None) -> Agg:
-        """Trace occupancy (``TraceViewer.agg`` only): the time at least one
-        event was active. ``resolution`` snaps interval edges to that grid (a
-        number is microseconds, a string such as ``"1ms"`` is converted);
-        unset is the exact union."""
-        return _occupancy("busy", self, resolution)
-
-    def concurrency(self, resolution: int | float | str | None = None) -> Agg:
-        """Trace occupancy: average parallelism, summed duration over
-        :meth:`busy` time; see :meth:`busy` for ``resolution``."""
-        return _occupancy("concurrency", self, resolution)
-
-    def utilization(self, resolution: int | float | str | None = None) -> Agg:
-        """Trace occupancy: :meth:`busy` time over the makespan; see
-        :meth:`busy` for ``resolution``."""
-        return _occupancy("utilization", self, resolution)
-
-    def active(self, resolution: int | float | str | None = None) -> Agg:
-        """Trace occupancy: the peak number of events active at once; see
-        :meth:`busy` for ``resolution``."""
-        return _occupancy("active", self, resolution)
+        return Agg("quantile", self, param=p / 100.0, interpolation=interpolation, numpy_form=True)
 
     def set_union(self, typed: bool = False) -> Agg:
         """The distinct values of this expression per group. By default one
@@ -1398,6 +1389,12 @@ class Expr(_Namespaces):
     if TYPE_CHECKING:
         # Prims/unary math (dispatched via __getattr__) and aggs (installed by
         # setattr below), declared so consumers get precise types not Any.
+        # The occupancy aggregates, installed by setattr below.
+        busy: _OccupancyMethod
+        concurrency: _OccupancyMethod
+        utilization: _OccupancyMethod
+        active: _OccupancyMethod
+
         # BEGIN GENERATED from api.def by scripts/gen_pyi.py
         def cum_prod(self) -> Expr: ...
         def cum_count(self) -> Expr: ...
@@ -3102,6 +3099,7 @@ class Agg:
         param: float = 0.0,
         by: Expr | None = None,
         interpolation: str = "linear",
+        numpy_form: bool = False,
     ) -> None:
         self.op = op
         self.value = value
@@ -3109,9 +3107,14 @@ class Agg:
         self.param = param
         self.by = by
         self.interpolation = interpolation
+        # A quantile between two ranks as numpy's lerp (Series.quantile) in
+        # place of pandas' GroupBy.quantile formula.
+        self.numpy_form = numpy_form
 
     def alias(self, name: str) -> Agg:
-        return Agg(self.op, self.value, name, self.param, self.by, self.interpolation)
+        return Agg(
+            self.op, self.value, name, self.param, self.by, self.interpolation, self.numpy_form
+        )
 
     def over(self, keys: str | Sequence[str]) -> Expr:
         """This aggregate per group of ``keys``, broadcast back onto every
@@ -3211,6 +3214,7 @@ class Agg:
                 None,
                 None,
                 check_quantile(self.param, self.interpolation),
+                int(self.numpy_form),
             )
         if self.by is None:
             return (code, ast, self.out, self.param)
@@ -3219,9 +3223,29 @@ class Agg:
         return (code, ast, self.out, self.param, by_ast)
 
 
-def _occupancy(op: str, value: Expr, resolution: int | float | str | None) -> Agg:
-    grid = 0 if resolution is None else int(round(coerce_duration(resolution, 1e6, "resolution")))
-    return Agg(op, value, param=float(grid))
+def _make_occupancy_method(op: str, what: str) -> Callable[[Expr, Resolution], Agg]:
+    def method(self: Expr, resolution: Resolution = None) -> Agg:
+        grid = (
+            0 if resolution is None else int(round(coerce_duration(resolution, 1e6, "resolution")))
+        )
+        return Agg(op, self, param=float(grid))
+
+    method.__name__ = op
+    method.__doc__ = (
+        f"Trace occupancy (``TraceViewer.agg`` only): {what}. ``resolution`` snaps "
+        "interval edges to that grid (a number is microseconds, a string such as "
+        '``"1ms"`` is converted); unset is the exact union.'
+    )
+    return method
+
+
+for _op, _what in (
+    ("busy", "the time at least one event was active"),
+    ("concurrency", "average parallelism, summed duration over :meth:`busy` time"),
+    ("utilization", ":meth:`busy` time over the makespan"),
+    ("active", "the peak number of events active at once"),
+):
+    setattr(Expr, _op, _make_occupancy_method(_op, _what))
 
 
 def _make_agg_method(op: str) -> Callable[[Expr], Agg]:

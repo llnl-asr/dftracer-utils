@@ -27,6 +27,7 @@ import tokenize
 import unicodedata
 from typing import Any, Callable, Iterable, Mapping, Sequence, cast
 
+from ._convert import is_na
 from ._eval import COMPARE_NAME, ENGINE_ARITH_SYMBOL
 from ._expr import Expr, Select, col, lit
 from .errors import DFTUtilsTranspileError
@@ -456,7 +457,9 @@ class _Lowering:
         """One comparison. Two numbers, two strings or two Bools of known type
         compare as they are; other pairs (a type the caller did not give, or a
         timestamp) compare as ``(a - b) op 0``, which the engine orders for every
-        type it subtracts. A null on either side gives null. ``True`` and
+        type it subtracts. A null on either side gives null, except against
+        text, where it gives true for ``!=`` and false for the others, as a
+        pandas str column gives. ``True`` and
         ``False`` test a Bool value and are 1 and 0 against a number."""
         left_flag, right_flag = self.bool_value(left), self.bool_value(right)
         if left_flag is not None or right_flag is not None:
@@ -477,12 +480,18 @@ class _Lowering:
         lv, rv = self.scalar_or_expr(left), self.scalar_or_expr(right)
         if not isinstance(lv, Expr) and not isinstance(rv, Expr):
             raise DFTUtilsTranspileError("comparison of two constants")
+        out: Expr
         if isinstance(lv, Expr) and isinstance(rv, Expr):
-            return self.compare_values(lv, code, rv, self.kind(left), self.kind(right))
-        if not isinstance(lv, Expr):
-            lv, rv, code = rv, lv, _FLIP[code]
-        assert isinstance(lv, Expr)
-        return _cmp(lv, code, rv)
+            out = self.compare_values(lv, code, rv, self.kind(left), self.kind(right))
+        else:
+            if not isinstance(lv, Expr):
+                lv, rv, code = rv, lv, _FLIP[code]
+            assert isinstance(lv, Expr)
+            out = _cmp(lv, code, rv)
+        if "text" in (self.kind(left), self.kind(right)):
+            # A missing text cell is NaN in a pandas str column: only != holds.
+            out = out.fill_null(code == "ne")
+        return out
 
     @staticmethod
     def compare_values(lv: Expr, code: str, rv: Expr, left: str | None, right: str | None) -> Expr:
@@ -532,18 +541,36 @@ class _Lowering:
             return ~self.expr(right).contains(lv) if negate else self.expr(right).contains(lv)
         if not isinstance(lv, Expr):
             raise DFTUtilsTranspileError("`in` needs a value on the left")
-        members = self.members(right, "`in`")
-        return lv.not_in(members) if negate else lv.is_in(members)
+        found = self.member_test(lv, self.kind(left), self.members(right, "`in`"))
+        return ~found if negate else found
 
-    def members(self, node: ast.expr, what: str) -> list[str | int | float | bool]:
-        """The constants of a literal list, tuple or set, or of a list variable."""
+    def member_test(
+        self, value: Expr, kind: str | None, members: list[str | int | float | bool | None]
+    ) -> Expr:
+        """``value`` is one of ``members``, as pandas ``isin``: a ``None``
+        matches the null rows, and a value of another family than ``value``'s
+        known kind (a number for text) matches nothing."""
+        wants_null = any(v is None for v in members)
+        given = [v for v in members if v is not None]
+        if kind in ("text", "num", "bool"):
+            text = kind == "text"
+            given = [v for v in given if isinstance(v, str) == text]
+        found = value.is_in(given)
+        return found | value.is_null() if wants_null else found
+
+    def members(self, node: ast.expr, what: str) -> list[str | int | float | bool | None]:
+        """The constants of a literal list, tuple or set, or of a list
+        variable; ``None`` stands for the missing value."""
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-            values: list[object] = [
-                e.value
-                if isinstance(e, ast.Constant) and isinstance(e.value, bool)
-                else self.constant(e)
-                for e in node.elts
-            ]
+            values: list[object] = []
+            for e in node.elts:
+                if isinstance(e, ast.Constant) and (e.value is None or isinstance(e.value, bool)):
+                    values.append(e.value)
+                    continue
+                v = self.constant(e)
+                if v is None:
+                    raise DFTUtilsTranspileError(f"{what} needs a list of constants")
+                values.append(v)
         elif isinstance(node, ast.Name) and node.id in self.consts:
             given = self.consts[node.id]
             if isinstance(given, (str, bytes, bytearray)) or not isinstance(given, Iterable):
@@ -551,12 +578,12 @@ class _Lowering:
                 raise DFTUtilsTranspileError(
                     f"{what} needs a list, but {shown} is a {type(given).__name__}"
                 )
-            values = list(given)
+            values = [None if is_na(v) else v for v in given]
         else:
             raise DFTUtilsTranspileError(f"{what} needs a literal list or a list variable")
-        if any(v is None for v in values):
+        if any(v is not None and not isinstance(v, (str, int, float)) for v in values):
             raise DFTUtilsTranspileError(f"{what} needs a list of constants")
-        return cast("list[str | int | float | bool]", values)
+        return cast("list[str | int | float | bool | None]", values)
 
     def _bind(self, method: str, n: ast.Call, params: Sequence[str]) -> dict[str, ast.expr]:
         """The positional and keyword arguments of a method call by parameter
@@ -625,7 +652,8 @@ class _Lowering:
             return target.abs()
         if method == "isin":
             values = self._bind(method, n, ("values",)).get("values") or _missing("isin")
-            return target.is_in(self.members(values, ".isin"))
+            owner = cast(ast.Attribute, n.func).value
+            return self.member_test(target, self.kind(owner), self.members(values, ".isin"))
         if method == "fillna":
             v = self.scalar_or_expr(
                 self._bind(method, n, ("value",)).get("value") or _missing("fillna")

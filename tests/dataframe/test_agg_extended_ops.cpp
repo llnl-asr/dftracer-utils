@@ -14,6 +14,7 @@
 #include <span_list.h>
 #include <task_result.h>
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -301,6 +302,33 @@ TEST_CASE("extended aggregate ops produce the exact expected values") {
     // y = 2 * by + 1 ranks 5 9 11 19 and 3 7 15 17: the midpoint of ranks 1, 2.
     CHECK(r.column("q_mid").data<double>()[g0] == 10.0);
     CHECK(r.column("q_mid").data<double>()[g1] == 11.0);
+}
+
+TEST_CASE("Quantile form picks pandas' group formula or numpy's lerp") {
+    const double inf = std::numeric_limits<double>::infinity();
+    dstd::Vector<std::int64_t> k{0, 0, 1, 1};
+    dstd::Vector<double> v{95.7, inf, -inf, 5.0};
+    Series sk = Series::flat_i64(k.data(), 4);
+    Series sv = Series::flat_f64(v.data(), 4);
+    const dstd::Vector<const Series*> keys{&sk};
+    const dstd::Vector<const Series*> values{&sv};
+    AggSpec pandas = quantile_spec(0, "pandas", 0.95, Interpolation::Linear);
+    AggSpec numpy = quantile_spec(0, "numpy", 0.95, Interpolation::Linear);
+    numpy.form = QuantileForm::Numpy;
+    auto st = folded({pandas, numpy}, keys, values);
+    auto back = dftu_utils_test::ok(
+        dataframe::agg_deserialize(dataframe::agg_serialize(*st)));
+    for (const DataFrame& r : {dataframe::agg_finalize(*st, "k"),
+                               dataframe::agg_finalize(*back, "k")}) {
+        const std::int64_t g0 = row_of(r, "k", 0);
+        const std::int64_t g1 = row_of(r, "k", 1);
+        // np.quantile([95.7, inf], 0.95) is inf - inf; pandas' group form is
+        // inf.
+        CHECK(r.column("pandas").data<double>()[g0] == inf);
+        CHECK(std::isnan(r.column("numpy").data<double>()[g0]));
+        CHECK(std::isnan(r.column("pandas").data<double>()[g1]));
+        CHECK(r.column("numpy").data<double>()[g1] == -inf);
+    }
 }
 
 TEST_CASE("Quantile skips nulls, ranks NaN last and is null with no value") {

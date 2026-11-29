@@ -6,8 +6,6 @@ import html
 import math
 from typing import TYPE_CHECKING, List, Sequence, Tuple
 
-from ._enums import DType
-
 if TYPE_CHECKING:
     from ._dataframe import DataFrame
     from ._series import Series
@@ -55,7 +53,7 @@ def _column(series: "Series", cut: bool) -> List[str]:
         values = series.head(EDGE_ROWS).to_list() + series.tail(EDGE_ROWS).to_list()
     else:
         values = series.to_list()
-    cells = _cells(values, series.dtype.is_float or series.dtype is DType.FLOAT16)
+    cells = _cells(values, series.dtype.is_float)
     if cut:
         cells.insert(EDGE_ROWS, _ELLIPSIS)
     return cells

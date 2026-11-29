@@ -2497,13 +2497,15 @@ dstd::Result<DataFrame> explode_impl(const DataFrame& b,
     const std::int64_t n = lst.length();
     const std::int32_t* offs = lst.offsets();
     Series child = lst.child(0);
+    const bool has_nulls = lst.null_count() > 0;
 
     dstd::Vector<std::int64_t> rep_idx;
     dstd::Vector<std::int64_t> child_idx;
     for (std::int64_t i = 0; i < n; ++i) {
         std::int32_t s = offs[i];
         std::int32_t e = offs[i + 1];
-        if (e == s) {
+        // A null list may still span child items, which are not its values.
+        if (e == s || (has_nulls && lst.is_null(i))) {
             if (!keep_empty) continue;
             rep_idx.push_back(i);
             child_idx.push_back(-1);

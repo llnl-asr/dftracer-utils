@@ -270,6 +270,9 @@ dstd::Unexpected<dstd::Error> corrupt_blob() {
 // A compact blob starts with this, so a reader of the other format fails on it
 // instead of misreading the bytes. A full blob starts with a small spec count.
 constexpr char COMPACT_MAGIC[4] = {'D', 'F', 'T', 'C'};
+// A quantile spec's form shares the interpolation word above bit 8, so a
+// blob written before the form existed reads as PandasGroup, its old meaning.
+constexpr int QUANTILE_FORM_SHIFT = 8;
 
 // The dyn section's tag, after the specs. A blob of an older layout fails here
 // instead of being misread.
@@ -300,7 +303,9 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
         put(s, sp.param);
         put(s, sp.by_col);
         if (sp.op == AggOp::Quantile)
-            put(s, static_cast<std::int32_t>(sp.interp));
+            put(s, static_cast<std::int32_t>(sp.interp) |
+                       (static_cast<std::int32_t>(sp.form)
+                        << QUANTILE_FORM_SHIFT));
         if (sp.op != AggOp::Udaf) continue;
         put_bytes(s, sp.fn);
         put(s, static_cast<std::uint32_t>(sp.args.size()));
@@ -614,11 +619,16 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
         st->specs[i].param = r.get<double>();
         st->specs[i].by_col = r.get<std::int32_t>();
         if (st->specs[i].op == AggOp::Quantile) {
-            const std::int32_t interp = r.get<std::int32_t>();
+            const std::int32_t word = r.get<std::int32_t>();
+            const std::int32_t interp = word & ((1 << QUANTILE_FORM_SHIFT) - 1);
+            const std::int32_t form = word >> QUANTILE_FORM_SHIFT;
             if (interp < static_cast<std::int32_t>(Interpolation::Linear) ||
-                interp > static_cast<std::int32_t>(Interpolation::Midpoint))
+                interp > static_cast<std::int32_t>(Interpolation::Midpoint) ||
+                form < static_cast<std::int32_t>(QuantileForm::PandasGroup) ||
+                form > static_cast<std::int32_t>(QuantileForm::Numpy))
                 return corrupt_blob();
             st->specs[i].interp = static_cast<Interpolation>(interp);
+            st->specs[i].form = static_cast<QuantileForm>(form);
         }
         if (st->specs[i].op != AggOp::Udaf) continue;
         st->specs[i].fn = r.get_bytes();

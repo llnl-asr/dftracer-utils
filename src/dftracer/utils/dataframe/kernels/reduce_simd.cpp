@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/pairwise_sum.h>
 #include <dftracer/utils/dataframe/internal/reduce_simd.h>
 
 #include <cstddef>
@@ -18,19 +19,6 @@
 HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
 namespace HWY_NAMESPACE {
-
-// Two accumulators break the serial dependency the scalar fadd chain has; the
-// compiler will not do this for floating point without -ffast-math.
-double sum_f64(const double* p, std::int64_t n) {
-    const hwy::HWY_NAMESPACE::ScalableTag<double> d;
-    std::int64_t i = 0;
-    double s = sum_vectors(d, n, i, [&](auto acc, std::int64_t row) HWY_ATTR {
-        return hwy::HWY_NAMESPACE::Add(acc,
-                                       hwy::HWY_NAMESPACE::LoadU(d, p + row));
-    });
-    for (; i < n; ++i) s += p[i];
-    return s;
-}
 
 // Caller guarantees n >= 1. Seeding the accumulator with p[0] is safe because
 // min/max are idempotent, so folding p[0] again in the tail cannot change it.
@@ -62,7 +50,8 @@ T minmax(const T* p, std::int64_t n) {
 
 void SumF64(const void* p, std::int64_t n, dftu_scalar* out) {
     out->kind = DFTU_SCALAR_TAG_F64;
-    out->value.d = sum_f64(static_cast<const double*>(p), n);
+    const auto* x = static_cast<const double*>(p);
+    out->value.d = pairwise_sum([x](std::int64_t i) { return x[i]; }, 0, n);
 }
 
 // First index whose value equals `target`, scanned SIMD (FindFirstTrue gives

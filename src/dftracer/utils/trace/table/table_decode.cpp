@@ -2,6 +2,8 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/decimal_text.h>
+#include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -544,6 +546,19 @@ const char* read_word(Kind kind, unsigned bits, json::Value& v,
     }
 }
 
+// Whether the float in `word`, read from a JSON number, is finite at `bits`.
+// NaN and the infinities come only from their strings, which every float
+// dtype holds.
+bool fits_float(std::uint64_t word, unsigned bits, bool from_string) {
+    const double d = std::bit_cast<double>(word);
+    if (from_string) return true;
+    if (!std::isfinite(d)) return false;
+    if (bits == 64) return true;
+    if (bits == 32) return std::isfinite(static_cast<float>(d));
+    return std::isfinite(
+        dataframe::half_to_float(dataframe::double_to_half(d)));
+}
+
 class RowParser {
    public:
     RowParser(const Header& header, dstd::Span<const std::size_t> wanted,
@@ -656,14 +671,11 @@ class RowParser {
                 std::uint64_t word = 0;
                 why = read_word(f.elem_kind, f.bits, e, word);
                 if (why) return;
-                if (f.elem_kind == Kind::Float) {
-                    const double d = std::bit_cast<double>(word);
-                    if (!std::isfinite(d) ||
-                        (f.bits == 32 &&
-                         !std::isfinite(static_cast<float>(d)))) {
-                        why = "not a finite float of the dtype";
-                        return;
-                    }
+                if (f.elem_kind == Kind::Float &&
+                    !fits_float(word, f.bits,
+                                e.type() == json::Value::Type::String)) {
+                    why = "outside the float dtype";
+                    return;
                 }
                 part.words.push_back(word);
             }
@@ -886,6 +898,52 @@ dstd::Result<Series> string_series(dstd::Span<const StringPart* const> parts,
         static_cast<std::int64_t>(n), validity.data));
 }
 
+// The items of a list field whose item type its JSON kind does not name,
+// from the column `raw` read for that kind (none for float16, which reads
+// `elems` alone).
+dstd::Result<Series> typed_items(Series raw, const Column& elems,
+                                 const Field& field) {
+    const dataframe::DataType& item = field.item;
+    const std::size_t n = elems.valid.size();
+    if (item.id == TypeId::Float16) {
+        dstd::Vector<std::uint16_t> halves(n);
+        for (std::size_t i = 0; i < n; ++i)
+            halves[i] = dataframe::double_to_half(
+                std::bit_cast<double>(elems.words[i]));
+        const Validity validity = validity_of(elems.valid, n);
+        return Series::flat(TypeId::Float16, halves.data(),
+                            static_cast<std::int64_t>(n), validity.data);
+    }
+    if (item.id == TypeId::Decimal128) {
+        dstd::Vector<std::uint8_t> bytes(n * 16, 0);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!elems.valid[i]) continue;
+            const auto at = static_cast<std::int64_t>(i);
+            const auto v = dataframe::parse_decimal128(raw.string_at(at),
+                                                       item.decimal_precision(),
+                                                       item.decimal_scale());
+            if (!v)
+                return common::make_error<
+                    "list field {}: item {} is not a decimal of the "
+                    "dtype">(ErrorCode::Parse, dstd::StringView(field.name),
+                             raw.string_at(at));
+            dataframe::store_i128(bytes.data() + i * 16, *v);
+        }
+        const Validity validity = validity_of(elems.valid, n);
+        Series out = Series::flat(TypeId::Decimal128, bytes.data(),
+                                  static_cast<std::int64_t>(n), validity.data);
+        out.handle()->set_decimal(item.decimal_precision(),
+                                  item.decimal_scale());
+        return out;
+    }
+    // Dates and timestamps: the stored counts, under the item type.
+    dftu_series* h = raw.handle();
+    h->type = item.id;
+    h->set_time_unit(item.time_unit());
+    h->set_timezone(item.timezone());
+    return raw;
+}
+
 // A List column from the list parts of every chunk. `rows` holds which rows
 // are present; the elements are copied once into one child column.
 dstd::Result<Series> list_series(dstd::Span<const Chunk> chunks, std::size_t at,
@@ -932,9 +990,14 @@ dstd::Result<Series> list_series(dstd::Span<const Chunk> chunks, std::size_t at,
                             part.words.size() * sizeof(std::uint64_t));
             put += part.words.size();
         }
-        child = numeric_series(type, elems, total);
+        if (field.item.id != TypeId::Float16)
+            child = numeric_series(type, elems, total);
     }
     if (!child) return child.error();
+    if (field.item.id != TypeId::Unknown) {
+        child = typed_items(std::move(*child), elems, field);
+        if (!child) return child.error();
+    }
     Series list = Series::list(offsets, std::move(*child));
     const Validity present = validity_of(rows.valid, nrows);
     if (present.data) {

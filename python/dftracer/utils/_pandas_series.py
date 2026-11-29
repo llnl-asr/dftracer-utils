@@ -21,6 +21,7 @@ from typing import (
     cast,
 )
 
+from . import dftracer_utils_ext as _ext
 from ._convert import is_na
 from ._enums import DType
 from ._label_align import LabelAlignMixin
@@ -536,9 +537,13 @@ class SeriesPandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin):
             codes = codes.mask(s.is_null(), -1)
         return codes, uniques
 
-    def repeat(self, repeats: int) -> Series:
-        """Each element repeated ``repeats`` times, in place, with its label."""
+    def repeat(self, repeats: int | Series | Sequence[int]) -> Series:
+        """Each element repeated ``repeats`` times, in place, with its label.
+        ``repeats`` is one count, or one count per element as ``np.repeat``
+        takes; a negative or missing count raises ``ValueError``."""
         s = positional(self._s())
+        if not isinstance(repeats, numbers.Integral):
+            return _repeat_each(s, cast("Series | Sequence[int]", repeats))
         n = int(repeats)
         if n < 0:
             raise ValueError("repeat: repeats must be non-negative")
@@ -1106,3 +1111,30 @@ class _SeriesLabelLoc(_SeriesILoc):
 
 
 __all__ = ["SeriesPandasMixin", "_SeriesILoc", "_SeriesLabelLoc"]
+
+
+def _repeat_each(s: Series, repeats: Series | Sequence[int]) -> Series:
+    """Row ``i`` of ``s`` repeated ``repeats[i]`` times: the counts are the
+    ends of a list column of positions, and its explode is the gather order."""
+    from ._dataframe import DataFrame
+    from ._series import Series as _Series
+
+    if isinstance(repeats, _Series):
+        counts = cast("Series[int]", repeats)
+    else:
+        values = list(repeats)
+        counts = cast(
+            "Series[int]",
+            _Series.from_list(values) if values else _Series.from_list([], DType.INT64),
+        )
+    if len(counts) != len(s):
+        raise ValueError(f"repeat: {len(counts)} counts for {len(s)} elements")
+    if not counts.dtype.is_integer:
+        raise ValueError("repeat: the counts must be integers")
+    if counts.null_count or bool((counts < 0).any()):
+        raise ValueError("repeat: repeats must be non-negative")
+    ends = cast("Series[int]", counts.cast("int64").cum_sum())
+    total = int(cast(int, ends[len(ends) - 1])) if len(ends) else 0
+    items = _ext._series_list_of(positions(total), ends)
+    rows = DataFrame({"i": positions(len(s)), "l": items}).unnest("l")["i"]
+    return s.take(rows).rename(s.name)

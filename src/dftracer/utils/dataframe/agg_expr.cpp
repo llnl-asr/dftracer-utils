@@ -127,6 +127,7 @@ dstd::Result<DataFrame> group_agg_expr(
         cs.out = sp.out;
         cs.param = sp.param;
         cs.interp = sp.interp;
+        cs.form = sp.form;
         cs.fn = sp.fn;
         if (sp.op == AggOp::Count || !sp.value.valid()) {
             cs.value_col = -1;

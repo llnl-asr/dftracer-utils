@@ -243,6 +243,7 @@ struct AggregateExpr {
     double param = 0.0;
     dstd::String out;
     Interpolation interp = Interpolation::Linear;
+    QuantileForm form = QuantileForm::PandasGroup;
 };
 
 /// A group-by offered to Source::apply_aggregation. The output is one column

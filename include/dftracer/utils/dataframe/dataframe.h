@@ -115,12 +115,14 @@ struct GroupAgg {
     dstd::Vector<dstd::String> args{};  ///< Udaf: the columns after `column`,
                                         ///< which is argument 0 (empty for a
                                         ///< UDAF that takes no argument)
-    Interpolation interp = Interpolation::Linear;  ///< Quantile: the result
-                                                   ///< between two ranks
+    Interpolation interp = Interpolation::Linear;   ///< Quantile: the result
+                                                    ///< between two ranks
+    QuantileForm form = QuantileForm::PandasGroup;  ///< Quantile: the formula
+                                                    ///< between two ranks
 };
 
-class LazyFrame;                                   // dataframe/lazyframe.h
-class GroupBy;                                     // below
+class LazyFrame;                                    // dataframe/lazyframe.h
+class GroupBy;                                      // below
 
 /// A named ordered set of columns (the RecordBatch / DataChunk analogue). The
 /// eager methods return a new DataFrame (move-only); projection ops share the

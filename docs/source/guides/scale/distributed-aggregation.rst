@@ -185,13 +185,15 @@ starts at shard 0 (they are not shard-partitioned the same way).
 Python). ``progress`` is a ``(done, total)`` callback over shard units.
 
 On a Dask cluster, ``DaskTraceViewer.index_record_futures(map_fn=None,
-progress=None)`` does this split for you. It gives one future per worker
+progress=None, *, native=False)`` does this split for you. It gives one future per worker
 (``client.nthreads()``), each over a disjoint shard range, and does not gather
 them. ``map_fn`` runs on the worker on that range's
 ``IndexRecords`` of pyarrow tables, so a worker can
 turn them into what the caller needs before anything moves; it must be a
 top-level function a process cluster can pickle. ``progress`` names a phase
 that the workers publish their progress under, for a ``ProgressAggregator``.
+With ``native=True`` the records are native ``DataFrame`` frames, with no
+pyarrow conversion on the worker, and ``map_fn`` reads those.
 
 .. code-block:: python
 

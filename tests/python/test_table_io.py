@@ -271,6 +271,53 @@ def test_a_dftracer_frame_is_written_directly(tmp_path):
         )
 
 
+def test_list_items_keep_nan_infinity_and_their_type(tmp_path):
+    from decimal import Decimal
+
+    items = {
+        "f64": pa.array(
+            [[1.5, math.nan, math.inf], [-math.inf], None], type=pa.list_(pa.float64())
+        ),
+        "f16": pa.array(
+            [
+                np.array([1.0, math.nan], dtype=np.float16),
+                np.array([-math.inf], dtype=np.float16),
+                [],
+            ],
+            type=pa.list_(pa.float16()),
+        ),
+        "d32": pa.array([[19000, -1], [None], [0]], type=pa.list_(pa.date32())),
+        "d64": pa.array([[86_400_000], [], None], type=pa.list_(pa.date64())),
+        "ts": pa.array(
+            [[1_700_000_000_123_456_789, -1], [5], []], type=pa.list_(pa.timestamp("ns", tz="UTC"))
+        ),
+        "us": pa.array([[1], [], [2, 3]], type=pa.list_(pa.timestamp("us"))),
+        "dec": pa.array(
+            [[Decimal("-12.30"), None], [Decimal("0.05")], [Decimal("12345678.99")]],
+            type=pa.list_(pa.decimal128(10, 2)),
+        ),
+    }
+    frame = DataFrame.from_arrow(pa.table(items))
+    path = str(tmp_path / "items.pfw.gz")
+    save_table(frame, path, name="items")
+    fields = {f["name"]: f["elem_dtype"] for f in json.loads(lines_of(path)[0])["args"]["fields"]}
+    assert fields == {
+        "f64": "float64",
+        "f16": "float16",
+        "d32": "date32",
+        "d64": "date64",
+        "ts": "timestamp[ns, tz=UTC]",
+        "us": "timestamp[us]",
+        "dec": "decimal128(10, 2)",
+    }
+    back = load_table(path)
+    for name, want in items.items():
+        got = back[name].to_arrow()
+        assert got.type == want.type, name
+        # NaN != NaN, so the floats compare by their text.
+        assert str(got.to_pylist()) == str(want.to_pylist()), name
+
+
 def test_a_dftracer_frame_keeps_its_row_index(tmp_path):
     frame = DataFrame.from_arrow(pa.table({"k": ["a", "b"], "v": [1, 2]}))
     frame = frame.with_index(["k"])

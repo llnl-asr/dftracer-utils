@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/spawn_future.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/decimal_text.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -152,30 +153,6 @@ bool kind_accepts(const Field& f, TypeId t, bool raw) {
     return false;
 }
 
-// The pandas-style dtype name a list header gives its elements, or null for a
-// type a list cannot hold.
-const char* element_dtype_name(TypeId t) {
-    switch (t) {
-        case TypeId::Bool:
-        case TypeId::Int8:
-        case TypeId::Int16:
-        case TypeId::Int32:
-        case TypeId::Int64:
-        case TypeId::Uint8:
-        case TypeId::Uint16:
-        case TypeId::Uint32:
-        case TypeId::Uint64:
-        case TypeId::Float32:
-        case TypeId::Float64:
-        case TypeId::String:
-            return dataframe::type_name(t);
-        case TypeId::LargeString:
-            return "string";
-        default:
-            return nullptr;
-    }
-}
-
 // The dtype name a table header gives a scalar column, or null for a type a
 // table cannot store.
 const char* header_dtype_name(TypeId t) {
@@ -195,13 +172,13 @@ const char* header_dtype_name(TypeId t) {
     return nullptr;
 }
 
-// The element dtype name of a List or LargeList column, or null.
-const char* list_element_name(const dataframe::Series& column) {
+// The element dtype name of a List or LargeList column, or empty.
+dstd::String list_element_name(const dataframe::Series& column) {
     const TypeId t = column.type();
     if ((t != TypeId::List && t != TypeId::LargeList) ||
         column.num_children() != 1)
-        return nullptr;
-    return element_dtype_name(column.child(0).type());
+        return {};
+    return table::detail::item_dtype_name(column.child(0).data_type());
 }
 
 template <class T>
@@ -247,8 +224,10 @@ ArgValue value_at(const OutColumn& c, std::size_t row) {
     }
 }
 
-// One list element as a JSON value. A NaN or infinite float has no JSON
-// form, and the pandas table writer refuses it too.
+// One list element as a JSON value, in the form the table reader reads for
+// its elem_dtype: a NaN or infinite float as the string a scalar float cell
+// uses, a date or timestamp as its stored count and a decimal as the string
+// of its exact value.
 bool write_element(json::Writer& w, const dataframe::Series& e,
                    std::int64_t j) {
     if (e.is_null(j)) {
@@ -260,14 +239,28 @@ bool write_element(json::Writer& w, const dataframe::Series& e,
         w.value(e.string_at(j));
     } else if (t == TypeId::Bool) {
         w.value(dataframe::read_i64(e, j) != 0);
-    } else if (is_signed_type(t)) {
+    } else if (is_signed_type(t) || t == TypeId::Date32 ||
+               t == TypeId::Date64 || t == TypeId::Timestamp) {
         w.value(dataframe::read_i64(e, j));
     } else if (is_unsigned_type(t)) {
         w.value(dataframe::read_u64(e, j));
-    } else if (t == TypeId::Float32 || t == TypeId::Float64) {
+    } else if (t == TypeId::Float16 || t == TypeId::Float32 ||
+               t == TypeId::Float64) {
         const double x = dataframe::read_f64(e, j);
-        if (!std::isfinite(x)) return false;
-        w.value(x);
+        if (std::isnan(x))
+            w.value(dstd::StringView("NaN"));
+        else if (std::isinf(x))
+            w.value(dstd::StringView(x > 0 ? "Infinity" : "-Infinity"));
+        else
+            w.value(x);
+    } else if (t == TypeId::Decimal128) {
+        dstd::String text;
+        dataframe::append_decimal128(
+            text,
+            dataframe::load_i128(e.data<std::uint8_t>() +
+                                 static_cast<std::size_t>(j) * 16),
+            e.data_type().decimal_scale());
+        w.value(dstd::StringView(text));
     } else {
         return false;
     }
@@ -314,9 +307,8 @@ dstd::Result<dataframe::Series> list_json(const dataframe::Series& list,
             w.end_array();
             if (!stored)
                 return common::make_error<
-                    "row {}, column {}: a list element is NaN, infinite "
-                    "or of a type a table cannot store">(
-                    ErrorCode::InvalidArgument, i, name);
+                    "row {}, column {}: a list element is of a type a "
+                    "table cannot store">(ErrorCode::InvalidArgument, i, name);
         }
         if (data.size() > static_cast<std::size_t>(INT32_MAX))
             return common::make_error<
@@ -833,7 +825,7 @@ dstd::Result<void> OutputWriter::Impl::prepare_header_from(
     for (std::size_t i = 0; i < ncols; ++i) {
         const TypeId type = batch->columns[i].type();
         const char* dtype = nullptr;
-        const char* list_elem = nullptr;
+        dstd::String list_elem;
         switch (type) {
             case TypeId::String:
             case TypeId::LargeString:
@@ -843,7 +835,7 @@ dstd::Result<void> OutputWriter::Impl::prepare_header_from(
             case TypeId::LargeList:
                 dtype = "object";
                 list_elem = list_element_name(batch->columns[i]);
-                if (!list_elem)
+                if (list_elem.empty())
                     return common::make_error<
                         "column {} is a list of a type a table cannot "
                         "store">(ErrorCode::InvalidArgument,
@@ -862,9 +854,9 @@ dstd::Result<void> OutputWriter::Impl::prepare_header_from(
         json::append_json_escaped(fields, dstd::StringView(batch->names[i]));
         fields += "\",\"dtype\":\"";
         fields += dtype;
-        if (list_elem) {
+        if (!list_elem.empty()) {
             fields += "\",\"elem\":\"list\",\"elem_dtype\":\"";
-            fields += list_elem;
+            json::append_json_escaped(fields, dstd::StringView(list_elem));
         }
         fields += "\"}";
     }
@@ -941,8 +933,8 @@ dstd::Result<void> OutputWriter::Impl::prepare_batch(
             for (const dstd::String& r : opts.raw_columns)
                 if (dstd::StringView(r) == name) raw = true;
             if (field.kind == Kind::List) {
-                const char* elem = list_element_name(batch.columns[i]);
-                if (!elem || dstd::StringView(field.elem_dtype) != elem)
+                const dstd::String elem = list_element_name(batch.columns[i]);
+                if (elem.empty() || field.elem_dtype != elem)
                     return common::make_error<
                         "column {} is not a list of {}, the element dtype of "
                         "its header field">(ErrorCode::InvalidArgument, name,

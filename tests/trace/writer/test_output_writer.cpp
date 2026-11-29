@@ -4,6 +4,8 @@
 #include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/decimal_arith.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -29,8 +31,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::trace::writer;
@@ -769,6 +773,98 @@ TEST_SUITE("trace.writer.output_writer") {
         auto empty = run(std::move(none), dstd::Vector<DataFrame>());
         REQUIRE(empty.has_value());
         CHECK(empty->rows == 0);
+    }
+
+    TEST_CASE(
+        "list items keep NaN, infinity and their float16, date, timestamp and "
+        "decimal types") {
+        TestEnvironment env(0);
+        constexpr dstd::StringView ARGS =
+            "{\"format\":\"dftu.table\",\"format_version\":\"1.0\","
+            "\"table\":\"t\",\"index\":[],\"index_names\":[],\"meta\":{}}";
+        const double inf = std::numeric_limits<double>::infinity();
+        const double floats[] = {std::nan(""), inf, -inf, 1.5};
+        // 1, NaN, -inf and 0.5 in binary16.
+        const std::uint16_t halves[] = {0x3C00, 0x7E00, 0xFC00, 0x3800};
+        const std::int32_t days[] = {19000, -1, 0, 7};
+        const std::int64_t nanos[] = {1700000000123456789, -1, 0, 5};
+        const dataframe::I128 units[] = {-1230, 5, 0, 123456789012345678};
+        std::uint8_t decimals[sizeof(units)];
+        std::memcpy(decimals, units, sizeof(units));
+        const std::uint8_t third_null[1] = {0b1011};
+        const std::int32_t offsets[] = {0, 2, 4};
+
+        Series ts = Series::flat(TypeId::Timestamp, nanos, 4);
+        ts.handle()->set_time_unit(dataframe::TimeUnit::Nano);
+        ts.handle()->set_timezone("UTC");
+        Series dec = Series::flat(TypeId::Decimal128, decimals, 4, third_null);
+        dec.handle()->set_decimal(20, 2);
+        DataFrame frame;
+        const auto add = [&](dstd::StringView name, Series items) {
+            frame.names.push_back(dstd::SharedString(name));
+            frame.columns.push_back(Series::list(offsets, std::move(items)));
+        };
+        add("f", Series::flat(TypeId::Float64, floats, 4));
+        add("h", Series::flat(TypeId::Float16, halves, 4));
+        add("d", Series::flat(TypeId::Date32, days, 4));
+        add("t", std::move(ts));
+        add("m", std::move(dec));
+
+        const dstd::Path path = env.dir() / "l.pfw";
+        OutputOptions o = records_to(path.str());
+        o.compress = false;
+        o.header_args_json = dstd::String(ARGS);
+        o.fields_from_first_batch = true;
+        REQUIRE(run(std::move(o), one(std::move(frame))).has_value());
+        const dstd::String text = read_text(path);
+        for (const dstd::StringView want :
+             {dstd::StringView("\"elem_dtype\":\"float16\""),
+              dstd::StringView("\"elem_dtype\":\"date32\""),
+              dstd::StringView("\"elem_dtype\":\"timestamp[ns, tz=UTC]\""),
+              dstd::StringView("\"elem_dtype\":\"decimal128(20, 2)\""),
+              dstd::StringView("[\"NaN\",\"Infinity\"]"),
+              dstd::StringView("[\"-12.30\",\"0.05\"]"),
+              dstd::StringView("[null,\"1234567890123456.78\"]")}) {
+            CAPTURE(want);
+            CHECK(dstd::StringView(text).find(want) != dstd::StringView::npos);
+        }
+
+        auto got = ok(trace::table::read_table(path.str()));
+        REQUIRE(got.frame.num_columns() == 5);
+        const auto items = [&](std::size_t c) {
+            const Series& list = got.frame.columns[c];
+            REQUIRE(list.type() == TypeId::List);
+            Series child = list.child(0).materialize();
+            REQUIRE(child.length() == 4);
+            return child;
+        };
+        const Series f = items(0);
+        CHECK(std::isnan(f.values<double>()[0]));
+        CHECK(f.values<double>()[1] == inf);
+        CHECK(f.values<double>()[2] == -inf);
+        CHECK(f.values<double>()[3] == 1.5);
+        const Series h = items(1);
+        CHECK(h.type() == TypeId::Float16);
+        CHECK(std::memcmp(h.data<std::uint16_t>(), halves, sizeof(halves)) ==
+              0);
+        const Series d = items(2);
+        CHECK(d.type() == TypeId::Date32);
+        CHECK(std::memcmp(d.data<std::int32_t>(), days, sizeof(days)) == 0);
+        const Series t = items(3);
+        CHECK(t.type() == TypeId::Timestamp);
+        CHECK(t.data_type().time_unit() == dataframe::TimeUnit::Nano);
+        CHECK(t.data_type().timezone() == "UTC");
+        CHECK(std::memcmp(t.data<std::int64_t>(), nanos, sizeof(nanos)) == 0);
+        const Series m = items(4);
+        CHECK(m.type() == TypeId::Decimal128);
+        CHECK(m.data_type().decimal_precision() == 20);
+        CHECK(m.data_type().decimal_scale() == 2);
+        CHECK(m.is_null(2));
+        for (const int i : {0, 1, 3}) {
+            CAPTURE(i);
+            CHECK(std::memcmp(m.data<std::uint8_t>() + i * 16,
+                              decimals + i * 16, 16) == 0);
+        }
     }
 
     TEST_CASE("partitions are percent-encoded folders and read back whole") {

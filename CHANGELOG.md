@@ -168,6 +168,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Make `Series.where` and `mask` take an arm of empty lists of another item type.
 - Make `DType.FLOAT16.is_float` true.
 - Add `native=True` to `DaskTraceViewer.index_record_futures`, which gives the records as native frames.
+- Write and read table list columns of `float16`, dates, timestamps and `decimal128(precision, scale)` items, with their item type in `elem_dtype`.
 - Add `isin`, `str.split(sep).str[i]`, `True` and `False` and `@name` variables to `DataFrame.eval` and `DataFrame.query`, with the pandas `local_dict=` and `global_dict=` keywords.
 - Add `abs(series)`, `+` on string Series, `Series(data, index=...)`, `Series.map` with a mapping, `cut(labels=..., include_lowest=...)` and `drop(errors="ignore")`.
   `Series(series, index=...)` looks the values up by the new labels and `Series.map` matches a key only when it equals the value exactly, as pandas does.
@@ -266,6 +267,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix `Series.isin` of a list that mixes text with other values to match the values of the column's own type, where it raised.
 - Fix the grouped `col(...).quantile` and `percentile` aggregates to give what `np.quantile` gives on each group, infinities included; `GroupBy.quantile` keeps pandas' group formula.
 - Fix `explode` of a null list cell whose offsets span items, which gave those items in place of one missing value.
+- Fix `write_table` of a float list column with a NaN or infinite item, which raised; the item is stored as the `"NaN"`, `"Infinity"` or `"-Infinity"` string a float cell uses.
 - Fix reductions, `group_by`, mask filters, fills, string ops, sorts and the `Series` kernels on a chunked, dictionary, constant or selection column, and read these columns without a full copy.
   A row that is null at any layer is null, a constant string column reads as its value in place of null, `nunique` does not count a null dictionary entry and `sum`, `min`, `max` and `product` of an empty or all-null column give 0 or 1 in place of None.
   `rank`, `duplicated`, `is_in`, `take` and `materialize` work on a constant column at any depth, a variance of very large values in a long column is no longer inf and `describe` gives the right mean of an integer column whose sum passes the int64 range.

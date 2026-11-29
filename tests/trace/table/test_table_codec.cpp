@@ -771,16 +771,16 @@ TEST_SUITE("trace::table codec") {
             dstd::Vector<dstd::String>{"[\"a\",\"b\"]", "[]", "[null,\"c\"]"});
     }
 
-    TEST_CASE("a List column with a NaN element is refused, not aborted") {
+    TEST_CASE("a List column with NaN and infinite elements is written") {
         TestEnvironment env(0);
-        const double items[] = {1.0, std::nan("")};
-        Series child = Series::flat_f64(items, 2);
-        const std::int32_t offsets[] = {0, 2};
+        const double items[] = {1.0, std::nan(""), INF, -INF};
+        Series child = Series::flat_f64(items, 4);
+        const std::int32_t offsets[] = {0, 4};
         Series list = Series::list(offsets, std::move(child));
         const dstd::Path path = env.dir() / "nan_list.pfw";
-        auto written = write_list_table(path.str(), "xs", std::move(list), 1);
-        REQUIRE_FALSE(written.has_value());
-        CHECK(code_of(written.error()) == common::ErrorCode::InvalidArgument);
+        CHECK(list_cells(path, "xs", std::move(list), 1) ==
+              dstd::Vector<dstd::String>{
+                  "[1.0,\"NaN\",\"Infinity\",\"-Infinity\"]"});
     }
 
     TEST_CASE("a List column with a dictionary child writes its values") {
@@ -1021,15 +1021,40 @@ TEST_SUITE("trace::table codec") {
             write_text(path.str(), text);
             return read_table(path.str());
         };
-        CHECK(read_cell("int8", "[1,2]").has_value());
-        CHECK_FALSE(read_cell("int8", "[200]").has_value());
-        CHECK_FALSE(read_cell("int8", "[\"1\"]").has_value());
-        CHECK_FALSE(read_cell("int8", "[1.5]").has_value());
-        CHECK_FALSE(read_cell("int8", "7").has_value());
-        CHECK_FALSE(read_cell("string", "[1]").has_value());
-        CHECK_FALSE(read_cell("bool", "[0]").has_value());
-        CHECK_FALSE(read_cell("uint8", "[-1]").has_value());
-        CHECK_FALSE(read_cell("int8", "[[1]]").has_value());
+        const struct {
+            const char* dtype;
+            const char* cell;
+            bool reads;
+        } cases[] = {
+            {"int8", "[1,2]", true},
+            {"int8", "[200]", false},
+            {"int8", "[\"1\"]", false},
+            {"int8", "[1.5]", false},
+            {"int8", "7", false},
+            {"string", "[1]", false},
+            {"bool", "[0]", false},
+            {"uint8", "[-1]", false},
+            {"int8", "[[1]]", false},
+            {"float16", "[65504,\"NaN\",\"-Infinity\"]", true},
+            {"float16", "[65520]", false},
+            {"decimal128(5, 2)", "[\"-123.45\",\"1.5\",\"7\"]", true},
+            {"decimal128(39, 2)", "[\"1\"]", false},
+            {"timestamp[ns, tz=]", "[1]", false},
+            {"timestamp[ps]", "[1]", false},
+            {"date32", "[19000]", true},
+            {"date32", "[3000000000]", false},
+        };
+        for (const auto& c : cases) {
+            CAPTURE(dstd::StringView(c.dtype));
+            CAPTURE(dstd::StringView(c.cell));
+            CHECK(read_cell(c.dtype, c.cell).has_value() == c.reads);
+        }
+        const char* bad_decimals[] = {"[\"1234.5\"]", "[\"1.234\"]", "[1.5]",
+                                      "[\"1e3\"]", "[\"-\"]"};
+        for (const char* cell : bad_decimals) {
+            CAPTURE(dstd::StringView(cell));
+            CHECK_FALSE(read_cell("decimal128(5, 2)", cell).has_value());
+        }
         auto unknown = read_cell("decimal", "[1]");
         REQUIRE_FALSE(unknown.has_value());
         CHECK(code_of(unknown.error()) == common::ErrorCode::Parse);
@@ -1042,17 +1067,11 @@ TEST_SUITE("trace::table codec") {
         const struct {
             const char* dtype;
             const char* cell;
-        } bad[] = {{"int32", "[1 2]"},
-                   {"int32", "[1]junk"},
-                   {"int32", "[1,2"},
-                   {"uint64", "[01]"},
-                   {"int32", "[01]"},
-                   {"float32", "[3.5e38]"},
-                   {"float64", "[1e999]"},
-                   {"float64", "[\"NaN\"]"},
-                   {"float64", "[\"Infinity\",\"-Infinity\"]"},
-                   {"string", "[\"a\" \"b\"]"},
-                   {"bool", "[true false]"}};
+        } bad[] = {{"int32", "[1 2]"},          {"int32", "[1]junk"},
+                   {"int32", "[1,2"},           {"uint64", "[01]"},
+                   {"int32", "[01]"},           {"float32", "[3.5e38]"},
+                   {"float64", "[1e999]"},      {"float64", "[\"nan\"]"},
+                   {"string", "[\"a\" \"b\"]"}, {"bool", "[true false]"}};
         for (const auto& c : bad) {
             CAPTURE(dstd::StringView(c.cell));
             dstd::String text = header_line(list_header("v", c.dtype, 2));

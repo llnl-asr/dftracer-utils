@@ -215,10 +215,13 @@ def test_write_table_stores_list_columns(tmp_path):
     restored = back.to_pandas()
     assert restored["tags"].tolist() == [["x", "y"], [], None]
     assert restored["n"].tolist() == [[1, 2], [3], [None]]
-    with pytest.raises(Exception, match="NaN"):
-        DataFrame({"f": [[math.nan]]}).write_table(
-            os.fspath(tmp_path / "bad"), name="b", options=TraceWriteOptions(build_index=False)
-        )
+    DataFrame({"f": [[math.nan, math.inf]]}).write_table(
+        os.fspath(tmp_path / "nan.pfw.gz"), name="b", options=TraceWriteOptions(build_index=False)
+    )
+    assert (
+        str(TraceViewer(os.fspath(tmp_path / "nan.pfw.gz")).collect()["f"].to_list())
+        == "[[nan, inf]]"
+    )
 
 
 _TYPED_LISTS = [
@@ -319,8 +322,7 @@ _BAD_CELLS = [
     ("int32", "[01]"),
     ("float32", "[3.5e38]"),
     ("float64", "[1e999]"),
-    ("float64", '["NaN"]'),
-    ("float64", '["Infinity","-Infinity"]'),
+    ("float64", '["nan"]'),
     ("string", '["a" "b"]'),
     ("bool", "[true false]"),
 ]

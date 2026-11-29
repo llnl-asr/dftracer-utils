@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_TABLE_TABLE_HEADER_H
 
 #include <dftracer/utils/common/versions.h>
+#include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
@@ -39,6 +40,10 @@ struct Field {
     unsigned bits = 64;
     /// The element kind of a List: Int, UInt, Float, Bool or String.
     Kind elem_kind = Kind::String;
+    /// The element type of a List whose JSON kind does not name it: float16
+    /// (Float), date32, date64 and timestamp (Int, the stored count) and
+    /// decimal128 (String, the exact text). Unknown otherwise.
+    dataframe::DataType item;
     bool nulls_ok = true;  ///< false for a numpy integer or bool dtype
     // What parts of one table must share, as the header spells it.
     dstd::String dtype;
@@ -57,6 +62,10 @@ struct Header {
     dstd::Vector<Field> fields;
     dstd::Vector<dstd::String> index;  ///< the index level names
 };
+
+/// The elem_dtype name of a list of `item`, or empty for an item type a
+/// table cannot store.
+dstd::String item_dtype_name(const dataframe::DataType& item);
 
 /// The reason two headers cannot be parts of one table, or none when they can:
 /// the fields must agree on name, dtype, ordered, elem, elem_dtype, arrow_type

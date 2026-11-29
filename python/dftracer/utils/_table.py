@@ -30,7 +30,7 @@ from ._convert import (
     texts,
 )
 from ._dataframe import DataFrame, _bound
-from ._enums import DType
+from ._enums import DType, unit_letters
 from ._sink import _raw_columns
 
 if TYPE_CHECKING:
@@ -276,13 +276,19 @@ def _column(frame: DataFrame, name: str) -> Series:
 
 def _item_dtype(native: Series) -> str | None:
     """The header name of the items of a list column: ``int8`` .. ``uint64``,
-    ``float32``, ``float64``, ``bool`` or ``string``; None for items a table
-    cannot store."""
-    t = DType(flat(native).child(0).type)
-    if t.is_integer or t in (DType.FLOAT32, DType.FLOAT64):
+    ``float16``, ``float32``, ``float64``, ``bool``, ``string``, ``date32``,
+    ``date64``, ``timestamp[unit]`` or ``timestamp[unit, tz=zone]`` and
+    ``decimal128(precision, scale)``; None for items a table cannot store."""
+    child = flat(native).child(0)
+    t = DType(child.type)
+    if t.is_integer or t.is_float or t in (DType.BOOL, DType.DATE32, DType.DATE64):
         return t.name.lower()
-    if t == DType.BOOL:
-        return "bool"
+    if t == DType.TIMESTAMP:
+        unit = unit_letters(child.time_unit)
+        return f"timestamp[{unit}, tz={child.timezone}]" if child.timezone else f"timestamp[{unit}]"
+    if t == DType.DECIMAL128:
+        precision, scale = child._decimal
+        return f"decimal128({precision}, {scale})"
     return "string" if t.is_text else None
 
 
@@ -779,18 +785,19 @@ def _typed_empty(schema: dict[str, DType], header: Header | None = None) -> Data
     not one a table reads. A list column takes its item type from the ``header``
     field of that name. A streamed plan that filters every row out sends no
     morsel, so its collect has no columns of its own."""
+    from ._series import _item_of, _typed_list_like
+
     if not schema:
         return None
     fields = {str(f["name"]): f for f in (header or {}).get("fields", [])}
     columns = []
     for name, t in schema.items():
         if t in _LIST_TYPES:
-            try:
-                items = DType[str(fields[name]["elem_dtype"]).upper()]
-            except KeyError:
+            item = _item_of(str(fields.get(name, {}).get("elem_dtype", "")))
+            if item is None:
                 return None
             ends = cast("Series[int]", _ext._series_from_list([], int(DType.INT64)))
-            columns.append(_ext._series_list_of(_ext._series_from_list([], int(items)), ends))
+            columns.append(_ext._series_list_of(_typed_list_like(item).child(0), ends))
         elif t.is_integer or t.is_float or t in (DType.BOOL, DType.STRING):
             columns.append(_ext._series_from_list([], int(t)))
         else:

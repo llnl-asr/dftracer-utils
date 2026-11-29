@@ -7,6 +7,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/decimal_text.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dstd/string.h>
@@ -18,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 // Confirms the new logical types compute, not just round-trip: Float16
@@ -190,6 +192,64 @@ void check_binary_merge(TypeId type, dstd::StringView what) {
 }  // namespace
 
 TEST_SUITE("dataframe_types_compute") {
+    TEST_CASE("decimal text round trips at every scale sign") {
+        const auto text_of = [](I128 v, std::int32_t scale) {
+            dstd::String out;
+            append_decimal128(out, v, scale);
+            return out;
+        };
+        const I128 max38 = static_cast<I128>(pow10_u128(38) - 1);
+        const struct {
+            I128 v;
+            std::int32_t precision;
+            std::int32_t scale;
+            const char* text;
+        } cases[] = {
+            {-1230, 5, 2, "-12.30"},
+            {5, 5, 2, "0.05"},
+            {0, 5, 2, "0.00"},
+            {12, 5, -2, "1200"},
+            {0, 5, -2, "0"},
+            {-7, 5, 0, "-7"},
+            {max38, 38, 0, "99999999999999999999999999999999999999"},
+            {-max38, 38, 38, "-0.99999999999999999999999999999999999999"}};
+        for (const auto& c : cases) {
+            CAPTURE(dstd::StringView(c.text));
+            CHECK(text_of(c.v, c.scale) == c.text);
+            const auto back = parse_decimal128(c.text, c.precision, c.scale);
+            REQUIRE(back.has_value());
+            CHECK(*back == c.v);
+        }
+        const struct {
+            const char* text;
+            std::int32_t scale;
+            dstd::Optional<I128> value;
+        } parses[] = {{"0.000", -2, I128{0}},       {"1.50", 1, I128{15}},
+                      {"1250", -2, dstd::nullopt},  {"1.25", 1, dstd::nullopt},
+                      {"100000", 0, dstd::nullopt}, {"1e3", 0, dstd::nullopt},
+                      {"+1", 0, dstd::nullopt},     {".5", 1, dstd::nullopt},
+                      {"5.", 1, dstd::nullopt}};
+        for (const auto& c : parses) {
+            CAPTURE(dstd::StringView(c.text));
+            CHECK(parse_decimal128(c.text, 5, c.scale) == c.value);
+        }
+        CHECK(
+            text_of(static_cast<I128>(static_cast<U128>(1) << 127), 0).size() ==
+            40);
+    }
+
+    TEST_CASE("a double narrows to float16 with one rounding") {
+        const double tie = 1.0 + std::ldexp(1.0, -11);
+        const double nudge = std::ldexp(1.0, -40);
+        CHECK(double_to_half(tie) == 0x3C00);
+        CHECK(double_to_half(tie + nudge) == 0x3C01);
+        CHECK(double_to_half(tie - nudge) == 0x3C00);
+        CHECK(double_to_half(-(tie + nudge)) == 0xBC01);
+        CHECK(double_to_half(65504.0) == 0x7BFF);
+        CHECK(double_to_half(1e300) == 0x7C00);
+        CHECK(double_to_half(1.5) == 0x3E00);
+    }
+
     TEST_CASE("Float16 arithmetic promotes to Float32 and computes exactly") {
         Series a =
             make_float16(dftu_utils_test::span_of<float>({1.5f, 2.5f, -3.0f}));

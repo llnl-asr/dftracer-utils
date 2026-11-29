@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/trace/table/table_header.h>
 
+#include <iterator>
 #include <utility>
 
 namespace dftracer::utils::trace::table::detail {
@@ -80,9 +81,72 @@ bool read_sized(dstd::StringView name, dstd::StringView prefix, Kind k,
     return true;
 }
 
-// The kind and width of the element dtype names a list header carries.
-bool read_elem_dtype(dstd::StringView name, Kind& kind, unsigned& bits) {
+constexpr dstd::StringView UNIT_LETTERS[] = {"s", "ms", "us", "ns"};
+
+dstd::Optional<dataframe::TimeUnit> unit_of(dstd::StringView letters) {
+    for (std::size_t u = 0; u < std::size(UNIT_LETTERS); ++u)
+        if (letters == UNIT_LETTERS[u])
+            return static_cast<dataframe::TimeUnit>(u);
+    return dstd::nullopt;
+}
+
+// A small signed decimal integer, such as a decimal precision or scale.
+bool read_int(dstd::StringView text, std::int32_t& out) {
+    const bool negative = !text.empty() && text.front() == '-';
+    if (negative) text.remove_prefix(1);
+    if (text.empty() || text.size() > 4) return false;
+    std::int32_t v = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (c - '0');
+    }
+    out = negative ? -v : v;
+    return true;
+}
+
+// timestamp[unit] or timestamp[unit, tz=zone].
+bool read_timestamp(dstd::StringView name, dataframe::DataType& item) {
+    constexpr dstd::StringView OPEN = "timestamp[";
+    if (!name.starts_with(OPEN) || !name.ends_with("]")) return false;
+    dstd::StringView body = name.substr(OPEN.size());
+    body.remove_suffix(1);
+    dstd::StringView zone;
+    if (const auto comma = body.find(", tz=");
+        comma != dstd::StringView::npos) {
+        zone = body.substr(comma + 5);
+        body = body.substr(0, comma);
+        if (zone.empty()) return false;
+    }
+    const auto unit = unit_of(body);
+    if (!unit) return false;
+    item = dataframe::timestamp(*unit, dstd::String(zone));
+    return true;
+}
+
+// decimal128(precision, scale), with 0 < precision <= 38.
+bool read_decimal(dstd::StringView name, dataframe::DataType& item) {
+    constexpr dstd::StringView OPEN = "decimal128(";
+    if (!name.starts_with(OPEN) || !name.ends_with(")")) return false;
+    dstd::StringView body = name.substr(OPEN.size());
+    body.remove_suffix(1);
+    const auto comma = body.find(", ");
+    if (comma == dstd::StringView::npos) return false;
+    std::int32_t precision = 0;
+    std::int32_t scale = 0;
+    if (!read_int(body.substr(0, comma), precision) ||
+        !read_int(body.substr(comma + 2), scale) || precision <= 0 ||
+        precision > 38)
+        return false;
+    item = dataframe::decimal128(precision, scale);
+    return true;
+}
+
+// The kind, width and item type of the element dtype names a list header
+// carries.
+bool read_elem_dtype(dstd::StringView name, Kind& kind, unsigned& bits,
+                     dataframe::DataType& item) {
     bits = 64;
+    item = dataframe::DataType{};
     if (name == "bool") {
         kind = Kind::Bool;
         return true;
@@ -91,9 +155,25 @@ bool read_elem_dtype(dstd::StringView name, Kind& kind, unsigned& bits) {
         kind = Kind::String;
         return true;
     }
-    if (name == "float32" || name == "float64") {
+    if (name == "float16" || name == "float32" || name == "float64") {
         kind = Kind::Float;
-        bits = name == "float32" ? 32 : 64;
+        bits = name == "float16" ? 16 : name == "float32" ? 32 : 64;
+        if (bits == 16) item = dataframe::scalar(dataframe::TypeId::Float16);
+        return true;
+    }
+    if (name == "date32" || name == "date64") {
+        kind = Kind::Int;
+        bits = name == "date32" ? 32 : 64;
+        item = dataframe::scalar(bits == 32 ? dataframe::TypeId::Date32
+                                            : dataframe::TypeId::Date64);
+        return true;
+    }
+    if (read_timestamp(name, item)) {
+        kind = Kind::Int;
+        return true;
+    }
+    if (read_decimal(name, item)) {
+        kind = Kind::String;
         return true;
     }
     return read_sized(name, "int", Kind::Int, kind, bits) ||
@@ -150,7 +230,7 @@ dstd::Optional<Field> resolve(const RawField& raw) {
     if (base == "object") {
         if (raw.has_elem_dtype) {
             f.kind = Kind::List;
-            if (!read_elem_dtype(raw.elem_dtype, f.elem_kind, f.bits))
+            if (!read_elem_dtype(raw.elem_dtype, f.elem_kind, f.bits, f.item))
                 return dstd::nullopt;
             return f;
         }
@@ -331,7 +411,9 @@ dstd::Result<Header> parse_header(json::Value& args) {
                 return common::make_error<
                     "field {} has the invalid elem_dtype {}, which a list "
                     "field must name as int8 to int64, uint8 to uint64, "
-                    "float32, float64, bool or string">(
+                    "float16, float32, float64, bool, string, date32, date64, "
+                    "timestamp[unit] or timestamp[unit, tz=zone], or "
+                    "decimal128(precision, scale)">(
                     ErrorCode::Parse, dstd::StringView(raw.name),
                     dstd::StringView(raw.elem_dtype));
             return common::make_error<"field {} has the unsupported dtype {}">(
@@ -355,6 +437,45 @@ dstd::String text_disagreement(dstd::StringView key, dstd::StringView name,
 }
 
 }  // namespace
+
+dstd::String item_dtype_name(const dataframe::DataType& item) {
+    using dataframe::TypeId;
+    switch (item.id) {
+        case TypeId::Bool:
+        case TypeId::Int8:
+        case TypeId::Int16:
+        case TypeId::Int32:
+        case TypeId::Int64:
+        case TypeId::Uint8:
+        case TypeId::Uint16:
+        case TypeId::Uint32:
+        case TypeId::Uint64:
+        case TypeId::Float32:
+        case TypeId::Float64:
+        case TypeId::String:
+            return dstd::String(dataframe::type_name(item.id));
+        case TypeId::LargeString:
+            return "string";
+        case TypeId::Float16:
+            return "float16";
+        case TypeId::Date32:
+            return "date32";
+        case TypeId::Date64:
+            return "date64";
+        case TypeId::Timestamp: {
+            const dstd::StringView unit =
+                UNIT_LETTERS[static_cast<std::size_t>(item.time_unit())];
+            if (item.timezone().empty())
+                return dstd::fmt<"timestamp[{}]">(unit);
+            return dstd::fmt<"timestamp[{}, tz={}]">(unit, item.timezone());
+        }
+        case TypeId::Decimal128:
+            return dstd::fmt<"decimal128({}, {})">(item.decimal_precision(),
+                                                   item.decimal_scale());
+        default:
+            return {};
+    }
+}
 
 dstd::Optional<dstd::String> disagreement(const Header& a, const Header& b) {
     if (a.fields.size() != b.fields.size())

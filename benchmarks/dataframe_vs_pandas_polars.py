@@ -226,7 +226,7 @@ def build_cases(
         con.register("tr", trace)
 
     def sql(q: str) -> Callable[[], object]:
-        return lambda: con.execute(q).fetch_arrow_table()
+        return lambda: con.sql(q).to_arrow_table()
 
     cases: Dict[str, Dict[str, Any]] = {
         "filter v > 0.5": {

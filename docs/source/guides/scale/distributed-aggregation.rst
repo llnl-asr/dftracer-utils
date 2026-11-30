@@ -13,9 +13,9 @@ Combine aggregations across ranks
 
 This is the fan-out/fan-in pattern behind ``dftracer_view``'s distributed
 ``--group-by``/``--agg``/``--counters`` modes (see
-``src/dftracer/utils/cli/dftracer_view.cpp``). ``View`` carries no MPI (or
-any transport) dependency itself - moving the partial bytes between ranks is
-the caller's job.
+``src/dftracer/utils/cli/dftracer_view.cpp``). ``View`` carries no MPI or
+transport dependency itself. Moving the partial bytes between ranks is the
+caller's job.
 
 The pattern
 -----------
@@ -24,17 +24,17 @@ The pattern
    ``group_by``/``agg`` plan as every other rank.
 2. Each rank calls ``aggregate_partial()``, which scans its slice once and
    returns an opaque serialized partial (running count/sum/central-moment/sketch
-   accumulators, not finalized values - so merging is exact for mean, stddev,
-   and percentiles, unlike re-combining already-finalized per-rank numbers). The
+   accumulators rather than finalized values). Merging is exact for mean,
+   stddev, and percentiles, unlike re-combining finalized per-rank numbers. The
    moments are central (about a running mean), so a stddev stays accurate when the
    mean is large next to the spread.
 3. The partials travel to a coordinator (MPI, dask, a shared file, ...).
 4. The coordinator combines them with **one** of:
 
-   - ``merge_partials(partials)`` - a materialized-collect result, as a
+   - ``merge_partials(partials)`` returns a materialized-collect result as a
      ``DataFrame``.
-   - ``merge_counter_partials(partials, sink)`` - the streamed ``ph=2``
-     counter form, written to an ``ExportSink`` (C++-only; no Python binding).
+   - ``merge_counter_partials(partials, sink)`` writes the streamed ``ph=2``
+     counter form to an ``ExportSink`` (C++-only; no Python binding).
 
 No rank rescans the trace files to produce the combined result.
 
@@ -70,8 +70,10 @@ No rank rescans the trace files to produce the combined result.
              merger.merge_partials(partials);
 
       For the streamed counter-trace form, merge into an ``ExportSink`` instead.
-      ``ExportSink`` is abstract (just ``write(std::string_view)``); implement a
-      small one, or write to a file/gzip sink - see :doc:`../analysis/views`:
+      ``ExportSink`` is abstract with a single ``write(std::string_view)``
+      method.
+      Implement a small sink, or write to a file or gzip sink as shown in
+      :doc:`../analysis/views`:
 
       .. code-block:: cpp
 
@@ -103,22 +105,22 @@ No rank rescans the trace files to produce the combined result.
          table = merger.merge_partials(all_partials)   # DataFrame
 
 The merging view's ``group_by``/``agg`` plan must match the shape the partials
-were produced with; a mismatched plan produces a meaningless (or empty)
-result. The files passed to the merging view are not scanned - they are only
-needed to resolve schema/index context - so any view built with the same plan
+were produced with; a mismatched plan produces a meaningless or empty result.
+The files passed to the merging view are not scanned, because they are only
+needed to resolve schema and index context. Any view built with the same plan
 over the same base file set works as the merge target.
 
 Distributed materialized-rollup terminals
 ------------------------------------------
 
-When the aggregation should also be **persisted** (so a later matching
-``collect()`` reads it back instead of rescanning), use the rollup pair
+When the aggregation should also be **persisted** so a later matching
+``collect()`` reads it back instead of rescanning, use the rollup pair
 instead of a plain in-memory merge:
 
 - ``materialize_partials(partials)`` (C++: public on ``View``; Python:
-  ``TraceViewer.materialize_partials``) - reduces the gathered partials and
-  writes the rollup, without any rank rescanning.
-- ``reconstruct_if_cached()`` - reads a subsuming rollup back as a native
+  ``TraceViewer.materialize_partials``): Reduces the gathered partials and
+  writes the rollup without any rank rescanning.
+- ``reconstruct_if_cached()``: Reads a subsuming rollup back as a native
   ``DataFrame``, or returns ``std::nullopt``/``None`` on a cache miss, so a
   caller can choose "read the cached rollup" vs. "recompute" without running a
   scan to find out.
@@ -156,10 +158,12 @@ Reading a distributed aggregation index in shard ranges
 
 ``collect_index_records(shard_begin, shard_end, progress)`` reads an already-built
 aggregation index's three record families (``regular``, ``aggregated``,
-``counters``) in one pass over a shard range, so distributed callers can fan
-disjoint shard ranges across workers and concatenate the results instead of
-each worker reading the whole index. Counters are only read when the range
-starts at shard 0 (they are not shard-partitioned the same way).
+``counters``) in one pass over a shard range.
+Distributed callers can fan disjoint shard ranges across workers and
+concatenate the results.
+Then no worker reads the whole index.
+Counters are only read when the range starts at shard 0.
+They are not shard-partitioned the same way.
 
 .. tab-set::
 
@@ -184,16 +188,24 @@ starts at shard 0 (they are not shard-partitioned the same way).
 ``shard_end`` defaults to covering every shard (4096 in C++; ``<= 0`` in
 Python). ``progress`` is a ``(done, total)`` callback over shard units.
 
-On a Dask cluster, ``DaskTraceViewer.index_record_futures(map_fn=None,
-progress=None, *, native=False)`` does this split for you. It gives one future per worker
-(``client.nthreads()``), each over a disjoint shard range, and does not gather
-them. ``map_fn`` runs on the worker on that range's
-``IndexRecords`` of pyarrow tables, so a worker can
-turn them into what the caller needs before anything moves; it must be a
-top-level function a process cluster can pickle. ``progress`` names a phase
-that the workers publish their progress under, for a ``ProgressAggregator``.
-With ``native=True`` the records are native ``DataFrame`` frames, with no
-pyarrow conversion on the worker, and ``map_fn`` reads those.
+On a Dask cluster, ``DaskTraceViewer.index_record_futures(map_fn=None, progress=None, *, native=False)`` does this split for you.
+It gives one future per worker (``client.nthreads()``), each over a disjoint shard range, and does not gather them.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - Option
+     - What it does
+   * - ``map_fn``
+     - Runs on the worker on that range's ``IndexRecords`` of pyarrow tables.
+       So a worker can turn them into what the caller needs before anything moves.
+       It must be a top-level function a process cluster can pickle.
+   * - ``progress``
+     - Names a phase that the workers publish their progress under, for a ``ProgressAggregator``.
+   * - ``native=True``
+     - The records are native ``DataFrame`` frames, with no pyarrow conversion on the worker.
+       ``map_fn`` reads those.
 
 .. code-block:: python
 
@@ -217,19 +229,76 @@ pyarrow conversion on the worker, and ``map_fn`` reads those.
 a ``map_fn`` and concatenates each record family.
 
 ``discover_trace_files(path, recursive=False)`` lists the files the indexer
-reads: a directory is scanned with the indexer's input patterns and skips its
-index and output folders, and a glob or a file is kept only when its name
-matches those patterns. A glob takes every folder it matches.
-When the files hold both traces and dftu.table files, such as checkpoints written next to the traces, the tables are left out.
+reads.
+A directory is scanned with the indexer's input patterns and skips its index
+and output folders.
+A glob or a file is kept only when its name matches those patterns.
+A glob takes every folder it matches.
+When the files hold both traces and dftu.table files, the tables are left out.
+Checkpoints written next to the traces are an example.
+
+Run across ranks with MPI
+-------------------------
+
+The CLI tools can spread a flamegraph, a counter extraction, or an aggregation across MPI ranks without user transport code.
+Under ``mpirun``, each rank folds a partial over its slice of the input, partials are gathered, and rank 0 merges them into the final output.
+This path is CLI-only and requires an MPI build.
+
+``dftracer_view`` distributes these modes:
+
+- ``--flamegraph``
+- ``--counters``
+- the aggregate modes (``--group-by`` and ``--agg``)
+
+Every other mode, such as ``--call-tree``, runs on rank 0 only.
+See :doc:`distributed-index` for cross-node indexing via dask.
+
+Build with MPI enabled
+~~~~~~~~~~~~~~~~~~~~~~
+
+MPI support is off by default. Configure with ``DFTRACER_UTILS_ENABLE_MPI=ON``:
+
+.. code-block:: bash
+
+   cmake -S . -B build -DDFTRACER_UTILS_ENABLE_MPI=ON
+   cmake --build build
+
+That option builds ``libdftracer_utils_comm_mpi``, which the tools load at run time so the tools do not link MPI directly.
+``dftracer_view``, ``dftracer_genesis_gen_dist`` and ``dftracer_replay`` run under any MPI or PMIx launcher, or as one rank when started without a launcher.
+
+- Set ``DFTRACER_UTILS_COMM_PATH`` to the directory holding ``libdftracer_utils_comm_mpi`` if it is not next to the tools or on the loader path.
+- ``--comm local|mpi|auto`` or ``DFTRACER_UTILS_COMM`` selects the backend.
+- The default ``auto`` uses MPI under a launcher and local otherwise.
+
+MVAPICH2 sets up a per-node communicator with blocking calls inside the 16th collective on a communicator, including nonblocking ones.
+Two groups whose calls start in a different order on different ranks can deadlock there.
+When the backend starts MPI, it sets ``MV2_USE_SHMEM_COLL=0`` first unless that variable is already set.
+A program that starts MPI itself must set ``MV2_USE_SHMEM_COLL=0`` before calling ``MPI_Init``; the backend logs a warning if it finds MVAPICH2 without it.
+Other MPI libraries ignore the variable.
+
+Invoke across ranks
+~~~~~~~~~~~~~~~~~~~
+
+Launch ``dftracer_view`` under ``mpirun`` or your scheduler's launcher with the rank count:
+
+.. code-block:: bash
+
+   mpirun -n 32 dftracer_view --flamegraph ./traces/*.pfw.gz -o flamegraph.ndjson
+
+Each rank indexes and folds its slice into a partial, and rank 0 gathers and merges the partials into the final NDJSON flamegraph.
+``--counters`` emits merged counter events and ``--group-by``/``--agg`` prints the merged table in the same way.
+The output path must sit on a filesystem visible to rank 0.
+Pass ``--no-auto-index`` to skip the per-rank index build.
 
 See also
 --------
 
-- :doc:`../analysis/views` - the ``View`` builder and terminal reference this
+- :doc:`../analysis/views` for the ``View`` builder and terminal reference this
   guide's fan-in pattern sits on top of.
-- :doc:`distributed-index` - build and query an index across ranks/workers;
-  a shard-set query is the in-process form of this same partial fan-in,
+- :doc:`distributed-index` to build and query an index across ranks or workers.
+  A shard-set query is the in-process form of this same partial fan-in,
   run over immutable index shards.
-- :doc:`mpi` - the distributed CLI modes of ``dftracer_view`` (``--flamegraph``,
-  ``--counters``, ``--group-by``/``--agg``); this guide's pattern is
-  transport-agnostic and not tied to it.
+- :doc:`../../cli` for ``dftracer_view --call-tree``, ``--flamegraph``, and the
+  full option list.
+- :doc:`../runtime/memory-budget` for ``suggested_nodes`` from the budget advice
+  that sizes how wide to run.

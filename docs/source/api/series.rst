@@ -7,7 +7,7 @@ Series
 the DataFrame engine plus NumPy-style ``+ - * /`` and ``s[i]`` / ``s[a:b]``
 indexing, the ``np.asarray`` protocol, and Arrow/pandas/NumPy/polars
 conversion at the edge. It is the column counterpart of
-:doc:`DataFrame <dataframe>` - ``df["col"]`` returns one.
+:doc:`DataFrame <dataframe>`. Indexing ``df["col"]`` returns a ``Series``.
 
 .. code-block:: python
 
@@ -20,7 +20,7 @@ conversion at the edge. It is the column counterpart of
 
 For the full operation catalog (reducers, element-wise kernels, scan/window
 ops, string ops) with C++/Python tabs, see :doc:`../guides/data/series` and
-:doc:`../guides/core/columnar-ops`. This page is the generated reference.
+:doc:`../guides/data/dataframe`. This page is the generated reference.
 
 Type relationships
 ------------------

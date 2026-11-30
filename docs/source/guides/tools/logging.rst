@@ -106,12 +106,12 @@ level.
 Trace-level logging (and the coroutine auto-tracing it enables) is compiled
 in by default; a minimal build can strip it entirely with
 ``-DDFTRACER_UTILS_LOGGER_LEVEL_TRACE=OFF`` at configure time. This only
-controls whether trace calls compile to nothing - the runtime level (``off``
+controls whether trace calls compile to nothing. The runtime level (``off``
 by default effectively, since the default level is ``info``) still gates
 whether they print.
 
 See also
 --------
 
-- :doc:`../../getting-started/index` - the build presets, including
+- :doc:`../../getting-started/index`: the build presets, including
   ``debug`` (verbose logging enabled by default).

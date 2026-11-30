@@ -1,9 +1,10 @@
-:description: Command-line tools and building blocks for preparing, replaying and generating traces.
+:description: Command-line tools and building blocks to compress, split, replay and convert traces and to read JSON and YAML.
 
-Standalone tools
-================
+Tools
+=====
 
-Command-line tools and building blocks for preparing, replaying and generating traces.
+Command-line tools and building blocks to compress, split, replay and convert
+traces and to read JSON and YAML.
 
 .. grid:: 1 1 2 2
    :gutter: 3
@@ -20,17 +21,11 @@ Command-line tools and building blocks for preparing, replaying and generating t
 
       Stream large files in batches, edit records and write them back.
 
-   .. grid-item-card:: Replay a trace
-      :link: tools/replay
-      :link-type: doc
-
-      Re-run the recorded I/O for real or as timed sleeps.
-
-   .. grid-item-card:: Generate a DLIO config
+   .. grid-item-card:: Simulate and replay a workload
       :link: tools/dlio-config
       :link-type: doc
 
-      Fit timing distributions from traces into a DLIO config.
+      Fit timing distributions into a DLIO config, or re-run the recorded I/O.
 
    .. grid-item-card:: Distributions from genesis
       :link: tools/genesis-gen-dist
@@ -44,19 +39,13 @@ Command-line tools and building blocks for preparing, replaying and generating t
 
       Set the log level and color from Python, the CLI or C++.
 
-   .. grid-item-card:: Utility building blocks
-      :link: ../utilities
-      :link-type: doc
-
-      File I/O, filesystem, hashing and reader components.
+For every flag of every tool, see :doc:`../cli`.
 
 .. toctree::
    :hidden:
 
    io/compression
    io/formats
-   tools/replay
    tools/dlio-config
    tools/genesis-gen-dist
    tools/logging
-   ../utilities

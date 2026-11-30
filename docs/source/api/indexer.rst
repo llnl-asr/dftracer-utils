@@ -26,25 +26,55 @@ How the indexer types relate:
    :undoc-members:
    :show-inheritance:
 
-Every index build makes the aggregation tier, with one standard config: 1 s
-windows, the percentile sketches on, and the file hash in the key. The
-aggregation knobs (``time_interval_ms``, ``group_keys``,
-``compute_percentiles``, ``group_by_file``) are
-fields of :class:`~dftracer.utils.index.AggregationConfig`, not direct ``Indexer``
-arguments, and ``aggregation_config=AggregationConfig(...)`` customizes the
-tier. There is no switch that turns it off. A tier built with the percentile
-sketches also serves a config that differs only by
-``compute_percentiles=False``: the root keeps its sketches, and a changed file
-is rebuilt with them. Any other change to the config rebuilds the tier.
+.. code-block:: python
 
-Three arguments steer what the build keeps. ``extensions`` picks the pruning
-extensions from ``"zonemap"``, ``"bloom"``, ``"counts"`` and ``"postings"``
-(all four by default). ``schema`` names the record schema of every trace, as a
-registered id or a ``RecordSchema`` class, and ``None`` detects it per file.
-``memory_budget`` takes bytes or a size such as ``"4GB"`` and bounds what the
-build holds at once. ``require_bloom`` takes ``True`` or a
-:class:`~dftracer.utils.index.BloomConfig`, and ``checkpoint_size`` takes bytes or a
-size string.
+   from dftracer.utils.index import Indexer
+
+   # An indexer over a directory of traces (or pass a file or a list)
+   indexer = Indexer("/path/to/traces")
+
+   # See what is already indexed vs. what needs work (builds nothing)
+   status = indexer.status()
+   print(f"Total files: {status.total_files}")
+   print(f"Ready: {len(status.ready)}, Needs work: {len(status.needs_work)}")
+
+   # Build what is missing or stale; a no-op when fresh
+   status = indexer.ensure()
+
+   # Get a checkpoint indexer for a single file
+   ci = indexer.get_checkpoint_indexer("/path/to/traces/trace.pfw.gz")
+   print(f"Max bytes: {ci.get_max_bytes()}")
+   print(f"Num lines: {ci.get_num_lines()}")
+
+Every index build makes the aggregation tier, with one standard config: 1 s windows, the percentile sketches on and the file hash in the key.
+The aggregation knobs (``time_interval_ms``, ``group_keys``, ``compute_percentiles``, ``group_by_file``) are fields of :class:`~dftracer.utils.index.AggregationConfig`, not direct ``Indexer`` arguments.
+``aggregation_config=AggregationConfig(...)`` customizes the tier.
+There is no switch that turns it off.
+
+A tier built with the percentile sketches also serves a config that differs only by ``compute_percentiles=False``.
+The root keeps its sketches, and a changed file is rebuilt with them.
+Any other change to the config rebuilds the tier.
+
+These arguments steer what the build keeps:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Argument
+     - What it takes
+   * - ``extensions``
+     - The pruning extensions from ``"zonemap"``, ``"bloom"``, ``"counts"`` and ``"postings"`` (all four by default).
+   * - ``schema``
+     - The record schema of every trace, as a registered id or a ``RecordSchema`` class.
+       ``None`` detects it per file.
+   * - ``memory_budget``
+     - Bytes or a size such as ``"4GB"``.
+       It bounds what the build holds at once.
+   * - ``require_bloom``
+     - ``True`` or a :class:`~dftracer.utils.index.BloomConfig`.
+   * - ``checkpoint_size``
+     - Bytes or a size string.
 
 AggregationConfig
 -----------------

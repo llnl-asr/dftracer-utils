@@ -8,11 +8,14 @@ Coroutines
    :doc:`../concepts/async-runtime` for the coroutine model and
    :doc:`../guides/pipelines/patterns` for task-oriented usage.
 
-The C++20 coroutine primitives in ``dftracer::utils::coro``: ``CoroTask``, the
-``Channel`` and ``Generator`` types, ``Scope`` for structured concurrency,
-the ``when_all`` / ``when_any`` / ``first_success`` / ``parallel_map`` combinators,
-the time operations ``sleep`` / ``with_timeout`` / ``with_deadline`` / ``retry``,
-and the waits ``AsyncEvent`` / ``AsyncLatch`` / ``AsyncSemaphore``.
+The C++20 coroutine primitives live in ``dftracer::utils::coro``:
+
+- ``CoroTask``
+- the ``Channel`` and ``Generator`` types
+- ``Scope`` for structured concurrency
+- the ``when_all`` / ``when_any`` / ``first_success`` / ``parallel_map`` combinators
+- the time operations ``sleep`` / ``with_timeout`` / ``with_deadline`` / ``retry``
+- the waits ``AsyncEvent`` / ``AsyncLatch`` / ``AsyncSemaphore``
 
 Type relationships
 ------------------

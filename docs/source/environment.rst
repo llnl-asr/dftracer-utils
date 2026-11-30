@@ -9,7 +9,7 @@ gives the effect and the value when the variable is unset.
 
 These are runtime knobs, read through ``Env::get`` (C++) or ``os.environ``
 (Python) while a process runs. They are not the same as the ``DFTRACER_UTILS_*`` CMake configure
-options (``-D...=ON/OFF``) baked into the binary at build time - see
+options (``-D...=ON/OFF``) baked into the binary at build time. See
 :ref:`build-options` for those, including ``DFTRACER_UTILS_VALGRIND_MODE``,
 which despite the name-space overlap is a compile-time macro, not something
 you set in the environment.
@@ -90,10 +90,11 @@ Many worker processes on one host
 ---------------------------------
 
 A process that sizes its runtime from the usable CPUs assumes it has the host
-to itself. Forty-eight worker processes that each start a runtime of every
-usable CPU, with an I/O thread for each, also each take a third of the
-available memory, and can run into the thread limit of the user
-(``RLIMIT_NPROC``) or of the cgroup (``pids.max``).
+to itself. Forty-eight worker processes can each start a runtime of every usable CPU, with
+an I/O thread for each.
+Each also takes a third of the available memory.
+They can run into the thread limit of the user (``RLIMIT_NPROC``) or of the
+cgroup (``pids.max``).
 
 Two things keep the default sizes in bounds. The usable CPU count honours the
 cgroup quota, so a container that holds 8 CPUs starts 8 workers whatever the
@@ -103,24 +104,37 @@ threads the group has left. A count you set (an argument or an environment
 variable) is kept as given. A limit on the user, ``RLIMIT_NPROC``, counts the
 threads of every process of the user and is not read.
 
-For workers that split a host, give each its share. ``worker_share(workers)``
-returns the share of one of ``workers`` processes: the usable CPUs divided by
-``workers`` for the compute threads and for the I/O threads, at least 1, and
-the memory budget this process would use (``DFTRACER_UTILS_MEM_BUDGET``, else a
-third of the available memory) divided by ``workers``, at least 64 MiB. Its
-``env`` field holds ``DFTRACER_UTILS_THREADS``, ``DFTRACER_UTILS_IO_THREADS``
-and ``DFTRACER_UTILS_MEM_BUDGET`` with those values, for a launcher that sets
-the environment of the processes it starts.
+For workers that split a host, give each its share.
+``worker_share(workers)`` returns the share of one of ``workers`` processes:
 
-``apply_worker_share(workers)`` takes the share inside a worker. It sets the
-three variables and applies them in place: the memory budget at once, and the
-thread counts of the process runtime when it already exists (the I/O pool only
-grows). Use it as the initializer of a ``ProcessPoolExecutor`` or a
-``multiprocessing.Pool`` (see :doc:`guides/runtime/performance`).
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
 
-Applying a share again in one process gives the same share for the same
-worker count, and the share of the new count for another, because each share is
-taken from the budget the process had before the first one.
+   * - Part of the share
+     - Value
+   * - Compute threads and I/O threads
+     - The usable CPUs divided by ``workers``, at least 1.
+   * - Memory budget
+     - The budget this process would use divided by ``workers``, at least 64 MiB.
+       That budget is ``DFTRACER_UTILS_MEM_BUDGET``, else a third of the available memory.
+   * - ``env`` field
+     - ``DFTRACER_UTILS_THREADS``, ``DFTRACER_UTILS_IO_THREADS`` and ``DFTRACER_UTILS_MEM_BUDGET`` with those values.
+       A launcher uses it to set the environment of the processes it starts.
+
+``apply_worker_share(workers)`` takes the share inside a worker.
+It sets the three variables and applies them in place:
+
+- The memory budget is applied at once.
+- The thread counts of the process runtime are applied when it already exists (the I/O pool only grows).
+
+Use it as the initializer of a ``ProcessPoolExecutor`` or a ``multiprocessing.Pool`` (see :doc:`guides/runtime/performance`).
+
+Applying a share again in one process gives the same share for the same worker
+count.
+It gives the share of the new count for another count.
+This holds because each share is taken from the budget the process had before
+the first one.
 
 The Dask helpers of ``dftracer.utils.dask`` do this for you. Each time one of
 them uses a client, it compares the workers in ``client.scheduler_info()`` with
@@ -186,15 +200,14 @@ Memory and kernels
        rises. Tune it when the default does not fit your memory limit.
    * - ``DFTRACER_UTILS_JCC_KERNELS``
      - ``auto``
-     - ``plain``, ``jcc`` or ``auto``. Picks the build of the hot kernels:
-       the string-match kernels (equals, contains, starts with, ends with,
-       like, search and matches) and the trace prefilter that tests a line
-       before it is parsed. Read once at the first call. ``jcc`` is the same code
-       assembled with branch padding against the Intel Jump Conditional Code
-       erratum, on x86-64 builds whose compiler supports it. ``auto`` uses it
-       on an affected Intel CPU and ``plain`` elsewhere. ``jcc`` on a build
-       without it, or any other value, logs a warning and falls back to
-       ``plain`` or ``auto``.
+     - ``plain``, ``jcc`` or ``auto``.
+       Picks the build of the hot kernels.
+       These are the string-match kernels (equals, contains, starts with, ends with, like, search and matches) and the trace prefilter that tests a line before it is parsed.
+       Read once at the first call.
+
+       - ``jcc`` is the same code assembled with branch padding against the Intel Jump Conditional Code erratum, on x86-64 builds whose compiler supports it.
+       - ``auto`` uses ``jcc`` on an affected Intel CPU and ``plain`` elsewhere.
+       - ``jcc`` on a build without it, or any other value, logs a warning and falls back to ``plain`` or ``auto``.
    * - ``DFTRACER_UTILS_MEM_BUDGET``
      - a third of the available memory
      - The sum of reservations that the memory manager accepts, in bytes or
@@ -239,15 +252,18 @@ Memory and kernels
      - ``0``
      - ``1`` prints one line to stderr at exit, such as
        ``dftracer-utils memory: peak=... live=... measured=... limit=...
-       heap_peak=... used_peak=...``. ``live``, ``measured`` and ``limit`` are
-       the values at exit. ``peak`` is the most live bytes seen when the
-       counters were read, so a tool that never reads them shows ``0``.
-       ``heap_peak`` is the most bytes the page heap had mapped at once, exact
-       for any run; mapped address space can far exceed what the process
-       touches. ``used_peak`` is the most bytes in use, read each time the page
-       heap has mapped another 64 MiB, so it can trail the true peak by that
-       much. Both are ``0`` on the system backend. It works with the exit check
-       on or off.
+       heap_peak=... used_peak=...``.
+       The fields:
+
+       - ``live``, ``measured`` and ``limit`` are the values at exit.
+       - ``peak`` is the most live bytes seen when the counters were read, so a tool that never reads them shows ``0``.
+       - ``heap_peak`` is the most bytes the page heap had mapped at once, exact for any run.
+         Mapped address space can far exceed what the process touches.
+       - ``used_peak`` is the most bytes in use, read each time the page heap has mapped another 64 MiB.
+         It can trail the true peak by that much.
+
+       Both ``heap_peak`` and ``used_peak`` are ``0`` on the system backend.
+       The report works with the exit check on or off.
    * - ``DFTRACER_UTILS_STRING_PREDICATE``
      - ``auto``
      - Scan used by the string class predicates (``isalpha``, ``isdigit`` and
@@ -455,20 +471,23 @@ console-script.
        what ``CXX`` names.
    * - ``DFTRACER_UTILS_PLUGINS``
      - unset
-     - Plugin shared libraries every dftracer tool, the Python extension and
-       the server load once, at the first call that reads a trace, separated by
-       ``:``. An empty item is skipped, a path named twice loads once, and a
-       path that does not load is an error that names it: the tool exits with
-       1 and Python raises at the first read. The load is not marked done by a
-       failure: the next call retries the paths that are not loaded yet, so a
-       missing file can be created and the process go on. Only the tools that
-       pick a reader (``dftracer_index``, ``dftracer_view``, ``dftracer_run``,
-       ``dftracer_server``) load it, after the arguments are parsed, so
-       ``--help`` and ``--version`` never depend on it. A plugin the variable
-       loaded can be named again by ``--plugin`` or ``Plugins(path)``; the
-       second load shares the first. The file formats, ops and index
-       extensions the plugins register are then available to every reader in
-       the process. See :ref:`Plugins for the whole process <plugins-global>`.
+     - Plugin shared libraries that every dftracer tool, the Python extension and the server load once.
+       They load at the first call that reads a trace.
+       Separate the paths by ``:``.
+
+       - An empty item is skipped.
+       - A path named twice loads once.
+       - A path that does not load is an error that names it.
+         The tool exits with 1 and Python raises at the first read.
+       - A failure does not mark the load done.
+         The next call retries the paths that are not loaded yet, so a missing file can be created and the process go on.
+       - Only the tools that pick a reader (``dftracer_index``, ``dftracer_view``, ``dftracer_run``, ``dftracer_server``) load it.
+         They load it after the arguments are parsed, so ``--help`` and ``--version`` never depend on it.
+       - A plugin the variable loaded can be named again by ``--plugin`` or ``Plugins(path)``.
+         The second load shares the first.
+
+       The file formats, ops and index extensions the plugins register are then available to every reader in the process.
+       See :ref:`Plugins for the whole process <plugins-global>`.
    * - ``DFTRACER_UTILS_JIT_CACHE``
      - ``~/.cache/dftracer-utils/jit``
      - Directory for content-hashed compiled plugin/JIT shared objects, so an
@@ -477,8 +496,8 @@ console-script.
 See also
 ---------
 
-- :ref:`build-options` in :doc:`getting-started/installation` - the
+- :ref:`build-options` in :doc:`developers`: the
   ``DFTRACER_UTILS_*`` CMake configure options (build-time, not
   environment variables).
-- :doc:`guides/tools/logging` - the logging guide (Python/CLI/C++ APIs on top
+- :doc:`guides/tools/logging`: the logging guide (Python/CLI/C++ APIs on top
   of the log variables above).

@@ -25,10 +25,11 @@ language itself is in :doc:`../reference/duql`.
    slow = source("trace.pfw.gz").where(c("name") == param("n")).bind(n="read")
    slow.count()
 
-Builder calls only build. ``collect``, ``count``, ``first``, ``stream`` and
-``explain`` run the query on the file of its first ``source``; ``on(viewer)``
-runs it on a ``TraceViewer`` and returns the TraceViewer, for a query with no
-source or a viewer you already configured.
+Builder calls only build.
+``collect``, ``count``, ``first``, ``stream`` and ``explain`` run the query on
+the file of its first ``source``.
+``on(viewer)`` runs it on a ``TraceViewer`` and returns the TraceViewer.
+Use it for a query with no source or a viewer you already configured.
 
 Expressions
 -----------
@@ -85,16 +86,24 @@ Pipelines
 ---------
 
 ``source(*files)`` reads trace files (``from "a.pfw.gz"``), or the file bound
-to a parameter (``source(param("f"))``); ``rowset(name)`` reads a row set or
-``let`` (``from data``); ``Pipe()`` reads the data of the viewer that runs it.
-Every stage of the language has a method with its name, and each returns a new
-``Pipe``: ``where``, ``derive``, ``select``, ``drop``, ``rename``,
-``distinct``, ``group``, ``agg``, ``window``, ``pivot``, ``unpivot``,
-``sort``, ``take``, ``skip``, ``sample``, ``expand``, ``lookup``,
-``lookup_asof``, ``lookup_overlap``, ``union``, ``call``, ``time_range``,
-``call_tree``, ``bucket``, ``session`` and ``parse(col, pattern)``. ``let(name, pipe)`` and
-``define(name, body, params)`` add declarations before the query. When
-``body`` is a ``Pipe``, ``define`` declares a pipeline macro, and
+to a parameter (``source(param("f"))``).
+``rowset(name)`` reads a row set or ``let`` (``from data``).
+``Pipe()`` reads the data of the viewer that runs it.
+
+Every stage of the language has a method with its name.
+Each method returns a new ``Pipe``.
+The stage methods are:
+
+- ``where``, ``derive``, ``select``, ``drop``, ``rename``, ``distinct``
+- ``group``, ``agg``, ``window``, ``pivot``, ``unpivot``
+- ``sort``, ``take``, ``skip``, ``sample``, ``expand``
+- ``lookup``, ``lookup_asof``, ``lookup_overlap``, ``union``
+- ``call``, ``time_range``, ``call_tree``, ``bucket``, ``session``
+- ``parse(col, pattern)``
+
+``let(name, pipe)`` and ``define(name, body, params)`` add declarations before
+the query.
+When ``body`` is a ``Pipe``, ``define`` declares a pipeline macro.
 ``Pipe.use(name, *args)`` calls it as a stage:
 ``Pipe().use("io_rate", duration(1, "ms"))``.
 

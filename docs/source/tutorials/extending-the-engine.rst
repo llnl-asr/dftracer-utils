@@ -1,4 +1,4 @@
-:description: Lesson 3: write a JIT plugin in Python with plain state, a batch hook, a config, a finalize task and a channel, then a UDF for duql.
+:description: Write a JIT plugin in Python with plain state, a batch hook, a config, a finalize task and a channel, then a UDF for duql.
 
 Extending the engine
 ====================
@@ -11,7 +11,7 @@ With an empty cache, all six steps took about 5 seconds in total on our machine,
 
 This lesson assumes :doc:`first-analysis` and :doc:`analysis-in-depth`.
 The C++ and C route is :doc:`write-a-c-plugin`.
-The rules for every form below are in :doc:`../jit`.
+The rules for every form below are in :doc:`../guides/plugins/jit-plugins`.
 
 Before you start
 ----------------
@@ -159,5 +159,5 @@ What you built
 --------------
 
 You wrote a counting plugin, a batch hook, a configured plugin, a finalize task, a channel pair and a UDF.
-:doc:`../jit` is the reference for each of them, and :doc:`../guides/plugins/python-udfs` covers the per-batch UDF form.
-:doc:`../guides/plugins/inter-plugin-comms` covers ports between plugins, and :doc:`../plugins` covers the ABI under all of it.
+:doc:`../guides/plugins/jit-plugins` is the reference for each of them, and :doc:`../guides/plugins/python-udfs` covers the per-batch UDF form.
+:doc:`../guides/plugins/inter-plugin-comms` covers ports between plugins, and :doc:`../c_api/plugins` covers the ABI under all of it.

@@ -7,11 +7,13 @@ Runtime
 
    :doc:`../concepts/async-runtime` for the runtime model, and :doc:`coro` for the primitives it drives.
 
-The core async runtime lives in ``dftracer::utils``: the
-``Executor`` that owns worker threads and the coroutine scheduler, the
-``Scheduler``, ``Watchdog``, and ``TimerService`` services, the ``Error`` type,
-and the shared concurrency and memory primitives (sharded map, object and buffer
-pools, string interning) used across the engine.
+The core async runtime lives in ``dftracer::utils``:
+
+- the ``Executor`` that owns worker threads and the coroutine scheduler
+- the ``Scheduler``, ``Watchdog`` and ``TimerService`` services
+- the ``Error`` type
+- the shared concurrency and memory primitives used across the engine, such as
+  the sharded map, object and buffer pools and string interning
 
 Type relationships
 ------------------

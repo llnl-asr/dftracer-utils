@@ -3010,7 +3010,15 @@ if(DFTRACER_UTILS_BUILD_EXAMPLES)
       ${CMAKE_CURRENT_SOURCE_DIR}/../examples/view_containment_example.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/../examples/comm/comm_basics.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/../examples/comm/comm_fault.cpp
-      ${CMAKE_CURRENT_SOURCE_DIR}/../examples/comm/comm_rank_report.cpp)
+      ${CMAKE_CURRENT_SOURCE_DIR}/../examples/comm/comm_rank_report.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../examples/aggregation/aggregation_busy_cell.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../examples/aggregation/aggregation_busy_time.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../examples/aggregation/aggregation_counter_trace.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../examples/aggregation/aggregation_custom_fold.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../examples/aggregation/aggregation_field_exprs.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../examples/aggregation/aggregation_group_by.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../examples/aggregation/aggregation_numeric_args.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../examples/aggregation/aggregation_time_bucket.cpp)
 
   foreach(example ${DFTRACER_UTILS_EXAMPLES})
     get_filename_component(example_name ${example} NAME_WE)

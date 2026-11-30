@@ -22,20 +22,30 @@ also uses the standard ``json`` imports the package as a module:
 Names
 -----
 
-======================  =======================================================
-Name                    What it is
-======================  =======================================================
-``read``, ``parse``     Parse one whole file or text. Give a ``Value``.
-``load``, ``loads``     Parse one whole file or text. Give plain Python data.
-``read_records``        Stream the records of a file, one ``RecordBatch`` at a
-                        time.
-``Value``               A read-only view of parsed text.
-``MutableValue``        An overlay of changes on a ``Value``.
-``Writer``              Writes records to a file.
-``ObjectBuilder``,      Build one record or one nested value step by step.
-``ArrayBuilder``
-``Kind``                The kind of a ``Value``.
-======================  =======================================================
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Name
+     - What it is
+   * - ``read``, ``parse``
+     - Parse one whole file or text.
+       Give a ``Value``.
+   * - ``load``, ``loads``
+     - Parse one whole file or text.
+       Give plain Python data.
+   * - ``read_records``
+     - Stream the records of a file, one ``RecordBatch`` at a time.
+   * - ``Value``
+     - A read-only view of parsed text.
+   * - ``MutableValue``
+     - An overlay of changes on a ``Value``.
+   * - ``Writer``
+     - Writes records to a file.
+   * - ``ObjectBuilder``, ``ArrayBuilder``
+     - Build one record or one nested value step by step.
+   * - ``Kind``
+     - The kind of a ``Value``.
 
 Memory
 ------
@@ -121,44 +131,43 @@ A builder that leaves its ``with`` block by an exception drops its record.
 Errors
 ------
 
-======================================  =======================================
-Error                                   When
-======================================  =======================================
-``DFTUtilsReaderError``                 A syntax error, or a YAML feature that
-                                        is not supported (anchors, aliases,
-                                        tags, duplicate keys, tabs as
-                                        indent). The message has the file and
-                                        the line, such as ``bad.jsonl:4:``.
-``FileNotFoundError``                   A file to read does not exist.
-``DFTUtilsIOError``                     A writer cannot create its file, for
-                                        example when the folder is missing.
-``MemoryError``                         A whole document is larger than the
-                                        memory budget.
-``KeyError``                            ``value[key]`` has no such member.
-``IndexError``                          ``value[i]`` is out of range.
-``TypeError``                           A call of the wrong kind: ``value[key]``
-                                        on an array, ``value[i]`` on an object,
-                                        ``len`` or ``as_*`` of the wrong kind
-                                        (JSON), ``iter`` on an object (use
-                                        ``items()``), ``get`` on a value that
-                                        is not an object. A writer gets a value
-                                        that is not an ``Input`` (such as a
-                                        set, bytes or a numpy scalar) or a key
-                                        that is not ``str``.
-``ValueError``                          YAML ``as_int``, ``as_float`` or
-                                        ``as_bool`` of a scalar whose text is
-                                        not that type. A bad option, such as
-                                        ``batch_bytes=0``, ``member_size=0``,
-                                        ``indent=0`` or an unknown ``records``.
-                                        A value nested too deep to write.
-``OverflowError``                       An ``int`` that does not fit in 64 bits
-                                        (signed or unsigned) is written.
-``RuntimeError``                        A builder call in the wrong order: a
-                                        call on an outer builder while an inner
-                                        one is open, a write or a record after
-                                        ``close``, or a call from a second
-                                        thread.
-======================================  =======================================
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Error
+     - When
+   * - ``DFTUtilsReaderError``
+     - A syntax error, or a YAML feature that is not supported (anchors, aliases, tags, duplicate keys, tabs as indent).
+       The message has the file and the line, such as ``bad.jsonl:4:``.
+   * - ``FileNotFoundError``
+     - A file to read does not exist.
+   * - ``DFTUtilsIOError``
+     - A writer cannot create its file, for example when the folder is missing.
+   * - ``MemoryError``
+     - A whole document is larger than the memory budget.
+   * - ``KeyError``
+     - ``value[key]`` has no such member.
+   * - ``IndexError``
+     - ``value[i]`` is out of range.
+   * - ``TypeError``
+     - A call of the wrong kind:
+
+       - ``value[key]`` on an array.
+       - ``value[i]`` on an object.
+       - ``len`` or ``as_*`` of the wrong kind (JSON).
+       - ``iter`` on an object (use ``items()``).
+       - ``get`` on a value that is not an object.
+
+       Also a writer that gets a value that is not an ``Input`` (such as a set, bytes or a numpy scalar) or a key that is not ``str``.
+   * - ``ValueError``
+     - YAML ``as_int``, ``as_float`` or ``as_bool`` of a scalar whose text is not that type.
+       A bad option, such as ``batch_bytes=0``, ``member_size=0``, ``indent=0`` or an unknown ``records``.
+       A value nested too deep to write.
+   * - ``OverflowError``
+     - An ``int`` that does not fit in 64 bits (signed or unsigned) is written.
+   * - ``RuntimeError``
+     - A builder call in the wrong order: a call on an outer builder while an inner one is open, a write or a record after ``close`` or a call from a second thread.
 
 ``get`` returns ``None`` for a missing member and never raises ``KeyError``.
 
@@ -254,13 +263,15 @@ JSON
 YAML
 ----
 
-A YAML scalar is text. ``as_str`` gives the text. ``as_int``, ``as_float`` and
-``as_bool`` parse the text and raise ``ValueError`` when it is not that type.
-``to_python`` gives every scalar as ``str``, and ``~`` or a missing value as
-``None``. A ``Writer`` writes a string such as ``"yes"`` or ``"1"`` quoted, so
-it reads back as the same text. The reader supports block and flow collections,
-quoted and plain scalars, and comments. It refuses anchors, aliases, tags and
-duplicate keys with ``DFTUtilsReaderError``.
+A YAML scalar is text.
+
+- ``as_str`` gives the text.
+- ``as_int``, ``as_float`` and ``as_bool`` parse the text and raise ``ValueError`` when it is not that type.
+- ``to_python`` gives every scalar as ``str``, and ``~`` or a missing value as ``None``.
+- A ``Writer`` writes a string such as ``"yes"`` or ``"1"`` quoted, so it reads back as the same text.
+
+The reader supports block and flow collections, quoted and plain scalars, and comments.
+It refuses anchors, aliases, tags and duplicate keys with ``DFTUtilsReaderError``.
 
 .. autoclass:: dftracer.utils.formats.yaml.Kind
    :members:

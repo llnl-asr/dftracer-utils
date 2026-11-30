@@ -6,28 +6,33 @@ Query traces with the View engine
 .. admonition:: Goal
    :class: goal
 
-   Build a lazy, composable query over trace events and run it - filter,
-   aggregate, export, or fold with your own logic - in a single pass over the
-   data. ``View`` (C++, ``dftracer/utils/trace/views/view.h``) is the engine;
-   ``TraceViewer`` (Python) is its wrapper. Trace inputs are gzip-compressed
-   ``.pfw.gz`` files, or gzipped JSON lines of any other format (read by path,
-   see :doc:`../core/indexing`). A ``View`` does not read a plain-text
-   ``.pfw``; gzip it first (``dftracer_pgzip``).
+   Build a lazy, composable query over trace events and run it in a single
+   pass over the data. You can filter, aggregate, export, or fold with your
+   own logic.
 
-For the group-by/aggregate vocabulary in depth, see :doc:`aggregation`; this
-page covers building a view, its terminals, and the lower-level escape
-hatches (``map_batches``, ``session``) that go beyond ``group_by``/``agg``.
+   - ``View`` (C++, ``dftracer/utils/trace/views/view.h``) is the engine.
+   - ``TraceViewer`` (Python) is its wrapper.
+
+   Trace inputs are gzip-compressed ``.pfw.gz`` files, or gzipped JSON lines of any other format (read by path, see :doc:`../core/indexing`).
+   A ``View`` does not read a plain-text ``.pfw``.
+   Gzip it first (``dftracer_pgzip``).
+
+For the group-by and aggregate vocabulary, see :doc:`aggregation`. This page
+covers building a view, its terminals and the escape hatches beyond
+``group_by``/``agg``.
 
 Build a view
 ------------
 
-Builder methods (``filter``, ``duql``, ``phase``, ``time_range``, ...) are
-lazy and return a new view; they do no I/O until a terminal runs. Creating a
-view is the exception. ``from_file``, ``from_files`` and ``from_directory``
-check each file's index (mtime, size and checkpoint size) and rebuild a stale
-one, so the view never reads an outdated index. If the rebuild fails, the call
-throws an error that names the file. ``.record_schema(id)`` reads the files as
-another registered record schema instead of the one detected from them.
+Builder methods (``filter``, ``duql``, ``phase``, ``time_range``, ...) are lazy.
+They return a new view and do no I/O until a terminal runs.
+
+Creating a view is the exception.
+``from_file``, ``from_files`` and ``from_directory`` check each file's index (mtime, size and checkpoint size) and rebuild a stale one.
+So the view never reads an outdated index.
+If the rebuild fails, the call throws an error that names the file.
+
+``.record_schema(id)`` reads the files as another registered record schema instead of the one detected from them.
 
 .. tab-set::
 
@@ -37,14 +42,15 @@ another registered record schema instead of the one detected from them.
 
          #include <dftracer/utils/dataframe/field.h>
          #include <dftracer/utils/trace/views/view.h>
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
          using namespace dftracer::utils::dataframe::field;
 
          // One file, with an explicit index path (empty = sidecar convention).
-         View v = View::from_file("trace.pfw.gz");
+         View v = View::from_file(dstd::Path("trace.pfw.gz"));
 
          // Or scan a directory recursively for .gz files (a coroutine).
-         View v = View::from_directory("traces/").get();
+         View v = View::from_directory(dstd::Path("traces/")).get().value();
 
          // The unified F: filter() takes the expression directly (pushdown).
          View filtered = v.filter((F("cat") == "POSIX") && (F("dur") >= 1000));
@@ -66,37 +72,66 @@ another registered record schema instead of the one detected from them.
          filtered = view.filter('cat == "POSIX" and dur >= 1000')
 
 ``filter`` and ``fold`` accept the unified ``F`` expression
-(``<dftracer/utils/dataframe/field.h>``) directly - the pushdown predicate is
-derived via ``.to_duql()`` - as well as a ``Query`` built from a duql string
-with ``Query::from_string(...)``. The same ``F`` also builds value/derived
-columns (``.apply(df)``); a predicate that mixes in value ops is not pushable
-and ``filter`` throws. Plugins instead use the predicate-only ``duql::F``
-(``<dftracer/utils/duql/builder.h>``) finished with ``Expr::build()``, which
-links no dataframe engine. See :doc:`../core/duql` for the builder surface.
+(``<dftracer/utils/dataframe/field.h>``) or a ``Query`` built from a duql
+string. A predicate that mixes in value ops is not pushable, so ``filter``
+throws. Plugins use the predicate-only ``duql::F``. See :doc:`../core/duql` for
+the builder surface.
 
-Row-shaping builders: ``.phase(p)`` restricts to one ``Phase`` value -
-``Phase::Events`` (``ph=1`` events), ``Phase::Counters`` (``ph=2``
-counters), ``Phase::Aggregated`` (rollup records), ``Phase::Metadata``
-(``ph=4``), or ``Phase::Any``, which reads every record, metadata included
-(a View without a phase reads the record schema's ``data``, which leaves the
-dftracer metadata records out); ``.time_range(begin,
-end)`` keeps the events that start in ``[begin, end)`` and
-``.time_bucket(interval_us, origin)`` keys each event by the bucket of its
-start (``origin`` anchors the windows; Python's ``normalize_to="min"`` anchors
-on the first event's timestamp instead of ``0``); the occupancy aggregates
-clip events to the window and buckets instead (see
-:doc:`aggregation`);
-``.select({...})`` projects columns; ``.head(n)`` takes the first ``n`` rows
-and ``.slice(offset, len)`` pages through the rest; ``.sort_by(column,
-descending)`` / ``.topk(column, k)`` order the result. All return a new
-``View`` (or, in Python, a new ``TraceViewer``).
+These builders shape the rows.
+Each one returns a new ``View``, or a new ``TraceViewer`` in Python.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Builder
+     - What it does
+   * - ``.phase(p)``
+     - Keeps one ``Phase`` value, from the table below.
+   * - ``.time_range(begin, end)``
+     - Keeps the events that start in ``[begin, end)``.
+   * - ``.time_bucket(interval_us, origin)``
+     - Keys each event by the bucket of its start.
+       ``origin`` anchors the windows.
+   * - ``.select({...})``
+     - Keeps only the named columns.
+   * - ``.head(n)``
+     - Takes the first ``n`` rows.
+   * - ``.slice(offset, len)``
+     - Takes ``len`` rows from ``offset``, to page through the rest.
+   * - ``.sort_by(column, descending)``
+     - Sorts the result by ``column``.
+   * - ``.topk(column, k)``
+     - Keeps the ``k`` rows with the largest ``column``.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - ``Phase``
+     - Records it reads
+   * - ``Phase::Events``
+     - Events, ``ph=1``.
+   * - ``Phase::Counters``
+     - Counters, ``ph=2``.
+   * - ``Phase::Aggregated``
+     - Rollup records.
+   * - ``Phase::Metadata``
+     - Metadata, ``ph=4``.
+   * - ``Phase::Any``
+     - Every record, metadata included.
+
+A View without a phase reads the ``data`` of the record schema.
+That leaves the dftracer metadata records out.
+
+In Python, ``normalize_to="min"`` anchors the buckets on the timestamp of the first event instead of ``0``.
+The occupancy aggregates clip events to the window and buckets instead.
+See :doc:`aggregation-rules`.
 
 ``.time_scale(ns_ratio)`` normalizes ``ts``/``dur``/``te`` by
 ``source_ns_per_unit / target_ns_per_unit`` (``1.0`` = no change), applied
-before ``time_bucket``; callers resolve the trace's native unit and the
-target themselves. Python adds ``.time_unit("ns"|"us"|"ms"|"sec")``, a
-higher-level helper that reads the trace's native time unit from its first
-file and derives the ``time_scale`` ratio for you:
+before ``time_bucket``. Python adds ``.time_unit("ns"|"us"|"ms"|"sec")``, which
+reads the trace's native unit from its first file and derives the ratio:
 
 .. code-block:: python
 
@@ -116,7 +151,7 @@ terminal that runs everything built so far is ``.collect()``:
 
       .. code-block:: cpp
 
-         auto df = View::from_file("trace.pfw.gz")
+         auto df = View::from_file(dstd::Path("trace.pfw.gz"))
                        .filter(Query::from_string(R"(cat == "POSIX")").value())
                        .group_by({GroupKey::name()})
                        .agg({{AggOp::Count, "", "count"},
@@ -136,11 +171,9 @@ terminal that runs everything built so far is ``.collect()``:
              .collect()               # -> DataFrame
          )
 
-In C++, ``collect()`` returns a native ``dftracer::utils::dataframe::DataFrame``
-directly. In Python, ``TraceViewer`` is itself a lazy ``LazyFrame``; nothing
-scans until ``collect()``, which runs the plan and returns the ``DataFrame``.
-See
-:doc:`../data/dataframe` and :doc:`../core/columnar-ops` for what to do with
+In C++, ``collect()`` returns a native ``dataframe::DataFrame``. In Python,
+``TraceViewer`` is a lazy ``LazyFrame``; nothing scans until ``collect()``. See
+:doc:`../data/dataframe` and :doc:`../data/series` for what to do with
 the frame next.
 
 Inspecting the schema
@@ -152,31 +185,48 @@ only (no trace scan) and read the per-index metadata in parallel:
 
 .. code-block:: cpp
 
+   using namespace dftracer::utils;
    using namespace dftracer::utils::trace::views;
 
-   View v = View::from_file("trace.pfw.gz");
-   std::vector<std::string> cols = v.columns();
-   for (const ColumnInfo& c : v.column_info())
+   View v = View::from_file(dstd::Path("trace.pfw.gz"));
+   dstd::Vector<dstd::String> cols = v.columns().value();
+   for (const ColumnInfo& c : v.column_info().value())
        std::printf("%s: %s\n", c.name.c_str(), c.type.c_str());
 
-The set is schemaless: the base axis fields (``pid`` / ``tid`` / ``ts`` /
-``dur``), every path in the index's path catalog (top-level fields plus flat
-and nested args as dotted paths, e.g. ``pos.x``). Types fold every record of every file. The catalog
-is built in the one index-building pass, so the schema costs no extra scan. In Python, ``TraceViewer.column_info()`` returns the
-same set as a ``{name: type}`` dict; the ``columns`` and ``schema``
-properties describe the plan's output instead, as on any ``LazyFrame``.
+The set is schemaless.
+It holds:
+
+- The base axis fields (``pid`` / ``tid`` / ``ts`` / ``dur``).
+- Every path in the index's path catalog, as dotted paths (e.g. ``pos.x``).
+
+Types fold every record of every file, and the schema costs no extra scan.
+
+In Python, ``TraceViewer.column_info()`` returns the same set as a ``{name: type}`` dict.
+The ``columns`` and ``schema`` properties describe the plan's output instead, as on any ``LazyFrame``.
 
 Nested args
 ~~~~~~~~~~~
 
-A row query flattens nested object and array args into one column per scalar
-leaf, named ``args.`` plus the dotted path: ``{"dur": {"p99": 7000}}`` gives
-``args.dur.p99`` and ``{"hosts": ["a", "b"]}`` gives ``args.hosts.0`` and
-``args.hosts.1``. An event without a leaf reads null in that column. Once the
-trace is indexed, ``columns`` and ``schema`` list the same columns. A name
-without the ``args.`` prefix resolves to the args path in ``select``, as it
-does in ``filter``, so ``dur.p99`` and ``args.dur.p99`` read the same column,
-while a bare envelope field such as ``dur`` keeps the event's own value:
+A row query flattens nested object and array args into one column per scalar leaf.
+The column is named ``args.`` plus the dotted path:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - Arg
+     - Columns
+   * - ``{"dur": {"p99": 7000}}``
+     - ``args.dur.p99``
+   * - ``{"hosts": ["a", "b"]}``
+     - ``args.hosts.0`` and ``args.hosts.1``
+
+An event without a leaf reads null in that column.
+Once the trace is indexed, ``columns`` and ``schema`` list the same columns.
+
+In ``select`` and ``filter``, a name without the ``args.`` prefix resolves to the args path.
+So ``dur.p99`` and ``args.dur.p99`` read the same column.
+A bare envelope field such as ``dur`` keeps the value of the event:
 
 .. code-block:: python
 
@@ -195,17 +245,27 @@ A long array arg yields one column per element.
 Export
 ------
 
-``sink_json`` streams matching events verbatim as newline-delimited JSON to
-an ``ExportSink`` (a re-indexable dftracer trace if the sink is a file/gzip
-writer). ``sink_trace`` writes the matching event lines as they are (projected
-when the view selects fields) as a new multi-member trace, the engine behind
-``dftracer_view --merge``. The output is staged beside the target and renamed
-over it when complete. With ``build_index`` the index is built while the files
-are written, without the aggregation tier; with ``part_size`` the path is a
-folder of ``part-NNNNN.pfw.gz`` files.
-``sink_counters`` runs the view's ``group_by`` +
-``agg`` and emits each result row as a ``ph=2`` counter event, which with a
-``time_bucket`` set produces the aggregator's counter-trace format:
+The export terminals are:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - Terminal
+     - What it does
+   * - ``sink_json``
+     - Streams matching events verbatim as newline-delimited JSON to an ``ExportSink``.
+       The result is a re-indexable dftracer trace if the sink is a file/gzip writer.
+   * - ``sink_trace``
+     - Writes the matching event lines as they are (projected when the view selects fields) as a new multi-member trace.
+       It is the engine behind ``dftracer_view --merge``.
+       With ``build_index`` the index is built while the files are written, without the aggregation tier.
+       With ``part_size`` the path is a folder of ``part-NNNNN.pfw.gz`` files.
+   * - ``sink_counters``
+     - Runs the view's ``group_by`` + ``agg`` and emits each result row as a ``ph=2`` counter event.
+       With a ``time_bucket`` set it produces the aggregator's counter-trace format.
+
+Example of ``sink_counters``:
 
 .. code-block:: cpp
 
@@ -216,130 +276,71 @@ folder of ``part-NNNNN.pfw.gz`` files.
    };
 
    StringSink sink;
-   View::from_file("trace.pfw.gz")
+   View::from_file(dstd::Path("trace.pfw.gz"))
        .phase(Phase::Counters)
        .group_by({GroupKey::name()})
        .agg_numeric_args()
        .sink_counters(sink)
        .get();
 
-In Python, ``TraceViewer.sink_trace(path)`` writes the selected events as an
-indexed trace file, each line as the trace holds it, and ``TraceViewer.sink_table(path)`` writes any plan, such
-as an aggregation, as typed records; both return a ``SinkSummary``. See
-:doc:`../../api/trace_viewer`.
+In Python, two terminals write files, and both return a ``SinkSummary``:
+
+- ``TraceViewer.sink_trace(path)`` writes the selected events as an indexed trace file, each line as the trace holds it.
+- ``TraceViewer.sink_table(path)`` writes any plan, such as an aggregation, as typed records.
+
+See :doc:`../../api/trace_viewer`.
 
 Custom folds: map_batches
 --------------------------
 
-``group_by`` + ``agg`` cover the built-in aggregate vocabulary. When a
-computation needs its own shape - a custom split, a representative value, a
-side output - ``map_batches`` runs your fold over the view's index-pruned
-parallel scan without forcing it into that vocabulary. It is C++-only (no
-Python binding): ``fold`` mutates one of ``slot_count`` per-worker partials
-from each decoded batch of raw event lines, and ``combine`` reduces the
-partials into one:
+When ``group_by`` and ``agg`` do not fit, ``map_batches`` runs your own fold
+over the view's index-pruned parallel scan. It is C++ only. The page
+:doc:`aggregation-custom-fold` gives the steps and a full example. When one big
+shared accumulator suits you better than partials, use the lower-level
+``for_each_batch`` terminal.
 
-.. code-block:: cpp
+These folds read raw events, so the view may carry only event filters and trace builders before them.
 
-   struct Acc {
-       std::size_t small = 0;
-       double small_sum = 0;
-       std::vector<std::string> big;   // events kept verbatim
-   };
-
-   auto res =
-       View::from_file("trace.pfw.gz")
-           .map_batches<Acc>(
-               [](Acc& a, const std::vector<std::string_view>& events) {
-                   for (auto e : events) {
-                       double d = dur_of(e);           // caller-owned parse
-                       if (d < 25) { ++a.small; a.small_sum += d; }
-                       else a.big.emplace_back(e);
-                   }
-               },
-               [](Acc&& x, Acc&& y) {
-                   x.small += y.small;
-                   x.small_sum += y.small_sum;
-                   for (auto& b : y.big) x.big.emplace_back(std::move(b));
-                   return std::move(x);
-               },
-               /*slot_count=*/4)
-           .get();          // BatchResult<Acc>: .value and .stats (ExportStats)
-
-``P`` (here ``Acc``) must be default-constructible, and a default ``P`` must
-be the identity for ``combine`` - unused slots fold nothing. ``res.stats``
-carries the same ``ExportStats`` (events matched/scanned, chunks skipped,
-``truncated``) every terminal reports. When even the partial/combine shape is
-too much structure - a fold that keeps one big shared accumulator merged by
-hand - use the lower-level ``for_each_batch`` terminal instead.
-
-These folds read raw events, so the view may carry only event filters and
-trace builders before them. A trailing ``head(n)`` (or the ``limit``
-argument) caps the scan: it stops between batches once ``n`` events were
-delivered, so the last batch may carry more. The same cap applies to
-``branch()`` and ``flamegraph_partial()``. ``call_tree()``, ``flamegraph()``
-and ``containment()`` reject a ``head``, since they would fold more than
-``n`` events; any other op before one of these terminals (a sort, a
-``with_column``, an aggregation) throws ``INVALID_ARGUMENT`` naming it.
+- A trailing ``head(n)`` (or the ``limit`` argument) caps the scan between batches, so the last batch may carry more than ``n`` events.
+  The same cap applies to ``branch()`` and ``flamegraph_partial()``.
+- ``call_tree()``, ``flamegraph()`` and ``containment()`` reject a ``head``.
+- Any other op before these terminals (a sort, a ``with_column``, an aggregation) throws ``INVALID_ARGUMENT`` naming it.
 
 Sharing one scan: sessions
 -------------------------------
 
-Each terminal above runs its own scan. When several reads should share a
-single pass over the same base view - a couple of unrelated aggregates, or an
-aggregate alongside a call tree - open a session. ``View::session()`` returns
-a ``TraceSession``: register a ``dataframe::LazyFrame`` (or
-``dataframe::LazyResult<T>``) built from the base view with ``collect()`` -
-each call returns a ``Deferred<T>`` handle that resolves only once - then call
-``execute()`` to run every registered plan together:
+Each terminal above runs its own scan.
+To share one pass over the same base view, open a session.
 
-.. code-block:: cpp
+In C++, ``View::session()`` returns a ``TraceSession``:
 
-   namespace df = dftracer::utils::dataframe;
+1. Register each plan with ``collect()``, which returns a ``Deferred<T>`` handle.
+2. Call ``execute()``.
 
-   View base = View::from_file("trace.pfw.gz");
-   TraceSession run;
+Reading a ``Deferred`` before ``execute()`` throws.
+A fold with its own per-event accumulator, or a join of two branches, goes through ``View::branch()``.
 
-   df::LazyFrame by_cat =
-       base.filter(Query::from_string(R"(cat == "POSIX")").value())
-           .group_by({GroupKey::cat()})
-           .agg({{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "sum_dur"}});
-   auto posix = run.collect(by_cat);
+From Python the same fused scan is ``TraceViewer.session()``.
+These calls register plans, and each returns a ``Handle`` resolved on ``execute()``:
 
-   df::LazyFrame tree =
-       base.filter(Query::from_string(R"(cat == "POSIX")").value())
-           .call_tree({"pid", "tid"});
-   auto tree_h = run.collect(tree);
+- ``s.collect(plan)`` registers any lazy plan over the view.
+- ``s.sink_trace(viewer, path)``, ``s.materialize(viewer)`` and ``s.attach(plugins)`` register the other branches.
 
-   run.execute().get();   // runs the one shared scan
-
-   const df::DataFrame& posix_df = *posix;   // Deferred<T>::get() (or operator*/->)
-   const df::DataFrame& tree_df  = *tree_h;
-
-Reading a ``Deferred`` handle before ``execute()`` resolves it throws. A
-custom fold that needs its own per-event accumulator, or a join/compare of
-two branches after the shared scan, goes through the lower-level
-``ViewSession`` reached via ``View::branch()`` - see :doc:`sessions` for that
-path. From Python the same fused scan is ``TraceViewer.session()``:
-``s.collect(plan)`` registers any lazy plan over the view (an aggregation, a
-row filter, a ``call_tree`` / ``flamegraph`` plan, the ``containment()``
-result), and ``s.sink_trace(viewer, path)``, ``s.materialize(viewer)`` and
-``s.attach(plugins)`` register the other branches, each returning a ``Handle``
-resolved on ``execute()``. :func:`~dftracer.utils.collect_all` shares the scan
-the same way without a session. See :doc:`sessions` and
-:doc:`../../api/trace_viewer`.
+:func:`~dftracer.utils.collect_all` shares the scan without a session.
+See :doc:`sessions` for the full steps and :doc:`../../api/trace_viewer`.
 
 Materialized views
 -------------------
 
-``.materialize(checkpoint_size, part_size)`` persists a query's result (a
-filtered trace for a row query, a rollup for an aggregation) so a later
-matching query is served from it instead of rescanning; it returns a
-``coro::CoroTask<ExportStats>`` (``co_await`` it, or ``.get()`` outside a
-coroutine). A row view is its own index root under ``<dir>/.dftindex/views/``,
-with its parts in ``parts/`` and the index of those parts in ``store/``. See
-:doc:`aggregation` and :doc:`../../api/trace_viewer` for the Python
-equivalent.
+``.materialize(checkpoint_size, part_size)`` saves the result of a query.
+A row query saves a filtered trace, and an aggregation saves a rollup.
+A later query that matches reads the saved result and does not scan the trace again.
+``.materialize`` returns a ``coro::CoroTask<ExportStats>``.
+``co_await`` it, or call ``.get()`` outside a coroutine.
+
+A row view is its own index root under ``<dir>/.dftindex/views/``.
+Its parts are in ``parts/`` and the index of those parts is in ``store/``.
+See :doc:`aggregation` and :doc:`../../api/trace_viewer` for the Python equivalent.
 
 Distributed row-materialize coordinator protocol
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -350,7 +351,7 @@ coordinator publishing the result:
 
 1. The coordinator (a ``View`` over the **full** file set, with the query's
    filters/plan applied) calls ``materialize_dir()`` to create and return the
-   shared view root (empty if the view has no views anchor - see
+   shared view root (empty if the view has no views anchor; see
    ``.views_root()``).
 2. Each rank exports its own slice of files' filtered events into a rank
    subdir of that view's parts dir, e.g. via ``sink_trace`` with
@@ -391,7 +392,7 @@ See also
 --------
 
 - :doc:`aggregation` for ``GroupKey`` / ``AggOp`` in full.
-- :doc:`../data/dataframe` and :doc:`../core/columnar-ops` for what to do
+- :doc:`../data/dataframe` and :doc:`../data/series` for what to do
   with a collected ``DataFrame``.
 - :doc:`../../api/trace_viewer` for the complete Python ``TraceViewer`` /
   ``Session`` reference.

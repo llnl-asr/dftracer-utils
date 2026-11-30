@@ -5,14 +5,16 @@ Plugins
 
 .. seealso::
 
-   :doc:`../plugins` for the plugin guide, :doc:`../jit` to author a plugin in
+   :doc:`../guides/plugins/plugin-basics` for the plugin guide, :doc:`../guides/plugins/jit-plugins` to author a plugin in
    Python, and :doc:`../cpp_api/plugins` for the C++ SDK that wraps this ABI.
 
-The stable plugin C ABI. A plugin includes only ``abi.h`` (an umbrella over
-one header per service group under ``abi/``) and fills a ``dftu_plugin``
-struct; host services are reached through ``dftu_plugin_host::get_service``
-by string id (for example ``dftu.svc.agg``), each answering a
-``dftu_svc_*`` struct or NULL. Every table starts with ``struct_size``.
+The stable plugin C ABI. A plugin includes only ``abi.h``.
+It is an umbrella over one header per service group under ``abi/``.
+The plugin fills a ``dftu_plugin`` struct.
+Host services are reached through ``dftu_plugin_host::get_service``
+by string id (for example ``dftu.svc.agg``).
+Each answers a ``dftu_svc_*`` struct or NULL.
+Every table starts with ``struct_size``.
 
 Every callback takes the host-owned ``dftu_ctx*`` first and returns a
 ``dftu_status``: negative is an error, which the callback reports with
@@ -29,26 +31,38 @@ any plugin code and refuses a plugin that has none, whose ABI major differs from
 the host's, or whose ABI minor is newer than the host's. ``dftracer_plugin`` is
 the factory.
 
-Every record a plugin hands the host starts with ``struct_size``. The host
-accepts a size from the size of that record before its trailing optional
-callbacks up to the host's own ``sizeof``, copies that many bytes into a zeroed
-record of its own and reads only that copy: a callback the plugin's headers did
-not have reads NULL, and the host skips it. A smaller or a larger size is
+Every record a plugin hands the host starts with ``struct_size``.
+The host accepts a size from the size of that record before its trailing optional
+callbacks up to the host's own ``sizeof``.
+It copies that many bytes into a zeroed record of its own and reads only that copy.
+A callback the plugin's headers did not have reads NULL, and the host skips it.
+A smaller or a larger size is
 refused at the call that hands the record over, with a message that names the
 record.
 
-The shape of these headers is recorded, not only the version. ``cmake/plugin_abi_manifest.txt``
-holds one line per struct size and alignment, field offset and size, enumerator
-value, integer and string ``DFTU_*`` constant, typedef underlying type and
-function pointer spelling (with the parameter names stripped, so a rename
-changes nothing), and ctest ``plugin_abi_manifest`` rebuilds it from the headers
-and fails on any difference, so a shape change records the new manifest in the
+The shape of these headers is recorded, not only the version.
+``cmake/plugin_abi_manifest.txt`` holds one line for each of these:
+
+- A struct size and alignment.
+- A field offset and size.
+- An enumerator value.
+- An integer and string ``DFTU_*`` constant.
+- A typedef underlying type.
+- A function pointer spelling, with the parameter names stripped, so a rename changes nothing.
+
+The ctest ``plugin_abi_manifest`` rebuilds it from the headers
+and fails on any difference.
+So a shape change records the new manifest in the
 same commit (``cmake --build <build dir> --target plugin_abi_manifest_update``).
+
 CI also diffs that file against the newest release tag of the form
-``v``\ *major*\ ``.``\ *minor*\ ``.``\ *patch* that carries one: an added line
-passes, and so does a struct that grew while its alignment and its old fields
-stayed put, while a removed or changed line fails unless the ``abi`` major in
-``VERSION`` moved, because a plugin built against the tag reads a field that is
+``v``\ *major*\ ``.``\ *minor*\ ``.``\ *patch* that carries one.
+An added line passes.
+So does a struct that grew while its alignment and its old fields
+stayed put.
+A removed or changed line fails unless the ``abi`` major in
+``VERSION`` moved.
+The reason is that a plugin built against the tag reads a field that is
 gone or moved.
 
 .. code-block:: c
@@ -58,10 +72,11 @@ gone or moved.
 Core: the descriptor, the host and the values
 ----------------------------------------------
 
-``dftu_plugin`` is the fold a plugin fills (``make_slice`` / ``on_batch`` or
+``dftu_plugin`` is the fold a plugin fills.
+It has ``make_slice`` / ``on_batch`` or
 ``transform`` / ``merge`` / ``on_finalize``, plus the optional ``reads``,
-``plan_duql``, ``provides`` / ``consumes``, ``config_keys``);
-``dftu_plugin_host`` is what the host lends back;
+``plan_duql``, ``provides`` / ``consumes`` and ``config_keys``.
+``dftu_plugin_host`` is what the host lends back.
 ``dftu_value`` is the config tree.
 
 .. doxygenfile:: dftracer/utils/plugins/abi/core.h
@@ -153,8 +168,9 @@ and batched stat.
 
 ``dftu.svc.index``: register an index extension. The host hands its builder
 every record line of a file during an index build, or the typed columns of the
-paths it names, and asks it, per filter leaf, which chunks may hold a match. It
-also hashes values and columns with the host's own value hash.
+paths it names.
+It asks the builder, per filter leaf, which chunks may hold a match.
+It also hashes values and columns with the host's own value hash.
 
 .. doxygenfile:: dftracer/utils/plugins/abi/index.h
    :project: dftracer-utils
@@ -205,22 +221,33 @@ meaning, except that an error goes to the callback's ``ctx``. The host owns
 the store, so a plugin opens nothing: no open, close, pack, drop, flush,
 publish, fail or refresh, and it never sees a directory.
 
-The plugin passes a name of its own, ``<ns>``, and the host registers it as
-``plugin.<plugin name>.<ns>``. A plugin therefore reaches only its own
-namespaces, and two plugins that choose the same ``<ns>`` keep separate data.
-A name that is empty, contains ``..``, starts with ``.``, starts with
-``dftu.`` or ``server.``, or holds a byte outside ``[a-z0-9_.-]`` is refused
-with ``DFTU_E_INVALID`` and a message that names it.
+The plugin passes a name of its own, ``<ns>``, and the host registers it as ``plugin.<plugin name>.<ns>``.
+A plugin therefore reaches only its own namespaces, and two plugins that choose the same ``<ns>`` keep separate data.
 
-A commit is not durable by itself. A snapshot of the same process sees the
-batch once its bytes reach a published extent, and a reader in another process
+A name is refused with ``DFTU_E_INVALID`` and a message that names it when it:
+
+- is empty
+- contains ``..``
+- starts with ``.``
+- starts with ``dftu.`` or ``server.``
+- holds a byte outside ``[a-z0-9_.-]``
+
+A commit is not durable by itself.
+A snapshot of the same process sees the
+batch once its bytes reach a published extent.
+A reader in another process
 sees it after the host flushes its writer at the end of the fold, or earlier
-once the batch's extent fills. A snapshot can be up to a second old, so read a
-value back in a later fold, not in the call that wrote it. The plugin has no
-flush of its own, because the host holds the one writer of the directory; the
-host flushes that writer once, from the fold's finalize, whichever fold of the
-plugin committed, and a failed flush fails the run. ``commit`` consumes its
-batch whether it commits or is refused. Only a durable namespace is synced to disk, so a machine crash
+once the batch's extent fills.
+A snapshot can be up to a second old, so read a
+value back in a later fold, not in the call that wrote it.
+
+The plugin has no flush of its own, because the host holds the one writer of the directory.
+The host flushes that writer once, from the fold's finalize, whichever fold of the
+plugin committed.
+A failed flush fails the run.
+``commit`` consumes its
+batch whether it commits or is refused.
+Only a durable namespace is synced to disk, so a machine crash
 can still lose a committed batch of any other namespace.
 
 The store is the one writer per process of that directory, so a batch needs no

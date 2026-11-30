@@ -24,10 +24,11 @@ How the runtime types relate:
    :show-inheritance:
    :special-members: __enter__, __exit__
 
-``threads`` sets the C++ compute pool, up or down, while work runs;
-``io_threads`` grows the pool dedicated to blocking I/O tasks;
-``python_threads`` sizes this handle's Python ``ThreadPoolExecutor`` that runs
-Python callables submitted to ``submit()`` (default ``min(32, threads)``).
+``threads`` sets the C++ compute pool, up or down, while work runs.
+``io_threads`` grows the pool dedicated to blocking I/O tasks.
+``python_threads`` sizes this handle's Python ``ThreadPoolExecutor``.
+That executor runs Python callables submitted to ``submit()``.
+The default is ``min(32, threads)``.
 ``0`` keeps the current count of the process runtime, which a new runtime
 sizes from the host.
 
@@ -72,7 +73,7 @@ Check a footprint before a run (see :doc:`../guides/runtime/memory-budget`).
 Submitting Tasks
 ----------------
 
-``submit()`` is always async -- it returns a ``TaskHandle`` immediately.
+``submit()`` is always async and returns a ``TaskHandle`` immediately.
 Use ``.get()`` to block and retrieve the result, or ``.wait()`` to block
 without a return value.
 
@@ -93,6 +94,19 @@ without a return value.
    # Check results
    for h in handles:
        print(h.name, h.get())
+
+A ``Runtime`` is also a context manager, with a separate pool for Python
+callables:
+
+.. code-block:: python
+
+   from dftracer.utils.runtime import Runtime
+
+   with Runtime(threads=8, python_threads=4) as rt:
+       h1 = rt.submit(process_file, "trace1.pfw.gz")
+       h2 = rt.submit(process_file, "trace2.pfw.gz")
+       rt.wait_all()
+       result = h1.get()  # blocks until h1 completes
 
 Native Async Handles
 ~~~~~~~~~~~~~~~~~~~~
@@ -210,10 +224,10 @@ Batch error handling with ``wait_all()``:
    # Strict mode: raise after all tasks complete
    rt.wait_all(raise_on_error=True)  # RuntimeError: 1 task(s) failed: ...
 
-``wait_all(raise_on_error=True)`` raises a summary ``RuntimeError``, but each
+``wait_all(raise_on_error=True)`` raises a summary ``RuntimeError``, while each
 individual failure (``h.exception``, and what ``.get()`` re-raises) is the
-task's original typed exception - ``DFTUtilsError`` or a subclass such as
-``DFTUtilsIOError``. See the error-handling section of :doc:`../quickstart`.
+task's original typed exception, either ``DFTUtilsError`` or a subclass such as
+``DFTUtilsIOError``. See :doc:`errors`.
 
 Error callbacks for async notification:
 
@@ -262,8 +276,10 @@ a per-worker Runtime:
    client = Client("scheduler:8786")
    client.register_plugin(DFTracerUtilsDaskWorkerPlugin(threads=48))
 
-Dask is an optional dependency -- the plugin module is only importable
+Dask is an optional dependency, so the plugin module is only importable
 when ``dask.distributed`` is installed.
+For a distributed index build and ``DaskTraceViewer``, see
+:doc:`../guides/scale/distributed-index`.
 
 Logging
 -------

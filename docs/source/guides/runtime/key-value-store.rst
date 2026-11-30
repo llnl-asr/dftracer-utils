@@ -83,13 +83,21 @@ Store typed keys and values
 ---------------------------
 
 A namespace encodes each key and value and decodes them on read.
-Pass ``None``, ``bool``, ``int``, ``float``, ``str``, ``bytes``, ``tuple``, ``list`` or ``dict``.
-A ``bytearray`` or a ``memoryview`` becomes ``bytes`` after a round trip.
-The store checks the exact type.
-A subclass of these types, such as an ``IntEnum``, a ``namedtuple`` or ``class Name(str)``, raises ``TypeError`` until you register that subclass.
-Any other type raises ``TypeError`` too.
-An ``int`` can have up to 255 bytes.
-Nesting of ``tuple``, ``list``, ``dict`` and registered values can be 64 levels deep, and a deeper value raises ``ValueError``.
+Pass one of these types:
+
+- ``None``, ``bool``, ``int``, ``float``.
+- ``str``, ``bytes``.
+- ``tuple``, ``list``, ``dict``.
+
+Rules:
+
+- A ``bytearray`` or a ``memoryview`` becomes ``bytes`` after a round trip.
+- The store checks the exact type.
+  A subclass of these types, such as an ``IntEnum``, a ``namedtuple`` or ``class Name(str)``, raises ``TypeError`` until you register that subclass.
+- Any other type raises ``TypeError`` too.
+- An ``int`` can have up to 255 bytes.
+- Nesting of ``tuple``, ``list``, ``dict`` and registered values can be 64 levels deep.
+  A deeper value raises ``ValueError``.
 
 .. code-block:: python
 
@@ -273,3 +281,10 @@ A snapshot older than a delete gets an I/O error from a file it had not opened y
 File count costs little while the files are local.
 On a laptop SSD, with the operating system cache warm, opening a directory and reading one key took 3.3 ms with 1000 files and 11.7 ms with 4000 files.
 Measure on your own file system before you choose how often to run ``pack``.
+
+What's next
+-----------
+
+- :doc:`custom-io` to run your own I/O backend or file system.
+- :doc:`memory-budget` to keep a scan inside a memory ceiling.
+- :doc:`performance` to tune the runtime when a run is slow.

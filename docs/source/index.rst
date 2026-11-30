@@ -13,7 +13,7 @@
      the same capabilities from C, C++, and Python.</p>
    </div>
 
-.. grid:: 1 2 3 5
+.. grid:: 1 1 3 3
    :gutter: 3
    :class-container: sd-mb-4
 
@@ -21,35 +21,22 @@
       :link: getting-started/index
       :link-type: doc
 
-      Install it and run your first query, pipeline, and plugin. Start here if
-      you are new.
+      Install it and run your first analysis in about ten minutes. Start here
+      if you are new.
 
-   .. grid-item-card:: :octicon:`mortar-board` Tutorials
-      :link: tutorials/index
-      :link-type: doc
-
-      Guided, end-to-end lessons: your first analysis, C++, serving, scaling
-      out, and writing a plugin.
-
-   .. grid-item-card:: :octicon:`book` Guides
+   .. grid-item-card:: :octicon:`checklist` Common tasks
       :link: guides/index
       :link-type: doc
 
-      Task-oriented how-tos: columnar ops, duql filters, fan-out/fan-in,
-      channels, plugin authoring.
+      Filter events, compute stats per group, compare runs and get data out,
+      one card each.
 
    .. grid-item-card:: :octicon:`code` Reference
       :link: reference/index
       :link-type: doc
 
-      The complete API: Python, C++, and the C ABI, generated from the source.
-
-   .. grid-item-card:: :octicon:`light-bulb` Concepts
-      :link: concepts/index
-      :link-type: doc
-
-      How it works: the fold-fusion engine, the coroutine runtime, and the
-      plugin and compose models.
+      The complete API for Python, C++ and C, the duql syntax and the
+      command-line tools.
 
 What it does
 ------------
@@ -60,7 +47,7 @@ What it does
    .. grid-item-card:: Columnar, in three languages
 
       A SIMD ``DataFrame``/``Series`` engine (Highway kernels) with arithmetic,
-      reducers, strings, joins, and reshaping - reachable from C, C++, and
+      reducers, strings, joins, and reshaping, reachable from C, C++, and
       Python, zero-copy across Arrow and NumPy.
 
    .. grid-item-card:: Async by construction
@@ -76,9 +63,10 @@ What it does
 Use with an AI assistant
 ------------------------
 
-This site publishes ``llms.txt`` (a map of the docs) and ``llms-full.txt``
-(every page inlined), following the
-`llms.txt convention <https://llmstxt.org/>`_. Paste this into your AI assistant:
+This site publishes ``llms.txt``, a short map of the docs, following the
+`llms.txt convention <https://llmstxt.org/>`_. The map links each page as
+Markdown and lists one bundled file per section. ``llms-full.txt`` holds every
+hand-written page in one file. Paste this into your AI assistant:
 
 .. raw:: html
 
@@ -97,8 +85,8 @@ This site publishes ``llms.txt`` (a map of the docs) and ``llms-full.txt``
      var fullUrl = new URL("llms-full.txt", base).href;
      var prompt =
        "Read " + url + " to learn dftracer-utils and its documentation, then " +
-       "help me install it and work through my task step by step. For the full " +
-       "docs in one file, use " + fullUrl + ".";
+       "help me install it and work through my task step by step. Fetch only " +
+       "the pages or the section file your task needs.";
      var pre = document.getElementById("llm-prompt");
      if (pre) { pre.textContent = prompt; }
      var link = document.getElementById("llm-link");
@@ -147,21 +135,33 @@ See :doc:`citation` for the BibTeX entry.
 
 .. toctree::
    :hidden:
-   :caption: Tutorials
+   :caption: Query traces
 
-   tutorials/index
-
-.. toctree::
-   :hidden:
-   :caption: Guides
-
-   guides/index
+   guides/query-traces
 
 .. toctree::
    :hidden:
-   :caption: Reference
+   :caption: Analyze and export
 
-   reference/index
+   guides/analyze-traces
+
+.. toctree::
+   :hidden:
+   :caption: Scale and serve
+
+   guides/scale-and-serve
+
+.. toctree::
+   :hidden:
+   :caption: Tools
+
+   guides/standalone-tools
+
+.. toctree::
+   :hidden:
+   :caption: Extend
+
+   guides/extend-the-engine
 
 .. toctree::
    :hidden:
@@ -171,10 +171,14 @@ See :doc:`citation` for the BibTeX entry.
 
 .. toctree::
    :hidden:
+   :caption: Reference
+
+   reference/index
+
+.. toctree::
+   :hidden:
    :caption: More
 
-   cli
-   environment
    developers
    changelog
    citation

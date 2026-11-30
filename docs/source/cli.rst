@@ -17,46 +17,61 @@ repeated in each tool's section.
 
 .. note::
 
-   **Humanized sizes and durations.** Every ``<bytes>`` flag also accepts a
-   unit suffix (``64MB``, ``1.5GiB``, ``512KB``, ``8kb``); byte units are
-   1024-based, so ``KB`` == ``KiB``, ``B`` is bytes and ``b`` is bits (divided
-   by 8). Every ``<s>`` flag also accepts a duration suffix (``30s``, ``5m``,
-   ``1.5h``, ``500ms``, ``200us``). A **bare number keeps the flag's native
-   unit**: a ``<bytes>`` flag reads it as bytes and a ``<s>`` flag reads it as
-   seconds. Two flags take no bare number at all, because theirs once meant
-   megabytes: ``--chunk-size`` of ``dftracer_split`` and
-   ``--read-batch-size`` of ``dftracer_index`` require a unit such as ``4MB``.
-   The same coercion is available from the Python API, whose byte/duration
-   arguments accept either a number or a unit string.
+   **Humanized sizes and durations.**
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 20 80
+
+      * - Flag
+        - Accepted suffixes
+      * - ``<bytes>``
+        - ``64MB``, ``1.5GiB``, ``512KB``, ``8kb``.
+          Byte units are 1024-based, so ``KB`` == ``KiB``.
+          ``B`` is bytes and ``b`` is bits (divided by 8).
+      * - ``<s>``
+        - ``30s``, ``5m``, ``1.5h``, ``500ms``, ``200us``.
+
+   A **bare number keeps the flag's native unit**.
+   A ``<bytes>`` flag reads it as bytes and a ``<s>`` flag reads it as seconds.
+
+   Two flags take no bare number at all, because theirs once meant megabytes.
+   They require a unit such as ``4MB``:
+
+   - ``--chunk-size`` of ``dftracer_split``
+   - ``--read-batch-size`` of ``dftracer_index``
+
+   The same coercion is available from the Python API, whose byte/duration arguments accept either a number or a unit string.
 
 **Runtime** (``RuntimeArgs``)
 
-- ``--executor-threads <count>`` - Number of worker threads for parallel
+- ``--executor-threads <count>``: Number of worker threads for parallel
   processing (default: number of CPU cores)
-- ``--io-threads <count>`` - Number of I/O threads (default: number of CPU
+- ``--io-threads <count>``: Number of I/O threads (default: number of CPU
   cores)
-- ``--time-profiling`` - Print stage timing breakdown to stderr
-- ``--eager-thread-pools`` - Start the full worker pool up front instead of
+- ``--time-profiling``: Print stage timing breakdown to stderr
+- ``--eager-thread-pools``: Start the full worker pool up front instead of
   growing it on demand (lower first-batch latency, holds all threads)
 
 **Indexing** (``IndexingArgs``)
 
-- ``--index-dir <path>`` - Directory for ``.dftindex`` stores
-- ``--checkpoint-size <bytes>`` - Checkpoint size for gzip indexing in bytes
+- ``--index-dir <path>``: Directory for ``.dftindex`` stores
+- ``--checkpoint-size <bytes>``: Checkpoint size for gzip indexing in bytes
   (default: 33554432 B / 32 MB). This is also the gzip member size: the
   checkpoint is the pruning/decode unit, so trace-writing tools (``split``)
   size their output gzip members to match. See :ref:`multi-member-gzip`.
-- ``-f, --force`` - Force index recreation
+- ``-f, --force``: Force index recreation
 
 **Reader** (``ReaderArgs``)
 
-- ``--format <name>`` - Force the reader of every input file by name instead of
+- ``--format <name>``: Force the reader of every input file by name instead of
   the content probe: ``jsonl`` (the built-in trace reader) or a file format a
   plugin registered. An unknown name is an error that lists the known ones.
-  Given by ``dftracer_index``, ``dftracer_view`` and ``dftracer_run``. A
-  ``dftracer_index`` run indexes a file that a plugin file format reads through
-  that format; the other two read trace files only, so a file a plugin format
-  claims, or a plugin name here, stops them with an error that points to
+  Given by ``dftracer_index``, ``dftracer_view`` and ``dftracer_run``.
+  A ``dftracer_index`` run indexes a file that a plugin file format reads through
+  that format.
+  The other two read trace files only.
+  So a file a plugin format claims, or a plugin name here, stops them with an error that points to
   ``scan_file``.
 
 Plugins named by ``DFTRACER_UTILS_PLUGINS`` (see :doc:`environment`) are loaded
@@ -65,33 +80,33 @@ before any tool parses its arguments, so their formats are known to
 
 **duql** (``DuqlArgs``)
 
-- ``-q, --query <duql>`` - duql filter
+- ``-q, --query <duql>``: duql filter
   (e.g., ``'cat == "POSIX" and dur > 1000'``)
-- ``--duql-path PATH`` - Load the ``.duql`` macro file or directory PATH
+- ``--duql-path PATH``: Load the ``.duql`` macro file or directory PATH
   (repeatable), after ``$DFTRACER_UTILS_DUQL_PATH``
 
 **Watchdog** (``WatchdogArgs``)
 
-- ``--disable-watchdog`` - Disable watchdog for hang detection
-- ``--watchdog-global-timeout <s>`` - Watchdog global timeout for pipeline
+- ``--disable-watchdog``: Disable watchdog for hang detection
+- ``--watchdog-global-timeout <s>``: Watchdog global timeout for pipeline
   execution in seconds (0 = no timeout, default: 0)
-- ``--watchdog-task-timeout <s>`` - Watchdog default task timeout in seconds
+- ``--watchdog-task-timeout <s>``: Watchdog default task timeout in seconds
   (0 = no timeout, default: 0)
-- ``--watchdog-interval <s>`` - Watchdog check interval in seconds
+- ``--watchdog-interval <s>``: Watchdog check interval in seconds
   (default: 1)
-- ``--watchdog-warning-threshold <s>`` - Watchdog long-running task warning
+- ``--watchdog-warning-threshold <s>``: Watchdog long-running task warning
   threshold in seconds (default: 300)
   (0 = use default, default: 300)
-- ``--watchdog-deadlock-timeout <s>`` - Watchdog deadlock timeout in seconds
+- ``--watchdog-deadlock-timeout <s>``: Watchdog deadlock timeout in seconds
   (0 = use default, default: 600)
 
 **Inputs** (``DirectoryArgs`` / ``FilesArgs``)
 
-- ``<path>...`` - Positional inputs, trace files and a folder mixed. Directory containing trace files
+- ``<path>...``: Positional inputs, trace files and a folder mixed. Directory containing trace files
 
 **Logging**
 
-- ``--log-level <level>`` - Logging verbosity: ``trace``, ``debug``, ``info``
+- ``--log-level <level>``: Logging verbosity: ``trace``, ``debug``, ``info``
   (default), ``warn``, ``error``, or ``off``. Available on every tool; overrides
   the ``DFTRACER_UTILS_LOG_LEVEL`` environment variable (see
   :doc:`getting-started/installation`).
@@ -118,8 +133,8 @@ size, ``--checkpoint-size`` (uncompressed bytes), because the gzip member is
 the pruning/checkpoint unit. This is intentionally a different unit from the
 tools' ``--chunk-size`` (which controls the **compressed** on-disk file size):
 
-- ``--chunk-size`` (compressed) - how big each output file is on disk.
-- ``--checkpoint-size`` (uncompressed) - the intra-file parallelism granularity.
+- ``--chunk-size`` (compressed): how big each output file is on disk.
+- ``--checkpoint-size`` (uncompressed): the intra-file parallelism granularity.
 
 Because a chunk is sized in compressed bytes (roughly 10x smaller than
 uncompressed), a chunk comfortably holds many members. For example a 32 MB
@@ -149,12 +164,12 @@ dftracer_info
 
 **Options:**
 
-- ``<path>...`` - Positional inputs, trace files and a folder mixed. Directory containing files to inspect, read with all of its subfolders
-- ``--report <type>`` - Report type: ``summary`` (aggregate all files, default) or ``detailed`` (per-file output including detailed statistics)
-- ``-f, --force`` - Force rebuild index files
-- ``--checkpoint-size <bytes>`` - Checkpoint size for indexing in bytes (default: 33554432 B / 32 MB)
-- ``--index-dir <path>`` - Directory to store index files (default: system temp directory)
-- ``--executor-threads <count>`` - Number of worker threads for parallel processing (default: number of CPU cores)
+- ``<path>...``: Positional inputs, trace files and a folder mixed. Directory containing files to inspect, read with all of its subfolders
+- ``--report <type>``: Report type: ``summary`` (aggregate all files, default) or ``detailed`` (per-file output including detailed statistics)
+- ``-f, --force``: Force rebuild index files
+- ``--checkpoint-size <bytes>``: Checkpoint size for indexing in bytes (default: 33554432 B / 32 MB)
+- ``--index-dir <path>``: Directory to store index files (default: system temp directory)
+- ``--executor-threads <count>``: Number of worker threads for parallel processing (default: number of CPU cores)
 
 **Example:**
 
@@ -185,20 +200,20 @@ dftracer_split
 
 **Options:**
 
-- ``--app-name <name>`` - Application name for output files (default: app)
-- ``<path>...`` - Positional inputs, trace files and a folder mixed. Input directory containing gzip trace files (every ``*.gz`` file), read with all of its subfolders (default: .)
-- ``-o, --output <dir>`` - Output directory for split files (default: ./split)
-- ``--chunk-size <bytes>`` - Output file size, approximate **compressed** on-disk size, with a unit (default: 4MB, e.g. ``512KB``, ``4MB``)
-- ``--compress`` - Compress output files with gzip (a value-less flag;
+- ``--app-name <name>``: Application name for output files (default: app)
+- ``<path>...``: Positional inputs, trace files and a folder mixed. Input directory containing gzip trace files (every ``*.gz`` file), read with all of its subfolders (default: .)
+- ``-o, --output <dir>``: Output directory for split files (default: ./split)
+- ``--chunk-size <bytes>``: Output file size, approximate **compressed** on-disk size, with a unit (default: 4MB, e.g. ``512KB``, ``4MB``)
+- ``--compress``: Compress output files with gzip (a value-less flag;
   output is gzip-compressed by default)
-- ``--checkpoint-size <bytes>`` - Gzip member size of the output files in
+- ``--checkpoint-size <bytes>``: Gzip member size of the output files in
   uncompressed bytes (default: 33554432 B / 32 MB)
-- ``--executor-threads <count>`` - Number of worker threads for parallel processing (default: number of CPU cores)
-- ``--memory-budget <bytes>`` - Most memory the chunk writers hold, with units
+- ``--executor-threads <count>``: Number of worker threads for parallel processing (default: number of CPU cores)
+- ``--memory-budget <bytes>``: Most memory the chunk writers hold, with units
   (e.g. 64GB). Chunk files are written in groups at once, and a group is
   admitted only while the budget holds its writer; one group always runs.
   0 means a third of the available memory (default: 0)
-- ``--verify`` - Verify output chunks match input by comparing event IDs
+- ``--verify``: Verify output chunks match input by comparing event IDs
 
 .. note::
 
@@ -244,10 +259,10 @@ dftracer_event_count
 
 **Options:**
 
-- ``<path>...`` - Positional inputs, trace files and a folder mixed. Directory containing .pfw.gz files, read with all of its subfolders (default: .)
-- ``-f, --force`` - Ignore any index and stream every file to count its events
-- ``--executor-threads <count>`` - Number of worker threads for parallel processing (default: number of CPU cores)
-- ``--index-dir <path>`` - Directory that holds .dftindex stores to read counts from (never written)
+- ``<path>...``: Positional inputs, trace files and a folder mixed. Directory containing .pfw.gz files, read with all of its subfolders (default: .)
+- ``-f, --force``: Ignore any index and stream every file to count its events
+- ``--executor-threads <count>``: Number of worker threads for parallel processing (default: number of CPU cores)
+- ``--index-dir <path>``: Directory that holds .dftindex stores to read counts from (never written)
 
 **Example:**
 
@@ -277,9 +292,9 @@ equivalent of the ``dftracer_validate`` shell script.
 
 **Options:**
 
-- ``<path>...`` - Positional inputs, trace files and a folder mixed. Directory scanned recursively (and in parallel)
+- ``<path>...``: Positional inputs, trace files and a folder mixed. Directory scanned recursively (and in parallel)
   for ``.pfw.gz`` files
-- ``--executor-threads <count>`` - Worker threads for parallel validation
+- ``--executor-threads <count>``: Worker threads for parallel validation
   (default: number of CPU cores)
 
 Give at least one path, a file or a folder. Files are
@@ -314,10 +329,10 @@ dftracer_pgzip
 
 **Options:**
 
-- ``<path>...`` - Positional inputs, trace files and a folder mixed. Directory containing .pfw files (default: .)
-- ``--compression-level <0-12>`` - Compression level (default: 6)
-- ``--chunk-size <bytes>`` - Gzip member size: a member ends at the first line end after this many uncompressed bytes, and members are compressed in parallel (default: 4194304 B / 4 MB). A last line without a newline is kept as is.
-- ``--executor-threads <count>`` - Number of worker threads for parallel processing (default: number of CPU cores)
+- ``<path>...``: Positional inputs, trace files and a folder mixed. Directory containing .pfw files (default: .)
+- ``--compression-level <0-12>``: Compression level (default: 6)
+- ``--chunk-size <bytes>``: Gzip member size: a member ends at the first line end after this many uncompressed bytes, and members are compressed in parallel (default: 4194304 B / 4 MB). A last line without a newline is kept as is.
+- ``--executor-threads <count>``: Number of worker threads for parallel processing (default: number of CPU cores)
 
 **Example:**
 
@@ -348,22 +363,22 @@ dftracer_server
 
 **Options:**
 
-- ``-b, --bind <address>`` - Bind address (default: 127.0.0.1; use 0.0.0.0 to expose on all interfaces)
-- ``-p, --port <number>`` - Listen port (default: 8080)
-- ``<path>...`` - Positional inputs, trace files and a folder mixed. Directory containing trace files [required]
-- ``--index-dir <path>`` - Directory for root-local ``.dftindex`` stores (default: the input folder)
-- ``--token <token>`` - Optional access token; when set, every request must
+- ``-b, --bind <address>``: Bind address (default: 127.0.0.1; use 0.0.0.0 to expose on all interfaces)
+- ``-p, --port <number>``: Listen port (default: 8080)
+- ``<path>...``: Positional inputs, trace files and a folder mixed. Directory containing trace files [required]
+- ``--index-dir <path>``: Directory for root-local ``.dftindex`` stores (default: the input folder)
+- ``--token <token>``: Optional access token; when set, every request must
   supply it via ``?token=`` or an ``Authorization: Bearer <token>`` header
-- ``--checkpoint-size <bytes>`` - Decompression checkpoint interval in bytes
+- ``--checkpoint-size <bytes>``: Decompression checkpoint interval in bytes
   for auto-indexing (default: 33554432 B / 32 MB). Smaller = finer zoom-in
   seeks, larger index
-- ``--member-cache-size <bytes>`` - Bytes of decoded gzip members retained to
+- ``--member-cache-size <bytes>``: Bytes of decoded gzip members retained to
   share across concurrent queries (0 disables retention but still coalesces
   in-flight decodes; default: 1073741824 B / 1 GB)
-- ``--timeout <s>`` - Auto-shutdown after this much uptime (0 disables,
+- ``--timeout <s>``: Auto-shutdown after this much uptime (0 disables,
   default). Useful to stop lingering processes when a client such as the
   VSCode extension closes without killing the server
-- ``--executor-threads <count>`` - Number of worker threads (default: number of CPU cores)
+- ``--executor-threads <count>``: Number of worker threads (default: number of CPU cores)
 
 **Example:**
 
@@ -392,20 +407,20 @@ dftracer_stats
 
 **Options:**
 
-- ``<path>...`` - Positional inputs, trace files and a folder mixed. Directory containing gzip trace files (every ``*.gz`` file), read with all of its subfolders (default: .)
-- ``--index-dir <path>`` - Directory to store index files (default: system temp directory)
-- ``--report <type>`` - Report type: summary, categories, names, pid_tids, time_range, duration, top-names, top-categories, detailed (default: summary)
-- ``--top-n <count>`` - Number of results for top-N queries (0=show all, default: 0)
-- ``--top-n-pid-tid <count>`` - Max PID:TID pairs to display (0=show all, default: 10)
-- ``-q, --query <duql>`` - duql filter (e.g., ``'cat == "POSIX" and dur > 1000'``)
-- ``--duql-path PATH`` - Load the ``.duql`` macro file or directory PATH (repeatable), after ``$DFTRACER_UTILS_DUQL_PATH``
-- ``--group-by <dims...>`` - Group-by dimensions: name, cat, pid, tid, fhash, hhash, pid_tid (default: name for detailed)
-- ``--filter-names <names...>`` - Filter by event names
-- ``--filter-cats <cats...>`` - Filter by event categories
-- ``--json`` - Output in JSON format
-- ``--no-auto-index`` - Disable automatic bloom index building
-- ``--checkpoint-size <bytes>`` - Checkpoint size for indexing in bytes (default: 33554432 B / 32 MB)
-- ``--executor-threads <count>`` - Number of worker threads (default: number of CPU cores)
+- ``<path>...``: Positional inputs, trace files and a folder mixed. Directory containing gzip trace files (every ``*.gz`` file), read with all of its subfolders (default: .)
+- ``--index-dir <path>``: Directory to store index files (default: system temp directory)
+- ``--report <type>``: Report type: summary, categories, names, pid_tids, time_range, duration, top-names, top-categories, detailed (default: summary)
+- ``--top-n <count>``: Number of results for top-N queries (0=show all, default: 0)
+- ``--top-n-pid-tid <count>``: Max PID:TID pairs to display (0=show all, default: 10)
+- ``-q, --query <duql>``: duql filter (e.g., ``'cat == "POSIX" and dur > 1000'``)
+- ``--duql-path PATH``: Load the ``.duql`` macro file or directory PATH (repeatable), after ``$DFTRACER_UTILS_DUQL_PATH``
+- ``--group-by <dims...>``: Group-by dimensions: name, cat, pid, tid, fhash, hhash, pid_tid (default: name for detailed)
+- ``--filter-names <names...>``: Filter by event names
+- ``--filter-cats <cats...>``: Filter by event categories
+- ``--json``: Output in JSON format
+- ``--no-auto-index``: Disable automatic bloom index building
+- ``--checkpoint-size <bytes>``: Checkpoint size for indexing in bytes (default: 33554432 B / 32 MB)
+- ``--executor-threads <count>``: Number of worker threads (default: number of CPU cores)
 
 **Example:**
 
@@ -436,72 +451,74 @@ dftracer_view
 
 **Options:**
 
-- ``<path>...`` - Positional inputs, trace files and a folder mixed. Directory scanned recursively for gzip trace files (every ``*.gz`` file)
-- ``--preset <name>`` - Predefined view: io, compute, dlio
-- ``--recipe <path>`` - Custom view JSON file path
-- ``--save-recipe <path>`` - Save the constructed view to a JSON file
-- ``-q, --query <duql>`` - duql filter or pipeline (e.g., ``'cat == "POSIX" | derive ms = dur / 1000 | sort -ms | take 5'``). A pipeline with stages after the scan prints a table and does not combine with aggregation, counters, index-records, materialize, call-tree, flamegraph or merge output, nor with ``--save-recipe``
-- ``--param <name=value>`` - Bind a ``--query`` parameter; the value is a duql literal such as ``5``, ``1.5``, ``'"read"'`` or ``true`` (repeatable)
-- ``--explain`` - Print the plan of ``--query`` and exit without scanning
-- ``--time-range <min,max>`` - Keep events starting in ``[min, max)``, in microseconds (e.g., 1000000,2000000)
-- ``--min-duration <us>`` - Minimum event duration in microseconds
-- ``--max-duration <us>`` - Maximum event duration in microseconds
-- ``-o, --output <path>`` - Output file path (default: stdout)
-- ``--duql-path PATH`` - Load the ``.duql`` macro file or directory PATH (repeatable), after ``$DFTRACER_UTILS_DUQL_PATH``
-- ``--index-dir <path>`` - Directory where ``.dftindex`` stores are created
-- ``--no-auto-index`` - Disable automatic index building for files missing ``.dftindex``
-- ``--checkpoint-size <bytes>`` - Checkpoint size for auto-indexing in bytes (default: 33554432 B / 32 MB)
-- ``--executor-threads <count>`` - Number of worker threads (default: number of CPU cores)
+- ``<path>...``: Positional inputs, trace files and a folder mixed. Directory scanned recursively for gzip trace files (every ``*.gz`` file)
+- ``--preset <name>``: Predefined view: io, compute, dlio
+- ``--recipe <path>``: Custom view JSON file path
+- ``--save-recipe <path>``: Save the constructed view to a JSON file
+- ``-q, --query <duql>``: duql filter or pipeline (e.g., ``'cat == "POSIX" | derive ms = dur / 1000 | sort -ms | take 5'``). A pipeline with stages after the scan prints a table and does not combine with aggregation, counters, index-records, materialize, call-tree, flamegraph or merge output, nor with ``--save-recipe``
+- ``--param <name=value>``: Bind a ``--query`` parameter; the value is a duql literal such as ``5``, ``1.5``, ``'"read"'`` or ``true`` (repeatable)
+- ``--explain``: Print the plan of ``--query`` and exit without scanning
+- ``--time-range <min,max>``: Keep events starting in ``[min, max)``, in microseconds (e.g., 1000000,2000000)
+- ``--min-duration <us>``: Minimum event duration in microseconds
+- ``--max-duration <us>``: Maximum event duration in microseconds
+- ``-o, --output <path>``: Output file path (default: stdout)
+- ``--duql-path PATH``: Load the ``.duql`` macro file or directory PATH (repeatable), after ``$DFTRACER_UTILS_DUQL_PATH``
+- ``--index-dir <path>``: Directory where ``.dftindex`` stores are created
+- ``--no-auto-index``: Disable automatic index building for files missing ``.dftindex``
+- ``--checkpoint-size <bytes>``: Checkpoint size for auto-indexing in bytes (default: 33554432 B / 32 MB)
+- ``--executor-threads <count>``: Number of worker threads (default: number of CPU cores)
 
 **Aggregation:**
 
-- ``--group-by <cols>`` - Aggregate: group by columns, comma-separated. Any
-  field name works (top-level then args); named dims are ``name``, ``cat``,
+- ``--group-by <cols>``: Aggregate: group by columns, comma-separated.
+  Any field name works, top-level then args.
+  The named dims are ``name``, ``cat``,
   ``pid``, ``tid``, ``fhash``, ``hhash``, ``io_cat``, ``acc_pat``,
   ``file_path``, ``file_name``, ``host_name``, ``rank`` (pid resolved to MPI
   rank via ``PR`` metadata), or ``arg:KEY`` for an args
-  field. Dotted/bracketed paths descend nested args (``args.meta.host``,
-  ``args.tags[0]``) - see :doc:`guides/analysis/aggregation`
-- ``--agg <reducers>`` - Aggregate: reducers, comma-separated (``count``,
+  field.
+  Dotted/bracketed paths descend nested args (``args.meta.host``,
+  ``args.tags[0]``). See :doc:`guides/analysis/aggregation-rules`
+- ``--agg <reducers>``: Aggregate: reducers, comma-separated (``count``,
   ``sum:FIELD``, ``min:FIELD``, ``max:FIELD``, ``mean:FIELD``, ``var:FIELD``,
   ``std:FIELD``, ``skew:FIELD``, ``kurt:FIELD``, ``pNN:FIELD`` e.g.
   ``p99:dur``, ``pct:FIELD:Q``, and the field-less occupancy reducers ``busy``,
-  ``concurrency``, ``utilization``, ``active`` - see
-  :doc:`guides/analysis/aggregation`)
-- ``--time-bucket <us>`` - Aggregate into time buckets of N microseconds
-- ``--occ-cell <us>`` - Occupancy cell size (busy quantum) for
+  ``concurrency``, ``utilization``, ``active``. See
+  :doc:`guides/analysis/aggregation-busy-time`)
+- ``--time-bucket <us>``: Aggregate into time buckets of N microseconds
+- ``--occ-cell <us>``: Occupancy cell size (busy quantum) for
   ``busy``/``concurrency``/``utilization``; finer resolves overlap on short
   events (default 0, the exact union)
-- ``--counters`` - Emit the aggregation as ``ph=2`` counter events
-- ``--phase <phase>`` - Select events by phase: ``events`` (ph=1),
+- ``--counters``: Emit the aggregation as ``ph=2`` counter events
+- ``--phase <phase>``: Select events by phase: ``events`` (ph=1),
   ``counters`` (ph=2), ``aggregated`` (rollup records), ``metadata`` (ph=4),
   ``any`` (every record, metadata included)
-- ``--schema <id>`` - Read records as this registered record schema instead of the one recorded for each file
-- ``--select <cols>`` - Project the result to these columns, comma-separated
-- ``--limit <n>`` - Cap the output to N rows/events (0 = unlimited)
-- ``--offset <n>`` - Skip the first N rows/events before applying ``--limit``
-- ``--time-scale <ratio>`` - Scale timestamps/durations by this
+- ``--schema <id>``: Read records as this registered record schema instead of the one recorded for each file
+- ``--select <cols>``: Project the result to these columns, comma-separated
+- ``--limit <n>``: Cap the output to N rows/events (0 = unlimited)
+- ``--offset <n>``: Skip the first N rows/events before applying ``--limit``
+- ``--time-scale <ratio>``: Scale timestamps/durations by this
   ns-per-unit ratio (0 = leave as stored)
-- ``--memory-budget <bytes>`` - Spill aggregation to disk past N in-core
+- ``--memory-budget <bytes>``: Spill aggregation to disk past N in-core
   bytes (0 = auto: ~1/3 of available memory)
-- ``--no-spill`` - Keep aggregation fully in memory (disable the default spill)
-- ``--agg-numeric-args`` - Aggregate every numeric ``args.*`` field automatically
-- ``--index-records`` - Dump the aggregation index's regular/aggregated/counters families (one pass)
-- ``--materialize`` - Persist this aggregation as a rollup for instant reuse (needs ``--group-by``/``--agg``)
+- ``--no-spill``: Keep aggregation fully in memory (disable the default spill)
+- ``--agg-numeric-args``: Aggregate every numeric ``args.*`` field automatically
+- ``--index-records``: Dump the aggregation index's regular/aggregated/counters families (one pass)
+- ``--materialize``: Persist this aggregation as a rollup for instant reuse (needs ``--group-by``/``--agg``)
 
 **Merging:**
 
-- ``--merge`` - Merge all inputs into one trace written to ``--output``
-- ``--no-index`` - Do not build an index for the written trace (default: index)
-- ``--verify`` - Re-scan the exported output and confirm the event count round-trips
+- ``--merge``: Merge all inputs into one trace written to ``--output``
+- ``--no-index``: Do not build an index for the written trace (default: index)
+- ``--verify``: Re-scan the exported output and confirm the event count round-trips
 
 **Call tree / flamegraph:**
 
-- ``--call-tree`` - Emit the containment call tree as NDJSON
-- ``--flamegraph`` - Emit the folded flamegraph as NDJSON. Distributes under
+- ``--call-tree``: Emit the containment call tree as NDJSON
+- ``--flamegraph``: Emit the folded flamegraph as NDJSON. Distributes under
   ``mpirun``: each rank folds an arena partial, ranks all-gather, and rank 0
   merges.
-- ``--ct-partition <keys>`` - Comma-separated lane keys for
+- ``--ct-partition <keys>``: Comma-separated lane keys for
   ``--call-tree``/``--flamegraph`` (default: ``pid,tid``)
 
 **Example:**
@@ -530,20 +547,25 @@ dftracer_index
 
 **Options:**
 
-- ``<path>...`` - Positional inputs, trace files and a folder mixed. Input directory containing gzip trace files (every ``*.gz`` file), read with all of its subfolders (default: .)
-- ``--dimensions <dims>`` - Comma-separated args fields to index by name, nested ones included (e.g., level,mode,io.size)
-- ``--schema <id>`` - Record schema of every trace: a registered id, such as ``dftracer`` or ``generic`` (default: detected per file from its first lines)
-- ``--memory-budget <bytes>`` - Bytes the build may hold at once; a file starts when its expected bytes fit, so past the budget fewer files run at a time, and large files spill to disk; each worker holds at least 8 MiB of the output it has not committed, in half of the budget, so a budget of 64 MB or less runs at most 4 workers (default: 0 = about a third of available memory; accepts units such as 512MB)
-- ``--stats-share <fraction>`` - Also index each file's other paths, most frequent first, while their evidence fits this fraction of the file's compressed size, at least 8 MiB: numbers get a per-chunk min/max, strings a per-chunk bloom up to 256 distinct values (default: 0.05; must be in (0, 1])
-- ``--path-budget <n>`` - Ceiling on how many other paths get evidence (default: 0, no count limit)
-- ``-f, --force`` - Force index recreation even if already built
-- ``--checkpoint-size <bytes>`` - Checkpoint size for gzip indexing in bytes (default: 33554432 B / 32 MB)
-- ``--executor-threads <count>`` - Number of worker threads for parallel processing (default: number of CPU cores)
-- ``--index-dir <path>`` - Directory to store index files (default: same as data files)
-- ``--expected-entries <count>`` - Expected entries per chunk for bloom filter sizing (default: 1024)
-- ``--false-positive-rate <rate>`` - Bloom filter false positive rate (default: 0.01)
-- ``--read-batch-size <bytes>`` - Batch read size for stream processing, with a unit (default: 4MB, e.g. ``512KB``, ``4MB``)
-- ``--plugin <path>`` - Plugin shared library to load for the build. Its index extensions are built for every file (repeatable)
+- ``<path>...``: Positional inputs, trace files and a folder mixed. Input directory containing gzip trace files (every ``*.gz`` file), read with all of its subfolders (default: .)
+- ``--dimensions <dims>``: Comma-separated args fields to index by name, nested ones included (e.g., level,mode,io.size)
+- ``--schema <id>``: Record schema of every trace: a registered id, such as ``dftracer`` or ``generic`` (default: detected per file from its first lines)
+- ``--memory-budget <bytes>``: Bytes the build may hold at once.
+  A file starts when its expected bytes fit, so past the budget fewer files run at a time, and large files spill to disk.
+  Each worker holds at least 8 MiB of the output it has not committed, in half of the budget.
+  So a budget of 64 MB or less runs at most 4 workers (default: 0 = about a third of available memory; accepts units such as 512MB)
+- ``--stats-share <fraction>``: Also index each file's other paths, most frequent first, while their evidence fits this fraction of the file's compressed size, at least 8 MiB.
+  Numbers get a per-chunk min/max.
+  Strings get a per-chunk bloom up to 256 distinct values (default: 0.05; must be in (0, 1])
+- ``--path-budget <n>``: Ceiling on how many other paths get evidence (default: 0, no count limit)
+- ``-f, --force``: Force index recreation even if already built
+- ``--checkpoint-size <bytes>``: Checkpoint size for gzip indexing in bytes (default: 33554432 B / 32 MB)
+- ``--executor-threads <count>``: Number of worker threads for parallel processing (default: number of CPU cores)
+- ``--index-dir <path>``: Directory to store index files (default: same as data files)
+- ``--expected-entries <count>``: Expected entries per chunk for bloom filter sizing (default: 1024)
+- ``--false-positive-rate <rate>``: Bloom filter false positive rate (default: 0.01)
+- ``--read-batch-size <bytes>``: Batch read size for stream processing, with a unit (default: 4MB, e.g. ``512KB``, ``4MB``)
+- ``--plugin <path>``: Plugin shared library to load for the build. Its index extensions are built for every file (repeatable)
 
 This binary also accepts the shared :ref:`cli-shared-flags` (Pipeline,
 Indexing, Reader).
@@ -575,22 +597,22 @@ plugins run, unless ``--no-auto-index`` is given.
 
 **Options:**
 
-- ``<path>...`` - Positional inputs, trace files and a folder mixed. Directory containing trace files, read with all of its subfolders
-- ``--index-dir <path>`` - Directory where ``.dftindex`` stores are created
-- ``--checkpoint-size <bytes>`` - Checkpoint size for gzip indexing in bytes (default: 33554432 B / 32 MB)
-- ``--no-auto-index`` - Disable automatic index building for files missing ``.dftindex``
-- ``--describe`` - Load ``--plugin`` libraries, print what each provides/consumes,
+- ``<path>...``: Positional inputs, trace files and a folder mixed. Directory containing trace files, read with all of its subfolders
+- ``--index-dir <path>``: Directory where ``.dftindex`` stores are created
+- ``--checkpoint-size <bytes>``: Checkpoint size for gzip indexing in bytes (default: 33554432 B / 32 MB)
+- ``--no-auto-index``: Disable automatic index building for files missing ``.dftindex``
+- ``--describe``: Load ``--plugin`` libraries, print what each provides/consumes,
   and exit without scanning
-- ``--plugin <path>`` - Path to a plugin shared object. Repeatable; each
+- ``--plugin <path>``: Path to a plugin shared object. Repeatable; each
   occurrence starts a new plugin block that the following ``--parg``/``--pconfig``
   apply to
-- ``--parg <key=value>`` - Set a config key for the plugin block started by
+- ``--parg <key=value>``: Set a config key for the plugin block started by
   the preceding ``--plugin``. Repeatable
-- ``--pconfig <path>`` - JSON config file merged into the plugin block
+- ``--pconfig <path>``: JSON config file merged into the plugin block
   started by the preceding ``--plugin``
-- ``--shared-parg <key=value>`` - Set a config key applied to every plugin
+- ``--shared-parg <key=value>``: Set a config key applied to every plugin
   block. Repeatable
-- ``--shared-pconfig <path>`` - JSON config file merged into every plugin
+- ``--shared-pconfig <path>``: JSON config file merged into every plugin
   block
 
 These flags are extracted before the option parser runs, so they can be interleaved
@@ -635,36 +657,38 @@ are present.
 
 **Options:**
 
-- ``<path>...`` - Positional inputs, trace files and a folder mixed. Input directory containing .pfw.gz traces (default: .)
-- ``-o, --output <path>`` - Output path for the DLIO YAML config [required]
-- ``--max-bound-percentile <pct>`` - Initial max_bound percentile, 0-100 (default: 95)
-- ``--simulation-iterations <n>`` - Max simulator iterations for percentile refinement (default: 5)
-- ``--target-e2e-error <frac>`` - Target relative E2E error to declare convergence (default: 0.05)
-- ``--target-cdf-similarity <frac>`` - Target fetch_block CDF similarity (default: 0.90)
-- ``--patience <n>`` - Early-stop after this many iterations without improvement (default: 10)
-- ``--epsilon <step>`` - Base step size for percentile adjustment (default: 1.0)
-- ``--momentum <m>`` - Momentum factor in [0, 1) (default: 0.9)
-- ``--min-percentile <pct>`` - Floor on max_bound percentile during optimization (default: 50)
-- ``--num-workers <n>`` - DataLoader worker count for the simulator (default: 8)
-- ``--prefetch-factor <n>`` - DataLoader prefetch factor (default: 2)
-- ``--seed <n>`` - Base seed for simulator and sampler (default: 42)
-- ``--max-samples-per-entry <n>`` - Cap on synthesized samples per aggregation entry; 0 disables (default: 100)
-- ``-t, --time-interval <ms>`` - Aggregation time interval in ms (default: 5000)
-- ``--event-map <path>`` - YAML or JSON file remapping the ``(cat, name)`` of the ``fetch_block`` / ``fetch_iter`` / ``preprocess`` / ``item`` components (see below)
-- ``--index-dir <path>`` - Directory for the shared index store (default: system temp dir)
-- ``--checkpoint-size <bytes>`` - Checkpoint size for indexing in bytes (default: 33554432 B / 32 MB)
-- ``--executor-threads <count>`` - Number of executor threads for parallel processing
-- ``-f, --force`` - Force index recreation
+- ``<path>...``: Positional inputs, trace files and a folder mixed. Input directory containing .pfw.gz traces (default: .)
+- ``-o, --output <path>``: Output path for the DLIO YAML config [required]
+- ``--max-bound-percentile <pct>``: Initial max_bound percentile, 0-100 (default: 95)
+- ``--simulation-iterations <n>``: Max simulator iterations for percentile refinement (default: 5)
+- ``--target-e2e-error <frac>``: Target relative E2E error to declare convergence (default: 0.05)
+- ``--target-cdf-similarity <frac>``: Target fetch_block CDF similarity (default: 0.90)
+- ``--patience <n>``: Early-stop after this many iterations without improvement (default: 10)
+- ``--epsilon <step>``: Base step size for percentile adjustment (default: 1.0)
+- ``--momentum <m>``: Momentum factor in [0, 1) (default: 0.9)
+- ``--min-percentile <pct>``: Floor on max_bound percentile during optimization (default: 50)
+- ``--num-workers <n>``: DataLoader worker count for the simulator (default: 8)
+- ``--prefetch-factor <n>``: DataLoader prefetch factor (default: 2)
+- ``--seed <n>``: Base seed for simulator and sampler (default: 42)
+- ``--max-samples-per-entry <n>``: Cap on synthesized samples per aggregation entry; 0 disables (default: 100)
+- ``-t, --time-interval <ms>``: Aggregation time interval in ms (default: 5000)
+- ``--event-map <path>``: YAML or JSON file remapping the ``(cat, name)`` of the ``fetch_block`` / ``fetch_iter`` / ``preprocess`` / ``item`` components (see below)
+- ``--index-dir <path>``: Directory for the shared index store (default: system temp dir)
+- ``--checkpoint-size <bytes>``: Checkpoint size for indexing in bytes (default: 33554432 B / 32 MB)
+- ``--executor-threads <count>``: Number of executor threads for parallel processing
+- ``-f, --force``: Force index recreation
 
 **Distribution pool:** Each component is fit as the lowest-BIC choice among
 {Normal, Lognormal, Gamma, Exponential, Weibull, Gaussian Mixture (K=2),
 Gaussian Mixture (K=3)}. Mixture candidates are only considered when the
 sample count is at least 20.
 
-**Event map:** ``--event-map`` points at a YAML or JSON file (JSON is parsed as
-a YAML subset, so either form works) whose top-level keys ``fetch_block``,
+**Event map:** ``--event-map`` points at a YAML or JSON file.
+JSON is parsed as a YAML subset, so either form works.
+The top-level keys ``fetch_block``,
 ``fetch_iter``, ``preprocess`` and ``item`` each carry an optional ``cat`` and
-``name``. Omitted keys and fields keep the defaults above, so only the events
+``name``.
+Omitted keys and fields keep the defaults above, so only the events
 that differ need an entry.
 
 .. code-block:: yaml
@@ -724,30 +748,30 @@ dftracer_replay
 
 **Options:**
 
-- ``inputs`` - Trace files (.pfw.gz) or directories, read with all of their subfolders [required]
-- ``--no-timing`` - Ignore original timing and execute as fast as possible
-- ``--dry-run`` - Parse and analyze traces without executing operations
-- ``--dftracer-mode`` - Use DFTracer sleep-based replay (sleep for operation duration instead of doing actual I/O)
-- ``--no-sleep`` - When used with --dftracer-mode, disable sleep calls for maximum speed
-- ``--use-call-tree`` - Build and use call tree structure for hierarchical replay
-- ``--hierarchical-replay`` - Replay operations respecting parent-child call hierarchy (requires --use-call-tree)
-- ``--respect-call-hierarchy`` - Replay child nodes immediately after parent (requires --use-call-tree and --hierarchical-replay)
-- ``--filter-pid <pids>`` - Only replay events from specific PID(s) (comma-separated)
-- ``--exclude-pid <pids>`` - Exclude events from specific PID(s) (comma-separated)
-- ``--filter-tid <tids>`` - Only replay events from specific TID(s) (comma-separated)
-- ``--exclude-tid <tids>`` - Exclude events from specific TID(s) (comma-separated)
-- ``--filter-function <funcs>`` - Only replay specific function(s) (comma-separated, e.g., read,write,open)
-- ``--exclude-function <funcs>`` - Exclude specific function(s) (comma-separated)
-- ``--filter-category <cats>`` - Only replay specific category/categories (comma-separated, e.g., POSIX,storage)
-- ``--exclude-category <cats>`` - Exclude specific category/categories (comma-separated)
-- ``--start-timestamp <us>`` - Only replay events after this timestamp (microseconds)
-- ``--end-timestamp <us>`` - Only replay events before this timestamp (microseconds)
-- ``--min-size <bytes>`` - Only replay operations with size >= this value (bytes)
-- ``--max-size <bytes>`` - Only replay operations with size <= this value (bytes)
-- ``--sample-rate <rate>`` - Sample rate for replay (0.0-1.0, 1.0=all events, 0.1=10%)
-- ``--sample-seed <seed>`` - Random seed for sampling (for reproducibility)
-- ``--max-events <count>`` - Maximum number of events to replay (0=unlimited)
-- ``--channel-capacity <n>`` - Bounded ``Channel<Trace>`` capacity, at least 1, between the
+- ``inputs``: Trace files (.pfw.gz) or directories, read with all of their subfolders [required]
+- ``--no-timing``: Ignore original timing and execute as fast as possible
+- ``--dry-run``: Parse and analyze traces without executing operations
+- ``--dftracer-mode``: Use DFTracer sleep-based replay (sleep for operation duration instead of doing actual I/O)
+- ``--no-sleep``: When used with --dftracer-mode, disable sleep calls for maximum speed
+- ``--use-call-tree``: Build and use call tree structure for hierarchical replay
+- ``--hierarchical-replay``: Replay operations respecting parent-child call hierarchy (requires --use-call-tree)
+- ``--respect-call-hierarchy``: Replay child nodes immediately after parent (requires --use-call-tree and --hierarchical-replay)
+- ``--filter-pid <pids>``: Only replay events from specific PID(s) (comma-separated)
+- ``--exclude-pid <pids>``: Exclude events from specific PID(s) (comma-separated)
+- ``--filter-tid <tids>``: Only replay events from specific TID(s) (comma-separated)
+- ``--exclude-tid <tids>``: Exclude events from specific TID(s) (comma-separated)
+- ``--filter-function <funcs>``: Only replay specific function(s) (comma-separated, e.g., read,write,open)
+- ``--exclude-function <funcs>``: Exclude specific function(s) (comma-separated)
+- ``--filter-category <cats>``: Only replay specific category/categories (comma-separated, e.g., POSIX,storage)
+- ``--exclude-category <cats>``: Exclude specific category/categories (comma-separated)
+- ``--start-timestamp <us>``: Only replay events after this timestamp (microseconds)
+- ``--end-timestamp <us>``: Only replay events before this timestamp (microseconds)
+- ``--min-size <bytes>``: Only replay operations with size >= this value (bytes)
+- ``--max-size <bytes>``: Only replay operations with size <= this value (bytes)
+- ``--sample-rate <rate>``: Sample rate for replay (0.0-1.0, 1.0=all events, 0.1=10%)
+- ``--sample-seed <seed>``: Random seed for sampling (for reproducibility)
+- ``--max-events <count>``: Maximum number of events to replay (0=unlimited)
+- ``--channel-capacity <n>``: Bounded ``Channel<Trace>`` capacity, at least 1, between the
   read/parse producer and the dispatch consumer (default: 4096)
 
 **Example:**
@@ -763,7 +787,7 @@ dftracer_replay
     # Replay only POSIX read operations
     dftracer_replay ./traces --filter-category POSIX --filter-function read
 
-For detailed usage, see :doc:`guides/tools/replay`.
+For detailed usage, see :doc:`guides/tools/dlio-config`.
 
 dftracer_gen_fake_trace
 -----------------------
@@ -778,19 +802,19 @@ dftracer_gen_fake_trace
 
 **Options:**
 
-- ``-o, --output <dir>`` - Output folder for trace files [required]
-- ``--num-processes <count>`` - Number of ranks (default: 8)
-- ``--num-hosts <count>`` - Number of hosts (default: 4)
-- ``--num-epochs <count>`` - Training epochs (default: 500)
-- ``--steps-per-epoch <count>`` - Steps per epoch (default: 1000)
-- ``--checkpoint-every <n>`` - Checkpoint every N epochs (default: 5)
-- ``--validation-every <n>`` - Validate every N epochs (default: 2)
-- ``--num-train-files <count>`` - Training data shards (default: 8)
-- ``--num-val-files <count>`` - Validation data shards (default: 2)
-- ``--step-duration-ms <ms>`` - Base step duration in milliseconds (default: 100)
-- ``--seed <seed>`` - Random seed for duration jitter (default: 42)
-- ``--verify`` - After generation, build bloom indices and run queries to verify chunk-skipping works
-- ``--checkpoint-size <bytes>`` - Gzip checkpoint size in bytes for indexing (default: 2 MB)
+- ``-o, --output <dir>``: Output folder for trace files [required]
+- ``--num-processes <count>``: Number of ranks (default: 8)
+- ``--num-hosts <count>``: Number of hosts (default: 4)
+- ``--num-epochs <count>``: Training epochs (default: 500)
+- ``--steps-per-epoch <count>``: Steps per epoch (default: 1000)
+- ``--checkpoint-every <n>``: Checkpoint every N epochs (default: 5)
+- ``--validation-every <n>``: Validate every N epochs (default: 2)
+- ``--num-train-files <count>``: Training data shards (default: 8)
+- ``--num-val-files <count>``: Validation data shards (default: 2)
+- ``--step-duration-ms <ms>``: Base step duration in milliseconds (default: 100)
+- ``--seed <seed>``: Random seed for duration jitter (default: 42)
+- ``--verify``: After generation, build bloom indices and run queries to verify chunk-skipping works
+- ``--checkpoint-size <bytes>``: Gzip checkpoint size in bytes for indexing (default: 2 MB)
 
 **Example:**
 
@@ -818,23 +842,23 @@ dftracer_comparator
 
 **Options:**
 
-- ``--baseline <path>`` - Baseline trace file or directory [required unless ``--config``]
-- ``--variant <path>`` - Variant trace file or directory [required unless ``--config``]
-- ``--config <path>`` - JSON config file for hierarchical comparison (replaces ``--baseline``/``--variant``)
-- ``--preset <name>`` - Built-in comparison preset (see **Presets** below). Requires ``--baseline`` and ``--variant``
-- ``-q, --query <duql>`` - duql filter. With ``--preset``, ANDed into every top-level node query to narrow results without replacing the preset structure (default: ``'cat == "POSIX" OR cat == "STDIO"'`` for plain mode)
-- ``--duql-path PATH`` - Load the ``.duql`` macro file or directory PATH (repeatable), after ``$DFTRACER_UTILS_DUQL_PATH``
-- ``--group-by <keys>`` - Comma-separated group keys (default: cat,name)
-- ``--format <fmt>`` - Output format: ``table`` (default) or ``json``
-- ``-t, --time-interval <ms>`` - Time interval in milliseconds for bucketing (default: 5000)
-- ``--threshold <pct>`` - Hide changes below this percentage (default: 0.0)
-- ``--no-color`` - Disable ANSI color output
-- ``--compact`` - Collapse nodes where all metrics are negligible to a single ``(no change)`` line; useful for large presets where most categories are unchanged
-- ``--executor-threads <count>`` - Number of parallel threads (default: auto)
-- ``--baseline-index-dir <path>`` - Index directory for baseline (default: co-located with data)
-- ``--variant-index-dir <path>`` - Index directory for variant (default: co-located with data)
-- ``-f, --force`` - Force index rebuild
-- ``--checkpoint-size <bytes>`` - Checkpoint size for indexing in bytes (default: 33554432 B / 32 MB)
+- ``--baseline <path>``: Baseline trace file or directory [required unless ``--config``]
+- ``--variant <path>``: Variant trace file or directory [required unless ``--config``]
+- ``--config <path>``: JSON config file for hierarchical comparison (replaces ``--baseline``/``--variant``)
+- ``--preset <name>``: Built-in comparison preset (see **Presets** below). Requires ``--baseline`` and ``--variant``
+- ``-q, --query <duql>``: duql filter. With ``--preset``, ANDed into every top-level node query to narrow results without replacing the preset structure (default: ``'cat == "POSIX" OR cat == "STDIO"'`` for plain mode)
+- ``--duql-path PATH``: Load the ``.duql`` macro file or directory PATH (repeatable), after ``$DFTRACER_UTILS_DUQL_PATH``
+- ``--group-by <keys>``: Comma-separated group keys (default: cat,name)
+- ``--format <fmt>``: Output format: ``table`` (default) or ``json``
+- ``-t, --time-interval <ms>``: Time interval in milliseconds for bucketing (default: 5000)
+- ``--threshold <pct>``: Hide changes below this percentage (default: 0.0)
+- ``--no-color``: Disable ANSI color output
+- ``--compact``: Collapse nodes where all metrics are negligible to a single ``(no change)`` line; useful for large presets where most categories are unchanged
+- ``--executor-threads <count>``: Number of parallel threads (default: auto)
+- ``--baseline-index-dir <path>``: Index directory for baseline (default: co-located with data)
+- ``--variant-index-dir <path>``: Index directory for variant (default: co-located with data)
+- ``-f, --force``: Force index rebuild
+- ``--checkpoint-size <bytes>``: Checkpoint size for indexing in bytes (default: 33554432 B / 32 MB)
 
 **Example:**
 
@@ -853,7 +877,7 @@ dftracer_comparator
     dftracer_comparator --baseline a.pfw.gz --variant b.pfw.gz \
         -q 'cat == "POSIX" AND name == "write"'
 
-    # DLIO preset - full hierarchical coverage of all DLIO annotation categories
+    # DLIO preset: full hierarchical coverage of all DLIO annotation categories
     dftracer_comparator --preset dlio --baseline ./run_v1 --variant ./run_v2
 
     # DLIO preset narrowed to a single host, with compact output
@@ -882,13 +906,13 @@ there are no regressions.
 
 **Output columns:**
 
-- **baseline / variant** - Metric values for each side (with +/-stdev when multiple time windows).
+- **baseline / variant**: Metric values for each side (with +/-stdev when multiple time windows).
   ``count``, the ``dur`` and ``size`` means, ``transfer_size`` and ``bandwidth`` are per time
   window (``--time-interval``) and use the busiest (pid, tid) pair of each window; the
   shown value is the mean of those window peaks. The percentiles and the totals cover every event.
-- **delta** - Absolute difference (variant - baseline)
-- **change** - Percentage change
-- **sig** - Cohen's d significance marker: ``~`` negligible, ``*`` small, ``**`` medium, ``***`` large
+- **delta**: Absolute difference (variant - baseline)
+- **change**: Percentage change
+- **sig**: Cohen's d significance marker: ``~`` negligible, ``*`` small, ``**`` medium, ``***`` large
 
 **Presets:**
 
@@ -899,14 +923,14 @@ and ``--variant``.
 ``dlio``
     Full coverage of DLIO benchmark annotation categories. Produces 8 top-level nodes:
 
-    - **Pipeline** - Epoch-level timing (Epoch, Train, Evaluate, Test)
-    - **Data Ingestion** - Data loading paths (Item Loading, Batch Fetch, Reader, DataLoader, Generator)
-    - **Checkpointing** - Save and restore paths (Save, Load)
-    - **Compute** - AI framework and device operations (Forward/Backward, Framework, Device Transfer)
-    - **Storage** - Object store I/O (Read, Write)
-    - **POSIX/STDIO I/O** - Low-level syscalls intercepted by dftracer (Read, Write, Metadata, Sync)
-    - **Communication** - Distributed collectives
-    - **Benchmark** - DLIO orchestration overhead (Lifecycle, Checkpoint I/O, Config)
+    - **Pipeline**: Epoch-level timing (Epoch, Train, Evaluate, Test)
+    - **Data Ingestion**: Data loading paths (Item Loading, Batch Fetch, Reader, DataLoader, Generator)
+    - **Checkpointing**: Save and restore paths (Save, Load)
+    - **Compute**: AI framework and device operations (Forward/Backward, Framework, Device Transfer)
+    - **Storage**: Object store I/O (Read, Write)
+    - **POSIX/STDIO I/O**: Low-level syscalls intercepted by dftracer (Read, Write, Metadata, Sync)
+    - **Communication**: Distributed collectives
+    - **Benchmark**: DLIO orchestration overhead (Lifecycle, Checkpoint I/O, Config)
 
 **JSON config format:**
 
@@ -945,11 +969,22 @@ dftracer_genesis_gen_dist
 
 **Options:**
 
-- ``<roots...>`` - Genesis trace roots to walk for ``nodes_<N>/ppn_<M>`` runs
-- ``-o, --output <file>`` - Output ``.pfw.gz`` file (required)
-- ``--member-size <bytes>`` - Gzip member size (default: 33554432 B / 32 MB, the index checkpoint size). Accepts units such as ``512KB`` or ``32MB``. Lowered, to no less than 1 MiB, until each worker's member fits a quarter of its part of the writer's eighth of the budget
-- ``--shard <i/N>`` - Process only part ``i`` of ``N`` of the run groups (``0 <= i < N``), split so the parts hold about the same trace bytes; discovery skips are reported by part 0 only, and the parts concatenate into one file. An MPI build splits between its ranks by default and refuses ``--shard`` with more than one rank
-- ``--memory-budget <bytes>`` - Most memory the tool holds (default ``0``: a third of the memory available to the process, which respects a cgroup limit). Accepts units such as ``64GB``; must be at least 64 MB when set. Calls beyond the budget are written to ``DFTRACER_UTILS_SPILL_DIR``; when it is unset, to the writable node-local disk mount with the most free space (never RAM-backed or network), else a per-user directory under ``/var/tmp`` or ``~/.cache`` on a local disk, else the system temp directory or ``~/.cache/dftracer-utils/spill`` when not RAM-backed; never a RAM-backed directory, so with none of these the run fails and names the variable
+- ``<roots...>``: Genesis trace roots to walk for ``nodes_<N>/ppn_<M>`` runs
+- ``-o, --output <file>``: Output ``.pfw.gz`` file (required)
+- ``--member-size <bytes>``: Gzip member size (default: 33554432 B / 32 MB, the index checkpoint size). Accepts units such as ``512KB`` or ``32MB``. Lowered, to no less than 1 MiB, until each worker's member fits a quarter of its part of the writer's eighth of the budget
+- ``--shard <i/N>``: Process only part ``i`` of ``N`` of the run groups (``0 <= i < N``).
+  The parts are split so they hold about the same trace bytes.
+  Discovery skips are reported by part 0 only.
+  The parts concatenate into one file.
+  An MPI build splits between its ranks by default and refuses ``--shard`` with more than one rank
+- ``--memory-budget <bytes>``: Most memory the tool holds (default ``0``: a third of the memory available to the process, which respects a cgroup limit). Accepts units such as ``64GB``; must be at least 64 MB when set. Calls beyond the budget are written to ``DFTRACER_UTILS_SPILL_DIR``.
+  When it is unset, the tool takes the first of these that it finds:
+
+  1. the writable node-local disk mount with the most free space, never RAM-backed or network
+  2. a per-user directory under ``/var/tmp`` or ``~/.cache`` on a local disk
+  3. the system temp directory or ``~/.cache/dftracer-utils/spill``, when not RAM-backed
+
+  A RAM-backed directory is never used, so with none of these the run fails and names the variable
 
 The output holds one record per run (``gtype`` ``run``), per call path
 (``func``) and per call path and counter (``counter``). Each distribution
@@ -957,15 +992,22 @@ carries its quantiles and its DDSketch as base64 ``sketch``, so distributions
 merge exactly. The records match the built-in ``genesis`` record schema. This
 binary also accepts the shared :ref:`cli-shared-flags` (Pipeline, Logging).
 
-The run groups share one pool, largest group first. A group takes its part of
-the pool by trace bytes, at least an even split, and its share bounds what it
-holds: its open readers, its decoded calls, its sort buffer, and its counter
-series and path records, which it keeps until its runs are written; a run's
-output lines are made 1 MiB at a time as they are written. A
-group whose counter series or path records do not fit its share runs again
-with four times the share; only a run that does not fit the whole pool is
+The run groups share one pool, largest group first.
+A group takes its part of the pool by trace bytes, at least an even split.
+Its share bounds what it holds:
+
+- its open readers
+- its decoded calls
+- its sort buffer
+- its counter series and path records, which it keeps until its runs are written
+
+A run's output lines are made 1 MiB at a time as they are written.
+A group whose counter series or path records do not fit its share runs again
+with four times the share.
+Only a run that does not fit the whole pool is
 skipped, with a reason that names the share (raise ``--memory-budget`` for
-it). The exit status is 0 when runs are skipped and 1 only when the output
+it).
+The exit status is 0 when runs are skipped and 1 only when the output
 cannot be written.
 
 **Example:**

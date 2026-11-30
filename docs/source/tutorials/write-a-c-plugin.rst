@@ -45,11 +45,14 @@ That is 100 events for ``pid`` 2 (every third event) and 200 for ``pid`` 1.
    $ dftracer_plugin new events_per_pid --cpp
    /path/to/events_per_pid.cpp
 
-The generated file already compiles and links: a struct with a constructor
-taking ``const Config&``, a ``dstd::Result<void> step(dataframe::FrameView,
-Host)`` that counts events by ``pid`` into a host accumulator, an empty
-``merge`` (the host owns and merges the accumulator for you), and a
-``DFTU_PLUGIN`` body that registers the struct with ``p.fold<EventsPerPid>()``.
+The generated file already compiles and links.
+It has these parts:
+
+- A struct with a constructor taking ``const Config&``.
+- A ``dstd::Result<void> step(dataframe::FrameView, Host)`` that counts events by ``pid`` into a host accumulator.
+- An empty ``merge``, because the host owns and merges the accumulator for you.
+- A ``DFTU_PLUGIN`` body that registers the struct with ``p.fold<EventsPerPid>()``.
+
 An error a ``step`` returns becomes the call's status and message. The rest of
 this lesson rewrites its ``step`` with your own accumulator name and output
 column.
@@ -88,17 +91,19 @@ The scaffold already has the shape you want. Change its accumulator name to
                    return {};
                })
 
-A ``step`` taking a ``dataframe::FrameView`` sees the whole batch the host
-materialized from the scan, N rows in scan order being N events; the view is
-borrowed for the call and copies nothing.
-``h.agg(name, keys, cols)`` get-or-creates the host-owned mergeable accumulator
-behind that name, grouping by the named key columns and computing one output
-column per ``AggCol``; the ``agg::`` namespace has a factory per aggregate
-(``count``, ``sum``, ``mean``, ``pct``, ``argmax``, ``busy``, ...), each taking
-exactly the arguments its op consumes. The accumulator is write-only. The host
-merges every worker's contributions and finalizes the result, so ``merge``
-stays empty exactly as in the scaffold. ``plugin.h`` is header-only: a plugin
-includes headers only, and the host process provides every function it calls.
+A ``step`` taking a ``dataframe::FrameView`` sees the whole batch the host materialized from the scan.
+N rows in scan order are N events.
+The view is borrowed for the call and copies nothing.
+
+``h.agg(name, keys, cols)`` get-or-creates the host-owned mergeable accumulator behind that name.
+It groups by the named key columns and computes one output column per ``AggCol``.
+
+- The ``agg::`` namespace has a factory per aggregate (``count``, ``sum``, ``mean``, ``pct``, ``argmax``, ``busy``, ...).
+  Each takes exactly the arguments its op consumes.
+- The accumulator is write-only.
+  The host merges every worker's contributions and finalizes the result, so ``merge`` stays empty exactly as in the scaffold.
+- ``plugin.h`` is header-only.
+  A plugin includes headers only, and the host process provides every function it calls.
 
 4. Compile it
 -----------------
@@ -134,13 +139,13 @@ and reports the scan on stderr:
    $ dftracer_run --plugin ./events_per_pid.so plugin_trace.pfw.gz
    Run: plugins=1 | Files: 1 | Chunks: scanned=1 skipped=0 | Events: matched=300 scanned=300
 
-The 300 scanned events are the fold's input; the per-``pid`` counts (200 for
-``pid`` 1, 100 for ``pid`` 2) are merged in-process by the host, inside the
-``hits`` accumulator. ``dftracer_run`` itself only reports the scan, not the
-result. Use ``-d <directory>`` in place of ``--files`` to fold over a whole
-tree instead of one file. To read the merged result programmatically, load the
-same ``.so`` through Python's ``Plugins``. See :doc:`extending-the-engine`
-and :doc:`../plugins`.
+The 300 scanned events are the fold's input.
+The per-``pid`` counts (200 for ``pid`` 1, 100 for ``pid`` 2) are merged in-process by the host, inside the ``hits`` accumulator.
+``dftracer_run`` itself only reports the scan, not the result.
+
+Pass a folder in place of the file to fold over a whole tree.
+To read the merged result programmatically, load the same ``.so`` through Python's ``Plugins``.
+See :doc:`extending-the-engine` and :doc:`../guides/plugins/plugin-basics`.
 
 What you learned
 -------------------
@@ -151,8 +156,8 @@ What you learned
 - ``Host::agg`` and the ``agg::`` factories give a mergeable per-key
   accumulator over the same frame the scan produces, with no ``DFTU_AGG_*``
   codes to spell.
-- ``dftracer_run --plugin <so> <trace>`` (or ``-d <dir>``) runs the
+- ``dftracer_run --plugin <so> <trace>`` (a file or a folder) runs the
   compiled plugin over one shared scan with no Python involved.
 
 For the plugin ABI in full (the ``reads`` column projection, the whole
-aggregate op table, ports), see :doc:`../plugins`.
+aggregate op table, ports), see :doc:`../c_api/plugins`.

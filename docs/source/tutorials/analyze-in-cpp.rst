@@ -41,15 +41,17 @@ Everything from here on is C++.
 ------------------------------------------------------
 
 ``View::from_file`` opens one trace (building its index on first touch).
-Build a predicate with the unified ``F`` (namespace
-``dftracer::utils::dataframe::field``, header
-``dftracer/utils/dataframe/field.h``): ``F("dur") < 300`` is a field predicate
-that ``View::filter`` takes directly and pushes down to the index. The same
-``F`` also builds value/derived columns (see step 5). ``View`` derives from
-``dataframe::LazyOps<View>``, so it is itself a ``LazyFrame`` over the trace
-scan: its own ``collect()`` runs the scan and returns the
-``coro::CoroTask<DataFrame>`` that ``.get()`` drives to completion, hence the
-``.collect().get()`` chain below.
+
+Build a predicate with the unified ``F``:
+
+- Namespace: ``dftracer::utils::dataframe::field``.
+- Header: ``dftracer/utils/dataframe/field.h``.
+- ``F("dur") < 300`` is a field predicate that ``View::filter`` takes directly and pushes down to the index.
+- The same ``F`` also builds value/derived columns (see step 5).
+
+``View`` derives from ``dataframe::LazyOps<View>``, so it is itself a ``LazyFrame`` over the trace scan.
+Its own ``collect()`` runs the scan and returns the ``coro::CoroTask<DataFrame>`` that ``.get()`` drives to completion.
+Hence the ``.collect().get()`` chain below.
 
 .. code-block:: cpp
 
@@ -59,11 +61,12 @@ scan: its own ``collect()`` runs the scan and returns the
    #include <cstdint>
    #include <cstdio>
 
+   using namespace dftracer::utils;
    using namespace dftracer::utils::trace::views;
    using dftracer::utils::dataframe::field::F;
 
    int main() {
-       auto df = View::from_file("trace.pfw.gz")
+       auto df = View::from_file(dstd::Path("trace.pfw.gz"))
                      .filter(F("dur") < 300)
                      .group_by({GroupKey::cat()})
                      .agg({AggSpec(AggOp::Count), AggSpec(AggOp::Sum, "dur")})
@@ -91,15 +94,17 @@ split by category):
    posix   145    22475
    stdio   145    22330
 
-A ``cat`` group key is always folded to lowercase (so ``POSIX`` and ``posix``
-land in the same group even if a producer is inconsistent); the input JSON's
-casing does not survive into the result. ``df.column(name)`` returns a
-``Series``; there is no ``operator[]`` on ``DataFrame``. ``sum_dur`` here is an
-unsigned 64-bit column (``dur`` is a non-negative field). Result columns may be chunked, so call
-``materialize()`` before ``data<T>()``. Read it with
-``data<std::uint64_t>()``, not ``std::int64_t``. Inside async code,
-``co_await`` the task in place of ``.get()``. See
-:doc:`../concepts/coroutine-caveats`.
+A ``cat`` group key is always folded to lowercase.
+So ``POSIX`` and ``posix`` land in the same group even if a producer is inconsistent.
+The input JSON's casing does not survive into the result.
+
+- ``df.column(name)`` returns a ``Series``.
+  There is no ``operator[]`` on ``DataFrame``.
+- ``sum_dur`` here is an unsigned 64-bit column (``dur`` is a non-negative field).
+  Read it with ``data<std::uint64_t>()``, not ``std::int64_t``.
+- Result columns may be chunked, so call ``materialize()`` before ``data<T>()``.
+- Inside async code, ``co_await`` the task in place of ``.get()``.
+  See :doc:`../concepts/coroutine-caveats`.
 
 3. Reduce a column to a scalar
 -------------------------------
@@ -114,10 +119,11 @@ back typed with ``.f64()`` or ``.i64()``:
 
    #include <cstdio>
 
+   using namespace dftracer::utils;
    using namespace dftracer::utils::trace::views;
 
    int main() {
-       auto df = View::from_file("trace.pfw.gz")
+       auto df = View::from_file(dstd::Path("trace.pfw.gz"))
                      .group_by({GroupKey::cat()})
                      .agg({AggSpec(AggOp::Sum, "dur")})
                      .collect()
@@ -150,6 +156,7 @@ read as one query. The ``duql::Pipe`` builder (header
    #include <cstdint>
    #include <cstdio>
 
+   using namespace dftracer::utils;
    using namespace dftracer::utils::trace::views;
    using namespace dftracer::utils::duql;
 
@@ -161,7 +168,7 @@ read as one query. The ``duql::Pipe`` builder (header
                                         {"total", fn("sum", {c("dur")})}})
                        .sort({c("cat")});
 
-       auto df = View::from_file("trace.pfw.gz").duql(pipe).collect().get();
+       auto df = View::from_file(dstd::Path("trace.pfw.gz")).duql(pipe).collect().get();
 
        auto cat = df.column("cat");
        const auto n = df.column("n").materialize();
@@ -188,14 +195,15 @@ A duql ``group`` keeps ``cat`` as stored, so the keys keep their case. The
 5. A custom fold with View::branch
 ------------------------------------
 
-The built-in ``AggSpec`` ops cover common reductions, but sometimes you want a
-one-off accumulation without writing a full plugin (see
-:doc:`write-a-c-plugin` for that path). ``View::branch<T>`` registers a caller
-branch on the view's scan: the callback receives a ``ViewSession&`` to attach
-the branch to and returns the branch's ``Deferred<T>``, and ``branch<T>``
-wraps that into a ``dataframe::LazyResult<T>`` you drive like any other plan.
-``ViewSession::fold<P>`` folds each matching event's raw JSON into a partial
-``P``, combining per-worker partials with the function you supply:
+The built-in ``AggSpec`` ops cover common reductions.
+Sometimes you want a one-off accumulation without writing a full plugin (see :doc:`write-a-c-plugin` for that path).
+
+- ``View::branch<T>`` registers a caller branch on the view's scan.
+- The callback receives a ``ViewSession&`` to attach the branch to and returns the branch's ``Deferred<T>``.
+- ``branch<T>`` wraps that into a ``dataframe::LazyResult<T>`` you drive like any other plan.
+- ``ViewSession::fold<P>`` folds each matching event's raw JSON into a partial ``P``, combining per-worker partials with the function you supply.
+
+Here is an example:
 
 .. code-block:: cpp
 
@@ -205,13 +213,14 @@ wraps that into a ``dataframe::LazyResult<T>`` you drive like any other plan.
 
    #include <cstdio>
 
+   using namespace dftracer::utils;
    using namespace dftracer::utils::trace::views;
    using dftracer::utils::dataframe::field::F;
    using dftracer::utils::dataframe::LazyResult;
    using dftracer::utils::json::Value;
 
    int main() {
-       View view = View::from_file("trace.pfw.gz");
+       View view = View::from_file(dstd::Path("trace.pfw.gz"));
 
        LazyResult<double> posix_dur_sum_plan = view.branch<double>(
            [](ViewSession& session) {
@@ -235,15 +244,16 @@ Expected output (matches the ``sum_dur`` a ``group_by("cat")`` would give the
 
    POSIX dur sum: 65000.0
 
-The predicate here matches the raw JSON field, not a group key, so its case
-sensitivity is unaffected by the lowercasing ``group_by({GroupKey::cat()})``
-does in step 2: ``F("cat") == "POSIX"`` only matches events whose ``cat`` field
-is literally ``"POSIX"``. ``fold`` accepts the ``F`` predicate directly (it
-derives the pushdown ``Query`` via ``.to_duql()``); a predicate that mixes in
-value ops is not pushable and throws. Reading the ``Deferred<P>`` the callback
-returns (via ``get()``/``*``/``->``) before the branch's scan has run throws.
-``posix_dur_sum_plan.collect()`` is what runs that scan and resolves it, so the
-``.collect()`` above is a hard prerequisite, not an optimization.
+The predicate here matches the raw JSON field, not a group key.
+So its case sensitivity is unaffected by the lowercasing ``group_by({GroupKey::cat()})`` does in step 2.
+``F("cat") == "POSIX"`` only matches events whose ``cat`` field is literally ``"POSIX"``.
+
+- ``fold`` accepts the ``F`` predicate directly.
+  It derives the pushdown ``Query`` via ``.to_duql()``.
+- A predicate that mixes in value ops is not pushable and throws.
+- Reading the ``Deferred<P>`` the callback returns (via ``get()``, ``*`` or ``->``) before the branch's scan has run throws.
+- ``posix_dur_sum_plan.collect()`` is what runs that scan and resolves it.
+  So the ``.collect()`` above is a hard prerequisite, not an optimization.
 
 What you learned
 -----------------

@@ -3,12 +3,27 @@
 Write and test a plugin
 =======================
 
-``dftracer_plugin`` makes a plugin project and checks a built one. Use it to
-start from a project that builds, and to prove a plugin on every machine that
-runs it.
+Two tools share the name ``dftracer_plugin``. They do different jobs.
+
+- The C++ binary ``dftracer_plugin`` makes a CMake project with
+  ``new <kind> <name>`` and checks a built plugin with ``check``. The sections
+  "Make a project" to "Names" use it.
+- The Python console script ``dftracer_plugin`` comes with the Python package.
+  It makes one source file with ``new <name>`` and builds it with ``build``.
+  ``ops`` lists the host ops and ``cflags`` prints the compile flags. The
+  section "Build from one source file" uses it.
+
+If both are on your ``PATH``, the one first on ``PATH`` runs. To call the Python
+one every time, run ``python -m dftracer.utils.plugin_cli`` in place of
+``dftracer_plugin``, for example
+``python -m dftracer.utils.plugin_cli build name_edges.cpp``.
+The C++ binary makes a project that builds and proves a plugin on every machine
+that runs it.
 
 Make a project
 --------------
+
+This section uses the C++ binary.
 
 .. code-block:: bash
 
@@ -73,14 +88,20 @@ How a value prints
 ------------------
 
 A column header and every cell go in the file as they read, with a tab between
-cells. A double follows the same rule as the engine's JSON output: a whole
-value prints as an integer with no dot (``2``, ``91``), and any other value in
+cells. A double follows the same rule as the engine's JSON output.
+A whole value prints as an integer with no dot (``2``, ``91``).
+Any other value prints in
 the shortest form that reads back as the same double (``0.1234567``, ``91.5``,
-``55.74255561017869``). There is no fixed number of decimals, so no value is
-rounded away. Write the value you expect as the engine prints it, and let
-``--record`` fill it in the first time. A string cell keeps its own text, with a
-tab, a newline, a carriage return and a backslash escaped as ``\t``, ``\n``,
-``\r`` and ``\\``, so a row stays on one line. A null prints as ``null``.
+``55.74255561017869``).
+There is no fixed number of decimals, so no value is
+rounded away.
+Write the value you expect as the engine prints it, and let
+``--record`` fill it in the first time.
+
+A string cell keeps its own text.
+A tab, a newline, a carriage return and a backslash are escaped as ``\t``, ``\n``,
+``\r`` and ``\\``, so a row stays on one line.
+A null prints as ``null``.
 
 ``query rowsort`` sorts the rows before the compare. ``query error <text>``
 passes when the query fails with an error whose message holds ``text``.
@@ -112,3 +133,55 @@ A plugin may register a format or a sink under its own bare name, such as
 ``toy`` from plugin ``toy``, or under ``<plugin>.<name>``. Any other name is
 refused at load. A name that belongs to another plugin or to ``dftu.`` is
 refused too.
+
+Build from one source file
+--------------------------
+
+This section uses the Python tool, not the C++ binary above.
+The ``dftracer_plugin`` console script (installed with the Python package, ``python/dftracer/utils/plugin_cli.py``) scaffolds a template source and builds it.
+So you need neither the lifecycle boilerplate nor the compiler flags by hand.
+
+- Its ``new`` takes ``<name>`` with ``--cpp`` and ``-o DIR``, not a kind and ``--dir``.
+- Where the C++ binary may shadow it, write ``python -m dftracer.utils.plugin_cli`` in place of ``dftracer_plugin``.
+- This is distinct from the ``@jit.plugin`` DSL (:doc:`jit-plugins`), which writes and compiles a plugin from Python source at call time.
+
+``dftracer_plugin new`` writes a template plugin (a per-``pid`` counter into a
+mergeable map). The default is the raw-C template; ``--cpp`` emits the SDK
+template against ``plugin.h``:
+
+.. code-block:: bash
+
+   dftracer_plugin new name_edges --cpp          # -> ./name_edges.cpp (SDK)
+   dftracer_plugin new name_edges                # -> ./name_edges.c (raw ABI)
+   dftracer_plugin new name_edges --cpp -o ./plugins   # into a chosen directory
+
+``dftracer_plugin build`` compiles a source straight to a loadable ``.so``,
+resolving the plugin include directory for you.
+The directory is bundled with an installed wheel or found from a source checkout.
+Override it with the ``DFTRACER_UTILS_PLUGIN_INCLUDE`` environment variable:
+
+.. code-block:: bash
+
+   dftracer_plugin build name_edges.cpp                  # -> ./name_edges.so
+   dftracer_plugin build name_edges.cpp -o out/edges.so   # explicit output path
+
+``dftracer_plugin cflags`` prints the flags ``build`` uses, for wiring a plugin into your own build system.
+The flags are ``-std=c++20 -fPIC -shared -I<plugin-include-dir>``.
+On macOS they add ``-undefined dynamic_lookup``, since a plugin ``.so`` loads into a host process rather than pre-linking against one.
+
+``build`` and ``cflags`` always target a C++ compiler (``$CXX``, else ``c++`` / ``clang++``) even for a ``.c`` template, since the flags are C++20 flags:
+
+.. code-block:: bash
+
+   c++ $(dftracer_plugin cflags) -o name_edges.so name_edges.cpp
+
+For a full compiled-and-run C++ walkthrough (scaffold, edit, build, run), see
+:doc:`../../tutorials/write-a-c-plugin`.
+
+What's next
+-----------
+
+- :doc:`plugin-basics` writes the plugin fold you build here.
+- :doc:`plugin-results` runs the plugin and reads its result tables.
+- :doc:`write-a-sink` writes a sink plugin.
+- :doc:`../../cpp_api/plugins` lists the C++ SDK types and the host services.

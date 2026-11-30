@@ -52,7 +52,7 @@ Full documentation is available at [Read the Docs](https://dftracer.readthedocs.
 - [Getting started](https://dftracer.readthedocs.io/projects/utils/en/latest/getting-started/index.html): install, first query, first pipeline, first plugin.
 - [Guides](https://dftracer.readthedocs.io/projects/utils/en/latest/guides/index.html): task recipes, the pandas and polars surfaces, plans, joins, the memory budget, performance.
 - [API reference](https://dftracer.readthedocs.io/projects/utils/en/latest/api/index.html) and the [C ABI](https://dftracer.readthedocs.io/projects/utils/en/latest/c_api/index.html).
-- [Plugins](https://dftracer.readthedocs.io/projects/utils/en/latest/plugins.html): analyses that ride the fused scan.
+- [Plugins](https://dftracer.readthedocs.io/projects/utils/en/latest/guides/plugins/plugin-basics.html): analyses that ride the fused scan.
 
 To build documentation locally:
 

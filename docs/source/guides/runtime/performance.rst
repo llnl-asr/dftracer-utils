@@ -43,9 +43,9 @@ chunks; too many on a shared or oversubscribed node hurts more than it helps.
          Runtime elastic_rt(config);
 
       ``DFTRACER_UTILS_THREADS`` overrides any requested count at process
-      start (set it to ``1`` for a single-threaded async loop while
-      debugging) - it takes precedence over both the constructor argument and
+      start, taking precedence over both the constructor argument and
       ``ExecutorConfig::thread_count``.
+      Set it to ``1`` for a single-threaded async loop while debugging.
 
    .. tab-item:: Python
 
@@ -131,55 +131,60 @@ these internally, not from calling them directly.
        [](std::int64_t a, std::int64_t b) { return a + b; });
 
 Both pick ``min(chunks, threads())`` workers and drain an atomic chunk counter
-(dynamic, load-balanced scheduling), run inline serial for a single chunk, and
-detect nesting - a call already inside a ``parallel_for``/``parallel_reduce``
-body runs serial rather than forking a nested fork-join. ``grain`` is the
+for dynamic, load-balanced scheduling.
+They run inline serial for a single chunk and detect nesting so a call
+already inside a ``parallel_for`` or ``parallel_reduce`` body runs serial
+rather than forking a nested fork-join. ``grain`` is the
 per-chunk unit size: too small and the atomic-counter overhead dominates, too
 large and load balancing degrades to one chunk per worker regardless of skew.
 
 What the DataFrame engine parallelizes
 --------------------------------------
 
-The dataframe library is a leaf with no runtime dependency, so its kernels
-fan out through a seam (``dataframe/parallel.h``) that a host installs
-once: ``install_runtime_parallel_backend()`` in C++, done for you by the
-Python extension at import. Until a backend is installed the engine runs
-serial; with one, these kernels split their input over the pool and merge
-the partials: group-by (a partial state per thread, merged many-way, or
-for a string key with many groups a scatter into per-thread partitions),
-expression evaluation, arithmetic (``//``, ``%`` and ``**`` included,
-a scalar operand as a constant, not a broadcast column), comparisons
-and filters, select / take, the reductions and field statistics, the
-string kernels and predicates, casts,
-sort (a sample sort: sampled splitters, one scatter, a SIMD sort per
-bucket), dictionary encoding, dedup (``unique`` / ``is_duplicated``), the
-hash join's probe and its index lists, the gathers behind filter / take /
-sort, the prefix scans (``cumsum`` and the rest) as a two-pass parallel
-scan, the rolling windows (each chunk warms its window up from the rows
-before it). Work below the grain stays serial, so a small frame never
-pays the fan-out. The temporal kernels, the moment statistics (``skew``
-/ ``kurt``) and the logical ops run serial today.
+The dataframe library does not depend on the runtime.
+Its kernels run in parallel only after a host installs a parallel backend.
+The Python extension does this when you import it.
+In C++, call ``install_runtime_parallel_backend()`` once (``dataframe/parallel.h``).
+Without a backend, every kernel runs serial.
+
+With a backend, these kernels split their input over the pool:
+
+- group-by, the reductions and the field statistics
+- filters, comparisons, arithmetic and expression evaluation
+- select, take and the gathers behind filter, take and sort
+- sort (a sample sort), dedup (``unique``, ``is_duplicated``) and dictionary encoding
+- the hash join probe
+- the string kernels, casts, prefix scans (``cumsum`` and the rest) and rolling windows
+
+The temporal kernels, ``skew``, ``kurt`` and the logical ops run serial.
+Input below the grain size also runs serial, so a small frame does not pay for the fan-out.
 
 Against pandas, polars and DuckDB
 ---------------------------------
 
-``benchmarks/dataframe_vs_pandas_polars.py`` runs the same ops over the
-same Arrow tables in all four engines, eagerly and as a plan on our
-``LazyFrame``; the eager column is spelled exactly as the pandas one
-(``df[df["v"] > 0.5]``, ``groupby("k")["v"].agg(["sum", "mean"])``,
-``groupby(df["ts"] // 1_000_000)``, ``nlargest``, ``.str.contains``),
-so the same code runs on both: a generic table and a trace-shaped one (``ts``, ``dur``,
-``pid``, ``tid``, ``name``, ``cat``) with the analyses a trace tool runs.
-After the timing it checks every engine's result against ours (the row
-count, then each column's sorted values) and reports how many cores each
-engine kept busy; ``--memory`` runs every (op, engine) in its own process
-and reports the resident set's rise during the op. 10M rows, an Apple
-M4 Pro (10 performance and 4 efficiency cores), best of 5, September
-2026, all times in milliseconds; a ratio above 1 means we are faster:
+``benchmarks/dataframe_vs_pandas_polars.py`` runs the same ops over the same Arrow tables in each engine.
+It has two tables:
+
+- A generic table.
+- A trace-shaped one with ``ts``, ``dur``, ``pid``, ``tid``, ``name`` and ``cat``.
+
+After the timing, it checks the result of each engine against ours and prints how many cores each engine kept busy.
+``--memory`` runs each pair of op and engine in its own process and reports how much the resident memory grows.
+
+.. code-block:: console
+
+   $ python benchmarks/dataframe_vs_pandas_polars.py --rows 10_000_000 --repeat 5
+   $ python benchmarks/dataframe_vs_pandas_polars.py --rows 10_000_000 --memory
+
+The table gives milliseconds, so a lower number is faster.
+It is for 10M rows and 10k group keys on an Apple M4 Pro (10 performance and 4 efficiency cores), in November 2026.
+The script reports the best of 5 runs, and each number is the better of two such rounds, which agreed within 20%.
+The versions were pandas 3.1, polars 2.2, DuckDB 2.0 and pyarrow 26.
+Every engine gave the same result as ours on every op.
 
 .. list-table::
    :header-rows: 1
-   :widths: 30 7 7 7 7 7 12 12
+   :widths: 35 13 13 13 13 13
 
    * - op
      - ours
@@ -187,204 +192,120 @@ M4 Pro (10 performance and 4 efficiency cores), best of 5, September
      - pandas
      - polars
      - duckdb
-     - polars / ours
-     - duckdb / ours
-   * - filter ``v > 0.5`` (4 columns)
-     - 8.5
-     - 8.8
-     - 38
-     - 9.5
-     - 97
-     - 1.1x
-     - 11x
-   * - group_by k: sum v, mean v
-     - 8.8
-     - 9.1
-     - 94
+   * - filter v > 0.5
      - 26
-     - 10
-     - 3.0x
-     - 1.1x
-   * - sort by v
-     - 106
-     - 106
-     - 1301
-     - 116
-     - 697
-     - 1.1x
-     - 6.6x
-   * - join on k (inner, 10k build rows)
-     - 16
      - 17
-     - 181
-     - 21
-     - 352
-     - 1.3x
-     - 22x
-   * - rolling(100).mean
-     - 3.4
-     - 3.5
-     - 43
-     - 86
-     - 951
-     - 25x
-     - 281x
-   * - string contains
-     - 8.6
-     - 10
-     - 552
-     - 85
-     - 80
-     - 9.8x
-     - 9.2x
-   * - cumsum
-     - 1.3
-     - 1.4
-     - 15
-     - 33
-     - 194
-     - 25x
-     - 144x
-   * - filter then group_by
-     - 13
-     - 9.0
-     - 68
-     - 18
-     - 13
-     - 1.3x
-     - 1.0x
-   * - trace: 1s time buckets, count + sum dur
-     - 11
-     - 8.0
-     - 61
-     - 26
-     - 11
-     - 2.4x
-     - 1.0x
-   * - trace: slowest 100 calls
-     - 5.4
-     - 4.9
-     - 120
-     - 96
+     - 37
+     - 4.2
+     - 9.4
+   * - group_by k: sum v, mean v
+     - 29
+     - 42
+     - 97
+     - 45
      - 9.5
-     - 18x
-     - 1.8x
-   * - trace: per (pid, name) mean / max dur
-     - 18
-     - 18
-     - 284
-     - 57
+   * - sort by v
+     - 110
+     - 98
+     - 1535
+     - 149
+     - 124
+   * - join on k (inner)
+     - 21
+     - 71
+     - 33
+     - 33
      - 19
-     - 3.2x
-     - 1.1x
-   * - trace: POSIX calls over 100us, count per name
+   * - rolling(100).mean of v
+     - 3.9
+     - 112
+     - 44
+     - 93
+     - 136
+   * - s contains 'file_00'
+     - 11
+     - 15
+     - 154
      - 12
-     - 9.0
-     - 237
-     - 8.4
-     - 11
-     - 0.7x
-     - 0.9x
-   * - trace: per-pid busy time (sum dur)
-     - 4.1
-     - 3.3
-     - 32
-     - 3.1
-     - 5.7
-     - 0.8x
-     - 1.4x
-   * - trace: gaps between calls (ts diff), p99
-     - 11
      - 14
-     - 72
-     - 34
-     - 79
-     - 3.1x
-     - 7.2x
+   * - cumsum of n
+     - 2.1
+     - 109
+     - 16
+     - 27
+     - 171
+   * - filter then group_by
+     - 40
+     - 31
+     - 68
+     - 4.9
+     - 6.8
+   * - trace: 1s time buckets, count + sum dur
+     - 19
+     - 33
+     - 46
+     - 47
+     - 7.3
+   * - trace: slowest 100 calls
+     - 14
+     - 6.8
+     - 61
+     - 47
+     - 11
+   * - trace: per (pid, name) mean/max dur
+     - 136
+     - 158
+     - 209
+     - 81
+     - 19
+   * - trace: POSIX calls over 100us, per name count
+     - 37
+     - 17
+     - 69
+     - 2.1
+     - 12
+   * - trace: per-pid busy time (sum dur)
+     - 7.0
+     - 7.2
+     - 32
+     - 4.1
+     - 5.5
+   * - trace: gaps between calls (ts diff), p99
+     - 12
+     - 348
+     - 73
+     - 13
+     - 131
 
-``benchmarks/dataframe_vs_pandas_polars.py`` measures these ops against
-pandas, polars and DuckDB on your own host.
-A plan runs at the eager speed, or ahead of it
-where projection pushdown reads fewer columns; ``lazy`` p99 is the
-streaming sketch quantile, exact to about 1e-3. Every engine's result
-matches ours on every row. DuckDB's numbers are for a result
-materialized to Arrow, which is what the other three return; its lazy
-reader alone measures nothing.
+``lazy`` is the same op as a plan on our ``LazyFrame``.
+A plan is faster where it reads fewer columns, such as the slowest 100 calls.
+Today it is much slower on ``cumsum``, ``rolling`` and the p99 of a diff.
 
-Memory, the same run under ``--memory`` (the rise of the process's
-resident set during the op, MB): ours is the lowest or within a few MB
-of it on every row but three. A sort takes 870 against 400 for pandas and
-polars: the argsort packs (key, index) into 16 bytes a row and scatters
-into a second array (320 MB of scratch at 10M rows), and macOS's
-allocator keeps freed blocks resident rather than reusing them for the
-output columns; mapping the scratch from the kernel instead brought the
-figure down but cost 40% of the sort's speed in page faults, so the
-allocator stays. A filter keeps 274 against 177 for pandas, whose
-filtered string column is 8-byte pointers to shared objects where ours
-is the bytes. The partitioned group-by on (process, name) holds 60
-against DuckDB's 52 (pandas 348, polars 554): a page per partition per
-thread, the few full pages waiting on a queue, and the partition states.
-Elsewhere: a group-by on 10k keys holds 35 (pandas 185,
-polars 67); a rolling mean writes its output in place, 79 (pandas 239,
-DuckDB 360); the slowest-100 keeps one run of candidates per thread, 58
-(polars 393, pandas 620); a quantile reads its column in place and
-copies one bucket, 99 for the p99 of a diff (polars 157, DuckDB 289).
-
-The wins that got here, in the order they mattered: the expression
-evaluator's chunk concat copied bit by bit and twice; the group-by kept a
-heap vector per hash bucket and made a C ABI call per cell (now a plain
-loop over batches of rows with a direct table for up to three dense
-integer keys, a flat word table for string keys, one partial per thread
-merged many-way and put back into first-seen order); the join
-built a string per row, probed serially and grew its index lists by
-push_back; the string predicates and the comparison kernel ran on one
-core; the sort's last merge levels were one merge per thread pair (now a
-sample sort, no merge); the gathers scanned their index list once per
-column; a tumbling time window built a pair list and gathered every
-column; a quantile sorted everything (now one bucket, read in place); a
-plan over a resident frame streamed any op without an eager form
-through a spool in 64k-row morsels and, past the auto budget (1 GB
-assumed where the machine's free memory was unknown, now read on macOS
-too), to disk (300 ms and 850 MB for a lazy cumsum, now 3 ms: every op
-runs whole-column over the frame); a sketch quantile bin held 16 bits,
-so a bucket past 65535 values returned -inf; a rolling window ran on one
-core and copied its input and output twice; a top-k packed every row
-before its partial sort; the group-by resolved a row's group with one
-dependent load after another (a batch of rows now hashes first, then
-reads its slots with the ones ahead prefetched, then its key words and
-stats, then adds); a light group-by (count, sum, mean, min, max) kept an
-88-byte statistic per field where 32 hold it; a count-only group-by
-prefetched an empty statistics array, address zero, and paid a page
-walk per row (four times slower than the same group-by with a sum);
-``//``, ``%`` and ``**`` ran on one core and broadcast a scalar operand
-into a column first (``ts // 1_000_000`` 8.6 to 1.1 ms); the pandas
-``groupby(k)["v"].agg([...])`` went through the expression group-by
-where the plain one serves (2.5 ms); a group-by on a string key
-with many groups now scatters each row (row and hash in one word, key
-words, values: 48 bytes for (pid, name, dur)) into a 32 KB page per
-partition, four partitions per thread by hash; a full page goes on the
-partition's lock-free queue and the thread that filled it, or whichever
-holds the partition, folds it into the partition's state right away, so
-packing and aggregating overlap with no barrier and the pages in flight
-stay few. Each partition's table fits the first-level cache, where the
-per-thread tables of the chunked path (about 2 MB each) contended for
-the shared cache. Re-run the script on your machine and data shape; the
-numbers move with both.
+The DuckDB numbers include the result as an Arrow table, which is what the other engines return.
+Under ``--memory``, DuckDB grows the least on 7 of the 14 ops.
+Ours grows between 154 MB and 431 MB on 12 of the 14 ops, 786 MB on the sort and 2.5 MB on the string search.
+polars grows the most on 5 ops, up to 1192 MB on the per (pid, name) group-by.
+The numbers change with the machine and the data shape, so run the script on your own machine before you choose.
 
 Where the copies are
 --------------------
 
-The engine is zero-copy where a copy would buy nothing: a Series filter
-or slice returns a SELECTION view over the base column; a repeated
-string column stays a DICTIONARY; ``share()`` is a refcount; ``to_arrow()``
-and ``to_pandas(arrow=True)`` hand the engine's buffers to Arrow without
-copying, ``to_polars()`` shares the numeric columns. Two places copy on
-purpose: ``to_pandas()`` builds NumPy arrays, and a kernel over a view
-materializes the view once before it runs (every kernel is written against
-flat buffers; see :doc:`../../concepts/dataframe-model`). A frame's
-``filter`` / ``sort_by`` / ``take`` gather every column flat, so a frame
-filtered once and read many times pays the gather once, and a gather that
-is the identity shares the column instead.
+The engine is zero-copy where a copy would buy nothing.
+
+- A Series filter or slice returns a SELECTION view over the base column.
+- A repeated string column stays a DICTIONARY.
+- ``share()`` is a refcount.
+- ``to_arrow()`` and ``to_pandas(arrow=True)`` hand the engine's buffers to Arrow without copying.
+- ``to_polars()`` shares the numeric columns.
+
+Two places copy on purpose.
+``to_pandas()`` builds NumPy arrays.
+A kernel over a view materializes the view once before it runs.
+Every kernel is written against flat buffers, see :doc:`../../concepts/dataframe-model`.
+
+A frame's ``filter`` / ``sort_by`` / ``take`` gather every column flat.
+So a frame filtered once and read many times pays the gather once.
+A gather that is the identity shares the column instead.
 
 Where the memory budget fits in
 -------------------------------------
@@ -396,6 +317,68 @@ memory faster than a narrow one would. See :doc:`memory-budget` for
 ``View::memory_budget`` / ``auto_spill`` (and the Python equivalents), which
 cap and spill that side independently of the thread count set here.
 
+Find why a query is slow
+------------------------
+
+When a ``TraceViewer`` or ``View`` query returns the right answer slowly, measure where the time goes before changing any knob.
+Set environment variables at process start (full list in :doc:`../../environment`):
+
+- ``DFTRACER_UTILS_MONITOR=tree`` prints a per-task timing tree to stderr on exit; ``deep`` and ``trace`` add detail, while ``summary`` collapses it.
+- ``DFTRACER_UTILS_MONITOR_FILE=run.csv`` writes the same timing data as CSV, and ``DFTRACER_UTILS_MONITOR_MIN_US`` hides tasks below a duration threshold.
+- ``DFTRACER_UTILS_LOG_LEVEL=debug`` logs index resolution, index builds, and scan phases so you see whether time goes to indexing, decompression, or aggregation (see :doc:`../tools/logging`).
+
+.. code-block:: console
+
+   $ DFTRACER_UTILS_MONITOR=tree DFTRACER_UTILS_LOG_LEVEL=debug \
+       dftracer_view traces/ -q 'cat == "POSIX"'
+
+In Python, call ``Runtime.get_progress()`` to poll per-worker state and per-task durations while a query runs.
+Once you see which stage dominates, walk through these five checks in order:
+
+1. Confirm the index exists and pushdown runs.
+   A directory without ``.dftindex`` pays for a full scan and index build on the first query.
+   Build the index explicitly instead of relying on bootstrap if ``.dftindex`` is missing; see :doc:`../core/indexing`.
+   These indexed fields push down to skip unread chunks:
+
+   - ``cat``, ``name``, ``pid``, ``ts`` and ``dur``.
+   - Row-set arrows such as ``fhash -> files.path``.
+
+   Other predicates fall back to a SIMD mask over every scanned batch without skipping I/O; see :doc:`../core/duql` and :doc:`../../concepts/indexing-and-pushdown`.
+   Replacing or appending files invalidates the stale index, so the next query pays to rebuild it.
+
+2. Narrow the scan with an earlier predicate and projection.
+   Push ``filter`` or ``time_range`` before ``group_by`` so pruning skips chunks before aggregation:
+
+   .. tab-set::
+
+      .. tab-item:: Python
+
+         .. code-block:: python
+
+            # Narrower: prunes chunks outside this pid/time range before scanning.
+            view.filter('pid == 1234 and ts >= 1000000 and ts < 2000000')
+
+      .. tab-item:: C++
+
+         .. code-block:: cpp
+
+            view.time_range(1e6, 2e6).filter(F("pid") == 1234);
+
+   Call ``.select({...})`` on wide row queries so unused columns are dropped before materializing; see :doc:`../analysis/views`.
+
+3. Raise the thread count if CPU-bound across chunks.
+   When a selective predicate still saturates CPU across many chunks, raise ``threads`` and ``io_threads`` as shown under `Worker thread count`_ above, or test with ``DFTRACER_UTILS_THREADS``.
+   Avoid raising threads blindly on shared or oversubscribed nodes, because extra threads also allocate extra parallel group maps.
+
+4. Cap or spill memory before adding more threads.
+   Swapping or OOM kills point to memory pressure rather than thread shortage, and more threads worsen memory growth.
+   Use ``memory_budget``, ``auto_spill`` and ``memory_budget_advice`` in :doc:`memory-budget` to bound memory or size how many nodes to use.
+
+5. Materialize repeated views and rollups.
+   When dashboards or batch jobs re-run the same filter or rollup, call ``.materialize()`` (or ``View::materialize(group_by, agg)`` in C++) after steps 1 to 4 are already tuned.
+   Persisted results live under ``rollups/`` and ``views/`` in the index root, capped per store by ``DFTRACER_UTILS_CACHE_MAX_BYTES`` with LRU eviction.
+   Deleting those directories only triggers a rebuild; see :doc:`../analysis/views` and :doc:`../analysis/aggregation`.
+
 See also
 --------
 
@@ -404,3 +387,4 @@ See also
 - :doc:`memory-budget` for bounding memory instead of CPU parallelism.
 - :doc:`../../concepts/coroutine-caveats` for rules to follow before sharing
   state across a parallel body.
+- :doc:`../troubleshooting` for wrong-result symptoms rather than slow queries.

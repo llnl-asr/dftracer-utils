@@ -4,7 +4,7 @@ LazyFrame
 =========
 
 A ``LazyFrame`` is a deferred query over a native frame or a file. Nothing runs
-until ``collect`` (see :doc:`../columnar-engine` and :doc:`../quickstart`).
+until ``collect`` (see :doc:`../concepts/columnar-engine` and :doc:`../tutorials/first-analysis`).
 
 .. autoclass:: dftracer.utils.LazyFrame
    :members: collect, schema, columns

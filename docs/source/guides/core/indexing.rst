@@ -3,18 +3,14 @@
 Build and use a trace index
 ============================
 
-Reading a trace cold means decompressing it end to end. An index is a sidecar
-built once per trace directory that lets a later query skip most of that work:
-see :doc:`../../concepts/indexing-and-pushdown` for what it holds (gzip
-checkpoints, per-chunk zone-map statistics, and bloom filters) and how a query
-prunes chunks with it. This page is about building one and keeping it fresh,
-not the pruning mechanics.
+Reading a trace cold means decompressing it end to end. An index is a sidecar,
+built once per trace directory, that lets a later query skip most of that work.
+This page builds one and keeps it fresh. For what it holds and how a query
+prunes chunks, see :doc:`../../concepts/indexing-and-pushdown`.
 
-The index lives in a ``.dftindex`` directory next to the trace files it
-covers (or wherever you point ``index_dir``); it is a directory of data
-files, not a single file. Building it is idempotent: run the same build again on unchanged
-traces and it does nothing, so you can call it at the top of every script
-without worrying about redundant work.
+The index lives in a ``.dftindex`` directory next to the trace files (or where
+``index_dir`` points). Building is idempotent: on unchanged traces a second
+build does nothing, so you can call it at the top of every script.
 
 .. tab-set::
 
@@ -36,6 +32,11 @@ without worrying about redundant work.
          with dft.index.Indexer("traces/") as ix:
              ix.ensure()
 
+      ``files`` is one path or a list of paths. Each is a file, a directory
+      (scanned recursively) or a glob (``*``, ``?``, ``[...]``, ``**``), as for
+      ``TraceViewer``. Several folders may share one ``index_dir``, and
+      building or forcing one leaves the data of the others.
+
       ``ensure()`` builds what is missing or stale and does nothing when the
       index is fresh; call ``status()`` on its own to inspect what needs work
       without building. ``build(force=True)`` rebuilds every tier regardless
@@ -56,30 +57,12 @@ without worrying about redundant work.
              ix.ensure()  # one fused pass builds all three tiers
 
       The bloom tier always covers ``name``, ``cat``, ``pid``, ``tid`` and the
-      file, host and command hashes. It also indexes other paths of each
-      file, most frequent first, while their estimated evidence bytes fit
-      ``stats_share`` (default 0.05, so 5%) of the file's compressed size, at
-      least 8 MiB. ``path_budget`` is an optional count ceiling on top of
-      that; 0 (the default) means no count limit. A number gets a
-      per-chunk min/max, which lets range and equality filters
-      (``size > 4096``, ``step == 500``) skip chunks, and a string gets a
-      per-chunk bloom filter while the chunk holds at most
-      ``auto_max_distinct`` (default 256) of its values. A string with more
-      values than that keeps no bloom in that chunk, so a filter on it still
-      reads the chunk unless its min/max rules the chunk out. A path outside
-      the cap can still be filtered on; it just never skips a chunk.
-
-      Evidence that cannot skip a chunk is not kept: a path whose min and max
-      are the same in every chunk and that has no bloom. A chunk where a kept
-      path has no value is recorded as absent, with no bloom. A test that
-      needs a value of the path (``==``, ``in``, a range, ``exists``) skips
-      that chunk; ``!=``, ``not in``, ``not exists`` and ``is null`` never
-      skip on absence. Each chunk bloom is sized for the chunk's distinct
-      values. Evidence of an args key prunes ``args.<k>`` queries. A bare name
-      that a record may hold at the top level reads no args evidence, so
-      ``id == 5`` on records with both a top-level ``id`` and an ``args.id``
-      is never pruned by ``args.id``. The cap bounds the evidence bytes of the
-      index, not the build's memory, which the memory budget still bounds.
+      file, host and command hashes. It also indexes other paths of each file,
+      most frequent first, while their evidence fits ``stats_share`` (default
+      0.05, so 5%) of the file's compressed size, at least 8 MiB. ``path_budget``
+      is an optional count ceiling on top of that; 0 (the default) means no
+      count limit. A path outside the cap can still be filtered on; it never
+      skips a chunk. See :ref:`the evidence cap <index-evidence-cap>` for what is kept.
 
       ``BloomConfig`` changes this. ``fields`` names args fields to index
       in full (a bloom filter and min/max per chunk, no cap), including
@@ -90,10 +73,7 @@ without worrying about redundant work.
       overrides the build's. A ``stats_share`` outside (0, 1] or a negative
       ``path_budget`` is an error. An index built without a requested field,
       or with other settings, rebuilds its zone map, bloom and count evidence
-      once (postings, stats and the catalog are kept) on the next
-      ``ensure()``. The new evidence format also rebuilds existing
-      evidence once.
-      Example:
+      once on the next ``ensure()``. Postings, stats and the catalog are kept. Example:
 
       .. code-block:: python
 
@@ -109,7 +89,7 @@ without worrying about redundant work.
    .. tab-item:: C++
 
       A plain ``View`` query builds the index itself the first time it touches
-      a genuinely unindexed file - see :ref:`indexing-first-touch` below. For
+      a genuinely unindexed file. See :ref:`indexing-first-touch` below. For
       an explicit build (warming the index ahead of serving traffic, or
       refreshing one that already exists), use ``Indexer``
       (``dftracer/utils/trace/index/indexer.h``), the same path the Python
@@ -151,8 +131,8 @@ without worrying about redundant work.
 
          * - Flag
            - Meaning
-         * - ``-d`` / ``--directory``
-           - Directory to scan for ``.pfw.gz`` files (default ``.``)
+         * - ``PATH``
+           - Trace files or a folder of ``.pfw.gz`` files, as arguments (default ``.``)
          * - ``--index-dir``
            - Directory for the ``.dftindex`` store (default: next to the data)
          * - ``-f`` / ``--force``
@@ -182,16 +162,33 @@ without worrying about redundant work.
          * - ``--executor-threads``
            - Worker threads for parallel indexing (default: CPU core count)
 
+Read one file's checkpoints or stored row sets
+----------------------------------------------
+
+After a build, ``get_checkpoint_indexer(path)`` returns the checkpoint details
+of one file (lines, max bytes, members). ``rowset(name)`` returns a stored row
+set of the record schema as a DataFrame. Pass a ``Runtime`` to control the
+thread pool:
+
+.. code-block:: python
+
+   from dftracer.utils.index import Indexer
+   from dftracer.utils.runtime import Runtime
+
+   with Runtime(threads=8) as rt:
+       with Indexer(files=["trace.pfw.gz"], runtime=rt) as ix:
+           ix.build()
+           ckpt = ix.get_checkpoint_indexer("trace.pfw.gz")
+           print(f"Lines: {ckpt.get_num_lines()}")
+           files = ix.rowset("files")
+
 Reuse and incremental builds
 -----------------------------
 
-Nothing you write needs to track whether a trace has already been indexed.
-Every build entry point - ``Indexer.ensure()``,
-``Indexer::build``, and ``dftracer_index`` without ``--force`` -
-checks the existing ``.dftindex`` store first and only does work for files
-that are missing or out of date. Add new trace files to a directory and
-re-run the same build command: only the new files get indexed, and the
-existing ones are left alone.
+Every build entry point (``Indexer.ensure()``, ``Indexer::build`` and
+``dftracer_index`` without ``--force``) checks the existing store first and only
+does work for files that are missing or out of date. Add new trace files to a
+directory and re-run the same build: only the new files get indexed.
 
 .. _indexing-first-touch:
 
@@ -199,12 +196,9 @@ A first query on a fresh file builds the index for you
 -----------------------------------------------------------
 
 You do not have to index before you query a file that has never been indexed.
-The first aggregation query against a genuinely fresh file - no ``.dftindex``
-for it yet, and a plan without a time range - takes a one-pass "bootstrap"
-that both answers the query and builds the full index (members, bloom
-filters, stored row sets) as a byproduct, so the query never pays for a separate
-eager build. This holds for any record schema, a path schema included; the
-index records the schema the file was decoded with:
+The first aggregation query on a fresh file (no ``.dftindex`` yet, no time
+range) takes a one-pass "bootstrap". It answers the query and builds the full
+index as a byproduct, for any record schema:
 
 .. tab-set::
 
@@ -223,65 +217,50 @@ index records the schema the file was decoded with:
 
          #include <dftracer/utils/trace/views/view.h>
 
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
 
          // .get() blocks a non-coroutine caller like main(); co_await
          // instead inside async code.
-         View view = View::from_directory("traces/").get();
+         View view = View::from_directory(dstd::Path("traces/")).get().value();
          auto df = view.group_by({GroupKey::cat()})
                        .agg({AggSpec(AggOp::Count)})
                        .collect()   // -> coro::CoroTask<DataFrame>
                        .get();
 
 This bootstrap only fires for that clean-first-touch case. Once an index
-exists, every View checks it when the View is created: a file whose size or
-modification time differs from the index record, or whose checkpoint size
-changed, is indexed again through the same resolver ``dftracer_index`` uses,
-which replaces all of that file's evidence, before the View reads the index.
+exists, every View checks it when the View is created.
+A file whose size or modification time differs from the index record, or whose
+checkpoint size changed, is indexed again before the View reads the index.
+The file is indexed through the same resolver ``dftracer_index`` uses.
+That resolver replaces all of that file's evidence.
 A file already checked in this process with the same size and time costs one
 ``stat``. So a View over a trace that was appended to or replaced reads the
 new content; the first View after the change pays the rebuild. A change that
 keeps both the size and the modification time is not seen.
 
-Upgrading the library can also invalidate an index: each on-disk index records
-the ``FORMAT_VERSION`` it was built with, and a build with another version
-rebuilds the index rather than reading it. Changing a bloom setting (such as
-the false positive rate) rebuilds only the extensions it affects. Changing the
-aggregation config (such as ``time_interval_ms``), or a change to a trace
-whose events are in the partials, rebuilds the partials of the files it
-touches, and leaves the other extensions in place. Until the next build,
-queries the partials cannot answer read the traces instead. An index directory
-is cheap to rebuild, so this needs no action from you beyond letting the next
-build run.
-
-The aggregation keeps one partial per chunk, category, name and host: counts,
-sums, extremes, moments, quantile stores, per-argument statistics and the
-distinct processes, threads and files of the chunk. A query merges the partials
-it needs. A group-by on category, name, host, or on pid and tid when a chunk
-holds one process and thread, is answered from the partials alone. A key the
-partials do not hold (file, extra keys), a time window that cuts a chunk, or a
-filter on an event field is answered by reading the chunks that the chunk
-index selects, so such a query needs the traces.
-
-The partials build for files of any record schema. For a path schema they
-answer the group keys ``name``, ``pid`` and ``tid`` (its name, entity and lane
-roles) and aggregates of its duration and time fields, when each role field is
-required, the name is a ``string``, the others are ``int``, times are in ``us``
-and the source has no ``data`` row set. Any other query reads the traces.
+Upgrading the library can invalidate an index: a build with another
+``FORMAT_VERSION`` rebuilds it. Changing a bloom setting rebuilds only the
+extensions it affects. Changing the aggregation config (such as
+``time_interval_ms``) rebuilds the partials and leaves the other extensions.
+Until then, queries the partials cannot answer read the traces. An index is
+cheap to rebuild, so you only let the next build run. See
+:ref:`index-aggregation-partials` for which queries the partials answer.
 
 Inspect, rebuild or drop one extension
 --------------------------------------
 
-The pruning data is split into extensions: ``zonemap`` (value ranges),
-``bloom``, ``counts`` (value counts), ``postings`` (name to chunks) and
-``dft.stats`` (statistics) and ``dft.metadata`` (metadata records per
-chunk), next to ``core.members`` (gzip members), ``core.catalog`` (the path
-catalog) and ``core.rowset`` (the stored row sets of the record schema's
-source). ``extensions`` chooses which of the
-first four a build makes; the default is all four. Use the manifest to see what each file
-has, ``explain`` to see why a filter reads the chunks it reads, and
-``rebuild_extension`` or ``drop_extension`` to act on one extension without
-rebuilding the rest.
+The index is split into extensions (see :doc:`../../concepts/indexing-and-pushdown`):
+
+- ``zonemap``, ``bloom``, ``counts`` and ``postings`` prune chunks.
+- ``dft.stats``, ``dft.metadata``, ``core.members``, ``core.catalog`` and ``core.rowset`` hold the rest.
+
+``extensions`` chooses which of the four pruning ones a build makes.
+The default is all four.
+
+- Use the manifest to see what each file has.
+- Use ``explain`` to see why a filter reads the chunks it reads.
+- Use ``rebuild_extension`` or ``drop_extension`` to act on one extension.
 
 .. tab-set::
 
@@ -331,25 +310,26 @@ rebuilding the rest.
       ``dftracer_info --report detailed`` prints each file's extensions, and
       marks one whose build failed or that an older version wrote.
 
-``explain`` reports, per file, the chunks the query reads for its data events
-(the chunks a View row or aggregation scan reads) and, for each pruning extension, the chunks it would rule
-out if it were the only one. It also reports, for each path the query filters
-and each summary kind (``zonemap``, ``bloom``, ``counts`` or ``postings``) that
-rules out at least one chunk, how many chunks that summary skips when it judges
-only that path: ``summaries`` in Python (C++ ``FileExplain::summaries``), and
-``explain_text`` (C++ ``to_text``) prints one line for each,
-``summary size zonemap: skipped 12 of 24 chunks``. It writes nothing. A dropped extension is built
-again by the next build only while ``extensions`` names it. ``core.members``,
-``core.rowset`` and ``dftracer.agg`` (the aggregation partials, which every build
-makes) cannot be rebuilt or dropped alone.
+``explain`` reports, per file:
+
+- The chunks the query reads for its data events.
+- For each pruning extension, the chunks it would rule out if it were the only one.
+- How many chunks each summary kind (``zonemap``, ``bloom``, ``counts`` or ``postings``) skips for each filtered path.
+  This is ``summaries`` in Python (C++ ``FileExplain::summaries``).
+
+``explain_text`` (C++ ``to_text``) prints one line for each, such as ``summary size zonemap: skipped 12 of 24 chunks``.
+It writes nothing.
+
+A dropped extension is built again by the next build only while ``extensions`` names it.
+``core.members``, ``core.rowset`` and ``dftracer.agg`` cannot be rebuilt or dropped alone.
 
 Choose the summaries of a path
 ------------------------------
 
 By default every path gets every summary of ``extensions``. ``summaries`` picks
-the summaries of single paths in place of that, so a path that is only ever
-tested for equality keeps a bloom filter and no ranges, and a path that is only
-ever compared keeps ranges and no bloom filter:
+the summaries of single paths in place of that.
+A path that is only ever tested for equality keeps a bloom filter and no ranges.
+A path that is only ever compared keeps ranges and no bloom filter:
 
 .. tab-set::
 
@@ -381,18 +361,31 @@ ever compared keeps ranges and no bloom filter:
          Indexer indexer = Indexer::open({"traces/"}, options);
          indexer.build();
 
-A path is named as in a filter (``size``, ``args.size`` or a nested
-``io.size``). A path that is not a fixed field (``name``, ``cat``, ``pid``,
-``tid``, ``hhash``, ``fhash``, ``shash``, ``ts`` or ``dur``) is indexed by name
-like a ``BloomConfig.fields`` entry. Each list holds ``zonemap``, ``bloom`` or
-``counts``, once each, and each must be among ``extensions``; ``postings`` is
-built for ``name`` only and is not a choice. An empty or repeated path or an
-unknown summary is an ``InvalidArgument`` error (``DFTUtilsValueError`` in
-Python) that names it. ``summaries`` is a build input: a change rebuilds the
-zonemap, bloom and counts of the indexed files, and the same choice does not. A
-path whose summary is not built reads every chunk for the filters that summary
-would judge; it never skips a chunk wrongly. A file read by a plugin file
-format follows the same choices per column.
+A path is named as in a filter (``size``, ``args.size`` or a nested ``io.size``).
+A path that is not a fixed field is indexed by name like a ``BloomConfig.fields`` entry.
+The fixed fields are ``name``, ``cat``, ``pid``, ``tid``, ``hhash``, ``fhash``, ``shash``, ``ts`` and ``dur``.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Case
+     - Result
+   * - A list for a path
+     - It holds ``zonemap``, ``bloom`` or ``counts``, once each.
+       Each must be among ``extensions``.
+   * - ``postings``
+     - It is built for ``name`` only and is not a choice.
+   * - An empty or repeated path, or an unknown summary
+     - An ``InvalidArgument`` error (``DFTUtilsValueError`` in Python) that names it.
+   * - A change of ``summaries``
+     - It rebuilds the zonemap, bloom and counts of the indexed files.
+       The same choice does not rebuild.
+   * - A path whose summary is not built
+     - It reads every chunk for the filters that summary would judge.
+       It never skips a chunk wrongly.
+   * - A file read by a plugin file format
+     - It follows the same choices per column.
 
 ``Index.summaries(file)`` (C++ ``summary_rows``) lists what is stored for a file
 in the index at ``status.index_dir``.
@@ -400,16 +393,12 @@ in the index at ``status.index_dir``.
 Hash a value as the index does
 ------------------------------
 
-``dft.index.hash_value(x)`` returns the canonical typed hash the index builds its
-bloom filters and posting lists with, the one a plugin gets from
-``dftu_svc_index.hash_value``. Every integer hashes as an int64 (one above int64
-as a uint64), a float that is a whole number in int64 range hashes as that
-integer (``42.0`` equals ``42``, ``-0.0`` equals ``0.0``), every NaN is one
-value, a bool is 0 or 1, ``str`` hashes as its UTF-8 bytes and ``bytes`` as the
-same bytes, ``None`` is the null value, and a string never equals a number. It
-takes ``None``, ``bool``, ``int``, ``float``, ``str`` and ``bytes``; any other
-type is a ``TypeError`` and an int outside int64 and uint64 an
-``OverflowError``.
+``dft.index.hash_value(x)`` returns the canonical typed hash the index builds
+its bloom filters and posting lists with, the one a plugin gets from
+``dftu_svc_index.hash_value``. The type rules are in
+:doc:`../../concepts/indexing-and-pushdown`. It takes ``None``, ``bool``,
+``int``, ``float``, ``str`` and ``bytes``. Any other type is a ``TypeError``
+and an int outside int64 and uint64 an ``OverflowError``.
 
 Index traces that are not dftracer traces
 ------------------------------------------
@@ -459,31 +448,34 @@ every aggregate read them:
    tv.duql('op == "read" and io.off > 4096').select("op", "lat").collect()
    tv.group_by("op").agg("count", "sum:lat").collect()
 
-The ``generic`` schema binds no time or duration field, so ``time_range``,
-``time_bucket``, the occupancy aggregates (``busy`` and the others) and
-``call_tree``/``flamegraph`` raise an error on generic records, and so do
-the dftracer-only group keys ``io_cat`` and ``acc_pat``. The keys ``fhash``
-and ``hhash`` group on the fields of those names; ``file_path``,
-``file_name``, ``host_name`` and ``rank`` relabel them (``rank`` the entity
-role) through the source's ``files`` (``fhash``, ``path``), ``hosts``
-(``hhash``, ``name``) and ``ranks`` (``pid``, ``rank``) row sets, and raise
-an error naming the row set when the schema's source defines none. Declare
-your format as a record schema to use them. A viewer reads
-files of one schema: mixing dftracer traces and generic files in one viewer
-raises an error naming both; an empty file, or one of metadata only, takes
-no vote. A directory viewer lists every ``*.gz`` file, so ``.jsonl.gz`` and
-``.ndjson.gz`` files sit next to ``.pfw.gz`` traces, and so does the
-indexer. A plain ``.pfw``, ``.jsonl`` or ``.ndjson`` file is not listed;
-gzip it first.
+The ``generic`` schema binds no time or duration field.
+These raise an error on generic records:
+
+- ``time_range`` and ``time_bucket``.
+- The occupancy aggregates.
+- ``call_tree`` and ``flamegraph``.
+- The dftracer-only group keys ``io_cat`` and ``acc_pat``.
+
+The keys ``fhash`` and ``hhash`` group on the fields of those names.
+``file_path``, ``file_name``, ``host_name`` and ``rank`` need row sets that the schema's source must define.
+Without them they raise an error that names the row set.
+Declare your format as a record schema to use them.
+
+A viewer reads files of one schema. Mixing dftracer traces and generic files in
+one viewer raises an error naming both. An empty file, or one of metadata
+only, takes no vote. A directory viewer and the indexer list every ``*.gz``
+file, so ``.jsonl.gz`` and ``.ndjson.gz`` sit next to ``.pfw.gz``. A plain
+``.pfw``, ``.jsonl`` or ``.ndjson`` file is not listed; gzip it first.
 
 .. _describe-your-own-record-format:
 
 Describe your own record format
 -------------------------------
 
-A record schema declares the typed fields of a format: the fields a record
-must hold (detection), the fields that play the time, duration and entity
-roles (trace operations), and the fields indexed past the path budget.
+A record schema declares the typed fields of a format.
+These are the fields a record must hold (detection), the fields that play the
+time, duration and entity roles (trace operations), and the fields indexed past
+the path budget.
 Declare it as a YAML or JSON file or as a Python class.
 Both give the same schema (see :doc:`../../reference/record-schema`):
 
@@ -547,16 +539,15 @@ outside the range. Records without a numeric time are left out of the
 time operations but stay in plain row queries.
 
 A field reads as its declared type: an ``int`` field keeps integers and whole
-numbers and reads anything else as null, and a ``json`` field reads an
-object or array as canonical JSON text (no spaces, keys sorted), so
-``'["api", "v1"]'`` matches however the records space it. Index evidence
-covers the leaves under a ``json`` field (``tags.0``), not the whole value;
-``any(tags) == "v1"`` filters by element and skips chunks through that
-evidence (see :doc:`duql`).
+numbers and reads anything else as null. A ``json`` field reads an object or
+array as canonical JSON text (no spaces, keys sorted), so ``'["api", "v1"]'``
+matches however the records space it. Index evidence covers the leaves under a
+``json`` field (``tags.0``), so ``any(tags) == "v1"`` filters by element and
+skips chunks (see :doc:`duql`).
 
-``schemas.explain(path)`` shows each schema's detection share for a file,
-and ``TraceViewer.schema_tree()`` shows the paths the index holds with their
-types, counts and declared fields.
+``schemas.explain(path)`` shows each schema's detection share for a file.
+``TraceViewer.schema_tree()`` shows the indexed paths with their types, counts
+and declared fields.
 
 Each file records the id of its schema, so every process that reads the
 index must register the same schema; a missing one is an error that names
@@ -587,23 +578,12 @@ Bound the memory an index build uses
 -------------------------------------
 
 An index build holds each file's chunk evidence until the file is written,
-and several files are built at once. ``memory_budget`` caps that the same
-way ``TraceViewer.memory_budget`` caps a scan: 0 (the default) is about a
-third of available memory, and a byte count or a size such as ``"4GB"`` sets
-it. A file starts only when the bytes it is expected to hold fit the budget
-beside the files already running, and a file that does not fit waits its turn,
-so the number of files at once follows the budget and not the worker count.
-Each worker also keeps at least 8 MiB of output it has not committed, in half of the
-budget, so a budget of 64 MB or less runs at most 4 workers.
-Workers that have no file help the files that run: they parse pieces of a file
-at the same time, as many as there are free workers and room for. A file
-whose evidence outgrows its share writes its finished chunks in runs to a
-staged write of the index, which no reader sees until the rest of the file
-publishes it. A run is never smaller than 4 MiB, so even a budget of
-1 MiB writes a few runs and not thousands. A file larger than the budget runs alone, with a
-quarter of the budget left for its pieces.
-The index holds the same data whatever the budget, the worker count or the
-order in which the pieces were parsed; a build that spills is slower.
+and several files are built at once. ``memory_budget`` caps that the same way
+``TraceViewer.memory_budget`` caps a scan: 0 (the default) is about a third of
+available memory, and a byte count or a size such as ``"4GB"`` sets it. A file
+that does not fit waits its turn. The index holds the same data whatever the
+budget; a build that spills is slower. See
+:ref:`how the budget is shared <index-build-memory>`.
 
 .. tab-set::
 
@@ -628,25 +608,22 @@ order in which the pieces were parsed; a build that spills is slower.
 
          $ dftracer_index traces/ --memory-budget 2GB
 
-Memory not covered: the aggregation partials, and the per-file totals that grow
-with distinct values rather than with the trace's length (file blooms, file
-statistics, the path catalog).
+The budget does not cover the aggregation partials or the per-file totals that
+grow with distinct values (file blooms, file statistics, the path catalog).
 
 Traces cut short
 ----------------
 
 A job killed while writing its trace leaves the last gzip member cut short.
-The index and every reader recover it: they decode that member up to the cut
-and keep its complete lines, so a query sees every event up to the last full
-line before the job stopped. Only a member that simply ran out of data is
-recovered; a member whose data is corrupt is dropped as before.
+The index and every reader decode that member up to the cut and keep its
+complete lines, so a query sees every event up to the last full line. A member
+whose data is corrupt is dropped.
 
-The recovered lines cannot be checked against the gzip checksum, which was
-never written. Such a trace is reported as truncated so you know its data
-ends early: ``IndexStatus.truncated`` in Python and ``IndexStatus::truncated``
-in C++ list it, ``Indexer::files`` flags it, and the build logs a warning with
-the number of bytes recovered. A trace that is still being written looks
-truncated too; once it grows, the next build indexes it again.
+Such a trace is reported as truncated, because the recovered lines have no
+gzip checksum to check. ``IndexStatus.truncated`` (Python) and
+``IndexStatus::truncated`` (C++) list it, and ``Indexer::files`` flags it. A
+trace that is still being written looks truncated too. Once it grows, the next
+build indexes it again.
 
 See also
 --------
@@ -654,6 +631,8 @@ See also
 - :doc:`../../concepts/indexing-and-pushdown` for what the index holds and how
   pushdown uses it.
 - :doc:`duql` for the predicates that get pushed down.
-- :doc:`../../cpp_api/indexer` for the generated C++ indexer API reference.
-- :doc:`../../trace-viewer` and :doc:`../data/dataframe` for reading the
+- :doc:`../../cpp_api/indexer` for the generated C++ indexer API reference,
+  and :doc:`../../c_api/indexer` for the same calls in the C ABI.
+- :doc:`../../cli` for ``dftracer_index``.
+- :doc:`../../api/trace_viewer` and :doc:`../data/dataframe` for reading the
   trace once it is indexed.

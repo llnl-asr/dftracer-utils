@@ -30,6 +30,237 @@ Development Setup
       cmake --preset dev
       cmake --build --preset dev
 
+Build from source
+-----------------
+
+Wheels cover most users (see :doc:`getting-started/installation`).
+Build from source to change the code, pick build options or link the C++ libraries from a build tree.
+
+Build the Python extension
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+You need a C++20 compiler, CMake 3.23+, and Ninja. The build is driven by
+scikit-build-core, so a plain ``pip install`` compiles the extension:
+
+.. code-block:: bash
+
+   git clone https://github.com/llnl-asr/dftracer-utils
+   cd dftracer-utils
+   pip install -e ".[dev]"     # editable, with test/lint/type tooling
+
+Build the C++ libraries and C ABI
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The C++ libraries and the C ABI build with CMake **presets** (Ninja generator;
+build dirs land under ``build/build-<preset>/``).
+
+.. code-block:: bash
+
+   git clone https://github.com/llnl-asr/dftracer-utils
+   cd dftracer-utils
+
+   cmake --preset dev            # RelWithDebInfo, shared + static, no Python
+   cmake --build --preset dev
+
+The build produces layered component libraries, each as shared and static.
+The main ones:
+
+- ``dftracer_utils_runtime``, the async runtime (coroutines, tasks, I/O backend,
+  pipelines, common primitives).
+- ``dftracer_utils_comm``, the distributed transports (the transport interface,
+  the local transport, the MPI helpers and the MPI transport). MPI is linked
+  only by this library.
+- ``dftracer_utils_store``, the key-value store engine (data files, writer, snapshot).
+- ``dftracer_utils_fileio``, file formats (gzip readers and writers, line
+  streams, parallel writers, hashing).
+- ``dftracer_utils_json``, JSON parsing (simdjson-backed).
+- ``dftracer_utils_yaml``, YAML reading and writing.
+- ``dftracer_utils_duql``, the duql filter language (predicate IR, string codec, evaluator).
+- ``dftracer_utils_dataframe``, the columnar SIMD engine (``Series`` /
+  ``DataFrame``, Highway kernels, the Arrow bridge, query execution / masking).
+- ``dftracer_utils_trace``, the trace layer (index, views, trace reader, Arrow).
+- ``dftracer_utils_plugins``, the plugin host, the plugin ABI and the C++
+  plugin SDK.
+- ``dftracer_utils_domains``, the work done with traces (comparison,
+  statistics, provenance, genesis, DLIO, replay, the server).
+
+You do not link these individually, ``find_package(dftracer_utils)`` and the
+``dftracer::utils`` target pull the whole set transitively (see below).
+
+Prerequisites
+^^^^^^^^^^^^^
+
+.. tab-set::
+
+   .. tab-item:: Ubuntu / Debian
+
+      .. code-block:: bash
+
+         sudo apt-get install cmake ninja-build build-essential pkg-config zlib1g-dev
+
+      The system zlib (``zlib1g-dev``) is needed only to build the tests.
+      The library bundles zlib-ng as a static archive with hidden symbols.
+
+   .. tab-item:: macOS
+
+      .. code-block:: bash
+
+         brew install cmake ninja pkg-config
+
+      The Apple SDK provides the zlib that the tests use, and the library
+      bundles zlib-ng as a static archive with hidden symbols. On Linux the I/O backend uses io_uring, on
+      macOS it uses kqueue, selected automatically at configure time.
+
+Presets
+^^^^^^^
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - Preset
+     - What it configures
+   * - ``dev``
+     - RelWithDebInfo, shared + static, no Python. The default.
+   * - ``dev-python``
+     - ``dev`` plus the Python bindings (``DFTRACER_UTILS_BUILD_PYTHON=ON``).
+   * - ``debug``
+     - Full Debug with verbose logging.
+   * - ``tests``
+     - Tests + debug logging + Python, for the C++ suite.
+   * - ``asan`` / ``tsan`` / ``ubsan`` / ``asan-ubsan``
+     - Sanitizer builds (each has matching build/test presets).
+
+.. _build-options:
+
+Build options
+^^^^^^^^^^^^^
+
+Pass with ``-D`` at configure time, for example
+``cmake --preset dev -DDFTRACER_UTILS_BUILD_PYTHON=ON``.
+
+**Build targets**
+
+.. list-table::
+   :header-rows: 1
+   :widths: 42 12 46
+
+   * - Option
+     - Default
+     - Effect
+   * - ``DFTRACER_UTILS_BUILD_SHARED``
+     - ``ON``
+     - Build the shared libraries.
+   * - ``DFTRACER_UTILS_BUILD_STATIC``
+     - ``ON``
+     - Build the static libraries.
+   * - ``DFTRACER_UTILS_SINGLE_LIBRARY``
+     - ``OFF``
+     - Build one ``libdftracer_utils`` from every area, and install only that library and its ``dftracer_utils`` package.
+       The per-area packages such as ``dftracer_utils_runtime`` are not built or installed.
+   * - ``DFTRACER_UTILS_BUILD_BINARIES``
+     - ``ON``
+     - Build the ``dftracer_*`` command-line tools.
+   * - ``DFTRACER_UTILS_BUILD_PYTHON``
+     - ``OFF``
+     - Build the CPython extension.
+   * - ``DFTRACER_UTILS_BUILD_EXAMPLES``
+     - ``ON``
+     - Build the containment and plugin examples under ``examples/``.
+   * - ``DFTRACER_UTILS_BUILD_BENCHMARKS``
+     - ``OFF``
+     - Build the standalone benchmarks.
+   * - ``DFTRACER_UTILS_BUILD_WEB_UI``
+     - ``OFF``
+     - Rebuild the web UI with npm during the build (needs Node/npm).
+
+**Features**
+
+.. list-table::
+   :header-rows: 1
+   :widths: 42 12 46
+
+   * - Option
+     - Default
+     - Effect
+   * - ``DFTRACER_UTILS_ENABLE_VECTORSCAN``
+     - ``ON``
+     - Vectorscan for yes/no regex matches. ``OFF`` downloads
+       nothing and runs every regex on PCRE2. See `Vectorscan build needs`_.
+   * - ``DFTRACER_UTILS_ENABLE_MPI``
+     - ``OFF``
+     - MPI support (distributes ``dftracer_view --flamegraph`` across ranks).
+   * - ``DFTRACER_UTILS_ENABLE_PCH``
+     - ``OFF``
+     - Precompiled headers (faster cold builds). ccache cannot cache GCC's, so leave it off when using ccache.
+
+**Packaging and dev**
+
+.. list-table::
+   :header-rows: 1
+   :widths: 42 12 46
+
+   * - Option
+     - Default
+     - Effect
+   * - ``DFTRACER_UTILS_LOCAL_PACKAGES``
+     - ``ON``
+     - Prefer system installs of the dependencies over the vendored (CPM)
+       copies. Turn ``OFF`` to build them from source for portable wheels.
+   * - ``DFTRACER_UTILS_TESTS``
+     - ``OFF``
+     - Build the C++ test suite (the ``tests`` preset sets this).
+   * - ``DFTRACER_UTILS_COVERAGE``
+     - ``OFF``
+     - Coverage instrumentation.
+   * - ``DFTRACER_UTILS_DEBUG``
+     - ``OFF``
+     - Debug mode with verbose logging.
+   * - ``DFTRACER_UTILS_LOGGER_LEVEL_TRACE``
+     - ``ON``
+     - Compile in TRACE logging + coroutine auto-tracing (still runtime-gated
+       by ``DFTRACER_UTILS_LOG_LEVEL``); ``OFF`` strips it for a minimal build.
+   * - ``DFTRACER_UTILS_ENABLE_ASAN`` / ``_UBSAN`` / ``_TSAN``
+     - ``OFF``
+     - Address / UndefinedBehavior / Thread sanitizer (also via the ``asan``,
+       ``ubsan``, ``tsan`` presets).
+   * - ``DFTRACER_UTILS_VALGRIND_MODE``
+     - ``OFF``
+     - Build for Valgrind (disables io_uring; Valgrind <3.23.0 bug #428364).
+   * - ``DFTRACER_UTILS_HASH_SEED``
+     - ``104723``
+     - Hash seed, as a compiler define (``-DDFTRACER_UTILS_HASH_SEED=<n>`` in
+       ``CXXFLAGS``), not a CMake cache variable.
+
+The sanitizer, coverage, and test toggles all have matching presets (``asan``,
+``ubsan``, ``tsan``, ``asan-ubsan``, ``tests``), prefer those over setting the
+options by hand.
+
+Dependencies (simdjson, nanoarrow, Highway, zstd, and others) are
+vendored via CPM and cached under ``.cpmsource/``; see the
+`THIRD-PARTY-NOTICES <https://github.com/llnl-asr/dftracer-utils/blob/develop/THIRD-PARTY-NOTICES.md>`_
+for the full list and licenses.
+
+Vectorscan build needs
+^^^^^^^^^^^^^^^^^^^^^^
+
+With ``DFTRACER_UTILS_ENABLE_VECTORSCAN=ON``, CMake gets three build-time
+inputs and builds Vectorscan 5.4.12 as a static library:
+
+- ``ragel`` from ``PATH``, or Ragel 6.10, which CMake downloads and builds at
+  configure time.
+- Boost headers 1.61 or later from the system, or the Boost 1.86 release,
+  which CMake downloads through CPM.
+- Vectorscan 5.4.12, which CMake downloads through CPM.
+
+Ragel and Boost are needed at build time only; nothing new ships at run time.
+A Linux x86_64 build uses Vectorscan's fat runtime, which picks SSE4.2, AVX2
+or AVX-512 at run time.
+
+For an offline build, fill ``CPM_SOURCE_CACHE`` (``.cpmsource/``) ahead of
+time. The Ragel, Boost and Vectorscan sources join the other vendored
+dependencies there. With the option ``OFF``, none of them is needed.
+
 Running Tests
 -------------
 
@@ -59,10 +290,12 @@ Sanitizers, Valgrind and a second compiler
 The ``asan``, ``ubsan``, ``asan-ubsan`` and ``tsan`` presets build the C++
 suite under the sanitizer and run it the same way (``cmake --preset
 asan-ubsan && cmake --build --preset asan-ubsan && ctest --preset
-asan-ubsan``). ASan plus UBSan is the fuzzing harness: the Hypothesis
-properties below and the byte-mutation loop in the ``agg_deserialize``
-tests reach every C entry point, so a sanitized run of the suite is the
-fuzz run, with no separate framework or corpus.
+asan-ubsan``).
+ASan plus UBSan is the fuzzing harness.
+The Hypothesis properties below and the byte-mutation loop in the
+``agg_deserialize`` tests reach every C entry point.
+So a sanitized run of the suite is the fuzz run, with no separate framework or
+corpus.
 
 Valgrind and gcc 12 run in Docker (the host's Docker, any platform):
 
@@ -75,41 +308,51 @@ Valgrind and gcc 12 run in Docker (the host's Docker, any platform):
 
 ``VALGRIND_CTEST_FILTER`` and ``VALGRIND_PYTEST_FILES`` narrow a Valgrind
 run to a subset; ``tests/valgrind/ours_only.py`` keeps only findings whose
-stack passes through our code. The gcc 12 run is there to catch an ICE or
-a diagnostic clang does not give; ``-j`` also caps the Python extension
-build (``CMAKE_BUILD_PARALLEL_LEVEL``), since the pip build in the
-container runs out of memory at the default.
+stack passes through our code. The gcc 12 run is there to catch an ICE or a diagnostic clang does not give.
+``-j`` also caps the Python extension build (``CMAKE_BUILD_PARALLEL_LEVEL``).
+The pip build in the container runs out of memory at the default.
 
 Property tests and the op matrix
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-``tests/python/test_properties.py`` runs `Hypothesis
-<https://hypothesis.readthedocs.io/>`_ properties (a dev dependency) over
-random typed columns with nulls at random lengths: a view equals its flat
-twin under every column op, arithmetic / windows / group-by agree with
-pandas, a serialized aggregate merges to the same answer.
-``tests/python/test_op_encoding_matrix.py`` runs every registry op
-(``op_info`` / ``op_run``) against every column encoding, so a kernel that
-assumes FLAT fails there rather than in a plugin.
-``scripts/check_op_parity_doxygen.py`` is the parity gate: every public
-``Series`` / ``DataFrame`` / ``LazyFrame`` method, C++ (read from the
-Doxygen XML) and Python (``tests/python/test_op_parity.py`` runs that half
-under pytest), is backed by a registered op, and every registered op is
-reachable from Python, so the three surfaces cannot drift apart.
+``tests/python/test_properties.py`` runs `Hypothesis <https://hypothesis.readthedocs.io/>`_ properties (a dev dependency) over random typed columns with nulls at random lengths.
+
+- A view equals its flat twin under every column op.
+- Arithmetic, windows and group-by agree with pandas.
+- A serialized aggregate merges to the same answer.
+
+``tests/python/test_op_encoding_matrix.py`` runs every registry op (``op_info`` / ``op_run``) against every column encoding.
+So a kernel that assumes FLAT fails there rather than in a plugin.
+
+``scripts/check_op_parity_doxygen.py`` is the parity gate.
+Every public ``Series`` / ``DataFrame`` / ``LazyFrame`` method is backed by a
+registered op.
+This holds for C++ (read from the Doxygen XML) and for Python
+(``tests/python/test_op_parity.py`` runs that half under pytest).
+Every registered op is reachable from Python.
+So the three surfaces cannot drift apart.
 
 Struct Layout
 -------------
 
-A struct member that only some values of a tag use lives in a ``union``
-(trivially copyable members) or a ``std::variant`` keyed by that tag, and the
-struct holds the tag. Members are declared by decreasing alignment, so
-padding shows in review. ``tests/layout/test_sizes.cpp`` asserts the size
-and alignment of the structs on hot paths (``dftu_series``, ``DataType``,
-``Field``, ``Morsel``, ``AggSpec``, ``WindowColumn``, ``FoldEvent`` and
-``TLookup``); a change that grows one past its budget raises the budget and
-says why. A smaller layout for a hot-path struct needs a benchmark that shows
-it is no slower: ``FoldEvent`` keeps its size because the smaller layout
-added an allocation per event.
+A struct member that only some values of a tag use lives in a ``union`` (trivially copyable members) or a ``std::variant`` keyed by that tag.
+The struct holds the tag.
+Members are declared by decreasing alignment, so padding shows in review.
+
+``tests/layout/test_sizes.cpp`` asserts the size and alignment of the structs on hot paths:
+
+- ``dftu_series``
+- ``DataType``
+- ``Field``
+- ``Morsel``
+- ``AggSpec``
+- ``WindowColumn``
+- ``FoldEvent``
+- ``TLookup``
+
+A change that grows one past its budget raises the budget and says why.
+A smaller layout for a hot-path struct needs a benchmark that shows it is no slower.
+``FoldEvent`` keeps its size because the smaller layout added an allocation per event.
 
 Code Coverage
 -------------
@@ -142,9 +385,10 @@ values from the first events of each input, so it runs on any trace:
        --baseline benchmarks/baselines/index_bench.json \
        <input> [<input> ...]
 
-With ``--baseline`` it exits 1 when a metric is more than 5 percent worse,
-judged by the lower bound of a bootstrap 95 percent interval of the median
-ratio (and directly for index size and peak memory). The committed baseline
+With ``--baseline`` it exits 1 when a metric is more than 5 percent worse.
+It judges by the lower bound of a bootstrap 95 percent interval of the median
+ratio.
+Index size and peak memory are judged directly. The committed baseline
 records the machine, compiler and inputs it was measured on; compare only on
 the same machine. To re-record it after an intended change, run the same
 inputs with ``--out benchmarks/baselines/index_bench.json`` and no
@@ -243,16 +487,17 @@ Configure it once at startup with functions; emit with macros:
    dftracer::utils::common::logger::set_level(
        dftracer::utils::common::logger::Level::Debug);
 
-Levels are ``Trace < Debug < Info < Warn < Error < Off``. Each level is
-**compile-gated** by the build (``LOGGER_LEVEL_*``) and **runtime-gated** by the
-current level: a compiled-out level costs nothing, and a compiled-in but
-disabled level costs one predicted branch with its arguments left unevaluated.
-All levels including Trace are compiled in by default; build with
-``-DDFTRACER_UTILS_LOGGER_LEVEL_TRACE=OFF`` to strip every Trace-level construct
-(the scope tracer and coroutine auto-tracing) for a minimal build. Set the
-runtime level without a rebuild via ``DFTRACER_UTILS_LOG_LEVEL`` (see
-:doc:`getting-started/installation`), and control color with ``ColorMode`` / ``NO_COLOR`` /
-``FORCE_COLOR``.
+Levels are ``Trace < Debug < Info < Warn < Error < Off``.
+Each level is **compile-gated** by the build (``LOGGER_LEVEL_*``) and **runtime-gated** by the current level:
+
+- A compiled-out level costs nothing.
+- A compiled-in but disabled level costs one predicted branch with its arguments left unevaluated.
+
+All levels including Trace are compiled in by default.
+Build with ``-DDFTRACER_UTILS_LOGGER_LEVEL_TRACE=OFF`` to strip every Trace-level construct (the scope tracer and coroutine auto-tracing) for a minimal build.
+
+Set the runtime level without a rebuild via ``DFTRACER_UTILS_LOG_LEVEL`` (see :doc:`getting-started/installation`).
+Control color with ``ColorMode`` / ``NO_COLOR`` / ``FORCE_COLOR``.
 
 **Scope tracing.** ``DFTRACER_UTILS_TRACE_SCOPE`` logs ``-> label`` on entry and
 ``<- label [ms]`` on exit, only when Trace is enabled. With no argument the label
@@ -267,7 +512,7 @@ is the function name; extra arguments are formatted and appended:
 
 **Coroutine auto-tracing.** When Trace is enabled at runtime, every co_awaited
 ``CoroTask`` is traced automatically (``-> <function> (file:line)`` on entry,
-``<- <function> [ms]`` on exit) with no annotation needed - the hook lives in the
+``<- <function> [ms]`` on exit) with no annotation needed. The hook lives in the
 task awaiter and the location is the coroutine's definition site. The output is a
 flat stream, not an indented tree: under the multi-threaded executor coroutines
 migrate across threads and interleave, so faithful indentation is impossible. For
@@ -312,10 +557,11 @@ that changes more than whitespace or file names.
 Web UI
 ~~~~~~
 
-The trace viewer web UI lives in ``web/`` (SolidJS + Vite) and is built into two
-self-contained pages that are embedded into ``dftracer_server`` at compile time:
-``dist/index.html`` (the timeline viewer at ``/``) and ``dist/api.html`` (the API
-explorer at ``/api``). See :doc:`trace-viewer`.
+The trace viewer web UI lives in ``web/`` (SolidJS + Vite).
+It is built into two self-contained pages that are embedded into
+``dftracer_server`` at compile time.
+They are ``dist/index.html`` (the timeline viewer at ``/``) and
+``dist/api.html`` (the API explorer at ``/api``). See :doc:`trace-viewer`.
 
 .. code-block:: bash
 
@@ -502,7 +748,7 @@ A channel that a child uses is declared outside the body of ``with_scope`` or is
     auto task = coro::with_scope([](coro::Scope& scope) -> coro::CoroTask<void> {
         auto channel = coro::make_channel<Event>(100);
 
-        // Spawn producer -- producer() pre-registers the slot eagerly
+        // Spawn producer; producer() pre-registers the slot eagerly
         scope.spawn([ch = channel->producer()]() mutable
                         -> coro::CoroTask<void> {
             auto guard = ch.guard();

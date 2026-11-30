@@ -3,15 +3,22 @@
 TraceViewer (Querying Traces)
 =============================
 
-``TraceViewer`` is the primary API for querying DFTracer traces. It is a
-:class:`~dftracer.utils.LazyFrame` whose source is a trace scan: builder
-methods (``filter``, ``group_by``, ``agg``, ...) each return a new plan and do
-no work. ``collect()`` runs the plan in a single pass and returns a
-:class:`~dftracer.utils.DataFrame`. Terminals that are not one frame
-(``containment``, the partials, ``statistics(lazy=True)``) return a
-:class:`~dftracer.utils.LazyResult`, which also runs on ``collect()``. When an
-index exists next to the traces, the same query is served from the index
-(chunk pruning, aggregation partials, summaries) instead of a full decompress.
+``TraceViewer`` is the primary API for querying DFTracer traces.
+It is a :class:`~dftracer.utils.LazyFrame` whose source is a trace scan.
+
+Builder methods (``filter``, ``group_by``, ``agg``, ...) each return a new plan and do no work.
+``collect()`` runs the plan in a single pass and returns a :class:`~dftracer.utils.DataFrame`.
+
+Some terminals are not one frame:
+
+- ``containment``
+- the partials
+- ``statistics(lazy=True)``
+
+They return a :class:`~dftracer.utils.LazyResult`, which also runs on ``collect()``.
+
+When an index exists next to the traces, the same query is served from the index instead of a full decompress.
+It serves chunk pruning, aggregation partials and summaries.
 
 .. code-block:: python
 
@@ -36,42 +43,78 @@ Constructing a view
 
    TraceViewer(files, index_dir=None, runtime=None)
 
-``files`` is one path or a list of paths. Each path is a file, a directory
-(scanned recursively for ``.pfw.gz`` traces) or a glob, and a list may mix
-them. A glob uses ``*`` (any run of characters), ``?`` (one character),
-``[abc]`` and ``[a-z]`` classes (``[!...]`` or ``[^...]`` negates), and ``**``
-as a whole path part for any number of directories, including none:
-``runs/**/*.pfw.gz``, ``runs/rank[0-3]/*.pfw.gz``. Names that start with ``.``
-match like any other; there is no escape character, and a path that exists is
-taken as it is even if its name has a wildcard. ``**`` does not enter
-``.dftindex``, ``split``, ``schemas`` or a symlink to a directory. A glob names
-any file it matches, and a directory it matches is scanned like a directory
-path. The files are those of the paths in order, each once by device and inode (a symlink or a hard link names its file once); one directory or glob lists its files sorted by path. Staging names (``.<name>.tmp-<id>``, ``.<name>.old-<id>``) and ``.dftindex``
-folders are skipped. A glob that
-matches nothing is a view of no rows; a missing path with no wildcard raises at
-``collect()``. Pass ``index_dir`` to point at an index
-directory explicitly; omit it to use the sidecar convention. An optional
-:class:`~dftracer.utils.runtime.Runtime` controls the thread pool.
+``files`` is one path or a list of paths.
+Each path is one of these, and a list may mix them:
+
+- A file.
+- A directory, scanned recursively for ``.pfw.gz`` traces.
+- A glob.
+
+A glob uses these parts:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Part
+     - Matches
+   * - ``*``
+     - Any run of characters.
+   * - ``?``
+     - One character.
+   * - ``[abc]`` and ``[a-z]``
+     - A class.
+       ``[!...]`` or ``[^...]`` negates it.
+   * - ``**``
+     - As a whole path part, any number of directories, including none.
+
+Examples are ``runs/**/*.pfw.gz`` and ``runs/rank[0-3]/*.pfw.gz``.
+
+Glob rules:
+
+- Names that start with ``.`` match like any other.
+- There is no escape character.
+- A path that exists is taken as it is even if its name has a wildcard.
+- ``**`` does not enter ``.dftindex``, ``split``, ``schemas`` or a symlink to a directory.
+- A glob names any file it matches.
+- A directory it matches is scanned like a directory path.
+- A glob that matches nothing is a view of no rows.
+- A missing path with no wildcard raises at ``collect()``.
+
+File order and skips:
+
+- The files are those of the paths in order, each once by device and inode (a symlink or a hard link names its file once).
+- One directory or glob lists its files sorted by path.
+- Staging names (``.<name>.tmp-<id>``, ``.<name>.old-<id>``) and ``.dftindex`` folders are skipped.
+
+Pass ``index_dir`` to point at an index directory explicitly.
+Omit it to use the sidecar convention.
+An optional :class:`~dftracer.utils.runtime.Runtime` controls the thread pool.
 
 Table files
 -----------
 
-A file whose first line has ``ph`` 4, ``name`` ``"dftu.table"`` and
-``args.format`` ``"dftu.table"`` is a typed table (see
-:doc:`/guides/data/save-tables`). ``TraceViewer`` reads one table, a folder of
-parts, or a list of them as a table; a set that mixes tables and traces reads
-only the traces, so a folder can hold traces and the tables written next to
-them. A first line that
-claims the format but is malformed, or has an unknown ``format_version``,
-raises and is never read as a trace.
+A file is a typed table (see :doc:`/guides/data/save-tables`) when its first line has all of:
 
-A table takes ``filter`` (with an expression, not a duql string), ``select``,
-``with_columns``, ``drop``, ``rename``, ``sort_by``, ``head``, ``slice``,
-``group_by`` (which returns the ``LazyFrame`` group-by), ``agg``, ``collect``,
-``lazy``, ``schema`` and ``columns``. The trace ops (``phase``,
-``time_range``, ``time_bucket``, ``flamegraph``, ``call_tree``,
-``containment``, ``index_records``, ``statistics`` and the rest) raise
-``DFTUtilsValueError``.
+- ``ph`` 4
+- ``name`` ``"dftu.table"``
+- ``args.format`` ``"dftu.table"``
+
+``TraceViewer`` reads one table, a folder of parts, or a list of them as a table.
+A set that mixes tables and traces reads only the traces.
+So a folder can hold traces and the tables written next to them.
+A first line that claims the format but is malformed, or has an unknown ``format_version``, raises and is never read as a trace.
+
+A table takes these ops:
+
+- ``filter`` (with an expression, not a duql string)
+- ``select``, ``with_columns``, ``drop`` and ``rename``
+- ``sort_by``, ``head`` and ``slice``
+- ``group_by`` (which returns the ``LazyFrame`` group-by) and ``agg``
+- ``collect``, ``lazy``, ``schema`` and ``columns``
+
+The trace ops raise ``DFTUtilsValueError``.
+They are ``phase``, ``time_range``, ``time_bucket``, ``flamegraph``, ``call_tree``, ``containment``, ``index_records``, ``statistics`` and the rest.
 
 Parts must agree on field names, dtypes, ``ordered``, ``elem``,
 ``arrow_type`` and index names, or the viewer raises before any row is read.
@@ -82,46 +125,77 @@ list keep the order of their first file.
 
 A projected read converts only the selected columns; a malformed value in
 another column is reported only when that column is read. Every line is still
-checked as JSON in every mode, and a read of the whole file counts its rows
-against the header, so a cut or damaged file is an error and never a short
-result. A read that skips chunks by an index does not see the chunks it skips.
+checked as JSON in every mode.
+A read of the whole file counts its rows against the header.
+So a cut or damaged file is an error and never a short result. A read that skips chunks by an index does not see the chunks it skips.
 
-The read decodes only the columns the plan uses. With no filter and no index it
-is one parallel decode of each file. With a filter it reads in bounded batches
-and applies the whole predicate to each. When the index of a file is fresh
-(same mtime, size and schema) that also records that the Indexer read every row of the file clean (valid JSON, every declared field, as many rows as the header says), a filter that compares a column with a number or
-a string (``==``, ``<``, ``<=``, ``>``, ``>=``, ``is_in``, joined by ``&`` or
-``|``) reads only the chunks the index cannot rule out; any other filter, and a
-stale, missing or foreign index, reads every chunk. A read never builds or
-changes an index: ``Indexer(files).build()`` indexes table files like traces.
-Pruning never changes a result. A float column holding NaN or infinity stores
-them as the strings ``"NaN"`` and ``"Infinity"``, so its chunks have no bounds
-and a filter on it does not prune.
+The read decodes only the columns the plan uses.
 
-``collect()`` holds the whole result in memory. A result whose columns are the
-table's own (a filter, a projection, a sort, ``head``) carries a header made
-for it, so ``to_pandas()`` restores the exact dtypes; a result with a computed
-column or an aggregate has no header.
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Case
+     - Read
+   * - No filter and no index
+     - One parallel decode of each file.
+   * - A filter
+     - Bounded batches, with the whole predicate applied to each.
+
+When the index of a file is fresh, a filter can skip chunks.
+A fresh index has the same mtime, size and schema.
+It also records that the Indexer read every row of the file clean.
+Clean means valid JSON, every declared field and as many rows as the header says.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 45 55
+
+   * - Case
+     - Chunks read
+   * - A filter that compares a column with a number or a string, on such an index
+     - Only the chunks the index cannot rule out.
+   * - Any other filter
+     - Every chunk.
+   * - A stale, missing or foreign index
+     - Every chunk.
+
+The operators for the pruned filter are ``==``, ``<``, ``<=``, ``>``, ``>=`` and ``is_in``, joined by ``&`` or ``|``.
+
+A read never builds or changes an index.
+``Indexer(files).build()`` indexes table files like traces.
+Pruning never changes a result.
+A float column holding NaN or infinity stores them as the strings ``"NaN"`` and ``"Infinity"``.
+So its chunks have no bounds and a filter on it does not prune.
+
+``collect()`` holds the whole result in memory. A result whose columns are the table's own (a filter, a projection, a sort,
+``head``) carries a header made for it.
+So ``to_pandas()`` restores the exact dtypes.
+A result with a computed column or an aggregate has no header.
 
 The fluent builder
 ------------------
 
-Builder methods are lazy and chainable, and every one below returns a
-``TraceViewer``: ``group_by`` / ``agg`` shape the trace scan itself, and the
-``LazyFrame`` ops it overrides (``filter``, ``select``, ``with_column``,
+Builder methods are lazy and chainable.
+Every one below returns a ``TraceViewer``.
+``group_by`` / ``agg`` shape the trace scan itself.
+The ``LazyFrame`` ops it overrides (``filter``, ``select``, ``with_column``,
 ``rename``, ``sort_by``, ``topk``, ``head`` / ``limit`` / ``offset`` /
 ``slice``) are absorbed into the plan. Any other ``LazyFrame`` op (``join``,
 ``pivot``, ...) returns a plain :class:`~dftracer.utils.LazyFrame`.
 
-The trace builders (``phase``, ``time_range``, ``time_bucket``,
-``resolution``, ``time_unit``, ``time_scale``, ``all``, ``rollup_root``,
-``views_root``, ``group_by``, ``agg``, ``agg_numeric_args``, a duql
-``filter``, a ``select`` of names) may only follow filters. After ``sort_by``,
-``head``, ``limit``, ``offset``, ``topk``, ``with_column`` and the like they
-raise ``DFTUtilsValueError`` naming that op, so put trace settings and
-``group_by`` / ``agg`` first. ``memory_budget`` and ``auto_spill`` may go
-anywhere. A ``select`` of names after ``group_by`` / ``agg`` projects the
-aggregated output.
+The trace builders may only follow filters:
+
+- ``phase``, ``time_range``, ``time_bucket``, ``resolution``, ``time_unit`` and ``time_scale``
+- ``all``, ``rollup_root`` and ``views_root``
+- ``group_by``, ``agg`` and ``agg_numeric_args``
+- a duql ``filter``
+- a ``select`` of names
+
+After ``sort_by``, ``head``, ``limit``, ``offset``, ``topk``, ``with_column`` and the like, they raise ``DFTUtilsValueError`` naming that op.
+So put trace settings and ``group_by`` / ``agg`` first.
+``memory_budget`` and ``auto_spill`` may go anywhere.
+A ``select`` of names after ``group_by`` / ``agg`` projects the aggregated output.
 
 .. list-table::
    :header-rows: 1
@@ -138,9 +212,9 @@ aggregated output.
    * - ``time_bucket(interval_us, normalize_to=None)``
      - Bucket ``ts`` into fixed ``interval_us`` windows (a group key for time series). A number is microseconds; a string such as ``"1ms"`` is converted. ``normalize_to`` sets the window anchor: an int origin, or ``"min"`` for the trace's first timestamp instead of ``0``. An event counts in the bucket of its start; the occupancy aggregates split it across every bucket it runs through.
    * - ``resolution(cell)``
-     - Grid the occupancy aggregates (``busy``, ``concurrency``, ``utilization``, ``active``) snap interval edges to; microseconds or a string such as ``"1ms"``. ``0`` is the exact union. Also set by ``F.dur.busy(resolution="1ms")`` inside ``agg``.
+     - Grid the occupancy aggregates (``busy``, ``concurrency``, ``utilization``, ``active``) snap interval edges to; microseconds or a string such as ``"1ms"``. ``0`` is the exact union. Also set by ``F.dur.busy(resolution="1ms")`` inside ``agg``. See :doc:`../guides/analysis/aggregation-busy-time`.
    * - ``time_unit(unit)`` / ``time_scale(ns_ratio)``
-     - Interpret/scale the trace's native time unit (see the :doc:`quickstart <../quickstart>`).
+     - Interpret/scale the trace's native time unit (see :doc:`../tutorials/first-analysis`).
    * - ``select(*cols)``
      - Names on raw events are the fields the scan reads (a bare arg name such as ``"size"`` reads ``args.size``); after ``group_by`` / ``agg`` it projects the output.
    * - ``head(n)`` / ``offset(n)`` / ``slice(offset, length)``
@@ -154,13 +228,22 @@ aggregated output.
    * - ``memory_budget(nbytes)`` / ``auto_spill()``
      - Bound in-memory aggregation state, spilling to disk past the budget. ``nbytes`` takes bytes or a unit string.
 
-Group keys accept the raw event dimensions (``name``, ``cat``, ``pid``,
-``tid``, ``io_cat``, ``acc_pat``, ``fhash``, ``hhash``, ``file_path``,
-``file_name``, ``host_name``, ``rank`` (pid resolved to MPI rank via ``PR``
-metadata), ``arg:<key>`` and any other field), optionally wrapped in a
-transform: ``dirname(...)``, ``basename(...)``, ``lower(...)``, or
-``bucket(file_path, 'sub1', 'sub2', ...)``, which folds a path to the first
-listed substring it contains (values matching none fold to an empty string).
+Group keys accept the raw event dimensions:
+
+- ``name``, ``cat``, ``pid`` and ``tid``
+- ``io_cat``, ``acc_pat``, ``fhash`` and ``hhash``
+- ``file_path``, ``file_name`` and ``host_name``
+- ``rank``, which is the pid resolved to MPI rank via ``PR`` metadata
+- ``arg:<key>`` and any other field
+
+A key can be wrapped in a transform:
+
+- ``dirname(...)``
+- ``basename(...)``
+- ``lower(...)``
+- ``bucket(file_path, 'sub1', 'sub2', ...)``, which folds a path to the first listed substring it contains
+
+Values matching none fold to an empty string.
 
 Aggregation specs are ``op:field`` (or bare ``count``):
 
@@ -196,7 +279,7 @@ Reading the result
 :class:`~dftracer.utils.DataFrame` (a set of typed
 :class:`~dftracer.utils.Series`). Convert with ``to_arrow()`` /
 ``to_pandas()`` / ``to_polars()`` only at the edge, or keep computing on it in
-the columnar engine (see :doc:`../columnar-engine`):
+the columnar engine (see :doc:`../concepts/columnar-engine`):
 
 .. code-block:: python
 
@@ -225,16 +308,21 @@ one scan:
 ``collect_index_records`` runs now; ``index_records(...)`` is its lazy form, a
 :class:`~dftracer.utils.LazyResult`.
 
-Other terminals: ``stream(batch_size=65536)`` yields
-:class:`~dftracer.utils.DataFrame` chunks of about ``batch_size`` rows for
-out-of-core reads; ``statistics()`` returns a summary dict;
-``sink_trace(path)`` writes the selected events as an indexed trace file, each
-line as the trace holds it, and
-``sink_table(path)`` writes any plan, an aggregation for one, as typed records;
-both return a :class:`~dftracer.utils.SinkSummary`; ``column_info()`` lists the
-columns and their types from the index (no scan, see below).
-``statistics``, ``sink_trace``, ``sink_table``, ``sink`` and ``materialize`` take ``lazy=True`` to return
-a :class:`~dftracer.utils.LazyResult` instead of running now.
+Other terminals:
+
+- ``stream(batch_size=65536)`` yields :class:`~dftracer.utils.DataFrame` chunks
+  of about ``batch_size`` rows for out-of-core reads.
+- ``statistics()`` returns a summary dict.
+- ``sink_trace(path)`` writes the selected events as an indexed trace file, each
+  line as the trace holds it.
+- ``sink_table(path)`` writes any plan, an aggregation for one, as typed records.
+- ``column_info()`` lists the columns and their types from the index (no scan,
+  see below).
+
+Both sinks return a :class:`~dftracer.utils.SinkSummary`.
+``statistics``, ``sink_trace``, ``sink_table``, ``sink`` and ``materialize``
+take ``lazy=True`` to return a :class:`~dftracer.utils.LazyResult` instead of
+running now.
 
 Lazy indexing mirrors :class:`~dftracer.utils.LazyFrame`: ``view["dur"]`` is a
 column expression bound to the plan whose reductions return a
@@ -262,17 +350,16 @@ returns one value per root in order; plans over the same trace share one scan:
 Inspecting the schema
 ---------------------
 
-``column_info()`` maps every column discoverable from the index to its type
-(``"int64"`` / ``"float64"`` / ``"string"`` / ``"json"``). It reads index
-metadata, so it is cheap and does not need the whole trace materialized the
-way ``collect().columns`` does (which also only sees the columns present in
-the collected rows). ``schema_tree()`` returns the same paths as a nested dict
-with each node's observed ``type``, ``count`` and declared field.
+``column_info()`` maps every column discoverable from the index to its type (``"int64"`` / ``"float64"`` / ``"string"`` / ``"json"``).
+It reads index metadata, so it is cheap.
+It does not need the whole trace materialized the way ``collect().columns`` does, which also only sees the columns present in the collected rows.
+
+``schema_tree()`` returns the same paths as a nested dict with each node's observed ``type``, ``count`` and declared field.
 
 A file whose index holds no path catalog is scanned once for the catalog, and
-the later calls read it. The first full scan of a trace (a ``collect`` or
-``stream`` with no filter, time window or row limit) also writes the catalog,
-so ``columns``, ``schema_tree()`` and duql wildcard paths such as
+the later calls read it. The first full scan of a trace also writes the catalog.
+A full scan is a ``collect`` or ``stream`` with no filter, time window or row limit.
+So ``columns``, ``schema_tree()`` and duql wildcard paths such as
 ``args.counters.*.p50`` see every field without a ``dftracer_index`` build.
 
 As on any :class:`~dftracer.utils.LazyFrame`, the ``columns`` and ``schema``
@@ -285,14 +372,29 @@ properties describe the plan's output instead: its column names, and a
    v.column_info()   # {'dur': 'int64', 'hostname': 'string', 'pos.x': 'int64', ...}
    v.group_by("name").agg("count").columns   # ['name', 'count']
 
-The set is schemaless: the base axis fields (``pid`` / ``tid`` / ``ts`` /
-``dur``), every path in the index's path catalog (top-level fields plus flat
-and nested args). A
-nested-object arg surfaces as its dotted leaf columns (``pos.x``, ``pos.y``) and
-an array as one column per element (``tags.0``, ``tags.1``). The type folds
-every record of every file (booleans and integers read as ``int64``, any other
-number widens to ``float64``, and a mix of text with numbers or booleans is
-``json``).
+The set is schemaless.
+It holds:
+
+- The base axis fields (``pid`` / ``tid`` / ``ts`` / ``dur``).
+- Every path in the index's path catalog (top-level fields plus flat and nested args).
+
+A nested-object arg surfaces as its dotted leaf columns (``pos.x``, ``pos.y``).
+An array surfaces as one column per element (``tags.0``, ``tags.1``).
+
+The type folds every record of every file:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 50 50
+
+   * - Values
+     - Type
+   * - Booleans and integers
+     - ``int64``
+   * - Any other number
+     - ``float64``
+   * - A mix of text with numbers or booleans
+     - ``json``
 
 A ``json`` column, and a declared ``json`` field, holds each value's canonical
 JSON text, so the number ``3`` and the text ``"3"`` stay two values in rows and
@@ -346,13 +448,16 @@ result after the terminal instead.
    tree = c.call_tree            # events + level, parent_id
    flame = c.flamegraph          # node_id, parent, name, level, total, self, count
 
-``flamegraph`` / ``containment`` / ``flamegraph_partial`` also take a ``group``
-key, any field(s), that roots the tree by that value over the raw events, so
-each group gets its own top-level subtree named by its value. This is *not* the
-aggregation ``group_by`` (which would collapse the events the tree is built
-from); it is a per-event rooting. ``group=("pid",)`` gives a per-process
-flamegraph, ``group=("cat",)`` a per-category one, ``group=("host", "pid")`` a
-nested one:
+``flamegraph`` / ``containment`` / ``flamegraph_partial`` also take a ``group`` key, any field(s).
+It roots the tree by that value over the raw events, so each group gets its own top-level subtree named by its value.
+This is *not* the aggregation ``group_by``, which would collapse the events the tree is built from.
+It is a per-event rooting.
+
+- ``group=("pid",)`` gives a per-process flamegraph.
+- ``group=("cat",)`` gives a per-category one.
+- ``group=("host", "pid")`` gives a nested one.
+
+Example:
 
 .. code-block:: python
 
@@ -419,14 +524,18 @@ In C++ the same calls are ``trace::views::LiveView::snapshot()`` and ``status()`
 Nothing is copied.
 The index lives where ``TraceViewer`` puts it, or at ``index_dir`` when you give one.
 A snapshot stays fixed, so an old snapshot keeps its rows after the file grows.
-``new_rows()`` returns a viewer of the rows no earlier call returned, or ``None``.
-``follow()`` yields those viewers, sleeps when there is nothing new and has no end, so stop iterating to stop.
-A file that a new file replaced starts over.
-A file whose last whole member ends inside a line is held back until a later member ends that line.
-A file stops at its first short or bad member.
-``status()`` reports ``state`` as ``"whole"``, ``"tail"`` or ``"hole"``, with ``verified_bytes``, ``skipped_bytes`` and ``hole_bytes``.
-A file that is named and missing raises at ``snapshot()``.
-Plain ``.pfw`` files have no member boundaries and are not read.
+
+- ``new_rows()`` returns a viewer of the rows no earlier call returned, or ``None``.
+- ``follow()`` yields those viewers, sleeps when there is nothing new and has no end, so stop iterating to stop.
+- ``status()`` reports ``state`` as ``"whole"``, ``"tail"`` or ``"hole"``, with ``verified_bytes``, ``skipped_bytes`` and ``hole_bytes``.
+
+File cases:
+
+- A file that a new file replaced starts over.
+- A file whose last whole member ends inside a line is held back until a later member ends that line.
+- A file stops at its first short or bad member.
+- A file that is named and missing raises at ``snapshot()``.
+- Plain ``.pfw`` files have no member boundaries and are not read.
 
 Distributed use
 ---------------

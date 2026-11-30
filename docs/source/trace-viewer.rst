@@ -20,9 +20,9 @@ Start the server on a trace directory and open the printed URL:
 
 The server also serves:
 
-- ``/`` - the timeline viewer (below).
-- ``/api`` - an interactive :ref:`API explorer <api-explorer>`.
-- ``/api/openapi.json`` - the OpenAPI 3.1 spec (see :doc:`server`).
+- ``/``: the timeline viewer (below).
+- ``/api``: an interactive :ref:`API explorer <api-explorer>`.
+- ``/api/openapi.json``: the OpenAPI 3.1 spec (see :doc:`guides/serving/http-server`).
 
 From VS Code, install the `DFTracer Viewer
 <https://marketplace.visualstudio.com/items?itemName=rayandrew.dftracer-viewer>`_
@@ -60,15 +60,18 @@ also navigate. Drag on the ruler to measure a range.
 Traces of any JSON shape
 ------------------------
 
-A file read through a path record schema shows each record as a slice: its
-time and duration roles place it (a record without a duration is an instant),
-its entity and lane roles pick the lane, and its label field names it (the
-name role, else the field named ``name``, else the schema's first string field
-without a role). A record
-without a time is listed under **No time**. Lanes group by host only when the
-schema's source defines a ``hosts`` row set keyed by the entity field. The
-inspector's ``args`` hold the record's own fields, and the query box and the
-selection filters name those fields.
+A file read through a path record schema shows each record as a slice.
+Its time and duration roles place it.
+A record without a duration is an instant.
+Its entity and lane roles pick the lane.
+Its label field names it.
+The label is the name role, else the field named ``name``, else the schema's
+first string field without a role.
+A record without a time is listed under **No time**.
+Lanes group by host only when the schema's source defines a ``hosts`` row set
+keyed by the entity field.
+The inspector's ``args`` hold the record's own fields.
+The query box and the selection filters name those fields.
 
 Query, search, and detail
 --------------------------
@@ -163,10 +166,11 @@ API explorer
    :width: 100%
 
 The **API** view (and the standalone ``/api`` page) is an interactive reference
-generated from the server's OpenAPI spec: every endpoint with editable query
-knobs, a live request-URL preview, and a **Send** button that runs the request
-against the current server and shows the response. See :doc:`server` for the
-full REST API reference.
+generated from the server's OpenAPI spec.
+It shows every endpoint with editable query knobs, a live request-URL preview,
+and a **Send** button.
+**Send** runs the request against the current server and shows the response.
+See :doc:`guides/serving/http-server` for the full REST API reference.
 
 Settings
 --------

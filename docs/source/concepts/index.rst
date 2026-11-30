@@ -16,7 +16,7 @@ the :doc:`Reference <../reference/index>` documents.
    dataframe-model
    python-typing
    jit-design
-   simd
+   columnar-engine
    fused-scan
    indexing-and-pushdown
    error-model

@@ -362,8 +362,7 @@ html_theme_options = {
     "show_ai_links": False,
     "nav_links": [
         {"title": "Get started", "url": "getting-started/index"},
-        {"title": "Tutorials", "url": "tutorials/index"},
-        {"title": "Guides", "url": "guides/index"},
+        {"title": "Common tasks", "url": "guides/index"},
         {"title": "Reference", "url": "reference/index"},
         {"title": "Concepts", "url": "concepts/index"},
     ],
@@ -441,6 +440,7 @@ def _inject_copy_page(app, pagename, templatename, context, doctree):
         return
     # Sibling file, so a link relative to this page is just its basename.
     name = pagename.rsplit("/", 1)[-1] + ".md"
+    context["dftu_md_copy"] = name
     context["body"] = (
         f'<div class="dftu-copy-page" data-dftu-copy-page data-md="{name}">'
         '<div class="dftu-copy-page-bar">'

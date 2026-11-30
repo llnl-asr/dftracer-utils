@@ -112,13 +112,23 @@ Dask sends these buffers with no copy on the sender, and the receiver's frame re
 A column that is not stored as one flat buffer, such as a chunked or dictionary column, is made flat before it is sent.
 ``from_frames`` and the broadcast side of ``join`` send the frames straight to the workers, not through the scheduler.
 
-``join`` with ``strategy="broadcast"`` copies ``other`` to every worker and joins
-each partition where it lives; it supports ``how="inner"`` or ``"left"`` only,
-because an unmatched row of the broadcast side would repeat on every partition.
-With ``strategy="shuffle"`` both sides are hashed by the join keys and the
-matching partitions are joined, for ``inner``, ``left``, ``right`` and ``outer``.
-``"auto"`` broadcasts when ``other`` is a ``DataFrame`` or has one partition and
-``how`` is inner or left, and shuffles otherwise.
+``join`` has three strategies:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - ``strategy``
+     - Rule
+   * - ``"broadcast"``
+     - Copies ``other`` to every worker and joins each partition where it lives.
+       It supports ``how="inner"`` or ``"left"`` only, because an unmatched row of the broadcast side would repeat on every partition.
+   * - ``"shuffle"``
+     - Both sides are hashed by the join keys and the matching partitions are joined.
+       It works for ``inner``, ``left``, ``right`` and ``outer``.
+   * - ``"auto"``
+     - Broadcasts when ``other`` is a ``DataFrame`` or has one partition and ``how`` is inner or left.
+       Shuffles otherwise.
 
 Null keys match as the engine's ``DataFrame.join`` says (a null key matches
 nothing). ``join(..., nulls_equal=True)`` passes the option to the engine once the
@@ -176,11 +186,20 @@ Limits
 - ``agg(exact=True)`` holds a whole group in one partition, so one very large key
   makes one large partition.
 - ``var`` and ``std`` merge per-partition counts, means and sums of squared
-  deviations (the Chan merge), taken about a per-group reference (the group
-  minimum, found in a first pass), so they match a two-pass computation to a
-  relative 1e-9 at any offset. That costs one extra ``reduce`` over the data when
-  a ``var`` or ``std`` is requested.
+  deviations (the Chan merge).
+  The sums are taken about a per-group reference, the group minimum found in a
+  first pass.
+  So they match a two-pass computation to a relative 1e-9 at any offset.
+  That costs one extra ``reduce`` over the data when a ``var`` or ``std`` is
+  requested.
 - ``map_partitions(..., overlap=k)`` needs ``fn`` to keep one output row per input
   row, in order.
 - Quantiles that merge as sketches are not offered here; use ``shuffle`` for an
   exact result, or the trace ``View`` partials, which merge sketches.
+
+What's next
+-----------
+
+- :doc:`distributed-aggregation` to merge combinable partials from each rank.
+- :doc:`distributed-index` to index a large trace set across a dask cluster.
+- :doc:`../data/dataframe` to work on a single in-memory frame.

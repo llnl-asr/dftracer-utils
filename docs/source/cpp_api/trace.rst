@@ -16,3 +16,6 @@ Composition and inheritance across the trace-analysis types:
 
 .. include:: /cpp_api/_generated/trace.rst.inc
 .. include:: /cpp_api/_generated/trace.views.rst.inc
+
+.. doxygenenum:: dftracer::utils::trace::views::AggOp
+   :project: dftracer-utils

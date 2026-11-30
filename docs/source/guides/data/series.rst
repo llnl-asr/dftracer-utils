@@ -1,15 +1,15 @@
-:description: Get and operate on one typed Series column with SIMD kernels: reducers, element-wise math, scans, and edge conversions to NumPy or Arrow.
+:description: Get and operate on one typed Series column or expression with SIMD kernels: reducers, element-wise math, scans, strings, and edge conversions.
 
-Work with Series
-==================
+Work with Series and expressions
+================================
 
-A ``Series`` is one typed column: SIMD (Highway) kernels over a
-flat/dictionary/selection-encoded buffer, NumPy-like in Python. Every op below
-returns a new ``Series`` (nothing mutates in place) and stays inside the native
-engine; ``to_arrow`` / ``to_pandas`` / ``to_numpy`` / ``to_polars`` are
-conversions at the edge. For the op catalog in one place see
-:doc:`../core/columnar-ops`; for how a ``DataFrame`` holds these columns see
-:doc:`dataframe`.
+A ``Series`` is one typed column using SIMD (Highway) kernels over a
+flat, dictionary, or selection-encoded buffer, NumPy-like in Python.
+Every op below returns a new ``Series`` without mutating in place and stays
+inside the native engine.
+``to_arrow``, ``to_pandas``, ``to_numpy``, and ``to_polars`` are conversions at
+the edge.
+For how a ``DataFrame`` holds these columns see :doc:`dataframe`.
 
 Get a Series
 -------------
@@ -51,8 +51,9 @@ Or build one from data you already have.
       fixed-width buffer; ``strings`` / ``structs`` / ``list`` build the nested
       encodings. To wrap external memory with **no copy**, use
       ``Series::from_borrowed``: the column points straight at your buffer, which
-      you keep alive until the release callback fires - it runs exactly once when
-      the column's last reference is dropped (possibly off the creating thread).
+      you keep alive until the release callback fires.
+      It runs exactly once when the column's last reference is dropped,
+      possibly off the creating thread.
 
       .. code-block:: cpp
 
@@ -79,18 +80,18 @@ Or build one from data you already have.
 Names
 -----
 
-A Series can carry a name, as a pandas Series does. A column of a frame has the
-name of its column, so ``df["dur"].name`` is ``"dur"``. ``from_pandas`` and
-``from_polars`` keep the name (a pandas name that is not a ``str`` is dropped, and
-polars' default name ``""`` means no name), and ``to_pandas`` and ``to_polars``
-give it back.
+A ``Series`` can carry a name like a pandas Series, so ``df["dur"].name`` is
+``"dur"``.
+``from_pandas`` and ``from_polars`` keep string names (dropping non-``str``
+pandas names and polars ``""``), and ``to_pandas`` and ``to_polars`` restore
+them.
 
-An op that makes a Series from one Series (``abs``, ``cast``, ``fill_null``,
-``cum_sum``, ``rolling``, a string op, ``sort``, ``filter``, a slice) gives the
-result the same name. A binary op between two Series (``+``, ``-``, ``*``, ``/``,
-a comparison, ``&``, ``|``) keeps the name only when both names are equal. A
-reduction returns a scalar, so it has no name, and the index array of
-``argsort`` or ``search_sorted`` has none.
+Unary ops such as ``abs``, ``cast``, ``fill_null``, ``cum_sum``, ``rolling``,
+string ops, ``sort``, ``filter``, and slices keep the input name.
+Binary ops (``+``, ``-``, ``*``, ``/``, comparisons, ``&``, ``|``) keep the name
+only when both inputs share it.
+Reductions return scalars with no name, and index arrays from ``argsort`` or
+``search_sorted`` have none.
 
 .. tab-set::
 
@@ -133,7 +134,7 @@ Arithmetic and the numpy-like protocol
       the named form ``dur.gt(100)`` / ``.ge()`` / ``.lt()`` / ``.le()`` /
       ``.eq()`` / ``.ne()``. ``==``/``!=`` are not overloaded (so a ``Series``
       still hashes and works with ``in``); use ``.eq()`` / ``.ne()``.
-      Reflected scalar division (``2 / s``) is not provided - use ``2 /
+      Reflected scalar division (``2 / s``) is not provided; use ``2 /
       s.to_numpy()``.
 
    .. tab-item:: C++
@@ -181,9 +182,50 @@ Reducers
          std::int64_t n = dur.count();
          std::int64_t hi = dur.max().i64();
 
-Also available on both sides: ``min``, ``product``, ``median``, ``skewness``,
-``kurtosis``, ``mode``, ``all``, ``any``, ``arg_min``, ``arg_max``, ``nunique``
-(``n_unique`` in Python; ``nunique`` is its pandas name).
+Also available on both sides: ``min``, ``product`` / ``prod``, ``median``,
+``sem``, ``skewness``, ``kurtosis``, ``mode``, ``all``, ``any``, ``arg_min``,
+``arg_max``, and ``nunique`` (``n_unique`` in Python).
+
+Bool and string reductions:
+
+- Bool ``sum()`` counts ``True`` as 1.
+- Bool ``mean()`` returns the true fraction.
+- String ``min()`` and ``max()`` return the bytewise smallest and largest strings.
+
+Undefined reductions such as ``sum()`` on a string or timestamp fail per binding:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - Binding
+     - Result
+   * - Python
+     - Raises ``TypeError``.
+   * - C++
+     - Returns an error ``dstd::Result``.
+   * - C
+     - Returns ``DFTU_SCALAR_TAG_ERR``.
+
+On an empty or all-null column:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - Binding
+     - Result
+   * - Python
+     - ``min``, ``max``, ``mean``, ``median``, ``quantile``, ``var`` and ``std`` return ``None``.
+       ``sum`` returns 0.
+   * - C++
+     - ``Series::min()`` and ``max()`` return ``DFTU_SCALAR_TAG_NULL``.
+       ``mean``, ``median``, ``variance``, ``stddev`` and ``quantile`` return ``NaN``.
+   * - C
+     - ``dftu_series_reduce`` keeps 0 for empty numeric inputs.
+       Unsupported types fail first.
+
+Sample ``variance`` and ``stddev`` also return ``NaN`` for a single value.
 
 Element-wise kernels
 ----------------------
@@ -195,13 +237,14 @@ Element-wise kernels
       .. code-block:: python
 
          positive = dur.abs()
-         bounded = dur.clip(0, 1000)
-         rounded = dur.round()      # also ceil() floor() trunc() sign()
-         filled = dur.fill_null(0)  # fillna is the pandas name
-         root = dur.sqrt()          # also exp() log()
-         as_f64 = dur.cast("float64")  # a DType, its name, its code or a Python type
+         bounded = dur.clip(0, 1000)   # single bound via lower= or upper=
+         rounded = dur.round()         # also ceil() floor() trunc() sign()
+         filled = dur.fill_null(0)     # fillna is the pandas name
+         masked = dur.where(dur > 0, None)  # mask() is the inverse; also full_like(v)
+         root = dur.sqrt()             # also exp() log()
+         as_f64 = dur.cast("float64")  # DType, int code, name, Python or NumPy type
          encoded = names.dictionary_encode()
-         interp = dur.interpolate() # linear fill of interior nulls, edges stay null
+         interp = dur.interpolate()    # linear fill of interior nulls, edges stay null
 
    .. tab-item:: C++
 
@@ -216,12 +259,53 @@ Element-wise kernels
          Series encoded = names.dictionary_encode();
          Series interp = dur.interpolate();
 
-``cast`` converts to another element type (``TypeId``: ``Bool``, ``Int8``
-.. ``Int64``, ``Uint8`` .. ``Uint64``, ``Float32``, ``Float64``, ``String``,
-...); the Python binding takes the same ordinal as an ``int`` (readable back
-via ``series.type``). ``dictionary_encode`` rewrites a column to
-dictionary encoding (repeated values stored once); most other kernels accept
-it transparently.
+``cast`` / ``astype`` converts to another ``TypeId`` (``Bool``, ``Int8`` ..
+``Int64``, ``Uint8`` .. ``Uint64``, ``Float32``, ``Float64``, ``String``) and
+returns the column unchanged when the target matches.
+In Python, ``astype(t)`` takes a ``DType``, int code, dtype name, Python type
+(``str``, ``int``, ``float``, ``bool``), or NumPy type.
+
+Cast rules:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - From and to
+     - Result
+   * - Ints, floats and bools to string
+     - Floats use the shortest text with a point or exponent such as ``2.0`` and ``1e+21``.
+       Bools cast to ``True`` or ``False`` in Python ``astype``.
+       Bools cast to ``true`` or ``false`` in the engine, C++, C and ``col(x).cast("string")``.
+   * - Ints and floats to bool
+     - Zero is false.
+       NaN and null stay null.
+   * - Strings to numbers
+     - Parse, and unparseable text turns to null.
+   * - Unsupported pairs such as string to bool
+     - Raise ``TypeError`` naming both types (C ABI returns ``NULL``).
+   * - ``col(x).cast(...)``
+     - Targets ``int64``, ``uint64``, ``float64``, ``bool`` and ``string``.
+
+Null and fill rules:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Call
+     - Rule
+   * - ``where(cond, other)``, ``mask(cond, other)``
+     - Take a null ``other`` (``None`` or ``pd.NA``) to set selected rows to null while keeping the column type.
+   * - ``clip``
+     - Takes one bound (``clip(lower=0)`` or ``clip(upper=b)``).
+       Preserves nulls.
+       Raises ``TypeError`` with no bound.
+   * - ``fillna(v)``
+     - Takes a boolean for a bool column and a string for a string column.
+   * - ``dictionary_encode``
+     - Rewrites a column to dictionary encoding.
+       Most other kernels accept it transparently.
 
 Scans and windows
 -------------------
@@ -232,13 +316,14 @@ Scans and windows
 
       .. code-block:: python
 
-         running = dur.cumsum()      # also cummax() cummin() cum_prod()
+         running = dur.cumsum()      # also cummax() cummin() cum_prod() cum_count()
          delta = dur.diff()
          pct = dur.pct_change()
          lagged = dur.shift(1)       # negative n leads instead
-         smoothed = dur.rolling(window=5, op="mean")   # sum|mean|min|max
+         smoothed = dur.rolling(window=5, op="mean")   # sum|mean|min|max; also expanding()
          med = dur.rolling_median(5)
-         ranked = dur.rank(method="average", descending=False)
+         ema = dur.ewm(span=5).mean()  # alpha|span|com|halflife; sum|mean|min|max|var|std|median|quantile
+         ranked = dur.rank(method="average", descending=False, pct=False)
 
    .. tab-item:: C++
 
@@ -251,14 +336,22 @@ Scans and windows
          Series smoothed = dur.rolling(RollingOp::Mean, 5);  // Sum/Min/Max too
          Series var = dur.rolling_var(5);           // rolling_std / rolling_median /
                                                      // rolling_quantile(w, q) also exist
-         Series ranked = dur.rank(RankMethod::Average);  // descending flag too
+         Series ranked = dur.rank(RankMethod::Average);  // descending and pct flags too
          Series ewm = dur.ewm_mean(0.3);            // ewm_std(alpha) too
 
-``rolling(window, op)`` (Python) / ``rolling(op, window)`` (C++), and
-``rolling_var`` / ``rolling_std`` / ``rolling_median`` / ``rolling_quantile``
-leave the first ``window - 1`` rows null. ``rank`` (``RankMethod`` tie-break)
-and the plain sum/mean/min/max ``rolling`` window are available from both
-Python and C++.
+In Python and C++, ``rolling`` leaves the first ``window - 1`` rows null.
+This includes ``rolling_var``, ``rolling_std``, ``rolling_median`` and ``rolling_quantile``.
+
+``rank`` takes a ``RankMethod`` tie-break in C++ and ``pct=True`` in Python.
+``pct=True`` returns a percentile rank in ``(0, 1]``.
+It divides by the non-null count (or distinct non-null count for ``method="dense"``).
+Null values and float ``NaN`` receive a null rank and are excluded from the count.
+
+In the C ABI, ``dftu_series_rank`` takes ``flags``.
+Combine these values:
+
+- ``DFTU_RANK_FLAG_DESCENDING`` = 1
+- ``DFTU_RANK_FLAG_PCT`` = 2
 
 Binning and search
 --------------------
@@ -286,13 +379,25 @@ Binning and search
          Series quartile = dur.qcut(4);
          Series idx = dur.search_sorted(values);
 
-``cut`` and ``search_sorted`` both assume the input (``breaks`` for ``cut``,
-``dur`` itself for ``search_sorted``) is ascending; a null row in ``cut``
-yields a null bin. By default the intervals are ``[a, b)`` and a value below
-the first break gets bin 0. ``right=True`` (``DFTU_CUT_RIGHT``) closes each
-interval on the right, ``(a, b]``. ``outer=False`` (``DFTU_CUT_INNER``) gives a
-null for a value outside the interior intervals and numbers them from 0; with
-both, ``cut`` equals ``pandas.cut(labels=False)``.
+``cut`` and ``search_sorted`` both assume the input is ascending.
+The input is ``breaks`` for ``cut`` and ``dur`` itself for ``search_sorted``.
+A null row in ``cut`` yields a null bin.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Option
+     - Effect
+   * - Default
+     - The intervals are ``[a, b)``.
+       A value below the first break gets bin 0.
+   * - ``right=True`` (``DFTU_CUT_RIGHT``)
+     - Closes each interval on the right, ``(a, b]``.
+   * - ``outer=False`` (``DFTU_CUT_INNER``)
+     - Gives a null for a value outside the interior intervals and numbers them from 0.
+   * - Both set
+     - ``cut`` equals ``pandas.cut(labels=False)``.
 
 Select and test rows
 -----------------------
@@ -305,11 +410,11 @@ Select and test rows
 
          asc = dur.sort()
          order = dur.argsort()         # Int64 row order; df.take(order) reorders a frame
-         worst = dur.top_k(10)         # also bottom_k(k)
+         worst = dur.top_k(10)         # also bottom_k(k), reverse()
          first10 = dur.head(10)
-         mask = dur.is_in(other)
+         mask = dur.is_in(other)       # also isna(), notna(), is_nan(), is_finite(), is_infinite()
          nonnull = dur.drop_nulls()
-         sorted_ok = dur.is_sorted()
+         sorted_ok = dur.is_sorted()   # also compare(other)
          seen = dur.value_counts()     # a Series of counts labelled by the values
          dup_mask = dur.is_duplicated()  # also is_unique(); per-value, not per-row
                                           # (see DataFrame.is_duplicated for whole-row)
@@ -327,9 +432,9 @@ Select and test rows
          bool sorted_ok = dur.is_sorted();
          Series dup_mask = dur.is_duplicated();  // also is_unique()
 
-Note the Python/C++ asymmetry: the Python ``DataFrame`` op for the same idea is
-spelled ``topk``, but ``Series`` uses ``top_k`` in both languages - check each
-surface's own method table before relying on the name.
+Note the Python/C++ asymmetry: the Python ``DataFrame`` op is spelled
+``topk``, while ``Series`` uses ``top_k`` in both languages.
+Check each surface's method table before relying on the name.
 
 Strings
 --------
@@ -364,58 +469,112 @@ Strings
          Series short_s = names.str_slice(0, 8);
          Series parts = names.str_split(",");
 
-Also on both sides: ``str_ends_with``, ``str_find``, ``str_len_bytes``,
-``str_len_chars``, ``str_replace`` / ``str_replace_all``, ``str_regex_replace(pattern, to)``, ``str_lstrip`` /
-``str_rstrip``, ``str_pad_start`` / ``str_pad_end``, ``str_zfill``.
-``str_like`` follows SQL LIKE rules (``%`` any run, newlines included, ``_``
-one UTF-8 character, ``\`` escapes a literal ``%``/``_``/``\``);
-``str_matches`` takes a duql regex matched against the whole string, and
-``str_search`` the same regex anywhere in it. ``str_regex_replace`` replaces
-every match of a regex; ``to`` takes ``$n``, ``${n}``, ``${name}`` and ``$$``,
-and an invalid pattern or replacement raises ``ValueError`` in Python. The
-pandas ``.str.replace`` stays literal. In C it is ``dftu_series_str_regex_replace``,
-and ``DFTU_STR_FN_REGEX_REPLACE`` for ``dftu_expr_str_fn``. See :doc:`/reference/duql` for
-the regex dialect and the match limit.
+Also on both sides: ``str_ends_with``, ``str_find``, ``str_rfind``,
+``str_len_bytes``, ``str_len_chars``, ``str_replace``, ``str_replace_all``,
+``str_regex_replace(pattern, to)``, ``str_lstrip``, ``str_rstrip``,
+``str_pad_start``, ``str_pad_end``, ``str_slice_replace``, and ``str_zfill``.
+In Python, ``.str``, ``.dt``, and ``.list`` accessors also expose
+``tz_localize``, ``tz_convert``, and list ``len``, ``get``, and ``join``.
 
-``dt_format(fmt, unit)`` formats a time column as text; ``unit`` is the
-unit of the stored integers, coded as in ``dt_part`` (0 seconds, 1
-milliseconds, 2 microseconds, 3 nanoseconds); a timestamp column uses its own
-unit. In Python
-it is the pandas ``.dt.strftime(fmt)``. The directives are ``%Y %y %m %d %H
-%I %M %S %f %j %a %A %b %B %p %F %T %s %z %Z`` and ``%%``; ``%f`` is six digit
-microseconds and names are English. A timestamp column with a zone prints its
-wall time in that zone, ``%z`` as the offset (``+0530``) and ``%Z`` as the
-abbreviation (``IST``); every other column prints UTC, ``%z`` as ``+0000`` and
-``%Z`` as ``UTC``. An unknown directive or a trailing ``%`` raises
-``ValueError``, and a zone that is not in the time zone database raises
-``KeyError``. The duql ``date_part`` and ``format_time`` read integers as UTC and
-refuse a timestamp column in a zone. In C it is ``dftu_series_dt_format``, and ``dftu_expr_date_part``
-and ``dftu_expr_format_time`` build the expressions that duql ``date_part``
-and ``format_time`` use.
+String match ops:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Call
+     - Rule
+   * - ``str_like``
+     - Follows SQL LIKE rules.
+       ``%`` matches any run including newlines.
+       ``_`` matches one UTF-8 character.
+       ``\`` escapes literals.
+   * - ``str_matches``
+     - Matches a duql regex against the whole string.
+   * - ``str_search``
+     - Matches anywhere in the string.
+   * - ``str_regex_replace``
+     - Replaces every match with ``to``, which supports ``$n``, ``${n}``, ``${name}`` and ``$$``.
+       An invalid pattern or replacement raises ``ValueError`` in Python.
+       In C it is ``dftu_series_str_regex_replace``, and ``DFTU_STR_FN_REGEX_REPLACE`` for ``dftu_expr_str_fn``.
+   * - pandas ``.str.replace``
+     - Stays literal.
+
+See :doc:`/reference/duql` for the regex dialect and match limit.
+
+``Expr.starts_with``, ``ends_with``, ``contains``, and ``replace_all`` also
+take an ``Expr`` argument such as ``col("fname").starts_with(col("prefix"))``
+to compare row by row.
+``replace`` and eager ``Series.str`` methods take literal arguments only.
+The C++ builders are ``expr_str_pred_col``, ``expr_str_replace_col``,
+``expr_str_substr_col``, ``expr_round_col``, and ``expr_str_extract_col``.
+The C ABI provides ``dftu_expr_str_pred_col``, ``dftu_expr_str_replace_col``,
+``dftu_expr_str_substr_col``, and ``dftu_expr_round_col``.
+
+String kernels scan the data buffer with Highway SIMD.
+Set ``DFTRACER_UTILS_STRING_SCALAR`` to run the byte-at-a-time reference for
+tests and benchmarks (``benchmarks/string_methods_bench.py``).
+Character-class predicates switch strategy at a mean length of 24 bytes:
+longer strings scan vector by vector and stop at the first bad vector, while
+shorter strings build a buffer bit mask.
+Set ``DFTRACER_UTILS_STRING_PREDICATE`` to ``bits`` or ``rows`` to force one.
+
+``dt_format(fmt, unit)`` formats a time column as text.
+It takes ``unit`` as in ``dt_part`` (0 seconds, 1 milliseconds, 2 microseconds, 3 nanoseconds) or uses a timestamp column's own unit.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Case
+     - Result
+   * - Python
+     - ``.dt.strftime(fmt)``.
+       Supports directives ``%Y %y %m %d %H %I %M %S %f %j %a %A %b %B %p %F %T %s %z %Z`` and ``%%``.
+       ``%f`` has six digits, and names are English.
+   * - A timestamp with a zone
+     - Prints wall time with the ``%z`` offset and ``%Z`` abbreviation.
+   * - All other columns
+     - Print UTC (``+0000`` and ``UTC``).
+   * - An unknown directive or trailing ``%``
+     - Raises ``ValueError``.
+   * - An unknown zone
+     - Raises ``KeyError``.
+   * - duql ``date_part`` and ``format_time``
+     - Read integers as UTC and refuse zoned timestamps.
+   * - C
+     - ``dftu_series_dt_format``.
+       ``dftu_expr_date_part`` and ``dftu_expr_format_time`` build the duql expressions.
 
 Derived columns via F expressions
 ------------------------------------
 
-Build a column expression from ``F.<name>`` (or ``col("name")``) and evaluate
-it with ``.apply()`` - no wrapper class needed, and the result is a plain
-``Series``:
+Build a column expression from ``F.<name>`` or ``col("name")`` and evaluate
+it with ``.apply()`` or ``df.apply()`` to get a plain ``Series``:
 
 .. code-block:: python
 
    from dftracer.utils import F, col, lit, eval_many
 
    avg = (F.sum_dur / F.count).apply(df)         # Series
-   ms = (F.dur * lit(0.001)).apply(df)            # int * float -> float
-   bucket = F.dur.ilog2().apply(df)               # numeric prim (ilog2, bit_width,
-                                                   # popcount, clz, ctz, mix64)
+   avg = df.apply(F.sum_dur / F.count)           # frame-first spelling, same result
+   ms = (F.dur * lit(0.001)).apply(df)           # int * float -> float
+   bucket = F.dur.ilog2().apply(df)              # numeric prim (ilog2, bit_width,
+                                                 # popcount, clz, ctz, mix64)
 
-Expressions combine with ``+ - * /``, comparisons (``>`` ``>=`` ``<`` ``<=``
-``==`` ``!=``, building a boolean-column predicate), and ``& | ~`` to combine
-predicates. This is the same ``F`` used to build row-filter predicates for
-``TraceViewer.filter()`` (see :doc:`../core/duql`); a numeric comparison
-evaluates here to a mask, while string-match and membership predicates are
-filter-only. Evaluate several expressions in one pass with shared
-sub-expressions computed once:
+Both spellings evaluate the same way.
+``df.apply(expr)`` is :meth:`DataFrame.apply <dftracer.utils.DataFrame.apply>`.
+
+Expressions combine with these:
+
+- ``+ - * /``
+- comparisons (``> >= < <= == !=``)
+- ``& | ~`` to combine predicates
+
+This is the same ``F`` used to build row-filter predicates for ``TraceViewer.filter()`` (see :doc:`../core/duql`).
+A numeric comparison evaluates to a mask, while string-match and membership predicates are filter-only.
+Evaluate several expressions in one pass with shared sub-expressions computed
+once:
 
 .. code-block:: python
 
@@ -424,12 +583,15 @@ sub-expressions computed once:
 ``source`` for ``.apply()`` / ``eval_many`` is a ``DataFrame``, a
 ``{name: Series}`` mapping, or a ``pyarrow.Table`` (imported at the boundary).
 
-The same expression layer is in C++ via ``dftracer::utils::dataframe::field``
-(``<dftracer/utils/dataframe/field.h>``) - the one ``F`` that also builds
-``View::filter`` predicates. ``F("dur")`` is a field leaf; ``+ - * /``, the
-numeric prims (``.ilog2()`` / ``.bit_width()`` / ``.popcount()`` / ``.clz()`` /
-``.ctz()`` / ``.mix64()``), and comparisons build the expression, evaluated on a
-``DataFrame`` with ``.apply(df)``:
+The same expression layer is in C++ via ``dftracer::utils::dataframe::field`` (``<dftracer/utils/dataframe/field.h>``).
+It also builds ``View::filter`` predicates.
+
+``F("dur")`` is a field leaf.
+These build the expression evaluated with ``.apply(df)``:
+
+- ``+ - * /``
+- the numeric prims: ``.ilog2()``, ``.bit_width()``, ``.popcount()``, ``.clz()``, ``.ctz()`` and ``.mix64()``
+- comparisons
 
 .. code-block:: cpp
 
@@ -440,10 +602,14 @@ numeric prims (``.ilog2()`` / ``.bit_width()`` / ``.popcount()`` / ``.clz()`` /
    Series bucket = F("dur").ilog2().apply(df);
    Series mask = (F("dur") > 1000).apply(df);   // a comparison is a mask
 
-For the lower-level index-based API (multiple expressions in one pass with
-shared subexpressions computed once), use ``col(i)`` with ``eval`` / ``eval_many``
-(``<dftracer/utils/dataframe/expr.h>``), or build directly with ``Series``
-arithmetic and kernels (e.g. the prims via ``Series::prim``).
+For the lower-level index-based API, use ``col(i)`` with ``eval`` /
+``eval_many`` in ``<dftracer/utils/dataframe/expr.h>`` to compute shared
+subexpressions once, or call ``Series`` arithmetic and ``Series::prim``
+directly.
+
+To invoke registered built-in or ``@jit.series`` plugin ops by name, use
+``ops.run(name, *columns)`` or ``s.ops.<module>.<name>()``, and inspect
+signatures with ``ops.info(name)``.
 
 Convert out (only at the edge)
 --------------------------------
@@ -458,10 +624,10 @@ Convert out (only at the edge)
 See also
 ---------
 
-- :doc:`dataframe` for the frame-level how-to (project, select rows, reshape,
-  summarize, relational).
-- :doc:`../core/columnar-ops` for the full op catalog in one place.
+- :doc:`dataframe` for the frame-level how-to: project, select rows, reshape,
+  summarize, and join.
+- :doc:`../core/duql` for the expression filter language and regex dialect.
 - :doc:`../../cpp_api/dataframe` for the generated C++ member reference and the
   C ABI.
-- :doc:`../../columnar-engine` for how the engine is built (encodings, SIMD
-  kernels, the Arrow bridge).
+- :doc:`../../concepts/columnar-engine` for how the engine is built: encodings, SIMD
+  kernels, and the Arrow bridge.

@@ -15,18 +15,28 @@ columns.
 Pipeline builder
 ----------------
 
-``duql::Pipe`` and ``duql::Col`` build a whole query that parses to the same
-tree as the equal text; ``Pipe::text()`` prints the canonical text and
-``View::duql(pipe)`` runs it with the parameters bound by ``Pipe::bind``.
-A builder call that gets a value no duql literal can hold, or a call that
-cannot make a valid query, does not throw.
-The ``Col``, ``Pipe`` or ``Source`` it returns keeps the first such error,
+``duql::Pipe`` and ``duql::Col`` build a whole query that parses to the same tree as the equal text.
+
+- ``Pipe::text()`` prints the canonical text.
+- ``View::duql(pipe)`` runs it with the parameters bound by ``Pipe::bind``.
+
+A builder call that gets a value no duql literal can hold, or a call that cannot make a valid query, does not throw.
+The ``Col``, ``Pipe`` or ``Source`` it returns keeps the first such error.
 ``error()`` reads it, and every value built from it keeps it.
-``Pipe::text()`` returns a ``dstd::Expected<dstd::String, DuqlError>`` that
-holds the first error, or the parser's error when the text does not parse.
-``View::duql(pipe)`` throws ``INVALID_ARGUMENT`` for a ``Pipe`` that holds an
-error. The header links nothing, so a plugin can build text with ``raw()``.
-``raw()`` does not check the error, so test ``error()`` before it.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Call
+     - Result
+   * - ``Pipe::text()``
+     - A ``dstd::Expected<dstd::String, DuqlError>`` that holds the first error, or the parser's error when the text does not parse.
+   * - ``View::duql(pipe)``
+     - Throws ``INVALID_ARGUMENT`` for a ``Pipe`` that holds an error.
+   * - ``raw()``
+     - Does not check the error, so test ``error()`` before it.
+       The header links nothing, so a plugin can build text with ``raw()``.
 
 .. code-block:: cpp
 
@@ -49,13 +59,15 @@ starts.
 and ``Pipe::use(name, args)`` calls it as a stage.
 
 ``duql::Source`` builds the duql source of a record schema:
-``rowset(name, pipe)`` adds a row set, ``define(name, params, body)`` a
-macro and ``flag(name, value)`` a flag such as ``args_fallback``.
-``text()`` returns the canonical member text a schema stores (row sets
-first, then macros and flags, each in the order added) as a
-``dstd::Expected<dstd::String, DuqlError>``. It holds the first input error,
-or the parser's error when a member does not parse. A row set whose pipe
-starts with a source (``from ...``) is an input error.
+
+- ``rowset(name, pipe)`` adds a row set.
+- ``define(name, params, body)`` adds a macro.
+- ``flag(name, value)`` adds a flag such as ``args_fallback``.
+
+``text()`` returns the canonical member text a schema stores as a ``dstd::Expected<dstd::String, DuqlError>``.
+The members come in this order: row sets first, then macros and flags, each in the order added.
+It holds the first input error, or the parser's error when a member does not parse.
+A row set whose pipe starts with a source (``from ...``) is an input error.
 
 .. code-block:: cpp
 

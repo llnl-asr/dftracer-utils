@@ -422,7 +422,8 @@ def _inject_copy_page(app, pagename, templatename, context, doctree):
     external host, so it works with a private repo and behind a firewall, and the
     Markdown lives in its own file rather than bloating the HTML. Same rendering
     as llms-full.txt (see copy-page.js)."""
-    if doctree is None or not context.get("body"):
+    # epub also fires html-page-context and warns on every .md in its output.
+    if app.builder.name != "html" or doctree is None or not context.get("body"):
         return
     try:
         import generate_llms

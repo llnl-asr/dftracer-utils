@@ -63,7 +63,7 @@ format_dir() {
 export -f format_dir
 
 # Launch formatting for all directories in parallel
-for dir in src include tests; do
+for dir in src include tests benchmarks examples cmake/tests; do
     format_dir "$dir" "$clang_format_exe" "$NUM_JOBS" &
 done
 

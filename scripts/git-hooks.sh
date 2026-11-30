@@ -100,7 +100,7 @@ run_pre_commit() {
 run_pre_commit_cpp() {
   # Collect staged C/C++ source files (Added, Copied, Modified, Renamed)
   local staged_files
-  staged_files="$(git -C "$REPO_ROOT" diff --cached --name-only --diff-filter=ACMR -- src include tests |
+  staged_files="$(git -C "$REPO_ROOT" diff --cached --name-only --diff-filter=ACMR -- src include tests benchmarks examples cmake/tests |
     grep -E '\.(c|cpp|h|hpp)$' | grep -v '^include/dftracer/utils/dstd/vendor/' || true)"
 
   if [ -z "$staged_files" ]; then

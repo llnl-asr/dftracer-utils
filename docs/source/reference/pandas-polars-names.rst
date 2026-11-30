@@ -177,7 +177,9 @@ Each row gives a canonical name and the other names that reach it.
    * - ``gather``
      - ``take`` (own)
    * - ``top_k``
-     - ``nlargest`` (own), ``nsmallest`` (own)
+     - ``nlargest`` (own)
+   * - ``bottom_k``
+     - ``nsmallest`` (own)
    * - ``div``
      - ``divide``, ``truediv``
    * - ``mul``

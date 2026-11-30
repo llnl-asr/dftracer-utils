@@ -51,6 +51,22 @@ def test_every_alias_resolves_to_its_target(row):
         assert getattr(cls, row.alias) is getattr(cls, row.target)
 
 
+PICKS = [
+    r for r in ROWS if r.alias in ("nlargest", "nsmallest") and r.cls in ("Series", "DataFrame")
+]
+
+
+@pytest.mark.parametrize("row", PICKS, ids=[f"{r.cls}.{r.alias}" for r in PICKS])
+def test_a_row_picking_adapter_gives_what_its_target_gives(row):
+    if row.cls == "Series":
+        s = dft.Series([3.0, 1.0, None, 5.0, 2.0])
+        assert getattr(s, row.alias)(2).to_list() == getattr(s, row.target)(2).to_list()
+    else:
+        f = dft.DataFrame({"a": [3, 1, None, 5, 2], "b": [10, 20, 30, 40, 50]})
+        got, want = getattr(f, row.alias)(2, "a"), getattr(f, row.target)(2, by="a")
+        assert got.to_dict() == want.to_dict()
+
+
 def test_the_canonical_names_follow_polars():
     for cls_name, canonical in {
         "Series": {

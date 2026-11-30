@@ -104,7 +104,7 @@ _DATAFRAME = {
     "drop_duplicates": "unique",
     "take": "gather",
     "nlargest": "top_k",
-    "nsmallest": "top_k",
+    "nsmallest": "bottom_k",
     "divide": "div",
     "truediv": "div",
     "multiply": "mul",

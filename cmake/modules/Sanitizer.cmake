@@ -81,6 +81,12 @@ function(configure_sanitizers)
     list(APPEND SANITIZER_FLAGS "-fsanitize=undefined"
          "-fno-omit-frame-pointer")
     list(APPEND SANITIZER_LINK_FLAGS "-fsanitize=undefined")
+    # GCC cannot constant-evaluate a null check, so the compile-time format
+    # checks of dstd::fmt fail to build with these three on.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      list(APPEND SANITIZER_FLAGS
+           "-fno-sanitize=null,nonnull-attribute,returns-nonnull-attribute")
+    endif()
 
     # Set runtime options
     if(NOT DEFINED ENV{UBSAN_OPTIONS})

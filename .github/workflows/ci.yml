@@ -241,6 +241,15 @@ jobs:
     uses: ./.github/workflows/valgrind.yml
     secrets: inherit
 
+  ubsan:
+    needs: [changes, deps-ubuntu-24-04, web]
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true'
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/ubsan.yml
+    secrets: inherit
+
   coverage-finish:
     needs: [test-ubuntu-22-04, test-ubuntu-22-04-arm, test-ubuntu-24-04, test-macos]
     if: always()

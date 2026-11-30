@@ -1,0 +1,91 @@
+name: UBSan
+
+on:
+  workflow_call:
+
+jobs:
+  # The dataframe kernels and the coroutine runtime under the undefined
+  # behaviour sanitizer, which stops at the first finding: a signed overflow,
+  # a bad shift or cast, or a misaligned object.
+  ubsan:
+    permissions:
+      contents: read
+      actions: write
+    name: UBSan (dataframe and coro tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: 3.5
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+      DFTRACER_UTILS_DEPS_PREFIX: ${{ github.workspace }}/.deps
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_IDLE_TIMEOUT: "0"
+      SCCACHE_S3_USE_SSL: "true"
+      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
+      CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpmsource
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Fetch the web UI that the CI web job built
+        uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      # The server checks the remote cache when it starts and the client waits
+      # 10 s for it, so a slow first answer fails the build. Start it here and
+      # retry; a server that is already up answers --show-stats.
+      - name: Start sccache
+        run: |
+          for attempt in 1 2 3; do
+            if sccache --start-server || sccache --show-stats >/dev/null; then
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "sccache did not start; the build starts it again"
+
+      - name: Restore dependency installs
+        run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
+
+      - name: Cache CPM dependency sources
+        uses: actions/cache@v5
+        with:
+          path: ${{ github.workspace }}/.cpmsource
+          key: cpmsource-lite-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
+          restore-keys: |
+            cpmsource-lite-v1-
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build zlib1g-dev libsqlite3-dev pkg-config
+
+      - name: Build the dataframe and coro tests
+        run: |
+          cmake --preset ubsan \
+            -DCMAKE_C_FLAGS=-fno-sanitize-recover=all \
+            -DCMAKE_CXX_FLAGS=-fno-sanitize-recover=all
+          targets=$(ninja -C build/build-ubsan -t targets all \
+            | grep -oE '^tests/(dataframe|coro)/test_[a-z0-9_]+:' | tr -d ':' | sort -u)
+          ninja -C build/build-ubsan $targets
+
+      - name: Run the tests
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          MEMORY_EXIT_CHECK: "1"
+        # The peak-memory bounds hold for an optimized build, not this one.
+        run: |
+          ctest --test-dir build/build-ubsan -R '^(dataframe|coro)/' \
+            -E test_op_peak_memory -j 4 --output-on-failure --timeout 900
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats || true

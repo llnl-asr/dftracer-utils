@@ -8,10 +8,15 @@ build:
   os: ubuntu-22.04
   tools:
     python: "3.12"
-  apt_packages:
-    - doxygen
   jobs:
+    # Ubuntu's doxygen 1.9.1 misreads C++20 requires-clauses and loop bodies,
+    # and Breathe then fails the build on the declarations it writes.
+    # The release binary goes into the virtualenv, so conf.py runs it too.
     pre_build:
+      - curl -sSfL -o /tmp/doxygen.tar.gz https://github.com/doxygen/doxygen/releases/download/Release_1_18_0/doxygen-1.18.0.linux.bin.tar.gz
+      - echo "14fa81bdc34171edb5f1f02b1d60e74802f0439b77fa44e592565d517d72df90  /tmp/doxygen.tar.gz" | sha256sum -c -
+      - tar xzf /tmp/doxygen.tar.gz -C /tmp
+      - cp /tmp/doxygen-1.18.0/bin/doxygen "$READTHEDOCS_VIRTUALENV_PATH/bin/"
       - cd docs && doxygen Doxyfile
 
 # Build documentation in the "docs/" directory with Sphinx

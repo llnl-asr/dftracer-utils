@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
-from typing import Generic, Sequence, TypeVar
+from typing import Generic, Mapping, Sequence, TypeVar
+
+from ._enums import DIFF_TAKES, DURATION_ONLY, DType, refuse_scan
 
 R = TypeVar("R")
 
@@ -36,7 +38,25 @@ class GroupTransforms(Generic[R]):
     def reduce(self, agg: str) -> R:
         raise NotImplementedError
 
+    def _value_dtypes(self) -> Mapping[str, DType]:
+        """The type of each non-key column (UNKNOWN where a plan has none)."""
+        raise NotImplementedError
+
+    def _refuse_temporal(self, op: str, takes: frozenset[DType] = frozenset()) -> None:
+        for dtype in self._value_dtypes().values():
+            refuse_scan(dtype, op, takes)
+
+    def _refuse_bool(self, op: str) -> None:
+        """Raise ``TypeError`` for a Bool column, as pandas raises for a
+        nullable boolean one."""
+        if DType.BOOL in self._value_dtypes().values():
+            raise TypeError(f"{op} takes no bool column")
+
     def cumsum(self) -> R:
+        """Each numeric, Bool or Duration column's running sum within its group;
+        a Bool column counts its trues as Int64. A date, time or timestamp
+        column raises ``TypeError``, as pandas raises."""
+        self._refuse_temporal("cumsum", DURATION_ONLY)
         return self._transform("cumsum")
 
     def cummax(self) -> R:
@@ -46,7 +66,11 @@ class GroupTransforms(Generic[R]):
         return self._transform("cummin")
 
     def cumprod(self) -> R:
-        """Each numeric column's running product within its group; an integer column keeps its type (Int64 or UInt64) and the product wraps on overflow."""
+        """Each numeric or Bool column's running product within its group; an
+        integer column keeps its type (Int64 or UInt64), a Bool column gives
+        Int64 and the product wraps on overflow. A temporal column raises
+        ``TypeError``, as pandas raises."""
+        self._refuse_temporal("cumprod")
         return self._transform("cumprod")
 
     def cumcount(self) -> R:
@@ -59,13 +83,22 @@ class GroupTransforms(Generic[R]):
         return self._transform("shift", periods)
 
     def diff(self) -> R:
+        """Each value minus the one before it within its group; a Timestamp or
+        Duration column gives a Duration of its unit. A date, time or Bool
+        column raises ``TypeError``."""
+        self._refuse_temporal("diff", DIFF_TAKES)
+        self._refuse_bool("diff")
         return self._transform("diff")
 
     def pct_change(self) -> R:
+        """``c / o - 1`` within each group. A date, time, timestamp or Bool
+        column raises ``TypeError``, as pandas raises."""
+        self._refuse_temporal("pct_change", DURATION_ONLY)
+        self._refuse_bool("pct_change")
         return self._transform("pct_change")
 
     def rank(self, method: str = "average", ascending: bool = True) -> R:
-        """Each numeric column's rank within its group by value: ``method`` is
+        """Each numeric, Bool or temporal column's rank within its group by value: ``method`` is
         ``average`` (the pandas default), ``min``, ``max``, ``dense`` or ``first``; a
         null value has a null rank."""
         return self._transform("rank", 0, method, ascending)

@@ -9,6 +9,7 @@ from typing import (
     TYPE_CHECKING,
     Callable,
     List,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -84,6 +85,9 @@ class GroupBy(GroupTransforms[DataFrame]):
     @property
     def keys(self) -> list[str]:
         return list(self._keys)
+
+    def _value_dtypes(self) -> Mapping[str, DType]:
+        return {n: d for n, d in self._batch.schema.items() if n not in self._keys}
 
     @overload
     def __getitem__(self, columns: str) -> SeriesGroupBy: ...

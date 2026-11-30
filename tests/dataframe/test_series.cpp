@@ -3195,6 +3195,48 @@ TEST_SUITE("vec") {
             CHECK_FALSE(dftu_series_pct_change(ts.handle()));
         }
 
+        // A Timestamp or Duration diff is a Duration of its unit; a Duration
+        // cumsum stays a Duration; the extremes keep any temporal type; a
+        // Timestamp has no running sum and no temporal type a running product.
+        for (const std::uint8_t* valid :
+             {static_cast<const std::uint8_t*>(nullptr), &no_last}) {
+            for (const TypeId tt : {TypeId::Timestamp, TypeId::Duration}) {
+                Series in = Series::flat(TypeId::Int64, t.data(), 5, valid);
+                in.handle()->type = tt;
+                in.handle()->set_time_unit(TimeUnit::Nano);
+                if (tt == TypeId::Timestamp) in.handle()->set_timezone("UTC");
+                Series delta = dataframe::diff(in);
+                REQUIRE(delta.type() == TypeId::Duration);
+                CHECK(delta.handle()->time_unit() == TimeUnit::Nano);
+                CHECK(delta.is_null(0));
+                CHECK(delta.data<std::int64_t>()[1] == 1000);
+                CHECK(delta.data<std::int64_t>()[2] == -4000);
+                CHECK(delta.is_null(4) == (valid != nullptr));
+                Series hi = dataframe::cummax(in);
+                REQUIRE(hi.type() == tt);
+                CHECK(hi.handle()->time_unit() == TimeUnit::Nano);
+                CHECK(hi.handle()->timezone() == in.handle()->timezone());
+                CHECK(hi.data<std::int64_t>()[3] == 4000);
+                CHECK_FALSE(dftu_series_cum_prod(in.handle()));
+                if (tt == TypeId::Timestamp) {
+                    CHECK_FALSE(dftu_series_cumsum(in.handle()));
+                    continue;
+                }
+                Series sum = dataframe::cumsum(in);
+                REQUIRE(sum.type() == TypeId::Duration);
+                CHECK(sum.handle()->time_unit() == TimeUnit::Nano);
+                CHECK(sum.data<std::int64_t>()[3] == 7005);
+                CHECK(sum.is_null(4) == (valid != nullptr));
+            }
+        }
+        {
+            dstd::Vector<std::int32_t> days{3, 1, 5};
+            Series date = Series::flat(TypeId::Date32, days.data(), 3);
+            Series lo = dataframe::cummin(date);
+            REQUIRE(lo.type() == TypeId::Date32);
+            CHECK(lo.data<std::int32_t>()[2] == 1);
+        }
+
         dstd::Vector<std::int64_t> p{1, 2, 3, 4};
         Series cp = Series::flat_i64(p.data(), 4);
         Series cprod = dataframe::cum_prod(cp);

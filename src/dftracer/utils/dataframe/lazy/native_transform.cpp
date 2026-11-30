@@ -54,8 +54,8 @@ static_assert(sizeof(TransformCell::Step) <= 16,
 // group keeps its state (an accumulator, the previous row, a ring of the last
 // `n` rows) across morsels. The results are those of the window plan the
 // transform otherwise composes, including its null handling (a null input
-// gives a null output for the running ops, the running ops skip nulls) and its
-// `x + (c - c)` that turns an infinite or NaN input into NaN.
+// gives a null output for the running ops, which skip nulls and NaNs as pandas
+// does: a NaN input gives NaN and an infinite one keeps its running value).
 class GroupTransformCore {
    public:
     GroupTransformCore(GroupwiseOp kind, std::int64_t shift,
@@ -173,8 +173,8 @@ class GroupTransformCore {
 
     // One row of one column; returns the class of the value it produced. The
     // kernels are the shared steps; what stays here is the window plan's
-    // post-step: a null input gives a null output for the running ops, and
-    // `+ (x - x)` turns an infinite or NaN float into NaN.
+    // post-step: a null input gives a null output for the running ops and a
+    // NaN input a NaN one.
     NumClass step(TransformCell& st, std::size_t g, std::size_t c, NumClass cls,
                   std::uint64_t b, bool ok, std::uint64_t& out,
                   std::uint8_t& out_ok, WindowOverflow& overflow) {
@@ -196,9 +196,11 @@ class GroupTransformCore {
                     if (s.sum_u.overflowed)
                         overflow.set("RUNNING_SUM", "uint64");
                     out = s.sum_u.acc;
+                } else if (std::isnan(x)) {
+                    out = b;
                 } else {
                     s.sum_f.add(x);
-                    out = dstd::double_bits(s.sum_f.acc + (x - x));
+                    out = dstd::double_bits(s.sum_f.acc);
                 }
                 return cls;
             }
@@ -213,9 +215,11 @@ class GroupTransformCore {
                 } else if (cls == NumClass::Unsigned) {
                     s.prod_u.mul(b);
                     out = s.prod_u.acc;
+                } else if (std::isnan(x)) {
+                    out = b;
                 } else {
                     s.prod.mul(x);
-                    out = dstd::double_bits(s.prod.acc + (x - x));
+                    out = dstd::double_bits(s.prod.acc);
                 }
                 return cls;
             }
@@ -232,9 +236,11 @@ class GroupTransformCore {
                 } else if (cls == NumClass::Unsigned) {
                     s.ext.offer_u(b, smallest);
                     out = s.ext.value.u;
+                } else if (std::isnan(x)) {
+                    out = b;
                 } else {
                     s.ext.offer_f(x, smallest);
-                    out = dstd::double_bits(s.ext.value.d + (x - x));
+                    out = dstd::double_bits(s.ext.value.d);
                 }
                 return cls;
             }

@@ -1004,6 +1004,10 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
                 rows = rows.filter(Col(k).is_not_null())
         self._plan = rows
 
+    def _value_dtypes(self) -> Mapping[str, DType]:
+        schema = self._source.collect_schema()
+        return {n: d for n, d in schema.items() if n not in self._keys}
+
     def _grouped(self, native: LazyFrame) -> LazyFrame:
         out = self._source._new(native)
         return _drop_null_key_groups(out, self._keys) if self._dropna else out

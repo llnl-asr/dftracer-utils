@@ -1010,36 +1010,63 @@ dftu_series* dftu_series_fillna(const dftu_series* a, dftu_scalar fill) {
     return out;
 }
 
-// The running scans skip a null and keep the row null (pandas / polars): the
-// input's validity is the output's. A dense column takes the SIMD scan and a
-// column with nulls the scalar one, which stamps the same validity bits.
-#define DFTRACER_UTILS_CUM_SCAN_ENTRY(entry, kernel, one)               \
-    dftu_series* entry(const dftu_series* a) {                          \
-        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                    \
-                                                                        \
-        using namespace dftracer::utils::dataframe;                     \
-        if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||    \
-            a->type == TypeId::Bool)                                    \
-            return nullptr;                                             \
-        dftu_series* out = alloc_like(a, true);                         \
-        if (!a->validity.block()) {                                     \
-            HWY_DYNAMIC_DISPATCH(kernel)                                \
-            (static_cast<std::int32_t>(a->type), a->data.data(),        \
-             writable(out->data), static_cast<std::size_t>(a->length)); \
-        } else {                                                        \
-            DFTRACER_UTILS_NUMERIC_DISPATCH(a->type, one, *a,           \
-                                            writable(out->data))        \
-        }                                                               \
-        return out;                                                     \
+namespace {
+
+// Copies the unit and the zone of a temporal input onto its scan's output,
+// which alloc_like types by id alone.
+void keep_time_params(dftu_series* out, const dftu_series* a) {
+    out->set_time_unit(a->time_unit());
+    out->set_timezone(a->timezone());
+}
+
+using dftracer::utils::dataframe::TypeId;
+
+bool cumsum_temporal(TypeId t) { return t == TypeId::Duration; }
+bool extreme_temporal(TypeId t) {
+    return dftracer::utils::dataframe::is_temporal_type(t);
+}
+bool no_temporal(TypeId) { return false; }
+
+}  // namespace
+
+// The running scans skip a null and keep the row null (pandas / polars). A
+// dense column takes the SIMD scan and a column with nulls the scalar one. A
+// temporal type that `temporal` takes scans as its physical integer and keeps
+// its type.
+#define DFTRACER_UTILS_CUM_SCAN_ENTRY(entry, kernel, one, temporal)        \
+    dftu_series* entry(const dftu_series* a) {                             \
+        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                       \
+                                                                           \
+        using namespace dftracer::utils::dataframe;                        \
+        const bool ticks = temporal(a->type);                              \
+        if (a->encoding != Encoding::Flat ||                               \
+            (!ticks && (!is_numeric(a->type) || a->type == TypeId::Bool))) \
+            return nullptr;                                                \
+        const TypeId phys = physical_type(a->type);                        \
+        dftu_series* out = alloc_like(a, true);                            \
+        if (ticks) keep_time_params(out, a);                               \
+        if (!a->validity.block()) {                                        \
+            HWY_DYNAMIC_DISPATCH(kernel)                                   \
+            (static_cast<std::int32_t>(phys), a->data.data(),              \
+             writable(out->data), static_cast<std::size_t>(a->length));    \
+        } else {                                                           \
+            DFTRACER_UTILS_NUMERIC_DISPATCH(phys, one, *a,                 \
+                                            writable(out->data))           \
+        }                                                                  \
+        return out;                                                        \
     }
 
-DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cumsum, CumSumKernel, cumsum_one)
+DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cumsum, CumSumKernel, cumsum_one,
+                              cumsum_temporal)
 
-DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cummax, CumMaxKernel, cummax_one)
+DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cummax, CumMaxKernel, cummax_one,
+                              extreme_temporal)
 
-DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cummin, CumMinKernel, cummin_one)
+DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cummin, CumMinKernel, cummin_one,
+                              extreme_temporal)
 
-DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cum_prod, CumProdKernel, cumprod_one)
+DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cum_prod, CumProdKernel, cumprod_one,
+                              no_temporal)
 #undef DFTRACER_UTILS_CUM_SCAN_ENTRY
 
 constexpr std::int64_t CUM_ONE_SCAN_GRAIN = 1 << 20;
@@ -1077,22 +1104,31 @@ dftu_series* dftu_series_diff(const dftu_series* a) {
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_diff(flat_a));
 
     using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
-        a->type == TypeId::Bool)
+    // A Timestamp or a Duration differs by a Duration of its unit, as pandas
+    // gives; the ticks subtract as their physical Int64.
+    const bool ticks =
+        a->type == TypeId::Timestamp || a->type == TypeId::Duration;
+    if (a->encoding != Encoding::Flat ||
+        (!ticks && (!is_numeric(a->type) || a->type == TypeId::Bool)))
         return nullptr;
+    const TypeId phys = physical_type(a->type);
     dftu_series* out = alloc_like(a, false);
+    if (ticks) {
+        out->type = TypeId::Duration;
+        out->set_time_unit(a->time_unit());
+    }
     auto vbuf = new_bitmap(a->length);
     if (!a->validity.block()) {
         // Dense column: fill validity in bulk and let the branch-free data-only
         // diff auto-vectorize. null_count is exactly 1 (row 0).
         fill_valid_except_first(writable(vbuf), a->length);
-        DFTRACER_UTILS_NUMERIC_DISPATCH(a->type, diff_data_one, *a,
+        DFTRACER_UTILS_NUMERIC_DISPATCH(phys, diff_data_one, *a,
                                         writable(out->data))
         out->validity = std::move(vbuf);
         out->null_count = a->length > 0 ? 1 : 0;
     } else {
-        DFTRACER_UTILS_NUMERIC_DISPATCH(a->type, diff_one, *a,
-                                        writable(out->data), writable(vbuf))
+        DFTRACER_UTILS_NUMERIC_DISPATCH(phys, diff_one, *a, writable(out->data),
+                                        writable(vbuf))
         attach_bitmap(out, std::move(vbuf));
     }
     return out;

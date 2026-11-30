@@ -216,16 +216,20 @@ TEST_SUITE("expr infer_type") {
                            {t(TypeId::Decimal128)});
         check_matches_eval(col(0) * col(1),
                            {t(TypeId::Decimal256), t(TypeId::Decimal256)});
-        check_matches_eval(col(0) + col(1),
-                           {t(TypeId::Int8), t(TypeId::Int16)});
-        check_matches_eval(col(0) + col(1),
-                           {t(TypeId::Int8), t(TypeId::Float32)});
-        check_matches_eval(col(0) + col(1),
-                           {t(TypeId::Uint64), t(TypeId::Int64)});
-        check_matches_eval(col(0) / col(1),
-                           {t(TypeId::Float32), t(TypeId::Int8)});
-        check_matches_eval(col(0) / col(1), {t(TypeId::Int8), t(TypeId::Int8)});
-        check_matches_eval(col(0) + col(1), {t(TypeId::Bool), t(TypeId::Bool)});
+        struct Pair {
+            bool div;
+            TypeId a;
+            TypeId b;
+        };
+        const Pair pairs[] = {{false, TypeId::Int8, TypeId::Int16},
+                              {false, TypeId::Int8, TypeId::Float32},
+                              {false, TypeId::Uint64, TypeId::Int64},
+                              {true, TypeId::Float32, TypeId::Int8},
+                              {true, TypeId::Int8, TypeId::Int8},
+                              {false, TypeId::Bool, TypeId::Bool}};
+        for (const Pair& p : pairs)
+            check_matches_eval(p.div ? col(0) / col(1) : col(0) + col(1),
+                               {t(p.a), t(p.b)});
         check_matches_eval(col(0) + lit(0.5), {t(TypeId::Int8)});
         CHECK(dftu_utils_test::infer_type_ok(
                   col(0) + col(1), dftu_utils_test::span_of<DataType>(

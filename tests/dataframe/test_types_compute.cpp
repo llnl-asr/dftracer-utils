@@ -282,15 +282,21 @@ TEST_SUITE("dataframe_types_compute") {
             Series y = column<std::int64_t>(TypeId::Int64, {3, 4}).cast(b);
             return x.add(y).type();
         };
-        CHECK(type_of(TypeId::Int8, TypeId::Uint8) == TypeId::Int16);
-        CHECK(type_of(TypeId::Int32, TypeId::Uint32) == TypeId::Int64);
-        CHECK(type_of(TypeId::Int64, TypeId::Uint64) == TypeId::Float64);
-        CHECK(type_of(TypeId::Float32, TypeId::Int16) == TypeId::Float32);
-        CHECK(type_of(TypeId::Float32, TypeId::Int32) == TypeId::Float64);
-        CHECK(type_of(TypeId::Float16, TypeId::Int8) == TypeId::Float16);
-        CHECK(type_of(TypeId::Float16, TypeId::Uint16) == TypeId::Float32);
-        CHECK(type_of(TypeId::Bool, TypeId::Int8) == TypeId::Int8);
-        CHECK(type_of(TypeId::Bool, TypeId::Bool) == TypeId::Bool);
+        using T = TypeId;
+        const T rows[][3] = {{T::Int8, T::Uint8, T::Int16},
+                             {T::Int32, T::Uint32, T::Int64},
+                             {T::Int64, T::Uint64, T::Float64},
+                             {T::Float32, T::Int16, T::Float32},
+                             {T::Float32, T::Int32, T::Float64},
+                             {T::Float16, T::Int8, T::Float16},
+                             {T::Float16, T::Uint16, T::Float32},
+                             {T::Bool, T::Int8, T::Int8},
+                             {T::Bool, T::Bool, T::Bool}};
+        for (const auto& r : rows) {
+            INFO("a=" << static_cast<int>(r[0])
+                      << " b=" << static_cast<int>(r[1]));
+            CHECK(type_of(r[0], r[1]) == r[2]);
+        }
     }
 
     TEST_CASE("integer division of the minimum by -1 wraps as numpy") {

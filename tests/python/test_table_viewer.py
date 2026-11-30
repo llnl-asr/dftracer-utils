@@ -436,19 +436,24 @@ def test_a_filtered_read_streams_in_bounded_memory(tmp_path):
         from dftracer.utils import col
         from dftracer.utils.trace import TraceViewer
         mode, path = sys.argv[1:3]
+
+        # On Linux ru_maxrss also holds the peak of the process that spawned
+        # this one, so read this image's own high-water mark.
+        def peak():
+            if sys.platform == "darwin":
+                return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            with open("/proc/self/status") as status:
+                return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
+
         tv = TraceViewer(path)
+        # Count only the read's growth, since a coverage build adds a fixed
+        # amount to both peaks and pushes their ratio toward 1.
+        base = peak()
         if mode == "filter":
             out = tv.filter(col("i") == 777).collect()
         else:
             out = tv.collect()
-        # On Linux ru_maxrss also holds the peak of the process that spawned
-        # this one, so read this image's own high-water mark.
-        if sys.platform == "darwin":
-            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        else:
-            with open("/proc/self/status") as status:
-                peak = next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
-        print(out.num_rows, peak)
+        print(out.num_rows, peak() - base)
         """
     )
 
@@ -625,19 +630,24 @@ def test_a_very_compressible_table_stays_under_the_budget(tmp_path):
         from dftracer.utils import col
         from dftracer.utils.trace import TraceViewer
         mode, path = sys.argv[1:3]
+
+        # On Linux ru_maxrss also holds the peak of the process that spawned
+        # this one, so read this image's own high-water mark.
+        def peak():
+            if sys.platform == "darwin":
+                return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            with open("/proc/self/status") as status:
+                return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
+
         plan = TraceViewer(path).lazy().memory_budget(128 << 20)
+        # Count only the read's growth, since a coverage build adds a fixed
+        # amount to the peak.
+        base = peak()
         if mode == "select":
             out = plan.select("i").collect()
         else:
             out = plan.filter(col("i") < 0).collect()
-        # On Linux ru_maxrss also holds the peak of the process that spawned
-        # this one, so read this image's own high-water mark.
-        if sys.platform == "darwin":
-            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        else:
-            with open("/proc/self/status") as status:
-                peak = next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
-        print(out.num_rows, peak)
+        print(out.num_rows, peak() - base)
         """
     )
     for mode, want in (("select", rows), ("filter", 0)):
@@ -648,8 +658,7 @@ def test_a_very_compressible_table_stays_under_the_budget(tmp_path):
             check=True,
         ).stdout.split()[-2:]
         assert int(got[0]) == want, mode
-        inflated = rows * len(_row(1) + "\n")
-        assert int(got[1]) < inflated // 2, (mode, got, inflated)
+        assert int(got[1]) < 128 << 20, (mode, got)
 
 
 def _member(text):

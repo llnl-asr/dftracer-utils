@@ -769,13 +769,14 @@ TEST_CASE("seeding an op with no seed form is fatal") {
     CHECK(result.aborted_with("has no FieldStat/sketch seed representation"));
 }
 
-TEST_CASE("packed accumulation of a shape that does not pack ends the process" *
-          doctest::skip()) {
+// A packed Sum accumulation of keys {1, 2} and the two values `v` of `t`,
+// in a process that expects to abort.
+template <class T>
+void packed_sum_of_two(TypeId t, const T* v) {
     fresh_process::announce_abort();
     const std::int64_t k[2] = {1, 2};
-    const std::uint16_t v[2] = {0x4200, 0x4400};  // 3.0 and 4.0 as Float16
     const Series key = Series::flat_i64(k, 2);
-    const Series val = Series::flat(TypeId::Float16, v, 2);
+    const Series val = Series::flat(t, v, 2);
     auto st = dataframe::agg_new({AggSpec{AggOp::Sum, 0, "sum"}});
     dataframe::AggPacked shape;
     dataframe::AggPages pages;
@@ -786,6 +787,13 @@ TEST_CASE("packed accumulation of a shape that does not pack ends the process" *
         dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
             {&val}),
         shape, pages);
+}
+
+TEST_CASE("packed accumulation of a shape that does not pack ends the process" *
+          doctest::skip()) {
+    // 3.0 and 4.0 as Float16.
+    const std::uint16_t v[2] = {0x4200, 0x4400};
+    packed_sum_of_two(TypeId::Float16, v);
 }
 
 TEST_CASE("packed accumulation of a shape that does not pack is fatal") {
@@ -796,21 +804,8 @@ TEST_CASE("packed accumulation of a shape that does not pack is fatal") {
 
 TEST_CASE("packed accumulation of a float sum ends the process" *
           doctest::skip()) {
-    fresh_process::announce_abort();
-    const std::int64_t k[2] = {1, 2};
     const double v[2] = {3.0, 4.0};
-    const Series key = Series::flat_i64(k, 2);
-    const Series val = Series::flat(TypeId::Float64, v, 2);
-    auto st = dataframe::agg_new({AggSpec{AggOp::Sum, 0, "sum"}});
-    dataframe::AggPacked shape;
-    dataframe::AggPages pages;
-    dataframe::agg_accumulate_packed(
-        *st,
-        dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
-            {&key}),
-        dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
-            {&val}),
-        shape, pages);
+    packed_sum_of_two(TypeId::Float64, v);
 }
 
 TEST_CASE("packed accumulation of a float sum is fatal") {

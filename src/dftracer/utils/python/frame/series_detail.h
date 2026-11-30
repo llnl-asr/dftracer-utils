@@ -399,6 +399,8 @@ PyObject* Series_dot(PyObject* self, PyObject* other);
 
 // series/string.cpp
 PyObject* Series_str_slice(PyObject* self, PyObject* args);
+PyObject* Series_str_split(PyObject* self, PyObject* args, PyObject* kwds);
+PyObject* Series_str_slice_stop(PyObject* self, PyObject* args);
 PyObject* Series_str_zfill(PyObject* self, PyObject* arg);
 PyObject* Series_str_extract(PyObject* self, PyObject* args);
 PyObject* Series_str_regex_replace(PyObject* self, PyObject* args);

@@ -491,3 +491,19 @@ def test_a_view_string_level_converts_to_the_pandas_string_dtype():
     skip_below_pandas3()
     got = DataFrame.from_pandas(FRAMES["none"]).unstack().to_pandas()
     _same(got, FRAMES["none"].unstack())
+
+
+def test_unstack_with_a_number_fill_on_a_temporal_column_names_the_fill_value():
+    idx = pd.MultiIndex.from_tuples([(1, "x"), (1, "y"), (2, "x")], names=["a", "b"])
+    s = Series.from_pandas(pd.Series(pd.to_timedelta(["1h", "2h", "3h"]), index=idx))
+    for fill in (0, 1.5):
+        with pytest.raises(TypeError, match="Invalid fill_value"):
+            s.unstack(fill_value=fill)
+
+
+def test_unstack_of_a_large_string_column_takes_a_text_fill_only():
+    idx = pd.MultiIndex.from_tuples([(1, "x"), (1, "y"), (2, "x")], names=["a", "b"])
+    s = Series.from_pandas(pd.Series(["p", "q", "r"], index=idx)).astype("large_string")
+    with pytest.raises(TypeError, match="Invalid fill_value"):
+        s.unstack(fill_value=0)
+    assert s.unstack(fill_value="-")["y"].to_list() == ["q", "-"]

@@ -470,7 +470,8 @@ TEST_SUITE("dataframe_types_matrix") {
                 continue;
             }
             REQUIRE(sum.valid());
-            if (row.id == TypeId::Decimal128 || row.id == TypeId::Decimal256) {
+            if (row.id == TypeId::Decimal128 || row.id == TypeId::Decimal256 ||
+                row.id == TypeId::Float16) {
                 CHECK(sum.type() == row.id);
             } else {
                 CHECK((sum.type() == TypeId::Float32 ||

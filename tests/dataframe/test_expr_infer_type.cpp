@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
 #include <dataframe/expr_ok.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -44,8 +45,20 @@ void check_matches_eval(const Expr& root, dstd::Vector<DataType> input_types) {
                 cols.push_back(Series::flat(TypeId::Bool, bits.data(), 3));
                 break;
             }
+            case TypeId::Decimal128:
+            case TypeId::Decimal256:
+                cols.push_back(test_types::make_decimal(
+                    dt.id, dftu_utils_test::span_of<std::int64_t>({1, 2, 3}),
+                    38, 0));
+                break;
             default:
-                FAIL("unsupported type in check_matches_eval helper");
+                if (!is_arithmetic_type(dt.id))
+                    FAIL("unsupported type in check_matches_eval helper");
+                cols.push_back(
+                    Series::flat_i64(dstd::Vector<std::int64_t>{1, 2, 3}.data(),
+                                     3)
+                        .cast(dt.id));
+                break;
         }
     }
     dstd::Vector<const Series*> ptrs;
@@ -192,5 +205,73 @@ TEST_SUITE("expr infer_type") {
                 expr_lower(col(0)),
                 dftu_utils_test::span_of<dftracer::utils::dataframe::DataType>(
                     {scalar(TypeId::Int64)}))));
+    }
+
+    TEST_CASE("arithmetic declares the type the kernel gives") {
+        const auto t = [](TypeId id) { return scalar(id); };
+        check_matches_eval(col(0) + lit(std::int64_t{1}), {t(TypeId::Bool)});
+        check_matches_eval(col(0) * lit(std::int64_t{2}), {t(TypeId::Bool)});
+        check_matches_eval(lit(std::int64_t{1}) - col(0), {t(TypeId::Bool)});
+        check_matches_eval(col(0) + lit(std::int64_t{1}),
+                           {t(TypeId::Decimal128)});
+        check_matches_eval(col(0) * col(1),
+                           {t(TypeId::Decimal256), t(TypeId::Decimal256)});
+        check_matches_eval(col(0) + col(1),
+                           {t(TypeId::Int8), t(TypeId::Int16)});
+        check_matches_eval(col(0) + col(1),
+                           {t(TypeId::Int8), t(TypeId::Float32)});
+        check_matches_eval(col(0) + col(1),
+                           {t(TypeId::Uint64), t(TypeId::Int64)});
+        check_matches_eval(col(0) / col(1),
+                           {t(TypeId::Float32), t(TypeId::Int8)});
+        check_matches_eval(col(0) / col(1), {t(TypeId::Int8), t(TypeId::Int8)});
+        check_matches_eval(col(0) + col(1), {t(TypeId::Bool), t(TypeId::Bool)});
+        check_matches_eval(col(0) + lit(0.5), {t(TypeId::Int8)});
+        CHECK(dftu_utils_test::infer_type_ok(
+                  col(0) + col(1), dftu_utils_test::span_of<DataType>(
+                                       {t(TypeId::Int8), t(TypeId::Int16)}))
+                  .id == TypeId::Int16);
+        CHECK(dftu_utils_test::infer_type_ok(
+                  col(0) + col(1), dftu_utils_test::span_of<DataType>(
+                                       {t(TypeId::Uint64), t(TypeId::Int64)}))
+                  .id == TypeId::Float64);
+    }
+
+    TEST_CASE("a cast to the column's own temporal type keeps its unit") {
+        const DataType ns = timestamp(TimeUnit::Nano, "UTC");
+        CHECK(dftu_utils_test::infer_type_ok(
+                  expr_cast(TypeId::Timestamp, col(0)),
+                  dftu_utils_test::span_of<DataType>({ns})) == ns);
+        const DataType d = duration_of(TimeUnit::Nano);
+        CHECK(dftu_utils_test::infer_type_ok(
+                  expr_cast(TypeId::Timestamp, col(0)) + col(1),
+                  dftu_utils_test::span_of<DataType>({ns, d})) == ns);
+    }
+
+    TEST_CASE("coalesce takes temporal operands of one unit and timezone") {
+        const DataType us = timestamp(TimeUnit::Micro, "UTC");
+        const DataType ns = timestamp(TimeUnit::Nano, "UTC");
+        const auto types = [](std::initializer_list<DataType> t) {
+            return dstd::Vector<DataType>(t);
+        };
+        const Expr both[] = {col(0), col(1)};
+        const dstd::Vector<DataType> same = types({us, us});
+        CHECK(dftu_utils_test::infer_type_ok(expr_coalesce(both), same) == us);
+        for (const dstd::Vector<DataType>& bad :
+             {types({us, ns}), types({us, timestamp(TimeUnit::Micro)}),
+              types({us, scalar(TypeId::Int64)})})
+            CHECK_FALSE(infer_type(expr_coalesce(both), bad).has_value());
+    }
+
+    TEST_CASE("select refuses a temporal arm with a float arm") {
+        const DataType us = timestamp(TimeUnit::Micro, "UTC");
+        const dstd::Vector<DataType> types = {scalar(TypeId::Bool), us,
+                                              scalar(TypeId::Float64)};
+        CHECK_FALSE(
+            infer_type(expr_select(col(0), col(1), col(2)), types).has_value());
+        CHECK_FALSE(infer_type(expr_select(col(0), col(1), lit(2.5)), types)
+                        .has_value());
+        CHECK(dftu_utils_test::infer_type_ok(
+                  expr_select(col(0), col(1), col(1)), types) == us);
     }
 }

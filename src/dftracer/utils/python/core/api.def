@@ -76,7 +76,7 @@ PY_METHOD(Series, negate, "dftu.series.negate", NONE, SAME, KEEP, NO, "", "", ""
 PY_METHOD(Series, diff, "dftu.series.diff", NONE, SAME, KEEP, YES, "", "", "",
           "First difference x[i]-x[i-1]; row 0 null.")
 PY_METHOD(Series, pct_change, "dftu.series.pct_change", NONE, FLOAT, KEEP, YES, "", "", "",
-          "Percent change -> Float64 Series; row 0 null.")
+          "Percent change c / o - 1 -> Float64 Series (Float32 for Float32); row 0 null.")
 PY_METHOD(Series, sqrt, "dftu.series.sqrt", NONE, FLOAT, KEEP, NO, "", "", "",
           "Square root -> Float64 Series (SIMD).")
 PY_METHOD(Series, exp, "dftu.series.exp", NONE, FLOAT, KEEP, NO, "", "", "",

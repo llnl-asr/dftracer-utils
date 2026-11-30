@@ -129,6 +129,9 @@ Value = Union[str, int, float, bool]
 # TypeId codes the .cast() method accepts, off DType so the ordinals live in one place.
 CAST_CODES = {name: int(dtype) for name, dtype in CAST_DTYPES.items()}
 
+# The stop of a string slice that runs to the end (INT64_MAX).
+_STR_END = (1 << 63) - 1
+
 
 # vec::Prim codes (kernels/prims.h). Exposed as methods, e.g. F.dur.ilog2().
 PRIM_CODES = {
@@ -1061,24 +1064,29 @@ class Expr(_Namespaces):
         """Each value repeated ``repeats`` times."""
         return _StrFn("repeat", self, i0=int(repeats))
 
-    def slice_replace(self, start: int = 0, stop: int | None = None, repl: str = "") -> Expr:
-        """Bytes ``[start, stop)`` of each value replaced with ``repl``."""
+    def slice_replace(
+        self, start: int | None = None, stop: int | None = None, repl: str | None = None
+    ) -> Expr:
+        """The characters ``[start, stop)`` of each value replaced with ``repl``; no
+        ``repl`` removes them."""
         return _StrFn(
             "slice_replace",
             self,
-            text=repl,
-            i0=int(start),
+            text="" if repl is None else repl,
+            i0=int(start or 0),
             i1=_STR_NO_STOP if stop is None else int(stop),
         )
 
-    def split(self, pat: str) -> Expr:
-        """Split on the literal ``pat``: a ``list<string>`` (no ``expand``;
-        take the pieces with :meth:`get`)."""
-        return _StrFn("split", self, text=pat)
+    def split(self, pat: str, n: int = -1) -> Expr:
+        """Split on the literal ``pat`` at most ``n`` times (``n <= 0``: every
+        time): a ``list<string>`` (no ``expand``; take the pieces with
+        :meth:`get`)."""
+        return _StrFn("split", self, text=pat, i0=n)
 
-    def rsplit(self, pat: str) -> Expr:
-        """As :meth:`split` (every occurrence, so the same parts)."""
-        return _StrFn("split", self, text=pat)
+    def rsplit(self, pat: str, n: int = -1) -> Expr:
+        """As :meth:`split`, the ``n`` splits taken from the end, as Python's
+        ``str.rsplit``."""
+        return _StrFn("split", self, text=pat, i0=n, i1=1)
 
     def partition(self, sep: str = " ") -> Expr:
         """Split at the first ``sep`` into a 3-element ``list<string>``
@@ -1161,8 +1169,8 @@ class Expr(_Namespaces):
         return _StrFn("join", self, text=sep)
 
     def get(self, i: int) -> Expr:
-        """A list's element ``i`` (negative counts from the end), or a
-        string's byte ``i`` (non-negative; null past the end)."""
+        """A list's element or a string's character ``i``; a negative ``i``
+        counts from the end, and past either end is null."""
         return _StrFn("get", self, i0=int(i))
 
     def cat(self, others: Expr | None = None, sep: str = "") -> Expr:
@@ -1218,7 +1226,7 @@ class Expr(_Namespaces):
         return _StrReplace(self, old, new, all=True)
 
     def slice(self, start: int, length: int) -> Expr:
-        """The byte substring ``[start, start + length)`` of each value."""
+        """The characters ``[start, start + length)`` of each value."""
         return _StrSlice(self, start, length)
 
     def quantile(
@@ -2006,16 +2014,19 @@ class _ExprStr:
         return self._e.regex_replace(pat, repl)
 
     def head(self, n: int) -> Expr:
-        """The first ``n`` bytes of each value (polars ``head``)."""
-        return self._e.slice(0, n)
+        """The first ``n`` characters of each value (polars ``head``); a negative
+        ``n`` drops the last ``-n``."""
+        return self.slice(0, n) if n < 0 else self._e.slice(0, n)
 
     def tail(self, n: int) -> Expr:
-        """The last ``n`` bytes of each value (polars ``tail``)."""
+        """The last ``n`` characters of each value (polars ``tail``)."""
         return self._e.slice(-n, n)
 
-    def slice(self, start: int = 0, stop: int | None = None) -> Expr:
-        """Byte substring ``[start, stop)``, as ``Series.str.slice``."""
-        return self._e.slice(start, -1 if stop is None else max(stop - start, 0))
+    def slice(self, start: int | None = 0, stop: int | None = None) -> Expr:
+        """The characters ``[start, stop)`` of each value, as ``Series.str.slice``."""
+        return self._e._op(
+            "dftu.series.str_slice_stop", a=start or 0, b=_STR_END if stop is None else stop
+        )
 
     def pad_start(self, width: int, fill: str = " ") -> Expr:
         return self._e._op("dftu.series.str_pad_start", a=int(width), text=fill)
@@ -2202,19 +2213,21 @@ class _ExprStr:
         _no_expand("rpartition", expand)
         return self._e.rpartition(sep)
 
-    def rsplit(self, pat: str, expand: bool = False) -> Expr:
+    def rsplit(self, pat: str, *, n: int = -1, expand: bool = False) -> Expr:
         _no_expand("rsplit", expand)
-        return self._e.rsplit(pat)
+        return self._e.rsplit(pat, n)
 
     def rstrip(self) -> Expr:
         return self._e.rstrip()
 
-    def slice_replace(self, start: int = 0, stop: int | None = None, repl: str = "") -> Expr:
+    def slice_replace(
+        self, start: int | None = None, stop: int | None = None, repl: str | None = None
+    ) -> Expr:
         return self._e.slice_replace(start, stop, repl)
 
-    def split(self, pat: str, expand: bool = False) -> Expr:
+    def split(self, pat: str, *, n: int = -1, expand: bool = False) -> Expr:
         _no_expand("split", expand)
-        return self._e.split(pat)
+        return self._e.split(pat, n)
 
     def strip(self) -> Expr:
         return self._e.strip()

@@ -76,19 +76,21 @@ def _fill(column: Series, fill_value: object, seen: Series | None) -> Series:
     if fill_value is None:
         return column
     kind = column.dtype
-    if kind == DType.STRING:
+    if kind.is_text:
         fits = isinstance(fill_value, str)
     elif kind == DType.BOOL:
         fits = isinstance(fill_value, bool)
+    elif kind.is_temporal:
+        fits = False
     else:
         fits = isinstance(fill_value, (int, float)) and not isinstance(fill_value, bool)
     if not fits:
         raise TypeError(f"Invalid fill_value {fill_value!r} for a {kind.name.lower()} column")
-    if kind in (DType.STRING, DType.BOOL):
+    if kind.is_text or kind == DType.BOOL:
         from ._series import Series
 
         keep = seen.is_not_null() if seen is not None else column.is_not_null()
-        return column.where(keep, Series.from_list([fill_value] * len(column)))
+        return column.where(keep, Series.from_list([fill_value] * len(column)).cast(kind))
     if column.dtype.is_integer and isinstance(fill_value, float) and not fill_value.is_integer():
         column = column.cast(DType.FLOAT64)
     if seen is None:

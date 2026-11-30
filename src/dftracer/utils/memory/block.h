@@ -37,8 +37,9 @@ class Block {
     /**
      * @brief An owned block of @p bytes whose payload is aligned to @p align.
      *
-     * @p align must be a power of two. The payload and the padding are not
-     * initialized. Ends the process when the memory is not available.
+     * @p align must be a power of two, at most 2 MiB. The bytes come from the
+     * library heap. The payload and the padding are not initialized. Ends the
+     * process when the memory is not available.
      */
     static BlockRef allocate(std::size_t bytes,
                              std::size_t align = BLOCK_ALIGN);
@@ -90,7 +91,6 @@ class Block {
     void* context_;
     std::atomic<std::uint32_t> refs_{1};
     Kind kind_;
-    std::uint16_t pool_ = 0;
 };
 
 /**

@@ -9,16 +9,29 @@
 
 namespace dftracer::utils::python::frame::series_detail {
 
-PyObject* Series_str_slice(PyObject* self, PyObject* args) {
+namespace {
+
+// A slice method that takes two integers; `second` is the default of the last.
+template <Series (Series::*Method)(std::int64_t, std::int64_t) const>
+PyObject* str_slice_with(PyObject* self, PyObject* args, const char* format,
+                         long long second) {
     return with_held(self, [&](Series& a) -> PyObject* {
-        long long start = 0;
-        long long length = -1;
-        if (!PyArg_ParseTuple(args, "L|L", &start, &length)) return nullptr;
+        long long first = 0;
+        if (!PyArg_ParseTuple(args, format, &first, &second)) return nullptr;
         return make_series(kernel(a, [&] {
-            return a.str_slice(static_cast<std::int64_t>(start),
-                               static_cast<std::int64_t>(length));
+            return (a.*Method)(static_cast<std::int64_t>(first),
+                               static_cast<std::int64_t>(second));
         }));
     });
+}
+
+}  // namespace
+
+PyObject* Series_str_slice(PyObject* self, PyObject* args) {
+    return str_slice_with<&Series::str_slice>(self, args, "L|L", -1);
+}
+PyObject* Series_str_slice_stop(PyObject* self, PyObject* args) {
+    return str_slice_with<&Series::str_slice_stop>(self, args, "LL", 0);
 }
 PyObject* Series_str_zfill(PyObject* self, PyObject* arg) {
     return with_held(self, [&](Series& a) -> PyObject* {
@@ -145,6 +158,25 @@ PyObject* Series_str_cat(PyObject* self, PyObject* other) {
             kernel(a, [&] { return a.str_cat(*b); }),
             "str_cat: both must be String columns of one length "
             "with the same row labels");
+    });
+}
+PyObject* Series_str_split(PyObject* self, PyObject* args, PyObject* kwds) {
+    return with_held(self, [&](Series& a) -> PyObject* {
+        PyObject* sep_obj = nullptr;
+        long long n = 0;
+        int from_right = 0;
+        if (!parse_kw<"O|Lp">(args, kwds, {"sep", "n", "from_right"}, &sep_obj,
+                              &n, &from_right))
+            return nullptr;
+        dstd::StringView sep;
+        if (!as_str_view(sep_obj, &sep)) return nullptr;
+        return series_or_error(kernel(a,
+                                      [&] {
+                                          return a.str_split(
+                                              sep, static_cast<std::int64_t>(n),
+                                              from_right != 0);
+                                      }),
+                               "str_split: not a String column");
     });
 }
 PyObject* Series_str_partition(PyObject* self, PyObject* args, PyObject* kwds) {

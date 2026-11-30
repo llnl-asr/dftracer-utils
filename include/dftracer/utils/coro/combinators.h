@@ -229,7 +229,11 @@ CoroTask<T> first_success(dstd::Vector<CoroTask<T>> tasks) {
     const PromiseBase* owner = co_await detail::OWNS_SCOPE;
     Executor* executor = co_await this_coro::executor;
     const std::size_t total = tasks.size();
-    Channel<detail::FirstSuccessOutcome<T>> outcomes(total);
+    // On the heap: a coroutine frame holds only the default new alignment,
+    // and a channel is aligned to a cache line.
+    auto outcomes_box =
+        dstd::make_unique<Channel<detail::FirstSuccessOutcome<T>>>(total);
+    auto& outcomes = *outcomes_box;
     Scope scope(executor, owner);
     dstd::Vector<SpawnFuture<void>> futures;
     futures.reserve(total);

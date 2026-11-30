@@ -67,6 +67,8 @@ Series.filter | needs-token:SERIES | -
 Series.first | python-semantics | polars spelling written over native calls
 Series.first_valid_index | python-semantics | pandas or polars semantics written over several native calls
 Series.floordiv | needs-token:SERIES_OR_SCALAR | -
+Series.fmax | python-semantics | numpy fmax over a native compare and where
+Series.fmin | python-semantics | numpy fmin over a native compare and where
 Series.from_arrow | construction | builds a Series from arrow data
 Series.from_list | construction | builds a Series from list data
 Series.from_numpy | construction | builds a Series from numpy data
@@ -197,6 +199,7 @@ Series.str_replace_all | needs-token:STR_ARG | -
 Series.str_rfind | needs-token:STR_ARG | -
 Series.str_search | needs-token:STR_ARG | -
 Series.str_slice | needs-token:I64_ARG | -
+Series.str_slice_stop | needs-token:I64_ARG | -
 Series.str_split | needs-token:STR_ARG | -
 Series.str_starts_with | needs-token:STR_ARG | -
 Series.str_translate | needs-token:STR_ARG | -

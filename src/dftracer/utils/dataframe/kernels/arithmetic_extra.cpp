@@ -2,7 +2,9 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/internal/float_divmod.h>
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/kernels/kernels.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/types.h>
@@ -16,33 +18,16 @@
 // floordiv, mod and pow (Python semantics: floor toward -inf, a remainder with
 // the divisor's sign; a zero divisor is null, except that a float floor
 // division by zero gives numpy's and pandas' inf or NaN), ffill / bfill, and
-// the String -> number parse cast. Scalar loops over Int64, Uint64 or Float64:
-// the operands are widened to Uint64 when one is Uint64 and the other unsigned,
-// to Int64 when both are integral, else to Float64, as numpy does (Uint64 with
-// a signed integer is Float64).
+// the String -> number parse cast. The result takes numpy's type (Int8 for
+// two Bool columns); the loop runs over Int64, Uint64, Float64 or Float32 (for
+// Float32 and Float16, as numpy's half loops compute in float) and the result
+// is cast down to that type, which wraps an integer as numpy's does.
 
 namespace dftracer::utils::dataframe {
 
 namespace {
 
 enum class ExtraOp { FloorDiv, Mod, Pow };
-
-bool integral(TypeId t) {
-    switch (t) {
-        case TypeId::Bool:
-        case TypeId::Int8:
-        case TypeId::Int16:
-        case TypeId::Int32:
-        case TypeId::Int64:
-        case TypeId::Uint8:
-        case TypeId::Uint16:
-        case TypeId::Uint32:
-        case TypeId::Uint64:
-            return true;
-        default:
-            return false;
-    }
-}
 
 dftu_series* alloc_flat(TypeId type, std::int64_t n) {
     auto* out = new dftu_series();
@@ -54,21 +39,20 @@ dftu_series* alloc_flat(TypeId type, std::int64_t n) {
     return out;
 }
 
+// The Int64 minimum over -1 wraps to itself as numpy's does; C++ leaves it
+// undefined.
 std::int64_t floordiv_i(std::int64_t a, std::int64_t b) {
+    if (b == -1)
+        return static_cast<std::int64_t>(0 - static_cast<std::uint64_t>(a));
     std::int64_t q = a / b;
     if ((a % b != 0) && ((a < 0) != (b < 0))) --q;
     return q;
 }
 
 std::int64_t mod_i(std::int64_t a, std::int64_t b) {
+    if (b == -1) return 0;
     std::int64_t r = a % b;
     if (r != 0 && ((r < 0) != (b < 0))) r += b;
-    return r;
-}
-
-double mod_d(double a, double b) {
-    double r = std::fmod(a, b);
-    if (r != 0.0 && ((r < 0) != (b < 0))) r += b;
     return r;
 }
 
@@ -87,22 +71,21 @@ bool pow_i(std::int64_t a, std::int64_t b, std::int64_t& out) {
     return true;
 }
 
-bool is_signed_int(TypeId t) {
-    return t == TypeId::Int8 || t == TypeId::Int16 || t == TypeId::Int32 ||
-           t == TypeId::Int64;
+std::uint64_t pow_u(std::uint64_t base, std::uint64_t b) {
+    std::uint64_t r = 1;
+    while (b > 0) {
+        if (b & 1) r *= base;
+        b >>= 1;
+        if (b) base *= base;
+    }
+    return r;
 }
 
-// The working type of two operands: Uint64 for two unsigned integers when
-// one is Uint64, Int64 for other integers (when the op keeps integers), else
-// Float64.
-TypeId common_type(TypeId a, TypeId b, ExtraOp op) {
-    if (integral(a) && integral(b)) {
-        const bool wide = a == TypeId::Uint64 || b == TypeId::Uint64;
-        if (!wide || op == ExtraOp::Pow) return TypeId::Int64;
-        return is_signed_int(a) || is_signed_int(b) ? TypeId::Float64
-                                                    : TypeId::Uint64;
-    }
-    return TypeId::Float64;
+// The type a loop runs in for a `result` typed op.
+TypeId loop_type(TypeId result) {
+    if (is_signed_int_id(result)) return TypeId::Int64;
+    if (is_unsigned_int_id(result)) return TypeId::Uint64;
+    return result == TypeId::Float64 ? TypeId::Float64 : TypeId::Float32;
 }
 
 dftu_series* to(const dftu_series* v, TypeId t) {
@@ -116,25 +99,7 @@ dftu_series* to(const dftu_series* v, TypeId t) {
     return out;
 }
 
-// A scalar as a one-type broadcast column, so the scalar forms share the
-// column loop.
-dftu_series* broadcast(dftu_scalar s, std::int64_t n) {
-    if (s.kind == DFTU_SCALAR_TAG_F64) {
-        dftu_series* out = alloc_flat(TypeId::Float64, n);
-        auto* p = reinterpret_cast<double*>(writable(out->data));
-        for (std::int64_t i = 0; i < n; ++i) p[i] = s.value.d;
-        return out;
-    }
-    if (s.kind == DFTU_SCALAR_TAG_I64) {
-        dftu_series* out = alloc_flat(TypeId::Int64, n);
-        auto* p = reinterpret_cast<std::int64_t*>(writable(out->data));
-        for (std::int64_t i = 0; i < n; ++i) p[i] = s.value.i;
-        return out;
-    }
-    return nullptr;
-}
-
-// The row loop over Int64 or Float64 cells, `bv(i)` the divisor cell and
+// The row loop over the cells of the loop type, `bv(i)` the divisor cell and
 // `b_null(i)` its null test (a scalar divisor is a constant); chunked in
 // parallel, the validity bitmap allocated up front (chunks are byte
 // aligned, so no two write one byte) and dropped again when nothing is
@@ -168,9 +133,10 @@ void run_extra(const dftu_series& fa, dftu_series& out, std::int64_t n,
                 const T x = pa[i];
                 const T y = bv(i);
                 if constexpr (std::is_same_v<T, std::uint64_t>) {
-                    // Pow never reaches Uint64 (common_type widens it to
-                    // Int64), and a positive divisor floors as it truncates.
-                    if (y == 0 || op == ExtraOp::Pow)
+                    // A positive divisor floors as it truncates.
+                    if (op == ExtraOp::Pow)
+                        po[i] = pow_u(x, y);
+                    else if (y == 0)
                         null_at(i);
                     else
                         po[i] = op == ExtraOp::FloorDiv ? x / y : x % y;
@@ -195,14 +161,14 @@ void run_extra(const dftu_series& fa, dftu_series& out, std::int64_t n,
                 } else {
                     switch (op) {
                         case ExtraOp::FloorDiv:
-                            po[i] = y == 0.0 ? x / y : float_floordiv(x, y);
+                            po[i] = y == T{0} ? x / y : float_floordiv(x, y);
                             break;
                         case ExtraOp::Mod:
                             // pandas' NaN here is its missing value.
-                            if (y == 0.0)
+                            if (y == T{0})
                                 null_at(i);
                             else
-                                po[i] = mod_d(x, y);
+                                po[i] = float_mod(x, y);
                             break;
                         case ExtraOp::Pow:
                             po[i] = std::pow(x, y);
@@ -217,105 +183,122 @@ void run_extra(const dftu_series& fa, dftu_series& out, std::int64_t n,
     if (nulls == 0) out.validity = {};
 }
 
-dftu_series* extra_binop(const dftu_series* a, const dftu_series* b,
-                         ExtraOp op) {
-    if (!a || !b || a->length != b->length) return nullptr;
-    if (!is_arithmetic_type(a->type) || !is_arithmetic_type(b->type))
-        return nullptr;
-    const TypeId t = common_type(a->type, b->type, op);
-    dftu_series* fa = to(a, t);
-    dftu_series* fb = to(b, t);
-    if (!fa || !fb) {
-        if (fa) dftu_series_free(fa);
-        if (fb) dftu_series_free(fb);
-        return nullptr;
-    }
-    const std::int64_t n = a->length;
+// The loop over two columns of the loop type `t` into a new column of `t`.
+dftu_series* extra_columns(const dftu_series& fa, const dftu_series& fb,
+                           TypeId t, ExtraOp op) {
+    const std::int64_t n = fa.length;
     dftu_series* out = alloc_flat(t, n);
     // A divisor column may hold a zero anywhere, so the bitmap is always
     // needed here (pow over Int64 may overflow too).
-    if (t == TypeId::Int64) {
-        const auto* pb = reinterpret_cast<const std::int64_t*>(fb->data.data());
-        run_extra<std::int64_t>(
-            *fa, *out, n, op, true, [pb](std::int64_t i) { return pb[i]; },
-            [fb](std::int64_t i) { return !own_valid(*fb, i); });
-    } else if (t == TypeId::Uint64) {
-        const auto* pb =
-            reinterpret_cast<const std::uint64_t*>(fb->data.data());
-        run_extra<std::uint64_t>(
-            *fa, *out, n, op, true, [pb](std::int64_t i) { return pb[i]; },
-            [fb](std::int64_t i) { return !own_valid(*fb, i); });
-    } else {
-        const auto* pb = reinterpret_cast<const double*>(fb->data.data());
-        run_extra<double>(
-            *fa, *out, n, op, true, [pb](std::int64_t i) { return pb[i]; },
-            [fb](std::int64_t i) { return !own_valid(*fb, i); });
-    }
-    dftu_series_free(fa);
-    dftu_series_free(fb);
+    auto b_null = [&fb](std::int64_t i) { return !own_valid(fb, i); };
+    auto run = [&](auto tag) {
+        using T = decltype(tag);
+        const auto* pb = reinterpret_cast<const T*>(fb.data.data());
+        run_extra<T>(
+            fa, *out, n, op, true, [pb](std::int64_t i) { return pb[i]; },
+            b_null);
+    };
+    if (t == TypeId::Int64)
+        run(std::int64_t{});
+    else if (t == TypeId::Uint64)
+        run(std::uint64_t{});
+    else if (t == TypeId::Float64)
+        run(double{});
+    else
+        run(float{});
     return out;
 }
 
-// The scalar forms: the divisor is a constant, so the loop needs no
-// broadcast column and, with a non-zero divisor over a column without
-// nulls, no bitmap.
+// `out`, computed in a loop type, as `result`; frees `out`.
+dftu_series* as_result(dftu_series* out, TypeId result) {
+    if (!out || out->type == result) return out;
+    dftu_series* cast = dftu_series_cast(out, static_cast<dftu_dtype>(result));
+    dftu_series_free(out);
+    return cast;
+}
+
+dftu_series* extra_binop(const dftu_series* a, const dftu_series* b,
+                         ExtraOp op) {
+    if (!a || !b || a->length != b->length) return nullptr;
+    const auto operand = [](TypeId t) {
+        return is_arithmetic_type(t) || t == TypeId::Bool;
+    };
+    if (!operand(a->type) || !operand(b->type)) return nullptr;
+    TypeId result = numpy_result_type(a->type, b->type);
+    if (result == TypeId::Bool) result = TypeId::Int8;
+    const TypeId t = loop_type(result);
+    dftu_series* fa = to(a, t);
+    dftu_series* fb = to(b, t);
+    dftu_series* out = fa && fb ? extra_columns(*fa, *fb, t, op) : nullptr;
+    if (fa) dftu_series_free(fa);
+    if (fb) dftu_series_free(fb);
+    return as_result(out, result);
+}
+
+// The scalar forms, with numpy's weak-scalar rule: an int keeps the column's
+// type (Int64 for Bool), a float keeps a float column and makes any other
+// Float64. The divisor is a constant, so the loop needs no broadcast column
+// and, with a non-zero divisor over a column without nulls, no bitmap.
 dftu_series* extra_scalar(const dftu_series* a, dftu_scalar s, ExtraOp op,
                           bool reverse) {
-    if (!a || !is_arithmetic_type(a->type)) return nullptr;
-    if (s.kind != DFTU_SCALAR_TAG_F64 && s.kind != DFTU_SCALAR_TAG_I64)
+    if (!a || !(is_arithmetic_type(a->type) || a->type == TypeId::Bool))
         return nullptr;
-    const bool int_scalar = s.kind == DFTU_SCALAR_TAG_I64 && integral(a->type);
-    // A Uint64 column keeps its type over a non-negative integer, as numpy.
-    const bool wide =
-        int_scalar && a->type == TypeId::Uint64 && op != ExtraOp::Pow;
-    const TypeId t = !int_scalar      ? TypeId::Float64
-                     : !wide          ? TypeId::Int64
-                     : s.value.i >= 0 ? TypeId::Uint64
-                                      : TypeId::Float64;
+    if (s.kind != DFTU_SCALAR_TAG_F64 && s.kind != DFTU_SCALAR_TAG_I64 &&
+        s.kind != DFTU_SCALAR_TAG_U64)
+        return nullptr;
+    const TypeId col = numpy_result_type(a->type, a->type);
+    const TypeId result = s.kind == DFTU_SCALAR_TAG_F64
+                              ? (is_float_id(col) ? col : TypeId::Float64)
+                          : col == TypeId::Bool ? TypeId::Int64
+                                                : col;
+    const TypeId t = loop_type(result);
+    double d = s.kind == DFTU_SCALAR_TAG_F64   ? s.value.d
+               : s.kind == DFTU_SCALAR_TAG_U64 ? static_cast<double>(s.value.u)
+                                               : static_cast<double>(s.value.i);
+    if (result == TypeId::Float16)
+        d = static_cast<double>(half_to_float(double_to_half(d)));
+    const std::uint64_t u = s.kind == DFTU_SCALAR_TAG_U64
+                                ? s.value.u
+                                : static_cast<std::uint64_t>(s.value.i);
+    const std::int64_t i64 = s.kind == DFTU_SCALAR_TAG_U64
+                                 ? static_cast<std::int64_t>(s.value.u)
+                                 : s.value.i;
     dftu_series* fa = to(a, t);
     if (!fa) return nullptr;
     const std::int64_t n = a->length;
     dftu_series* out = alloc_flat(t, n);
-    if (reverse) {
-        // scalar op column: the column is the divisor, so the broadcast
-        // column form applies.
-        dftu_series* b = broadcast(s, n);
-        if (b && t == TypeId::Uint64) {
-            dftu_series* wide_b = to(b, t);
-            dftu_series_free(b);
-            b = wide_b;
+    const bool has_nulls = static_cast<bool>(fa->validity.block());
+    auto fill = [&](auto y) {
+        using T = decltype(y);
+        if (reverse) {
+            // scalar op column: the column is the divisor, so the column form
+            // runs over a constant column.
+            auto* p = reinterpret_cast<T*>(writable(out->data));
+            for (std::int64_t i = 0; i < n; ++i) p[i] = y;
+            dftu_series* r = extra_columns(*out, *fa, t, op);
+            dftu_series_free(out);
+            out = r;
+            return;
         }
-        dftu_series* r = b ? extra_binop(b, fa, op) : nullptr;
-        dftu_series_free(b);
-        dftu_series_free(fa);
-        dftu_series_free(out);
-        return r;
-    }
-    if (t == TypeId::Uint64) {
-        const auto y = static_cast<std::uint64_t>(s.value.i);
-        const bool may_null = static_cast<bool>(fa->validity.block()) || y == 0;
-        run_extra<std::uint64_t>(
+        const bool may_null =
+            has_nulls ||
+            (std::is_integral_v<T> && y == T{0} && op != ExtraOp::Pow) ||
+            (std::is_same_v<T, std::int64_t> && op == ExtraOp::Pow) ||
+            (!std::is_integral_v<T> && y == T{0} && op == ExtraOp::Mod);
+        run_extra<T>(
             *fa, *out, n, op, may_null, [y](std::int64_t) { return y; },
             [](std::int64_t) { return false; });
-    } else if (t == TypeId::Int64) {
-        const std::int64_t y = s.value.i;
-        const bool may_null = static_cast<bool>(fa->validity.block()) ||
-                              y == 0 || op == ExtraOp::Pow;
-        run_extra<std::int64_t>(
-            *fa, *out, n, op, may_null, [y](std::int64_t) { return y; },
-            [](std::int64_t) { return false; });
-    } else {
-        const double y = s.kind == DFTU_SCALAR_TAG_F64
-                             ? s.value.d
-                             : static_cast<double>(s.value.i);
-        const bool may_null = static_cast<bool>(fa->validity.block()) ||
-                              (y == 0.0 && op == ExtraOp::Mod);
-        run_extra<double>(
-            *fa, *out, n, op, may_null, [y](std::int64_t) { return y; },
-            [](std::int64_t) { return false; });
-    }
+    };
+    if (t == TypeId::Int64)
+        fill(i64);
+    else if (t == TypeId::Uint64)
+        fill(u);
+    else if (t == TypeId::Float64)
+        fill(d);
+    else
+        fill(static_cast<float>(d));
     dftu_series_free(fa);
-    return out;
+    return as_result(out, result);
 }
 
 // The row each position takes its value from under a forward (or backward)

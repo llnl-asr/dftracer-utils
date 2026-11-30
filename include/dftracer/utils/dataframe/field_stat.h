@@ -58,6 +58,27 @@ struct FieldNum {
     }
 };
 
+/// @brief Add @p x to @p sum with the Kahan compensation @p comp, as pandas
+/// groupby sums (pandas/_libs/groupby.pyx group_sum, BSD-3-Clause). With @p f32
+/// the steps round to float32. A non-finite compensation is dropped, so an
+/// infinite sum stays infinite.
+inline void kahan_add(double& sum, double& comp, double x, bool f32) {
+    if (f32) {
+        const auto s = static_cast<float>(sum);
+        const float y = static_cast<float>(x) - static_cast<float>(comp);
+        const float t = s + y;
+        const float lost = t - s - y;
+        comp = std::isfinite(lost) ? static_cast<double>(lost) : 0.0;
+        sum = static_cast<double>(t);
+        return;
+    }
+    const double y = x - comp;
+    const double t = sum + y;
+    comp = t - sum - y;
+    if (!std::isfinite(comp)) comp = 0.0;
+    sum = t;
+}
+
 /// One field's running sufficient statistic: n, sum, min, max and the central
 /// moments about the running mean (cm2 = sum (x - mean)^2, cm3 and cm4
 /// likewise): a complete mergeable summary for
@@ -92,6 +113,8 @@ struct FieldStat {
     double max = 0;
 
     FieldStatDomain domain = FieldStatDomain::F64;
+    /// A Float32 field: `sum` adds in float32, as pandas adds one.
+    bool f32 = false;
     /// Exact integer sum/min/max, valid only when domain != F64. Stored as
     /// int64 bit patterns; reinterpreted as uint64 when domain == U64.
     std::int64_t esum = 0;
@@ -114,6 +137,9 @@ struct FieldStat {
     /// its domain only while ecarry is 0, whatever the order of adds and
     /// merges. Touched only when an add wraps.
     std::int64_t ecarry = 0;
+    /// The Kahan compensation of `sum` over the values added one by one, as
+    /// pandas groupby keeps one. A merge and the serialized state leave it out.
+    double comp = 0;
 
     /// The exact integer sum fits its domain (int64 or uint64).
     bool esum_fits() const { return ecarry == 0; }
@@ -226,6 +252,7 @@ struct FieldStat {
         if (o.max > max) max = o.max;
         merge_moments(o);  // reads the pre-merge n and sum of both sides
         sum += o.sum;
+        comp = 0;          // a merged sum has no row order left to compensate
         n += o.n;
 
         // Exact path: only when both sides share the same integer domain.
@@ -309,6 +336,10 @@ struct FieldStat {
     }
     double variance(bool sample = true) const {
         if (n < 1) return 0.0;
+        // An infinite value leaves cm2 infinite or NaN; pandas' inf - inf makes
+        // NaN.
+        if (!std::isfinite(cm2))
+            return std::numeric_limits<double>::quiet_NaN();
         const double dn = static_cast<double>(n);
         const double c2 = cm2 < 0.0 ? 0.0 : cm2;  // clamp round-off
         if (sample) return n < 2 ? 0.0 : c2 / (dn - 1.0);
@@ -353,6 +384,7 @@ struct FieldStat {
     }
 
    private:
+    void add_to_sum(double x) { kahan_add(sum, comp, x, f32); }
     void add_double(double x) {
         if (n == 0) {
             min = max = x;
@@ -368,7 +400,7 @@ struct FieldStat {
             hi = x;      // the first value is the shift
             lo = 0.0;
         }
-        sum += x;
+        add_to_sum(x);
         const double n1 = static_cast<double>(n);
         ++n;
         const double nn = static_cast<double>(n);
@@ -419,7 +451,7 @@ struct FieldStat {
             if (x < min) min = x;
             if (x > max) max = x;
         }
-        sum += x;
+        add_to_sum(x);
         ++n;
     }
 };

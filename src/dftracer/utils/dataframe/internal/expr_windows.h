@@ -26,6 +26,11 @@ class ExprWindows {
     ExprWindows& operator=(ExprWindows&&) noexcept;
     ~ExprWindows();
 
+    /// The compiled type of each root, aligned to the roots. A kernel can
+    /// promote it at run time (Float16 to Float32, a decimal to Float64), so it
+    /// is not always the type of the column @ref eval returns.
+    dstd::Span<const TypeId> types() const;
+
     /// One column per root, aligned to the roots, holding rows
     /// [offset, offset + len) of the inputs as rows [0, len).
     dstd::Result<dstd::Vector<Series>> eval(std::int64_t offset,

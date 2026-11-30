@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/tz.h>
 #include <dftracer/utils/dataframe/internal/tz_cursor.h>
+#include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/kernels/kernels.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -478,16 +479,16 @@ dftu_series* dftu_series_dt_round(const dftu_series* in, std::int64_t every,
     auto* po = reinterpret_cast<std::int64_t*>(writable(out->data));
     const auto round_tick = [&](std::int64_t t) {
         const std::int64_t lo =
-            dftracer::utils::common::floor_div(t, every) * every;
+            wrap_mul(dftracer::utils::common::floor_div(t, every), every);
         std::int64_t r = lo;
         if (mode == DFTU_DT_CEIL) {
-            r = lo == t ? t : lo + every;
+            r = lo == t ? t : wrap_add(lo, every);
         } else if (mode == DFTU_DT_ROUND) {
             // Half to even, as pandas.
-            const std::int64_t rem = t - lo;
-            const std::int64_t twice = rem * 2;
+            const std::int64_t rem = wrap_sub(t, lo);
+            const std::int64_t twice = wrap_mul(rem, std::int64_t{2});
             if (twice > every || (twice == every && (lo / every) % 2 != 0))
-                r = lo + every;
+                r = wrap_add(lo, every);
         }
         return r;
     };

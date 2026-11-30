@@ -1004,7 +1004,16 @@ class SeriesPandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin):
         s = self._s()
         if isinstance(other, type(s)):
             return other / s
-        return s.full_like(other) / s
+        if not isinstance(other, (int, float)) and hasattr(other, "item"):
+            other = other.item()  # a numpy scalar
+        if s.dtype == DType.BOOL and isinstance(other, int) and not isinstance(other, bool):
+            # The quotient is Float64; a Bool numerator cannot hold a big int.
+            other = float(other)
+        numerator = s.full_like(other)
+        # A scalar keeps a float Series' type, as numpy's weak scalars do.
+        if s.dtype.is_float and numerator.dtype != s.dtype:
+            numerator = numerator.cast(s.dtype)
+        return numerator / s
 
     def __rtruediv__(self, other: _Scalar) -> Series:
         return self.rdiv(other)

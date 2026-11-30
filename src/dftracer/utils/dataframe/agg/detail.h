@@ -148,8 +148,15 @@ AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials);
 inline constexpr std::size_t AGG_DISTINCT_DEFAULT_K = 1024;
 inline constexpr std::size_t AGG_LIST_DEFAULT_K = 8;
 
+/// A width read from AggSpec::param; a value that no std::size_t holds (NaN,
+/// too large) takes `fallback`, where a cast would be undefined.
 inline std::size_t agg_param_k(double param, std::size_t fallback) {
-    return param > 0.0 ? static_cast<std::size_t>(param) : fallback;
+    // 2^bits of std::size_t, exact in a double.
+    constexpr double LIMIT =
+        static_cast<double>(std::numeric_limits<std::size_t>::max() / 2 + 1) *
+        2.0;
+    return param > 0.0 && param < LIMIT ? static_cast<std::size_t>(param)
+                                        : fallback;
 }
 
 /// Whether `op` is one of the three bitwise reductions.
@@ -514,6 +521,24 @@ class AggState : public dstd::HeapObject {
             light_stride += light_words(light_mask[f]);
         }
         light.clear();
+    }
+    // The Kahan compensation of each float field a sum or mean reads, as
+    // pandas groupby keeps one: cell light_comp_slot[f] of a group's
+    // light_comp_n cells. It lives only while rows fold; FieldStat and the
+    // serialized state hold the sum alone.
+    static constexpr std::uint32_t NO_COMP = UINT32_MAX;
+    dstd::Vector<double> light_comp;
+    dstd::Vector<std::uint32_t> light_comp_slot;  // field -> cell or NO_COMP
+    std::size_t light_comp_n = 0;
+    // The compensated fields of a fresh light state, from their domains.
+    void init_light_comp(dstd::Span<const FieldStatDomain> domains) {
+        light_comp.clear();
+        light_comp_slot.assign(nf, NO_COMP);
+        light_comp_n = 0;
+        for (std::size_t f = 0; f < nf && f < domains.size(); ++f)
+            if (domains[f] == FieldStatDomain::F64 &&
+                (light_mask[f] & LIGHT_SUM) != 0)
+                light_comp_slot[f] = static_cast<std::uint32_t>(light_comp_n++);
     }
     // Net wraps of an integer light sum by `light` index (FieldStat::ecarry),
     // present only once that sum wraps.
@@ -1064,7 +1089,7 @@ class AggState : public dstd::HeapObject {
         dyn_light_on = true;
         dyn_light.assign(static_cast<std::size_t>(ngroups()), DynLightCells{});
         dyn_fs.clear();
-        dyn_fs.shrink_to_fit();
+        dstd::shrink_to_fit(dyn_fs);
         return true;
     }
 
@@ -1079,7 +1104,7 @@ class AggState : public dstd::HeapObject {
         }
         dyn_light_on = false;
         dyn_light.clear();
-        dyn_light.shrink_to_fit();
+        dstd::shrink_to_fit(dyn_light);
     }
 
     void dyn_light_store(std::int64_t g, std::uint32_t id, std::uint64_t* cell,
@@ -1467,18 +1492,23 @@ class AggState : public dstd::HeapObject {
                 ikey_cols[k].reserve(h);
         }
         key_buckets.reserve(h);
-        if (light_on)
+        if (light_on) {
             light.reserve(h * light_stride);
-        else
+            light_comp.reserve(h * light_comp_n);
+        } else {
             fstats.reserve(h * nf);
+        }
         if (dyn_light_on) dyn_light.reserve(h);
     }
     void grow_group() {
         counts.push_back(0);
-        if (light_on)
+        if (light_on) {
             light.resize(light.size() + light_stride);
-        else
+            if (light_comp_n != 0)
+                light_comp.resize(light_comp.size() + light_comp_n, 0.0);
+        } else {
             fstats.resize(fstats.size() + nf);
+        }
         if (has_fl) {
             fl_first.resize(fl_first.size() + nf, 0);
             fl_last.resize(fl_last.size() + nf, 0);
@@ -1535,6 +1565,8 @@ class AggState : public dstd::HeapObject {
         if (!light_carry.empty())
             if (const auto it = light_carry.find(i); it != light_carry.end())
                 f.ecarry = it->second;
+        if (light_comp_n != 0 && light_comp_slot[fld] != NO_COMP)
+            f.comp = light_comp[(i / nf) * light_comp_n + light_comp_slot[fld]];
         return f;
     }
 
@@ -1619,6 +1651,8 @@ class AggState : public dstd::HeapObject {
             c[pos++] = std::bit_cast<std::uint64_t>(f.cmean);
             c[pos++] = std::bit_cast<std::uint64_t>(f.cm2);
         }
+        if (light_comp_n != 0 && light_comp_slot[fld] != NO_COMP)
+            light_comp[(i / nf) * light_comp_n + light_comp_slot[fld]] = f.comp;
         if (f.ecarry != carry_before) {
             if (carries)
                 carries->emplace_back(i, f.ecarry);
@@ -1647,7 +1681,10 @@ class AggState : public dstd::HeapObject {
         light_on = false;
         light_carry.clear();
         light.clear();
-        light.shrink_to_fit();
+        dstd::shrink_to_fit(light);
+        light_comp.clear();
+        dstd::shrink_to_fit(light_comp);
+        light_comp_n = 0;
     }
 
     // Shared lookup for both live rows (get_int/get_str read a Series cell) and

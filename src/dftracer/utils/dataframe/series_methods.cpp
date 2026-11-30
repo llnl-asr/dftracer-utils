@@ -138,7 +138,12 @@ dstd::Result<double> Series::mean() const {
     if (!total_sum) return total_sum.error();
     const double total = scalar_as<double>(*total_sum);
     const std::int64_t n = count();
-    return n == 0 ? std::nan("") : total / static_cast<double>(n);
+    if (n == 0) return std::nan("");
+    // pandas divides a float32 sum by a float32 count.
+    if (type() == TypeId::Float32)
+        return static_cast<double>(static_cast<float>(total) /
+                                   static_cast<float>(n));
+    return total / static_cast<double>(n);
 }
 double Series::variance(bool sample) const {
     return dftu_series_variance(handle_, sample ? 1 : 0);
@@ -422,6 +427,9 @@ Series Series::str_replace_all(dstd::StringView pat,
 Series Series::str_slice(std::int64_t start, std::int64_t length) const {
     return derived(dftu_series_str_slice(handle_, start, length));
 }
+Series Series::str_slice_stop(std::int64_t start, std::int64_t stop) const {
+    return derived(dftu_series_str_slice_stop(handle_, start, stop));
+}
 Series Series::str_pad_start(std::int64_t width, char fill) const {
     return derived(dftu_series_str_pad_start(handle_, width, fill));
 }
@@ -431,9 +439,11 @@ Series Series::str_pad_end(std::int64_t width, char fill) const {
 Series Series::str_zfill(std::int64_t width) const {
     return derived(dftu_series_str_zfill(handle_, width));
 }
-Series Series::str_split(dstd::StringView sep) const {
-    return derived(dftu_series_str_split(
-        handle_, sep.data(), static_cast<std::int32_t>(sep.size())));
+Series Series::str_split(dstd::StringView sep, std::int64_t max_splits,
+                         bool from_right) const {
+    return derived(dftu_series_str_split_n(
+        handle_, sep.data(), static_cast<std::int32_t>(sep.size()), max_splits,
+        from_right ? 1 : 0));
 }
 Series Series::str_extract(dstd::StringView pattern, std::int64_t group) const {
     return derived(dftu_series_str_extract(

@@ -40,6 +40,10 @@ class BasicChannelConsumer;
  * The stream ends for receivers after @ref close or after the last registered
  * producer leaves, and only when every sent item is received.
  *
+ * A channel is aligned to a cache line, more than a coroutine frame holds, so
+ * a coroutine keeps one on the heap (@ref make_channel or dstd::make_unique),
+ * never as a local.
+ *
  * @code
  * auto channel = make_channel<Chunk>(1000);
  *

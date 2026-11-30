@@ -137,7 +137,7 @@ class BasicDistinctSketch {
         dense_.assign(REGISTERS, 0);
         for (std::uint64_t h : sparse_) apply_dense(h);
         sparse_.clear();
-        sparse_.shrink_to_fit();
+        dstd::shrink_to_fit(sparse_);
     }
 
     static std::uint64_t hash64(dstd::StringView s) {

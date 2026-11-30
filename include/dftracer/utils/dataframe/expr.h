@@ -156,7 +156,8 @@ dstd::Result<Expr> expr_date_part(const Expr& a, std::int32_t part,
 /// InvalidArgument error.
 dstd::Result<Expr> expr_format_time(const Expr& a, dstd::StringView fmt,
                                     std::int64_t ns_per_unit);
-/// The byte substring [start, start + len) of each row (Series::str_slice).
+/// The character substring [start, start + len) of each row
+/// (Series::str_slice).
 Expr expr_str_slice(const Expr& a, std::int64_t start, std::int64_t len);
 /// A string method with text, integer or second-column operands (StrFn): the
 /// Series function the eager Series.str method of the same name calls. `b` is
@@ -401,11 +402,11 @@ dstd::Result<dstd::Vector<Series>> eval_many(
 
 /// The @ref DataType `root` would produce over columns typed `input_types`,
 /// without evaluating data. Shares eval()'s compiler, so the two can never
-/// disagree. A bare column reference reports the input column's full
-/// @ref DataType (including timezone/decimal/fixed_size parameters); every
-/// other form reports a scalar @ref DataType, since no transform here can
-/// target a parameterized type. Reports TypeId::Unknown where the input type is
-/// itself Unknown. Same error contract as @ref eval.
+/// disagree. A bare column reference, a cast to its own type, a select or
+/// coalesce of such columns and temporal arithmetic report the full
+/// @ref DataType (timezone, unit, decimal and fixed_size parameters); every
+/// other form reports a scalar @ref DataType. Reports TypeId::Unknown where the
+/// input type is itself Unknown. Same error contract as @ref eval.
 dstd::Result<DataType> infer_type(const Expr& root,
                                   dstd::Span<const DataType> input_types);
 

@@ -307,7 +307,7 @@ class GzipLineByteStream : public GzipStream {
     void reset() override {
         GzipStream::reset();
         partial_line_buffer_.clear();
-        partial_line_buffer_.shrink_to_fit();
+        dstd::shrink_to_fit(partial_line_buffer_);
         valid_bytes_ = 0;
         buffer_pos_ = 0;
         actual_start_bytes_ = 0;

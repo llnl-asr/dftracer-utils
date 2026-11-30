@@ -327,6 +327,28 @@ inline dftu_series* narrow_large_list(const dftu_series* v) {
         }                                                                   \
     } while (0)
 
+/// Items per task when a kernel fills a flat buffer in parallel.
+inline constexpr std::int64_t FILL_GRAIN = std::int64_t{1} << 16;
+
+/// A new flat Int64 column of `n` rows filled from `at(i)` in parallel,
+/// straight into its buffer.
+template <class At>
+dftu_series* dftu_int64_column(std::int64_t n, At at) {
+    auto* out = new dftu_series();
+    out->type = dftracer::utils::dataframe::TypeId::Int64;
+    out->encoding = dftracer::utils::dataframe::Encoding::Flat;
+    out->length = n;
+    out->data = dftracer::utils::dataframe::new_buffer(
+        static_cast<std::size_t>(n) * sizeof(std::int64_t));
+    auto* d = reinterpret_cast<std::int64_t*>(
+        dftracer::utils::dataframe::writable(out->data));
+    dftracer::utils::dataframe::parallel_for(
+        n, FILL_GRAIN, [&](std::int64_t b, std::int64_t e) {
+            for (std::int64_t i = b; i < e; ++i) d[i] = at(i);
+        });
+    return out;
+}
+
 /// The per-chunk results of a row-wise kernel as one CHUNKED column (joined
 /// when their types differ). Takes ownership of `parts`.
 dftu_series* dftu_chunk_results(

@@ -51,7 +51,8 @@ Series negate(const Series& v);
 /// First discrete difference x[i]-x[i-1] (same type); row 0 is null.
 Series diff(const Series& v);
 
-/// Percent change (x[i]-x[i-1])/x[i-1] as Float64; row 0 is null.
+/// Percent change x[i]/x[i-1] - 1 as Float64 (Float32 for a Float32 column);
+/// row 0 is null.
 Series pct_change(const Series& v);
 
 /// sqrt/exp/log over the values, as a Float64 column (sqrt is SIMD).

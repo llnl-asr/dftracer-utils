@@ -184,7 +184,7 @@ TEST_SUITE("expression string methods") {
         CHECK(refused(fn(StrFn::Translate, "a", 0, ""), s));
     }
 
-    TEST_CASE("get reads a list element or a string byte") {
+    TEST_CASE("get reads a list element or a string character") {
         Series s = sample();
         Series byte = run(fn(StrFn::Get, {}, 1), s);
         CHECK(byte.string_at(0) == "e");
@@ -192,7 +192,8 @@ TEST_SUITE("expression string methods") {
         CHECK(byte.is_null(7) == false);
         Series past = run(fn(StrFn::Get, {}, 50), s);
         CHECK(past.is_null(0));
-        CHECK(refused(fn(StrFn::Get, {}, -1), s));
+        Series last = run(fn(StrFn::Get, {}, -1), s);
+        CHECK(last.string_at(0) == "d");
         // On a list the same call reads the element.
         Series elem = run(expr_str_fn(StrFn::Get, fn(StrFn::Split, ","),
                                       nullptr, {}, {}, 1, 0),

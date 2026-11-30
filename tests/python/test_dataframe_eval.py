@@ -11,6 +11,8 @@ import pytest
 from dftracer.utils import DataFrame, col, lit
 from dftracer.utils.errors import DFTUtilsTranspileError
 
+_PANDAS = tuple(int(x) for x in pd.__version__.split(".")[:2])
+
 
 def _frame():
     return DataFrame.from_dict({"a": [1.0, 2.0, 3.0], "b": [10.0, 20.0, 30.0], "c": [7, 8, 9]})
@@ -214,6 +216,7 @@ def test_nulls_propagate_and_can_be_tested():
     assert _l(d.eval("a > 1")) == [False, None, True]
     assert _l(d.eval("a is None")) == [False, True, False]
     assert _l(d.eval("a is not None")) == [True, False, True]
+    assert _l(d.eval("a == None")) == [False, None, False]
 
 
 def test_functions_of_columns():
@@ -289,8 +292,8 @@ def test_unsupported_text_names_the_cause():
         d.eval("a[0]")
     with pytest.raises(DFTUtilsTranspileError, match="constants"):
         d.eval("2 * 3")
-    with pytest.raises(DFTUtilsTranspileError):
-        d.eval("a == None")
+    with pytest.raises(DFTUtilsTranspileError, match="== and !="):
+        d.eval("a < None")
     with pytest.raises(DFTUtilsTranspileError, match="eval needs"):
         d.eval("  ")
     with pytest.raises(SyntaxError):
@@ -343,8 +346,8 @@ def test_scalar_first_with_nulls_and_zero_follows_the_column_kernels():
 
 
 def test_pandas_parity_on_random_frames_with_nulls():
-    if tuple(int(x) for x in pd.__version__.split(".")[:2]) < (2, 1):
-        pytest.skip("pandas eval reads nullable Float64 columns from 2.1")
+    if _PANDAS < (2, 3):
+        pytest.skip("pandas before 2.3 cannot eval every formula here on nullable Float64")
     rng = np.random.default_rng(11)
     n = 200
     p = pd.DataFrame(
@@ -387,3 +390,373 @@ def test_pandas_parity_on_random_frames_with_nulls():
                 assert bool(g) == bool(w), (ours, g, w)
             else:
                 assert float(g) == pytest.approx(float(w), rel=1e-9), (ours, g, w)
+
+
+def _nullable_frames():
+    """One frame with each nullable pandas dtype, a value and a missing value in each column.
+    The text columns use python storage: a pyarrow-backed string, the default of pandas 3
+    with pyarrow, does not keep a null in a compare with a number column."""
+    text = pd.StringDtype("python")
+    p = pd.DataFrame(
+        {
+            "x": pd.array([1, None], dtype="Int64"),
+            "s": pd.array(["ab", None], dtype=text),
+            "t": pd.array(["ab", "cd"], dtype=text),
+            "b": pd.array([True, None], dtype="boolean"),
+        }
+    )
+    return DataFrame.from_pandas(p), p
+
+
+def _cells(values):
+    return [None if pd.isna(v) else v for v in values]
+
+
+_NULLABLE_EXPRS = [
+    'x == "a"',
+    'x != "a"',
+    'b == "a"',
+    "s == 1",
+    "s != 1",
+    "s == t",
+    "s != t",
+    "s == x",
+    "s != x",
+    "s == b",
+    "s == (x + 1)",
+    "s.str.upper() != x",
+    's == "ab"',
+    's != "ab"',
+    's < "cd"',
+    's >= "cd"',
+    '"a" in s',
+    '"ab" in s',
+    '"ab" not in s',
+    '"a" in x',
+    "x == None",
+    "x != None",
+    "s == None",
+    "s != None",
+    "None == x",
+    "b == True",
+    "b == 1",
+    "b != 1.5",
+    "b < 1",
+    "1 > b",
+    "b == x",
+    "b == b",
+    "b != b",
+    "s in ['ab', None]",
+    "s not in ['ab', None]",
+    "x in [1, None]",
+    "s.isin(['ab', None])",
+    "~s.isin(['ab', None])",
+    "x.isin([1, None])",
+    "s.isin([None])",
+    "s.isin(values=['ab', None])",
+    "s == @nan",
+    "x == @nan",
+    "s == True",
+    "t == True",
+    "True == s",
+    "s != @flag",
+    "b == @flag",
+    "s == @na",
+    "x == @na",
+    "x < @nan",
+    "b >= @nan",
+    "s < @nan",
+    "s < None",
+    "b < True",
+    "b >= False",
+    "True < b",
+    "s.fillna(t) == s",
+    "s.fillna(t) == x",
+    's.fillna("z") == None',
+    "b.fillna(False) == True",
+    "b.fillna(False) == 1",
+    's.where(x == 1, t) == "ab"',
+    's.isin(["ab", @nan])',
+    "s.isin([@na])",
+    "x.isin([1, @nan])",
+    "x.isin([1, @na])",
+    "b.where(x == 1) == True",
+    "b.where(x == 1) == False",
+    "b.mask(x == 1) == True",
+    "s.mask(x == 1, t) == t",
+    "x.mask(x == 1, 5) == 5",
+    "b.where(b, False) == True",
+    "b.mask(b, False) == True",
+    "x.isin([@flag])",
+    "b.isin([@flag])",
+    "s == +1",
+    "b == +1",
+    's.where(x == 1) == "ab"',
+    's.mask(x == 1) == "ab"',
+    's.where(x == 1, "zz") == "zz"',
+    's.mask(x == 1, "zz") == "zz"',
+    "s.where(x == 1).isna()",
+    "x.fillna(@nan) == 0",
+    "x.fillna(@na) == 0",
+    "b.fillna(@nan) == True",
+    "b.where(x == 1, @nan) == True",
+    "b.where(x == 1, @none) == True",
+    "x.where(x == 1, @na) == 1",
+    "x == +True",
+    "x == -True",
+    "x == ~False",
+    "x > ~True",
+    "b == +True",
+    "x > -True",
+    "s + t",
+    "t + t",
+    's + t == "abab"',
+    "(x > 0) and True",
+    "(x > 0) and False",
+    "(x > 0) or True",
+    "(x > 0) or False",
+    "True and (x > 0)",
+    "b | False",
+    "b and @flag",
+    "(x > 0) and True and b",
+    "s.str[0]",
+    "t.str[-1]",
+    "t.str[5]",
+    't.str[1] == "d"',
+]
+
+_LOCALS = {"nan": float("nan"), "na": pd.NA, "none": None, "flag": True}
+# pandas before 2.3 drops NA from these isin and string-concat answers.
+_PANDAS_23_ONLY = {
+    "s in ['ab', None]",
+    "s not in ['ab', None]",
+    "s.isin(['ab', None])",
+    "~s.isin(['ab', None])",
+    "s.isin([None])",
+    "s.isin(values=['ab', None])",
+    's.isin(["ab", @nan])',
+    's + t == "abab"',
+}
+
+
+@pytest.mark.parametrize("expr", _NULLABLE_EXPRS)
+def test_eval_equals_pandas_on_nullable_dtypes(expr):
+    """The reference is pandas eval on Int64, string and boolean columns; a missing
+    value in its answer must stay missing."""
+    if _PANDAS < (2, 3) and expr in _PANDAS_23_ONLY:
+        pytest.skip("pandas before 2.3 drops NA from isin and from a string concat")
+    frame, p = _nullable_frames()
+    want = _cells(p.eval(expr, engine="python", local_dict=_LOCALS).tolist())
+    assert _cells(_l(frame.eval(expr, local_dict=_LOCALS))) == want
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "s < x",
+        "x < s",
+        "b < s",
+        "x < None",
+        "b <= None",
+        "x.fillna(True) == 1",
+        "b.fillna(1) == True",
+        '+s == "ab"',
+    ],
+)
+def test_an_order_pandas_cannot_answer_raises(expr):
+    if _PANDAS < (2, 1) and expr.startswith("+"):
+        pytest.skip("pandas 2.0 takes a unary plus on a string column")
+    frame, p = _nullable_frames()
+    with pytest.raises(TypeError):
+        p.eval(expr, engine="python")
+    with pytest.raises(DFTUtilsTranspileError):
+        frame.eval(expr)
+
+
+@pytest.mark.parametrize("expr", ["x and True", "x or False", "s and True"])
+def test_and_or_of_a_constant_and_a_column_that_is_not_bool_raises(expr):
+    frame, p = _nullable_frames()
+    with pytest.raises(NotImplementedError):
+        p.eval(expr, engine="python")
+    with pytest.raises(DFTUtilsTranspileError, match="only Bool values"):
+        frame.eval(expr)
+
+
+@pytest.mark.parametrize("expr", ["b.fillna(x)", "b.where(x == 1, x)"])
+def test_a_bool_column_filled_from_numbers_raises(expr):
+    """pandas answers only when every number is 0 or 1 and raises for the rest, so
+    eval raises whatever the numbers are."""
+    frame, _ = _nullable_frames()
+    with pytest.raises(DFTUtilsTranspileError, match="Bool column"):
+        frame.eval(expr)
+
+
+def test_a_bool_fill_on_a_column_of_another_type_raises():
+    frame = DataFrame.from_pandas(
+        pd.DataFrame({"ts": pd.to_datetime(["2020-01-01", None]), "x": [1, 2]})
+    )
+    for expr in ("ts.fillna(True)", "ts.where(x == 1, True)"):
+        with pytest.raises(DFTUtilsTranspileError, match="Bool column"):
+            frame.eval(expr)
+
+
+def test_where_without_other_keeps_an_integer_column_integer():
+    frame, p = _nullable_frames()
+    got = frame.eval("x.where(x == 1) // 2")
+    assert got.dtype == frame["x"].dtype
+    assert _cells(_l(got)) == _cells(p.eval("x.where(x == 1) // 2", engine="python").tolist())
+
+
+def test_apply_fills_a_bool_row_field_with_a_bool():
+    frame, _ = _nullable_frames()
+    assert _l(frame.apply(lambda r: r.b.fillna(True), axis=1)) == [True, True]
+
+
+@pytest.mark.parametrize("items", ['["ab", @nan]', '["ab", None]', "[@na]", "[@flag]"])
+def test_in_a_list_is_isin(items):
+    """pandas 3 changed `in` on a list with a missing or Bool variable, while `isin`
+    kept its answer; eval keeps `in` equal to `isin`."""
+    frame, _ = _nullable_frames()
+    for name in ("s", "x", "b"):
+        isin = _l(frame.eval(f"{name}.isin({items})", local_dict=_LOCALS))
+        assert _l(frame.eval(f"{name} in {items}", local_dict=_LOCALS)) == isin
+
+
+def test_a_text_index_level_against_a_number_column_equals_pandas():
+    frame, p = _nullable_frames()
+    frame, p = frame.set_index(["s"]), p.set_index("s")
+    for expr in ("s == x", "s != x"):
+        assert _cells(_l(frame.eval(expr))) == _cells(p.eval(expr, engine="python").tolist()), expr
+
+
+def test_query_keeps_rows_where_pandas_query_does_on_nullable_dtypes():
+    frame, p = _nullable_frames()
+    for expr in ("s == t", "s != x", "s == None", '"ab" not in s', "x.isin([1, None])"):
+        got = frame.query(expr)["t"].to_list()
+        assert got == p.query(expr, engine="python")["t"].tolist(), expr
+
+
+def test_text_plus_a_string_joins_as_pandas_adds():
+    """pandas 3 eval raises for a string constant, so the reference is the pandas operator."""
+    frame, p = _nullable_frames()
+    assert _cells(_l(frame.eval('s + "z"'))) == _cells((p["s"] + "z").tolist())
+    assert _cells(_l(frame.eval('"z" + s'))) == _cells(("z" + p["s"]).tolist())
+    with pytest.raises(DFTUtilsTranspileError, match="joins text only with text"):
+        frame.eval("s + x")
+
+
+def test_fillna_none_is_no_fill():
+    """pandas 3 gives the column back; pandas 2 raises."""
+    frame, _ = _nullable_frames()
+    assert _l(frame.eval("x.fillna(None)")) == [1, None]
+
+
+@pytest.mark.parametrize(
+    "expr", ["s.where(x == 1)", 's.mask(x == 1, "zz")', "s.str.upper()", "s + t", 's == "ab"']
+)
+def test_a_large_string_column_answers_as_a_string_column(expr):
+    pa = pytest.importorskip("pyarrow")
+    narrow, _ = _nullable_frames()
+    table = narrow.to_arrow()
+    wide = DataFrame.from_arrow(table.set_column(1, "s", table["s"].cast(pa.large_string())))
+    assert wide["s"].dtype.name == "LARGE_STRING"
+    assert _l(wide.eval(expr)) == _l(narrow.eval(expr))
+
+
+def _twice(s):
+    return s * 2
+
+
+def _clip01(s):
+    return s.clip(lower=0.0, upper=1.0)
+
+
+def _fill(s, value=0):
+    return s.fillna(value)
+
+
+def _count(s):
+    return len(s)
+
+
+def _big(s):
+    return s > 1.5
+
+
+def _np_count(s):
+    return np.int64(len(s))
+
+
+def _np_true(s):
+    return np.bool_(True)
+
+
+_CALLS = {
+    "twice": _twice,
+    "clip01": _clip01,
+    "fill": _fill,
+    "count": _count,
+    "big": _big,
+    "np_count": _np_count,
+    "np_true": _np_true,
+    "math": math,
+}
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "@twice(a)",
+        "@twice(a) + b",
+        "@clip01(a - 1.5)",
+        "@fill(n)",
+        "@fill(n, value=-1) * 2",
+        "@fill(n, 5)",
+        "@twice(@twice(a) + 1)",
+        "a + @count(a)",
+        "@clip01(a / 2) > 0.5",
+        "@twice(a) > 2 & b < 30",
+        "@big(a) and True",
+        "@big(a) or False",
+        "@big(a) == True",
+        "a + @np_count(a)",
+        "@big(a) in [True]",
+        "(a > 1) and @np_true(a)",
+    ],
+)
+def test_a_python_function_call_equals_pandas(expr):
+    """pandas eval calls an ``@name`` function on the Series of its arguments."""
+    p = pd.DataFrame({"a": [1.0, 2.0, 3.0], "b": [10.0, 20.0, 30.0], "n": [1.0, None, 3.0]})
+    frame = DataFrame.from_pandas(p)
+    want = _cells(p.eval(expr, engine="python", local_dict=_CALLS).tolist())
+    assert _cells(_l(frame.eval(expr, local_dict=_CALLS))) == want
+
+
+def test_a_python_function_call_in_an_assignment_and_a_query():
+    frame = _frame()
+    out = frame.eval("d = @twice(a)\ne = d + @twice(c)", local_dict=_CALLS)
+    assert out.columns == ["a", "b", "c", "d", "e"]
+    assert _l(out["e"]) == [16.0, 20.0, 24.0]
+    assert _l(frame.query("@twice(a) > 3", local_dict=_CALLS)["c"]) == [8, 9]
+
+
+def test_python_function_calls_in_an_if_are_lifted_in_text_order():
+    """pandas has no ``if`` in eval; the answer is the ``where`` of the two calls."""
+    frame = DataFrame({"a": [1.0, 2.0, 3.0], "b": [1.0, 0.0, 2.0]})
+    out = frame.eval("@twice(a) if @big(b) else 0", local_dict=_CALLS)
+    assert _l(out) == [0.0, 0.0, 6.0]
+
+
+def test_a_python_function_reads_the_caller_scope():
+    frame = _frame()
+    assert _l(frame.eval("@_twice(c)")) == [14, 16, 18]
+
+
+def test_a_python_function_with_a_wrong_result_raises():
+    frame = _frame()
+    with pytest.raises(ValueError, match="gave 2 values"):
+        frame.eval("@head(a)", local_dict={"head": lambda s: s.head(2)})
+    with pytest.raises(TypeError, match=r"^@items \(a \) gave a list, not a Series or a scalar"):
+        frame.eval("@items(a)", local_dict={"items": lambda s: [1, 2, 3]})
+    with pytest.raises(DFTUtilsTranspileError, match=r"\* or \*\*"):
+        frame.eval("@twice(*a)", local_dict=_CALLS)

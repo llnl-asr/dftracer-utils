@@ -135,6 +135,8 @@ void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm) {
         permute_blocks(st.group_first_row, perm, heads, 1);
     permute_blocks(st.fstats, perm, heads, st.nf);
     permute_blocks(st.light, perm, heads, st.light_stride);
+    if (st.light_comp_n != 0)
+        permute_blocks(st.light_comp, perm, heads, st.light_comp_n);
 #define DFTRACER_UTILS_PERMUTE_ROW(flag, stride, ...) \
     if (st.flag) permute_members(st, perm, heads, st.stride, __VA_ARGS__);
     DFTRACER_UTILS_AGG_MEMBER_ROWS(DFTRACER_UTILS_PERMUTE_ROW)

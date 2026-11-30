@@ -328,6 +328,14 @@ dftu_series* dftu_series_compare(const dftu_series* v, dftu_cmp_op op,
 
     if (v->encoding != Encoding::Flat) return nullptr;
     const TypeId phys = physical_type(v->type);
+    if (phys == TypeId::Bool) {
+        // As pandas: a bool compares as the number 0 or 1.
+        dftu_series* as_int = dftu_series_cast(v, DFTU_TYPE_INT64);
+        if (!as_int) return nullptr;
+        dftu_series* out = dftu_series_compare(as_int, op, rhs);
+        dftu_series_free(as_int);
+        return out;
+    }
     if (!is_numeric_dispatchable(phys)) return nullptr;
     if (op < static_cast<std::int32_t>(CmpOp::Gt) ||
         op > static_cast<std::int32_t>(CmpOp::Ne))
@@ -416,6 +424,20 @@ dftu_series* dftu_series_compare_series(const dftu_series* a,
         return nullptr;
     const std::int64_t n = a->length;
     const TypeId ta = physical_type(a->type), tb = physical_type(b->type);
+    if (ta == TypeId::Bool || tb == TypeId::Bool) {
+        // As pandas: a bool compares as the number 0 or 1.
+        dftu_series* ia =
+            ta == TypeId::Bool ? dftu_series_cast(a, DFTU_TYPE_INT64) : nullptr;
+        dftu_series* ib =
+            tb == TypeId::Bool ? dftu_series_cast(b, DFTU_TYPE_INT64) : nullptr;
+        dftu_series* out =
+            (ta == TypeId::Bool && !ia) || (tb == TypeId::Bool && !ib)
+                ? nullptr
+                : dftu_series_compare_series(ia ? ia : a, ib ? ib : b, op);
+        if (ia) dftu_series_free(ia);
+        if (ib) dftu_series_free(ib);
+        return out;
+    }
     const bool bytes_a = narrow_varwidth_type(a->type) == TypeId::String ||
                          narrow_varwidth_type(a->type) == TypeId::Binary;
     const bool bytes_b = narrow_varwidth_type(b->type) == TypeId::String ||

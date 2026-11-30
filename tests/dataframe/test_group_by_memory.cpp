@@ -40,6 +40,9 @@ constexpr std::int64_t MANY = 15;
 // A word is what one group keeps per aggregation and the result takes
 // another; the rest is a state row's header word and the rows in flight.
 constexpr std::size_t BYTES_PER_AGG = 24;
+// A float sum keeps one more word while it folds: its Kahan compensation, as
+// pandas groupby keeps one.
+constexpr std::size_t BYTES_PER_FLOAT_SUM = BYTES_PER_AGG + 8;
 
 std::size_t live() { return memory::detail::Manager::get().root().live(); }
 
@@ -216,14 +219,14 @@ TEST_CASE("group_by holds a word per group per aggregate") {
     CHECK(bytes_per_group_per_agg(false, false) <=
           static_cast<double>(BYTES_PER_AGG));
     CHECK(bytes_per_group_per_agg(true, false) <=
-          static_cast<double>(BYTES_PER_AGG));
+          static_cast<double>(BYTES_PER_FLOAT_SUM));
 }
 
 TEST_CASE("group_by on an Int32 key holds a word per group per aggregate") {
     // A key narrower than 8 bytes takes the same plain fold, not one that
     // keeps a whole field stat per group and column.
     CHECK(bytes_per_group_per_agg(true, true) <=
-          static_cast<double>(BYTES_PER_AGG));
+          static_cast<double>(BYTES_PER_FLOAT_SUM));
 }
 
 namespace {
@@ -529,10 +532,9 @@ TEST_CASE("group_by folds integer aggregates over many groups exactly") {
 
 namespace {
 
-// Float sums and counts over N rows with `keys` distinct keys, against a
-// serial fold in row order: bit for bit where the by-key driver runs (`exact`),
-// to a tolerance where the lanes do, which associate differently.
-void check_float_sums(std::int64_t keys, bool exact) {
+// Float sums and counts over N rows with `keys` distinct keys, bit for bit
+// against a Kahan fold in row order, as pandas groupby sums.
+void check_float_sums(std::int64_t keys) {
     constexpr std::int64_t N = 200000;
     dstd::Vector<double> fv(N);
     const KeyedRows rows =
@@ -548,23 +550,32 @@ void check_float_sums(std::int64_t keys, bool exact) {
                                       GroupAgg{Agg::Count, "f", "n"}};
     DataFrame out = dftu_utils_test::ok(df.group_by("g", aggs));
 
-    dstd::HashMap<std::int64_t, double> sum;
+    // pandas groupby sum: Kahan in row order (groupby.pyx group_sum).
+    struct Kahan {
+        double sum = 0.0, comp = 0.0;
+    };
+    dstd::HashMap<std::int64_t, Kahan> acc;
     dstd::Vector<std::int64_t> first_seen;
     for (std::int64_t i = 0; i < N; ++i) {
-        const auto [it, fresh] = sum.try_emplace(key[i], 0.0);
+        const auto [it, fresh] = acc.try_emplace(key[i]);
         if (fresh) first_seen.push_back(key[i]);
-        if ((valid[i >> 3] >> (i & 7)) & 1) it->second += fv[i];
+        if (!((valid[i >> 3] >> (i & 7)) & 1)) continue;
+        Kahan& k = it->second;
+        const double y = fv[i] - k.comp;
+        const double t = k.sum + y;
+        k.comp = t - k.sum - y;
+        k.sum = t;
     }
+    dstd::HashMap<std::int64_t, double> sum;
+    for (const auto& [g, k] : acc) sum[g] = k.sum;
     REQUIRE(out.num_rows() == static_cast<std::int64_t>(first_seen.size()));
     std::int64_t bad = 0;
     for (std::int64_t g = 0; g < out.num_rows(); ++g) {
         const double want = sum[first_seen[static_cast<std::size_t>(g)]];
         const double got = out.column("sf").data<double>()[g];
-        const bool ok =
-            out.column("g").data<std::int64_t>()[g] ==
-                first_seen[static_cast<std::size_t>(g)] &&
-            (exact ? got == want
-                   : std::fabs(got - want) <= 1e-9 * std::fabs(want));
+        const bool ok = out.column("g").data<std::int64_t>()[g] ==
+                            first_seen[static_cast<std::size_t>(g)] &&
+                        got == want;
         bad += !ok;
     }
     CHECK(bad == 0);
@@ -572,22 +583,22 @@ void check_float_sums(std::int64_t keys, bool exact) {
 
 }  // namespace
 
-// The lanes start at once and lane 0's first 4096 rows estimate the groups;
-// at about 10000 the lanes are dropped and the by-key driver runs.
-TEST_CASE("group_by drops the lanes for many groups and sums in row order") {
-    check_float_sums(60000, true);
+// A float sum takes the by-key driver for any group count, so it folds each
+// group's rows in row order as pandas does.
+TEST_CASE("group_by sums floats as pandas for many groups") {
+    check_float_sums(60000);
 }
 
-TEST_CASE("group_by keeps the lanes for few groups") {
-    check_float_sums(500, false);
+TEST_CASE("group_by sums floats as pandas for few groups") {
+    check_float_sums(500);
 }
 
-TEST_CASE("group_by keeps the lanes just under the many-group estimate") {
-    check_float_sums(8500, false);
+TEST_CASE("group_by sums floats as pandas just under the many-group estimate") {
+    check_float_sums(8500);
 }
 
-TEST_CASE("group_by drops the lanes just over the many-group estimate") {
-    check_float_sums(12000, true);
+TEST_CASE("group_by sums floats as pandas just over the many-group estimate") {
+    check_float_sums(12000);
 }
 
 namespace {

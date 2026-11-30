@@ -743,7 +743,7 @@ class GroupReader {
         c.res = mem_->calls->try_reserve(bytes);
         if (c.res) {
             c.mem = std::move(cur_);
-            if (last) c.mem.shrink_to_fit();
+            if (last) dstd::shrink_to_fit(c.mem);
             cur_ = {};
         } else {
             coro::BlockingRegion blocking;
@@ -754,7 +754,7 @@ class GroupReader {
             c.spilled = true;
             c.offset = *at;
             cur_.clear();
-            if (last) cur_.shrink_to_fit();
+            if (last) dstd::shrink_to_fit(cur_);
         }
         chunks.push_back(std::move(c));
         return {};

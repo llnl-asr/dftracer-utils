@@ -119,8 +119,11 @@ coro::AsyncGenerator<dstd::Result<Trace>> ReplayEngine::stream_traces(
 
 coro::CoroTask<dstd::Result<void>> ReplayEngine::replay_file(
     dstd::Path file, Lane& lane, std::size_t channel_capacity) {
-    coro::Channel<Trace> ch_instance(channel_capacity);
-    auto* channel = &ch_instance;
+    // On the heap: a coroutine frame holds only the default new alignment,
+    // and a channel is aligned to a cache line.
+    auto ch_instance =
+        dstd::make_unique<coro::Channel<Trace>>(channel_capacity);
+    auto* channel = ch_instance.get();
 
     // Run producer and consumer concurrently via when_all rather than spawning
     // them inside a nested scope: the extra spawn-and-return coroutine layer

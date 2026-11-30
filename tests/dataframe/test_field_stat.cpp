@@ -4,7 +4,10 @@
 #include <doctest/doctest.h>
 
 #include <bit>
+#include <cmath>
 #include <cstdint>
+#include <initializer_list>
+#include <limits>
 
 using namespace dftracer::utils;
 
@@ -81,5 +84,39 @@ TEST_SUITE("FieldStat") {
         a.merge(b);
         CHECK(a.domain == dataframe::FieldStatDomain::I64);
         CHECK(a.esum == 7);
+    }
+
+    TEST_CASE("an infinite value makes the variance NaN, as pandas") {
+        const double inf = std::numeric_limits<double>::infinity();
+        dataframe::FieldStat one;
+        one.add(inf);
+        CHECK(std::isnan(one.variance(false)));
+        CHECK(std::isnan(one.variance(true)));
+        dataframe::FieldStat two;
+        two.add(1.0);
+        two.add(-inf);
+        CHECK(std::isnan(two.variance(true)));
+        CHECK(std::isnan(two.stddev(true)));
+    }
+
+    TEST_CASE("a merge with an infinite value gives a NaN variance") {
+        // numpy.var of any split of [1, inf, 2, 3] or [inf, -inf] is NaN.
+        const double inf = std::numeric_limits<double>::infinity();
+        const auto merged = [](std::initializer_list<double> l,
+                               std::initializer_list<double> r) {
+            dataframe::FieldStat a, b;
+            for (double x : l) a.add(x);
+            for (double x : r) b.add(x);
+            a.merge(b);
+            return a;
+        };
+        for (const auto& s :
+             {merged({1.0, inf}, {2.0, 3.0}), merged({1.0, 2.0}, {inf, 3.0}),
+              merged({inf}, {-inf}), merged({1.0}, {inf})}) {
+            CHECK(std::isnan(s.variance(true)));
+            CHECK(std::isnan(s.variance(false)));
+            CHECK(std::isnan(s.skewness()));
+            CHECK(std::isnan(s.kurtosis()));
+        }
     }
 }

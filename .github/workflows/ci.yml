@@ -23,6 +23,8 @@ jobs:
       code: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_all && 'true') || steps.filter.outputs.code }}
       coverage: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_all && 'true') || steps.filter.outputs.coverage }}
       web: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_all && 'true') || steps.filter.outputs.web }}
+      # Only Python files changed: one test shard per OS, the wheels and no C++-only jobs.
+      python_only: ${{ steps.filter.outputs.code == 'true' && steps.native.outputs.native != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -53,13 +55,26 @@ jobs:
             web:
               - 'web/**'
               - '.github/workflows/ci.yml'
+      # A file matches only when it matches every pattern, so `native` is any
+      # change outside the Python package, its tests and the docs.
+      - uses: dorny/paths-filter@v4
+        id: native
+        if: github.event_name != 'workflow_dispatch' || !inputs.run_all
+        with:
+          predicate-quantifier: every
+          filters: |
+            native:
+              - '!python/**'
+              - '!tests/python/**'
+              - '!docs/**'
+              - '!**/*.md'
 
   # The plugin ABI must not lose a line that a released tag published unless
   # the abi major in VERSION moved. fetch-depth 0 brings the tags it compares
   # against; ctest `plugin_abi_manifest` guards the rest of the work.
   abi-manifest:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -123,12 +138,12 @@ jobs:
     secrets: inherit
     with:
       os: ubuntu-22.04
-      shard_list: "[1,2,3,4]"
+      shard_list: ${{ needs.changes.outputs.python_only == 'true' && '[1]' || '[1,2,3,4]' }}
       shards: 4
 
   test-single-ubuntu-22-04:
     needs: [changes, deps-ubuntu-22-04, web]
-    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.coverage == 'true'
+    if: (needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true') || needs.changes.outputs.coverage == 'true'
     permissions:
       contents: read
       actions: write
@@ -203,7 +218,7 @@ jobs:
     secrets: inherit
     with:
       os: ubuntu-22.04-arm
-      shard_list: "[1,2,3]"
+      shard_list: ${{ needs.changes.outputs.python_only == 'true' && '[1]' || '[1,2,3]' }}
       shards: 3
 
   test-ubuntu-24-04:
@@ -216,7 +231,7 @@ jobs:
     secrets: inherit
     with:
       os: ubuntu-24.04
-      shard_list: "[1,2,3]"
+      shard_list: ${{ needs.changes.outputs.python_only == 'true' && '[1]' || '[1,2,3]' }}
       shards: 3
 
   test-macos:
@@ -229,12 +244,12 @@ jobs:
     secrets: inherit
     with:
       os: macos-latest
-      shard_list: "[1,2,3,4]"
+      shard_list: ${{ needs.changes.outputs.python_only == 'true' && '[1]' || '[1,2,3,4]' }}
       shards: 4
 
   valgrind:
     needs: [changes, deps-ubuntu-24-04, web]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true'
     permissions:
       contents: read
       actions: write

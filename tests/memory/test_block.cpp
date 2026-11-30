@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/memory/block.h>
+#include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <doctest/doctest.h>
 
@@ -245,10 +246,18 @@ TEST_CASE("an owned block is charged its whole allocation") {
          {std::size_t{0}, std::size_t{1}, std::size_t{256} << 10,
           (std::size_t{3} << 20) + 1}) {
         CAPTURE(size);
-        // aligned_alloc takes a multiple of the alignment.
-        const std::size_t expected =
-            (header + size + BLOCK_PADDING + BLOCK_ALIGN - 1) / BLOCK_ALIGN *
-            BLOCK_ALIGN;
+        // The heap's charge for the header, the payload and the padding.
+        const std::size_t request = header + size + BLOCK_PADDING;
+        std::size_t expected = 0;
+        {
+            PoolHandle same = root().child("same_request");
+            REQUIRE(same);
+            Scope s{*same};
+            void* p = allocate(request, BLOCK_ALIGN);
+            expected = same->live();
+            deallocate(p, request);
+        }
+        CHECK(expected >= request);
         PoolHandle pool = root().child("charged");
         REQUIRE(pool);
         BlockRef block;

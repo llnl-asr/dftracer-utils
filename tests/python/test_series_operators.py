@@ -71,7 +71,7 @@ def test_true_division_widens_integers_to_float():
     assert (6 / dft.Series([2, 3])).to_list() == [3.0, 2.0]
 
 
-@pytest.mark.parametrize("bad", ["a", True, None, [1], object()])
+@pytest.mark.parametrize("bad", ["a", None, [1], object()])
 @pytest.mark.parametrize("op", [operator.add, operator.sub, operator.mul, operator.truediv])
 def test_a_non_number_operand_is_not_implemented(op, bad):
     with pytest.raises(TypeError):

@@ -11,7 +11,10 @@
 #include <dftracer/utils/dataframe/internal/expr_windows.h>
 #include <dftracer/utils/dataframe/internal/fingerprint.h>
 #include <dftracer/utils/dataframe/internal/float_divmod.h>
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>     // scalar_as
+#include <dftracer/utils/dataframe/internal/temporal_arith.h>
+#include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/kernels/string_ops.h>  // str_pattern
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/udf_registry.h>
@@ -1006,6 +1009,32 @@ bool is_int_type(TypeId t) {
     }
 }
 
+// Whether an int literal fits an integer column of `t`, as numpy 2 asks
+// before it computes in the column's type.
+bool int_literal_fits(TypeId t, const dftu_scalar& v) {
+    if (v.kind == DFTU_SCALAR_TAG_U64) return t == TypeId::Uint64;
+    if (v.kind != DFTU_SCALAR_TAG_I64) return true;
+    const std::int64_t x = v.value.i;
+    switch (t) {
+        case TypeId::Int8:
+            return x >= INT8_MIN && x <= INT8_MAX;
+        case TypeId::Int16:
+            return x >= INT16_MIN && x <= INT16_MAX;
+        case TypeId::Int32:
+            return x >= INT32_MIN && x <= INT32_MAX;
+        case TypeId::Uint8:
+            return x >= 0 && x <= UINT8_MAX;
+        case TypeId::Uint16:
+            return x >= 0 && x <= UINT16_MAX;
+        case TypeId::Uint32:
+            return x >= 0 && x <= UINT32_MAX;
+        case TypeId::Uint64:
+            return x >= 0;
+        default:
+            return true;
+    }
+}
+
 bool is_num_type(TypeId t) {
     return is_int_type(t) || t == TypeId::Float32 || t == TypeId::Float64;
 }
@@ -1052,6 +1081,19 @@ class Compiler {
     // so the rest of the walk is harmless; the caller reads error() after it.
     bool failed() const { return !error_.empty(); }
     const dstd::String& error() const { return error_; }
+
+    // Compiles both operands of `n` and passes each through `as` for `who`;
+    // false when either type is unknown.
+    bool operands(const ExprNode* n, Val& a, Val& b,
+                  Val (Compiler::*as)(Val, dstd::StringView),
+                  dstd::StringView who) {
+        Val a0 = compile(n->a.get());
+        Val b0 = compile(n->b.get());
+        if (is_unknown(a0) || is_unknown(b0)) return false;
+        a = (this->*as)(a0, who);
+        b = (this->*as)(b0, who);
+        return true;
+    }
 
     Val compile(const ExprNode* n) {
         if (failed()) return unknown_val();
@@ -1156,11 +1198,10 @@ class Compiler {
                         scalar(TypeId::Bool)};
             }
             case ExprKind::Logical: {
-                Val a0 = compile(n->a.get());
-                Val b0 = compile(n->b.get());
-                if (is_unknown(a0) || is_unknown(b0)) return unknown_val();
-                Val a = as_col(a0, "logical");
-                Val b = as_col(b0, "logical");
+                Val a;
+                Val b;
+                if (!operands(n, a, b, &Compiler::as_col, "logical"))
+                    return unknown_val();
                 return {false,
                         emit(OpLogical, a.slot, b.slot, n->i, {}),
                         TypeId::Bool,
@@ -1307,11 +1348,10 @@ class Compiler {
                 return col_val(emit(OpConstNull, -1, -1, n->i, {}), t);
             }
             case ExprKind::Arith: {
-                Val a0 = compile(n->a.get());
-                Val b0 = compile(n->b.get());
-                if (is_unknown(a0) || is_unknown(b0)) return unknown_val();
-                Val a = num(a0, "arithmetic");
-                Val b = num(b0, "arithmetic");
+                Val a;
+                Val b;
+                if (!operands(n, a, b, &Compiler::num, "arithmetic"))
+                    return unknown_val();
                 const TypeId t = arith_type(n->i, a.type, b.type);
                 return col_val(emit(OpArith, a.slot, b.slot, n->i, {}), t);
             }
@@ -1324,21 +1364,23 @@ class Compiler {
                 return col_val(emit(OpNeg, a.slot, -1, 0, {}), t);
             }
             case ExprKind::CmpExpr: {
-                Val a0 = compile(n->a.get());
-                Val b0 = compile(n->b.get());
-                if (is_unknown(a0) || is_unknown(b0)) return unknown_val();
-                Val a = operand(a0, "compare");
-                Val b = operand(b0, "compare");
+                Val a;
+                Val b;
+                if (!operands(n, a, b, &Compiler::operand, "compare"))
+                    return unknown_val();
                 same_domain(a, b, "compare");
                 return col_val(emit(OpCmpExpr, a.slot, b.slot, n->i, {}),
                                TypeId::Bool);
             }
             case ExprKind::Coalesce: {
-                Val a0 = compile(n->a.get());
-                Val b0 = compile(n->b.get());
-                if (is_unknown(a0) || is_unknown(b0)) return unknown_val();
-                Val a = operand(a0, "coalesce");
-                Val b = operand(b0, "coalesce");
+                Val a;
+                Val b;
+                if (!operands(n, a, b, &Compiler::operand, "coalesce"))
+                    return unknown_val();
+                if (!arms_agree(a, b))
+                    return fail(
+                        "expr: coalesce needs two temporal or decimal operands "
+                        "of one type, unit, timezone and scale");
                 const TypeId t = common_type(a, b, "coalesce");
                 // Presence is the operand's own: a value that does not fit
                 // `t` is a null result, not a reason to move on to `b`.
@@ -1350,14 +1392,13 @@ class Compiler {
                 op.a = a.slot;
                 op.b = b.slot;
                 op.c = present;
-                return col_val(emit_op(op), t);
+                return {false, emit_op(op), t, {}, full_of(a, b, t)};
             }
             case ExprKind::Extreme: {
-                Val a0 = compile(n->a.get());
-                Val b0 = compile(n->b.get());
-                if (is_unknown(a0) || is_unknown(b0)) return unknown_val();
-                Val a = operand(a0, "least/greatest");
-                Val b = operand(b0, "least/greatest");
+                Val a;
+                Val b;
+                if (!operands(n, a, b, &Compiler::operand, "least/greatest"))
+                    return unknown_val();
                 same_domain(a, b, "least/greatest");
                 const TypeId t = common_type(a, b, "least/greatest");
                 return col_val(emit(OpExtreme, a.slot, b.slot, n->i, {}), t);
@@ -1389,11 +1430,10 @@ class Compiler {
                 return col_val(emit(OpLog, a.slot, -1, 0, {}), TypeId::Float64);
             }
             case ExprKind::Pow: {
-                Val a0 = compile(n->a.get());
-                Val b0 = compile(n->b.get());
-                if (is_unknown(a0) || is_unknown(b0)) return unknown_val();
-                Val a = num(a0, "pow");
-                Val b = num(b0, "pow");
+                Val a;
+                Val b;
+                if (!operands(n, a, b, &Compiler::num, "pow"))
+                    return unknown_val();
                 return col_val(emit(OpPow, a.slot, b.slot, 0, {}),
                                TypeId::Float64);
             }
@@ -1525,6 +1565,29 @@ class Compiler {
     dstd::Vector<dstd::SharedPtr<const UdfBinding>> bindings;
 
    private:
+    // The full DataType (unit, timezone, scale) of a select result of type
+    // `t`, from an operand column of that type, else the bare type. The select
+    // kernel keeps the arm's parameters; clip, fillna, the unary kernels and
+    // least/greatest do not.
+    static DataType full_of(const Val& a, const Val& b, TypeId t) {
+        if (!a.is_scalar && a.type == t) return a.full;
+        if (!b.is_scalar && b.type == t) return b.full;
+        return scalar(t);
+    }
+
+    // Two arms the select kernel can join: a temporal or decimal column only
+    // with a column of the same full type (unit, timezone, scale), never with
+    // a number, which cannot broadcast into it.
+    static bool arms_agree(const Val& a, const Val& b) {
+        const auto special = [](const Val& v) {
+            return !v.is_scalar &&
+                   (is_temporal_type(v.type) || v.type == TypeId::Decimal128 ||
+                    v.type == TypeId::Decimal256);
+        };
+        if (!special(a) && !special(b)) return true;
+        return !a.is_scalar && !b.is_scalar && a.full == b.full;
+    }
+
     static Val col_val(int slot, TypeId t) {
         return {false, slot, t, {}, scalar(t)};
     }
@@ -1729,10 +1792,6 @@ class Compiler {
             case StrFn::Rindex:
                 return col_val(emit_str_fn(n, a.slot, -1), TypeId::Int64);
             case StrFn::Get:
-                if (n->scalar.value.i < 0)
-                    return fail(
-                        "expr: get with a negative position needs a List "
-                        "column; use slice");
                 return col_val(emit_str_fn(n, a.slot, -1), TypeId::String);
             case StrFn::Cat: {
                 Val b = as_str(b0, "cat", false);
@@ -1785,12 +1844,134 @@ class Compiler {
         return a;
     }
 
+    // A cast to the column's own type keeps its parameters, as the kernel
+    // shares the column.
     Val cast(Val v, TypeId t) {
         return {false,
                 emit(OpCast, v.slot, -1, static_cast<std::int32_t>(t), {}),
                 t,
                 {},
-                scalar(t)};
+                !v.is_scalar && v.type == t ? v.full : scalar(t)};
+    }
+
+    // A temporal or text operand keeps the older rule: a float or a division
+    // makes Float64 (a text column casts), two other column types meet at
+    // Int64, else the column's type.
+    void old_binary_types(int op, Val& a, Val& b, TypeId& out_type) {
+        const bool rf =
+            op == static_cast<int>(BinaryOp::Div) || is_float(a) || is_float(b);
+        if (rf) {
+            promote_float(a);
+            promote_float(b);
+            const auto narrow = [](const Val& v) {
+                return v.is_scalar || v.type == TypeId::Float32;
+            };
+            out_type =
+                narrow(a) && narrow(b) ? TypeId::Float32 : TypeId::Float64;
+        } else if (!a.is_scalar && !b.is_scalar && a.type != b.type) {
+            a = cast(a, TypeId::Int64);
+            b = cast(b, TypeId::Int64);
+            out_type = TypeId::Int64;
+        } else {
+            out_type = a.is_scalar ? b.type : a.type;
+        }
+    }
+
+    // The type the arithmetic kernel gives (kernels/arithmetic.cpp): numpy's
+    // result type for two columns and its weak-scalar rule for a literal. A
+    // true division of two integral operands widens them to Float64 first.
+    bool numeric_binary_types(int op, Val& a, Val& b, TypeId& out_type) {
+        const bool div = op == static_cast<int>(BinaryOp::Div);
+        const auto integral = [](const Val& v) {
+            if (v.is_scalar) return v.scalar.kind != DFTU_SCALAR_TAG_F64;
+            return v.type == TypeId::Bool || is_signed_int_id(v.type) ||
+                   is_unsigned_int_id(v.type);
+        };
+        if (div && integral(a) && integral(b)) {
+            promote_float(a);
+            promote_float(b);
+            out_type = TypeId::Float64;
+            return true;
+        }
+        if (!a.is_scalar && !b.is_scalar) {
+            if (a.type == b.type && (a.type == TypeId::Decimal128 ||
+                                     a.type == TypeId::Decimal256)) {
+                // Decimal256 * and / run in Float64 (no exact 512-bit path).
+                const bool exact = a.type == TypeId::Decimal128 ||
+                                   op == static_cast<int>(BinaryOp::Add) ||
+                                   op == static_cast<int>(BinaryOp::Sub);
+                out_type = exact ? a.type : TypeId::Float64;
+                return true;
+            }
+            out_type = numpy_result_type(a.type, b.type);
+            if (out_type == TypeId::Bool) {
+                if (op == static_cast<int>(BinaryOp::Sub))
+                    return fail_false(
+                        "expr: boolean subtract is not supported, use ^ or ~");
+                if (div) out_type = TypeId::Float64;
+            }
+            return true;
+        }
+        const Val& c = a.is_scalar ? b : a;
+        Val& lit = a.is_scalar ? a : b;
+        const TypeId col = numpy_result_type(c.type, c.type);
+        if (lit.scalar.kind == DFTU_SCALAR_TAG_F64) {
+            out_type = is_float_id(col) ? col : TypeId::Float64;
+            return true;
+        }
+        out_type = col == TypeId::Bool ? TypeId::Int64 : col;
+        // The float kernels read the scalar as a double.
+        if (is_float_id(out_type)) {
+            lit.scalar = to_f64_scalar(lit.scalar);
+            return true;
+        }
+        if (!int_literal_fits(out_type, lit.scalar))
+            return fail_false(
+                dstd::fmt<"expr: an int literal is out of range "
+                          "for a {} column">(type_name(out_type)));
+        return true;
+    }
+
+    // A temporal column with another column or a number, by the kernel's
+    // rule (internal/temporal_arith.h): Timestamp + Duration is a Timestamp,
+    // Timestamp - Timestamp a Duration, a Duration scales by an int; any other
+    // pairing (a plain number column, a float factor) fails here, not at run
+    // time.
+    Val compile_temporal(int op, const Val& a, const Val& b) {
+        const auto top = static_cast<TemporalOp>(op);
+        dstd::Optional<TemporalResult> res;
+        if (!a.is_scalar && !b.is_scalar)
+            res = temporal_binop_result(
+                a.full.id, a.full.time_unit(), a.full.timezone(), b.full.id,
+                b.full.time_unit(), b.full.timezone(), top);
+        else if (b.is_scalar || op == static_cast<int>(BinaryOp::Mul))
+            res = temporal_scalarop_result(
+                (a.is_scalar ? b : a).full.id,
+                (a.is_scalar ? b : a).full.time_unit(), top);
+        const Val& lit = a.is_scalar ? a : b;
+        if (res && lit.is_scalar && lit.scalar.kind == DFTU_SCALAR_TAG_F64)
+            return fail(
+                "expr: a duration scales by an integer, not a float (the tick "
+                "kernels would truncate it)");
+        if (!res) {
+            const auto name = [](const Val& v) -> dstd::StringView {
+                return v.is_scalar ? "a number" : type_name(v.type);
+            };
+            return fail(dstd::fmt<"expr: arithmetic of {} and {} is not "
+                                  "defined">(name(a), name(b)));
+        }
+        DataType full;
+        full.id = res->id;
+        full.set_time_unit(res->unit);
+        if (res->id == TypeId::Timestamp) full.set_timezone(res->timezone);
+        int slot;
+        if (!a.is_scalar && !b.is_scalar)
+            slot = emit(COL_OP[op], a.slot, b.slot, 0, {});
+        else if (!a.is_scalar)
+            slot = emit(SCALAR_OP[op], a.slot, -1, 0, b.scalar);
+        else
+            slot = emit(SCALAR_OP[op], b.slot, -1, 0, a.scalar);
+        return {false, slot, res->id, {}, std::move(full)};
     }
 
     Val compile_binary(const ExprNode* n) {
@@ -1799,20 +1980,38 @@ class Compiler {
         Val b = compile(n->b.get());
         if (is_unknown(a) || is_unknown(b)) return unknown_val();
         if (a.is_scalar && b.is_scalar) return fold(op, a.scalar, b.scalar);
+        // A Float16 column computes in Float32 here (exact), so the root type
+        // is the type the kernel gives.
+        if (!a.is_scalar && a.type == TypeId::Float16)
+            a = cast(a, TypeId::Float32);
+        if (!b.is_scalar && b.type == TypeId::Float16)
+            b = cast(b, TypeId::Float32);
 
-        const bool rf =
-            op == static_cast<int>(BinaryOp::Div) || is_float(a) || is_float(b);
+        const auto text = [](const Val& v) {
+            return !v.is_scalar &&
+                   (v.type == TypeId::String || v.type == TypeId::LargeString);
+        };
+        if (text(a) && text(b)) {
+            if (op != static_cast<int>(BinaryOp::Add))
+                return fail("expr: two text columns take only +");
+            return col_val(emit(OpConcat, a.slot, b.slot, 0, {}),
+                           TypeId::String);
+        }
+        if ((!a.is_scalar && is_temporal_type(a.type)) ||
+            (!b.is_scalar && is_temporal_type(b.type)))
+            return compile_temporal(op, a, b);
+
         TypeId out_type;
-        if (rf) {
-            promote_float(a);
-            promote_float(b);
-            out_type = TypeId::Float64;
-        } else if (!a.is_scalar && !b.is_scalar && a.type != b.type) {
-            a = cast(a, TypeId::Int64);
-            b = cast(b, TypeId::Int64);
-            out_type = TypeId::Int64;
-        } else {
-            out_type = a.is_scalar ? b.type : a.type;
+        const auto numeric = [](const Val& v) {
+            return v.is_scalar || v.type == TypeId::Bool ||
+                   is_float_id(v.type) || is_signed_int_id(v.type) ||
+                   is_unsigned_int_id(v.type) || v.type == TypeId::Decimal128 ||
+                   v.type == TypeId::Decimal256;
+        };
+        if (!numeric(a) || !numeric(b)) {
+            old_binary_types(op, a, b, out_type);
+        } else if (!numeric_binary_types(op, a, b, out_type)) {
+            return unknown_val();
         }
 
         if (!a.is_scalar && !b.is_scalar)
@@ -1939,8 +2138,13 @@ class Compiler {
             if (str_arm) {
                 if (a.is_scalar || b.is_scalar || a.type != b.type)
                     return fail(
-                        "expr: select needs two String columns for a "
-                        "String arm");
+                        "expr: select needs two text columns of one type");
+            } else if (((!a.is_scalar && is_temporal_type(a.type)) ||
+                        (!b.is_scalar && is_temporal_type(b.type))) &&
+                       !arms_agree(a, b)) {
+                return fail(
+                    "expr: select needs two temporal or decimal arms of one "
+                    "type, unit, timezone and scale");
             } else if (is_float(a) || is_float(b)) {
                 const bool a32 = !a.is_scalar && a.type == TypeId::Float32;
                 const bool b32 = !b.is_scalar && b.type == TypeId::Float32;
@@ -1958,6 +2162,10 @@ class Compiler {
                     b = cast(b, ft);
                 }
             } else {
+                if (!arms_agree(a, b))
+                    return fail(
+                        "expr: select needs two temporal or decimal arms of "
+                        "one type, unit, timezone and scale");
                 const TypeId t = a.is_scalar        ? b.type
                                  : b.is_scalar      ? a.type
                                  : a.type == b.type ? a.type
@@ -1973,7 +2181,7 @@ class Compiler {
         op.a = a.slot;
         op.b = b.slot;
         op.c = c.slot;
-        return {false, emit_op(op), a.type, {}, scalar(a.type)};
+        return {false, emit_op(op), a.type, {}, full_of(a, b, a.type)};
     }
 
     Val fold(int op, dftu_scalar a, dftu_scalar b) {
@@ -1991,9 +2199,10 @@ class Compiler {
         } else {
             std::int64_t x = a.value.i, y = b.value.i;
             r.kind = DFTU_SCALAR_TAG_I64;
-            r.value.i = op == 0   ? x + y
-                        : op == 1 ? x - y
-                        : op == 2 ? x * y
+            r.value.i = op == 0   ? wrap_add(x, y)
+                        : op == 1 ? wrap_sub(x, y)
+                        : op == 2 ? wrap_mul(x, y)
+                        : y == -1 ? wrap_neg(x)
                                   : (y != 0 ? x / y : 0);
         }
         return {true, -1, TypeId::Int64, r,
@@ -2053,6 +2262,11 @@ class Compiler {
     Val fail(dstd::String message) {
         if (error_.empty()) error_ = std::move(message);
         return unknown_val();
+    }
+
+    bool fail_false(dstd::String message) {
+        fail(std::move(message));
+        return false;
     }
 
     dstd::Span<const DataType> input_types_;
@@ -2521,9 +2735,7 @@ dftracer::utils::dstd::Optional<double> dbl_arith(ArithOp op, double a,
             return of_double(float_floordiv(a, b));
         case ArithOp::Mod: {
             if (b == 0) return dftracer::utils::dstd::nullopt;
-            double rem = std::fmod(a, b);
-            if (rem != 0 && (rem < 0) != (b < 0)) rem += b;
-            return of_double(rem);
+            return of_double(float_mod(a, b));
         }
     }
     return dftracer::utils::dstd::nullopt;
@@ -3451,11 +3663,27 @@ Series str_fn_eval(const SlotOp& op, const Series& a, const Series* b,
         case StrFn::Repeat:
             return Series{dftu_series_str_repeat(h, i0)};
         case StrFn::SliceReplace: {
-            Series head{dftu_series_str_slice(h, 0, i0)};
-            Series tail{
-                i1 == std::numeric_limits<std::int64_t>::min()
-                    ? dftu_series_str_slice(h, 0, 0)
-                    : dftu_series_str_slice(h, i1, std::int64_t{1} << 62)};
+            constexpr std::int64_t END =
+                std::numeric_limits<std::int64_t>::max();
+            Series head{dftu_series_str_slice_stop(h, 0, i0)};
+            Series tail{dftu_series_str_slice(h, 0, 0)};
+            if (i1 != std::numeric_limits<std::int64_t>::min()) {
+                // As pandas: an empty [start, stop) keeps the row from start.
+                Series picked{dftu_series_str_slice_stop(h, i0, i1)};
+                Series after{dftu_series_str_slice_stop(h, i1, END)};
+                Series from{dftu_series_str_slice_stop(h, i0, END)};
+                if (!picked.handle() || !after.handle() || !from.handle())
+                    return Series{};
+                Series lens{dftu_series_str_len_bytes(picked.handle())};
+                if (!lens.handle()) return Series{};
+                dftu_scalar zero{};
+                zero.kind = DFTU_SCALAR_TAG_I64;
+                Series empty{
+                    dftu_series_compare(lens.handle(), DFTU_CMP_EQ, zero)};
+                if (!empty.handle()) return Series{};
+                tail = Series{dftu_series_where(empty.handle(), from.handle(),
+                                                after.handle())};
+            }
             if (!head.handle() || !tail.handle()) return Series{};
             const Series mid = str_const(op.text, len, error);
             Series hm{dftu_series_str_cat(head.handle(), mid.handle())};
@@ -3463,7 +3691,8 @@ Series str_fn_eval(const SlotOp& op, const Series& a, const Series* b,
             return Series{dftu_series_str_cat(hm.handle(), tail.handle())};
         }
         case StrFn::Split:
-            return Series{dftu_series_str_split(h, t, tn)};
+            return Series{dftu_series_str_split_n(
+                h, t, tn, i0, static_cast<std::int32_t>(i1))};
         case StrFn::Partition:
             return Series{dftu_series_str_partition(h, t, tn, 0)};
         case StrFn::RPartition:
@@ -3512,12 +3741,16 @@ Series str_fn_eval(const SlotOp& op, const Series& a, const Series* b,
         case StrFn::Join:
             return Series{dftu_series_list_join(h, t, tn)};
         case StrFn::Get: {
-            Series piece{dftu_series_str_slice(h, i0, 1)};
-            Series lens{dftu_series_str_len_bytes(h)};
+            // Character i0, from the end when negative; null past either end.
+            constexpr std::int64_t END =
+                std::numeric_limits<std::int64_t>::max();
+            const std::int64_t stop = i0 == -1 || i0 == END ? END : i0 + 1;
+            Series piece{dftu_series_str_slice_stop(h, i0, stop)};
+            Series lens{dftu_series_str_len_chars(h)};
             if (!piece.handle() || !lens.handle()) return Series{};
             dftu_scalar bound{};
             bound.kind = DFTU_SCALAR_TAG_I64;
-            bound.value.i = i0;
+            bound.value.i = i0 < 0 ? -(i0 + 1) : i0;
             Series cond{dftu_series_compare(lens.handle(), DFTU_CMP_GT, bound)};
             const Series nulls = Series::nulls(TypeId::String, len);
             if (!cond.handle()) return Series{};
@@ -3939,17 +4172,21 @@ struct Program {
     Compiler c;
     dstd::Vector<Series> flat;  // the inputs the program loads, shared
     dstd::Vector<int> finals;   // the slot of each root
+    dstd::Vector<TypeId> final_types;
 };
 
 dstd::Result<dstd::UniquePtr<Program>> compile_program(
     dstd::Span<const Expr> roots, dstd::Span<const Series* const> inputs) {
     auto p = dstd::make_unique<Program>(roots, inputs);
     p->finals.reserve(roots.size());
+    p->final_types.reserve(roots.size());
     for (const Expr& root : p->roots) {
         if (!root.valid())
             return common::make_error(common::ErrorCode::InvalidArgument,
                                       "expr: null expression");
-        p->finals.push_back(p->c.column(p->c.compile(root.node().get())).slot);
+        const Val v = p->c.column(p->c.compile(root.node().get()));
+        p->finals.push_back(v.slot);
+        p->final_types.push_back(v.type);
         if (p->c.failed())
             return common::make_error(common::ErrorCode::InvalidArgument,
                                       p->c.error());
@@ -4105,6 +4342,10 @@ dstd::Result<ExprWindows> ExprWindows::compile(
     impl->program = std::move(*compiled);
     impl->cancel = udf_cancel();
     return ExprWindows(std::move(impl));
+}
+
+dstd::Span<const TypeId> ExprWindows::types() const {
+    return impl_->program->final_types;
 }
 
 dstd::Result<dstd::Vector<Series>> ExprWindows::eval(std::int64_t offset,

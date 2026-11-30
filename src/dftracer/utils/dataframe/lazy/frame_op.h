@@ -423,6 +423,7 @@ inline constexpr dstd::StringView ELEMENTWISE_COLUMN_OPS[] = {
     "dftu.series.str_replace",
     "dftu.series.str_replace_all",
     "dftu.series.str_slice",
+    "dftu.series.str_slice_stop",
     "dftu.series.str_pad_start",
     "dftu.series.str_pad_end",
     "dftu.series.str_zfill",

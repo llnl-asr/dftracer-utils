@@ -666,11 +666,17 @@ DFTU_EXPORT dftu_series* dftu_series_str_replace_all(const dftu_series* v,
                                                      int32_t pat_len,
                                                      const char* repl,
                                                      int32_t repl_len);
-/** Substring by BYTE offset. `start` may be negative (from the end); a negative
- * `length` means "to the end". Bounds are clamped. String column, nulls
- * preserved. */
+/** Substring by character offset. `start` may be negative (from the end); a
+ * negative `length` means "to the end". Bounds are clamped. String column,
+ * nulls preserved. */
 DFTU_EXPORT dftu_series* dftu_series_str_slice(const dftu_series* v,
                                                int64_t start, int64_t length);
+/** The characters `[start, stop)` of each row, as Python's `s[start:stop]`:
+ * a negative bound counts from the end and INT64_MAX as `stop` is the end.
+ * String column, nulls preserved. */
+DFTU_EXPORT dftu_series* dftu_series_str_slice_stop(const dftu_series* v,
+                                                    int64_t start,
+                                                    int64_t stop);
 /** Left/right pad to `width` bytes with `fill` (rows already >= width are
  * unchanged). String column, nulls preserved. */
 DFTU_EXPORT dftu_series* dftu_series_str_pad_start(const dftu_series* v,
@@ -687,6 +693,14 @@ DFTU_EXPORT dftu_series* dftu_series_str_zfill(const dftu_series* v,
 DFTU_EXPORT dftu_series* dftu_series_str_split(const dftu_series* v,
                                                const char* sep,
                                                int32_t sep_len);
+/** As dftu_series_str_split, at most `max_splits` splits per row (none or a
+ * negative count: every one), from the end when `from_right` (Python's
+ * str.rsplit). */
+DFTU_EXPORT dftu_series* dftu_series_str_split_n(const dftu_series* v,
+                                                 const char* sep,
+                                                 int32_t sep_len,
+                                                 int64_t max_splits,
+                                                 int32_t from_right);
 /** The element count of each row of a FLAT List column, Int64; a null list
  * stays null. NULL if `v` is not a FLAT List. */
 DFTU_EXPORT dftu_series* dftu_series_list_len(const dftu_series* v);
@@ -1165,7 +1179,8 @@ DFTU_EXPORT dftu_series* dftu_series_sign(const dftu_series* v);
 DFTU_EXPORT dftu_series* dftu_series_negate(const dftu_series* v);
 
 /** First discrete difference x[i]-x[i-1] (same type) and percent change
- * (x[i]-x[i-1])/x[i-1] (Float64); row 0 is null in both. */
+ * x[i]/x[i-1] - 1 (Float64, Float32 for a Float32 column; a Duration takes
+ * the ratio of its ticks); row 0 is null in both. */
 DFTU_EXPORT dftu_series* dftu_series_diff(const dftu_series* v);
 DFTU_EXPORT dftu_series* dftu_series_pct_change(const dftu_series* v);
 
@@ -2051,7 +2066,7 @@ DFTU_EXPORT dftu_expr* dftu_expr_str_replace(const dftu_expr* a,
                                              const char* from, int32_t from_len,
                                              const char* to, int32_t to_len,
                                              int32_t all);
-/** The byte substring [start, start + len) of each row. */
+/** The character substring [start, start + len) of each row. */
 DFTU_EXPORT dftu_expr* dftu_expr_str_slice(const dftu_expr* a, int64_t start,
                                            int64_t len);
 /** Membership in `values` (borrowed for the call; the node shares its

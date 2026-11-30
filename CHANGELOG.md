@@ -9,7 +9,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Changed
 
+- Make `Series` and `DataFrame` arithmetic take numpy's result type, such as Int8 for `int8 // 3`, Int16 for an Int8 and a UInt8 column, Float32 for a Float32 and an Int16 column and Float16 for Float16 arithmetic, where it widened to Int64, Float64 or Float32.
+  An int outside a narrow integer column's range raises `OverflowError`, and an integer to a negative integer power raises `ValueError`, as in numpy, where they wrapped or gave a missing value.
+- Make an expression refuse an int literal outside a narrow integer column, such as `col("u8") + -1`, where it wrapped.
+- Take part in arithmetic with a bool column or a bool scalar, such as `s + True` or `5 - bool_series`, as numpy, where it raised `TypeError`.
+- Make expression arithmetic in `DataFrame.eval`, `with_columns` and lazy plans take numpy's result type, such as Int16 for an Int8 and an Int16 column and Float64 for a UInt64 and an Int64 column, where it gave Int64 and could wrap.
+- Take part in a `DataFrame` arithmetic op with a Float16 column, which the op left out.
+- Take column buffers from the library heap, not the C library, so a lazy `filter` then `group_by` on glibc keeps no more memory at its peak than the eager steps, and the memory hard limit covers column buffers.
 - Run string and math ops on a dictionary column once per distinct value and keep the codes, make `null_count` count null dictionary entries, and make `group_by` read a null dictionary entry as the null key, as the flat column does.
+- Make `DataFrame.eval` and `DataFrame.query` answer as pandas `eval` on the nullable dtypes `Int64`, `string` and `boolean`.
+  A comparison of a null text cell with another column now gives null, `"v" in s` tests `s.isin(["v"])` and not a substring, a `None` in an `isin` list matches the null rows of a text column only, and `== None`, a text column against a number and a Bool against a number now give an answer where they raised.
+  `mask` now replaces a row whose condition is null, `where` and `mask` work on a text column, a missing fill value keeps the null, and an order compare of text with a number raises.
+  An `in` list with a missing value or a Bool variable gives the answer of `isin`, where pandas 3 gives another.
+  `+` joins two text values, `+True` and `-True` are 1 and -1, and a LargeString column answers as a String column.
 - Make `DataFrame.query(expr)` take the pandas syntax of `DataFrame.eval` and keep the rows of `df[df.eval(expr)]`.
   Pass a duql predicate as `query(duql=...)`, which replaces the `dsl=` keyword and the positional duql text.
   A positional `not in` now keeps the null rows, as pandas does, where duql drops them.
@@ -163,6 +175,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Added
 
+- Add `@f(...)` calls of a Python function to `DataFrame.eval` and `query`, as pandas `eval` runs them: each argument is a constant, a variable or the Series of its text, and the function gives a Series or a scalar.
 - Add per-element counts to `Series.repeat`, as `np.repeat(values, counts)` takes.
 - Add a cast of a value column to a `list<T>` type, which gives one-value lists, and `list<T>` names for every scalar item type (`large_string`, `large_binary`, `float16`, dates, times, `timestamp[unit, tz=zone]`, `duration[unit]`, `decimal128`).
 - Make `Series.where` and `mask` take an arm of empty lists of another item type.
@@ -234,6 +247,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Add `concat` and `unpivot` of `large_list`, `fixed_size_list` and `map` columns, such as a column read from several Parquet row groups.
 - Keep a nested column of several Arrow batches as chunks on import, with no copy, in place of joining it.
 - Add casts between `string` and `large_string`, and between `binary` and `large_binary`, that keep the bytes and rewrite only the offsets.
+- Add `Series.fmax` and `Series.fmin`, the row-wise larger or smaller value where a missing value loses, as `numpy.fmax` and `numpy.fmin`.
+  A numpy scalar keeps its dtype in the result type, and a Python integer out of the column range raises `OverflowError`, as in numpy.
+- Add `n` to `str.split` and `str.rsplit`, on a Series and in an expression, as pandas, where `rsplit` takes the splits from the end.
 
 ### Removed
 
@@ -260,8 +276,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
-- Fix `Series.sum` and `mean` of a float column to add in numpy's pairwise order, so the result has the bits `np.sum` gives with numpy 2.3 and later (a null counts as 0, as pandas sums); an older numpy adds a long array in blocks of 8192 values and can differ in the last bits.
-- Fix `DataFrame.eval` and `query` to give false for `==` and true for `!=` on a missing text cell, as a pandas `str` column does, to match the missing rows for a `None` in an `isin` or `in` list and to match nothing for a list value of another type than the column's.
+- Fix `str.slice`, `str.get`, `str.slice_replace`, `str.head` and `str.tail` to count characters, not bytes, as pandas and polars do, so a part never cuts a UTF-8 character and `to_list()` no longer raises `UnicodeDecodeError`; a negative `stop` of `str.slice` and a negative `str.get` position now count from the end of each row, `str.head(-n)` drops the last `n` characters and `str.slice_replace` takes `None` for `start` and `repl`, as pandas does.
+  `DataFrame.eval` takes `x.str[i]` on text.
+- Raise `DFTUtilsNotFoundError` for a `TraceViewer` or a `LiveTraceViewer` whose file or folder does not exist on every read path, such as `time_bucket`, a plain `collect` and `snapshot`, where it raised `DFTUtilsIOError` with "Not a gzip trace" or "cannot stat".
+- Fix `Series.sum` and `mean` of a float column to add in numpy's pairwise order, so the result has the bits pandas gives for a `Float64` column with numpy 2.3 and later: each run of values between two nulls is one pairwise sum.
+  An older numpy adds a long run in blocks of 8192 values and can differ in the last bits.
+- Fix a `group_by` sum or mean of a float column with text or integer keys to add with Kahan compensation in row order, so it gives the bits pandas `groupby` gives.
+- Fix a `Float32` sum and mean to add in float32 as pandas and polars do, and keep a `group_by` sum, mean, minimum, maximum, first or last of a `Float32` column `Float32`.
+- Fix the memory that a `group_by` and other steps keep on Linux, where spare vector capacity was not freed when exceptions are off.
+- Fix a `group_by` variance and standard deviation of a group with an infinity to give NaN as pandas does, where it gave infinity.
+- Fix `rolling(1).var()` and `rolling(1).std()`, which gave 0, to give a missing value as pandas and polars do.
+- Fix `Series.where` and `Series.mask` with an int outside the column's range to widen the type as pandas does, where a positive int wrapped and a negative one raised.
+- Fix `Series.where` and `Series.mask` on a Float32 column with a float `other`, which raised `ValueError`, and keep Float16 there as pandas does.
+- Fix `Series.rdiv`, `Series.full_like` and a group-by transform with an int outside the column's range, which wrapped (`300 / a uint8 Series` gave 44.0), to widen the type as pandas does.
+  A group-by transform with no keys now gives the aggregate's own type, such as Int64 for the sum of an Int8 column.
+- Fix `DataFrame.radd`, `rsub`, `rmul`, `rdiv`, `rfloordiv`, `rmod` and `rpow` with a scalar to compute as the `Series` op does, so `df.radd(2**63)` raises `OverflowError` where it gave a value.
+- Add `2 // df`, `2 % df` and `2 ** df` on a `DataFrame`, which raised `TypeError`.
+- Fix `//`, `%` and `**` of a float Series with an int outside the Int64 range, which raised `OverflowError`.
+- Let a `Series` or `DataFrame` arithmetic op take a numpy scalar, such as `s + np.int64(1)` or `df.rfloordiv(np.int64(3))`.
+  On a `Series` it gave a numpy array, and on a `DataFrame` it raised `TypeError`.
+- Fix `+`, `-`, `*`, `//`, `%` and `**` of a UInt64 Series with an int above the Int64 maximum, or of a float Series with an int outside the Int64 range, which raised `OverflowError`.
+  A negative int with an unsigned Series now raises `OverflowError` as in numpy, where it wrapped.
+- Fix a numpy scalar on the left of a `Series` or `DataFrame` op, such as `np.int64(3) // df`, which gave a numpy array or failed inside numpy.
+- Fix a lazy `col("a") / col("b")` over two integer columns, which divided as integers (1 / 2 gave 0), to give Float64 as its schema says, and make a lazy Bool - Bool raise an error in place of a crash.
+- Fix lazy and expression arithmetic of two temporal columns, such as a Timestamp plus a Duration, which gave raw Int64 ticks, to give the Timestamp or Duration the eager operators give; an undefined pairing such as a Timestamp times a Duration, a Timestamp plus an integer column or a Duration times a float now raises an error, where it gave raw ticks or a truncated factor.
+- Fix `pct_change` over a Duration, which failed in `Series.pct_change`, `col(...).pct_change()` and a `group_by` over a frame with a Duration column and returned the column unchanged in `DataFrame.pct_change`, to give the ratio of the ticks as pandas does.
+  `DataFrame.pct_change` over a date, time, timestamp, Bool or Float16 column now raises `TypeError`, where it kept the column or failed inside the kernel.
+  The lazy schema of `col(...).pct_change()` says Float64, or Float32 for a Float32 column.
+- Fix `unstack(fill_value=...)` of a large_string column, which took a number fill and failed on a text fill.
+- Fix `pct_change` of a ratio that is not exact, such as 3 to 7, which was 1 to 6 units in the last place off the pandas value, and keep a Float32 column Float32, as pandas does, where it gave Float64.
+- Make `Series.where`, `Series.mask` and `if_else` with a number on a temporal column raise an error, where they gave raw float ticks, and make `unstack(fill_value=0)` on a temporal column raise the `Invalid fill_value` error.
+  A NaN `other` of any float type in `Series.where` or `Series.mask` on a temporal column gives a null, as pandas gives NaT.
+- Fix a lazy `col("a") + col("b")` over two text columns, which failed in `with_columns`, to join the strings on every plan path.
+- Fix the schema of a lazy `//`, `%` or `**`, which said the input column's type, such as Int8 for an Int8 and an Int16 column, where the data was Int16.
+- Fix `Series.floordiv`, `mod` and `pow` with a numpy scalar such as `np.float32(1.5)`, which raised `TypeError`, and with a bool on a Bool Series, which gave Int64 where the operators give Int8.
+- Fix the schema of an expression such as `col("b") + 1` on a Bool column or `col("d") + 1` on a Decimal column, which said Bool or Decimal while the data was Int64 or Float64.
+- Fix `abs` of `-0.0` or a negative NaN in the last rows of a float column, which kept the sign, to clear it as numpy does.
+- Fix a float remainder of zero to take the divisor's sign, so `-2.0 % -1` gives `-0.0` as Python and numpy do, also in `DataFrame.eval`.
+- Fix integer `/`, `//` and `%` of the type's minimum by -1, which was undefined behaviour in C++, to wrap as numpy does.
+- Fix `coro::first_success` and the workload replay, which built a channel in a coroutine frame at an address short of its cache-line alignment.
+- Fix a `DataFrame` arithmetic op on a frame with no numeric column to raise `TypeError` as pandas does, where it gave an empty frame.
+- Fix comparing a `Bool` Series with a number or another `Bool` Series, which raised, so a bool compares as 0 or 1 as in pandas.
+- Fix `DataFrame.eval` and `query` to match nothing for a list value of another type than the column's in an `isin` or `in` list.
 - Fix the group-wise transforms (`cumcount`, `cumsum`, `cummax`, `cummin`, `diff`, `ffill`, `shift`) of a frame with no rows to keep their typed columns.
 - Fix a scalar assigned to a new column of a frame with no rows to keep the type of the value, and `Series` of an empty NumPy array to keep its type.
 - Fix `Series.isin` of a list that mixes text with other values to match the values of the column's own type, where it raised.

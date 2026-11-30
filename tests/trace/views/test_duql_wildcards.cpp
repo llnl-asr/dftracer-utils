@@ -157,14 +157,13 @@ TEST_SUITE("DuqlWildcards") {
         }
     }
 
-    TEST_CASE("a wildcard on a missing trace file reports the failed scan") {
+    TEST_CASE("a wildcard on a missing trace file reports the missing file") {
         TestEnvironment env(10);
         const dstd::Path gz = env.dir() / "absent.ndjson.gz";
         const auto v = view_of(gz);
         const dstd::String e = error_of(v, "select args.counters.*.p50");
-        CHECK(e.find("metadata read failed for " + dstd::String(gz.str())) !=
+        CHECK(e.find("File does not exist: " + dstd::String(gz.str())) !=
               dstd::String::npos);
-        CHECK(e.find("cannot stat") != dstd::String::npos);
     }
 
     TEST_CASE("the expanded comparisons prune chunks") {

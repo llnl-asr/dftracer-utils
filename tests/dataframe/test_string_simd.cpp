@@ -158,15 +158,25 @@ dstd::String r_zfill(dstd::StringView s, std::int64_t w) {
                                    s.substr(1));
     return dstd::fmt<"{}{}">(dstd::String(n, '0'), s);
 }
+// Characters: a byte that is not a UTF-8 continuation byte starts one.
 dstd::String r_slice(dstd::StringView s, std::int64_t start,
                      std::int64_t length) {
-    const auto len = static_cast<std::int64_t>(s.size());
+    dstd::Vector<std::size_t> starts;
+    for (std::size_t i = 0; i < s.size(); ++i)
+        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80)
+            starts.push_back(i);
+    const auto len = static_cast<std::int64_t>(starts.size());
     std::int64_t b = start < 0 ? start + len : start;
     b = std::clamp<std::int64_t>(b, 0, len);
     std::int64_t e = length < 0 ? len : b + length;
     e = std::clamp<std::int64_t>(e, b, len);
-    return dstd::String(
-        s.substr(static_cast<std::size_t>(b), static_cast<std::size_t>(e - b)));
+    auto at = [&](std::int64_t k) {
+        return k == len ? s.size() : starts[static_cast<std::size_t>(k)];
+    };
+    if (e <= b) return {};
+    // Bytes before the first character go with it.
+    const std::size_t from = b == 0 ? 0 : at(b);
+    return dstd::String(s.substr(from, at(e) - from));
 }
 dstd::Vector<dstd::String> r_split(dstd::StringView s, dstd::StringView sep) {
     if (sep.empty()) return {dstd::String(s)};
@@ -181,6 +191,41 @@ dstd::Vector<dstd::String> r_split(dstd::StringView s, dstd::StringView sep) {
         out.emplace_back(s.substr(pos, hit - pos));
         pos = hit + sep.size();
     }
+}
+// Python's str.split / str.rsplit with maxsplit `max` (<= 0: every split).
+dstd::Vector<dstd::String> r_split_n(dstd::StringView s, dstd::StringView sep,
+                                     std::int64_t max, bool right) {
+    if (sep.empty()) return {dstd::String(s)};
+    dstd::Vector<std::size_t> hits;
+    const auto room = [&] {
+        return max <= 0 || static_cast<std::int64_t>(hits.size()) < max;
+    };
+    if (!right) {
+        std::size_t pos = 0;
+        while (room()) {
+            const std::size_t hit = s.find(sep, pos);
+            if (hit == dstd::StringView::npos) break;
+            hits.push_back(hit);
+            pos = hit + sep.size();
+        }
+    } else {
+        std::size_t end = s.size();
+        while (room() && end >= sep.size()) {
+            const std::size_t hit = s.rfind(sep, end - sep.size());
+            if (hit == dstd::StringView::npos) break;
+            hits.push_back(hit);
+            end = hit;
+        }
+        std::reverse(hits.begin(), hits.end());
+    }
+    dstd::Vector<dstd::String> out;
+    std::size_t from = 0;
+    for (const std::size_t h : hits) {
+        out.emplace_back(s.substr(from, h - from));
+        from = h + sep.size();
+    }
+    out.emplace_back(s.substr(from));
+    return out;
 }
 dstd::Vector<dstd::String> r_partition(dstd::StringView s, dstd::StringView sep,
                                        bool right) {
@@ -514,6 +559,21 @@ TEST_SUITE("string simd") {
                     }
                     Series glued{dftu_series_list_join(parts.handle(), "", 0)};
                     REQUIRE(glued.valid());
+                }
+                for (const dstd::String sep : {",", "--", "aa", "ab", ""}) {
+                    for (const std::int64_t max : {-1, 0, 1, 2, 5}) {
+                        for (int right : {0, 1}) {
+                            Series parts{dftu_series_str_split_n(
+                                s.handle(), sep.data(),
+                                static_cast<std::int32_t>(sep.size()), max,
+                                right)};
+                            REQUIRE(parts.valid());
+                            check_list_rows(
+                                parts, in, [&](dstd::StringView row) {
+                                    return r_split_n(row, sep, max, right != 0);
+                                });
+                        }
+                    }
                 }
                 for (const dstd::String sep : {",", "--", "ab", "abc"}) {
                     for (int right : {0, 1}) {

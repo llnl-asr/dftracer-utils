@@ -151,6 +151,14 @@ Arithmetic and the numpy-like protocol
       Binary ``Series`` ops need FLAT numeric columns of equal length. Scalar
       arithmetic converts the scalar to the column's element type.
 
+Arithmetic (``+ - * / // % **``) takes numpy's result type.
+A Python int or bool keeps an integer or float column's type, so an Int8 column with ``3`` stays Int8.
+An int outside a narrow integer column's range raises ``OverflowError``.
+Two columns meet at numpy's common type, such as Int16 for Int8 and UInt8 and Float32 for Float32 and Int16.
+Float16 computes in Float32 and rounds back to Float16.
+An integer to a negative integer power raises ``ValueError``.
+An integer ``//`` or ``%`` by zero gives a missing value, where pandas gives ``inf`` for ``//`` and ``NaN`` for ``%``.
+
 Reducers
 ---------
 
@@ -297,6 +305,9 @@ Null and fill rules:
      - Rule
    * - ``where(cond, other)``, ``mask(cond, other)``
      - Take a null ``other`` (``None`` or ``pd.NA``) to set selected rows to null while keeping the column type.
+       An int ``other`` outside the column's range widens the column as pandas 3 does, such as uint8 with ``-1`` to Int16 and uint64 with ``-1`` to Float64.
+       A value past both the Int64 and UInt64 range widens to Float64 and rounds.
+       On a numeric column, ``full_like(v)`` widens the same way for an int outside the column's range.
    * - ``clip``
      - Takes one bound (``clip(lower=0)`` or ``clip(upper=b)``).
        Preserves nulls.

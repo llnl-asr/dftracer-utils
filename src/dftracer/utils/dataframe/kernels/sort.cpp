@@ -188,22 +188,9 @@ std::uint64_t sortable_f64(double f) {
     return u ^ ((u >> 63) ? ~0ULL : 0x8000000000000000ULL);
 }
 
-constexpr std::int64_t PACK_GRAIN = std::int64_t{1} << 16;
-
-// An Int64 index column of `n` rows filled from `at(i)` in parallel, straight
-// into the column's buffer.
 template <class At>
 Series index_column(std::int64_t n, At at) {
-    auto* out = new dftu_series();
-    out->type = TypeId::Int64;
-    out->encoding = Encoding::Flat;
-    out->length = n;
-    out->data = new_buffer(static_cast<std::size_t>(n) * sizeof(std::int64_t));
-    auto* d = reinterpret_cast<std::int64_t*>(writable(out->data));
-    parallel_for(n, PACK_GRAIN, [&](std::int64_t b, std::int64_t e) {
-        for (std::int64_t i = b; i < e; ++i) d[i] = at(i);
-    });
-    return Series{out};
+    return Series{dftu_int64_column(n, at)};
 }
 
 // The first k of `num` words in sorted order. Both degenerate ends are kept
@@ -275,7 +262,7 @@ Series argsort_pack32(std::int64_t n, bool descending, std::int64_t k,
             return static_cast<std::int64_t>(static_cast<std::uint32_t>(p));
         });
     Scratch<std::uint64_t> packed(static_cast<std::size_t>(n));
-    parallel_for(n, PACK_GRAIN, [&](std::int64_t b, std::int64_t e) {
+    parallel_for(n, FILL_GRAIN, [&](std::int64_t b, std::int64_t e) {
         for (std::int64_t i = b; i < e; ++i)
             packed[static_cast<std::size_t>(i)] = pack(i);
     });
@@ -319,7 +306,7 @@ Series argsort_pack64(std::int64_t n, bool descending, std::int64_t k,
                 return static_cast<std::int64_t>(p.lo);
             });
     Scratch<hwy::uint128_t> packed(static_cast<std::size_t>(n));
-    parallel_for(n, PACK_GRAIN, [&](std::int64_t b, std::int64_t e) {
+    parallel_for(n, FILL_GRAIN, [&](std::int64_t b, std::int64_t e) {
         for (std::int64_t i = b; i < e; ++i)
             packed[static_cast<std::size_t>(i)] = pack(i);
     });

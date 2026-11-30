@@ -285,12 +285,11 @@ def test_cat_without_another_column_is_the_aggregate():
         col("s").cat("x")
 
 
-def test_get_on_a_string_needs_a_non_negative_position():
-    df = DataFrame.from_dict({"s": ["abc"]})
-    with pytest.raises(Exception, match="negative"):
-        df.with_columns(o=col("s").get(-1))
-    # On a list it counts from the end.
-    assert df.with_columns(o=col("s").split("b").get(-1))["o"].to_list() == ["c"]
+def test_get_counts_from_the_end_for_a_negative_position():
+    df = DataFrame.from_dict({"s": ["abc", ""]})
+    assert df.with_columns(o=col("s").get(-1))["o"].to_list() == ["c", None]
+    # On a list too.
+    assert df.with_columns(o=col("s").split("b").get(-1))["o"].to_list() == ["c", ""]
 
 
 def test_a_fill_character_is_one_ascii_character():
@@ -320,13 +319,11 @@ def test_chained_methods_compose():
     assert _both(df, expr) == ["__-World", "_____Foo", None]
 
 
-def test_rsplit_is_split_as_the_eager_one_is():
-    # Both scan from the left, so a separator that overlaps itself splits as
-    # split() does; Python's rsplit scans from the right and would give
-    # ["a-", "b"] here. For any other separator the parts are the same.
+def test_rsplit_scans_from_the_right_as_the_eager_one_does():
+    # A separator that overlaps itself splits where Python's rsplit does.
     df = DataFrame.from_dict({"s": ["a---b"]})
-    assert df["s"].str.rsplit("--").to_list() == [["a", "-b"]]
-    assert df.with_columns(o=col("s").rsplit("--"))["o"].to_list() == [["a", "-b"]]
+    assert df["s"].str.rsplit("--").to_list() == [["a-", "b"]]
+    assert df.with_columns(o=col("s").rsplit("--"))["o"].to_list() == [["a-", "b"]]
 
 
 _REGEX_REPLACE_CASES = [

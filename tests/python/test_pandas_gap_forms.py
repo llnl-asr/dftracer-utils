@@ -1615,10 +1615,35 @@ def _arith_outcome(f):
     return None, out.dtype.name.lower(), out.to_list()
 
 
-def _same_outcome(want, got) -> bool:
+# numpy's pow on x86 runs its own SIMD math, which can differ from libm in the
+# last bit, so ** compares floats within 2 ulps of the result type.
+_POW_ULPS = 2
+
+
+def _ulp_eq(got, want, dtype: str, ulps: int = _POW_ULPS) -> bool:
+    if len(got) != len(want):
+        return False
+    for x, y in zip(got, want):
+        finite = (
+            isinstance(x, float) and isinstance(y, float) and math.isfinite(x) and math.isfinite(y)
+        )
+        if finite:
+            tol = ulps * float(np.spacing(np.array(abs(y), dtype=dtype)))
+            if not math.isfinite(tol) or abs(x - y) > tol:
+                return False
+        elif not _nan_eq([x], [y]):
+            return False
+    return True
+
+
+def _same_outcome(want, got, ulps: int = 0) -> bool:
     if want[0] is not None or got[0] is not None:
         return want[0] is not None and got[0] is not None
-    return want[1] == got[1] and _nan_eq(got[2], want[2])
+    if want[1] != got[1]:
+        return False
+    if ulps and want[1].startswith("float"):
+        return _ulp_eq(got[2], want[2], want[1], ulps)
+    return _nan_eq(got[2], want[2])
 
 
 @pytest.mark.skipif(not (_NUMPY_2 and _PANDAS_3), reason="NEP 50 and pandas 3 result types")
@@ -1638,7 +1663,7 @@ def test_arithmetic_with_a_scalar_takes_numpys_type_and_values(dtype, op):
             if _pandas_only(left, op, right):
                 continue
             want, got = _arith_outcome(pf), _arith_outcome(sf)
-            if not _same_outcome(want, got):
+            if not _same_outcome(want, got, _POW_ULPS if op == "**" else 0):
                 bad.append(f"{left} {op} {right}: pandas {want[1:]} ours {got[1:]}")
     assert not bad, "\n".join(bad)
 
@@ -1658,7 +1683,7 @@ def test_arithmetic_of_two_columns_takes_numpys_type_and_values(dtype, op):
         q = pd.Series(values, dtype=other)
         want = _arith_outcome(lambda q=q: f(p, q))
         got = _arith_outcome(lambda q=q: f(s, Series.from_pandas(q)))
-        if not _same_outcome(want, got):
+        if not _same_outcome(want, got, _POW_ULPS if op == "**" else 0):
             bad.append(f"{dtype} {op} {other}: pandas {want[1:]} ours {got[1:]}")
     assert not bad, "\n".join(bad)
 
@@ -1968,7 +1993,10 @@ def test_a_named_op_takes_a_numpy_scalar_as_pandas(method, value):
     got = getattr(Series.from_pandas(p), method)(value)
     want = getattr(p, method)(value)
     assert got.dtype.name.lower() == str(want.dtype)
-    assert got.to_list() == want.tolist()
+    if method == "pow":
+        assert _ulp_eq(got.to_list(), want.tolist(), str(want.dtype))
+    else:
+        assert got.to_list() == want.tolist()
 
 
 @pytest.mark.skipif(not _NUMPY_2, reason="pandas on numpy 1 divides a big int as objects")

@@ -99,8 +99,30 @@ dstd::String tmp(dstd::StringView stem, std::size_t i) {
     return dstd::fmt<"__dftu_{}_{}__">(stem, i);
 }
 
+bool is_temporal_column(const LazyFrame& p, dstd::StringView c) {
+    for (const Field& f : p.output_schema().fields)
+        if (f.name == c) return is_temporal_type(f.type.id);
+    return false;
+}
+
+// `c - c`: zero (NaN for an infinite or NaN float) where `c` is present and
+// null where it is not, as `to` when `c` is temporal (its difference is a
+// Duration, which a number column cannot take).
+Expr zero_or_null(const LazyFrame& p, dstd::StringView c, TypeId to) {
+    const Expr zero = ref(p, c) - ref(p, c);
+    return is_temporal_column(p, c) ? expr_cast(to, zero) : zero;
+}
+
+// The running extremes keep the column's type, so `out + (c - c)` adds a
+// Duration to a Duration or a Timestamp.
 Expr keep_null(const LazyFrame& p, dstd::StringView c, dstd::StringView out) {
     return ref(p, out) + (ref(p, c) - ref(p, c));
+}
+
+// The running sum and product of a temporal column are Int64 ticks.
+Expr keep_null_ticks(const LazyFrame& p, dstd::StringView c,
+                     dstd::StringView out) {
+    return ref(p, out) + zero_or_null(p, c, TypeId::Int64);
 }
 
 // One window column per value column, then the rows back in input order and
@@ -198,8 +220,9 @@ dstd::Result<LazyFrame> ranked(const LazyFrame& plan,
                 break;
             }
         }
-        out = out.with_column(tmp("res", i), expr_cast(TypeId::Float64, value) +
-                                                 (ref(out, c) - ref(out, c)));
+        out = out.with_column(tmp("res", i),
+                              expr_cast(TypeId::Float64, value) +
+                                  zero_or_null(out, c, TypeId::Float64));
     }
     out = out.sort_by(ROW);
     for (std::size_t i = 0; i < columns.size(); ++i)
@@ -301,14 +324,14 @@ dstd::Result<LazyFrame> composed_transform(const LazyFrame& plan,
                 [](dstd::CStringView c, dstd::CStringView o) {
                     return spec(DFTU_WINDOW_RUNNING_SUM, c, o);
                 },
-                keep_null);
+                keep_null_ticks);
         case GroupwiseOp::CumProd:
             return per_value_column(
                 plan, keys, Agg::Sum,
                 [](dstd::CStringView c, dstd::CStringView o) {
                     return spec(DFTU_WINDOW_RUNNING_PROD, c, o);
                 },
-                keep_null);
+                keep_null_ticks);
         case GroupwiseOp::CumMax:
             return per_value_column(
                 plan, keys, Agg::Max,
@@ -357,7 +380,14 @@ dstd::Result<LazyFrame> composed_transform(const LazyFrame& plan,
                     return spec(DFTU_WINDOW_LAG, c, o, 1);
                 },
                 [](const LazyFrame& p, dstd::StringView c, dstd::StringView o) {
-                    return (ref(p, c) - ref(p, o)) / ref(p, o);
+                    // c / o - 1, rounded as pandas rounds it. A Duration
+                    // over a Duration is refused; its change is the tick
+                    // ratio.
+                    if (is_temporal_column(p, c))
+                        return expr_cast(TypeId::Float64, ref(p, c)) /
+                                   expr_cast(TypeId::Float64, ref(p, o)) -
+                               lit(1.0);
+                    return ref(p, c) / ref(p, o) - lit(1.0);
                 });
         case GroupwiseOp::Rank:
             return ranked(plan, keys, method, ascending);

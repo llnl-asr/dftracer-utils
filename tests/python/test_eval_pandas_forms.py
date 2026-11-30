@@ -439,12 +439,13 @@ def test_a_dict_closure_stays_in_the_engine():
     assert got.to_list() == [False, True, False, True]
 
 
-def test_an_at_function_is_not_inlined():
+def test_an_at_function_is_called_on_the_column():
     def helper(x):
         return x * 10
 
-    with pytest.raises(DFTUtilsTranspileError, match="@fn"):
-        _ours().eval("@fn(io_cat)", local_dict={"fn": helper})
+    ours = _ours()
+    got = ours.eval("@fn(io_cat)", local_dict={"fn": helper})
+    assert _values(got) == [v * 10 for v in _values(ours["io_cat"])]
 
 
 def test_a_folded_at_name_is_its_variable():

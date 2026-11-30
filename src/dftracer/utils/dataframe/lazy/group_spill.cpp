@@ -3,6 +3,7 @@
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
+#include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -608,13 +609,14 @@ class GroupByDynamicCursor : public Cursor {
                     time_col_, ts, last_);
             if (!seen_) {
                 if (origin_min_) origin_ = ts;
-                start0_ = origin_ + floor_to_multiple(ts - origin_, every_);
+                start0_ = wrap_add(
+                    origin_, floor_to_multiple(wrap_sub(ts, origin_), every_));
                 seen_ = true;
             }
             last_ = ts;
-            for (std::int64_t k = (ts - start0_) / every_; k >= 0; --k) {
-                const std::int64_t s = start0_ + k * every_;
-                if (s <= ts - period_) break;
+            for (std::int64_t k = wrap_sub(ts, start0_) / every_; k >= 0; --k) {
+                const std::int64_t s = wrap_add(start0_, wrap_mul(k, every_));
+                if (s <= wrap_sub(ts, period_)) break;
                 keyv.push_back(s);
                 rowsv.push_back(i);
             }

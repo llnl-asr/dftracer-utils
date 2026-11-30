@@ -73,6 +73,7 @@ std::size_t agg_approx_bytes(const AggState& st) {
     total += st.counts.capacity() * sizeof(std::uint64_t);
     total += st.fstats.capacity() * sizeof(FieldStat);
     total += st.light.capacity() * sizeof(std::uint64_t);
+    total += st.light_comp.capacity() * sizeof(double);
     if (st.has_fl) {
         total +=
             (st.fl_first.size() + st.fl_last.size()) * sizeof(std::uint64_t);
@@ -206,7 +207,9 @@ DataType agg_output_type(AggOp op, const DataType& value, double param) {
             case FieldStatDomain::U64:
                 return scalar(TypeId::Uint64);
             case FieldStatDomain::F64:
-                return scalar(TypeId::Float64);
+                // pandas keeps a Float32 sum, minimum or maximum Float32.
+                return scalar(value_type == TypeId::Float32 ? TypeId::Float32
+                                                            : TypeId::Float64);
             default:
                 return scalar(TypeId::Int64);
         }
@@ -227,6 +230,7 @@ DataType agg_output_type(AggOp op, const DataType& value, double param) {
             return value_type == TypeId::String ? scalar(TypeId::String)
                                                 : widened();
         case AggOp::Mean:
+            if (value_type == TypeId::Float32) return scalar(TypeId::Float32);
             return value_type == TypeId::Timestamp ||
                            value_type == TypeId::Duration
                        ? value

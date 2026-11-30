@@ -109,6 +109,18 @@ TEST_CASE("Vector copies, moves and grows like std::vector") {
     CHECK(view[9] == 10);
 }
 
+TEST_CASE("shrink_to_fit frees the capacity past the size") {
+    dstd::Vector<std::uint64_t> v;
+    v.reserve(1000);
+    for (std::uint64_t i = 0; i < 10; ++i) v.push_back(i);
+    dstd::shrink_to_fit(v);
+    CHECK(v.capacity() == 10);
+    CHECK(v == dstd::Vector<std::uint64_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+    v.clear();
+    dstd::shrink_to_fit(v);
+    CHECK(v.capacity() == 0);
+}
+
 TEST_CASE("String behaves as std::string and keeps the small buffer") {
     memory::PoolHandle pool = root().child("strings");
     memory::detail::Scope s{*pool};

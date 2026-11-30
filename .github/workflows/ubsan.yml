@@ -10,7 +10,7 @@ jobs:
   ubsan:
     permissions:
       contents: read
-      actions: write
+      actions: read
     name: UBSan (dataframe and coro tests)
     runs-on: ubuntu-24.04
     timeout-minutes: 120

@@ -3,12 +3,14 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/decimal_arith.h>
+#include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
 #include <dftracer/utils/dataframe/internal/temporal_arith.h>
-#include <dftracer/utils/dataframe/internal/type_promotion.h>
 #include <dftracer/utils/dataframe/kernels/arithmetic.h>
 #include <dftracer/utils/dataframe/parallel.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -26,6 +28,7 @@
 #include <hwy/highway.h>
 // clang-format off
 #include <dftracer/utils/dataframe/internal/simd_loops-inl.h>
+#include <dftracer/utils/dataframe/internal/wrapping.h>
 // clang-format on
 
 HWY_BEFORE_NAMESPACE();
@@ -39,7 +42,7 @@ struct AddOp {
     }
     template <class T>
     static T Scalar(T a, T b) {
-        return static_cast<T>(a + b);
+        return wrap_add(a, b);
     }
 };
 struct SubOp {
@@ -49,7 +52,7 @@ struct SubOp {
     }
     template <class T>
     static T Scalar(T a, T b) {
-        return static_cast<T>(a - b);
+        return wrap_sub(a, b);
     }
 };
 struct MulOp {
@@ -59,7 +62,7 @@ struct MulOp {
     }
     template <class T>
     static T Scalar(T a, T b) {
-        return static_cast<T>(a * b);
+        return wrap_mul(a, b);
     }
 };
 struct DivOp {
@@ -111,6 +114,16 @@ struct Kernel {
     }
 };
 
+// `a / b` for a non-zero `b`; the type's minimum over -1 wraps to itself as
+// numpy's does, where C++ leaves it undefined.
+template <class T>
+T int_div(T a, T b) {
+    if constexpr (std::is_signed_v<T>) {
+        if (b == T{-1}) return wrap_neg(a);
+    }
+    return static_cast<T>(a / b);
+}
+
 // Division: floats use the SIMD hwy::HWY_NAMESPACE::Div; integers have no SIMD
 // divide, so a scalar loop with a divide-by-zero guard (result 0). The DSL
 // promotes to double before dividing, so the integer path is a defensive
@@ -124,7 +137,7 @@ void DivImpl(const void* av, const void* bv, void* ov, std::size_t n) {
         const T* b = static_cast<const T*>(bv);
         T* out = static_cast<T*>(ov);
         for (std::size_t i = 0; i < n; ++i)
-            out[i] = b[i] != 0 ? static_cast<T>(a[i] / b[i]) : T{0};
+            out[i] = b[i] == 0 ? T{0} : int_div(a[i], b[i]);
     }
 }
 
@@ -138,7 +151,7 @@ void DivSImpl(const void* av, dftu_scalar sc, void* ov, std::size_t n) {
         T* out = static_cast<T*>(ov);
         const T s = scalar_as<T>(sc);
         for (std::size_t i = 0; i < n; ++i)
-            out[i] = s != 0 ? static_cast<T>(a[i] / s) : T{0};
+            out[i] = s == 0 ? T{0} : int_div(a[i], s);
     }
 }
 
@@ -238,40 +251,52 @@ bool is_decimal_type(TypeId t) {
     return t == TypeId::Decimal128 || t == TypeId::Decimal256;
 }
 
-bool is_float_type(TypeId t) {
-    return t == TypeId::Float32 || t == TypeId::Float64;
-}
-bool is_signed_int_type(TypeId t) {
-    return t == TypeId::Int8 || t == TypeId::Int16 || t == TypeId::Int32 ||
-           t == TypeId::Int64;
-}
-bool is_unsigned_int_type(TypeId t) {
-    return t == TypeId::Uint8 || t == TypeId::Uint16 || t == TypeId::Uint32 ||
-           t == TypeId::Uint64;
+// `col` as a new column of `to`, or null when it is already that type.
+dftu_series* cast_or_null(const dftu_series* col, TypeId to, bool& failed) {
+    failed = false;
+    if (col->type == to) return nullptr;
+    dftu_series* out = dftu_series_cast(col, static_cast<dftu_dtype>(to));
+    failed = out == nullptr;
+    return out;
 }
 
-// numpy/pandas array-array result_type for a numeric binary op: widen within
-// the same signedness, promote a float/int mix to Float64, and promote a
-// signed/unsigned mix to Float64 unless the signed side is strictly wider (so
-// it already covers the unsigned side's range).
-TypeId promote_common(TypeId a, TypeId b) {
-    if (a == b) return a;
-    if (is_float_type(a) || is_float_type(b)) return TypeId::Float64;
-    const std::size_t wa = byte_width(a).value_or(0);
-    const std::size_t wb = byte_width(b).value_or(0);
-    if (is_signed_int_type(a) && is_signed_int_type(b)) return wa >= wb ? a : b;
-    if (is_unsigned_int_type(a) && is_unsigned_int_type(b))
-        return wa >= wb ? a : b;
-    TypeId signed_t = is_signed_int_type(a) ? a : b;
-    TypeId unsigned_t = is_unsigned_int_type(a) ? a : b;
-    return byte_width(signed_t).value_or(0) > byte_width(unsigned_t).value_or(0)
-               ? signed_t
-               : TypeId::Float64;
+// `out` as `result` when the kernel computed it in another type (Float32 for
+// Float16, Uint8 for Bool); frees `out` and returns the cast.
+dftu_series* narrow_to(dftu_series* out, TypeId result) {
+    if (!out || out->type == result) return out;
+    dftu_series* narrowed =
+        dftu_series_cast(out, static_cast<dftu_dtype>(result));
+    dftu_series_free(out);
+    return narrowed;
+}
+
+// Runs the kernel of `op` (one of the dispatched entry points, given in Add,
+// Sub, Mul, Div order) over `a` and `b` into `out`, all of out's type.
+template <class Kernel, class B>
+void run_op(BinOp op, Kernel add, Kernel sub, Kernel mul, Kernel div,
+            const dftu_series& a, B b, dftu_series& out) {
+    const std::int32_t t = static_cast<std::int32_t>(out.type);
+    const void* pa = a.data.data();
+    void* po = writable(out.data);
+    const std::size_t n = static_cast<std::size_t>(a.length);
+    switch (op) {
+        case BinOp::Add:
+            return add(t, pa, b, po, n);
+        case BinOp::Sub:
+            return sub(t, pa, b, po, n);
+        case BinOp::Mul:
+            return mul(t, pa, b, po, n);
+        case BinOp::Div:
+            return div(t, pa, b, po, n);
+    }
 }
 
 // See temporal_scalarop_result (temporal_arith.h) for the rule.
 dftu_series* temporal_scalar_op(const dftu_series* a, dftu_scalar s, BinOp op) {
-    auto res = temporal_scalarop_result(a->type, a->time_unit(), op);
+    // The int64 tick kernels would truncate a float factor.
+    auto res = s.kind == DFTU_SCALAR_TAG_F64
+                   ? dstd::nullopt
+                   : temporal_scalarop_result(a->type, a->time_unit(), op);
     if (!res) {
         DFTRACER_UTILS_LOG_ERROR(
             "arithmetic: scalar op not defined for temporal type '{}'",
@@ -293,51 +318,44 @@ dftu_series* temporal_scalar_op(const dftu_series* a, dftu_scalar s, BinOp op) {
     return out;
 }
 
-// Decimal-by-scalar deliberately stays on the lossy Float64 path below: a
-// bare scalar has no scale of its own to compute an exact target scale from.
+// numpy's weak-scalar rule: an int keeps the column's type (Int64 for Bool),
+// a float keeps a float column, else Float64. Float16 rounds the scalar to
+// half, computes in Float32 and rounds back, as numpy's half loops do. A
+// Decimal goes through Float64: a bare scalar has no scale of its own.
 dftu_series* scalar_op(const dftu_series* a, dftu_scalar s, BinOp op) {
     if (a->encoding != Encoding::Flat) return nullptr;
     if (is_temporal_type(a->type)) return temporal_scalar_op(a, s, op);
-    if (!is_numeric(a->type)) return nullptr;
+    if (!is_numeric(a->type) && a->type != TypeId::Bool) return nullptr;
 
-    // Float16 has no arithmetic kernel; Decimal128/256 have no exact one.
-    // Both promote here, once, before any dispatch below sees them.
-    dftu_series* promoted = nullptr;
-    a = promote_for_arithmetic(a, promoted);
-
-    dftu_series* casted = nullptr;
-    const dftu_series* src = a;
-    if (s.kind == DFTU_SCALAR_TAG_F64 && !is_float_type(a->type)) {
-        casted = dftu_series_cast(a, static_cast<dftu_dtype>(TypeId::Float64));
-        if (!casted) return nullptr;
-        src = casted;
+    // A Decimal column counts as Float64.
+    const TypeId col = numpy_result_type(a->type, a->type);
+    const TypeId result = s.kind == DFTU_SCALAR_TAG_F64
+                              ? (is_float_id(col) ? col : TypeId::Float64)
+                          : col == TypeId::Bool ? TypeId::Int64
+                                                : col;
+    const TypeId work = compute_type(result);
+    if (result == TypeId::Float16) {
+        const double d = s.kind == DFTU_SCALAR_TAG_F64 ? s.value.d
+                         : s.kind == DFTU_SCALAR_TAG_U64
+                             ? static_cast<double>(s.value.u)
+                             : static_cast<double>(s.value.i);
+        s.kind = DFTU_SCALAR_TAG_F64;
+        s.value.d = static_cast<double>(half_to_float(double_to_half(d)));
     }
+    bool failed = false;
+    dftu_series* casted = cast_or_null(a, work, failed);
+    if (failed) return nullptr;
+    const dftu_series* src = casted ? casted : a;
 
     auto* out = new_flat_like(*src, src->type,
                               static_cast<std::size_t>(src->length) *
                                   byte_width(src->type).value_or(0));
-
-    std::int32_t t = static_cast<std::int32_t>(src->type);
-    const void* pa = src->data.data();
-    void* po = writable(out->data);
-    std::size_t n = static_cast<std::size_t>(src->length);
-    switch (op) {
-        case BinOp::Add:
-            HWY_DYNAMIC_DISPATCH(AddScalarKernel)(t, pa, s, po, n);
-            break;
-        case BinOp::Sub:
-            HWY_DYNAMIC_DISPATCH(SubScalarKernel)(t, pa, s, po, n);
-            break;
-        case BinOp::Mul:
-            HWY_DYNAMIC_DISPATCH(MulScalarKernel)(t, pa, s, po, n);
-            break;
-        case BinOp::Div:
-            HWY_DYNAMIC_DISPATCH(DivScalarKernel)(t, pa, s, po, n);
-            break;
-    }
+    run_op(op, HWY_DYNAMIC_DISPATCH(AddScalarKernel),
+           HWY_DYNAMIC_DISPATCH(SubScalarKernel),
+           HWY_DYNAMIC_DISPATCH(MulScalarKernel),
+           HWY_DYNAMIC_DISPATCH(DivScalarKernel), *src, s, *out);
     if (casted) dftu_series_free(casted);
-    if (promoted) dftu_series_free(promoted);
-    return out;
+    return narrow_to(out, result);
 }
 
 // See temporal_binop_result (temporal_arith.h) for the rule table.
@@ -457,8 +475,9 @@ dftu_series* decimal_binop_exact(const dftu_series* a, const dftu_series* b,
                 auto rb = rescale_up_i128(vb, b->decimal_scale(), result_scale);
                 if (ra && rb) {
                     const I128 rhs = op == BinOp::Add ? *rb : -*rb;
-                    const I128 sum = *ra + rhs;
-                    const bool overflow = ((*ra ^ sum) & (rhs ^ sum)) < 0;
+                    I128 sum = 0;
+                    const bool overflow =
+                        dstd::bits::add_overflow(*ra, rhs, &sum);
                     if (!overflow && i128_fits_precision(sum, result_precision))
                         r = sum;
                 }
@@ -525,68 +544,49 @@ dftu_series* binop(const dftu_series* a, const dftu_series* b, BinOp op) {
         if (exact_supported) return decimal_binop_exact(a, b, op);
     }
 
-    if (!is_numeric(a->type) || !is_numeric(b->type)) return nullptr;
+    if ((!is_numeric(a->type) && a->type != TypeId::Bool) ||
+        (!is_numeric(b->type) && b->type != TypeId::Bool))
+        return nullptr;
 
-    const dftu_series* orig_a = a;
-    const dftu_series* orig_b = b;
-    dftu_series* promoted_a = nullptr;
-    dftu_series* promoted_b = nullptr;
-    a = promote_for_arithmetic(a, promoted_a);
-    b = promote_for_arithmetic(b, promoted_b);
-
-    dftu_series* casted_a = nullptr;
-    dftu_series* casted_b = nullptr;
-    const dftu_series* pa_src = a;
-    const dftu_series* pb_src = b;
-    if (a->type != b->type) {
-        TypeId common = promote_common(a->type, b->type);
-        if (a->type != common) {
-            casted_a = dftu_series_cast(a, static_cast<dftu_dtype>(common));
-            if (!casted_a) return nullptr;
-            pa_src = casted_a;
+    // numpy's result type; Bool + Bool and Bool * Bool are a logical or and
+    // and (a sum or product of 0 and 1 cast back to Bool), Bool - Bool is
+    // refused as numpy refuses it.
+    TypeId result = numpy_result_type(a->type, b->type);
+    TypeId work = compute_type(result);
+    if (result == TypeId::Bool) {
+        if (op == BinOp::Sub) {
+            DFTRACER_UTILS_LOG_ERROR(
+                "arithmetic: boolean subtract is not supported, use ^ or ~");
+            return nullptr;
         }
-        if (b->type != common) {
-            casted_b = dftu_series_cast(b, static_cast<dftu_dtype>(common));
-            if (!casted_b) {
-                if (casted_a) dftu_series_free(casted_a);
-                return nullptr;
-            }
-            pb_src = casted_b;
-        }
+        work = op == BinOp::Div ? TypeId::Float64 : TypeId::Uint8;
+        if (op == BinOp::Div) result = TypeId::Float64;
     }
 
+    bool failed = false;
+    dftu_series* casted_a = cast_or_null(a, work, failed);
+    if (failed) return nullptr;
+    dftu_series* casted_b = cast_or_null(b, work, failed);
+    if (failed) {
+        if (casted_a) dftu_series_free(casted_a);
+        return nullptr;
+    }
+    const dftu_series* pa_src = casted_a ? casted_a : a;
+    const dftu_series* pb_src = casted_b ? casted_b : b;
+
     auto* out = new dftu_series();
-    out->type = pa_src->type;
+    out->type = work;
     out->encoding = Encoding::Flat;
     out->length = pa_src->length;
     out->data = new_buffer(static_cast<std::size_t>(pa_src->length) *
-                           byte_width(pa_src->type).value_or(0));
-
-    std::int32_t t = static_cast<std::int32_t>(pa_src->type);
-    const void* pa = pa_src->data.data();
-    const void* pb = pb_src->data.data();
-    void* po = writable(out->data);
-    std::size_t n = static_cast<std::size_t>(pa_src->length);
-    switch (op) {
-        case BinOp::Add:
-            HWY_DYNAMIC_DISPATCH(AddKernel)(t, pa, pb, po, n);
-            break;
-        case BinOp::Sub:
-            HWY_DYNAMIC_DISPATCH(SubKernel)(t, pa, pb, po, n);
-            break;
-        case BinOp::Mul:
-            HWY_DYNAMIC_DISPATCH(MulKernel)(t, pa, pb, po, n);
-            break;
-        case BinOp::Div:
-            HWY_DYNAMIC_DISPATCH(DivKernel)(t, pa, pb, po, n);
-            break;
-    }
-    and_validity(orig_a, orig_b, out);
+                           byte_width(work).value_or(0));
+    run_op(op, HWY_DYNAMIC_DISPATCH(AddKernel), HWY_DYNAMIC_DISPATCH(SubKernel),
+           HWY_DYNAMIC_DISPATCH(MulKernel), HWY_DYNAMIC_DISPATCH(DivKernel),
+           *pa_src, pb_src->data.data(), *out);
+    and_validity(a, b, out);
     if (casted_a) dftu_series_free(casted_a);
     if (casted_b) dftu_series_free(casted_b);
-    if (promoted_a) dftu_series_free(promoted_a);
-    if (promoted_b) dftu_series_free(promoted_b);
-    return out;
+    return narrow_to(out, result);
 }
 
 }  // namespace

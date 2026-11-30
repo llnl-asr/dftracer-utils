@@ -10,6 +10,7 @@
 #include <dftracer/utils/python/frame/series_detail.h>
 
 #include <cstdint>
+#include <cstring>
 #include <utility>
 
 namespace dftracer::utils::python::frame::series_detail {
@@ -68,24 +69,106 @@ bool align_operands(Series*& a, Series*& b, dataframe::AlignedSeries& store) {
     return true;
 }
 
-// A Python number as either an i64 or an f64 scalar; the kernel converts it to
-// the column's element type, promoting to Float64 when the scalar is a float
-// and the column is not (numpy's weak-scalar rule).
 enum class ScalarOp { Add, Sub, Mul, Div };
 
-// `fn(v, type)` with a Python number as an f64 (a float) or an i64 (an int),
-// and the result type of that choice; null with the error set when it is
-// neither.
+// How an int outside Int64 reaches a column: refused, read as a uint64, or
+// read as a double. `UnsignedOnly` refuses those and a negative int too.
+enum class WideInt { Refuse, AsUint64, AsDouble, UnsignedOnly };
+
+bool is_unsigned_int(TypeId t) {
+    return t == TypeId::Uint8 || t == TypeId::Uint16 || t == TypeId::Uint32 ||
+           t == TypeId::Uint64;
+}
+
+bool is_signed_int(TypeId t) {
+    return t == TypeId::Int8 || t == TypeId::Int16 || t == TypeId::Int32 ||
+           t == TypeId::Int64;
+}
+
+// The WideInt of a column of `type`, as numpy 2 reads an int there: a UInt64
+// column takes it as a uint64, any unsigned column refuses a negative int, a
+// float column takes it as a double. A Float16 column computes in Float32
+// here, where numpy keeps float16 and overflows to inf.
+WideInt wide_int_for(TypeId type) {
+    if (type == TypeId::Uint64) return WideInt::AsUint64;
+    if (is_unsigned_int(type)) return WideInt::UnsignedOnly;
+    if (type == TypeId::Float16 || type == TypeId::Float32 ||
+        type == TypeId::Float64)
+        return WideInt::AsDouble;
+    return WideInt::Refuse;
+}
+
+// The range of a narrow integer column, or false for any other column.
+bool narrow_int_range(TypeId t, std::int64_t& lo, std::int64_t& hi) {
+    switch (t) {
+        case TypeId::Int8:
+            lo = INT8_MIN, hi = INT8_MAX;
+            return true;
+        case TypeId::Int16:
+            lo = INT16_MIN, hi = INT16_MAX;
+            return true;
+        case TypeId::Int32:
+            lo = INT32_MIN, hi = INT32_MAX;
+            return true;
+        case TypeId::Uint8:
+            lo = 0, hi = UINT8_MAX;
+            return true;
+        case TypeId::Uint16:
+            lo = 0, hi = UINT16_MAX;
+            return true;
+        case TypeId::Uint32:
+            lo = 0, hi = UINT32_MAX;
+            return true;
+        default:
+            return false;
+    }
+}
+
+// `fn(v, type)` with a Python number as an f64 (a float), an i64 (an int) or,
+// per `column`, a u64 or an f64 for an int outside Int64; null with the error
+// set otherwise. An int must fit a narrow integer column, as numpy 2 asks; the
+// kernel then applies numpy's weak-scalar rule.
 template <class Fn>
-PyObject* with_number(PyObject* value, Fn fn) {
+PyObject* with_number(PyObject* value, TypeId column, Fn fn) {
+    const WideInt wide = wide_int_for(column);
     if (PyFloat_Check(value)) {
         const double v = PyFloat_AsDouble(value);
         if (v == -1.0 && PyErr_Occurred()) return nullptr;
         return fn(v, TypeId::Float64);
     }
-    const long long v = PyLong_AsLongLong(value);
+    int overflow = 0;
+    const long long v = PyLong_AsLongLongAndOverflow(value, &overflow);
     if (v == -1 && PyErr_Occurred()) return nullptr;
-    return fn(static_cast<std::int64_t>(v), TypeId::Int64);
+    const bool unsigned_column =
+        wide == WideInt::AsUint64 || wide == WideInt::UnsignedOnly;
+    if (unsigned_column && (overflow < 0 || (overflow == 0 && v < 0))) {
+        PyErr_SetString(
+            PyExc_OverflowError,
+            "a negative int is out of range for an unsigned column");
+        return nullptr;
+    }
+    std::int64_t lo = 0, hi = 0;
+    if (overflow == 0 && narrow_int_range(column, lo, hi) &&
+        (v < lo || v > hi)) {
+        PyErr_Format(PyExc_OverflowError,
+                     "Python integer %lld out of bounds for %s", v,
+                     dataframe::type_name(column));
+        return nullptr;
+    }
+    if (overflow == 0) return fn(static_cast<std::int64_t>(v), TypeId::Int64);
+    if (wide == WideInt::AsDouble) {
+        const double d = PyLong_AsDouble(value);
+        if (d == -1.0 && PyErr_Occurred()) return nullptr;
+        return fn(d, TypeId::Float64);
+    }
+    if (wide == WideInt::AsUint64 && overflow > 0) {
+        const unsigned long long u = PyLong_AsUnsignedLongLong(value);
+        if (u == static_cast<unsigned long long>(-1) && PyErr_Occurred())
+            return nullptr;
+        return fn(static_cast<std::uint64_t>(u), TypeId::Uint64);
+    }
+    PyErr_SetString(PyExc_OverflowError, "int too big to convert");
+    return nullptr;
 }
 
 template <class T>
@@ -98,18 +181,42 @@ PyObject* scalar_apply(Series* a, ScalarOp op, T v, TypeId out_type) {
         return run([&] { return dataframe::mul_scalar(*a, v); });
     if (op == ScalarOp::Div)
         return run([&] { return dataframe::div_scalar(*a, v); });
-    return run([&] {
-        return dataframe::add_scalar(*a, op == ScalarOp::Sub ? -v : v);
-    });
+    if (op == ScalarOp::Sub)
+        return run([&] { return dataframe::sub_scalar(*a, v); });
+    return run([&] { return dataframe::add_scalar(*a, v); });
 }
 
 PyObject* scalar_op(PyObject* self, PyObject* value, ScalarOp op) {
     Held held_a(self);
     Series* a = held_a.get();
     if (!a) return nullptr;
-    return with_number(value, [&](auto v, TypeId out_type) {
+    return with_number(value, a->type(), [&](auto v, TypeId out_type) {
         return scalar_apply(a, op, v, out_type);
     });
+}
+
+// k - s as (-s) + k, whose negation is exact on a float column, so 5.0 - 5.0
+// stays +0.0. A float k on an integer column negates a Float64 copy, as numpy
+// casts first, so the negation never wraps at the type's minimum.
+PyObject* reflected_sub(PyObject* self, PyObject* k) {
+    Held held(self);
+    Series* s = held.get();
+    if (!s) return nullptr;
+    const TypeId t = s->type();
+    Series as_float;
+    if (PyFloat_Check(k) && (is_unsigned_int(t) || is_signed_int(t))) {
+        as_float = named_like(
+            kernel(*s, [&] { return s->cast(TypeId::Float64); }), *s);
+        if (!as_float.valid())
+            return make_arith_series(std::move(as_float), t, TypeId::Float64);
+        s = &as_float;
+    }
+    PyObject* negated =
+        scalar_apply(s, ScalarOp::Mul, std::int64_t{-1}, TypeId::Int64);
+    if (!negated) return nullptr;
+    PyObject* out = scalar_op(negated, k, ScalarOp::Add);
+    Py_DECREF(negated);
+    return out;
 }
 
 Series add_or_concat(const Series& a, const Series& b) {
@@ -147,6 +254,35 @@ DFTRACER_UTILS_SERIES_BINARY(div, dataframe::div)
 // `reverse` flag (`number <op> self`).
 enum class ExtraOp { FloorDiv, Mod, Pow };
 
+namespace {
+
+bool is_integral_or_bool(TypeId t) {
+    return t == TypeId::Bool || is_unsigned_int(t) || is_signed_int(t);
+}
+
+// True when a signed integer column holds a negative value: one pass for its
+// minimum, no mask column.
+bool has_negative(const Series& s) {
+    if (!is_signed_int(s.type())) return false;
+    const dstd::Result<dataframe::Scalar> least = s.min();
+    return least && least->data.kind == DFTU_SCALAR_TAG_I64 &&
+           least->data.value.i < 0;
+}
+
+bool is_negative_int(PyObject* o) {
+    int overflow = 0;
+    const long long v = PyLong_AsLongLongAndOverflow(o, &overflow);
+    return overflow < 0 || (overflow == 0 && v < 0);
+}
+
+PyObject* negative_power_error() {
+    PyErr_SetString(core::g_dft_value_error,
+                    "Integers to negative integer powers are not allowed.");
+    return nullptr;
+}
+
+}  // namespace
+
 static PyObject* extra_apply(PyObject* self, PyObject* other, ExtraOp op,
                              bool reverse) {
     Held held_a(self);
@@ -156,6 +292,14 @@ static PyObject* extra_apply(PyObject* self, PyObject* other, ExtraOp op,
     if (Series* b = held_b.get()) {
         dataframe::AlignedSeries aligned;
         if (!align_operands(a, b, aligned)) return nullptr;
+        // numpy's Uint64 with a signed column is Float64, which takes any
+        // exponent.
+        const bool float_result =
+            (a->type() == TypeId::Uint64 && is_signed_int(b->type())) ||
+            (b->type() == TypeId::Uint64 && is_signed_int(a->type()));
+        if (op == ExtraOp::Pow && is_integral_or_bool(a->type()) &&
+            is_integral_or_bool(b->type()) && !float_result && has_negative(*b))
+            return negative_power_error();
         Series out = kernel(*a, [&] {
             return op == ExtraOp::FloorDiv ? dataframe::floordiv(*a, *b)
                    : op == ExtraOp::Mod    ? dataframe::mod(*a, *b)
@@ -165,7 +309,13 @@ static PyObject* extra_apply(PyObject* self, PyObject* other, ExtraOp op,
                                  b->type());
     }
     const bool rev = reverse;
-    return with_number(other, [&](auto v, TypeId out_type) {
+    // An integer base with an int exponent: numpy refuses a negative one,
+    // after the int passed the column's range.
+    const bool int_pow = op == ExtraOp::Pow && is_integral_or_bool(a->type()) &&
+                         PyLong_Check(other);
+    return with_number(other, a->type(), [&](auto v, TypeId out_type) {
+        if (int_pow && (rev ? has_negative(*a) : is_negative_int(other)))
+            return negative_power_error();
         Series out = kernel(*a, [&] {
             return op == ExtraOp::FloorDiv
                        ? dataframe::floordiv_scalar(*a, v, rev)
@@ -177,11 +327,43 @@ static PyObject* extra_apply(PyObject* self, PyObject* other, ExtraOp op,
     });
 }
 
+namespace {
+PyObject* as_number(PyObject* o);
+}  // namespace
+
+// The named methods take what the operators take: a numpy scalar of any
+// width, read as a Python number.
 static PyObject* extra_op(PyObject* self, PyObject* args, ExtraOp op) {
     PyObject* other = nullptr;
     int reverse = 0;
     if (!PyArg_ParseTuple(args, "O|p", &other, &reverse)) return nullptr;
-    return extra_apply(self, other, op, reverse != 0);
+    if (as_native_or_null<Series>(other))
+        return extra_apply(self, other, op, reverse != 0);
+    PyObject* number = as_number(other);
+    if (!number) {
+        if (PyErr_Occurred()) return nullptr;
+        return extra_apply(self, other, op, reverse != 0);
+    }
+    PyObject* base = self;
+    Py_INCREF(base);
+    if (PyBool_Check(number)) {
+        // A Bool column with a bool computes in Int8, as the operators do.
+        Held held(self);
+        Series* s = held.get();
+        if (s && s->type() == TypeId::Bool) {
+            Py_DECREF(base);
+            base = make_series(named_like(
+                kernel(*s, [&] { return s->cast(TypeId::Int8); }), *s));
+        }
+        PyObject* bit = base ? PyLong_FromLong(number == Py_True) : nullptr;
+        Py_DECREF(number);
+        number = bit;
+    }
+    PyObject* out =
+        number ? extra_apply(base, number, op, reverse != 0) : nullptr;
+    Py_XDECREF(number);
+    Py_XDECREF(base);
+    return out;
 }
 
 DFTRACER_UTILS_PY_OP_METHOD(Series_add_scalar, scalar_op, ScalarOp::Add)
@@ -275,6 +457,44 @@ bool is_number(PyObject* o) {
     return (PyLong_Check(o) || PyFloat_Check(o)) && !PyBool_Check(o);
 }
 
+bool is_numpy_bool(PyObject* o) {
+    const char* name = Py_TYPE(o)->tp_name;
+    return std::strcmp(name, "numpy.bool") == 0 ||
+           std::strcmp(name, "numpy.bool_") == 0;
+}
+
+// `o` as a Python bool, int or float (a new reference): itself, a numpy bool
+// as a bool, or the value of a numbers.Integral or numbers.Real such as a
+// numpy scalar, as the DataFrame takes one. Null with no error set when `o`
+// is none of these.
+PyObject* as_number(PyObject* o) {
+    if (is_number(o)) {
+        Py_INCREF(o);
+        return o;
+    }
+    if (PyBool_Check(o) || is_numpy_bool(o)) {
+        PyObject* b = PyObject_IsTrue(o) ? Py_True : Py_False;
+        Py_INCREF(b);
+        return b;
+    }
+    if (PyUnicode_Check(o) || PyBytes_Check(o) || o == Py_None) return nullptr;
+    PyObject* numbers = PyImport_ImportModule("numbers");
+    if (!numbers) return nullptr;
+    PyObject* out = nullptr;
+    for (const char* name : {"Integral", "Real"}) {
+        PyObject* abc = PyObject_GetAttrString(numbers, name);
+        const int is = abc ? PyObject_IsInstance(o, abc) : -1;
+        Py_XDECREF(abc);
+        if (is < 0) break;
+        if (is == 1) {
+            out = name[0] == 'I' ? PyNumber_Index(o) : PyNumber_Float(o);
+            break;
+        }
+    }
+    Py_DECREF(numbers);
+    return out;
+}
+
 enum class Bin { Add, Sub, Mul, TrueDiv, FloorDiv, Mod, Pow };
 
 bool is_integral(TypeId t) {
@@ -309,7 +529,14 @@ PyObject* widened(PyObject* o) {
 }
 
 PyObject* true_divide(PyObject* self, PyObject* other) {
-    if (as_native_or_null<Series>(other)) {
+    if (Series* b = as_native_or_null<Series>(other)) {
+        // numpy divides two integer columns in Float64; any float side sets
+        // the type, which the kernel works out.
+        Held held(self);
+        Series* a = held.get();
+        if (!a) return nullptr;
+        if (!is_integral(a->type()) || !is_integral(b->type()))
+            return Series_div(self, other);
         PyObject* me = widened(self);
         PyObject* you = me ? widened(other) : nullptr;
         PyObject* out = you ? Series_div(me, you) : nullptr;
@@ -329,6 +556,63 @@ PyObject* true_divide(PyObject* self, PyObject* other) {
     return out;
 }
 
+PyObject* scalar_binary(PyObject* self, PyObject* other, Bin op,
+                        bool reflected);
+
+PyObject* bool_subtract_error() {
+    PyErr_SetString(PyExc_TypeError,
+                    "numpy boolean subtract, the `-` operator, is not "
+                    "supported, use the bitwise_xor, the `^` operator, or the "
+                    "logical_xor function instead.");
+    return nullptr;
+}
+
+bool both_bool(PyObject* a, PyObject* b) {
+    Series* x = as_native_or_null<Series>(a);
+    Series* y = as_native_or_null<Series>(b);
+    return x && y && x->type() == TypeId::Bool && y->type() == TypeId::Bool;
+}
+
+// A bool scalar counts as the int 0 or 1, except on a Bool column, where numpy
+// keeps Bool for + and * (an or and an and), refuses -, and gives Int8 for
+// // % and **.
+PyObject* bool_scalar_binary(PyObject* self, bool k, Bin op, bool reflected) {
+    PyObject* number = PyLong_FromLong(k ? 1 : 0);
+    if (!number) return nullptr;
+    Held held(self);
+    Series* s = held.get();
+    PyObject* out = nullptr;
+    if (!s) {
+        out = nullptr;
+    } else if (s->type() != TypeId::Bool || op == Bin::TrueDiv) {
+        out = scalar_binary(self, number, op, reflected);
+    } else if (op == Bin::Sub) {
+        bool_subtract_error();
+    } else {
+        const TypeId as =
+            op == Bin::Add || op == Bin::Mul ? TypeId::Int64 : TypeId::Int8;
+        PyObject* wide = make_series(
+            named_like(kernel(*s, [&] { return s->cast(as); }), *s));
+        PyObject* r =
+            wide ? scalar_binary(wide, number, op, reflected) : nullptr;
+        Py_XDECREF(wide);
+        if (r && as == TypeId::Int64) {
+            Held held_r(r);
+            Series* rs = held_r.get();
+            PyObject* b =
+                rs ? make_series(named_like(
+                         kernel(*rs, [&] { return rs->cast(TypeId::Bool); }),
+                         *rs))
+                   : nullptr;
+            Py_DECREF(r);
+            r = b;
+        }
+        out = r;
+    }
+    Py_DECREF(number);
+    return out;
+}
+
 PyObject* binary(PyObject* left, PyObject* right, Bin op) {
     const bool reflected = !as_native_or_null<Series>(left);
     PyObject* self = reflected ? right : left;
@@ -339,6 +623,7 @@ PyObject* binary(PyObject* left, PyObject* right, Bin op) {
             case Bin::Add:
                 return Series_add(self, other);
             case Bin::Sub:
+                if (both_bool(self, other)) return bool_subtract_error();
                 return Series_sub(self, other);
             case Bin::Mul:
                 return Series_mul(self, other);
@@ -359,7 +644,24 @@ PyObject* binary(PyObject* left, PyObject* right, Bin op) {
             return text_add_str(self, other, reflected);
         if (!s) return nullptr;
     }
-    if (!is_number(other)) Py_RETURN_NOTIMPLEMENTED;
+    PyObject* number = as_number(other);
+    if (!number) {
+        if (PyErr_Occurred()) return nullptr;
+        Py_RETURN_NOTIMPLEMENTED;
+    }
+    if (PyBool_Check(number)) {
+        PyObject* out =
+            bool_scalar_binary(self, number == Py_True, op, reflected);
+        Py_DECREF(number);
+        return out;
+    }
+    PyObject* out = scalar_binary(self, number, op, reflected);
+    Py_DECREF(number);
+    return out;
+}
+
+PyObject* scalar_binary(PyObject* self, PyObject* other, Bin op,
+                        bool reflected) {
     switch (op) {
         case Bin::Add:
             return scalar_op(self, other, ScalarOp::Add);
@@ -367,14 +669,7 @@ PyObject* binary(PyObject* left, PyObject* right, Bin op) {
             return scalar_op(self, other, ScalarOp::Mul);
         case Bin::Sub: {
             if (!reflected) return scalar_op(self, other, ScalarOp::Sub);
-            PyObject* minus_one = PyLong_FromLong(-1);
-            if (!minus_one) return nullptr;
-            PyObject* negated = scalar_op(self, minus_one, ScalarOp::Mul);
-            Py_DECREF(minus_one);
-            if (!negated) return nullptr;
-            PyObject* out = scalar_op(negated, other, ScalarOp::Add);
-            Py_DECREF(negated);
-            return out;
+            return reflected_sub(self, other);
         }
         case Bin::TrueDiv:
             if (reflected) Py_RETURN_NOTIMPLEMENTED;

@@ -271,7 +271,8 @@ TEST_CASE("Channel keeps the order of each producer past parked senders") {
         dstd::Vector<std::uint32_t> next(PRODUCERS, 0);
         std::uint64_t seen = 0;
         dftu_utils_test::ok(runtime.block_on([&]() -> CoroTask<void> {
-            Channel<Tagged> channel(capacity);
+            auto box = dstd::make_unique<Channel<Tagged>>(capacity);
+            auto& channel = *box;
             Scope scope;
             for (std::uint32_t p = 0; p < PRODUCERS; ++p) {
                 scope.spawn(
@@ -290,7 +291,8 @@ TEST_CASE("Channel close wakes more parked coroutines than one batch holds") {
 
     std::atomic<int> ended{0};
     dftu_utils_test::ok(runtime.block_on([&]() -> CoroTask<void> {
-        Channel<int> channel(4);
+        auto box = dstd::make_unique<Channel<int>>(4);
+        auto& channel = *box;
         Scope scope;
         for (int i = 0; i < WAITERS; ++i) {
             scope.spawn(receive_expect_end(channel, ended));
@@ -304,7 +306,8 @@ TEST_CASE("Channel close wakes more parked coroutines than one batch holds") {
     std::atomic<int> refused{0};
     std::atomic<int> parked{0};
     dftu_utils_test::ok(runtime.block_on([&]() -> CoroTask<void> {
-        Channel<int> channel(1);
+        auto box = dstd::make_unique<Channel<int>>(1);
+        auto& channel = *box;
         CHECK(channel.try_send(1));
         Scope scope;
         for (int i = 0; i < WAITERS; ++i) {
@@ -329,7 +332,8 @@ TEST_CASE("Channel delivers every send that returned true when closed midway") {
         std::atomic<std::uint64_t> received_sum{0};
         std::atomic<std::uint64_t> received_count{0};
         dftu_utils_test::ok(runtime.block_on([&]() -> CoroTask<void> {
-            Channel<std::uint64_t> channel(capacity);
+            auto box = dstd::make_unique<Channel<std::uint64_t>>(capacity);
+            auto& channel = *box;
             Scope scope;
             for (std::uint64_t p = 0; p < 4; ++p) {
                 scope.spawn(send_until_closed(channel, (p + 1) << 40, sent_sum,

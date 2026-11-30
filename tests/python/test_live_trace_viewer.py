@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from dftracer.utils.errors import DFTUtilsNotFoundError
 from dftracer.utils.trace import LiveTraceViewer, TraceViewer
 
 MEMBERS = 8
@@ -236,7 +237,7 @@ def test_nothing_whole_yet_reads_empty_then_grows(tmp_path, members):
 
 def test_missing_named_file_raises_at_snapshot(tmp_path):
     live = LiveTraceViewer(str(tmp_path / "absent.pfw.gz"))
-    with pytest.raises(Exception, match="cannot stat"):
+    with pytest.raises(DFTUtilsNotFoundError, match="does not exist"):
         live.snapshot()
 
 

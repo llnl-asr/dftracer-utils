@@ -634,7 +634,9 @@ TEST_CASE("this_coro::stop_requested lets a computing task see the stop") {
     dftu_utils_test::ok(
         runtime.block_on(with_scope([&](Scope& scope) -> CoroTask<void> {
             scope.spawn(spin());
-            co_await sleep(2ms);
+            // A loaded machine may start the spin late: stop it only once it
+            // computes, so the stop is seen from inside the loop.
+            while (spins.load() == 0) co_await sleep(1ms);
             scope.request_stop();
         })));
     CHECK(spins.load() > 0);

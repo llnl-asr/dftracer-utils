@@ -975,6 +975,21 @@ dftu_series* map_strings(const dftu_series* v, LenFn len_of, FillFn fill_of) {
     return out;
 }
 
+// The bytes the rows of `f` span: from offset `lo`, `size` long, at `p`
+// (null for an empty buffer).
+struct RowBytes {
+    std::int64_t lo;
+    std::size_t size;
+    const std::uint8_t* p;
+};
+
+template <class F>
+RowBytes row_bytes(const F& f) {
+    const std::int64_t lo = f.lo();
+    return {lo, static_cast<std::size_t>(f.hi() - lo),
+            f.data != nullptr ? f.data + lo : nullptr};
+}
+
 // The bit arrays of one kind over p[0, n), across the pool for a large buffer.
 struct Bits {
     dftracer::utils::dstd::Vector<std::uint64_t> bad;
@@ -1140,9 +1155,7 @@ dftu_series* is_impl(const dftu_series* v, int cls) {
     }
     const bool title = kind == dataframe::strsimd::BitKind::Title;
     return with_flat(v, [&](const auto& f) -> dftu_series* {
-        const std::int64_t lo = f.lo();
-        const std::size_t nbytes = static_cast<std::size_t>(f.hi() - lo);
-        const std::uint8_t* p = f.data != nullptr ? f.data + lo : nullptr;
+        const auto [lo, nbytes, p] = row_bytes(f);
         // Short strings: one vector pass over the whole buffer, then a bit
         // range per row. Long strings: scan each row and stop at its first
         // bad vector (no bit arrays at all).
@@ -1302,27 +1315,80 @@ dftu_series* repeat_impl(const dftu_series* v, std::int64_t n) {
         });
 }
 
-dftu_series* slice_impl(const dftu_series* v, std::int64_t start,
-                        std::int64_t length) {
-    // The byte range of a row: a negative start counts from the end, a
-    // negative length runs to the end (polars slice with no length).
-    auto range = [start, length](std::int64_t len) {
-        std::int64_t b = start < 0 ? start + len : start;
-        b = std::clamp<std::int64_t>(b, 0, len);
-        std::int64_t e = length < 0 ? len : b + length;
-        e = std::clamp<std::int64_t>(e, b, len);
-        return dftracer::utils::dstd::Pair<std::int64_t, std::int64_t>(b, e);
+// The byte offset of character `k` of a row of `n` bytes, `n` past its last
+// character. A byte that does not start a UTF-8 sequence starts no character.
+std::int64_t char_offset(const std::uint8_t* row, std::int64_t n,
+                         std::int64_t k) {
+    std::int64_t i = 0;
+    for (; i < n; ++i) {
+        if ((row[i] & 0xC0) == 0x80) continue;
+        if (k-- == 0) return i;
+    }
+    return n;
+}
+
+std::int64_t char_count(const std::uint8_t* row, std::int64_t n) {
+    std::int64_t count = 0;
+    for (std::int64_t i = 0; i < n; ++i) count += (row[i] & 0xC0) != 0x80;
+    return count;
+}
+
+bool is_ascii(const std::uint8_t* row, std::int64_t n) {
+    std::uint8_t any = 0;
+    for (std::int64_t i = 0; i < n; ++i) any |= row[i];
+    return any < 0x80;
+}
+
+// The characters [b, e) that `chars(count)` names in each row, cut at UTF-8
+// character starts, so a part is valid text.
+template <class Chars>
+dftu_series* char_slice(const dftu_series* v, const Chars& chars) {
+    using dftracer::utils::dstd::Pair;
+    auto bytes = [&chars](const std::uint8_t* row, std::int64_t n) {
+        if (is_ascii(row, n)) return chars(n);
+        const auto [b, e] = chars(char_count(row, n));
+        if (e <= b) return Pair<std::int64_t, std::int64_t>(0, 0);
+        // Bytes before the first character go with it.
+        const std::int64_t from = b == 0 ? 0 : char_offset(row, n, b);
+        return Pair<std::int64_t, std::int64_t>(
+            from, from + char_offset(row + from, n - from, e - b));
     };
     return map_strings(
         v,
-        [&range](const auto& f, std::int64_t i) {
-            const auto [b, e] = range(f.len(i));
+        [&bytes](const auto& f, std::int64_t i) {
+            const auto [b, e] = bytes(f.row(i), f.len(i));
             return e - b;
         },
-        [&range](const auto& f, std::int64_t i, std::uint8_t* dst) {
-            const auto [b, e] = range(f.len(i));
+        [&bytes](const auto& f, std::int64_t i, std::uint8_t* dst) {
+            const auto [b, e] = bytes(f.row(i), f.len(i));
             copy_bytes(dst, f.row(i) + b, e - b);
         });
+}
+
+dftu_series* slice_impl(const dftu_series* v, std::int64_t start,
+                        std::int64_t length) {
+    // A negative start counts from the end, a negative length runs to the end
+    // (polars slice with no length).
+    return char_slice(v, [start, length](std::int64_t len) {
+        std::int64_t b = start < 0 ? start + len : start;
+        b = std::clamp<std::int64_t>(b, 0, len);
+        const std::int64_t e =
+            length < 0 || length >= len - b ? len : b + length;
+        return dftracer::utils::dstd::Pair<std::int64_t, std::int64_t>(b, e);
+    });
+}
+
+dftu_series* slice_stop_impl(const dftu_series* v, std::int64_t start,
+                             std::int64_t stop) {
+    // Python's s[start:stop]: either bound counts from the end when negative.
+    return char_slice(v, [start, stop](std::int64_t len) {
+        auto at = [len](std::int64_t k) {
+            return std::clamp<std::int64_t>(k < 0 ? k + len : k, 0, len);
+        };
+        const std::int64_t b = at(start);
+        return dftracer::utils::dstd::Pair<std::int64_t, std::int64_t>(
+            b, std::max(b, at(stop)));
+    });
 }
 
 template <class OffA, class OffB>
@@ -1441,11 +1507,10 @@ struct ListBuffers {
 
 template <class F>
 dftu_series* split_impl(const dftu_series* v, const F& f,
-                        dftracer::utils::dstd::StringView sep) {
+                        dftracer::utils::dstd::StringView sep,
+                        std::int64_t max_splits, bool from_right) {
     const std::int64_t n = f.n;
-    const std::int64_t lo = f.lo();
-    const std::size_t nbytes = static_cast<std::size_t>(f.hi() - lo);
-    const std::uint8_t* p = f.data != nullptr ? f.data + lo : nullptr;
+    const auto [lo, nbytes, p] = row_bytes(f);
     const std::size_t sl = sep.size();
     Bits cand;
     if (sl != 0)
@@ -1458,24 +1523,46 @@ dftu_series* split_impl(const dftu_series* v, const F& f,
     dftracer::utils::dstd::Vector<std::int32_t> list_off(
         static_cast<std::size_t>(n + 1), 0);
     std::int64_t parts = 0, bytes = 0;
-    if (!list_pass1(f, lo, list_off, parts, bytes,
-                    [&](std::int64_t, std::size_t s, std::size_t e,
-                        std::int64_t& n_parts, std::int64_t& n_bytes) {
-                        const std::size_t before = hits.size();
-                        std::size_t pos = s;
-                        while (sl != 0 && pos < e) {
-                            const std::size_t q = find_sep(cand.bad.data(), p,
-                                                           pos, e, sep, false);
-                            if (q == dataframe::strsimd::NPOS) break;
-                            hits.push_back(q);
-                            pos = q + sl;
-                        }
-                        const std::int64_t h =
-                            static_cast<std::int64_t>(hits.size() - before);
-                        n_parts += h + 1;
-                        n_bytes += static_cast<std::int64_t>(e - s) -
-                                   h * static_cast<std::int64_t>(sl);
-                    }))
+    if (!list_pass1(
+            f, lo, list_off, parts, bytes,
+            [&](std::int64_t, std::size_t s, std::size_t e,
+                std::int64_t& n_parts, std::int64_t& n_bytes) {
+                const std::size_t before = hits.size();
+                const auto room = [&] {
+                    return max_splits <= 0 ||
+                           static_cast<std::int64_t>(hits.size() - before) <
+                               max_splits;
+                };
+                if (!from_right) {
+                    std::size_t pos = s;
+                    while (sl != 0 && pos < e && room()) {
+                        const std::size_t q =
+                            find_sep(cand.bad.data(), p, pos, e, sep, false);
+                        if (q == dataframe::strsimd::NPOS) break;
+                        hits.push_back(q);
+                        pos = q + sl;
+                    }
+                } else {
+                    // As Python's rsplit: scan from the end, so an
+                    // overlapping separator splits at its last place.
+                    std::size_t end = e;
+                    while (sl != 0 && end > s && room()) {
+                        const std::size_t q =
+                            find_sep(cand.bad.data(), p, s, end, sep, true);
+                        if (q == dataframe::strsimd::NPOS) break;
+                        hits.push_back(q);
+                        end = q;
+                    }
+                    std::reverse(
+                        hits.begin() + static_cast<std::ptrdiff_t>(before),
+                        hits.end());
+                }
+                const std::int64_t h =
+                    static_cast<std::int64_t>(hits.size() - before);
+                n_parts += h + 1;
+                n_bytes += static_cast<std::int64_t>(e - s) -
+                           h * static_cast<std::int64_t>(sl);
+            }))
         return nullptr;
 
     // Pass 2: copy the parts.
@@ -1508,9 +1595,7 @@ template <class F>
 dftu_series* partition_impl(const dftu_series* v, const F& f,
                             dftracer::utils::dstd::StringView sep, bool right) {
     const std::int64_t n = f.n;
-    const std::int64_t lo = f.lo();
-    const std::size_t nbytes = static_cast<std::size_t>(f.hi() - lo);
-    const std::uint8_t* p = f.data != nullptr ? f.data + lo : nullptr;
+    const auto [lo, nbytes, p] = row_bytes(f);
     const std::size_t sl = sep.size();
     const Bits cand = compute_bits(dataframe::strsimd::BitKind::Eq, p, nbytes,
                                    static_cast<std::uint8_t>(sep[0]), false);
@@ -1567,9 +1652,7 @@ dftu_series* partition_impl(const dftu_series* v, const F& f,
 template <class F>
 dftu_series* rfind_impl(const dftu_series* v, const F& f,
                         dftracer::utils::dstd::StringView needle) {
-    const std::int64_t lo = f.lo();
-    const std::size_t nbytes = static_cast<std::size_t>(f.hi() - lo);
-    const std::uint8_t* p = f.data != nullptr ? f.data + lo : nullptr;
+    const auto [lo, nbytes, p] = row_bytes(f);
     Bits cand;
     if (!needle.empty())
         cand = compute_bits(dataframe::strsimd::BitKind::Eq, p, nbytes,
@@ -1616,35 +1699,55 @@ std::int64_t count_literal(dftracer::utils::dstd::StringView s,
 
 }  // namespace
 
+namespace {
+
+using SliceFn = dftu_series* (*)(const dftu_series*, std::int64_t,
+                                 std::int64_t);
+
+// The C entry of a string slice: dictionary and view input run `Self` on
+// the values, flat input runs `Impl`.
+template <SliceFn Self, SliceFn Impl>
+dftu_series* slice_entry(const dftu_series* v, std::int64_t a, std::int64_t b) {
+    if (!v || !is_string_kind(v->type)) return nullptr;
+    DFTU_DICTIONARY_ELEMENTWISE(v, Self, a, b);
+    DFTU_FLAT_OPERAND(v, flat_v, Self(flat_v, a, b));
+    return Impl(v, a, b);
+}
+
+// The entry of a pad op that pads `side` (0 start, 1 end, 2 both).
+template <dftu_series* (*Self)(const dftu_series*, std::int64_t, char),
+          int Side>
+dftu_series* pad_entry(const dftu_series* v, std::int64_t width, char fill) {
+    if (!v || !is_string_kind(v->type)) return nullptr;
+    DFTU_DICTIONARY_ELEMENTWISE(v, Self, width, fill);
+    DFTU_FLAT_OPERAND(v, flat_v, Self(flat_v, width, fill));
+    return pad_impl(v, width, fill, Side);
+}
+
+}  // namespace
+
 dftu_series* dftu_series_str_slice(const dftu_series* v, std::int64_t start,
                                    std::int64_t length) {
-    if (!v || !is_string_kind(v->type)) return nullptr;
-    DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_slice, start, length);
-    DFTU_FLAT_OPERAND(v, flat_v, dftu_series_str_slice(flat_v, start, length));
-    return slice_impl(v, start, length);
+    return slice_entry<dftu_series_str_slice, slice_impl>(v, start, length);
+}
+
+dftu_series* dftu_series_str_slice_stop(const dftu_series* v,
+                                        std::int64_t start, std::int64_t stop) {
+    return slice_entry<dftu_series_str_slice_stop, slice_stop_impl>(v, start,
+                                                                    stop);
 }
 
 dftu_series* dftu_series_str_pad_start(const dftu_series* v, std::int64_t width,
                                        char fill) {
-    if (!v || !is_string_kind(v->type)) return nullptr;
-    DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_pad_start, width, fill);
-    DFTU_FLAT_OPERAND(v, flat_v,
-                      dftu_series_str_pad_start(flat_v, width, fill));
-    return pad_impl(v, width, fill, 0);
+    return pad_entry<dftu_series_str_pad_start, 0>(v, width, fill);
 }
 dftu_series* dftu_series_str_pad_end(const dftu_series* v, std::int64_t width,
                                      char fill) {
-    if (!v || !is_string_kind(v->type)) return nullptr;
-    DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_pad_end, width, fill);
-    DFTU_FLAT_OPERAND(v, flat_v, dftu_series_str_pad_end(flat_v, width, fill));
-    return pad_impl(v, width, fill, 1);
+    return pad_entry<dftu_series_str_pad_end, 1>(v, width, fill);
 }
 dftu_series* dftu_series_str_center(const dftu_series* v, std::int64_t width,
                                     char fill) {
-    if (!v || !is_string_kind(v->type)) return nullptr;
-    DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_center, width, fill);
-    DFTU_FLAT_OPERAND(v, flat_v, dftu_series_str_center(flat_v, width, fill));
-    return pad_impl(v, width, fill, 2);
+    return pad_entry<dftu_series_str_center, 2>(v, width, fill);
 }
 dftu_series* dftu_series_str_zfill(const dftu_series* v, std::int64_t width) {
     if (!v || !is_string_kind(v->type)) return nullptr;
@@ -1655,12 +1758,23 @@ dftu_series* dftu_series_str_zfill(const dftu_series* v, std::int64_t width) {
 
 dftu_series* dftu_series_str_split(const dftu_series* v, const char* sep,
                                    std::int32_t sep_size) {
+    return dftu_series_str_split_n(v, sep, sep_size, 0, 0);
+}
+
+dftu_series* dftu_series_str_split_n(const dftu_series* v, const char* sep,
+                                     std::int32_t sep_size,
+                                     std::int64_t max_splits,
+                                     std::int32_t from_right) {
     if (!v || !is_string_kind(v->type)) return nullptr;
-    DFTU_FLAT_OPERAND(v, flat_v, dftu_series_str_split(flat_v, sep, sep_size));
+    DFTU_FLAT_OPERAND(
+        v, flat_v,
+        dftu_series_str_split_n(flat_v, sep, sep_size, max_splits, from_right));
     // An empty separator is no split point: one part, the whole row.
     const dftracer::utils::dstd::StringView s_sep(
         sep, static_cast<std::size_t>(sep_size));
-    return with_flat(v, [&](const auto& f) { return split_impl(v, f, s_sep); });
+    return with_flat(v, [&](const auto& f) {
+        return split_impl(v, f, s_sep, max_splits, from_right != 0);
+    });
 }
 
 dftu_series* dftu_series_str_partition(const dftu_series* v, const char* sep,

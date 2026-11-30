@@ -7,22 +7,24 @@
 
 namespace dftracer::utils::dataframe {
 
-/// Elementwise a + b / a - b / a * b. Inputs must share a numeric type and
-/// length; the result is a FLAT column of that type. Invalid (empty) when the
-/// type is unsupported or the inputs mismatch. Supported types: the fixed-width
-/// integers and floats (not bool/string/binary).
+/// Elementwise a + b / a - b / a * b over two columns of one length: numeric,
+/// Bool, Decimal or temporal. The result is a FLAT column of numpy's result
+/// type of the two (Bool + Bool is an or, Bool * Bool an and, Bool - Bool is
+/// refused); an integer overflow wraps. Invalid (empty) when the types or the
+/// lengths do not fit.
 Series add(const Series& a, const Series& b);
 Series sub(const Series& a, const Series& b);
 Series mul(const Series& a, const Series& b);
 
-/// Elementwise a / b. Floats divide with SIMD; integers use a scalar loop with
-/// a divide-by-zero guard (result 0). Same type and length as the inputs.
+/// Elementwise a / b in the result type of @ref add. Floats divide with SIMD;
+/// integers use a scalar loop where a zero divisor gives 0 and the minimum over
+/// -1 wraps. Python's true division widens integers to Float64 first.
 Series div(const Series& a, const Series& b);
 
 /// Elementwise arithmetic against a broadcast scalar: a + value / a - value /
-/// a * value. FLAT numeric input, carries validity. `value` may be any numeric
-/// type; it is converted to the column's element type, exactly for 64-bit
-/// integers (unlike a double scalar).
+/// a * value, with numpy's weak-scalar rule: an int keeps the column's type
+/// (Int64 for Bool), a float keeps a float column and makes any other Float64.
+/// Carries validity; the caller checks that an int fits the column.
 template <class T>
 inline Series add_scalar(const Series& a, T value) {
     return Series{dftu_series_add_scalar(a.handle(), to_scalar(value))};
@@ -41,8 +43,9 @@ inline Series div_scalar(const Series& a, T value) {
 }
 
 /// Python-semantics floor division, remainder and power (kernels/
-/// arithmetic_extra.cpp): Int64 when both operands are integral, else
-/// Float64; a zero divisor and a negative integer exponent are null.
+/// arithmetic_extra.cpp) in numpy's result type, Int8 for two Bool columns and
+/// the weak-scalar rule of @ref add_scalar for a scalar; an integer result
+/// wraps. A zero integer divisor and a negative integer exponent are null.
 Series floordiv(const Series& a, const Series& b);
 Series mod(const Series& a, const Series& b);
 Series pow(const Series& a, const Series& b);

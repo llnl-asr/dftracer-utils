@@ -8,6 +8,7 @@ each method names the engine op it runs in the parity table
 
 from __future__ import annotations
 
+import numbers
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -70,12 +71,21 @@ if TYPE_CHECKING:
     _P = ParamSpec("_P")
 
 _STRING = {DType.STRING}
+_REFLECTED = {
+    "__add__": "__radd__",
+    "__sub__": "__rsub__",
+    "__mul__": "__rmul__",
+    "__truediv__": "__rtruediv__",
+    "__floordiv__": "__rfloordiv__",
+    "__mod__": "__rmod__",
+    "__pow__": "__rpow__",
+}
 
-Operand = Union[int, float, Series, "DataFrame"]
+Operand = Union[int, float, "np.generic", Series, "DataFrame"]
 
 
 def is_numeric_series(s: Series) -> bool:
-    return s.dtype.is_numeric or s.dtype == DType.BOOL
+    return s.dtype.is_numeric or s.dtype.is_float or s.dtype == DType.BOOL
 
 
 def _group(frame: DataFrame, keys: Sequence[str]) -> GroupBy:
@@ -141,16 +151,20 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
                     f"the Series has {len(other)} rows; the frame has {len(self._frame())}"
                 )
             return other
-        if isinstance(other, bool) or not isinstance(other, (int, float)):
-            raise TypeError(
-                f"expected a number, a Series or a DataFrame, not {type(other).__name__}"
-            )
-        return other
+        if isinstance(other, bool) or type(other).__name__ in ("bool", "bool_"):
+            return bool(other)
+        if isinstance(other, numbers.Integral):
+            return int(other)
+        if isinstance(other, numbers.Real):
+            return float(other)
+        raise TypeError(f"expected a number, a Series or a DataFrame, not {type(other).__name__}")
 
     def _binary(self, other: Operand, op: str, reverse: bool = False) -> DataFrame:
         from ._dataframe import DataFrame
 
         names = [c for c in self.columns if is_numeric_series(self._col(c))]
+        if not names and self.columns:
+            raise TypeError(f"{op}: the frame has no numeric column")
         if isinstance(other, DataFrame):
             names = [c for c in names if c in other]
         out: dict[str, Series] = {}
@@ -161,7 +175,9 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
                 if isinstance(rhs, Series):
                     out[name] = getattr(rhs, op)(s)
                 else:
-                    out[name] = getattr(s.full_like(rhs), op)(s)
+                    # The reflected Series op, so a scalar meets the column as in
+                    # `rhs + s` (a bound check included).
+                    out[name] = getattr(s, _REFLECTED[op])(rhs)
             else:
                 out[name] = getattr(s, op)(rhs)
         return self._rebuild(out, keep_others=False)
@@ -245,6 +261,15 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
     def __rtruediv__(self, other: Operand) -> DataFrame:
         return self.rdiv(other)
 
+    def __rfloordiv__(self, other: Operand) -> DataFrame:
+        return self.rfloordiv(other)
+
+    def __rmod__(self, other: Operand) -> DataFrame:
+        return self.rmod(other)
+
+    def __rpow__(self, other: Operand) -> DataFrame:
+        return self.rpow(other)
+
     def __neg__(self) -> DataFrame:
         return self._map_columns(lambda s: s.negate(), keep_others=False)
 
@@ -327,7 +352,22 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         return self._map_columns(lambda s: s.diff())
 
     def pct_change(self) -> DataFrame:
-        return self._map_columns(lambda s: s.pct_change())
+        """``c / o - 1`` per integer, float or Duration column (the ratio of
+        its ticks), Float64 or Float32 for a Float32 column, as pandas gives.
+        A date, time or timestamp column raises ``TypeError``, as pandas
+        raises. A Bool or Float16 column raises ``TypeError`` too: the kernel
+        takes neither (pandas gives float16, and object or ZeroDivisionError
+        on Bool). A text column is kept as it is, as ``diff`` and ``cumsum``
+        keep it."""
+        out: dict[str, Series] = {}
+        for name in self.columns:
+            s = self._col(name)
+            kind = s.dtype
+            if kind in (DType.BOOL, DType.FLOAT16) or (kind.is_temporal and kind != DType.DURATION):
+                raise TypeError(f"pct_change takes no {kind.name.lower()} column ({name!r})")
+            if kind.is_numeric or kind == DType.DURATION:
+                out[name] = s.pct_change()
+        return self._rebuild(out)
 
     def shift(self, n: int = 1, *, periods: int | None = None) -> DataFrame:
         """Every column shifted by ``n`` rows (negative looks ahead);

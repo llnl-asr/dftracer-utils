@@ -92,6 +92,8 @@ DFTU_SERIES_OP(dftu.series.str_replace, dftu_series_str_replace, SERIES, SERIES,
 DFTU_SERIES_OP(dftu.series.str_replace_all, dftu_series_str_replace_all, SERIES, SERIES, STR,
                STR)
 DFTU_SERIES_OP(dftu.series.str_slice, dftu_series_str_slice, SERIES, SERIES, I64, I64)
+DFTU_SERIES_OP(dftu.series.str_slice_stop, dftu_series_str_slice_stop, SERIES, SERIES, I64,
+               I64)
 DFTU_SERIES_OP(dftu.series.str_pad_start, dftu_series_str_pad_start, SERIES, SERIES, I64,
                CHAR)
 DFTU_SERIES_OP(dftu.series.str_pad_end, dftu_series_str_pad_end, SERIES, SERIES, I64, CHAR)

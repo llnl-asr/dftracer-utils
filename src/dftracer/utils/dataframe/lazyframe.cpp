@@ -30,9 +30,10 @@
 #include <dftracer/utils/dataframe/internal/native_transform.h>
 #include <dftracer/utils/dataframe/internal/nested_view.h>
 #include <dftracer/utils/dataframe/internal/node_registry.h>  // find_node
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/rest_column.h>
 #include <dftracer/utils/dataframe/internal/run_counters.h>
-#include <dftracer/utils/dataframe/internal/schema_types.h>   // dftu_schema
+#include <dftracer/utils/dataframe/internal/schema_types.h>  // dftu_schema
 #include <dftracer/utils/dataframe/internal/spill.h>  // external-merge spill
 #include <dftracer/utils/dataframe/join.h>            // HashJoin (join cursor)
 #include <dftracer/utils/dataframe/kernels/field_stat.h>  // field_stat_reduce (SIMD)
@@ -3567,6 +3568,64 @@ DataType unpivot_value_type(const Schema& in,
     return scalar(TypeId::Unknown);
 }
 
+// The column a `dftu.frame.column_op` of floordiv, mod or pow writes, typed as
+// the kernel gives it (kernels/arithmetic_extra.cpp): numpy's result type of
+// two columns (Int8 for two Bool), the weak-scalar rule for a number. Float64
+// for pct_change (Float32 for a Float32 column). Nothing for any other op,
+// which keeps its input type.
+static dstd::Optional<Field> column_op_arith_field(const FrameOp& o,
+                                                   const Schema& in) {
+    if (o.name != "dftu.frame.column_op" || !o.args ||
+        o.args->strings_at(1).empty() || o.args->strings_at(2).empty())
+        return dstd::nullopt;
+    const dstd::String& op = o.args->strings_at(2).front();
+    if (op == "dftu.series.pct_change") {
+        const dstd::String& name = o.args->strings_at(1).front();
+        const Field* f = find_field(in, name);
+        return Field{
+            name,
+            scalar(f && f->type.id == TypeId::Float32 ? TypeId::Float32
+                                                      : TypeId::Float64),
+            true};
+    }
+    const bool binary = op == "dftu.series.floordiv" ||
+                        op == "dftu.series.mod" || op == "dftu.series.pow";
+    const bool with_scalar = op == "dftu.series.floordiv_scalar" ||
+                             op == "dftu.series.mod_scalar" ||
+                             op == "dftu.series.pow_scalar";
+    if (!binary && !with_scalar) return dstd::nullopt;
+    const dstd::String& name = o.args->strings_at(1).front();
+    const Field* f = find_field(in, name);
+    if (!f) return dstd::nullopt;
+    const auto operand = [](TypeId t) {
+        return t == TypeId::Bool || is_float_id(t) || is_signed_int_id(t) ||
+               is_unsigned_int_id(t) || t == TypeId::Decimal128 ||
+               t == TypeId::Decimal256;
+    };
+    const TypeId a = f->type.id;
+    TypeId out = TypeId::Unknown;
+    if (binary) {
+        const dstd::Vector<dstd::String>& second = o.args->strings_at(3);
+        const Field* g =
+            second.empty() ? nullptr : find_field(in, second.front());
+        if (g && operand(a) && operand(g->type.id)) {
+            out = numpy_result_type(a, g->type.id);
+            if (out == TypeId::Bool) out = TypeId::Int8;
+        }
+    } else if (const std::int32_t kind = o.args->scalar_at(4).kind;
+               operand(a) &&
+               (kind == DFTU_SCALAR_TAG_F64 || kind == DFTU_SCALAR_TAG_I64 ||
+                kind == DFTU_SCALAR_TAG_U64)) {
+        const TypeId col = numpy_result_type(a, a);
+        out = kind == DFTU_SCALAR_TAG_F64
+                  ? (is_float_id(col) ? col : TypeId::Float64)
+              : col == TypeId::Bool ? TypeId::Int64
+                                    : col;
+    }
+    if (out == TypeId::Unknown) return dstd::nullopt;
+    return Field{name, scalar(out), true};
+}
+
 Schema out_types(const LazyOp& op, Schema in) {
     return std::visit(
         Overloaded{
@@ -3742,10 +3801,16 @@ Schema out_types(const LazyOp& op, Schema in) {
             },
             [&](const FrameOp& o) {
                 Schema out;
+                const dstd::Optional<Field> arith =
+                    column_op_arith_field(o, in);
                 for (std::size_t i = 0; i < o.out_names.size(); ++i) {
                     const dstd::String& name = o.out_names[i];
                     if (i < o.out_types.size()) {
                         out.fields.push_back(Field{name, o.out_types[i], true});
+                        continue;
+                    }
+                    if (arith && arith->name == name) {
+                        out.fields.push_back(*arith);
                         continue;
                     }
                     const Field* f = find_field(in, name);
@@ -4469,13 +4534,31 @@ dstd::Result<dstd::Optional<DataFrame>> try_fuse_map(
         sub = sub.filter(mask);
     }
 
-    // Bare columns pass through zero-copy, `col <op> col` runs a direct Series
-    // kernel, and only the rest go through the CSE-fused compiler.
+    // Bare columns pass through zero-copy, `col <op> col` over two numeric
+    // columns runs a direct Series kernel, and the rest go through the
+    // CSE-fused compiler: it widens an integer true division to Float64 and
+    // refuses Bool - Bool with an error.
+    const auto direct = [&](const Expr& e, BinaryOp& op, std::int32_t& a,
+                            std::int32_t& b) {
+        if (!expr_as_col_binary(e, &op, &a, &b)) return false;
+        const TypeId x = src.columns[static_cast<std::size_t>(a)].type();
+        const TypeId y = src.columns[static_cast<std::size_t>(b)].type();
+        const auto integral = [](TypeId t) {
+            return t == TypeId::Bool || is_signed_int_id(t) ||
+                   is_unsigned_int_id(t);
+        };
+        const auto numeric = [&](TypeId t) {
+            return integral(t) || t == TypeId::Float32 || t == TypeId::Float64;
+        };
+        if (!numeric(x) || !numeric(y)) return false;
+        if (op == BinaryOp::Div && integral(x) && integral(y)) return false;
+        return !(op == BinaryOp::Sub && x == TypeId::Bool && y == TypeId::Bool);
+    };
     dstd::Vector<Expr> computed;
     for (const Expr& e : outs) {
         std::int32_t a, b;
         BinaryOp op;
-        if (expr_col_index(e) < 0 && !expr_as_col_binary(e, &op, &a, &b))
+        if (expr_col_index(e) < 0 && !direct(e, op, a, b))
             computed.push_back(expr_remap_cols(e, old_to_new));
     }
     dstd::Vector<Series> comp;
@@ -4494,25 +4577,31 @@ dstd::Result<dstd::Optional<DataFrame>> try_fuse_map(
         if (c >= 0) {
             out.columns.push_back(
                 sub.columns[static_cast<std::size_t>(old_to_new[c])].share());
-        } else if (expr_as_col_binary(e, &op, &a, &b)) {
+        } else if (direct(e, op, a, b)) {
             const Series& x =
                 sub.columns[static_cast<std::size_t>(old_to_new[a])];
             const Series& y =
                 sub.columns[static_cast<std::size_t>(old_to_new[b])];
+            Series r;
             switch (op) {
                 case BinaryOp::Add:
-                    out.columns.push_back(x.add(y));
+                    r = x.add(y);
                     break;
                 case BinaryOp::Sub:
-                    out.columns.push_back(x.sub(y));
+                    r = x.sub(y);
                     break;
                 case BinaryOp::Mul:
-                    out.columns.push_back(x.mul(y));
+                    r = x.mul(y);
                     break;
                 case BinaryOp::Div:
-                    out.columns.push_back(x.div(y));
+                    r = x.div(y);
                     break;
             }
+            if (!r.valid())
+                return invalid_argument<
+                    "lazy: column arithmetic of {} and {} "
+                    "failed">(type_name(x.type()), type_name(y.type()));
+            out.columns.push_back(std::move(r));
         } else {
             out.columns.push_back(std::move(comp[ci++]));
         }
@@ -5560,12 +5649,16 @@ LazyFrame LazyFrame::frame_op(dstd::String name, OpArgs args,
 }
 
 // The type the composed window plan gives a transform of a column of type
-// `in`: the running sum and product widen to 64 bits (an unsigned 64-bit
-// stays unsigned; a product wraps), the extremes, shift and fill keep the
-// column's type, and a difference is an integer unless the column is a float.
+// `in`: the running sum widens to 64 bits of the column's sign, the running
+// product to Int64 (Uint64 stays unsigned; a product wraps), the extremes,
+// shift and fill keep the column's type, and a difference is an integer
+// unless the column is a float.
 static TypeId native_out_type(GroupwiseOp kind, TypeId in, NumClass cls) {
     switch (kind) {
         case GroupwiseOp::CumSum:
+            return cls == NumClass::Float      ? TypeId::Float64
+                   : cls == NumClass::Unsigned ? TypeId::Uint64
+                                               : TypeId::Int64;
         case GroupwiseOp::CumProd:
             return cls == NumClass::Float ? TypeId::Float64
                    : in == TypeId::Uint64 ? TypeId::Uint64

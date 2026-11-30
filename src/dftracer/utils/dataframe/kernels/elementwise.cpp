@@ -3,6 +3,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
+#include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/kernels/elementwise.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/scalar.h>
@@ -34,22 +35,56 @@ HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
 namespace HWY_NAMESPACE {
 
-template <class T>
-void AbsImpl(const void* av, void* ov, std::size_t n) {
+// A sign op over a column: Op::Vec on SIMD lanes (signed or float), Op::Scalar
+// on the tail and on an unsigned type, wrapping as numpy does.
+template <class T, class Op>
+void SignOpImpl(const void* av, void* ov, std::size_t n) {
     const T* a = static_cast<const T*>(av);
     T* out = static_cast<T*>(ov);
-    if constexpr (std::is_unsigned_v<T>) {
-        for (std::size_t i = 0; i < n; ++i) out[i] = a[i];
-    } else {
+    std::size_t i = 0;
+    if constexpr (!std::is_unsigned_v<T>) {
         const hwy::HWY_NAMESPACE::ScalableTag<T> d;
         const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-        std::size_t i = 0;
         for (; i + lanes <= n; i += lanes)
             hwy::HWY_NAMESPACE::StoreU(
-                hwy::HWY_NAMESPACE::Abs(hwy::HWY_NAMESPACE::LoadU(d, a + i)), d,
-                out + i);
-        for (; i < n; ++i) out[i] = a[i] < 0 ? static_cast<T>(-a[i]) : a[i];
+                Op::Vec(hwy::HWY_NAMESPACE::LoadU(d, a + i)), d, out + i);
     }
+    for (; i < n; ++i) out[i] = Op::Scalar(a[i]);
+}
+
+struct AbsOp {
+    template <class V>
+    static HWY_INLINE V Vec(V v) {
+        return hwy::HWY_NAMESPACE::Abs(v);
+    }
+    template <class T>
+    static T Scalar(T x) {
+        if constexpr (std::is_unsigned_v<T>)
+            return x;
+        else if constexpr (std::is_floating_point_v<T>)
+            return std::signbit(x) ? -x : x;  // -0.0 and -NaN, as the lanes
+        else
+            return x < 0 ? wrap_neg(x) : x;
+    }
+};
+
+struct NegOp {
+    template <class V>
+    static HWY_INLINE V Vec(V v) {
+        return hwy::HWY_NAMESPACE::Neg(v);
+    }
+    template <class T>
+    static T Scalar(T x) {
+        if constexpr (std::is_unsigned_v<T>)
+            return static_cast<T>(T{0} - x);
+        else
+            return wrap_neg(x);
+    }
+};
+
+template <class T>
+void AbsImpl(const void* av, void* ov, std::size_t n) {
+    SignOpImpl<T, AbsOp>(av, ov, n);
 }
 
 // A clip bound read as `T`. On an integer column an infinite, NaN or
@@ -198,21 +233,7 @@ void SignImpl(const void* av, void* ov, std::size_t n) {
 
 template <class T>
 void NegateImpl(const void* av, void* ov, std::size_t n) {
-    const T* a = static_cast<const T*>(av);
-    T* out = static_cast<T*>(ov);
-    if constexpr (std::is_unsigned_v<T>) {
-        for (std::size_t i = 0; i < n; ++i)
-            out[i] = static_cast<T>(T{0} - a[i]);
-    } else {
-        const hwy::HWY_NAMESPACE::ScalableTag<T> d;
-        const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-        std::size_t i = 0;
-        for (; i + lanes <= n; i += lanes)
-            hwy::HWY_NAMESPACE::StoreU(
-                hwy::HWY_NAMESPACE::Neg(hwy::HWY_NAMESPACE::LoadU(d, a + i)), d,
-                out + i);
-        for (; i < n; ++i) out[i] = static_cast<T>(-a[i]);
-    }
+    SignOpImpl<T, NegOp>(av, ov, n);
 }
 
 // In-place SIMD sqrt over a Float64 buffer (input already widened to double).
@@ -438,8 +459,8 @@ void CumScanImpl(const void* av, void* ov, std::size_t n) {
     if (lanes < SCAN_SIMD_MIN_LANES) {
         T carry = one;
         for (std::size_t i = 0; i < n; ++i)
-            out[i] = carry = IsProduct ? static_cast<T>(carry * in[i])
-                                       : static_cast<T>(carry + in[i]);
+            out[i] = carry =
+                IsProduct ? wrap_mul(carry, in[i]) : wrap_add(carry, in[i]);
         return;
     }
     const auto vid = IsProduct ? hwy::HWY_NAMESPACE::Set(d, T{1})
@@ -454,8 +475,8 @@ void CumScanImpl(const void* av, void* ov, std::size_t n) {
         carry = hwy::HWY_NAMESPACE::ExtractLane(v, lanes - 1);
     }
     for (; i < n; ++i)
-        out[i] = carry = IsProduct ? static_cast<T>(carry * in[i])
-                                   : static_cast<T>(carry + in[i]);
+        out[i] = carry =
+            IsProduct ? wrap_mul(carry, in[i]) : wrap_add(carry, in[i]);
 }
 
 template <class T, bool IsMax>
@@ -537,9 +558,7 @@ void CumScanParallel(const void* av, void* ov, std::size_t n) {
         [](const T* in, T* out, std::size_t len) {
             CumScanImpl<T, IsProduct>(in, out, len);
         },
-        [](T a, T b) {
-            return IsProduct ? static_cast<T>(a * b) : static_cast<T>(a + b);
-        });
+        [](T a, T b) { return IsProduct ? wrap_mul(a, b) : wrap_add(a, b); });
 }
 
 template <class T>
@@ -691,15 +710,20 @@ dftu_series* fillna_string(const dftu_series* a, dftu_scalar fill) {
 // template each, dispatched by type. Nulls make the per-row "seen" state
 // path-dependent in a way that is not worth the risk to parallelize (this is
 // only the has-nulls fallback; the hot dense path is parallelized above).
-template <class T>
-void cumsum_one(const dftu_series& a, void* ov) {
+// A running fold from `acc`; a null row keeps the acc (its slot reads null).
+template <class T, class Step>
+void cumfold_one(const dftu_series& a, void* ov, T acc, Step step) {
     T* out = static_cast<T*>(ov);
     const T* in = reinterpret_cast<const T*>(a.data.data());
-    T acc = T{0};
     for (std::int64_t i = 0; i < a.length; ++i) {
-        if (is_valid(a, i)) acc = static_cast<T>(acc + in[i]);
+        if (is_valid(a, i)) acc = step(acc, in[i]);
         out[i] = acc;
     }
+}
+
+template <class T>
+void cumsum_one(const dftu_series& a, void* ov) {
+    cumfold_one<T>(a, ov, T{0}, [](T x, T y) { return wrap_add(x, y); });
 }
 
 // Running max/min: seed from the first valid value; a null row's slot holds
@@ -736,13 +760,7 @@ void cummin_one(const dftu_series& a, void* ov) {
 // Running product; nulls act as the identity (1), matching cumsum's null skip.
 template <class T>
 void cumprod_one(const dftu_series& a, void* ov) {
-    T* out = static_cast<T*>(ov);
-    const T* in = reinterpret_cast<const T*>(a.data.data());
-    T acc = T{1};
-    for (std::int64_t i = 0; i < a.length; ++i) {
-        if (is_valid(a, i)) acc = static_cast<T>(acc * in[i]);
-        out[i] = acc;
-    }
+    cumfold_one<T>(a, ov, T{1}, [](T x, T y) { return wrap_mul(x, y); });
 }
 
 // diff / pct_change emit their own validity bitmap: row 0 is null, and any row
@@ -751,28 +769,37 @@ void set_valid(std::uint8_t* v, std::int64_t i) {
     v[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
 }
 
-template <class T>
-void diff_one(const dftu_series& a, void* ov, std::uint8_t* valid) {
-    T* out = static_cast<T*>(ov);
+// `step(in[i], in[i - 1])` as R where the row and its predecessor are present,
+// with a validity bit set; the other rows stay zero and null.
+template <class T, class R, class Step>
+void lag_step_one(const dftu_series& a, void* ov, std::uint8_t* valid,
+                  Step step) {
+    R* out = static_cast<R*>(ov);
     const T* in = reinterpret_cast<const T*>(a.data.data());
     for (std::int64_t i = 0; i < a.length; ++i) {
-        out[i] = T{0};
+        out[i] = R{0};
         if (i == 0 || !is_valid(a, i) || !is_valid(a, i - 1)) continue;
-        out[i] = static_cast<T>(in[i] - in[i - 1]);
+        out[i] = step(in[i], in[i - 1]);
         set_valid(valid, i);
     }
 }
 
 template <class T>
-void pctchange_one(const dftu_series& a, double* out, std::uint8_t* valid) {
-    const T* in = reinterpret_cast<const T*>(a.data.data());
-    for (std::int64_t i = 0; i < a.length; ++i) {
-        out[i] = 0.0;
-        if (i == 0 || !is_valid(a, i) || !is_valid(a, i - 1)) continue;
-        out[i] = (static_cast<double>(in[i]) - static_cast<double>(in[i - 1])) /
-                 static_cast<double>(in[i - 1]);
-        set_valid(valid, i);
-    }
+void diff_one(const dftu_series& a, void* ov, std::uint8_t* valid) {
+    lag_step_one<T, T>(a, ov, valid, [](T c, T o) { return wrap_sub(c, o); });
+}
+
+// c / o - 1, rounded as pandas rounds it ((c - o) / o differs by an ulp), in
+// float for a Float32 column as pandas keeps it.
+template <class T>
+using PctOut = std::conditional_t<std::is_same_v<T, float>, float, double>;
+
+template <class T>
+void pctchange_one(const dftu_series& a, void* ov, std::uint8_t* valid) {
+    using R = PctOut<T>;
+    lag_step_one<T, R>(a, ov, valid, [](T c, T o) {
+        return static_cast<R>(c) / static_cast<R>(o) - R{1};
+    });
 }
 
 // Null-free data-only variants: no per-row validity branch, so the compiler
@@ -784,16 +811,17 @@ void diff_data_one(const dftu_series& a, void* ov) {
     const T* in = reinterpret_cast<const T*>(a.data.data());
     if (a.length > 0) out[0] = T{0};
     for (std::int64_t i = 1; i < a.length; ++i)
-        out[i] = static_cast<T>(in[i] - in[i - 1]);
+        out[i] = wrap_sub(in[i], in[i - 1]);
 }
 
 template <class T>
-void pctchange_data_one(const dftu_series& a, double* out) {
+void pctchange_data_one(const dftu_series& a, void* ov) {
+    using R = PctOut<T>;
+    R* out = static_cast<R*>(ov);
     const T* in = reinterpret_cast<const T*>(a.data.data());
-    if (a.length > 0) out[0] = 0.0;
+    if (a.length > 0) out[0] = R{0};
     for (std::int64_t i = 1; i < a.length; ++i)
-        out[i] = (static_cast<double>(in[i]) - static_cast<double>(in[i - 1])) /
-                 static_cast<double>(in[i - 1]);
+        out[i] = static_cast<R>(in[i]) / static_cast<R>(in[i - 1]) - R{1};
 }
 
 // Mark every row valid except row 0 (diff/pct's only structural null on a
@@ -1074,26 +1102,32 @@ dftu_series* dftu_series_pct_change(const dftu_series* a) {
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_pct_change(flat_a));
 
     using namespace dftracer::utils::dataframe;
-    if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
-        a->type == TypeId::Bool)
+    // A Duration changes by the ratio of its ticks, as pandas gives; its
+    // physical Int64 is a numeric dispatch type.
+    const bool ticks = a->type == TypeId::Duration;
+    if (a->encoding != Encoding::Flat ||
+        (!ticks && (!is_numeric(a->type) || a->type == TypeId::Bool)))
         return nullptr;
+    const TypeId phys = physical_type(a->type);
+    const TypeId to =
+        a->type == TypeId::Float32 ? TypeId::Float32 : TypeId::Float64;
     auto* out = new dftu_series();
-    out->type = TypeId::Float64;
+    out->type = to;
     out->encoding = Encoding::Flat;
     out->length = a->length;
     out->null_count = 0;
-    out->data = new_buffer(buffer_bytes(TypeId::Float64, a->length));
+    out->data = new_buffer(buffer_bytes(to, a->length));
     auto vbuf = new_bitmap(a->length);
-    auto* o = reinterpret_cast<double*>(writable(out->data));
+    void* o = writable(out->data);
     if (!a->validity.block()) {
-        // Dense column: bulk validity + branch-free data-only pct_change (any
-        // numeric type widens to double). null_count is exactly 1 (row 0).
+        // Dense column: bulk validity + branch-free data-only pct_change.
+        // null_count is exactly 1 (row 0).
         fill_valid_except_first(writable(vbuf), a->length);
-        DFTRACER_UTILS_NUMERIC_DISPATCH(a->type, pctchange_data_one, *a, o)
+        DFTRACER_UTILS_NUMERIC_DISPATCH(phys, pctchange_data_one, *a, o)
         out->validity = std::move(vbuf);
         out->null_count = a->length > 0 ? 1 : 0;
     } else {
-        DFTRACER_UTILS_NUMERIC_DISPATCH(a->type, pctchange_one, *a, o,
+        DFTRACER_UTILS_NUMERIC_DISPATCH(phys, pctchange_one, *a, o,
                                         writable(vbuf))
         attach_bitmap(out, std::move(vbuf));
     }

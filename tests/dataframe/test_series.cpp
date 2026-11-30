@@ -2895,6 +2895,15 @@ TEST_SUITE("vec") {
         Series ab = dataframe::abs(Series::flat_i64(v.data(), 4));
         CHECK(ab.data<std::int64_t>()[0] == 3);
         CHECK(ab.data<std::int64_t>()[2] == 7);
+        // Every row clears the sign bit, in the SIMD body and the tail.
+        dstd::Vector<double> z(9, -0.0);
+        z[8] = -std::numeric_limits<double>::quiet_NaN();
+        Series az = dataframe::abs(Series::flat_f64(z.data(), 9));
+        for (std::int64_t i = 0; i < 9; ++i)
+            CHECK_FALSE(std::signbit(az.data<double>()[i]));
+        const std::int64_t lowest = std::numeric_limits<std::int64_t>::min();
+        Series al = dataframe::abs(Series::flat_i64(&lowest, 1));
+        CHECK(al.data<std::int64_t>()[0] == lowest);
 
         Series cl = dataframe::clip(Series::flat_i64(v.data(), 4),
                                     dataframe::to_scalar<std::int64_t>(-2),
@@ -3149,6 +3158,42 @@ TEST_SUITE("vec") {
         CHECK(pc.type() == TypeId::Float64);
         CHECK(pc.is_null(0));
         CHECK(pc.data<double>()[1] == doctest::Approx(0.3));
+        // Float32 stays Float32, computed in float as pandas does.
+        const float f32[] = {3.0f, 7.0f};
+        Series pf =
+            dataframe::pct_change(Series::flat(TypeId::Float32, f32, 2));
+        REQUIRE(pf.type() == TypeId::Float32);
+        CHECK(pf.data<float>()[1] == 7.0f / 3.0f - 1.0f);
+        const std::uint8_t first_two = 0x03;
+        const float f32n[] = {3.0f, 7.0f, 1.0f};
+        Series pfn = dataframe::pct_change(
+            Series::flat(TypeId::Float32, f32n, 3, &first_two));
+        REQUIRE(pfn.type() == TypeId::Float32);
+        CHECK(pfn.data<float>()[1] == 7.0f / 3.0f - 1.0f);
+        CHECK(pfn.is_null(2));
+
+        // A Duration is the ratio of its ticks, dense and with a bitmap.
+        dstd::Vector<std::int64_t> t{3000, 4000, 0, 5, 7};
+        const std::uint8_t no_last = 0x0F;
+        for (const std::uint8_t* valid :
+             {static_cast<const std::uint8_t*>(nullptr), &no_last}) {
+            Series dur = Series::flat(TypeId::Int64, t.data(), 5, valid);
+            dur.handle()->type = TypeId::Duration;
+            dur.handle()->set_time_unit(TimeUnit::Micro);
+            Series dp = dataframe::pct_change(dur);
+            REQUIRE(dp.type() == TypeId::Float64);
+            CHECK(dp.is_null(0));
+            CHECK(dp.data<double>()[1] == 4000.0 / 3000.0 - 1.0);
+            CHECK(dp.data<double>()[2] == -1.0);
+            CHECK(std::isinf(dp.data<double>()[3]));
+            CHECK(dp.is_null(4) == (valid != nullptr));
+        }
+        {
+            Series ts = Series::flat(TypeId::Int64, t.data(), 5);
+            ts.handle()->type = TypeId::Timestamp;
+            ts.handle()->set_time_unit(TimeUnit::Micro);
+            CHECK_FALSE(dftu_series_pct_change(ts.handle()));
+        }
 
         dstd::Vector<std::int64_t> p{1, 2, 3, 4};
         Series cp = Series::flat_i64(p.data(), 4);

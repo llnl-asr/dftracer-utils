@@ -846,10 +846,12 @@ double window_sample_var(dstd::Span<const double> x) {
 // ever touch their own disjoint `out` slots.
 template <class Agg>
 Series rolling_window(const Series& v, std::int64_t window, Agg agg,
-                      dstd::StringView op_name) {
+                      dstd::StringView op_name, std::int64_t min_window = 1) {
     if (refuse_non_numeric(op_name, v.type())) return Series{};
     const std::int64_t n = v.length();
     if (window < 1) window = 1;
+    // A window too short for the statistic is null, as polars (pandas: NaN).
+    if (window < min_window) return Series::nulls(TypeId::Float64, n);
     dstd::Vector<double> out(static_cast<std::size_t>(n), 0.0);
     dstd::Vector<std::uint8_t> valid = full_window_mask(n, window);
 
@@ -891,7 +893,7 @@ Series rolling_var(const Series& v, std::int64_t window) {
     return rolling_window(
         v, window,
         [](dstd::Span<const double> w) { return window_sample_var(w); },
-        "rolling_var");
+        "rolling_var", 2);
 }
 
 Series rolling_std(const Series& v, std::int64_t window) {
@@ -900,7 +902,7 @@ Series rolling_std(const Series& v, std::int64_t window) {
         [](dstd::Span<const double> w) {
             return std::sqrt(window_sample_var(w));
         },
-        "rolling_std");
+        "rolling_std", 2);
 }
 
 Series rolling_median(const Series& v, std::int64_t window) {

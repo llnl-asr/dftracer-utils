@@ -4,8 +4,17 @@
 
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/types.h>
 
 namespace dftracer::utils::dataframe {
+
+/// The type @ref promote_for_arithmetic gives a column of type @p t.
+constexpr TypeId arithmetic_type(TypeId t) noexcept {
+    if (t == TypeId::Float16) return TypeId::Float32;
+    if (t == TypeId::Decimal128 || t == TypeId::Decimal256)
+        return TypeId::Float64;
+    return t;
+}
 
 /// Applies the one arithmetic/reduction promotion every such kernel entry
 /// point runs before dispatch (see is_arithmetic_type's documentation):
@@ -16,11 +25,8 @@ namespace dftracer::utils::dataframe {
 inline const dftu_series* promote_for_arithmetic(const dftu_series* v,
                                                  dftu_series*& owned) {
     owned = nullptr;
-    if (v->type == TypeId::Float16) {
-        owned = dftu_series_cast(v, DFTU_TYPE_FLOAT32);
-    } else if (v->type == TypeId::Decimal128 || v->type == TypeId::Decimal256) {
-        owned = dftu_series_cast(v, DFTU_TYPE_FLOAT64);
-    }
+    const TypeId to = arithmetic_type(v->type);
+    if (to != v->type) owned = dftu_series_cast(v, static_cast<dftu_dtype>(to));
     return owned != nullptr ? owned : v;
 }
 

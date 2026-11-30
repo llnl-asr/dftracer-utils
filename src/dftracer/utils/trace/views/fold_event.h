@@ -371,7 +371,7 @@ class FoldEventBuffer {
         live_ = 0;
         if (slots_.size() > RETAIN_SLOTS) {
             slots_.resize(RETAIN_SLOTS);
-            slots_.shrink_to_fit();
+            dstd::shrink_to_fit(slots_);
         }
         for (FoldEvent& ev : slots_) bind(ev);
         args_.reset();

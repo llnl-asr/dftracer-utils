@@ -18,6 +18,7 @@ construct, so the caller can fall back and say why.
 from __future__ import annotations
 
 import ast
+import enum
 import io
 import math
 import operator
@@ -25,9 +26,9 @@ import sys
 import textwrap
 import tokenize
 import unicodedata
-from typing import Any, Callable, Iterable, Mapping, Sequence, cast
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence, Union, cast
 
-from ._convert import is_na
+from ._convert import missing as is_missing_value
 from ._eval import COMPARE_NAME, ENGINE_ARITH_SYMBOL
 from ._expr import Expr, Select, col, lit
 from .errors import DFTUtilsTranspileError
@@ -122,8 +123,13 @@ class _Lowering:
         consts: dict[str, Any] | None = None,
         kinds: dict[str, str] | None = None,
         shown: dict[str, str] | None = None,
+        wide_text: Sequence[str] = (),
     ) -> None:
         self.func = func
+        self.wide_text = frozenset(wide_text)
+        # A source string is pandas eval text and follows pandas on nullable dtypes;
+        # a Python function keeps Python's meaning (`"a" in s` is a substring test).
+        self.pandas = func is None
         self.kinds: dict[str, str] = dict(kinds or {})
         self.shown: dict[str, str] = dict(shown or {})
         self.node = node
@@ -220,23 +226,24 @@ class _Lowering:
         if isinstance(n, ast.BinOp):
             return self.binop(n)
         if isinstance(n, ast.UnaryOp):
+            v = self.constant(n)
+            if v is not None:
+                return lit(v)
             if isinstance(n.op, ast.USub):
                 inner = self.scalar_or_expr(n.operand)
                 if isinstance(inner, Expr):
                     return inner * -1
                 return lit(-cast("int | float", inner))
             if isinstance(n.op, ast.UAdd):
+                if self.kind(n.operand) == "text":
+                    raise DFTUtilsTranspileError("unary + has no meaning for text")
                 inner = self.scalar_or_expr(n.operand)
                 return inner if isinstance(inner, Expr) else lit(inner)
             if isinstance(n.op, (ast.Not, ast.Invert)):  # the mask negation
                 return ~self.expr(n.operand)
             raise DFTUtilsTranspileError(f"unary {type(n.op).__name__} has no engine form")
         if isinstance(n, ast.BoolOp):
-            parts = [self.expr(v) for v in n.values]
-            out = parts[0]
-            for p in parts[1:]:
-                out = (out & p) if isinstance(n.op, ast.And) else (out | p)
-            return out
+            return self.bool_op(n)
         if isinstance(n, ast.Compare):
             return self.compare(n)
         if isinstance(n, ast.IfExp):
@@ -245,7 +252,32 @@ class _Lowering:
             return self.call(n)
         raise DFTUtilsTranspileError(f"expression {type(n).__name__} has no engine form")
 
+    def bool_op(self, n: ast.BoolOp) -> Expr:
+        """``and`` / ``or`` with three-valued logic: ``x and True`` is ``x``,
+        ``x and False`` is false on every row, as pandas on a ``boolean`` column. A
+        number or text value next to a constant raises, as pandas raises."""
+        is_and = isinstance(n.op, ast.And)
+        flags = [self.bool_value(v) for v in n.values]
+        parts = [self.expr(v) for v, flag in zip(n.values, flags) if flag is None]
+        if not parts:
+            raise DFTUtilsTranspileError(f"{'and' if is_and else 'or'} of two constants")
+        if any(f is not None for f in flags) and any(
+            self.kind(v) in ("num", "text") for v, f in zip(n.values, flags) if f is None
+        ):
+            raise DFTUtilsTranspileError(
+                f"{'and' if is_and else 'or'} with a constant takes only Bool values"
+            )
+        out = parts[0]
+        for p in parts[1:]:
+            out = (out & p) if is_and else (out | p)
+        # The other flag leaves the answer as it is.
+        if (not is_and) in flags:
+            return _constant_mask(out, not is_and)
+        return out
+
     def binop(self, n: ast.BinOp) -> Expr:
+        if isinstance(n.op, ast.Add) and "text" in (self.kind(n.left), self.kind(n.right)):
+            return self.text_join(n.left, n.right)
         left = cast("Expr | int | float", self.scalar_or_expr(n.left))
         right = cast("Expr | int | float", self.scalar_or_expr(n.right))
         if not isinstance(left, Expr) and not isinstance(right, Expr):
@@ -281,6 +313,17 @@ class _Lowering:
             raise DFTUtilsTranspileError("** needs a constant exponent in 0..8 or 0.5")
         raise DFTUtilsTranspileError(f"operator {type(n.op).__name__} has no engine form")
 
+    def text_join(self, left: ast.expr, right: ast.expr) -> Expr:
+        """``a + b`` on text joins the two; a null on either side gives null."""
+        if self.kind(left) != "text" or self.kind(right) != "text":
+            raise DFTUtilsTranspileError("+ joins text only with text")
+        if self.constant(left) is not None and self.constant(right) is not None:
+            raise DFTUtilsTranspileError("+ on two constants")
+        head = self.constant(left)
+        tail = self.constant(right)
+        start = lit(head) if isinstance(head, str) else self.expr(left)
+        return start.str.cat(tail if isinstance(tail, str) else self.expr(right))
+
     def is_int(self, n: ast.expr) -> bool:
         """Whether a subtree is integer-valued: an int constant, an integer
         input column, an integer local, `int(...)`, or `+ - * // %` on those."""
@@ -296,7 +339,7 @@ class _Lowering:
             return name is not None and self.int_inputs.get(name, False)
         if isinstance(n, ast.BinOp) and not isinstance(n.op, (ast.Div, ast.Pow)):
             return self.is_int(n.left) and self.is_int(n.right)
-        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
             return self.is_int(n.operand)
         if isinstance(n, ast.IfExp):
             return self.is_int(n.body) and self.is_int(n.orelse)
@@ -337,10 +380,16 @@ class _Lowering:
             v = self.consts[n.id]
             if isinstance(v, (int, float, str)) and not isinstance(v, bool):
                 return v
-        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
-            v = self.constant(n.operand)
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
+            flag = self.bool_value(n.operand)
+            v = int(flag) if flag is not None else self.constant(n.operand)
             if isinstance(v, (int, float)):
-                return -v
+                return -v if isinstance(n.op, ast.USub) else v
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Invert):
+            flag = self.bool_value(n.operand)
+            v = int(flag) if flag is not None else self.constant(n.operand)
+            if isinstance(v, int):
+                return ~v
         return None
 
     def name(self, ident: str) -> Expr:
@@ -375,7 +424,8 @@ class _Lowering:
             raise DFTUtilsTranspileError("a value has no fields to index")
         if name not in self.columns:
             raise KeyError(f"no column named {name!r}")
-        return col(name)
+        # The expression kernels take String, not LargeString.
+        return col(name).cast("string") if name in self.wide_text else col(name)
 
     def compare(self, n: ast.Compare) -> Expr:
         pairs = list(zip([n.left, *n.comparators[:-1]], n.ops, n.comparators))
@@ -425,8 +475,10 @@ class _Lowering:
                 return inner if inner == "bool" else None
             return inner if inner == "num" else None
         if isinstance(n, ast.BinOp):
-            both = self.kind(n.left) == "num" and self.kind(n.right) == "num"
-            return "num" if both else None
+            sides = _same([self.kind(n.left), self.kind(n.right)])
+            if sides == "text" and isinstance(n.op, ast.Add):
+                return "text"
+            return "num" if sides == "num" else None
         if isinstance(n, ast.IfExp):
             return _same([self.kind(n.body), self.kind(n.orelse)])
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
@@ -444,23 +496,30 @@ class _Lowering:
                 return "bool"
             if attr == _STR_PART or attr in _STR_MAP or attr == "replace":
                 return "text"
-            if attr in ("abs", "round", "clip", "fillna", "where", "mask"):
+            if attr in ("abs", "round", "clip"):
+                return "num" if self.kind(target) == "num" else None
+            if attr in ("fillna", "where", "mask"):
+                # The kind holds only when the replacement has the same kind or is absent.
                 inner = self.kind(target)
-                return (
-                    inner
-                    if inner == "num" or (inner == "bool" and attr in ("where", "mask"))
-                    else None
-                )
+                arm = _argument(n, *(("value", 0) if attr == "fillna" else ("other", 1)))
+                if arm is None or self.missing(arm) is not None:
+                    return inner
+                return inner if self.kind(arm) == inner else None
         return None
 
     def comparison(self, left: ast.expr, code: str, right: ast.expr) -> Expr:
         """One comparison. Two numbers, two strings or two Bools of known type
         compare as they are; other pairs (a type the caller did not give, or a
         timestamp) compare as ``(a - b) op 0``, which the engine orders for every
-        type it subtracts. A null on either side gives null, except against
-        text, where it gives true for ``!=`` and false for the others, as a
-        pandas str column gives. ``True`` and
-        ``False`` test a Bool value and are 1 and 0 against a number."""
+        type it subtracts. A null on either side gives null. ``True`` and
+        ``False`` test a Bool value and are 1 and 0 against a number. In a
+        Python function a null text value gives true for ``!=`` and false for
+        the others; in eval text only ``==`` and ``!=`` with a string constant
+        do, as pandas eval on a ``string`` column."""
+        if self.pandas:
+            special = self.pandas_comparison(left, code, right)
+            if special is not None:
+                return special
         left_flag, right_flag = self.bool_value(left), self.bool_value(right)
         if left_flag is not None or right_flag is not None:
             flag = left_flag if left_flag is not None else right_flag
@@ -489,9 +548,90 @@ class _Lowering:
             assert isinstance(lv, Expr)
             out = _cmp(lv, code, rv)
         if "text" in (self.kind(left), self.kind(right)):
-            # A missing text cell is NaN in a pandas str column: only != holds.
-            out = out.fill_null(code == "ne")
+            with_string = isinstance(self.constant(left), str) or isinstance(
+                self.constant(right), str
+            )
+            if not self.pandas or (with_string and code in ("eq", "ne")):
+                out = out.fill_null(code == "ne")
         return out
+
+    def pandas_comparison(self, left: ast.expr, code: str, right: ast.expr) -> Expr | None:
+        """The pandas eval answer on nullable dtypes where the general rules give
+        another: a missing constant, a text value against a value of another
+        kind, and a Bool against a number or a Bool constant. None for every
+        other pair."""
+        if self.is_constant(left) and self.is_constant(right):
+            raise DFTUtilsTranspileError("comparison of two constants")
+        gap_left, gap_right = self.missing(left), self.missing(right)
+        if gap_left is not None or gap_right is not None:
+            gap = gap_left if gap_left is not None else gap_right
+            value = right if gap_left is not None else left
+            v = self.expr(value)
+            if self.kind(value) == "text" or gap is _Missing.NA:
+                return self._bool_null()
+            if code in ("eq", "ne"):
+                return self._known(v, code == "ne", [v])
+            if gap is _Missing.NAN:
+                return self._known(v, False, [v])
+            raise DFTUtilsTranspileError("None compares with == and != only")
+        left_kind, right_kind = self.kind(left), self.kind(right)
+        kinds = (left_kind, right_kind)
+        if (
+            left_kind is not None
+            and right_kind is not None
+            and (left_kind == "text") != (right_kind == "text")
+        ):
+            if code not in ("eq", "ne"):
+                other_kind = left_kind if right_kind == "text" else right_kind
+                raise DFTUtilsTranspileError(
+                    f"text has no order against a {_KIND_NAME[other_kind]}"
+                )
+            strings = [n for n in (left, right) if isinstance(self.constant(n), str)]
+            if strings:
+                other = right if strings[0] is left else left
+                return _constant_mask(self.expr(other), code == "ne")
+            values = [self.expr(n) for n in (left, right) if not self.is_constant(n)]
+            return self._known(values[0], code == "ne", values)
+        if set(kinds) == {"bool", "num"} or (
+            kinds == ("bool", "bool") and code not in ("eq", "ne")
+        ):
+            sides = [n for n in (left, right) if self.is_constant(n)]
+            if len(sides) == 1:
+                number = sides[0]
+                truth = self.bool_value(number)
+                bound = self.constant(number) if truth is None else int(truth)
+                if isinstance(bound, (int, float)):
+                    flag = left if number is right else right
+                    code = code if number is right else _FLIP[code]
+                    return _cmp(self.expr(flag).cast("float64"), code, bound)
+        return None
+
+    def is_constant(self, n: ast.expr) -> bool:
+        """Whether ``n`` is a number, string, Bool or missing constant or variable."""
+        return (
+            self.constant(n) is not None
+            or self.bool_value(n) is not None
+            or self.missing(n) is not None
+        )
+
+    def missing(self, n: ast.expr) -> _Missing | None:
+        """Which missing value ``n`` stands for: the constant ``None`` or a variable
+        that holds a null; None when it is not one."""
+        if isinstance(n, ast.Constant):
+            return _Missing.NONE if n.value is None else None
+        if isinstance(n, ast.Name) and n.id in self.consts and n.id not in self.locals:
+            return _missing_kind(self.consts[n.id])
+        return None
+
+    def _known(self, like: Expr, flag: bool, values: list[Expr]) -> Expr:
+        """``flag`` on each row where every one of ``values`` is set, else null."""
+        known = values[0].is_not_null()
+        for v in values[1:]:
+            known = known & v.is_not_null()
+        return Select(known, _constant_mask(like, flag), self._bool_null())
+
+    def _bool_null(self) -> Expr:
+        return _cmp(self._null(), "eq", 0)
 
     @staticmethod
     def compare_values(lv: Expr, code: str, rv: Expr, left: str | None, right: str | None) -> Expr:
@@ -536,6 +676,10 @@ class _Lowering:
 
     def membership(self, left: ast.expr, right: ast.expr, negate: bool) -> Expr:
         lv = self.scalar_or_expr(left)
+        if isinstance(lv, str) and self.pandas:
+            # pandas eval reads `"v" in s` as `s.isin(["v"])`.
+            found = self.member_test(self.expr(right), self.kind(right), [lv])
+            return ~found if negate else found
         if isinstance(lv, str):
             # "sub" in value: a substring test
             return ~self.expr(right).contains(lv) if negate else self.expr(right).contains(lv)
@@ -544,28 +688,40 @@ class _Lowering:
         found = self.member_test(lv, self.kind(left), self.members(right, "`in`"))
         return ~found if negate else found
 
-    def member_test(
-        self, value: Expr, kind: str | None, members: list[str | int | float | bool | None]
-    ) -> Expr:
-        """``value`` is one of ``members``, as pandas ``isin``: a ``None``
-        matches the null rows, and a value of another family than ``value``'s
-        known kind (a number for text) matches nothing."""
-        wants_null = any(v is None for v in members)
-        given = [v for v in members if v is not None]
+    def member_test(self, value: Expr, kind: str | None, members: list[_Member]) -> Expr:
+        """``value`` is one of ``members``, as pandas ``isin``. A missing member
+        matches the null rows; in eval text a number or Bool value is matched
+        only by ``pd.NA``, as pandas on nullable dtypes. A value of another
+        family than ``value``'s known kind (a number for text) matches nothing."""
+        gaps = [v for v in members if isinstance(v, _Missing)]
+        given = [v for v in members if not isinstance(v, _Missing)]
+        if not self.pandas:
+            # In a Python function a NaN is a value to match, not a null.
+            given += [math.nan for g in gaps if g is _Missing.NAN]
+            wants_null = any(g is not _Missing.NAN for g in gaps)
+        elif kind in ("num", "bool"):
+            wants_null = _Missing.NA in gaps
+        else:
+            wants_null = bool(gaps)
         if kind in ("text", "num", "bool"):
             text = kind == "text"
             given = [v for v in given if isinstance(v, str) == text]
         found = value.is_in(given)
         return found | value.is_null() if wants_null else found
 
-    def members(self, node: ast.expr, what: str) -> list[str | int | float | bool | None]:
+    def members(self, node: ast.expr, what: str) -> list[_Member]:
         """The constants of a literal list, tuple or set, or of a list
-        variable; ``None`` stands for the missing value."""
+        variable; a missing value is the :class:`_Missing` it stands for."""
+        values: list[object] = []
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-            values: list[object] = []
             for e in node.elts:
-                if isinstance(e, ast.Constant) and (e.value is None or isinstance(e.value, bool)):
-                    values.append(e.value)
+                gap = self.missing(e)
+                if gap is not None:
+                    values.append(gap)
+                    continue
+                flag = self.bool_value(e)
+                if flag is not None:
+                    values.append(flag)
                     continue
                 v = self.constant(e)
                 if v is None:
@@ -578,12 +734,36 @@ class _Lowering:
                 raise DFTUtilsTranspileError(
                     f"{what} needs a list, but {shown} is a {type(given).__name__}"
                 )
-            values = [None if is_na(v) else v for v in given]
+            for v in given:
+                gap = _missing_kind(v)
+                values.append(v if gap is None else gap)
         else:
             raise DFTUtilsTranspileError(f"{what} needs a literal list or a list variable")
-        if any(v is not None and not isinstance(v, (str, int, float)) for v in values):
+        if any(not isinstance(v, (_Missing, str, int, float)) for v in values):
             raise DFTUtilsTranspileError(f"{what} needs a list of constants")
-        return cast("list[str | int | float | bool | None]", values)
+        return cast("list[_Member]", values)
+
+    def bool_flag(self, value: ast.expr, owner: ast.expr, method: str) -> bool | None:
+        """The ``True`` / ``False`` that ``value`` fills a Bool column with, None for a
+        value that is not a constant; a Bool constant on another column, or a
+        number constant on a Bool column, raises, as pandas does."""
+        flag = self.bool_value(value)
+        owner_kind = self.kind(owner)
+        # A Python function (apply) gives no column kinds; eval text gives every one.
+        if flag is not None and owner_kind != "bool" and (self.pandas or owner_kind is not None):
+            raise DFTUtilsTranspileError(f".{method} with True or False needs a Bool column")
+        if flag is None and owner_kind == "bool" and self.kind(value) == "num":
+            raise DFTUtilsTranspileError(f".{method} of a Bool column needs True or False")
+        return flag
+
+    def typed_null(self, owner: ast.expr) -> Expr:
+        """A null of the column type of ``owner``, for a replacement that is missing."""
+        owner_kind = self.kind(owner)
+        if owner_kind == "bool":
+            return self._bool_null()
+        if owner_kind == "text":
+            return self._null().cast("string")
+        return self._null().cast("int64") if self.is_int(owner) else self._null()
 
     def _bind(self, method: str, n: ast.Call, params: Sequence[str]) -> dict[str, ast.expr]:
         """The positional and keyword arguments of a method call by parameter
@@ -622,13 +802,19 @@ class _Lowering:
 
     def split_part(self, split: ast.expr, index: ast.expr) -> Expr:
         """``x.str.split(sep).str[i]``: part ``i`` of the split, null past the end.
-        Only this form lowers a split, so a list never reaches other code."""
+        Only this form lowers a split, so a list never reaches other code. On
+        text, ``x.str[i]`` is character ``i``, null past the end."""
         if not (
             isinstance(split, ast.Call)
             and isinstance(split.func, ast.Attribute)
             and split.func.attr in _SPLITS
         ):
-            raise DFTUtilsTranspileError(".str[i] takes a part of a split")
+            at = self.constant(index)
+            if self.kind(split) != "text" or not isinstance(at, int):
+                raise DFTUtilsTranspileError(
+                    ".str[i] takes a whole number on text or a part of a split"
+                )
+            return self.expr(split).str.get(at)
         method = split.func.attr
         pat = self.constant(self._bind(method, split, ("pat",)).get("pat") or _missing(method))
         if not isinstance(pat, str) or not pat:
@@ -655,9 +841,13 @@ class _Lowering:
             owner = cast(ast.Attribute, n.func).value
             return self.member_test(target, self.kind(owner), self.members(values, ".isin"))
         if method == "fillna":
-            v = self.scalar_or_expr(
-                self._bind(method, n, ("value",)).get("value") or _missing("fillna")
-            )
+            arg = self._bind(method, n, ("value",)).get("value") or _missing("fillna")
+            if self.missing(arg) is not None:
+                return target
+            flag = self.bool_flag(arg, cast(ast.Attribute, n.func).value, method)
+            if flag is not None:
+                return Select(target.isna(), _constant_mask(target, flag), target)
+            v = self.scalar_or_expr(arg)
             if isinstance(v, Expr):
                 return Select(target.isna(), v, target)
             return target.fillna(cast("int | float", v))
@@ -691,12 +881,22 @@ class _Lowering:
             if "cond" not in a:
                 raise DFTUtilsTranspileError(f".{method} needs a condition")
             cond = self.expr(a["cond"])
+            owner = cast(ast.Attribute, n.func).value
             other = a.get("other")
-            if other is None or (isinstance(other, ast.Constant) and other.value is None):
-                other_e: Expr | int | float = self._null()
+            other_e: Expr | int | float
+            if other is None or self.missing(other) is not None:
+                other_e = self.typed_null(owner)
             else:
-                other_e = cast("Expr | int | float", self.scalar_or_expr(other))
-            return target.where(cond, other_e) if method == "where" else target.mask(cond, other_e)
+                flag = self.bool_flag(other, owner, method)
+                if flag is not None:
+                    other_e = _constant_mask(target, flag)
+                else:
+                    v = self.scalar_or_expr(other)
+                    other_e = lit(v) if isinstance(v, str) else v
+            if method == "where":
+                return target.where(cond, other_e)
+            # pandas replaces a row whose mask condition is null.
+            return target.mask(cond.fill_null(True), other_e)
         return None
 
     def call(self, n: ast.Call) -> Expr:
@@ -784,6 +984,44 @@ class _Lowering:
                 return lowered
             raise DFTUtilsTranspileError(f"method .{method} has no engine form")
         raise DFTUtilsTranspileError("call target has no engine form")
+
+
+class _Missing(enum.Enum):
+    """The missing values pandas eval tells apart: ``pd.NA`` is null under
+    every operator, a NaN is unequal and unordered and ``None`` is unequal."""
+
+    NONE = "none"
+    NAN = "nan"
+    NA = "na"
+
+
+_Member = Union[str, int, float, bool, _Missing]
+_KIND_NAME = {"num": "number", "bool": "Bool", "text": "text"}
+
+
+def _missing_kind(value: object) -> _Missing | None:
+    if not is_missing_value(value):
+        return None
+    if (
+        isinstance(value, float)
+        or type(value).__module__ == "numpy"
+        and getattr(getattr(value, "dtype", None), "kind", None) == "f"
+    ):
+        return _Missing.NAN
+    return _Missing.NA if type(value).__name__ == "NAType" else _Missing.NONE
+
+
+def _argument(n: ast.Call, name: str, position: int) -> ast.expr | None:
+    """The argument ``name`` of a call, by keyword or at ``position``."""
+    for k in n.keywords:
+        if k.arg == name:
+            return k.value
+    return n.args[position] if len(n.args) > position else None
+
+
+def _constant_mask(like: Expr, flag: bool) -> Expr:
+    """``flag`` on every row of ``like``, never null."""
+    return (like.is_null() | like.is_not_null()) if flag else (like.is_null() & like.is_not_null())
 
 
 def _cmp(e: Expr, code: str, value: Expr | int | float | str) -> Expr:
@@ -979,6 +1217,68 @@ def resolve_at(
     return str(tokenize.untokenize(out)), values, shown
 
 
+class PythonCall(NamedTuple):
+    """An ``@f(...)`` call in eval text: its span in the text, the function and
+    the source text of each positional and keyword argument."""
+
+    start: int
+    end: int
+    func: Callable[..., object]
+    args: Sequence[str]
+    keywords: Mapping[str, str]
+
+
+def python_calls(source: str, variables: Mapping[str, Any]) -> list[PythonCall]:
+    """The outermost calls in ``source`` of a callable variable that
+    :func:`resolve_at` made, in text order; a call inside an argument of
+    another is part of that argument. A ``*`` or ``**`` argument raises."""
+    tree = ast.parse(source, mode="exec")
+    # ast offsets count UTF-8 bytes from the start of a line.
+    raw = source.encode()
+    starts = [0]
+    for i, byte in enumerate(raw):
+        if byte == ord("\n"):
+            starts.append(i + 1)
+
+    def offset(line: int, col: int) -> int:
+        return len(raw[: starts[line - 1] + col].decode())
+
+    def text(n: ast.expr) -> str:
+        return ast.get_source_segment(source, n) or ""
+
+    found: list[PythonCall] = []
+
+    def visit(n: ast.AST) -> None:
+        if (
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and callable(variables.get(n.func.id))
+        ):
+            if any(isinstance(a, ast.Starred) for a in n.args) or any(
+                k.arg is None for k in n.keywords
+            ):
+                raise DFTUtilsTranspileError(
+                    "a call of a Python function takes no * or ** argument"
+                )
+            assert n.end_lineno is not None and n.end_col_offset is not None
+            found.append(
+                PythonCall(
+                    offset(n.lineno, n.col_offset),
+                    offset(n.end_lineno, n.end_col_offset),
+                    cast("Callable[..., object]", variables[n.func.id]),
+                    [text(a) for a in n.args],
+                    {cast(str, k.arg): text(k.value) for k in n.keywords},
+                )
+            )
+            return
+        for child in ast.iter_child_nodes(n):
+            visit(child)
+
+    visit(tree)
+    # The AST visits an `if` test before its body, so sort into text order.
+    return sorted(found, key=lambda c: c.start)
+
+
 def eval_statements(source: str) -> list[str]:
     """The text of each statement of a ``DataFrame.eval`` source, in order, so each is
     lowered against the frame the statements before it made. ``@`` names are already
@@ -1006,6 +1306,7 @@ def transpile_expr(
     variables: dict[str, Any] | None = None,
     kinds: dict[str, str] | None = None,
     shown: dict[str, str] | None = None,
+    wide_text: Sequence[str] = (),
 ) -> tuple[str | None, Expr]:
     """``(target, expr)`` for ``DataFrame.eval``: a Python expression over column names
     (``"a / b"``) or one assignment (``"m = a / b"``, target ``"m"``) lowered by the same
@@ -1014,7 +1315,8 @@ def transpile_expr(
     :class:`DFTUtilsTranspileError` naming it. ``int_inputs`` makes ``//`` and ``%`` integers.
     ``variables`` holds the values of the names :func:`resolve_at` made and
     ``shown`` their ``@name`` spelling; ``kinds`` maps a column to ``"num"``,
-    ``"text"`` or ``"bool"``, so two columns of one kind compare directly."""
+    ``"text"`` or ``"bool"``, so two columns of one kind compare directly;
+    ``wide_text`` names the LargeString columns."""
     body = ast.parse(_boolean_precedence(source.strip()), mode="exec").body
     if len(body) != 1:
         raise DFTUtilsTranspileError("expected one expression or one `name = expression`")
@@ -1050,4 +1352,5 @@ def transpile_expr(
         consts={"math": math, **found},
         kinds=kinds,
         shown=shown,
+        wide_text=wide_text,
     ).lower()

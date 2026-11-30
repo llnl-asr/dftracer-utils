@@ -16,6 +16,7 @@
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
+#include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/kernels/field_stat.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
@@ -2819,7 +2820,8 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
     bool have_anchor = false;
     for (std::int64_t i = 0; i < n; ++i)
         if (!tcol.is_null(i)) {
-            start0 = origin + floor_to_multiple(t[i] - origin, every);
+            start0 = wrap_add(origin,
+                              floor_to_multiple(wrap_sub(t[i], origin), every));
             have_anchor = true;
             break;
         }
@@ -2829,19 +2831,10 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
     // parallel and the value columns are the frame's own, no pair list and
     // no gather.
     if (have_anchor && period == every && tcol.null_count() == 0) {
-        auto* kc = new dftu_series();
-        kc->type = TypeId::Int64;
-        kc->encoding = Encoding::Flat;
-        kc->length = n;
-        kc->data =
-            new_buffer(static_cast<std::size_t>(n) * sizeof(std::int64_t));
-        auto* kd = reinterpret_cast<std::int64_t*>(writable(kc->data));
-        parallel_for(n, std::int64_t{1} << 16,
-                     [&](std::int64_t lo, std::int64_t hi) {
-                         for (std::int64_t i = lo; i < hi; ++i)
-                             kd[i] = start0 + ((t[i] - start0) / every) * every;
-                     });
-        Series keyc{kc};
+        Series keyc{dftu_int64_column(n, [&](std::int64_t i) {
+            return wrap_add(start0,
+                            wrap_mul(wrap_sub(t[i], start0) / every, every));
+        })};
         dstd::Vector<const Series*> values;
         auto specs = lower_group_aggs_with(
             aggs, [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
@@ -2866,10 +2859,11 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
         for (std::int64_t i = 0; i < n; ++i) {
             if (tcol.is_null(i)) continue;
             const std::int64_t ts = t[i];
-            std::int64_t k = (ts - start0) / every;  // largest S <= ts
+            std::int64_t k = wrap_sub(ts, start0) / every;  // largest S <= ts
             for (; k >= 0; --k) {
-                std::int64_t s = start0 + k * every;
-                if (s <= ts - period) break;  // smaller k only makes s smaller
+                std::int64_t s = wrap_add(start0, wrap_mul(k, every));
+                if (s <= wrap_sub(ts, period))
+                    break;  // smaller k only makes s smaller
                 keyv.push_back(s);
                 rowsv.push_back(i);
             }

@@ -499,6 +499,49 @@ TEST_SUITE("lazyframe") {
         }
     }
 
+    TEST_CASE("lazy column arithmetic gives the schema's type and values") {
+        const dstd::Vector<std::int64_t> a = {1, 2, 5};
+        const dstd::Vector<std::int64_t> b = {2, 2, 2};
+        const dstd::Vector<TypeId> types = {
+            TypeId::Bool,   TypeId::Int8,    TypeId::Uint8,   TypeId::Int32,
+            TypeId::Uint64, TypeId::Float16, TypeId::Float32, TypeId::Float64};
+        for (const TypeId tx : types) {
+            for (const TypeId ty : types) {
+                const DataFrame df = test_types::frame(
+                    {"x", "y"}, Series::flat_i64(a.data(), 3).cast(tx),
+                    Series::flat_i64(b.data(), 3).cast(ty));
+                const Expr ops[] = {col(0) + col(1), col(0) - col(1),
+                                    col(0) * col(1), col(0) / col(1)};
+                for (std::size_t k = 0; k < 4; ++k) {
+                    INFO("x=" << static_cast<int>(tx)
+                              << " y=" << static_cast<int>(ty) << " op=" << k);
+                    const LazyFrame lf =
+                        df.lazy().with_column("c", ops[k]).select({"c"});
+                    auto got = dftracer::utils::default_runtime()
+                                   .submit(lf.collect())
+                                   .get();
+                    if (tx == TypeId::Bool && ty == TypeId::Bool && k == 1) {
+                        CHECK_FALSE(got.has_value());
+                        continue;
+                    }
+                    REQUIRE(got.has_value());
+                    CHECK(got->columns[0].type() ==
+                          lf.output_schema().fields[0].type.id);
+                }
+            }
+        }
+        const DataFrame ints =
+            test_types::frame({"x", "y"}, Series::flat_i64(a.data(), 3),
+                              Series::flat_i64(b.data(), 3));
+        const DataFrame q = run(ints.lazy()
+                                    .with_column("c", col(0) / col(1))
+                                    .select({"c"})
+                                    .collect());
+        REQUIRE(q.columns[0].type() == TypeId::Float64);
+        CHECK(q.columns[0].data<double>()[0] == 0.5);
+        CHECK(q.columns[0].data<double>()[2] == 2.5);
+    }
+
     TEST_CASE("lazy filter+with_column+select matches the eager path") {
         auto lf = make_df()
                       .lazy()

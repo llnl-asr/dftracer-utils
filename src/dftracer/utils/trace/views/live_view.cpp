@@ -69,6 +69,14 @@ dstd::Result<dstd::Vector<dstd::Path>> files_of(
     return out;
 }
 
+dstd::Unexpected<dstd::Error> stat_error(const dstd::Path& path) {
+    if (!common::input_exists(path))
+        return common::make_error<"File does not exist: {}">(
+            common::ErrorCode::NotFound, path.str());
+    return common::make_error<"cannot stat {}">(common::ErrorCode::Io,
+                                                path.str());
+}
+
 /// A View of `pinned` that reads each index through the snapshot its pin came
 /// from, so a later refresh cannot show it rows past the pin.
 View pinned_view(
@@ -146,8 +154,7 @@ dstd::Result<dstd::Vector<LiveView::PinnedFile>> LiveView::refresh() {
     dstd::Vector<common::InputFileStat> stats(files.size());
     for (std::size_t i = 0; i < files.size(); ++i) {
         if (!common::stat_input(files[i], stats[i]))
-            return common::make_error<"cannot stat {}">(common::ErrorCode::Io,
-                                                        files[i].str());
+            return stat_error(files[i]);
     }
 
     trace::index::build::ResolveAndBuildInput in;
@@ -172,8 +179,7 @@ dstd::Result<dstd::Vector<LiveView::PinnedFile>> LiveView::refresh() {
     // what the index holds.
     for (std::size_t i = 0; i < files.size(); ++i) {
         if (!common::stat_input(files[i], stats[i]))
-            return common::make_error<"cannot stat {}">(common::ErrorCode::Io,
-                                                        files[i].str());
+            return stat_error(files[i]);
     }
 
     status_.clear();

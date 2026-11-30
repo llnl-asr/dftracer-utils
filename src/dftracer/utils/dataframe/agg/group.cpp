@@ -9,6 +9,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>  // dftu_series
 #include <dftracer/utils/dataframe/internal/column_read.h>  // read_u64
 #include <dftracer/utils/dataframe/internal/expr_windows.h>
+#include <dftracer/utils/dataframe/internal/type_promotion.h>
 #include <dftracer/utils/dataframe/kernels/sort.h>          // argsort
 #include <dftracer/utils/dataframe/parallel.h>              // parallel_for
 #include <dftracer/utils/dstd/concurrent_queue.h>
@@ -604,6 +605,20 @@ dstd::Optional<DataFrame> finalize_in_place(
         out.columns.push_back(std::move(col));
     }
 
+    // The fold reserved each partition's cells from a group estimate; give
+    // back the rows no group took before the output columns are allocated.
+    parallel_for(static_cast<std::int64_t>(live.size()), 1,
+                 [&](std::int64_t l0, std::int64_t l1) {
+                     for (std::int64_t li = l0; li < l1; ++li) {
+                         AggState& st = *states[live[li]];
+                         dstd::shrink_to_fit(st.light);
+                         // The rows are folded; their compensations are done.
+                         st.light_comp.clear();
+                         dstd::shrink_to_fit(st.light_comp);
+                         st.light_comp_n = 0;
+                         dstd::shrink_to_fit(st.fstats);
+                     }
+                 });
     // Aggregate columns: allocated once, filled partition by partition.
     dstd::Vector<dftu_series*> handle(ncols);
     dstd::Vector<std::uint8_t*> dst(ncols);
@@ -709,8 +724,46 @@ dstd::Optional<DataFrame> finalize_in_place(
 
 // Aggregates whose bits do not depend on the order rows reach a group: count,
 // min, max and an integer sum. The packed driver's pages arrive in no fixed
-// order, so it takes only these; a float sum or a mean goes to the by-key
-// driver, which folds a group's rows in row order.
+// order, so it takes only these (a float sum goes to row_order_sums).
+
+// A float sum or mean, whose bits pandas gets by folding each group's rows in
+// row order with Kahan compensation. Only the by-key driver folds so, so such a
+// group-by over more than AGG_GRAIN rows has by-key fold it in row order; when
+// by-key refuses the keys, the lanes run and miss pandas' bits. A computed slot
+// is read first, as load_window lets it replace the value column.
+bool row_order_sums(dstd::Span<const AggSpec> specs,
+                    dstd::Span<const Series* const> values,
+                    const Computed& cw) {
+    // A plain Float16 column keeps the lanes: its short values seldom round
+    // in a double sum, so the lanes gave pandas' bits on every input tried.
+    const auto float_sum = [](TypeId t) {
+        return t == TypeId::Float32 || t == TypeId::Float64;
+    };
+    const dstd::Span<const TypeId> made =
+        cw.any() ? cw.windows->types() : dstd::Span<const TypeId>{};
+    for (const AggSpec& sp : specs) {
+        if (sp.op != AggOp::Sum && sp.op != AggOp::Mean) continue;
+        if (sp.value_col < 0 ||
+            static_cast<std::size_t>(sp.value_col) >= values.size())
+            continue;
+        const auto col = static_cast<std::size_t>(sp.value_col);
+        // A computed root's compiled type can name the input type of an
+        // arithmetic kernel that promotes it (Float16 to Float32, a decimal to
+        // Float64).
+        bool computed = false;
+        for (std::size_t j = 0; j < cw.slots.size() && j < made.size(); ++j)
+            if (cw.slots[j] == col) {
+                computed = true;
+                if (float_sum(arithmetic_type(made[j]))) return true;
+                break;
+            }
+        if (!computed && values[col] != nullptr &&
+            float_sum(values[col]->type()))
+            return true;
+    }
+    return false;
+}
+
 bool order_free(dstd::Span<const AggSpec> specs,
                 dstd::Span<const Series* const> values) {
     for (const AggSpec& sp : specs) {
@@ -930,12 +983,12 @@ bool by_key_eligible(dstd::Span<const Series* const> in_keys,
 // number, so First, Last and the group order hold. Nullopt for a key whose
 // equality is not the equality of its bytes (floats, decimals, lists), state
 // that depends on the order of rows (arg_max, top-k, space-saving), a small
-// frame or few groups, where the per-thread partials are cheaper.
+// frame, or few groups unless @p keep_few (a float sum needs row order).
 dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
     dstd::Span<const Series* const> in_keys,
     dstd::Span<const Series* const> in_values, dstd::Span<const AggSpec> specs,
     dstd::Span<const dstd::String> key_names, std::size_t drop_keys = 0,
-    const Computed* cw = nullptr) {
+    const Computed* cw = nullptr, bool keep_few = false) {
     using Maybe = dstd::Result<dstd::Optional<DataFrame>>;
     auto none = [] { return Maybe(dstd::Optional<DataFrame>()); };
     // Threshold set from benchmarks/groupby_analyzer_bench.py; below it the
@@ -984,7 +1037,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
                              ? estimate_groups(*probe, n) <
                                    static_cast<std::size_t>(LANE_MANY_GROUPS)
                              : probe->ngroups() < MANY_GROUPS;
-        if (few) return none();
+        if (few && !keep_few) return none();
         groups_hint = estimate_groups(*probe, n);
     }
 
@@ -1196,8 +1249,9 @@ dstd::Result<DataFrame> group_agg_whole(
     const std::int64_t n = keys.empty() ? 0 : keys[0]->length();
     std::atomic<bool> many{false};
     AggStatePtr folded;
+    const bool row_order = n > AGG_GRAIN && row_order_sums(specs, values, cw);
     if (n > AGG_GRAIN && n <= 4 * AGG_GRAIN && !agg_specs_serial(specs) &&
-        by_key_eligible(keys, specs)) {
+        by_key_eligible(keys, specs) && !row_order) {
         dstd::Result<AggStatePtr> lanes = group_agg_lanes(
             keys, values, dstd::Vector<AggSpec>(specs), &many, &cw);
         if (!lanes) return lanes.error();
@@ -1205,7 +1259,7 @@ dstd::Result<DataFrame> group_agg_whole(
     }
     if (!folded) {
         dstd::Result<dstd::Optional<DataFrame>> hashed = group_agg_by_key_hash(
-            keys, values, specs, key_names, drop_keys, &cw);
+            keys, values, specs, key_names, drop_keys, &cw, row_order);
         if (!hashed) return hashed.error();
         if (*hashed) return std::move(**hashed);
         dstd::Result<AggStatePtr> lanes =

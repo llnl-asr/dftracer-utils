@@ -921,7 +921,15 @@ PyMethodDef Series_methods[] = {
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_pair<"str_slice", Series_str_slice, "start", "length">)),
      METH_VARARGS | METH_KEYWORDS,
-     "str_slice(start, length=-1) -> String Series substring by byte offset."},
+     "str_slice(start, length=-1) -> String Series substring by character "
+     "offset."},
+    {"str_slice_stop",
+     DFTRACER_UTILS_PYCFUNCTION(
+         (core::kw_pair<"str_slice_stop", Series_str_slice_stop, "start",
+                        "stop">)),
+     METH_VARARGS | METH_KEYWORDS,
+     "str_slice_stop(start, stop) -> String Series of characters [start, "
+     "stop) as Python slices; a stop of 2**63 - 1 is the end."},
     {"str_pad_start",
      DFTRACER_UTILS_PYCFUNCTION(str_pad<&Series::str_pad_start, "">),
      METH_VARARGS | METH_KEYWORDS,
@@ -935,11 +943,11 @@ PyMethodDef Series_methods[] = {
          (core::kw_one<"str_zfill", "width", Series_str_zfill>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_zfill(width) -> String Series left-padded with '0' after any sign."},
-    {"str_split",
-     DFTRACER_UTILS_PYCFUNCTION(
-         (core::kw_one<"str_split", "sep", str_kernel<&Series::str_split>>)),
+    {"str_split", DFTRACER_UTILS_PYCFUNCTION(Series_str_split),
      METH_VARARGS | METH_KEYWORDS,
-     "str_split(sep) -> List<String> Series split on the literal sep."},
+     "str_split(sep, n=0, from_right=False) -> List<String> Series split on "
+     "the literal sep, at most n times (n <= 0: every time), from the end "
+     "when from_right."},
     {"str_extract",
      DFTRACER_UTILS_PYCFUNCTION((
          core::kw_pair<"str_extract", Series_str_extract, "pattern", "group">)),

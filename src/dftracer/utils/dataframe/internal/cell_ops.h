@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -52,7 +53,7 @@ inline bool is_numeric(TypeId t) {
 inline std::int64_t floor_to_multiple(std::int64_t x, std::int64_t m) {
     std::int64_t q = x / m;
     if ((x % m) != 0 && x < 0) --q;
-    return q * m;
+    return wrap_mul(q, m);
 }
 
 /// String form of a cell, for pivot/to_dummies column naming. Every

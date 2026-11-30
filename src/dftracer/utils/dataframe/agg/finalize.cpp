@@ -361,6 +361,18 @@ Series set_list_column(const AggState& st, std::size_t spec, std::int64_t ng) {
     return Series::list(off, std::move(child));
 }
 
+// A flat `type` column of `n` rows whose row g is `at(g)`, written straight
+// into the column's buffer.
+template <class T, class At>
+Series filled_column(TypeId type, std::int64_t n, const std::uint8_t* validity,
+                     const At& at) {
+    dftu_series* h = dftu_series_new_flat(static_cast<dftu_dtype>(type),
+                                          nullptr, n, validity);
+    T* out = reinterpret_cast<T*>(writable(h->data));
+    for (std::int64_t g = 0; g < n; ++g) out[g] = at(g);
+    return Series{h};
+}
+
 }  // namespace
 
 // The finalized columns of one state. `with_keys` false leaves the key columns
@@ -578,11 +590,20 @@ static DataFrame finalize_impl(const AggState& st_in,
                     dstd::Span<const dstd::StringView>(v.data(), v.size()),
                     validity));
             } else if (dom == FieldStatDomain::F64) {
-                dstd::Vector<double> v(static_cast<std::size_t>(ng));
-                for (std::int64_t g = 0; g < ng; ++g)
-                    v[static_cast<std::size_t>(g)] =
-                        std::bit_cast<double>(bits[slot(g)]);
-                out.columns.push_back(Series::flat_f64(v.data(), ng, validity));
+                const bool f32 =
+                    agg_output_type(sp.op, field_data_type(st, fi), sp.param)
+                        .id == TypeId::Float32;
+                auto at = [&](std::int64_t g) {
+                    return std::bit_cast<double>(bits[slot(g)]);
+                };
+                out.columns.push_back(
+                    f32 ? filled_column<float>(TypeId::Float32, ng, validity,
+                                               [&](std::int64_t g) {
+                                                   return static_cast<float>(
+                                                       at(g));
+                                               })
+                        : filled_column<double>(TypeId::Float64, ng, validity,
+                                                at));
             } else if (dom == FieldStatDomain::U64) {
                 dstd::Vector<std::uint64_t> v(static_cast<std::size_t>(ng));
                 for (std::int64_t g = 0; g < ng; ++g)
@@ -904,29 +925,32 @@ static DataFrame finalize_impl(const AggState& st_in,
                 }
                 if (any_null) validity = valid.data();
             }
+            const DataType want =
+                agg_output_type(sp.op, field_data_type(st, fi), sp.param);
             if (dom == FieldStatDomain::U64) {
-                dstd::Vector<std::uint64_t> v(static_cast<std::size_t>(ng));
-                for (std::int64_t g = 0; g < ng; ++g)
-                    v[static_cast<std::size_t>(g)] =
-                        std::bit_cast<std::uint64_t>(exact(fs_at(g)));
-                out.columns.push_back(
-                    Series::flat(TypeId::Uint64, v.data(), ng, validity));
-            } else if (dom == FieldStatDomain::I64) {
+                out.columns.push_back(filled_column<std::uint64_t>(
+                    TypeId::Uint64, ng, validity, [&](std::int64_t g) {
+                        return std::bit_cast<std::uint64_t>(exact(fs_at(g)));
+                    }));
+            } else if (dom == FieldStatDomain::I64 &&
+                       is_temporal_type(want.id)) {
                 dstd::Vector<std::int64_t> v(static_cast<std::size_t>(ng));
                 for (std::int64_t g = 0; g < ng; ++g)
                     v[static_cast<std::size_t>(g)] = exact(fs_at(g));
-                const DataType want =
-                    agg_output_type(sp.op, field_data_type(st, fi), sp.param);
-                if (is_temporal_type(want.id))
-                    out.columns.push_back(temporal_column(want, v, validity));
-                else
-                    out.columns.push_back(
-                        Series::flat_i64(v.data(), ng, validity));
+                out.columns.push_back(temporal_column(want, v, validity));
+            } else if (dom == FieldStatDomain::I64) {
+                out.columns.push_back(filled_column<std::int64_t>(
+                    TypeId::Int64, ng, validity,
+                    [&](std::int64_t g) { return exact(fs_at(g)); }));
+            } else if (want.id == TypeId::Float32) {
+                out.columns.push_back(filled_column<float>(
+                    TypeId::Float32, ng, validity, [&](std::int64_t g) {
+                        return static_cast<float>(approx(fs_at(g)));
+                    }));
             } else {
-                dstd::Vector<double> v(static_cast<std::size_t>(ng));
-                for (std::int64_t g = 0; g < ng; ++g)
-                    v[static_cast<std::size_t>(g)] = approx(fs_at(g));
-                out.columns.push_back(Series::flat_f64(v.data(), ng, validity));
+                out.columns.push_back(filled_column<double>(
+                    TypeId::Float64, ng, validity,
+                    [&](std::int64_t g) { return approx(fs_at(g)); }));
             }
         } else {  // Mean/Var/Std/Skew/Kurt -> Float64
             // Each moment needs that many present values to exist at all
@@ -985,6 +1009,16 @@ static DataFrame finalize_impl(const AggState& st_in,
                     t[g] = fs_at(static_cast<std::int64_t>(g)).mean_int();
                 out.columns.push_back(temporal_column(
                     want, t, any_missing ? valid.data() : nullptr));
+            } else if (want.id == TypeId::Float32) {
+                // pandas divides a float32 sum by a float32 count.
+                out.columns.push_back(filled_column<float>(
+                    TypeId::Float32, ng, any_missing ? valid.data() : nullptr,
+                    [&](std::int64_t g) {
+                        const FieldStat& f = fs_at(g);
+                        return f.n == 0 ? 0.0F
+                                        : static_cast<float>(f.sum) /
+                                              static_cast<float>(f.n);
+                    }));
             } else {
                 out.columns.push_back(Series::flat_f64(
                     v.data(), ng, any_missing ? valid.data() : nullptr));

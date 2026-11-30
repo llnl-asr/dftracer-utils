@@ -93,14 +93,21 @@ class TestOneInputRule:
             index_dir = os.path.join(env.temp_dir, "idx")
             for spec in (
                 os.path.join(env.temp_dir, "nope.pfw.gz"),
+                os.path.join(env.temp_dir, "no_folder"),
                 [trace, os.path.join(env.temp_dir, "nope.pfw.gz")],
             ):
                 # Indexer stats its files on the first call, TraceViewer reads
-                # them when the plan runs.
+                # them when the plan runs; every read path names the missing path.
                 with pytest.raises(dftu.errors.DFTUtilsNotFoundError):
                     _indexer(spec, index_dir).status()
-                with pytest.raises(dftu.errors.DFTUtilsError):
+                with pytest.raises(dftu.errors.DFTUtilsNotFoundError):
                     _viewer(spec, index_dir).lazy().collect()
+                with pytest.raises(dftu.errors.DFTUtilsNotFoundError):
+                    _viewer(spec, index_dir).time_bucket(1_000_000).lazy().collect()
+                with pytest.raises(dftu.errors.DFTUtilsNotFoundError):
+                    _viewer(spec, index_dir).group_by(["cat"]).lazy().collect()
+                with pytest.raises(dftu.errors.DFTUtilsNotFoundError):
+                    dftu.trace.LiveTraceViewer(spec, index_dir=index_dir).snapshot()
 
     def test_an_empty_directory_has_no_files(self):
         with Environment() as env:

@@ -2,20 +2,32 @@
 """pandas forms a port from pandas leans on: each one gives what pandas (or
 numpy) gives on the same data."""
 
+import decimal
 import math
+import operator
 import os
 import subprocess
 import sys
 import textwrap
+from fractions import Fraction
 
 import pytest
 
 np = pytest.importorskip("numpy")
 pd = pytest.importorskip("pandas")
 
-from dftracer.utils import DataFrame, DType, Series, TraceWriteOptions  # noqa: E402
+from dftracer.utils import DataFrame, DType, Series, TraceWriteOptions, col  # noqa: E402
 from dftracer.utils.errors import DFTUtilsError, DFTUtilsTranspileError, DFTUtilsValueError  # noqa: E402
 from dftracer.utils.trace import TraceViewer  # noqa: E402
+
+# pandas before 3 sums a nullable column and a float16 column in another order
+# (a float16 one in float16) and keeps NA out of a string isin; the engine
+# follows pandas 3.
+_PANDAS_3 = int(pd.__version__.split(".")[0]) >= 3
+_PANDAS_21 = tuple(int(x) for x in pd.__version__.split(".")[:2]) >= (2, 1)
+_PANDAS_23 = tuple(int(x) for x in pd.__version__.split(".")[:2]) >= (2, 3)
+# numpy 1 casts by value, numpy 2 by NEP 50; fmax follows numpy 2.
+_NUMPY_2 = int(np.__version__.split(".")[0]) >= 2
 
 
 def _nan_eq(a, b):
@@ -941,7 +953,9 @@ def test_grouped_expression_quantile_is_numpy_quantile_of_each_group():
 
 def test_eval_text_compare_isin_none_and_mixed_lists_match_pandas():
     data = {"a": ["x", None, "y"], "b": ["x", None, "z"], "n": [1, 2, 3]}
-    df, p = DataFrame(data), pd.DataFrame(data)
+    # The reference is pandas on nullable dtypes, whatever text dtype the pandas version picks.
+    p = pd.DataFrame(data).astype({"a": "string", "b": "string", "n": "Int64"})
+    df = DataFrame(data)
     for expr in (
         "a == 'x'",
         "a != 'x'",
@@ -955,7 +969,10 @@ def test_eval_text_compare_isin_none_and_mixed_lists_match_pandas():
         "a in ['x', None]",
         "a not in ['x', None]",
     ):
-        assert df.eval(expr).to_list() == p.eval(expr).tolist(), expr
+        if "None" in expr and not _PANDAS_3:
+            continue
+        want = [None if pd.isna(v) else v for v in p.eval(expr).tolist()]
+        assert df.eval(expr).to_list() == want, expr
     assert df.query("a != 'x'")["n"].to_list() == p.query("a != 'x'")["n"].tolist()
     assert Series(["a", "1", "b"]).isin(["a", 1]).to_list() == [True, False, False]
     assert Series([1, 2]).isin([2, "2"]).to_list() == [False, True]
@@ -1056,6 +1073,7 @@ def test_float16_is_a_float():
 # numpy before 2.3 adds a long array in blocks of 8192 values, one block after
 # the other, so its bits match the whole-array pairwise order only up to there.
 _WHOLE_ARRAY_PAIRWISE = tuple(int(x) for x in np.__version__.split(".")[:2]) >= (2, 3)
+_EXACT_NULLABLE = _WHOLE_ARRAY_PAIRWISE and _PANDAS_3
 
 
 def _check_numpy_sum(got: float, want: float, values: np.ndarray) -> None:
@@ -1071,13 +1089,203 @@ def test_float_sum_has_the_bits_of_numpy_pairwise_sum():
         a = rng.uniform(-1e3, 1e3, n) * rng.choice([1.0, 1e12, 1e-12], n)
         _check_numpy_sum(Series(a).sum(), float(np.sum(a)), a)
     assert Series(np.full(9, -0.0)).sum() == float(np.sum(np.full(9, -0.0)))
-    a = rng.uniform(0, 1000, 100003)
-    holes = a.copy()
-    holes[::7] = np.nan
-    with_nulls = Series(holes.tolist()).fill_nan(None)
-    assert with_nulls.null_count > 0
-    _check_numpy_sum(with_nulls.sum(), float(pd.Series(holes).sum()), holes)
-    _check_numpy_sum(with_nulls.mean() * len(a), float(pd.Series(holes).mean()) * len(a), holes)
+
+
+@pytest.mark.parametrize(
+    ("n", "keys"),
+    [(5000, 7), (50000, 300), (70000, 7), (300000, 500), (300000, 60000), (2_000_000, 50)],
+)
+@pytest.mark.parametrize("nullable", [False, True])
+def test_group_by_float_sum_has_the_bits_of_pandas(n, keys, nullable):
+    """pandas groupby sums a float column with Kahan compensation in row order."""
+    rng = np.random.default_rng(n)
+    g = rng.integers(0, keys, n)
+    x = rng.uniform(-1e3, 1e3, n) * rng.choice([1.0, 1e12, 1e-12], n)
+    p = pd.DataFrame({"g": g, "x": x})
+    if nullable:
+        p["x"] = pd.array(np.where(rng.random(n) < 0.05, np.nan, x), dtype="Float64")
+        p.loc[rng.random(n) < 0.05, "x"] = pd.NA
+    by = p.groupby("g", sort=False)["x"]
+    want, want_mean = by.sum(), by.mean()
+    got = (
+        DataFrame.from_pandas(p).group_by("g").agg(s=col("x").sum(), m=col("x").mean()).to_pandas()
+    )
+    assert got["g"].tolist() == want.index.tolist()
+    for name, ref in (("s", want), ("m", want_mean)):
+        assert np.array_equal(
+            got[name].to_numpy(dtype=float, na_value=np.nan),
+            ref.to_numpy(dtype=float, na_value=np.nan),
+            equal_nan=True,
+        )
+
+
+def _f32_values(n: int, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    return (rng.uniform(-1e3, 1e3, n) * rng.choice([1.0, 1e6, 1e-6], n)).astype(np.float32)
+
+
+@pytest.mark.parametrize("n", [0, 7, 8, 129, 1000, 100003])
+@pytest.mark.parametrize("nullable", [False, True])
+def test_float32_sum_and_mean_add_in_float32_as_pandas(n, nullable):
+    x = _f32_values(n, n)
+    p = pd.Series(x, dtype="Float32" if nullable else "float32")
+    if nullable and n:
+        p[np.random.default_rng(1).random(n) < 0.05] = pd.NA
+    s = Series.from_pandas(p)
+    if not nullable or _EXACT_NULLABLE or (_PANDAS_3 and n <= 8192):
+        assert s.sum() == float(p.sum())
+        if n:
+            assert s.mean() == float(p.mean())
+        return
+    scale = float(np.sum(np.abs(x.astype(np.float64))))
+    assert abs(s.sum() - float(p.sum())) <= 1e-5 * scale
+    if n:
+        assert abs(s.mean() - float(p.mean())) <= 1e-5 * scale / n
+
+
+@pytest.mark.parametrize(("n", "keys"), [(5000, 7), (300000, 60000)])
+@pytest.mark.parametrize("nullable", [False, True])
+def test_group_by_float32_keeps_float32_and_the_bits_of_pandas(n, keys, nullable):
+    rng = np.random.default_rng(n)
+    p = pd.DataFrame({"g": rng.integers(0, keys, n), "x": _f32_values(n, n + 1)})
+    if nullable:
+        p["x"] = p["x"].astype("Float32")
+        p.loc[rng.random(n) < 0.05, "x"] = pd.NA
+    by = p.groupby("g", sort=False)["x"]
+    got = (
+        DataFrame.from_pandas(p)
+        .group_by("g")
+        .agg(
+            s=col("x").sum(),
+            m=col("x").mean(),
+            lo=col("x").min(),
+            hi=col("x").max(),
+            f=col("x").first(),
+            la=col("x").last(),
+        )
+    )
+    # A moment next to the sum keeps the full field stats, not the light cells.
+    with_skew = DataFrame.from_pandas(p).group_by("g").agg(s2=col("x").sum(), k=col("x").skew())
+    checks = [("s", by.sum()), ("m", by.mean()), ("lo", by.min()), ("hi", by.max())]
+    checks += [("f", by.first()), ("la", by.last())]
+    assert with_skew["s2"].dtype == DType.FLOAT32
+    assert np.array_equal(
+        with_skew["s2"].to_numpy().astype(np.float32),
+        by.sum().to_numpy(dtype=np.float32, na_value=np.nan),
+        equal_nan=True,
+    )
+    for name, want in checks:
+        assert got[name].dtype == DType.FLOAT32, name
+        assert np.array_equal(
+            got[name].to_numpy().astype(np.float32),
+            want.to_numpy(dtype=np.float32, na_value=np.nan),
+            equal_nan=True,
+        ), name
+
+
+@pytest.mark.skipif(not _PANDAS_21, reason="pandas 2.0 sums a group with an infinity to NaN")
+@pytest.mark.parametrize("n", [5000, 300000])
+def test_group_by_float_sum_with_text_keys_inf_and_minus_zero_as_pandas(n):
+    rng = np.random.default_rng(n)
+    x = rng.uniform(-1e3, 1e3, n) * rng.choice([1.0, 1e12, 1e-12], n)
+    g = np.array(["k%d" % i for i in range(9)])[rng.integers(0, 9, n)]
+    x[rng.random(n) < 0.001] = np.inf
+    x[rng.random(n) < 0.001] = -np.inf
+    p = pd.DataFrame({"g": np.concatenate([g, ["z"]]), "x": np.concatenate([x, [-0.0]])})
+    by = p.groupby("g", sort=False)["x"]
+    got = DataFrame.from_pandas(p).group_by("g").agg(s=col("x").sum(), m=col("x").mean())
+    for name, want in [("s", by.sum()), ("m", by.mean())]:
+        a, b = got[name].to_numpy().astype(float), want.to_numpy(dtype=float)
+        assert np.array_equal(a, b, equal_nan=True), name
+        assert np.array_equal(np.signbit(a), np.signbit(b)), name
+
+
+@pytest.mark.parametrize(("n", "keys"), [(200000, 7), (200000, 5000), (300000, 7)])
+def test_group_by_computed_float_sum_has_the_bits_of_pandas(n, keys):
+    rng = np.random.default_rng(keys)
+    x = rng.uniform(-1e3, 1e3, n) * rng.choice([1.0, 1e12, 1e-12], n)
+    p = pd.DataFrame({"g": rng.integers(0, keys, n), "x": x})
+    by = (p["x"] * 1.5).groupby(p["g"], sort=False)
+    got = (
+        DataFrame.from_pandas(p)
+        .group_by("g")
+        .agg(s=(col("x") * 1.5).sum(), m=(col("x") * 1.5).mean())
+    )
+    for name, want in [("s", by.sum()), ("m", by.mean())]:
+        assert np.array_equal(got[name].to_numpy().astype(float), want.to_numpy(dtype=float)), name
+
+
+@pytest.mark.parametrize("keys", [7, 5000])
+def test_group_by_computed_float16_sum_is_promoted_and_has_the_bits_of_pandas(keys):
+    rng = np.random.default_rng(16)
+    n = 200000
+    h = (rng.uniform(-1, 1, n) * rng.choice([1.0, 1e-3, 6e4], n)).astype(np.float16)
+    p = pd.DataFrame({"g": rng.integers(0, keys, n), "h": h})
+    want = (p["h"].astype("Float32") * 2).groupby(p["g"], sort=False).sum()
+    got = DataFrame.from_pandas(p).group_by("g").agg(s=(col("h") * 2).sum())
+    assert got["s"].dtype == DType.FLOAT32
+    assert np.array_equal(got["s"].to_numpy().astype(np.float32), want.to_numpy(dtype=np.float32))
+
+
+@pytest.mark.parametrize("keys", [7, 5000])
+def test_group_by_computed_float32_sum_has_the_bits_of_pandas(keys):
+    n = 200000
+    p = pd.DataFrame(
+        {
+            "g": np.random.default_rng(keys).integers(0, keys, n),
+            "a": _f32_values(n, keys),
+            "b": _f32_values(n, keys + 1),
+        }
+    )
+    want = (p["a"] + p["b"]).groupby(p["g"], sort=False).sum()
+    got = DataFrame.from_pandas(p).group_by("g").agg(s=(col("a") + col("b")).sum())
+    assert got["s"].dtype == DType.FLOAT32
+    assert np.array_equal(got["s"].to_numpy().astype(np.float32), want.to_numpy(dtype=np.float32))
+
+
+def test_float16_sum_adds_in_float64_as_pandas():
+    x = np.random.default_rng(0).uniform(0, 60000, 100000).astype(np.float16)
+    p = pd.Series(x)
+    mine = Series.from_pandas(p).sum()
+    assert float(x.astype(np.float32).sum()) != mine
+    if _PANDAS_3:
+        assert mine == float(p.sum())
+    else:
+        # pandas 2 sums float16 in float16 (inf here), so the float64 sum is the reference.
+        want = float(np.sum(x.astype(np.float64)))
+        assert abs(mine - want) <= 1e-12 * want
+
+
+def _longest_run(mask: np.ndarray) -> int:
+    edges = np.flatnonzero(np.diff(np.concatenate(([True], mask, [True])).astype(np.int8)))
+    return int(np.max(np.diff(edges)[::2])) if len(edges) else 0
+
+
+def test_float_sum_with_nulls_has_the_bits_of_pandas_float64():
+    """pandas sums a ``Float64`` column as ``np.sum(values, where=~mask)``: each run
+    of values between two nulls is its own pairwise sum, added from the left."""
+    rng = np.random.default_rng(1)
+    for n, share in [
+        (0, 0.0),
+        (5, 1.0),
+        (300, 0.5),
+        (100003, 1 / 7),
+        (100003, 0.001),
+        (20000, 0.0001),
+    ]:
+        a = rng.uniform(0, 1000, n) * rng.choice([1.0, 1e12, 1e-12], n)
+        mask = rng.random(n) < share
+        ref = pd.Series(pd.arrays.FloatingArray(a, mask))
+        got = Series(np.where(mask, np.nan, a)).fill_nan(None)
+        assert got.null_count == int(mask.sum())
+        exact = _EXACT_NULLABLE or (_PANDAS_3 and _longest_run(mask) <= 8192)
+        for mine, want in ((got.sum(), float(ref.sum())), (got.mean(), ref.mean())):
+            if pd.isna(want):
+                assert mine is None, (n, share)
+            elif exact:
+                assert mine == want, (n, share)
+            else:
+                assert abs(mine - want) <= 1e-13 * float(np.sum(np.abs(a))), (n, share)
 
 
 def test_series_of_an_empty_numpy_array_keeps_its_type():
@@ -1089,3 +1297,923 @@ def test_series_of_an_empty_numpy_array_keeps_its_type():
         np.array([], dtype="U"),
     ):
         assert len(Series(empty)) == 0
+
+
+_TEXT = ["abc", "", "x", "héllo", "日本語テキスト", None]
+_BOUNDS = [None, -10, -3, -1, 0, 1, 2, 7]
+
+
+def _text_pair():
+    pa = pytest.importorskip("pyarrow")
+    frame = DataFrame.from_arrow(pa.table({"s": pa.array(_TEXT)}))
+    return frame, pd.Series(_TEXT, dtype=pd.StringDtype("python"))
+
+
+def _pd_cells(values):
+    return [None if pd.isna(v) else v for v in values]
+
+
+@pytest.mark.parametrize("start", _BOUNDS)
+@pytest.mark.parametrize("stop", _BOUNDS)
+def test_str_slice_counts_characters_as_pandas(start, stop):
+    frame, ref = _text_pair()
+    want = _pd_cells(ref.str.slice(start, stop).tolist())
+    assert frame["s"].str.slice(start, stop).to_list() == want
+    assert col("s").str.slice(start, stop).apply(frame).to_list() == want
+
+
+@pytest.mark.parametrize("i", range(-8, 8))
+def test_str_get_is_a_character_as_pandas(i):
+    frame, ref = _text_pair()
+    want = _pd_cells(ref.str.get(i).tolist())
+    assert frame["s"].str.get(i).to_list() == want
+    assert col("s").str.get(i).apply(frame).to_list() == want
+
+
+@pytest.mark.parametrize("n", [-8, -3, -1, 0, 2, 8])
+def test_str_head_and_tail_take_characters_as_polars(n):
+    frame, ref = _text_pair()
+    rows = ref.tolist()
+    head = [None if pd.isna(r) else r[:n] for r in rows]
+    tail = [None if pd.isna(r) else r[-n:] if n < 0 else r[max(len(r) - n, 0) :] for r in rows]
+    assert frame["s"].str.head(n).to_list() == head
+    assert col("s").str.head(n).apply(frame).to_list() == head
+    assert frame["s"].str.tail(n).to_list() == tail
+    assert col("s").str.tail(n).apply(frame).to_list() == tail
+
+
+@pytest.mark.parametrize("i", [(1 << 63) - 1, -(1 << 63)])
+def test_str_get_at_the_int64_ends_is_null(i):
+    frame, _ = _text_pair()
+    want = [None] * len(frame)
+    assert frame["s"].str.get(i).to_list() == want
+    assert col("s").str.get(i).apply(frame).to_list() == want
+
+
+def test_str_slice_with_a_length_past_the_int64_end_runs_to_the_end():
+    frame, ref = _text_pair()
+    want = _pd_cells(ref.str.slice(1).tolist())
+    assert frame["s"].str_slice(1, (1 << 63) - 1).to_list() == want
+
+
+@pytest.mark.parametrize("start", [None, 0, 1, -2, 3])
+@pytest.mark.parametrize("stop", [None, 2, -1, 5])
+def test_str_slice_replace_equals_pandas(start, stop):
+    frame, ref = _text_pair()
+    want = _pd_cells(ref.str.slice_replace(start, stop, "Z").tolist())
+    assert frame["s"].str.slice_replace(start, stop, "Z").to_list() == want
+    assert col("s").str.slice_replace(start, stop, "Z").apply(frame).to_list() == want
+
+
+@pytest.mark.parametrize("stop", [None, 3])
+def test_str_slice_replace_without_repl_removes_the_part_as_pandas(stop):
+    frame, ref = _text_pair()
+    want = _pd_cells(ref.str.slice_replace(1, stop).tolist())
+    assert frame["s"].str.slice_replace(1, stop, None).to_list() == want
+    assert col("s").str.slice_replace(1, stop, None).apply(frame).to_list() == want
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1.0, np.inf],
+        [1.0, np.inf, 2.0],
+        [-np.inf, np.inf],
+        [np.inf, np.inf],
+        [1.0, 2.0, -np.inf, np.nan],
+        [np.inf],
+        [np.nan, np.inf],
+    ],
+)
+def test_group_by_var_and_std_with_an_infinity_are_nan_as_pandas(values):
+    p = pd.DataFrame({"g": [0] * len(values), "x": values})
+    by = p.groupby("g")["x"]
+    got = DataFrame.from_pandas(p).group_by("g").agg(v=col("x").var(), s=col("x").std())
+    for name, want in [("v", by.var()), ("s", by.std())]:
+        a = got[name].to_numpy().astype(float)
+        assert np.array_equal(np.isnan(a), np.isnan(want.to_numpy(dtype=float))), name
+
+
+@pytest.mark.parametrize("values", [[np.inf, 1.0, 2.0], [1.0, np.inf, 2.0, 3.0], [1.0, 2.0]])
+@pytest.mark.parametrize("window", [1, 2])
+def test_rolling_var_and_std_are_missing_where_pandas_gives_nan(values, window):
+    p = pd.Series(values).rolling(window)
+    s = Series(values).rolling(window)
+    for mine, want in ((s.var(), p.var()), (s.std(), p.std())):
+        got = mine.to_numpy().astype(float)
+        assert np.array_equal(got, want.to_numpy(), equal_nan=True)
+
+
+def test_a_bool_series_compares_as_0_and_1_as_pandas():
+    p = pd.Series([True, False, None], dtype="boolean")
+    s = Series.from_pandas(p)
+    other = pd.Series([1, 0, 1], dtype="Int64")
+    cases = [
+        (s == 1, p == 1),
+        (s != 0, p != 0),
+        (s < 1, p < 1),
+        (s == True, p == True),  # noqa: E712
+        (s == s, p == p),
+        (s == Series.from_pandas(other), p == other),
+    ]
+    for got, want in cases:
+        assert got.to_list() == [None if v is pd.NA else bool(v) for v in want]
+
+
+@pytest.mark.parametrize(
+    ("a", "b"),
+    [
+        ([1.0, np.nan, 3.0, np.nan, 5.0], [2.0, 2.0, np.nan, np.nan, 1.0]),
+        ([1, 4, 3], [2.0, 2.0, np.nan]),
+    ],
+)
+def test_fmax_and_fmin_let_a_missing_value_lose_as_numpy(a, b):
+    sa = Series.from_pandas(pd.Series(a))
+    sb = Series.from_pandas(pd.Series(b))
+    for got, want in [
+        (sa.fmax(sb), np.fmax(a, b)),
+        (sa.fmin(sb), np.fmin(a, b)),
+        (sa.fmax(2.5), np.fmax(a, 2.5)),
+        (sa.fmin(2.5), np.fmin(a, 2.5)),
+        (sa.fmax(np.nan), np.fmax(a, np.nan)),
+    ]:
+        g = np.array([np.nan if v is None else v for v in got.to_list()], dtype=float)
+        assert np.array_equal(g, np.asarray(want, dtype=float), equal_nan=True)
+
+
+@pytest.mark.parametrize("n", [-1, 0, 1, 2, 5])
+@pytest.mark.parametrize("method", ["split", "rsplit"])
+def test_str_split_and_rsplit_take_n_as_pandas(method, n):
+    p = pd.Series(["a/b/c", "x", "a/b", "", None, "aaa", "//"])
+    want = getattr(p.str, method)("/", n=n).tolist()
+    got = getattr(Series.from_pandas(p).str, method)("/", n=n).to_list()
+    assert got == [None if not isinstance(w, list) else w for w in want]
+    # An overlapping separator splits where Python's rsplit does.
+    q = pd.Series(["aaa", "aaaa"])
+    assert (
+        getattr(Series.from_pandas(q).str, method)("aa", n=n).to_list()
+        == getattr(q.str, method)("aa", n=n).tolist()
+    )
+
+
+@pytest.mark.parametrize("method", ["split", "rsplit"])
+def test_str_split_n_in_an_expression_as_pandas(method):
+    p = pd.DataFrame({"s": ["a/b/c", "x", "a/b/c/d"]})
+    want = getattr(p["s"].str, method)("/", n=1).tolist()
+    e = getattr(col("s").str, method)("/", n=1)
+    got = DataFrame.from_pandas(p).with_columns(t=e)["t"].to_list()
+    assert got == want
+
+
+@pytest.mark.skipif(not _NUMPY_2, reason="numpy 1 casts by value, not by NEP 50")
+@pytest.mark.parametrize(
+    ("a", "b"),
+    [
+        (np.array([1, 4, 3], dtype=np.int64), np.nan),
+        (np.array([1, 4, 3], dtype=np.int64), 2.5),
+        (np.array([1.0, 4.0], dtype=np.float32), 2.5),
+        (np.array([True, False]), 1),
+        (np.array([1, 4], dtype=np.int32), np.array([2, 3], dtype=np.int64)),
+        (np.array([1.0, 4.0], dtype=np.float32), np.array([2, 3], dtype=np.int16)),
+        (np.array([1.0, 4.0], dtype=np.float32), np.array([2, 3], dtype=np.int32)),
+        (np.array([1, 4], dtype=np.uint8), np.array([2, -3], dtype=np.int8)),
+    ],
+)
+def test_fmax_keeps_the_dtype_numpy_gives(a, b):
+    sa = Series.from_pandas(pd.Series(a))
+    other = Series.from_pandas(pd.Series(b)) if isinstance(b, np.ndarray) else b
+    want = np.fmax(a, b)
+    got = sa.fmax(other)
+    assert got.dtype.name.lower() == want.dtype.name, (got.dtype, want.dtype)
+    g = np.array([np.nan if v is None else v for v in got.to_list()], dtype=float)
+    assert np.array_equal(g, want.astype(float), equal_nan=True)
+
+
+@pytest.mark.skipif(not _NUMPY_2, reason="numpy 1 casts by value, not by NEP 50")
+@pytest.mark.parametrize(
+    ("dtype", "scalar"),
+    [
+        ("int64", np.int64(3)),
+        ("float32", np.float32(2.5)),
+        ("int8", np.int64(2)),
+        ("float32", np.float64(2.5)),
+        ("float32", np.int64(2)),
+        ("int8", np.float32(2.5)),
+        ("bool", np.int8(2)),
+        ("bool", np.float32(2.5)),
+        ("int64", np.uint64(2)),
+        ("uint8", np.int8(2)),
+        ("int8", np.bool_(True)),
+        ("int8", np.float32("nan")),
+        ("uint64", np.uint64(2**63 + 5)),
+        ("float64", np.uint64(2**64 - 1)),
+        ("int64", np.uint64(2**63)),
+        ("uint64", 2**64 - 1),
+        ("float32", 2**63),
+        ("float64", 1 << 100),
+    ],
+)
+def test_fmax_takes_a_numpy_scalar_with_its_dtype(dtype, scalar):
+    """A numpy scalar is strong (NEP 50), so its dtype takes part in the
+    promotion; an int past Int64 max fits a UInt64 or a float column."""
+    a = np.array([1, 0, 4], dtype=dtype)
+    s = Series([1, 0, 4]).astype(dtype)
+    for mine, want in ((s.fmax(scalar), np.fmax(a, scalar)), (s.fmin(scalar), np.fmin(a, scalar))):
+        assert mine.dtype.name.lower() == want.dtype.name
+        assert mine.to_list() == want.tolist()
+
+
+@pytest.mark.skipif(not _NUMPY_2, reason="numpy 1 casts by value, not by NEP 50")
+@pytest.mark.parametrize(("dtype", "value"), [("int8", 1000), ("uint8", -1), ("int64", 1 << 63)])
+def test_fmax_refuses_an_int_out_of_the_column_range(dtype, value):
+    with pytest.raises(OverflowError):
+        np.fmax(np.array([1], dtype=dtype), value)
+    with pytest.raises(OverflowError):
+        Series([1]).astype(dtype).fmax(value)
+
+
+_WIDE_OPS = {
+    "+": lambda a, b: a + b,
+    "-": lambda a, b: a - b,
+    "*": lambda a, b: a * b,
+    "/": lambda a, b: a / b,
+    "r-": lambda a, b: b - a,
+    "r+": lambda a, b: b + a,
+    "r*": lambda a, b: b * a,
+}
+
+
+@pytest.mark.skipif(not _NUMPY_2, reason="numpy 1 casts by value, not by NEP 50")
+@pytest.mark.parametrize("op", list(_WIDE_OPS))
+@pytest.mark.parametrize(
+    ("dtype", "value"),
+    [
+        ("uint64", 2**63),
+        ("uint64", 2**64 - 1),
+        ("float32", 2**63),
+        ("float64", 2**64 - 1),
+        ("float64", 1 << 100),
+        ("float32", -(1 << 100)),
+    ],
+)
+def test_arithmetic_with_an_int_past_int64_as_numpy(dtype, value, op):
+    f = _WIDE_OPS[op]
+    want = f(np.array([1, 2, 7], dtype=dtype), value)
+    got = f(Series([1, 2, 7]).astype(dtype), value)
+    assert got.dtype.name.lower() == want.dtype.name
+    assert got.to_list() == want.tolist()
+
+
+@pytest.mark.skipif(not _NUMPY_2, reason="numpy 1 casts by value, not by NEP 50")
+def test_a_float16_column_takes_an_int_past_int64():
+    # numpy keeps float16 and overflows to inf.
+    got = Series([1.0]).astype("float16") + 2**63
+    assert got.dtype == DType.FLOAT16
+    assert got.to_list() == (pd.Series([1.0], dtype="float16") + 2**63).tolist() == [math.inf]
+
+
+_ARITH_DTYPES = {
+    "bool": [True, False, True],
+    "int8": [1, -2, 100],
+    "uint8": [1, 2, 200],
+    "int16": [1, -2, 300],
+    "int32": [1, -2, 7],
+    "int64": [1, -2, 7],
+    "uint64": [1, 2, 7],
+    "float16": [1.5, -2.0, 4.0],
+    "float32": [1.5, -2.0, 4.0],
+    "float64": [1.5, -2.0, 4.0],
+}
+_ARITH_OPS = {
+    "+": operator.add,
+    "-": operator.sub,
+    "*": operator.mul,
+    "/": operator.truediv,
+    "//": operator.floordiv,
+    "%": operator.mod,
+    "**": operator.pow,
+}
+_ARITH_SCALARS = [1, 3, -1, 1000, 2**63, 2.5, True]
+
+
+def _pandas_only(left: str, op: str, right: str) -> bool:
+    """The cases where pandas departs from numpy, which we follow: an integer
+    divided by zero (inf, or 0 for %, where we give null), a float % 0 (NaN,
+    null here) and bool with bool, which pandas refuses."""
+    zero_divisor = right == "bool" and op in ("//", "%")
+    both_bool = left in ("bool", "True") and right in ("bool", "True")
+    return zero_divisor or both_bool or (left == str(2**63) and right == "bool")
+
+
+def _arith_outcome(f):
+    try:
+        out = f()
+    except Exception as e:  # noqa: BLE001 - the outcome is compared, not raised
+        return type(e).__name__, None, None
+    if isinstance(out, pd.Series):
+        return None, str(out.dtype), out.tolist()
+    return None, out.dtype.name.lower(), out.to_list()
+
+
+def _same_outcome(want, got) -> bool:
+    if want[0] is not None or got[0] is not None:
+        return want[0] is not None and got[0] is not None
+    return want[1] == got[1] and _nan_eq(got[2], want[2])
+
+
+@pytest.mark.skipif(not (_NUMPY_2 and _PANDAS_3), reason="NEP 50 and pandas 3 result types")
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+@pytest.mark.parametrize("op", list(_ARITH_OPS))
+@pytest.mark.parametrize("dtype", list(_ARITH_DTYPES))
+def test_arithmetic_with_a_scalar_takes_numpys_type_and_values(dtype, op):
+    f = _ARITH_OPS[op]
+    p = pd.Series(_ARITH_DTYPES[dtype], dtype=dtype)
+    s = Series.from_pandas(p)
+    bad = []
+    for k in _ARITH_SCALARS:
+        for left, right, pf, sf in (
+            (dtype, repr(k), lambda k=k: f(p, k), lambda k=k: f(s, k)),
+            (repr(k), dtype, lambda k=k: f(k, p), lambda k=k: f(k, s)),
+        ):
+            if _pandas_only(left, op, right):
+                continue
+            want, got = _arith_outcome(pf), _arith_outcome(sf)
+            if not _same_outcome(want, got):
+                bad.append(f"{left} {op} {right}: pandas {want[1:]} ours {got[1:]}")
+    assert not bad, "\n".join(bad)
+
+
+@pytest.mark.skipif(not (_NUMPY_2 and _PANDAS_3), reason="NEP 50 and pandas 3 result types")
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+@pytest.mark.parametrize("op", list(_ARITH_OPS))
+@pytest.mark.parametrize("dtype", list(_ARITH_DTYPES))
+def test_arithmetic_of_two_columns_takes_numpys_type_and_values(dtype, op):
+    f = _ARITH_OPS[op]
+    p = pd.Series(_ARITH_DTYPES[dtype], dtype=dtype)
+    s = Series.from_pandas(p)
+    bad = []
+    for other, values in _ARITH_DTYPES.items():
+        if _pandas_only(dtype, op, other):
+            continue
+        q = pd.Series(values, dtype=other)
+        want = _arith_outcome(lambda q=q: f(p, q))
+        got = _arith_outcome(lambda q=q: f(s, Series.from_pandas(q)))
+        if not _same_outcome(want, got):
+            bad.append(f"{dtype} {op} {other}: pandas {want[1:]} ours {got[1:]}")
+    assert not bad, "\n".join(bad)
+
+
+@pytest.mark.skipif(not _NUMPY_2, reason="numpy 1 casts by value, not by NEP 50")
+@pytest.mark.parametrize("value", [-1, -(1 << 100)])
+@pytest.mark.parametrize("op", ["+", "-", "*", "r-", "r+", "r*"])
+@pytest.mark.parametrize("dtype", ["uint8", "uint16", "uint32", "uint64"])
+def test_an_unsigned_column_refuses_a_negative_int_as_numpy(op, value, dtype):
+    with pytest.raises(OverflowError):
+        _WIDE_OPS[op](np.array([1], dtype=dtype), value)
+    with pytest.raises(OverflowError):
+        _WIDE_OPS[op](Series([1]).astype(dtype), value)
+
+
+@pytest.mark.skipif(not _NUMPY_2, reason="numpy 1 casts by value, not by NEP 50")
+@pytest.mark.parametrize(
+    "dtype", ["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float32"]
+)
+@pytest.mark.parametrize("k", [5, 2.5, 0, 5.0, 0.0])
+def test_a_number_minus_a_column_as_numpy(dtype, k):
+    lowest = int(np.iinfo(dtype).min) if np.issubdtype(dtype, np.signedinteger) else 0
+    values = [1, 0, 7, 5, lowest]
+    want = k - np.array(values, dtype=dtype)
+    got = k - Series(values).astype(dtype)
+    assert got.dtype.name.lower() == want.dtype.name
+    assert got.to_list() == want.tolist()
+    assert np.array_equal(np.signbit(np.array(got.to_list(), dtype=float)), np.signbit(want))
+
+
+@pytest.mark.skipif(not _NUMPY_2, reason="numpy 1 casts by value, not by NEP 50")
+@pytest.mark.parametrize("op", ["//", "%", "**", "r//", "r%", "r**"])
+@pytest.mark.parametrize("dtype", ["uint8", "uint16", "uint32", "uint64"])
+def test_an_unsigned_column_refuses_a_negative_int_in_floordiv_mod_and_pow(op, dtype):
+    f = {
+        "//": lambda a: a // -1,
+        "%": lambda a: a % -1,
+        "**": lambda a: a**-1,
+        "r//": lambda a: -1 // a,
+        "r%": lambda a: -1 % a,
+        "r**": lambda a: (-1) ** a,
+    }[op]
+    with pytest.raises(OverflowError):
+        f(np.array([1], dtype=dtype))
+    with pytest.raises(OverflowError):
+        f(Series([1]).astype(dtype))
+
+
+@pytest.mark.parametrize("op", ["+", "-", "*", "r-"])
+@pytest.mark.parametrize("dtype", ["int64", "int8", "uint32"])
+def test_arithmetic_refuses_an_int_past_int64_on_a_narrower_column(dtype, op):
+    with pytest.raises(OverflowError):
+        _WIDE_OPS[op](Series([1]).astype(dtype), 2**63)
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "uint16", "uint32", "uint64"])
+def test_a_negative_number_over_an_unsigned_column_as_pandas(dtype):
+    p = pd.Series([1, 2, 4], dtype=dtype)
+    s = Series.from_pandas(p)
+    assert (-1 / s).to_list() == (-1 / p).tolist()
+    assert s.rdiv(-2).to_list() == p.rdiv(-2).tolist()
+    assert s.where(s > 1, -1).to_list() == p.where(p > 1, -1).tolist()
+
+
+@pytest.mark.skipif(not _PANDAS_3, reason="pandas 2 picks another type for some of these")
+@pytest.mark.parametrize("dtype", ["uint8", "uint32", "uint64", "int8", "int32"])
+@pytest.mark.parametrize("value", [-1, 300, -200, 2**40])
+@pytest.mark.parametrize("method", ["where", "mask"])
+def test_where_widens_for_an_int_out_of_the_column_range_as_pandas(dtype, value, method):
+    p = pd.Series([1, 2, 4], dtype=dtype)
+    s = Series.from_pandas(p)
+    want = getattr(p, method)(p > 1, value)
+    got = getattr(s, method)(s > 1, value)
+    assert got.dtype.name.lower() == want.dtype.name
+    assert got.to_list() == want.tolist()
+
+
+@pytest.mark.parametrize("value", [2.5, float("nan")])
+def test_where_on_float32_with_a_float_keeps_float32_as_pandas(value):
+    p = pd.Series([1.0, 2.0, 4.0], dtype="float32")
+    s = Series.from_pandas(p)
+    for method in ("where", "mask"):
+        want = getattr(p, method)(p > 1, value)
+        got = getattr(s, method)(s > 1, value)
+        assert got.dtype == DType.FLOAT32
+        assert _nan_eq(got.to_list(), want.tolist())
+
+
+@pytest.mark.parametrize("value", [0, -1, 255, 256, -129, 2**63, 2**64 - 1])
+def test_min_int_type_as_numpy_min_scalar_type(value):
+    from dftracer.utils._enums import min_int_type
+
+    assert min_int_type(value).name.lower() == np.min_scalar_type(value).name
+
+
+@pytest.mark.parametrize(
+    ("dtype", "value"),
+    [("uint8", 300), ("int8", 300), ("int64", 2**63), ("uint32", 2**63), ("uint64", -(2**63) - 1)],
+)
+def test_a_number_out_of_the_column_range_over_it_as_pandas(dtype, value):
+    p = pd.Series([1, 2], dtype=dtype)
+    s = Series.from_pandas(p)
+    assert (value / s).to_list() == (value / p).tolist()
+
+
+@pytest.mark.parametrize("op", ["radd", "rsub", "rmul", "rdiv", "rfloordiv", "rmod", "rpow"])
+def test_a_frame_reflected_op_meets_a_scalar_as_pandas(op):
+    p = pd.DataFrame({"a": [1, 2, 4]})
+    d = DataFrame.from_pandas(p)
+    assert getattr(d, op)(3)["a"].to_list() == getattr(p, op)(3)["a"].tolist()
+    other = Series([10, 20, 30])
+    assert (
+        getattr(d, op)(other)["a"].to_list()
+        == getattr(p, op)(pd.Series([10, 20, 30]), axis=0)["a"].tolist()
+    )
+
+
+def test_a_frame_reflected_op_refuses_an_int_past_int64_as_the_series_does():
+    d = DataFrame({"a": [1, 2, 4]})
+    with pytest.raises(OverflowError):
+        d.radd(2**63)
+    with pytest.raises(OverflowError):
+        2**63 + d["a"]
+    assert (2 // d)["a"].to_list() == [2, 1, 0]
+    assert (2 % d)["a"].to_list() == [0, 0, 2]
+    assert (2**d)["a"].to_list() == [2, 4, 16]
+
+
+def test_a_group_by_transform_with_no_keys_takes_the_aggregate_type():
+    d = DataFrame({"a": Series([1, 2, 4]).astype("int8")})
+    assert d.group_by().transform("sum")["a"].dtype == DType.INT64
+
+
+_HUGE_ON_F16 = pytest.mark.skipif(
+    not _PANDAS_23,
+    reason="pandas before 2.3 widens a float16 column for an int past the float16 range",
+)
+
+
+@pytest.mark.filterwarnings("ignore:overflow encountered in cast:RuntimeWarning")
+@pytest.mark.parametrize(
+    "value",
+    [
+        2.5,
+        float("nan"),
+        300,
+        -1,
+        pytest.param(-(1 << 63), marks=_HUGE_ON_F16),
+        pytest.param((1 << 63) - 1, marks=_HUGE_ON_F16),
+        pytest.param(2**63, marks=_HUGE_ON_F16),
+        pytest.param(2**70, marks=_HUGE_ON_F16),
+    ],
+)
+def test_where_on_float16_keeps_float16_as_pandas(value):
+    p = pd.Series([1.0, 2.0, 4.0], dtype="float16")
+    cond = [False, True, True]
+    got = Series.from_pandas(p).where(Series(cond), value)
+    want = p.where(pd.Series(cond), value)
+    assert got.dtype == DType.FLOAT16
+    assert _nan_eq(got.to_list(), want.tolist())
+
+
+@pytest.mark.parametrize(
+    "expr", ["2**70 // s", "2**70 % s", "s // 2**70", "s % 2**70", "s ** 2**70", "(2**70) ** s"]
+)
+def test_floordiv_mod_and_pow_of_a_float_column_take_an_int_past_int64_as_pandas(expr):
+    if " ** " in expr and not _NUMPY_2:
+        pytest.skip("numpy 1 raises OverflowError for a float to the power of 2**70")
+    p = pd.Series([1.5, 2.0, 4.0])
+    want = eval(expr, {"s": p}).tolist()
+    assert eval(expr, {"s": Series.from_pandas(p)}).to_list() == want
+
+
+def test_a_frame_op_takes_a_numpy_scalar_as_pandas():
+    p = pd.DataFrame({"a": [1, 2, 4]})
+    d = DataFrame.from_pandas(p)
+    assert d.rfloordiv(np.int64(3))["a"].to_list() == p.rfloordiv(np.int64(3))["a"].tolist()
+    assert d.rpow(np.float32(2.5))["a"].to_list() == p.rpow(2.5)["a"].tolist()
+    assert (d + np.int64(1))["a"].to_list() == [2, 3, 5]
+    assert d.gt(np.int64(1))["a"].to_list() == [False, True, True]
+    assert (d + np.bool_(True))["a"].to_list() == (p + np.bool_(True))["a"].tolist()
+    assert (np.int64(3) // d)["a"].to_list() == (np.int64(3) // p)["a"].tolist()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.int64(1),
+        np.uint8(1),
+        pytest.param(
+            np.float32(1.5),
+            marks=pytest.mark.skipif(not _NUMPY_2, reason="numpy 1 gives Float64"),
+        ),
+        Fraction(1, 2),
+    ],
+)
+@pytest.mark.parametrize("op", ["__add__", "__sub__", "__mul__", "__truediv__"])
+def test_a_series_op_takes_a_numpy_scalar_as_pandas(op, value):
+    p = pd.Series([1, 2, 4], dtype="int8")
+    got = getattr(Series.from_pandas(p), op)(value)
+    want = getattr(p, op)(value if not isinstance(value, Fraction) else float(value))
+    assert isinstance(got, Series)
+    assert got.to_list() == want.tolist()
+    assert got.dtype.name.lower() == str(want.dtype)
+
+
+@pytest.mark.parametrize("value", [True, np.bool_(True), np.bool_(False)])
+def test_a_series_op_takes_a_bool_as_pandas(value):
+    p = pd.Series([1, 2], dtype="int8")
+    # pandas divides by False with its own zero-division rule (inf).
+    ops = (operator.add, operator.mul) + ((operator.floordiv,) if value else ())
+    for f in ops:
+        got = f(Series.from_pandas(p), value)
+        assert isinstance(got, Series)
+        assert got.dtype == DType.INT8 and got.to_list() == f(p, value).tolist()
+    assert (value + Series.from_pandas(p)).to_list() == (value + p).tolist()
+
+
+@pytest.mark.parametrize("value", [5, -(1 << 63), (1 << 63) - 1])
+def test_full_like_of_a_float16_series_keeps_float16_as_numpy(value):
+    got = Series([1.5, 2.5]).astype("float16").full_like(value)
+    want = np.full_like(np.array([1.5, 2.5], dtype="float16"), value)
+    assert got.dtype == DType.FLOAT16
+    assert got.to_list() == want.tolist()
+
+
+def test_full_like_of_a_float16_series_takes_an_int_past_int64_as_float64():
+    got = Series([1.5, 2.5]).astype("float16").full_like(2**63)
+    assert got.dtype == DType.FLOAT64
+    assert got.to_list() == [float(2**63)] * 2
+
+
+@pytest.mark.skipif(not _NUMPY_2, reason="numpy 1 casts by value, not by NEP 50")
+@pytest.mark.parametrize(
+    "dtype, value", [("int8", 1000), ("int8", -129), ("uint8", 256), ("int16", 1 << 15)]
+)
+@pytest.mark.parametrize("op", ["+", "-", "*", "//", "%", "**"])
+def test_an_int_outside_a_narrow_column_raises_as_numpy(dtype, value, op):
+    f = _ARITH_OPS[op]
+    with pytest.raises(OverflowError):
+        f(np.array([1], dtype=dtype), value)
+    with pytest.raises(OverflowError):
+        f(Series([1]).astype(dtype), value)
+
+
+@pytest.mark.skipif(not _NUMPY_2, reason="numpy 1 casts by value, not by NEP 50")
+@pytest.mark.parametrize("op", ["//", "%", "**"])
+def test_floordiv_mod_and_pow_of_uint64_take_an_int_past_int64_as_numpy(op):
+    f = _ARITH_OPS[op]
+    a = np.array([1, 2, 7, 1 << 63], dtype="uint64")
+    got = f(Series.from_numpy(a), 1 << 63)
+    assert got.dtype == DType.UINT64
+    assert got.to_list() == f(a, 1 << 63).tolist()
+
+
+@pytest.mark.parametrize("left", [np.int64(3), np.float32(2.5), np.uint8(4), np.bool_(True)])
+@pytest.mark.parametrize("op", ["+", "-", "*", "/", "**"])
+def test_a_numpy_scalar_on_the_left_of_a_series_op_gives_a_series(left, op):
+    if op == "-" and isinstance(left, np.bool_):
+        pytest.skip("numpy refuses a boolean subtract")
+    f = _ARITH_OPS[op]
+    p = pd.Series([1, 2, 4])
+    got = f(left, Series.from_pandas(p))
+    assert isinstance(got, Series)
+    assert _nan_eq(got.to_list(), f(left, p).tolist())
+
+
+def test_a_frame_op_on_a_frame_with_no_numeric_column_raises_as_pandas():
+    p = pd.DataFrame({"s": ["a", "b"]})
+    with pytest.raises(TypeError):
+        p - 1
+    with pytest.raises(TypeError):
+        DataFrame.from_pandas(p) - 1
+
+
+def test_a_float16_frame_column_takes_part_in_a_frame_op():
+    p = pd.DataFrame({"h": pd.Series([1.5, 2.0], dtype="float16")})
+    got = DataFrame.from_pandas(p) * 2
+    assert got["h"].dtype == DType.FLOAT16
+    assert got["h"].to_list() == (p * 2)["h"].tolist()
+
+
+@pytest.mark.parametrize(
+    "expr", [col("u") + (-1), col("u") - 300, col("i") + 1000, col("i") * -129]
+)
+def test_an_expression_refuses_an_int_literal_outside_a_narrow_column(expr):
+    d = DataFrame.from_pandas(
+        pd.DataFrame({"u": pd.Series([1, 2], dtype="uint8"), "i": pd.Series([1, -2], dtype="int8")})
+    )
+    with pytest.raises(DFTUtilsError, match="out of range"):
+        d.with_columns(expr.alias("x"))
+
+
+def test_an_array_or_a_pandas_series_on_the_left_still_computes_as_numpy():
+    s = Series([1.0, 2.0, 3.0])
+    got = np.array([1.0, 2.0, 3.0]) + s
+    assert isinstance(got, np.ndarray) and got.tolist() == [2.0, 4.0, 6.0]
+    assert (pd.Series([1.0, 1.0, 1.0]) + s).tolist() == [2.0, 3.0, 4.0]
+    assert np.log(Series([1.0])).tolist() == [0.0]
+
+
+@pytest.mark.skipif(not _NUMPY_2, reason="numpy 1 casts by value, not by NEP 50")
+@pytest.mark.parametrize("value", [np.float16(1.5), np.float32(1.5), np.int8(3), np.bool_(True)])
+@pytest.mark.parametrize("method", ["floordiv", "mod", "pow"])
+def test_a_named_op_takes_a_numpy_scalar_as_pandas(method, value):
+    p = pd.Series([1, 2, 7], dtype="int8")
+    got = getattr(Series.from_pandas(p), method)(value)
+    want = getattr(p, method)(value)
+    assert got.dtype.name.lower() == str(want.dtype)
+    assert got.to_list() == want.tolist()
+
+
+@pytest.mark.skipif(not _NUMPY_2, reason="pandas on numpy 1 divides a big int as objects")
+@pytest.mark.parametrize("value", [5, 2**63, -(2**63) - 1, 2**64])
+def test_an_int_over_a_bool_series_divides_as_pandas(value):
+    p = pd.Series([True, False])
+    got = value / Series.from_pandas(p)
+    want = value / p
+    assert got.dtype.name.lower() == str(want.dtype)
+    assert got.to_list() == want.tolist()
+
+
+@pytest.mark.parametrize("value", [True, False, np.bool_(True)])
+@pytest.mark.parametrize("method", ["floordiv", "mod", "pow"])
+def test_a_named_op_on_a_bool_series_with_a_bool_matches_the_operator(method, value):
+    s = Series([True, False, True])
+    op = {"floordiv": operator.floordiv, "mod": operator.mod, "pow": operator.pow}[method]
+    got = getattr(s, method)(value)
+    want = op(s, value)
+    assert got.dtype == want.dtype == DType.INT8
+    assert got.to_list() == want.to_list()
+
+
+def test_an_array_on_the_left_of_a_frame_op_is_refused_clearly():
+    df = DataFrame.from_dict({"a": [1, 2]})
+    with pytest.raises(TypeError, match="not ndarray"):
+        np.array([1, 2]) + df
+
+
+@pytest.mark.parametrize("op", [operator.floordiv, operator.mod, operator.pow])
+@pytest.mark.parametrize("dtype", ["bool", "int8", "uint8", "int64", "float16", "float32"])
+def test_a_lazy_floordiv_mod_or_pow_declares_the_type_it_gives(dtype, op):
+    values = [True, True, True] if dtype == "bool" else [1, 2, 5]
+    bad = []
+    for other in ["bool", "int16", "uint64", "float64", 3, 2.5]:
+        cols = {"x": pd.Series(values, dtype=dtype)}
+        if isinstance(other, str):
+            cols["y"] = pd.Series([True] * 3 if other == "bool" else [2, 2, 3], dtype=other)
+        df = DataFrame.from_pandas(pd.DataFrame(cols))
+        rhs = col("y") if isinstance(other, str) else other
+        for expr in (op(col("x"), rhs), op(rhs, col("x"))):
+            lf = df.lazy().with_columns(expr.alias("r"))
+            declared = dict(lf.collect_schema())["r"]
+            got = lf.collect()["r"].dtype
+            if declared != got:
+                bad.append(f"{dtype} {op.__name__} {other}: declared {declared} gives {got}")
+    assert not bad, "\n".join(bad)
+
+
+@pytest.mark.parametrize("dtype", ["int8", "int16", "int32", "int64"])
+def test_a_negative_integer_exponent_column_is_refused_for_each_width(dtype):
+    exponent = Series.from_pandas(pd.Series([-1, 2], dtype=dtype))
+    base = Series.from_pandas(pd.Series([2, 3], dtype=dtype))
+    for f in (lambda: 2**exponent, lambda: base**exponent):
+        with pytest.raises(ValueError, match="negative integer powers"):
+            f()
+
+
+def test_lazy_temporal_arithmetic_declares_and_gives_the_kernels_type():
+    p = pd.DataFrame(
+        {
+            "t": pd.to_datetime(["2024-01-01", "2024-01-02"]).as_unit("us"),
+            "t2": pd.to_datetime(["2023-12-31", "2024-01-01"]).as_unit("us"),
+            "d": pd.to_timedelta(["1h", "2h"]).as_unit("us"),
+        }
+    )
+    df = DataFrame.from_pandas(p)
+    cases = {
+        "t + d": (col("t") + col("d"), p["t"] + p["d"]),
+        "d + t": (col("d") + col("t"), p["d"] + p["t"]),
+        "t - t2": (col("t") - col("t2"), p["t"] - p["t2"]),
+        "t - d": (col("t") - col("d"), p["t"] - p["d"]),
+        "d * 2": (col("d") * 2, p["d"] * 2),
+        "2 * d": (2 * col("d"), 2 * p["d"]),
+    }
+    for name, (expr, want) in cases.items():
+        lf = df.lazy().with_columns(expr.alias("r"))
+        got = lf.collect()["r"]
+        assert dict(lf.collect_schema())["r"] == got.dtype, name
+        assert got.to_list() == want.tolist(), name
+    df = DataFrame.from_pandas(p.assign(i=[1, 2]))
+    refused = (col("t") * col("d"), col("t") + 1, col("t") + col("i"))
+    for expr in refused:
+        with pytest.raises(ValueError, match="is not defined"):
+            df.lazy().with_columns(expr.alias("r")).collect()
+    with pytest.raises(ValueError, match="not a float"):
+        df.lazy().with_columns((col("d") * 2.5).alias("r")).collect()
+    # The tick kernels would truncate a float factor; pandas scales by it.
+    with pytest.raises(TypeError):
+        Series.from_pandas(p["d"]) * 2.5
+
+
+def test_a_lazy_text_plus_text_joins_the_strings():
+    df = DataFrame.from_dict({"a": ["x", "y"], "b": ["1", "2"]})
+    lf = df.lazy().select([(col("a") + col("b")).alias("c")])
+    assert lf.collect()["c"].to_list() == ["x1", "y2"]
+    wc = df.lazy().with_columns((col("a") + col("b")).alias("c"))
+    assert wc.collect()["c"].to_list() == ["x1", "y2"]
+    with pytest.raises(ValueError, match="take only"):
+        df.lazy().with_columns((col("a") - col("b")).alias("c")).collect()
+    filtered = df.lazy().filter(col("a") == "x").select([(col("a") + col("b")).alias("c")])
+    assert filtered.collect()["c"].to_list() == ["x1"]
+
+
+def test_a_lazy_floordiv_on_text_keeps_the_declared_input_type():
+    df = DataFrame.from_dict({"s": ["a", "b"]})
+    lf = df.lazy().with_columns((col("s") // 2).alias("s"))
+    assert dict(lf.collect_schema())["s"] == DType.STRING
+
+
+def test_a_wrapped_temporal_column_keeps_its_unit_and_timezone_in_the_schema():
+    from dftracer.utils import dftracer_utils_ext as ext
+    from dftracer.utils import if_else
+
+    def retype(kind, unit, zone=""):
+        return ext._series_retype(Series([10, 20, 30]), int(kind), unit, zone)
+
+    df = DataFrame(
+        {
+            "t_ns": retype(DType.TIMESTAMP, 3),
+            "t2_ns": retype(DType.TIMESTAMP, 3),
+            "t_utc": retype(DType.TIMESTAMP, 2, "UTC"),
+            "t_ny": retype(DType.TIMESTAMP, 2, "America/New_York"),
+            "d_us": retype(DType.DURATION, 2),
+            "d_ns": retype(DType.DURATION, 3),
+            "c": Series([True, False, True]),
+            "f": Series([1.5, 2.5, 3.5]),
+        }
+    )
+    c = col("c")
+    cases = {
+        "if_else + d": if_else(c, col("t_ns"), col("t2_ns")) + col("d_us"),
+        "if_else - t": if_else(c, col("t_ns"), col("t2_ns")) - col("t2_ns"),
+        "tz if_else + d": if_else(c, col("t_utc"), col("t_utc")) + col("d_us"),
+        "duration if_else + d": if_else(c, col("d_ns"), col("d_ns")) + col("d_us"),
+    }
+    for name, expr in cases.items():
+        plan = df.lazy().with_columns(expr.alias("r"))
+        declared = next(f[1:4] for f in ext.LazyFrame.output_schema(plan) if f[0] == "r")
+        got = plan.collect()["r"]
+        assert declared == (int(got.type), got.time_unit, got.timezone), name
+    refused = (
+        if_else(c, col("t_utc"), col("t_ny")),
+        if_else(c, col("t_ns"), col("d_ns")),
+        if_else(c, col("t_ns"), 5),
+        if_else(c, col("t_ns"), 2.5),
+        if_else(c, col("d_ns"), col("f")),
+    )
+    for expr in refused:
+        with pytest.raises(ValueError, match="one type, unit, timezone and scale"):
+            df.lazy().with_columns(expr.alias("r")).collect()
+
+
+def test_a_group_transform_over_a_duration_keeps_working():
+    p = pd.DataFrame(
+        {"k": [1, 1, 2, 1], "d": pd.to_timedelta(["1h", "2h", "3h", None]).as_unit("us")}
+    )
+    g = DataFrame.from_pandas(p).group_by("k")
+    hour = 3_600_000_000
+    assert g.cumsum()["d"].to_list() == [hour, 3 * hour, 3 * hour, None]
+    assert g.cummax()["d"].to_list() == p.groupby("k")["d"].cummax().tolist()[:3] + [None]
+    assert g.rank()["d"].to_list() == [1.0, 2.0, 1.0, None]
+
+
+def test_a_group_pct_change_over_a_frame_with_a_duration_matches_pandas():
+    p = pd.DataFrame(
+        {
+            "k": [1, 1, 2, 2],
+            "f": [1.0, 2.0, 3.0, 6.0],
+            "d": pd.to_timedelta(["1h", "2h", "3h", "6h"]).as_unit("us"),
+        }
+    )
+    got = DataFrame.from_pandas(p).group_by("k").pct_change()
+    want = p.groupby("k")[["f", "d"]].pct_change()
+    for c in ("f", "d"):
+        assert got[c].to_list() == [None if pd.isna(v) else v for v in want[c]]
+
+
+def test_a_duration_series_pct_change_matches_pandas():
+    p = pd.Series(pd.to_timedelta(["1h", "2h", None, "0h", "3h", "6h"]).as_unit("us"))
+    s = Series.from_pandas(p)
+    want = [None if pd.isna(v) else v for v in p.pct_change(fill_method=None)]
+    assert s.pct_change().to_list() == want
+    plan = DataFrame({"d": s}).lazy().with_columns(col("d").pct_change().alias("r"))
+    got = plan.collect()["r"]
+    assert got.to_list() == want
+    assert plan.schema["r"] == got.dtype == DType.FLOAT64
+    # A ratio that is not exact rounds as pandas' c / o - 1 does.
+    for pair in ([3000, 4000], [3, 7]):
+        q = pd.Series(pd.to_timedelta(pair, unit="us"))
+        got_ratio = Series.from_pandas(q).pct_change().to_list()[1]
+        assert got_ratio == q.pct_change(fill_method=None).iloc[1]
+
+
+def test_where_with_a_number_on_a_temporal_series_is_refused():
+    s = Series.from_pandas(pd.Series(pd.to_timedelta(["1h", "2h", "3h"])))
+    mask = Series([True, False, True])
+    for op in (s.where, s.mask):
+        for other in (1.5, 2):
+            with pytest.raises(TypeError, match="must be a Series or null"):
+                op(mask, other)
+    assert s.where(mask).to_list()[1] is None
+    # NaN on a temporal column is NaT in pandas, a null here.
+    assert s.where(mask, float("nan")).to_list()[1] is None
+    assert s.mask(mask, float("nan")).to_list()[0] is None
+    assert s.where(mask, np.float32("nan")).to_list()[1] is None
+    for other in (np.array([1.0, 2.0, 3.0]), decimal.Decimal("NaN"), np.timedelta64(5, "s")):
+        with pytest.raises(TypeError, match="must be a Series"):
+            s.where(mask, other)
+    f = Series([1.0, 2.0, 3.0])
+    for other in (np.float32(0.5), np.int64(9)):
+        with pytest.raises(TypeError, match="other must be a Series, a number"):
+            f.mask(mask, other)
+
+
+def test_a_float32_pct_change_keeps_float32_as_pandas():
+    p = pd.Series([3.0, 7.0, None, 2.0, 5.0], dtype="float32")
+    want = p.pct_change(fill_method=None)
+    s = Series.from_pandas(p)
+    got = s.pct_change()
+    assert got.dtype == DType.FLOAT32
+    assert got.to_list()[1:] == [None if pd.isna(v) else v for v in want.tolist()[1:]]
+    plan = DataFrame({"x": s}).lazy().with_columns(col("x").pct_change().alias("r"))
+    assert plan.schema["r"] == plan.collect()["r"].dtype == DType.FLOAT32
+    assert DataFrame({"x": s}).pct_change()["x"].dtype == DType.FLOAT32
+    grouped = DataFrame({"k": Series([1, 1, 1, 1, 1]), "x": s}).group_by("k").pct_change()
+    assert grouped["x"].to_list() == got.to_list()
+
+
+def test_a_frame_pct_change_takes_a_duration_and_refuses_a_timestamp():
+    p = pd.DataFrame({"f": [1.0, 2.0, 4.0], "d": pd.to_timedelta([3000, 4000, 8000], unit="us")})
+    got = DataFrame.from_pandas(p).pct_change()
+    want = p.pct_change(fill_method=None)
+    for c in ("f", "d"):
+        assert got[c].to_list()[1:] == want[c].tolist()[1:]
+    assert got["d"].to_list()[0] is None
+    stamped = p.assign(t=pd.to_datetime([1, 2, 3], unit="s"))
+    with pytest.raises(TypeError):
+        stamped.pct_change(fill_method=None)
+    with pytest.raises(TypeError, match="pct_change takes no timestamp column"):
+        DataFrame.from_pandas(stamped).pct_change()
+    with pytest.raises(ZeroDivisionError):
+        p.assign(b=[True, False, True]).pct_change(fill_method=None)
+    with pytest.raises(TypeError, match="pct_change takes no bool column"):
+        DataFrame.from_pandas(p.assign(b=[True, False, True])).pct_change()
+    half = DataFrame({"h": Series([1.0, 2.0, 4.0]).astype("float16")})
+    with pytest.raises(TypeError, match="pct_change takes no float16 column"):
+        half.pct_change()

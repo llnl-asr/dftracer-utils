@@ -19,6 +19,7 @@ import math
 import numbers
 import re
 import struct
+import sys
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -63,6 +64,9 @@ from ._enums import (
     UNIT_CODES,
     DType,
     dt_unit,
+    min_int_type,
+    numpy_result_type,
+    numpy_scalar_type,
     rule_to_units,
 )
 from ._pandas_series import SeriesPandasMixin, differs
@@ -78,6 +82,9 @@ from ._series_index import (
     with_levels,
 )
 from ._value_counts import series_value_counts
+
+# The stop of a string slice that runs to the end (INT64_MAX).
+_STR_END = (1 << 63) - 1
 
 if TYPE_CHECKING:
     import numpy as np
@@ -442,9 +449,9 @@ def _map_values(s: Series, mapping: Mapping[_K, _R]) -> Series:
 class Series(SeriesPandasMixin, _ext.Series[T_co]):
     """A typed column: SIMD ops from the native engine plus Arrow/NumPy conversion.
 
-    Supports NumPy-style ``+ - * /`` against another Series (elementwise) or a
-    scalar, ``s[i]`` / ``s[a:b]`` indexing, and ``np.asarray(s)``. Reflected
-    scalar division (``2 / s``) is not provided; use ``2 / s.to_numpy()``.
+    Supports NumPy-style ``+ - * / // % **`` against another Series
+    (elementwise) or a scalar, with numpy's result types, ``s[i]`` /
+    ``s[a:b]`` indexing, and ``np.asarray(s)``.
     Comparisons (``<``, ``<=``, ``>``, ``>=``, ``gt``/``ge``/``lt``/``le``/``eq``/
     ``ne``) return a boolean mask Series.
 
@@ -458,6 +465,10 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
     gives null), as pandas."""
 
     __slots__ = ()
+    # Above a numpy scalar's and below an ndarray's: a numpy scalar on the left
+    # (``np.int64(1) + s``) hands the op to this Series, and an array or a
+    # pandas Series on the left still computes as numpy (with ``__array__``).
+    __array_priority__ = -1
 
     # The native type has no constructor of its own: its factories build this
     # class directly (_bind_types), so only a Python-data call comes through
@@ -1097,6 +1108,62 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
         ``"(0.999, 2.0]"``."""
         return series_value_counts(self, normalize, sort, ascending, bins, dropna)
 
+    def fmax(self, other: Series | int | float | np.generic | None) -> Series[Scalar]:
+        """The larger of each row and ``other`` (a Series or a number), where a
+        missing value (a null or a NaN) loses to a number, as ``numpy.fmax``;
+        both missing gives null. ``None`` counts as a missing value, so the
+        result is this Series with its NaNs as nulls."""
+        return self._pick_present(other, greater=True)
+
+    def fmin(self, other: Series | int | float | np.generic | None) -> Series[Scalar]:
+        """As :meth:`fmax`, the smaller value, as ``numpy.fmin``."""
+        return self._pick_present(other, greater=False)
+
+    def _pick_present(
+        self, other: Series | int | float | np.generic | None, greater: bool
+    ) -> Series[Scalar]:
+        a = _nan_as_null(self)
+        if isinstance(other, Series):
+            b = _nan_as_null(other)
+            to = numpy_result_type(a.dtype, b.dtype)
+            if to is not None:
+                a, b = _as_dtype(a, to), _as_dtype(b, to)
+            beats = (a >= b) if greater else (a <= b)
+            return a.where(beats.fill_null(False) | b.is_null(), b)
+        # A numpy scalar exists only once numpy is imported.
+        numpy = sys.modules.get("numpy")
+        np_type = None
+        if numpy is not None and isinstance(other, numpy.generic):
+            np_type = DTYPE_BY_NAME.get(other.dtype.name)
+            if np_type is None or not (np_type.is_numeric or np_type == DType.BOOL):
+                raise TypeError(f"fmax/fmin: other must be a Series or a number, not {other.dtype}")
+            to = numpy_result_type(a.dtype, np_type)
+            other = cast("int | float | bool", other.item())
+        else:
+            if isinstance(other, numbers.Integral) and not isinstance(other, bool):
+                other = int(other)
+            elif isinstance(other, numbers.Real) and not isinstance(other, bool):
+                other = float(other)
+            elif other is not None and not isinstance(other, bool):
+                raise TypeError(f"fmax/fmin: other must be a Series or a number, not {type(other)}")
+            to = numpy_scalar_type(a.dtype, other)
+        if to is not None:
+            a = _as_dtype(a, to)
+        if type(other) is int and a.dtype.is_float:
+            other = float(other)
+        bounds = a.dtype.int_range
+        if (
+            np_type is None
+            and type(other) is int
+            and bounds
+            and not bounds[0] <= other <= bounds[1]
+        ):
+            raise OverflowError(f"fmax/fmin: {other} is out of bounds for {a.dtype.name.lower()}")
+        if other is None or (isinstance(other, float) and math.isnan(other)):
+            return a
+        beats = (a >= other) if greater else (a <= other)
+        return a.where(beats.fill_null(False), _as_dtype(a.full_like(other), a.dtype))
+
     def clip(
         self,
         lower: int | float | None = None,
@@ -1226,9 +1293,13 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
     def where(self, cond: Series, other: Series | int | float | None = None) -> Series[Scalar]:
         """This value where ``cond`` is true, else ``other`` (pandas
         ``Series.where``; a scalar ``other`` broadcasts, a float one widens
-        the result to Float64; a null ``other`` (``None`` or ``pd.NA``, the
-        default) makes every row where ``cond`` is false null, in this
-        column's own type; a null in ``cond`` takes ``other``)."""
+        an integer column to Float64, an int outside the column's range widens
+        it to the type that holds both (uint8 with -1 is Int16, a value past
+        Int64 and UInt64 is Float64 and rounds); a null
+        ``other`` (``None`` or ``pd.NA``, the default) makes every row where
+        ``cond`` is false null, in this column's own type, as is a float NaN
+        on a temporal column; a number on a temporal column raises
+        ``TypeError``; a null in ``cond`` takes ``other``)."""
         a, b = self._arms(other)
         return _ext.Series.where(a, cond, b)
 
@@ -1241,24 +1312,48 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
     def _arms(self, other: Series | int | float | None) -> tuple[Series[Scalar], Series[Scalar]]:
         if isinstance(other, Series):
             return self, _items_like(other, self)
-        if is_na(other):
+        # NaN of any float type on a temporal column is NaT in pandas.
+        if is_na(other) or (
+            self.dtype.is_temporal and isinstance(other, numbers.Real) and other != other
+        ):
             return self, self._nulls_like(len(self))
         if isinstance(other, bool) or not isinstance(other, (int, float)):
             raise TypeError("other must be a Series, a number or null")
+        if self.dtype.is_temporal:
+            # pandas makes an object column here, which the engine cannot hold.
+            raise TypeError(
+                f"other on a {self.dtype.name} column must be a Series or null, not a number"
+            )
         me: Series[Scalar] = self
-        if isinstance(other, float) and self.dtype not in (DType.FLOAT32, DType.FLOAT64):
+        if isinstance(other, float) and not self.dtype.is_float:
             me = self.astype(DType.FLOAT64)
-        return me, me.full_like(other)
+        bounds = me.dtype.int_range
+        if isinstance(other, int) and bounds and not bounds[0] <= other <= bounds[1]:
+            # As pandas widens it: the type that holds both, with a signed
+            # type for the value on a signed column.
+            to = numpy_result_type(me.dtype, min_int_type(other, bounds[0] < 0))
+            if to is not None:
+                me = _as_dtype(me, to)
+        arm = me.full_like(other)
+        return me, _as_dtype(arm, me.dtype) if me.dtype.is_float else arm
 
     def full_like(self, value: int | float) -> Series[Scalar]:
         """A Series of this length holding ``value`` on every row, in this
-        Series' numeric type (Float64 for a float value, Int64 when this
-        Series is not numeric). The constant rides the null mask (0 / 1,
-        never NaN or null), so no cell of this Series leaks into it."""
+        Series' numeric type (Float64 for a float value or an int past Int64 on
+        a Float16 Series, Int64 when this Series is not numeric, the type that
+        holds both for an int outside this Series' range, as pandas widens it).
+        The constant rides the null mask (0 / 1, never NaN or null), so no cell
+        of this Series leaks into it."""
         target = self.dtype
-        if isinstance(value, float) or not target.is_numeric:
-            target = DType.FLOAT64 if isinstance(value, float) else DType.INT64
-        return self.is_null().cast(target).mul_scalar(0).add_scalar(value)
+        past_int64 = isinstance(value, int) and not -(1 << 63) <= value < (1 << 63)
+        if isinstance(value, float) or (target == DType.FLOAT16 and past_int64):
+            target = DType.FLOAT64
+        elif not target.is_numeric and not target.is_float:
+            target = DType.INT64
+        elif (bounds := target.int_range) and not bounds[0] <= value <= bounds[1]:
+            target = numpy_result_type(target, min_int_type(value, bounds[0] < 0)) or target
+        out = self.is_null().cast(target).mul_scalar(0).add_scalar(value)
+        return _as_dtype(out, target) if out.dtype != target else out
 
     def mode(self) -> Series[Scalar]:
         """The most frequent value as a one-element Series (pandas returns every
@@ -2054,17 +2149,18 @@ class _StrAccessor(_ext.StrAccessor):
         return self._s.str_regex_replace(pat, repl)
 
     def head(self, n: int) -> Series[builtins.str]:
-        """The first ``n`` bytes of each value (polars ``head``)."""
-        return self._s.str_slice(0, n)
+        """The first ``n`` characters of each value (polars ``head``); a negative
+        ``n`` drops the last ``-n``."""
+        return self.slice(0, n) if n < 0 else self._s.str_slice(0, n)
 
     def tail(self, n: int) -> Series[builtins.str]:
-        """The last ``n`` bytes of each value (polars ``tail``)."""
+        """The last ``n`` characters of each value (polars ``tail``)."""
         return self._s.str_slice(-n, n)
 
-    def slice(self, start: int = 0, stop: int | None = None) -> Series[builtins.str]:
-        """Byte substring ``[start, stop)``, as pandas ``str.slice``."""
-        length = -1 if stop is None else max(stop - start, 0)
-        return self._s.str_slice(start, length)
+    def slice(self, start: int | None = 0, stop: int | None = None) -> Series[builtins.str]:
+        """The characters ``[start, stop)`` of each value, as pandas ``str.slice``:
+        a negative bound counts from the end."""
+        return self._s.str_slice_stop(start or 0, _STR_END if stop is None else stop)
 
     def pad(
         self, width: int, side: Literal["left", "right"] = "left", fillchar: str = " "
@@ -2075,11 +2171,16 @@ class _StrAccessor(_ext.StrAccessor):
             return self._s.str_pad_end(width, fillchar)
         raise ValueError("side must be 'left' or 'right'")
 
-    def split(self, pat: str, expand: bool = False) -> Series | DataFrame:
-        """Split on the literal ``pat``: a ``list<string>`` Series, or with
-        ``expand=True`` one String column per piece named ``"0"``, ``"1"``,
-        ... (a short row's missing pieces are null), as pandas."""
-        parts = self._s.str_split(pat)
+    def split(self, pat: str, *, n: int = -1, expand: bool = False) -> Series | DataFrame:
+        """Split on the literal ``pat`` at most ``n`` times (``n <= 0``: every
+        time, where pandas does not split a multi-character ``pat`` for
+        ``n <= -2``): a ``list<string>`` Series, or with ``expand=True`` one String
+        column per piece named ``"0"``, ``"1"``, ... (a short row's missing
+        pieces are null), as pandas."""
+        parts = self._s.str_split(pat, n)
+        return self._expand_parts(parts, expand)
+
+    def _expand_parts(self, parts: Series, expand: bool) -> Series | DataFrame:
         if not expand:
             return parts
         from ._dataframe import DataFrame
@@ -2290,31 +2391,42 @@ class _StrAccessor(_ext.StrAccessor):
 
         return DataFrame.from_dict({str(i): parts.list_get(i) for i in range(3)})
 
-    def rsplit(self, pat: str, expand: bool = False) -> Series | DataFrame:
-        """As :meth:`split` (every occurrence, so the same parts)."""
-        return self.split(pat, expand)
+    def rsplit(self, pat: str, *, n: int = -1, expand: bool = False) -> Series | DataFrame:
+        """As :meth:`split`, the ``n`` splits taken from the end, as Python's
+        ``str.rsplit``."""
+        return self._expand_parts(self._s.str_split(pat, n, True), expand)
 
     def get(self, i: int) -> Series:
-        """The element at ``i`` of each row: a list's element (negative
-        counts from the end), or a string's byte ``i`` (non-negative; empty
-        past the end)."""
+        """The element at ``i`` of each row: a list's element or a string's
+        character; a negative ``i`` counts from the end, and past either end
+        is null."""
         from ._enums import DType
 
         s = self._s
         if s.dtype == DType.LIST:
             return s.list_get(i)
-        if i < 0:
-            raise ValueError("get: a negative position needs a List column; use str.slice")
         nulls = Series.from_list([None] * len(s), dtype=DType.STRING)
-        return s.str_slice(i, 1).where(s.str_len_bytes().gt(i), nulls)
+        piece = s.str_slice_stop(i, _STR_END if i in (-1, _STR_END) else i + 1)
+        return piece.where(s.str_len_chars().gt(-(i + 1) if i < 0 else i), nulls)
 
     def slice_replace(
-        self, start: int = 0, stop: int | None = None, repl: str = ""
+        self, start: int | None = None, stop: int | None = None, repl: str | None = None
     ) -> Series[builtins.str]:
-        """Bytes ``[start, stop)`` of each row replaced with ``repl``."""
+        """The characters ``[start, stop)`` of each row replaced with ``repl``; no
+        ``repl`` removes them."""
         s = self._s
-        head = s.str_slice(0, start)
-        tail = s.str_slice(stop, 1 << 62) if stop is not None else s.str_slice(0, 0)
+        start = start or 0
+        repl = "" if repl is None else repl
+        head = s.str_slice_stop(0, start)
+        if stop is None:
+            tail = s.str_slice(0, 0)
+        else:
+            # As pandas: an empty [start, stop) keeps the row from start.
+            empty = s.str_slice_stop(start, stop).str_len_bytes().eq(0)
+            after = s.str_slice_stop(stop, _STR_END)
+            tail = cast(
+                "Series[builtins.str]", s.str_slice_stop(start, _STR_END).where(empty, after)
+            )
         return head.str_cat(Series.from_list([repl] * len(s))).str_cat(tail)
 
     def get_dummies(self, sep: str = "|") -> DataFrame:
@@ -2417,3 +2529,12 @@ def _series_from_arrow(array: pa.Array | pa.ChunkedArray) -> Series:
 
 _install_aliases("Series", Series)
 _ext._bind_types(Series=Series)
+
+
+def _nan_as_null(s: Series) -> Series:
+    """``s`` with a float NaN as null, so it counts as missing."""
+    return s.fill_nan(None) if s.dtype in (DType.FLOAT32, DType.FLOAT64) else s
+
+
+def _as_dtype(s: Series, to: DType) -> Series:
+    return s if s.dtype == to else s.astype(to.name.lower())

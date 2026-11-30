@@ -385,6 +385,12 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                 // returned.
                 if (is_cancelled(plan)) co_return;
                 const auto& f = plan.files[fi];
+                if (!common::input_exists(f.file_path)) {
+                    errors[fi] =
+                        dstd::Error::from_format<"File does not exist: {}">(
+                            common::ErrorCode::NotFound, f.file_path);
+                    co_return;
+                }
                 trace::MetadataCollectorUtility meta;
                 auto md = co_await meta(
                     trace::MetadataCollectorUtilityInput::from_file(f.file_path)

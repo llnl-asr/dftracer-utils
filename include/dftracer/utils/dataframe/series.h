@@ -800,16 +800,20 @@ class Series {
     /// Replace the first / all literal `pat` with `repl` (empty `pat` = no-op).
     Series str_replace(dstd::StringView pat, dstd::StringView repl) const;
     Series str_replace_all(dstd::StringView pat, dstd::StringView repl) const;
-    /// Substring by byte offset (negative `start` from end; negative `length`
-    /// to end; clamped).
+    /// Substring by character offset (negative `start` from end; negative
+    /// `length` to end; clamped).
     Series str_slice(std::int64_t start, std::int64_t length) const;
+    /// Characters `[start, stop)` as Python slices (INT64_MAX `stop` = end).
+    Series str_slice_stop(std::int64_t start, std::int64_t stop) const;
     /// Pad to `width` bytes with `fill` on the left / right.
     Series str_pad_start(std::int64_t width, char fill = ' ') const;
     Series str_pad_end(std::int64_t width, char fill = ' ') const;
     /// Left-pad with '0' to `width` after an optional sign (Python zfill).
     Series str_zfill(std::int64_t width) const;
-    /// Split each row on literal `sep` -> List<String> column.
-    Series str_split(dstd::StringView sep) const;
+    /// Split each row on literal `sep` -> List<String> column, at most
+    /// `max_splits` times (<= 0: every time), from the end when `from_right`.
+    Series str_split(dstd::StringView sep, std::int64_t max_splits = 0,
+                     bool from_right = false) const;
     /// The capture `group` of the first regex `pattern` match per row; null
     /// where there is no match.
     Series str_extract(dstd::StringView pattern, std::int64_t group = 1) const;

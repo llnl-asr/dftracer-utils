@@ -19,11 +19,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <stdexcept>
 
 // Confirms the new logical types compute, not just round-trip: Float16
-// arithmetic/reduction promote to Float32 and produce real numbers,
+// arithmetic computes in Float32 and keeps Float16, reductions promote to
+// Float32,
 // FixedSizeBinary/Decimal128 compare/sort/group_by/is_in on their exact
 // bytes, and Decimal128 arithmetic goes through the documented (lossy)
 // Float64 cast.
@@ -33,6 +35,12 @@ using namespace dftracer::utils::dataframe;
 using namespace dftracer::utils::dataframe::test_types;
 
 namespace {
+
+template <class T>
+Series column(TypeId type, std::initializer_list<T> values) {
+    const dstd::Vector<T> v(values);
+    return Series::flat(type, v.data(), static_cast<std::int64_t>(v.size()));
+}
 
 void check_float16_group_counts(const std::int64_t* n,
                                 const std::uint16_t* bits) {
@@ -250,7 +258,7 @@ TEST_SUITE("dataframe_types_compute") {
         CHECK(double_to_half(1.5) == 0x3E00);
     }
 
-    TEST_CASE("Float16 arithmetic promotes to Float32 and computes exactly") {
+    TEST_CASE("Float16 arithmetic computes in Float32 and keeps Float16") {
         Series a =
             make_float16(dftu_utils_test::span_of<float>({1.5f, 2.5f, -3.0f}));
         Series b =
@@ -260,12 +268,88 @@ TEST_SUITE("dataframe_types_compute") {
 
         Series sum = a.add(b);
         REQUIRE(sum.valid());
-        CHECK(sum.type() == TypeId::Float32);
-        const float* d = sum.data<float>();
+        CHECK(sum.type() == TypeId::Float16);
+        const std::uint16_t* d = sum.data<std::uint16_t>();
         REQUIRE(d != nullptr);
-        CHECK(d[0] == doctest::Approx(2.5f));
-        CHECK(d[1] == doctest::Approx(3.5f));
-        CHECK(d[2] == doctest::Approx(-2.0f));
+        CHECK(half_to_float(d[0]) == 2.5f);
+        CHECK(half_to_float(d[1]) == 3.5f);
+        CHECK(half_to_float(d[2]) == -2.0f);
+    }
+
+    TEST_CASE("arithmetic takes numpy's result type") {
+        const auto type_of = [](TypeId a, TypeId b) {
+            Series x = column<std::int64_t>(TypeId::Int64, {1, 2}).cast(a);
+            Series y = column<std::int64_t>(TypeId::Int64, {3, 4}).cast(b);
+            return x.add(y).type();
+        };
+        CHECK(type_of(TypeId::Int8, TypeId::Uint8) == TypeId::Int16);
+        CHECK(type_of(TypeId::Int32, TypeId::Uint32) == TypeId::Int64);
+        CHECK(type_of(TypeId::Int64, TypeId::Uint64) == TypeId::Float64);
+        CHECK(type_of(TypeId::Float32, TypeId::Int16) == TypeId::Float32);
+        CHECK(type_of(TypeId::Float32, TypeId::Int32) == TypeId::Float64);
+        CHECK(type_of(TypeId::Float16, TypeId::Int8) == TypeId::Float16);
+        CHECK(type_of(TypeId::Float16, TypeId::Uint16) == TypeId::Float32);
+        CHECK(type_of(TypeId::Bool, TypeId::Int8) == TypeId::Int8);
+        CHECK(type_of(TypeId::Bool, TypeId::Bool) == TypeId::Bool);
+    }
+
+    TEST_CASE("integer division of the minimum by -1 wraps as numpy") {
+        Series a = column<std::int64_t>(TypeId::Int64, {INT64_MIN, 7, -7});
+        Series q = Series{dftu_series_div_scalar(a.handle(), i64(-1))};
+        REQUIRE(q.valid());
+        CHECK(q.data<std::int64_t>()[0] == INT64_MIN);
+        CHECK(q.data<std::int64_t>()[1] == -7);
+        Series f = Series{dftu_series_floordiv_scalar(a.handle(), i64(-1), 0)};
+        REQUIRE(f.valid());
+        CHECK(f.data<std::int64_t>()[0] == INT64_MIN);
+        CHECK(f.data<std::int64_t>()[2] == 7);
+        Series m = Series{dftu_series_mod_scalar(a.handle(), i64(-1), 0)};
+        REQUIRE(m.valid());
+        CHECK(m.data<std::int64_t>()[0] == 0);
+    }
+
+    TEST_CASE("floordiv, mod and pow keep a narrow column's type and wrap") {
+        Series a =
+            column<std::int64_t>(TypeId::Int64, {100, -128}).cast(TypeId::Int8);
+        Series p = Series{dftu_series_pow_scalar(a.handle(), i64(3), 0)};
+        REQUIRE(p.valid());
+        CHECK(p.type() == TypeId::Int8);
+        CHECK(p.data<std::int8_t>()[0] == 64);  // 1000000 mod 256, as numpy
+        Series f = Series{dftu_series_floordiv_scalar(a.handle(), i64(-1), 0)};
+        REQUIRE(f.valid());
+        CHECK(f.type() == TypeId::Int8);
+        CHECK(f.data<std::int8_t>()[1] == -128);
+        Series u = column<std::uint64_t>(TypeId::Uint64, {2, 3});
+        Series up = Series{dftu_series_pow_scalar(u.handle(), u64(64), 0)};
+        REQUIRE(up.valid());
+        CHECK(up.type() == TypeId::Uint64);
+        CHECK(up.data<std::uint64_t>()[0] == 0);
+        Series uq = Series{dftu_series_floordiv_scalar(
+            u.handle(), u64(std::uint64_t{1} << 63), 0)};
+        REQUIRE(uq.valid());
+        CHECK(uq.data<std::uint64_t>()[1] == 0);
+    }
+
+    TEST_CASE("negating a float flips its sign bit, zero and NaN included") {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        Series a = column<double>(TypeId::Float64, {0.0, -0.0, nan});
+        Series neg = Series{dftu_series_negate(a.handle())};
+        REQUIRE(neg.valid());
+        CHECK(std::signbit(neg.data<double>()[0]));
+        CHECK_FALSE(std::signbit(neg.data<double>()[1]));
+        CHECK(std::signbit(neg.data<double>()[2]) != std::signbit(nan));
+    }
+
+    TEST_CASE("a float remainder of zero takes the divisor's sign") {
+        Series a = column<double>(TypeId::Float64, {-2.0, 2.0});
+        Series m = Series{dftu_series_mod_scalar(a.handle(), f64(-1.0), 0)};
+        REQUIRE(m.valid());
+        CHECK(std::signbit(m.data<double>()[0]));
+        CHECK(std::signbit(m.data<double>()[1]));
+        Series f32 = Series{dftu_series_mod_scalar(
+            a.cast(TypeId::Float32).handle(), f64(1.5), 0)};
+        REQUIRE(f32.valid());
+        CHECK(f32.type() == TypeId::Float32);
     }
 
     TEST_CASE("Float16 reduction (sum) promotes to Float32 and computes") {

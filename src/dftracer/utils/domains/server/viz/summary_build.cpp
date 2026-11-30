@@ -892,7 +892,7 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
         auto& part = b.long_evs[w];
         for (auto& ev : part) b.long_evs[0].push_back(std::move(ev));
         part.clear();
-        part.shrink_to_fit();
+        dstd::shrink_to_fit(part);
     }
     // Backstop only: keep the widest if a pathological trace somehow exceeds
     // the budget (the enc_threshold keep-rule already bounds this in practice).

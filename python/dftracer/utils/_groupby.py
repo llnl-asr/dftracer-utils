@@ -1088,9 +1088,10 @@ class GroupBy(GroupTransforms[DataFrame]):
         if not self._keys:
             out = indexed
             for c in cols:
-                v = self._col(grouped, f"__dftu_t_{c}__")[0]
+                agg_col = self._col(grouped, f"__dftu_t_{c}__")
+                v = agg_col[0]
                 assert isinstance(v, (int, float))
-                broadcast = self._col(frame, c).full_like(v)
+                broadcast = self._col(frame, c).full_like(v).cast(agg_col.type)
                 out = out.with_column(c, broadcast)
             return self._labelled(out.select(*cols), None)
         joined = indexed.join(grouped, on=self._keys, nulls_equal=True)._sort_values(row)
@@ -1187,9 +1188,11 @@ class GroupBy(GroupTransforms[DataFrame]):
         )
         if not self._keys:
             for name in grouped.columns:
-                v = self._col(grouped, name)[0]
+                agg_col = self._col(grouped, name)
+                v = agg_col[0]
                 assert isinstance(v, (int, float))
-                joined = joined.with_column(name, self._col(frame, row_cols[0]).full_like(v))
+                constant = self._col(frame, row_cols[0]).full_like(v).cast(agg_col.type)
+                joined = joined.with_column(name, constant)
         return self._rows_series(rewritten.apply(joined), traced)
 
     def _scalars(self, out: DataFrame) -> DataFrame | Series:

@@ -210,6 +210,8 @@ PY_ALIASES = {
         "expanding": "cumsum",
         "unique_mask": "is_unique",
         "mask": "where",
+        "fmax": "where",
+        "fmin": "where",
         # The pandas Series surface as compositions (python/dftracer/utils/
         # _pandas_series.py): each names the kernel it runs.
         "between": "is_between",

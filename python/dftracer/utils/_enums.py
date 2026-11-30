@@ -137,6 +137,11 @@ class DType(IntEnum):
         return self in _TEXTS
 
     @property
+    def is_temporal(self) -> bool:
+        """Whether this is a date, time, timestamp or duration type."""
+        return self in _TEMPORALS
+
+    @property
     def is_numeric(self) -> bool:
         """Whether this is an integer type, ``FLOAT32`` or ``FLOAT64``: the
         types the compute kernels take (a ``FLOAT16`` column is storage only)."""
@@ -158,6 +163,62 @@ _UNSIGNED_BITS = {DType.UINT8: 8, DType.UINT16: 16, DType.UINT32: 32, DType.UINT
 _INTEGERS = frozenset(_SIGNED_BITS) | frozenset(_UNSIGNED_BITS)
 _FLOATS = frozenset({DType.FLOAT32, DType.FLOAT64})
 _TEXTS = frozenset({DType.STRING, DType.LARGE_STRING})
+_TEMPORALS = frozenset(
+    {DType.DATE32, DType.DATE64, DType.TIME32, DType.TIME64, DType.TIMESTAMP, DType.DURATION}
+)
+
+
+_SIGNED_BY_BITS = {bits: t for t, bits in _SIGNED_BITS.items()}
+_PROMOTABLE = _INTEGERS | _FLOATS | {DType.BOOL}
+
+
+def numpy_result_type(x: DType, y: DType) -> Optional[DType]:
+    """numpy's ``result_type`` of two numeric dtypes when it differs from ``x``
+    or ``y``, or None for equal or non-numeric ones."""
+    if x == y or x not in _PROMOTABLE or y not in _PROMOTABLE:
+        return None
+    if x == DType.BOOL or y == DType.BOOL:
+        return y if x == DType.BOOL else x
+    if x in _FLOATS or y in _FLOATS:
+        if x in _FLOATS and y in _FLOATS:
+            return DType.FLOAT64
+        f, k = (x, y) if x in _FLOATS else (y, x)
+        bits = _SIGNED_BITS.get(k, _UNSIGNED_BITS.get(k, 64))
+        return DType.FLOAT32 if f == DType.FLOAT32 and bits <= 16 else DType.FLOAT64
+    if x in _SIGNED_BITS and y in _SIGNED_BITS:
+        return x if _SIGNED_BITS[x] >= _SIGNED_BITS[y] else y
+    if x in _UNSIGNED_BITS and y in _UNSIGNED_BITS:
+        return x if _UNSIGNED_BITS[x] >= _UNSIGNED_BITS[y] else y
+    s, u = (x, y) if x in _SIGNED_BITS else (y, x)
+    if _SIGNED_BITS[s] > _UNSIGNED_BITS[u]:
+        return s
+    return _SIGNED_BY_BITS.get(_UNSIGNED_BITS[u] * 2, DType.FLOAT64)
+
+
+def min_int_type(value: int, signed: bool = False) -> DType:
+    """The narrowest integer type that holds ``value``: unsigned for a value of
+    0 or more unless ``signed``, signed for a negative one (numpy's
+    ``min_scalar_type``, signed as pandas picks it for a signed column), and
+    Float64 past both, where numpy says object."""
+    table = _UNSIGNED_BITS if value >= 0 and not signed else _SIGNED_BITS
+    for t in sorted(table, key=table.__getitem__):
+        bounds = t.int_range
+        if bounds and bounds[0] <= value <= bounds[1]:
+            return t
+    return DType.FLOAT64
+
+
+def numpy_scalar_type(x: DType, other: Union[int, float, None]) -> Optional[DType]:
+    """numpy's dtype for ``x`` with a Python number, which counts as weak
+    (NEP 50): a float makes an integer column Float64, an int makes a bool
+    column Int64. None when ``x`` stays."""
+    if other is None or isinstance(other, bool):
+        return None
+    if isinstance(other, int):
+        return DType.INT64 if x == DType.BOOL else None
+    if x == DType.BOOL or x in _INTEGERS:
+        return DType.FLOAT64
+    return None
 
 
 # Case-insensitive name -> DType, for Series.astype("int64") / .astype("Int64").

@@ -156,6 +156,7 @@ std::uint64_t read_u64_exact(const Series& c, std::int64_t i,
 }
 
 void fs_add(FieldStat& fs, const Series& c, std::int64_t i, FieldStatDomain d) {
+    fs.f32 = c.type() == TypeId::Float32;
     switch (d) {
         case FieldStatDomain::F64:
             fs.add(read_f64(c, i));
@@ -311,7 +312,8 @@ struct Plain8 {
     const std::uint8_t* data = nullptr;
     const std::uint8_t* validity = nullptr;
     FieldStatDomain domain = FieldStatDomain::I64;
-    std::uint8_t width = 8;  // bytes a cell: 1, 2 or 4 only for an integer
+    std::uint8_t width = 8;  // bytes a cell: 1, 2 or 4 for an integer or f32
+    bool f32 = false;        // a Float32 value cell, read as a double
     bool is_null(std::int64_t i) const {
         return validity && !((validity[i >> 3] >> (i & 7)) & 1);
     }
@@ -325,6 +327,11 @@ struct Plain8 {
         return narrow_bits(at);
     }
     std::uint64_t narrow_bits(std::size_t at) const {
+        if (f32) {
+            float x;
+            std::memcpy(&x, data + at * 4, 4);
+            return std::bit_cast<std::uint64_t>(static_cast<double>(x));
+        }
         const bool is_signed = domain == FieldStatDomain::I64;
         switch (width) {
             case 1:
@@ -355,6 +362,7 @@ struct Plain8 {
 };
 
 bool plain8(const Series& c, Plain8& out) {
+    out.f32 = false;
     const TypeId t = c.type();
     switch (t) {
         case TypeId::Int8:
@@ -382,6 +390,19 @@ bool plain8(const Series& c, Plain8& out) {
     out.data = h.data.data();
     out.validity = h.validity.block() ? h.validity.data() : nullptr;
     out.domain = col_domain(t);
+    return true;
+}
+
+// A value column as plain8 reads it; a Float32 column too, widened to double.
+bool plain_value(const Series& c, Plain8& out) {
+    if (c.type() != TypeId::Float32) return plain8(c, out);
+    const dftu_series& h = *c.handle();
+    if (h.encoding != Encoding::Flat || !h.data.block()) return false;
+    out.data = h.data.data();
+    out.validity = h.validity.block() ? h.validity.data() : nullptr;
+    out.domain = FieldStatDomain::F64;
+    out.width = 4;
+    out.f32 = true;
     return true;
 }
 
@@ -510,7 +531,8 @@ bool plain_shape(const AggState& st, dstd::Span<const Series* const> keys,
     v.resize(st.nf);
     for (std::size_t fj = 0; fj < st.nf; ++fj) {
         if (st.field_is_str[fj]) return false;
-        if (!plain8(*values[static_cast<std::size_t>(st.field_vc[fj])], v[fj]))
+        if (!plain_value(*values[static_cast<std::size_t>(st.field_vc[fj])],
+                         v[fj]))
             return false;
     }
     return true;
@@ -732,9 +754,12 @@ __attribute__((always_inline)) inline void light_moments(
 // One cell into field `f` of a light group row (the presence word, then the
 // cells each field's `mask` names), in the cell's domain. Returns the wrap of
 // an integer sum (+1 up, -1 down, 0 none) for AggState::light_carry.
+// A float sum with a `comp` cell adds as pandas groupby does (Kahan), in
+// float32 for a Float32 column (`f32`).
 __attribute__((always_inline)) inline int light_add(
     std::uint64_t* row, std::uint32_t off, std::uint8_t mask, std::size_t f,
-    FieldStatDomain domain, std::uint64_t bits) {
+    FieldStatDomain domain, std::uint64_t bits, double* comp = nullptr,
+    bool f32 = false) {
     constexpr std::uint8_t SUM = AggState::LIGHT_SUM;
     constexpr std::uint8_t MIN = AggState::LIGHT_MIN;
     constexpr std::uint8_t MAX = AggState::LIGHT_MAX;
@@ -765,15 +790,26 @@ __attribute__((always_inline)) inline int light_add(
     int wrap = 0;
     if (empty) {
         if (sum) *sum = bits;
+        if (sum && comp) {  // pandas adds the first value to 0: -0.0 is 0.0
+            const double x = std::bit_cast<double>(bits);
+            *sum = std::bit_cast<std::uint64_t>(
+                f32 ? static_cast<double>(0.0F + static_cast<float>(x))
+                    : 0.0 + x);
+        }
         if (lo) *lo = bits;
         if (hi) *hi = bits;
     } else {
         switch (domain) {
             case FieldStatDomain::F64: {
                 const double x = std::bit_cast<double>(bits);
-                if (sum)
+                if (sum && comp) {
+                    double t = std::bit_cast<double>(*sum);
+                    kahan_add(t, *comp, x, f32);
+                    *sum = std::bit_cast<std::uint64_t>(t);
+                } else if (sum) {
                     *sum = std::bit_cast<std::uint64_t>(
                         std::bit_cast<double>(*sum) + x);
+                }
                 if (lo && x < std::bit_cast<double>(*lo)) *lo = bits;
                 if (hi && x > std::bit_cast<double>(*hi)) *hi = bits;
                 break;
@@ -862,6 +898,9 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
         !st.has_sketch) {
         st.light_on = true;
         st.init_light();
+        dstd::Vector<FieldStatDomain> domains(nf);
+        for (std::size_t fj = 0; fj < nf; ++fj) domains[fj] = v[fj].domain;
+        st.init_light_comp(domains);
     }
     // A light state keeps its moments in its own words; the field stats of a
     // state that is not light keep them only when a reducer reads them.
@@ -1019,12 +1058,21 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                 std::uint64_t* lr =
                     st.light.data() +
                     static_cast<std::size_t>(g) * st.light_stride;
+                double* comp =
+                    st.light_comp_n == 0
+                        ? nullptr
+                        : st.light_comp.data() +
+                              static_cast<std::size_t>(g) * st.light_comp_n;
                 for (std::size_t fj = 0; fj < nf; ++fj) {
                     const Plain8& c = v[fj];
                     if (Nulls && c.is_null(i)) continue;
-                    if (const int wr =
-                            light_add(lr, st.light_off[fj], st.light_mask[fj],
-                                      fj, c.domain, c.bits(i))) [[unlikely]]
+                    const std::uint32_t cs =
+                        comp ? st.light_comp_slot[fj] : AggState::NO_COMP;
+                    if (const int wr = light_add(
+                            lr, st.light_off[fj], st.light_mask[fj], fj,
+                            c.domain, c.bits(i),
+                            cs == AggState::NO_COMP ? nullptr : comp + cs,
+                            c.f32)) [[unlikely]]
                         add_carry(st, static_cast<std::size_t>(g) * nf + fj,
                                   wr);
                 }
@@ -1042,6 +1090,7 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                 st.sketches[static_cast<std::size_t>(g) * st.n_sketch + sk]
                     .add_key(sketch_keys[sk][r], sketch_vals[sk][r]);
             }
+            fs[fj].f32 = c.f32;
             switch (c.domain) {
                 case FieldStatDomain::F64:
                     fs[fj].add_with<Moments>(std::bit_cast<double>(bits));
@@ -2085,12 +2134,18 @@ void agg_accumulate_packed(AggState& st, dstd::Span<const Series* const> keys,
     dstd::Vector<Plain8> v;
     if (!plain_shape(st, keys, values, k, v))
         dstd::fatal("agg_accumulate_packed: not a packable shape");
+    // The zero-row accumulate above set light_comp_n, which the fatal below
+    // reads; init_light leaves it.
     if (st.ngroups() == 0 && st.fstats.empty()) {
         st.light_on = true;
         st.init_light();
     }
     if (!st.light_on || !fast_open(st, k, true))
         dstd::fatal("agg_accumulate_packed: not a light state");
+    // The packed pages arrive in no fixed order, so no field here may keep a
+    // Kahan compensation (order_free refuses a float sum or mean).
+    if (st.light_comp_n != 0)
+        dstd::fatal("agg_accumulate_packed: a float sum is order bound");
     const std::size_t nf = st.nf;
     const std::size_t W = shape.W;
     for (std::size_t pg = 0; pg < rows.pages.size(); ++pg) {

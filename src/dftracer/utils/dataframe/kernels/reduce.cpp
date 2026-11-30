@@ -11,6 +11,7 @@
 #include <dftracer/utils/dataframe/internal/scalar.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/internal/type_promotion.h>
+#include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/kernels/reduce.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -40,7 +41,12 @@ dstd::Result<double> mean(const Series& v) {
     if (!total_sum) return total_sum.error();
     const double total = scalar_value<double>(*total_sum);
     const std::int64_t n = count(v);
-    return n == 0 ? 0.0 : total / static_cast<double>(n);
+    if (n == 0) return 0.0;
+    // pandas divides a float32 sum by a float32 count.
+    if (v.type() == TypeId::Float32)
+        return static_cast<double>(static_cast<float>(total) /
+                                   static_cast<float>(n));
+    return total / static_cast<double>(n);
 }
 
 dftu_scalar product(const Series& v) { return dftu_series_product(v.handle()); }
@@ -75,10 +81,10 @@ void store_domain(dftu_scalar& out, T value) {
 }
 
 // Integer sums accumulate in the widest same-signedness type (no overflow of a
-// narrow input); float/f32 sums accumulate in double to hold precision.
+// narrow input); a float sum adds in its own type, as numpy and pandas do.
 template <class T>
 using sum_acc_t = std::conditional_t<
-    std::is_floating_point_v<T>, double,
+    std::is_floating_point_v<T>, T,
     std::conditional_t<std::is_unsigned_v<T>, std::uint64_t, std::int64_t>>;
 
 template <class T>
@@ -92,16 +98,32 @@ void reduce_one(const dftu_series& v, std::int32_t op, dftu_scalar& out) {
 
     if constexpr (std::is_floating_point_v<T>) {
         if (op == DFTU_REDUCE_SUM) {
-            // A null counts as 0.0, as pandas sums a column with its NaNs
-            // filled by 0.
+            using Acc = sum_acc_t<T>;
+            const auto value = [&](std::int64_t i) {
+                return static_cast<Acc>(rows.at(i));
+            };
             out.kind = DFTU_SCALAR_TAG_F64;
-            out.value.d = dftracer::utils::dataframe::pairwise_sum(
-                [&](std::int64_t i) {
-                    return has_null && !rows.valid(i)
-                               ? 0.0
-                               : static_cast<double>(rows.at(i));
-                },
-                0, n);
+            if (!has_null) {
+                out.value.d = static_cast<double>(
+                    dftracer::utils::dataframe::pairwise_sum<Acc>(value, 0, n));
+                return;
+            }
+            // Each run between two nulls is one pairwise sum, added from the
+            // left, as numpy sums with `where=` (pandas on a Float64 column;
+            // a numpy float64 column with NaN sums zeros in their place).
+            Acc total = 0;
+            for (std::int64_t i = 0; i < n;) {
+                if (!rows.valid(i)) {
+                    ++i;
+                    continue;
+                }
+                std::int64_t end = i + 1;
+                while (end < n && rows.valid(end)) ++end;
+                total += dftracer::utils::dataframe::pairwise_sum<Acc>(value, i,
+                                                                       end - i);
+                i = end;
+            }
+            out.value.d = static_cast<double>(total);
             return;
         }
     }
@@ -111,10 +133,12 @@ void reduce_one(const dftu_series& v, std::int32_t op, dftu_scalar& out) {
             if (has_null) {
                 for (std::int64_t i = 0; i < n; ++i)
                     if (rows.valid(i))
-                        acc += static_cast<sum_acc_t<T>>(rows.at(i));
+                        acc = dftracer::utils::dataframe::wrap_add(
+                            acc, static_cast<sum_acc_t<T>>(rows.at(i)));
             } else {
                 for (std::int64_t i = 0; i < n; ++i)
-                    acc += static_cast<sum_acc_t<T>>(rows.at(i));
+                    acc = dftracer::utils::dataframe::wrap_add(
+                        acc, static_cast<sum_acc_t<T>>(rows.at(i)));
             }
             if constexpr (std::is_unsigned_v<T>) {
                 out.kind = DFTU_SCALAR_TAG_U64;
@@ -949,7 +973,11 @@ dftu_scalar dftu_series_reduce(const dftu_series* v, dftu_reduce_op op) {
     // Float16 has no reduction kernel; Decimal128/256 have no exact one. Both
     // promote here, once, before any dispatch below sees them.
     dftu_series* promoted = nullptr;
-    v = promote_for_arithmetic(v, promoted);
+    // A Float32 sum adds in float32, but pandas sums Float16 in float64.
+    if (v->type == TypeId::Float16 && op == DFTU_REDUCE_SUM)
+        v = promoted = dftu_series_cast(v, DFTU_TYPE_FLOAT64);
+    else
+        v = promote_for_arithmetic(v, promoted);
 
     if (v->encoding == Encoding::Flat) {
         if (dftracer::utils::dataframe::reduce(*v, op, out)) {

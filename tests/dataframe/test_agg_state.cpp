@@ -773,9 +773,9 @@ TEST_CASE("packed accumulation of a shape that does not pack ends the process" *
           doctest::skip()) {
     fresh_process::announce_abort();
     const std::int64_t k[2] = {1, 2};
-    const float v[2] = {3, 4};
+    const std::uint16_t v[2] = {0x4200, 0x4400};  // 3.0 and 4.0 as Float16
     const Series key = Series::flat_i64(k, 2);
-    const Series val = Series::flat(TypeId::Float32, v, 2);
+    const Series val = Series::flat(TypeId::Float16, v, 2);
     auto st = dataframe::agg_new({AggSpec{AggOp::Sum, 0, "sum"}});
     dataframe::AggPacked shape;
     dataframe::AggPages pages;
@@ -792,6 +792,31 @@ TEST_CASE("packed accumulation of a shape that does not pack is fatal") {
     auto result = fresh_process::run(
         "packed accumulation of a shape that does not pack ends the process");
     CHECK(result.aborted_with("not a packable shape"));
+}
+
+TEST_CASE("packed accumulation of a float sum ends the process" *
+          doctest::skip()) {
+    fresh_process::announce_abort();
+    const std::int64_t k[2] = {1, 2};
+    const double v[2] = {3.0, 4.0};
+    const Series key = Series::flat_i64(k, 2);
+    const Series val = Series::flat(TypeId::Float64, v, 2);
+    auto st = dataframe::agg_new({AggSpec{AggOp::Sum, 0, "sum"}});
+    dataframe::AggPacked shape;
+    dataframe::AggPages pages;
+    dataframe::agg_accumulate_packed(
+        *st,
+        dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
+            {&key}),
+        dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
+            {&val}),
+        shape, pages);
+}
+
+TEST_CASE("packed accumulation of a float sum is fatal") {
+    auto result = fresh_process::run(
+        "packed accumulation of a float sum ends the process");
+    CHECK(result.aborted_with("a float sum is order bound"));
 }
 
 TEST_CASE(

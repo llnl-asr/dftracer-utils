@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/field_stat_simd.h>
+#include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/kernels/field_stat.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/bits.h>
@@ -161,7 +162,7 @@ FsRaw MomentsI64Impl(const std::int64_t* x, std::size_t n) {
         const std::int64_t xi = x[i];
         AddScalar(r, static_cast<double>(xi));
         static_cast<void>(dstd::bits::add_overflow(r.esum, xi, &r.esum));
-        r.ehigh += xi >> 32;
+        r.ehigh = wrap_add(r.ehigh, xi >> 32);
         if (xi < r.emin) r.emin = xi;
         if (xi > r.emax) r.emax = xi;
     }

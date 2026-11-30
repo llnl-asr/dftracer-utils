@@ -203,11 +203,11 @@ TEST_SUITE("LiveView") {
         CHECK(count(snap(live)) == 2 * ROWS);
     }
 
-    TEST_CASE("a named file that does not exist is an Io error") {
+    TEST_CASE("a named file that does not exist is a NotFound error") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
         LiveView live({(env.dir() / "absent.pfw.gz")});
-        expect_error(live.snapshot(), common::ErrorCode::Io);
+        expect_error(live.snapshot(), common::ErrorCode::NotFound);
     }
 
     TEST_CASE("an old view keeps its rows after the file grows") {

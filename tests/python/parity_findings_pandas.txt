@@ -81,7 +81,6 @@ series.agg#2[I] | shape | [type] ours DataFrame (frame), library Series (series)
 series.agg#2[F] | shape | [type] ours DataFrame (frame), library Series (series)
 series.rolling#1[F] | semantics | [values] <dftracer_utils_ext.Rolling object at 0x11441f930> vs Rolling [window=2,center=False,method=single]
 series.rdivmod#1[F] | semantics | rdivmod by a float zero gives inf in the quotient, as rfloordiv does; pandas' rdivmod gives NaN there while its rfloordiv gives inf
-series.rpow#1[I] | semantics | [raises] pandas raised ValueError, ours returned
 series.add#3[I] | keyword | [error] ours raised TypeError: Series.add() got an unexpected keyword argument 'fill_value'
 series.add#3[F] | keyword | [error] ours raised TypeError: Series.add() got an unexpected keyword argument 'fill_value'
 series.add#4[I] | keyword | [error] ours raised TypeError: Series.add() got an unexpected keyword argument 'fill_value'

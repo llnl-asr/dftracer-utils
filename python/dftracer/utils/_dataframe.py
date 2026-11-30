@@ -282,6 +282,86 @@ def _value_kind(dtype: DType) -> str | None:
     return "text" if dtype.is_text else None
 
 
+def _lower_line(
+    frame: DataFrame, line: str, variables: dict[str, Any], shown: dict[str, str]
+) -> tuple[str | None, Expr, DataFrame]:
+    """The target and the column expression of one eval line, and the frame to
+    apply it to: ``frame`` plus an all-null column when the expression reads one."""
+    from ._transpile import NULL_COLUMN, transpile_expr
+
+    names = frame._names()
+    dtypes = {c: frame[c].dtype for c in names}
+    int_inputs = {c: t.name.startswith(("INT", "UINT")) for c, t in dtypes.items()}
+    kinds = {c: k for c, k in ((c, _value_kind(t)) for c, t in dtypes.items()) if k}
+    wide = [c for c, t in dtypes.items() if t == DType.LARGE_STRING]
+    target, column_expr = transpile_expr(line, names, int_inputs, variables, kinds, shown, wide)
+    # `where` / `mask` without a replacement read an all-null column (the
+    # expression language has no null literal).
+    if NULL_COLUMN in Columnar(column_expr).columns:
+        frame = frame.with_columns(
+            **{NULL_COLUMN: _ext._series_nulls(int(DType.FLOAT64), len(frame))}
+        )
+    return target, column_expr, frame
+
+
+def _lift_calls(
+    frame: DataFrame, line: str, variables: dict[str, Any], shown: dict[str, str]
+) -> tuple[str, DataFrame, dict[str, Any], dict[str, str]]:
+    """``line`` with each ``@f(...)`` call of a Python function run, as pandas eval
+    runs it: each argument is a constant, a variable or the Series of its eval
+    text, and the result is a Series of the frame's length or a scalar. A Series
+    result becomes a column of the returned frame and a scalar a variable, named
+    in the returned text in place of the call."""
+    from ._transpile import _scalar, python_calls
+
+    calls = python_calls(line, variables)
+    if not calls:
+        return line, frame, variables, shown
+    variables, shown = dict(variables), dict(shown)
+    columns: dict[str, Series] = {}
+    pieces: list[str] = []
+    done = 0
+    for call in calls:
+
+        def argument(text: str) -> object:
+            node = ast.parse(text.strip(), mode="eval").body
+            if isinstance(node, ast.Name) and node.id in variables:
+                return variables[node.id]
+            try:
+                return ast.literal_eval(node)
+            except ValueError:
+                pass
+            inner, with_calls, names, inner_shown = _lift_calls(frame, text, variables, shown)
+            _, column_expr, work = _lower_line(with_calls, inner, names, inner_shown)
+            return column_expr.apply(work)
+
+        args = [argument(a) for a in call.args]
+        kwargs = {k: argument(v) for k, v in call.keywords.items()}
+        result = _scalar(call.func(*args, **kwargs))
+        name = f"__call_{len(shown)}"
+        while name in variables or name in frame or name in columns:
+            name += "_"
+        call_text = line[call.start : call.end]
+        for made, spelled in shown.items():
+            call_text = call_text.replace(made, spelled)
+        if isinstance(result, Series):
+            if len(result) != len(frame):
+                raise ValueError(
+                    f"{call_text} gave {len(result)} values for a frame of {len(frame)} rows"
+                )
+            columns[name] = result
+        elif isinstance(result, (bool, int, float, str)) or result is None:
+            variables[name] = result
+        else:
+            raise TypeError(f"{call_text} gave a {type(result).__name__}, not a Series or a scalar")
+        shown[name] = call_text
+        # Spaces keep the name apart from a keyword next to it, such as `and`.
+        pieces += [line[done : call.start], f" {name} "]
+        done = call.end
+    pieces.append(line[done:])
+    return "".join(pieces), frame.with_columns(**columns) if columns else frame, variables, shown
+
+
 def _is_key_name(name: str, frame: DataFrame) -> bool:
     return name != "count" and ":" not in name and name in frame
 
@@ -311,6 +391,10 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
     # to_pandas() reads it (see _table.py).
     __slots__ = ("_table_header",)
     _table_header: Mapping[str, Any]
+    # Above an ndarray's, so a numpy scalar or an array on the left
+    # (``np.int64(3) // df``) hands the op to this frame. A frame has no
+    # ``__array__`` for numpy to read, unlike a Series.
+    __array_priority__ = 1000
 
     # The native type has no constructor of its own: its factories build this
     # class directly (_bind_types), so only a Python-data call comes through
@@ -2061,33 +2145,43 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         columns give integers, as Python does); ``**`` with a constant exponent
         from 0 to 8 or 0.5; unary ``- +``; ``< <= > >= == !=`` (chains too);
         ``and``, ``or``, ``not`` and the mask operators ``& | ~``; ``x if c else
-        y``; ``in`` and ``not in`` a list of constants; ``x is None`` and ``x is not
-        None``; ``abs``, ``min``, ``max``, ``int``, ``float``, ``round`` (whole
-        numbers) and ``len``; ``math.sqrt``, ``log``, ``exp``, ``floor``, ``ceil``;
-        and the string methods ``lower``, ``upper``, ``strip``, ``lstrip``,
-        ``rstrip``, ``startswith``, ``endswith`` and ``replace`` with literal
-        arguments; and the pandas methods ``fillna`` (a number or a column),
-        ``isna``, ``isnull``, ``notna``, ``notnull``, ``abs``, ``clip`` (``lower``,
-        ``upper`` or both), ``round`` (``decimals``), ``where`` and ``mask`` (with
-        or without ``other``) and ``str.contains`` (``regex``, ``case``), with the
-        keyword spellings pandas takes; any other keyword raises, naming it;
-        ``isin`` with a list; ``str.split`` (a separator of one character or with
-        no regex character) and ``str.rsplit`` (a separator that cannot overlap
-        itself), and ``.str[i]`` for one part, null past the end;
-        ``True`` and ``False`` in a comparison (a Bool column, or 1 and 0
+        y``; ``in`` and ``not in`` a list of constants; ``x is None`` and ``x is
+        not None``; ``abs``, ``min``, ``max``, ``int``, ``float``, ``round``
+        (whole numbers) and ``len``; ``math.sqrt``, ``log``, ``exp``, ``floor``,
+        ``ceil``; and the string methods ``lower``, ``upper``, ``strip``,
+        ``lstrip``, ``rstrip``, ``startswith``, ``endswith`` and ``replace``
+        with literal arguments; and the pandas methods ``fillna`` (a number, a
+        column, or ``True`` or ``False`` on a Bool column), ``isna``,
+        ``isnull``, ``notna``, ``notnull``, ``abs``, ``clip`` (``lower``,
+        ``upper`` or both), ``round`` (``decimals``), ``where`` and ``mask``
+        (with or without ``other``) and ``str.contains`` (``regex``, ``case``),
+        with the keyword spellings pandas takes; any other keyword raises,
+        naming it; ``isin`` with a list; ``str.split`` (a separator of one
+        character or with no regex character) and ``str.rsplit`` (a separator
+        that cannot overlap itself), and ``.str[i]`` for one part, null past the
+        end; ``True`` and ``False`` in a comparison (a Bool column, or 1 and 0
         against a number); and ``@name`` for a Python variable, a number, a
-        string, a bool or a list (a NumPy array or a Series too), read from ``local_dict``, then ``global_dict``; each
-        one not given is the caller's locals or globals, as pandas. An unknown
-        ``@name`` raises ``NameError``. Nulls propagate as the column operators
-        propagate them, as in pandas with nullable dtypes, except in a
-        comparison with text: a missing text cell is unequal to every value, as
-        in a pandas ``str`` column. A ``None`` in an ``isin`` or ``in`` list
-        matches the missing rows, and a list value of another type than the
-        column's matches nothing. ``&``,
-        ``|`` and ``~`` combine and negate masks (comparisons), as ``and``, ``or``
-        and ``not`` do. An unknown column raises ``KeyError``; anything else raises
-        ``DFTUtilsTranspileError`` naming the first unsupported construct (attribute
-        access, ...)."""
+        string, a bool or a list (a NumPy array or a Series too), read from
+        ``local_dict``, then ``global_dict``; each one not given is the caller's
+        locals or globals, as pandas. An unknown ``@name`` raises ``NameError``.
+        ``@f(...)`` calls a Python function, as pandas does: each argument is a
+        constant, a variable or the Series of its text, and the result is a
+        Series of the frame's length or a scalar. ``+`` joins two text values.
+        Every answer is the answer of pandas ``eval`` on the nullable dtypes
+        ``Int64``, ``Float64``, ``boolean`` and ``string`` with python storage:
+        a null propagates, except that a null text cell is unequal under ``==``
+        and ``!=`` with a string; a text value against a value of another type
+        is unequal and has no order; a compare with ``None``, a NaN or ``pd.NA``
+        gives what pandas gives for each; a Bool against a number compares as 1
+        and 0; ``"v" in s`` is ``s.isin(["v"])``; and a missing value in an
+        ``isin`` or ``in`` list matches the null rows of a text column, and only
+        ``pd.NA`` matches them on another column. An ``in`` list gives the
+        answer of ``isin`` where pandas 3 gives another. A list value of another
+        type than the column's matches nothing. ``&``, ``|`` and ``~`` combine
+        and negate masks (comparisons), as ``and``, ``or`` and ``not`` do. An
+        unknown column raises ``KeyError``; anything else raises
+        ``DFTUtilsTranspileError`` naming the first unsupported construct
+        (attribute access, ...)."""
         return self._eval_source(expr, local_dict, global_dict, predicate=False)
 
     def _eval_source(
@@ -2102,13 +2196,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         dict not given is the locals or globals of their caller, read only when
         the text has an ``@``. With ``predicate`` the text must be one expression
         with a Bool result."""
-        from ._transpile import (
-            NULL_COLUMN,
-            eval_statements,
-            has_at,
-            resolve_at,
-            transpile_expr,
-        )
+        from ._transpile import eval_statements, has_at, resolve_at
         from .errors import DFTUtilsTranspileError
 
         if (local_dict is None or global_dict is None) and has_at(expr):
@@ -2123,25 +2211,10 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             raise TypeError("query takes one expression, not several lines")
         frame = self
         for i, line in enumerate(statements):
-            all_names = frame._names()
-            dtypes = {c: frame[c].dtype for c in all_names}
-            int_inputs = {c: t.name.startswith(("INT", "UINT")) for c, t in dtypes.items()}
-            kinds = {c: k for c, k in ((c, _value_kind(t)) for c, t in dtypes.items()) if k}
             if predicate and isinstance(ast.parse(line.strip()).body[0], ast.Assign):
                 raise TypeError("query takes an expression, not an assignment")
-            target, column_expr = transpile_expr(
-                line, all_names, int_inputs, variables, kinds, shown
-            )
-            # `where` / `mask` without a replacement read an all-null column (the
-            # expression language has no null literal); it is added for this line only.
-            with_null = NULL_COLUMN in Columnar(column_expr).columns
-            work = (
-                frame.with_columns(
-                    **{NULL_COLUMN: _ext._series_nulls(int(DType.FLOAT64), len(frame))}
-                )
-                if with_null
-                else frame
-            )
+            lifted, with_calls, names, lifted_shown = _lift_calls(frame, line, variables, shown)
+            target, column_expr, work = _lower_line(with_calls, lifted, names, lifted_shown)
             if target is None:
                 if i != len(statements) - 1:
                     raise DFTUtilsTranspileError("only the last line of eval can be an expression")
@@ -2149,9 +2222,9 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
                 if predicate and result.dtype != DType.BOOL:
                     raise TypeError(f"query needs a Bool expression, got {result.dtype.name}")
                 return result
-            frame = work.with_columns(**{target: column_expr})
-            if with_null:
-                frame = frame.select(*[c for c in frame._names() if c != NULL_COLUMN])
+            out = work.with_columns(**{target: column_expr})
+            extra = (set(work._names()) - set(frame._names())) - {target}
+            frame = out.select(*[c for c in out._names() if c not in extra]) if extra else out
         return frame
 
     @overload

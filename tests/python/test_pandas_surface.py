@@ -370,7 +370,8 @@ def test_floordiv_mod_pow_ffill_bfill_match_python_and_pandas():
     assert (s // -2).to_list() == [-4, 3, None, -3]  # floor toward -inf, as Python
     assert (s % -3).to_list() == [-2, -1, None, -1]  # the divisor's sign, as Python
     assert (s**2).to_list() == [49, 49, None, 25]
-    assert (2**s).to_list() == [128, None, None, 32]  # a negative exponent is null
+    with pytest.raises(ValueError, match="negative integer powers"):
+        2**s  # as numpy and pandas
     assert (100 // s).to_list() == [14, -15, None, 20]
     assert (s // 0).to_list() == [None] * 4 and (s % 0).to_list() == [None] * 4
     assert (
@@ -378,7 +379,8 @@ def test_floordiv_mod_pow_ffill_bfill_match_python_and_pandas():
         and s.rfloordiv(100).to_list() == (100 // s).to_list()
     )
     assert s.mod(3).to_list() == (s % 3).to_list() and s.rmod(100).to_list() == (100 % s).to_list()
-    assert s.pow(2).to_list() == (s**2).to_list() and s.rpow(2).to_list() == (2**s).to_list()
+    assert s.pow(2).to_list() == (s**2).to_list()
+    assert s.abs().rpow(2).to_list() == (2 ** s.abs()).to_list()
     q, r = s.divmod(3)
     assert q.to_list() == [2, -3, None, 1] and r.to_list() == [1, 2, None, 2]
     f = Series([7.5, -7.5, 2.0])
@@ -387,7 +389,8 @@ def test_floordiv_mod_pow_ffill_bfill_match_python_and_pandas():
     # A float floor division by zero is inf, as numpy and pandas give.
     assert (f // Series([2.0, 2.0, 0.0])).to_list() == [3.0, -4.0, math.inf]
     assert (s // Series([2, 2, 2, 2])).to_list() == [3, -4, None, 2]
-    assert (Series([2, 3]) ** Series([3, -1])).to_list() == [8, None]
+    with pytest.raises(ValueError, match="negative integer powers"):
+        Series([2, 3]) ** Series([3, -1])
     assert (Series([1, 4]) ** 0.5).to_list() == [1.0, 2.0]
     with pytest.raises(TypeError):
         Series(["a"]) // 2
@@ -492,8 +495,7 @@ def test_str_batch_matches_pandas():
     same(Series(["ab", "bab"]).str.rindex("b"), pd.Series(["ab", "bab"]).str.rindex("b"))
     with pytest.raises(ValueError):
         s.str.index("zz")
-    with pytest.raises(ValueError):
-        s.str.get(-1)
+    same(s.str.get(-1), p.str.get(-1))
     with pytest.raises(ValueError):
         s.str.findall("(")
     with pytest.raises(DFTUtilsValueError):

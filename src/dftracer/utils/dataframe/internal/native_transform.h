@@ -23,6 +23,12 @@ dstd::Optional<LazyFrame> native_group_transform(
     const LazyFrame& plan, dstd::Span<const dstd::String> keys,
     GroupwiseOp kind, std::int64_t n, const Schema& typed);
 
+/// `plan` with its last step, a frame op that keeps its input columns and
+/// appends `appended`, declaring those column types, so the plan's schema
+/// knows them before it runs. `plan` itself when the last step is no such op.
+LazyFrame declare_appended_types(const LazyFrame& plan,
+                                 dstd::Span<const DataType> appended);
+
 /// The window plan of the same transform: what the native step must equal.
 dstd::Result<LazyFrame> composed_group_transform(
     const LazyFrame& plan, dstd::Span<const dstd::String> keys,

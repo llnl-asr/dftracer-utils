@@ -445,6 +445,18 @@ class WholeProbe : public Source {
     dstd::SharedPtr<bool> seen_;
 };
 
+// `n` rows of k = i * 7919 % `mod`, a scattered key, and v = i.
+DataFrame scattered_keys(std::int64_t n, std::int64_t mod) {
+    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(n));
+    dstd::Vector<std::int64_t> v(static_cast<std::size_t>(n));
+    for (std::int64_t i = 0; i < n; ++i) {
+        k[static_cast<std::size_t>(i)] = (i * 7919) % mod;
+        v[static_cast<std::size_t>(i)] = i;
+    }
+    return test_types::frame({"k", "v"}, Series::flat_i64(k.data(), n),
+                             Series::flat_i64(v.data(), n));
+}
+
 }  // namespace
 
 TEST_SUITE("lazyframe") {
@@ -1188,14 +1200,7 @@ TEST_SUITE("lazyframe") {
         // reads at once, so the runs are merged in groups first. Equal keys
         // must keep their input order.
         const std::int64_t n = 30000;
-        dstd::Vector<std::int64_t> k(n), v(n);
-        for (std::int64_t i = 0; i < n; ++i) {
-            k[static_cast<std::size_t>(i)] = (i * 7919) % 97;
-            v[static_cast<std::size_t>(i)] = i;
-        }
-        DataFrame df =
-            test_types::frame({"k", "v"}, Series::flat_i64(k.data(), n),
-                              Series::flat_i64(v.data(), n));
+        DataFrame df = scattered_keys(n, 97);
         DataFrame lz =
             run(df.lazy().memory_budget(4096).sort_by("k").collect(512));
         REQUIRE(lz.num_rows() == n);
@@ -1967,11 +1972,17 @@ TEST_SUITE("lazyframe") {
                             c.op, c.n, RankMethod::Average, true));
                     REQUIRE(fast.explain().find("group_transform") !=
                             dstd::String::npos);
-                    const DataFrame want =
-                        run(dftu_utils_test::ok(composed_group_transform(
-                                                    df.lazy(), keys, c.op, c.n,
-                                                    RankMethod::Average, true))
-                                .collect(64));
+                    const LazyFrame composed = dftu_utils_test::ok(
+                        composed_group_transform(df.lazy(), keys, c.op, c.n,
+                                                 RankMethod::Average, true));
+                    const DataFrame want = run(composed.collect(64));
+                    // The composed plan declares the types it gives, so a
+                    // frame that takes it keeps a typed schema.
+                    const Schema declared = composed.output_schema();
+                    REQUIRE(declared.fields.size() == want.columns.size());
+                    for (std::size_t i = 0; i < want.columns.size(); ++i)
+                        CHECK(declared.fields[i].type.id ==
+                              want.columns[i].materialize().type());
                     for (const std::uint64_t budget :
                          {std::uint64_t{0}, std::uint64_t{4096}}) {
                         const DataFrame got =
@@ -2050,16 +2061,249 @@ TEST_SUITE("lazyframe") {
         expect_frames_equal(results[1], results[2]);
     }
 
+    TEST_CASE("group running ops keep an infinity and a temporal type") {
+        using dftracer::utils::dataframe::composed_group_transform;
+        using dftracer::utils::dataframe::RankMethod;
+        const std::int64_t n = 5;
+        const double inf = std::numeric_limits<double>::infinity();
+        const dstd::Vector<std::int64_t> k = {1, 1, 1, 2, 2};
+        const dstd::Vector<double> f = {1.0, inf, 0.0, -inf, 2.0};
+        const dstd::Vector<std::int64_t> t = {10, 30, 0, 5, 8};
+        const std::uint8_t no_third = 0x1B;
+        const dstd::Vector<dstd::String> keys = {"k"};
+        auto collect_both = [&](const DataFrame& df, GroupwiseOp op) {
+            const LazyFrame plan =
+                dftu_utils_test::ok(df.lazy().group_by(keys).transform(
+                    op, 0, RankMethod::Average, true));
+            const DataFrame typed = run(plan.collect(64));
+            const Schema declared = plan.output_schema();
+            REQUIRE(declared.fields.size() == typed.columns.size());
+            for (std::size_t i = 0; i < typed.columns.size(); ++i) {
+                const Series c = typed.columns[i].materialize();
+                CHECK(declared.fields[i].type.id == c.type());
+                CHECK(declared.fields[i].type.time_unit() ==
+                      c.handle()->time_unit());
+            }
+            dstd::Vector<DataFrame> out;
+            out.push_back(
+                run(dftu_utils_test::ok(df.lazy().group_by(keys).transform(
+                                            op, 0, RankMethod::Average, true))
+                        .collect(64)));
+            out.push_back(
+                run(dftu_utils_test::ok(
+                        composed_group_transform(df.lazy(), keys, op, 0,
+                                                 RankMethod::Average, true))
+                        .collect(64)));
+            return out;
+        };
+
+        // An infinity stays infinite and a null row stays null.
+        DataFrame num =
+            test_types::frame({"k", "f"}, Series::flat_i64(k.data(), n),
+                              Series::flat_f64(f.data(), n, &no_third));
+        struct Want {
+            GroupwiseOp op;
+            dstd::Vector<double> v;
+        };
+        const dstd::Vector<Want> wants = {
+            {GroupwiseOp::CumSum, {1.0, inf, 0.0, -inf, -inf}},
+            {GroupwiseOp::CumProd, {1.0, inf, 0.0, -inf, -inf}},
+            {GroupwiseOp::CumMax, {1.0, inf, 0.0, -inf, 2.0}},
+            {GroupwiseOp::CumMin, {1.0, 1.0, 0.0, -inf, -inf}},
+            {GroupwiseOp::Rank, {1.0, 2.0, 0.0, 1.0, 2.0}}};
+        for (const Want& w : wants) {
+            for (const DataFrame& got : collect_both(num, w.op)) {
+                INFO("op=" << static_cast<int>(w.op));
+                const Series c = got.columns[0].materialize();
+                REQUIRE(c.type() == TypeId::Float64);
+                for (std::int64_t i = 0; i < n; ++i) {
+                    INFO("row=" << i);
+                    REQUIRE(c.is_null(i) == (i == 2));
+                    if (i != 2)
+                        CHECK(c.data<double>()[i] ==
+                              w.v[static_cast<std::size_t>(i)]);
+                }
+            }
+        }
+
+        // A Duration sums as a Duration of its unit; a Timestamp differs by
+        // one and ranks by its ticks.
+        auto temporal = [&](TypeId type) {
+            Series s = Series::flat(TypeId::Int64, t.data(), n, &no_third);
+            s.handle()->type = type;
+            s.handle()->set_time_unit(TimeUnit::Nano);
+            return test_types::frame({"k", "t"}, Series::flat_i64(k.data(), n),
+                                     std::move(s));
+        };
+        struct TemporalWant {
+            TypeId in;
+            GroupwiseOp op;
+            TypeId out;
+            dstd::Vector<std::int64_t> v;
+            dstd::Vector<bool> null;
+        };
+        const dstd::Vector<TemporalWant> temporal_wants = {
+            {TypeId::Duration,
+             GroupwiseOp::CumSum,
+             TypeId::Duration,
+             {10, 40, 0, 5, 13},
+             {false, false, true, false, false}},
+            {TypeId::Timestamp,
+             GroupwiseOp::Diff,
+             TypeId::Duration,
+             {0, 20, 0, 0, 3},
+             {true, false, true, true, false}},
+            {TypeId::Duration,
+             GroupwiseOp::Diff,
+             TypeId::Duration,
+             {0, 20, 0, 0, 3},
+             {true, false, true, true, false}},
+            {TypeId::Timestamp,
+             GroupwiseOp::CumMax,
+             TypeId::Timestamp,
+             {10, 30, 0, 5, 8},
+             {false, false, true, false, false}}};
+        for (const TemporalWant& w : temporal_wants) {
+            for (const DataFrame& got : collect_both(temporal(w.in), w.op)) {
+                INFO("in=" << static_cast<int>(w.in)
+                           << " op=" << static_cast<int>(w.op));
+                const Series c = got.columns[0].materialize();
+                REQUIRE(c.type() == w.out);
+                CHECK(c.handle()->time_unit() == TimeUnit::Nano);
+                for (std::int64_t i = 0; i < n; ++i) {
+                    const auto z = static_cast<std::size_t>(i);
+                    INFO("row=" << i);
+                    REQUIRE(c.is_null(i) == w.null[z]);
+                    if (!w.null[z]) CHECK(c.data<std::int64_t>()[i] == w.v[z]);
+                }
+            }
+        }
+        for (const DataFrame& got :
+             collect_both(temporal(TypeId::Timestamp), GroupwiseOp::Rank)) {
+            const Series c = got.columns[0].materialize();
+            REQUIRE(c.type() == TypeId::Float64);
+            CHECK(c.data<double>()[1] == 2.0);
+            CHECK(c.data<double>()[4] == 2.0);
+        }
+
+        // A NaN in the middle of a group is skipped by the running ops.
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const dstd::Vector<double> mid = {1.0, nan, 2.0, 4.0, nan};
+        DataFrame skip =
+            test_types::frame({"k", "f"}, Series::flat_i64(k.data(), n),
+                              Series::flat_f64(mid.data(), n));
+        const dstd::Vector<Want> skips = {
+            {GroupwiseOp::CumSum, {1.0, nan, 3.0, 4.0, nan}},
+            {GroupwiseOp::CumProd, {1.0, nan, 2.0, 4.0, nan}},
+            {GroupwiseOp::CumMax, {1.0, nan, 2.0, 4.0, nan}},
+            {GroupwiseOp::CumMin, {1.0, nan, 1.0, 4.0, nan}}};
+        for (const Want& w : skips) {
+            for (const DataFrame& got : collect_both(skip, w.op)) {
+                INFO("op=" << static_cast<int>(w.op));
+                const Series c = got.columns[0].materialize();
+                for (std::int64_t i = 0; i < n; ++i) {
+                    INFO("row=" << i);
+                    const double want = w.v[static_cast<std::size_t>(i)];
+                    REQUIRE_FALSE(c.is_null(i));
+                    if (std::isnan(want))
+                        CHECK(std::isnan(c.data<double>()[i]));
+                    else
+                        CHECK(c.data<double>()[i] == want);
+                }
+            }
+        }
+
+        // pandas refuses these, so the transform fails and drops no column.
+        for (const GroupwiseOp op : {GroupwiseOp::CumSum, GroupwiseOp::CumProd,
+                                     GroupwiseOp::PctChange})
+            CHECK_FALSE(temporal(TypeId::Timestamp)
+                            .lazy()
+                            .group_by(keys)
+                            .transform(op, 0, RankMethod::Average, true));
+        CHECK_FALSE(
+            temporal(TypeId::Duration)
+                .lazy()
+                .group_by(keys)
+                .transform(GroupwiseOp::CumProd, 0, RankMethod::Average, true));
+        // A date has no difference here, so its diff fails too.
+        const dstd::Vector<std::int32_t> days = {1, 3, 0, 5, 8};
+        DataFrame dates =
+            test_types::frame({"k", "d"}, Series::flat_i64(k.data(), n),
+                              Series::flat(TypeId::Date32, days.data(), n));
+        CHECK_FALSE(dates.lazy().group_by(keys).transform(
+            GroupwiseOp::Diff, 0, RankMethod::Average, true));
+    }
+
+    TEST_CASE("group rank takes a Uint64 and running ops take a Bool") {
+        using dftracer::utils::dataframe::composed_group_transform;
+        using dftracer::utils::dataframe::RankMethod;
+        const std::int64_t n = 5;
+        const dstd::Vector<std::int64_t> k = {1, 1, 1, 2, 2};
+        const dstd::Vector<dstd::String> keys = {"k"};
+        auto both = [&](const DataFrame& df, GroupwiseOp op, bool asc) {
+            dstd::Vector<DataFrame> out;
+            out.push_back(
+                run(dftu_utils_test::ok(df.lazy().group_by(keys).transform(
+                                            op, 0, RankMethod::Min, asc))
+                        .collect(64)));
+            out.push_back(run(dftu_utils_test::ok(composed_group_transform(
+                                                      df.lazy(), keys, op, 0,
+                                                      RankMethod::Min, asc))
+                                  .collect(64)));
+            return out;
+        };
+
+        // -1 as Uint64 is its largest value, past the Int64 range.
+        const dstd::Vector<std::int64_t> u = {-1, 0, 7, 3, 3};
+        const DataFrame big = test_types::frame(
+            {"k", "u"}, Series::flat_i64(k.data(), n),
+            Series::flat_i64(u.data(), n).cast(TypeId::Uint64));
+        const double up[] = {3.0, 1.0, 2.0, 1.0, 1.0};
+        const double down[] = {1.0, 3.0, 2.0, 1.0, 1.0};
+        for (const bool asc : {true, false}) {
+            for (const DataFrame& got : both(big, GroupwiseOp::Rank, asc)) {
+                INFO("ascending=" << asc);
+                const Series c = got.columns[0].materialize();
+                REQUIRE(c.type() == TypeId::Float64);
+                for (std::int64_t i = 0; i < n; ++i)
+                    CHECK(c.data<double>()[i] == (asc ? up : down)[i]);
+            }
+        }
+
+        // A Bool sums and multiplies as Int64 and keeps its type under max.
+        const dstd::Vector<std::int64_t> b = {1, 0, 1, 1, 0};
+        const DataFrame flags =
+            test_types::frame({"k", "b"}, Series::flat_i64(k.data(), n),
+                              Series::flat_i64(b.data(), n).cast(TypeId::Bool));
+        struct Want {
+            GroupwiseOp op;
+            TypeId type;
+            dstd::Vector<std::int64_t> v;
+        };
+        const dstd::Vector<Want> wants = {
+            {GroupwiseOp::CumSum, TypeId::Int64, {1, 1, 2, 1, 1}},
+            {GroupwiseOp::CumProd, TypeId::Int64, {1, 0, 0, 1, 0}},
+            {GroupwiseOp::CumMax, TypeId::Bool, {1, 1, 1, 1, 1}},
+            {GroupwiseOp::CumMin, TypeId::Bool, {1, 0, 0, 1, 0}}};
+        for (const Want& w : wants) {
+            for (const DataFrame& got : both(flags, w.op, true)) {
+                INFO("op=" << static_cast<int>(w.op));
+                const Series c =
+                    got.columns[0].materialize().cast(TypeId::Int64);
+                REQUIRE(got.columns[0].materialize().type() == w.type);
+                for (std::int64_t i = 0; i < n; ++i)
+                    CHECK(c.data<std::int64_t>()[i] ==
+                          w.v[static_cast<std::size_t>(i)]);
+            }
+        }
+        for (const GroupwiseOp op : {GroupwiseOp::Diff, GroupwiseOp::PctChange})
+            CHECK_FALSE(flags.lazy().group_by(keys).transform(
+                op, 0, RankMethod::Min, true));
+    }
+
     TEST_CASE("head_by with many hash leaves equals the in-memory result") {
         const std::int64_t n = 60000;
-        dstd::Vector<std::int64_t> k(n), v(n);
-        for (std::int64_t i = 0; i < n; ++i) {
-            k[static_cast<std::size_t>(i)] = (i * 7919) % 15000;
-            v[static_cast<std::size_t>(i)] = i;
-        }
-        DataFrame df =
-            test_types::frame({"k", "v"}, Series::flat_i64(k.data(), n),
-                              Series::flat_i64(v.data(), n));
+        DataFrame df = scattered_keys(n, 15000);
         const DataFrame want =
             run(df.lazy()
                     .head_by(dstd::Vector<dstd::String>{"k"}, 2)
@@ -2334,22 +2578,21 @@ TEST_SUITE("lazyframe") {
                                        true))
                         .collect(64));
             };
-            const DataFrame mx = cumulative(GroupwiseOp::CumMax);
-            const dstd::Vector<double> vmax = column(mx, "v");
-            CHECK(vmax[0] == 1.0);
-            CHECK(std::isnan(vmax[1]));
-            CHECK(std::isnan(vmax[2]));
-            CHECK(vmax[3] == 2.0);
-            CHECK(vmax[4] == 7.0);
-            CHECK(vmax[5] == 3.0);
-            CHECK(vmax[6] == 4.0);
-            const DataFrame mn = cumulative(GroupwiseOp::CumMin);
-            const dstd::Vector<double> wmin = column(mn, "w");
-            CHECK(wmin[0] == 5.0);
-            CHECK(std::isnan(wmin[1]));
-            CHECK(wmin[2] == 1.0);
-            CHECK(wmin[3] == 2.0);
-            CHECK(wmin[4] == 2.0);
+            // A NaN row stays NaN and is skipped, as pandas skips it.
+            const auto same = [](dstd::Span<const double> got,
+                                 std::initializer_list<double> want) {
+                REQUIRE(got.size() >= want.size());
+                std::size_t i = 0;
+                for (const double w : want) {
+                    INFO("row=" << i);
+                    CHECK((std::isnan(w) ? std::isnan(got[i]) : got[i] == w));
+                    ++i;
+                }
+            };
+            same(column(cumulative(GroupwiseOp::CumMax), "v"),
+                 {1.0, nan, 5.0, 2.0, 7.0, 3.0, 4.0});
+            same(column(cumulative(GroupwiseOp::CumMin), "w"),
+                 {5.0, nan, 1.0, 2.0, 2.0});
         }
     }
 

@@ -60,6 +60,55 @@ dftu_window_spec spec(dftu_window_func func,
     return s;
 }
 
+// The type the window kernel gives `s` over the plan's columns, or Unknown
+// for a function or a column type it does not cover here.
+DataType spec_type(const Schema& in, const dftu_window_spec& s) {
+    switch (s.func) {
+        case DFTU_WINDOW_ROW_NUMBER:
+        case DFTU_WINDOW_RANK:
+        case DFTU_WINDOW_DENSE_RANK:
+        case DFTU_WINDOW_FRAME_COUNT:
+            return scalar(TypeId::Int64);
+        default:
+            break;
+    }
+    const Field* f = nullptr;
+    for (const Field& c : in.fields)
+        if (s.value && c.name == s.value) f = &c;
+    if (!f) return scalar(TypeId::Unknown);
+    const TypeId t = f->type.id;
+    const bool flt = t == TypeId::Float32 || t == TypeId::Float64;
+    const bool uns = t == TypeId::Uint8 || t == TypeId::Uint16 ||
+                     t == TypeId::Uint32 || t == TypeId::Uint64;
+    const bool num = flt || uns || t == TypeId::Int8 || t == TypeId::Int16 ||
+                     t == TypeId::Int32 || t == TypeId::Int64;
+    switch (s.func) {
+        case DFTU_WINDOW_RUNNING_MIN:
+        case DFTU_WINDOW_RUNNING_MAX:
+        case DFTU_WINDOW_LAG:
+        case DFTU_WINDOW_LEAD:
+        case DFTU_WINDOW_FILL_FORWARD:
+            return f->type;
+        case DFTU_WINDOW_RUNNING_SUM:
+            if (t == TypeId::Duration) return f->type;
+            if (!num) break;
+            return scalar(flt   ? TypeId::Float64
+                          : uns ? TypeId::Uint64
+                                : TypeId::Int64);
+        case DFTU_WINDOW_RUNNING_PROD:
+            if (!num) break;
+            return scalar(flt                   ? TypeId::Float64
+                          : t == TypeId::Uint64 ? TypeId::Uint64
+                                                : TypeId::Int64);
+        case DFTU_WINDOW_DELTA:
+            if (!num) break;
+            return scalar(flt ? TypeId::Float64 : TypeId::Int64);
+        default:
+            break;
+    }
+    return scalar(TypeId::Unknown);
+}
+
 LazyFrame window(const LazyFrame& plan, dstd::Span<const dstd::String> part,
                  dstd::Span<const dstd::String> order,
                  dstd::Span<const dftu_window_spec> specs) {
@@ -71,7 +120,16 @@ LazyFrame window(const LazyFrame& plan, dstd::Span<const dstd::String> part,
     a.strlist(1, pc).strlist(2, oc).winlist(3, specs);
     dstd::Vector<dstd::String> names = plan.schema();
     for (const dftu_window_spec& s : specs) names.emplace_back(s.out);
-    return plan.frame_op("dftu.frame.window", a, {}, std::move(names));
+    LazyFrame out = plan.frame_op("dftu.frame.window", a, {}, std::move(names));
+    // Declared only when every appended column has a known type, so the
+    // schema never claims a type the kernel might not give.
+    const Schema in = plan.output_schema();
+    dstd::Vector<DataType> types;
+    for (const dftu_window_spec& s : specs) {
+        types.push_back(spec_type(in, s));
+        if (types.back().id == TypeId::Unknown) return out;
+    }
+    return declare_appended_types(out, types);
 }
 
 // A single-spec list for window(); the spec's value column is unset.
@@ -99,30 +157,148 @@ dstd::String tmp(dstd::StringView stem, std::size_t i) {
     return dstd::fmt<"__dftu_{}_{}__">(stem, i);
 }
 
-bool is_temporal_column(const LazyFrame& p, dstd::StringView c) {
+TypeId column_type(const LazyFrame& p, dstd::StringView c) {
     for (const Field& f : p.output_schema().fields)
-        if (f.name == c) return is_temporal_type(f.type.id);
-    return false;
+        if (f.name == c) return f.type.id;
+    return TypeId::Unknown;
 }
 
-// `c - c`: zero (NaN for an infinite or NaN float) where `c` is present and
-// null where it is not, as `to` when `c` is temporal (its difference is a
-// Duration, which a number column cannot take).
-Expr zero_or_null(const LazyFrame& p, dstd::StringView c, TypeId to) {
-    const Expr zero = ref(p, c) - ref(p, c);
-    return is_temporal_column(p, c) ? expr_cast(to, zero) : zero;
+bool is_temporal_column(const LazyFrame& p, dstd::StringView c) {
+    return is_temporal_type(column_type(p, c));
 }
 
-// The running extremes keep the column's type, so `out + (c - c)` adds a
-// Duration to a Duration or a Timestamp.
-Expr keep_null(const LazyFrame& p, dstd::StringView c, dstd::StringView out) {
-    return ref(p, out) + (ref(p, c) - ref(p, c));
+bool is_unsigned_type(TypeId t) {
+    return t == TypeId::Uint8 || t == TypeId::Uint16 || t == TypeId::Uint32 ||
+           t == TypeId::Uint64;
 }
 
-// The running sum and product of a temporal column are Int64 ticks.
-Expr keep_null_ticks(const LazyFrame& p, dstd::StringView c,
-                     dstd::StringView out) {
-    return ref(p, out) + zero_or_null(p, c, TypeId::Int64);
+// `c` in the reverse order. `-1 - c` never overflows, where `-c` does at the
+// most negative value. An unsigned column goes through Int64 bits and back,
+// so a Uint64 above the Int64 range keeps its place. A float negates, since
+// `-1 - c` rounds small values together.
+Expr reversed(const LazyFrame& p, dstd::StringView c) {
+    const TypeId t = column_type(p, c);
+    if (t == TypeId::Float32 || t == TypeId::Float64)
+        return ref(p, c) * lit(-1.0);
+    if (is_unsigned_type(t))
+        return expr_cast(
+            TypeId::Uint64,
+            lit(std::int64_t{-1}) - expr_cast(TypeId::Int64, ref(p, c)));
+    return lit(std::int64_t{-1}) - ref(p, c);
+}
+
+// `out`, or null or NaN where `c` is: the running ops carry their value through
+// such a row. A float takes `c` as the op's output type (null or NaN even when
+// no value came before); another type takes `out + (c - c)`, of out's type. A
+// temporal column (a date has no difference) takes its own null.
+Expr keep_null(const LazyFrame& p, dstd::StringView c, dstd::StringView out,
+               dftu_window_func func) {
+    const TypeId t = column_type(p, c);
+    if (is_temporal_type(t))
+        return expr_select(expr_is_null(ref(p, c)), ref(p, c), ref(p, out));
+    if (t == TypeId::Float32 || t == TypeId::Float64) {
+        const bool widens =
+            func == DFTU_WINDOW_RUNNING_SUM || func == DFTU_WINDOW_RUNNING_PROD;
+        return expr_select(expr_is_na(ref(p, c)),
+                           expr_cast(widens ? TypeId::Float64 : t, ref(p, c)),
+                           ref(p, out));
+    }
+    return expr_select(expr_is_na(ref(p, c)),
+                       ref(p, out) + (ref(p, c) - ref(p, c)), ref(p, out));
+}
+
+// The columns `agg` broadcasts to and the non-key temporal and Bool columns
+// `takes` accepts, in schema order.
+template <class Takes>
+dstd::Result<dstd::Vector<dstd::String>> value_columns_with(
+    const LazyFrame& plan, dstd::Span<const dstd::String> keys, Agg agg,
+    Takes takes) {
+    auto specs = plan.reduce_specs(agg, keys);
+    if (!specs) return specs.error();
+    dstd::Vector<dstd::String> out;
+    for (const Field& f : plan.output_schema().fields) {
+        const bool key =
+            std::find(keys.begin(), keys.end(), f.name) != keys.end();
+        const bool broadcast =
+            std::any_of(specs->begin(), specs->end(),
+                        [&](const GroupAgg& g) { return g.column == f.name; });
+        const bool other =
+            is_temporal_type(f.type.id) || f.type.id == TypeId::Bool;
+        if (broadcast || (!key && other && takes(f.type.id)))
+            out.push_back(f.name);
+    }
+    if (out.empty())
+        return invalid_argument<"group_by transform: no eligible columns">();
+    return out;
+}
+
+bool diff_takes(TypeId t) {
+    return t == TypeId::Timestamp || t == TypeId::Duration;
+}
+
+bool is_value_bool(const Field& f, dstd::Span<const dstd::String> keys) {
+    return f.type.id == TypeId::Bool &&
+           std::find(keys.begin(), keys.end(), f.name) == keys.end();
+}
+
+// Each non-key Bool column as Int64, so a running sum or product counts its
+// trues as pandas does.
+LazyFrame bools_as_ints(const LazyFrame& plan,
+                        dstd::Span<const dstd::String> keys) {
+    LazyFrame out = plan;
+    for (const Field& f : plan.output_schema().fields)
+        if (is_value_bool(f, keys))
+            out = out.with_column(f.name,
+                                  expr_cast(TypeId::Int64, ref(out, f.name)));
+    return out;
+}
+
+// A running max or min of a Bool column is a Bool again.
+dstd::Result<LazyFrame> ints_as_bools(dstd::Result<LazyFrame> done,
+                                      const LazyFrame& plan,
+                                      dstd::Span<const dstd::String> keys) {
+    if (!done) return done;
+    LazyFrame out = std::move(*done);
+    for (const Field& f : plan.output_schema().fields)
+        if (is_value_bool(f, keys))
+            out = out.with_column(f.name,
+                                  expr_cast(TypeId::Bool, ref(out, f.name)));
+    return out;
+}
+
+// pandas refuses a diff and a percent change of a nullable boolean column.
+dstd::Result<void> refuse_bool(const LazyFrame& plan,
+                               dstd::Span<const dstd::String> keys,
+                               dstd::StringView what) {
+    for (const Field& f : plan.output_schema().fields)
+        if (is_value_bool(f, keys))
+            return invalid_argument<
+                "group_by {}: column {} of type {} is not taken">(
+                what, f.name, type_name(f.type.id));
+    return {};
+}
+
+// pandas refuses a running sum and a percent change of a timestamp, date or
+// time column and a running product of any temporal column, and a diff of a
+// date or time column is not taken, where the broadcast would drop the column
+// without a word.
+dstd::Result<void> refuse_temporal(const LazyFrame& plan,
+                                   dstd::Span<const dstd::String> keys,
+                                   GroupwiseOp kind, dstd::StringView what) {
+    for (const Field& f : plan.output_schema().fields) {
+        if (!is_temporal_type(f.type.id) ||
+            std::find(keys.begin(), keys.end(), f.name) != keys.end())
+            continue;
+        const bool taken =
+            kind == GroupwiseOp::Diff
+                ? diff_takes(f.type.id)
+                : kind != GroupwiseOp::CumProd && f.type.id == TypeId::Duration;
+        if (!taken)
+            return invalid_argument<
+                "group_by {}: column {} of type {} is not taken">(
+                what, f.name, type_name(f.type.id));
+    }
+    return {};
 }
 
 // One window column per value column, then the rows back in input order and
@@ -158,20 +334,73 @@ dstd::Result<LazyFrame> per_value_column(const LazyFrame& plan,
     return per_column(plan, keys, *columns, make_spec, post);
 }
 
+// A running op over the value columns `agg` broadcasts to. The window skips a
+// null, and a float column's NaN is skipped too, as pandas skips it: the
+// window reads a copy with each NaN as null, and keep_null puts it back.
+dstd::Result<LazyFrame> running(const LazyFrame& plan,
+                                dstd::Span<const dstd::String> keys, Agg agg,
+                                dftu_window_func func) {
+    const dstd::Result<dstd::Vector<dstd::String>> columns =
+        value_columns(plan, keys, agg);
+    if (!columns) return columns.error();
+    LazyFrame fed = plan;
+    dstd::Vector<dstd::String> feed;
+    for (std::size_t i = 0; i < columns->size(); ++i) {
+        const dstd::String& c = (*columns)[i];
+        const TypeId t = column_type(plan, c);
+        if (t != TypeId::Float32 && t != TypeId::Float64) {
+            feed.push_back(c);
+            continue;
+        }
+        feed.push_back(tmp("nn", i));
+        fed = fed.with_column(
+            feed.back(), expr_select(expr_is_na(ref(fed, c)), expr_lit_null(t),
+                                     ref(fed, c)));
+    }
+    return per_column(
+        fed, keys, *columns,
+        [&](dstd::CStringView c, dstd::CStringView o) {
+            const auto at = std::find(columns->begin(), columns->end(),
+                                      dstd::StringView(c));
+            return spec(
+                func,
+                dstd::CStringView(
+                    feed[static_cast<std::size_t>(at - columns->begin())]),
+                o);
+        },
+        [func](const LazyFrame& p, dstd::StringView c, dstd::StringView o) {
+            return keep_null(p, c, o, func);
+        });
+}
+
 dstd::Result<LazyFrame> ranked(const LazyFrame& plan,
                                dstd::Span<const dstd::String> keys,
                                RankMethod method, bool ascending) {
     const dstd::Result<dstd::Vector<dstd::String>> found =
-        value_columns(plan, keys, Agg::Sum);
+        value_columns_with(plan, keys, Agg::Sum, [](TypeId) { return true; });
     if (!found) return found.error();
     const dstd::Vector<dstd::String>& columns = *found;
     LazyFrame out = plan.with_row_index(ROW);
     for (std::size_t i = 0; i < columns.size(); ++i) {
         const dstd::String& c = columns[i];
         dstd::String key = c;
+        // A temporal column ranks by its ticks and a Bool by 0 and 1. A float
+        // column ranks a copy with each NaN as null, so the group's count of
+        // present values leaves a NaN out, as pandas does.
+        const TypeId t = column_type(out, c);
+        if (is_temporal_type(t) || t == TypeId::Bool) {
+            key = tmp("ticks", i);
+            out = out.with_column(key, expr_cast(TypeId::Int64, ref(out, c)));
+        } else if (t == TypeId::Float32 || t == TypeId::Float64) {
+            key = tmp("nn", i);
+            out = out.with_column(
+                key, expr_select(expr_is_na(ref(out, c)), expr_lit_null(t),
+                                 ref(out, c)));
+        }
         if (!ascending) {
-            key = tmp("neg", i);
-            out = out.with_column(key, ref(out, c) * lit(std::int64_t{-1}));
+            const dstd::String neg = tmp("neg", i);
+            out = out.with_column(neg, reversed(out, key));
+            key = neg;
         }
         const dstd::String rk = tmp("rk", i);
         Expr value = expr_col(0);
@@ -203,11 +432,10 @@ dstd::Result<LazyFrame> ranked(const LazyFrame& plan,
                 const dstd::String rev = tmp("rev", i);
                 const dstd::String cnt = tmp("n", i);
                 const dstd::String rk2 = tmp("rk2", i);
-                out =
-                    out.with_column(rev, ref(out, key) * lit(std::int64_t{-1}));
+                out = out.with_column(rev, reversed(out, key));
                 const dftu_window_spec rank_specs[] = {
                     spec(DFTU_WINDOW_RANK, dstd::nullopt, rk),
-                    spec(DFTU_WINDOW_FRAME_COUNT, c, cnt)};
+                    spec(DFTU_WINDOW_FRAME_COUNT, key, cnt)};
                 out = window(out, keys, dstd::Span<const dstd::String>(&key, 1),
                              rank_specs);
                 out = window(out, keys, dstd::Span<const dstd::String>(&rev, 1),
@@ -220,9 +448,13 @@ dstd::Result<LazyFrame> ranked(const LazyFrame& plan,
                 break;
             }
         }
+        // A null value has a null rank and a NaN one a NaN rank.
+        const Expr missing = is_temporal_column(out, c)
+                                 ? expr_lit_null(TypeId::Float64)
+                                 : expr_cast(TypeId::Float64, ref(out, c));
         out = out.with_column(tmp("res", i),
-                              expr_cast(TypeId::Float64, value) +
-                                  zero_or_null(out, c, TypeId::Float64));
+                              expr_select(expr_is_na(ref(out, c)), missing,
+                                          expr_cast(TypeId::Float64, value)));
     }
     out = out.sort_by(ROW);
     for (std::size_t i = 0; i < columns.size(); ++i)
@@ -319,33 +551,23 @@ dstd::Result<LazyFrame> composed_transform(const LazyFrame& plan,
                                            RankMethod method, bool ascending) {
     switch (kind) {
         case GroupwiseOp::CumSum:
-            return per_value_column(
-                plan, keys, Agg::Sum,
-                [](dstd::CStringView c, dstd::CStringView o) {
-                    return spec(DFTU_WINDOW_RUNNING_SUM, c, o);
-                },
-                keep_null_ticks);
+            if (auto ok = refuse_temporal(plan, keys, kind, "cumsum"); !ok)
+                return ok.error();
+            return running(bools_as_ints(plan, keys), keys, Agg::Sum,
+                           DFTU_WINDOW_RUNNING_SUM);
         case GroupwiseOp::CumProd:
-            return per_value_column(
-                plan, keys, Agg::Sum,
-                [](dstd::CStringView c, dstd::CStringView o) {
-                    return spec(DFTU_WINDOW_RUNNING_PROD, c, o);
-                },
-                keep_null_ticks);
+            if (auto ok = refuse_temporal(plan, keys, kind, "cumprod"); !ok)
+                return ok.error();
+            return running(bools_as_ints(plan, keys), keys, Agg::Sum,
+                           DFTU_WINDOW_RUNNING_PROD);
         case GroupwiseOp::CumMax:
-            return per_value_column(
-                plan, keys, Agg::Max,
-                [](dstd::CStringView c, dstd::CStringView o) {
-                    return spec(DFTU_WINDOW_RUNNING_MAX, c, o);
-                },
-                keep_null);
+            return ints_as_bools(running(bools_as_ints(plan, keys), keys,
+                                         Agg::Max, DFTU_WINDOW_RUNNING_MAX),
+                                 plan, keys);
         case GroupwiseOp::CumMin:
-            return per_value_column(
-                plan, keys, Agg::Min,
-                [](dstd::CStringView c, dstd::CStringView o) {
-                    return spec(DFTU_WINDOW_RUNNING_MIN, c, o);
-                },
-                keep_null);
+            return ints_as_bools(running(bools_as_ints(plan, keys), keys,
+                                         Agg::Min, DFTU_WINDOW_RUNNING_MIN),
+                                 plan, keys);
         case GroupwiseOp::CumCount: {
             const dstd::String row = ROW;
             return counter(plan, keys, dstd::Span<const dstd::String>(&row, 1),
@@ -364,16 +586,33 @@ dstd::Result<LazyFrame> composed_transform(const LazyFrame& plan,
                     return ref(p, o);
                 });
         }
-        case GroupwiseOp::Diff:
-            return per_value_column(
-                plan, keys, Agg::Sum,
-                [](dstd::CStringView c, dstd::CStringView o) {
-                    return spec(DFTU_WINDOW_DELTA, c, o);
+        case GroupwiseOp::Diff: {
+            if (auto ok = refuse_temporal(plan, keys, kind, "diff"); !ok)
+                return ok.error();
+            if (auto ok = refuse_bool(plan, keys, "diff"); !ok)
+                return ok.error();
+            // A Timestamp or a Duration differs by a Duration of its unit,
+            // which `c - lag(c)` keeps; DELTA gives a number.
+            const dstd::Result<dstd::Vector<dstd::String>> columns =
+                value_columns_with(plan, keys, Agg::Sum, diff_takes);
+            if (!columns) return columns.error();
+            return per_column(
+                plan, keys, *columns,
+                [&plan](dstd::CStringView c, dstd::CStringView o) {
+                    return is_temporal_column(plan, c)
+                               ? spec(DFTU_WINDOW_LAG, c, o, 1)
+                               : spec(DFTU_WINDOW_DELTA, c, o);
                 },
-                [](const LazyFrame& p, dstd::StringView, dstd::StringView o) {
-                    return ref(p, o);
+                [](const LazyFrame& p, dstd::StringView c, dstd::StringView o) {
+                    return is_temporal_column(p, c) ? ref(p, c) - ref(p, o)
+                                                    : ref(p, o);
                 });
+        }
         case GroupwiseOp::PctChange:
+            if (auto ok = refuse_temporal(plan, keys, kind, "pct_change"); !ok)
+                return ok.error();
+            if (auto ok = refuse_bool(plan, keys, "pct_change"); !ok)
+                return ok.error();
             return per_value_column(
                 plan, keys, Agg::Sum,
                 [](dstd::CStringView c, dstd::CStringView o) {

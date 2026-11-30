@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
 #include <dftracer/utils/dataframe/internal/quantile_lerp.h>
@@ -309,7 +310,12 @@ dstd::Result<Series> running(const Layout& lay, const Series& column,
                         s.add(v.get_int(g));
                     }))
                 return overflow_error("RUNNING_SUM", "int64");
-            return out.series(TypeId::Int64);
+            if (column.type() != TypeId::Duration)
+                return out.series(TypeId::Int64);
+            // A Duration sums its ticks and stays a Duration of its unit.
+            Series sum = out.series(TypeId::Duration);
+            sum.handle()->set_time_unit(column.handle()->time_unit());
+            return sum;
         }
         case WindowFunc::RunningProd: {
             if (auto ok = numeric(v, "running aggregate"); !ok)

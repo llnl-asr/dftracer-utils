@@ -2,6 +2,7 @@
 """pandas forms a port from pandas leans on: each one gives what pandas (or
 numpy) gives on the same data."""
 
+import datetime
 import decimal
 import math
 import operator
@@ -11,6 +12,7 @@ import sys
 import textwrap
 from fractions import Fraction
 
+import pyarrow as pa
 import pytest
 
 np = pytest.importorskip("numpy")
@@ -2155,8 +2157,10 @@ def test_a_group_transform_over_a_duration_keeps_working():
         {"k": [1, 1, 2, 1], "d": pd.to_timedelta(["1h", "2h", "3h", None]).as_unit("us")}
     )
     g = DataFrame.from_pandas(p).group_by("k")
-    hour = 3_600_000_000
-    assert g.cumsum()["d"].to_list() == [hour, 3 * hour, 3 * hour, None]
+    summed = g.cumsum()["d"].to_pandas()
+    assert str(summed.dtype) == "timedelta64[us]"
+    assert summed.tolist()[:3] == p.groupby("k")["d"].cumsum().tolist()[:3]
+    assert summed.isna().tolist() == [False, False, False, True]
     assert g.cummax()["d"].to_list() == p.groupby("k")["d"].cummax().tolist()[:3] + [None]
     assert g.rank()["d"].to_list() == [1.0, 2.0, 1.0, None]
 
@@ -2245,3 +2249,216 @@ def test_a_frame_pct_change_takes_a_duration_and_refuses_a_timestamp():
     half = DataFrame({"h": Series([1.0, 2.0, 4.0]).astype("float16")})
     with pytest.raises(TypeError, match="pct_change takes no float16 column"):
         half.pct_change()
+
+
+def _group_frame() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "k": [1, 1, 1, 2, 2],
+            "f": [1.0, np.inf, np.nan, -np.inf, 2.0],
+            "ts": pd.to_datetime(
+                ["2024-01-01", "2024-01-03", None, "2024-01-02", "2024-01-05"]
+            ).as_unit("ns"),
+            "td": pd.to_timedelta([1, 2, None, 3, 4], unit="s").as_unit("ns"),
+        }
+    )
+
+
+@pytest.mark.parametrize("op", ["cumsum", "cumprod", "cummax", "cummin", "rank", "diff"])
+def test_a_group_running_op_keeps_an_infinity_as_pandas(op):
+    p = _group_frame()[["k", "f"]]
+    got = getattr(DataFrame.from_pandas(p).group_by("k"), op)()["f"].to_list()
+    want = getattr(p.groupby("k")["f"], op)().tolist()
+    if op == "cumsum":
+        # pandas' Kahan sum computes inf - inf for [-inf, 2]; numpy's cumsum
+        # and ours keep -inf.
+        assert math.isnan(want[4])
+        want[4] = -math.inf
+    assert _nan_eq(got, want)
+
+
+@pytest.mark.parametrize("op", ["cumsum", "cummax", "cummin", "diff", "rank"])
+@pytest.mark.parametrize("column", ["ts", "td"])
+def test_a_group_op_over_a_time_column_matches_pandas(op, column):
+    p = _group_frame()[["k", column]]
+    grouped = DataFrame.from_pandas(p).group_by("k")
+    want_raises = column == "ts" and op == "cumsum"
+    if want_raises:
+        with pytest.raises(TypeError):
+            getattr(p.groupby("k")[column], op)()
+        with pytest.raises(TypeError, match="cumsum takes no timestamp column"):
+            getattr(grouped, op)()
+        return
+    got = getattr(grouped, op)()[column].to_pandas()
+    want = getattr(p.groupby("k")[column], op)()
+    assert str(got.dtype) == str(want.dtype)
+    assert got.isna().tolist() == want.isna().tolist()
+    assert got.dropna().tolist() == want.dropna().tolist()
+
+
+@pytest.mark.parametrize(
+    ("column", "op"),
+    [("ts", "cumprod"), ("ts", "pct_change"), ("td", "cumprod")],
+)
+def test_a_group_op_pandas_refuses_on_a_time_column_raises_type_error(column, op):
+    p = _group_frame()[["k", "f", column]]
+    with pytest.raises(TypeError):
+        getattr(p.groupby("k"), op)()
+    for grouped in (
+        DataFrame.from_pandas(p).group_by("k"),
+        DataFrame.from_pandas(p).lazy().group_by("k"),
+    ):
+        with pytest.raises(TypeError, match=f"{op} takes no"):
+            getattr(grouped, op)()
+
+
+def test_a_group_cummax_over_a_date_keeps_the_dates():
+    days = [datetime.date(2024, 1, 3), datetime.date(2024, 1, 1), datetime.date(2024, 1, 5)]
+    p = pd.DataFrame({"k": [1, 1, 1], "d": pd.Series(days, dtype="date32[pyarrow]")})
+    grouped = DataFrame.from_pandas(p).group_by("k")
+    assert grouped.cummax()["d"].to_list() == [days[0], days[0], days[2]]
+    assert grouped.cummin()["d"].to_list() == [days[0], days[1], days[1]]
+
+
+def test_a_lazy_group_diff_and_cumsum_keep_the_time_types():
+    p = _group_frame()[["k", "ts", "td"]]
+    lazy = DataFrame.from_pandas(p).lazy().group_by("k")
+    diffed = lazy.diff().collect()
+    assert str(diffed["ts"].to_pandas().dtype) == "timedelta64[ns]"
+    assert (
+        diffed["ts"].to_pandas().dropna().tolist() == p.groupby("k")["ts"].diff().dropna().tolist()
+    )
+    summed = DataFrame.from_pandas(p[["k", "td"]]).lazy().group_by("k").cumsum().collect()
+    assert summed["td"].to_pandas().tolist()[:2] == p.groupby("k")["td"].cumsum().tolist()[:2]
+
+
+@pytest.mark.parametrize("op", ["diff", "cumsum", "cummax", "cummin"])
+def test_a_frame_scan_takes_a_duration_column_as_pandas(op):
+    p = pd.DataFrame({"td": pd.to_timedelta([1, 2, 4], unit="ns"), "x": [1.0, 2.0, 3.0]})
+    got = getattr(DataFrame.from_pandas(p), op)()["td"].to_pandas()
+    # pandas 2 DataFrame.cumsum over a timedelta raises IndexError; the Series
+    # form gives the same column on every version.
+    want = getattr(p["td"], op)()
+    assert str(got.dtype) == str(want.dtype)
+    assert got.isna().tolist() == want.isna().tolist()
+    assert got.dropna().tolist() == want.dropna().tolist()
+
+
+def test_a_scan_pandas_refuses_on_a_time_column_raises_type_error():
+    ts = pd.Series(pd.to_datetime(["2024-01-01", "2024-01-03"]))
+    td = pd.Series(pd.to_timedelta([1, 2], unit="s"))
+    for p, op in ((ts, "cumsum"), (ts, "cumprod"), (td, "cumprod")):
+        with pytest.raises(TypeError):
+            getattr(p, op)()
+        with pytest.raises(TypeError, match=f"{op} takes no"):
+            getattr(Series.from_pandas(p), op)()
+        with pytest.raises(TypeError, match=f"{op} takes no"):
+            getattr(DataFrame.from_pandas(p.to_frame("c")), op)()
+    days = pd.Series([datetime.date(2024, 1, 1)], dtype="date32[pyarrow]")
+    with pytest.raises(TypeError, match="diff takes no date32 column"):
+        DataFrame.from_pandas(days.to_frame("d")).diff()
+
+
+@pytest.mark.parametrize("op", ["cumsum", "cumprod", "cummax", "cummin"])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_a_group_running_op_skips_a_nan_as_pandas(op, dtype):
+    p = pd.DataFrame(
+        {
+            "k": [1, 1, 1, 2, 2, 2],
+            "v": np.array([np.nan, 1.0, 2.0, 4.0, np.nan, 0.5], dtype=dtype),
+        }
+    )
+    want = getattr(p.groupby("k")["v"], op)()
+    frame = DataFrame.from_pandas(p)
+    frames = [frame]
+    if op != "cumprod":
+        # A Duration column sends the frame through the composed window plan;
+        # cumprod refuses it, and the C++ test covers that path.
+        frames.append(DataFrame.from_pandas(p.assign(d=pd.to_timedelta(range(6), unit="s"))))
+    for f in frames:
+        assert _nan_eq(getattr(f.group_by("k"), op)()["v"].to_list(), want.tolist())
+
+
+def test_a_date_diff_raises_type_error_on_every_form():
+    days = pd.Series(
+        [datetime.date(2024, 1, 1), datetime.date(2024, 1, 3)], dtype="date32[pyarrow]"
+    )
+    frame = DataFrame.from_pandas(pd.DataFrame({"k": [1, 1], "d": days}))
+    with pytest.raises(TypeError, match="diff takes no date32 column"):
+        Series.from_pandas(days).diff()
+    for grouped in (frame.group_by("k"), frame.lazy().group_by("k")):
+        with pytest.raises(TypeError, match="diff takes no date32 column"):
+            grouped.diff()
+
+
+def _plain(values) -> list:
+    return [None if pd.isna(x) else x for x in values]
+
+
+@pytest.mark.parametrize("op", ["cumsum", "cumprod", "cummax", "cummin", "rank"])
+def test_a_group_op_over_a_bool_column_matches_pandas(op):
+    p = pd.DataFrame(
+        {
+            "k": [1, 1, 2, 2, 1, 2],
+            "b": pd.array([True, None, True, False, False, True], dtype="boolean"),
+        }
+    )
+    want = getattr(p.groupby("k")["b"], op)()
+    frame = DataFrame.from_pandas(p)
+    eager = getattr(frame.group_by("k"), op)()["b"].to_pandas()
+    lazy = getattr(frame.lazy().group_by("k"), op)().collect()["b"].to_pandas()
+    for got in (eager, lazy):
+        # to_pandas gives a float column as numpy float64, never Float64.
+        assert got.dtype == want.dtype or (op == "rank" and got.dtype == "float64")
+        assert _plain(got) == _plain(want)
+
+
+@pytest.mark.parametrize("op", ["diff", "pct_change"])
+def test_a_group_op_pandas_refuses_on_a_bool_column_raises_type_error(op):
+    p = pd.DataFrame({"k": [1, 1], "f": [1.0, 2.0], "b": pd.array([True, False], dtype="boolean")})
+    with pytest.raises((TypeError, NotImplementedError)):
+        getattr(p.groupby("k"), op)()
+    frame = DataFrame.from_pandas(p)
+    for grouped in (frame.group_by("k"), frame.lazy().group_by("k")):
+        with pytest.raises(TypeError, match=f"{op} takes no bool column"):
+            getattr(grouped, op)()
+
+
+@pytest.mark.parametrize("method", ["average", "min", "max", "dense", "first"])
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize(
+    ("dtype", "values"),
+    [
+        ("uint64", [0, 2**63, 2**64 - 1, 5, 5, 2**63]),
+        ("uint8", [0, 255, 7, 7, 1, 3]),
+        ("int64", [-(2**63), 2**63 - 1, 0, 0, -1, 4]),
+    ],
+)
+def test_a_group_rank_takes_every_integer_as_pandas(dtype, values, method, ascending):
+    p = pd.DataFrame({"k": [1, 1, 1, 2, 2, 2], "v": np.array(values, dtype=dtype)})
+    want = p.groupby("k")["v"].rank(method=method, ascending=ascending)
+    frame = DataFrame.from_pandas(p)
+    for grouped in (frame.group_by("k"), frame.lazy().group_by("k")):
+        got = grouped.rank(method=method, ascending=ascending)
+        got = got.collect() if hasattr(got, "collect") else got
+        assert got["v"].to_list() == want.tolist()
+
+
+@pytest.mark.parametrize("method", ["average", "min", "max", "dense", "first"])
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize("dtype", [pa.float64(), pa.float32()])
+def test_a_group_rank_leaves_a_real_nan_out_of_the_count(method, ascending, dtype):
+    # from_arrow keeps a NaN as a value, where from_pandas makes it null.
+    nan = float("nan")
+    table = pa.table(
+        {
+            "k": [1, 1, 1, 2, 2, 2, 2],
+            "f": pa.array([1.0, nan, 2.0, nan, 3.0, None, 3.0], type=dtype),
+        }
+    )
+    want = table.to_pandas().groupby("k")["f"].rank(method=method, ascending=ascending)
+    frame = DataFrame.from_arrow(table)
+    for grouped in (frame.group_by("k"), frame.lazy().group_by("k")):
+        got = grouped.rank(method=method, ascending=ascending)
+        got = got.collect() if hasattr(got, "collect") else got
+        assert _plain(got["f"].to_list()) == _plain(want.tolist())

@@ -57,8 +57,10 @@ from ._convert import (
     values_like,
 )
 from ._enums import (
+    DIFF_TAKES,
     DT_UNIT_CODES,
     DTYPE_BY_NAME,
+    DURATION_ONLY,
     EPOCH_NS,
     FREQ_NS,
     UNIT_CODES,
@@ -67,6 +69,7 @@ from ._enums import (
     min_int_type,
     numpy_result_type,
     numpy_scalar_type,
+    refuse_scan,
     rule_to_units,
 )
 from ._pandas_series import SeriesPandasMixin, differs
@@ -1420,12 +1423,27 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
     def diff(self, n: int = 1, *, periods: int | None = None) -> Self:
         """Each value minus the one ``n`` rows before it (after it for a
         negative ``n``); the first ``n`` rows are null. ``periods`` is the
-        pandas spelling."""
+        pandas spelling. A Timestamp or Duration column gives a Duration of
+        its unit; a date or time column raises ``TypeError``."""
+        refuse_scan(self.dtype, "diff", DIFF_TAKES)
         if periods is not None:
             n = periods
         if n == 1:
             return super().diff()
         return cast("Self", self - self.shift(n))
+
+    def cum_sum(self) -> Self:
+        """The running sum; a null row stays null. A Duration column sums its
+        ticks and stays a Duration of its unit. A date, time or timestamp
+        column raises ``TypeError``, as pandas raises."""
+        refuse_scan(self.dtype, "cumsum", DURATION_ONLY)
+        return super().cum_sum()
+
+    def cum_prod(self) -> Self:
+        """The running product; a null row stays null. A temporal column
+        raises ``TypeError``, as pandas raises."""
+        refuse_scan(self.dtype, "cumprod")
+        return super().cum_prod()
 
     def sample(self, n: int, seed: int = 0, *, random_state: int | None = None) -> Self:
         """A deterministic ``n``-row sample (``random_state`` is the pandas
@@ -1614,8 +1632,8 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
         idxmax = _ext.Series.arg_max
         argmin = _ext.Series.arg_min
         idxmin = _ext.Series.arg_min
-        cumsum = _ext.Series.cum_sum
-        cumprod = _ext.Series.cum_prod
+        cumsum = cum_sum
+        cumprod = cum_prod
         cummax = _ext.Series.cum_max
         cummin = _ext.Series.cum_min
         searchsorted = _ext.Series.search_sorted

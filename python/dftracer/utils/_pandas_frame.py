@@ -336,20 +336,40 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
     def clip(self, lower: int | float | None = None, upper: int | float | None = None) -> DataFrame:
         return self._map_columns(lambda s: s.clip(lower, upper))
 
+    def _scan_columns(self, fn: Callable[[Series], Series]) -> DataFrame:
+        """``fn`` over each numeric and each temporal column (``fn`` raises
+        ``TypeError`` for a temporal type it does not take); a text column is
+        kept as it is."""
+        out: dict[str, Series] = {}
+        for name in self.columns:
+            s = self._col(name)
+            if is_numeric_series(s) or s.dtype.is_temporal:
+                out[name] = fn(s)
+        return self._rebuild(out)
+
     def cumsum(self) -> DataFrame:
-        return self._map_columns(lambda s: s.cumsum())
+        """The running sum per numeric or Duration column. A date, time or
+        timestamp column raises ``TypeError``, as pandas raises."""
+        return self._scan_columns(lambda s: s.cumsum())
 
     def cummax(self) -> DataFrame:
-        return self._map_columns(lambda s: s.cummax())
+        """The running maximum per numeric or temporal column."""
+        return self._scan_columns(lambda s: s.cummax())
 
     def cummin(self) -> DataFrame:
-        return self._map_columns(lambda s: s.cummin())
+        """The running minimum per numeric or temporal column."""
+        return self._scan_columns(lambda s: s.cummin())
 
     def cumprod(self) -> DataFrame:
-        return self._map_columns(lambda s: s.cumprod())
+        """The running product per numeric column. A temporal column raises
+        ``TypeError``, as pandas raises."""
+        return self._scan_columns(lambda s: s.cumprod())
 
     def diff(self) -> DataFrame:
-        return self._map_columns(lambda s: s.diff())
+        """Each value minus the one before it, per numeric column; a Timestamp
+        or Duration column gives a Duration of its unit. A date or time column
+        raises ``TypeError``."""
+        return self._scan_columns(lambda s: s.diff())
 
     def pct_change(self) -> DataFrame:
         """``c / o - 1`` per integer, float or Duration column (the ratio of

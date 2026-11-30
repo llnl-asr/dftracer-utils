@@ -5670,6 +5670,31 @@ static TypeId native_out_type(GroupwiseOp kind, TypeId in, NumClass cls) {
     }
 }
 
+LazyFrame declare_appended_types(const LazyFrame& plan,
+                                 dstd::Span<const DataType> appended) {
+    const auto& ops = detail::PlanAccess::ops(plan);
+    if (ops.empty()) return plan;
+    const auto* f = std::get_if<FrameOp>(&ops.back()->node);
+    if (!f || f->in_fields.size() + appended.size() != f->out_names.size())
+        return plan;
+    FrameOp typed = *f;
+    typed.out_types.clear();
+    for (std::size_t i = 0; i < f->in_fields.size(); ++i) {
+        if (f->out_names[i] != f->in_fields[i].name) return plan;
+        typed.out_types.push_back(f->in_fields[i].type);
+    }
+    typed.out_types.insert(typed.out_types.end(), appended.begin(),
+                           appended.end());
+    auto rebuilt = ops;
+    rebuilt.back() = dstd::make_shared<LazyOp>(LazyOp{std::move(typed)});
+    return detail::PlanAccess::with_error_of(
+        detail::PlanAccess::make(detail::PlanAccess::source_ptr(plan),
+                                 std::move(rebuilt),
+                                 detail::PlanAccess::memory_budget(plan),
+                                 detail::PlanAccess::index_decl(plan)),
+        plan);
+}
+
 dstd::Optional<LazyFrame> native_group_transform(
     const LazyFrame& plan, dstd::Span<const dstd::String> keys,
     GroupwiseOp kind, std::int64_t n, const Schema& typed) {

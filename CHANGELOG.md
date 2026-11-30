@@ -304,6 +304,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
   `DataFrame.pct_change` over a date, time, timestamp, Bool or Float16 column now raises `TypeError`, where it kept the column or failed inside the kernel.
   The lazy schema of `col(...).pct_change()` says Float64, or Float32 for a Float32 column.
 - Fix `unstack(fill_value=...)` of a large_string column, which took a number fill and failed on a text fill.
+- Fix a `group_by` `cumsum`, `cumprod`, `cummax`, `cummin` or `rank` over a float column with an infinity, which gave NaN in that row and in the rows after it, to keep the infinity.
+  A NaN row stays NaN and the rows after it go on from the values before it, as pandas skips a NaN.
+  A `cumsum` of `-inf` then a number gives `-inf`, as numpy gives, where pandas gives NaN.
+- Fix `group_by` transforms over temporal columns, which gave Int64 ticks, dropped the column or failed.
+- Fix `group_by` `cumsum`, `cumprod`, `cummax`, `cummin` and `rank` over a Bool column, which failed, to give the types pandas gives, and make `diff` and `pct_change` raise `TypeError` on one.
+- Fix a `group_by` `rank` of a UInt64 column, which failed.
+  A `cumsum` of a Duration gives a Duration of its unit, a `diff` of a Timestamp or Duration gives a Duration, `rank` ranks a Timestamp and `cummax` and `cummin` take a date column.
+  A `cumsum`, `cumprod` or `pct_change` that pandas refuses, such as a `cumsum` of a timestamp, now raises `TypeError`, where the column was dropped.
+- Fix `Series.cumsum`, `Series.diff` and `DataFrame.cumsum`, `diff`, `cummax` and `cummin` over a Duration or Timestamp column, which failed or kept the column unchanged, to give the Duration or Timestamp that pandas gives.
+  A scan that pandas refuses, such as a `cumsum` of a timestamp, raises `TypeError`.
 - Fix `pct_change` of a ratio that is not exact, such as 3 to 7, which was 1 to 6 units in the last place off the pandas value, and keep a Float32 column Float32, as pandas does, where it gave Float64.
 - Make `Series.where`, `Series.mask` and `if_else` with a number on a temporal column raise an error, where they gave raw float ticks, and make `unstack(fill_value=0)` on a temporal column raise the `Invalid fill_value` error.
   A NaN `other` of any float type in `Series.where` or `Series.mask` on a temporal column gives a null, as pandas gives NaT.

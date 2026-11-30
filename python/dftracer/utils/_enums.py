@@ -13,7 +13,7 @@ from ``UNIT_NS`` or ``UNIT_CODES``; none keeps a table of its own.
 
 import re
 from enum import Enum, IntEnum
-from typing import Dict, Optional, Tuple, Union
+from typing import Dict, FrozenSet, Optional, Tuple, Union
 
 
 class GroupKey(str, Enum):
@@ -166,6 +166,17 @@ _TEXTS = frozenset({DType.STRING, DType.LARGE_STRING})
 _TEMPORALS = frozenset(
     {DType.DATE32, DType.DATE64, DType.TIME32, DType.TIME64, DType.TIMESTAMP, DType.DURATION}
 )
+
+
+def refuse_scan(dtype: DType, op: str, takes: FrozenSet[DType] = frozenset()) -> None:
+    """Raise ``TypeError`` for a temporal ``dtype`` that ``op`` does not
+    take, as pandas raises for a running sum of a timestamp."""
+    if dtype.is_temporal and dtype not in takes:
+        raise TypeError(f"{op} takes no {dtype.name.lower()} column")
+
+
+DURATION_ONLY = frozenset({DType.DURATION})
+DIFF_TAKES = frozenset({DType.TIMESTAMP, DType.DURATION})
 
 
 _SIGNED_BY_BITS = {bits: t for t, bits in _SIGNED_BITS.items()}

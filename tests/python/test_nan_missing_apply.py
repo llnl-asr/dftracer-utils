@@ -164,7 +164,7 @@ def test_expr_drop_nulls_in_with_column_follows_polars():
         pl.DataFrame(data).with_columns(pl.col("a").drop_nulls().alias("b"))
     assert "length" in str(theirs.value).lower() or "shape" in type(theirs.value).__name__.lower()
     with pytest.raises(Exception) as ours:
-        DataFrame(data).with_column("b", col("a").drop_nulls())
+        DataFrame(data).with_columns(col("a").drop_nulls().alias("b"))
     assert "length" in str(ours.value).lower() or "shape" in str(ours.value).lower()
     kept = DataFrame(data).select(col("a").drop_nulls().alias("a"))
     assert kept["a"].to_list() == [1.0, 3.0]

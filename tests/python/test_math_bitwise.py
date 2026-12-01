@@ -7,6 +7,7 @@ must agree."""
 
 import math
 
+import numpy as np
 import pytest
 
 pl = pytest.importorskip("polars")
@@ -40,17 +41,18 @@ EDGE = [
 ]  # fmt: skip
 
 
-def _same(got, want, rel=1e-6):
+def _same(got, want, rel=1e-6, tiny=1e-300):
     assert len(got) == len(want)
     for g, w in zip(got, want):
         if w is None:
             assert g is None, (got, want)
         elif isinstance(w, float) and math.isnan(w):
             assert isinstance(g, float) and math.isnan(g), (got, want)
-        elif isinstance(w, float) and math.isinf(w):
+        elif isinstance(w, float) and (math.isinf(w) or w == 0):
             assert g == w, (got, want)
         else:
-            assert g == pytest.approx(w, rel=rel, abs=1e-300), (got, want)
+            assert g != 0 and math.copysign(1.0, g) == math.copysign(1.0, w), (got, want)
+            assert g == pytest.approx(w, rel=rel, abs=tiny), (got, want)
 
 
 @pytest.mark.parametrize("name", MATH)
@@ -62,7 +64,16 @@ def test_math_matches_polars_on_floats(name, dtype):
     ours = getattr(Series(values).astype(dtype).rename("v"), name)()
     assert ours.dtype == our_dtype
     assert theirs.dtype == pl_dtype
-    _same(ours.to_list(), theirs.to_list(), rel=1e-6 if dtype == "float32" else 1e-12)
+    if dtype == "float32":
+        # libm float32 math is within 1 ulp; a subnormal result such as erfc(10) has an ulp of 1.4e-45.
+        _same(
+            ours.to_list(),
+            theirs.to_list(),
+            rel=1e-6,
+            tiny=float(np.finfo(np.float32).smallest_subnormal),
+        )
+    else:
+        _same(ours.to_list(), theirs.to_list(), rel=1e-12)
 
 
 @pytest.mark.parametrize("name", MATH)

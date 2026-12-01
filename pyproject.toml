@@ -46,6 +46,7 @@ dev = [
   "pytz>=2024.1,<2026",
   "dask[bag,dataframe,distributed]>=2024.1.0; python_version >= '3.9'",
   "dask_jobqueue~=0.8.0; python_version >= '3.9'",
+  "polars==2.2.0 ; python_full_version >= '3.11'",
 ]
 
 [build-system]

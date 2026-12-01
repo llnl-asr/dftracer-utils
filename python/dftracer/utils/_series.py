@@ -746,12 +746,12 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
         takes this name, ``""`` when there is none."""
         from ._polars_frame import _require_polars
 
-        pl = _require_polars()
-        if _polars_via_arrow(self):
-            out = pl.Series(self)
-        else:
-            out = _polars_native(self, pl)
-        return out.alias(self.name or "")
+        polars = _require_polars()
+        out: pl.Series = (
+            polars.Series(self) if _polars_via_arrow(self) else _polars_native(self, polars)
+        )
+        named: pl.Series = out.alias(self.name or "")
+        return named
 
     def __array__(
         self, dtype: np.dtype[np.generic] | None = None, copy: bool | None = None

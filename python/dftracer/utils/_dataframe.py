@@ -859,14 +859,17 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         polars raises its own error), without pyarrow; otherwise each column
         uses the native conversion. A dictionary column becomes
         ``Categorical``."""
-        pl = _require_polars()
+        polars = _require_polars()
+        out: pl.DataFrame
         if self.num_rows == 0:
-            return pl.DataFrame()
-        if hasattr(self, "__arrow_c_stream__") and all(
+            out = polars.DataFrame()
+        elif hasattr(self, "__arrow_c_stream__") and all(
             _polars_via_arrow(_ext.DataFrame.__getitem__(self, name)) for name in self._names()
         ):
-            return pl.DataFrame(self)
-        return pl.DataFrame({name: self[name].to_polars() for name in self._names()})
+            out = polars.DataFrame(self)
+        else:
+            out = polars.DataFrame({name: self[name].to_polars() for name in self._names()})
+        return out
 
     def __len__(self) -> int:
         return self.num_rows

@@ -1947,6 +1947,11 @@ class Compiler {
     // predicate / length / find kernels read bytes, the maps produce text).
     Val as_str(Val v, dstd::StringView who, bool binary_ok) {
         Val a = as_col(v, who);
+        // The kernels read 32-bit offsets: a large column casts to its small
+        // type first, which fails only past 2 GiB of text.
+        if (a.type == TypeId::LargeString) a = cast(a, TypeId::String);
+        if (binary_ok && a.type == TypeId::LargeBinary)
+            a = cast(a, TypeId::Binary);
         const bool ok =
             a.type == TypeId::String || (binary_ok && a.type == TypeId::Binary);
         if (!ok)

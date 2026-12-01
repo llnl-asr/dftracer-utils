@@ -1205,17 +1205,18 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
     // and for every thread count. What is held at once is one window's row
     // numbers and the few thousand rows a partition gathers, not the frame.
     // A window holds a morsel per thread, so the hash pass keeps every
-    // thread busy. The computed values of a window stay under
-    // MADE_WINDOW_BYTES (a word a value), so what is held does not grow with
-    // the thread count; four morsels are always allowed.
-    constexpr std::int64_t MADE_WINDOW_BYTES = std::int64_t{8} << 20;
-    std::int64_t window_cap = static_cast<std::int64_t>(threads);
+    // thread busy. Its row numbers (a 4-byte word a row) and its computed
+    // values (a word a value) each stay under WINDOW_BYTES, so what is held
+    // does not grow with the thread count; four morsels are always allowed.
+    constexpr std::int64_t WINDOW_BYTES = std::int64_t{8} << 20;
+    std::int64_t window_cap = std::min<std::int64_t>(
+        static_cast<std::int64_t>(threads),
+        std::max<std::int64_t>(4, WINDOW_BYTES / (AGG_GRAIN * 4)));
     if (computed) {
         const auto per_morsel =
             AGG_GRAIN * 8 * static_cast<std::int64_t>(cw->slots.size());
-        window_cap =
-            std::min(window_cap,
-                     std::max<std::int64_t>(4, MADE_WINDOW_BYTES / per_morsel));
+        window_cap = std::min(
+            window_cap, std::max<std::int64_t>(4, WINDOW_BYTES / per_morsel));
     }
     const std::int64_t WINDOW = std::max<std::int64_t>(1, window_cap);
     const std::int64_t nmorsels = (n + AGG_GRAIN - 1) / AGG_GRAIN;

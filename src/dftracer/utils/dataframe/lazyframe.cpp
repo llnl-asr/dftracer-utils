@@ -6429,11 +6429,10 @@ dstd::Optional<DataFrame> empty_result_frame(const LazyFrame& lf) {
     if (schema.fields.empty()) return dstd::nullopt;
     DataFrame frame;
     for (const Field& field : schema.fields) {
-        const DataType& dt = field.type;
-        if (field.name == REST_COLUMN || !dt.fields.empty() ||
-            dt.id == TypeId::Unknown)
+        if (field.name == REST_COLUMN || field.type.id == TypeId::Unknown)
             return dstd::nullopt;
-        auto column = null_column_of(field, 0, "collect", "no row came");
+        dstd::Result<Series> column =
+            null_column_of(field, 0, "collect", "the plan produced no rows");
         if (!column) return dstd::nullopt;
         frame.names.push_back(dstd::SharedString(field.name));
         frame.columns.push_back(std::move(*column));

@@ -105,7 +105,9 @@ The DataFrame is not a wrapper around Arrow's ``RecordBatch``. It is its own
 in-memory representation, purpose-built for the encodings above and for
 kernels that operate directly on those encodings. Arrow, and by extension
 pandas, NumPy, and polars, only enter at the boundary: a ``DataFrame`` exports
-through the Arrow C Data Interface with no cell rebuilt and no copy. The
+through the Arrow C Data Interface with no cell rebuilt and no copy, except
+that text ``from_arrow`` read as ``string`` or ``binary`` (held as views) is
+copied back into that type. The
 string columns of a View export as ``string_view`` arrays, or as dictionaries
 of ``string_view`` values.
 That is what makes it free to hand a query result to a Python caller or a plugin.

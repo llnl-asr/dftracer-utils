@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <cmath>
 #include <cstring>
 #include <type_traits>
 
@@ -366,6 +367,16 @@ inline W add_wrapping(W a, W b) {
     }
 }
 
+// Whether `x` takes the place of the running `best`: smaller (or larger)
+// than it, or `best` is a NaN, so a NaN never wins over a number, as
+// Series.min and max skip NaN.
+template <class T>
+bool beats(T x, T best, bool smaller) {
+    if constexpr (std::is_floating_point_v<T>)
+        if (std::isnan(best)) return true;
+    return smaller ? x < best : x > best;
+}
+
 // One group's running aggregate: sum/count and the first-seen min and max.
 template <class T, class W>
 struct GroupAgg {
@@ -385,8 +396,8 @@ struct GroupAgg {
         if (cnts[g] == 0) {
             mins[g] = maxs[g] = x;
         } else {
-            if (x < mins[g]) mins[g] = x;
-            if (x > maxs[g]) maxs[g] = x;
+            if (beats(x, mins[g], true)) mins[g] = x;
+            if (beats(x, maxs[g], false)) maxs[g] = x;
         }
         sums[g] = add_wrapping<W>(sums[g], static_cast<W>(x));
         cnts[g]++;
@@ -398,13 +409,15 @@ template <class T, class W>
 void fold_rows(const dftracer::utils::dataframe::ColumnCells<T>& cells,
                dftracer::utils::dstd::Span<const std::int32_t> group_of,
                std::int64_t from, std::int64_t to, GroupAgg<T, W>& acc) {
-    for (std::int64_t i = from; i < to; ++i) {
-        if (!cells.valid(i)) continue;
-        const T x = cells.at(i);
-        const std::size_t g =
-            static_cast<std::size_t>(group_of[static_cast<std::size_t>(i)]);
-        acc.add(g, x);
-    }
+    const bool has_null = cells.maybe_null();
+    cells.read([&](auto at) {
+        for (std::int64_t i = from; i < to; ++i) {
+            if (has_null && !cells.valid(i)) continue;
+            const std::size_t g =
+                static_cast<std::size_t>(group_of[static_cast<std::size_t>(i)]);
+            acc.add(g, at(i));
+        }
+    });
 }
 
 // Per-range folds over gathered blocks, merged group by group: exact for an
@@ -452,8 +465,10 @@ bool fold_rows_blocks(const dftu_series& v,
                         a.mins[g] = b.mins[g];
                         a.maxs[g] = b.maxs[g];
                     } else {
-                        if (b.mins[g] < a.mins[g]) a.mins[g] = b.mins[g];
-                        if (b.maxs[g] > a.maxs[g]) a.maxs[g] = b.maxs[g];
+                        if (beats(b.mins[g], a.mins[g], true))
+                            a.mins[g] = b.mins[g];
+                        if (beats(b.maxs[g], a.maxs[g], false))
+                            a.maxs[g] = b.maxs[g];
                     }
                     a.sums[g] = add_wrapping<W>(a.sums[g], b.sums[g]);
                     a.cnts[g] += b.cnts[g];

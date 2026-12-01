@@ -544,6 +544,13 @@ PyObject* widened(PyObject* o) {
         kernel(*a, [&] { return dataframe::cast(*a, TypeId::Float64); }), *a));
 }
 
+// An Int64 or Int32 column that meets a Float64 operand: the engine converts
+// it block by block in the output, so no widened copy is made first.
+bool converts_in_engine(PyObject* o) {
+    const Series* a = as_native_or_null<Series>(o);
+    return a && (a->type() == TypeId::Int64 || a->type() == TypeId::Int32);
+}
+
 PyObject* true_divide(PyObject* self, PyObject* other) {
     if (Series* b = as_native_or_null<Series>(other)) {
         // numpy divides two integer columns in Float64; any float side sets
@@ -561,7 +568,13 @@ PyObject* true_divide(PyObject* self, PyObject* other) {
         return out;
     }
     if (!is_number(other)) Py_RETURN_NOTIMPLEMENTED;
-    PyObject* me = widened(self);
+    PyObject* me = nullptr;
+    if (converts_in_engine(self)) {
+        Py_INCREF(self);
+        me = self;
+    } else {
+        me = widened(self);
+    }
     if (!me) return nullptr;
     PyObject* divisor = PyFloat_Check(other)
                             ? (Py_INCREF(other), other)

@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/internal/pairwise_sum.h>
 #include <dftracer/utils/dataframe/internal/reduce_simd.h>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -20,32 +21,62 @@ HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
 namespace HWY_NAMESPACE {
 
-// Caller guarantees n >= 1. Seeding the accumulator with p[0] is safe because
-// min/max are idempotent, so folding p[0] again in the tail cannot change it.
+// Caller guarantees n >= 1. Seeding the accumulator with a row is safe because
+// min/max are idempotent, so folding that row again cannot change it.
 // IsMax is a template parameter so the reduction op is fixed at compile time
 // and no branch lands in the hot loop.
 template <class T, bool IsMax>
 T minmax(const T* p, std::int64_t n) {
-    const hwy::HWY_NAMESPACE::ScalableTag<T> d;
-    const std::int64_t lanes =
-        static_cast<std::int64_t>(hwy::HWY_NAMESPACE::Lanes(d));
-    auto acc = hwy::HWY_NAMESPACE::Set(d, p[0]);
-    std::int64_t i = 0;
-    for (; i + lanes <= n; i += lanes) {
-        const auto v = hwy::HWY_NAMESPACE::LoadU(d, p + i);
-        acc = IsMax ? hwy::HWY_NAMESPACE::Max(acc, v)
-                    : hwy::HWY_NAMESPACE::Min(acc, v);
-    }
-    T best = IsMax ? hwy::HWY_NAMESPACE::ReduceMax(d, acc)
-                   : hwy::HWY_NAMESPACE::ReduceMin(d, acc);
-    for (; i < n; ++i) {
-        if (IsMax) {
-            if (p[i] > best) best = p[i];
-        } else {
-            if (p[i] < best) best = p[i];
+    // Integers: the compiler vectorizes this select loop over several
+    // accumulators, where one Highway accumulator is a serial chain (64-bit
+    // lanes have no min instruction on NEON).
+    if constexpr (std::is_integral_v<T>) {
+        T best = p[0];
+        for (std::int64_t i = 1; i < n; ++i) {
+            if constexpr (IsMax)
+                best = p[i] > best ? p[i] : best;
+            else
+                best = p[i] < best ? p[i] : best;
         }
+        return best;
+    } else {
+        const hwy::HWY_NAMESPACE::ScalableTag<T> d;
+        const std::int64_t lanes =
+            static_cast<std::int64_t>(hwy::HWY_NAMESPACE::Lanes(d));
+        // NaN is skipped: Highway leaves Min and Max of a NaN unspecified, so a
+        // NaN lane takes the accumulator's value, and the seed is not a NaN.
+        std::int64_t i = 0;
+        while (i < n && std::isnan(p[i])) ++i;
+        if (i == n) return p[0];
+        auto pick = [](auto a, auto b) {
+            b = hwy::HWY_NAMESPACE::IfThenElse(hwy::HWY_NAMESPACE::IsNaN(b), a,
+                                               b);
+            return IsMax ? hwy::HWY_NAMESPACE::Max(a, b)
+                         : hwy::HWY_NAMESPACE::Min(a, b);
+        };
+        // Four accumulators, so the min or max chains overlap.
+        auto acc0 = hwy::HWY_NAMESPACE::Set(d, p[i]);
+        auto acc1 = acc0, acc2 = acc0, acc3 = acc0;
+        for (; i + 4 * lanes <= n; i += 4 * lanes) {
+            acc0 = pick(acc0, hwy::HWY_NAMESPACE::LoadU(d, p + i));
+            acc1 = pick(acc1, hwy::HWY_NAMESPACE::LoadU(d, p + i + lanes));
+            acc2 = pick(acc2, hwy::HWY_NAMESPACE::LoadU(d, p + i + 2 * lanes));
+            acc3 = pick(acc3, hwy::HWY_NAMESPACE::LoadU(d, p + i + 3 * lanes));
+        }
+        for (; i + lanes <= n; i += lanes)
+            acc0 = pick(acc0, hwy::HWY_NAMESPACE::LoadU(d, p + i));
+        const auto acc = pick(pick(acc0, acc1), pick(acc2, acc3));
+        T best = IsMax ? hwy::HWY_NAMESPACE::ReduceMax(d, acc)
+                       : hwy::HWY_NAMESPACE::ReduceMin(d, acc);
+        for (; i < n; ++i) {
+            if (IsMax) {
+                if (p[i] > best) best = p[i];
+            } else {
+                if (p[i] < best) best = p[i];
+            }
+        }
+        return best;
     }
-    return best;
 }
 
 void SumF64(const void* p, std::int64_t n, dftu_scalar* out) {
@@ -79,6 +110,9 @@ template <class T>
 std::int64_t arg_extreme(const T* p, std::int64_t n, bool is_min) {
     if (n <= 0) return -1;
     const T target = is_min ? minmax<T, false>(p, n) : minmax<T, true>(p, n);
+    // minmax skips NaN, so a NaN target means every row is NaN.
+    if constexpr (std::is_floating_point_v<T>)
+        if (std::isnan(target)) return 0;
     return find_first_eq<T>(p, n, target);
 }
 

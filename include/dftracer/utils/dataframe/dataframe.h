@@ -126,7 +126,8 @@ class GroupBy;                                      // below
 
 /// A named ordered set of columns (the RecordBatch / DataChunk analogue). The
 /// eager methods return a new DataFrame (move-only); projection ops share the
-/// underlying column buffers zero-copy, row ops build new columns.
+/// underlying column buffers zero-copy, row ops build new columns (a take of
+/// a long run of rising rows shares them as a slice).
 struct LabelCache;  // internal/label_cache.h
 
 /// The row index of a frame: the names of its index columns and the lookup

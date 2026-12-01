@@ -14,7 +14,9 @@ namespace dftracer::utils::arrow {
 
 /**
  * @brief Exports `col` as one @ref Batch, zero copy: the array's buffers alias
- * the column's, and the array's release keeps them alive.
+ * the column's, and the array's release keeps them alive. The one copy is a
+ * VIEW text column read from plain Arrow text, whose bytes are copied into the
+ * plain layout it came in.
  *
  * A FLAT column exports as a primitive array and a SELECTION column as a
  * dictionary array (indices = the selection, dictionary = the base). An
@@ -24,8 +26,8 @@ dstd::Result<Batch> to_arrow(const dataframe::Series& col);
 
 /**
  * @brief Exports `frame` as one @ref dftracer::utils::arrow::Batch "Batch": a
- * struct array with one child per column, zero copy, named by the frame's
- * column names.
+ * struct array with one child per column, zero copy except as for a column
+ * (see the column overload), named by the frame's column names.
  *
  * An InvalidArgument error for a frame with a column that holds no buffers.
  */

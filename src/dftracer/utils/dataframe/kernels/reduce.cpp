@@ -20,6 +20,7 @@
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <type_traits>
 
@@ -87,10 +88,9 @@ using sum_acc_t = std::conditional_t<
     std::is_floating_point_v<T>, T,
     std::conditional_t<std::is_unsigned_v<T>, std::uint64_t, std::int64_t>>;
 
-template <class T>
-void reduce_one(const dftu_series& v, std::int32_t op, dftu_scalar& out) {
-    const dftracer::utils::dataframe::ColumnCells<T> rows(v);
-    const std::int64_t n = v.length;
+template <class T, class At>
+void reduce_rows(const dftracer::utils::dataframe::ColumnCells<T>& rows, At at,
+                 std::int64_t n, std::int32_t op, dftu_scalar& out) {
     // A validity bitmap forces a per-element branch that blocks the compiler
     // from vectorizing the reduction; the far more common no-null column runs a
     // branch-free loop that auto-vectorizes.
@@ -100,7 +100,7 @@ void reduce_one(const dftu_series& v, std::int32_t op, dftu_scalar& out) {
         if (op == DFTU_REDUCE_SUM) {
             using Acc = sum_acc_t<T>;
             const auto value = [&](std::int64_t i) {
-                return static_cast<Acc>(rows.at(i));
+                return static_cast<Acc>(at(i));
             };
             out.kind = DFTU_SCALAR_TAG_F64;
             if (!has_null) {
@@ -134,11 +134,11 @@ void reduce_one(const dftu_series& v, std::int32_t op, dftu_scalar& out) {
                 for (std::int64_t i = 0; i < n; ++i)
                     if (rows.valid(i))
                         acc = dftracer::utils::dataframe::wrap_add(
-                            acc, static_cast<sum_acc_t<T>>(rows.at(i)));
+                            acc, static_cast<sum_acc_t<T>>(at(i)));
             } else {
                 for (std::int64_t i = 0; i < n; ++i)
                     acc = dftracer::utils::dataframe::wrap_add(
-                        acc, static_cast<sum_acc_t<T>>(rows.at(i)));
+                        acc, static_cast<sum_acc_t<T>>(at(i)));
             }
             if constexpr (std::is_unsigned_v<T>) {
                 out.kind = DFTU_SCALAR_TAG_U64;
@@ -151,16 +151,24 @@ void reduce_one(const dftu_series& v, std::int32_t op, dftu_scalar& out) {
         }
     }
 
+    // NaN is skipped, as polars and pandas do: a NaN never wins a compare,
+    // so only the seed must not be one. All NaN gives NaN.
+    const auto is_nan = [](T x) {
+        if constexpr (std::is_floating_point_v<T>)
+            return std::isnan(x);
+        else
+            return false;
+    };
     const bool is_min = (op == DFTU_REDUCE_MIN);
     T best{};
     if (has_null) {
         bool found = false;
         for (std::int64_t i = 0; i < n; ++i) {
             if (!rows.valid(i)) continue;
-            const T x = rows.at(i);
+            const T x = at(i);
             if (!found) {
                 best = x;
-                found = true;
+                found = !is_nan(x);
             } else if (is_min) {
                 if (x < best) best = x;
             } else if (x > best) {
@@ -168,18 +176,26 @@ void reduce_one(const dftu_series& v, std::int32_t op, dftu_scalar& out) {
             }
         }
     } else if (n > 0) {
+        std::int64_t s = 0;
+        while (s + 1 < n && is_nan(at(s))) ++s;
         // op hoisted out of the loop so each stays a branch-free min/max
         // reduction the compiler can vectorize.
-        best = rows.at(0);
+        best = at(s);
         if (is_min) {
-            for (std::int64_t i = 1; i < n; ++i)
-                if (rows.at(i) < best) best = rows.at(i);
+            for (std::int64_t i = s + 1; i < n; ++i)
+                if (at(i) < best) best = at(i);
         } else {
-            for (std::int64_t i = 1; i < n; ++i)
-                if (rows.at(i) > best) best = rows.at(i);
+            for (std::int64_t i = s + 1; i < n; ++i)
+                if (at(i) > best) best = at(i);
         }
     }
     store_domain<T>(out, best);
+}
+
+template <class T>
+void reduce_one(const dftu_series& v, std::int32_t op, dftu_scalar& out) {
+    const dftracer::utils::dataframe::ColumnCells<T> rows(v);
+    rows.read([&](auto at) { reduce_rows<T>(rows, at, v.length, op, out); });
 }
 
 // Product accumulates in the column's wide domain, skipping nulls (identity 1).
@@ -193,9 +209,11 @@ void product_one(const dftu_series& v, dftu_scalar& out) {
     using Acc =
         std::conditional_t<std::is_floating_point_v<T>, double, std::uint64_t>;
     Acc acc = 1;
-    for (std::int64_t i = 0; i < n; ++i)
-        if (!has_null || rows.valid(i))
-            acc *= static_cast<Acc>(static_cast<sum_acc_t<T>>(rows.at(i)));
+    rows.read([&](auto at) {
+        for (std::int64_t i = 0; i < n; ++i)
+            if (!has_null || rows.valid(i))
+                acc *= static_cast<Acc>(static_cast<sum_acc_t<T>>(at(i)));
+    });
     if constexpr (std::is_floating_point_v<T>) {
         out.kind = DFTU_SCALAR_TAG_F64;
         out.value.d = acc;
@@ -331,11 +349,19 @@ void argextreme_one(const dftu_series& v, bool is_min, std::int64_t& out_idx) {
     const dftracer::utils::dataframe::ColumnCells<T> rows(v);
     const std::int64_t n = v.length;
     const bool has_null = rows.maybe_null();
+    // NaN is skipped, as polars does; all NaN gives the first valid row.
     out_idx = -1;
+    std::int64_t first_nan = -1;
     T best{};
     for (std::int64_t i = 0; i < n; ++i) {
         if (has_null && !rows.valid(i)) continue;
         const T x = rows.at(i);
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(x)) {
+                if (first_nan < 0) first_nan = i;
+                continue;
+            }
+        }
         if (out_idx < 0) {
             best = x;
             out_idx = i;
@@ -344,6 +370,7 @@ void argextreme_one(const dftu_series& v, bool is_min, std::int64_t& out_idx) {
             out_idx = i;
         }
     }
+    if (out_idx < 0) out_idx = first_nan;
 }
 
 // Serial fallback (and reference algorithm): strictly-greater keeps the value

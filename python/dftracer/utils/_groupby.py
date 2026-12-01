@@ -4,6 +4,7 @@ resamples and traces that run per group."""
 
 from __future__ import annotations
 
+import copy
 import functools
 from typing import (
     TYPE_CHECKING,
@@ -25,8 +26,10 @@ from ._agg import (
     PANDAS_AGG_NAMES,
     AggForm,
     AggKeyword,
+    computed_order,
     flatten_agg_specs,
     has_agg_leaf,
+    lower_computed,
     reduce_specs,
     split_aggs,
     to_agg,
@@ -67,10 +70,11 @@ _CMP_LT = 2  # DFTU_CMP_LT
 class GroupBy(GroupTransforms[DataFrame]):
     """A lazy group-by over a native ``DataFrame`` (zero or more key columns;
     none makes the whole frame one group). ``.agg(...)`` takes aggregate
-    expressions (``col("x").sum()``, ``count()``), ``"op:column"`` strings, or
-    the pandas forms (a name, a list of names, a ``{column: name}`` dict,
-    ``out=("column", name)`` keywords); ``.sum()`` and its family broadcast one
-    aggregate over every eligible non-key column."""
+    expressions (``col("x").sum()``, ``count()``), aliased arithmetic over
+    them (``(col("x").max() - col("y").min()).alias("r")``), ``"op:column"``
+    strings, or the pandas forms (a name, a list of names, a
+    ``{column: name}`` dict, ``out=("column", name)`` keywords); ``.sum()`` and
+    its family broadcast one aggregate over every eligible non-key column."""
 
     def __init__(
         self,
@@ -137,7 +141,7 @@ class GroupBy(GroupTransforms[DataFrame]):
         return out
 
     def agg(self, *specs: AggForm, **named: AggKeyword) -> DataFrame:
-        flat = flatten_agg_specs(self._batch, self._keys, specs, named)
+        flat, computed = lower_computed(flatten_agg_specs(self._batch, self._keys, specs, named))
         aggs = [to_agg(s) for s in flat]
         for a in aggs:
             if a.out in self._keys:
@@ -145,7 +149,16 @@ class GroupBy(GroupTransforms[DataFrame]):
                 raise ValueError(
                     f"agg: the output name {a.out!r} is a group key; give the aggregate another name"
                 )
-        return self._run_aggs(aggs, specs)
+        if not computed:
+            return self._run_aggs(aggs, specs)
+        # The keys stay columns until the expressions are computed.
+        flat_keys = copy.copy(self)
+        flat_keys._sort, flat_keys._as_index = False, None
+        out = flat_keys._run_aggs(aggs, specs)
+        order = computed_order(out.columns, computed)
+        for name, expr, _ in computed:
+            out = out.with_column(name, expr.apply(out))
+        return self._sorted(out.select(*order))
 
     def _run_aggs(self, aggs: list[Agg], specs: Sequence[AggForm]) -> DataFrame:
         exact = [a for a in aggs if a.op == NUNIQUE_OP]

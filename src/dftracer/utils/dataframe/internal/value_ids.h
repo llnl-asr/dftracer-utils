@@ -32,6 +32,21 @@ void combine_value_ids(dstd::Vector<std::int32_t>& comb,
                        dstd::Span<const std::int32_t> next,
                        dstd::Vector<std::int64_t>& first);
 
+/// The first row of each id of `gid` (ids below `groups`) that occurs, in
+/// ascending order: the groups in first-seen order.
+dstd::Vector<std::int64_t> first_rows_of_ids(dstd::Span<const std::int32_t> gid,
+                                             std::size_t groups);
+
+/// Each of the `n` rows' group over the key columns `keys` into `gid`: rows
+/// whose keys are equal as value_ids compares them share an id. Ids lie
+/// below `groups` but need not be dense. When they are dense and
+/// `first_seen` is given, it gets the first row of each id, as
+/// first_rows_of_ids gives it; else it is left empty. False for a column with
+/// no per-row value.
+bool key_group_ids(dstd::Span<const dftu_series* const> keys, std::int64_t n,
+                   dstd::Vector<std::int32_t>& gid, std::size_t& groups,
+                   dstd::Vector<std::int64_t>* first_seen = nullptr);
+
 /// Folds key column number `c` of `n` rows into the composite ids `comb` and
 /// their first rows `first`. Returns true once every row has its own id, when
 /// the remaining columns cannot tell rows apart.

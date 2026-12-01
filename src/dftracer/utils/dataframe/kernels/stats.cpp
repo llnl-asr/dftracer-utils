@@ -12,21 +12,25 @@
 #include <dftracer/utils/dataframe/kernels/sort.h>  // argsort, parallel_packed_sort
 #include <dftracer/utils/dataframe/kernels/stats.h>
 #include <dftracer/utils/dataframe/parallel.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
@@ -267,6 +271,119 @@ std::uint64_t sortable_key(double f) {
     return u ^ ((u >> 63) ? ~0ULL : 0x8000000000000000ULL);
 }
 
+// The values at sorted positions `lo` and `lo + 1` of the non-null cells of
+// `x`, found from a sample: the sample's ranks around `lo` give a value range
+// that holds both positions with high odds; one pass counts the cells below
+// and inside it, and only the inside cells are selected. NaN cells compare
+// false, so they fall in neither count and rank above both. False when the
+// range misses either position.
+// The bracket of sample ranks follows Floyd and Rivest, Algorithm 489 (1975).
+template <class T>
+bool bracket_order_statistics(const T* x, std::size_t n,
+                              const std::uint8_t* validity, std::size_t lo,
+                              dstd::Pair<double, double>& out) {
+    constexpr std::size_t SAMPLE = 8192;
+    constexpr std::int64_t GRAIN = std::int64_t{1} << 16;
+    auto valid = [&](std::size_t i) {
+        return !validity || ((validity[i >> 3] >> (i & 7)) & 1);
+    };
+    std::size_t present = n;
+    if (validity) {
+        present = 0;
+        std::size_t i = 0;
+        for (; i + 64 <= n; i += 64) {
+            std::uint64_t w = 0;
+            std::memcpy(&w, validity + (i >> 3), 8);
+            present += static_cast<std::size_t>(dstd::bits::popcount_u64(w));
+        }
+        for (; i < n; ++i) present += valid(i);
+    }
+    if (lo >= present || present < 2 * SAMPLE) return false;
+    dstd::Vector<T> sample;
+    sample.reserve(SAMPLE);
+    for (std::size_t i = 0; sample.size() < SAMPLE && i < 4 * SAMPLE; ++i) {
+        const std::size_t at = dftracer::utils::dstd::hash::splitmix64(i) % n;
+        if (!valid(at)) continue;
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(x[at])) return false;
+        }
+        sample.push_back(x[at]);
+    }
+    const std::size_t m = sample.size();
+    if (m < SAMPLE / 2) return false;
+    std::sort(sample.begin(), sample.end());
+    const double q =
+        (static_cast<double>(lo) + 0.5) / static_cast<double>(present);
+    const double margin =
+        4.0 * std::sqrt(static_cast<double>(m) * q * (1.0 - q)) + 4.0;
+    const double r = q * static_cast<double>(m);
+    const auto il = static_cast<std::size_t>(std::max(0.0, r - margin));
+    const auto ih = static_cast<std::size_t>(
+        std::min(static_cast<double>(m - 1), r + 1.0 + margin));
+    const T low = il == 0 ? std::numeric_limits<T>::lowest() : sample[il];
+    const T high = ih == m - 1 ? std::numeric_limits<T>::max() : sample[ih];
+    const std::size_t chunks = (n + static_cast<std::size_t>(GRAIN) - 1) /
+                               static_cast<std::size_t>(GRAIN);
+    dstd::Vector<std::size_t> below(chunks, 0), inside(chunks, 0);
+    parallel_for(static_cast<std::int64_t>(n), GRAIN,
+                 [&](std::int64_t b, std::int64_t e) {
+                     std::size_t lt = 0, in = 0;
+                     if (!validity) {
+                         for (std::int64_t i = b; i < e; ++i) {
+                             const T v = x[i];
+                             lt += v < low;
+                             in += (v >= low) & (v <= high);
+                         }
+                     } else {
+                         for (std::int64_t i = b; i < e; ++i) {
+                             const auto si = static_cast<std::size_t>(i);
+                             const T v = x[si];
+                             const bool ok = valid(si);
+                             lt += ok & (v < low);
+                             in += ok & (v >= low) & (v <= high);
+                         }
+                     }
+                     const auto c = static_cast<std::size_t>(b) / GRAIN;
+                     below[c] = lt;
+                     inside[c] = in;
+                 });
+    std::size_t lt = 0, in = 0;
+    for (std::size_t c = 0; c < chunks; ++c) {
+        lt += below[c];
+        in += inside[c];
+    }
+    const std::size_t hi = std::min(lo + 1, present - 1);
+    if (lt > lo || hi >= lt + in) return false;
+    if (low == high) {
+        out = {static_cast<double>(low), static_cast<double>(low)};
+        return true;
+    }
+    dstd::Vector<dstd::Vector<T>> parts(chunks);
+    parallel_for(static_cast<std::int64_t>(n), GRAIN,
+                 [&](std::int64_t b, std::int64_t e) {
+                     const auto c = static_cast<std::size_t>(b) / GRAIN;
+                     dstd::Vector<T>& part = parts[c];
+                     part.reserve(inside[c]);
+                     for (std::int64_t i = b; i < e; ++i) {
+                         const auto si = static_cast<std::size_t>(i);
+                         const T v = x[si];
+                         if (valid(si) && v >= low && v <= high)
+                             part.push_back(v);
+                     }
+                 });
+    dstd::Vector<T> held;
+    held.reserve(in);
+    for (const auto& part : parts)
+        held.insert(held.end(), part.begin(), part.end());
+    const std::size_t at = lo - lt;
+    const auto nth = held.begin() + static_cast<std::ptrdiff_t>(at);
+    std::nth_element(held.begin(), nth, held.end());
+    const T first = *nth;
+    const T second = hi > lo ? *std::min_element(nth + 1, held.end()) : first;
+    out = {static_cast<double>(first), static_cast<double>(second)};
+    return true;
+}
+
 // The values at sorted positions `lo` and `lo + 1` of the non-null cells
 // of `x` (`validity` the bitmap, null for none; `lo` counted over non-null
 // cells), without sorting: sampled splitters cut the key range into
@@ -278,6 +395,9 @@ template <class T, class KeyFn>
 dstd::Pair<double, double> two_order_statistics(const T* x, std::size_t n,
                                                 const std::uint8_t* validity,
                                                 std::size_t lo, KeyFn key) {
+    if (dstd::Pair<double, double> found;
+        bracket_order_statistics(x, n, validity, lo, found))
+        return found;
     constexpr std::size_t BUCKETS = 256, OVERSAMPLE = 16;
     constexpr std::int64_t GRAIN = std::int64_t{1} << 16;
     constexpr std::uint16_t NONE = 0xFFFF;
@@ -394,6 +514,51 @@ double between_ranks(double a, double b, double frac, Interpolation interp,
 
 namespace {
 
+// The nearest rank: pandas' group formula, as numpy, sends a half to the even
+// rank; the polars form rounds it up.
+double nearest_rank(double pos, QuantileForm form) {
+    return form == QuantileForm::PandasGroup ? std::nearbyint(pos)
+                                             : std::round(pos);
+}
+
+// The one rank a quantile reads under `interp`, by the rules the sorted path
+// applies (Nearest rounds the position); null for the two-rank forms.
+dstd::Optional<std::size_t> single_rank(Interpolation interp, double pos,
+                                        std::size_t lo, double frac,
+                                        std::size_t n, QuantileForm form) {
+    switch (interp) {
+        case Interpolation::Nearest:
+            return std::min(static_cast<std::size_t>(nearest_rank(pos, form)),
+                            n - 1);
+        case Interpolation::Lower:
+            return lo;
+        case Interpolation::Higher:
+            return frac == 0.0 ? lo : std::min(lo + 1, n - 1);
+        case Interpolation::Linear:
+        case Interpolation::Midpoint:
+            break;
+    }
+    return dstd::nullopt;
+}
+
+// Where a quantile of `n` values sits: its position, the rank below it, the
+// weight toward the next rank, and the one rank it reads (if any).
+struct QuantileSlot {
+    double pos;
+    std::size_t lo;
+    double frac;
+    dstd::Optional<std::size_t> one;
+};
+
+QuantileSlot quantile_slot(std::size_t n, double q, Interpolation interp,
+                           QuantileForm form) {
+    const double pos = std::clamp(q, 0.0, 1.0) * static_cast<double>(n - 1);
+    const auto lo = static_cast<std::size_t>(pos);
+    double frac = pos - static_cast<double>(lo);
+    if (lo + 1 >= n) frac = 0.0;
+    return {pos, lo, frac, single_rank(interp, pos, lo, frac, n, form)};
+}
+
 double quantile_by_rank(const Series& v, double q, Interpolation interp,
                         QuantileForm form) {
     if (refuse_non_numeric("quantile", v.type()) || std::isnan(q))
@@ -401,16 +566,16 @@ double quantile_by_rank(const Series& v, double q, Interpolation interp,
     const std::int64_t nulls = cell_null_count(*v.handle());
     const auto n = static_cast<std::size_t>(v.length() - nulls);
     if (n == 0) return std::nan("");
-    double pos = std::clamp(q, 0.0, 1.0) * static_cast<double>(n - 1);
-    std::size_t lo = static_cast<std::size_t>(pos);
-    double frac = pos - static_cast<double>(lo);
-    if (lo + 1 >= n) frac = 0.0;
-    const bool two_ranks =
-        interp == Interpolation::Linear || interp == Interpolation::Midpoint;
+    const auto [pos, lo, frac, one] = quantile_slot(n, q, interp, form);
+    const std::size_t at = one ? *one : lo;
+    auto picked = [&](double a, double b) {
+        return one ? a
+                   : between_ranks(a, lo + 1 < n ? b : a, frac, interp, form);
+    };
     // A flat Float64 / Int64 column is read in place, nulls skipped by the
     // bitmap; the bucket pass copies only the bucket the position falls in.
-    if (two_ranks && n > (std::size_t{1} << 18) &&
-        parallel_backend_installed() && v.encoding() == Encoding::Flat &&
+    if (n > (std::size_t{1} << 18) && parallel_backend_installed() &&
+        v.encoding() == Encoding::Flat &&
         (v.type() == TypeId::Float64 || v.type() == TypeId::Int64)) {
         const auto total = static_cast<std::size_t>(v.length());
         const std::uint8_t* validity = v.handle()->validity.block()
@@ -418,24 +583,21 @@ double quantile_by_rank(const Series& v, double q, Interpolation interp,
                                            : nullptr;
         auto [a, b] = v.type() == TypeId::Float64
                           ? two_order_statistics(v.data<double>(), total,
-                                                 validity, lo, sortable_key)
+                                                 validity, at, sortable_key)
                           : two_order_statistics(v.data<std::int64_t>(), total,
-                                                 validity, lo, sortable_i64);
-        if (!std::isnan(a))
-            return between_ranks(a, lo + 1 < n ? b : a, frac, interp, form);
+                                                 validity, at, sortable_i64);
+        if (!std::isnan(a)) return picked(a, b);
     }
     // The bucket pass and the select need one flat working array, so a column
     // read in place still gets one buffer of its non-null values; with no
     // nulls it is filled in parallel with no zero fill first.
-    if (two_ranks && n > (std::size_t{1} << 18) &&
-        parallel_backend_installed() && nulls == 0 &&
-        v.encoding() != Encoding::Flat) {
+    if (n > (std::size_t{1} << 18) && parallel_backend_installed() &&
+        nulls == 0 && v.encoding() != Encoding::Flat) {
         Scratch<double> dense(n);
         fill_dense_parallel(*v.handle(), dense.data());
         auto [a, b] =
-            two_order_statistics(dense.data(), n, nullptr, lo, sortable_key);
-        if (!std::isnan(a))
-            return between_ranks(a, lo + 1 < n ? b : a, frac, interp, form);
+            two_order_statistics(dense.data(), n, nullptr, at, sortable_key);
+        if (!std::isnan(a)) return picked(a, b);
     }
     dstd::Vector<double> x = nonnull_values(v);
     const bool is_float = v.type() == TypeId::Float64 ||
@@ -457,20 +619,16 @@ double quantile_ranked(dstd::Vector<double>& x, double q, Interpolation interp,
                        bool may_have_nan, QuantileForm form) {
     const std::size_t n = x.size();
     if (n == 0 || std::isnan(q)) return std::nan("");
-    const double pos = std::clamp(q, 0.0, 1.0) * static_cast<double>(n - 1);
-    const auto lo = static_cast<std::size_t>(pos);
-    double frac = pos - static_cast<double>(lo);
-    if (lo + 1 >= n) frac = 0.0;
-    const bool two_ranks =
-        interp == Interpolation::Linear || interp == Interpolation::Midpoint;
+    const auto [pos, lo, frac, one] = quantile_slot(n, q, interp, form);
     // The selection keys a NaN above every number and gives up when a rank
     // falls among the NaN cells, so it needs no scan for one.
-    if (two_ranks && n > (std::size_t{1} << 18) &&
-        parallel_backend_installed()) {
-        auto [a, b] =
-            two_order_statistics(x.data(), n, nullptr, lo, sortable_key);
+    if (n > (std::size_t{1} << 18) && parallel_backend_installed()) {
+        auto [a, b] = two_order_statistics(x.data(), n, nullptr,
+                                           one ? *one : lo, sortable_key);
         if (!std::isnan(a))
-            return between_ranks(a, lo + 1 < n ? b : a, frac, interp, form);
+            return one ? a
+                       : between_ranks(a, lo + 1 < n ? b : a, frac, interp,
+                                       form);
     }
     // NaN ranks above every number: sort the numbers and let the ranks past
     // them read NaN, so the sort never compares a NaN.
@@ -493,8 +651,8 @@ double quantile_ranked(dstd::Vector<double>& x, double q, Interpolation interp,
         case Interpolation::Midpoint:
             return between_ranks(rank(lo), rank(hi), frac, interp, form);
         case Interpolation::Nearest:
-            return rank(
-                std::min(static_cast<std::size_t>(std::round(pos)), n - 1));
+            return rank(std::min(
+                static_cast<std::size_t>(nearest_rank(pos, form)), n - 1));
         case Interpolation::Lower:
             return rank(lo);
         case Interpolation::Higher:
@@ -508,6 +666,73 @@ double quantile_ranked(dstd::Vector<double>& x, double q, Interpolation interp,
 double quantile_of(dstd::Vector<double>& x, double q, Interpolation interp,
                    bool may_have_nan, QuantileForm form) {
     return positive_zero(quantile_ranked(x, q, interp, may_have_nan, form));
+}
+
+namespace {
+
+// Ranks `t` and, when `two`, `t + 1` of the `m` numbers at `b` (no NaN) into
+// `a` and `c`, leaving `b` reordered. A sample brackets the ranks, one pass
+// counts the values below the bracket and keeps the few inside it, and only
+// those are selected; a bracket that misses the ranks selects in place.
+void select_ranks(double* b, std::size_t m, std::size_t t, bool two, double& a,
+                  double& c) {
+    constexpr std::size_t SMALL = 2048, SAMPLE = 256, REACH = 8;
+    if (m >= SMALL) {
+        std::array<double, SAMPLE> sample;
+        for (std::size_t i = 0; i < SAMPLE; ++i)
+            sample[i] = b[i * (m / SAMPLE)];
+        std::sort(sample.begin(), sample.end());
+        const std::size_t at = t * SAMPLE / m;
+        const double low = sample[at > REACH ? at - REACH : 0];
+        const double high = sample[std::min(SAMPLE - 1, at + REACH)];
+        dstd::Vector<double> inside;
+        inside.reserve(m / 8 + 64);
+        std::size_t below = 0;
+        for (std::size_t i = 0; i < m; ++i) {
+            const double v = b[i];
+            below += v < low;
+            if (v >= low && v <= high) inside.push_back(v);
+        }
+        const std::size_t last = t + (two ? 1 : 0);
+        if (below <= t && last < below + inside.size()) {
+            double* const h = inside.data();
+            const std::size_t k = t - below;
+            std::nth_element(h, h + k, h + inside.size());
+            a = h[k];
+            c = two ? *std::min_element(h + k + 1, h + inside.size()) : a;
+            return;
+        }
+    }
+    std::nth_element(b, b + t, b + m);
+    a = b[t];
+    c = two ? *std::min_element(b + t + 1, b + m) : a;
+}
+
+}  // namespace
+
+double select_quantile(dstd::Span<double> x, double q, Interpolation interp,
+                       QuantileForm form) {
+    const std::size_t n = x.size();
+    if (n == 0 || std::isnan(q)) return std::nan("");
+    const auto [pos, lo, frac, one] = quantile_slot(n, q, interp, form);
+    double* const b = x.data();
+    // NaN ranks above every number, as in the sorted path.
+    const auto numbers = static_cast<std::size_t>(
+        std::partition(b, b + n, [](double d) { return d == d; }) - b);
+    const std::size_t t = one ? *one : lo;
+    if (t >= numbers) return std::nan("");
+    const std::size_t hi = std::min(lo + 1, n - 1);
+    // The second rank is read only for the two-rank forms; past the numbers
+    // it is NaN.
+    const bool two = !one && hi != lo && hi < numbers;
+    double a = 0.0, c = 0.0;
+    select_ranks(b, numbers, t, two, a, c);
+    if (one) return positive_zero(a);
+    if (hi == lo)
+        c = a;
+    else if (hi >= numbers)
+        c = std::nan("");
+    return positive_zero(between_ranks(a, c, frac, interp, form));
 }
 
 double median(const Series& v) {

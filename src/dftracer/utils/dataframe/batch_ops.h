@@ -54,6 +54,9 @@ DataFrame take(const DataFrame& b, const Series& indices);
 /// Keep the rows where the bit-packed Bool `mask` (length == b.num_rows()) is
 /// true, across every column.
 DataFrame filter(const DataFrame& b, const Series& mask);
+/// The rows a Bool `mask` keeps with no index rule applied, and their
+/// positions in `b` as an Int64 column.
+DataFrame filter_raw(const DataFrame& b, const Series& mask, Series& positions);
 
 /// The `len` rows starting at `offset` (clamped to the row count), across every
 /// column.
@@ -153,6 +156,10 @@ class ConcatPlan {
 /// cannot be concatenated.
 dstd::Result<Series> concat_columns(dstd::Span<const Series* const> parts);
 
+/// @ref concat_columns for parts that are each FLAT: text is joined into one
+/// flat byte buffer, one task per part, in place of 16-byte views.
+dstd::Result<Series> concat_flat_columns(dstd::Span<const Series* const> parts);
+
 /// `s` as a JSON column: text quoted and escaped, numbers and bools as their
 /// JSON text; a null, NaN or infinity is null. A JSON column is shared as is.
 /// Nested columns are not supported and give nulls.
@@ -235,6 +242,11 @@ dstd::Result<DataFrame> fill_nan(const DataFrame& b, dftu_scalar value);
 /// error for a column type with no per-row value to key on.
 dstd::Result<DataFrame> unique(const DataFrame& b,
                                dstd::Span<const dstd::String> subset = {});
+
+/// The rows unique() keeps, as an Int64 Series of their positions, ascending.
+/// The errors of unique().
+dstd::Result<Series> unique_rows(const DataFrame& b,
+                                 dstd::Span<const dstd::String> subset = {});
 
 /// Stable lexicographic sort by several key columns, ascending or `descending`
 /// (nulls last in both directions, or first when `nulls_last` is false). A

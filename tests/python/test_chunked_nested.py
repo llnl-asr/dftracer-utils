@@ -61,7 +61,7 @@ OPS = {
 def test_a_nested_column_of_several_batches_stays_chunked(name):
     chunked = DataFrame.from_arrow(TABLE)[name]
     assert chunked.encoding == 5
-    out = pa.table(DataFrame.from_arrow(TABLE)).column(name)
+    out = pa.table(DataFrame.from_arrow(TABLE, rechunk=False)).column(name)
     assert out.type == TYPES[name]
     assert out.num_chunks == TABLE.column(name).num_chunks
 

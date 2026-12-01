@@ -66,6 +66,10 @@ AggStatePtr agg_in_first_seen_order(AggStatePtr st);
 /// itself.
 DataFrame agg_finalize_values(const AggState& st);
 
+/// The readout of a co-moment op (Corr, CovarPop, CovarSamp, RegrSlope,
+/// RegrIntercept, RegrR2) from one group's co-moments.
+double co_readout(AggOp op, const CoStat& c);
+
 /// The packed row a partitioned group-by scatters: its row index over the
 /// low word of its key hash, the key words, the value cells, and a null
 /// mask when a value column has one; `stride` words in all.

@@ -5,6 +5,7 @@
 // reverse, shift, top_k/bottom_k, sample. None is a lane kernel: the numeric
 // heavy lifting is delegated to argsort/topk_indices (SIMD) and take/filter.
 
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
@@ -409,9 +410,27 @@ Series reverse_impl(const Series& v) {
 // become null for any column type.
 Series shift_impl(const Series& v, std::int64_t n) {
     const std::int64_t len = v.length();
+    // A fixed-width column shifts as a run of nulls and a slice, joined once:
+    // one copy of the values and no list of row numbers.
+    if (n != 0 && len > 0 &&
+        (is_arithmetic_type(v.type()) || is_temporal_type(v.type()))) {
+        // Past either end every row is null; this also keeps -n defined.
+        const bool far = n >= len || n <= -len;
+        const std::int64_t k = far ? len : (n < 0 ? -n : n);
+        const Series nulls = null_column_like(v, k);
+        const Series kept = v.slice(n > 0 ? 0 : k, len - k);
+        if (nulls.valid() && kept.valid()) {
+            const Series* parts[2] = {n > 0 ? &nulls : &kept,
+                                      n > 0 ? &kept : &nulls};
+            dstd::Result<Series> joined = concat_columns(parts);
+            if (joined && joined->encoding() == Encoding::Flat)
+                return std::move(*joined);
+        }
+    }
+    const bool far = n >= len || n <= -len;
     dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(len));
     for (std::int64_t i = 0; i < len; ++i) {
-        const std::int64_t s = i - n;
+        const std::int64_t s = far ? -1 : i - n;
         idx[static_cast<std::size_t>(i)] = (s >= 0 && s < len) ? s : -1;
     }
     return v.take(idx);

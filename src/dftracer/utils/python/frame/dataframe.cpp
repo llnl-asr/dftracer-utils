@@ -20,6 +20,7 @@
 #include <dftracer/utils/dataframe/internal/frame_native.h>
 #include <dftracer/utils/dataframe/kernels/kernels.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/plan.h>
 #include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -47,6 +48,7 @@
 #include <dftracer/utils/python/frame/series.h>
 #include <dftracer/utils/python/runtime/task_handle.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -519,6 +521,42 @@ PyObject* DataFrame_filter(PyObject* self, PyObject* mask) {
     });
 }
 
+// _filter_positions(mask) -> (DataFrame, Int64 Series): the rows a Bool mask
+// keeps with no index rule applied, and their positions.
+PyObject* DataFrame_filter_positions(PyObject* self, PyObject* mask) {
+    DataFrameObject* b = as_native<DataFrameObject>(self);
+    if (!b) return nullptr;
+    const Series* m = dftracer::utils::python::frame::unwrap_vec_column(mask);
+    if (!m || m->type() != dataframe::TypeId::Bool) {
+        PyErr_SetString(PyExc_TypeError,
+                        "_filter_positions() expects a Bool Series mask");
+        return nullptr;
+    }
+    const Series mask_copy = m->share();
+    return guard([&]() -> PyObject* {
+        const DataFrame frame = to_dataframe(b);
+        if (mask_copy.length() != frame.num_rows()) {
+            PyErr_SetString(PyExc_ValueError,
+                            "_filter_positions: the mask length is not the "
+                            "frame's row count");
+            return nullptr;
+        }
+        Series positions;
+        DataFrame out = without_gil(frame.num_rows(), [&] {
+            return dataframe::filter_raw(frame, mask_copy, positions);
+        });
+        PyObject* rows = make_dataframe(std::move(out));
+        if (!rows) return nullptr;
+        PyObject* at = dftracer::utils::python::frame::wrap_vec_column(
+            std::move(positions));
+        if (!at) {
+            Py_DECREF(rows);
+            return nullptr;
+        }
+        return Py_BuildValue("NN", rows, at);
+    });
+}
+
 // query(dsl=None, *, group_by=None, aggs=None, select=None, order_by=None,
 // descending=False, limit=None) -> DataFrame: a query plan over this batch -
 // filter by the DSL predicate (a SIMD mask, pandas.query-style), group_by/aggs,
@@ -666,12 +704,20 @@ PyObject* DataFrame_take(PyObject* self, PyObject* seq) {
         return nullptr;
     // A take past the end would read outside the columns.
     const std::int64_t rows = to_dataframe(b).num_rows();
-    for (const std::int64_t i : idx) {
-        if (i >= rows) {
-            PyErr_SetString(PyExc_IndexError,
-                            "take: an index is at or past the frame's length");
-            return nullptr;
-        }
+    const std::int64_t top = dataframe::parallel_reduce<std::int64_t>(
+        static_cast<std::int64_t>(idx.size()), std::int64_t{1} << 18,
+        std::int64_t{-1},
+        [&](std::int64_t lo, std::int64_t hi) {
+            std::int64_t m = -1;
+            for (std::int64_t i = lo; i < hi; ++i)
+                m = std::max(m, idx[static_cast<std::size_t>(i)]);
+            return m;
+        },
+        [](std::int64_t x, std::int64_t y) { return std::max(x, y); });
+    if (top >= rows) {
+        PyErr_SetString(PyExc_IndexError,
+                        "take: an index is at or past the frame's length");
+        return nullptr;
     }
     return run_batch_op(
         b, [&](const DataFrame& frame) { return frame.take(idx); });
@@ -792,14 +838,25 @@ bool names_from_obj(
 PyObject* DataFrame_unique(PyObject* self, PyObject* args, PyObject* kwds) {
     DataFrameObject* b = as_native<DataFrameObject>(self);
     if (!b) return nullptr;
-    PyObject* subset_obj = Py_None;
-    if (!parse_kw<"|O">(args, kwds, {"subset"}, &subset_obj)) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> subset;
-    if (subset_obj != Py_None && !names_from_obj(subset_obj, subset))
-        return nullptr;
+    dftracer::utils::python::frame::SubsetArgs a;
+    if (!a.parse(args, kwds, names_from_obj)) return nullptr;
     return run_batch_op(b, [&](const DataFrame& frame) {
-        return dataframe::unique(frame, subset);
+        return dataframe::unique(frame, a.subset);
     });
+}
+
+PyObject* DataFrame_unique_rows(PyObject* self, PyObject* args,
+                                PyObject* kwds) {
+    DataFrameObject* b = as_native<DataFrameObject>(self);
+    if (!b) return nullptr;
+    dftracer::utils::python::frame::SubsetArgs a;
+    if (!a.parse(args, kwds, names_from_obj)) return nullptr;
+    auto out = dataframe::unique_rows(to_dataframe(b), a.subset);
+    if (!out) {
+        dftracer::utils::python::core::set_py_error(out.error());
+        return nullptr;
+    }
+    return dftracer::utils::python::frame::wrap_vec_column(std::move(*out));
 }
 
 PyObject* DataFrame_sort_by_multi(PyObject* self, PyObject* args,
@@ -1767,6 +1824,13 @@ PyMethodDef DataFrame_methods[] = {
      METH_VARARGS | METH_KEYWORDS,
      "unique(subset=None) -> DataFrame with duplicate rows removed (keep "
      "first), keyed on every column or on the subset names."},
+    {"_filter_positions", DataFrame_filter_positions, METH_O,
+     "_filter_positions(mask) -> (DataFrame, Int64 Series): the rows a Bool "
+     "mask keeps, with no index rule, and their positions."},
+    {"_unique_rows", DFTRACER_UTILS_PYCFUNCTION(DataFrame_unique_rows),
+     METH_VARARGS | METH_KEYWORDS,
+     "_unique_rows(subset=None) -> Int64 Series of the positions unique() "
+     "keeps, ascending."},
     {"drop_duplicates", DFTRACER_UTILS_PYCFUNCTION(DataFrame_unique),
      METH_VARARGS | METH_KEYWORDS,
      "drop_duplicates(subset=None) -> DataFrame with duplicate rows removed "
@@ -1954,12 +2018,13 @@ bool field_is_json(PyObject* obj, Py_ssize_t i) {
 }
 
 // A provider of __arrow_c_stream__ (a pyarrow Table or RecordBatchReader, a
-// polars frame): one chunk per batch, nothing joined or copied.
-PyObject* frame_from_arrow_stream(PyObject* obj) {
+// polars frame), with the columns that are not nested joined unless `rechunk`
+// is false (see dataframe_from_arrow_stream).
+PyObject* frame_from_arrow_stream(PyObject* obj, bool rechunk) {
     auto moved = dftracer::utils::python::core::take_arrow_stream(obj);
     if (!moved) return nullptr;
-    auto imported =
-        dftracer::utils::arrow::dataframe_from_arrow_stream(moved.get());
+    auto imported = dftracer::utils::arrow::dataframe_from_arrow_stream(
+        moved.get(), rechunk);
     if (!imported) {
         dftracer::utils::python::core::set_py_error(imported.error());
         return nullptr;
@@ -1970,9 +2035,12 @@ PyObject* frame_from_arrow_stream(PyObject* obj) {
 // vec_batch_from_arrow(table) -> DataFrame: import an Arrow table into vec
 // with no copy. Used to reconstruct a pickled DataFrame and to lift Arrow into
 // the native format.
-PyObject* vec_batch_from_arrow(PyObject* /*self*/, PyObject* obj) {
+PyObject* vec_batch_from_arrow(PyObject* /*self*/, PyObject* args) {
+    PyObject* obj = nullptr;
+    int rechunk = 1;
+    if (!PyArg_ParseTuple(args, "O|p", &obj, &rechunk)) return nullptr;
     if (PyObject_HasAttrString(obj, "__arrow_c_stream__"))
-        return frame_from_arrow_stream(obj);
+        return frame_from_arrow_stream(obj, rechunk != 0);
     PyObject* names = PyObject_GetAttrString(obj, "column_names");
     if (!names) return nullptr;
     Py_ssize_t n = PySequence_Size(names);
@@ -2089,9 +2157,10 @@ int init_dataframe(PyObject* m) {
     if (register_type(m, &DataFrameType, "DataFrame") < 0) return -1;
 
     static PyMethodDef defs[] = {
-        {"_dataframe_from_arrow", vec_batch_from_arrow, METH_O,
-         "vec_batch_from_arrow(table) -> DataFrame: import a pyarrow Table's "
-         "columns into a native vec batch."},
+        {"_dataframe_from_arrow", vec_batch_from_arrow, METH_VARARGS,
+         "_dataframe_from_arrow(table, rechunk=True) -> DataFrame: import a "
+         "pyarrow Table's columns into a native vec batch, each column that "
+         "is not nested joined into one buffer unless rechunk is false."},
         {"_dataframe_from_columns", dataframe_from_columns, METH_VARARGS,
          "_dataframe_from_columns(names, series) -> DataFrame of native "
          "Series."},

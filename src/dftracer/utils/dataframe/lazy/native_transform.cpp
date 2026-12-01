@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
+#include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/kernels/running.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazy/numeric.h>
+#include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -14,6 +17,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <memory>
 
 namespace dftracer::utils::dataframe {
@@ -94,6 +98,19 @@ class GroupTransformCore {
                 dstd::fatal("group transform: a non-numeric column");
             is_f32_[c] = cols[in_[c]].type() == TypeId::Float32;
         }
+        // Every group of the batch gets its cells before a parallel pass.
+        if (!starts && n > 0) {
+            const std::int32_t top = parallel_reduce<std::int32_t>(
+                rows, std::int64_t{1} << 16, 0,
+                [&](std::int64_t b, std::int64_t e) {
+                    std::int32_t m = 0;
+                    for (std::int64_t r = b; r < e; ++r)
+                        m = std::max(m, gid[r]);
+                    return m;
+                },
+                [](std::int32_t a, std::int32_t b) { return std::max(a, b); });
+            ensure(static_cast<std::size_t>(top));
+        }
         for (std::size_t c = 0; c < in_.size(); ++c) {
             const NumClass cls = classes_[c];
             const NumCells cells = read_cells(cols[in_[c]]);
@@ -101,6 +118,12 @@ class GroupTransformCore {
             dstd::Vector<std::uint8_t> ook(n, 1);
             NumClass produced = cls;
             WindowOverflow overflow;
+            if (!starts && run_chunked(c, cls, cells, gid, rows, ob.data(),
+                                       ook.data(), produced, overflow)) {
+                if (overflow.hit()) return overflow.error();
+                out.push_back(make_numeric(ob, ook, produced, declared_[c]));
+                continue;
+            }
             for (std::size_t r = 0; r < n; ++r) {
                 const auto g = static_cast<std::size_t>(gid[r]);
                 ensure(g);
@@ -120,6 +143,228 @@ class GroupTransformCore {
     }
 
    private:
+    // Rows of a chunk of the parallel pass.
+    static constexpr std::int64_t CHUNK_ROWS = std::int64_t{1} << 16;
+
+    // The kinds whose state a chunk can start fresh and then combine with
+    // the state its groups enter with.
+    static bool chunkable(GroupwiseOp kind) {
+        switch (kind) {
+            case GroupwiseOp::CumSum:
+            case GroupwiseOp::CumProd:
+            case GroupwiseOp::CumMax:
+            case GroupwiseOp::CumMin:
+            case GroupwiseOp::Diff:
+            case GroupwiseOp::FFill:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // Column `c` of a batch in parallel. Each chunk of rows first runs from
+    // fresh group states to find each group's end state; one pass in chunk
+    // order then gives every chunk the states its groups enter with, and each
+    // chunk runs its rows again from those. The rows get what one pass in row
+    // order gives. False, with no state changed, for a small batch, more
+    // groups than per-chunk tables can hold, a float sum or product, or an
+    // integer sum that overflows inside a chunk.
+    bool run_chunked(std::size_t c, NumClass cls, const NumCells& cells,
+                     const std::int32_t* gid, std::int64_t n, std::uint64_t* ob,
+                     std::uint8_t* ook, NumClass& produced,
+                     WindowOverflow& overflow) {
+        // A float product of a chunk can overflow or vanish where the row
+        // order does not (0 * inf), and a float sum adds with Kahan
+        // compensation in row order, as pandas does, so both keep the row
+        // loop.
+        if (!chunkable(kind_) || n < 2 * CHUNK_ROWS ||
+            !parallel_backend_installed() ||
+            ((kind_ == GroupwiseOp::CumProd || kind_ == GroupwiseOp::CumSum) &&
+             cls == NumClass::Float))
+            return false;
+        const std::int64_t chunks = (n + CHUNK_ROWS - 1) / CHUNK_ROWS;
+        const std::size_t groups = counts_.size();
+        if (static_cast<std::uint64_t>(chunks) * groups >
+            static_cast<std::uint64_t>(n))
+            return false;
+        struct Part {
+            dstd::Vector<std::int32_t> group;
+            dstd::Vector<TransformCell> state;
+            WindowOverflow overflow;
+            NumClass produced = NumClass::Signed;
+        };
+        dstd::Vector<Part> parts(static_cast<std::size_t>(chunks));
+        // Per chunk, the slot of each group in its Part, -1 before its row.
+        dstd::Vector<std::int32_t> slot(static_cast<std::size_t>(chunks) *
+                                        groups);
+        std::atomic<bool> local_overflow{false};
+        auto pass = [&](bool first) {
+            parallel_for(chunks, 1, [&](std::int64_t kb, std::int64_t ke) {
+                for (std::int64_t k = kb; k < ke; ++k) {
+                    Part& p = parts[static_cast<std::size_t>(k)];
+                    std::int32_t* sk =
+                        slot.data() + static_cast<std::size_t>(k) * groups;
+                    if (first) std::fill(sk, sk + groups, -1);
+                    const std::int64_t lo = k * CHUNK_ROWS;
+                    const std::int64_t hi = std::min(n, lo + CHUNK_ROWS);
+                    std::uint64_t scratch = 0;
+                    std::uint8_t scratch_ok = 1;
+                    if (first && light_first_pass()) {
+                        end_states(p, sk, c, cls, cells, gid, lo, hi);
+                        if (p.overflow.hit())
+                            local_overflow.store(true,
+                                                 std::memory_order_relaxed);
+                        continue;
+                    }
+                    for (std::int64_t r = lo; r < hi; ++r) {
+                        const auto g = static_cast<std::size_t>(gid[r]);
+                        TransformCell& st = chunk_state(p, sk, c, gid[r]);
+                        const auto i = static_cast<std::size_t>(r);
+                        p.produced =
+                            step(st, g, c, cls, cells.bits[i], cells.ok[i] != 0,
+                                 first ? scratch : ob[r],
+                                 first ? scratch_ok : ook[r], p.overflow);
+                    }
+                    if (first && p.overflow.hit())
+                        local_overflow.store(true, std::memory_order_relaxed);
+                }
+            });
+        };
+        pass(true);
+        if (local_overflow.load(std::memory_order_relaxed)) return false;
+        for (Part& p : parts) {
+            for (std::size_t j = 0; j < p.group.size(); ++j) {
+                TransformCell& entering =
+                    cell(static_cast<std::size_t>(p.group[j]), c);
+                const TransformCell end = p.state[j];
+                p.state[j] = entering;
+                combine(entering, end, cls, overflow);
+            }
+            p.overflow = WindowOverflow{};
+        }
+        pass(false);
+        for (const Part& p : parts)
+            if (p.overflow.hit()) {
+                overflow = p.overflow;
+                break;
+            }
+        produced = parts.back().produced;
+        return true;
+    }
+
+    // Whether the first pass can find a chunk's end states without the full
+    // step: a difference needs each group's last row, a sum its total.
+    bool light_first_pass() const {
+        return kind_ == GroupwiseOp::Diff || kind_ == GroupwiseOp::CumSum;
+    }
+
+    // Starts group `id` in a chunk's Part at its first row; returns its slot.
+    template <class Part>
+    DFTRACER_UTILS_NOINLINE std::int32_t add_chunk_group(
+        Part& p, std::size_t c, std::int32_t id) const {
+        const auto at = static_cast<std::int32_t>(p.group.size());
+        p.group.push_back(id);
+        TransformCell fresh{};
+        start(fresh, c);
+        p.state.push_back(fresh);
+        return at;
+    }
+
+    // The state of group `id` in a chunk's Part: one load and compare per row,
+    // the first row of a group goes to the cold start above.
+    template <class Part>
+    DFTRACER_UTILS_ALWAYS_INLINE TransformCell& chunk_state(
+        Part& p, std::int32_t* sk, std::size_t c, std::int32_t id) const {
+        std::int32_t& at = sk[static_cast<std::size_t>(id)];
+        if (at < 0) [[unlikely]]
+            at = add_chunk_group(p, c, id);
+        return p.state[static_cast<std::size_t>(at)];
+    }
+
+    // The end states of the rows [lo, hi) of a chunk for a kind that
+    // light_first_pass names, as the full step would leave them.
+    template <class Part>
+    void end_states(Part& p, std::int32_t* sk, std::size_t c, NumClass cls,
+                    const NumCells& cells, const std::int32_t* gid,
+                    std::int64_t lo, std::int64_t hi) const {
+        for (std::int64_t r = lo; r < hi; ++r) {
+            TransformCell& st = chunk_state(p, sk, c, gid[r]);
+            const auto i = static_cast<std::size_t>(r);
+            if (kind_ == GroupwiseOp::Diff) {
+                st.last = cells.bits[i];
+                st.last_ok = cells.ok[i] != 0;
+                ++st.seen;
+            } else if (cells.ok[i] == 0) {
+                continue;
+            } else if (cls == NumClass::Signed) {
+                st.step.sum_i.add(static_cast<std::int64_t>(cells.bits[i]));
+            } else if (cls == NumClass::Unsigned) {
+                st.step.sum_u.add(cells.bits[i]);
+            } else {
+                st.step.sum_f.add(dstd::bits_double(cells.bits[i]));
+            }
+        }
+        if (kind_ != GroupwiseOp::CumSum) return;
+        for (const TransformCell& st : p.state) {
+            if (cls == NumClass::Signed && st.step.sum_i.overflowed)
+                p.overflow.set("RUNNING_SUM", "int64");
+            if (cls == NumClass::Unsigned && st.step.sum_u.overflowed)
+                p.overflow.set("RUNNING_SUM", "uint64");
+        }
+    }
+
+    // `into`, the state of a group before a chunk, after the chunk's rows
+    // that ended in `end` (run from a fresh state).
+    void combine(TransformCell& into, const TransformCell& end, NumClass cls,
+                 WindowOverflow& overflow) const {
+        TransformCell::Step& a = into.step;
+        const TransformCell::Step& b = end.step;
+        const bool smallest = kind_ == GroupwiseOp::CumMin;
+        switch (kind_) {
+            case GroupwiseOp::CumSum:
+                if (cls == NumClass::Signed) {
+                    a.sum_i.add(b.sum_i.acc);
+                    if (a.sum_i.overflowed)
+                        overflow.set("RUNNING_SUM", "int64");
+                } else if (cls == NumClass::Unsigned) {
+                    a.sum_u.add(b.sum_u.acc);
+                    if (a.sum_u.overflowed)
+                        overflow.set("RUNNING_SUM", "uint64");
+                } else {
+                    a.sum_f.add(b.sum_f.acc);
+                }
+                break;
+            case GroupwiseOp::CumProd:
+                if (cls == NumClass::Signed)
+                    a.prod_i.mul(b.prod_i.acc);
+                else if (cls == NumClass::Unsigned)
+                    a.prod_u.mul(b.prod_u.acc);
+                else
+                    a.prod.mul(b.prod.acc);
+                break;
+            case GroupwiseOp::CumMax:
+            case GroupwiseOp::CumMin:
+                if (!b.ext.has) break;
+                if (cls == NumClass::Signed)
+                    a.ext.offer_i(b.ext.value.i, smallest);
+                else if (cls == NumClass::Unsigned)
+                    a.ext.offer_u(b.ext.value.u, smallest);
+                else
+                    a.ext.offer_f(b.ext.value.d, smallest);
+                break;
+            case GroupwiseOp::FFill:
+                if (b.fill.has) a.fill = b.fill;
+                break;
+            default:
+                break;
+        }
+        if (end.seen > 0) {
+            into.last = end.last;
+            into.last_ok = end.last_ok;
+        }
+        into.seen += end.seen;
+    }
+
     void ensure(std::size_t g) {
         if (g < counts_.size()) return;
         grow(g);
@@ -404,6 +649,39 @@ class GroupKeys {
         const NumCells cells = read_cells(col);
         const bool is_float = cls == NumClass::Float;
         g_single_numeric_key_rows.fetch_add(n, std::memory_order_relaxed);
+        // A long batch is numbered in parallel by value_ids (first-seen
+        // order, nulls one value, floats by value); only its distinct values
+        // then meet the shared map, in that order, so every id is the one the
+        // row-by-row loop gives.
+        constexpr std::size_t PARALLEL_ROWS = std::size_t{1} << 16;
+        ValueIds local;
+        if (!sorted_ && n >= PARALLEL_ROWS &&
+            static_cast<std::size_t>(col.length()) == n &&
+            parallel_backend_installed() && value_ids(*col.handle(), local)) {
+            dstd::Vector<std::int32_t> global(local.first.size());
+            for (std::size_t k = 0; k < local.first.size(); ++k) {
+                const auto r = static_cast<std::size_t>(local.first[k]);
+                if (cells.ok[r] == 0) {
+                    if (null_id_ < 0) null_id_ = groups_++;
+                    global[k] = null_id_;
+                    continue;
+                }
+                std::uint64_t bits = cells.bits[r];
+                if (is_float) bits = canonical_float_bits(bits);
+                auto it = word_ids_.find(bits);
+                if (it == word_ids_.end())
+                    it = word_ids_.emplace(bits, groups_++).first;
+                global[k] = static_cast<std::int32_t>(it->second);
+            }
+            const std::int32_t* ids = local.ids.data();
+            parallel_for(static_cast<std::int64_t>(n), std::int64_t{1} << 16,
+                         [&](std::int64_t b, std::int64_t e) {
+                             for (std::int64_t r = b; r < e; ++r)
+                                 gid[r] =
+                                     global[static_cast<std::size_t>(ids[r])];
+                         });
+            return;
+        }
         for (std::size_t r = 0; r < n; ++r) {
             const bool ok = cells.ok[r] != 0;
             std::uint64_t bits = cells.bits[r];
@@ -537,8 +815,13 @@ class TransformPassCursor : public Cursor {
           keys_state_(sorted) {}
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        if (pending_.rows > pending_at_) co_return MorselResult(take(max_rows));
         while (true) {
-            auto task = in_->next(max_rows);
+            // A hash pass reads large batches, so the parallel pass of the
+            // core has chunks to spread; the caller gets slices of its size.
+            const std::int64_t want =
+                sorted_ ? max_rows : std::max(max_rows, PASS_ROWS);
+            auto task = in_->next(want);
             auto m = co_await std::move(task).or_fail();
             if (!m) co_return MorselResult(dstd::nullopt);
             if (m->rows == 0) continue;
@@ -560,11 +843,31 @@ class TransformPassCursor : public Cursor {
             if (!columns) co_return columns.error();
             out.columns = std::move(*columns);
             if (keep_row_) out.columns.push_back(m->columns.back().share());
-            co_return MorselResult(std::move(out));
+            if (out.rows <= max_rows) co_return MorselResult(std::move(out));
+            pending_ = std::move(out);
+            pending_at_ = 0;
+            co_return MorselResult(take(max_rows));
         }
     }
 
    private:
+    static constexpr std::int64_t PASS_ROWS = std::int64_t{1} << 22;
+
+    // The next slice of at most `max_rows` rows of the pending results.
+    Morsel take(std::int64_t max_rows) {
+        const std::int64_t len =
+            std::min(max_rows, pending_.rows - pending_at_);
+        Morsel part;
+        part.rows = len;
+        for (const Series& col : pending_.columns)
+            part.columns.push_back(col.slice(pending_at_, len));
+        pending_at_ += len;
+        if (pending_at_ == pending_.rows) pending_ = Morsel{};
+        return part;
+    }
+
+    Morsel pending_;
+    std::int64_t pending_at_ = 0;
     dstd::UniquePtr<Cursor> in_;
     dstd::Vector<std::size_t> keys_;
     bool sorted_;

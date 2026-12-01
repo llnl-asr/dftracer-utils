@@ -20,63 +20,47 @@ HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
 namespace HWY_NAMESPACE {
 
-// `op` is validated at the ABI boundary (dftu_series_compare) before dispatch;
-// the trailing return is unreachable and satisfies -Wreturn-type.
-template <class D, class V>
-auto compare_mask(D, V v, V vr, std::int32_t op) {
-    switch (static_cast<CmpOp>(op)) {
-        case CmpOp::Gt:
-            return hwy::HWY_NAMESPACE::Gt(v, vr);
-        case CmpOp::Ge:
-            return hwy::HWY_NAMESPACE::Ge(v, vr);
-        case CmpOp::Lt:
-            return hwy::HWY_NAMESPACE::Lt(v, vr);
-        case CmpOp::Le:
-            return hwy::HWY_NAMESPACE::Le(v, vr);
-        case CmpOp::Eq:
-            return hwy::HWY_NAMESPACE::Eq(v, vr);
-        case CmpOp::Ne:
-            return hwy::HWY_NAMESPACE::Ne(v, vr);
+// Packs the compare result into `out` a 64-row word at a time, with the op
+// fixed at compile time. The compiler vectorizes the bit loop; Highway's mask
+// to bits step is slow where 64-bit lanes come two per vector.
+template <class T, class Op>
+HWY_INLINE void compare_bits_op(const T* p, std::int64_t n, T r,
+                                std::uint8_t* out, Op op) {
+    std::int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        std::uint64_t w = 0;
+        for (int j = 0; j < 64; ++j)
+            w |= static_cast<std::uint64_t>(op(p[i + j], r)) << j;
+        std::memcpy(out + (i >> 3), &w, 8);
     }
-    return hwy::HWY_NAMESPACE::Ne(v, vr);
+    for (; i < n; ++i)
+        if (op(p[i], r))
+            out[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
 }
 
-template <class T>
-bool compare_scalar(T a, T b, std::int32_t op) {
-    switch (static_cast<CmpOp>(op)) {
-        case CmpOp::Gt:
-            return a > b;
-        case CmpOp::Ge:
-            return a >= b;
-        case CmpOp::Lt:
-            return a < b;
-        case CmpOp::Le:
-            return a <= b;
-        case CmpOp::Eq:
-            return a == b;
-        case CmpOp::Ne:
-            return a != b;
-    }
-    return a != b;
-}
-
-// Vectorized compare that packs the boolean result into `out`. Bits are built
-// 64 at a time so every block store lands on a byte boundary regardless of the
-// lane count; the shorter tail is packed scalar. Lane j of block i sets bit
-// (i + j), matching the little-endian byte layout of the accumulator.
 template <class T>
 void compare_bits(const T* p, std::int64_t n, T r, std::int32_t op,
                   std::uint8_t* out) {
-    const hwy::HWY_NAMESPACE::ScalableTag<T> d;
-    const auto vr = hwy::HWY_NAMESPACE::Set(d, r);
-    std::int64_t i =
-        pack_mask_blocks(d, n, out, [&](std::int64_t row) HWY_ATTR {
-            return compare_mask(d, hwy::HWY_NAMESPACE::LoadU(d, p + row), vr,
-                                op);
-        });
-    for (; i < n; ++i)
-        if (compare_scalar(p[i], r, op))
-            out[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+    switch (static_cast<CmpOp>(op)) {
+        case CmpOp::Gt:
+            return compare_bits_op(p, n, r, out,
+                                   [](T a, T b) { return a > b; });
+        case CmpOp::Ge:
+            return compare_bits_op(p, n, r, out,
+                                   [](T a, T b) { return a >= b; });
+        case CmpOp::Lt:
+            return compare_bits_op(p, n, r, out,
+                                   [](T a, T b) { return a < b; });
+        case CmpOp::Le:
+            return compare_bits_op(p, n, r, out,
+                                   [](T a, T b) { return a <= b; });
+        case CmpOp::Eq:
+            return compare_bits_op(p, n, r, out,
+                                   [](T a, T b) { return a == b; });
+        case CmpOp::Ne:
+            return compare_bits_op(p, n, r, out,
+                                   [](T a, T b) { return a != b; });
+    }
 }
 
 void CompareI64(const void* p, std::int64_t n, dftu_scalar r, std::int32_t op,

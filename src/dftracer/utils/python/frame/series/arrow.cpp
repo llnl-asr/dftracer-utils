@@ -2,6 +2,7 @@
 #include <dftracer/utils/arrow/arrow.h>
 #include <dftracer/utils/arrow/stream.h>
 #include <dftracer/utils/common/config.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/python/core/arrow_helpers.h>
@@ -55,6 +56,9 @@ Series import_arrow_column(PyObject* obj) {
         return true;
     });
     Py_DECREF(capsules);
+    // Text is held as 16-byte views into the Arrow buffers (see
+    // dataframe_from_arrow_stream).
+    if (Series views = dataframe::text_views(col); views.valid()) return views;
     return col;
 }
 

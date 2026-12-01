@@ -812,6 +812,12 @@ PyMethodDef Series_methods[] = {
     {"_item_unlabelled", Series_item_unlabelled, METH_O,
      "_item_unlabelled(i) -> the element at position i; NotImplementedError "
      "on a Series with row labels."},
+    {"_arg_true", Series_arg_true, METH_NOARGS,
+     "_arg_true() -> Int64 Series of the positions where this Bool column is "
+     "true."},
+    {"_arg_topk", Series_arg_topk, METH_VARARGS,
+     "_arg_topk(k, largest) -> Int64 Series of the positions of the k largest "
+     "(or smallest) values, best first."},
     {"materialize", Series_materialize, METH_NOARGS,
      "Materialize any encoding to a new FLAT Series (gather)."},
     {"__class_getitem__", Series_class_getitem, METH_O | METH_CLASS,

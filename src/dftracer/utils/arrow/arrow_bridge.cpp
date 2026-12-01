@@ -199,6 +199,22 @@ void export_flat(const dftu_series& col, ArrowArray* array) {
     h->buffers[1] = buffer_or_null(col.data);
 }
 
+// Whether a VIEW column exports as plain text: it was plain text at import
+// and its bytes fit int32 offsets. Consumers then get the type the text had,
+// as the views are an engine layout.
+bool view_exports_plain(const dftu_series& col) {
+    if (!col.view_of_plain()) return false;
+    std::uint64_t total = 0;
+    const std::uint8_t* views = col.data.data();
+    for (std::int64_t i = 0; i < col.length; ++i) {
+        std::int32_t size;
+        std::memcpy(&size, views + static_cast<std::size_t>(i) * 16, 4);
+        total += static_cast<std::uint32_t>(size);
+    }
+    return total <=
+           static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+}
+
 // Buffers: validity, views, each data buffer, then the int64 sizes of the data
 // buffers that the C Data Interface requires last. All but the sizes alias the
 // column; the sizes live in `h`.
@@ -324,7 +340,12 @@ void export_array(const dftu_series& col, ArrowArray* array) {
         export_list(col, array);
     else if (col.type == TypeId::FixedSizeList)
         export_fixed_size_list(col, array);
-    else if (col.encoding == Encoding::View)
+    else if (col.encoding == Encoding::View && view_exports_plain(col)) {
+        Series flat{dftu_series_materialize(&col)};
+        if (!flat.valid()) dstd::fatal("to_arrow: cannot copy a view column");
+        export_array(*flat.handle(), array);
+        // The array holds the buffers of the copy.
+    } else if (col.encoding == Encoding::View)
         export_view(col, array);
     else if (is_varwidth(col.type) || is_varwidth_large(col.type))
         export_varwidth(col, array);
@@ -403,7 +424,7 @@ void set_type_in_place(const dftu_series& col, ArrowSchema* schema) {
                                     col.fixed_size());
     } else {
         ArrowType t = to_arrow_type(col.type);
-        if (col.encoding == Encoding::View)
+        if (col.encoding == Encoding::View && !view_exports_plain(col))
             t = col.type == TypeId::String ? NANOARROW_TYPE_STRING_VIEW
                                            : NANOARROW_TYPE_BINARY_VIEW;
         ArrowSchemaSetType(schema, t);
@@ -481,7 +502,10 @@ bool join_for_export(const dftu_series& col, Series& out) {
 // encodings, parameters and field names down to the last child.
 bool same_layout_of(const dftu_series& a, const dftu_series& b) {
     if (a.type != b.type || a.encoding != b.encoding ||
-        !a.params.same(a.type, b.params) || a.nested.size() != b.nested.size())
+        !a.params.same(a.type, b.params) ||
+        (a.encoding == Encoding::View &&
+         a.view_of_plain() != b.view_of_plain()) ||
+        a.nested.size() != b.nested.size())
         return false;
     for (std::size_t i = 0; i < a.nested.size(); ++i)
         if (a.nested[i].name != b.nested[i].name ||
@@ -581,7 +605,15 @@ dstd::Result<Series> conform_column(const Series& col,
     if (is_text_column(c.type)) {
         const bool want_view = std::strcmp(target.format, "vu") == 0 ||
                                std::strcmp(target.format, "vz") == 0;
-        if (want_view == (c.encoding == Encoding::View)) return col.share();
+        const bool exports_view =
+            c.encoding == Encoding::View && !view_exports_plain(c);
+        if (want_view == exports_view) return col.share();
+        if (want_view && c.encoding == Encoding::View) {
+            // The views as they are, exported as views.
+            auto* copy = new dftu_series(c);
+            copy->params.set_view_of_plain(copy->type, false);
+            return Series{copy};
+        }
         if (want_view) {
             dataframe::ViewBuilder builder;
             builder.reserve(c.length);

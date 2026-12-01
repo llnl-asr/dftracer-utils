@@ -44,6 +44,7 @@ Engine architecture and column encodings
   A kernel is written once and dispatched at runtime to the widest vector instruction set supported by the host CPU.
 - **Zero-copy Arrow export**: batches export through the Arrow C Data Interface without rebuilding cells.
   Data crosses into pandas or pyarrow without allocations.
+  The one copy is text that ``from_arrow`` read as ``string`` or ``binary``: the engine holds it as views and copies it back into that type.
   An empty result exports as a valid empty struct.
 - **Operators**: relational and reshape operations are native ``DataFrame`` methods that return ``DataFrame`` objects.
   These include ``join``, ``asof``, ``interval``, ``window``, ``gap_fill``, ``unnest``, ``explode``, ``melt``, ``pivot``, and ``concat``; see :doc:`../api/dataframe`.

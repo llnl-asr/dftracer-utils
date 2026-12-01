@@ -234,7 +234,7 @@ def test_a_joined_dictionary_keeps_the_nulls_of_an_empty_dictionary_chunk():
             pa.table({"x": _dictionary([None, None], [])}),
         ]
     )
-    s = DataFrame.from_arrow(table)["x"]
+    s = DataFrame.from_arrow(table, rechunk=False)["x"]
     assert s._joined_dictionary().to_list() == ["a", "b", None, None]
     assert _labels(s.to_pandas()) == ["a", "b", None, None]
 

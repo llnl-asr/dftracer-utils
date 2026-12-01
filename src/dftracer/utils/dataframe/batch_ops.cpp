@@ -2217,6 +2217,15 @@ static dstd::Result<DataFrame> sort_by_multi_raw(
             if (!one) return one.error();
             joined.push_back(std::move(*one));
             keys.push_back(&joined.back());
+        } else if (key.encoding() != Encoding::Flat &&
+                   !is_string_column(*key.handle())) {
+            // The row compare below reads a number key's data pointer.
+            Series flat = key.materialize();
+            if (!flat.valid())
+                return invalid_argument<
+                    "sort_by_multi: cannot read key column '{}'">(name);
+            joined.push_back(std::move(flat));
+            keys.push_back(&joined.back());
         } else {
             keys.push_back(&key);
         }

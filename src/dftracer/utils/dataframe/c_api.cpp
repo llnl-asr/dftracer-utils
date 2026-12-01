@@ -879,6 +879,7 @@ dftu_series* slice_unnamed(const dftu_series* col, std::int64_t offset,
     auto* out = new dftu_series();
     dftracer::utils::dataframe::adopt_type_from(*out, *col);
     out->encoding = col->encoding;
+    out->arrow_dictionary = col->arrow_dictionary;
     out->length = len;
     out->nested = col->nested;
     out->blobs = col->blobs;

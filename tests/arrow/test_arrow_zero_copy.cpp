@@ -51,7 +51,7 @@ TEST_SUITE("vec_arrow") {
         schema.release(&schema);
     }
 
-    TEST_CASE("selection exports as a dictionary array (no flatten)") {
+    TEST_CASE("a selection exports its rows, not a dictionary") {
         dstd::Vector<std::int64_t> v{5, 1, 9, 3, 7};
         Series col = Series::flat_i64(v.data(), 5);
         Series sel = filter_gt(col, 4);  // indices 0,2,4 -> values 5,9,7
@@ -60,20 +60,15 @@ TEST_SUITE("vec_arrow") {
         ArrowArray array;
         test_types::export_series(sel, &schema, &array);
 
-        CHECK(std::strcmp(schema.format, "l") == 0);  // int64 indices
-        REQUIRE(schema.dictionary != nullptr);
-        CHECK(std::strcmp(schema.dictionary->format, "l") == 0);  // int64 base
-        REQUIRE(array.dictionary != nullptr);
-        CHECK(array.length == 3);
-        CHECK(array.dictionary->length == 5);
-
-        const std::int64_t* idx =
+        CHECK(std::strcmp(schema.format, "l") == 0);
+        CHECK(schema.dictionary == nullptr);
+        CHECK(array.dictionary == nullptr);
+        REQUIRE(array.length == 3);
+        const std::int64_t* got =
             static_cast<const std::int64_t*>(array.buffers[1]);
-        const std::int64_t* dict =
-            static_cast<const std::int64_t*>(array.dictionary->buffers[1]);
-        CHECK(dict[idx[0]] == 5);
-        CHECK(dict[idx[1]] == 9);
-        CHECK(dict[idx[2]] == 7);
+        CHECK(got[0] == 5);
+        CHECK(got[1] == 9);
+        CHECK(got[2] == 7);
 
         array.release(&array);
         schema.release(&schema);

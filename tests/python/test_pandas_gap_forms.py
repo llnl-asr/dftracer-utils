@@ -1648,14 +1648,26 @@ def _same_outcome(want, got, ulps: int = 0) -> bool:
     return _nan_eq(got[2], want[2])
 
 
-@pytest.mark.skipif(not (_NUMPY_2 and _PANDAS_3), reason="NEP 50 and pandas 3 result types")
-@pytest.mark.filterwarnings("ignore::RuntimeWarning")
-@pytest.mark.parametrize("op", list(_ARITH_OPS))
-@pytest.mark.parametrize("dtype", list(_ARITH_DTYPES))
-def test_arithmetic_with_a_scalar_takes_numpys_type_and_values(dtype, op):
-    f = _ARITH_OPS[op]
+def _arith_matrix(test):
+    """Run ``test`` over every op and dtype as numpy 2 and pandas 3 type them."""
+    for mark in (
+        pytest.mark.parametrize("dtype", list(_ARITH_DTYPES)),
+        pytest.mark.parametrize("op", list(_ARITH_OPS)),
+        pytest.mark.filterwarnings("ignore::RuntimeWarning"),
+        pytest.mark.skipif(not (_NUMPY_2 and _PANDAS_3), reason="NEP 50 and pandas 3 result types"),
+    ):
+        test = mark(test)
+    return test
+
+
+def _arith_operands(dtype, op):
     p = pd.Series(_ARITH_DTYPES[dtype], dtype=dtype)
-    s = Series.from_pandas(p)
+    return _ARITH_OPS[op], p, Series.from_pandas(p)
+
+
+@_arith_matrix
+def test_arithmetic_with_a_scalar_takes_numpys_type_and_values(dtype, op):
+    f, p, s = _arith_operands(dtype, op)
     bad = []
     for k in _ARITH_SCALARS:
         for left, right, pf, sf in (
@@ -1670,14 +1682,9 @@ def test_arithmetic_with_a_scalar_takes_numpys_type_and_values(dtype, op):
     assert not bad, "\n".join(bad)
 
 
-@pytest.mark.skipif(not (_NUMPY_2 and _PANDAS_3), reason="NEP 50 and pandas 3 result types")
-@pytest.mark.filterwarnings("ignore::RuntimeWarning")
-@pytest.mark.parametrize("op", list(_ARITH_OPS))
-@pytest.mark.parametrize("dtype", list(_ARITH_DTYPES))
+@_arith_matrix
 def test_arithmetic_of_two_columns_takes_numpys_type_and_values(dtype, op):
-    f = _ARITH_OPS[op]
-    p = pd.Series(_ARITH_DTYPES[dtype], dtype=dtype)
-    s = Series.from_pandas(p)
+    f, p, s = _arith_operands(dtype, op)
     bad = []
     for other, values in _ARITH_DTYPES.items():
         if _pandas_only(dtype, op, other):
@@ -2354,9 +2361,6 @@ def test_a_scan_pandas_refuses_on_a_time_column_raises_type_error():
             getattr(Series.from_pandas(p), op)()
         with pytest.raises(TypeError, match=f"{op} takes no"):
             getattr(DataFrame.from_pandas(p.to_frame("c")), op)()
-    days = pd.Series([datetime.date(2024, 1, 1)], dtype="date32[pyarrow]")
-    with pytest.raises(TypeError, match="diff takes no date32 column"):
-        DataFrame.from_pandas(days.to_frame("d")).diff()
 
 
 @pytest.mark.parametrize("op", ["cumsum", "cumprod", "cummax", "cummin"])
@@ -2379,18 +2383,6 @@ def test_a_group_running_op_skips_a_nan_as_pandas(op, dtype):
         assert _nan_eq(getattr(f.group_by("k"), op)()["v"].to_list(), want.tolist())
 
 
-def test_a_date_diff_raises_type_error_on_every_form():
-    days = pd.Series(
-        [datetime.date(2024, 1, 1), datetime.date(2024, 1, 3)], dtype="date32[pyarrow]"
-    )
-    frame = DataFrame.from_pandas(pd.DataFrame({"k": [1, 1], "d": days}))
-    with pytest.raises(TypeError, match="diff takes no date32 column"):
-        Series.from_pandas(days).diff()
-    for grouped in (frame.group_by("k"), frame.lazy().group_by("k")):
-        with pytest.raises(TypeError, match="diff takes no date32 column"):
-            grouped.diff()
-
-
 def _plain(values) -> list:
     return [None if pd.isna(x) else x for x in values]
 
@@ -2411,6 +2403,13 @@ def test_a_group_op_over_a_bool_column_matches_pandas(op):
         # to_pandas gives a float column as numpy float64, never Float64.
         assert got.dtype == want.dtype or (op == "rank" and got.dtype == "float64")
         assert _plain(got) == _plain(want)
+
+
+def _group_results(frame, op, **kwargs):
+    """The eager and the collected lazy result of a group-by ``k`` op."""
+    for grouped in (frame.group_by("k"), frame.lazy().group_by("k")):
+        got = getattr(grouped, op)(**kwargs)
+        yield got.collect() if hasattr(got, "collect") else got
 
 
 @pytest.mark.parametrize("op", ["diff", "pct_change"])
@@ -2438,9 +2437,7 @@ def test_a_group_rank_takes_every_integer_as_pandas(dtype, values, method, ascen
     p = pd.DataFrame({"k": [1, 1, 1, 2, 2, 2], "v": np.array(values, dtype=dtype)})
     want = p.groupby("k")["v"].rank(method=method, ascending=ascending)
     frame = DataFrame.from_pandas(p)
-    for grouped in (frame.group_by("k"), frame.lazy().group_by("k")):
-        got = grouped.rank(method=method, ascending=ascending)
-        got = got.collect() if hasattr(got, "collect") else got
+    for got in _group_results(frame, "rank", method=method, ascending=ascending):
         assert got["v"].to_list() == want.tolist()
 
 
@@ -2458,7 +2455,213 @@ def test_a_group_rank_leaves_a_real_nan_out_of_the_count(method, ascending, dtyp
     )
     want = table.to_pandas().groupby("k")["f"].rank(method=method, ascending=ascending)
     frame = DataFrame.from_arrow(table)
-    for grouped in (frame.group_by("k"), frame.lazy().group_by("k")):
-        got = grouped.rank(method=method, ascending=ascending)
-        got = got.collect() if hasattr(got, "collect") else got
+    for got in _group_results(frame, "rank", method=method, ascending=ascending):
         assert _plain(got["f"].to_list()) == _plain(want.tolist())
+
+
+# Nanoseconds of each value, so a Duration of any unit compares with pandas.
+def _nanos(values):
+    return [None if pd.isna(v) else pd.Timedelta(v).value for v in values]
+
+
+def _temporal_frame(kind: str) -> pd.DataFrame:
+    """A two-key frame over a date32/date64/time32/time64 column."""
+    if kind.startswith("date"):
+        values = [
+            datetime.date(2024, 1, 1),
+            datetime.date(2024, 1, 3),
+            datetime.date(2024, 1, 2),
+            None,
+        ]
+    else:
+        values = [datetime.time(1), datetime.time(3), datetime.time(2), None]
+    return pd.DataFrame(
+        {"k": [1, 1, 2, 2], "v": pd.Series(values, dtype=pd.ArrowDtype(pa.type_for_alias(kind)))}
+    )
+
+
+_TEMPORAL_UNITS = {
+    "date32": 0,
+    "date64": 1,
+    "time32[s]": 0,
+    "time32[ms]": 1,
+    "time64[us]": 2,
+    "time64[ns]": 3,
+}
+
+
+@pytest.mark.parametrize(("kind", "unit"), sorted(_TEMPORAL_UNITS.items()))
+def test_a_temporal_diff_gives_the_duration_pandas_gives(kind, unit):
+    p = _temporal_frame(kind)
+    frame = DataFrame.from_pandas(p)
+    want = p["v"].diff()
+    got = Series.from_pandas(p["v"]).diff()
+    assert got.type == DType.DURATION
+    assert got.time_unit == unit
+    assert _nanos(got.to_pandas()) == _nanos(want)
+    assert _nanos(frame.diff()["v"].to_pandas()) == _nanos(want)
+    for out in _group_results(frame, "diff"):
+        assert out["v"].type == DType.DURATION
+        assert out["v"].time_unit == unit
+        assert _nanos(out["v"].to_pandas()) == _nanos(p.groupby("k")["v"].diff())
+
+
+@pytest.mark.parametrize(("kind", "unit"), sorted(_TEMPORAL_UNITS.items()))
+def test_a_lazy_column_diff_declares_the_duration_collect_gives(kind, unit):
+    from dftracer.utils import dftracer_utils_ext as ext
+
+    p = _temporal_frame(kind)
+    plan = DataFrame.from_pandas(p).lazy().select([col("v").diff().alias("v")])
+    declared = next(f[1:4] for f in ext.LazyFrame.output_schema(plan) if f[0] == "v")
+    got = plan.collect()["v"]
+    assert declared == (int(got.type), got.time_unit, got.timezone)
+    assert declared[0] == int(DType.DURATION)
+    assert declared[1] == unit
+
+
+@pytest.mark.parametrize("kind", sorted(_TEMPORAL_UNITS))
+def test_a_temporal_pct_change_raises_type_error(kind):
+    p = _temporal_frame(kind)["v"]
+    with pytest.raises(TypeError):
+        p.pct_change(fill_method=None)
+    with pytest.raises(TypeError, match="pct_change takes no"):
+        Series.from_pandas(p).pct_change()
+    plan = DataFrame.from_pandas(p.to_frame("v")).lazy()
+    with pytest.raises(TypeError, match="pct_change takes no"):
+        plan.with_columns(col("v").pct_change().alias("v"))
+
+
+@pytest.mark.parametrize("op", ["cumsum", "cumprod", "cummax", "cummin"])
+def test_a_bool_scan_matches_pandas(op):
+    p = pd.Series(pd.array([True, None, False, True], dtype="boolean"))
+    want = getattr(p, op)()
+    got = getattr(Series.from_pandas(p), op)()
+    assert got.type == (DType.BOOL if op in ("cummax", "cummin") else DType.INT64)
+    assert _plain(got.to_list()) == _plain(want.tolist())
+    frame = getattr(DataFrame.from_pandas(p.to_frame("b")), op)()["b"]
+    assert frame.type == got.type
+    assert _plain(frame.to_list()) == _plain(want.tolist())
+
+
+@pytest.mark.parametrize("op", ["cumsum", "cumprod", "cummax", "cummin"])
+def test_a_bool_lazy_scan_declares_the_type_collect_gives(op):
+    from dftracer.utils import dftracer_utils_ext as ext
+
+    p = pd.Series(pd.array([True, None, False, True], dtype="boolean"))
+    plan = (
+        DataFrame.from_pandas(p.to_frame("b")).lazy().select([getattr(col("b"), op)().alias("b")])
+    )
+    declared = next(f[1:4] for f in ext.LazyFrame.output_schema(plan) if f[0] == "b")
+    got = plan.collect()["b"]
+    assert declared == (int(got.type), got.time_unit, got.timezone)
+    assert declared[0] == int(DType.BOOL if op in ("cummax", "cummin") else DType.INT64)
+    assert _plain(got.to_list()) == _plain(getattr(p, op)().tolist())
+
+
+# A float NaN is a present value, and pandas fills over it like a null: a
+# forward (or backward) fill copies the nearest value across it, and a NaN with
+# no value before (after) it stays a NaN, never a null.
+_FILL_VALS = [1.0, float("nan"), float("nan"), 4.0, float("nan")]
+
+
+def _float_data(vals, dtype, make):
+    if make == "arrow":
+        return pa.array(vals, type=pa.float32() if dtype is np.float32 else pa.float64())
+    return np.array(vals, dtype=dtype)
+
+
+def _float_series(vals, dtype, make):
+    data = _float_data(vals, dtype, make)
+    if make == "arrow":
+        return Series.from_arrow(data), pd.Series(data.to_pandas())
+    return Series.from_numpy(data), pd.Series(data)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("make", ["arrow", "numpy"])
+@pytest.mark.parametrize("op", ["ffill", "bfill"])
+def test_a_series_fill_fills_over_a_float_nan(op, make, dtype):
+    s, p = _float_series(_FILL_VALS, dtype, make)
+    got = getattr(s, op)()
+    assert _nan_eq(got.to_list(), getattr(p, op)().tolist())
+    # A NaN stays a NaN: no row becomes a null.
+    assert got.is_null().to_list() == [False] * len(_FILL_VALS)
+
+
+def _keyed_nan_frame(dtype, make):
+    """The NaN fill values under two keys, ours and pandas'. Ours is built
+    from the Series so the NaN stays a NaN: a frame from pandas reads pandas'
+    float NaN as a null."""
+    s, p = _float_series(_FILL_VALS, dtype, make)
+    keys = [1, 1, 2, 2, 2]
+    df = DataFrame({"k": Series(keys), "v": s})
+    assert df["v"].is_null().to_list() == [False] * len(_FILL_VALS)
+    return df, pd.DataFrame({"k": keys, "v": p})
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("make", ["arrow", "numpy"])
+@pytest.mark.parametrize("op", ["ffill", "bfill"])
+def test_a_frame_fill_fills_over_a_float_nan(op, make, dtype):
+    df, p = _keyed_nan_frame(dtype, make)
+    got = getattr(df, op)()
+    assert _nan_eq(got["v"].to_list(), getattr(p, op)()["v"].tolist())
+    assert got["v"].is_null().to_list() == [False] * len(_FILL_VALS)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("make", ["arrow", "numpy"])
+@pytest.mark.parametrize("op", ["ffill", "bfill"])
+def test_a_group_fill_fills_over_a_float_nan(op, make, dtype):
+    df, p = _keyed_nan_frame(dtype, make)
+    want = getattr(p.groupby("k"), op)()["v"].tolist()
+    assert _nan_eq(getattr(df.group_by("k"), op)()["v"].to_list(), want)
+    lazy = getattr(df.lazy().group_by("k"), op)().collect()
+    assert _nan_eq(lazy["v"].to_list(), want)
+    # The one-column form of the same thing.
+    assert _nan_eq(getattr(df.group_by("k")["v"], op)().to_list(), want)
+
+
+def test_a_group_fill_over_a_nan_carries_across_stream_chunks():
+    # One group over many morsels: a chunk that ends inside the group hands
+    # the fill the value it reached, and a NaN before the first value stays.
+    n = 400
+    vals = [float("nan") if i % 7 == 3 else float(i) for i in range(n)]
+    vals[0] = float("nan")
+    p = pd.DataFrame({"k": [0] * n, "v": vals})
+    df = DataFrame.from_pandas(p)
+    want = p.groupby("k").ffill()["v"].tolist()
+    for budget, morsel in ((1, 7), (1 << 12, 64)):
+        got = df.lazy().memory_budget(budget).group_by("k").ffill().collect(morsel)
+        assert _nan_eq(got["v"].to_list(), want)
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_a_duration_pct_change_is_the_ratio_of_ticks(unit):
+    # A ratio does not depend on the unit: the same ticks in any of them give
+    # 2000 / 1000 - 1 and 4000 / 2000 - 1, rounded as pandas rounds it.
+    p = pd.Series(pd.to_timedelta([1000, 2000, 4000], unit=unit))
+    want = p.pct_change(fill_method=None)
+    got = Series.from_pandas(p).pct_change()
+    assert got.type == DType.FLOAT64
+    assert got.is_null().to_list() == [True, False, False]
+    for i, w in enumerate(want):
+        if not pd.isna(w):
+            assert got.to_list()[i] == pytest.approx(w, rel=1e-12)
+
+
+@pytest.mark.parametrize(("left", "right"), [("s", "ms"), ("ms", "s")])
+def test_a_time32_difference_of_two_units_takes_the_finer_one(left, right):
+    a = pd.Series([datetime.time(2), None], dtype=pd.ArrowDtype(pa.time32(left)))
+    b = pd.Series(
+        [datetime.time(1, 0, 0, 500000), datetime.time(1)], dtype=pd.ArrowDtype(pa.time32(right))
+    )
+    want = a - b
+    got = Series.from_pandas(a) - Series.from_pandas(b)
+    assert got.to_pandas().dtype == "timedelta64[ms]"
+    assert want.dtype == pd.ArrowDtype(pa.duration("ms"))
+    assert got.to_list() == want.tolist()[:1] + [None]
+    frame = DataFrame({"a": Series.from_pandas(a), "b": Series.from_pandas(b)}).lazy()
+    plan = frame.with_columns((col("a") - col("b")).alias("d"))
+    assert plan.collect()["d"].to_list() == got.to_list()
+    assert plan.collect_schema()["d"] == DType.DURATION

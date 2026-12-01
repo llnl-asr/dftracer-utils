@@ -4012,3 +4012,79 @@ TEST_CASE(
     DataFrame out = df.filter(mask);
     REQUIRE(out.num_rows() == 2);
 }
+
+TEST_CASE("a Bool scan counts its trues, as the group path does") {
+    // True, null, false, true.
+    dstd::Vector<std::uint8_t> bits{0b0000'1001};
+    dstd::Vector<std::uint8_t> valid{0b0000'1101};
+    for (const std::uint8_t* v :
+         {static_cast<const std::uint8_t*>(nullptr),
+          static_cast<const std::uint8_t*>(valid.data())}) {
+        Series in = Series::flat(TypeId::Bool, bits.data(), 4, v);
+        Series sum = dataframe::cumsum(in);
+        REQUIRE(sum.type() == TypeId::Int64);
+        CHECK(sum.data<std::int64_t>()[0] == 1);
+        CHECK(sum.data<std::int64_t>()[2] == 1);
+        CHECK(sum.data<std::int64_t>()[3] == 2);
+        CHECK(sum.is_null(1) == (v != nullptr));
+        Series prod = dataframe::cum_prod(in);
+        REQUIRE(prod.type() == TypeId::Int64);
+        CHECK(prod.data<std::int64_t>()[2] == 0);
+        CHECK(prod.data<std::int64_t>()[3] == 0);
+        Series hi = dataframe::cummax(in);
+        REQUIRE(hi.type() == TypeId::Bool);
+        CHECK(bit(hi, 0));
+        CHECK(bit(hi, 2));
+        CHECK(bit(hi, 3));
+        CHECK(hi.is_null(1) == (v != nullptr));
+        Series lo = dataframe::cummin(in);
+        REQUIRE(lo.type() == TypeId::Bool);
+        CHECK(bit(lo, 0));
+        CHECK_FALSE(bit(lo, 2));
+        CHECK_FALSE(bit(lo, 3));
+    }
+}
+
+TEST_CASE("a date or time diff is a Duration of its own unit") {
+    // A Date32 counts days, so its Duration counts seconds.
+    dstd::Vector<std::int32_t> days{0, 2, 9};
+    Series d32 = Series::flat(TypeId::Date32, days.data(), 3);
+    Series from_days = dataframe::diff(d32);
+    REQUIRE(from_days.type() == TypeId::Duration);
+    CHECK(from_days.handle()->time_unit() == TimeUnit::Second);
+    CHECK(from_days.is_null(0));
+    CHECK(from_days.data<std::int64_t>()[1] == 2 * 86400);
+    CHECK(from_days.data<std::int64_t>()[2] == 7 * 86400);
+
+    // A Date64 already counts milliseconds.
+    dstd::Vector<std::int64_t> ms{0, 2 * 86'400'000LL, 9 * 86'400'000LL};
+    Series d64 = Series::flat(TypeId::Date64, ms.data(), 3);
+    Series from_ms = dataframe::diff(d64);
+    REQUIRE(from_ms.type() == TypeId::Duration);
+    CHECK(from_ms.handle()->time_unit() == TimeUnit::Milli);
+    CHECK(from_ms.data<std::int64_t>()[1] == 2 * 86'400'000LL);
+    CHECK(from_ms.data<std::int64_t>()[2] == 7 * 86'400'000LL);
+
+    // A Time32 keeps the unit it stores, and a null row stays null.
+    dstd::Vector<std::int32_t> secs{3600, 10800, 7200};
+    dstd::Vector<std::uint8_t> valid{0b0000'0011};
+    Series t32 = Series::flat(TypeId::Time32, secs.data(), 3, valid.data());
+    t32.handle()->set_time_unit(TimeUnit::Second);
+    Series from_secs = dataframe::diff(t32);
+    REQUIRE(from_secs.type() == TypeId::Duration);
+    CHECK(from_secs.handle()->time_unit() == TimeUnit::Second);
+    CHECK(from_secs.data<std::int64_t>()[1] == 7200);
+    CHECK(from_secs.is_null(2));
+}
+
+TEST_CASE("a date minus a date is the Duration its diff carries") {
+    dstd::Vector<std::int32_t> a{1, 10};
+    dstd::Vector<std::int32_t> b{0, 3};
+    Series x = Series::flat(TypeId::Date32, a.data(), 2);
+    Series y = Series::flat(TypeId::Date32, b.data(), 2);
+    Series delta = dataframe::sub(x, y);
+    REQUIRE(delta.type() == TypeId::Duration);
+    CHECK(delta.handle()->time_unit() == TimeUnit::Second);
+    CHECK(delta.data<std::int64_t>()[0] == 86400);
+    CHECK(delta.data<std::int64_t>()[1] == 7 * 86400);
+}

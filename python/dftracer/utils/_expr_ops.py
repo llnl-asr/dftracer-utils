@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, cast
 
 from . import dftracer_utils_ext as _ext
 from ._dataframe import DataFrame
-from ._enums import EPOCH_NS, DType, dt_unit, rule_to_units
+from ._enums import DIFF_TAKES, DURATION_ONLY, EPOCH_NS, DType, dt_unit, refuse_scan, rule_to_units
 from ._eval import Columnar, Source, unwrap_source_columns
 from ._expr import (
     CAST_CODES,
@@ -92,6 +92,27 @@ def _plan_column(plan: LazyFrame, name: str) -> tuple[int, int]:
         f"dt: the column type of {name!r} is not known before the plan runs "
         "(after a data-dependent op); collect first"
     )
+
+
+# The temporal types each running op takes, as the Series methods refuse them.
+_SCAN_TAKES: dict[str, tuple[str, frozenset[DType]]] = {
+    "dftu.series.cumsum": ("cumsum", DURATION_ONLY),
+    "dftu.series.cum_prod": ("cumprod", frozenset()),
+    "dftu.series.pct_change": ("pct_change", DURATION_ONLY),
+    "dftu.series.diff": ("diff", DIFF_TAKES),
+}
+
+
+def _refuse_scan_on_plan(plan: LazyFrame, name: str, op: str) -> None:
+    """Raise ``TypeError`` at plan time for a running op over a temporal
+    column it does not take; an untyped column waits for collect."""
+    entry = _SCAN_TAKES.get(op)
+    if entry is None:
+        return
+    for column, kind, _unit, _zone in _ext.LazyFrame.output_schema(plan):
+        if column == name:
+            refuse_scan(DType(kind), *entry)
+            return
 
 
 def _number(value: Scalar | None, op: str) -> Scalar:
@@ -271,6 +292,7 @@ def lower_column_ops(plan: LazyFrame, expr: Expr) -> tuple[LazyFrame, Expr, list
             kind, time_unit = _plan_column(plan, name)
             spec = resolve_round(spec, dt_unit(kind, time_unit, spec.unit))
         if spec.over is None:
+            _refuse_scan_on_plan(plan, name, spec.op)
             plan = _ext.LazyFrame._column_op(
                 plan, name, spec.op, column2=column2, a=spec.a, b=spec.b, text=spec.text
             )

@@ -314,6 +314,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
   A `cumsum`, `cumprod` or `pct_change` that pandas refuses, such as a `cumsum` of a timestamp, now raises `TypeError`, where the column was dropped.
 - Fix `Series.cumsum`, `Series.diff` and `DataFrame.cumsum`, `diff`, `cummax` and `cummin` over a Duration or Timestamp column, which failed or kept the column unchanged, to give the Duration or Timestamp that pandas gives.
   A scan that pandas refuses, such as a `cumsum` of a timestamp, raises `TypeError`.
+- Fix `diff` of a date or time column, which raised `TypeError`, to give a Duration as pandas gives, in `Series`, `DataFrame` and `group_by`.
+  A Date32 diff counts seconds, a Date64 diff milliseconds and a time diff its own unit.
+- Fix `cumsum`, `cumprod`, `cummax` and `cummin` of a Bool `Series` or `DataFrame` column, which failed, to give Int64 for a sum or product and Bool for a max or min.
+- Fix `ffill` and `bfill` of a float column with a NaN, which kept the NaN, to fill over it as pandas does, also in `group_by`.
+- Make `Series.pct_change` and `col(...).pct_change()` of a date or time column raise `TypeError`, where they failed inside the kernel, and refuse a `col(...)` running op that pandas refuses when the plan is built.
+- Fix a lazy `group_by` `diff` and `pct_change` over a column with no declared type, which failed for a Duration and gave numbers for a Bool, to give the Duration ratio and refuse the Bool.
 - Fix `pct_change` of a ratio that is not exact, such as 3 to 7, which was 1 to 6 units in the last place off the pandas value, and keep a Float32 column Float32, as pandas does, where it gave Float64.
 - Make `Series.where`, `Series.mask` and `if_else` with a number on a temporal column raise an error, where they gave raw float ticks, and make `unstack(fill_value=0)` on a temporal column raise the `Invalid fill_value` error.
   A NaN `other` of any float type in `Series.where` or `Series.mask` on a temporal column gives a null, as pandas gives NaT.

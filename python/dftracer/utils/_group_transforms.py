@@ -83,9 +83,9 @@ class GroupTransforms(Generic[R]):
         return self._transform("shift", periods)
 
     def diff(self) -> R:
-        """Each value minus the one before it within its group; a Timestamp or
-        Duration column gives a Duration of its unit. A date, time or Bool
-        column raises ``TypeError``."""
+        """Each value minus the one before it within its group; every temporal
+        column gives a Duration (its own unit, seconds for a Date32 and
+        milliseconds for a Date64). A Bool column raises ``TypeError``."""
         self._refuse_temporal("diff", DIFF_TAKES)
         self._refuse_bool("diff")
         return self._transform("diff")

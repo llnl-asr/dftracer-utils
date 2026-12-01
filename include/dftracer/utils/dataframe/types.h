@@ -41,19 +41,18 @@ enum class TypeId : std::int32_t {
     Float16,
     /// Days since the Unix epoch, stored as Int32 (physical_type()).
     /// Compare/sort/min/max/group_by/hash dispatch on that Int32 value and
-    /// keep the Date32 tag on the result. Arithmetic is refused (see
-    /// arithmetic.cpp): Date32/Date64 carry no `DataType::time_unit`, so a
-    /// day offset or a date difference has no Duration granularity to land
-    /// on without inventing one.
+    /// keep the Date32 tag on the result. A date minus a date of the same
+    /// type is a Duration in seconds (a day is 86400); other arithmetic is
+    /// refused, as a day offset has no `DataType::time_unit` to land on.
     Date32,
     /// Milliseconds since the Unix epoch, stored as Int64 (physical_type()).
-    /// Same compute and arithmetic behavior as Date32.
+    /// Same compute and arithmetic behavior as Date32; its difference is a
+    /// Duration in milliseconds.
     Date64,
     /// Time of day since midnight in `DataType::time_unit` (Second or Milli),
     /// stored as Int32 (physical_type()). Same compute behavior as Date32.
-    /// Arithmetic is refused: Time64 (see below) covers Time arithmetic at
-    /// Micro/Nano granularity; extending it to Time32's Int32 physical
-    /// storage needs cross-width widening this engine does not build yet.
+    /// A Time32 minus a Time32 is a Duration of the finer unit; other
+    /// arithmetic is refused (Time64, below, covers it at Micro/Nano).
     Time32,
     /// Time of day since midnight in `DataType::time_unit` (Micro or Nano),
     /// stored as Int64 (physical_type()). Same compute behavior as Date32.
@@ -623,8 +622,8 @@ constexpr TypeId physical_type(TypeId t) noexcept {
 /// physical_type() maps each to Int32 or Int64, so compare/sort/min/max/
 /// group_by/hash work on the exact value via that mapping. Arithmetic among
 /// Timestamp/Duration/Time64 follows the rule table in temporal_arith.h (see
-/// Timestamp's and Duration's doc comments above); Date32/Date64/Time32
-/// arithmetic stays refused (see arithmetic.cpp).
+/// Timestamp's and Duration's doc comments above); Date32/Date64/Time32 take
+/// only a difference of the same type.
 constexpr bool is_temporal_type(TypeId t) noexcept {
     return t != TypeId::Map && physical_type(t) != t;
 }

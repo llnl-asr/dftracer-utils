@@ -35,6 +35,7 @@
 #include <dftracer/utils/dataframe/internal/run_counters.h>
 #include <dftracer/utils/dataframe/internal/schema_types.h>  // dftu_schema
 #include <dftracer/utils/dataframe/internal/spill.h>  // external-merge spill
+#include <dftracer/utils/dataframe/internal/temporal_arith.h>
 #include <dftracer/utils/dataframe/join.h>            // HashJoin (join cursor)
 #include <dftracer/utils/dataframe/kernels/field_stat.h>  // field_stat_reduce (SIMD)
 #include <dftracer/utils/dataframe/lazy/cursors.h>
@@ -3568,13 +3569,12 @@ DataType unpivot_value_type(const Schema& in,
     return scalar(TypeId::Unknown);
 }
 
-// The column a `dftu.frame.column_op` of floordiv, mod or pow writes, typed as
-// the kernel gives it (kernels/arithmetic_extra.cpp): numpy's result type of
-// two columns (Int8 for two Bool), the weak-scalar rule for a number. Float64
-// for pct_change (Float32 for a Float32 column). Nothing for any other op,
-// which keeps its input type.
-static dstd::Optional<Field> column_op_arith_field(const FrameOp& o,
-                                                   const Schema& in) {
+// The column a `dftu.frame.column_op` writes where the kernel changes its
+// type, as the kernel types it: numpy's result type for floordiv, mod and pow,
+// Float64 (or Float32) for pct_change, Int64 for a Bool running sum or product
+// and a Duration for a temporal diff. Nothing for an op that keeps the type.
+static dstd::Optional<Field> column_op_field(const FrameOp& o,
+                                             const Schema& in) {
     if (o.name != "dftu.frame.column_op" || !o.args ||
         o.args->strings_at(1).empty() || o.args->strings_at(2).empty())
         return dstd::nullopt;
@@ -3586,6 +3586,22 @@ static dstd::Optional<Field> column_op_arith_field(const FrameOp& o,
             name,
             scalar(f && f->type.id == TypeId::Float32 ? TypeId::Float32
                                                       : TypeId::Float64),
+            true};
+    }
+    // A Bool column's running max or min stays Bool, so only its sum and
+    // product are here.
+    if (op == "dftu.series.cumsum" || op == "dftu.series.cum_prod") {
+        const dstd::String& name = o.args->strings_at(1).front();
+        const Field* f = find_field(in, name);
+        if (!f || f->type.id != TypeId::Bool) return dstd::nullopt;
+        return Field{name, scalar(TypeId::Int64), true};
+    }
+    if (op == "dftu.series.diff") {
+        const dstd::String& name = o.args->strings_at(1).front();
+        const Field* f = find_field(in, name);
+        if (!f || !is_temporal_type(f->type.id)) return dstd::nullopt;
+        return Field{
+            name, duration_of(date_diff_unit(f->type.id, f->type.time_unit())),
             true};
     }
     const bool binary = op == "dftu.series.floordiv" ||
@@ -3801,8 +3817,7 @@ Schema out_types(const LazyOp& op, Schema in) {
             },
             [&](const FrameOp& o) {
                 Schema out;
-                const dstd::Optional<Field> arith =
-                    column_op_arith_field(o, in);
+                const dstd::Optional<Field> arith = column_op_field(o, in);
                 for (std::size_t i = 0; i < o.out_names.size(); ++i) {
                     const dstd::String& name = o.out_names[i];
                     if (i < o.out_types.size()) {

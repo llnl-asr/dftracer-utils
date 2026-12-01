@@ -865,8 +865,8 @@ TEST_SUITE("dataframe_types_compute") {
     }
 
     TEST_CASE(
-        "Date32 arithmetic stays refused: no TimeUnit to reconcile "
-        "against a Duration tick") {
+        "Date32 arithmetic: a sum stays refused, its diff is a Duration in "
+        "seconds") {
         dstd::Vector<std::int32_t> days = {100, 200};
         Series a = Series::flat(TypeId::Date32, days.data(), 2);
         Series b = Series::flat(TypeId::Date32, days.data(), 2);
@@ -874,7 +874,8 @@ TEST_SUITE("dataframe_types_compute") {
         Series sum = a.add(b);
         CHECK_FALSE(sum.valid());
         Series diff = a.sub(b);
-        CHECK_FALSE(diff.valid());
+        REQUIRE(diff.valid());
+        check_time_result(diff, TypeId::Duration, TimeUnit::Second, 0);
     }
 
     TEST_CASE(

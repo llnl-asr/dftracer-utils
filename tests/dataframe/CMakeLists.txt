@@ -31,6 +31,7 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_nested_take_where.cpp test_nested_view.cpp
                            test_groupby_scale.cpp
                            test_group_by_memory.cpp
+                           test_group_transform_unknown_types.cpp
                            test_float_keys.cpp
                            test_string_simd.cpp test_string_match.cpp test_expr_string_methods.cpp
                            test_concat_text.cpp test_concat_edge_types.cpp test_struct_concat_by_name.cpp

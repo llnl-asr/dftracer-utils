@@ -176,7 +176,7 @@ def refuse_scan(dtype: DType, op: str, takes: FrozenSet[DType] = frozenset()) ->
 
 
 DURATION_ONLY = frozenset({DType.DURATION})
-DIFF_TAKES = frozenset({DType.TIMESTAMP, DType.DURATION})
+DIFF_TAKES = _TEMPORALS
 
 
 _SIGNED_BY_BITS = {bits: t for t, bits in _SIGNED_BITS.items()}

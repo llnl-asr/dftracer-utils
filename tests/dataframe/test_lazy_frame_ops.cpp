@@ -856,6 +856,69 @@ TEST_SUITE("lazy frame ops") {
         CHECK(i64_col(dftu_utils_test::ok(hg.bfill()), "a") ==
               dstd::Vector<I>{2, 1, 2, NI, NI});
 
+        // A float NaN is a present value that pandas fills over: the group
+        // fills it, and a NaN with nothing before it in its group stays one.
+        constexpr double NAN_V = std::numeric_limits<double>::quiet_NaN();
+        DataFrame holes_f = test_types::frame(
+            {"k", "b"},
+            Series::strings(dftu_utils_test::span_of<dstd::StringView>(
+                {"x", "y", "x", "x", "y"})));
+        const double fv[5] = {NAN_V, NAN_V, 2.0, NAN_V, 3.0};
+        holes_f.columns.push_back(
+            Series::flat_f64(fv, 5, static_cast<const std::uint8_t*>(nullptr)));
+        GroupBy fg = holes_f.group_by({"k"});
+        const dstd::Vector<D> filled =
+            f64_col(dftu_utils_test::ok(fg.ffill()), "b");
+        REQUIRE(filled.size() == 5);
+        const bool nan0 = filled[0].has_value() && std::isnan(*filled[0]);
+        const bool nan1 = filled[1].has_value() && std::isnan(*filled[1]);
+        CHECK(nan0);
+        CHECK(nan1);
+        CHECK(filled[2] == 2.0);
+        CHECK(filled[3] == 2.0);
+        CHECK(filled[4] == 3.0);
+
+        // A tiny budget cuts the stream inside the group: the fill carries
+        // across the cut, and a NaN before the group's first value stays one.
+        constexpr std::int64_t N = 300;
+        dstd::Vector<std::int64_t> nk;
+        dstd::Vector<double> nv;
+        for (std::int64_t i = 0; i < N; ++i) {
+            nk.push_back(0);
+            nv.push_back(i % 7 == 3 ? NAN_V : static_cast<double>(i));
+        }
+        nv[0] = NAN_V;
+        const DataFrame stream =
+            test_types::frame({"k", "v"}, Series::flat_i64(nk.data(), N),
+                              Series::flat_f64(nv.data(), N));
+        dstd::Vector<D> want_stream;
+        bool have = false;
+        double cur = 0.0;
+        for (std::int64_t i = 0; i < N; ++i) {
+            const double x = nv[static_cast<std::size_t>(i)];
+            if (!std::isnan(x)) {
+                have = true;
+                cur = x;
+            }
+            want_stream.push_back(have ? D(cur) : D(NAN_V));
+        }
+        const dstd::Vector<D> cut = f64_col(
+            run(dftu_utils_test::ok(
+                    stream.lazy().memory_budget(1).group_by({"k"}).ffill())
+                    .collect(7)),
+            "v");
+        REQUIRE(cut.size() == static_cast<std::size_t>(N));
+        std::size_t differs = 0;
+        for (std::size_t i = 0; i < cut.size(); ++i) {
+            const bool same =
+                want_stream[i].has_value() == cut[i].has_value() &&
+                (!cut[i].has_value() ||
+                 (std::isnan(*want_stream[i]) ? std::isnan(*cut[i])
+                                              : *want_stream[i] == *cut[i]));
+            if (!same) ++differs;
+        }
+        CHECK(differs == 0);
+
         // The lazy object builds the same plan; the eager one collects it.
         LazyGroupBy lg = df.lazy().group_by({"k"});
         CHECK(i64_col(run(dftu_utils_test::ok(lg.cumsum()).collect()), "a") ==

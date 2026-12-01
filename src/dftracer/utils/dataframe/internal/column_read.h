@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/decimal.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/string.h>
@@ -336,6 +337,14 @@ inline bool try_cell_f64(const dftu_series* c, std::int64_t i, double& out) {
     if (!find_leaf(c, i)) return false;
     out = cell_f64(c, i);
     return true;
+}
+
+/// Whether row `i` of `c` is missing for a fill: null, or a Float16/32/64
+/// NaN, which pandas fills over.
+inline bool cell_is_na(const dftu_series* c, std::int64_t i) {
+    if (!is_float_id(c->type)) return cell_is_null(c, i);
+    double v = 0.0;
+    return !try_cell_f64(c, i, v) || v != v;
 }
 
 /// @ref cell_i64 of row `i` into `out`, as @ref try_cell_f64.

@@ -3571,8 +3571,10 @@ DataType unpivot_value_type(const Schema& in,
 
 // The column a `dftu.frame.column_op` writes where the kernel changes its
 // type, as the kernel types it: numpy's result type for floordiv, mod and pow,
-// Float64 (or Float32) for pct_change, Int64 for a Bool running sum or product
-// and a Duration for a temporal diff. Nothing for an op that keeps the type.
+// Float64 (or a Float32 or Float16 column's own type) for pct_change, the
+// 64-bit type of the column's sign for a running sum or product (Int64 for a
+// Bool one) and the column's difference type, or a Duration for a temporal
+// one, for a diff.
 static dstd::Optional<Field> column_op_field(const FrameOp& o,
                                              const Schema& in) {
     if (o.name != "dftu.frame.column_op" || !o.args ||
@@ -3582,27 +3584,34 @@ static dstd::Optional<Field> column_op_field(const FrameOp& o,
     if (op == "dftu.series.pct_change") {
         const dstd::String& name = o.args->strings_at(1).front();
         const Field* f = find_field(in, name);
-        return Field{
-            name,
-            scalar(f && f->type.id == TypeId::Float32 ? TypeId::Float32
-                                                      : TypeId::Float64),
-            true};
+        const bool narrow = f && (f->type.id == TypeId::Float32 ||
+                                  f->type.id == TypeId::Float16);
+        return Field{name, scalar(narrow ? f->type.id : TypeId::Float64), true};
     }
     // A Bool column's running max or min stays Bool, so only its sum and
     // product are here.
     if (op == "dftu.series.cumsum" || op == "dftu.series.cum_prod") {
         const dstd::String& name = o.args->strings_at(1).front();
         const Field* f = find_field(in, name);
-        if (!f || f->type.id != TypeId::Bool) return dstd::nullopt;
-        return Field{name, scalar(TypeId::Int64), true};
+        if (!f) return dstd::nullopt;
+        if (f->type.id == TypeId::Bool)
+            return Field{name, scalar(TypeId::Int64), true};
+        const TypeId to = running_type(f->type.id);
+        if (to == f->type.id) return dstd::nullopt;
+        return Field{name, scalar(to), true};
     }
     if (op == "dftu.series.diff") {
         const dstd::String& name = o.args->strings_at(1).front();
         const Field* f = find_field(in, name);
-        if (!f || !is_temporal_type(f->type.id)) return dstd::nullopt;
-        return Field{
-            name, duration_of(date_diff_unit(f->type.id, f->type.time_unit())),
-            true};
+        if (!f) return dstd::nullopt;
+        if (is_temporal_type(f->type.id))
+            return Field{
+                name,
+                duration_of(date_diff_unit(f->type.id, f->type.time_unit())),
+                true};
+        const TypeId to = diff_type(f->type.id);
+        if (to == f->type.id) return dstd::nullopt;
+        return Field{name, scalar(to), true};
     }
     const bool binary = op == "dftu.series.floordiv" ||
                         op == "dftu.series.mod" || op == "dftu.series.pow";
@@ -5664,22 +5673,16 @@ LazyFrame LazyFrame::frame_op(dstd::String name, OpArgs args,
 }
 
 // The type the composed window plan gives a transform of a column of type
-// `in`: the running sum widens to 64 bits of the column's sign, the running
-// product to Int64 (Uint64 stays unsigned; a product wraps), the extremes,
-// shift and fill keep the column's type, and a difference is an integer
-// unless the column is a float.
-static TypeId native_out_type(GroupwiseOp kind, TypeId in, NumClass cls) {
+// `in`: the running sum and product take the 64-bit type of the column's sign
+// (a float keeps its width), the extremes, shift and fill keep the column's
+// type, and a difference takes the column's difference type.
+static TypeId native_out_type(GroupwiseOp kind, TypeId in) {
     switch (kind) {
         case GroupwiseOp::CumSum:
-            return cls == NumClass::Float      ? TypeId::Float64
-                   : cls == NumClass::Unsigned ? TypeId::Uint64
-                                               : TypeId::Int64;
         case GroupwiseOp::CumProd:
-            return cls == NumClass::Float ? TypeId::Float64
-                   : in == TypeId::Uint64 ? TypeId::Uint64
-                                          : TypeId::Int64;
+            return running_type(in);
         case GroupwiseOp::Diff:
-            return cls == NumClass::Float ? TypeId::Float64 : TypeId::Int64;
+            return diff_type(in);
         default:
             return in;
     }
@@ -5743,7 +5746,7 @@ dstd::Optional<LazyFrame> native_group_transform(
             NumClass cls = NumClass::Signed;
             const Field* src = find_field(in, f.name);
             if (!src || !num_class(src->type.id, cls)) return dstd::nullopt;
-            out = native_out_type(kind, src->type.id, cls);
+            out = native_out_type(kind, src->type.id);
         }
         out_names.push_back(f.name);
         out_types.push_back(scalar(out));

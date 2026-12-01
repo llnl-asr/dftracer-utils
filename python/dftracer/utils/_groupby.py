@@ -421,12 +421,11 @@ class GroupBy(GroupTransforms[DataFrame]):
                 )
 
     def _retype(self, out: DataFrame, kind: str, filled: bool) -> DataFrame:
-        """The dtype pandas gives a transform of an integer column: shift,
-        diff and the rolling windows are float64 (a shift with a fill value
-        keeps the integers). The running product of an integer column is
-        float64, where pandas keeps int64 (and wraps past its range); it is
-        exact up to 2**53."""
-        floats = (kind in ("shift", "diff") and not filled) or kind.startswith("rolling_")
+        """The dtype pandas gives a transform of an integer column: a shift and
+        the rolling windows are float64 (a shift with a fill value keeps the
+        integers). A diff and the running scans already give the type pandas
+        gives, so they take no cast."""
+        floats = (kind == "shift" and not filled) or kind.startswith("rolling_")
         if not floats:
             return out
         ints = [n for n in out._names() if self._col(out, n).dtype.is_integer]
@@ -434,8 +433,8 @@ class GroupBy(GroupTransforms[DataFrame]):
             if name in self._keys or name not in self._batch:
                 continue
             # A column with nulls is pandas' nullable Int64, which a shift
-            # and a diff keep; a plain integer column becomes float64.
-            if kind in ("shift", "diff") and self._col(self._batch, name).null_count > 0:
+            # keeps; a plain integer column becomes float64.
+            if kind == "shift" and self._col(self._batch, name).null_count > 0:
                 continue
             out = out.with_column(name, self._col(out, name).astype("float64"))
         return out

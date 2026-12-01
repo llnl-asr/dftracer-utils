@@ -1432,7 +1432,21 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
             n = periods
         if n == 1:
             return super().diff()
-        return cast("Self", self - self.shift(n))
+        # A difference of more rows keeps the value and type of a one-row one:
+        # exact, then rounded once into the float a diff gives. A 64-bit
+        # integer differs by its high and low 32 bits apart, both exact in
+        # Int64, and one float add rounds their sum.
+        if not self.dtype.is_integer:
+            return cast("Self", self - self.shift(n))
+        if self.dtype not in (DType.INT64, DType.UINT64):
+            wide = self.astype("int64")
+            narrow = self.dtype in (DType.INT8, DType.INT16)
+            return cast("Self", (wide - wide.shift(n)).astype("float32" if narrow else "float64"))
+        high = (self // 2**32).astype("int64")
+        low = (self % 2**32).astype("int64")
+        high_d = (high - high.shift(n)).astype("float64")
+        low_d = (low - low.shift(n)).astype("float64")
+        return cast("Self", high_d * float(2**32) + low_d)
 
     def pct_change(self) -> Series[float]:
         """``c / o - 1`` over the rows before, rounded as pandas rounds it. A

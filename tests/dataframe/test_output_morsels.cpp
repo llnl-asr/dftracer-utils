@@ -611,8 +611,8 @@ TEST_SUITE("output morsels") {
             {"a", "dftu.series.shift", -2, false},
         };
         for (const Case& k : cases) {
-            CAPTURE(k.column);
-            CAPTURE(k.op);
+            CAPTURE(dstd::String(k.column));
+            CAPTURE(dstd::String(k.op));
             CAPTURE(k.n);
             const std::uint64_t before = column_scan_morsels();
             const auto cut = morsels(plan(k.column, k.op, k.n, true), 1000);

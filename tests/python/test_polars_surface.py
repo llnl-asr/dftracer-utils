@@ -53,7 +53,8 @@ def test_expression_column_ops_match_polars():
     _both(df, x.shift(1), px.shift(1))
     _both(df, x.shift(-2), px.shift(-2))
     _both(df, x.diff(), px.diff())
-    _both(df, x.pct_change(), px.pct_change())
+    # pandas takes b / a - 1 and polars (b - a) / a; ours follows pandas.
+    _both(df, x.pct_change(), px.pct_change(), approx=True)
     _both(df, x.rank(), px.rank())
     _both(df, x.rank("min", descending=True), px.rank("min", descending=True))
     _both(df, x.rank("dense"), px.rank("dense"))

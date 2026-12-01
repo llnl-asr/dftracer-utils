@@ -2253,9 +2253,97 @@ def test_a_frame_pct_change_takes_a_duration_and_refuses_a_timestamp():
         p.assign(b=[True, False, True]).pct_change(fill_method=None)
     with pytest.raises(TypeError, match="pct_change takes no bool column"):
         DataFrame.from_pandas(p.assign(b=[True, False, True])).pct_change()
-    half = DataFrame({"h": Series([1.0, 2.0, 4.0]).astype("float16")})
-    with pytest.raises(TypeError, match="pct_change takes no float16 column"):
-        half.pct_change()
+    half = DataFrame({"h": Series.from_pandas(pd.Series([1.0, 2.0, 4.0], dtype="float16"))})
+    assert half.pct_change()["h"].dtype == DType.FLOAT16
+    assert half.pct_change()["h"].to_list() == [None, 1.0, 1.0]
+
+
+def test_a_float16_series_scan_rounds_every_step_to_binary16():
+    """numpy's float16 accumulate rounds each step, so 2048 plus three ones
+    stays 2048; a sum carried in float32 and rounded once at the end gives 2050
+    and 2052 instead."""
+    p = pd.Series(np.array([2048.0, 1.0, 1.0, 1.0], dtype=np.float16))
+    s = Series.from_pandas(p)
+    assert s.dtype == DType.FLOAT16
+    for name in ("cumsum", "cumprod", "cummax", "cummin"):
+        want = getattr(p, name)()
+        got = getattr(s, name)()
+        assert got.dtype == DType.FLOAT16, name
+        assert got.to_list() == [float(v) for v in want], name
+    assert s.cumsum().to_list() == [2048.0] * 4
+
+
+def test_a_float16_running_product_rounds_every_step_to_binary16():
+    p = pd.Series(
+        np.array(
+            [2.046875, 3.802734375, 0.57666015625, 3.794921875, 1.2470703125], dtype=np.float16
+        )
+    )
+    got = Series.from_pandas(p).cumprod()
+    assert got.dtype == DType.FLOAT16
+    assert got.to_list() == [float(v) for v in p.cumprod()]
+    # A product carried in float32 rounds once and gives 21.25 here.
+    assert got.to_list()[-1] == 21.234375
+
+
+def test_a_float16_running_extreme_orders_by_value():
+    p = pd.Series(np.array([-2.0, 1.0, -0.5], dtype=np.float16))
+    s = Series.from_pandas(p)
+    assert s.cummax().to_list() == [float(v) for v in p.cummax()]
+    assert s.cummin().to_list() == [float(v) for v in p.cummin()]
+
+
+def test_a_float16_diff_and_pct_change_round_to_binary16():
+    p = pd.Series(np.array([3.0, 1.0, 7.0], dtype=np.float16))
+    s = Series.from_pandas(p)
+    got = s.diff()
+    assert got.dtype == DType.FLOAT16
+    assert got.to_list() == [None if pd.isna(v) else float(v) for v in p.diff()]
+    for values in (p, pd.Series(np.array([2048.0, 1.0], dtype=np.float16))):
+        assert Series.from_pandas(values).diff().to_list() == [
+            None if pd.isna(v) else float(v) for v in values.diff()
+        ]
+    ratio = s.pct_change()
+    assert ratio.dtype == DType.FLOAT16
+    assert ratio.to_list() == [
+        None if pd.isna(v) else float(v) for v in p.pct_change(fill_method=None)
+    ]
+    # 1/3 rounds to binary16 before the minus one: -0.666992, not -0.666504.
+    assert ratio.to_list()[1] == float(p.pct_change(fill_method=None).iloc[1])
+
+
+def test_a_float16_group_rank_is_float64_as_pandas():
+    values = np.array([1.0, 2.0, 4.0, 8.0], dtype=np.float16)
+    p = pd.DataFrame({"g": [1, 1, 2, 2], "v": values})
+    d = DataFrame({"g": [1, 1, 2, 2], "v": Series.from_pandas(pd.Series(values))})
+    want_rank = p.groupby("g").rank()["v"]
+    assert str(want_rank.dtype) == "float64"
+    for face in (d.group_by("g"), d.lazy().group_by("g")):
+        out = face.rank()
+        out = out.collect() if hasattr(out, "collect") else out
+        assert out["v"].dtype == DType.FLOAT64
+        assert out["v"].to_list() == [float(v) for v in want_rank]
+
+
+def test_a_float16_group_transform_keeps_the_column_beside_an_int64_one():
+    values = np.array([1.5, 2.5, 3.5, 4.5], dtype=np.float16)
+    p = pd.DataFrame({"g": [1, 1, 2, 2], "f": values, "i": [1, 2, 3, 4]})
+    d = DataFrame(
+        {
+            "g": [1, 1, 2, 2],
+            "f": Series.from_pandas(pd.Series(values)),
+            "i": Series([1, 2, 3, 4], dtype=DType.INT64),
+        }
+    )
+    want = p.groupby("g").cummax()
+    assert list(want.columns) == ["f", "i"]
+    for face in (d.group_by("g"), d.lazy().group_by("g")):
+        out = face.cummax()
+        out = out.collect() if hasattr(out, "collect") else out
+        assert list(out.columns) == ["f", "i"]
+        assert out["f"].dtype == DType.FLOAT16
+        assert out["f"].to_list() == [float(v) for v in want["f"]]
+        assert out["i"].to_list() == [int(v) for v in want["i"]]
 
 
 def _group_frame() -> pd.DataFrame:
@@ -2666,3 +2754,168 @@ def test_a_time32_difference_of_two_units_takes_the_finer_one(left, right):
     plan = frame.with_columns((col("a") - col("b")).alias("d"))
     assert plan.collect()["d"].to_list() == got.to_list()
     assert plan.collect_schema()["d"] == DType.DURATION
+
+
+_INT_DTYPES = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"]
+
+
+def _float_list(values):
+    return [
+        None if v is None or (isinstance(v, float) and math.isnan(v)) else float(v) for v in values
+    ]
+
+
+@pytest.mark.parametrize("dtype", _INT_DTYPES)
+def test_an_integer_diff_is_the_float_pandas_gives_on_every_path(dtype):
+    values = np.array([5, 3, 9, 1], dtype=dtype)
+    p = pd.DataFrame({"k": [1, 1, 1, 1], "v": values})
+    # pandas Series.diff wraps an unsigned difference (uint8 5 - 3 then 3 - 5
+    # gives 254.0); its groupby subtracts exactly, and every path here takes
+    # that value with the Series dtype.
+    want = p.groupby("k")["v"].diff()
+    want = want.astype(pd.Series(values).diff().dtype)
+    s = Series.from_numpy(values)
+    got = s.diff()
+    assert got.to_numpy().dtype == want.dtype
+    assert _float_list(got.to_list()) == _float_list(want.tolist())
+    frame = DataFrame({"k": Series([1, 1, 1, 1]), "v": s})
+    assert _float_list(frame.diff()["v"].to_list()) == _float_list(want.tolist())
+    want_group = p.groupby("k")["v"].diff()
+    for out in _group_results(frame, "diff"):
+        assert out["v"].to_numpy().dtype == want_group.dtype
+        assert _float_list(out["v"].to_list()) == _float_list(want_group.tolist())
+    plan = frame.lazy().with_columns(col("v").diff().alias("v"))
+    assert plan.collect_schema()["v"] == plan.collect()["v"].dtype
+    assert _float_list(plan.collect()["v"].to_list()) == _float_list(want.tolist())
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values"),
+    [
+        ("uint64", [2**64 - 1, 1]),
+        ("int64", [-(2**63), 2**63 - 1]),
+        ("int64", [2**53 + 2, 2**53]),
+    ],
+)
+def test_an_integer_diff_past_int64_is_exact_then_rounded_once(dtype, values):
+    # pandas groupby subtracts wide and rounds once; pandas Series.diff wraps
+    # uint64 first. Every path here gives the groupby answer.
+    p = pd.DataFrame({"k": [1, 1], "v": np.array(values, dtype=dtype)})
+    want = _float_list(p.groupby("k")["v"].diff().tolist())
+    s = Series.from_numpy(p["v"].to_numpy())
+    assert _float_list(s.diff().to_list()) == want
+    frame = DataFrame({"k": Series([1, 1]), "v": s})
+    for out in _group_results(frame, "diff"):
+        assert _float_list(out["v"].to_list()) == want
+
+
+@pytest.mark.parametrize("dtype", _INT_DTYPES)
+@pytest.mark.parametrize("op", ["cumsum", "cumprod"])
+def test_a_keyless_running_op_widens_a_narrow_integer_as_pandas(op, dtype):
+    values = np.array([100, 100, 2] if dtype in ("int8",) else [200, 200, 2], dtype=dtype)
+    want = getattr(pd.Series(values), op)()
+    s = Series.from_numpy(values)
+    got = getattr(s, op)()
+    assert got.to_numpy().dtype == want.dtype
+    assert got.to_list() == want.tolist()
+    lazy_op = {"cumsum": "cum_sum", "cumprod": "cum_prod"}[op]
+    plan = DataFrame({"v": s}).lazy().with_columns(getattr(col("v"), lazy_op)().alias("v"))
+    assert plan.collect_schema()["v"] == got.dtype
+    assert plan.collect()["v"].to_list() == want.tolist()
+
+
+@pytest.mark.parametrize("op", ["cumsum", "cumprod", "diff"])
+def test_a_float32_group_running_op_keeps_float32(op):
+    p = pd.DataFrame({"k": [1, 1, 2, 2], "v": np.array([1.5, 2.25, 3.0, 0.5], dtype=np.float32)})
+    want = getattr(p.groupby("k")["v"], op)()
+    assert want.dtype == np.float32
+    frame = DataFrame({"k": Series([1, 1, 2, 2]), "v": Series.from_numpy(p["v"].to_numpy())})
+    for out in _group_results(frame, op):
+        assert out["v"].dtype == DType.FLOAT32
+        assert _float_list(out["v"].to_list()) == _float_list(want.tolist())
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "uint16", "uint32", "uint64"])
+def test_a_group_cumprod_of_an_unsigned_column_stays_unsigned(dtype):
+    values = np.array([3, 4, 5], dtype=dtype)
+    frame = DataFrame({"k": Series([1, 1, 1]), "v": Series.from_numpy(values)})
+    want = pd.DataFrame({"k": [1, 1, 1], "v": values}).groupby("k")["v"].cumprod()
+    for out in _group_results(frame, "cumprod"):
+        assert out["v"].dtype == DType.UINT64
+        assert out["v"].to_list() == want.tolist()
+
+
+@pytest.mark.parametrize("dtype", _INT_DTYPES)
+@pytest.mark.parametrize("n", [2, -1])
+def test_an_integer_diff_of_more_rows_is_exact_too(dtype, n):
+    values = np.array([5, 3, 1, 9], dtype=dtype)
+    p = pd.DataFrame({"k": [1] * 4, "v": values})
+    want = p.groupby("k")["v"].diff(n).astype(pd.Series(values).diff().dtype)
+    got = Series.from_numpy(values).diff(n)
+    assert got.to_numpy().dtype == want.dtype
+    assert _float_list(got.to_list()) == _float_list(want.tolist())
+
+
+def test_a_64_bit_diff_of_more_rows_rounds_once():
+    # 2**53 + 3 - (2**53 + 1) is 2; a subtract of the Float64 images gives 4.
+    for dtype, values in (
+        ("int64", [2**53 + 1, 0, 2**53 + 3]),
+        ("uint64", [2**64 - 1, 0, 2**53 + 1]),
+    ):
+        got = Series.from_numpy(np.array(values, dtype=dtype)).diff(2)
+        assert got.to_list() == [None, None, float(values[2] - values[0])]
+
+
+_HALF_GROUP = [3.0, 1.0, 7.0, 2048.0, 1.0, 1.0, 1000.0, 100.0, 10.0]
+
+
+@pytest.mark.parametrize("op", ["cumsum", "cumprod", "cummax", "cummin", "diff", "pct_change"])
+def test_a_group_float16_op_gives_the_values_pandas_gives(op):
+    # pandas runs a Float16 group sum and product in float32 and keeps float32
+    # where float16 would change a value (2048 + 1, 1000 * 100); those give
+    # Float32 here always. A ratio is rounded to float16 before it subtracts 1.
+    p = pd.DataFrame(
+        {"k": [1, 1, 1, 2, 2, 2, 3, 3, 3], "v": np.array(_HALF_GROUP, dtype=np.float16)}
+    )
+    want = getattr(p.groupby("k")["v"], op)()
+    frame = DataFrame({"k": Series(p["k"].tolist()), "v": Series.from_numpy(p["v"].to_numpy())})
+    dtype = DType.FLOAT32 if op in ("cumsum", "cumprod") else DType.FLOAT16
+    for out in _group_results(frame, op):
+        assert out["v"].dtype == dtype
+        assert _float_list(out["v"].to_list()) == _float_list(want.tolist())
+    lazy = frame.lazy().group_by("k")
+    assert getattr(lazy, op)().collect_schema()["v"] == dtype
+
+
+def test_a_lazy_float16_pct_change_declares_float16():
+    plan = DataFrame({"v": Series.from_numpy(np.array([3, 1, 7], dtype=np.float16))}).lazy()
+    plan = plan.with_columns(col("v").pct_change().alias("r"))
+    assert plan.collect_schema()["r"] == DType.FLOAT16
+    assert plan.collect()["r"].dtype == DType.FLOAT16
+    want = pd.Series(np.array([3, 1, 7], dtype=np.float16)).pct_change(fill_method=None)
+    assert _float_list(plan.collect()["r"].to_list()) == _float_list(want.tolist())
+
+
+@pytest.mark.parametrize(
+    ("op", "values"),
+    [
+        ("cumsum", [2.0**24, 1.0, 1.0, -(2.0**24)]),
+        ("cumprod", [1e20, 1e20, 1e-20]),
+        ("cumprod", [1e-30, 1e-30, 1e30]),
+        ("cumsum", [3e38, 3e38, -3e38]),
+    ],
+)
+def test_a_float32_group_running_op_steps_in_float32(op, values):
+    # pandas adds a Float32 group with a Kahan sum in float32 and multiplies in
+    # float32, so a row after an overflow or an underflow keeps it. An infinity
+    # then stays infinite, where pandas' compensation gives NaN.
+    p = pd.DataFrame({"k": [1] * len(values), "v": np.array(values, dtype=np.float32)})
+    want = _float_list(getattr(p.groupby("k")["v"], op)().tolist())
+    if values[-1] == -3e38:
+        want[-1] = math.inf
+    frame = DataFrame({"k": Series(p["k"].tolist()), "v": Series.from_numpy(p["v"].to_numpy())})
+    for out in _group_results(frame, op):
+        assert _float_list(out["v"].to_list()) == want
+    lazy_op = {"cumsum": "cum_sum", "cumprod": "cum_prod"}[op]
+    over = frame.lazy().with_columns(getattr(col("v"), lazy_op)().over("k").alias("v"))
+    assert _float_list(over.collect()["v"].to_list()) == want

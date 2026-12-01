@@ -38,7 +38,9 @@ struct TransformCell {
         steps::SumI64 sum_i;
         steps::SumU64 sum_u;
         steps::SumF64 sum_f;
+        steps::SumF32 sum_f32;
         steps::Prod prod;
+        steps::ProdF32 prod_f32;
         steps::ProdI64 prod_i;
         steps::ProdU64 prod_u;
         steps::FillForward<std::uint64_t> fill;
@@ -86,9 +88,11 @@ class GroupTransformCore {
             return out;
         }
         classes_.resize(in_.size());
+        is_f32_.resize(in_.size());
         for (std::size_t c = 0; c < in_.size(); ++c) {
             if (!num_class(cols[in_[c]].type(), classes_[c]))
                 dstd::fatal("group transform: a non-numeric column");
+            is_f32_[c] = cols[in_[c]].type() == TypeId::Float32;
         }
         for (std::size_t c = 0; c < in_.size(); ++c) {
             const NumClass cls = classes_[c];
@@ -103,7 +107,7 @@ class GroupTransformCore {
                 TransformCell& st = cell(g, c);
                 if (starts && starts[r]) {
                     st = TransformCell{};
-                    start(st, cls);
+                    start(st, c);
                     if (shift_ > 0) ring_of(g, c) = steps::Lag<RingCell>{};
                 }
                 produced = step(st, g, c, cls, cells.bits[r], cells.ok[r] != 0,
@@ -129,7 +133,7 @@ class GroupTransformCore {
         counts_.resize(g + 1, 0);
         cells_.resize((g + 1) * in_.size());
         for (std::size_t i = before; i < cells_.size(); ++i)
-            start(cells_[i], classes_[i % in_.size()]);
+            start(cells_[i], i % in_.size());
         if (shift_ > 0) rings_.resize((g + 1) * in_.size());
     }
     TransformCell& cell(std::size_t g, std::size_t c) {
@@ -139,8 +143,9 @@ class GroupTransformCore {
         return rings_[g * in_.size() + c];
     }
 
-    // Constructs the member of `st.step` that this kind and class use.
-    void start(TransformCell& st, NumClass cls) const {
+    // Constructs the member of `st.step` that this kind and column `c` use.
+    void start(TransformCell& st, std::size_t c) const {
+        const NumClass cls = classes_[c];
         TransformCell::Step& s = st.step;
         switch (kind_) {
             case GroupwiseOp::CumSum:
@@ -148,6 +153,8 @@ class GroupTransformCore {
                     std::construct_at(&s.sum_i);
                 else if (cls == NumClass::Unsigned)
                     std::construct_at(&s.sum_u);
+                else if (is_f32_[c])
+                    std::construct_at(&s.sum_f32);
                 else
                     std::construct_at(&s.sum_f);
                 break;
@@ -156,6 +163,8 @@ class GroupTransformCore {
                     std::construct_at(&s.prod_i);
                 else if (cls == NumClass::Unsigned)
                     std::construct_at(&s.prod_u);
+                else if (is_f32_[c])
+                    std::construct_at(&s.prod_f32);
                 else
                     std::construct_at(&s.prod);
                 break;
@@ -198,6 +207,9 @@ class GroupTransformCore {
                     out = s.sum_u.acc;
                 } else if (std::isnan(x)) {
                     out = b;
+                } else if (is_f32_[c]) {
+                    s.sum_f32.add(x);
+                    out = dstd::double_bits(static_cast<double>(s.sum_f32.acc));
                 } else {
                     s.sum_f.add(x);
                     out = dstd::double_bits(s.sum_f.acc);
@@ -217,6 +229,10 @@ class GroupTransformCore {
                     out = s.prod_u.acc;
                 } else if (std::isnan(x)) {
                     out = b;
+                } else if (is_f32_[c]) {
+                    s.prod_f32.mul(x);
+                    out =
+                        dstd::double_bits(static_cast<double>(s.prod_f32.acc));
                 } else {
                     s.prod.mul(x);
                     out = dstd::double_bits(s.prod.acc);
@@ -266,24 +282,23 @@ class GroupTransformCore {
                 ++st.seen;
                 if (!have) {
                     out_ok = 0;
-                    return cls == NumClass::Float ? NumClass::Float
-                                                  : NumClass::Signed;
+                    return NumClass::Float;
                 }
+                // A difference is the column's difference type, a float: the
+                // exact difference of two cells is rounded once when the
+                // column is written.
                 if (cls == NumClass::Float) {
                     out = dstd::double_bits(
                         steps::delta_f64(x, dstd::bits_double(prev)));
                     return NumClass::Float;
                 }
-                std::int64_t diff = 0;
-                const bool fits =
+                const steps::Wide d =
                     cls == NumClass::Signed
-                        ? steps::delta_i64(static_cast<std::int64_t>(b),
-                                           static_cast<std::int64_t>(prev),
-                                           diff)
-                        : steps::delta_u64(b, prev, diff);
-                if (!fits) overflow.set("DELTA", "int64");
-                out = static_cast<std::uint64_t>(diff);
-                return NumClass::Signed;
+                        ? steps::delta_exact(static_cast<std::int64_t>(b),
+                                             static_cast<std::int64_t>(prev))
+                        : steps::delta_exact(b, prev);
+                out = dstd::double_bits(static_cast<double>(d));
+                return NumClass::Float;
             }
             case GroupwiseOp::FFill: {
                 // A float NaN is a present value that pandas fills over.
@@ -306,6 +321,7 @@ class GroupTransformCore {
     dstd::Vector<TypeId> declared_;
     dstd::Vector<std::int64_t> counts_;
     dstd::Vector<NumClass> classes_;
+    dstd::Vector<std::uint8_t> is_f32_;
     dstd::Vector<TransformCell> cells_;
     dstd::Vector<steps::Lag<RingCell>> rings_;
 };

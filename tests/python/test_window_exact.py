@@ -40,8 +40,25 @@ def test_a_sum_outside_the_type_is_an_error():
         _frame([(1 << 64) - 1, 1]).window(["k"], ["ts"], [("running_sum", "v", "s")])
 
 
-def test_delta_outside_int64_is_an_error():
-    with pytest.raises(Exception, match="DELTA"):
-        _frame([0, (1 << 64) - 1]).window(["k"], ["ts"], [("delta", "v", "d")])
+def test_delta_is_exact_then_one_float():
+    # pandas groupby diff gives the exact difference as a float64, also past
+    # int64; a difference that fits 53 bits stays exact.
+    out = _frame([0, (1 << 64) - 1]).window(["k"], ["ts"], [("delta", "v", "d")])
+    assert out["d"].to_list() == [None, float((1 << 64) - 1)]
     out = _frame([BIG + 5, BIG]).window(["k"], ["ts"], [("delta", "v", "d")])
-    assert out["d"].to_list() == [None, -5]
+    assert out["d"].to_list() == [None, -5.0]
+
+
+def test_a_temporal_delta_outside_int64_is_an_error():
+    # A timestamp difference is Int64 ticks, so one past Int64 raises, where a
+    # number gives its exact float.
+    frame = dftu.DataFrame.from_numpy(
+        {
+            "k": np.zeros(2, dtype=np.int64),
+            "ts": np.arange(2, dtype=np.int64),
+            "v": np.array([-(2**63) + 1, 2**63 - 1], dtype=np.int64).view("datetime64[ns]"),
+        },
+        [],
+    )
+    with pytest.raises(Exception, match="DELTA"):
+        frame.window(["k"], ["ts"], [("delta", "v", "d")])

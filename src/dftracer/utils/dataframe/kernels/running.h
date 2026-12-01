@@ -21,6 +21,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -71,10 +72,30 @@ struct SumF64 {
     void add(double v) { acc += v; }
 };
 
+/// RUNNING_SUM of a Float32 column as pandas groupby adds it: a Kahan sum in
+/// float32. An infinity stays, as SumF64 keeps it, where the compensation
+/// would turn the next row into NaN.
+struct SumF32 {
+    float acc = 0.0f;
+    float comp = 0.0f;
+    void add(double v) {
+        const float y = static_cast<float>(v) - comp;
+        const float t = acc + y;
+        comp = std::isfinite(t) ? (t - acc) - y : 0.0f;
+        acc = t;
+    }
+};
+
 /// RUNNING_PROD of a float column.
 struct Prod {
     double acc = 1.0;
     void mul(double v) { acc *= v; }
+};
+/// RUNNING_PROD of a Float32 column, rounded to float32 at each row as pandas
+/// groupby multiplies it.
+struct ProdF32 {
+    float acc = 1.0f;
+    void mul(double v) { acc *= static_cast<float>(v); }
 };
 /// RUNNING_PROD of an integer column: wraps on overflow, as pandas does.
 struct ProdI64 {
@@ -176,23 +197,15 @@ struct SlidingExtreme {
     std::int64_t best() const { return candidates.front(); }
 };
 
-/// DELTA of integers and of doubles. The integer forms store the difference in
-/// `out` and return false when it passes int64. The caller makes a delta null
-/// when the row or the one before it is null.
-inline bool delta_i64(std::int64_t cur, std::int64_t prev, std::int64_t& out) {
-    const Wide d = static_cast<Wide>(cur) - static_cast<Wide>(prev);
-    if (!fits_int64(d)) [[unlikely]]
-        return false;
-    out = static_cast<std::int64_t>(d);
-    return true;
+/// DELTA of two 64-bit cells, exact: the difference of two cells of a 64-bit
+/// type passes int64, so it is kept in 128 bits and the caller rounds it once
+/// into the float the column's difference type gives. A delta is null when the
+/// row or the one before it is null.
+inline Wide delta_exact(std::int64_t cur, std::int64_t prev) {
+    return static_cast<Wide>(cur) - static_cast<Wide>(prev);
 }
-inline bool delta_u64(std::uint64_t cur, std::uint64_t prev,
-                      std::int64_t& out) {
-    const Wide d = static_cast<Wide>(cur) - static_cast<Wide>(prev);
-    if (!fits_int64(d)) [[unlikely]]
-        return false;
-    out = static_cast<std::int64_t>(d);
-    return true;
+inline Wide delta_exact(std::uint64_t cur, std::uint64_t prev) {
+    return static_cast<Wide>(cur) - static_cast<Wide>(prev);
 }
 inline double delta_f64(double cur, double prev) { return cur - prev; }
 

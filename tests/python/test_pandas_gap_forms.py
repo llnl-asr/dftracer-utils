@@ -2522,7 +2522,8 @@ def test_a_lazy_column_diff_declares_the_duration_collect_gives(kind, unit):
 @pytest.mark.parametrize("kind", sorted(_TEMPORAL_UNITS))
 def test_a_temporal_pct_change_raises_type_error(kind):
     p = _temporal_frame(kind)["v"]
-    with pytest.raises(TypeError):
+    # pandas 2.0 lets pyarrow refuse the divide, later pandas raises TypeError.
+    with pytest.raises((TypeError, pa.ArrowNotImplementedError)):
         p.pct_change(fill_method=None)
     with pytest.raises(TypeError, match="pct_change takes no"):
         Series.from_pandas(p).pct_change()

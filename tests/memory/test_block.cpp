@@ -244,7 +244,7 @@ TEST_CASE("an owned block is charged its whole allocation") {
     const std::size_t header = BLOCK_ALIGN;
     for (std::size_t size :
          {std::size_t{0}, std::size_t{1}, std::size_t{256} << 10,
-          (std::size_t{3} << 20) + 1}) {
+          (std::size_t{3} << 20) + 1, (std::size_t{9} << 20) + 1}) {
         CAPTURE(size);
         // The heap's charge for the header, the payload and the padding.
         const std::size_t request = header + size + BLOCK_PADDING;
@@ -265,7 +265,15 @@ TEST_CASE("an owned block is charged its whole allocation") {
             Scope s{*pool};
             block = Block::allocate(size);
         }
-        CHECK(pool->live() == expected);
+        // A block of 8 MiB or more is a page heap run, rounded up to its
+        // size class (an eighth at most) and whole heap pages.
+        const std::size_t charged = pool->live();
+        if (expected < (std::size_t{8} << 20)) {
+            CHECK(charged == expected);
+        } else {
+            CHECK(charged >= expected);
+            CHECK(charged <= expected + expected / 8 + (std::size_t{64} << 10));
+        }
         CHECK(pool->blocks() == 1);
         CHECK(aligned(block.data(), BLOCK_ALIGN));
         std::uint8_t* bytes = block.mutable_data();
@@ -273,7 +281,7 @@ TEST_CASE("an owned block is charged its whole allocation") {
         CHECK(bytes[size + BLOCK_PADDING - 1] == 0x5A);
         BlockRef copy = block;
         block.reset();
-        CHECK(pool->live() == expected);
+        CHECK(pool->live() == charged);
         std::thread([ref = std::move(copy)]() mutable { ref.reset(); }).join();
         CHECK(pool->live() == 0);
         CHECK(pool->blocks() == 0);

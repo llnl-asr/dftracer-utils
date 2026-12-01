@@ -39,6 +39,12 @@ Series mask_index_column(const Series& mask);
 
 /// Resolve any encoding to a new FLAT column (gather through the indirection).
 Series materialize(const Series& v);
+/// A String or Binary column (FLAT, VIEW, or CHUNKED over FLAT or VIEW
+/// chunks) as one VIEW column whose views point into the column's own data
+/// buffers, so no text byte past a short value is copied. An invalid Series
+/// for any other column, a JSON column, or a Large type, which keeps its
+/// 64-bit offsets.
+Series text_views(const Series& c);
 
 /// Gather the rows of `v` at `indices` into a new FLAT column. Handles every
 /// column type (nested List/Struct included) and propagates validity.
@@ -50,6 +56,21 @@ Series take32(const Series& v, dstd::Span<const std::int32_t> indices);
 /// scanned once for all of them (its bound and its null sentinels).
 dstd::Vector<Series> take_all(dstd::Span<const Series> columns,
                               const std::int64_t* idx, std::int64_t n);
+/// The same for indices known to rise with no null sentinel (a mask's
+/// positions), so the index list is not scanned at all.
+dstd::Vector<Series> take_all_ascending(dstd::Span<const Series> columns,
+                                        const std::int64_t* idx,
+                                        std::int64_t n);
+/// Every column of a frame of `n` rows filtered by the flat mask `bits`,
+/// whose set rows are the rising `idx` (`count` of them). A FLAT column of
+/// 4- or 8-byte cells is copied from the bits, the rest gathered by `idx`.
+dstd::Vector<Series> filter_all(dstd::Span<const Series> columns,
+                                const std::uint8_t* bits, std::int64_t n,
+                                const std::int64_t* idx, std::int64_t count);
+/// The same with 32-bit row positions.
+dstd::Vector<Series> filter_all(dstd::Span<const Series> columns,
+                                const std::uint8_t* bits, std::int64_t n,
+                                const std::int32_t* idx, std::int64_t count);
 /// The rows of `v` at `indices` as a SELECTION view over `v` (its flat root:
 /// a view over a view composes), no value data copied. What a frame filter
 /// hands each column, so a column the caller never reads is never gathered.

@@ -354,6 +354,7 @@ Series bfill(const Series& v) { return Series{dftu_series_bfill(v.handle())}; }
 #define DFTRACER_UTILS_EXTRA_SCALAR_ENTRY(name, op)                         \
     dftu_series* dftu_series_##name##_scalar(                               \
         const dftu_series* a, dftu_scalar s, std::int32_t reverse) {        \
+        DFTU_PER_CHUNK(a, dftu_series_##name##_scalar, s, reverse);         \
         DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_##name##_scalar, s,      \
                                     reverse);                               \
         DFTU_FLAT_OPERAND(a, flat_a,                                        \

@@ -386,6 +386,8 @@ PyObject* Series_argsort(PyObject* self, PyObject* args, PyObject* kwds);
 PyObject* Series_arg_sort(PyObject* self, PyObject* args, PyObject* kwds);
 PyObject* Series_dictionary_encode(PyObject* self, PyObject*);
 PyObject* Series_materialize(PyObject* self, PyObject*);
+PyObject* Series_arg_true(PyObject* self, PyObject*);
+PyObject* Series_arg_topk(PyObject* self, PyObject* args);
 PyObject* Series_share(PyObject* self, PyObject*);
 PyObject* Series_slice(PyObject* self, PyObject* args);
 PyObject* Series_is_null(PyObject* self, PyObject* arg);

@@ -7,19 +7,26 @@
 #include <dftracer/utils/dataframe/batch_ops.h>     // concat, take
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>  // dftu_series
-#include <dftracer/utils/dataframe/internal/column_read.h>  // read_u64
 #include <dftracer/utils/dataframe/internal/expr_windows.h>
+#include <dftracer/utils/dataframe/internal/key_view.h>
 #include <dftracer/utils/dataframe/internal/type_promotion.h>
-#include <dftracer/utils/dataframe/kernels/sort.h>          // argsort
-#include <dftracer/utils/dataframe/parallel.h>              // parallel_for
+#include <dftracer/utils/dataframe/internal/value_ids.h>
+#include <dftracer/utils/dataframe/kernels/field_stat.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>  // take_all_ascending
+#include <dftracer/utils/dataframe/kernels/reduce.h>  // sum
+#include <dftracer/utils/dataframe/kernels/sort.h>    // argsort
+#include <dftracer/utils/dataframe/kernels/stats.h>   // quantile
+#include <dftracer/utils/dataframe/parallel.h>        // parallel_for
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/concurrent_queue.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>  // row hashing
-#include <dftracer/utils/dstd/hash/xxh3.h>        // string key hashing
+#include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -31,21 +38,29 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
 
 namespace {
 std::atomic<std::uint64_t> in_place_finalizes{0};
+std::atomic<std::uint64_t> lane_folds[3] = {0, 0, 0};
 }  // namespace
 
 std::uint64_t agg_in_place_finalizes() {
     return in_place_finalizes.load(std::memory_order_relaxed);
+}
+
+std::uint64_t agg_lane_folds(LaneRoute route) {
+    return lane_folds[static_cast<std::size_t>(route)].load(
+        std::memory_order_relaxed);
 }
 
 namespace {
@@ -56,6 +71,12 @@ constexpr std::int64_t MANY_GROUPS = 2048;
 // frame the lanes can hold, the lanes win until the groups reach
 // LANE_MANY_GROUPS, which a probe of LANE_ROUTE_PROBE rows estimates.
 constexpr std::int64_t LANE_MANY_GROUPS = 10000;
+// Above 4 * AGG_GRAIN rows the fixed lanes still win while the estimated
+// groups stay under this cap and the lanes' states stay small: each of the 16
+// lanes holds every group. More groups take the by-key driver.
+constexpr std::int64_t LANES = 16;
+constexpr std::size_t LANE_CAP_GROUPS = 16384;
+constexpr std::size_t LANE_CAP_CELLS = std::size_t{1} << 22;
 constexpr std::int64_t LANE_ROUTE_PROBE = AGG_GRAIN / 16;
 constexpr std::int64_t ROUTE_PROBE = AGG_GRAIN / 4;
 }  // namespace
@@ -77,6 +98,41 @@ Series flat_or_ref(const Series& c, bool key) {
     return c.encoding() == Encoding::Flat || (key && by_ref(c))
                ? c.share()
                : c.materialize();
+}
+
+// A whole input column as a driver holds it: a chunked column stays as it is,
+// and the driver folds it a window at a time (see load_window), so no call
+// joins its chunks.
+Series held_input(const Series& c, bool key) {
+    return c.encoding() == Encoding::Chunked ? c.share() : flat_or_ref(c, key);
+}
+
+// The rows [b, b + len) of an input as one flat column: a view when they sit
+// in one chunk. slice() refuses a nested or constant column, which is
+// gathered instead.
+Series window_slice(const Series& c, std::int64_t b, std::int64_t len) {
+    Series s = c.slice(b, len);
+    if (s.valid()) return flat_or_ref(s, false);
+    dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(len));
+    for (std::int64_t i = 0; i < len; ++i)
+        idx[static_cast<std::size_t>(i)] = b + i;
+    return flat_or_ref(c.take(idx), false);
+}
+
+// The rows `idx` of `f`, which rise with no null slot (a partition's rows of
+// a morsel), so the gather skips the scan of the row list.
+DataFrame rows_of(const DataFrame& f, dstd::Span<const std::int64_t> idx) {
+    DataFrame out;
+    out.names = f.names;
+    out.columns = take_all_ascending(f.columns, idx.data(),
+                                     static_cast<std::int64_t>(idx.size()));
+    return out;
+}
+
+bool any_chunked(dstd::Span<const Series* const> cols) {
+    return std::any_of(cols.begin(), cols.end(), [](const Series* c) {
+        return c != nullptr && c->encoding() == Encoding::Chunked;
+    });
 }
 
 // How many groups n rows hold, from how often a probe of them saw each one
@@ -149,6 +205,9 @@ std::int64_t fold_rows(dstd::Span<const Series* const> keys,
     return cw != nullptr ? cw->rows : 0;
 }
 
+// The windows of a group-by with no computed values.
+const Computed NO_COMPUTED{};
+
 // Rows [b, e) of the keys and values as flat columns of e - b rows, the
 // computed values evaluated for those rows alone.
 struct Window {
@@ -161,23 +220,27 @@ dstd::Result<void> load_window(dstd::Span<const Series* const> keys,
                                dstd::Span<const Series* const> values,
                                const Computed& cw, std::int64_t b,
                                std::int64_t e, Window& w) {
-    dstd::Result<dstd::Vector<Series>> made = cw.windows->eval(b, e - b);
-    if (!made) return made.error();
+    dstd::Vector<Series> made;
+    if (cw.any()) {
+        dstd::Result<dstd::Vector<Series>> eval = cw.windows->eval(b, e - b);
+        if (!eval) return eval.error();
+        made = std::move(*eval);
+    }
     w.owned.clear();
     w.owned.reserve(keys.size() + values.size());
     w.keys.clear();
     w.values.assign(values.size(), nullptr);
     for (const Series* k : keys) {
-        w.owned.push_back(flat_or_ref(k->slice(b, e - b), true));
+        w.owned.push_back(window_slice(*k, b, e - b));
         w.keys.push_back(&w.owned.back());
     }
     for (std::size_t j = 0; j < cw.slots.size(); ++j) {
-        w.owned.push_back(flat_or_ref((*made)[j], false));
+        w.owned.push_back(flat_or_ref(made[j], false));
         w.values[cw.slots[j]] = &w.owned.back();
     }
     for (std::size_t i = 0; i < values.size(); ++i)
-        if (w.values[i] == nullptr) {
-            w.owned.push_back(flat_or_ref(values[i]->slice(b, e - b), false));
+        if (w.values[i] == nullptr && values[i] != nullptr) {
+            w.owned.push_back(window_slice(*values[i], b, e - b));
             w.values[i] = &w.owned.back();
         }
     return {};
@@ -188,16 +251,16 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
     dstd::Span<const Series* const> in_keys,
     dstd::Span<const Series* const> in_values, dstd::Vector<AggSpec> specs,
     std::atomic<bool>* many = nullptr, const Computed* cw = nullptr) {
-    // The accumulator reads FLAT columns; a view (a filter's selection, a
-    // dictionary) is materialized once here, for every caller.
+    // The accumulator reads FLAT columns and text keys held by reference (a
+    // dictionary or views); any other layout is materialized once here.
     dstd::Vector<Series> owned;
     owned.reserve(in_keys.size() + in_values.size());
-    auto flat = [&](dstd::Span<const Series* const> cols) {
+    auto flat = [&](dstd::Span<const Series* const> cols, bool key) {
         dstd::Vector<const Series*> out;
         out.reserve(cols.size());
         for (const Series* c : cols) {
             if (c == nullptr || c->encoding() == Encoding::Flat ||
-                (&cols == &in_keys && by_ref(*c))) {
+                c->encoding() == Encoding::Chunked || (key && by_ref(*c))) {
                 out.push_back(c);
             } else {
                 owned.push_back(c->materialize());
@@ -206,9 +269,12 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
         }
         return out;
     };
-    const dstd::Vector<const Series*> keys = flat(in_keys);
-    const dstd::Vector<const Series*> values = flat(in_values);
-    const bool computed = cw != nullptr && cw->any();
+    const dstd::Vector<const Series*> keys = flat(in_keys, true);
+    const dstd::Vector<const Series*> values = flat(in_values, false);
+    // Computed values and chunked columns are folded a window at a time.
+    const bool computed = (cw != nullptr && cw->any()) || any_chunked(keys) ||
+                          any_chunked(values);
+    const Computed& windows = cw != nullptr ? *cw : NO_COMPUTED;
     const std::int64_t n = fold_rows(keys, values, cw);
     // A UDAF that two threads must not feed at once takes this single state.
     if (n <= AGG_GRAIN || agg_specs_serial(specs)) {
@@ -223,7 +289,8 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
         std::int64_t b = 0;
         do {
             const std::int64_t e = std::min(n, b + AGG_GRAIN);
-            if (dstd::Result<void> ok = load_window(keys, values, *cw, b, e, w);
+            if (dstd::Result<void> ok =
+                    load_window(keys, values, windows, b, e, w);
                 !ok)
                 return ok.error();
             agg_set_row_base(*st, b);
@@ -236,10 +303,10 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
         return st;
     }
     // Fixed lanes, not a partial per thread: lane l folds chunks l, l+LANES,
-    // ... in row order and the lanes merge in lane order, so the association
-    // of a float sum is the same on every run and for every thread count.
+    // ... in row order and the lanes merge in an order fixed by the frame
+    // (agg_merge_many starts from the widest lane), so the association of a
+    // float sum is the same on every run and for every thread count.
     // Every lane re-discovers every group, as the per-thread partials did.
-    constexpr std::int64_t LANES = 16;
     constexpr std::int64_t LANE_PROBE = AGG_GRAIN / 8;
     constexpr std::int64_t LANE_STEP = AGG_GRAIN / 4;
     const std::int64_t chunks = (n + AGG_GRAIN - 1) / AGG_GRAIN;
@@ -262,7 +329,7 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
                 const std::int64_t at = computed ? b : 0;
                 if (computed) {
                     dstd::Result<void> ok =
-                        load_window(keys, values, *cw, b, e, w);
+                        load_window(keys, values, windows, b, e, w);
                     if (!ok) {
                         failed.note(std::move(ok));
                         return;
@@ -515,11 +582,42 @@ dstd::Optional<DataFrame> finalize_in_place(
                     static_cast<std::uint16_t>(li));
     }
     dstd::Vector<std::int32_t> order(static_cast<std::size_t>(G));
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](std::int32_t a, std::int32_t b) {
-        return first_all[static_cast<std::size_t>(a)] <
-               first_all[static_cast<std::size_t>(b)];
-    });
+    const std::int64_t last_first =
+        first_all.empty()
+            ? 0
+            : *std::max_element(first_all.begin(), first_all.end());
+    if (last_first <= static_cast<std::int64_t>(UINT32_MAX)) {
+        // Each group's first row and index in one word, sorted in parallel:
+        // first rows are distinct, so the words sort by first row.
+        dstd::Vector<std::uint64_t> packed(static_cast<std::size_t>(G));
+        parallel_for(G, std::int64_t{1} << 16,
+                     [&](std::int64_t b, std::int64_t e) {
+                         for (std::int64_t i = b; i < e; ++i)
+                             packed[static_cast<std::size_t>(i)] =
+                                 (static_cast<std::uint64_t>(
+                                      first_all[static_cast<std::size_t>(i)])
+                                  << 32) |
+                                 static_cast<std::uint64_t>(i);
+                     });
+        parallel_packed_sort(
+            packed.data(), packed.size(),
+            [](std::uint64_t a, std::uint64_t b) { return a < b; });
+        parallel_for(G, std::int64_t{1} << 16,
+                     [&](std::int64_t b, std::int64_t e) {
+                         for (std::int64_t i = b; i < e; ++i)
+                             order[static_cast<std::size_t>(i)] =
+                                 static_cast<std::int32_t>(
+                                     packed[static_cast<std::size_t>(i)] &
+                                     0xFFFFFFFFULL);
+                     });
+    } else {
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(),
+                  [&](std::int32_t a, std::int32_t b) {
+                      return first_all[static_cast<std::size_t>(a)] <
+                             first_all[static_cast<std::size_t>(b)];
+                  });
+    }
     dstd::Vector<std::int32_t> rank(static_cast<std::size_t>(G));
     for (std::int64_t i = 0; i < G; ++i)
         rank[static_cast<std::size_t>(order[static_cast<std::size_t>(i)])] =
@@ -722,10 +820,6 @@ dstd::Optional<DataFrame> finalize_in_place(
     return out;
 }
 
-// Aggregates whose bits do not depend on the order rows reach a group: count,
-// min, max and an integer sum. The packed driver's pages arrive in no fixed
-// order, so it takes only these (a float sum goes to row_order_sums).
-
 // A float sum or mean, whose bits pandas gets by folding each group's rows in
 // row order with Kahan compensation. Only the by-key driver folds so, so such a
 // group-by over more than AGG_GRAIN rows has by-key fold it in row order; when
@@ -764,6 +858,10 @@ bool row_order_sums(dstd::Span<const AggSpec> specs,
     return false;
 }
 
+// Aggregates whose bits do not depend on the order rows reach a group: count,
+// min, max and an integer sum or mean. The packed driver's pages arrive in no
+// fixed order, so it takes only these; a float sum or mean goes to the by-key
+// driver, which folds a group's rows in row order.
 bool order_free(dstd::Span<const AggSpec> specs,
                 dstd::Span<const Series* const> values) {
     for (const AggSpec& sp : specs) {
@@ -773,7 +871,9 @@ bool order_free(dstd::Span<const AggSpec> specs,
             case AggOp::Min:
             case AggOp::Max:
                 break;
+            // An integer mean is its exact sum over its count.
             case AggOp::Sum:
+            case AggOp::Mean:
                 if (sp.value_col < 0) return false;
                 switch (
                     values[static_cast<std::size_t>(sp.value_col)]->type()) {
@@ -817,6 +917,8 @@ dstd::Optional<DataFrame> group_agg_partitioned(
     const std::int64_t n = in_keys.empty() ? 0 : in_keys[0]->length();
     if (n <= 16 * AGG_GRAIN) return dstd::nullopt;
     if (!order_free(specs, in_values)) return dstd::nullopt;
+    // It packs rows of whole columns; chunked ones go to the windowed drivers.
+    if (any_chunked(in_keys) || any_chunked(in_values)) return dstd::nullopt;
     if (std::none_of(in_keys.begin(), in_keys.end(), [](const Series* c) {
             switch (c->type()) {
                 case TypeId::String:
@@ -994,8 +1096,10 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
     // Threshold set from benchmarks/groupby_analyzer_bench.py; below it the
     // single state wins. Up to 4 * AGG_GRAIN rows the lanes win until the
     // groups are estimated at LANE_MANY_GROUPS; above, until a probe shows
-    // MANY_GROUPS. A group sees its rows in row order, so the bits do not
-    // depend on the frame size or the thread count.
+    // MANY_GROUPS and LANE_CAP_GROUPS. In the by-key driver a group sees its
+    // rows in row order, so its bits do not depend on the frame size or the
+    // thread count; the lanes give the same bits for one frame on every run
+    // and thread count.
     constexpr std::int64_t MIN_ROWS = AGG_GRAIN;
     const std::int64_t n = in_keys.empty() ? 0 : in_keys[0]->length();
     if (n <= MIN_ROWS || agg_specs_serial(specs)) return none();
@@ -1009,7 +1113,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
                 out.push_back(nullptr);
                 continue;
             }
-            owned.push_back(flat_or_ref(*c, key));
+            owned.push_back(held_input(*c, key));
             out.push_back(&owned.back());
         }
         return out;
@@ -1017,6 +1121,8 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
     const dstd::Vector<const Series*> keys = flat(in_keys, true);
     const dstd::Vector<const Series*> values = flat(in_values, false);
     const bool computed = cw != nullptr && cw->any();
+    const bool windowed = computed || any_chunked(keys) || any_chunked(values);
+    const Computed& windows = cw != nullptr ? *cw : NO_COMPUTED;
     std::size_t groups_hint = 0;
     {
         AggStatePtr probe =
@@ -1026,17 +1132,22 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
         const std::int64_t rows =
             std::min(n, lane_range ? LANE_ROUTE_PROBE : ROUTE_PROBE);
         Window w;
-        if (computed && !load_window(keys, values, *cw, 0, rows, w))
+        if (windowed && !load_window(keys, values, windows, 0, rows, w))
             return none();
         const bool folded =
-            computed
+            windowed
                 ? agg_accumulate(*probe, w.keys, w.values).has_value()
                 : agg_accumulate(*probe, keys, values, 0, rows).has_value();
         if (!folded) return none();
+        const std::size_t cells_cap =
+            LANE_CAP_CELLS / (static_cast<std::size_t>(LANES) *
+                              std::max<std::size_t>(specs.size(), 1));
         const bool few = lane_range
                              ? estimate_groups(*probe, n) <
                                    static_cast<std::size_t>(LANE_MANY_GROUPS)
-                             : probe->ngroups() < MANY_GROUPS;
+                             : probe->ngroups() < MANY_GROUPS ||
+                                   estimate_groups(*probe, n) <
+                                       std::min(LANE_CAP_GROUPS, cells_cap);
         if (few && !keep_few) return none();
         groups_hint = estimate_groups(*probe, n);
     }
@@ -1089,7 +1200,20 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
     // rows in row order whatever the threads do: the same bits on every run
     // and for every thread count. What is held at once is one window's row
     // numbers and the few thousand rows a partition gathers, not the frame.
-    constexpr std::int64_t WINDOW = 4;
+    // A window holds a morsel per thread, so the hash pass keeps every
+    // thread busy. The computed values of a window stay under
+    // MADE_WINDOW_BYTES (a word a value), so what is held does not grow with
+    // the thread count; four morsels are always allowed.
+    constexpr std::int64_t MADE_WINDOW_BYTES = std::int64_t{8} << 20;
+    std::int64_t window_cap = static_cast<std::int64_t>(threads);
+    if (computed) {
+        const auto per_morsel =
+            AGG_GRAIN * 8 * static_cast<std::int64_t>(cw->slots.size());
+        window_cap =
+            std::min(window_cap,
+                     std::max<std::int64_t>(4, MADE_WINDOW_BYTES / per_morsel));
+    }
+    const std::int64_t WINDOW = std::max<std::int64_t>(1, window_cap);
     const std::int64_t nmorsels = (n + AGG_GRAIN - 1) / AGG_GRAIN;
     struct Bucketed {
         dstd::Vector<std::uint32_t> rows;  // row - morsel start, by partition
@@ -1098,24 +1222,53 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
     dstd::Vector<Bucketed> win(static_cast<std::size_t>(WINDOW));
     // The computed values of each morsel in the window, its rows from 0.
     dstd::Vector<DataFrame> made(static_cast<std::size_t>(WINDOW));
+    // A chunked input is read through each morsel's flat slice of it, so a
+    // partition's gather never spans chunks.
+    const bool chunked_src = std::any_of(
+        src.columns.begin(), src.columns.end(),
+        [](const Series& c) { return c.encoding() == Encoding::Chunked; });
+    dstd::Vector<DataFrame> held(
+        static_cast<std::size_t>(chunked_src ? WINDOW : 0));
+    // Keys hash from their buffers, a column at a time. A key that is not one
+    // flat buffer (chunked, or text held by reference) is read through the
+    // morsel's own flat slice.
+    const bool flat_keys = std::all_of(
+        keys.begin(), keys.end(),
+        [](const Series* c) { return c->encoding() == Encoding::Flat; });
+    dstd::Vector<KeyView> views;
+    if (flat_keys)
+        for (const Series* c : keys) views.emplace_back(*c);
     auto bucket_morsel = [&](std::int64_t m, Bucketed& out) {
         const std::int64_t b = m * AGG_GRAIN;
         const std::int64_t e = std::min(n, b + AGG_GRAIN);
         dstd::Vector<std::int32_t> bucket(static_cast<std::size_t>(e - b));
+        dstd::Vector<std::uint64_t> hs(static_cast<std::size_t>(e - b), 0);
         out.off.assign(PARTITIONS + 1, 0);
-        for (std::int64_t i = b; i < e; ++i) {
-            std::uint64_t h = 0;
-            for (std::size_t j = 0; j < keys.size(); ++j) {
-                const Series& c = *keys[j];
-                std::uint64_t v;
-                if (nullable[j] && c.is_null(i))
-                    v = NULL_KEY;
-                else if (c.type() == TypeId::String)
-                    v = dftracer::utils::dstd::hash::xxh3_64(c.string_at(i));
-                else
-                    v = read_u64(c, i);
+        dstd::Vector<Series> sliced;
+        dstd::Vector<KeyView> local;
+        std::int64_t at = 0;
+        if (!flat_keys) {
+            sliced.reserve(keys.size());
+            local.reserve(keys.size());
+            for (const Series* c : keys) {
+                sliced.push_back(window_slice(*c, b, e - b));
+                local.emplace_back(sliced.back());
+            }
+            at = b;
+        }
+        const dstd::Vector<KeyView>& kvs = flat_keys ? views : local;
+        for (std::size_t j = 0; j < kvs.size(); ++j) {
+            const KeyView& kv = kvs[j];
+            for (std::int64_t i = b; i < e; ++i) {
+                const std::uint64_t v = nullable[j] && kv.is_null(i - at)
+                                            ? NULL_KEY
+                                            : kv.hash(i - at);
+                std::uint64_t& h = hs[static_cast<std::size_t>(i - b)];
                 h = dftracer::utils::dstd::hash::splitmix64(h ^ v);
             }
+        }
+        for (std::int64_t i = b; i < e; ++i) {
+            const std::uint64_t h = hs[static_cast<std::size_t>(i - b)];
             const auto p =
                 static_cast<std::int32_t>(((h >> 32) * PARTITIONS) >> 32);
             bucket[static_cast<std::size_t>(i - b)] = p;
@@ -1136,8 +1289,16 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
         parallel_for(wn, 1, [&](std::int64_t m0, std::int64_t m1) {
             for (std::int64_t m = m0; m < m1; ++m) {
                 bucket_morsel(w0 + m, win[static_cast<std::size_t>(m)]);
-                if (!computed) continue;
                 const std::int64_t b = (w0 + m) * AGG_GRAIN;
+                if (chunked_src) {
+                    const std::int64_t len = std::min(n, b + AGG_GRAIN) - b;
+                    DataFrame& h = held[static_cast<std::size_t>(m)];
+                    h = DataFrame{};
+                    h.names = src.names;
+                    for (const Series& c : src.columns)
+                        h.columns.push_back(window_slice(c, b, len));
+                }
+                if (!computed) continue;
                 dstd::Result<dstd::Vector<Series>> cols =
                     cw->windows->eval(b, std::min(n, b + AGG_GRAIN) - b);
                 if (!cols) {
@@ -1171,16 +1332,21 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
                              ++r)
                             mine.push_back(
                                 at + bk.rows[static_cast<std::size_t>(r)]);
-                        const DataFrame sub = take(src, mine);
-                        DataFrame sub_made;
-                        if (computed) {
-                            dstd::Vector<std::int64_t> local;
+                        dstd::Vector<std::int64_t> local;
+                        if (computed || chunked_src) {
                             local.reserve(mine.size());
                             for (const std::int64_t r : mine)
                                 local.push_back(r - at);
-                            sub_made =
-                                take(made[static_cast<std::size_t>(m)], local);
                         }
+                        const DataFrame sub =
+                            chunked_src
+                                ? rows_of(held[static_cast<std::size_t>(m)],
+                                          local)
+                                : rows_of(src, mine);
+                        DataFrame sub_made;
+                        if (computed)
+                            sub_made = rows_of(
+                                made[static_cast<std::size_t>(m)], local);
                         dstd::Vector<const Series*> sk, sv;
                         for (std::size_t j = 0; j < keys.size(); ++j)
                             sk.push_back(&sub.columns[j]);
@@ -1376,7 +1542,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_in_batches(
         owned.reserve(keys.size());
         dstd::Vector<const Series*> ks;
         for (const Series* c : keys) {
-            owned.push_back(flat_or_ref(*c, true));
+            owned.push_back(held_input(*c, true));
             ks.push_back(&owned.back());
         }
         dstd::Result<Computed> cw = compile_computed(computed);
@@ -1385,7 +1551,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_in_batches(
         dstd::Vector<Series> owned_values;
         owned_values.reserve(values.size());
         dstd::Vector<const Series*> vs;
-        if (cw->any()) {
+        if (cw->any() || any_chunked(ks) || any_chunked(values)) {
             if (!load_window(ks, values, *cw, 0, AGG_GRAIN / 4, w))
                 return none();
             ks = w.keys;
@@ -1489,6 +1655,1640 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_in_batches(
 
 namespace {
 
+// The sum of a FLAT Float64 column in the fixed pairwise order. The fold
+// starts at -0.0, so a zero total is -0.0 when every value is -0.0.
+dstd::Optional<double> keyless_float_sum(const Series& v) {
+    const dstd::Result<dftu_scalar> total = sum(v);
+    if (!total || total->kind != DFTU_SCALAR_TAG_F64) return dstd::nullopt;
+    if (total->value.d != 0.0) return total->value.d;
+    if (v.count() == 0) return dstd::nullopt;
+    const double* x = v.data<double>();
+    for (std::int64_t i = 0; i < v.length(); ++i)
+        if (!v.is_null(i) && !std::signbit(x[i])) return 0.0;
+    return -0.0;
+}
+
+// The sum of a FLAT Int64 column when its bounds rule out a sum past the
+// int64 range, where the fold gives null. A null-free column takes one pass
+// for the sum and the bounds.
+dstd::Optional<std::int64_t> keyless_int_sum(const Series& v) {
+    std::int64_t lo = 0, hi = 0, total = 0;
+    if (v.null_count() == 0 && v.handle()->data.block()) {
+        struct Bounds {
+            std::int64_t lo, hi;
+            std::uint64_t sum;
+        };
+        const std::int64_t* x = v.data<std::int64_t>();
+        const Bounds b = parallel_reduce<Bounds>(
+            v.length(), std::int64_t{1} << 16, Bounds{INT64_MAX, INT64_MIN, 0},
+            [&](std::int64_t begin, std::int64_t end) {
+                Bounds r{INT64_MAX, INT64_MIN, 0};
+                for (std::int64_t i = begin; i < end; ++i) {
+                    r.lo = x[i] < r.lo ? x[i] : r.lo;
+                    r.hi = x[i] > r.hi ? x[i] : r.hi;
+                    r.sum += static_cast<std::uint64_t>(x[i]);
+                }
+                return r;
+            },
+            [](const Bounds& l, const Bounds& r) {
+                return Bounds{l.lo < r.lo ? l.lo : r.lo,
+                              l.hi > r.hi ? l.hi : r.hi, l.sum + r.sum};
+            });
+        lo = b.lo;
+        hi = b.hi;
+        total = static_cast<std::int64_t>(b.sum);
+    } else {
+        const dstd::Result<dftu_scalar> a = min(v);
+        const dstd::Result<dftu_scalar> z = max(v);
+        if (!a || !z) return dstd::nullopt;
+        if (a->kind != DFTU_SCALAR_TAG_I64 || z->kind != DFTU_SCALAR_TAG_I64) {
+            // No valid row: the sum of nothing.
+            const dstd::Result<dftu_scalar> s = sum(v);
+            if (!s || s->kind != DFTU_SCALAR_TAG_I64) return dstd::nullopt;
+            return s->value.i;
+        }
+        lo = a->value.i;
+        hi = z->value.i;
+        const dstd::Result<dftu_scalar> s = sum(v);
+        if (!s || s->kind != DFTU_SCALAR_TAG_I64) return dstd::nullopt;
+        total = s->value.i;
+    }
+    if (lo == INT64_MIN) return dstd::nullopt;
+    const std::int64_t bound = std::max(lo < 0 ? -lo : lo, hi < 0 ? -hi : hi);
+    if (bound != 0 && v.count() > INT64_MAX / bound) return dstd::nullopt;
+    return total;
+}
+
+bool quantile_key(const Series& c);
+
+// A reduction with no keys that one column kernel answers as the group fold
+// does: the fold would push every value into one group's state and sort it,
+// where the kernel selects. A float sum, mean, var or std adds in a fixed
+// pairwise order, so it can differ from the serial fold in the last bits.
+// Null when the spec needs the fold.
+dstd::Optional<Series> keyless_reduce(const AggSpec& spec,
+                                      dstd::Span<const Series* const> values,
+                                      std::int64_t rows) {
+    if (spec.op == AggOp::Count) {
+        const std::int64_t n = rows;
+        return Series::flat_i64(&n, 1);
+    }
+    if (spec.value_col < 0 ||
+        static_cast<std::size_t>(spec.value_col) >= values.size())
+        return dstd::nullopt;
+    const Series* v = values[static_cast<std::size_t>(spec.value_col)];
+    if (v != nullptr && spec.op == AggOp::Distinct && quantile_key(*v)) {
+        // The sketch keeps k values and is exact below k; there the exact
+        // count is the same number.
+        const std::int64_t distinct = v->nunique();
+        if (distinct >= static_cast<std::int64_t>(
+                            agg_param_k(spec.param, AGG_DISTINCT_DEFAULT_K)))
+            return dstd::nullopt;
+        return Series::flat_i64(&distinct, 1);
+    }
+    if (v == nullptr || v->encoding() != Encoding::Flat) return dstd::nullopt;
+    const TypeId t = v->type();
+    switch (spec.op) {
+        case AggOp::CountValid: {
+            const std::int64_t n = v->count();
+            return Series::flat_i64(&n, 1);
+        }
+        case AggOp::Sum: {
+            if (t == TypeId::Float64) {
+                const dstd::Optional<double> total = keyless_float_sum(*v);
+                if (!total) return dstd::nullopt;
+                return Series::flat_f64(&*total, 1);
+            }
+            if (t != TypeId::Int64) return dstd::nullopt;
+            const dstd::Optional<std::int64_t> total = keyless_int_sum(*v);
+            if (!total) return dstd::nullopt;
+            return Series::flat_i64(&*total, 1);
+        }
+        case AggOp::Mean: {
+            if (t != TypeId::Float64 && t != TypeId::Int64)
+                return dstd::nullopt;
+            const std::int64_t n = v->count();
+            if (n == 0) return Series::nulls(TypeId::Float64, 1);
+            double total = 0.0;
+            if (t == TypeId::Float64) {
+                const dstd::Optional<double> s = keyless_float_sum(*v);
+                if (!s) return dstd::nullopt;
+                total = *s;
+            } else {
+                const dstd::Optional<std::int64_t> s = keyless_int_sum(*v);
+                if (!s) return dstd::nullopt;
+                total = static_cast<double>(*s);
+            }
+            const double mean = total / static_cast<double>(n);
+            return Series::flat_f64(&mean, 1);
+        }
+        case AggOp::Var:
+        case AggOp::Std: {
+            if (t != TypeId::Float64 && t != TypeId::Int64)
+                return dstd::nullopt;
+            // The fold's own moments, reduced over the whole column at once;
+            // below two values the cell is null, as the fold has it.
+            const FieldStat fs = field_stat_reduce(*v, 0, v->length());
+            if (fs.n < 2) return Series::nulls(TypeId::Float64, 1);
+            const double r =
+                spec.op == AggOp::Var ? fs.variance(true) : fs.stddev(true);
+            return Series::flat_f64(&r, 1);
+        }
+        case AggOp::Min:
+        case AggOp::Max: {
+            // The fold widens a narrow integer to 64 bits.
+            if (t != TypeId::Int64 && t != TypeId::Uint64 &&
+                t != TypeId::Float64)
+                return dstd::nullopt;
+            const std::int64_t at =
+                spec.op == AggOp::Min ? v->arg_min() : v->arg_max();
+            if (at < 0) return Series::nulls(t, 1);
+            return v->take(dstd::Span<const std::int64_t>(&at, 1));
+        }
+        case AggOp::Quantile: {
+            // A level outside [0, 1] or NaN goes to the fold, which reports it.
+            if (!is_arithmetic_type(t) || !(spec.param >= 0.0) ||
+                !(spec.param <= 1.0))
+                return dstd::nullopt;
+            if (v->count() == 0) return Series::nulls(TypeId::Float64, 1);
+            const double q = quantile(*v, spec.param, spec.interp, spec.form);
+            return Series::flat_f64(&q, 1);
+        }
+        default:
+            return dstd::nullopt;
+    }
+}
+
+// One cell per spec; a spec the kernels cannot answer gets an invalid
+// Series, for the fold to fill. An exact distinct count is a full pass that
+// the fold redoes as a sketch, so it runs only when every other spec is done.
+DataFrame keyless_agg(dstd::Span<const Series* const> values,
+                      dstd::Span<const AggSpec> specs, std::int64_t rows) {
+    DataFrame out;
+    out.names.reserve(specs.size());
+    out.columns.resize(specs.size());
+    bool all = true;
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        out.names.push_back(dstd::SharedString{specs[i].out});
+        if (specs[i].op == AggOp::Distinct) continue;
+        dstd::Optional<Series> one = keyless_reduce(specs[i], values, rows);
+        if (one) out.columns[i] = std::move(*one);
+        all = all && one.has_value();
+    }
+    if (all)
+        for (std::size_t i = 0; i < specs.size(); ++i)
+            if (specs[i].op == AggOp::Distinct)
+                if (dstd::Optional<Series> one =
+                        keyless_reduce(specs[i], values, rows))
+                    out.columns[i] = std::move(*one);
+    return out;
+}
+
+bool quantile_key(const Series& c) {
+    if (c.encoding() != Encoding::Flat && c.encoding() != Encoding::View)
+        return false;
+    switch (c.type()) {
+        case TypeId::String:
+        case TypeId::Binary:
+        case TypeId::LargeString:
+        case TypeId::LargeBinary:
+        case TypeId::Int8:
+        case TypeId::Int16:
+        case TypeId::Int32:
+        case TypeId::Int64:
+        case TypeId::Uint8:
+        case TypeId::Uint16:
+        case TypeId::Uint32:
+        case TypeId::Uint64:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool quantile_value(const Series& c) {
+    if (c.encoding() != Encoding::Flat || !c.handle()->data.block())
+        return false;
+    switch (c.type()) {
+        case TypeId::Int8:
+        case TypeId::Int16:
+        case TypeId::Int32:
+        case TypeId::Int64:
+        case TypeId::Uint8:
+        case TypeId::Uint16:
+        case TypeId::Uint32:
+        case TypeId::Uint64:
+        case TypeId::Float32:
+        case TypeId::Float64:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool bit_set(const std::uint8_t* m, std::int64_t r) {
+    return !m || ((m[r >> 3] >> (r & 7)) & 1);
+}
+
+template <class T>
+void scatter_values(const void* data, const std::uint8_t* validity,
+                    const std::uint8_t* also, const std::int32_t* gid,
+                    std::int64_t b, std::int64_t e, std::int64_t* pos,
+                    double* out) {
+    const T* v = static_cast<const T*>(data);
+    for (std::int64_t r = b; r < e; ++r) {
+        if (!bit_set(validity, r) || !bit_set(also, r)) continue;
+        out[pos[gid[r]]++] = static_cast<double>(v[r]);
+    }
+}
+
+// The present cells of rows `b` .. `e` of `c` (where `also`, a validity
+// bitmap or null, is set too) into `out` at `pos` of each row's group.
+void scatter_column(const Series& c, const std::uint8_t* also,
+                    const std::int32_t* gid, std::int64_t b, std::int64_t e,
+                    std::int64_t* pos, double* out) {
+    const dftu_series& h = *c.handle();
+    const void* d = h.data.data();
+    const std::uint8_t* m = h.validity.block() ? h.validity.data() : nullptr;
+    switch (c.type()) {
+        case TypeId::Int8:
+            return scatter_values<std::int8_t>(d, m, also, gid, b, e, pos, out);
+        case TypeId::Int16:
+            return scatter_values<std::int16_t>(d, m, also, gid, b, e, pos,
+                                                out);
+        case TypeId::Int32:
+            return scatter_values<std::int32_t>(d, m, also, gid, b, e, pos,
+                                                out);
+        case TypeId::Int64:
+            return scatter_values<std::int64_t>(d, m, also, gid, b, e, pos,
+                                                out);
+        case TypeId::Uint8:
+            return scatter_values<std::uint8_t>(d, m, also, gid, b, e, pos,
+                                                out);
+        case TypeId::Uint16:
+            return scatter_values<std::uint16_t>(d, m, also, gid, b, e, pos,
+                                                 out);
+        case TypeId::Uint32:
+            return scatter_values<std::uint32_t>(d, m, also, gid, b, e, pos,
+                                                 out);
+        case TypeId::Uint64:
+            return scatter_values<std::uint64_t>(d, m, also, gid, b, e, pos,
+                                                 out);
+        case TypeId::Float32:
+            return scatter_values<float>(d, m, also, gid, b, e, pos, out);
+        default:
+            return scatter_values<double>(d, m, also, gid, b, e, pos, out);
+    }
+}
+
+constexpr std::int64_t BY_IDS_ROWS = std::int64_t{1} << 17;
+constexpr dstd::StringView BY_IDS_FIRST_ROW = "__dftu_by_ids_first_row";
+
+dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
+                                       dstd::Span<const Series* const> values,
+                                       dstd::Vector<AggSpec> specs,
+                                       dstd::Span<const dstd::String> key_names,
+                                       const AggComputed* computed);
+
+// The output groups of the by-id path: their ids, and the first row of each,
+// in the order of the output rows.
+struct IdGroups {
+    dstd::Vector<std::int32_t> id;
+    dstd::Vector<std::int64_t> first;
+};
+
+template <class T>
+void co_accumulate_typed(const dftu_series& y, const dftu_series& x,
+                         const std::int32_t* gid, std::int64_t b,
+                         std::int64_t e, CoStat* st) {
+    const T* vy = reinterpret_cast<const T*>(y.data.data());
+    const T* vx = reinterpret_cast<const T*>(x.data.data());
+    const std::uint8_t* my = y.validity.block() ? y.validity.data() : nullptr;
+    const std::uint8_t* mx = x.validity.block() ? x.validity.data() : nullptr;
+    for (std::int64_t r = b; r < e; ++r)
+        if (bit_set(my, r) && bit_set(mx, r))
+            st[gid[r]].add(static_cast<double>(vx[r]),
+                           static_cast<double>(vy[r]));
+}
+
+// Two columns of one type the direct co-moment pass reads.
+bool co_direct_type(const Series& y, const Series& x) {
+    return y.type() == x.type() &&
+           (y.type() == TypeId::Int64 || y.type() == TypeId::Int32 ||
+            y.type() == TypeId::Float64);
+}
+
+// Rows `b` .. `e` of the pairs (x, y) into the co-moments `st` of each
+// row's group; the columns pass co_direct_type.
+void co_accumulate(const Series& y, const Series& x, const std::int32_t* gid,
+                   std::int64_t b, std::int64_t e, CoStat* st) {
+    switch (y.type()) {
+        case TypeId::Int64:
+            return co_accumulate_typed<std::int64_t>(*y.handle(), *x.handle(),
+                                                     gid, b, e, st);
+        case TypeId::Int32:
+            return co_accumulate_typed<std::int32_t>(*y.handle(), *x.handle(),
+                                                     gid, b, e, st);
+        default:
+            return co_accumulate_typed<double>(*y.handle(), *x.handle(), gid, b,
+                                               e, st);
+    }
+}
+
+// A key column as the drivers give it: integers widened to 64 bits, text
+// views as flat text.
+Series group_key_column(Series c) {
+    switch (c.type()) {
+        case TypeId::Int8:
+        case TypeId::Int16:
+        case TypeId::Int32:
+            return c.cast(TypeId::Int64);
+        case TypeId::Uint8:
+        case TypeId::Uint16:
+        case TypeId::Uint32:
+            return c.cast(TypeId::Uint64);
+        default:
+            if (c.encoding() == Encoding::View) return c.materialize();
+            return c;
+    }
+}
+
+bool co_op(AggOp op) {
+    switch (op) {
+        case AggOp::Corr:
+        case AggOp::CovarPop:
+        case AggOp::CovarSamp:
+        case AggOp::RegrSlope:
+        case AggOp::RegrIntercept:
+        case AggOp::RegrR2:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool by_ids_op(AggOp op) { return op == AggOp::Quantile || co_op(op); }
+
+// The present cells of value columns grouped by row id: `buf` holds group
+// g's cells at start[g] .. start[g + 1], in row order.
+struct Grouped {
+    dstd::Vector<std::int64_t> start;
+    dstd::Vector<double> x, y;
+};
+
+// Exact quantiles and co-moments by group, which the row-by-row driver keeps
+// per group (a list of values, a CoStat). Here each row gets a group id, the
+// present cells go into one buffer grouped by id in row order, and each group
+// is read in parallel: a selection for its quantiles, the one-pass co-moment
+// update for its pairs. Few groups skip the buffer: each chunk adds its pairs
+// into its own co-moments, merged in row order (equal to the row loop to
+// about one ulp). When every spec is one of
+// these the groups and their keys come from the ids in first-seen order, as
+// the drivers give them (a null key is its own group). Else the other specs
+// and the keys come from the drivers, with each of these specs replaced by the
+// minimum of a row number column: the first row of each output group names its
+// id. Nullopt when the shape does not fit.
+dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
+    dstd::Span<const Series* const> keys,
+    dstd::Span<const Series* const> values, dstd::Span<const AggSpec> specs,
+    dstd::Span<const dstd::String> key_names) {
+    using Maybe = dstd::Result<dstd::Optional<DataFrame>>;
+    const std::int64_t n = keys.empty() ? 0 : keys[0]->length();
+    if (n < BY_IDS_ROWS || n > std::numeric_limits<std::int32_t>::max() ||
+        !parallel_backend_installed())
+        return Maybe(dstd::nullopt);
+    if (std::none_of(specs.begin(), specs.end(),
+                     [](const AggSpec& sp) { return by_ids_op(sp.op); }))
+        return Maybe(dstd::nullopt);
+    if (key_names.size() != keys.size()) return Maybe(dstd::nullopt);
+    for (const Series* k : keys)
+        if (!quantile_key(*k) || k->length() != n) return Maybe(dstd::nullopt);
+    auto numeric = [&](std::int32_t c) {
+        return c >= 0 && static_cast<std::size_t>(c) < values.size() &&
+               quantile_value(*values[static_cast<std::size_t>(c)]) &&
+               values[static_cast<std::size_t>(c)]->length() == n;
+    };
+    bool only_own = true;
+    for (const AggSpec& sp : specs) {
+        if (!by_ids_op(sp.op)) {
+            only_own = false;
+            continue;
+        }
+        if (!numeric(sp.value_col)) return Maybe(dstd::nullopt);
+        if (co_op(sp.op) && !numeric(sp.by_col)) return Maybe(dstd::nullopt);
+        // A bad level, interpolation or form is the drivers' error to give.
+        if (sp.op == AggOp::Quantile &&
+            (!(sp.param >= 0.0 && sp.param <= 1.0) ||
+             sp.interp < Interpolation::Linear ||
+             sp.interp > Interpolation::Midpoint ||
+             (sp.form != QuantileForm::PandasGroup &&
+              sp.form != QuantileForm::Numpy)))
+            return Maybe(dstd::nullopt);
+    }
+    // The output columns are found by name, so every name must be distinct.
+    for (std::size_t s = 0; s < specs.size(); ++s) {
+        if (specs[s].out == BY_IDS_FIRST_ROW) return Maybe(dstd::nullopt);
+        for (const dstd::String& k : key_names)
+            if (k == specs[s].out) return Maybe(dstd::nullopt);
+        for (std::size_t t = s + 1; t < specs.size(); ++t)
+            if (specs[t].out == specs[s].out) return Maybe(dstd::nullopt);
+    }
+
+    std::size_t groups = 0;
+    dstd::Vector<std::int32_t> gid;
+    dstd::Vector<std::int64_t> dense_first;
+    {
+        dstd::Vector<const dftu_series*> handles;
+        for (const Series* k : keys) handles.push_back(k->handle());
+        if (!key_group_ids(handles, n, gid, groups, &dense_first))
+            return Maybe(dstd::nullopt);
+    }
+    const auto G = groups;
+    const auto threads = static_cast<std::int64_t>(std::max<std::size_t>(
+        1, dftracer::utils::common::hardware_concurrency()));
+    // Per-chunk tables of groups cost chunks * groups words; at most n. The
+    // count does not depend on the threads, so the co-moments that merge
+    // chunk by chunk have the same bits for every thread count.
+    constexpr std::int64_t MAX_CHUNKS = 64;
+    constexpr std::int64_t MIN_DIRECT = 16;
+    std::int64_t chunks = std::min<std::int64_t>(
+        MAX_CHUNKS, (n + (std::int64_t{1} << 16) - 1) >> 16);
+    chunks = std::max<std::int64_t>(
+        1, std::min<std::int64_t>(
+               chunks,
+               n / std::max<std::int64_t>(1, static_cast<std::int64_t>(G))));
+    const std::int64_t step = (n + chunks - 1) / chunks;
+
+    DataFrame out;
+    IdGroups og;
+    if (only_own) {
+        og.first = dense_first.empty() ? first_rows_of_ids(gid, G)
+                                       : std::move(dense_first);
+        for (std::size_t k = 0; k < keys.size(); ++k) {
+            out.names.push_back(dstd::SharedString{key_names[k]});
+            out.columns.push_back(group_key_column(keys[k]->take(og.first)));
+        }
+        for (const AggSpec& sp : specs) {
+            out.names.push_back(dstd::SharedString{sp.out});
+            out.columns.push_back(Series{});
+        }
+    } else {
+        const Series row_col{
+            dftu_int64_column(n, [](std::int64_t r) { return r; })};
+        dstd::Vector<const Series*> with_rows(values.begin(), values.end());
+        with_rows.push_back(&row_col);
+        const auto rn = static_cast<std::int32_t>(values.size());
+        dstd::Vector<AggSpec> rest(specs.begin(), specs.end());
+        for (AggSpec& sp : rest)
+            if (by_ids_op(sp.op)) {
+                sp.op = AggOp::Min;
+                sp.value_col = rn;
+                sp.by_col = -1;
+            }
+        AggSpec first_row;
+        first_row.op = AggOp::Min;
+        first_row.value_col = rn;
+        first_row.out = dstd::String(BY_IDS_FIRST_ROW);
+        rest.push_back(std::move(first_row));
+        dstd::Result<DataFrame> folded = group_agg_impl(
+            keys, with_rows, std::move(rest), key_names, nullptr);
+        if (!folded) return folded.error();
+        out = std::move(*folded);
+        std::int64_t fr = -1;
+        for (std::size_t c = 0; c < out.names.size(); ++c)
+            if (out.names[c] == BY_IDS_FIRST_ROW)
+                fr = static_cast<std::int64_t>(c);
+        if (fr < 0 ||
+            out.columns[static_cast<std::size_t>(fr)].type() != TypeId::Int64 ||
+            out.columns[static_cast<std::size_t>(fr)].encoding() !=
+                Encoding::Flat)
+            return Maybe(dstd::nullopt);
+        const Series& firsts = out.columns[static_cast<std::size_t>(fr)];
+        const std::int64_t* f = firsts.data<std::int64_t>();
+        og.first.assign(f, f + firsts.length());
+        out.names.erase(out.names.begin() + fr);
+        out.columns.erase(out.columns.begin() + fr);
+    }
+    og.id.reserve(og.first.size());
+    for (const std::int64_t r : og.first)
+        og.id.push_back(gid[static_cast<std::size_t>(r)]);
+    const auto ng = static_cast<std::int64_t>(og.id.size());
+    const std::int64_t grain = std::max<std::int64_t>(1, ng / (16 * threads));
+    auto column_of = [&](dstd::StringView name) -> std::int64_t {
+        for (std::size_t c = 0; c < out.names.size(); ++c)
+            if (out.names[c] == name) return static_cast<std::int64_t>(c);
+        return -1;
+    };
+    auto validity_of = [](const Series& c) -> const std::uint8_t* {
+        const dftu_series& h = *c.handle();
+        return h.validity.block() ? h.validity.data() : nullptr;
+    };
+
+    // The present cells of `vc` (and of `bc`, when given, as pairs on the
+    // rows where both are present), grouped by id in row order.
+    auto group_cells = [&](const Series& vc, const Series* bc) {
+        const std::uint8_t* mv = validity_of(vc);
+        const std::uint8_t* mb = bc ? validity_of(*bc) : nullptr;
+        // pos[c * G + g]: where chunk c writes its next cell of group g.
+        dstd::Vector<std::int64_t> pos(static_cast<std::size_t>(chunks) * G, 0);
+        parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
+            for (std::int64_t c = c0; c < c1; ++c) {
+                std::int64_t* cnt =
+                    pos.data() + static_cast<std::size_t>(c) * G;
+                const std::int64_t e = std::min(n, (c + 1) * step);
+                for (std::int64_t r = c * step; r < e; ++r)
+                    if (bit_set(mv, r) && bit_set(mb, r))
+                        ++cnt[gid[static_cast<std::size_t>(r)]];
+            }
+        });
+        Grouped out_cells;
+        out_cells.start.assign(G + 1, 0);
+        std::int64_t total = 0;
+        for (std::size_t g = 0; g < G; ++g) {
+            out_cells.start[g] = total;
+            for (std::int64_t c = 0; c < chunks; ++c) {
+                std::int64_t& p = pos[static_cast<std::size_t>(c) * G + g];
+                const std::int64_t k = p;
+                p = total;
+                total += k;
+            }
+        }
+        out_cells.start[G] = total;
+        out_cells.y.resize(static_cast<std::size_t>(total));
+        if (bc) out_cells.x.resize(static_cast<std::size_t>(total));
+        // The pairs' second scatter starts from the same places.
+        dstd::Vector<std::int64_t> pos_x;
+        if (bc) pos_x = pos;
+        parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
+            for (std::int64_t c = c0; c < c1; ++c) {
+                const std::int64_t b = c * step;
+                const std::int64_t e = std::min(n, (c + 1) * step);
+                const auto at = static_cast<std::size_t>(c) * G;
+                scatter_column(vc, mb, gid.data(), b, e, pos.data() + at,
+                               out_cells.y.data());
+                if (bc)
+                    scatter_column(*bc, mv, gid.data(), b, e, pos_x.data() + at,
+                                   out_cells.x.data());
+            }
+        });
+        return out_cells;
+    };
+
+    dstd::Vector<std::int32_t> done_cols;
+    for (const AggSpec& sp : specs) {
+        if (sp.op != AggOp::Quantile) continue;
+        if (std::find(done_cols.begin(), done_cols.end(), sp.value_col) !=
+            done_cols.end())
+            continue;
+        done_cols.push_back(sp.value_col);
+        Grouped cells = group_cells(
+            *values[static_cast<std::size_t>(sp.value_col)], nullptr);
+        // Each output group's quantiles, for every spec on this column.
+        for (const AggSpec& q : specs) {
+            if (q.op != AggOp::Quantile || q.value_col != sp.value_col)
+                continue;
+            const std::int64_t oc = column_of(q.out);
+            if (oc < 0) return Maybe(dstd::nullopt);
+            dstd::Vector<double> v(static_cast<std::size_t>(ng), 0.0);
+            dstd::Vector<std::uint8_t> valid(
+                (static_cast<std::size_t>(ng) + 7) / 8, 0);
+            parallel_for(ng, grain, [&](std::int64_t g0, std::int64_t g1) {
+                for (std::int64_t r = g0; r < g1; ++r) {
+                    const auto g = static_cast<std::size_t>(
+                        og.id[static_cast<std::size_t>(r)]);
+                    const std::int64_t at = cells.start[g];
+                    const std::int64_t len = cells.start[g + 1] - at;
+                    if (len == 0) continue;
+                    v[static_cast<std::size_t>(r)] = select_quantile(
+                        dstd::Span<double>(cells.y.data() + at,
+                                           static_cast<std::size_t>(len)),
+                        q.param, q.interp, q.form);
+                }
+            });
+            for (std::int64_t r = 0; r < ng; ++r) {
+                const auto g = static_cast<std::size_t>(
+                    og.id[static_cast<std::size_t>(r)]);
+                if (cells.start[g + 1] > cells.start[g])
+                    valid[static_cast<std::size_t>(r) >> 3] |=
+                        static_cast<std::uint8_t>(1u << (r & 7));
+            }
+            out.columns[static_cast<std::size_t>(oc)] =
+                Series::flat_f64(v.data(), ng, valid.data());
+        }
+    }
+
+    dstd::Vector<dstd::Pair<std::int32_t, std::int32_t>> done_pairs;
+    for (const AggSpec& sp : specs) {
+        if (!co_op(sp.op)) continue;
+        const dstd::Pair<std::int32_t, std::int32_t> key{sp.value_col,
+                                                         sp.by_col};
+        if (std::find(done_pairs.begin(), done_pairs.end(), key) !=
+            done_pairs.end())
+            continue;
+        done_pairs.push_back(key);
+        // x is the by column and y the value column, as the CoStat slots.
+        const Series& yc = *values[static_cast<std::size_t>(sp.value_col)];
+        const Series& xc = *values[static_cast<std::size_t>(sp.by_col)];
+        dstd::Vector<CoStat> stats(static_cast<std::size_t>(ng));
+        auto per_group = [&](auto fill) {
+            parallel_for(ng, grain, [&](std::int64_t g0, std::int64_t g1) {
+                for (std::int64_t r = g0; r < g1; ++r)
+                    fill(stats[static_cast<std::size_t>(r)],
+                         static_cast<std::size_t>(
+                             og.id[static_cast<std::size_t>(r)]));
+            });
+        };
+        // Few groups: each chunk adds its rows into its own co-moments and
+        // the chunks merge in row order, with no grouped buffer. A table of
+        // co-moments per chunk is 8 words a group, at most n words in all.
+        const std::int64_t direct = std::min<std::int64_t>(
+            chunks,
+            n / std::max<std::int64_t>(1, 8 * static_cast<std::int64_t>(G)));
+        if (direct >= std::min<std::int64_t>(MIN_DIRECT, chunks) &&
+            co_direct_type(yc, xc)) {
+            const std::int64_t dstep = (n + direct - 1) / direct;
+            dstd::Vector<CoStat> part(static_cast<std::size_t>(direct) * G);
+            parallel_for(direct, 1, [&](std::int64_t c0, std::int64_t c1) {
+                for (std::int64_t c = c0; c < c1; ++c)
+                    co_accumulate(
+                        yc, xc, gid.data(), c * dstep,
+                        std::min(n, (c + 1) * dstep),
+                        part.data() + static_cast<std::size_t>(c) * G);
+            });
+            per_group([&](CoStat& c, std::size_t g) {
+                for (std::int64_t ch = 0; ch < direct; ++ch)
+                    c.merge(part[static_cast<std::size_t>(ch) * G + g]);
+            });
+        } else {
+            Grouped cells = group_cells(yc, &xc);
+            per_group([&](CoStat& c, std::size_t g) {
+                for (std::int64_t i = cells.start[g]; i < cells.start[g + 1];
+                     ++i)
+                    c.add(cells.x[static_cast<std::size_t>(i)],
+                          cells.y[static_cast<std::size_t>(i)]);
+            });
+        }
+        for (const AggSpec& q : specs) {
+            if (!co_op(q.op) || q.value_col != sp.value_col ||
+                q.by_col != sp.by_col)
+                continue;
+            const std::int64_t oc = column_of(q.out);
+            if (oc < 0) return Maybe(dstd::nullopt);
+            dstd::Vector<double> v(static_cast<std::size_t>(ng), 0.0);
+            for (std::int64_t r = 0; r < ng; ++r)
+                v[static_cast<std::size_t>(r)] =
+                    co_readout(q.op, stats[static_cast<std::size_t>(r)]);
+            out.columns[static_cast<std::size_t>(oc)] =
+                Series::flat_f64(v.data(), ng);
+        }
+    }
+    return Maybe(std::move(out));
+}
+
+// The aggregates the id lanes fold: the row count and the present count, sum,
+// mean, minimum and maximum of a value column.
+bool lane_op(AggOp op) {
+    switch (op) {
+        case AggOp::Count:
+        case AggOp::CountValid:
+        case AggOp::Sum:
+        case AggOp::Mean:
+        case AggOp::Min:
+        case AggOp::Max:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool lane_value(const Series& c) {
+    return c.encoding() == Encoding::Flat && c.handle()->data.block() &&
+           (c.type() == TypeId::Int64 || c.type() == TypeId::Float64);
+}
+
+// A key the lanes number from its values: flat 64- or 32-bit integers with
+// no nulls.
+bool lane_key(const Series& c) {
+    return c.encoding() == Encoding::Flat && c.handle()->data.block() &&
+           !c.handle()->validity.block() &&
+           (c.type() == TypeId::Int64 || c.type() == TypeId::Int32);
+}
+
+// A text key the lanes hash: string or binary cells, flat or views, with no
+// nulls.
+bool lane_text(const Series& c) {
+    const dftu_series& h = *c.handle();
+    if (h.validity.block()) return false;
+    switch (c.type()) {
+        case TypeId::String:
+        case TypeId::Binary:
+        case TypeId::LargeString:
+        case TypeId::LargeBinary:
+            break;
+        default:
+            return false;
+    }
+    if (c.encoding() == Encoding::View)
+        return static_cast<bool>(h.data.block());
+    return c.encoding() == Encoding::Flat && h.offsets.block();
+}
+
+// What the lanes keep of one value column.
+struct LaneField {
+    std::int32_t col = -1;
+    bool is_float = false;
+    bool sum = false, lo = false, hi = false;
+    const void* data = nullptr;
+    const std::uint8_t* validity = nullptr;
+};
+
+// One lane's cells of one value column, one a group, as the drivers' light
+// cells keep them: a float sum starts at -0.0 (so a lone -0.0 stays), a float
+// minimum or maximum at NaN (a NaN gives way to the first number).
+struct LaneCells {
+    dstd::Vector<double> fs, flo, fhi;
+    dstd::Vector<std::int64_t> is, ilo, ihi, carry, n;
+};
+
+constexpr double LANE_NAN = std::numeric_limits<double>::quiet_NaN();
+constexpr std::int64_t LANE_I64_MAX = std::numeric_limits<std::int64_t>::max();
+constexpr std::int64_t LANE_I64_MIN = std::numeric_limits<std::int64_t>::min();
+
+// Cells `f` keeps, grown to `w` with their seeds.
+void lane_cells_grow(const LaneField& f, LaneCells& c, std::size_t w) {
+    if (f.is_float) {
+        if (f.sum) c.fs.resize(w, -0.0);
+        if (f.lo) c.flo.resize(w, LANE_NAN);
+        if (f.hi) c.fhi.resize(w, LANE_NAN);
+    } else {
+        if (f.sum) {
+            c.is.resize(w, 0);
+            c.carry.resize(w, 0);
+        }
+        if (f.lo) c.ilo.resize(w, LANE_I64_MAX);
+        if (f.hi) c.ihi.resize(w, LANE_I64_MIN);
+    }
+    if (f.validity) c.n.resize(w, 0);
+}
+
+// Cell `from` of `c` moved to cell to[from] of a table `w` cells wide.
+void lane_cells_move(LaneCells& c, std::size_t w,
+                     dstd::Span<const std::size_t> to) {
+    auto move = [&](auto& v, auto init) {
+        if (v.empty()) return;
+        std::remove_reference_t<decltype(v)> nv(w, init);
+        for (std::size_t i = 0; i < to.size(); ++i) nv[to[i]] = v[i];
+        v.swap(nv);
+    };
+    move(c.fs, -0.0);
+    move(c.flo, LANE_NAN);
+    move(c.fhi, LANE_NAN);
+    move(c.is, std::int64_t{0});
+    move(c.carry, std::int64_t{0});
+    move(c.ilo, LANE_I64_MAX);
+    move(c.ihi, LANE_I64_MIN);
+    move(c.n, std::int64_t{0});
+}
+
+// Rows `b` .. `b + len` of a column, row b + i in cell ids[i].
+template <class T, bool Nulls>
+void lane_fold(const T* v, const std::uint8_t* m, std::int64_t b,
+               const std::int32_t* ids, std::int64_t len, T* s,
+               std::int64_t* carry, T* lo, T* hi, std::int64_t* cnt) {
+    for (std::int64_t i = 0; i < len; ++i) {
+        const std::int64_t r = b + i;
+        if constexpr (Nulls)
+            if (!((m[r >> 3] >> (r & 7)) & 1)) continue;
+        const auto g = static_cast<std::size_t>(ids[i]);
+        const T x = v[r];
+        if (s) {
+            if constexpr (std::is_same_v<T, double>) {
+                s[g] += x;
+            } else {
+                T t;
+                if (dstd::bits::add_overflow(s[g], x, &t)) [[unlikely]]
+                    carry[g] += x < 0 ? -1 : 1;
+                s[g] = t;
+            }
+        }
+        if constexpr (std::is_same_v<T, double>) {
+            if (lo && (x < lo[g] || std::isnan(lo[g]))) lo[g] = x;
+            if (hi && (x > hi[g] || std::isnan(hi[g]))) hi[g] = x;
+        } else {
+            if (lo) lo[g] = std::min(lo[g], x);
+            if (hi) hi[g] = std::max(hi[g], x);
+        }
+        if constexpr (Nulls) ++cnt[g];
+    }
+}
+
+void lane_fold_field(const LaneField& f, LaneCells& c, std::int64_t b,
+                     const std::int32_t* ids, std::int64_t len) {
+    std::int64_t* carry = c.carry.empty() ? nullptr : c.carry.data();
+    std::int64_t* cnt = c.n.empty() ? nullptr : c.n.data();
+    if (f.is_float) {
+        const auto* v = static_cast<const double*>(f.data);
+        double* s = f.sum ? c.fs.data() : nullptr;
+        double* lo = f.lo ? c.flo.data() : nullptr;
+        double* hi = f.hi ? c.fhi.data() : nullptr;
+        if (f.validity)
+            lane_fold<double, true>(v, f.validity, b, ids, len, s, carry, lo,
+                                    hi, cnt);
+        else
+            lane_fold<double, false>(v, nullptr, b, ids, len, s, carry, lo, hi,
+                                     cnt);
+        return;
+    }
+    const auto* v = static_cast<const std::int64_t*>(f.data);
+    std::int64_t* s = f.sum ? c.is.data() : nullptr;
+    std::int64_t* lo = f.lo ? c.ilo.data() : nullptr;
+    std::int64_t* hi = f.hi ? c.ihi.data() : nullptr;
+    if (f.validity)
+        lane_fold<std::int64_t, true>(v, f.validity, b, ids, len, s, carry, lo,
+                                      hi, cnt);
+    else
+        lane_fold<std::int64_t, false>(v, nullptr, b, ids, len, s, carry, lo,
+                                       hi, cnt);
+}
+
+// A lane's tables: the row count and first row of each cell, and the cells
+// of each value column. A lane that numbers its keys from their values keeps
+// the range they cover; one that hashes them keeps a dictionary of each key,
+// a cell being the keys' codes, key j's code weighted by the product of the
+// radixes before it.
+constexpr std::size_t LANE_KEYS = 3;
+constexpr std::size_t LANE_WORDS = 3;
+
+// One key's values in first-seen order, `words` a value (an integer one, text
+// its length and two words of bytes), in an open table. `radix` is
+// at least the count of values: a lane's cells leave room for that many.
+struct LaneDict {
+    std::size_t words = 1, size = 0, radix = 1;
+    dstd::Vector<std::uint64_t> value, hash;
+    dstd::Vector<std::int32_t> slots = dstd::Vector<std::int32_t>(16, -1);
+
+    // The code of `w` (hash `h`), added when it is new.
+    std::int32_t code(const std::uint64_t* w, std::uint64_t h) {
+        std::size_t mask = slots.size() - 1;
+        std::size_t pos = static_cast<std::size_t>(h) & mask;
+        for (std::int32_t c = slots[pos]; c >= 0; c = slots[pos]) {
+            const auto at = static_cast<std::size_t>(c);
+            const std::uint64_t* v = value.data() + at * words;
+            if (hash[at] == h && v[0] == w[0] &&
+                (words == 1 || (v[1] == w[1] && v[2] == w[2])))
+                return c;
+            pos = (pos + 1) & mask;
+        }
+        const auto c = static_cast<std::int32_t>(size++);
+        value.insert(value.end(), w, w + words);
+        hash.push_back(h);
+        slots[pos] = c;
+        if (size * 2 > slots.size()) {
+            slots.assign(slots.size() * 2, -1);
+            mask = slots.size() - 1;
+            for (std::size_t i = 0; i < size; ++i) {
+                std::size_t p = static_cast<std::size_t>(hash[i]) & mask;
+                while (slots[p] >= 0) p = (p + 1) & mask;
+                slots[p] = static_cast<std::int32_t>(i);
+            }
+        }
+        return c;
+    }
+};
+
+struct Lane {
+    std::size_t width = 0;
+    std::int64_t lo[LANE_KEYS] = {};
+    std::uint64_t span[LANE_KEYS] = {};
+    LaneDict dict[LANE_KEYS];
+    dstd::Vector<std::int64_t> rows, first;
+    dstd::Vector<LaneCells> cells;
+};
+
+// The lowest and highest value of key `k` over rows `b` .. `e`, widened to 64
+// bits.
+void lane_key_range(const Series& k, std::int64_t b, std::int64_t e,
+                    std::int64_t& lo, std::int64_t& hi) {
+    auto run = [&](const auto* v) {
+        auto l = v[b], h = v[b];
+        for (std::int64_t r = b + 1; r < e; ++r) {
+            l = std::min(l, v[r]);
+            h = std::max(h, v[r]);
+        }
+        lo = l;
+        hi = h;
+    };
+    if (k.type() == TypeId::Int32)
+        run(reinterpret_cast<const std::int32_t*>(k.handle()->data.data()));
+    else
+        run(reinterpret_cast<const std::int64_t*>(k.handle()->data.data()));
+}
+
+// Key `k`'s offset from `lo` at rows `b` .. `e`, times `stride`, into `ids`
+// (set by the first key, added by the others).
+void lane_key_ids(const Series& k, std::int64_t b, std::int64_t e,
+                  std::int64_t lo, std::uint64_t stride, bool first,
+                  std::int32_t* ids) {
+    auto run = [&](const auto* v) {
+        const auto base = static_cast<std::uint64_t>(lo);
+        for (std::int64_t r = b; r < e; ++r) {
+            const auto at = static_cast<std::int32_t>(
+                (static_cast<std::uint64_t>(static_cast<std::int64_t>(v[r])) -
+                 base) *
+                stride);
+            if (first)
+                ids[r - b] = at;
+            else
+                ids[r - b] += at;
+        }
+    };
+    if (k.type() == TypeId::Int32)
+        run(reinterpret_cast<const std::int32_t*>(k.handle()->data.data()));
+    else
+        run(reinterpret_cast<const std::int64_t*>(k.handle()->data.data()));
+}
+
+// Count, sum, mean, minimum and maximum over few groups. Fixed lanes, each a
+// range of rows, fold their rows in row order into a table of every group,
+// and the lanes merge in lane order. The lane count comes from the frame
+// alone (its rows and the groups a fixed probe sees), so a float sum has the
+// same bits on every run and for every thread count. A lane numbers its
+// groups a block at a time, so the frame is read once: integer keys of a
+// small range from their values, other integer and short text keys in a small
+// dictionary per key. Keys with nulls, long text and groups that do not fit
+// get each row's group id first (key_group_ids). The groups come out in
+// first-seen order, as the drivers give them. Nullopt when the shape does not
+// fit or the groups are many.
+dstd::Result<dstd::Optional<DataFrame>> group_agg_lanes_by_ids(
+    dstd::Span<const Series* const> keys,
+    dstd::Span<const Series* const> values, dstd::Span<const AggSpec> specs,
+    dstd::Span<const dstd::String> key_names) {
+    using Maybe = dstd::Result<dstd::Optional<DataFrame>>;
+    constexpr std::int64_t MAX_LANES = 64;
+    // Rows a lane at least per group the probe sees, and the cells all lanes
+    // may hold: one per 16 rows.
+    constexpr std::int64_t LANE_ROWS_PER_GROUP = 32;
+    constexpr std::int64_t ROWS_PER_CELL = 16;
+    constexpr std::int64_t MAX_IDS = std::int64_t{1} << 16;
+    // The probe that keeps many groups away (they would fill the lanes,
+    // then leave): about 20k groups show near 11k distinct keys in its 16k
+    // rows; 30k groups show more than this.
+    constexpr std::int64_t PROBES = 8;
+    constexpr std::int64_t PROBE_ROWS = 2048;
+    constexpr std::int64_t PROBE_GROUPS = PROBES * PROBE_ROWS * 3 / 4;
+    // A lane goes over its rows a block at a time, every column in turn, so
+    // the block's ids are read from cache.
+    constexpr std::int64_t BLOCK = std::int64_t{1} << 12;
+    const std::int64_t n = keys.empty() ? 0 : keys[0]->length();
+    if (n < BY_IDS_ROWS || n > std::numeric_limits<std::int32_t>::max() ||
+        specs.empty())
+        return Maybe(dstd::nullopt);
+    if (key_names.size() != keys.size()) return Maybe(dstd::nullopt);
+    for (const Series* k : keys)
+        if (!quantile_key(*k) || k->length() != n) return Maybe(dstd::nullopt);
+    for (const AggSpec& sp : specs) {
+        if (!lane_op(sp.op)) return Maybe(dstd::nullopt);
+        if (sp.op == AggOp::Count) continue;
+        if (sp.value_col < 0 ||
+            static_cast<std::size_t>(sp.value_col) >= values.size())
+            return Maybe(dstd::nullopt);
+        const Series* v = values[static_cast<std::size_t>(sp.value_col)];
+        if (v == nullptr || !lane_value(*v) || v->length() != n)
+            return Maybe(dstd::nullopt);
+    }
+    for (std::size_t s = 0; s < specs.size(); ++s) {
+        for (const dstd::String& k : key_names)
+            if (k == specs[s].out) return Maybe(dstd::nullopt);
+        for (std::size_t t = s + 1; t < specs.size(); ++t)
+            if (specs[t].out == specs[s].out) return Maybe(dstd::nullopt);
+    }
+    std::int64_t probed = 0;
+    {
+        AggSpec count;
+        count.op = AggOp::Count;
+        count.out = dstd::String("n");
+        dstd::Vector<AggSpec> one;
+        one.push_back(std::move(count));
+        AggStatePtr probe = agg_new(std::move(one));
+        const std::int64_t gap = (n - PROBE_ROWS) / (PROBES - 1);
+        for (std::int64_t p = 0; p < PROBES; ++p) {
+            const std::int64_t b = p * gap;
+            if (!agg_accumulate(*probe, keys, dstd::Span<const Series* const>{},
+                                b, b + PROBE_ROWS))
+                return Maybe(dstd::nullopt);
+        }
+        probed = probe->ngroups();
+        if (probed >= PROBE_GROUPS) return Maybe(dstd::nullopt);
+    }
+
+    dstd::Vector<LaneField> fields;
+    for (const AggSpec& sp : specs) {
+        if (sp.op == AggOp::Count) continue;
+        LaneField* f = nullptr;
+        for (LaneField& x : fields)
+            if (x.col == sp.value_col) f = &x;
+        if (f == nullptr) {
+            const Series& c = *values[static_cast<std::size_t>(sp.value_col)];
+            LaneField x;
+            x.col = sp.value_col;
+            x.is_float = c.type() == TypeId::Float64;
+            x.data = c.handle()->data.data();
+            x.validity = c.handle()->validity.block()
+                             ? c.handle()->validity.data()
+                             : nullptr;
+            fields.push_back(x);
+            f = &fields.back();
+        }
+        f->sum |= sp.op == AggOp::Sum || sp.op == AggOp::Mean;
+        f->lo |= sp.op == AggOp::Min;
+        f->hi |= sp.op == AggOp::Max;
+    }
+
+    const std::int64_t lanes = std::clamp<std::int64_t>(
+        n / (LANE_ROWS_PER_GROUP * std::max<std::int64_t>(1, probed)), 1,
+        MAX_LANES);
+    const std::int64_t step = (n + lanes - 1) / lanes;
+    const auto lane_cap = static_cast<std::size_t>(
+        std::max<std::int64_t>(1024, n / (ROWS_PER_CELL * lanes)));
+    dstd::Vector<Lane> lane(static_cast<std::size_t>(lanes));
+    // A lane's tables grown to `w` cells, the new ones empty.
+    auto size_lane = [&](Lane& ln, std::size_t w) {
+        ln.width = w;
+        ln.rows.resize(w, 0);
+        ln.first.resize(w, -1);
+        ln.cells.resize(fields.size());
+        for (std::size_t j = 0; j < fields.size(); ++j)
+            lane_cells_grow(fields[j], ln.cells[j], w);
+    };
+    // One block of a lane: the rows' cells `ids` counted and folded.
+    auto fold_block = [&](Lane& ln, std::int64_t b, const std::int32_t* ids,
+                          std::int64_t len) {
+        std::int64_t* rows = ln.rows.data();
+        std::int64_t* first = ln.first.data();
+        for (std::int64_t i = 0; i < len; ++i) {
+            const auto g = static_cast<std::size_t>(ids[i]);
+            if (rows[g]++ == 0) first[g] = b + i;
+        }
+        for (std::size_t j = 0; j < fields.size(); ++j)
+            lane_fold_field(fields[j], ln.cells[j], b, ids, len);
+    };
+    // A lane's cell c moved to cell to[c] of a table `w` cells wide.
+    auto move_cells = [&](Lane& ln, dstd::Span<const std::size_t> to,
+                          std::size_t w) {
+        auto move = [&](dstd::Vector<std::int64_t>& v, std::int64_t init) {
+            dstd::Vector<std::int64_t> nv(w, init);
+            for (std::size_t c = 0; c < to.size(); ++c) nv[to[c]] = v[c];
+            v.swap(nv);
+        };
+        move(ln.rows, 0);
+        move(ln.first, -1);
+        for (std::size_t j = 0; j < fields.size(); ++j)
+            lane_cells_move(ln.cells[j], w, to);
+        ln.width = w;
+    };
+
+    const std::size_t nk = keys.size();
+    bool by_value = nk <= LANE_KEYS;
+    for (const Series* k : keys) by_value = by_value && lane_key(*k);
+    // Keys the lanes hash: an integer is one word, text its length and two
+    // words of bytes.
+    struct HashKey {
+        const dftu_series* h = nullptr;
+        const std::uint8_t* views = nullptr;
+        bool text = false, narrow = false;
+    };
+    dstd::Vector<HashKey> hkeys;
+    bool by_hash = nk <= LANE_KEYS;
+    for (const Series* k : keys) {
+        HashKey hk;
+        hk.h = k->handle();
+        if (lane_key(*k)) {
+            hk.narrow = k->type() == TypeId::Int32;
+        } else if (lane_text(*k)) {
+            hk.text = true;
+            hk.views =
+                k->encoding() == Encoding::View ? hk.h->data.data() : nullptr;
+        } else {
+            by_hash = false;
+        }
+        hkeys.push_back(hk);
+    }
+    LaneRoute route = by_value  ? LaneRoute::Value
+                      : by_hash ? LaneRoute::Hash
+                                : LaneRoute::Ids;
+    // The global layout the lanes merge into: a key's lowest value and span
+    // (by value), or the width of the row ids.
+    std::int64_t glo[LANE_KEYS] = {};
+    std::uint64_t gspan[LANE_KEYS] = {1, 1, 1};
+    std::size_t gwidth = 0;
+    dstd::Vector<std::int32_t> gid;
+    if (by_value) {
+        std::atomic<bool> wide{false};
+        parallel_for(lanes, 1, [&](std::int64_t l0, std::int64_t l1) {
+            std::int32_t ids[BLOCK];
+            for (std::int64_t l = l0; l < l1; ++l) {
+                Lane& ln = lane[static_cast<std::size_t>(l)];
+                const std::int64_t end = std::min(n, (l + 1) * step);
+                for (std::int64_t b = l * step; b < end; b += BLOCK) {
+                    if (wide.load(std::memory_order_relaxed)) return;
+                    const std::int64_t e = std::min(end, b + BLOCK);
+                    // The block's range of each key, joined to the lane's.
+                    std::int64_t lo[LANE_KEYS], hi[LANE_KEYS];
+                    for (std::size_t j = 0; j < nk; ++j) {
+                        lane_key_range(*keys[j], b, e, lo[j], hi[j]);
+                        if (ln.width != 0) {
+                            lo[j] = std::min(lo[j], ln.lo[j]);
+                            hi[j] = std::max(
+                                hi[j],
+                                static_cast<std::int64_t>(
+                                    static_cast<std::uint64_t>(ln.lo[j]) +
+                                    ln.span[j] - 1));
+                        }
+                    }
+                    bool same = ln.width != 0;
+                    std::uint64_t w = 1;
+                    std::uint64_t span[LANE_KEYS];
+                    for (std::size_t j = 0; j < nk; ++j) {
+                        span[j] = static_cast<std::uint64_t>(hi[j]) -
+                                  static_cast<std::uint64_t>(lo[j]) + 1;
+                        same =
+                            same && lo[j] == ln.lo[j] && span[j] == ln.span[j];
+                        if (span[j] == 0 || span[j] > lane_cap ||
+                            w > lane_cap / span[j]) {
+                            wide.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                        w *= span[j];
+                    }
+                    if (!same) {
+                        if (ln.width == 0) {
+                            size_lane(ln, static_cast<std::size_t>(w));
+                        } else {
+                            // The cells move to their place in the wider
+                            // table.
+                            dstd::Vector<std::size_t> to(ln.width);
+                            for (std::size_t c = 0; c < ln.width; ++c) {
+                                std::size_t at = 0, stride = 1, rest = c;
+                                for (std::size_t j = 0; j < nk; ++j) {
+                                    const std::uint64_t d = rest % ln.span[j];
+                                    rest /= ln.span[j];
+                                    at +=
+                                        static_cast<std::size_t>(
+                                            static_cast<std::uint64_t>(
+                                                ln.lo[j]) +
+                                            d -
+                                            static_cast<std::uint64_t>(lo[j])) *
+                                        stride;
+                                    stride *= span[j];
+                                }
+                                to[c] = at;
+                            }
+                            move_cells(ln,
+                                       dstd::Span<const std::size_t>(to.data(),
+                                                                     to.size()),
+                                       static_cast<std::size_t>(w));
+                        }
+                        for (std::size_t j = 0; j < nk; ++j) {
+                            ln.lo[j] = lo[j];
+                            ln.span[j] = span[j];
+                        }
+                    }
+                    std::uint64_t stride = 1;
+                    for (std::size_t j = 0; j < nk; ++j) {
+                        lane_key_ids(*keys[j], b, e, ln.lo[j], stride, j == 0,
+                                     ids);
+                        stride *= ln.span[j];
+                    }
+                    fold_block(ln, b, ids, e - b);
+                }
+            }
+        });
+        // The lanes' ranges joined.
+        std::uint64_t w = 1;
+        for (std::size_t j = 0; j < nk && !wide.load(); ++j) {
+            std::int64_t lo = LANE_I64_MAX, hi = LANE_I64_MIN;
+            for (const Lane& ln : lane) {
+                if (ln.width == 0) continue;
+                lo = std::min(lo, ln.lo[j]);
+                hi = std::max(hi, static_cast<std::int64_t>(
+                                      static_cast<std::uint64_t>(ln.lo[j]) +
+                                      ln.span[j] - 1));
+            }
+            glo[j] = lo;
+            gspan[j] = static_cast<std::uint64_t>(hi) -
+                       static_cast<std::uint64_t>(lo) + 1;
+            if (gspan[j] == 0 ||
+                gspan[j] > static_cast<std::uint64_t>(MAX_IDS) ||
+                w > static_cast<std::uint64_t>(MAX_IDS) / gspan[j])
+                wide.store(true);
+            w *= gspan[j];
+        }
+        gwidth = static_cast<std::size_t>(w);
+        // Values too far apart for a table: the keys are hashed.
+        if (wide.load()) {
+            route = by_hash ? LaneRoute::Hash : LaneRoute::Ids;
+            lane.assign(static_cast<std::size_t>(lanes), Lane{});
+        }
+    }
+    // Hashed keys: each lane numbers each key's values in its own dictionary,
+    // and the dictionaries then meet, lane by lane, in one per key that
+    // numbers them for all lanes. `to_lane[(l * nk + j)]` maps a global code
+    // of key j to lane l's.
+    dstd::Vector<dstd::Vector<std::int32_t>> to_lane;
+    std::size_t gsize[LANE_KEYS] = {1, 1, 1};
+    if (route == LaneRoute::Hash) {
+        std::atomic<bool> failed{false};
+        // Row r of key `hk` as its words and their hash; false for a long text
+        // cell.
+        auto words_at = [](const HashKey& hk, std::int64_t r, std::uint64_t* w,
+                           std::uint64_t& h) {
+            if (hk.text) {
+                ShortText t;
+                if (!short_text(*hk.h, hk.views, r, t)) return false;
+                w[0] = t.len;
+                w[1] = t.a;
+                w[2] = t.b;
+                h = dstd::hash::splitmix64(
+                    t.a ^ (t.b * dstd::hash::GOLDEN_RATIO) ^ (t.len << 56));
+                return true;
+            }
+            w[0] = hk.narrow
+                       ? static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                             reinterpret_cast<const std::int32_t*>(
+                                 hk.h->data.data())[r]))
+                       : static_cast<std::uint64_t>(
+                             reinterpret_cast<const std::int64_t*>(
+                                 hk.h->data.data())[r]);
+            h = dstd::hash::splitmix64(w[0]);
+            return true;
+        };
+        parallel_for(lanes, 1, [&](std::int64_t l0, std::int64_t l1) {
+            dstd::Vector<std::int32_t> codes(nk *
+                                             static_cast<std::size_t>(BLOCK));
+            dstd::Vector<std::int32_t> ids(static_cast<std::size_t>(BLOCK));
+            for (std::int64_t l = l0; l < l1; ++l) {
+                Lane& ln = lane[static_cast<std::size_t>(l)];
+                for (std::size_t j = 0; j < nk; ++j)
+                    ln.dict[j].words = hkeys[j].text ? 3 : 1;
+                size_lane(ln, 1);
+                const std::int64_t end = std::min(n, (l + 1) * step);
+                for (std::int64_t b = l * step; b < end; b += BLOCK) {
+                    if (failed.load(std::memory_order_relaxed)) return;
+                    const std::int64_t e = std::min(end, b + BLOCK);
+                    for (std::size_t j = 0; j < nk; ++j) {
+                        LaneDict& d = ln.dict[j];
+                        std::int32_t* cj =
+                            codes.data() + j * static_cast<std::size_t>(BLOCK);
+                        std::uint64_t w[LANE_WORDS];
+                        std::uint64_t h = 0;
+                        for (std::int64_t r = b; r < e; ++r) {
+                            if (!words_at(hkeys[j], r, w, h)) {
+                                failed.store(true, std::memory_order_relaxed);
+                                return;
+                            }
+                            cj[r - b] = d.code(w, h);
+                        }
+                    }
+                    // A key that outgrew its radix takes the count of its
+                    // values after the lane's first block (most values show
+                    // there) and half again after, and the cells move to their
+                    // place in the wider table.
+                    std::size_t radix[LANE_KEYS];
+                    std::size_t cells = 1;
+                    bool grew = false;
+                    for (std::size_t j = 0; j < nk; ++j) {
+                        radix[j] = ln.dict[j].radix;
+                        if (radix[j] < ln.dict[j].size)
+                            radix[j] = radix[j] == 1
+                                           ? ln.dict[j].size
+                                           : std::max(ln.dict[j].size,
+                                                      radix[j] + radix[j] / 2);
+                        grew = grew || radix[j] != ln.dict[j].radix;
+                        cells *= radix[j];
+                    }
+                    if (cells > lane_cap) {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    if (grew) {
+                        dstd::Vector<std::size_t> to(ln.width);
+                        for (std::size_t c = 0; c < ln.width; ++c) {
+                            std::size_t at = 0, stride = 1, rest = c;
+                            for (std::size_t j = 0; j < nk; ++j) {
+                                at += rest % ln.dict[j].radix * stride;
+                                rest /= ln.dict[j].radix;
+                                stride *= radix[j];
+                            }
+                            to[c] = at;
+                        }
+                        move_cells(
+                            ln,
+                            dstd::Span<const std::size_t>(to.data(), to.size()),
+                            cells);
+                        for (std::size_t j = 0; j < nk; ++j)
+                            ln.dict[j].radix = radix[j];
+                    }
+                    const std::int64_t len = e - b;
+                    std::copy(codes.data(), codes.data() + len, ids.data());
+                    std::int32_t stride = 1;
+                    for (std::size_t j = 1; j < nk; ++j) {
+                        stride *= static_cast<std::int32_t>(radix[j - 1]);
+                        const std::int32_t* cj =
+                            codes.data() + j * static_cast<std::size_t>(BLOCK);
+                        for (std::int64_t i = 0; i < len; ++i)
+                            ids[static_cast<std::size_t>(i)] += cj[i] * stride;
+                    }
+                    fold_block(ln, b, ids.data(), len);
+                }
+            }
+        });
+        // A long text cell, or more cells than a lane holds: the row ids
+        // number the groups.
+        if (failed.load()) {
+            route = LaneRoute::Ids;
+            lane.assign(static_cast<std::size_t>(lanes), Lane{});
+        } else {
+            to_lane.resize(lane.size() * nk);
+            std::size_t w = 1;
+            for (std::size_t j = 0; j < nk; ++j) {
+                LaneDict all;
+                all.words = hkeys[j].text ? 3 : 1;
+                dstd::Vector<dstd::Vector<std::int32_t>> global(lane.size());
+                for (std::size_t l = 0; l < lane.size(); ++l) {
+                    const LaneDict& d = lane[l].dict[j];
+                    global[l].resize(d.size);
+                    for (std::size_t c = 0; c < d.size; ++c)
+                        global[l][c] =
+                            all.code(d.value.data() + c * d.words, d.hash[c]);
+                }
+                gsize[j] = all.size;
+                if (w > static_cast<std::size_t>(MAX_IDS) / gsize[j])
+                    return Maybe(dstd::nullopt);
+                w *= gsize[j];
+                for (std::size_t l = 0; l < lane.size(); ++l) {
+                    dstd::Vector<std::int32_t>& back = to_lane[l * nk + j];
+                    back.assign(all.size, -1);
+                    for (std::size_t c = 0; c < global[l].size(); ++c)
+                        back[static_cast<std::size_t>(global[l][c])] =
+                            static_cast<std::int32_t>(c);
+                }
+            }
+            gwidth = w;
+        }
+    }
+    if (route == LaneRoute::Ids) {
+        dstd::Vector<std::int64_t> unused;
+        dstd::Vector<const dftu_series*> handles;
+        for (const Series* k : keys) handles.push_back(k->handle());
+        if (!key_group_ids(handles, n, gid, gwidth, &unused))
+            return Maybe(dstd::nullopt);
+        if (gwidth > static_cast<std::size_t>(MAX_IDS) ||
+            static_cast<std::int64_t>(gwidth) * lanes >
+                n / ROWS_PER_CELL + 1024)
+            return Maybe(dstd::nullopt);
+        parallel_for(lanes, 1, [&](std::int64_t l0, std::int64_t l1) {
+            for (std::int64_t l = l0; l < l1; ++l) {
+                Lane& ln = lane[static_cast<std::size_t>(l)];
+                size_lane(ln, gwidth);
+                const std::int64_t end = std::min(n, (l + 1) * step);
+                for (std::int64_t b = l * step; b < end; b += BLOCK)
+                    fold_block(ln, b, gid.data() + b,
+                               std::min(end, b + BLOCK) - b);
+            }
+        });
+    }
+
+    // Lane l's cell of global cell g, or none when the lane has no such cell.
+    auto lane_cell = [&](std::size_t l, std::size_t g) -> std::int64_t {
+        const Lane& ln = lane[l];
+        if (ln.width == 0) return -1;
+        if (route == LaneRoute::Ids) return static_cast<std::int64_t>(g);
+        if (route == LaneRoute::Hash) {
+            std::size_t at = 0, stride = 1, rest = g;
+            for (std::size_t j = 0; j < nk; ++j) {
+                const std::int32_t c = to_lane[l * nk + j][rest % gsize[j]];
+                if (c < 0) return -1;
+                rest /= gsize[j];
+                at += static_cast<std::size_t>(c) * stride;
+                stride *= ln.dict[j].radix;
+            }
+            return static_cast<std::int64_t>(at);
+        }
+        std::size_t at = 0, stride = 1, rest = g;
+        for (std::size_t j = 0; j < nk; ++j) {
+            const std::uint64_t key =
+                static_cast<std::uint64_t>(glo[j]) + rest % gspan[j];
+            rest /= gspan[j];
+            const std::uint64_t off =
+                key - static_cast<std::uint64_t>(ln.lo[j]);
+            if (off >= ln.span[j]) return -1;
+            at += static_cast<std::size_t>(off) * stride;
+            stride *= static_cast<std::size_t>(ln.span[j]);
+        }
+        return static_cast<std::int64_t>(at);
+    };
+
+    // The merged cells of every global cell, the lanes in lane order.
+    struct Merged {
+        dstd::Vector<std::int64_t> n, ilo, ihi;
+        dstd::Vector<dstd::int128_t> isum;
+        dstd::Vector<double> fs, flo, fhi;
+    };
+    dstd::Vector<std::int64_t> grows(gwidth, 0), gfirst(gwidth, -1);
+    dstd::Vector<Merged> merged(fields.size());
+    for (std::size_t j = 0; j < fields.size(); ++j) {
+        const LaneField& f = fields[j];
+        Merged& m = merged[j];
+        m.n.assign(gwidth, 0);
+        if (f.is_float) {
+            if (f.sum) m.fs.assign(gwidth, 0.0);
+            if (f.lo) m.flo.assign(gwidth, 0.0);
+            if (f.hi) m.fhi.assign(gwidth, 0.0);
+        } else {
+            if (f.sum) m.isum.assign(gwidth, 0);
+            if (f.lo) m.ilo.assign(gwidth, 0);
+            if (f.hi) m.ihi.assign(gwidth, 0);
+        }
+    }
+    const auto gw = static_cast<std::int64_t>(gwidth);
+    parallel_for(
+        gw, std::max<std::int64_t>(256, gw / 64),
+        [&](std::int64_t g0, std::int64_t g1) {
+            dstd::Vector<std::int64_t> at(lane.size());
+            for (std::int64_t gi = g0; gi < g1; ++gi) {
+                const auto g = static_cast<std::size_t>(gi);
+                std::int64_t c = 0, first = -1;
+                for (std::size_t l = 0; l < lane.size(); ++l) {
+                    at[l] = lane_cell(l, g);
+                    if (at[l] < 0) continue;
+                    const auto a = static_cast<std::size_t>(at[l]);
+                    const std::int64_t k = lane[l].rows[a];
+                    if (k == 0) {
+                        at[l] = -1;
+                        continue;
+                    }
+                    c += k;
+                    if (first < 0) first = lane[l].first[a];
+                }
+                grows[g] = c;
+                gfirst[g] = first;
+                if (c == 0) continue;
+                for (std::size_t j = 0; j < fields.size(); ++j) {
+                    const LaneField& f = fields[j];
+                    Merged& m = merged[j];
+                    std::int64_t present = 0;
+                    double fs = -0.0, flo = LANE_NAN, fhi = LANE_NAN;
+                    dstd::int128_t isum = 0;
+                    std::int64_t ilo = LANE_I64_MAX, ihi = LANE_I64_MIN;
+                    for (std::size_t l = 0; l < lane.size(); ++l) {
+                        if (at[l] < 0) continue;
+                        const auto a = static_cast<std::size_t>(at[l]);
+                        const LaneCells& lc = lane[l].cells[j];
+                        if (f.validity) present += lc.n[a];
+                        if (f.is_float) {
+                            if (f.sum) fs += lc.fs[a];
+                            if (f.lo) {
+                                const double x = lc.flo[a];
+                                if (x < flo || std::isnan(flo)) flo = x;
+                            }
+                            if (f.hi) {
+                                const double x = lc.fhi[a];
+                                if (x > fhi || std::isnan(fhi)) fhi = x;
+                            }
+                        } else {
+                            if (f.sum)
+                                isum +=
+                                    static_cast<dstd::int128_t>(lc.is[a]) +
+                                    static_cast<dstd::int128_t>(lc.carry[a]) *
+                                        (dstd::int128_t{1} << 64);
+                            if (f.lo) ilo = std::min(ilo, lc.ilo[a]);
+                            if (f.hi) ihi = std::max(ihi, lc.ihi[a]);
+                        }
+                    }
+                    m.n[g] = f.validity ? present : c;
+                    if (f.is_float) {
+                        if (f.sum) m.fs[g] = m.n[g] == 0 ? 0.0 : fs;
+                        if (f.lo) m.flo[g] = flo;
+                        if (f.hi) m.fhi[g] = fhi;
+                    } else {
+                        if (f.sum) m.isum[g] = isum;
+                        if (f.lo) m.ilo[g] = m.n[g] == 0 ? 0 : ilo;
+                        if (f.hi) m.ihi[g] = m.n[g] == 0 ? 0 : ihi;
+                    }
+                }
+            }
+        });
+
+    // The groups in first-seen order.
+    dstd::Vector<std::int64_t> order;
+    for (std::size_t g = 0; g < gwidth; ++g)
+        if (grows[g] > 0) order.push_back(static_cast<std::int64_t>(g));
+    std::sort(order.begin(), order.end(), [&](std::int64_t a, std::int64_t b) {
+        return gfirst[static_cast<std::size_t>(a)] <
+               gfirst[static_cast<std::size_t>(b)];
+    });
+    const auto ng = static_cast<std::int64_t>(order.size());
+    const auto g = order.size();
+    dstd::Vector<std::int64_t> first(g);
+    for (std::size_t o = 0; o < g; ++o)
+        first[o] = gfirst[static_cast<std::size_t>(order[o])];
+
+    DataFrame out;
+    for (std::size_t k = 0; k < nk; ++k) {
+        out.names.push_back(dstd::SharedString{key_names[k]});
+        out.columns.push_back(group_key_column(keys[k]->take(first)));
+    }
+    // A column of the merged cells `v` in output order.
+    auto gather = [&](const auto& v) {
+        std::remove_cvref_t<decltype(v)> o(g);
+        for (std::size_t i = 0; i < g; ++i)
+            o[i] = v[static_cast<std::size_t>(order[i])];
+        return o;
+    };
+    // A validity bitmap of the groups where `ok` holds; empty when all do.
+    auto valid_where = [&](auto&& ok) {
+        dstd::Vector<std::uint8_t> valid((g + 7) / 8, 0);
+        bool any_null = false;
+        for (std::size_t o = 0; o < g; ++o) {
+            if (ok(static_cast<std::size_t>(order[o])))
+                valid[o >> 3] |= static_cast<std::uint8_t>(1u << (o & 7));
+            else
+                any_null = true;
+        }
+        if (!any_null) valid.clear();
+        return valid;
+    };
+    auto ptr = [](dstd::Span<const std::uint8_t> v) {
+        return v.empty() ? nullptr : v.data();
+    };
+    for (const AggSpec& sp : specs) {
+        out.names.push_back(dstd::SharedString{sp.out});
+        if (sp.op == AggOp::Count) {
+            out.columns.push_back(Series::flat_i64(gather(grows).data(), ng));
+            continue;
+        }
+        std::size_t j = 0;
+        while (fields[j].col != sp.value_col) ++j;
+        const LaneField& f = fields[j];
+        const Merged& m = merged[j];
+        const auto present = [&](std::size_t c) { return m.n[c] > 0; };
+        switch (sp.op) {
+            case AggOp::CountValid:
+                out.columns.push_back(Series::flat_i64(gather(m.n).data(), ng));
+                break;
+            case AggOp::Sum:
+                if (f.is_float) {
+                    out.columns.push_back(
+                        Series::flat_f64(gather(m.fs).data(), ng));
+                } else {
+                    // An integer sum that left its type is null, as the
+                    // drivers give it.
+                    const auto fits = [&](std::size_t c) {
+                        return m.isum[c] >= LANE_I64_MIN &&
+                               m.isum[c] <= LANE_I64_MAX;
+                    };
+                    dstd::Vector<std::int64_t> v(g, 0);
+                    for (std::size_t o = 0; o < g; ++o) {
+                        const auto c = static_cast<std::size_t>(order[o]);
+                        if (fits(c))
+                            v[o] = static_cast<std::int64_t>(m.isum[c]);
+                    }
+                    const dstd::Vector<std::uint8_t> valid = valid_where(fits);
+                    out.columns.push_back(
+                        Series::flat_i64(v.data(), ng, ptr(valid)));
+                }
+                break;
+            case AggOp::Mean: {
+                dstd::Vector<double> v(g, 0.0);
+                for (std::size_t o = 0; o < g; ++o) {
+                    const auto c = static_cast<std::size_t>(order[o]);
+                    if (m.n[c] == 0) continue;
+                    const double sum =
+                        f.is_float ? m.fs[c] : static_cast<double>(m.isum[c]);
+                    v[o] = sum / static_cast<double>(m.n[c]);
+                }
+                const dstd::Vector<std::uint8_t> valid = valid_where(present);
+                out.columns.push_back(
+                    Series::flat_f64(v.data(), ng, ptr(valid)));
+                break;
+            }
+            default: {  // Min, Max
+                const bool lo = sp.op == AggOp::Min;
+                const dstd::Vector<std::uint8_t> valid = valid_where(present);
+                if (f.is_float)
+                    out.columns.push_back(Series::flat_f64(
+                        gather(lo ? m.flo : m.fhi).data(), ng, ptr(valid)));
+                else
+                    out.columns.push_back(Series::flat_i64(
+                        gather(lo ? m.ilo : m.ihi).data(), ng, ptr(valid)));
+            }
+        }
+    }
+    lane_folds[static_cast<std::size_t>(route)].fetch_add(
+        1, std::memory_order_relaxed);
+    return Maybe(std::move(out));
+}
+
 dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
                                        dstd::Span<const Series* const> values,
                                        dstd::Vector<AggSpec> specs,
@@ -1501,15 +3301,11 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
         dstd::Vector<const Series*> out;
         out.reserve(in.size());
         for (const Series* c : in) {
-            if (c && c->encoding() == Encoding::Chunked) {
-                dstd::Result<Series> j = join_chunks(*c);
-                if (!j) return j.error();
-                joined.push_back(std::move(*j));
-                c = &joined.back();
-            }
-            // One gather of the whole column here, in place of one per driver
-            // below: the accumulator reads FLAT columns.
-            if (c && !in_place_keep(*c)) {
+            // A chunked column stays in its chunks: the drivers fold it a
+            // window at a time. Any other view is gathered once here, in
+            // place of once per driver below: the accumulator reads FLAT
+            // columns.
+            if (c && c->encoding() != Encoding::Chunked && !in_place_keep(*c)) {
                 joined.push_back(flat_or_ref(*c, false));
                 c = &joined.back();
             }
@@ -1523,12 +3319,53 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
     if (!values_flat) return values_flat.error();
     const dstd::Vector<const Series*>& flat_keys = *keys_flat;
     const dstd::Vector<const Series*>& flat_values = *values_flat;
-    dstd::Result<dstd::Optional<DataFrame>> batched = group_agg_in_batches(
-        flat_keys, flat_values, specs, key_names, computed);
-    if (!batched) return batched.error();
-    if (*batched) return std::move(**batched);
-    return group_agg_whole(flat_keys, flat_values, std::move(specs), key_names,
-                           0, computed);
+    const bool none_computed =
+        computed == nullptr ||
+        std::none_of(computed->roots.begin(), computed->roots.end(),
+                     [](const Expr& e) { return e.valid(); });
+    // The drivers that fold row by row, fastest first.
+    auto fold = [&](dstd::Vector<AggSpec> todo) -> dstd::Result<DataFrame> {
+        if (none_computed) {
+            dstd::Result<dstd::Optional<DataFrame>> q =
+                group_agg_by_ids(flat_keys, flat_values, todo, key_names);
+            if (!q) return q.error();
+            if (*q) return std::move(**q);
+            // The lanes add a float sum out of row order (row_order_sums);
+            // they take only frames past AGG_GRAIN rows.
+            if (!row_order_sums(todo, flat_values, NO_COMPUTED)) {
+                dstd::Result<dstd::Optional<DataFrame>> l =
+                    group_agg_lanes_by_ids(flat_keys, flat_values, todo,
+                                           key_names);
+                if (!l) return l.error();
+                if (*l) return std::move(**l);
+            }
+        }
+        dstd::Result<dstd::Optional<DataFrame>> batched = group_agg_in_batches(
+            flat_keys, flat_values, todo, key_names, computed);
+        if (!batched) return batched.error();
+        if (*batched) return std::move(**batched);
+        return group_agg_whole(flat_keys, flat_values, std::move(todo),
+                               key_names, 0, computed);
+    };
+    if (flat_keys.empty() && none_computed && !flat_values.empty() &&
+        flat_values.front() != nullptr && flat_values.front()->length() > 0) {
+        DataFrame whole =
+            keyless_agg(flat_values, specs, flat_values.front()->length());
+        dstd::Vector<AggSpec> rest;
+        for (std::size_t i = 0; i < specs.size(); ++i)
+            if (!whole.columns[i].valid()) rest.push_back(specs[i]);
+        if (rest.empty()) return whole;
+        if (rest.size() < specs.size()) {
+            // The fold answers only the specs the kernels could not.
+            dstd::Result<DataFrame> folded = fold(std::move(rest));
+            if (!folded) return folded.error();
+            std::size_t next = 0;
+            for (Series& c : whole.columns)
+                if (!c.valid()) c = std::move(folded->columns[next++]);
+            return whole;
+        }
+    }
+    return fold(std::move(specs));
 }
 
 }  // namespace

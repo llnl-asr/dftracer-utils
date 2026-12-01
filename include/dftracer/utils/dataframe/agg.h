@@ -494,6 +494,17 @@ dstd::Result<DataFrame> group_agg(const Series& key,
 /// For tests and benchmarks.
 std::uint64_t agg_in_place_finalizes();
 
+/// How the fixed lanes of a group-by number its groups.
+enum class LaneRoute {
+    Value = 0,  ///< from integer key values, a range per lane
+    Hash = 1,   ///< in a hash table per lane
+    Ids = 2,    ///< from row ids computed first
+};
+
+/// How many group-bys the fixed lanes folded by `route` since the process
+/// began. For tests and benchmarks.
+std::uint64_t agg_lane_folds(LaneRoute route);
+
 }  // namespace dftracer::utils::dataframe
 
 #endif  // DFTRACER_UTILS_DATAFRAME_AGG_H

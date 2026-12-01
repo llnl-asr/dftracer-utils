@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_KERNELS_STATS_H
 
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dstd/span.h>
 
 #include <cstdint>
 
@@ -46,6 +47,11 @@ double quantile(const Series& v, double q, Interpolation interp,
 double quantile_of(dstd::Vector<double>& values, double q, Interpolation interp,
                    bool may_have_nan = true,
                    QuantileForm form = QuantileForm::Numpy);
+
+/// quantile_of over @p values, which are reordered, by a selection in place of
+/// a sort: the same result, in time linear in the values. One thread.
+double select_quantile(dstd::Span<double> values, double q,
+                       Interpolation interp, QuantileForm form);
 
 /// The median as numpy and pandas give it: the middle value, or the mean of
 /// the two middle values.

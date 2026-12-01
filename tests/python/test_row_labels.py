@@ -480,3 +480,12 @@ def test_align_of_two_short_series_survives_a_concurrent_replace():
     for t in threads:
         t.join()
     assert not errors
+
+
+def test_arg_true_and_arg_topk_name_the_rows_filter_and_topk_keep():
+    ours, _ = _pair()
+    mask = ours["b"] > 1.0
+    assert mask._arg_true().to_list() == [0, 1, 3, 5]
+    assert ours["b"]._arg_topk(2, True).to_list() == [5, 3]
+    assert ours["b"]._arg_topk(2, False).to_list() == [4, 0]
+    assert ours[mask].index.to_list() == [0, 1, 3, 5]

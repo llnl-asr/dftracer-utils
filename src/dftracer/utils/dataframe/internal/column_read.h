@@ -881,6 +881,18 @@ class ColumnCells {
         return p_[j];
     }
 
+    /// Runs `body(get)`, where `get(i)` is the value of row `i`. For a FLAT
+    /// column `get` is a plain load, so a loop in `body` vectorizes; at()
+    /// alone is too large to inline and keeps its layout test in the loop.
+    template <class F>
+    decltype(auto) read(F&& body) const {
+        if (flat_) {
+            const T* p = p_;
+            return body([p](std::int64_t i) noexcept { return p[i]; });
+        }
+        return body([this](std::int64_t i) noexcept { return at(i); });
+    }
+
     /// The bit of row `i` of a bit-packed Bool column, read at `T` = uint8_t.
     bool bool_at(std::int64_t i) const noexcept {
         if (flat_) return bit_at(p_, i);

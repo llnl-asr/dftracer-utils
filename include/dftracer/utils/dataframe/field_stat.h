@@ -12,6 +12,15 @@
 
 namespace dftracer::utils::dataframe {
 
+/// Folds `x` into a running min or max that skips NaN, as Series.min and max
+/// do: a NaN never replaces a number, and a number replaces a NaN.
+inline void fold_min(double& m, double x) noexcept {
+    if (x < m || std::isnan(m)) m = x;
+}
+inline void fold_max(double& m, double x) noexcept {
+    if (x > m || std::isnan(m)) m = x;
+}
+
 /// Numeric domain a field's values live in. Narrow integer/float types widen
 /// losslessly into these three families; a field carrying both integer and
 /// float values (or mixed signedness) demotes to F64.
@@ -248,8 +257,8 @@ struct FieldStat {
             return;
         }
         // Double path (variance/skew/kurtosis atoms).
-        if (o.min < min) min = o.min;
-        if (o.max > max) max = o.max;
+        fold_min(min, o.min);
+        fold_max(max, o.max);
         merge_moments(o);  // reads the pre-merge n and sum of both sides
         sum += o.sum;
         comp = 0;          // a merged sum has no row order left to compensate
@@ -389,8 +398,8 @@ struct FieldStat {
         if (n == 0) {
             min = max = x;
         } else {
-            if (x < min) min = x;
-            if (x > max) max = x;
+            fold_min(min, x);
+            fold_max(max, x);
         }
         // Welford/Pebay single-value update of the central moments (see
         // FieldStat).
@@ -448,8 +457,8 @@ struct FieldStat {
         if (n == 0) {
             min = max = x;
         } else {
-            if (x < min) min = x;
-            if (x > max) max = x;
+            fold_min(min, x);
+            fold_max(max, x);
         }
         add_to_sum(x);
         ++n;

@@ -158,6 +158,10 @@ struct dftu_series : dftracer::utils::dstd::HeapObject {
     }
     std::int32_t fixed_size() const noexcept { return params.fixed_size(type); }
     bool json() const noexcept { return params.is_json(type); }
+    /// VIEW text made from plain Arrow text at import: it exports as that
+    /// plain type, so the views stay an engine layout. A column made from this
+    /// one by row (a gather, a slice) keeps it with the type parameters.
+    bool view_of_plain() const noexcept { return params.view_of_plain(type); }
     /// Whether a row's nullness needs `dftu_series_is_null` rather than the
     /// own bitmap: a SELECTION, a CHUNKED column with nulls, or a DICTIONARY
     /// whose values column has nulls or itself needs row-wise nulls.
@@ -236,6 +240,16 @@ inline dftu_series* new_bool_series(std::int64_t n) {
     const std::size_t bytes = buffer_bytes(TypeId::Bool, n);
     out->data = new_buffer(bytes == 0 ? 1 : bytes);
     std::memset(writable(out->data), 0, out->data.size());
+    return out;
+}
+
+/// A FLAT Int64 column of `n` rows with no nulls and an unwritten buffer.
+inline dftu_series* new_int64_series(std::int64_t n) {
+    auto* out = new dftu_series();
+    out->type = TypeId::Int64;
+    out->encoding = Encoding::Flat;
+    out->length = n;
+    out->data = new_buffer(static_cast<std::size_t>(n) * sizeof(std::int64_t));
     return out;
 }
 
@@ -364,13 +378,25 @@ dftu_series* dftu_int64_column(std::int64_t n, At at) {
 dftu_series* dftu_chunk_results(
     dftracer::utils::dstd::Vector<dftu_series*>& parts);
 
-/// `fn(chunk)` on each chunk of the CHUNKED `v`, run in parallel, the results
-/// kept as chunks. Null when any chunk's result is null.
+/// The grain of a run over the chunks of a column: one chunk a task when the
+/// chunks are small, else every chunk in turn, since a kernel spreads a large
+/// chunk over all threads itself and a few chunks at once would hold only a
+/// few threads.
+inline std::int64_t chunk_task_grain(const dftu_series& v) {
+    constexpr std::int64_t SMALL_CHUNK_ROWS = std::int64_t{1} << 17;
+    const auto chunks = static_cast<std::int64_t>(v.nested.size());
+    return chunks > 0 && v.length / chunks < SMALL_CHUNK_ROWS
+               ? 1
+               : std::max<std::int64_t>(chunks, 1);
+}
+
+/// `fn(chunk)` on each chunk of the CHUNKED `v`, the results kept as chunks
+/// (see @ref chunk_task_grain). Null when any chunk's result is null.
 template <class F>
 dftu_series* dftu_map_chunks(const dftu_series& v, F&& fn) {
     dftracer::utils::dstd::Vector<dftu_series*> parts(v.nested.size(), nullptr);
     dftracer::utils::dataframe::parallel_for(
-        static_cast<std::int64_t>(parts.size()), 1,
+        static_cast<std::int64_t>(parts.size()), chunk_task_grain(v),
         [&](std::int64_t b, std::int64_t e) {
             for (std::int64_t k = b; k < e; ++k)
                 parts[static_cast<std::size_t>(k)] =
@@ -392,10 +418,80 @@ dftu_series* dftu_map_chunks(const dftu_series& v, F&& fn) {
 /// `...` its remaining arguments.
 #define DFTU_PER_CHUNK(v, fn, ...)                                      \
     do {                                                                \
-        if ((v)->is_chunked())                                          \
+        if ((v) && (v)->is_chunked())                                   \
             return ::dftu_map_chunks(*(v), [&](const dftu_series* c_) { \
                 return fn(c_, ##__VA_ARGS__);                           \
             });                                                         \
+    } while (0)
+
+/// `fn(x, y)` on the matching rows of two operands of one length, at least
+/// one CHUNKED, run per chunk and kept as chunks: a CHUNKED
+/// operand gives its chunk (both on the same bounds), a FLAT one a slice.
+/// `done` is false when the operands do not line up that way.
+template <class F>
+dftu_series* dftu_map_chunk_pairs(const dftu_series& a, const dftu_series& b,
+                                  F&& fn, bool& done) {
+    using dftracer::utils::dataframe::Encoding;
+    done = false;
+    const dftu_series& c = a.is_chunked() ? a : b;
+    const auto* starts = reinterpret_cast<const std::int64_t*>(c.data.data());
+    const std::size_t chunks = c.nested.size();
+    auto lines_up = [&](const dftu_series& s) {
+        if (!s.is_chunked()) return s.encoding == Encoding::Flat;
+        const auto* own = reinterpret_cast<const std::int64_t*>(s.data.data());
+        return s.nested.size() == chunks &&
+               std::equal(starts, starts + chunks + 1, own);
+    };
+    if (a.length != b.length || !lines_up(a) || !lines_up(b)) return nullptr;
+    done = true;
+    dftracer::utils::dstd::Vector<dftu_series*> parts(chunks, nullptr);
+    dftracer::utils::dataframe::parallel_for(
+        static_cast<std::int64_t>(chunks), chunk_task_grain(c),
+        [&](std::int64_t lo, std::int64_t hi) {
+            for (std::int64_t k = lo; k < hi; ++k) {
+                const auto i = static_cast<std::size_t>(k);
+                const std::int64_t at = starts[i];
+                const std::int64_t len = starts[i + 1] - at;
+                auto side = [&](const dftu_series& s, dftu_series*& cut) {
+                    if (s.is_chunked())
+                        return static_cast<const dftu_series*>(
+                            s.nested[i].series.get());
+                    cut = dftu_series_slice(&s, at, len);
+                    return static_cast<const dftu_series*>(cut);
+                };
+                dftu_series* cut_a = nullptr;
+                dftu_series* cut_b = nullptr;
+                const dftu_series* x = side(a, cut_a);
+                const dftu_series* y = side(b, cut_b);
+                if (x && y) parts[i] = fn(x, y);
+                if (cut_a) dftu_series_free(cut_a);
+                if (cut_b) dftu_series_free(cut_b);
+            }
+        });
+    for (dftu_series* p : parts)
+        if (!p) {
+            for (dftu_series* q : parts)
+                if (q) dftu_series_free(q);
+            return nullptr;
+        }
+    return dftu_chunk_results(parts);
+}
+
+/// The two-operand form of DFTU_PER_CHUNK, placed before DFTU_FLAT_OPERAND:
+/// `call` is the entry call spelled with `x_` and `y_` for the operands. A
+/// null per-chunk result falls through to the flat path.
+#define DFTU_PER_CHUNK_PAIR(a, b, call)                               \
+    do {                                                              \
+        if ((a) && (b) && ((a)->is_chunked() || (b)->is_chunked())) { \
+            bool done_ = false;                                       \
+            dftu_series* r_ = ::dftu_map_chunk_pairs(                 \
+                *(a), *(b),                                           \
+                [&](const dftu_series* x_, const dftu_series* y_) {   \
+                    return call;                                      \
+                },                                                    \
+                done_);                                               \
+            if (done_ && r_) return r_;                               \
+        }                                                             \
     } while (0)
 
 /// The column that `values`, an elementwise op's result over the values of

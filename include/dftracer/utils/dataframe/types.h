@@ -171,7 +171,14 @@ class TypeParams {
     constexpr std::int32_t fixed_size(TypeId id) const noexcept {
         return fixed(id) ? bits_.fixed_size : 0;
     }
-    bool is_json(TypeId id) const noexcept { return text(id) && bits_.json; }
+    bool is_json(TypeId id) const noexcept {
+        return text(id) && bits_.text.json;
+    }
+    /// A VIEW String or Binary column made from plain Arrow text at import:
+    /// it exports as that plain type. Not part of the type (see same()).
+    bool view_of_plain(TypeId id) const noexcept {
+        return bytes(id) && bits_.text.view_of_plain;
+    }
 
     void set_time_unit(TypeId id, TimeUnit unit) noexcept {
         if (temporal(id))
@@ -188,7 +195,10 @@ class TypeParams {
         if (fixed(id)) bits_.fixed_size = n;
     }
     void set_json(TypeId id, bool json) noexcept {
-        if (text(id)) bits_.json = json;
+        if (text(id)) bits_.text.json = json;
+    }
+    void set_view_of_plain(TypeId id, bool on) noexcept {
+        if (bytes(id)) bits_.text.view_of_plain = on;
     }
 
     /// The same parameters as `other` for type `id`.
@@ -219,6 +229,9 @@ class TypeParams {
     static bool text(TypeId id) noexcept {
         return id == TypeId::String || id == TypeId::LargeString;
     }
+    static bool bytes(TypeId id) noexcept {
+        return text(id) || id == TypeId::Binary || id == TypeId::LargeBinary;
+    }
 
     struct TimeBits {
         std::int32_t unit;
@@ -228,11 +241,15 @@ class TypeParams {
         std::int32_t precision;
         std::int32_t scale;
     };
+    struct TextBits {
+        bool json;
+        bool view_of_plain;
+    };
     union Bits {
         TimeBits time;
         DecimalBits decimal;
         std::int32_t fixed_size;
-        bool json;
+        TextBits text;
         std::uint64_t all;
     } bits_{.all = 0};
 };

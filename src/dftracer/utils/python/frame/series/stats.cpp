@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <limits>
 
 namespace dftracer::utils::python::frame::series_detail {
 
@@ -168,6 +169,30 @@ PyObject* Series_shift(PyObject* self, PyObject* arg) {
     if (!a) return nullptr;
     long long n = PyLong_AsLongLong(arg);
     if (n == -1 && PyErr_Occurred()) return nullptr;
+    // A fixed-width column shifts as two chunks, a run of nulls and a slice of
+    // the values: no copy. The C ABI shift stays FLAT for callers that read
+    // its buffer.
+    const std::int64_t len = a->length();
+    const bool far = n == std::numeric_limits<long long>::min();
+    const std::int64_t k = far     ? len
+                           : n < 0 ? -static_cast<std::int64_t>(n)
+                                   : static_cast<std::int64_t>(n);
+    if (n != 0 && k < len &&
+        (dataframe::is_arithmetic_type(a->type()) ||
+         dataframe::is_temporal_type(a->type()))) {
+        Series nulls = dataframe::null_column_like(*a, k);
+        Series kept = a->slice(n > 0 ? 0 : k, len - k);
+        if (nulls.valid() && kept.valid()) {
+            dstd::Vector<Series> parts;
+            parts.reserve(2);
+            parts.push_back(n > 0 ? std::move(nulls) : std::move(kept));
+            parts.push_back(n > 0 ? std::move(kept) : std::move(nulls));
+            dstd::Result<Series> joined =
+                dataframe::chunked_column(std::move(parts));
+            if (joined && joined->valid())
+                return make_series(named_like(std::move(*joined), *a));
+        }
+    }
     return make_series(
         named_like(kernel(*a,
                           [&] {
@@ -395,6 +420,19 @@ PyObject* Series_dictionary_encode(PyObject* self, PyObject* arg) {
 }
 PyObject* Series_materialize(PyObject* self, PyObject* arg) {
     return series_kernel<&Series::materialize>(self, arg);
+}
+PyObject* Series_arg_true(PyObject* self, PyObject* arg) {
+    return series_kernel<&Series::arg_true>(self, arg);
+}
+PyObject* Series_arg_topk(PyObject* self, PyObject* args) {
+    long long k = 0;
+    int largest = 1;
+    if (!PyArg_ParseTuple(args, "Lp", &k, &largest)) return nullptr;
+    return with_held(self, [&](Series& a) -> PyObject* {
+        return make_series(kernel(a, [&] {
+            return a.arg_topk(static_cast<std::int64_t>(k), largest != 0);
+        }));
+    });
 }
 PyObject* Series_share(PyObject* self, PyObject*) {
     return with_series(self, [](Series& a) { return make_series(a.share()); });

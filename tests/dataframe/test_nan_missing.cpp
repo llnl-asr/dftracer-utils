@@ -708,3 +708,25 @@ TEST_CASE("keep_non_nan reports a column it cannot read") {
     dftu_utils_test::expect_error(df.drop_nans(),
                                   common::ErrorCode::InvalidArgument);
 }
+
+TEST_CASE("dftu_series_group_by min and max skip a leading NaN") {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const std::int64_t k[] = {1, 1, 2, 2};
+    const double v[] = {nan, 2.0, nan, nan};
+    const Series keys = Series::flat_i64(k, 4);
+    const Series values = Series::flat_f64(v, 4);
+    dftu_series* out_keys = nullptr;
+    dftu_series* out[5] = {};
+    const std::int32_t n = dftu_series_group_by(
+        keys.handle(), values.handle(), DFTU_REDUCE_MIN | DFTU_REDUCE_MAX,
+        &out_keys, out, 5);
+    REQUIRE(n == 2);
+    const Series got_keys{out_keys};
+    const Series lo{out[0]};
+    const Series hi{out[1]};
+    REQUIRE(lo.length() == 2);
+    CHECK(lo.data<double>()[0] == 2.0);
+    CHECK(hi.data<double>()[0] == 2.0);
+    CHECK(std::isnan(lo.data<double>()[1]));
+    CHECK(std::isnan(hi.data<double>()[1]));
+}

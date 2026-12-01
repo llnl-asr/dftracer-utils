@@ -216,6 +216,8 @@ Series strings_list(dstd::Span<const dstd::Vector<dstd::String>> rows) {
     return Series::list(off, Series::strings(flat));
 }
 
+}  // namespace
+
 // The two-variable readouts over one slot's central co-moments. Fewer than two
 // pairs, or a column with no spread, gives 0.
 double co_readout(AggOp op, const CoStat& c) {
@@ -244,8 +246,6 @@ double co_readout(AggOp op, const CoStat& c) {
             return corr() * corr();
     }
 }
-
-}  // namespace
 
 // The null key groups of column k as the output column's validity bitmap.
 static void mark_null_keys(Series& col, dstd::Span<const std::uint8_t> nulls) {

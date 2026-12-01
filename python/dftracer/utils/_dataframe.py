@@ -431,6 +431,44 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         with_labels = _ext.DataFrame.select(numbered, *self._names(), first)
         return _bound(_ext.DataFrame.with_index(with_labels, [first]))
 
+    def _masked(self, mask: Series) -> DataFrame:
+        """The rows the Bool ``mask`` keeps, labelled as :meth:`_selecting`
+        labels a filter: the kept positions are both the take and the index,
+        so no row index of the whole frame is built first."""
+        if _ext.DataFrame.index_names(self) or mask.dtype != DType.BOOL or len(mask) != len(self):
+            return self._selecting(lambda f: _bound(_ext.DataFrame.filter(f, mask)), True)
+        taken, positions = _ext.DataFrame._filter_positions(self, mask)
+        if len(positions) == len(self):
+            return _bound(_ext.DataFrame.share(self))
+        return self._labelled_by(taken, positions)
+
+    def _taking(self, positions: Series) -> DataFrame:
+        """The rows at the Int64 ``positions`` of this frame with no index,
+        labelled by those positions (what :meth:`_labelled` then a take
+        gives)."""
+        return self._labelled_by(_ext.DataFrame.take(self, positions), positions)
+
+    @staticmethod
+    def _labelled_by(taken: _ext.DataFrame, positions: Series) -> DataFrame:
+        """``taken`` with the Int64 ``positions`` it came from as its index."""
+        first = default_name(0)
+        labelled = _ext.DataFrame.with_column(taken, first, positions)
+        return _bound(_ext.DataFrame.with_index(labelled, [first]))
+
+    def _row_order(self, by: Sequence[str], descending: Sequence[bool], nulls_last: bool) -> Series:
+        """The Int64 positions that order this frame by the distinct columns
+        ``by`` (a stable lexicographic sort, one ``descending`` flag each),
+        found on the key columns alone."""
+        if len(by) == 1:
+            return self[by[0]].argsort(descending[0], nulls_last)
+        label = "__dftu_pos__"
+        while label in by:
+            label += "_"
+        keys = _ext.DataFrame.select(self, *by)
+        numbered = _ext.DataFrame.with_row_index(keys, label)
+        ordered = _ext.DataFrame.sort_by_multi(numbered, list(by), list(descending), nulls_last)
+        return _ext.DataFrame.__getitem__(ordered, label)
+
     def _selecting(
         self, run: Callable[[DataFrame], DataFrame], in_order: bool = False
     ) -> DataFrame:
@@ -627,10 +665,14 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         return resample(self, rule, closed, label, on, level, origin, offset)
 
     @classmethod
-    def from_arrow(cls, table: pa.Table) -> DataFrame:
-        """Import a ``pyarrow.Table`` (or any ``__arrow_c_stream__`` provider),
-        zero-copy via the Arrow C Data Interface."""
-        return _dataframe_from_arrow(table)
+    def from_arrow(cls, table: pa.Table, rechunk: bool = True) -> DataFrame:
+        """Import a ``pyarrow.Table`` (or any ``__arrow_c_stream__`` provider)
+        via the Arrow C Data Interface. The buffers are shared, not copied,
+        except that a column of several batches that is not nested is joined
+        into one buffer, as polars ``from_arrow`` does, since every op reads
+        one buffer fastest. ``rechunk=False`` keeps one chunk per batch and
+        copies nothing."""
+        return _dataframe_from_arrow(table, rechunk)
 
     @classmethod
     def from_pandas(cls, df: pd.DataFrame) -> DataFrame:
@@ -723,7 +765,8 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
 
     def to_arrow(self) -> pa.Table:
         """This frame as a ``pyarrow.Table`` (zero-copy via the C Data Interface
-        stream)."""
+        stream). Text that ``from_arrow`` read as ``string`` or ``binary`` is
+        held as views and copied back into that type."""
         return _require_pyarrow().table(self)
 
     def _arrow_for_parquet(self) -> pa.Table:
@@ -923,7 +966,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         if isinstance(key, Series) and not _ext.DataFrame.index_names(self):
             if _keeps_every_row(key, len(self)):
                 return cast("Self", _bound(_ext.DataFrame.share(self)))
-            return cast("Self", self._selecting(lambda f: _ext.DataFrame.__getitem__(f, key), True))
+            return cast("Self", self._masked(key))
         return _ext.DataFrame.__getitem__(self, key)
 
     def query(
@@ -1219,11 +1262,16 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
 
     def nlargest(self, n: int, columns: str) -> DataFrame:
         """The pandas ``nlargest``: the ``n`` rows with the largest ``columns``."""
-        return self._selecting(lambda f: _bound(_ext.DataFrame.topk(f, columns, n, True)))
+        return self._top(n, columns, True)
 
     def nsmallest(self, n: int, columns: str) -> DataFrame:
         """The pandas ``nsmallest``: the ``n`` rows with the smallest ``columns``."""
-        return self._selecting(lambda f: _bound(_ext.DataFrame.topk(f, columns, n, False)))
+        return self._top(n, columns, False)
+
+    def _top(self, n: int, column: str, largest: bool) -> DataFrame:
+        if _ext.DataFrame.index_names(self):
+            return _bound(_ext.DataFrame.topk(self, column, n, largest))
+        return self._taking(self[column]._arg_topk(n, largest))
 
     def pivot_table(
         self,
@@ -1652,6 +1700,33 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         default, unlike :meth:`sort`). The rows keep their labels; a frame with
         no index is labelled by the positions, as pandas' index shows where
         each row came from."""
+        names = [by] if isinstance(by, str) else list(by)
+        flags = (
+            [not ascending] * len(names)
+            if isinstance(ascending, bool)
+            else [not a for a in ascending]
+        )
+        columns = set(self._names())
+        if (
+            not _ext.DataFrame.index_names(self)
+            and names
+            and len(flags) == len(names)
+            and na_position in ("first", "last")
+            and all(n in columns for n in names)
+        ):
+            # A repeated key never breaks a tie its first use left.
+            first_flag: dict[str, bool] = {}
+            for n, f in zip(names, flags):
+                first_flag.setdefault(n, f)
+            try:
+                order = self._row_order(
+                    list(first_flag), list(first_flag.values()), na_position == "last"
+                )
+            except ValueError:
+                # A key with no order: the labelled path words the error.
+                order = None
+            if order is not None:
+                return self._taking(order)
         return self._selecting(lambda f: f._sort_values(by, ascending, na_position))
 
     def _sort_values(
@@ -1796,7 +1871,11 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             raise TypeError("rename() needs a {old: new} mapping")
         return _bound(_ext.DataFrame.rename(self, mapping))
 
-    def with_column(self, name: str, col: Series) -> DataFrame:
+    def with_column(self, name: str, col: Series | Expr) -> DataFrame:
+        """Add or replace column ``name``. An ``Expr`` is evaluated on this
+        frame and must give one value per row."""
+        if isinstance(col, Expr):
+            return self.assign(**{name: col})
         return _bound(_ext.DataFrame.with_column(self, name, col))
 
     def gather(self, indices: Series | Sequence[int]) -> DataFrame:
@@ -1828,6 +1907,14 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
     def take(self, indices: Sequence[int] | Series) -> DataFrame:
         """The pandas ``take``: :meth:`gather`. The rows keep their labels; a
         frame with no index is labelled by the positions taken."""
+        if not _ext.DataFrame.index_names(self):
+            rows = _row_indices(indices)
+            order = Series.from_list(rows, DType.INT64) if isinstance(rows, list) else rows
+            # A negative index is a null row, so its label is null too.
+            if len(order) and (order >= 0).all():
+                return self._taking(order)
+            # `indices` may be a one-shot iterator that is now used up.
+            return self._selecting(lambda f: f.gather(order))
         return self._selecting(lambda f: f.gather(indices))
 
     def reverse(self) -> DataFrame:
@@ -1862,8 +1949,18 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         """The pandas ``drop_duplicates``: distinct rows keyed on ``subset`` or
         on :attr:`columns` (the index columns are not compared), keeping the
         first occurrence and the index with its row. A ``subset`` name that is
-        not a shown column is a ``KeyError``."""
+        not a shown column is a ``KeyError``, and an empty ``subset`` is a
+        ``ValueError``, as in pandas."""
         names = self._shown_subset(subset, "drop_duplicates")
+        if names is not None and not names:
+            raise ValueError("drop_duplicates: subset names no column")
+        if not _ext.DataFrame.index_names(self):
+            # The kept positions are both the take and the index labels, so
+            # no row index of the whole frame is built first.
+            positions = _ext.DataFrame._unique_rows(self, names)
+            if len(positions) == len(self):
+                return _bound(_ext.DataFrame.share(self))
+            return self._taking(positions)
 
         def run(f: DataFrame) -> DataFrame:
             keyed = f.columns if names is None and _ext.DataFrame.index_names(f) else names
@@ -2019,7 +2116,14 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         spelling of ``seed``)."""
         if random_state is not None:
             seed = random_state
-        return self._selecting(lambda f: _bound(_ext.DataFrame.sample(f, n, seed)))
+        if _ext.DataFrame.index_names(self):
+            return self._selecting(lambda f: _bound(_ext.DataFrame.sample(f, n, seed)))
+        label = "__dftu_pos__"
+        while label in self.columns:
+            label += "_"
+        numbered = _ext.DataFrame.with_row_index(self, label)
+        rows = _ext.DataFrame.sample(_ext.DataFrame.select(numbered, label), n, seed)
+        return self._taking(_ext.DataFrame.__getitem__(rows, label))
 
     def with_row_index(self, name: str = "index") -> DataFrame:
         return _bound(_ext.DataFrame.with_row_index(self, name))
@@ -2587,13 +2691,13 @@ def _dataframe_from_buffers(header: bytes, *buffers: Buffer) -> DataFrame:
     return DataFrame(_ext._dataframe_from_buffers(header, buffers))
 
 
-def _dataframe_from_arrow(table: pa.Table) -> DataFrame:
+def _dataframe_from_arrow(table: pa.Table, rechunk: bool = True) -> DataFrame:
     """Import a pyarrow Table into a native DataFrame wrapper, with the row
     index its schema metadata names: ``dftracer.utils.index``, else the
     ``index_columns`` of its pandas metadata (a default ``RangeIndex``, ``0 .. n-1``
     with step 1 and no name, is none; another range becomes an index column of
     its values)."""
-    frame = DataFrame(_arrow_native("_dataframe_from_arrow")(table))
+    frame = DataFrame(_arrow_native("_dataframe_from_arrow")(table, rechunk))
     # a stream provider other than a pyarrow Table may have no schema object
     metadata = getattr(getattr(table, "schema", None), "metadata", None)
     names = _arrow_index_names(metadata, frame)

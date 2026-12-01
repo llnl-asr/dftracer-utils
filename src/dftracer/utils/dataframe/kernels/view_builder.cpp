@@ -217,15 +217,21 @@ void ViewBuilder::append_column(const dftu_series& col) {
     std::uint8_t* dst = views_.data() + at;
     const std::uint8_t* src = col.data.data();
     std::memcpy(dst, src, static_cast<std::size_t>(n) * VIEW_BYTES);
+    const bool nulls = col.validity.block() && col.null_count > 0;
     for (std::int64_t i = 0; i < n; ++i) {
         std::uint8_t* v = dst + static_cast<std::size_t>(i) * VIEW_BYTES;
+        // A null row's view may hold any bytes: it becomes an empty view.
+        if (nulls && own_null(col, i)) {
+            std::memset(v, 0, VIEW_BYTES);
+            continue;
+        }
         const auto decoded = decode_view<false>(v);
         if (decoded.size <= INLINE_MAX) continue;
         const std::int32_t mapped =
             remap[static_cast<std::size_t>(decoded.buffer_index)];
         std::memcpy(v + 8, &mapped, sizeof(mapped));
     }
-    if (col.validity.block() && col.null_count > 0)
+    if (nulls)
         for (std::int64_t i = 0; i < n; ++i)
             if (own_null(col, i)) null_rows_.push_back(base + i);
 }

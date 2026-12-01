@@ -179,8 +179,12 @@ thread_local bool t_has_nested_text = false;
 // matches the View's to_str (std::to_string for numbers, the raw text for a
 // String column) so the two engines agree on ArgMax/SetUnion output.
 dstd::String cell_repr(const Series& c, std::int64_t i) {
-    if (c.type() == TypeId::String) return dstd::String(c.string_at(i));
     switch (c.type()) {
+        case TypeId::String:
+        case TypeId::LargeString:
+        case TypeId::Binary:
+        case TypeId::LargeBinary:
+            return dstd::String(c.string_at(i));
         // A nested cell has no integer to read; the integer reader would give
         // 0 for every row.
         case TypeId::List:
@@ -560,62 +564,97 @@ std::uint64_t canonical_key(const Plain8& c, std::uint64_t b) {
     return c.domain == FieldStatDomain::F64 ? canonical_f64_bits(b) : b;
 }
 
+// A string key cell as three words (length and two words of bytes); false
+// for a string longer than 16 bytes.
+DFTRACER_UTILS_ALWAYS_INLINE inline bool str_words(const PlainKey& kk,
+                                                   std::int64_t i,
+                                                   std::uint64_t* w) {
+    if (kk.views) {
+        // A view of up to 12 bytes holds them inline after its length: one
+        // 16-byte load gives the words, with no read of a data buffer.
+        const DecodedView d =
+            decode_view<false>(kk.views + static_cast<std::size_t>(i) * 16);
+        const auto len = static_cast<std::uint32_t>(d.size);
+        if (len <= 12) {
+            std::uint64_t a;
+            std::uint32_t b;
+            std::memcpy(&a, d.inline_data, 8);
+            std::memcpy(&b, d.inline_data + 8, 4);
+            if (len < 8) {
+                a = len == 0 ? 0 : a & (~std::uint64_t{0} >> (64 - 8 * len));
+                b = 0;
+            } else if (len < 12) {
+                b = len == 8 ? 0 : b & (~std::uint32_t{0} >> (96 - 8 * len));
+            }
+            w[0] = len;
+            w[1] = a;
+            w[2] = b;
+            return true;
+        }
+    }
+    if (kk.by_ref()) {
+        const dstd::StringView sv = kk.str(i);
+        const std::size_t n = sv.size();
+        if (n > 16) return false;
+        std::uint64_t a = 0, b = 0;
+        if (n > 0) std::memcpy(&a, sv.data(), std::min<std::size_t>(n, 8));
+        if (n > 8) std::memcpy(&b, sv.data() + 8, n - 8);
+        w[0] = static_cast<std::uint64_t>(n);
+        w[1] = a;
+        w[2] = b;
+        return true;
+    }
+    std::int64_t off, len;
+    if (kk.off32) {
+        off = kk.off32[i];
+        len = kk.off32[i + 1] - off;
+    } else {
+        off = kk.off64[i];
+        len = kk.off64[i + 1] - off;
+    }
+    if (len > 16) return false;
+    std::uint64_t a = 0, b = 0;
+    if (off + 16 <= kk.text_size) {
+        std::memcpy(&a, kk.text + off, 8);
+        std::memcpy(&b, kk.text + off + 8, 8);
+        if (len < 8) {
+            a = len == 0 ? 0 : a & (~std::uint64_t{0} >> (64 - 8 * len));
+            b = 0;
+        } else if (len < 16) {
+            b = len == 8 ? 0 : b & (~std::uint64_t{0} >> (128 - 8 * len));
+        }
+    } else {
+        std::memcpy(&a, kk.text + off,
+                    static_cast<std::size_t>(std::min<std::int64_t>(len, 8)));
+        if (len > 8)
+            std::memcpy(&b, kk.text + off + 8,
+                        static_cast<std::size_t>(len - 8));
+    }
+    w[0] = static_cast<std::uint64_t>(len);
+    w[1] = a;
+    w[2] = b;
+    return true;
+}
+
 // Row i's key words; false for a string longer than 16 bytes.
-bool key_words(dstd::Span<const PlainKey> k, bool any_float, std::int64_t i,
-               std::uint64_t* w) {
+DFTRACER_UTILS_ALWAYS_INLINE inline bool key_words(dstd::Span<const PlainKey> k,
+                                                   bool any_float,
+                                                   std::int64_t i,
+                                                   std::uint64_t* w) {
     for (const PlainKey& kk : k) {
         if (!kk.is_str) {
             *w++ = any_float ? kk.fixed.key_bits(i) : kk.fixed.bits(i);
             continue;
         }
-        if (kk.by_ref()) {
-            const dstd::StringView sv = kk.str(i);
-            const std::size_t n = sv.size();
-            if (n > 16) return false;
-            std::uint64_t a = 0, b = 0;
-            if (n > 0) std::memcpy(&a, sv.data(), std::min<std::size_t>(n, 8));
-            if (n > 8) std::memcpy(&b, sv.data() + 8, n - 8);
-            *w++ = static_cast<std::uint64_t>(n);
-            *w++ = a;
-            *w++ = b;
-            continue;
-        }
-        std::int64_t off, len;
-        if (kk.off32) {
-            off = kk.off32[i];
-            len = kk.off32[i + 1] - off;
-        } else {
-            off = kk.off64[i];
-            len = kk.off64[i + 1] - off;
-        }
-        if (len > 16) return false;
-        std::uint64_t a = 0, b = 0;
-        if (off + 16 <= kk.text_size) {
-            std::memcpy(&a, kk.text + off, 8);
-            std::memcpy(&b, kk.text + off + 8, 8);
-            if (len < 8) {
-                a = len == 0 ? 0 : a & (~std::uint64_t{0} >> (64 - 8 * len));
-                b = 0;
-            } else if (len < 16) {
-                b = len == 8 ? 0 : b & (~std::uint64_t{0} >> (128 - 8 * len));
-            }
-        } else {
-            std::memcpy(
-                &a, kk.text + off,
-                static_cast<std::size_t>(std::min<std::int64_t>(len, 8)));
-            if (len > 8)
-                std::memcpy(&b, kk.text + off + 8,
-                            static_cast<std::size_t>(len - 8));
-        }
-        *w++ = static_cast<std::uint64_t>(len);
-        *w++ = a;
-        *w++ = b;
+        if (!str_words(kk, i, w)) return false;
+        w += 3;
     }
     return true;
 }
 
 // Independent products summed, so the words hash in parallel, then one mix.
-std::uint64_t hash_words(const std::uint64_t* w, std::size_t W) {
+DFTRACER_UTILS_ALWAYS_INLINE inline std::uint64_t hash_words(
+    const std::uint64_t* w, std::size_t W) {
     std::uint64_t h = 0;
     constexpr std::uint64_t K = dftracer::utils::dstd::hash::GOLDEN_RATIO;
     std::uint64_t m = K;
@@ -810,8 +849,14 @@ __attribute__((always_inline)) inline int light_add(
                     *sum = std::bit_cast<std::uint64_t>(
                         std::bit_cast<double>(*sum) + x);
                 }
-                if (lo && x < std::bit_cast<double>(*lo)) *lo = bits;
-                if (hi && x > std::bit_cast<double>(*hi)) *hi = bits;
+                if (lo) {
+                    const double m = std::bit_cast<double>(*lo);
+                    if (x < m || std::isnan(m)) *lo = bits;
+                }
+                if (hi) {
+                    const double m = std::bit_cast<double>(*hi);
+                    if (x > m || std::isnan(m)) *hi = bits;
+                }
                 break;
             }
             case FieldStatDomain::I64: {
@@ -1045,9 +1090,53 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
         }
     }
 
+    // One 8-byte value column summed, the most common shape: its cells go
+    // straight into the light rows, with the same bits light_add gives.
+    const bool sum_one = st.light_on && nf == 1 && v[0].width == 8 &&
+                         st.light_mask[0] == AggState::LIGHT_SUM &&
+                         (v[0].domain == FieldStatDomain::I64 ||
+                          v[0].domain == FieldStatDomain::F64);
+    const bool sum_float = sum_one && v[0].domain == FieldStatDomain::F64;
+    auto sum_row = [&]<bool IsFloat>(std::size_t g, std::int64_t i) {
+        if (g == st.group_first_row.size())
+            st.group_first_row.push_back(st.row_of(i));
+        else if (st.row_ids && st.row_ids[i] < st.group_first_row[g])
+            st.group_first_row[g] = st.row_ids[i];
+        st.counts[g]++;
+        std::uint64_t* row = st.light.data() + g * st.light_stride;
+        std::uint64_t* sum = row + st.light_off[0];
+        std::uint64_t bits;
+        std::memcpy(&bits, v[0].data + static_cast<std::size_t>(i) * 8, 8);
+        if ((row[0] & 1) == 0) {
+            row[0] |= 1;
+            *sum = bits;
+        } else if constexpr (IsFloat) {
+            *sum = std::bit_cast<std::uint64_t>(std::bit_cast<double>(*sum) +
+                                                std::bit_cast<double>(bits));
+        } else {
+            const auto x = std::bit_cast<std::int64_t>(bits);
+            std::int64_t t = 0;
+            if (dstd::bits::add_overflow(std::bit_cast<std::int64_t>(*sum), x,
+                                         &t)) [[unlikely]]
+                add_carry(st, g, x < 0 ? -1 : 1);
+            *sum = std::bit_cast<std::uint64_t>(t);
+        }
+    };
+
     // Add row i to group g.
     auto add_row = [&]<bool Moments, bool Nulls>(std::int64_t g,
                                                  std::int64_t i) {
+        if constexpr (!Moments && !Nulls) {
+            if (sum_one) {
+                if (sum_float)
+                    sum_row.template operator()<true>(
+                        static_cast<std::size_t>(g), i);
+                else
+                    sum_row.template operator()<false>(
+                        static_cast<std::size_t>(g), i);
+                return;
+            }
+        }
         if (static_cast<std::size_t>(g) == st.group_first_row.size())
             st.group_first_row.push_back(st.row_of(i));
         else if (st.row_ids && st.row_ids[i] < st.group_first_row[g])
@@ -1119,8 +1208,31 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
     constexpr std::int64_t BATCH = 1024;
     constexpr std::int64_t AHEAD = 16;
     dstd::Vector<std::int64_t> groups(static_cast<std::size_t>(BATCH));
+    auto sum_batch = [&]<bool IsFloat>(std::int64_t b0, std::int64_t m) {
+        for (std::int64_t r = 0; r < m; ++r) {
+            if (r + AHEAD < m) {
+                const auto ga = static_cast<std::size_t>(
+                    groups[static_cast<std::size_t>(r + AHEAD)]);
+                dstd::bits::prefetch_write(st.light.data() +
+                                           ga * st.light_stride);
+                dstd::bits::prefetch_write(st.counts.data() + ga);
+            }
+            sum_row.template operator()<IsFloat>(
+                static_cast<std::size_t>(groups[static_cast<std::size_t>(r)]),
+                b0 + r);
+        }
+    };
     auto add_batch = [&]<bool Moments, bool Nulls>(std::int64_t b0,
                                                    std::int64_t m) {
+        if constexpr (!Moments && !Nulls) {
+            if (sum_one) {
+                if (sum_float)
+                    sum_batch.template operator()<true>(b0, m);
+                else
+                    sum_batch.template operator()<false>(b0, m);
+                return;
+            }
+        }
         for (std::int64_t r = 0; r < m; ++r) {
             // No prefetch of an empty stats array: a prefetch of address
             // zero walks the page tables for nothing.
@@ -1193,8 +1305,10 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
     // their way, which names a candidate group and starts its words and
     // stats loading; the words compared; the rows added. A row whose
     // candidate is wrong or missing takes the scalar path.
-    auto run_fast = [&]<bool Moments, bool Nulls>() {
-        const std::size_t W = st.fast_stride;
+    // ONE_STR: the key is one text column, three words a row, so the word
+    // loops below unroll.
+    auto run_fast = [&]<bool Moments, bool Nulls, bool ONE_STR>() {
+        const std::size_t W = ONE_STR ? 3 : st.fast_stride;
         dstd::Vector<std::uint64_t> words(static_cast<std::size_t>(BATCH) * W);
         dstd::Vector<std::uint64_t> hashes(static_cast<std::size_t>(BATCH));
         dstd::Vector<std::uint8_t> packable(static_cast<std::size_t>(BATCH));
@@ -1204,7 +1318,11 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
             for (std::int64_t r = 0; r < m; ++r) {
                 std::uint64_t* w =
                     words.data() + static_cast<std::size_t>(r) * W;
-                const bool ok = key_words(k, any_float, b0 + r, w);
+                bool ok;
+                if constexpr (ONE_STR)
+                    ok = str_words(k[0], b0 + r, w);
+                else
+                    ok = key_words(k, any_float, b0 + r, w);
                 packable[static_cast<std::size_t>(r)] = ok;
                 hashes[static_cast<std::size_t>(r)] = ok ? hash_words(w, W) : 0;
             }
@@ -1319,7 +1437,10 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
             return;
         }
         if (fast) {
-            run_fast.template operator()<Moments, Nulls>();
+            if (k.size() == 1 && k[0].is_str)
+                run_fast.template operator()<Moments, Nulls, true>();
+            else
+                run_fast.template operator()<Moments, Nulls, false>();
             return;
         }
         switch (dk) {

@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dataframe/kernels/running.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
+#include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -70,62 +71,52 @@ inline NumCells read_cells(const Series& col) {
     NumCells c;
     c.bits.resize(static_cast<std::size_t>(n));
     c.ok.assign(static_cast<std::size_t>(n), 1);
-    auto fill = [&](auto at) {
-        for (std::int64_t i = 0; i < n; ++i)
-            c.bits[static_cast<std::size_t>(i)] = at(i);
+    std::uint64_t* out = c.bits.data();
+    // One data pointer for the column, not a call per row.
+    auto fill = [&](const auto* p, auto widen) {
+        parallel_for(n, std::int64_t{1} << 16,
+                     [&](std::int64_t b, std::int64_t e) {
+                         for (std::int64_t i = b; i < e; ++i)
+                             out[i] = widen(p[i]);
+                     });
+    };
+    auto as_signed = [](auto x) {
+        return static_cast<std::uint64_t>(static_cast<std::int64_t>(x));
+    };
+    auto as_unsigned = [](auto x) { return static_cast<std::uint64_t>(x); };
+    auto as_double = [](auto x) {
+        return dstd::double_bits(static_cast<double>(x));
     };
     switch (s.type()) {
         case TypeId::Int8:
-            fill([&](std::int64_t i) {
-                return static_cast<std::uint64_t>(
-                    static_cast<std::int64_t>(s.data<std::int8_t>()[i]));
-            });
+            fill(s.data<std::int8_t>(), as_signed);
             break;
         case TypeId::Int16:
-            fill([&](std::int64_t i) {
-                return static_cast<std::uint64_t>(
-                    static_cast<std::int64_t>(s.data<std::int16_t>()[i]));
-            });
+            fill(s.data<std::int16_t>(), as_signed);
             break;
         case TypeId::Int32:
-            fill([&](std::int64_t i) {
-                return static_cast<std::uint64_t>(
-                    static_cast<std::int64_t>(s.data<std::int32_t>()[i]));
-            });
+            fill(s.data<std::int32_t>(), as_signed);
             break;
         case TypeId::Int64:
-            fill([&](std::int64_t i) {
-                return static_cast<std::uint64_t>(s.data<std::int64_t>()[i]);
-            });
+            fill(s.data<std::int64_t>(), as_signed);
             break;
         case TypeId::Uint8:
-            fill([&](std::int64_t i) {
-                return std::uint64_t{s.data<std::uint8_t>()[i]};
-            });
+            fill(s.data<std::uint8_t>(), as_unsigned);
             break;
         case TypeId::Uint16:
-            fill([&](std::int64_t i) {
-                return std::uint64_t{s.data<std::uint16_t>()[i]};
-            });
+            fill(s.data<std::uint16_t>(), as_unsigned);
             break;
         case TypeId::Uint32:
-            fill([&](std::int64_t i) {
-                return std::uint64_t{s.data<std::uint32_t>()[i]};
-            });
+            fill(s.data<std::uint32_t>(), as_unsigned);
             break;
         case TypeId::Uint64:
-            fill([&](std::int64_t i) { return s.data<std::uint64_t>()[i]; });
+            fill(s.data<std::uint64_t>(), as_unsigned);
             break;
         case TypeId::Float32:
-            fill([&](std::int64_t i) {
-                return dstd::double_bits(
-                    static_cast<double>(s.data<float>()[i]));
-            });
+            fill(s.data<float>(), as_double);
             break;
         case TypeId::Float64:
-            fill([&](std::int64_t i) {
-                return dstd::double_bits(s.data<double>()[i]);
-            });
+            fill(s.data<double>(), as_double);
             break;
         default:
             dstd::fatal("group transform: a non-numeric column");
@@ -142,32 +133,61 @@ inline Series make_numeric(dstd::Span<const std::uint64_t> bits,
                            dstd::Span<const std::uint8_t> ok, NumClass cls,
                            TypeId out) {
     const auto n = static_cast<std::int64_t>(bits.size());
-    bool any_null = false;
-    dstd::Vector<std::uint8_t> bitmap((bits.size() + 7) / 8, 0);
-    for (std::size_t i = 0; i < bits.size(); ++i) {
-        if (ok[i])
-            bitmap[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-        else
-            any_null = true;
-    }
+    // The bitmap a byte (8 rows) at a time in parallel; dropped when no row
+    // is null.
+    const std::int64_t nbytes = (n + 7) / 8;
+    dstd::Vector<std::uint8_t> bitmap(static_cast<std::size_t>(nbytes));
+    const std::uint8_t* present = ok.data();
+    const bool any_null =
+        parallel_reduce<int>(
+            nbytes, std::int64_t{1} << 13, false,
+            [&](std::int64_t b, std::int64_t e) {
+                int missing = 0;
+                for (std::int64_t k = b; k < e; ++k) {
+                    std::uint8_t byte = 0;
+                    const std::int64_t hi = std::min(n, k * 8 + 8);
+                    for (std::int64_t i = k * 8; i < hi; ++i)
+                        byte |= static_cast<std::uint8_t>((present[i] != 0)
+                                                          << (i - k * 8));
+                    missing |=
+                        static_cast<int>(byte != static_cast<std::uint8_t>(
+                                                     (1u << (hi - k * 8)) - 1));
+                    bitmap[static_cast<std::size_t>(k)] = byte;
+                }
+                return missing;
+            },
+            [](int a, int b) { return a | b; }) != 0;
     const std::uint8_t* validity = any_null ? bitmap.data() : nullptr;
     auto as = [&](auto tag) {
         using T = decltype(tag);
         dstd::Vector<T> v(bits.size());
-        for (std::size_t i = 0; i < bits.size(); ++i) {
-            switch (cls) {
-                case NumClass::Signed:
-                    v[i] = static_cast<T>(static_cast<std::int64_t>(bits[i]));
-                    break;
-                case NumClass::Unsigned:
-                    v[i] = static_cast<T>(bits[i]);
-                    break;
-                case NumClass::Float:
-                    v[i] = static_cast<T>(dstd::bits_double(bits[i]));
-                    break;
-            }
+        T* dst = v.data();
+        auto convert = [&](auto read) {
+            parallel_for(
+                n, std::int64_t{1} << 16, [&](std::int64_t b, std::int64_t e) {
+                    for (std::int64_t i = b; i < e; ++i)
+                        dst[i] = read(bits[static_cast<std::size_t>(i)]);
+                });
+        };
+        switch (cls) {
+            case NumClass::Signed:
+                convert([](std::uint64_t x) {
+                    return static_cast<T>(static_cast<std::int64_t>(x));
+                });
+                break;
+            case NumClass::Unsigned:
+                convert([](std::uint64_t x) { return static_cast<T>(x); });
+                break;
+            case NumClass::Float:
+                convert([](std::uint64_t x) {
+                    return static_cast<T>(dstd::bits_double(x));
+                });
+                break;
         }
-        return Series::flat(out, v.data(), n, validity);
+        // A borrow of no rows would drop its owner unreleased.
+        if (n == 0) return Series::flat(out, v.data(), 0, validity);
+        const T* data = v.data();
+        return Series::from_borrowed(out, data, n, std::move(v), validity);
     };
     switch (out) {
         case TypeId::Int8:

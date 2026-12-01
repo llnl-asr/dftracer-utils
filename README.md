@@ -43,7 +43,8 @@ print(df.sort_values("sum_dur", ascending=False).head(3).to_pandas())
 
 The frame is the engine's own `DataFrame`: the pandas and polars spellings
 work on it (`import dftracer.utils.pandas as pd`), and `.to_pandas()` /
-`.to_arrow()` hand the buffers over without a copy.
+`.to_arrow()` hand the buffers over without a copy, except text that
+`from_arrow` read as `string`, which is held as views and copied back.
 
 ## Documentation
 

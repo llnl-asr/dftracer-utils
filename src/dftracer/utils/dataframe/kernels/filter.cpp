@@ -16,7 +16,9 @@
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 
@@ -320,74 +322,62 @@ using dftracer::utils::dataframe::buffer_bytes;
 // Gather `base`'s validity bitmap by `idx`; sets `null_count`. A negative index
 // gathers a null (the join OUTER-fill sentinel), so validity is materialized
 // when the base has nulls OR any index is negative. Null otherwise.
-// What one pass over an index list establishes: its largest value and
-// whether any is negative (the null sentinel). A frame gather computes it
-// once and hands it to every column; a lone column gather computes its own.
+// What one pass over an index list establishes: its largest value, whether
+// any is negative (the null sentinel) and whether the non-negative indices
+// never decrease (a chunked column then gathers run by run). A frame gather
+// computes it once and hands it to every column.
 struct IdxInfo {
     std::int64_t top = -1;
     bool has_neg = false;
-    // Whether the non-negative indices never decrease. Computed on demand,
-    // for a gather of a CHUNKED column.
     bool sorted = false;
-    bool sorted_known = false;
+    // Rising by exactly one from the first index: the take is a slice.
+    bool run = false;
 };
-
-// Folds every index of `idx` into an `Acc`: `step(acc, v)` adds one index and
-// `merge` joins two chunk results in order.
-template <class Acc, class Idx, class Step, class Merge>
-static Acc reduce_indices(const Idx* idx, std::int64_t n, Step step,
-                          Merge merge) {
-    return dftracer::utils::dataframe::parallel_reduce<Acc>(
-        n, std::int64_t{1} << 16, Acc{},
-        [&](std::int64_t b, std::int64_t e) {
-            Acc a;
-            for (std::int64_t i = b; i < e; ++i)
-                step(a, static_cast<std::int64_t>(idx[i]));
-            return a;
-        },
-        merge);
-}
-
-template <class Idx>
-static bool indices_sorted(const Idx* idx, std::int64_t n) {
-    struct Acc {
-        std::int64_t first = -1;
-        std::int64_t last = -1;
-        bool sorted = true;
-    };
-    const Acc acc = reduce_indices<Acc>(
-        idx, n,
-        [](Acc& a, std::int64_t v) {
-            if (v < 0) return;
-            if (a.first < 0) a.first = v;
-            a.sorted &= v >= a.last;
-            a.last = v;
-        },
-        [](Acc a, Acc b) {
-            if (a.first < 0) return b;
-            if (b.first < 0) return a;
-            return Acc{a.first, b.last,
-                       a.sorted && b.sorted && a.last <= b.first};
-        });
-    return acc.sorted;
-}
 
 template <class Idx>
 static IdxInfo scan_indices(const Idx* idx, std::int64_t n) {
     struct Acc {
         std::int64_t top = -1;
-        std::int64_t neg = 0;
+        std::int64_t first = -1;
+        std::int64_t last = -1;
+        bool neg = false;
+        bool sorted = true;
+        bool run = true;
     };
-    const Acc acc = reduce_indices<Acc>(
-        idx, n,
-        [](Acc& a, std::int64_t v) {
-            a.top = std::max(a.top, v);
-            a.neg |= v < 0;
+    const Acc acc = dftracer::utils::dataframe::parallel_reduce<Acc>(
+        n, std::int64_t{1} << 16, Acc{},
+        [&](std::int64_t b, std::int64_t e) {
+            Acc a;
+            for (std::int64_t i = b; i < e; ++i) {
+                const auto v = static_cast<std::int64_t>(idx[i]);
+                a.top = std::max(a.top, v);
+                if (v < 0) {
+                    a.neg = true;
+                    continue;
+                }
+                if (a.first < 0) a.first = v;
+                a.sorted &= v >= a.last;
+                a.run &= a.last < 0 || (v > a.last && v - a.last == 1);
+                a.last = v;
+            }
+            return a;
         },
         [](Acc a, Acc b) {
-            return Acc{std::max(a.top, b.top), a.neg | b.neg};
+            Acc m{std::max(a.top, b.top), a.first,       b.last, a.neg || b.neg,
+                  a.sorted && b.sorted,   a.run && b.run};
+            if (a.first < 0) {
+                m.first = b.first;
+                m.last = b.last;
+            } else if (b.first < 0) {
+                m.last = a.last;
+            } else {
+                m.sorted = m.sorted && a.last <= b.first;
+                m.run = m.run && b.first > a.last && b.first - a.last == 1;
+            }
+            return m;
         });
-    return IdxInfo{acc.top, acc.neg != 0, false, false};
+    return IdxInfo{acc.top, acc.neg, acc.sorted,
+                   n > 0 && !acc.neg && acc.sorted && acc.run};
 }
 
 template <class Idx>
@@ -477,30 +467,69 @@ static dftu_series* gather_varwidth_w(const dftu_series& base, const Idx* idx,
             gather_validity(base, idx, n, result->null_count, info.has_neg);
         return result;
     }
+    // Two passes over task ranges: each task sums its bytes, a scan over the
+    // tasks places them, then each task writes its offsets and copies its
+    // slices. A short slice copies 16 bytes at once when the source holds
+    // them and they stay in the task's own bytes, where its next slices go.
+    // Rows read ahead, so the offset and byte misses of a random take
+    // overlap instead of following one another.
+    constexpr std::int64_t PREFETCH = 16;
+    const std::int64_t tasks = (n + GRAIN - 1) / GRAIN;
+    dftracer::utils::dstd::Vector<std::int64_t> starts(
+        static_cast<std::size_t>(tasks) + 1, 0);
     dftracer::utils::dataframe::parallel_for(
         n, GRAIN, [&](std::int64_t b, std::int64_t e) {
+            std::int64_t bytes = 0;
             for (std::int64_t i = b; i < e; ++i) {
+                if (i + PREFETCH < e && idx[i + PREFETCH] >= 0)
+                    dftracer::utils::dstd::bits::prefetch_read(
+                        boff + idx[i + PREFETCH]);
                 const std::int64_t k = idx[i];
-                off[i + 1] =
-                    k >= 0 ? static_cast<Off>(boff[k + 1] - boff[k]) : Off{0};
+                if (k >= 0)
+                    bytes += static_cast<std::int64_t>(boff[k + 1] - boff[k]);
             }
+            starts[static_cast<std::size_t>(b / GRAIN) + 1] = bytes;
         });
-    if (!offsets_from_lengths(off, n)) {
+    for (std::size_t t = 1; t < starts.size(); ++t) starts[t] += starts[t - 1];
+    const std::int64_t whole = starts.back();
+    if (whole > static_cast<std::int64_t>(std::numeric_limits<Off>::max())) {
         delete result;
         return nullptr;
     }
-    const std::size_t total = static_cast<std::size_t>(off[n]);
-
+    const auto total = static_cast<std::size_t>(whole);
+    off[n] = static_cast<Off>(whole);
     result->data = new_buffer(total);
     char* dst = reinterpret_cast<char*>(writable(result->data));
+    const std::size_t src_bytes = base.data.size();
+    constexpr std::size_t WIDE = 16;
     dftracer::utils::dataframe::parallel_for(
         n, GRAIN, [&](std::int64_t b, std::int64_t e) {
+            const auto t = static_cast<std::size_t>(b / GRAIN);
+            auto at = static_cast<std::size_t>(starts[t]);
+            const auto task_end = static_cast<std::size_t>(starts[t + 1]);
             for (std::int64_t i = b; i < e; ++i) {
+                if (i + 2 * PREFETCH < e && idx[i + 2 * PREFETCH] >= 0)
+                    dftracer::utils::dstd::bits::prefetch_read(
+                        boff + idx[i + 2 * PREFETCH]);
+                if (i + PREFETCH < e && idx[i + PREFETCH] >= 0)
+                    dftracer::utils::dstd::bits::prefetch_read(
+                        bdata + boff[idx[i + PREFETCH]]);
+                off[i] = static_cast<Off>(at);
                 const std::int64_t k = idx[i];
                 if (k < 0) continue;  // negative = null: an empty slice
-                const std::size_t len =
+                const auto from = static_cast<std::size_t>(boff[k]);
+                const auto len =
                     static_cast<std::size_t>(boff[k + 1] - boff[k]);
-                if (len) std::memcpy(dst + off[i], bdata + boff[k], len);
+                if (len <= WIDE && at + WIDE <= task_end &&
+                    from + WIDE <= src_bytes) {
+                    std::uint64_t w[2];
+                    std::memcpy(&w[0], bdata + from, 8);
+                    std::memcpy(&w[1], bdata + from + 8, 8);
+                    std::memcpy(dst + at, &w[0], 8);
+                    std::memcpy(dst + at + 8, &w[1], 8);
+                } else if (len)
+                    std::memcpy(dst + at, bdata + from, len);
+                at += len;
             }
         });
     result->validity =
@@ -713,47 +742,68 @@ static dftu_series* gather_chunked_runs(const dftu_series& base, const Idx* idx,
         std::size_t chunk;
     };
     dftracer::utils::dstd::Vector<Run> runs;
-    std::size_t k = 0;
-    std::int64_t begin = 0;
-    std::int64_t top = -1;
-    for (std::int64_t i = 0; i < n; ++i) {
-        const std::int64_t v = idx[i];
-        if (v < 0) continue;
-        if (v >= starts[k + 1]) {
-            if (i > begin) runs.push_back({begin, i, top, k});
-            begin = i;
-            top = -1;
-            while (k + 1 < chunks && v >= starts[k + 1]) ++k;
+    if (!info.has_neg) {
+        // Sorted with no null slot: a binary search per chunk start finds
+        // the runs, not a pass over every index.
+        std::int64_t begin = 0;
+        for (std::size_t k = 0; k < chunks && begin < n; ++k) {
+            const std::int64_t end = static_cast<std::int64_t>(
+                std::lower_bound(idx + begin, idx + n, starts[k + 1],
+                                 [](Idx a, std::int64_t b) {
+                                     return static_cast<std::int64_t>(a) < b;
+                                 }) -
+                idx);
+            if (end > begin)
+                runs.push_back(
+                    {begin, end, static_cast<std::int64_t>(idx[end - 1]), k});
+            begin = end;
         }
-        top = v;
+    } else {
+        std::size_t k = 0;
+        std::int64_t begin = 0;
+        std::int64_t top = -1;
+        for (std::int64_t i = 0; i < n; ++i) {
+            const std::int64_t v = idx[i];
+            if (v < 0) continue;
+            if (v >= starts[k + 1]) {
+                if (i > begin) runs.push_back({begin, i, top, k});
+                begin = i;
+                top = -1;
+                while (k + 1 < chunks && v >= starts[k + 1]) ++k;
+            }
+            top = v;
+        }
+        if (n > begin) runs.push_back({begin, n, top, k});
     }
-    if (n > begin) runs.push_back({begin, n, top, k});
     if (runs.empty()) return nullptr;
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::SharedPtr<dftu_series>>
         pieces(runs.size());
-    dftracer::utils::dataframe::parallel_for(
-        static_cast<std::int64_t>(runs.size()), 1,
-        [&](std::int64_t rb, std::int64_t re) {
-            dftracer::utils::dstd::Vector<Idx> local;
-            for (std::int64_t r = rb; r < re; ++r) {
-                const Run& run = runs[static_cast<std::size_t>(r)];
-                const std::int64_t shift = starts[run.chunk];
-                const Idx* at = idx + run.begin;
-                if (shift != 0) {
-                    local.resize(static_cast<std::size_t>(run.end - run.begin));
-                    for (std::int64_t i = run.begin; i < run.end; ++i)
-                        local[static_cast<std::size_t>(i - run.begin)] =
-                            idx[i] < 0 ? idx[i]
-                                       : static_cast<Idx>(idx[i] - shift);
-                    at = local.data();
-                }
-                const IdxInfo run_info{run.top < 0 ? -1 : run.top - shift,
-                                       info.has_neg, true, true};
-                pieces[static_cast<std::size_t>(r)] = adopt_series(
-                    gather_column(*base.nested[run.chunk].series, at,
-                                  run.end - run.begin, &run_info));
-            }
-        });
+    // One run at a time, so each gather and each index shift spreads over
+    // every thread; a frame has few chunks.
+    dftracer::utils::dstd::Vector<Idx> local;
+    for (std::size_t r = 0; r < runs.size(); ++r) {
+        const Run& run = runs[r];
+        const std::int64_t shift = starts[run.chunk];
+        const Idx* at = idx + run.begin;
+        if (shift != 0) {
+            local.resize(static_cast<std::size_t>(run.end - run.begin));
+            dftracer::utils::dataframe::parallel_for(
+                run.end - run.begin, std::int64_t{1} << 15,
+                [&](std::int64_t b, std::int64_t e) {
+                    for (std::int64_t i = b; i < e; ++i) {
+                        const Idx v = idx[run.begin + i];
+                        local[static_cast<std::size_t>(i)] =
+                            v < 0 ? v : static_cast<Idx>(v - shift);
+                    }
+                });
+            at = local.data();
+        }
+        const IdxInfo run_info{run.top < 0 ? -1 : run.top - shift, info.has_neg,
+                               true};
+        pieces[r] =
+            adopt_series(gather_column(*base.nested[run.chunk].series, at,
+                                       run.end - run.begin, &run_info));
+    }
     for (const auto& p : pieces)
         if (!p || p->type != pieces.front()->type) return nullptr;
     if (pieces.size() == 1) return new dftu_series(*pieces.front());
@@ -795,8 +845,9 @@ class ChunkLocator {
 // (int32 offsets), VIEW, or DICTIONARY over either: a VIEW column whose views
 // point into the chunks' own buffers, so no string bytes are copied. Null for
 // any other layout.
-template <class Idx>
-static dftu_series* gather_chunked_text(const dftu_series& base, const Idx* idx,
+// `at(i)` is the source row of output row i, or a negative value for null.
+template <class At>
+static dftu_series* gather_chunked_text(const dftu_series& base, At at,
                                         std::int64_t n) {
     constexpr std::size_t VIEW_BYTES = 16;
     constexpr std::int32_t VIEW_INLINE = 12;
@@ -878,7 +929,7 @@ static dftu_series* gather_chunked_text(const dftu_series& base, const Idx* idx,
                     std::uint8_t* d =
                         dst + static_cast<std::size_t>(i) * VIEW_BYTES;
                     std::memset(d, 0, VIEW_BYTES);
-                    const std::int64_t v = static_cast<std::int64_t>(idx[i]);
+                    const std::int64_t v = static_cast<std::int64_t>(at(i));
                     bool present = v >= 0;
                     if (present) {
                         std::int64_t r = locator.locate(v, c);
@@ -1074,16 +1125,13 @@ static dftu_series* gather_column(const dftu_series& base, const Idx* idx,
     if (base.is_chunked()) {
         if (n == 0)
             return gather_column(*base.nested.front().series, idx, 0, &info);
-        IdxInfo with = info;
-        if (!with.sorted_known) {
-            with.sorted = indices_sorted(idx, n);
-            with.sorted_known = true;
-        }
         dftu_series* out =
-            with.sorted ? gather_chunked_runs(base, idx, n, with) : nullptr;
-        if (!out && !with.sorted) out = gather_chunked_text(base, idx, n);
-        if (!out && !with.sorted)
-            out = gather_chunked_lookup(base, idx, n, with);
+            info.sorted ? gather_chunked_runs(base, idx, n, info) : nullptr;
+        if (!out && !info.sorted)
+            out = gather_chunked_text(
+                base, [idx](std::int64_t i) { return idx[i]; }, n);
+        if (!out && !info.sorted)
+            out = gather_chunked_lookup(base, idx, n, info);
         if (out) return out;
         const auto one = adopt_series(rechunk(base));
         if (!one) return nullptr;
@@ -1156,8 +1204,12 @@ static dftu_series* gather_column(const dftu_series& base, const Idx* idx,
             T* d = reinterpret_cast<T*>(dst);
             dftracer::utils::dataframe::parallel_for(
                 n, std::int64_t{1} << 16, [&](std::int64_t b, std::int64_t e) {
-                    for (std::int64_t i = b; i < e; ++i)
+                    for (std::int64_t i = b; i < e; ++i) {
+                        if (i + 16 < e && idx[i + 16] >= 0)
+                            dftracer::utils::dstd::bits::prefetch_read(
+                                s + idx[i + 16]);
                         d[i] = idx[i] < 0 ? T{} : s[idx[i]];
+                    }
                 });
         };
         if (width == 8) {
@@ -1205,9 +1257,24 @@ dftu_series* materialize_view(const dftu_series& v, TypeId wide_type) {
         return !v.validity.block() ||
                ((v.validity.data()[i >> 3] >> (i & 7)) & 1);
     };
-    std::uint64_t total = 0;
-    for (std::int64_t i = 0; i < n; ++i)
-        if (valid(i)) total += static_cast<std::uint32_t>(size_of(i));
+    // Bytes per block in parallel, a prefix over the blocks, then each block
+    // copies its rows from its own start.
+    constexpr std::int64_t BLOCK = std::int64_t{1} << 15;
+    const std::int64_t blocks = (n + BLOCK - 1) / BLOCK;
+    dftracer::utils::dstd::Vector<std::uint64_t> start(
+        static_cast<std::size_t>(blocks) + 1, 0);
+    dftracer::utils::dataframe::parallel_for(
+        blocks, 1, [&](std::int64_t bb, std::int64_t be) {
+            for (std::int64_t blk = bb; blk < be; ++blk) {
+                std::uint64_t sum = 0;
+                const std::int64_t hi = std::min(n, (blk + 1) * BLOCK);
+                for (std::int64_t i = blk * BLOCK; i < hi; ++i)
+                    if (valid(i)) sum += static_cast<std::uint32_t>(size_of(i));
+                start[static_cast<std::size_t>(blk) + 1] = sum;
+            }
+        });
+    for (std::size_t b = 1; b < start.size(); ++b) start[b] += start[b - 1];
+    const std::uint64_t total = start.back();
     const bool wide = is_wide_offset_type(wide_type) ||
                       total > static_cast<std::uint64_t>(INT32_MAX);
 
@@ -1226,32 +1293,41 @@ dftu_series* materialize_view(const dftu_series& v, TypeId wide_type) {
         new_buffer((static_cast<std::size_t>(n) + 1) *
                    (wide ? sizeof(std::int64_t) : sizeof(std::int32_t)));
     std::uint8_t* dst = writable(out->data);
-    std::uint64_t pos = 0;
-    auto put_offset = [&](std::int64_t i) {
+    std::uint8_t* offs = writable(out->offsets);
+    auto put_offset = [&](std::int64_t i, std::uint64_t pos) {
         if (wide)
-            reinterpret_cast<std::int64_t*>(writable(out->offsets))[i] =
+            reinterpret_cast<std::int64_t*>(offs)[i] =
                 static_cast<std::int64_t>(pos);
         else
-            reinterpret_cast<std::int32_t*>(writable(out->offsets))[i] =
+            reinterpret_cast<std::int32_t*>(offs)[i] =
                 static_cast<std::int32_t>(pos);
     };
-    for (std::int64_t i = 0; i < n; ++i) {
-        put_offset(i);
-        if (!valid(i)) continue;
-        const std::uint8_t* view =
-            views + static_cast<std::size_t>(i) * VIEW_BYTES;
-        const auto decoded = decode_view(view);
-        const std::int32_t size = decoded.size;
-        const std::uint8_t* src = decoded.inline_data;
-        if (size > INLINE_BYTES)
-            src = (*v.blobs)[static_cast<std::size_t>(decoded.buffer_index)]
-                      .data() +
-                  decoded.offset;
-        if (size > 0)
-            std::memcpy(dst + pos, src, static_cast<std::size_t>(size));
-        pos += static_cast<std::uint32_t>(size);
-    }
-    put_offset(n);
+    dftracer::utils::dataframe::parallel_for(
+        blocks, 1, [&](std::int64_t bb, std::int64_t be) {
+            for (std::int64_t blk = bb; blk < be; ++blk) {
+                std::uint64_t pos = start[static_cast<std::size_t>(blk)];
+                const std::int64_t hi = std::min(n, (blk + 1) * BLOCK);
+                for (std::int64_t i = blk * BLOCK; i < hi; ++i) {
+                    put_offset(i, pos);
+                    if (!valid(i)) continue;
+                    const std::uint8_t* view =
+                        views + static_cast<std::size_t>(i) * VIEW_BYTES;
+                    const auto decoded = decode_view(view);
+                    const std::int32_t size = decoded.size;
+                    const std::uint8_t* src = decoded.inline_data;
+                    if (size > INLINE_BYTES)
+                        src = (*v.blobs)[static_cast<std::size_t>(
+                                             decoded.buffer_index)]
+                                  .data() +
+                              decoded.offset;
+                    if (size > 0)
+                        std::memcpy(dst + pos, src,
+                                    static_cast<std::size_t>(size));
+                    pos += static_cast<std::uint32_t>(size);
+                }
+            }
+        });
+    put_offset(n, total);
     return out;
 }
 
@@ -1552,24 +1628,226 @@ Series materialize(const Series& v) {
     return Series{dftu_series_materialize(v.handle())};
 }
 
+namespace {
+
+// A FLAT String or Binary column as 16-byte views into its own data buffer,
+// which the result keeps alive: no text byte is copied past the 12 a short
+// value holds inline. Null for 64-bit offsets.
+dftu_series* flat_text_views(const dftu_series& t) {
+    constexpr std::size_t VIEW_BYTES = 16;
+    constexpr std::int32_t VIEW_INLINE = 12;
+    if (!t.offsets.block() || t.wide_offsets()) return nullptr;
+    const auto* off = reinterpret_cast<const std::int32_t*>(t.offsets.data());
+    const std::int64_t n = t.length;
+    auto* out = new dftu_series();
+    dftracer::utils::dataframe::adopt_type_from(*out, t);
+    out->encoding = Encoding::View;
+    out->params.set_view_of_plain(out->type, true);
+    out->length = n;
+    out->validity = t.validity;
+    out->null_count = t.null_count;
+    auto blobs = dftracer::utils::dstd::make_shared<
+        dftracer::utils::dstd::Vector<BufferView>>();
+    blobs->push_back(t.data.block() ? t.data : new_buffer(0));
+    out->blobs = std::move(blobs);
+    out->data = new_buffer(static_cast<std::size_t>(n) * VIEW_BYTES);
+    std::uint8_t* dst = writable(out->data);
+    const auto* bytes =
+        t.data.block() ? reinterpret_cast<const char*>(t.data.data()) : nullptr;
+    dftracer::utils::dataframe::parallel_for(
+        n, std::int64_t{1} << 15, [&](std::int64_t b, std::int64_t e) {
+            for (std::int64_t i = b; i < e; ++i) {
+                std::uint8_t* d =
+                    dst + static_cast<std::size_t>(i) * VIEW_BYTES;
+                std::memset(d, 0, VIEW_BYTES);
+                const std::int32_t at = off[i];
+                const std::int32_t size = off[i + 1] - at;
+                std::memcpy(d, &size, sizeof(size));
+                if (size <= VIEW_INLINE) {
+                    if (size > 0)
+                        std::memcpy(d + 4, bytes + at,
+                                    static_cast<std::size_t>(size));
+                } else {
+                    std::memcpy(d + 4, bytes + at, 4);
+                    std::memcpy(d + 12, &at, 4);
+                }
+            }
+        });
+    return out;
+}
+
+}  // namespace
+
+Series text_views(const Series& c) {
+    if (!c.valid() || c.is_json()) return Series{};
+    const dftu_series& h = *c.handle();
+    if (h.type != TypeId::String && h.type != TypeId::Binary) return Series{};
+    switch (h.encoding) {
+        case Encoding::View:
+            return c.share();
+        case Encoding::Flat:
+            return Series{flat_text_views(h)};
+        case Encoding::Chunked: {
+            dftu_series* out = gather_chunked_text(
+                h, [](std::int64_t i) { return i; }, h.length);
+            if (out != nullptr) out->params.set_view_of_plain(out->type, true);
+            return Series{out};
+        }
+        default:
+            return Series{};
+    }
+}
+
 Series take(const Series& v, dstd::Span<const std::int64_t> indices) {
     return Series{dftu_series_take(v.handle(), indices.data(),
                                    static_cast<std::int64_t>(indices.size()))};
 }
 
-dstd::Vector<Series> take_all(dstd::Span<const Series> columns,
-                              const std::int64_t* idx, std::int64_t n) {
-    IdxInfo info = scan_indices(idx, n);
-    for (const Series& c : columns)
-        if (c.handle()->is_chunked() && !info.sorted_known) {
-            info.sorted = indices_sorted(idx, n);
-            info.sorted_known = true;
-        }
+// One gather per column; a run of rising indices slices each column that
+// can be sliced in place. A slice keeps the whole column's buffers alive, so
+// only a run of at least 1 / SLICE_SHARE of the column is sliced: what it
+// holds is at most SLICE_SHARE times the bytes it shows.
+template <class Idx>
+static dstd::Vector<Series> take_known(dstd::Span<const Series> columns,
+                                       const Idx* idx, std::int64_t n,
+                                       const IdxInfo& info) {
+    constexpr std::int64_t SLICE_SHARE = 8;
     dstd::Vector<Series> out;
     out.reserve(columns.size());
-    for (const Series& c : columns)
+    for (const Series& c : columns) {
+        if (info.run && info.top < c.length() &&
+            n >= c.length() / SLICE_SHARE + (c.length() % SLICE_SHARE != 0))
+            if (dftu_series* v = dftu_series_slice(c.handle(), idx[0], n)) {
+                out.emplace_back(v);
+                continue;
+            }
         out.emplace_back(gather_column(*c.handle(), idx, n, &info));
+    }
     return out;
+}
+
+dstd::Vector<Series> take_all(dstd::Span<const Series> columns,
+                              const std::int64_t* idx, std::int64_t n) {
+    const IdxInfo info = scan_indices(idx, n);
+    return take_known(columns, idx, n, info);
+}
+
+dstd::Vector<Series> take_all_ascending(dstd::Span<const Series> columns,
+                                        const std::int64_t* idx,
+                                        std::int64_t n) {
+    assert(std::adjacent_find(idx, idx + n, std::greater_equal<>()) ==
+               idx + n &&
+           (n == 0 || idx[0] >= 0));
+    const IdxInfo info{n > 0 ? idx[n - 1] : -1, false, true,
+                       n > 0 && idx[n - 1] - idx[0] == n - 1};
+    return take_known(columns, idx, n, info);
+}
+
+namespace {
+
+// A FLAT column of 4- or 8-byte cells that a mask filters from its bits.
+bool compacts_by_bits(const Series& c) {
+    const dftu_series& h = *c.handle();
+    if (h.is_chunked() || h.encoding != Encoding::Flat ||
+        h.type == TypeId::Bool)
+        return false;
+    const std::size_t w = byte_width(h.type, h.fixed_size()).value_or(0);
+    return w == 4 || w == 8;
+}
+
+// The cells of `base` whose bit is set, in row order. A task owns whole
+// 64-row words, and its first output slot is the count of kept rows before
+// it, which the rising `idx` gives by a binary search.
+template <class T, class Idx>
+void compact_cells(const T* src, T* dst, const std::uint8_t* bits,
+                   std::int64_t n, const Idx* idx, std::int64_t count) {
+    constexpr std::int64_t WORD_GRAIN = std::int64_t{1} << 12;
+    const std::int64_t words = (n + 63) / 64;
+    parallel_for(words, WORD_GRAIN, [&](std::int64_t b, std::int64_t e) {
+        auto k = static_cast<std::size_t>(
+            std::lower_bound(idx, idx + count, static_cast<Idx>(b * 64)) - idx);
+        for (std::int64_t w = b; w < e; ++w) {
+            const std::int64_t row = w * 64;
+            std::uint64_t x = 0;
+            const std::int64_t left = std::min<std::int64_t>(64, n - row);
+            std::memcpy(&x, bits + w * 8,
+                        static_cast<std::size_t>((left + 7) / 8));
+            if (left < 64) x &= (std::uint64_t{1} << left) - 1;
+            while (x != 0) {
+                dst[k++] = src[row + static_cast<std::int64_t>(
+                                         dstd::bits::ctz_u64(x))];
+                x &= x - 1;
+            }
+        }
+    });
+}
+
+template <class Idx>
+dftu_series* compact_column(const dftu_series& base, const std::uint8_t* bits,
+                            const Idx* idx, std::int64_t count,
+                            const IdxInfo& info) {
+    const std::size_t w = byte_width(base.type, base.fixed_size()).value_or(0);
+    auto* out = new dftu_series();
+    dftracer::utils::dataframe::adopt_type_from(*out, base);
+    out->encoding = Encoding::Flat;
+    out->length = count;
+    out->data = new_buffer(static_cast<std::size_t>(count) * w);
+    if (w == 8)
+        compact_cells(reinterpret_cast<const std::uint64_t*>(base.data.data()),
+                      reinterpret_cast<std::uint64_t*>(writable(out->data)),
+                      bits, base.length, idx, count);
+    else
+        compact_cells(reinterpret_cast<const std::uint32_t*>(base.data.data()),
+                      reinterpret_cast<std::uint32_t*>(writable(out->data)),
+                      bits, base.length, idx, count);
+    out->validity =
+        gather_validity(base, idx, count, out->null_count, info.has_neg);
+    return out;
+}
+
+}  // namespace
+
+namespace {
+
+template <class Idx>
+dstd::Vector<Series> filter_all_of(dstd::Span<const Series> columns,
+                                   const std::uint8_t* bits, std::int64_t n,
+                                   const Idx* idx, std::int64_t count) {
+    assert(std::adjacent_find(idx, idx + count, std::greater_equal<>()) ==
+               idx + count &&
+           (count == 0 || idx[0] >= 0));
+    const IdxInfo info{
+        count > 0 ? static_cast<std::int64_t>(idx[count - 1]) : -1, false, true,
+        count > 0 && static_cast<std::int64_t>(idx[count - 1]) -
+                             static_cast<std::int64_t>(idx[0]) ==
+                         count - 1};
+    // A run of rows is a slice, which take_known shares.
+    if (info.run) return take_known(columns, idx, count, info);
+    dstd::Vector<Series> out;
+    out.reserve(columns.size());
+    for (const Series& c : columns) {
+        if (c.length() == n && compacts_by_bits(c)) {
+            out.emplace_back(
+                compact_column(*c.handle(), bits, idx, count, info));
+            continue;
+        }
+        out.emplace_back(gather_column(*c.handle(), idx, count, &info));
+    }
+    return out;
+}
+
+}  // namespace
+
+dstd::Vector<Series> filter_all(dstd::Span<const Series> columns,
+                                const std::uint8_t* bits, std::int64_t n,
+                                const std::int64_t* idx, std::int64_t count) {
+    return filter_all_of(columns, bits, n, idx, count);
+}
+
+dstd::Vector<Series> filter_all(dstd::Span<const Series> columns,
+                                const std::uint8_t* bits, std::int64_t n,
+                                const std::int32_t* idx, std::int64_t count) {
+    return filter_all_of(columns, bits, n, idx, count);
 }
 
 Series take32(const Series& v, dstd::Span<const std::int32_t> indices) {

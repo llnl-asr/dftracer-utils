@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/internal/scalar.h>
 #include <dftracer/utils/dataframe/internal/temporal_arith.h>
 #include <dftracer/utils/dataframe/kernels/arithmetic.h>
+#include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -154,34 +155,13 @@ void DivSImpl(const void* av, dftu_scalar sc, void* ov, std::size_t n) {
     }
 }
 
-// EXPERIMENT (op 2 measurement, see benchmarks/dataframe_parallel_bench.cpp):
-// fan the add out across row ranges via parallel_for to measure whether a
-// bandwidth-bound elementwise op is worth parallelizing on this machine.
-constexpr std::size_t ADD_PARALLEL_GRAIN = 1 << 20;
-template <class T>
-void AddParallelImpl(const void* av, const void* bv, void* ov, std::size_t n) {
-    if (!parallel_backend_installed() || n < ADD_PARALLEL_GRAIN) {
-        Kernel<AddOp>::template Columns<T>(av, bv, ov, n);
-        return;
-    }
-    const T* a = static_cast<const T*>(av);
-    const T* b = static_cast<const T*>(bv);
-    T* out = static_cast<T*>(ov);
-    parallel_for(static_cast<std::int64_t>(n),
-                 static_cast<std::int64_t>(ADD_PARALLEL_GRAIN),
-                 [&](std::int64_t beg, std::int64_t end) {
-                     Kernel<AddOp>::template Columns<T>(
-                         a + beg, b + beg, out + beg,
-                         static_cast<std::size_t>(end - beg));
-                 });
-}
-
 template <class Op>
 void DispatchColumns(std::int32_t type, const void* a, const void* b, void* out,
                      std::size_t n) {
     DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type),
                                     Kernel<Op>::template Columns, a, b, out, n)
 }
+// clang-format off
 template <class Op>
 void DispatchScalar(std::int32_t type, const void* a, dftu_scalar s, void* out,
                     std::size_t n) {
@@ -189,36 +169,29 @@ void DispatchScalar(std::int32_t type, const void* a, dftu_scalar s, void* out,
                                     Kernel<Op>::template Scalar, a, s, out, n)
 }
 
-void AddKernel(std::int32_t type, const void* a, const void* b, void* out,
-               std::size_t n) {
-    DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), AddParallelImpl,
-                                    a, b, out, n)
-}
-void SubKernel(std::int32_t type, const void* a, const void* b, void* out,
-               std::size_t n) {
-    DispatchColumns<SubOp>(type, a, b, out, n);
-}
-void MulKernel(std::int32_t type, const void* a, const void* b, void* out,
-               std::size_t n) {
-    DispatchColumns<MulOp>(type, a, b, out, n);
-}
+#define DFTRACER_UTILS_ARITH_KERNELS(Name, Op)                               \
+    void Name##Kernel(std::int32_t type, const void* a, const void* b,       \
+                      void* out, std::size_t n) {                            \
+        DispatchColumns<Op>(type, a, b, out, n);                             \
+    }                                                                        \
+    void Name##ScalarKernel(std::int32_t type, const void* a, dftu_scalar s, \
+                            void* out, std::size_t n) {                      \
+        DispatchScalar<Op>(type, a, s, out, n);                              \
+    }
+
+DFTRACER_UTILS_ARITH_KERNELS(Add, AddOp)
+DFTRACER_UTILS_ARITH_KERNELS(Sub, SubOp)
+DFTRACER_UTILS_ARITH_KERNELS(Mul, MulOp)
+
+#undef DFTRACER_UTILS_ARITH_KERNELS
+
 void DivKernel(std::int32_t type, const void* a, const void* b, void* out,
                std::size_t n) {
     DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), DivImpl, a, b,
                                     out, n)
 }
-void AddScalarKernel(std::int32_t type, const void* a, dftu_scalar s, void* out,
-                     std::size_t n) {
-    DispatchScalar<AddOp>(type, a, s, out, n);
-}
-void SubScalarKernel(std::int32_t type, const void* a, dftu_scalar s, void* out,
-                     std::size_t n) {
-    DispatchScalar<SubOp>(type, a, s, out, n);
-}
-void MulScalarKernel(std::int32_t type, const void* a, dftu_scalar s, void* out,
-                     std::size_t n) {
-    DispatchScalar<MulOp>(type, a, s, out, n);
-}
+// clang-format on
+
 void DivScalarKernel(std::int32_t type, const void* a, dftu_scalar s, void* out,
                      std::size_t n) {
     DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), DivSImpl, a, s,
@@ -269,25 +242,116 @@ dftu_series* narrow_to(dftu_series* out, TypeId result) {
     return narrowed;
 }
 
-// Runs the kernel of `op` (one of the dispatched entry points, given in Add,
-// Sub, Mul, Div order) over `a` and `b` into `out`, all of out's type.
-template <class Kernel, class B>
-void run_op(BinOp op, Kernel add, Kernel sub, Kernel mul, Kernel div,
-            const dftu_series& a, B b, dftu_series& out) {
-    const std::int32_t t = static_cast<std::int32_t>(out.type);
-    const void* pa = a.data.data();
-    void* po = writable(out.data);
-    const std::size_t n = static_cast<std::size_t>(a.length);
-    switch (op) {
-        case BinOp::Add:
-            return add(t, pa, b, po, n);
-        case BinOp::Sub:
-            return sub(t, pa, b, po, n);
-        case BinOp::Mul:
-            return mul(t, pa, b, po, n);
-        case BinOp::Div:
-            return div(t, pa, b, po, n);
+// The rows one pool task takes. An elementwise op is bound by memory, so
+// smaller tasks only add scheduling cost.
+constexpr std::int64_t ROW_GRAIN = std::int64_t{1} << 20;
+// An integer operand is converted to Float64 this many rows at a time inside
+// the output, so the op reads it back from L1 instead of a second column.
+constexpr std::size_t CONVERT_BLOCK = 4096;
+
+const char* row_at(const void* p, std::size_t width, std::size_t row) {
+    return static_cast<const char*>(p) + width * row;
+}
+char* row_at(void* p, std::size_t width, std::size_t row) {
+    return static_cast<char*>(p) + width * row;
+}
+
+// Calls the dispatched kernel of `op`: Kernel for two columns, ScalarKernel
+// for a column and a scalar.
+#define DFTRACER_UTILS_ARITH_DISPATCH(op, Suffix, ...)      \
+    switch (op) {                                           \
+        case BinOp::Add:                                    \
+            HWY_DYNAMIC_DISPATCH(Add##Suffix)(__VA_ARGS__); \
+            break;                                          \
+        case BinOp::Sub:                                    \
+            HWY_DYNAMIC_DISPATCH(Sub##Suffix)(__VA_ARGS__); \
+            break;                                          \
+        case BinOp::Mul:                                    \
+            HWY_DYNAMIC_DISPATCH(Mul##Suffix)(__VA_ARGS__); \
+            break;                                          \
+        case BinOp::Div:                                    \
+            HWY_DYNAMIC_DISPATCH(Div##Suffix)(__VA_ARGS__); \
+            break;                                          \
     }
+
+void column_kernel(BinOp op, std::int32_t t, const void* a, const void* b,
+                   void* out, std::size_t n) {
+    DFTRACER_UTILS_ARITH_DISPATCH(op, Kernel, t, a, b, out, n)
+}
+
+void scalar_kernel(BinOp op, std::int32_t t, const void* a, dftu_scalar s,
+                   void* out, std::size_t n) {
+    DFTRACER_UTILS_ARITH_DISPATCH(op, ScalarKernel, t, a, s, out, n)
+}
+
+#undef DFTRACER_UTILS_ARITH_DISPATCH
+
+// The rows of an elementwise op of type t, on the pool when they are many.
+// `kernel(tid, w, lo, count)` runs the op on rows [lo, lo + count).
+template <class Kernel>
+void run_rows(TypeId t, std::size_t n, Kernel kernel) {
+    const std::size_t w = byte_width(t).value_or(0);
+    const auto tid = static_cast<std::int32_t>(t);
+    parallel_for(static_cast<std::int64_t>(n), ROW_GRAIN,
+                 [&](std::int64_t beg, std::int64_t end) {
+                     kernel(tid, w, static_cast<std::size_t>(beg),
+                            static_cast<std::size_t>(end - beg));
+                 });
+}
+
+void run_columns(BinOp op, TypeId t, const void* a, const void* b, void* out,
+                 std::size_t n) {
+    run_rows(t, n,
+             [&](std::int32_t tid, std::size_t w, std::size_t lo,
+                 std::size_t count) {
+                 column_kernel(op, tid, row_at(a, w, lo), row_at(b, w, lo),
+                               row_at(out, w, lo), count);
+             });
+}
+
+void run_scalar(BinOp op, TypeId t, const void* a, dftu_scalar s, void* out,
+                std::size_t n) {
+    run_rows(t, n,
+             [&](std::int32_t tid, std::size_t w, std::size_t lo,
+                 std::size_t count) {
+                 scalar_kernel(op, tid, row_at(a, w, lo), s, row_at(out, w, lo),
+                               count);
+             });
+}
+
+// An Int64 or Int32 operand that the op must see as Float64.
+bool converts_in_place(TypeId from, TypeId to) {
+    return to == TypeId::Float64 &&
+           (from == TypeId::Int64 || from == TypeId::Int32);
+}
+
+// Float64 rows of op(convert(ints), s), or with a Float64 column `other` on
+// the side `ints_left` says. Each block of ints is converted into the output
+// and the op runs on it in place, the same values as a cast column gives.
+void run_converted(BinOp op, TypeId from, const void* ints, const void* other,
+                   bool ints_left, const dftu_scalar* s, void* out,
+                   std::size_t n) {
+    const std::size_t wi = byte_width(from).value_or(0);
+    const auto f64 = static_cast<std::int32_t>(TypeId::Float64);
+    parallel_for(
+        static_cast<std::int64_t>(n), ROW_GRAIN,
+        [&](std::int64_t beg, std::int64_t end) {
+            for (auto k = static_cast<std::size_t>(beg);
+                 k < static_cast<std::size_t>(end); k += CONVERT_BLOCK) {
+                const std::size_t m =
+                    std::min(CONVERT_BLOCK, static_cast<std::size_t>(end) - k);
+                char* o = row_at(out, sizeof(double), k);
+                cast_simd(static_cast<std::int32_t>(from), f64,
+                          row_at(ints, wi, k), o, m);
+                if (s != nullptr) {
+                    scalar_kernel(op, f64, o, *s, o, m);
+                } else {
+                    const char* b = row_at(other, sizeof(double), k);
+                    column_kernel(op, f64, ints_left ? o : b, ints_left ? b : o,
+                                  o, m);
+                }
+            }
+        });
 }
 
 // See temporal_scalarop_result (temporal_arith.h) for the rule.
@@ -306,14 +370,8 @@ dftu_series* temporal_scalar_op(const dftu_series* a, dftu_scalar s, BinOp op) {
                               static_cast<std::size_t>(a->length) *
                                   byte_width(TypeId::Int64).value_or(0));
     out->set_time_unit(res->unit);
-    const std::int32_t t = static_cast<std::int32_t>(TypeId::Int64);
-    const void* pa = a->data.data();
-    void* po = writable(out->data);
-    const std::size_t n = static_cast<std::size_t>(a->length);
-    if (op == BinOp::Mul)
-        HWY_DYNAMIC_DISPATCH(MulScalarKernel)(t, pa, s, po, n);
-    else
-        HWY_DYNAMIC_DISPATCH(DivScalarKernel)(t, pa, s, po, n);
+    run_scalar(op, TypeId::Int64, a->data.data(), s, writable(out->data),
+               static_cast<std::size_t>(a->length));
     return out;
 }
 
@@ -334,6 +392,13 @@ dftu_series* scalar_op(const dftu_series* a, dftu_scalar s, BinOp op) {
                                                 : col;
     const TypeId work = compute_type(result);
     if (result == TypeId::Float16) s = scalar_as_half(s);
+    if (work == TypeId::Float64 && converts_in_place(a->type, work)) {
+        const auto n = static_cast<std::size_t>(a->length);
+        auto* out = new_flat_like(*a, work, n * sizeof(double));
+        run_converted(op, a->type, a->data.data(), nullptr, true, &s,
+                      writable(out->data), n);
+        return out;
+    }
     bool failed = false;
     dftu_series* casted = cast_or_null(a, work, failed);
     if (failed) return nullptr;
@@ -342,10 +407,8 @@ dftu_series* scalar_op(const dftu_series* a, dftu_scalar s, BinOp op) {
     auto* out = new_flat_like(*src, src->type,
                               static_cast<std::size_t>(src->length) *
                                   byte_width(src->type).value_or(0));
-    run_op(op, HWY_DYNAMIC_DISPATCH(AddScalarKernel),
-           HWY_DYNAMIC_DISPATCH(SubScalarKernel),
-           HWY_DYNAMIC_DISPATCH(MulScalarKernel),
-           HWY_DYNAMIC_DISPATCH(DivScalarKernel), *src, s, *out);
+    run_scalar(op, src->type, src->data.data(), s, writable(out->data),
+               static_cast<std::size_t>(src->length));
     if (casted) dftu_series_free(casted);
     return narrow_to(out, result);
 }
@@ -422,12 +485,7 @@ dftu_series* temporal_binop(const dftu_series* a, const dftu_series* b,
     out->set_time_unit(res->unit);
     out->set_timezone(res->timezone);
     out->data = new_buffer(n * byte_width(TypeId::Int64).value_or(0));
-    const std::int32_t t = static_cast<std::int32_t>(TypeId::Int64);
-    void* po = writable(out->data);
-    if (op == BinOp::Add)
-        HWY_DYNAMIC_DISPATCH(AddKernel)(t, pa, pb, po, n);
-    else
-        HWY_DYNAMIC_DISPATCH(SubKernel)(t, pa, pb, po, n);
+    run_columns(op, TypeId::Int64, pa, pb, writable(out->data), n);
     and_validity(a, b, out);
     return out;
 }
@@ -580,6 +638,23 @@ dftu_series* binop(const dftu_series* a, const dftu_series* b, BinOp op) {
         if (op == BinOp::Div) result = TypeId::Float64;
     }
 
+    const bool ints_left = b->type == work && converts_in_place(a->type, work);
+    const bool ints_right = a->type == work && converts_in_place(b->type, work);
+    if (result == work && (ints_left || ints_right)) {
+        const auto n = static_cast<std::size_t>(a->length);
+        auto* out = new dftu_series();
+        out->type = work;
+        out->encoding = Encoding::Flat;
+        out->length = a->length;
+        out->data = new_buffer(n * sizeof(double));
+        const dftu_series* ints = ints_left ? a : b;
+        const dftu_series* other = ints_left ? b : a;
+        run_converted(op, ints->type, ints->data.data(), other->data.data(),
+                      ints_left, nullptr, writable(out->data), n);
+        and_validity(a, b, out);
+        return out;
+    }
+
     bool failed = false;
     dftu_series* casted_a = cast_or_null(a, work, failed);
     if (failed) return nullptr;
@@ -597,9 +672,8 @@ dftu_series* binop(const dftu_series* a, const dftu_series* b, BinOp op) {
     out->length = pa_src->length;
     out->data = new_buffer(static_cast<std::size_t>(pa_src->length) *
                            byte_width(work).value_or(0));
-    run_op(op, HWY_DYNAMIC_DISPATCH(AddKernel), HWY_DYNAMIC_DISPATCH(SubKernel),
-           HWY_DYNAMIC_DISPATCH(MulKernel), HWY_DYNAMIC_DISPATCH(DivKernel),
-           *pa_src, pb_src->data.data(), *out);
+    run_columns(op, work, pa_src->data.data(), pb_src->data.data(),
+                writable(out->data), static_cast<std::size_t>(pa_src->length));
     and_validity(a, b, out);
     if (casted_a) dftu_series_free(casted_a);
     if (casted_b) dftu_series_free(casted_b);
@@ -650,6 +724,7 @@ dftu_series* div_scalar_col(const dftu_series* a, dftu_scalar s) {
 #define DFTRACER_UTILS_ARITH_COLUMN_ENTRY(name, impl)                \
     dftu_series* dftu_series_##name(const dftu_series* a,            \
                                     const dftu_series* b) {          \
+        DFTU_PER_CHUNK_PAIR(a, b, dftu_series_##name(x_, y_));       \
         DFTU_FLAT_OPERAND(a, flat_a, dftu_series_##name(flat_a, b)); \
         DFTU_FLAT_OPERAND(b, flat_b, dftu_series_##name(a, flat_b)); \
         return dftracer::utils::dataframe::impl(a, b);               \
@@ -657,6 +732,7 @@ dftu_series* div_scalar_col(const dftu_series* a, dftu_scalar s) {
 #define DFTRACER_UTILS_ARITH_SCALAR_ENTRY(name, impl)                         \
     dftu_series* dftu_series_##name##_scalar(const dftu_series* a,            \
                                              dftu_scalar s) {                 \
+        DFTU_PER_CHUNK(a, dftu_series_##name##_scalar, s);                    \
         DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_##name##_scalar, s);       \
         DFTU_FLAT_OPERAND(a, flat_a, dftu_series_##name##_scalar(flat_a, s)); \
         return dftracer::utils::dataframe::impl(a, s);                        \

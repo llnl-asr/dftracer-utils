@@ -369,7 +369,7 @@ def replace_in(
         steps.append((hit, other))
     out: Series = s
     for step_hit, step_other in steps:
-        out = out.mask(step_hit, step_other)
+        out = out.mask(step_hit.fill_null(False), step_other)
     return out
 
 

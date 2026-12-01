@@ -90,15 +90,19 @@ from ._value_counts import series_value_counts
 _STR_END = (1 << 63) - 1
 
 if TYPE_CHECKING:
+    from typing import Any
+
     import numpy as np
     import numpy.typing as npt
     import pandas as pd
     import polars as pl
     import pyarrow as pa
-    from typing_extensions import Self
+    from typing_extensions import Self, TypeAlias
 
     from ._dataframe import DataFrame
     from .dftracer_utils_ext import Scalar, T_co
+
+    _WhereOther: TypeAlias = "Series | int | float | np.generic | npt.NDArray[Any] | None"
 else:
     # The checkers read T_co (covariant, defaulting to Scalar) from the stub.
     T_co = TypeVar("T_co", covariant=True)
@@ -1114,8 +1118,12 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
     def fmax(self, other: Series | int | float | np.generic | None) -> Series[Scalar]:
         """The larger of each row and ``other`` (a Series or a number), where a
         missing value (a null or a NaN) loses to a number, as ``numpy.fmax``;
-        both missing gives null. ``None`` counts as a missing value, so the
-        result is this Series with its NaNs as nulls."""
+        both missing gives NaN when one of them is a NaN, as numpy, and null
+        when both are null. A NaN ``other`` gives this Series; ``None`` counts
+        as a null, so the result is this Series with its NaNs as nulls.
+        On Float64 and Float32 ``0.0`` is larger than ``-0.0``, where numpy's
+        sign depends on the CPU; on Float16 two zeros give this row's zero, as
+        numpy."""
         return self._pick_present(other, greater=True)
 
     def fmin(self, other: Series | int | float | np.generic | None) -> Series[Scalar]:
@@ -1131,17 +1139,16 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
             to = numpy_result_type(a.dtype, b.dtype)
             if to is not None:
                 a, b = _as_dtype(a, to), _as_dtype(b, to)
-            beats = (a >= b) if greater else (a <= b)
-            return a.where(beats.fill_null(False) | b.is_null(), b)
-        # A numpy scalar exists only once numpy is imported.
-        numpy = sys.modules.get("numpy")
+            out = _pick(a, b, greater)
+            if not out.dtype.is_float:
+                return out
+            nan = (self.is_nan() | other.is_nan()).fill_null(False) & out.is_null()
+            return _ext.Series.where(_as_dtype(out.full_like(math.nan), out.dtype), nan, out)
+        number = _numpy_number(other, "fmax/fmin")
         np_type = None
-        if numpy is not None and isinstance(other, numpy.generic):
-            np_type = DTYPE_BY_NAME.get(other.dtype.name)
-            if np_type is None or not (np_type.is_numeric or np_type == DType.BOOL):
-                raise TypeError(f"fmax/fmin: other must be a Series or a number, not {other.dtype}")
+        if number is not None:
+            np_type, other = number
             to = numpy_result_type(a.dtype, np_type)
-            other = cast("int | float | bool", other.item())
         else:
             if isinstance(other, numbers.Integral) and not isinstance(other, bool):
                 other = int(other)
@@ -1162,10 +1169,12 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
             and not bounds[0] <= other <= bounds[1]
         ):
             raise OverflowError(f"fmax/fmin: {other} is out of bounds for {a.dtype.name.lower()}")
-        if other is None or (isinstance(other, float) and math.isnan(other)):
+        if isinstance(other, float) and math.isnan(other):
+            # Every missing row meets the NaN, so it is NaN, as numpy gives.
+            return _as_dtype(self, a.dtype).fill_null(math.nan)
+        if other is None:
             return a
-        beats = (a >= other) if greater else (a <= other)
-        return a.where(beats.fill_null(False), _as_dtype(a.full_like(other), a.dtype))
+        return _pick(a, _as_dtype(a.full_like(other), a.dtype), greater)
 
     def clip(
         self,
@@ -1178,12 +1187,70 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
         """Clamp to ``[lower, upper]`` (``lower_bound`` / ``upper_bound``, the
         polars keywords, name the same two bounds). One bound is enough:
         ``clip(lower=0)`` raises values below 0 to 0 and leaves the rest,
-        ``clip(upper=b)`` is the mirror. A null stays null. With no bound it
-        raises ``TypeError``."""
+        ``clip(upper=b)`` is the mirror. A null stays null. A lower bound above
+        the upper one swaps the two, and a fractional bound or one past an
+        integer column's type widens the column where a row takes it, as pandas
+        does. With no bound it raises ``TypeError``."""
         lo = _first_set(lower, lower_bound)
         hi = _first_set(upper, upper_bound)
         if lo is None and hi is None:
             raise TypeError("clip() needs a lower bound, an upper bound, or both")
+        # A NaN bound clips nothing, as pandas.
+        lo, hi = (None if b is not None and b != b else b for b in (lo, hi))
+        if lo is None and hi is None:
+            return self
+        if lo is not None and hi is not None:
+            # pandas orders the bounds with min and max, which also picks the
+            # lower one's type when the two are equal.
+            lo, hi = min(lo, hi), max(lo, hi)
+        bounds = self.dtype.int_range
+        if bounds:
+            # A bound outside the type on its own side takes no row.
+            lo = None if lo is not None and lo <= bounds[0] else lo
+            hi = None if hi is not None and hi >= bounds[1] else hi
+            if lo is None and hi is None:
+                return self
+        if bounds and any(
+            b is not None
+            and not ((isinstance(b, int) or float(b).is_integer()) and bounds[0] <= b <= bounds[1])
+            for b in (lo, hi)
+        ):
+            # A fraction or a value past the type: pandas widens the column
+            # as where does, only when a row takes the bound.
+            out: Series[Scalar] = self
+            # pandas applies the lower bound first, which decides the float width.
+            for bound, keep in ((lo, self.ge), (hi, self.le)):
+                if bound is None:
+                    continue
+                # Past the type on the far side, every row takes the bound.
+                past = not bounds[0] <= bound <= bounds[1]
+                kept = self.is_null() if past else keep(_py_number(bound)).fill_null(True)
+                out = out.where(kept, bound)
+            return cast("Self", out)
+        if self.dtype.is_float and any(
+            b is not None
+            and (n := _numpy_number(b, "clip")) is not None
+            and not _holds(self.dtype, n[1])
+            for b in (lo, hi)
+        ):
+            # A numpy bound this float type cannot hold: pandas widens as
+            # where does, and a NaN row stays.
+            out = self
+            for bound, upper in ((lo, False), (hi, True)):
+                if bound is None:
+                    continue
+                # numpy compares in the type of both, so a float16 value meets
+                # a float64 bound in float64.
+                n = _numpy_number(bound, "clip")
+                wide = (
+                    _as_dtype(self, numpy_result_type(self.dtype, n[0]) or self.dtype)
+                    if n
+                    else self
+                )
+                value = _py_number(bound)
+                beyond = wide.gt(value) if upper else wide.lt(value)
+                out = out.where((~beyond).fill_null(True), bound)
+            return cast("Self", out)
         if lo is None or hi is None:
             limits = _dtype_limits(self.dtype)
             if limits is None:
@@ -1192,7 +1259,7 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
                 )
             lo = limits[0] if lo is None else lo
             hi = limits[1] if hi is None else hi
-        return super().clip(lo, hi)
+        return super().clip(_py_number(lo), _py_number(hi))
 
     def round(self, decimals: int = 0) -> Self:
         """Round to ``decimals`` places, halves to even, as numpy and pandas:
@@ -1293,29 +1360,49 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
             return bins
         return bins.map(dict(enumerate(labels)))
 
-    def where(self, cond: Series, other: Series | int | float | None = None) -> Series[Scalar]:
+    def where(self, cond: Series, other: _WhereOther = None) -> Series[Scalar]:
         """This value where ``cond`` is true, else ``other`` (pandas
-        ``Series.where``; a scalar ``other`` broadcasts, a float one widens
-        an integer column to Float64, an int outside the column's range widens
+        ``Series.where``; a scalar ``other`` broadcasts, a float with a
+        fraction widens an integer column to Float64, a whole float counts as
+        an int, an int outside the column's range widens
         it to the type that holds both (uint8 with -1 is Int16, a value past
         Int64 and UInt64 is Float64 and rounds); a null
         ``other`` (``None`` or ``pd.NA``, the default) makes every row where
         ``cond`` is false null, in this column's own type, as is a float NaN
         on a temporal column; a number on a temporal column raises
-        ``TypeError``; a null in ``cond`` takes ``other``)."""
-        a, b = self._arms(other)
+        ``TypeError``; a null in ``cond`` takes ``other``). A numpy number or a
+        0-d array keeps the column's type when that type holds the value with
+        no loss, else widens it to numpy's result type of both, as pandas
+        does. A number on a Bool or text column raises ``TypeError``, where
+        pandas makes an object column. As in pandas, the column widens only
+        when a row takes ``other``."""
+        needed = not isinstance(cond, Series) or not cond.fill_null(False).all()
+        a, b = self._arms(other, needed)
         return _ext.Series.where(a, cond, b)
 
-    def mask(self, cond: Series, other: Series | int | float | None = None) -> Series[Scalar]:
+    def mask(self, cond: Series, other: _WhereOther = None) -> Series[Scalar]:
         """``other`` where ``cond`` is true (null by default), else this value
-        (pandas ``Series.mask``)."""
-        a, b = self._arms(other)
+        (pandas ``Series.mask``; a null in ``cond`` takes ``other``)."""
+        if isinstance(cond, Series):
+            cond = cond.fill_null(True)
+        needed = not isinstance(cond, Series) or bool(cond.any())
+        a, b = self._arms(other, needed)
         return _ext.Series.where(b, cond, a)
 
-    def _arms(self, other: Series | int | float | None) -> tuple[Series[Scalar], Series[Scalar]]:
+    def _arms(
+        self, other: _WhereOther, needed: bool = True
+    ) -> tuple[Series[Scalar], Series[Scalar]]:
         if isinstance(other, Series):
             return self, _items_like(other, self)
         # NaN of any float type on a temporal column is NaT in pandas.
+        array_bytes = _int_array_bytes(other)
+        numpy = sys.modules.get("numpy")
+        zero_d = numpy is not None and isinstance(other, numpy.ndarray)
+        number = _numpy_number(other, "where/mask")
+        if number is not None:
+            np_type, other = number
+            if np_type == DType.BOOL:
+                raise TypeError("other must be a Series, a number or null")
         if is_na(other) or (
             self.dtype.is_temporal and isinstance(other, numbers.Real) and other != other
         ):
@@ -1327,7 +1414,23 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
             raise TypeError(
                 f"other on a {self.dtype.name} column must be a Series or null, not a number"
             )
+        if not (self.dtype.is_numeric or self.dtype.is_float):
+            # pandas makes an object column here, which the engine cannot hold.
+            raise TypeError(
+                f"other on a {self.dtype.name} column must be a Series or null, not a number"
+            )
+        if not needed:
+            return self, self
         me: Series[Scalar] = self
+        # pandas takes a whole float scalar on an int column as an int.
+        if not zero_d and isinstance(other, float) and other.is_integer() and not me.dtype.is_float:
+            number, other = None, int(other)
+        # A NaN scalar is a missing value to pandas, so it takes the Python
+        # float rule; a 0-d NaN array widens by its type.
+        if number is not None and (zero_d or not (isinstance(other, float) and math.isnan(other))):
+            if not _holds(me.dtype, other, array_bytes):
+                me = _as_dtype(me, numpy_result_type(me.dtype, number[0]) or me.dtype)
+            return me, _as_dtype(me.full_like(other), me.dtype)
         if isinstance(other, float) and not self.dtype.is_float:
             me = self.astype(DType.FLOAT64)
         bounds = me.dtype.int_range
@@ -1355,7 +1458,10 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
             target = DType.INT64
         elif (bounds := target.int_range) and not bounds[0] <= value <= bounds[1]:
             target = numpy_result_type(target, min_int_type(value, bounds[0] < 0)) or target
-        out = self.is_null().cast(target).mul_scalar(0).add_scalar(value)
+        out = self.is_null().cast(target).mul_scalar(0)
+        # 0 + -0.0 is +0.0, so -0.0 comes from 0 * -1.
+        negative_zero = isinstance(value, float) and value == 0 and math.copysign(1, value) < 0
+        out = out.mul_scalar(-1.0) if negative_zero else out.add_scalar(value)
         return _as_dtype(out, target) if out.dtype != target else out
 
     def mode(self) -> Series[Scalar]:
@@ -2572,9 +2678,99 @@ _install_aliases("Series", Series)
 _ext._bind_types(Series=Series)
 
 
+def _pick(a: Series, b: Series, greater: bool) -> Series:
+    """The larger (``greater``) or smaller present value of ``a`` and ``b``
+    per row, null where both are null. Between 0.0 and -0.0, fmax takes 0.0
+    and fmin takes -0.0, as numpy on ARM (the first zero for float16, as
+    numpy on every CPU)."""
+    beats = (a >= b) if greater else (a <= b)
+    out = a.where(beats.fill_null(False) | b.is_null(), b)
+    if not out.dtype.is_float:
+        return out
+    tie = ((a == 0) & (b == 0)).fill_null(False)
+    if not tie.any():
+        return out
+    # 1 / -0.0 is -inf, the one test that tells the two zeros apart.
+    neg_a, neg_b = (1.0 / a) < 0, (1.0 / b) < 0
+    if out.dtype == DType.FLOAT16:
+        # numpy's half loop keeps the first zero.
+        neg = neg_a
+    else:
+        neg = (neg_a & neg_b) if greater else (neg_a | neg_b)
+    minus = _as_dtype(out.full_like(-0.0), out.dtype)
+    zero = _ext.Series.where(minus, neg.fill_null(False), _as_dtype(out.full_like(0.0), out.dtype))
+    return _ext.Series.where(zero, tie, out)
+
+
+def _py_number(value: int | float) -> int | float:
+    """``value`` as a Python number, so a numpy scalar compares with a Series."""
+    item = getattr(value, "item", None)
+    return cast("int | float", item()) if item is not None else value
+
+
 def _nan_as_null(s: Series) -> Series:
     """``s`` with a float NaN as null, so it counts as missing."""
-    return s.fill_nan(None) if s.dtype in (DType.FLOAT32, DType.FLOAT64) else s
+    return s.fill_nan(None) if s.dtype.is_float else s
+
+
+def _numpy_number(other: object, op: str) -> tuple[DType, int | float | bool] | None:
+    """The type and the Python value of a numpy number or a 0-d numpy array,
+    None for anything else; ``TypeError`` for a numpy value that is not a
+    number or a bool."""
+    # A numpy value exists only once numpy is imported.
+    numpy = sys.modules.get("numpy")
+    if numpy is None:
+        return None
+    if isinstance(other, numpy.ndarray) and other.ndim == 0:
+        other = other[()]
+    if not isinstance(other, numpy.generic):
+        return None
+    t = DTYPE_BY_NAME.get(other.dtype.name)
+    if t is None or not (t.is_numeric or t.is_float or t == DType.BOOL):
+        raise TypeError(f"{op}: other must be a Series or a number, not {other.dtype}")
+    return t, cast("int | float | bool", other.item())
+
+
+def _int_array_bytes(other: object) -> tuple[int, bool] | None:
+    """The item size and the sign of a 0-d numpy integer array, None for
+    anything else."""
+    numpy = sys.modules.get("numpy")
+    if numpy is None or not isinstance(other, numpy.ndarray) or other.ndim != 0:
+        return None
+    kind = other.dtype.kind
+    return (int(other.dtype.itemsize), kind == "i") if kind in "iu" else None
+
+
+def _holds(dtype: DType, value: int | float, array_bytes: tuple[int, bool] | None = None) -> bool:
+    """Whether a column of ``dtype`` holds ``value`` with no loss, as pandas
+    asks before it widens a column for a numpy value. A 0-d integer array of
+    ``array_bytes`` bytes also needs an integer column at least that wide
+    (wider for an unsigned array on a signed column), except a signed array on
+    an unsigned column, as pandas' np_can_hold_element."""
+    if dtype.is_float:
+        if isinstance(value, float) and math.isnan(value):
+            return True
+        code = {DType.FLOAT16: "e", DType.FLOAT32: "f"}.get(dtype)
+        # numpy compares the cast value with the value in float64.
+        try:
+            return code is None or struct.unpack(code, struct.pack(code, float(value)))[0] == float(
+                value
+            )
+        except (OverflowError, struct.error):
+            return False
+    bounds = dtype.int_range
+    if bounds is None or (isinstance(value, float) and not value.is_integer()):
+        return False
+    if not bounds[0] <= value <= bounds[1]:
+        return False
+    if array_bytes is None:
+        return True
+    size, signed = array_bytes
+    if bounds[0] == 0 and signed:
+        return True
+    width = (bounds[1] - bounds[0]).bit_length() // 8
+    # A signed column needs a wider type than an unsigned array.
+    return width > size if bounds[0] < 0 and not signed else width >= size
 
 
 def _as_dtype(s: Series, to: DType) -> Series:

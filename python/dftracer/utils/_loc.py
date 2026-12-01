@@ -681,11 +681,11 @@ def assign_rows(df: DataFrame, rows: Rows, columns: list[str], value: object) ->
         if mask is not None:
             if existing is None:
                 blank = _fill(None, n, new)
-                new = blank.mask(mask, new)
+                new = blank.mask(mask.fill_null(False), new)
             else:
                 if existing.dtype != new.dtype:
                     new = new.astype(existing.dtype)
-                new = existing.mask(mask, new)
+                new = existing.mask(mask.fill_null(False), new)
         native = _ext.DataFrame.with_column(native, name, new)
     rebind(df, native)
 

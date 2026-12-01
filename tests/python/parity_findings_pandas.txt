@@ -51,8 +51,6 @@ series.rank#4[I] | semantics | [error] ours raised TypeError: Series.rank() got 
 series.rank#4[F] | semantics | [error] ours raised TypeError: Series.rank() got an unexpected keyword argument 'na_option'
 series.ffill#2[I] | keyword | [error] ours raised TypeError: Series.forward_fill() takes no keyword arguments
 series.ffill#2[F] | keyword | [error] ours raised TypeError: Series.forward_fill() takes no keyword arguments
-series.mask#2[I] | semantics | [values] [1, None, 0, 0, 0, None, -4] vs [1, 0, 0, 0, 0, 0, -4]
-series.mask#2[F] | semantics | [values] [0.0, None, 0.0, -2.5, 0.0, 0.0] vs [0.0, 0.0, 0.0, -2.5, 0.0, 0.0]
 series.astype#1[I] | semantics | [values] [1.0, None, 3.0, 2.0, 2.0, None, -4.0] vs [1.0, nan, 3.0, 2.0, 2.0, nan, -4.0]
 series.astype#1[F] | semantics | [values] [1.5, None, 3.0, -2.5, 3.0, 0.0] vs [1.5, nan, 3.0, -2.5, 3.0, 0.0]
 series.astype#2[I] | semantics | [raises] pandas raised ValueError, ours returned
@@ -147,7 +145,6 @@ frame.shift#3[N] | semantics | [error] ours raised TypeError: _FramePandasMixin.
 frame.pct_change#1[N] | keyword | [error] ours raised TypeError: _FramePandasMixin.pct_change() got an unexpected keyword argument 'fill_method'
 frame.rank#1[N] | semantics | [values] a: [1.0, None, 4.0, 2.5, 2.5] vs [1.0, nan, 4.0, 2.5, 2.5]
 frame.rank#2[N] | semantics | [values] a: [4.0, None, 1.0, 2.0, 2.0] vs [4.0, nan, 1.0, 2.0, 2.0]
-frame.mask#1[N] | semantics | [values] a: [-1, None, -1, 2, -1] vs [-1, -1, -1, 2, -1]
 frame.astype#1[N] | semantics | [values] a: [1.0, None, 3.0, 2.0, 2.0] vs [1.0, nan, 3.0, 2.0, 2.0]
 frame.astype#2[N] | semantics | [values] a: [1.0, None, 3.0, 2.0, 2.0] vs [1.0, nan, 3.0, 2.0, 2.0]
 frame.drop_duplicates#2[M] | keyword | [error] ours raised TypeError: DataFrame.unique() got an unexpected keyword argument 'keep'

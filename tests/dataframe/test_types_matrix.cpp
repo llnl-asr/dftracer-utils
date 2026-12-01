@@ -68,7 +68,7 @@ const TypeRow TYPE_ROWS[] = {
     {TypeId::Float16,
      build_float16,
      needle_float16,
-     {C, C, C, C, C, C, C, C, C, R, C, C, R},
+     {C, C, C, C, C, C, C, C, C, R, C, C, C},
      1.0,
      3.0,
      7.0},
@@ -516,9 +516,18 @@ TEST_SUITE("dataframe_types_matrix") {
             INFO(dstd::String(type_name(row.id)));
             Series s = row.build();
             REQUIRE(s.valid());
+            Series filled = s.fillna(i64(0));
+            if (row.id == TypeId::Float16) {
+                REQUIRE(filled.valid());
+                CHECK(filled.type() == TypeId::Float16);
+                dftu_scalar none{};
+                none.kind = DFTU_SCALAR_TAG_NULL;
+                CHECK(s.fillna(Scalar{none}).valid());
+                continue;
+            }
             // No kernel has a lane type for any of these, so fill_null
             // refuses rather than returning the column untouched.
-            CHECK_FALSE(s.fillna(i64(0)).valid());
+            CHECK_FALSE(filled.valid());
         }
     }
 

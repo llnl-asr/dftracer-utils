@@ -9,6 +9,7 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/expr_handle.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -309,14 +310,39 @@ TEST_CASE("expr_cmp against a scalar is exact across integer and double") {
     const Series u = uints({0, 5});
     CHECK(cmp_col(CmpOp::Gt, u, si(-1)) == Opt<bool>{true, true});
     CHECK(cmp_col(CmpOp::Eq, i, su(U64_MAX)) == Opt<bool>{false, false});
+}
 
-    const dstd::Vector<float> f{0.1f};
-    const Series f32 = Series::flat(TypeId::Float32, f.data(), 1);
-    CHECK(cmp_col(CmpOp::Le, f32, sf(0.1)) == Opt<bool>{false});
-    CHECK(cmp_col(CmpOp::Gt, f32, sf(0.1)) == Opt<bool>{true});
-    CHECK(cmp_col(CmpOp::Eq, f32, sf(0.1)) == Opt<bool>{false});
-    CHECK(cmp_col(CmpOp::Eq, f32, sf(static_cast<double>(0.1f))) ==
-          Opt<bool>{true});
+TEST_CASE("expr_cmp meets a number in a float32 column's type") {
+    // As numpy and polars meet a Python number: 0.1 rounds to 0.1f first.
+    const dstd::Vector<float> f{0.1f, 16777216.0f};
+    const Series f32 = Series::flat(TypeId::Float32, f.data(), 2);
+    CHECK(cmp_col(CmpOp::Le, f32, sf(0.1)) == Opt<bool>{true, false});
+    CHECK(cmp_col(CmpOp::Gt, f32, sf(0.1)) == Opt<bool>{false, true});
+    CHECK(cmp_col(CmpOp::Eq, f32, sf(0.1)) == Opt<bool>{true, false});
+    CHECK(cmp_col(CmpOp::Eq, f32, si(16777217)) == Opt<bool>{false, true});
+
+    // expr_cmp_f64 meets it in float64, as numpy meets a numpy float64.
+    const Expr wide = dataframe::expr_cmp_f64(CmpOp::Gt, c0(), sf(0.1));
+    CHECK(as_bools(run(wide, {&f32})) == Opt<bool>{true, true});
+    const Series big = ints({9007199254740993});
+    const Expr eq =
+        dataframe::expr_cmp_f64(CmpOp::Eq, c0(), sf(9007199254740992.0));
+    CHECK(as_bools(run(eq, {&big})) == Opt<bool>{true});
+    CHECK(dataframe::expr_fingerprint(wide) !=
+          dataframe::expr_fingerprint(
+              dataframe::expr_cmp(CmpOp::Gt, c0(), sf(0.1))));
+    std::int32_t ci = 0;
+    CmpOp op = CmpOp::Eq;
+    dataframe::Scalar rhs{};
+    CHECK_FALSE(dataframe::expr_as_col_cmp(wide, &ci, &op, &rhs));
+    // A plan that renumbers the columns keeps the Float64 compare.
+    const std::int32_t to_new[] = {-1, 0};
+    const Expr moved = dataframe::expr_remap_cols(
+        dataframe::expr_cmp_f64(CmpOp::Gt, c1(), sf(0.1)), to_new);
+    CHECK(as_bools(run(moved, {&f32})) == Opt<bool>{true, true});
+    CHECK(dataframe::expr_canonical(wide) !=
+          dataframe::expr_canonical(
+              dataframe::expr_cmp(CmpOp::Gt, c0(), sf(0.1))));
 }
 
 TEST_CASE("coalesce takes the first present operand in order") {

@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/types.h>
 
 namespace dftracer::utils::dataframe {
@@ -35,6 +36,30 @@ inline T scalar_as(const dftu_scalar& s) {
             return T{};
     }
     return static_cast<T>(s.value.d);
+}
+
+/// A number rounded to float32, as numpy meets a Python number with a float32
+/// column; any other scalar as it is.
+inline dftu_scalar scalar_as_float(dftu_scalar s) {
+    if (s.kind != DFTU_SCALAR_TAG_I64 && s.kind != DFTU_SCALAR_TAG_U64 &&
+        s.kind != DFTU_SCALAR_TAG_F64)
+        return s;
+    s.value.d = static_cast<double>(static_cast<float>(scalar_as<double>(s)));
+    s.kind = DFTU_SCALAR_TAG_F64;
+    return s;
+}
+
+/// The F64 scalar that a number `s` is beside a Float16 column: rounded to
+/// half, as numpy casts a Python number to the array's float16 type. A scalar
+/// that is not a number is returned as it is.
+inline dftu_scalar scalar_as_half(dftu_scalar s) {
+    if (s.kind != DFTU_SCALAR_TAG_I64 && s.kind != DFTU_SCALAR_TAG_U64 &&
+        s.kind != DFTU_SCALAR_TAG_F64)
+        return s;
+    s.value.d = static_cast<double>(
+        half_to_float(double_to_half(scalar_as<double>(s))));
+    s.kind = DFTU_SCALAR_TAG_F64;
+    return s;
 }
 
 /// A reducer that refuses its input returns an ERR scalar (see

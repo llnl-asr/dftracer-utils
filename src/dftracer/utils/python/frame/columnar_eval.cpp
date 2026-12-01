@@ -276,9 +276,13 @@ bool build_expr(PyObject* ast, dataframe::Expr* out) {
                     return false;
                 }
                 dataframe::Expr a = pop();
-                stack.push_back(dataframe::expr_cmp(
-                    static_cast<dataframe::CmpOp>(PyLong_AsLong(arg(1))), a,
-                    rhs));
+                const auto cmp =
+                    static_cast<dataframe::CmpOp>(PyLong_AsLong(arg(1)));
+                // A numpy float64 is a strong scalar, a Python float is weak.
+                stack.push_back(PyFloat_Check(arg(2)) &&
+                                        !PyFloat_CheckExact(arg(2))
+                                    ? dataframe::expr_cmp_f64(cmp, a, rhs)
+                                    : dataframe::expr_cmp(cmp, a, rhs));
                 break;
             }
             case AstCmpExpr:

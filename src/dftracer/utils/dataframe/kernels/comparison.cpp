@@ -280,6 +280,14 @@ dftu_series* dftu_series_compare(const dftu_series* v, dftu_cmp_op op,
                                  dftu_scalar rhs) {
     if (!v) return nullptr;
     DFTU_PER_CHUNK(v, dftu_series_compare, op, rhs);
+    // numpy rounds a number to the column's float16 before it compares.
+    DFTU_HALF_OPERAND(
+        v, wide,
+        dftu_series_compare(wide, op,
+                            dftracer::utils::dataframe::scalar_as_half(rhs)));
+    // And to a float32 column's type, as numpy and polars do.
+    if (v->type == dftracer::utils::dataframe::TypeId::Float32)
+        rhs = dftracer::utils::dataframe::scalar_as_float(rhs);
     using dftracer::utils::dataframe::CmpOp;
     if (rhs.kind == DFTU_SCALAR_TAG_STR) {
         const dftracer::utils::dstd::StringView r(
@@ -409,6 +417,8 @@ dftu_series* dftu_series_compare_series(const dftu_series* a,
     if (!a || !b || a->length != b->length) return nullptr;
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_compare_series(flat_a, b, op));
     DFTU_FLAT_OPERAND(b, flat_b, dftu_series_compare_series(a, flat_b, op));
+    DFTU_HALF_OPERAND(a, wide_a, dftu_series_compare_series(wide_a, b, op));
+    DFTU_HALF_OPERAND(b, wide_b, dftu_series_compare_series(a, wide_b, op));
     using dftracer::utils::dataframe::buffer_bytes;
     using dftracer::utils::dataframe::BufferView;
     using dftracer::utils::dataframe::Encoding;

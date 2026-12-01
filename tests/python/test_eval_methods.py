@@ -214,8 +214,8 @@ def test_an_unknown_keyword_is_named():
         d.eval("a.clip(lower=0, side=1)")
     with pytest.raises(DFTUtilsTranspileError, match="lower"):
         d.eval("a.clip(0, lower=1)")
-    with pytest.raises(DFTUtilsTranspileError, match="bound"):
-        d.eval("a.clip()")
+    # pandas returns the column as it is when no bound is given.
+    assert d.eval("a.clip()").to_list() == [1.0]
 
 
 def test_a_method_without_an_engine_form_is_named():

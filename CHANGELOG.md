@@ -326,6 +326,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix `diff` of an integer column, which gave an integer that could wrap or raise an overflow error, to give the float pandas gives, Float32 for Int8 and Int16 and Float64 for the other widths, in `Series`, `DataFrame`, `group_by`, lazy plans and windows.
   The difference is exact and rounds once, also when it is outside the Int64 range.
 - Fix `cumsum` and `cumprod` of a narrow integer `Series` or `DataFrame` column, which kept the narrow type and wrapped, to give Int64 or UInt64 as pandas does.
+- Fix `Series.fmax` and `Series.fmin` with a numpy float16 scalar or a 0-d numpy array, which raised `TypeError`, and with a numpy float32 scalar on a Float16 column, which failed, to give numpy's type and values.
+  Two missing values give NaN where one of them is a NaN, as numpy does, and null where both are null.
+- Fix `Series.where` and `Series.mask` with a numpy scalar other than `np.float64`, or a 0-d numpy array, which raised `TypeError`, to keep or widen the column as pandas does, such as Int64 for an Int8 column with `np.int64(300)`.
+  A whole float, such as `256.0` or `np.float16(256)`, counts as an int on an int column, as pandas does, where it gave Float64.
+- Fix `Series.mask` and `DataFrame.mask` at a null in `cond`, which kept the value, to take `other` as pandas does.
+- Make `Series.where` and `Series.mask` with a number on a Bool or text column raise `TypeError`, where they gave a Float64 column or wrong values.
+- Fix `is_nan`, `is_finite`, `is_infinite`, `isna`, `fill_nan`, `fill_null`, `drop_nans` and comparisons of a Float16 column, which gave False for a NaN, kept the NaN or failed, to give numpy's answer.
+- Fix a compare of a Float32 column with a number, such as `s > 2.2`, which compared in Float64, to round the number to Float32 first as numpy and polars do.
+- Fix a compare of a number column with a numpy float64, such as `s > np.float64(2.2)`, to compare in Float64 as numpy does, and add `expr_cmp_f64` for this compare in C++.
+- Fix an expression over a Float16 column, such as `col("h") * 2`, which gave Float32, to give Float16 as numpy and the `Series` operators do, rounding each step and a number to Float16.
+  `abs`, `floor`, `ceil`, `sign`, `sqrt`, `exp`, `log`, `clip`, a compare of two expressions and `when` now take a Float16 expression and give Float16 where numpy does, where they failed or gave Float64.
+- Fix `clip` of a float column, which turned -0.0 into 0.0 at some rows, to keep -0.0 as pandas and polars do.
+  A lower bound above the upper one now gives the polars result in an expression and swaps the bounds in `Series.clip`, as pandas does, where the result depended on the row position.
+  `Series.clip` now takes a Float16 column, where it failed.
+- Fix `Series.clip` of an integer column with a fractional bound or a bound past the column's type, which cut the bound to fit, to widen the column as pandas does, such as Float64 for `clip(1.5, 2.5)` and Int16 for an Int8 column with `clip(300)`.
+  An expression `clip` with such a bound past the type now raises, as polars does.
+  A NaN bound in `Series.clip` clips nothing on its side, and `DataFrame.eval("x.clip(2, 1)")` swaps the bounds, as pandas does.
+- Fix `when`/`then`/`otherwise` and `DataFrame.eval` `clip` with a number past an integer column's type, which wrapped the number (300 gave 44 on an Int8 column), to widen to the narrowest type that holds it, as polars does, and raise when no integer type holds both.
+  A UInt64 column now meets another unsigned column at UInt64 and raises beside a signed one, where both met at Int64 and wrapped values past 2**63.
+  `DataFrame.eval` `where` and `mask` without a replacement keep a UInt64 column's type.
+- Fix a cast to Float16, such as `astype("float16")`, which rounded twice through Float32, to round once as numpy does.
 - Fix a `group_by` `cumsum`, `cumprod` and `diff` of a Float32 column to keep Float32, and a `cumprod` of an unsigned column to give UInt64, as pandas does.
   A Float32 `cumsum` adds with a Kahan sum in float32 and a `cumprod` multiplies in float32, as pandas does, so a row after an overflow stays infinite.
 - Fix `pct_change` of a ratio that is not exact, such as 3 to 7, which was 1 to 6 units in the last place off the pandas value, and keep a Float32 column Float32, as pandas does, where it gave Float64.

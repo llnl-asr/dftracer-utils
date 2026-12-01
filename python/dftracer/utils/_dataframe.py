@@ -294,7 +294,11 @@ def _lower_line(
     int_inputs = {c: t.name.startswith(("INT", "UINT")) for c, t in dtypes.items()}
     kinds = {c: k for c, k in ((c, _value_kind(t)) for c, t in dtypes.items()) if k}
     wide = [c for c, t in dtypes.items() if t == DType.LARGE_STRING]
-    target, column_expr = transpile_expr(line, names, int_inputs, variables, kinds, shown, wide)
+    # A narrower unsigned column fits an Int64 null, as a signed one does.
+    unsigned = [c for c, t in dtypes.items() if t == DType.UINT64]
+    target, column_expr = transpile_expr(
+        line, names, int_inputs, variables, kinds, shown, wide, unsigned
+    )
     # `where` / `mask` without a replacement read an all-null column (the
     # expression language has no null literal).
     if NULL_COLUMN in Columnar(column_expr).columns:

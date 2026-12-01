@@ -3,7 +3,6 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/decimal_arith.h>
-#include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
@@ -334,14 +333,7 @@ dftu_series* scalar_op(const dftu_series* a, dftu_scalar s, BinOp op) {
                           : col == TypeId::Bool ? TypeId::Int64
                                                 : col;
     const TypeId work = compute_type(result);
-    if (result == TypeId::Float16) {
-        const double d = s.kind == DFTU_SCALAR_TAG_F64 ? s.value.d
-                         : s.kind == DFTU_SCALAR_TAG_U64
-                             ? static_cast<double>(s.value.u)
-                             : static_cast<double>(s.value.i);
-        s.kind = DFTU_SCALAR_TAG_F64;
-        s.value.d = static_cast<double>(half_to_float(double_to_half(d)));
-    }
+    if (result == TypeId::Float16) s = scalar_as_half(s);
     bool failed = false;
     dftu_series* casted = cast_or_null(a, work, failed);
     if (failed) return nullptr;

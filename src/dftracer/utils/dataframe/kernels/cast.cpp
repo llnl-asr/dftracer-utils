@@ -107,10 +107,11 @@ bool cast_from_decimal(TypeId src, const void* sv, std::int32_t width,
     return true;
 }
 
-// Encodes an already-computed Float32 buffer down to Float16 (round-to-
-// nearest-even); used when the cast TARGET is Float16.
-void encode_to_float16(const float* src, std::uint16_t* dst, std::size_t n) {
-    for (std::size_t i = 0; i < n; ++i) dst[i] = float_to_half(src[i]);
+// Encodes a Float64 buffer down to Float16 with one rounding, as numpy
+// does; used when the cast TARGET is Float16. Every source value that does
+// not overflow half is exact in Float64.
+void encode_to_float16(const double* src, std::uint16_t* dst, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) dst[i] = double_to_half(src[i]);
 }
 
 bool is_numeric(TypeId t) { return is_arithmetic_type(t); }
@@ -530,10 +531,10 @@ dftu_series* dftu_series_cast(const dftu_series* v, dftu_dtype target) {
             src, sv, static_cast<std::int32_t>(byte_width(src).value_or(0)),
             v->decimal_scale(), static_cast<std::int32_t>(dst), dv, n);
     } else if (dst == TypeId::Float16) {
-        auto tmp = dftracer::utils::dstd::Vector<float>(n);
+        auto tmp = dftracer::utils::dstd::Vector<double>(n);
         DFTRACER_UTILS_NUMERIC_DISPATCH(
             src, dftracer::utils::dataframe::cast_from, sv,
-            static_cast<std::int32_t>(TypeId::Float32), tmp.data(), n)
+            static_cast<std::int32_t>(TypeId::Float64), tmp.data(), n)
         dftracer::utils::dataframe::encode_to_float16(
             tmp.data(), static_cast<std::uint16_t*>(dv), n);
     } else if (!dftracer::utils::dataframe::cast_simd(

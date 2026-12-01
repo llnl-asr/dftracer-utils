@@ -119,6 +119,7 @@ struct ExprNode {
     // compiled program can read it.
     dstd::String text;
     dstd::String text2;  // str_replace `to`
+    bool wide = false;   // cmp: compare a number column in Float64
     dftracer::utils::dstd::SharedPtr<const duql::CompiledPattern>
         pattern;         // text: identity
     dftracer::utils::dstd::SharedPtr<const duql::Substitution>
@@ -171,6 +172,7 @@ void fingerprint_node(detail::Fingerprint& fp, const ExprNode* n) {
     fp.scalar(n->scalar2);
     fp.str(n->text);
     fp.str(n->text2);
+    fp.pod(n->wide);
     const dftu_series* vals = n->values.handle();
     fp.pod(vals && vals->data.block() ? vals->data.data() : nullptr);
     fp.pod(vals ? n->values.length() : std::int64_t{0});
@@ -190,7 +192,9 @@ std::uint64_t expr_fingerprint(const Expr& e) {
 
 bool expr_as_col_cmp(const Expr& e, std::int32_t* col, CmpOp* op, Scalar* rhs) {
     const auto& n = e.node();
-    if (!n || n->kind != ExprKind::Cmp || !n->a || n->a->kind != ExprKind::Col)
+    // A Float64 compare is not the compare a source pushes down.
+    if (!n || n->kind != ExprKind::Cmp || n->wide || !n->a ||
+        n->a->kind != ExprKind::Col)
         return false;
     *col = n->a->i;
     *op = static_cast<CmpOp>(n->i);
@@ -266,6 +270,7 @@ dftracer::utils::dstd::SharedPtr<ExprNode> clone(const ExprNode& n) {
     c->scalar2 = n.scalar2;
     c->text = n.text;
     c->text2 = n.text2;
+    c->wide = n.wide;
     c->pattern = n.pattern;
     c->subst = n.subst;
     if (n.scalar.kind == DFTU_SCALAR_TAG_STR) {
@@ -376,6 +381,8 @@ void canonical_node(dstd::String& out, const ExprNode* n) {
     out += ',';
     canonical_text(out, n->text2);
     out += ',';
+    // Only a wide compare adds a mark, so persisted keys of others stay.
+    if (n->wide) out += "w,";
     if (n->values.valid()) {
         out += dstd::to_string(static_cast<int>(n->values.type()));
         for (std::int64_t r = 0; r < n->values.length(); ++r) {
@@ -463,6 +470,11 @@ Expr expr_cmp(CmpOp cmp, const Expr& a, Scalar rhs) {
     // A STR rhs only borrows its text, and the caller's buffer may die before
     // the Expr is evaluated. Take a copy the node owns and repoint at it.
     own_str_scalar(e, rhs);
+    return e;
+}
+Expr expr_cmp_f64(CmpOp cmp, const Expr& a, Scalar rhs) {
+    Expr e = expr_cmp(cmp, a, rhs);
+    const_cast<ExprNode*>(e.node().get())->wide = true;
     return e;
 }
 Expr expr_logical(LogicalOp op, const Expr& a, const Expr& b) {
@@ -1039,6 +1051,82 @@ bool is_num_type(TypeId t) {
     return is_int_type(t) || t == TypeId::Float32 || t == TypeId::Float64;
 }
 
+// Whether a number literal fits an integer column type, as polars asks of a
+// clip bound; an infinite bound (a missing one) and any other column pass.
+bool int_fits(dftu_scalar s, TypeId t) {
+    const auto in = [&](std::int64_t lo, std::uint64_t hi) {
+        if (s.kind == DFTU_SCALAR_TAG_F64) {
+            // The bound truncates, as polars casts it; hi + 1 keeps 2**63 out
+            // of Int64, where double(hi) is 2**63.
+            const double d = std::trunc(s.value.d);
+            return std::isinf(s.value.d) || (d >= static_cast<double>(lo) &&
+                                             d < static_cast<double>(hi) + 1.0);
+        }
+        if (s.kind == DFTU_SCALAR_TAG_U64) return s.value.u <= hi;
+        return s.value.i >= lo &&
+               (s.value.i < 0 || static_cast<std::uint64_t>(s.value.i) <= hi);
+    };
+    if (s.kind != DFTU_SCALAR_TAG_I64 && s.kind != DFTU_SCALAR_TAG_U64 &&
+        s.kind != DFTU_SCALAR_TAG_F64)
+        return true;
+    switch (t) {
+        case TypeId::Int8:
+            return in(INT8_MIN, INT8_MAX);
+        case TypeId::Int16:
+            return in(INT16_MIN, INT16_MAX);
+        case TypeId::Int32:
+            return in(INT32_MIN, INT32_MAX);
+        case TypeId::Int64:
+            return in(INT64_MIN, INT64_MAX);
+        case TypeId::Uint8:
+            return in(0, UINT8_MAX);
+        case TypeId::Uint16:
+            return in(0, UINT16_MAX);
+        case TypeId::Uint32:
+            return in(0, UINT32_MAX);
+        case TypeId::Uint64:
+            return in(0, UINT64_MAX);
+        default:
+            return true;
+    }
+}
+
+// The narrowest integer type that holds every value of integer type `t` and
+// the integer literal `s`, Unknown when none does.
+TypeId holding_int(TypeId t, dftu_scalar s) {
+    const auto width = [](TypeId x) {
+        switch (x) {
+            case TypeId::Int8:
+            case TypeId::Uint8:
+                return 1;
+            case TypeId::Int16:
+            case TypeId::Uint16:
+                return 2;
+            case TypeId::Int32:
+            case TypeId::Uint32:
+                return 4;
+            default:
+                return 8;
+        }
+    };
+    const bool t_signed = t == TypeId::Int8 || t == TypeId::Int16 ||
+                          t == TypeId::Int32 || t == TypeId::Int64;
+    const bool negative = s.kind == DFTU_SCALAR_TAG_I64 && s.value.i < 0;
+    const TypeId sign[] = {TypeId::Int8, TypeId::Int16, TypeId::Int32,
+                           TypeId::Int64};
+    const TypeId usign[] = {TypeId::Uint8, TypeId::Uint16, TypeId::Uint32,
+                            TypeId::Uint64};
+    // An unsigned column with an unsigned literal stays unsigned; otherwise a
+    // signed type, wider than an unsigned column.
+    const bool keep_unsigned = !t_signed && !negative;
+    for (TypeId x : keep_unsigned ? usign : sign) {
+        const bool holds_t = t_signed || keep_unsigned ? width(x) >= width(t)
+                                                       : width(x) > width(t);
+        if (holds_t && int_fits(s, x)) return x;
+    }
+    return TypeId::Unknown;
+}
+
 bool is_text_type(TypeId t) {
     return t == TypeId::String || t == TypeId::LargeString;
 }
@@ -1130,7 +1218,8 @@ class Compiler {
             case ExprKind::Unary: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_col(a0, "unary");
+                const bool half = is_half(a0);
+                Val a = widen_half(as_col(a0, "unary"));
                 // is_nan/is_finite/is_infinite yield a Bool mask; log/sqrt/exp
                 // widen to Float64; the rest keep the input type (integer
                 // floor/ceil/round/trunc are identities).
@@ -1153,16 +1242,32 @@ class Compiler {
                         t = a.type;
                         break;
                 }
-                return {false,
+                Val out{false,
                         emit(OpUnary, a.slot, -1, n->i, {}),
                         t,
                         {},
                         scalar(t)};
+                // numpy's half loops compute log, sqrt and exp in float32.
+                if (half && t == TypeId::Float64)
+                    out = cast(out, TypeId::Float32);
+                return half ? narrow_half(out) : out;
             }
             case ExprKind::Clip: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
+                if (is_half(a0)) {
+                    Val a = widen_half(as_col(a0, "clip"));
+                    return narrow_half(col_val(
+                        emit(OpClip, a.slot, -1, 0, scalar_as_half(n->scalar),
+                             scalar_as_half(n->scalar2)),
+                        a.type));
+                }
                 Val a = as_col(a0, "clip");
+                if (!int_fits(n->scalar, a.type) ||
+                    !int_fits(n->scalar2, a.type))
+                    return fail(
+                        dstd::fmt<"expr: a clip bound is out of range "
+                                  "for a {} column">(type_name(a.type)));
                 return {false,
                         emit(OpClip, a.slot, -1, 0, n->scalar, n->scalar2),
                         a.type,
@@ -1191,6 +1296,10 @@ class Compiler {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
                 Val a = as_col(a0, "compare");
+                if (n->wide &&
+                    (is_int_type(a.type) || a.type == TypeId::Float16 ||
+                     a.type == TypeId::Float32))
+                    a = cast(a, TypeId::Float64);
                 return {false,
                         emit(OpCmp, a.slot, -1, n->i, n->scalar),
                         TypeId::Bool,
@@ -1613,6 +1722,7 @@ class Compiler {
     // An operand of a comparison-like node: numeric ones as num() makes
     // them, the rest as they are.
     Val operand(Val v, dstd::StringView who) {
+        v = widen_half(v);
         if (v.is_scalar || is_num_type(v.type)) return num(v, who);
         return v;
     }
@@ -1980,13 +2090,37 @@ class Compiler {
         Val b = compile(n->b.get());
         if (is_unknown(a) || is_unknown(b)) return unknown_val();
         if (a.is_scalar && b.is_scalar) return fold(op, a.scalar, b.scalar);
-        // A Float16 column computes in Float32 here (exact), so the root type
-        // is the type the kernel gives.
-        if (!a.is_scalar && a.type == TypeId::Float16)
-            a = cast(a, TypeId::Float32);
-        if (!b.is_scalar && b.type == TypeId::Float16)
-            b = cast(b, TypeId::Float32);
+        const bool keep_half = keeps_half(a, b);
+        if (keep_half && a.is_scalar) a.scalar = scalar_as_half(a.scalar);
+        if (keep_half && b.is_scalar) b.scalar = scalar_as_half(b.scalar);
+        a = widen_half(a);
+        b = widen_half(b);
+        Val out = compile_binary_wide(op, a, b);
+        return keep_half ? narrow_half(out) : out;
+    }
 
+    // A Float16 column computes as its exact Float32 copy, since the kernels
+    // have no Float16 lanes. numpy gives float16 back beside another float16,
+    // a number, a bool or an 8-bit integer, rounding each step, so there the
+    // Float32 result is cast back to Float16.
+    static bool is_half(const Val& v) {
+        return !v.is_scalar && v.type == TypeId::Float16;
+    }
+    static bool keeps_half(const Val& a, const Val& b) {
+        const auto peer = [](const Val& v) {
+            return v.is_scalar || v.type == TypeId::Float16 ||
+                   v.type == TypeId::Bool || v.type == TypeId::Int8 ||
+                   v.type == TypeId::Uint8;
+        };
+        return (is_half(a) && peer(b)) || (is_half(b) && peer(a));
+    }
+    Val widen_half(Val v) { return is_half(v) ? cast(v, TypeId::Float32) : v; }
+    Val narrow_half(Val v) {
+        if (is_unknown(v) || v.is_scalar || v.type != TypeId::Float32) return v;
+        return cast(v, TypeId::Float16);
+    }
+
+    Val compile_binary_wide(int op, Val a, Val b) {
         const auto text = [](const Val& v) {
             return !v.is_scalar &&
                    (v.type == TypeId::String || v.type == TypeId::LargeString);
@@ -2122,6 +2256,18 @@ class Compiler {
             return fail(
                 dstd::fmt<"expr: select needs a Bool condition, got {}">(
                     type_name(c.type)));
+        if (keeps_half(a, b)) {
+            // Both arms meet in Float32, where every peer is exact.
+            for (Val* v : {&a, &b})
+                *v = v->is_scalar
+                         ? broadcast(to_f64_scalar(scalar_as_half(v->scalar)),
+                                     TypeId::Float32)
+                     : v->type != TypeId::Float32 ? cast(*v, TypeId::Float32)
+                                                  : *v;
+            return narrow_half(select_val(c, a, b));
+        }
+        a = widen_half(a);
+        b = widen_half(b);
         if (a.is_scalar && b.is_scalar) {
             const bool f = a.scalar.kind == DFTU_SCALAR_TAG_F64 ||
                            b.scalar.kind == DFTU_SCALAR_TAG_F64;
@@ -2166,16 +2312,40 @@ class Compiler {
                     return fail(
                         "expr: select needs two temporal or decimal arms of "
                         "one type, unit, timezone and scale");
-                const TypeId t = a.is_scalar        ? b.type
-                                 : b.is_scalar      ? a.type
-                                 : a.type == b.type ? a.type
-                                                    : TypeId::Int64;
+                TypeId t = a.is_scalar        ? b.type
+                           : b.is_scalar      ? a.type
+                           : a.type == b.type ? a.type
+                                              : TypeId::Int64;
+                // A UInt64 column meets another unsigned one at UInt64; no
+                // integer type holds it beside a signed one.
+                if (!a.is_scalar && !b.is_scalar && a.type != b.type &&
+                    (a.type == TypeId::Uint64 || b.type == TypeId::Uint64)) {
+                    const TypeId other =
+                        a.type == TypeId::Uint64 ? b.type : a.type;
+                    t = other == TypeId::Uint8 || other == TypeId::Uint16 ||
+                                other == TypeId::Uint32 || other == TypeId::Bool
+                            ? TypeId::Uint64
+                            : TypeId::Unknown;
+                }
+                // A number past an integer column's type would wrap, so both
+                // arms meet in the narrowest type that holds it, as polars.
+                for (const Val* v : {&a, &b})
+                    if (v->is_scalar && !int_fits(v->scalar, t))
+                        t = holding_int(t, v->scalar);
+                if (t == TypeId::Unknown)
+                    return fail(
+                        "expr: select has no integer type that holds both "
+                        "arms");
                 if (!a.is_scalar && a.type != t) a = cast(a, t);
                 if (!b.is_scalar && b.type != t) b = cast(b, t);
                 if (a.is_scalar) a = broadcast(a.scalar, t);
                 if (b.is_scalar) b = broadcast(b.scalar, t);
             }
         }
+        return select_val(c, a, b);
+    }
+
+    Val select_val(const Val& c, const Val& a, const Val& b) {
         SlotOp op;
         op.opcode = OpSelect;
         op.a = a.slot;

@@ -284,12 +284,10 @@ def test_dataframe_from_arrow_unsupported_column_raises_not_silent():
 
 
 def test_series_scalar_compare_on_unsupported_domain_raises():
-    # Float16/Decimal128/256 have no numeric-dispatchable scalar compare path
-    # yet (dataframe/kernels/comparison.cpp gates on is_numeric_dispatchable);
-    # calling compare()/eq() must raise, not return a broken Series.
+    # A Decimal has no scalar compare path, so it raises and returns no broken
+    # Series. A Float16 column compares as numpy does.
     s = Series.from_arrow(pa.array(np.array([1.0, 2.0], dtype=np.float16)))
-    with pytest.raises(Exception):
-        s.eq(1.0)
+    assert s.eq(1.0).to_list() == [True, False]
 
     dec = Series.from_arrow(pa.array([Decimal("1.23")], type=pa.decimal128(10, 2)))
     with pytest.raises(Exception):

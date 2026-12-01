@@ -180,7 +180,8 @@ DIFF_TAKES = _TEMPORALS
 
 
 _SIGNED_BY_BITS = {bits: t for t, bits in _SIGNED_BITS.items()}
-_PROMOTABLE = _INTEGERS | _FLOATS | {DType.BOOL}
+_PROMOTABLE = _INTEGERS | _FLOATS | {DType.BOOL, DType.FLOAT16}
+_FLOAT_BITS = {DType.FLOAT16: 16, DType.FLOAT32: 32, DType.FLOAT64: 64}
 
 
 def numpy_result_type(x: DType, y: DType) -> Optional[DType]:
@@ -190,12 +191,16 @@ def numpy_result_type(x: DType, y: DType) -> Optional[DType]:
         return None
     if x == DType.BOOL or y == DType.BOOL:
         return y if x == DType.BOOL else x
-    if x in _FLOATS or y in _FLOATS:
-        if x in _FLOATS and y in _FLOATS:
-            return DType.FLOAT64
-        f, k = (x, y) if x in _FLOATS else (y, x)
+    if x in _FLOAT_BITS or y in _FLOAT_BITS:
+        if x in _FLOAT_BITS and y in _FLOAT_BITS:
+            return x if _FLOAT_BITS[x] >= _FLOAT_BITS[y] else y
+        f, k = (x, y) if x in _FLOAT_BITS else (y, x)
+        # An integer of n bits needs a float of more than n bits.
         bits = _SIGNED_BITS.get(k, _UNSIGNED_BITS.get(k, 64))
-        return DType.FLOAT32 if f == DType.FLOAT32 and bits <= 16 else DType.FLOAT64
+        for t in (DType.FLOAT16, DType.FLOAT32):
+            if _FLOAT_BITS[f] <= _FLOAT_BITS[t] and bits < _FLOAT_BITS[t]:
+                return t
+        return DType.FLOAT64
     if x in _SIGNED_BITS and y in _SIGNED_BITS:
         return x if _SIGNED_BITS[x] >= _SIGNED_BITS[y] else y
     if x in _UNSIGNED_BITS and y in _UNSIGNED_BITS:

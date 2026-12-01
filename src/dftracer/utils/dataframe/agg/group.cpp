@@ -1869,9 +1869,27 @@ bool quantile_key(const Series& c) {
     }
 }
 
+// A key the by-id route takes: what quantile_key takes, or an integer
+// SELECTION over a FLAT column, read through its indices.
+bool by_ids_key(const Series& c) {
+    if (c.encoding() != Encoding::Selection) return quantile_key(c);
+    switch (c.type()) {
+        case TypeId::Int8:
+        case TypeId::Int16:
+        case TypeId::Int32:
+        case TypeId::Int64:
+        case TypeId::Uint8:
+        case TypeId::Uint16:
+        case TypeId::Uint32:
+        case TypeId::Uint64:
+            return flat_rows(*c.handle()).base != nullptr;
+        default:
+            return false;
+    }
+}
+
 bool quantile_value(const Series& c) {
-    if (c.encoding() != Encoding::Flat || !c.handle()->data.block())
-        return false;
+    if (!flat_rows(*c.handle()).base) return false;
     switch (c.type()) {
         case TypeId::Int8:
         case TypeId::Int16:
@@ -1895,14 +1913,28 @@ bool bit_set(const std::uint8_t* m, std::int64_t r) {
 
 template <class T>
 void scatter_values(const void* data, const std::uint8_t* validity,
-                    const std::uint8_t* also, const std::int32_t* gid,
-                    std::int64_t b, std::int64_t e, std::int64_t* pos,
-                    double* out) {
+                    const std::int64_t* idx, const std::uint8_t* also,
+                    const std::int32_t* gid, std::int64_t b, std::int64_t e,
+                    std::int64_t* pos, double* out) {
     const T* v = static_cast<const T*>(data);
+    if (idx) {
+        for (std::int64_t r = b; r < e; ++r) {
+            const std::int64_t j = idx[r];
+            if (j < 0 || !bit_set(validity, j) || !bit_set(also, r)) continue;
+            out[pos[gid[r]]++] = static_cast<double>(v[j]);
+        }
+        return;
+    }
     for (std::int64_t r = b; r < e; ++r) {
         if (!bit_set(validity, r) || !bit_set(also, r)) continue;
         out[pos[gid[r]]++] = static_cast<double>(v[r]);
     }
+}
+
+// Whether row `r` of `rows` holds a value.
+bool row_present(const FlatRows& rows, const std::uint8_t* m, std::int64_t r) {
+    const std::int64_t j = rows.idx ? rows.idx[r] : r;
+    return j >= 0 && bit_set(m, j);
 }
 
 // The present cells of rows `b` .. `e` of `c` (where `also`, a validity
@@ -1910,37 +1942,135 @@ void scatter_values(const void* data, const std::uint8_t* validity,
 void scatter_column(const Series& c, const std::uint8_t* also,
                     const std::int32_t* gid, std::int64_t b, std::int64_t e,
                     std::int64_t* pos, double* out) {
-    const dftu_series& h = *c.handle();
+    const FlatRows rows = flat_rows(*c.handle());
+    const dftu_series& h = *rows.base;
     const void* d = h.data.data();
+    const std::int64_t* x = rows.idx;
     const std::uint8_t* m = h.validity.block() ? h.validity.data() : nullptr;
     switch (c.type()) {
         case TypeId::Int8:
-            return scatter_values<std::int8_t>(d, m, also, gid, b, e, pos, out);
+            return scatter_values<std::int8_t>(d, m, x, also, gid, b, e, pos,
+                                               out);
         case TypeId::Int16:
-            return scatter_values<std::int16_t>(d, m, also, gid, b, e, pos,
+            return scatter_values<std::int16_t>(d, m, x, also, gid, b, e, pos,
                                                 out);
         case TypeId::Int32:
-            return scatter_values<std::int32_t>(d, m, also, gid, b, e, pos,
+            return scatter_values<std::int32_t>(d, m, x, also, gid, b, e, pos,
                                                 out);
         case TypeId::Int64:
-            return scatter_values<std::int64_t>(d, m, also, gid, b, e, pos,
+            return scatter_values<std::int64_t>(d, m, x, also, gid, b, e, pos,
                                                 out);
         case TypeId::Uint8:
-            return scatter_values<std::uint8_t>(d, m, also, gid, b, e, pos,
+            return scatter_values<std::uint8_t>(d, m, x, also, gid, b, e, pos,
                                                 out);
         case TypeId::Uint16:
-            return scatter_values<std::uint16_t>(d, m, also, gid, b, e, pos,
+            return scatter_values<std::uint16_t>(d, m, x, also, gid, b, e, pos,
                                                  out);
         case TypeId::Uint32:
-            return scatter_values<std::uint32_t>(d, m, also, gid, b, e, pos,
+            return scatter_values<std::uint32_t>(d, m, x, also, gid, b, e, pos,
                                                  out);
         case TypeId::Uint64:
-            return scatter_values<std::uint64_t>(d, m, also, gid, b, e, pos,
+            return scatter_values<std::uint64_t>(d, m, x, also, gid, b, e, pos,
                                                  out);
         case TypeId::Float32:
-            return scatter_values<float>(d, m, also, gid, b, e, pos, out);
+            return scatter_values<float>(d, m, x, also, gid, b, e, pos, out);
         default:
-            return scatter_values<double>(d, m, also, gid, b, e, pos, out);
+            return scatter_values<double>(d, m, x, also, gid, b, e, pos, out);
+    }
+}
+
+// Exact sums and present counts of an integer column by group id, when no
+// partial sum of a group can pass 2^53. pandas' Kahan fold in row order then
+// never rounds, so its sum is this exact one and the rows add in any order.
+template <class T>
+bool exact_int_sums(const FlatRows& rows, const std::int32_t* gid,
+                    std::int64_t n, std::size_t G,
+                    dstd::Vector<std::int64_t>& sum,
+                    dstd::Vector<std::int64_t>& cnt) {
+    const T* v = reinterpret_cast<const T*>(rows.base->data.data());
+    const std::uint8_t* m =
+        rows.base->validity.block() ? rows.base->validity.data() : nullptr;
+    const std::int64_t* idx = rows.idx;
+    // A table of G sums a part, at most 64 parts and n / 8 entries past
+    // the first: the count does not depend on the threads.
+    constexpr std::int64_t MAX_PARTS = 64;
+    const auto g = static_cast<std::int64_t>(G);
+    const std::int64_t parts = std::max<std::int64_t>(
+        1, std::min<std::int64_t>(MAX_PARTS,
+                                  n / std::max<std::int64_t>(1, 8 * g)));
+    const std::int64_t step = (n + parts - 1) / parts;
+    auto magnitude = [](T x) {
+        if constexpr (std::is_signed_v<T>)
+            if (x < 0) return std::uint64_t{0} - static_cast<std::uint64_t>(x);
+        return static_cast<std::uint64_t>(x);
+    };
+    dstd::Vector<std::uint64_t> big(static_cast<std::size_t>(parts), 0);
+    parallel_for(parts, 1, [&](std::int64_t c0, std::int64_t c1) {
+        for (std::int64_t c = c0; c < c1; ++c) {
+            std::uint64_t b = 0;
+            const std::int64_t e = std::min(n, (c + 1) * step);
+            for (std::int64_t r = c * step; r < e; ++r) {
+                const std::int64_t j = idx ? idx[r] : r;
+                if (j < 0 || !bit_set(m, j)) continue;
+                b = std::max(b, magnitude(v[j]));
+            }
+            big[static_cast<std::size_t>(c)] = b;
+        }
+    });
+    const std::uint64_t most = *std::max_element(big.begin(), big.end());
+    if (most != 0 &&
+        static_cast<std::uint64_t>(n) > (std::uint64_t{1} << 53) / most)
+        return false;
+    sum.assign(static_cast<std::size_t>(parts) * G, 0);
+    cnt.assign(static_cast<std::size_t>(parts) * G, 0);
+    parallel_for(parts, 1, [&](std::int64_t c0, std::int64_t c1) {
+        for (std::int64_t c = c0; c < c1; ++c) {
+            std::int64_t* s = sum.data() + static_cast<std::size_t>(c) * G;
+            std::int64_t* k = cnt.data() + static_cast<std::size_t>(c) * G;
+            const std::int64_t e = std::min(n, (c + 1) * step);
+            for (std::int64_t r = c * step; r < e; ++r) {
+                const std::int64_t j = idx ? idx[r] : r;
+                if (j < 0 || !bit_set(m, j)) continue;
+                s[gid[r]] += static_cast<std::int64_t>(v[j]);
+                ++k[gid[r]];
+            }
+        }
+    });
+    for (std::int64_t c = 1; c < parts; ++c)
+        for (std::size_t i = 0; i < G; ++i) {
+            sum[i] += sum[static_cast<std::size_t>(c) * G + i];
+            cnt[i] += cnt[static_cast<std::size_t>(c) * G + i];
+        }
+    sum.resize(G);
+    cnt.resize(G);
+    return true;
+}
+
+bool exact_int_column_sums(const Series& c, const std::int32_t* gid,
+                           std::int64_t n, std::size_t G,
+                           dstd::Vector<std::int64_t>& sum,
+                           dstd::Vector<std::int64_t>& cnt) {
+    const FlatRows rows = flat_rows(*c.handle());
+    if (!rows.base) return false;
+    switch (c.type()) {
+        case TypeId::Int8:
+            return exact_int_sums<std::int8_t>(rows, gid, n, G, sum, cnt);
+        case TypeId::Int16:
+            return exact_int_sums<std::int16_t>(rows, gid, n, G, sum, cnt);
+        case TypeId::Int32:
+            return exact_int_sums<std::int32_t>(rows, gid, n, G, sum, cnt);
+        case TypeId::Int64:
+            return exact_int_sums<std::int64_t>(rows, gid, n, G, sum, cnt);
+        case TypeId::Uint8:
+            return exact_int_sums<std::uint8_t>(rows, gid, n, G, sum, cnt);
+        case TypeId::Uint16:
+            return exact_int_sums<std::uint16_t>(rows, gid, n, G, sum, cnt);
+        case TypeId::Uint32:
+            return exact_int_sums<std::uint32_t>(rows, gid, n, G, sum, cnt);
+        case TypeId::Uint64:
+            return exact_int_sums<std::uint64_t>(rows, gid, n, G, sum, cnt);
+        default:
+            return false;
     }
 }
 
@@ -2032,11 +2162,43 @@ bool co_op(AggOp op) {
 
 bool by_ids_op(AggOp op) { return op == AggOp::Quantile || co_op(op); }
 
+// A Float64 sum or mean, or an integer mean, which pandas folds in row order
+// with Kahan compensation (row_order_sums): the grouped buffer holds each
+// group's values in row order, so the groups fold in parallel to the same bits.
+bool by_ids_sum(const AggSpec& sp, dstd::Span<const Series* const> values) {
+    if ((sp.op != AggOp::Sum && sp.op != AggOp::Mean) || sp.value_col < 0 ||
+        static_cast<std::size_t>(sp.value_col) >= values.size() ||
+        values[static_cast<std::size_t>(sp.value_col)] == nullptr)
+        return false;
+    switch (values[static_cast<std::size_t>(sp.value_col)]->type()) {
+        case TypeId::Float64:
+            return true;
+        // pandas takes the mean of integers as a float sum in row order too;
+        // an integer sum stays exact on the drivers.
+        case TypeId::Int8:
+        case TypeId::Int16:
+        case TypeId::Int32:
+        case TypeId::Int64:
+        case TypeId::Uint8:
+        case TypeId::Uint16:
+        case TypeId::Uint32:
+        case TypeId::Uint64:
+            return sp.op == AggOp::Mean;
+        default:
+            return false;
+    }
+}
+
+bool by_ids_takes(const AggSpec& sp, dstd::Span<const Series* const> values) {
+    return by_ids_op(sp.op) || by_ids_sum(sp, values);
+}
+
 // The present cells of value columns grouped by row id: `buf` holds group
 // g's cells at start[g] .. start[g + 1], in row order.
 struct Grouped {
     dstd::Vector<std::int64_t> start;
-    dstd::Vector<double> x, y;
+    // The parallel scatter writes every cell first: no zero fill.
+    Scratch<double> x, y;
 };
 
 // Exact quantiles and co-moments by group, which the row-by-row driver keeps
@@ -2060,12 +2222,13 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
     if (n < BY_IDS_ROWS || n > std::numeric_limits<std::int32_t>::max() ||
         !parallel_backend_installed())
         return Maybe(dstd::nullopt);
-    if (std::none_of(specs.begin(), specs.end(),
-                     [](const AggSpec& sp) { return by_ids_op(sp.op); }))
+    if (std::none_of(specs.begin(), specs.end(), [&](const AggSpec& sp) {
+            return by_ids_takes(sp, values);
+        }))
         return Maybe(dstd::nullopt);
     if (key_names.size() != keys.size()) return Maybe(dstd::nullopt);
     for (const Series* k : keys)
-        if (!quantile_key(*k) || k->length() != n) return Maybe(dstd::nullopt);
+        if (!by_ids_key(*k) || k->length() != n) return Maybe(dstd::nullopt);
     auto numeric = [&](std::int32_t c) {
         return c >= 0 && static_cast<std::size_t>(c) < values.size() &&
                quantile_value(*values[static_cast<std::size_t>(c)]) &&
@@ -2073,12 +2236,19 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
     };
     bool only_own = true;
     for (const AggSpec& sp : specs) {
-        if (!by_ids_op(sp.op)) {
+        if (!by_ids_takes(sp, values)) {
             only_own = false;
             continue;
         }
         if (!numeric(sp.value_col)) return Maybe(dstd::nullopt);
         if (co_op(sp.op) && !numeric(sp.by_col)) return Maybe(dstd::nullopt);
+        // The co-moments read their columns row by row, not through indices.
+        if (co_op(sp.op) &&
+            (values[static_cast<std::size_t>(sp.value_col)]->encoding() !=
+                 Encoding::Flat ||
+             values[static_cast<std::size_t>(sp.by_col)]->encoding() !=
+                 Encoding::Flat))
+            return Maybe(dstd::nullopt);
         // A bad level, interpolation or form is the drivers' error to give.
         if (sp.op == AggOp::Quantile &&
             (!(sp.param >= 0.0 && sp.param <= 1.0) ||
@@ -2088,7 +2258,24 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
               sp.form != QuantileForm::Numpy)))
             return Maybe(dstd::nullopt);
     }
+    // A row-order sum or mean here (by_ids_sum) takes the specs left to the
+    // drivers out of its fold, which would move them to another route than a
+    // serial run takes, so it comes here only with no such spec.
+    if (!only_own &&
+        std::any_of(specs.begin(), specs.end(),
+                    [&](const AggSpec& sp) { return by_ids_sum(sp, values); }))
+        return Maybe(dstd::nullopt);
+    // The drivers would gather a selection for the other specs and this
+    // route would read it again: mixed specs take the gathered inputs.
+    auto selection = [](const Series* c) {
+        return c && c->encoding() == Encoding::Selection;
+    };
+    if (!only_own && (std::any_of(keys.begin(), keys.end(), selection) ||
+                      std::any_of(values.begin(), values.end(), selection)))
+        return Maybe(dstd::nullopt);
     // The output columns are found by name, so every name must be distinct.
+    for (const dstd::String& k : key_names)
+        if (k == BY_IDS_FIRST_ROW) return Maybe(dstd::nullopt);
     for (std::size_t s = 0; s < specs.size(); ++s) {
         if (specs[s].out == BY_IDS_FIRST_ROW) return Maybe(dstd::nullopt);
         for (const dstd::String& k : key_names)
@@ -2103,7 +2290,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
     {
         dstd::Vector<const dftu_series*> handles;
         for (const Series* k : keys) handles.push_back(k->handle());
-        if (!key_group_ids(handles, n, gid, groups, &dense_first))
+        if (!key_group_ids(handles, n, gid, groups, &dense_first, true))
             return Maybe(dstd::nullopt);
     }
     const auto G = groups;
@@ -2129,7 +2316,9 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
                                        : std::move(dense_first);
         for (std::size_t k = 0; k < keys.size(); ++k) {
             out.names.push_back(dstd::SharedString{key_names[k]});
-            out.columns.push_back(group_key_column(keys[k]->take(og.first)));
+            Series key = keys[k]->take(og.first);
+            if (key.encoding() == Encoding::Selection) key = key.materialize();
+            out.columns.push_back(group_key_column(std::move(key)));
         }
         for (const AggSpec& sp : specs) {
             out.names.push_back(dstd::SharedString{sp.out});
@@ -2143,7 +2332,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
         const auto rn = static_cast<std::int32_t>(values.size());
         dstd::Vector<AggSpec> rest(specs.begin(), specs.end());
         for (AggSpec& sp : rest)
-            if (by_ids_op(sp.op)) {
+            if (by_ids_takes(sp, values)) {
                 sp.op = AggOp::Min;
                 sp.value_col = rn;
                 sp.by_col = -1;
@@ -2182,16 +2371,18 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
             if (out.names[c] == name) return static_cast<std::int64_t>(c);
         return -1;
     };
-    auto validity_of = [](const Series& c) -> const std::uint8_t* {
-        const dftu_series& h = *c.handle();
+    auto validity_of = [](const dftu_series& h) -> const std::uint8_t* {
         return h.validity.block() ? h.validity.data() : nullptr;
     };
 
     // The present cells of `vc` (and of `bc`, when given, as pairs on the
     // rows where both are present), grouped by id in row order.
     auto group_cells = [&](const Series& vc, const Series* bc) {
-        const std::uint8_t* mv = validity_of(vc);
-        const std::uint8_t* mb = bc ? validity_of(*bc) : nullptr;
+        const FlatRows rv = flat_rows(*vc.handle());
+        const std::uint8_t* mv = validity_of(*rv.base);
+        // A pair's columns are FLAT (co ops refuse a SELECTION), so `mv`
+        // and `mb` are read by row.
+        const std::uint8_t* mb = bc ? validity_of(*bc->handle()) : nullptr;
         // pos[c * G + g]: where chunk c writes its next cell of group g.
         dstd::Vector<std::int64_t> pos(static_cast<std::size_t>(chunks) * G, 0);
         parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
@@ -2200,7 +2391,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
                     pos.data() + static_cast<std::size_t>(c) * G;
                 const std::int64_t e = std::min(n, (c + 1) * step);
                 for (std::int64_t r = c * step; r < e; ++r)
-                    if (bit_set(mv, r) && bit_set(mb, r))
+                    if (row_present(rv, mv, r) && bit_set(mb, r))
                         ++cnt[gid[static_cast<std::size_t>(r)]];
             }
         });
@@ -2274,6 +2465,109 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
                 if (cells.start[g + 1] > cells.start[g])
                     valid[static_cast<std::size_t>(r) >> 3] |=
                         static_cast<std::uint8_t>(1u << (r & 7));
+            }
+            out.columns[static_cast<std::size_t>(oc)] =
+                Series::flat_f64(v.data(), ng, valid.data());
+        }
+    }
+
+    // Each group's Float64 sum, Kahan-compensated in row order from 0.0 (as
+    // the row-by-row fold adds it), and its mean over its present count.
+    dstd::Vector<std::int32_t> summed_cols;
+    for (const AggSpec& sp : specs) {
+        if (!by_ids_sum(sp, values)) continue;
+        if (std::find(summed_cols.begin(), summed_cols.end(), sp.value_col) !=
+            summed_cols.end())
+            continue;
+        summed_cols.push_back(sp.value_col);
+        const Series& vcol = *values[static_cast<std::size_t>(sp.value_col)];
+        // An integer column here has only means (by_ids_sum).
+        if (dstd::Vector<std::int64_t> isum, icnt;
+            vcol.type() != TypeId::Float64 &&
+            exact_int_column_sums(vcol, gid.data(), n, G, isum, icnt)) {
+            dstd::Vector<double> v(static_cast<std::size_t>(ng), 0.0);
+            dstd::Vector<std::uint8_t> valid(
+                (static_cast<std::size_t>(ng) + 7) / 8, 0);
+            for (std::int64_t r = 0; r < ng; ++r) {
+                const auto g = static_cast<std::size_t>(
+                    og.id[static_cast<std::size_t>(r)]);
+                if (icnt[g] == 0) continue;
+                v[static_cast<std::size_t>(r)] =
+                    static_cast<double>(isum[g]) / static_cast<double>(icnt[g]);
+                valid[static_cast<std::size_t>(r) >> 3] |=
+                    static_cast<std::uint8_t>(1u << (r & 7));
+            }
+            for (const AggSpec& q : specs) {
+                if (!by_ids_sum(q, values) || q.value_col != sp.value_col)
+                    continue;
+                const std::int64_t oc = column_of(q.out);
+                if (oc < 0) return Maybe(dstd::nullopt);
+                out.columns[static_cast<std::size_t>(oc)] =
+                    Series::flat_f64(v.data(), ng, valid.data());
+            }
+            continue;
+        }
+        Grouped cells = group_cells(vcol, nullptr);
+        dstd::Vector<double> sums(static_cast<std::size_t>(ng), 0.0);
+        // A Kahan step waits on the one before it, so up to WAYS groups fold
+        // side by side over their common length, each still in its own row
+        // order. A task takes up to WAYS groups while the groups outnumber
+        // the threads, so few groups still spread over the threads.
+        constexpr std::int64_t WAYS = 8;
+        const std::int64_t fold_grain =
+            std::max(grain, std::min(WAYS, (ng + threads - 1) / threads));
+        parallel_for(ng, fold_grain, [&](std::int64_t g0, std::int64_t g1) {
+            for (std::int64_t r0 = g0; r0 < g1; r0 += WAYS) {
+                const std::int64_t m = std::min(WAYS, g1 - r0);
+                double sum[WAYS] = {};
+                double comp[WAYS] = {};
+                const double* y[WAYS] = {};
+                std::int64_t len[WAYS] = {};
+                std::int64_t common = std::numeric_limits<std::int64_t>::max();
+                for (std::int64_t w = 0; w < m; ++w) {
+                    const auto g = static_cast<std::size_t>(
+                        og.id[static_cast<std::size_t>(r0 + w)]);
+                    y[w] = cells.y.data() + cells.start[g];
+                    len[w] = cells.start[g + 1] - cells.start[g];
+                    common = std::min(common, len[w]);
+                }
+                if (m == WAYS)
+                    for (std::int64_t i = 0; i < common; ++i)
+                        for (std::int64_t w = 0; w < WAYS; ++w)
+                            kahan_add(sum[w], comp[w], y[w][i], false);
+                else
+                    for (std::int64_t i = 0; i < common; ++i)
+                        for (std::int64_t w = 0; w < m; ++w)
+                            kahan_add(sum[w], comp[w], y[w][i], false);
+                for (std::int64_t w = 0; w < m; ++w) {
+                    for (std::int64_t i = common; i < len[w]; ++i)
+                        kahan_add(sum[w], comp[w], y[w][i], false);
+                    sums[static_cast<std::size_t>(r0 + w)] = sum[w];
+                }
+            }
+        });
+        for (const AggSpec& q : specs) {
+            if (!by_ids_sum(q, values) || q.value_col != sp.value_col) continue;
+            const std::int64_t oc = column_of(q.out);
+            if (oc < 0) return Maybe(dstd::nullopt);
+            if (q.op == AggOp::Sum) {
+                out.columns[static_cast<std::size_t>(oc)] =
+                    Series::flat_f64(sums.data(), ng);
+                continue;
+            }
+            dstd::Vector<double> v(static_cast<std::size_t>(ng), 0.0);
+            dstd::Vector<std::uint8_t> valid(
+                (static_cast<std::size_t>(ng) + 7) / 8, 0);
+            for (std::int64_t r = 0; r < ng; ++r) {
+                const auto g = static_cast<std::size_t>(
+                    og.id[static_cast<std::size_t>(r)]);
+                const std::int64_t len = cells.start[g + 1] - cells.start[g];
+                if (len == 0) continue;
+                v[static_cast<std::size_t>(r)] =
+                    sums[static_cast<std::size_t>(r)] /
+                    static_cast<double>(len);
+                valid[static_cast<std::size_t>(r) >> 3] |=
+                    static_cast<std::uint8_t>(1u << (r & 7));
             }
             out.columns[static_cast<std::size_t>(oc)] =
                 Series::flat_f64(v.data(), ng, valid.data());
@@ -3307,6 +3601,24 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
                                        dstd::Vector<AggSpec> specs,
                                        dstd::Span<const dstd::String> key_names,
                                        const AggComputed* computed) {
+    // The by-id route reads a SELECTION over a FLAT column through its
+    // indices, so a frame filter's columns go there with no gather. It is
+    // the first route the fold below tries, so the route does not change.
+    const bool no_roots =
+        computed == nullptr ||
+        std::none_of(computed->roots.begin(), computed->roots.end(),
+                     [](const Expr& e) { return e.valid(); });
+    auto selection = [](const Series* c) {
+        return c && c->encoding() == Encoding::Selection;
+    };
+    if (no_roots && !keys.empty() &&
+        (std::any_of(keys.begin(), keys.end(), selection) ||
+         std::any_of(values.begin(), values.end(), selection))) {
+        dstd::Result<dstd::Optional<DataFrame>> q =
+            group_agg_by_ids(keys, values, specs, key_names);
+        if (!q) return q.error();
+        if (*q) return std::move(**q);
+    }
     dstd::Vector<Series> joined;
     joined.reserve(keys.size() + values.size());
     // The SELECTION inputs over one index buffer (the columns of one frame
@@ -3377,10 +3689,7 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
     if (!values_flat) return values_flat.error();
     const dstd::Vector<const Series*>& flat_keys = *keys_flat;
     const dstd::Vector<const Series*>& flat_values = *values_flat;
-    const bool none_computed =
-        computed == nullptr ||
-        std::none_of(computed->roots.begin(), computed->roots.end(),
-                     [](const Expr& e) { return e.valid(); });
+    const bool none_computed = no_roots;
     // The drivers that fold row by row, fastest first.
     auto fold = [&](dstd::Vector<AggSpec> todo) -> dstd::Result<DataFrame> {
         if (none_computed) {

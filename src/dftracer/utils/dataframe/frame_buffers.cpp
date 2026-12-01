@@ -395,7 +395,9 @@ class Reader {
         if (b.data == nullptr) return dstd::nullopt;
         if (reinterpret_cast<std::uintptr_t>(b.data) % align == 0 &&
             (b.read_only || !structural))
-            return borrow_buffer(b.data, size, b.owner);
+            return borrow_buffer(b.data, size, b.owner,
+                                 b.read_only ? memory::Block::Kind::Borrowed
+                                             : memory::Block::Kind::Lent);
         BufferView copy = new_buffer(size);
         std::memcpy(writable(copy), b.data, size);
         return copy;

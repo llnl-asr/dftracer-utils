@@ -15,6 +15,7 @@
 #include <dftracer/utils/dataframe/internal/frame_native.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -325,6 +326,29 @@ TEST_SUITE("string view") {
         CHECK(rows_of(sel) == expected);
         CHECK(rows_of(sel.materialize()) == expected);
         CHECK(sel.null_count() == 1);
+    }
+}
+
+TEST_SUITE("string view frame filter") {
+    TEST_CASE("a filter view of view text keeps a JSON mark when gathered") {
+        int released = 0;
+        {
+            Series s = make_view(SAMPLE, &released);
+            const std::int64_t idx[] = {0, 3, 8};
+            const Series pos = Series::flat_i64(idx, 3);
+            const Series cols[] = {s.share()};
+            dstd::Vector<Series> views =
+                select_rows(dstd::Span<const Series>(cols, 1), pos);
+            REQUIRE(views[0].encoding() == Encoding::Selection);
+            const Series marked = views[0].as_json();
+            REQUIRE(marked.valid());
+            const Series rows = view_rows(marked);
+            CHECK(rows.encoding() == Encoding::View);
+            CHECK(rows.is_json());
+            CHECK(marked.materialize().is_json());
+            CHECK(rows_of(rows) == Rows{SAMPLE[0], SAMPLE[3], SAMPLE[8]});
+        }
+        CHECK(released == 1);
     }
 }
 

@@ -78,6 +78,14 @@ Series select_rows(const Series& v, dstd::Span<const std::int64_t> indices);
 /// The same over every column of a frame, the index buffer shared.
 dstd::Vector<Series> select_rows(dstd::Span<const Series> columns,
                                  dstd::Span<const std::int64_t> indices);
+/// A SELECTION over a VIEW text column as the plain VIEW of its rows (the
+/// 16-byte views gathered, the strings shared); any other column as it is.
+Series view_rows(const Series& c);
+/// The same with the index buffer of the FLAT Int64 column `positions`,
+/// shared read-only by every result column. A VIEW text column stays a view
+/// too: the frame filter's columns.
+dstd::Vector<Series> select_rows(dstd::Span<const Series> columns,
+                                 const Series& positions);
 
 }  // namespace dftracer::utils::dataframe
 

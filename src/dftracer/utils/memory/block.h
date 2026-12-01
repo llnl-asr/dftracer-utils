@@ -27,7 +27,9 @@ class BlockRef;
  */
 class Block {
    public:
-    enum class Kind : std::uint8_t { Owned, Borrowed };
+    /// Lent is borrowed memory that its lender may still write, so a value
+    /// that must not change later reads a copy of it.
+    enum class Kind : std::uint8_t { Owned, Borrowed, Lent };
     /// Runs once with the context of Block::borrow(). It must not throw.
     using Release = void (*)(void* context);
 
@@ -48,11 +50,11 @@ class Block {
      * @brief A borrowed block over @p bytes at @p data.
      *
      * The memory must stay valid until @p release runs once with @p context.
-     * @p release must not be null. Ends the process when the header is not
-     * available.
+     * @p release must not be null. @p kind is Borrowed or Lent. Ends the
+     * process when the header is not available.
      */
     static BlockRef borrow(void* data, std::size_t bytes, Release release,
-                           void* context);
+                           void* context, Kind kind = Kind::Borrowed);
 
     const std::uint8_t* data() const noexcept { return data_; }
     std::size_t size() const noexcept { return size_; }

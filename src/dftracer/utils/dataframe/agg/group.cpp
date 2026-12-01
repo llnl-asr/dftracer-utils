@@ -94,7 +94,9 @@ bool in_place_keep(const Series& c) {
     return c.encoding() == Encoding::Flat || by_ref(c);
 }
 
-Series flat_or_ref(const Series& c, bool key) {
+Series flat_or_ref(const Series& in, bool key) {
+    // A frame filter's view of VIEW text first becomes that VIEW's rows.
+    const Series c = view_rows(in);
     return c.encoding() == Encoding::Flat || (key && by_ref(c))
                ? c.share()
                : c.materialize();
@@ -3294,6 +3296,16 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_lanes_by_ids(
     return Maybe(std::move(out));
 }
 
+// A SELECTION with no bitmap of its own over a FLAT column: its rows are the
+// base's rows at its indices.
+bool gathers_with_base(const Series* c) {
+    if (c == nullptr) return false;
+    const dftu_series& h = *c->handle();
+    return h.encoding == Encoding::Selection && h.child() &&
+           h.child()->encoding == Encoding::Flat && !h.validity.block() &&
+           (h.length == 0 || h.data.block());
+}
+
 dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
                                        dstd::Span<const Series* const> values,
                                        dstd::Vector<AggSpec> specs,
@@ -3301,11 +3313,56 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
                                        const AggComputed* computed) {
     dstd::Vector<Series> joined;
     joined.reserve(keys.size() + values.size());
+    // The SELECTION inputs over one index buffer (the columns of one frame
+    // filter) are gathered together, the indices scanned once.
+    dstd::Vector<const Series*> picked;
+    dstd::Vector<Series> picked_rows;
+    {
+        dstd::Vector<const Series*> sel;
+        auto add = [&](dstd::Span<const Series* const> in) {
+            for (const Series* c : in)
+                if (gathers_with_base(c) &&
+                    std::find(sel.begin(), sel.end(), c) == sel.end())
+                    sel.push_back(c);
+        };
+        add(keys);
+        add(values);
+        dstd::Vector<bool> done(sel.size(), false);
+        for (std::size_t i = 0; i < sel.size(); ++i) {
+            if (done[i]) continue;
+            const dftu_series& h = *sel[i]->handle();
+            dstd::Vector<const Series*> group;
+            dstd::Vector<Series> bases;
+            for (std::size_t j = i; j < sel.size(); ++j) {
+                const dftu_series& o = *sel[j]->handle();
+                if (done[j] || o.data.data() != h.data.data() ||
+                    o.length != h.length)
+                    continue;
+                done[j] = true;
+                group.push_back(sel[j]);
+                bases.emplace_back(dftu_series_share(o.child().get()));
+            }
+            if (group.size() < 2) continue;
+            dstd::Vector<Series> rows = take_all(
+                bases, reinterpret_cast<const std::int64_t*>(h.data.data()),
+                h.length);
+            for (std::size_t g = 0; g < group.size(); ++g) {
+                picked.push_back(group[g]);
+                picked_rows.push_back(std::move(rows[g]));
+            }
+        }
+    }
     auto flat = [&](dstd::Span<const Series* const> in)
         -> dstd::Result<dstd::Vector<const Series*>> {
         dstd::Vector<const Series*> out;
         out.reserve(in.size());
         for (const Series* c : in) {
+            const auto at = std::find(picked.begin(), picked.end(), c);
+            if (at != picked.end()) {
+                out.push_back(&picked_rows[static_cast<std::size_t>(
+                    at - picked.begin())]);
+                continue;
+            }
             // A chunked column stays in its chunks: the drivers fold it a
             // window at a time. Any other view is gathered once here, in
             // place of once per driver below: the accumulator reads FLAT

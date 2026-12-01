@@ -31,6 +31,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/errc.h>
 #include <dftracer/utils/duql/query.h>
+#include <dftracer/utils/memory/block.h>
 #include <dftracer/utils/python/core/arrow_helpers.h>
 #include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/errors.h>
@@ -1709,7 +1710,15 @@ PyObject* dataframe_from_buffers(PyObject* /*self*/, PyObject* args) {
         }
         const auto* data = static_cast<const std::uint8_t*>(held->view.buf);
         const auto size = static_cast<std::size_t>(held->view.len);
-        const bool fixed = held->view.readonly != 0;
+        // Our own export is read only, but its bytes stay writable to the
+        // caller when the frame borrowed them so.
+        PyObject* from = held->view.obj;
+        const bool lent =
+            from != nullptr && Py_TYPE(from) == &FrameBufferType &&
+            reinterpret_cast<FrameBufferObject*>(from)->view.block() &&
+            reinterpret_cast<FrameBufferObject*>(from)->view.block().kind() ==
+                memory::Block::Kind::Lent;
+        const bool fixed = held->view.readonly != 0 && !lent;
         received.push_back(
             {data, size, fixed,
              dstd::adopt_shared_ptr(static_cast<const void*>(held.release()),

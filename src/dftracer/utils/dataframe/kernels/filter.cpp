@@ -80,8 +80,14 @@ dftu_series* make_selection(const dftu_series& base, BufferView indices,
                             std::int64_t n) {
     const std::int64_t* sel =
         reinterpret_cast<const std::int64_t*>(indices.data());
-    if (base.encoding == Encoding::Selection && base.child())
-        return make_selection(*base.child(), resolve_through(base, sel, n), n);
+    if (base.encoding == Encoding::Selection && base.child()) {
+        // Rows of an imported int64 dictionary stay that dictionary.
+        dftu_series* out =
+            make_selection(*base.child(), resolve_through(base, sel, n), n);
+        if (out->encoding == Encoding::Selection)
+            out->arrow_dictionary = base.arrow_dictionary;
+        return out;
+    }
     if (base.encoding != Encoding::Flat) return dftu_series_take(&base, sel, n);
     auto* out = new dftu_series();
     dftracer::utils::dataframe::adopt_type_from(*out, base);

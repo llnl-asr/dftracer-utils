@@ -297,6 +297,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
+- Fix `Series.to_arrow()` and `DataFrame.to_arrow()` of a filtered or taken column, which gave an Arrow dictionary type, to give the plain type of the column; an Arrow dictionary with int64 indices still exports as that dictionary.
 - Fix `sort_values` over two or more keys where a number key is a filtered column, which crashed.
 - Fix lazy string expressions such as `col(...).str.to_uppercase()`, `str.len_bytes()` and `str.contains()` over a `large_string` column, which raised `DFTUtilsValueError`, to read it as the eager string methods do.
 - Fix a pandas `groupby(...).median()` and `quantile()`, which dropped the null key group with `dropna=False` and sorted the keys with `sort=False`, to keep the null group and the first-seen key order, as `sum` does.

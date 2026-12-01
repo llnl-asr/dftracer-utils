@@ -120,7 +120,6 @@ polars Series.bottom_k_by | needs-kernel | by-column reductions and top-k; the a
 polars Series.cat | needs-kernel | namespace over array, categorical, struct or extension columns; no accessor kernel for these dtypes
 polars Series.chunk_lengths | python-semantics | memory layout of polars chunks; the engine manages its own chunked columns (see the memory budget)
 polars Series.cumulative_eval | python-semantics | a Python callable per element or window; use apply with a traced function or an expression
-polars Series.drop_nans | needs-kernel | NaN handling as a kernel; DataFrame.fill_nan composes where over is_nan eagerly, the Series form has no kernel
 polars Series.entropy | needs-kernel | Shannon entropy of a Series; no kernel
 polars Series.eq_missing | needs-kernel | comparison that treats null equal to null; the compare kernel returns null on a null side
 polars Series.estimated_size | python-semantics | memory layout of polars chunks; the engine manages its own chunked columns (see the memory budget)
@@ -131,7 +130,6 @@ polars Series.ewm_var | needs-kernel | exponential windows other than ewm_mean a
 polars Series.ext | needs-kernel | namespace over array, categorical, struct or extension columns; no accessor kernel for these dtypes
 polars Series.extend | python-semantics | in-place or growing mutation of a Series; Series are immutable (use concat, where, gather)
 polars Series.extend_constant | python-semantics | in-place or growing mutation of a Series; Series are immutable (use concat, where, gather)
-polars Series.fill_nan | needs-kernel | NaN handling as a kernel; DataFrame.fill_nan composes where over is_nan eagerly, the Series form has no kernel
 polars Series.flags | python-semantics | per-object metadata flags of the polars object model
 polars Series.gather_every | needs-kernel | every n-th row; DataFrame.gather_every composes gather over positions, a kernel would avoid building the index list
 polars Series.get_chunks | python-semantics | memory layout of polars chunks; the engine manages its own chunked columns (see the memory budget)
@@ -196,9 +194,7 @@ polars Series.zip_with | needs-kernel | pick values from two Series by a mask; w
 polars LazyFrame.cache | python-semantics | marks a plan node for reuse; the engine reuses a plan by materializing it with collect
 polars LazyFrame.collect_batches | needs-kernel | streams the result as batches to a callback; stream() yields frames
 polars LazyFrame.deserialize | out-of-scope | plan or object serialization (D3b out-of-scope)
-polars LazyFrame.drop_nans | needs-kernel | no plan step: DataFrame.drop_nans / fill_nan run per column eagerly; a plan form needs the is_nan column op
 polars LazyFrame.execute | python-semantics | polars engine hooks (execution handle, resolver, inspection, Python batch callbacks); the plan runs through collect
-polars LazyFrame.fill_nan | needs-kernel | no plan step: DataFrame.drop_nans / fill_nan run per column eagerly; a plan form needs the is_nan column op
 polars LazyFrame.from_lazyframe_resolver | python-semantics | polars engine hooks (execution handle, resolver, inspection, Python batch callbacks); the plan runs through collect
 polars LazyFrame.inspect | python-semantics | polars engine hooks (execution handle, resolver, inspection, Python batch callbacks); the plan runs through collect
 polars LazyFrame.interpolate | needs-kernel | no plan step; DataFrame.interpolate is eager (the interpolate column op exists in an expression)
@@ -241,8 +237,6 @@ polars Expr.cumulative_eval | python-semantics | a Python callable inside an exp
 polars Expr.cut | needs-kernel | no expression form; Series.cut and qcut are eager
 polars Expr.deserialize | out-of-scope | expression serialization and introspection (D3b out-of-scope plan serialize)
 polars Expr.dot | needs-kernel | dot product aggregate of two expressions; Series.dot is eager
-polars Expr.drop_nans | needs-kernel | length-changing or positional column op with no expression node (the evaluator keeps the row count, except through a plan step)
-polars Expr.drop_nulls | needs-kernel | length-changing or positional column op with no expression node (the evaluator keeps the row count, except through a plan step)
 polars Expr.entropy | needs-kernel | no expression form; the Series kernel is missing or not exposed as a column op
 polars Expr.eq_missing | needs-kernel | no expression form; the Series kernel is missing or not exposed as a column op
 polars Expr.ewm_mean_by | needs-kernel | exponential windows other than ewm_mean and ewm_std, and interpolation by a key
@@ -253,7 +247,6 @@ polars Expr.exclude | python-semantics | column selector over the schema; select
 polars Expr.explode | needs-kernel | length-changing or positional column op with no expression node (the evaluator keeps the row count, except through a plan step)
 polars Expr.ext | needs-kernel | namespace for list (partial: Expr.list is absent), struct and extension dtypes; no accessor nodes
 polars Expr.extend_constant | needs-kernel | no expression form; the Series kernel is missing or not exposed as a column op
-polars Expr.fill_nan | needs-kernel | length-changing or positional column op with no expression node (the evaluator keeps the row count, except through a plan step)
 polars Expr.filter | needs-kernel | length-changing or positional column op with no expression node (the evaluator keeps the row count, except through a plan step)
 polars Expr.gather | needs-kernel | length-changing or positional column op with no expression node (the evaluator keeps the row count, except through a plan step)
 polars Expr.gather_every | needs-kernel | length-changing or positional column op with no expression node (the evaluator keeps the row count, except through a plan step)
@@ -267,7 +260,6 @@ polars Expr.is_close | needs-kernel | no expression form; the Series kernel is m
 polars Expr.is_empty | needs-kernel | length-changing or positional column op with no expression node (the evaluator keeps the row count, except through a plan step)
 polars Expr.is_first_distinct | needs-kernel | no expression form; the Series kernel is missing or not exposed as a column op
 polars Expr.is_last_distinct | needs-kernel | no expression form; the Series kernel is missing or not exposed as a column op
-polars Expr.is_not_nan | needs-kernel | no expression form; the Series kernel is missing or not exposed as a column op
 polars Expr.is_sorted | needs-kernel | no expression form; the Series kernel is missing or not exposed as a column op
 polars Expr.item | needs-kernel | length-changing or positional column op with no expression node (the evaluator keeps the row count, except through a plan step)
 polars Expr.kurtosis | needs-kernel | aggregate or distinct op with no Expr form (Series and DataFrame have it); the Agg table lacks the row
@@ -488,3 +480,7 @@ polars Expr.list.to_map | needs-kernel | Expr.list is absent: the list accessor 
 polars Expr.list.to_struct | needs-kernel | Expr.list is absent: the list accessor exists on Series only (first, get, last, len)
 polars Expr.list.unique | needs-kernel | Expr.list is absent: the list accessor exists on Series only (first, get, last, len)
 polars Expr.list.var | needs-kernel | Expr.list is absent: the list accessor exists on Series only (first, get, last, len)
+polars Series.x_log_y | needs-kernel | scipy xlogy, which gives 0 for a 0 factor; no fused kernel
+polars Expr.x_log_y | needs-kernel | scipy xlogy, which gives 0 for a 0 factor; no fused kernel
+polars Series.str.from_code_point | needs-kernel | text from Unicode code points; the engine has no integer-to-text kernel
+polars Expr.str.from_code_point | needs-kernel | text from Unicode code points; the engine has no integer-to-text kernel

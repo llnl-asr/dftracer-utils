@@ -6,8 +6,9 @@ horizontal reductions, the stacks, `partition_by`, `gather_every`,
 
 from __future__ import annotations
 
+import importlib
 import types
-from typing import TYPE_CHECKING, Iterator, Literal, Sequence, cast
+from typing import TYPE_CHECKING, Iterator, Literal, Sequence
 
 from . import dftracer_utils_ext as _ext
 from ._convert import _require_pyarrow
@@ -24,12 +25,11 @@ if TYPE_CHECKING:
 
 def _require_polars() -> types.ModuleType:
     try:
-        import polars as pl
+        return importlib.import_module("polars")
     except ImportError:
         raise ImportError(
             "polars is required for to_polars(). Install with: pip install polars"
         ) from None
-    return cast("types.ModuleType", pl)
 
 
 class FramePolarsMixin:

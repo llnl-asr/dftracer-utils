@@ -533,6 +533,9 @@ setup_python() {
     --config-settings=cmake.define.DFTRACER_UTILS_VALGRIND_MODE=ON \
     --config-settings=cmake.define.CMAKE_C_COMPILER_LAUNCHER=$COMPILER_LAUNCHER \
     --config-settings=cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=$COMPILER_LAUNCHER
+  # Valgrind cannot decode some instructions in the polars wheel and runs its
+  # kernels wrong (sign(nan) gives 1.0), so the polars tests skip here.
+  "$VENV_DIR/bin/pip" uninstall --quiet --yes polars polars-runtime-32 polars-runtime-64 polars-runtime-compat
 }
 
 # Run one pytest file under its own Valgrind process, recording exit code.

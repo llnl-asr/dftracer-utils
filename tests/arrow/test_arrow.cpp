@@ -336,7 +336,10 @@ TEST_SUITE("dataframe_arrow_public") {
             dftu_utils_test::span_of<dstd::StringView>({"x", "y", "z"}));
         std::uint8_t mask_bits = 0b101;
         Series mask = Series::flat(TypeId::Bool, &mask_bits, 3);
-        arrow::Batch src = test_types::exported(base.filter(mask));
+        // As if imported from an Arrow dictionary with int64 indices.
+        Series picked = base.filter(mask);
+        picked.handle()->arrow_dictionary = true;
+        arrow::Batch src = test_types::exported(picked);
         REQUIRE(src.array()->dictionary != nullptr);
         auto* sel = static_cast<std::int64_t*>(
             const_cast<void*>(src.array()->buffers[1]));
@@ -358,6 +361,20 @@ TEST_SUITE("dataframe_arrow_public") {
         Series back = test_types::import_series(a.schema(), a.array());
         CHECK(back.string_at(0) == "x");
         CHECK(back.is_null(1));
+    }
+
+    TEST_CASE("a filtered column exports its plain type") {
+        Series base = Series::strings(
+            dftu_utils_test::span_of<dstd::StringView>({"x", "y", "z"}));
+        std::uint8_t mask_bits = 0b101;
+        Series mask = Series::flat(TypeId::Bool, &mask_bits, 3);
+        arrow::Batch a = test_types::exported(base.filter(mask));
+        CHECK(test_types::mutable_array(a)->dictionary == nullptr);
+        CHECK(a.schema()->dictionary == nullptr);
+        Series back = test_types::import_series(a.schema(), a.array());
+        REQUIRE(back.length() == 2);
+        CHECK(back.string_at(0) == "x");
+        CHECK(back.string_at(1) == "z");
     }
 
     TEST_CASE("the IPC writer takes a dictionary column") {

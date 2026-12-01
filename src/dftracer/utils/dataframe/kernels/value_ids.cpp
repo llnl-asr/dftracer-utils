@@ -19,6 +19,20 @@
 
 namespace dftracer::utils::dataframe {
 
+FlatRows flat_rows(const dftu_series& h) {
+    if (h.encoding == Encoding::Flat)
+        return h.data.block() ? FlatRows{&h, nullptr} : FlatRows{};
+    // An imported Arrow dictionary's indices were never checked against its
+    // values, so only an engine-made selection is read through.
+    if (h.encoding != Encoding::Selection || h.arrow_dictionary ||
+        h.validity.block() || !h.child() ||
+        h.child()->encoding != Encoding::Flat || !h.child()->data.block() ||
+        (h.length > 0 && !h.data.block()))
+        return {};
+    return {h.child().get(), reinterpret_cast<const std::int64_t*>(
+                                 h.length > 0 ? h.data.data() : nullptr)};
+}
+
 namespace {
 
 // Open-addressing table from a value of at most 8 bytes to its id; an empty
@@ -526,12 +540,22 @@ struct Builder {
 template <class T>
 bool range_ids(const dftu_series& h, std::int64_t n, std::int64_t limit,
                dstd::Vector<std::int32_t>& gid, std::size_t& width) {
-    if (h.encoding != Encoding::Flat || !h.data.block()) return false;
-    const T* v = reinterpret_cast<const T*>(h.data.data());
-    const std::uint8_t* m = h.validity.block() ? h.validity.data() : nullptr;
+    const FlatRows rows = flat_rows(h);
+    if (!rows.base) return false;
+    const T* base = reinterpret_cast<const T*>(rows.base->data.data());
+    const std::int64_t* idx = rows.idx;
+    const std::uint8_t* m =
+        rows.base->validity.block() ? rows.base->validity.data() : nullptr;
     auto ok = [&](std::int64_t r) {
-        return !m || ((m[r >> 3] >> (r & 7)) & 1);
+        const std::int64_t j = idx ? idx[r] : r;
+        return j >= 0 && (!m || ((m[j >> 3] >> (j & 7)) & 1));
     };
+    struct Values {
+        const T* base;
+        const std::int64_t* idx;
+        T operator[](std::int64_t r) const { return base[idx ? idx[r] : r]; }
+    };
+    const Values v{base, idx};
     struct Span2 {
         T lo, hi;
         bool any;
@@ -703,9 +727,9 @@ bool short_text_ids(const dftu_series& h, std::int64_t n,
     return true;
 }
 
-// Raw ids of a long FLAT integer column of a short range, or of a FLAT or
-// VIEW string column of short values, below `width`; equal values share an
-// id. False for any other column.
+// Raw ids of a long FLAT integer column (or a SELECTION over one) of a short
+// range, or of a FLAT or VIEW string column of short values, below `width`;
+// equal values share an id. False for any other column.
 bool raw_ids(const dftu_series& c, std::int64_t n,
              dstd::Vector<std::int32_t>& gid, std::size_t& width) {
     const std::int64_t limit =
@@ -739,7 +763,7 @@ constexpr std::int64_t FAST_ROWS = std::int64_t{1} << 17;
 bool fast_value_ids(const dftu_series& v, ValueIds& out) {
     const std::int64_t n = v.length;
     if (n < FAST_ROWS || n > std::numeric_limits<std::int32_t>::max() ||
-        !parallel_backend_installed())
+        !parallel_backend_installed() || v.encoding == Encoding::Selection)
         return false;
     dstd::Vector<std::int32_t> raw;
     std::size_t width = 0;
@@ -865,7 +889,8 @@ dstd::Vector<std::int64_t> first_rows_of_ids(dstd::Span<const std::int32_t> gid,
 
 bool key_group_ids(dstd::Span<const dftu_series* const> keys, std::int64_t n,
                    dstd::Vector<std::int32_t>& gid, std::size_t& groups,
-                   dstd::Vector<std::int64_t>* first_seen) {
+                   dstd::Vector<std::int64_t>* first_seen,
+                   bool raw_only_selection) {
     if (keys.empty()) return false;
     const bool fast = n >= FAST_ROWS &&
                       n <= std::numeric_limits<std::int32_t>::max() &&
@@ -879,6 +904,9 @@ bool key_group_ids(dstd::Span<const dftu_series* const> keys, std::int64_t n,
             dense = false;
             return true;
         }
+        // value_ids reads a selection row by row; its caller gathers it.
+        if (raw_only_selection && c.encoding == Encoding::Selection)
+            return false;
         ValueIds v;
         if (!value_ids(c, v)) return false;
         ids = std::move(v.ids);

@@ -10,6 +10,17 @@
 
 namespace dftracer::utils::dataframe {
 
+/// The rows of a FLAT column, or of a SELECTION with no bitmap of its own
+/// over a FLAT column: row `r` is `base` row `idx[r]` (a negative index is a
+/// null row), or row `r` when `idx` is null. `base` is null for any other
+/// column.
+struct FlatRows {
+    const dftu_series* base = nullptr;
+    const std::int64_t* idx = nullptr;
+};
+
+FlatRows flat_rows(const dftu_series& h);
+
 /// Distinct-value ids of a column: `ids[i]` is the id of row `i`, assigned in
 /// first-seen row order, and `first[id]` is the first row holding it.
 struct ValueIds {
@@ -42,10 +53,12 @@ dstd::Vector<std::int64_t> first_rows_of_ids(dstd::Span<const std::int32_t> gid,
 /// below `groups` but need not be dense. When they are dense and
 /// `first_seen` is given, it gets the first row of each id, as
 /// first_rows_of_ids gives it; else it is left empty. False for a column with
-/// no per-row value.
+/// no per-row value, and with `raw_only_selection` also for a SELECTION key
+/// that only the row-by-row ids would take.
 bool key_group_ids(dstd::Span<const dftu_series* const> keys, std::int64_t n,
                    dstd::Vector<std::int32_t>& gid, std::size_t& groups,
-                   dstd::Vector<std::int64_t>* first_seen = nullptr);
+                   dstd::Vector<std::int64_t>* first_seen = nullptr,
+                   bool raw_only_selection = false);
 
 /// Folds key column number `c` of `n` rows into the composite ids `comb` and
 /// their first rows `first`. Returns true once every row has its own id, when

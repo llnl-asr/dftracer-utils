@@ -8,6 +8,7 @@ memory that the caller may still write is copied, as before."""
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pytest
 
@@ -127,6 +128,31 @@ def test_a_filter_of_a_small_slice_copies() -> None:
     got = part[Series.from_numpy(np.arange(N) % 2 == 0)]
     assert got["v"].encoding != SELECTION
     assert got["v"].to_numpy()[:3].tolist() == [0.0, 2.0, 4.0]
+
+
+@pytest.mark.parametrize("op", ["sum", "mean", "median"])
+def test_group_by_with_null_keys_and_values_on_a_filtered_frame(op: str) -> None:
+    # Enough kept rows for the route that groups by row ids.
+    rows = 1 << 19
+    rng = np.random.default_rng(3)
+    table = pa.table(
+        {
+            "k": pa.array(rng.integers(0, 40, rows), mask=np.arange(rows) % 13 == 0),
+            "v": pa.array(rng.standard_normal(rows), mask=np.arange(rows) % 7 == 0),
+        }
+    )
+    mask = np.arange(rows) % 3 != 0
+    frame = DataFrame.from_arrow(table)[Series.from_numpy(mask)]
+    assert frame["k"].encoding == SELECTION
+    assert frame["v"].encoding == SELECTION
+    got = getattr(frame.groupby("k", dropna=False, sort=False)["v"], op)().to_pandas()
+    want = getattr(table.to_pandas()[mask].groupby("k", dropna=False, sort=False)["v"], op)()
+
+    def labels(index: pd.Index) -> list[float | None]:
+        return [None if pd.isna(x) else float(x) for x in index]
+
+    assert labels(got.index) == labels(want.index)
+    assert got.to_numpy().tobytes() == want.to_numpy().tobytes()
 
 
 def test_a_pickled_frame_over_numpy_memory_does_not_see_later_writes() -> None:

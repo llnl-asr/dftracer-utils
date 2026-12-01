@@ -148,10 +148,59 @@ dstd::Result<Series> gather_column(const Frames& frames, std::size_t c,
 // An all-null column of `rows` rows of the type of `f`, with the type's
 // parameters. Refuses a type it cannot rebuild rather than emit a column that
 // has silently lost them; `why` says what has no rows to take the type from.
+// An empty column of the nested type `dt` (a LIST or a STRUCT, at any depth,
+// over leaves that `null_column_of` rebuilds), or nullopt for another type.
+inline dstd::Optional<Series> empty_nested_of(const DataType& dt) {
+    const auto leaf = [](const DataType& t) {
+        return t.fields.empty() &&
+               (byte_width(t.id).has_value() || t.id == TypeId::String ||
+                t.id == TypeId::Binary);
+    };
+    const auto empty_of = [&](const DataType& t) -> dstd::Optional<Series> {
+        if (leaf(t)) {
+            Series s = Series::nulls(t.id, 0);
+            dftu_series* h = s.handle();
+            h->set_time_unit(t.time_unit());
+            h->set_timezone(t.timezone());
+            h->set_decimal(t.decimal_precision(), t.decimal_scale());
+            h->set_fixed_size(t.fixed_size());
+            return s;
+        }
+        return empty_nested_of(t);
+    };
+    if (dt.id == TypeId::List && dt.fields.size() == 1) {
+        dstd::Optional<Series> child = empty_of(dt.fields.front().type);
+        if (!child) return dstd::nullopt;
+        const std::int32_t zero = 0;
+        return Series::list(dstd::Span<const std::int32_t>(&zero, 1),
+                            std::move(*child));
+    }
+    if (dt.id == TypeId::Struct && !dt.fields.empty()) {
+        dstd::Vector<dstd::String> names;
+        dstd::Vector<Series> children;
+        for (const Field& c : dt.fields) {
+            dstd::Optional<Series> child = empty_of(c.type);
+            if (!child) return dstd::nullopt;
+            names.push_back(c.name);
+            children.push_back(std::move(*child));
+        }
+        return Series::structs(dstd::Span<const dstd::String>(names),
+                               std::move(children));
+    }
+    return dstd::nullopt;
+}
+
 inline dstd::Result<Series> null_column_of(const Field& f, std::int64_t rows,
                                            dstd::StringView who,
                                            dstd::StringView why) {
     const DataType& dt = f.type;
+    // A nested type: its empty column, then `rows` null rows taken from it.
+    if (dstd::Optional<Series> nested = empty_nested_of(dt)) {
+        if (rows == 0) return std::move(*nested);
+        const dstd::Vector<std::int64_t> none(static_cast<std::size_t>(rows),
+                                              -1);
+        return nested->take(none);
+    }
     const bool large =
         dt.id == TypeId::LargeString || dt.id == TypeId::LargeBinary;
     const bool fixed = dt.id == TypeId::FixedSizeBinary && dt.fixed_size() > 0;

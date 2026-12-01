@@ -630,8 +630,16 @@ class GroupBy(GroupTransforms[DataFrame]):
             check_quantile(q, interpolation)
             picked = frame[self._keys + columns]
             return picked.astype({c: "float64" for c in columns})
-        out = group_quantile(frame.lazy(), self._keys, columns, float(q), interpolation).collect()
-        return self._sorted(out)
+        check_quantile(q, interpolation)
+        if not columns:
+            raise ValueError("quantile: no numeric column to reduce")
+        # The eager group-by, so ``dropna`` and ``sort`` act as for ``sum``.
+        return self.agg(
+            *[
+                Agg("quantile", Col(c), c, param=float(q), interpolation=interpolation)
+                for c in columns
+            ]
+        )
 
     def ffill(self) -> DataFrame:
         """Each non-key column's nulls filled from the nearest present value

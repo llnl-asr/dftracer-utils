@@ -235,8 +235,8 @@ bool is_user_op(const dftu_op_desc* op) {
 }
 
 // A plugin op reads numbers through the data pointer, so it is handed joined
-// columns: every CHUNKED series or frame column among its operands is replaced
-// by its join for the call.
+// columns: every CHUNKED or SELECTION series or frame column among its
+// operands is replaced by its join for the call.
 class PluginJoin {
    public:
     PluginJoin() = default;
@@ -249,7 +249,10 @@ class PluginJoin {
     bool changed() const { return changed_; }
 
     const dftu_series* series(const dftu_series* s) {
-        if (!s || !s->is_chunked()) return s;
+        if (!s ||
+            (!s->is_chunked() &&
+             s->encoding != dftracer::utils::dataframe::Encoding::Selection))
+            return s;
         changed_ = true;
         owned_.emplace_back(dftu_series_materialize(s));
         return owned_.back().handle();
@@ -262,13 +265,16 @@ class PluginJoin {
         const DataFrame& d =
             dftracer::utils::dataframe::dataframe_handle_view(f);
         bool any = false;
-        for (const auto& c : d.columns)
-            any |= c.encoding() == Encoding::Chunked;
+        auto joins = [](const auto& c) {
+            return c.encoding() == Encoding::Chunked ||
+                   c.encoding() == Encoding::Selection;
+        };
+        for (const auto& c : d.columns) any |= joins(c);
         if (!any) return f;
         changed_ = true;
         DataFrame j = d.share();
         for (auto& c : j.columns)
-            if (c.encoding() == Encoding::Chunked) c = c.materialize();
+            if (joins(c)) c = c.materialize();
         frames_.push_back(
             dftracer::utils::dataframe::dataframe_handle_wrap(std::move(j)));
         return frames_.back();

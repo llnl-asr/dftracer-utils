@@ -57,8 +57,9 @@ dstd::Vector<std::uint8_t> bitmap_of(const Flags& flags) {
 
 /// `bytes` foreign bytes at `data`, kept alive by a copy of `owner` that is
 /// dropped when the last view of the block goes, on that thread.
-inline BufferView borrow_buffer(const void* data, std::size_t bytes,
-                                dstd::SharedPtr<const void> owner) {
+inline BufferView borrow_buffer(
+    const void* data, std::size_t bytes, dstd::SharedPtr<const void> owner,
+    memory::Block::Kind kind = memory::Block::Kind::Borrowed) {
     auto held =
         dstd::make_unique<dstd::SharedPtr<const void>>(std::move(owner));
     BufferView view(memory::Block::borrow(
@@ -68,7 +69,7 @@ inline BufferView borrow_buffer(const void* data, std::size_t bytes,
                 static_cast<dstd::SharedPtr<const void>*>(context))
                 .reset();
         },
-        held.get()));
+        held.get(), kind));
     held.release();
     return view;
 }

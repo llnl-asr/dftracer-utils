@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/native_transform.h>
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dstd/cstring_view.h>
@@ -92,17 +93,13 @@ DataType spec_type(const Schema& in, const dftu_window_spec& s) {
         case DFTU_WINDOW_RUNNING_SUM:
             if (t == TypeId::Duration) return f->type;
             if (!num) break;
-            return scalar(flt   ? TypeId::Float64
-                          : uns ? TypeId::Uint64
-                                : TypeId::Int64);
+            return scalar(running_type(t));
         case DFTU_WINDOW_RUNNING_PROD:
             if (!num) break;
-            return scalar(flt                   ? TypeId::Float64
-                          : t == TypeId::Uint64 ? TypeId::Uint64
-                                                : TypeId::Int64);
+            return scalar(running_type(t));
         case DFTU_WINDOW_DELTA:
             if (!num) break;
-            return scalar(flt ? TypeId::Float64 : TypeId::Int64);
+            return scalar(diff_type(t));
         default:
             break;
     }
@@ -198,16 +195,13 @@ Expr reversed(const LazyFrame& p, dstd::StringView c) {
 // such a row. A float takes `c` as the op's output type (null or NaN even when
 // no value came before); another type takes `out + (c - c)`, of out's type. A
 // temporal column (a date has no difference) takes its own null.
-Expr keep_null(const LazyFrame& p, dstd::StringView c, dstd::StringView out,
-               dftu_window_func func) {
+Expr keep_null(const LazyFrame& p, dstd::StringView c, dstd::StringView out) {
     const TypeId t = column_type(p, c);
     if (is_temporal_type(t))
         return expr_select(expr_is_null(ref(p, c)), ref(p, c), ref(p, out));
     if (t == TypeId::Float32 || t == TypeId::Float64) {
-        const bool widens =
-            func == DFTU_WINDOW_RUNNING_SUM || func == DFTU_WINDOW_RUNNING_PROD;
-        return expr_select(expr_is_na(ref(p, c)),
-                           expr_cast(widens ? TypeId::Float64 : t, ref(p, c)),
+        // The output keeps the column's width, so a NaN row needs no widening.
+        return expr_select(expr_is_na(ref(p, c)), expr_cast(t, ref(p, c)),
                            ref(p, out));
     }
     return expr_select(expr_is_na(ref(p, c)),
@@ -272,6 +266,62 @@ dstd::Result<LazyFrame> ints_as_bools(dstd::Result<LazyFrame> done,
             out = out.with_column(f.name,
                                   expr_cast(TypeId::Bool, ref(out, f.name)));
     return out;
+}
+
+// The value columns of `plan` typed Float16, in schema order.
+dstd::Vector<dstd::String> half_columns(const LazyFrame& plan,
+                                        dstd::Span<const dstd::String> keys) {
+    dstd::Vector<dstd::String> out;
+    for (const Field& f : plan.output_schema().fields)
+        if (f.type.id == TypeId::Float16 &&
+            std::find(keys.begin(), keys.end(), f.name) == keys.end())
+            out.push_back(f.name);
+    return out;
+}
+
+// Each of `columns` as its exact Float32 image, which the window kernels have
+// a lane type for.
+LazyFrame halves_as_floats(const LazyFrame& plan,
+                           dstd::Span<const dstd::String> columns) {
+    LazyFrame out = plan;
+    for (const dstd::String& c : columns)
+        out = out.with_column(c, expr_cast(TypeId::Float32, ref(out, c)));
+    return out;
+}
+
+// The width pandas keeps through a transform: its Float16 column back from the
+// window plan's Float32 or Float64.
+dstd::Result<LazyFrame> floats_as_halves(
+    dstd::Result<LazyFrame> done, dstd::Span<const dstd::String> columns) {
+    if (!done) return done;
+    LazyFrame out = std::move(*done);
+    for (const dstd::String& c : columns)
+        out = out.with_column(c, expr_cast(TypeId::Float16, ref(out, c)));
+    return out;
+}
+
+// pandas sums and multiplies a Float16 group column in float32 and casts back
+// only when no value changes, a type the data decides; the lanes' Float32
+// keeps its values. Rank gives float64 whatever the width.
+bool keeps_halves(GroupwiseOp kind) {
+    return kind != GroupwiseOp::CumSum && kind != GroupwiseOp::CumProd &&
+           kind != GroupwiseOp::Rank;
+}
+
+// The transforms a Float16 value column runs on Float32 lanes.
+bool runs_on_halves(GroupwiseOp kind) {
+    switch (kind) {
+        case GroupwiseOp::CumSum:
+        case GroupwiseOp::CumProd:
+        case GroupwiseOp::CumMax:
+        case GroupwiseOp::CumMin:
+        case GroupwiseOp::Diff:
+        case GroupwiseOp::PctChange:
+        case GroupwiseOp::Rank:
+            return true;
+        default:
+            return false;
+    }
 }
 
 // pandas refuses a diff and a percent change of a nullable boolean column.
@@ -406,8 +456,8 @@ dstd::Result<LazyFrame> running(const LazyFrame& plan,
                     feed[static_cast<std::size_t>(at - columns->begin())]),
                 o);
         },
-        [func](const LazyFrame& p, dstd::StringView c, dstd::StringView o) {
-            return keep_null(p, c, o, func);
+        [](const LazyFrame& p, dstd::StringView c, dstd::StringView o) {
+            return keep_null(p, c, o);
         });
 }
 
@@ -582,11 +632,12 @@ LazyFrame positional(const LazyFrame& plan, dstd::Span<const dstd::String> keys,
 namespace {
 
 // The window plan of a group-wise transform. The parameters carry the names
-// of the LazyGroupBy members the cases below read.
-dstd::Result<LazyFrame> composed_transform(const LazyFrame& plan,
-                                           dstd::Span<const dstd::String> keys,
-                                           GroupwiseOp kind, std::int64_t n,
-                                           RankMethod method, bool ascending) {
+// of the LazyGroupBy members the cases below read; `halves` are the Float32
+// lanes of Float16 columns.
+dstd::Result<LazyFrame> transform_kind(
+    const LazyFrame& plan, dstd::Span<const dstd::String> keys,
+    GroupwiseOp kind, std::int64_t n, RankMethod method, bool ascending,
+    dstd::Span<const dstd::String> halves = {}) {
     switch (kind) {
         case GroupwiseOp::CumSum:
             if (auto ok = refuse_temporal(plan, keys, kind, "cumsum"); !ok)
@@ -653,14 +704,22 @@ dstd::Result<LazyFrame> composed_transform(const LazyFrame& plan,
                 [](dstd::CStringView c, dstd::CStringView o) {
                     return spec(DFTU_WINDOW_LAG, c, o, 1);
                 },
-                [](const LazyFrame& p, dstd::StringView c, dstd::StringView o) {
+                [halves](const LazyFrame& p, dstd::StringView c,
+                         dstd::StringView o) {
                     // c / o - 1, rounded as pandas rounds it. A Duration
                     // over a Duration is refused; its change is the tick
                     // ratio. A column the plan cannot type may be a Duration,
-                    // so it is cast whole too.
+                    // so it is cast whole too. pandas rounds a Float16 ratio
+                    // to float16 before it subtracts.
                     if (may_be_temporal(p, c))
                         return expr_cast(TypeId::Float64, ref(p, c)) /
                                    expr_cast(TypeId::Float64, ref(p, o)) -
+                               lit(1.0);
+                    if (std::find(halves.begin(), halves.end(), c) !=
+                        halves.end())
+                        return expr_cast(TypeId::Float32,
+                                         expr_cast(TypeId::Float16,
+                                                   ref(p, c) / ref(p, o))) -
                                lit(1.0);
                     return ref(p, c) / ref(p, o) - lit(1.0);
                 });
@@ -692,6 +751,25 @@ dstd::Result<LazyFrame> composed_transform(const LazyFrame& plan,
             return rolling(plan, keys, DFTU_WINDOW_FRAME_MAX, n);
     }
     dstd::fatal("group_by transform: unknown transform");
+}
+
+// A Float16 value column runs through its exact Float32 image, which the window
+// kernels have a lane type for, and comes back as float16 where keeps_halves
+// says pandas keeps the width.
+dstd::Result<LazyFrame> composed_transform(const LazyFrame& plan,
+                                           dstd::Span<const dstd::String> keys,
+                                           GroupwiseOp kind, std::int64_t n,
+                                           RankMethod method, bool ascending) {
+    if (!runs_on_halves(kind))
+        return transform_kind(plan, keys, kind, n, method, ascending);
+    const dstd::Vector<dstd::String> halves = half_columns(plan, keys);
+    if (halves.empty())
+        return transform_kind(plan, keys, kind, n, method, ascending);
+    dstd::Result<LazyFrame> out =
+        transform_kind(halves_as_floats(plan, halves), keys, kind, n, method,
+                       ascending, halves);
+    if (!keeps_halves(kind)) return out;
+    return floats_as_halves(std::move(out), halves);
 }
 
 }  // namespace

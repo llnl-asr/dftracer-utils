@@ -784,8 +784,8 @@ TEST_SUITE("lazy frame ops") {
               dstd::Vector<I>{NI, 2, 3, NI, NI});
         CHECK(f64_col(dftu_utils_test::ok(g.shift(-1)), "b") ==
               dstd::Vector<D>{2.0, 5.0, 0.5, ND, ND});
-        CHECK(i64_col(dftu_utils_test::ok(g.diff()), "a") ==
-              dstd::Vector<I>{NI, NI, NI, 1, NI});
+        CHECK(f64_col(dftu_utils_test::ok(g.diff()), "a") ==
+              dstd::Vector<D>{ND, ND, ND, 1.0, ND});
         CHECK(f64_col(dftu_utils_test::ok(g.diff()), "b") ==
               dstd::Vector<D>{ND, ND, 1.0, 0.0, -1.5});
         CHECK(f64_col(dftu_utils_test::ok(g.pct_change()), "b") ==

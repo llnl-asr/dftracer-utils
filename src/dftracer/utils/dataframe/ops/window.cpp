@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/quantile_lerp.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dataframe/kernels/running.h>
@@ -24,6 +25,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
@@ -276,12 +278,59 @@ bool running_pass(const Layout& lay, const ColumnReader& v, Column<T>& out,
         for (std::int64_t r = p; r < q; ++r) {
             const std::int64_t g = lay.row(r);
             if (!v.is_null(g)) feed(step, g);
-            out.set(r, step.acc);
+            out.set(r, static_cast<T>(step.acc));
         }
         if constexpr (requires { step.overflowed; })
             overflowed |= step.overflowed;
     }
     return overflowed;
+}
+
+// A float running pass writes the column's own width. A Float32 column steps
+// in float32 (Step32), as pandas groupby does, so a row after an overflow
+// stays infinite.
+template <class Step64, class Step32, class Feed>
+Series float_running(const Layout& lay, const Series& column,
+                     const ColumnReader& v, Feed&& feed) {
+    if (column.type() == TypeId::Float32) {
+        Column<float> out(lay.n);
+        running_pass<Step32>(lay, v, out, feed);
+        return out.series(TypeId::Float32);
+    }
+    Column<double> out(lay.n);
+    running_pass<Step64>(lay, v, out, feed);
+    return out.series(TypeId::Float64);
+}
+
+// The rows of the layout differenced into a column of `T`: the difference of
+// two 64-bit cells is exact in 128 bits and rounded once here. An Int64 one
+// (a temporal column's ticks) sets `overflowed` where it leaves Int64.
+template <class T>
+Series delta_column(const Layout& lay, const ColumnReader& v, TypeId out,
+                    bool& overflowed) {
+    Column<T> res(lay.n);
+    const auto put = [&](std::int64_t r, steps::Wide d) {
+        if constexpr (std::is_same_v<T, std::int64_t>)
+            overflowed |= !steps::fits_int64(d);
+        res.set(r, static_cast<T>(d));
+    };
+    const bool floating = v.kind() == Kind::Float;
+    const bool uns = v.kind() == Kind::Unsigned;
+    lay.for_each_with_prev(
+        [&](std::int64_t r, std::int64_t g, std::int64_t prev) {
+            if (prev < 0 || v.is_null(g) || v.is_null(prev)) {
+                res.null(r);
+                return;
+            }
+            if (floating)
+                res.set(r, static_cast<T>(steps::delta_f64(
+                               v.get_double(g), v.get_double(prev))));
+            else if (uns)
+                put(r, steps::delta_exact(v.get_uint(g), v.get_uint(prev)));
+            else
+                put(r, steps::delta_exact(v.get_int(g), v.get_int(prev)));
+        });
+    return res.series(out);
 }
 
 dstd::Result<Series> running(const Layout& lay, const Series& column,
@@ -294,14 +343,10 @@ dstd::Result<Series> running(const Layout& lay, const Series& column,
         case WindowFunc::RunningSum: {
             if (auto ok = numeric(v, "running aggregate"); !ok)
                 return ok.error();
-            if (v.kind() == Kind::Float) {
-                Column<double> out(lay.n);
-                running_pass<steps::SumF64>(
-                    lay, v, out, [&](steps::SumF64& s, std::int64_t g) {
-                        s.add(v.get_double(g));
-                    });
-                return out.series(TypeId::Float64);
-            }
+            if (v.kind() == Kind::Float)
+                return float_running<steps::SumF64, steps::SumF32>(
+                    lay, column, v,
+                    [&](auto& s, std::int64_t g) { s.add(v.get_double(g)); });
             if (v.kind() == Kind::Unsigned) {
                 Column<std::uint64_t> out(lay.n);
                 if (running_pass<steps::SumU64>(
@@ -327,7 +372,11 @@ dstd::Result<Series> running(const Layout& lay, const Series& column,
         case WindowFunc::RunningProd: {
             if (auto ok = numeric(v, "running aggregate"); !ok)
                 return ok.error();
-            if (column.type() == TypeId::Uint64) {
+            if (v.kind() == Kind::Float)
+                return float_running<steps::Prod, steps::ProdF32>(
+                    lay, column, v,
+                    [&](auto& s, std::int64_t g) { s.mul(v.get_double(g)); });
+            if (v.kind() == Kind::Unsigned) {
                 Column<std::uint64_t> out(lay.n);
                 running_pass<steps::ProdU64>(
                     lay, v, out, [&](steps::ProdU64& s, std::int64_t g) {
@@ -335,22 +384,12 @@ dstd::Result<Series> running(const Layout& lay, const Series& column,
                     });
                 return out.series(TypeId::Uint64);
             }
-            if (v.kind() != Kind::Float) {
-                Column<std::int64_t> out(lay.n);
-                running_pass<steps::ProdI64>(
-                    lay, v, out, [&](steps::ProdI64& s, std::int64_t g) {
-                        s.mul(v.kind() == Kind::Unsigned
-                                  ? static_cast<std::int64_t>(v.get_uint(g))
-                                  : v.get_int(g));
-                    });
-                return out.series(TypeId::Int64);
-            }
-            Column<double> out(lay.n);
-            running_pass<steps::Prod>(lay, v, out,
-                                      [&](steps::Prod& s, std::int64_t g) {
-                                          s.mul(v.get_double(g));
-                                      });
-            return out.series(TypeId::Float64);
+            Column<std::int64_t> out(lay.n);
+            running_pass<steps::ProdI64>(
+                lay, v, out, [&](steps::ProdI64& s, std::int64_t g) {
+                    s.mul(v.get_int(g));
+                });
+            return out.series(TypeId::Int64);
         }
         default: {  // RunningMin, RunningMax
             dstd::Vector<std::int64_t> source(static_cast<std::size_t>(lay.n),
@@ -401,33 +440,19 @@ dstd::Result<Series> delta(const Layout& lay, const Series& column) {
     if (!view) return view.error();
     const ColumnReader& v = *view;
     if (auto ok = numeric(v, "DELTA/RATE"); !ok) return ok.error();
-    const bool floating = v.kind() == Kind::Float;
-    Column<double> fout(floating ? lay.n : 0);
-    Column<std::int64_t> iout(floating ? 0 : lay.n);
+    // A difference is the column's difference type: Float32 for int8 and int16,
+    // Float64 for every other integer, a float its own width and a temporal
+    // column's ticks as Int64. A number is exact in 128 bits and rounded once
+    // by the output width; ticks past Int64 are an error.
+    const TypeId out = diff_type(column.type());
     bool overflowed = false;
-    lay.for_each_with_prev([&](std::int64_t r, std::int64_t g,
-                               std::int64_t prev) {
-        if (prev < 0 || v.is_null(g) || v.is_null(prev)) {
-            if (floating)
-                fout.null(r);
-            else
-                iout.null(r);
-            return;
-        }
-        if (floating) {
-            fout.set(r, steps::delta_f64(v.get_double(g), v.get_double(prev)));
-            return;
-        }
-        std::int64_t diff = 0;
-        const bool fits =
-            v.kind() == Kind::Unsigned
-                ? steps::delta_u64(v.get_uint(g), v.get_uint(prev), diff)
-                : steps::delta_i64(v.get_int(g), v.get_int(prev), diff);
-        if (!fits) overflowed = true;
-        iout.set(r, diff);
-    });
+    if (out == TypeId::Float32)
+        return delta_column<float>(lay, v, out, overflowed);
+    if (out == TypeId::Float64)
+        return delta_column<double>(lay, v, out, overflowed);
+    Series ticks = delta_column<std::int64_t>(lay, v, out, overflowed);
     if (overflowed) return overflow_error("DELTA", "int64");
-    return floating ? fout.series(TypeId::Float64) : iout.series(TypeId::Int64);
+    return ticks;
 }
 
 dstd::Result<ColumnReader> time_reader(const Series& time) {

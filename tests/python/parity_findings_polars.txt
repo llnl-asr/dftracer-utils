@@ -243,3 +243,10 @@ str.count_matches#1[S] | semantics | [dtype] int64 vs uint32
 str.join#1[S] | engine | [error] ours raised DFTUtilsValueError: list_join: not a List column of strings
 str.encode#1[S] | engine | [error] ours raised ValueError: encode: only utf-8 is supported, not 'hex'
 dt.total_seconds#1[D] | semantics | [dtype] float64 vs int64
+series.diff#1[I] | semantics | [dtype] float64 vs int64: an integer diff gives a float, as pandas
+series.diff#2[I] | semantics | [dtype] float64 vs int64: an integer diff gives a float, as pandas
+expr.diff#1[I] | semantics | [dtype] r: float64 vs int64: an integer diff gives a float, as pandas
+series.forward_fill#1[F] | semantics | [values] a fill goes over NaN, as pandas; polars keeps NaN
+series.backward_fill#1[F] | semantics | [values] a fill goes over NaN, as pandas; polars keeps NaN
+expr.forward_fill#1[F] | semantics | [values] r: a fill goes over NaN, as pandas; polars keeps NaN
+expr.backward_fill#1[F] | semantics | [values] r: a fill goes over NaN, as pandas; polars keeps NaN

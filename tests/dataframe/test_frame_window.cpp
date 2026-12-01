@@ -374,7 +374,7 @@ TEST_CASE("window - delta discrete difference, first row null") {
     REQUIRE(out.num_columns() == 4);
     CHECK(out.names[3] == "d");
     REQUIRE(out.num_rows() == 3);
-    CHECK(ints(out, "d") == Col{dstd::nullopt, 5, -2});
+    CHECK(dbls(out, "d") == Vals{dstd::nullopt, 5.0, -2.0});
 }
 
 TEST_CASE("window - delta on unsigned column yields signed negative") {
@@ -383,9 +383,9 @@ TEST_CASE("window - delta on unsigned column yields signed negative") {
                                 span_of<std::uint64_t>({100, 30, 45}));
     const DataFrame out = win_po(in, {spec(WindowFunc::Delta, "v", "d")});
     REQUIRE(out.num_columns() == 4);
-    CHECK(out.columns[3].type() == TypeId::Int64);
+    CHECK(out.columns[3].type() == TypeId::Float64);
     REQUIRE(out.num_rows() == 3);
-    CHECK(ints(out, "d") == Col{dstd::nullopt, -70, 15});
+    CHECK(dbls(out, "d") == Vals{dstd::nullopt, -70.0, 15.0});
 }
 
 TEST_CASE("window - rate on a decreasing unsigned column is correct") {
@@ -406,8 +406,8 @@ TEST_CASE("window - delta resets per partition and nulls on null endpoint") {
               span_of<std::int64_t>({1, 2, 3, 1, 2}), {10, {}, 20, 5, 7});
     const DataFrame out = win_po(in, {spec(WindowFunc::Delta, "v", "d")});
     REQUIRE(out.num_rows() == 5);
-    CHECK(ints(out, "d") ==
-          Col{dstd::nullopt, dstd::nullopt, dstd::nullopt, dstd::nullopt, 2});
+    CHECK(dbls(out, "d") == Vals{dstd::nullopt, dstd::nullopt, dstd::nullopt,
+                                 dstd::nullopt, 2.0});
 }
 
 TEST_CASE("window - rate over time, zero dt yields null") {
@@ -517,7 +517,7 @@ TEST_CASE("window - delta determinism across input order") {
     const DataFrame ob = win_po(b, specs);
     REQUIRE(oa.num_rows() == 3);
     REQUIRE(ob.num_rows() == 3);
-    CHECK(ints(oa, "d") == ints(ob, "d"));
+    CHECK(dbls(oa, "d") == dbls(ob, "d"));
 }
 
 TEST_CASE("window - delta carries a list<utf8> column through") {
@@ -529,7 +529,7 @@ TEST_CASE("window - delta carries a list<utf8> column through") {
     REQUIRE(out.num_rows() == 2);
     CHECK(str_list(out, "tags", 0) == dstd::Vector<dstd::String>{"p", "q"});
     CHECK(str_list(out, "tags", 1) == dstd::Vector<dstd::String>{"r"});
-    CHECK(ints(out, "d") == Col{dstd::nullopt, 5});
+    CHECK(dbls(out, "d") == Vals{dstd::nullopt, 5.0});
 }
 
 TEST_CASE("window - frame_sum rows between 1 preceding and 1 following") {
@@ -1474,7 +1474,9 @@ TEST_CASE("window - randomized frames match a naive per-row reference") {
                     }),
                 !integral);
             add(specs, want,
-                spec(WindowFunc::Delta, n, dstd::fmt<"delta_{}">(n)), vc.type,
+                spec(WindowFunc::Delta, n, dstd::fmt<"delta_{}">(n)),
+                // A difference is the column's difference type, a float.
+                TypeId::Float64,
                 per_row(s,
                         [&v](const Part& part, std::size_t i) -> Val {
                             if (i == 0) return Val{};
@@ -1601,31 +1603,33 @@ TEST_CASE("window - frame_sum of uint64 values past 2^63 slides exactly") {
     CHECK(uints(out, "fs") == UCol{BIG, BIG + 5, 11, 13});
 }
 
-TEST_CASE("window - delta is exact int64 or an error") {
+TEST_CASE("window - delta is exact for any pair of 64-bit cells") {
     const DataFrame near =
         make3u(span_of<std::int64_t>({1, 1}), span_of<std::int64_t>({1, 2}),
                span_of<std::uint64_t>({BIG + 5, BIG}));
-    CHECK(ints(win_po(near, {spec(WindowFunc::Delta, "v", "d")}), "d") ==
-          Col{dstd::nullopt, -5});
+    CHECK(dbls(win_po(near, {spec(WindowFunc::Delta, "v", "d")}), "d") ==
+          Vals{dstd::nullopt, -5.0});
+    // A difference past int64 is exact in 128 bits and rounded once into the
+    // Float64 the column's difference type gives, so it never overflows.
     for (const auto& values : {dstd::Vector<std::uint64_t>{0, UINT64_MAX},
                                dstd::Vector<std::uint64_t>{0, BIG}}) {
         const DataFrame in = make3u(span_of<std::int64_t>({1, 1}),
                                     span_of<std::int64_t>({1, 2}), values);
-        const dstd::String e = overflow_of(dataframe::window(
-            in, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-            span_of<dftracer::utils::dataframe::WindowColumn>(
-                {spec(WindowFunc::Delta, "v", "d")})));
-        CHECK(e.find("DELTA") != dstd::String::npos);
+        const Vals d =
+            dbls(win_po(in, {spec(WindowFunc::Delta, "v", "d")}), "d");
+        REQUIRE(d.size() == 2);
+        CHECK_FALSE(d[0].has_value());
+        REQUIRE(d[1].has_value());
+        CHECK(*d[1] == doctest::Approx(static_cast<double>(values[1])));
     }
     const DataFrame signed_in =
         make3(span_of<std::int64_t>({1, 1}), span_of<std::int64_t>({1, 2}),
               {INT64_MIN, INT64_MAX});
-    CHECK(overflow_of(dataframe::window(
-                          signed_in, span_of<dstd::String>({"p"}),
-                          span_of<dstd::String>({"o"}),
-                          span_of<dftracer::utils::dataframe::WindowColumn>(
-                              {spec(WindowFunc::Delta, "v", "d")})))
-              .find("DELTA") != dstd::String::npos);
+    const Vals d =
+        dbls(win_po(signed_in, {spec(WindowFunc::Delta, "v", "d")}), "d");
+    REQUIRE(d.size() == 2);
+    REQUIRE(d[1].has_value());
+    CHECK(*d[1] == doctest::Approx(18446744073709551616.0));
 }
 
 TEST_CASE("window - sliding integer sums equal a 128-bit reference") {

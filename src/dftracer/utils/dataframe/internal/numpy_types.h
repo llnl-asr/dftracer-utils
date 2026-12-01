@@ -75,6 +75,29 @@ constexpr TypeId numpy_result_type(TypeId a, TypeId b) noexcept {
                      : TypeId::Float64;
 }
 
+/// The type a running sum or a running product gives a column of type @p t,
+/// as pandas gives it: an integer takes the 64-bit type of its sign, because a
+/// sum of Uint8 cells passes 255, and a float keeps its own width. A duration
+/// scans as the ticks it already counts, so it keeps its type too.
+constexpr TypeId running_type(TypeId t) noexcept {
+    if (is_signed_int_id(t)) return TypeId::Int64;
+    if (is_unsigned_int_id(t)) return TypeId::Uint64;
+    return t;
+}
+
+/// The type a difference gives, as pandas gives it: a float keeps its width,
+/// int8 and int16 give a Float32 and every other integer a Float64, since the
+/// difference of two 64-bit cells passes int64. A temporal column differs by
+/// the Int64 ticks its window plan subtracts, so that is what the fall-through
+/// answers.
+constexpr TypeId diff_type(TypeId t) noexcept {
+    if (t == TypeId::Int8 || t == TypeId::Int16) return TypeId::Float32;
+    if (is_float_id(t)) return t;
+    if (t == TypeId::Int32 || t == TypeId::Int64 || is_unsigned_int_id(t))
+        return TypeId::Float64;
+    return TypeId::Int64;
+}
+
 /// The type a kernel computes a @p result typed op in: Float32 for Float16
 /// (numpy's half loops compute in float and round back), else the type.
 constexpr TypeId compute_type(TypeId result) noexcept {

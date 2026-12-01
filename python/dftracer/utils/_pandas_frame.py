@@ -373,19 +373,19 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
 
     def pct_change(self) -> DataFrame:
         """``c / o - 1`` per integer, float or Duration column (the ratio of
-        its ticks), Float64 or Float32 for a Float32 column, as pandas gives.
-        A date, time or timestamp column raises ``TypeError``, as pandas
-        raises. A Bool or Float16 column raises ``TypeError`` too: the kernel
-        takes neither (pandas gives float16, and object or ZeroDivisionError
+        its ticks), Float64 or Float32 for a Float32 column and Float16 for a
+        Float16 one, as pandas gives. A date, time or timestamp column raises
+        ``TypeError``, as pandas raises. A Bool column raises ``TypeError`` too:
+        the kernel does not take it (pandas gives object or ZeroDivisionError
         on Bool). A text column is kept as it is, as ``diff`` and ``cumsum``
         keep it."""
         out: dict[str, Series] = {}
         for name in self.columns:
             s = self._col(name)
             kind = s.dtype
-            if kind in (DType.BOOL, DType.FLOAT16) or (kind.is_temporal and kind != DType.DURATION):
+            if kind == DType.BOOL or (kind.is_temporal and kind != DType.DURATION):
                 raise TypeError(f"pct_change takes no {kind.name.lower()} column ({name!r})")
-            if kind.is_numeric or kind == DType.DURATION:
+            if is_numeric_series(s) or kind == DType.DURATION:
                 out[name] = s.pct_change()
         return self._rebuild(out)
 

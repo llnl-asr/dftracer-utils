@@ -199,3 +199,8 @@ pandas<3.1:series.map#1[I] | semantics | pandas before 3.1: [dtype] int64 vs flo
 pandas<3.1:series.map#1[F] | semantics | pandas before 3.1: [values] [2.5, None, 4.0, -1.5, 4.0, 1.0] vs [2.5, nan, 4.0, -1.5, 4.0, 1.0]
 pandas<3.1:frame.map#1[N] | semantics | pandas before 3.1: [dtype] a: int64 vs float64
 
+series.diff#1[I] | semantics | an integer diff gives a float on every path, as pandas gives with numpy dtypes; pandas' nullable Int64 keeps Int64
+series.diff#2[I] | semantics | an integer diff gives a float on every path, as pandas gives with numpy dtypes; pandas' nullable Int64 keeps Int64
+series.diff#3[I] | semantics | an integer diff gives a float on every path, as pandas gives with numpy dtypes; pandas' nullable Int64 keeps Int64
+frame.diff#1[N] | semantics | an integer diff gives a float on every path, as pandas gives with numpy dtypes; pandas' nullable Int64 keeps Int64
+groupby.diff#1[G] | semantics | an integer diff gives a float on every path, as pandas gives with numpy dtypes; pandas' nullable Int64 keeps Int64

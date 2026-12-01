@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/temporal_arith.h>
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
@@ -9,6 +11,7 @@
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -790,6 +793,31 @@ void diff_one(const dftu_series& a, void* ov, std::uint8_t* valid) {
     lag_step_one<T, T>(a, ov, valid, [](T c, T o) { return wrap_sub(c, o); });
 }
 
+// The float a difference of `T` gives: Float32 for int8 and int16, Float64 for
+// every other integer, as pandas gives it (see diff_type).
+template <class T>
+using DiffOut =
+    std::conditional_t<std::is_signed_v<T> && sizeof(T) < 4, float, double>;
+
+// The exact difference of two cells, rounded once into the float it gives: two
+// 64-bit cells differ by more than int64 holds. The dispatch also builds the
+// float types, which never run here.
+template <class T>
+DiffOut<T> exact_diff(T c, T o) {
+    using R = DiffOut<T>;
+    if constexpr (!std::is_integral_v<T>)
+        return static_cast<R>(c) - static_cast<R>(o);
+    else if constexpr (sizeof(T) < 8)
+        return static_cast<R>(std::int64_t{c} - std::int64_t{o});
+    else
+        return static_cast<R>(dstd::int128_t(c) - dstd::int128_t(o));
+}
+
+template <class T>
+void diff_wide_one(const dftu_series& a, void* ov, std::uint8_t* valid) {
+    lag_step_one<T, DiffOut<T>>(a, ov, valid, exact_diff<T>);
+}
+
 // A date or time difference as the Duration ticks it carries: `scale` turns
 // the column's own tick into the output's (a Date32's day is 86400 seconds,
 // every other temporal column already counts its own unit).
@@ -816,38 +844,113 @@ void pctchange_one(const dftu_series& a, void* ov, std::uint8_t* valid) {
     });
 }
 
-// Null-free data-only variants: no per-row validity branch, so the compiler
-// auto-vectorizes the subtract/divide. The caller fills validity in bulk (all
-// rows valid except row 0). This is what makes diff/pct fast on a dense column.
-template <class T>
-void diff_data_one(const dftu_series& a, void* ov) {
-    T* out = static_cast<T*>(ov);
+// The null-free form of lag_step_one: no per-row validity branch, so the
+// compiler auto-vectorizes the step. The caller fills validity in bulk (every
+// row valid but row 0). This is what makes diff/pct fast on a dense column.
+template <class T, class R, class Step>
+void lag_data_one(const dftu_series& a, void* ov, Step step) {
+    R* out = static_cast<R*>(ov);
     const T* in = reinterpret_cast<const T*>(a.data.data());
-    if (a.length > 0) out[0] = T{0};
-    for (std::int64_t i = 1; i < a.length; ++i)
-        out[i] = wrap_sub(in[i], in[i - 1]);
+    if (a.length > 0) out[0] = R{0};
+    for (std::int64_t i = 1; i < a.length; ++i) out[i] = step(in[i], in[i - 1]);
 }
 
-// The null-free form of diff_ticks_one.
+template <class T>
+void diff_data_one(const dftu_series& a, void* ov) {
+    lag_data_one<T, T>(a, ov, [](T c, T o) { return wrap_sub(c, o); });
+}
+
+template <class T>
+void diff_wide_data_one(const dftu_series& a, void* ov) {
+    lag_data_one<T, DiffOut<T>>(a, ov, exact_diff<T>);
+}
+
 template <class T>
 void diff_ticks_data_one(const dftu_series& a, void* ov, std::int64_t scale) {
-    auto* out = static_cast<std::int64_t*>(ov);
-    const T* in = reinterpret_cast<const T*>(a.data.data());
-    if (a.length > 0) out[0] = 0;
-    for (std::int64_t i = 1; i < a.length; ++i)
-        out[i] = wrap_sub(static_cast<std::int64_t>(in[i]),
-                          static_cast<std::int64_t>(in[i - 1])) *
-                 scale;
+    lag_data_one<T, std::int64_t>(a, ov, [scale](T c, T o) {
+        return wrap_sub(static_cast<std::int64_t>(c),
+                        static_cast<std::int64_t>(o)) *
+               scale;
+    });
 }
 
 template <class T>
 void pctchange_data_one(const dftu_series& a, void* ov) {
     using R = PctOut<T>;
-    R* out = static_cast<R*>(ov);
-    const T* in = reinterpret_cast<const T*>(a.data.data());
-    if (a.length > 0) out[0] = R{0};
-    for (std::int64_t i = 1; i < a.length; ++i)
-        out[i] = static_cast<R>(in[i]) / static_cast<R>(in[i - 1]) - R{1};
+    lag_data_one<T, R>(a, ov, [](T c, T o) {
+        return static_cast<R>(c) / static_cast<R>(o) - R{1};
+    });
+}
+
+// A Float16 column has no lane type: its scans run in float and round each
+// step back to binary16, which is what numpy's float16 accumulate gives (the
+// sum of 2048 and three ones stays 2048).
+template <class Step>
+void cumhalf_one(const dftu_series& a, void* ov, float acc, Step step) {
+    auto* out = static_cast<std::uint16_t*>(ov);
+    const auto* in = reinterpret_cast<const std::uint16_t*>(a.data.data());
+    for (std::int64_t i = 0; i < a.length; ++i) {
+        if (is_valid(a, i))
+            acc = half_to_float(float_to_half(step(acc, half_to_float(in[i]))));
+        out[i] = float_to_half(acc);
+    }
+}
+
+void cumsum_half_one(const dftu_series& a, void* ov) {
+    cumhalf_one(a, ov, 0.0f, [](float x, float y) { return x + y; });
+}
+
+void cumprod_half_one(const dftu_series& a, void* ov) {
+    cumhalf_one(a, ov, 1.0f, [](float x, float y) { return x * y; });
+}
+
+// Running max/min of a half column compare as floats: -2 has the larger bit
+// pattern but the smaller value.
+template <bool IsMax>
+void cumextreme_half_one(const dftu_series& a, void* ov) {
+    auto* out = static_cast<std::uint16_t*>(ov);
+    const auto* in = reinterpret_cast<const std::uint16_t*>(a.data.data());
+    std::uint16_t acc = 0;
+    bool seen = false;
+    for (std::int64_t i = 0; i < a.length; ++i) {
+        if (is_valid(a, i)) {
+            const std::uint16_t v = in[i];
+            if (!seen) {
+                acc = v;
+                seen = true;
+            } else if (IsMax ? half_to_float(v) > half_to_float(acc)
+                             : half_to_float(v) < half_to_float(acc)) {
+                acc = v;
+            }
+        }
+        out[i] = acc;
+    }
+}
+
+void cummax_half_one(const dftu_series& a, void* ov) {
+    cumextreme_half_one<true>(a, ov);
+}
+
+void cummin_half_one(const dftu_series& a, void* ov) {
+    cumextreme_half_one<false>(a, ov);
+}
+
+void diff_half_one(const dftu_series& a, void* ov, std::uint8_t* valid) {
+    lag_step_one<std::uint16_t, std::uint16_t>(
+        a, ov, valid, [](std::uint16_t c, std::uint16_t o) {
+            return float_to_half(half_to_float(c) - half_to_float(o));
+        });
+}
+
+// The ratio rounds to binary16 before the minus one, as pandas gives it: 1/3
+// is 0.33325, and 0.33325 - 1 is -0.666992.
+void pctchange_half_one(const dftu_series& a, void* ov, std::uint8_t* valid) {
+    lag_step_one<std::uint16_t, std::uint16_t>(
+        a, ov, valid, [](std::uint16_t c, std::uint16_t o) {
+            const float ratio = half_to_float(
+                float_to_half(half_to_float(c) / half_to_float(o)));
+            return float_to_half(ratio - 1.0f);
+        });
 }
 
 // Mark every row valid except row 0 (diff/pct's only structural null on a
@@ -886,6 +989,23 @@ void attach_bitmap(dftu_series* out, BufferView vbuf) {
         dstd::bits::popcount_bytes(vbuf.data(), nbytes));
     out->validity = std::move(vbuf);
     out->null_count = out->length - valid;
+}
+
+// A lag kernel takes a flat column of numbers other than Bool, or of ticks.
+bool lag_operand(const dftu_series& a, bool ticks) {
+    return a.encoding == Encoding::Flat &&
+           (ticks || (is_numeric(a.type) && a.type != TypeId::Bool));
+}
+
+// A Float16 lag column of `a` filled by `fill`, with the first row and each
+// row next to a null left null.
+dftu_series* half_lag(const dftu_series& a,
+                      void (*fill)(const dftu_series&, void*, std::uint8_t*)) {
+    dftu_series* out = alloc_like(&a, false);
+    auto vbuf = new_bitmap(a.length);
+    fill(a, writable(out->data), writable(vbuf));
+    attach_bitmap(out, std::move(vbuf));
+    return out;
 }
 
 // Allocate a Float64 output of length a.length (no validity) and widen a's
@@ -1052,6 +1172,30 @@ bool extreme_temporal(TypeId t) {
     return dftracer::utils::dataframe::is_temporal_type(t);
 }
 bool no_temporal(TypeId) { return false; }
+// A running sum or product of a narrow integer takes the 64-bit type of its
+// sign; a running extreme keeps the column's own type.
+TypeId widen_running(TypeId t) { return running_type(t); }
+TypeId keep_type(TypeId t) { return t; }
+
+// A narrow integer column copied into the 64-bit type of its sign, so a scan
+// of it runs on the whole width pandas sums it in and cannot overflow.
+template <class T>
+void widen_cells(const dftu_series& a, void* ov) {
+    using W =
+        std::conditional_t<std::is_signed_v<T>, std::int64_t, std::uint64_t>;
+    W* out = static_cast<W*>(ov);
+    const T* in = reinterpret_cast<const T*>(a.data.data());
+    for (std::int64_t i = 0; i < a.length; ++i) out[i] = static_cast<W>(in[i]);
+}
+
+// `a` seen through its widened output buffer, so a scalar scan reads the rows
+// it writes in place and allocates nothing.
+dftu_series widened_view(const dftu_series& a, const dftu_series* out) {
+    dftu_series view = a;
+    view.type = out->type;
+    view.data = out->data;
+    return view;
+}
 
 // A Bool column scans as Int64, as the group transforms count its trues: a
 // running sum or product stays Int64, a running max or min is a Bool again.
@@ -1073,43 +1217,66 @@ dftu_series* bool_scan(const dftu_series* a,
 // The running scans skip a null and keep the row null (pandas / polars). A
 // dense column takes the SIMD scan and a column with nulls the scalar one. A
 // temporal type that `temporal` takes scans as its physical integer and keeps
-// its type, and a Bool scans as Int64 (see bool_scan).
-#define DFTRACER_UTILS_CUM_SCAN_ENTRY(entry, kernel, one, temporal, bool_out) \
-    dftu_series* entry(const dftu_series* a) {                                \
-        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                          \
-                                                                              \
-        using namespace dftracer::utils::dataframe;                           \
-        const bool ticks = temporal(a->type);                                 \
-        if (a->type == TypeId::Bool && a->encoding == Encoding::Flat)         \
-            return bool_scan(a, entry, bool_out);                             \
-        if (a->encoding != Encoding::Flat ||                                  \
-            (!ticks && (!is_numeric(a->type) || a->type == TypeId::Bool)))    \
-            return nullptr;                                                   \
-        const TypeId phys = physical_type(a->type);                           \
-        dftu_series* out = alloc_like(a, true);                               \
-        if (ticks) keep_time_params(out, a);                                  \
-        if (!a->validity.block()) {                                           \
-            HWY_DYNAMIC_DISPATCH(kernel)                                      \
-            (static_cast<std::int32_t>(phys), a->data.data(),                 \
-             writable(out->data), static_cast<std::size_t>(a->length));       \
-        } else {                                                              \
-            DFTRACER_UTILS_NUMERIC_DISPATCH(phys, one, *a,                    \
-                                            writable(out->data))              \
-        }                                                                     \
-        return out;                                                           \
+// its type, a Bool scans as Int64 (see bool_scan), a Float16 column has no lane
+// type, so it scans through `half`, and a narrow integer scans into the 64-bit
+// type `widen` names.
+#define DFTRACER_UTILS_CUM_SCAN_ENTRY(entry, kernel, one, half, temporal,  \
+                                      bool_out, widen)                     \
+    dftu_series* entry(const dftu_series* a) {                             \
+        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                       \
+                                                                           \
+        using namespace dftracer::utils::dataframe;                        \
+        if (a->type == TypeId::Float16 && a->encoding == Encoding::Flat) { \
+            dftu_series* out = alloc_like(a, true);                        \
+            half(*a, writable(out->data));                                 \
+            return out;                                                    \
+        }                                                                  \
+        const bool ticks = temporal(a->type);                              \
+        if (a->type == TypeId::Bool && a->encoding == Encoding::Flat)      \
+            return bool_scan(a, entry, bool_out);                          \
+        if (a->encoding != Encoding::Flat ||                               \
+            (!ticks && (!is_numeric(a->type) || a->type == TypeId::Bool))) \
+            return nullptr;                                                \
+        const TypeId phys = physical_type(a->type);                        \
+        const TypeId to = widen(a->type);                                  \
+        const TypeId lane = to == a->type ? phys : to;                     \
+        dftu_series* out =                                                 \
+            to == a->type                                                  \
+                ? alloc_like(a, true)                                      \
+                : new_flat_like(*a, to, buffer_bytes(to, a->length));      \
+        if (ticks) keep_time_params(out, a);                               \
+        if (to != a->type)                                                 \
+            DFTRACER_UTILS_NUMERIC_DISPATCH(phys, widen_cells, *a,         \
+                                            writable(out->data))           \
+        if (!a->validity.block()) {                                        \
+            HWY_DYNAMIC_DISPATCH(kernel)                                   \
+            (static_cast<std::int32_t>(lane),                              \
+             to == a->type ? a->data.data() : out->data.data(),            \
+             writable(out->data), static_cast<std::size_t>(a->length));    \
+        } else {                                                           \
+            std::uint8_t* const dst = writable(out->data);                 \
+            const dftu_series wide =                                       \
+                to == a->type ? *a : widened_view(*a, out);                \
+            DFTRACER_UTILS_NUMERIC_DISPATCH(lane, one, wide, dst)          \
+        }                                                                  \
+        return out;                                                        \
     }
 
 DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cumsum, CumSumKernel, cumsum_one,
-                              cumsum_temporal, false)
+                              cumsum_half_one, cumsum_temporal, false,
+                              widen_running)
 
 DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cummax, CumMaxKernel, cummax_one,
-                              extreme_temporal, true)
+                              cummax_half_one, extreme_temporal, true,
+                              keep_type)
 
 DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cummin, CumMinKernel, cummin_one,
-                              extreme_temporal, true)
+                              cummin_half_one, extreme_temporal, true,
+                              keep_type)
 
 DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cum_prod, CumProdKernel, cumprod_one,
-                              no_temporal, false)
+                              cumprod_half_one, no_temporal, false,
+                              widen_running)
 #undef DFTRACER_UTILS_CUM_SCAN_ENTRY
 
 constexpr std::int64_t CUM_ONE_SCAN_GRAIN = 1 << 20;
@@ -1151,10 +1318,14 @@ dftu_series* dftu_series_diff(const dftu_series* a) {
     // or Time64 of its own unit, a Date32 in seconds (a day is 86400 of them)
     // and a Date64 in milliseconds, as pandas gives.
     const bool ticks = is_temporal_type(a->type);
-    if (a->encoding != Encoding::Flat ||
-        (!ticks && (!is_numeric(a->type) || a->type == TypeId::Bool)))
-        return nullptr;
+    if (a->type == TypeId::Float16 && a->encoding == Encoding::Flat)
+        return half_lag(*a, diff_half_one);
+    if (!lag_operand(*a, ticks)) return nullptr;
     const TypeId phys = physical_type(a->type);
+    // A difference is the column's difference type (diff_type): Float32 for
+    // int8 and int16, Float64 for every other integer and a float its own
+    // width. It never wraps: it is exact in 128 bits and rounded once.
+    const bool wide = !ticks && !is_float_id(a->type);
     dftu_series* out;
     std::int64_t scale = 1;
     if (ticks) {
@@ -1164,6 +1335,9 @@ dftu_series* dftu_series_diff(const dftu_series* a) {
         const TimeUnit unit = date_diff_unit(a->type, a->time_unit());
         out->set_time_unit(unit);
         scale = tick_nanos(a->type, a->time_unit()) / nanos_per_unit(unit);
+    } else if (wide) {
+        const TypeId to = diff_type(a->type);
+        out = new_flat_like(*a, to, buffer_bytes(to, a->length));
     } else {
         out = alloc_like(a, false);
     }
@@ -1175,6 +1349,9 @@ dftu_series* dftu_series_diff(const dftu_series* a) {
         if (ticks) {
             DFTRACER_UTILS_NUMERIC_DISPATCH(phys, diff_ticks_data_one, *a,
                                             writable(out->data), scale)
+        } else if (wide) {
+            DFTRACER_UTILS_NUMERIC_DISPATCH(phys, diff_wide_data_one, *a,
+                                            writable(out->data))
         } else {
             DFTRACER_UTILS_NUMERIC_DISPATCH(phys, diff_data_one, *a,
                                             writable(out->data))
@@ -1186,6 +1363,9 @@ dftu_series* dftu_series_diff(const dftu_series* a) {
             DFTRACER_UTILS_NUMERIC_DISPATCH(phys, diff_ticks_one, *a,
                                             writable(out->data), writable(vbuf),
                                             scale)
+        } else if (wide) {
+            DFTRACER_UTILS_NUMERIC_DISPATCH(phys, diff_wide_one, *a,
+                                            writable(out->data), writable(vbuf))
         } else {
             DFTRACER_UTILS_NUMERIC_DISPATCH(phys, diff_one, *a,
                                             writable(out->data), writable(vbuf))
@@ -1202,9 +1382,9 @@ dftu_series* dftu_series_pct_change(const dftu_series* a) {
     // A Duration changes by the ratio of its ticks, as pandas gives; its
     // physical Int64 is a numeric dispatch type.
     const bool ticks = a->type == TypeId::Duration;
-    if (a->encoding != Encoding::Flat ||
-        (!ticks && (!is_numeric(a->type) || a->type == TypeId::Bool)))
-        return nullptr;
+    if (a->type == TypeId::Float16 && a->encoding == Encoding::Flat)
+        return half_lag(*a, pctchange_half_one);
+    if (!lag_operand(*a, ticks)) return nullptr;
     const TypeId phys = physical_type(a->type);
     const TypeId to =
         a->type == TypeId::Float32 ? TypeId::Float32 : TypeId::Float64;

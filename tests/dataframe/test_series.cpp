@@ -3151,8 +3151,9 @@ TEST_SUITE("vec") {
         Series d = dataframe::diff(c);
         REQUIRE(d.length() == 4);
         CHECK(d.is_null(0));
-        CHECK(d.data<std::int64_t>()[1] == 3);
-        CHECK(d.data<std::int64_t>()[2] == -4);
+        REQUIRE(d.type() == TypeId::Float64);
+        CHECK(d.data<double>()[1] == 3.0);
+        CHECK(d.data<double>()[2] == -4.0);
 
         Series pc = dataframe::pct_change(c);
         CHECK(pc.type() == TypeId::Float64);
@@ -3259,8 +3260,9 @@ TEST_SUITE("vec") {
             big[i] = static_cast<std::int64_t>(i * 3);
         Series bd = dataframe::diff(Series::flat_i64(big.data(), 100));
         CHECK(bd.is_null(0));
-        CHECK(bd.data<std::int64_t>()[1] == 3);
-        CHECK(bd.data<std::int64_t>()[99] == 3);
+        REQUIRE(bd.type() == TypeId::Float64);
+        CHECK(bd.data<double>()[1] == 3.0);
+        CHECK(bd.data<double>()[99] == 3.0);
 
         dstd::Vector<double> bf(100);
         for (std::size_t i = 0; i < bf.size(); ++i)

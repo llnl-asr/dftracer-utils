@@ -2399,8 +2399,10 @@ TEST_SUITE("lazyframe") {
                         CHECK(got.names[c] == want.fields[c].name);
                         CHECK(got.columns[c].length() == 0);
                     }
-                    // v and the count are Int64, and so is every result.
-                    CHECK(got.columns[0].type() == TypeId::Int64);
+                    // Every column keeps the type the composed plan declares:
+                    // Int64 for most, Float64 for a difference.
+                    for (std::size_t c = 0; c < want.fields.size(); ++c)
+                        CHECK(got.columns[c].type() == want.fields[c].type.id);
                     continue;
                 }
                 expect_frames_equal(got, run(composed.collect(64)));
@@ -2433,7 +2435,6 @@ TEST_SUITE("lazyframe") {
     TEST_CASE(
         "window op and native transform fail with the same overflow text") {
         const std::int64_t big = std::numeric_limits<std::int64_t>::max();
-        const std::int64_t small = std::numeric_limits<std::int64_t>::min();
         const std::uint64_t ubig = std::numeric_limits<std::uint64_t>::max();
         const dstd::Vector<std::int64_t> k = {1, 1}, ord = {0, 1};
         struct Case {
@@ -2451,7 +2452,6 @@ TEST_SUITE("lazyframe") {
         };
         const dstd::Vector<std::int64_t> sum_i = {big, 1};
         const dstd::Vector<std::uint64_t> sum_u = {ubig, 1};
-        const dstd::Vector<std::int64_t> diff_i = {1, small};
         dstd::Vector<Case> cases;
         cases.push_back({"cumsum int64", frame(TypeId::Int64, sum_i.data()),
                          WindowFunc::RunningSum, GroupwiseOp::CumSum,
@@ -2459,9 +2459,6 @@ TEST_SUITE("lazyframe") {
         cases.push_back({"cumsum uint64", frame(TypeId::Uint64, sum_u.data()),
                          WindowFunc::RunningSum, GroupwiseOp::CumSum,
                          "window: RUNNING_SUM overflows uint64"});
-        cases.push_back({"diff int64", frame(TypeId::Int64, diff_i.data()),
-                         WindowFunc::Delta, GroupwiseOp::Diff,
-                         "window: DELTA overflows int64"});
         for (const Case& c : cases) {
             INFO(c.name);
             WindowColumn w{};
@@ -2593,9 +2590,9 @@ TEST_SUITE("lazyframe") {
                                  std::initializer_list<double> want) {
                 REQUIRE(got.size() >= want.size());
                 std::size_t i = 0;
-                for (const double w : want) {
+                for (const double x : want) {
                     INFO("row=" << i);
-                    CHECK((std::isnan(w) ? std::isnan(got[i]) : got[i] == w));
+                    CHECK((std::isnan(x) ? std::isnan(got[i]) : got[i] == x));
                     ++i;
                 }
             };

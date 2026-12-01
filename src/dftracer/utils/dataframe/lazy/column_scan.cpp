@@ -94,8 +94,14 @@ class ColumnScanCursor : public Cursor {
    private:
     MorselResult scan(Morsel&& m) {
         g_scan_morsels.fetch_add(1, std::memory_order_relaxed);
-        const Series col = m.columns[column_].share();
         const std::int64_t held = carry_.valid() ? carry_.length() : 0;
+        // A carried output wider than the column (a running sum of Int32 is
+        // Int64) meets the next morsel in its own type; the widened cells sum
+        // to the same values.
+        const Series col = held > 0 && carry_mode_ == Carry::Output &&
+                                   carry_.type() != m.columns[column_].type()
+                               ? m.columns[column_].cast(carry_.type())
+                               : m.columns[column_].share();
         Series whole;
         if (held > 0) {
             const dstd::Vector<const Series*> parts{&carry_, &col};

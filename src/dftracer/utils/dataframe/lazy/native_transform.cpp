@@ -286,7 +286,13 @@ class GroupTransformCore {
                 return NumClass::Signed;
             }
             case GroupwiseOp::FFill: {
-                if (!s.fill.step(ok, b, out)) out_ok = 0;
+                // A float NaN is a present value that pandas fills over.
+                const bool na = ok && cls == NumClass::Float && std::isnan(x);
+                if (!s.fill.step(ok && !na, b, out)) {
+                    // Nothing to fill with: a NaN keeps a NaN, a null a null.
+                    out = b;
+                    out_ok = na ? 1 : 0;
+                }
                 return cls;
             }
             default:

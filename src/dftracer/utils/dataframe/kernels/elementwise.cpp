@@ -2,6 +2,7 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
+#include <dftracer/utils/dataframe/internal/temporal_arith.h>
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/kernels/elementwise.h>
@@ -789,6 +790,19 @@ void diff_one(const dftu_series& a, void* ov, std::uint8_t* valid) {
     lag_step_one<T, T>(a, ov, valid, [](T c, T o) { return wrap_sub(c, o); });
 }
 
+// A date or time difference as the Duration ticks it carries: `scale` turns
+// the column's own tick into the output's (a Date32's day is 86400 seconds,
+// every other temporal column already counts its own unit).
+template <class T>
+void diff_ticks_one(const dftu_series& a, void* ov, std::uint8_t* valid,
+                    std::int64_t scale) {
+    lag_step_one<T, std::int64_t>(a, ov, valid, [scale](T c, T o) {
+        return wrap_sub(static_cast<std::int64_t>(c),
+                        static_cast<std::int64_t>(o)) *
+               scale;
+    });
+}
+
 // c / o - 1, rounded as pandas rounds it ((c - o) / o differs by an ulp), in
 // float for a Float32 column as pandas keeps it.
 template <class T>
@@ -812,6 +826,18 @@ void diff_data_one(const dftu_series& a, void* ov) {
     if (a.length > 0) out[0] = T{0};
     for (std::int64_t i = 1; i < a.length; ++i)
         out[i] = wrap_sub(in[i], in[i - 1]);
+}
+
+// The null-free form of diff_ticks_one.
+template <class T>
+void diff_ticks_data_one(const dftu_series& a, void* ov, std::int64_t scale) {
+    auto* out = static_cast<std::int64_t*>(ov);
+    const T* in = reinterpret_cast<const T*>(a.data.data());
+    if (a.length > 0) out[0] = 0;
+    for (std::int64_t i = 1; i < a.length; ++i)
+        out[i] = wrap_sub(static_cast<std::int64_t>(in[i]),
+                          static_cast<std::int64_t>(in[i - 1])) *
+                 scale;
 }
 
 template <class T>
@@ -1027,46 +1053,63 @@ bool extreme_temporal(TypeId t) {
 }
 bool no_temporal(TypeId) { return false; }
 
+// A Bool column scans as Int64, as the group transforms count its trues: a
+// running sum or product stays Int64, a running max or min is a Bool again.
+dftu_series* bool_scan(const dftu_series* a,
+                       dftu_series* (*scan)(const dftu_series*),
+                       bool back_to_bool) {
+    dftu_series* ints = dftu_series_cast(a, DFTU_TYPE_INT64);
+    if (!ints) return nullptr;
+    dftu_series* out = scan(ints);
+    dftu_series_free(ints);
+    if (!out || !back_to_bool) return out;
+    dftu_series* back = dftu_series_cast(out, DFTU_TYPE_BOOL);
+    dftu_series_free(out);
+    return back;
+}
+
 }  // namespace
 
 // The running scans skip a null and keep the row null (pandas / polars). A
 // dense column takes the SIMD scan and a column with nulls the scalar one. A
 // temporal type that `temporal` takes scans as its physical integer and keeps
-// its type.
-#define DFTRACER_UTILS_CUM_SCAN_ENTRY(entry, kernel, one, temporal)        \
-    dftu_series* entry(const dftu_series* a) {                             \
-        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                       \
-                                                                           \
-        using namespace dftracer::utils::dataframe;                        \
-        const bool ticks = temporal(a->type);                              \
-        if (a->encoding != Encoding::Flat ||                               \
-            (!ticks && (!is_numeric(a->type) || a->type == TypeId::Bool))) \
-            return nullptr;                                                \
-        const TypeId phys = physical_type(a->type);                        \
-        dftu_series* out = alloc_like(a, true);                            \
-        if (ticks) keep_time_params(out, a);                               \
-        if (!a->validity.block()) {                                        \
-            HWY_DYNAMIC_DISPATCH(kernel)                                   \
-            (static_cast<std::int32_t>(phys), a->data.data(),              \
-             writable(out->data), static_cast<std::size_t>(a->length));    \
-        } else {                                                           \
-            DFTRACER_UTILS_NUMERIC_DISPATCH(phys, one, *a,                 \
-                                            writable(out->data))           \
-        }                                                                  \
-        return out;                                                        \
+// its type, and a Bool scans as Int64 (see bool_scan).
+#define DFTRACER_UTILS_CUM_SCAN_ENTRY(entry, kernel, one, temporal, bool_out) \
+    dftu_series* entry(const dftu_series* a) {                                \
+        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                          \
+                                                                              \
+        using namespace dftracer::utils::dataframe;                           \
+        const bool ticks = temporal(a->type);                                 \
+        if (a->type == TypeId::Bool && a->encoding == Encoding::Flat)         \
+            return bool_scan(a, entry, bool_out);                             \
+        if (a->encoding != Encoding::Flat ||                                  \
+            (!ticks && (!is_numeric(a->type) || a->type == TypeId::Bool)))    \
+            return nullptr;                                                   \
+        const TypeId phys = physical_type(a->type);                           \
+        dftu_series* out = alloc_like(a, true);                               \
+        if (ticks) keep_time_params(out, a);                                  \
+        if (!a->validity.block()) {                                           \
+            HWY_DYNAMIC_DISPATCH(kernel)                                      \
+            (static_cast<std::int32_t>(phys), a->data.data(),                 \
+             writable(out->data), static_cast<std::size_t>(a->length));       \
+        } else {                                                              \
+            DFTRACER_UTILS_NUMERIC_DISPATCH(phys, one, *a,                    \
+                                            writable(out->data))              \
+        }                                                                     \
+        return out;                                                           \
     }
 
 DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cumsum, CumSumKernel, cumsum_one,
-                              cumsum_temporal)
+                              cumsum_temporal, false)
 
 DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cummax, CumMaxKernel, cummax_one,
-                              extreme_temporal)
+                              extreme_temporal, true)
 
 DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cummin, CumMinKernel, cummin_one,
-                              extreme_temporal)
+                              extreme_temporal, true)
 
 DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cum_prod, CumProdKernel, cumprod_one,
-                              no_temporal)
+                              no_temporal, false)
 #undef DFTRACER_UTILS_CUM_SCAN_ENTRY
 
 constexpr std::int64_t CUM_ONE_SCAN_GRAIN = 1 << 20;
@@ -1104,31 +1147,49 @@ dftu_series* dftu_series_diff(const dftu_series* a) {
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_diff(flat_a));
 
     using namespace dftracer::utils::dataframe;
-    // A Timestamp or a Duration differs by a Duration of its unit, as pandas
-    // gives; the ticks subtract as their physical Int64.
-    const bool ticks =
-        a->type == TypeId::Timestamp || a->type == TypeId::Duration;
+    // A temporal column differs by a Duration: a Timestamp, Duration, Time32
+    // or Time64 of its own unit, a Date32 in seconds (a day is 86400 of them)
+    // and a Date64 in milliseconds, as pandas gives.
+    const bool ticks = is_temporal_type(a->type);
     if (a->encoding != Encoding::Flat ||
         (!ticks && (!is_numeric(a->type) || a->type == TypeId::Bool)))
         return nullptr;
     const TypeId phys = physical_type(a->type);
-    dftu_series* out = alloc_like(a, false);
+    dftu_series* out;
+    std::int64_t scale = 1;
     if (ticks) {
-        out->type = TypeId::Duration;
-        out->set_time_unit(a->time_unit());
+        // A date or a time stores 4 bytes and its Duration takes 8.
+        out = new_flat_like(*a, TypeId::Duration,
+                            buffer_bytes(TypeId::Int64, a->length));
+        const TimeUnit unit = date_diff_unit(a->type, a->time_unit());
+        out->set_time_unit(unit);
+        scale = tick_nanos(a->type, a->time_unit()) / nanos_per_unit(unit);
+    } else {
+        out = alloc_like(a, false);
     }
     auto vbuf = new_bitmap(a->length);
     if (!a->validity.block()) {
         // Dense column: fill validity in bulk and let the branch-free data-only
         // diff auto-vectorize. null_count is exactly 1 (row 0).
         fill_valid_except_first(writable(vbuf), a->length);
-        DFTRACER_UTILS_NUMERIC_DISPATCH(phys, diff_data_one, *a,
-                                        writable(out->data))
+        if (ticks) {
+            DFTRACER_UTILS_NUMERIC_DISPATCH(phys, diff_ticks_data_one, *a,
+                                            writable(out->data), scale)
+        } else {
+            DFTRACER_UTILS_NUMERIC_DISPATCH(phys, diff_data_one, *a,
+                                            writable(out->data))
+        }
         out->validity = std::move(vbuf);
         out->null_count = a->length > 0 ? 1 : 0;
     } else {
-        DFTRACER_UTILS_NUMERIC_DISPATCH(phys, diff_one, *a, writable(out->data),
-                                        writable(vbuf))
+        if (ticks) {
+            DFTRACER_UTILS_NUMERIC_DISPATCH(phys, diff_ticks_one, *a,
+                                            writable(out->data), writable(vbuf),
+                                            scale)
+        } else {
+            DFTRACER_UTILS_NUMERIC_DISPATCH(phys, diff_one, *a,
+                                            writable(out->data), writable(vbuf))
+        }
         attach_bitmap(out, std::move(vbuf));
     }
     return out;

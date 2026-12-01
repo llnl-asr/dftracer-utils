@@ -2225,13 +2225,23 @@ TEST_SUITE("lazyframe") {
                 .lazy()
                 .group_by(keys)
                 .transform(GroupwiseOp::CumProd, 0, RankMethod::Average, true));
-        // A date has no difference here, so its diff fails too.
+        // A date differs by a Duration of seconds, as pandas gives.
         const dstd::Vector<std::int32_t> days = {1, 3, 0, 5, 8};
         DataFrame dates =
             test_types::frame({"k", "d"}, Series::flat_i64(k.data(), n),
                               Series::flat(TypeId::Date32, days.data(), n));
-        CHECK_FALSE(dates.lazy().group_by(keys).transform(
-            GroupwiseOp::Diff, 0, RankMethod::Average, true));
+        const DataFrame diffed =
+            run(dftu_utils_test::ok(
+                    dates.lazy().group_by(keys).transform(
+                        GroupwiseOp::Diff, 0, RankMethod::Average, true))
+                    .collect(64));
+        const Series& d = diffed.column("d");
+        REQUIRE(d.type() == TypeId::Duration);
+        CHECK(d.data_type().time_unit() == TimeUnit::Second);
+        CHECK(d.is_null(0));
+        CHECK(d.data<std::int64_t>()[1] == 2 * 86400);
+        CHECK(d.is_null(3));
+        CHECK(d.data<std::int64_t>()[4] == 3 * 86400);
     }
 
     TEST_CASE("group rank takes a Uint64 and running ops take a Bool") {

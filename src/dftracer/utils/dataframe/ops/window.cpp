@@ -2,6 +2,7 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
 #include <dftracer/utils/dataframe/internal/quantile_lerp.h>
@@ -247,7 +248,13 @@ Series positional(const Layout& lay, const Series& column,
                     break;
                 }
                 default: {  // FillForward
-                    fill.step(!column.is_null(lay.row(r)), lay.row(r), from);
+                    // A float NaN is a present value that pandas fills over,
+                    // so it counts as missing here. With no value to fill
+                    // with, the row keeps its own (a null or a NaN).
+                    const std::int64_t g = lay.row(r);
+                    const bool present = !cell_is_na(column.handle(), g);
+                    fill.step(present, g, from);
+                    if (from < 0) from = g;
                     break;
                 }
             }

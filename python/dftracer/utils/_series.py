@@ -1423,14 +1423,23 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
     def diff(self, n: int = 1, *, periods: int | None = None) -> Self:
         """Each value minus the one ``n`` rows before it (after it for a
         negative ``n``); the first ``n`` rows are null. ``periods`` is the
-        pandas spelling. A Timestamp or Duration column gives a Duration of
-        its unit; a date or time column raises ``TypeError``."""
+        pandas spelling. Every temporal column gives a Duration: a Timestamp,
+        Duration, Time32 or Time64 one of its own unit, a Date32 one in
+        seconds (a day is 86400 of them) and a Date64 one in milliseconds.
+        """
         refuse_scan(self.dtype, "diff", DIFF_TAKES)
         if periods is not None:
             n = periods
         if n == 1:
             return super().diff()
         return cast("Self", self - self.shift(n))
+
+    def pct_change(self) -> Series[float]:
+        """``c / o - 1`` over the rows before, rounded as pandas rounds it. A
+        Duration changes by the ratio of its ticks; a date, time or timestamp
+        column raises ``TypeError``, as pandas raises."""
+        refuse_scan(self.dtype, "pct_change", DURATION_ONLY)
+        return super().pct_change()
 
     def cum_sum(self) -> Self:
         """The running sum; a null row stays null. A Duration column sums its

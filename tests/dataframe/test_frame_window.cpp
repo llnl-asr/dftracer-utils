@@ -683,6 +683,32 @@ TEST_CASE(
                         dftracer::utils::common::ErrorCode::NotFound);
 }
 
+TEST_CASE("window - FillForward fills over a float NaN, keeps it unfilled") {
+    // Two partitions: 1, NaN, NaN, 4, NaN and a lone NaN. A NaN is a present
+    // value that pandas fills over, so it is missing here; with nothing before
+    // it to fill from, the row keeps its own NaN.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const dstd::Vector<std::int64_t> p = {1, 1, 1, 1, 1, 2};
+    const dstd::Vector<std::int64_t> o = {1, 2, 3, 4, 5, 1};
+    const dstd::Vector<double> v = {nan, 4.0, nan, nan, 8.0, nan};
+    const dstd::Vector<std::uint8_t> ok(6, 1);
+    const DataFrame in =
+        test_types::frame({"p", "o", "v"}, plain(p), plain(o), f64s(v, ok));
+    const DataFrame out =
+        win_po(in, {spec(WindowFunc::FillForward, "v", "ff")});
+    REQUIRE(out.num_rows() == 6);
+    const Vals ff = dbls(out, "ff");
+    REQUIRE(ff.size() == 6);
+    const bool nan0 = ff[0].has_value() && std::isnan(*ff[0]);
+    const bool nan5 = ff[5].has_value() && std::isnan(*ff[5]);
+    CHECK(nan0);
+    CHECK(ff[1] == 4.0);
+    CHECK(ff[2] == 4.0);
+    CHECK(ff[3] == 4.0);
+    CHECK(ff[4] == 8.0);
+    CHECK(nan5);
+}
+
 TEST_CASE("window - frame determinism across input order") {
     const DataFrame a =
         make3(span_of<std::int64_t>({1, 1, 1, 2}),

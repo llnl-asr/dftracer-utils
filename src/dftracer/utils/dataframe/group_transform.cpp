@@ -167,6 +167,13 @@ bool is_temporal_column(const LazyFrame& p, dstd::StringView c) {
     return is_temporal_type(column_type(p, c));
 }
 
+// A temporal column, or one the plan cannot type, which may hold one at run
+// time.
+bool may_be_temporal(const LazyFrame& p, dstd::StringView c) {
+    const TypeId t = column_type(p, c);
+    return is_temporal_type(t) || t == TypeId::Unknown;
+}
+
 bool is_unsigned_type(TypeId t) {
     return t == TypeId::Uint8 || t == TypeId::Uint16 || t == TypeId::Uint32 ||
            t == TypeId::Uint64;
@@ -232,9 +239,10 @@ dstd::Result<dstd::Vector<dstd::String>> value_columns_with(
     return out;
 }
 
-bool diff_takes(TypeId t) {
-    return t == TypeId::Timestamp || t == TypeId::Duration;
-}
+// Every temporal column differs by a Duration (temporal_arith.h): its own unit
+// for a Timestamp, Duration, Time32 or Time64, seconds for a Date32 and
+// milliseconds for a Date64.
+bool diff_takes(TypeId t) { return is_temporal_type(t); }
 
 bool is_value_bool(const Field& f, dstd::Span<const dstd::String> keys) {
     return f.type.id == TypeId::Bool &&
@@ -278,10 +286,27 @@ dstd::Result<void> refuse_bool(const LazyFrame& plan,
     return {};
 }
 
+// A ratio column the plan cannot type may hold a Bool, a Timestamp, a date or
+// a time at run time, which pandas refuses and a cast would take as 0/1 or
+// raw ticks. `(c - c) + (c + c)` is refused for each of them and taken by a
+// number or a Duration (a NaN in it stays unread).
+LazyFrame refuses_untyped_non_ratios(const LazyFrame& plan,
+                                     dstd::Span<const dstd::String> columns) {
+    LazyFrame out = plan;
+    std::size_t i = 0;
+    for (const dstd::String& c : columns) {
+        if (column_type(plan, c) != TypeId::Unknown) continue;
+        out = out.with_column(
+            tmp("noratio", i++),
+            (ref(out, c) - ref(out, c)) + (ref(out, c) + ref(out, c)));
+    }
+    return out;
+}
+
 // pandas refuses a running sum and a percent change of a timestamp, date or
-// time column and a running product of any temporal column, and a diff of a
-// date or time column is not taken, where the broadcast would drop the column
-// without a word.
+// time column and a running product of any temporal column, where the
+// broadcast would drop the column without a word. A diff is taken by every
+// temporal column.
 dstd::Result<void> refuse_temporal(const LazyFrame& plan,
                                    dstd::Span<const dstd::String> keys,
                                    GroupwiseOp kind, dstd::StringView what) {
@@ -299,6 +324,19 @@ dstd::Result<void> refuse_temporal(const LazyFrame& plan,
                 what, f.name, type_name(f.type.id));
     }
     return {};
+}
+
+// The columns a diff or a percent change runs over, after the refusals pandas
+// makes.
+dstd::Result<dstd::Vector<dstd::String>> lag_columns(
+    const LazyFrame& plan, dstd::Span<const dstd::String> keys,
+    GroupwiseOp kind, dstd::StringView what) {
+    if (auto ok = refuse_temporal(plan, keys, kind, what); !ok)
+        return ok.error();
+    if (auto ok = refuse_bool(plan, keys, what); !ok) return ok.error();
+    if (kind == GroupwiseOp::Diff)
+        return value_columns_with(plan, keys, Agg::Sum, diff_takes);
+    return value_columns(plan, keys, Agg::Sum);
 }
 
 // One window column per value column, then the rows back in input order and
@@ -587,47 +625,46 @@ dstd::Result<LazyFrame> composed_transform(const LazyFrame& plan,
                 });
         }
         case GroupwiseOp::Diff: {
-            if (auto ok = refuse_temporal(plan, keys, kind, "diff"); !ok)
-                return ok.error();
-            if (auto ok = refuse_bool(plan, keys, "diff"); !ok)
-                return ok.error();
-            // A Timestamp or a Duration differs by a Duration of its unit,
-            // which `c - lag(c)` keeps; DELTA gives a number.
+            // A temporal column differs by a Duration, which `c - lag(c)`
+            // keeps (its own unit, seconds for a date); DELTA gives a number.
+            // A column the plan cannot type may hold either, so it subtracts
+            // too: a Bool is refused there, never a difference of trues.
             const dstd::Result<dstd::Vector<dstd::String>> columns =
-                value_columns_with(plan, keys, Agg::Sum, diff_takes);
+                lag_columns(plan, keys, kind, "diff");
             if (!columns) return columns.error();
             return per_column(
                 plan, keys, *columns,
                 [&plan](dstd::CStringView c, dstd::CStringView o) {
-                    return is_temporal_column(plan, c)
+                    return may_be_temporal(plan, c)
                                ? spec(DFTU_WINDOW_LAG, c, o, 1)
                                : spec(DFTU_WINDOW_DELTA, c, o);
                 },
                 [](const LazyFrame& p, dstd::StringView c, dstd::StringView o) {
-                    return is_temporal_column(p, c) ? ref(p, c) - ref(p, o)
-                                                    : ref(p, o);
+                    return may_be_temporal(p, c) ? ref(p, c) - ref(p, o)
+                                                 : ref(p, o);
                 });
         }
-        case GroupwiseOp::PctChange:
-            if (auto ok = refuse_temporal(plan, keys, kind, "pct_change"); !ok)
-                return ok.error();
-            if (auto ok = refuse_bool(plan, keys, "pct_change"); !ok)
-                return ok.error();
-            return per_value_column(
-                plan, keys, Agg::Sum,
+        case GroupwiseOp::PctChange: {
+            const dstd::Result<dstd::Vector<dstd::String>> columns =
+                lag_columns(plan, keys, kind, "pct_change");
+            if (!columns) return columns.error();
+            return per_column(
+                refuses_untyped_non_ratios(plan, *columns), keys, *columns,
                 [](dstd::CStringView c, dstd::CStringView o) {
                     return spec(DFTU_WINDOW_LAG, c, o, 1);
                 },
                 [](const LazyFrame& p, dstd::StringView c, dstd::StringView o) {
                     // c / o - 1, rounded as pandas rounds it. A Duration
                     // over a Duration is refused; its change is the tick
-                    // ratio.
-                    if (is_temporal_column(p, c))
+                    // ratio. A column the plan cannot type may be a Duration,
+                    // so it is cast whole too.
+                    if (may_be_temporal(p, c))
                         return expr_cast(TypeId::Float64, ref(p, c)) /
                                    expr_cast(TypeId::Float64, ref(p, o)) -
                                lit(1.0);
                     return ref(p, c) / ref(p, o) - lit(1.0);
                 });
+        }
         case GroupwiseOp::Rank:
             return ranked(plan, keys, method, ascending);
         case GroupwiseOp::NGroup:

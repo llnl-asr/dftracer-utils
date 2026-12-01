@@ -154,6 +154,8 @@ bool any_present_nan_flat(const dftu_series* v) {
     return false;
 }
 
+}  // namespace
+
 // Whether a float column may have a NaN in a row that is not null, read in
 // place. A layout other than FLAT, CHUNKED or a SELECTION over a FLAT base
 // answers yes without looking.
@@ -184,6 +186,8 @@ bool may_have_present_nan(const dftu_series* v) {
     }
     return false;
 }
+
+namespace {
 
 // NaN of a FLAT float column replaced by `fv`, or by a null. A column with no
 // NaN is shared, not copied.

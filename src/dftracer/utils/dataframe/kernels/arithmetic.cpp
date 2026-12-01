@@ -358,6 +358,48 @@ dftu_series* scalar_op(const dftu_series* a, dftu_scalar s, BinOp op) {
     return narrow_to(out, result);
 }
 
+// A Date32/Time32 column's Int32 ticks as Int64 in `unit`, checked for int64
+// overflow. A date counts its own day (86400 s) or millisecond.
+dstd::Optional<dstd::Vector<std::int64_t>> wide_ticks(const dftu_series& s,
+                                                      TimeUnit unit) {
+    const std::size_t n = static_cast<std::size_t>(s.length);
+    const std::int64_t ratio =
+        tick_nanos(s.type, s.time_unit()) / nanos_per_unit(unit);
+    const auto* p = static_cast<const std::int32_t*>(
+        static_cast<const void*>(s.data.data()));
+    dstd::Vector<std::int64_t> out(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        std::int64_t r = 0;
+        if (dstd::bits::mul_overflow(static_cast<std::int64_t>(p[i]), ratio,
+                                     &r))
+            return dstd::nullopt;
+        out[i] = r;
+    }
+    return out;
+}
+
+// The int64 ticks of a temporal column in `unit`, kept in `tmp` when they need
+// a copy: a Date32/Time32 widens from Int32, the rest read their ticks and
+// rescale up to `unit`.
+const std::int64_t* ticks_in(const dftu_series& s, TimeUnit unit,
+                             dstd::Vector<std::int64_t>& tmp) {
+    const TimeUnit from = date_diff_unit(s.type, s.time_unit());
+    if (s.type == TypeId::Date32 || s.type == TypeId::Time32) {
+        auto wide = wide_ticks(s, unit);
+        if (!wide) return nullptr;
+        tmp = std::move(*wide);
+        return tmp.data();
+    }
+    const auto* p = static_cast<const std::int64_t*>(
+        static_cast<const void*>(s.data.data()));
+    if (from == unit) return p;
+    auto rescaled =
+        rescale_ticks_up(p, static_cast<std::size_t>(s.length), from, unit);
+    if (!rescaled) return nullptr;
+    tmp = std::move(*rescaled);
+    return tmp.data();
+}
+
 // See temporal_binop_result (temporal_arith.h) for the rule table.
 dftu_series* temporal_binop(const dftu_series* a, const dftu_series* b,
                             BinOp op) {
@@ -372,31 +414,14 @@ dftu_series* temporal_binop(const dftu_series* a, const dftu_series* b,
     }
 
     dstd::Vector<std::int64_t> tmp_a, tmp_b;
-    const auto* pa = static_cast<const std::int64_t*>(
-        static_cast<const void*>(a->data.data()));
-    const auto* pb = static_cast<const std::int64_t*>(
-        static_cast<const void*>(b->data.data()));
+    const std::int64_t* pa = ticks_in(*a, res->unit, tmp_a);
+    const std::int64_t* pb = ticks_in(*b, res->unit, tmp_b);
+    if (!pa || !pb) {
+        DFTRACER_UTILS_LOG_ERROR(
+            "arithmetic: temporal rescale overflowed int64");
+        return nullptr;
+    }
     const std::size_t n = static_cast<std::size_t>(a->length);
-    if (a->time_unit() != res->unit) {
-        auto rescaled = rescale_ticks_up(pa, n, a->time_unit(), res->unit);
-        if (!rescaled) {
-            DFTRACER_UTILS_LOG_ERROR(
-                "arithmetic: temporal rescale overflowed int64");
-            return nullptr;
-        }
-        tmp_a = std::move(*rescaled);
-        pa = tmp_a.data();
-    }
-    if (b->time_unit() != res->unit) {
-        auto rescaled = rescale_ticks_up(pb, n, b->time_unit(), res->unit);
-        if (!rescaled) {
-            DFTRACER_UTILS_LOG_ERROR(
-                "arithmetic: temporal rescale overflowed int64");
-            return nullptr;
-        }
-        tmp_b = std::move(*rescaled);
-        pb = tmp_b.data();
-    }
 
     auto* out = new dftu_series();
     out->type = res->id;

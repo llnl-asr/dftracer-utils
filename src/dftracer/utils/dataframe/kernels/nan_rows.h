@@ -16,6 +16,11 @@ namespace dftracer::utils::dataframe {
 /// `*nan_count` is -1 when a non-FLAT column cannot be read.
 Series keep_non_nan(const Series& c, std::int64_t* nan_count);
 
+/// Whether a Float32 or Float64 column may hold a NaN in a row that is not
+/// null, read in place. A layout other than FLAT, CHUNKED or a SELECTION over
+/// a FLAT base answers yes without looking.
+bool may_have_present_nan(const dftu_series* v);
+
 }  // namespace dftracer::utils::dataframe
 
 #endif  // DFTRACER_UTILS_DATAFRAME_KERNELS_NAN_ROWS_H

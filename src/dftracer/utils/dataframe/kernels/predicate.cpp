@@ -6,6 +6,7 @@
 
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/scalar.h>
 #include <dftracer/utils/dataframe/kernels/nan_rows.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -239,6 +240,7 @@ dftu_series* float_class_mask(const dftu_series* v,
                               dftu_series* (*self)(const dftu_series*),
                               std::int32_t mode) {
     if (!v) return nullptr;
+    DFTU_HALF_OPERAND(v, wide, self(wide));
     DFTU_DICTIONARY_ELEMENTWISE(v, self);
     DFTU_FLAT_OPERAND(v, flat_v, self(flat_v));
     return predicate_mask(v, mode);
@@ -311,6 +313,7 @@ dftu_series* nan_aware_mask(const dftu_series* v,
                             dftu_series* (*self)(const dftu_series*),
                             dftu_series* (*mask)(const dftu_series*), bool na) {
     if (!v) return nullptr;
+    DFTU_HALF_OPERAND(v, wide, self(wide));
     if (!is_float(v->type)) return mask(v);
     DFTU_FLAT_OPERAND(v, flat_v, self(flat_v));
     dftu_series* out = mask(v);
@@ -342,6 +345,9 @@ dftu_series* dftu_series_notna_mask(const dftu_series* v) {
 
 dftu_series* dftu_series_fill_nan(const dftu_series* v, dftu_scalar fill) {
     if (!v) return nullptr;
+    // The fill rounds to half once, not through Float32 first.
+    DFTU_HALF_OPERAND(
+        v, wide, as_half(dftu_series_fill_nan(wide, scalar_as_half(fill))));
     if (!is_float(v->type)) return dftu_series_share(v);
     if (fill.kind == DFTU_SCALAR_TAG_STR || fill.kind == DFTU_SCALAR_TAG_ERR)
         return nullptr;
@@ -357,6 +363,7 @@ dftu_series* dftu_series_fill_nan(const dftu_series* v, dftu_scalar fill) {
 // A null is not a NaN, so the null rows stay.
 dftu_series* dftu_series_drop_nans(const dftu_series* v) {
     if (!v) return nullptr;
+    DFTU_HALF_OPERAND(v, wide, as_half(dftu_series_drop_nans(wide)));
     if (!is_float(v->type)) return dftu_series_share(v);
     if (v->encoding != Encoding::Flat && !may_have_present_nan(v))
         return dftu_series_share(v);
@@ -373,6 +380,8 @@ namespace dftracer::utils::dataframe {
 
 Series keep_non_nan(const Series& c, std::int64_t* nan_count) {
     *nan_count = 0;
+    if (c.valid() && c.type() == TypeId::Float16)
+        return keep_non_nan(c.cast(TypeId::Float32), nan_count);
     if (!c.valid() || !is_float(c.type())) return Series{};
     const dftu_series* h = c.handle();
     if (h->encoding == Encoding::Flat)

@@ -406,6 +406,27 @@ PyObject* Series_prim(PyObject* self, PyObject* code) {
     });
 }
 
+namespace {
+
+// Compare column `a` with scalar `s` made from `value`. The engine meets a
+// number in a float column's own type, as numpy meets a Python number. A numpy
+// float64 is a strong scalar, so a number column widens to Float64 first.
+Series compare_scalar(Series* a, dftu_cmp_op op, PyObject* value,
+                      const dftu_scalar& s) {
+    const TypeId t = a->type();
+    const bool strong = PyFloat_Check(value) && !PyFloat_CheckExact(value) &&
+                        (t == TypeId::Float16 || t == TypeId::Float32 ||
+                         is_signed_int(t) || is_unsigned_int(t));
+    return kernel(*a, [&] {
+        if (!strong) return Series{dftu_series_compare(a->handle(), op, s)};
+        const Series wide = a->cast(TypeId::Float64);
+        if (!wide.valid()) return Series{};
+        return Series{dftu_series_compare(wide.handle(), op, s)};
+    });
+}
+
+}  // namespace
+
 // Compare a column against a scalar (op is a DFTU_CMP_* code) -> Bool
 // column.
 PyObject* Series_compare(PyObject* self, PyObject* args) {
@@ -418,12 +439,7 @@ PyObject* Series_compare(PyObject* self, PyObject* args) {
     dftu_scalar s{};
     if (!py_to_scalar(value, &s)) return nullptr;
     return make_series(named_like(
-        kernel(*a,
-               [&] {
-                   return Series{dftu_series_compare(
-                       a->handle(), static_cast<dftu_cmp_op>(op), s)};
-               }),
-        *a));
+        compare_scalar(a, static_cast<dftu_cmp_op>(op), value, s), *a));
 }
 
 // Boolean AND/OR of two Bool columns (op is a DFTU_LOGICAL_* code).
@@ -766,11 +782,7 @@ PyObject* Series_richcompare(PyObject* self, PyObject* other, int op) {
         PyErr_Clear();
         Py_RETURN_NOTIMPLEMENTED;
     }
-    return make_series(named_like(
-        kernel(
-            *a,
-            [&] { return Series{dftu_series_compare(a->handle(), code, s)}; }),
-        *a));
+    return make_series(named_like(compare_scalar(a, code, other, s), *a));
 }
 
 }  // namespace dftracer::utils::python::frame::series_detail

@@ -214,7 +214,8 @@ def test_select_expressions():
     s = df["a"]
     assert _lst(s.where(s > 2, -1)) == [-1, 5, -1, 9]
     assert _lst(s.where(s > 2, 0.5)) == [0.5, 5.0, 0.5, 9.0]
-    assert _lst(s.mask(s > 2, -1)) == [1, -1, None, -1]
+    # A null condition takes other, as pandas Int64 does.
+    assert _lst(s.mask(s > 2, -1)) == [1, -1, -1, -1]
     assert _lst(s.where(s > 2, Series([7, 7, 7, 7]))) == [7, 5, 7, 9]
     with pytest.raises(ValueError):
         s.where(s > 2, Series([1.0, 2.0, 3.0, 4.0]))

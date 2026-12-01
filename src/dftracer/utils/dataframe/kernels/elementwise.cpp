@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
+#include <dftracer/utils/dataframe/internal/scalar.h>
 #include <dftracer/utils/dataframe/internal/temporal_arith.h>
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
@@ -146,13 +147,16 @@ void ClipImpl(const void* av, dftu_scalar lo, dftu_scalar hi, void* ov,
     const auto vh = hwy::HWY_NAMESPACE::Set(d, h);
     const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
     std::size_t i = 0;
+    // As polars: a value below the lower bound takes it, else one above the
+    // upper bound takes that; a value equal to a bound (-0.0 against 0.0)
+    // stays and a NaN stays.
     for (; i + lanes <= n; i += lanes) {
         const auto v = hwy::HWY_NAMESPACE::LoadU(d, a + i);
-        auto r = hwy::HWY_NAMESPACE::Min(hwy::HWY_NAMESPACE::Max(v, vl), vh);
-        if constexpr (std::is_floating_point_v<T>)
-            r = hwy::HWY_NAMESPACE::IfThenElse(hwy::HWY_NAMESPACE::IsNaN(v), v,
-                                               r);
-        hwy::HWY_NAMESPACE::StoreU(r, d, out + i);
+        const auto r = hwy::HWY_NAMESPACE::IfThenElse(
+            hwy::HWY_NAMESPACE::Gt(v, vh), vh, v);
+        hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::IfThenElse(
+                                       hwy::HWY_NAMESPACE::Lt(v, vl), vl, r),
+                                   d, out + i);
     }
     for (; i < n; ++i) out[i] = a[i] < l ? l : (a[i] > h ? h : a[i]);
 }
@@ -1090,6 +1094,9 @@ dftu_series* dftu_series_clip(const dftu_series* a, dftu_scalar lo,
     if (!a) return nullptr;
     DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_clip, lo, hi);
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_clip(flat_a, lo, hi));
+    DFTU_HALF_OPERAND(a, wide,
+                      as_half(dftu_series_clip(wide, scalar_as_half(lo),
+                                               scalar_as_half(hi))));
     if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
         a->type == TypeId::Bool)
         return nullptr;
@@ -1135,9 +1142,12 @@ dftu_series* dftu_series_fillna(const dftu_series* a, dftu_scalar fill) {
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_fillna(flat_a, fill));
 
     using namespace dftracer::utils::dataframe;
+    if (fill.kind != DFTU_SCALAR_TAG_NULL)
+        DFTU_HALF_OPERAND(
+            a, wide, as_half(dftu_series_fillna(wide, scalar_as_half(fill))));
     if (fill.kind == DFTU_SCALAR_TAG_NULL && a->encoding == Encoding::Flat &&
         (a->type == TypeId::Bool || a->type == TypeId::String ||
-         is_numeric(a->type)))
+         a->type == TypeId::Float16 || is_numeric(a->type)))
         return dftu_series_share(a);
     if (a->encoding == Encoding::Flat && a->type == TypeId::Bool)
         return fillna_bool(a, fill);

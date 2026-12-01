@@ -124,9 +124,11 @@ class _Lowering:
         kinds: dict[str, str] | None = None,
         shown: dict[str, str] | None = None,
         wide_text: Sequence[str] = (),
+        unsigned: Sequence[str] = (),
     ) -> None:
         self.func = func
         self.wide_text = frozenset(wide_text)
+        self.unsigned = frozenset(unsigned)
         # A source string is pandas eval text and follows pandas on nullable dtypes;
         # a Python function keeps Python's meaning (`"a" in s` is a substring test).
         self.pandas = func is None
@@ -763,6 +765,9 @@ class _Lowering:
             return self._bool_null()
         if owner_kind == "text":
             return self._null().cast("string")
+        if self.field_name(owner) in self.unsigned:
+            # An Int64 null beside a UInt64 column has no common type.
+            return self._null().cast("uint64")
         return self._null().cast("int64") if self.is_int(owner) else self._null()
 
     def _bind(self, method: str, n: ast.Call, params: Sequence[str]) -> dict[str, ast.expr]:
@@ -857,14 +862,31 @@ class _Lowering:
                 self._bound(a.get("lower"), "clip lower"),
                 self._bound(a.get("upper"), "clip upper"),
             )
-            if lo is not None and hi is not None:
-                return target.clip(lo, hi)
-            # one bound: a null condition takes the else branch, so a null stays null
+            # pandas swaps bounds given the wrong way round and a NaN bound
+            # clips nothing.
+            lo, hi = (None if b is not None and b != b else b for b in (lo, hi))
+            # A whole float bound counts as an int, as pandas keeps an integer
+            # column then; -0.0 keeps its sign.
+            lo, hi = (
+                int(b)
+                if isinstance(b, float)
+                and b.is_integer()
+                and -(2**63) <= b < 2**63
+                and (b != 0 or math.copysign(1.0, b) > 0)
+                else b
+                for b in (lo, hi)
+            )
+            if lo is not None and hi is not None and lo > hi:
+                lo, hi = hi, lo
+            # Selects, not the polars clip, so a bound past an integer column
+            # widens it; the lower one first, so a negative bound makes an
+            # unsigned column signed before a large upper one widens it.
+            out = target
             if lo is not None:
-                return Select(_cmp(target, "lt", lo), lit(lo), target)
+                out = Select(_cmp(target, "lt", lo), lit(lo), out)
             if hi is not None:
-                return Select(_cmp(target, "gt", hi), lit(hi), target)
-            raise DFTUtilsTranspileError("clip needs a lower or an upper bound")
+                out = Select(_cmp(target, "gt", hi), lit(hi), out)
+            return out
         if method == "round":
             digits = (
                 self._bound(self._bind(method, n, ("decimals",)).get("decimals"), "round decimals")
@@ -1307,6 +1329,7 @@ def transpile_expr(
     kinds: dict[str, str] | None = None,
     shown: dict[str, str] | None = None,
     wide_text: Sequence[str] = (),
+    unsigned: Sequence[str] = (),
 ) -> tuple[str | None, Expr]:
     """``(target, expr)`` for ``DataFrame.eval``: a Python expression over column names
     (``"a / b"``) or one assignment (``"m = a / b"``, target ``"m"``) lowered by the same
@@ -1353,4 +1376,5 @@ def transpile_expr(
         kinds=kinds,
         shown=shown,
         wide_text=wide_text,
+        unsigned=unsigned,
     ).lower()

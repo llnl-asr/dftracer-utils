@@ -196,7 +196,7 @@ def _binned(
     values = drop_levels(s).astype("float64")
     edges = _bin_edges(values, bins)
     cut = values.cut(Series.from_list(edges), right=True)
-    ids = cut.mask(values.eq(edges[0]), 1)
+    ids = cut.mask(values.eq(edges[0]).fill_null(False), 1)
     inside = ids.filter(ids.gt(0) & ids.lt(len(edges)))
     found: dict[int, int] = {}
     if len(inside):

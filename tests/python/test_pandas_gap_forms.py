@@ -18,8 +18,12 @@ import pytest
 np = pytest.importorskip("numpy")
 pd = pytest.importorskip("pandas")
 
-from dftracer.utils import DataFrame, DType, Series, TraceWriteOptions, col  # noqa: E402
-from dftracer.utils.errors import DFTUtilsError, DFTUtilsTranspileError, DFTUtilsValueError  # noqa: E402
+from dftracer.utils import DataFrame, DType, Series, TraceWriteOptions, col, when  # noqa: E402
+from dftracer.utils.errors import (  # noqa: E402
+    DFTUtilsError,
+    DFTUtilsTranspileError,
+    DFTUtilsValueError,
+)
 from dftracer.utils.trace import TraceViewer  # noqa: E402
 
 # pandas before 3 sums a nullable column and a float16 column in another order
@@ -30,6 +34,23 @@ _PANDAS_21 = tuple(int(x) for x in pd.__version__.split(".")[:2]) >= (2, 1)
 _PANDAS_23 = tuple(int(x) for x in pd.__version__.split(".")[:2]) >= (2, 3)
 # numpy 1 casts by value, numpy 2 by NEP 50; fmax follows numpy 2.
 _NUMPY_2 = int(np.__version__.split(".")[0]) >= 2
+_NEP50 = pytest.mark.skipif(not _NUMPY_2, reason="numpy 1 casts by value, not by NEP 50")
+
+
+def _row(dtype: object, other: object) -> tuple:
+    # numpy 1 prints a scalar's value without its type, so the key holds both.
+    return (
+        np.dtype(dtype).name,
+        type(other).__name__,
+        str(getattr(other, "dtype", "")),
+        repr(other),
+    )
+
+
+def _numpy_1_type(dtype: object, other: object, rows: set) -> bool:
+    """True where numpy 1 picks the result type by value (NEP 50 does not),
+    so only the type differs from numpy 2 and the values still agree."""
+    return not _NUMPY_2 and _row(dtype, other) in rows
 
 
 def _nan_eq(a, b):
@@ -1218,15 +1239,27 @@ def test_group_by_computed_float_sum_has_the_bits_of_pandas(n, keys):
 
 
 @pytest.mark.parametrize("keys", [7, 5000])
-def test_group_by_computed_float16_sum_is_promoted_and_has_the_bits_of_pandas(keys):
+def test_group_by_computed_float16_sum_has_the_bits_of_a_pandas_float64_sum(keys):
+    # The product stays float16 as in pandas (6e4 * 2 is inf); pandas sums a
+    # float16 group in float32, we sum it in Float64 (a known difference).
     rng = np.random.default_rng(16)
     n = 200000
     h = (rng.uniform(-1, 1, n) * rng.choice([1.0, 1e-3, 6e4], n)).astype(np.float16)
     p = pd.DataFrame({"g": rng.integers(0, keys, n), "h": h})
-    want = (p["h"].astype("Float32") * 2).groupby(p["g"], sort=False).sum()
+    product = p["h"] * 2
+    assert product.dtype == np.float16
+    want = product.astype("float64").groupby(p["g"], sort=False).sum()
     got = DataFrame.from_pandas(p).group_by("g").agg(s=(col("h") * 2).sum())
-    assert got["s"].dtype == DType.FLOAT32
-    assert np.array_equal(got["s"].to_numpy().astype(np.float32), want.to_numpy(dtype=np.float32))
+    assert got["s"].dtype == DType.FLOAT64
+    theirs = want.to_numpy()
+    if not _PANDAS_21:
+        # pandas 2.0 sums a group with an infinity to NaN; a sum with an
+        # infinity is the same in any order, so numpy gives the answer there.
+        wide = product.astype("float64").groupby(p["g"], sort=False)
+        finite = wide.agg(lambda x: bool(np.isfinite(x.to_numpy()).all())).to_numpy()
+        plain = wide.agg(lambda x: float(np.sum(x.to_numpy()))).to_numpy()
+        theirs = np.where(finite, theirs, plain)
+    assert np.array_equal(got["s"].to_numpy(), theirs, equal_nan=True)
 
 
 @pytest.mark.parametrize("keys", [7, 5000])
@@ -2219,8 +2252,8 @@ def test_where_with_a_number_on_a_temporal_series_is_refused():
             s.where(mask, other)
     f = Series([1.0, 2.0, 3.0])
     for other in (np.float32(0.5), np.int64(9)):
-        with pytest.raises(TypeError, match="other must be a Series, a number"):
-            f.mask(mask, other)
+        want = pd.Series([1.0, 2.0, 3.0]).mask(pd.Series([True, False, True]), other)
+        assert f.mask(mask, other).to_list() == want.tolist()
 
 
 def test_a_float32_pct_change_keeps_float32_as_pandas():
@@ -2919,3 +2952,674 @@ def test_a_float32_group_running_op_steps_in_float32(op, values):
     lazy_op = {"cumsum": "cum_sum", "cumprod": "cum_prod"}[op]
     over = frame.lazy().with_columns(getattr(col("v"), lazy_op)().over("k").alias("v"))
     assert _float_list(over.collect()["v"].to_list()) == want
+
+
+def _nan_list(values):
+    """A list with NaN as None, so two lists compare equal when NaN meets NaN."""
+    return [None if isinstance(v, float) and math.isnan(v) else v for v in values]
+
+
+def test_fmax_of_two_missing_values_keeps_numpys_nan():
+    left = np.array([1.0, np.nan, np.nan, 4.0])
+    right = np.array([2.0, 3.0, np.nan, np.nan])
+    got = Series.from_numpy(left).fmax(Series.from_numpy(right))
+    assert got.to_numpy().tolist()[:2] == np.fmax(left, right).tolist()[:2]
+    assert math.isnan(got.to_numpy()[2])
+    assert not got.is_null().to_list()[2]
+    nulls = Series.from_list([None, 1.0]).fmax(Series.from_list([None, 2.0]))
+    assert nulls.to_list() == [None, 2.0]
+    assert _nan_list(Series.from_numpy(left).fmin(float("nan")).to_list()) == _nan_list(
+        left.tolist()
+    )
+    for other in (float("nan"), np.float64("nan")):
+        with_null = Series.from_list([None, 1.0]).fmax(other)
+        assert not any(with_null.is_null().to_list())
+        assert math.isnan(with_null.to_list()[0])
+    half = np.array([1.0, np.nan], dtype=np.float16)
+    got = Series.from_numpy(half).fmax(float("nan")).to_numpy()
+    assert got.dtype == np.float16
+    assert _nan_list(got.tolist()) == _nan_list(np.fmax(half, np.nan).tolist())
+    int_null = Series.from_list([1, None]).astype("int8").fmax(np.float16(np.nan)).to_numpy()
+    assert int_null.dtype == np.fmax(np.int8(1), np.float16(np.nan)).dtype
+    assert _nan_list(int_null.tolist()) == [1.0, None]
+    assert not any(
+        Series.from_list([1, None]).astype("int8").fmax(np.float16(np.nan)).is_null().to_list()
+    )
+
+
+@pytest.mark.parametrize("op", ["fmax", "fmin"])
+@pytest.mark.parametrize(
+    ("dtype", "other"),
+    [
+        (np.float16, np.float16(3)),
+        (np.float16, np.float32(3)),
+        (np.float64, np.array(3.0)),
+        (np.int8, np.array(300)),
+        (np.float16, np.int8(3)),
+    ],
+)
+def test_fmax_takes_a_numpy_scalar_or_a_0d_array_as_numpy(op, dtype, other):
+    values = np.array([1, 5, 2], dtype=dtype)
+    want = getattr(np, op)(values, other)
+    got = getattr(Series.from_numpy(values), op)(other).to_numpy()
+    rows = {_row("float16", np.float32(3)), _row("int8", np.array(300))}
+    if not _numpy_1_type(dtype, other, rows):
+        assert got.dtype == want.dtype
+    assert got.tolist() == want.tolist()
+
+
+# pandas 2 wraps 2**63 into int64 and takes some mixed int and float cases as int64.
+_PANDAS_3 = int(pd.__version__.split(".")[0]) >= 3
+
+
+@pytest.mark.parametrize(
+    ("dtype", "other"),
+    [
+        ("float32", np.float64(0.1)),
+        ("float32", np.float64(9.0)),
+        ("float32", np.int64(2**40)),
+        ("float32", np.float64(1e300)),
+        ("float32", np.array(0.1, dtype=np.float32)),
+        ("int8", np.float64(9.0)),
+        ("int8", np.int64(300)),
+        ("int8", np.float32(1.5)),
+        ("int8", np.uint64(5)),
+        ("int8", np.array(300)),
+        ("uint8", np.int64(-1)),
+        ("uint8", np.int8(-1)),
+        ("int64", np.float32(1.5)),
+        pytest.param(
+            "int64",
+            np.uint64(2**63),
+            marks=pytest.mark.skipif(not _PANDAS_3, reason="pandas 2 wraps the value"),
+        ),
+        pytest.param(
+            "uint64",
+            np.int64(-1),
+            marks=pytest.mark.skipif(not _PANDAS_3, reason="pandas 2 gives int64"),
+        ),
+        ("float16", np.float32(1.5)),
+        ("float16", np.float32(0.1)),
+        pytest.param(
+            "float16",
+            np.int64(70000),
+            marks=pytest.mark.skipif(not _PANDAS_3, reason="pandas 2 gives int64"),
+        ),
+        ("float64", np.float16(2)),
+        ("int16", np.float16(np.inf)),
+        ("int8", np.float32(np.nan)),
+        ("float16", np.float32(np.nan)),
+        ("float32", np.uint64(2**64 - 1)),
+        ("float32", np.int64(2**53 + 1)),
+        ("int8", np.array(5)),
+        ("int16", np.array(300)),
+        ("int8", np.array(5, dtype=np.uint8)),
+        ("int16", np.array(5, dtype=np.uint8)),
+        ("uint8", np.array(5)),
+        ("int8", np.array(np.nan, dtype=np.float16)),
+        ("int8", np.float16(256)),
+        ("int8", np.float32(70000)),
+        ("int8", 256.0),
+        ("int8", 1.0),
+        ("uint8", -1.0),
+        ("uint16", np.array(np.nan, dtype=np.float32)),
+        pytest.param(
+            "uint8",
+            np.array(5, dtype=np.uint64),
+            marks=pytest.mark.skipif(not _PANDAS_3, reason="pandas 2 keeps uint8"),
+        ),
+    ],
+)
+def test_where_takes_a_numpy_scalar_as_pandas(dtype, other):
+    p = pd.Series([1, 2, 3], dtype=dtype)
+    cond = [True, False, True]
+    want = p.where(pd.Series(cond), other)
+    s = Series.from_numpy(np.array([1, 2, 3], dtype=dtype))
+    result = s.where(Series.from_list(cond), other)
+    # pandas has no null: a NaN other stays a NaN value, not a null.
+    assert not any(result.is_null().to_list())
+    got = result.to_numpy()
+    rows = {
+        _row("int8", np.int64(300)),
+        _row("uint8", np.int64(-1)),
+        _row("int8", np.array(5, dtype=np.uint8)),
+    }
+    if not _numpy_1_type(dtype, other, rows):
+        assert got.dtype == want.dtype
+    assert _nan_list(got.tolist()) == _nan_list(want.tolist())
+    masked = s.mask(Series.from_list([not c for c in cond]), other).to_numpy()
+    assert _nan_list(masked.tolist()) == _nan_list(want.tolist())
+
+
+@pytest.mark.parametrize("values", [[True, False, True], ["a", "b", "c"]])
+@pytest.mark.parametrize("other", [1, 1.5, np.int64(1), np.float32(1.5), np.bool_(True)])
+def test_where_with_a_number_on_a_bool_or_text_column_raises(values, other):
+    # pandas makes an object column here, which the engine cannot hold.
+    with pytest.raises(TypeError):
+        Series.from_list(values).where(Series.from_list([True, False, True]), other)
+
+
+def test_a_float16_column_takes_nan_tests_and_comparisons_as_numpy():
+    a = np.array([1, np.nan, 2, -np.inf], dtype=np.float16)
+    s = Series.from_numpy(a)
+    assert s.is_nan().to_list() == np.isnan(a).tolist()
+    assert s.is_finite().to_list() == np.isfinite(a).tolist()
+    assert s.isna().to_list() == np.isnan(a).tolist()
+    filled = s.fill_nan(0.5)
+    assert filled.dtype == DType.FLOAT16
+    assert filled.to_numpy().tolist() == np.where(np.isnan(a), np.float16(0.5), a).tolist()
+    assert s.fill_nan(None).to_list() == [1.0, None, 2.0, -math.inf]
+    assert s.drop_nans().to_numpy().tolist() == a[~np.isnan(a)].tolist()
+    assert (s <= 1.0).to_list() == (a <= 1).tolist()
+    # numpy rounds the number to float16 first, so 0.1 meets the half 0.1.
+    tenth = np.array([0.1, 2048], dtype=np.float16)
+    assert Series.from_numpy(tenth).eq(0.1).to_list() == (tenth == 0.1).tolist()
+    assert Series.from_numpy(tenth).eq(2049).to_list() == [False, True]
+    if _NUMPY_2:
+        assert (tenth == 2049).tolist() == [False, True]
+    assert (
+        s.fill_nan(None).fill_null(0.1).to_numpy().tolist()
+        == np.where(np.isnan(a), np.float16(0.1), a).tolist()
+    )
+    # The fill rounds to half once: through float32 first it would be 1.0.
+    fill = 1 + 2**-11 + 2**-40
+    nan = np.array([np.nan], dtype=np.float16)
+    assert Series.from_numpy(nan).fill_nan(fill).to_numpy().tolist() == [np.float16(fill)]
+    assert (s <= s).to_list() == (a <= a).tolist()
+    assert (s == Series.from_numpy(a.astype(np.float64))).to_list() == (a == a).tolist()
+
+
+_HALF = np.array([1.5, 2049, 0.1, 60000, np.nan], dtype=np.float16)
+_PEERS = {
+    "h2": _HALF[::-1].copy(),
+    "i8": np.array([1, 2, 3, 4, 5], dtype=np.int8),
+    "i16": np.array([1, 2, 3, 4, 5], dtype=np.int16),
+    "f32": np.array([0.5, 1, 2, 3, 4], dtype=np.float32),
+    "b": np.array([True, False, True, False, True]),
+}
+
+
+@pytest.mark.parametrize(
+    ("expr", "ref"),
+    [
+        (col("h") * 2, lambda e: e["h"] * 2),
+        pytest.param(col("h") * 100000.0, lambda e: e["h"] * 100000.0, marks=_NEP50),
+        (col("h") / 3, lambda e: e["h"] / 3),
+        (1 - col("h"), lambda e: 1 - e["h"]),
+        (col("h") + col("h2"), lambda e: e["h"] + e["h2"]),
+        ((col("h") + col("h2")) * col("h"), lambda e: (e["h"] + e["h2"]) * e["h"]),
+        (col("h") + col("i8"), lambda e: e["h"] + e["i8"]),
+        (col("h") + col("b"), lambda e: e["h"] + e["b"]),
+        (col("h") + col("i16"), lambda e: e["h"] + e["i16"]),
+        (col("h") * col("f32"), lambda e: e["h"] * e["f32"]),
+    ],
+)
+def test_a_float16_expression_gives_numpys_type_and_values(expr, ref):
+    env = {"h": _HALF, **_PEERS}
+    with np.errstate(all="ignore"):
+        want = ref(env)
+    frame = DataFrame({name: Series.from_numpy(v) for name, v in env.items()})
+    plan = frame.lazy().with_columns(expr.alias("r"))
+    for got in (frame.apply(expr), plan.collect()["r"]):
+        out = got.to_numpy()
+        assert out.dtype == want.dtype
+        assert np.array_equal(out, want, equal_nan=True)
+    assert str(plan.collect_schema()["r"]) == str(frame.apply(expr).dtype)
+
+
+def test_a_number_meets_a_float16_column_with_one_rounding():
+    # Through float32 first, this value would round to 1.0.
+    fill = 1 + 2**-11 + 2**-40
+    a = np.array([0.0], dtype=np.float16)
+    s = Series.from_numpy(a)
+    assert s.fmax(fill).to_numpy().tolist() == np.fmax(a, fill).tolist()
+    assert s.where(Series([False]), fill).to_numpy().tolist() == [np.float16(fill)]
+    assert s.mask(Series([True]), fill).to_numpy().tolist() == [np.float16(fill)]
+    wide = np.array([fill])
+    assert (
+        Series.from_numpy(wide).astype("float16").to_numpy().tolist()
+        == wide.astype(np.float16).tolist()
+    )
+
+
+def test_float16_expression_steps_match_numpy():
+    h = np.array([0.1, -1.5, 4.0, 0.0, -0.0, 65504], dtype=np.float16)
+    g = np.array([0.2, -1.5, 3.0, -0.0, 0.0, 1], dtype=np.float16)
+    b = np.array([True, False, True, True, False, True])
+    i8 = np.arange(6, dtype=np.int8)
+    f32 = g.astype(np.float32)
+    frame = DataFrame(
+        {
+            "h": Series.from_numpy(h),
+            "g": Series.from_numpy(g),
+            "b": Series.from_numpy(b),
+            "i8": Series.from_numpy(i8),
+            "f32": Series.from_numpy(f32),
+        }
+    )
+    fill = 1 + 2**-11 + 2**-40
+    hc, pick = col("h"), when(col("b")).then(col("h"))
+    cases = [
+        (hc == col("g"), h == g),
+        (hc < col("g"), h < g),
+        ((hc + 0.1) >= (col("g") + 0.2), (h + 0.1) >= (g + 0.2)),
+        (hc.abs(), np.abs(h)),
+        ((hc + 0.1).abs(), np.abs(h + 0.1)),
+        (hc.floor(), np.floor(h)),
+        (hc.sign(), np.sign(h)),
+        (hc.clip(fill, 2.0), np.clip(h, fill, 2.0)),
+        (pick.otherwise(1), np.where(b, h, 1)),
+        (pick.otherwise(fill), np.where(b, h, fill)),
+        (pick.otherwise(col("i8")), np.where(b, h, i8)),
+        (pick.otherwise(col("f32")), np.where(b, h, f32)),
+        (when(col("b")).then(1).otherwise(hc), np.where(b, 1, h)),
+    ]
+    for expr, want in cases:
+        plan = frame.lazy().with_columns(expr.alias("r"))
+        for got in (frame.apply(expr).to_numpy(), plan.collect()["r"].to_numpy()):
+            assert got.dtype == want.dtype
+            assert got.tolist() == want.tolist()
+            if want.dtype.kind == "f":
+                assert np.signbit(got).tolist() == np.signbit(want).tolist()
+        assert str(plan.collect_schema()["r"]) == str(frame.apply(expr).dtype)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+@pytest.mark.parametrize(("lo", "hi"), [(0.0, 1.0), (2.0, 1.0), (0.0, None), (None, -0.0)])
+def test_clip_keeps_a_zero_as_pandas_and_polars(dtype, lo, hi):
+    # Long enough that both the vector loop and the tail run.
+    a = np.array([-0.0, 0.0, -1, 2, np.nan, 0.5, -0.0, 3, -0.0, 7] * 3, dtype=dtype)
+    low = -np.inf if lo is None else lo
+    high = np.inf if hi is None else hi
+
+    def polars_rule(lower, upper):
+        # polars: below the lower bound takes it, else above the upper one.
+        with np.errstate(invalid="ignore"):
+            out = np.where(a < lower, lower, np.where(a > upper, upper, a))
+        return out.astype(dtype)
+
+    series_want = pd.Series(a).clip(lo, hi).to_numpy()
+    if dtype != np.float16:
+        assert (
+            np.signbit(series_want).tolist()
+            == np.signbit(polars_rule(*sorted((low, high)))).tolist()
+        )
+    expr = col("x").clip(lower_bound=lo, upper_bound=hi)
+    cases = [
+        (Series.from_numpy(a).clip(lo, hi).to_numpy(), series_want),
+        (DataFrame({"x": Series.from_numpy(a)}).apply(expr).to_numpy(), polars_rule(low, high)),
+    ]
+    for got, want in cases:
+        assert got.dtype == want.dtype
+        assert _nan_list(got.tolist()) == _nan_list(want.tolist())
+        assert np.signbit(got).tolist() == np.signbit(want).tolist()
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.uint8, np.int32, np.int64])
+@pytest.mark.parametrize(("lo", "hi"), [(0, 10), (10, 2), (3, None)])
+def test_clip_of_an_int_column_as_pandas_and_polars(dtype, lo, hi):
+    a = np.array([0, 5, 10, 100, 1, 2, 3, 7, 9, 11] * 3, dtype=dtype)
+    low = np.iinfo(dtype).min if lo is None else lo
+    high = np.iinfo(dtype).max if hi is None else hi
+    # polars: below the lower bound takes it, else above the upper one.
+    polars_want = np.where(a < low, low, np.where(a > high, high, a)).astype(dtype)
+    expr = col("x").clip(lower_bound=lo, upper_bound=hi)
+    got_expr = DataFrame({"x": Series.from_numpy(a)}).apply(expr).to_numpy()
+    assert got_expr.tolist() == polars_want.tolist()
+    got = Series.from_numpy(a).clip(lo, hi).to_numpy()
+    want = pd.Series(a).clip(lo, hi)
+    assert got.dtype == want.dtype
+    assert got.tolist() == want.tolist()
+
+
+@pytest.mark.parametrize(
+    ("lo", "hi"), [(math.nan, 2), (2, math.nan), (math.nan, math.nan), (math.nan, None)]
+)
+def test_clip_with_a_nan_bound_clips_nothing_on_that_side_as_pandas(lo, hi):
+    a = np.array([0, 2, 3, 7], dtype=np.int8)
+    got = Series.from_numpy(a).clip(lo, hi).to_numpy()
+    want = pd.Series(a).clip(lo, hi)
+    assert got.dtype == want.dtype
+    assert got.tolist() == want.tolist()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x.clip(2, 1)",
+        "x.clip(1, 2)",
+        "x.clip(lower=1)",
+        "x.clip(@n, @n)",
+        "x.clip(1.5, 2.5)",
+        "x.clip(1.0, 3.0)",
+    ],
+)
+@pytest.mark.parametrize("dtype", [np.int8, np.float64])
+def test_eval_clip_swaps_reversed_bounds_as_pandas(text, dtype):
+    a = np.array([-0.0, 0.0, -1.0, 2.0, 5.0]).astype(dtype)
+    names = {"n": math.nan}
+    got = DataFrame({"x": Series.from_numpy(a)}).eval(text, local_dict=names).to_numpy()
+    want = pd.DataFrame({"x": a}).eval(text, local_dict=names).to_numpy()
+    assert got.dtype == want.dtype
+    assert got.tolist() == want.tolist()
+
+
+@pytest.mark.parametrize("text", ["x.clip(1, 300)", "x.clip(lower=300)", "x.clip(upper=-200)"])
+def test_eval_clip_with_a_bound_past_an_int_column_keeps_the_values_as_pandas(text):
+    # pandas widens only when a row takes the bound; an expression cannot see
+    # that, so only the values are compared.
+    a = np.array([-3, 0, 5, 2], dtype=np.int8)
+    got = DataFrame({"x": Series.from_numpy(a)}).eval(text).to_list()
+    assert got == pd.DataFrame({"x": a}).eval(text).tolist()
+
+
+def test_series_clip_takes_a_huge_unused_int_bound_as_pandas():
+    a = np.array([-3, 0, 5], dtype=np.int8)
+    got = Series.from_numpy(a).clip(None, 10**1000).to_numpy()
+    assert got.dtype == np.int8
+    assert got.tolist() == pd.Series(a).clip(None, 10**1000).tolist()
+
+
+@pytest.mark.parametrize(
+    ("dtype", "lo", "hi"),
+    [
+        (np.int8, np.float32(1.5), None),
+        (np.int8, np.float32(1.0), None),
+        (np.float32, np.float32(1.5), None),
+        pytest.param(np.int8, 1.5, np.float32(2.5), marks=_NEP50),
+        pytest.param(np.int8, np.float32(1.5), np.float64(2.5), marks=_NEP50),
+        (np.float32, np.float64(1.1), None),
+        (np.float16, None, np.float32(1.1)),
+        pytest.param(np.float16, np.float64(1.1), None, marks=_NEP50),
+        pytest.param(np.float32, 1.1, np.float64(1.1), marks=_NEP50),
+    ],
+)
+def test_series_clip_takes_a_numpy_bound_as_pandas(dtype, lo, hi):
+    a = (
+        np.array([-3, 0, 1.1, 2, np.nan, 5], dtype=dtype)
+        if dtype != np.int8
+        else np.array([-3, 0, 5], dtype=dtype)
+    )
+    got = Series.from_numpy(a).clip(lo, hi).to_numpy()
+    want = pd.Series(a).clip(lo, hi).to_numpy()
+    assert got.dtype == want.dtype
+    assert np.array_equal(got, want, equal_nan=True)
+
+
+@pytest.mark.parametrize(
+    ("values", "text"),
+    [
+        ([2**53 - 1, 2**53 + 1], "x.clip(9007199254740992.0)"),
+        ([-(2**63), 0, 2**63 - 1], "x.clip(-9223372036854775808.0)"),
+    ],
+)
+def test_eval_clip_keeps_int64_values_with_a_whole_float_bound(values, text):
+    a = np.array(values, dtype=np.int64)
+    got = DataFrame({"x": Series.from_numpy(a)}).eval(text).to_numpy()
+    want = pd.DataFrame({"x": a}).eval(text).to_numpy()
+    assert got.dtype == want.dtype
+    assert got.tolist() == want.tolist()
+
+
+@pytest.mark.parametrize(
+    ("dtype", "value", "want"),
+    [
+        ("int8", 300, "int16"),
+        ("uint8", -1, "int16"),
+        ("int16", 70000, "int32"),
+        ("uint32", 2**40, "uint64"),
+        ("int8", 5, "int8"),
+    ],
+)
+def test_when_with_a_number_past_an_int_column_widens_as_polars(dtype, value, want):
+    frame = DataFrame(
+        {
+            "x": Series.from_numpy(np.array([1, 2], dtype=dtype)),
+            "c": Series.from_numpy(np.array([True, False])),
+        }
+    )
+    got = frame.apply(when(col("c")).then(col("x")).otherwise(value)).to_numpy()
+    assert got.dtype == np.dtype(want)
+    assert got.tolist() == [1, value]
+
+
+def test_when_with_a_number_no_integer_type_holds_raises_as_polars():
+    frame = DataFrame(
+        {
+            "x": Series.from_numpy(np.array([2**63 + 1, 2], dtype=np.uint64)),
+            "c": Series.from_numpy(np.array([True, False])),
+        }
+    )
+    # Int64 would wrap the first row to a negative number.
+    with pytest.raises(DFTUtilsError):
+        frame.apply(when(col("c")).then(col("x")).otherwise(-1))
+
+
+@pytest.mark.parametrize("other", ["uint8", "uint32", "bool", "int8", "int64"])
+def test_when_of_a_uint64_column_and_another_int_column_never_wraps(other):
+    u = np.array([2**63 + 1, 2], dtype=np.uint64)
+    frame = DataFrame(
+        {
+            "u": Series.from_numpy(u),
+            "o": Series.from_numpy(np.array([1, 0], dtype=other)),
+            "c": Series.from_numpy(np.array([True, False])),
+        }
+    )
+    expr = when(col("c")).then(col("u")).otherwise(col("o"))
+    if other.startswith("int"):
+        # polars gives Int128 here, which the engine does not have.
+        with pytest.raises(DFTUtilsError):
+            frame.apply(expr)
+    else:
+        got = frame.apply(expr).to_numpy()
+        assert got.dtype == np.uint64
+        assert got.tolist() == [2**63 + 1, 0]
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [("u.where(c)", [1, None, 2**63 + 1]), ("u.mask(c, None)", [None, 2, None])],
+)
+def test_eval_where_on_a_uint64_column_gives_nulls_where_pandas_gives_nan(text, want):
+    # pandas gives float64 NaN, which rounds 2**63 + 1; the engine keeps UInt64.
+    u = np.array([1, 2, 2**63 + 1], dtype=np.uint64)
+    c = np.array([True, False, True])
+    got = DataFrame({"u": Series.from_numpy(u), "c": Series.from_numpy(c)}).eval(text)
+    assert got.to_list() == want
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint32])
+@pytest.mark.parametrize(
+    "text", ["u.where(c) - 2", "u.where(c) + (-2)", "u.where(c).clip(-1, 5)", "u.mask(c) - 3"]
+)
+def test_eval_where_on_a_narrow_unsigned_column_stays_signed_as_pandas(text, dtype):
+    # pandas gives float64; a UInt64 null would wrap the negative values.
+    u = np.array([1, 2, 3], dtype=dtype)
+    c = np.array([True, False, True])
+    got = DataFrame({"u": Series.from_numpy(u), "c": Series.from_numpy(c)}).eval(text)
+    want = pd.DataFrame({"u": u, "c": c}).eval(text)
+    assert got.to_list() == [None if np.isnan(w) else w for w in want.tolist()]
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint32])
+def test_eval_clip_of_an_unsigned_column_with_a_negative_and_a_huge_bound(dtype):
+    a = np.array([0, 1, 5], dtype=dtype)
+    text = "x.clip(-1.0, 9007199254740992.0)"
+    got = DataFrame({"x": Series.from_numpy(a)}).eval(text).to_list()
+    assert got == pd.DataFrame({"x": a}).eval(text).tolist()
+
+
+@pytest.mark.parametrize("value", [2.2, 0.1, 16777217])
+@pytest.mark.parametrize("op", ["gt", "ge", "lt", "le", "eq"])
+def test_a_float32_column_meets_a_number_in_float32_as_numpy(op, value):
+    a = np.array([0, 2.2, 3, 16777216], dtype=np.float32)
+    want = {
+        "gt": np.greater,
+        "ge": np.greater_equal,
+        "lt": np.less,
+        "le": np.less_equal,
+        "eq": np.equal,
+    }[op]
+    # A number meets a float32 array as a float32 (NEP 50); numpy 1 casts by
+    # value, so the float32 scalar gives the same answer on both.
+    expected = want(a, np.float32(value)).tolist()
+    if _NUMPY_2:
+        assert want(a, value).tolist() == expected
+    assert getattr(Series.from_numpy(a), op)(value).to_list() == expected
+    frame = DataFrame({"x": Series.from_numpy(a)})
+    assert frame.apply(getattr(col("x"), f"__{op}__")(value)).to_list() == expected
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values"),
+    [
+        (np.float32, [0.1, 2.2, np.nan]),
+        (np.float16, [0.1, 2.2, np.nan]),
+        (np.int64, [2**53 + 1, 2**53, -3]),
+        (np.uint64, [2**53 + 1, 0, 2**64 - 1]),
+    ],
+)
+@pytest.mark.parametrize("value", [0.1, 2.2, 2.0**53])
+@pytest.mark.parametrize("op", ["gt", "ge", "lt", "le", "eq", "ne"])
+def test_a_column_meets_a_numpy_float64_in_float64_as_numpy(op, value, dtype, values):
+    a = np.array(values, dtype=dtype)
+    strong = np.float64(value)
+    # NEP 50 compares in float64; numpy 1 casts by value, so the float64 copy
+    # gives the NEP 50 answer on both.
+    expected = getattr(a.astype(np.float64), f"__{op}__")(strong).tolist()
+    if _NUMPY_2:
+        assert getattr(a, f"__{op}__")(strong).tolist() == expected
+    s = Series.from_numpy(a)
+    assert getattr(s, op)(strong).to_list() == expected
+    frame = DataFrame({"x": s})
+    pred = getattr(col("x"), f"__{op}__")(strong)
+    assert frame.apply(pred).to_list() == expected
+    kept = frame.filter(pred)["x"].to_numpy()
+    np.testing.assert_array_equal(kept, a[np.array(expected)])
+    lazy = frame.lazy().select(pred.alias("p")).collect()["p"].to_list()
+    assert lazy == expected
+
+
+def test_series_clip_meets_a_number_bound_in_the_float32_type_as_pandas():
+    a = np.array([0, 2.2, 3], dtype=np.float32)
+    got = Series.from_numpy(a).clip(np.float64(1.1), 2.2).to_numpy()
+    want = pd.Series(a).clip(np.float64(1.1), 2.2).to_numpy()
+    assert got.dtype == want.dtype
+    assert got.tolist() == want.tolist()
+
+
+def test_expression_clip_truncates_a_fractional_bound_first_as_polars():
+    frame = DataFrame({"x": Series.from_numpy(np.array([-3, 0, 5], dtype=np.int8))})
+    assert frame.apply(col("x").clip(upper_bound=-128.5)).to_list() == [-128, -128, -128]
+    with pytest.raises(DFTUtilsError):
+        frame.apply(col("x").clip(upper_bound=-129.0))
+
+
+def test_expression_clip_rejects_two_to_the_63_on_an_int64_column_as_polars():
+    frame = DataFrame({"x": Series.from_numpy(np.array([-5, 0, 5], dtype=np.int64))})
+    with pytest.raises(DFTUtilsError):
+        frame.apply(col("x").clip(float(2**63), None))
+    assert frame.apply(col("x").clip(float(-(2**63)), None)).to_list() == [-5, 0, 5]
+
+
+@pytest.mark.parametrize(
+    ("lo", "hi"), [(1.5, 2.5), (2.5, 1.5), (300, None), (None, -300), (1, 300), (-300, 1)]
+)
+def test_clip_of_an_int_column_with_a_bound_past_it_as_pandas_and_polars(lo, hi):
+    a = np.array([0, 2, 3, 7], dtype=np.int8)
+    want = pd.Series(a).clip(lo, hi)
+    got = Series.from_numpy(a).clip(lo, hi).to_numpy()
+    assert got.dtype == want.dtype
+    assert got.tolist() == want.tolist()
+    frame = DataFrame({"x": Series.from_numpy(a)})
+    expr = col("x").clip(lower_bound=lo, upper_bound=hi)
+    if all(b is None or -128 <= b <= 127 for b in (lo, hi)):
+        # polars truncates a fractional bound on an integer column, then takes
+        # the lower bound first.
+        low, high = int(lo), int(hi)
+        want_expr = [low if v < low else high if v > high else v for v in a.tolist()]
+        assert frame.apply(expr).to_list() == want_expr
+    else:
+        # polars rejects a bound past the column's type.
+        with pytest.raises(DFTUtilsError):
+            frame.apply(expr)
+
+
+@pytest.mark.parametrize("op", ["sqrt", "exp", "log", "log1p", "expm1"])
+def test_float16_expression_math_keeps_float16_as_numpy(op):
+    # The last values round differently straight from float64 than through
+    # float32. numpy's half loops go through float32 on ARM and straight on
+    # x86 with AVX-512, so the exact rule is ours (float64, rounded to float32,
+    # then to float16) and numpy is within 1 ulp.
+    hard = [0.007297515869140625, 0.005340576171875, 0.005870819091796875, 0.000690460205078125]
+    a = np.array([2.0, 0.5, 9.0, *hard], dtype=np.float16)
+    frame = DataFrame({"x": Series.from_numpy(a)})
+    expr = getattr(col("x"), op)()
+    plan = frame.lazy().with_columns(expr.alias("r"))
+    numpy_half = getattr(np, op)(a)
+    want = getattr(np, op)(a.astype(np.float64)).astype(np.float32).astype(np.float16)
+    for got in (frame.apply(expr).to_numpy(), plan.collect()["r"].to_numpy()):
+        assert got.dtype == numpy_half.dtype
+        assert got.tolist() == want.tolist()
+        ulps = np.abs(got.view(np.int16).astype(np.int32) - numpy_half.view(np.int16))
+        assert ulps.max() <= 1
+    assert plan.collect_schema()["r"] == DType.FLOAT16
+
+
+@pytest.mark.parametrize("other", [300, np.int64(300), 1.5, np.float32(1.5)])
+def test_where_widens_only_when_a_row_takes_other(other):
+    values = np.array([1, 2], dtype=np.int8)
+    p = pd.Series(values)
+    s = Series.from_numpy(values)
+    kept = s.where(Series.from_list([True, True]), other).to_numpy()
+    assert kept.dtype == p.where([True, True], other).dtype
+    unmasked = s.mask(Series.from_list([False, False]), other).to_numpy()
+    assert unmasked.dtype == p.mask([False, False], other).dtype
+
+
+@pytest.mark.parametrize("other", [9, 1.5, np.float32(1.5), None])
+def test_a_null_condition_takes_other_in_where_and_mask_as_pandas(other):
+    values = np.array([1, 2], dtype=np.int8)
+    p = pd.Series(values)
+    cond = pd.Series([False, None], dtype="boolean")
+    s = Series.from_numpy(values)
+    for op in ("where", "mask"):
+        want = getattr(p, op)(cond, other)
+        got = getattr(s, op)(Series([False, None]), other)
+        if other is not None:
+            assert got.to_numpy().dtype == want.dtype
+        assert _nan_list(got.to_list()) == _nan_list(
+            want.astype(object).where(want.notna(), None).tolist()
+        )
+
+
+@pytest.mark.parametrize("op", ["fmax", "fmin"])
+@pytest.mark.parametrize(
+    ("left", "right"), [(0.0, -0.0), (-0.0, 0.0), (-0.0, -0.0), (1.0, -0.0), (-0.0, 1.0)]
+)
+@pytest.mark.parametrize("dtype", [np.float64, np.float16])
+def test_fmax_and_fmin_order_the_two_zeros(op, left, right, dtype):
+    # numpy's float64 sign of fmax(0.0, -0.0) depends on the CPU (x86 gives the
+    # first value, ARM gives 0.0), so Float64 follows IEEE 754 maximumNumber.
+    # numpy's float16 gives the first value on both.
+    want = getattr(np, op)(np.array([left], dtype=dtype), np.array([right], dtype=dtype))
+    negative = [math.copysign(1.0, v) < 0 for v in (left, right)]
+    if dtype == np.float16:
+        want_sign = bool(np.signbit(want[0]))
+    else:
+        want_sign = all(negative) if op == "fmax" else any(negative)
+    s = Series.from_numpy(np.array([left], dtype=dtype))
+    for other in (
+        Series.from_numpy(np.array([right], dtype=dtype)),
+        np.array(right, dtype=dtype),
+        right,
+    ):
+        got = getattr(s, op)(other).to_numpy()
+        assert got.tolist() == want.tolist()
+        if got[0] == 0:
+            assert bool(np.signbit(got[0])) == want_sign
+
+
+def test_full_like_keeps_the_sign_of_a_zero():
+    s = Series.from_numpy(np.array([1.0, 2.0]))
+    assert np.signbit(s.full_like(-0.0).to_numpy()).tolist() == [True, True]

@@ -199,6 +199,10 @@ bool expr_as_col_is_in(const Expr& e, std::int32_t* col, Series* values);
 /// fill the parts and return true.
 bool expr_as_col_is_null(const Expr& e, std::int32_t* col, bool* null);
 Expr expr_cmp(CmpOp cmp, const Expr& a, Scalar rhs);
+/// As @ref expr_cmp, but an integer, Float16 or Float32 column widens to
+/// Float64 first, as numpy meets a strong float64 scalar. A Float32 column
+/// meets the number of @ref expr_cmp in float32.
+Expr expr_cmp_f64(CmpOp cmp, const Expr& a, Scalar rhs);
 Expr expr_logical(LogicalOp op, const Expr& a, const Expr& b);
 Expr expr_not(const Expr& a);
 Expr expr_cast(TypeId type, const Expr& a);

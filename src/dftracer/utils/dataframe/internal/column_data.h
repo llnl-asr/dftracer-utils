@@ -308,6 +308,16 @@ inline dftu_series* narrow_large_list(const dftu_series* v) {
     return out;
 }
 
+/// A value column a kernel computed on the Float32 copy of a Float16 column,
+/// cast back to Float16 (exact when the kernel only moves the half values).
+/// Takes ownership of `out`.
+inline dftu_series* as_half(dftu_series* out) {
+    if (!out) return nullptr;
+    dftu_series* half = dftu_series_cast(out, DFTU_TYPE_FLOAT16);
+    dftu_series_free(out);
+    return half;
+}
+
 }  // namespace dataframe
 }  // namespace utils
 }  // namespace dftracer
@@ -445,6 +455,21 @@ bool dftu_dictionary_codes_in_range(const dftu_series& v);
             dftu_series_free(flat);                                          \
             return result_;                                                  \
         }                                                                    \
+    } while (0)
+
+/// The seam for a kernel with no Float16 lanes: a Float16 operand `v` runs
+/// as its Float32 copy, which holds every half value exactly. `call` is the
+/// full entry call spelled with `wide` where `v` goes; its result is returned
+/// as it is, so a kernel whose output is a value column casts it back.
+#define DFTU_HALF_OPERAND(v, wide, call)                                  \
+    do {                                                                  \
+        if ((v)->type == ::dftracer::utils::dataframe::TypeId::Float16) { \
+            dftu_series* wide = dftu_series_cast(v, DFTU_TYPE_FLOAT32);   \
+            if (!wide) return {};                                         \
+            auto result_ = call;                                          \
+            dftu_series_free(wide);                                       \
+            return result_;                                               \
+        }                                                                 \
     } while (0)
 
 #endif  // DFTRACER_UTILS_DATAFRAME_INTERNAL_COLUMN_DATA_H

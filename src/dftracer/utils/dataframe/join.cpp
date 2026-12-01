@@ -68,8 +68,10 @@ bool value_key(dstd::String& out, dstd::Span<const Series> keys,
     return true;
 }
 
-// A key column as KeyView reads it: FLAT, or text VIEW kept as it is.
-Series flat(const Series& c) {
+// A key column as KeyView reads it: FLAT, or text VIEW kept as it is (a
+// frame filter's view of one too).
+Series flat(const Series& in) {
+    const Series c = view_rows(in);
     const bool text = c.type() == TypeId::String || c.type() == TypeId::Binary;
     return c.encoding() == Encoding::Flat ||
                    (text && c.encoding() == Encoding::View)

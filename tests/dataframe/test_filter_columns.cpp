@@ -100,3 +100,18 @@ TEST_CASE("the lazy filter equals the eager filter of the same mask") {
     CHECK(column_of(lazy, "b") == column_of(eager, "b"));
     CHECK(column_of(lazy, "a") == dstd::Vector<std::int64_t>{5, 9});
 }
+
+TEST_CASE("a mask longer than the frame gives no view past its rows") {
+    constexpr std::int64_t N = std::int64_t{1} << 16;
+    dstd::Vector<std::int64_t> values(static_cast<std::size_t>(N));
+    for (std::size_t i = 0; i < values.size(); ++i)
+        values[i] = static_cast<std::int64_t>(i);
+    DataFrame d;
+    d.names = dstd::make_shared_strings({"a"});
+    d.columns.push_back(Series::flat_i64(values.data(), N));
+    dstd::Vector<std::uint8_t> bits(static_cast<std::size_t>(N / 8 + 1), 0xFF);
+    const Series mask = Series::flat(TypeId::Bool, bits.data(), N + 1);
+    // The gather refuses a position past the rows: the column is invalid.
+    const DataFrame out = d.filter(mask);
+    for (const Series& c : out.columns) CHECK_FALSE(c.valid());
+}

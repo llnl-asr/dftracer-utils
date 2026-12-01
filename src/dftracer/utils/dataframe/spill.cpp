@@ -134,7 +134,8 @@ std::size_t columns_bytes(dstd::Span<const Series> cols) {
         const TypeId t = c.type();
         if (c.encoding() == Encoding::Dictionary ||
             c.encoding() == Encoding::View ||
-            c.encoding() == Encoding::Chunked) {
+            c.encoding() == Encoding::Chunked ||
+            c.encoding() == Encoding::Selection) {
             total +=
                 static_cast<std::size_t>(dftu_series_buffer_bytes(c.handle()));
         } else if (is_wide_offset_type(t)) {  // LargeString / LargeBinary

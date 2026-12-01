@@ -38,11 +38,11 @@ BlockRef Block::allocate(std::size_t bytes, std::size_t align) {
 }
 
 BlockRef Block::borrow(void* data, std::size_t bytes, Release release,
-                       void* context) {
-    assert(release != nullptr);
+                       void* context, Kind kind) {
+    assert(release != nullptr && kind != Kind::Owned);
     void* p = memory::detail::allocate(sizeof(Block), alignof(Block));
     return BlockRef(::new (p) Block(static_cast<std::uint8_t*>(data), bytes,
-                                    release, context, Kind::Borrowed));
+                                    release, context, kind));
 }
 
 void Block::destroy() noexcept {

@@ -145,7 +145,7 @@ std::atomic<std::uint32_t> g_budget_scopes[BUDGET_BUCKETS];
 std::atomic<std::uint64_t> g_budget_version{0};
 
 int budget_bucket(std::uint64_t budget) noexcept {
-    if (budget == 0 || budget / 4 >= detail::IDLE_BACKED_CAP) return -1;
+    if (budget == 0 || budget / 4 >= detail::LARGE_IDLE_CAP) return -1;
     return static_cast<int>(std::bit_width(budget)) - 1;
 }
 
@@ -153,7 +153,7 @@ void apply_idle_cap() noexcept {
     for (;;) {
         const std::uint64_t seen =
             g_budget_version.load(std::memory_order_acquire);
-        std::size_t cap = detail::IDLE_BACKED_CAP;
+        std::size_t cap = detail::LARGE_IDLE_CAP;
         for (int b = 0; b < BUDGET_BUCKETS; ++b) {
             if (g_budget_scopes[b].load(std::memory_order_acquire) != 0) {
                 cap = (std::size_t{1} << b) / 4;

@@ -95,8 +95,11 @@ bool pages_intact(const void* p, std::size_t size, unsigned char tag) {
     return c[size - 1] == tag;
 }
 
-// Below LARGE_PURGE_SIZE, so a freed block stays cached until trim or decay.
-constexpr std::size_t LARGE_BLOCK = detail::LARGE_PURGE_SIZE / 2;
+// Below LARGE_PURGE_SIZE, and 16 of them fit under LARGE_IDLE_CAP, so a
+// freed block stays cached until trim or decay.
+constexpr std::size_t LARGE_BLOCK = 4 * MIB;
+static_assert(LARGE_BLOCK < detail::LARGE_PURGE_SIZE &&
+              64 * MIB <= detail::LARGE_IDLE_CAP);
 constexpr std::size_t LARGE_COUNT = 64 * MIB / LARGE_BLOCK;
 constexpr std::size_t MEDIUM_BLOCK = MEDIUM_MAX;
 constexpr std::size_t SMALL_BLOCK = 1000;
@@ -109,10 +112,11 @@ struct WorkingSet {
 };
 
 // A quarter of the full set stays below IDLE_BACKED_CAP once freed, so trim and
-// decay, not the cap, give it back.
-WorkingSet build_set(std::size_t div = 4) {
+// decay, not the cap, give it back. Large runs have their own cap, so a set
+// for IDLE_BACKED_CAP leaves them out.
+WorkingSet build_set(std::size_t div = 4, bool with_large = true) {
     WorkingSet set;
-    for (std::size_t i = 0; i < LARGE_COUNT / div; ++i) {
+    for (std::size_t i = 0; with_large && i < LARGE_COUNT / div; ++i) {
         set.large.push_back(page_allocate(LARGE_BLOCK, 16));
         touch_pages(set.large.back(), LARGE_BLOCK, 0x11);
     }
@@ -282,7 +286,7 @@ TEST_CASE("freed memory past the idle cap is purged once it has sat idle") {
     std::vector<WorkingSet> sets;
     std::size_t bytes = 0;
     while (bytes <= IDLE_BACKED_CAP) {
-        sets.push_back(build_set(1));
+        sets.push_back(build_set(1, false));
         bytes += sets.back().bytes;
     }
     std::size_t peak = reserved();

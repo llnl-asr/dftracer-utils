@@ -13,12 +13,15 @@ inline constexpr std::size_t HEAP_SPAN_SIZE = std::size_t{4} << 20;
 inline constexpr std::size_t SMALL_MAX = std::size_t{32} << 10;
 inline constexpr std::size_t SMALL_MAX_ALIGN = 64;
 inline constexpr std::size_t MEDIUM_MAX = std::size_t{1} << 20;
-inline constexpr std::size_t LARGE_MAX = std::size_t{64} << 20;
+/// Column buffers of a 10M-row frame (40 and 80 MB) are large runs, so a freed
+/// one is reused backed instead of mapped again and faulted in.
+inline constexpr std::size_t LARGE_MAX = std::size_t{128} << 20;
 /// A freed large run of at least this size is purged at once and cached cold.
-/// A doubling container leaves old runs in classes it never asks for again, and
-/// decay runs only when a heap maps or frees a large run. 2 and 4 MiB slow the
-/// mixed heap_bench case.
-inline constexpr std::size_t LARGE_PURGE_SIZE = std::size_t{8} << 20;
+/// Every smaller run stays backed under the idle cap until decay. A doubling
+/// container leaves old runs in classes it never asks for again, and decay
+/// runs only when a heap maps or frees a large run, so the cap bounds them.
+/// 2 and 4 MiB slow the mixed heap_bench case.
+inline constexpr std::size_t LARGE_PURGE_SIZE = LARGE_MAX;
 /// A mapped run of at least this size asks Linux for transparent huge pages,
 /// so that a large buffer faults in 2 MiB pages, not 4 KiB ones. Smaller runs
 /// and the spans of small blocks do not, so their resident size stays exact.
@@ -27,8 +30,14 @@ inline constexpr std::size_t HUGE_PAGE_RUN_MIN = std::size_t{2} << 20;
 /// a heap purges its idle pages on free. The sum is the bound, so what a
 /// process retains does not grow with the thread count: at 1 GiB, 16 idle
 /// threads kept 165 MiB after one burst each and a 14-thread sink kept about
-/// 7 MiB per thread.
+/// 7 MiB per thread. Cached large runs have their own cap below.
 inline constexpr std::size_t IDLE_BACKED_CAP = std::size_t{32} << 20;
+/// Freed large runs kept backed in the cache, summed over the process. They
+/// are the column buffers of a long frame, so the next op of the same size
+/// takes one without faulting its pages in again. A run that would pass the
+/// cap is purged when freed. A memory budget lowers the cap as it lowers
+/// IDLE_BACKED_CAP.
+inline constexpr std::size_t LARGE_IDLE_CAP = std::size_t{256} << 20;
 /// The least page_set_idle_cap() sets. Under it a heap that frees and takes
 /// pages at full rate purges them and faults them back.
 inline constexpr std::size_t IDLE_BACKED_MIN = std::size_t{4} << 20;
@@ -89,8 +98,9 @@ std::size_t page_used_peak() noexcept;
 std::size_t page_budget_purged() noexcept;
 /// Freed bytes that are still backed, in the heaps and the caches.
 std::size_t page_idle_backed() noexcept;
-/// Bound page_idle_backed() at @p bytes, clamped to IDLE_BACKED_MIN and
-/// IDLE_BACKED_CAP. Thread-safe.
+/// Bound the freed pages of the heaps at @p bytes, clamped to IDLE_BACKED_MIN
+/// and IDLE_BACKED_CAP, and the cached large runs at @p bytes, at most
+/// LARGE_IDLE_CAP. Thread-safe.
 void page_set_idle_cap(std::size_t bytes) noexcept;
 /// Push the calling thread's buffered remote frees to their pages.
 void page_flush_remote() noexcept;

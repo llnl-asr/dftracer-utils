@@ -132,7 +132,7 @@ struct SpanHeader {
     // counts. A fresh page is never touched, so it is not counted.
     std::uint64_t dirty_mask;
     std::uint64_t cached_since;
-    // The backed bytes of a cached large run that g_idle_backed counts.
+    // The backed bytes of a cached large run that g_large_idle counts.
     std::size_t idle_counted;
     std::atomic<SpanHeader*> cache_next;
     Heap* owner;
@@ -211,6 +211,35 @@ void idle_sub(std::size_t bytes) noexcept {
 bool idle_over_cap() noexcept {
     return g_idle_backed.load(std::memory_order_relaxed) >
            g_idle_cap.load(std::memory_order_relaxed);
+}
+
+// The backed bytes of cached large runs, under their own cap: a freed column
+// buffer stays backed for the next op only while it fits.
+std::atomic<std::ptrdiff_t> g_large_idle{0};
+std::atomic<std::ptrdiff_t> g_large_idle_cap{
+    static_cast<std::ptrdiff_t>(LARGE_IDLE_CAP)};
+
+void large_idle_sub(std::size_t bytes) noexcept {
+    g_large_idle.fetch_sub(static_cast<std::ptrdiff_t>(bytes),
+                           std::memory_order_relaxed);
+}
+
+// Counts @p bytes and returns true when they fit under the cap. The cap is
+// never passed; a free that races one that is refused may be refused too, and
+// its run is then purged.
+bool large_idle_take(std::size_t bytes) noexcept {
+    const auto b = static_cast<std::ptrdiff_t>(bytes);
+    const std::ptrdiff_t now =
+        g_large_idle.fetch_add(b, std::memory_order_relaxed);
+    if (now + b <= g_large_idle_cap.load(std::memory_order_relaxed))
+        return true;
+    large_idle_sub(bytes);
+    return false;
+}
+
+bool large_idle_over_cap() noexcept {
+    return g_large_idle.load(std::memory_order_relaxed) >
+           g_large_idle_cap.load(std::memory_order_relaxed);
 }
 pthread_key_t g_key;
 pthread_once_t g_once = PTHREAD_ONCE_INIT;
@@ -801,6 +830,10 @@ void cache_put(std::size_t index, SpanHeader* s, std::size_t backed) noexcept {
 
 void cache_put_purged(std::size_t index, SpanHeader* s) noexcept {
     if (!purge_range(page_base(s, 1), s->map_bytes - HEAP_PAGE_SIZE)) {
+        // Still backed, so it is counted even past the cap. Decay retries it.
+        s->idle_counted = s->map_bytes - HEAP_PAGE_SIZE;
+        g_large_idle.fetch_add(static_cast<std::ptrdiff_t>(s->idle_counted),
+                               std::memory_order_relaxed);
         cache_put(index, s, s->map_bytes);
         return;
     }
@@ -824,10 +857,12 @@ void purge_entry(SpanHeader* s) noexcept {
                purge_range(page_base(s, 1), s->map_bytes - HEAP_PAGE_SIZE)) {
         s->purged_mask = 1;
         cache_take_accounting(s->map_bytes - HEAP_PAGE_SIZE);
-        idle_sub(s->idle_counted);
+        large_idle_sub(s->idle_counted);
         s->idle_counted = 0;
     }
 }
+
+void shrink_large_idle() noexcept;
 
 void decay_cache(std::size_t index, std::uint64_t now, std::uint64_t delay,
                  std::size_t budget) noexcept {
@@ -859,6 +894,8 @@ void decay_cache(std::size_t index, std::uint64_t now, std::uint64_t delay,
     if (!stack_empty(c.young) || !stack_empty(c.old))
         g_cache_live.fetch_or(bit, std::memory_order_acq_rel);
     c.busy.store(false, std::memory_order_release);
+    // A cap lowered while this class was held skipped it.
+    if (index != 0 && large_idle_over_cap()) shrink_large_idle();
 }
 
 void decay_live_caches(std::uint64_t now, std::uint64_t delay,
@@ -868,6 +905,28 @@ void decay_live_caches(std::uint64_t now, std::uint64_t delay,
         auto i = static_cast<std::size_t>(std::countr_zero(live));
         live &= live - 1;
         decay_cache(i, now, delay, budget);
+    }
+}
+
+// Purges warm cached large runs, oldest list first, until they fit their cap.
+// A class whose cache another thread decays is left to that thread.
+void shrink_large_idle() noexcept {
+    for (std::size_t i = 1; i < CACHE_COUNT && large_idle_over_cap(); ++i) {
+        Cache& c = g_caches[i];
+        if (c.busy.exchange(true, std::memory_order_acquire)) continue;
+        while (large_idle_over_cap()) {
+            SpanHeader* e = stack_pop(c.old);
+            if (e == nullptr) e = stack_pop(c.young);
+            if (e == nullptr) break;
+            purge_entry(e);
+            if (e->purged_mask == 0) {
+                // Still backed and counted, so a later pass retries it.
+                stack_push(c.old, e);
+                break;
+            }
+            stack_push(c.cold, e);
+        }
+        c.busy.store(false, std::memory_order_release);
     }
 }
 
@@ -949,7 +1008,8 @@ void relieve_idle(Heap& h) noexcept {
     if (now < h.relief_next) return;
     h.relief_next = now + RELIEF_INTERVAL_MS;
     purge_heap(h, now, RELIEF_AGE_MS, UNLIMITED);
-    if (idle_over_cap()) decay_live_caches(now, RELIEF_AGE_MS, UNLIMITED);
+    // Cached large runs have their own cap, so only the span cache gives here.
+    if (idle_over_cap()) decay_cache(0, now, RELIEF_AGE_MS, UNLIMITED);
 }
 
 void stamp_free_pages(SpanHeader* s, std::size_t index, std::size_t n,
@@ -987,15 +1047,22 @@ SpanHeader* adopt_cached_run(Heap& h, std::size_t run) noexcept {
         s = stack_pop(g_caches[1 + c].young);
         if (s == nullptr) s = stack_pop(g_caches[1 + c].old);
     }
-    if (s == nullptr) s = stack_pop(g_caches[1 + own].cold);
-    if (s == nullptr) return nullptr;
+    if (s == nullptr) {
+        s = stack_pop(g_caches[1 + own].cold);
+        if (s == nullptr) return nullptr;
+        // A cold run backs its pages again, so it passes the cap as a map does.
+        if (s->purged_mask != 0 && !before_map(s->map_bytes - HEAP_PAGE_SIZE)) {
+            stack_push(g_caches[1 + own].cold, s);
+            return nullptr;
+        }
+    }
     if (s->purged_mask != 0) {
         s->purged_mask = 0;
         cache_take_accounting(HEAP_PAGE_SIZE);
     } else {
         cache_take_accounting(s->map_bytes);
     }
-    idle_sub(s->idle_counted);
+    large_idle_sub(s->idle_counted);
     s->idle_counted = 0;
     bump(h.reserved, s->map_bytes, true);
     return s;
@@ -1080,6 +1147,8 @@ std::size_t purge_cached(std::size_t want) noexcept {
             c.busy.store(false, std::memory_order_release);
         }
     }
+    // A cap lowered while a class was held here skipped it.
+    if (large_idle_over_cap()) shrink_large_idle();
     return freed;
 }
 
@@ -1367,12 +1436,14 @@ void free_medium_run(Heap& h, SpanHeader* s, std::size_t index) noexcept {
         asan_poison(user, s->usable);
         s->purged_mask = 0;
         const std::size_t index = 1 + large_class(s->usable);
-        if (s->usable >= LARGE_PURGE_SIZE) {
-            cache_put_purged(index, s);
-        } else {
-            s->idle_counted = s->map_bytes - HEAP_PAGE_SIZE;
-            idle_add(s->idle_counted);
+        const std::size_t backed = s->map_bytes - HEAP_PAGE_SIZE;
+        if (s->usable < LARGE_PURGE_SIZE && large_idle_take(backed)) {
+            s->idle_counted = backed;
             cache_put(index, s, s->map_bytes);
+            // A cap lowered between the take and the put missed this run.
+            if (large_idle_over_cap()) shrink_large_idle();
+        } else {
+            cache_put_purged(index, s);
         }
         decay_step(h);
         if (idle_over_cap()) relieve_idle(h);
@@ -1719,11 +1790,18 @@ void page_set_idle_cap(std::size_t bytes) noexcept {
     g_idle_cap.store(static_cast<std::ptrdiff_t>(
                          std::clamp(bytes, IDLE_BACKED_MIN, IDLE_BACKED_CAP)),
                      std::memory_order_relaxed);
+    // No floor: a large run purged at free costs one madvise, not a churn.
+    g_large_idle_cap.store(
+        static_cast<std::ptrdiff_t>(std::min(bytes, LARGE_IDLE_CAP)),
+        std::memory_order_relaxed);
+    shrink_large_idle();
 }
 
 std::size_t page_idle_backed() noexcept {
     return static_cast<std::size_t>(std::max<std::ptrdiff_t>(
-        g_idle_backed.load(std::memory_order_relaxed), 0));
+        g_idle_backed.load(std::memory_order_relaxed) +
+            g_large_idle.load(std::memory_order_relaxed),
+        0));
 }
 
 std::size_t page_budget_purged() noexcept {

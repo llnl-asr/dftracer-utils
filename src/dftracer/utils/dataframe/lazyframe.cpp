@@ -3127,6 +3127,20 @@ struct PlanAccess {
 
 namespace {
 
+// A key join whose right side is a resident frame: the whole-frame run can
+// build it at once, with no build side to spill.
+bool resident_join(const JoinOp& j) {
+    const dstd::SharedPtr<const Source>& src =
+        detail::PlanAccess::source_ptr(j.other);
+    const DataFrame* right = src ? src->as_frame() : nullptr;
+    return j.how != JoinHow::Cross && right != nullptr &&
+           !has_rest(right->names);
+}
+
+}  // namespace
+
+namespace {
+
 // Runs a node's mandatory output_schema over `in`, returning exactly the
 // Schema it declares.
 dstd::Result<Schema> call_node_output_schema(const NodeOp& node,
@@ -4110,6 +4124,12 @@ dstd::Vector<dstd::SharedPtr<const LazyOp>> pushdown_predicates(
     return out;
 }
 
+// Whether a variant holds one of `Alts`.
+template <class... Alts, class Variant>
+bool holds_any(const Variant& v) {
+    return (std::holds_alternative<Alts>(v) || ...);
+}
+
 // Projection pushdown: for a schema-preserving plan (filter/sort_by/slice/tail/
 // topk/sample/reverse/take/filter_mask/sort_by_multi) that ends in a select,
 // insert a projection after the source
@@ -4131,8 +4151,7 @@ dstd::Vector<dstd::SharedPtr<const LazyOp>> pushdown_projections(
     // output, which the projection does not change, and stays as it is.
     std::size_t last = ops.size();
     for (std::size_t i = 0; i < ops.size(); ++i)
-        if (std::holds_alternative<SelectOp>(ops[i]->node) ||
-            std::holds_alternative<GroupByOp>(ops[i]->node)) {
+        if (holds_any<SelectOp, GroupByOp>(ops[i]->node)) {
             last = i;
             break;
         }
@@ -4144,85 +4163,96 @@ dstd::Vector<dstd::SharedPtr<const LazyOp>> pushdown_projections(
     if (gb && !gb->dyn.empty()) return unchanged();
     for (std::size_t i = 0; i < last; ++i) {
         const auto& n = ops[i]->node;
-        if (!(std::holds_alternative<FilterOp>(n) ||
-              std::holds_alternative<SortByOp>(n) ||
-              std::holds_alternative<SliceOp>(n) ||
-              std::holds_alternative<TailOp>(n) ||
-              std::holds_alternative<TopkOp>(n) ||
-              std::holds_alternative<SampleOp>(n) ||
-              std::holds_alternative<ReverseOp>(n) ||
-              std::holds_alternative<TakeOp>(n) ||
-              std::holds_alternative<FilterMaskOp>(n) ||
-              std::holds_alternative<SortByMultiOp>(n)))
+        if (!holds_any<FilterOp, WithColumnOp, SortByOp, SliceOp, TailOp,
+                       TopkOp, SampleOp, ReverseOp, TakeOp, FilterMaskOp,
+                       SortByMultiOp>(n))
             return unchanged();  // changes the schema or reads whole rows: bail
     }
 
-    const int nsrc = static_cast<int>(source_names.size());
-    dstd::Vector<char> need(static_cast<std::size_t>(nsrc), 0);
-    dstd::Vector<dstd::String> wanted;
+    // The schema each op before the terminal reads: a with_column appends
+    // its column or replaces one in place, every other op keeps the schema.
+    dstd::Vector<dstd::Vector<dstd::String>> sch;
+    sch.reserve(last + 1);
+    sch.emplace_back(source_names.begin(), source_names.end());
+    for (std::size_t i = 0; i < last; ++i)
+        sch.push_back(out_schema(*ops[i], sch.back()));
+
+    // The names read from each point on, walked back from the terminal: a
+    // with_column makes its name and reads its expression's columns.
+    dstd::Vector<dstd::String> need;
+    auto add = [&](dstd::StringView nm) {
+        if (std::find(need.begin(), need.end(), nm) == need.end())
+            need.emplace_back(nm);
+    };
+    auto add_refs = [&](const Expr& e, dstd::Span<const dstd::String> at) {
+        for (std::size_t c = 0; c < at.size(); ++c)
+            if (expr_references(e, static_cast<std::int32_t>(c))) add(at[c]);
+    };
     if (sel) {
-        wanted = sel->names;
+        for (const dstd::String& nm : sel->names) add(nm);
     } else {
-        wanted = gb->keys;
+        for (const dstd::String& nm : gb->keys) add(nm);
         for (const GroupAgg& a : gb->aggs) {
-            if (!a.column.empty()) wanted.push_back(a.column);
-            if (!a.by.empty()) wanted.push_back(a.by);
-            for (const dstd::String& arg : a.args) wanted.push_back(arg);
+            if (!a.column.empty()) add(a.column);
+            if (!a.by.empty()) add(a.by);
+            for (const dstd::String& arg : a.args) add(arg);
         }
     }
-    for (const dstd::String& nm : wanted) {
-        int c = col_index(source_names, nm);
-        if (c < 0) return unchanged();
-        need[static_cast<std::size_t>(c)] = 1;
-    }
-    // These ops preserve the source schema by position, so predicate indices
-    // are source indices.
-    for (std::size_t i = 0; i < last; ++i) {
+    for (const dstd::String& nm : need)
+        if (col_index(sch[last], nm) < 0) return unchanged();
+    for (std::size_t i = last; i-- > 0;) {
         const auto& n = ops[i]->node;
-        if (const auto* f = std::get_if<FilterOp>(&n)) {
-            for (int c = 0; c < nsrc; ++c)
-                if (expr_references(f->pred, c))
-                    need[static_cast<std::size_t>(c)] = 1;
+        if (const auto* w = std::get_if<WithColumnOp>(&n)) {
+            const auto made = std::find(need.begin(), need.end(), w->name);
+            if (made != need.end()) need.erase(made);
+            add_refs(w->expr, sch[i]);
+        } else if (const auto* f = std::get_if<FilterOp>(&n)) {
+            add_refs(f->pred, sch[i]);
         } else if (const auto* s = std::get_if<SortByOp>(&n)) {
-            int c = col_index(source_names, s->name);
-            if (c >= 0) need[static_cast<std::size_t>(c)] = 1;
+            add(s->name);
         } else if (const auto* t = std::get_if<TopkOp>(&n)) {
-            int c = col_index(source_names, t->name);
-            if (c >= 0) need[static_cast<std::size_t>(c)] = 1;
+            add(t->name);
         } else if (const auto* sm = std::get_if<SortByMultiOp>(&n)) {
-            for (const dstd::String& nm : sm->by) {
-                int c = col_index(source_names, nm);
-                if (c >= 0) need[static_cast<std::size_t>(c)] = 1;
-            }
+            for (const dstd::String& nm : sm->by) add(nm);
         }
         // reverse/take/filter_mask read no column of their own: nothing to add.
     }
 
     dstd::Vector<dstd::String> live;
-    dstd::Vector<std::int32_t> old_to_new(static_cast<std::size_t>(nsrc), -1);
-    for (int c = 0; c < nsrc; ++c)
-        if (need[static_cast<std::size_t>(c)]) {
-            old_to_new[static_cast<std::size_t>(c)] =
-                static_cast<std::int32_t>(live.size());
-            live.push_back(source_names[static_cast<std::size_t>(c)]);
-        }
-    if (static_cast<int>(live.size()) == nsrc)
+    for (const dstd::String& nm : source_names)
+        if (std::find(need.begin(), need.end(), nm) != need.end())
+            live.push_back(nm);
+    // An empty projection would lose the row count.
+    if (live.empty() || live.size() == source_names.size())
         return unchanged();  // nothing to prune
 
+    // Each expression before the terminal, renumbered by name into the
+    // pruned schema at its point.
     dstd::Vector<dstd::SharedPtr<const LazyOp>> out;
     out.reserve(ops.size() + 1);
     out.push_back(dstd::make_shared<LazyOp>(LazyOp{SelectOp{live}}));
+    dstd::Vector<dstd::String> pruned = live;
     for (std::size_t i = 0; i < ops.size(); ++i) {
         const auto& op = ops[i];
-        const auto* f = i < last ? std::get_if<FilterOp>(&op->node) : nullptr;
-        if (f) {
+        if (i >= last) {
+            // The terminal and what follows read by name.
+            out.push_back(op);
+            continue;
+        }
+        dstd::Vector<std::int32_t> old_to_new(sch[i].size(), -1);
+        for (std::size_t c = 0; c < sch[i].size(); ++c)
+            old_to_new[c] =
+                static_cast<std::int32_t>(col_index(pruned, sch[i][c]));
+        if (const auto* f = std::get_if<FilterOp>(&op->node)) {
             out.push_back(dstd::make_shared<LazyOp>(
                 LazyOp{FilterOp{expr_remap_cols(f->pred, old_to_new)}}));
+        } else if (const auto* w = std::get_if<WithColumnOp>(&op->node)) {
+            out.push_back(dstd::make_shared<LazyOp>(LazyOp{
+                WithColumnOp{w->name, expr_remap_cols(w->expr, old_to_new)}}));
         } else {
-            // sort/slice/tail/topk/sample and the terminal read by name; an
-            // op after the terminal reads the terminal's output.
             out.push_back(op);
         }
+        pruned = out_schema(*out.back(), std::move(pruned));
     }
     return out;
 }
@@ -4534,6 +4564,8 @@ dstd::Result<dstd::Optional<DataFrame>> try_fuse_map(
             sub.columns.push_back(
                 src.columns[static_cast<std::size_t>(c)].share());
         }
+    // Outputs that read no column carry no row count, so run op by op.
+    if (sub.columns.empty()) return dstd::nullopt;
 
     if (!filters.empty()) {
         // A trivial `col <cmp> scalar` filter runs as a direct Series kernel;
@@ -4952,12 +4984,58 @@ dstd::Optional<DataFrame> empty_result_frame(const LazyFrame& lf);
 // cursor over the frame as one morsel, never spilling.
 coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
     DataFrame df, dstd::Vector<dstd::SharedPtr<const LazyOp>> ops) {
-    auto fused = try_fuse_map(df, ops);
+    // A leading pure projection (projection pushdown's) shares the columns it
+    // keeps, so the rest of the plan can still fuse.
+    std::size_t first = 0;
+    DataFrame projected;
+    if (ops.size() > 1)
+        if (const auto* s = std::get_if<SelectOp>(&ops.front()->node);
+            s && !s->names.empty() &&
+            rest_rule(*ops.front(), {}) == RestRule::Omits)
+            if (dstd::Result<DataFrame> r = dataframe::select(df, s->names);
+                r) {
+                projected = std::move(*r);
+                first = 1;
+            }
+    auto fused =
+        first == 0
+            ? try_fuse_map(df, ops)
+            : try_fuse_map(projected,
+                           dstd::Span<const dstd::SharedPtr<const LazyOp>>(
+                               ops.data() + 1, ops.size() - 1));
     if (!fused) co_return fused.error();
     if (*fused) co_return std::move(**fused);
     for (const auto& op : ops) {
         const bool stopping = co_await coro::this_coro::stop_requested;
         if (stopping) co_await coro::stop_here();
+        // A registry frame op takes the frame as it is: a morsel would first
+        // flatten every column, also the ones the op does not read.
+        if (const auto* f = std::get_if<FrameOp>(&op->node);
+            f && f->name != GROUP_TRANSFORM_OP) {
+            dstd::Vector<dstd::String> names = dstd::to_strings(df.names);
+            auto running = run_frame_op(f->op.get(), *f->args, std::move(df),
+                                        f->name, std::move(names));
+            auto ran = co_await std::move(running);
+            if (!ran) co_return ran.error();
+            df = std::move(*ran);
+            continue;
+        }
+        // A key join of two resident frames probes the whole frame once, as
+        // eager does, not a morsel at a time. A right side that streams keeps
+        // the streaming join, which can spill its build side.
+        if (const auto* j = std::get_if<JoinOp>(&op->node);
+            j && j->how != JoinHow::Cross && !df.row_index &&
+            !has_rest(df.names) && resident_join(*j) &&
+            plan_index(j->other).empty()) {
+            auto collecting = j->other.collect();
+            auto right = co_await std::move(collecting);
+            if (!right) co_return right.error();
+            auto joined = df.join(*right, j->left_on, j->right_on, j->how,
+                                  j->suffix, j->nulls_equal);
+            if (!joined) co_return joined.error();
+            df = std::move(*joined);
+            continue;
+        }
         bool ok = true;
         dstd::Result<DataFrame> next = std::visit(
             Overloaded{
@@ -6566,6 +6644,12 @@ DataFrame share_frame(const DataFrame& f) {
     return out;
 }
 
+// Whether a join can give more bytes than its left side: only a semi or an
+// anti join keeps a subset of the left rows and nothing else.
+bool join_grows_bytes(JoinHow how) {
+    return how != JoinHow::Semi && how != JoinHow::Anti;
+}
+
 // Whether an op can make more rows or bytes than it reads. A plan with one runs
 // through the streaming path, where its output follows the budget.
 bool may_expand(const LazyOp& op) {
@@ -6577,15 +6661,61 @@ bool may_expand(const LazyOp& op) {
     // Overlapping windows put a row in up to period / every of them.
     if (const auto* g = std::get_if<GroupByDynamicOp>(&op.node))
         return g->period > g->every;
+    // A key join of two resident frames runs as eager does, one probe of the
+    // whole frame; any other join streams, its build side under the budget,
+    // and so does one whose right plan can grow, a join there that is not a
+    // semi or anti join included (a key join can match many rows to many).
+    if (const auto* j = std::get_if<JoinOp>(&op.node)) {
+        const auto& right = detail::PlanAccess::ops(j->other);
+        return !resident_join(*j) ||
+               std::any_of(right.begin(), right.end(), [](const auto& o) {
+                   const auto* r = std::get_if<JoinOp>(&o->node);
+                   return (r && join_grows_bytes(r->how)) || may_expand(*o);
+               });
+    }
     return std::holds_alternative<ExplodeOp>(op.node) ||
            std::holds_alternative<UnnestOp>(op.node) ||
            std::holds_alternative<UnpivotOp>(op.node) ||
            std::holds_alternative<PivotOp>(op.node) ||
            std::holds_alternative<ToDummiesOp>(op.node) ||
-           std::holds_alternative<JoinOp>(op.node) ||
            std::holds_alternative<ConcatOp>(op.node) ||
            std::holds_alternative<TakeOp>(op.node) ||
            std::holds_alternative<NodeOp>(op.node);
+}
+
+// The bytes of the columns of `f` the plan reads: those of a leading pure
+// projection (see plan_scan_request), else every column.
+std::uint64_t source_bytes(
+    const DataFrame& f, dstd::Span<const dstd::SharedPtr<const LazyOp>> ops) {
+    if (!ops.empty())
+        if (const auto* s = std::get_if<SelectOp>(&ops.front()->node);
+            s && rest_rule(*ops.front(), {}) == RestRule::Omits) {
+            dstd::Vector<Series> read;
+            read.reserve(s->names.size());
+            for (const dstd::String& name : s->names) {
+                const int c = col_index(f.names, name);
+                if (c < 0) return spill::columns_bytes(f.columns);
+                read.push_back(f.columns[static_cast<std::size_t>(c)].share());
+            }
+            return spill::columns_bytes(read);
+        }
+    return spill::columns_bytes(f.columns);
+}
+
+// The bytes the whole-frame run holds: what it reads of `f` plus what each
+// resident join reads of its right frame.
+std::uint64_t read_bytes(const DataFrame& f,
+                         dstd::Span<const dstd::SharedPtr<const LazyOp>> ops) {
+    std::uint64_t bytes = source_bytes(f, ops);
+    for (const auto& op : ops) {
+        const auto* j = std::get_if<JoinOp>(&op->node);
+        if (!j || !resident_join(*j)) continue;
+        const dstd::SharedPtr<const Source>& src =
+            detail::PlanAccess::source_ptr(j->other);
+        if (const DataFrame* right = src ? src->as_frame() : nullptr)
+            bytes += read_bytes(*right, detail::PlanAccess::ops(j->other));
+    }
+    return bytes;
 }
 
 coro::CoroTask<dstd::Result<DataFrame>> collect_plan(
@@ -6599,7 +6729,7 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_plan(
         std::none_of(plan.ops.begin(), plan.ops.end(),
                      [](const auto& op) { return may_expand(*op); })) {
         if (const DataFrame* f = plan.source->as_frame();
-            f && spill::columns_bytes(f->columns) <=
+            f && read_bytes(*f, plan.ops) <=
                      memory::resolve_spill_budget(0) / share::SPILL_STATE) {
             auto running = detail::PlanAccess::run_in_memory(
                 share_frame(*f), std::move(plan.ops));

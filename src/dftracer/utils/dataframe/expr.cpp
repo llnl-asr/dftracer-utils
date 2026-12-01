@@ -39,6 +39,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -4449,23 +4450,113 @@ dstd::Result<dstd::Vector<Series>> eval_many(
 
     const auto windows = static_cast<std::int64_t>(bounds.size() - 1);
     dstd::Vector<dstd::Vector<Series>> parts(static_cast<std::size_t>(windows));
+    // Window 0 runs first: a fixed-width output of it gets one column of all
+    // the rows, and each window copies its part in and drops it at once. The
+    // parts then never all live together, so their pages are reused, not
+    // purged and faulted back on the next call.
+    parts[0] = eval_chunk(program, flat, finals, 0, bounds[1], error);
+    if (auto ok = require_evaluated(parts[0], error); !ok) return ok.error();
+    const std::size_t nout = finals.size();
+    dstd::Vector<Series> whole(nout);
+    dstd::Vector<std::size_t> width(nout, 0);
+    if (!by_chunk)
+        for (std::size_t j = 0; j < nout; ++j) {
+            const Series& p = parts[0][j];
+            const dstd::Optional<std::size_t> w = byte_width(p.type());
+            if (!w || *w == 0 || p.type() == TypeId::Bool ||
+                p.encoding() != Encoding::Flat || !p.handle()->nested.empty() ||
+                p.length() != bounds[1])
+                continue;
+            auto* h = new dftu_series();
+            h->type = p.type();
+            h->params = p.handle()->params;
+            h->length = n;
+            h->data = new_buffer(static_cast<std::size_t>(n) * *w);
+            h->validity = new_buffer(static_cast<std::size_t>((n + 7) / 8));
+            whole[j] = Series{h};
+            width[j] = *w;
+        }
+    dstd::Vector<std::atomic<std::int64_t>> nulls(nout);
+    dstd::Vector<std::atomic<bool>> mixed(nout);
+    for (std::size_t j = 0; j < nout; ++j) {
+        nulls[j].store(0, std::memory_order_relaxed);
+        mixed[j].store(false, std::memory_order_relaxed);
+    }
+    // Copies part `j` of window `k` into its rows of the whole column; a part
+    // of another shape stays for the join below.
+    auto place = [&](std::int64_t k, std::size_t j) {
+        Series& p = parts[static_cast<std::size_t>(k)][j];
+        dftu_series* h = whole[j].handle();
+        if (!h) return;
+        const std::int64_t lo = bounds[static_cast<std::size_t>(k)];
+        const std::int64_t len = bounds[static_cast<std::size_t>(k) + 1] - lo;
+        if (p.type() != h->type || p.encoding() != Encoding::Flat ||
+            p.length() != len || (len > 0 && !p.handle()->data.block())) {
+            mixed[j].store(true, std::memory_order_relaxed);
+            return;
+        }
+        std::memcpy(writable(h->data) + static_cast<std::size_t>(lo) * width[j],
+                    p.handle()->data.data(),
+                    static_cast<std::size_t>(len) * width[j]);
+        // Window starts are multiples of GRAIN, so of 8: whole bytes.
+        std::uint8_t* bits = writable(h->validity) + lo / 8;
+        const std::int64_t missing = p.null_count();
+        if (missing == 0) {
+            std::memset(bits, 0xFF, static_cast<std::size_t>((len + 7) / 8));
+        } else {
+            std::memset(bits, 0, static_cast<std::size_t>((len + 7) / 8));
+            for (std::int64_t i = 0; i < len; ++i)
+                if (!p.is_null(i))
+                    bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+            nulls[j].fetch_add(missing, std::memory_order_relaxed);
+        }
+        p = Series{};
+    };
+    for (std::size_t j = 0; j < nout; ++j) place(0, j);
     // One task per window: without a parallel backend parallel_for runs the
     // whole range as one call, which must still fill every window.
     const coro::CancelView cancel = udf_cancel();
-    parallel_for(windows, 1, [&](std::int64_t b, std::int64_t e) {
+    std::atomic<bool> failed{false};
+    parallel_for(windows - 1, 1, [&](std::int64_t b, std::int64_t e) {
         const UdfCancelScope cancel_scope(cancel);
-        for (std::int64_t k = b; k < e; ++k) {
+        for (std::int64_t k = b + 1; k < e + 1; ++k) {
             const std::int64_t lo = bounds[static_cast<std::size_t>(k)];
             const std::int64_t hi = bounds[static_cast<std::size_t>(k) + 1];
             parts[static_cast<std::size_t>(k)] =
                 eval_chunk(program, flat, finals, lo, hi - lo, error);
+            if (parts[static_cast<std::size_t>(k)].size() != nout) {
+                failed.store(true, std::memory_order_relaxed);
+                continue;
+            }
+            for (std::size_t j = 0; j < nout; ++j) place(k, j);
         }
     });
-    for (const dstd::Vector<Series>& part : parts)
-        if (auto ok = require_evaluated(part, error); !ok) return ok.error();
+    if (failed.load(std::memory_order_relaxed))
+        for (const dstd::Vector<Series>& part : parts)
+            if (auto ok = require_evaluated(part, error); !ok)
+                return ok.error();
     dstd::Vector<Series> outs;
-    outs.reserve(finals.size());
-    for (std::size_t j = 0; j < finals.size(); ++j) {
+    outs.reserve(nout);
+    for (std::size_t j = 0; j < nout; ++j) {
+        if (dftu_series* h = whole[j].handle()) {
+            if (!mixed[j].load(std::memory_order_relaxed)) {
+                h->null_count = nulls[j].load(std::memory_order_relaxed);
+                if (h->null_count == 0) h->validity = BufferView{};
+                outs.push_back(std::move(whole[j]));
+                continue;
+            }
+            // A part of another shape: the copied windows rejoin as slices
+            // of the whole column.
+            h->null_count = nulls[j].load(std::memory_order_relaxed);
+            for (std::int64_t k = 0; k < windows; ++k) {
+                Series& p = parts[static_cast<std::size_t>(k)][j];
+                if (!p.valid()) {
+                    const std::int64_t lo = bounds[static_cast<std::size_t>(k)];
+                    p = whole[j].slice(
+                        lo, bounds[static_cast<std::size_t>(k) + 1] - lo);
+                }
+            }
+        }
         if (by_chunk) {
             dstd::Vector<Series> pieces;
             pieces.reserve(parts.size());
@@ -4478,8 +4569,15 @@ dstd::Result<dstd::Vector<Series>> eval_many(
         }
         dstd::Vector<const Series*> ptrs;
         ptrs.reserve(parts.size());
-        for (const dstd::Vector<Series>& part : parts) ptrs.push_back(&part[j]);
-        dstd::Result<Series> joined = concat_columns(ptrs);
+        bool all_flat = true;
+        for (const dstd::Vector<Series>& part : parts) {
+            ptrs.push_back(&part[j]);
+            all_flat &= part[j].encoding() == Encoding::Flat;
+        }
+        // Fresh flat parts join by a copy of their bytes; views would be
+        // built row by row on one thread.
+        dstd::Result<Series> joined =
+            all_flat ? concat_flat_columns(ptrs) : concat_columns(ptrs);
         if (!joined) return joined.error();
         outs.push_back(std::move(*joined));
     }

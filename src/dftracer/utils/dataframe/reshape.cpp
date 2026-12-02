@@ -28,7 +28,7 @@ Series flat_view(const Series& s) {
 dstd::Result<RowNumbers> number_rows(dstd::Span<const Series> keys,
                                      bool sorted) {
     const std::int64_t n = keys.empty() ? 0 : keys.front().length();
-    dstd::Vector<std::int32_t> comb;
+    IdVector comb;
     dstd::Vector<std::int64_t> first;
     for (const Series& key : keys)
         if (value_domain(key.type()) == ValueDomain::None)

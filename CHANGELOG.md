@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Make a large frame filter hand a text column in the view layout out as a view of the kept rows too; it still exports to Arrow in its own type.
 - Make the row list of a large Bool mask build on every thread; a frame filter of millions of rows used only a few.
 - Make a group mean of an integer column take the parallel route that gives pandas' bits, with an exact integer sum where no partial sum can round; a mean of integer and float columns together no longer falls to the row-by-row route.
+- Make a group sum or mean that gives pandas' bits fold a block of rows at a time in cache, and on one integer key of a short range read each row's group from the key itself, with no buffer of row ids.
 - Compute a `Float64` group `sum` and `mean` of a long frame from one buffer of each group's values in row order, folding the groups in parallel, four at a time; the result keeps the bits pandas gives.
 - Make `Series` and `DataFrame` arithmetic take numpy's result type, such as Int8 for `int8 // 3`, Int16 for an Int8 and a UInt8 column, Float32 for a Float32 and an Int16 column and Float16 for Float16 arithmetic, where it widened to Int64, Float64 or Float32.
   An int outside a narrow integer column's range raises `OverflowError`, and an integer to a negative integer power raises `ValueError`, as in numpy, where they wrapped or gave a missing value.

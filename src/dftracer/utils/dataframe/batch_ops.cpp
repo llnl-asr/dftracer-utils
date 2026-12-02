@@ -1964,7 +1964,7 @@ static dstd::Result<dstd::Vector<std::int64_t>> unique_positions(
             return cell_key_error(col->type());
     // Row numbers past int32 take the column-by-column ids.
     if (n > std::numeric_limits<std::int32_t>::max()) {
-        dstd::Vector<std::int32_t> comb;
+        IdVector comb;
         for (std::size_t c = 0; c < cols.size(); ++c)
             if (add_value_ids_column(*cols[c]->handle(), c, n, comb, idx))
                 break;
@@ -1976,7 +1976,7 @@ static dstd::Result<dstd::Vector<std::int64_t>> unique_positions(
     if (n > 0 && !cols.empty()) {
         dstd::Vector<const dftu_series*> handles;
         for (const Series* col : cols) handles.push_back(col->handle());
-        dstd::Vector<std::int32_t> gid;
+        IdVector gid;
         std::size_t groups = 0;
         key_group_ids(handles, n, gid, groups, &idx);
         if (idx.empty()) idx = first_rows_of_ids(gid, groups);

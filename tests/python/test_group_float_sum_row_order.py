@@ -94,3 +94,77 @@ def test_integer_means_equal_pandas_on_the_integer_column(dtype: type, top: int)
     got = ours.groupby("k").agg({"v": "mean", "f": "mean"}).to_pandas()["v"]
     assert list(got.index) == list(want.index)
     assert np.array_equal(got.to_numpy().view(np.int64), want.to_numpy().view(np.int64))
+
+
+def _bits_equal(got: pd.Series, want: pd.Series) -> bool:
+    g = got.to_numpy(dtype=np.float64, na_value=np.nan)
+    w = want.to_numpy(dtype=np.float64, na_value=np.nan)
+    return np.array_equal(g.view(np.int64), w.view(np.int64))
+
+
+# More rows than one block of the blocked fold (1 << 20), so groups carry
+# their sums across blocks and some groups first show up in a later block.
+LONG = (1 << 21) + 12_345
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.int32, np.int16])
+@pytest.mark.parametrize("dropna", [False, True])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_long_int_key_sums_match_pandas_in_first_seen_order(
+    filtered: bool, dropna: bool, dtype: type
+) -> None:
+    rng = np.random.default_rng(11)
+    k = rng.integers(0, 3000, LONG)
+    # Ids that only the last block holds, past the others and below them.
+    k[-5000:] = rng.integers(-40, -1, 5000)
+    k[-100:] = 5000
+    k = k.astype(dtype)
+    v = _values(np.random.default_rng(12)).repeat(LONG // ROWS + 1)[:LONG]
+    w = rng.standard_normal(LONG)
+    key_null = rng.random(LONG) < 0.01
+    val_null = rng.random(LONG) < 0.05
+    t = pa.table(
+        {
+            "k": pa.array(k, mask=key_null),
+            "v": pa.array(v, mask=val_null),
+            "w": w,
+            "keep": rng.random(LONG) < 0.7,
+        }
+    )
+    p = t.to_pandas()
+    ours = DataFrame.from_arrow(t)
+    if filtered:
+        ours = ours[ours["keep"]]
+        p = p[p["keep"]]
+    for sort in (True, False):
+        got = (
+            ours.groupby("k", sort=sort, dropna=dropna)[["v", "w"]].agg(["sum", "mean"]).to_pandas()
+        )
+        want = p.groupby("k", sort=sort, dropna=dropna)[["v", "w"]].agg(["sum", "mean"])
+        assert list(got.index.astype("float64")) == pytest.approx(
+            list(want.index.astype("float64")), nan_ok=True
+        )
+        for col, agg in want.columns:
+            assert _bits_equal(got[f"{col}_{agg}"], want[(col, agg)]), (sort, col, agg)
+
+
+@pytest.mark.parametrize("key", ["text", "int_mean"])
+def test_long_id_buffer_route_matches_pandas(key: str) -> None:
+    # The id-buffer route of the blocked fold over more than one block: a
+    # text key, and an integer mean too large for the exact integer sum.
+    rng = np.random.default_rng(21)
+    k = rng.integers(0, 2000, LONG)
+    k[-300:] = 2500
+    if key == "text":
+        keys = np.array([f"key{x:05d}" for x in range(2501)])[k]
+        v = rng.standard_normal(LONG) * 1e6
+    else:
+        keys = k
+        v = rng.integers(-(1 << 50), 1 << 50, LONG)
+    t = pa.table({"k": keys, "v": v})
+    want = t.to_pandas().groupby("k", sort=False)["v"].agg(["sum", "mean"])
+    got = DataFrame.from_arrow(t).groupby("k", sort=False)["v"].agg(["sum", "mean"]).to_pandas()
+    assert list(got.index) == list(want.index)
+    cols = ["mean"] if key == "int_mean" else ["sum", "mean"]
+    for name in cols:
+        assert _bits_equal(got[name], want[name]), name

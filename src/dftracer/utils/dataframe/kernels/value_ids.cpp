@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/export.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
@@ -534,12 +535,13 @@ struct Builder {
     }
 };
 
-// An integer key column whose values span a short range: each row's id is
-// its value less the minimum, a null the id past the range. False for any
-// other column.
+// The span of an integer key column (FLAT, or a SELECTION over one) whose
+// present values span less than `limit`: `lo` is the lowest value and
+// `width` the ids, the null id past the range last. False for any other
+// column.
 template <class T>
-bool range_ids(const dftu_series& h, std::int64_t n, std::int64_t limit,
-               dstd::Vector<std::int32_t>& gid, std::size_t& width) {
+bool range_span(const dftu_series& h, std::int64_t n, std::int64_t limit,
+                KeyRange& out) {
     const FlatRows rows = flat_rows(h);
     if (!rows.base) return false;
     const T* base = reinterpret_cast<const T*>(rows.base->data.data());
@@ -550,12 +552,6 @@ bool range_ids(const dftu_series& h, std::int64_t n, std::int64_t limit,
         const std::int64_t j = idx ? idx[r] : r;
         return j >= 0 && (!m || ((m[j >> 3] >> (j & 7)) & 1));
     };
-    struct Values {
-        const T* base;
-        const std::int64_t* idx;
-        T operator[](std::int64_t r) const { return base[idx ? idx[r] : r]; }
-    };
-    const Values v{base, idx};
     struct Span2 {
         T lo, hi;
         bool any;
@@ -565,13 +561,25 @@ bool range_ids(const dftu_series& h, std::int64_t n, std::int64_t limit,
                              Span2{T{}, T{}, false});
     parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
         for (std::int64_t c = c0; c < c1; ++c) {
-            Span2 s{T{}, T{}, false};
             const std::int64_t e = std::min(n, (c + 1) << 16);
+            if (!idx && !m) {
+                // No null and no index: a branch-free scan.
+                T lo = base[c << 16];
+                T hi = lo;
+                for (std::int64_t r = c << 16; r < e; ++r) {
+                    lo = std::min(lo, base[r]);
+                    hi = std::max(hi, base[r]);
+                }
+                part[static_cast<std::size_t>(c)] = Span2{lo, hi, true};
+                continue;
+            }
+            Span2 s{T{}, T{}, false};
             for (std::int64_t r = c << 16; r < e; ++r) {
                 if (!ok(r)) continue;
-                if (!s.any) s = Span2{v[r], v[r], true};
-                s.lo = std::min(s.lo, v[r]);
-                s.hi = std::max(s.hi, v[r]);
+                const T x = base[idx ? idx[r] : r];
+                if (!s.any) s = Span2{x, x, true};
+                s.lo = std::min(s.lo, x);
+                s.hi = std::max(s.hi, x);
             }
             part[static_cast<std::size_t>(c)] = s;
         }
@@ -590,16 +598,31 @@ bool range_ids(const dftu_series& h, std::int64_t n, std::int64_t limit,
                       static_cast<U>(all.hi) - static_cast<U>(all.lo)))
                 : 0;
     if (span >= static_cast<std::uint64_t>(limit)) return false;
-    const auto nulls = static_cast<std::int32_t>(all.any ? span + 1 : 0);
-    width = static_cast<std::size_t>(nulls) + 1;
+    out.rows = rows;
+    out.type = h.type;
+    out.lo = static_cast<std::uint64_t>(static_cast<U>(all.lo));
+    out.width = static_cast<std::size_t>(all.any ? span + 1 : 0) + 1;
+    return true;
+}
+
+// An integer key column whose values span a short range: each row's id is
+// its value less the minimum, a null the id past the range. False for any
+// other column.
+template <class T>
+bool range_ids(const dftu_series& h, std::int64_t n, std::int64_t limit,
+               IdVector& gid, std::size_t& width) {
+    KeyRange kr;
+    if (!range_span<T>(h, n, limit, kr)) return false;
+    width = kr.width;
     gid.resize(static_cast<std::size_t>(n));
-    const T lo = all.lo;
+    const RangeIds<T> ids(kr);
     parallel_for(n, std::int64_t{1} << 16, [&](std::int64_t b, std::int64_t e) {
-        for (std::int64_t r = b; r < e; ++r)
-            gid[static_cast<std::size_t>(r)] =
-                ok(r) ? static_cast<std::int32_t>(static_cast<U>(
-                            static_cast<U>(v[r]) - static_cast<U>(lo)))
-                      : nulls;
+        std::int32_t* out = gid.data();
+        if (ids.plain()) {
+            for (std::int64_t r = b; r < e; ++r) out[r] = ids.plain_id(r);
+            return;
+        }
+        for (std::int64_t r = b; r < e; ++r) out[r] = ids(r);
     });
     return true;
 }
@@ -616,8 +639,8 @@ struct ShortTextHash {
 // each chunk numbers its rows on its own table, and the chunks' few values
 // then meet one shared table, so equal values share an id. False, with no
 // ids, when a value is longer or a chunk holds many distinct values.
-bool short_text_ids(const dftu_series& h, std::int64_t n,
-                    dstd::Vector<std::int32_t>& gid, std::size_t& width) {
+bool short_text_ids(const dftu_series& h, std::int64_t n, IdVector& gid,
+                    std::size_t& width) {
     switch (h.type) {
         case TypeId::String:
         case TypeId::Binary:
@@ -727,13 +750,17 @@ bool short_text_ids(const dftu_series& h, std::int64_t n,
     return true;
 }
 
+// The longest span a raw-id key column may have.
+std::int64_t raw_id_limit(std::int64_t n) {
+    return std::max<std::int64_t>(std::int64_t{1} << 16, n / 8);
+}
+
 // Raw ids of a long FLAT integer column (or a SELECTION over one) of a short
 // range, or of a FLAT or VIEW string column of short values, below `width`;
 // equal values share an id. False for any other column.
-bool raw_ids(const dftu_series& c, std::int64_t n,
-             dstd::Vector<std::int32_t>& gid, std::size_t& width) {
-    const std::int64_t limit =
-        std::max<std::int64_t>(std::int64_t{1} << 16, n / 8);
+bool raw_ids(const dftu_series& c, std::int64_t n, IdVector& gid,
+             std::size_t& width) {
+    const std::int64_t limit = raw_id_limit(n);
     switch (c.type) {
         case TypeId::Int8:
             return range_ids<std::int8_t>(c, n, limit, gid, width);
@@ -765,7 +792,7 @@ bool fast_value_ids(const dftu_series& v, ValueIds& out) {
     if (n < FAST_ROWS || n > std::numeric_limits<std::int32_t>::max() ||
         !parallel_backend_installed() || v.encoding == Encoding::Selection)
         return false;
-    dstd::Vector<std::int32_t> raw;
+    IdVector raw;
     std::size_t width = 0;
     if (!raw_ids(v, n, raw, width)) return false;
     dstd::Vector<std::int64_t> first = first_rows_of_ids(raw, width);
@@ -792,8 +819,7 @@ bool fast_value_ids(const dftu_series& v, ValueIds& out) {
 
 }  // namespace
 
-void combine_value_ids(dstd::Vector<std::int32_t>& comb,
-                       dstd::Span<const std::int32_t> next,
+void combine_value_ids(IdVector& comb, dstd::Span<const std::int32_t> next,
                        dstd::Vector<std::int64_t>& first) {
     FixedTable table;
     table.reserve(first.size());
@@ -838,8 +864,7 @@ bool value_ids(const dftu_series& v, ValueIds& out) {
 }
 
 bool add_value_ids_column(const dftu_series& col, std::size_t c, std::int64_t n,
-                          dstd::Vector<std::int32_t>& comb,
-                          dstd::Vector<std::int64_t>& first) {
+                          IdVector& comb, dstd::Vector<std::int64_t>& first) {
     ValueIds ids;
     value_ids(col, ids);
     // A column of values that all differ leaves nothing to tell apart.
@@ -862,10 +887,12 @@ dstd::Vector<std::int64_t> first_rows_of_ids(dstd::Span<const std::int32_t> gid,
         1, std::min(chunks, n / std::max<std::int64_t>(1, G)));
     if (!parallel_backend_installed()) chunks = 1;
     const std::int64_t step = (n + chunks - 1) / chunks;
-    dstd::Vector<std::int32_t> seen(static_cast<std::size_t>(chunks * G), -1);
+    // Each chunk sets its own table, in parallel.
+    Scratch<std::int32_t> seen(static_cast<std::size_t>(chunks * G));
     parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
         for (std::int64_t c = c0; c < c1; ++c) {
             std::int32_t* f = seen.data() + c * G;
+            std::fill(f, f + G, -1);
             const std::int64_t e = std::min(n, (c + 1) * step);
             for (std::int64_t r = c * step; r < e; ++r) {
                 std::int32_t& x = f[gid[static_cast<std::size_t>(r)]];
@@ -887,8 +914,35 @@ dstd::Vector<std::int64_t> first_rows_of_ids(dstd::Span<const std::int32_t> gid,
     return first;
 }
 
+bool key_range(const dftu_series& h, std::int64_t n, KeyRange& out) {
+    if (n < FAST_ROWS || n > std::numeric_limits<std::int32_t>::max() ||
+        !parallel_backend_installed())
+        return false;
+    const std::int64_t limit = raw_id_limit(n);
+    switch (h.type) {
+        case TypeId::Int8:
+            return range_span<std::int8_t>(h, n, limit, out);
+        case TypeId::Int16:
+            return range_span<std::int16_t>(h, n, limit, out);
+        case TypeId::Int32:
+            return range_span<std::int32_t>(h, n, limit, out);
+        case TypeId::Int64:
+            return range_span<std::int64_t>(h, n, limit, out);
+        case TypeId::Uint8:
+            return range_span<std::uint8_t>(h, n, limit, out);
+        case TypeId::Uint16:
+            return range_span<std::uint16_t>(h, n, limit, out);
+        case TypeId::Uint32:
+            return range_span<std::uint32_t>(h, n, limit, out);
+        case TypeId::Uint64:
+            return range_span<std::uint64_t>(h, n, limit, out);
+        default:
+            return false;
+    }
+}
+
 bool key_group_ids(dstd::Span<const dftu_series* const> keys, std::int64_t n,
-                   dstd::Vector<std::int32_t>& gid, std::size_t& groups,
+                   IdVector& gid, std::size_t& groups,
                    dstd::Vector<std::int64_t>* first_seen,
                    bool raw_only_selection) {
     if (keys.empty()) return false;
@@ -898,8 +952,8 @@ bool key_group_ids(dstd::Span<const dftu_series* const> keys, std::int64_t n,
     // A column's ids: raw ones where raw_ids takes it (no first-seen order
     // is needed to pair them), else value_ids, whose ids are dense.
     dstd::Vector<std::int64_t> first;
-    auto column = [&](const dftu_series& c, dstd::Vector<std::int32_t>& ids,
-                      std::size_t& width, bool& dense) {
+    auto column = [&](const dftu_series& c, IdVector& ids, std::size_t& width,
+                      bool& dense) {
         if (fast && raw_ids(c, n, ids, width)) {
             dense = false;
             return true;
@@ -921,7 +975,7 @@ bool key_group_ids(dstd::Span<const dftu_series* const> keys, std::int64_t n,
         // Dense ids number distinct keys, so `groups == n` means every row is
         // its own group and later columns cannot split them.
         if (dense && groups == static_cast<std::size_t>(n)) break;
-        dstd::Vector<std::int32_t> next;
+        IdVector next;
         std::size_t width = 0;
         bool next_dense = false;
         if (!column(*keys[k], next, width, next_dense)) return false;

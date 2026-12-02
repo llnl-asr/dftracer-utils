@@ -49,6 +49,10 @@ Series text_views(const Series& c);
 /// Gather the rows of `v` at `indices` into a new FLAT column. Handles every
 /// column type (nested List/Struct included) and propagates validity.
 Series take(const Series& v, dstd::Span<const std::int64_t> indices);
+/// The rows of a VIEW text column with no nulls at `rows`, gathered
+/// straight into FLAT text (what take then materialize give, with no view
+/// copy between). An invalid Series for any other column.
+Series take_view_text(const Series& v, dstd::Span<const std::int64_t> rows);
 /// The same over 32-bit indices, for a caller whose rows fit (a join whose
 /// sides are under 2^31 rows): half the index traffic, the same gather.
 Series take32(const Series& v, dstd::Span<const std::int32_t> indices);

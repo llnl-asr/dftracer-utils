@@ -358,23 +358,38 @@ inline dftu_series* as_half(dftu_series* out) {
 /// Items per task when a kernel fills a flat buffer in parallel.
 inline constexpr std::int64_t FILL_GRAIN = std::int64_t{1} << 16;
 
-/// A new flat Int64 column of `n` rows filled from `at(i)` in parallel,
-/// straight into its buffer.
-template <class At>
-dftu_series* dftu_int64_column(std::int64_t n, At at) {
+/// A new flat column of `n` values of T (of type `type`) filled from `at(i)`
+/// in parallel, straight into its buffer.
+template <class T, class At>
+dftu_series* dftu_fixed_column(dftracer::utils::dataframe::TypeId type,
+                               std::int64_t n, At at) {
     auto* out = new dftu_series();
-    out->type = dftracer::utils::dataframe::TypeId::Int64;
+    out->type = type;
     out->encoding = dftracer::utils::dataframe::Encoding::Flat;
     out->length = n;
     out->data = dftracer::utils::dataframe::new_buffer(
-        static_cast<std::size_t>(n) * sizeof(std::int64_t));
-    auto* d = reinterpret_cast<std::int64_t*>(
-        dftracer::utils::dataframe::writable(out->data));
+        static_cast<std::size_t>(n) * sizeof(T));
+    auto* d =
+        reinterpret_cast<T*>(dftracer::utils::dataframe::writable(out->data));
     dftracer::utils::dataframe::parallel_for(
         n, FILL_GRAIN, [&](std::int64_t b, std::int64_t e) {
             for (std::int64_t i = b; i < e; ++i) d[i] = at(i);
         });
     return out;
+}
+
+/// A new flat Int64 column of `n` rows filled from `at(i)` in parallel.
+template <class At>
+dftu_series* dftu_int64_column(std::int64_t n, At at) {
+    return dftu_fixed_column<std::int64_t>(
+        dftracer::utils::dataframe::TypeId::Int64, n, at);
+}
+
+/// A new flat Float64 column of `n` rows filled from `at(i)` in parallel.
+template <class At>
+dftu_series* dftu_float64_column(std::int64_t n, At at) {
+    return dftu_fixed_column<double>(
+        dftracer::utils::dataframe::TypeId::Float64, n, at);
 }
 
 /// The per-chunk results of a row-wise kernel as one CHUNKED column (joined

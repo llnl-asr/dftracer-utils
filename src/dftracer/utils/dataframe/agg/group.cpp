@@ -2189,8 +2189,47 @@ bool by_ids_sum(const AggSpec& sp, dstd::Span<const Series* const> values) {
     }
 }
 
+// The specs this route folds. A row count comes along with them; alone it
+// stays on the drivers.
 bool by_ids_takes(const AggSpec& sp, dstd::Span<const Series* const> values) {
-    return by_ids_op(sp.op) || by_ids_sum(sp, values);
+    return by_ids_op(sp.op) || by_ids_sum(sp, values) || sp.op == AggOp::Count;
+}
+
+// Each group's row count. Many groups: the rows add in parallel; few: each
+// chunk counts into its own table, at most n cells in all.
+dstd::Vector<std::int64_t> group_row_counts(const std::int32_t* gid,
+                                            std::int64_t n, std::size_t G,
+                                            std::int64_t chunks,
+                                            std::int64_t step) {
+    dstd::Vector<std::int64_t> cnt(G, 0);
+    if (chunks < 2) {
+        std::int64_t* c = cnt.data();
+        parallel_for(
+            n, std::int64_t{1} << 16, [&](std::int64_t b, std::int64_t e) {
+                for (std::int64_t r = b; r < e; ++r)
+                    __atomic_fetch_add(&c[gid[static_cast<std::size_t>(r)]], 1,
+                                       __ATOMIC_RELAXED);
+            });
+        return cnt;
+    }
+    dstd::Vector<std::int64_t> part(static_cast<std::size_t>(chunks) * G, 0);
+    parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
+        for (std::int64_t c = c0; c < c1; ++c) {
+            std::int64_t* t = part.data() + static_cast<std::size_t>(c) * G;
+            const std::int64_t e = std::min(n, (c + 1) * step);
+            for (std::int64_t r = c * step; r < e; ++r)
+                ++t[gid[static_cast<std::size_t>(r)]];
+        }
+    });
+    parallel_for(static_cast<std::int64_t>(G), std::int64_t{1} << 12,
+                 [&](std::int64_t g0, std::int64_t g1) {
+                     for (std::int64_t g = g0; g < g1; ++g)
+                         for (std::int64_t c = 0; c < chunks; ++c)
+                             cnt[static_cast<std::size_t>(g)] +=
+                                 part[static_cast<std::size_t>(c) * G +
+                                      static_cast<std::size_t>(g)];
+                 });
+    return cnt;
 }
 
 // The present cells of value columns grouped by row id: `buf` holds group
@@ -2266,10 +2305,15 @@ void blocked_row_order_sums(const FlatRows& rows, const Ids& ids,
     constexpr std::int64_t PER_LINE = 64 / sizeof(State);
     const std::int64_t span =
         ((std::int64_t{1} << shift) + PER_LINE - 1) / PER_LINE * PER_LINE;
-    dstd::Vector<State> slots(static_cast<std::size_t>(ranges * span + 1));
+    // Each range's states are set on the thread that sets them, not by one
+    // thread for all.
+    Scratch<State> slots(static_cast<std::size_t>(ranges * span + 1));
     State* const state =
         slots.data() +
         (reinterpret_cast<std::uintptr_t>(slots.data()) % 64 == 0 ? 0 : 1);
+    parallel_for(ranges, 1, [&](std::int64_t r0, std::int64_t r1) {
+        std::fill(state + r0 * span, state + r1 * span, State{});
+    });
     const std::int64_t mask = (std::int64_t{1} << shift) - 1;
     auto slot = [&](std::int32_t g) -> State& {
         return state[(g >> shift) * span + (g & mask)];
@@ -2374,11 +2418,14 @@ void blocked_row_order_sums(const FlatRows& rows, const Ids& ids,
             looking = unseen > 0;
         }
     }
-    for (std::int64_t g = 0; g < G; ++g) {
-        const State& st = slot(static_cast<std::int32_t>(g));
-        sum[g] = st.sum;
-        cnt[g] = st.cnt;
-    }
+    parallel_for(G, std::int64_t{1} << 16,
+                 [&](std::int64_t g0, std::int64_t g1) {
+                     for (std::int64_t g = g0; g < g1; ++g) {
+                         const State& st = slot(static_cast<std::int32_t>(g));
+                         sum[g] = st.sum;
+                         cnt[g] = st.cnt;
+                     }
+                 });
 }
 
 // blocked_row_order_sums for the value type of `c`.
@@ -2474,7 +2521,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
         !parallel_backend_installed())
         return Maybe(dstd::nullopt);
     if (std::none_of(specs.begin(), specs.end(), [&](const AggSpec& sp) {
-            return by_ids_takes(sp, values);
+            return by_ids_op(sp.op) || by_ids_sum(sp, values);
         }))
         return Maybe(dstd::nullopt);
     if (key_names.size() != keys.size()) return Maybe(dstd::nullopt);
@@ -2491,6 +2538,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
             only_own = false;
             continue;
         }
+        if (sp.op == AggOp::Count) continue;
         if (!numeric(sp.value_col)) return Maybe(dstd::nullopt);
         if (co_op(sp.op) && !numeric(sp.by_col)) return Maybe(dstd::nullopt);
         // The co-moments read their columns row by row, not through indices.
@@ -2609,7 +2657,8 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
         }
         for (std::size_t k = 0; k < keys.size(); ++k) {
             out.names.push_back(dstd::SharedString{key_names[k]});
-            Series key = keys[k]->take(og.first);
+            Series key = take_view_text(*keys[k], og.first);
+            if (!key.valid()) key = keys[k]->take(og.first);
             if (key.encoding() == Encoding::Selection) key = key.materialize();
             out.columns.push_back(group_key_column(std::move(key)));
         }
@@ -2655,9 +2704,15 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
         out.columns.erase(out.columns.begin() + fr);
     }
     if (!by_range) {
-        og.id.reserve(og.first.size());
-        for (const std::int64_t r : og.first)
-            og.id.push_back(gid[static_cast<std::size_t>(r)]);
+        og.id.resize(og.first.size());
+        parallel_for(static_cast<std::int64_t>(og.first.size()),
+                     std::int64_t{1} << 16,
+                     [&](std::int64_t b, std::int64_t e) {
+                         for (std::int64_t j = b; j < e; ++j)
+                             og.id[static_cast<std::size_t>(j)] =
+                                 gid[static_cast<std::size_t>(
+                                     og.first[static_cast<std::size_t>(j)])];
+                     });
     }
     const auto ng = static_cast<std::int64_t>(og.id.size());
     const std::int64_t grain = std::max<std::int64_t>(1, ng / (16 * threads));
@@ -2768,6 +2823,25 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
 
     // Each group's Float64 sum, Kahan-compensated in row order from 0.0 (as
     // the row-by-row fold adds it), and its mean over its present count.
+    // A summed column with no nulls counts every row of each group, so the
+    // row counts below need no pass of their own.
+    dstd::Vector<std::int64_t> known_rows;
+    const bool counting =
+        std::any_of(specs.begin(), specs.end(),
+                    [](const AggSpec& sp) { return sp.op == AggOp::Count; });
+    auto every_row = [&](const Series& c) {
+        if (!counting || c.encoding() != Encoding::Flat) return false;
+        const dftu_series& h = *c.handle();
+        if (!h.validity.block()) return true;
+        // Every bit set, read from the bits, not a kept count.
+        const std::uint8_t* m = h.validity.data();
+        const std::int64_t whole = h.length >> 3;
+        for (std::int64_t i = 0; i < whole; ++i)
+            if (m[i] != 0xFF) return false;
+        for (std::int64_t r = whole << 3; r < h.length; ++r)
+            if (!((m[r >> 3] >> (r & 7)) & 1)) return false;
+        return true;
+    };
     dstd::Vector<std::int32_t> summed_cols;
     for (const AggSpec& sp : specs) {
         if (!by_ids_sum(sp, values)) continue;
@@ -2800,6 +2874,8 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
                 out.columns[static_cast<std::size_t>(oc)] =
                     Series::flat_f64(v.data(), ng, valid.data());
             }
+            if (known_rows.empty() && every_row(vcol))
+                known_rows = std::move(icnt);
             continue;
         }
         // Each raw id's sum and count, then the output groups' in order.
@@ -2819,17 +2895,18 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
             column_group_sums(vcol, GidIds{gid.data()}, n, G, threads,
                               gsum.data(), gcnt.data(), nullptr);
         }
-        dstd::Vector<double> sums(static_cast<std::size_t>(ng), 0.0);
-        for (std::int64_t r = 0; r < ng; ++r)
-            sums[static_cast<std::size_t>(r)] = gsum[static_cast<std::size_t>(
+        Series sums_col{dftu_float64_column(ng, [&](std::int64_t r) {
+            return gsum[static_cast<std::size_t>(
                 og.id[static_cast<std::size_t>(r)])];
+        })};
+        const double* sums = sums_col.data<double>();
         for (const AggSpec& q : specs) {
             if (!by_ids_sum(q, values) || q.value_col != sp.value_col) continue;
             const std::int64_t oc = column_of(q.out);
             if (oc < 0) return Maybe(dstd::nullopt);
             if (q.op == AggOp::Sum) {
                 out.columns[static_cast<std::size_t>(oc)] =
-                    Series::flat_f64(sums.data(), ng);
+                    Series{dftu_series_share(sums_col.handle())};
                 continue;
             }
             dstd::Vector<double> v(static_cast<std::size_t>(ng), 0.0);
@@ -2848,6 +2925,26 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
             }
             out.columns[static_cast<std::size_t>(oc)] =
                 Series::flat_f64(v.data(), ng, valid.data());
+        }
+        if (known_rows.empty() && every_row(vcol)) known_rows = std::move(gcnt);
+    }
+
+    if (counting) {
+        if (by_range) return Maybe(dstd::nullopt);
+        const dstd::Vector<std::int64_t> rows =
+            known_rows.empty()
+                ? group_row_counts(gid.data(), n, G, chunks, step)
+                : std::move(known_rows);
+        const Series counts{dftu_int64_column(ng, [&](std::int64_t r) {
+            return rows[static_cast<std::size_t>(
+                og.id[static_cast<std::size_t>(r)])];
+        })};
+        for (const AggSpec& q : specs) {
+            if (q.op != AggOp::Count) continue;
+            const std::int64_t oc = column_of(q.out);
+            if (oc < 0) return Maybe(dstd::nullopt);
+            out.columns[static_cast<std::size_t>(oc)] =
+                Series{dftu_series_share(counts.handle())};
         }
     }
 

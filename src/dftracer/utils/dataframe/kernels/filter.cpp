@@ -1278,15 +1278,21 @@ static dftu_series* gather_column(const dftu_series& base, const Idx* idx,
 namespace {
 
 // `v` as a FLAT column of offsets, 64-bit when `wide_type` is a Large type or
-// the bytes need them.
-dftu_series* materialize_view(const dftu_series& v, TypeId wide_type) {
+// the bytes need them. With `rows`, only the `count` rows of `v` at `rows`
+// (of a `v` with no validity), in their order; a `v` with validity gives null.
+dftu_series* materialize_view(const dftu_series& v, TypeId wide_type,
+                              const std::int64_t* rows = nullptr,
+                              std::int64_t count = -1) {
     constexpr std::size_t VIEW_BYTES = 16;
     constexpr std::int32_t INLINE_BYTES = 12;
-    const std::int64_t n = v.length;
+    if (count >= 0 && v.validity.block()) return nullptr;
+    const std::int64_t n = count >= 0 ? count : v.length;
     const std::uint8_t* views = v.data.data();
+    auto row = [&](std::int64_t i) { return rows ? rows[i] : i; };
     auto size_of = [&](std::int64_t i) {
         std::int32_t size;
-        std::memcpy(&size, views + static_cast<std::size_t>(i) * VIEW_BYTES,
+        std::memcpy(&size,
+                    views + static_cast<std::size_t>(row(i)) * VIEW_BYTES,
                     sizeof(size));
         return size;
     };
@@ -1348,7 +1354,7 @@ dftu_series* materialize_view(const dftu_series& v, TypeId wide_type) {
                     put_offset(i, pos);
                     if (!valid(i)) continue;
                     const std::uint8_t* view =
-                        views + static_cast<std::size_t>(i) * VIEW_BYTES;
+                        views + static_cast<std::size_t>(row(i)) * VIEW_BYTES;
                     const auto decoded = decode_view(view);
                     const std::int32_t size = decoded.size;
                     const std::uint8_t* src = decoded.inline_data;
@@ -1794,6 +1800,23 @@ static dstd::Vector<Series> take_known(dstd::Span<const Series> columns,
         out.emplace_back(gather_column(*c.handle(), idx, n, &info));
     }
     return out;
+}
+
+Series take_view_text(const Series& v, dstd::Span<const std::int64_t> rows) {
+    const dftu_series& h = *v.handle();
+    if (h.encoding != Encoding::View || h.validity.block() || !h.data.block())
+        return Series{};
+    switch (h.type) {
+        case TypeId::String:
+        case TypeId::Binary:
+        case TypeId::LargeString:
+        case TypeId::LargeBinary:
+            break;
+        default:
+            return Series{};
+    }
+    return Series{materialize_view(h, h.type, rows.data(),
+                                   static_cast<std::int64_t>(rows.size()))};
 }
 
 dstd::Vector<Series> take_all(dstd::Span<const Series> columns,
